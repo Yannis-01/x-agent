@@ -57,7 +57,7 @@ async fn desktop_delivery_retirement_waits_for_an_admitted_poll_and_holds_the_le
         .spawn(PreparedPlugin::prepare(DesktopDeliveryPlugin, signal).unwrap())
         .await
         .unwrap();
-    let service = ctx.get::<DesktopDeliveryService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx.get::<DesktopDeliveryService>().unwrap();
     let temp = tempfile::tempdir().unwrap();
     let lease = Arc::new(tempfile::tempfile().unwrap());
     let live = Arc::downgrade(&lease);
@@ -68,22 +68,27 @@ async fn desktop_delivery_retirement_waits_for_an_admitted_poll_and_holds_the_le
         release: Mutex::new(release),
     });
     let completion = service
-        .start(temp.path().to_path_buf(), Some(inbox), None, lease)
+        .call(|service, _| service.start(temp.path().to_path_buf(), Some(inbox), None, lease))
+        .unwrap()
         .unwrap();
     tokio::time::timeout(std::time::Duration::from_secs(5), polling)
         .await
         .unwrap()
         .unwrap();
-    assert!(
-        service
-            .start(
-                temp.path().to_path_buf(),
-                None,
-                None,
-                Arc::new(tempfile::tempfile().unwrap()),
-            )
-            .is_err()
-    );
+    service
+        .call(|service, _| {
+            assert!(
+                service
+                    .start(
+                        temp.path().to_path_buf(),
+                        None,
+                        None,
+                        Arc::new(tempfile::tempfile().unwrap()),
+                    )
+                    .is_err()
+            );
+        })
+        .unwrap();
 
     let observer = fiber.clone();
     let revision = observer.state().revision;

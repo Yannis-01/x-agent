@@ -11,7 +11,11 @@ async fn a_published_runtime_scope_stops_observation_when_its_generation_is_reti
         .activate(&ctx, PluginFrameworkPlugin, observer)
         .await
         .unwrap();
-    let service = ctx.get::<PluginFrameworkService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .get::<PluginFrameworkService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
     assert_eq!(service.snapshot().unwrap().active_fibers, 0);
     assert!(
         activation

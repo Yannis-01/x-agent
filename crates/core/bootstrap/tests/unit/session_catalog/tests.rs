@@ -64,7 +64,14 @@ async fn authenticated_catalog_uses_selected_reader_and_retired_reader_cannot_fa
         .spawn(PreparedPlugin::prepare(SessionCatalogPlugin, selected.clone()).unwrap())
         .await
         .unwrap();
-    state.bind_session_catalog(context.get::<crate::session_catalog::SessionCatalogService>().unwrap().trace(context.clone()).original().clone());
+    state.bind_session_catalog(
+        context
+            .get::<crate::session_catalog::SessionCatalogService>()
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
+    );
     let app = crate::router(state);
 
     let denied = app

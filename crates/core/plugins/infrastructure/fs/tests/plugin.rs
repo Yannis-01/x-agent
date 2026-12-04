@@ -1,19 +1,19 @@
 use codeagent_plugin_fs::{Activation, Factory, FileSystemConfig, FileSystemPlugin};
-use cordis_plugin_sdk::{Context, Runtime};
+use cordis_plugin_sdk::{Context, Runtime, ServiceRef};
 use core_contracts::CancellationToken;
 use fs_contracts::services::FileSystemService;
 use fs_contracts::{FsErrorCode, FsWriteIntent, FsWriteOperation};
-use std::{path::Path, sync::Arc};
+use std::path::Path;
 
-async fn mount(ctx: &Context, config: FileSystemConfig) -> (Activation, Arc<FileSystemService>) {
+async fn mount(
+    ctx: &Context,
+    config: FileSystemConfig,
+) -> (Activation, ServiceRef<FileSystemService>) {
     let activation = Factory
         .activate(ctx, FileSystemPlugin, config)
         .await
         .unwrap();
-    (
-        activation,
-        ctx.get::<FileSystemService>().unwrap().trace(ctx.clone()).original().clone(),
-    )
+    (activation, ctx.get::<FileSystemService>().unwrap())
 }
 
 /// SDV for typed service discovery, target identity, and retirement.
@@ -27,6 +27,8 @@ async fn a_consumer_can_resolve_and_read_through_the_filesystem_service() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let (activation, files) = mount(&ctx, FileSystemConfig::new(workspace.path())).await;
+    // Exercise the backend retirement check after Cordis withdraws the publication.
+    let files = files.call(|files, _| files.clone()).unwrap();
     let signal = CancellationToken::new();
     let target = files
         .resolve(Path::new("note.txt"), None, &signal)
@@ -58,46 +60,54 @@ async fn only_one_writer_can_replace_the_same_observed_version() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let (activation, files) = mount(&ctx, FileSystemConfig::new(workspace.path())).await;
-    let signal = CancellationToken::new();
-    let path = Path::new("sub/note.txt");
-    let target = files.resolve(path, None, &signal).await.unwrap();
+    files
+        .call_async(|files, _| {
+            let workspace = &workspace;
+            async move {
+                let signal = CancellationToken::new();
+                let path = Path::new("sub/note.txt");
+                let target = files.resolve(path, None, &signal).await.unwrap();
 
-    assert!(files.stat(&target, &signal).await.unwrap().is_none());
-    let (first, second) = tokio::join!(
-        files.write_text(&target, "old", FsWriteIntent::CreateIfAbsent, &signal),
-        files.write_text(&target, "other", FsWriteIntent::CreateIfAbsent, &signal),
-    );
-    let (winner, loser, initial) = if first.is_ok() {
-        (first, second, "old")
-    } else {
-        (second, first, "other")
-    };
-    let created = winner.unwrap();
-    assert_eq!(created.operation, FsWriteOperation::Create);
-    assert_eq!(loser.unwrap_err().code.as_str(), "already_exists");
-    assert_eq!(
-        std::fs::read_to_string(workspace.path().join(path)).unwrap(),
-        initial
-    );
+                assert!(files.stat(&target, &signal).await.unwrap().is_none());
+                let (first, second) = tokio::join!(
+                    files.write_text(&target, "old", FsWriteIntent::CreateIfAbsent, &signal),
+                    files.write_text(&target, "other", FsWriteIntent::CreateIfAbsent, &signal),
+                );
+                let (winner, loser, initial) = if first.is_ok() {
+                    (first, second, "old")
+                } else {
+                    (second, first, "other")
+                };
+                let created = winner.unwrap();
+                assert_eq!(created.operation, FsWriteOperation::Create);
+                assert_eq!(loser.unwrap_err().code.as_str(), "already_exists");
+                assert_eq!(
+                    std::fs::read_to_string(workspace.path().join(path)).unwrap(),
+                    initial
+                );
 
-    let intent = FsWriteIntent::ReplaceIfVersion {
-        version: created.version.unwrap(),
-    };
-    let (first, second) = tokio::join!(
-        files.write_text(&target, "first", intent.clone(), &signal),
-        files.write_text(&target, "second", intent, &signal),
-    );
-    let (winner, loser, final_text) = if first.is_ok() {
-        (first, second, "first")
-    } else {
-        (second, first, "second")
-    };
-    assert_eq!(winner.unwrap().operation, FsWriteOperation::Update);
-    assert_eq!(loser.unwrap_err().code, FsErrorCode::StaleVersion);
-    assert_eq!(
-        std::fs::read_to_string(workspace.path().join(path)).unwrap(),
-        final_text
-    );
+                let intent = FsWriteIntent::ReplaceIfVersion {
+                    version: created.version.unwrap(),
+                };
+                let (first, second) = tokio::join!(
+                    files.write_text(&target, "first", intent.clone(), &signal),
+                    files.write_text(&target, "second", intent, &signal),
+                );
+                let (winner, loser, final_text) = if first.is_ok() {
+                    (first, second, "first")
+                } else {
+                    (second, first, "second")
+                };
+                assert_eq!(winner.unwrap().operation, FsWriteOperation::Update);
+                assert_eq!(loser.unwrap_err().code, FsErrorCode::StaleVersion);
+                assert_eq!(
+                    std::fs::read_to_string(workspace.path().join(path)).unwrap(),
+                    final_text
+                );
+            }
+        })
+        .await
+        .unwrap();
     activation.deactivate().await.unwrap();
 }
 
@@ -119,57 +129,62 @@ async fn local_reads_offer_bounded_bytes_and_utf8() {
         },
     )
     .await;
-    let signal = CancellationToken::new();
-    let text = files
-        .resolve(Path::new("utf8.txt"), None, &signal)
-        .await
-        .unwrap();
-    let binary = files
-        .resolve(Path::new("binary.dat"), None, &signal)
-        .await
-        .unwrap();
+    files
+        .call_async(|files, _| async move {
+            let signal = CancellationToken::new();
+            let text = files
+                .resolve(Path::new("utf8.txt"), None, &signal)
+                .await
+                .unwrap();
+            let binary = files
+                .resolve(Path::new("binary.dat"), None, &signal)
+                .await
+                .unwrap();
 
-    let read = files.read_text(&text, &signal).await.unwrap();
-    assert_eq!(read.text, "中\n");
-    assert_eq!(
-        files.read_text(&binary, &signal).await.unwrap_err().code,
-        FsErrorCode::NotText
-    );
-    assert_eq!(
-        files
-            .read_bytes(&binary, 2, &signal)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::TooLarge
-    );
-    assert_eq!(
-        files.read_bytes(&binary, 4, &signal).await.unwrap(),
-        [1, 0, 3, 4]
-    );
-    let intent = FsWriteIntent::ReplaceIfVersion {
-        version: read.version,
-    };
-    assert_eq!(
-        files
-            .write_text(&text, "longer", intent.clone(), &signal)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::TooLarge
-    );
-    signal.cancel();
-    assert_eq!(
-        files
-            .write_text(&text, "new", intent, &signal)
-            .await
-            .unwrap_err()
-            .code,
-        FsErrorCode::Aborted
-    );
-    assert_eq!(
-        std::fs::read_to_string(workspace.path().join("utf8.txt")).unwrap(),
-        "中\n"
-    );
+            let read = files.read_text(&text, &signal).await.unwrap();
+            assert_eq!(read.text, "中\n");
+            assert_eq!(
+                files.read_text(&binary, &signal).await.unwrap_err().code,
+                FsErrorCode::NotText
+            );
+            assert_eq!(
+                files
+                    .read_bytes(&binary, 2, &signal)
+                    .await
+                    .unwrap_err()
+                    .code,
+                FsErrorCode::TooLarge
+            );
+            assert_eq!(
+                files.read_bytes(&binary, 4, &signal).await.unwrap(),
+                [1, 0, 3, 4]
+            );
+            let intent = FsWriteIntent::ReplaceIfVersion {
+                version: read.version,
+            };
+            assert_eq!(
+                files
+                    .write_text(&text, "longer", intent.clone(), &signal)
+                    .await
+                    .unwrap_err()
+                    .code,
+                FsErrorCode::TooLarge
+            );
+            signal.cancel();
+            assert_eq!(
+                files
+                    .write_text(&text, "new", intent, &signal)
+                    .await
+                    .unwrap_err()
+                    .code,
+                FsErrorCode::Aborted
+            );
+            assert_eq!(
+                std::fs::read_to_string(workspace.path().join("utf8.txt")).unwrap(),
+                "中\n"
+            );
+        })
+        .await
+        .unwrap();
     activation.deactivate().await.unwrap();
 }

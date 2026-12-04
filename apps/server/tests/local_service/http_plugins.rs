@@ -526,9 +526,13 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
         .unwrap();
     http.ready().await.unwrap();
     assert_eq!(example.ready().await.unwrap().state, FiberState::Active);
-    let server = ctx.get::<HttpServerService>().unwrap().trace(ctx.clone()).original().clone();
-    let addr = server.0.local_addr().unwrap();
-    let (registrar, mount) = server.0.registrar().unwrap();
+    let server = ctx
+        .get::<HttpServerService>()
+        .unwrap()
+        .call(|service, _| service.0.clone())
+        .unwrap();
+    let addr = server.local_addr().unwrap();
+    let (registrar, mount) = server.registrar().unwrap();
     let webhook = Arc::new(
         ctx.plugin(
             WebhookPlugin {
@@ -547,15 +551,16 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
     edge.ready().await.unwrap();
     let builtin = ctx
         .get::<EdgeService>()
-        .unwrap().trace(ctx.clone()).original().clone()
-        .protect(Router::new().route("/edge", get_route(|| async { StatusCode::NO_CONTENT })));
-    let router = server.0.clone().with_plugin_routes(builtin);
-    let serving = tokio::spawn(async move {
-        server
-            .0
-            .serve(router, Box::pin(std::future::pending()))
-            .await
-    });
+        .unwrap()
+        .call(|edge, _| {
+            edge.protect(
+                Router::new().route("/edge", get_route(|| async { StatusCode::NO_CONTENT })),
+            )
+        })
+        .unwrap();
+    let router = server.clone().with_plugin_routes(builtin);
+    let serving =
+        tokio::spawn(async move { server.serve(router, Box::pin(std::future::pending())).await });
 
     assert!(get(addr, "/edge", "").await.starts_with("HTTP/1.1 204"));
     edge.dispose().await.unwrap();

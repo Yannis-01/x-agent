@@ -1,7 +1,7 @@
 //! 模型端口的可用性、精确身份和用量行为通过运行时公开接口验证。
 
 use codeagent_plugin_model_access::{ModelProviderPlugin, ModelProviderService};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
     KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction, ModelFailure, ModelReply,
@@ -89,12 +89,8 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
         )
         .await
         .unwrap();
-    let mounted = context
-        .reflect()
-        .get::<ModelProviderService>(ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    let original = mounted.as_ref().clone();
+    let mounted = context.get::<ModelProviderService>().unwrap();
+    let original = mounted.call(|service, _| service.clone()).unwrap();
     let invocation = CallContext::new(
         "request".into(),
         "trace".into(),
@@ -151,12 +147,14 @@ async fn model_service_preserves_ports_and_usage_and_rejects_stale_dispatch() {
     );
     assert_eq!(calls.load(Ordering::Relaxed), 2);
 
-    let replacement = context
-        .reflect()
-        .get::<ModelProviderService>(ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
-    assert!(replacement.complete(call(64), invocation).await.is_ok());
+    let replacement = context.get::<ModelProviderService>().unwrap();
+    assert!(
+        replacement
+            .call_async(|provider, _| async move { provider.complete(call(64), invocation).await })
+            .await
+            .unwrap()
+            .is_ok()
+    );
     assert_eq!(calls.load(Ordering::Relaxed), 3);
     fiber.dispose().await.unwrap();
 }

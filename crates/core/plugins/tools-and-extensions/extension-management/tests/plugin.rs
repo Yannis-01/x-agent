@@ -12,7 +12,12 @@ async fn manager_verifies_installs_and_rejects_retired_handles() {
         .spawn(PreparedPlugin::prepare(PluginManagerPlugin, HostCompatibility::default()).unwrap())
         .await
         .unwrap();
-    let service = ctx.get::<PluginManagerService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .get::<PluginManagerService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let home = tempfile::tempdir().unwrap();
     let trust = TrustedKeyRing::default();
 

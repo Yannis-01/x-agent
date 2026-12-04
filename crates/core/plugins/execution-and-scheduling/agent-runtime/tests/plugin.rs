@@ -14,7 +14,12 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
     let activation = Factory.activate(&context).await.unwrap();
     assert_eq!(activation.plugin_id(), PLUGIN_ID);
     assert_eq!(AgentRuntime::NAME, PLUGIN_ID);
-    let runtime = context.get::<AgentRuntime>().unwrap().trace(context.clone()).original().clone();
+    let runtime = context
+        .get::<AgentRuntime>()
+        .unwrap()
+        .trace(context.clone())
+        .original()
+        .clone();
     let request = RunAgentRequest::new(
         "session".into(),
         Prompt::text("hello"),

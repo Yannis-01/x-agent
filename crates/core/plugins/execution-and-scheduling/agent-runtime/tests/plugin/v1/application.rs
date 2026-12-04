@@ -15,7 +15,12 @@ async fn serves_the_original_coordinator_and_retires_old_handles() {
     assert_eq!(fiber.state().state, FiberState::Active);
 
     let session = SessionId::from("shared-coordinator-state");
-    let service = ctx.get::<AppService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .get::<AppService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert!(service.owns_state(&state));
     let held = state.lock().unwrap();
     let (send, receive) = std::sync::mpsc::channel();

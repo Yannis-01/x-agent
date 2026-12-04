@@ -94,7 +94,14 @@ async fn managed_memory_binding_supplies_context_from_its_own_store() {
         .await
         .unwrap();
     let mut state = ServerState::with_storage(store.clone());
-    state.managed_memory = Some(context.get::<MemoryService>().unwrap().trace(context.clone()).original().clone());
+    state.managed_memory = Some(
+        context
+            .get::<MemoryService>()
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
+    );
 
     let resolved = turn_memory(&state, &store).unwrap();
     let messages = model_messages(
