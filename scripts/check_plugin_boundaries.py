@@ -553,6 +553,31 @@ def block_receiver_bindings(prefix, bindings, condition_patterns):
     return bindings
 
 
+def function_type_parameters(signature):
+    """Extract type parameter names and the remaining signature."""
+    if not signature.startswith("<"):
+        return set(), signature
+    names = set()
+    delimiters = {"<": ">", "(": ")", "[": "]"}
+    stack = [">"]
+    start = 1
+    for token in re.finditer(r"->|[<>()\[\],]", signature[1:]):
+        value = token[0]
+        if len(stack) == 1 and value in {",", ">"}:
+            parameter = signature[start:1 + token.start()].strip()
+            name = re.match(r"(?:#\s*\[[^\]]*\]\s*)*(?!const\b)([A-Za-z_]\w*)", parameter)
+            if name:
+                names.add(name[1])
+            start = 1 + token.end()
+            if value == ">":
+                return names, signature[start:]
+        elif value == stack[-1]:
+            stack.pop()
+        elif value in delimiters:
+            stack.append(delimiters[value])
+    return names, ""
+
+
 def cordis_service_calls(code, roots, inherited, bindings):
     """Track Cordis receivers using local type and constructor evidence."""
     code, children = split_scopes(code)
@@ -666,17 +691,18 @@ def cordis_service_calls(code, roots, inherited, bindings):
         else:
             child, module = value
             prefix = code[:offset]
-            header = re.search(r"\bfn\s+\w+\b[^;{}]*$", prefix)
+            header = re.search(r"\bfn\s+\w+\b\s*([^;{}]*)$", prefix)
             child_bindings = {}
+            child_symbols = symbols
             if header:
-                # Generic type parameters may shadow imported Cordis type names.
-                if re.search(r"\bfn\s+\w+\s*<", header[0]):
-                    continue
+                type_parameters, signature = function_type_parameters(header[1])
+                child_symbols = {name: kind for name, kind in symbols.items()
+                                 if name not in type_parameters}
                 child_bindings = {
-                    name: type_of(path)
+                    name: child_symbols.get(re.sub(r"\s+", "", path).lstrip(":"))
                     for name, path in re.findall(
                         rf"(?:\(|,)\s*(?:mut\s+)?(\w+)\s*:\s*{RUST_REFERENCE}({RUST_PATH})\s*(?=[,)])",
-                        header[0],
+                        signature,
                     )
                 }
             else:
@@ -689,7 +715,7 @@ def cordis_service_calls(code, roots, inherited, bindings):
                             child_bindings.pop(name, None)
             violations.update(cordis_service_calls(
                 child, roots if module else roots - local_modules,
-                {} if module else symbols, {} if module else child_bindings,
+                {} if module else child_symbols, {} if module else child_bindings,
             ))
     return violations
 

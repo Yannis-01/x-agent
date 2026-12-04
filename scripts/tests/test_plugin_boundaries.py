@@ -139,6 +139,44 @@ fn other_function(ctx: &Context) { ctx.peek_service(); }
             with self.subTest(code=code):
                 self.assertEqual(CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), set())
 
+    def test_generic_functions_scan_with_visible_cordis_types(self):
+        code = """
+use cordis_rs::{Context, PluginRunContext as Run, Runtime};
+fn example<'a, F: Fn() -> Result<(u8, Run), E>, Context: Business, const N: usize>(
+    business: &Context, ctx: &'a cordis_rs::Context, run: &Run,
+) where F: Send {
+    business.try_service();
+    Context::try_service(business);
+    let copy: &Context = business;
+    copy.try_service();
+    if ready {
+        ctx.lookup_service();
+        run.peek_service();
+        let host = Runtime::new(handle);
+        host.context().lookup_service();
+    }
+}
+"""
+        self.assertEqual(
+            CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}),
+            {"lookup_service", "peek_service"},
+        )
+
+    def test_generic_shadowing_does_not_escape_the_function(self):
+        code = """
+use cordis_rs::Context as Ctx;
+fn generic<T, Ctx: Business>(ctx: &Ctx) {
+    {
+        type Alias = Ctx;
+        <Alias>::try_service(ctx);
+    }
+}
+fn unrelated<T>(ctx: &Ctx) { ctx.peek_service(); }
+"""
+        self.assertEqual(
+            CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"peek_service"},
+        )
+
     def test_nested_patterns_do_not_reuse_outer_cordis_binding(self):
         bodies = [
             "let callback = |ctx: &Business| { ctx.try_service(); };",
