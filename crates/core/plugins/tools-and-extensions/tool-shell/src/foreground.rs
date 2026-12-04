@@ -3,6 +3,7 @@ use cordis_plugin_sdk::GenerationCancellation;
 use core_contracts::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use shell_contracts::{ShellError, ShellExecutor, ShellExecutorService, ShellKind, ShellRequest};
 use std::{
     num::NonZeroUsize,
     path::PathBuf,
@@ -11,9 +12,8 @@ use std::{
 };
 use subprocess_contracts::SubprocessEnvironment;
 use tool_execution_contracts::{
-    ShellError, ShellExecutor, ShellExecutorService, ShellKind, ShellRequest, ToolBodyOutput,
-    ToolCapability, ToolDefinition, ToolExecution, ToolName, ToolRawOutput, ToolResult,
-    ToolRuntimeError,
+    ToolBodyOutput, ToolCapability, ToolDefinition, ToolExecution, ToolName, ToolRawOutput,
+    ToolResult, ToolRuntimeError,
 };
 
 fn tool_name(kind: ShellKind) -> &'static str {

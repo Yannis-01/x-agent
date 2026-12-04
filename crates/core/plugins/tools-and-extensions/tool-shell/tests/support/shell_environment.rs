@@ -1,12 +1,12 @@
 #![allow(dead_code)]
 
+use shell_contracts::ShellKind;
 use std::{
     ffi::OsString,
     path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
     time::{SystemTime, UNIX_EPOCH},
 };
-use tool_execution_contracts::ShellKind;
 
 /// Owns a freshly created directory below the crate's ignored `tmp/`.
 pub struct ShellTestDirectory {

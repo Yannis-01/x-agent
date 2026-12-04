@@ -2,10 +2,10 @@
 use crate::foreground::ShellForegroundOptions;
 use cordis_plugin_sdk::GenerationCancellation;
 use serde_json::Value;
+use shell_contracts::{ShellExecutorService, ShellKind};
 use std::sync::Arc;
 use tool_execution_contracts::{
-    ShellExecutorService, ShellKind, ToolCapability, ToolDefinition, ToolInputRewriteRegistration,
-    ToolRuntimeError,
+    ToolCapability, ToolDefinition, ToolInputRewriteRegistration, ToolRuntimeError,
 };
 pub const POWERSHELL_TOOL_NAME: &str = "PowerShell";
 pub const POWERSHELL_DEFAULT_TIMEOUT_MS: u64 = 120_000;

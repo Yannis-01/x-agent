@@ -7,6 +7,9 @@
 //! subprocess provider's host, including after a caller drops its wait.
 
 use core_contracts::CancellationToken;
+use shell_contracts::{
+    ShellError, ShellExecutor, ShellFuture, ShellKind, ShellOutcome, ShellRequest,
+};
 use std::{
     ffi::OsString,
     future::pending,
@@ -16,9 +19,6 @@ use std::{
 use subprocess_contracts::{
     SubprocessError, SubprocessExecutor, SubprocessExecutorService, SubprocessHandle,
     SubprocessOutputMode, SubprocessSpec, SubprocessStdin,
-};
-use tool_execution_contracts::{
-    ShellError, ShellExecutor, ShellFuture, ShellKind, ShellOutcome, ShellRequest,
 };
 
 /// Trusted interpreter selection. `None` makes that requested kind unavailable;
@@ -66,7 +66,7 @@ impl ShellRunControl {
     }
 }
 
-/// A real foreground [`ShellExecutor`] suitable for [`tool_execution_contracts::ShellExecutorService`].
+/// A real foreground [`ShellExecutor`] suitable for [`shell_contracts::ShellExecutorService`].
 ///
 /// This provider does not own a Cordis generation or publish a service itself.
 /// The application retains the subprocess host independently. Cancellation or a

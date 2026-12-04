@@ -6,7 +6,7 @@ mod fixture;
 mod shell_environment;
 
 use cordis_plugin_sdk::Service;
-use tool_execution_contracts::*;
+use shell_contracts::*;
 
 use fixture::*;
 

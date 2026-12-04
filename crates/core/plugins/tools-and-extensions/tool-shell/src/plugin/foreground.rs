@@ -7,11 +7,12 @@
 
 use crate::{ShellForegroundOptions, bash, powershell};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
+use shell_contracts::{ShellExecutorService, ShellKind};
 use std::sync::Arc;
 use tool_execution_contracts::{
-    ScopeKey, ShellExecutorService, ShellKind, ToolCapability, ToolCatalog, ToolInputRewriteInput,
-    ToolInputRewriteRegistration, ToolInputRewriter, ToolPolicyId, ToolRegistration,
-    ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
+    ScopeKey, ToolCapability, ToolCatalog, ToolInputRewriteInput, ToolInputRewriteRegistration,
+    ToolInputRewriter, ToolPolicyId, ToolRegistration, ToolRegistrationOptions, ToolRuntimeError,
+    ToolRuntimeService,
 };
 
 /// Trusted assembly of one foreground shell tool.

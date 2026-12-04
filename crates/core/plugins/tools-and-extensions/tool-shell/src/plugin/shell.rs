@@ -1,6 +1,7 @@
 //! Generation admission and logical call retirement over provider-owned ranges.
 use crate::{LocalShellExecutor, ShellExecutorConfig, shell::ShellRunControl};
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
+use shell_contracts::{ShellError, ShellExecutor, ShellExecutorService, ShellFuture, ShellRequest};
 use std::{
     collections::BTreeMap,
     io,
@@ -11,9 +12,6 @@ use std::{
 };
 use subprocess_contracts::SubprocessExecutorService;
 use tokio::sync::Notify;
-use tool_execution_contracts::{
-    ShellError, ShellExecutor, ShellExecutorService, ShellFuture, ShellRequest,
-};
 
 /// Trusted configuration for one published Shell generation. No product defaults.
 #[derive(Clone, Debug)]

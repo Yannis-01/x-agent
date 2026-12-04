@@ -8,6 +8,7 @@ use std::time::Duration;
 
 use codeagent_plugin_tool_shell::{BASH_TOOL_NAME, POWERSHELL_TOOL_NAME};
 use core_contracts::CancellationToken;
+use shell_contracts::*;
 use tool_execution_contracts::*;
 
 use fixture::*;

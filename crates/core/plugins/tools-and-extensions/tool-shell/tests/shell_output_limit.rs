@@ -6,7 +6,7 @@ mod fixture;
 mod shell_environment;
 
 use codeagent_plugin_tool_shell::{BASH_TOOL_NAME, POWERSHELL_TOOL_NAME};
-use tool_execution_contracts::*;
+use shell_contracts::*;
 
 use fixture::*;
 

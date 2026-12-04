@@ -16,6 +16,7 @@ use codeagent_plugin_tool_shell::{
 use cordis_plugin_sdk::*;
 use core_contracts::{CallContext, CancellationToken};
 use observability_service_contracts::OperationRecorder;
+use shell_contracts::*;
 use std::{
     num::NonZeroUsize,
     sync::{Arc, Mutex},

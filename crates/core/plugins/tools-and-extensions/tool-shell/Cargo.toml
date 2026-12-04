@@ -23,6 +23,7 @@ tokio.version = "1"
 tokio.features = ["macros", "rt", "sync", "time"]
 tool-execution-contracts.workspace = true
 subprocess-contracts.workspace = true
+shell-contracts.workspace = true
 
 [dev-dependencies]
 codeagent-plugin-local-subprocess-executor.path = "../../infrastructure/local-subprocess-executor"
