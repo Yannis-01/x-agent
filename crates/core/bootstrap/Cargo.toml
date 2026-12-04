@@ -97,8 +97,8 @@
 [ "dependencies"."codeagent-plugin-security-checks" ]
 "path" = "../plugins/agent-permissions-and-security/security-checks"
 
-[ "dependencies"."codeagent-plugin-tool-execution" ]
-"path" = "../plugins/tools-and-extensions/tool-execution"
+[ "dependencies"."codeagent-plugin-tool-runtime" ]
+"path" = "../plugins/tools-and-extensions/tool-runtime"
 
 [ "dependencies"."testcontainers" ]
 "version" = "=0.28.0"

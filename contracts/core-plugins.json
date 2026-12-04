@@ -43,10 +43,10 @@
       "delivery": "mvp"
     },
     {
-      "plugin_id": "tool_execution",
+      "plugin_id": "tool_runtime",
       "domain": "tools-and-extensions",
-      "directory": "crates/core/plugins/tools-and-extensions/tool-execution",
-      "package": "codeagent-plugin-tool-execution",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-runtime",
+      "package": "codeagent-plugin-tool-runtime",
       "delivery": "mvp"
     },
     {

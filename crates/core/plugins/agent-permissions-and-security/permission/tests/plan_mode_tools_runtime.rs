@@ -6,7 +6,7 @@ use codeagent_plugin_permission::{
     PermissionConfig,
     permission_evaluate::plan_mode_tools::{ENTER_PLAN_MODE, EXIT_PLAN_MODE},
 };
-use codeagent_plugin_tool_execution::{
+use codeagent_plugin_tool_runtime::{
     ToolRuntimeHost, ToolRuntimeLimits, ToolRuntimeProviderPlugin,
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};

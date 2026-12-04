@@ -1,23 +1,32 @@
-[ "package" ]
-"name" = "codeagent-plugin-tool-shell"
-"version" = "0.1.0"
-"edition" = "2024"
-"license" = "MIT"
+[package]
+name = "codeagent-plugin-tool-shell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
 
-[ "package"."metadata" ]
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "tool_shell"
+logical_plugins = ["tool_shell"]
+source_components = ["tool-execution"]
 
-[ "package"."metadata"."codeagent" ]
-"domain" = "tools-and-extensions"
-"plugin_id" = "tool_shell"
-"logical_plugins" = ["tool_shell"]
-"source_components" = ["tool-execution"]
+[dependencies]
+cordis-plugin-sdk.workspace = true
+core-contracts.workspace = true
+core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
+serde.version = "1"
+serde.features = ["derive"]
+serde_json.version = "1"
+shlex.version = "2"
+thiserror.version = "2"
+tokio.version = "1"
+tokio.features = ["macros", "rt", "sync", "time"]
+tool-execution-contracts.workspace = true
+subprocess-contracts.workspace = true
+shell-contracts.workspace = true
 
-[ "dependencies" ]
-"core-contracts" = { workspace = true }
-"cordis-plugin-sdk" = { workspace = true }
-"core-plugin-catalog" = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
-
-[ "dev-dependencies" ]
-"tokio" = { version = "1", features = ["macros", "rt"] }
-"serde_json" = { version = "1" }
-"tempfile" = { version = "3" }
+[dev-dependencies]
+codeagent-plugin-local-subprocess-executor.path = "../../infrastructure/local-subprocess-executor"
+codeagent-plugin-observability-service.path = "../../observability/observability-service"
+codeagent-plugin-tool-runtime.path = "../tool-runtime"
+observability-service-contracts.workspace = true

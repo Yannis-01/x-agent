@@ -1,4 +1,4 @@
-use codeagent_plugin_tool_execution::{ToolCatalog, ToolCatalogError, ToolDescriptor};
+use codeagent_plugin_tool_runtime::{ToolCatalog, ToolCatalogError, ToolDescriptor};
 use serde::Deserialize;
 
 pub struct GreetToolConfig {
