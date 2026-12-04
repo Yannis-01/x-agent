@@ -1,7 +1,7 @@
 //! 二期：规则的查询、新增和删除，入参出参与 SDK HTTP 接口 permission.rules.* 一致。
 //! 增删都写入配置文件，再按规则来源刷新内存里的规则。
 use super::SyncConfiguredPermissionRules;
-use crate::contracts::permission::PermissionFuture;
+use crate::contracts::permission::{PermissionError, PermissionFuture};
 use crate::contracts::permission_rules::{
     AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
     EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem,
@@ -31,14 +31,25 @@ impl EditConfiguredPermissionRules {
         }
     }
 
-    /// 目标工作目录：优先使用 directory；没有时使用默认工作目录。
-    // TODO(默认工作目录)：规格要求 directory 为空时取当前会话的工作目录，或用 workspace 反查，
-    // 这两种方式都还没有来源，目前退回默认工作目录。
-    fn directory(&self, directory: Option<String>) -> Option<PathBuf> {
-        directory
-            .filter(|directory| !directory.trim().is_empty())
+    /// 目标工作目录：优先使用 directory；directory 和 workspace 都没有传时使用默认工作目录。
+    ///
+    /// 只传 workspace 时返回错误：目前没有按工作空间 ID 反查目录的方法，
+    /// 与其悄悄退回到别的目录，不如明确拒绝。
+    // TODO(默认工作目录)：规格要求 directory 为空时取当前会话的工作目录，接口里目前没有会话信息。
+    fn directory(
+        &self,
+        directory: Option<String>,
+        workspace: Option<String>,
+    ) -> Result<Option<PathBuf>, PermissionError> {
+        let directory = directory.filter(|directory| !directory.trim().is_empty());
+        if directory.is_none() && workspace.is_some() {
+            return Err(PermissionError::InvalidRequest(
+                "resolving a rule request by workspace is not supported; pass directory".into(),
+            ));
+        }
+        Ok(directory
             .map(PathBuf::from)
-            .or_else(|| self.default_working_directory.clone())
+            .or_else(|| self.default_working_directory.clone()))
     }
 
     /// 写入配置后由配置变更通知负责刷新；这里再刷新一次，保证调用返回时规则已经生效。
@@ -60,7 +71,7 @@ impl EditPermissionRules for EditConfiguredPermissionRules {
         request: AddPermissionRuleRequest,
     ) -> PermissionFuture<'_, AddPermissionRuleReceipt> {
         Box::pin(async move {
-            let directory = self.directory(request.directory.clone());
+            let directory = self.directory(request.directory.clone(), request.workspace.clone())?;
             let source = request.source;
             let rule = self
                 .writer
@@ -78,7 +89,7 @@ impl EditPermissionRules for EditConfiguredPermissionRules {
         request: DeletePermissionRuleRequest,
     ) -> PermissionFuture<'_, bool> {
         Box::pin(async move {
-            let directory = self.directory(request.directory.clone());
+            let directory = self.directory(request.directory.clone(), request.workspace.clone())?;
             let source = request.source;
             let deleted = self
                 .writer
@@ -93,7 +104,7 @@ impl EditPermissionRules for EditConfiguredPermissionRules {
         query: ListPermissionRulesQuery,
     ) -> PermissionFuture<'_, Vec<PermissionRuleItem>> {
         Box::pin(async move {
-            let directory = self.directory(query.directory);
+            let directory = self.directory(query.directory, query.workspace)?;
             self.writer
                 .list_permission_rules(directory.as_deref(), query.behavior)
                 .await
