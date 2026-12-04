@@ -26,7 +26,10 @@ class PluginBoundaries(unittest.TestCase):
         }.items():
             path = member / relative
             path.parent.mkdir(exist_ok=True)
-            path.write_text(f"fn example() {{ {call}; }}", encoding="utf-8")
+            path.write_text(
+                f"use cordis_plugin_sdk::Context; fn example(ctx: &Context) {{ {call}; }}",
+                encoding="utf-8",
+            )
         problems = CHECKER.check_boundaries(root)
         self.assertEqual(sum("unsupported Cordis v0.3 service API" in item for item in problems), 4)
         self.assertTrue(all(any(relative in item for item in problems) for relative in (
@@ -40,9 +43,158 @@ class PluginBoundaries(unittest.TestCase):
         )
         tests = root / "apps/host/tests"
         tests.mkdir()
-        (tests / "plugin.rs").write_text("fn test() { ctx.try_service::<Tools>(); }", encoding="utf-8")
-        self.assertTrue(any("unsupported Cordis v0.3 service API try_service" in item
-                            for item in CHECKER.check_boundaries(root)))
+        (tests / "plugin.rs").write_text("""
+use framework as cordis;
+use cordis::Runtime as Host;
+fn test(handle: Handle) {
+    let host = Host::new(handle);
+    let ctx = host.context();
+    ctx.try_service::<Tools>();
+}
+""", encoding="utf-8")
+        (root / "apps/host/src/lib.rs").write_text("""
+mod framework {
+    pub struct Context;
+    impl Context {
+        pub fn peek_service(&self) {}
+    }
+}
+struct Context;
+impl Context {
+    fn try_service(&self) {}
+    fn lookup_service(&self) {}
+    fn peek_service(&self) {}
+}
+fn example(ctx: Context) {
+    ctx.try_service();
+    ctx.lookup_service();
+    Context::peek_service(&ctx);
+    framework::Context::peek_service(&framework::Context);
+}
+""", encoding="utf-8")
+        self.assertEqual(
+            CHECKER.check_boundaries(root),
+            [
+                "apps/host/tests/plugin.rs: unsupported Cordis v0.3 service API try_service; "
+                "use get with call/call_async, or explicit directory reflection"
+            ],
+        )
+
+    def test_cordis_import_does_not_attribute_other_receivers_to_cordis(self):
+        code = """
+use cordis_rs::Context as CordisContext;
+use business::Context;
+fn example(ctx: &CordisContext, other: &Context) {
+    other.lookup_service();
+    Context::try_service(other);
+    {
+        let ctx = other;
+        ctx.peek_service();
+    }
+    ctx.lookup_service();
+    let ctx = other;
+    ctx.try_service();
+}
+fn other_function(ctx: &Context) { ctx.peek_service(); }
+"""
+        self.assertEqual(
+            CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"lookup_service"},
+        )
+
+    def test_known_cordis_receiver_types_and_aliases_remain_rejected(self):
+        cases = [
+            "use cordis_rs::Context; fn f(ctx: &Context) { ctx.lookup_service::<Tools>(); }",
+            "fn f(ctx: &cordis_rs::Context) { ctx.try_service::<Tools>(); }",
+            "use cordis_rs::{Context as Ctx}; type Alias = Ctx; "
+            "fn f(ctx: &Alias) { <Alias>::peek_service::<Tools>(ctx); }",
+            "use cordis_rs::*; fn f(ctx: &Context) { Context::lookup_service::<Tools>(ctx); }",
+            "extern crate framework as cordis; use cordis::Runtime as Host; "
+            "fn f() { let host = Host::new(handle); "
+            "let ctx = host.context(); let copy = ctx.clone(); copy.try_service::<Tools>(); }",
+            "use cordis_plugin_sdk::PluginRunContext; "
+            "fn f(ctx: PluginRunContext) { ctx.peek_service::<Tools>(); }",
+            "use cordis_plugin_sdk::PluginRunContext as Run; "
+            "fn f(ctx: Run) { ctx.context().root().clone().lookup_service::<Tools>(); }",
+            "use cordis_rs::Context; "
+            "fn f(ctx: &Context) { let callback = || ctx.lookup_service::<Tools>(); }",
+        ]
+        roots = {"cordis_rs", "cordis_plugin_sdk", "framework"}
+        for code in cases:
+            with self.subTest(code=code):
+                self.assertTrue(CHECKER.cordis_service_calls(code, roots, {}, {}))
+
+    def test_unknown_and_non_cordis_receivers_are_not_guessed(self):
+        cases = [
+            "fn f() { ctx.lookup_service::<Tools>(); }",
+            "use business::Context; fn f(ctx: &Context) { ctx.try_service(); }",
+            "use cordis_rs::Context as Ctx; "
+            "fn f(ctx: &Business) { ctx.peek_service(); Business::lookup_service(ctx); }",
+            "mod cordis_rs { pub struct Context; } "
+            "fn f(ctx: cordis_rs::Context) { ctx.lookup_service(); }",
+            "use cordis_rs::Context; fn f() { struct Context; "
+            "impl Context { fn peek_service(&self) {} } Context::peek_service(&Context); }",
+            "use cordis_rs::Context; fn f<Context>(ctx: Context) { ctx.lookup_service(); }",
+        ]
+        for code in cases:
+            with self.subTest(code=code):
+                self.assertEqual(CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), set())
+
+    def test_nested_patterns_do_not_reuse_outer_cordis_binding(self):
+        bodies = [
+            "let callback = |ctx: &Business| { ctx.try_service(); };",
+            "let callback = |ctx| { ctx.try_service(); };",
+            "let callback = |ctx: &Business| ctx.try_service();",
+            "let callback = move |ctx| ctx.try_service();",
+            "for ctx in items { ctx.try_service(); }",
+            "if let Some(ctx) = item { ctx.try_service(); }",
+            "match item { Some(ctx) => { ctx.try_service(); }, None => {} }",
+        ]
+        for body in bodies:
+            code = "use cordis_rs::Context; fn f(ctx: &Context) { " + body + " ctx.lookup_service(); }"
+            with self.subTest(body=body):
+                self.assertEqual(
+                    CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"lookup_service"},
+                )
+
+    def test_nested_local_cordis_evidence_is_still_checked(self):
+        code = """
+use cordis_rs::Context;
+fn f() {
+    if condition {
+        let ctx: Context = make_context();
+        ctx.peek_service::<Tools>();
+    }
+}
+"""
+        self.assertEqual(CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"peek_service"})
+
+    def test_destructuring_and_deferred_initialization_discard_receiver_assumptions(self):
+        bodies = [
+            "let (ctx, _) = business_pair; ctx.try_service();",
+            "let Business { ctx } = business; ctx.peek_service();",
+            "let Some(ctx) = item else { return; }; ctx.lookup_service();",
+            "let ctx; ctx = business; ctx.lookup_service();",
+        ]
+        for body in bodies:
+            code = "use cordis_rs::Context; fn f(ctx: &Context) { " + body + " }"
+            with self.subTest(body=body):
+                self.assertEqual(CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), set())
+
+    def test_business_service_calls_are_allowed_with_a_normal_cordis_dependency(self):
+        root = self.fixture(
+            'cordis-plugin-sdk = { git="ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag="v0.3.0" }'
+        )
+        source = root / "crates/core/plugins/context-management/consumer/src/lib.rs"
+        source.write_text("""
+use cordis_plugin_sdk::Context as CordisContext;
+use business::Context;
+fn example(business: &Context) {
+    business.lookup_service();
+    business.try_service();
+    Context::peek_service(business);
+}
+""", encoding="utf-8")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
 
     def test_service_migration_examples_in_comments_and_literals_are_allowed(self):
         root = self.fixture(
@@ -50,11 +202,12 @@ class PluginBoundaries(unittest.TestCase):
         )
         source = root / "crates/core/plugins/context-management/consumer/src/lib.rs"
         source.write_text('''
+use cordis_plugin_sdk::Context;
 // ctx.lookup_service::<Tools>()
 /* ctx.try_service::<Tools>() /* nested */ */
 const OLD: &str = "ctx.peek_service::<Tools>()";
 const RAW: &str = r#"Context::lookup_service::<Tools>(&ctx)"#;
-fn example() { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visibility); }
+fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visibility); }
 ''', encoding="utf-8")
         self.assertEqual(CHECKER.check_boundaries(root), [])
 
