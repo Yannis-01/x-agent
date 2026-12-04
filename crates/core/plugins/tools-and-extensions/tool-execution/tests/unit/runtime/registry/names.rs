@@ -1,10 +1,10 @@
 use super::super::LocalToolRegistry;
 use core_contracts::*;
-use tool_execution_contracts::*;
 use std::{
     num::NonZeroUsize,
     sync::{Arc, Weak, mpsc},
 };
+use tool_execution_contracts::*;
 
 struct Captured {
     registry: Weak<LocalToolRegistry>,

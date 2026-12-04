@@ -54,7 +54,7 @@ fn exhausted_registration_and_view_counters_never_partially_mutate_or_publish() 
     );
     let options = || {
         ToolRegistrationOptions::new(
-    ToolRegistrationOwner::new(),
+            ToolRegistrationOwner::new(),
             ToolSourceId::new("opaque").unwrap(),
         )
     };

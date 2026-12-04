@@ -1,6 +1,6 @@
 use super::*;
-use tool_execution_contracts::ToolExecutionRegistration;
 use tool_execution_contracts::ToolExecutionBinding;
+use tool_execution_contracts::ToolExecutionRegistration;
 
 pub(crate) struct ExecutionEntry {
     pub(crate) registration: ToolExecutionRegistration,
@@ -16,11 +16,11 @@ impl LocalToolRegistry {
         binding: ToolExecutionBinding,
         capacity: usize,
     ) -> Result<ToolExecutionRegistration, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Register,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                ));
         let result = (|| {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
@@ -52,11 +52,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolExecutionRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Unregister,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Unregister,
+                ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;

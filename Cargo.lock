@@ -1449,6 +1449,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "observability-service-contracts",
  "serde_json",
  "skill-command-contracts",
  "tempfile",

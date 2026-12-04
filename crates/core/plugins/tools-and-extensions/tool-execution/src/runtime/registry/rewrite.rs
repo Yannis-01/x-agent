@@ -1,6 +1,6 @@
 use super::*;
-use tool_execution_contracts::ToolInputRewriteRegistration;
 use tool_execution_contracts::ToolInputRewriteBinding;
+use tool_execution_contracts::ToolInputRewriteRegistration;
 
 pub(crate) struct RewriteEntry {
     pub(crate) registration: ToolInputRewriteRegistration,
@@ -12,11 +12,11 @@ impl LocalToolRegistry {
         binding: ToolInputRewriteBinding,
         capacity: usize,
     ) -> Result<ToolInputRewriteRegistration, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Register,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                ));
         let result = (|| {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
@@ -47,11 +47,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolInputRewriteRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Unregister,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Unregister,
+                ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;

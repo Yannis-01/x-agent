@@ -1,6 +1,6 @@
 use super::*;
-use tool_execution_contracts::ToolAskRegistration;
 use tool_execution_contracts::ToolAskBinding;
+use tool_execution_contracts::ToolAskRegistration;
 
 pub(crate) struct AskEntry {
     pub(crate) registration: ToolAskRegistration,
@@ -16,11 +16,11 @@ impl LocalToolRegistry {
         binding: ToolAskBinding,
         capacity: usize,
     ) -> Result<ToolAskRegistration, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Register,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Register,
+                ));
         let result = (|| {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
@@ -51,11 +51,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolAskRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation = self
-            .diagnostics
-            .root(observability_service_contracts::OperationKind::Registry(
-                observability_service_contracts::RegistryOperation::Unregister,
-            ));
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Registry(
+                    observability_service_contracts::RegistryOperation::Unregister,
+                ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;

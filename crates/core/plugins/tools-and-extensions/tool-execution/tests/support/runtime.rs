@@ -1,6 +1,6 @@
 #![allow(dead_code)]
-use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::ServiceVisibility;
+use cordis_plugin_sdk::sdk::PropertyContextExt;
 #[path = "observation.rs"]
 mod observation;
 #[path = "output.rs"]
@@ -10,7 +10,6 @@ use codeagent_plugin_tool_execution::{
 };
 use cordis_plugin_sdk::*;
 use core_contracts::*;
-use tool_execution_contracts::*;
 use observability_service_contracts::OperationRecorder;
 pub use observation::test_recorder;
 pub use output::{raw_text, text_descriptor};
@@ -22,6 +21,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use tool_execution_contracts::*;
 
 pub fn limits(capacity: usize) -> ToolRuntimeLimits {
     ToolRuntimeLimits {
@@ -114,7 +114,12 @@ impl Fixture {
             .spawn(PreparedPlugin::prepare(ToolRuntimeProviderPlugin, host.clone()).unwrap())
             .await
             .unwrap();
-        let service = context.reflect().get::<ToolRuntimeService>(ServiceVisibility::Published).ok().flatten().unwrap();
+        let service = context
+            .reflect()
+            .get::<ToolRuntimeService>(ServiceVisibility::Published)
+            .ok()
+            .flatten()
+            .unwrap();
         Self {
             runtime,
             context,

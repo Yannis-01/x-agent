@@ -1,12 +1,12 @@
 //! Finite failure seam for a panic escaping the actual owned future's Drop.
 //! Real SDK-contained callback/destructor panics are covered separately.
-use cordis_plugin_sdk::sdk::PropertyContextExt;
-use cordis_plugin_sdk::ServiceVisibility;
 use super::*;
 use crate::runtime_unit_support::limits;
 use codeagent_plugin_observability_service::{
     OperationRecordLimits, OperationRecordsHost, OperationRecordsPlugin,
 };
+use cordis_plugin_sdk::ServiceVisibility;
+use cordis_plugin_sdk::sdk::PropertyContextExt;
 use observability_service_contracts::OperationQueryService;
 use std::{num::NonZeroUsize, sync::atomic::AtomicUsize};
 struct PanicsOnDrop(Arc<AtomicUsize>);
@@ -42,7 +42,12 @@ async fn owned_future_panic_is_observed_after_drop_and_does_not_skip_permit_rele
         .plugin(OperationRecordsPlugin, recording.clone())
         .await
         .unwrap();
-    let query = context.reflect().get::<OperationQueryService>(ServiceVisibility::Published).ok().flatten().unwrap();
+    let query = context
+        .reflect()
+        .get::<OperationQueryService>(ServiceVisibility::Published)
+        .ok()
+        .flatten()
+        .unwrap();
     let authority = ToolAuthority::new();
     let host = super::super::owner::ToolRuntimeHost::new(
         authority.verifier(),

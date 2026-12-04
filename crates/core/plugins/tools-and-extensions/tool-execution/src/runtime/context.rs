@@ -1,8 +1,8 @@
 //! One bounded data collector; no message-role or external persistence policy.
 use super::{owner::ToolRuntimeLimits, schema::within_limits};
-use tool_execution_contracts::ToolRuntimeError;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
+use tool_execution_contracts::ToolRuntimeError;
 
 struct State {
     sealed: bool,

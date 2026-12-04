@@ -1,4 +1,4 @@
 //! 逻辑插件身份；Cordis 组件的 Service 名不是额外的插件 ID。
 pub const DESCRIPTOR: &core_contracts::plugin_descriptor::LogicalPluginDescriptor =
-    &core_plugin_catalog::BUILTIN_PLUGINS[8];
+    &core_plugin_catalog::BUILTIN_PLUGINS[42];
 pub const PLUGIN_ID: &str = DESCRIPTOR.plugin_id;
