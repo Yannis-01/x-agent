@@ -10,7 +10,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
     pin::Pin,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::Ordering},
 };
 
 type DispatchFuture<'a> =
@@ -80,6 +80,10 @@ impl State {
 
 pub struct SlashCommandRegistry {
     state: Mutex<State>,
+    /// 已被接纳、处理程序尚未结束的调用数量，见 `InFlight`。
+    in_flight: std::sync::atomic::AtomicUsize,
+    /// 有调用结束时唤醒正在等待的退役。
+    drained: tokio::sync::Notify,
 }
 
 impl Default for SlashCommandRegistry {
@@ -92,6 +96,8 @@ impl SlashCommandRegistry {
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State::default()),
+            in_flight: std::sync::atomic::AtomicUsize::new(0),
+            drained: tokio::sync::Notify::new(),
         }
     }
 
@@ -197,6 +203,8 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
     ) -> DispatchFuture<'a> {
         // 在锁内解析出 handler，然后在运行用户代码之前释放锁，
         // 这样 handler 就可以自由地注册或分发其他命令。
+        // 这次调用已被接纳：记入在途数量，退役时要等它结束。计数在锁内
+        // 增加，与退役时“关上接纳”的时刻互斥，所以退役看到的数量是准确的。
         let resolved = self.lock().and_then(|state| {
             // 退役后不再受理新调用：已经拿到服务引用的调用方仍然能调用到这里，
             // 而注册表里的条目在退役时已经全部摘除，这里给出明确的原因。
@@ -210,24 +218,46 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
                 Some(primary) => primary.as_str(),
                 None => name,
             };
-            state
+            let handler = state
                 .entries
                 .get(primary)
                 .map(|entry| entry.handler.clone())
-                .ok_or_else(|| SlashCommandError::Unknown(name.to_owned()))
+                .ok_or_else(|| SlashCommandError::Unknown(name.to_owned()))?;
+            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            Ok(handler)
         });
         Box::pin(async move {
             let handler = resolved?;
+            // 处理程序由这个 Future 持有，在锁外运行。守卫保证无论它正常结束、
+            // 返回错误还是被取消，在途数量都会减回去并唤醒正在等待的退役。
+            let _call = InFlight(self);
             handler.execute(raw_args, context).await
         })
     }
 
-    fn retire(&self) {
-        // 在锁内只摘除条目；它们要等锁释放后才销毁，详见 `State::remove`。
-        let retired = match self.lock() {
-            Ok(mut state) => state.retire(),
-            Err(_) => return,
-        };
-        drop(retired);
+    fn retire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        Box::pin(async move {
+            // 先摘除条目并关上接纳：此后不会再有调用被记入在途数量。
+            let retired = match self.lock() {
+                Ok(mut state) => state.retire(),
+                Err(_) => return,
+            };
+            drop(retired);
+            // 再等已经在执行的处理程序结束。它们由各自调用方的 Future 持有，
+            // 这里只能等数量归零，不能也不应取消它们。
+            while self.in_flight.load(Ordering::SeqCst) > 0 {
+                self.drained.notified().await;
+            }
+        })
+    }
+}
+
+/// 一次在途调用：离开作用域时把在途数量减回去，并唤醒正在等待的退役。
+struct InFlight<'a>(&'a SlashCommandRegistry);
+
+impl Drop for InFlight<'_> {
+    fn drop(&mut self) {
+        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
+        self.0.drained.notify_one();
     }
 }

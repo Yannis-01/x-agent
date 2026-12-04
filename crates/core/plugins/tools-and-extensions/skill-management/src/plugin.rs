@@ -43,6 +43,9 @@ impl Plugin for SkillPlugin {
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
+        // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
+        // 的所有权，之后就不能再从这里复制了。
+        let catalogue = catalog.clone();
         // 只有当注册表已经发布时才贡献 `/<skillname>`。
         // 轮询任务持有同步器，因而持有所有注册句柄：
         // 释放插件时会取消该任务，句柄随之 drop，
@@ -74,6 +77,16 @@ impl Plugin for SkillPlugin {
                 })
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
         }
+        // 退役目录：撤销它改写启停状态的资格。目录的句柄可能仍被调用方持有，
+        // 它的内存里是一份旧的禁用集合，仍允许写入的话会覆盖新一代目录已经
+        // 写入状态文件的状态。这一步不依赖斜杠注册表是否存在。
+        let cancellation = context.cancellation();
+        context
+            .spawn_task(async move {
+                cancellation.cancelled().await;
+                catalogue.retire();
+            })
+            .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
         Ok(())
     }
 }

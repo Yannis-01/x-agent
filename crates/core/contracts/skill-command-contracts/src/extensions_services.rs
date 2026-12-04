@@ -79,6 +79,12 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
     /// 清理中注销它。
     fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
+    /// 退役这份目录：之后它不再允许改写启停状态。
+    ///
+    /// 发布目录的插件在退役时要调用它。目录的句柄可能仍被调用方持有，而它的
+    /// 内存里保留着一份旧的禁用集合；如果仍然允许它写入，就会把新一代目录
+    /// 已经写入状态文件的状态整份覆盖。读取不受影响。重复调用是安全的。
+    fn retire(&self);
 }
 
 #[derive(Clone)]
@@ -87,6 +93,11 @@ pub struct SkillCatalogService(Arc<dyn SkillCatalogBackend>);
 impl SkillCatalogService {
     pub fn new(backend: impl SkillCatalogBackend) -> Self {
         Self(Arc::new(backend))
+    }
+
+    /// 退役这份目录。见 [`SkillCatalogBackend::retire`]。
+    pub fn retire(&self) {
+        self.0.retire();
     }
 
     pub fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError> {

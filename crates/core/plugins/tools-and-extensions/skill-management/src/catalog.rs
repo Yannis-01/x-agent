@@ -190,13 +190,28 @@ struct RegisteredSkillProvider {
 /// 在锁内复制出来的一份 Provider 引用，按裁决顺序排列。
 type ProviderRefs = Vec<(ExtensionProviderId, Arc<dyn SkillProvider>)>;
 
+/// 禁用状态与目录的写入资格，由同一把锁保护。
+///
+/// `retired` 与 `names` 放在一起，是为了让“撤销旧代次的写入资格”和“旧代次
+/// 正在进行的写入”互斥：目录退役时，任何已经开始的写入都已经结束，之后
+/// 开始的写入都会看到 `retired` 并被拒绝。
+#[derive(Default)]
+struct DisabledState {
+    names: BTreeSet<String>,
+    /// 这份目录所属的代次已经退役，不再允许它改写状态文件。
+    ///
+    /// 退役的目录仍可能被调用方持有的句柄引用。它的内存里是一份旧的禁用
+    /// 集合；如果还允许它写入，就会把新一代目录已经确认的状态整份覆盖掉。
+    retired: bool,
+}
+
 /// 合并、可见性和渲染的所有者。重名按 scope 裁决
 /// （`Project` 胜过 `User`），再按 Provider 的 `priority()`，
 /// 最后按注册顺序。Provider 列表按该键排序，因此
 /// 第一个认识某名称的 Provider 即为胜出者。
 pub struct SkillCatalog {
     providers: Mutex<Vec<RegisteredSkillProvider>>,
-    disabled: Mutex<BTreeSet<String>>,
+    disabled: Mutex<DisabledState>,
     state_path: Option<PathBuf>,
     next_provider_id: AtomicU64,
 }
@@ -211,10 +226,13 @@ impl SkillCatalog {
     }
 
     /// 用一份已经读好的禁用集合构造目录，不再读状态文件。
-    fn with_disabled(state_path: Option<PathBuf>, disabled: BTreeSet<String>) -> Self {
+    fn with_disabled(state_path: Option<PathBuf>, names: BTreeSet<String>) -> Self {
         Self {
             providers: Mutex::new(Vec::new()),
-            disabled: Mutex::new(disabled),
+            disabled: Mutex::new(DisabledState {
+                names,
+                retired: false,
+            }),
             state_path,
             next_provider_id: AtomicU64::new(1),
         }
@@ -326,7 +344,7 @@ impl SkillCatalog {
         let mut skills: Vec<_> = merged
             .into_values()
             .map(|mut skill| {
-                skill.enabled = !disabled.contains(&skill.name);
+                skill.enabled = !disabled.names.contains(&skill.name);
                 skill
             })
             .collect();
@@ -354,7 +372,7 @@ impl SkillCatalog {
             .disabled
             .lock()
             .map_err(|_| ExtensionError::Unavailable("skill state lock is poisoned".into()))?;
-        Ok(!disabled.contains(name))
+        Ok(!disabled.names.contains(name))
     }
 }
 
@@ -423,14 +441,22 @@ impl SkillCatalogBackend for SkillCatalog {
             .disabled
             .lock()
             .map_err(|_| ExtensionError::Unavailable("skill state lock is poisoned".into()))?;
-        let previous = disabled.clone();
-        if enabled {
-            disabled.remove(name);
-        } else {
-            disabled.insert(name.to_owned());
+        // 退役的目录不再有写入资格。它的内存里是一份旧的禁用集合，写回去会把
+        // 新一代目录已经确认的状态整份覆盖掉。检查与写入在同一把锁内，所以
+        // 它和“退役”是互斥的：退役之后开始的写入一定看得到 `retired`。
+        if disabled.retired {
+            return Err(ExtensionError::Unavailable(
+                "skill catalogue is retired".to_owned(),
+            ));
         }
-        if let Err(error) = write_disabled(self.state_path.as_deref(), &disabled) {
-            *disabled = previous;
+        let previous = disabled.names.clone();
+        if enabled {
+            disabled.names.remove(name);
+        } else {
+            disabled.names.insert(name.to_owned());
+        }
+        if let Err(error) = write_disabled(self.state_path.as_deref(), &disabled.names) {
+            disabled.names = previous;
             return Err(error);
         }
         drop(disabled);
@@ -439,6 +465,14 @@ impl SkillCatalogBackend for SkillCatalog {
         // 会返回 NotFound，而磁盘上的状态其实已经改变。
         summary.enabled = enabled;
         Ok(summary)
+    }
+
+    fn retire(&self) {
+        // 在与写入相同的锁内撤销写入资格。取得这把锁时，任何已经开始的
+        // 写入都已经结束；之后开始的写入会看到标记并被拒绝。
+        if let Ok(mut disabled) = self.disabled.lock() {
+            disabled.retired = true;
+        }
     }
 
     fn register_provider(

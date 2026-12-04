@@ -30,11 +30,12 @@ impl Plugin for SlashCommandPlugin {
         context.provide(Arc::new(registry.clone()))?;
         // 撤回服务发布只能让新的调用方找不到服务；已经拿到服务引用的调用方
         // 仍然可以调用，贡献方手里的注册句柄也仍然有效。所以取消时显式退役
-        // 注册表：之后它不再受理新的注册和调用，已有的注册全部摘除。
+        // 注册表：之后它不再受理新的注册和调用，已有的注册全部摘除，并且等
+        // 已经开始执行的处理程序结束后才算退役完成。
         let cancellation = context.cancellation();
         context.spawn_task(async move {
             cancellation.cancelled().await;
-            registry.retire();
+            registry.retire().await;
         })?;
         Ok(())
     }

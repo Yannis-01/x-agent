@@ -14,6 +14,8 @@ core-contracts = { workspace = true }
 skill-command-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
+# `Notify`: retiring the registry waits for in-flight handlers to finish.
+tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt"] }

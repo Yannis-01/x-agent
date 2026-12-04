@@ -86,13 +86,18 @@ pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
     /// 只有当该名称仍属于 `generation` 这一代注册时才更新；名称已被别的注册
     /// 占用时返回 `false`，调用方据此决定是否重新注册。
     fn update_description(&self, name: &str, generation: u64, description: &str) -> bool;
-    /// 退役这份注册表：之后不再受理新的注册和调用，已有的注册全部摘除。
+    /// 退役这份注册表：之后不再受理新的注册和调用，已有的注册全部摘除，
+    /// 并等已经被接纳的调用结束。
     ///
     /// 发布服务的插件在退役时要调用它。撤回服务发布只能让新的调用方找不到
     /// 服务，已经拿到服务引用的调用方仍然可以调用，贡献方手里的注册句柄也
     /// 仍然有效；不退役的话，这份注册表会在插件停止后继续受理新调用。
+    ///
+    /// 摘除条目并不会让已经开始执行的处理程序停下来：它们由各调用方的 Future
+    /// 持有。所以本方法在关闭接纳之后会等待这些处理程序结束，返回时可以确认
+    /// 没有任何处理程序仍在运行。它不会取消这些调用。
     /// 重复调用是安全的。
-    fn retire(&self);
+    fn retire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
     fn list(&self) -> Vec<SlashCommandDescriptor>;
     fn dispatch<'a>(
         &'a self,
@@ -218,9 +223,10 @@ impl SlashCommandRegistryService {
         })
     }
 
-    /// 退役这份注册表。见 [`SlashCommandRegistryBackend::retire`]。
-    pub fn retire(&self) {
-        self.0.retire();
+    /// 退役这份注册表，等待已被接纳的调用结束。见
+    /// [`SlashCommandRegistryBackend::retire`]。
+    pub async fn retire(&self) {
+        self.0.retire().await;
     }
 
     pub fn list(&self) -> Vec<SlashCommandDescriptor> {

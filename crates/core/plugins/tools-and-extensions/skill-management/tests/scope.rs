@@ -354,3 +354,49 @@ fn unregistering_a_provider_that_owns_another_registration_does_not_deadlock() {
     }));
     assert_eq!(catalog.load("owner").unwrap(), "Owner again.");
 }
+
+#[test]
+fn a_retired_catalogue_cannot_overwrite_the_state_a_newer_one_wrote() {
+    // A catalogue that has been retired may still be referenced through a
+    // handle a caller holds. Its memory holds an older copy of the disabled
+    // set; if it could still write, it would replace the whole state file and
+    // undo what the newer catalogue has already persisted.
+    let user = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let state = user.path().join("skills.json");
+    write(user.path(), "first", "First.");
+    write(user.path(), "second", "Second.");
+    let config = || codeagent_plugin_skill_management::SkillConfig {
+        user_root: user.path().to_owned(),
+        project_root: project.path().to_owned(),
+        state_path: Some(state.clone()),
+        max_file_bytes: 64 * 1024,
+    };
+    let old = SkillCatalogService::new(SkillCatalog::load(&config()).unwrap());
+    let new = SkillCatalogService::new(SkillCatalog::load(&config()).unwrap());
+
+    // The newer catalogue disables a skill; that reaches the state file.
+    new.set_enabled("first", false).unwrap();
+    assert!(fs::read_to_string(&state).unwrap().contains("first"));
+
+    // The old catalogue is retired. Writing through it is now refused, so the
+    // newer catalogue's state survives.
+    old.retire();
+    let refused = old.set_enabled("second", false);
+    assert!(
+        matches!(refused, Err(ExtensionError::Unavailable(ref reason)) if reason.contains("retired")),
+        "{refused:?}"
+    );
+    let persisted = fs::read_to_string(&state).unwrap();
+    assert!(persisted.contains("first"), "{persisted}");
+    assert!(
+        !persisted.contains("second"),
+        "the refused write must not land: {persisted}"
+    );
+
+    // Reading through the retired catalogue still works, and the newer
+    // catalogue can keep writing.
+    assert!(old.list().is_ok());
+    new.set_enabled("first", true).unwrap();
+    assert!(!fs::read_to_string(&state).unwrap().contains("first"));
+}

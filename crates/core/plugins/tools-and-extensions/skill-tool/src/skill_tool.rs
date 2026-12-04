@@ -76,6 +76,9 @@ pub fn describe() -> String {
 enum Owner {
     Skill,
     Command,
+    /// The registry holds no record for the name, so neither side is known
+    /// to own it and the catalogues decide with a fallback between them.
+    Unassigned,
 }
 
 /// Decide the owner of a name the way the context listing does.
@@ -86,6 +89,12 @@ enum Owner {
 /// source of truth here. It is not inferred from the description text: a skill
 /// and a command may share a description, and a description can change on its
 /// own, both of which would make a description comparison pick the wrong side.
+///
+/// A record is kept even after the asset behind it is deleted, until the next
+/// synchroniser pass. While it stands it is honoured: a name recorded as a
+/// command is loaded from the command catalogue only, so a deleted command
+/// reports "not found" instead of silently returning a same-named skill's
+/// body, which is not what the listing showed.
 ///
 /// A name the registry does not hold (for example a disabled skill, which is
 /// not registered) is left to the catalogues, which report the precise reason.
@@ -98,42 +107,56 @@ fn owner_of(sources: &Sources, name: &str) -> Owner {
     if sources.commands.is_none() {
         return Owner::Skill;
     }
+    // Without a registry nothing records which side owns a name, so no side
+    // is known to own it. The catalogues then decide, command catalogue first
+    // with a fallback to the skill catalogue: that is the tool's own rule
+    // ("a command wins") when no listing says otherwise.
     let Some(registry) = &sources.registry else {
-        return Owner::Command;
+        return Owner::Unassigned;
     };
     match registry.origin_of(name) {
         Some(skill_command_contracts::SlashCommandOrigin::Skill) => Owner::Skill,
-        // A registered command, an unregistered name, or a command from another
-        // plugin: the catalogues decide, with the command catalogue first.
-        _ => Owner::Command,
+        Some(skill_command_contracts::SlashCommandOrigin::Command) => Owner::Command,
+        // Not registered, or registered by another plugin whose assets the
+        // tool does not serve: no side is known to own the name.
+        _ => Owner::Unassigned,
     }
 }
 
 /// Resolve `name` to a body from the skill and command catalogues.
 fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
-    // 只有命令目录明确回答“没有这个名称”时才回退到技能目录。其他失败
-    // （目录不可用、资产被锁定）必须原样返回：静默回退会让模型收到另一份
-    // 指令，而列表里描述的却是另一项。
-    let load_command = |sources: &Sources| match &sources.commands {
-        Some(commands) => match commands.load(name) {
-            Ok(body) => Ok(body),
-            Err(ExtensionError::NotFound(_)) => match &sources.skills {
-                Some(skills) => skills.load(name),
-                None => Err(ExtensionError::NotFound(name.to_owned())),
-            },
-            Err(error) => Err(error),
-        },
-        None => match &sources.skills {
-            Some(skills) => skills.load(name),
-            None => Err(ExtensionError::NotFound(name.to_owned())),
-        },
-    };
+    let not_found = || Err(ExtensionError::NotFound(name.to_owned()));
     match owner_of(sources, name) {
-        Owner::Command => load_command(sources),
-        Owner::Skill => sources.skills.as_ref().map_or_else(
-            || Err(ExtensionError::NotFound(name.to_owned())),
-            |skills| skills.load(name),
-        ),
+        // The name is a command's: only the command catalogue may answer, and
+        // whatever it says is returned as is. Falling through to the skill
+        // catalogue here would hand back a same-named skill's body once the
+        // command is deleted, while the listing still shows the command.
+        Owner::Command => match &sources.commands {
+            Some(commands) => commands.load(name),
+            None => not_found(),
+        },
+        // The name is a skill's, for the same reason.
+        Owner::Skill => match &sources.skills {
+            Some(skills) => skills.load(name),
+            None => not_found(),
+        },
+        // No side is known to own the name: the catalogues decide, with the
+        // command catalogue first and a fallback to the skill catalogue only
+        // on an explicit "not found". Any other failure is returned as is.
+        Owner::Unassigned => match &sources.commands {
+            Some(commands) => match commands.load(name) {
+                Ok(body) => Ok(body),
+                Err(ExtensionError::NotFound(_)) => match &sources.skills {
+                    Some(skills) => skills.load(name),
+                    None => not_found(),
+                },
+                Err(error) => Err(error),
+            },
+            None => match &sources.skills {
+                Some(skills) => skills.load(name),
+                None => not_found(),
+            },
+        },
     }
 }
 

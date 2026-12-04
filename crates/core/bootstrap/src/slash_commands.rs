@@ -112,14 +112,7 @@ pub(crate) async fn execute_command(
         .await
     {
         Ok(result) => result,
-        Err(error) => {
-            // 分发失败时，如果调用方带了幂等键，这个请求可能已经成功提交过
-            // （响应丢失后重试），只是资产随后被删除或改名，才分发不到。
-            // 这时按幂等键查一次已有的回执，查到就返回它。
-            return replayed_submit(&state, &identity, &request, session_id)
-                .await
-                .unwrap_or_else(|| command_error(error));
-        }
+        Err(error) => return command_error(error),
     };
     match result {
         SlashCommandResult::Text(content) => Json(SlashCommandExecuteResponse {
@@ -175,49 +168,6 @@ pub(crate) async fn execute_command(
             submit_result(admission, content).await
         }
     }
-}
-
-/// 分发失败后，按调用方给的幂等键查一次已经提交的 Turn。
-///
-/// 返回 `Some(response)` 表示接纳层确认这个幂等键对应一个已提交的 Turn，
-/// `response` 就是它的回执；`None` 表示没有这样的 Turn，或者调用方没有
-/// 提供幂等键，又或者接纳层无法确认，这时调用方应该得到原来的分发错误。
-///
-/// 局限：接纳层在按幂等键查询时必须同时比较提交的内容，而分发失败后资产
-/// 的内容已经取不到，所以这里只能用空内容去查。资产仍在、只是内容变化了
-/// 的情况下取不回回执，资产被删除时同样取不回；要彻底解决，需要接纳层
-/// 提供一种只按幂等键查询的方式。
-async fn replayed_submit(
-    state: &ServerState,
-    identity: &RequestIdentity,
-    request: &SlashCommandExecuteBody,
-    session_id: Option<String>,
-) -> Option<Response> {
-    let key = request
-        .idempotency_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())?;
-    let session_id = session_id?;
-    let admission = crate::turns::execute_submit(
-        state,
-        identity,
-        session_id,
-        SubmitTurnRequest {
-            request_id: key.to_owned(),
-            idempotency_key: key.to_owned(),
-            // 占位内容：资产已经分发不到，无法还原当时提交的正文。
-            input: String::new(),
-            branch_id: None,
-            model: None,
-            client_capabilities: Vec::new(),
-        },
-    );
-    let (parts, body) = admission.into_parts();
-    if !parts.status.is_success() {
-        return None;
-    }
-    Some(Response::from_parts(parts, body))
 }
 
 /// 把一次 Turn 接纳的结果整理成斜杠命令的响应。

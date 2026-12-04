@@ -215,7 +215,15 @@ fn truncate(content: &str) -> (String, bool) {
         // 这一行连同它的换行符。
         let line_chars = line.chars().count();
         if chars + line_chars > DETAIL_CHAR_LIMIT {
-            return (content[..offset].to_owned(), true);
+            // 这一行放不下：在它内部按字符边界截取还能放下的部分。
+            // 直接返回到上一行末尾为止的内容是不够的，第一行就超长时
+            // 那样会返回空正文，整份内容都丢失。
+            let room = DETAIL_CHAR_LIMIT - chars;
+            let cut = line
+                .char_indices()
+                .nth(room)
+                .map_or(line.len(), |(index, _)| index);
+            return (content[..offset + cut].to_owned(), true);
         }
         offset += line.len();
         chars += line_chars;

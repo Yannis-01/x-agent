@@ -341,7 +341,7 @@ async fn a_retired_registry_takes_no_new_registration_or_call() {
     let registration = service
         .register("skills", "list skills", &[], Arc::new(Echo("skills")))
         .unwrap();
-    service.retire();
+    service.retire().await;
 
     // No new registrations.
     assert!(
@@ -363,5 +363,80 @@ async fn a_retired_registry_takes_no_new_registration_or_call() {
     drop(registration);
     assert!(service.list().is_empty());
     // Retiring twice is safe.
-    service.retire();
+    service.retire().await;
+}
+
+/// A handler that signals when it has started and then waits until the test
+/// releases it, so a call can be kept in flight for as long as the test needs.
+struct Gated {
+    started: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl SlashCommandHandler for Gated {
+    fn execute<'a>(
+        &'a self,
+        _raw_args: &'a str,
+        _context: &'a SlashCommandContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>
+    {
+        Box::pin(async move {
+            self.started.notify_one();
+            self.release.notified().await;
+            self.finished
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(SlashCommandResult::Text("done".into()))
+        })
+    }
+}
+
+#[tokio::test]
+async fn retiring_waits_for_a_call_that_is_already_running() {
+    // Removing the registry's entries does not stop a handler that has already
+    // started: it is kept alive by the caller's future. Retire therefore closes
+    // admission and then waits until every accepted call has finished, so when
+    // it returns no handler is still running.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _registration = service
+        .register(
+            "slow",
+            "waits for the test",
+            &[],
+            Arc::new(Gated {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                finished: Arc::clone(&finished),
+            }),
+        )
+        .unwrap();
+
+    // Admit one call and wait until its handler has actually started. A future
+    // does nothing until it is polled, so without this wait retire would run
+    // before the call was ever admitted and find nothing to wait for.
+    let context = context();
+    let call = service.dispatch("slow", "", &context);
+    tokio::pin!(call);
+    tokio::select! {
+        () = started.notified() => {}
+        result = &mut call => panic!("the call finished before it was released: {result:?}"),
+    }
+
+    // Retire must not complete while the handler is still running.
+    let retiring = service.retire();
+    tokio::pin!(retiring);
+    tokio::select! {
+        () = &mut retiring => panic!("retire returned while a handler was still running"),
+        () = tokio::task::yield_now() => {}
+    }
+    assert!(!finished.load(std::sync::atomic::Ordering::SeqCst));
+
+    // Let the handler finish; then both the call and retire complete.
+    release.notify_one();
+    assert_eq!(call.await.unwrap(), SlashCommandResult::Text("done".into()));
+    retiring.await;
+    assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
 }
