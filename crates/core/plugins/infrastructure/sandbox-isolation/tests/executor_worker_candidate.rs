@@ -1,5 +1,6 @@
 //! 使用真实的进程内 Worker RPC 验证探测和切流之间的边界。
 
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_configuration_and_feature_flags::ConfigManager;
 use codeagent_plugin_extension_management::{
     LoadRequest, PluginIdentity, PluginManifest, PluginRouter, RouteError, VerifiedPlugin,

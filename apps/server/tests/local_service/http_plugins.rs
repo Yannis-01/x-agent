@@ -393,7 +393,7 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
         .unwrap();
     http.ready().await.unwrap();
     assert_eq!(example.ready().await.unwrap().state, FiberState::Active);
-    let server = ctx.lookup_service::<HttpServerService>().unwrap();
+    let server = ctx.get::<HttpServerService>().unwrap().trace(ctx.clone()).original().clone();
     let addr = server.0.local_addr().unwrap();
     let (registrar, mount) = server.0.registrar().unwrap();
     let webhook = Arc::new(
@@ -413,8 +413,8 @@ async fn retiring_edge_leaves_an_independent_http_route_on_the_same_listener() {
     let edge = ctx.plugin(EdgePlugin, ()).await.unwrap();
     edge.ready().await.unwrap();
     let builtin = ctx
-        .lookup_service::<EdgeService>()
-        .unwrap()
+        .get::<EdgeService>()
+        .unwrap().trace(ctx.clone()).original().clone()
         .protect(Router::new().route("/edge", get_route(|| async { StatusCode::NO_CONTENT })));
     let router = server.0.clone().with_plugin_routes(builtin);
     let serving = tokio::spawn(async move {

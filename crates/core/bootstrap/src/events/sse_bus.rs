@@ -203,7 +203,7 @@ fn sse_response(stream: impl axum::response::IntoResponse) -> Response {
 }
 
 async fn check_scope(
-    bus: &sdk_integration_contracts::services::sse_event::SseEventBusService,
+    bus: &codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService,
     query: &EventStreamQuery,
 ) -> Option<Response> {
     match bus

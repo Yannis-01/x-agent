@@ -4,6 +4,7 @@
 mod execution;
 mod execution_limits;
 mod execution_ports;
+mod turn_machine;
 #[cfg(feature = "cordis")]
 pub use crate::v1::plugin::agent_loop as plugin;
 
@@ -26,7 +27,7 @@ pub use execution_ports::{
 
 pub use core_contracts::{Budget, KernelError};
 
-pub use core_contracts::TurnMachine;
+pub use turn_machine::TurnMachine;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/v1/agent_loop/tests.rs"]

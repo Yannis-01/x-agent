@@ -316,7 +316,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
                     execution.push_message(KernelMessage::ToolCall(call.clone()))?;
                     execution
                         .turn
-                        .budget
                         .consume_tool_call()
                         .map_err(|error| execution.error(error.category()))?;
                     pending = Some((call, None));
@@ -352,7 +351,6 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
             .map_err(|category| execution.error(category))?;
         execution
             .turn
-            .budget
             .consume_step()
             .map_err(|error| execution.error(error.category()))?;
         let budget = execution.turn.budget;

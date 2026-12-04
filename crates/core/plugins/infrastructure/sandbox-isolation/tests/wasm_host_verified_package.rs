@@ -1,5 +1,6 @@
 //! 在 WASM 加载边界使用真实签名包验证身份、能力和资源上限。
 
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::{
     CapabilityDecl, HostCompatibility, PluginManifest, TrustedKeyRing, VerifiedPluginPackage,
     verify_zip_package, zip_signing_payload,

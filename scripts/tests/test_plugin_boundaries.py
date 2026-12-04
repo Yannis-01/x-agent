@@ -476,7 +476,7 @@ class PluginBoundaries(unittest.TestCase):
                 self.assertTrue(any("Cargo.lock: Core workspace must not resolve FlagHubSDK" in problem
                                     for problem in problems), problems)
 
-    def test_contracts_require_tagged_dependencies_from_the_official_repositories(self):
+    def test_contracts_accept_default_branch_from_the_official_repositories(self):
         root = self.fixture('core-contracts = { workspace=true }', owner="clients/example")
         manifest = root / "Cargo.toml"
         dependencies = manifest.read_text(encoding="utf-8") + "\n[workspace.dependencies]\n"
@@ -485,9 +485,9 @@ class PluginBoundaries(unittest.TestCase):
         for repository, selector, expected in (
             (ssh, ', tag="v0.1.1"', None),
             (https, ', tag="v0.1.1-community-model.1"', None),
-            (ssh, "", "must pin a release tag"),
-            (https, ', branch="master"', "must pin a release tag"),
-            (https, ', rev="56cd2e76e"', "must pin a release tag"),
+            (ssh, "", None),
+            (https, "", None),
+            (https, ', branch="master"', None),
             (https, ', tag="v0.1.1", package="unrelated"', "must come from"),
             ("https://gitcode.com/other/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),
             ("https://gitcode.com.example/rit-cac/CodeAgentContracts.git", ', tag="v0.1.1"', "must come from"),

@@ -5,8 +5,9 @@ use crate::wasm_host::{
     WasmLimits,
 };
 use agent_runtime_health::RuntimeHealthPolicy;
+use agent_plugin_package::HostCompatibility;
 use plugin_framework_contracts::plugin_management::{
-    CapabilityDecl, HostCompatibility, PluginIdentity, ResourceLimits, RuntimeKind,
+    CapabilityDecl, PluginIdentity, ResourceLimits, RuntimeKind,
 };
 use std::{
     collections::BTreeMap,

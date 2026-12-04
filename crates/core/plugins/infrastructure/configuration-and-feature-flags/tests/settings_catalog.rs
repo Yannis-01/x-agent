@@ -1,3 +1,4 @@
+use codeagent_plugin_configuration_and_feature_flags::settings::validate_registered_fields;
 use codeagent_plugin_configuration_and_feature_flags::settings::catalog::{
     FieldCatalog, SchemaKind, merge_layer,
 };

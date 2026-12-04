@@ -15,7 +15,7 @@ use core_contracts::sse_event::{
     EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
     is_streaming_event_type,
 };
-use sdk_integration_contracts::services::sse_event::SseEventBusBackend;
+use super::service::SseEventBusBackend;
 use std::{
     collections::HashMap,
     sync::{
@@ -45,7 +45,7 @@ pub struct EventBusOptions {
 
 /// SSE 事件总线。
 ///
-/// 对外经 `sdk_integration_contracts::services::sse_event::SseEventBusService` 端口
+/// 对外经 `super::SseEventBusService` 端口
 /// 消费（平台内部槽）；HTTP 流经 `super::sse_stream` 工厂订阅；领域事件经
 /// `super::mapping` 映射汇入。总线不反向依赖任何业务域。
 pub struct EventBus {

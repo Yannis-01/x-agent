@@ -1,5 +1,6 @@
 //! 执行真实签名排序组件。错误回执进入健康窗口，原检索顺序仍可安全交付。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use crate::wasi_tool::memory::seed_memory;
 use core_bootstrap::WasiMemoryBinding;

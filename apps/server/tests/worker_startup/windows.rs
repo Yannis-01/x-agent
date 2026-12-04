@@ -1,3 +1,5 @@
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };

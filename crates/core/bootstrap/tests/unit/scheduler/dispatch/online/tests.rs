@@ -14,7 +14,7 @@ async fn mounted_provider(tools: Vec<TextOperation>) -> (LoopbackModelService, F
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context.lookup_service::<LoopbackModelService>().unwrap();
+    let service = context.get::<LoopbackModelService>().unwrap().trace(context.clone()).original().clone();
     (service.as_ref().clone(), fiber)
 }
 

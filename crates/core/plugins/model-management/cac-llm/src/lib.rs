@@ -5,7 +5,9 @@ mod descriptor;
 mod https;
 mod inference;
 mod legacy_stream_projection;
+mod model_registry;
 mod plugin;
+mod prepared_call;
 mod transport;
 
 pub use catalog::catalog_candidates;
@@ -14,3 +16,17 @@ pub use https::{HttpsCodecRegistry, HttpsModelGateway, HttpsModelProtocol, Https
 pub use inference::{CodecRegistry, ScopedModelRuntime, StreamObserver};
 pub use plugin::{CacLlmPlugin, CatalogConfig, CatalogPlugin, Factory, ProviderRegistration};
 pub use transport::HTTPS_MODEL_REQUEST_TARGET;
+
+/// Build a model catalog for a host with preconfigured adapter instances.
+pub fn model_catalog(
+    default: core_contracts::ModelRef,
+    providers: Vec<core_contracts::ModelProviderInfo>,
+    routes: std::collections::BTreeMap<
+        core_contracts::ModelRef,
+        std::sync::Arc<dyn core_contracts::ModelAdapter>,
+    >,
+) -> model_access_contracts::services::LlmRuntime {
+    model_access_contracts::services::LlmRuntime::new(std::sync::Arc::new(
+        model_registry::ModelRegistry::new(default, providers, routes),
+    ))
+}
