@@ -27,6 +27,10 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
             assert_eq!(RequestOverrides::current().max_output_tokens, None);
             assert_eq!(request.remaining_cost_micros, 23);
             Box::pin(futures_util::stream::iter([
+                ModelChunk::BlockStart(core_contracts::ModelStreamHeader {
+                    message_id: Some("upstream-request".into()),
+                    model_id: Some("upstream-model".into()),
+                }),
                 ModelChunk::TextDelta {
                     block_index: 0,
                     text: "partial".into(),
@@ -73,6 +77,12 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     input.purpose = CallPurpose::Primary;
     input.params.max_tokens = Some(11);
     let mut stream = prepared.stream(input);
+    let Some(Chunk::BlockStart(header)) = stream.next().await else {
+        panic!("expected an upstream message header");
+    };
+    assert_eq!(header.model_request_id.as_deref(), Some("upstream-request"));
+    assert_eq!(header.resolved_model_id, "upstream-model");
+    assert_eq!(header.logical_model_id.as_deref(), Some("model"));
     assert!(matches!(
         stream.next().await,
         Some(Chunk::TextDelta { block_index: 0, text }) if text == "partial"

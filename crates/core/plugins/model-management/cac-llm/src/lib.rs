@@ -12,5 +12,7 @@ pub use catalog::catalog_candidates;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use https::{HttpsCodecRegistry, HttpsModelGateway, HttpsModelProtocol, HttpsModelProvider};
 pub use inference::{CodecRegistry, ScopedModelRuntime, StreamObserver};
-pub use plugin::{CacLlmPlugin, CatalogConfig, CatalogPlugin, Factory, ProviderRegistration};
+pub use plugin::{
+    CacLlmPlugin, CatalogConfig, CatalogPlugin, Factory, LlmRuntimePlugin, ProviderRegistration,
+};
 pub use transport::HTTPS_MODEL_REQUEST_TARGET;

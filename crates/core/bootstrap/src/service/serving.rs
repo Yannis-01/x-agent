@@ -22,7 +22,7 @@ use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
-use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
+use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin};
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     SettingsPaths, storage::FileTarget,
@@ -33,6 +33,7 @@ use codeagent_plugin_model_custom::{
 };
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use core_contracts::ModelRef;
+use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::services::LlmRuntime;
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
@@ -336,6 +337,14 @@ impl LocalService {
                 return Err(error);
             }
         };
+        if let Err(error) = self
+            .runtime
+            .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
+            .await
+        {
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();

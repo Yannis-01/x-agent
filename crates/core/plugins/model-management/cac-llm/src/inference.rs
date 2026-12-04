@@ -422,6 +422,7 @@ fn stream_route(
                 .min(turn.map_or(u64::MAX, |budget| budget.tokens)),
             remaining_cost_micros: turn.map_or(0, |budget| budget.cost_micros),
         };
+        let generation = route.publication_revision();
         let source = dispatch_bound(route, request, context, signal, Some(call.signal), turn.is_none());
         let mut source = match turn.and_then(|budget| budget.observe) {
             Some(observe) => observe(source),
@@ -430,15 +431,20 @@ fn stream_route(
         let mut completed = BTreeMap::new();
         while let Some(chunk) = overrides.scope(source.next()).await {
             match chunk {
-                ModelChunk::BlockStart(header) => yield Chunk::BlockStart(BlockHeader {
-                    attempt_id: 1,
-                    model_request_id: header.message_id,
-                    generation: None,
-                    resolved_model_id: model.model_id.clone(),
-                    resolved_model_name: None,
-                    logical_model_id: None,
-                    logical_model_name: None,
-                }),
+                ModelChunk::BlockStart(header) => {
+                    let resolved_model_id = header.model_id.unwrap_or_else(|| model.model_id.clone());
+                    let logical_model_id = (resolved_model_id != model.model_id)
+                        .then(|| model.model_id.clone());
+                    yield Chunk::BlockStart(BlockHeader {
+                        attempt_id: 1,
+                        model_request_id: header.message_id,
+                        generation,
+                        resolved_model_id,
+                        resolved_model_name: None,
+                        logical_model_id,
+                        logical_model_name: None,
+                    });
+                }
                 ModelChunk::TextDelta { block_index, text } => {
                     yield Chunk::TextDelta { block_index, text };
                 }

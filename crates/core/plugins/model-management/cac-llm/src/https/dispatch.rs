@@ -279,24 +279,25 @@ impl HttpsModelProvider {
                             Err(mut failure) => {
                                 if builtin {
                                     failure =
-                                        model_inference_support::protocol_failure(failure.category)
-                                            .with_usage(usage);
+                                        model_inference_support::protocol_failure(failure.category);
                                 }
-                                if let Some(status) = status {
-                                    failure = failure.with_upstream_status(status);
-                                }
-                                break ModelChunk::Finish(Err(failure));
+                                break ModelChunk::Finish(Err(decoded_failure(
+                                    failure, status, usage,
+                                )));
                             }
                         },
                         Some(Err(failure)) => {
-                            break ModelChunk::Finish(Err(preserve_status(
-                                failure.terminal,
+                            break ModelChunk::Finish(Err(decoded_failure(
+                                failure.terminal.into_kernel_failure(),
                                 status,
+                                usage,
                             )));
                         }
                         None => {
-                            break ModelChunk::Finish(Err(ModelFailure::from_detail(
-                                ModelFailureDetail::Truncated,
+                            break ModelChunk::Finish(Err(decoded_failure(
+                                ModelFailure::from_detail(ModelFailureDetail::Truncated),
+                                status,
+                                usage,
                             )));
                         }
                     }
@@ -338,7 +339,11 @@ fn kernel_chunk(
             }
         }
         Chunk::Finish(finish) => ModelChunk::Finish(match finish {
-            Err(failure) => Err(preserve_status(failure, status)),
+            Err(failure) => Err(decoded_failure(
+                failure.into_kernel_failure(),
+                status,
+                usage,
+            )),
             Ok(reply) => {
                 let mut text = String::new();
                 let mut tool = None;
@@ -393,6 +398,18 @@ fn validate_tool(
 fn preserve_status(mut failure: CallFailure, status: Option<u16>) -> ModelFailure {
     failure.status_code = failure.status_code.or(status);
     failure.into_kernel_failure()
+}
+
+fn decoded_failure(
+    mut failure: ModelFailure,
+    status: Option<u16>,
+    usage: Option<ModelUsage>,
+) -> ModelFailure {
+    if let (None, Some(status)) = (failure.upstream_status(), status) {
+        failure = failure.with_upstream_status(status);
+    }
+    let known = failure.usage.or(usage);
+    failure.with_usage(known)
 }
 
 fn map_send_failure(codec: &dyn ProtocolCodec, failure: SendFailure) -> ModelFailure {

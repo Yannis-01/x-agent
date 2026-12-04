@@ -692,6 +692,17 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
 async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
     use model_access_contracts::inference as api;
 
+    const RECEIPT: api::ModelUsage = api::ModelUsage {
+        input_tokens: 1,
+        output_tokens: 2,
+        cached_input_tokens: 0,
+        cost_micros: 0,
+    };
+    const FINAL_RECEIPT: api::ModelUsage = api::ModelUsage {
+        output_tokens: 3,
+        ..RECEIPT
+    };
+
     struct FixtureCodec(api::ProtocolProfile);
 
     impl api::ProtocolCodec for FixtureCodec {
@@ -739,6 +750,23 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         ) -> api::AdapterChunkStream {
             Box::pin(frames.frames.map(|frame| {
                 let frame = frame.ok().unwrap();
+                match frame.event.as_deref() {
+                    Some("usage") => return Ok(api::Chunk::Usage(RECEIPT)),
+                    Some("failed") => {
+                        let mut failure = api::CallFailure::from(ErrorCategory::Unavailable);
+                        if frame.data == b"final_receipt" {
+                            failure.usage = Some(FINAL_RECEIPT);
+                        }
+                        return Ok(api::Chunk::Finish(Err(failure)));
+                    }
+                    Some("decode_error") => {
+                        return Err(api::AttemptFailure {
+                            terminal: ErrorCategory::Unavailable.into(),
+                            advice: api::RetryAdvice::default(),
+                        });
+                    }
+                    _ => {}
+                }
                 assert_eq!(frame.event.as_deref(), Some("answer"));
                 let text = String::from_utf8(frame.data).unwrap();
                 Ok(api::Chunk::Finish(Ok(api::ModelReply {
@@ -747,12 +775,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                         citations: None,
                         cache_control: None,
                     }],
-                    usage: api::ModelUsage {
-                        input_tokens: 1,
-                        output_tokens: 2,
-                        cached_input_tokens: 0,
-                        cost_micros: 0,
-                    },
+                    usage: RECEIPT,
                     finish: api::StopReason::EndTurn,
                 })))
             }))
@@ -784,11 +807,18 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 if body["target"] == "blocked" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "fixture failure").into_response();
                 }
-                (
-                    [(header::CONTENT_TYPE, EVENT_STREAM)],
-                    "event: answer\ndata: fixture output\n\n",
-                )
-                    .into_response()
+                let event_stream = match body["target"].as_str().unwrap() {
+                    "truncated" => "event: usage\ndata: receipt\n\n",
+                    "failed" => "event: usage\ndata: receipt\n\nevent: failed\ndata: failed\n\n",
+                    "final_receipt" => {
+                        "event: usage\ndata: receipt\n\nevent: failed\ndata: final_receipt\n\n"
+                    }
+                    "decode_error" => {
+                        "event: usage\ndata: receipt\n\nevent: decode_error\ndata: failed\n\n"
+                    }
+                    _ => "event: answer\ndata: fixture output\n\n",
+                };
+                ([(header::CONTENT_TYPE, EVENT_STREAM)], event_stream).into_response()
             },
         ),
     );
@@ -830,7 +860,14 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 .build(),
         );
     let messages = [KernelMessage::User("hello".into())];
-    for (model, succeeds) in [("allowed", true), ("blocked", false)] {
+    for model in [
+        "allowed",
+        "blocked",
+        "truncated",
+        "failed",
+        "final_receipt",
+        "decode_error",
+    ] {
         let provider = gateway.model(model.into()).unwrap();
         let request = KernelModelRequest {
             messages: &messages,
@@ -847,17 +884,31 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         let chunks: Vec<_> = ModelAdapter::stream(&provider, request, context)
             .collect()
             .await;
-        if succeeds {
-            assert!(
+        match model {
+            "allowed" => assert!(
                 matches!(chunks.as_slice(), [ModelChunk::Finish(Ok(reply))]
                 if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "fixture output")),
                 "{chunks:?}"
-            );
-        } else {
-            assert!(
+            ),
+            "blocked" => assert!(
                 matches!(chunks.as_slice(), [ModelChunk::Finish(Err(failure))]
                 if failure.category == ErrorCategory::Validation && failure.upstream_status() == Some(503))
-            );
+            ),
+            _ => {
+                let [ModelChunk::Finish(Err(failure))] = chunks.as_slice() else {
+                    panic!("expected a terminal failure for {model}, got {chunks:?}");
+                };
+                let expected = if model == "final_receipt" {
+                    FINAL_RECEIPT
+                } else {
+                    RECEIPT
+                };
+                assert_eq!(failure.usage, Some(expected), "{model}");
+                assert_eq!(failure.upstream_status(), Some(200), "{model}");
+                if model == "truncated" {
+                    assert_eq!(failure.public_code(), "truncated");
+                }
+            }
         }
     }
     let provider = gateway.model("retired".into()).unwrap();

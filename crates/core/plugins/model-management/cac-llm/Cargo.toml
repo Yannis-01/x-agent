@@ -12,7 +12,9 @@ logical_plugins = ["cac_llm"]
 async-stream = "0.3"
 cordis-plugin-sdk = { workspace = true }
 core-contracts = { workspace = true }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 futures-util = "0.3"
+model-selection-contracts = { workspace = true }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "time"] }
 
