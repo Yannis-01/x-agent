@@ -226,11 +226,16 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
             self.in_flight.fetch_add(1, Ordering::SeqCst);
             Ok(handler)
         });
+        // 守卫必须在计数增加之后立即创建，而不是等到这个 Future 第一次被轮询：
+        // 调用方可能在轮询之前就丢弃它，那时计数已经加了，却没有任何东西会把它
+        // 减回去，退役就会一直等待。守卫跟着 Future 一起被丢弃时会把计数减回去；
+        // Future 从未被创建（解析失败）时没有计数需要减。
+        let call = resolved.as_ref().ok().map(|_| InFlight(self));
         Box::pin(async move {
             let handler = resolved?;
             // 处理程序由这个 Future 持有，在锁外运行。守卫保证无论它正常结束、
             // 返回错误还是被取消，在途数量都会减回去并唤醒正在等待的退役。
-            let _call = InFlight(self);
+            let _call = call;
             handler.execute(raw_args, context).await
         })
     }
@@ -245,6 +250,10 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
             drop(retired);
             // 再等已经在执行的处理程序结束。它们由各自调用方的 Future 持有，
             // 这里只能等数量归零，不能也不应取消它们。
+            //
+            // 每次醒来都重新读取计数：`notified()` 之后的调用如果在订阅之前就
+            // 已经把计数减到零并发出通知，这次通知不会被收到，所以醒来后必须
+            // 自己再检查一次，而不是假定计数仍然大于零。
             while self.in_flight.load(Ordering::SeqCst) > 0 {
                 self.drained.notified().await;
             }
@@ -258,6 +267,8 @@ struct InFlight<'a>(&'a SlashCommandRegistry);
 impl Drop for InFlight<'_> {
     fn drop(&mut self) {
         self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
-        self.0.drained.notify_one();
+        // 唤醒所有等待者，而不是只唤醒一个：可能有多个退役在同时等待，只唤醒
+        // 一个的话，其余的会一直挂起。
+        self.0.drained.notify_waiters();
     }
 }

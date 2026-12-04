@@ -440,3 +440,87 @@ async fn retiring_waits_for_a_call_that_is_already_running() {
     retiring.await;
     assert!(finished.load(std::sync::atomic::Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn a_dispatch_future_dropped_before_it_is_polled_does_not_block_retiring() {
+    // A call is counted as in flight when its future is created. If the guard
+    // that undoes the count were only created once the future is polled, a
+    // future dropped before its first poll would leave the count raised for
+    // ever and retiring would wait for a handler that never ran.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let _registration = service
+        .register("skills", "list skills", &[], Arc::new(Echo("skills")))
+        .unwrap();
+
+    // Create the call and drop it without ever polling it.
+    drop(service.dispatch("skills", "", &context()));
+
+    // Retiring must still complete: nothing is actually running.
+    let retiring = service.retire();
+    tokio::pin!(retiring);
+    tokio::select! {
+        () = &mut retiring => {}
+        () = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+            panic!("retiring never completed: the dropped call was still counted as in flight")
+        }
+    }
+}
+
+#[tokio::test]
+async fn every_retiring_waiter_is_released_when_the_last_call_ends() {
+    // More than one caller may be waiting for the registry to drain. When the
+    // last in-flight call ends, all of them must be woken; waking only one
+    // would leave the others waiting for ever.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let _registration = service
+        .register(
+            "slow",
+            "waits for the test",
+            &[],
+            Arc::new(Gated {
+                started: Arc::clone(&started),
+                release: Arc::clone(&release),
+                finished: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }),
+        )
+        .unwrap();
+
+    // One call, in flight. The call must be polled for its handler to start,
+    // so waiting for the "started" signal and polling the call are driven
+    // together; waiting for the signal alone would never let the call run.
+    let context = context();
+    let call = service.dispatch("slow", "", &context);
+    tokio::pin!(call);
+    tokio::select! {
+        () = started.notified() => {}
+        result = &mut call => panic!("the call finished before it was released: {result:?}"),
+    }
+
+    // Two waiters, both waiting for the call to end.
+    let first = service.retire();
+    let second = service.retire();
+    tokio::pin!(first, second);
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+        // Poll both waiters so they reach the point where they are waiting.
+        tokio::select! {
+            () = &mut first => panic!("the first retire returned while a handler was still running"),
+            () = tokio::task::yield_now() => {}
+        }
+        tokio::select! {
+            () = &mut second => panic!("the second retire returned while a handler was still running"),
+            () = tokio::task::yield_now() => {}
+        }
+    }
+
+    release.notify_one();
+    call.await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        first.await;
+        second.await;
+    })
+    .await
+    .expect("both waiters must be released when the last call ends");
+}

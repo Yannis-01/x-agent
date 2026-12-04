@@ -105,6 +105,13 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
 pub fn read_frontmatter_file(path: &Path, max_bytes: usize) -> Result<Frontmatter, AssetError> {
     let max_bytes = max_bytes.clamp(1, DEFAULT_MAX_FILE_BYTES);
     let mut file = fs::File::open(path).map_err(AssetError::Io)?;
+    // 只读取普通文件。FIFO（命名管道）、设备等特殊文件不在这里处理：在 Unix
+    // 上打开一个没有写入端的 FIFO 会一直等待，大小上限和下面的读取循环都
+    // 轮不到执行；读设备则可能读不到尽头。路径在扫描时被并发替换成特殊文件
+    // 的情况也由这一步拒绝，因为检查的是打开后的文件本身，而不是路径。
+    if !file.metadata().map_err(AssetError::Io)?.is_file() {
+        return Err(AssetError::NotRegularFile);
+    }
     let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
     // 读取上限比允许的大小多一个字节：读到 `max_bytes + 1` 字节即说明超限。
     let limit = max_bytes.saturating_add(1);

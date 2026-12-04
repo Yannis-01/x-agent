@@ -40,6 +40,19 @@ impl Plugin for CommandPlugin {
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        // 先为“退役目录”的任务留一份目录句柄：下面的同步任务会取得 `catalog`
+        // 的所有权，之后就不能再从这里复制了。
+        let catalogue = catalog.clone();
+        // 退役目录：撤销它删除文件的资格。目录的句柄可能仍被调用方持有，而
+        // 新一代的目录正在使用同一个目录下的资产，旧句柄如果还能删除文件，
+        // 就会把新一代正在使用的资产删掉。这一步不依赖斜杠注册表是否存在。
+        let cancellation = context.cancellation();
+        context
+            .spawn_task(async move {
+                cancellation.cancelled().await;
+                catalogue.retire();
+            })
+            .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
         if let Ok(registry) =
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()

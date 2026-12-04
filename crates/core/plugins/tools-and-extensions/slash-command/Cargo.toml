@@ -18,4 +18,5 @@ cordis-plugin-sdk = { workspace = true }
 tokio = { version = "1", features = ["sync"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt"] }
+# `time`: the draining tests bound how long they are willing to wait.
+tokio = { version = "1", features = ["macros", "rt", "time"] }

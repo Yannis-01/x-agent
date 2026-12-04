@@ -164,11 +164,18 @@ fn reading_a_file_stops_at_the_size_limit() {
         Err(AssetError::TooLarge)
     ));
 
-    // Non-files and missing files are ordinary I/O errors, not panics.
-    assert!(matches!(
-        read_frontmatter_file(dir.path(), 1024),
-        Err(AssetError::Io(_))
-    ));
+    // Only regular files are read. A directory is refused before any read is
+    // attempted: on Unix it opens and is then rejected as "not a regular file";
+    // on Windows opening it already fails, which surfaces as an I/O error.
+    // Either way nothing is read. The same check rejects FIFOs and devices,
+    // which on Unix can block or never reach an end when read.
+    let directory = read_frontmatter_file(dir.path(), 1024).unwrap_err();
+    assert!(
+        matches!(directory, AssetError::NotRegularFile | AssetError::Io(_)),
+        "a directory must be refused, got {directory:?}"
+    );
+    assert_eq!(AssetError::NotRegularFile.reason(), "not_regular_file");
+    // Missing files are ordinary I/O errors, not panics.
     assert!(matches!(
         read_frontmatter_file(&dir.path().join("missing.md"), 1024),
         Err(AssetError::Io(_))

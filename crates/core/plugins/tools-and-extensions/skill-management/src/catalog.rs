@@ -238,6 +238,15 @@ impl SkillCatalog {
         }
     }
 
+    /// 这份目录是否已经退役。在与退役相同的锁内读取标记。
+    fn is_retired(&self) -> Result<bool, ExtensionError> {
+        let disabled = self
+            .disabled
+            .lock()
+            .map_err(|_| ExtensionError::Unavailable("skill state lock is poisoned".into()))?;
+        Ok(disabled.retired)
+    }
+
     /// 便捷构造函数：每个 scope 一个文件系统 Provider。
     ///
     /// 先读取禁用状态，读取失败就返回错误。状态文件存在却读不出来（被占用、
@@ -410,6 +419,14 @@ impl SkillCatalogBackend for SkillCatalog {
     }
 
     fn remove_in_scope(&self, name: &str, scope: ExtensionScope) -> Result<bool, ExtensionError> {
+        // 退役的目录不再删除文件：它的句柄可能仍被调用方持有，而新一代的目录
+        // 正在使用同一个目录下的资产，旧句柄删掉它们会让新目录的资产消失。
+        // 检查与退役在同一把锁内，两者不会交错进行。
+        if self.is_retired()? {
+            return Err(ExtensionError::Unavailable(
+                "skill catalogue is retired".to_owned(),
+            ));
+        }
         // 先确定该作用域里是哪个 Provider 提供了这个技能，再让同一个 Provider
         // 删除：只有它持有资产的原生路径。该作用域里没有同名资产时返回
         // NotFound，不会退而删除另一个作用域里的副本。

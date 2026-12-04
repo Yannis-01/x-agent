@@ -168,6 +168,12 @@ pub trait CommandCatalogBackend: Send + Sync + 'static {
     /// 接入另一个命令来源。注册顺序即优先级。
     fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
+    /// 退役这份目录：之后它不再删除文件。
+    ///
+    /// 发布目录的插件在退役时要调用它。目录的句柄可能仍被调用方持有，而
+    /// 新一代的目录正在使用同一个目录下的资产；旧句柄如果还能删除文件，
+    /// 就会把新一代正在使用的资产删掉。读取不受影响。重复调用是安全的。
+    fn retire(&self);
 }
 
 #[derive(Clone)]
@@ -176,6 +182,11 @@ pub struct CommandCatalogService(Arc<dyn CommandCatalogBackend>);
 impl CommandCatalogService {
     pub fn new(backend: impl CommandCatalogBackend) -> Self {
         Self(Arc::new(backend))
+    }
+
+    /// 退役这份目录。见 [`CommandCatalogBackend::retire`]。
+    pub fn retire(&self) {
+        self.0.retire();
     }
 
     pub fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError> {

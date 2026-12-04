@@ -33,6 +33,9 @@ pub enum AssetError {
     /// 从文件路径推导出的扩展名称不合法。
     #[error("invalid extension name")]
     InvalidName,
+    /// 路径指向的不是普通文件（FIFO、目录、设备等），不读取。
+    #[error("extension path is not a regular file")]
+    NotRegularFile,
     /// 读取文件失败。
     #[error("extension file could not be read")]
     Io(#[source] std::io::Error),
@@ -47,6 +50,7 @@ impl AssetError {
             Self::InvalidFrontmatter(_) => "invalid_frontmatter",
             Self::InvalidText => "invalid_text",
             Self::InvalidName => "invalid_name",
+            Self::NotRegularFile => "not_regular_file",
             Self::Io(_) => "io",
         }
     }

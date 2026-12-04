@@ -167,6 +167,11 @@ type ProviderRefs = Vec<(ExtensionProviderId, Arc<dyn CommandProvider>)>;
 pub struct CommandCatalog {
     providers: Mutex<Vec<RegisteredCommandProvider>>,
     next_provider_id: AtomicU64,
+    /// 这份目录所属的代次已经退役，不再允许它删除文件。
+    ///
+    /// 退役的目录仍可能被调用方持有的句柄引用。新一代的目录正在使用同一个
+    /// 目录下的资产，旧句柄如果还能删除文件，就会把新目录正在使用的资产删掉。
+    retired: std::sync::atomic::AtomicBool,
 }
 
 impl CommandCatalog {
@@ -174,6 +179,7 @@ impl CommandCatalog {
         Self {
             providers: Mutex::new(Vec::new()),
             next_provider_id: AtomicU64::new(1),
+            retired: std::sync::atomic::AtomicBool::new(false),
         }
     }
 
@@ -302,6 +308,13 @@ impl CommandCatalogBackend for CommandCatalog {
     }
 
     fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
+        // 退役的目录不再删除文件：它的句柄可能仍被调用方持有，而新一代的目录
+        // 正在使用同一个目录下的资产，旧句柄删掉它们会让新目录的资产消失。
+        if self.retired.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(ExtensionError::Unavailable(
+                "command catalogue is retired".to_owned(),
+            ));
+        }
         // 先确定是哪个 Provider 提供了这个命令，再让同一个 Provider 删除：
         // 只有它持有资产的原生路径。
         let providers = self.provider_snapshot()?;
@@ -313,6 +326,11 @@ impl CommandCatalogBackend for CommandCatalog {
             }
         }
         Err(ExtensionError::NotFound(name.to_owned()))
+    }
+
+    fn retire(&self) {
+        self.retired
+            .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn register_provider(
