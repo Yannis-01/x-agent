@@ -6,13 +6,14 @@
 
 use std::{convert::Infallible, sync::Arc};
 
-use context_management_contracts::context_management::session_management::compact::CompactError;
-use context_management_contracts::services::session_management::compact::{
+use context_management_contracts::session_management::compact::CompactError;
+use context_management_contracts::session_management::service::compact::{
     CompactLlmService, CompactService,
 };
 use cordis_plugin_sdk::{
     InjectSpec, Plugin, PluginRunContext, ResourceError, Service, ServiceLookupError,
 };
+use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_llm::CompactLlm;
 
@@ -46,7 +47,9 @@ impl Plugin for CompactLlmPlugin {
 
     fn inject(&self, (): &Self::Input) -> InjectSpec {
         // 引擎注册进 compact 插槽，因此必须先等 compact 发布。
-        InjectSpec::none().require::<CompactService>()
+        InjectSpec::none()
+            .require::<CompactService>()
+            .optional::<LlmRuntimeService>()
     }
 
     async fn apply(
@@ -54,15 +57,17 @@ impl Plugin for CompactLlmPlugin {
         context: PluginRunContext,
         (): &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let compact = context.service_snapshot::<CompactService>()?;
+        let compact = context.get::<CompactService>()?;
         // 先发布服务：provide 失败时不会留下无法撤销的引擎注册。
         context.provide(Arc::new(CompactLlmService))?;
         // TODO(design): compact 的引擎槽是 OnceLock，暂不支持同代替换；热更新二次 apply
         // 会得到 EngineAlreadyRegistered，待 compact 提供代次化注册接口后消除。
         let engine = CompactLlm::new(context.clone());
         compact
-            .api
-            .register_engine(Box::new(engine))
+            .call(|service, _| service.api.register_engine(Box::new(engine)))
+            .map_err(|error| {
+                CompactLlmPluginError::Engine(CompactError::Engine(error.to_string()))
+            })?
             .map_err(CompactLlmPluginError::Engine)?;
         Ok(())
     }

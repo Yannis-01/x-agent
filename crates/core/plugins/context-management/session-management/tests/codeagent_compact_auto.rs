@@ -7,38 +7,35 @@ use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
-use context_management_contracts::context_management::BoxFuture;
-use context_management_contracts::context_management::session_management::compact::{
-    CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
-    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
-};
-use context_management_contracts::context_management::session_management::context::context_token_meter::{
+use context_management_contracts::BoxFuture;
+use context_management_contracts::context::ContextTokenMeterApi;
+use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
     NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::context_management::session_management::context::ContextTokenMeterApi;
-use context_management_contracts::context_management::session_management::compact::TokenWarningState;
-use context_management_contracts::context_management::session_management::session::{
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
+use context_management_contracts::session::service::SessionClosedEvent;
+use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
     SessionClosedPayload,
 };
-use context_management_contracts::execution_and_scheduling::agent_runtime::agentloop::{
-    QuerySource, ToolUseContext,
+use context_management_contracts::session_management::compact::TokenWarningState;
+use context_management_contracts::session_management::compact::{
+    CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
+    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
 };
-use context_management_contracts::model_management::model_access::ModelId;
-use context_management_contracts::services::session_management::agentloop::{
+use context_management_contracts::session_management::pending_deps::{
     TurnStartEvent, TurnStartPayload,
 };
-use context_management_contracts::services::session_management::compact::compact_auto::TokenWarningStateChangedEvent;
-use context_management_contracts::services::session_management::compact::{
+use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
+use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactService, CompactionEndedEvent, CompactionStartedEvent,
 };
-use context_management_contracts::services::session_management::context::ContextTokenMeterService;
-use context_management_contracts::services::session_management::session::SessionClosedEvent;
-use context_management_contracts::tools_and_extensions::tool_execution::ToolsContext;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, SessionId, TurnId};
+use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
 
 #[derive(Clone)]
 struct FakeMeter {
@@ -52,7 +49,7 @@ impl ContextTokenMeterApi for FakeMeter {
         _session_id: &SessionId,
         _messages: &[Message],
         _tools: &ToolsContext,
-        _model: &ModelId,
+        _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
         Ok(self.tokens)
@@ -61,7 +58,7 @@ impl ContextTokenMeterApi for FakeMeter {
     fn get_effective_context_window_size(
         &self,
         _session_id: &SessionId,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
         Ok(ContextWindowLimits {
             context_window: self.window,
@@ -70,26 +67,26 @@ impl ContextTokenMeterApi for FakeMeter {
         })
     }
 
-    fn estimate_text(&self, _text: &str, _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_text(&self, _text: &str, _model: &ModelRef) -> Result<u64, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
 
     fn estimate_messages(
         &self,
         _messages: &[Message],
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<u64, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
 
-    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, _tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
 
     fn estimate_attachment(
         &self,
-        _attachment: &context_management_contracts::context_management::session_management::context::context_attachments::Attachment,
-        _model: &ModelId,
+        _attachment: &context_management_contracts::context::context_attachments::Attachment,
+        _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
     }
@@ -122,7 +119,7 @@ impl ContextTokenMeterApi for FakeMeter {
     fn get_token_details(
         &self,
         _session_id: &SessionId,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<TokenDetails, MeterError> {
         Ok(TokenDetails::default())
     }
@@ -172,7 +169,7 @@ impl CompactApi for FakeCompact {
     ) -> BoxFuture<'a, Result<CompactionCommitted, CompactionFailure>> {
         self.requests.lock().unwrap().push(RequestRecord {
             trigger: request.trigger,
-            model: request.model.0,
+            model: request.model.model_id,
             instructions: request.custom_instructions,
         });
         let result = *self.result.lock().unwrap();
@@ -226,7 +223,10 @@ fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload
     TurnStartPayload {
         session_id: session.clone(),
         turn_id: TurnId::new(turn),
-        model: ModelId("model-a".to_owned()),
+        model: ModelRef {
+            provider_id: "test".to_owned(),
+            model_id: "model-a".to_owned(),
+        },
         input: "hello".to_owned(),
         tool_use_context: ToolUseContext {
             cancellation: CancellationToken::new(),

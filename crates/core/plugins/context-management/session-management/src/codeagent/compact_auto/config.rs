@@ -3,8 +3,8 @@
 //! 阈值口径按设计：自动压缩阈值默认取有效上下文窗口减 13000；百分比覆写只能下调；
 //! 告警/错误阈值各再减 20000；阻塞上限默认取窗口减 3000，可被绝对 token 覆写。
 
-use context_management_contracts::context_management::session_management::compact::TokenWarningState;
-use context_management_contracts::execution_and_scheduling::agent_runtime::agentloop::QuerySource;
+use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::session_management::compact::TokenWarningState;
 
 /// 自动压缩阈值与上下文窗口之间的保留缓冲。
 pub const AUTOCOMPACT_BUFFER_TOKENS: u64 = 13_000;

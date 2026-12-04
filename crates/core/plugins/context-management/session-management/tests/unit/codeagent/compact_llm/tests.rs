@@ -1,19 +1,17 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
-use context_management_contracts::context_management::BoxFuture;
-use context_management_contracts::context_management::session_management::compact::{
+use context_management_contracts::BoxFuture;
+use context_management_contracts::context::RequestContext;
+use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::session::{MessageId, MessageRevision};
+use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactTrigger,
 };
-use context_management_contracts::context_management::session_management::context::RequestContext;
-use context_management_contracts::context_management::session_management::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
+use core_contracts::{ModelRef, SessionId};
+use model_access_contracts::inference::{
+    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock,
 };
-use context_management_contracts::execution_and_scheduling::agent_runtime::agentloop::QuerySource;
-use context_management_contracts::model_management::model_access::ModelId;
-use context_management_contracts::tools_and_extensions::tool_execution::ToolUseId;
-use context_management_contracts::tools_and_extensions::tool_execution::ToolsContext;
-use core_contracts::SessionId;
 
 use super::*;
 use crate::codeagent::compact_llm::prompt;
@@ -23,62 +21,51 @@ fn summary_output_budget_matches_the_design() {
     assert_eq!(SUMMARY_MAX_OUTPUT_TOKENS, 20_000);
 }
 
-fn message(id: &str, role: MessageRole, text: &str) -> Message {
-    Message {
-        id: MessageId(id.to_owned()),
-        uuid: format!("uuid-{id}"),
+fn message(role: Role, text: &str) -> AdapterMessage {
+    AdapterMessage {
         role,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(text.to_owned())],
-        timestamp: "2026-12-03T00:00:00Z".to_owned(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
+        content: MessageContent::Text(text.to_owned()),
     }
 }
 
-fn tool_result(id: &str, content: &str) -> Message {
-    Message {
-        id: MessageId(id.to_owned()),
-        uuid: format!("uuid-{id}"),
-        role: MessageRole::Tool,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::ToolResult {
-            tool_use_id: ToolUseId(format!("tool-{id}")),
-            content: serde_json::Value::String(content.to_owned()),
-            is_error: false,
-        }],
-        timestamp: "2026-12-03T00:00:00Z".to_owned(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
+fn tool_result(id: &str, content: &str) -> AdapterMessage {
+    AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+            tool_use_id: id.to_owned(),
+            content: Some(MessageContent::Text(content.to_owned())),
+            is_error: Some(false),
+            cache_control: None,
+        }]),
     }
 }
 
-fn conversation() -> Vec<Message> {
+fn conversation() -> Vec<AdapterMessage> {
     vec![
-        message("m1", MessageRole::User, "first request"),
-        message("m2", MessageRole::Assistant, "first answer"),
-        message("m3", MessageRole::User, "second request"),
-        message("m4", MessageRole::Assistant, "second answer"),
+        message(Role::User, "first request"),
+        message(Role::Assistant, "first answer"),
+        message(Role::User, "second request"),
+        message(Role::Assistant, "second answer"),
     ]
 }
 
-fn request(messages: Vec<Message>) -> RequestContext {
+fn request(messages: Vec<AdapterMessage>) -> RequestContext {
     RequestContext {
         session_id: SessionId::from("session"),
         revision: MessageRevision {
             revision_id: "1".to_owned(),
         },
-        model: ModelId("test-model".to_owned()),
+        model: ModelRef {
+            provider_id: "test".to_owned(),
+            model_id: "test-model".to_owned(),
+        },
         query_source: QuerySource("repl_main_thread".to_owned()),
-        system_prompt: vec!["system instructions".to_owned()],
+        system: vec![SystemBlock {
+            text: "system instructions".to_owned(),
+            cache_control: None,
+        }],
         messages,
-        tools: ToolsContext::default(),
+        tools: Vec::new(),
     }
 }
 
@@ -135,7 +122,7 @@ impl SummaryClient for FakeClient {
     fn summarize<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        model: &'a ModelId,
+        model: &'a ModelRef,
         system_prompt: &'a str,
         transcript: &'a str,
     ) -> BoxFuture<'a, Result<String, CompactError>> {
@@ -145,7 +132,7 @@ impl SummaryClient for FakeClient {
             .push(format!("{system_prompt}\n{transcript}"));
         self.systems.lock().unwrap().push(system_prompt.to_owned());
         self.transcripts.lock().unwrap().push(transcript.to_owned());
-        self.models.lock().unwrap().push(model.0.clone());
+        self.models.lock().unwrap().push(model.model_id.clone());
         let result = self
             .results
             .lock()
@@ -225,136 +212,9 @@ fn extract_raw_summary_returns_the_inner_summary_text() {
 }
 
 #[test]
-fn message_selection_defaults_to_everything_and_splits_on_the_pivot() {
-    let messages = conversation();
-
-    assert_eq!(
-        prompt::select_messages(&messages, None, None)
-            .unwrap()
-            .0
-            .len(),
-        4
-    );
-
-    let (summarized, kept) = prompt::select_messages(
-        &messages,
-        Some(CompactDirection::UpTo),
-        Some(&MessageId("m2".into())),
-    )
-    .unwrap();
-    // UpTo 只摘要分界消息之前（不含）的消息。
-    assert_eq!(
-        summarized
-            .iter()
-            .map(|m| m.id.0.as_str())
-            .collect::<Vec<_>>(),
-        ["m1"]
-    );
-    assert_eq!(
-        kept.iter().map(|m| m.id.0.as_str()).collect::<Vec<_>>(),
-        ["m2", "m3", "m4"]
-    );
-}
-
-#[test]
-fn up_to_excludes_the_pivot_message_and_from_includes_it() {
-    let messages = conversation();
-    let pivot = MessageId("m3".into());
-
-    let (up_to, kept_after) =
-        prompt::select_messages(&messages, Some(CompactDirection::UpTo), Some(&pivot)).unwrap();
-    assert_eq!(
-        up_to.iter().map(|m| m.id.0.as_str()).collect::<Vec<_>>(),
-        ["m1", "m2"]
-    );
-    assert_eq!(
-        kept_after
-            .iter()
-            .map(|m| m.id.0.as_str())
-            .collect::<Vec<_>>(),
-        ["m3", "m4"]
-    );
-
-    let (from, kept_before) =
-        prompt::select_messages(&messages, Some(CompactDirection::From), Some(&pivot)).unwrap();
-    assert_eq!(
-        from.iter().map(|m| m.id.0.as_str()).collect::<Vec<_>>(),
-        ["m3", "m4"]
-    );
-    assert_eq!(
-        kept_before
-            .iter()
-            .map(|m| m.id.0.as_str())
-            .collect::<Vec<_>>(),
-        ["m1", "m2"]
-    );
-}
-
-#[test]
-fn empty_partial_segments_are_reported_as_not_enough_messages() {
-    let messages = conversation();
-
-    assert_eq!(
-        prompt::select_messages(
-            &messages,
-            Some(CompactDirection::UpTo),
-            Some(&MessageId("m1".into())),
-        )
-        .unwrap_err(),
-        CompactError::NotEnoughMessages
-    );
-    let (summarized, kept) = prompt::select_messages(
-        &messages,
-        Some(CompactDirection::From),
-        Some(&MessageId("m4".into())),
-    )
-    .unwrap();
-    assert_eq!(
-        summarized
-            .iter()
-            .map(|m| m.id.0.as_str())
-            .collect::<Vec<_>>(),
-        ["m4"]
-    );
-    assert_eq!(
-        kept.iter().map(|m| m.id.0.as_str()).collect::<Vec<_>>(),
-        ["m1", "m2", "m3"]
-    );
-}
-
-#[test]
-fn missing_pivot_is_a_validation_failure() {
-    let messages = conversation();
-
-    let error = prompt::select_messages(
-        &messages,
-        Some(CompactDirection::UpTo),
-        Some(&MessageId("ghost".into())),
-    )
-    .unwrap_err();
-
-    assert!(matches!(error, CompactError::ValidationFailed(message) if message.contains("ghost")));
-}
-
-#[test]
-fn direction_and_pivot_must_be_provided_together() {
-    let messages = conversation();
-    let pivot = MessageId("m1".into());
-
-    assert!(matches!(
-        prompt::select_messages(&messages, Some(CompactDirection::UpTo), None),
-        Err(CompactError::ValidationFailed(_))
-    ));
-    assert!(matches!(
-        prompt::select_messages(&messages, None, Some(&pivot)),
-        Err(CompactError::ValidationFailed(_))
-    ));
-}
-
-#[test]
 fn engine_rejects_fewer_than_two_messages() {
     let client = FakeClient::returning("summary");
-    let request = request(vec![message("m1", MessageRole::User, "only one")]);
+    let request = request(vec![message(Role::User, "only one")]);
 
     assert_eq!(
         compact(&engine(client), &request, None, None, None).unwrap_err(),
@@ -405,10 +265,9 @@ fn engine_uses_the_partial_prompt_and_sends_all_messages_for_from() {
 
     let prompt = &client.prompts()[0];
     assert!(prompt.contains("RECENT"));
-    assert!(prompt.contains("[recent messages to summarize start here]"));
     assert!(prompt.contains("second request"));
     assert!(prompt.contains("second answer"));
-    // From 方向发送全量消息，利用已有缓存前缀；仅摘要段靠标记区分。
+    // 当前契约的请求快照不含消息 ID，引擎按 compact 给定的消息全量摘要。
     assert!(prompt.contains("first request"));
 }
 
@@ -448,14 +307,14 @@ fn engine_maps_client_failures_and_records_a_failed_total_timing() {
     assert!(records.last().is_some_and(|record| !record.ok));
 }
 
-fn tool_conversation() -> Vec<Message> {
+fn tool_conversation() -> Vec<AdapterMessage> {
     vec![
-        message("m1", MessageRole::User, "start"),
+        message(Role::User, "start"),
         tool_result("t1", "old result"),
         tool_result("t2", "recent one"),
         tool_result("t3", "recent two"),
-        message("m5", MessageRole::User, "next request"),
-        message("m6", MessageRole::Assistant, "next answer"),
+        message(Role::User, "next request"),
+        message(Role::Assistant, "next answer"),
     ]
 }
 
@@ -511,8 +370,8 @@ fn prompt_too_long_without_trimmable_history_stops_without_resending() {
 fn oversized_transcripts_are_truncated_below_the_request_limit() {
     let huge = "x".repeat(300_000);
     let messages = vec![
-        message("m1", MessageRole::User, &huge),
-        message("m2", MessageRole::Assistant, "tail stays"),
+        message(Role::User, &huge),
+        message(Role::Assistant, "tail stays"),
     ];
 
     let (_, transcript) = prompt::build_messages(&[], &messages, None, None);

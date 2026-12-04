@@ -7,19 +7,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use context_management_contracts::context_management::session_management::compact::TokenWarningStateChangedArgs;
-use context_management_contracts::context_management::session_management::compact::{
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session_management::compact::{
     CompactRequest, CompactTrigger, CompactionCommitted, CompactionEndReason, CompactionEnded,
-    CompactionFailure, CompactionStarted, TokenWarningState,
+    CompactionFailure, CompactionStarted, TokenWarningState, TokenWarningStateChangedArgs,
 };
-use context_management_contracts::services::session_management::agentloop::TurnStartPayload;
-use context_management_contracts::services::session_management::compact::compact_auto::TokenWarningStateChangedEvent;
-use context_management_contracts::services::session_management::compact::{
+use context_management_contracts::session_management::pending_deps::{
+    ToolsContext, TurnStartPayload,
+};
+use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
+use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionEndedEvent, CompactionStartedEvent,
 };
-use context_management_contracts::services::session_management::context::ContextTokenMeterService;
-use context_management_contracts::tools_and_extensions::tool_execution::ToolsContext;
-use cordis_plugin_sdk::{CallbackError, PluginRunContext};
+use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
 use core_contracts::SessionId;
 use uuid::Uuid;
 
@@ -100,7 +100,7 @@ impl CompactAuto {
     }
 
     async fn start_compaction(&self, payload: TurnStartPayload, tokens: u64) {
-        let compact = match self.run.lookup_service::<CompactService>() {
+        let compact = match self.run.get::<CompactService>() {
             Ok(compact) => compact,
             Err(error) => {
                 tracing::warn!(
@@ -126,10 +126,19 @@ impl CompactAuto {
             deadline: Instant::now() + COMPACTION_DEADLINE,
             cancellation: payload.tool_use_context.cancellation.clone(),
         };
-        let outcome = compact
-            .api
-            .request_compaction(&payload.session_id, request)
-            .await;
+        let session_id = payload.session_id.clone();
+        let outcome = match compact
+            .call_async(|service, _| async move {
+                service.api.request_compaction(&session_id, request).await
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => Err(CompactionFailure::Failed {
+                error: error.to_string(),
+                operation_id: operation_id.clone(),
+            }),
+        };
         self.record_outcome(&payload.session_id, &operation_id, tokens, outcome)
             .await;
     }
@@ -157,8 +166,8 @@ impl CompactAuto {
         self.measure_with_meter(payload, &meter)
     }
 
-    fn meter(&self, payload: &TurnStartPayload) -> Option<Arc<ContextTokenMeterService>> {
-        let meter = match self.run.lookup_service::<ContextTokenMeterService>() {
+    fn meter(&self, payload: &TurnStartPayload) -> Option<ServiceRef<ContextTokenMeterService>> {
+        let meter = match self.run.get::<ContextTokenMeterService>() {
             Ok(meter) => meter,
             Err(error) => {
                 tracing::debug!(
@@ -176,44 +185,46 @@ impl CompactAuto {
     fn measure_with_meter(
         &self,
         payload: &TurnStartPayload,
-        meter: &ContextTokenMeterService,
+        meter: &ServiceRef<ContextTokenMeterService>,
     ) -> Option<(u64, u64)> {
         // TODO(design): turn.start 载荷当前不带工具清单；工具定义 token 由 meter 侧兜底。
         let tools = ToolsContext::default();
-        let tokens = match meter.api.get_token(
-            &payload.session_id,
-            &payload.messages,
-            &tools,
-            &payload.model,
-            true,
-        ) {
-            Ok(tokens) => tokens,
-            Err(error) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %payload.session_id,
-                    error = ?error,
-                    "compact_auto_token_estimate_failed"
-                );
-                return None;
-            }
-        };
-        let window = match meter
-            .api
-            .get_effective_context_window_size(&payload.session_id, &payload.model)
-        {
-            Ok(limits) => limits.context_window,
-            Err(error) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    session_id = %payload.session_id,
-                    error = ?error,
-                    "compact_auto_window_unavailable"
-                );
-                return None;
-            }
-        };
-        Some((tokens, window))
+        meter
+            .call(|service, _| {
+                let tokens = service
+                    .api
+                    .get_token(
+                        &payload.session_id,
+                        &payload.messages,
+                        &tools,
+                        &payload.model,
+                        true,
+                    )
+                    .map_err(|error| {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            session_id = %payload.session_id,
+                            error = ?error,
+                            "compact_auto_token_estimate_failed"
+                        );
+                    })
+                    .ok()?;
+                let limits = service
+                    .api
+                    .get_effective_context_window_size(&payload.session_id, &payload.model)
+                    .map_err(|error| {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            session_id = %payload.session_id,
+                            error = ?error,
+                            "compact_auto_window_unavailable"
+                        );
+                    })
+                    .ok()?;
+                Some((tokens, limits.context_window))
+            })
+            .ok()
+            .flatten()
     }
 
     fn publish_warning(&self, session_id: &SessionId, state: TokenWarningState) {
@@ -260,7 +271,7 @@ impl CompactAuto {
         operation_id: &str,
         pre_tokens: u64,
         outcome: Result<
-            context_management_contracts::context_management::session_management::compact::CompactionCommitted,
+            context_management_contracts::session_management::compact::CompactionCommitted,
             CompactionFailure,
         >,
     ) {

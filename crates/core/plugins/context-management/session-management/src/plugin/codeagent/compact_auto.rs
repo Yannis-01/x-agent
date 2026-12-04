@@ -6,11 +6,12 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::services::session_management::agentloop::TurnStartEvent;
-use context_management_contracts::services::session_management::compact::CompactAutoService;
-use context_management_contracts::services::session_management::compact::CompactService;
-use context_management_contracts::services::session_management::context::ContextTokenMeterService;
-use context_management_contracts::services::session_management::session::SessionClosedEvent;
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::SessionClosedEvent;
+use context_management_contracts::session_management::pending_deps::TurnStartEvent;
+use context_management_contracts::session_management::service::compact::{
+    CompactAutoService, CompactService,
+};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };

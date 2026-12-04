@@ -6,9 +6,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-use context_management_contracts::context_management::session_management::compact::{
-    CompactStrategy, CompactTrigger,
-};
+use context_management_contracts::session_management::compact::{CompactStrategy, CompactTrigger};
 
 /// 环形缓冲缺省容量（设计：500 条）。
 pub const DEFAULT_CAPACITY: usize = 500;

@@ -5,11 +5,11 @@ mod support;
 use std::sync::{Arc, Mutex};
 
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
-use context_management_contracts::context_management::BoxFuture;
-use context_management_contracts::context_management::session_management::compact::{
+use context_management_contracts::BoxFuture;
+use context_management_contracts::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactionCommitted, CompactionFailure,
 };
-use context_management_contracts::services::session_management::compact::{
+use context_management_contracts::session_management::service::compact::{
     CompactLlmService, CompactService,
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
@@ -81,7 +81,7 @@ async fn compact_llm_registers_its_engine_and_publishes_its_service() {
     root.plugin(CompactLlmPlugin, ()).await.unwrap();
 
     assert!(compact.has_engine());
-    assert!(root.lookup_service::<CompactLlmService>().is_ok());
+    assert!(root.get::<CompactLlmService>().is_ok());
 }
 
 #[tokio::test]
@@ -90,7 +90,7 @@ async fn plugin_does_not_publish_its_service_without_compact() {
 
     let _ = root.plugin(CompactLlmPlugin, ()).await;
 
-    assert!(root.lookup_service::<CompactLlmService>().is_err());
+    assert!(root.get::<CompactLlmService>().is_err());
 }
 
 #[test]

@@ -3,7 +3,7 @@ use crate::codeagent::compact_auto::config::{
     AutoCompactConfig, MAX_CONSECUTIVE_FAILURES, should_auto_compact, token_warning_state,
 };
 use crate::codeagent::compact_auto::state::AutoCompactTrackingState;
-use context_management_contracts::execution_and_scheduling::agent_runtime::agentloop::QuerySource;
+use context_management_contracts::pending_deps::QuerySource;
 
 fn config() -> AutoCompactConfig {
     AutoCompactConfig {

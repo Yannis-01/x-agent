@@ -3,11 +3,9 @@
 //! 提示词是 compact-llm 的内部步骤，不是独立插件；`select_messages` 只做纯字符串/索引
 //! 演算，引擎在调用模型前用它确定摘要段与保留段。
 
-use context_management_contracts::context_management::session_management::compact::{
-    CompactDirection, CompactError,
-};
-use context_management_contracts::context_management::session_management::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
+use context_management_contracts::session_management::compact::CompactDirection;
+use model_access_contracts::inference::{
+    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock,
 };
 
 const NO_TOOLS_PREAMBLE: &str = "\
@@ -168,61 +166,15 @@ fn summary_inner(raw: &str) -> Option<String> {
     Some(raw[start..end].to_owned())
 }
 
-/// 按部分压缩方向切出摘要段与保留段；全量压缩返回全部消息。
-pub fn select_messages(
-    messages: &[Message],
-    direction: Option<CompactDirection>,
-    message_id: Option<&MessageId>,
-) -> Result<(Vec<Message>, Vec<Message>), CompactError> {
-    let (direction, message_id) = match (direction, message_id) {
-        (None, None) => return Ok((messages.to_vec(), Vec::new())),
-        (Some(direction), Some(message_id)) => (direction, message_id),
-        _ => {
-            return Err(CompactError::ValidationFailed(
-                "partial compaction requires both direction and pivot message".to_owned(),
-            ));
-        }
-    };
-    let Some(pivot) = messages
-        .iter()
-        .position(|message| &message.id == message_id)
-    else {
-        return Err(CompactError::ValidationFailed(format!(
-            "pivot message {} not found",
-            message_id.0
-        )));
-    };
-    let (summarized, kept) = match direction {
-        CompactDirection::UpTo => (&messages[..pivot], &messages[pivot..]),
-        CompactDirection::From => (&messages[pivot..], &messages[..pivot]),
-    };
-    if summarized.is_empty() {
-        return Err(CompactError::NotEnoughMessages);
-    }
-    Ok((summarized.to_vec(), kept.to_vec()))
-}
-
 /// 把请求快照与摘要段渲染成模型输入：系统提示词归指令消息，消息转录单独成用户消息，
 /// 避免把不可信的会话正文提升进系统角色。
-#[cfg(test)]
 pub fn build_messages(
-    system_prompt: &[String],
-    summarized: &[Message],
+    system: &[SystemBlock],
+    summarized: &[AdapterMessage],
     instructions: Option<&str>,
     direction: Option<CompactDirection>,
 ) -> (String, String) {
-    render(system_prompt, summarized, None, instructions, direction)
-}
-
-/// 与 `build_messages` 相同，但在 `marker` 指向的消息前插入“待摘要段开始”标记。
-pub fn build_messages_with_marker(
-    system_prompt: &[String],
-    messages: &[Message],
-    marker: Option<usize>,
-    instructions: Option<&str>,
-    direction: Option<CompactDirection>,
-) -> (String, String) {
-    render(system_prompt, messages, marker, instructions, direction)
+    render(system, summarized, instructions, direction)
 }
 
 /// PTL 两阶段恢复：第一次裁历史 tool_result 正文，第二次移出当前轮。
@@ -234,40 +186,27 @@ pub enum RecoveryPhase {
 
 /// 按恢复阶段重建模型输入；无法再裁剪时返回 `None`，由引擎落 `PromptTooLong`。
 pub fn build_recovery_messages(
-    system_prompt: &[String],
-    prompt_messages: &[Message],
-    marker: Option<usize>,
+    system: &[SystemBlock],
+    prompt_messages: &[AdapterMessage],
     instructions: Option<&str>,
     direction: Option<CompactDirection>,
     phase: RecoveryPhase,
 ) -> Option<(String, String)> {
-    let (recovered, marker) = match phase {
+    let recovered = match phase {
         RecoveryPhase::TrimToolResults => {
             let (recovered, changed) = trim_historical_tool_results(prompt_messages, 2);
             // 一阶段没有任何可裁内容时不再重发同一提示词，直接落 PTL。
             if !changed {
                 return None;
             }
-            (recovered, marker)
+            recovered
         }
-        RecoveryPhase::DropCurrentTurn => {
-            let recovered = drop_current_turn(prompt_messages)?;
-            (
-                recovered.clone(),
-                marker.filter(|index| *index < recovered.len()),
-            )
-        }
+        RecoveryPhase::DropCurrentTurn => drop_current_turn(prompt_messages)?,
     };
     if recovered.len() < 2 {
         return None;
     }
-    Some(render(
-        system_prompt,
-        &recovered,
-        marker,
-        instructions,
-        direction,
-    ))
+    Some(render(system, &recovered, instructions, direction))
 }
 
 /// 单条请求的转录上限；低于 provider 的 256 KiB 请求体上限，留出提示词余量。
@@ -275,9 +214,8 @@ const MAX_TRANSCRIPT_BYTES: usize = 180_000;
 const TRUNCATION_MARKER: &str = "\n[... transcript truncated to fit the model request ...]\n";
 
 fn render(
-    system_prompt: &[String],
-    messages: &[Message],
-    marker: Option<usize>,
+    system: &[SystemBlock],
+    messages: &[AdapterMessage],
     instructions: Option<&str>,
     direction: Option<CompactDirection>,
 ) -> (String, String) {
@@ -285,16 +223,16 @@ fn render(
         Some(direction) => partial_compact_prompt(direction, instructions),
         None => full_compact_prompt(instructions),
     };
-    if !system_prompt.is_empty() {
+    if !system.is_empty() {
         prompt.push_str("Session system prompt:\n");
-        prompt.push_str(&system_prompt.join("\n"));
+        for block in system {
+            prompt.push_str(&block.text);
+            prompt.push('\n');
+        }
         prompt.push_str("\n\n");
     }
     let mut transcript = String::new();
-    for (index, message) in messages.iter().enumerate() {
-        if marker == Some(index) {
-            transcript.push_str("[recent messages to summarize start here]\n");
-        }
+    for message in messages {
         transcript.push_str(&message_text(message));
         transcript.push('\n');
     }
@@ -332,15 +270,18 @@ fn ceil_char_boundary(text: &str, index: usize) -> usize {
 }
 
 /// 把最近 `protect` 条工具结果之前的历史正文替换为占位文本，保留结构与错误标记。
-fn trim_historical_tool_results(messages: &[Message], protect: usize) -> (Vec<Message>, bool) {
+fn trim_historical_tool_results(
+    messages: &[AdapterMessage],
+    protect: usize,
+) -> (Vec<AdapterMessage>, bool) {
     let tool_result_indices: Vec<usize> = messages
         .iter()
         .enumerate()
-        .filter(|(_, message)| {
-            message
-                .content
+        .filter(|(_, message)| match &message.content {
+            MessageContent::Text(_) => false,
+            MessageContent::Blocks(blocks) => blocks
                 .iter()
-                .any(|block| matches!(block, MessageBlock::ToolResult { .. }))
+                .any(|block| matches!(block, ContentBlock::ToolResult { .. })),
         })
         .map(|(index, _)| index)
         .collect();
@@ -355,24 +296,25 @@ fn trim_historical_tool_results(messages: &[Message], protect: usize) -> (Vec<Me
                 return message.clone();
             }
             let mut message = message.clone();
-            message.content = message
-                .content
-                .iter()
-                .map(|block| match block {
-                    MessageBlock::ToolResult {
+            if let MessageContent::Blocks(blocks) = &mut message.content {
+                for block in blocks {
+                    if let ContentBlock::ToolResult {
                         tool_use_id,
                         is_error,
                         ..
-                    } => MessageBlock::ToolResult {
-                        tool_use_id: tool_use_id.clone(),
-                        content: serde_json::Value::String(
-                            "[tool_result content omitted to fit the prompt]".to_owned(),
-                        ),
-                        is_error: *is_error,
-                    },
-                    other => other.clone(),
-                })
-                .collect();
+                    } = block
+                    {
+                        *block = ContentBlock::ToolResult {
+                            tool_use_id: tool_use_id.clone(),
+                            content: Some(MessageContent::Text(
+                                "[tool_result content omitted to fit the prompt]".to_owned(),
+                            )),
+                            is_error: *is_error,
+                            cache_control: None,
+                        };
+                    }
+                }
+            }
             message
         })
         .collect();
@@ -380,52 +322,76 @@ fn trim_historical_tool_results(messages: &[Message], protect: usize) -> (Vec<Me
 }
 
 /// 移出当前轮：截断到最后一条用户消息之前；没有用户消息或剩余不足两条时放弃。
-fn drop_current_turn(messages: &[Message]) -> Option<Vec<Message>> {
+fn drop_current_turn(messages: &[AdapterMessage]) -> Option<Vec<AdapterMessage>> {
     let last_user = messages
         .iter()
-        .rposition(|message| matches!(message.role, MessageRole::User))?;
+        .rposition(|message| matches!(message.role, Role::User))?;
     let kept = messages[..last_user].to_vec();
     (kept.len() >= 2).then_some(kept)
 }
 
-fn message_text(message: &Message) -> String {
+fn message_text(message: &AdapterMessage) -> String {
     let role = match message.role {
-        MessageRole::System => "system",
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-        MessageRole::Tool => "tool",
+        Role::User => "user",
+        Role::Assistant => "assistant",
+        _ => "other",
     };
-    // 边界消息属于历史结构，不进入摘要正文。
-    if matches!(
-        message.kind,
-        MessageKind::CompactBoundary | MessageKind::RevertBoundary
-    ) {
-        return String::new();
-    }
     let mut text = format!("[{role}]");
-    for block in &message.content {
-        match block {
-            MessageBlock::Text(value) => {
-                text.push(' ');
-                text.push_str(value);
+    match &message.content {
+        MessageContent::Text(value) => {
+            text.push(' ');
+            text.push_str(value);
+        }
+        MessageContent::Blocks(blocks) => {
+            for block in blocks {
+                match block {
+                    ContentBlock::Text { text: value, .. } => {
+                        text.push(' ');
+                        text.push_str(value);
+                    }
+                    ContentBlock::Thinking { thinking, .. } => {
+                        text.push_str(" [thinking] ");
+                        text.push_str(thinking);
+                    }
+                    ContentBlock::RedactedThinking { .. } => {
+                        text.push_str(" [redacted_thinking]");
+                    }
+                    ContentBlock::ToolUse { name, input, .. } => {
+                        text.push_str(&format!(" [tool_use {name}] {input}"));
+                    }
+                    ContentBlock::ToolResult {
+                        content, is_error, ..
+                    } => {
+                        text.push_str(&format!(
+                            " [tool_result error={is_error}] {}",
+                            content_text(content.as_ref()),
+                            is_error = is_error.unwrap_or(false)
+                        ));
+                    }
+                    ContentBlock::Image { .. } => text.push_str(" [image]"),
+                    ContentBlock::Extension { block_type, .. } => {
+                        text.push_str(&format!(" [extension {block_type}]"));
+                    }
+                    _ => {}
+                }
             }
-            MessageBlock::Thinking(value) => {
-                text.push_str(" [thinking] ");
-                text.push_str(value);
-            }
-            MessageBlock::ToolUse { name, input, .. } => {
-                text.push_str(&format!(" [tool_use {name}] {input}"));
-            }
-            MessageBlock::ToolResult {
-                content, is_error, ..
-            } => {
-                text.push_str(&format!(" [tool_result error={is_error}] {content}"));
-            }
-            MessageBlock::Image(_) => text.push_str(" [image]"),
-            MessageBlock::Document(_) => text.push_str(" [document]"),
-            MessageBlock::Attachment(_) => text.push_str(" [attachment]"),
-            MessageBlock::Extension(_) => text.push_str(" [extension]"),
         }
     }
     text
+}
+
+fn content_text(content: Option<&MessageContent>) -> String {
+    match content {
+        Some(MessageContent::Text(value)) => value.clone(),
+        Some(MessageContent::Blocks(blocks)) => {
+            let mut text = String::new();
+            for block in blocks {
+                if let ContentBlock::Text { text: value, .. } = block {
+                    text.push_str(value);
+                }
+            }
+            text
+        }
+        None => String::new(),
+    }
 }
