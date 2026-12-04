@@ -648,7 +648,6 @@ pub struct AgentContext {
     pub parent_agent_id: Option<AgentId>,
     pub agent_name: String,
     pub agent_type: String,
-    /// 可选的创建模式标签，由调用方定义；None 表示未指定
     pub mode: Option<String>,
 
     // 扩展与工具名单（来自 AgentOptions）
