@@ -1,0 +1,150 @@
+//! 插件经 `HttpServerService` 注册的会话与上下文端点：启动真实服务并发送带鉴权的请求。
+//!
+//! # Brief
+//! 启动 Core，按对外 API 设计调用 session 插件与 context 插件的端点：创建、列举、查询会话，读取消息，
+//! 查询上下文统计，再删除会话。参数非法返回 400，会话不存在返回 404，错误使用统一的错误信封。
+//! 未带 token 的请求被宿主拒绝。
+
+use core_bootstrap::LocalService;
+use serde_json::{Value, json};
+use std::{io, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    task::JoinHandle,
+    time::timeout,
+};
+
+const AUTH: &str = "plugin-endpoint-token";
+const DEADLINE: Duration = Duration::from_secs(10);
+/// 转录存储只接受 UUID 形状或系统生成的会话 ID。
+const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+const MISSING_ID: &str = "00000000-0000-4000-8000-000000000000";
+
+/// 启动 Core 并在后台开始服务，返回监听地址与停止句柄。
+async fn start(
+    directory: &std::path::Path,
+) -> (
+    SocketAddr,
+    tokio::sync::oneshot::Sender<()>,
+    JoinHandle<io::Result<()>>,
+) {
+    let service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        service.serve_until(async {
+            let _ = stopped.await;
+        }).await
+    });
+    (address, stop, server)
+}
+
+/// 发送一条 HTTP 请求，返回状态码与 JSON 响应体；`token` 为 `None` 时不带 Authorization。
+async fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+    token: Option<&str>,
+) -> (u16, Value) {
+    timeout(DEADLINE, async {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let body = body.map_or_else(String::new, |value| value.to_string());
+        let authorization = token.map_or_else(String::new, |token| format!("Authorization: Bearer {token}\r\n"));
+        let message = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\n{authorization}Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        socket.write_all(message.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    })
+    .await
+    .unwrap()
+}
+
+async fn stop_server(stop: tokio::sync::oneshot::Sender<()>, server: JoinHandle<io::Result<()>>) {
+    let _ = stop.send(());
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+/// 断言响应体符合错误信封 `{ "error": { "code", "error_code", "message" } }`。
+fn assert_error(body: &Value, code: &str, error_code: &str) {
+    assert_eq!(body["error"]["code"], code, "{body}");
+    assert_eq!(body["error"]["error_code"], error_code, "{body}");
+    assert!(body["error"]["message"].is_string(), "{body}");
+}
+
+#[tokio::test]
+async fn session_and_context_endpoints_follow_the_api_design() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+    let session = format!("/api/v1/session/{SESSION_ID}");
+
+    let (status, created) = request(address, "POST", "/api/v1/session", Some(json!({ "sessionId": SESSION_ID })), Some(AUTH)).await;
+    assert_eq!(status, 200, "{created}");
+    assert_eq!(created["id"], SESSION_ID, "{created}");
+
+    let (status, fetched) = request(address, "GET", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{fetched}");
+    assert_eq!(fetched["id"], SESSION_ID, "{fetched}");
+
+    let (status, listed) = request(address, "GET", "/api/v1/session", None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(listed.as_array().is_some_and(|items| items.iter().any(|item| item["id"] == SESSION_ID)), "{listed}");
+
+    let (status, messages) = request(address, "GET", &format!("{session}/message"), None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{messages}");
+    assert!(messages.is_array(), "{messages}");
+
+    let (status, context) = request(address, "GET", &format!("{session}/context"), None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{context}");
+    assert_eq!(context["sessionId"], SESSION_ID, "{context}");
+    for field in ["tokenBudget", "totalTokens", "maxTokens", "percentage", "categories", "messageBreakdown", "apiUsage"] {
+        assert!(context.get(field).is_some(), "context response lacks `{field}`: {context}");
+    }
+
+    let (status, deleted) = request(address, "DELETE", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted, Value::Bool(true), "{deleted}");
+
+    let (status, gone) = request(address, "GET", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 404, "deleted session should be gone: {gone}");
+    assert_error(&gone, "not_found", "session.not_found");
+
+    stop_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn plugin_endpoints_report_invalid_input_and_missing_sessions() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+
+    let (status, body) = request(address, "GET", "/api/v1/session/not-a-session-id", None, Some(AUTH)).await;
+    assert_eq!(status, 400, "{body}");
+    assert_error(&body, "invalid_request", "session.invalid_request");
+
+    let (status, body) = request(address, "GET", &format!("/api/v1/session/{MISSING_ID}/context"), None, Some(AUTH)).await;
+    assert_eq!(status, 404, "{body}");
+    assert_error(&body, "not_found", "session.not_found");
+
+    stop_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn plugin_endpoints_reject_requests_without_a_token() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+
+    let (status, _) = request(address, "GET", "/api/v1/session", None, None).await;
+    assert_eq!(status, 401);
+
+    stop_server(stop, server).await;
+}

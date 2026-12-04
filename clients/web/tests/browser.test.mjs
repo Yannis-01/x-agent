@@ -40,6 +40,7 @@ const assets = new Map([
     ["/ui", ["index.html", "text/html; charset=utf-8"]],
     ["/ui/styles.css", ["styles.css", "text/css; charset=utf-8"]],
     ["/ui/main.mjs", ["main.mjs", "text/javascript; charset=utf-8"]],
+    ["/ui/prompt-activity.mjs", ["prompt-activity.mjs", "text/javascript; charset=utf-8"]],
     ["/ui/api.mjs", ["api.mjs", "text/javascript; charset=utf-8"]],
     ["/ui/events.mjs", ["events.mjs", "text/javascript; charset=utf-8"]],
     ["/ui/websocket-events.mjs", ["websocket-events.mjs", "text/javascript; charset=utf-8"]],
@@ -70,8 +71,9 @@ function reply(response, status, data) {
     response.end(JSON.stringify(data));
 }
 
-async function mockRuntime(bootstrap, { maintenanceView, sessionRecovery, modelHealthFixture } = {}) {
+async function mockRuntime(bootstrap, { maintenanceView, sessionRecovery, modelHealthFixture, promptAbort } = {}) {
     const commands = [];
+    const aborts = [];
     const streams = new Set();
     const exchanges = [];
     const pluginChanges = [];
@@ -157,7 +159,17 @@ async function mockRuntime(bootstrap, { maintenanceView, sessionRecovery, modelH
             if (pathname === "/api/v1/capabilities") {
                 reply(response, 200, { protocol_version: "codeagent.v1", transports: ["http", "sse"],
                     features: ["session_catalog", ...(maintenanceView ? ["notification_inbox"] : []),
+                        ...(promptAbort ? ["prompt_async", "session_abort"] : []),
                         ...(modelHealthFixture ? ["manual_health_check"] : [])] });
+            } else if (promptAbort && pathname === "/api/v2/session/fixture-session/prompt_async") {
+                assert.equal(request.method, "POST");
+                assert.deepEqual(await jsonInput(request), { parts: [{ type: "text", text: "整理变更" }] });
+                reply(response, 202, { session_id: "fixture-session", prompt_id: "run-1", message_id: "msg-1",
+                    status: "started", workspace_id: "fixture-workspace" });
+            } else if (promptAbort && pathname === "/api/v2/session/fixture-session/abort") {
+                assert.equal(request.method, "POST");
+                aborts.push(await jsonInput(request));
+                reply(response, 200, true);
             } else if (pathname === "/api/v1/status/health-check" && modelHealthFixture) {
                 assert.equal(request.method, "POST");
                 assert.deepEqual(await jsonInput(request), {});
@@ -358,7 +370,7 @@ async function mockRuntime(bootstrap, { maintenanceView, sessionRecovery, modelH
         }
     }).listen(0, "127.0.0.1");
     await once(server, "listening");
-    return { server, origin: `http://127.0.0.1:${server.address().port}`, commands, streams, exchanges,
+    return { server, origin: `http://127.0.0.1:${server.address().port}`, commands, aborts, streams, exchanges,
         pluginChanges, bumpPluginRevision, offerApproval, enterMaintenance, reopenPrimary, publish,
         recoveryReads: () => recoveryReads,
         quarantinedAttempts: () => quarantinedAttempts };
@@ -523,14 +535,15 @@ async function removeBrowserProfile(profile, temporaryRoot) {
 async function exerciseWorkspace(t, { polling = false, withOutput = false, bootstrap = false, deleting = false,
     stopping = false, exporting = false, managingPlugins = false, approving = false, realApproval = false,
     diagnosticExport = false, manualBackup = false, manualHealth = false, credentialLogout = false,
-    maintenanceView = false, sessionRecovery = false, backupFault = false, modelHealthFixture = false } = {}) {
+    maintenanceView = false, sessionRecovery = false, backupFault = false, modelHealthFixture = false,
+    promptAbort = false } = {}) {
     const temporaryRoot = await realpath(tmpdir());
     const profile = await mkdtemp(join(temporaryRoot, "codeagent-web-"));
     let runtime;
     try {
-        runtime = serverBinary && !bootstrap && !maintenanceView && !sessionRecovery && !backupFault && !modelHealthFixture
+        runtime = serverBinary && !bootstrap && !maintenanceView && !sessionRecovery && !backupFault && !modelHealthFixture && !promptAbort
             ? await realRuntime(profile, t, { polling, withOutput, realApproval })
-            : await mockRuntime(bootstrap, { maintenanceView, sessionRecovery, modelHealthFixture });
+            : await mockRuntime(bootstrap, { maintenanceView, sessionRecovery, modelHealthFixture, promptAbort });
     } catch (error) {
         await removeBrowserProfile(profile, temporaryRoot);
         throw error;
@@ -677,6 +690,10 @@ async function exerciseWorkspace(t, { polling = false, withOutput = false, boots
     await devtools.evaluate("document.querySelector('#session-title').value = '样例会话'; document.querySelector('#create-session').requestSubmit()");
     const subscribed = polling ? "正在轮询" : "已订阅";
     await waitFor("订阅会话事件", () => devtools.evaluate(`document.querySelector('#subscription').textContent === ${JSON.stringify(subscribed)}`));
+    if (promptAbort) {
+        await exercisePromptAbort(devtools, runtime);
+        return;
+    }
     if (backupFault) {
         await exerciseBackupFault(devtools, runtime);
         return;
@@ -786,6 +803,25 @@ async function exerciseWorkspace(t, { polling = false, withOutput = false, boots
     await devtools.evaluate("document.querySelector('#disconnect').click()");
     if (streams) await waitFor("释放 SSE 连接", () => streams.size === 0);
     assert.equal(await devtools.evaluate("document.querySelector('#workspace').hidden"), true);
+}
+
+async function exercisePromptAbort(devtools, runtime) {
+    await waitFor("输入区可提交", () => devtools.evaluate("!document.querySelector('#turn-controls').disabled"));
+    await devtools.evaluate(
+        "document.querySelector('#turn-input').value = '整理变更'; document.querySelector('#submit-turn').requestSubmit()");
+    await waitFor("显示已提交", () => devtools.evaluate(
+        "document.querySelector('#turns').textContent.includes('已提交')",
+    ));
+    await waitFor("停止按钮可用", () => devtools.evaluate(
+        "!document.querySelector('#abort-run').hidden && !document.querySelector('#abort-run').disabled",
+    ));
+    await devtools.evaluate("document.querySelector('#abort-run').click()");
+    await waitFor("显示停止提示", () => devtools.evaluate(
+        "document.querySelector('#notice').textContent.includes('已请求停止当前运行')",
+    ));
+    assert.equal(runtime.aborts.length, 1);
+    assert.deepEqual(runtime.aborts[0], {});
+    assert.equal(await devtools.evaluate("document.querySelector('#abort-run').disabled"), true);
 }
 
 async function exerciseDiagnosticExport(devtools, profile) {
@@ -1199,6 +1235,9 @@ test("真实浏览器按实际修订预览并确认签名插件升级、回滚�
 
 test("网页通过真实浏览器连接、创建会话、提交、接收事件并取消 Turn",
     { skip: !browser, timeout: 20_000 }, t => exerciseWorkspace(t));
+
+test("真实浏览器提交 v2 prompt 后停止当前运行",
+    { skip: !browser, timeout: 20_000 }, t => exerciseWorkspace(t, { promptAbort: true }));
 
 test("实际服务关闭 SSE 时，网页继续通过 HTTP 接收相同持久事实",
     { skip: !browser || !serverBinary, timeout: 20_000 }, t => exerciseWorkspace(t, { polling: true }));

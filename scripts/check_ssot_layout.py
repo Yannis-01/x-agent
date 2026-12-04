@@ -2,7 +2,7 @@
 import json
 from pathlib import Path
 import tomllib
-from check_plugin_boundaries import workspace_members
+from check_plugin_boundaries import PLUGIN_DOMAINS, ROOT_LEVEL_PLUGINS, workspace_members
 ROOT=Path(__file__).resolve().parents[1]
 # The reviewed Core baseline has 30 identities. The model domain design adds these L2 crates.
 MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
@@ -14,10 +14,12 @@ TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user"}
 CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_plugin_commands","cli_headless_commands"}
 # The permission and approval plugin design adds these two L2 crates.
 PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
+# The session-controller design adds one host-facing plugin directly under plugins/.
+SESSION_CONTROLLER_DESIGN_ADDITIONS={"session_controller"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.
 EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","extension_context","local_subprocess_executor"}
 # Every design addition in one place; the expected count below derives from it.
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]
@@ -29,11 +31,13 @@ def check_layout(root, members=None):
     expected_count=baseline_count+1+len(ALL_DESIGN_ADDITIONS)
     if ids.count("storage") != 1:
         problems.append("Core requires one additional storage plugin")
+    if ids.count("session_controller") != 1:
+        problems.append("Core requires one additional session_controller plugin")
     if len(set(ids))!=len(ids):problems.append("Core requires unique logical plugin identities")
     if len(entries)!=expected_count or not ALL_DESIGN_ADDITIONS.issubset(ids):
         additions=", ".join(sorted(ALL_DESIGN_ADDITIONS))
         problems.append(f"Core requires {baseline_count} baseline logical identities plus http_server, storage and {additions}")
-    if len({entry["domain"] for entry in entries})!=8:problems.append("SSOT requires eight L1 domains")
+    if {entry["domain"] for entry in entries}!=set(PLUGIN_DOMAINS)|ROOT_LEVEL_PLUGINS:problems.append("SSOT requires eight L1 domains plus the declared root-level plugins")
     expected={root/entry["directory"]:entry for entry in entries if entry["delivery"]!="reserved"}
     reserved=[entry for entry in entries if entry["delivery"]=="reserved"]
     if len(reserved)!=7:problems.append("Update the reviewed undelivered-capability baseline before changing the reserved set")

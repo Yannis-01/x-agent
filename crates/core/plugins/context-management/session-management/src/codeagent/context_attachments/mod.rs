@@ -18,7 +18,7 @@ use context_management_contracts::context::context_attachments::{
 use context_management_contracts::context::context_token_meter::MeterError;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentsCollectEvent;
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::pending_deps::{TurnEndPayload, TurnStartPayload};
@@ -63,7 +63,7 @@ type LastDates = Arc<Mutex<HashMap<SessionId, chrono::NaiveDate>>>;
 struct CollectInput<'a> {
     session_id: &'a SessionId,
     /// 本轮请求模型：注入决策按它解析上下文窗口。
-    model: ModelId,
+    model: ModelRef,
     collect_type: CollectType,
     messages: Vec<Message>,
     query_source: QuerySource,
@@ -217,7 +217,7 @@ impl ContextAttachments {
     pub async fn write_attachment_messages(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         attachments: &[Attachment],
     ) -> Result<usize, SessionWriteError> {
         let accepted = self.decide_injection(session_id, model, attachments.to_vec());
@@ -506,7 +506,7 @@ impl ContextAttachments {
     fn context_window(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
     ) -> (Option<u64>, Option<Arc<ContextTokenMeterService>>) {
         let meter = match self.run.service_snapshot::<ContextTokenMeterService>() {
             Ok(meter) => meter,

@@ -13,7 +13,7 @@ AgentRuntime 是插件中的 Agent 管理模块，Loop 是同一插件中的执�
 | 决策 | V1.3 基线 |
 |---|---|
 | 运行入口 | 只有 `runAgent`；`submit` 命名废弃，不再保留第二个运行入口 |
-| 实例模型 | 一个 `SessionLane` 在同一 Runtime 内最多对应一个活跃 AgentInstance；普通对话与持久 Turn 各占一条通道（见 §16.3）；实例可跨 Run 复用 |
+| 实例模型 | 一个 `SessionId` 在同一 Runtime 内最多对应一个活跃 AgentInstance；实例可跨 Run 复用 |
 | 执行逻辑 | 四步固定主线：① 构建或复用实例 ② 查询会话并创建或恢复 ③ 维护映射 ④ `runLoop(agentContext)` |
 | 会话数据 | 只加载到会话插件内存；Runtime 不加载、不缓存、不复制会话历史 |
 | 会话准备 | 先 `querySession` 定存在性：存在走 `resumeSession`，不存在走 `createSession`；两个动作不合并 |
@@ -29,7 +29,7 @@ AgentRuntime 是插件中的 Agent 管理模块，Loop 是同一插件中的执�
 | Dispose | 关闭实例并移出映射；不卸载、不删除会话 |
 | 生命周期 | 进程内；不支持跨进程恢复，不承诺外部副作用 exactly-once |
 
-> V2 的落地差异（常驻 worker、创建顺序、普通/持久双通道、`creation_timeout` 范围、内联 Factory）见 §16.3；本表其余决策仍然成立。
+> V2 的落地差异（常驻 worker、创建顺序、`creation_timeout` 范围、内联 Factory）见 §16.3；本表其余决策仍然成立。
 
 ### 1.1 非目标
 
@@ -49,12 +49,7 @@ V1.2 曾在 Runtime 内叠加三层机制，V1.3 逐层收敛。三项约束全�
 
 ## 2. 插件与模块结构
 
-![Agent Runtime 整体架构](./agent-runtime-design-v1.3-architecture.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 flowchart TD
     H["Host · 调用方"] -->|"runAgent(sessionId, prompt, agentOptions)"| RT["AgentRuntime · 运行入口"]
     subgraph PLG["Agent 插件"]
@@ -82,19 +77,36 @@ flowchart TD
     ENG -->|"Context Assembly 按 sessionId"| SP
 ```
 
-</details>
-
 | 模块 | 具体职责 | 不负责 |
 |---|---|---|
-| AgentRuntime | `runAgent` 入口、Runtime 门禁、关闭 | Loop 内部执行、会话持久化 |
-| AgentRegistry | `map<SessionLane, AgentEntry>`、创建占位、发布、按代际摘除 | 运行调度、任务跟踪 |
+| AgentRuntimeController | 插件代次内的单例 Cordis 服务：持有 `ctx` 与 `AgentRuntimeService`，实现 `AgentRuntimeApi`，登记代次清理 | 调度状态、Loop 内部执行、会话持久化 |
+| AgentRuntimeService | Runtime 的内部调度实现：实例目录、限额、Loop 装配、会话准备、对话历史；不实现对外契约 | Cordis 生命周期、对外接口命名 |
+| AgentRuntimeApi | `core-services` 中的业务接口契约，由 Controller 实现 | 数据结构定义、实例句柄 |
+| AgentRegistry | `map<SessionId, AgentEntry>`、创建占位、发布、按代际摘除 | 运行调度、任务跟踪 |
 | （AgentFactory） | V1.3 的独立工厂；V2 已内联为 `normalize_request` + `AgentInstance::new`（见 §16.3） | 会话查询/准备、排队 |
 | AgentInstance | 上下文所有权、PendingInputs、常驻 RunWorker、ActiveRun、完成记录 | 模型请求、工具执行 |
 | AgentContext | 实例身份、工具名单、模型快照与服务访问 | 单次输入、LoopContext、会话历史、并发上限 |
 | SessionDelegate | `querySession` / `resumeSession` / `createSession`，把落盘会话加载到自身内存并返回 `Option<SessionData>` | 运行调度、会话内容 |
 | LoopFactory / LoopHandle | 为一次 Run 准备 Loop、执行并返回 `LoopReport`、维护 `LoopStatus` | 实例注册、队列、Followup |
 
-依赖方向是单向的：`runtime` 依赖 `loop_runtime` 的公开入口（`LoopFactory` / `LoopHandle` / `LoopReport`），`loop_runtime` 不依赖 `runtime`。两者同属一个插件 crate，插件激活时装配为一个整体；外部只看到 `runAgent` 等服务入口，不区分两个模块。会话插件与 Loop 的阶段 Handler 由组合根在激活时注入，Runtime 不感知其内部实现。
+依赖方向是单向的：`runtime` 依赖 `loop_runtime` 的公开入口（`LoopFactory` / `LoopHandle` / `LoopReport`），`loop_runtime` 不依赖 `runtime`。两者同属一个插件 crate，插件激活时装配为一个整体；外部只看到 `AgentRuntimeController` 暴露的业务入口，不区分两个模块。会话插件与 Loop 的阶段 Handler 由组合根在激活时注入，Runtime 不感知其内部实现。
+
+### 2.1 Cordis 服务化装配（V2 实现）
+
+V2 把"插件代次资源"与"业务接口"拆成两层，避免 Runtime 既是生命周期所有者又暴露全部方法：
+
+| 对象 | 生命周期 | 持有内容 | 暴露方式 |
+|---|---|---|---|
+| `AgentRuntimeController` | 一次 Cordis 插件代次 | `ctx: PluginRunContext` + `Arc<AgentRuntimeService<F,S>>` | 通过 `ctx.provide` 注册为 Cordis 服务（`Service::NAME = agent_runtime`），实现 `AgentRuntimeApi` |
+| `AgentRuntimeService` | 随 Controller 代次 | `ctx`、运行时标识、限额、Loop 装配、会话准备、对话历史、实例目录 | 仅被 Controller 调用；也可独立构造用于测试或自定义装配 |
+| `AgentInstance` | 每个 `sessionId` 一例 | `ctx`、实例上下文、状态锁、活动 Run、FIFO 队列、唯一 worker | `AgentHandle` / `AgentSnapshot` |
+
+- **接口契约位置**：`AgentRuntimeApi` 声明在 `core-services/src/execution-and-scheduling/runtime.rs`，只引用 `core-contracts` 的数据结构。实例控制句柄 `AgentHandle` 是插件自身的具体类型，不进入契约；`get` 作为 Controller 的固有方法暴露。
+- **分层**：`AgentRuntimePlugin`（Cordis 入口）→ `AgentRuntimeController`（实现契约，只转发）→ `AgentRuntimeService`（内部调度函数，不实现契约）→ `AgentInstance`（单会话执行）。
+- **装配顺序**：`AgentRuntimeController::new(ctx)` 解析可选模型服务并构造唯一的 `AgentRuntimeService`，再经 `with_service` 登记代次清理（`shutdown(AbortActive)`）。插件入口 `apply(&self, ctx)` 只做"实例化 Controller + `ctx.provide`"，不再接收模型或配置入参。
+- **上下文传递**：`PluginRunContext` 沿 Controller → Service → Instance → Worker 向下游传递；契约 `AgentContext` 保持纯数据不变。
+- **模型依赖**：宿主通过 `LlmRuntimePlugin` 发布 `LlmRuntimeService`。Loop 在模型请求阶段通过 `plugin_ctx` 查找服务并调用 `LlmRuntimeApi`。服务缺席时跳过请求。
+- **实例目录**：`SessionId → AgentEntry` 的映射由 `AgentRuntimeService` 持有；每次 `promptAsync`/`runAgent` 按 `sessionId` 创建或复用 `AgentInstance`，实例数量由 `RuntimeConfig.max_instances` 约束。
 
 ## 3. 标识与生命周期
 
@@ -110,14 +122,9 @@ flowchart TD
 
 Session 数据由会话插件持有，可以比 AgentInstance 存活更久。实例 Dispose 不等于删除会话；之后再次 `runAgent` 同一 Session，会创建新实例并重新走一次"查询 → 恢复或创建"（会话插件此时通常只是复用内存对象）。`RunId` 在 Runtime 与 Loop 模块之间是同一个标识，不重复定义两个运行 ID；Loop 在自己的运行资格上绑定该 RunId。`ExecutionId` 不作为核心结构，需要批次追踪时放进扩展元数据。
 
-同一 `SessionLane` 的实例是**先后替换**关系，任何时刻至多一个活体实例，新旧代际不并存：新实例只在前一实例移出映射之后才能创建。`AgentInstanceId` 正是用来区分这种先后代际，而不是表示多个实例同时存在。
+同一 `SessionId` 的实例是**先后替换**关系，任何时刻至多一个活体实例，新旧代际不并存：新实例只在前一实例移出映射之后才能创建。`AgentInstanceId` 正是用来区分这种先后代际，而不是表示多个实例同时存在。
 
-![Agent 实例与 Run 生命周期](./agent-runtime-design-v1.3-instance-lifecycle.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 stateDiagram-v2
     state Active {
         [*] --> Idle
@@ -133,8 +140,6 @@ stateDiagram-v2
     Closing --> Closed: Run 已退出、worker 已 join、映射已移除
     Closed --> [*]
 ```
-
-</details>
 
 | 对象 | 创建 | 释放 | 是否跨 Run |
 |---|---|---|---|
@@ -157,14 +162,15 @@ pub struct RunAgentRequest {
 
 pub struct Prompt {
     pub text: String,
-    pub attachments: Vec<Attachment>,
+    /// v2 结构化片段；Runtime 与 Loop 只透传，不解释。
+    pub parts: Vec<PromptPart>,
 }
 ```
 
 | 字段 | 必填 | 语义 |
 |---|---|---|
 | `session_id` | 是 | 路由键。Runtime 用它在映射中找实例，会话插件用它在自己内存中找会话 |
-| `prompt` | 是 | 本次模型输入。`attachments` 默认空，只做透传，不做解析与存储 |
+| `prompt` | 是 | 本次模型输入。`parts` 默认空，只做透传，不做解析与存储；非文本片段由 `parts` 承载，`text` 由 text part 合并 |
 | `agent_options` | 是 | 构造 `AgentContext` 的实例属性。实例已存在时必须与既有配置一致 |
 
 `runAgent` 只有这三个参数，没有第二层运行级参数结构。调用方幂等键与链路追踪都不进 Runtime：重复调用按新输入处理，观测标识由适配层在 Runtime 之外处理。
@@ -182,7 +188,7 @@ pub struct AgentOptions {
     pub system_prompt: String,
     pub extras: AgentExtras,                  // 默认 {}
     pub tool_policy: Option<ToolPolicy>,      // 缺省为不额外限制
-    pub model: Option<ModelRef>,              // 缺省取 RuntimeConfig.default_model
+    pub model: Option<ModelRef>,              // 缺省为 None，由模型服务解析
 }
 
 /// 只表达工具名单：Runtime 规范化后透传，不做工具解析与权限判定。
@@ -199,13 +205,15 @@ pub struct ToolPolicy {
 |---|---|---|---|
 | `agent_id` | 是 | 无 | 业务身份。根 Agent 与子 Agent 由调用方各自分配 |
 | `parent_agent_id` | 是 | `None` | 父 Agent 关联。同一插件内并发运行的父子 Agent 使用不同 `sessionId` |
-| `agent_name` / `agent_type` | 是 | 无 | 展示名与类型；参与日志与指标的低基数标签 |
+| `agent_name` / `agent_type` | 是 | `agent_name = "main"`、`agent_type = ""`（未指定） | 展示名与类型；参与日志与指标的低基数标签 |
 | `system_prompt` | 是 | 无 | 实例级 system prompt。Loop 阶段装配时读取 |
 | `extras` | 是 | `{}` | 按命名空间划分的扩展 JSON，Runtime 不解释 |
 | `tool_policy` | 是 | `allow = None`、`deny` 为空（不额外限制） | 只含 allow / deny 名单；不含并发上限，也不做判定 |
-| `model` | 是 | `RuntimeConfig.default_model` | provider / model / reasoning effort / max_tokens 的组合 |
+| `model` | 是 | `None`（未设置） | provider / model / reasoning effort / max_tokens 的组合；调用方未指定时保持 `None`，不注入运行时默认值 |
 
 `tool_policy` 是唯一的工具能力表达。Runtime 只负责规范化（去重、排序、剔除空名）并把结果写进 `AgentContext`；工具集解析、权限判定与执行并发全部由工具与权限模块负责，`allow = None` 也不是"一定可执行"的承诺，只是"Runtime 不额外收窄"。工作区、运行预算与实例队列容量都不是 Agent 属性：工作区属于会话配置，预算属于 Loop 模块，队列容量是 Runtime 的全局配置项，三者都不进入 `AgentOptions`。
+
+V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.modelID` 映射为 `AgentOptions.model`；请求未携带模型时保持 `None`，由模型服务解析会话选择或部署默认模型。
 
 ### 4.3 补充参数的取舍
 
@@ -259,9 +267,9 @@ impl AgentHandle {
 
 `Started` 表示实例空闲，已创建 `ActiveRun(Pending)`（含 RunId 与取消令牌）；`Queued` 表示实例正在运行，输入已受理并给出队列位置，RunId 在出队时分配。两者都返回 `SubmissionId`。回执不等待执行完成，避免把长任务塞进请求/响应路径；需要结果时用句柄等待。
 
-V2 的 `AgentHandle` 直接持有 `Arc<AgentInstance>` 与注册表的弱引用，`identity()` 取自 `AgentContext.identity`；`InstanceControl` / `StatusReceiver` 只是 V1.3 的概念名，V2 把控制与订阅方法直接实现为 `AgentHandle` 的方法。`InstanceControl` 概念上的方法集为 `abort / abort_run / dispose / wait* / status / subscribe_status`，不暴露 Loop 内部对象。文中出现的 `ModelRef`、`ToolPolicy`、`Attachment`、`UsageSummary`、`LoopError` 等类型来自 Loop、会话与交互模块的既有契约；本文只规定 Runtime 侧的取值、补全与透传方式。
+V2 的 `AgentHandle` 直接持有 `Arc<AgentInstance>` 与注册表的弱引用，`identity()` 取自 `AgentContext.identity`；`InstanceControl` / `StatusReceiver` 只是 V1.3 的概念名，V2 把控制与订阅方法直接实现为 `AgentHandle` 的方法。`InstanceControl` 概念上的方法集为 `abort / abort_run / dispose / wait* / status / subscribe_status`，不暴露 Loop 内部对象。文中出现的 `ModelRef`、`ToolPolicy`、`UsageSummary`、`LoopError` 等类型来自 Loop、会话与交互模块的既有契约；本文只规定 Runtime 侧的取值、补全与透传方式。
 
-Runtime 级接口保持最小：
+业务接口由 `AgentRuntimeController` 暴露，实例控制面仍由 `AgentHandle` 承担。Controller 是唯一注册的 Cordis 服务：
 
 | 接口 | 入参与返回 | 说明 |
 |---|---|---|
@@ -272,24 +280,19 @@ Runtime 级接口保持最小：
 | `dispose` | `&SessionId → Result<()>` | 关闭实例并移出映射，不动会话 |
 | `shutdown` | `ShutdownMode → Result<()>` | 关闭 Runtime 门禁并收敛所有实例 |
 
-Runtime 不提供 `get_context`，也不提供按会话的匿名 `wait`。`AgentContext` 是实例内部配置，只以 `runLoop` 参数的形式交给 Loop；结果领取属于实例能力，必须经 `AgentHandle::wait` 完成——句柄既携带实例代际，也能在实例 `Closed` 后继续读取未过期的终态，而按 `sessionId` 查询在映射移除后就只能得到 `NotFound`。
+Runtime 不提供 `get_context`，也不提供按会话的匿名 `wait`。`get` 是 Controller 的固有方法，返回插件内部的具体 `AgentHandle`；句柄类型不进入 `AgentRuntimeApi` 契约。`AgentContext` 是实例内部配置，只以 `runLoop` 参数的形式交给 Loop；结果领取属于实例能力，必须经 `AgentHandle::wait` 完成——句柄既携带实例代际，也能在实例 `Closed` 后继续读取未过期的终态，而按 `sessionId` 查询在映射移除后就只能得到 `NotFound`。
 
 ### 4.5 校验与配置一致性
 
-- `session_id` 非空、`prompt.text` 非空、`agent_id` / `agent_name` / `agent_type` 非空、模型 `provider` / `model` 非空；`parent_agent_id == agent_id` 直接拒绝（`InvalidInput`）。
-- 普通对话通道先对 `session_id` 去首尾空白再校验与写入；持久 Turn 通道保留原始 `session_id`（SQLite 使用精确标识），见 §16.3。V2 的校验落在 `normalize_request`，并且发生在获取创建占位之前。
-- `agent_options` 先规范化再比较：字符串去首尾空白、`extras` 按键排序、缺省值补齐。实例已存在且规范化结果不同 → `AgentOptionsConflict`，且**在查询会话之前**失败，避免产生无意义的会话查询与准备；同一通道已有创建事务但 `agent_options` 不同也返回 `AgentOptionsConflict`。
+- `session_id` 非空、`prompt.text` 非空、`agent_id` / `agent_name` 非空、模型若提供则 `provider` / `model` 非空；`parent_agent_id == agent_id` 直接拒绝（`InvalidInput`）。`agent_type` 是可选标签，未指定时保留空串，不合成默认类型。
+- `session_id` 去首尾空白后再校验与写入。V2 的校验落在 `normalize_request`，并且发生在获取创建占位之前。
+- `agent_options` 先规范化再比较：字符串去首尾空白、`extras` 按键排序、缺省值补齐。实例已存在且规范化结果不同 → `AgentOptionsConflict`，且**在查询会话之前**失败，避免产生无意义的会话查询与准备；同一会话已有创建事务但 `agent_options` 不同也返回 `AgentOptionsConflict`。
 - 本版不做请求去重：没有幂等键，重复提交同一 `prompt` 会产生两条独立输入，各自分配 `SubmissionId`，按 FIFO 各执行一次。去重与重试判定由调用方或编排层负责。
 - Runtime 门禁为 `Closing/Closed` 时 → `RuntimeClosed`；实例处于 `Closing` 时 → `Closing`。
 
 ## 5. `runAgent` 四步执行流程
 
-![runAgent 四步执行流程](./agent-runtime-design-v1.3-run-agent-flow.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 sequenceDiagram
     autonumber
     participant H as Host
@@ -335,8 +338,6 @@ sequenceDiagram
     I->>I: 折算 RunReport、结算、回收 ActiveRun、唤醒等待者
 ```
 
-</details>
-
 四步的顺序是设计约束，不是实现细节。各阶段涉及的数据结构见 §15.4 与 §15.5。**先有实例，才有会话准备的归属；先有会话，才能发布实例；实例发布后才允许接纳输入与执行**。会话准备失败时，未发布的实例直接回收，不进入映射，也不调用 Loop。
 
 > **V2 创建者路径的顺序**：先 `prepare_session`，成功后才构造并发布 `AgentInstance`；会话准备仍归属创建占位，失败时撤销占位、不产生实例。四步的语义（实例归属 → 会话 → 发布 → 受理）不变，差异见 §16.3。
@@ -344,10 +345,10 @@ sequenceDiagram
 ### 5.1 第一步：构建 AgentInstance（不存在则创建，存在则复用）
 
 ```rust
-// 泛型参数 H: LoopHandle 从略；键是 SessionLane { session_id, persistent }。
+// 泛型参数 H: LoopHandle 从略；键是 SessionId。
 pub fn acquire_instance(
     registry_handle: &AgentRegistryHandle<H>,
-    session_lane: &SessionLane,
+    session_id: &SessionId,
     request: &RunAgentRequest,
     max_instances: usize,
 ) -> Result<InstanceAcquisition<H>, AgentError>;
@@ -368,7 +369,7 @@ struct CreationTransaction<H> {
 
 struct CreationReservation<H> {
     registry_handle: AgentRegistryHandle<H>,
-    session_lane: SessionLane,
+    session_id: SessionId,
     instance_generation: u64,
     creation_transaction: Arc<CreationTransaction<H>>,
 }
@@ -382,7 +383,7 @@ struct CreationReservation<H> {
 | `Create` | 自己抢到了占位 | 释放注册表锁后先准备会话；成功后构造实例并在同一把锁内发布 `Live`；失败则撤销占位 |
 | `Join` | 别人正在创建 | 在锁外等待同一个 `CreationTransaction`；成功后拿同一实例，失败透传同一错误，绝不另起一套初始化 |
 
-1. 在注册表短临界区内查 `map<SessionLane, AgentEntry>`。
+1. 在注册表短临界区内查 `map<SessionId, AgentEntry>`。
 2. 命中 `Live`：返回 `InstanceAcquisition::Live`。调用方校验配置一致后直接复用，不构造新 Context、不重建 `LoopFactory` 依赖。
 3. 命中 `Creating` 且 `agent_options` 与本次相同：返回 `InstanceAcquisition::Join`。等待在锁外进行，不占注册表锁；占位失败时所有等待者收到同一个错误。命中 `Creating` 但配置不同 → `AgentOptionsConflict`。
 4. 未命中：插入 `Creating{creation_transaction}` 并返回 `InstanceAcquisition::Create`。`CreationReservation` 是创建权的凭证，`Drop` 时会校验“条目仍是本事务”后撤销占位并发布 `CreationInterrupted`。调用方**释放注册表锁**后先做会话准备，成功再构造 `AgentInstance`（内含 `AgentContext`、常驻 worker 与快照 watch），随后发布。
@@ -444,24 +445,24 @@ pub struct SessionData {
 
 Runtime 不调用会话的保存、flush 或事务接口。最后一个 Turn 之后的持久化时机由 Loop 与会话插件的契约决定，不在本设计承诺。
 
-### 5.3 第三步：维护 `map<SessionLane, AgentEntry>`
+### 5.3 第三步：维护 `map<SessionId, AgentEntry>`
 
 ```rust
 // V2 没有独立的 publish / remove 方法，两者都在注册表锁内的短临界区完成：
-// 发布（AgentRuntime::accept_input）：
-//   registry.entries.insert(session_lane, AgentEntry::Live(instance.clone()));
+// 发布（AgentRuntimeService::accept_input）：
+//   registry.entries.insert(session_id, AgentEntry::Live(instance.clone()));
 //   creation_transaction.publish_result.send_replace(Some(Ok(instance.clone())));
-// 摘除（AgentHandle::dispose / AgentRuntime::dispose）：
-//   仅当 entries[lane] 仍是同一个 Arc 时才 remove（compare-and-remove）。
+// 摘除（AgentHandle::dispose / AgentRuntimeService::dispose）：
+//   仅当 entries[session_id] 仍是同一个 Arc 时才 remove（compare-and-remove）。
 ```
 
 - 发布是**同一把锁内的一次替换**：`Creating{transaction}` → `Live(instance)`，并通过 `watch` 的 `publish_result` 完成唯一发布点，一次性唤醒所有 `Join` 等待者。等待者拿到的实例代际必须与占位一致。
 - 创建期间实例已被 `dispose` 或 Runtime 已开始关闭：不再发布，`dispose` 路径返回 `ClosingDuringCreation`、`shutdown` 路径返回 `RuntimeClosed`，映射中不留下 `Live` 条目；`CreationReservation::Drop` 会按“仍是本事务”校验后撤销占位。
 - 映射对外只暴露已发布实例：`get` / `list` 看不到 `Creating`。
-- 移除按代际校验：V2 在 `dispose` / `AgentHandle::dispose` 内做一次 **compare-and-remove**——锁内先比对条目里的 `Arc::ptr_eq`，相等才删。同一通道的实例**前后代际不会并存**：新实例只在前一实例移出映射后才能创建。这条校验防的是**重复或迟到的清理动作**——例如 A 已摘除、同 `SessionLane` 已建立新实例 B 之后，A 的一次迟到清理回调再次执行 removal；此时若按 `sessionId` 直接删，就会把 B 删掉。所以删除必须带代际比对，且动作本身要幂等。
-- 映射的条目数与 `RuntimeConfig.max_instances` 挂钩；创建前预检，满则 `InstanceLimit`，不阻塞已有实例的运行。V2 在满额时会先尝试回收可安全空闲的持久通道代次（`retire_idle_generation`），普通对话仍返回 `InstanceLimit`。
+- 移除按代际校验：V2 在 `dispose` / `AgentHandle::dispose` 内做一次 **compare-and-remove**——锁内先比对条目里的 `Arc::ptr_eq`，相等才删。同一会话的实例**前后代际不会并存**：新实例只在前一实例移出映射后才能创建。这条校验防的是**重复或迟到的清理动作**——例如 A 已摘除、同 `SessionId` 已建立新实例 B 之后，A 的一次迟到清理回调再次执行 removal；此时若按 `sessionId` 直接删，就会把 B 删掉。所以删除必须带代际比对，且动作本身要幂等。
+- 映射的条目数与 `RuntimeConfig.max_instances` 挂钩；创建前预检，满则 `InstanceLimit`，不阻塞已有实例的运行。
 
-映射不是缓存。它只回答"这个 `SessionLane` 现在有没有活体实例"；会话是否存在、是否能恢复，由会话插件回答。两个问题分开，才不会出现 Runtime 持有陈旧会话视图的问题。
+映射不是缓存。它只回答"这个 `SessionId` 现在有没有活体实例"；会话是否存在、是否能恢复，由会话插件回答。两个问题分开，才不会出现 Runtime 持有陈旧会话视图的问题。
 
 ### 5.4 第四步：`runLoop(agentContext)` → `create` + `run()`
 
@@ -547,12 +548,7 @@ impl AgentInstance {
 }
 ```
 
-![followup 与 RunWorker：登记入口与唯一执行者](./agent-runtime-design-v1.3-followup-worker.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 sequenceDiagram
     autonumber
     participant H as Host
@@ -592,8 +588,6 @@ sequenceDiagram
     H->>I: handle.wait(submissionId)
     I-->>H: SubmissionReport
 ```
-
-</details>
 
 **容量不是调用参数**：受理入口不接收 `capacity`。上限由实例持有：V2 直接读 `AgentInstance.runtime_config.max_pending_inputs`（V1.3 设计为创建时固化字段）。这样同一实例的容量不会因调用方、调用次数而漂移，单次请求也无法绕过上限。
 
@@ -656,14 +650,15 @@ pub struct AgentContext {
     pub parent_agent_id: Option<AgentId>,
     pub agent_name: String,
     pub agent_type: String,
+    pub mode: Option<String>,
 
-    // 扩展与工具名单（来自 AgentOptions）
+    // 扩展与工具名单（来自 AgentOptions，未声明时为 None）
     pub system_prompt: String,
-    pub extras: AgentExtras,
-    pub tool_policy: ToolPolicy,
+    pub extras: Option<AgentExtras>,
+    pub tool_policy: Option<ToolPolicy>,
 
-    // Runtime 补全：模型快照（缺省已由 RuntimeConfig 填好）
-    pub model: ModelRef,
+    // 模型快照：来自 AgentOptions；未指定时为 None，不注入运行时默认值
+    pub model: Option<ModelRef>,
 }
 
 pub type AgentExtras = BTreeMap<String, Value>;
@@ -681,12 +676,7 @@ impl AgentContext {
 
 ### 6.2 字段来源与构造规则
 
-![AgentOptions 到 AgentContext 的构造](./agent-runtime-design-v1.3-context-construction.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 flowchart LR
     subgraph IN["AgentOptions · 调用方"]
         A1["agentId / parentAgentId<br/>agentName / agentType"]
@@ -694,7 +684,7 @@ flowchart LR
         A3["model / toolPolicy"]
     end
     subgraph CFG["RuntimeConfig · 插件配置"]
-        C1["默认模型 / 默认工具策略"]
+        C1["默认工具策略"]
     end
     subgraph OUT["AgentContext · 实例内 Arc 共享"]
         O1["业务身份（规范化）"]
@@ -705,26 +695,25 @@ flowchart LR
     A1 --> O1
     A2 --> O2
     A3 --> O3
-    C1 -->|"补全缺省"| O3
+    C1 -->|"补全工具名单缺省"| O3
     RUN["runAgent.sessionId"] --> O4
     RTM["Runtime 分配"] --> O4
 ```
 
-</details>
-
 | 来源 | 字段 | 规则 |
 |---|---|---|
 | `agentOptions` | `agent_id`、`parent_agent_id`、`agent_name`、`agent_type` | 原样写入，字符串去首尾空白；`parent_agent_id == agent_id` 拒绝 |
+| Runtime | `mode` | 可选的创建模式标签，由调用方定义；未指定时为 `None`。不经过 `AgentOptions`，只出现在冻结快照里 |
 | `agentOptions` | `system_prompt` | 原样写入；允许为空，表示只用 Loop 的装配规则 |
 | `agentOptions` | `tool_policy` | 规范化 allow / deny（去重、排序、剔除空名）；缺省 `allow = None`、`deny` 为空 |
-| `agentOptions` | `extras` | 未提供时写入空对象 `{}`；键必须带命名空间前缀（如 `module.key`） |
-| `agentOptions` | `model` | 未提供时用 `RuntimeConfig.default_model` 补全，写入**补齐后的快照**，后续不再变化 |
+| `agentOptions` | `extras` | 非空时原样写入，空对象保持 `None`；键必须带命名空间前缀（如 `module.key`） |
+| `agentOptions` | `model` | 提供时去首尾空白并写入**冻结快照**，后续不再变化；未提供时保持 `None`，由模型服务在请求阶段解析会话选择或部署默认模型 |
 | `runAgent` | `session_id` | 路由参数写入 `identity.session_id`，同时作为会话插件查找键 |
 | Runtime | `agent_instance_id` | 每次实例创建分配 Runtime 内唯一字符串，写入 `identity.agent_instance_id`；同一 Session 的新实例代际不同 |
 | Runtime | `runtime_id` | 插件激活时分配，写入 `identity.runtime_id` |
 | Runtime | `generation` | 注册表 `next_generation` 递增，同一 Session 的新实例代际不同 |
 
-V2 的规范化在 `registry::acquire_instance` 之前完成（`runtime.rs::normalize_request`）：规范化失败返回 `InvalidInput`，此时尚未注册占位，也尚未接触会话插件，清理量最小；`RuntimeConfig` 的非法值由 `AgentRuntime::new` 直接拒绝（`ConfigError`）。实例构造本身不做可失败校验，因此没有“构造失败”清理路径。
+V2 的规范化在 `registry::acquire_instance` 之前完成（`service.rs::normalize_request`）：规范化失败返回 `InvalidInput`，此时尚未注册占位，也尚未接触会话插件，清理量最小；`RuntimeConfig` 的非法值由 `AgentRuntimeService::with_delegates` / `AgentRuntimeController::new` 直接拒绝（`ConfigError`）。实例构造本身不做可失败校验，因此没有“构造失败”清理路径。
 
 ### 6.3 Context 刻意不包含什么
 
@@ -741,7 +730,7 @@ V2 的规范化在 `registry::acquire_instance` 之前完成（`runtime.rs::norm
 // 泛型参数 H: LoopHandle 从略。
 pub struct AgentInstance {
     agent_context: AgentCtx,                        // 跨 Run 共享的不可变快照
-    session_lane: SessionLane,                      // { session_id, persistent }
+    session_id: SessionId,                          // 实例所属会话，用于目录查找与代次校验
     agent_options: AgentOptions,                    // 规范化后的配置，供复用一致性校验
     runtime_config: Arc<RuntimeConfig>,
     state: Mutex<InstanceState>,                    // std::sync::Mutex；短临界区，不跨 await
@@ -772,7 +761,6 @@ struct ActiveRun {
     stage: RunStage,
     cancellation_token: CancellationToken,          // 本次 Run 的协作取消令牌，与 run_id 绑定
     pending_prompt: Option<Prompt>,                 // 由唯一 worker 取走后置空
-    host_dispatch: Option<HostedRunDispatch>,       // 宿主借用通道；普通对话为 None
     loop_handle: Option<Arc<H>>,                    // H: LoopHandle；create 成功后写入；run() 返回后随 ActiveRun 回收
     abort_requested: bool,                          // 已受理针对本次 Run 的 Abort（调度事实，不改写 Loop 结果）
     observed_loop_status: Option<LoopStatus>,       // LoopStatus 的缓存观测值，只用于派生快照
@@ -781,20 +769,19 @@ struct ActiveRun {
 struct AcceptedInput {
     submission_id: SubmissionId,
     prompt: Prompt,
-    host_dispatch: Option<HostedRunDispatch>,
 }
 ```
 
 `Mutex<InstanceState>` 只保护状态迁移，不跨越任何 `await`：会阻塞的事情（会话准备、`create` + `run()`、join worker）都在锁外完成。`ActiveRun` 在预留时创建取消令牌，令牌与 RunId 绑定；旧令牌永远影响不到新 Run。`loop_handle` 只在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 一起回收——句柄不跨 Run 复用。`settled_reports` 保存有限条数的终态，`report_waiters` 保存尚未结算输入的 watch 发送端，供 `wait` / `wait_run` 命中；保留期由配置决定，过期返回 `ReportExpired`。
 
-`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识、内容与可选的宿主派发通道。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按 `pending_inputs.len()` 计算，只用于回执，不存进队列元素。
+`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识与内容。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按 `pending_inputs.len()` 计算，只用于回执，不存进队列元素。
 
 `RunStage` 是 Runtime 视角下**单次 Run 的进度**，与 Loop 的 `LoopStatus`、对外 `AgentStatus` 不是同一层：
 
 | 阶段 | 含义 | 何时进入 |
 |---|---|---|
 | `Pending` | 已分配 RunId 与 `ActiveRun`，记录置于 `active_run`，worker 还没调用 `create` | `begin_run`：空闲受理时预留，或上一次结算后立即为队首先行预留 |
-| `Running` | `create` 已成功、`run()` 执行中，执行权在 Loop（宿主借用通道在交出输入后也进入此阶段） | `execute_run` 中 `create` 成功后；宿主派发在发送成功后 |
+| `Running` | `create` 已成功、`run()` 执行中，执行权在 Loop | `execute_run` 中 `create` 成功后 |
 | `Finishing` | `LoopReport` 已返回，Runtime 正在写终态、唤醒等待者、回收 `ActiveRun` | `settle_run` 在取出 `ActiveRun` 之前 |
 
 完整的数据结构与属性定义见 §15。它只用于 Runtime 内部判断迁移是否合法：启动前 abort 看 `Pending`（可以完全不进 Loop），Abort 与完成竞争看 `Finishing`（结果已产生，不改写），下一条输入看是否已经离开 `Finishing`。LoopStatus 描述 Loop 自己的状态，AgentStatus 是对外派生值，三者不能互相替代。
@@ -859,7 +846,7 @@ pub(crate) enum RunExit {
 }
 ```
 
-`LoopFactory` 由 Loop 模块自己实现（V2 在 `v2/loop_runtime/mod.rs` 的 `EngineFactory`，经 crate 根导出为 `DefaultLoopFactory`），Runtime 只持有注入的泛型工厂 `Arc<F>`（`F: LoopFactory`）。它没有 Run 级状态（Run 状态在 `LoopHandle` 与 `LoopContext` 里），所以一个工厂可以被多个实例共享；每调一次 `create` 才产出一个绑定 `RunId` 的句柄。
+`LoopFactory` 由 Loop 模块自己实现（V2 在 `v2/loop_runtime/mod.rs` 的 `LoopEngine`，经 crate 根导出为 `DefaultLoopFactory`），Runtime 只持有注入的泛型工厂 `Arc<F>`（`F: LoopFactory`）。它没有 Run 级状态（Run 状态在 `LoopHandle` 与 `LoopContext` 里），所以一个工厂可以被多个实例共享；每调一次 `create` 才产出一个绑定 `RunId` 的句柄。
 
 折算规则：
 
@@ -954,12 +941,7 @@ worker 不在空队列上常驻等待，**空即退出、按需重新拉起**：
 
 ### 8.2 Followup：同实例的下一条输入
 
-![Followup 与串行 Run](./agent-runtime-design-v1.3-followup.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 sequenceDiagram
     participant H as Host
     participant R as AgentRuntime
@@ -978,8 +960,6 @@ sequenceDiagram
     I->>D: run()（新的句柄，新 RunId）
     D-->>I: LoopReport 2
 ```
-
-</details>
 
 - Followup 不引入新概念：它就是"同 `sessionId` 再调一次 `runAgent`"。实例命中即复用，`AgentContext` 不变，`RunId` 与 `SubmissionId` 各自新分配。
 - 名字澄清：V1.3 的 `followup()` 是实例的**接纳方法**（V2 落地为 `accept_input`）；首次输入与后续输入都走它。业务语义上的"Followup"特指同一实例的后续输入。同名但不同层，读的时候按上下文区分。
@@ -1001,12 +981,7 @@ sequenceDiagram
 
 ### 8.3 Abort
 
-![Abort 调用链](./agent-runtime-design-v1.3-abort.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 sequenceDiagram
     participant H as Host
     participant R as AgentRuntime
@@ -1021,8 +996,6 @@ sequenceDiagram
     D-->>I: run() 返回 LoopReport（Interrupted）
     I->>I: 折算后再回收 ActiveRun；队列非空则启动新 Run，否则派生 Idle
 ```
-
-</details>
 
 ```rust
 pub enum AbortDisposition { Accepted, AlreadyInterrupting, NotRunning, StaleRun }
@@ -1048,12 +1021,7 @@ pub struct AbortReceipt { pub instance_id: AgentInstanceId, pub run_id: Option<R
 
 ### 8.4 Dispose
 
-![Dispose 流程](./agent-runtime-design-v1.3-dispose.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 flowchart TD
     A["dispose(sessionId)"] --> B{"实例存在且代际匹配?"}
     B -->|否| Z["NotFound / StaleInstance"]
@@ -1066,8 +1034,6 @@ flowchart TD
     G --> H["lifecycle = Closed，发布 Disposed"]
     H --> I["唤醒 dispose 等待者"]
 ```
-
-</details>
 
 每条输入按 `SubmissionId` 只结算一次：若 `active` 已是 `Pending`，它对应的队首输入在“结算当前 Run”这一步已处理，后续“取消排队输入”必须跳过它，避免同一输入出现两个终态。
 
@@ -1201,10 +1167,12 @@ pub enum AgentError {
 
 `WorkerFaulted` 表示 worker 任务 panic / join 失败（或 `run()` 抛出 `JoinError`）；`InstanceFaulted` 表示实例已处于 `Faulted` 子态，拒绝新输入。两者都保留实例与映射，等待 `dispose` 收敛，绝不静默重建同名实例。`LoopCreateFailed` 表示 `LoopFactory::create` 返回 `LoopCreateError`：该输入未进入 Loop，实例不受影响。`CreationInterrupted` 表示会话准备期间创建占位被撤销（例如创建者被丢弃或 Runtime 开始关闭），输入未进入实例。`StaleReport` 表示 `LoopReport` 的身份字段与当前 Run / 实例不一致，按迟到结果丢弃并置 fault。`CancelledBeforeStart` 表示输入在进入 Loop 前被取消。`creation_timeout` 只约束**会话准备**的时长（V2 的实例构造是本地同步动作，不在计时内），`drain_timeout` 约束 `dispose` / `shutdown` 等待 worker 退出的时长。
 
+`RuntimeConfig.default_model` 是契约保留字段：Runtime 不再读取它，`AgentOptions.model` 缺省时保持 `None`，`validate_runtime_config` 也不校验该字段。模型选择交给模型服务：Loop 的模型请求仅在模型存在时提交目标（`PrepareCallOptions.target`），未指定模型时不提交目标，由模型服务按会话选择或部署默认值解析。
+
 | Rust 错误 | 对外错误码 | 场景 |
 |---|---|---|
-| `InvalidInput` | `agent.runtime.invalid_input` | 必填缺失、身份自引用、附件格式非法 |
-| `ConfigError` | `agent.runtime.config_error` | 默认模型/工作区缺失，插件配置非法 |
+| `InvalidInput` | `agent.runtime.invalid_input` | 必填缺失、身份自引用、显式模型缺 provider / model、附件格式非法 |
+| `ConfigError` | `agent.runtime.config_error` | 实例限额、超时或终态保留等运行时配置非法 |
 | `NotFound` | `agent.runtime.instance_not_found` | 按 `sessionId` 找不到实例 |
 | `Closing` / `Disposed` | `agent.runtime.instance_closing` / `.disposed` | 实例已进入关闭或已关闭 |
 | `RuntimeClosed` | `agent.runtime.shutting_down` | Runtime 门禁已关闭 |
@@ -1229,38 +1197,38 @@ pub enum AgentError {
 
 ```text
 crates/core/plugins/execution-and-scheduling/agent-runtime/src/
-├── lib.rs                # 公开导出：AgentRuntime / AgentHandle / DefaultLoopFactory / InMemorySessionDelegate
+├── lib.rs                # 公开导出：AgentRuntimeController / AgentRuntimeService / AgentRuntimePlugin / AgentHandle / DefaultLoopFactory / LlmRuntimePlugin / InMemorySessionDelegate
 ├── descriptor.rs         # 插件描述符
-├── plugin.rs             # Cordis 适配入口：生命周期、Service 发布与代次控制
+├── plugin.rs             # Cordis 适配入口：AgentRuntimePlugin / LlmRuntimePlugin，只实例化并 ctx.provide
 ├── v1/                   # 迁移期持久 Turn 内核（本设计不展开）
 └── v2/
     ├── mod.rs            # 声明 delegates / loop_runtime / runtime 三个模块
-    ├── delegates.rs      # 上下文装配、模型请求与工具执行的占位实现（SharedModel / DefaultContext / EmptyDelegates）
+    ├── conversation_history.rs # V2 已完成问答的会话历史
     ├── loop_runtime/
-    │   ├── mod.rs        # EngineFactory / DefaultLoopFactory / EngineHandle：创建句柄、状态观测与取消受理
+    │   ├── mod.rs        # LoopEngine / DefaultLoopFactory / DefaultLoopHandle：创建句柄、状态观测与取消受理
     │   ├── engine.rs     # 每轮阶段编排、Finalize、续推与清理监听器汇总
     │   ├── context.rs    # LoopContext（单 Run 私有，Runtime 不可见）
     │   ├── phases.rs     # 公共业务阶段的钩子、事件与适配器协议
     │   └── extensions.rs # LoopExtension / CleanupListener 扩展点
-    ├── runtime.rs        # AgentRuntime：run_agent / run_hosted / accept_input / dispose / shutdown
+    ├── runtime.rs        # AgentRuntimeController{ctx, service}：实现契约、代次装配与转发
     └── runtime/
-        ├── registry.rs   # AgentRegistry / AgentRegistryHandle / SessionLane / AgentEntry / CreationTransaction / CreationReservation / InstanceAcquisition / acquire_instance
+        ├── service.rs    # AgentRuntimeService：内部调度函数（run_agent / accept_input）与实例目录、请求规范化
+        ├── registry.rs   # AgentRegistry / AgentRegistryHandle / SessionId / AgentEntry / CreationTransaction / CreationReservation / InstanceAcquisition / acquire_instance
         ├── instance.rs   # AgentInstance / InstanceState / ActiveRun / AcceptedInput / RunStage / InstanceLifecycle / 快照发布会
         ├── worker.rs     # 常驻 run_worker / execute_run / settle_run
         ├── handle.rs     # AgentHandle：status / wait / wait_run / abort / abort_run / dispose
-        ├── session.rs    # prepare_session 编排 + InMemorySessionDelegate
-        └── persistent.rs # PersistentTurnReport / run_persistent_turn / persistent_handle
+        └── session.rs    # prepare_session 编排 + InMemorySessionDelegate
 ```
 
-`LoopFactory` 由 **Loop 模块自己实现**（V2 为 `v2/loop_runtime/mod.rs` 的 `EngineFactory`，crate 根导出 `DefaultLoopFactory`）；Runtime 侧只持有注入的泛型 `Arc<F>`（`F: LoopFactory`），不构造 `LoopEngine` / `LoopContext` 等内部对象。V2 的装配顺序是：`AgentRuntime::new`（由 `plugin.rs` 调用）接收 `RuntimeConfig`、`LoopFactory` 与 `SessionDelegate` 并校验配置 → 创建注册表与快照通道 → 创建者构造 `AgentInstance` 时把 `Arc<F>` 交给常驻 worker（实例本身不保存工厂字段）。
+`LoopFactory` 由 **Loop 模块自己实现**（V2 为 `v2/loop_runtime/mod.rs` 的 `LoopEngine`，crate 根导出 `DefaultLoopFactory`）；Runtime 侧只持有注入的泛型 `Arc<F>`（`F: LoopFactory`），不构造 `LoopEngine` / `LoopContext` 等内部对象。V2 的装配顺序是：`AgentRuntimeController::new(ctx)` 用 `ctx` 绑定默认 Loop 工厂并构造唯一的 `AgentRuntimeService`（持有 `ctx`、`RuntimeConfig`、`Arc<F>`、`SessionDelegate`、对话历史与实例目录）→ `AgentRuntimeController::with_service` 在 `ctx` 上登记代次清理 → 创建者构造 `AgentInstance` 时把 `ctx` 与 `Arc<F>` 交给常驻 worker（实例本身不保存工厂字段）。
 
 `v2/loop_runtime/` 的其余内部模块（Turn、Phase、Finalize、Continuation、Lifecycle）按 Loop V5 的模块结构组织，Runtime 不引用：`runtime` 只依赖 `LoopFactory::create`、`LoopHandle::{run, abort, status}` 与 `LoopReport`。
 
-`lib.rs` 只做公开导出；Cordis 装配点在 `plugin.rs`，解析配置、创建 Runtime、注入会话与 Loop 依赖，并注册 Runtime 服务。`runtime` 依赖 `loop_runtime` 的公开入口；反向依赖禁止。插件卸载调用 Runtime 的 `shutdown`，等待实例全部 `Closed` 后再释放服务与端口。
+`lib.rs` 只做公开导出；Cordis 装配点在 `plugin.rs`，`apply(&self, ctx)` 只实例化 `AgentRuntimeController` 并通过 `ctx.provide` 发布服务，模型与执行依赖由 Controller/Service 解析或注入；代次退役由 `AgentRuntimeController::new` 登记的清理调用 `AgentRuntimeService::shutdown(AbortActive)`，等待实例全部 `Closed` 后服务与端口才释放。`runtime` 依赖 `loop_runtime` 的公开入口；反向依赖禁止。
 
 ## 12. 核心不变量
 
-1. 同一 Runtime、同一 `SessionLane` 同时最多一个 `Live` 实例；创建占位也必须排他（普通通道与持久通道各一个，见 §16.3）。
+1. 同一 Runtime、同一 `SessionId` 同时最多一个 `Live` 实例；创建占位也必须排他。
 2. `AgentContext` 在实例创建时构造一次，跨 Run 使用同一 `Arc`；运行级参数不得写回 Context。
 3. 会话数据只存在于会话插件；Runtime 不加载、不缓存、不复制会话历史。
 4. `runAgent` 的四步语义固定：实例归属（占位/复用）→ 会话准备 → 发布映射 → 受理执行；任何一步失败都在该步收敛，不跨越进入下一步。V2 创建者路径在会话准备成功后才构造实例（见 §16.3）。
@@ -1324,8 +1292,8 @@ crates/core/plugins/execution-and-scheduling/agent-runtime/src/
 
 | 边界 | Rust 责任锚点 | 验收场景 |
 |---|---|---|
-| 统一运行入口、参数校验与配置一致性 | `v2::runtime::AgentRuntime::run_agent`、`v2::runtime::normalize_request` | T08、T25、T26、T32 |
-| 实例创建/复用与映射维护 | `v2::runtime::registry::acquire_instance(&AgentRegistryHandle, ...)`、`CreationReservation`（发布在 `AgentRuntime::accept_input` 内联）、`AgentHandle::dispose` 的 compare-and-remove | T01、T03、T04、T17、T19、T30 |
+| 统一运行入口、参数校验与配置一致性 | `v2::runtime::AgentRuntimeController`（实现契约）、`v2::runtime::service::normalize_request` | T08、T25、T26、T32 |
+| 实例创建/复用与映射维护 | `v2::runtime::registry::acquire_instance(&AgentRegistryHandle, ...)`、`CreationReservation`（发布在 `AgentRuntimeService::accept_input` 内联）、`AgentHandle::dispose` 的 compare-and-remove | T01、T03、T04、T17、T19、T30 |
 | 会话查询、创建、恢复的语义与失败 | `v2::runtime::session::prepare_session`（经 `SessionDelegate::query_session` / `resume_session` / `create_session`） | T04、T05、T06、T30、T31 |
 | 上下文跨 Run 稳定与 Loop 调用 | `core_contracts::AgentContext`、`v2::runtime::worker::execute_run`（组装 `LoopInput`）、`LoopFactory::create` / `LoopHandle::run` | T07、T10、T34、T35 |
 | 串行 Run、取消与关闭 | `v2::runtime::worker::run_worker`、`AgentInstance::accept_input`、`AgentHandle::wait` / `abort` / `status`、`LoopHandle::abort` / `status` | T08–T16、T20–T23、T27、T33 |
@@ -1376,7 +1344,7 @@ V1.3 初稿的 Loop 接入契约按 V1.2 的门面写法（`LoopEngine::run_loop
 | 项目 | 修订前 | 本版（对齐 Loop V5） |
 |---|---|---|
 | Loop 入口 | `LoopEngine::run_loop(ctx, RunInput) -> Result<RunReport, LoopError>` | `LoopFactory::create(LoopInput)` + `LoopHandle::run() -> LoopReport` |
-| 实例依赖 | `AgentInstance.loop_engine: Arc<LoopEngine>` | `AgentRuntime.loop_factory: Arc<F>`（`F: LoopFactory`，由常驻 worker 使用）+ `ActiveRun.loop_handle` |
+| 实例依赖 | `AgentInstance.loop_engine: Arc<LoopEngine>` | `AgentRuntimeService.loop_factory: Arc<F>`（`F: LoopFactory`，由常驻 worker 使用）+ `ActiveRun.loop_handle` |
 | 控制面 | 同步 `LoopControl::{status, abort(run_id), request_stop}` | `LoopHandle::{status, abort}`（均为同步）+ `LoopInput.cancel` |
 | 结果来源 | `RunReport` 由 Loop 直接返回 | `RunReport` 由 `LoopReport` 折算；`safe_exit` 由 `cleanup` 派生 |
 | 错误类型 | `LoopErrorInfo` | `LoopError`（Loop 侧结构化错误原样透出） |
@@ -1408,12 +1376,7 @@ V1.3 初稿的 Loop 接入契约按 V1.2 的门面写法（`LoopEngine::run_loop
 
 #### 15.2.1 图 A · 入口、配置、实例与会话端口（S0 / ① / ② / ④）
 
-![数据结构类图 A：入口、配置、实例与会话端口](./agent-runtime-design-v1.3-data-model-entry.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 classDiagram
     class RunAgentRequest {
       +SessionId session_id
@@ -1422,7 +1385,7 @@ classDiagram
     }
     class Prompt {
       +String text
-      +Vec~Attachment~ attachments
+      +Vec~PromptPart~ parts
     }
     class AgentOptions {
       +AgentId agent_id
@@ -1456,18 +1419,14 @@ classDiagram
       +String agent_name
       +String agent_type
       +String system_prompt
-      +AgentExtras extras
-      +ToolPolicy tool_policy
-      +ModelRef model
+      +Option~AgentExtras~ extras
+      +Option~ToolPolicy~ tool_policy
+      +Option~ModelRef~ model
     }
     class AgentIdentity {
       +RuntimeId runtime_id
       +SessionId session_id
       +AgentInstanceId agent_instance_id
-    }
-    class SessionLane {
-      +SessionId session_id
-      +bool persistent
     }
     class CreationTransaction {
       +AgentOptions agent_options
@@ -1475,7 +1434,7 @@ classDiagram
     }
     class CreationReservation {
       +AgentRegistryHandle registry_handle
-      +SessionLane session_lane
+      +SessionId session_id
       +u64 instance_generation
       +Arc~CreationTransaction~ creation_transaction
     }
@@ -1492,7 +1451,7 @@ classDiagram
     }
     class AgentInstance {
       +AgentCtx agent_context
-      +SessionLane session_lane
+      +SessionId session_id
       +AgentOptions agent_options
       +Arc~RuntimeConfig~ runtime_config
       +Mutex~InstanceState~ state
@@ -1535,37 +1494,30 @@ classDiagram
     InstanceAcquisition --> AgentInstance : Live
     AgentEntry --> CreationTransaction : Creating
     AgentEntry --> AgentInstance : Live
-    AgentEntry --> SessionLane : 索引键
+    AgentEntry --> SessionId : 索引键
     AgentInstance --> AgentContext
-    AgentInstance --> SessionLane
+    AgentInstance --> SessionId
     SessionDelegate --> SessionData
     RunAgentRequest ..> RunAgentReceipt : 受理后返回
     RunAgentReceipt --> RunDisposition
 ```
-
-</details>
 
 读图要点：
 
 - `RunAgentRequest` 是唯一入口载体，`Prompt` 与 `AgentOptions` 是它的两个子结构；`AgentOptions` 之后不再单独出现。
 - `RuntimeConfig` 只做两件事：为 `AgentOptions` 补缺省、提供全局容量与超时；它不进入 `AgentContext`。
 - `AgentContext` 一旦构造完成即固定（同 `Arc` 跨 Run），字段全部是数据，没有服务端口；实例定位与代次在 `identity` + `generation` 中。
-- `SessionLane` 是注册表键：同一 `session_id` 的普通对话（`persistent = false`）与持久 Turn（`persistent = true`）是两条独立通道，各自拥有实例代次。
+- `SessionId` 是注册表键：同一 `session_id` 至多一个活体实例，实例可跨 Run 复用。
 - `CreationTransaction` / `CreationReservation` / `InstanceAcquisition` 只存在于创建事务期间：创建完成后 `AgentEntry` 被 `Live` 取代，`InstanceAcquisition` 不再出现。
 - `SessionDelegate` 的三个方法通过 `Option<SessionData>`（`exists` / `in_memory`）表达查询与准备结果，不再区分查询结果与就绪状态两个枚举。
 
 #### 15.2.2 图 B · 实例运行时状态（④ / ⑤ / ⑥）
 
-![数据结构类图 B：实例运行时状态](./agent-runtime-design-v1.3-data-model-runtime.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 classDiagram
     class AgentInstance {
       +AgentCtx agent_context
-      +SessionLane session_lane
+      +SessionId session_id
       +AgentOptions agent_options
       +Arc~RuntimeConfig~ runtime_config
       +Mutex~InstanceState~ state
@@ -1593,7 +1545,6 @@ classDiagram
     class AcceptedInput {
       +SubmissionId submission_id
       +Prompt prompt
-      +Option~HostedRunDispatch~ host_dispatch
     }
     class ActiveRun {
       +RunId run_id
@@ -1601,7 +1552,6 @@ classDiagram
       +RunStage stage
       +CancellationToken cancellation_token
       +Option~Prompt~ pending_prompt
-      +Option~HostedRunDispatch~ host_dispatch
       +Arc~LoopHandle~ loop_handle
       +bool abort_requested
       +Option~LoopStatus~ observed_loop_status
@@ -1649,8 +1599,6 @@ classDiagram
     RunExit --> RunReport : Report 时
 ```
 
-</details>
-
 读图要点：
 
 - `AgentInstance` 只有一个 `InstanceState`；所有调度事实都在后者内部，加锁的对象也是它。
@@ -1660,12 +1608,7 @@ classDiagram
 
 #### 15.2.3 图 C · 结果、控制与观测（⑥ / ⑦）
 
-![数据结构类图 C：结果、控制与观测](./agent-runtime-design-v1.3-data-model-result.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 classDiagram
     class SubmissionReport {
       +SubmissionId submission_id
@@ -1771,8 +1714,6 @@ classDiagram
     ShutdownMode ..> RuntimeLifecycle : 关闭迁移
 ```
 
-</details>
-
 读图要点：
 
 - `SubmissionReport` 是**对外可见**的结果载体；`RunReport` 是 Loop 的原始结论，`Executed` 时被包进 `SubmissionReport`。
@@ -1815,7 +1756,7 @@ classDiagram
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `text` | `String` | 输入正文；为空时入口校验拒绝 |
-| `attachments` | `Vec<Attachment>` | 附件引用，Runtime 只透传，不解析、不存储 |
+| `parts` | `Vec<PromptPart>` | v2 结构化片段，Runtime 与 Loop 只透传，不解析；`text` 由 text part 合并，非文本 part 不影响现有装配 |
 
 #### 15.3.4 `AgentOptions`（阶段 ①）
 
@@ -1828,7 +1769,7 @@ classDiagram
 | `system_prompt` | `String` | 实例级 System Prompt，允许为空 |
 | `extras` | `AgentExtras` | 扩展数据，缺省空对象 |
 | `tool_policy` | `Option<ToolPolicy>` | 工具名单；缺省表示不额外限制 |
-| `model` | `Option<ModelRef>` | 模型选择；缺省取 `RuntimeConfig.default_model` |
+| `model` | `Option<ModelRef>` | 模型选择；未指定时快照为空，由模型服务解析会话或部署默认模型 |
 
 #### 15.3.5 `ToolPolicy`（阶段 ①→⑤）
 
@@ -1849,7 +1790,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `drain_timeout` | `Duration` | dispose / shutdown 等待 worker 退出的时限 |
 | `outcome_retention` | `Duration` | 完成记录保留期，过期返回 `ReportExpired` |
 | `outcome_capacity` | `usize` | 每实例完成记录条数上限 |
-| `default_model` | `ModelRef` | `AgentOptions.model` 的缺省值 |
+| `default_model` | `ModelRef` | 契约保留字段；Runtime 不读取，未指定模型时由模型服务解析 |
 | `default_tool_policy` | `ToolPolicy` | `AgentOptions.tool_policy` 的缺省值（默认不额外限制） |
 
 #### 15.3.7 `AgentContext`（阶段 ①–⑤）
@@ -1863,9 +1804,9 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `agent_name` | `String` | 展示名 |
 | `agent_type` | `String` | 类型标签 |
 | `system_prompt` | `String` | 实例级 System Prompt |
-| `extras` | `AgentExtras` | 扩展数据 |
-| `tool_policy` | `ToolPolicy` | 规范化后的工具名单（缺省已补全） |
-| `model` | `ModelRef` | 补全后的模型快照 |
+| `extras` | `Option<AgentExtras>` | 扩展数据；未声明时为 `None` |
+| `tool_policy` | `Option<ToolPolicy>` | 规范化后的工具名单；未声明时为 `None` |
+| `model` | `Option<ModelRef>` | 模型快照；未指定模型时为 `None` |
 
 `AgentContext` 是纯数据：不含 prompt、会话历史、LoopContext、服务端口或回调。
 
@@ -1893,7 +1834,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `registry_handle` | `AgentRegistryHandle<H>` | 撤销占位时重新进入注册表 |
-| `session_lane` | `SessionLane` | 占位所属通道 |
+| `session_id` | `SessionId` | 占位所属会话 |
 | `instance_generation` | `u64` | 本次创建事务的实例代际 |
 | `creation_transaction` | `Arc<CreationTransaction<H>>` | 发布点；同时用于校验占位仍是本事务 |
 
@@ -1912,7 +1853,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | 字段 | 类型 | 含义 |
 |---|---|---|
 | `agent_context` | `AgentCtx` | 实例上下文，跨 Run 共享 |
-| `session_lane` | `SessionLane` | 实例所属通道；用于代次校验与摘除 |
+| `session_id` | `SessionId` | 实例所属会话；用于代次校验与摘除 |
 | `agent_options` | `AgentOptions` | 规范化后的配置，供复用一致性校验 |
 | `runtime_config` | `Arc<RuntimeConfig>` | 容量、超时与保留策略 |
 | `state` | `Mutex<InstanceState>` | 全部调度事实；短临界区，不跨 `await` |
@@ -1961,7 +1902,6 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 |---|---|---|
 | `submission_id` | `SubmissionId` | 本条输入的标识，回执与 `wait` 的键 |
 | `prompt` | `Prompt` | 输入内容，被 worker 消费后移出队列 |
-| `host_dispatch` | `Option<HostedRunDispatch>` | 宿主借用型执行通道；普通对话为 `None` |
 
 #### 15.3.16 `ActiveRun`（阶段 ④–⑥）
 
@@ -1972,7 +1912,6 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `stage` | `RunStage` | 本次 Run 的进度 |
 | `cancellation_token` | `CancellationToken` | 协作取消令牌，随 `LoopInput.cancel` 交给 Loop |
 | `pending_prompt` | `Option<Prompt>` | 待执行输入；被唯一 worker 取走后置空 |
-| `host_dispatch` | `Option<HostedRunDispatch>` | 宿主借用通道；被 worker 取走后置空 |
 | `loop_handle` | `Option<Arc<H>>` | `create` 成功后写入的句柄；`run()` 返回后随 `ActiveRun` 回收 |
 | `abort_requested` | `bool` | 是否已受理针对本次 Run 的 Abort（调度事实，不改写结果） |
 | `observed_loop_status` | `Option<LoopStatus>` | LoopStatus 的缓存观测，仅用于派生快照 |
@@ -2102,7 +2041,6 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | 类型 | 来源 | 用途 | 阶段 |
 |---|---|---|---|
 | `ModelRef` | 模型模块 | provider / model / reasoning effort / max_tokens | ①–⑤ |
-| `Attachment` | 交互/输入模块 | 附件引用，Runtime 透传 | ④–⑤ |
 | `ToolName` | `core-contracts` | 工具名；契约当前是 `String` | ①–⑤ |
 | `LoopStatus` | Loop 模块 | Idle / Running / Interrupting / Completed / Stopped / Failed，Runtime 只读 | ⑤–⑦ |
 | `LoopSnapshot` | Loop 模块 | `snapshot()` 的返回（身份、状态、轮数）；`status()` 只返回 `LoopStatus` | ⑤–⑦ |
@@ -2115,17 +2053,11 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `LoopFactory` / `LoopCreateError` | Loop 模块 | 每次 Run 的创建入口与创建失败原因 | ⑤ |
 | `StopReason` | Loop 模块 | 停止原因，由 Loop 内部登记，Runtime 只透传 | ⑤–⑦ |
 | `Prompt` | `core-contracts` | 本次输入，直接放入 `LoopInput`（V1.3 概念名 `AgentInput` 已不存在） | ④–⑤ |
-| `HostedRunDispatch` | Runtime 内部 | 宿主借用执行的派发通道（`oneshot::Sender<(LoopInput, oneshot::Sender<LoopReport>)>`） | ⑤ |
 | `SessionDelegateError` | 会话插件 / 服务 | 会话错误分类：Unavailable / NotFound / AlreadyExists / Failed(String) | ② |
 
 ### 15.4 阶段标注的总体时序
 
-![阶段标注的总体时序：从 runAgent 到结算](./agent-runtime-design-v1.3-data-model-stages.svg)
-
-<details>
-<summary>Mermaid 源码</summary>
-
-```text
+```mermaid
 sequenceDiagram
     autonumber
     participant H as Host
@@ -2138,7 +2070,7 @@ sequenceDiagram
     participant D as LoopHandle
     Note over H,R: 阶段① 实例：RunAgentRequest / AgentOptions → AgentContext；InstanceAcquisition → AgentInstance
     H->>R: runAgent(RunAgentRequest)
-    R->>G: acquire_instance(sessionLane)
+    R->>G: acquire_instance(sessionId)
     G-->>R: InstanceAcquisition::Live / Join / Create
     Note over R,S: 阶段② 会话：query → create/resume（Create 路径）
     R->>S: querySession(sessionId)
@@ -2148,7 +2080,7 @@ sequenceDiagram
     alt Create 路径
         R->>R: AgentInstance::new（AgentContext + 常驻 worker）
     end
-    Note over R,G: 阶段③ 发布：AgentEntry::Creating → Live（map SessionLane → AgentInstance）
+    Note over R,G: 阶段③ 发布：AgentEntry::Creating → Live（map SessionId → AgentInstance）
     R->>G: 锁内 insert(Live) + publish_result
     Note over R,W: 阶段④ 接纳：SubmissionId + AcceptedInput → pending_inputs；空闲时 ActiveRun(Pending)
     R->>I: accept_input(prompt)
@@ -2166,8 +2098,6 @@ sequenceDiagram
     H->>I: handle.wait(submissionId)
     I-->>H: SubmissionReport
 ```
-
-</details>
 
 ### 15.5 阶段—类型矩阵
 
@@ -2223,7 +2153,10 @@ sequenceDiagram
 | `Lifecycle` | 实例/运行时生命周期 | 对象全程 | `InstanceLifecycle`、`RuntimeLifecycle` |
 | `Delegate` | 由组合根注入的服务适配器 | 运行时 | `SessionDelegate` |
 | `Factory` | 每 Run/实例的构造器 | 运行时 | `LoopFactory` |
-| `Lane` | 同一 Session 的独立执行通道 | 实例 | `SessionLane`（普通/持久） |
+| `Api` | 对外业务接口契约 | Runtime 代次 | `AgentRuntimeApi` |
+| `Controller` | 实现契约、持有 ctx 与内部调度服务的门面 | Runtime 代次 | `AgentRuntimeController` |
+| `Service` | 内部调度实现，不实现对外契约 | Runtime 代次 | `AgentRuntimeService` |
+| `Plugin` | Cordis 插件适配对象，实现 `Plugin` 并发布服务 | 插件代次 | `AgentRuntimePlugin`、`LlmRuntimePlugin` |
 
 规则：
 
@@ -2238,17 +2171,15 @@ sequenceDiagram
 | `Directory<H>` | `AgentRegistryHandle<H>` | `Arc<Mutex<AgentRegistry<H>>>` |
 | `Registry<H>` | `AgentRegistry<H>` | 会话映射与门禁 |
 | `Entry<H>` | `AgentEntry<H>` | `Creating` / `Live` |
-| `SessionSlot` | `SessionLane` | `{ session_id, persistent }` |
+| `SessionSlot` | `SessionId` | 会话查找键 |
 | `Creation<H>` | `CreationTransaction<H>` | 字段 `agent_options`、`publish_result` |
-| `Reservation<H>` | `CreationReservation<H>` | 字段 `registry_handle`、`session_lane`、`instance_generation`、`creation_transaction` |
+| `Reservation<H>` | `CreationReservation<H>` | 字段 `registry_handle`、`session_id`、`instance_generation`、`creation_transaction` |
 | `Acquired<H>` | `InstanceAcquisition<H>` | `Live` / `Join` / `Create` |
 | `acquire` | `acquire_instance` | 注册表入口 |
-| `Instance<H>` | `AgentInstance<H>` | 字段 `agent_context`、`session_lane`、`agent_options`、`runtime_config`、`snapshot_updates`、`worker_wakeup`、`worker_task` |
+| `Instance<H>` | `AgentInstance<H>` | 字段 `agent_context`、`session_id`、`agent_options`、`runtime_config`、`snapshot_updates`、`worker_wakeup`、`worker_task` |
 | `State<H>` | `InstanceState<H>` | 字段 `lifecycle`、`fault`、`active_run`、`pending_inputs`、`settled_reports`、`report_waiters`、`next_submission_seq`、`next_run_seq`、`snapshot_version` |
-| `Active<H>` | `ActiveRun<H>` | 字段 `run_id`、`submission_id`、`stage`、`cancellation_token`、`pending_prompt`、`host_dispatch`、`loop_handle`、`abort_requested`、`observed_loop_status` |
-| `Accepted` | `AcceptedInput` | 字段 `submission_id`、`prompt`、`host_dispatch` |
-| `ScopedDispatch` | `HostedRunDispatch` | 宿主借用的派发通道 |
-| `run_scoped` | `run_hosted` | 私有入口 |
+| `Active<H>` | `ActiveRun<H>` | 字段 `run_id`、`submission_id`、`stage`、`cancellation_token`、`pending_prompt`、`loop_handle`、`abort_requested`、`observed_loop_status` |
+| `Accepted` | `AcceptedInput` | 字段 `submission_id`、`prompt` |
 | `submit` | `accept_input` | 实例/运行时受理 |
 | `start` | `begin_run` | 分配 RunId 并预建活动槽 |
 | `publish` | `publish_snapshot` | 实例快照发布 |
@@ -2257,7 +2188,6 @@ sequenceDiagram
 | `drain_queue` | `settle_pending_inputs` | 队列结算 |
 | `request_abort` | `request_abort` | 保留，语义已清楚 |
 | `begin_close` | `begin_shutdown` | 实例关闭 |
-| `retire_idle` | `retire_idle_generation` | 空闲代次回收 |
 | `join` | `join_worker` | 等待 worker |
 | `check_open` | `ensure_accepting` | 状态门禁 |
 | `check_admission` | `check_acceptance` | 实例受理检查 |
@@ -2268,15 +2198,21 @@ sequenceDiagram
 | `execute` | `execute_run` | 一次 Run 执行 |
 | `settle` | `settle_run` | 折算与结算 |
 | `InMemorySession` | `InMemorySessionDelegate` | 实现 `SessionDelegate` |
-| `PersistentTurnSettlement` | `PersistentTurnReport` | 持久 Turn 的业务结算 |
-| `persistent_agent` | `persistent_handle` | 返回持久代次句柄 |
+| `AgentRuntime`（六字段调度器） | `AgentRuntimeService<F, S>` | 字段 `ctx`、`runtime_id`、`runtime_config`、`loop_factory`、`session_preparer`、`conversation_history`、`instance_directory` |
+| `AgentRuntime`（服务） | `AgentRuntimeController { ctx, service }` | 实现 `AgentRuntimeApi`；业务入口由 Controller 暴露 |
+| `AgentService` | （合并进 `AgentRuntimeController`） | 不再单独存在 |
+| `with_model(&self, ...)` | `LlmRuntimePlugin` 发布 `LlmRuntimeService` | Loop 在模型请求阶段通过 `plugin_ctx` 解析 |
+| `Factory`（插件适配器） | `AgentRuntimePlugin` | 仅类型改名；文件保持 `v1/plugin/factory.rs`（SSOT 适配器约定），不再与 `LoopFactory` / `AgentFactory` 混名 |
 
-公共契约名、`AgentRuntime`、`AgentHandle`、`LoopFactory`、`LoopHandle`、`LoopContext`、`LoopReport` 保持不动。
+公共契约名、`AgentRuntimeController`、`AgentRuntimeService`、`AgentHandle`、`LoopFactory`、`LoopHandle`、`LoopContext`、`LoopReport` 保持不动。
 
 ### 16.3 V2 与 V1.3 的已知差异
 
 - **常驻 worker。** `AgentInstance::new` 在构造时 `spawn` 唯一 worker，worker 用 `Notify` 等待输入并常驻；`InstanceState` 没有 `worker_active` / `worker` 字段。V1.3 §8.1 的“空即退出、按需拉起”尚未实现。
 - **创建顺序为先会话、后实例。** 创建者路径先 `prepare_session`（受 `creation_timeout` 约束），成功后才在注册表锁内构造 `AgentInstance` 并发布；V1.3 §5.1 的“先实例、后会话”未实现。构造是本地同步动作且不可失败，因此差异只影响 `creation_timeout` 的覆盖范围。
-- **同一 SessionId 的普通对话与持久 Turn 分属两个 `SessionLane`。** 这是 2026-12-01 V2 规格第 226 行的有意设计；V1.3 的“每个 Session 一个实例”只适用于单一入口。持久通道达到容量上限时可回收可安全空闲的代次，普通通道仍返回 `InstanceLimit`。
 - **`creation_timeout` 只覆盖会话准备。** 实例构造不单独计时；`CreationTimeout` 表示会话准备超时（`prepare_session` 外层 `timeout`）。
-- **`AgentFactory` 已内联。** V2 没有独立的 Factory 类型，等价的规范化与构造是 `runtime.rs` 的 `normalize_request` + `AgentInstance::new`；`CreationTransaction` 与 `CreationReservation` 保留了创建事务语义。
+- **`AgentFactory` 已内联。** V2 没有独立的 Factory 类型，等价的规范化与构造是 `AgentRuntimeService::normalize_request` + `AgentInstance::new`；`CreationTransaction` 与 `CreationReservation` 保留了创建事务语义。
+- **Controller / Service / Instance 三层。** `AgentRuntimeController` 是唯一注册的 Cordis 服务并实现 `AgentRuntimeApi`；`AgentRuntimeService` 只提供内部调度函数（不实现契约）；`AgentInstance` 持有 `ctx` 执行单会话 Run。接口契约位于 `core-services/src/execution-and-scheduling/runtime.rs`（`AgentRuntimeApi`）；实例句柄留在插件内部。
+- **Cordis 上下文沿链路下传。** `PluginRunContext` 由 Controller 传给 Service，再随实例交给 worker；契约 `AgentContext` 保持纯数据与可序列化，不携带框架对象。
+- **模型是可选的 Cordis 服务。** 宿主可在挂载 Controller 前以 `codeagent.agent-runtime.llm` 发布 `LlmRuntimeService`。Loop 在请求阶段查找服务，缺席时以零次模型调用完成。
+- **宿主接入边界。** bootstrap 的 HTTP Turn 执行直接调用 V1 内核；V2 Runtime 在宿主中只服务 `/api/v2/session/{id}/prompt_async` 与 `/api/v2/session/{id}/abort`。V2 只保留进程内 `run_agent` 一条运行入口，不提供宿主持久 Turn 的接入接口。

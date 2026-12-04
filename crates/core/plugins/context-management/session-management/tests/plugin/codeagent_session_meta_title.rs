@@ -1,44 +1,75 @@
 //! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
-//! 以及 `session.meta.change.pre` 上的 AI 覆盖门控真的接进了 waterfall。
+//! `session.meta.change.pre` 上的 AI 覆盖门控真的接进了 waterfall，以及 `turn.start` 在后台
+//! 触发标题生成。消息视图由内存版 `SessionService` 提供。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use std::convert::Infallible;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
-use super::support::{InMemoryBackend, SessionId};
+use super::support::fake_model::{
+    FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
+};
+use super::support::{FakeSession, FakeSessionPlugin, assistant_message, user_message};
+use super::support::{InMemoryBackend, ModelRef, SessionId};
 use codeagent_plugin_session_management::codeagent::session::codec::init_entry;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use context_management_contracts::context::context_token_meter::PermissionMode;
+use context_management_contracts::pending_deps::{
+    QuerySource, ToolUseContext, TurnStartEvent, TurnStartPayload,
+};
+use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
 use context_management_contracts::session::service::{SessionMetaService, SessionMetaTitleService};
-use context_management_contracts::session::session_meta::{MetaError, SetSessionMetaParams};
+use context_management_contracts::session::session_meta::{
+    MetaError, SessionMetaUpdatedPayload, SetSessionMetaParams,
+};
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::transcript::service::TranscriptService;
-use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{
+    Context, FiberHandle, InjectSpec, Listener, ListenerOptions, PluginRunContext, PreparedPlugin,
+    Runtime, Service, sdk::FunctionPlugin,
+};
+use core_contracts::{CancellationToken, ModelRole, TurnId};
+use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;
 
-/// 装配好的最小运行时：真实插件 + 内存转录 + 一个已登记转录的会话。
+/// 装配好的最小运行时：真实插件 + 内存转录 + 一个已登记转录与会话服务的会话。
 struct Mounted {
     runtime: Runtime,
     fibers: Vec<FiberHandle>,
     backend: InMemoryBackend,
     session: SessionId,
+    messages: Arc<FakeSession>,
 }
 
 impl Mounted {
     async fn start(dir: &Path) -> Self {
-        let (runtime, fibers, backend) = mount_runtime(dir).await;
+        Self::start_with(dir, None).await
+    }
+
+    /// 同 [`Self::start`]；`catalog` 为 `Some` 时先发布模型目录，标题插件才能调用模型。
+    async fn start_with(dir: &Path, catalog: Option<Arc<LlmRuntime>>) -> Self {
+        let (runtime, fibers, backend, messages) = mount_runtime_with_catalog(dir, catalog).await;
         let session = seed_session(runtime.context(), dir).await;
+        messages.register(&session);
         Self {
             runtime,
             fibers,
             backend,
             session,
+            messages,
         }
+    }
+
+    /// 取走标题插件的句柄，由测试决定何时让它退役。
+    fn take_title_plugin(&mut self) -> FiberHandle {
+        self.fibers.pop().expect("标题插件最后挂载")
     }
 
     async fn dispose(self) {
@@ -51,6 +82,15 @@ impl Mounted {
         self.runtime
             .context()
             .service_snapshot::<SessionMetaTitleService>()
+            .unwrap()
+    }
+
+    /// 本会话已落盘的 `ai_title`；标题插件退役后仍可读取。
+    async fn ai_title(&self) -> Option<Value> {
+        self.meta()
+            .api
+            .get_session_meta(&self.session, "session-meta-title", "ai_title")
+            .await
             .unwrap()
     }
 
@@ -88,12 +128,39 @@ impl Mounted {
     }
 }
 
-/// 挂载 `transcript` / `session-meta` / `session-meta-title` 三个真实插件。
-async fn mount_runtime(dir: &Path) -> (Runtime, Vec<FiberHandle>, InMemoryBackend) {
+/// 挂载内存版 `SessionService` 与 `transcript` / `session-meta` / `session-meta-title` 三个
+/// 真实插件；`catalog` 为 `Some` 时在挂载标题插件之前先发布模型目录 `LlmRuntime`。
+async fn mount_runtime_with_catalog(
+    dir: &Path,
+    catalog: Option<Arc<LlmRuntime>>,
+) -> (Runtime, Vec<FiberHandle>, InMemoryBackend, Arc<FakeSession>) {
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
     let backend = InMemoryBackend::new();
     let mut fibers = Vec::new();
+    let messages = Arc::new(FakeSession::new());
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeSessionPlugin, Arc::clone(&messages)).unwrap())
+            .await
+            .unwrap(),
+    );
+    if let Some(catalog) = catalog {
+        fibers.push(
+            ctx.plugin(
+                FunctionPlugin::new(
+                    "test.model-catalog",
+                    |ctx: PluginRunContext, catalog: Arc<Arc<LlmRuntime>>| async move {
+                        ctx.provide((*catalog).clone()).unwrap();
+                        Ok::<_, Infallible>(())
+                    },
+                )
+                .inject(InjectSpec::none()),
+                catalog,
+            )
+            .await
+            .unwrap(),
+        );
+    }
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(Transcript::new(), ()).unwrap())
             .await
@@ -123,7 +190,7 @@ async fn mount_runtime(dir: &Path) -> (Runtime, Vec<FiberHandle>, InMemoryBacken
             .await
             .unwrap(),
     );
-    (runtime, fibers, backend)
+    (runtime, fibers, backend, messages)
 }
 
 /// 为一个会话登记转录并写入 init 条目，使其元数据事实能按会话路由。
@@ -157,6 +224,450 @@ async fn seed_session(ctx: Context, dir: &Path) -> SessionId {
         .lifecycle
         .session_opened(&session);
     session
+}
+
+// ─── turn.start 触发标题生成 ────────────────────────────────────────────────────
+
+/// 一次 `turn.start`：`input` 是本轮的用户输入。
+fn turn_start(session: &SessionId, input: &str) -> TurnStartPayload {
+    TurnStartPayload {
+        session_id: session.clone(),
+        turn_id: TurnId::new("turn-1"),
+        model: ModelRef {
+            provider_id: "test".into(),
+            model_id: "small".into(),
+        },
+        input: input.to_owned(),
+        tool_use_context: ToolUseContext {
+            cancellation: CancellationToken::new(),
+            agent_id: None,
+        },
+        ide_selection: None,
+        queued_commands: Vec::new(),
+        messages: Vec::new(),
+        query_source: QuerySource("test".to_owned()),
+    }
+}
+
+/// 一个声明为小模型、按 `reply` 回复的假模型。
+fn small_model(reply: Reply, calls: &ModelCallLog) -> FakeModel {
+    fake_model("small", ModelRole::Small, reply, calls)
+}
+
+/// 等到假模型被调用 `count` 次；超时返回目前已记录的调用数。
+async fn calls_settled_at(calls: &ModelCallLog, count: usize) -> usize {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if recorded_calls(calls).len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok();
+    recorded_calls(calls).len()
+}
+
+/// 等到会话出现显示标题；超时返回 `None`。
+async fn title_within(mounted: &Mounted) -> Option<String> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let title = mounted
+                .title()
+                .api
+                .get_title(&mounted.session)
+                .await
+                .unwrap();
+            if title.is_some() {
+                return title;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or(None)
+}
+
+/// 发布一次 `turn.start` 并等全部监听器结束，返回耗时。
+async fn dispatch_turn_start(ctx: &Context, payload: TurnStartPayload) -> Duration {
+    let started = Instant::now();
+    ctx.parallel::<TurnStartEvent>(payload).await.unwrap();
+    started.elapsed()
+}
+
+#[tokio::test]
+async fn turn_start_generates_the_ai_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Fix login"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+    mounted
+        .messages
+        .set_messages(vec![user_message("m-1", "why does login fail")]);
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, ""))
+        .unwrap();
+
+    assert_eq!(
+        title_within(&mounted).await,
+        Some("Fix login".to_owned()),
+        "轮次开始后应生成 AI 标题"
+    );
+    let recorded = recorded_calls(&calls);
+    let [call] = recorded.as_slice() else {
+        panic!("应调用一次模型，实际 {} 次", recorded.len())
+    };
+    assert_eq!(call.model, "small");
+    assert_eq!(user_text(call), "why does login fail");
+    assert_eq!(call.session_id.as_ref(), Some(&mounted.session));
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn the_conversation_in_the_message_view_is_the_description() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Fix login"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+    mounted.messages.set_messages(vec![
+        user_message("m-1", "first question"),
+        assistant_message("m-2", "Looking into it"),
+        user_message("m-3", "second question"),
+    ]);
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, ""))
+        .unwrap();
+
+    assert_eq!(calls_settled_at(&calls, 1).await, 1, "应调用一次模型");
+    assert_eq!(
+        user_text(&recorded_calls(&calls)[0]),
+        "first question\nLooking into it\nsecond question",
+        "描述应取自会话消息视图里的对话文本"
+    );
+    mounted.dispose().await;
+}
+
+/// 事件先于用户消息进入消息视图到达时，本轮输入补进描述。
+#[tokio::test]
+async fn the_turn_input_is_used_when_the_view_lacks_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Fix login"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, "why does login fail"))
+        .unwrap();
+
+    assert_eq!(
+        title_within(&mounted).await,
+        Some("Fix login".to_owned()),
+        "消息视图为空时应用本轮输入生成标题"
+    );
+    assert_eq!(user_text(&recorded_calls(&calls)[0]), "why does login fail");
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn slash_command_turns_take_the_command_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Fix login"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+    mounted
+        .messages
+        .set_messages(vec![user_message("m-1", "/fix login")]);
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, ""))
+        .unwrap();
+
+    assert_eq!(
+        title_within(&mounted).await,
+        Some("fix".to_owned()),
+        "斜杠命令应直接取命令名作标题"
+    );
+    assert!(recorded_calls(&calls).is_empty(), "斜杠命令不得调用模型");
+    mounted.dispose().await;
+}
+
+/// 没有登记的会话取不到消息视图：不调用模型，也不影响事件发布。
+#[tokio::test]
+async fn turn_start_for_an_unregistered_session_is_ignored() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Fix login"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(
+            &SessionId::from("unknown"),
+            "why does login fail",
+        ))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(
+        recorded_calls(&calls).is_empty(),
+        "取不到消息视图不得调用模型"
+    );
+    mounted.dispose().await;
+}
+
+/// AI 标题落盘后由 session-meta 发布一次 `session.updated`。
+#[tokio::test]
+async fn an_ai_title_is_announced_as_session_updated() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Fix login"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+    let updates = Arc::new(std::sync::Mutex::new(
+        Vec::<SessionMetaUpdatedPayload>::new(),
+    ));
+    mounted
+        .runtime
+        .context()
+        .plugin(
+            FunctionPlugin::new(
+                "test.session-updates",
+                |ctx: PluginRunContext,
+                 updates: Arc<Arc<std::sync::Mutex<Vec<SessionMetaUpdatedPayload>>>>|
+                 async move {
+                    ctx.on(
+                        Listener::<SessionMetaUpdatedEvent>::observer(
+                            move |_ctx, payload: SessionMetaUpdatedPayload| {
+                                let updates = Arc::clone(&updates);
+                                async move {
+                                    updates.lock().unwrap().push(payload);
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .options(ListenerOptions::global()),
+                    )
+                    .map_err(std::io::Error::other)?;
+                    Ok::<_, std::io::Error>(())
+                },
+            )
+            .inject(InjectSpec::none()),
+            Arc::clone(&updates),
+        )
+        .await
+        .unwrap();
+    mounted
+        .messages
+        .set_messages(vec![user_message("m-1", "why does login fail")]);
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, ""))
+        .unwrap();
+    assert_eq!(
+        title_within(&mounted).await,
+        Some("Fix login".to_owned()),
+        "轮次开始后应生成 AI 标题"
+    );
+
+    assert!(
+        ai_title_update(&updates, &mounted.session).await.is_some(),
+        "AI 标题落盘后应发布 session.updated"
+    );
+    mounted.dispose().await;
+}
+
+/// 等到本会话出现携带 `ai_title` 变更项的 `session.updated`；超时返回 `None`。
+async fn ai_title_update(
+    updates: &Arc<std::sync::Mutex<Vec<SessionMetaUpdatedPayload>>>,
+    session: &SessionId,
+) -> Option<SessionMetaUpdatedPayload> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let found = updates
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|update| {
+                    update.session_id == *session
+                        && update
+                            .changed_entries
+                            .iter()
+                            .any(|entry| entry.name == "ai_title")
+                })
+                .cloned();
+            if found.is_some() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// 标题生成在后台进行：等全部监听器结束的发布方不应被模型调用拖住。
+#[tokio::test]
+async fn turn_start_dispatch_does_not_wait_for_the_model() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(Reply::Hang, &calls)]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+
+    let elapsed = dispatch_turn_start(
+        &mounted.runtime.context(),
+        turn_start(&mounted.session, "hi"),
+    )
+    .await;
+
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "发布 turn.start 不得等待标题生成，实际耗时 {elapsed:?}"
+    );
+    assert_eq!(calls_settled_at(&calls, 1).await, 1, "后台应已发起模型调用");
+    assert_eq!(mounted.ai_title().await, None, "模型未回复时不得落盘");
+    mounted.dispose().await;
+}
+
+/// 插件退役不等模型回复，退役之后进行中的生成不得再落盘。
+#[tokio::test]
+async fn retiring_the_title_plugin_abandons_a_running_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::After(Duration::from_millis(300), "Fix login"),
+        &calls,
+    )]));
+    let mut mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+    let title_plugin = mounted.take_title_plugin();
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, "why does login fail"))
+        .unwrap();
+    assert_eq!(
+        calls_settled_at(&calls, 1).await,
+        1,
+        "生成应已进行到模型调用"
+    );
+
+    let started = Instant::now();
+    title_plugin.dispose().await.unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < Duration::from_millis(200),
+        "插件退役不得等待标题生成，实际耗时 {elapsed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        mounted.ai_title().await,
+        None,
+        "插件退役后，进行中的生成不得再落盘"
+    );
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn a_user_named_session_is_not_renamed_on_turn_start() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Generated name"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+    mounted
+        .title()
+        .api
+        .save_custom_title(&mounted.session, "Chosen by user", TitleSource::User, None)
+        .await
+        .unwrap();
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, "why does login fail"))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert!(
+        recorded_calls(&calls).is_empty(),
+        "用户已命名时不得调用模型"
+    );
+    assert_eq!(
+        mounted.ai_title().await,
+        None,
+        "用户已命名时不得写入 AI 标题"
+    );
+    mounted.dispose().await;
+}
+
+#[tokio::test]
+async fn later_turns_do_not_regenerate_an_existing_ai_title() {
+    let dir = tempfile::tempdir().unwrap();
+    let calls = ModelCallLog::default();
+    let catalog = Arc::new(fake_catalog(&[small_model(
+        Reply::Text("Fix login"),
+        &calls,
+    )]));
+    let mounted = Mounted::start_with(dir.path(), Some(catalog)).await;
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, "why does login fail"))
+        .unwrap();
+    assert_eq!(title_within(&mounted).await, Some("Fix login".to_owned()));
+
+    mounted
+        .runtime
+        .context()
+        .emit::<TurnStartEvent>(turn_start(&mounted.session, "and then some more"))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+
+    assert_eq!(
+        recorded_calls(&calls).len(),
+        1,
+        "已有 AI 标题时，后续轮次不得再次调用模型"
+    );
+    assert_eq!(
+        mounted.ai_title().await,
+        Some(json!("Fix login")),
+        "已有 AI 标题应保持不变"
+    );
+    mounted.dispose().await;
 }
 
 #[tokio::test]
@@ -263,4 +774,58 @@ async fn ai_title_precedes_first_prompt() {
         "AI 标题优先于首条提示"
     );
     mounted.dispose().await;
+}
+
+/// 标题插件把模型目录声明为可选依赖：目录缺席时仍能激活，在场时经 `ctx.get` 解析。
+#[test]
+fn title_plugin_declares_the_model_catalog_as_optional() {
+    let dependencies = PreparedPlugin::prepare(SessionMetaTitlePlugin, ())
+        .unwrap()
+        .dependencies()
+        .entries();
+    let catalog = dependencies
+        .iter()
+        .find(|dependency| dependency.name == LlmRuntime::NAME)
+        .expect("标题插件应声明模型目录依赖");
+    assert!(!catalog.required, "模型目录缺席不得阻止标题插件激活");
+}
+
+/// 模型目录已发布时，标题插件照常激活并发布可用的标题服务。
+#[tokio::test]
+async fn title_plugin_activates_with_a_published_model_catalog() {
+    let dir = tempfile::tempdir().unwrap();
+    let catalog = Arc::new(LlmRuntime::new(
+        ModelRef {
+            provider_id: "test".into(),
+            model_id: "model".into(),
+        },
+        Vec::new(),
+        Default::default(),
+    ));
+    let (runtime, fibers, _backend, _messages) =
+        mount_runtime_with_catalog(dir.path(), Some(catalog)).await;
+    let session = seed_session(runtime.context(), dir.path()).await;
+
+    let service = runtime
+        .context()
+        .service_snapshot::<SessionMetaTitleService>()
+        .expect("模型目录在场时标题服务应已发布");
+    assert_eq!(
+        service.api.get_title(&session).await.unwrap(),
+        None,
+        "新会话还没有任何标题字段"
+    );
+    service
+        .api
+        .save_custom_title(&session, "Fix login", TitleSource::User, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        service.api.get_title(&session).await.unwrap(),
+        Some("Fix login".to_owned())
+    );
+
+    for fiber in fibers.into_iter().rev() {
+        fiber.dispose().await.unwrap();
+    }
 }

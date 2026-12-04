@@ -34,17 +34,50 @@ test("回执丢失后，旧拒绝和无关联冲突继续核对原提交", async
     assert.notEqual(sent[8].idempotency_key, sent[0].idempotency_key);
 });
 
-test("promptAsync 只发送 prompt 与 request_id，回执按 submission_id 使用", async () => {
+test("submitPrompt 使用 v2 路径与 parts 正文并校验回执", async () => {
     const sent = [];
-    const receipt = { session_id: "s", submission_id: "submission-1", instance_id: "instance-1",
-        state: "started", run_id: "run-1" };
+    const receipt = { session_id: "s", prompt_id: "run-1", message_id: "msg-1",
+        status: "started", workspace_id: "workspace-local" };
     const api = new ApiClient("local", async (path, options) => {
         sent.push([path, JSON.parse(options.body)]);
         return Response.json(receipt, { status: 202 });
     });
-    const result = await api.submitPrompt("s", "输入", { request_id: "request-1", idempotency_key: "unused" });
+    const result = await api.submitPrompt("s", "输入");
     assert.deepEqual(result, receipt);
-    assert.deepEqual(sent, [["/api/v1/sessions/s/promptAsync", { prompt: "输入", request_id: "request-1" }]]);
+    assert.deepEqual(sent, [[
+        "/api/v2/session/s/prompt_async",
+        { parts: [{ type: "text", text: "输入" }] },
+    ]]);
+    await assert.rejects(api.submitPrompt("s", "  "), /无效/);
+    await assert.rejects(api.submitPrompt("..", "输入"), /无效/);
+});
+
+test("submitPrompt 拒绝不一致或无效的回执", async () => {
+    const replies = [
+        { session_id: "other", prompt_id: "run-1", message_id: "msg-1",
+            status: "started", workspace_id: "workspace-local" },
+        { session_id: "s", prompt_id: "", message_id: "msg-1",
+            status: "started", workspace_id: "workspace-local" },
+        { session_id: "s", prompt_id: "", message_id: "",
+            status: "queued", workspace_id: "workspace-local" },
+    ];
+    const api = new ApiClient("local", async () => Response.json(replies.shift(), { status: 202 }));
+    for (let i = 0; i < 3; i++) await assert.rejects(api.submitPrompt("s", "输入"), /回执/);
+    assert.equal(replies.length, 0);
+});
+
+test("abortSession 发送空正文并只接受布尔回执", async () => {
+    const sent = [];
+    const replies = [true, "true"];
+    const api = new ApiClient("local", async (path, options) => {
+        sent.push([path, JSON.parse(options.body)]);
+        return Response.json(replies.shift(), { status: 200 });
+    });
+    assert.equal(await api.abortSession("s"), true);
+    assert.deepEqual(sent, [["/api/v2/session/s/abort", {}]]);
+    await assert.rejects(api.abortSession("s"), /中止结果/);
+    await assert.rejects(api.abortSession(".."), /无效/);
+    assert.equal(replies.length, 0);
 });
 
 test("已回显原请求的明确键冲突释放原标识，下次提交使用新键", async () => {

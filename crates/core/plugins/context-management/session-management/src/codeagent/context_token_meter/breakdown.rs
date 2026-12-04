@@ -6,7 +6,7 @@
 use context_management_contracts::context::{
     AnchorSource, EstimateAnchor, EstimateBreakdown, MeterError,
 };
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::Message;
 use core_contracts::SessionId;
@@ -26,7 +26,7 @@ impl ContextTokenMeter {
         session_id: &SessionId,
         messages: &[Message],
         tools: &ToolsContext,
-        model: &ModelId,
+        model: &ModelRef,
         input_only: bool,
     ) -> Result<EstimateBreakdown, MeterError> {
         let (breakdown, stage) = match self.usage_anchor(messages, input_only) {
@@ -39,7 +39,7 @@ impl ContextTokenMeter {
             target: LOG_TARGET,
             session_id = %session_id,
             method = stage,
-            model = %model.0,
+            model = %model.model_id,
             estimator = self.estimator_id(model),
             anchor_index = ?breakdown.anchor.index,
             base_tokens = breakdown.anchor.base_tokens,
@@ -56,7 +56,7 @@ impl ContextTokenMeter {
     fn anchored_breakdown(
         &self,
         messages: &[Message],
-        model: &ModelId,
+        model: &ModelRef,
         index: usize,
         base_tokens: u64,
     ) -> (EstimateBreakdown, Stage) {
@@ -83,7 +83,7 @@ impl ContextTokenMeter {
         &self,
         messages: &[Message],
         tools: &ToolsContext,
-        model: &ModelId,
+        model: &ModelRef,
     ) -> Result<(EstimateBreakdown, Stage), MeterError> {
         let messages_tokens = self.rough_token_count_estimation_for_messages(model, messages);
         let tools_tokens = self.tools_tokens(tools, model)?;

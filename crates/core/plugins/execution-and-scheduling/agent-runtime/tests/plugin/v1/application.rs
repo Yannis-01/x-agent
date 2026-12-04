@@ -2,6 +2,7 @@ use codeagent_plugin_agent_runtime::v1::application::{
     AppAccessError, AppPlugin, AppService, AppState,
 };
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::SessionId;
 use std::sync::{Arc, Mutex};
 
@@ -16,11 +17,10 @@ async fn serves_the_original_coordinator_and_retires_old_handles() {
 
     let session = SessionId::from("shared-coordinator-state");
     let service = ctx
-        .get::<AppService>()
+        .reflect()
+        .get::<AppService>(ServiceVisibility::Published)
         .unwrap()
-        .trace(ctx.clone())
-        .original()
-        .clone();
+        .unwrap();
     assert!(service.owns_state(&state));
     let held = state.lock().unwrap();
     let (send, receive) = std::sync::mpsc::channel();

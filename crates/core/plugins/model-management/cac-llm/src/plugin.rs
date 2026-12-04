@@ -184,3 +184,5 @@ fn invalid_catalog(message: &'static str) -> io::Error {
 
 mod factory;
 pub use factory::Factory;
+mod runtime;
+pub use runtime::LlmRuntimePlugin;

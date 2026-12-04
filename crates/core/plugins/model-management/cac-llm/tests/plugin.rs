@@ -1,13 +1,19 @@
 //! 通过独立插件验证目录身份、旧端口语义和退役边界。
 
-use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
+use codeagent_plugin_cac_llm::{
+    CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
+};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::ModelRef;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
-    ModelAction, ModelFailure, ModelReply, ModelUsage, TextProviderIdentity,
+    ModelAction, ModelFailure, ModelReply, ModelRouteScope, ModelUsage, TextProviderIdentity,
 };
-use model_access_contracts::services::ModelCatalogService;
+use core_runtime_services::llm::LlmRuntimeService;
+use model_access_contracts::{
+    inference::{CoreError, ModelTargetOptions, PrepareCallOptions},
+    services::ModelCatalogService,
+};
 use std::{
     sync::{
         Arc,
@@ -124,6 +130,36 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
         Instant::now() + Duration::from_secs(5),
         "owner".into(),
     );
+    let inference_fiber = context
+        .spawn(PreparedPlugin::prepare(LlmRuntimePlugin, ()).unwrap())
+        .await
+        .unwrap();
+    let inference = context
+        .reflect()
+        .get::<LlmRuntimeService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
+    let wrong_scope = ModelRouteScope::new("other", None);
+    assert!(matches!(
+        inference.bind(invocation.clone(), Some(&wrong_scope)),
+        Err(CoreError::PermissionDenied)
+    ));
+    let scoped = inference.bind(invocation.clone(), None).unwrap();
+    let prepared = scoped
+        .prepare_call(
+            Some(PrepareCallOptions {
+                target: Some(ModelTargetOptions {
+                    route: Some("second".into()),
+                    model_id: Some("shared".into()),
+                }),
+                controls: None,
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, model_ref("second"));
+    assert_eq!(second_calls.load(Ordering::Relaxed), 0);
     let messages = [KernelMessage::User("shared model".into())];
     let request = |remaining_tokens| KernelModelRequest {
         messages: &messages,
@@ -145,6 +181,13 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
     assert_eq!(second_calls.load(Ordering::Relaxed), 2);
     let mut bound = catalog.bind_model(&model_ref("second")).unwrap();
     fiber.dispose().await.unwrap();
+    inference_fiber.settle().await.unwrap();
+    assert!(context.get::<LlmRuntimeService>().is_err());
+    assert!(matches!(
+        inference.bind(invocation.clone(), None),
+        Err(CoreError::Unavailable { .. })
+    ));
+    assert!(scoped.prepare_call(None, None).await.is_err());
     assert!(context.get::<ModelCatalogService>().is_err());
     assert!(catalog.resolve(&model_ref("second")).is_none());
     assert!(matches!(

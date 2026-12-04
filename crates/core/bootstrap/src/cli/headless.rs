@@ -3,7 +3,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId, AgentOptions, ModelRef, Prompt, RunAgentRequest, SubmissionOutcome,
     ToolPolicy,
 };
-use codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime;
+use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_cli_headless_commands::{HeadlessOutcome, HeadlessRequest};
 use core_contracts::SessionId;
 use std::{io, net::SocketAddr, sync::Arc, time::Duration};
@@ -18,7 +18,7 @@ pub(super) struct Hook {
 /// Waits until the service accepts connections, runs the prompt and reports the outcome.
 /// The outcome is reported first; the halt signal then lets the service shut down.
 pub(super) async fn drive(
-    runtime: Arc<AgentRuntime>,
+    runtime: Arc<AgentRuntimeService>,
     address: SocketAddr,
     hook: Hook,
     halt: oneshot::Sender<()>,
@@ -47,7 +47,7 @@ async fn wait_for_listener(address: SocketAddr) -> io::Result<()> {
 }
 
 async fn run_prompt(
-    runtime: &AgentRuntime,
+    runtime: &AgentRuntimeService,
     request: &HeadlessRequest,
 ) -> io::Result<HeadlessOutcome> {
     // 每次运行使用新的会话，提示词之间互不影响。
@@ -66,19 +66,20 @@ async fn run_prompt(
             deny: request.disallowed_tools.clone(),
         });
     }
+    let session_id = SessionId::from(session);
     let submission = RunAgentRequest::new(
-        SessionId::from(session.clone()),
+        session_id.clone(),
         Prompt::text(request.prompt.clone()),
         options,
     );
     let receipt = runtime
+        .api
         .run_agent(submission)
         .await
         .map_err(|error: AgentError| io::Error::other(error.to_string()))?;
     let report = runtime
-        .get(&SessionId::from(session))
-        .ok_or_else(|| io::Error::other("the agent runtime has no instance for the run"))?
-        .wait(receipt.submission_id)
+        .api
+        .wait_submission(&session_id, &receipt.submission_id)
         .await
         .map_err(|error: AgentError| io::Error::other(error.to_string()))?;
     Ok(match report.outcome {

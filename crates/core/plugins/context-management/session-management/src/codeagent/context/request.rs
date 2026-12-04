@@ -2,13 +2,17 @@
 
 use super::serialize::string_attachment_message;
 use super::*;
+use context_management_contracts::pending_deps::ToolsContext;
+use model_access_contracts::inference::{
+    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
+};
 
 impl Inner {
     pub(super) async fn request_context(
         &self,
         session_id: &SessionId,
         revision: Option<MessageRevision>,
-        model: ModelId,
+        model: ModelRef,
         query_source: QuerySource,
     ) -> Result<RequestContext, ViewError> {
         let view = self.messages(session_id, revision.as_ref())?;
@@ -30,7 +34,7 @@ impl Inner {
     async fn base_request(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         tools: &ToolsContext,
         view: MessageView,
         query_source: QuerySource,
@@ -42,16 +46,17 @@ impl Inner {
             .await
             .map_err(|error| ViewError::Internal(format!("{error:?}")))?;
         // 静态附件段是请求级内容：每次组装都重新求值并前置，不写会话/transcript。
-        let mut messages = self.static_attachment_messages(session_id, model, &view.messages);
-        messages.extend(view.messages);
+        // 会话消息与附件消息在此统一转换为模型适配器格式，内部各步骤只处理会话消息。
+        let mut session_messages = self.static_attachment_messages(session_id, model, &view.messages);
+        session_messages.extend(view.messages);
         Ok(RequestContext {
             session_id: session_id.clone(),
             revision: view.revision,
             model: model.clone(),
             query_source,
-            system_prompt,
-            messages,
-            tools: tools.clone(),
+            system: system_blocks(system_prompt),
+            messages: adapter_messages(session_messages),
+            tools: tool_schemas(tools),
         })
     }
 
@@ -66,9 +71,9 @@ impl Inner {
                 action: DecisionAction::Abort,
                 ..
             }) => {
-                request.system_prompt.clear();
+                request.system.clear();
                 request.messages.clear();
-                request.tools = ToolsContext::default();
+                request.tools.clear();
                 return Ok(request);
             }
             Some(PreContextDecision {
@@ -165,7 +170,7 @@ impl Inner {
     fn static_attachment_messages(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         messages: &[Message],
     ) -> Vec<Message> {
         if crate::codeagent::context_attachments::attachments_disabled() {
@@ -193,4 +198,99 @@ impl Inner {
         let attachments = service.api.static_attachments(&context);
         self.attachment_messages(&attachments)
     }
+}
+
+fn system_blocks(prompt: Vec<String>) -> Vec<SystemBlock> {
+    prompt
+        .into_iter()
+        .map(|text| SystemBlock {
+            text,
+            cache_control: None,
+        })
+        .collect()
+}
+
+fn tool_schemas(tools: &ToolsContext) -> Vec<ToolSchema> {
+    tools
+        .definitions
+        .iter()
+        .map(|definition| ToolSchema {
+            name: definition.name.clone(),
+            description: Some(definition.description.clone()),
+            input_schema: definition.parameters.clone(),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        })
+        .collect()
+}
+
+pub(super) fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
+    messages.into_iter().filter_map(adapter_message).collect()
+}
+
+fn adapter_message(message: Message) -> Option<AdapterMessage> {
+    let role = match message.role {
+        MessageRole::Assistant => Role::Assistant,
+        MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,
+    };
+    let blocks: Vec<ContentBlock> = message
+        .content
+        .into_iter()
+        .filter_map(|block| match block {
+            MessageBlock::Text(text) => Some(ContentBlock::Text {
+                text,
+                citations: None,
+                cache_control: None,
+            }),
+            MessageBlock::Thinking(thinking) => Some(ContentBlock::Thinking {
+                thinking,
+                signature: None,
+            }),
+            MessageBlock::ToolUse { id, name, input } => Some(ContentBlock::ToolUse {
+                id: id.0,
+                name,
+                input,
+                caller: None,
+                cache_control: None,
+            }),
+            MessageBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => Some(ContentBlock::ToolResult {
+                tool_use_id: tool_use_id.0,
+                content: Some(MessageContent::Text(match content {
+                    serde_json::Value::String(text) => text,
+                    other => other.to_string(),
+                })),
+                is_error: Some(is_error),
+                cache_control: None,
+            }),
+            MessageBlock::Image(payload) => Some(ContentBlock::Extension {
+                block_type: "context.image".into(),
+                payload,
+            }),
+            MessageBlock::Document(payload) => Some(ContentBlock::Extension {
+                block_type: "context.document".into(),
+                payload,
+            }),
+            MessageBlock::Attachment(payload) => Some(ContentBlock::Extension {
+                block_type: "context.attachment".into(),
+                payload,
+            }),
+            MessageBlock::Extension(payload) => Some(ContentBlock::Extension {
+                block_type: "context.extension".into(),
+                payload,
+            }),
+        })
+        .collect();
+    let content = match blocks.as_slice() {
+        [] => return None,
+        [ContentBlock::Text { text, .. }] => MessageContent::Text(text.clone()),
+        _ => MessageContent::Blocks(blocks),
+    };
+    Some(AdapterMessage { role, content })
 }

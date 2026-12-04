@@ -6,7 +6,7 @@ use crate::session_management::compact::CompactTrigger;
 use crate::session_management::compact::CompactionResult;
 use crate::session_management::compact::compact_prepare::{PrefixFingerprint, PreparedLease};
 use crate::session_management::context::RequestContext;
-use crate::session_management::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use crate::session_management::pending_deps::QuerySource;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
@@ -16,7 +16,7 @@ use crate::session_management::transcript::OperationId;
 pub struct PreCompactPayload {
     pub session_id: SessionId,
     pub messages: Vec<Message>,
-    pub model: ModelId,
+    pub model: ModelRef,
     pub trigger: CompactTrigger,
     pub custom_instructions: Option<String>,
     pub query_source: QuerySource,
@@ -49,7 +49,7 @@ pub struct PreCompactDecision {
 pub struct PostCompactPayload {
     pub session_id: SessionId,
     pub messages: Vec<Message>,
-    pub model: ModelId,
+    pub model: ModelRef,
     pub trigger: CompactTrigger,
     pub query_source: QuerySource,
     pub candidate: CompactionResult,
@@ -89,7 +89,7 @@ pub struct CompactCompletedArgs {
 pub struct CompactTriggeredArgs {
     pub session_id: SessionId,
     pub messages: Vec<Message>,
-    pub model: ModelId,
+    pub model: ModelRef,
     pub current_tokens: u64,
     pub compact_threshold_tokens: u64,
     pub policy_fingerprint: PrefixFingerprint,

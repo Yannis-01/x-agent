@@ -101,10 +101,7 @@ async fn check_window(settings_path: &Path, provider: Option<&str>) -> Option<Mo
             "settings-window".into(),
         )
     };
-    let codecs = CodecRegistry {
-        contains: |profile| HttpsCodecRegistry::builtins().contains(profile),
-        register: |profile, codec| HttpsCodecRegistry::builtins().register_native(profile, codec),
-    };
+    let codecs = CodecRegistry::https_builtins();
     let scoped = ScopedModelRuntime::for_catalog(&catalog, None, None, make_context(), codecs);
     let provider = catalog
         .resolve(&model)

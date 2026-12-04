@@ -102,6 +102,38 @@ pub fn user_message(id: &str, text: &str) -> Message {
     }
 }
 
+/// 仅含一段文本的 assistant 消息；`uuid` 与 `timestamp` 留空。
+pub fn assistant_message(id: &str, text: &str) -> Message {
+    message(
+        id,
+        MessageRole::Assistant,
+        MessageKind::Conversation,
+        vec![MessageBlock::Text(text.into())],
+    )
+}
+
+/// 指定角色、种类与内容块的消息；`uuid` 与 `timestamp` 留空。
+pub fn message(
+    id: &str,
+    role: MessageRole,
+    kind: MessageKind,
+    content: Vec<MessageBlock>,
+) -> Message {
+    Message {
+        id: MessageId(id.into()),
+        uuid: String::new(),
+        role,
+        kind,
+        content,
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+    }
+}
+
 /// `RecordingEventSink` 录下的事件，按发布顺序保存。
 #[derive(Debug)]
 pub enum RecordedEvent {

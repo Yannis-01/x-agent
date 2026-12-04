@@ -6,9 +6,10 @@ use core_contracts::{
     ModelAction, ModelCapabilities, ModelChunk, ModelContentBlock, ModelFailure,
     ModelFailureDetail, ModelRef, ModelRouteScope, TextToolCall, TextToolFeedback,
 };
+use core_runtime_services::llm::SessionModelFallback;
 use futures_util::StreamExt;
 use model_access_contracts::{
-    ModelSelectionBackend,
+    ModelSelectionBackend, ModelSelectionError,
     inference::{
         AdapterCall, BlockHeader, CallControls, CallFailure, CallPurpose, Chunk, ChunkStream,
         CodecHandle, ContentBlock, CoreError, LlmRuntimeApi, MessageContent, ModelContextWindow,
@@ -26,6 +27,8 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::HttpsCodecRegistry;
+
 #[cfg(test)]
 #[path = "../tests/unit/inference.rs"]
 mod tests;
@@ -41,7 +44,19 @@ pub struct CodecRegistry {
     pub register: fn(ProtocolProfile, Arc<dyn ProtocolCodec>) -> Result<CodecHandle, CoreError>,
 }
 
-pub type StreamObserver =
+impl CodecRegistry {
+    /// Uses the same protocol registry as the built-in HTTPS gateways.
+    pub fn https_builtins() -> Self {
+        Self {
+            contains: |profile| HttpsCodecRegistry::builtins().contains(profile),
+            register: |profile, codec| {
+                HttpsCodecRegistry::builtins().register_native(profile, codec)
+            },
+        }
+    }
+}
+
+type StreamObserver =
     for<'a> fn(core_contracts::ModelChunkStream<'a>) -> core_contracts::ModelChunkStream<'a>;
 
 #[derive(Clone, Copy)]
@@ -191,15 +206,22 @@ impl CatalogScope<'_> {
             TurnAdmissionScope::Owner(&scope.owner_id)
         });
         let model = match (self.selector, &context.session_id) {
-            (Some(selector), Some(session)) => selector
-                .current(session.as_str(), admission)
-                .map(|choice| choice.model)
-                .map_err(|_| MODEL_UNAVAILABLE)?,
-            (Some(selector), None) => match self.routes {
-                Some(scope) => selector.initial_model_for(admission, scope),
-                None => selector.initial_model(admission),
+            (Some(selector), Some(session)) => {
+                match selector.current(session.as_str(), admission) {
+                    Ok(choice) => choice.model,
+                    Err(ModelSelectionError::SessionNotFound) if target.route.is_none() => {
+                        match SessionModelFallback::for_call(context) {
+                            Some(SessionModelFallback::Selected(model)) => model,
+                            Some(SessionModelFallback::Initial) => {
+                                self.initial_model(selector, admission)?
+                            }
+                            None => return Err(MODEL_UNAVAILABLE),
+                        }
+                    }
+                    Err(_) => return Err(MODEL_UNAVAILABLE),
+                }
             }
-            .map_err(|_| MODEL_UNAVAILABLE)?,
+            (Some(selector), None) => self.initial_model(selector, admission)?,
             (None, Some(_)) => return Err(MODEL_UNAVAILABLE),
             (None, None) => self
                 .routes
@@ -213,6 +235,18 @@ impl CatalogScope<'_> {
             return Err(CoreError::InvalidConfig);
         }
         Ok(model)
+    }
+
+    fn initial_model(
+        &self,
+        selector: &dyn ModelSelectionBackend,
+        admission: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, CoreError> {
+        match self.routes {
+            Some(scope) => selector.initial_model_for(admission, scope),
+            None => selector.initial_model(admission),
+        }
+        .map_err(|_| MODEL_UNAVAILABLE)
     }
 }
 
@@ -421,6 +455,7 @@ fn stream_route(
                 .min(turn.map_or(u64::MAX, |budget| budget.tokens)),
             remaining_cost_micros: turn.map_or(0, |budget| budget.cost_micros),
         };
+        let generation = route.publication_revision();
         let source = dispatch_bound(route, request, context, signal, Some(call.signal), turn.is_none());
         let mut source = match turn.and_then(|budget| budget.observe) {
             Some(observe) => observe(source),
@@ -429,15 +464,20 @@ fn stream_route(
         let mut completed = BTreeMap::new();
         while let Some(chunk) = overrides.scope(source.next()).await {
             match chunk {
-                ModelChunk::BlockStart(header) => yield Chunk::BlockStart(BlockHeader {
-                    attempt_id: 1,
-                    model_request_id: header.message_id,
-                    generation: None,
-                    resolved_model_id: model.model_id.clone(),
-                    resolved_model_name: None,
-                    logical_model_id: None,
-                    logical_model_name: None,
-                }),
+                ModelChunk::BlockStart(header) => {
+                    let resolved_model_id = header.model_id.unwrap_or_else(|| model.model_id.clone());
+                    let logical_model_id = (resolved_model_id != model.model_id)
+                        .then(|| model.model_id.clone());
+                    yield Chunk::BlockStart(BlockHeader {
+                        attempt_id: 1,
+                        model_request_id: header.message_id,
+                        generation,
+                        resolved_model_id,
+                        resolved_model_name: None,
+                        logical_model_id,
+                        logical_model_name: None,
+                    });
+                }
                 ModelChunk::TextDelta { block_index, text } => {
                     yield Chunk::TextDelta { block_index, text };
                 }

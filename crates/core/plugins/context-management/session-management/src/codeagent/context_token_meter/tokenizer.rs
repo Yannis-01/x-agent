@@ -19,7 +19,7 @@ use std::io::Read;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use rustc_hash::FxHashMap;
 use tiktoken_rs::{CoreBPE, Rank};
 
@@ -45,8 +45,8 @@ impl VocabularyFamily {
     ///
     /// 只做保守匹配：命中不了就返回 `Unsupported`（回退粗估），不在未知模型上瞎猜词表。
     /// 用最长命中而不是书写顺序，避免「`gpt-4.1` 被 `gpt-4` 抢先命中」这类顺序敏感问题。
-    fn for_model(model: &ModelId) -> Self {
-        let id = model.0.to_ascii_lowercase();
+    fn for_model(model: &ModelRef) -> Self {
+        let id = model.model_id.to_ascii_lowercase();
         FAMILY_RULES
             .iter()
             .flat_map(|(markers, family)| markers.iter().map(move |marker| (*marker, *family)))
@@ -123,7 +123,7 @@ pub struct LocalTokenizer {
 
 impl LocalTokenizer {
     /// 精确计数：该模型的词表可用时返回 BPE token 数，不可用时返回 `None` 由调用方回退粗估。
-    pub fn count(&self, model: &ModelId, text: &str) -> Option<u64> {
+    pub fn count(&self, model: &ModelRef, text: &str) -> Option<u64> {
         if text.is_empty() {
             return Some(0);
         }
@@ -132,7 +132,7 @@ impl LocalTokenizer {
     }
 
     /// 该模型是否已有可用词表：不触发惰性构建，供估算口径埋点使用。
-    pub fn is_loaded(&self, model: &ModelId) -> bool {
+    pub fn is_loaded(&self, model: &ModelRef) -> bool {
         match VocabularyFamily::for_model(model) {
             VocabularyFamily::Glm4 => self.glm4.get().is_some_and(Option::is_some),
             VocabularyFamily::O200k => self.o200k.get().is_some_and(Option::is_some),
@@ -142,13 +142,13 @@ impl LocalTokenizer {
     }
 
     /// 该模型词表的条目数：内建词表不统计（返回 `None`），内嵌 GLM4 词表返回真实条目数。
-    pub fn vocabulary_len(&self, model: &ModelId) -> Option<usize> {
+    pub fn vocabulary_len(&self, model: &ModelRef) -> Option<usize> {
         let built = self.vocabulary(model)?;
         (built.vocabulary > 0).then_some(built.vocabulary)
     }
 
     /// 该模型对应的已构建词表；不支持或构建失败时为 `None`。
-    fn vocabulary(&self, model: &ModelId) -> Option<&Built> {
+    fn vocabulary(&self, model: &ModelRef) -> Option<&Built> {
         match VocabularyFamily::for_model(model) {
             VocabularyFamily::Glm4 => Self::load(&self.glm4, build_glm4).as_ref(),
             VocabularyFamily::O200k => Self::load(&self.o200k, build_o200k).as_ref(),

@@ -318,6 +318,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "session_controller",
+        domain: "session-controller",
+        directory: "crates/core/plugins/session-controller",
+        crate_name: Some("codeagent_plugin_session_controller"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "skill_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/skill-management",

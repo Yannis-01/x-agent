@@ -2,9 +2,18 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntime};
-use codeagent_plugin_agent_runtime::{DefaultLoopFactory, v2::runtime::PersistentTurnReport};
+use codeagent_plugin_agent_runtime::{
+    AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
+};
+use cordis_plugin_sdk::Runtime;
 use core_contracts::SessionId;
+use futures_util::{StreamExt, stream};
+use model_access_contracts::inference::{ContentBlock, ModelTargetOptions, PrepareCallOptions};
+
+mod support;
+use support::loop_services::{
+    TestContext, TestModel, final_answer, prepared, publish_context, publish_model, reply,
+};
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
     RunAgentRequest::new(
@@ -14,130 +23,271 @@ fn request(session: &str, text: &str) -> RunAgentRequest {
     )
 }
 
-/// 轮询实例快照直到满足条件；超时报告最后一次观测。
-async fn wait_for_snapshot(
-    handle: &AgentHandle,
-    predicate: impl Fn(&AgentSnapshot) -> bool,
-) -> AgentSnapshot {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-    loop {
-        let snapshot = handle.status();
-        if predicate(&snapshot) {
-            return snapshot;
-        }
-        assert!(
-            std::time::Instant::now() < deadline,
-            "snapshot condition was not reached: {snapshot:?}"
-        );
-        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-    }
+#[tokio::test]
+async fn queued_run_uses_context_and_model_services() {
+    let model = TestModel(|_| {
+        Ok(prepared(|call| {
+            assert_eq!(call.system[0].text, "system from context");
+            assert_eq!(
+                call.messages.last().unwrap().content,
+                model_access_contracts::inference::MessageContent::Text("hello".into())
+            );
+            let text = ContentBlock::Text {
+                text: "from runtime API".into(),
+                citations: None,
+                cache_control: None,
+            };
+            stream::iter([reply(vec![text], 3)]).boxed()
+        }))
+    });
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let session_context = TestContext::default();
+    publish_context(&host, session_context.clone()).await;
+    publish_model(&host, model).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let receipt = runtime
+        .api
+        .run_agent(request("queued-session", "hello"))
+        .await
+        .unwrap();
+    let result = runtime
+        .api
+        .wait_submission(&"queued-session".into(), &receipt.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(report) = result.outcome else {
+        panic!("expected an executed run");
+    };
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.reply.as_deref(), Some("from runtime API"));
+    assert_eq!(report.usage.model_requests, 1);
+    assert_eq!(report.usage.prompt_tokens, 3);
+    // Runtime 受理输入时先获取会话（未创建则创建），Loop 装配请求上下文时再读取一次。
+    assert_eq!(
+        session_context.events(),
+        ["get", "create", "get", "snapshot"]
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// SQLite 标识按原值区分，达到容量时可回收空闲持久代次。
 #[tokio::test]
-async fn persistent_slots_keep_exact_ids_and_recycle_an_idle_generation() {
-    let runtime = AgentRuntime::new(
-        RuntimeConfig {
-            max_instances: 1,
-            ..Default::default()
-        },
-        DefaultLoopFactory::default(),
-        InMemorySessionDelegate::default(),
-    )
-    .unwrap();
-    let spaced = SessionId::from(" session ");
-    let plain = SessionId::from("session");
-    let complete = async |_| {
-        (
-            PersistentTurnReport {
-                outcome: LoopOutcome::Completed,
-                reply: Some("reply".into()),
-                usage: UsageSummary::default(),
-            },
-            (),
-        )
+async fn queued_run_without_llm_service_finishes_without_submission() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&host, TestContext::default()).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let receipt = runtime
+        .api
+        .run_agent(request("queued-session", "hello"))
+        .await
+        .unwrap();
+    let result = runtime
+        .api
+        .wait_submission(&"queued-session".into(), &receipt.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(report) = result.outcome else {
+        panic!("expected an executed run");
     };
-    runtime
-        .run_persistent_turn(spaced.clone(), "first".into(), complete)
-        .await
-        .unwrap();
-    let first = runtime.persistent_handle(&spaced).unwrap();
-    assert_eq!(first.identity().session_id, spaced);
-    assert!(runtime.persistent_handle(&plain).is_none());
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turn_count, 1);
+    assert_eq!(report.usage.model_requests, 0);
+    assert!(report.reply.is_none());
+    assert!(report.errors.is_empty());
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
 
+/// 调用方未指定模型时实例快照保持 `None`，不把运行时默认值当作真实模型写进实例。
+#[tokio::test]
+async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "hello")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+    assert_eq!(control.input.agent_context.model, None);
+    control.complete();
     runtime
-        .run_persistent_turn(plain.clone(), "second".into(), complete)
+        .get(&"s".into())
+        .unwrap()
+        .wait(receipt.submission_id)
         .await
         .unwrap();
-    let second = runtime.persistent_handle(&plain).unwrap();
-    assert_ne!(
-        first.identity().agent_instance_id,
-        second.identity().agent_instance_id
-    );
-    assert!(runtime.persistent_handle(&spaced).is_none());
-    assert_eq!(first.status().status, AgentStatus::Disposed);
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 宿主执行的 Run 没有 Loop 句柄可轮询，关闭必须在受理门禁内直接登记观测到的中断。
+/// 未指定模型时不提交模型目标；显式指定时按规范化后的快照提交。
 #[tokio::test]
-async fn shutdown_marks_a_hosted_run_disposing_and_interrupting() {
-    let runtime = Arc::new(AgentRuntime::default());
-    let session = SessionId::from("hosted");
-    let (started, started_rx) = oneshot::channel::<()>();
-    let (release, release_rx) = oneshot::channel::<()>();
-    let hosted_run = {
-        let runtime = runtime.clone();
-        let session = session.clone();
-        tokio::spawn(async move {
-            runtime
-                .run_persistent_turn(session, "turn".into(), async move |_cancellation| {
-                    started.send(()).ok();
-                    let _ = release_rx.await;
-                    (
-                        PersistentTurnReport {
-                            outcome: LoopOutcome::Completed,
-                            reply: Some("reply".into()),
-                            usage: UsageSummary::default(),
-                        },
-                        (),
-                    )
-                })
-                .await
-        })
-    };
-    started_rx.await.unwrap();
-    let handle = runtime.persistent_handle(&session).unwrap();
-    let running = wait_for_snapshot(&handle, |snapshot| {
-        snapshot.status == AgentStatus::Running && snapshot.loop_status == Some(LoopStatus::Running)
-    })
-    .await;
-    assert!(!running.abort_requested);
-    assert!(running.active_run.is_some());
+async fn model_target_is_sent_only_for_a_specified_model() {
+    let observed = Arc::new(Mutex::new(Vec::new()));
+    let recorder = Arc::clone(&observed);
+    let model = TestModel(move |options: Option<PrepareCallOptions>| {
+        recorder
+            .lock()
+            .unwrap()
+            .push(options.and_then(|options| options.target));
+        Ok(prepared(|_| stream::iter([final_answer()]).boxed()))
+    });
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&host, TestContext::default()).await;
+    publish_model(&host, model).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
 
-    let shutdown = {
-        let runtime = runtime.clone();
-        tokio::spawn(async move { runtime.shutdown(ShutdownMode::AbortActive).await })
-    };
-    let disposing = wait_for_snapshot(&handle, |snapshot| {
-        snapshot.status == AgentStatus::Disposing
-            && snapshot.loop_status == Some(LoopStatus::Interrupting)
-    })
-    .await;
-    assert!(
-        !disposing.abort_requested,
-        "shutdown must not fabricate an abort request"
+    let unspecified = runtime
+        .api
+        .run_agent(request("without-model", "hello"))
+        .await
+        .unwrap();
+    runtime
+        .api
+        .wait_submission(&"without-model".into(), &unspecified.submission_id)
+        .await
+        .unwrap();
+    let mut options = AgentOptions::new("agent".into(), "assistant");
+    options.model = Some(ModelRef::new(" provider ", " model "));
+    let specified = runtime
+        .api
+        .run_agent(RunAgentRequest::new(
+            "with-model".into(),
+            Prompt::text("hello"),
+            options,
+        ))
+        .await
+        .unwrap();
+    runtime
+        .api
+        .wait_submission(&"with-model".into(), &specified.submission_id)
+        .await
+        .unwrap();
+
+    {
+        let targets = observed.lock().unwrap();
+        assert_eq!(targets.len(), 2);
+        assert_eq!(
+            targets[0], None,
+            "an unspecified model must not send a target"
+        );
+        assert_eq!(
+            targets[1],
+            Some(ModelTargetOptions {
+                route: Some("provider".into()),
+                model_id: Some("model".into()),
+            }),
+            "the specified model is trimmed and forwarded as the target"
+        );
+    }
+
+    let mut invalid = AgentOptions::new("agent".into(), "assistant");
+    invalid.model = Some(ModelRef::new(" ", "model"));
+    assert_eq!(
+        runtime
+            .api
+            .run_agent(RunAgentRequest::new(
+                "invalid-model".into(),
+                Prompt::text("hello"),
+                invalid,
+            ))
+            .await
+            .unwrap_err(),
+        AgentError::InvalidInput
     );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
 
-    release.send(()).unwrap();
-    hosted_run.await.unwrap().unwrap();
-    shutdown.await.unwrap().unwrap();
+/// `agent_type` 是可选标签：空串表示调用方未指定类型，不被当作非法输入。
+#[tokio::test]
+async fn unset_agent_type_is_accepted_as_an_empty_label() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&host, TestContext::default()).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let mut request = request("empty-agent-type", "hello");
+    request.agent_options.agent_type = String::new();
+    let receipt = runtime.api.run_agent(request).await.unwrap();
+    let report = runtime
+        .api
+        .wait_submission(&SessionId::from("empty-agent-type"), &receipt.submission_id)
+        .await
+        .unwrap();
+    assert!(matches!(report.outcome, SubmissionOutcome::Executed(_)));
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 契约接口上的等待不需要实现类的句柄：排队输入等到执行完成，未知目标按稳定错误码返回。
+#[tokio::test]
+async fn wait_submission_on_the_api_delivers_the_report_without_a_handle() {
+    let model = TestModel(|_| {
+        Ok(prepared(|call| {
+            assert_eq!(
+                call.messages.last().unwrap().content,
+                model_access_contracts::inference::MessageContent::Text("hello".into())
+            );
+            let text = ContentBlock::Text {
+                text: "done".into(),
+                citations: None,
+                cache_control: None,
+            };
+            stream::iter([reply(vec![text], 1)]).boxed()
+        }))
+    });
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&host, TestContext::default()).await;
+    publish_model(&host, model).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("wait-session");
+    let receipt = runtime
+        .api
+        .run_agent(request("wait-session", "hello"))
+        .await
+        .unwrap();
+    let report = runtime
+        .api
+        .wait_submission(&session, &receipt.submission_id)
+        .await
+        .unwrap();
+    assert_eq!(report.submission_id, receipt.submission_id);
+    let SubmissionOutcome::Executed(run) = report.outcome else {
+        panic!("expected an executed run");
+    };
+    assert_eq!(run.reply.as_deref(), Some("done"));
+    assert!(!report.abort_requested);
+
+    assert_eq!(
+        runtime
+            .api
+            .wait_submission(&session, &SubmissionId::from("unknown"))
+            .await
+            .unwrap_err(),
+        AgentError::UnknownId
+    );
+    assert_eq!(
+        runtime
+            .api
+            .wait_submission(&SessionId::from("missing"), &receipt.submission_id)
+            .await
+            .unwrap_err(),
+        AgentError::NotFound
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
 /// 旧句柄应能领取已结算报告，且无法取消同会话的新代次。
 #[tokio::test]
 async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
-    let runtime = AgentRuntime::default();
+    let test_context = support::context_test_context().await;
+    let runtime = AgentRuntimeController::with_delegates(
+        test_context.ctx.clone(),
+        RuntimeConfig::default(),
+        DefaultLoopFactory::default(),
+    )
+    .unwrap();
     let session = SessionId::from("session");
     let receipt = runtime.run_agent(request("session", "one")).await.unwrap();
     let handle = runtime.get(&session).unwrap();
@@ -157,9 +307,8 @@ async fn run_is_waitable_after_disposal_and_new_generation_is_distinct() {
         AgentError::RuntimeClosed
     );
 }
-use codeagent_plugin_agent_runtime::InMemorySessionDelegate;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -241,14 +390,16 @@ impl LoopHandle for Controlled {
     }
 }
 fn controlled(
+    test_context: &support::ContextTestContext,
     config: RuntimeConfig,
 ) -> (
-    AgentRuntime<Factory, InMemorySessionDelegate>,
+    AgentRuntimeController<Factory>,
     mpsc::UnboundedReceiver<Driver>,
 ) {
     let (tx, rx) = mpsc::unbounded_channel();
     (
-        AgentRuntime::new(config, Factory(tx), InMemorySessionDelegate::default()).unwrap(),
+        AgentRuntimeController::with_delegates(test_context.ctx.clone(), config, Factory(tx))
+            .unwrap(),
         rx,
     )
 }
@@ -256,7 +407,8 @@ fn controlled(
 /// Loop 自中断（未经 abort）也应从实时句柄进入快照与订阅流。
 #[tokio::test]
 async fn loop_interrupting_is_visible_in_status_and_subscription_without_abort() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "status")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     let driver = calls.recv().await.unwrap();
@@ -291,7 +443,8 @@ async fn loop_interrupting_is_visible_in_status_and_subscription_without_abort()
 /// 状态未变化时重复读取快照不推进版本；真实变化只发布一次。
 #[tokio::test]
 async fn status_reads_do_not_advance_version_until_the_loop_status_changes() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "version")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     let driver = calls.recv().await.unwrap();
@@ -334,10 +487,14 @@ async fn status_reads_do_not_advance_version_until_the_loop_status_changes() {
 /// 让多个会话同时持有活动 Run，核对会话内 FIFO 与取消隔离。
 #[tokio::test]
 async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
-    let (runtime, mut calls) = controlled(RuntimeConfig {
-        max_pending_inputs: 1,
-        ..RuntimeConfig::default()
-    });
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(
+        &test_context,
+        RuntimeConfig {
+            max_pending_inputs: 1,
+            ..RuntimeConfig::default()
+        },
+    );
     let first = runtime.run_agent(request("a", "first")).await.unwrap();
     let control = calls.recv().await.unwrap();
     let handle = runtime.get(&"a".into()).unwrap();
@@ -402,7 +559,8 @@ async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
 /// 在进入 Loop 前取消或创建失败时，队首都应继续获得执行机会。
 #[tokio::test]
 async fn pending_abort_and_creation_failure_release_the_next_input() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let pending = runtime.run_agent(request("s", "skip")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     handle.abort().await.unwrap();
@@ -432,7 +590,8 @@ async fn pending_abort_and_creation_failure_release_the_next_input() {
 #[tokio::test]
 async fn malformed_report_cleanup_failure_and_panics_quarantine_the_instance() {
     for mode in ["mismatch", "unsafe", "panic"] {
-        let (runtime, mut calls) = controlled(RuntimeConfig::default());
+        let test_context = support::context_test_context().await;
+        let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
         let first = runtime.run_agent(request("s", "one")).await.unwrap();
         let queued = runtime.run_agent(request("s", "two")).await.unwrap();
         let handle = runtime.get(&"s".into()).unwrap();
@@ -495,7 +654,8 @@ fn failure() -> LoopError {
 /// 失败原因必须同时出现在已执行报告及被跳过的后续提交中。
 #[tokio::test]
 async fn failed_run_preserves_errors_and_settles_queued_followups() {
-    let (runtime, mut calls) = controlled(RuntimeConfig::default());
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let first = runtime.run_agent(request("s", "one")).await.unwrap();
     let queued = runtime.run_agent(request("s", "two")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
@@ -524,10 +684,14 @@ async fn failed_run_preserves_errors_and_settles_queued_followups() {
 /// 关闭超时仍拒绝新提交，重试时继续等待原先的运行。
 #[tokio::test]
 async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
-    let (runtime, mut calls) = controlled(RuntimeConfig {
-        drain_timeout: std::time::Duration::from_millis(5),
-        ..Default::default()
-    });
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(
+        &test_context,
+        RuntimeConfig {
+            drain_timeout: std::time::Duration::from_millis(5),
+            ..Default::default()
+        },
+    );
     let first = runtime.run_agent(request("s", "one")).await.unwrap();
     let control = calls.recv().await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
@@ -568,11 +732,15 @@ async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
 /// 规范化的名单可以复用同一实例，过期和从未分配的标识返回不同错误。
 #[tokio::test]
 async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown() {
-    let (runtime, mut calls) = controlled(RuntimeConfig {
-        max_instances: 1,
-        outcome_capacity: 1,
-        ..Default::default()
-    });
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(
+        &test_context,
+        RuntimeConfig {
+            max_instances: 1,
+            outcome_capacity: 1,
+            ..Default::default()
+        },
+    );
     let mut first_request = request("s", "same prompt");
     first_request.agent_options.tool_policy = Some(ToolPolicy {
         allow: Some(vec![" tool ".into(), "tool".into(), " ".into()]),
@@ -582,10 +750,13 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     let handle = runtime.get(&"s".into()).unwrap();
     let first_call = calls.recv().await.unwrap();
     let first_run = first_call.input.run_id.clone();
-    assert_eq!(
-        first_call.input.agent_context.tool_policy.allow,
-        Some(vec!["tool".into()])
-    );
+    let policy = first_call
+        .input
+        .agent_context
+        .tool_policy
+        .as_ref()
+        .expect("normalized tool policy");
+    assert_eq!(policy.allow, Some(vec!["tool".into()]));
     assert_eq!(
         runtime
             .run_agent(request("another", "busy"))

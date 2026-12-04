@@ -177,7 +177,7 @@ async fn agentloop_turn_events_trigger_collection() {
     root.parallel::<TurnEndEvent>(TurnEndPayload {
         session_id: session.clone(),
         turn_id: TurnId::new("turn"),
-        model: ModelId("m".into()),
+        model: crate::support::model_ref("m"),
         tool_use_context: tool_ctx(None),
         messages: Vec::new(),
         query_source: QuerySource("test".into()),
