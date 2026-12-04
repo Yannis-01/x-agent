@@ -500,6 +500,32 @@ SERVICE_TYPE = re.compile(
 RUST_REFERENCE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
 
 
+def block_receiver_bindings(prefix, bindings):
+    """Retain visible receivers, removing names introduced by block patterns."""
+    bindings = dict(bindings)
+    patterns = []
+    loop = re.search(r"\bfor\s+(.+?)\s+in\b[^;{}]*$", prefix)
+    if loop:
+        patterns.append(loop[1])
+    condition = re.search(r"\b(?:if|while)\s+([^;{}]+)$", prefix)
+    if condition:
+        patterns.extend(re.findall(r"\blet\s+(.+?)\s*=", condition[1]))
+        if "let" in condition[1].split() and not patterns:
+            return {}
+    closure = re.search(r"\|([^|]*)\|\s*(?:->[^;{}]*)?$", prefix)
+    if closure:
+        patterns.append(closure[1])
+    arm = re.search(r"(?:^|[,{}])\s*([^;{}]+?)=>\s*$", prefix)
+    if arm:
+        patterns.append(arm[1])
+    for pattern in patterns:
+        if "{" in pattern:
+            return {}  # Struct patterns were split as child blocks; their names are unknown.
+        for name in re.findall(r"\b[A-Za-z_]\w*\b", pattern):
+            bindings.pop(name, None)
+    return bindings
+
+
 def cordis_service_calls(code, roots, inherited, bindings):
     """Track Cordis receivers using local type and constructor evidence."""
     code, children = split_scopes(code)
@@ -578,9 +604,8 @@ def cordis_service_calls(code, roots, inherited, bindings):
                 violations.add(method)
         else:
             child, module = value
-            header = re.search(r"\bfn\s+\w+\b[^;{}]*$", code[:offset])
-            # Patterns and closure parameters can shadow a receiver. Re-establish
-            # local evidence instead of guessing through those nested scopes.
+            prefix = code[:offset]
+            header = re.search(r"\bfn\s+\w+\b[^;{}]*$", prefix)
             child_bindings = {}
             if header:
                 # Generic type parameters may shadow imported Cordis type names.
@@ -593,6 +618,8 @@ def cordis_service_calls(code, roots, inherited, bindings):
                         header[0],
                     )
                 }
+            else:
+                child_bindings = block_receiver_bindings(prefix, bindings)
             violations.update(cordis_service_calls(
                 child, roots if module else roots - local_modules,
                 {} if module else symbols, {} if module else child_bindings,

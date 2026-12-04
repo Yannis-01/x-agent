@@ -147,10 +147,42 @@ fn other_function(ctx: &Context) { ctx.peek_service(); }
             "let callback = move |ctx| ctx.try_service();",
             "for ctx in items { ctx.try_service(); }",
             "if let Some(ctx) = item { ctx.try_service(); }",
+            "if ready && let Some(ctx) = item { ctx.try_service(); }",
+            "while let Some(ctx) = items.next() { ctx.try_service(); }",
             "match item { Some(ctx) => { ctx.try_service(); }, None => {} }",
         ]
         for body in bodies:
             code = "use cordis_rs::Context; fn f(ctx: &Context) { " + body + " ctx.lookup_service(); }"
+            with self.subTest(body=body):
+                self.assertEqual(
+                    CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"lookup_service"},
+                )
+
+    def test_lexical_blocks_inherit_visible_cordis_receivers(self):
+        bodies = [
+            "if condition { ctx.lookup_service(); }",
+            "if condition {} else { ctx.lookup_service(); }",
+            "let ctx = if condition { ctx.lookup_service() } else { other.lookup_service() };",
+            "while condition { ctx.lookup_service(); }",
+            "loop { ctx.lookup_service(); break; }",
+            "unsafe { ctx.lookup_service(); }",
+            "for item in items { ctx.lookup_service(); }",
+            "if let Some(item) = value { ctx.lookup_service(); }",
+            "let callback = |item| { ctx.lookup_service(); };",
+            "match value { Some(item) => { ctx.lookup_service(); }, None => {} }",
+            """
+if condition {
+    {
+        let ctx = other;
+        ctx.try_service();
+        if nested { ctx.peek_service(); }
+    }
+    if nested { ctx.lookup_service(); }
+}
+""",
+        ]
+        for body in bodies:
+            code = "use cordis_rs::Context; fn f(ctx: &Context, other: &Business) {" + body + "}"
             with self.subTest(body=body):
                 self.assertEqual(
                     CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"lookup_service"},
