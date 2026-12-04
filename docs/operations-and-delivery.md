@@ -429,7 +429,7 @@ Linux 和 macOS 也可以把 `build --output` 的文件名设为 `codeagent.tar.
 
 #### 本机更新执行器
 
-`codeagent-updater` 和 `codeagent-launcher` 随 CI 二进制工件构建。本机可用 `cargo build --release --locked -p codeagent-plugin-updates-and-operations --bins` 构建。用 `scripts/release.py build --with-update-tools` 可将两者一起打进签名的首次安装包。更新包继续兼容服务端、CLI 和 TUI 三个二进制的布局。使用独立于安装包的可信 Ed25519 公钥准备与本机目标匹配的签名包。
+`codeagent-updater` 和 `codeagent-launcher` 随 CI 二进制工件构建。本机可用 `cargo build --release --locked -p codeagent-plugin-updates-and-operations --bins` 构建。用 `scripts/release.py build --with-update-tools` 可将两者一起打进签名的首次安装包。更新包继续兼容服务端、CLI 和调试客户端的布局。使用独立于安装包的可信 Ed25519 公钥准备与本机目标匹配的签名包。
 
 ```text
 codeagent-updater install --root <新的绝对安装目录> --archive <release.zip> --signature <release.zip.sig> --public-key <32字节公钥的十六进制>
@@ -524,6 +524,18 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup-windows.signin
 启用静默更新时，Core 复用启动查到的强制目标，立即准备符合条件的完整包。查新结果用 `backgroundPreparation=true` 告知 TUI 继续进入会话，暂存成功后再提示重启。普通静默查新默认启动后 5 分钟开始，此后每 30 分钟检查。`CODEAGENT3_SILENT_UPDATE_INITIAL_DELAY_MS` 可调整普通首查延迟，`CODEAGENT3_SILENT_UPDATE_INTERVAL_MS=0` 关闭静默更新。没有强制目标时，调度器选择新版完整包，或暂存同版本、提交不同且构建时间更新的完整包。后台只下发停用日期时保留手动查新入口，停止本轮自动下载。
 
 24 小时内连续失败 3 次时，服务停止静默重试并在查新结果中发出信号。TUI 对此信号和需要手动处理的强制规则显示只能更新或退出的确认界面。下载或安装失败时回到确认界面，用户可重试。确认时重新检查目标，版本或构建变化需重新确认。可用 `/status` 查看已暂存版本。`codeagent-updater diagnose` 可查看版本指针、状态和最近的安装、启动记录。
+
+### 独立 TUI 安装包
+
+TUI 包安装公开命令 `bin/codeagent` 和独立 CodeAgentTUI 的可执行文件 `bin/tui/codeagent-tui`。Windows 文件名带 `.exe`。启动器由 Core 编译，TUI 应用由 CodeAgentTUI 编译。签名清单的 `revision` 和 `tui_revision` 记录两个源码提交。Core 更新包中的 `bin/codeagent-tui` 用于调试。
+
+在 Windows、Linux 或 macOS 的原生构建机上检出两个仓库，在 Core 根目录构建归档。签名和验证使用前文的发行签名流程。`verify --smoke` 在临时目录解包，验证版本输出并检查 `codeagent` 是否向安装目录中的 TUI 转交会话参数。
+
+```sh
+python -B scripts/release.py build --tui-workspace ../CodeAgentTUI --plugin-public-keys ../release-keys/plugin-public-keys.json --output ../release-dist/codeagent-tui.zip
+```
+
+把已验证的归档解压到独立安装目录，在交互终端运行其中的 `bin/codeagent`。无服务连接配置时打开离线界面。连接本机或远程 Core 时，TUI 根据连接配置加载会话。
 
 #### 相邻版本发布门禁
 

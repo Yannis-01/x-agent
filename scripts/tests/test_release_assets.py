@@ -129,6 +129,31 @@ class ReleaseAssets(unittest.TestCase):
         return {"target": "x86_64-pc-windows-msvc", "version": "0.1.0", "revision": "c" * 40,
                 "source_dirty": False, "rustc": "rustc 1.100.0"}
 
+    def test_standalone_tui_package_binds_both_binaries_and_source_revisions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            for target, suffix in (("x86_64-pc-windows-msvc", ".exe"),
+                                   ("aarch64-apple-darwin", ""),
+                                   ("x86_64-unknown-linux-gnu", "")):
+                with self.subTest(target=target):
+                    archive = root / f"{target}.zip"
+                    signature = root / f"{target}.zip.sig"
+                    entry = f"bin/codeagent{suffix}"
+                    tui = f"bin/tui/codeagent-tui{suffix}"
+                    assets = {entry: b"product-launcher", tui: b"independent-tui"}
+                    identity = {**self.metadata(), "target": target, "tui_revision": "a" * 40}
+                    with self.assertRaises(ReleaseError):
+                        package(archive, {entry: assets[entry]}, identity)
+                    with self.assertRaises(ReleaseError):
+                        package(archive, {entry: assets[entry], f"bin/codeagent-tui{suffix}": b"debug"}, identity)
+                    package(archive, assets, identity)
+                    sign_archive(archive, private, public, signature)
+                    manifest = verify_archive(archive, signature, public)
+                    self.assertEqual(manifest["revision"], identity["revision"])
+                    self.assertEqual(manifest["tui_revision"], identity["tui_revision"])
+                    self.assertEqual(set(manifest["files"]), set(assets))
+
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

@@ -1,18 +1,23 @@
 """使用已认证的发行快照验证本机构建和服务定义。"""
 
 import json
+import os
 import shutil
 import subprocess
 import tempfile
 from pathlib import Path
 
-from release_assets import MAX_ASSET, ReleaseError, executable_names, hash_stream, release_bundle
+from release_assets import (
+    MAX_ASSET, TUI_REVISION, ReleaseError, executable_names, hash_stream, release_bundle,
+    tui_executable_names,
+)
 from release_build import native_identity
 from release_diagnostics import smoke_diagnostics
 
 
-def smoke_command(executable, *arguments):
-    result = subprocess.run([executable, *arguments], capture_output=True, check=False, encoding="utf-8", timeout=30)
+def smoke_command(executable, *arguments, cwd=None, env=None):
+    result = subprocess.run([executable, *arguments], cwd=cwd, env=env, capture_output=True,
+                            check=False, encoding="utf-8", timeout=30)
     if result.returncode:
         raise ReleaseError(f"native release smoke failed for {executable.name} {arguments[0]}: {result.stderr.strip()}")
     return result.stdout
@@ -22,6 +27,11 @@ def native_smoke(snapshot, manifest, plugin_package=None):
     target = manifest["target"]
     if target != native_identity()[1]:
         raise ReleaseError("native smoke requires the release to match this host")
+    if TUI_REVISION in manifest:
+        if plugin_package is not None:
+            raise ReleaseError("plugin installation requires a Core release")
+        smoke_tui(snapshot, manifest)
+        return
     with tempfile.TemporaryDirectory(prefix="codeagent-release-") as directory, release_bundle(snapshot) as bundle:
         root = Path(directory).resolve()
         binaries = executable_names(target, with_update_tools=True) & manifest["files"].keys()
@@ -48,3 +58,30 @@ def native_smoke(snapshot, manifest, plugin_package=None):
             if json.loads(result).get("disposition") != "installed":
                 raise ReleaseError("signed plugin smoke did not install into the isolated data directory")
         smoke_diagnostics(server, root / f"codeagent-client{suffix}", root, manifest["version"])
+
+
+def smoke_tui(snapshot, manifest):
+    entry, tui = tui_executable_names(manifest["target"])
+    with tempfile.TemporaryDirectory(prefix="codeagent-tui-release-") as directory, release_bundle(snapshot) as bundle:
+        root = Path(directory).resolve()
+        for name in (entry, tui):
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with bundle.open(name) as source, path.open("xb") as destination:
+                digest = hash_stream(source, MAX_ASSET, destination)
+            if digest != manifest["files"][name]:
+                raise ReleaseError("native TUI smoke executable checksum mismatch")
+            path.chmod(0o755)
+        environment = {name: value for name, value in os.environ.items()
+                       if name.upper() != "CODEAGENT_TUI_EXECUTABLE"}
+        environment["CODEAGENT3_TUI_LOG_ENABLED"] = "0"
+        version = smoke_command(root / entry, "--version", cwd=root, env=environment)
+        if version.strip() != f'{manifest["version"]} (CodeAgent)':
+            raise ReleaseError("invalid version from the packaged codeagent command")
+        if not smoke_command(root / tui, "--version", cwd=root, env=environment).startswith("codeagent-tui "):
+            raise ReleaseError("invalid version from the packaged TUI")
+        # This argument is parsed by the child before it needs a terminal or a service.
+        result = subprocess.run([root / entry, "--session-id"], cwd=root, env=environment,
+                                capture_output=True, encoding="utf-8", timeout=30)
+        if result.returncode != 1 or "codeagent-tui: launch argument 1: --session-id requires a value" not in result.stderr:
+            raise ReleaseError("packaged codeagent did not forward the session argument to its installed TUI")

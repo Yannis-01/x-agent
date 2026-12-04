@@ -11,8 +11,8 @@ from pathlib import Path
 from urllib.parse import unquote, urlsplit
 
 from release_assets import (
-    MAX_METADATA, ReleaseError, executable_names, package, public_roots, reader, release_timestamp,
-    resource_name, valid_release_version, validate_expiration,
+    MAX_METADATA, TUI_REVISION, ReleaseError, executable_names, package, public_roots, reader,
+    release_timestamp, resource_name, tui_executable_names, valid_release_version, validate_expiration,
 )
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,8 +27,8 @@ UPDATE_TOOL_PACKAGES = {
     for name in ("codeagent-launcher", "codeagent-updater")
 }
 
-def command_output(*command):
-    return subprocess.run(command, cwd=ROOT, check=True, capture_output=True, encoding="utf-8").stdout
+def command_output(*command, workspace=ROOT):
+    return subprocess.run(command, cwd=workspace, check=True, capture_output=True, encoding="utf-8").stdout
 
 
 def rust_identity(verbose_version):
@@ -42,7 +42,7 @@ def rust_identity(verbose_version):
 
 
 def native_identity():
-    return rust_identity(command_output("rustc", "+stable", "-vV"))
+    return rust_identity(command_output("rustc", "-vV"))
 
 
 def package_name(package_id):
@@ -81,19 +81,31 @@ def cargo_artifacts(messages, targets=TARGET_PACKAGES):
 
 def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None):
     targets = TARGET_PACKAGES | UPDATE_TOOL_PACKAGES if with_update_tools else TARGET_PACKAGES
-    command = ["cargo", "+stable", "build", "--release", "--locked", "--bins", "--target", target,
+    binaries = compile_binaries(ROOT, target, targets, offline, release_environment(roots, revision, build_time, version),
+                                target_root / "cargo" if target_root is not None else None)
+    suffix = ".exe" if target.endswith("-windows-msvc") else ""
+    return {f"bin/{name}{suffix}": path for name, path in binaries.items()}
+
+
+def release_environment(roots, revision, build_time, version):
+    # Cargo 会追踪服务端 option_env 的值变化。
+    return {**os.environ, "CODEAGENT_PLUGIN_TRUSTED_KEYS": roots.decode().strip(),
+            "CODEAGENT3_VERSION": version, "CODEAGENT_BUILD_COMMIT": revision,
+            "CODEAGENT_BUILD_TIME": build_time}
+
+
+def compile_binaries(workspace, target, targets, offline, environment, target_dir):
+    command = ["cargo", "build", "--release", "--locked", "--target", target,
                "--message-format=json-render-diagnostics"]
     if offline:
         command.append("--offline")
     for package_name_value in dict.fromkeys(targets.values()):
         command.extend(("-p", package_name_value))
-    # 信任根只传给本次编译进程。Cargo 会追踪服务端 option_env 的值变化。
-    environment = {**os.environ, "CODEAGENT_PLUGIN_TRUSTED_KEYS": roots.decode().strip(),
-                   "CODEAGENT3_VERSION": version, "CODEAGENT_BUILD_COMMIT": revision,
-                   "CODEAGENT_BUILD_TIME": build_time}
-    if target_root is not None:
-        environment["CARGO_TARGET_DIR"] = str(target_root / "cargo")
-    with subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
+    for binary_name in targets:
+        command.extend(("--bin", binary_name))
+    if target_dir is not None:
+        environment = {**environment, "CARGO_TARGET_DIR": str(target_dir)}
+    with subprocess.Popen(command, cwd=workspace, env=environment, stdout=subprocess.PIPE, encoding="utf-8") as process:
         try:
             binaries = cargo_artifacts(process.stdout, targets)
         except BaseException:
@@ -102,8 +114,7 @@ def build_executables(target, roots, revision, build_time, offline, with_update_
             raise
         if process.wait() != 0:
             raise ReleaseError("native Cargo release build failed")
-    windows = target.endswith("-windows-msvc")
-    return {f"bin/{name}{'.exe' if windows else ''}": path for name, path in binaries.items()}
+    return binaries
 
 
 def source_assets(allow_dirty):
@@ -123,9 +134,9 @@ def source_assets(allow_dirty):
     return assets
 
 
-def source_state():
-    revision = command_output("git", "rev-parse", "HEAD").strip()
-    status = command_output("git", "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+def source_state(workspace=ROOT):
+    revision = command_output("git", "rev-parse", "HEAD", workspace=workspace).strip()
+    status = command_output("git", "status", "--porcelain=v1", "-z", "--untracked-files=normal", workspace=workspace)
     return revision, status
 
 
@@ -139,7 +150,7 @@ def build_timestamp():
 
 
 def build(output, roots_path, offline=False, allow_dirty=False, with_update_tools=False, *,
-          product_version=None, expires_at=None):
+          product_version=None, expires_at=None, tui_workspace=None):
     revision, status = source_state()
     version = product_version if product_version is not None else os.environ.get("CODEAGENT3_VERSION")
     if version is None:
@@ -152,20 +163,44 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
         validate_expiration(expires_at, release_timestamp(build_time, "build time"))
     if status and not allow_dirty:
         raise ReleaseError("release build requires a clean Git worktree; use --allow-dirty for a local fixture")
+    tui_state = None
+    if tui_workspace is not None:
+        tui_workspace = Path(tui_workspace).resolve(strict=True)
+        tui_root = Path(command_output("git", "rev-parse", "--show-toplevel", workspace=tui_workspace).strip())
+        if tui_root.resolve(strict=True) != tui_workspace or tui_workspace == ROOT:
+            raise ReleaseError("--tui-workspace must be the root of a separate CodeAgentTUI checkout")
+        tui_state = source_state(tui_workspace)
+        if tui_state[1] and not allow_dirty:
+            raise ReleaseError("TUI release requires a clean CodeAgentTUI checkout")
     rustc, target = native_identity()
     with reader(roots_path) as source:
         roots = public_roots(source.read(MAX_METADATA + 1))
     private = tempfile.TemporaryDirectory(prefix="codeagent-release-build-")
     try:
-        binaries = build_executables(target, roots, revision, build_time, offline, with_update_tools,
-                                     version=version, target_root=Path(private.name))
-        assets = {**source_assets(allow_dirty), **binaries,
-                  "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
+        target_root = Path(private.name)
+        if tui_state is None:
+            binaries = build_executables(target, roots, revision, build_time, offline, with_update_tools,
+                                         version=version, target_root=target_root)
+            assets = {**source_assets(allow_dirty), **binaries,
+                      "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
+        else:
+            launcher = compile_binaries(ROOT, target, {"codeagent": "codeagent-core"}, offline,
+                                        release_environment(roots, revision, build_time, version), target_root / "cargo")
+            tui = compile_binaries(tui_workspace, target, {"codeagent-tui": "codeagent-tui"}, offline,
+                                   dict(os.environ), target_root / "tui-cargo")
+            entry, body = tui_executable_names(target)
+            assets = {entry: launcher["codeagent"], body: tui["codeagent-tui"]}
         current_revision, current_status = source_state()
         if current_revision != revision or (current_status and not allow_dirty):
             raise ReleaseError("Git status changed during native compilation")
-        package(output, assets, {"version": version, "target": target, "revision": revision,
-                                  "source_dirty": bool(status or current_status), "rustc": rustc},
-                build_time=build_time, expires_at=expires_at)
+        metadata = {"version": version, "target": target, "revision": revision,
+                    "source_dirty": bool(status or current_status), "rustc": rustc}
+        if tui_state is not None:
+            current_tui_revision, current_tui_status = source_state(tui_workspace)
+            if current_tui_revision != tui_state[0] or (current_tui_status and not allow_dirty):
+                raise ReleaseError("CodeAgentTUI changed during native compilation")
+            metadata[TUI_REVISION] = tui_state[0]
+            metadata["source_dirty"] |= bool(tui_state[1] or current_tui_status)
+        package(output, assets, metadata, build_time=build_time, expires_at=expires_at)
     finally:
         private.cleanup()
