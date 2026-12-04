@@ -63,6 +63,44 @@ pub struct ToolRuntimeLimits {
     pub retirement_timeout: Duration,
     pub notification_timeout: Duration,
 }
+/// Production baseline: the regression fixture values with process-grade
+/// governance, retirement and notification deadlines.
+impl Default for ToolRuntimeLimits {
+    fn default() -> Self {
+        let n = |v| NonZeroUsize::new(v).expect("nonzero limit");
+        Self {
+            max_active: n(64),
+            max_notification_tasks: n(4),
+            max_registrations: n(64),
+            max_before_policies: n(32),
+            max_guards: n(32),
+            max_ask_handlers: n(32),
+            max_execution_extensions: n(32),
+            max_execution_tasks: n(64),
+            max_input_rewriters: n(32),
+            max_after_policies: n(32),
+            max_after_value_bytes: n(4 * 1024 * 1024),
+            max_context_entries: n(16),
+            max_context_bytes: n(4096),
+            governance_timeout: Duration::from_secs(30),
+            max_progress_channels: n(8),
+            max_progress_channel_bytes: n(64),
+            max_progress_delta_bytes: n(1024),
+            max_progress_tail_bytes: n(4096),
+            max_progress_tail_entries: n(8),
+            progress_interval: Duration::from_millis(20),
+            max_error_bytes: n(128),
+            max_schema_bytes: n(4096),
+            max_schema_cache_entries: n(32),
+            max_schema_cache_bytes: n(262_144),
+            max_input_bytes: n(4096),
+            max_json_depth: n(32),
+            cancellation_poll: Duration::from_millis(50),
+            retirement_timeout: Duration::from_secs(10),
+            notification_timeout: Duration::from_secs(5),
+        }
+    }
+}
 impl ToolRuntimeLimits {
     pub fn validate(&self) -> Result<(), ToolRuntimeError> {
         if self.max_notification_tasks.get().checked_mul(2).is_none()
