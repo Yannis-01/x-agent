@@ -12,13 +12,18 @@
 //!   `CustomTitlePresent`；④ 是写入前对同一张表的重跑。
 //!
 //! 实现范围（本模块已落地）：显示链、占位标题过滤（5 前缀 + 空串/纯空白）、用户命名优先
-//! （`Auto` 被拒 + `ai_title` 覆盖写在 `session.meta.change.pre` 上被拦截 + 写前终点复查）。
+//! （`Auto` 被拒 + `ai_title` 覆盖写在 `session.meta.change.pre` 上被拦截 + 写前终点复查），
+//! 以及轮次开始时经模型目录生成 AI 标题（[`SessionMetaTitle::on_turn_started`] /
+//! [`SessionMetaTitle::generate_title`]）：描述从会话消息视图抽取（[`ConversationText`]），
+//! 斜杠命令透传，轮次取消时中止模型调用，每次生成记一条结果日志。
 //!
-//! 尚未接入（依赖尚未开发的 agentloop 与模型插件）：`session.turn_started` 驱动标题生成、
-//! small-fast 小模型调用、1000 字符描述截断与 3-7 词提示词——见插件适配器的 TODO。
+//! 删除会话不等待进行中的标题生成：与删除并发的那次生成写不进去，按会话不再活动处理。
 
+use std::borrow::Cow;
+use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::SessionMetaService;
@@ -27,7 +32,14 @@ use context_management_contracts::session::session_meta::{
     SetSessionMetaParams,
 };
 use context_management_contracts::session::session_meta_title::{SessionMetaTitleApi, TitleSource};
-use core_contracts::SessionId;
+use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use core_contracts::CancellationToken;
+use core_contracts::{
+    CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
+    ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
+};
+use model_access_contracts::{ModelSelectionCatalog, services::LlmRuntime};
+use tracing::Level;
 
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
 
@@ -57,6 +69,20 @@ pub const PLACEHOLDER_TITLE_PREFIXES: [&str; 5] = [
     "New session",
     "untitled:",
 ];
+
+/// 标题生成的系统提示词：3-7 词、贴合用户的主要请求、与用户使用同一种语言。
+const TITLE_PROMPT: &str = "You will generate a short title (3-7 words) for the provided \
+    conversation. Ensure it is concise, relevant, and reflects the user's primary request. Use the \
+    same language as the user.";
+
+/// 送给模型的描述上限（字符数）：超出时多条消息取尾部，单条消息取头部。
+const TITLE_INPUT_MAX_CHARS: usize = 1000;
+
+/// 标题生成的输出 token 上限。
+const TITLE_OUTPUT_MAX_TOKENS: u64 = 64;
+
+/// 单次标题生成的时限：超时按没有候选处理，不阻塞调用方。
+const TITLE_CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 显示链上的一个标题字段（AR-ST-06）。字段名与降级规则都挂在本枚举上。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -116,16 +142,33 @@ impl GenerationGate {
     }
 }
 
-/// 标题字段的进程级门面：所有读写都经 `session-meta`，本类型自持无状态。
+/// 标题字段的进程级门面：标题数据的所有读写都经 `session-meta`，本类型不缓存标题。
 #[derive(Clone)]
 pub struct SessionMetaTitle {
     meta: Arc<SessionMetaService>,
+    /// 模型目录（`codeagent.model.catalog`）；缺席时 `ai_title` 只能由调用方经
+    /// [`Self::save_ai_title`] 显式提供。
+    catalog: Option<Arc<LlmRuntime>>,
+    /// 单次模型调用的时限。
+    call_timeout: Duration,
 }
 
 impl SessionMetaTitle {
-    /// 用 session-meta 服务句柄构造。
+    /// 用 session-meta 服务句柄构造；不接入模型目录，[`Self::generate_title`] 不会生成标题。
     pub fn new(meta: Arc<SessionMetaService>) -> Self {
-        Self { meta }
+        Self {
+            meta,
+            catalog: None,
+            call_timeout: TITLE_CALL_TIMEOUT,
+        }
+    }
+
+    /// 接入模型目录：[`Self::generate_title`] 经 `catalog` 选模并调用。
+    pub fn with_catalog(meta: Arc<SessionMetaService>, catalog: Arc<LlmRuntime>) -> Self {
+        Self {
+            catalog: Some(catalog),
+            ..Self::new(meta)
+        }
     }
 
     /// 标题显示链（AR-ST-06）：按 [`TitleField::DISPLAY_ORDER`] 取第一个有效值。
@@ -174,8 +217,8 @@ impl SessionMetaTitle {
 
     /// 记录首条用户提示，作为显示链的最后回退。
     ///
-    /// TODO(agentloop): `session.turn_started` 落地后由轮次开始处理器在首次轮次调用；写入时机
-    /// 由调用方决定（rewind 后重新记录同一条提示是允许的）。
+    /// TODO(design): 设计稿把首条提示的提取原语放在 transcript 契约层、由 session-meta 域消费，
+    /// 落盘时机尚未确定；当前没有生产调用方。
     pub async fn save_first_prompt(
         &self,
         session_id: &SessionId,
@@ -226,6 +269,233 @@ impl SessionMetaTitle {
             }
             Err(error) => Err(error),
         }
+    }
+
+    /// 生成会话的 AI 标题并固化：先过门控①②③，固化时由 [`Self::save_ai_title`] 复查门控④。
+    ///
+    /// `conversation` 是从会话消息视图抽出的对话文本。它以 `/` 开头时是斜杠命令，直接取
+    /// 命令名作标题，不调用模型。其余描述截断到 [`TITLE_INPUT_MAX_CHARS`] 个字符后交给模型
+    /// 目录里的模型：优先取声明了 `ModelRole::Small` 的小模型，目录里没有声明时取目录给出的
+    /// 第一个可用模型。`signal` 发出取消时中止模型调用。
+    ///
+    /// 返回固化的标题。被门控跳过、轮次已取消、目录或模型不可用、模型失败、超时或回复不是
+    /// 可用的标题时返回 `None`，这些情况都不落盘；只有 session-meta 读写失败才返回 `Err`。
+    pub async fn generate_title(
+        &self,
+        session_id: &SessionId,
+        conversation: &ConversationText,
+        signal: &CancellationToken,
+    ) -> Result<Option<String>, MetaError> {
+        Ok(self
+            .generate(session_id, conversation, signal)
+            .await?
+            .persisted_title())
+    }
+
+    /// 轮次开始时生成标题：按会话消息视图 `messages` 抽取对话文本，`pending_input` 是尚未
+    /// 进入消息视图的本轮用户输入。生成结果与耗时记一条日志；session-meta 读写失败记一条
+    /// 告警后按没有标题处理，不影响发布事件的轮次。
+    pub async fn on_turn_started(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        pending_input: Option<&str>,
+        signal: &CancellationToken,
+    ) {
+        let Some(conversation) = ConversationText::from_messages(messages, pending_input) else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_no_conversation_text"
+            );
+            return;
+        };
+        let started = Instant::now();
+        match self.generate(session_id, &conversation, signal).await {
+            Ok(generation) => generation.record(session_id, started.elapsed()),
+            Err(error) => self.log_generation_error(session_id, &error),
+        }
+    }
+
+    /// 生成标题的完整流程：门控、斜杠透传、截断、模型调用，最后固化候选。
+    async fn generate(
+        &self,
+        session_id: &SessionId,
+        conversation: &ConversationText,
+        signal: &CancellationToken,
+    ) -> Result<Generation, MetaError> {
+        if self
+            .any_gate_blocks(session_id, &GenerationGate::PRE_WRITE)
+            .await?
+        {
+            return Ok(Generation::Skipped);
+        }
+        if let Some(command) = slash_command_title(&conversation.texts()[0]) {
+            return Ok(Generation::PassedThrough {
+                title: self.persist(session_id, command).await?,
+            });
+        }
+        let description = conversation.description();
+        let input_chars = description.chars().count();
+        let ModelAttempt {
+            model,
+            failed,
+            candidate,
+        } = self.ask_model(session_id, &description, signal).await;
+        let title = match candidate {
+            Some(candidate) => self.persist(session_id, candidate).await?,
+            None => None,
+        };
+        Ok(Generation::Generated {
+            model,
+            failed,
+            title,
+            input_chars,
+        })
+    }
+
+    /// session-meta 读写失败：会话已关闭或删除按预期处理，其余记告警。
+    fn log_generation_error(&self, session_id: &SessionId, error: &MetaError) {
+        if matches!(error, MetaError::NotActive { .. }) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_session_not_active"
+            );
+            return;
+        }
+        tracing::warn!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            error = ?error,
+            "session_meta_title_generation_failed"
+        );
+    }
+
+    /// 固化候选并返回落盘的标题；被门控④或 `session.meta.change.pre` 拦下时返回 `None`。
+    async fn persist(
+        &self,
+        session_id: &SessionId,
+        candidate: String,
+    ) -> Result<Option<String>, MetaError> {
+        Ok(self
+            .save_ai_title(session_id, &candidate)
+            .await?
+            .then_some(candidate))
+    }
+
+    /// 让小模型根据 `description` 生成标题候选（AR-ST-02）。目录或模型不可用、调用失败、
+    /// 超时、轮次取消、回复不是可用的标题时没有候选；失败与超时属于预期内的运维失败，记
+    /// warn 而不是 error，不向上抛错。
+    async fn ask_model(
+        &self,
+        session_id: &SessionId,
+        description: &str,
+        signal: &CancellationToken,
+    ) -> ModelAttempt {
+        let Some(catalog) = self.catalog.as_ref() else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_catalog_absent"
+            );
+            return ModelAttempt::unavailable();
+        };
+        let Some((model, provider)) = catalog
+            .role_model(None, None, ModelRole::Small)
+            .and_then(|model| catalog.resolve(&model).map(|provider| (model, provider)))
+        else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_model_unavailable"
+            );
+            return ModelAttempt::unavailable();
+        };
+        let request = KernelModelRequest {
+            messages: &[
+                KernelMessage::System(TITLE_PROMPT.to_owned()),
+                KernelMessage::User(description.to_owned()),
+            ],
+            remaining_tokens: TITLE_OUTPUT_MAX_TOKENS,
+            remaining_cost_micros: 0,
+        };
+        // 轮次取消优先于模型回复：已取消时不再发起调用。
+        let reply = tokio::select! {
+            biased;
+            _ = signal.cancelled() => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    "session_meta_title_generation_cancelled"
+                );
+                return ModelAttempt::with_model(model);
+            }
+            reply = tokio::time::timeout(
+                self.call_timeout,
+                provider.complete(request, self.call_context(session_id)),
+            ) => reply,
+        };
+        let action = match reply {
+            Ok(Ok(reply)) => reply.action,
+            Ok(Err(failure)) => {
+                if expected_operational_failure(failure.category) {
+                    tracing::event!(
+                        target: LOG_TARGET,
+                        Level::WARN,
+                        session_id = session_id.as_str(),
+                        model = %model.model_id,
+                        category = ?failure.category,
+                        "session_meta_title_model_failed"
+                    );
+                } else {
+                    tracing::event!(
+                        target: LOG_TARGET,
+                        Level::ERROR,
+                        session_id = session_id.as_str(),
+                        model = %model.model_id,
+                        category = ?failure.category,
+                        "session_meta_title_model_failed"
+                    );
+                }
+                return ModelAttempt::with_model(model).failed();
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    model = %model.model_id,
+                    "session_meta_title_model_timed_out"
+                );
+                return ModelAttempt::with_model(model).failed();
+            }
+        };
+        let candidate = title_candidate(action);
+        let Some(candidate) = candidate else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_reply_unusable"
+            );
+            return ModelAttempt::with_model(model);
+        };
+        ModelAttempt::with_model(model).candidate(candidate)
+    }
+
+    /// 标题调用的上下文：以本插件为调用主体，不属于任何轮次，只尝试一次，并带上会话标识。
+    fn call_context(&self, session_id: &SessionId) -> CallContext {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut context = CallContext::new(
+            RequestId::new(id.clone()),
+            TraceId::new(id),
+            Instant::now() + self.call_timeout,
+            SubjectId::from(PLUGIN_NAME),
+        );
+        context.session_id = Some(session_id.clone());
+        context.plugin_id = Some(PluginId::from(PLUGIN_NAME));
+        context.enforce_model_single_shot();
+        context.set_model_max_attempts(NonZeroU32::MIN);
+        context
     }
 
     /// `session.meta.change.pre` 上的门控：用户命名后拒绝 `ai_title` 的覆盖写（AR-ST-04）。
@@ -352,6 +622,276 @@ fn is_placeholder_title(title: &str) -> bool {
         || PLACEHOLDER_TITLE_PREFIXES
             .iter()
             .any(|prefix| title.starts_with(prefix))
+}
+
+/// 标题生成的输入描述：从会话消息视图抽出的对话文本，每条来自一条会话消息（AR-ST-01）。
+///
+/// 只取用户与助手的对话、命令消息里的文本块；系统与工具消息、附件、钩子结果与各类边界
+/// 消息，以及思考、工具调用、工具结果等非文本块都不参与。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ConversationText {
+    texts: Vec<String>,
+}
+
+impl ConversationText {
+    /// 从消息视图抽取描述。`pending_input` 是尚未进入消息视图的本轮用户输入：视图最后一条
+    /// 对话文本不是它时补在末尾，保证轮次开始时本轮输入一定参与描述。没有对话文本时返回
+    /// `None`。
+    pub fn from_messages(messages: &[Message], pending_input: Option<&str>) -> Option<Self> {
+        let mut texts = messages.iter().filter_map(message_text).collect::<Vec<_>>();
+        if let Some(input) = pending_input
+            .map(str::trim)
+            .filter(|input| !input.is_empty())
+            && texts.last().map(String::as_str) != Some(input)
+        {
+            texts.push(input.to_owned());
+        }
+        (!texts.is_empty()).then_some(Self { texts })
+    }
+
+    /// 每条文本相当于一条消息；全是空白时返回 `None`。
+    #[cfg(test)]
+    fn from_texts(texts: &[&str]) -> Option<Self> {
+        let texts = texts
+            .iter()
+            .map(|text| text.trim())
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        (!texts.is_empty()).then_some(Self { texts })
+    }
+
+    /// 组成描述的对话文本，按消息顺序。
+    pub fn texts(&self) -> &[String] {
+        &self.texts
+    }
+
+    /// 送给模型的描述：多条消息用换行拼接后取尾部（最近上下文优先），单条消息取头部。
+    fn description(&self) -> Cow<'_, str> {
+        match self.texts.as_slice() {
+            [single] => Cow::Borrowed(truncate_description(single, false)),
+            _ => {
+                let joined = self.texts.join("\n");
+                Cow::Owned(truncate_description(&joined, true).to_owned())
+            }
+        }
+    }
+}
+
+/// 一条会话消息里可用于生成标题的文本：用户或助手的对话、命令消息中的文本块。
+fn message_text(message: &Message) -> Option<String> {
+    if !matches!(message.role, MessageRole::User | MessageRole::Assistant)
+        || !matches!(
+            message.kind,
+            MessageKind::Conversation | MessageKind::Command
+        )
+    {
+        return None;
+    }
+    let text = message
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            MessageBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let text = text.trim();
+    (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// 一次模型调用的结果：实际使用的模型、调用是否失败（含超时），以及模型给出的候选。
+struct ModelAttempt {
+    /// 目录或模型不可用、没有发起调用时为 `None`。
+    model: Option<ModelRef>,
+    failed: bool,
+    candidate: Option<String>,
+}
+
+impl ModelAttempt {
+    fn unavailable() -> Self {
+        Self {
+            model: None,
+            failed: false,
+            candidate: None,
+        }
+    }
+
+    fn with_model(model: ModelRef) -> Self {
+        Self {
+            model: Some(model),
+            failed: false,
+            candidate: None,
+        }
+    }
+
+    fn failed(mut self) -> Self {
+        self.failed = true;
+        self
+    }
+
+    fn candidate(mut self, candidate: String) -> Self {
+        self.candidate = Some(candidate);
+        self
+    }
+}
+
+/// 一次标题生成的经过与结果，用来记录可观测信息。
+#[derive(Debug)]
+enum Generation {
+    /// 已有有效标题（门控①②③），没有生成。
+    Skipped,
+    /// 斜杠命令透传：没有调用模型；`title` 为 `None` 表示固化时被拦下。
+    PassedThrough { title: Option<String> },
+    /// 交给了模型：`model` 为 `None` 表示目录或模型不可用，没有实际发起调用；`failed`
+    /// 表示调用失败或超时；`title` 为 `None` 表示没有固化标题。
+    Generated {
+        model: Option<ModelRef>,
+        failed: bool,
+        title: Option<String>,
+        input_chars: usize,
+    },
+}
+
+impl Generation {
+    /// 固化的标题。
+    fn persisted_title(self) -> Option<String> {
+        match self {
+            Self::Skipped => None,
+            Self::PassedThrough { title } | Self::Generated { title, .. } => title,
+        }
+    }
+
+    /// 记一条生成结果（设计稿的标题生成可观测项）。标题是模型回复，只记长度不记内容。
+    fn record(self, session_id: &SessionId, elapsed: Duration) {
+        let session_id = session_id.as_str();
+        let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+        match self {
+            Self::Skipped => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id,
+                    "session_meta_title_generation_skipped"
+                )
+            }
+            Self::PassedThrough { title } => {
+                tracing::info!(
+                    target: LOG_TARGET,
+                    session_id,
+                    slash_passthrough = true,
+                    elapsed_ms,
+                    output_chars = title.as_deref().map_or(0, |title| title.chars().count()),
+                    result = outcome(title.is_some(), false),
+                    "session_meta_title_generation"
+                )
+            }
+            Self::Generated { model: None, .. } => {
+                // 目录或模型不可用：没有发起调用，具体原因已在 ask_model 里记录，这里不刷屏。
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id,
+                    result = "null",
+                    "session_meta_title_generation"
+                )
+            }
+            Self::Generated {
+                model: Some(model),
+                failed,
+                title,
+                input_chars,
+            } => {
+                tracing::info!(
+                    target: LOG_TARGET,
+                    session_id,
+                    slash_passthrough = false,
+                    model = %model.model_id,
+                    input_chars,
+                    elapsed_ms,
+                    output_chars = title.as_deref().map_or(0, |title| title.chars().count()),
+                    result = outcome(title.is_some(), failed),
+                    "session_meta_title_generation"
+                )
+            }
+        }
+    }
+}
+
+/// 可观测记录里的结果：固化了标题为 success，模型调用失败为 fail，其余为 null。
+fn outcome(persisted: bool, failed: bool) -> &'static str {
+    if persisted {
+        "success"
+    } else if failed {
+        "fail"
+    } else {
+        "null"
+    }
+}
+
+/// 小模型的超时、限速、网络不可用与过载属于预期内的运维失败（AR-ST-02）。
+fn expected_operational_failure(category: ErrorCategory) -> bool {
+    matches!(
+        category,
+        ErrorCategory::Timeout
+            | ErrorCategory::Cancelled
+            | ErrorCategory::Unavailable
+            | ErrorCategory::RateLimited
+            | ErrorCategory::QueueFull
+            | ErrorCategory::ResourceExhausted
+    )
+}
+
+/// 斜杠命令的透传标题：命令名，即 `/` 之后第一个词。不是斜杠命令时返回 `None`。
+fn slash_command_title(description: &str) -> Option<String> {
+    let command = description.strip_prefix('/')?;
+    command.split_whitespace().next().map(str::to_owned)
+}
+
+/// 描述超过 [`TITLE_INPUT_MAX_CHARS`] 个字符时截断：`multi_message` 为真取尾部，否则取头部。
+fn truncate_description(description: &str, multi_message: bool) -> &str {
+    let count = description.chars().count();
+    if count <= TITLE_INPUT_MAX_CHARS {
+        return description;
+    }
+    if multi_message {
+        &description[character_index(description, count - TITLE_INPUT_MAX_CHARS)..]
+    } else {
+        &description[..character_index(description, TITLE_INPUT_MAX_CHARS)]
+    }
+}
+
+/// 第 `position` 个字符的字节下标；超出长度时返回字节长度。
+fn character_index(text: &str, position: usize) -> usize {
+    text.char_indices()
+        .nth(position)
+        .map_or(text.len(), |(index, _)| index)
+}
+
+/// 把模型回复整理成标题候选：去掉首尾成对引号，把空白压缩成单空格。非文本回复或整理后
+/// 为空时返回 `None`。
+fn title_candidate(action: ModelAction) -> Option<String> {
+    let ModelAction::Final(text) = action else {
+        return None;
+    };
+    let text = unquote(text.trim()).trim();
+    let title = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!title.is_empty()).then_some(title)
+}
+
+/// 去掉一首一尾成对的引号（ASCII 引号与中文引号）；没有成对引号时原样返回。
+fn unquote(text: &str) -> &str {
+    const PAIRS: [(&str, &str); 6] = [
+        ("\"", "\""),
+        ("'", "'"),
+        ("`", "`"),
+        ("\u{201c}", "\u{201d}"),
+        ("\u{2018}", "\u{2019}"),
+        ("\u{300c}", "\u{300d}"),
+    ];
+    PAIRS
+        .iter()
+        .find_map(|(open, close)| text.strip_prefix(open)?.strip_suffix(close))
+        .unwrap_or(text)
 }
 
 /// 一次 `session.meta.change.pre` 载荷是否在覆盖式写入本插件的 `ai_title`。

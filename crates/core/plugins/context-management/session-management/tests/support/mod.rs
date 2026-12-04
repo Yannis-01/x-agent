@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod env_lock;
+pub mod fake_model;
 pub mod http;
 mod session_helpers;
 #[allow(unused_imports)]
@@ -28,8 +29,8 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
-pub use core_contracts::SessionId;
 pub use core_contracts::ModelRef;
+pub use core_contracts::SessionId;
 use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::PathBuf;
