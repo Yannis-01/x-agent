@@ -23,11 +23,11 @@ fn transitions_increment_version_and_reject_invalid_edges() {
 
 #[test]
 fn budget_stops_at_limit() {
-    let mut budget = Budget::new(1, 1);
-    assert!(budget.consume_step().is_ok());
-    assert_eq!(budget.consume_step(), Err(KernelError::BudgetExceeded));
-    assert!(budget.consume_tool_call().is_ok());
-    assert_eq!(budget.consume_tool_call(), Err(KernelError::BudgetExceeded));
+    let mut turn = TurnMachine::new(TurnId::from("t-budget"), Budget::new(1, 1));
+    assert!(turn.consume_step().is_ok());
+    assert_eq!(turn.consume_step(), Err(KernelError::BudgetExceeded));
+    assert!(turn.consume_tool_call().is_ok());
+    assert_eq!(turn.consume_tool_call(), Err(KernelError::BudgetExceeded));
 }
 
 #[test]

@@ -89,8 +89,8 @@ impl FieldCatalog {
                 ));
             }
             let kind = Some(source.into());
-            let before_issues = r.validate(kind, &before)?;
-            for mut issue in r.validate(kind, &after)? {
+            let before_issues = validate_registration(r, kind, &before)?;
+            for mut issue in validate_registration(r, kind, &after)? {
                 if !before_issues.contains(&issue)
                     || issue.path.is_empty()
                     || change

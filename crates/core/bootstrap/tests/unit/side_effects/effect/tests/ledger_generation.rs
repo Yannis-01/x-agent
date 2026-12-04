@@ -114,6 +114,6 @@ async fn mount(state: &mut ServerState, store: SqliteStore) -> (Runtime, FiberHa
     let context = runtime.context();
     let prepared = PreparedPlugin::prepare(EffectLedgerPlugin, Arc::new(store)).unwrap();
     let fiber = context.spawn(prepared).await.unwrap();
-    state.bind_effect_ledger(context.lookup_service::<EffectLedgerService>().unwrap());
+    state.bind_effect_ledger(context.get::<EffectLedgerService>().unwrap().trace(context.clone()).original().clone());
     (runtime, fiber)
 }

@@ -57,7 +57,7 @@ async fn desktop_delivery_retirement_waits_for_an_admitted_poll_and_holds_the_le
         .spawn(PreparedPlugin::prepare(DesktopDeliveryPlugin, signal).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<DesktopDeliveryService>().unwrap();
+    let service = ctx.get::<DesktopDeliveryService>().unwrap().trace(ctx.clone()).original().clone();
     let temp = tempfile::tempdir().unwrap();
     let lease = Arc::new(tempfile::tempfile().unwrap());
     let live = Arc::downgrade(&lease);

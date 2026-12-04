@@ -1,10 +1,10 @@
+use codeagent_plugin_configuration_and_feature_flags::settings::validate_registered_fields;
 use codeagent_plugin_configuration_and_feature_flags::settings::catalog::{
     FieldCatalog, SchemaKind, merge_layer,
 };
 use configuration_and_feature_flags_contracts::settings::{
     CompatEdit, ConfigSource, Document, FieldSpec, FieldType, ReadCompat, Registration,
     SettingsEdit, SettingsError, SettingsMutation, SettingsValue, WritableSource, declared_fields,
-    validate_registered_fields,
 };
 use serde_json::{Value, json};
 
@@ -607,4 +607,46 @@ fn a_reused_storage_name_migrates_only_the_historical_type() {
             )
             .is_err()
     );
+}
+
+#[test]
+fn plugin_chooses_when_and_how_to_validate_its_schema() {
+    let spec = [
+        FieldSpec::object("sandbox").properties([FieldSpec::boolean("enabled").required()]),
+        FieldSpec::number("temperature").range(0., 2.),
+        FieldSpec::integer("steps"),
+    ];
+    fn val(s: &str) -> Document {
+        serde_json::from_str(s).unwrap()
+    }
+    assert!(
+        validate_registered_fields(
+            &spec,
+            Some(ConfigSource::Project),
+            &val(r#"{"sandbox":{},"temperature":null,"steps":1.0}"#)
+        )
+        .is_empty()
+    );
+    let issues = validate_registered_fields(
+        &spec,
+        None,
+        &val(r#"{"sandbox":{},"temperature":3,"steps":0.1}"#),
+    );
+    assert_eq!(
+        issues.iter().map(|i| i.path.as_str()).collect::<Vec<_>>(),
+        ["sandbox.enabled", "temperature", "steps"]
+    );
+}
+
+#[test]
+fn owner_decimal_bounds_are_checked_without_rounding_user_input() {
+    let fields = [FieldSpec::number("temperature").range(-2., 2.)];
+    for n in [
+        "2.00000000000000000001",
+        "-2.00000000000000000001",
+        "1e99999999999999999999999999",
+    ] {
+        let input: Document = serde_json::from_str(&format!(r#"{{"temperature":{n}}}"#)).unwrap();
+        assert_eq!(validate_registered_fields(&fields, None, &input).len(), 1);
+    }
 }

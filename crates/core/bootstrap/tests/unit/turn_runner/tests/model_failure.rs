@@ -9,7 +9,6 @@ use core_contracts::{
     ModelProviderInfo, ModelRef, TurnLifecycleStore,
 };
 use futures_util::stream;
-use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 use std::sync::Arc;
 
@@ -34,8 +33,8 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
     let _fiber = context_handle.spawn(lifecycle).await.unwrap();
     state.bind_turn_lifecycle(
         context_handle
-            .lookup_service::<TurnLifecycleService>()
-            .unwrap(),
+            .get::<TurnLifecycleService>()
+            .unwrap().trace(context_handle.clone()).original().clone(),
     );
     let _bus = sse::mount(&mut state).await;
 
@@ -48,7 +47,7 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
         provider_id: "fixture".into(),
         model_id: "model".into(),
     };
-    let models = LlmRuntime::new(
+    let models = codeagent_plugin_cac_llm::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
             id: model.provider_id.clone(),

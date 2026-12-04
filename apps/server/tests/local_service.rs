@@ -1,5 +1,6 @@
 //! 使用真实回环连接验证本机服务的启动边界和实例锁。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use core_bootstrap::LocalService;
 #[path = "local_service/hot_profile.rs"]
 mod hot_profile;

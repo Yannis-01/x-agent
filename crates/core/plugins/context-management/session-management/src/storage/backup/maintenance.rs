@@ -89,6 +89,7 @@ impl SqliteStore {
             snapshot_commit_notifier: None,
             write_observer: None,
             queue_limit: crate::storage::QUEUE_LIMIT,
+            fact_delivery: Default::default(),
         })
     }
 }
