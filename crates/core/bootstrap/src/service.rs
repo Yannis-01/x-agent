@@ -65,6 +65,7 @@ mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
+pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
 pub use session_recovery::confirm_local_session_recovery;
@@ -172,6 +173,11 @@ impl LocalService {
     /// Obtain the storage service for trusted, already authorized callers.
     pub fn storage(&self) -> Option<std::sync::Arc<storage_contracts::services::StorageService>> {
         self.state.storage_service.clone()
+    }
+
+    /// 已装配的工具运行时；可信调用方可在运行中的服务里注册工具和策略。
+    pub fn tool_runtime(&self) -> Option<Arc<crate::service::ToolRuntimeHandle>> {
+        self.state.tool_runtime.clone()
     }
 
     /// 为已授权的宿主调用方提供模型推理句柄。
