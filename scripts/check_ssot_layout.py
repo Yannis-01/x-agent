@@ -11,7 +11,7 @@ STORAGE_DESIGN_ADDITIONS={"storage"}
 # The tool L2 split adds four new crates beside tool_execution.
 TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user"}
 # The CLI serve command adds its own L2 crate.
-CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_permission_commands"}
+CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_plugin_commands"}
 # The permission and approval plugin design adds these two L2 crates.
 PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.

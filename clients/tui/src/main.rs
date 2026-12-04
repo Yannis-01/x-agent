@@ -42,7 +42,6 @@ const INPUT_HELP: &str = "输入文字以提交。/status 查看状态，/cancel
 /update 确认更新，/update check 查新，/update prepare 暂存更新，\n\
 /update --force 或 /update apply 直接安装可选更新。\n\
 /artifacts [next] 查看当前会话产物标识和摘要。\n\
-/<技能名> 或 /<命令名>（如 /team:fix）使用已安装的技能与命令。\n\
 以 // 开头可提交以 / 开头的文字。";
 
 #[tokio::main(flavor = "current_thread")]

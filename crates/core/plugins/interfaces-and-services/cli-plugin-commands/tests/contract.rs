@@ -1,6 +1,6 @@
-//! Logical Permission plugin identity and factory ownership.
+//! Logical Plugin plugin identity and factory ownership.
 
-use codeagent_plugin_cli_permission_commands::{DESCRIPTOR, Factory, PLUGIN_ID};
+use codeagent_plugin_cli_plugin_commands::{DESCRIPTOR, Factory, PLUGIN_ID};
 use cordis_plugin_sdk::{Plugin, PluginRunContext, Runtime};
 use std::{convert::Infallible, io};
 
@@ -24,12 +24,12 @@ impl Plugin for Foreign {
 }
 
 #[tokio::test]
-async fn sdv_permission_factory_owns_one_logical_plugin() {
-    assert_eq!(PLUGIN_ID, "cli_permission_commands");
+async fn sdv_plugin_factory_owns_one_logical_plugin() {
+    assert_eq!(PLUGIN_ID, "cli_plugin_commands");
     assert_eq!(DESCRIPTOR.domain, "interfaces-and-services");
     assert_eq!(
         DESCRIPTOR.crate_name,
-        Some("codeagent_plugin_cli_permission_commands")
+        Some("codeagent_plugin_cli_plugin_commands")
     );
     assert!(DESCRIPTOR.delivered);
     let runtime = Runtime::new(tokio::runtime::Handle::current());

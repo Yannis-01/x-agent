@@ -46,6 +46,8 @@ use std::{io, path::Path, sync::Arc};
 
 mod file_system;
 mod storage;
+mod tool_runtime;
+pub(crate) use tool_runtime::ToolRuntimeHandle;
 
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
@@ -63,6 +65,7 @@ pub(super) async fn mount(
         state.file_system = Some(file_system::mount(runtime, &snapshot.profile).await?);
     }
     state.storage_service = Some(storage::mount(runtime).await?);
+    state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
     let mut config = config_from_process(crate::PRODUCT_VERSION);
     config.provider = feature_flags.provider;
     config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
@@ -238,6 +241,7 @@ pub(super) fn synchronize_startup(
 }
 
 pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    tool_runtime::retire(runtime).await?;
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [

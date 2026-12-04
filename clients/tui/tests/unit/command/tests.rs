@@ -2,35 +2,6 @@ use super::{Command, Startup};
 use core_contracts::ApprovalDecisionKind;
 
 #[test]
-fn an_asset_name_the_catalogues_accept_reaches_the_server() {
-    // The asset validators allow any ASCII alphanumeric, so an installed
-    // command or skill may be called `Deploy` or `TEAM:Fix`. The TUI must not
-    // reject such a name before it reaches the server registry.
-    for line in ["/Deploy", "/Deploy now", "/TEAM:Fix 42", "/Skill_2"] {
-        assert!(
-            matches!(Command::parse(line), Ok(Command::Slash(_))),
-            "{line} should be forwarded as a slash command"
-        );
-    }
-    // Text that is not a command name is still kept local.
-    assert!(Command::parse("/deploy/now").is_err());
-    assert!(Command::parse("/ deploy").is_err());
-}
-
-#[test]
-fn update_with_a_bad_argument_is_a_usage_error_not_a_plugin_command() {
-    // If a plugin contributes a command named `update`, a mistyped argument
-    // must not run it: `/update` is reserved and wrong usage stays local.
-    assert!(Command::parse("/update chcek").is_err());
-    assert!(Command::parse("/update --forc").is_err());
-    // Valid update actions still parse as the built-in.
-    assert!(matches!(
-        Command::parse("/update check"),
-        Ok(Command::Update(crate::product_update::Action::Check))
-    ));
-}
-
-#[test]
 fn maintenance_is_a_separate_sessionless_entry_point() {
     assert!(matches!(
         Startup::parse(&["maintenance".into()]),
@@ -92,33 +63,6 @@ fn parses_commands_without_rewriting_user_text() {
         Ok(Command::Cancel("session-with space-turn-1"))
     ));
     assert!(Command::parse("/cancel").is_err());
-}
-
-#[test]
-fn unknown_slash_commands_are_forwarded_to_the_server_registry() {
-    // Skills and commands are addressed by their own names.
-    assert!(matches!(
-        Command::parse("/safe-edit"),
-        Ok(Command::Slash("/safe-edit"))
-    ));
-    assert!(matches!(
-        Command::parse("/team:fix 42"),
-        Ok(Command::Slash("/team:fix 42"))
-    ));
-    // Built-in commands keep their local handling, including usage errors.
-    assert!(matches!(Command::parse("/status"), Ok(Command::Status)));
-    assert!(Command::parse("/cancel").is_err());
-    assert!(Command::parse("/approval yes turn-1").is_err());
-    assert!(Command::parse("/artifacts session-other").is_err());
-    // Paths and invalid names are still rejected locally. A name may contain
-    // uppercase letters (the catalogues accept them), so `/Bad Name` is the
-    // command `Bad` with the argument `Name` and is forwarded; what stays
-    // local is a name that is not a plain identifier, or no name at all.
-    assert!(Command::parse("/a/b").is_err());
-    assert!(Command::parse("/Bad/Name").is_err());
-    assert!(Command::parse("/Bad-Name!").is_err());
-    assert!(Command::parse("/ deploy").is_err());
-    assert!(Command::parse("/").is_err());
 }
 
 #[test]

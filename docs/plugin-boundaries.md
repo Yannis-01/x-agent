@@ -51,7 +51,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 固定设计基线包含 45 个逻辑位置，本仓额外交付平台插件 `http_server`、`storage` 和 `local_subprocess_executor`。本仓的权限与审批属于业务插件，协议和实现放在同一个插件 crate 里，另交付 `permission` 和 `permission_approval` 两个插件；技能、命令、斜杠命令、`Skill` 工具和扩展上下文另交付 `skill_management`、`command_management`、`slash_command`、`skill_tool` 和 `extension_context` 五个插件。合计 38 个平台位置与 7 个企业位置，其中 38 个位置有可运行 MVP，7 个按 SSOT 4.4 仅预留 ID/端口，不创建空实现目录。`contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
-产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`permission` 命令及其数据端口由独立 L2 插件 `cli_permission_commands` 提供。
+产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 
 | L1 | plugin_id | 唯一实现 crate | 当前范围 |
 |---|---|---|---|
@@ -86,7 +86,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `interfaces-and-services` | `cli_integration` | `codeagent-plugin-cli-integration` | MVP |
 |`interfaces-and-services` | `cli_flag_commands` | `codeagent-plugin-cli-flag-commands` | MVP |
 | `interfaces-and-services` | `cli_serve_commands` | `codeagent-plugin-cli-serve-commands` | MVP |
-| `interfaces-and-services` | `cli_permission_commands` | `codeagent-plugin-cli-permission-commands` | MVP |
+| `interfaces-and-services` | `cli_plugin_commands` | `codeagent-plugin-cli-plugin-commands` | MVP |
 | `agent-permissions-and-security` | `authorization_and_approval` | `codeagent-plugin-authorization-and-approval` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `security_checks` | `codeagent-plugin-security-checks` | MVP，企业仓库拆分待办 |
 | `agent-permissions-and-security` | `permission` | `codeagent-plugin-permission` || MVP，企业仓库拆分待办 |

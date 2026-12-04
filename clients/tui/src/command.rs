@@ -53,9 +53,6 @@ pub enum Command<'a> {
     Cancel(&'a str),
     Resume(&'a str),
     Message(&'a str),
-    /// Unknown `/name ...` forwarded to the server-side slash registry. The
-    /// TUI does not hardcode plugin commands; the server decides.
-    Slash(&'a str),
 }
 
 impl<'a> Command<'a> {
@@ -94,14 +91,6 @@ impl<'a> Command<'a> {
             ("/cancel", turn) if !turn.is_empty() => Ok(Self::Cancel(turn)),
             ("/resume", turn) if !turn.is_empty() => Ok(Self::Resume(turn)),
             ("/message", message) if !message.is_empty() => Ok(Self::Message(message)),
-            // A reserved name with wrong arguments is a usage error, not a
-            // plugin command: keep it local so the user gets the right hint.
-            (name, _) if RESERVED_COMMANDS.contains(&name) => {
-                Err("命令参数无效。使用 /help 查看用法。")
-            }
-            // Anything else that looks like a slash command is delegated to
-            // the server registry (contributed by plugins such as /skills).
-            _ if is_slash_candidate(line) => Ok(Self::Slash(line.trim())),
             _ => Err("命令无效。使用 /help 查看用法。"),
         }
     }
@@ -149,67 +138,9 @@ impl<'a> Command<'a> {
                     .await?;
             }
             Self::Message(message) => screen.message(client, message, None).await?,
-            Self::Slash(line) => {
-                // 与取消、恢复等提交操作一致：先取一个幂等键，再随请求发出。
-                // 同一次操作若重试，复用这个键即可避免重复提交 Turn。
-                let id = request_id()?;
-                let response = client
-                    .execute_slash_command(line, Some(screen.session().as_str()), Some(&id))
-                    .await?;
-                if response.kind == "submit" {
-                    // The server admitted the asset body as a user turn; the
-                    // reply arrives through the normal event stream.
-                    let turn = response.turn_id.unwrap_or_default();
-                    screen.line(&format!("已提交 {turn}"))?;
-                } else {
-                    screen.line(&response.content)?;
-                }
-            }
         }
         Ok(())
     }
-}
-
-/// Built-in command names handled by the TUI itself. A reserved name never
-/// falls through to the server registry, even when its arguments are wrong,
-/// so misuse produces a usage hint instead of "unknown command".
-const RESERVED_COMMANDS: &[&str] = &[
-    "/help",
-    "/quit",
-    "/status",
-    "/archive",
-    "/restore",
-    "/approval",
-    "/notifications",
-    "/notification-read",
-    "/artifacts",
-    "/cancel",
-    "/resume",
-    "/message",
-    "/update",
-];
-
-/// A slash candidate has a leading `/` immediately followed by a command name
-/// made of ASCII letters, digits, `-`, `_` or `:` (namespace separator). This
-/// is the same rule the asset validators apply (`is_ascii_alphanumeric`), so an
-/// asset the catalogues accept is never rejected here before it reaches the
-/// server. Whatever follows the name is the argument text and is not checked.
-/// Paths, a space between `/` and the name, and other text are left to the
-/// normal "invalid command" path so they are never sent to the server.
-fn is_slash_candidate(line: &str) -> bool {
-    let trimmed = line.trim();
-    let Some(rest) = trimmed.strip_prefix('/') else {
-        return false;
-    };
-    // `rest` starts at the first character after `/`; a leading space there
-    // means the name itself is missing (`/ deploy`), which is not a command.
-    let name = rest.split_whitespace().next().unwrap_or("");
-    !name.is_empty()
-        && rest.starts_with(name)
-        && name.len() <= 128
-        && name
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
 }
 
 pub(crate) fn request_id() -> Result<String> {
