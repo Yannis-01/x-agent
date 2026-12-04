@@ -951,6 +951,9 @@ fn session_fact_mapping() -> ErasedMapping {
 fn session_fact_event_type(fact: &str) -> &'static str {
     match fact {
         "ApprovalRequested" => "permission.asked",
+        "QuestionAsked" => "question.asked",
+        "QuestionReplied" => "question.replied",
+        "QuestionRejected" => "question.rejected",
         "SessionArchived" => "session.archived",
         "SessionRestored" => "session.restored",
         "SessionCreated" => "session.created",

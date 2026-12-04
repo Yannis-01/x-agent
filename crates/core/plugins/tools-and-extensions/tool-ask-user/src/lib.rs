@@ -1,7 +1,27 @@
-//! `tool_ask_user` L2 plugin.
+//! `tool_ask_user` L2 plugin: the `AskUserQuestion` built-in tool.
+//!
+//! The tool asks the user one or more structured multiple-choice questions and
+//! hands the answers back to the model. It is declared as a read-only,
+//! concurrency-safe definition on the shared
+//! [`tool_execution_contracts::ToolRuntimeService`]; pending questions live in a
+//! process-local store and are settled through the `question.reply` and
+//! `question.reject` operations.
 
 mod descriptor;
 mod plugin;
+mod question;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::Factory;
+pub use plugin::{
+    AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, Factory,
+};
+pub use question::{
+    ASK_USER_QUESTION_DESCRIPTION, ASK_USER_QUESTION_SEARCH_HINT, ASK_USER_QUESTION_TOOL_NAME,
+    AskRequest, AskUserQuestionInput, AskUserQuestionOutcome, AskUserQuestionOutput,
+    AskUserQuestionTool, CANCELLED_REASON, DECLINED_REASON, MAX_QUESTIONS, MIN_QUESTIONS,
+    NoopQuestionPublisher, PendingQuestion, PendingQuestionAgent, PendingQuestionStore,
+    PendingQuestionTool, PreviewViolation, Question, QuestionAnswer, QuestionDecision,
+    QuestionOption, QuestionPublisher, QuestionResultMetadata, QuestionStoreError,
+    QuestionToolError, QuestionToolResult, QuestionValidationError, TIMEOUT_REASON, finish,
+    option_labels, project_wire_answers, validate,
+};

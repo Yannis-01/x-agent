@@ -1574,12 +1574,19 @@ dependencies = [
 name = "codeagent-plugin-tool-ask-user"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "getrandom 0.4.3",
+ "hex",
+ "observability-service-contracts",
+ "serde",
  "serde_json",
- "tempfile",
+ "thiserror",
  "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
@@ -1931,6 +1938,7 @@ dependencies = [
  "codeagent-plugin-skill-management",
  "codeagent-plugin-slash-command",
  "codeagent-plugin-storage",
+ "codeagent-plugin-tool-ask-user",
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-fs-search",
  "codeagent-plugin-tool-runtime",

@@ -65,6 +65,8 @@ pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusF
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
 mod commands;
 mod persistence;
+mod question_http;
+mod question_publisher;
 mod recovery_report;
 pub mod scheduler;
 mod session_branches;
@@ -234,6 +236,9 @@ fn router_with_transport(
             post(approval::respond_approval),
         )
         .route(approval::owner::READ_PATH, get(approval::owner::pending))
+        .route(question_http::LIST_PATH, get(question_http::list))
+        .route(question_http::REPLY_PATH, post(question_http::reply))
+        .route(question_http::REJECT_PATH, post(question_http::reject))
         .route(notifications::LIST_PATH, get(notifications::list))
         .route(
             notifications::ACKNOWLEDGE_PATH,

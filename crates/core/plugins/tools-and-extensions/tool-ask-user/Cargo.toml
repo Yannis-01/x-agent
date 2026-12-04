@@ -16,8 +16,31 @@
 "core-contracts" = { workspace = true }
 "cordis-plugin-sdk" = { workspace = true }
 "core-plugin-catalog" = { path = "../../../../../crates/core/contracts/core-plugin-catalog" }
+"tool-execution-contracts" = { workspace = true }
+
+[ "dependencies"."serde" ]
+"version" = "1"
+"features" = ["derive"]
+
+[ "dependencies"."serde_json" ]
+"version" = "1"
+
+[ "dependencies"."thiserror" ]
+"version" = "2"
+
+[ "dependencies"."getrandom" ]
+"version" = "0.4"
+
+[ "dependencies"."hex" ]
+"version" = "0.4"
+
+[ "dependencies"."tokio" ]
+"version" = "1"
+"features" = ["sync"]
 
 [ "dev-dependencies" ]
 "tokio" = { version = "1", features = ["macros", "rt"] }
 "serde_json" = { version = "1" }
-"tempfile" = { version = "3" }
+"codeagent-plugin-observability-service" = { path = "../../observability/observability-service" }
+"codeagent-plugin-tool-runtime" = { path = "../tool-runtime" }
+"observability-service-contracts" = { workspace = true }
