@@ -648,6 +648,8 @@ pub struct AgentContext {
     pub parent_agent_id: Option<AgentId>,
     pub agent_name: String,
     pub agent_type: String,
+    /// 可选的创建模式标签，由调用方定义；None 表示未指定
+    pub mode: Option<String>,
 
     // 扩展与工具名单（来自 AgentOptions）
     pub system_prompt: String,
@@ -700,6 +702,7 @@ flowchart LR
 | 来源 | 字段 | 规则 |
 |---|---|---|
 | `agentOptions` | `agent_id`、`parent_agent_id`、`agent_name`、`agent_type` | 原样写入，字符串去首尾空白；`parent_agent_id == agent_id` 拒绝 |
+| Runtime | `mode` | 可选的创建模式标签，由调用方定义；未指定时为 `None`。不经过 `AgentOptions`，只出现在冻结快照里 |
 | `agentOptions` | `system_prompt` | 原样写入；允许为空，表示只用 Loop 的装配规则 |
 | `agentOptions` | `tool_policy` | 规范化 allow / deny（去重、排序、剔除空名）；缺省 `allow = None`、`deny` 为空 |
 | `agentOptions` | `extras` | 未提供时写入空对象 `{}`；键必须带命名空间前缀（如 `module.key`） |
