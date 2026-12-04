@@ -4,14 +4,22 @@ use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
 use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
 
+/// 本轮摘要及阶段之间传递的内部数据。
+#[derive(Default)]
+pub(super) struct CurrentTurn {
+    pub(super) summary: TurnSummary,
+    pub(super) request: Option<AdapterCall>,
+    pub(super) model_content: Vec<ContentBlock>,
+    pub(super) tool_calls: Vec<ContentBlock>,
+}
+
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
     /// 本次 Run 的固定输入：五级身份、prompt、共享实例上下文及独立取消令牌。
     pub(super) input: LoopInput,
     /// 正在累积的终态报告；outcome、用量、错误和续推记录都汇总于此。
     pub(super) report: LoopReport,
-    /// 当前未结算 Turn 的摘要，结算后克隆进 report.turns。
-    pub(super) current: TurnSummary,
+    pub(super) current_turn: CurrentTurn,
     /// 本轮遇到可恢复错误（上下文超限、瞬时故障），允许扩展续推重试；
     /// 若最终没有扩展续推，结算时升级为 fatal。
     pub(super) recoverable: bool,
@@ -23,10 +31,8 @@ pub struct LoopContext {
     pub(super) usage_unknown: bool,
     /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
     pub(super) history: Vec<LoopTurn>,
-    pub(super) request: Option<AdapterCall>,
+    /// Run 内已结算轮次的模型消息，供后续请求复用。
     pub(super) model_history: Vec<AdapterMessage>,
-    pub(super) model_content: Vec<ContentBlock>,
-    pub(super) tool_calls: Vec<ContentBlock>,
     /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
     pub payload: LoopPayload,
 }
@@ -48,12 +54,9 @@ impl LoopContext {
             report,
             limits,
             history: Vec::new(),
-            request: None,
             model_history: Vec::new(),
-            model_content: Vec::new(),
-            tool_calls: Vec::new(),
             payload,
-            current: Default::default(),
+            current_turn: CurrentTurn::default(),
             fatal: false,
             recoverable: false,
             usage_unknown: false,
@@ -106,7 +109,8 @@ impl LoopContext {
             SkipReason::Cancelled
         } else {
             SkipReason::PriorError(
-                self.current
+                self.current_turn
+                    .summary
                     .errors
                     .last()
                     .expect("phase blocked by an error")
@@ -120,7 +124,7 @@ impl LoopContext {
     }
     /// 查看当前 Turn 的提交事实、用量、阶段与错误。
     pub fn current_turn(&self) -> &TurnSummary {
-        &self.current
+        &self.current_turn.summary
     }
     /// 由扩展请求在下一控制检查处停止，并保留提出原因。
     pub fn request_stop(&mut self, reason: impl Into<String>) {
@@ -159,11 +163,11 @@ impl LoopContext {
     }
     pub(super) fn open_turn(&mut self) {
         self.payload.turn = LoopTurn::default();
-        self.request = None;
-        self.model_content.clear();
-        self.tool_calls.clear();
-        self.current = TurnSummary {
-            turn_id: TurnId::new(format!("{}/{}", self.input.run_id, self.turns().len() + 1)),
+        self.current_turn = CurrentTurn {
+            summary: TurnSummary {
+                turn_id: TurnId::new(format!("{}/{}", self.input.run_id, self.turns().len() + 1)),
+                ..Default::default()
+            },
             ..Default::default()
         };
         self.recoverable = false;
@@ -179,8 +183,8 @@ impl LoopContext {
     ) {
         let error = LoopError {
             turn_id: (!matches!(phase, ErrorPhase::LoopStart | ErrorPhase::LoopEnd)
-                && !self.current.turn_id.is_empty())
-            .then(|| self.current.turn_id.clone()),
+                && !self.current_turn.summary.turn_id.is_empty())
+            .then(|| self.current_turn.summary.turn_id.clone()),
             phase,
             reason,
             message,
@@ -190,12 +194,12 @@ impl LoopContext {
             ),
         };
         if error.turn_id.is_some() && phase != ErrorPhase::Continuation {
-            self.current.errors.push(error.clone());
+            self.current_turn.summary.errors.push(error.clone());
         }
         self.report.errors.push(error);
     }
     pub(super) fn add_usage(&mut self, usage: &UsageSummary) {
-        for sum in [&mut self.current.usage, &mut self.report.usage] {
+        for sum in [&mut self.current_turn.summary.usage, &mut self.report.usage] {
             sum.prompt_tokens = sum.prompt_tokens.saturating_add(usage.prompt_tokens);
             sum.completion_tokens = sum
                 .completion_tokens
@@ -203,9 +207,9 @@ impl LoopContext {
         }
     }
     pub(super) fn record_model_usage(&mut self, submitted: bool, usage: Option<&UsageSummary>) {
-        self.current.model_submitted = submitted;
+        self.current_turn.summary.model_submitted = submitted;
         if submitted {
-            self.current.usage.model_requests = 1;
+            self.current_turn.summary.usage.model_requests = 1;
             self.report.usage.model_requests = self.report.usage.model_requests.saturating_add(1);
             self.usage_unknown |= usage.is_none();
         }
@@ -237,7 +241,7 @@ impl LoopContext {
     }
     pub(super) fn record_continuation(&mut self, next: Continuation) {
         self.report.continuation_history.push(ContinuationRecord {
-            turn_id: self.current.turn_id.clone(),
+            turn_id: self.current_turn.summary.turn_id.clone(),
             source: next.source,
             reason: next.reason,
             is_continue: next.is_continue,

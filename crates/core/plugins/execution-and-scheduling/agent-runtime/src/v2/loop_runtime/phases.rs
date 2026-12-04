@@ -9,7 +9,7 @@ impl LoopEngine {
     pub(super) async fn run_context_assembly(&self, ctx: &mut LoopContext) {
         let phase = Phase::ContextAssembly;
         if ctx.fatal || ctx.recoverable || ctx.stopped() {
-            ctx.current.phases.push(PhaseRecord {
+            ctx.current_turn.summary.phases.push(PhaseRecord {
                 phase,
                 result: PhaseResult::NotExecuted,
                 skipped: Some(ctx.skip_reason()),
@@ -50,7 +50,7 @@ impl LoopEngine {
             }
         };
 
-        ctx.current.phases.push(PhaseRecord {
+        ctx.current_turn.summary.phases.push(PhaseRecord {
             phase,
             result,
             skipped: (result == PhaseResult::NotExecuted).then(|| ctx.skip_reason()),
@@ -71,7 +71,7 @@ impl LoopEngine {
     pub(super) async fn run_llm_request(&self, ctx: &mut LoopContext) {
         let phase = Phase::ModelRequest;
         if ctx.fatal || ctx.recoverable || ctx.stopped() {
-            ctx.current.phases.push(PhaseRecord {
+            ctx.current_turn.summary.phases.push(PhaseRecord {
                 phase,
                 result: PhaseResult::NotExecuted,
                 skipped: Some(ctx.skip_reason()),
@@ -113,7 +113,7 @@ impl LoopEngine {
             }
         };
 
-        ctx.current.phases.push(PhaseRecord {
+        ctx.current_turn.summary.phases.push(PhaseRecord {
             phase,
             result,
             skipped: (result == PhaseResult::NotExecuted).then(|| ctx.skip_reason()),
@@ -134,7 +134,7 @@ impl LoopEngine {
     pub(super) async fn run_tool_execution(&self, ctx: &mut LoopContext) {
         let phase = Phase::ToolExecution;
         if ctx.fatal || ctx.recoverable || ctx.stopped() {
-            ctx.current.phases.push(PhaseRecord {
+            ctx.current_turn.summary.phases.push(PhaseRecord {
                 phase,
                 result: PhaseResult::NotExecuted,
                 skipped: Some(ctx.skip_reason()),
@@ -162,11 +162,11 @@ impl LoopEngine {
         let result = if ctx.fatal || ctx.stopped() {
             PhaseResult::NotExecuted
         } else {
-            self.tool_execution(&ctx.tool_calls).await;
+            self.tool_execution(&ctx.current_turn.tool_calls).await;
             PhaseResult::Completed
         };
 
-        ctx.current.phases.push(PhaseRecord {
+        ctx.current_turn.summary.phases.push(PhaseRecord {
             phase,
             result,
             skipped: (result == PhaseResult::NotExecuted).then(|| ctx.skip_reason()),
@@ -196,7 +196,7 @@ impl LoopEngine {
         let args = LoopPhaseHook {
             session_id: ctx.input.session_id.clone(),
             run_id: ctx.run_id().clone(),
-            turn_id: ctx.current.turn_id.clone(),
+            turn_id: ctx.current_turn.summary.turn_id.clone(),
             phase,
             result,
             payload: ctx.payload.clone(),
@@ -213,12 +213,14 @@ impl LoopEngine {
 
     fn emit_phase_result(&self, ctx: &LoopContext) {
         let record = ctx
-            .current
+            .current_turn
+            .summary
             .phases
             .last()
             .expect("phase result was recorded");
         let error = ctx
-            .current
+            .current_turn
+            .summary
             .errors
             .iter()
             .find(|error| error.phase == record.phase.into())
@@ -232,8 +234,8 @@ impl LoopEngine {
                 error,
                 tool_call_count: (record.phase == Phase::ModelRequest
                     && record.result == PhaseResult::Completed
-                    && ctx.current.model_submitted)
-                    .then_some(ctx.tool_calls.len()),
+                    && ctx.current_turn.summary.model_submitted)
+                    .then_some(ctx.current_turn.tool_calls.len()),
             },
         );
     }

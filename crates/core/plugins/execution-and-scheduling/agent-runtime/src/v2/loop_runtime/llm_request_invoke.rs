@@ -36,7 +36,7 @@ async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
 ) -> Result<(), (LoopErrorReason, String)> {
-    let Some(request) = ctx.request.take() else {
+    let Some(request) = ctx.current_turn.request.take() else {
         return Err((
             LoopErrorReason::InvalidRequest,
             "missing model request context".into(),
@@ -86,8 +86,9 @@ async fn request_model(
                         _ => None,
                     })
                     .collect();
-                ctx.tool_calls = tools.into_values().collect();
+                ctx.current_turn.tool_calls = tools.into_values().collect();
                 ctx.payload.turn.tool_calls = ctx
+                    .current_turn
                     .tool_calls
                     .iter()
                     .filter_map(|block| match block {
@@ -95,7 +96,7 @@ async fn request_model(
                         _ => None,
                     })
                     .collect();
-                ctx.model_content = reply.content;
+                ctx.current_turn.model_content = reply.content;
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => return Err(finish_error(ctx, error, usage)),
@@ -111,7 +112,7 @@ async fn request_model(
 
 impl LoopContext {
     pub(super) fn remember_model_exchange(&mut self) {
-        let content = std::mem::take(&mut self.model_content)
+        let content = std::mem::take(&mut self.current_turn.model_content)
             .into_iter()
             .filter(|block| !matches!(block, ContentBlock::ToolUse { .. }))
             .collect::<Vec<_>>();

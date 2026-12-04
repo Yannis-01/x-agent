@@ -1,6 +1,6 @@
 use super::{LoopContext, LoopEngine};
-use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use crate::v2::session_context::session_context;
+use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use context_management_contracts::{
     SessionId,
     context::{ContextApi, RequestContext, ViewError, service::ContextService},
@@ -63,7 +63,7 @@ impl LoopEngine {
             .model
             .max_tokens
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
-        ctx.request = Some(AdapterCall {
+        ctx.current_turn.request = Some(AdapterCall {
             messages,
             system,
             tools,

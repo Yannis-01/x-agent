@@ -9,6 +9,10 @@ use agent_runtime_contracts::services::execution_and_scheduling::LoopHandle;
 use cordis_plugin_sdk::PluginRunContext;
 use std::sync::Mutex;
 
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/loop_runtime/handle.rs"]
+mod tests;
+
 /// `run` 与 `abort` 共用的线性化状态，保证同一句柄最多成功执行一次。
 struct Control {
     /// 瞬时状态机：Idle → Running → Interrupting → Idle。

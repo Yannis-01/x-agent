@@ -73,7 +73,7 @@ impl LoopEngine {
         };
         let turn_id = match stage {
             LoopStage::LoopStart | LoopStage::LoopEnd { .. } => None,
-            _ => Some(ctx.current.turn_id.clone()),
+            _ => Some(ctx.current_turn.summary.turn_id.clone()),
         };
         let _ = plugin_ctx.emit::<LoopStageEvent>(LoopStageNotification {
             session_id: ctx.input.session_id.clone(),
@@ -96,7 +96,7 @@ impl LoopEngine {
             session_id: ctx.input.session_id.clone(),
             run_id: ctx.run_id().clone(),
             turn_id: matches!(stage, BeforeTurnStart | AfterTurnEnd)
-                .then(|| ctx.current.turn_id.clone()),
+                .then(|| ctx.current_turn.summary.turn_id.clone()),
             stage,
             payload: ctx.payload.clone(),
         };
@@ -134,16 +134,19 @@ impl LoopEngine {
                 break;
             }
             self.run_turn(ctx).await;
-            if ctx.fatal || ctx.stopped() {
-                break;
-            }
-            let next = self.continuation(ctx).await;
-            let again = next.is_continue;
-            ctx.record_continuation(next);
-            if !again {
-                if ctx.recoverable {
+            let again = if ctx.fatal || ctx.stopped() {
+                false
+            } else {
+                let next = self.continuation(ctx).await;
+                let again = next.is_continue;
+                ctx.record_continuation(next);
+                if !again && ctx.recoverable {
                     ctx.fatal = true;
                 }
+                again
+            };
+            ctx.current_turn = Default::default();
+            if !again {
                 break;
             }
             tokio::task::yield_now().await;
@@ -159,7 +162,7 @@ impl LoopEngine {
             run_id: ctx.run_id().clone(),
             turn: ctx.current_turn().clone(),
             turn_count: ctx.turns().len(),
-            tool_call_count: ctx.tool_calls.len(),
+            tool_call_count: ctx.current_turn.tool_calls.len(),
         };
         let result = self
             .plugin_ctx
@@ -211,8 +214,9 @@ impl LoopEngine {
 
     async fn turn_end(&self, ctx: &mut LoopContext) {
         ctx.check_final_budget();
-        ctx.current.stop_reason = ctx.report.stop_reason.clone();
-        ctx.current.succeeded = ctx.current.errors.is_empty() && !ctx.stopped();
+        ctx.current_turn.summary.stop_reason = ctx.report.stop_reason.clone();
+        ctx.current_turn.summary.succeeded =
+            ctx.current_turn.summary.errors.is_empty() && !ctx.stopped();
         for ext in &self.extensions {
             if let Err(e) = ext.turn_end(ctx).await {
                 ctx.record_error(ErrorPhase::TurnEnd, LoopErrorReason::AfterHook, e);
@@ -233,19 +237,20 @@ impl LoopEngine {
                 ctx.fatal = true;
             }
         }
-        ctx.current.finalize_complete = complete;
+        ctx.current_turn.summary.finalize_complete = complete;
         ctx.check_final_budget();
-        ctx.current.succeeded = ctx.current.errors.is_empty() && !ctx.stopped();
-        ctx.current.stop_reason = ctx.report.stop_reason.clone();
+        ctx.current_turn.summary.succeeded =
+            ctx.current_turn.summary.errors.is_empty() && !ctx.stopped();
+        ctx.current_turn.summary.stop_reason = ctx.report.stop_reason.clone();
         ctx.remember_model_exchange();
-        ctx.report.turns.push(ctx.current.clone());
+        ctx.report.turns.push(ctx.current_turn.summary.clone());
         ctx.history.push(std::mem::take(&mut ctx.payload.turn));
         self.emit_stage(
             ctx,
             LoopStage::Finalized {
-                finalize_complete: ctx.current.finalize_complete,
-                succeeded: ctx.current.succeeded,
-                stop_reason: ctx.current.stop_reason.clone(),
+                finalize_complete: ctx.current_turn.summary.finalize_complete,
+                succeeded: ctx.current_turn.summary.succeeded,
+                stop_reason: ctx.current_turn.summary.stop_reason.clone(),
             },
         );
     }
