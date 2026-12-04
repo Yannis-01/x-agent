@@ -1,0 +1,32 @@
+[package]
+name = "codeagent-plugin-skill-management"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "skill_management"
+logical_plugins = ["skill_management"]
+
+[dependencies]
+codeagent-extension-assets = { path = "../../../../common/extension-assets" }
+core-contracts = { workspace = true }
+skill-command-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["rt", "time"] }
+tracing = "0.1"
+
+[[example]]
+name = "crud_demo"
+path = "examples/crud_demo.rs"
+
+[dev-dependencies]
+codeagent-plugin-command-management = { path = "../command-management" }
+codeagent-plugin-slash-command = { path = "../slash-command" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt", "time", "test-util"] }

@@ -24,6 +24,7 @@ members = [
     "crates/core/contracts/extension-management-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
+    "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
@@ -70,6 +71,11 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-fs-search",
     "crates/core/plugins/tools-and-extensions/tool-shell",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
+    "crates/core/plugins/tools-and-extensions/skill-management",
+    "crates/core/plugins/tools-and-extensions/command-management",
+    "crates/core/plugins/tools-and-extensions/slash-command",
+    "crates/core/plugins/tools-and-extensions/skill-tool",
+    "crates/core/plugins/tools-and-extensions/extension-context",
     "crates/core/bootstrap",
 ]
 
@@ -96,6 +102,7 @@ fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
+skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
