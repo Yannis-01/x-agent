@@ -1,16 +1,23 @@
 use super::{LoopContext, LoopEngine};
-use crate::plugin::LlmRuntimeService;
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, ToolResult, UsageSummary,
 };
 use cordis_plugin_sdk::ServiceLookupError;
-use core_contracts::{ErrorCategory, ModelFailureDetail};
+use core_contracts::{
+    CallContext, ErrorCategory, ModelFailureDetail, RequestId, SubjectId, TraceId,
+};
 use futures_util::StreamExt;
-use model_access_contracts::inference::{
+use model_access_contracts::{LlmRuntimeService, inference::{
     AdapterMessage, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi, MessageContent,
     ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
+}};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
 };
-use std::collections::BTreeMap;
+
+/// 单次模型调用的最长等待时间；取消由本次运行的取消令牌负责，这里只做兜底。
+const MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
 
 impl LoopEngine {
     pub(super) async fn llm_request(
@@ -28,10 +35,27 @@ impl LoopEngine {
             Err(error) => return Err((LoopErrorReason::HandlerFailed, error.to_string())),
         };
         service
-            .call_async(|service, _| async move { request_model(ctx, service.0.as_ref()).await })
+            .call_async(|service, _| async move {
+                let api = service.bind(call_context(ctx), None).map_err(prepare_error)?;
+                request_model(ctx, api.as_ref()).await
+            })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
     }
+}
+
+/// 模型调用的上下文：以本次 Run 标识请求，带上会话和取消信号，不属于任何轮次。
+fn call_context(ctx: &LoopContext) -> CallContext {
+    let run_id = ctx.input.run_id.to_string();
+    let mut context = CallContext::new(
+        RequestId::new(run_id.clone()),
+        TraceId::new(run_id),
+        Instant::now() + MODEL_CALL_TIMEOUT,
+        SubjectId::from(crate::PLUGIN_ID),
+    );
+    context.session_id = Some(ctx.input.session_id.clone());
+    context.cancellation_token = ctx.input.cancellation.clone();
+    context
 }
 
 async fn request_model(

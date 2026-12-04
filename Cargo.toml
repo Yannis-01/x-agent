@@ -66,23 +66,23 @@ members = [
 # reproducible on every machine with read access to that repository.
 [workspace.dependencies]
 # Agent core and common capability contracts live in their own repository and are pinned to a release tag.
-core-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-core-wire = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-core-proto = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
+core-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+core-wire = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+core-proto = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
-agent-runtime-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-tool-execution-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-model-access-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-identity-and-credentials-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-authorization-and-approval-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-background-jobs-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-observability-service-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-storage-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-fs-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-plugin-framework-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
-sdk-integration-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "loop-stop-contracts" }
+agent-runtime-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+tool-execution-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+model-access-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+identity-and-credentials-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+authorization-and-approval-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+background-jobs-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+observability-service-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+storage-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+fs-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+plugin-framework-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
+sdk-integration-contracts = { git = "https://gitcode.com/fengzhibin1/CodeAgentContracts.git", branch = "master" }
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
@@ -92,8 +92,3 @@ debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contra
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", tag = "v0.3.0" }
-
-# Full DWARF costs link time and disk without helping the debugger on this
-# workspace; line tables keep panic backtraces and breakpoints working.
-[profile.dev]
-debug = "line-tables-only"

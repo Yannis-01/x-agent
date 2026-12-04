@@ -236,17 +236,8 @@ pub(super) async fn mount_context(runtime: &mut BuiltinRuntime, data_dir: &Path)
 /// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
 /// 未配置模型时 Loop 跳过模型请求；退役时由 Cordis 按代次撤销。
 pub(super) async fn mount_v2(
-    runtime: &mut BuiltinRuntime,
-    model: Option<codeagent_plugin_agent_runtime::LlmRuntimeService>,
+    runtime: &mut BuiltinRuntime
 ) -> io::Result<Arc<AgentRuntimeService>> {
-    if let Some(model) = model {
-        runtime
-            .mount_service::<_, codeagent_plugin_agent_runtime::LlmRuntimeService>(
-                codeagent_plugin_agent_runtime::LlmRuntimePlugin::new(model),
-                (),
-            )
-            .await?;
-    }
     runtime
         .mount_service::<_, AgentRuntimeService>(
             codeagent_plugin_agent_runtime::AgentRuntimePlugin,
@@ -309,7 +300,6 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
         crate::device_credentials::DeviceCredentials::NAME,
         codeagent_plugin_session_controller::PLUGIN_ID,
         AgentRuntimeService::NAME,
-        codeagent_plugin_agent_runtime::LlmRuntimeService::NAME,
         MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,

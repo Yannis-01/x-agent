@@ -103,9 +103,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             parent_agent_id: agent_options.parent_agent_id.clone(),
             agent_name: agent_options.agent_name.clone(),
             agent_type: agent_options.agent_type.clone(),
+            mode: None,
             system_prompt: agent_options.system_prompt.clone(),
             extras: agent_options.extras.clone(),
             model: agent_options.model.clone().expect("normalized model"),
+            // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
+            source: agent_options.source.clone(),
             tool_policy: agent_options
                 .tool_policy
                 .clone()

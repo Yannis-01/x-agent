@@ -57,7 +57,6 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(crate) struct TrustedStartupPlugins {
     /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
-    pub(super) agent_model: Option<codeagent_plugin_agent_runtime::LlmRuntimeService>,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
@@ -164,9 +163,6 @@ impl LocalService {
             bearer,
             profile,
             TrustedStartupPlugins {
-                agent_model: Some(codeagent_plugin_agent_runtime::LlmRuntimeService(Arc::new(
-                    model,
-                ))),
                 ..Default::default()
             },
             async |_: &mut Self| Ok(()),
@@ -492,7 +488,7 @@ impl LocalService {
                 )
                 .await?;
                 // 持久 Turn 由 V1 内核直接执行；V2 Runtime 的 HTTP 入口由 session-controller 插件注册。
-                runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
+                runtime_plugins::mount_v2(&mut runtime).await?;
                 runtime_plugins::mount_session_controller(&mut runtime).await?;
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
