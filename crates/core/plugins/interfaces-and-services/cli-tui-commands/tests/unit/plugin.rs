@@ -47,6 +47,27 @@ fn configured_path_rejects_a_symlink_to_the_launcher() {
     assert_rejected(&launcher, Some(&tui));
 }
 
+#[cfg(unix)]
+#[test]
+fn configured_and_default_paths_accept_an_execute_only_tui() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let directory = tempfile::tempdir().unwrap();
+    let launcher = directory.path().join("codeagent");
+    let tui_dir = directory.path().join("tui");
+    fs::create_dir(&tui_dir).unwrap();
+    let tui = tui_dir.join("codeagent-tui");
+    fs::write(&launcher, b"launcher fixture").unwrap();
+    fs::write(&tui, b"tui fixture").unwrap();
+    fs::set_permissions(&tui, fs::Permissions::from_mode(0o111)).unwrap();
+
+    assert_eq!(tui_executable(&launcher, None).unwrap(), tui);
+    assert_eq!(
+        tui_executable(&launcher, Some(tui.clone().into_os_string())).unwrap(),
+        tui
+    );
+}
+
 #[cfg(windows)]
 #[test]
 fn extensionless_path_checks_the_exe_windows_will_launch() {

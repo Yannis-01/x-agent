@@ -120,13 +120,28 @@ fn tui_executable(current: &Path, configured: Option<OsString>) -> io::Result<Pa
     };
     #[cfg(windows)]
     let executable = resolve_windows_executable(executable)?;
-    if same_file::is_same_file(current, &executable)? {
+    if same_executable(current, &executable)? {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUI executable points to the CodeAgent launcher",
         ));
     }
     Ok(executable)
+}
+
+#[cfg(unix)]
+fn same_executable(launcher: &Path, candidate: &Path) -> io::Result<bool> {
+    use std::{fs, os::unix::fs::MetadataExt};
+
+    // Metadata follows symlinks and works for files with execute-only permissions.
+    let launcher = fs::metadata(launcher)?;
+    let candidate = fs::metadata(candidate)?;
+    Ok(launcher.dev() == candidate.dev() && launcher.ino() == candidate.ino())
+}
+
+#[cfg(not(unix))]
+fn same_executable(launcher: &Path, candidate: &Path) -> io::Result<bool> {
+    same_file::is_same_file(launcher, candidate)
 }
 
 #[cfg(windows)]
