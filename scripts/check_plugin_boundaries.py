@@ -498,20 +498,18 @@ SERVICE_TYPE = re.compile(
     rf"(?<![\w:])(?:<\s*({RUST_PATH})\s*>|({RUST_PATH}))\s*::\s*{REMOVED_SERVICE_METHOD}"
 )
 RUST_REFERENCE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
+LET_PATTERN = r"\blet\s+((?:[^;{}=]|\{\})+?)\s*=(?!=|>)"
+CONDITION_LET = re.compile(LET_PATTERN)
+BLOCK_CONDITION = re.compile(rf"\b(?:if|while)\s+((?:{LET_PATTERN}|(?!\blet\b)[^;{{}}])+)(?=\{{)")
 
 
-def block_receiver_bindings(prefix, bindings):
+def block_receiver_bindings(prefix, bindings, condition_patterns):
     """Retain visible receivers, removing names introduced by block patterns."""
     bindings = dict(bindings)
-    patterns = []
+    patterns = list(condition_patterns)
     loop = re.search(r"\bfor\s+(.+?)\s+in\b[^;{}]*$", prefix)
     if loop:
         patterns.append(loop[1])
-    condition = re.search(r"\b(?:if|while)\s+([^;{}]+)$", prefix)
-    if condition:
-        patterns.extend(re.findall(r"\blet\s+(.+?)\s*=", condition[1]))
-        if "let" in condition[1].split() and not patterns:
-            return {}
     closure = re.search(r"\|([^|]*)\|\s*(?:->[^;{}]*)?$", prefix)
     if closure:
         patterns.append(closure[1])
@@ -519,8 +517,6 @@ def block_receiver_bindings(prefix, bindings):
     if arm:
         patterns.append(arm[1])
     for pattern in patterns:
-        if "{" in pattern:
-            return {}  # Struct patterns were split as child blocks; their names are unknown.
         for name in re.findall(r"\b[A-Za-z_]\w*\b", pattern):
             bindings.pop(name, None)
     return bindings
@@ -566,9 +562,28 @@ def cordis_service_calls(code, roots, inherited, bindings):
     violations = {match[3] for match in SERVICE_TYPE.finditer(code)
                   if type_of(match[1] or match[2]) in service_contexts}
     bindings = dict(bindings)
+    child_by_offset = {offset: child for child, _, offset in children}
+    condition_patterns = {}
+    declaration_code = list(code)
+    for condition in BLOCK_CONDITION.finditer(code):
+        offset = condition.end()
+        patterns = []
+        for match in CONDITION_LET.finditer(code, *condition.span(1)):
+            start, end = match.span(1)
+            pattern = re.sub(
+                r"\{\}",
+                lambda braces: "{" + child_by_offset[start + braces.start()] + "}",
+                code[start:end],
+            )
+            # A named field or constructor in a pattern does not introduce a binding.
+            pattern = re.sub(rf"(?<![\w:]){RUST_PATH}\s*(?=:(?!:)|[({{])", "", pattern)
+            patterns.append(pattern)
+            # Condition bindings must not become declarations in the enclosing scope.
+            declaration_code[match.start():match.start() + 3] = "   "
+        condition_patterns[offset] = patterns
     declarations = re.finditer(
         r"\blet\s+([^=;]+?)(?:=\s*([^;]*))?;",
-        code,
+        "".join(declaration_code),
     )
     events = [(match.end(), "let", match) for match in declarations]
     events.extend((match.start(), "call", match) for match in SERVICE_RECEIVER.finditer(code))
@@ -619,7 +634,9 @@ def cordis_service_calls(code, roots, inherited, bindings):
                     )
                 }
             else:
-                child_bindings = block_receiver_bindings(prefix, bindings)
+                child_bindings = block_receiver_bindings(
+                    prefix, bindings, condition_patterns.get(offset, ()),
+                )
             violations.update(cordis_service_calls(
                 child, roots if module else roots - local_modules,
                 {} if module else symbols, {} if module else child_bindings,

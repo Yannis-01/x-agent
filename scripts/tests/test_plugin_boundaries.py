@@ -188,6 +188,43 @@ if condition {
                     CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"lookup_service"},
                 )
 
+    def test_struct_condition_patterns_shadow_only_their_bindings(self):
+        patterns = [
+            "Record { ctx, .. }",
+            "Record { outer: Some(ctx), .. }",
+            "Record { field: Inner { ctx }, .. }",
+            "Some(Record { ctx, .. })",
+        ]
+        for pattern in patterns:
+            code = f"""
+use cordis_rs::Context;
+fn f(ctx: &Context, outer: &Context, item: Item) {{
+    if let {pattern} = item {{
+        ctx.try_service();
+        outer.lookup_service();
+    }} else {{
+        ctx.peek_service();
+    }}
+}}
+"""
+            with self.subTest(pattern=pattern):
+                self.assertEqual(
+                    CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}),
+                    {"lookup_service", "peek_service"},
+                )
+
+        code = """
+use cordis_rs::Context;
+fn f(ctx: &Context) {
+    while let Record { ctx, .. } = next() {
+        ctx.try_service();
+    }
+    finish();
+    ctx.peek_service();
+}
+"""
+        self.assertEqual(CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"peek_service"})
+
     def test_nested_local_cordis_evidence_is_still_checked(self):
         code = """
 use cordis_rs::Context;
