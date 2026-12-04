@@ -6,14 +6,9 @@ use axum::{
     body::{Body, BodyDataStream},
     http::{Request, StatusCode},
 };
-use codeagent_plugin_sdk_integration::sse_event_bus::{
-    EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
-};
-use codeagent_plugin_session_management::storage::{EventBacklogConfig, SqliteEventBacklog};
 use futures_util::StreamExt;
-use sdk_integration_contracts::services::sse_event::SseEventBusService;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
+use std::time::Duration;
 use tokio::time::timeout;
 use tower::ServiceExt;
 
@@ -22,18 +17,7 @@ const DEADLINE: Duration = Duration::from_secs(5);
 pub(crate) async fn mount(state: &mut ServerState) -> BuiltinRuntime {
     let store = state.storage.as_ref().unwrap().clone();
     let mut runtime = BuiltinRuntime::new();
-    let service = runtime
-        .mount_service::<_, SseEventBusService>(
-            SseEventBusPlugin,
-            SseEventBusConfig {
-                event_service: Arc::new(SqliteEventBacklog::new(
-                    store.clone(),
-                    EventBacklogConfig::default(),
-                )),
-                options: EventBusOptions::default(),
-                source: Some(Arc::new(store)),
-            },
-        )
+    let service = crate::mount_sse_event_bus(&mut runtime, &store)
         .await
         .unwrap();
     state.bind_sse_event_bus(service);

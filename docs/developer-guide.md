@@ -56,7 +56,7 @@
 | 开发分区 | 开发内容 | 当前目录或入口 | 职责 |
 |---|---|---|---|
 | `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、SDK、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-sdk](../crates/core/contracts/core-sdk)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽、公开协议客户端与逻辑插件清单 |
-| CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 以固定标签的 git 依赖引入 |
+| CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 通过默认分支的 git 依赖引入 |
 | `crates/core/plugins/execution-and-scheduling/` | Agent 执行与后台任务 | [agent-runtime](../crates/core/plugins/execution-and-scheduling/agent-runtime/src)、[background-jobs](../crates/core/plugins/execution-and-scheduling/background-jobs/src) | Agent 循环、应用协调、恢复与任务调度 |
 | `crates/core/plugins/context-management/` | 会话、存储与记忆 | [session-management](../crates/core/plugins/context-management/session-management/src)、[memory-management](../crates/core/plugins/context-management/memory-management/src) | 会话状态、SQLite 持久化及检索 |
 | `crates/core/plugins/model-management/` | 模型实现与服务发布 | [model-providers](../crates/core/plugins/model-management/model-providers/src)、[model-access](../crates/core/plugins/model-management/model-access/src) | 请求编码、响应解码、流处理与 Provider 服务 |
@@ -289,7 +289,7 @@ cargo test --workspace --all-targets --locked
 
 ### 5.2 按改动增加专项
 
-升级 Cordis 依赖时，在 Core 根 `Cargo.toml` 更新固定发布标签并刷新 `Cargo.lock`，重跑受影响的插件生命周期、应用接线与恢复场景。框架接口或行为的修改、回归和 API 文档生成在[CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成。
+升级 Cordis 依赖时，运行 `cargo update --workspace` 刷新 `Cargo.lock` 中解析到的上游提交，重跑受影响的插件生命周期、应用接线与恢复场景。框架接口或行为的修改、回归和 API 文档生成在[CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成。
 
 修改 Web 或公共契约时，按影响范围运行：
 

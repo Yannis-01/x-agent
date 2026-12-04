@@ -60,11 +60,11 @@ impl SqliteStore {
         )?;
         match transaction.commit() {
             Ok(()) => {
-                super::events::settle_staged_facts(true);
+                self.fact_delivery.settle(true);
                 Ok(sequence)
             }
             Err(error) => {
-                super::events::settle_staged_facts(false);
+                self.fact_delivery.settle(false);
                 Err(error.into())
             }
         }

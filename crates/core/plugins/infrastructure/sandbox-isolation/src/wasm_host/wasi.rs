@@ -7,8 +7,9 @@ use crate::wasm_host::{
     package::{PackageBudget, restrict},
 };
 use core_contracts::CancellationToken;
+use agent_plugin_package::HostCompatibility;
 use plugin_framework_contracts::plugin_management::{
-    CapabilityDecl, HostCompatibility, PermissionSet, PluginIdentity, RuntimeKind, StateMigration,
+    CapabilityDecl, PermissionSet, PluginIdentity, RuntimeKind, StateMigration,
 };
 use std::{sync::Arc, time::Instant};
 use wasmtime::{

@@ -19,14 +19,14 @@
 
 ## 契约
 
-Agent 核心插件与公共能力的声明在独立工程 [CodeAgentContracts](https://atomgit.com/rit-cac/CodeAgentContracts)，本仓以固定到 `v0.1.0` 标签的 git 依赖引入 `core-contracts`、`core-wire` 等契约 crate；契约变更先在契约仓提交并打标签，再由本仓升级依赖。
+Agent 核心插件与公共能力的声明在独立工程 [CodeAgentContracts](https://atomgit.com/rit-cac/CodeAgentContracts)，本仓通过默认分支的 git 依赖引入 `core-contracts`、`core-wire` 等契约 crate。契约变更合入默认分支后，本仓刷新 `Cargo.lock`。
 
 ## 开发 Cordis 插件
 
 - [CodeAgent 业务插件开发课程](plugin-development/index.md)
 - [Cordis 教程第七章：接入工具目录](plugin-development/cordis-tutorial-tools.md)
 
-Cordis 框架是独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)，本仓以固定到 `v0.2.0` 标签的 git 依赖引入 `cordis-rs` 与 `cordis-plugin-sdk`；框架文档随框架仓库维护：
+Cordis 框架是独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)，本仓通过默认分支的 git 依赖引入 `cordis-rs` 与 `cordis-plugin-sdk`，由 `Cargo.lock` 固定构建使用的提交。框架文档随框架仓库维护。
 
 - [Rust Cordis 教程](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-tutorial.md) · [Rust Cordis API 参考](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-api/index.html)
 - [Cordis 插件指南](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-plugin-guide.md)

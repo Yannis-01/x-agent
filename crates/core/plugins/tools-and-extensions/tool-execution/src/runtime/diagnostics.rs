@@ -216,7 +216,29 @@ impl Span {
     }
 }
 pub(super) fn error_outcome(error: &ToolRuntimeError) -> OperationOutcome {
-    OperationOutcome::from(error)
+    use observability_service_contracts::OperationErrorClass as Class;
+    use tool_execution_contracts::{ToolAccessError as Access, ToolRuntimeError as Error};
+
+    OperationOutcome::Error(match error {
+        Error::Cancelled => return OperationOutcome::Cancelled,
+        Error::Timeout => return OperationOutcome::Timeout,
+        Error::Access(error) => match error {
+            Access::ForeignAuthority => Class::ForeignAuthority,
+            Access::InvalidIdentity => Class::InvalidIdentity,
+            Access::MissingCapability => Class::MissingCapability,
+            Access::SessionMismatch => Class::SessionMismatch,
+        },
+        Error::InvalidDefinition { .. } => Class::InvalidDefinition,
+        Error::Duplicate { .. } => Class::Conflict,
+        Error::NotFound { .. } => Class::NotFound,
+        Error::NotVisible { .. } => Class::NotVisible,
+        Error::InvalidInput { .. } => Class::InvalidInput,
+        Error::Execution { .. } => Class::Execution,
+        Error::Unavailable => Class::Unavailable,
+        Error::InvalidPreparation => Class::InvalidPreparation,
+        Error::StaleRegistration { .. } => Class::StaleRegistration,
+        Error::RecursiveWait => Class::RecursiveWait,
+    })
 }
 pub(super) fn before_decision(value: &PreToolDecision) -> (RecordedDecision, OperationOutcome) {
     match value {

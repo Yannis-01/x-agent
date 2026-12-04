@@ -39,7 +39,7 @@ docs/plugin-development/             # 插件开发教程文字
 examples/plugins/                    # 可运行插件示例、Cargo 项目和测试
 ```
 
-Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入前两者，固定到标签 `v0.3.0`，各 crate 写 `workspace = true`；开发者和 CI 需要对 CodeAgent-Cordis 的 SSH 读权限。
+Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader` 及其文档、API 生成链路和分层门禁在独立工程 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis)。本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 以 git 依赖引入前两者，跟随上游默认分支，各 crate 写 `workspace = true`；开发者和 CI 需要对 CodeAgent-Cordis 的 SSH 读权限。
 
 `bootstrap/src/runtime.rs` 只负责执行器创建、执行入口与退出，不单独形成 crate。Context、Fiber、Registry、Service、Event 和资源生命周期仍只由 `cordis-rs` 实现。原 `agent-kernel` 的持久 Turn 循环位于 `agent-runtime/src/v1/agent_loop`，由 HTTP 路径使用。
 
@@ -112,7 +112,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | HTTP 请求、响应、原始事件 | `core-wire` | serde/serde_json 用于序列化，schemars 用于从 DTO 导出 OpenAPI；兼容输入在输出时转换为规范 envelope |
 | 客户端通信、游标与重连策略 | `core-sdk` | 消费公开 wire；不能依赖内部 Service 或插件 |
 | Worker 跨进程协议 | `external-wire` 与根 `contracts/proto` | 当前 Worker 协议；不代表外部生态适配器已实现 |
-| Cordis 运行时与插件开发门面 | `CodeAgent-Cordis` | 独立工程；本仓只以固定到 `v0.3.0` 标签的 git 依赖使用 `cordis-rs` 与 `cordis-plugin-sdk`，不修改其源码，也不复制实现 |
+| Cordis 运行时与插件开发门面 | `CodeAgent-Cordis` | 独立工程；本仓通过默认分支的 git 依赖使用 `cordis-rs` 与 `cordis-plugin-sdk`，不修改其源码，也不复制实现 |
 
 ```mermaid
 flowchart TD
@@ -132,7 +132,7 @@ flowchart TD
 
 普通、构建和平台专属生产依赖禁止插件之间引用具体实现。同一 L2 内部通过模块协作。公共层不能反向依赖插件或 bootstrap。Cordis（独立工程）不能依赖 CodeAgent。本仓插件只经 `cordis-plugin-sdk` 使用框架，`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`。客户端不能依赖内部 Service、插件、运行实现或 Cordis。组合根可引用具体构造器，真实集成测试可使用实现的 dev-dependencies。
 
-`check_plugin_boundaries.py` 将外部 Git 依赖限定为 CodeAgent-Cordis 的框架包与 CodeAgentContracts 的契约包。根 `Cargo.toml` 固定发布标签，`Cargo.lock` 固定解析到的提交。路径依赖不得离开工作区。
+`check_plugin_boundaries.py` 将外部 Git 依赖限定为 CodeAgent-Cordis 的框架包与 CodeAgentContracts 的契约包。根 `Cargo.toml` 跟随两仓默认分支，`Cargo.lock` 固定当前构建使用的提交。路径依赖不得离开工作区。
 
 ## 生命周期与测试
 

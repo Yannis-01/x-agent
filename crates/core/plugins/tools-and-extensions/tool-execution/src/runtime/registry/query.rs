@@ -215,7 +215,7 @@ impl LocalToolRegistry {
                     None
                 }
             });
-            let snapshot = ToolSchemaSnapshot::project_reusing(
+            let snapshot = crate::runtime::schema_projection::project(
                 self.view.clone(),
                 state.version,
                 query,

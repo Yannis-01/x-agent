@@ -1,3 +1,4 @@
+use crate::PluginManifestExt as _;
 use super::*;
 use crate::tests::package::{archive, signed_fixture};
 use crate::{

@@ -93,6 +93,7 @@ pub struct SqliteStore {
     snapshot_commit_notifier: Option<Arc<snapshots::pending::SnapshotCommitNotifier>>,
     write_observer: Option<Arc<write_observation::WriteTransactionObserver>>,
     queue_limit: i64,
+    fact_delivery: events::FactDelivery,
 }
 
 /// 追加事件后返回的 Session 序号和事件身份。
@@ -208,7 +209,6 @@ pub use checkpoints::{
 pub use context_management_contracts::{SessionBranchCatalog, SessionBranchEntry};
 pub use core_contracts::{SessionChange, SessionCommand, SessionTransition};
 pub use device_tokens::{NewDeviceToken, StoredDevicePrincipal};
-pub use events::set_fact_emitter;
 pub use events::{BackupEventPosition, MAX_EVENT_HEAD_BATCH, UncoveredEventTimes};
 pub use invocation_dispatch::{
     ExternalInvocationIntent, ExternalInvocationKind, ExternalInvocationTarget,

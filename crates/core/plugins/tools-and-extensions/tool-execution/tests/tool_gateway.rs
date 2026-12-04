@@ -73,7 +73,12 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
     let preparation =
         PreparedPlugin::prepare(ToolGatewayPlugin::new(), ApprovedOnly(calls.clone()));
     let fiber = context.spawn(preparation.unwrap()).await.unwrap();
-    let gateway = context.lookup_service::<ToolGatewayService>().unwrap();
+    let gateway = context
+        .get::<ToolGatewayService>()
+        .unwrap()
+        .trace(context.clone())
+        .original()
+        .clone();
     let bound = gateway.as_ref().clone();
     let call = TextToolCall {
         call_id: "call".into(),
@@ -86,8 +91,7 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Instant::now() + Duration::from_secs(5),
         "owner".into(),
     );
-    let mut budget = Budget::new(2, 1);
-    budget.consume_tool_call().unwrap();
+    let budget = Budget { used_tool_calls: 1, ..Budget::new(2, 1) };
 
     assert_eq!(
         bound
@@ -122,7 +126,12 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Err(ErrorCategory::Unavailable),
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let current = context.lookup_service::<ToolGatewayService>().unwrap();
+    let current = context
+        .get::<ToolGatewayService>()
+        .unwrap()
+        .trace(context.clone())
+        .original()
+        .clone();
     assert!(matches!(
         current
             .invoke_for_turn(&call, Some(&approved), invocation, 7, budget)
