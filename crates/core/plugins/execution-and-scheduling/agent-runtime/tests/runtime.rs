@@ -52,8 +52,10 @@ async fn queued_run_uses_context_and_model_services() {
         .run_agent(request("queued-session", "hello"))
         .await
         .unwrap();
-    let handle = runtime.get(&"queued-session".into()).unwrap();
-    let result = handle.wait(receipt.submission_id).await.unwrap();
+    let result = runtime
+        .wait_submission(&"queued-session".into(), &receipt.submission_id)
+        .await
+        .unwrap();
     let SubmissionOutcome::Executed(report) = result.outcome else {
         panic!("expected an executed run");
     };

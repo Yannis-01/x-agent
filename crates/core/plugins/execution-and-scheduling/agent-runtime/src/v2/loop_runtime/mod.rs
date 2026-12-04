@@ -3,7 +3,6 @@
 mod context;
 mod context_assembly_invoke;
 mod engine;
-mod events;
 mod extensions;
 mod llm_request_invoke;
 mod phases;
@@ -12,11 +11,12 @@ mod tool_execution_invoke;
 pub use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,
 };
-pub use context::LoopContext;
-pub use events::{
-    LoopContinuationInput, LoopContinuationWaterfall, LoopPhaseHook, LoopPhaseWaterfall, LoopStage,
-    LoopStageEvent, LoopStageNotification,
+pub use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopContinuationInput, LoopContinuationWaterfall, LoopLifecycleHook, LoopLifecycleStage,
+    LoopLifecycleWaterfall, LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent,
+    LoopStageNotification,
 };
+pub use context::LoopContext;
 pub use extensions::{HookFuture, LoopExtension};
 
 use crate::v2::conversation_history::ConversationHistory;
@@ -118,6 +118,28 @@ impl DefaultLoopHandle {
 }
 
 impl LoopHandle for DefaultLoopHandle {
+    async fn run(&self) -> LoopReport {
+        {
+            let mut control = self.control.lock().unwrap();
+            if control.sealed || control.status != LoopStatus::Idle {
+                let mut r = LoopContext::new(self.input.clone(), self.engine.limits.clone()).report;
+                r.outcome = LoopOutcome::Failed;
+                r.cleanup = CleanupReport::default();
+                r.errors.push(LoopError {
+                    turn_id: None,
+                    phase: ErrorPhase::LoopStart,
+                    reason: LoopErrorReason::HandleAlreadyStarted,
+                    retryable: false,
+                    message: "loop handle already started".to_owned(),
+                });
+                return r;
+            }
+            control.status = LoopStatus::Running;
+        }
+        let mut ctx = LoopContext::new(self.input.clone(), self.engine.limits.clone());
+        self.execute(&mut ctx).await;
+        ctx.report
+    }
     fn run_id(&self) -> &RunId {
         &self.input.run_id
     }
@@ -145,33 +167,14 @@ impl LoopHandle for DefaultLoopHandle {
             _ => AbortResult::AlreadyCompleted,
         }
     }
-    async fn run(&self) -> LoopReport {
-        {
-            let mut control = self.control.lock().unwrap();
-            if control.sealed || control.status != LoopStatus::Idle {
-                let mut r = LoopContext::new(self.input.clone(), self.engine.limits.clone()).report;
-                r.outcome = LoopOutcome::Failed;
-                r.cleanup = CleanupReport::default();
-                r.errors.push(LoopError {
-                    turn_id: None,
-                    phase: ErrorPhase::LoopStart,
-                    reason: LoopErrorReason::HandleAlreadyStarted,
-                    retryable: false,
-                    message: "loop handle already started".to_owned(),
-                });
-                return r;
-            }
-            control.status = LoopStatus::Running;
-        }
-        let mut ctx = LoopContext::new(self.input.clone(), self.engine.limits.clone());
-        self.execute(&mut ctx).await;
-        ctx.report
-    }
 }
 
 impl DefaultLoopHandle {
     async fn execute(&self, ctx: &mut LoopContext) {
         self.engine.run_turns(ctx, &self.control).await;
+        self.engine
+            .lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopEnd)
+            .await;
         self.finish_report(ctx);
         self.engine.emit_stage(
             ctx,

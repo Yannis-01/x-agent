@@ -48,34 +48,35 @@ flowchart TB
 flowchart TD
     start(["启动 Run · 绑定 RunId 与取消令牌"])
     init["初始化 LoopContext · 进入 Running"]
+    loopStart["Loop Start Waterfall → Loop Start Event"]
     runGate{"可以开启 Turn？"}
     turnStart["分配 TurnId → Turn Start Waterfall → Turn Start Event"]
     assembly["Context Assembly<br/>装配本轮模型上下文"]
     model["Model Request<br/>提交请求、处理流式响应并解析结果"]
     tools["Tool Execution<br/>执行工具并按原调用顺序归集结果<br/>无 ToolCall 时返回空结果"]
     finalize["Finalize<br/>归并结果、用量与错误并检查限制"]
-    turnEnd["Turn End Waterfall → Turn End Event → 归档 TurnReport"]
+    turnEnd["Turn End Event → Turn End Waterfall"]
     ready{"Finalize 完整？"}
     waterfall["Continuation Waterfall<br/>首个 is_continue=true 后停止"]
     gate{"Abort 或硬停止？"}
     decision{"is_continue 且通过停止与运行限制检查？"}
     finish{"退出时已受理 Abort？"}
     abortCleanup["ctx.parallel<br/>并行调用清理监听器，等待全部返回并归集错误"]
-    loopEnd["Loop End · 归集终止结果与清理结果"]
+    loopEnd["Loop End Waterfall → 结算 LoopReport → Loop End Event"]
     report["返回 LoopReport"]
     runtime(["Runtime 确认安全退出并决定是否启动 Follow-up"])
 
-    start --> init --> runGate
+    start --> init --> loopStart --> runGate
     runGate -->|是| turnStart
     runGate -->|否| finish
     turnStart -->|初始化成功| assembly
-    turnStart -->|初始化失败或中断| finalize
+    turnStart -->|初始化失败或中断| turnEnd
     assembly -->|成功且允许执行| model
-    assembly -->|失败或停止| finalize
+    assembly -->|失败或停止| turnEnd
     model -->|成功且允许执行| tools
-    model -->|失败或停止，含上下文超限| finalize
-    tools -->|完成、失败或停止| finalize
-    finalize --> turnEnd --> ready
+    model -->|失败或停止，含上下文超限| turnEnd
+    tools -->|完成、失败或停止| turnEnd
+    turnEnd --> finalize --> ready
     ready -->|是| waterfall
     ready -->|否| finish
     waterfall -->|返回 ContinuationResult| gate
@@ -248,10 +249,12 @@ struct LoopContext {
 
 ### 5.2 LoopPayload
 
-`LoopPayload` 是 `LoopContext` 中唯一对扩展开放写入的部分。引擎在 Waterfall 的各个边界把它随 `LoopContext` 交给监听方，监听方通过它读取运行数据并回写修改。它定义在 `core-contracts`，外部模块不需要依赖 Loop 的实现 crate。
+`LoopPayload` 定义在 `agent-runtime-contracts`。生命周期与 Phase Waterfall 将它交给监听器，监听器通过返回值回写数据。事件和 Waterfall 类型由 `agent_runtime_contracts::services::execution_and_scheduling` 导出。
 
 ~~~rust
 struct LoopPayload {
+    agent_context: Arc<AgentContext>,
+    stop_signal: Option<StopSignal>,
     turn: LoopTurn,
     extras: BTreeMap<String, String>,
 }
@@ -266,6 +269,8 @@ struct LoopTurn {
 
 | 字段 | 作用 | 生命周期 |
 |---|---|---|
+| `agent_context` | 与本次 Run 输入共享的 Agent 实例快照。 | Run 级。 |
+| `stop_signal` | 外部停止请求的契约字段，包含 `StopReason` 和来源。 | Run 级。 |
 | `turn` | 当前 Turn 的工作数据，三个普通 Phase 的输入与产出。`messages` 由 Context Assembly 生成，`model_response` 和 `tool_calls` 由 Model Request 生成，`tool_results` 由 Tool Execution 生成。 | Turn 级。Turn Start 时重置，结算后移入 `turn_history`。 |
 | `extras` | 同一 Run 内供多个扩展共享的键值数据，用于跨阶段、跨 Turn 传递信息。 | Run 级。整个 Run 保留，归档 Turn 时不随之移走。 |
 
@@ -364,6 +369,10 @@ Model Request
     ↓
 Tool Execution
     ↓
+Turn End Event
+    ↓
+Turn End Waterfall
+    ↓
 Finalize
     ↓
 Turn Continuation
@@ -371,9 +380,11 @@ Turn Continuation
     └── StopLoop
 ~~~
 
-### 6.1 Turn 生命周期扩展
+### 6.1 Loop 与 Turn 生命周期扩展
 
-Turn 生命周期扩展独立于普通 Phase 的 Before/After 协议。它们作用于整个 Turn，负责初始化、补充和发布 Turn 级事实。Turn Start 和 Turn End 的 Waterfall 都按注册顺序串行执行，模块依次获得 `&mut LoopContext`，前一个模块提交的修改对后续模块可见。
+四个生命周期节点共用 `LoopLifecycleWaterfall`。监听器收到 `SessionId`、`RunId`、节点标识和 `LoopPayload`，Turn 级节点还携带 `TurnId`。Waterfall 返回的 `LoopPayload` 会写回 `LoopContext`。
+
+`BeforeLoopStart` 在发布 Loop Start 通知前执行，失败时记录错误并结束 Turn 调度。`BeforeLoopEnd` 在结算 Run 报告和发布 Loop End 通知前执行，失败会计入最终报告。
 
 #### Turn Start
 
@@ -382,23 +393,21 @@ Turn Start 由 LoopEngine 完成以下顺序：
 1. 分配新的 `TurnId` 并创建 `current_turn`。
 2. 清空本轮临时错误、阶段产出和 `continuation_request` 等 Turn 级状态。
 3. 执行 `Turn Start Waterfall`，允许模块补充本轮准备信息和扩展事实。
-4. 发布 `Turn Start Event`，通知阶段标识、`RunId`、`TurnId`、累计用量和控制快照。
+4. 发布 `Turn Start Event`，携带阶段标识、`SessionId`、`RunId` 和 `TurnId`。
 5. Turn Start Event 完成后进入 Context Assembly。普通 Phase 的 `Control Check` 负责在实际业务 Handler 前检查当前 Run 是否仍允许执行。
 
 `Turn Start Waterfall` 失败时，不执行普通 Phase。LoopEngine 记录错误并进入本轮 Finalize 或终止收尾，具体取决于是否已经建立本轮结算义务。`Turn Start Event` 只负责通知和观测，不能启动 Phase、修改控制状态或清除错误。
 
 #### Turn End
 
-Turn End 在 Finalize 生成 `TurnReport` 后执行以下顺序：
+已开启的 Turn 依次执行以下步骤。
 
-1. 执行 `Turn End Waterfall`，模块可以读取只读的 `TurnReport`，并通过 `&mut LoopContext` 补充 Run 级事实、审计数据和下一轮准备信息。
-2. 发布 `Turn End Event`，通知本轮最终结果、错误、用量、停止事实和是否允许进入续推判断。
-3. 将当前 Turn 归档到 `turn_history`，发布后的 `TurnReport` 作为不可变结算快照保存。
-4. 调用 `ContinuationWaterfall`，根据本轮报告判断是否开启下一 Turn。
+1. 发布 `Turn End Event`，携带阶段标识、`SessionId`、`RunId` 和 `TurnId`。
+2. 执行 `AfterTurnEnd` Waterfall，监听器可以通过 `LoopPayload` 补充本轮数据和 Run 级扩展数据。
+3. 执行 Finalize，结算并归档当前 Turn。
+4. 运行仍允许续推时调用 `ContinuationWaterfall`，根据本轮报告判断是否开启下一 Turn。
 
-`Turn End Waterfall` 不能重写已经由 Finalize 生成的 `TurnReport`，不能清除错误、停止或请求提交事实。它返回错误时，LoopEngine 追加错误并禁止本轮续推，仍然发布 `Turn End Event` 和最终 `LoopReport`。`Turn End Event` 处理失败同样追加错误，不能把已完成的结算改写为成功。
-
-Turn Start / Turn End 的事件失败不会回滚 Waterfall 已提交的 `LoopContext` 修改。它们记录的是生命周期事实，不替代 `LoopControl` 的停止检查，也不替代 ContinuationWaterfall 的续推判断。
+`AfterTurnEnd` 返回错误时，LoopEngine 记录错误、完成 Finalize 并跳过续推。Turn Start 和 Turn End 事件用于通知，监听器的返回值不参与控制决策。
 
 ### 6.2 Context Assembly
 
@@ -659,11 +668,11 @@ struct FinalizeError {
 Turn End 后，LoopEngine 调用一次 `ContinuationWaterfall`。Waterfall 按注册顺序检查模块，首个返回 `is_continue = true` 的模块结束 Waterfall。Waterfall 的返回值直接决定是否进入下一 Turn，`continue_reason` 和 `source` 当前只写日志。
 
 ~~~text
-Turn Finalize
+Turn End Event
     ↓
 Turn End Waterfall
     ↓
-Turn End Event
+Turn Finalize
     ↓
 归档 TurnReport
     ↓
@@ -1021,7 +1030,7 @@ LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然�
 2. 一个 Loop 内可以有多个 Turn。
 3. 一个 Turn 只有一次 Finalize。
 4. Turn Start Waterfall 和 Turn Start Event 在普通 Phase 之前各执行一次。
-5. Turn End Waterfall 和 Turn End Event 在 Finalize 之后各执行一次。
+5. 每个已开启的 Turn 都在 Finalize 前依次发送 Turn End 通知并执行 Turn End Waterfall。
 6. Model Response Parsing 不作为独立 Phase。
 7. Context Assembly、Model Request、Tool Execution 使用完整 Phase 协议。
 8. Finalize 使用独立结算协议。

@@ -27,8 +27,7 @@ pub struct LoopContext {
     pub(super) model_history: Vec<AdapterMessage>,
     pub(super) model_content: Vec<ContentBlock>,
     pub(super) tool_calls: Vec<ContentBlock>,
-    /// 交给扩展读写的数据：本轮工作数据 `turn` 与跨轮共享的扩展数据 `extras`。
-    /// 契约类型定义在 `core-contracts`，Waterfall 各边界的监听方都拿到它。
+    /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
     pub payload: LoopPayload,
 }
 impl LoopContext {
@@ -40,6 +39,10 @@ impl LoopContext {
             input.submission_id.clone(),
             input.run_id.clone(),
         );
+        let payload = LoopPayload {
+            agent_context: input.agent_context.clone(),
+            ..Default::default()
+        };
         Self {
             input,
             report,
@@ -49,7 +52,7 @@ impl LoopContext {
             model_history: Vec::new(),
             model_content: Vec::new(),
             tool_calls: Vec::new(),
-            payload: Default::default(),
+            payload,
             current: Default::default(),
             fatal: false,
             recoverable: false,

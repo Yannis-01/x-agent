@@ -4,12 +4,53 @@ use super::*;
 
 impl LoopEngine {
     pub(super) fn emit_stage(&self, ctx: &LoopContext, stage: LoopStage) {
-        if self.plugin_ctx.is_some() {
-            let _ = self
-                .plugin_ctx
-                .as_ref()
-                .unwrap()
-                .emit::<LoopStageEvent>(LoopStageNotification::new(ctx, stage));
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let turn_id = match stage {
+            LoopStage::LoopStart | LoopStage::LoopEnd { .. } => None,
+            _ => Some(ctx.current.turn_id.clone()),
+        };
+        let _ = plugin_ctx.emit::<LoopStageEvent>(LoopStageNotification {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.run_id().clone(),
+            turn_id,
+            stage,
+        });
+    }
+
+    pub(super) async fn lifecycle_waterfall(
+        &self,
+        ctx: &mut LoopContext,
+        stage: LoopLifecycleStage,
+    ) {
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        use LoopLifecycleStage::*;
+        let args = LoopLifecycleHook {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.run_id().clone(),
+            turn_id: matches!(stage, BeforeTurnStart | AfterTurnEnd)
+                .then(|| ctx.current.turn_id.clone()),
+            stage,
+            payload: ctx.payload.clone(),
+        };
+        match plugin_ctx
+            .waterfall::<LoopLifecycleWaterfall, _, _>(args, |args| async move { Ok(args.payload) })
+            .await
+        {
+            Ok(payload) => ctx.payload = payload,
+            Err(error) => {
+                let (phase, reason) = match stage {
+                    BeforeLoopStart => (ErrorPhase::LoopStart, LoopErrorReason::BeforeHook),
+                    BeforeTurnStart => (ErrorPhase::TurnStart, LoopErrorReason::BeforeHook),
+                    AfterTurnEnd => (ErrorPhase::TurnEnd, LoopErrorReason::AfterHook),
+                    BeforeLoopEnd => (ErrorPhase::LoopEnd, LoopErrorReason::BeforeHook),
+                };
+                ctx.record_error(phase, reason, error.to_string());
+                ctx.fatal = true;
+            }
         }
     }
 
@@ -18,7 +59,12 @@ impl LoopEngine {
         if ctx.stopped() {
             return;
         }
+        self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeLoopStart)
+            .await;
         self.emit_stage(ctx, LoopStage::LoopStart);
+        if ctx.fatal {
+            return;
+        }
         loop {
             // Opening a turn and accepting an abort share one linearization point.
             {
@@ -90,8 +136,10 @@ impl LoopEngine {
     }
 
     async fn turn_start(&self, ctx: &mut LoopContext) {
+        self.lifecycle_waterfall(ctx, LoopLifecycleStage::BeforeTurnStart)
+            .await;
         for ext in &self.extensions {
-            if ctx.stopped() {
+            if ctx.fatal || ctx.stopped() {
                 break;
             }
             if let Err(e) = ext.turn_start(ctx).await {
@@ -114,6 +162,8 @@ impl LoopEngine {
             }
         }
         self.emit_stage(ctx, LoopStage::TurnEnd);
+        self.lifecycle_waterfall(ctx, LoopLifecycleStage::AfterTurnEnd)
+            .await;
     }
 
     async fn finalize(&self, ctx: &mut LoopContext) {

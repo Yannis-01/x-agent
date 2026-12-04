@@ -103,6 +103,16 @@ where
     ) -> BoxFuture<'a, Result<RunAgentReceipt, AgentError>> {
         Box::pin(self.service.run_agent(request))
     }
+    fn wait_submission<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        submission_id: &'a SubmissionId,
+    ) -> BoxFuture<'a, Result<SubmissionReport, AgentError>> {
+        Box::pin(async move {
+            let handle = self.get(session_id).ok_or(AgentError::NotFound)?;
+            handle.wait(submission_id.clone()).await
+        })
+    }
     fn status(&self, session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
         self.service.status(session_id)
     }
