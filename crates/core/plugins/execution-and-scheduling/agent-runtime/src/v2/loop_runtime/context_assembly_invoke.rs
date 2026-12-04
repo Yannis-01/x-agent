@@ -25,11 +25,18 @@ impl LoopEngine {
         } else {
             "main"
         };
-        // 未指定模型时这里是空快照；请求上下文仍按会话装配，模型相关段落由下游按未知模型处理。
-        let model = ModelRef {
-            provider_id: agent.model.provider.clone(),
-            model_id: agent.model.model.clone(),
-        };
+        // 未指定模型时传空模型；请求上下文仍按会话装配，模型相关段落由下游按未知模型处理。
+        let model = agent
+            .model
+            .as_ref()
+            .map(|model| ModelRef {
+                provider_id: model.provider.clone(),
+                model_id: model.model.clone(),
+            })
+            .unwrap_or_else(|| ModelRef {
+                provider_id: String::new(),
+                model_id: String::new(),
+            });
         let snapshot = tokio::select! {
             biased;
             () = signal.cancelled() => return Err((LoopErrorReason::Cancelled, "cancelled".into())),
@@ -62,7 +69,8 @@ impl LoopEngine {
         let mut params = CallParams::default();
         params.max_tokens = agent
             .model
-            .max_tokens
+            .as_ref()
+            .and_then(|model| model.max_tokens)
             .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
         ctx.current_turn.request = Some(AdapterCall {
             messages,

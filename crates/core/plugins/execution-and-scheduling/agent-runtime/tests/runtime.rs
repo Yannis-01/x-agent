@@ -100,14 +100,14 @@ async fn queued_run_without_llm_service_finishes_without_submission() {
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 调用方未指定模型时实例快照保持空模型，不把运行时默认值当作真实模型写进实例。
+/// 调用方未指定模型时实例快照保持 `None`，不把运行时默认值当作真实模型写进实例。
 #[tokio::test]
 async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
     let test_context = support::context_test_context().await;
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "hello")).await.unwrap();
     let control = calls.recv().await.unwrap();
-    assert_eq!(control.input.agent_context.model, ModelRef::default());
+    assert_eq!(control.input.agent_context.model, None);
     control.complete();
     runtime
         .get(&"s".into())
@@ -746,10 +746,13 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
     let handle = runtime.get(&"s".into()).unwrap();
     let first_call = calls.recv().await.unwrap();
     let first_run = first_call.input.run_id.clone();
-    assert_eq!(
-        first_call.input.agent_context.tool_policy.allow,
-        Some(vec!["tool".into()])
-    );
+    let policy = first_call
+        .input
+        .agent_context
+        .tool_policy
+        .as_ref()
+        .expect("normalized tool policy");
+    assert_eq!(policy.allow, Some(vec!["tool".into()]));
     assert_eq!(
         runtime
             .run_agent(request("another", "busy"))

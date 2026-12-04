@@ -105,15 +105,13 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             agent_type: agent_options.agent_type.clone(),
             mode: None,
             system_prompt: agent_options.system_prompt.clone(),
-            extras: agent_options.extras.clone(),
-            // 未指定模型时写入空快照；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
-            model: agent_options.model.clone().unwrap_or_default(),
+            // 空扩展与未声明等价；空来源表示调用方未声明，二者都不占位。
+            extras: (!agent_options.extras.is_empty()).then(|| agent_options.extras.clone()),
+            // 未指定模型时保持 `None`；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
+            model: agent_options.model.clone(),
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
-            source: agent_options.source.clone(),
-            tool_policy: agent_options
-                .tool_policy
-                .clone()
-                .expect("normalized policy"),
+            source: (!agent_options.source.is_empty()).then(|| agent_options.source.clone()),
+            tool_policy: agent_options.tool_policy.clone(),
         });
         let worker_wakeup = Arc::new(Notify::new());
         let snapshot_updates = watch::channel(AgentSnapshot {

@@ -69,15 +69,15 @@ async fn request_model(
         ));
     };
     let signal = request.signal.clone();
-    let selected = &ctx.input.agent_context.model;
-    // 调用方未指定模型时快照为空：不提交目标，由模型服务解析会话选择或部署默认模型。
-    let target =
-        (!selected.provider.trim().is_empty() && !selected.model.trim().is_empty()).then(|| {
+    // 调用方未指定模型时快照为 `None`：不提交目标，由模型服务解析会话选择或部署默认模型。
+    let target = ctx.input.agent_context.model.as_ref().and_then(|model| {
+        (!model.provider.trim().is_empty() && !model.model.trim().is_empty()).then(|| {
             ModelTargetOptions {
-                route: Some(selected.provider.clone()),
-                model_id: Some(selected.model.clone()),
+                route: Some(model.provider.clone()),
+                model_id: Some(model.model.clone()),
             }
-        });
+        })
+    });
     let options = PrepareCallOptions {
         target,
         ..Default::default()
