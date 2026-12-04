@@ -799,6 +799,15 @@ name = "codeagent-dev-launcher"
 version = "0.1.0"
 
 [[package]]
+name = "codeagent-extension-assets"
+version = "0.1.0"
+dependencies = [
+ "serde_yaml",
+ "tempfile",
+ "thiserror",
+]
+
+[[package]]
 name = "codeagent-plugin-agent-runtime"
 version = "0.1.0"
 dependencies = [
@@ -972,6 +981,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-command-management"
+version = "0.1.0"
+dependencies = [
+ "codeagent-extension-assets",
+ "codeagent-plugin-slash-command",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "skill-command-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-plugin-configuration-and-feature-flags"
 version = "0.1.0"
 dependencies = [
@@ -1021,6 +1046,26 @@ dependencies = [
  "core-runtime-services",
  "debug-sessions-contracts",
  "tokio",
+]
+
+[[package]]
+name = "codeagent-plugin-extension-context"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-session-management",
+ "codeagent-plugin-skill-management",
+ "codeagent-plugin-slash-command",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -1364,6 +1409,7 @@ dependencies = [
  "matchit",
  "mime",
  "percent-encoding",
+ "schemars 1.2.3",
  "sdk-integration-contracts",
  "serde",
  "serde_json",
@@ -1427,6 +1473,53 @@ dependencies = [
  "tracing",
  "uuid",
  "windows-sys 0.61.2",
+]
+
+[[package]]
+name = "codeagent-plugin-skill-management"
+version = "0.1.0"
+dependencies = [
+ "codeagent-extension-assets",
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-slash-command",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde",
+ "serde_json",
+ "skill-command-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-skill-tool"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-skill-management",
+ "codeagent-plugin-slash-command",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "skill-command-contracts",
+ "tempfile",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
+name = "codeagent-plugin-slash-command"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "skill-command-contracts",
+ "tokio",
 ]
 
 [[package]]
@@ -1772,6 +1865,7 @@ dependencies = [
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
+ "codeagent-extension-assets",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",
@@ -1782,6 +1876,7 @@ dependencies = [
  "codeagent-plugin-cli-plugin-commands",
  "codeagent-plugin-cli-serve-commands",
  "codeagent-plugin-cli-tui-commands",
+ "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",
  "codeagent-plugin-debug-sessions",
@@ -1803,6 +1898,8 @@ dependencies = [
  "codeagent-plugin-sdk-integration",
  "codeagent-plugin-security-checks",
  "codeagent-plugin-session-management",
+ "codeagent-plugin-skill-management",
+ "codeagent-plugin-slash-command",
  "codeagent-plugin-storage",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-updates-and-operations",
@@ -1815,6 +1912,7 @@ dependencies = [
  "core-wire",
  "debug-sessions-contracts",
  "ed25519-dalek",
+ "extension-management-contracts",
  "external-wire",
  "form_urlencoded",
  "fs-contracts",
@@ -1840,6 +1938,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "skill-command-contracts",
  "storage-contracts",
  "subtle",
  "tempfile",
@@ -1960,6 +2059,7 @@ dependencies = [
  "core-contracts",
  "core-wire",
  "ed25519-dalek",
+ "extension-management-contracts",
  "futures-util",
  "getrandom 0.4.3",
  "http",
@@ -5023,6 +5123,15 @@ name = "simdutf8"
 version = "0.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
+
+[[package]]
+name = "skill-command-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "core-contracts",
+ "thiserror",
+]
 
 [[package]]
 name = "slab"

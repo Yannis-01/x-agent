@@ -63,7 +63,12 @@ async fn sdv_service_three_media() {
         .activate(&ctx, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let service = ctx.get::<StorageService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .get::<StorageService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
 
     assert_eq!(
         service
@@ -135,22 +140,27 @@ async fn sdv_service_three_media() {
         .activate(&ctx, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let storage = ctx.get::<StorageService>().unwrap().trace(ctx.clone()).original().clone();
-    assert_eq!(storage.read_file(file, 0, 20).await.unwrap(), b"body");
-    assert_eq!(
-        storage.read_jsonl(log, 0, 20).await.unwrap(),
-        [json!({"n": 1})]
-    );
-    assert_eq!(
-        storage
-            .open_database(db)
-            .await
-            .unwrap()
-            .db_count("items".into(), DbFilter::default())
-            .await
-            .unwrap(),
-        1
-    );
+    let storage = ctx.get::<StorageService>().unwrap();
+    storage
+        .call_async(|storage, _| async move {
+            assert_eq!(storage.read_file(file, 0, 20).await.unwrap(), b"body");
+            assert_eq!(
+                storage.read_jsonl(log, 0, 20).await.unwrap(),
+                [json!({"n": 1})]
+            );
+            assert_eq!(
+                storage
+                    .open_database(db)
+                    .await
+                    .unwrap()
+                    .db_count("items".into(), DbFilter::default())
+                    .await
+                    .unwrap(),
+                1
+            );
+        })
+        .await
+        .unwrap();
     next.deactivate().await.unwrap();
 }
 
@@ -176,8 +186,15 @@ async fn sdv_cancelled_waiter_drains() {
         .activate(&ctx, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let service = ctx.get::<StorageService>().unwrap().trace(ctx.clone()).original().clone();
-    let db = service.open_database(path.clone()).await.unwrap();
+    let service = ctx.get::<StorageService>().unwrap();
+    let db = service
+        .call_async(|service, _| {
+            let path = path.clone();
+            async move { service.open_database(path).await }
+        })
+        .await
+        .unwrap()
+        .unwrap();
     db.db_ensure_schema(DbSchema {
         tables: vec![DbTableSchema {
             name: "counts".into(),
@@ -269,13 +286,18 @@ async fn sdv_failed_publication_drains() {
         .activate(&context, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let service = context.get::<StorageService>().unwrap().trace(context.clone()).original().clone();
-    service
-        .save_file(file.clone(), b"kept".to_vec())
+    let service = context.get::<StorageService>().unwrap();
+    let database = service
+        .call_async(|service, _| {
+            let (file, log, db) = (file.clone(), log.clone(), db.clone());
+            async move {
+                service.save_file(file, b"kept".to_vec()).await.unwrap();
+                service.append_jsonl(log, json!(1)).await.unwrap();
+                service.open_database(db).await.unwrap()
+            }
+        })
         .await
         .unwrap();
-    service.append_jsonl(log.clone(), json!(1)).await.unwrap();
-    let database = service.open_database(db.clone()).await.unwrap();
 
     let error = Factory
         .activate(&context, StoragePlugin, StorageConfig::default())
@@ -283,13 +305,21 @@ async fn sdv_failed_publication_drains() {
         .err()
         .expect("duplicate provider must fail");
     assert!(error.to_string().contains("codeagent.storage"), "{error}");
-    let current = context.get::<StorageService>().unwrap().trace(context.clone()).original().clone();
-    assert_eq!(
-        current.read_file(file.clone(), 0, 16).await.unwrap(),
-        b"kept"
-    );
-    current.append_jsonl(log.clone(), json!(2)).await.unwrap();
-    current.open_database(db.clone()).await.unwrap();
+    let current = context.get::<StorageService>().unwrap();
+    current
+        .call_async(|current, _| {
+            let (file, log, db) = (file.clone(), log.clone(), db.clone());
+            async move {
+                assert_eq!(
+                    current.read_file(file.clone(), 0, 16).await.unwrap(),
+                    b"kept"
+                );
+                current.append_jsonl(log.clone(), json!(2)).await.unwrap();
+                current.open_database(db).await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
 
     assert!(
         first
@@ -304,13 +334,17 @@ async fn sdv_failed_publication_drains() {
         .activate(&context, StoragePlugin, StorageConfig::default())
         .await
         .unwrap();
-    let next = context.get::<StorageService>().unwrap().trace(context.clone()).original().clone();
-    assert_eq!(
-        next.read_jsonl(log.clone(), 0, 8).await.unwrap(),
-        [json!(1), json!(2)]
-    );
-    next.append_jsonl(log, json!(3)).await.unwrap();
-    next.open_database(db).await.unwrap();
+    let next = context.get::<StorageService>().unwrap();
+    next.call_async(|next, _| async move {
+        assert_eq!(
+            next.read_jsonl(log.clone(), 0, 8).await.unwrap(),
+            [json!(1), json!(2)]
+        );
+        next.append_jsonl(log, json!(3)).await.unwrap();
+        next.open_database(db).await.unwrap();
+    })
+    .await
+    .unwrap();
     assert!(
         replacement
             .deactivate()

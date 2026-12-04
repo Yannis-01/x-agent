@@ -33,11 +33,11 @@ Model ────────────────────┘
 
 | 概念 | 在示例中做什么 |
 | --- | --- |
-| `Service` | 一项可按 Rust 类型获取的能力，如 `FileTools`。`try_service::<FileTools>()` 按类型查找，不用字符串查工具。 |
+| `Service` | 一项可按 Rust 类型获取的能力，如 `FileTools`。`get::<FileTools>()` 按类型取得句柄，通过 `call` 或 `call_async` 调用。 |
 | `Plugin` | 装配能力。例如 `ToolsPlugin` 获取 `Workspace`，构造并发布 `FileTools`。 |
 | `prepare` | `PreparedPlugin::prepare` 在挂载之前调用它，把 `Config` 转换为 `Input`。 |
 | `inject` | 用 `InjectSpec::none().require::<Workspace>()` 声明必需依赖，不要自行轮询。 |
-| `apply` | 依赖就绪后执行。用 `ctx.try_service()` 取服务，用 `ctx.provide(Arc::new(...))` 发布本代能力。 |
+| `apply` | 依赖就绪后执行。用 `ctx.get()` 取调用句柄，装配依赖快照用 `ctx.service_snapshot()`，用 `ctx.provide(Arc::new(...))` 发布本代能力。 |
 | `Runtime` 和 Fiber | 宿主创建运行时，`spawn` 返回 Fiber 句柄；`ready()` 可观察状态，`dispose()` 撤下插件。 |
 
 CLI 故意先挂载 `AgentPlugin`。缺少依赖时它为 `Pending`，不是启动失败；工作区、工具、Skill 与模型就绪后变为 `Active`。撤下工作区，依赖链上的服务会撤回。即使外部仍持有旧 `Arc`，也不能认为它可用：有副作用的服务应保存 `ctx.cancellation()`，检查这一代是否已失效。取消不会回滚已完成的修改，也不保证中断所有同步 I/O。
@@ -112,7 +112,7 @@ impl Plugin for NotePreviewPlugin {
     }
 
     async fn apply(&self, ctx: ApplyContext, _: &()) -> io::Result<()> {
-        let tools = ctx.try_service::<FileTools>().map_err(io::Error::other)?;
+        let tools = ctx.service_snapshot::<FileTools>().map_err(io::Error::other)?;
         ctx.provide(Arc::new(NotePreview(tools))).map_err(io::Error::other)?;
         Ok(())
     }
@@ -134,7 +134,7 @@ async fn note_preview_follows_tools_lifecycle() {
     let preview = ctx.spawn(PreparedPlugin::prepare(NotePreviewPlugin, ()).unwrap())
         .await.unwrap();
     assert_eq!(preview.ready().await.unwrap().state, FiberState::Pending);
-    assert!(ctx.try_service::<NotePreview>().is_err());
+    assert!(ctx.get::<NotePreview>().is_err());
 
     let tools = ctx.spawn(PreparedPlugin::prepare(ToolsPlugin, ()).unwrap())
         .await.unwrap();
@@ -142,13 +142,13 @@ async fn note_preview_follows_tools_lifecycle() {
         PreparedPlugin::prepare(Publish::default(), Workspace::demo().unwrap()).unwrap(),
     ).await.unwrap();
     assert_eq!(preview.ready().await.unwrap().state, FiberState::Active);
-    let service = ctx.try_service::<NotePreview>().unwrap();
-    assert_eq!(service.read().unwrap().trim_end(), "TODO: review this note.");
+    let service = ctx.get::<NotePreview>().unwrap();
+    assert_eq!(service.call(|preview, _| preview.read()).unwrap().unwrap().trim_end(), "TODO: review this note.");
 
     workspace.dispose().await.unwrap();
     assert_eq!(preview.ready().await.unwrap().state, FiberState::Pending);
-    assert!(ctx.try_service::<NotePreview>().is_err());
-    assert!(service.read().is_err());
+    assert!(ctx.get::<NotePreview>().is_err());
+    assert!(service.call(|preview, _| preview.read()).is_err());
     preview.dispose().await.unwrap();
     tools.dispose().await.unwrap();
 }

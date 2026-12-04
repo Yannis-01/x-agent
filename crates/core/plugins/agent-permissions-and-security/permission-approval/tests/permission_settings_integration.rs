@@ -598,3 +598,156 @@ async fn sdv_always_allow_writes_rule_to_settings() {
     settings.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&root_dir);
 }
+
+/// SDV for the approval timeout after a configuration change.
+/// # Brief
+/// permissionWaitTimeoutMs is read when the approval plugin starts and again when the configuration
+/// changes; a request created after the change uses the new timeout, and one created before it keeps its own.
+#[tokio::test]
+async fn sdv_approval_timeout_follows_configuration_changes() {
+    let (engine, root_dir) =
+        write_settings("timeout-change", r#"{"permissionWaitTimeoutMs":600000}"#);
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .await
+        .unwrap();
+    let approval = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionApprovalPlugin, ApprovalConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let manager = TestManager(root.get::<PermissionApprovalService>().unwrap());
+    // 启动时的超时很长：请求创建后保持等待。
+    let before = manager
+        .create_permission_ask(ask_request("before-change"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    assert_eq!(
+        manager
+            .get_permission_ask(before.clone())
+            .await
+            .unwrap()
+            .state,
+        AskState::Pending
+    );
+
+    // 通过配置模块把超时改短。
+    let workspace = engine
+        .bind_workspace(WorkspaceBinding {
+            root: root_dir.clone(),
+            directory: root_dir.clone(),
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let ConfigRead::Layer(view) = engine
+        .read_config(&workspace, Some(ConfigSource::User))
+        .await
+        .unwrap()
+    else {
+        panic!("expected a settings layer");
+    };
+    let hash = view.layer.hash.unwrap();
+    engine
+        .write_fields(
+            &workspace,
+            WriteFields::edits(
+                WritableSource::User,
+                hash,
+                vec![SettingsEdit::Set {
+                    path: "permissionWaitTimeoutMs".into(),
+                    value: SettingsValue::from(json!(60)),
+                }],
+            ),
+        )
+        .await
+        .unwrap();
+
+    // 变更通知异步到达：之后新建的请求按新的超时过期。
+    let mut expired_after_change = false;
+    for attempt in 0..20 {
+        let id = manager
+            .create_permission_ask(ask_request(&format!("after-change-{attempt}")))
+            .await
+            .unwrap()
+            .request
+            .id;
+        let waited = tokio::time::timeout(
+            std::time::Duration::from_millis(400),
+            manager.wait_permission_approval(id),
+        )
+        .await;
+        if let Ok(waited) = waited
+            && waited.unwrap().state == AskState::Expired
+        {
+            expired_after_change = true;
+            break;
+        }
+    }
+    assert!(
+        expired_after_change,
+        "the new timeout should apply to new requests"
+    );
+    // 变更前创建的请求保留原来的超时，仍然在等待。
+    assert_eq!(
+        manager.get_permission_ask(before).await.unwrap().state,
+        AskState::Pending
+    );
+    approval.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+/// SDV for rule requests that only name a workspace.
+/// # Brief
+/// A rule request with workspace but no directory is rejected instead of falling back to another
+/// directory; the same request with a directory is accepted.
+#[tokio::test]
+async fn sdv_rule_request_with_workspace_only_is_rejected() {
+    let (engine, root_dir) = write_settings("workspace-only", r#"{"permissions":{}}"#);
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let rejected = rule_editor(&root)
+        .call_async(|s, _| async move {
+            s.list_permission_rules(ListPermissionRulesQuery {
+                behavior: None,
+                directory: None,
+                workspace: Some("some-workspace".into()),
+            })
+            .await
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(rejected, Err(PermissionError::InvalidRequest(_))),
+        "{rejected:?}"
+    );
+    let accepted = list_rules(
+        &root,
+        ListPermissionRulesQuery {
+            behavior: None,
+            directory: Some(root_dir.to_string_lossy().to_string()),
+            workspace: None,
+        },
+    )
+    .await;
+    assert!(accepted.is_ok(), "{accepted:?}");
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
+}

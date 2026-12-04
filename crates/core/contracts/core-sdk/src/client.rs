@@ -3,6 +3,7 @@
 mod branches;
 mod credentials;
 mod diagnostics;
+mod extensions;
 mod manual_backup;
 mod manual_health;
 mod model_selection;
@@ -23,6 +24,14 @@ pub use updates::UpdateStream;
 pub use branches::{BranchId, CreateBranch, SessionBranch};
 pub use diagnostics::{
     DiagnosticsExportCommand, DiagnosticsExportConfirmation, DiagnosticsExportReceipt,
+};
+/// SDK 方法签名里出现的 skill / command / slash-command 类型，供调用方命名返回值。
+#[allow(unused_imports)]
+pub use extensions::{
+    CommandAllResponse, CommandRemoveResponse, SkillDetail, SkillDisableRequest,
+    SkillDisableResponse, SkillEnableRequest, SkillEnableRequestState, SkillEnableResponse,
+    SkillExistsResponse, SkillInfo, SkillRemoveRequest, SkillRemoveResponse, SkillValidateRequest,
+    SkillValidateResponse, SlashCommandExecuteBody, SlashCommandExecuteResponse, SlashCommandInfo,
 };
 pub use manual_backup::{BackupCommand, BackupConfirmation, BackupReport};
 pub use manual_health::{

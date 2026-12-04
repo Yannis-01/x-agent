@@ -256,6 +256,7 @@ fn user(command: &AskCommand) -> Option<(String, UserAction)> {
 /// Fresh bounded memory backend with atomic business indexes.
 pub struct MemoryApprovalStore {
     limits: ApprovalLimits,
+    settings_timeout: super::super::config::SettingsTimeout,
     clock: Arc<dyn ApprovalClock>,
     data: Mutex<Data>,
     waiters: Arc<AtomicUsize>,
@@ -269,10 +270,16 @@ impl MemoryApprovalStore {
         limits.validate()?;
         Ok(Self {
             limits,
+            settings_timeout: super::super::config::settings_timeout(),
             clock,
             data: Mutex::new(Data::default()),
             waiters: Arc::new(AtomicUsize::new(0)),
         })
+    }
+    /// 使用配置里的默认超时；与审批协调器共用同一个值。
+    pub fn with_settings_timeout(mut self, cell: super::super::config::SettingsTimeout) -> Self {
+        self.settings_timeout = cell;
+        self
     }
     fn run<T>(
         &self,
@@ -331,7 +338,12 @@ impl MemoryApprovalStore {
             return Err(ApprovalError::CapacityExceeded);
         }
         // 未配置、或配置为 0 时永不超时：截止时间取最大值，并且不加入到期索引。
-        let timeout = match command.request.timeout.or(self.limits.default_timeout) {
+        let timeout = match command
+            .request
+            .timeout
+            .or(self.limits.default_timeout)
+            .or_else(|| super::super::config::configured_timeout(&self.settings_timeout))
+        {
             Some(duration) if duration.is_zero() => None,
             other => other,
         };

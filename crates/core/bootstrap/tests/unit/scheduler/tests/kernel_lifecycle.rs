@@ -74,9 +74,9 @@ async fn online_fixture() -> (OnlineDispatch<TextGate>, cordis_rs::FiberHandle) 
         .spawn(cordis_rs::PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context.get::<LoopbackModelService>().unwrap().trace(context.clone()).original().clone();
+    let service = context.get::<LoopbackModelService>().unwrap();
     let dispatch = OnlineDispatch {
-        base_provider: service.as_ref().clone(),
+        base_provider: service.call(|service, _| service.clone()).unwrap(),
         base_gateway: TextGate,
         base_fingerprint: None,
         worker: None,

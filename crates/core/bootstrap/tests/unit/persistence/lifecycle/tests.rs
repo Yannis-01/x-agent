@@ -17,7 +17,14 @@ async fn retired_turn_service_does_not_fall_back_to_sqlite() {
         .await
         .unwrap();
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
-    state.bind_turn_lifecycle(context.get::<TurnLifecycleService>().unwrap().trace(context.clone()).original().clone());
+    state.bind_turn_lifecycle(
+        context
+            .get::<TurnLifecycleService>()
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
+    );
     let control = TurnControlCommand {
         turn_id: "turn",
         request_id: "request",
@@ -70,7 +77,14 @@ async fn unresolved_invocation_uses_one_managed_backend_for_read_and_reconcile()
         .await
         .unwrap();
     let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
-    state.bind_turn_lifecycle(context.get::<TurnLifecycleService>().unwrap().trace(context.clone()).original().clone());
+    state.bind_turn_lifecycle(
+        context
+            .get::<TurnLifecycleService>()
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
+    );
     {
         let mut app = state.app.lock().unwrap();
         app.restore_session("session".into());

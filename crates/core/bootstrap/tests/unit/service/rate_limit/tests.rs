@@ -35,7 +35,12 @@ async fn managed_bucket_reads_hot_updates_and_refuses_retired_profile() {
     )
     .unwrap();
     let fiber = ctx.spawn(plugin).await.unwrap();
-    let service = ctx.get::<ProfileService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .get::<ProfileService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let mut bucket = TokenBucket::new(&RateLimit::default())
         .unwrap()
         .with_managed_profile(service)

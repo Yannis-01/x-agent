@@ -357,3 +357,21 @@ version = "0.17"
 
 [ "dependencies"."model-providers-contracts" ]
 "workspace" = true
+
+[ "dependencies"."codeagent-plugin-skill-management" ]
+path = "../plugins/tools-and-extensions/skill-management"
+
+[ "dependencies"."codeagent-plugin-command-management" ]
+path = "../plugins/tools-and-extensions/command-management"
+
+[ "dependencies"."codeagent-plugin-slash-command" ]
+path = "../plugins/tools-and-extensions/slash-command"
+
+[ "dependencies"."skill-command-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-extension-assets" ]
+path = "../../common/extension-assets"
+
+[ "dependencies"."extension-management-contracts" ]
+workspace = true

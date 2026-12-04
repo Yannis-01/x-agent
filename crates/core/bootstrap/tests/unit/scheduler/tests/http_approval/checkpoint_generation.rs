@@ -14,7 +14,14 @@ async fn retired_store_leaves_an_approved_checkpoint_unconsumed() {
     let store = state.storage.as_ref().unwrap().clone();
     let prepared = PreparedPlugin::prepare(RuntimeApprovalPlugin, Arc::new(store.clone())).unwrap();
     let fiber = context.spawn(prepared).await.unwrap();
-    state.bind_runtime_approval(context.get::<RuntimeApprovalService>().unwrap().trace(context.clone()).original().clone());
+    state.bind_runtime_approval(
+        context
+            .get::<RuntimeApprovalService>()
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
+    );
 
     let provider = ApprovalProvider::default();
     let gate = ApprovalGate::default();

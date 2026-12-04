@@ -12,7 +12,12 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .spawn(PreparedPlugin::prepare(AppPlugin::new(), other).unwrap())
         .await
         .unwrap();
-    let service = ctx.get::<AppService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .get::<AppService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert!(state.bind_app(service).is_err());
     wrong.dispose().await.unwrap();
 
@@ -20,7 +25,15 @@ async fn retiring_managed_app_keeps_business_operations_closed() {
         .spawn(PreparedPlugin::prepare(AppPlugin::new(), state.app.clone()).unwrap())
         .await
         .unwrap();
-    state.bind_app(ctx.get::<codeagent_plugin_agent_runtime::v1::application::AppService>().unwrap().trace(ctx.clone()).original().clone()).unwrap();
+    state
+        .bind_app(
+            ctx.get::<codeagent_plugin_agent_runtime::v1::application::AppService>()
+                .unwrap()
+                .trace(ctx.clone())
+                .original()
+                .clone(),
+        )
+        .unwrap();
     assert_eq!(state.lock_app().unwrap().session_count(), 0);
     let held = state.lock_app().unwrap();
     assert!(matches!(state.try_lock_app(), Err(AppAccessError::Busy)));

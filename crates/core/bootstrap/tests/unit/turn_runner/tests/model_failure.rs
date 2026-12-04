@@ -34,7 +34,10 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
     state.bind_turn_lifecycle(
         context_handle
             .get::<TurnLifecycleService>()
-            .unwrap().trace(context_handle.clone()).original().clone(),
+            .unwrap()
+            .trace(context_handle.clone())
+            .original()
+            .clone(),
     );
     let _bus = sse::mount(&mut state).await;
 
@@ -100,7 +103,10 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
         payload
     );
     let (cursor, frame) = sse::next_event(&mut stream, "task.failed").await;
-    assert!(cursor.is_some());
+    assert!(
+        cursor.is_none(),
+        "real-time SSE notifications do not carry replay cursors"
+    );
     let fact = &frame["properties"];
     assert_eq!(fact["eventID"], failed.event_id);
     assert_eq!(fact["eventType"], "TurnFailed");

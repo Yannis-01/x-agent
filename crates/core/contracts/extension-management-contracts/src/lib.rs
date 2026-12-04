@@ -3,6 +3,8 @@
 //! HTTP layer reference these types; the plugin implementation itself works
 //! through the domain ports in `core-contracts`.
 
+pub mod extensions;
+
 pub mod requests {
     pub mod mcp;
     pub mod plugin;
