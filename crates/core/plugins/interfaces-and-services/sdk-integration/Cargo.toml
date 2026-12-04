@@ -79,3 +79,25 @@
 
 [dependencies.schemars]
 version = "1.2.3"
+
+[dependencies.tower]
+version = "0.5"
+features = ["util"]
+
+[dependencies.agent-plugin-http]
+path = "../../../../common/plugin-http"
+
+[dev-dependencies.codeagent-plugin-http-server]
+path = "../http-server"
+
+[dependencies.matchit]
+version = "=0.8.4"
+
+[dependencies.mime]
+version = "0.3"
+
+[dependencies.serde_urlencoded]
+version = "0.7"
+
+[dependencies.percent-encoding]
+version = "2"

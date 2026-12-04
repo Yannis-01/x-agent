@@ -1,7 +1,8 @@
 //! 单个 Session 的串行 Turn 协调器。
 
 use crate::v1::application::{AppError, SESSION_QUEUE_LIMIT, TurnSnapshot, TurnTransition};
-use core_contracts::{Budget, KernelError, TurnMachine};
+use crate::v1::agent_loop::TurnMachine;
+use core_contracts::{Budget, KernelError};
 use core_contracts::{IdempotencyKey, SessionId, SubmitTurn, TurnId, TurnState};
 use std::collections::{HashMap, VecDeque};
 

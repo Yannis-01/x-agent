@@ -1,4 +1,4 @@
-use codeagent_plugin_tool_execution::ToolCatalog;
+use codeagent_plugin_tool_runtime::ToolCatalog;
 use codeagent_tutorial_greet_tool::{GreetToolConfig, GreetToolPlugin};
 use cordis_rs::Runtime;
 use tokio::runtime::Handle;
@@ -19,7 +19,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let fiber = context.plugin(GreetToolPlugin, config).await?;
-    let catalog = context.lookup_service::<ToolCatalog>()?;
+    let catalog = context.get::<ToolCatalog>()?.trace(context.clone()).original().clone();
     let input = serde_json::json!({"name": name}).to_string();
     let result = catalog.invoke("greet", input);
     fiber.dispose().await?;

@@ -22,7 +22,7 @@ async fn retirement_stops_forwarding_samples_without_changing_the_completed_writ
         .activate(&ctx, StorageTelemetryPlugin, Some(sink))
         .await
         .unwrap();
-    let service = ctx.lookup_service::<StorageTelemetryService>().unwrap();
+    let service = ctx.get::<StorageTelemetryService>().unwrap().trace(ctx.clone()).original().clone();
     service.record(Duration::ZERO, WriteTransactionOutcome::Ok);
     assert_eq!(recorded.load(Ordering::SeqCst), 1);
     activation.deactivate().await.unwrap();

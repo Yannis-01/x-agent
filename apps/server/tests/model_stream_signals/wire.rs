@@ -1,7 +1,6 @@
 //! 使用真实回环 HTTP/1.1 和 WebSocket 读取事件帧。
 
 use super::DEADLINE;
-use core_contracts::sse_event::parse_event_cursor;
 use futures_util::StreamExt;
 use serde_json::Value;
 use std::net::SocketAddr;
@@ -71,19 +70,17 @@ impl SseFrame {
         self.properties()["sessionID"].as_str()
     }
 
-    pub fn durable_id(&self) -> &str {
-        let id = self.id.as_deref().expect("持久事件必须携带 SSE id");
-        assert_eq!(self.body["id"], id);
-        assert!(parse_event_cursor(id).is_some(), "无效的总线游标 {id}");
-        id
+    pub fn notification_id(&self) -> &str {
+        self.body["id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .expect("会话事实通知必须携带诊断 ID")
     }
 
     pub fn assert_fact(&self, fact: &Value) {
-        self.durable_id();
+        assert!(self.id.is_none(), "会话事实通知不得发出 SSE id");
+        self.notification_id();
         assert_eq!(self.body["type"], self.kind);
-        assert_eq!(self.body["sourceID"], fact["event_id"]);
-        let source = self.body["sourceSequence"].as_str().unwrap();
-        assert!(source.parse::<u64>().is_ok_and(|sequence| sequence > 0));
         for (property, field) in [
             ("eventID", "event_id"),
             ("sessionID", "session_id"),

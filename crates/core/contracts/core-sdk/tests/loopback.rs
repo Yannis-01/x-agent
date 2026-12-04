@@ -1,19 +1,13 @@
 //! 使用真实回环连接验证 SDK 和现有 Axum 路由之间的契约。
 
-use codeagent_plugin_sdk_integration::sse_event_bus::{
-    EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
-};
-use codeagent_plugin_session_management::storage::{
-    EventBacklogConfig, SqliteEventBacklog, SqliteStore,
-};
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use codeagent_plugin_plugin_framework::BuiltinRuntime;
+use codeagent_plugin_session_management::storage::SqliteStore;
 use core_bootstrap::ServerState;
 use core_contracts::{CreateSession, EventCursor, ResumeTurn, SessionId, SubmitTurn, TurnState};
 use core_sdk::{Client, ClientError, SubscriptionTransport};
 use std::{
     net::SocketAddr,
     process::{Command, Output},
-    sync::Arc,
     time::Duration,
 };
 use tokio::{net::TcpListener, task::JoinHandle};
@@ -23,7 +17,7 @@ struct TestServer {
     store: SqliteStore,
     state: ServerState,
     task: JoinHandle<()>,
-    _runtime: Runtime,
+    _runtime: BuiltinRuntime,
 }
 
 impl TestServer {
@@ -31,27 +25,11 @@ impl TestServer {
         let store = SqliteStore::open_in_memory().unwrap();
         let mut state = ServerState::with_storage(store.clone());
         state.auth_token = Some("test-device-token".into());
-        let runtime = Runtime::new(tokio::runtime::Handle::current());
-        let context = runtime.context();
-        let bus = context
-            .spawn(
-                PreparedPlugin::prepare(
-                    SseEventBusPlugin,
-                    SseEventBusConfig {
-                        event_service: Arc::new(SqliteEventBacklog::new(
-                            store.clone(),
-                            EventBacklogConfig::default(),
-                        )),
-                        options: EventBusOptions::default(),
-                        source: Some(Arc::new(store.clone())),
-                    },
-                )
-                .unwrap(),
-            )
+        let mut runtime = BuiltinRuntime::new();
+        let bus = core_bootstrap::mount_sse_event_bus(&mut runtime, &store)
             .await
             .unwrap();
-        bus.ready().await.unwrap();
-        state.bind_sse_event_bus(context.lookup_service().unwrap());
+        state.bind_sse_event_bus(bus);
         let router = core_bootstrap::router(state.clone());
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

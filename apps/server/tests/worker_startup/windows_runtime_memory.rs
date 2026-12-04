@@ -1,5 +1,6 @@
 //! 从签名原生进程到正式 Turn 接纳和模型请求，验证检索范围及选版。
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::{
     http::http,
     runtime_lifecycle::{LAUNCHER, assert_applied, confirmed_body, manage, snapshot},

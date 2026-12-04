@@ -103,6 +103,7 @@ pub struct ServerState {
     session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
     pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
     pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
+    pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
@@ -114,7 +115,7 @@ pub struct ServerState {
     pub(crate) managed_memory: Option<Arc<codeagent_plugin_memory_management::MemoryService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
-    sse_event_bus: Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>>,
+    sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
@@ -156,6 +157,7 @@ impl ServerState {
             session_artifacts: None,
             file_system: None,
             storage_service: None,
+            tool_runtime: None,
             session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,
@@ -392,7 +394,7 @@ impl ServerState {
     /// 绑定 SSE 事件总线服务（经 Cordis 组件装配发布）。
     pub fn bind_sse_event_bus(
         &mut self,
-        service: Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>,
+        service: Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
     ) {
         self.sse_event_bus = Some(service);
     }
@@ -400,7 +402,7 @@ impl ServerState {
     /// SSE 事件总线服务句柄；未装配时返回 `None`。
     pub(crate) fn sse_event_bus(
         &self,
-    ) -> Option<Arc<sdk_integration_contracts::services::sse_event::SseEventBusService>> {
+    ) -> Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>> {
         self.sse_event_bus.clone()
     }
 
@@ -429,7 +431,7 @@ impl ServerState {
 
     pub(crate) fn lock_app(
         &self,
-    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
+    ) -> Result<codeagent_plugin_agent_runtime::v1::application::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.lock(),
             None => self
@@ -442,7 +444,7 @@ impl ServerState {
 
     pub(crate) fn try_lock_app(
         &self,
-    ) -> Result<agent_runtime_contracts::services::AppGuard<'_>, AppAccessError> {
+    ) -> Result<codeagent_plugin_agent_runtime::v1::application::AppGuard<'_>, AppAccessError> {
         match &self.managed_app {
             Some(service) => service.try_lock(),
             None => self

@@ -88,6 +88,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             parent_agent_id: agent_options.parent_agent_id.clone(),
             agent_name: agent_options.agent_name.clone(),
             agent_type: agent_options.agent_type.clone(),
+            source: agent_options.source.clone(),
             system_prompt: agent_options.system_prompt.clone(),
             extras: agent_options.extras.clone(),
             model: agent_options.model.clone().expect("normalized model"),

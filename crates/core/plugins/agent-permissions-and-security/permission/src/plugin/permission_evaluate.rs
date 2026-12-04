@@ -69,6 +69,8 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<SessionService>()
             .optional::<SessionMetaService>()
             .optional::<model_access_contracts::services::ModelProviderService>()
+            // 工具运行时是可选依赖：挂载后登记 plan 模式的两个工具。
+            .optional::<tool_execution_contracts::ToolRuntimeService>()
     }
     async fn apply(
         &self,
@@ -299,8 +301,24 @@ impl Plugin for PermissionEvaluatePlugin {
             .options(ListenerOptions::global()),
         )
         .map_err(std::io::Error::other)?;
-        // plan 模式的两个工具 EnterPlanMode / ExitPlanMode 已在 plan_mode_tools 里实现，不需要审批；
-        // TODO(plan 模式工具)：等工具运行时发布工具注册服务后，在这里用同一个会话权限状态对象注册它们。
+        // plan 模式的两个工具 EnterPlanMode / ExitPlanMode 由权限插件提供，不需要审批。
+        // 工具运行时已挂载并且装配方传入了它的授权范围时，把两个工具登记到工具运行时；
+        // 两个工具和权限判断使用同一个会话权限状态对象。
+        if let (Ok(runtime), Some(scope)) = (
+            ctx.service_snapshot::<tool_execution_contracts::ToolRuntimeService>(),
+            config.tool_scope.clone(),
+        ) {
+            let plan_tools = crate::permission_evaluate::plan_mode_tools::PlanModeTools::new(
+                shared_sessions.clone(),
+            );
+            crate::permission_evaluate::plan_mode_tools::register(
+                &ctx,
+                &runtime,
+                &scope,
+                &plan_tools,
+            )
+            .map_err(std::io::Error::other)?;
+        }
         // 监听工具运行时的 tool.execute.before：每次工具调用执行前做一次权限判断。
         // 判断为允许或拒绝时直接给出结论；判断为询问时交给工具运行时发起 tool.execute.ask，
         // 由审批插件等待用户回复。

@@ -2,7 +2,7 @@
 
 本章原属 [Rust Cordis Tutorial](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-tutorial.md) 的第七章。示例代码依赖本仓的 `ToolCatalog`，因此随宿主仓库维护。它把前六章的服务调用方式用于 CodeAgent 已有的 `ToolCatalog`：注册一个 `plan_file_review` 工具，输入文件路径，返回一条检查计划。用直接调用验证目录发布、参数处理和卸载，接着再把这些职责放回应用装配中。
 
-可运行示例在 [cordis_tutorial.rs](../../crates/core/plugins/tools-and-extensions/tool-execution/examples/cordis_tutorial.rs)。命令不调用模型，也不需要 API Key。
+可运行示例在 [cordis_tutorial.rs](../../crates/core/plugins/tools-and-extensions/tool-runtime/examples/cordis_tutorial.rs)。命令不调用模型，也不需要 API Key。
 
 ## 7.1 注册工具描述和处理函数
 
@@ -77,14 +77,14 @@ let client = root.plugin(ToolClient, ()).await?; // 启动依赖目录的调用�
 assert_eq!(client.ready().await?.state, FiberState::Active);
 assert!(client.dispose().await?.cleanup_failures.is_empty());
 assert!(provider.dispose().await?.cleanup_failures.is_empty()); // 提供方退出时撤回服务
-assert!(root.lookup_service::<ToolCatalog>().is_err()); // 确认运行时已找不到工具目录
+assert!(root.get::<ToolCatalog>().is_err()); // 确认运行时已找不到工具目录
 println!("tool catalog removed");
 ```
 
 `ToolCatalogPlugin` 发布启动时装配好的目录。调用方结束后，再卸载提供方，最后确认发布目录中已经找不到该服务。
 
 ```powershell
-cargo run --locked -p codeagent-plugin-tool-execution --example codeagent_cordis_tutorial
+cargo run --locked -p codeagent-plugin-tool-runtime --example codeagent_cordis_tutorial
 ```
 
 ```text
@@ -98,6 +98,6 @@ chapter 7: passed
 
 接入完整应用时，工具向模型暴露的目录、会话权限和实际执行路由还需要由应用连接。当前示例验证了 `ToolCatalog` 的直接调用；任意新插件工具自动进入模型目录的进度见 [CORDIS-FU-003](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-followups.md)。真正执行文件或其他副作用前，应接入应用已有的 Gateway 和审批流程。
 
-项目内的业务入口放在 `src/plugin.rs`，通过 crate 根重新导出公共类型；生命周期回归放在 `tests/plugin.rs`。可以从 [ToolCatalogPlugin](../../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin.rs)、[ToolGatewayPlugin](../../crates/core/plugins/tools-and-extensions/tool-execution/src/plugin/gateway.rs) 和 [目录与依赖边界](../plugin-boundaries.md) 继续看实际装配。
+项目内的业务入口放在 `src/plugin.rs`，通过 crate 根重新导出公共类型；生命周期回归放在 `tests/plugin.rs`。可以从 [ToolCatalogPlugin](../../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin.rs)、[ToolGatewayPlugin](../../crates/core/plugins/tools-and-extensions/tool-runtime/src/plugin/gateway.rs) 和 [目录与依赖边界](../plugin-boundaries.md) 继续看实际装配。
 
 Cordis 本身的 Plugin、Effect、Service、Event、Config 和 Loader 用法见 [Rust Cordis Tutorial](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-tutorial.md)，按任务查阅 [Rust Cordis API 参考](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/rust-cordis-api/index.html)。

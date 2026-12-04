@@ -70,7 +70,7 @@
 先运行相关 crate 或测试套件。例如，工具插件的生命周期使用以下现有套件验证；其他能力选择对应套件：
 
 ```powershell
-cargo test --locked -p codeagent-plugin-tool-execution --test plugin
+cargo test --locked -p codeagent-plugin-tool-runtime --test plugin
 ```
 
 Rust 变更提交前，先执行[目录、描述符、依赖边界和测试布局门禁](developer-guide.md#51-rust-提交基础门禁)，再从仓库根目录逐条执行并检查退出码：
@@ -86,11 +86,14 @@ cargo test --workspace --all-targets --locked
 
 | 修改范围 | 增加的验证 |
 |---|---|
-| Cordis 依赖升级 | 核对发布标签与锁定提交，重跑受影响插件、应用接线和恢复场景；框架接口或行为变更在 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成回归和 API 文档更新 |
+| Cordis 依赖升级 | 核对上游默认分支与锁定提交，重跑受影响插件、应用接线和恢复场景；框架接口或行为变更在 [CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成回归和 API 文档更新 |
+| 契约仓依赖升级 | 核对 CodeAgentContracts 默认分支与锁定提交。先确认仓库读权限，再运行 `cargo update -p core-contracts` 和 `cargo check --locked --workspace --all-targets`，确认依赖图只有一份 `cordis-rs` |
 | Web 或公共协议 | Node 测试、受影响的 Schema 和协议测试；UI 行为使用本次服务端产物执行真实浏览器场景 |
 | Worker 或 WASI | 包校验、角色绑定、调用、取消、故障和实际宿主回收 |
 | 数据或恢复 | 迁移、事务、重启恢复、事件一致性和未知副作用处理 |
 | 在线替换 | 活动调用版本、后续路由、失败候选和版本冲突 |
+
+CodeAgentContracts 使用 `https://gitcode.com/rit-cac/CodeAgentContracts.git` 作为 Cargo 依赖地址。若执行机只配置了 AtomGit 的 SSH 读权限，在执行机的 Git 拉取环境中为该仓库配置精确的 `insteadOf` 映射，指向 `ssh://git@atomgit.com/rit-cac/CodeAgentContracts.git`。使用该执行身份验证 `git ls-remote` 能读取默认分支后，再刷新 Cargo 依赖。
 
 每项任务都须按根目录 `AGENTS.md` 审查本任务及涉及范围内的持久化内容，纯文档与规则修改同样适用。检查过期或重复的测试、夹具、临时脚本、输出、快照、报告、缓存、备份及被替代的文档；确认用途后清理。删除测试前确认行为已移除或仍有有效回归覆盖，删除备份和证据前确认已无恢复、验收或未关闭跟进项的需要。用途不明或属于其他未完成工作的内容保留并说明原因。
 

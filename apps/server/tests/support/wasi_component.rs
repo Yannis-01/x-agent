@@ -1,5 +1,6 @@
 //! 单元与本机集成测试共享的已签名 WASI 组件夹具。
 
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::{PluginManifest, zip_signing_payload};
 use ed25519_dalek::{Signer, SigningKey};
 use external_wire::worker::InvokeResponse;
