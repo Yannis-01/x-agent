@@ -18,6 +18,8 @@ mod builtin_persistence;
 mod checkpoint_key;
 #[path = "cli/command_host.rs"]
 mod command_host;
+#[path = "cli/headless.rs"]
+mod headless;
 #[path = "cli/install_plugin.rs"]
 mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
@@ -406,7 +408,7 @@ async fn run(
         print_usage(sdk_mode);
         return Ok(());
     };
-    run_service(options, sdk_mode, resident_mode, feature_flags).await
+    run_service(options, sdk_mode, resident_mode, feature_flags, None).await
 }
 
 fn print_usage(sdk_mode: bool) {
@@ -432,6 +434,7 @@ async fn run_service(
     sdk_mode: bool,
     resident_mode: bool,
     feature_flags: Option<FeatureFlagStartupFactory>,
+    headless: Option<headless::Hook>,
 ) -> io::Result<()> {
     let Options {
         data_dir,
@@ -492,7 +495,7 @@ async fn run_service(
     let bearer = if let Some(token) = token {
         // 调用方指定的令牌直接作为 HTTP Bearer 令牌，不进入日志。
         Ok(token)
-    } else if managed.is_some() || sdk_mode || resident_mode {
+    } else if managed.is_some() || sdk_mode || resident_mode || headless.is_some() {
         service_manager::launch::bearer()
     } else {
         env::var("CODEAGENT_BEARER_TOKEN")
@@ -738,11 +741,33 @@ async fn run_service(
         service.worker_executor_fingerprint(),
     );
     let gateway = WorkerTextGateway::new(gateway, native_worker);
-    if sdk_mode {
+    let halted = match headless {
+        Some(hook) => {
+            // 无头模式只借用已装配的运行时提交一次对话，结束后由它触发停机。
+            let (halt, halted) = tokio::sync::oneshot::channel();
+            let runtime = service.agent_runtime()?;
+            let address = service.local_addr()?;
+            tokio::spawn(headless::drive(runtime, address, hook, halt));
+            Some(halted)
+        }
+        None => None,
+    };
+    if halted.is_some() {
+        // 无头模式不输出监听地址，标准输出只留给命令结果。
+    } else if sdk_mode {
         service.enable_sdk_ready();
     } else {
         println!("CodeAgent listening on http://{}", service.local_addr()?);
     }
+    let stop = async move {
+        match halted {
+            Some(halted) => tokio::select! {
+                () = stop => {}
+                _ = halted => {}
+            },
+            None => stop.await,
+        }
+    };
     observability.ready();
     let serve = async {
         // 各模式均持有完整的服务状态，只将实际选中的服务循环放入堆中。

@@ -23,3 +23,18 @@ CLI 框架中的命令 SHALL 对应支持的命令清单，并且只适配其他
 
 - WHEN 用户运行 plugin validate 而没有给出包路径
 - THEN 命令以参数错误结束，退出码为 1
+
+#### Scenario: One prompt runs and prints its reply
+
+- WHEN 用户运行 -p 或 --print 并给出提示词
+- THEN 命令提交一条提示词，等待运行结束，把模型回复写到标准输出并退出；正常结束时退出码为 0
+
+#### Scenario: A run without a reply fails
+
+- WHEN 运行结束但没有产生回复
+- THEN 原因写到 stderr，退出码为 2
+
+#### Scenario: A prompt is required
+
+- WHEN 用户运行 -p 或 --print 而没有给出提示词
+- THEN 命令以参数错误结束，退出码为 1

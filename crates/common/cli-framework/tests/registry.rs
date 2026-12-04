@@ -230,3 +230,19 @@ async fn sdv_closing_only_the_registration_scope_rejects_cached_entries() {
     assert!(entry.validate(&root, &intent).is_err());
     assert!(entry.execute(&root, &intent).await.is_err());
 }
+
+#[tokio::test]
+async fn sdv_root_flag_can_carry_one_value() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let registry = registry(&root).await;
+    let print = CommandSpec::flag("test.print", &["--print", "-p"], "Print a reply")
+        .with_positional("prompt", "The prompt", true);
+    let _group = root.plugin(GroupPlugin, vec![print]).await.unwrap();
+    for args in [["-p", "hello"], ["--print", "hello"]] {
+        let parsed = parse(&root, &args).unwrap();
+        assert_eq!(parsed.intent.id, "test.print");
+        assert_eq!(parsed.intent.positionals["prompt"], "hello");
+    }
+    assert!(parse(&root, &["-p"]).is_err());
+}

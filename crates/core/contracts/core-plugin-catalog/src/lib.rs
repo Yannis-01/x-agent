@@ -304,6 +304,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "cli_headless_commands",
+        domain: "interfaces-and-services",
+        directory: "crates/core/plugins/interfaces-and-services/cli-headless-commands",
+        crate_name: Some("codeagent_plugin_cli_headless_commands"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "cli_serve_commands",
         domain: "interfaces-and-services",
         directory: "crates/core/plugins/interfaces-and-services/cli-serve-commands",

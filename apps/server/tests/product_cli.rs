@@ -150,6 +150,12 @@ fn sdv_product_cli_process() {
     let output = invoke(&["Plugin", "validate", "apps/server/Cargo.toml"]);
     assert_eq!(output.status.code(), Some(1));
 
+    // -p/--print needs a prompt; running one starts the service, which the unit tests cover with a fake host.
+    for args in [vec!["-p"], vec!["--print"], vec!["-p", " "]] {
+        let output = invoke(&args);
+        assert_eq!(output.status.code(), Some(1), "{args:?}");
+    }
+
     let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
         .arg("--help")
         .output()
