@@ -529,7 +529,7 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup-windows.signin
 
 TUI 包安装公开命令 `bin/codeagent` 和独立 CodeAgentTUI 的可执行文件 `bin/tui/codeagent-tui`。Windows 文件名带 `.exe`。启动器由 Core 编译，TUI 应用由 CodeAgentTUI 编译。签名清单的 `revision` 和 `tui_revision` 记录两个源码提交。Core 更新包中的 `bin/codeagent-tui` 用于调试。
 
-在 Windows、Linux 或 macOS 的原生构建机上检出两个仓库，在 Core 根目录构建归档。签名和验证使用前文的发行签名流程。`verify --smoke` 在临时目录解包，验证版本输出并检查 `codeagent` 是否向安装目录中的 TUI 转交会话参数。
+在 Windows、Linux 或 macOS 的原生构建机上检出两个仓库，在 Core 根目录构建归档。启动器使用 Rust stable，TUI 应用使用其检出目录声明的工具链。签名和验证使用前文的发行签名流程。`verify --smoke` 在临时目录解包，验证版本输出并检查 `codeagent` 是否向安装目录中的 TUI 转交会话参数。
 
 ```sh
 python -B scripts/release.py build --tui-workspace ../CodeAgentTUI --plugin-public-keys ../release-keys/plugin-public-keys.json --output ../release-dist/codeagent-tui.zip

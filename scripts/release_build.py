@@ -42,7 +42,7 @@ def rust_identity(verbose_version):
 
 
 def native_identity():
-    return rust_identity(command_output("rustc", "-vV"))
+    return rust_identity(command_output("rustc", "+stable", "-vV"))
 
 
 def package_name(package_id):
@@ -82,7 +82,7 @@ def cargo_artifacts(messages, targets=TARGET_PACKAGES):
 def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None):
     targets = TARGET_PACKAGES | UPDATE_TOOL_PACKAGES if with_update_tools else TARGET_PACKAGES
     binaries = compile_binaries(ROOT, target, targets, offline, release_environment(roots, revision, build_time, version),
-                                target_root / "cargo" if target_root is not None else None)
+                                target_root / "cargo" if target_root is not None else None, toolchain="stable")
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
     return {f"bin/{name}{suffix}": path for name, path in binaries.items()}
 
@@ -94,9 +94,12 @@ def release_environment(roots, revision, build_time, version):
             "CODEAGENT_BUILD_TIME": build_time}
 
 
-def compile_binaries(workspace, target, targets, offline, environment, target_dir):
-    command = ["cargo", "build", "--release", "--locked", "--target", target,
-               "--message-format=json-render-diagnostics"]
+def compile_binaries(workspace, target, targets, offline, environment, target_dir, *, toolchain=None):
+    command = ["cargo"]
+    if toolchain is not None:
+        command.append(f"+{toolchain}")
+    command.extend(("build", "--release", "--locked", "--target", target,
+                    "--message-format=json-render-diagnostics"))
     if offline:
         command.append("--offline")
     for package_name_value in dict.fromkeys(targets.values()):
@@ -185,9 +188,12 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
                       "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
         else:
             launcher = compile_binaries(ROOT, target, {"codeagent": "codeagent-core"}, offline,
-                                        release_environment(roots, revision, build_time, version), target_root / "cargo")
+                                        release_environment(roots, revision, build_time, version),
+                                        target_root / "cargo", toolchain="stable")
+            tui_environment = dict(os.environ)
+            tui_environment.pop("RUSTUP_TOOLCHAIN", None)
             tui = compile_binaries(tui_workspace, target, {"codeagent-tui": "codeagent-tui"}, offline,
-                                   dict(os.environ), target_root / "tui-cargo")
+                                   tui_environment, target_root / "tui-cargo")
             entry, body = tui_executable_names(target)
             assets = {entry: launcher["codeagent"], body: tui["codeagent-tui"]}
         current_revision, current_status = source_state()
