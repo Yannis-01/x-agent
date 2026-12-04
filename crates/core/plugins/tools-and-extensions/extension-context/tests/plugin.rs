@@ -17,11 +17,10 @@ use context_management_contracts::context::context_attachments::{
     ContextAttachmentsApi, SessionWriteError, StaticAttachmentProvider,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::pending_deps::ModelId;
 use context_management_contracts::session::Message;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility};
-use core_contracts::SessionId;
+use core_contracts::{ModelRef, SessionId};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -263,7 +262,10 @@ fn request_context() -> AttachmentContext {
         collect_type: CollectType::TurnStart,
         messages: Vec::new(),
         context_window: 0,
-        model: ModelId("test-model".into()),
+        model: ModelRef {
+            provider_id: "test-provider".into(),
+            model_id: "test-model".into(),
+        },
     }
 }
 

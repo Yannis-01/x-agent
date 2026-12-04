@@ -577,7 +577,13 @@ async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
         SkillCatalog::load(&SkillConfig::new(user.path(), project.path())).unwrap(),
     ));
     let sync = Arc::new(codeagent_plugin_skill_management::SkillSlashSync::new());
-    sync.sync(&registry, &catalog);
+    // The synchroniser registers from a snapshot taken off the async runtime,
+    // the same way the plugin does on startup.
+    if let Some(skills) =
+        codeagent_plugin_skill_management::SkillSlashSync::snapshot(catalog.clone()).await
+    {
+        sync.sync(&registry, &catalog, skills);
+    }
     state.bind_skills(catalog.clone());
     (
         router(state),
@@ -813,7 +819,6 @@ fn duplicate_slash_registration_is_a_conflict() {
 
 use crate::device_credentials::{DeviceCredentials, DeviceCredentialsPlugin, TokenScope};
 use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
-use cordis_rs::Service;
 use std::time::Duration;
 
 /// 挂载设备凭据服务并签发一枚只读令牌。返回的结构体必须比使用它的 `ServerState`

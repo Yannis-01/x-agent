@@ -102,6 +102,8 @@ pub struct ServerState {
     pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
     pub(crate) tool_assembly: Option<crate::service::ToolAssembly>,
+    /// 挂载的 `Skill` 工具和上下文注入插件，退役时倒序卸载。
+    pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
     pub(crate) subprocess_host:
         Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
@@ -117,6 +119,9 @@ pub struct ServerState {
         Option<Arc<skill_command_contracts::SlashCommandRegistryService>>,
     pub(crate) managed_skills: Option<Arc<skill_command_contracts::SkillCatalogService>>,
     pub(crate) managed_commands: Option<Arc<skill_command_contracts::CommandCatalogService>>,
+    /// 上下文附件服务。上下文注入把可用资产清单登记为它的静态附件段。
+    pub(crate) context_attachments:
+        Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
     sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
@@ -161,6 +166,7 @@ impl ServerState {
             storage_service: None,
             tool_runtime: None,
             tool_assembly: None,
+            skill_command_assembly: None,
             subprocess_host: None,
             session_export: None,
             recovery_evidence: None,
@@ -172,6 +178,7 @@ impl ServerState {
             managed_slash_commands: None,
             managed_skills: None,
             managed_commands: None,
+            context_attachments: None,
             reapprovals: Default::default(),
             transients: Default::default(),
             sse_event_bus: None,
@@ -234,6 +241,13 @@ impl ServerState {
         service: Arc<skill_command_contracts::CommandCatalogService>,
     ) {
         self.managed_commands = Some(service);
+    }
+
+    pub(crate) fn bind_context_attachments(
+        &mut self,
+        service: Arc<context_management_contracts::context::service::ContextAttachmentsService>,
+    ) {
+        self.context_attachments = Some(service);
     }
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {

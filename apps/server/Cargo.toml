@@ -278,3 +278,6 @@
 
 [ "dev-dependencies"."model-access-contracts" ]
 "workspace" = true
+
+[ "dev-dependencies"."tool-execution-contracts" ]
+"workspace" = true

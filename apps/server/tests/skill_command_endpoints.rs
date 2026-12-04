@@ -88,6 +88,18 @@ async fn request(
 struct Running {
     address: SocketAddr,
     serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// 服务启动后装配好的工具运行时。`LocalService` 在开始监听时被消费，
+    /// 所以要在那之前取出。查询工具需要一个由权限签发者创建的访问策略，
+    /// 因此签发者和服务句柄都要保留；两者都由 `Arc` 组成，服务运行期间一直有效。
+    tool_runtime: Option<(
+        std::sync::Arc<tool_execution_contracts::ToolRuntimeService>,
+        std::sync::Arc<tool_execution_contracts::ToolAuthority>,
+    )>,
+    /// 服务启动后装配好的上下文附件服务。可用资产的清单登记为它的一个
+    /// 静态附件段，测试通过它确认清单确实进入了请求。
+    attachments: Option<
+        std::sync::Arc<context_management_contracts::context::service::ContextAttachmentsService>,
+    >,
     /// 服务的可写数据目录（状态文件、数据库）。
     data: tempfile::TempDir,
     /// 项目级目录来自 `std::env::current_dir()`。服务从当前目录推导
@@ -148,6 +160,12 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
         .await
         .unwrap();
     let address = service.local_addr().unwrap();
+    let tool_runtime = service
+        .tool_runtime()
+        // The handle sits behind an `Arc`, so its fields are cloned rather
+        // than moved out; both are `Arc`s themselves, so this is cheap.
+        .map(|handle| (handle.service.clone(), handle.authority.clone()));
+    let attachments = service.context_attachments();
     let serve = tokio::spawn(service.serve_until(pending()));
     // 等监听器开始接受连接后再发第一个请求。
     for _ in 0..50 {
@@ -163,6 +181,8 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
         _project: project,
         _serial,
         serve,
+        tool_runtime,
+        attachments,
     }
 }
 
@@ -384,6 +404,95 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
     assert!(
         !state.contains("persist-me"),
         "re-enabling must remove the skill from the disabled set: {state}"
+    );
+    server.serve.abort();
+}
+
+/// 启动真实的服务，确认 agent 调用技能或命令所依赖的两个入口已经接通：
+/// `Skill` 工具注册在工具运行时里，模型能发现并调用它。
+#[tokio::test]
+async fn the_server_registers_the_skill_tool_at_startup() {
+    // Listing the registered tools needs an access policy, which only the
+    // authority that issued the registrations can mint.
+    use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolSchemaQuery};
+    let server = start(SERIAL.lock().await).await;
+    let (runtime, authority) = server
+        .tool_runtime
+        .expect("the server assembles a tool runtime");
+    let caller = authority
+        .caller("skill-command-smoke".into(), "session".into(), Vec::new())
+        .expect("the authority mints a caller");
+    let access = ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default())
+        .expect("the authority accepts the root scope");
+    let listed = runtime
+        .schemas(&ToolSchemaQuery::new(access))
+        .expect("the registered tools can be listed");
+    let names: Vec<String> = listed
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.as_str().to_owned())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "Skill"),
+        "the Skill tool must be registered at startup; registered tools: {names:?}"
+    );
+    server.serve.abort();
+}
+
+/// 启动真实的服务，确认可用资产的清单进入了每次请求：上下文注入把它
+/// 登记为附件服务的一个静态附件段，模型据此发现可以调用哪些技能和命令。
+#[tokio::test]
+async fn the_server_puts_the_available_assets_into_every_request() {
+    use context_management_contracts::context::context_attachments::{
+        AttachmentContext, AttachmentType, CollectType, ContextAttachmentsApi,
+    };
+    use core_contracts::SessionId;
+
+    let server = start(SERIAL.lock().await).await;
+    // Give the catalogue something to list. The catalogues rescan on every
+    // query, so a skill written after startup is picked up without a restart.
+    let skills = server.user_skills_dir();
+    std::fs::create_dir_all(skills.join("deploy")).unwrap();
+    std::fs::write(
+        skills.join("deploy").join("SKILL.md"),
+        "---\nname: deploy\ndescription: Ship the workspace\n---\nRun the deploy.\n",
+    )
+    .unwrap();
+    // The skill catalogue registers a new asset with the slash registry on
+    // its next poll, which runs once a second, and the listing is built from
+    // the registry. Wait for that poll before reading the listing.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let attachments = server
+        .attachments
+        .expect("the server assembles the context attachments service");
+    let request = AttachmentContext {
+        session_id: SessionId::from("skill-command-smoke"),
+        collect_type: CollectType::TurnStart,
+        messages: Vec::new(),
+        context_window: 0,
+        model: core_contracts::ModelRef {
+            provider_id: "test-provider".into(),
+            model_id: "test-model".into(),
+        },
+    };
+    let listing = attachments
+        .api
+        .static_attachments(&request)
+        .into_iter()
+        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
+        .map(|attachment| {
+            attachment
+                .content
+                .downcast_ref::<String>()
+                .cloned()
+                .expect("the skill listing carries text")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        listing.contains("`/deploy`: Ship the workspace"),
+        "the listing must describe the installed skill; got: {listing:?}"
     );
     server.serve.abort();
 }
