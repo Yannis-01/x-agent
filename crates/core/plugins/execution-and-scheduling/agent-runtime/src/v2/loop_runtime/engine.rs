@@ -163,6 +163,7 @@ impl LoopEngine {
             turn: ctx.current_turn().clone(),
             turn_count: ctx.turns().len(),
             tool_call_count: ctx.current_turn.tool_calls.len(),
+            error: None,
         };
         let result = self
             .plugin_ctx
