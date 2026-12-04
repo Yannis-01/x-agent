@@ -3,6 +3,7 @@
 #[path = "tests/workspace_settings.rs"]
 mod workspace_settings;
 
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::{LocalService, startup::TrustedStartupPlugins};
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;

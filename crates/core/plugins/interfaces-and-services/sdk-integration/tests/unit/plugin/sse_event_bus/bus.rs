@@ -2,7 +2,7 @@
 
 use super::{EventBus, EventBusOptions};
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
-use sdk_integration_contracts::services::sse_event::SseEventBusBackend;
+use super::super::service::SseEventBusBackend;
 
 #[test]
 fn broadcast_is_strictly_ordered_by_sequence() {

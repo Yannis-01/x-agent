@@ -11,7 +11,7 @@ async fn detached_wasm_module_cannot_execute_after_host_generation_retires() {
         .spawn(PreparedPlugin::prepare(WasiHostPlugin, WasmLimits::default()).unwrap())
         .await
         .unwrap();
-    let service = ctx.lookup_service::<WasiHostService>().unwrap();
+    let service = ctx.get::<WasiHostService>().unwrap().trace(ctx.clone()).original().clone();
     let host = service.new_host().unwrap();
     let artifact =
         wat::parse_str(r#"(module (func (export "echo") (param i64) (result i64) local.get 0))"#)
@@ -20,7 +20,7 @@ async fn detached_wasm_module_cannot_execute_after_host_generation_retires() {
 
     assert_eq!(module.invoke_i64("echo", 3).unwrap(), 3);
     handle.dispose().await.unwrap();
-    assert!(ctx.lookup_service::<WasiHostService>().is_err());
+    assert!(ctx.get::<WasiHostService>().is_err());
     assert!(matches!(service.new_host(), Err(HostError::Cancelled)));
     assert!(matches!(
         module.invoke_i64("echo", 3),
