@@ -8,6 +8,7 @@ mod extensions;
 mod handle;
 mod llm_request_invoke;
 mod phases;
+mod session_append_invoke;
 mod stop_state;
 mod tool_execution_invoke;
 

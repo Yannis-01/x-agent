@@ -4,7 +4,9 @@ pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
 
 use crate::AgentRuntime;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use context_management_contracts::context::service::ContextService;
+use context_management_contracts::{
+    context::service::ContextService, session::service::SessionService,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use model_access_contracts::{LlmRuntimeService, inference::LlmRuntimeApi};
 use std::{convert::Infallible, io, sync::Arc};
@@ -31,6 +33,7 @@ impl Plugin for AgentRuntimePlugin {
         InjectSpec::none()
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
+            .optional::<SessionService>()
     }
 
     /// 只实例化 Runtime 并以契约类型发布到当前 Cordis 上下文；代次清理在 `new` 内登记。

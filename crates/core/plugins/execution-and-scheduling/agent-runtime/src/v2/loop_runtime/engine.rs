@@ -144,6 +144,7 @@ impl LoopEngine {
             .await;
         self.take_stop_signal(ctx);
         self.emit_stage(ctx, LoopStage::LoopStart);
+        self.append_user_input(ctx).await;
         loop {
             if !handle.try_open_turn(ctx) {
                 break;

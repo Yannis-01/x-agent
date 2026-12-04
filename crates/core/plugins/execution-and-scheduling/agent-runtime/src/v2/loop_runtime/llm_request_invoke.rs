@@ -1,8 +1,12 @@
-use super::{LoopContext, LoopEngine};
+use super::{
+    LoopContext, LoopEngine,
+    session_append_invoke::{append_completed_block, session_service},
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, ToolResult, UsageSummary,
 };
-use cordis_plugin_sdk::ServiceLookupError;
+use context_management_contracts::session::service::SessionService;
+use cordis_plugin_sdk::{ServiceLookupError, ServiceRef};
 use core_contracts::{
     CallContext, ErrorCategory, ModelFailureDetail, RequestId, SubjectId, TraceId,
 };
@@ -34,10 +38,11 @@ impl LoopEngine {
             }
             Err(error) => return Err((LoopErrorReason::HandlerFailed, error.to_string())),
         };
+        let sessions = session_service(plugin_ctx)?;
         service
             .call_async(|service, _| async move {
                 let api = service.bind(call_context(ctx), None).map_err(prepare_error)?;
-                request_model(ctx, api.as_ref()).await
+                request_model(ctx, api.as_ref(), sessions).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -61,6 +66,7 @@ fn call_context(ctx: &LoopContext) -> CallContext {
 async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
+    sessions: Option<ServiceRef<SessionService>>,
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some(request) = ctx.current_turn.request.take() else {
         return Err((
@@ -87,6 +93,7 @@ async fn request_model(
         Err(error) => return Err(prepare_error(error)),
     };
     let mut chunks = prepared.stream(request);
+    let session_id = ctx.input.session_id.clone();
     let mut tools = BTreeMap::new();
     let mut usage = None;
     let mut attempt = None;
@@ -97,11 +104,13 @@ async fn request_model(
                 tools.clear();
                 usage = None;
             }
-            Chunk::BlockCompleted {
-                block_index,
-                block: block @ ContentBlock::ToolUse { .. },
-            } => {
-                tools.insert(block_index, block);
+            Chunk::BlockCompleted { block_index, block } => {
+                append_completed_block(sessions.as_ref(), &session_id, &block)
+                    .await
+                    .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
+                if matches!(block, ContentBlock::ToolUse { .. }) {
+                    tools.insert(block_index, block);
+                }
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
