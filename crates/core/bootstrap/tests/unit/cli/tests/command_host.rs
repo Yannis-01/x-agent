@@ -17,16 +17,13 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     assemble(
         &mut runtime,
         host,
-        Config {
-            version: "1.2.3",
-            enable_tui: true,
-        },
+        CommandSet::Product("1.2.3"),
         Arc::new(AtomicBool::new(false)),
         &login,
     )
     .await
     .unwrap();
-    assert_eq!(runtime.health_observer().snapshot().active_fibers, 10);
+    assert_eq!(runtime.health_observer().snapshot().active_fibers, 9);
     let login_cli = PluginId::from("identity_and_credentials.platform_login_cli");
     assert_eq!(
         runtime.settled_state(&login_cli).await.unwrap(),
@@ -40,11 +37,6 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
     assert!(registry.find("flag.version").is_some());
     assert!(registry.find("flag.help").is_some());
     assert!(registry.find("serve").is_some());
-    assert!(
-        registry
-            .find(codeagent_plugin_cli_tui_commands::COMMAND_ID)
-            .is_some()
-    );
     assert!(runtime.service::<ServerLaunchService>().is_ok());
     for command in [
         "auth.login",
@@ -69,13 +61,6 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
 #[tokio::test]
 async fn ut_prepare_update_task_remains_synchronous() {
     let args = [OsString::from("--prepare-update-task")];
-    let code = crate::cli::run_main(
-        args.into_iter(),
-        Some(Config {
-            version: "1.2.3",
-            enable_tui: true,
-        }),
-        None,
-    );
+    let code = crate::cli::run_main(args.into_iter(), Some("1.2.3"), None);
     assert_eq!(code, ExitCode::from(2));
 }

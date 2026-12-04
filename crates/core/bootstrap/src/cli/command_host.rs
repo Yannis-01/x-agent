@@ -25,7 +25,9 @@ use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
 };
-use codeagent_plugin_cli_tui_commands::{PLUGIN_ID as TUI_PLUGIN_ID, TuiCommandGroupPlugin};
+use codeagent_plugin_cli_tui_commands::{
+    COMMAND_ID as TUI_COMMAND_ID, PLUGIN_ID as TUI_PLUGIN_ID, TuiCommandGroupPlugin,
+};
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
@@ -44,13 +46,20 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
 mod tests;
 
-#[derive(Clone, Copy)]
-pub(super) struct Config<'a> {
-    pub(super) version: &'a str,
-    pub(super) enable_tui: bool,
+enum CommandSet<'a> {
+    Product(&'a str),
+    Tui,
 }
 
-pub(super) async fn run(args: Vec<OsString>, config: Config<'_>) -> io::Result<u8> {
+pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
+    run_commands(args, CommandSet::Product(version)).await
+}
+
+pub(super) async fn open_tui() -> io::Result<u8> {
+    run_commands(vec![TUI_COMMAND_ID.into()], CommandSet::Tui).await
+}
+
+async fn run_commands(args: Vec<OsString>, commands: CommandSet<'_>) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();
@@ -61,7 +70,7 @@ pub(super) async fn run(args: Vec<OsString>, config: Config<'_>) -> io::Result<u
         Box::pin(assemble(
             &mut runtime,
             host,
-            config,
+            commands,
             draining.clone(),
             &login,
         ))
@@ -115,7 +124,7 @@ pub(super) async fn run(args: Vec<OsString>, config: Config<'_>) -> io::Result<u
 async fn assemble(
     runtime: &mut BuiltinRuntime,
     host: CmdlineHostConfig,
-    config: Config<'_>,
+    commands: CommandSet<'_>,
     draining: Arc<AtomicBool>,
     login: &platform_login::LoginInterruption,
 ) -> io::Result<()> {
@@ -130,6 +139,16 @@ async fn assemble(
                 .with_before_execute_exemptions(PUBLIC_COMMAND_IDS),
         )
         .await?;
+    let CommandSet::Product(version) = commands else {
+        let tui = PluginId::from(TUI_PLUGIN_ID);
+        runtime
+            .mount(tui.clone(), TuiCommandGroupPlugin, ())
+            .await?;
+        if runtime.settled_state(&tui).await? != Some(FiberState::Active) {
+            return Err(io::Error::other("CLI TUI command group did not activate"));
+        }
+        return Ok(());
+    };
     runtime
         .mount_service::<_, ServerLaunchService>(
             ServerLaunchPlugin,
@@ -145,15 +164,6 @@ async fn assemble(
         .await?;
     if runtime.settled_state(&serve).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI serve command group did not activate"));
-    }
-    if config.enable_tui {
-        let tui = PluginId::from(TUI_PLUGIN_ID);
-        runtime
-            .mount(tui.clone(), TuiCommandGroupPlugin, ())
-            .await?;
-        if runtime.settled_state(&tui).await? != Some(FiberState::Active) {
-            return Err(io::Error::other("CLI TUI command group did not activate"));
-        }
     }
     // 插件命令只做适配：校验由插件管理模块的服务完成。
     runtime
@@ -178,7 +188,7 @@ async fn assemble(
         .mount(
             id.clone(),
             FlagCommandGroupPlugin,
-            FlagGroupConfig::new("CodeAgent", config.version),
+            FlagGroupConfig::new("CodeAgent", version),
         )
         .await?;
     if runtime.settled_state(&id).await? != Some(FiberState::Active) {

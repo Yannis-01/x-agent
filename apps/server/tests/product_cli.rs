@@ -180,7 +180,7 @@ fn sdv_product_cli_process() {
 #[test]
 fn sdv_codeagent_dispatches_the_tui_launcher_only_without_arguments() {
     let config = tempfile::tempdir().unwrap();
-    let invoke = |args: &[&str]| {
+    let invoke_product = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_codeagent"))
             .args(args)
             .env("CODEAGENT3_CONFIG_DIR", config.path())
@@ -191,26 +191,27 @@ fn sdv_codeagent_dispatches_the_tui_launcher_only_without_arguments() {
             .output()
             .unwrap()
     };
-    let output = invoke(&[]);
+    let output = invoke_product(&[]);
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains("could not start codeagent-tui"));
 
-    let output = invoke(&["--output-format=json"]);
+    let output = invoke_product(&["--output-format=json"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stdout).contains("no command selected"));
 
-    for (args, text) in [
-        (&["--help"][..], "Open the terminal UI"),
-        (&["--version"][..], env!("CARGO_PKG_VERSION")),
-        (&["serve", "--help"][..], "--config-dir"),
-        (
-            &["plugins", "validate", "--help"][..],
-            "plugin validate <package>",
-        ),
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["--output-format", "json", "--version"][..],
+        &["serve", "--help"][..],
+        &["serve"][..],
+        &["plugins", "validate", "--help"][..],
     ] {
-        let output = invoke(args);
-        assert!(output.status.success(), "{args:?}: {:?}", output.stderr);
-        assert!(String::from_utf8_lossy(&output.stdout).contains(text));
+        let core = invoke(args);
+        let output = invoke_product(args);
+        assert_eq!(output.status, core.status, "{args:?}");
+        assert_eq!(output.stdout, core.stdout, "{args:?}");
+        assert_eq!(output.stderr, core.stderr, "{args:?}");
     }
 }
 

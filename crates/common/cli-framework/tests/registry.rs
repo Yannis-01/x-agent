@@ -44,40 +44,6 @@ async fn sdv_registered_routes_and_aliases() {
 }
 
 #[tokio::test]
-async fn sdv_only_bare_invocation_selects_the_unique_default_route() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let root = runtime.context();
-    let _provider = registry(&root).await;
-    let _group = root
-        .plugin(
-            GroupPlugin,
-            vec![
-                CommandSpec::default_command("test.default", "Default"),
-                CommandSpec::flag("test.version", &["--version"], "Version").as_version(),
-                root_help(),
-                inspect(),
-            ],
-        )
-        .await
-        .unwrap();
-    let duplicate = CommandSpec::default_command("test.duplicate", "Duplicate default");
-    if let Ok(handle) = root.plugin(GroupPlugin, vec![duplicate]).await {
-        assert_ne!(handle.state().state, cordis_plugin_sdk::FiberState::Active);
-    }
-    for (args, id) in [
-        (&[][..], "test.default"),
-        (&["--help"][..], "test.help"),
-        (&["--version"][..], "test.version"),
-        (&["inspect", "show", "item"][..], "test.inspect"),
-    ] {
-        assert_eq!(parse(&root, args).unwrap().intent.id, id);
-    }
-    for args in [&["--output-format=json"][..], &["--"][..], &["tui"][..]] {
-        assert!(parse(&root, args).is_err(), "{args:?}");
-    }
-}
-
-#[tokio::test]
 async fn sdv_unknown_child() {
     let result = InvocationParser::parse(
         &["inspect".into(), "shwo".into(), "x".into()],

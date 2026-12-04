@@ -774,26 +774,16 @@ pub fn main() -> ExitCode {
 
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
-    run_main(
-        env::args_os().skip(1),
-        Some(command_host::Config {
-            version,
-            enable_tui: false,
-        }),
-        None,
-    )
+    run_main(env::args_os().skip(1), Some(version), None)
 }
 
-/// Start the product CLI, opening the terminal client on an invocation without arguments.
+/// Open the TUI on a bare invocation and dispatch explicit CLI arguments as usual.
 pub fn main_with_tui(version: &str) -> ExitCode {
-    run_main(
-        env::args_os().skip(1),
-        Some(command_host::Config {
-            version,
-            enable_tui: true,
-        }),
-        None,
-    )
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() {
+        return command_exit_code(crate::runtime::run(Box::pin(command_host::open_tui())));
+    }
+    run_main(args, Some(version), None)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -804,31 +794,23 @@ pub fn main_with_feature_flag_provider(
 ) -> ExitCode {
     run_main(
         env::args_os().skip(1),
-        version.map(|version| command_host::Config {
-            version,
-            enable_tui: false,
-        }),
+        version,
         Some(Box::new(make_provider)),
     )
 }
 
 fn run_main(
     args: impl Iterator<Item = OsString>,
-    commands: Option<command_host::Config<'_>>,
+    version: Option<&str>,
     feature_flags: Option<FeatureFlagStartupFactory>,
 ) -> ExitCode {
     let args: Vec<_> = args.collect();
     if let Some(code) = prepare_update_task(&args) {
         return ExitCode::from(code);
     }
-    if let Some(config) = command_config(&args, commands) {
-        return match crate::runtime::run(Box::pin(command_host::run(args, config))) {
-            Ok(code) => ExitCode::from(code),
-            Err(error) => {
-                eprintln!("CodeAgent command error: {error}");
-                ExitCode::from(2)
-            }
-        };
+    if let Some(version) = command_version(&args, version) {
+        let result = crate::runtime::run(Box::pin(command_host::run(args, version)));
+        return command_exit_code(result);
     }
     let result = crate::runtime::run(run(args.into_iter(), feature_flags));
     match result {
@@ -836,6 +818,16 @@ fn run_main(
         Err(error) => {
             eprintln!("CodeAgent service error: {error}");
             ExitCode::FAILURE
+        }
+    }
+}
+
+fn command_exit_code(result: io::Result<u8>) -> ExitCode {
+    match result {
+        Ok(code) => ExitCode::from(code),
+        Err(error) => {
+            eprintln!("CodeAgent command error: {error}");
+            ExitCode::from(2)
         }
     }
 }
@@ -849,12 +841,8 @@ pub(crate) async fn dispatch(
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);
     }
-    let config = command_host::Config {
-        version,
-        enable_tui: false,
-    };
-    if let Some(config) = command_config(&args, Some(config)) {
-        return command_host::run(args, config).await;
+    if let Some(version) = command_version(&args, Some(version)) {
+        return command_host::run(args, version).await;
     }
     run(args.into_iter(), None).await.map(|()| 0)
 }
@@ -864,21 +852,16 @@ fn prepare_update_task(args: &[OsString]) -> Option<u8> {
     (first == "--prepare-update-task").then(|| product_releases::prepare_task(rest.iter().cloned()))
 }
 
-fn command_config<'a>(
-    args: &[OsString],
-    config: Option<command_host::Config<'a>>,
-) -> Option<command_host::Config<'a>> {
-    let config = config?;
-    let Some(first) = args.first() else {
-        return config.enable_tui.then_some(config);
-    };
+fn command_version<'a>(args: &[OsString], version: Option<&'a str>) -> Option<&'a str> {
+    let version = version?;
+    let first = args.first()?;
     // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
     if is_legacy_startup(first)
         || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))
     {
         return None;
     }
-    Some(config)
+    Some(version)
 }
 
 fn is_legacy_startup(first: &std::ffi::OsStr) -> bool {

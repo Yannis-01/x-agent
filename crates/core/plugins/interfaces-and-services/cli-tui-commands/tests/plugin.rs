@@ -9,7 +9,7 @@ use codeagent_plugin_cli_tui_commands::{COMMAND_ID, Factory};
 use cordis_plugin_sdk::Runtime;
 
 #[tokio::test]
-async fn tui_registers_and_withdraws_the_default_command() {
+async fn tui_registers_and_withdraws_its_command() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
     let (exit, _requests) = AppExit::channel();
@@ -33,7 +33,10 @@ async fn tui_registers_and_withdraws_the_default_command() {
             .call(|registry, _| registry.find(COMMAND_ID))
             .unwrap()
     };
-    assert_eq!(registered().unwrap().spec().route, CommandRoute::Default);
+    assert!(matches!(
+        registered().unwrap().spec().route,
+        CommandRoute::Subcommand { ref path, .. } if path == &[COMMAND_ID]
+    ));
     group.dispose().await.unwrap();
     assert!(registered().is_none());
 }

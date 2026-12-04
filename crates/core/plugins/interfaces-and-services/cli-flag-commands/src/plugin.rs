@@ -149,7 +149,6 @@ fn help(request: &HelpRequest) -> CommandResult {
 
 fn route_label(spec: &CommandSpec) -> String {
     match &spec.route {
-        CommandRoute::Default => "codeagent".to_owned(),
         CommandRoute::Flag(flags) => flags.join(", "),
         CommandRoute::Subcommand { path, .. } => path.join(" "),
     }
@@ -177,7 +176,6 @@ fn help_entry(spec: &CommandSpec, display: &mut String) -> Value {
         );
     }
     let (path, aliases) = match &spec.route {
-        CommandRoute::Default => (&[][..], &[][..]),
         CommandRoute::Flag(flags) => (
             flags.get(..1).unwrap_or_default(),
             flags.get(1..).unwrap_or_default(),

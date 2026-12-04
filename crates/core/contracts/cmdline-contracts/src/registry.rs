@@ -206,11 +206,6 @@ fn valid_name(name: &str) -> bool {
 
 fn validate_spec(spec: &CommandSpec) -> Result<(), RegistryError> {
     let valid_route = match &spec.route {
-        CommandRoute::Default => {
-            spec.role == CommandRole::Command
-                && spec.positionals.is_empty()
-                && spec.options.is_empty()
-        }
         CommandRoute::Flag(names) => {
             !names.is_empty()
                 && names.iter().enumerate().all(|(index, name)| {
@@ -263,7 +258,6 @@ fn conflict(left: &CommandSpec, right: &CommandSpec) -> bool {
         return true;
     }
     match (&left.route, &right.route) {
-        (CommandRoute::Default, CommandRoute::Default) => true,
         (CommandRoute::Flag(left), CommandRoute::Flag(right)) => {
             left.iter().any(|name| right.contains(name))
         }

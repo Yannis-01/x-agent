@@ -9,7 +9,6 @@ use core_sdk::Client;
 use std::{fmt::Write as _, io};
 
 pub enum Startup {
-    Interactive,
     Help,
     Maintenance,
     New(CreateSession),
@@ -20,24 +19,21 @@ impl Startup {
     pub fn parse(args: &[String]) -> Result<Self> {
         let args: Vec<_> = args.iter().map(String::as_str).collect();
         match args.as_slice() {
-            [] => Ok(Self::Interactive),
-            ["--help" | "-h"] => Ok(Self::Help),
+            [] | ["--help" | "-h"] => Ok(Self::Help),
             ["maintenance"] => Ok(Self::Maintenance),
-            ["new", workspace, profile, title] => Self::new_session(workspace, profile, title),
+            ["new", workspace, profile, title] => {
+                let id = request_id()?;
+                Ok(Self::New(CreateSession {
+                    request_id: id.clone().into(),
+                    idempotency_key: id.into(),
+                    workspace_id: (*workspace).into(),
+                    title: (*title).into(),
+                    config_profile: (*profile).into(),
+                }))
+            }
             ["open", session] if !session.trim().is_empty() => Ok(Self::Open((*session).into())),
             _ => Err("启动参数无效。使用 --help 查看用法。".into()),
         }
-    }
-
-    pub fn new_session(workspace: &str, profile: &str, title: &str) -> Result<Self> {
-        let id = request_id()?;
-        Ok(Self::New(CreateSession {
-            request_id: id.clone().into(),
-            idempotency_key: id.into(),
-            workspace_id: workspace.into(),
-            title: title.into(),
-            config_profile: profile.into(),
-        }))
     }
 }
 

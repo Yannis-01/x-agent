@@ -10,7 +10,7 @@ $localDirectory = Join-Path $projectRoot '.vscode/.local'
 $environmentFile = Join-Path $localDirectory 'server.env'
 
 function Build-Core {
-    param([string[]]$CargoArguments, [string]$BinaryName = 'codeagent-core')
+    param([string[]]$CargoArguments)
 
     $binary = $null
     $previousEncoding = [Console]::OutputEncoding
@@ -18,7 +18,7 @@ function Build-Core {
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         & cargo @CargoArguments | ForEach-Object {
             $event = $_ | ConvertFrom-Json
-            if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq $BinaryName -and $event.executable) {
+            if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq 'codeagent-core' -and $event.executable) {
                 $binary = $event.executable
             } elseif ($event.reason -eq 'compiler-message' -and $event.message.rendered) {
                 [Console]::Error.Write($event.message.rendered)
@@ -29,7 +29,7 @@ function Build-Core {
         [Console]::OutputEncoding = $previousEncoding
     }
     if ($buildExit -eq 0 -and -not $binary) {
-        throw "Cargo did not report the $BinaryName executable."
+        throw 'Cargo did not report the codeagent-core executable.'
     }
     return @{ ExitCode = $buildExit; Executable = $binary }
 }
@@ -38,14 +38,11 @@ try {
     if ($Mode -eq 'cli-build') {
         Push-Location $projectRoot
         try {
-            $cargoArguments = @(
-                'build', '--locked', '-p', 'codeagent-core', '-p', 'agent-client-tui',
-                '--bin', 'codeagent', '--bin', 'codeagent-tui', '--message-format=json'
-            )
+            $cargoArguments = @('build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent-core', '--message-format=json')
             if (-not $env:CARGO_TARGET_DIR) {
                 $cargoArguments += @('--target-dir', (Join-Path $projectRoot 'target/product-cli'))
             }
-            $build = Build-Core -CargoArguments $cargoArguments -BinaryName 'codeagent'
+            $build = Build-Core -CargoArguments $cargoArguments
             if ($build.ExitCode -eq 0) {
                 $pathBytes = [System.Text.Encoding]::UTF8.GetBytes($build.Executable + "`n")
                 $stdout = [Console]::OpenStandardOutput()

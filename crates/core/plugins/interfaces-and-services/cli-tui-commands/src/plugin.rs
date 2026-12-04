@@ -47,7 +47,7 @@ impl Plugin for TuiCommandGroupPlugin {
         let scope = ctx
             .new_resource_group("tui-command")
             .map_err(io::Error::other)?;
-        let command = CommandSpec::default_command(COMMAND_ID, "Open the terminal UI");
+        let command = CommandSpec::subcommand(COMMAND_ID, &[COMMAND_ID], "Open the terminal UI");
         ctx.get::<CommandRegistry>()
             .map_err(io::Error::other)?
             .call(|registry, _| registry.register_group(&scope, vec![command], realm))
@@ -60,7 +60,7 @@ struct TuiCommand(GenerationCancellation);
 
 impl CommandGroupBackend for TuiCommand {
     fn validate(&self, intent: &CommandIntent) -> Result<(), ArgumentError> {
-        if intent.id != COMMAND_ID || !intent.raw_args.is_empty() {
+        if intent.id != COMMAND_ID {
             return Err(ArgumentError(
                 "run codeagent without arguments to open the TUI".into(),
             ));
@@ -110,5 +110,5 @@ fn tui_executable() -> io::Result<PathBuf> {
         return Ok(path);
     }
     let name = format!("codeagent-tui{}", env::consts::EXE_SUFFIX);
-    Ok(current.with_file_name(name))
+    Ok(current.with_file_name("tui").join(name))
 }

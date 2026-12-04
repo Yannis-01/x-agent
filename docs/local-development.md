@@ -3,20 +3,27 @@
 ## 产品命令行
 
 ```powershell
-cargo dev
 cargo dev --version
 cargo dev --help
 cargo dev --output-format json --version
 ```
 
-`cargo dev` 通过 PowerShell 开发脚本构建 `codeagent` 和 `codeagent-tui`。启动器用原始参数运行 `codeagent`，无参数时打开 TUI。版本和帮助由 CLI 插件处理，无需服务器令牌或数据目录。脚本默认使用 `target/product-cli`，可通过 `CARGO_TARGET_DIR` 指定构建目录。
+`dev` 选择PowerShell 开发脚本。脚本告诉启动器本次构建的 `codeagent-core` 路径，启动器用原始参数运行程序。版本和帮助由配置加载的 CLI 插件处理，无需服务器令牌或数据目录。脚本默认使用 `target/product-cli` 构建同一个 Core 目标，避开 Windows 上可能被编辑器占用的 `target/debug`。设置 `CARGO_TARGET_DIR` 可以指定构建目录。
 
-也可在仓库根目录直接构建两个程序，然后在终端运行 `codeagent`。
+在仓库根目录，`cargo dev` 选择开发启动器。未指定包的 `cargo build`、`cargo check` 和 `cargo test` 默认覆盖整个工作区。用 `cargo run -p codeagent-core --bin codeagent-core -- --version` 可直接运行命令。
+
+## 终端界面
+
+先在 `CodeAgentTUI` 仓库根目录运行 `cargo build --locked -p codeagent-tui`。两个仓库放在同一父目录时，在 Core 仓库根目录执行以下命令。
 
 ```powershell
-cargo build --locked -p codeagent-core -p agent-client-tui --bin codeagent --bin codeagent-tui
-.\target\debug\codeagent.exe
+cargo build --locked -p codeagent-core --bin codeagent
+$env:CODEAGENT_TUI_EXECUTABLE = (Resolve-Path ..\CodeAgentTUI\target\debug\codeagent-tui.exe).Path
+$env:Path = "$(Resolve-Path .\target\debug);$env:Path"
+codeagent
 ```
+
+默认启动路径为 `codeagent` 所在目录下的 `tui/codeagent-tui`，Windows 上带 `.exe` 后缀。部署时可将从 `CodeAgentTUI` 构建的可执行文件放到该目录。
 
 ## 本机服务器
 
