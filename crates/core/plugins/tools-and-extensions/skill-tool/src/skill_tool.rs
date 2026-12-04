@@ -81,11 +81,14 @@ enum Owner {
 /// Decide the owner of a name the way the context listing does.
 ///
 /// The listing comes from the slash registry, which keeps whichever handler
-/// registered first, so the tool must load the same side. The registry
-/// records only a description, not an origin, so the registered description
-/// is compared with the skill's: equal means the skill holds the name. On a
-/// tie in the description text the skill is chosen, since the skill catalogue
-/// mounts first and is therefore the one that registered first.
+/// registered first, so the tool must load the same side. The registry records
+/// the origin each registration was filed under, and that record is the single
+/// source of truth here. It is not inferred from the description text: a skill
+/// and a command may share a description, and a description can change on its
+/// own, both of which would make a description comparison pick the wrong side.
+///
+/// A name the registry does not hold (for example a disabled skill, which is
+/// not registered) is left to the catalogues, which report the precise reason.
 ///
 /// Without a registry the tool keeps its own rule: a command wins.
 fn owner_of(sources: &Sources, name: &str) -> Owner {
@@ -98,22 +101,10 @@ fn owner_of(sources: &Sources, name: &str) -> Owner {
     let Some(registry) = &sources.registry else {
         return Owner::Command;
     };
-    let registered = registry
-        .list()
-        .into_iter()
-        .find(|command| command.name == name);
-    let Some(registered) = registered else {
-        // Not registered at all (for example a disabled skill): the catalogues
-        // will report the precise reason.
-        return Owner::Command;
-    };
-    let skill_description = sources
-        .skills
-        .as_ref()
-        .and_then(|skills| skills.get(name).ok())
-        .map(|skill| skill.summary.description);
-    match skill_description {
-        Some(description) if description == registered.description => Owner::Skill,
+    match registry.origin_of(name) {
+        Some(skill_command_contracts::SlashCommandOrigin::Skill) => Owner::Skill,
+        // A registered command, an unregistered name, or a command from another
+        // plugin: the catalogues decide, with the command catalogue first.
         _ => Owner::Command,
     }
 }

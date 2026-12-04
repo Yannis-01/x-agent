@@ -64,6 +64,14 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
         name: &str,
         scope: ExtensionScope,
     ) -> Result<SkillDefinition, ExtensionError>;
+    /// 在指定的来源作用域里删除名为 `name` 的技能，返回是否真的删掉了东西。
+    ///
+    /// 删除交给持有该资产的来源完成，由它使用磁盘上的原生路径。HTTP 层手里
+    /// 只有展示用的 `SkillSummary::path`，其中的分隔符已被统一成正斜杠，
+    /// 在 Unix 上拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
+    /// 与 [`Self::get_in_scope`] 一样不做同名裁决：该作用域里没有同名资产时
+    /// 返回 `NotFound`，不会退而删除另一个作用域里的副本。
+    fn remove_in_scope(&self, name: &str, scope: ExtensionScope) -> Result<bool, ExtensionError>;
     /// 返回供实际使用的正文；禁用的技能会被拒绝。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError>;
@@ -99,6 +107,16 @@ impl SkillCatalogService {
         self.0.get_in_scope(name, scope)
     }
 
+    /// 在指定的来源作用域里删除技能，返回是否真的删掉了东西。见
+    /// [`SkillCatalogBackend::remove_in_scope`]。
+    pub fn remove_in_scope(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+    ) -> Result<bool, ExtensionError> {
+        self.0.remove_in_scope(name, scope)
+    }
+
     pub fn load(&self, name: &str) -> Result<String, ExtensionError> {
         self.0.load(name)
     }
@@ -129,6 +147,13 @@ pub trait CommandCatalogBackend: Send + Sync + 'static {
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
     /// 返回供实际使用的正文。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
+    /// 删除名为 `name` 的命令，返回是否真的删掉了东西。
+    ///
+    /// 删除交给持有该资产的来源完成，由它使用磁盘上的原生路径。HTTP 层手里
+    /// 只有展示用的 `CommandSummary::path`，其中的分隔符已被统一成正斜杠，
+    /// 在 Unix 上拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
+    /// 没有同名资产时返回 `NotFound`。
+    fn remove(&self, name: &str) -> Result<bool, ExtensionError>;
     /// 接入另一个命令来源。注册顺序即优先级。
     fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
@@ -152,6 +177,11 @@ impl CommandCatalogService {
 
     pub fn load(&self, name: &str) -> Result<String, ExtensionError> {
         self.0.load(name)
+    }
+
+    /// 删除命令，返回是否真的删掉了东西。见 [`CommandCatalogBackend::remove`]。
+    pub fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
+        self.0.remove(name)
     }
 
     pub fn register_provider(

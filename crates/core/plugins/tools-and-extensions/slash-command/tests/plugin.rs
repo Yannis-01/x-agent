@@ -5,7 +5,9 @@ use core_contracts::CancellationToken;
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
 };
-use skill_command_contracts::{SlashCommandRegistration, SlashCommandRegistryService};
+use skill_command_contracts::{
+    SlashCommandOrigin, SlashCommandRegistration, SlashCommandRegistryService,
+};
 use std::{future::Future, pin::Pin, sync::Arc};
 
 struct Echo(&'static str);
@@ -232,4 +234,134 @@ async fn dropping_a_registration_unregisters_and_stale_handles_cannot_remove_new
     drop(stale);
     let result = service.dispatch("skills", "", &context()).await.unwrap();
     assert_eq!(result, SlashCommandResult::Text("second:".into()));
+}
+
+#[tokio::test]
+async fn the_registry_records_the_origin_of_each_registration() {
+    // Which side of a shared name actually runs is decided by who registered
+    // first. Consumers such as the Skill tool must not have to infer that from
+    // the description text, so the registry records the origin as filed.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let _skill = service
+        .register_as(
+            "deploy",
+            "same text",
+            &[],
+            SlashCommandOrigin::Skill,
+            Arc::new(Echo("skill")),
+        )
+        .unwrap();
+    let _other = service
+        .register("plugin-cmd", "from a plugin", &[], Arc::new(Echo("plugin")))
+        .unwrap();
+
+    assert_eq!(service.origin_of("deploy"), Some(SlashCommandOrigin::Skill));
+    // `register` files under `Other`: the registry cannot know where a
+    // third-party plugin's command came from.
+    assert_eq!(
+        service.origin_of("plugin-cmd"),
+        Some(SlashCommandOrigin::Other)
+    );
+    assert_eq!(service.origin_of("missing"), None);
+    let listed = service.list();
+    assert_eq!(
+        listed.iter().find(|c| c.name == "deploy").map(|c| c.origin),
+        Some(SlashCommandOrigin::Skill)
+    );
+}
+
+#[tokio::test]
+async fn updating_a_description_keeps_the_name_and_its_handler() {
+    // A description change must not go through "unregister, then register
+    // again": between the two steps the name is free, and a same-named asset
+    // from another synchroniser can take it. The description is updated in
+    // place instead, so the name never leaves the registry.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let mut registration = service
+        .register_as(
+            "deploy",
+            "old description",
+            &[],
+            SlashCommandOrigin::Skill,
+            Arc::new(Echo("skill")),
+        )
+        .unwrap();
+
+    assert!(registration.update_description("new description"));
+
+    // The name is still taken, still held by the skill, and still runs the
+    // skill's handler.
+    assert_eq!(service.origin_of("deploy"), Some(SlashCommandOrigin::Skill));
+    assert!(
+        service
+            .register_as(
+                "deploy",
+                "the command",
+                &[],
+                SlashCommandOrigin::Command,
+                Arc::new(Echo("command"))
+            )
+            .is_err(),
+        "the name must not have been released by the update"
+    );
+    let listed = service.list();
+    assert_eq!(listed[0].description, "new description");
+    assert_eq!(
+        service.dispatch("deploy", "", &context()).await.unwrap(),
+        SlashCommandResult::Text("skill:".into())
+    );
+    assert_eq!(registration.description(), "new description");
+}
+
+#[tokio::test]
+async fn a_stale_registration_cannot_update_the_description() {
+    // The update is generation-checked: a handle whose registration has been
+    // replaced must not overwrite the new registration's description.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let first = service
+        .register("deploy", "first", &[], Arc::new(Echo("first")))
+        .unwrap();
+    let mut stale = SlashCommandRegistration::stale(&service, "deploy", first.generation());
+    drop(first);
+    let _second = service
+        .register("deploy", "second", &[], Arc::new(Echo("second")))
+        .unwrap();
+
+    assert!(!stale.update_description("overwritten"));
+    assert_eq!(service.list()[0].description, "second");
+}
+
+#[tokio::test]
+async fn a_retired_registry_takes_no_new_registration_or_call() {
+    // Withdrawing the service publication only stops new callers from finding
+    // the registry. Callers that already hold a reference could keep using it,
+    // and contributors' registration handles would stay valid, so the registry
+    // is retired explicitly and refuses everything from then on.
+    let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());
+    let registration = service
+        .register("skills", "list skills", &[], Arc::new(Echo("skills")))
+        .unwrap();
+    service.retire();
+
+    // No new registrations.
+    assert!(
+        service
+            .register("other", "x", &[], Arc::new(Echo("other")))
+            .is_err()
+    );
+    // No new calls, with an explicit reason rather than "unknown command".
+    let error = service
+        .dispatch("skills", "", &context())
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(error, SlashCommandError::Failed(ref name, ref reason) if name == "skills" && reason.contains("retired")),
+        "{error:?}"
+    );
+    assert!(service.list().is_empty());
+    // The contributor's handle is harmless: dropping it changes nothing.
+    drop(registration);
+    assert!(service.list().is_empty());
+    // Retiring twice is safe.
+    service.retire();
 }

@@ -163,8 +163,16 @@ fn with_a_registry_a_shared_name_loads_the_side_the_listing_shows() {
 
     // 1. The skill registered first (the skill catalogue mounts first in
     //    bootstrap): the listing describes the skill, so the tool loads it.
-    let first = registry
-        .register("shared", "the skill", &[], Arc::new(Noop))
+    //    Each synchroniser files its registration with its origin, so the
+    //    registry records which side holds the name.
+    let mut first = registry
+        .register_as(
+            "shared",
+            "the skill",
+            &[],
+            skill_command_contracts::SlashCommandOrigin::Skill,
+            Arc::new(Noop),
+        )
         .unwrap();
     let tool = SkillTool::new(Sources {
         registry: Some(registry.clone()),
@@ -172,17 +180,36 @@ fn with_a_registry_a_shared_name_loads_the_side_the_listing_shows() {
     });
     assert_eq!(text(&call(&tool, "shared").unwrap()), "from skill");
 
+    // The decision comes from the recorded origin, not from the description
+    // text: even when the registered description is identical to the
+    // command's, the name is still the skill's.
+    first.update_description("the command");
+    assert_eq!(text(&call(&tool, "shared").unwrap()), "from skill");
+
     // 2. The command registered first instead: now the command is what the
     //    listing shows and what the tool loads.
     drop(first);
     let _command_first = registry
-        .register("shared", "the command", &[], Arc::new(Noop))
+        .register_as(
+            "shared",
+            "the command",
+            &[],
+            skill_command_contracts::SlashCommandOrigin::Command,
+            Arc::new(Noop),
+        )
         .unwrap();
     assert_eq!(text(&call(&tool, "shared").unwrap()), "from command");
 
     // 3. The name is not registered at all: the catalogues decide, and a
     //    command still wins over a same-named skill.
     drop(_command_first);
+    assert_eq!(text(&call(&tool, "shared").unwrap()), "from command");
+
+    // 4. A command from another plugin holds the name: its origin is `Other`,
+    //    which the tool does not treat as a skill, so the catalogues decide.
+    let _other = registry
+        .register("shared", "from a plugin", &[], Arc::new(Noop))
+        .unwrap();
     assert_eq!(text(&call(&tool, "shared").unwrap()), "from command");
 }
 

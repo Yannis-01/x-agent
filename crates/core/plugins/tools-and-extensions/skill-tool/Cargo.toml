@@ -23,8 +23,5 @@ codeagent-plugin-skill-management = { path = "../skill-management" }
 codeagent-plugin-command-management = { path = "../command-management" }
 # The same-name arbitration tests stand up a real slash registry.
 codeagent-plugin-slash-command = { path = "../slash-command" }
-# ToolRuntimeService::from_shared takes an OperationRecorder (contracts v0.2.5+);
-# the registration tests supply a no-op recording backend.
-observability-service-contracts = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt"] }

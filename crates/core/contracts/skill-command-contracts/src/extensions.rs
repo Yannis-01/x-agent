@@ -73,6 +73,18 @@ pub struct CommandDefinition {
 pub trait SkillProvider: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError>;
+    /// 删除这个来源提供的、名为 `name` 的资产，返回是否真的删掉了东西。
+    ///
+    /// 删除必须由来源自己完成：只有它持有资产在磁盘上的原生路径。
+    /// `SkillSummary::path` 是给人看的展示字符串，其中的目录分隔符已被
+    /// 统一成正斜杠，而在 Unix 上反斜杠可以是文件名的一部分，拿它当路径
+    /// 用会指向别处。不提供删除的来源保持默认实现，返回 `Unsupported`。
+    fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
+        let _ = name;
+        Err(ExtensionError::Unsupported(
+            "this skill source cannot remove assets".to_owned(),
+        ))
+    }
     fn scope(&self) -> ExtensionScope {
         ExtensionScope::User
     }
@@ -87,6 +99,17 @@ pub trait SkillProvider: Send + Sync + 'static {
 pub trait CommandProvider: Send + Sync + 'static {
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
+    /// 删除这个来源提供的、名为 `name` 的资产，返回是否真的删掉了东西。
+    ///
+    /// 与 [`SkillProvider::remove`] 同理：删除必须由持有原生路径的来源完成，
+    /// 不能把展示用的 `CommandSummary::path` 当作文件路径。不提供删除的来源
+    /// 保持默认实现，返回 `Unsupported`。
+    fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
+        let _ = name;
+        Err(ExtensionError::Unsupported(
+            "this command source cannot remove assets".to_owned(),
+        ))
+    }
     fn scope(&self) -> ExtensionScope {
         ExtensionScope::User
     }
@@ -108,4 +131,7 @@ pub enum ExtensionError {
     Locked(String),
     #[error("extension storage is unavailable: {0}")]
     Unavailable(String),
+    /// 这个来源不提供该操作（例如由插件或 MCP 提供的资产不能被删除）。
+    #[error("operation not supported by this extension source: {0}")]
+    Unsupported(String),
 }

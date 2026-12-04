@@ -69,6 +69,8 @@ fn extension_error(error: ExtensionError) -> Response {
         ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
         ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
         ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        // 这个来源不提供该操作（例如插件或 MCP 提供的资产不能被删除）。
+        ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
     };
     (
         status,
@@ -196,33 +198,29 @@ pub(crate) struct SkillDetailQueryParams {
 }
 
 /// 按设计先按行、再按字符截断，并报告是否发生了截断。
+///
+/// 返回的始终是原文或原文的前缀，不重新拼接各行。用 `lines()` 拆开再用 LF
+/// 拼回去会改写正文：其中的 CRLF 变成 LF，末尾的换行也会丢失，而响应仍然
+/// 报告 `truncated: false`，调用方拿到的内容与磁盘上的并不一致。这里只在
+/// 原文上推进偏移量，到达上限时在原文上截断。
 fn truncate(content: &str) -> (String, bool) {
-    let mut out = String::new();
-    for (lines, line) in content.lines().enumerate() {
+    // `offset` 是已经接受的字节长度；`chars` 是这部分包含的字符数。
+    let mut offset = 0;
+    let mut chars = 0;
+    for (lines, line) in content.split_inclusive('\n').enumerate() {
+        // 行数上限：第 81 行起不再接受。
         if lines >= DETAIL_LINE_LIMIT {
-            return (out, true);
+            return (content[..offset].to_owned(), true);
         }
-        let candidate = if out.is_empty() {
-            line.to_owned()
-        } else {
-            format!("{out}\n{line}")
-        };
-        if candidate.chars().count() > DETAIL_CHAR_LIMIT {
-            let room = DETAIL_CHAR_LIMIT.saturating_sub(out.chars().count());
-            // 已经没有剩余空间时直接返回：再追加一个换行会让结果超出上限一个字符。
-            if room == 0 {
-                return (out, true);
-            }
-            let prefix: String = line.chars().take(room.saturating_sub(1)).collect();
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&prefix);
-            return (out, true);
+        // 这一行连同它的换行符。
+        let line_chars = line.chars().count();
+        if chars + line_chars > DETAIL_CHAR_LIMIT {
+            return (content[..offset].to_owned(), true);
         }
-        out = candidate;
+        offset += line.len();
+        chars += line_chars;
     }
-    (out, false)
+    (content.to_owned(), false)
 }
 
 pub(crate) async fn enable(
@@ -318,12 +316,16 @@ pub(crate) async fn delete(
     // 请求指定了作用域时，必须删除该作用域里的那一份。按名称查询得到的是
     // 同名裁决后的胜出者（项目级覆盖用户级），用它来删除会让“删除用户级技能”
     // 实际删掉项目级的副本。该作用域里没有同名资产时拒绝删除，不回退到别的作用域。
-    let skill = match request.scope {
+    //
+    // 删除交给目录完成：由它使用资产在磁盘上的原生路径。这里不再把摘要里的
+    // `path` 当作文件路径，它是展示字符串，分隔符已被统一成正斜杠，在 Unix 上
+    // 拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
+    let removed = match request.scope {
         Some(SkillRemoveRequestScope::User) => {
-            service.get_in_scope(&request.id, ExtensionScope::User)
+            service.remove_in_scope(&request.id, ExtensionScope::User)
         }
         Some(SkillRemoveRequestScope::Project) => {
-            service.get_in_scope(&request.id, ExtensionScope::Project)
+            service.remove_in_scope(&request.id, ExtensionScope::Project)
         }
         // 额外目录的作用域不在本次交付范围内；明确拒绝，不猜测删除目标。
         Some(SkillRemoveRequestScope::Additional) => {
@@ -337,40 +339,17 @@ pub(crate) async fn delete(
             )
                 .into_response();
         }
-        // 未指定作用域：删除同名裁决后的胜出者。
-        None => service.get(&request.id),
-    };
-    let skill = match skill {
-        Ok(value) => value,
-        Err(error) => return extension_error(error),
-    };
-    let path = std::path::Path::new(&skill.summary.path);
-    // 资产形态以发现阶段的判定为准，不从文件名推断。目录形式的技能
-    // （`<name>/SKILL.md`）连目录一起删除，否则会留下一个空目录；单文件
-    // 形式的技能只删除这一个文件。按文件名推断会把根目录下直接放置的
-    // `SKILL.md` 当成目录形式，进而递归删除整个技能根目录。
-    let target = if skill.summary.is_bundle {
-        path.parent()
-            .map(std::path::Path::to_path_buf)
-            .unwrap_or_else(|| path.to_path_buf())
-    } else {
-        path.to_path_buf()
-    };
-    let removed = if target.is_dir() {
-        std::fs::remove_dir_all(&target)
-    } else {
-        std::fs::remove_file(&target)
+        // 未指定作用域：删除同名裁决后的胜出者，所以要先确定它在哪个作用域。
+        None => match service.get(&request.id) {
+            Ok(skill) => service.remove_in_scope(&request.id, skill.summary.scope),
+            Err(error) => Err(error),
+        },
     };
     match removed {
-        Ok(()) => receipt(true, format!("skill {} removed", request.id)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            receipt(true, format!("skill {} removed", request.id))
-        }
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse::new("internal", error.to_string(), false)),
-        )
-            .into_response(),
+        Ok(true) => receipt(true, format!("skill {} removed", request.id)),
+        // 目录里已经没有这个技能：如实报告未删除，不回执成功。
+        Ok(false) => extension_error(ExtensionError::NotFound(request.id)),
+        Err(error) => extension_error(error),
     }
 }
 

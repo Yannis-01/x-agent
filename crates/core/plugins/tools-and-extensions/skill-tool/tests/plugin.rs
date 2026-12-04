@@ -6,10 +6,6 @@
 //! `unimplemented!()`。
 
 use codeagent_plugin_skill_tool::{SKILL_TOOL_NAME, SkillTool, Sources};
-use observability_service_contracts::{
-    ObservationError, OperationContext, OperationFact, OperationKind, OperationRecorder,
-    OperationRecording, OperationStart, OperationToken,
-};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use std::sync::{
     Arc, Mutex,
@@ -21,31 +17,6 @@ use tool_execution_contracts::{
     ToolPreparedCall, ToolRawOutput, ToolRegistration, ToolRegistrationOptions, ToolRuntimeError,
     ToolRuntimeFuture, ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot,
 };
-
-/// 空的操作记录后端：注册测试不产生运行期操作，这里只满足构造签名。
-struct NoRecording;
-
-impl OperationRecording for NoRecording {
-    fn begin(
-        &self,
-        _kind: OperationKind,
-        _start: OperationStart,
-    ) -> Result<OperationToken, ObservationError> {
-        Err(ObservationError::Closed)
-    }
-
-    fn mark(
-        &self,
-        _context: &OperationContext,
-        _fact: OperationFact,
-    ) -> Result<(), ObservationError> {
-        Err(ObservationError::Closed)
-    }
-}
-
-fn recorder() -> OperationRecorder {
-    OperationRecorder::from_shared(Arc::new(NoRecording))
-}
 
 /// 记录注册调用的最小后端。
 #[derive(Default)]
@@ -222,8 +193,9 @@ impl tool_execution_contracts::ToolRuntimeBackend for RecordingBackend {
 fn runtime() -> (ToolRuntimeService, Arc<RecordingBackend>, ToolAuthority) {
     let authority = ToolAuthority::new();
     let backend = Arc::new(RecordingBackend::default());
-    let service =
-        ToolRuntimeService::from_shared(authority.verifier(), backend.clone(), recorder());
+    // The runtime takes only its backend; policy checks and operation
+    // recording moved out of the constructor.
+    let service = ToolRuntimeService::new(backend.clone());
     (service, backend, authority)
 }
 

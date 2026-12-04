@@ -78,21 +78,31 @@ impl CommandSlashSync {
             // 用户级的）。只按名称去重会让注册表一直保留第一次注册时的
             // 描述，而执行时 handler 会重新加载正文，造成列表与实际执行不一致。
             let existing = registered
-                .iter()
-                .position(|registration| registration.name() == name);
+                .iter_mut()
+                .find(|registration| registration.name() == name);
             match existing {
                 // 名称和描述都没变：保持现有注册。
-                Some(index) if registered[index].description() == description => continue,
-                // 描述变了：先注销旧注册，下面用新描述重新注册。
-                Some(index) => {
-                    registered.swap_remove(index);
+                Some(registration) if registration.description() == description => continue,
+                // 描述变了：原地更新，名称始终留在注册表里。
+                //
+                // 不能“先注销再重新注册”：两步之间名称是空着的，而同名的技能
+                // 由另一个独立的轮询任务同步，会趁这个空档把名称注册走，之后
+                // 调用同一个名称执行的就是那份技能的正文。更新失败说明这条
+                // 注册已被更新的注册取代，下面按新名称处理。
+                Some(registration) => {
+                    if registration.update_description(description) {
+                        continue;
+                    }
+                    registered.retain(|other| other.name() != name);
                 }
                 None => {}
             }
-            match registry.register(
+            // 登记来源：`Skill` 工具和上下文列表靠它判断同名时名称归哪一方。
+            match registry.register_as(
                 name,
                 description,
                 &[],
+                skill_command_contracts::SlashCommandOrigin::Command,
                 Arc::new(CommandInvocation {
                     catalog: catalog.clone(),
                     name: Arc::from(name.as_str()),

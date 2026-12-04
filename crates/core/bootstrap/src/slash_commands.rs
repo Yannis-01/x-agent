@@ -112,7 +112,14 @@ pub(crate) async fn execute_command(
         .await
     {
         Ok(result) => result,
-        Err(error) => return command_error(error),
+        Err(error) => {
+            // 分发失败时，如果调用方带了幂等键，这个请求可能已经成功提交过
+            // （响应丢失后重试），只是资产随后被删除或改名，才分发不到。
+            // 这时按幂等键查一次已有的回执，查到就返回它。
+            return replayed_submit(&state, &identity, &request, session_id)
+                .await
+                .unwrap_or_else(|| command_error(error));
+        }
     };
     match result {
         SlashCommandResult::Text(content) => Json(SlashCommandExecuteResponse {
@@ -137,10 +144,9 @@ pub(crate) async fn execute_command(
             };
             // 幂等键优先取调用方提供的值：响应丢失后用同一个键重试，接纳层会
             // 识别为首次提交，不会重复提交 Turn。只有调用方没有提供时才生成。
-            let id = match request.idempotency_key.clone() {
-                Some(key) if !key.trim().is_empty() => key,
-                _ => match request_id() {
-                    Ok(id) => id,
+            let (request_id, idempotency_key) =
+                match submission_ids(request.idempotency_key.clone()) {
+                    Ok(ids) => ids,
                     Err(()) => {
                         return (
                             StatusCode::SERVICE_UNAVAILABLE,
@@ -152,51 +158,108 @@ pub(crate) async fn execute_command(
                         )
                             .into_response();
                     }
-                },
-            };
+                };
             let admission = crate::turns::execute_submit(
                 &state,
                 &identity,
                 session_id,
                 SubmitTurnRequest {
-                    request_id: id.clone(),
-                    idempotency_key: id,
+                    request_id,
+                    idempotency_key,
                     input: content.clone(),
                     branch_id: None,
                     model: None,
                     client_capabilities: Vec::new(),
                 },
             );
-            // 把接纳响应归一化为斜杠命令的外层结构，
-            // 让客户端只需处理一种 DTO。错误原样透传。
-            let (parts, body) = admission.into_parts();
-            if !parts.status.is_success() {
-                return Response::from_parts(parts, body);
-            }
-            let turn_id = serde_json::from_slice::<serde_json::Value>(
-                &axum::body::to_bytes(body, 64 * 1024)
-                    .await
-                    .unwrap_or_default(),
-            )
-            .ok()
-            .and_then(|value| {
-                value
-                    .get("turn_id")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::to_owned)
-            });
-            (
-                // 统一返回 200：OpenAPI 契约为这个端点只声明了一个成功状态，
-                // 而 `text` 与 `submit` 两种结果共用同一个响应 DTO。Turn 的
-                // 接纳是异步的，调用方通过响应里的 `turn_id` 跟进后续结果。
-                StatusCode::OK,
-                Json(SlashCommandExecuteResponse {
-                    kind: "submit".into(),
-                    content,
-                    turn_id,
-                }),
-            )
-                .into_response()
+            submit_result(admission, content).await
+        }
+    }
+}
+
+/// 分发失败后，按调用方给的幂等键查一次已经提交的 Turn。
+///
+/// 返回 `Some(response)` 表示接纳层确认这个幂等键对应一个已提交的 Turn，
+/// `response` 就是它的回执；`None` 表示没有这样的 Turn，或者调用方没有
+/// 提供幂等键，又或者接纳层无法确认，这时调用方应该得到原来的分发错误。
+///
+/// 局限：接纳层在按幂等键查询时必须同时比较提交的内容，而分发失败后资产
+/// 的内容已经取不到，所以这里只能用空内容去查。资产仍在、只是内容变化了
+/// 的情况下取不回回执，资产被删除时同样取不回；要彻底解决，需要接纳层
+/// 提供一种只按幂等键查询的方式。
+async fn replayed_submit(
+    state: &ServerState,
+    identity: &RequestIdentity,
+    request: &SlashCommandExecuteBody,
+    session_id: Option<String>,
+) -> Option<Response> {
+    let key = request
+        .idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|key| !key.is_empty())?;
+    let session_id = session_id?;
+    let admission = crate::turns::execute_submit(
+        state,
+        identity,
+        session_id,
+        SubmitTurnRequest {
+            request_id: key.to_owned(),
+            idempotency_key: key.to_owned(),
+            // 占位内容：资产已经分发不到，无法还原当时提交的正文。
+            input: String::new(),
+            branch_id: None,
+            model: None,
+            client_capabilities: Vec::new(),
+        },
+    );
+    let (parts, body) = admission.into_parts();
+    if !parts.status.is_success() {
+        return None;
+    }
+    Some(Response::from_parts(parts, body))
+}
+
+/// 把一次 Turn 接纳的结果整理成斜杠命令的响应。
+///
+/// 接纳成功时统一返回 200：OpenAPI 契约为这个端点只声明了一个成功状态，
+/// 而 `text` 与 `submit` 两种结果共用同一个响应 DTO。Turn 的接纳是异步的，
+/// 调用方通过响应里的 `turn_id` 跟进后续结果。错误原样透传。
+async fn submit_result(admission: Response, content: String) -> Response {
+    let (parts, body) = admission.into_parts();
+    if !parts.status.is_success() {
+        return Response::from_parts(parts, body);
+    }
+    let turn_id = serde_json::from_slice::<serde_json::Value>(
+        &axum::body::to_bytes(body, 64 * 1024)
+            .await
+            .unwrap_or_default(),
+    )
+    .ok()
+    .and_then(|value| {
+        value
+            .get("turn_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    });
+    (
+        StatusCode::OK,
+        Json(SlashCommandExecuteResponse {
+            kind: "submit".into(),
+            content,
+            turn_id,
+        }),
+    )
+        .into_response()
+}
+
+/// 调用方提供幂等键时，用它生成提交请求；没有提供时生成一个新的标识。
+fn submission_ids(idempotency_key: Option<String>) -> Result<(String, String), ()> {
+    match idempotency_key {
+        Some(key) if !key.trim().is_empty() => Ok((key.clone(), key)),
+        _ => {
+            let id = request_id()?;
+            Ok((id.clone(), id))
         }
     }
 }

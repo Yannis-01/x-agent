@@ -68,6 +68,11 @@ struct LoadedCommand {
     scope: ExtensionScope,
     path: String,
     content: String,
+    /// 资产在磁盘上的原生路径，仅供删除使用。
+    ///
+    /// `path` 是展示字符串，目录分隔符已被统一成正斜杠；在 Unix 上反斜杠
+    /// 可以是文件名的一部分，所以不能拿 `path` 当文件路径用。
+    native_path: PathBuf,
 }
 
 /// 面向单个 scope 的内置目录 Provider。它在每次查询时重新扫描，
@@ -114,6 +119,20 @@ impl FileSystemCommandProvider {
 impl CommandProvider for FileSystemCommandProvider {
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError> {
         Ok(self.scan().iter().map(Self::summary).collect())
+    }
+
+    /// 删除时使用发现阶段记录的原生路径。命令都是单个 `.md` 文件。
+    fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
+        let command = self
+            .scan()
+            .into_iter()
+            .find(|command| command.name == name)
+            .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))?;
+        match std::fs::remove_file(&command.native_path) {
+            Ok(()) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(ExtensionError::Unavailable(error.kind().to_string())),
+        }
     }
 
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError> {
@@ -282,6 +301,20 @@ impl CommandCatalogBackend for CommandCatalog {
         Ok(self.definition(name)?.content)
     }
 
+    fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
+        // 先确定是哪个 Provider 提供了这个命令，再让同一个 Provider 删除：
+        // 只有它持有资产的原生路径。
+        let providers = self.provider_snapshot()?;
+        for (_, provider) in &providers {
+            match provider.get(name) {
+                Ok(_) => return provider.remove(name),
+                Err(ExtensionError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(ExtensionError::NotFound(name.to_owned()))
+    }
+
     fn register_provider(
         &self,
         provider: std::sync::Arc<dyn CommandProvider>,
@@ -410,6 +443,7 @@ fn load_command(
         scope,
         path: display_path(path),
         content,
+        native_path: path.to_path_buf(),
     })
 }
 

@@ -182,6 +182,8 @@ async fn skill_enable_disable_round_trip_and_rejects_bad_state() {
     assert_eq!(safe["enabled"], false);
     assert_eq!(safe["skillState"], "off");
 
+    // A restricted state is not implemented: the request is refused and the
+    // skill stays disabled, so a caller is never told a restriction took effect.
     let (status, body) = call(
         &f.app,
         Method::POST,
@@ -189,8 +191,37 @@ async fn skill_enable_disable_round_trip_and_rejects_bad_state() {
         Some(r#"{"id":"safe-edit","state":"name-only"}"#),
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    let (_, list) = call(&f.app, Method::GET, "/api/v1/skill", None).await;
+    let safe = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "safe-edit")
+        .unwrap();
+    assert_eq!(
+        safe["enabled"], false,
+        "a refused request must not enable the skill"
+    );
+
+    // Without a state the skill is enabled normally.
+    let (status, body) = call(
+        &f.app,
+        Method::POST,
+        "/api/v1/skill/enable",
+        Some(r#"{"id":"safe-edit"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["success"], true);
+    let (_, list) = call(&f.app, Method::GET, "/api/v1/skill", None).await;
+    let safe = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "safe-edit")
+        .unwrap();
+    assert_eq!(safe["enabled"], true);
 
     let (status, _) = call(
         &f.app,

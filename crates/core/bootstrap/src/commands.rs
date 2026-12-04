@@ -58,6 +58,8 @@ fn extension_error(error: ExtensionError) -> Response {
         ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
         ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
         ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
+        // 这个来源不提供该操作（例如插件或 MCP 提供的资产不能被删除）。
+        ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
     };
     (
         status,
@@ -176,26 +178,17 @@ pub(crate) async fn delete(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
-    let command = match service.get(&name) {
-        Ok(value) => value,
-        Err(error) => return extension_error(error),
-    };
-    let path = std::path::Path::new(&command.summary.path);
-    match std::fs::remove_file(path) {
-        Ok(()) => Json(CommandRemoveResponse {
+    // 删除交给目录完成：由它使用资产在磁盘上的原生路径。这里不再把摘要里的
+    // `path` 当作文件路径，它是展示字符串，分隔符已被统一成正斜杠，在 Unix 上
+    // 拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
+    match service.remove(&name) {
+        Ok(true) => Json(CommandRemoveResponse {
             success: true,
             message: format!("command {name} removed"),
         })
         .into_response(),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Json(CommandRemoveResponse {
-            success: true,
-            message: format!("command {name} removed"),
-        })
-        .into_response(),
-        Err(error) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(ErrorResponse::new("internal", error.to_string(), false)),
-        )
-            .into_response(),
+        // 目录里已经没有这个命令：如实报告未删除，不回执成功。
+        Ok(false) => extension_error(ExtensionError::NotFound(name)),
+        Err(error) => extension_error(error),
     }
 }

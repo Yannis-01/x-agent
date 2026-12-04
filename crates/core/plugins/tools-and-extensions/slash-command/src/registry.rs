@@ -3,7 +3,9 @@
 use skill_command_contracts::{
     SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
 };
-use skill_command_contracts::{SlashCommandDescriptor, SlashCommandRegistryBackend};
+use skill_command_contracts::{
+    SlashCommandDescriptor, SlashCommandOrigin, SlashCommandRegistryBackend,
+};
 use std::{
     collections::{BTreeMap, HashMap},
     future::Future,
@@ -18,6 +20,8 @@ struct Entry {
     description: String,
     aliases: Vec<String>,
     handler: Arc<dyn SlashCommandHandler>,
+    /// 登记这条注册的来源。名称归哪一方以它为准，见 `SlashCommandOrigin`。
+    origin: SlashCommandOrigin,
 }
 
 #[derive(Default)]
@@ -29,6 +33,11 @@ struct State {
     /// 拥有的名称（主名称 + 别名）-> 代次，用于陈旧安全的移除。
     owners: HashMap<String, u64>,
     next_generation: u64,
+    /// 注册表所属的代次已经退役。此后不再接纳新的注册和调用。
+    ///
+    /// 退役时服务的发布已被撤回，但已经拿到服务引用的调用方仍能调用它，
+    /// 贡献方手里的注册句柄也还在。不置位的话，这份注册表会继续受理新调用。
+    retired: bool,
 }
 
 impl State {
@@ -57,6 +66,16 @@ impl State {
         }
         removed
     }
+
+    /// 标记注册表已退役，并摘除全部注册。被摘除的条目返回给调用方，同样
+    /// 必须在锁释放之后再销毁，原因见 [`Self::remove`]。
+    fn retire(&mut self) -> Vec<Entry> {
+        self.retired = true;
+        self.aliases.clear();
+        self.owners.clear();
+        // `BTreeMap` 没有 `drain`：把整张表换成一个空表，再取出原来的条目。
+        std::mem::take(&mut self.entries).into_values().collect()
+    }
 }
 
 pub struct SlashCommandRegistry {
@@ -84,14 +103,22 @@ impl SlashCommandRegistry {
 }
 
 impl SlashCommandRegistryBackend for SlashCommandRegistry {
-    fn register(
+    // `register` uses the trait's default, which forwards here with `Other`.
+    fn register_as(
         &self,
         name: &str,
         description: &str,
         aliases: &[&str],
+        origin: SlashCommandOrigin,
         handler: Arc<dyn SlashCommandHandler>,
     ) -> Result<u64, SlashCommandError> {
         let mut state = self.lock()?;
+        if state.retired {
+            return Err(SlashCommandError::Failed(
+                name.to_owned(),
+                "registry is retired".to_owned(),
+            ));
+        }
         if state.is_taken(name) {
             return Err(SlashCommandError::Conflict(name.to_owned()));
         }
@@ -115,6 +142,7 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
                 description: description.to_owned(),
                 aliases,
                 handler,
+                origin,
             },
         );
         Ok(generation)
@@ -129,6 +157,22 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
         drop(removed);
     }
 
+    fn update_description(&self, name: &str, generation: u64, description: &str) -> bool {
+        // 只改已有条目里的一个字段，不创建也不销毁任何条目，所以没有在锁内
+        // 析构处理器的问题。
+        let Ok(mut state) = self.lock() else {
+            return false;
+        };
+        if state.owners.get(name) != Some(&generation) {
+            return false;
+        }
+        let Some(entry) = state.entries.get_mut(name) else {
+            return false;
+        };
+        entry.description = description.to_owned();
+        true
+    }
+
     fn list(&self) -> Vec<SlashCommandDescriptor> {
         match self.lock() {
             Ok(state) => state
@@ -138,6 +182,7 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
                     name: name.clone(),
                     description: entry.description.clone(),
                     aliases: entry.aliases.clone(),
+                    origin: entry.origin,
                 })
                 .collect(),
             Err(_) => Vec::new(),
@@ -153,6 +198,14 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
         // 在锁内解析出 handler，然后在运行用户代码之前释放锁，
         // 这样 handler 就可以自由地注册或分发其他命令。
         let resolved = self.lock().and_then(|state| {
+            // 退役后不再受理新调用：已经拿到服务引用的调用方仍然能调用到这里，
+            // 而注册表里的条目在退役时已经全部摘除，这里给出明确的原因。
+            if state.retired {
+                return Err(SlashCommandError::Failed(
+                    name.to_owned(),
+                    "registry is retired".to_owned(),
+                ));
+            }
             let primary: &str = match state.aliases.get(name) {
                 Some(primary) => primary.as_str(),
                 None => name,
@@ -167,5 +220,14 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
             let handler = resolved?;
             handler.execute(raw_args, context).await
         })
+    }
+
+    fn retire(&self) {
+        // 在锁内只摘除条目；它们要等锁释放后才销毁，详见 `State::remove`。
+        let retired = match self.lock() {
+            Ok(mut state) => state.retire(),
+            Err(_) => return,
+        };
+        drop(retired);
     }
 }

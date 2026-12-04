@@ -88,6 +88,11 @@ struct LoadedSkill {
     /// 发现阶段判定出的资产形态：目录形式还是单文件形式。删除时据此
     /// 决定移除整个目录还是只移除一个文件，不再从文件名推断。
     is_bundle: bool,
+    /// 资产在磁盘上的原生路径，仅供删除使用。
+    ///
+    /// `path` 是展示字符串，目录分隔符已被统一成正斜杠；在 Unix 上反斜杠
+    /// 可以是文件名的一部分，所以不能拿 `path` 当文件路径用。
+    native_path: PathBuf,
 }
 
 impl FileSystemSkillProvider {
@@ -134,6 +139,30 @@ impl SkillProvider for FileSystemSkillProvider {
         Ok(self.scan().iter().map(Self::summary).collect())
     }
 
+    /// 删除时使用发现阶段记录的原生路径。目录形式的技能连目录一起删除，
+    /// 否则会留下一个空目录；单文件形式的技能只删除这一个文件。
+    fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
+        let skill = self
+            .scan()
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .ok_or_else(|| ExtensionError::NotFound(name.to_owned()))?;
+        let target = if skill.is_bundle {
+            // 目录形式：`native_path` 指向 `<name>/SKILL.md`，删除它所在的目录。
+            skill
+                .native_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or(skill.native_path)
+        } else {
+            skill.native_path
+        };
+        match remove_any(&target) {
+            Ok(removed) => Ok(removed),
+            Err(error) => Err(ExtensionError::Unavailable(error.kind().to_string())),
+        }
+    }
+
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
         let skill = self
             .scan()
@@ -176,9 +205,16 @@ impl SkillCatalog {
     /// 不带校验的构造函数：状态文件读不出来时按“没有禁用过任何技能”处理。
     /// 服务端启动请使用 [`Self::load`]，它会把读取失败当作错误。
     pub fn new(state_path: Option<PathBuf>) -> Self {
+        // 先读状态文件再交出 `state_path`，否则同一个表达式里它会先被移动、再用到。
+        let disabled = read_disabled(state_path.as_deref()).unwrap_or_default();
+        Self::with_disabled(state_path, disabled)
+    }
+
+    /// 用一份已经读好的禁用集合构造目录，不再读状态文件。
+    fn with_disabled(state_path: Option<PathBuf>, disabled: BTreeSet<String>) -> Self {
         Self {
             providers: Mutex::new(Vec::new()),
-            disabled: Mutex::new(read_disabled(state_path.as_deref()).unwrap_or_default()),
+            disabled: Mutex::new(disabled),
             state_path,
             next_provider_id: AtomicU64::new(1),
         }
@@ -190,9 +226,13 @@ impl SkillCatalog {
     /// 权限不足、内容损坏）时，如果按空集合继续，此前被用户禁用的技能会在
     /// 重启后全部恢复为启用，而用户对此毫不知情。这里宁可让启动明确失败。
     /// 只有状态文件确实不存在时才使用空集合。
+    ///
+    /// 状态文件只读这一次，读到的集合直接用于构造目录。之前这里读完后调用
+    /// [`Self::new`]，后者会再读一次并在失败时回退为空集合，于是第一次读取
+    /// 成功、第二次失败时，已禁用的技能仍会在重启后恢复为启用。
     pub fn load(config: &SkillConfig) -> Result<Self, ExtensionError> {
-        read_disabled(config.state_path.as_deref())?;
-        let catalog = Self::new(config.state_path.clone());
+        let disabled = read_disabled(config.state_path.as_deref())?;
+        let catalog = Self::with_disabled(config.state_path.clone(), disabled);
         catalog.register_provider(std::sync::Arc::new(FileSystemSkillProvider::new(
             &config.user_root,
             ExtensionScope::User,
@@ -351,6 +391,24 @@ impl SkillCatalogBackend for SkillCatalog {
         Err(ExtensionError::NotFound(name.to_owned()))
     }
 
+    fn remove_in_scope(&self, name: &str, scope: ExtensionScope) -> Result<bool, ExtensionError> {
+        // 先确定该作用域里是哪个 Provider 提供了这个技能，再让同一个 Provider
+        // 删除：只有它持有资产的原生路径。该作用域里没有同名资产时返回
+        // NotFound，不会退而删除另一个作用域里的副本。
+        let providers = self.provider_snapshot()?;
+        for (_, provider) in &providers {
+            if provider.scope() != scope {
+                continue;
+            }
+            match provider.get(name) {
+                Ok(_) => return provider.remove(name),
+                Err(ExtensionError::NotFound(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(ExtensionError::NotFound(name.to_owned()))
+    }
+
     fn load(&self, name: &str) -> Result<String, ExtensionError> {
         if !self.enabled(name)? {
             return Err(ExtensionError::Disabled(name.to_owned()));
@@ -500,7 +558,26 @@ fn load_skill(
         path: display_path(file),
         content,
         is_bundle,
+        native_path: file.to_path_buf(),
     })
+}
+
+/// 删除一个文件或目录，返回是否真的删掉了东西。
+///
+/// 目标已经不存在时返回 `Ok(false)`：调用方据此区分“删掉了”和“本来就没有”，
+/// 而不是把两者都报告成删除成功。
+fn remove_any(target: &Path) -> std::io::Result<bool> {
+    let metadata = match std::fs::symlink_metadata(target) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    };
+    if metadata.is_dir() {
+        std::fs::remove_dir_all(target)
+    } else {
+        std::fs::remove_file(target)
+    }?;
+    Ok(true)
 }
 
 fn first_line(content: &str) -> String {
