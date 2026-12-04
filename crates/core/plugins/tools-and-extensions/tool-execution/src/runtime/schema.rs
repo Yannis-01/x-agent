@@ -1,7 +1,7 @@
 //! Deliberately fail-closed JSON Schema subset for generic tool inputs.
+use tool_execution_contracts::ToolRuntimeError;
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
-use tool_execution_contracts::ToolRuntimeError;
 
 pub(super) struct InputSchema(Value);
 impl InputSchema {

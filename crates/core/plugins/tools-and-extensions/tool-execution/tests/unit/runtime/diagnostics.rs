@@ -1,11 +1,11 @@
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::ServiceVisibility;
 use super::*;
+use observability_service_contracts::OperationRelation;
 use codeagent_plugin_observability_service::{
     OperationRecordLimits, OperationRecordsHost, OperationRecordsPlugin,
 };
-use cordis_plugin_sdk::ServiceVisibility;
-use cordis_plugin_sdk::sdk::PropertyContextExt;
 use observability_service_contracts::OperationQueryService;
-use observability_service_contracts::OperationRelation;
 use std::{num::NonZeroUsize, sync::Arc};
 
 #[tokio::test]
@@ -27,12 +27,7 @@ async fn late_parent_links_are_roots_but_capacity_failure_never_retries_a_new_ro
         .plugin(OperationRecordsPlugin, host.clone())
         .await
         .unwrap();
-    let query = context
-        .reflect()
-        .get::<OperationQueryService>(ServiceVisibility::Published)
-        .ok()
-        .flatten()
-        .unwrap();
+    let query = context.reflect().get::<OperationQueryService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let diagnostics = Diagnostics::new(host.recorder());
     let parent = diagnostics.call();
     let reference = parent.reference().unwrap();

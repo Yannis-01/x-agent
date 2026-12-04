@@ -1,10 +1,10 @@
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::ServiceVisibility;
 use super::*;
 use crate::runtime_unit_support::limits;
-use cordis_plugin_sdk::ServiceVisibility;
-use cordis_plugin_sdk::sdk::PropertyContextExt;
+use tool_execution_contracts::ToolAuthority;
 use observability_service_contracts::{OperationKind, OperationOutcome, RuntimeResourceKind};
 use std::sync::Barrier;
-use tool_execution_contracts::ToolAuthority;
 
 #[tokio::test]
 async fn the_host_gate_orders_seal_against_a_waiting_prefix_and_preserves_terminal_registry_claims()
@@ -177,12 +177,7 @@ async fn diagnostic_sampling_never_waits_on_runtime_state_or_fills_a_busy_sample
         .plugin(OperationRecordsPlugin, recording.clone())
         .await
         .unwrap();
-    let query = context
-        .reflect()
-        .get::<OperationQueryService>(ServiceVisibility::Published)
-        .ok()
-        .flatten()
-        .unwrap();
+    let query = context.reflect().get::<OperationQueryService>(ServiceVisibility::Published).ok().flatten().unwrap();
     let authority = ToolAuthority::new();
     let host = ToolRuntimeHost::new(
         authority.verifier(),

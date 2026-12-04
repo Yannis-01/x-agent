@@ -1,7 +1,7 @@
 //! Resolve explicit alternate names together with their canonical registration.
 use super::{Entry, State};
-use std::{collections::BTreeMap, sync::Arc};
 use tool_execution_contracts::{ScopeKey, ToolName, ToolRegistration};
+use std::{collections::BTreeMap, sync::Arc};
 
 pub(super) type Mapping<'a> = BTreeMap<ToolName, &'a Arc<Entry>>;
 

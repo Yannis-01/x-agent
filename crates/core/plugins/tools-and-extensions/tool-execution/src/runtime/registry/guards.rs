@@ -1,8 +1,8 @@
 //! Exact-target guard ownership, separate from before policy and schema views.
 use super::*;
-use core_contracts::CancellationToken;
+use core_contracts::{CancellationToken};
+use tool_execution_contracts::{ToolGuardRegistration};
 use tool_execution_contracts::ToolGuardBinding;
-use tool_execution_contracts::ToolGuardRegistration;
 
 pub(crate) struct GuardEntry {
     pub(crate) registration: ToolGuardRegistration,
@@ -30,11 +30,11 @@ impl LocalToolRegistry {
         binding: ToolGuardBinding,
         capacity: usize,
     ) -> Result<ToolGuardRegistration, ToolRuntimeError> {
-        let observation =
-            self.diagnostics
-                .root(observability_service_contracts::OperationKind::Registry(
-                    observability_service_contracts::RegistryOperation::Register,
-                ));
+        let observation = self
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Registry(
+                observability_service_contracts::RegistryOperation::Register,
+            ));
         let result = (|| {
             self.authority.validate_scope(binding.target().scope())?;
             let mut state = self.state()?;
@@ -69,11 +69,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolGuardRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation =
-            self.diagnostics
-                .root(observability_service_contracts::OperationKind::Registry(
-                    observability_service_contracts::RegistryOperation::Unregister,
-                ));
+        let observation = self
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Registry(
+                observability_service_contracts::RegistryOperation::Unregister,
+            ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;

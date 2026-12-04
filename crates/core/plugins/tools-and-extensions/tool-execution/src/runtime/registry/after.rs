@@ -1,6 +1,6 @@
 use super::*;
-use tool_execution_contracts::ToolAfterBinding;
 use tool_execution_contracts::ToolAfterRegistration;
+use tool_execution_contracts::ToolAfterBinding;
 
 pub(crate) struct AfterEntry {
     pub(crate) registration: ToolAfterRegistration,
@@ -17,11 +17,11 @@ impl LocalToolRegistry {
         binding: ToolAfterBinding,
         capacity: usize,
     ) -> Result<ToolAfterRegistration, ToolRuntimeError> {
-        let observation =
-            self.diagnostics
-                .root(observability_service_contracts::OperationKind::Registry(
-                    observability_service_contracts::RegistryOperation::Register,
-                ));
+        let observation = self
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Registry(
+                observability_service_contracts::RegistryOperation::Register,
+            ));
         let result = (|| {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
@@ -53,11 +53,11 @@ impl LocalToolRegistry {
         &self,
         registration: &ToolAfterRegistration,
     ) -> Result<bool, ToolRuntimeError> {
-        let observation =
-            self.diagnostics
-                .root(observability_service_contracts::OperationKind::Registry(
-                    observability_service_contracts::RegistryOperation::Unregister,
-                ));
+        let observation = self
+            .diagnostics
+            .root(observability_service_contracts::OperationKind::Registry(
+                observability_service_contracts::RegistryOperation::Unregister,
+            ));
         let result = (|| {
             self.authority.validate_scope(registration.scope())?;
             let mut state = self.state()?;

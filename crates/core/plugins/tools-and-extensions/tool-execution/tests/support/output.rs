@@ -1,8 +1,8 @@
-use serde_json::Value;
-use std::sync::Arc;
 use tool_execution_contracts::{
     ToolBodyOutput, ToolOutputDescriptor, ToolRawOutput, ToolResult, ToolRuntimeError,
 };
+use serde_json::Value;
+use std::sync::Arc;
 
 pub fn raw_text(text: impl Into<String>) -> ToolBodyOutput {
     ToolBodyOutput::Produced(ToolRawOutput::new(Value::String(text.into())))
