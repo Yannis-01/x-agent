@@ -225,6 +225,39 @@ fn f(ctx: &Context) {
 """
         self.assertEqual(CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), {"peek_service"})
 
+    def test_match_arm_patterns_scope_guards_and_expressions(self):
+        code = """
+use cordis_rs::Context;
+fn f(ctx: &Context, other: &Context, item: Item) {
+    match item {
+        Some(Record { field: ctx }) if ctx.try_service() => combine(ctx.try_service(), other.lookup_service()),
+        Some(Record { field: ctx }) if other.lookup_service() => { ctx.try_service(); }
+        None => ctx.peek_service(),
+    };
+}
+"""
+        self.assertEqual(
+            CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}),
+            {"lookup_service", "peek_service"},
+        )
+
+    def test_destructuring_let_preserves_unrelated_receivers(self):
+        for pattern in ("(first, second)", "Record { unrelated, .. }",
+                        "Record { other: (ref ctx, unrelated), .. }: Record"):
+            code = f"""
+use cordis_rs::Context;
+fn f(ctx: &Context, other: &Context) {{
+    let {pattern} = make_value(ctx.lookup_service());
+    other.peek_service();
+    ctx.try_service();
+}}
+"""
+            with self.subTest(pattern=pattern):
+                expected = {"lookup_service", "peek_service"}
+                if "ref ctx" not in pattern:
+                    expected.add("try_service")
+                self.assertEqual(CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}), expected)
+
     def test_nested_local_cordis_evidence_is_still_checked(self):
         code = """
 use cordis_rs::Context;

@@ -503,6 +503,43 @@ CONDITION_LET = re.compile(LET_PATTERN)
 BLOCK_CONDITION = re.compile(rf"\b(?:if|while)\s+((?:{LET_PATTERN}|(?!\blet\b)[^;{{}}])+)(?=\{{)")
 
 
+def pattern_binding_names(pattern):
+    # Qualified paths, constructors and explicit field labels do not bind names.
+    pattern = re.sub(rf"(?<![\w:]){RUST_PATH}\s*(?=:(?!:)|[({{])", "", pattern)
+    pattern = re.sub(r"\b\w+(?:::\w+)+\b", "", pattern)
+    return set(re.findall(r"\b[A-Za-z_]\w*\b", pattern)) - {"ref", "mut", "_"}
+
+
+def match_arm_ranges(code):
+    """Locate arm patterns, guards and expressions in a flattened match body."""
+    stack = []
+    start = 0
+    arm = None
+    block_end = None
+    for token in re.finditer(r"::\s*<|=>|\{\}|[()\[\]<>,]", code):
+        value = token[0]
+        if value in {"(", "["} or value.startswith("::") or (value == "<" and stack and stack[-1] == ">"):
+            stack.append({"(": ")", "[": "]"}.get(value, ">"))
+        elif stack:
+            if value == stack[-1]:
+                stack.pop()
+        elif value == ",":
+            if arm:
+                yield *arm, token.start()
+            start, arm, block_end = token.end(), None, None
+        elif value == "=>" and arm is None:
+            arm = (start, token.start())
+        elif value == "{}" and arm:
+            if block_end is None or re.match(r"\s*else\b", code[block_end:token.start()]):
+                block_end = token.end()
+        elif value == "=>" and block_end is not None:
+            # A block expression can end its arm without a comma.
+            yield *arm, block_end
+            arm, block_end = (block_end, token.start()), None
+    if arm:
+        yield *arm, len(code)
+
+
 def block_receiver_bindings(prefix, bindings, condition_patterns):
     """Retain visible receivers, removing names introduced by block patterns."""
     bindings = dict(bindings)
@@ -513,9 +550,6 @@ def block_receiver_bindings(prefix, bindings, condition_patterns):
     closure = re.search(r"\|([^|]*)\|\s*(?:->[^;{}]*)?$", prefix)
     if closure:
         patterns.append(closure[1])
-    arm = re.search(r"(?:^|[,{}])\s*([^;{}]+?)=>\s*$", prefix)
-    if arm:
-        patterns.append(arm[1])
     for pattern in patterns:
         for name in re.findall(r"\b[A-Za-z_]\w*\b", pattern):
             bindings.pop(name, None)
@@ -563,6 +597,19 @@ def cordis_service_calls(code, roots, inherited, bindings):
                   if type_of(match[1] or match[2]) in service_contexts}
     bindings = dict(bindings)
     child_by_offset = {offset: child for child, _, offset in children}
+
+    def restore_pattern(start, end):
+        return re.sub(
+            r"\{\}",
+            lambda braces: "{" + child_by_offset.get(start + braces.start(), "") + "}",
+            code[start:end],
+        )
+
+    arm_bindings = []
+    for start, arrow, end in match_arm_ranges(code):
+        pattern = re.split(r"\bif\b", restore_pattern(start, arrow), maxsplit=1)[0]
+        arm_bindings.append((start, end, pattern_binding_names(pattern)))
+
     condition_patterns = {}
     declaration_code = list(code)
     for condition in BLOCK_CONDITION.finditer(code):
@@ -570,11 +617,7 @@ def cordis_service_calls(code, roots, inherited, bindings):
         patterns = []
         for match in CONDITION_LET.finditer(code, *condition.span(1)):
             start, end = match.span(1)
-            pattern = re.sub(
-                r"\{\}",
-                lambda braces: "{" + child_by_offset[start + braces.start()] + "}",
-                code[start:end],
-            )
+            pattern = restore_pattern(start, end)
             # A named field or constructor in a pattern does not introduce a binding.
             pattern = re.sub(rf"(?<![\w:]){RUST_PATH}\s*(?=:(?!:)|[({{])", "", pattern)
             patterns.append(pattern)
@@ -593,8 +636,12 @@ def cordis_service_calls(code, roots, inherited, bindings):
             pattern, expression = value.groups()
             declaration = re.fullmatch(r"\s*(?:mut\s+)?(\w+)\s*(?::\s*(.+))?\s*", pattern)
             if declaration is None:
-                # Destructuring may introduce names hidden by split_scopes.
-                bindings.clear()
+                start, end = value.span(1)
+                annotation = re.search(r"(?<!:):(?!:)", code[start:end])
+                if annotation:
+                    end = start + annotation.start()
+                for name in pattern_binding_names(restore_pattern(start, end)):
+                    bindings.pop(name, None)
                 continue
             name, annotation = declaration.groups()
             expression = expression or ""
@@ -614,6 +661,8 @@ def cordis_service_calls(code, roots, inherited, bindings):
             # Expression closures have no child block to isolate their bindings.
             parameters = re.findall(r"\|([^|]*)\|", prefix.rsplit(";", 1)[-1])
             shadowed = any(re.search(rf"\b{re.escape(receiver)}\b", item) for item in parameters)
+            shadowed |= any(start <= offset < end and receiver in names
+                            for start, end, names in arm_bindings)
             if (not shadowed and not prefix.endswith((".", "::"))
                     and receiver_kind(bindings.get(receiver), chain) in service_contexts):
                 violations.add(method)
@@ -637,6 +686,10 @@ def cordis_service_calls(code, roots, inherited, bindings):
                 child_bindings = block_receiver_bindings(
                     prefix, bindings, condition_patterns.get(offset, ()),
                 )
+                for start, end, names in arm_bindings:
+                    if start <= offset < end:
+                        for name in names:
+                            child_bindings.pop(name, None)
             violations.update(cordis_service_calls(
                 child, roots if module else roots - local_modules,
                 {} if module else symbols, {} if module else child_bindings,
