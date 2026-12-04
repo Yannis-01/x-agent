@@ -123,6 +123,29 @@ fn other_function(ctx: &Context) { ctx.peek_service(); }
             with self.subTest(code=code):
                 self.assertTrue(CHECKER.cordis_service_calls(code, roots, {}, {}))
 
+    def test_crate_root_extern_alias_resolves_absolute_paths_in_child_modules(self):
+        code = """
+extern crate cordis_rs as framework;
+use cordis_rs as scoped;
+fn root(other: &::scoped::Context) { other.try_service(); }
+mod child {
+    extern crate cordis_rs as nested;
+    fn example<framework: Business>(
+        ctx: &::framework::Context, business: &framework::Context,
+        unrelated: &::nested::Context,
+    ) {
+        ctx.lookup_service();
+        business.try_service();
+        unrelated.try_service();
+        <::framework::Context>::peek_service(ctx);
+    }
+}
+"""
+        self.assertEqual(
+            CHECKER.cordis_service_calls(code, {"cordis_rs"}, {}, {}),
+            {"lookup_service", "peek_service"},
+        )
+
     def test_unknown_and_non_cordis_receivers_are_not_guessed(self):
         cases = [
             "fn f() { ctx.lookup_service::<Tools>(); }",

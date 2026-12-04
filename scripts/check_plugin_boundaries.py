@@ -403,6 +403,15 @@ def expanded_imports(code):
             for item in use_paths(tree)]
 
 
+def extern_crate_aliases(code):
+    for source, alias in re.findall(
+        r"\bextern\s+crate\s+([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*;",
+        code,
+    ):
+        if alias != "_":
+            yield source, alias or source
+
+
 def crate_root_aliases(code, roots):
     """Resolve whole-crate aliases, including chains and grouped `self as` imports."""
     aliases = set(roots)
@@ -414,11 +423,7 @@ def crate_root_aliases(code, roots):
         parts = path.strip().lstrip(":").split("::")
         if len(parts) == 1 or (len(parts) == 2 and parts[1] == "self"):
             edges.append((parts[0], alias.strip()))
-    for match in re.finditer(
-        r"\bextern\s+crate\s+([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*;",
-        code,
-    ):
-        edges.append((match[1], match[2] or match[1]))
+    edges.extend(extern_crate_aliases(code))
     for _ in range(len(edges) + 1):
         before = set(aliases)
         aliases.update(alias for source, alias in edges if source in aliases and alias != "_")
@@ -582,7 +587,7 @@ def service_type_of(path, symbols):
     return symbols.get(re.sub(r"\s+", "", path))
 
 
-def cordis_service_calls(code, roots, inherited, bindings):
+def cordis_service_calls(code, roots, inherited, bindings, *, crate_root=True):
     """Track Cordis receivers using local type and constructor evidence."""
     code, children = split_scopes(code)
     local_modules = set(re.findall(r"\bmod\s+(\w+)\s*(?=\{|;)", code))
@@ -593,7 +598,11 @@ def cordis_service_calls(code, roots, inherited, bindings):
         if path.split("::", 1)[0] in local_modules:
             del symbols[path]
     symbols.update({f"{alias}::{name}": name for alias in aliases for name in framework_types})
-    symbols.update({f"::{root}::{name}": name for root in roots for name in framework_types})
+    absolute_roots = roots
+    if crate_root:
+        # Only crate-root extern declarations add aliases to the extern prelude.
+        absolute_roots = roots | {alias for source, alias in extern_crate_aliases(code) if source in roots}
+    symbols.update({f"::{root}::{name}": name for root in absolute_roots for name in framework_types})
     for item in expanded_imports(code):
         path, _, alias = item.partition(" as ")
         if path.endswith("::*"):
@@ -721,6 +730,7 @@ def cordis_service_calls(code, roots, inherited, bindings):
             violations.update(cordis_service_calls(
                 child, roots if module else roots - local_modules,
                 child_symbols, {} if module else child_bindings,
+                crate_root=False,
             ))
     return violations
 
