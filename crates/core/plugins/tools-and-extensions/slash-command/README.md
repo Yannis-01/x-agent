@@ -79,7 +79,7 @@ async fn apply(&self, ctx: PluginRunContext, input: &Input) -> Result<(), Error>
 | 方法 | 路径 | 用途 |
 |---|---|---|
 | `GET` | `/api/v1/slash-command` | 列出已贡献的命令 |
-| `POST` | `/api/v1/slash-command/execute` | 分发 `{ line, session_id? }`；`Submit` 结果会作为 Turn 接纳，响应携带 `turn_id` |
+| `POST` | `/api/v1/slash-command/execute` | 分发 `{ line, session_id?, idempotency_key? }`；`Submit` 结果会作为 Turn 接纳，响应携带 `turn_id`。响应丢失后重试时传入同一个 `idempotency_key`，服务端不会重复提交 Turn |
 
 技能和命令资产在 `/api/v1/skill*` 与 `/api/v1/command*` 下有自己的管理端点
 （见 `core-sdk::Client`）；它们由各自的插件提供，不属于注册表。

@@ -150,8 +150,11 @@ impl<'a> Command<'a> {
             }
             Self::Message(message) => screen.message(client, message, None).await?,
             Self::Slash(line) => {
+                // 与取消、恢复等提交操作一致：先取一个幂等键，再随请求发出。
+                // 同一次操作若重试，复用这个键即可避免重复提交 Turn。
+                let id = request_id()?;
                 let response = client
-                    .execute_slash_command(line, Some(screen.session().as_str()))
+                    .execute_slash_command(line, Some(screen.session().as_str()), Some(&id))
                     .await?;
                 if response.kind == "submit" {
                     // The server admitted the asset body as a user turn; the
@@ -183,23 +186,30 @@ const RESERVED_COMMANDS: &[&str] = &[
     "/cancel",
     "/resume",
     "/message",
+    "/update",
 ];
 
-/// A slash candidate has a leading `/` followed by a plain command name made
-/// of lowercase letters, digits, `-`, `_` or `:` (namespace separator). Paths
-/// and other text are left to the normal "invalid command" path so they are
-/// never sent to the server.
+/// A slash candidate has a leading `/` immediately followed by a command name
+/// made of ASCII letters, digits, `-`, `_` or `:` (namespace separator). This
+/// is the same rule the asset validators apply (`is_ascii_alphanumeric`), so an
+/// asset the catalogues accept is never rejected here before it reaches the
+/// server. Whatever follows the name is the argument text and is not checked.
+/// Paths, a space between `/` and the name, and other text are left to the
+/// normal "invalid command" path so they are never sent to the server.
 fn is_slash_candidate(line: &str) -> bool {
     let trimmed = line.trim();
     let Some(rest) = trimmed.strip_prefix('/') else {
         return false;
     };
+    // `rest` starts at the first character after `/`; a leading space there
+    // means the name itself is missing (`/ deploy`), which is not a command.
     let name = rest.split_whitespace().next().unwrap_or("");
     !name.is_empty()
+        && rest.starts_with(name)
         && name.len() <= 128
-        && name.chars().all(|c| {
-            c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-' || c == '_' || c == ':'
-        })
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == ':')
 }
 
 pub(crate) fn request_id() -> Result<String> {

@@ -1,6 +1,6 @@
-//! Unit tests for the minimal frontmatter parser.
+//! 最小 frontmatter 解析器的单元测试。
 
-use crate::{AssetError, parse_frontmatter};
+use crate::{AssetError, parse_frontmatter, read_frontmatter_file};
 
 #[test]
 fn parses_name_description_and_body() {
@@ -53,4 +53,76 @@ fn scalar_accepts_numbers_and_bools_but_text_does_not() {
     assert_eq!(frontmatter.scalar("label").as_deref(), Some("v3"));
     assert_eq!(frontmatter.scalar("empty"), None);
     assert_eq!(frontmatter.scalar("missing"), None);
+}
+
+#[test]
+fn an_indented_dashes_line_inside_a_block_scalar_is_metadata_not_the_closing_marker() {
+    // A YAML block scalar may legitimately contain an indented `---`. Treating
+    // that line as the closing marker would cut the frontmatter short and hand
+    // the remaining metadata to the model as prompt body.
+    let raw = "---\nname: deploy\ndescription: |\n  Run the deploy.\n  ---\n  Then verify.\nversion: 3\n---\nReal body.\n";
+    let frontmatter = parse_frontmatter(raw).unwrap();
+    assert_eq!(frontmatter.text("name"), Some("deploy"));
+    assert_eq!(
+        frontmatter.scalar("version").as_deref(),
+        Some("3"),
+        "metadata after the indented dashes must survive"
+    );
+    let description = frontmatter.text("description").unwrap();
+    assert!(
+        description.contains("---"),
+        "the block scalar keeps its indented dashes"
+    );
+    assert!(
+        !description.contains("version"),
+        "the block scalar must not swallow later fields"
+    );
+    assert_eq!(
+        frontmatter.body, "Real body.\n",
+        "nothing from the metadata leaks into the body"
+    );
+}
+
+#[test]
+fn reading_a_file_stops_at_the_size_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("big.md");
+
+    // The size check must bound what is actually read, not what `metadata`
+    // reported a moment earlier: a file that grows between the check and the
+    // read may not be pulled into memory in full.
+    let content = "---\nname: big\n---\n".to_string() + &"x".repeat(200_000);
+    std::fs::write(&path, &content).unwrap();
+    assert!(matches!(
+        read_frontmatter_file(&path, 1024),
+        Err(AssetError::TooLarge)
+    ));
+
+    // Exactly at the limit is accepted, one byte over is not. The padding is
+    // derived from the prefix so the arithmetic cannot drift.
+    let prefix = "---\nname: a\n---\n";
+    let at_limit = format!("{prefix}{}", "y".repeat(1024 - prefix.len()));
+    assert_eq!(at_limit.len(), 1024);
+    std::fs::write(&path, &at_limit).unwrap();
+    assert_eq!(
+        read_frontmatter_file(&path, 1024).unwrap().text("name"),
+        Some("a")
+    );
+
+    let over_limit = format!("{at_limit}y");
+    std::fs::write(&path, &over_limit).unwrap();
+    assert!(matches!(
+        read_frontmatter_file(&path, 1024),
+        Err(AssetError::TooLarge)
+    ));
+
+    // Non-files and missing files are ordinary I/O errors, not panics.
+    assert!(matches!(
+        read_frontmatter_file(dir.path(), 1024),
+        Err(AssetError::Io(_))
+    ));
+    assert!(matches!(
+        read_frontmatter_file(&dir.path().join("missing.md"), 1024),
+        Err(AssetError::Io(_))
+    ));
 }

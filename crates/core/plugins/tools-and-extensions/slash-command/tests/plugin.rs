@@ -28,6 +28,68 @@ fn context() -> SlashCommandContext<'static> {
     }
 }
 
+/// 持有另一条命令注册句柄的处理器。句柄在命令注册之后才放进去，
+/// 所以用 `Mutex<Option<_>>` 延迟绑定。
+struct HoldsRegistration(std::sync::Mutex<Option<SlashCommandRegistration>>);
+
+impl SlashCommandHandler for HoldsRegistration {
+    fn execute<'a>(
+        &'a self,
+        _raw_args: &'a str,
+        _context: &'a SlashCommandContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>
+    {
+        Box::pin(async move { Ok(SlashCommandResult::Text("holder".into())) })
+    }
+}
+
+#[test]
+fn unregistering_a_handler_that_owns_another_registration_does_not_deadlock() {
+    // A handler may legitimately hold the registration of another command (a
+    // plugin that contributes several commands and keeps the handles together).
+    // Dropping the outer entry then drops the inner handle, whose destructor
+    // re-enters the same registry. That re-entry must happen after the lock is
+    // released, or the outer unregister waits forever on the lock it holds.
+    let registry = Arc::new(SlashCommandRegistryService::new(SlashCommandRegistry::new()));
+    let inner = registry
+        .register(
+            "inner",
+            "held by the outer handler",
+            &[],
+            Arc::new(Echo("inner")),
+        )
+        .unwrap();
+    let holder = Arc::new(HoldsRegistration(std::sync::Mutex::new(None)));
+    let outer = registry
+        .register("outer", "holds the inner registration", &[], holder.clone())
+        .unwrap();
+    *holder.0.lock().unwrap() = Some(inner);
+    // The registry must be the last owner of the handler, otherwise dropping
+    // the outer entry would not destroy it and the inner handle would survive.
+    drop(holder);
+
+    // Dropping the outer handle removes "outer" and destroys the holder, which
+    // drops the inner handle and removes "inner". Before the fix this line
+    // deadlocked; the test has no timeout, so a regression hangs visibly.
+    drop(outer);
+
+    let names: Vec<String> = registry
+        .list()
+        .into_iter()
+        .map(|entry| entry.name)
+        .collect();
+    assert!(
+        names.is_empty(),
+        "both commands must be gone, found {names:?}"
+    );
+    assert!(
+        registry
+            .register("outer", "free again", &[], Arc::new(Echo("outer")))
+            .is_ok(),
+        "the registry lock must be usable again"
+    );
+}
+
 #[tokio::test]
 async fn registers_lists_and_dispatches_by_name_and_alias() {
     let service = SlashCommandRegistryService::new(SlashCommandRegistry::new());

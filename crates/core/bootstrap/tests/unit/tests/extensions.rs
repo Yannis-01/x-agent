@@ -348,6 +348,58 @@ async fn deleting_a_bundled_skill_takes_its_directory_but_leaves_siblings_alone(
     assert_eq!(names, ["sibling"]);
 }
 
+/// 根目录下直接放置的 `SKILL.md` 是单文件技能。删除它只能移除这一个文件：
+/// 按文件名把它当成目录形式的技能，会递归删除整个技能根目录，也就是用户
+/// 的全部技能。
+#[tokio::test]
+async fn deleting_a_flat_SKILL_md_in_the_root_removes_only_that_file() {
+    let user = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    write_skill(user.path(), "deploy", "Body.", "");
+    write_skill(user.path(), "review", "Body.", "");
+    fs::write(
+        user.path().join("SKILL.md"),
+        "---\nname: root-note\ndescription: a flat skill that happens to be called SKILL.md\n---\nBody.\n",
+    )
+    .unwrap();
+
+    let mut state = ServerState::with_auth_token("secret");
+    state.bind_skills(Arc::new(SkillCatalogService::new(
+        SkillCatalog::load(&SkillConfig::new(user.path(), project.path())).unwrap(),
+    )));
+    let app = router(state);
+
+    let (status, body) = call(
+        &app,
+        Method::DELETE,
+        "/api/v1/skill",
+        Some(r#"{"id":"root-note"}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+
+    assert!(
+        !user.path().join("SKILL.md").exists(),
+        "the flat skill itself is removed"
+    );
+    assert!(
+        user.path().join("deploy/SKILL.md").exists(),
+        "every other skill must survive"
+    );
+    assert!(
+        user.path().join("review/SKILL.md").exists(),
+        "every other skill must survive"
+    );
+    let (_, list) = call(&app, Method::GET, "/api/v1/skill", None).await;
+    let names: Vec<_> = list
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["deploy", "review"]);
+}
+
 #[tokio::test]
 async fn command_list_detail_all_and_delete() {
     let f = fixture(sample_skills, sample_commands);
@@ -366,7 +418,7 @@ async fn command_list_detail_all_and_delete() {
     assert_eq!(list[0]["source"], "command");
     assert_eq!(list[1]["scope"], "global"); // team/fix.md lives under the user root in this fixture
 
-    let (status, all) = call(&f.app, Method::GET, "/api/v1/command/all", None).await;
+    let (status, all) = call(&f.app, Method::GET, "/api/v1/commands", None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(all["commands"].as_array().unwrap().len(), 2);
     assert_eq!(all["market_commands"], serde_json::json!([]));
@@ -385,6 +437,53 @@ async fn command_list_detail_all_and_delete() {
     assert_eq!(body["success"], true);
     let (_, list) = call(&f.app, Method::GET, "/api/v1/command", None).await;
     assert_eq!(list.as_array().unwrap().len(), 1);
+}
+
+/// `all` 是合法的命令名。聚合结果放在复数路径 `/commands` 上，
+/// 所以名为 `all` 的命令仍能通过 `/command/all` 查看和删除。
+#[tokio::test]
+async fn a_command_named_all_is_addressable_and_deletable() {
+    let user = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    fs::write(
+        user.path().join("all.md"),
+        "---\ndescription: the command literally named all\n---\nBody.\n",
+    )
+    .unwrap();
+
+    let mut state = ServerState::with_auth_token("secret");
+    state.bind_commands(Arc::new(CommandCatalogService::new(
+        CommandCatalog::load(&CommandConfig::new(user.path(), project.path())).unwrap(),
+    )));
+    let app = router(state);
+
+    // Detail is the dynamic `{name}` route and returns the command, not an
+    // aggregate: before the path change a static `/command/all` shadowed it.
+    let (status, detail) = call(&app, Method::GET, "/api/v1/command/all", None).await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["name"], "all");
+    assert_eq!(detail["description"], "the command literally named all");
+    assert!(
+        detail.get("market_commands").is_none(),
+        "detail must not be the aggregate"
+    );
+
+    // The aggregate keeps working on its own plural path.
+    let (status, aggregate) = call(&app, Method::GET, "/api/v1/commands", None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(aggregate["commands"].as_array().unwrap().len(), 1);
+
+    // DELETE on the same dynamic route removes the command.
+    let (status, body) = call(&app, Method::DELETE, "/api/v1/command/all", None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["success"], true);
+    assert!(
+        !user.path().join("all.md").exists(),
+        "the file must be removed"
+    );
+
+    let (status, _) = call(&app, Method::GET, "/api/v1/command/all", None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // ---------------------------------------------------------------------------
@@ -530,8 +629,9 @@ async fn slash_execute_submits_a_skill_as_a_user_turn() {
         Some(r#"{"line":"/safe-edit","session_id":"session-1"}"#),
     )
     .await;
-    // 接纳是异步的：Turn 已被接受，但尚未完成。
-    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    // 统一返回 200：OpenAPI 契约只声明了一个成功状态，`submit` 结果用它应答，
+    // Turn 的接纳是异步的，调用方通过 `turn_id` 跟进。
+    assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["type"], "submit");
     assert_eq!(body["content"], "Edit with care.");
     let turn_id = body["turn_id"].as_str().unwrap();
@@ -674,4 +774,130 @@ fn duplicate_slash_registration_is_a_conflict() {
         .err()
         .expect("duplicate must be rejected");
     assert!(matches!(second, SlashCommandError::Conflict(name) if name == "dup"));
+}
+
+// ---------------------------------------------------------------------------
+// 权限：只读令牌不得修改状态
+// ---------------------------------------------------------------------------
+
+use crate::device_credentials::{DeviceCredentials, DeviceCredentialsPlugin, TokenScope};
+use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
+use cordis_rs::Service;
+use std::time::Duration;
+
+/// 挂载设备凭据服务并签发一枚只读令牌。返回的元组必须比使用它的 `ServerState`
+/// 活得更久：运行时和存储一旦释放，令牌就失效。
+struct ReadOnlyToken {
+    token: String,
+    credentials: Arc<DeviceCredentials>,
+    _runtime: Arc<crate::service::builtin_runtime::BuiltinRuntime>,
+    _storage: Arc<SqliteStore>,
+}
+
+async fn read_only_token() -> ReadOnlyToken {
+    let mut runtime = crate::service::builtin_runtime::BuiltinRuntime::new();
+    let storage = SqliteStore::open_in_memory().unwrap();
+    runtime
+        .mount_service::<_, SqliteStore>(SqliteStoragePlugin, storage.clone())
+        .await
+        .unwrap();
+    let credentials = runtime
+        .mount_service::<_, DeviceCredentials>(
+            DeviceCredentialsPlugin,
+            Arc::new(tempfile::tempfile().unwrap()),
+        )
+        .await
+        .unwrap();
+    credentials
+        .register_device("reader", "local-user", "keychain:reader")
+        .unwrap();
+    let token = credentials
+        .issue_token("reader", &[TokenScope::Read], Duration::from_secs(60))
+        .unwrap();
+    ReadOnlyToken {
+        token: token.expose_secret().to_owned(),
+        credentials,
+        _runtime: Arc::new(runtime),
+        _storage: storage,
+    }
+}
+
+#[tokio::test]
+async fn a_read_only_device_token_cannot_enable_disable_or_delete_skills() {
+    // Enable and disable persist a change to shared catalogue state, exactly
+    // like delete, so a token that may only read must be refused on all three.
+    let read = read_only_token().await;
+    let user = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    write_skill(user.path(), "safe-edit", "Edit with care.", "");
+
+    let mut state = ServerState::with_auth_token("secret");
+    state.auth_token = Some("launcher".into());
+    state.devices = Some(read.credentials.as_ref().clone());
+    state.bind_skills(Arc::new(SkillCatalogService::new(
+        SkillCatalog::load(&SkillConfig::new(user.path(), project.path())).unwrap(),
+    )));
+    let app = router(state);
+
+    let read_token = Some(read.token.as_str());
+    // Reading is what the token is for.
+    let (status, _) = call_with(&app, Method::GET, "/api/v1/skill", read_token, None).await;
+    assert_eq!(status, StatusCode::OK, "read access must keep working");
+
+    // Every state-changing endpoint refuses it.
+    for (method, path, body) in [
+        (
+            Method::POST,
+            "/api/v1/skill/disable",
+            Some(r#"{"id":"safe-edit"}"#),
+        ),
+        (
+            Method::POST,
+            "/api/v1/skill/enable",
+            Some(r#"{"id":"safe-edit"}"#),
+        ),
+        (
+            Method::DELETE,
+            "/api/v1/skill",
+            Some(r#"{"id":"safe-edit"}"#),
+        ),
+    ] {
+        let (status, _) = call_with(&app, method.clone(), path, read_token, body).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{method} {path}");
+    }
+    // Nothing changed: the skill is still enabled and its file is intact.
+    assert!(user.path().join("safe-edit/SKILL.md").exists());
+    let (status, list) = call_with(&app, Method::GET, "/api/v1/skill", read_token, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(list[0]["enabled"], true);
+}
+
+/// `call` 的通用形式：令牌由调用方给出，这样可以用非启动器的设备令牌发请求。
+async fn call_with(
+    app: &axum::Router,
+    method: Method,
+    uri: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (StatusCode, serde_json::Value) {
+    let mut request = Request::builder().method(method).uri(uri).header(
+        "authorization",
+        format!("Bearer {}", token.unwrap_or_default()),
+    );
+    if body.is_some() {
+        request = request.header("content-type", "application/json");
+    }
+    let request = request
+        .body(body.map_or_else(Body::empty, |body| Body::from(body.to_owned())))
+        .unwrap();
+    let response = app.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    let json = if text.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&text).unwrap_or_else(|error| panic!("invalid JSON `{text}`: {error}"))
+    };
+    (status, json)
 }

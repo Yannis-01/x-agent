@@ -801,6 +801,7 @@ name = "codeagent-extension-assets"
 version = "0.1.0"
 dependencies = [
  "serde_yaml",
+ "tempfile",
  "thiserror",
 ]
 
@@ -1017,16 +1018,20 @@ dependencies = [
 name = "codeagent-plugin-extension-context"
 version = "0.1.0"
 dependencies = [
+ "chrono",
  "codeagent-plugin-command-management",
  "codeagent-plugin-session-management",
  "codeagent-plugin-skill-management",
+ "codeagent-plugin-slash-command",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "serde_json",
  "skill-command-contracts",
  "tempfile",
  "tokio",
+ "uuid",
 ]
 
 [[package]]

@@ -4,7 +4,7 @@
 //! 但不会使用，因此将来新增字段不会改变文件格式或加载器的入口。
 
 use crate::{AssetError, DEFAULT_MAX_FILE_BYTES};
-use std::{collections::BTreeMap, fs, path::Path};
+use std::{collections::BTreeMap, fs, io::Read, path::Path};
 
 /// 一个扩展文件的 frontmatter 键值，以及其后的 Markdown 正文。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -56,7 +56,9 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
     let mut closing = None;
     for line in lines {
         offset += line.len();
-        if line.trim_end_matches(['\r', '\n']).trim() == "---" {
+        // 只认独立成行、未缩进的 `---`：YAML 块标量里缩进的 `---` 属于元数据，
+        // 不能当作结束标记，否则其后的元数据会被当成正文。
+        if line.trim_end_matches(['\r', '\n']) == "---" {
             closing = Some(offset - line.len());
             break;
         }
@@ -91,15 +93,32 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
     Ok(Frontmatter { values, body })
 }
 
-/// 最多读取 `max_bytes` 字节并解析 frontmatter。过大的文件会在分配内存之前
-/// 就被拒绝，这样内存占用不会随外部可控的内容增长。
+/// 读取至多 `max_bytes` 字节并解析 frontmatter。
+///
+/// 文件只打开一次，并且实际读取的字节数被限制在 `max_bytes + 1`：多出的
+/// 一个字节只用来判断文件是否超限。这样即使文件在打开之后被替换或增大，
+/// 读入内存的数据量也不会超过上限。
 pub fn read_frontmatter_file(path: &Path, max_bytes: usize) -> Result<Frontmatter, AssetError> {
     let max_bytes = max_bytes.clamp(1, DEFAULT_MAX_FILE_BYTES);
-    let metadata = fs::metadata(path).map_err(AssetError::Io)?;
-    if metadata.len() > max_bytes as u64 {
-        return Err(AssetError::TooLarge);
+    let mut file = fs::File::open(path).map_err(AssetError::Io)?;
+    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+    // 读取上限比允许的大小多一个字节：读到 `max_bytes + 1` 字节即说明超限。
+    let limit = max_bytes.saturating_add(1);
+    let mut buffer = [0u8; 8192];
+    let chunk = buffer.len();
+    loop {
+        let remaining = limit - bytes.len();
+        if remaining == 0 {
+            return Err(AssetError::TooLarge);
+        }
+        let read = file
+            .read(&mut buffer[..remaining.min(chunk)])
+            .map_err(AssetError::Io)?;
+        if read == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buffer[..read]);
     }
-    let bytes = fs::read(path).map_err(AssetError::Io)?;
     if bytes.len() > max_bytes {
         return Err(AssetError::TooLarge);
     }

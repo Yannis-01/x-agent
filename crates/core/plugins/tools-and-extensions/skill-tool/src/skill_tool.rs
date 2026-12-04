@@ -97,16 +97,21 @@ pub fn describe(sources: &Sources) -> String {
 
 /// Resolve `name` to a body. Commands take precedence over skills.
 fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
-    if let Some(commands) = &sources.commands
-        && let Ok(body) = commands.load(name)
-    {
-        return Ok(body);
+    // 只有命令目录明确回答“没有这个名称”时才回退到技能目录。其他失败
+    // （目录不可用、资产被锁定）必须原样返回：静默回退会让模型收到另一份
+    // 指令，而工具描述里列出的却是命令。
+    if let Some(commands) = &sources.commands {
+        match commands.load(name) {
+            Ok(body) => return Ok(body),
+            Err(ExtensionError::NotFound(_)) => {}
+            Err(error) => return Err(error),
+        }
     }
     if let Some(skills) = &sources.skills {
         return skills.load(name);
     }
+    // Only commands exist: surface the command catalogue's own error.
     match &sources.commands {
-        // Only commands exist: surface the command catalogue's own error.
         Some(c) => c.load(name),
         None => Err(ExtensionError::NotFound(name.to_owned())),
     }

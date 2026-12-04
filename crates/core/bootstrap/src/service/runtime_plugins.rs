@@ -241,6 +241,12 @@ pub(super) async fn retire(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
+        // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
+        // 目录手里的 RAII 句柄就无处注销。
+        CommandCatalogService::NAME,
+        SkillCatalogService::NAME,
+        SlashCommandRegistryService::NAME,
         crate::device_credentials::DeviceCredentials::NAME,
         codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime::NAME,
         MemoryService::NAME,

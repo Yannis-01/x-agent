@@ -37,6 +37,11 @@ pub struct SkillSummary {
     pub scope: ExtensionScope,
     pub enabled: bool,
     pub path: String,
+    /// 技能是否为目录形式（`<name>/SKILL.md`）。删除时据此决定移除整个
+    /// 目录还是只移除 `path` 这一个文件。不能从文件名推断：根目录下直接
+    /// 放置的 `SKILL.md` 是单文件技能，按文件名推断会把它的父目录——也就是
+    /// 整个技能根目录——删掉。仅内部使用，不进入对外的响应。
+    pub is_bundle: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]

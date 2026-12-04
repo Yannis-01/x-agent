@@ -78,7 +78,7 @@ pub const SLASH_COMMAND_EXECUTE: Contract = Contract {
     tags: &["slash-command"],
     summary: "Execute a slash command",
     description: Some(
-        "A `text` result is shown to the user; a `submit` result is admitted as a turn and answers 202 with its id.",
+        "A `text` result is shown to the user; a `submit` result is admitted as a turn. Both answer 200 with the same body, a `submit` result carries the turn id.",
     ),
     auth: Auth {
         kind: "root",

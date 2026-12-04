@@ -96,6 +96,32 @@ async fn list_is_empty_when_no_files_exist() {
 }
 
 #[tokio::test]
+async fn skills_without_a_name_field_default_to_their_own_file_or_directory_name() {
+    // Authors may omit `name`. A bundle takes its directory's name and a flat
+    // file takes its own file stem. Flat files must not fall back to the root
+    // directory's name, or every nameless flat file in the same root would be
+    // called `skills` and collapse into one entry.
+    let f = mount().await;
+    let write = |path: std::path::PathBuf, body: &str| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, format!("---\ndescription: d\n---\n{body}")).unwrap();
+    };
+    write(f.user.path().join("alpha.md"), "Alpha.");
+    write(f.user.path().join("beta.md"), "Beta.");
+    write(f.user.path().join("gamma/SKILL.md"), "Gamma.");
+
+    let listed = names(&f.catalog);
+    assert_eq!(
+        listed,
+        ["alpha", "beta", "gamma"],
+        "each nameless skill keeps its own identity"
+    );
+    assert_eq!(f.catalog.load("alpha").unwrap(), "Alpha.");
+    assert_eq!(f.catalog.load("beta").unwrap(), "Beta.");
+    assert_eq!(f.catalog.load("gamma").unwrap(), "Gamma.");
+}
+
+#[tokio::test]
 async fn list_finds_bundles_and_flat_files_in_both_roots_sorted_by_name() {
     let f = mount().await;
     write_bundle(f.user.path(), "safe-edit", "Edit.", "");
@@ -244,7 +270,106 @@ async fn toggling_an_unknown_skill_is_not_found_and_writes_nothing() {
     assert!(!f.state.path().join("skills.json").exists());
 }
 
+#[tokio::test]
+async fn the_state_file_is_replaced_in_place_and_never_disappears() {
+    // A disabled skill must stay disabled across a restart. That holds only if
+    // every update leaves a complete state file on disk: an update that removes
+    // the old file before renaming the new one into place opens a window in
+    // which a crash loses the whole disabled set and re-enables everything.
+    let f = mount().await;
+    for name in ["a", "b", "c"] {
+        write_bundle(f.user.path(), name, "Body.", "");
+    }
+    let state = f.state.path().join("skills.json");
+
+    for name in ["a", "b", "c"] {
+        f.catalog.set_enabled(name, false).unwrap();
+        // After every single update the file exists, parses, and is the only
+        // file in play: no leftover temporary, and never a missing target.
+        assert!(
+            state.is_file(),
+            "state file vanished while disabling {name}"
+        );
+        let parsed: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
+        assert_eq!(parsed["version"], 1);
+        assert!(
+            !f.state.path().join("skills.json.tmp").exists(),
+            "temporary file left behind"
+        );
+    }
+
+    // What a restart reads back is exactly what was committed: a fresh catalogue
+    // over the same roots, pointed at the same state file, starts from disk.
+    let reloaded = SkillCatalogService::new(
+        SkillCatalog::load(&SkillConfig {
+            user_root: f.user.path().to_owned(),
+            project_root: f.project.path().to_owned(),
+            state_path: Some(state.clone()),
+            max_file_bytes: 64 * 1024,
+        })
+        .unwrap(),
+    );
+    let enabled: Vec<bool> = reloaded
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.enabled)
+        .collect();
+    assert_eq!(enabled, vec![false, false, false]);
+
+    // Re-enabling goes through the same path and must also keep the file intact.
+    f.catalog.set_enabled("b", true).unwrap();
+    assert!(state.is_file());
+    assert_eq!(
+        fs::read_to_string(&state).unwrap(),
+        "{\"version\":1,\"disabled\":[\"a\",\"c\"]}"
+    );
+}
+
 // ---- 删除（通过移除文件；SDK 的 DELETE 端点做的是同样的事）----
+
+#[tokio::test]
+async fn a_flat_file_called_skill_md_in_the_root_is_a_single_file_skill() {
+    // The catalogue accepts a plain `SKILL.md` placed directly in the root as a
+    // single-file skill. Discovery must record it as flat, never as a bundle:
+    // the HTTP delete handler removes a bundle's whole directory, and treating
+    // this file as a bundle would recursively delete every skill the user has.
+    let f = mount().await;
+    write_bundle(f.user.path(), "deploy", "Deploy.", "");
+    fs::write(
+        f.user.path().join("SKILL.md"),
+        "---\nname: root-note\ndescription: a flat skill that happens to be called SKILL.md\n---\nBody.\n",
+    )
+    .unwrap();
+
+    let listed = f.catalog.list().unwrap();
+    let by = |n: &str| listed.iter().find(|s| s.name == n).unwrap();
+    assert!(
+        !by("root-note").is_bundle,
+        "a plain file in the root is flat, not a bundle"
+    );
+    assert!(
+        by("deploy").is_bundle,
+        "a <name>/SKILL.md directory is a bundle"
+    );
+    assert_eq!(
+        by("root-note").path,
+        format!("{}/SKILL.md", display(f.user.path()))
+    );
+
+    // Its default name comes from the file stem, not from the root directory.
+    fs::write(
+        f.user.path().join("nameless.md"),
+        "---\ndescription: d\n---\nBody.\n",
+    )
+    .unwrap();
+    assert!(names(&f.catalog).contains(&"nameless".to_string()));
+}
+
+fn display(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
 
 #[tokio::test]
 async fn removing_the_file_removes_the_skill_from_list_and_get() {

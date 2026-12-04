@@ -45,6 +45,7 @@ pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
 pub struct SlashCommandRegistration {
     backend: Arc<dyn SlashCommandRegistryBackend>,
     name: String,
+    description: String,
     aliases: Vec<String>,
     generation: u64,
 }
@@ -52,6 +53,12 @@ pub struct SlashCommandRegistration {
 impl SlashCommandRegistration {
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    /// 注册时使用的描述。同步器用它判断资产描述是否已经变化、是否需要
+    /// 重新注册。
+    pub fn description(&self) -> &str {
+        &self.description
     }
 
     /// 本次注册的代次令牌，用于陈旧句柄的安全诊断。
@@ -66,6 +73,7 @@ impl SlashCommandRegistration {
         Self {
             backend: backend.0.clone(),
             name: name.to_owned(),
+            description: String::new(),
             aliases: Vec::new(),
             generation,
         }
@@ -106,6 +114,7 @@ impl SlashCommandRegistryService {
         Ok(SlashCommandRegistration {
             backend: self.0.clone(),
             name: name.to_owned(),
+            description: description.to_owned(),
             aliases: aliases.iter().map(|alias| alias.to_string()).collect(),
             generation,
         })

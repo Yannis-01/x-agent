@@ -227,7 +227,9 @@ fn router_with_transport(
         .route("/api/v1/skill", delete(skills::delete))
         .route("/api/v1/skill/validate", post(skills::validate))
         .route("/api/v1/command", get(commands::list))
-        .route("/api/v1/command/all", get(commands::list_all))
+        // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
+        // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
+        .route("/api/v1/commands", get(commands::list_all))
         .route(
             "/api/v1/command/{name}",
             get(commands::detail).delete(commands::delete),

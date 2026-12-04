@@ -40,6 +40,7 @@ impl SkillProvider for Fixed {
             scope: self.scope,
             enabled: true,
             path: format!("{}:{}", self.scope.as_str(), self.name),
+            is_bundle: false,
         }])
     }
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
@@ -193,4 +194,89 @@ fn filesystem_providers_are_per_scope_and_project_overrides_user() {
     assert_eq!(by("only-project").scope, ExtensionScope::Project);
     assert_eq!(by("both").scope, ExtensionScope::Project);
     assert_eq!(catalog.load("both").unwrap(), "project body");
+}
+
+/// 在回调里回读同一个目录的 Provider：先查一条基础技能，再返回自己的结果。
+struct ReadsBack {
+    inner: Fixed,
+    /// 指向所属目录的弱引用：Provider 与目录互相引用，用 `Weak` 避免引用环。
+    catalog: std::sync::Weak<SkillCatalogService>,
+    /// 防止回读再次触发自身：只在最外层回调里回读一次。
+    reading: std::sync::atomic::AtomicBool,
+}
+
+impl ReadsBack {
+    /// 回读一次目录。已经在回读中时直接返回，避免无限递归。
+    fn read_back(&self, action: impl FnOnce(&SkillCatalogService)) {
+        if self.reading.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if let Some(catalog) = self.catalog.upgrade() {
+            action(&catalog);
+        }
+        self.reading
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl SkillProvider for ReadsBack {
+    fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
+        // Re-enter the same catalogue while our own `list` is in progress.
+        // If the catalogue held its providers lock across this callback, the
+        // read-back below would wait on that lock forever.
+        self.read_back(|catalog| {
+            let _ = catalog.list();
+        });
+        self.inner.list()
+    }
+    fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
+        self.read_back(|catalog| {
+            let _ = catalog.get("base");
+        });
+        self.inner.get(name)
+    }
+    fn scope(&self) -> ExtensionScope {
+        self.inner.scope()
+    }
+    fn priority(&self) -> u32 {
+        self.inner.priority()
+    }
+}
+
+#[test]
+fn a_provider_that_reads_back_into_the_same_catalogue_does_not_deadlock() {
+    // `list()` and `get()` run external code. The catalogue must not hold its
+    // providers lock while calling them, or a provider that consults the same
+    // catalogue waits forever on the lock the caller already holds.
+    let catalog = Arc::new(SkillCatalogService::new(SkillCatalog::new(None)));
+    let _base = catalog.register_provider(Arc::new(Fixed {
+        name: "base",
+        body: "Base.",
+        scope: ExtensionScope::User,
+        priority: 0,
+    }));
+    // The provider is bound to the catalogue through a Weak reference, so the
+    // re-entrant read really happens (and the Arc cycle is avoided).
+    let reads_back = ReadsBack {
+        inner: Fixed {
+            name: "wrapped",
+            body: "Wrapped.",
+            scope: ExtensionScope::User,
+            priority: 1,
+        },
+        catalog: Arc::downgrade(&catalog),
+        reading: std::sync::atomic::AtomicBool::new(false),
+    };
+    let _wrapped = catalog.register_provider(Arc::new(reads_back));
+
+    // Both calls re-enter the catalogue from inside a provider callback.
+    let names: Vec<String> = catalog
+        .list()
+        .unwrap()
+        .into_iter()
+        .map(|s| s.name)
+        .collect();
+    assert_eq!(names, ["base", "wrapped"]);
+    assert_eq!(catalog.get("wrapped").unwrap().content, "Wrapped.");
+    assert_eq!(catalog.load("base").unwrap(), "Base.");
 }

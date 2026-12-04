@@ -35,13 +35,15 @@ pub const COMMAND_DETAIL: Contract = Contract {
 };
 
 pub const COMMAND_ALL: Contract = Contract {
-    id: "command.all",
+    id: "command.list-all",
     visibility: "public",
     clientMethod: None,
     requestType: RequestType::Void,
     responseType: "CommandAllResponse",
     method: "GET",
-    path: "/command/all",
+    // 复数路径：`/command/{name}` 是合法命令名的详情入口，静态的
+    // `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
+    path: "/commands",
     tags: &["command"],
     summary: "List installed and marketplace commands",
     description: Some("`market_commands` is empty until the marketplace is delivered."),

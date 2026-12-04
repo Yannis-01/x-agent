@@ -7,3 +7,6 @@ license = "MIT"
 [dependencies]
 serde_yaml = "0.9"
 thiserror = "2"
+
+[dev-dependencies]
+tempfile = "3"

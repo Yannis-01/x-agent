@@ -130,6 +130,7 @@ impl SkillProvider for StaticSkillProvider {
             scope: ExtensionScope::User,
             enabled: true,
             path: "virtual".into(),
+            is_bundle: false,
         }])
     }
 

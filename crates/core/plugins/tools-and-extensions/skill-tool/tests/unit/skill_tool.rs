@@ -231,3 +231,54 @@ fn loading_is_parallel_and_has_no_side_effects() {
         ToolExecutionMode::Parallel
     );
 }
+
+/// 对指定名称始终返回 `Locked` 的命令 Provider，用来模拟被锁定的命令。
+struct Locking {
+    name: &'static str,
+}
+
+impl skill_command_contracts::CommandProvider for Locking {
+    fn list(&self) -> Result<Vec<skill_command_contracts::CommandSummary>, ExtensionError> {
+        Ok(Vec::new())
+    }
+    fn get(
+        &self,
+        name: &str,
+    ) -> Result<skill_command_contracts::CommandDefinition, ExtensionError> {
+        if name == self.name {
+            return Err(ExtensionError::Locked(name.to_owned()));
+        }
+        Err(ExtensionError::NotFound(name.to_owned()))
+    }
+}
+
+#[test]
+fn a_command_that_fails_to_load_is_never_replaced_by_a_same_named_skill() {
+    // Only `NotFound` may fall through to the skill catalogue. A command that
+    // is locked, or a catalogue that is unavailable, must surface its own
+    // error: silently loading the same-named skill would hand the model a
+    // different instruction than the one the tool description advertised.
+    let dir = TempDir::new().unwrap();
+    let skills_dir = dir.path().join("skills");
+    fs::create_dir_all(&skills_dir).unwrap();
+    write_skill(&skills_dir, "deploy", "THE SKILL BODY", "a skill");
+    let skill_catalog = SkillCatalogService::new(SkillCatalog::new(None));
+    let _skill_handle =
+        skill_catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
+    let command_catalog = CommandCatalogService::new(CommandCatalog::new());
+    let _command_handle = command_catalog.register_provider(Arc::new(Locking { name: "deploy" }));
+    let tool = SkillTool::new(Sources {
+        skills: Some(skill_catalog),
+        commands: Some(command_catalog),
+    });
+
+    // A locked command reports the lock; the skill body never leaks out.
+    let error = call(&tool, "deploy").unwrap_err();
+    assert!(
+        matches!(error, ToolRuntimeError::Execution { ref detail } if detail.contains("locked")),
+        "{error:?}"
+    );
+    // A name the command catalogue does not have still falls back to a skill.
+    write_skill(&skills_dir, "plain", "PLAIN", "another skill");
+    assert_eq!(text(&call(&tool, "plain").unwrap()), "PLAIN");
+}

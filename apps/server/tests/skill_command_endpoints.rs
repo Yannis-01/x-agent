@@ -1,13 +1,13 @@
-//! //! 通过真实 TCP socket 测试 skill / command / slash-command 端点。
+//! 通过真实 TCP socket 测试 skill / command / slash-command 端点。
 //!
-//! //! `core-bootstrap` 里的路由级测试使用 `tower::oneshot`，跳过了 TCP、
-//! //! HTTP 组帧和真实的 JSON 编解码。本套件以客户端的方式驱动真实的
-//! //! `LocalService`，从而证明端点已接入生产组合根并能正确讲线协议。
+//! `core-bootstrap` 里的路由级测试使用 `tower::oneshot`，跳过了 TCP、
+//! HTTP 组帧和真实的 JSON 编解码。本套件以客户端的方式驱动真实的
+//! `LocalService`，从而证明端点已接入生产组合根并能正确讲线协议。
 //!
-//!
-//! //! 它刻意只断言协议形状，不断言目录内容：生产环境的根目录来自
-//! //! `~/.cac` 和 `<cwd>/.cac`，本测试无法在不改动进程全局环境的前提下
-//! //! 对其做隔离。
+//! 服务只接收数据目录，用户级的技能和命令目录仍从 `USERPROFILE` / `HOME`
+//! 推导。本套件会发送删除请求并提交 Turn，因此启动前把这两个变量指向
+//! 测试自己的临时目录，绝不触碰开发者机器上真实的 `~/.cac`。
+//! 环境变量是进程级的，所以四个测试用同一把锁串行执行。
 
 use core_bootstrap::LocalService;
 use std::{future::pending, net::SocketAddr, time::Duration};
@@ -18,6 +18,37 @@ use tokio::{
 };
 
 const LAUNCHER: &str = "skill-command-smoke-fixture";
+
+/// 环境变量是进程级状态：四个测试必须依次启动服务，否则一个测试的
+/// `USERPROFILE` 会被另一个测试在服务启动途中改掉。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 服务运行期间 `USERPROFILE` / `HOME` 指向的临时目录。它必须比服务活得久，
+/// 所以由调用方持有，直到服务停止。
+struct IsolatedHome(tempfile::TempDir);
+
+impl IsolatedHome {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: 调用方持有 `SERIAL`，本二进制内没有其他线程在此刻读写环境变量；
+        // 服务在 `drop` 之前已停止，不会读到被恢复后的值。
+        unsafe {
+            std::env::set_var("USERPROFILE", directory.path());
+            std::env::set_var("HOME", directory.path());
+        }
+        Self(directory)
+    }
+}
+
+impl Drop for IsolatedHome {
+    fn drop(&mut self) {
+        // SAFETY: 同上，仍在 `SERIAL` 的保护之内。
+        unsafe {
+            std::env::remove_var("USERPROFILE");
+            std::env::remove_var("HOME");
+        }
+    }
+}
 
 /// /// 最小 HTTP/1.1 客户端：每个连接只发一个请求，随后关闭。
 async fn request(
@@ -52,25 +83,79 @@ async fn request(
     (status, json)
 }
 
-async fn start() -> (
-    SocketAddr,
-    tempfile::TempDir,
-    tokio::task::JoinHandle<std::io::Result<()>>,
-) {
-    let directory = tempfile::tempdir().unwrap();
-    let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), LAUNCHER)
+/// 一个正在运行、目录完全隔离的服务。Rust 按字段声明顺序 drop，
+/// 所以锁放在最后：先停止服务、释放临时目录并恢复环境，最后才放行下一个测试。
+struct Running {
+    address: SocketAddr,
+    serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// 服务的可写数据目录（状态文件、数据库）。
+    data: tempfile::TempDir,
+    /// 项目级目录来自 `std::env::current_dir()`。服务从当前目录推导
+    /// `<cwd>/.cac/commands`，所以启动期间把当前目录切到临时目录，drop 时恢复。
+    _project: ProjectDir,
+    /// 用户级技能和命令目录的根，代替真实的 `~/.cac`。
+    _home: IsolatedHome,
+    /// 持有到测试结束，保证同一时刻只有一个测试在改环境变量。
+    _serial: tokio::sync::MutexGuard<'static, ()>,
+}
+
+/// 项目级目录来自 `std::env::current_dir()`。测试期间把它指向临时目录，
+/// 这样 `<cwd>/.cac/commands` 也落在夹具里。
+struct ProjectDir {
+    previous: std::path::PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+impl ProjectDir {
+    fn enter() -> Self {
+        let previous = std::env::current_dir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: 当前目录同样是进程级状态；调用方持有 `SERIAL`。
+        unsafe {
+            std::env::set_current_dir(directory.path()).unwrap();
+        }
+        Self {
+            previous,
+            _directory: directory,
+        }
+    }
+}
+
+impl Drop for ProjectDir {
+    fn drop(&mut self) {
+        // SAFETY: 同上。
+        unsafe {
+            let _ = std::env::set_current_dir(&self.previous);
+        }
+    }
+}
+
+/// 调用方先取 `SERIAL`，再把它传入：守卫随 `Running` 一起存活到测试结束，
+/// 所以环境变量和当前目录在整个服务运行期间都只属于这一个测试。
+async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
+    let home = IsolatedHome::new();
+    let project = ProjectDir::enter();
+    let data = tempfile::tempdir().unwrap();
+    let service = LocalService::open(data.path(), "127.0.0.1:0".parse().unwrap(), LAUNCHER)
         .await
         .unwrap();
     let address = service.local_addr().unwrap();
     let serve = tokio::spawn(service.serve_until(pending()));
-    // // 等监听器开始接受连接后再发第一个请求。
+    // 等监听器开始接受连接后再发第一个请求。
     for _ in 0..50 {
         if TcpStream::connect(address).await.is_ok() {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    (address, directory, serve)
+    Running {
+        address,
+        data,
+        _home: home,
+        _project: project,
+        _serial,
+        serve,
+    }
 }
 
 fn asset_shape(v: &serde_json::Value, keys: &[&str]) {
@@ -81,13 +166,14 @@ fn asset_shape(v: &serde_json::Value, keys: &[&str]) {
 
 #[tokio::test]
 async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
-    let (address, _directory, serve) = start().await;
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
 
     // // (方法, 路径, 带有效 token 时的预期状态码)
     let cases = [
         ("GET", "/api/v1/skill", 200),
         ("GET", "/api/v1/command", 200),
-        ("GET", "/api/v1/command/all", 200),
+        ("GET", "/api/v1/commands", 200),
         ("GET", "/api/v1/slash-command", 200),
         ("GET", "/api/v1/skill/exists?id=does-not-exist", 200),
         ("GET", "/api/v1/skill/detail?id=does-not-exist", 404),
@@ -147,12 +233,13 @@ async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
         );
     }
 
-    serve.abort();
+    server.serve.abort();
 }
 
 #[tokio::test]
 async fn every_endpoint_rejects_a_missing_or_wrong_token_over_tcp() {
-    let (address, _directory, serve) = start().await;
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
     let protected = [
         ("GET", "/api/v1/skill"),
         ("GET", "/api/v1/command"),
@@ -173,12 +260,13 @@ async fn every_endpoint_rejects_a_missing_or_wrong_token_over_tcp() {
         .await;
         assert_eq!(status, 401, "{method} {path} with wrong token");
     }
-    serve.abort();
+    server.serve.abort();
 }
 
 #[tokio::test]
 async fn slash_execute_round_trips_json_over_tcp() {
-    let (address, _directory, serve) = start().await;
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
 
     // // 未知命令：错误外层结构是合法 JSON，并带有稳定的错误码。
     let (status, body) = request(
@@ -217,12 +305,13 @@ async fn slash_execute_round_trips_json_over_tcp() {
     assert_eq!(body["valid"], false);
     assert!(body["errors"].is_array());
 
-    serve.abort();
+    server.serve.abort();
 }
 
 #[tokio::test]
 async fn enable_and_disable_persist_through_the_real_data_directory() {
-    let (address, directory, serve) = start().await;
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
     let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
     let Some(skill) = skills
         .as_array()
@@ -242,7 +331,7 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
         )
         .await;
         assert_eq!(status, 404);
-        serve.abort();
+        server.serve.abort();
         return;
     };
     let name = skill["name"].as_str().unwrap();
@@ -259,7 +348,7 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
     assert_eq!(body["success"], true);
 
     // // 状态文件位于服务自己的数据目录中。
-    let state = std::fs::read_to_string(directory.path().join("extensions/skills.json")).unwrap();
+    let state = std::fs::read_to_string(server.data.path().join("extensions/skills.json")).unwrap();
     assert!(
         state.contains(name),
         "disabled set must be persisted: {state}"
@@ -275,5 +364,5 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
     )
     .await;
     assert_eq!(status, 200);
-    serve.abort();
+    server.serve.abort();
 }

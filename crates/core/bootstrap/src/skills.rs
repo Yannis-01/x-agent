@@ -17,6 +17,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
 use extension_management_contracts::extensions::{SkillDetail, SkillDetailResponse200};
 use extension_management_contracts::requests::skill::{
     SkillDisableRequest, SkillEnableRequest, SkillListQuery, SkillRemoveRequest,
@@ -208,6 +209,10 @@ fn truncate(content: &str) -> (String, bool) {
         };
         if candidate.chars().count() > DETAIL_CHAR_LIMIT {
             let room = DETAIL_CHAR_LIMIT.saturating_sub(out.chars().count());
+            // 已经没有剩余空间时直接返回：再追加一个换行会让结果超出上限一个字符。
+            if room == 0 {
+                return (out, true);
+            }
             let prefix: String = line.chars().take(room.saturating_sub(1)).collect();
             if !out.is_empty() {
                 out.push('\n');
@@ -225,7 +230,11 @@ pub(crate) async fn enable(
     headers: HeaderMap,
     body: Option<Json<SkillEnableRequest>>,
 ) -> Response {
-    if require_read(&state, &headers).is_none() {
+    // 启用和禁用会修改持久化状态，与删除一样属于写操作：要求 write 作用域的 token。
+    if state
+        .identify(&headers, crate::device_credentials::TokenScope::Write)
+        .is_none()
+    {
         return unauthorized();
     }
     let Some(Json(request)) = body else {
@@ -241,7 +250,11 @@ pub(crate) async fn disable(
     headers: HeaderMap,
     body: Option<Json<SkillDisableRequest>>,
 ) -> Response {
-    if require_read(&state, &headers).is_none() {
+    // 同上：禁用也是写操作。
+    if state
+        .identify(&headers, crate::device_credentials::TokenScope::Write)
+        .is_none()
+    {
         return unauthorized();
     }
     let Some(Json(request)) = body else {
@@ -289,9 +302,11 @@ pub(crate) async fn delete(
         Err(error) => return extension_error(error),
     };
     let path = std::path::Path::new(&skill.summary.path);
-    // bundle 形式的技能位于 `<name>/SKILL.md`；只删文件会留下一个
-    // 空目录，因此连目录一起删除。
-    let target = if path.file_name().is_some_and(|name| name == "SKILL.md") {
+    // 资产形态以发现阶段的判定为准，不从文件名推断。目录形式的技能
+    // （`<name>/SKILL.md`）连目录一起删除，否则会留下一个空目录；单文件
+    // 形式的技能只删除这一个文件。按文件名推断会把根目录下直接放置的
+    // `SKILL.md` 当成目录形式，进而递归删除整个技能根目录。
+    let target = if skill.summary.is_bundle {
         path.parent()
             .map(std::path::Path::to_path_buf)
             .unwrap_or_else(|| path.to_path_buf())
@@ -327,16 +342,30 @@ pub(crate) async fn validate(
     let Some(Json(request)) = body else {
         return receipt(false, "file_path is required");
     };
+    // 读取和解析放到阻塞线程池：`file_path` 指向的是用户选择的任意文件，
+    // 同步读会占住处理请求的执行线程。读取本身由 `read_frontmatter_file`
+    // 限制在 64 KiB 以内，所以不会按文件大小分配内存。
+    let file_path = request.file_path;
+    let loaded = tokio::task::spawn_blocking(move || {
+        read_frontmatter_file(std::path::Path::new(&file_path), DEFAULT_MAX_FILE_BYTES)
+    })
+    .await;
     let mut errors = Vec::new();
-    let path = std::path::Path::new(&request.file_path);
-    let raw = match std::fs::read_to_string(path) {
-        Ok(raw) => raw,
+    let frontmatter = match loaded {
+        // 阻塞任务 panic 或被取消：按内部错误处理，不把请求挂死。
         Err(error) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse::new("internal", error.to_string(), true)),
+            )
+                .into_response();
+        }
+        Ok(Err(error)) => {
             errors.push(SkillValidationError {
                 field: "path".into(),
                 line: None,
                 message: format!("cannot read skill file: {error}"),
-                suggestion: Some("check that the path exists and is readable".into()),
+                suggestion: Some(error.reason().to_owned()),
             });
             return Json(SkillValidateResponse {
                 valid: false,
@@ -344,32 +373,23 @@ pub(crate) async fn validate(
             })
             .into_response();
         }
+        Ok(Ok(frontmatter)) => frontmatter,
     };
-    match codeagent_extension_assets::parse_frontmatter(&raw) {
-        Ok(frontmatter) => {
-            if frontmatter.text("name").is_none() {
-                errors.push(SkillValidationError {
-                    field: "name".into(),
-                    line: None,
-                    message: "frontmatter is missing a name".into(),
-                    suggestion: Some("add `name: <kebab-case-id>`".into()),
-                });
-            }
-            if frontmatter.body.trim().is_empty() {
-                errors.push(SkillValidationError {
-                    field: "body".into(),
-                    line: None,
-                    message: "skill body is empty".into(),
-                    suggestion: Some("add the instructions below the frontmatter".into()),
-                });
-            }
-        }
-        Err(error) => errors.push(SkillValidationError {
-            field: "frontmatter".into(),
+    if frontmatter.text("name").is_none() {
+        errors.push(SkillValidationError {
+            field: "name".into(),
             line: None,
-            message: error.to_string(),
-            suggestion: Some(error.reason().to_owned()),
-        }),
+            message: "frontmatter is missing a name".into(),
+            suggestion: Some("add `name: <kebab-case-id>`".into()),
+        });
+    }
+    if frontmatter.body.trim().is_empty() {
+        errors.push(SkillValidationError {
+            field: "body".into(),
+            line: None,
+            message: "skill body is empty".into(),
+            suggestion: Some("add the instructions below the frontmatter".into()),
+        });
     }
     Json(SkillValidateResponse {
         valid: errors.is_empty(),

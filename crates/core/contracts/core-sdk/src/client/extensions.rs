@@ -27,15 +27,22 @@ impl Client {
             .await
     }
 
-    /// 执行一行 `/name args`。`submit` 结果以 202 应答并附带 turn id。
+    /// 执行一行 `/name args`。`text` 与 `submit` 两种结果都以 200 应答，
+    /// `submit` 结果附带 turn id。
+    ///
+    /// `idempotency_key` 用于在响应丢失后安全重试：同一次操作的重试传入
+    /// 相同的键，服务端只会接纳一个 Turn。传入 `None` 时由服务端生成，
+    /// 此时重试会被当作新的提交。
     pub async fn execute_slash_command(
         &self,
         line: &str,
         session_id: Option<&str>,
+        idempotency_key: Option<&str>,
     ) -> Result<SlashCommandExecuteResponse, ClientError> {
         let body = SlashCommandExecuteBody {
             line: line.to_owned(),
             session_id: session_id.map(str::to_owned),
+            idempotency_key: idempotency_key.map(str::to_owned),
         };
         self.transport
             .json(
@@ -139,7 +146,7 @@ impl Client {
 
     pub async fn list_all_commands(&self) -> Result<CommandAllResponse, ClientError> {
         self.transport
-            .json(Method::GET, "/api/v1/command/all", None)
+            .json(Method::GET, "/api/v1/commands", None)
             .await
     }
 

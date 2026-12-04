@@ -16,7 +16,7 @@ use std::{
     fs,
     path::{Component, Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -132,6 +132,9 @@ struct RegisteredCommandProvider {
     priority: u32,
 }
 
+/// 在锁内复制出来的一份 Provider 引用，按裁决顺序排列。
+type ProviderRefs = Vec<(ExtensionProviderId, Arc<dyn CommandProvider>)>;
+
 /// 合并的所有者。重名按 scope 裁决（`Project` 胜过 `User`），
 /// 再按 Provider 的 `priority()`，最后按注册顺序。
 pub struct CommandCatalog {
@@ -195,21 +198,34 @@ impl CommandCatalog {
         }
     }
 
-    fn snapshot(&self) -> Result<Vec<CommandSummary>, ExtensionError> {
+    /// 在锁内复制有序的 Provider 引用，返回后锁已释放。
+    ///
+    /// `list()` / `get()` 是外部 Provider 的回调：Provider 可能回过头来读取
+    /// 同一个目录（例如先查一条基础命令再返回）。持有非重入的 `providers`
+    /// 锁去调用回调，会让这类回调等待自己正持有的锁。所以回调一律在锁外执行。
+    fn provider_snapshot(&self) -> Result<ProviderRefs, ExtensionError> {
         let providers = self
             .providers
             .lock()
             .map_err(|_| ExtensionError::Unavailable("command provider lock is poisoned".into()))?;
+        Ok(providers
+            .iter()
+            .map(|entry| (entry.id, Arc::clone(&entry.provider)))
+            .collect())
+    }
+
+    fn snapshot(&self) -> Result<Vec<CommandSummary>, ExtensionError> {
+        let providers = self.provider_snapshot()?;
         let mut merged = BTreeMap::new();
-        for entry in providers.iter() {
-            match entry.provider.list() {
+        for (id, provider) in &providers {
+            match provider.list() {
                 Ok(commands) => {
                     for command in commands {
                         merged.entry(command.name.clone()).or_insert(command);
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(provider_id = entry.id, error = %error, "command provider skipped");
+                    tracing::warn!(provider_id = id, error = %error, "command provider skipped");
                 }
             }
         }
@@ -219,12 +235,9 @@ impl CommandCatalog {
     }
 
     fn definition(&self, name: &str) -> Result<CommandDefinition, ExtensionError> {
-        let providers = self
-            .providers
-            .lock()
-            .map_err(|_| ExtensionError::Unavailable("command provider lock is poisoned".into()))?;
-        for entry in providers.iter() {
-            match entry.provider.get(name) {
+        let providers = self.provider_snapshot()?;
+        for (_, provider) in &providers {
+            match provider.get(name) {
                 Ok(definition) => return Ok(definition),
                 Err(ExtensionError::NotFound(_)) => {}
                 Err(error) => return Err(error),

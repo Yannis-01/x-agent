@@ -18,7 +18,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -85,6 +85,9 @@ struct LoadedSkill {
     scope: ExtensionScope,
     path: String,
     content: String,
+    /// 发现阶段判定出的资产形态：目录形式还是单文件形式。删除时据此
+    /// 决定移除整个目录还是只移除一个文件，不再从文件名推断。
+    is_bundle: bool,
 }
 
 impl FileSystemSkillProvider {
@@ -121,6 +124,7 @@ impl FileSystemSkillProvider {
             // 由注册表覆盖该字段。
             enabled: true,
             path: skill.path.clone(),
+            is_bundle: skill.is_bundle,
         }
     }
 }
@@ -153,6 +157,9 @@ struct RegisteredSkillProvider {
     scope: ExtensionScope,
     priority: u32,
 }
+
+/// 在锁内复制出来的一份 Provider 引用，按裁决顺序排列。
+type ProviderRefs = Vec<(ExtensionProviderId, Arc<dyn SkillProvider>)>;
 
 /// 合并、可见性和渲染的所有者。重名按 scope 裁决
 /// （`Project` 胜过 `User`），再按 Provider 的 `priority()`，
@@ -224,14 +231,27 @@ impl SkillCatalog {
         }
     }
 
-    fn snapshot(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
+    /// 在锁内复制有序的 Provider 引用，返回后锁已释放。
+    ///
+    /// `list()` / `get()` 是外部 Provider 的回调：Provider 可能回过头来读取
+    /// 同一个目录。持有非重入的 `providers` 锁去调用回调，会让这类回调等待
+    /// 自己正持有的锁。所以回调一律在锁外执行。
+    fn provider_snapshot(&self) -> Result<ProviderRefs, ExtensionError> {
         let providers = self
             .providers
             .lock()
             .map_err(|_| ExtensionError::Unavailable("skill provider lock is poisoned".into()))?;
+        Ok(providers
+            .iter()
+            .map(|entry| (entry.id, Arc::clone(&entry.provider)))
+            .collect())
+    }
+
+    fn snapshot(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
+        let providers = self.provider_snapshot()?;
         let mut merged = BTreeMap::new();
-        for entry in providers.iter() {
-            match entry.provider.list() {
+        for (id, provider) in &providers {
+            match provider.list() {
                 Ok(skills) => {
                     for skill in skills {
                         // Provider 按最优优先排序；第一个声明者胜出。
@@ -239,7 +259,7 @@ impl SkillCatalog {
                     }
                 }
                 Err(error) => {
-                    tracing::warn!(provider_id = entry.id, error = %error, "skill provider skipped");
+                    tracing::warn!(provider_id = id, error = %error, "skill provider skipped");
                 }
             }
         }
@@ -259,12 +279,9 @@ impl SkillCatalog {
     }
 
     fn definition(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
-        let providers = self
-            .providers
-            .lock()
-            .map_err(|_| ExtensionError::Unavailable("skill provider lock is poisoned".into()))?;
-        for entry in providers.iter() {
-            match entry.provider.get(name) {
+        let providers = self.provider_snapshot()?;
+        for (_, provider) in &providers {
+            match provider.get(name) {
                 Ok(mut definition) => {
                     definition.summary.enabled = self.enabled(name)?;
                     return Ok(definition);
@@ -355,19 +372,22 @@ fn scan_root(root: &Path, scope: ExtensionScope, max_file_bytes: usize) -> Vec<L
         if metadata.file_type().is_symlink() {
             continue;
         }
-        let (file, directory) = if metadata.is_dir() {
+        // 形态在这里由文件系统判定（目录还是普通文件），并显式传给加载器。
+        // 下游一律使用这个判定，不再从文件名推断：根目录下直接放置的
+        // `SKILL.md` 是单文件技能，按文件名推断会把它当成目录形式的技能。
+        let (file, directory, is_bundle) = if metadata.is_dir() {
             let file = path.join("SKILL.md");
             if !file.is_file() {
                 continue;
             }
-            (file, path.clone())
+            (file, path.clone(), true)
         } else if metadata.is_file() && path.extension().is_some_and(|extension| extension == "md")
         {
-            (path.clone(), root.to_path_buf())
+            (path.clone(), root.to_path_buf(), false)
         } else {
             continue;
         };
-        match load_skill(&file, &directory, scope, max_file_bytes) {
+        match load_skill(&file, &directory, is_bundle, scope, max_file_bytes) {
             Ok(skill) => skills.push(skill),
             Err(error) => {
                 tracing::warn!(path = %display_path(&file), reason = error.reason(), "skill skipped");
@@ -380,15 +400,21 @@ fn scan_root(root: &Path, scope: ExtensionScope, max_file_bytes: usize) -> Vec<L
 fn load_skill(
     file: &Path,
     directory: &Path,
+    is_bundle: bool,
     scope: ExtensionScope,
     max_file_bytes: usize,
 ) -> Result<LoadedSkill, AssetError> {
     let frontmatter = read_frontmatter_file(file, max_file_bytes)?;
-    let fallback_name = directory
-        .file_name()
-        .or_else(|| file.file_stem())
-        .and_then(|name| name.to_str())
-        .unwrap_or_default();
+    // 缺省名称取决于资产的形式：bundle（`<name>/SKILL.md`）取所在目录的
+    // 名字；单文件（`<name>.md`）取文件名去掉扩展名。形态由扫描阶段判定，
+    // 不从文件名推断，原因同上。
+    let fallback_name = if is_bundle {
+        directory.file_name().or_else(|| file.file_stem())
+    } else {
+        file.file_stem().or_else(|| directory.file_name())
+    }
+    .and_then(|name| name.to_str())
+    .unwrap_or_default();
     let name = frontmatter
         .text("name")
         .unwrap_or(fallback_name)
@@ -417,6 +443,7 @@ fn load_skill(
         scope,
         path: display_path(file),
         content,
+        is_bundle,
     })
 }
 
@@ -479,9 +506,10 @@ fn write_disabled(path: Option<&Path>, disabled: &BTreeSet<String>) -> Result<()
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, encoded)
         .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
-    // Windows 无法用 rename 原子地替换已存在的文件；
-    // 对这个单用户状态来说，短暂的“先删后改名”窗口可以接受。
-    let _ = fs::remove_file(path);
+    // 直接用 rename 覆盖正式文件，不先删除旧文件。rename 在同一卷上是原子的，
+    // 进程在替换前中断时，磁盘上留下的仍是上一次成功写入的状态；
+    // 若先删后改名，中间中断会让 `read_disabled` 把缺失文件当作空集合，
+    // 已禁用的技能会在重启后全部恢复。
     fs::rename(&temporary, path).map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
     Ok(())
 }

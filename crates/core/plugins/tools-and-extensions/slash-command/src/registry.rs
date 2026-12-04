@@ -38,15 +38,24 @@ impl State {
 
     /// 只有当每个拥有的键仍属于 `generation` 时才移除。
     /// 已被重新注册的名称保持不动。
-    fn remove(&mut self, name: &str, aliases: &[String], generation: u64) {
+    ///
+    /// 被移除的条目会返回给调用方，而不是在这里销毁：条目持有处理器，处理器
+    /// 可能持有同一个注册表里另一条命令的注册句柄。在持锁状态下销毁它，句柄
+    /// 的析构会再次进入本注册表并等待这把锁，造成死锁。调用方必须在释放锁之后
+    /// 再让这些条目销毁。
+    fn remove(&mut self, name: &str, aliases: &[String], generation: u64) -> Vec<Entry> {
         let keys = std::iter::once(name).chain(aliases.iter().map(String::as_str));
+        let mut removed = Vec::new();
         for key in keys {
             if self.owners.get(key) == Some(&generation) {
                 self.owners.remove(key);
                 self.aliases.remove(key);
-                self.entries.remove(key);
+                if let Some(entry) = self.entries.remove(key) {
+                    removed.push(entry);
+                }
             }
         }
+        removed
     }
 }
 
@@ -112,9 +121,12 @@ impl SlashCommandRegistryBackend for SlashCommandRegistry {
     }
 
     fn unregister(&self, name: &str, aliases: &[String], generation: u64) {
-        if let Ok(mut state) = self.lock() {
-            state.remove(name, aliases, generation);
-        }
+        // 在锁内只摘除条目；`removed` 要等锁释放后才销毁，详见 `State::remove`。
+        let removed = match self.lock() {
+            Ok(mut state) => state.remove(name, aliases, generation),
+            Err(_) => return,
+        };
+        drop(removed);
     }
 
     fn list(&self) -> Vec<SlashCommandDescriptor> {

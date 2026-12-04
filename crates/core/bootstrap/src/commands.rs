@@ -2,7 +2,7 @@
 //! OpenAPI 契约对齐：
 //!
 //! GET    /api/v1/command          列出已安装命令
-//! GET    /api/v1/command/all      已安装 + 市场（市场暂为空）
+//! GET    /api/v1/commands      已安装 + 市场（市场暂为空）
 //! GET    /api/v1/command/{name}   单个命令的元数据
 //! DELETE /api/v1/command/{name}   删除底层文件
 //!

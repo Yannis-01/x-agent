@@ -1,7 +1,7 @@
 //! 斜杠命令注册表的 HTTP 边界，与 `core-openapi/src/v1/skill` 中的
 //!
 //!   GET  /api/v1/slash-command          列出所有已注册的 `/<name>`
-//!   POST /api/v1/slash-command/execute  body { line, session_id? }
+//!   POST /api/v1/slash-command/execute  body { line, session_id?, idempotency_key? }
 //!
 //! handler 只负责在线协议 DTO 与注册表 Service 之间转换；
 //! 命令由各功能插件贡献。`Submit` 结果走常规的 Turn 接纳路径，
@@ -135,16 +135,24 @@ pub(crate) async fn execute_command(
                 )
                     .into_response();
             };
-            let Ok(id) = request_id() else {
-                return (
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    Json(ErrorResponse::new(
-                        "unavailable",
-                        "cannot allocate request id",
-                        true,
-                    )),
-                )
-                    .into_response();
+            // 幂等键优先取调用方提供的值：响应丢失后用同一个键重试，接纳层会
+            // 识别为首次提交，不会重复提交 Turn。只有调用方没有提供时才生成。
+            let id = match request.idempotency_key.clone() {
+                Some(key) if !key.trim().is_empty() => key,
+                _ => match request_id() {
+                    Ok(id) => id,
+                    Err(()) => {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            Json(ErrorResponse::new(
+                                "unavailable",
+                                "cannot allocate request id",
+                                true,
+                            )),
+                        )
+                            .into_response();
+                    }
+                },
             };
             let admission = crate::turns::execute_submit(
                 &state,
@@ -178,8 +186,10 @@ pub(crate) async fn execute_command(
                     .map(str::to_owned)
             });
             (
-                // 接纳是异步的：Turn 已被接受，但尚未完成。
-                StatusCode::ACCEPTED,
+                // 统一返回 200：OpenAPI 契约为这个端点只声明了一个成功状态，
+                // 而 `text` 与 `submit` 两种结果共用同一个响应 DTO。Turn 的
+                // 接纳是异步的，调用方通过响应里的 `turn_id` 跟进后续结果。
+                StatusCode::OK,
                 Json(SlashCommandExecuteResponse {
                     kind: "submit".into(),
                     content,
