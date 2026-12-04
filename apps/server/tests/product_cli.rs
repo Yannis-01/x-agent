@@ -135,6 +135,21 @@ fn sdv_product_cli_process() {
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("service-definition --data-dir"));
 
+    // plugin validate adapts to the plugin manager's package verification.
+    let output = invoke(&["plugin", "validate"]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("a package path is required"));
+
+    let output = invoke(&["plugins", "validate", "does-not-exist.zip"]);
+    assert_eq!(output.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot read"));
+
+    let output = invoke(&["plugin", "validate", "apps/server/Cargo.toml"]);
+    assert_eq!(output.status.code(), Some(2));
+
+    let output = invoke(&["Plugin", "validate", "apps/server/Cargo.toml"]);
+    assert_eq!(output.status.code(), Some(1));
+
     let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
         .arg("--help")
         .output()

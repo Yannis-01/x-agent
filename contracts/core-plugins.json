@@ -303,6 +303,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_plugin_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
+      "package": "codeagent-plugin-cli-plugin-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "cli_serve_commands",
       "domain": "interfaces-and-services",
       "directory": "crates/core/plugins/interfaces-and-services/cli-serve-commands",

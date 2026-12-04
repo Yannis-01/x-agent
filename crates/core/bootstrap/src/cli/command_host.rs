@@ -16,9 +16,17 @@ use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
+use codeagent_plugin_cli_plugin_commands::{
+    PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend,
+    PluginCheckHostPlugin, PluginCheckRun, PluginCheckService,
+    PluginCommandGroupPlugin as PluginCommands,
+};
 use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
+};
+use codeagent_plugin_extension_management::{
+    HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
 use cordis_rs::FiberState;
 use core_contracts::PluginId;
@@ -131,6 +139,24 @@ async fn assemble(
     if runtime.settled_state(&serve).await? != Some(FiberState::Active) {
         return Err(io::Error::other("CLI serve command group did not activate"));
     }
+    // 插件命令只做适配：校验由插件管理模块的服务完成。
+    runtime
+        .mount_service::<_, PluginManagerService>(PluginManagerPlugin, HostCompatibility::default())
+        .await?;
+    let context = runtime.context();
+    runtime
+        .mount_service::<_, PluginCheckService>(
+            PluginCheckHostPlugin,
+            Arc::new(PackageVerifier(context)) as Arc<dyn PluginCheckBackend>,
+        )
+        .await?;
+    let plugin = PluginId::from(PLUGIN_COMMANDS_PLUGIN_ID);
+    runtime.mount(plugin.clone(), PluginCommands, ()).await?;
+    if runtime.settled_state(&plugin).await? != Some(FiberState::Active) {
+        return Err(io::Error::other(
+            "CLI plugin command group did not activate",
+        ));
+    }
     let id = PluginId::from(PLUGIN_ID);
     runtime
         .mount(
@@ -164,6 +190,32 @@ impl ServerLaunchBackend for Launcher {
                 with_extension(extension, super::run_service(options, true, false, None)).await;
             draining.store(false, Ordering::SeqCst);
             served
+        })
+    }
+}
+
+/// Verifies packages through the plugin manager service and the trusted launch keys.
+struct PackageVerifier(cordis_rs::Context);
+
+impl PluginCheckBackend for PackageVerifier {
+    fn verify(&self, package: Vec<u8>) -> PluginCheckRun {
+        let context = self.0.clone();
+        Box::pin(async move {
+            let trust = super::plugin_trust::build_keys().map_err(io::Error::other)?;
+            let verified = context
+                .get::<PluginManagerService>()
+                .map_err(io::Error::other)?
+                .call(|service, _| service.verify_package(&package, &trust))
+                .map_err(|error| io::Error::other(error.to_string()))?
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            Ok(PackageCheck {
+                plugin_id: verified.plugin().manifest.plugin_id.clone(),
+                plugin_version: verified.plugin().manifest.plugin_version.clone(),
+                publisher_id: verified.plugin().manifest.publisher_id.clone(),
+                runtime_kind: format!("{:?}", verified.plugin().manifest.runtime_kind)
+                    .to_lowercase(),
+                package_sha256: verified.package_sha256().to_owned(),
+            })
         })
     }
 }
