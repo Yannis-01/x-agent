@@ -8,7 +8,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, L
 use codeagent_plugin_agent_runtime::plugin::LlmRuntimeService;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
-use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
+use cordis_plugin_sdk::{InjectSpec, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::{StreamExt, stream};
 use loop_services::{
@@ -90,25 +90,14 @@ async fn completed_tool_reaches_the_placeholder_without_submission() {
             .require::<LlmRuntimeService>(),
     )
     .await;
-    plugin_ctx
-        .on::<LoopContinuationWaterfall>(Listener::around(
-            |_, input: LoopContinuationInput, next| {
-                Box::pin(async move {
-                    if input.turn_count == 1 && input.tool_call_count > 0 {
-                        Ok(Continuation {
-                            is_continue: true,
-                            ..Default::default()
-                        })
-                    } else {
-                        next.run(input).await
-                    }
-                })
-            },
-        ))
-        .unwrap();
+    // 模型每次都要求调用工具，所以用轮数上限让运行在第 2 轮之后停下。
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .with_extension(observer.clone())
+        .with_limits(LoopLimits {
+            max_turns: Some(2),
+            ..Default::default()
+        })
         .create(input())
         .unwrap();
     let report = handle.run().await;
@@ -124,10 +113,14 @@ async fn completed_tool_reaches_the_placeholder_without_submission() {
         context.events(),
         ["get", "create", "snapshot", "get", "snapshot"]
     );
-    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.outcome, LoopOutcome::Stopped);
+    assert_eq!(report.stop_reason, Some(StopReason::MaxTurns));
+    assert_eq!(report.turns.len(), 2);
     assert_eq!(report.usage.model_requests, 2);
     assert_eq!(report.usage.tool_calls, 2);
     assert!(report.turns.iter().all(|turn| turn.finalize_complete));
+    // 引擎因为工具调用进入下一轮，不询问扩展，所以没有续推记录。
+    assert!(report.continuation_history.is_empty());
     // 第 1 轮的请求里没有工具交换；第 2 轮的请求带上了第 1 轮的工具调用及其结果。
     let requests = requests.lock().unwrap();
     assert!(requests[0].iter().all(|block| {
@@ -157,6 +150,10 @@ async fn placeholder_tool_results_are_recorded_for_the_turn() {
     let (_runtime, plugin_ctx) = model_context(model).await;
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
+        .with_limits(LoopLimits {
+            max_turns: Some(1),
+            ..Default::default()
+        })
         .create(input())
         .unwrap();
     let report = handle.run().await;

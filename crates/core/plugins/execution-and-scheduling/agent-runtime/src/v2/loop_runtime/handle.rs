@@ -1,13 +1,13 @@
 //! 管理单个 Run 的执行、取消、状态查询和报告结算。
 
-use super::{LoopContext, LoopEngine, LoopLifecycleStage, LoopStage};
+use super::{LoopContext, LoopEngine, LoopLifecycleStage, LoopStage, StopState};
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortResult, CleanupReport, ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopOutcome,
     LoopReport, LoopSnapshot, LoopStatus, RunId,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopHandle;
 use cordis_plugin_sdk::PluginRunContext;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
 #[path = "../../../tests/unit/v2/loop_runtime/handle.rs"]
@@ -29,6 +29,8 @@ pub struct DefaultLoopHandle {
     input: LoopInput,
     /// 装配好的执行环境：上下文、模型、工具服务、扩展链与预算，创建句柄时按值复制共享。
     engine: LoopEngine,
+    /// 本次运行的停止状态；与运行中的上下文共享，abort 在运行任务之外登记中断。
+    stop: Arc<Mutex<StopState>>,
     /// 运行期共享控制面；临界区极短且不跨 await，使 run 可被并发查询和取消。
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
@@ -36,11 +38,13 @@ pub struct DefaultLoopHandle {
 }
 
 impl DefaultLoopHandle {
+    /// 绑定本次运行的输入和引擎，并新建一份停止状态。
     pub(super) fn new(input: LoopInput, engine: LoopEngine) -> Self {
         let plugin_ctx = engine.plugin_ctx.clone();
         Self {
             input,
             engine,
+            stop: Arc::new(Mutex::new(StopState::new())),
             control: Mutex::new(Control {
                 status: LoopStatus::Idle,
                 sealed: false,
@@ -72,9 +76,8 @@ impl LoopHandle for DefaultLoopHandle {
         {
             let mut control = self.control.lock().unwrap();
             if control.sealed || control.status != LoopStatus::Idle {
-                let mut r = LoopContext::new(self.input.clone(), self.engine.limits.clone()).report;
+                let mut r = empty_report(&self.input);
                 r.outcome = LoopOutcome::Failed;
-                r.cleanup = CleanupReport::default();
                 r.errors.push(LoopError {
                     turn_id: None,
                     phase: ErrorPhase::LoopStart,
@@ -86,7 +89,11 @@ impl LoopHandle for DefaultLoopHandle {
             }
             control.status = LoopStatus::Running;
         }
-        let mut ctx = LoopContext::new(self.input.clone(), self.engine.limits.clone());
+        let mut ctx = LoopContext::new(
+            self.input.clone(),
+            self.engine.limits.clone(),
+            Arc::clone(&self.stop),
+        );
         self.execute(&mut ctx).await;
         ctx.report
     }
@@ -111,6 +118,9 @@ impl LoopHandle for DefaultLoopHandle {
             LoopStatus::Idle if !c.sealed => AbortResult::Rejected,
             LoopStatus::Running if !c.sealed => {
                 c.status = LoopStatus::Interrupting;
+                // 中断是停止状态的一个来源，与其他停止原因一样登记在 StopState 里；
+                // 取消令牌同时通知正在等待的模型请求和工具调用。
+                self.stop.lock().unwrap().interrupt();
                 self.input.cancellation.cancel();
                 AbortResult::Accepted
             }
@@ -136,19 +146,14 @@ impl DefaultLoopHandle {
         );
     }
 
+    /// 结算运行报告：运行结果和停止原因都取自停止状态，然后封口句柄。
     fn finish_report(&self, ctx: &mut LoopContext) {
         // 取消请求和 Run 结算共用控制锁。
         let mut control = self.control.lock().unwrap();
         control.sealed = true;
-        ctx.report.outcome = if ctx.is_cancelled() {
-            LoopOutcome::Interrupted
-        } else if ctx.fatal {
-            LoopOutcome::Failed
-        } else if ctx.report.stop_reason.is_some() {
-            LoopOutcome::Stopped
-        } else {
-            LoopOutcome::Completed
-        };
+        let state = ctx.stop.lock().unwrap();
+        ctx.report.outcome = state.outcome();
+        ctx.report.stop_reason = state.stop_reason().cloned();
         if ctx.report.outcome == LoopOutcome::Completed {
             ctx.report.reply = ctx
                 .history
@@ -159,4 +164,17 @@ impl DefaultLoopHandle {
         }
         control.status = LoopStatus::Idle;
     }
+}
+
+/// 构造一个只有身份信息、尚未结算的报告。
+fn empty_report(input: &LoopInput) -> LoopReport {
+    let mut report = LoopReport::completed(
+        input.runtime_id.clone(),
+        input.session_id.clone(),
+        input.agent_instance_id.clone(),
+        input.submission_id.clone(),
+        input.run_id.clone(),
+    );
+    report.cleanup = CleanupReport::default();
+    report
 }

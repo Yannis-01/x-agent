@@ -23,7 +23,7 @@ async fn settled_turn_is_cleared_before_run_returns() {
         };
         let handle =
             DefaultLoopHandle::new(input.clone(), LoopEngine::new().with_limits(limits.clone()));
-        let mut ctx = LoopContext::new(input, limits);
+        let mut ctx = LoopContext::for_test(input, limits);
         handle.control.lock().unwrap().status = LoopStatus::Running;
 
         handle.execute(&mut ctx).await;

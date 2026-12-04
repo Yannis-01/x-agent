@@ -55,10 +55,7 @@ async fn request_model(
     };
     let prepared = match model.prepare_call(Some(options), Some(signal)).await {
         Ok(prepared) => prepared,
-        Err(error) => {
-            ctx.recoverable = error == CoreError::Timeout;
-            return Err(prepare_error(error));
-        }
+        Err(error) => return Err(prepare_error(error)),
     };
     let mut chunks = prepared.stream(request);
     let mut tools = BTreeMap::new();
@@ -196,9 +193,5 @@ fn finish_error(
             _ => LoopErrorReason::HandlerFailed,
         }
     };
-    ctx.recoverable = matches!(
-        reason,
-        LoopErrorReason::ContextLimitExceeded | LoopErrorReason::Transient
-    );
     (reason, failure.public_code().into())
 }

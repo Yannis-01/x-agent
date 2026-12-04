@@ -1,8 +1,10 @@
 //! 一个 Run 独占的执行上下文，保存当前轮工作数据、历史和预算。
 
+use super::StopState;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
 use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
+use std::sync::{Arc, Mutex};
 
 /// 本轮摘要及阶段之间传递的内部数据。
 #[derive(Default)]
@@ -20,11 +22,8 @@ pub struct LoopContext {
     /// 正在累积的终态报告；outcome、用量、错误和续推记录都汇总于此。
     pub(super) report: LoopReport,
     pub(super) current_turn: CurrentTurn,
-    /// 本轮遇到可恢复错误（上下文超限、瞬时故障），允许扩展续推重试；
-    /// 若最终没有扩展续推，结算时升级为 fatal。
-    pub(super) recoverable: bool,
-    /// 遇到不可恢复错误；后续阶段与续推停止，但已开启的 Turn 仍走完 TurnEnd 与 Finalize。
-    pub(super) fatal: bool,
+    /// 本次运行的停止状态；句柄登记中断，引擎登记停止、失败和重试记录。
+    pub(super) stop: Arc<Mutex<StopState>>,
     /// 本次 Run 的预算配置；轮数、token 与工具调用计数按 Run 独立累计。
     pub(super) limits: LoopLimits,
     /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
@@ -37,7 +36,8 @@ pub struct LoopContext {
     pub payload: LoopPayload,
 }
 impl LoopContext {
-    pub(super) fn new(input: LoopInput, limits: LoopLimits) -> Self {
+    /// 为一次运行创建上下文；停止状态由句柄提供，句柄和引擎共享同一个对象。
+    pub(super) fn new(input: LoopInput, limits: LoopLimits, stop: Arc<Mutex<StopState>>) -> Self {
         let report = LoopReport::completed(
             input.runtime_id.clone(),
             input.session_id.clone(),
@@ -57,10 +57,14 @@ impl LoopContext {
             model_history: Vec::new(),
             payload,
             current_turn: CurrentTurn::default(),
-            fatal: false,
-            recoverable: false,
+            stop,
             usage_unknown: false,
         }
+    }
+    /// 为测试创建一个使用独立停止状态的上下文。
+    #[cfg(test)]
+    pub(super) fn for_test(input: LoopInput, limits: LoopLimits) -> Self {
+        Self::new(input, limits, Arc::new(Mutex::new(StopState::new())))
     }
     /// 获取本次提交的原始输入，续推 Turn 继续关联该输入。
     pub fn prompt(&self) -> &Prompt {
@@ -98,25 +102,25 @@ impl LoopContext {
     pub fn history(&self) -> &[LoopTurn] {
         &self.history
     }
-    /// 返回已记录的首个停止原因，供后续阶段沿用。
-    pub fn stop_reason(&self) -> Option<&StopReason> {
-        self.report.stop_reason.as_ref()
+    /// 返回已登记的首个停止原因；被中断时它不代表运行的最终结果。
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.stop.lock().unwrap().stop_reason().cloned()
     }
-    pub(super) fn skip_reason(&self) -> SkipReason {
-        if let Some(reason) = &self.report.stop_reason {
-            SkipReason::Stopped(reason.clone())
-        } else if self.input.cancellation.is_cancelled() {
-            SkipReason::Cancelled
-        } else {
-            SkipReason::PriorError(
-                self.current_turn
-                    .summary
-                    .errors
-                    .last()
-                    .expect("phase blocked by an error")
-                    .reason,
-            )
-        }
+    /// 返回本次运行共享的停止状态对象；测试用它直接设置停止状态。
+    #[cfg(test)]
+    pub(super) fn stop_state(&self) -> Arc<Mutex<StopState>> {
+        Arc::clone(&self.stop)
+    }
+    /// 返回是否不能再执行后续阶段或开启下一轮。
+    ///
+    /// 除了停止状态，还要看取消令牌：句柄创建之前由 Runtime 直接触发的取消
+    /// 不会经过停止状态对象。
+    pub(super) fn blocked(&self) -> bool {
+        self.input.cancellation.is_cancelled() || self.stop.lock().unwrap().blocked()
+    }
+    /// 返回本轮的最后一个错误；本轮没有出错时为空。
+    pub(super) fn turn_error(&self) -> Option<&LoopError> {
+        self.current_turn.summary.errors.last()
     }
     /// 获取已结束 Turn 的审计摘要。
     pub fn turns(&self) -> &[TurnSummary] {
@@ -130,12 +134,11 @@ impl LoopContext {
     pub fn request_stop(&mut self, reason: impl Into<String>) {
         self.stop(StopReason::Requested(reason.into()))
     }
+    /// 向停止状态登记一个停止原因；已有停止原因时保留先登记的那个。
     pub(super) fn stop(&mut self, reason: StopReason) {
-        self.report.stop_reason.get_or_insert(reason);
+        self.stop.lock().unwrap().stop(reason);
     }
-    pub(super) fn stopped(&self) -> bool {
-        self.is_cancelled() || self.report.stop_reason.is_some()
-    }
+    /// 检查是否允许开启下一轮；达到轮数或续推次数上限时登记对应的停止原因。
     pub(super) fn allow_turn(&mut self) -> bool {
         let n = self.turns().len();
         let reason = if self
@@ -159,7 +162,7 @@ impl LoopContext {
         if n > 0 {
             self.check_model_budget();
         }
-        !self.stopped()
+        !self.blocked()
     }
     pub(super) fn open_turn(&mut self) {
         self.payload.turn = LoopTurn::default();
@@ -170,7 +173,6 @@ impl LoopContext {
             },
             ..Default::default()
         };
-        self.recoverable = false;
         if let Some(last) = self.report.continuation_history.last_mut() {
             last.started_next_turn = true;
         }
@@ -217,10 +219,16 @@ impl LoopContext {
             self.add_usage(usage);
         }
     }
+    /// 检查 token 预算；用量未知或达到上限时登记对应的停止原因。
+    ///
+    /// 用量未知是模型请求没有报告用量造成的。本轮出错时它不作为停止原因登记，
+    /// 否则会把一次失败的运行报告成预算停止；是否允许重试由 decide_after_error 判断。
     pub(super) fn check_model_budget(&mut self) {
         let usage = &self.report.usage;
         if self.usage_unknown {
-            self.stop(StopReason::UnknownUsage);
+            if self.current_turn.summary.errors.is_empty() {
+                self.stop(StopReason::UnknownUsage);
+            }
         } else if self
             .limits
             .max_tokens

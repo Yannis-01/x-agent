@@ -32,22 +32,20 @@ fn interruption_overrides_stop_and_failure() {
 }
 
 #[test]
-fn same_error_is_retried_at_most_once() {
+fn the_same_error_is_retried_at_most_once() {
     let mut state = StopState::new();
-    state.note_turn(None);
-    state.note_turn(Some(LoopErrorReason::Transient));
-    assert!(state.can_retry(LoopErrorReason::Transient));
-    state.note_turn(Some(LoopErrorReason::Transient));
-    assert!(!state.can_retry(LoopErrorReason::Transient));
+    assert!(!state.already_retried(LoopErrorReason::Transient));
+    // 第 1 轮出错后决定重试；重试的那一轮再次出现同一个错误时不再重试。
+    state.retrying(LoopErrorReason::Transient);
+    assert!(state.already_retried(LoopErrorReason::Transient));
 }
 
 #[test]
 fn a_different_error_or_a_clean_turn_earns_a_new_retry() {
     let mut state = StopState::new();
-    state.note_turn(Some(LoopErrorReason::Transient));
-    state.note_turn(Some(LoopErrorReason::ContextLimitExceeded));
-    assert!(state.can_retry(LoopErrorReason::ContextLimitExceeded));
-    state.note_turn(None);
-    state.note_turn(Some(LoopErrorReason::Transient));
-    assert!(state.can_retry(LoopErrorReason::Transient));
+    state.retrying(LoopErrorReason::Transient);
+    assert!(!state.already_retried(LoopErrorReason::ContextLimitExceeded));
+    // 一轮正常结束后，同一个错误重新获得一次重试机会。
+    state.turn_settled();
+    assert!(!state.already_retried(LoopErrorReason::Transient));
 }

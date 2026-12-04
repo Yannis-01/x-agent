@@ -3,14 +3,19 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
-use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
-use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail};
+use cordis_plugin_sdk::{CallbackError, Listener, PluginRunContext};
+use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail, TurnId};
 use model_access_contracts::inference::{self, Chunk, CoreError, LlmRuntimeApi};
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+};
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
-use loop_services::{TestModel, loop_context, model_context, prepared, reply};
+use loop_services::{
+    TestModel, final_answer, model_context, prepared, reply, tool_then_final_model,
+};
 
 fn input() -> LoopInput {
     LoopInput {
@@ -24,27 +29,6 @@ fn input() -> LoopInput {
         cancellation: CancellationToken::new(),
     }
 }
-fn continue_after_first_turn(plugin_ctx: &PluginRunContext) {
-    plugin_ctx
-        .on::<LoopContinuationWaterfall>(Listener::around(
-            |_, input: LoopContinuationInput, next| {
-                Box::pin(async move {
-                    assert!(input.turn.finalize_complete);
-                    if input.turn_count == 1 {
-                        Ok(Continuation {
-                            is_continue: true,
-                            source: "test".into(),
-                            reason: "retry".into(),
-                        })
-                    } else {
-                        next.run(input).await
-                    }
-                })
-            },
-        ))
-        .unwrap();
-}
-
 fn observe_stages(ctx: &PluginRunContext) -> Arc<Mutex<Vec<LoopStageNotification>>> {
     let notifications = Arc::new(Mutex::new(Vec::new()));
     let observed = notifications.clone();
@@ -56,28 +40,11 @@ fn observe_stages(ctx: &PluginRunContext) -> Arc<Mutex<Vec<LoopStageNotification
     notifications
 }
 
-/// 每轮只结算一次，先发布 TurnEnd 再评估续推。
+/// 每轮只结算一次，先发布 TurnEnd 再进入下一轮；有工具调用时引擎默认继续。
 #[tokio::test]
 async fn turns_finalize_once_and_continue_after_turn_end() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    let (_runtime, plugin_ctx) = model_context(loop_services::tool_then_final_model()).await;
     let notifications = observe_stages(&plugin_ctx);
-    let observed = notifications.clone();
-    plugin_ctx
-        .on::<LoopContinuationWaterfall>(Listener::around(
-            move |_, input: LoopContinuationInput, next| {
-                let observed = observed.clone();
-                Box::pin(async move {
-                    assert!(observed.lock().unwrap().iter().any(|notice| {
-                        notice.turn_id.as_ref() == Some(&input.turn.turn_id)
-                            && matches!(notice.stage, LoopStage::Finalized { .. })
-                    }));
-                    next.run(input).await
-                })
-            },
-        ))
-        .unwrap();
-    continue_after_first_turn(&plugin_ctx);
     let factory = DefaultLoopFactory::default().with_plugin_ctx(plugin_ctx);
     let report = factory.create(input()).unwrap().run().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
@@ -89,10 +56,8 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
             .iter()
             .all(|t| t.finalize_complete && t.succeeded)
     );
-    assert!(report.continuation_history[0].started_next_turn);
-    assert_eq!(report.continuation_history[0].source, "test");
-    assert_eq!(report.continuation_history[0].reason, "retry");
-    assert!(!report.continuation_history[1].is_continue);
+    // 有工具调用的轮次不询问扩展，所以没有续推记录。
+    assert!(report.continuation_history.is_empty());
     let notices = notifications.lock().unwrap();
     assert_eq!(notices.first().unwrap().stage, LoopStage::LoopStart);
     assert_eq!(
@@ -124,12 +89,10 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
     );
 }
 
-/// 扩展仍请求续推时，轮数上限应阻止启动下一轮。
+/// 模型每轮都要求调用工具时，轮数上限应阻止启动下一轮。
 #[tokio::test]
 async fn max_turns_blocks_requested_continuation() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
-    continue_after_first_turn(&plugin_ctx);
+    let (_runtime, plugin_ctx) = model_context(loop_services::always_tool_model()).await;
     let handle = DefaultLoopFactory::default()
         .with_plugin_ctx(plugin_ctx)
         .with_limits(LoopLimits {
@@ -139,9 +102,10 @@ async fn max_turns_blocks_requested_continuation() {
         .create(input())
         .unwrap();
     let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
     assert_eq!(r.stop_reason, Some(StopReason::MaxTurns));
     assert_eq!(r.turns.len(), 1);
-    assert!(!r.continuation_history[0].started_next_turn);
+    assert!(r.continuation_history.is_empty());
 }
 
 fn failure() -> impl LlmRuntimeApi {
@@ -254,69 +218,137 @@ fn measured_model() -> impl LlmRuntimeApi {
     })
 }
 
-/// 达到 token 或续推上限时保留模型提交和用量。
-#[tokio::test]
-async fn token_and_continuation_limits_retain_work_already_submitted() {
-    for (limits, reason) in [
-        (
-            LoopLimits {
-                max_tokens: Some(3),
-                ..Default::default()
-            },
-            StopReason::MaxTokens,
-        ),
-        (
-            LoopLimits {
-                max_continuations: Some(0),
-                ..Default::default()
-            },
-            StopReason::MaxContinuations,
-        ),
-    ] {
-        let (_runtime, plugin_ctx) = model_context(measured_model()).await;
-        continue_after_first_turn(&plugin_ctx);
-        let handle = LoopEngine::new()
-            .with_plugin_ctx(plugin_ctx)
-            .with_limits(limits)
-            .create(input())
-            .unwrap();
-        let r = handle.run().await;
-        assert_eq!(r.outcome, LoopOutcome::Stopped);
-        assert_eq!(r.stop_reason, Some(reason));
-        assert_eq!(r.turns.len(), 1);
-        assert_eq!(r.usage.model_requests, 1);
-        assert_eq!(r.usage.prompt_tokens, 3);
-    }
-}
-/// 模型返回有已知用量的上下文超限后可经续推恢复。
-#[tokio::test]
-async fn context_limit_can_recover_with_known_usage() {
-    let last = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let attempted = std::sync::atomic::AtomicBool::new(false);
-    let model = TestModel(move |_| {
-        let retry = attempted.swap(true, std::sync::atomic::Ordering::SeqCst);
-        Ok(prepared(move |_| {
-            let chunk = if retry {
-                reply(Vec::new(), 0)
-            } else {
-                let error = ModelFailure::from_detail(ModelFailureDetail::ContextWindowExceeded)
-                    .with_usage(Some(inference::ModelUsage::default()));
-                Chunk::Finish(Err(error.into()))
-            };
-            futures_util::stream::iter([chunk]).boxed()
+/// 模型请求失败且带已知用量；每次请求都失败。
+fn failure_with_usage() -> impl LlmRuntimeApi {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            let error = ModelFailure::from(core_contracts::ErrorCategory::Internal)
+                .with_usage(Some(inference::ModelUsage::default()));
+            futures_util::stream::iter([Chunk::Finish(Err(error.into()))]).boxed()
         }))
-    });
-    let (_runtime, plugin_ctx) = model_context(model).await;
-    continue_after_first_turn(&plugin_ctx);
-    let observed = last.clone();
+    })
+}
+
+/// 记录续推 waterfall 被调用的次数。
+fn count_continuations(plugin_ctx: &PluginRunContext) -> Arc<AtomicUsize> {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
     plugin_ctx
         .on::<LoopContinuationWaterfall>(Listener::around(
             move |_, input: LoopContinuationInput, next| {
-                observed.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                Box::pin(next.run(input))
+                let observed = observed.clone();
+                Box::pin(async move {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    next.run(input).await
+                })
             },
         ))
         .unwrap();
+    calls
+}
+
+/// 登记一个监听器：只要出错就要求重试。
+fn retry_every_error(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(|_, _, _| {
+            Box::pin(async {
+                Ok(Continuation {
+                    is_continue: true,
+                    source: "test".into(),
+                    reason: "retry".into(),
+                })
+            })
+        }))
+        .unwrap();
+}
+
+/// 登记一个监听器：第 1 轮出错后要求重试一次，之后交给后续监听器。
+fn retry_first_error(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    assert!(input.turn.finalize_complete);
+                    if input.turn_count == 1 {
+                        Ok(Continuation {
+                            is_continue: true,
+                            source: "test".into(),
+                            reason: "retry".into(),
+                        })
+                    } else {
+                        next.run(input).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
+}
+
+/// 达到 token 上限时保留模型提交和用量。
+#[tokio::test]
+async fn token_limit_retains_work_already_submitted() {
+    let (_runtime, plugin_ctx) = model_context(measured_model()).await;
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_limits(LoopLimits {
+            max_tokens: Some(3),
+            ..Default::default()
+        })
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
+    assert_eq!(r.stop_reason, Some(StopReason::MaxTokens));
+    assert_eq!(r.turns.len(), 1);
+    assert_eq!(r.usage.model_requests, 1);
+    assert_eq!(r.usage.prompt_tokens, 3);
+}
+
+/// 扩展要求重试，但续推次数已用完时不再开启下一轮。
+#[tokio::test]
+async fn continuation_limit_blocks_a_requested_retry() {
+    let (_runtime, plugin_ctx) = model_context(failure_with_usage()).await;
+    retry_first_error(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_limits(LoopLimits {
+            max_continuations: Some(0),
+            ..Default::default()
+        })
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
+    assert_eq!(r.stop_reason, Some(StopReason::MaxContinuations));
+    assert_eq!(r.turns.len(), 1);
+    assert_eq!(r.continuation_history.len(), 1);
+    assert!(r.continuation_history[0].is_continue);
+    assert!(!r.continuation_history[0].started_next_turn);
+}
+/// 模型请求出错后，扩展要求重试，重试的那一轮成功。
+#[tokio::test]
+async fn context_limit_can_recover_with_known_usage() {
+    let model = TestModel({
+        let failed = AtomicUsize::new(0);
+        move |_| {
+            // 第 1 次请求上下文超限，之后给出最终答复。
+            let first = failed.fetch_add(1, Ordering::SeqCst) == 0;
+            Ok(prepared(move |_| {
+                let chunks = if first {
+                    let error =
+                        ModelFailure::from_detail(ModelFailureDetail::ContextWindowExceeded)
+                            .with_usage(Some(inference::ModelUsage::default()));
+                    vec![Chunk::Finish(Err(error.into()))]
+                } else {
+                    vec![final_answer()]
+                };
+                futures_util::stream::iter(chunks).boxed()
+            }))
+        }
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let calls = count_continuations(&plugin_ctx);
+    retry_first_error(&plugin_ctx);
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .create(input())
@@ -324,6 +356,9 @@ async fn context_limit_can_recover_with_known_usage() {
     let r = handle.run().await;
     assert_eq!(r.outcome, LoopOutcome::Completed);
     assert_eq!(r.usage.model_requests, 2);
+    assert_eq!(r.turns.len(), 2);
+    // 出错的轮次记录为不成功，重试的轮次记录为成功。
+    assert!(!r.turns[0].succeeded && r.turns[1].succeeded);
     assert!(r.turns[0].model_submitted);
     assert_eq!(
         r.turns[0].phases[2].skipped,
@@ -332,22 +367,141 @@ async fn context_limit_can_recover_with_known_usage() {
         ))
     );
     assert!(r.turns[0].errors[0].retryable && r.turns[0].finalize_complete);
-    assert_eq!(last.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 续推记录只记录扩展做过的决定：只有出错的那一轮有记录，且它确实进入了下一轮。
+    assert_eq!(r.continuation_history.len(), 1);
+    assert!(
+        r.continuation_history[0].is_continue && r.continuation_history[0].started_next_turn,
+        "{:?}",
+        r.continuation_history
+    );
 }
 
-/// 用量未知时仍完成本轮结算。
+/// 模型请求出错且没有报告用量：结果为失败，不登记预算停止，也不询问扩展。
 #[tokio::test]
-async fn unknown_usage_stops_after_finalize() {
+async fn failed_request_without_usage_fails_the_run() {
     let (_runtime, plugin_ctx) = model_context(failure()).await;
+    let calls = count_continuations(&plugin_ctx);
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .create(input())
         .unwrap();
     let r = handle.run().await;
-    assert_eq!(r.stop_reason, Some(StopReason::UnknownUsage));
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.stop_reason, None);
     assert_eq!(r.usage.model_requests, 1);
     assert!(r.turns[0].finalize_complete);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+/// 模型流没有任何结果就结束：记为出错，不能当成最终答复。
+///
+/// 这种请求没有报告用量，出错后不再询问扩展，所以也没有续推记录。
+#[tokio::test]
+async fn stream_without_result_is_an_error_not_a_final_answer() {
+    let model = TestModel(|_| Ok(prepared(|_| futures_util::stream::empty().boxed())));
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let calls = count_continuations(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.stop_reason, None);
+    assert_eq!(r.turns.len(), 1);
+    assert!(!r.turns[0].succeeded);
+    assert_eq!(r.turns[0].errors[0].reason, LoopErrorReason::HandlerFailed);
+    assert_eq!(r.turns[0].stop_reason, None);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+/// 同一个错误连续出现：只重试一次，第二次不再询问扩展。
+#[tokio::test]
+async fn same_error_is_not_retried_twice() {
+    let (_runtime, plugin_ctx) = model_context(failure_with_usage()).await;
+    let calls = count_continuations(&plugin_ctx);
+    retry_every_error(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.turns.len(), 2);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 只有第一次出错时形成了“重试”的决定，它确实进入了下一轮。
+    assert_eq!(r.continuation_history.len(), 1);
+    assert!(r.continuation_history[0].started_next_turn);
+}
+
+/// 重试的那一轮换成了另一种错误：重新获得一次重试机会。
+#[tokio::test]
+async fn different_error_gets_a_new_retry() {
+    // 第 1 轮超时，第 2、3 轮都是内部错误。
+    let model = TestModel({
+        let requests = AtomicUsize::new(0);
+        move |_| {
+            let nth = requests.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(prepared(move |_| {
+                let category = if nth == 1 {
+                    ErrorCategory::Timeout
+                } else {
+                    ErrorCategory::Internal
+                };
+                let error =
+                    ModelFailure::from(category).with_usage(Some(inference::ModelUsage::default()));
+                futures_util::stream::iter([Chunk::Finish(Err(error.into()))]).boxed()
+            }))
+        }
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let calls = count_continuations(&plugin_ctx);
+    retry_every_error(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Failed);
+    assert_eq!(r.turns.len(), 3);
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+}
+
+/// 结算钩子失败后，扩展要求重试且重试成功：运行完成。
+#[tokio::test]
+async fn finalize_error_can_be_retried() {
+    // 第 1 轮的结算钩子失败，之后不再失败。
+    #[derive(Default)]
+    struct FailOnce(AtomicUsize);
+    impl LoopExtension for FailOnce {
+        fn finalize<'a>(&'a self, _: &'a mut LoopContext) -> HookFuture<'a, ()> {
+            Box::pin(async move {
+                if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                    Err("finalize failed once".into())
+                } else {
+                    Ok(())
+                }
+            })
+        }
+    }
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    let calls = count_continuations(&plugin_ctx);
+    retry_every_error(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_extension(Arc::new(FailOnce::default()))
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Completed);
+    assert_eq!(r.turns.len(), 2);
+    // 第 2 轮成功，没有出错，所以续推 waterfall 只被调用一次。
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    // 出错的轮次结算不完整，重试的那一轮结算完整并成功。
+    assert!(!r.turns[0].succeeded && !r.turns[0].finalize_complete);
+    assert!(r.turns[1].succeeded && r.turns[1].finalize_complete);
+}
+
 struct BrokenHooks;
 impl LoopExtension for BrokenHooks {
     fn after<'a>(
@@ -449,30 +603,28 @@ async fn phase_waterfall_before_error_blocks_handler_and_after_still_runs() {
     assert!(!seen.iter().any(|(key, _)| key == "after:ToolExecution"));
 }
 
-/// 暂停续推监听器，让取消先被受理，再检查没有开启下一轮。
+/// 在阶段 waterfall 中挂起时受理中断：不执行后续阶段，也不进入下一轮。
 #[tokio::test]
 async fn accepted_abort_blocks_continuation_that_is_already_pending() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    let (_runtime, plugin_ctx) = model_context(tool_then_final_model()).await;
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (listener_started, listener_release) = (started.clone(), release.clone());
+    // 模型请求阶段的后置 waterfall 先挂起，等中断被受理后再放行。
     plugin_ctx
-        .on::<LoopContinuationWaterfall>(Listener::around(move |_, _, _| {
+        .on::<LoopPhaseWaterfall>(Listener::around(move |_, args: LoopPhaseHook, next| {
             let (started, release) = (listener_started.clone(), listener_release.clone());
             Box::pin(async move {
-                started.notify_one();
-                release.notified().await;
-                Ok(Continuation {
-                    is_continue: true,
-                    source: "test".into(),
-                    reason: "resume".into(),
-                })
+                if args.phase == Phase::ModelRequest && args.result.is_some() {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                next.run(args).await
             })
         }))
         .unwrap();
     let handle = Arc::new(
-        DefaultLoopFactory::default()
+        LoopEngine::new()
             .with_plugin_ctx(plugin_ctx)
             .create(input())
             .unwrap(),
@@ -487,22 +639,26 @@ async fn accepted_abort_blocks_continuation_that_is_already_pending() {
     let r = task.await.unwrap();
     assert_eq!(r.outcome, LoopOutcome::Interrupted);
     assert_eq!(r.turns.len(), 1);
-    assert!(
-        r.continuation_history
-            .iter()
-            .all(|decision| !decision.started_next_turn)
+    // 中断之后工具执行阶段不再执行，也不会开启下一轮。
+    assert_eq!(
+        r.turns[0].phases[2].skipped,
+        Some(SkipReason::Cancelled),
+        "{:?}",
+        r.turns[0].phases
     );
+    assert!(r.continuation_history.is_empty());
 }
+/// 模型请求先出错，续推 waterfall 自己再出错：结果为失败，两种错误都保留在报告中。
 #[tokio::test]
 async fn continuation_waterfall_error_fails_the_run_after_finalize() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let (plugin_ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    // 模型请求要带着已知的用量失败，否则引擎不会询问扩展。
+    let (_runtime, plugin_ctx) = model_context(failure_with_usage()).await;
     plugin_ctx
         .on::<LoopContinuationWaterfall>(Listener::around(|_, _, _| {
             Box::pin(async { Err(CallbackError::new("continuation failed")) })
         }))
         .unwrap();
-    let report = DefaultLoopFactory::default()
+    let report = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .create(input())
         .unwrap()
@@ -511,9 +667,17 @@ async fn continuation_waterfall_error_fails_the_run_after_finalize() {
     assert_eq!(report.outcome, LoopOutcome::Failed);
     assert_eq!(report.turns.len(), 1);
     assert!(report.turns[0].finalize_complete);
-    assert_eq!(report.errors[0].phase, ErrorPhase::Continuation);
-    assert_eq!(report.errors[0].reason, LoopErrorReason::ContinuationFailed);
-    assert!(!report.continuation_history[0].started_next_turn);
+    assert_eq!(
+        report
+            .errors
+            .iter()
+            .map(|error| error.phase)
+            .collect::<Vec<_>>(),
+        [ErrorPhase::ModelRequest, ErrorPhase::Continuation]
+    );
+    assert_eq!(report.errors[1].reason, LoopErrorReason::ContinuationFailed);
+    // 续推 waterfall 出错时没有形成任何决定，所以没有续推记录。
+    assert!(report.continuation_history.is_empty());
 }
 
 #[derive(Default)]
@@ -555,7 +719,9 @@ async fn late_abort_in_finalize_returns_interrupted() {
 struct ObserveSettled;
 impl LoopExtension for ObserveSettled {
     fn turn_end<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
-        assert!(ctx.current_turn().succeeded && !ctx.current_turn().finalize_complete);
+        // 轮次是否成功在结算时才填写；轮次结束时它还没有出错，也没有被中断。
+        assert!(!ctx.current_turn().finalize_complete && !ctx.is_cancelled());
+        assert!(ctx.current_turn().errors.is_empty());
         Box::pin(async { Ok(()) })
     }
 }
@@ -563,8 +729,7 @@ impl LoopExtension for ObserveSettled {
 /// 通知监听器失败时，Turn 仍应完成结算。
 #[tokio::test]
 async fn turn_end_notification_failure_does_not_fail_the_run() {
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let (ctx, _fiber) = loop_context(&runtime, InjectSpec::none()).await;
+    let (_runtime, ctx) = model_context(loop_services::final_answer_model()).await;
     let notifications = observe_stages(&ctx);
     ctx.on::<LoopStageEvent>(Listener::sync(|_, notice: LoopStageNotification| {
         if notice.stage == LoopStage::TurnEnd {
@@ -635,4 +800,150 @@ async fn runtime_passes_prompt_parts_to_context_assembly() {
     let seen = seen.lock().unwrap();
     assert_eq!(seen.len(), 2);
     assert!(matches!(&seen[1], PromptPart::File { .. }));
+}
+
+/// 登记一个监听器：模型请求阶段执行完毕后，在数据上设置停止信号。
+///
+/// 阶段信息要在把参数交给后续监听器之前读出来，之后参数就不归本监听器所有了。
+fn stop_after_model_request(plugin_ctx: &PluginRunContext, source: &'static str) {
+    plugin_ctx
+        .on::<LoopPhaseWaterfall>(Listener::around(move |_, mut args: LoopPhaseHook, next| {
+            let after_model = args.phase == Phase::ModelRequest && args.result.is_some();
+            Box::pin(async move {
+                if after_model {
+                    args.payload.stop_signal = Some(StopSignal {
+                        stop_reason: StopReason::Requested(source.into()),
+                        source: source.into(),
+                    });
+                }
+                next.run(args).await
+            })
+        }))
+        .unwrap();
+}
+
+/// 出错的轮次同时被监听器叫停：结果为已停止，不询问扩展是否重试。
+#[tokio::test]
+async fn extension_stop_wins_over_an_error() {
+    let (_runtime, plugin_ctx) = model_context(failure_with_usage()).await;
+    let calls = count_continuations(&plugin_ctx);
+    stop_after_model_request(&plugin_ctx, "budget-guard");
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
+    assert_eq!(
+        r.stop_reason,
+        Some(StopReason::Requested("budget-guard".into()))
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(r.turns.len(), 1);
+    // 错误仍然保留在这一轮的记录里，只是运行结果按监听器要求的停止给出。
+    assert_eq!(r.turns[0].errors[0].reason, LoopErrorReason::HandlerFailed);
+    assert_eq!(
+        r.turns[0].stop_reason,
+        Some(StopReason::Requested("budget-guard".into()))
+    );
+}
+
+/// 停止信号先于同一轮里后来的 waterfall 错误登记，所以扩展叫停决定运行结果。
+///
+/// 监听器在同一个 waterfall 里既设置停止信号又返回错误时，信号到不了引擎：
+/// waterfall 出错时，宿主丢弃监听器改过的数据，只把错误交给引擎。
+/// 这里把两件事放在同一次运行的两个 waterfall 里，验证引擎按登记的先后取结果。
+#[tokio::test]
+async fn a_later_waterfall_error_does_not_override_an_extension_stop() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    stop_after_model_request(&plugin_ctx, "guard");
+    // 引擎读取停止信号之后，本轮剩余的阶段都会跳过；让这一轮结束后的 waterfall 出错。
+    plugin_ctx
+        .on::<LoopLifecycleWaterfall>(Listener::around(|_, args: LoopLifecycleHook, _next| {
+            Box::pin(async move {
+                if args.stage == LoopLifecycleStage::AfterTurnEnd {
+                    Err(CallbackError::new("turn end rejected"))
+                } else {
+                    Ok(args.payload)
+                }
+            })
+        }))
+        .unwrap();
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Stopped);
+    assert_eq!(
+        report.stop_reason,
+        Some(StopReason::Requested("guard".into()))
+    );
+    assert!(
+        report
+            .errors
+            .iter()
+            .any(|error| error.reason == LoopErrorReason::AfterHook)
+    );
+}
+
+/// 中断发生在每轮结束后的 waterfall 中：结果为被中断，不会开启下一轮。
+#[tokio::test]
+async fn abort_during_after_turn_waterfall_interrupts() {
+    let (_runtime, plugin_ctx) = model_context(tool_then_final_model()).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (listener_started, listener_release) = (started.clone(), release.clone());
+    plugin_ctx
+        .on::<LoopLifecycleWaterfall>(Listener::around(move |_, args: LoopLifecycleHook, next| {
+            let (started, release) = (listener_started.clone(), listener_release.clone());
+            Box::pin(async move {
+                // 第 1 轮已经结算；在它结束后的 waterfall 里挂起，等中断被受理。
+                // 轮次结束后的 waterfall 带有这一轮的标识，按它认出第 1 轮。
+                let first_turn = args.turn_id == Some(TurnId::new("r/1"));
+                if args.stage == LoopLifecycleStage::AfterTurnEnd && first_turn {
+                    started.notify_one();
+                    release.notified().await;
+                }
+                next.run(args).await
+            })
+        }))
+        .unwrap();
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap(),
+    );
+    let run = handle.clone();
+    let task = tokio::spawn(async move { run.run().await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    release.notify_one();
+    let r = task.await.unwrap();
+    assert_eq!(r.outcome, LoopOutcome::Interrupted);
+    assert_eq!(r.turns.len(), 1);
+    assert!(r.continuation_history.is_empty());
+}
+
+/// 轮数上限为 0：不开启任何轮次，结果为已停止，原因为轮数用完。
+#[tokio::test]
+async fn max_turns_zero_opens_no_turn() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_limits(LoopLimits {
+            max_turns: Some(0),
+            ..Default::default()
+        })
+        .create(input())
+        .unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Stopped);
+    assert_eq!(r.stop_reason, Some(StopReason::MaxTurns));
+    assert!(r.turns.is_empty());
+    assert_eq!(r.usage.model_requests, 0);
 }

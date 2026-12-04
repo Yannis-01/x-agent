@@ -12,6 +12,7 @@ use context_management_contracts::{
     session::MessageRevision,
 };
 use cordis_plugin_sdk::{FiberHandle, InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
+use futures_util::StreamExt;
 use model_access_contracts::inference::*;
 use std::{
     convert::Infallible,
@@ -361,4 +362,64 @@ pub fn reply(content: Vec<ContentBlock>, input_tokens: u64) -> Chunk {
             ..Default::default()
         },
     }))
+}
+
+/// 纯文本的最终答复，不包含工具调用。
+pub fn final_answer() -> Chunk {
+    reply(
+        vec![ContentBlock::Text {
+            text: "done".into(),
+            citations: None,
+            cache_control: None,
+        }],
+        1,
+    )
+}
+
+/// 只发出一个工具调用的答复。
+///
+/// 引擎从流里已完成的工具调用块识别工具调用，所以答复里除了最终结果，
+/// 还要先发出对应的工具调用块。
+pub fn tool_call_answer() -> Vec<Chunk> {
+    vec![
+        Chunk::BlockCompleted {
+            block_index: 0,
+            block: tool_block("a", "first"),
+        },
+        reply(vec![tool_block("a", "first")], 1),
+    ]
+}
+
+/// 第 1 次请求返回一个工具调用，之后的请求直接给出最终答复。
+pub fn tool_then_final_model() -> impl LlmRuntimeApi {
+    let first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    TestModel(move |_| {
+        let first = first.clone();
+        Ok(prepared(move |_| {
+            let chunks = if first.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                tool_call_answer()
+            } else {
+                vec![final_answer()]
+            };
+            futures_util::stream::iter(chunks).boxed()
+        }))
+    })
+}
+
+/// 每一次请求都返回同一个工具调用，直到预算让运行停止。
+pub fn always_tool_model() -> impl LlmRuntimeApi {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter(tool_call_answer()).boxed()
+        }))
+    })
+}
+
+/// 每一次请求都给出不带工具调用的最终答复。
+pub fn final_answer_model() -> impl LlmRuntimeApi {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter([final_answer()]).boxed()
+        }))
+    })
 }

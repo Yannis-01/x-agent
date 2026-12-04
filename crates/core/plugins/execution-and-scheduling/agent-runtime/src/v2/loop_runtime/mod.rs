@@ -2,6 +2,7 @@
 
 mod context;
 mod context_assembly_invoke;
+mod decision;
 mod engine;
 mod extensions;
 mod handle;
@@ -19,9 +20,11 @@ pub use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStageNotification,
 };
 pub use context::LoopContext;
+use decision::{TurnCheck, TurnDecision};
 pub use engine::LoopEngine;
 pub use extensions::{HookFuture, LoopExtension};
 pub use handle::DefaultLoopHandle;
+use stop_state::StopState;
 
 /// 默认 Loop 的具体工厂类型。
 pub type DefaultLoopFactory = LoopEngine;

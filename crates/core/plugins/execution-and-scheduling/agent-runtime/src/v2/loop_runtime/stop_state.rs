@@ -7,24 +7,17 @@ use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, LoopOut
 ///
 /// 中断需要覆盖其他原因，而停止和失败登记后不再改变，所以三个标记分开保存。
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct StopState {
+pub(in crate::v2::loop_runtime) struct StopState {
     /// 运行期间是否收到过外部中断。
     interrupted: bool,
     /// 扩展或预算登记的停止原因，只保留第一个。
     stop_reason: Option<StopReason>,
     /// 是否已经因为出错且没有重试而停止。
     failed: bool,
-    /// 上一轮的错误原因，上一轮没有出错时为空。
-    last_error: Option<LoopErrorReason>,
-    /// 上一轮本身是不是对同一个错误的重试，即上一轮的错误与再上一轮相同。
-    retried: bool,
+    /// 下一轮正在重试的错误；引擎决定重试时记下，该轮结算后清空。
+    retrying: Option<LoopErrorReason>,
 }
 
-// 轮次调度接入 StopState 之前，库内没有调用方；接入后此处会因告警消失而报错，提示删除本标注。
-#[expect(
-    dead_code,
-    reason = "wired into the engine in a later task of this change"
-)]
 impl StopState {
     /// 创建尚未登记任何停止的状态。
     pub(super) fn new() -> Self {
@@ -61,11 +54,6 @@ impl StopState {
         self.stop_reason.as_ref()
     }
 
-    /// 返回是否已经因出错且没有重试而停止。
-    pub(super) fn failed(&self) -> bool {
-        self.failed
-    }
-
     /// 返回本次运行的运行结果。
     pub(super) fn outcome(&self) -> LoopOutcome {
         if self.interrupted {
@@ -79,15 +67,19 @@ impl StopState {
         }
     }
 
-    /// 判断本轮的错误是否还可以重试：同一个错误最多重试一次。
-    pub(super) fn can_retry(&self, reason: LoopErrorReason) -> bool {
-        self.last_error != Some(reason) || !self.retried
+    /// 记录引擎决定重试某个错误；随后的一轮是对该错误的重试。
+    pub(super) fn retrying(&mut self, reason: LoopErrorReason) {
+        self.retrying = Some(reason);
     }
 
-    /// 在进入下一轮前记录上一轮的错误，供下一轮判断是否为重复的重试。
-    pub(super) fn note_turn(&mut self, error: Option<LoopErrorReason>) {
-        self.retried = error.is_some() && error == self.last_error;
-        self.last_error = error;
+    /// 返回本轮的错误是否是对同一个错误的重试：同一个错误最多重试一次。
+    pub(super) fn already_retried(&self, reason: LoopErrorReason) -> bool {
+        self.retrying == Some(reason)
+    }
+
+    /// 一轮结算后调用：无论这一轮结果如何，重试到此结束，之后不再视为重复重试。
+    pub(super) fn turn_settled(&mut self) {
+        self.retrying = None;
     }
 }
 

@@ -109,30 +109,35 @@ async fn lifecycle_waterfalls_run_at_the_requested_boundaries() {
 async fn lifecycle_waterfall_errors_are_reported_and_open_turns_finalize() {
     use LoopLifecycleStage::*;
 
-    for (stage, phase, reason, turn_count) in [
+    // 运行结束前的 waterfall 出错时，运行结果已经确定，所以结果不受影响。
+    for (stage, phase, reason, turn_count, outcome) in [
         (
             BeforeLoopStart,
             ErrorPhase::LoopStart,
             LoopErrorReason::BeforeHook,
             0,
+            LoopOutcome::Failed,
         ),
         (
             BeforeTurnStart,
             ErrorPhase::TurnStart,
             LoopErrorReason::BeforeHook,
             1,
+            LoopOutcome::Failed,
         ),
         (
             AfterTurnEnd,
             ErrorPhase::TurnEnd,
             LoopErrorReason::AfterHook,
             1,
+            LoopOutcome::Failed,
         ),
         (
             BeforeLoopEnd,
             ErrorPhase::LoopEnd,
             LoopErrorReason::BeforeHook,
             1,
+            LoopOutcome::Completed,
         ),
     ] {
         let (_runtime, ctx, _fiber) = host_context(None).await;
@@ -154,7 +159,7 @@ async fn lifecycle_waterfall_errors_are_reported_and_open_turns_finalize() {
             .run()
             .await;
 
-        assert_eq!(report.outcome, LoopOutcome::Failed, "{stage:?}");
+        assert_eq!(report.outcome, outcome, "{stage:?}");
         assert_eq!(report.turns.len(), turn_count);
         assert!(report.turns.iter().all(|turn| turn.finalize_complete));
         if stage == BeforeTurnStart {
