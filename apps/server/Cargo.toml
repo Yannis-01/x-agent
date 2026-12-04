@@ -279,3 +279,6 @@
 
 [ "dev-dependencies"."context-management-external-contracts" ]
 "workspace" = true
+
+[ "dev-dependencies"."model-access-contracts" ]
+"workspace" = true

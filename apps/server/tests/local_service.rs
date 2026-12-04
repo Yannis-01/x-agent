@@ -366,6 +366,9 @@ async fn web_shell_is_same_origin_and_api_still_requires_a_credential() {
     let commands = get(addr, "/ui/commands.mjs", "").await;
     assert!(commands.starts_with("HTTP/1.1 200"));
     assert!(commands.contains("content-type: text/javascript"));
+    let prompt_activity = get(addr, "/ui/prompt-activity.mjs", "").await;
+    assert!(prompt_activity.starts_with("HTTP/1.1 200"));
+    assert!(prompt_activity.contains("content-type: text/javascript"));
     assert!(
         get(addr, "/ui/api.mjs", "Origin: http://example.invalid\r\n")
             .await
@@ -806,7 +809,7 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
         assert_eq!(input["model"], "test-model");
         assert_eq!(input["messages"][0]["content"], "hello");
         assert!(input.get("tools").is_none());
-        // 保持请求活动，便于测试通过 Cordis 发布的句柄取得实际 RunId。
+        // 保持请求活动，直到测试确认事件投影已出现完成事实。
         entered_model.notify_one();
         release_model.notified().await;
         Json(serde_json::json!({
@@ -821,7 +824,6 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     let service = LocalService::open(directory.path(), loopback(), TOKEN)
         .await
         .unwrap();
-    let agent_runtime = service.agent_runtime().unwrap();
     let addr = service.local_addr().unwrap();
     let provider = codeagent_plugin_model_providers::LoopbackModelProvider::new(
         model_addr,
@@ -855,8 +857,6 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     timeout(Duration::from_secs(5), entered_model.notified())
         .await
         .unwrap();
-    let handle = agent_runtime.persistent_handle(&"model".into()).unwrap();
-    let run_id = handle.status().active_run.unwrap();
     release_model.notify_one();
     timeout(Duration::from_secs(5), async {
         loop {
@@ -869,13 +869,6 @@ async fn live_local_service_completes_a_turn_with_the_configured_loopback_model(
     })
     .await
     .unwrap();
-    // HTTP 已提交持久回复，同一 Cordis 实例也必须提供这次执行的 Run 报告。
-    let report = timeout(Duration::from_secs(5), handle.wait_run(run_id))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(report.reply.as_deref(), Some("hello from model"));
-    assert!(report.safe_exit);
     stop.send(()).unwrap();
     timeout(Duration::from_secs(5), serve)
         .await

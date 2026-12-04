@@ -8,9 +8,6 @@ members = [
     "examples/plugins",
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",
-    "crates/common/cac-codec-openai",
-    "crates/common/cac-codec-openai-responses",
-    "crates/common/model-inference-support",
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
     "crates/common/local-credentials",
@@ -34,8 +31,6 @@ members = [
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
-    "crates/core/plugins/agent-permissions-and-security/permission",
-    "crates/core/plugins/agent-permissions-and-security/permission-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
@@ -77,6 +72,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/slash-command",
     "crates/core/plugins/tools-and-extensions/skill-tool",
     "crates/core/plugins/tools-and-extensions/extension-context",
+    "crates/core/plugins/session-controller",
     "crates/core/bootstrap",
 ]
 

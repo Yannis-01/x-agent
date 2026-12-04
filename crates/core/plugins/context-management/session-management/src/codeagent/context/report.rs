@@ -47,7 +47,7 @@ struct MeterTotals {
 
 struct CategoryQuery<'a> {
     session_id: &'a SessionId,
-    model: &'a ModelId,
+    model: &'a ModelRef,
     tools: &'a ToolsContext,
     messages: &'a [Message],
     system_prompt: &'a [String],
@@ -60,7 +60,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        model: &ModelId,
+        model: &ModelRef,
     ) -> ContextData {
         let tools = self.tools(session_id);
         let meter = self.meter();
@@ -89,7 +89,7 @@ impl Inner {
     async fn report_system_prompt(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         tools: &ToolsContext,
     ) -> Vec<String> {
         match self
@@ -114,7 +114,7 @@ impl Inner {
     fn category_items(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         tools: &ToolsContext,
         messages: &[Message],
         system_prompt: &[String],
@@ -166,7 +166,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        model: &ModelId,
+        model: &ModelRef,
         tools: &ToolsContext,
         system_prompt: &[String],
         meter: Option<&ContextTokenMeterService>,
@@ -228,7 +228,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         category: TokenCategory,
-        model: &ModelId,
+        model: &ModelRef,
         tools: &ToolsContext,
         meter: Option<&ContextTokenMeterService>,
     ) -> u64 {
@@ -268,7 +268,7 @@ impl Inner {
     fn token_details(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> TokenDetails {
         let Some(meter) = meter else {
@@ -300,7 +300,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         tools: &ToolsContext,
-        model: &ModelId,
+        model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> u64 {
         match meter {
@@ -320,7 +320,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        model: &ModelId,
+        model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> u64 {
         match meter {
@@ -341,7 +341,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         system_prompt: &[String],
-        model: &ModelId,
+        model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> u64 {
         let text = system_prompt.join("\n");
@@ -377,7 +377,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        model: &ModelId,
+        model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> MessageBreakdown {
         let subsets = breakdown_subsets(counted_sequence(messages));
@@ -399,7 +399,7 @@ impl Inner {
         &self,
         session_id: &SessionId,
         subset: &[Message],
-        model: &ModelId,
+        model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> u64 {
         if subset.is_empty() {

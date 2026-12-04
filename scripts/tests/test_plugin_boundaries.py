@@ -791,6 +791,16 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         root = self.fixture('', owner="crates/core/plugins/consumer")
         self.assertTrue(any("business-domain" in problem for problem in CHECKER.check_boundaries(root)))
 
+    def test_declared_root_level_plugin_sits_directly_under_plugins(self):
+        root = self.fixture('', owner="crates/core/plugins/session-controller")
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_root_level_plugin_domain_must_be_its_own_directory(self):
+        root = self.fixture('', owner="crates/core/plugins/session-controller")
+        manifest = root / "crates/core/plugins/session-controller/Cargo.toml"
+        manifest.write_text(manifest.read_text(encoding="utf-8").replace('domain="session-controller"', 'domain="execution-and-scheduling"'), encoding="utf-8")
+        self.assertTrue(any("must match" in problem for problem in CHECKER.check_boundaries(root)))
+
     def test_domain_metadata_must_follow_the_directory(self):
         root = self.fixture('')
         manifest = root / "crates/core/plugins/context-management/consumer/Cargo.toml"

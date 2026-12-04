@@ -15,6 +15,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
+use core_runtime_services::http_server::RequestPrincipal;
 use std::{
     fs::File,
     net::SocketAddr,
@@ -22,6 +23,18 @@ use std::{
     time::Instant,
 };
 use tokio::sync::{Semaphore, watch};
+
+impl From<&RequestIdentity> for RequestPrincipal {
+    fn from(identity: &RequestIdentity) -> Self {
+        match identity {
+            // 未配置启动器口令时服务把请求一律鉴别为 Launcher，这里保持同样的语义。
+            RequestIdentity::Launcher => Self::Launcher,
+            RequestIdentity::Device { owner_id, .. } => Self::Device {
+                owner_id: owner_id.clone(),
+            },
+        }
+    }
+}
 
 mod business;
 pub(super) mod detached_writes;
@@ -811,6 +824,8 @@ async fn authorize_bearer(
             .extensions
             .insert(TrustedPluginOperator::Managed(device_id.clone()));
     }
+    // 令牌与 CSRF 检查到此已全部通过，把鉴别结果交给需要按调用者限制范围的插件路由。
+    parts.extensions.insert(RequestPrincipal::from(&identity));
     Ok(identity)
 }
 

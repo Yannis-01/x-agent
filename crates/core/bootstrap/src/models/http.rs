@@ -6,8 +6,7 @@ pub use core_wire::{
     ApprovalRespondRequest, BackupRecoveryReadiness, BackupRecoveryTiming, CancelTurnRequest,
     CapabilitiesResponse, CapabilityHttpRequest, CreateSessionRequest, ErrorResponse,
     EventBatchResponse, EventQuery, EventView, HealthResponse, PolicyDecisionResponse,
-    PromptAsyncReceipt, PromptAsyncRequest, RecoveryResponse, ResumeTurnRequest, SessionResponse,
-    SubmitTurnRequest, TurnResponse,
+    RecoveryResponse, ResumeTurnRequest, SessionResponse, SubmitTurnRequest, TurnResponse,
 };
 
 #[derive(Serialize)]

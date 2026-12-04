@@ -14,12 +14,16 @@ use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
+use core_runtime_services::http_server::HttpServerService;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
 
 use crate::codeagent::context::Context;
+
+#[path = "context_http.rs"]
+mod context_http;
 
 /// `ContextPlugin` 挂载失败的原因：依赖服务不可用，或 `ContextService` / 监听注册被拒。
 #[derive(Debug, thiserror::Error)]
@@ -28,6 +32,8 @@ pub enum ContextPluginError {
     Lookup(#[from] ServiceLookupError),
     #[error("cannot register context service")]
     Registration(#[from] ResourceError),
+    #[error("context http endpoint registration failed")]
+    Http(#[from] std::io::Error),
 }
 
 /// 挂载 `ContextService` 的 Cordis 插件。
@@ -51,6 +57,7 @@ impl Plugin for ContextPlugin {
         InjectSpec::none()
             .require::<SessionService>()
             .require::<ContextPromptService>()
+            .optional::<HttpServerService>()
             .optional::<ContextTokenMeterService>()
             .optional::<ToolCatalogService>()
             .optional::<ContextAttachmentsService>()
@@ -66,9 +73,15 @@ impl Plugin for ContextPlugin {
         let run = context.clone();
         let api = Arc::new(Context::new(session, prompt, run));
         register_recovery(&context, &api)?;
-        context.provide(Arc::new(ContextService {
+        let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
-        }))?;
+        });
+        // HTTP 端点依赖宿主是否提供 HTTP 服务：提供时注册，未提供时插件照常发布服务。
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&context)?;
+            context_http::register(&context, &registrar, Arc::clone(&service))?;
+        }
+        context.provide(service)?;
         Ok(())
     }
 }

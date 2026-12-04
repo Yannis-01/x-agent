@@ -10,12 +10,20 @@ use context_management_contracts::context::{
     CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory,
     TokenEstimate,
 };
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
 use core_contracts::SessionId;
+
+/// 测试用模型引用：计量只关心模型名，接入方固定为 `test`。
+fn model_ref(model_id: &str) -> ModelRef {
+    ModelRef {
+        provider_id: "test".into(),
+        model_id: model_id.to_owned(),
+    }
+}
 
 /// 只走采样加权粗估（本地词表不可用）的实例：用于钉住兜底链口径。
 fn fallback_meter() -> ContextTokenMeter {
@@ -27,16 +35,16 @@ fn bpe_meter() -> ContextTokenMeter {
     ContextTokenMeter::new()
 }
 
-fn glm() -> ModelId {
-    ModelId("glm-4-9b-chat".into())
+fn glm() -> ModelRef {
+    model_ref("glm-4-9b-chat")
 }
 
-fn gpt4o() -> ModelId {
-    ModelId("gpt-4o".into())
+fn gpt4o() -> ModelRef {
+    model_ref("gpt-4o")
 }
 
-fn unknown_model() -> ModelId {
-    ModelId("claude-sonnet".into())
+fn unknown_model() -> ModelRef {
+    model_ref("claude-sonnet")
 }
 
 fn session() -> SessionId {
@@ -643,14 +651,14 @@ fn context_window_is_model_aware() {
     let session = session();
     assert_eq!(
         meter
-            .get_effective_context_window_size(&session, &ModelId("claude-sonnet".into()))
+            .get_effective_context_window_size(&session, &model_ref("claude-sonnet"))
             .unwrap()
             .context_window,
         200_000
     );
     assert_eq!(
         meter
-            .get_effective_context_window_size(&session, &ModelId("unknown".into()))
+            .get_effective_context_window_size(&session, &model_ref("unknown"))
             .unwrap()
             .context_window,
         200_000
@@ -661,7 +669,7 @@ fn context_window_is_model_aware() {
 fn context_window_recognises_large_windows() {
     assert_eq!(
         fallback_meter()
-            .get_effective_context_window_size(&session(), &ModelId("gemini-2.5-pro".into()))
+            .get_effective_context_window_size(&session(), &model_ref("gemini-2.5-pro"))
             .unwrap()
             .context_window,
         1_000_000
@@ -701,7 +709,7 @@ fn categories_without_providers_fail_instead_of_inventing_numbers() {
     }
 
     assert!(matches!(
-        meter.get_token_details(&session(), &ModelId("claude-sonnet".into())),
+        meter.get_token_details(&session(), &model_ref("claude-sonnet")),
         Err(MeterError::EstimateFailed(_))
     ));
     assert_eq!(

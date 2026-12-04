@@ -568,6 +568,58 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
 }
 
 #[tokio::test]
+async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
+    let home = tempdir();
+    let store = store(home.path());
+    let cwd = entry_cwd(home.path());
+    let session = sid();
+    store
+        .create_transcripts(&session, working_dir())
+        .await
+        .unwrap();
+    for input in [
+        user_input(&cwd, Some("u-1"), "q1"),
+        compact_input(&cwd, Some("cb"), 1),
+        user_input(&cwd, Some("u-2"), "q2"),
+    ] {
+        store
+            .append_entry(&session, input_value(&input), None, None)
+            .await
+            .unwrap();
+    }
+
+    let text =
+        fs::read_to_string(session_file(home.path(), working_dir(), session.as_str())).unwrap();
+    let mut raw = text.lines();
+    // 没有 subtype 的条目：type → uuid → timestamp；其余键按键名排序，内部修订号排第一。
+    assert!(
+        raw.next().unwrap().starts_with(concat!(
+            r#"{"type":"user","uuid":"u-1","timestamp":"2026-12-01T12:00:00.000Z","#,
+            r#""_codeagentRevision":0,"#
+        )),
+        "{text}"
+    );
+    // 带 subtype 的条目：subtype 紧跟 type。
+    assert!(
+        raw.next().unwrap().starts_with(concat!(
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"cb","#,
+            r#""timestamp":"2026-12-01T12:00:01.000Z","_codeagentRevision":1,"#
+        )),
+        "{text}"
+    );
+    assert!(
+        raw.next().unwrap().starts_with(concat!(
+            r#"{"type":"user","uuid":"u-2","timestamp":"2026-12-01T12:00:00.000Z","#,
+            r#""_codeagentRevision":2,"#
+        )),
+        "{text}"
+    );
+    // 新键序不影响读回：压缩边界及其逻辑父链照常解析。
+    let records = read(&store, &session_target(&session), &ReadParams::default()).await;
+    assert_eq!(uuids(&records), ["cb", "u-2"]);
+}
+
+#[tokio::test]
 async fn append_chains_parent_uuid_to_cursor_and_increments_revision() {
     let home = tempdir();
     let store = store(home.path());

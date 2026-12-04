@@ -2,7 +2,7 @@
 
 use crate::{
     ServerState, device_credentials::TokenScope, model_http::ModelHttpError,
-    model_inference::catalog_runtime, model_scope::authorize_model_catalog_scope,
+    model_scope::authorize_model_catalog_scope,
 };
 use axum::{
     Json,
@@ -74,7 +74,11 @@ pub(crate) async fn test_provider(
             Err(_) => return StatusCode::BAD_REQUEST.into_response(),
         }
     };
-    let (Some(custom), Some(catalog)) = (&state.active_custom_models, state.model_catalog()) else {
+    let (Some(custom), Some(catalog), Some(llm)) = (
+        &state.active_custom_models,
+        state.model_catalog(),
+        state.llm_runtime_service(),
+    ) else {
         return failed("custom model service is unavailable");
     };
     let reply = custom
@@ -86,16 +90,20 @@ pub(crate) async fn test_provider(
                 None => catalog.providers(),
             },
             |deadline| {
+                let subject = owner
+                    .as_deref()
+                    .or_else(|| scope.as_ref().map(|scope| scope.owner_id.as_str()))
+                    .unwrap_or("local-user");
                 let mut context = CallContext::new(
                     "provider-probe".into(),
                     "provider-probe".into(),
                     deadline,
-                    owner.unwrap_or_else(|| "local-user".into()).into(),
+                    subject.into(),
                 );
                 if let Some(scope) = &scope {
                     context.workspace_id = scope.workspace_id.clone().map(Into::into);
                 }
-                catalog_runtime(catalog, None, scope.as_ref(), context)
+                llm.bind(context, scope.as_ref())
             },
             |provider_id| {
                 state

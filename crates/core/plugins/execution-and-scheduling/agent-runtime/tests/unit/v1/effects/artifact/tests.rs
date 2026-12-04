@@ -6,6 +6,7 @@ use authorization_and_approval_contracts::services::GatewaySource;
 use codeagent_plugin_authorization_and_approval::gateway::{CapabilityGateway, PolicyPlugin};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_plugin_sdk::{FiberHandle, PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{ServiceVisibility, sdk::PropertyContextExt};
 use std::time::Instant;
 use std::{path::Path, sync::Weak};
 use tokio::{runtime::Handle, time::timeout};
@@ -55,11 +56,10 @@ async fn mounted_artifact(
         .await
         .unwrap();
     let gateway = context
-        .get::<ArtifactGateway>()
+        .reflect()
+        .get::<ArtifactGateway>(ServiceVisibility::Published)
         .unwrap()
-        .trace(context.clone())
-        .original()
-        .clone();
+        .unwrap();
     (
         runtime,
         persistence,
@@ -183,13 +183,12 @@ async fn retire_and_rebind_auth_dependency_never_reopens_old_artifact_gateway() 
         cordis_plugin_sdk::FiberState::Active
     );
 
-    let cordis_context = runtime.context();
-    let rebound = cordis_context
-        .get::<ArtifactGateway>()
+    let rebound = runtime
+        .context()
+        .reflect()
+        .get::<ArtifactGateway>(ServiceVisibility::Published)
         .unwrap()
-        .trace(cordis_context.clone())
-        .original()
-        .clone();
+        .unwrap();
     assert!(!Arc::ptr_eq(&original, &rebound));
     assert!(original.approval_capability(&call, &context).is_none());
     assert!(rebound.approval_capability(&call, &context).is_some());

@@ -1,19 +1,22 @@
-//! 每次 Cordis 激活拥有独立的 Runtime，撤销发布时关闭门禁并等待 worker 退出。
-pub use crate::v1::plugin::{Activation, Factory};
+//! 每次 Cordis 激活拥有独立的 Runtime，撤销发布时由登记在代次上的清理关闭 worker。
 
-use crate::{AgentRuntime, SharedModel};
-use agent_runtime_contracts::execution_and_scheduling::ShutdownMode;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
+
+use crate::AgentRuntime;
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use context_management_contracts::{
+    context::service::ContextService, session::service::SessionService,
+};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use model_access_contracts::{LlmRuntimeService, inference::LlmRuntimeApi};
 use std::{convert::Infallible, io, sync::Arc};
 
-impl Service for AgentRuntime {
-    const NAME: &'static str = crate::PLUGIN_ID;
-}
+/// 宿主发布给 V2 Loop 的模型调用接口。
 
-impl Plugin for Factory {
-    // Cordis 可以重新激活同一配置，每一代必须创建自己的队列和对话历史。
-    type Config = Option<SharedModel>;
-    type Input = Option<SharedModel>;
+impl Plugin for AgentRuntimePlugin {
+    // 模型是宿主发布的服务依赖，不再作为插件配置传入；每次激活只装配 Runtime 本身。
+    type Config = ();
+    type Input = ();
     type PrepareError = Infallible;
     type ApplyError = io::Error;
 
@@ -21,27 +24,23 @@ impl Plugin for Factory {
         crate::PLUGIN_ID
     }
 
-    fn prepare(&self, model: Self::Config) -> Result<Self::Input, Infallible> {
-        Ok(model)
+    fn prepare(&self, _: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(())
     }
 
+    /// 会话上下文由上下文插件提供，缺少它时 Runtime 无法受理任何输入；模型是可选服务。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
+            .require::<ContextService>()
+            .optional::<LlmRuntimeService>()
+            .optional::<SessionService>()
     }
 
-    /// 先登记退役操作，再向当前 Cordis 上下文发布服务。
-    async fn apply(&self, ctx: PluginRunContext, model: &Self::Input) -> io::Result<()> {
-        let runtime = Arc::new(match model {
-            Some(model) => AgentRuntime::with_model(Default::default(), model.clone())
-                .map_err(io::Error::other)?,
-            None => AgentRuntime::default(),
-        });
-        let retiring = Arc::clone(&runtime);
-        ctx.defer("join agent runtime workers", move || async move {
-            retiring.shutdown(ShutdownMode::AbortActive).await
-        })
-        .map_err(io::Error::other)?;
-        ctx.provide(runtime).map_err(io::Error::other)?;
+    /// 只实例化 Runtime 并以契约类型发布到当前 Cordis 上下文；代次清理在 `new` 内登记。
+    async fn apply(&self, ctx: PluginRunContext, _: &Self::Input) -> io::Result<()> {
+        let api = AgentRuntime::new(ctx.clone()).map_err(io::Error::other)?;
+        ctx.provide(Arc::new(AgentRuntimeService { api: Box::new(api) }))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }

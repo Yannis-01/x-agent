@@ -299,8 +299,11 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
 
 #[tokio::test]
 async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_entries() {
-    use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
+    use codeagent_plugin_cac_llm::{
+        CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
+    };
     use codeagent_plugin_model_providers::LoopbackModelProvider;
+    use core_runtime_services::llm::LlmRuntimeService;
 
     let directory = tempfile::tempdir().unwrap();
     let startup = br#"{
@@ -398,6 +401,11 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             .await
             .unwrap(),
     );
+    let inference = runtime
+        .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
+        .await
+        .unwrap();
+    state.bind_llm_runtime_service(inference);
     let app = Router::new()
         .route(
             crate::model_probe::MODELS_PATH,

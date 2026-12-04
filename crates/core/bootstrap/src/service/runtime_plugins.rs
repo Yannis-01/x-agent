@@ -12,11 +12,11 @@ use crate::{
     session_branches::{SessionBranchPlugin, SessionBranchService},
     session_deletion::{SessionDeletionPlugin, SessionDeletionService},
     session_lifecycle::{SessionLifecyclePlugin, SessionLifecycleService},
-    sessions::{SessionCreatePlugin, SessionCreateService},
     side_effects::{EffectLedgerPlugin, EffectLedgerService},
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
+use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
@@ -31,13 +31,29 @@ use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
 use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHostService};
+use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
+use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
+use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
+use codeagent_plugin_session_management::codeagent::transcript::Transcript;
+use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
+use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
-use cordis_rs::Service;
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
+};
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::transcript::service::TranscriptService;
+use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
@@ -86,6 +102,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
         .await?;
+    mount_context(runtime, data_dir).await?;
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -116,10 +133,6 @@ pub(super) async fn mount(
         .mount_service::<_, SessionArtifactService>(SessionArtifactPlugin, storage.clone())
         .await?;
     state.bind_session_artifacts(artifacts);
-    let creator = runtime
-        .mount_service::<_, SessionCreateService>(SessionCreatePlugin, storage.clone())
-        .await?;
-    state.bind_session_creator(creator);
     let deletion = runtime
         .mount_service::<_, SessionDeletionService>(
             SessionDeletionPlugin,
@@ -223,17 +236,81 @@ async fn mount_permissions(
     Ok(())
 }
 
-/// 挂载可写服务使用的对话运行时，退役时由 Cordis 按代次撤销。
-pub(super) async fn mount_v2(
-    runtime: &mut BuiltinRuntime,
-    model: Option<codeagent_plugin_agent_runtime::SharedModel>,
-) -> io::Result<Arc<codeagent_plugin_agent_runtime::AgentRuntime>> {
+/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt/attachments/context。
+pub(super) async fn mount_context(runtime: &mut BuiltinRuntime, data_dir: &Path) -> io::Result<()> {
+    let config_home = data_dir.join("session");
     runtime
-        .mount_service::<_, codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime>(
-            codeagent_plugin_agent_runtime::Factory,
-            model,
+        .mount_service::<_, TranscriptService>(Transcript::new(), ())
+        .await?;
+    let transcript_store = runtime
+        .mount(
+            PluginId::from("transcript-jsonl"),
+            TranscriptJsonl,
+            JsonlStoreConfig::new(config_home.clone()),
+        )
+        .await?;
+    if transcript_store != FiberState::Active {
+        return Err(io::Error::other(format!(
+            "built-in plugin transcript-jsonl did not become active: {transcript_store:?}"
+        )));
+    }
+    runtime
+        .mount_service::<_, SessionMetaService>(
+            SessionMetaPlugin,
+            SessionMetaConfig {
+                config_home: Some(config_home.clone()),
+                db_path: Some(data_dir.join("session_meta.db")),
+            },
+        )
+        .await?;
+    runtime
+        .mount_service::<_, SessionService>(
+            SessionPlugin,
+            SessionConfig {
+                config_home,
+                ..SessionConfig::from_env()
+            },
+        )
+        .await?;
+    runtime
+        .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextService>(ContextPlugin, ())
+        .await?;
+    Ok(())
+}
+
+/// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
+/// 未配置模型时 Loop 跳过模型请求；退役时由 Cordis 按代次撤销。
+pub(super) async fn mount_v2(
+    runtime: &mut BuiltinRuntime
+) -> io::Result<Arc<AgentRuntimeService>> {
+    runtime
+        .mount_service::<_, AgentRuntimeService>(
+            codeagent_plugin_agent_runtime::AgentRuntimePlugin,
+            (),
         )
         .await
+}
+
+/// 挂载会话控制路由。它在 Runtime 之后挂载，依赖的服务此时都已发布；
+/// 自身不发布服务，路由随插件代次注册和撤销。
+pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_handle(
+            PluginId::from(codeagent_plugin_session_controller::PLUGIN_ID),
+            codeagent_plugin_session_controller::SessionControllerPlugin,
+            (),
+        )
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn mount_recovery(
@@ -288,7 +365,8 @@ pub(super) async fn retire(
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
         crate::device_credentials::DeviceCredentials::NAME,
-        codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime::NAME,
+        codeagent_plugin_session_controller::PLUGIN_ID,
+        AgentRuntimeService::NAME,
         MemoryService::NAME,
         WasiHostService::NAME,
         ExecutorService::NAME,
@@ -304,7 +382,6 @@ pub(super) async fn retire(
         NotificationService::NAME,
         SessionLifecycleService::NAME,
         SessionDeletionService::NAME,
-        SessionCreateService::NAME,
         SessionArtifactService::NAME,
         FeatureFlagSdk::NAME,
         ProfileService::NAME,

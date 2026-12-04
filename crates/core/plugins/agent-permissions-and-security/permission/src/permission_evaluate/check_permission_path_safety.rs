@@ -97,10 +97,12 @@ pub async fn check_permission_path_safety(
             }
         }
     }
-    // 2. 点文件检查，只对写操作生效。
+    // 2. 点文件检查，只对写操作生效，只看工作目录以下的路径段。
     if let Some(path) = path
         && !read_only
-        && is_dotfile(path)
+        && directories
+            .relative_to_working_directory(path)
+            .is_some_and(|relative| is_dotfile(&relative))
     {
         match match_virtual_rule(DOTFILE, eval, policies).await? {
             // 未配置或配置为允许时继续；配置为拒绝或询问时直接返回。

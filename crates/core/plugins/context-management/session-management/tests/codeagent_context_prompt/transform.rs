@@ -27,11 +27,16 @@ async fn post_hooks_run_after_sections_in_registration_order() {
 
 #[tokio::test]
 async fn transform_hook_can_rewrite_the_prompt() {
-    // 改写结果必须不少于动态段数（测试段 + 两个内置段），否则按截断保护丢弃。
+    // 改写结果必须不少于动态段数（测试段 + 三个内置段），否则按截断保护丢弃。
     let (_runtime, service) =
         mounted_prompt(Listener::<SystemPromptTransformEvent>::sync(|_, _| {
             Ok(SystemPromptTransformDecision {
-                system_prompt: vec!["X".to_string(), "Y".to_string(), "Z".to_string()],
+                system_prompt: vec![
+                    "X".to_string(),
+                    "Y".to_string(),
+                    "Z".to_string(),
+                    "W".to_string(),
+                ],
             })
         }))
         .await;
@@ -44,7 +49,12 @@ async fn transform_hook_can_rewrite_the_prompt() {
             .get_system_prompt(&SessionId::from("session"), opts("m"))
             .await
             .unwrap(),
-        vec!["X".to_string(), "Y".to_string(), "Z".to_string()]
+        vec![
+            "X".to_string(),
+            "Y".to_string(),
+            "Z".to_string(),
+            "W".to_string()
+        ]
     );
 }
 
@@ -128,11 +138,12 @@ async fn transform_hook_receives_section_names_in_output_order() {
 
     let input: TransformHookInput = captured.lock().unwrap().take().unwrap();
     assert_eq!(input.system_prompt, expected);
-    // 段名是真实段名、按输出顺序排列，模板不进入段名清单；两个内置段同样在清单里。
+    // 段名是真实段名、按输出顺序排列，模板不进入段名清单；三个内置段同样在清单里。
     assert_eq!(
         input.section_names,
         vec![
             "product_preamble".to_string(),
+            "harness".to_string(),
             "early".to_string(),
             "late".to_string(),
             "env_info_simple".to_string(),
@@ -150,6 +161,7 @@ async fn async_transform_listener_can_rewrite_the_prompt() {
                     "async-X".to_string(),
                     "async-Y".to_string(),
                     "async-Z".to_string(),
+                    "async-W".to_string(),
                 ],
             })
         }))
@@ -166,7 +178,8 @@ async fn async_transform_listener_can_rewrite_the_prompt() {
         vec![
             "async-X".to_string(),
             "async-Y".to_string(),
-            "async-Z".to_string()
+            "async-Z".to_string(),
+            "async-W".to_string()
         ]
     );
 }
@@ -178,7 +191,12 @@ async fn transform_hook_keeps_polling_after_a_pass_through_subscriber() {
         Listener::responder_sync(|_, _| Ok(None));
     let rewrite: Listener<SystemPromptTransformEvent> = Listener::sync(|_, _| {
         Ok(SystemPromptTransformDecision {
-            system_prompt: vec!["X".to_string(), "Y".to_string(), "Z".to_string()],
+            system_prompt: vec![
+                "X".to_string(),
+                "Y".to_string(),
+                "Z".to_string(),
+                "W".to_string(),
+            ],
         })
     });
     for (name, listener) in [
@@ -208,13 +226,18 @@ async fn transform_hook_keeps_polling_after_a_pass_through_subscriber() {
             .get_system_prompt(&SessionId::from("session"), opts("m"))
             .await
             .unwrap(),
-        vec!["X".to_string(), "Y".to_string(), "Z".to_string()]
+        vec![
+            "X".to_string(),
+            "Y".to_string(),
+            "Z".to_string(),
+            "W".to_string()
+        ]
     );
 }
 
 #[tokio::test]
 async fn protected_sections_survive_transform_rewrite() {
-    // 改写结果覆盖全部动态段（测试段 + 两个内置段），保护段仍按原文本恢复。
+    // 改写结果覆盖全部动态段（测试段 + 三个内置段），保护段仍按原文本恢复。
     let (_runtime, service) =
         mounted_prompt(Listener::<SystemPromptTransformEvent>::sync(|_, _| {
             Ok(SystemPromptTransformDecision {
@@ -224,6 +247,7 @@ async fn protected_sections_survive_transform_rewrite() {
                     "Z".to_string(),
                     "W".to_string(),
                     "V".to_string(),
+                    "U".to_string(),
                 ],
             })
         }))
@@ -242,8 +266,8 @@ async fn protected_sections_survive_transform_rewrite() {
         .register_section(named_section("frc", 20, "F"))
         .unwrap();
 
-    // 普通段（含两个内置段）被改写成 X / Y / Z / W / V，保护段按原文本恢复：
-    // 段名清单前两项是内置前言与 plain，session_guidance 与 frc 分别落在输出位置 2、3。
+    // 普通段（含三个内置段）被改写成 X / Y / Z / W / V / U，保护段按原文本恢复：
+    // 段名清单前三项是内置前言、harness 与 plain，session_guidance 与 frc 分别落在输出位置 3、4。
     assert_eq!(
         service
             .api
@@ -253,9 +277,10 @@ async fn protected_sections_survive_transform_rewrite() {
         vec![
             "X".to_string(),
             "Y".to_string(),
+            "Z".to_string(),
             "G".to_string(),
             "F".to_string(),
-            "V".to_string()
+            "U".to_string()
         ]
     );
 }
@@ -269,6 +294,7 @@ async fn protected_sections_restore_by_tail_alignment_when_hook_appends() {
                     "X".to_string(),
                     "Y".to_string(),
                     "Z".to_string(),
+                    "W".to_string(),
                     "extra".to_string(),
                     "A".to_string(),
                     "B".to_string(),
@@ -301,6 +327,7 @@ async fn protected_sections_restore_by_tail_alignment_when_hook_appends() {
             "X".to_string(),
             "Y".to_string(),
             "Z".to_string(),
+            "W".to_string(),
             "S".to_string(),
             "F".to_string(),
             "B".to_string()
@@ -318,6 +345,7 @@ async fn protected_sections_restore_with_template_prefix() {
                     "Y".to_string(),
                     "Z".to_string(),
                     "W".to_string(),
+                    "V".to_string(),
                 ],
             })
         }))
@@ -341,9 +369,9 @@ async fn protected_sections_restore_with_template_prefix() {
         .register_system_prompt_template("T".to_string())
         .unwrap();
 
-    // 组装结果是模板前缀 + 四个动态段 [T, 前言, s, F]，段名清单只有四项
-    // [product_preamble, plain, frc, env_info_simple]，保护段的尾部基准要加上模板前缀：
-    // frc 取 original[1 + 2] = F，若忽略模板前缀会错位恢复成别的段。模板不是保护段。
+    // 组装结果是模板前缀 + 五个动态段 [T, 前言, harness, s, F]，段名清单只有五项
+    // [product_preamble, harness, plain, frc, env_info_simple]，保护段的尾部基准要加上模板前缀：
+    // frc 取 original[1 + 3] = F，若忽略模板前缀会错位恢复成别的段。模板不是保护段。
     assert_eq!(
         service
             .api
@@ -353,8 +381,9 @@ async fn protected_sections_restore_with_template_prefix() {
         vec![
             "X".to_string(),
             "Y".to_string(),
+            "Z".to_string(),
             "F".to_string(),
-            "W".to_string()
+            "V".to_string()
         ]
     );
 }

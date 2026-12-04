@@ -3,21 +3,37 @@
 //!
 //! 元数据端口用 `support::meta_service` 的假件（不经过 Cordis waterfall），因此门控直接调用
 //! `guard_change_pre` 验证；waterfall 的真实装配由 `tests/plugin/` 覆盖。
+//!
+//! AI 标题生成用真实的模型目录 `LlmRuntime` 加假模型适配器验证：假适配器录下收到的请求，
+//! 生成规则（选模、提示词、截断、透传、失败处理）都从这份记录断言。
+//!
+//! 描述按设计从会话消息视图抽取（AR-ST-01）：只取用户与助手的对话文本，多条消息取尾部、
+//! 单条取头部；轮次取消信号中止模型调用。
 
+use std::collections::BTreeMap;
+use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, MetaChangeDecision, MetaChangePayload, MetaChangeSource, MetaError,
     MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SetSessionMetaParams,
 };
 use context_management_contracts::session::session_meta_title::TitleSource;
+use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 use core_contracts::SessionId;
+use core_contracts::{CancellationToken, ModelRole};
+use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 
 use super::*;
-use crate::support::{FakeLifecycle, FakeMetaApi, meta_service};
+use crate::support::fake_model::{
+    FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
+};
+use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};
 
 fn sid(name: &str) -> SessionId {
     SessionId::from(name)
@@ -399,5 +415,714 @@ async fn change_pre_rejects_ai_title_when_the_projection_is_unreadable() {
     assert!(
         matches!(decision, MetaChangeDecision::Reject { .. }),
         "读不到用户命名时不能放行 AI 覆盖"
+    );
+}
+
+// ─── AI 标题生成 ───────────────────────────────────────────────────────────────
+
+/// 接入了给定假模型目录的标题门面。
+fn generating(models: Vec<FakeModel>) -> (SessionMetaTitle, FakeMetaApi, ModelCallLog) {
+    let (meta, fake) = meta_service();
+    let runtime = Arc::new(fake_catalog(&models));
+    let calls = models[0].calls();
+    let title = SessionMetaTitle::with_catalog(meta, runtime);
+    (title, fake, calls)
+}
+
+/// 由若干条对话文本构成的描述，每条文本相当于一条会话消息。
+fn conversation(texts: &[&str]) -> ConversationText {
+    ConversationText::from_texts(texts).expect("description should not be blank")
+}
+
+/// 没有发出取消的信号。
+fn running() -> CancellationToken {
+    CancellationToken::new()
+}
+
+#[tokio::test]
+async fn generate_title_persists_the_model_reply_as_ai_title() {
+    let log = ModelCallLog::default();
+    let (title, fake, _) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("Fix login flow"),
+        &log,
+    )]);
+    let session = sid("s");
+    assert_eq!(
+        title
+            .generate_title(
+                &session,
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        Some("Fix login flow".to_owned())
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, Some(json!("Fix login flow")));
+    assert_eq!(
+        title.title(&session).await.unwrap(),
+        Some("Fix login flow".into())
+    );
+}
+
+#[tokio::test]
+async fn generate_title_sends_the_title_prompt_with_a_bounded_budget() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("Fix login"),
+        &log,
+    )]);
+    let session = sid("s");
+    title
+        .generate_title(
+            &session,
+            &conversation(&["why does login fail"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    let recorded = recorded_calls(&calls);
+    let [call] = recorded.as_slice() else {
+        panic!("标题生成应恰好调用模型一次");
+    };
+    assert_eq!(
+        call.messages,
+        [
+            KernelMessage::System(TITLE_PROMPT.to_owned()),
+            KernelMessage::User("why does login fail".to_owned()),
+        ]
+    );
+    assert_eq!(call.remaining_tokens, TITLE_OUTPUT_MAX_TOKENS);
+    assert_eq!(call.session_id.as_ref(), Some(&session));
+    assert_eq!(call.turn_id, None, "标题生成不属于任何轮次");
+    assert!(call.single_shot, "标题生成只尝试一次");
+    assert_eq!(call.max_attempts, Some(NonZeroU32::MIN));
+    assert!(call.deadline > call.received_at, "截止时间必须在调用之后");
+    assert!(
+        call.deadline <= call.received_at + TITLE_CALL_TIMEOUT,
+        "截止时间不得超过标题生成的超时"
+    );
+}
+
+#[tokio::test]
+async fn generated_titles_are_trimmed_unquoted_and_kept_on_one_line() {
+    let log = ModelCallLog::default();
+    let (title, fake, _) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("  \"Fix\n  login\"  "),
+        &log,
+    )]);
+    title
+        .generate_title(
+            &sid("s"),
+            &conversation(&["why does login fail"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(stored(&fake, AI_TITLE).await, Some(json!("Fix login")));
+}
+
+#[tokio::test]
+async fn generation_prefers_the_model_declared_for_the_small_role() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![
+        fake_model("main", ModelRole::Main, Reply::Text("main title"), &log),
+        fake_model("small", ModelRole::Small, Reply::Text("small title"), &log),
+    ]);
+    let generated = title
+        .generate_title(
+            &sid("s"),
+            &conversation(&["why does login fail"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(generated, Some("small title".to_owned()));
+    assert_eq!(recorded_calls(&calls)[0].model, "small");
+}
+
+#[tokio::test]
+async fn generation_uses_a_listed_model_when_no_small_role_is_declared() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("main title"),
+        &log,
+    )]);
+    let generated = title
+        .generate_title(
+            &sid("s"),
+            &conversation(&["why does login fail"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(generated, Some("main title".to_owned()));
+    assert_eq!(recorded_calls(&calls)[0].model, "main");
+}
+
+#[tokio::test]
+async fn slash_commands_become_the_title_without_a_model_call() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("unused"),
+        &log,
+    )]);
+    let generated = title
+        .generate_title(
+            &sid("s"),
+            &conversation(&["/fix the login bug now"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(generated, Some("fix".to_owned()));
+    assert_eq!(stored(&fake, AI_TITLE).await, Some(json!("fix")));
+    assert!(recorded_calls(&calls).is_empty(), "斜杠命令不得交给模型");
+}
+
+#[tokio::test]
+async fn long_multi_message_descriptions_keep_the_last_thousand_characters() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("Fix login"),
+        &log,
+    )]);
+    title
+        .generate_title(
+            &sid("s"),
+            &conversation(&[&"x".repeat(600), &"y".repeat(600)]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        user_text(&recorded_calls(&calls)[0]),
+        format!("{}\n{}", "x".repeat(399), "y".repeat(600))
+    );
+}
+
+#[tokio::test]
+async fn long_single_messages_keep_the_first_thousand_characters() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("Fix login"),
+        &log,
+    )]);
+    let message = format!("{}{}", "a".repeat(1000), "b".repeat(200));
+    title
+        .generate_title(&sid("s"), &conversation(&[&message]), &running())
+        .await
+        .unwrap();
+    assert_eq!(
+        user_text(&recorded_calls(&calls)[0]),
+        "a".repeat(1000),
+        "单条消息应保留开头"
+    );
+}
+
+#[tokio::test]
+async fn short_descriptions_are_sent_unchanged() {
+    let log = ModelCallLog::default();
+    let (title, _, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("Fix login"),
+        &log,
+    )]);
+    title
+        .generate_title(&sid("s"), &conversation(&["first", "second"]), &running())
+        .await
+        .unwrap();
+    assert_eq!(user_text(&recorded_calls(&calls)[0]), "first\nsecond");
+}
+
+#[tokio::test]
+async fn model_failures_leave_no_ai_title() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) =
+        generating(vec![fake_model("main", ModelRole::Main, Reply::Fail, &log)]);
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("s"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(recorded_calls(&calls).len(), 1, "失败不重试");
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn a_model_call_that_never_answers_gives_up_at_the_deadline() {
+    let log = ModelCallLog::default();
+    let (mut title, fake, _) =
+        generating(vec![fake_model("main", ModelRole::Main, Reply::Hang, &log)]);
+    title.call_timeout = Duration::from_millis(30);
+    let started = Instant::now();
+    let generated = title
+        .generate_title(
+            &sid("s"),
+            &conversation(&["why does login fail"]),
+            &running(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(generated, None);
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn blank_replies_are_not_persisted() {
+    let log = ModelCallLog::default();
+    let (title, fake, _) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("   "),
+        &log,
+    )]);
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("s"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn quote_only_replies_are_not_persisted() {
+    let log = ModelCallLog::default();
+    let (title, fake, _) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("\"\""),
+        &log,
+    )]);
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("s"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn tool_call_replies_are_not_titles() {
+    let log = ModelCallLog::default();
+    let (title, fake, _) = generating(vec![fake_model("main", ModelRole::Main, Reply::Tool, &log)]);
+    assert_eq!(
+        title
+            .generate_title(
+                &sid("s"),
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn generation_is_skipped_when_the_user_already_named_the_session() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("unused"),
+        &log,
+    )]);
+    let session = sid("s");
+    title
+        .save_custom_title(&session, "user title", TitleSource::User, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        title
+            .generate_title(&session, &conversation(&["/fix the login bug"]), &running())
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        recorded_calls(&calls).is_empty(),
+        "已有用户命名时不得调用模型"
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn generation_is_skipped_when_an_ai_title_already_exists() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("second"),
+        &log,
+    )]);
+    let session = sid("s");
+    assert_eq!(
+        title
+            .generate_title(&session, &conversation(&["first question"]), &running())
+            .await
+            .unwrap(),
+        Some("second".to_owned())
+    );
+    assert_eq!(
+        title
+            .generate_title(&session, &conversation(&["another question"]), &running())
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        recorded_calls(&calls).len(),
+        1,
+        "已有 AI 标题时不得再次调用模型"
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, Some(json!("second")));
+}
+
+#[tokio::test]
+async fn generation_needs_a_model_catalog() {
+    let (meta, fake) = meta_service();
+    let session = sid("s");
+
+    let without_catalog = SessionMetaTitle::new(meta.clone());
+    let empty = LlmRuntime::new(model_ref("missing"), Vec::new(), BTreeMap::new());
+    for title in [
+        without_catalog,
+        SessionMetaTitle::with_catalog(meta, Arc::new(empty)),
+    ] {
+        assert_eq!(
+            title
+                .generate_title(
+                    &session,
+                    &conversation(&["why does login fail"]),
+                    &running()
+                )
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn a_session_without_conversation_text_generates_nothing() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("unused"),
+        &log,
+    )]);
+    for view in [
+        Vec::new(),
+        vec![message(
+            "sys",
+            MessageRole::System,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("system prompt".into())],
+        )],
+        vec![user_message("u1", "   ")],
+    ] {
+        title
+            .on_turn_started(&sid("s"), &view, None, &running())
+            .await;
+    }
+    assert!(recorded_calls(&calls).is_empty());
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+// ─── 描述抽取（AR-ST-01） ─────────────────────────────────────────────────────
+
+#[test]
+fn conversation_text_keeps_user_and_assistant_text_only() {
+    let messages = vec![
+        message(
+            "sys",
+            MessageRole::System,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("system prompt".into())],
+        ),
+        user_message("u1", "fix login"),
+        message(
+            "a1",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![
+                MessageBlock::Thinking("plan".into()),
+                MessageBlock::Text("Looking into it".into()),
+                MessageBlock::ToolUse {
+                    id: ToolUseId("toolu_1".into()),
+                    name: "Bash".into(),
+                    input: json!({"command": "ls"}),
+                },
+            ],
+        ),
+        message(
+            "t1",
+            MessageRole::Tool,
+            MessageKind::Conversation,
+            vec![MessageBlock::ToolResult {
+                tool_use_id: ToolUseId("toolu_1".into()),
+                content: json!({"ok": true}),
+                is_error: false,
+            }],
+        ),
+        message(
+            "att",
+            MessageRole::User,
+            MessageKind::Attachment,
+            vec![MessageBlock::Text("attached".into())],
+        ),
+        message(
+            "hook",
+            MessageRole::User,
+            MessageKind::HookResult,
+            vec![MessageBlock::Text("hook said".into())],
+        ),
+        message(
+            "c1",
+            MessageRole::User,
+            MessageKind::Command,
+            vec![MessageBlock::Text("/run tests".into())],
+        ),
+        message(
+            "a2",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![MessageBlock::Image(Value::Null)],
+        ),
+    ];
+
+    let conversation =
+        ConversationText::from_messages(&messages, None).expect("消息视图里有对话文本");
+
+    assert_eq!(
+        conversation.texts(),
+        ["fix login", "Looking into it", "/run tests"],
+        "只取用户与助手的对话、命令消息里的文本块"
+    );
+}
+
+#[test]
+fn pending_input_joins_the_description_only_when_the_view_lacks_it() {
+    let view = [user_message("u1", "first")];
+
+    assert_eq!(
+        ConversationText::from_messages(&view, Some("first"))
+            .unwrap()
+            .texts(),
+        ["first"],
+        "消息视图已含本轮输入时不重复"
+    );
+    assert_eq!(
+        ConversationText::from_messages(&view, Some("second"))
+            .unwrap()
+            .texts(),
+        ["first", "second"],
+        "消息视图还没有本轮输入时补在末尾"
+    );
+    assert_eq!(
+        ConversationText::from_messages(&view, Some("  "))
+            .unwrap()
+            .texts(),
+        ["first"],
+        "空白的输入不补"
+    );
+}
+
+#[tokio::test]
+async fn the_turn_input_drives_generation_when_the_view_does_not_have_it_yet() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Text("Fix login"),
+        &log,
+    )]);
+
+    title
+        .on_turn_started(&sid("s"), &[], Some("why does login fail"), &running())
+        .await;
+
+    assert_eq!(recorded_calls(&calls).len(), 1, "应调用一次模型");
+    assert_eq!(user_text(&recorded_calls(&calls)[0]), "why does login fail");
+    assert_eq!(stored(&fake, AI_TITLE).await, Some(json!("Fix login")));
+}
+
+/// 等到假模型被调用 `count` 次；超时返回目前已记录的调用数。
+async fn calls_settled_at(calls: &ModelCallLog, count: usize) -> usize {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if recorded_calls(calls).len() >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .ok();
+    recorded_calls(calls).len()
+}
+
+// ─── 取消与竞态 ───────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_turn_cancelled_beforehand_never_calls_the_model() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Text("unused"),
+        &log,
+    )]);
+    let signal = CancellationToken::new();
+    signal.cancel();
+
+    assert_eq!(
+        title
+            .generate_title(&sid("s"), &conversation(&["why does login fail"]), &signal)
+            .await
+            .unwrap(),
+        None
+    );
+    assert!(
+        recorded_calls(&calls).is_empty(),
+        "已取消的轮次不得调用模型"
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+#[tokio::test]
+async fn a_cancelled_turn_aborts_the_model_call() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Hang,
+        &log,
+    )]);
+    let signal = CancellationToken::new();
+    let session = sid("s");
+    let generation = {
+        let title = title.clone();
+        let signal = signal.clone();
+        tokio::spawn(async move {
+            title
+                .generate_title(&session, &conversation(&["why does login fail"]), &signal)
+                .await
+        })
+    };
+    assert_eq!(
+        calls_settled_at(&calls, 1).await,
+        1,
+        "生成应已进行到模型调用"
+    );
+    let cancelled_at = Instant::now();
+    signal.cancel();
+
+    let generated = tokio::time::timeout(Duration::from_secs(2), generation)
+        .await
+        .expect("取消后应立即返回")
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(generated, None);
+    assert!(
+        cancelled_at.elapsed() < Duration::from_secs(1),
+        "取消应中止模型调用，而不是等超时"
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+}
+
+/// 用户在模型生成期间命名会话：候选不得覆盖用户命名（门控④的竞态形态，AR-ST-04）。
+#[tokio::test]
+async fn a_rename_during_generation_is_never_overwritten() {
+    let log = ModelCallLog::default();
+    let (title, fake, calls) = generating(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::After(Duration::from_millis(200), "Generated name"),
+        &log,
+    )]);
+    let session = sid("s");
+    let generation = {
+        let title = title.clone();
+        let session = session.clone();
+        tokio::spawn(async move {
+            title
+                .generate_title(
+                    &session,
+                    &conversation(&["why does login fail"]),
+                    &running(),
+                )
+                .await
+        })
+    };
+    assert_eq!(
+        calls_settled_at(&calls, 1).await,
+        1,
+        "生成应已进行到模型调用"
+    );
+    title
+        .save_custom_title(&session, "Chosen by user", TitleSource::User, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        generation.await.unwrap().unwrap(),
+        None,
+        "生成期间用户已命名，候选不得固化"
+    );
+    assert_eq!(stored(&fake, AI_TITLE).await, None);
+    assert_eq!(
+        title.title(&session).await.unwrap(),
+        Some("Chosen by user".into())
+    );
+}
+
+#[test]
+fn pre_write_gates_run_in_the_design_order() {
+    assert_eq!(
+        GenerationGate::PRE_WRITE,
+        [
+            GenerationGate::CustomTitlePresent,
+            GenerationGate::AiTitlePresent
+        ]
     );
 }

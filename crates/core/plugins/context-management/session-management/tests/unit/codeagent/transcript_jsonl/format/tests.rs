@@ -341,3 +341,52 @@ fn encode_line_round_trips_through_parse_record() {
         })
     );
 }
+
+#[test]
+fn encode_line_leads_with_type_subtype_uuid_timestamp_and_keeps_the_rest_sorted() {
+    // 顶层键序：type → subtype（有则第二）→ uuid → timestamp，其余键保持字节序；嵌套对象不动。
+    let value = json!({
+        "version": "1",
+        "timestamp": "2024-03-01T10:30:00.123Z",
+        "message": {"role": "system", "content": "你好"},
+        "uuid": "u1",
+        "type": "system",
+        "_codeagentRevision": 7,
+        "cwd": "/w",
+        "subtype": "compact_boundary",
+    });
+    assert_eq!(
+        String::from_utf8(encode_line(&value)).unwrap(),
+        concat!(
+            r#"{"type":"system","subtype":"compact_boundary","uuid":"u1","#,
+            r#""timestamp":"2024-03-01T10:30:00.123Z","_codeagentRevision":7,"cwd":"/w","#,
+            r#""message":{"content":"你好","role":"system"},"version":"1"}"#,
+            "\n",
+        )
+    );
+}
+
+#[test]
+fn encode_line_skips_absent_leading_keys() {
+    // 没有 subtype：type → uuid → timestamp 直接衔接其余键。
+    let value = json!({"type": "user", "b": 1, "uuid": "u1", "timestamp": "t", "a": 2});
+    assert_eq!(
+        String::from_utf8(encode_line(&value)).unwrap(),
+        "{\"type\":\"user\",\"uuid\":\"u1\",\"timestamp\":\"t\",\"a\":2,\"b\":1}\n"
+    );
+    // 引导键一个都没有：与按键名排序的原有输出完全一致。
+    let value = json!({"b": 1, "a": 2});
+    assert_eq!(
+        String::from_utf8(encode_line(&value)).unwrap(),
+        "{\"a\":2,\"b\":1}\n"
+    );
+}
+
+#[test]
+fn encode_line_serializes_non_objects_as_is() {
+    for value in [json!(null), json!("s"), json!(7), json!([1, {"k": null}])] {
+        let mut expected = serde_json::to_vec(&value).unwrap();
+        expected.push(b'\n');
+        assert_eq!(encode_line(&value), expected);
+    }
+}

@@ -1,7 +1,7 @@
 //! compact 的数据结构与错误类型。
 
 use crate::CancellationToken;
-use crate::session_management::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
 use std::time::Instant;
@@ -75,7 +75,7 @@ pub struct CompactRequest {
     pub message_id: Option<MessageId>,
     pub direction: Option<CompactDirection>,
     /// 本次压缩使用的模型：上下文视图与摘要生成按它组装（此前由调用方留空）。
-    pub model: ModelId,
+    pub model: ModelRef,
     pub deadline: Instant,
     pub cancellation: CancellationToken,
 }

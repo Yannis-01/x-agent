@@ -5,6 +5,7 @@
 
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
+use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
@@ -231,10 +232,8 @@ impl LocalService {
         self.artifact_gateway.clone()
     }
 
-    /// 获取当前 Cordis 代次发布的对话服务，可提交输入并等待实例报告。
-    pub fn agent_runtime(
-        &self,
-    ) -> io::Result<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime>> {
+    /// 获取当前 Cordis 代次发布的对话 Runtime；业务入口由 `AgentRuntimeApi` 提供。
+    pub fn agent_runtime(&self) -> io::Result<Arc<AgentRuntimeService>> {
         self.runtime.service().map_err(io::Error::other)
     }
 

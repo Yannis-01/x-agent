@@ -7,7 +7,7 @@ impl ContextAttachments {
     pub(super) fn decide_injection(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         attachments: Vec<Attachment>,
     ) -> Vec<Attachment> {
         if attachments.is_empty() {
