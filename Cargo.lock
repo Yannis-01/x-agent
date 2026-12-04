@@ -1444,12 +1444,21 @@ dependencies = [
 name = "codeagent-plugin-tool-fs-search"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-local-subprocess-executor",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "fs-contracts",
+ "observability-service-contracts",
+ "serde",
  "serde_json",
+ "subprocess-contracts",
  "tempfile",
+ "thiserror",
  "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]
