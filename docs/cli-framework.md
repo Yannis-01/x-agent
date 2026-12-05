@@ -26,7 +26,7 @@ cargo dev --output-format json --version
 ## serve 命令
 
 ```powershell
-codeagent-core serve --config-dir <path> [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]
+codeagent-core serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]
 ```
 
 `serve` 在当前进程启动本机服务，供 SDK 启动器作为子进程拉起，与 `codeagent-server serve` 的启动行为一致。`--config-dir` 必填；`--host` 只接受回环地址或 `localhost`；`--port` 省略或为 0 时选择空闲端口；`--settings` 指定 YAML profile；`--skip-safe-check` 为启动器兼容参数，Rust 侧的安全检查始终执行。`--token` 指定 HTTP API 使用的 Bearer 令牌，省略时由服务生成；令牌会出现在进程参数中，仅适合在可信的本机环境使用。
