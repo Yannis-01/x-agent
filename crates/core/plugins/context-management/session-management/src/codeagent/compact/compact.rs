@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::Instant;
@@ -489,6 +490,7 @@ fn boundary_message(operation_id: &str) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: BTreeMap::new(),
     }
 }
 
@@ -507,6 +509,10 @@ fn summary_message(operation_id: &str, raw_summary: &str) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: BTreeMap::from([(
+            "isCompactSummary".to_owned(),
+            serde_json::Value::Bool(true),
+        )]),
     }
 }
 

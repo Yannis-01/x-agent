@@ -277,6 +277,7 @@ fn msg(id: &str, role: MessageRole) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -721,6 +722,7 @@ impl ContextAttachmentsApi for NonStringSerializer {
             stop_reason: None,
             is_persist: true,
             is_mute: false,
+        meta: Default::default(),
         })
     }
 

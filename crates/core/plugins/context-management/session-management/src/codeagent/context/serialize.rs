@@ -19,6 +19,7 @@ pub(super) fn synthetic_system_message(text: String) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -65,5 +66,6 @@ pub(super) fn string_attachment_message(
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     })
 }

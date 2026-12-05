@@ -764,6 +764,7 @@ fn text_message(id: &str, role: MessageRole) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 

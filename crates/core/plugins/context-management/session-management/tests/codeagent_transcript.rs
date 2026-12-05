@@ -222,6 +222,7 @@ fn entry_input_serializes_to_flat_camel_case_disk_shape() {
             user_type: "external".into(),
             version: "1".into(),
         },
+        meta: Default::default(),
         r#type: MessageType::User,
         is_meta: None,
         is_auto_wake_up: None,

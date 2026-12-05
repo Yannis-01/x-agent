@@ -40,6 +40,7 @@ impl MessageUtil {
             stop_reason: None,
             is_persist: true,
             is_mute: false,
+            meta: Default::default(),
         }
     }
 }

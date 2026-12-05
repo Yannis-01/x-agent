@@ -309,7 +309,12 @@ fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value
                 "providerID": "",
                 "agent": "",
             });
-            if message.id.0.starts_with("compact-summary-") {
+            if message
+                .meta
+                .get("isCompactSummary")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
                 info["isCompactSummary"] = serde_json::json!(true);
             }
             Some(info)

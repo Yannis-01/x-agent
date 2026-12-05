@@ -329,6 +329,7 @@ fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload
             stop_reason: None,
             is_persist: true,
             is_mute: false,
+        meta: Default::default(),
         }],
         // 旧测试仍构造来源标签；LoopStageEvent 入口不携带它。
         query_source: QuerySource(source.to_owned()),

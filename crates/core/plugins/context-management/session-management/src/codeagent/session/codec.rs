@@ -1,6 +1,7 @@
 //! `session` 插件的消息编解码：`Message` 投影与转录条目之间的信封（设计决策 D12）、
 //! init 条目、盘上条目的投影恢复，以及导出用的文本渲染。
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use context_management_contracts::context::context_token_meter::{
@@ -100,9 +101,15 @@ pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
         None,
         envelope(message),
     );
-    // `Message` 本身没有 meta 字段；压缩摘要在转录层用顶层 `isCompactSummary` 标记。
-    if message.id.0.starts_with("compact-summary-") {
-        entry.is_compact_summary = Some(true);
+    // `Message.meta` 平铺到转录条目顶层；读取时由 `project` 收回到消息里。
+    // `isCompactSummary` 有强类型字段，先映射过去，避免空字段覆盖扁平 map。
+    entry.meta = message.meta.clone();
+    if let Some(value) = entry
+        .meta
+        .remove("isCompactSummary")
+        .and_then(|value| value.as_bool())
+    {
+        entry.is_compact_summary = Some(value);
     }
     entry
 }
@@ -171,7 +178,54 @@ pub fn project(entry: &EntryValue) -> Projected {
         stop_reason: optional_text(message.get("stopReason")),
         is_persist: true,
         is_mute: false,
+        meta: message_meta(entry),
     })
+}
+
+/// 把转录条目顶层未识别的字段收回 `Message.meta`；`isCompactSummary` 是已知的线上字段，
+/// 但对 `Message` 来说仍属于扩展元数据，所以也放进 meta。
+fn message_meta(entry: &Value) -> BTreeMap<String, Value> {
+    const KNOWN: &[&str] = &[
+        "type",
+        "subtype",
+        "uuid",
+        "parentUuid",
+        "logicalParentUuid",
+        "timestamp",
+        "isSidechain",
+        "cwd",
+        "userType",
+        "version",
+        "_codeagentRevision",
+        "session_id",
+        "sessionId",
+        "isMeta",
+        "isAutoWakeUp",
+        "toolUseResult",
+        "isVisibleInTranscriptOnly",
+        "attachment",
+        "message",
+        "entrypoint",
+        "teamName",
+        "agentName",
+        "promptId",
+        "gitBranch",
+        "slug",
+        "agentId",
+        "sourceToolAssistantUuid",
+    ];
+    let Some(fields) = entry.as_object() else {
+        return BTreeMap::new();
+    };
+    let mut meta: BTreeMap<String, Value> = fields
+        .iter()
+        .filter(|(key, _)| !KNOWN.contains(&key.as_str()))
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect();
+    if let Some(value) = fields.get("isCompactSummary") {
+        meta.insert("isCompactSummary".to_owned(), value.clone());
+    }
+    meta
 }
 
 /// 权限模式在转录中的名称。
@@ -243,6 +297,7 @@ fn transcript_input(
 ) -> TranscriptMessageInput {
     TranscriptMessageInput {
         chain,
+        meta: BTreeMap::new(),
         r#type,
         is_meta,
         is_auto_wake_up: None,

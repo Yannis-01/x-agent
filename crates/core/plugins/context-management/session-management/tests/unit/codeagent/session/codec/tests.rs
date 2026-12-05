@@ -55,6 +55,10 @@ fn message_round_trips_through_the_transcript_envelope() {
 fn compact_summary_message_is_marked_in_the_transcript_entry() {
     let message = Message {
         id: MessageId("compact-summary-op-1".into()),
+        meta: std::collections::BTreeMap::from([(
+            "isCompactSummary".into(),
+            serde_json::Value::Bool(true),
+        )]),
         ..support::sample_message()
     };
     let input = message_entry(&message, Path::new("/w"));
