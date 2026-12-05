@@ -142,9 +142,9 @@ fn load_binding(
 ) -> StorageResult<Option<StoredProviderConfigBinding>> {
     Ok(connection
         .query_row(
-            "SELECT p.plugin_id, p.plugin_version, p.config_digest, m.provider_id, m.model_id
-             FROM turn_text_provider_bindings p LEFT JOIN turn_model_bindings m USING(turn_id)
-             WHERE p.turn_id = ?1",
+            "SELECT plugin_id, plugin_version, config_digest, provider_id, model_id
+             FROM turn_text_provider_bindings
+             WHERE turn_id = ?1",
             [turn_id],
             |row| {
                 let model = match row.get(3)? {

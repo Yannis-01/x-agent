@@ -114,6 +114,56 @@ impl ProviderManagement {
         .unwrap_or("provider_unavailable")
     }
 
+    /// 查询指定模型在有效项目配置或全局配置中的显示名称。
+    pub fn model_display_name(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        model: &ModelRef,
+    ) -> io::Result<Option<String>> {
+        let published = self
+            .published
+            .lock()
+            .map_err(|_| io::Error::other("provider publication is unavailable"))?;
+        if let Some(project) = scope.and_then(|scope| published.projects.get(scope)) {
+            if let Some(provider) = project.providers.get(&model.provider_id) {
+                return Ok(provider.model_names.get(&model.model_id).cloned());
+            }
+            if project.legacy_provider_ids.contains(&model.provider_id) {
+                return Ok(None);
+            }
+        }
+        Ok(provider_store::model_display_name(
+            &published.document,
+            &model.provider_id,
+            &model.model_id,
+        )
+        .map(str::to_owned))
+    }
+
+    /// 从同一份已发布配置中获取作用域内按接入和模型 ID 索引的显示名称。
+    pub fn model_display_names(
+        &self,
+        scope: &ModelRouteScope,
+    ) -> io::Result<BTreeMap<String, BTreeMap<String, String>>> {
+        let published = self
+            .published
+            .lock()
+            .map_err(|_| io::Error::other("provider publication is unavailable"))?;
+        let mut names = provider_store::legacy_model_names(&published.document);
+        for (id, provider) in &published.declared.providers {
+            names.insert(id.clone(), provider.model_names.clone());
+        }
+        if let Some(project) = published.projects.get(scope) {
+            for id in &project.legacy_provider_ids {
+                names.remove(id);
+            }
+            for (id, provider) in &project.providers {
+                names.insert(id.clone(), provider.model_names.clone());
+            }
+        }
+        Ok(names)
+    }
+
     pub fn list(
         &self,
         project_document: impl FnOnce() -> Result<Option<Document>, SettingsError>,

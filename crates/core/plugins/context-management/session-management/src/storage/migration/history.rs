@@ -5,12 +5,19 @@ use crate::storage::{SqliteStore, StorageResult};
 use futures_executor::block_on;
 use rusqlite::{Connection, OpenFlags};
 use sqlx_core::{
-    migrate::{MigrateError, Migrator},
+    migrate::{MigrateError, Migration, Migrator},
     query::query,
+    query_as::query_as,
     query_scalar::query_scalar,
 };
 use sqlx_sqlite::SqliteConnection;
 use std::path::Path;
+
+const FIRST_LEGACY_MODEL_VERSION: i64 = 37;
+const LAST_LEGACY_MODEL_VERSION: i64 = 42;
+const SELECT_HISTORY: &str =
+    "SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version";
+type HistoryEntry = (i64, bool, Vec<u8>);
 
 impl SqliteStore {
     /// 在独立启动副本上验证现有迁移历史，判定是否需要先准备迁移备份。
@@ -34,30 +41,55 @@ impl SqliteStore {
             )?);
         }
         let migrator = block_on(Migrator::new(EmbeddedMigrations)).map_err(migration_error)?;
-        let mut statement = connection
-            .prepare("SELECT version, success, checksum FROM _sqlx_migrations ORDER BY version")?;
-        let mut rows = statement.query([])?;
-        let mut applied = 0;
-        while let Some(row) = rows.next()? {
-            let version: i64 = row.get(0)?;
-            let success: bool = row.get(1)?;
-            let checksum: Vec<u8> = row.get(2)?;
-            if !success {
-                return Err(migration_error(MigrateError::Dirty(version)));
-            }
-            let expected = migrator
-                .iter()
-                .find(|migration| {
-                    migration.version == version && !migration.migration_type.is_down_migration()
-                })
-                .ok_or_else(|| migration_error(MigrateError::VersionMissing(version)))?;
-            if checksum != expected.checksum.as_ref() {
-                return Err(migration_error(MigrateError::VersionMismatch(version)));
-            }
-            applied += 1;
-        }
-        Ok(applied < migration_count(&migrator))
+        let history = connection
+            .prepare(SELECT_HISTORY)?
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect::<Result<Vec<HistoryEntry>, _>>()?;
+        validate_history(&migrator, &history).map_err(migration_error)?;
+        Ok(history.len() < migration_count(&migrator))
     }
+}
+
+fn migration_at(migrator: &Migrator, version: i64) -> Result<&Migration, MigrateError> {
+    migrator
+        .iter()
+        .find(|entry| entry.version == version && !entry.migration_type.is_down_migration())
+        .ok_or(MigrateError::VersionMissing(version))
+}
+
+fn validate_history(
+    migrator: &Migrator,
+    history: &[HistoryEntry],
+) -> Result<Option<i64>, MigrateError> {
+    // 本地模型迁移 037–042 的 SQL 内容原样移到 038–043。
+    // 只有旧 037 的校验和匹配模型建表脚本，且后续记录连续并逐条匹配，才接受旧编号。
+    let legacy_model_history = history.iter().any(|(version, _, checksum)| {
+        *version == FIRST_LEGACY_MODEL_VERSION
+            && migration_at(migrator, FIRST_LEGACY_MODEL_VERSION + 1)
+                .is_ok_and(|entry| checksum == entry.checksum.as_ref())
+    });
+    let mut legacy_end = None;
+    for (version, success, checksum) in history {
+        let version = *version;
+        if !success {
+            return Err(MigrateError::Dirty(version));
+        }
+        let canonical_version = if legacy_model_history && version >= FIRST_LEGACY_MODEL_VERSION {
+            if version > LAST_LEGACY_MODEL_VERSION
+                || version != legacy_end.map_or(FIRST_LEGACY_MODEL_VERSION, |end| end + 1)
+            {
+                return Err(MigrateError::VersionMismatch(version));
+            }
+            legacy_end = Some(version);
+            version + 1
+        } else {
+            version
+        };
+        if checksum != migration_at(migrator, canonical_version)?.checksum.as_ref() {
+            return Err(MigrateError::VersionMismatch(version));
+        }
+    }
+    Ok(legacy_end)
 }
 
 pub(super) fn migration_count(migrator: &Migrator) -> usize {
@@ -67,20 +99,36 @@ pub(super) fn migration_count(migrator: &Migrator) -> usize {
         .count()
 }
 
-pub(super) async fn applied_migration_count(
+pub(super) async fn read_history(
     connection: &mut SqliteConnection,
-) -> Result<i64, sqlx_core::Error> {
+) -> Result<Vec<HistoryEntry>, sqlx_core::Error> {
     let has_history: bool = query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = '_sqlx_migrations')",
     )
     .fetch_one(&mut *connection)
     .await?;
     if has_history {
-        return query_scalar("SELECT count(*) FROM _sqlx_migrations WHERE success")
-            .fetch_one(connection)
-            .await;
+        return query_as(SELECT_HISTORY).fetch_all(connection).await;
     }
-    Ok(0)
+    Ok(Vec::new())
+}
+
+pub(super) async fn reconcile_history(
+    connection: &mut SqliteConnection,
+    migrator: &Migrator,
+    history: &[HistoryEntry],
+) -> Result<(), MigrateError> {
+    if let Some(end) = validate_history(migrator, history)? {
+        // 倒序腾出 037。外层写事务同时提交编号修正、待执行脚本和 schema_migrations 镜像。
+        for version in (FIRST_LEGACY_MODEL_VERSION..=end).rev() {
+            query("UPDATE _sqlx_migrations SET version = ?1 WHERE version = ?2")
+                .bind(version + 1)
+                .bind(version)
+                .execute(&mut *connection)
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) async fn record_migration(

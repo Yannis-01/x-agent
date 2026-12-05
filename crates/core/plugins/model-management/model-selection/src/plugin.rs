@@ -8,16 +8,52 @@ use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError, ModelSelectionStore,
     SessionModelChoice, SessionSelectionSource,
 };
+use model_selection_contracts::TranscriptModelSelection;
 use model_selection_contracts::services::ModelSelector;
-use std::{convert::Infallible, sync::Arc};
+use std::{collections::BTreeMap, convert::Infallible, sync::Arc};
+
+use crate::TranscriptModelStore;
 
 mod factory;
 pub use factory::Factory;
+
+type DefaultNameReader =
+    dyn Fn(&ModelRef) -> Result<Option<String>, ModelSelectionError> + Send + Sync;
+type NamedDefaultWriter = dyn Fn(TurnAdmissionScope<'_>, Option<&ModelRef>, Option<&str>) -> Result<(), ModelSelectionError>
+    + Send
+    + Sync;
+
+struct NamedDefaults {
+    name: Box<DefaultNameReader>,
+    write: Box<NamedDefaultWriter>,
+}
+
+type DisplayNames = BTreeMap<String, BTreeMap<String, String>>;
+type DisplayNameSnapshot =
+    dyn Fn(&ModelRouteScope) -> Result<DisplayNames, ModelSelectionError> + Send + Sync;
+type NamedSessionWriter = dyn Fn(
+        &str,
+        TurnAdmissionScope<'_>,
+        &ModelRef,
+        Option<&ModelRef>,
+        SessionSelectionSource<'_>,
+        &DisplayNames,
+    ) -> Result<(), ModelSelectionError>
+    + Send
+    + Sync;
+
+struct NamedSwitchHistory {
+    names: Box<DisplayNameSnapshot>,
+    write: Box<NamedSessionWriter>,
+}
 
 #[derive(Clone)]
 pub struct SelectionConfig {
     store: Arc<dyn ModelSelectionStore>,
     catalog: Arc<dyn ModelSelectionCatalog>,
+    transcript_models: Option<TranscriptModelStore>,
+    named_defaults: Option<Arc<NamedDefaults>>,
+    named_switch_history: Option<Arc<NamedSwitchHistory>>,
 }
 
 impl SelectionConfig {
@@ -25,7 +61,65 @@ impl SelectionConfig {
         store: Arc<dyn ModelSelectionStore>,
         catalog: Arc<dyn ModelSelectionCatalog>,
     ) -> Self {
-        Self { store, catalog }
+        Self {
+            store,
+            catalog,
+            transcript_models: None,
+            named_defaults: None,
+            named_switch_history: None,
+        }
+    }
+
+    /// 接入主库中为 transcript 会话保存的模型选择。
+    pub fn with_transcript_models(mut self, store: TranscriptModelStore) -> Self {
+        self.transcript_models = Some(store);
+        self
+    }
+
+    /// 注入作用域内模型名称的读取方式，以及记录切换和名称的写入方式。
+    pub fn with_named_switch_history(
+        mut self,
+        names: impl Fn(&ModelRouteScope) -> Result<DisplayNames, ModelSelectionError>
+        + Send
+        + Sync
+        + 'static,
+        write: impl Fn(
+            &str,
+            TurnAdmissionScope<'_>,
+            &ModelRef,
+            Option<&ModelRef>,
+            SessionSelectionSource<'_>,
+            &DisplayNames,
+        ) -> Result<(), ModelSelectionError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.named_switch_history = Some(Arc::new(NamedSwitchHistory {
+            names: Box::new(names),
+            write: Box::new(write),
+        }));
+        self
+    }
+
+    /// 注入查询模型显示名和保存带名称个人默认值的实现。
+    pub fn with_named_defaults(
+        mut self,
+        name: impl Fn(&ModelRef) -> Result<Option<String>, ModelSelectionError> + Send + Sync + 'static,
+        write: impl Fn(
+            TurnAdmissionScope<'_>,
+            Option<&ModelRef>,
+            Option<&str>,
+        ) -> Result<(), ModelSelectionError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        self.named_defaults = Some(Arc::new(NamedDefaults {
+            name: Box::new(name),
+            write: Box::new(write),
+        }));
+        self
     }
 }
 
@@ -65,6 +159,10 @@ impl Plugin for ModelSelectionPlugin {
             generation: context.cancellation(),
             writes,
         })))?;
+        if let Some(store) = &config.transcript_models {
+            context.provide(Arc::new(store.clone()))?;
+            context.provide(Arc::new(TranscriptModelSelection(Arc::new(store.clone()))))?;
+        }
         Ok(())
     }
 }
@@ -101,11 +199,28 @@ impl Selection {
         previous_default: Option<&ModelRef>,
         source: SessionSelectionSource<'_>,
     ) -> Result<(), ModelSelectionError> {
+        let history = self
+            .config
+            .named_switch_history
+            .as_ref()
+            .filter(|_| matches!(source, SessionSelectionSource::Manual));
+        // Settings publication takes its lock before replacing the catalog.
+        let names = history.map(|history| (history.names)(routes)).transpose()?;
         self.config.catalog.commit_if_available_for(
             routes,
             model,
             Box::new(|| {
                 let _permit = self.admit_write()?;
+                if let (Some(history), Some(names)) = (history, names.as_ref()) {
+                    return (history.write)(
+                        session_id,
+                        scope,
+                        model,
+                        previous_default,
+                        source,
+                        names,
+                    );
+                }
                 self.config
                     .store
                     .write_session(session_id, scope, model, previous_default, source)
@@ -228,9 +343,17 @@ impl ModelSelectionBackend for Selection {
         model: Option<&ModelRef>,
     ) -> Result<(), ModelSelectionError> {
         self.require_active()?;
+        // Settings publication takes its lock before replacing routes.
+        let name = match (&self.config.named_defaults, model) {
+            (Some(defaults), Some(model)) => (defaults.name)(model)?,
+            _ => None,
+        };
         let commit = || {
             let _permit = self.admit_write()?;
-            self.config.store.write_default(scope, model)
+            match &self.config.named_defaults {
+                Some(defaults) => (defaults.write)(scope, model, name.as_deref()),
+                None => self.config.store.write_default(scope, model),
+            }
         };
         match (model, scope) {
             (Some(model), TurnAdmissionScope::Owner(owner)) => {

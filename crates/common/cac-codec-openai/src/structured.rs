@@ -134,7 +134,12 @@ pub(super) fn encode(
     if let Some(value) = context.controls.top_p {
         body["top_p"] = json!(value);
     }
-    if let Some(stop) = &context.controls.stop {
+    if let Some(stop) = context
+        .controls
+        .stop
+        .as_ref()
+        .filter(|stop| !stop.is_empty())
+    {
         body["stop"] = json!(stop);
     }
     if let Some(thinking) = &context.controls.thinking {

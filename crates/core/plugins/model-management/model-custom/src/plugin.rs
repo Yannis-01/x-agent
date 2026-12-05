@@ -5,13 +5,18 @@ use crate::{
     replace_provider_snapshots, retire_replaced_discoveries,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
-use core_contracts::CustomModelGateway;
+use core_contracts::{
+    CustomModelGateway, ErrorCategory, ModelAdapterIdentity, ModelRef, ModelRouteScope,
+};
 use model_access_contracts::services::{AdapterHandle, AdapterRegistration, LlmRuntime};
+use model_providers_contracts::model_defaults::{
+    ModelCallDefaults, ModelCallDefaultsFuture, ModelCallDefaultsReader,
+};
 use std::{
     collections::BTreeMap,
     convert::Infallible,
     io,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock},
 };
 
 mod factory;
@@ -21,6 +26,7 @@ pub struct CustomModels {
     published: Mutex<PublishedModels>,
     probe: tokio::sync::Mutex<()>,
     catalog_database: Option<Arc<CatalogDatabase>>,
+    project_snapshots: OnceLock<Arc<crate::ProjectModelSnapshots>>,
 }
 
 struct PublishedModels {
@@ -37,6 +43,28 @@ impl CustomModels {
 
     pub fn catalog_database(&self) -> Option<Arc<CatalogDatabase>> {
         self.catalog_database.clone()
+    }
+
+    /// 绑定项目模型快照，以便按作用域读取有效的接入配置。
+    pub fn bind_project_snapshots(&self, snapshots: Arc<crate::ProjectModelSnapshots>) {
+        let _ = self.project_snapshots.set(snapshots);
+    }
+
+    fn output_provider(
+        &self,
+        model: &ModelRef,
+        scope: Option<&ModelRouteScope>,
+    ) -> Result<Option<ProviderSnapshot>, ErrorCategory> {
+        if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope)
+            && let Some(provider) = projects.output_provider(scope, &model.provider_id)?
+        {
+            return Ok(Some(provider));
+        }
+        let published = self
+            .published
+            .lock()
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        Ok(published.providers.get(&model.provider_id).cloned())
     }
 
     pub async fn restore_catalogs(&self) {
@@ -134,6 +162,35 @@ impl CustomModels {
             provider.registration = registration;
         }
         Ok(())
+    }
+}
+
+impl ModelCallDefaultsReader for CustomModels {
+    fn get<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        scope: Option<&'a ModelRouteScope>,
+        identity: &'a ModelAdapterIdentity,
+    ) -> ModelCallDefaultsFuture<'a> {
+        Box::pin(async move {
+            let Some(provider) = self.output_provider(model, scope)? else {
+                return Ok(Default::default());
+            };
+            let Some(discovery) = provider.discovery else {
+                return Ok(Default::default());
+            };
+            // The route may have been rebound since the lookup started. Never pair its
+            // controls with the configuration of a different adapter.
+            let same_adapter = provider
+                .registration
+                .adapters
+                .get(&model.model_id)
+                .is_some_and(|adapter| adapter.identity() == *identity);
+            if !same_adapter {
+                return Err(ErrorCategory::Unavailable);
+            }
+            discovery.call_defaults(model, identity).await
+        })
     }
 }
 
@@ -314,6 +371,7 @@ impl Plugin for CustomModelPlugin {
             }),
             probe: tokio::sync::Mutex::new(()),
             catalog_database,
+            project_snapshots: OnceLock::new(),
         });
         let retired = service.clone();
         context
@@ -329,7 +387,10 @@ impl Plugin for CustomModelPlugin {
                 Ok::<_, Infallible>(())
             })
             .map_err(io::Error::other)?;
-        context.provide(service).map_err(io::Error::other)?;
+        context.provide(service.clone()).map_err(io::Error::other)?;
+        context
+            .provide(Arc::new(ModelCallDefaults(service)))
+            .map_err(io::Error::other)?;
         Ok(())
     }
 }

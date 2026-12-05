@@ -195,6 +195,15 @@ impl SettingsModelPolicy {
         self.defaults.get(model).cloned().unwrap_or_default()
     }
 
+    pub(super) fn catalog_defaults_for(&self, model: &str) -> ModelDefaults {
+        let mut defaults = self.defaults_for(model);
+        defaults.temperature = defaults
+            .temperature
+            .or(self.temperature.map(f64::from_bits));
+        defaults.top_p = defaults.top_p.or(self.top_p.map(f64::from_bits));
+        defaults
+    }
+
     pub(super) fn model_adapter(
         &self,
         gateway: &dyn SettingsModelGateway,

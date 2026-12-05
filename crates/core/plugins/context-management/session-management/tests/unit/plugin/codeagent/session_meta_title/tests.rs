@@ -17,20 +17,17 @@ use model_access_contracts::{ModelSelectionCatalog, services::LlmRuntime};
 use tokio::runtime::Handle;
 
 use super::catalog_snapshot;
+use crate::support::fake_model::empty_catalog;
 
 /// 发布插件收到的配置：包一层，同一份 `Arc<LlmRuntime>` 才能既交给插件又留在测试里比对。
 struct Catalog(Arc<LlmRuntime>);
 
 /// 没有任何接入的模型目录；`marker` 是接入 ID，用来区分不同的目录。
 fn catalog(marker: &str) -> Arc<LlmRuntime> {
-    Arc::new(LlmRuntime::new(
-        ModelRef {
-            provider_id: marker.into(),
-            model_id: "model".into(),
-        },
-        Vec::new(),
-        Default::default(),
-    ))
+    Arc::new(empty_catalog(ModelRef {
+        provider_id: marker.into(),
+        model_id: "model".into(),
+    }))
 }
 
 /// 发布一份模型目录，返回持有发布的插件句柄。

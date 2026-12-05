@@ -2,10 +2,9 @@
 //!
 //! 会话的建立由会话插件完成，不经过这里；这个登记只供仍在主存储上工作的功能及其测试使用。
 
-use crate::storage::{
-    SqliteStore, StorageError, StorageResult, session_model_selection::save_selection,
-};
+use crate::storage::{SqliteStore, StorageError, StorageResult};
 use core_contracts::ModelRef;
+use model_selection_storage::sqlite::save_selection;
 use rusqlite::{Transaction, params};
 
 pub(super) const LOCAL_OWNER: &str = "local-user";

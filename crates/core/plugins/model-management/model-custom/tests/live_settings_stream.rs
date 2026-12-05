@@ -2,6 +2,9 @@ use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway, LlmRuntime
 use codeagent_plugin_model_custom::{
     CustomModelPlugin, CustomModelPluginConfig, CustomSettings, ProviderRegistration,
 };
+use codeagent_plugin_storage::{
+    LocalFileBackend, LocalJsonlBackend, LocalSqliteBackend, StorageConfig,
+};
 use cordis_plugin_sdk::{Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{
     CallContext, CustomModelGateway, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
@@ -14,11 +17,17 @@ use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, CallControls, CallPurpose, CancellationToken, Chunk, ContentBlock,
     MessageContent, PrepareCallOptions, Role, StopReason,
 };
-use model_providers_contracts::model_defaults::SettingsModelGateway;
+use model_providers_contracts::model_defaults::{
+    ModelDefaults, RequestOverrides, SettingsModelGateway,
+};
 use std::{
     env, fs, io,
-    sync::Arc,
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
+};
+use storage_contracts::{
+    services::StorageService,
+    storage::{DbFilter, DbRecord, DbValue},
 };
 use tokio::runtime::Handle;
 use zeroize::Zeroizing;
@@ -49,7 +58,7 @@ async fn settings_model_streams_through_published_service() {
         .prepare_chat(|url, key| {
             assert_eq!(url, "https://fixture.invalid/v1");
             assert_eq!(key, "fixture-key");
-            Ok(Arc::new(FixtureAdapter))
+            Ok(Arc::new(FixtureAdapter::default()))
         })
         .unwrap()
         .unwrap();
@@ -87,6 +96,243 @@ async fn settings_model_streams_through_published_service() {
     assert_eq!(reply.usage, FIXTURE_USAGE);
     assert_eq!(reply.finish, StopReason::EndTurn);
     assert_eq!(reply.content.as_slice(), std::slice::from_ref(block));
+}
+
+#[tokio::test]
+async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values() {
+    let directory = tempfile::tempdir().unwrap();
+    let database_path = directory.path().join("model-catalog.sqlite");
+    let config = StorageConfig::default();
+    let storage = Arc::new(StorageService::new(
+        Arc::new(LocalSqliteBackend::new(config.clone()).unwrap()),
+        Arc::new(LocalJsonlBackend::new(config.clone()).unwrap()),
+        Arc::new(LocalFileBackend::new(config).unwrap()),
+    ));
+    let adapter = FixtureAdapter::default();
+    let settings = CustomSettings::parse(
+        Some(br#"{"enterprise":{"providers":{"fixture":{
+            "apiBaseUrl":"https://fixture.invalid/v1","apiKey":"fixture-key","mainModel":"org/fixture",
+            "temperature":0.3,"topP":0.9,
+            "modelCapabilities":{"org/fixture":{"maxOutputTokens":512}},
+            "modelDefaults":{"org/fixture":{"temperature":0.4,"max_output_tokens":256,"callControls":{
+                "thinking":{"enabled":{"budgetTokens":128}},"effortValue":"high",
+                "enablePromptCaching":true,"skipCacheWrite":true,
+                "toolChoice":{"any":{"disableParallelToolUse":true}},
+                "outputFormat":{"type":"json_object"},"speed":"fast","transport":"nonStream"
+            }}}
+        }}}}"#),
+        None,
+    ).unwrap();
+    let (model, registrations) = settings
+        .prepare_models(
+            |_, _, _| Ok(Arc::new(adapter.clone())),
+            |_| unreachable!("fixture uses a plaintext credential"),
+            false,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+    let runtime = Runtime::new(Handle::current());
+    let context = runtime.context();
+    let catalog = codeagent_plugin_cac_llm::Factory
+        .activate(&context, model.clone())
+        .await
+        .unwrap();
+    let custom = context
+        .plugin(
+            CustomModelPlugin,
+            CustomModelPluginConfig::from_registrations(registrations)
+                .with_catalog_storage(storage.clone(), database_path.clone()),
+        )
+        .await
+        .unwrap();
+    let inference = context.plugin(LlmRuntimePlugin, ()).await.unwrap();
+    let storage_handle = storage.open_database(database_path).await.unwrap();
+    let llm = context.get::<LlmRuntimeService>().unwrap();
+    llm.call_async(|service, _| async move {
+        let scope = service
+            .bind(
+                CallContext::new(
+                    "output-test".into(),
+                    "output-test".into(),
+                    Instant::now() + Duration::from_secs(10),
+                    "output-test".into(),
+                ),
+                None,
+            )
+            .unwrap();
+        let table = "custom_provider_models_cache";
+        let rows = storage_handle
+            .db_query(table.into(), DbFilter::default())
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        let filter = DbFilter {
+            eq: ["cache_key", "scope_key"]
+                .into_iter()
+                .map(|column| (column.into(), row[column].clone()))
+                .collect(),
+            ..DbFilter::default()
+        };
+        let DbValue::Text(payload) = &row["payload_json"] else {
+            panic!("model catalog payload must be JSON text");
+        };
+        let mut payload: serde_json::Value = serde_json::from_str(payload).unwrap();
+        assert_eq!(payload["providerId"], model.provider_id.as_str());
+        let cached = &payload["models"][0];
+        assert_eq!(cached["modelId"], model.model_id.as_str());
+        assert_eq!(cached["output"], 512);
+        assert_eq!(cached["modelParam"]["max_output_tokens"], 256);
+        assert_eq!(cached["modelParam"]["temperature"], 0.4);
+        assert_eq!(cached["modelParam"]["top_p"], 0.9);
+        assert_eq!(
+            cached["modelParam"]["callControls"]["enablePromptCaching"],
+            true
+        );
+
+        let mut legacy = payload.clone();
+        legacy.as_object_mut().unwrap().remove("providerId");
+        legacy["models"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("configDigest");
+        assert_eq!(
+            storage_handle
+                .db_update(
+                    table.into(),
+                    filter.clone(),
+                    DbRecord::from([("payload_json".into(), DbValue::Text(legacy.to_string()))]),
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        let prepared = scope.prepare_call(None, None).await.unwrap();
+        assert_eq!(prepared.model_info.model, model);
+        let refreshed = storage_handle
+            .db_query(table.into(), filter.clone())
+            .await
+            .unwrap();
+        let DbValue::Text(refreshed) = &refreshed[0]["payload_json"] else {
+            panic!("model catalog payload must be JSON text");
+        };
+        let current: serde_json::Value = serde_json::from_str(refreshed).unwrap();
+        assert_eq!(current, payload);
+
+        payload["models"][0]["modelParam"]["max_output_tokens"] = 384.into();
+        payload["models"][0]["modelParam"]["temperature"] = 0.7.into();
+        payload["models"][0]["modelParam"]["top_p"] = 0.8.into();
+        payload["models"][0]["modelParam"]["stop"] = serde_json::json!(["end"]);
+        payload["models"][0]["modelParam"]["callControls"]["effortValue"] = "max".into();
+        assert_eq!(
+            storage_handle
+                .db_update(
+                    table.into(),
+                    filter,
+                    DbRecord::from([("payload_json".into(), DbValue::Text(payload.to_string()))]),
+                )
+                .await
+                .unwrap(),
+            1
+        );
+        prepared.complete(fixture_call()).await.unwrap();
+        scope
+            .prepare_call(None, None)
+            .await
+            .unwrap()
+            .complete(fixture_call())
+            .await
+            .unwrap();
+        let mut output_limit = CallControls::default();
+        output_limit.max_output_tokens_override = Some(128);
+        scope
+            .prepare_call(
+                Some(PrepareCallOptions {
+                    target: None,
+                    controls: Some(output_limit),
+                }),
+                None,
+            )
+            .await
+            .unwrap()
+            .complete(fixture_call())
+            .await
+            .unwrap();
+        let mut controls = CallControls::default();
+        controls.max_output_tokens_override = Some(64);
+        controls.enable_prompt_caching = Some(false);
+        controls.skip_cache_write = Some(false);
+        controls.transport = Some(model_access_contracts::inference::TransportPreference::Auto);
+        controls.temperature = Some(0.0);
+        controls.top_p = Some(0.5);
+        controls.stop = Some(vec!["done".into()]);
+        controls.effort_value = Some(model_access_contracts::inference::EffortValue("low".into()));
+        scope
+            .prepare_call(
+                Some(PrepareCallOptions {
+                    target: None,
+                    controls: Some(controls),
+                }),
+                None,
+            )
+            .await
+            .unwrap()
+            .complete(fixture_call())
+            .await
+            .unwrap();
+        storage_handle.close().await.unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(*adapter.limits.lock().unwrap(), [256, 384, 128, 64]);
+    let sent = adapter.overrides.lock().unwrap().clone();
+    let mut expected: CallControls = serde_json::from_value(serde_json::json!({
+        "thinking": { "enabled": { "budgetTokens": 128 } },
+        "effortValue": "high",
+        "enablePromptCaching": true,
+        "skipCacheWrite": true,
+        "toolChoice": { "any": { "disableParallelToolUse": true } },
+        "outputFormat": { "type": "json_object" },
+        "speed": "fast",
+        "transport": "nonStream"
+    }))
+    .unwrap();
+    expected.temperature = Some(0.4);
+    expected.top_p = Some(0.9);
+    expected.max_output_tokens_override = Some(256);
+    assert_eq!(sent[0].controls, expected);
+    assert_eq!((sent[0].temperature, sent[0].top_p), (Some(0.4), Some(0.9)));
+    expected.effort_value = Some(model_access_contracts::inference::EffortValue("max".into()));
+    expected.temperature = Some(0.7);
+    expected.top_p = Some(0.8);
+    expected.stop = Some(vec!["end".into()]);
+    expected.max_output_tokens_override = Some(384);
+    assert_eq!(sent[1].controls, expected);
+    assert_eq!((sent[1].temperature, sent[1].top_p), (Some(0.7), Some(0.8)));
+    expected.max_output_tokens_override = Some(128);
+    assert_eq!(sent[2].controls, expected);
+    expected.temperature = Some(0.0);
+    expected.top_p = Some(0.5);
+    expected.stop = Some(vec!["done".into()]);
+    expected.effort_value = Some(model_access_contracts::inference::EffortValue("low".into()));
+    expected.max_output_tokens_override = Some(64);
+    expected.enable_prompt_caching = Some(false);
+    expected.skip_cache_write = Some(false);
+    expected.transport = Some(model_access_contracts::inference::TransportPreference::Auto);
+    assert_eq!(sent[3].controls, expected);
+    assert_eq!((sent[3].temperature, sent[3].top_p), (Some(0.0), Some(0.5)));
+    assert_eq!(sent[3].reasoning_effort.as_deref(), Some("low"));
+    assert!(
+        inference
+            .dispose()
+            .await
+            .unwrap()
+            .cleanup_failures
+            .is_empty()
+    );
+    assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
+    assert!(catalog.dispose().await.unwrap().cleanup_failures.is_empty());
 }
 
 #[tokio::test]
@@ -191,33 +437,13 @@ async fn stream_registered_model(
         .expect("could not bind LlmRuntimeService");
     let mut controls = CallControls::default();
     controls.max_output_tokens_override = Some(256);
-    let prepared = llm
-        .prepare_call(
-            Some(PrepareCallOptions {
-                target: None,
-                controls: Some(controls),
-            }),
-            None,
-        )
-        .await
-        .unwrap();
+    let options = PrepareCallOptions {
+        target: None,
+        controls: Some(controls),
+    };
+    let prepared = llm.prepare_call(Some(options), None).await.unwrap();
     assert_eq!(prepared.model_info.model, model);
-    let chunks = prepared
-        .stream(AdapterCall {
-            messages: vec![AdapterMessage {
-                role: Role::User,
-                content: MessageContent::Text(PROMPT.into()),
-            }],
-            system: Vec::new(),
-            tools: Vec::new(),
-            metadata: Default::default(),
-            purpose: CallPurpose::Primary,
-            budget: None,
-            task_budget: None,
-            signal: CancellationToken::new(),
-        })
-        .collect()
-        .await;
+    let chunks = prepared.stream(fixture_call()).collect().await;
     drop(llm);
     assert!(service.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
@@ -225,22 +451,56 @@ async fn stream_registered_model(
     chunks
 }
 
-struct FixtureAdapter;
+fn fixture_call() -> AdapterCall {
+    AdapterCall {
+        messages: vec![AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text(PROMPT.into()),
+        }],
+        system: Vec::new(),
+        tools: Vec::new(),
+        metadata: Default::default(),
+        purpose: CallPurpose::Primary,
+        budget: None,
+        task_budget: None,
+        signal: CancellationToken::new(),
+    }
+}
 
-impl SettingsModelGateway for FixtureAdapter {}
+#[derive(Clone, Default)]
+struct FixtureAdapter {
+    limits: Arc<Mutex<Vec<u64>>>,
+    overrides: Arc<Mutex<Vec<RequestOverrides>>>,
+}
+
+impl SettingsModelGateway for FixtureAdapter {
+    fn model_with_defaults(
+        &self,
+        id: &str,
+        defaults: ModelDefaults,
+        output_limit: Option<u32>,
+    ) -> io::Result<Arc<dyn ModelAdapter>> {
+        defaults.validate(output_limit)?;
+        self.model_adapter(id)
+    }
+}
 
 impl CustomModelGateway for FixtureAdapter {
     fn list_models(&self) -> ModelListFuture<'_> {
-        panic!("settings supply the fixture model")
+        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn model_adapter(&self, id: &str) -> io::Result<Arc<dyn ModelAdapter>> {
         assert_eq!(id, FIXTURE_MODEL);
-        Ok(Arc::new(Self))
+        Ok(Arc::new(self.clone()))
     }
 }
 
 impl ModelAdapter for FixtureAdapter {
+    fn supports_stop_sequences(&self) -> bool {
+        true
+    }
+
     fn identity(&self) -> ModelAdapterIdentity {
         ModelAdapterIdentity {
             approval: Some(TextProviderIdentity {
@@ -262,6 +522,11 @@ impl ModelAdapter for FixtureAdapter {
         _: CallContext,
     ) -> ModelChunkStream<'a> {
         assert!(matches!(request.messages, [KernelMessage::User(text)] if text == PROMPT));
+        self.limits.lock().unwrap().push(request.remaining_tokens);
+        self.overrides
+            .lock()
+            .unwrap()
+            .push(RequestOverrides::current());
         Box::pin(futures_util::stream::iter([
             ModelChunk::BlockStart(ModelStreamHeader {
                 message_id: Some("fixture-request".into()),

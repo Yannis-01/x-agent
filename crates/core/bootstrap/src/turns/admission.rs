@@ -7,7 +7,7 @@ use crate::{
 use agent_runtime_contracts::{
     AdmissionModel, AdmissionPromotion, AdmissionProvider, AdmissionVersion, TurnAdmissionError,
     TurnAdmissionPlan, TurnAdmissionReceipt, TurnAdmissionRequest, TurnAdmissionScope,
-    TurnAdmissionStore, TurnAdmissionWrite,
+    TurnAdmissionWrite,
 };
 use axum::{
     Json,
@@ -107,12 +107,11 @@ pub(crate) fn execute_submit(
         Err(error) => return store_problem(error, &request_id),
     };
     match app.submit_turn_planned_with(submission, |turn, submission, promotion| {
-        let Some(backend) = backend else {
+        if backend.is_none() {
             return Ok(());
-        };
+        }
         commit(
             state,
-            backend,
             turn,
             TurnAdmissionRequest {
                 scope,
@@ -158,6 +157,7 @@ impl From<AppError> for AdmissionError {
 
 struct ResolvedAdmission {
     selected: core_contracts::ModelRef,
+    model_name: Option<String>,
     expected: Option<core_contracts::ModelRef>,
     expected_revision: Option<i64>,
     identity: core_contracts::TextProviderIdentity,
@@ -195,8 +195,16 @@ fn resolve_model(
     }
     .and_then(|provider| provider.approval_provider_identity())
     .ok_or(TurnAdmissionError::Conflict)?;
+    let model_name = state
+        .model_provider_management
+        .as_ref()
+        .map(|management| management.model_display_name_for(route_scope.as_ref(), &selected))
+        .transpose()
+        .map_err(|error| TurnAdmissionError::Unavailable(Some(Box::new(error))))?
+        .flatten();
     Ok(Some(ResolvedAdmission {
         selected,
+        model_name,
         expected,
         expected_revision,
         identity,
@@ -214,7 +222,6 @@ fn admission_model_error(error: ModelSelectionError) -> TurnAdmissionError {
 
 fn commit(
     state: &ServerState,
-    backend: &dyn TurnAdmissionStore,
     turn: &TurnSnapshot,
     request: TurnAdmissionRequest<'_>,
     promotion: Option<&TurnTransition>,
@@ -262,11 +269,11 @@ fn commit(
                     model.scope.as_ref(),
                     &model.selected,
                     &model.identity,
-                    || backend.commit_admission(plan),
+                    || state.commit_turn_admission(plan, model.model_name.as_deref()),
                 )
             })
             .ok_or(AdmissionError::Store(TurnAdmissionError::Conflict))?,
-        None => backend.commit_admission(plan),
+        None => state.commit_turn_admission(plan, None),
     }
     .map_err(AdmissionError::Store)?;
     match write {

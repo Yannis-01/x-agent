@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
 };
 use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
@@ -122,7 +122,9 @@ fn router_with_transport(
         .merge(model_provider_http::routes())
         .route(
             model_http::SELECTION_PATH,
-            put(model_http::select_model).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            get(model_http::get_session_model)
+                .put(model_http::select_model)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
             model_http::DEFAULT_MODEL_PATH,
