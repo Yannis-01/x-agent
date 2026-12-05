@@ -78,6 +78,9 @@ enum PolicyBinding {
 pub struct ServerState {
     pub app: SharedState,
     managed_app: Option<Arc<AppService>>,
+    /// V2 对话运行时。会话命令入口通过它把技能或命令的正文作为提示词提交到
+    /// 调用方指定的会话。
+    agent_runtime: Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>>,
     turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
@@ -144,6 +147,7 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(app)),
             managed_app: None,
+            agent_runtime: None,
             turn_admission: None,
             turn_context: None,
             auth_token: None,
@@ -320,6 +324,21 @@ impl ServerState {
         }
         self.managed_app = Some(service);
         Ok(())
+    }
+
+    /// 保存启动时装配好的 V2 对话运行时。
+    pub(crate) fn bind_agent_runtime(
+        &mut self,
+        service: Arc<agent_runtime_contracts::services::AgentRuntimeService>,
+    ) {
+        self.agent_runtime = Some(service);
+    }
+
+    /// V2 对话运行时；维护模式下没有装配，返回 `None`。
+    pub(crate) fn agent_runtime(
+        &self,
+    ) -> Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>> {
+        self.agent_runtime.clone()
     }
 
     pub(crate) fn bind_turn_lifecycle(

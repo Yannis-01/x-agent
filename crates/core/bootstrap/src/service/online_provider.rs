@@ -36,7 +36,7 @@ impl LocalService {
         let admission = dispatch.clone();
         self.state.admission_provider =
             Some(Arc::new(move || Some(admission.admission_identity())));
-        super::runtime_plugins::mount_agent_runtime(&mut self.runtime).await?;
+        super::runtime_plugins::mount_agent_runtime(&mut self.runtime, &mut self.state).await?;
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {

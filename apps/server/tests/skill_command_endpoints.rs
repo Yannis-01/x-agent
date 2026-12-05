@@ -975,3 +975,94 @@ fn query_value(value: &str) -> String {
     }
     encoded
 }
+
+/// 客户端（例如 TUI）把用户输入的 `/名称 参数` 拆成命令名和参数，发到会话命令
+/// 接口。服务端载入对应的技能或命令，把正文作为输入提交给该会话，并返回
+/// 受理回执；模型因此不需要通过工具来加载技能。
+#[tokio::test]
+async fn a_session_command_loads_the_asset_and_submits_it_to_the_session() {
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let address = server.address;
+
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().expect("a session id");
+    let command = format!("/api/v2/session/{session_id}/command");
+
+    // A skill, with the fields the TUI sends. A field without a value is left
+    // out rather than sent as null, which is also how the TUI's SDK does it.
+    let (status, receipt) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({
+            "messageID": "message-1",
+            "command": "deploy",
+            "arguments": "",
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
+    assert_eq!(receipt["session_id"], session_id, "{receipt}");
+    assert_eq!(receipt["message_id"], "message-1", "{receipt}");
+    assert!(
+        receipt["prompt_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{receipt}"
+    );
+
+    // A command, with arguments.
+    let (status, receipt) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "command": "release", "arguments": "hello world" })),
+    )
+    .await;
+    assert_eq!(status, 202, "{receipt}");
+
+    // An unregistered name is not found, and a request without a command is
+    // refused; neither reaches the session.
+    let (status, body) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "command": "not-registered" })),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "arguments": "x" })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // The route needs a token like every write.
+    let (status, _) = request(
+        address,
+        "POST",
+        &command,
+        None,
+        Some(&serde_json::json!({ "command": "deploy" })),
+    )
+    .await;
+    assert_eq!(status, 401);
+    server.serve.abort();
+}

@@ -372,8 +372,15 @@ pub(super) async fn mount_v2(
 /// 挂载对话运行时和会话路由。必须在运行时依赖的模型服务发布之后调用：
 /// 运行时把模型服务声明为代次依赖，后发布的模型服务会把它连带回收。
 /// 会话路由在运行时之后挂载，自身不发布服务，随插件代次注册和撤销。
-pub(super) async fn mount_agent_runtime(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    mount_v2(runtime).await?;
+///
+/// 运行时可能在模型服务上线后重新挂载，所以每次挂载都把新的句柄交给
+/// `state`，斜杠命令的会话命令入口用它提交提示词。
+pub(super) async fn mount_agent_runtime(
+    runtime: &mut BuiltinRuntime,
+    state: &mut ServerState,
+) -> io::Result<()> {
+    let service = mount_v2(runtime).await?;
+    state.bind_agent_runtime(service);
     mount_session_controller(runtime).await
 }
 

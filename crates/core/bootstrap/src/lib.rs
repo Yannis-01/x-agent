@@ -235,6 +235,12 @@ fn router_with_transport(
             "/api/v1/slash-command/execute",
             post(slash_commands::execute_command),
         )
+        // Clients send a `/name arguments` line the user typed to the session
+        // command route of the v2 contract; the server loads the asset's body.
+        .route(
+            "/api/v2/session/{session_id}/command",
+            post(slash_commands::session_command),
+        )
         .merge(plugin_admin::routes())
         .route(
             "/api/v1/capabilities/evaluate",
