@@ -86,26 +86,25 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
-# Agent core and common capability contracts live in their own repository. `Message.meta` is being
-# introduced on this feature branch; switch these back to the default branch after the contract MR lands.
-core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
+# Agent core and common capability contracts live in their own repository and follow its default branch.
+core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
 agent-runtime-events = { path = "crates/core/contracts/agent-runtime-events" }
-agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
-sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", branch = "feat/message-meta-v3" }
+agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
 skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.

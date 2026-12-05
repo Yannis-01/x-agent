@@ -49,7 +49,7 @@ pub const GLOBAL_EVENT_TYPES: [&str; 29] = [
 /// 实例级流的路由参数。
 #[derive(Clone, Debug, Default)]
 pub struct EventRouting {
-    /// 由接入层验证的所有者；业务事件必须显式携带相同 ownerID。
+    /// 由接入层验证的所有者；事件本身不再携带 ownerID。
     pub owner_id: Option<String>,
     /// 事件目录过滤键；`None` 表示不过滤（接收全部事件）。
     pub directory: Option<String>,
@@ -63,16 +63,6 @@ pub struct EventRouting {
 ///
 /// 定向订阅拒绝缺少目录的业务事件。
 pub(crate) fn matches_instance(event: &ServerEvent, routing: &EventRouting) -> bool {
-    if let Some(owner) = routing.owner_id.as_deref() {
-        if event
-            .payload
-            .get("ownerID")
-            .and_then(serde_json::Value::as_str)
-            != Some(owner)
-        {
-            return false;
-        }
-    }
     match (&routing.directory, event.directory()) {
         (None, _) => true,
         (Some(_), None) => {

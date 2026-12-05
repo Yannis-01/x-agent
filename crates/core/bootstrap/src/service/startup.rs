@@ -39,7 +39,7 @@ use configuration_and_feature_flags_contracts::{
     services::{SettingsProvider, feature_flags::FeatureFlagProvider},
 };
 use cordis_rs::{FiberState, Service};
-use core_contracts::{PluginId, sse_event::SessionRoutingContext};
+use core_contracts::PluginId;
 use sdk_integration_contracts::services::sse_event::SessionFactEvent;
 use std::{
     collections::HashMap,
@@ -1033,10 +1033,10 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     where
         E: cordis_rs::Event<Output = ()>,
     {
-        let scope = match store.session_routing(&session_id) {
-            Ok(Some(routing)) => NotificationScope::Session {
+        let scope = match store.session_directory(&session_id) {
+            Ok(Some(directory)) => NotificationScope::Session {
                 session_id,
-                routing,
+                directory: Some(directory),
             },
             _ => NotificationScope::Global,
         };
@@ -1239,22 +1239,19 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
 
     let service_sessions = Arc::new(ServiceSessions::default());
 
-    /// 事件的路由信息。存储层登记的会话用登记的所有者和目录；其余会话属于本机使用者，目录
-    /// 取自会话插件在它创建或恢复会话时发布的事件。两处都没有记录时返回 `None`，这一条事件
-    /// 被丢弃（总线计入 `filtered`），事件流本身不受影响。
+    /// 事件的目录。存储层登记的会话用登记的目录；其余会话的目录取自会话插件在它创建或恢复
+    /// 会话时发布的事件。两处都没有记录时返回 `None`，这一条事件被丢弃（总线计入 `filtered`），
+    /// 事件流本身不受影响。
     fn routing(
         store: &SqliteStore,
         sessions: &ServiceSessions,
         session_id: &str,
-    ) -> Option<SessionRoutingContext> {
-        if let Some(routing) = store.session_routing(session_id).ok().flatten() {
-            return Some(routing);
+    ) -> Option<String> {
+        if let Some(directory) = store.session_directory(session_id).ok().flatten() {
+            return Some(directory);
         }
         let session = sessions.get(session_id)?;
-        Some(SessionRoutingContext {
-            owner_id: LOCAL_OWNER.to_owned(),
-            directory: session.cwd.to_string_lossy().into_owned(),
-        })
+        Some(session.cwd.to_string_lossy().into_owned())
     }
 
     /// 组装会话信息所需的登记数据：会话插件在创建或恢复会话时给出的目录和创建时刻。更新时刻
@@ -1278,7 +1275,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
             event_type,
             scope: NotificationScope::Session {
                 session_id: session_id.to_owned(),
-                routing: routing(store, sessions, session_id)?,
+                directory: Some(routing(store, sessions, session_id)?),
             },
             parent_session_id: None,
             payload: serde_json::json!({ "sessionID": session_id }),
@@ -1339,7 +1336,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
             event_type,
             scope: NotificationScope::Session {
                 session_id: session_id.to_owned(),
-                routing: routing(store, sessions, session_id)?,
+                directory: Some(routing(store, sessions, session_id)?),
             },
             parent_session_id: None,
             payload,
@@ -1574,7 +1571,11 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     event_type: "session.compacted",
                     scope: NotificationScope::Session {
                         session_id: payload.session_id.as_str().to_owned(),
-                        routing: routing(&store, &sessions, payload.session_id.as_str())?,
+                        directory: Some(routing(
+                            &store,
+                            &sessions,
+                            payload.session_id.as_str(),
+                        )?),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
@@ -1598,7 +1599,11 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     event_type: "compact_boundary",
                     scope: NotificationScope::Session {
                         session_id: payload.session_id.as_str().to_owned(),
-                        routing: routing(&store, &sessions, payload.session_id.as_str())?,
+                        directory: Some(routing(
+                            &store,
+                            &sessions,
+                            payload.session_id.as_str(),
+                        )?),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
@@ -1635,7 +1640,7 @@ fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {
         event_type: session_fact_event_type(&fact.fact),
         scope: NotificationScope::Session {
             session_id: fact.session_id.clone(),
-            routing: fact.routing.clone(),
+            directory: fact.directory.clone(),
         },
         parent_session_id: fact.parent_session_id.clone(),
         payload: fact.payload.clone(),

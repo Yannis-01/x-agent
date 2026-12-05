@@ -179,23 +179,18 @@ impl SqliteStore {
         })
     }
 
-    /// 读取会话所属的所有者和工作目录，供事件通道填写路由字段。
-    pub fn session_routing(
+    /// 读取会话目录，供事件通道填写路由字段。
+    pub fn session_directory(
         &self,
         session_id: &str,
-    ) -> StorageResult<Option<core_contracts::sse_event::SessionRoutingContext>> {
+    ) -> StorageResult<Option<String>> {
         self.with_read_connection(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT w.owner_id, w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
+                    "SELECT w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
                      WHERE s.session_id=?1",
                     params![session_id],
-                    |row| {
-                        Ok(core_contracts::sse_event::SessionRoutingContext {
-                            owner_id: row.get(0)?,
-                            directory: row.get(1)?,
-                        })
-                    },
+                    |row| row.get(0),
                 )
                 .optional()?)
         })
@@ -339,12 +334,12 @@ pub(crate) fn append_event_to(
     });
     // 事实通告经事务级待发队列：路由在事务内捕获（会话行仍在库；删除类事务在
     // DELETE 前经过本函数），提交成功后由存储层 emit 领域事件，回滚即丢弃。
-    if let Some(routing) = super::event_delivery::capture_routing(transaction, session_id)? {
+    if let Some(directory) = super::event_delivery::capture_directory(transaction, session_id)? {
         stage_session_fact(core_contracts::sse_event::SessionFact {
             session_id: session_id.to_owned(),
             turn_id: turn_id.map(str::to_owned),
             parent_session_id: None,
-            routing,
+            directory: Some(directory),
             fact: event_type.to_owned(),
             payload,
         });

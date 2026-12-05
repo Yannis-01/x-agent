@@ -6,7 +6,7 @@
 
 use super::routing::GLOBAL_EVENT_TYPES;
 use cordis_plugin_sdk::{Event, Listener, ListenerOptions, PluginRunContext};
-use core_contracts::sse_event::{EventAppendError, EventAppendInput, SessionRoutingContext};
+use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 use super::service::{MappingDrop, SseEventBusService};
 use std::{
     collections::HashMap,
@@ -20,12 +20,9 @@ const TARGET: &str = "codeagent_sse_event_bus";
 /// 无会话通知的限速分桶键。
 const GLOBAL_BUCKET: &str = "__global__";
 
-/// 通知范围：会话内必须携带路由上下文；纯全局类型必须已登记 `GLOBAL_EVENT_TYPES`。
+/// 通知范围：会话内可携带目录；纯全局类型必须已登记 `GLOBAL_EVENT_TYPES`。
 pub enum NotificationScope {
-    Session {
-        session_id: String,
-        routing: SessionRoutingContext,
-    },
+    Session { session_id: String, directory: Option<String> },
     Global,
 }
 
@@ -192,13 +189,12 @@ fn to_input(notification: Notification) -> Option<EventAppendInput> {
     let session_id = match scope {
         NotificationScope::Session {
             session_id,
-            routing,
+            directory,
         } => {
-            let directory = serde_json::json!(routing.directory);
-            let owner = serde_json::json!(routing.owner_id);
-            if let serde_json::Value::Object(map) = &mut payload {
-                map.insert("directory".into(), directory);
-                map.insert("ownerID".into(), owner);
+            if let Some(directory) = directory
+                && let serde_json::Value::Object(map) = &mut payload
+            {
+                map.insert("directory".into(), serde_json::json!(directory));
             }
             Some(session_id)
         }
