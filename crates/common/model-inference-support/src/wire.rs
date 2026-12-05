@@ -103,17 +103,17 @@ impl WireCallInput {
             }
         }
         let controls = &ctx.controls;
-        let output_tokens = controls
-            .max_output_tokens_override
-            .or(call.params.max_tokens)
+        let output_tokens = ctx
+            .max_output_tokens
+            .or(controls.max_output_tokens_override)
             .map(u64::from);
         Ok(Self {
             messages,
             tools,
             streaming: !matches!(controls.transport, TransportPreference::NonStream),
             controls: WireModelControls {
-                temperature: call.params.temperature,
-                top_p: call.params.top_p,
+                temperature: controls.temperature,
+                top_p: controls.top_p,
                 output_tokens,
                 enable_thinking: controls
                     .thinking
@@ -241,6 +241,7 @@ pub fn project_chunks(
                                         ModelAction::TextTool(_) => StopReason::ToolUse,
                                     };
                                     ModelReply {
+                                        message_id: None,
                                         content: std::mem::take(&mut blocks),
                                         usage: reply.usage,
                                         finish,

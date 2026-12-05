@@ -399,22 +399,14 @@ fn stream_route(
             return;
         }
         let capabilities = route.model_capabilities();
-        let mut params = call.params.clone();
-        // Agent Loop 在 max_tokens 中携带同一份 Turn 预算。实际预算由 TurnBudget 限制。
-        if let Some(budget) = turn
-            && params.max_tokens.is_some_and(|limit| u64::from(limit) == budget.tokens)
-        {
-            params.max_tokens = None;
-        }
         let output_limit = controls.max_output_tokens_override
-            .or(params.max_tokens)
             .or(capabilities.max_output_tokens);
         let output_limit = match (output_limit, capabilities.max_output_tokens) {
             (Some(limit), Some(maximum)) => Some(limit.min(maximum)),
             _ => output_limit,
         };
         let supports_controls = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
-        let explicit_output = controls.max_output_tokens_override.or(params.max_tokens).is_some();
+        let explicit_output = controls.max_output_tokens_override.is_some();
         let checked_output = if turn.is_some_and(|budget| budget.tokens == 0) {
             Some(0)
         } else if supports_controls && !explicit_output {
@@ -426,7 +418,7 @@ fn stream_route(
             let remaining_context_tokens = capabilities.context_window.map(u64::from)
                 .zip(call.metadata.input_token_count)
                 .map(|(window, input)| window.saturating_sub(input));
-            RequestOverrides::from_call(&controls, &params, remaining_context_tokens)
+            RequestOverrides::from_call(&controls, remaining_context_tokens)
         } else {
             RequestOverrides::default()
         };
@@ -513,7 +505,8 @@ fn stream_route(
                         .then(|| model.model_id.clone());
                     yield Chunk::BlockStart(BlockHeader {
                         attempt_id: 1,
-                        model_request_id: header.message_id,
+                        message_id: header.message_id,
+                        model_request_id: None,
                         generation,
                         resolved_model_id,
                         resolved_model_name: None,
@@ -778,12 +771,12 @@ fn unsupported_controls(
         (controls.speed.is_some(), "speed"),
         (controls.transport != TransportPreference::Auto, "transport"),
         (
-            call.params.temperature.is_some() && !supports_controls,
+            controls.temperature.is_some() && !supports_controls,
             "temperature",
         ),
-        (call.params.top_p.is_some() && !supports_controls, "top_p"),
+        (controls.top_p.is_some() && !supports_controls, "top_p"),
         (
-            call.params.reasoning_effort_override.is_some() && !supports_controls,
+            controls.effort_value.is_some() && !supports_controls,
             "reasoning_effort_override",
         ),
     ]
@@ -829,6 +822,7 @@ fn domain_reply(reply: core_contracts::ModelReply) -> ModelReply {
         ),
     };
     ModelReply {
+        message_id: None,
         content: vec![block],
         usage: reply.usage,
         finish,

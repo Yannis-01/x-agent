@@ -3,7 +3,7 @@
 use crate::CustomModels;
 use core_contracts::{CancellationToken, ModelProviderInfo, PublicModelError};
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
+    AdapterCall, AdapterMessage, CallControls, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
     MessageContent, ModelTargetOptions, PrepareCallOptions, Role,
 };
 use std::time::{Duration, Instant};
@@ -58,14 +58,16 @@ impl CustomModels {
                         route: Some(provider_id),
                         model_id: Some(model_id),
                     }),
-                    controls: None,
+                    controls: Some({
+                        let mut controls = CallControls::default();
+                        controls.max_output_tokens_override = Some(PROBE_TOKEN_BUDGET);
+                        controls
+                    }),
                 }),
                 None,
             )
             .await
             .map_err(|_| ProbeError::Failed("model is unavailable"))?;
-        let mut params = CallParams::default();
-        params.max_tokens = Some(PROBE_TOKEN_BUDGET);
         let reply = prepared
             .complete(AdapterCall {
                 messages: vec![AdapterMessage {
@@ -74,7 +76,6 @@ impl CustomModels {
                 }],
                 system: Vec::new(),
                 tools: Vec::new(),
-                params,
                 metadata: Default::default(),
                 purpose: CallPurpose::Probe,
                 budget: None,

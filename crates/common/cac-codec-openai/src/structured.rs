@@ -119,13 +119,13 @@ pub(super) fn encode(
         json!({"model": context.model, "messages": messages, "tools": tools, "stream": false});
     if let Some(limit) = context.controls.max_output_tokens_override {
         body["max_completion_tokens"] = json!(limit);
-    } else if let Some(limit) = call.params.max_tokens {
+    } else if let Some(limit) = context.max_output_tokens {
         body["max_tokens"] = json!(limit);
     }
-    if let Some(value) = call.params.temperature {
+    if let Some(value) = context.controls.temperature {
         body["temperature"] = json!(value);
     }
-    if let Some(value) = call.params.top_p {
+    if let Some(value) = context.controls.top_p {
         body["top_p"] = json!(value);
     }
     if let Some(thinking) = &context.controls.thinking {
@@ -224,6 +224,7 @@ fn decode_reply(body: &[u8]) -> Result<ModelReply, core_contracts::ModelFailure>
         });
     }
     Ok(ModelReply {
+        message_id: None,
         content,
         usage: usage.receipt().map_err(protocol_failure)?,
         finish,

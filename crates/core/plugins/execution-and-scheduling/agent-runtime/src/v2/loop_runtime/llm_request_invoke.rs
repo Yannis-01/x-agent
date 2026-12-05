@@ -106,6 +106,7 @@ async fn request_model(
             route: Some(selected.provider_id),
             model_id: Some(selected.model_id),
         }),
+        controls: Some(Default::default()),
         ..Default::default()
     });
     let prepared = match model.prepare_call(options, Some(signal)).await {

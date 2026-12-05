@@ -9,8 +9,8 @@ use core_contracts::{
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallMetadata, CallParams,
-    CallPurpose, Chunk, ContentBlock, DecodeContext, EncodeContext, EncodedRequest,
+    AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallMetadata, CallPurpose,
+    Chunk, ContentBlock, DecodeContext, EncodeContext, EncodedRequest,
     FirstFrameClass, MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, TimerSet,
     Transport, TransportPreference,
 };
@@ -33,7 +33,6 @@ impl HttpsModelProvider {
             messages: Vec::new(),
             system: Vec::new(),
             tools: Vec::new(),
-            params: CallParams::default(),
             metadata: CallMetadata::default(),
             purpose: CallPurpose::Primary,
             budget: None,
@@ -41,13 +40,6 @@ impl HttpsModelProvider {
             signal: context.cancellation_token.clone(),
         };
         let wire = self.wire_controls(request.remaining_tokens)?;
-        call.params.temperature = wire.temperature;
-        call.params.top_p = wire.top_p;
-        call.params.max_tokens = wire
-            .output_tokens
-            .map(u32::try_from)
-            .transpose()
-            .map_err(|_| ErrorCategory::Validation)?;
         for message in request.messages {
             match message {
                 KernelMessage::System(text) => {
@@ -100,7 +92,9 @@ impl HttpsModelProvider {
         let mut controls = CallControls::default();
         use model_access_contracts::inference::{EffortValue, ThinkingConfig};
         controls.max_output_tokens_override =
-            call.params.max_tokens.filter(|_| wire.modern_chat_budget);
+            wire.output_tokens
+                .and_then(|tokens| u32::try_from(tokens).ok())
+                .filter(|_| wire.modern_chat_budget);
         controls.thinking = wire.enable_thinking.map(|enabled| {
             if enabled {
                 ThinkingConfig::Adaptive
@@ -118,6 +112,7 @@ impl HttpsModelProvider {
             &EncodeContext {
                 model: self.model.clone(),
                 capabilities: Arc::new(self.model_capabilities()),
+                max_output_tokens: controls.max_output_tokens_override,
                 controls,
             },
         )
@@ -239,24 +234,29 @@ impl HttpsModelProvider {
                     return Err(ErrorCategory::Validation.into());
                 }
                 let wire = provider.wire_controls(remaining_tokens)?;
-                call.params.temperature = wire.temperature;
-                call.params.top_p = wire.top_p;
-                call.params.max_tokens = wire.output_tokens.map(u32::try_from).transpose()
-                    .map_err(|_| ErrorCategory::Validation)?;
                 let mut controls = CallControls::default();
                 controls.transport = TransportPreference::NonStream;
-                controls.max_output_tokens_override = call.params.max_tokens.filter(|_| wire.modern_chat_budget);
+                controls.max_output_tokens_override = wire
+                    .output_tokens
+                    .and_then(|tokens| u32::try_from(tokens).ok())
+                    .filter(|_| wire.modern_chat_budget);
                 controls.thinking = wire.enable_thinking.map(|enabled| {
                     use model_access_contracts::inference::ThinkingConfig;
                     if enabled { ThinkingConfig::Adaptive } else { ThinkingConfig::Disabled }
                 });
                 controls.effort_value = wire.reasoning_effort.map(model_access_contracts::inference::EffortValue);
                 let codec = provider.codec.codec.as_ref();
-                let encoded = codec.encode(&call, &EncodeContext {
-                    model: provider.model.clone(),
-                    capabilities: Arc::new(provider.model_capabilities()),
-                    controls,
-                }).map_err(CallFailure::into_kernel_failure)?;
+                let encoded = codec
+                    .encode(
+                        &call,
+                        &EncodeContext {
+                            model: provider.model.clone(),
+                            capabilities: Arc::new(provider.model_capabilities()),
+                            max_output_tokens: controls.max_output_tokens_override,
+                            controls,
+                        },
+                    )
+                    .map_err(CallFailure::into_kernel_failure)?;
                 provider.open_frames(codec, encoded, context).await
             }.await;
             let (frames, decode, status) = match result {
@@ -352,6 +352,7 @@ impl HttpsModelProvider {
             capabilities: Arc::new(self.model_capabilities()),
             header: BlockHeader {
                 attempt_id: 0,
+                message_id: None,
                 model_request_id: None,
                 generation: None,
                 resolved_model_id: self.model.clone(),
