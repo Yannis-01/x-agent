@@ -241,6 +241,7 @@ pub fn project_chunks(
                                         ModelAction::TextTool(_) => StopReason::ToolUse,
                                     };
                                     ModelReply {
+                                        message_id: None,
                                         content: std::mem::take(&mut blocks),
                                         usage: reply.usage,
                                         finish,

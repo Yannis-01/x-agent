@@ -14,6 +14,7 @@ use model_access_contracts::inference::{
     FirstFrameClass, MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, TimerSet,
     Transport, TransportPreference,
 };
+use model_providers_contracts::model_defaults::RequestOverrides;
 use serde_json::json;
 use std::{
     sync::{Arc, atomic::AtomicBool},
@@ -99,6 +100,7 @@ impl HttpsModelProvider {
         }
         let mut controls = CallControls::default();
         use model_access_contracts::inference::{EffortValue, ThinkingConfig};
+        controls.stop = RequestOverrides::current().stop;
         controls.max_output_tokens_override =
             call.params.max_tokens.filter(|_| wire.modern_chat_budget);
         controls.thinking = wire.enable_thinking.map(|enabled| {
@@ -245,6 +247,7 @@ impl HttpsModelProvider {
                     .map_err(|_| ErrorCategory::Validation)?;
                 let mut controls = CallControls::default();
                 controls.transport = TransportPreference::NonStream;
+                controls.stop = RequestOverrides::current().stop;
                 controls.max_output_tokens_override = call.params.max_tokens.filter(|_| wire.modern_chat_budget);
                 controls.thinking = wire.enable_thinking.map(|enabled| {
                     use model_access_contracts::inference::ThinkingConfig;
@@ -352,6 +355,7 @@ impl HttpsModelProvider {
             capabilities: Arc::new(self.model_capabilities()),
             header: BlockHeader {
                 attempt_id: 0,
+                message_id: None,
                 model_request_id: None,
                 generation: None,
                 resolved_model_id: self.model.clone(),

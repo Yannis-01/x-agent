@@ -14,8 +14,8 @@ use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService,
     inference::{
-        AdapterMessage, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi, MessageContent,
-        ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
+        AdapterMessage, CallControls, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
+        MessageContent, ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
     },
 };
 use std::{
@@ -101,22 +101,33 @@ async fn request_model(
         ));
     };
     let signal = request.signal.clone();
-    let options = configured_model(&ctx.input).map(|selected| PrepareCallOptions {
-        target: Some(ModelTargetOptions {
-            route: Some(selected.provider_id),
-            model_id: Some(selected.model_id),
-        }),
-        ..Default::default()
+    let target = configured_model(&ctx.input).map(|selected| ModelTargetOptions {
+        route: Some(selected.provider_id),
+        model_id: Some(selected.model_id),
     });
+    let controls = ctx
+        .input
+        .agent_context
+        .model
+        .as_ref()
+        .and_then(|model| model.max_tokens)
+        .map(|limit| {
+            let mut controls = CallControls::default();
+            controls.max_output_tokens_override = Some(u32::try_from(limit).unwrap_or(u32::MAX));
+            controls
+        });
+    let options =
+        (target.is_some() || controls.is_some()).then_some(PrepareCallOptions { target, controls });
     let prepared = match model.prepare_call(options, Some(signal)).await {
         Ok(prepared) => prepared,
         Err(error) => return Err(prepare_error(error)),
     };
-    let mut chunks = prepared.stream(request);
+    let mut chunks = prepared.stream_request(request);
     let session_id = ctx.input.session_id.clone();
     let mut tools = BTreeMap::new();
     let mut usage = None;
     let mut attempt = None;
+    let mut model_message_id = None;
     let print_chunks = super::log::model_chunk_logging_enabled();
     let mut chunk_sequence = 0;
     while let Some(chunk) = chunks.next().await {
@@ -130,15 +141,23 @@ async fn request_model(
             );
         }
         match chunk {
-            Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
-                attempt = Some(header.attempt_id);
-                tools.clear();
-                usage = None;
+            Chunk::BlockStart(header) => {
+                if attempt != Some(header.attempt_id) {
+                    attempt = Some(header.attempt_id);
+                    tools.clear();
+                    usage = None;
+                }
+                model_message_id = header.message_id;
             }
             Chunk::BlockCompleted { block_index, block } => {
-                append_completed_block(sessions.as_ref(), &session_id, &block)
-                    .await
-                    .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
+                append_completed_block(
+                    sessions.as_ref(),
+                    &session_id,
+                    &block,
+                    model_message_id.as_deref(),
+                )
+                .await
+                .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
                 if matches!(block, ContentBlock::ToolUse { .. }) {
                     tools.insert(block_index, block);
                 }

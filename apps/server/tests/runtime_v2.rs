@@ -2,9 +2,13 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
+use cordis_rs::Service;
 use core_bootstrap::LocalService;
 use futures_util::{StreamExt, stream};
-use model_access_contracts::inference::{AdapterCall, ChunkStream, MessageContent, Role};
+use model_access_contracts::{
+    inference::{AdapterCall, BlockHeader, Chunk, ChunkStream, ContentBlock, MessageContent, Role},
+    services::LlmRuntimeService,
+};
 use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -140,16 +144,43 @@ fn status_and_body(response: &str) -> (&str, serde_json::Value) {
 async fn session_controller_routes_are_served_by_the_running_host() {
     const TOKEN: &str = "session-controller-server-token";
     const SESSION: &str = "00000000-0000-4000-8000-000000000011";
+    const MODEL_MESSAGE_ID: &str = "test-model-reply";
     let data = tempfile::tempdir().unwrap();
-    let service = LocalService::open_with_agent_model(
-        data.path(),
-        "127.0.0.1:0".parse().unwrap(),
-        TOKEN,
-        &Default::default(),
-        agent_model::TestModel(remember_name),
-    )
-    .await
-    .unwrap();
+    let mut service = LocalService::open(data.path(), "127.0.0.1:0".parse().unwrap(), TOKEN)
+        .await
+        .unwrap();
+    service
+        .mount_plugin(
+            LlmRuntimeService::NAME.into(),
+            agent_model::TestModel(|_| {
+                let block = ContentBlock::Text {
+                    text: "已收到".into(),
+                    citations: None,
+                    cache_control: None,
+                };
+                stream::iter([
+                    Chunk::BlockStart(BlockHeader {
+                        attempt_id: 1,
+                        message_id: Some(MODEL_MESSAGE_ID.into()),
+                        model_request_id: None,
+                        generation: None,
+                        resolved_model_id: "test-model".into(),
+                        resolved_model_name: None,
+                        logical_model_id: None,
+                        logical_model_name: None,
+                    }),
+                    Chunk::BlockCompleted {
+                        block_index: 0,
+                        block,
+                    },
+                    agent_model::text_reply("已收到".into()),
+                ])
+                .boxed()
+            }),
+            (),
+        )
+        .await
+        .unwrap();
     let address = service.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(service.serve_until(async {
@@ -188,6 +219,27 @@ async fn session_controller_routes_are_served_by_the_running_host() {
     let (status, receipt) = status_and_body(&accepted);
     assert!(status.starts_with("HTTP/1.1 202"), "{accepted}");
     assert_eq!(receipt["status"], "started", "{receipt}");
+
+    let messages_path = format!("/api/v1/session/{SESSION}/message");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let response = request(address, "GET", &messages_path, Some(TOKEN), "").await;
+            let (status, messages) = status_and_body(&response);
+            assert!(status.starts_with("HTTP/1.1 200"), "{response}");
+            if let Some(assistant) = messages
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|message| message["role"] == "assistant")
+            {
+                assert_eq!(assistant["modelResponseID"], MODEL_MESSAGE_ID);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the agent loop must persist the model message ID from the stream header");
 
     let abort_path = format!("/api/v2/session/{SESSION}/abort");
     // 提交后模型立即答复，中止请求到达时通常已没有活动任务；未受理同样是成功响应。

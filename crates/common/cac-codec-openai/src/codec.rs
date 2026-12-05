@@ -64,6 +64,7 @@ impl ProtocolCodec for OpenAiChatCodec {
                 controls: input.controls.clone(),
             },
             Some(&call.tools),
+            context.controls.stop.as_deref(),
         )?;
         Ok(json_post(PATH, body, input.streaming))
     }

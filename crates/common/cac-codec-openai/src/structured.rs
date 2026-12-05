@@ -128,6 +128,9 @@ pub(super) fn encode(
     if let Some(value) = call.params.top_p {
         body["top_p"] = json!(value);
     }
+    if let Some(stop) = &context.controls.stop {
+        body["stop"] = json!(stop);
+    }
     if let Some(thinking) = &context.controls.thinking {
         use model_access_contracts::inference::ThinkingConfig;
         let kind = if *thinking == ThinkingConfig::Disabled {
@@ -224,6 +227,7 @@ fn decode_reply(body: &[u8]) -> Result<ModelReply, core_contracts::ModelFailure>
         });
     }
     Ok(ModelReply {
+        message_id: None,
         content,
         usage: usage.receipt().map_err(protocol_failure)?,
         finish,

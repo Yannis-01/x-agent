@@ -1,9 +1,72 @@
-use core_contracts::CancellationToken;
+use cordis_rs::{Plugin, PluginRunContext, Service};
+use core_contracts::{CallContext, CancellationToken, ModelRouteScope};
 use futures_util::{StreamExt, stream};
-use model_access_contracts::inference::*;
-use std::{num::NonZeroU32, sync::Arc};
+use model_access_contracts::{
+    inference::*,
+    services::{LlmRuntimeBinder, LlmRuntimeService},
+};
+use std::{
+    convert::Infallible,
+    io,
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
 
 pub struct TestModel<F>(pub F);
+
+impl<F> LlmRuntimeBinder for TestModel<F>
+where
+    F: Fn(AdapterCall) -> ChunkStream + Clone + Send + Sync + 'static,
+{
+    fn bind<'a>(
+        &'a self,
+        _: CallContext,
+        _: Option<&'a ModelRouteScope>,
+    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
+        Ok(Box::new(Self(self.0.clone())))
+    }
+}
+
+impl<F> Plugin for TestModel<F>
+where
+    F: Fn(AdapterCall) -> ChunkStream + Clone + Send + Sync + 'static,
+{
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        LlmRuntimeService::NAME
+    }
+
+    fn prepare(&self, (): ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
+        context
+            .provide(Arc::new(LlmRuntimeService::new(Self(self.0.clone()))))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+struct AgentModelBackend<F>(Mutex<Option<F>>);
+
+impl<F> PreparedCallBackend for AgentModelBackend<F>
+where
+    F: FnOnce(AdapterCall) -> ChunkStream + Send + 'static,
+{
+    fn stream(&self, input: AdapterCall) -> ChunkStream {
+        let dispatch = self.0.lock().unwrap().take().expect("one model dispatch");
+        dispatch(input)
+    }
+
+    fn complete(&self, _: AdapterCall) -> PreparedCompletion<'_> {
+        panic!("the agent loop must consume the model stream")
+    }
+}
 
 impl<F> LlmRuntimeApi for TestModel<F>
 where
@@ -28,7 +91,7 @@ where
                     max_attempts: NonZeroU32::MIN,
                 },
                 None,
-                dispatch,
+                AgentModelBackend(Mutex::new(Some(dispatch))),
             ))
         })
     }
@@ -51,6 +114,7 @@ where
 
 pub fn text_reply(text: String) -> Chunk {
     Chunk::Finish(Ok(ModelReply {
+        message_id: None,
         content: vec![ContentBlock::Text {
             text,
             citations: None,

@@ -421,6 +421,7 @@ pub fn tool_block(id: &str, text: &str) -> ContentBlock {
 
 pub fn reply(content: Vec<ContentBlock>, input_tokens: u64) -> Chunk {
     Chunk::Finish(Ok(ModelReply {
+        message_id: None,
         content,
         finish: StopReason::EndTurn,
         usage: ModelUsage {

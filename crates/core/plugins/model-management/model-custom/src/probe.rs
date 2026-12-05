@@ -3,8 +3,8 @@
 use crate::CustomModels;
 use core_contracts::{CancellationToken, ModelProviderInfo, PublicModelError};
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
-    MessageContent, ModelTargetOptions, PrepareCallOptions, Role,
+    AdapterMessage, CallControls, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
+    MessageContent, ModelRequest, ModelTargetOptions, PrepareCallOptions, Role,
 };
 use std::time::{Duration, Instant};
 
@@ -51,6 +51,8 @@ impl CustomModels {
         let started = Instant::now();
         let runtime = runtime(started + Duration::from_secs(30))
             .map_err(|_| ProbeError::Failed("model is unavailable"))?;
+        let mut controls = CallControls::default();
+        controls.max_output_tokens_override = Some(PROBE_TOKEN_BUDGET);
         let prepared = runtime
             .prepare_call(
                 Some(PrepareCallOptions {
@@ -58,33 +60,23 @@ impl CustomModels {
                         route: Some(provider_id),
                         model_id: Some(model_id),
                     }),
-                    controls: None,
+                    controls: Some(controls),
                 }),
                 None,
             )
             .await
             .map_err(|_| ProbeError::Failed("model is unavailable"))?;
-        let mut params = CallParams::default();
-        params.max_tokens = Some(PROBE_TOKEN_BUDGET);
-        let reply = prepared
-            .complete(AdapterCall {
-                messages: vec![AdapterMessage {
-                    role: Role::User,
-                    content: MessageContent::Text("Say 'Hello!' in exactly one word.".into()),
-                }],
-                system: Vec::new(),
-                tools: Vec::new(),
-                params,
-                metadata: Default::default(),
-                purpose: CallPurpose::Probe,
-                budget: None,
-                task_budget: None,
-                signal: CancellationToken::new(),
-            })
-            .await
-            .map_err(|error| {
-                ProbeError::CallFailed(error.into_kernel_failure().to_public_error())
-            })?;
+        let mut input = ModelRequest::new(
+            vec![AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text("Say 'Hello!' in exactly one word.".into()),
+            }],
+            CancellationToken::new(),
+        );
+        input.purpose = CallPurpose::Probe;
+        let reply = prepared.complete_request(input).await.map_err(|error| {
+            ProbeError::CallFailed(error.into_kernel_failure().to_public_error())
+        })?;
         match reply.content.as_slice() {
             [ContentBlock::Text { text, .. }] if !text.trim().is_empty() => Ok(ProbeReply {
                 text: text.trim().to_owned(),

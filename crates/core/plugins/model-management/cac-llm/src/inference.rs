@@ -269,6 +269,24 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 return Err(CoreError::Timeout);
             }
             let options = options.unwrap_or_default();
+            let controls = options.controls.unwrap_or_default();
+            if controls.tool_choice.is_some() {
+                return Err(CoreError::Unavailable {
+                    code: "TOOL_CHOICE_UNSUPPORTED",
+                });
+            }
+            if controls.output_format.is_some() {
+                return Err(CoreError::Unavailable {
+                    code: "OUTPUT_FORMAT_UNSUPPORTED",
+                });
+            }
+            if controls.max_output_tokens_override == Some(0)
+                || controls.stop.as_ref().is_some_and(|sequences| {
+                    sequences.is_empty() || sequences.iter().any(String::is_empty)
+                })
+            {
+                return Err(CoreError::InvalidConfig);
+            }
             let (route, budget) = match &self.source {
                 RouteSource::Catalog(scope) => {
                     let model = scope.target(options.target, &self.context)?;
@@ -293,9 +311,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     code: PROTOCOL_PROFILE_UNREGISTERED,
                 });
             }
-            let controls = options.controls.unwrap_or_default();
-            if controls.max_output_tokens_override == Some(0) {
-                return Err(CoreError::InvalidConfig);
+            if controls.stop.is_some() && !route.supports_stop_sequences() {
+                return Err(CoreError::Unavailable {
+                    code: "STOP_SEQUENCES_UNSUPPORTED",
+                });
             }
             let model = route.model_ref().clone();
             let context = self.context.clone();
@@ -307,6 +326,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 RetryHint {
                     max_attempts: route.retry_max_attempts(),
                 },
+                route.publication_revision(),
                 move |call| stream_route(route, model, context, signal, controls, call, budget),
             ))
         })
@@ -428,7 +448,7 @@ fn stream_route(
                 .map(|(window, input)| window.saturating_sub(input));
             RequestOverrides::from_call(&controls, &params, remaining_context_tokens)
         } else {
-            RequestOverrides::default()
+            RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
         for control in unsupported_controls(&call, &controls, supports_controls) {
             yield Chunk::Extension {
@@ -457,6 +477,8 @@ fn stream_route(
             let input_signal = call.signal.clone();
             let generation = route.publication_revision();
             let mut route = route;
+            let mut call = call;
+            call.params.max_tokens = controls.max_output_tokens_override.or(call.params.max_tokens);
             let mut source = match route.dispatch_structured(call, context.clone(), output_limit.map_or(u64::MAX, u64::from)) {
                 Ok(source) => source,
                 Err(error) => {
@@ -513,6 +535,7 @@ fn stream_route(
                         .then(|| model.model_id.clone());
                     yield Chunk::BlockStart(BlockHeader {
                         attempt_id: 1,
+                        message_id: None,
                         model_request_id: header.message_id,
                         generation,
                         resolved_model_id,
@@ -773,15 +796,17 @@ fn unsupported_controls(
             controls.enable_prompt_caching || controls.skip_cache_write,
             "prompt_caching",
         ),
-        (controls.tool_choice.is_some(), "tool_choice"),
-        (controls.output_format.is_some(), "output_format"),
         (controls.speed.is_some(), "speed"),
         (controls.transport != TransportPreference::Auto, "transport"),
         (
-            call.params.temperature.is_some() && !supports_controls,
+            (controls.temperature.is_some() || call.params.temperature.is_some())
+                && !supports_controls,
             "temperature",
         ),
-        (call.params.top_p.is_some() && !supports_controls, "top_p"),
+        (
+            (controls.top_p.is_some() || call.params.top_p.is_some()) && !supports_controls,
+            "top_p",
+        ),
         (
             call.params.reasoning_effort_override.is_some() && !supports_controls,
             "reasoning_effort_override",
@@ -829,6 +854,7 @@ fn domain_reply(reply: core_contracts::ModelReply) -> ModelReply {
         ),
     };
     ModelReply {
+        message_id: None,
         content: vec![block],
         usage: reply.usage,
         finish,

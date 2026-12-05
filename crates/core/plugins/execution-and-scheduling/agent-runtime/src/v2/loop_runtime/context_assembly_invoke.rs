@@ -9,8 +9,7 @@ use context_management_contracts::{
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::ModelRef;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, MessageContent, Role,
-    SystemBlock,
+    AdapterMessage, ContentBlock, MessageContent, ModelRequest, Role, SystemBlock,
 };
 
 impl LoopEngine {
@@ -94,25 +93,11 @@ impl LoopEngine {
             messages
         });
         let messages = messages.iter().chain(&ctx.model_history).cloned().collect();
-        let mut metadata = model_access_contracts::inference::CallMetadata::default();
-        metadata.query_source = Some(query_source.into());
-        let mut params = CallParams::default();
-        params.max_tokens = agent
-            .model
-            .as_ref()
-            .and_then(|model| model.max_tokens)
-            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
-        ctx.current_turn.request = Some(AdapterCall {
-            messages,
-            system,
-            tools,
-            metadata,
-            signal,
-            params,
-            purpose: CallPurpose::Primary,
-            budget: None,
-            task_budget: None,
-        });
+        let mut request = ModelRequest::new(messages, signal);
+        request.system = system;
+        request.tools = tools;
+        request.metadata.query_source = Some(query_source.into());
+        ctx.current_turn.request = Some(request);
         Ok(())
     }
 
