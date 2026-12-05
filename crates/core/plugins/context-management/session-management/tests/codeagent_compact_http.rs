@@ -142,6 +142,7 @@ async fn compact_plugin_registers_summarize_routes() {
 
     let (_runtime, root) = support::runtime();
     let session = Arc::new(support::FakeSession::new());
+    let session_state = Arc::clone(&session);
     let session_id = SessionId::from("session");
     session.register(&session_id);
     session.set_messages(vec![
@@ -197,6 +198,13 @@ async fn compact_plugin_registers_summarize_routes() {
     let body = response.into_body().collect().await.unwrap().to_bytes();
     let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
     assert_eq!(body["summaryText"], "summary text", "{body}");
+    let messages = session_state.messages_snapshot();
+    assert_eq!(messages.len(), 2, "summarize must commit");
+    assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
+    assert_eq!(messages[1].kind, MessageKind::Conversation);
+    assert!(
+        matches!(&messages[1].content[0], MessageBlock::Text(text) if text == "Compact summary\nsummary text")
+    );
 
     let router = routes
         .router(Method::POST, "/api/v1/session/{session_id}/summarize")

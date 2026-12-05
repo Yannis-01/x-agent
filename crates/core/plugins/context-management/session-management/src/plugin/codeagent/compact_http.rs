@@ -8,8 +8,9 @@ use agent_plugin_http::{Json, Method, Path};
 use axum::response::IntoResponse;
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::MessageId;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session_management::compact::{
-    CompactApi, CompactDirection, CompactError, CompactRequest, CompactTrigger,
+    CompactDirection, CompactRequest, CompactTrigger, CompactionFailure,
 };
 use context_management_contracts::session_management::service::compact::CompactService;
 use core_contracts::{ModelRef, SessionId};
@@ -28,13 +29,16 @@ pub(super) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &agent_plugin_http::HttpRegistrar,
     compact: Arc<CompactService>,
+    sessions: cordis_plugin_sdk::ServiceRef<SessionService>,
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, SUMMARIZE_V1_PATH, {
         let compact = compact.clone();
+        let sessions = sessions.clone();
         move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
             let compact = compact.clone();
+            let sessions = sessions.clone();
             async move {
-                summarize(compact, session_id, body)
+                summarize(compact, sessions, session_id, body)
                     .await
                     .map(|_| Json(true))
                     .map_err(error_response)
@@ -42,10 +46,12 @@ pub(super) fn register(
         }
     })?;
     http.register(ctx, Method::POST, SUMMARIZE_V2_PATH, {
+        let sessions = sessions;
         move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
             let compact = compact.clone();
+            let sessions = sessions.clone();
             async move {
-                summarize(compact, session_id, body)
+                summarize(compact, sessions, session_id, body)
                     .await
                     .map(Json)
                     .map_err(error_response)
@@ -57,6 +63,7 @@ pub(super) fn register(
 
 async fn summarize(
     compact: Arc<CompactService>,
+    sessions: cordis_plugin_sdk::ServiceRef<SessionService>,
     session_id: String,
     body: SessionSummarizeBody,
 ) -> Result<SessionSummarizeResponse, Box<ErrorResponse>> {
@@ -79,11 +86,51 @@ async fn summarize(
         cancellation: CancellationToken::new(),
     };
     let session_id = SessionId::from(session_id);
-    let summary = compact
+    let committed = compact
         .api
-        .generate_summary(&session_id, request)
+        .request_compaction(&session_id, request)
         .await
-        .map_err(compact_error)?;
+        .map_err(compaction_failure)?;
+    let summary_id = format!("compact-summary-{}", committed.operation_id);
+    let sid = session_id.clone();
+    let view = sessions
+        .call(move |service, _| service.api.get_session_messages(&sid, None))
+        .map_err(|error| {
+            Box::new(problem(
+                "internal",
+                &format!("session read failed: {error}"),
+                false,
+            ))
+        })?
+        .map_err(|error| {
+            Box::new(problem(
+                "internal",
+                &format!("session read failed: {error:?}"),
+                false,
+            ))
+        })?;
+    let summary = view
+        .messages
+        .into_iter()
+        .find(|message| message.id.0 == summary_id)
+        .and_then(|message| {
+            message.content.into_iter().find_map(|block| match block {
+                context_management_contracts::session::MessageBlock::Text(text) => Some(text),
+                _ => None,
+            })
+        })
+        .map(|text| {
+            text.strip_prefix("Compact summary\n")
+                .unwrap_or(text.as_str())
+                .to_owned()
+        })
+        .ok_or_else(|| {
+            Box::new(problem(
+                "internal",
+                "compaction summary was not persisted",
+                false,
+            ))
+        })?;
     Ok(SessionSummarizeResponse {
         result: SessionSummarizeResponseResult::Ok,
         reason: None,
@@ -132,46 +179,26 @@ fn error_response(error: Box<ErrorResponse>) -> axum::response::Response {
     (status, Json(error)).into_response()
 }
 
-fn compact_error(error: CompactError) -> Box<ErrorResponse> {
-    let (code, detail, retryable, status): (&str, String, bool, u16) = match error {
-        CompactError::NotEnoughMessages => (
-            "validation",
-            "not enough messages to compact".to_owned(),
-            false,
-            400,
-        ),
-        CompactError::PromptTooLong => (
-            "validation",
-            "conversation is too large to summarize".to_owned(),
-            false,
-            413,
-        ),
-        CompactError::Aborted => (
-            "conflict",
-            "compaction was cancelled".to_owned(),
-            false,
-            409,
-        ),
-        CompactError::DeadlineExceeded => ("timeout", "compaction timed out".to_owned(), true, 504),
-        CompactError::RevisionConflict => (
-            "conflict",
-            "session changed while compacting".to_owned(),
-            true,
-            409,
-        ),
-        CompactError::ValidationFailed(detail) => ("validation", detail, false, 400),
-        CompactError::Engine(detail) if detail.contains("SessionNotFound") => {
-            ("not_found", "session not found".to_owned(), false, 404)
+fn compaction_failure(failure: CompactionFailure) -> Box<ErrorResponse> {
+    match failure {
+        CompactionFailure::Aborted { .. } => {
+            Box::new(problem("conflict", "compaction was cancelled", false).with_status(409u16))
         }
-        CompactError::Engine(detail) => (
-            "internal",
-            format!("compaction failed: {detail}"),
-            false,
-            500,
-        ),
-        CompactError::EngineAlreadyRegistered => {
-            ("internal", "compaction engine unavailable".to_owned(), false, 500)
+        CompactionFailure::Failed { error, .. } if error.contains("SessionNotFound") => {
+            Box::new(problem("not_found", "session not found", false).with_status(404u16))
         }
-    };
-    Box::new(problem(code, &detail, retryable).with_status(status))
+        CompactionFailure::Failed { error, .. }
+            if error.contains("NotEnoughMessages") || error.contains("ValidationFailed") =>
+        {
+            Box::new(problem("validation", &error, false).with_status(400u16))
+        }
+        CompactionFailure::Failed { error, .. } if error.contains("RevisionConflict") => {
+            Box::new(
+                problem("conflict", "session changed while compacting", true).with_status(409u16),
+            )
+        }
+        CompactionFailure::Failed { error, .. } => Box::new(
+            problem("internal", &format!("compaction failed: {error}"), false).with_status(500u16),
+        ),
+    }
 }

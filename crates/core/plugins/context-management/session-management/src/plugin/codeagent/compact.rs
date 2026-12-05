@@ -52,7 +52,8 @@ impl Plugin for CompactPlugin {
             .map_err(io::Error::other)?;
         if let Ok(http) = context.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&context)?;
-            super::compact_http::register(&context, &registrar, compact)?;
+            let sessions = context.get::<SessionService>().map_err(io::Error::other)?;
+            super::compact_http::register(&context, &registrar, compact, sessions)?;
         }
         Ok(())
     }
