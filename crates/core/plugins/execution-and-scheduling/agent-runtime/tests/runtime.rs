@@ -45,7 +45,7 @@ async fn queued_run_uses_context_and_model_services() {
     publish_context(&host, session_context.clone()).await;
     publish_model(&host, model).await;
     let context = host.context();
-    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     let receipt = runtime
         .api
@@ -77,7 +77,7 @@ async fn queued_run_without_llm_service_finishes_without_submission() {
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_context(&host, TestContext::default()).await;
     let context = host.context();
-    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     let receipt = runtime
         .api
@@ -134,7 +134,7 @@ async fn model_target_is_sent_only_for_a_specified_model() {
     publish_context(&host, TestContext::default()).await;
     publish_model(&host, model).await;
     let context = host.context();
-    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
 
     let unspecified = runtime
@@ -204,7 +204,7 @@ async fn unset_agent_type_is_accepted_as_an_empty_label() {
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_context(&host, TestContext::default()).await;
     let context = host.context();
-    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     let mut request = request("empty-agent-type", "hello");
     request.agent_options.agent_type = String::new();
@@ -239,7 +239,7 @@ async fn wait_submission_on_the_api_delivers_the_report_without_a_handle() {
     publish_context(&host, TestContext::default()).await;
     publish_model(&host, model).await;
     let context = host.context();
-    let _activation = context.plugin(AgentRuntimePlugin, ()).await.unwrap();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     let session = SessionId::from("wait-session");
     let receipt = runtime

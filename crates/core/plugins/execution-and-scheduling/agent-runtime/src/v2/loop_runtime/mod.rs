@@ -13,6 +13,7 @@ mod phases;
 mod session_append_invoke;
 mod stop_state;
 mod tool_execution_invoke;
+mod tool_runtime;
 
 pub use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, LoopLimits, LoopPayload, LoopTurn, Phase, PhaseResult,

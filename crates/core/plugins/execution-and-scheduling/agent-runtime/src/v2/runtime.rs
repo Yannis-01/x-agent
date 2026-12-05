@@ -29,6 +29,7 @@ use std::sync::{
     atomic::{AtomicU64, Ordering},
 };
 use tokio::{sync::watch, time::timeout};
+use tool_execution_contracts::ToolAuthority;
 
 /// 单调分配运行时标识，区分同一进程内不同的插件代次。
 static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
@@ -49,8 +50,11 @@ impl AgentRuntime<DefaultLoopFactory> {
     /// 由插件入口调用：建立唯一调度服务并登记代次清理，返回可发布到 Cordis 的 Runtime。
     ///
     /// Loop 通过 `ctx` 查找阶段服务，限额使用默认配置；需要替换执行侧时使用 `with_controller` 注入自定义调度服务。
-    pub fn new(ctx: PluginRunContext) -> Result<Self, AgentError> {
-        let controller = Arc::new(AgentRuntimeController::init(ctx.clone())?);
+    pub fn new(
+        ctx: PluginRunContext,
+        tool_authority: Option<Arc<ToolAuthority>>,
+    ) -> Result<Self, AgentError> {
+        let controller = Arc::new(AgentRuntimeController::init(ctx.clone(), tool_authority)?);
         Self::with_controller(ctx, controller)
     }
 }

@@ -25,7 +25,7 @@ impl AgentRuntimePlugin {
     /// 在目标上下文激活插件，返回此代次的控制句柄。
     pub async fn activate(self, context: &Context) -> io::Result<Activation> {
         context
-            .plugin(self, ())
+            .plugin(self, None)
             .await
             .map(Activation)
             .map_err(io::Error::other)

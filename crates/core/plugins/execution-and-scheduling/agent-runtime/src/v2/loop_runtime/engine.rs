@@ -12,6 +12,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
 use cordis_plugin_sdk::PluginRunContext;
 use std::sync::Arc;
+use tool_execution_contracts::ToolAuthority;
 
 /// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
 #[derive(Clone)]
@@ -21,6 +22,8 @@ pub struct LoopEngine {
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     pub(super) plugin_ctx: Option<PluginRunContext>,
     pub(super) conversation_history: Option<ConversationHistory>,
+    /// Loop 自己的权限签发者；工具目录查询与调用按它的根作用域发起。
+    pub(super) tool_authority: Arc<ToolAuthority>,
 }
 impl Default for LoopEngine {
     fn default() -> Self {
@@ -29,11 +32,13 @@ impl Default for LoopEngine {
 }
 impl LoopEngine {
     pub fn new() -> Self {
+        let tool_authority = Arc::new(ToolAuthority::new());
         Self {
             extensions: Vec::new(),
             limits: LoopLimits::default(),
             plugin_ctx: None,
             conversation_history: None,
+            tool_authority,
         }
     }
     /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
@@ -49,6 +54,11 @@ impl LoopEngine {
     }
     pub(crate) fn with_conversation_history(mut self, history: ConversationHistory) -> Self {
         self.conversation_history = Some(history);
+        self
+    }
+    /// 绑定宿主签发的工具权限域；工具目录查询与调用都按它发起。
+    pub(crate) fn with_tool_authority(mut self, authority: Arc<ToolAuthority>) -> Self {
+        self.tool_authority = authority;
         self
     }
     /// 绑定 Loop 所处 Cordis 宿主的运行上下文；之后创建的每个句柄都携带它。

@@ -235,6 +235,35 @@ async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
     )));
 }
 
+#[tokio::test]
+async fn tool_policy_removes_git_bash_from_the_offered_tools() {
+    let model = TestModel(|_| {
+        Ok(prepared(|call| {
+            // The policy denies git-bash, so the model must not see it in the tool list.
+            assert!(call.tools.iter().all(|tool| tool.name != "git-bash"));
+            stream::iter([final_answer()]).boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let mut agent_context =
+        agent_runtime_contracts::execution_and_scheduling::AgentContext::default();
+    agent_context.tool_policy = Some(ToolPolicy {
+        allow: None,
+        deny: vec!["git-bash".into()],
+    });
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(LoopInput {
+            agent_context: Arc::new(agent_context),
+            ..input()
+        })
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.reply.as_deref(), Some("done"));
+}
+
 /// 工具请求不可执行时仍然正常结算工具阶段。
 #[tokio::test]
 async fn rejected_tool_requests_are_recorded_for_the_turn() {
