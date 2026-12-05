@@ -6,7 +6,7 @@
 //! 未带 token 的请求被宿主拒绝。
 
 use core_bootstrap::LocalService;
-use core_wire::responses::session::SessionContextResponse;
+use core_wire::responses::session::{MessageWithPartsArrayWithCursor, Session, SessionContextResponse};
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
@@ -103,7 +103,8 @@ async fn session_and_context_endpoints_follow_the_api_design() {
 
     let (status, messages) = request(address, "GET", &format!("{session}/message"), None, Some(AUTH)).await;
     assert_eq!(status, 200, "{messages}");
-    assert!(messages.is_array(), "{messages}");
+    assert!(messages.get("data").is_some(), "{messages}");
+    assert!(messages.get("cursor").is_some(), "{messages}");
 
     let (status, context) = request(address, "GET", &format!("{session}/context"), None, Some(AUTH)).await;
     assert_eq!(status, 200, "{context}");
@@ -159,6 +160,74 @@ async fn the_context_response_matches_the_core_wire_contract() {
         assert!(decoded.skills.is_some(), "{body}");
         assert!(decoded.message_breakdown.is_some(), "{body}");
         assert!(decoded.api_usage.is_some(), "{body}");
+    }
+
+    stop_server(stop, server).await;
+}
+
+/// 会话端点的响应必须能按 `core-openapi` 的结构解码：创建、列出、查询都是 `Session`，读取消息
+/// 是 `MessageWithPartsArrayWithCursor`。这些结构启用了 `deny_unknown_fields`，字段名或嵌套结构
+/// 有偏差都会解码失败。
+#[tokio::test]
+async fn the_session_responses_match_the_core_wire_contract() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+    let ids = [
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0",
+        "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f2",
+    ];
+
+    for (index, prefix) in ["/api/v1", "/api/v2"].iter().enumerate() {
+        let id = ids[index];
+        let (status, created) = request(
+            address,
+            "POST",
+            &format!("{prefix}/session"),
+            Some(json!({ "sessionId": id })),
+            Some(AUTH),
+        )
+        .await;
+        assert_eq!(status, 200, "{prefix} create: {created}");
+        let created: Session = serde_json::from_value(created.clone())
+            .unwrap_or_else(|error| panic!("{prefix} create: {error}\n{created}"));
+        assert_eq!(created.id, id);
+
+        let (status, listed) = request(
+            address,
+            "GET",
+            &format!("{prefix}/session"),
+            None,
+            Some(AUTH),
+        )
+        .await;
+        assert_eq!(status, 200, "{prefix} list: {listed}");
+        let sessions: Vec<Session> = serde_json::from_value(listed.clone())
+            .unwrap_or_else(|error| panic!("{prefix} list: {error}\n{listed}"));
+        assert!(sessions.iter().any(|session| session.id == id), "{listed}");
+
+        let session_path = format!("{prefix}/session/{id}");
+        let (status, fetched) = request(address, "GET", &session_path, None, Some(AUTH)).await;
+        assert_eq!(status, 200, "{prefix} get: {fetched}");
+        let fetched: Session = serde_json::from_value(fetched.clone())
+            .unwrap_or_else(|error| panic!("{prefix} get: {error}\n{fetched}"));
+        assert_eq!(fetched.id, id);
+
+        let (status, messages) = request(
+            address,
+            "GET",
+            &format!("{session_path}/message"),
+            None,
+            Some(AUTH),
+        )
+        .await;
+        assert_eq!(status, 200, "{prefix} messages: {messages}");
+        let messages: MessageWithPartsArrayWithCursor = serde_json::from_value(messages.clone())
+            .unwrap_or_else(|error| panic!("{prefix} messages: {error}\n{messages}"));
+        assert!(messages.data.is_empty(), "{messages:?}");
+
+        let (status, deleted) = request(address, "DELETE", &session_path, None, Some(AUTH)).await;
+        assert_eq!(status, 200, "{prefix} delete: {deleted}");
+        assert_eq!(deleted, Value::Bool(true), "{deleted}");
     }
 
     stop_server(stop, server).await;
@@ -238,7 +307,7 @@ async fn the_v2_paths_serve_the_same_session_endpoints() {
     .await;
     assert_eq!(status, 200, "{messages}");
     assert!(
-        messages.as_array().is_some_and(|items| items.is_empty()),
+        messages["data"].as_array().is_some_and(|items| items.is_empty()),
         "{messages}"
     );
 

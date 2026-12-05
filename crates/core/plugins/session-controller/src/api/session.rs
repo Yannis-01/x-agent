@@ -1,56 +1,29 @@
-//! 会话的 HTTP 端点，按对外 API 设计实现：列出、创建、查询、删除会话与读取消息。
+//! 会话的创建端点，按对外 API 设计实现。
 //!
 //! 会话本身由会话插件提供（`SessionService`），这里只负责接口。创建请求里的参数（例如
 //! `title`）属于接口层的约定：会话插件不解释它们，只把它们原样放进 `session/created` 事件，
-//! 由订阅方（例如 session-meta）取用。
+//! 由订阅方（例如 session-meta）取用。会话的其余端点留在会话插件里。
 //!
-//! 契约里的会话与消息类型是进程内结构，不是传输类型；这里按对外 API 的字段名投影为 JSON。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
-use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
+use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Query};
+use context_management_contracts::parse_permission_mode;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::session::SessionScope;
-use context_management_contracts::session::{
-    CreateSessionParams, ListSessionsParams, Message, MessageBlock, MessageRole, SessionError,
-    SessionResponse,
-};
+use context_management_contracts::session::{CreateSessionParams, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
-use context_management_contracts::{parse_permission_mode, validate_session_id};
 use core_contracts::SessionId;
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, sync::Arc};
 
-/// 注册的 API 版本前缀。两个版本的会话端点参数与响应格式相同（见 `core-openapi` 的 v1/v2
-/// 定义），这里为同一组处理各注册一次。
+/// 创建会话的 V1 与 V2 路径，处理相同。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 
-/// `GET /session` 与 `POST /session` 的 query param；字段名与对外 API 一致。
+/// `POST /session` 的 query param；字段名与对外 API 一致。
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct SessionQuery {
     directory: Option<String>,
     workspace: Option<String>,
-}
-
-/// `GET /session` 的其余筛选与分页参数，全部可选。
-#[derive(Default, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ListQuery {
-    #[serde(flatten)]
-    common: SessionQuery,
-    scope: Option<String>,
-    path: Option<String>,
-    roots: Option<bool>,
-    start: Option<u64>,
-    end: Option<u64>,
-    search: Option<String>,
-    limit: Option<usize>,
-    #[serde(default)]
-    offset: Option<usize>,
-    include_worktrees: Option<bool>,
-    exclude_current_session: Option<bool>,
-    exclude_team: Option<bool>,
-    include_archived: Option<bool>,
 }
 
 /// `POST /session` 的 body；字段名与对外 API 一致，全部可选。
@@ -71,8 +44,7 @@ struct CreateBody {
     dispose_session_id: Option<String>,
 }
 
-/// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、创建、查询、删除会话与读取消息，V1 与
-/// V2 各注册一次，处理相同。
+/// 把创建会话的端点注册到当前运行代次的 HTTP 路由上，V1 与 V2 各注册一次。
 pub fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
@@ -80,15 +52,6 @@ pub fn register(
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let collection = format!("{prefix}/session");
-        let by_id = format!("{prefix}/session/{{session_id}}");
-        let message_path = format!("{prefix}/session/{{session_id}}/message");
-        http.register(ctx, Method::GET, &collection, {
-            let sessions = Arc::clone(&sessions);
-            move |Query(query): Query<ListQuery>| {
-                let sessions = Arc::clone(&sessions);
-                async move { list(&sessions, query).await }
-            }
-        })?;
         // 请求体先按原始 JSON 接收：其中的参数要原样转交给 `session/created` 的订阅方，然后再
         // 按接口约定解析。
         http.register(ctx, Method::POST, &collection, {
@@ -98,62 +61,8 @@ pub fn register(
                 async move { create(&sessions, query, body).await }
             }
         })?;
-        http.register(ctx, Method::GET, &by_id, {
-            let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                async move { get(&sessions, session_id).await }
-            }
-        })?;
-        http.register(ctx, Method::DELETE, &by_id, {
-            let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                async move { delete(&sessions, session_id).await }
-            }
-        })?;
-        http.register(ctx, Method::GET, &message_path, {
-            let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                async move { messages(&sessions, session_id).await }
-            }
-        })?;
     }
     Ok(())
-}
-
-async fn list(
-    sessions: &SessionService,
-    query: ListQuery,
-) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    let scope = match query.scope.as_deref() {
-        None | Some("") => None,
-        Some("project") => Some(SessionScope::Project),
-        Some("all") => Some(SessionScope::All),
-        Some(_) => return Err(invalid_request("scope must be one of: project, all")),
-    };
-    let items = sessions
-        .api
-        .list_sessions(ListSessionsParams {
-            directory: query.common.directory.map(Into::into),
-            workspace_id: query.common.workspace.map(Into::into),
-            scope,
-            path: query.path.map(Into::into),
-            roots: query.roots,
-            start: query.start,
-            end: query.end,
-            search: query.search,
-            limit: query.limit,
-            offset: query.offset,
-            include_worktrees: query.include_worktrees,
-            exclude_current_session: query.exclude_current_session,
-            exclude_team: query.exclude_team,
-            include_archived: query.include_archived,
-        })
-        .await
-        .map_err(session_error)?;
-    Ok(Json(items.iter().map(session_json).collect()))
 }
 
 /// 创建会话。请求体里的全部参数原样转交给 `session/created` 的订阅方（键是请求里的字段
@@ -220,71 +129,6 @@ async fn create(
     Ok(Json(response))
 }
 
-async fn get(
-    sessions: &SessionService,
-    session_id: String,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Err(error) = check_session_id(&session_id) {
-        return Err(error);
-    }
-    let response = sessions
-        .api
-        .get_session(&SessionId::from(session_id))
-        .await
-        .map_err(session_error)?;
-    Ok(Json(session_json(&response)))
-}
-
-/// 删除会话：关闭它，再删除它的元数据与转录文件。
-async fn delete(sessions: &SessionService, session_id: String) -> Result<Json<bool>, ApiError> {
-    if let Err(error) = check_session_id(&session_id) {
-        return Err(error);
-    }
-    let session_id = SessionId::from(session_id);
-    sessions
-        .api
-        .delete_session(&session_id)
-        .await
-        .map_err(session_error)?;
-    Ok(Json(true))
-}
-
-/// 读取会话消息。会话未登记（例如进程重启后尚未加载，或已被关闭）时先从转录恢复：
-/// 它仍出现在会话列表与详情里，消息不应因此读不到。没有可恢复的转录时仍是 404。
-async fn messages(
-    sessions: &SessionService,
-    session_id: String,
-) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    check_session_id(&session_id)?;
-    let session_id = SessionId::from(session_id);
-    let view = match sessions.api.get_session_messages(&session_id, None) {
-        Ok(view) => view,
-        Err(SessionError::NotFound) => {
-            sessions
-                .api
-                .open_session(&session_id, None)
-                .await
-                .map_err(session_error)?;
-            sessions
-                .api
-                .get_session_messages(&session_id, None)
-                .map_err(session_error)?
-        }
-        Err(error) => return Err(session_error(error)),
-    };
-    Ok(Json(view.messages.iter().map(message_json).collect()))
-}
-
-/// 转录存储只接受 UUID 形状的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
-/// 以免被存储层报成“后端不可用”。
-fn check_session_id(session_id: &str) -> Result<(), ApiError> {
-    if validate_session_id(&SessionId::from(session_id.to_owned())).is_ok() {
-        Ok(())
-    } else {
-        Err(invalid_request("invalid session id"))
-    }
-}
-
 fn invalid_request(message: &str) -> ApiError {
     ApiError::invalid_request("session.invalid_request", message)
 }
@@ -298,7 +142,10 @@ fn session_error(error: SessionError) -> ApiError {
         SessionError::Transcript(TranscriptError::BackendUnavailable { session_id }) => {
             // 存储层用 `BackendUnavailable` 同时表示“ID 非法”和“后端未注册”；ID 非法属于入参问题。
             if session_id.is_empty()
-                || validate_session_id(&SessionId::from(session_id.clone())).is_err()
+                || context_management_contracts::validate_session_id(&SessionId::from(
+                    session_id.clone(),
+                ))
+                .is_err()
             {
                 ApiError::invalid_request("session.invalid_request", "invalid session id")
             } else {
@@ -315,72 +162,32 @@ fn session_error(error: SessionError) -> ApiError {
 
 fn session_json(item: &SessionResponse) -> serde_json::Value {
     let time = &item.info.time;
-    serde_json::json!({
+    // 契约的 time 只有 created/updated/compacting/archived，且都是数字；内部 archived 是时间
+    // 字符串，类型对不上，不输出。
+    let mut time_json = serde_json::json!({
+        "created": time.created.map(|millis| millis as f64).unwrap_or_default(),
+    });
+    if let Some(updated) = time.updated {
+        time_json["updated"] = serde_json::json!(updated as f64);
+    }
+    let mut value = serde_json::json!({
         "id": item.info.id.to_string(),
-        "directory": item.info.directory,
+        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
+        "slug": item.info.id.to_string(),
+        "directory": item.info.directory.to_string_lossy(),
         "projectID": item.info.project_id,
-        "version": item.info.version,
-        "parentID": item.info.parent_id.as_ref().map(|id| id.to_string()),
-        "time": {
-            "created": time.created,
-            "updated": time.updated,
-            "archived": time.archived,
-        },
-        "title": item.title,
+        "version": item.info.version.clone().unwrap_or_default(),
+        "time": time_json,
+        // 契约的 title 是必填字符串。
+        "title": item.title.clone().unwrap_or_default(),
         "tag": item.tag,
         "metadata": item.metadata,
         "fileSize": item.file_size,
         "messageCount": item.message_count,
-    })
-}
-
-fn message_json(message: &Message) -> serde_json::Value {
-    serde_json::json!({
-        "id": message.id.0,
-        "uuid": message.uuid,
-        "role": role_name(message.role),
-        "kind": format!("{:?}", message.kind),
-        "content": message.content.iter().map(block_json).collect::<Vec<_>>(),
-        "timestamp": message.timestamp,
-        "modelResponseID": message.model_response_id,
-        "usage": message.usage,
-        "synthesized": message.synthesized,
-        "isApiError": message.is_api_error,
-        "stopReason": message.stop_reason,
-    })
-}
-
-fn role_name(role: MessageRole) -> &'static str {
-    match role {
-        MessageRole::System => "system",
-        MessageRole::User => "user",
-        MessageRole::Assistant => "assistant",
-        MessageRole::Tool => "tool",
+    });
+    // 契约用 `present` 解析可选字段，null 会被当成类型错误；没有父会话时省略这个键。
+    if let Some(parent) = item.info.parent_id.as_ref() {
+        value["parentID"] = serde_json::json!(parent.to_string());
     }
-}
-
-fn block_json(block: &MessageBlock) -> serde_json::Value {
-    match block {
-        MessageBlock::Text(text) => serde_json::json!({ "type": "text", "text": text }),
-        MessageBlock::Thinking(text) => serde_json::json!({ "type": "thinking", "text": text }),
-        MessageBlock::ToolUse { id, name, input } => {
-            serde_json::json!({ "type": "tool_use", "id": id.0, "name": name, "input": input })
-        }
-        MessageBlock::ToolResult {
-            tool_use_id,
-            content,
-            is_error,
-        } => serde_json::json!({
-            "type": "tool_result",
-            "toolUseID": tool_use_id.0,
-            "content": content,
-            "isError": is_error,
-        }),
-        MessageBlock::Image(value) => serde_json::json!({ "type": "image", "data": value }),
-        MessageBlock::Document(value) => serde_json::json!({ "type": "document", "data": value }),
-        MessageBlock::Attachment(value) => {
-            serde_json::json!({ "type": "attachment", "data": value })
-        }
-        MessageBlock::Extension(value) => serde_json::json!({ "type": "extension", "data": value }),
-    }
+    value
 }

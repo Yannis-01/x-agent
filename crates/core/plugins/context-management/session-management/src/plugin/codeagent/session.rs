@@ -27,6 +27,7 @@ use context_management_contracts::session::session::{
 };
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
 use context_management_contracts::transcript::service::TranscriptService;
+use core_runtime_services::http_server::HttpServerService;
 use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
@@ -35,6 +36,9 @@ use cordis_plugin_sdk::{
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
 
+#[path = "session_http.rs"]
+mod session_http;
+
 /// `session` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SessionPluginError {
@@ -42,6 +46,8 @@ pub enum SessionPluginError {
     Lookup(#[from] ServiceLookupError),
     #[error("session resource registration failed")]
     Resource(#[from] ResourceError),
+    #[error("session http endpoint registration failed")]
+    Http(#[from] std::io::Error),
     #[error("session plugin setup failed: {0}")]
     Setup(String),
 }
@@ -67,6 +73,7 @@ impl Plugin for SessionPlugin {
         InjectSpec::none()
             .require::<TranscriptService>()
             .require::<SessionMetaService>()
+            .optional::<HttpServerService>()
     }
 
     async fn apply(
@@ -88,6 +95,11 @@ impl Plugin for SessionPlugin {
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
+        // HTTP 服务可选：没有它时插件只提供会话服务。
+        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&ctx)?;
+            session_http::register(&ctx, &registrar, Arc::clone(&sessions))?;
+        }
         ctx.provide(sessions)?;
         Ok(())
     }
