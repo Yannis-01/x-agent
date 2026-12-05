@@ -504,7 +504,7 @@ async fn an_ai_title_is_announced_as_session_updated() {
 
     assert!(
         ai_title_update(&updates, &mounted.session).await.is_some(),
-        "AI 标题落盘后应发布 session.updated"
+        "AI 标题落盘后应发布 session/updated"
     );
     mounted.dispose().await;
 }

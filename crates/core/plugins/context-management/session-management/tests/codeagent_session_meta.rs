@@ -542,7 +542,7 @@ async fn restore_does_not_append_duplicate_metadata_events() {
     h.meta.on_state_restored(&h.sid()).await;
     assert_eq!(h.backend.entries(&h.sid()).len(), before);
     assert_eq!(h.metadata_entries().len(), 2);
-    // 恢复只发内部 resume，不发公共 session.updated。
+    // 恢复只发内部 resume，不发公共 `session/updated`。
     assert_eq!(h.port.updated.lock().unwrap().len(), updated_before);
     assert!(
         h.port
@@ -697,7 +697,7 @@ async fn internal_hooks_are_not_public_metadata_protocol() {
     assert!(hooks.iter().any(|line| line.starts_with("pre:")));
     assert!(hooks.iter().any(|line| line.starts_with("post:")));
     assert!(hooks.iter().any(|line| line.starts_with("resume:")));
-    // 公共通知只有一次 session.updated。
+    // 公共通知只有一次 `session/updated`。
     assert_eq!(h.port.updated.lock().unwrap().len(), 1);
 }
 

@@ -16,7 +16,7 @@ pub trait SessionEventSink: Send + Sync {
     /// **仅新建**：恢复（open/resume/fork 回读）不发布本事件，恢复侧的订阅方由
     /// [`Self::state_restored`] 驱动；否则元数据初值 hook 会在每次恢复时重跑。
     fn created(&self, payload: SessionCreatedPayload);
-    /// 转录恢复后、SessionStart hook 之前发布 `session/state_restored`。
+    /// 转录恢复后、SessionStart hook 之前发布 `session/state-restored`。
     fn state_restored(&self, payload: SessionStateRestoredPayload);
     /// 会话完成 dispose 后发布 `session/closed`。
     fn closed(&self, payload: SessionClosedPayload);
