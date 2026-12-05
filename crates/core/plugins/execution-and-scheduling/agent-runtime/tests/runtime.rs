@@ -887,3 +887,74 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
+
+/// 会话事件经 ctx.emit 发布：completed → state_changed → idle。
+#[tokio::test]
+async fn session_events_are_emitted_through_ctx() {
+    let test_context = support::context_test_context().await;
+    let seen = Arc::new(Mutex::new(
+        Vec::<(&'static str, Option<String>, String)>::new(),
+    ));
+    let mut guards = Vec::new();
+    macro_rules! listen {
+        ($event:ty, $name:literal, $session:expr, |$payload:ident| $detail:expr) => {{
+            let sink = seen.clone();
+            guards.push(
+                test_context
+                    .ctx
+                    .on(Listener::<$event>::sync(move |_, $payload| {
+                        sink.lock().unwrap().push(($name, $session, $detail));
+                        Ok(())
+                    }))
+                    .unwrap(),
+            );
+        }};
+    }
+    listen!(
+        SessionStateChangedEvent,
+        "session.state_changed",
+        Some(payload.properties.session_id.clone()),
+        |payload| format!("{:?}", payload.properties.state)
+    );
+    listen!(
+        SessionIdleEvent,
+        "session.idle",
+        Some(payload.properties.session_id.clone()),
+        |payload| payload.properties.session_id.clone()
+    );
+    listen!(
+        SessionCompletedEvent,
+        "session.completed",
+        Some(payload.properties.session_id.clone()),
+        |payload| format!(
+            "{}:{:?}",
+            payload.properties.prompt_id, payload.properties.reason
+        )
+    );
+    listen!(SessionErrorEvent, "session.error", None, |payload| format!(
+        "{:?}",
+        payload.properties.error
+    ));
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "events")).await.unwrap();
+    let run_id = match &receipt.disposition {
+        RunDisposition::Started { run_id } => run_id.clone(),
+        _ => panic!("the first prompt must start a run"),
+    };
+    let handle = runtime.get(&"s".into()).unwrap();
+    let control = calls.recv().await.unwrap();
+    control.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+
+    let recorded = seen.lock().unwrap().clone();
+    let names: Vec<&str> = recorded.iter().map(|(name, _, _)| *name).collect();
+    assert_eq!(
+        names,
+        ["session.completed", "session.state_changed", "session.idle"]
+    );
+    assert_eq!(recorded[0].2, format!("{run_id}:Variant1(Completed)"));
+    assert!(recorded[1].2.contains("Idle"));
+    assert_eq!(recorded[2].1.as_deref(), Some("s"));
+
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}

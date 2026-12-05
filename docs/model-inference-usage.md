@@ -25,15 +25,15 @@ Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，
 
 ## 模型调用方式
 
-模型目录装配完成后，Core 在 Cordis 发布 `core_runtime_services::llm::LlmRuntimeService`，服务名是 `codeagent.model.inference`。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。
-
-Cordis 按 Rust 服务类型匹配依赖。目录推理的调用方须注入上文所示的 Core 类型。Core 与 AgentLoop 若切换到契约仓的 `model_access_contracts::services::LlmRuntimeService`，须同步切换发布端和调用端。
+模型目录装配完成后，Core 在 Cordis 发布 `model_access_contracts::services::LlmRuntimeService`，服务名是 `codeagent.model.inference`。`core_runtime_services::llm::LlmRuntimeService` 是同一类型的重导出。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。
 
 ```rust
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CallContext, ModelRouteScope};
-use core_runtime_services::llm::LlmRuntimeService;
-use model_access_contracts::inference::{AdapterCall, ChunkStream, CoreError};
+use model_access_contracts::{
+    inference::{AdapterCall, ChunkStream, CoreError},
+    services::LlmRuntimeService,
+};
 
 async fn stream_model(
     context: &PluginRunContext,
@@ -152,7 +152,7 @@ async fn ask_for_assistance(
 
 ## AgentLoop 主流程
 
-`core-combine` 的内置 V2 Loop 通过 `codeagent.agent-runtime.llm` 读取宿主显式提供的模型。需要接入 `settings.json` 模型目录的插件按上文注入 `core_runtime_services::llm::LlmRuntimeService`，并使用可信调用上下文绑定模型。
+V2 AgentLoop 通过 `LlmRuntimeService` 绑定推理运行时，将实例配置的 `max_tokens` 放到 `prepare_call()` 的 `CallControls`，再调用 `prepared.stream(input)` 发出 `AdapterCall`。省略选模时，目录运行时解析当前作用域的默认模型。
 
 目录模式下，调度器读取该 Turn 已接纳的模型和 Provider 配置身份，在派发前复核绑定，并向 AgentLoop 提供绑定本轮 Provider 的模型运行时。路由退休、配置身份变化或绑定缺失时，派发链返回对应错误。
 

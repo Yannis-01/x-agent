@@ -469,6 +469,27 @@ trait ToolExecutionHandler: Send + Sync {
 
 没有 ToolCall 时仍执行 Tool Execution Phase，默认返回空结果。
 
+工具结果归集完成后，Loop 把本轮的每个工具结果写入会话：一个结果一条消息，角色为 `Tool`，内容是一个 `ToolResult` 块，`tool_use_id` 取对应 ToolCall 的 ID，写入顺序与调用顺序一致。写入规则见 [6.5 会话写入](#65-会话写入)。
+
+### 6.5 会话写入
+
+Loop 在三个时机把运行中产生的对话写回会话，都通过 `SessionService.append_message` 逐条追加：
+
+| 时机 | 写入内容 |
+|---|---|
+| 轮次循环开始前 | 本次运行的用户输入，一条 `User` 消息 |
+| Model Request 中每个内容块完成时 | 模型回复里已完成的思考、正文和工具调用，每个内容块一条 `Assistant` 消息 |
+| Tool Execution 归集结果后 | 本轮每个工具结果，一条 `Tool` 消息 |
+
+写入规则：
+
+- 会话服务未发布或未声明时不写入，运行照常进行。
+- 消息的 ID、UUID 和时间戳留空，由会话服务在写入时补全；Loop 不校验修订。
+- 工具结果只有 `Completed` 不标记为出错，`Failed`、`Rejected`、`Cancelled`、`Skipped` 和 `OutcomeUnknown` 都标记为 `is_error`。没有文字的结果按固定说明写入。
+- 写入失败时该阶段记为错误并结束本次运行：用户输入写入失败记在 Loop Start，模型回复块写入失败记在 Model Request，工具结果写入失败记在 Tool Execution。已经写入的消息不回滚。
+
+Loop 只决定“什么时候写入什么”。是否落盘、如何压缩和裁剪历史仍由会话模块负责，Finalize 不写入会话。
+
 ## 7. 普通 Phase 执行协议
 
 Context Assembly、Model Request 和 Tool Execution 使用统一协议：
@@ -1084,6 +1105,9 @@ Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_
 | Phase Waterfall Before 失败 | Handler 不执行，阶段记录为未执行和对应错误；After 仍被调用并看到“未执行”结果，写入的数据留在同一份 `LoopContext` 中 |
 | 工具等待反馈 | Loop 保持 Running，Action 由外部服务管理 |
 | 工具并发失败 | 所有结果槽位归集，按原始顺序返回 |
+| 工具结果写入会话 | Tool Execution 归集结果后，每个工具结果按调用顺序各写入一条 `Tool` 消息，紧跟在对应的工具调用之后 |
+| 工具结果写入失败 | 会话服务拒绝写入时，本轮在 Tool Execution 阶段记为出错，运行结果为 Failed；已写入的消息保留 |
+| 没有会话服务 | 用户输入、模型回复和工具结果都不写入，运行照常完成 |
 | 旧 Run 迟到结果 | 被 Runtime Supervisor 丢弃或记录为过期 |
 | Runtime Follow-up | 新建 RunId 和新的 Loop |
 | Steering 输入 | 由独立模块处理，Loop 不出现 Steering API |

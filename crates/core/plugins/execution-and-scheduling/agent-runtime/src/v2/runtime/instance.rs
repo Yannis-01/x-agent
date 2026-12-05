@@ -64,6 +64,8 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     pub state: Mutex<InstanceState<H>>,
     /// 状态机持久化状态的订阅通道；快照只在查询时组装，不由通道承载。
     pub state_updates: watch::Sender<AgentState>,
+    /// 事件 id 的实例内单调序号。
+    pub(super) event_seq: AtomicU64,
     worker_wakeup: Arc<Notify>,
     worker_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
@@ -150,16 +152,26 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     next_run_seq: 0,
                 }),
                 state_updates,
+                event_seq: AtomicU64::new(0),
                 worker_wakeup,
                 worker_task: AsyncMutex::new(Some(worker_task)),
             };
             // 构造完成即发布 create 事件；此刻还没有订阅者，事件属通知性质。
-            instance.emit_state_event(created.event, created_state, None);
+            events::emit(
+                &instance.ctx,
+                &instance.event_seq,
+                &instance.agent_context.identity,
+                &[events::RuntimeEvent::Agent {
+                    event: created.event,
+                    agent_state: created_state,
+                    run_id: None,
+                }],
+            );
             instance
         })
     }
-    /// 状态机动作：校验通过才变更；返回本次迁移的事件，由调用方在释放状态锁后
-    /// 通过 Cordis 事件总线发布。
+    /// 状态机动作：校验通过才变更；返回本次迁移（Agent 事件 + 前后对外状态），
+    /// 由调用方在释放状态锁后统一发布。
     ///
     /// 非法动作在 release 下被忽略（正常调度不应触达），debug 下直接断言，
     /// 便于测试暴露绕过状态机的路径。
@@ -168,14 +180,20 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         state: &mut InstanceState<H>,
         action: state::Action,
         has_pending: bool,
-    ) -> Option<state::AgentEvent> {
+    ) -> Option<events::TransitionOutcome> {
+        let before = state.agent_state.status;
         match state::authorize(&state.agent_state, action, has_pending) {
             Ok(step) => {
                 let facts = state::InstanceFacts {
                     active_run: state.active_run.is_some(),
                 };
                 state::apply(&mut state.agent_state, step, facts);
-                Some(step.event)
+                Some(events::TransitionOutcome {
+                    event: step.event,
+                    before,
+                    agent_state: state.agent_state,
+                    run_id: state.active_run.as_ref().map(|run| run.run_id.clone()),
+                })
             }
             Err(error) => {
                 debug_assert!(false, "illegal agent transition: {error:?}");
@@ -183,33 +201,28 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             }
         }
     }
-    /// 通过 Cordis 上下文发布状态机事件。
-    ///
-    /// 事件分发可能同步调用其他插件，因此调用方必须已释放实例状态锁。
-    pub(super) fn emit_state_event(
-        &self,
-        event: state::AgentEvent,
-        agent_state: AgentState,
-        run_id: Option<RunId>,
-    ) {
-        let payload = AgentLifecycleEventPayload {
-            identity: self.agent_context.identity.clone(),
-            agent_state,
-            run_id,
-        };
-        let context = self.ctx.context();
-        let result = match event {
-            state::AgentEvent::Created => context.emit::<AgentCreatedEvent>(payload),
-            state::AgentEvent::Started => context.emit::<AgentStartedEvent>(payload),
-            state::AgentEvent::Aborted => context.emit::<AgentAbortedEvent>(payload),
-            state::AgentEvent::Disposing => context.emit::<AgentDisposingEvent>(payload),
-            state::AgentEvent::Disposed => context.emit::<AgentDisposedEvent>(payload),
-            state::AgentEvent::LoopStarted => context.emit::<LoopStartedEvent>(payload),
-            state::AgentEvent::LoopAborted => context.emit::<LoopAbortedEvent>(payload),
-            state::AgentEvent::LoopFinished => context.emit::<LoopFinishedEvent>(payload),
-        };
-        // 通知事件不参与调度决策；监听方错误不应打断状态机。
-        let _ = result;
+    /// 发布一组迁移事件；调用方必须已释放状态锁。
+    pub(super) fn publish_transitions(&self, outcomes: &[events::TransitionOutcome]) {
+        let mut runtime_events = Vec::new();
+        for outcome in outcomes {
+            runtime_events.extend(events::project_transition(outcome));
+        }
+        events::emit(
+            &self.ctx,
+            &self.event_seq,
+            &self.agent_context.identity,
+            &runtime_events,
+        );
+    }
+    /// 发布一次 Run 的结算事件；调用方必须已释放状态锁。
+    pub(super) fn publish_settlement(&self, settlement: &events::RunSettlement) {
+        let runtime_events = events::project_settlement(settlement);
+        events::emit(
+            &self.ctx,
+            &self.event_seq,
+            &self.agent_context.identity,
+            &runtime_events,
+        );
     }
     /// 对外查询包装：身份 + 查询时刻的 `AgentState`。
     ///
@@ -291,8 +304,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 position: state.pending_inputs.len(),
             }
         };
-        self.publish_state(&mut state);
+        let change = self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
+        drop(state);
+        if let Some(change) = change {
+            events::emit(
+                &self.ctx,
+                &self.event_seq,
+                &self.agent_context.identity,
+                &events::project_status_change(&change),
+            );
+        }
         Ok(RunAgentReceipt {
             submission_id,
             instance_id,
@@ -322,13 +344,18 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// 通道只承载状态机的持久化状态；`AgentSnapshot` 只在查询时由
     /// [`Self::snapshot_view`] 组装。生命周期、故障和中止受理都不再单独成态：
     /// 故障通过错误码表达，关闭通过实例注册表的存在性表达。
-    pub fn publish_state(&self, state: &mut InstanceState<H>) {
+    pub fn publish_state(&self, state: &mut InstanceState<H>) -> Option<events::StatusChange> {
+        let before = state.agent_state.status;
         let facts = state::InstanceFacts {
             active_run: state.active_run.is_some(),
         };
         // 输入受理等路径会改变实例事实但不经过状态机，发布前先刷新派生的 status。
         state::refresh(&mut state.agent_state, facts);
         self.state_updates.send_replace(state.agent_state);
+        (before != state.agent_state.status).then_some(events::StatusChange {
+            before,
+            after: state.agent_state.status,
+        })
     }
     /// 等待空闲时的结算事实：关闭与故障提前报错，活动 Run 表示尚未空闲。
     pub fn idle_state(&self) -> Result<bool, AgentError> {
@@ -412,31 +439,37 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 (AbortDisposition::Accepted, loop_handle)
             }
         };
-        let mut events = Vec::new();
+        let mut outcomes = Vec::new();
+        let mut change = None;
         if disposition == AbortDisposition::Accepted {
             if matches!(
                 state.agent_state.agent_status,
                 AgentStatus::Creating | AgentStatus::Running | AgentStatus::Pending
             ) {
-                events.extend(self.advance(
+                outcomes.extend(self.advance(
                     &mut state,
                     state::Action::Agent(state::AgentAction::Abort),
                     false,
                 ));
             }
             if loop_handle.is_some() && state.agent_state.loop_status == LoopStatus::Running {
-                events.extend(self.advance(
+                outcomes.extend(self.advance(
                     &mut state,
                     state::Action::Loop(state::LoopAction::Abort),
                     false,
                 ));
             }
-            self.publish_state(&mut state);
+            change = self.publish_state(&mut state);
         }
-        let snapshot = state.agent_state;
         drop(state);
-        for event in events {
-            self.emit_state_event(event, snapshot, run_id.clone());
+        self.publish_transitions(&outcomes);
+        if let Some(change) = change {
+            events::emit(
+                &self.ctx,
+                &self.event_seq,
+                &self.agent_context.identity,
+                &events::project_status_change(&change),
+            );
         }
         if let Some(loop_handle) = loop_handle {
             loop_handle.abort();
@@ -465,31 +498,35 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             None
         };
         // 重复 shutdown 时实例已在 Disposing/Disposed，Dispose 动作按非法路径跳过。
-        let mut events = Vec::new();
+        let mut outcomes = Vec::new();
         if !matches!(
             state.agent_state.agent_status,
             AgentStatus::Disposing | AgentStatus::Disposed
         ) {
-            events.extend(self.advance(
+            outcomes.extend(self.advance(
                 &mut state,
                 state::Action::Agent(state::AgentAction::Dispose),
                 false,
             ));
         }
         if loop_handle.is_some() && state.agent_state.loop_status == LoopStatus::Running {
-            events.extend(self.advance(
+            outcomes.extend(self.advance(
                 &mut state,
                 state::Action::Loop(state::LoopAction::Abort),
                 false,
             ));
         }
-        let run_id = state.active_run.as_ref().map(|run| run.run_id.clone());
-        self.publish_state(&mut state);
+        let change = self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
-        let snapshot = state.agent_state;
         drop(state);
-        for event in events {
-            self.emit_state_event(event, snapshot, run_id.clone());
+        self.publish_transitions(&outcomes);
+        if let Some(change) = change {
+            events::emit(
+                &self.ctx,
+                &self.event_seq,
+                &self.agent_context.identity,
+                &events::project_status_change(&change),
+            );
         }
         if let Some(loop_handle) = loop_handle {
             loop_handle.abort();
@@ -504,22 +541,33 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 worker_task.take();
             }
             let mut state = self.state.lock().unwrap();
-            let mut events = Vec::new();
+            let mut outcomes = Vec::new();
+            let mut change = None;
             if state.lifecycle != InstanceLifecycle::Closed {
                 state.lifecycle = InstanceLifecycle::Closed;
+                let before = state.agent_state.status;
                 let facts = state::InstanceFacts {
                     active_run: state.active_run.is_some(),
                 };
                 if let Some(event) = state::complete_dispose(&mut state.agent_state, facts) {
-                    events.push(event);
+                    outcomes.push(events::TransitionOutcome {
+                        event,
+                        before,
+                        agent_state: state.agent_state,
+                        run_id: state.active_run.as_ref().map(|run| run.run_id.clone()),
+                    });
                 }
-                self.publish_state(&mut state);
+                change = self.publish_state(&mut state);
             }
-            let run_id = state.active_run.as_ref().map(|run| run.run_id.clone());
-            let snapshot = state.agent_state;
             drop(state);
-            for event in events {
-                self.emit_state_event(event, snapshot, run_id.clone());
+            self.publish_transitions(&outcomes);
+            if let Some(change) = change {
+                events::emit(
+                    &self.ctx,
+                    &self.event_seq,
+                    &self.agent_context.identity,
+                    &events::project_status_change(&change),
+                );
             }
             Ok(())
         })

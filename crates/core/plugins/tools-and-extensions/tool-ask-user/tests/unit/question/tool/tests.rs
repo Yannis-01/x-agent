@@ -1,7 +1,8 @@
 use crate::{
     ASK_USER_QUESTION_TOOL_NAME, AskRequest, AskUserQuestionOutcome, AskUserQuestionTool,
     NoopQuestionPublisher, PendingQuestion, PendingQuestionStore, QuestionAnswer, QuestionDecision,
-    QuestionPublisher, QuestionResultMetadata, QuestionStoreError, QuestionToolError,
+    QuestionOrigin, QuestionPublisher, QuestionResultMetadata, QuestionStoreError,
+    QuestionToolError,
 };
 use std::sync::{Arc, Mutex};
 
@@ -16,10 +17,18 @@ fn request(turn: &str) -> AskRequest {
     }
 }
 
+fn origin() -> QuestionOrigin {
+    QuestionOrigin {
+        directory: "/work".to_owned(),
+        owner_id: "owner".to_owned(),
+    }
+}
+
 fn tool() -> Arc<AskUserQuestionTool> {
     Arc::new(AskUserQuestionTool::new(
         PendingQuestionStore::new(),
         Arc::new(NoopQuestionPublisher),
+        origin(),
     ))
 }
 
@@ -72,7 +81,7 @@ fn ask_with(
     String,
     tokio::sync::oneshot::Receiver<QuestionDecision>,
 ) {
-    let tool = AskUserQuestionTool::new(PendingQuestionStore::new(), publisher);
+    let tool = AskUserQuestionTool::new(PendingQuestionStore::new(), publisher, origin());
     let AskUserQuestionOutcome::Waiting {
         request_id,
         decision,
@@ -157,7 +166,7 @@ fn a_failed_question_record_does_not_leave_the_tool_waiting() {
             Ok(())
         }
     }
-    let tool = AskUserQuestionTool::new(PendingQuestionStore::new(), Arc::new(Refusing));
+    let tool = AskUserQuestionTool::new(PendingQuestionStore::new(), Arc::new(Refusing), origin());
 
     // 提问事实写不进去：这次提问不进入等待，也不占用本轮的交互名额。
     assert!(matches!(

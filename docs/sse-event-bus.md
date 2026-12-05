@@ -22,7 +22,7 @@
 | transient | `message.part.delta`、`message.part.updated` | 不持久化、不回放 | 清除预览，以最终消息补齐 |
 | transport | `server.connected`、`server.heartbeat`、`server.replay_truncated` | 由连接现场产生 | 重连或重新取快照 |
 
-持久事件 ID 为 `evt_<epoch>_<sequence>`。epoch 使用系统随机源生成 128 位身份，编码为 32 位小写十六进制；随机源失败则启动失败。sequence 单调递增，上限为 `i64::MAX`。不依赖 epoch 文件。
+事件 ID 为 `evt_<sequence>`，兼容旧协议。sequence 在当前总线实例内单调递增，上限为 `i64::MAX`；初始参考 ID 为 `evt_0`，第一条事件为 `evt_1`。总线重建后序号重新开始，ID 不保证跨实例唯一，也不是持久投递确认。epoch 作为独立的实例身份保留，不再拼入 ID；它使用系统随机源生成 128 位身份，编码为 32 位小写十六进制，随机源失败则启动失败。不依赖 epoch 文件。
 
 durable 另有稳定 `sourceID`、单调 `sourceSequence`。来源序号在 JSON 传输中使用十进制字符串，避免 JavaScript 大整数失真。它与业务会话序号、传输序号分别使用，不能相互代替。
 

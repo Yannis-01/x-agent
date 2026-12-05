@@ -81,7 +81,7 @@ where
             .create(input)
             .map_err(|_| AgentError::LoopCreateFailed)?,
     );
-    let (events, run_id, snapshot) = {
+    let (outcomes, change) = {
         let mut state = agent_instance.state.lock().unwrap();
         let active_run = state.active_run.as_mut().expect("worker owns active run");
         if active_run.cancellation_token.is_cancelled() {
@@ -91,7 +91,7 @@ where
         active_run.loop_handle = Some(loop_handle.clone());
         // 先做 Agent 级 Run 校验，再启动 Loop；Disposing 下允许 Graceful 排空已受理的 Run。
         // 队列里还有已受理输入时 Agent 已保持在 Running，不需要重复迁移。
-        let mut events = Vec::new();
+        let mut outcomes = Vec::new();
         if matches!(
             state.agent_state.agent_status,
             AgentStatus::Creating
@@ -99,24 +99,30 @@ where
                 | AgentStatus::Pending
                 | AgentStatus::Disposing
         ) {
-            events.extend(agent_instance.advance(
+            outcomes.extend(agent_instance.advance(
                 &mut state,
                 Action::Agent(AgentAction::Run),
                 false,
             ));
         }
         if state.agent_state.agent_status == AgentStatus::Running {
-            events.extend(agent_instance.advance(&mut state, Action::Loop(LoopAction::Run), false));
+            outcomes.extend(agent_instance.advance(
+                &mut state,
+                Action::Loop(LoopAction::Run),
+                false,
+            ));
         }
-        agent_instance.publish_state(&mut state);
-        (
-            events,
-            state.active_run.as_ref().map(|run| run.run_id.clone()),
-            state.agent_state,
-        )
+        let change = agent_instance.publish_state(&mut state);
+        (outcomes, change)
     };
-    for event in events {
-        agent_instance.emit_state_event(event, snapshot, run_id.clone());
+    agent_instance.publish_transitions(&outcomes);
+    if let Some(change) = change {
+        events::emit(
+            &agent_instance.ctx,
+            &agent_instance.event_seq,
+            &agent_instance.agent_context.identity,
+            &events::project_status_change(&change),
+        );
     }
     Ok(Some(loop_handle.run().await))
 }
@@ -137,6 +143,11 @@ fn settle_run<H: LoopHandle + 'static>(
         .take()
         .expect("only worker settles active run");
     let identity = &agent_instance.agent_context.identity;
+    let run_id = active_run.run_id.clone();
+    let submission_id = active_run.submission_id.clone();
+    let abort_requested = active_run.abort_requested;
+    let mut loop_outcome = LoopOutcome::Interrupted;
+    let mut report_errors = Vec::new();
     let mut errors = Vec::new();
     let outcome = match result {
         Ok(None) => SubmissionOutcome::CancelledBeforeStart,
@@ -147,6 +158,8 @@ fn settle_run<H: LoopHandle + 'static>(
                 && report.session_id == identity.session_id
                 && report.agent_instance_id == identity.agent_instance_id =>
         {
+            loop_outcome = report.outcome.clone();
+            report_errors = report.errors.clone();
             let safe_exit = report.cleanup.completed
                 && report.cleanup.safe_to_release
                 && report.cleanup.errors.is_empty();
@@ -172,10 +185,12 @@ fn settle_run<H: LoopHandle + 'static>(
             })
         }
         Err(AgentError::LoopCreateFailed) => {
+            loop_outcome = LoopOutcome::Failed;
             errors.push(AgentError::LoopCreateFailed);
             SubmissionOutcome::NotProcessed(NotProcessedReason::StartFailed)
         }
         other => {
+            loop_outcome = LoopOutcome::Failed;
             let fault = other.err().unwrap_or(AgentError::StaleReport);
             state.fault = Some(fault);
             errors.push(fault);
@@ -194,10 +209,10 @@ fn settle_run<H: LoopHandle + 'static>(
     agent_instance.record_settlement(
         &mut state,
         SubmissionReport {
-            submission_id: active_run.submission_id,
-            run_id: Some(active_run.run_id),
+            submission_id,
+            run_id: Some(run_id.clone()),
             outcome,
-            abort_requested: active_run.abort_requested,
+            abort_requested,
             errors,
         },
     );
@@ -222,21 +237,22 @@ fn settle_run<H: LoopHandle + 'static>(
             state.agent_state.agent_status,
             AgentStatus::Running | AgentStatus::Aborting | AgentStatus::Disposing
         );
-    let mut events = Vec::new();
-    if finishing {
-        events.extend(agent_instance.advance(
-            &mut state,
-            Action::Loop(LoopAction::Finish),
-            has_pending,
-        ));
+    let transition = if finishing {
+        agent_instance.advance(&mut state, Action::Loop(LoopAction::Finish), has_pending)
     } else {
         state::complete_run(&mut state.agent_state, has_pending, facts);
-    }
-    agent_instance.publish_state(&mut state);
-    let run_id = state.active_run.as_ref().map(|run| run.run_id.clone());
-    let snapshot = state.agent_state;
+        None
+    };
+    let status_change = agent_instance.publish_state(&mut state);
+    let settlement = events::RunSettlement {
+        run_id,
+        outcome: loop_outcome,
+        abort_requested,
+        errors: report_errors,
+        agent_error: state.fault.clone(),
+        transition,
+        status_change,
+    };
     drop(state);
-    for event in events {
-        agent_instance.emit_state_event(event, snapshot, run_id.clone());
-    }
+    agent_instance.publish_settlement(&settlement);
 }

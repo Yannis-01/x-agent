@@ -7,6 +7,7 @@ use super::super::service::SseEventBusBackend;
 #[test]
 fn broadcast_is_strictly_ordered_by_sequence() {
     let bus = EventBus::new(Default::default()).expect("bus");
+    assert_eq!(bus.current_event_id(), "evt_0");
     let mut receiver = bus.subscribe();
     for index in 0..3 {
         bus.append(EventAppendInput::new(
@@ -17,9 +18,12 @@ fn broadcast_is_strictly_ordered_by_sequence() {
         .expect("append");
     }
     let mut sequences = Vec::new();
-    for _ in 0..3 {
-        sequences.push(receiver.blocking_recv().expect("event").sequence);
+    for expected in 1..=3 {
+        let event = receiver.blocking_recv().expect("event");
+        assert_eq!(event.id, format!("evt_{expected}"));
+        sequences.push(event.sequence);
     }
+    assert_eq!(bus.current_event_id(), "evt_3");
     assert_eq!(sequences, vec![1, 2, 3], "广播必须严格按号有序");
 }
 
