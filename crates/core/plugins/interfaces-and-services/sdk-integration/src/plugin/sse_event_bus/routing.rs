@@ -49,9 +49,7 @@ pub const GLOBAL_EVENT_TYPES: [&str; 29] = [
 /// 实例级流的路由参数。
 #[derive(Clone, Debug, Default)]
 pub struct EventRouting {
-    /// 由接入层验证的所有者；事件本身不再携带 ownerID。
-    pub owner_id: Option<String>,
-    /// 事件目录过滤键；`None` 表示不过滤（接收全部事件）。
+    /// 事件目录过滤键；`None` 接收所有带目录的事件，无目录事件走全局流。
     pub directory: Option<String>,
     /// 名义维度：沿用查询参数兼容，不作为实际隔离键。
     pub workspace: Option<String>,
@@ -61,20 +59,22 @@ pub struct EventRouting {
 
 /// 判断事件是否应推给实例级流。
 ///
-/// 定向订阅拒绝缺少目录的业务事件。
+/// 定向订阅拒绝缺少目录的业务事件；`server.instance.disposed` 是实例级生命周期信号，
+/// 无目录也无会话，不受目录过滤约束，仍须到达已建立的实例流连接。
 pub(crate) fn matches_instance(event: &ServerEvent, routing: &EventRouting) -> bool {
+    if event.session_id.is_none() && event.event_type == "server.instance.disposed" {
+        return true;
+    }
     match (&routing.directory, event.directory()) {
-        (None, _) => true,
-        (Some(_), None) => {
-            event.session_id.is_none() && event.event_type == "server.instance.disposed"
-        }
+        (None, _) => event.directory().is_some(),
+        (Some(_), None) => false,
         (Some(expected), Some(actual)) => directories_equal(expected, actual),
     }
 }
 
 /// 判断事件是否应推给全局级流。
 pub(crate) fn matches_global(event: &ServerEvent) -> bool {
-    GLOBAL_EVENT_TYPES.contains(&event.event_type.as_str())
+    event.directory().is_none() || GLOBAL_EVENT_TYPES.contains(&event.event_type.as_str())
 }
 
 /// 目录等价比较：分隔符归一化 + 去尾部分隔符后按字面比较。

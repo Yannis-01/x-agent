@@ -1017,8 +1017,8 @@ fn permission_mode_changed_payload(
 }
 
 /// 权限插件在 Cordis 事件总线上广播的权限通知：转入事件通道，推送给客户端。
-/// 实例级事件流按会话的所有者和目录过滤，所以这里按负载里的会话 ID 查出这两项；
-/// 查不到会话时按全局通知发布，只进入全局事件流。
+/// 实例级事件流按会话的目录过滤，所以这里按负载里的会话 ID 查出目录；查不到会话时按
+/// 全局通知发布，只进入全局事件流。
 fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     use codeagent_plugin_permission::contracts::services::permission::events::{
         PermissionAsked, PermissionModeChanged, PermissionReplied, PermissionRulesUpdated,
@@ -1132,10 +1132,6 @@ const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
 /// （`session.idle`/`session.completed`/`session.error`）不节流。
 const SESSION_STATUS_INTERVAL: Duration = Duration::from_millis(100);
 
-/// 事件流的订阅方是本机的使用者。只登记到会话服务的会话在存储层没有登记，没有存储层给出的
-/// 所有者，按它路由。
-const LOCAL_OWNER: &str = "local-user";
-
 /// 只登记到会话服务的会话：组合根没有从存储层得到的登记数据。
 ///
 /// 会话插件在会话登记和恢复时发布的事件带会话的工作目录和创建时刻，记在这里，供这个会话
@@ -1239,10 +1235,10 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
 
     let service_sessions = Arc::new(ServiceSessions::default());
 
-    /// 事件的目录。存储层登记的会话用登记的目录；其余会话的目录取自会话插件在它创建或恢复
-    /// 会话时发布的事件。两处都没有记录时返回 `None`，这一条事件被丢弃（总线计入 `filtered`），
-    /// 事件流本身不受影响。
-    fn routing(
+    /// 事件的目录。存储层登记的会话用登记的目录；其余会话属于本机使用者，目录取自会话插件
+    /// 在它创建或恢复会话时发布的事件。两处都没有记录时返回 `None`，这一条事件被丢弃
+    /// （总线计入 `filtered`），事件流本身不受影响。
+    fn directory(
         store: &SqliteStore,
         sessions: &ServiceSessions,
         session_id: &str,
@@ -1275,7 +1271,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
             event_type,
             scope: NotificationScope::Session {
                 session_id: session_id.to_owned(),
-                directory: Some(routing(store, sessions, session_id)?),
+                directory: Some(directory(store, sessions, session_id)?),
             },
             parent_session_id: None,
             payload: serde_json::json!({ "sessionID": session_id }),
@@ -1323,7 +1319,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         })
     }
 
-    /// 运行时的会话事件 → 通知：事件只带会话 ID，路由由 [`routing`] 从登记或会话插件发布的
+    /// 运行时的会话事件 → 通知：事件只带会话 ID，目录由 [`directory`] 从登记或会话插件发布的
     /// 创建/恢复事件补齐；两处都没有记录时丢弃这一条。
     fn runtime_notice(
         store: &SqliteStore,
@@ -1336,7 +1332,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
             event_type,
             scope: NotificationScope::Session {
                 session_id: session_id.to_owned(),
-                directory: Some(routing(store, sessions, session_id)?),
+                directory: Some(directory(store, sessions, session_id)?),
             },
             parent_session_id: None,
             payload,
@@ -1571,7 +1567,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     event_type: "session.compacted",
                     scope: NotificationScope::Session {
                         session_id: payload.session_id.as_str().to_owned(),
-                        directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
+                        directory: Some(directory(&store, &sessions, payload.session_id.as_str())?),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
@@ -1595,7 +1591,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     event_type: "compact_boundary",
                     scope: NotificationScope::Session {
                         session_id: payload.session_id.as_str().to_owned(),
-                        directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
+                        directory: Some(directory(&store, &sessions, payload.session_id.as_str())?),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
