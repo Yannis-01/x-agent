@@ -18,7 +18,6 @@ use context_management_contracts::context::context_attachments::{
 use context_management_contracts::context::context_token_meter::MeterError;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentsCollectEvent;
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::pending_deps::{TurnEndPayload, TurnStartPayload};
@@ -27,6 +26,7 @@ use context_management_contracts::session::{
     AppendMessageError, Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
 };
 use cordis_plugin_sdk::PluginRunContext;
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
 use serde_json::json;
 
