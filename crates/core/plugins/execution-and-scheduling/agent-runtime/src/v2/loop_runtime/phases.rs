@@ -1,6 +1,6 @@
 //! 各业务阶段共用的执行骨架：钩子、事件和业务调用的顺序。
 
-use super::{LoopContext, LoopEngine, LoopPhaseHook, LoopPhaseWaterfall, LoopStage};
+use super::{LoopContext, LoopEngine, LoopPhaseHook, LoopPhaseWaterfall, LoopStage, log::TurnLog};
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, Phase, PhaseRecord, PhaseResult, SkipReason,
 };
@@ -34,7 +34,7 @@ impl LoopEngine {
         .await;
     }
 
-    /// 执行工具执行阶段；它使用临时默认实现，不会失败。
+    /// 执行本轮模型返回的工具调用。
     pub(super) async fn run_tool_execution(&self, ctx: &mut LoopContext) {
         self.run_phase(ctx, Phase::ToolExecution, |engine, ctx| {
             Box::pin(async move {
@@ -45,14 +45,29 @@ impl LoopEngine {
         .await;
     }
 
+    /// 模型未返回工具调用时，只记录阶段结果；前后仍然留下阶段日志。
+    pub(super) fn skip_tool_execution(&self, ctx: &mut LoopContext) {
+        self.log_phase_started(ctx, Phase::ToolExecution);
+        self.record_phase(
+            ctx,
+            Phase::ToolExecution,
+            PhaseResult::NotExecuted,
+            self.skip_reason(ctx),
+        );
+        self.log_phase_finished(ctx, Phase::ToolExecution);
+        self.emit_phase_result(ctx);
+    }
+
     /// 所有阶段共用的执行顺序。
     ///
     /// 已经停止或本轮已有错误时，阶段记为未执行并直接返回，不调用任何钩子。
     /// 否则依次执行：前置扩展、前置 waterfall、阶段开始事件、业务调用、
     /// 后置扩展、后置 waterfall、阶段结果事件。
     async fn run_phase(&self, ctx: &mut LoopContext, phase: Phase, handler: PhaseHandlerFactory) {
+        self.log_phase_started(ctx, phase);
         if let Some(skipped) = self.skip_reason(ctx) {
             self.record_phase(ctx, phase, PhaseResult::NotExecuted, Some(skipped));
+            self.log_phase_finished(ctx, phase);
             self.emit_phase_result(ctx);
             return;
         }
@@ -84,6 +99,7 @@ impl LoopEngine {
             }
         };
         self.record_phase(ctx, phase, result, skipped);
+        self.log_phase_finished(ctx, phase);
 
         for ext in &self.extensions {
             if let Err(error) = ext.after(phase, result, ctx).await {
@@ -92,6 +108,36 @@ impl LoopEngine {
         }
         self.run_phase_waterfall(ctx, phase, Some(result)).await;
         self.emit_phase_result(ctx);
+    }
+
+    /// 记录一个阶段开始：阶段名、轮次标识和当前轮次的摘要。
+    fn log_phase_started(&self, ctx: &LoopContext, phase: Phase) {
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            phase = ?phase,
+            turn_id = %ctx.current_turn.summary.turn_id,
+            current_turn = %TurnLog { ctx },
+            "phase_started"
+        );
+    }
+
+    /// 记录一个阶段结束：在开始日志的内容之外，附上这个阶段的结果和跳过原因。
+    fn log_phase_finished(&self, ctx: &LoopContext, phase: Phase) {
+        let record = ctx
+            .current_turn
+            .summary
+            .phases
+            .last()
+            .filter(|record| record.phase == phase);
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            phase = ?phase,
+            turn_id = %ctx.current_turn.summary.turn_id,
+            result = ?record.map(|record| record.result),
+            skipped = ?record.and_then(|record| record.skipped.clone()),
+            current_turn = %TurnLog { ctx },
+            "phase_finished"
+        );
     }
 
     /// 把阶段结果写入本轮记录；阶段没有执行业务时额外记录原因。

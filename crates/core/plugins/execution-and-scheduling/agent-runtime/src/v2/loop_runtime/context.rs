@@ -30,6 +30,9 @@ pub struct LoopContext {
     pub(super) usage_unknown: bool,
     /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
     pub(super) history: Vec<LoopTurn>,
+    /// Initial session messages plus the current user input.
+    pub(super) request_messages: Option<Vec<AdapterMessage>>,
+    pub(super) user_input_persisted: bool,
     /// Run 内已结算轮次的模型消息，供后续请求复用。
     pub(super) model_history: Vec<AdapterMessage>,
     /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
@@ -54,6 +57,8 @@ impl LoopContext {
             report,
             limits,
             history: Vec::new(),
+            request_messages: None,
+            user_input_persisted: false,
             model_history: Vec::new(),
             payload,
             current_turn: CurrentTurn::default(),

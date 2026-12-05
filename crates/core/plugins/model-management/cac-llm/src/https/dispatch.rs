@@ -177,74 +177,7 @@ impl HttpsModelProvider {
         let encoded = self
             .encode_call(codec.as_ref(), request, &context, format)
             .map_err(CallFailure::into_kernel_failure)?;
-        let streaming = encoded.streaming;
-        let active = {
-            let codec = Arc::downgrade(&self.codec);
-            let codecs = self.codecs.clone();
-            let profile = self.profile.clone();
-            Arc::new(move || {
-                codecs.as_ref().is_none_or(|registry| {
-                    registry
-                        .resolve(&profile)
-                        .is_some_and(|current| codec.ptr_eq(&Arc::downgrade(&current)))
-                })
-            })
-        };
-        let transport = Arc::new(HttpTransport {
-            client: self.client.clone(),
-            base: self.base.clone(),
-            endpoint: self.endpoint.clone(),
-            bearer: self.bearer.clone(),
-            request_options: self.request_options.clone(),
-            context: context.clone(),
-            model: self.model.clone(),
-            active,
-            require_current_route: self.codec.builtin.is_none(),
-            has_model_content: self.codec.has_model_content,
-            sent: AtomicBool::new(false),
-        });
-        let timers = TimerSet {
-            connect: CONNECT_TIMEOUT,
-            first_token: Duration::from_secs(480),
-            stream_idle: Duration::from_secs(480),
-            end_to_end: CONNECT_TIMEOUT
-                .min(context.deadline.saturating_duration_since(Instant::now())),
-        };
-        let signal = context.cancellation_token.clone();
-        let mut frames = transport
-            .send(encoded, &timers, &signal)
-            .await
-            .map_err(|error| map_send_failure(codec.as_ref(), error))?;
-        let status = frames.status_code;
-        if let Some(first) = frames.frames.next().await {
-            match first {
-                Ok(frame) => {
-                    if let FirstFrameClass::Failure(failure) = codec.classify_first_frame(&frame) {
-                        return Err(preserve_status(failure.terminal, status));
-                    }
-                    frames.frames =
-                        Box::pin(stream::once(async { Ok(frame) }).chain(frames.frames));
-                }
-                Err(raw) => {
-                    return Err(preserve_status(codec.normalize_error(raw).terminal, status));
-                }
-            }
-        }
-        let decode = DecodeContext {
-            streaming,
-            capabilities: Arc::new(self.model_capabilities()),
-            header: BlockHeader {
-                attempt_id: 0,
-                model_request_id: None,
-                generation: None,
-                resolved_model_id: self.model.clone(),
-                resolved_model_name: None,
-                logical_model_id: None,
-                logical_model_name: None,
-            },
-            signal,
-            transport,
-        };
+        let (frames, decode, status) = self.open_frames(codec.as_ref(), encoded, context).await?;
         let decoded = codec.decode(frames, &decode);
         let builtin = self.codec.builtin.is_some();
         Ok(Box::pin(stream::unfold(
@@ -289,6 +222,147 @@ impl HttpsModelProvider {
                 Some((chunk, (decoded, usage, finished)))
             },
         )))
+    }
+    pub(super) fn structured_stream(
+        &self,
+        mut call: AdapterCall,
+        context: CallContext,
+        remaining_tokens: u64,
+    ) -> model_access_contracts::inference::ChunkStream {
+        let provider = self.clone();
+        Box::pin(async_stream::stream! {
+            let result = async {
+                if !provider.is_active() {
+                    return Err(ErrorCategory::Unavailable.into());
+                }
+                if provider.codec.builtin != Some(super::HttpsModelProtocol::OpenAiChat) {
+                    return Err(ErrorCategory::Validation.into());
+                }
+                let wire = provider.wire_controls(remaining_tokens)?;
+                call.params.temperature = wire.temperature;
+                call.params.top_p = wire.top_p;
+                call.params.max_tokens = wire.output_tokens.map(u32::try_from).transpose()
+                    .map_err(|_| ErrorCategory::Validation)?;
+                let mut controls = CallControls::default();
+                controls.transport = TransportPreference::NonStream;
+                controls.max_output_tokens_override = call.params.max_tokens.filter(|_| wire.modern_chat_budget);
+                controls.thinking = wire.enable_thinking.map(|enabled| {
+                    use model_access_contracts::inference::ThinkingConfig;
+                    if enabled { ThinkingConfig::Adaptive } else { ThinkingConfig::Disabled }
+                });
+                controls.effort_value = wire.reasoning_effort.map(model_access_contracts::inference::EffortValue);
+                let codec = provider.codec.codec.as_ref();
+                let encoded = codec.encode(&call, &EncodeContext {
+                    model: provider.model.clone(),
+                    capabilities: Arc::new(provider.model_capabilities()),
+                    controls,
+                }).map_err(CallFailure::into_kernel_failure)?;
+                provider.open_frames(codec, encoded, context).await
+            }.await;
+            let (frames, decode, status) = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    yield Chunk::Finish(Err(error.into()));
+                    return;
+                }
+            };
+            let mut decoded = provider.codec.codec.decode_structured(frames, &decode);
+            while let Some(item) = decoded.next().await {
+                let chunk = match item {
+                    Ok(Chunk::Finish(Err(error))) => Chunk::Finish(Err(preserve_status(error, status).into())),
+                    Ok(chunk) => chunk,
+                    Err(failure) => Chunk::Finish(Err(preserve_status(failure.terminal, status).into())),
+                };
+                let finished = matches!(chunk, Chunk::Finish(_));
+                yield chunk;
+                if finished { return; }
+            }
+            yield Chunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated).into()));
+        })
+    }
+
+    async fn open_frames(
+        &self,
+        codec: &dyn ProtocolCodec,
+        encoded: EncodedRequest,
+        context: CallContext,
+    ) -> Result<
+        (
+            model_access_contracts::inference::FrameStream,
+            DecodeContext,
+            Option<u16>,
+        ),
+        ModelFailure,
+    > {
+        let streaming = encoded.streaming;
+        let active = {
+            let codec = Arc::downgrade(&self.codec);
+            let codecs = self.codecs.clone();
+            let profile = self.profile.clone();
+            Arc::new(move || {
+                codecs.as_ref().is_none_or(|registry| {
+                    registry
+                        .resolve(&profile)
+                        .is_some_and(|current| codec.ptr_eq(&Arc::downgrade(&current)))
+                })
+            })
+        };
+        let transport = Arc::new(HttpTransport {
+            client: self.client.clone(),
+            base: self.base.clone(),
+            endpoint: self.endpoint.clone(),
+            bearer: self.bearer.clone(),
+            request_options: self.request_options.clone(),
+            context: context.clone(),
+            model: self.model.clone(),
+            active,
+            require_current_route: self.codec.builtin.is_none(),
+            has_model_content: self.codec.has_model_content,
+            sent: AtomicBool::new(false),
+        });
+        let timers = TimerSet {
+            connect: CONNECT_TIMEOUT,
+            first_token: Duration::from_secs(480),
+            stream_idle: Duration::from_secs(480),
+            end_to_end: CONNECT_TIMEOUT
+                .min(context.deadline.saturating_duration_since(Instant::now())),
+        };
+        let signal = context.cancellation_token.clone();
+        let mut frames = transport
+            .send(encoded, &timers, &signal)
+            .await
+            .map_err(|error| map_send_failure(codec, error))?;
+        let status = frames.status_code;
+        if let Some(first) = frames.frames.next().await {
+            match first {
+                Ok(frame) => {
+                    if let FirstFrameClass::Failure(failure) = codec.classify_first_frame(&frame) {
+                        return Err(preserve_status(failure.terminal, status));
+                    }
+                    frames.frames =
+                        Box::pin(stream::once(async { Ok(frame) }).chain(frames.frames));
+                }
+                Err(raw) => {
+                    return Err(preserve_status(codec.normalize_error(raw).terminal, status));
+                }
+            }
+        }
+        let decode = DecodeContext {
+            streaming,
+            capabilities: Arc::new(self.model_capabilities()),
+            header: BlockHeader {
+                attempt_id: 0,
+                model_request_id: None,
+                generation: None,
+                resolved_model_id: self.model.clone(),
+                resolved_model_name: None,
+                logical_model_id: None,
+                logical_model_name: None,
+            },
+            signal,
+            transport,
+        };
+        Ok((frames, decode, status))
     }
 }
 

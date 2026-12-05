@@ -42,7 +42,7 @@ impl Observability {
             Ok(None) => (None, false),
             Ok(Some(None)) | Err(_) => (None, true),
         };
-        let initialized = subscriber(providers.as_ref(), std::io::stderr)
+        let initialized = subscriber(providers.as_ref(), std::io::stderr, runtime_log_writer())
             .try_init()
             .is_ok();
         if !initialized {
@@ -76,25 +76,32 @@ impl Observability {
     }
 }
 
-fn subscriber<W>(providers: Option<&Providers>, writer: W) -> impl tracing::Subscriber + use<W>
+/// 组合进程的全局 subscriber：本机 JSON 日志层、Agent Runtime 文件日志层，以及可选的 OTLP 层。
+///
+/// 两个 writer 都由调用方给出：生产入口传入标准错误和滚动文件，测试传入内存 writer，
+/// 使 subscriber 的组合逻辑可以在不触碰文件系统的情况下验证。
+fn subscriber<L, R>(
+    providers: Option<&Providers>,
+    local_writer: L,
+    runtime_log_writer: R,
+) -> impl tracing::Subscriber + use<L, R>
 where
-    W: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    R: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
-    let subscriber = tracing_subscriber::registry().with(
-        tracing_subscriber::fmt::layer()
-            .json()
-            .with_writer(writer)
-            .with_filter(filter_fn(|metadata| {
-                matches!(
-                    metadata.target(),
-                    TARGET
-                        | LOCAL_SECURITY_TARGET
-                        | LOCAL_WORKER_DEPENDENCY_TARGET
-                        | LOCAL_WASI_DEPENDENCY_TARGET
-                        | codeagent_plugin_cac_llm::HTTPS_MODEL_REQUEST_TARGET
-                )
-            })),
-    );
+    let subscriber = tracing_subscriber::registry()
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(local_writer)
+                .with_filter(filter_fn(is_local_diagnostic)),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(runtime_log_writer)
+                .with_filter(filter_fn(is_agent_runtime_log)),
+        );
     subscriber
         .with(providers.map(|providers| {
             tracing_opentelemetry::layer()
@@ -107,6 +114,30 @@ where
             opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&providers.logs)
                 .with_filter(filter_fn(|metadata| metadata.target() == TARGET))
         }))
+}
+
+/// 判断事件是否属于本机诊断：宿主自有诊断，以及已在白名单内的插件诊断。
+fn is_local_diagnostic(metadata: &tracing::Metadata<'_>) -> bool {
+    matches!(
+        metadata.target(),
+        TARGET
+            | LOCAL_SECURITY_TARGET
+            | LOCAL_WORKER_DEPENDENCY_TARGET
+            | LOCAL_WASI_DEPENDENCY_TARGET
+            | codeagent_plugin_cac_llm::HTTPS_MODEL_REQUEST_TARGET
+    )
+}
+
+/// 判断事件是否属于 Agent Runtime 的诊断日志。
+///
+/// Agent Runtime 的 target 不在本机诊断白名单内，因此它的诊断只写入滚动文件，不写标准错误。
+fn is_agent_runtime_log(metadata: &tracing::Metadata<'_>) -> bool {
+    metadata.target() == codeagent_plugin_agent_runtime::LOG_TARGET
+}
+
+/// Agent Runtime 日志文件的写入器：工作目录下 `logs/agent-runtime.log`，按天切分。
+fn runtime_log_writer() -> tracing_appender::rolling::RollingFileAppender {
+    tracing_appender::rolling::daily("./logs", "agent-runtime.log")
 }
 
 impl Drop for Observability {

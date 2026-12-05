@@ -9,7 +9,9 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::support::fake_model::{
+#[path = "../support/fake_model.rs"]
+mod fake_model;
+use fake_model::{
     FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
 };
 use super::support::{FakeSession, FakeSessionPlugin, assistant_message, user_message};
