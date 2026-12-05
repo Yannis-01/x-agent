@@ -192,11 +192,9 @@ fn compaction_failure(failure: CompactionFailure) -> Box<ErrorResponse> {
         {
             Box::new(problem("validation", &error, false).with_status(400u16))
         }
-        CompactionFailure::Failed { error, .. } if error.contains("RevisionConflict") => {
-            Box::new(
-                problem("conflict", "session changed while compacting", true).with_status(409u16),
-            )
-        }
+        CompactionFailure::Failed { error, .. } if error.contains("RevisionConflict") => Box::new(
+            problem("conflict", "session changed while compacting", true).with_status(409u16),
+        ),
         CompactionFailure::Failed { error, .. } => Box::new(
             problem("internal", &format!("compaction failed: {error}"), false).with_status(500u16),
         ),

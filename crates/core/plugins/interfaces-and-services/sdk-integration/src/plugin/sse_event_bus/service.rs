@@ -1,8 +1,8 @@
 //! SSE 总线的运行状态、快照队列与生命周期。
 
 use core_contracts::sse_event::{
-    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration,
-    SseEventBusObservation, ServerEvent,
+    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
+    SseEventBusObservation,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};

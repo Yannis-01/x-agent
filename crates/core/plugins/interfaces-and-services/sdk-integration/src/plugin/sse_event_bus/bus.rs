@@ -11,11 +11,11 @@
 //! 端口契约不变，仅切换本模块内部实现。
 
 use super::epoch::EpochManager;
+use super::service::SseEventBusBackend;
 use core_contracts::sse_event::{
     EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
     is_streaming_event_type,
 };
-use super::service::SseEventBusBackend;
 use std::{
     collections::HashMap,
     sync::{

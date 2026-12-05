@@ -189,9 +189,7 @@ async fn compact_plugin_registers_summarize_routes() {
         .method(axum::http::Method::POST)
         .uri("/api/v2/session/session/summarize")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            r#"{"providerID":"provider","modelID":"model"}"#,
-        ))
+        .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
@@ -213,9 +211,7 @@ async fn compact_plugin_registers_summarize_routes() {
         .method(axum::http::Method::POST)
         .uri("/api/v1/session/session/summarize")
         .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            r#"{"providerID":"provider","modelID":"model"}"#,
-        ))
+        .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
         .unwrap();
     let response = router.oneshot(request).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);

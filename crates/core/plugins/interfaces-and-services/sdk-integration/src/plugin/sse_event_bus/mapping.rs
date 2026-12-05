@@ -5,9 +5,9 @@
 //! 限速只合并窗口内中间态，窗口末必发最新一条。
 
 use super::routing::GLOBAL_EVENT_TYPES;
+use super::service::{MappingDrop, SseEventBusService};
 use cordis_plugin_sdk::{Event, Listener, ListenerOptions, PluginRunContext};
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
-use super::service::{MappingDrop, SseEventBusService};
 use std::{
     collections::HashMap,
     marker::PhantomData,
@@ -22,7 +22,10 @@ const GLOBAL_BUCKET: &str = "__global__";
 
 /// 通知范围：会话内可携带目录；纯全局类型必须已登记 `GLOBAL_EVENT_TYPES`。
 pub enum NotificationScope {
-    Session { session_id: String, directory: Option<String> },
+    Session {
+        session_id: String,
+        directory: Option<String>,
+    },
     Global,
 }
 

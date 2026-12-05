@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use codeagent_plugin_session_management::codeagent::session::codec::{
-    message_entry, project, Projected,
+    Projected, message_entry, project,
 };
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,

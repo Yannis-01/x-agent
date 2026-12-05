@@ -1571,11 +1571,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     event_type: "session.compacted",
                     scope: NotificationScope::Session {
                         session_id: payload.session_id.as_str().to_owned(),
-                        directory: Some(routing(
-                            &store,
-                            &sessions,
-                            payload.session_id.as_str(),
-                        )?),
+                        directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
@@ -1599,11 +1595,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     event_type: "compact_boundary",
                     scope: NotificationScope::Session {
                         session_id: payload.session_id.as_str().to_owned(),
-                        directory: Some(routing(
-                            &store,
-                            &sessions,
-                            payload.session_id.as_str(),
-                        )?),
+                        directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
