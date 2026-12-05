@@ -15,6 +15,7 @@ core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk = { workspace = true }
 model-access-contracts = { workspace = true }
 agent-runtime-events = { workspace = true }
+core-wire = { workspace = true }
 
 getrandom = "0.4"
 hex = "0.4"
