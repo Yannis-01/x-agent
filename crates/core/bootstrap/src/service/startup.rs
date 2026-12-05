@@ -1302,7 +1302,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         let notification = identified(store, sessions, event_type, session_id)?;
         let mut payload = serde_json::json!({ "sessionID": session_id });
         if let Some(message) = message {
-            payload["info"] = context_events::message_info(message, session_id)?;
+            payload["info"] = context_events::message_info(message)?;
         }
         Some(Notification {
             payload,

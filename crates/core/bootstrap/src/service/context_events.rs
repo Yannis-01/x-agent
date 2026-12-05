@@ -10,7 +10,6 @@
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
-use time::format_description::well_known::Rfc3339;
 
 /// 没有任何标题来源时的会话标题，与会话查询的标题回退链终点一致。
 pub(crate) const DEFAULT_TITLE: &str = "(session)";
@@ -58,73 +57,54 @@ pub(crate) fn session_info(session_id: &str, facts: &SessionFacts, title: &str) 
     })
 }
 
-/// `message.created` 与 `message.removed` 的 `info`：按角色转换成 `core-wire` 的消息结构。
+/// `message.created` 与 `message.removed` 的 `info`：消息角色与消息本体。
 ///
-/// `core-wire` 只有 user 与 assistant 两种消息。工具结果在转录里本来就按 user 消息保存，这里
-/// 同样归入 user；system 角色没有对应的线上结构，返回 `None`。user 消息必填的模型、接入方和
-/// 代理标识没有数据来源，留空。
-pub(crate) fn message_info(message: &Message, session_id: &str) -> Option<Value> {
-    let created = OffsetDateTime::parse(&message.timestamp, &Rfc3339)
-        .map(|time| unix_ms(time.unix_timestamp() as f64) + f64::from(time.nanosecond()) / 1e6)
-        .unwrap_or_default();
-    match message.role {
-        MessageRole::System => None,
-        MessageRole::User | MessageRole::Tool => Some(json!({
-            "id": message.id.0,
-            "sessionID": session_id,
-            "role": "user",
-            "time": { "created": created },
-            "modelID": "",
-            "providerID": "",
-            "agent": "",
-        })),
-        MessageRole::Assistant => {
-            let mut info = json!({
-                "id": message.id.0,
-                "sessionID": session_id,
-                "role": "assistant",
-                "time": { "created": created },
-            });
-            if let Some(usage) = message.usage {
-                info["tokens"] = json!({
-                    "input": usage.input_tokens,
-                    "output": usage.output_tokens,
-                    "cacheWrite": usage.cache_creation_input_tokens,
-                    "cacheRead": usage.cache_read_input_tokens,
-                });
-            }
-            if message.is_api_error {
-                info["error"] = json!({ "message": text_of(message) });
-            }
-            if let Some(finish) = finish_of(message) {
-                info["finish"] = json!(finish);
-            }
-            Some(info)
-        }
-    }
-}
-
-/// 消息里各文本块的内容，用换行连接。
-fn text_of(message: &Message) -> String {
-    message
+/// 结构是 `{ type, message }`：`type` 是角色，`message` 是进入视图的那条消息，`content` 按块
+/// 展开成带类型标签的数组。system 角色没有对应的线上结构，返回 `None`。
+pub(crate) fn message_info(message: &Message) -> Option<Value> {
+    let role = match message.role {
+        MessageRole::System => return None,
+        MessageRole::User => "user",
+        MessageRole::Tool => "tool",
+        MessageRole::Assistant => "assistant",
+    };
+    let content: Vec<Value> = message
         .content
         .iter()
-        .filter_map(|block| match block {
-            MessageBlock::Text(text) => Some(text.as_str()),
-            _ => None,
+        .map(|block| match block {
+            MessageBlock::Text(text) => json!({ "type": "text", "text": text }),
+            MessageBlock::Thinking(text) => json!({ "type": "thinking", "text": text }),
+            MessageBlock::ToolUse { id, name, input } => json!({
+                "type": "tool_use",
+                "id": id.0,
+                "name": name,
+                "input": input,
+            }),
+            MessageBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => json!({
+                "type": "tool_result",
+                "toolUseID": tool_use_id.0,
+                "content": content,
+                "isError": is_error,
+            }),
+            MessageBlock::Image(source) => json!({ "type": "image", "source": source }),
+            MessageBlock::Document(source) => json!({ "type": "document", "source": source }),
+            MessageBlock::Attachment(value) => json!({ "type": "attachment", "value": value }),
+            MessageBlock::Extension(value) => json!({ "type": "extension", "value": value }),
         })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
-
-/// `core-wire` 的结束原因：API 出错为 `error`，其余按停止原因归类，无法识别的为 `unknown`。
-fn finish_of(message: &Message) -> Option<&'static str> {
-    if message.is_api_error {
-        return Some("error");
-    }
-    match message.stop_reason.as_deref()? {
-        "end_turn" | "stop" | "stop_sequence" => Some("completed"),
-        "tool_use" | "tool_calls" => Some("tool-calls-pending"),
-        _ => Some("unknown"),
-    }
+        .collect();
+    Some(json!({
+        "type": role,
+        "message": {
+            "id": message.id.0,
+            "type": "message",
+            "role": role,
+            "content": content,
+            "model": message.model_response_id,
+            "stop_reason": message.stop_reason,
+        },
+    }))
 }
