@@ -21,6 +21,8 @@ struct SessionData {
     sessions: BTreeMap<EvaluationScope, SessionSnapshot>,
     // 带版本的切换命令及其第一次切换后的状态，供重复提交时返回。
     receipts: BTreeMap<(EvaluationScope, String), (u64, String, SessionSnapshot)>,
+    // 创建会话时指定的权限模式：键是会话 ID，建立该会话的权限记录时作为初始模式。
+    initial_modes: BTreeMap<String, String>,
 }
 
 /// ManageSessionPermissionMode 的具体实现，负责管理本权限插件内的会话权限状态。
@@ -69,6 +71,18 @@ impl SessionPermissionMode {
             data: Mutex::new(SessionData::default()),
             write: tokio::sync::Mutex::new(()),
             mode_listener: None,
+        }
+    }
+
+    /// 记录创建会话时指定的权限模式；模式为空时不记录。
+    pub fn set_initial_mode(&self, session_id: &str, mode: &str) {
+        let mode = mode.trim();
+        if mode.is_empty() {
+            return;
+        }
+        if let Ok(mut data) = self.lock() {
+            data.initial_modes
+                .insert(session_id.to_owned(), mode.to_owned());
         }
     }
 
@@ -258,7 +272,7 @@ impl SessionPermissionMode {
     }
 
     // 内存里没有记录时建立会话记录。explicit 为 None 时先从会话元数据读取已保存的模式；
-    // 读取不到才视为新会话，使用配置默认模式并把结果保存回去。
+    // 读取不到时使用创建会话时指定的模式；都没有才使用配置默认模式，并把结果保存回去。
     async fn initialize(
         &self,
         scope: &EvaluationScope,
@@ -273,9 +287,17 @@ impl SessionPermissionMode {
                     Some(store) => store.load_permission_mode(&scope.session).await?,
                     None => None,
                 };
-                match stored {
+                let initial = match stored {
+                    Some(mode) => Some(mode),
+                    // 元数据里也没有记录：使用创建会话时指定的模式，并保存。
+                    None => {
+                        save_needed = true;
+                        self.lock()?.initial_modes.get(&scope.session).cloned()
+                    }
+                };
+                match initial {
                     Some(mode) => mode,
-                    // 元数据里也没有记录：按新会话处理，使用默认模式并保存。
+                    // 都没有指定：按新会话处理，使用默认模式并保存。
                     None => {
                         save_needed = true;
                         self.read_default_mode().await
@@ -476,6 +498,7 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
             data.sessions.retain(|scope, _| scope.session != session_id);
             data.receipts
                 .retain(|(scope, _), _| scope.session != session_id);
+            data.initial_modes.remove(&session_id);
             Ok(())
         })
     }
