@@ -1,8 +1,7 @@
-//! 冒烟验证：用生成的 v1 客户端调用会话端点（含创建与删除）。
+//! 冒烟验证：用生成的 v1 客户端调用会话端点（列出、详情、消息、创建、删除）。
 
+use codeagent_sdk::types::requests::session::SessionCreateRequest;
 use codeagent_sdk::{ClientOptions, v1};
-use http_body_util::BodyExt;
-use serde_json::json;
 
 fn options() -> ClientOptions {
     ClientOptions {
@@ -24,6 +23,7 @@ fn options() -> ClientOptions {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let client = v1::create_code_agent_client_data(options()).await?;
+
     let sessions = client.session_list(None).await?;
     println!("session_list: {} sessions", sessions.len());
     if let Some(first) = sessions.first() {
@@ -34,27 +34,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("session_messages: {} messages", messages.data.len());
     }
 
-    // 创建：SDK 没有 session.create 契约，用通用请求通道按端点创建。
-    let fetch = v1::create_code_agent_client_fetch(options()).await?;
-    let response = fetch
-        .request(
-            http::Method::POST,
-            "/session",
-            None,
-            Some(&json!({ "title": "sdk-smoke" })),
-            None,
-        )
-        .await?;
-    let bytes = response.into_body().collect().await?.to_bytes();
-    println!(
-        "session_create raw: {}",
-        String::from_utf8_lossy(&bytes)
-    );
-    let created: serde_json::Value = serde_json::from_slice(&bytes)?;
-    let created_id = created["id"].as_str().unwrap_or_default().to_string();
-    println!("session_create: {created_id} title={}", created["title"]);
+    let body: SessionCreateRequest =
+        serde_json::from_value(serde_json::json!({ "title": "sdk-smoke" }))?;
+    let created = client.session_create(None, &body).await?;
+    println!("session_create: {} {}", created.id, created.title);
 
-    let deleted = client.session_delete(&created_id, None).await?;
+    let deleted = client.session_delete(&created.id, None).await?;
     println!("session_delete: {deleted}");
     Ok(())
 }
