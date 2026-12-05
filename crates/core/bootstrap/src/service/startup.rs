@@ -1289,7 +1289,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         })
     }
 
-    /// 消息通知：带会话 ID 和 `core-wire` 定义的消息结构。`core-wire` 的 `message.updated` 与
+    /// 消息通知：带会话 ID 和 `core-wire` 定义的消息结构。`core-wire` 的 `message.created` 与
     /// `message.removed` 都是这两个字段，`message.removed` 另带 `messageID`，由调用方补上。
     /// 发布方拿不到消息内容（`message` 为 `None`）或者消息是 system 角色时没有 `info`。
     fn with_message_info(
@@ -1394,8 +1394,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         })
         .into()
     };
-    // 追加成功同时发 `message.created` 与 `message.updated`：两者在 `core-wire` 里的结构相同，
-    // 客户端既可以按 `created` 表示新消息、`updated` 表示合并，也可以只订阅其中一个。
+    // 追加成功发 `message.created`：消息内容由随后的 `message.part.*` 事件携带。
     let message_created = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
@@ -1404,20 +1403,6 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                 &store,
                 &sessions,
                 "message.created",
-                payload.session_id.as_str(),
-                Some(&payload.message),
-            )
-        })
-        .into()
-    };
-    let message_updated = {
-        let store = store.clone();
-        let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessageCreatedEvent>::new("message_updated", None, move |payload| {
-            with_message_info(
-                &store,
-                &sessions,
-                "message.updated",
                 payload.session_id.as_str(),
                 Some(&payload.message),
             )
@@ -1465,7 +1450,6 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         closed,
         deleted,
         message_created,
-        message_updated,
         message_removed,
         meta_updated,
     ]

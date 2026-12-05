@@ -58,7 +58,7 @@ pub(crate) fn session_info(session_id: &str, facts: &SessionFacts, title: &str) 
     })
 }
 
-/// `message.updated` 与 `message.removed` 的 `info`：按角色转换成 `core-wire` 的消息结构。
+/// `message.created` 与 `message.removed` 的 `info`：按角色转换成 `core-wire` 的消息结构。
 ///
 /// `core-wire` 只有 user 与 assistant 两种消息。工具结果在转录里本来就按 user 消息保存，这里
 /// 同样归入 user；system 角色没有对应的线上结构，返回 `None`。user 消息必填的模型、接入方和
