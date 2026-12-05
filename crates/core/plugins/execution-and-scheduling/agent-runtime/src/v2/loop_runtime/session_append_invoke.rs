@@ -1,7 +1,9 @@
-//! 把运行中产生的对话写回会话：轮次循环开始前写入用户输入，模型回复里每个内容块完成时各写入一条消息。
+//! 把运行中产生的对话写回会话：轮次循环开始前写入用户输入，模型回复里每个内容块完成时各写入一条消息，
+//! 工具调用结束后把每个工具结果各写入一条消息。
 
 use super::{LoopContext, LoopEngine};
-use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason};
+use super::llm_request_invoke::result_text;
+use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, ToolResult};
 use context_management_contracts::{
     SessionId,
     pending_deps::ToolUseId,
@@ -11,6 +13,7 @@ use context_management_contracts::{
 };
 use cordis_plugin_sdk::{PluginRunContext, ServiceLookupError, ServiceRef};
 use model_access_contracts::inference::ContentBlock;
+use serde_json::Value;
 
 impl LoopEngine {
     /// 在轮次循环开始前把本次运行的用户输入写入会话。
@@ -96,6 +99,46 @@ pub(super) async fn append_completed_block(
         return Ok(());
     };
     append_message(sessions, session_id, message).await
+}
+
+/// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
+///
+/// 没有会话服务时什么也不做。写入失败立即返回，已经写入的结果不回滚；
+/// 返回的错误说明里带上出错的工具调用 ID。
+pub(super) async fn append_tool_results(
+    sessions: Option<&ServiceRef<SessionService>>,
+    session_id: &SessionId,
+    calls: &[ContentBlock],
+    results: &[ToolResult],
+) -> Result<(), String> {
+    let Some(sessions) = sessions else {
+        return Ok(());
+    };
+    for (call, result) in calls.iter().zip(results) {
+        let ContentBlock::ToolUse { id, .. } = call else {
+            unreachable!("tool calls only contain ToolUse blocks");
+        };
+        append_message(sessions, session_id, tool_result_message(id, result))
+            .await
+            .map_err(|error| format!("tool result {id} was not written: {error}"))?;
+    }
+    Ok(())
+}
+
+/// 一个工具结果对应的工具消息：角色为工具，内容是一个工具结果块。
+///
+/// 结果带文字时原样写入；没有文字的取消、跳过和结果未知按固定说明写入。
+/// 除“已完成”外的结果都标记为出错。
+fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
+    let is_error = !matches!(result, ToolResult::Completed(_));
+    conversation_message(
+        MessageRole::Tool,
+        vec![MessageBlock::ToolResult {
+            tool_use_id: ToolUseId(tool_use_id.to_owned()),
+            content: Value::String(result_text(result).to_owned()),
+            is_error,
+        }],
+    )
 }
 
 /// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。

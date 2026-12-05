@@ -1,4 +1,5 @@
 use super::*;
+use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 
 /// 模型回复里一个已完成的正文块。
@@ -92,4 +93,76 @@ fn user_message_is_one_conversation_text_block() {
     assert!(matches!(message.role, MessageRole::User));
     assert!(matches!(message.kind, MessageKind::Conversation));
     assert_eq!(describe(&message), ["text:帮我看看这个文件"]);
+}
+
+#[test]
+fn completed_tool_result_becomes_one_tool_message() {
+    let message = tool_result_message("call_1", &ToolResult::Completed("file body".into()));
+
+    assert!(matches!(message.role, MessageRole::Tool));
+    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert_eq!(describe_result(&message), [r#"call_1:"file body":false"#]);
+}
+
+#[test]
+fn unsuccessful_tool_results_are_marked_as_error() {
+    for result in [
+        ToolResult::Rejected("tool is disabled".into()),
+        ToolResult::Failed("tool crashed".into()),
+        ToolResult::Cancelled,
+        ToolResult::Skipped,
+        ToolResult::OutcomeUnknown,
+    ] {
+        let message = tool_result_message("call_1", &result);
+
+        assert!(
+            matches!(
+                describe_result(&message).as_slice(),
+                [block] if block.starts_with("call_1:") && block.ends_with(":true")
+            ),
+            "{result:?} 应当写成出错的工具结果"
+        );
+    }
+}
+
+#[test]
+fn results_without_text_use_a_fixed_description() {
+    let expected = [
+        (ToolResult::Cancelled, "tool call cancelled"),
+        (ToolResult::Skipped, "tool call skipped"),
+        (ToolResult::OutcomeUnknown, "tool outcome unknown"),
+    ];
+
+    for (result, text) in expected {
+        let message = tool_result_message("call_1", &result);
+
+        // `content` 是 JSON 值，字符串会带上 JSON 的引号。
+        assert_eq!(describe_result(&message), [format!("call_1:\"{text}\":true")]);
+    }
+}
+
+#[tokio::test]
+async fn tool_results_are_not_written_without_a_session_service() {
+    let calls = [tool_use("call_1")];
+    let results = [ToolResult::Completed("first".into())];
+
+    append_tool_results(None, &SessionId::new("s"), &calls, &results)
+        .await
+        .expect("没有会话服务时不写入，也不算失败");
+}
+
+/// 把工具结果消息的各块转成简写，便于核对内容和种类。
+fn describe_result(message: &Message) -> Vec<String> {
+    message
+        .content
+        .iter()
+        .map(|block| match block {
+            MessageBlock::ToolResult {
+                tool_use_id,
+                content,
+                is_error,
+            } => format!("{}:{content}:{is_error}", tool_use_id.0),
+            other => format!("other:{other:?}"),
+        })
+        .collect()
 }
