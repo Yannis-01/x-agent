@@ -1,8 +1,8 @@
 //! 扩展上下文插件：把可用的技能与命令目录作为静态附件注入每次请求。
 //!
-//! 模型通过请求消息列表发现 `/name` 形式的技能和命令。本插件向
-//! `ContextAttachmentsService` 注册一个静态附件段；每次组装请求时重新求值，
-//! 因此目录变化无需重新注册即可反映到请求中。
+//! 模型通过请求消息列表发现 `/name` 形式的技能和命令，需要时调用 `Skill`
+//! 工具加载正文。本插件向 `ContextAttachmentsService` 注册一个静态附件段；
+//! 每次组装请求时重新求值，因此目录变化无需重新注册即可反映到请求中。
 //!
 //! 注入分两步，对应附件服务的两个注册入口：
 //!
@@ -10,6 +10,10 @@
 //!    一条用户侧的附件消息。
 //! 2. 注册静态附件段，每次收集时从斜杠注册表（或两个目录）读出当前可用的
 //!    扩展，产出一个 `SkillListing` 附件。
+//!
+//! 清单默认只列名称和描述，正文在被使用时才进入上下文。模型拿不到 `Skill`
+//! 工具时，可以用 [`ExtensionContextConfig::include_bodies`] 退回把正文
+//! 也放进清单的做法，代价是每次请求都携带全部正文。
 //!
 //! 附件服务和三个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
 //! 缺少某个来源时只是不列那一类。
@@ -30,6 +34,17 @@ use std::{convert::Infallible, io, sync::Arc};
 /// 静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
 pub const SECTION_NAME: &str = "available_extensions";
 
+/// 上下文注入插件的配置。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ExtensionContextConfig {
+    /// 是否把每一项的正文也放进清单。
+    ///
+    /// 模型能调用 `Skill` 工具时保持关闭：清单只占名称和描述的篇幅，正文在
+    /// 某一项被使用时才进入上下文。只有在模型拿不到这个工具、又需要它按
+    /// 正文执行时才打开，这时每次请求都会携带全部正文。
+    pub include_bodies: bool,
+}
+
 /// 一条目录记录在附件中的一行。
 pub struct Entry {
     pub name: String,
@@ -42,7 +57,10 @@ pub const MAX_BODY_CHARS: usize = 4_000;
 pub const MAX_TOTAL_BODY_CHARS: usize = 16_000;
 
 /// 只列名称和描述时清单开头的说明。
-const LISTING_HEADER: &str = "可用扩展（技能与命令）。调用方式：在输入中以 `/名称` 单独一行引用，正文会作为你的下一条指令载入。\n";
+const LISTING_HEADER: &str = "可用扩展（技能与命令）。用户要求使用其中某一项时，\
+     例如“使用 hello 技能”，或者输入以 `/名称` 开头，\
+     请调用 Skill 工具加载它，name 填写斜杠后面的名称。\
+     正文载入后严格按照正文执行，用户在请求中给出的内容就是这次使用的参数。\n";
 
 /// 连同正文一起列出时清单开头的说明。
 const BODIED_LISTING_HEADER: &str = "可用扩展（技能与命令）。每一项的正文就是使用它时要遵循的指令：\n\
@@ -167,16 +185,22 @@ pub fn collect(
     entries
 }
 
-/// 当前可调用的扩展连同正文，已渲染成附件文本。来源的选择与之前一致：优先注册表。
+/// 当前可调用的扩展，已渲染成附件文本。来源的选择与之前一致：优先注册表。
+///
+/// 默认只列名称和描述；`include_bodies` 打开时连同正文一起列出。
 fn current_listing(
     registry: Option<&SlashCommandRegistryService>,
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
+    include_bodies: bool,
 ) -> String {
     let entries = match registry {
         Some(registry) => collect_registered(registry),
         None => collect(skills, commands),
     };
+    if !include_bodies {
+        return render(&entries);
+    }
     let entries: Vec<(Entry, Option<String>)> = entries
         .into_iter()
         .map(|entry| {
@@ -254,8 +278,8 @@ impl AttachmentSerializeService for SkillListingSerializer {
 pub struct ExtensionContextPlugin;
 
 impl Plugin for ExtensionContextPlugin {
-    type Config = ();
-    type Input = ();
+    type Config = ExtensionContextConfig;
+    type Input = ExtensionContextConfig;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
 
@@ -263,11 +287,11 @@ impl Plugin for ExtensionContextPlugin {
         "codeagent.extension.context"
     }
 
-    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(())
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
     }
 
-    fn inject(&self, (): &Self::Input) -> InjectSpec {
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .optional::<ContextAttachmentsService>()
             .optional::<SlashCommandRegistryService>()
@@ -275,7 +299,11 @@ impl Plugin for ExtensionContextPlugin {
             .optional::<CommandCatalogService>()
     }
 
-    async fn apply(&self, context: PluginRunContext, (): &Self::Input) -> Result<(), io::Error> {
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), io::Error> {
         // 没有附件服务就没有注册目标；其余依赖各自可选。
         let Ok(attachments) = context.service_snapshot::<ContextAttachmentsService>() else {
             return Ok(());
@@ -305,13 +333,18 @@ impl Plugin for ExtensionContextPlugin {
         }
 
         // 第二步：登记静态附件段。每次请求重新求值，目录变化自动生效。
+        let include_bodies = config.include_bodies;
         let handle = attachments
             .api
             .register_static_section(
                 SECTION_NAME,
                 Arc::new(move |_: &AttachmentContext| {
-                    let listing =
-                        current_listing(registry.as_ref(), skills.as_ref(), commands.as_ref());
+                    let listing = current_listing(
+                        registry.as_ref(),
+                        skills.as_ref(),
+                        commands.as_ref(),
+                        include_bodies,
+                    );
                     // 没有可用扩展时不产出附件，避免往请求里塞一条空消息。
                     if listing.is_empty() {
                         return Vec::new();

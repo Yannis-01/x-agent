@@ -11,8 +11,8 @@
 
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_extension_context::{
-    Entry, ExtensionContextPlugin, MAX_BODY_CHARS, MAX_TOTAL_BODY_CHARS, SECTION_NAME,
-    render_with_bodies,
+    Entry, ExtensionContextConfig, ExtensionContextPlugin, MAX_BODY_CHARS, MAX_TOTAL_BODY_CHARS,
+    SECTION_NAME, render_with_bodies,
 };
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use context_management_contracts::context::context_attachments::{
@@ -212,8 +212,22 @@ struct Fixture {
     _project: tempfile::TempDir,
 }
 
-/// 挂载附件服务 → 两个目录 → 本插件。
+/// 挂载附件服务 → 两个目录 → 本插件，使用默认配置。
 async fn fixture(with_commands: bool, with_skills: bool) -> Fixture {
+    fixture_with(
+        with_commands,
+        with_skills,
+        ExtensionContextConfig::default(),
+    )
+    .await
+}
+
+/// 挂载附件服务 → 两个目录 → 本插件，使用给定的配置。
+async fn fixture_with(
+    with_commands: bool,
+    with_skills: bool,
+    config: ExtensionContextConfig,
+) -> Fixture {
     let skills = tempfile::TempDir::new().unwrap();
     let commands = tempfile::TempDir::new().unwrap();
     let project = tempfile::TempDir::new().unwrap();
@@ -243,7 +257,7 @@ async fn fixture(with_commands: bool, with_skills: bool) -> Fixture {
         .await
         .unwrap();
     }
-    root.plugin(ExtensionContextPlugin, ()).await.unwrap();
+    root.plugin(ExtensionContextPlugin, config).await.unwrap();
     Fixture {
         state,
         _runtime: Arc::new(runtime),
@@ -302,14 +316,33 @@ async fn each_request_carries_the_skills_and_commands_as_a_static_attachment() {
     let review = text.find("`/review`").unwrap();
     let safe = text.find("`/safe-edit`").unwrap();
     assert!(review < safe, "{text}");
-    // The body of every listed skill and command travels with it, so the model
-    // can follow an asset without loading it through a tool.
+    // By default only names and descriptions travel: the model loads a body
+    // through the Skill tool when it uses an asset, so a request does not
+    // carry every body.
+    assert!(!text.contains("正文："), "{text}");
+    assert!(!text.contains("Body."), "{text}");
+    assert!(
+        text.contains("请调用 Skill 工具加载它"),
+        "the listing tells the model how to load an asset: {text}"
+    );
+}
+
+#[tokio::test]
+async fn bodies_are_listed_only_when_the_plugin_is_configured_to_include_them() {
+    // The fallback for a model that cannot call the Skill tool: every body is
+    // put into the listing, so the model can follow an asset without a tool.
+    let f = fixture_with(
+        true,
+        true,
+        ExtensionContextConfig {
+            include_bodies: true,
+        },
+    )
+    .await;
+    let text = listing(&f.attachments()).expect("the listing is attached to every request");
+    assert!(text.contains("`/deploy`: Ship the workspace"), "{text}");
     assert_eq!(text.matches("正文：").count(), 4, "{text}");
     assert_eq!(text.matches("  Body.\n").count(), 4, "{text}");
-    assert!(
-        text.contains("直接按该项的正文执行"),
-        "the listing tells the model how to use an asset: {text}"
-    );
 }
 
 #[test]
@@ -526,7 +559,9 @@ async fn with_a_registry_the_listing_follows_what_is_actually_registered() {
     root.plugin(SkillPlugin, SkillConfig::new(user.path(), project.path()))
         .await
         .unwrap();
-    root.plugin(ExtensionContextPlugin, ()).await.unwrap();
+    root.plugin(ExtensionContextPlugin, ExtensionContextConfig::default())
+        .await
+        .unwrap();
 
     let text = listing(&FakeAttachments(state)).unwrap();
     assert!(
