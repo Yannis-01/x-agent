@@ -553,6 +553,8 @@ impl ContextAttachments {
             synthesized: false,
             is_api_error: false,
             stop_reason: None,
+            is_persist: true,
+            is_mute: false,
         })
     }
 

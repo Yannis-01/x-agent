@@ -3290,3 +3290,105 @@ async fn failed_edit_publishes_no_message_events() {
     assert_eq!(ids_of(&view), ["a"]);
     assert_eq!(h.sink.events.lock().unwrap().len(), before);
 }
+
+#[tokio::test]
+async fn a_non_persistent_message_stays_out_of_the_transcript() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut transient = user_message("b", "ephemeral");
+    transient.is_persist = false;
+    h.session
+        .append_message(&sid, transient, None)
+        .await
+        .unwrap();
+    // 内存视图里两条都在，修订照常推进。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b"]);
+    // 转录里只有 a：init 与 a 两条。
+    let entries = h.backend.entries(&sid);
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !entry.to_string().contains("ephemeral"))
+    );
+    // 重新打开后，不持久化的消息不再出现。
+    h.session.close_session(&sid).await.unwrap();
+    h.session.open_session(&sid, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
+}
+
+#[tokio::test]
+async fn a_muted_message_does_not_emit_message_created() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut muted = user_message("b", "quiet");
+    muted.is_mute = true;
+    h.session.append_message(&sid, muted, None).await.unwrap();
+    // 静音消息仍进入视图，只是没有 `message/created`。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b"]);
+    let events = h.sink.events.lock().unwrap();
+    let announced: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::MessageCreated(payload) => Some(payload.message_id.0.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, ["a"]);
+}
+
+#[tokio::test]
+async fn removing_a_muted_message_does_not_emit_message_removed() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut muted = user_message("b", "quiet");
+    muted.is_mute = true;
+    h.session.append_message(&sid, muted, None).await.unwrap();
+    h.session
+        .delete_message(&sid, single("b"), None)
+        .await
+        .unwrap();
+    let events = h.sink.events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RecordedEvent::MessageRemoved(_)))
+    );
+}
+
+#[tokio::test]
+async fn edits_anchor_on_the_last_persisted_message() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let anchor = h.session.get_session_messages(&sid, None).unwrap().messages[0]
+        .uuid
+        .clone();
+    let mut transient = user_message("b", "ephemeral");
+    transient.is_persist = false;
+    h.session
+        .append_message(&sid, transient, None)
+        .await
+        .unwrap();
+    h.session
+        .delete_message(&sid, single("b"), None)
+        .await
+        .unwrap();
+    // 边界不能锚在从未落盘的 b 上，改为锚在 a。
+    let reach = h.backend.reachable(&sid);
+    let last = reach.last().unwrap();
+    assert_eq!(last["subtype"], "revert_boundary");
+    assert_eq!(last["parent_uuid"], anchor);
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
+}

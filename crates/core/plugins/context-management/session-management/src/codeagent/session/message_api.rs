@@ -14,6 +14,13 @@
 //!    随后发布消息事件：每条新追加的消息一次 `message/created`，每条被删除或回退移除的消息一次
 //!    `message/removed`（插入、替换不算追加，也不移除消息，不发布这两种事件）。两种事件都带上
 //!    消息本身，订阅方不必回读会话；
+//!
+//! 消息的 `is_persist` 与 `is_mute` 分别控制两件事：
+//!
+//! - `is_persist == false`：消息不写转录（第 4、5 步），只留在当前进程的内存视图里，重启后从
+//!   转录恢复时不再出现。编辑类写入的边界锚点会跳过这些消息，指向前一条真实存在过的条目；
+//! - `is_mute == true`：消息不让上层感知，第 6 步不发布它的 `message/created` 与
+//!   `message/removed`；消息本身仍按 `is_persist` 落盘、仍在视图里可见。
 //! 7. 返回回执：`entry_seq` 与 `revision` 都是新的会话修订，`receipt_id` 为 `{session_id}:{revision}`，
 //!    `uuid` 取首条写入消息的 uuid，没有写入消息时取回退边界的 uuid。
 //!
@@ -65,8 +72,9 @@ struct WritePlan {
     receipt_uuid: Option<String>,
     /// 以回退边界开头的写入（替换/插入/删除/回退）的编辑点下标；纯追加为 `None`。
     edit_point: Option<usize>,
-    /// 本次编辑重写后缀的新消息；失败时用于把已落盘的后缀同步进内存视图。
-    rewritten_messages: Vec<Message>,
+    /// 本次会写入转录的消息，按写入顺序，不含回退边界。`is_persist == false` 的消息不在其中；
+    /// 失败时用它把已落盘的部分同步进内存视图。
+    persisted: Vec<Message>,
     /// 写入成功后要发布的 `message/created` 事件载荷，按消息顺序。
     created: Vec<MessageCreatedPayload>,
     /// 写入成功后要发布的 `message/removed` 事件载荷，按视图顺序。
@@ -93,23 +101,18 @@ fn removed_payload(entry: &SessionEntry, message: &Message) -> MessageRemovedPay
     }
 }
 
-/// 从原写入计划中取出已确认落盘的新消息（编辑类计划的首条是回退边界）。
-fn committed_messages(op: &Op, landed: usize, rewritten: &[Message]) -> Vec<Message> {
+/// 从原写入计划中取出已确认落盘的消息（编辑类计划的首条是回退边界，它不进入消息视图）。
+fn committed_messages(op: &Op, landed: usize, persisted: &[Message]) -> Vec<Message> {
     match op {
-        Op::Append(messages) => messages.iter().take(landed).cloned().collect(),
-        Op::Replace { with, .. } | Op::Insert { messages: with, .. } => {
-            // 边界占第一条；其后先写新消息，再写被重写的后缀。
-            let after_boundary = landed.saturating_sub(1);
-            let mut committed: Vec<Message> = with.iter().take(after_boundary).cloned().collect();
-            let rewritten_count = after_boundary.saturating_sub(with.len());
-            committed.extend(rewritten.iter().take(rewritten_count).cloned());
-            committed
+        Op::Append(_) => persisted.iter().take(landed).cloned().collect(),
+        Op::Replace { .. } | Op::Insert { .. } | Op::Delete { .. } => {
+            // 边界占第一条，其后才是消息条目。
+            persisted
+                .iter()
+                .take(landed.saturating_sub(1))
+                .cloned()
+                .collect()
         }
-        Op::Delete { .. } => rewritten
-            .iter()
-            .take(landed.saturating_sub(1))
-            .cloned()
-            .collect(),
         Op::Rewind { .. } => Vec::new(),
     }
 }
@@ -252,7 +255,7 @@ impl Session {
             op,
             receipt_uuid,
             edit_point,
-            rewritten_messages,
+            persisted,
             created,
             removed,
         } = planned.map_err(wrap)??;
@@ -262,7 +265,7 @@ impl Session {
             Err(failure) => {
                 // 已落盘的前缀要同步进内存视图；会话此时已被移除的话无从对齐，只返回写入错误。
                 if failure.landed > 0 {
-                    let committed = committed_messages(&op, failure.landed, &rewritten_messages);
+                    let committed = committed_messages(&op, failure.landed, &persisted);
                     let _ = self.update_locked_entry(session_id, &write_lock, |entry| {
                         if let Some(edit_point) = edit_point {
                             if matches!(op, Op::Rewind { .. }) {
@@ -298,11 +301,22 @@ impl Session {
         let revision = self
             .update_locked_entry(session_id, &write_lock, |entry| entry.log.apply(op))
             .map_err(wrap)?;
-        // 视图已更新，此时发布消息事件：订阅方读到的视图包含这次写入的结果。
+        // 视图已更新，此时发布消息事件：订阅方读到的视图包含这次写入的结果。`is_mute` 的消息
+        // 不让上层感知：它们既不产生 `message/created`，被移除时也不产生 `message/removed`。
         for payload in created {
+            if payload.message.is_mute {
+                continue;
+            }
             self.inner.events.message_created(payload);
         }
         for payload in removed {
+            if payload
+                .info
+                .as_ref()
+                .is_some_and(|info| info.message.is_mute)
+            {
+                continue;
+            }
             self.inner.events.message_removed(payload);
         }
         // ⑦
@@ -367,7 +381,13 @@ impl Session {
         } else {
             Vec::new()
         };
-        let entries = messages
+        // `is_persist == false` 的消息只留在内存视图里，不写转录。
+        let persisted: Vec<Message> = messages
+            .iter()
+            .filter(|message| message.is_persist)
+            .cloned()
+            .collect();
+        let entries = persisted
             .iter()
             .map(|message| message_input(message, &entry.context.cwd))
             .collect();
@@ -376,7 +396,7 @@ impl Session {
             op: Op::Append(messages),
             receipt_uuid,
             edit_point: None,
-            rewritten_messages: Vec::new(),
+            persisted,
             created,
             removed: Vec::new(),
         })
@@ -396,7 +416,7 @@ impl Session {
         let (_, now) = self.now();
         self.complete(&mut messages, view, &now);
         let rewritten = self.rewrite(&view[end + 1..]);
-        let (entries, receipt_uuid) = edit_entries(
+        let (entries, persisted, receipt_uuid) = edit_entries(
             &entry.context.cwd,
             &now,
             anchor_at(view, start, entry.init_uuid.as_deref()),
@@ -414,7 +434,7 @@ impl Session {
             },
             receipt_uuid,
             edit_point: Some(start),
-            rewritten_messages: rewritten,
+            persisted,
             created: Vec::new(),
             removed: Vec::new(),
         })
@@ -446,7 +466,7 @@ impl Session {
         let mut messages = messages;
         self.complete(&mut messages, view, &now);
         let rewritten = self.rewrite(&view[at..]);
-        let (entries, receipt_uuid) = edit_entries(
+        let (entries, persisted, receipt_uuid) = edit_entries(
             &entry.context.cwd,
             &now,
             anchor_at(view, at, entry.init_uuid.as_deref()),
@@ -463,7 +483,7 @@ impl Session {
             },
             receipt_uuid,
             edit_point: Some(at),
-            rewritten_messages: rewritten,
+            persisted,
             created: Vec::new(),
             removed: Vec::new(),
         })
@@ -480,7 +500,7 @@ impl Session {
             locate_range(&entry.log, &range).ok_or(DeleteMessageError::InvalidRange(range))?;
         let (_, now) = self.now();
         let rewritten = self.rewrite(&view[end + 1..]);
-        let (entries, receipt_uuid) = edit_entries(
+        let (entries, persisted, receipt_uuid) = edit_entries(
             &entry.context.cwd,
             &now,
             anchor_at(view, start, entry.init_uuid.as_deref()),
@@ -501,7 +521,7 @@ impl Session {
             },
             receipt_uuid,
             edit_point: Some(start),
-            rewritten_messages: rewritten,
+            persisted,
             created: Vec::new(),
             removed,
         })
@@ -519,7 +539,7 @@ impl Session {
             .position(&message_id)
             .ok_or(RewindMessageError::AnchorNotFound(message_id))?;
         let (_, now) = self.now();
-        let (entries, receipt_uuid) = edit_entries(
+        let (entries, persisted, receipt_uuid) = edit_entries(
             &entry.context.cwd,
             &now,
             anchor_at(view, keep, entry.init_uuid.as_deref()),
@@ -535,7 +555,7 @@ impl Session {
             op: Op::Rewind { keep },
             receipt_uuid,
             edit_point: Some(keep),
-            rewritten_messages: Vec::new(),
+            persisted,
             created: Vec::new(),
             removed,
         })
@@ -634,26 +654,28 @@ pub(crate) fn boundary_entry(cwd: &Path, anchor: Option<RevertAnchor>, now: &str
 }
 
 /// 编辑写入的条目序列：回退边界 → 新消息 → 重写的后缀。回执 uuid 取首条写入消息的 uuid，
-/// 没有写入消息时为 `None`。
+/// 没有写入消息时为 `None`。`is_persist == false` 的消息不写转录，但仍在内存视图里。
 fn edit_entries(
     cwd: &Path,
     now: &str,
     anchor: Option<RevertAnchor>,
     new: &[Message],
     rewritten: &[Message],
-) -> (Vec<EntryInput>, Option<String>) {
-    let mut entries = Vec::with_capacity(1 + new.len() + rewritten.len());
+) -> (Vec<EntryInput>, Vec<Message>, Option<String>) {
+    let persisted: Vec<Message> = new
+        .iter()
+        .chain(rewritten)
+        .filter(|message| message.is_persist)
+        .cloned()
+        .collect();
+    let mut entries = Vec::with_capacity(1 + persisted.len());
     entries.push(boundary_entry(cwd, anchor, now));
-    entries.extend(
-        new.iter()
-            .chain(rewritten)
-            .map(|message| message_input(message, cwd)),
-    );
+    entries.extend(persisted.iter().map(|message| message_input(message, cwd)));
     let receipt_uuid = new
         .first()
         .or(rewritten.first())
         .map(|message| message.uuid.clone());
-    (entries, receipt_uuid)
+    (entries, persisted, receipt_uuid)
 }
 
 /// 把 `Message` 编码为转录消息条目。
@@ -662,12 +684,14 @@ fn message_input(message: &Message, cwd: &Path) -> EntryInput {
 }
 
 /// 编辑点 `at` 的前一条消息作为边界锚点；编辑点为首条时锚在 init 条目上，没有 init 可锚时
-/// 无锚（边界开启新链）。
+/// 无锚（边界开启新链）。前一条消息不持久化时继续向前找：锚必须是转录里真实存在的条目。
 fn anchor_at(view: &[Message], at: usize, init_uuid: Option<&str>) -> Option<RevertAnchor> {
-    match at.checked_sub(1) {
-        Some(index) => Some(RevertAnchor::Uuid(view[index].uuid.clone())),
-        None => init_anchor(init_uuid),
-    }
+    view[..at]
+        .iter()
+        .rev()
+        .find(|message| message.is_persist)
+        .map(|message| RevertAnchor::Uuid(message.uuid.clone()))
+        .or_else(|| init_anchor(init_uuid))
 }
 
 /// 锚在会话的 init 条目上：从首条消息起截断的边界（首条编辑、重置）都挂在它上面，init 因此

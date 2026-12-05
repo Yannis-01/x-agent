@@ -73,6 +73,8 @@ fn assistant_message(
         synthesized,
         is_api_error,
         stop_reason: None,
+            is_persist: true,
+            is_mute: false,
     }
 }
 
@@ -89,6 +91,8 @@ fn text_message(id: &str, role: MessageRole, text: &str) -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+            is_persist: true,
+            is_mute: false,
     }
 }
 

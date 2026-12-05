@@ -164,6 +164,8 @@ pub fn project(entry: &EntryValue) -> Projected {
             .and_then(Value::as_bool)
             .unwrap_or(false),
         stop_reason: optional_text(message.get("stopReason")),
+        is_persist: true,
+        is_mute: false,
     })
 }
 
