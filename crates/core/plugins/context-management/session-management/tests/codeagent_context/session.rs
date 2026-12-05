@@ -219,6 +219,7 @@ async fn session_events_register_sessions_for_recovery() {
     root.emit::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
         session_id: restored.clone(),
         source: SessionRestoreSource::Open,
+        title: "(session)".into(),
     })
     .unwrap();
     wait_registered(&context, &restored).await;

@@ -12,9 +12,13 @@
 //!    而后续条目失败时，磁盘上的活动链已在编辑点截断，内存以一次回退对齐磁盘；
 //! 6. 应用视图操作，修订 +1；
 //!    随后发布消息事件：每条新追加的消息一次 `message/created`，每条被删除或回退移除的消息一次
-//!    `message/removed`（插入、替换不算追加，也不移除消息，不发布这两种事件）；
+//!    `message/removed`（插入、替换不算追加，也不移除消息，不发布这两种事件）。两种事件都带上
+//!    消息本身，订阅方不必回读会话；
 //! 7. 返回回执：`entry_seq` 与 `revision` 都是新的会话修订，`receipt_id` 为 `{session_id}:{revision}`，
 //!    `uuid` 取首条写入消息的 uuid，没有写入消息时取回退边界的 uuid。
+//!
+//! 只有走完第 6 步的写入才发布事件。持久化以错误结束时，即便内存视图已按落盘的前缀对齐
+//! （见第 5 步），也不发布任何消息事件：这次写入对调用方而言没有成功。
 //!
 //! 编辑（替换/插入/删除/回退）不改写旧条目：先写一条回退边界，`anchor` 指向编辑点的前一条消息
 //! （编辑点为首条时锚在 init 条目上；没有 init 时无锚，开启新链），再写新消息，最后把编辑点之后的消息**重写**到链尾（保留
@@ -77,13 +81,14 @@ pub(super) struct PersistFailure {
     landed: usize,
 }
 
-/// 一条被删除或回退移除的消息对应的 `message/removed` 事件载荷。
+/// 一条被删除或回退移除的消息对应的 `message/removed` 事件载荷，带上被移除的消息本身。
 fn removed_payload(entry: &SessionEntry, message: &Message) -> MessageRemovedPayload {
     MessageRemovedPayload {
         session_id: entry.context.session_id.clone(),
         message_id: message.id.clone(),
         info: Some(RemovedMessageInfo {
             uuid: message.uuid.clone(),
+            message: message.clone(),
         }),
     }
 }
@@ -349,17 +354,19 @@ impl Session {
         let (_, now) = self.now();
         self.complete(&mut messages, entry.log.view(), &now);
         let receipt_uuid = messages.first().map(|message| message.uuid.clone());
-        let created = notify_created
-            .then(|| {
-                messages.iter().map(|message| MessageCreatedPayload {
+        let created = if notify_created {
+            messages
+                .iter()
+                .map(|message| MessageCreatedPayload {
                     session_id: entry.context.session_id.clone(),
                     message_id: message.id.clone(),
                     uuid: message.uuid.clone(),
+                    message: message.clone(),
                 })
-            })
-            .into_iter()
-            .flatten()
-            .collect();
+                .collect()
+        } else {
+            Vec::new()
+        };
         let entries = messages
             .iter()
             .map(|message| message_input(message, &entry.context.cwd))

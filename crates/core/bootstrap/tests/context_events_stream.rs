@@ -1,11 +1,16 @@
-//! 通过真实服务端验证：会话与消息的领域事件经组合根映射为 SSE 通知，到达客户端事件流。
+//! 通过真实的 HTTP 事件流做黑盒验证：会话与消息的领域事件经组合根映射为 SSE 通知，帧上的
+//! 载荷必须符合 `core-wire` 为对应事件定义的结构。
 //!
-//! 测试挂一个探针插件取得存储服务、`SessionService`、`SessionMetaService` 和 Cordis 上下文，
-//! 用它们触发真实的会话操作或直接发布领域事件，再从事件流上读取对外的
-//! SSE 通知。会话一律通过存储服务的 `SessionCreator` 实现建立，这与 HTTP 接口使用的是同一条路径。
+//! 测试挂一个探针插件取得存储服务、`SessionService`、`SessionMetaService`、事件总线和 Cordis
+//! 上下文，用它们触发真实的会话操作或直接发布领域事件，再像客户端一样从 `GET /api/v1/event`
+//! 读取帧。每一帧去掉事件流附加的两个路由字段（`directory`、`ownerID`）后，都必须能解码成
+//! `core-wire` 为这类事件定义的结构。
+//! 会话一律通过存储服务的 `SessionCreator` 实现建立，这与 HTTP 接口使用的是同一条路径。
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_session_management::storage::SqliteStore;
+use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionMetaService, SessionService,
 };
@@ -18,36 +23,106 @@ use context_management_contracts::{SessionCreateCommand, SessionCreator};
 use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service};
 use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
+use core_wire::events::message::{
+    AssistantMessageFinish, EventMessageCreatedProperties, EventMessageCreatedPropertiesInfo,
+    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo,
+};
+use core_wire::events::message::{EventMessageCreated, EventMessageRemoved};
+use core_wire::events::session::{
+    EventSessionCreated, EventSessionCreatedProperties, EventSessionUpdated,
+    EventSessionUpdatedProperties,
+};
 use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     convert::Infallible,
     io,
     path::PathBuf,
     sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
-use tokio::{
-    io::BufReader,
-    net::TcpStream,
-    sync::oneshot,
-    time::{Duration, sleep},
-};
+use tokio::{io::BufReader, net::TcpStream, sync::oneshot};
 
 #[path = "support/event_stream.rs"]
 mod event_stream;
 use event_stream::*;
 
 const AUTH: &str = "local-context-events-test";
-/// 元数据通知的尾部合并窗口，与组合根映射里的设置一致；等待窗口结束时多留一些余量。
-const UPDATED_WINDOW: Duration = Duration::from_millis(500);
+/// 组合根里 `session.updated` 的合并窗口，与映射的设置一致。
+const COALESCE_WINDOW: Duration = Duration::from_millis(300);
 const CREATED: &str = "00000000-0000-4000-8000-000000000001";
 const RESUMED: &str = "00000000-0000-4000-8000-000000000002";
 const META: &str = "00000000-0000-4000-8000-000000000003";
 const MESSAGES: &str = "00000000-0000-4000-8000-000000000004";
 const MISSING: &str = "00000000-0000-4000-8000-000000000005";
 
+/// 事件流在每条带会话的通知上附加的两个路由字段。它们是流按所有者和目录过滤事件的依据，
+/// 不在 `core-wire` 的定义里。
+const ROUTING_FIELDS: [&str; 2] = ["directory", "ownerID"];
+
 /// 哨兵会话的 ID。转录后端只接受 UUID 形状的会话 ID。
 fn sentinel_id(index: usize) -> String {
     format!("00000000-0000-4000-8000-{:012x}", 0x100 + index)
+}
+
+/// 事件流上的一帧去掉路由字段后，必须能解码成 `core-wire` 为这类事件定义的结构。
+fn wire<T: serde::de::DeserializeOwned>(frame: &Value) -> T {
+    let mut stripped = frame.clone();
+    let Some(properties) = stripped
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    else {
+        panic!("the frame has no properties: {frame}");
+    };
+    for field in ROUTING_FIELDS {
+        assert!(
+            properties.remove(field).is_some(),
+            "the stream adds {field}: {frame}"
+        );
+    }
+    serde_json::from_value(stripped.clone()).unwrap_or_else(|error| {
+        panic!(
+            "the frame is not the core-wire event {}: {error}\n{stripped}",
+            std::any::type_name::<T>()
+        )
+    })
+}
+
+/// 帧上除路由字段以外的字段名，按字典序。
+fn payload_fields(frame: &Value) -> Vec<String> {
+    let mut fields: Vec<String> = frame["properties"]
+        .as_object()
+        .expect("properties is an object")
+        .keys()
+        .filter(|field| !ROUTING_FIELDS.contains(&field.as_str()))
+        .cloned()
+        .collect();
+    fields.sort();
+    fields
+}
+
+fn session_created(frame: &Value) -> EventSessionCreatedProperties {
+    assert_eq!(frame["type"], "session.created");
+    let event: EventSessionCreated = wire(frame);
+    event.properties
+}
+
+fn session_updated(frame: &Value) -> EventSessionUpdatedProperties {
+    assert_eq!(frame["type"], "session.updated");
+    let event: EventSessionUpdated = wire(frame);
+    event.properties
+}
+
+fn message_created(frame: &Value) -> EventMessageCreatedProperties {
+    assert_eq!(frame["type"], "message.created");
+    let event: EventMessageCreated = wire(frame);
+    event.properties
+}
+
+fn message_removed(frame: &Value) -> EventMessageRemovedProperties {
+    assert_eq!(frame["type"], "message.removed");
+    let event: EventMessageRemoved = wire(frame);
+    event.properties
 }
 
 /// 保存探针插件拿到的运行上下文；服务在用到时再解析。依赖按可选方式声明：
@@ -65,7 +140,7 @@ impl Plugin for ProbePlugin {
     type ApplyError = io::Error;
 
     fn name(&self) -> &str {
-        "codeagent.context_events_probe"
+        "codeagent.context-events-probe"
     }
 
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
@@ -77,6 +152,7 @@ impl Plugin for ProbePlugin {
             .optional::<SqliteStore>()
             .optional::<SessionService>()
             .optional::<SessionMetaService>()
+            .optional::<SseEventBusService>()
     }
 
     async fn apply(
@@ -110,6 +186,10 @@ impl Probe {
     }
 
     fn meta(&self) -> Arc<SessionMetaService> {
+        self.service()
+    }
+
+    fn bus(&self) -> Arc<SseEventBusService> {
         self.service()
     }
 
@@ -221,30 +301,47 @@ impl Running {
     }
 }
 
-/// SDV for the sources of the outward session.created notification.
-/// # Brief
-/// A session created through `SessionCreateService` produces session.created with source "create";
-/// opening an existing session through `open_session` produces session.created with source
-/// "resume"; the internal session/created domain event produces no outward notification.
+/// 新建与恢复都会产生对外的 `session.created`：载荷是 `core-wire` 定义的会话事件，并带会话
+/// 标题；内部的 `session/created` 领域事件不产生对外通知。
 #[tokio::test]
-async fn session_created_carries_create_and_resume_sources() {
+async fn session_created_follows_the_core_wire_session_event() {
     let mut running = start().await;
-    running.create(CREATED);
-    let created = next_event(&mut running.stream, "session.created").await;
-    assert_eq!(created["properties"]["sessionID"], CREATED);
-    assert_eq!(created["properties"]["source"], "create");
 
+    // 新建：载荷只有 core-wire 定义的两个字段，标题取创建回执里的标题。
+    running.create(CREATED);
+    let frame = next_event(&mut running.stream, "session.created").await;
+    let properties = session_created(&frame);
+    assert_eq!(properties.session_id, CREATED);
+    assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
+    let info = properties.info;
+    assert_eq!(info.id, CREATED);
+    assert_eq!(
+        info.title, "(session)",
+        "a legacy create has no title receipt"
+    );
+    assert_eq!(info.project_id, "default");
+    assert_eq!(
+        info.slug, "session",
+        "the slug is derived from the default title"
+    );
+    assert!(info.time.created > 0.0);
+
+    // 恢复已有会话：同一个对外事件，带恢复时解析出的会话标题。
     running.create(RESUMED);
     next_event(&mut running.stream, "session.created").await;
     let resumed = running.register(RESUMED).await;
+    set_title(&running.probe, RESUMED, "Fix login").await;
     let sessions = running.probe.sessions();
     sessions.api.close_session(&resumed).await.unwrap();
     sessions.api.open_session(&resumed, None).await.unwrap();
-    let resumed = next_event(&mut running.stream, "session.created").await;
-    assert_eq!(resumed["properties"]["sessionID"], RESUMED);
-    assert_eq!(resumed["properties"]["source"], "resume");
+    let frame = next_event(&mut running.stream, "session.created").await;
+    let properties = session_created(&frame);
+    assert_eq!(properties.session_id, RESUMED);
+    assert_eq!(properties.info.id, RESUMED);
+    assert_eq!(properties.info.title, "Fix login");
+    assert_eq!(properties.info.slug, "fix-login");
 
-    // 领域事件 session/created 不再产生对外的 session.created，否则首轮对话会重复通知。
+    // 领域事件 session/created 不产生对外的 session.created，否则首轮对话会重复通知。
     running
         .probe
         .emit::<SessionCreatedEvent>(SessionCreatedPayload {
@@ -252,94 +349,162 @@ async fn session_created_carries_create_and_resume_sources() {
             cwd: running.cwd(),
         });
     let before = running.window().await;
-    assert!(
-        before.iter().all(|(name, _)| name != "session.created"),
-        "{before:?}"
-    );
+    assert!(before.iter().all(|(name, _)| name != "session.created"));
     running.stop().await;
 }
 
-/// SDV for routing failures in the event mappings.
-/// # Brief
-/// A domain event whose session has no routing context is dropped without ending the stream;
-/// the next notification still arrives.
+/// 会话没有路由信息的领域事件被丢弃，事件流不受影响；总线把它计入被过滤的映射，而不是
+/// 上下文无效。
 #[tokio::test]
 async fn event_without_routing_is_dropped() {
     let mut running = start().await;
+    let bus = running.probe.bus();
+    let before = bus.observation();
     running
         .probe
         .emit::<SessionClosedEvent>(SessionClosedPayload {
             session_id: SessionId::from(MISSING),
         });
-    let before = running.window().await;
+    let seen = running.window().await;
     assert!(
-        before.iter().all(|(name, _)| name != "session.closed"),
-        "{before:?}"
+        seen.iter().all(|(name, _)| name != "session.closed"),
+        "{seen:?}"
+    );
+    let after = bus.observation();
+    assert_eq!(
+        after.mapping_dropped_filtered,
+        before.mapping_dropped_filtered + 1
+    );
+    assert_eq!(
+        after.mapping_dropped_invalid_context, before.mapping_dropped_invalid_context,
+        "a session without routing is not a context failure of the bus"
     );
     running.stop().await;
 }
 
-/// SDV for the coalescing of session.updated notifications.
-/// # Brief
-/// Three metadata writes in quick succession produce two session.updated notifications:
-/// the first write immediately and the last write when the window ends; the middle one is skipped.
+/// 短时间内的多次标题变更各产生一条 `session.updated`，每条都带变更后的会话标题：第一次变更
+/// 立即推送，最后一次在合并窗口结束时推送，中间的被合并掉。每条通知都是 `core-wire` 定义的
+/// `session.updated` 事件。
 #[tokio::test]
 async fn session_updated_is_coalesced() {
     let mut running = start().await;
     running.create(META);
     next_event(&mut running.stream, "session.created").await;
     running.register(META).await;
-    for value in ["v1", "v2", "v3"] {
-        set_meta(&running.probe, META, value).await;
+    let mut written = Vec::new();
+    for title in ["v1", "v2", "v3"] {
+        set_title(&running.probe, META, title).await;
+        written.push(Instant::now());
     }
-    let before = running.window().await;
-    let first = updates_in(&before);
-    assert_eq!(first.len(), 1, "{first:?}");
-    assert_eq!(
-        first[0]["properties"]["changed_entries"][0]["value"], "v1",
-        "{first:?}"
-    );
+    // 每次写入完成时它的通知事件随即发出，所以相邻两次写入的间隔就是两条通知的间隔。
+    let coalesced =
+        written[1] - written[0] < COALESCE_WINDOW && written[2] - written[1] < COALESCE_WINDOW;
 
-    // 窗口结束后推送被合并的最后一条。
-    sleep(UPDATED_WINDOW).await;
-    let before = running.window().await;
-    let last = updates_in(&before);
-    assert_eq!(last.len(), 1, "{last:?}");
+    // 最后一次变更的通知一定会发出；读到它为止。会话登记后标题插件可能补写初始元数据，
+    // 那些通知的标题不在本测试写入的标题之列，不参与比较。
+    let mut titles = Vec::new();
+    while titles.last().is_none_or(|title| title != "v3") {
+        let frame = next_event(&mut running.stream, "session.updated").await;
+        let properties = session_updated(&frame);
+        assert_eq!(properties.session_id, META);
+        if ["v1", "v2", "v3"].contains(&properties.info.title.as_str()) {
+            titles.push(properties.info.title);
+        }
+    }
+    assert_eq!(titles.first().map(String::as_str), Some("v1"));
     assert_eq!(
-        last[0]["properties"]["changed_entries"][0]["value"], "v3",
-        "{last:?}"
+        titles.iter().collect::<HashSet<_>>().len(),
+        titles.len(),
+        "a title is never pushed twice: {titles:?}"
     );
+    // 三次写入都落在同一个合并窗口里时，中间那次被合并掉；机器较慢、写入跨过窗口时，
+    // 每次变更各推送一次。
+    let expected: Vec<String> = if coalesced {
+        &["v1", "v3"][..]
+    } else {
+        &["v1", "v2", "v3"][..]
+    }
+    .iter()
+    .map(|title| (*title).to_owned())
+    .collect();
+    assert_eq!(titles, expected);
+
+    // 最后一次变更之后不再有通知。
+    let seen = running.window().await;
+    assert!(seen.iter().all(|(name, _)| name != "session.updated"));
     running.stop().await;
 }
 
-/// SDV for the message and close notifications.
-/// # Brief
-/// Appending messages produces one message.created per message; deleting a range and rewinding
-/// produce one message.removed per removed message; closing the session produces session.closed.
+/// 追加 user 或 assistant 消息各产生一条 `message.created`，并带上消息本身；删除区间和回退
+/// 为每条被移除的消息产生一条 `message.removed`；system 角色的消息不产生 `message.created`
+/// （`core-wire` 没有对应的消息类型）；关闭会话产生 `session.closed`，它只带会话 ID。
 #[tokio::test]
-async fn message_and_close_events_follow_session_operations() {
+async fn message_and_close_events_follow_the_core_wire_definitions() {
     let mut running = start().await;
     running.create(MESSAGES);
     next_event(&mut running.stream, "session.created").await;
     let session_id = running.register(MESSAGES).await;
     let sessions = running.probe.sessions();
+    let sessions = &sessions.api;
 
     for id in ["m1", "m2", "m3"] {
         sessions
-            .api
-            .append_message(&session_id, text_message(id), None)
+            .append_message(&session_id, text_message(id, MessageRole::User), None)
             .await
             .unwrap();
     }
     for id in ["m1", "m2", "m3"] {
-        let created = next_event(&mut running.stream, "message.created").await;
-        assert_eq!(created["properties"]["sessionID"], MESSAGES);
-        assert_eq!(created["properties"]["messageID"], id);
-        assert!(created["properties"]["info"]["uuid"].is_string());
+        let frame = next_event(&mut running.stream, "message.created").await;
+        let properties = message_created(&frame);
+        assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
+        assert_eq!(properties.session_id, MESSAGES);
+        let EventMessageCreatedPropertiesInfo::UserMessage(info) = properties.info else {
+            panic!("a user message is carried as a core-wire user message");
+        };
+        assert_eq!(info.id, id);
+        assert_eq!(info.session_id, MESSAGES);
+        assert!(info.time.created > 0.0);
     }
 
+    // assistant 消息带上 token 用量与结束原因。
+    let mut reply = text_message("a1", MessageRole::Assistant);
+    reply.usage = Some(NormalizedTokenUsage {
+        input_tokens: 12,
+        output_tokens: 3,
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: 4,
+    });
+    reply.stop_reason = Some("end_turn".into());
     sessions
-        .api
+        .append_message(&session_id, reply, None)
+        .await
+        .unwrap();
+    let frame = next_event(&mut running.stream, "message.created").await;
+    let EventMessageCreatedPropertiesInfo::AssistantMessage(info) = message_created(&frame).info
+    else {
+        panic!("an assistant message is carried as a core-wire assistant message");
+    };
+    assert_eq!(info.id, "a1");
+    assert_eq!(
+        info.tokens
+            .as_ref()
+            .and_then(|tokens| tokens["input"].as_f64()),
+        Some(12.0)
+    );
+    assert_eq!(info.finish, Some(AssistantMessageFinish::Completed));
+
+    // system 角色的消息在 core-wire 里没有对应的类型：不产生 message.created。
+    sessions
+        .append_message(&session_id, text_message("s1", MessageRole::System), None)
+        .await
+        .unwrap();
+    let seen = running.window().await;
+    assert!(
+        seen.iter().all(|(name, _)| name != "message.created"),
+        "{seen:?}"
+    );
+
+    sessions
         .delete_message(
             &session_id,
             MessageRange {
@@ -351,30 +516,37 @@ async fn message_and_close_events_follow_session_operations() {
         .await
         .unwrap();
     for id in ["m2", "m3"] {
-        let removed = next_event(&mut running.stream, "message.removed").await;
-        assert_eq!(removed["properties"]["sessionID"], MESSAGES);
-        assert_eq!(removed["properties"]["messageID"], id);
+        let frame = next_event(&mut running.stream, "message.removed").await;
+        let properties = message_removed(&frame);
+        assert_eq!(payload_fields(&frame), ["info", "messageID", "sessionID"]);
+        assert_eq!(properties.session_id, MESSAGES);
+        assert_eq!(properties.message_id, id);
+        match properties.info.expect("the removed message is carried") {
+            EventMessageRemovedPropertiesInfo::UserMessage(info) => assert_eq!(info.id, id),
+            other => panic!("the removed message is a user message, got {other:?}"),
+        }
     }
 
     sessions
-        .api
         .rewind_message(&session_id, MessageId("m1".into()), None)
         .await
         .unwrap();
-    let removed = next_event(&mut running.stream, "message.removed").await;
-    assert_eq!(removed["properties"]["messageID"], "m1");
+    let frame = next_event(&mut running.stream, "message.removed").await;
+    assert_eq!(message_removed(&frame).message_id, "m1");
 
-    sessions.api.close_session(&session_id).await.unwrap();
-    let closed = next_event(&mut running.stream, "session.closed").await;
-    assert_eq!(closed["properties"]["sessionID"], MESSAGES);
+    sessions.close_session(&session_id).await.unwrap();
+    let frame = next_event(&mut running.stream, "session.closed").await;
+    // core-wire 没有定义 session.closed；它只带会话 ID。
+    assert_eq!(payload_fields(&frame), ["sessionID"]);
+    assert_eq!(frame["properties"]["sessionID"], MESSAGES);
     running.stop().await;
 }
 
-fn text_message(id: &str) -> Message {
+fn text_message(id: &str, role: MessageRole) -> Message {
     Message {
         id: MessageId(id.into()),
         uuid: String::new(),
-        role: MessageRole::User,
+        role,
         kind: MessageKind::Conversation,
         content: vec![MessageBlock::Text(format!("message {id}"))],
         timestamp: String::new(),
@@ -386,29 +558,22 @@ fn text_message(id: &str) -> Message {
     }
 }
 
-async fn set_meta(probe: &Probe, session_id: &str, value: &str) {
+/// 写入会话的自定义标题；每次写入都会触发一次 `session.updated`。
+async fn set_title(probe: &Probe, session_id: &str, title: &str) {
     probe
         .meta()
         .api
         .set_session_meta(SetSessionMetaParams {
             session_id: SessionId::from(session_id),
             plugin_name: "context-events-probe".into(),
-            name: "marker".into(),
-            value: json!(value),
+            name: "custom_title".into(),
+            value: json!(title),
             operation_id: None,
             expected_revision: None,
             expected_metadata_projection_revision: None,
         })
         .await
         .unwrap();
-}
-
-fn updates_in(events: &[(String, Value)]) -> Vec<&Value> {
-    events
-        .iter()
-        .filter(|(name, _)| name == "session.updated")
-        .map(|(_, body)| body)
-        .collect()
 }
 
 /// 服务启动需要的最小模型目录；这里不发起模型请求。

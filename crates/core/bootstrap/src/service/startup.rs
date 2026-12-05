@@ -913,12 +913,12 @@ impl LocalService {
     }
 }
 
-/// 装配纯实时通知总线：声明会话事实映射并接线事实发射器。
+/// 装配纯实时通知总线：声明会话事实、权限与上下文领域事件的映射，并接线事实发射器。
 pub async fn mount_sse_event_bus(
     runtime: &mut BuiltinRuntime,
     store: &SqliteStore,
 ) -> io::Result<Arc<SseEventBusService>> {
-    let mut mappings = vec![session_fact_mapping()];
+    let mut mappings = vec![session_fact_mapping(Arc::new(store.clone()))];
     mappings.extend(permission_event_mappings(Arc::new(store.clone())));
     mappings.extend(context_event_mappings(Arc::new(store.clone())));
     let service = runtime
@@ -945,8 +945,11 @@ pub async fn mount_sse_event_bus(
 }
 
 /// 会话事实映射：事实词表 → 通知类型翻译，词汇治理收口在此。
-fn session_fact_mapping() -> ErasedMapping {
-    EventMapping::<SessionFactEvent>::new("session_fact", None, project_session_fact).into()
+fn session_fact_mapping(store: Arc<SqliteStore>) -> ErasedMapping {
+    EventMapping::<SessionFactEvent>::new("session_fact", None, move |event| {
+        project_session_fact(event, &store)
+    })
+    .into()
 }
 
 fn session_fact_event_type(fact: &str) -> &'static str {
@@ -1114,31 +1117,56 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     vec![asked, replied, timeout, mode_changed, rules_updated]
 }
 
-/// `session.updated` 的最小发射间隔：窗口内只保留最后一次元数据变更。
+/// `session.updated` 的最小发射间隔：窗口内只保留最后一次通知。
+///
+/// 通知带的是变更后的完整会话信息，合并不会丢掉变更内容；客户端把它当作“重新读取会话”的
+/// 信号，不依赖它传递增量。
 const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
 
-/// 上下文插件在 Cordis 事件总线上发布的会话与消息领域事件：翻译为客户端通知。
+/// 组装载荷并自检：载荷不符合 `core-wire` 的结构时记一条警告并返回 `None`，调用方据此丢弃这条
+/// 事件。出现这种情况说明映射有缺陷，需要能被发现。
+fn payload_or_warn<T>(
+    event_type: &'static str,
+    session_id: &str,
+    project: impl FnOnce() -> Result<T, serde_json::Error>,
+) -> Option<T> {
+    match project() {
+        Ok(value) => Some(value),
+        Err(error) => {
+            tracing::warn!(
+                target: "codeagent_sse_event_bus",
+                event_type,
+                session_id,
+                %error,
+                "context_event_payload_rejected"
+            );
+            None
+        }
+    }
+}
+
+/// 上下文插件在 Cordis 事件总线上发布的会话与消息领域事件：翻译为客户端通知，载荷按
+/// `core-wire` 为对应事件定义的结构组装（见 [`super::context_events`]）。
 ///
-/// 这些事件只属于一个会话，不进入全局事件流：按负载里的会话 ID 查出路由，查不到时
-/// 丢弃这一条（总线记入 `invalid_context` 计数），事件流本身不受影响。
-/// 对外的载荷只带标识，不带消息正文。
+/// 这些事件只属于一个会话，不进入全局事件流：按负载里的会话 ID 查出路由与登记信息，查不到时
+/// 丢弃这一条（总线计入 `filtered`），事件流本身不受影响。`session.closed` 在 `core-wire` 里
+/// 没有对应的定义，只带会话 ID。
 fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+    use super::context_events;
+    use agent_runtime_contracts::TurnAdmissionScope;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
         MessageCreatedEvent, SessionClosedEvent, SessionStateRestoredEvent,
     };
+    use context_management_contracts::session::{Message, MessageRole};
 
-    /// 把一个领域事件投影为会话通知；会话没有路由信息时返回 `None`。
-    fn notification<E>(
+    /// 只带会话 ID 的会话通知；会话没有路由信息时返回 `None`。
+    fn identified(
         store: &SqliteStore,
         event_type: &'static str,
         session_id: &str,
-        payload: serde_json::Value,
-    ) -> Option<Notification>
-    where
-        E: cordis_rs::Event<Output = ()>,
-    {
+    ) -> Option<Notification> {
         let routing = store.session_routing(session_id).ok().flatten()?;
         Some(Notification {
             event_type,
@@ -1147,26 +1175,67 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                 routing,
             },
             parent_session_id: None,
-            payload,
+            payload: serde_json::json!({ "sessionID": session_id }),
         })
     }
 
-    // 恢复已有会话不是新建，但对客户端同样意味着“会话已可用”：与新建共用
-    // `session.created`，用 `source` 区分来源。
+    /// 带会话信息的会话通知：`session.created` 与 `session.updated`。`title` 是事件的发布方
+    /// 解析好的显示标题。
+    fn with_session_info(
+        store: &SqliteStore,
+        event_type: &'static str,
+        session_id: &str,
+        title: &str,
+    ) -> Option<Notification> {
+        let mut notification = identified(store, event_type, session_id)?;
+        let record = store.session_record(session_id).ok().flatten()?;
+        let info = payload_or_warn(event_type, session_id, || {
+            context_events::session_info(session_id, &record, title)
+        })?;
+        notification.payload = serde_json::json!({ "sessionID": session_id, "info": info });
+        Some(notification)
+    }
+
+    /// 消息通知：带会话 ID 和 `core-wire` 定义的消息结构。`core-wire` 的 `message.created` 与
+    /// `message.removed` 都是这两个字段，`message.removed` 另带 `messageID`，由调用方补上。
+    /// 发布方拿不到消息内容（`message` 为 `None`）或者消息是 system 角色时没有 `info`。
+    fn with_message_info(
+        store: &SqliteStore,
+        event_type: &'static str,
+        session_id: &str,
+        message: Option<&Message>,
+    ) -> Option<Notification> {
+        let mut notification = identified(store, event_type, session_id)?;
+        let mut payload = serde_json::json!({ "sessionID": session_id });
+        if let Some(message) = message {
+            let model = store
+                .read_session_model_selection(session_id, TurnAdmissionScope::Launcher)
+                .ok()
+                .flatten();
+            let info = payload_or_warn(event_type, session_id, || {
+                context_events::message_info(message, session_id, model.as_ref())
+            })?;
+            if let Some(info) = info {
+                payload["info"] = info;
+            }
+        }
+        notification.payload = payload;
+        Some(notification)
+    }
+
     let restored = {
         let store = store.clone();
         EventMapping::<SessionStateRestoredEvent>::new(
             "session_state_restored",
             None,
             move |payload| {
-                notification::<SessionStateRestoredEvent>(
+                // 恢复已有会话不是新建，但对客户端同样意味着“会话已可用”：与新建共用
+                // `session.created`。
+                with_session_info(
                     &store,
                     "session.created",
                     payload.session_id.as_str(),
-                    serde_json::json!({
-                        "sessionID": payload.session_id.as_str(),
-                        "source": "resume",
-                    }),
+                    &payload.title,
                 )
             },
         )
@@ -1175,27 +1244,23 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     let closed = {
         let store = store.clone();
         EventMapping::<SessionClosedEvent>::new("session_closed", None, move |payload| {
-            notification::<SessionClosedEvent>(
-                &store,
-                "session.closed",
-                payload.session_id.as_str(),
-                serde_json::json!({ "sessionID": payload.session_id.as_str() }),
-            )
+            identified(&store, "session.closed", payload.session_id.as_str())
         })
         .into()
     };
     let message_created = {
         let store = store.clone();
         EventMapping::<MessageCreatedEvent>::new("message_created", None, move |payload| {
-            notification::<MessageCreatedEvent>(
+            // `core-wire` 要求 `message.created` 带 `info`，而 system 角色的消息没有对应的线上
+            // 结构：这种消息不发布。
+            if payload.message.role == MessageRole::System {
+                return None;
+            }
+            with_message_info(
                 &store,
                 "message.created",
                 payload.session_id.as_str(),
-                serde_json::json!({
-                    "sessionID": payload.session_id.as_str(),
-                    "messageID": payload.message_id.0,
-                    "info": { "uuid": payload.uuid },
-                }),
+                Some(&payload.message),
             )
         })
         .into()
@@ -1203,16 +1268,15 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     let message_removed = {
         let store = store.clone();
         EventMapping::<MessageRemovedEvent>::new("message_removed", None, move |payload| {
-            notification::<MessageRemovedEvent>(
+            let message = payload.info.as_ref().map(|info| &info.message);
+            let mut notification = with_message_info(
                 &store,
                 "message.removed",
                 payload.session_id.as_str(),
-                serde_json::json!({
-                    "sessionID": payload.session_id.as_str(),
-                    "messageID": payload.message_id.0,
-                    "info": payload.info.as_ref().map(|info| serde_json::json!({ "uuid": info.uuid })),
-                }),
-            )
+                message,
+            )?;
+            notification.payload["messageID"] = serde_json::json!(payload.message_id.0.as_str());
+            Some(notification)
         })
         .into()
     };
@@ -1222,11 +1286,11 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
             "session_meta_updated",
             Some(SESSION_UPDATED_INTERVAL),
             move |payload| {
-                notification::<SessionMetaUpdatedEvent>(
+                with_session_info(
                     &store,
                     "session.updated",
                     payload.session_id.as_str(),
-                    serde_json::to_value(payload).ok()?,
+                    &payload.title,
                 )
             },
         )
@@ -1241,14 +1305,27 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     ]
 }
 
-fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {
+/// 会话事实 → 通知。新建会话的事实按 `core-wire` 的定义带上会话信息：标题取创建回执里记录的
+/// 标题，没有回执（旧式创建）时用默认标题。
+fn project_session_fact(event: &SessionFactEvent, store: &SqliteStore) -> Option<Notification> {
+    use super::context_events::{self, DEFAULT_TITLE};
+
     let fact = &event.fact;
     let mut payload = fact.payload.clone();
-    // 新建会话的事实只来自存储层写入；补上来源，客户端据此与恢复通知区分。
-    if fact.fact == "SessionCreated"
-        && let Some(fields) = payload.as_object_mut()
-    {
-        fields.insert("source".into(), serde_json::Value::String("create".into()));
+    if fact.fact == "SessionCreated" {
+        let session_id = fact.session_id.as_str();
+        let record = store.session_record(session_id).ok().flatten()?;
+        let title = record
+            .title
+            .clone()
+            .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+        let info = payload_or_warn("session.created", session_id, || {
+            context_events::session_info(session_id, &record, &title)
+        })?;
+        payload = serde_json::json!({
+            "sessionID": session_id,
+            "info": info,
+        });
     }
     Some(Notification {
         event_type: session_fact_event_type(&fact.fact),

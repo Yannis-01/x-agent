@@ -30,9 +30,9 @@ use context_management_contracts::session::session::{
 };
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CrossProjectResumeResult, DeleteMessageError,
-    InsertMessageError, ListSessionsParams, Message, MessageId, MessageRange, MessageRevision,
-    MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
-    SessionLogEntry, SessionResponse, SessionScope,
+    InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId, MessageRange,
+    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
+    RewindMessageError, SessionLogEntry, SessionResponse, SessionScope,
 };
 use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::CancellationToken;
@@ -3060,6 +3060,105 @@ async fn append_publishes_one_created_event_per_message() {
             })
     );
     assert!(removed_events(&h).is_empty());
+}
+
+/// 消息里唯一文本块的内容；不是单文本块时 panic。
+fn text_of(message: &Message) -> &str {
+    match message.content.as_slice() {
+        [MessageBlock::Text(text)] => text,
+        other => panic!("expected one text block, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn message_events_carry_the_message_itself() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    let created = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::MessageCreated(payload) => Some(payload.clone()),
+            _ => None,
+        })
+        .expect("append publishes message/created");
+    let stored = h
+        .session
+        .get_session_messages(&sid, None)
+        .unwrap()
+        .messages
+        .remove(0);
+    // 事件自带进入视图的那条消息：标识与内容都和会话里的一致。
+    assert_eq!(created.message_id, created.message.id);
+    assert_eq!(created.uuid, created.message.uuid);
+    assert_eq!(created.message.id.0, "m1");
+    assert_eq!(text_of(&created.message), "m1");
+    assert_eq!(created.message.uuid, stored.uuid);
+    assert_eq!(text_of(&created.message), text_of(&stored));
+
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: MessageId("m1".into()),
+                end: MessageId("m1".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let removed = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::MessageRemoved(payload) => Some(payload.info.clone()),
+            _ => None,
+        })
+        .expect("delete publishes message/removed")
+        .expect("the session plugin knows the removed message");
+    assert_eq!(removed.message.id.0, "m1");
+    assert_eq!(removed.uuid, stored.uuid);
+    assert_eq!(text_of(&removed.message), text_of(&stored));
+}
+
+#[tokio::test]
+async fn state_restored_carries_the_session_title() {
+    let h = harness();
+    let titled = seed_session(&h, "titled", "/p", 1, &[("msg-1", "first prompt")]);
+    h.meta.insert(&titled, "custom_title", json!("Fix login"));
+    let untitled = seed_session(&h, "untitled", "/p", 2, &[("msg-1", "first prompt")]);
+    h.sink.events.lock().unwrap().clear();
+    h.session.open_session(&titled, None).await.unwrap();
+    h.session.open_session(&untitled, None).await.unwrap();
+    let titles: Vec<(String, String)> = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::StateRestored(payload) => Some((
+                payload.session_id.as_str().to_owned(),
+                payload.title.clone(),
+            )),
+            _ => None,
+        })
+        .collect();
+    // 标题按会话查询使用的回退链解析：自定义标题优先，其次首条 prompt。
+    assert_eq!(
+        titles,
+        [
+            ("titled".into(), "Fix login".into()),
+            ("untitled".into(), "first prompt".into())
+        ]
+    );
 }
 
 #[tokio::test]

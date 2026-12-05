@@ -88,4 +88,8 @@ pub struct SessionMetaUpdatedPayload {
     pub projection_version: u32,
     /// 本次提交的变更项。
     pub changed_entries: Vec<MetaChangedEntry>,
+    /// 本次变更后会话的显示标题（按会话查询使用的标题回退链解析）。
+    ///
+    /// 供对外通知随变更一并告知客户端，订阅方不必为此回读元数据。
+    pub title: String,
 }

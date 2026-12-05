@@ -799,6 +799,7 @@ fn recording_sink_records_events_in_order_and_drops_them_when_failing() {
     sink.state_restored(SessionStateRestoredPayload {
         session_id: SessionId::from("s"),
         source: SessionRestoreSource::Open,
+        title: "(session)".into(),
     });
     sink.closed(SessionClosedPayload {
         session_id: SessionId::from("old"),
