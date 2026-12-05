@@ -1,4 +1,4 @@
-use super::{LoopContext, LoopEngine, git_bash};
+use super::{LoopContext, LoopEngine};
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use context_management_contracts::{
@@ -9,7 +9,8 @@ use context_management_contracts::{
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::ModelRef;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, MessageContent, Role, SystemBlock,
+    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, MessageContent, Role,
+    SystemBlock,
 };
 
 impl LoopEngine {
@@ -56,20 +57,32 @@ impl LoopEngine {
                 .collect();
             (Vec::new(), system, Vec::new())
         };
-        tools.retain(|tool| tool.name != git_bash::NAME);
-        tools.push(git_bash::definition());
+        // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤。
+        let policy = agent.tool_policy.as_ref();
+        tools.retain(|tool| {
+            policy.is_none_or(|policy| {
+                !policy.deny.iter().any(|denied| denied == &tool.name)
+                    && policy
+                        .allow
+                        .as_ref()
+                        .is_none_or(|allow| allow.iter().any(|allowed| allowed == &tool.name))
+            })
+        });
         let messages = ctx.request_messages.get_or_insert_with(|| {
-            if messages.is_empty() && let Some(history) = &self.conversation_history {
+            if messages.is_empty()
+                && let Some(history) = &self.conversation_history
+            {
                 messages.extend(history.messages(session_id));
             }
             let prompt = &ctx.input.prompt.text;
             let has_input = ctx.user_input_persisted && messages.last().is_some_and(|message| {
-                message.role == Role::User && match &message.content {
-                    MessageContent::Text(text) => text == prompt,
-                    MessageContent::Blocks(blocks) => matches!(
-                        blocks.as_slice(), [ContentBlock::Text { text, .. }] if text == prompt
-                    ),
-                }
+                message.role == Role::User
+                    && match &message.content {
+                        MessageContent::Text(text) => text == prompt,
+                        MessageContent::Blocks(blocks) => matches!(
+                            blocks.as_slice(), [ContentBlock::Text { text, .. }] if text == prompt
+                        ),
+                    }
             });
             if !has_input {
                 messages.push(AdapterMessage {
@@ -162,7 +175,9 @@ fn remove_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
                 for block in blocks {
                     match block {
                         ContentBlock::ToolUse { id, .. } => pending.push(id),
-                        ContentBlock::ToolResult { tool_use_id, .. } if pending.contains(&tool_use_id) => {
+                        ContentBlock::ToolResult { tool_use_id, .. }
+                            if pending.contains(&tool_use_id) =>
+                        {
                             complete.insert(tool_use_id.clone());
                         }
                         _ => pending.clear(),

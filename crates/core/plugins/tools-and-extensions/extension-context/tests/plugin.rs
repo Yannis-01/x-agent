@@ -266,7 +266,7 @@ fn request_context() -> AttachmentContext {
         messages: Vec::new(),
         context_window: 0,
         model: ModelRef {
-            provider_id: "test-provider".into(),
+            provider_id: "test".into(),
             model_id: "test-model".into(),
         },
     }

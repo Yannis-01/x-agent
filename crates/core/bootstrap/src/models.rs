@@ -138,6 +138,9 @@ pub struct ServerState {
     pub(crate) model_provider_management:
         Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
+    /// `AskUserQuestion` 的装配结果；缺省表示本次启动没有启用问答工具。
+    pub(crate) ask_user_question:
+        Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
@@ -195,6 +198,7 @@ impl ServerState {
             model_settings_refresh: None,
             model_provider_management: None,
             model_selector: None,
+            ask_user_question: None,
             maintenance_dispatch: None,
         }
     }
@@ -416,6 +420,26 @@ impl ServerState {
             }
             None => None,
         }
+    }
+
+    pub(crate) fn bind_ask_user_question(
+        &mut self,
+        service: Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>,
+    ) {
+        self.ask_user_question = Some(service);
+    }
+
+    /// 问答服务。未装配或已转入只读恢复时三个接口统一返回不可用，而不是假装“没有问题”。
+    ///
+    /// 只读恢复下插件已退役，但这里仍持有它的句柄；因此与审批不同，恢复状态必须在
+    /// 已绑定的情况下也生效，否则转入恢复后接口仍会继续接受答复与拒绝。
+    pub(crate) fn ask_user_question(
+        &self,
+    ) -> Option<&Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>> {
+        if matches!(self.policy, PolicyBinding::Unavailable) {
+            return None;
+        }
+        self.ask_user_question.as_ref()
     }
 
     /// 只有独立、无数据库的入口可以使用进程内临时审批。

@@ -36,8 +36,13 @@ impl LocalService {
         let admission = dispatch.clone();
         self.state.admission_provider =
             Some(Arc::new(move || Some(admission.admission_identity())));
-        super::runtime_plugins::mount_agent_runtime(&mut self.runtime, &mut self.state).await?;
-        self.serve(
+let tool_runtime = self.tool_runtime();
+        super::runtime_plugins::mount_agent_runtime(
+            &mut self.runtime,
+            tool_runtime.as_deref(),
+            &mut self.state,
+        )
+        .await?;        self.serve(
             stop,
             Some(Box::new(move |state, signal| {
                 Box::pin(async move { dispatch.run(state, signal).await })

@@ -12,7 +12,7 @@ mod schemas;
 pub mod v1;
 pub mod v2;
 
-pub use export::{export_openapi, export_openapi_with_contracts};
+pub use export::{export_internal_openapi, export_openapi, export_openapi_with_contracts};
 pub use schemars::JsonSchema;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

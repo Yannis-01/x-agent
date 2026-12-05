@@ -163,6 +163,8 @@ mod plugin_revocations;
 mod plugin_state;
 mod profile_snapshots;
 mod provider_observation;
+mod questions;
+pub use questions::{NewQuestionRecord, QuestionState};
 mod read_pool;
 mod recovery;
 mod recovery_evidence;

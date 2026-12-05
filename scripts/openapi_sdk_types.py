@@ -58,7 +58,14 @@ def references(schema):
 def doc_lines(description, indent=""):
     if not description:
         return []
-    # Keep multiline descriptions intact in one Rust doc attribute.
+    # These CLI metavariables in contract prose would otherwise be parsed as HTML
+    # or Rust intra-doc links. Leave existing Markdown code spans and links intact.
+    description = re.sub(
+        r"(?P<ticks>`+).*?(?P=ticks)|"
+        r"(?P<arg><(?:directory|name|number|rule|sanitized-cwd)>|(?<![!\]\\])\[dir\](?![(:\[]))",
+        lambda match: f"`{match['arg']}`" if match['arg'] else match[0],
+        description, flags=re.DOTALL,
+    )
     return [f"{indent}#[doc = {string(description)}]"]
 
 
@@ -102,16 +109,23 @@ def rewrite_references(schema, names):
     return schema
 
 
-def merge_components(documents):
-    v1, v2 = [doc["components"]["schemas"] for doc in documents]
-    shared = {name for name in v1.keys() & v2.keys() if v1[name] == v2[name]}
+def identical_components(left, right):
+    shared = {name for name in left.keys() & right.keys() if left[name] == right[name]}
     # A parent whose referenced types differ also needs two definitions.
     while True:
-        stable = {name for name in shared if set(references(v1[name])) <= shared}
+        stable = {name for name in shared if set(references(left[name])) <= shared}
         if stable == shared:
-            break
+            return stable
         shared = stable
 
+
+def merge_components(documents):
+    if len(documents) == 1:
+        schemas = documents[0]["components"]["schemas"]
+        names = {name: name for name in schemas}
+        return schemas, names, [names]
+    v1, v2 = [doc["components"]["schemas"] for doc in documents]
+    shared = identical_components(v1, v2)
     variants = (v1.keys() & v2.keys()) - shared
     reserved = (v1.keys() | v2.keys()) - variants
     merged = {}
@@ -130,7 +144,7 @@ def merge_components(documents):
 
 
 class Generator:
-    def __init__(self, documents):
+    def __init__(self, documents, *, domain_aliases=None):
         if any(not doc["openapi"].startswith("3.1.") for doc in documents):
             raise ValueError("Expected OpenAPI 3.1")
         self.schemas, self.original_names, mappings = merge_components(documents)
@@ -142,7 +156,7 @@ class Generator:
         operations = defaultdict(dict)
         for version, (document, names) in enumerate(zip(documents, mappings), 1):
             self.roots = defaultdict(list)
-            self.collect_operations(document["paths"])
+            self.collect_operations(document["paths"], domain_aliases or {})
             for home, entries in self.roots.items():
                 for name, schema, description in entries:
                     key = (home[0], name)
@@ -173,13 +187,14 @@ class Generator:
     def add(self, home, name, schema, description):
         self.roots[home].append((name, schema, description))
 
-    def collect_operations(self, paths):
+    def collect_operations(self, paths, domain_aliases):
         for path, item in paths.items():
             for method, operation in item.items():
                 if method not in METHODS:
                     continue
                 operation_id = operation["operationId"]
                 domain = identifier(operation.get("tags", ["common"])[0])
+                domain = domain_aliases.get(domain, domain)
                 name = identifier(operation_id, pascal=True)
                 location = f"{method.upper()} {path} (`{operation_id}`)."
                 params = {(p["in"], p["name"]): p for p in item.get("parameters", [])}
@@ -439,9 +454,13 @@ class Generator:
             lines.append(f"pub type {name} = {rust};")
         self.emitted[home].append((name, "\n".join(lines)))
 
-    def files(self):
+    def files(self, reexports=None):
         for name, schema in self.schemas.items():
-            self.define(self.names[name], schema, self.homes[name], name)
+            if reexports and name in reexports:
+                rust_name = self.names[name]
+                self.emitted[self.homes[name]].append((rust_name, f"pub use {reexports[name]} as {rust_name};"))
+            else:
+                self.define(self.names[name], schema, self.homes[name], name)
         for home, operations in self.roots.items():
             for name, schema, description in operations:
                 rust_name = unique_name(name, self.used[home])

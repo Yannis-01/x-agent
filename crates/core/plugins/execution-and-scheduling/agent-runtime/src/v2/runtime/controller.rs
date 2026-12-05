@@ -4,6 +4,7 @@
 //! 代次由 Runtime 创建一次，`sessionId → AgentInstance` 的目录因此天然共享。
 
 use super::*;
+use tool_execution_contracts::ToolAuthority;
 
 /// Runtime 的内部调度器。它持有一次插件代次的全部调度状态和 Cordis 上下文。
 pub struct AgentRuntimeController<F: LoopFactory = DefaultLoopFactory> {
@@ -23,11 +24,17 @@ pub struct AgentRuntimeController<F: LoopFactory = DefaultLoopFactory> {
 
 impl AgentRuntimeController<DefaultLoopFactory> {
     /// 为本次代次装配带 Cordis 上下文的 Loop。
-    pub fn init(ctx: PluginRunContext) -> Result<Self, AgentError> {
+    pub fn init(
+        ctx: PluginRunContext,
+        tool_authority: Option<Arc<ToolAuthority>>,
+    ) -> Result<Self, AgentError> {
         let history = ConversationHistory::default();
-        let loop_factory = DefaultLoopFactory::new()
+        let mut loop_factory = DefaultLoopFactory::new()
             .with_plugin_ctx(ctx.clone())
             .with_conversation_history(history.clone());
+        if let Some(authority) = tool_authority {
+            loop_factory = loop_factory.with_tool_authority(authority);
+        }
         Self::assemble(ctx, RuntimeConfig::default(), loop_factory, Some(history))
     }
 }

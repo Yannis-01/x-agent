@@ -260,7 +260,7 @@ fn chat_codec_encodes_custom_tool_history() {
     );
     let mut input = call(1);
     input.tools.push(ToolSchema {
-        name: "git-bash".into(),
+        name: "echo".into(),
         description: None,
         input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
         cache_control: None,
@@ -274,7 +274,7 @@ fn chat_codec_encodes_custom_tool_history() {
             role: Role::Assistant,
             content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
                 id: "call-1".into(),
-                name: "git-bash".into(),
+                name: "echo".into(),
                 input: json!({"command":"echo hello"}),
                 caller: None,
                 cache_control: None,
@@ -298,7 +298,7 @@ fn chat_codec_encodes_custom_tool_history() {
         })
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&wire.body).unwrap();
-    assert_eq!(body["tools"][0]["function"]["name"], "git-bash");
+    assert_eq!(body["tools"][0]["function"]["name"], "echo");
     assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call-1");
     assert_eq!(body["messages"][2]["tool_call_id"], "call-1");
     assert_eq!(body["messages"][2]["content"], "hello");

@@ -84,7 +84,7 @@ CodeAgent/
 
 ```powershell
 python -B scripts/export_openapi.py
-python -B scripts/generate_rust_sdk.py
+python -B scripts/generate_rust_sdk.py --from-source
 ```
 
 ## 快速开始

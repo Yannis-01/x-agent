@@ -1,18 +1,17 @@
-use super::{LoopContext, LoopEngine, git_bash};
-use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use super::{LoopContext, LoopEngine};
 use model_access_contracts::inference::ContentBlock;
 
 impl LoopEngine {
     pub(super) async fn tool_execution(&self, ctx: &mut LoopContext) {
         let mut results = Vec::with_capacity(ctx.current_turn.tool_calls.len());
         for block in &ctx.current_turn.tool_calls {
-            let ContentBlock::ToolUse { name, input, .. } = block else {
+            let ContentBlock::ToolUse {
+                id, name, input, ..
+            } = block
+            else {
                 unreachable!("tool calls only contain ToolUse blocks");
             };
-            let result = match name.as_str() {
-                git_bash::NAME => git_bash::execute(input, &ctx.input.cancellation).await,
-                _ => ToolResult::Rejected("unsupported tool".into()),
-            };
+            let result = self.execute_tool(ctx, id, name, input).await;
             results.push(result);
         }
         let count = results.len() as u32;
