@@ -1,6 +1,7 @@
 //! 每个实例拥有一个 worker。它负责取出活动输入、等待 Loop 和结算 FIFO 队列。
 
 use super::instance::{InstanceLifecycle, RunStage};
+use super::state::{Action, AgentAction, LoopAction};
 use super::*;
 use std::sync::Weak;
 use tokio::sync::Notify;
@@ -80,8 +81,7 @@ where
             .create(input)
             .map_err(|_| AgentError::LoopCreateFailed)?,
     );
-    let observed_status = loop_handle.status();
-    {
+    let (events, run_id, snapshot) = {
         let mut state = agent_instance.state.lock().unwrap();
         let active_run = state.active_run.as_mut().expect("worker owns active run");
         if active_run.cancellation_token.is_cancelled() {
@@ -89,8 +89,34 @@ where
         }
         active_run.stage = RunStage::Running;
         active_run.loop_handle = Some(loop_handle.clone());
-        active_run.observed_loop_status = Some(observed_status);
-        agent_instance.publish_snapshot(&mut state);
+        // 先做 Agent 级 Run 校验，再启动 Loop；Disposing 下允许 Graceful 排空已受理的 Run。
+        // 队列里还有已受理输入时 Agent 已保持在 Running，不需要重复迁移。
+        let mut events = Vec::new();
+        if matches!(
+            state.agent_state.agent_status,
+            AgentStatus::Creating
+                | AgentStatus::Idle
+                | AgentStatus::Pending
+                | AgentStatus::Disposing
+        ) {
+            events.extend(agent_instance.advance(
+                &mut state,
+                Action::Agent(AgentAction::Run),
+                false,
+            ));
+        }
+        if state.agent_state.agent_status == AgentStatus::Running {
+            events.extend(agent_instance.advance(&mut state, Action::Loop(LoopAction::Run), false));
+        }
+        agent_instance.publish_state(&mut state);
+        (
+            events,
+            state.active_run.as_ref().map(|run| run.run_id.clone()),
+            state.agent_state,
+        )
+    };
+    for event in events {
+        agent_instance.emit_state_event(event, snapshot, run_id.clone());
     }
     Ok(Some(loop_handle.run().await))
 }
@@ -182,5 +208,35 @@ fn settle_run<H: LoopHandle + 'static>(
     } else if let Some(next_input) = state.pending_inputs.pop_front() {
         agent_instance.begin_run(&mut state, next_input);
     }
-    agent_instance.publish_snapshot(&mut state);
+    let has_pending = state.active_run.is_some() || !state.pending_inputs.is_empty();
+    let facts = state::InstanceFacts {
+        active_run: state.active_run.is_some(),
+    };
+    // 收尾状态机：关闭排空时先把状态归一到 Disposing；有 Loop 用 Loop Finish，
+    // 没有启动过 Loop（创建失败/启动前取消）走内部完成路径。迁移同时写回 status。
+    if state.lifecycle == InstanceLifecycle::Closing {
+        state::enter_draining(&mut state.agent_state, facts);
+    }
+    let finishing = state.agent_state.loop_status != LoopStatus::Idle
+        && matches!(
+            state.agent_state.agent_status,
+            AgentStatus::Running | AgentStatus::Aborting | AgentStatus::Disposing
+        );
+    let mut events = Vec::new();
+    if finishing {
+        events.extend(agent_instance.advance(
+            &mut state,
+            Action::Loop(LoopAction::Finish),
+            has_pending,
+        ));
+    } else {
+        state::complete_run(&mut state.agent_state, has_pending, facts);
+    }
+    agent_instance.publish_state(&mut state);
+    let run_id = state.active_run.as_ref().map(|run| run.run_id.clone());
+    let snapshot = state.agent_state;
+    drop(state);
+    for event in events {
+        agent_instance.emit_state_event(event, snapshot, run_id.clone());
+    }
 }

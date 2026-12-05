@@ -1,4 +1,4 @@
-//! Session input and abort endpoints served by a Cordis plugin on top of the Agent Runtime.
+//! Session input, abort and status endpoints served by a Cordis plugin on top of the Agent Runtime.
 mod api;
 mod descriptor;
 mod plugin;

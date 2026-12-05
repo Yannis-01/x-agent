@@ -1,6 +1,6 @@
 use agent_runtime_contracts::application::AppError;
-use agent_runtime_contracts::services::AppService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppState};
+use codeagent_plugin_agent_runtime::v1::plugin::application::AppService;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use cordis_plugin_sdk::{ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::{IdempotencyKey, RequestId, SessionId, SubmitTurn};

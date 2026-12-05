@@ -4,11 +4,11 @@ use super::*;
 use std::sync::Weak;
 
 /// 控制指向固定代次；即使同一会话重建，也不会误取消新实例。
-pub struct AgentHandle<H: LoopHandle = <DefaultLoopFactory as LoopFactory>::Handle> {
+pub struct AgentHandle<H: LoopHandle + 'static = <DefaultLoopFactory as LoopFactory>::Handle> {
     agent_instance: Arc<AgentInstance<H>>,
     registry_handle: Weak<Mutex<AgentRegistry<H>>>,
 }
-impl<H: LoopHandle> Clone for AgentHandle<H> {
+impl<H: LoopHandle + 'static> Clone for AgentHandle<H> {
     fn clone(&self) -> Self {
         Self {
             agent_instance: self.agent_instance.clone(),
@@ -34,18 +34,20 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
     pub fn status(&self) -> AgentSnapshot {
         self.agent_instance.snapshot()
     }
-    /// 订阅最新快照，watch 允许合并中间状态。
-    pub fn subscribe_status(&self) -> watch::Receiver<AgentSnapshot> {
-        self.agent_instance.snapshot_updates.subscribe()
+    /// 对外查询包装：只含身份与由 AgentState 动态计算的 idle/busy/requires_action。
+    pub fn snapshot_view(&self) -> AgentSnapshot {
+        self.agent_instance.snapshot_view()
+    }
+    /// 订阅状态机持久化的 `AgentState`；watch 允许合并中间状态。
+    pub fn subscribe_state(&self) -> watch::Receiver<AgentState> {
+        self.agent_instance.subscribe_state()
     }
     /// 控制操作前比较实例引用，区分已释放与已被新代次替换的情况。
     fn verify_current_generation(&self) -> Result<(), AgentError> {
         if let Some(registry_handle) = self.registry_handle.upgrade() {
             let registry = registry_handle.lock().unwrap();
             match registry.entries.get(&self.agent_instance.session_id) {
-                Some(AgentEntry::Live(current)) if Arc::ptr_eq(current, &self.agent_instance) => {
-                    return Ok(());
-                }
+                Some(current) if Arc::ptr_eq(current, &self.agent_instance) => return Ok(()),
                 Some(_) => return Err(AgentError::StaleInstance),
                 None => {}
             }
@@ -63,36 +65,40 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         self.agent_instance.request_abort(Some(&run_id))
     }
     /// 停止受理、取消活动及排队工作，worker 退出后移除属于本代次的映射。
+    ///
+    /// 实例已从注册表移除时按幂等成功处理；被新代次替换才是过期句柄。
     pub async fn dispose(&self) -> Result<(), AgentError> {
-        match self.verify_current_generation() {
-            Ok(()) => {}
-            Err(AgentError::Disposed) if self.status().status == AgentStatus::Disposed => {
-                return Ok(());
+        if let Some(registry_handle) = self.registry_handle.upgrade() {
+            let registry = registry_handle.lock().unwrap();
+            match registry.entries.get(&self.agent_instance.session_id) {
+                Some(current) if Arc::ptr_eq(current, &self.agent_instance) => {}
+                Some(_) => return Err(AgentError::StaleInstance),
+                None => return Ok(()),
             }
-            Err(error) => return Err(error),
+        } else {
+            return Err(AgentError::Disposed);
         }
         self.agent_instance
             .begin_shutdown(ShutdownMode::AbortActive);
         self.agent_instance.join_worker().await?;
         if let Some(registry_handle) = self.registry_handle.upgrade() {
             let mut registry = registry_handle.lock().unwrap();
-            if matches!(registry.entries.get(&self.agent_instance.session_id), Some(AgentEntry::Live(current)) if Arc::ptr_eq(current,&self.agent_instance))
+            if registry
+                .entries
+                .get(&self.agent_instance.session_id)
+                .is_some_and(|current| Arc::ptr_eq(current, &self.agent_instance))
             {
                 registry.entries.remove(&self.agent_instance.session_id);
             }
         }
         Ok(())
     }
-    /// 等待实例空闲；故障或关闭会提前结束等待。
+    /// 等待实例空闲；关闭或故障会提前结束等待。
     pub async fn wait_idle(&self) -> Result<(), AgentError> {
-        let mut changes = self.subscribe_status();
+        let mut changes = self.subscribe_state();
         loop {
-            match changes.borrow_and_update().status {
-                AgentStatus::Idle => return Ok(()),
-                AgentStatus::Faulted => return Err(AgentError::InstanceFaulted),
-                AgentStatus::Disposed => return Err(AgentError::Disposed),
-                AgentStatus::Disposing => return Err(AgentError::Closing),
-                _ => {}
+            if self.agent_instance.idle_state()? {
+                return Ok(());
             }
             changes.changed().await.map_err(|_| AgentError::Disposed)?;
         }

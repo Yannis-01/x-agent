@@ -1,9 +1,10 @@
-//! 通过真实 HTTP 服务在进程内请求两条路由，检验路由注册、会话可见性与代次退役。
+//! 通过真实 HTTP 服务在进程内请求三条路由，检验路由注册、会话可见性与代次退役。
 
 use agent_runtime_contracts::execution_and_scheduling::{
-    AbortDisposition, AbortReceipt, AgentError, AgentOptions, AgentSnapshot, ModelRef, Prompt,
-    PromptPart, RunAgentReceipt, RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId,
-    SubmissionOutcome, SubmissionReport, ToolPolicy,
+    AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentOptions, AgentSnapshot,
+    AgentState, AgentStatus, LoopStatus, ModelRef, Prompt, PromptPart, RunAgentReceipt,
+    RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId, SubmissionOutcome,
+    SubmissionReport, ToolPolicy, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
@@ -23,11 +24,14 @@ const SESSION: &str = "session-1";
 const PROMPT_PATH: &str = "/api/v2/session/session-1/prompt_async";
 const ABORT_PATH: &str = "/api/v2/session/session-1/abort";
 const OTHER_SESSION_ABORT_PATH: &str = "/api/v2/session/session-2/abort";
+const STATUS_PATH: &str = "/api/v2/session/status";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
+    snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
+    list_error: Option<AgentError>,
     run_error: Option<AgentError>,
     abort_disposition: AbortDisposition,
 }
@@ -37,6 +41,8 @@ impl Clone for FakeRuntime {
         Self {
             runs: Arc::clone(&self.runs),
             aborts: Arc::clone(&self.aborts),
+            snapshots: Arc::clone(&self.snapshots),
+            list_error: self.list_error,
             run_error: self.run_error,
             abort_disposition: self.abort_disposition,
         }
@@ -48,6 +54,8 @@ impl FakeRuntime {
         Self {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
+            list_error: None,
             run_error: None,
             abort_disposition: AbortDisposition::NotRunning,
         }
@@ -93,12 +101,21 @@ impl AgentRuntimeApi for FakeRuntime {
             })
         })
     }
-    fn status(&self, _session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
-        Err(AgentError::NotFound)
+    fn status(&self, session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
+        self.snapshots
+            .lock()
+            .expect("snapshots lock")
+            .iter()
+            .find(|snapshot| &snapshot.identity.session_id == session_id)
+            .cloned()
+            .ok_or(AgentError::NotFound)
     }
 
     fn list(&self) -> Result<Vec<AgentSnapshot>, AgentError> {
-        Ok(Vec::new())
+        if let Some(error) = self.list_error {
+            return Err(error);
+        }
+        Ok(self.snapshots.lock().expect("snapshots lock").clone())
     }
 
     fn abort<'a>(
@@ -255,6 +272,22 @@ fn prompt_body_with_model(text: &str, provider: &str, model: &str) -> String {
         "model": { "providerID": provider, "modelID": model },
     })
     .to_string()
+}
+
+/// 构造一份实例快照；`status` 即 Runtime 由实例事实与 Run/Loop 算出的 idle/busy。
+fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
+    AgentSnapshot {
+        identity: AgentIdentity {
+            runtime_id: "runtime-test".into(),
+            session_id: SessionId::from(session),
+            agent_instance_id: format!("{session}-instance").into(),
+        },
+        agent_state: AgentState {
+            status,
+            loop_status: LoopStatus::Idle,
+            agent_status: AgentStatus::Idle,
+        },
+    }
 }
 
 #[tokio::test]
@@ -431,6 +464,9 @@ async fn retirement_removes_both_routes() {
         .expect("retirement succeeds");
     let after = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(after.status(), StatusCode::NOT_FOUND);
+    // 只读路由随同一代次撤销，退役后不能再读到旧实例目录。
+    let status = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(status.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -635,4 +671,90 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert!(options.agent_type.is_empty());
+}
+
+/// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。
+#[tokio::test]
+async fn session_status_reads_agent_state_status() {
+    let mut runtime = FakeRuntime::new();
+    runtime.snapshots = Arc::new(std::sync::Mutex::new(vec![
+        snapshot(SESSION, VisibilityStatus::Idle),
+        snapshot("session-2", VisibilityStatus::Busy),
+        snapshot("session-3", VisibilityStatus::Busy),
+        snapshot("session-4", VisibilityStatus::Busy),
+        snapshot("session-5", VisibilityStatus::Idle),
+        snapshot("session-6", VisibilityStatus::Idle),
+        // ask 已发出、reply 未到达：requires_action。
+        snapshot("session-7", VisibilityStatus::RequiresAction),
+    ]));
+    let host = start_with(runtime).await;
+    host.mount().await;
+    let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "session-1": { "type": "idle" },
+            "session-2": { "type": "busy" },
+            "session-3": { "type": "busy" },
+            "session-4": { "type": "busy" },
+            "session-5": { "type": "idle" },
+            "session-6": { "type": "idle" },
+            "session-7": { "type": "requires_action" },
+        })
+    );
+    // 响应体必须能被契约类型原样解码，避免只靠 JSON 字面量自洽。
+    let statuses: core_wire::responses::session::SessionStatusMap =
+        serde_json::from_value(body).expect("body matches the session status contract");
+    assert!(matches!(
+        statuses[SESSION],
+        core_wire::responses::session::SessionStatusMapValueValue::Idle(_)
+    ));
+    assert!(matches!(
+        statuses["session-2"],
+        core_wire::responses::session::SessionStatusMapValueValue::Busy(_)
+    ));
+    assert!(matches!(
+        statuses["session-7"],
+        core_wire::responses::session::SessionStatusMapValueValue::RequiresAction(_)
+    ));
+}
+
+#[tokio::test]
+async fn session_status_is_empty_without_live_instances() {
+    let host = start().await;
+    host.mount().await;
+    let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await, serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn status_requests_without_a_principal_are_refused() {
+    let host = start().await;
+    host.mount().await;
+    let request = Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(STATUS_PATH)
+        .body(Body::empty())
+        .expect("valid request");
+    let response = host
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("route answers");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn status_reports_an_unavailable_instance_directory() {
+    let mut runtime = FakeRuntime::new();
+    runtime.list_error = Some(AgentError::WorkerFaulted);
+    let host = start_with(runtime).await;
+    host.mount().await;
+    let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["code"], "unavailable");
 }

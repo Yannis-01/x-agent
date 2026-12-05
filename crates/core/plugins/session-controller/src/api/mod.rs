@@ -1,7 +1,8 @@
-//! `prompt_async` 与 `abort` 两个入站接口的公共部分：代次依赖与错误响应。
+//! `prompt_async`、`abort` 与 `status` 三个入站接口的公共部分：代次依赖与错误响应。
 
 pub mod abort;
 pub mod prompt_async;
+pub mod status;
 
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
@@ -22,6 +23,8 @@ pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
 /// `POST /api/v2/session/{session_id}/abort` 的 HTTP 路径。
 pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
+/// `GET /api/v2/session/status` 的 HTTP 路径，对应 `session.status` 契约。
+pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
 
 /// 一次插件代次持有的依赖：受理输入的 Runtime 与代次的存活信号。
 ///

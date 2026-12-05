@@ -39,11 +39,11 @@ pub(super) struct ActiveRun<H> {
     pub pending_prompt: Option<Prompt>,
     pub loop_handle: Option<Arc<H>>,
     pub abort_requested: bool,
-    /// 最近一次从真实 Loop 句柄读到的状态，发布时不再凭空合成。
-    pub observed_loop_status: Option<LoopStatus>,
 }
 /// 同一临界区维护 FIFO、活动槽和终态记录，避免提交者观察到半完成的切换。
 pub(super) struct InstanceState<H> {
+    /// 状态机原始状态；对外 idle/busy 不存储，查询时现算。
+    pub agent_state: AgentState,
     pub lifecycle: InstanceLifecycle,
     pub fault: Option<AgentError>,
     pub active_run: Option<ActiveRun<H>>,
@@ -52,7 +52,6 @@ pub(super) struct InstanceState<H> {
     pub report_waiters: HashMap<SubmissionId, watch::Sender<Option<SubmissionReport>>>,
     pub next_submission_seq: u64,
     pub next_run_seq: u64,
-    pub snapshot_version: u64,
 }
 /// 持有不可变实例上下文、代次上下文、状态订阅和唯一 worker。
 pub(super) struct AgentInstance<H: LoopHandle> {
@@ -63,7 +62,8 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     agent_options: AgentOptions,
     pub runtime_config: Arc<RuntimeConfig>,
     pub state: Mutex<InstanceState<H>>,
-    pub snapshot_updates: watch::Sender<AgentSnapshot>,
+    /// 状态机持久化状态的订阅通道；快照只在查询时组装，不由通道承载。
+    pub state_updates: watch::Sender<AgentState>,
     worker_wakeup: Arc<Notify>,
     worker_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
@@ -114,16 +114,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             tool_policy: agent_options.tool_policy.clone(),
         });
         let worker_wakeup = Arc::new(Notify::new());
-        let snapshot_updates = watch::channel(AgentSnapshot {
-            identity,
-            status: AgentStatus::Idle,
-            active_run: None,
-            loop_status: None,
-            abort_requested: false,
-            queued_inputs: 0,
-            version: 0,
-        })
-        .0;
+        // 构造即执行 create 动作：先经状态机校验、变更，再发布事件。
+        let mut agent_state = state::new_state();
+        let created = state::authorize(
+            &agent_state,
+            state::Action::Agent(state::AgentAction::Create),
+            false,
+        )
+        .expect("a fresh agent state must allow create");
+        state::apply(&mut agent_state, created, state::InstanceFacts::default());
+        let created_state = agent_state;
+        let state_updates = watch::channel(agent_state).0;
         Arc::new_cyclic(|weak: &Weak<Self>| {
             let worker_task = tokio::spawn(worker::run_worker(
                 weak.clone(),
@@ -131,13 +132,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 loop_factory,
                 conversation_history,
             ));
-            Self {
+            let instance = Self {
                 ctx,
                 agent_context,
                 session_id,
                 agent_options,
                 runtime_config,
                 state: Mutex::new(InstanceState {
+                    agent_state,
                     lifecycle: InstanceLifecycle::Active,
                     fault: None,
                     active_run: None,
@@ -146,13 +148,107 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     report_waiters: HashMap::new(),
                     next_submission_seq: 0,
                     next_run_seq: 0,
-                    snapshot_version: 0,
                 }),
-                snapshot_updates,
+                state_updates,
                 worker_wakeup,
                 worker_task: AsyncMutex::new(Some(worker_task)),
-            }
+            };
+            // 构造完成即发布 create 事件；此刻还没有订阅者，事件属通知性质。
+            instance.emit_state_event(created.event, created_state, None);
+            instance
         })
+    }
+    /// 状态机动作：校验通过才变更；返回本次迁移的事件，由调用方在释放状态锁后
+    /// 通过 Cordis 事件总线发布。
+    ///
+    /// 非法动作在 release 下被忽略（正常调度不应触达），debug 下直接断言，
+    /// 便于测试暴露绕过状态机的路径。
+    pub(super) fn advance(
+        &self,
+        state: &mut InstanceState<H>,
+        action: state::Action,
+        has_pending: bool,
+    ) -> Option<state::AgentEvent> {
+        match state::authorize(&state.agent_state, action, has_pending) {
+            Ok(step) => {
+                let facts = state::InstanceFacts {
+                    active_run: state.active_run.is_some(),
+                };
+                state::apply(&mut state.agent_state, step, facts);
+                Some(step.event)
+            }
+            Err(error) => {
+                debug_assert!(false, "illegal agent transition: {error:?}");
+                None
+            }
+        }
+    }
+    /// 通过 Cordis 上下文发布状态机事件。
+    ///
+    /// 事件分发可能同步调用其他插件，因此调用方必须已释放实例状态锁。
+    pub(super) fn emit_state_event(
+        &self,
+        event: state::AgentEvent,
+        agent_state: AgentState,
+        run_id: Option<RunId>,
+    ) {
+        let payload = AgentLifecycleEventPayload {
+            identity: self.agent_context.identity.clone(),
+            agent_state,
+            run_id,
+        };
+        let context = self.ctx.context();
+        let result = match event {
+            state::AgentEvent::Created => context.emit::<AgentCreatedEvent>(payload),
+            state::AgentEvent::Started => context.emit::<AgentStartedEvent>(payload),
+            state::AgentEvent::Aborted => context.emit::<AgentAbortedEvent>(payload),
+            state::AgentEvent::Disposing => context.emit::<AgentDisposingEvent>(payload),
+            state::AgentEvent::Disposed => context.emit::<AgentDisposedEvent>(payload),
+            state::AgentEvent::LoopStarted => context.emit::<LoopStartedEvent>(payload),
+            state::AgentEvent::LoopAborted => context.emit::<LoopAbortedEvent>(payload),
+            state::AgentEvent::LoopFinished => context.emit::<LoopFinishedEvent>(payload),
+        };
+        // 通知事件不参与调度决策；监听方错误不应打断状态机。
+        let _ = result;
+    }
+    /// 对外查询包装：身份 + 查询时刻的 `AgentState`。
+    ///
+    /// 这是 `AgentSnapshot` 的**唯一**组装点：查询时先从 Loop 句柄采样
+    /// `loop_status`，再按实例事实刷新派生的 `status`，最后把 `identity` 与
+    /// `AgentState` 组装成快照返回。
+    ///
+    /// 采样在状态锁外进行，避免持有实例锁调用 Loop；写回前比对 Run 代次，
+    /// 期间 Run 已切换时丢弃这次采样。
+    pub fn snapshot_view(&self) -> AgentSnapshot {
+        let (loop_handle, run_id) = {
+            let state = self.state.lock().unwrap();
+            (
+                state
+                    .active_run
+                    .as_ref()
+                    .and_then(|run| run.loop_handle.clone()),
+                state.active_run.as_ref().map(|run| run.run_id.clone()),
+            )
+        };
+        let sample = loop_handle.map(|loop_handle| (loop_handle.status(), run_id));
+        let mut state = self.state.lock().unwrap();
+        if let Some((loop_status, sampled_run)) = sample
+            && state.active_run.as_ref().map(|run| run.run_id.clone()) == sampled_run
+        {
+            state.agent_state.loop_status = loop_status;
+        }
+        let facts = state::InstanceFacts {
+            active_run: state.active_run.is_some(),
+        };
+        state::refresh(&mut state.agent_state, facts);
+        AgentSnapshot {
+            identity: self.agent_context.identity.clone(),
+            agent_state: state.agent_state,
+        }
+    }
+    /// 订阅状态机持久化的 `AgentState`；没有订阅者时更新直接丢弃。
+    pub fn subscribe_state(&self) -> watch::Receiver<AgentState> {
+        self.state_updates.subscribe()
     }
     /// 拒绝正在关闭、故障或配置与本代次不符的请求。
     pub fn check_acceptance(&self, options: &AgentOptions) -> Result<(), AgentError> {
@@ -195,7 +291,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 position: state.pending_inputs.len(),
             }
         };
-        self.publish_snapshot(&mut state);
+        self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
         Ok(RunAgentReceipt {
             submission_id,
@@ -218,70 +314,37 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             pending_prompt: Some(input.prompt),
             loop_handle: None,
             abort_requested: false,
-            observed_loop_status: None,
         });
         run_id
     }
-    /// 在状态锁内推导快照并推进版本，关闭和故障优先于运行态。
-    pub fn publish_snapshot(&self, state: &mut InstanceState<H>) {
-        let active_run = state.active_run.as_ref();
-        let abort_requested = active_run.is_some_and(|run| run.abort_requested);
-        let loop_interrupting = active_run
-            .is_some_and(|run| run.observed_loop_status == Some(LoopStatus::Interrupting));
-        let status = match state.lifecycle {
-            InstanceLifecycle::Closed => AgentStatus::Disposed,
-            InstanceLifecycle::Closing => AgentStatus::Disposing,
-            InstanceLifecycle::Active if state.fault.is_some() => AgentStatus::Faulted,
-            InstanceLifecycle::Active if abort_requested || loop_interrupting => {
-                AgentStatus::Interrupting
-            }
-            InstanceLifecycle::Active if active_run.is_some() => AgentStatus::Running,
-            InstanceLifecycle::Active => AgentStatus::Idle,
+    /// 在状态锁内刷新派生状态并发布 `AgentState`。
+    ///
+    /// 通道只承载状态机的持久化状态；`AgentSnapshot` 只在查询时由
+    /// [`Self::snapshot_view`] 组装。生命周期、故障和中止受理都不再单独成态：
+    /// 故障通过错误码表达，关闭通过实例注册表的存在性表达。
+    pub fn publish_state(&self, state: &mut InstanceState<H>) {
+        let facts = state::InstanceFacts {
+            active_run: state.active_run.is_some(),
         };
-        state.snapshot_version += 1;
-        self.snapshot_updates.send_replace(AgentSnapshot {
-            identity: self.agent_context.identity.clone(),
-            status,
-            active_run: active_run.map(|run| run.run_id.clone()),
-            loop_status: active_run.and_then(|run| run.observed_loop_status),
-            abort_requested,
-            queued_inputs: state.pending_inputs.len(),
-            version: state.snapshot_version,
-        });
+        // 输入受理等路径会改变实例事实但不经过状态机，发布前先刷新派生的 status。
+        state::refresh(&mut state.agent_state, facts);
+        self.state_updates.send_replace(state.agent_state);
     }
-    /// 在锁外读取外部 Loop 句柄的实时状态；缓存变化时发布一次，未变化时返回当前已发布快照。
-    pub fn snapshot(&self) -> AgentSnapshot {
-        let (mut published, active_ref) = {
-            let state = self.state.lock().unwrap();
-            (
-                self.snapshot_updates.borrow().clone(),
-                state
-                    .active_run
-                    .as_ref()
-                    .map(|run| (run.run_id.clone(), run.loop_handle.clone())),
-            )
-        };
-        if let Some((run_id, Some(loop_handle))) = active_ref {
-            let loop_status = loop_handle.status();
-            {
-                let mut state = self.state.lock().unwrap();
-                let changed = state
-                    .active_run
-                    .as_mut()
-                    .filter(|run| run.run_id == run_id)
-                    .is_some_and(|run| {
-                        let changed = run.observed_loop_status != Some(loop_status);
-                        run.observed_loop_status = Some(loop_status);
-                        changed
-                    });
-                if changed {
-                    self.publish_snapshot(&mut state);
-                }
-            }
-            // 无论是否发布，都返回此刻已发布的快照，避免把旧版本的观测附上新的 Loop 状态。
-            published = self.snapshot_updates.borrow().clone();
+    /// 等待空闲时的结算事实：关闭与故障提前报错，活动 Run 表示尚未空闲。
+    pub fn idle_state(&self) -> Result<bool, AgentError> {
+        let state = self.state.lock().unwrap();
+        match state.lifecycle {
+            InstanceLifecycle::Closed => Err(AgentError::Disposed),
+            InstanceLifecycle::Closing => Err(AgentError::Closing),
+            InstanceLifecycle::Active if state.fault.is_some() => Err(AgentError::InstanceFaulted),
+            InstanceLifecycle::Active if state.active_run.is_some() => Ok(false),
+            InstanceLifecycle::Active => Ok(true),
         }
-        published
+    }
+    /// 返回查询时刻的快照：从 Loop 句柄采样 `loop_status`、刷新派生的 `status`
+    /// 后组装 `AgentSnapshot`。
+    pub fn snapshot(&self) -> AgentSnapshot {
+        self.snapshot_view()
     }
     /// 先将终态交给已注册的等待者，再按容量与时间策略保留历史。
     pub fn record_settlement(&self, state: &mut InstanceState<H>, report: SubmissionReport) {
@@ -343,19 +406,38 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                         run.cancellation_token.cancel();
                         None
                     }
-                    RunStage::Running => {
-                        run.observed_loop_status = Some(LoopStatus::Interrupting);
-                        run.interrupt()
-                    }
+                    RunStage::Running => run.interrupt(),
                     RunStage::Finishing => None,
                 };
                 (AbortDisposition::Accepted, loop_handle)
             }
         };
+        let mut events = Vec::new();
         if disposition == AbortDisposition::Accepted {
-            self.publish_snapshot(&mut state);
+            if matches!(
+                state.agent_state.agent_status,
+                AgentStatus::Creating | AgentStatus::Running | AgentStatus::Pending
+            ) {
+                events.extend(self.advance(
+                    &mut state,
+                    state::Action::Agent(state::AgentAction::Abort),
+                    false,
+                ));
+            }
+            if loop_handle.is_some() && state.agent_state.loop_status == LoopStatus::Running {
+                events.extend(self.advance(
+                    &mut state,
+                    state::Action::Loop(state::LoopAction::Abort),
+                    false,
+                ));
+            }
+            self.publish_state(&mut state);
         }
+        let snapshot = state.agent_state;
         drop(state);
+        for event in events {
+            self.emit_state_event(event, snapshot, run_id.clone());
+        }
         if let Some(loop_handle) = loop_handle {
             loop_handle.abort();
         }
@@ -378,19 +460,37 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 .active_run
                 .as_mut()
                 .filter(|run| !run.cancellation_token.is_cancelled())
-                .and_then(|run| {
-                    // 与 request_abort 一致：真实 Loop 在运行时先把观测状态登记为中断中。
-                    if run.stage == RunStage::Running {
-                        run.observed_loop_status = Some(LoopStatus::Interrupting);
-                    }
-                    run.interrupt()
-                })
+                .and_then(|run| run.interrupt())
         } else {
             None
         };
-        self.publish_snapshot(&mut state);
+        // 重复 shutdown 时实例已在 Disposing/Disposed，Dispose 动作按非法路径跳过。
+        let mut events = Vec::new();
+        if !matches!(
+            state.agent_state.agent_status,
+            AgentStatus::Disposing | AgentStatus::Disposed
+        ) {
+            events.extend(self.advance(
+                &mut state,
+                state::Action::Agent(state::AgentAction::Dispose),
+                false,
+            ));
+        }
+        if loop_handle.is_some() && state.agent_state.loop_status == LoopStatus::Running {
+            events.extend(self.advance(
+                &mut state,
+                state::Action::Loop(state::LoopAction::Abort),
+                false,
+            ));
+        }
+        let run_id = state.active_run.as_ref().map(|run| run.run_id.clone());
+        self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
+        let snapshot = state.agent_state;
         drop(state);
+        for event in events {
+            self.emit_state_event(event, snapshot, run_id.clone());
+        }
         if let Some(loop_handle) = loop_handle {
             loop_handle.abort();
         }
@@ -404,9 +504,22 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 worker_task.take();
             }
             let mut state = self.state.lock().unwrap();
+            let mut events = Vec::new();
             if state.lifecycle != InstanceLifecycle::Closed {
                 state.lifecycle = InstanceLifecycle::Closed;
-                self.publish_snapshot(&mut state);
+                let facts = state::InstanceFacts {
+                    active_run: state.active_run.is_some(),
+                };
+                if let Some(event) = state::complete_dispose(&mut state.agent_state, facts) {
+                    events.push(event);
+                }
+                self.publish_state(&mut state);
+            }
+            let run_id = state.active_run.as_ref().map(|run| run.run_id.clone());
+            let snapshot = state.agent_state;
+            drop(state);
+            for event in events {
+                self.emit_state_event(event, snapshot, run_id.clone());
             }
             Ok(())
         })

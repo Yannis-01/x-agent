@@ -372,6 +372,7 @@ where
     }
 }
 
+/// 一次性分发的测试后端：`stream` 取走闭包，`complete` 在本套件里不使用。
 struct FixtureDispatch<F>(Mutex<Option<F>>);
 
 impl<F> PreparedCallBackend for FixtureDispatch<F>

@@ -1,13 +1,14 @@
 //! AgentRuntime：插件代次内的 Runtime 实现，持有上下文并把业务入口转给调度服务。
 //!
 //! 分层：`AgentRuntimePlugin` → `AgentRuntime`（实现契约）→
-//! `AgentRuntimeController`（调度与实例目录）→ `AgentInstance`（单会话执行）。
+//! `AgentRuntimeController`（调度与实例注册表）→ `AgentInstance`（单会话执行）。
 //! 上下文沿 Runtime → Controller → Instance 向下游传递。
 
 mod controller;
 mod handle;
 mod instance;
 mod registry;
+pub mod state;
 mod worker;
 
 use crate::{
@@ -16,6 +17,7 @@ use crate::{
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
+use agent_runtime_events::*;
 use context_management_contracts::context::service::ContextService;
 pub use controller::AgentRuntimeController;
 use cordis_plugin_sdk::PluginRunContext;
@@ -23,7 +25,7 @@ use core_contracts::{CancellationToken, SessionId};
 use futures_util::future::BoxFuture;
 pub use handle::AgentHandle;
 use instance::{AgentInstance, AgentInstanceAssembly};
-use registry::{AgentEntry, AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
+use registry::{AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -39,10 +41,13 @@ static NEXT_RUNTIME: AtomicU64 = AtomicU64::new(1);
 /// 一个 Cordis 上下文对应一个 Runtime 和一个调度 Controller；Runtime 实现
 /// `AgentRuntimeApi`，不承载调度状态。代次退役时由 `with_controller` 登记的清理动作
 /// 收敛所有实例 worker，之后服务引用失效。
-pub struct AgentRuntime<F: LoopFactory = DefaultLoopFactory> {
+pub struct AgentRuntime<F: LoopFactory = DefaultLoopFactory>
+where
+    F::Handle: 'static,
+{
     /// 本次插件代次的运行上下文；用于代次身份、清理登记和向下游传递。
     ctx: PluginRunContext,
-    /// 注入的调度实现；实例目录与运行限额都由它持有。
+    /// 注入的调度实现；实例注册表与运行限额都由它持有。
     controller: Arc<AgentRuntimeController<F>>,
 }
 
@@ -82,7 +87,7 @@ where
         &self.ctx
     }
 
-    /// 取得内部调度服务；同一代次内共享同一实例目录。
+    /// 取得内部调度服务；同一代次内共享同一实例注册表。
     pub fn controller(&self) -> &Arc<AgentRuntimeController<F>> {
         &self.controller
     }
