@@ -142,14 +142,20 @@ impl CompactAuto {
             );
             return;
         };
-        let Some(model) = selector
+        let model = selector
             .call(|selector, _| {
                 selector.current(payload.session_id.as_str(), TurnAdmissionScope::Launcher)
             })
             .ok()
             .and_then(Result::ok)
             .map(|choice| choice.model)
-        else {
+            .or_else(|| {
+                selector
+                    .call(|selector, _| selector.initial_model(TurnAdmissionScope::Launcher))
+                    .ok()
+                    .and_then(Result::ok)
+            });
+        let Some(model) = model else {
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %payload.session_id,

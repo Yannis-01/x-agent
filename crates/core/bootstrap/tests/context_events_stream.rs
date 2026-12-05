@@ -480,7 +480,6 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
         .expect("the probe plugin is active")
         .context()
         .clone();
-    let mut streaming = running.probe.bus().subscribe_streaming(MESSAGES);
     context
         .waterfall::<CompactionDeltaEvent, _, _>(
             CompactionDelta {
@@ -492,22 +491,13 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
         )
         .await
         .expect("the delta event is dispatched");
-    let delta = tokio::time::timeout(Duration::from_secs(2), streaming.recv())
-        .await
-        .expect("the compaction delta is delivered")
-        .expect("the streaming channel remains open");
-    assert_eq!(delta.event_type, "session.next.compaction.delta");
-    assert_eq!(delta.payload["messageID"], "compact-summary-op-1");
-    assert_eq!(delta.payload["text"], "summary chunk");
+    let delta = next_event(&mut running.stream, "session.next.compaction.delta").await;
+    assert_eq!(delta["properties"]["messageID"], "compact-summary-op-1");
+    assert_eq!(delta["properties"]["text"], "summary chunk");
     let sdk_delta: codeagent_sdk::types::events::session::EventSessionNextCompactionDelta =
-        wire(&json!({
-            "id": delta.id,
-            "type": delta.event_type,
-            "properties": delta.payload,
-        }));
+        wire(&delta);
     assert_eq!(sdk_delta.properties.session_id, MESSAGES);
     assert_eq!(sdk_delta.properties.text, "summary chunk");
-    running.probe.bus().unsubscribe_streaming(MESSAGES);
 
     context
         .waterfall::<CompactionEndedEvent, _, _>(

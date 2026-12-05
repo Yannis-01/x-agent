@@ -134,7 +134,7 @@ impl EventBus {
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError> {
         let _activity = self.activity.admit().ok_or(EventAppendError::Retired)?;
-        let streaming = is_streaming_event_type(&input.event_type);
+        let streaming = routes_to_streaming_channel(&input.event_type);
         // 上下文规则：有会话的事件必须自带目录（由源头填入 payload）。
         if self.require_source_context
             && input
@@ -181,7 +181,7 @@ impl EventBus {
                 .format(&Rfc3339)
                 .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into()),
         };
-        if is_streaming_event_type(&event.event_type) {
+        if routes_to_streaming_channel(&event.event_type) {
             self.push_streaming(&event);
             return Ok(EventAppendReceipt { event });
         }
@@ -296,6 +296,12 @@ impl SseEventBusBackend for EventBus {
         self.current_event_id()
     }
 }
+
+/// 压缩增量承载完整摘要而不是逐 token 增量，必须与终态同通道投递。
+fn routes_to_streaming_channel(event_type: &str) -> bool {
+    event_type != "session.next.compaction.delta" && is_streaming_event_type(event_type)
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/plugin/sse_event_bus/bus.rs"]
 mod bus_tests;
