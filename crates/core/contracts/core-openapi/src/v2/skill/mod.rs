@@ -12,6 +12,8 @@ mod skill_enable;
 pub use skill_enable::SKILL_ENABLE;
 mod skill_validate;
 pub use skill_validate::SKILL_VALIDATE;
+mod skill_get;
+pub use skill_get::SKILL_GET;
 pub const CONTRACTS: &[&crate::Contract] = &[
     &SKILL_LIST,
     &SKILL_REMOVE,
@@ -20,4 +22,5 @@ pub const CONTRACTS: &[&crate::Contract] = &[
     &SKILL_DISABLE,
     &SKILL_ENABLE,
     &SKILL_VALIDATE,
+    &SKILL_GET,
 ];

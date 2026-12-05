@@ -111,7 +111,13 @@ fn exporter_includes_operations_components_and_extensions() {
     for (version, operation_count) in [(Version::V1, 51), (Version::V2, 82)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
-        assert_eq!(version.contracts().count(), operation_count);
+        assert_eq!(
+            version
+                .contracts()
+                .filter(|c| c.visibility == "public")
+                .count(),
+            operation_count
+        );
         let mcp = &document["paths"][v1::mcp::MCP_CONNECT.path]["post"];
         assert_eq!(mcp["operationId"], "mcp.connect");
         assert!(mcp["responses"]["200"]["content"]["application/json"]["schema"].is_object());
@@ -214,4 +220,63 @@ fn published_contract_preserves_parameter_order_and_component_ids() {
             9_007_199_254_740_991_i64
         );
     }
+}
+
+#[test]
+fn internal_contracts_remain_private_even_when_supplied_to_the_exporter() {
+    use std::collections::HashSet;
+    let catalog: Vec<_> = Version::V2
+        .contracts()
+        .filter(|c| c.visibility == "internal")
+        .collect();
+    assert_eq!(catalog.len(), 98);
+    let mut ids = HashSet::new();
+    let mut routes = HashSet::new();
+    for contract in &catalog {
+        assert_eq!(contract.visibility, "internal");
+        assert!(ids.insert(contract.id));
+        assert!(routes.insert((contract.method, contract.path)));
+    }
+    for version in [Version::V1, Version::V2] {
+        let public = export_openapi(version).unwrap();
+        assert_eq!(
+            version.contracts().filter(|c| ids.contains(c.id)).count(),
+            if version == Version::V2 { 98 } else { 0 }
+        );
+        let combined =
+            core_openapi::export_openapi_with_contracts(version, catalog.iter().copied()).unwrap();
+        assert_eq!(public, combined);
+    }
+}
+
+#[test]
+fn internal_export_preserves_inline_constraints_and_named_responses() {
+    let document = core_openapi::export_internal_openapi("fixture-build").unwrap();
+    assert_eq!(document["info"]["version"], "fixture-build");
+    let paths = document["paths"].as_object().unwrap();
+    assert_eq!(paths.len(), 92);
+    assert!(
+        paths
+            .values()
+            .flat_map(|methods| methods.as_object().unwrap().values())
+            .all(|op| op["x-codeagent-visibility"] == "internal")
+    );
+    let schemas = &document["components"]["schemas"];
+    assert_eq!(schemas.as_object().unwrap().len(), 353);
+    assert_eq!(
+        schemas["SubagentRecoveryRequest"]["properties"]["agentIds"]["items"]["minLength"],
+        1
+    );
+    assert_eq!(
+        paths["/session/{sessionID}/activate"]["post"]["responses"]["200"]["content"]["application/json"]
+            ["schema"]["$ref"],
+        "#/components/schemas/BooleanResponse"
+    );
+    let events = &schemas["HookListResponse"]["properties"]["events"];
+    assert!(
+        events["required"]
+            .as_array()
+            .is_some_and(|names| !names.is_empty())
+    );
+    assert_eq!(events["required"], events["propertyNames"]["enum"]);
 }

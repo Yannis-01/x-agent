@@ -102,16 +102,23 @@ def rewrite_references(schema, names):
     return schema
 
 
-def merge_components(documents):
-    v1, v2 = [doc["components"]["schemas"] for doc in documents]
-    shared = {name for name in v1.keys() & v2.keys() if v1[name] == v2[name]}
+def identical_components(left, right):
+    shared = {name for name in left.keys() & right.keys() if left[name] == right[name]}
     # A parent whose referenced types differ also needs two definitions.
     while True:
-        stable = {name for name in shared if set(references(v1[name])) <= shared}
+        stable = {name for name in shared if set(references(left[name])) <= shared}
         if stable == shared:
-            break
+            return stable
         shared = stable
 
+
+def merge_components(documents):
+    if len(documents) == 1:
+        schemas = documents[0]["components"]["schemas"]
+        names = {name: name for name in schemas}
+        return schemas, names, [names]
+    v1, v2 = [doc["components"]["schemas"] for doc in documents]
+    shared = identical_components(v1, v2)
     variants = (v1.keys() & v2.keys()) - shared
     reserved = (v1.keys() | v2.keys()) - variants
     merged = {}
@@ -180,6 +187,8 @@ class Generator:
                     continue
                 operation_id = operation["operationId"]
                 domain = identifier(operation.get("tags", ["common"])[0])
+                if domain == "workspaces":
+                    domain = "workspace"
                 name = identifier(operation_id, pascal=True)
                 location = f"{method.upper()} {path} (`{operation_id}`)."
                 params = {(p["in"], p["name"]): p for p in item.get("parameters", [])}
@@ -439,9 +448,13 @@ class Generator:
             lines.append(f"pub type {name} = {rust};")
         self.emitted[home].append((name, "\n".join(lines)))
 
-    def files(self):
+    def files(self, reexports=None):
         for name, schema in self.schemas.items():
-            self.define(self.names[name], schema, self.homes[name], name)
+            if reexports and name in reexports:
+                rust_name = self.names[name]
+                self.emitted[self.homes[name]].append((rust_name, f"pub use {reexports[name]} as {rust_name};"))
+            else:
+                self.define(self.names[name], schema, self.homes[name], name)
         for home, operations in self.roots.items():
             for name, schema, description in operations:
                 rust_name = unique_name(name, self.used[home])

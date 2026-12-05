@@ -46,6 +46,9 @@ SDK 通过本机回环 HTTP 发送短期设备读写令牌。宿主加密保存�
 
 首次检出或契约变更后，在仓库根目录依次运行 `python3 -B scripts/export_openapi.py` 和 `python3 -B scripts/generate_rust_sdk.py`。从干净检出执行这两步后，用 `cargo package --locked --allow-dirty -p codeagent-sdk` 打包。Cargo 会将未入库的生成源码纳入包中并验证编译。
 
+v2 internal 接口的类型可从 `codeagent_sdk::types::internal::{requests, responses, events}` 按领域导入。
+手工调用时用 `FetchClient` 指定方法和路径，用 `serde_json::to_value` 序列化 query、body，再将响应或 SSE 帧反序列化为对应类型。v1/v2 客户端方法仍只覆盖 public 接口。
+
 ## 拦截器与请求级选项
 
 `ClientOptions.interceptors` / `client.interceptors()` 提供 TS `createInterceptors` 等价的三个钩子，每列独立 id，支持 `use`/`eject`/`exists`/`update`/`clear`：

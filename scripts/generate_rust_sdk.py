@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""Generate the public Rust SDK from a pair of OpenAPI documents."""
+"""Generate public Rust clients and wire types for public and internal operations."""
 import argparse
+import json
+import subprocess
 from pathlib import Path
 import re
 
-from openapi_sdk_types import CATEGORIES, METHODS, Generator, load_document, identifier, merge_components, publish_rust_files, ref_name, string
+from openapi_sdk_types import CATEGORIES, METHODS, Generator, identical_components, references, load_document, identifier, merge_components, publish_rust_files, ref_name, string
 
 ROOT = Path(__file__).resolve().parents[1]
 OUTPUT = ROOT / "clients/agent-client-sdk/rust/src/gen"
@@ -223,6 +225,38 @@ impl<S: crate::ResponseStyle> Client<S> {{
 """
 
 
+def render_types(blocks, namespace):
+    types = [HEADER]
+    for category in CATEGORIES:
+        types.append(f"pub mod {category} {{")
+        for relative, content in sorted(blocks.items()):
+            if relative.parts[0] == category:
+                content = re.sub(r"crate::(requests|responses|events)::", rf"{namespace}::\1::", content)
+                types.extend((f"pub mod {relative.name} {{", content, "}"))
+        types.append("}")
+
+    return "\n".join(types) + "\n"
+
+
+def internal_types(document, public_documents, public_generator, mappings):
+    schemas = document["components"]["schemas"]
+    needed = set()
+    pending = list(references(document["paths"]))
+    while pending:
+        name = pending.pop()
+        if name not in needed:
+            needed.add(name)
+            pending.extend(references(schemas[name]))
+    schemas = {name: schema for name, schema in schemas.items() if name in needed}
+    generator = Generator([dict(document, components={"schemas": schemas})])
+    reexports = {}
+    for public, mapping in zip(public_documents, mappings):
+        for name in identical_components(schemas, public["components"]["schemas"]):
+            path = public_generator.paths[mapping[name]].removeprefix("crate::")
+            reexports[name] = f"crate::generated::types::{path}"
+    return render_types(dict(generator.files(reexports)), "crate::generated::types::internal")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("v1", nargs="?", type=Path, default=ROOT / "contracts/openapi/openapi-v1.json")
@@ -232,16 +266,17 @@ def main():
     generator = Generator(documents)
     _, _, mappings = merge_components(documents)
     blocks = dict(generator.files())
-    types = [HEADER]
-    for category in CATEGORIES:
-        types.append(f"pub mod {category} {{")
-        for relative, content in sorted(blocks.items()):
-            if relative.parts[0] == category:
-                content = re.sub(r"crate::(requests|responses|events)::", r"crate::generated::types::\1::", content)
-                types.extend((f"pub mod {relative.name} {{", content, "}"))
-        types.append("}")
-
-    files = {"mod.rs": HEADER + "pub mod types;\npub mod v1;\npub mod v2;\n", "types.rs": "\n".join(types) + "\n"}
+    internal = json.loads(subprocess.check_output(
+        ["cargo", "run", "--quiet", "--locked", "-p", "core-openapi", "--", "internal-types"],
+        cwd=ROOT,
+    ))
+    types = render_types(blocks, "crate::generated::types")
+    types += '\n#[path = "internal_types.rs"]\npub mod internal;\n'
+    files = {
+        "mod.rs": HEADER + "pub mod types;\npub mod v1;\npub mod v2;\n",
+        "types.rs": types,
+        "internal_types.rs": internal_types(internal, documents, generator, mappings),
+    }
     for version, document in enumerate(documents, 1):
         files[f"v{version}.rs"] = render_client(generator, version, document, mappings[version - 1])
     publish_rust_files(OUTPUT, {Path(name): content for name, content in files.items()})
