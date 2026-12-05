@@ -43,6 +43,22 @@ class PathParameterTests(unittest.TestCase):
 
 
 class SnapshotGenerationTests(unittest.TestCase):
+    def test_no_arguments_generate_public_sdk_from_default_snapshots_without_cargo(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshots = root / "contracts/openapi"
+            snapshots.mkdir(parents=True)
+            for version in ("v1", "v2"):
+                (snapshots / f"openapi-{version}.json").write_text(json.dumps({
+                    "openapi": "3.1.0", "paths": {}, "components": {"schemas": {}},
+                }))
+            out = root / "gen"
+            with patch.object(sdk, "ROOT", root), patch.object(sdk, "OUTPUT", out), patch.object(
+                sys, "argv", ["generate_rust_sdk.py"]
+            ), patch.object(sdk.subprocess, "check_output", side_effect=AssertionError("unexpected Cargo invocation")):
+                sdk.main()
+            self.assertEqual({p.name for p in out.iterdir()}, {"mod.rs", "types.rs", "v1.rs", "v2.rs"})
+
     def test_snapshots_preserve_public_paths_and_replace_the_internal_module(self):
         operation = {
             "operationId": "workspaces.lookup", "tags": ["workspaces"],

@@ -265,7 +265,7 @@ def main():
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--internal", type=Path, help="read internal types from this OpenAPI snapshot")
     source.add_argument("--from-source", action="store_true",
-                        help="collect internal types from the local Rust contracts (default with no snapshots)")
+                        help="collect internal types from the local Rust contracts")
     args = parser.parse_args()
     default_dir = ROOT / "contracts/openapi"
     documents = [public_document(load_document(path)) for path in (
@@ -277,7 +277,7 @@ def main():
     internal = None
     if args.internal is not None:
         internal = load_document(args.internal)
-    elif args.from_source or args.v1 is None:
+    elif args.from_source:
         internal = json.loads(subprocess.check_output(
             ["cargo", "run", "--quiet", "--locked", "-p", "core-openapi", "--", "internal-types"],
             cwd=ROOT,
