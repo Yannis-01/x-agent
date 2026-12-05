@@ -466,6 +466,10 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["messageID"], "compact-summary-op-1");
     assert_eq!(frame["properties"]["reason"], "auto");
     assert!(frame["properties"]["timestamp"].is_number());
+    let sdk_started: codeagent_sdk::types::events::session::EventSessionNextCompactionStarted =
+        wire(&frame);
+    assert_eq!(sdk_started.properties.session_id, MESSAGES);
+    assert_eq!(sdk_started.properties.message_id, "compact-summary-op-1");
 
     let context = running
         .probe
@@ -495,6 +499,14 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(delta.event_type, "session.next.compaction.delta");
     assert_eq!(delta.payload["messageID"], "compact-summary-op-1");
     assert_eq!(delta.payload["text"], "summary chunk");
+    let sdk_delta: codeagent_sdk::types::events::session::EventSessionNextCompactionDelta =
+        wire(&json!({
+            "id": delta.id,
+            "type": delta.event_type,
+            "properties": delta.payload,
+        }));
+    assert_eq!(sdk_delta.properties.session_id, MESSAGES);
+    assert_eq!(sdk_delta.properties.text, "summary chunk");
     running.probe.bus().unsubscribe_streaming(MESSAGES);
 
     context
@@ -522,6 +534,11 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["preTokens"], 120.0_f64);
     assert_eq!(frame["properties"]["postTokens"], 20.0_f64);
     assert_eq!(frame["properties"]["summaryText"], "summary");
+    let sdk_ended: codeagent_sdk::types::events::session::EventSessionNextCompactionEnded =
+        wire(&frame);
+    assert_eq!(sdk_ended.properties.session_id, MESSAGES);
+    assert_eq!(sdk_ended.properties.message_id, "compact-summary-op-1");
+    assert_eq!(sdk_ended.properties.text, "summary");
 
     let before = running.probe.bus().observation().notifications;
     let rejected = context

@@ -1626,6 +1626,29 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         WaterfallEventMapping::<CompactionEndedEvent>::new(
             "compaction_ended",
             move |payload: &CompactionEnded| {
+                let mut properties = serde_json::json!({
+                    "timestamp": now_ms(),
+                    "sessionID": payload.session_id.as_str(),
+                    "messageID": format!("compact-summary-{}", payload.operation_id),
+                    "reason": match payload.reason {
+                        CompactionEndReason::Auto => "auto",
+                        CompactionEndReason::Aborted => "manual",
+                    },
+                    "text": payload.summary_text.as_deref().unwrap_or_default(),
+                    "recent": "",
+                });
+                if let Some(pre_tokens) = payload.pre_tokens {
+                    properties["preTokens"] = serde_json::json!(pre_tokens as f64);
+                }
+                if let Some(post_tokens) = payload.post_tokens {
+                    properties["postTokens"] = serde_json::json!(post_tokens as f64);
+                }
+                if let Some(summary_text) = &payload.summary_text {
+                    properties["summaryText"] = serde_json::json!(summary_text);
+                }
+                if let Some(error) = &payload.error {
+                    properties["error"] = serde_json::json!(error);
+                }
                 Some(Notification {
                     event_type: "session.next.compaction.ended",
                     scope: NotificationScope::Session {
@@ -1633,21 +1656,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                         directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
                     },
                     parent_session_id: None,
-                    payload: serde_json::json!({
-                        "timestamp": now_ms(),
-                        "sessionID": payload.session_id.as_str(),
-                        "messageID": format!("compact-summary-{}", payload.operation_id),
-                        "reason": match payload.reason {
-                            CompactionEndReason::Auto => "auto",
-                            CompactionEndReason::Aborted => "manual",
-                        },
-                        "text": payload.summary_text.as_deref().unwrap_or_default(),
-                        "recent": "",
-                        "preTokens": payload.pre_tokens.map(|value| value as f64),
-                        "postTokens": payload.post_tokens.map(|value| value as f64),
-                        "summaryText": payload.summary_text,
-                        "error": payload.error,
-                    }),
+                    payload: properties,
                 })
             },
         )

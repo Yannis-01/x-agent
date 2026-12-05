@@ -309,6 +309,9 @@ version = "0.17"
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"
 
+[ "dev-dependencies"."codeagent-sdk" ]
+path = "../../../clients/agent-client-sdk/rust"
+
 [ "dev-dependencies"."opentelemetry-proto" ]
 "version" = "0.31"
 "default-features" = false

@@ -1992,6 +1992,7 @@ dependencies = [
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
  "codeagent-plugin-updates-and-operations",
+ "codeagent-sdk",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
  "context-management-contracts 0.2.0",
