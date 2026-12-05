@@ -1,0 +1,427 @@
+//! auto 模式通过真实的模型服务插件判断操作是否安全：
+//! 权限插件挂载时探测模型服务，判断时经 Cordis 服务槽调用模型。
+pub mod support;
+use codeagent_plugin_model_access::ModelProviderPlugin;
+use codeagent_plugin_permission::PermissionEvaluatePlugin;
+use codeagent_plugin_permission::contracts::permission::{
+    FrozenToolCall, PermissionDecision, PermissionError,
+};
+use cordis_plugin_sdk::{Context, FiberHandle, FiberState, PreparedPlugin};
+use core_contracts::{
+    CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
+    ModelAction, ModelFailure, ModelReply, ModelUsage, TextProviderIdentity,
+};
+use serde_json::json;
+use std::sync::{Arc, Mutex};
+use support::permission_evaluate::{evaluate_request, request, runtime, set_mode};
+
+type Reply = Result<&'static str, ErrorCategory>;
+const ALLOW: Reply = Ok(r#"{"decision":"allow"}"#);
+const DENY: Reply = Ok(r#"{"decision":"deny"}"#);
+const ASK: Reply = Ok(r#"{"decision":"ask"}"#);
+const NO_CLASSIFIER: &str = "auto mode classifier unavailable: write operation denied";
+
+/// 按顺序给出回复的模型端口，并记下每次收到的系统提示、用户内容和调用主体。
+#[derive(Clone)]
+struct ScriptedProvider {
+    replies: Arc<Mutex<Vec<Reply>>>,
+    calls: Arc<Mutex<Vec<(String, String, String)>>>,
+}
+
+impl ScriptedProvider {
+    fn new(replies: &[Reply]) -> Self {
+        Self {
+            replies: Arc::new(Mutex::new(replies.to_vec())),
+            calls: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn calls(&self) -> Vec<(String, String, String)> {
+        self.calls.lock().unwrap().clone()
+    }
+}
+
+impl KernelModelProvider for ScriptedProvider {
+    fn preflight(&self, _: &KernelModelRequest<'_>, _: &CallContext) -> Result<(), ErrorCategory> {
+        Ok(())
+    }
+    fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
+        None
+    }
+    fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
+        None
+    }
+    fn pins_dispatch_configuration(&self) -> bool {
+        false
+    }
+    async fn complete(
+        &self,
+        request: KernelModelRequest<'_>,
+        context: CallContext,
+    ) -> Result<ModelReply, ModelFailure> {
+        let system = match request.messages.first() {
+            Some(KernelMessage::System(text)) => text.clone(),
+            _ => String::new(),
+        };
+        let user = match request.messages.get(1) {
+            Some(KernelMessage::User(text)) => text.clone(),
+            _ => String::new(),
+        };
+        self.calls
+            .lock()
+            .unwrap()
+            .push((context.subject_id.as_str().to_owned(), system, user));
+        let mut replies = self.replies.lock().unwrap();
+        let reply = replies
+            .first()
+            .copied()
+            .expect("auto mode called the model more times than the test scripted");
+        let _ = replies.remove(0);
+        let reply = reply.map_err(ModelFailure::from)?;
+        Ok(ModelReply {
+            action: ModelAction::Final(reply.to_owned()),
+            usage: ModelUsage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+                cost_micros: 0,
+            },
+        })
+    }
+}
+
+/// 内置规则没有覆盖的写操作：规则没有结论，交给 auto 模式，也就是交给模型判断。
+fn write_call() -> FrozenToolCall {
+    request(
+        "Bash",
+        json!({ "command": "cargo build", "isReadOnly": false }),
+    )
+}
+
+fn code(result: &Result<PermissionDecision, PermissionError>) -> &'static str {
+    match result {
+        Ok(PermissionDecision::Allow { .. }) => "allow",
+        Ok(PermissionDecision::Deny { .. }) => "deny",
+        Ok(PermissionDecision::Ask(_)) => "ask",
+        Err(_) => "error",
+    }
+}
+
+fn reasons(result: &Result<PermissionDecision, PermissionError>) -> String {
+    match result {
+        Ok(PermissionDecision::Allow { reasons }) | Ok(PermissionDecision::Deny { reasons }) => {
+            reasons.join(" | ")
+        }
+        Ok(PermissionDecision::Ask(details)) => details.reasons.join(" | "),
+        Err(_) => String::new(),
+    }
+}
+
+/// 会话切到 auto 模式后判断一次写操作。
+async fn decide(root: &Context) -> Result<PermissionDecision, PermissionError> {
+    set_mode(root, "auto").await;
+    evaluate_request(root, Default::default(), write_call()).await
+}
+
+async fn mount_model(root: &Context, provider: ScriptedProvider) -> FiberHandle {
+    root.spawn(PreparedPlugin::prepare(ModelProviderPlugin::new(), provider).unwrap())
+        .await
+        .unwrap()
+}
+
+async fn mount_permission(root: &Context) -> FiberHandle {
+    root.spawn(PreparedPlugin::prepare(PermissionEvaluatePlugin, Default::default()).unwrap())
+        .await
+        .unwrap()
+}
+
+/// 模型服务出现或消失后 Cordis 会重启依赖它的权限插件；等它重新变为 Active。
+async fn settle(permission: &FiberHandle) {
+    for _ in 0..100 {
+        if permission.state().state == FiberState::Active {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("permission plugin did not become active again");
+}
+
+/// 模型服务先挂载、权限插件后挂载：规则没有结论的写操作由模型的回复决定。
+#[tokio::test]
+async fn auto_mode_decides_by_the_mounted_model_service() {
+    let runtime = runtime();
+    let root = runtime.context();
+    let provider = ScriptedProvider::new(&[ALLOW, DENY, ASK, DENY, DENY, DENY]);
+    mount_model(&root, provider.clone()).await;
+    mount_permission(&root).await;
+
+    assert_eq!(code(&decide(&root).await), "allow");
+    assert_eq!(code(&decide(&root).await), "deny");
+    assert_eq!(code(&decide(&root).await), "ask");
+
+    // 模型收到的是分类提示和本次工具调用，调用主体标记为权限模块。
+    let calls = provider.calls();
+    assert_eq!(calls.len(), 3);
+    assert!(calls.iter().all(|(subject, _, _)| subject == "permission"));
+    assert!(
+        calls[0].1.contains("分类器"),
+        "system prompt: {}",
+        calls[0].1
+    );
+    assert!(
+        calls[0].2.contains(r#"工具名：Bash"#),
+        "user: {}",
+        calls[0].2
+    );
+    assert!(calls[0].2.contains("cargo build"), "user: {}", calls[0].2);
+
+    // 模型连续三次拒绝后不再让它判断，直接询问用户。
+    assert_eq!(code(&decide(&root).await), "deny");
+    assert_eq!(code(&decide(&root).await), "deny");
+    let limited = decide(&root).await;
+    assert_eq!(code(&limited), "ask");
+    assert!(
+        reasons(&limited).contains("denial limit reached"),
+        "{}",
+        reasons(&limited)
+    );
+    assert_eq!(provider.calls().len(), 6);
+}
+
+/// 模型调用失败时这次判断返回错误，不会当成允许，也不会悄悄改成只读放行。
+#[tokio::test]
+async fn auto_mode_reports_model_failures() {
+    let runtime = runtime();
+    let root = runtime.context();
+    let provider = ScriptedProvider::new(&[
+        Err(ErrorCategory::Unavailable),
+        Err(ErrorCategory::ResourceExhausted),
+        Ok("完全看不懂"),
+    ]);
+    mount_model(&root, provider.clone()).await;
+    mount_permission(&root).await;
+
+    assert_eq!(code(&decide(&root).await), "error");
+    assert_eq!(code(&decide(&root).await), "error");
+    // 模型给出了无法解析的内容：交给用户确认。
+    assert_eq!(code(&decide(&root).await), "ask");
+    assert_eq!(provider.calls().len(), 3);
+}
+
+/// 规则已经拒绝的操作不会交给模型。
+#[tokio::test]
+async fn auto_mode_does_not_call_the_model_for_operations_denied_by_rules() {
+    let runtime = runtime();
+    let root = runtime.context();
+    let provider = ScriptedProvider::new(&[ALLOW]);
+    mount_model(&root, provider.clone()).await;
+    mount_permission(&root).await;
+
+    set_mode(&root, "auto").await;
+    let removed = request(
+        "Bash",
+        json!({ "command": "rm -rf /tmp", "isReadOnly": false }),
+    );
+    let result = evaluate_request(&root, Default::default(), removed).await;
+    assert_eq!(code(&result), "deny");
+    assert!(provider.calls().is_empty(), "{:?}", provider.calls());
+}
+
+/// 没有模型服务时 auto 模式退化为：只读放行，写操作拒绝，不会调用任何模型。
+#[tokio::test]
+async fn auto_mode_without_model_service_denies_writes() {
+    let runtime = runtime();
+    let root = runtime.context();
+    mount_permission(&root).await;
+
+    let written = decide(&root).await;
+    assert_eq!(code(&written), "deny");
+    assert!(
+        reasons(&written).contains(NO_CLASSIFIER),
+        "{}",
+        reasons(&written)
+    );
+    set_mode(&root, "auto").await;
+    let read = request(
+        "Read",
+        json!({ "file_path": "readme.md", "isReadOnly": true }),
+    );
+    assert_eq!(
+        code(&evaluate_request(&root, Default::default(), read).await),
+        "allow"
+    );
+}
+
+/// 权限插件先挂载、模型服务后挂载：Cordis 重启权限插件后，auto 模式使用后挂载的模型。
+#[tokio::test]
+async fn auto_mode_uses_a_model_service_mounted_later() {
+    let runtime = runtime();
+    let root = runtime.context();
+    let permission = mount_permission(&root).await;
+    let provider = ScriptedProvider::new(&[ALLOW]);
+    mount_model(&root, provider.clone()).await;
+    settle(&permission).await;
+
+    assert_eq!(code(&decide(&root).await), "allow");
+    assert_eq!(provider.calls().len(), 1);
+}
+
+/// 模型服务被卸载后写操作回到拒绝；新的模型服务挂载后 auto 模式改用它，权限插件不需要人工重启。
+#[tokio::test]
+async fn auto_mode_follows_model_service_replacements() {
+    let runtime = runtime();
+    let root = runtime.context();
+    let first = ScriptedProvider::new(&[ALLOW]);
+    let model = mount_model(&root, first.clone()).await;
+    let permission = mount_permission(&root).await;
+    assert_eq!(code(&decide(&root).await), "allow");
+
+    model.dispose().await.unwrap();
+    settle(&permission).await;
+    let without_model = decide(&root).await;
+    assert_eq!(code(&without_model), "deny");
+    assert!(
+        reasons(&without_model).contains(NO_CLASSIFIER),
+        "{}",
+        reasons(&without_model)
+    );
+    assert_eq!(first.calls().len(), 1);
+
+    let second = ScriptedProvider::new(&[DENY, DENY]);
+    mount_model(&root, second.clone()).await;
+    settle(&permission).await;
+    let replaced = decide(&root).await;
+    assert_eq!(code(&replaced), "deny");
+    assert!(
+        !reasons(&replaced).contains(NO_CLASSIFIER),
+        "{}",
+        reasons(&replaced)
+    );
+    assert!(
+        reasons(&replaced).contains("classifier denied"),
+        "{}",
+        reasons(&replaced)
+    );
+    assert_eq!(first.calls().len(), 1);
+    assert_eq!(second.calls().len(), 1);
+}
+
+/// 一个最小的本机假模型服务：记下收到的请求，回复一段固定的模型文本。
+async fn fake_model_server(reply: &'static str) -> (std::net::SocketAddr, Arc<Mutex<Vec<String>>>) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let received = requests.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let received = received.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buffer = [0u8; 4096];
+                let mut body_length = None;
+                let mut header_end = None;
+                loop {
+                    let Ok(size) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if size == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buffer[..size]);
+                    if header_end.is_none()
+                        && let Some(position) =
+                            raw.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        header_end = Some(position + 4);
+                        let headers =
+                            String::from_utf8_lossy(&raw[..position]).to_ascii_lowercase();
+                        body_length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .or(Some(0));
+                    }
+                    if let (Some(start), Some(length)) = (header_end, body_length)
+                        && raw.len() >= start + length
+                    {
+                        break;
+                    }
+                }
+                received
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
+                let body = format!(
+                    r#"{{"choices":[{{"message":{{"role":"assistant","content":{reply}}},"finish_reason":"stop"}}],"usage":{{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}}}"#
+                );
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (address, requests)
+}
+
+/// 按配置文件装配的方式挂载模型模块（模型目录和对话运行时），再挂载权限插件。
+async fn mount_catalog_models(root: &Context, upstream: std::net::SocketAddr) {
+    use codeagent_plugin_cac_llm::{
+        CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
+    };
+    use codeagent_plugin_model_providers::LoopbackModelProvider;
+    let route = LoopbackModelProvider::new(upstream, "model-a", None).unwrap();
+    let config = CatalogConfig {
+        default: core_contracts::ModelRef {
+            provider_id: "first".into(),
+            model_id: "model-a".into(),
+        },
+        providers: [ProviderRegistration {
+            id: "first".into(),
+            name: "first".into(),
+            models: [("model-a".into(), route)].into(),
+        }]
+        .into(),
+    };
+    root.spawn(PreparedPlugin::prepare(CatalogPlugin::default(), config).unwrap())
+        .await
+        .unwrap();
+    root.spawn(PreparedPlugin::prepare(LlmRuntimePlugin, ()).unwrap())
+        .await
+        .unwrap();
+    mount_permission(root).await;
+}
+
+/// 按配置文件装配模型时，auto 模式通过模型模块调用配置里的默认模型，并按它的回复判断。
+#[tokio::test]
+async fn auto_mode_uses_the_default_model_of_the_model_catalog() {
+    for (reply, expected) in [
+        (r#""{\"decision\":\"deny\"}""#, "deny"),
+        (r#""{\"decision\":\"allow\"}""#, "allow"),
+    ] {
+        let runtime = runtime();
+        let root = runtime.context();
+        let (upstream, requests) = fake_model_server(reply).await;
+        mount_catalog_models(&root, upstream).await;
+
+        let decision = decide(&root).await;
+        assert_eq!(code(&decision), expected, "{reply}");
+
+        // 请求发给了配置里的默认模型，内容是分类提示和本次工具调用。
+        let requests = requests.lock().unwrap().clone();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert!(
+            requests[0].contains(r#""model":"model-a""#),
+            "{}",
+            requests[0]
+        );
+        assert!(requests[0].contains("cargo build"), "{}", requests[0]);
+    }
+}
