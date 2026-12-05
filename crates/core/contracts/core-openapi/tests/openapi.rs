@@ -285,8 +285,8 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
     let schemas = &document["components"]["schemas"];
     assert_eq!(schemas.as_object().unwrap().len(), 353);
     assert_eq!(
-        schemas["SubagentRecoveryRequest"]["properties"]["agentIds"]["items"]["minLength"],
-        1
+        schemas["SubagentRecoveryRequest"]["properties"]["agentIds"]["items"]["minLength"].as_u64(),
+        Some(1)
     );
     assert_eq!(
         paths["/session/{sessionID}/activate"]["post"]["responses"]["200"]["content"]["application/json"]

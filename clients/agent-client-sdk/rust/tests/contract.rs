@@ -499,10 +499,10 @@ async fn internal_types_work_with_a_handwritten_http_request() {
 fn internal_types_decode_sse_frames_and_reuse_public_components() {
     use codeagent_sdk::types::{internal, responses};
     let event: internal::events::update::UpdateDownloadEvent200TextEventStream =
-        serde_json::from_value(json!({"type":"progress","percent":25,"downloaded":1,"total":4}))
+        serde_json::from_str(r#"{"type":"progress","percent":25,"downloaded":1,"total":4}"#)
             .unwrap();
     assert!(
-        matches!(event, internal::events::update::UpdateDownloadEvent::UpdateDownloadProgressFrame(frame) if frame.percent == 25.0)
+        matches!(event, internal::events::update::UpdateDownloadEvent::UpdateDownloadProgressFrame(frame) if frame.percent == 25.0_f64)
     );
     let shared: internal::responses::command::CommandInfoArray = Vec::new();
     let _: responses::command::CommandInfoArray = shared;

@@ -8,7 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import generate_rust_sdk as sdk
-from openapi_sdk_types import METHODS
+from openapi_sdk_types import METHODS, doc_lines
 from generate_rust_sdk import ROOT, check_path_parameter
 
 SCALAR_QUERY_TYPES = {"string", "boolean", "integer", "number"}
@@ -43,6 +43,12 @@ class PathParameterTests(unittest.TestCase):
 
 
 class SnapshotGenerationTests(unittest.TestCase):
+    def test_cli_placeholders_are_literal_in_rustdoc(self):
+        description = "Use <directory> or [dir]. See [dir](./dir) and `cmd [dir] <name>`."
+        self.assertEqual(doc_lines(description), [
+            '#[doc = "Use `<directory>` or `[dir]`. See [dir](./dir) and `cmd [dir] <name>`."]'
+        ])
+
     def test_no_arguments_generate_public_sdk_from_default_snapshots_without_cargo(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

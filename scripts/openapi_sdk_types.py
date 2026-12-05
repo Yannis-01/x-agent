@@ -58,7 +58,14 @@ def references(schema):
 def doc_lines(description, indent=""):
     if not description:
         return []
-    # Keep multiline descriptions intact in one Rust doc attribute.
+    # These CLI metavariables in contract prose would otherwise be parsed as HTML
+    # or Rust intra-doc links. Leave existing Markdown code spans and links intact.
+    description = re.sub(
+        r"(?P<ticks>`+).*?(?P=ticks)|"
+        r"(?P<arg><(?:directory|name|number|rule|sanitized-cwd)>|(?<![!\]\\])\[dir\](?![(:\[]))",
+        lambda match: f"`{match['arg']}`" if match['arg'] else match[0],
+        description, flags=re.DOTALL,
+    )
     return [f"{indent}#[doc = {string(description)}]"]
 
 
