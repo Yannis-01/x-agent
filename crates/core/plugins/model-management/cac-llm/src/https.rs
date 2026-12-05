@@ -303,6 +303,15 @@ impl ModelAdapter for HttpsModelProvider {
         self.preflight_call(self.codec.codec.as_ref(), request, context, self.format)
     }
 
+    fn stream_structured(
+        &self,
+        call: model_access_contracts::inference::AdapterCall,
+        context: CallContext,
+        remaining_tokens: u64,
+    ) -> Result<model_access_contracts::inference::ChunkStream, ErrorCategory> {
+        Ok(self.structured_stream(call, context, remaining_tokens))
+    }
+
     fn stream<'a>(
         &'a self,
         request: KernelModelRequest<'a>,

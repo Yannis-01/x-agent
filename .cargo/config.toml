@@ -6,3 +6,8 @@ dev = ["run", "-p", "codeagent-dev-launcher", "--"]
 rustflags = [
     "-C", "link-arg=/STACK:2097152",
 ]
+
+[build]
+incremental = true
+## 8并发
+jobs = 8

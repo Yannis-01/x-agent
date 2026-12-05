@@ -213,6 +213,9 @@ version = "0.17"
 "default-features" = false
 "features" = ["std"]
 
+[ "dependencies"."tracing-appender" ]
+"version" = "0.2"
+
 [ "dependencies"."tracing-opentelemetry" ]
 "version" = "0.32"
 "default-features" = false

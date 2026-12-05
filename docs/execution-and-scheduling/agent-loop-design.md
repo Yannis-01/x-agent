@@ -1024,6 +1024,26 @@ LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然�
 
 `LoopReport.turns` 由 `LoopContext.turn_history` 按 `TurnId` 顺序生成 `TurnSummary`，不重新读取已经释放的当前 Turn。
 
+### 15.1 诊断日志
+
+Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_agent_runtime`（由 agent-runtime 以常量 `LOG_TARGET` 导出）。Loop 不向标准输出或标准错误写入任何内容。
+
+每个普通 Phase（Context Assembly、Model Request、Tool Execution）在开始和结束时各记录一条事件。阶段因停止或前置错误而未执行业务时，这两条事件照常记录。
+
+| 事件 | 级别 | 字段 | 触发时机 |
+|---|---|---|---|
+| `phase_started` | `debug` | `phase`、`turn_id`、`current_turn` | 进入阶段时，在前置扩展之前 |
+| `phase_finished` | `debug` | `phase`、`turn_id`、`result`、`skipped`、`current_turn` | 阶段结果确定之后，在后置扩展之前 |
+| `model_chunk` | `debug` | `sequence`、`chunk` | 模型每返回一个流式分片 |
+| `llm_runtime_service_lookup_failed` | `warn` | `error` | 模型请求阶段查找 `LlmRuntimeService` 失败 |
+| `loop_finished` | `debug` | `report` | `run()` 返回前，值为本次 `LoopReport` |
+
+`current_turn` 是当前 `CurrentTurn` 的摘要，包含 `summary`（本轮的 `TurnSummary`）、`request`（模型请求的消息数和工具数）、`model_content_blocks`（模型回复的内容块数）和 `tool_calls`（工具名列表）。模型请求和模型回复的正文不写入日志，只记录规模。
+
+`model_chunk` 受环境变量 `CODEAGENT_DEBUG_MODEL_CHUNKS` 控制：取值为 `0` 时不记录分片，其余取值和未设置时记录。该变量在每次模型请求时读取一次。
+
+日志的落盘由宿主负责。宿主 `core-bootstrap` 的全局 tracing subscriber 包含一个按天切分的文件层，只接收上述 target，写入工作目录下的 `logs/agent-runtime.log.<UTC 日期>`。Loop 自身不安装 subscriber：全局 subscriber 在进程内只能设置一次，且已设置后无法追加，因此由唯一安装它的宿主统一配置各层。日志写入失败时事件被丢弃，不影响 Loop 执行。
+
 ## 16. 关键不变量
 
 1. 一个 Loop 只对应一个 RunId。
@@ -1067,6 +1087,8 @@ LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然�
 | 旧 Run 迟到结果 | 被 Runtime Supervisor 丢弃或记录为过期 |
 | Runtime Follow-up | 新建 RunId 和新的 Loop |
 | Steering 输入 | 由独立模块处理，Loop 不出现 Steering API |
+| 阶段诊断日志 | 每个普通 Phase 在开始和结束各记录一条 `debug` 事件，携带阶段名、轮次标识和当前轮次摘要；结束事件另带阶段结果。模型未请求工具时，Tool Execution 仍然记录这两条事件，结果为未执行 |
+| Loop 诊断输出 | 模型分片、模型服务查找失败和 Run 结束以 target `codeagent_agent_runtime` 通过 `tracing` 发出，级别分别为 `debug`、`warn`、`debug`；标准输出和标准错误没有 Loop 输出 |
 
 ## 18. 最终结论
 

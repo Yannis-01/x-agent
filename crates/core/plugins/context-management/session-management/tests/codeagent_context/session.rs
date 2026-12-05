@@ -1,5 +1,82 @@
 use super::*;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::session::Session;
+
+#[tokio::test]
+async fn second_submission_restores_swept_session_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = support::test_config(dir.path());
+    let idle_timeout = config.idle_timeout;
+    let session = Session::new(
+        support::transcript_service(&support::InMemoryBackend::new()),
+        support::meta_service().0,
+        Arc::new(support::RecordingEventSink {
+            events: Arc::default(),
+            fail: Arc::default(),
+        }),
+        config,
+    );
+    let (_runtime, root) = support::runtime();
+    let published_session = session.clone();
+    root.plugin(
+        FunctionPlugin::new(
+            SessionService::NAME,
+            move |run: PluginRunContext, _: Arc<()>| {
+                let service = Arc::new(SessionService {
+                    api: Box::new(published_session.clone()),
+                });
+                async move { run.provide(service).map(|_| ()) }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+    root.plugin(FakePromptPlugin, FakePrompt::new("SYS"))
+        .await
+        .unwrap();
+    root.plugin(ContextPlugin, ()).await.unwrap();
+    let context = root.get::<ContextService>().unwrap();
+    let id = SessionId::from("idle-session");
+
+    let session_id = &id;
+    context
+        .call_async(|service, _| async move { service.api.create_session_context(session_id).await })
+        .await
+        .unwrap()
+        .unwrap();
+    session
+        .append_message(&id, support::user_message("first", "first question"), None)
+        .await
+        .unwrap();
+    let mut answer = support::user_message("answer", "first answer");
+    answer.role = MessageRole::Assistant;
+    session.append_message(&id, answer, None).await.unwrap();
+
+    assert_eq!(
+        session.sweep_idle(Instant::now() + idle_timeout).await,
+        [id.clone()]
+    );
+    let handle = context
+        .call_async(|service, _| async move { service.api.get_session_context(session_id).await })
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    session
+        .append_message(&id, support::user_message("second", "second question"), None)
+        .await
+        .unwrap();
+    let request = handle
+        .get_request_context(&id, None, model(), query_source())
+        .await
+        .unwrap();
+
+    assert_eq!(request.messages.len(), 3);
+    assert_adapter_text_message(&request.messages[0], MessageRole::User, "first question");
+    assert_adapter_text_message(&request.messages[1], MessageRole::Assistant, "first answer");
+    assert_adapter_text_message(&request.messages[2], MessageRole::User, "second question");
+}
 
 #[tokio::test]
 async fn create_session_context_registers_handle_and_rejects_duplicate() {
@@ -96,6 +173,7 @@ async fn session_events_register_sessions_for_recovery() {
     ));
 
     // 插件重启后存活会话不会重走 create_session_context：只能由会话事件补登记。
+    fake.register(&created);
     root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
         session_id: created.clone(),
         cwd: fake.cwd(),
@@ -103,6 +181,7 @@ async fn session_events_register_sessions_for_recovery() {
     .unwrap();
     wait_registered(&context, &created).await;
 
+    fake.register(&restored);
     root.emit::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
         session_id: restored.clone(),
         source: SessionRestoreSource::Open,

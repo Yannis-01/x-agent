@@ -29,7 +29,7 @@ impl LoopEngine {
     /// 按固定顺序检查一个已结算的轮次：中断、扩展叫停、出错、没有工具调用、有工具调用。
     ///
     /// 预算在结算阶段已经登记为停止原因，所以这里不需要再检查预算。
-    /// 是否有工具调用取自轮次摘要：结算已经把本轮的工作数据归档移走。
+    /// 续轮依据已完成的工具调用块，模型流成功结束后将它们提交给本轮上下文。
     pub(super) fn check_turn_end(&self, ctx: &LoopContext) -> TurnCheck {
         let state = ctx.stop.lock().unwrap();
         if state.interrupted() {
@@ -45,7 +45,7 @@ impl LoopEngine {
                 TurnCheck::Retry
             };
         }
-        if ctx.current_turn().tools_submitted == 0 {
+        if ctx.current_turn.tool_calls.is_empty() {
             TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Completed))
         } else {
             TurnCheck::Decided(TurnDecision::NextTurn)

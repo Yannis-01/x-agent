@@ -50,6 +50,9 @@ impl ProtocolCodec for OpenAiChatCodec {
         call: &AdapterCall,
         context: &EncodeContext,
     ) -> Result<EncodedRequest, CallFailure> {
+        if super::structured::has_custom_tools(call) {
+            return super::structured::encode(call, context);
+        }
         let input = WireCallInput::from_call(call, context)?;
         let body = encode_with_schemas(
             &input.request(),
@@ -102,6 +105,14 @@ impl ProtocolCodec for OpenAiChatCodec {
             }
         };
         project_chunks(Box::pin(chunks), context.header.clone())
+    }
+
+    fn decode_structured(
+        &self,
+        frames: FrameStream,
+        context: &DecodeContext,
+    ) -> AdapterChunkStream {
+        super::structured::decode(frames, context)
     }
 
     fn normalize_error(&self, raw: RawUpstreamError) -> AttemptFailure {
