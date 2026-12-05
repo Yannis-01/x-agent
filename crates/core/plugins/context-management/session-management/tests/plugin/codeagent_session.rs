@@ -69,7 +69,9 @@ impl Plugin for TitleSeeder {
             .service_snapshot::<SessionMetaService>()
             .map_err(std::io::Error::other)?;
         let created_seen = self.seen.clone();
-        ctx.on(Listener::<SessionMetaCreateEvent>::mapper(
+        // `session-meta/create` 是普通 emit 事件（`Output = ()`），不是 waterfall，用 `new`
+        // 注册；`mapper` 只用于有决策输出的事件。
+        ctx.on(Listener::<SessionMetaCreateEvent>::new(
             move |_ctx, payload: MetaCreatePayload| {
                 let meta = meta.clone();
                 let seen = created_seen.clone();
@@ -87,7 +89,7 @@ impl Plugin for TitleSeeder {
                         })
                         .await;
                     seen.lock().unwrap().push("create".to_string());
-                    Ok(payload)
+                    Ok(())
                 }
             },
         )

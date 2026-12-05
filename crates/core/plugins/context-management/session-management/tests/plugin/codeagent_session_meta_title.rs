@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 #[path = "../support/fake_model.rs"]
 mod fake_model;
 use fake_model::{
-    FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
+    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls, user_text,
 };
 use super::support::{FakeSession, FakeSessionPlugin, assistant_message, user_message};
 use super::support::{InMemoryBackend, ModelRef, SessionId};
@@ -796,14 +796,10 @@ fn title_plugin_declares_the_model_catalog_as_optional() {
 #[tokio::test]
 async fn title_plugin_activates_with_a_published_model_catalog() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(LlmRuntime::new(
-        ModelRef {
-            provider_id: "test".into(),
-            model_id: "model".into(),
-        },
-        Vec::new(),
-        Default::default(),
-    ));
+    let catalog = Arc::new(empty_catalog(ModelRef {
+        provider_id: "test".into(),
+        model_id: "model".into(),
+    }));
     let (runtime, fibers, _backend, _messages) =
         mount_runtime_with_catalog(dir.path(), Some(catalog)).await;
     let session = seed_session(runtime.context(), dir.path()).await;
