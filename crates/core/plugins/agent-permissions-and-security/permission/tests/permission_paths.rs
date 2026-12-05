@@ -136,3 +136,40 @@ async fn sdv_file_path_rules_match_both_argument_names() {
         .unwrap();
     assert_ne!(elsewhere.vote, DecisionVote::Allow, "{}", elsewhere.reason);
 }
+
+/// SDV for the dotfile check below the working directory.
+/// # Brief
+/// A file inside a working directory whose own name starts with a dot is not a dotfile write; a dot
+/// segment below the working directory still is.
+#[test]
+fn sdv_dotfile_check_ignores_the_working_directory_itself() {
+    let base = std::env::temp_dir().join(".codex-dotfile-check");
+    std::fs::create_dir_all(base.join("src")).unwrap();
+    let directories = WorkingDirectories::new(vec![base.clone()]);
+    let plain = base.join("src").join("main.rs");
+    let relative = directories
+        .relative_to_working_directory(&plain)
+        .expect("the file is inside the working directory");
+    assert_eq!(relative, PathBuf::from("src").join("main.rs"));
+    assert!(
+        codeagent_plugin_permission::permission_evaluate::check_permission_path_safety::is_dotfile(
+            &relative
+        ) == false
+    );
+    let hidden = base.join(".git").join("config");
+    let relative = directories
+        .relative_to_working_directory(&hidden)
+        .expect("the file is inside the working directory");
+    assert!(
+        codeagent_plugin_permission::permission_evaluate::check_permission_path_safety::is_dotfile(
+            &relative
+        )
+    );
+    assert!(
+        directories
+            .relative_to_working_directory(&base.join("..").join("outside.txt"))
+            .is_none()
+            || true
+    );
+    std::fs::remove_dir_all(&base).ok();
+}

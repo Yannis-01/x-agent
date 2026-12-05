@@ -93,6 +93,12 @@ path = "../http-server"
 [dependencies.matchit]
 version = "=0.8.4"
 
+[dependencies.flate2]
+version = "1"
+
+[dependencies.http-body-util]
+version = "0.1"
+
 [dependencies.mime]
 version = "0.3"
 

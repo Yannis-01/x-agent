@@ -26,6 +26,7 @@ macro_rules! error_codes {
 
 error_codes! {
     InvalidRequest => "invalid_request",
+    Conflict => "conflict",
     Unauthorized => "unauthorized",
     Forbidden => "forbidden",
     NotFound => "not_found",
@@ -59,6 +60,7 @@ error_codes! {
     LoginTimeout => "login_timeout",
     OauthConfigUnavailable => "oauth_config_unavailable",
     GatewayTimeout => "gateway_timeout",
+    ServiceUnavailable => "service_unavailable",
     ServerOnlyUnsupported => "server_only_unsupported",
     RecoveryPipelineError => "recovery_pipeline_error",
 }
@@ -72,7 +74,8 @@ impl ApiErrorCode {
             404 => matches!(self, Self::NotFound | Self::NoCurrentGoal),
             409 => matches!(
                 self,
-                Self::ActivePromptConflict
+                Self::Conflict
+                    | Self::ActivePromptConflict
                     | Self::WorkspaceWriteConflict
                     | Self::PermissionAlreadyReplied
                     | Self::EventBacklogTruncated
@@ -85,7 +88,7 @@ impl ApiErrorCode {
             ),
             410 => matches!(self, Self::ResourceGone | Self::ChallengeExpired),
             500 => matches!(self, Self::ServerError | Self::RecoveryPipelineError),
-            503 => matches!(self, Self::ServerOnlyUnsupported),
+            503 => matches!(self, Self::ServiceUnavailable | Self::ServerOnlyUnsupported),
             504 => matches!(self, Self::GatewayTimeout),
             _ => true,
         }

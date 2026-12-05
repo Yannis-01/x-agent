@@ -1,8 +1,8 @@
 name: Set up SSH access to CodeAgent-Cordis
 description: >-
   Configures an SSH key so Cargo can fetch the Cordis framework git dependency
-  pinned in Cargo.toml. Cargo fetches git dependencies through the git CLI, so
-  the host key is accepted on first use by OpenSSH instead of a pinned
+  declared in Cargo.toml. Cargo fetches git dependencies through the git CLI,
+  so the host key is accepted on first use by OpenSSH instead of a pinned
   known_hosts entry.
 inputs:
   ssh-key:

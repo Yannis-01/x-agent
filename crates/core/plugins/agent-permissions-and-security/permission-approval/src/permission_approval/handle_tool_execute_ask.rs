@@ -243,16 +243,15 @@ impl ResolveToolExecuteAsk for dyn ManagePermissionApproval {
     }
 }
 
-/// 把工具运行时的询问事件转成处理器使用的请求，并等待用户回复。
-pub fn handle_tool_ask(
-    handler: &HandleToolExecuteAsk,
+/// 把工具运行时的询问事件转成处理器使用的请求。
+pub(crate) fn tool_request(
     request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
-) -> Pin<Box<dyn Future<Output = tool_execution_contracts::AskResolution> + Send>> {
+) -> ToolExecuteAskRequest {
     let input = request.input();
     let execution = input.execution();
     let call = execution.call();
     let origin = execution.origin();
-    let tool_request = ToolExecuteAskRequest {
+    ToolExecuteAskRequest {
         subject: origin.subject_id().to_string(),
         workspace: origin.workspace_id().map(|id| id.to_string()),
         session: Some(execution.caller().session_id().to_string()),
@@ -261,25 +260,33 @@ pub fn handle_tool_ask(
         call_id: call.call_id.as_str().to_owned(),
         reasons: input.reasons().to_vec(),
         agent: None,
-    };
-    match handler.route(tool_request) {
-        ToolExecuteAskRoute::Handle(future) => Box::pin(async move {
-            match future.await {
-                ToolExecuteAskResolution::Allow => tool_execution_contracts::AskResolution::Allow,
-                ToolExecuteAskResolution::Rejected { reason } => {
-                    tool_execution_contracts::AskResolution::Rejected { reason }
-                }
-                ToolExecuteAskResolution::Cancelled => {
-                    tool_execution_contracts::AskResolution::Cancelled
-                }
-                ToolExecuteAskResolution::Unavailable => {
-                    tool_execution_contracts::AskResolution::Unavailable
-                }
-            }
-        }),
-        // 处理器不接管时，告诉工具运行时这次询问无法处理。
-        ToolExecuteAskRoute::Next => {
-            Box::pin(async { tool_execution_contracts::AskResolution::Unavailable })
+    }
+}
+
+/// 把处理器的结论转成工具运行时的询问结论。
+fn resolution(result: ToolExecuteAskResolution) -> tool_execution_contracts::AskResolution {
+    match result {
+        ToolExecuteAskResolution::Allow => tool_execution_contracts::AskResolution::Allow,
+        ToolExecuteAskResolution::Rejected { reason } => {
+            tool_execution_contracts::AskResolution::Rejected { reason }
         }
+        ToolExecuteAskResolution::Cancelled => tool_execution_contracts::AskResolution::Cancelled,
+        ToolExecuteAskResolution::Unavailable => {
+            tool_execution_contracts::AskResolution::Unavailable
+        }
+    }
+}
+
+/// 把工具运行时的询问事件转成处理器使用的请求，并等待用户回复。
+/// 返回 None 表示处理器不接管这次询问，调用方应当让事件继续传给后面的监听。
+pub fn handle_tool_ask(
+    handler: &HandleToolExecuteAsk,
+    request: &tool_execution_contracts::services::tool_runtime::ToolAskRequest,
+) -> Pin<Box<dyn Future<Output = Option<tool_execution_contracts::AskResolution>> + Send>> {
+    match handler.route(tool_request(request)) {
+        ToolExecuteAskRoute::Handle(future) => {
+            Box::pin(async move { Some(resolution(future.await)) })
+        }
+        ToolExecuteAskRoute::Next => Box::pin(async { None }),
     }
 }
