@@ -1,11 +1,11 @@
 use super::{
     LoopContext, LoopEngine,
+    part_events_invoke::PartEventEmitter,
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     LoopErrorReason, LoopInput, ToolResult, UsageSummary,
 };
-use core_wire::events::message::EventMessagePartUpdated;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{ServiceLookupError, ServiceRef};
 use core_contracts::{
@@ -57,7 +57,8 @@ impl LoopEngine {
                 let api = service
                     .bind(call_context(&ctx.input), None)
                     .map_err(prepare_error)?;
-                request_model(ctx, api.as_ref(), sessions).await
+                let mut parts = PartEventEmitter::new(plugin_ctx, ctx.input.session_id.as_str());
+                request_model(ctx, api.as_ref(), sessions, &mut parts).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -94,11 +95,12 @@ async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
     sessions: Option<ServiceRef<SessionService>>,
+    parts: &mut PartEventEmitter<'_>,
 ) -> Result<(), (LoopErrorReason, String)> {
     let request = take_model_request(ctx)?;
     let signal = request.signal.clone();
     let prepared = prepare_model_call(model, configured_model(&ctx.input), signal).await?;
-    consume_model_stream(ctx, prepared.stream(request), sessions).await
+    consume_model_stream(ctx, prepared.stream(request), sessions, parts).await
 }
 
 fn take_model_request(ctx: &mut LoopContext) -> Result<AdapterCall, (LoopErrorReason, String)> {
@@ -132,6 +134,7 @@ async fn consume_model_stream(
     ctx: &mut LoopContext,
     mut chunks: impl futures_util::Stream<Item = Chunk> + Unpin,
     sessions: Option<ServiceRef<SessionService>>,
+    parts: &mut PartEventEmitter<'_>,
 ) -> Result<(), (LoopErrorReason, String)> {
     let session_id = ctx.input.session_id.clone();
     let mut tools = BTreeMap::new();
@@ -149,12 +152,12 @@ async fn consume_model_stream(
                 "model_chunk"
             );
         }
+        parts.on_chunk(&chunk);
         match chunk {
             Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
                 tools.clear();
                 usage = None;
-
             }
             Chunk::BlockCompleted { block_index, block } => {
                 append_completed_block(sessions.as_ref(), &session_id, &block)

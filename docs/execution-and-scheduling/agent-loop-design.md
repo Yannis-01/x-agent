@@ -452,6 +452,42 @@ enum ModelRequestError {
 }
 ~~~
 
+#### 6.3.1 内容块事件
+
+Model Request 读取模型流时，把流分片转换成消息内容块事件，通过 Cordis 宿主上下文 `emit` 发布。事件载荷直接使用 `core-wire` 的 wire 结构，订阅方按事件类型订阅：
+
+| 事件类型 | 名称 | 载荷 |
+|---|---|---|
+| `MessagePartUpdatedEvent` | `agent-runtime/message-part-updated` | `core_wire::events::message::EventMessagePartUpdated` |
+| `MessagePartDeltaEvent` | `agent-runtime/message-part-delta` | `core_wire::events::message::EventMessagePartDelta` |
+
+两个事件类型定义在 `agent-runtime-events` crate。没有宿主上下文时 Loop 不请求模型，因此不存在没有发布方的内容块事件。
+
+发布规则：
+
+| 流分片 | 发布的事件 |
+|---|---|
+| `Chunk::BlockStart` | 不发布事件。它是本次模型回复的开始标记，不代表任何内容块开始；Loop 在此时为这次回复创建消息标识 |
+| 正文块或推理块的第一个增量分片 | 一个 `message.part.updated`：该块的快照，文字为空，`time` 只有 `start` |
+| `Chunk::TextDelta` | 一个 `message.part.delta`，`field` 为 `text` |
+| `Chunk::ReasoningDelta` | 一个 `message.part.delta`，`field` 为 `thinking` |
+| `Chunk::ToolCallDelta` | 一个 `message.part.delta`，`field` 为 `tool_input`，`delta` 是工具输入的片段 JSON 原文 |
+| `Chunk::BlockCompleted` | 一个 `message.part.updated`：该块的完整快照，带 `time.start` 和 `time.end` |
+
+模型流只在回复开始时给出一个 `BlockStart`，没有逐块的开始标记。因此内容块的开始快照在该块的第一个增量分片到达时发布；内容块没有增量、整块完成到达时，只发布完成快照。
+
+字段取值：
+
+- `id`：事件自身的标识，形如 `evt_<序号>`，序号在进程内递增。
+- `properties.sessionID`：本次 Run 的会话标识。
+- `part.id`、`properties.partID`：形如 `prt_<块索引>`，块索引取流分片的 `block_index`。
+- `part.messageID`、`properties.messageID`：本次模型回复的标识，形如 `msg_<序号>`。同一次回复的内容块共用；流给出新的尝试标识时重新创建，重试前后的内容不拼成一条消息。
+- `properties.time`、`part.time`：Unix 纪元起的毫秒数。块的开始时间取该块第一个分片到达的时刻，完成时间取完成分片到达的时刻。
+- 正文块对应 `Part::TextPart`，推理块对应 `Part::ReasoningPart`，工具调用块对应 `Part::ToolPart`。推理块的签名放在 `metadata.signature`；工具块在模型输出完成时状态为 `running`，工具执行过程中的状态变化不在 Model Request 阶段发布。
+- `task_id`、`agent_id`、`backgroundQuery`、`displayDelta`：留空，序列化时省略。图片、脱敏推理、扩展等没有对应 part 的内容块不发布事件。
+
+内容块事件属于通知。发布失败或监听器出错时记录 `part_event_emit_failed` 调试日志，不打断模型请求，也不影响本轮结果。
+
 ### 6.4 Tool Execution
 
 Tool Execution 只处理 Model Request 已经解析出的 ToolCall。
@@ -1057,6 +1093,7 @@ Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_
 | `phase_finished` | `debug` | `phase`、`turn_id`、`result`、`skipped`、`current_turn` | 阶段结果确定之后，在后置扩展之前 |
 | `model_chunk` | `debug` | `sequence`、`chunk` | 模型每返回一个流式分片 |
 | `llm_runtime_service_lookup_failed` | `warn` | `error` | 模型请求阶段查找 `LlmRuntimeService` 失败 |
+| `part_event_emit_failed` | `debug` | `event`、`error` | 内容块事件发布失败时，`event` 为事件名称 |
 | `loop_finished` | `debug` | `report` | `run()` 返回前，值为本次 `LoopReport` |
 
 `current_turn` 是当前 `CurrentTurn` 的摘要，包含 `summary`（本轮的 `TurnSummary`）、`request`（模型请求的消息数和工具数）、`model_content_blocks`（模型回复的内容块数）和 `tool_calls`（工具名列表）。模型请求和模型回复的正文不写入日志，只记录规模。
@@ -1108,6 +1145,9 @@ Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_
 | 工具结果写入会话 | Tool Execution 归集结果后，每个工具结果按调用顺序各写入一条 `Tool` 消息，紧跟在对应的工具调用之后 |
 | 工具结果写入失败 | 会话服务拒绝写入时，本轮在 Tool Execution 阶段记为出错，运行结果为 Failed；已写入的消息保留 |
 | 没有会话服务 | 用户输入、模型回复和工具结果都不写入，运行照常完成 |
+| 内容块事件（带增量） | 正文块先发一条文字为空的 `message.part.updated`，每个文本增量各发一个 `message.part.delta`，完成后发一条带完整文字的 `message.part.updated`；推理块和工具输入的增量 `field` 分别为 `thinking` 和 `tool_input` |
+| 内容块事件（整块到达） | 内容块没有增量分片时只发一条完成快照；工具调用块的完成快照状态为 `running` |
+| 内容块事件发布失败 | 监听器返回错误时模型请求继续读取后续分片，本轮结果与没有该监听器时相同 |
 | 旧 Run 迟到结果 | 被 Runtime Supervisor 丢弃或记录为过期 |
 | Runtime Follow-up | 新建 RunId 和新的 Loop |
 | Steering 输入 | 由独立模块处理，Loop 不出现 Steering API |
