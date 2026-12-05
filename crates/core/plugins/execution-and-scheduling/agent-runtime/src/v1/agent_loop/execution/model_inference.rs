@@ -5,8 +5,8 @@ use core_contracts::{
     ModelReply, TextToolCall, TextToolFeedback,
 };
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallMetadata, CallPurpose, ContentBlock, CoreError, MessageContent,
-    ModelReply as InferenceReply, Role, SystemBlock,
+    AdapterCall, AdapterMessage, CallMetadata, CallPurpose, ContentBlock, CoreError,
+    MessageContent, ModelReply as InferenceReply, Role, SystemBlock,
 };
 use tool_execution_contracts::services::{TEXT_OPERATIONS, text_tool_name};
 
@@ -24,7 +24,7 @@ pub(super) fn kernel_prepare_failure(error: CoreError) -> ModelFailure {
 }
 
 /// 将有序的内核消息转换成主流程推理请求。开头的系统消息进入独立的系统提示块，
-/// 后续的系统消息、检索上下文和工具反馈保留原顺序。请求同时携带剩余输出预算和取消令牌。
+/// 后续的系统消息、检索上下文和工具反馈保留原顺序。Turn 预算由绑定的模型运行时持有。
 pub(super) fn turn_input(request: &KernelModelRequest<'_>, context: &CallContext) -> AdapterCall {
     let mut system = Vec::new();
     let mut messages = Vec::new();

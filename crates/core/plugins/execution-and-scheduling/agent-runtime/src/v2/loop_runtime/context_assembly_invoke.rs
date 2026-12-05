@@ -9,7 +9,8 @@ use context_management_contracts::{
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::ModelRef;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role, SystemBlock,
+    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role,
+    SystemBlock,
 };
 
 impl LoopEngine {

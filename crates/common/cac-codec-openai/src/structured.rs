@@ -117,16 +117,25 @@ pub(super) fn encode(
         .collect();
     let mut body =
         json!({"model": context.model, "messages": messages, "tools": tools, "stream": false});
-    if let Some(limit) = context.controls.max_output_tokens_override {
-        body["max_completion_tokens"] = json!(limit);
-    } else if let Some(limit) = context.max_output_tokens {
-        body["max_tokens"] = json!(limit);
+    if let Some(limit) = context
+        .max_output_tokens
+        .or(context.controls.max_output_tokens_override)
+    {
+        let field = if context.controls.max_output_tokens_override.is_some() {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        };
+        body[field] = json!(limit);
     }
     if let Some(value) = context.controls.temperature {
         body["temperature"] = json!(value);
     }
     if let Some(value) = context.controls.top_p {
         body["top_p"] = json!(value);
+    }
+    if let Some(stop) = &context.controls.stop {
+        body["stop"] = json!(stop);
     }
     if let Some(thinking) = &context.controls.thinking {
         use model_access_contracts::inference::ThinkingConfig;

@@ -269,6 +269,24 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 return Err(CoreError::Timeout);
             }
             let options = options.unwrap_or_default();
+            let controls = options.controls.unwrap_or_default();
+            if controls.tool_choice.is_some() {
+                return Err(CoreError::Unavailable {
+                    code: "TOOL_CHOICE_UNSUPPORTED",
+                });
+            }
+            if controls.output_format.is_some() {
+                return Err(CoreError::Unavailable {
+                    code: "OUTPUT_FORMAT_UNSUPPORTED",
+                });
+            }
+            if controls.max_output_tokens_override == Some(0)
+                || controls.stop.as_ref().is_some_and(|sequences| {
+                    sequences.is_empty() || sequences.iter().any(String::is_empty)
+                })
+            {
+                return Err(CoreError::InvalidConfig);
+            }
             let (route, budget) = match &self.source {
                 RouteSource::Catalog(scope) => {
                     let model = scope.target(options.target, &self.context)?;
@@ -293,9 +311,10 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     code: PROTOCOL_PROFILE_UNREGISTERED,
                 });
             }
-            let controls = options.controls.unwrap_or_default();
-            if controls.max_output_tokens_override == Some(0) {
-                return Err(CoreError::InvalidConfig);
+            if controls.stop.is_some() && !route.supports_stop_sequences() {
+                return Err(CoreError::Unavailable {
+                    code: "STOP_SEQUENCES_UNSUPPORTED",
+                });
             }
             let model = route.model_ref().clone();
             let context = self.context.clone();
@@ -307,6 +326,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 RetryHint {
                     max_attempts: route.retry_max_attempts(),
                 },
+                route.publication_revision(),
                 move |call| stream_route(route, model, context, signal, controls, call, budget),
             ))
         })
@@ -420,9 +440,9 @@ fn stream_route(
                 .map(|(window, input)| window.saturating_sub(input));
             RequestOverrides::from_call(&controls, remaining_context_tokens)
         } else {
-            RequestOverrides::default()
+            RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
-        for control in unsupported_controls(&call, &controls, supports_controls) {
+        for control in unsupported_controls(&controls, supports_controls) {
             yield Chunk::Extension {
                 block_index: None,
                 kind: "control.degraded".into(),
@@ -505,8 +525,8 @@ fn stream_route(
                         .then(|| model.model_id.clone());
                     yield Chunk::BlockStart(BlockHeader {
                         attempt_id: 1,
-                        message_id: header.message_id,
-                        model_request_id: None,
+                        message_id: None,
+                        model_request_id: header.message_id,
                         generation,
                         resolved_model_id,
                         resolved_model_name: None,
@@ -749,7 +769,6 @@ fn require_text(capabilities: &ModelCapabilities, has_text: bool) -> Result<(), 
 }
 
 fn unsupported_controls(
-    call: &AdapterCall,
     controls: &CallControls,
     supports_controls: bool,
 ) -> impl Iterator<Item = &'static str> {
@@ -766,18 +785,15 @@ fn unsupported_controls(
             controls.enable_prompt_caching || controls.skip_cache_write,
             "prompt_caching",
         ),
-        (controls.tool_choice.is_some(), "tool_choice"),
-        (controls.output_format.is_some(), "output_format"),
         (controls.speed.is_some(), "speed"),
         (controls.transport != TransportPreference::Auto, "transport"),
         (
             controls.temperature.is_some() && !supports_controls,
             "temperature",
         ),
-        (controls.top_p.is_some() && !supports_controls, "top_p"),
         (
-            controls.effort_value.is_some() && !supports_controls,
-            "reasoning_effort_override",
+            controls.top_p.is_some() && !supports_controls,
+            "top_p",
         ),
     ]
     .into_iter()

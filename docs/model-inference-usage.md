@@ -25,15 +25,15 @@ Core 默认读取 `~/.cac/settings.json`。设置 `CODEAGENT3_CONFIG_DIR` 时，
 
 ## 模型调用方式
 
-模型目录装配完成后，Core 在 Cordis 发布 `core_runtime_services::llm::LlmRuntimeService`，服务名是 `codeagent.model.inference`。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。
-
-Cordis 按 Rust 服务类型匹配依赖。目录推理的调用方须注入上文所示的 Core 类型。Core 与 AgentLoop 若切换到契约仓的 `model_access_contracts::services::LlmRuntimeService`，须同步切换发布端和调用端。
+模型目录装配完成后，Core 在 Cordis 发布 `model_access_contracts::services::LlmRuntimeService`，服务名是 `codeagent.model.inference`。`core_runtime_services::llm::LlmRuntimeService` 是同一类型的重导出。需要该入口的插件在 `Plugin::inject` 返回 `InjectSpec::none().require::<LlmRuntimeService>()`，再从插件上下文获取服务。
 
 ```rust
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CallContext, ModelRouteScope};
-use core_runtime_services::llm::LlmRuntimeService;
-use model_access_contracts::inference::{AdapterCall, ChunkStream};
+use model_access_contracts::{
+    inference::{AdapterCall, ChunkStream, CoreError},
+    services::LlmRuntimeService,
+};
 
 async fn stream_model(
     context: &PluginRunContext,
@@ -41,45 +41,52 @@ async fn stream_model(
     routes: Option<ModelRouteScope>,
     input: AdapterCall,
 ) -> Result<ChunkStream, Box<dyn std::error::Error + Send + Sync>> {
-    let service = context.service_snapshot::<LlmRuntimeService>()?;
-    let runtime = service.bind(call_context, routes.as_ref())?;
-    let prepared = runtime.prepare_call(None, Some(input.signal.clone())).await?;
-    Ok(prepared.stream(input))
+    let service = context.get::<LlmRuntimeService>()?;
+    let chunks = service.call_async(|service, _| async move {
+        let runtime = service.bind(call_context, routes.as_ref())?;
+        let prepared = runtime.prepare_call(None, Some(input.signal.clone())).await?;
+        Ok::<_, CoreError>(prepared.stream(input))
+    }).await??;
+    Ok(chunks)
 }
 ```
 
 `CallContext` 由可信宿主认证并授权，`turn_id` 须留空。工作区调用须传入与调用主体和工作区一致的 `ModelRouteScope`。已接纳的正式 Turn 由调度器提供绑定本轮模型的 `LlmRuntimeApi`。
 
-拿到 `LlmRuntimeApi` 后，调用方先通过 `prepare_call` 绑定模型，再将 `AdapterCall` 交给 `PreparedCall`。
+拿到 `LlmRuntimeApi` 后，调用方先通过 `prepare_call` 绑定模型并传入 `CallControls`，再将 `AdapterCall` 交给 `PreparedCall`。
 
 | 调用方式 | 返回内容 | 使用场景 |
 | --- | --- | --- |
 | `PreparedCall::complete(AdapterCall).await` | 聚合的终态或失败 | 权限模式的辅助判断等一次性推理 |
-| `PreparedCall::stream(AdapterCall)` | 逐块读取增量与 `Finish` 终态 | 目录模式下正式 Turn 的 AgentLoop 等流式用例 |
+| `PreparedCall::stream(AdapterCall)` | 逐块读取增量与 `Finish` 终态 | AgentLoop 等流式用例 |
 
-每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。上下文模块通过 `model_context_window` 读取实际模型、总窗口和已声明的输入、输出上限。
+每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。两个入口共用同一次分发资格。上下文模块通过 `model_context_window` 读取实际模型、总窗口和已声明的输入、输出上限。
 
-消费流时按 `block_index` 归集 `TextDelta` 和 `BlockCompleted`。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
+流式调用从 `BlockStart` 的 `BlockHeader.message_id` 读取当前模型回复的 ID，并按 `block_index` 归集 `TextDelta` 和 `BlockCompleted`。`BlockCompleted` 只携带块索引和完成的内容。成功的 `Finish` 返回同一个 `ModelReply.message_id`，非流式 `complete` 直接返回本次调用的这个 `ModelReply`。新试次若对调用方可见，会用新流头切换回复 ID。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
 
 ### 参数与返回值
 
 | 方法 | 参数 | 返回值 |
 | --- | --- | --- |
 | `prepare_call(options, signal).await` | `options` 可指定 `target` 和控制项覆盖。省略时使用当前作用域的默认值。`signal` 是可选的附加取消令牌 | `Ok(PreparedCall)` 携带已绑定的模型信息和重试提示。`Err(CoreError)` 表示准备失败。此步完成选模和绑定 |
-| `prepared.stream(input)` | `input` 是本次实际发送的 `AdapterCall` | `ChunkStream` 按需返回增量及唯一的 `Finish(Result<ModelReply, CallFailure>)`。开始轮询时才尝试分发，流在终态后结束 |
-| `prepared.complete(input).await` | 与 `stream` 相同的 `AdapterCall` | `Ok(ModelReply)` 携带完整内容、停止原因及用量。`Err(CallFailure)` 携带失败类别和已知用量。仅返回终态 |
+| `prepared.stream(input)` | `input` 是本次的 `AdapterCall` | `ChunkStream` 按需返回增量及唯一的 `Finish(Result<ModelReply, CallFailure>)`。开始轮询时才尝试分发，流在终态后结束 |
+| `prepared.complete(input).await` | 与 `stream` 相同的 `AdapterCall` | `Ok(ModelReply)` 携带回复 ID、完整内容、停止原因及用量。`Err(CallFailure)` 携带失败类别和已知用量。仅返回终态 |
 
 `ModelTargetOptions.route` 是接入 ID，对应 `ModelRef.provider_id`。例如两个接入都注册了 `org/model`，传 `route: Some("gateway-a".into())` 搭配 `model_id: Some("org/model".into())` 即选中 `gateway-a` 下的模型。目录调用仅传 `model_id` 时，该 ID 须在可见接入中唯一。仅传 `route` 时，它须匹配当前模型的接入。已绑定的正式 Turn 使用本轮模型，`target` 留 `None`。
 
-`PrepareCallOptions.controls` 可整体省略。需要覆盖控制项时，从 `CallControls::default()` 开始赋值。`enable_prompt_caching` 和 `skip_cache_write` 默认均为 `false`，`tool_choice` 默认是 `None`，调用方只设置需要的控制项。
+`PrepareCallOptions.controls` 可整体省略。需要调整控制项时，从 `CallControls::default()` 开始赋值。`temperature`、`top_p`、`max_output_tokens_override` 和 `effort_value` 均通过准备阶段传入。
 
-`AdapterCall` 由调用方提供下列字段。系统提示和工具列表可为空，可选对象可用 `None`。
+- `stop` 接收非空的文本序列列表，如 `Some(vec!["<END>".into()])`。内置 `openai-chat` 将它发送给上游，所选模型也须支持停止序列。当前 Core 的其他路由在准备阶段返回 `STOP_SEQUENCES_UNSUPPORTED`。
+- 显式指定 `tool_choice` 或 `output_format` 时，当前 Core 在准备阶段分别返回 `TOOL_CHOICE_UNSUPPORTED` 或 `OUTPUT_FORMAT_UNSUPPORTED`。
+- 两个提示缓存开关、`transport` 和 `speed` 保留为兼容字段。Core 公开推理入口收到非默认值时会发出 `control.degraded`。Provider 专用参数由该接入的配置和 codec 明确接收及编码。
+
+`AdapterCall` 携带本次请求的内容、元数据和分发约束。
 
 | 字段 | 用途 |
 | --- | --- |
 | `messages` / `system` | 有序会话消息与独立系统提示 |
 | `tools` | 本次调用提供的工具定义。当前 Core 文本兼容层要求空列表 |
-| `params` / `metadata` | 本次生成参数和宿主元数据。`metadata.input_token_count` 仅填投影后的可信精确计数 |
+| `metadata` | 宿主元数据。`metadata.input_token_count` 仅填投影后的可信精确计数 |
 | `purpose` | 调用用途，例如 `Primary`、`Auxiliary` 或 `Probe`，运行时据此应用调用策略 |
 | `budget` / `task_budget` | `budget` 是本次调用的绝对截止时间和含首发的最大尝试次数。`task_budget` 表达上游任务预算，当前 Core 文本兼容层使用 `None` |
 | `signal` | 本次请求的必填取消令牌。它与宿主令牌及准备时提供的附加令牌共同生效 |
@@ -98,7 +105,7 @@ async fn stream_model(
 ```rust
 use core_contracts::CancellationToken;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallBudget, CallFailure, CallParams, CallPurpose,
+    AdapterCall, AdapterMessage, CallBudget, CallControls, CallFailure, CallPurpose,
     CoreError, LlmRuntimeApi, MessageContent, ModelReply, ModelTargetOptions,
     PrepareCallOptions, Role,
 };
@@ -117,34 +124,27 @@ async fn ask_for_assistance(
     signal: CancellationToken,
     deadline: Instant,
 ) -> Result<ModelReply, AuxiliaryError> {
+    let mut controls = CallControls::default();
+    controls.max_output_tokens_override = Some(64);
     let prepared = runtime
         .prepare_call(
-            Some(PrepareCallOptions { target: Some(target), controls: None }),
+            Some(PrepareCallOptions { target: Some(target), controls: Some(controls) }),
             Some(signal.clone()),
         )
         .await
         .map_err(AuxiliaryError::Prepare)?;
 
-    let mut params = CallParams::default();
-    params.max_tokens = Some(64);
-
-    prepared
-        .complete(AdapterCall {
-            messages: vec![AdapterMessage {
-                role: Role::User,
-                content: MessageContent::Text(input),
-            }],
-            system: vec![],
-            tools: vec![],
-            params,
-            metadata: Default::default(),
-            purpose: CallPurpose::Auxiliary,
-            budget: Some(CallBudget { max_attempts: NonZeroU32::MIN, deadline }),
-            task_budget: None,
-            signal,
-        })
-        .await
-        .map_err(AuxiliaryError::Call)
+    let request = AdapterCall {
+        messages: vec![AdapterMessage { role: Role::User, content: MessageContent::Text(input) }],
+        system: vec![],
+        tools: vec![],
+        metadata: Default::default(),
+        purpose: CallPurpose::Auxiliary,
+        budget: Some(CallBudget { max_attempts: NonZeroU32::MIN, deadline }),
+        task_budget: None,
+        signal,
+    };
+    prepared.complete(request).await.map_err(AuxiliaryError::Call)
 }
 ```
 
@@ -152,7 +152,7 @@ async fn ask_for_assistance(
 
 ## AgentLoop 主流程
 
-`core-combine` 的内置 V2 Loop 通过 `codeagent.agent-runtime.llm` 读取宿主显式提供的模型。需要接入 `settings.json` 模型目录的插件按上文注入 `core_runtime_services::llm::LlmRuntimeService`，并使用可信调用上下文绑定模型。
+V2 AgentLoop 通过 `LlmRuntimeService` 绑定推理运行时，将实例配置的 `max_tokens` 放到 `prepare_call()` 的 `CallControls`，再调用 `prepared.stream(input)` 发出 `AdapterCall`。省略选模时，目录运行时解析当前作用域的默认模型。
 
 目录模式下，调度器读取该 Turn 已接纳的模型和 Provider 配置身份，在派发前复核绑定，并向 AgentLoop 提供绑定本轮 Provider 的模型运行时。路由退休、配置身份变化或绑定缺失时，派发链返回对应错误。
 

@@ -84,6 +84,7 @@ pub trait SettingsModelGateway: CustomModelGateway {
 pub struct RequestOverrides {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    pub stop: Option<Vec<String>>,
     pub max_output_tokens: Option<u32>,
     pub thinking: Option<ThinkingConfig>,
     pub reasoning_effort: Option<String>,
@@ -102,6 +103,7 @@ impl RequestOverrides {
         Self {
             temperature: controls.temperature,
             top_p: controls.top_p,
+            stop: controls.stop.clone(),
             max_output_tokens: controls.max_output_tokens_override,
             thinking: controls.thinking,
             remaining_context_tokens,

@@ -864,90 +864,17 @@ async fn the_requests_the_tui_sends_work_on_the_v2_paths() {
         "{receipt}"
     );
 
-    // Add: a new skill, then the same name again without and with overwrite.
-    let added = |overwrite: bool| {
-        serde_json::json!({
-            "id": "fresh",
-            "scope": "user",
-            "isOverWrite": overwrite,
-            "directory": directory,
-        })
-    };
-    let (status, body) = request(
-        address,
-        "POST",
-        "/api/v2/skill/add",
-        Some(LAUNCHER),
-        Some(&added(false)),
-    )
-    .await;
-    assert_eq!(
-        (status, body["success"].clone()),
-        (200, serde_json::json!(true)),
-        "{body}"
-    );
+    // A skill for the removal below to take away, written the way a user adds
+    // one: `skill.add` installs a skill from the marketplace, which is not
+    // delivered yet, so the server offers no way to add a skill.
     let file = server.user_skills_dir().join("fresh").join("SKILL.md");
-    assert!(
-        file.is_file(),
-        "the new skill is a directory with a SKILL.md"
-    );
-    assert!(
-        std::fs::read_to_string(&file)
-            .unwrap()
-            .contains("name: fresh")
-    );
-    let (status, skills) = request(
-        address,
-        "GET",
-        &format!("/api/v2/skill?directory={directory}"),
-        Some(LAUNCHER),
-        None,
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "---\nname: fresh\ndescription: To be removed\n---\nBody.\n",
     )
-    .await;
-    assert!(
-        skills
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|skill| skill["name"] == "fresh"),
-        "{skills}"
-    );
-    let (_, body) = request(
-        address,
-        "POST",
-        "/api/v2/skill/add",
-        Some(LAUNCHER),
-        Some(&added(false)),
-    )
-    .await;
-    assert_eq!(
-        body["success"], false,
-        "an existing skill is not replaced without overwrite: {body}"
-    );
-    assert!(body["message"].is_string(), "{body}");
-    let (_, body) = request(
-        address,
-        "POST",
-        "/api/v2/skill/add",
-        Some(LAUNCHER),
-        Some(&added(true)),
-    )
-    .await;
-    assert_eq!(body["success"], true, "{body}");
-    // The same operation is declared for v1 as well.
-    let (status, body) = request(
-        address,
-        "POST",
-        "/api/v1/skill/add",
-        Some(LAUNCHER),
-        Some(&serde_json::json!({ "id": "fresh-v1", "scope": "user" })),
-    )
-    .await;
-    assert_eq!(
-        (status, body["success"].clone()),
-        (200, serde_json::json!(true)),
-        "{body}"
-    );
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
 
     // Remove.
     let removal = serde_json::json!({ "id": "fresh", "scope": "user", "directory": directory });
@@ -1089,5 +1016,145 @@ async fn a_session_command_loads_the_asset_and_submits_it_to_the_session() {
     )
     .await;
     assert_eq!(status, 401);
+    server.serve.abort();
+}
+
+/// v2 契约为技能、命令和斜杠命令声明的其余操作。TUI 的 SDK 由 v2 契约生成，
+/// 所以这些路径必须提供与 v1 相同的结果。
+#[tokio::test]
+async fn the_remaining_v2_paths_of_skills_commands_and_slash_commands_work() {
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let address = server.address;
+
+    // Skill detail: the name is in the path, the answer carries the body.
+    let (status, skill) =
+        request(address, "GET", "/api/v2/skill/deploy", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{skill}");
+    assert_eq!(skill["success"], true, "{skill}");
+    assert_eq!(skill["data"]["id"], "deploy", "{skill}");
+    assert_eq!(skill["data"]["content"], "Run the deploy.", "{skill}");
+    assert_eq!(skill["data"]["scope"], "user", "{skill}");
+    let (status, body) = request(
+        address,
+        "GET",
+        "/api/v2/skill/not-installed",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+
+    // Every command: the answer is the array itself.
+    let (status, commands) =
+        request(address, "GET", "/api/v2/command/all", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{commands}");
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "release"),
+        "{commands}"
+    );
+
+    // Command detail: metadata only; a missing command answers `null`.
+    let (status, detail) = request(
+        address,
+        "GET",
+        "/api/v2/command/release/detail",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["commandId"], "release", "{detail}");
+    assert_eq!(detail["description"], "Cut a release", "{detail}");
+    let (status, missing) = request(
+        address,
+        "GET",
+        "/api/v2/command/not-registered/detail",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, missing.clone()),
+        (200, serde_json::Value::Null),
+        "{missing}"
+    );
+
+    // Command removal answers with the file it took away.
+    let scratch = server.user_commands_dir().join("scratch-v2.md");
+    std::fs::write(&scratch, "---\ndescription: scratch\n---\nBody.\n").unwrap();
+    let (status, removed) = request(
+        address,
+        "DELETE",
+        "/api/v2/command/scratch-v2",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{removed}");
+    assert!(
+        removed["path"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with("scratch-v2.md"),
+        "{removed}"
+    );
+    assert!(!scratch.exists());
+    let (status, body) = request(
+        address,
+        "DELETE",
+        "/api/v2/command/scratch-v2",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+
+    // The slash commands answer under v2 exactly as they do under v1.
+    let (status, listed) = request(
+        address,
+        "GET",
+        "/api/v2/slash-command",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "release"),
+        "{listed}"
+    );
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let (status, executed) = request(
+        address,
+        "POST",
+        "/api/v2/slash-command/execute",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({
+            "line": "/release",
+            "session_id": session["id"],
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{executed}");
+    assert_eq!(executed["type"], "submit", "{executed}");
+    assert_eq!(executed["content"], "Ship a release.", "{executed}");
     server.serve.abort();
 }

@@ -10,10 +10,11 @@ use core_contracts::{
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallMetadata, CallPurpose,
-    Chunk, ContentBlock, DecodeContext, EncodeContext, EncodedRequest,
-    FirstFrameClass, MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, TimerSet,
+    Chunk, ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest, FirstFrameClass,
+    MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, ThinkingConfig, TimerSet,
     Transport, TransportPreference,
 };
+use model_providers_contracts::model_defaults::RequestOverrides;
 use serde_json::json;
 use std::{
     sync::{Arc, atomic::AtomicBool},
@@ -39,7 +40,6 @@ impl HttpsModelProvider {
             task_budget: None,
             signal: context.cancellation_token.clone(),
         };
-        let wire = self.wire_controls(request.remaining_tokens)?;
         for message in request.messages {
             match message {
                 KernelMessage::System(text) => {
@@ -89,12 +89,25 @@ impl HttpsModelProvider {
                 }
             }
         }
+        codec.encode(&call, &self.encode_context(request.remaining_tokens, format)?)
+    }
+
+    fn encode_context(
+        &self,
+        budget: u64,
+        format: ResponseFormat,
+    ) -> Result<EncodeContext, ModelFailure> {
+        let wire = self.wire_controls(budget)?;
+        let max_output_tokens = wire
+            .output_tokens
+            .map(u32::try_from)
+            .transpose()
+            .map_err(|_| ErrorCategory::Validation)?;
         let mut controls = CallControls::default();
-        use model_access_contracts::inference::{EffortValue, ThinkingConfig};
-        controls.max_output_tokens_override =
-            wire.output_tokens
-                .and_then(|tokens| u32::try_from(tokens).ok())
-                .filter(|_| wire.modern_chat_budget);
+        controls.temperature = wire.temperature;
+        controls.top_p = wire.top_p;
+        controls.stop = RequestOverrides::current().stop;
+        controls.max_output_tokens_override = max_output_tokens.filter(|_| wire.modern_chat_budget);
         controls.thinking = wire.enable_thinking.map(|enabled| {
             if enabled {
                 ThinkingConfig::Adaptive
@@ -107,15 +120,12 @@ impl HttpsModelProvider {
             ResponseFormat::Json => TransportPreference::NonStream,
             ResponseFormat::EventStream => TransportPreference::Stream,
         };
-        codec.encode(
-            &call,
-            &EncodeContext {
-                model: self.model.clone(),
-                capabilities: Arc::new(self.model_capabilities()),
-                max_output_tokens: controls.max_output_tokens_override,
-                controls,
-            },
-        )
+        Ok(EncodeContext {
+            model: self.model.clone(),
+            capabilities: Arc::new(self.model_capabilities()),
+            controls,
+            max_output_tokens,
+        })
     }
 
     pub(super) fn preflight_call(
@@ -220,7 +230,7 @@ impl HttpsModelProvider {
     }
     pub(super) fn structured_stream(
         &self,
-        mut call: AdapterCall,
+        call: AdapterCall,
         context: CallContext,
         remaining_tokens: u64,
     ) -> model_access_contracts::inference::ChunkStream {
@@ -233,30 +243,9 @@ impl HttpsModelProvider {
                 if provider.codec.builtin != Some(super::HttpsModelProtocol::OpenAiChat) {
                     return Err(ErrorCategory::Validation.into());
                 }
-                let wire = provider.wire_controls(remaining_tokens)?;
-                let mut controls = CallControls::default();
-                controls.transport = TransportPreference::NonStream;
-                controls.max_output_tokens_override = wire
-                    .output_tokens
-                    .and_then(|tokens| u32::try_from(tokens).ok())
-                    .filter(|_| wire.modern_chat_budget);
-                controls.thinking = wire.enable_thinking.map(|enabled| {
-                    use model_access_contracts::inference::ThinkingConfig;
-                    if enabled { ThinkingConfig::Adaptive } else { ThinkingConfig::Disabled }
-                });
-                controls.effort_value = wire.reasoning_effort.map(model_access_contracts::inference::EffortValue);
+                let encoding = provider.encode_context(remaining_tokens, ResponseFormat::Json)?;
                 let codec = provider.codec.codec.as_ref();
-                let encoded = codec
-                    .encode(
-                        &call,
-                        &EncodeContext {
-                            model: provider.model.clone(),
-                            capabilities: Arc::new(provider.model_capabilities()),
-                            max_output_tokens: controls.max_output_tokens_override,
-                            controls,
-                        },
-                    )
-                    .map_err(CallFailure::into_kernel_failure)?;
+                let encoded = codec.encode(&call, &encoding).map_err(CallFailure::into_kernel_failure)?;
                 provider.open_frames(codec, encoded, context).await
             }.await;
             let (frames, decode, status) = match result {

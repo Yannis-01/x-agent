@@ -1,6 +1,6 @@
 use super::*;
 use core_contracts::{ModelAdapter, ModelChunkStream, ModelProviderInfo, ModelUsage};
-use model_access_contracts::inference::{AdapterMessage, CallMetadata, CallParams};
+use model_access_contracts::inference::{AdapterMessage, CallMetadata};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CODECS: CodecRegistry = CodecRegistry {
@@ -75,12 +75,12 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     let prepared = bound.prepare_call(None, None).await.unwrap();
     let mut input = call(1);
     input.purpose = CallPurpose::Primary;
-    input.params.max_tokens = Some(11);
     let mut stream = prepared.stream(input);
     let Some(Chunk::BlockStart(header)) = stream.next().await else {
         panic!("expected an upstream message header");
     };
     assert_eq!(header.model_request_id.as_deref(), Some("upstream-request"));
+    assert!(uuid::Uuid::parse_str(header.message_id.as_deref().unwrap()).is_ok());
     assert_eq!(header.resolved_model_id, "upstream-model");
     assert_eq!(header.logical_model_id.as_deref(), Some("model"));
     assert!(matches!(
@@ -240,13 +240,62 @@ fn call(input_token_count: u64) -> AdapterCall {
         }],
         system: vec![],
         tools: vec![],
-        params: CallParams::default(),
         metadata,
         purpose: CallPurpose::Primary,
         budget: None,
         task_budget: None,
         signal: CancellationToken::new(),
     }
+}
+
+#[tokio::test]
+async fn prepare_rejects_unsupported_request_constraints_before_dispatch() {
+    use model_access_contracts::inference::{JsonFormat, ToolChoice};
+
+    let (catalog, _, sends) = fixture_with_profile(vec![Modality::Text], Some("openai-chat"));
+    let runtime = runtime(&catalog);
+    let options = |controls| {
+        Some(PrepareCallOptions {
+            target: None,
+            controls: Some(controls),
+        })
+    };
+
+    let mut controls = CallControls::default();
+    controls.tool_choice = Some(ToolChoice::None);
+    assert_eq!(
+        runtime.prepare_call(options(controls), None).await.err(),
+        Some(CoreError::Unavailable {
+            code: "TOOL_CHOICE_UNSUPPORTED"
+        })
+    );
+
+    let mut controls = CallControls::default();
+    controls.output_format = Some(JsonFormat(serde_json::json!({"type": "json_object"})));
+    assert_eq!(
+        runtime.prepare_call(options(controls), None).await.err(),
+        Some(CoreError::Unavailable {
+            code: "OUTPUT_FORMAT_UNSUPPORTED"
+        })
+    );
+
+    let mut controls = CallControls::default();
+    controls.stop = Some(vec![String::new()]);
+    assert_eq!(
+        runtime
+            .prepare_call(options(controls.clone()), None)
+            .await
+            .err(),
+        Some(CoreError::InvalidConfig)
+    );
+    controls.stop = Some(vec!["<END>".to_owned()]);
+    assert_eq!(
+        runtime.prepare_call(options(controls), None).await.err(),
+        Some(CoreError::Unavailable {
+            code: "STOP_SEQUENCES_UNSUPPORTED"
+        })
+    );
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -295,6 +344,7 @@ fn chat_codec_encodes_custom_tool_history() {
             model: "org/model".into(),
             capabilities: Arc::new(ModelCapabilities::default()),
             controls: CallControls::default(),
+            max_output_tokens: None,
         })
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&wire.body).unwrap();

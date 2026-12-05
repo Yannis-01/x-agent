@@ -1,9 +1,28 @@
 use core_contracts::CancellationToken;
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::*;
-use std::{num::NonZeroU32, sync::Arc};
+use std::{
+    num::NonZeroU32,
+    sync::{Arc, Mutex},
+};
 
 pub struct TestModel<F>(pub F);
+
+struct AgentModelBackend<F>(Mutex<Option<F>>);
+
+impl<F> PreparedCallBackend for AgentModelBackend<F>
+where
+    F: FnOnce(AdapterCall) -> ChunkStream + Send + 'static,
+{
+    fn stream(&self, input: AdapterCall) -> ChunkStream {
+        let dispatch = self.0.lock().unwrap().take().expect("one model dispatch");
+        dispatch(input)
+    }
+
+    fn complete(&self, _: AdapterCall) -> PreparedCompletion<'_> {
+        panic!("the agent loop must consume the model stream")
+    }
+}
 
 impl<F> LlmRuntimeApi for TestModel<F>
 where
@@ -28,7 +47,7 @@ where
                     max_attempts: NonZeroU32::MIN,
                 },
                 None,
-                dispatch,
+                AgentModelBackend(Mutex::new(Some(dispatch))),
             ))
         })
     }
@@ -51,6 +70,7 @@ where
 
 pub fn text_reply(text: String) -> Chunk {
     Chunk::Finish(Ok(ModelReply {
+        message_id: None,
         content: vec![ContentBlock::Text {
             text,
             citations: None,
