@@ -211,7 +211,7 @@ impl LoopContext {
                     ContentBlock::ToolUse { id, .. } => id.clone(),
                     _ => unreachable!("tool calls only contain ToolUse blocks"),
                 },
-                content: Some(MessageContent::Text(result_text(result))),
+                content: Some(MessageContent::Text(result_text(result).to_owned())),
                 is_error: Some(!matches!(result, ToolResult::Completed(_))),
                 cache_control: None,
             })
@@ -226,15 +226,16 @@ impl LoopContext {
     }
 }
 
-/// 取出工具结果中可以交给模型的文字。
-fn result_text(result: &ToolResult) -> String {
+/// 把工具结果转成可以交给模型、也可以写入会话的文字。
+/// 结果带文字时原样返回；没有文字的取消、跳过和结果未知按固定说明返回。
+pub(super) fn result_text(result: &ToolResult) -> &str {
     match result {
         ToolResult::Completed(text) | ToolResult::Failed(text) | ToolResult::Rejected(text) => {
-            text.clone()
+            text
         }
-        ToolResult::Cancelled => "tool call cancelled".to_owned(),
-        ToolResult::Skipped => "tool call skipped".to_owned(),
-        ToolResult::OutcomeUnknown => "tool outcome unknown".to_owned(),
+        ToolResult::Cancelled => "tool call cancelled",
+        ToolResult::Skipped => "tool call skipped",
+        ToolResult::OutcomeUnknown => "tool outcome unknown",
     }
 }
 
