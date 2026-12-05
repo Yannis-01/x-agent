@@ -71,17 +71,23 @@ impl SqliteStore {
                     now,
                 ],
             )?;
-            let payload = json!({
-                "id": record.request_id,
-                "sessionID": record.session_id,
-                "questions": serde_json::from_str::<Value>(record.questions_json)
+            // 事件属性沿用契约的 snake_case 命名，与 `question.asked` 声明一致。
+            // 契约把可缺省字段声明为 `skip_serializing_if = "Option::is_none"`：
+            // 没有值时整个键不出现，而不是写成 `null`，否则严格解码的客户端会失败。
+            let mut payload = serde_json::Map::new();
+            payload.insert("id".into(), json!(record.request_id));
+            payload.insert("sessionID".into(), json!(record.session_id));
+            payload.insert(
+                "questions".into(),
+                serde_json::from_str::<Value>(record.questions_json)
                     .map_err(|_| StorageError::Conflict("question payload is not JSON".into()))?,
-                "tool": record.tool,
-                // 事件属性沿用契约的 snake_case 命名，与 `question.asked` 声明一致。
-                "agent_id": record.agent.as_ref().and_then(|agent| agent.get("id")).cloned(),
-                "agent_name": record.agent.as_ref().and_then(|agent| agent.get("name")).cloned(),
-                "agent_color": record.agent.as_ref().and_then(|agent| agent.get("color")).cloned(),
-            });
+            );
+            let agent = |key: &str| record.agent.as_ref().and_then(|agent| agent.get(key)).cloned();
+            set_optional(&mut payload, "tool", record.tool.clone());
+            set_optional(&mut payload, "agent_id", agent("id"));
+            set_optional(&mut payload, "agent_name", agent("name"));
+            set_optional(&mut payload, "agent_color", agent("color"));
+            let payload = Value::Object(payload);
             fact(
                 transaction,
                 record.request_id,
@@ -148,11 +154,11 @@ impl SqliteStore {
                 "UPDATE question_requests SET state = ?2, rejection_reason = ?3, settled_at = ?4 WHERE request_id = ?1",
                 params![request_id, QuestionState::Rejected.as_str(), reason, now],
             )?;
-            let payload = json!({
-                "sessionID": record.session_id,
-                "requestID": request_id,
-                "reason": reason,
-            });
+            let mut payload = serde_json::Map::new();
+            payload.insert("sessionID".into(), json!(record.session_id));
+            payload.insert("requestID".into(), json!(request_id));
+            set_optional(&mut payload, "reason", reason.map(|reason| json!(reason)));
+            let payload = Value::Object(payload);
             fact(
                 transaction,
                 request_id,
@@ -256,6 +262,14 @@ fn require_pending(
         .optional()?
         .filter(|record| record.state == QuestionState::Pending.as_str())
         .ok_or_else(|| StorageError::NotFound("question".into()))
+}
+
+/// 写入一个可缺省的事件属性：没有值时不写键，与契约的
+/// `skip_serializing_if = "Option::is_none"` 保持一致。
+fn set_optional(payload: &mut serde_json::Map<String, Value>, key: &str, value: Option<Value>) {
+    if let Some(value) = value {
+        payload.insert(key.to_owned(), value);
+    }
 }
 
 /// 写一条问答事实。事件 ID 由资源与事实种类拼成，重放时保持稳定。

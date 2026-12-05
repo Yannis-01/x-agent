@@ -7,9 +7,9 @@ mod support;
 use codeagent_plugin_tool_ask_user::{
     ASK_USER_QUESTION_TOOL_NAME, AskRequest, AskUserQuestionConfig, AskUserQuestionOutcome,
     AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestion, PendingQuestionStore,
-    QuestionDecision, QuestionStoreError,
+    QuestionDecision, QuestionOrigin, QuestionStoreError,
 };
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{PreparationError, PreparedPlugin, Runtime};
 use serde_json::json;
 use std::error::Error;
 use support::lookup_service;
@@ -25,7 +25,7 @@ async fn question_plugin_publishes_its_service_without_a_tool_runtime() -> Resul
     let fiber = context
         .spawn(PreparedPlugin::prepare(
             AskUserQuestionToolPlugin,
-            AskUserQuestionConfig::default(),
+            config_with_origin("/work", "owner"),
         )?)
         .await?;
 
@@ -39,6 +39,45 @@ async fn question_plugin_publishes_its_service_without_a_tool_runtime() -> Resul
     Ok(())
 }
 
+/// 带完整归属的配置；归属由装配方给出，缺了它工具不该挂载。
+fn config_with_origin(directory: &str, owner: &str) -> AskUserQuestionConfig {
+    AskUserQuestionConfig {
+        origin: QuestionOrigin {
+            directory: directory.to_owned(),
+            owner_id: owner.to_owned(),
+        },
+        ..AskUserQuestionConfig::default()
+    }
+}
+
+/// 归属不完整时拒绝挂载：否则工具照样登记，提问却记到一个谁也查不到的所有者下。
+#[tokio::test]
+async fn a_config_without_an_origin_is_rejected_before_the_tool_is_registered() {
+    for origin in [
+        QuestionOrigin {
+            directory: String::new(),
+            owner_id: "owner".to_owned(),
+        },
+        QuestionOrigin {
+            directory: "/work".to_owned(),
+            owner_id: String::new(),
+        },
+    ] {
+        let config = AskUserQuestionConfig {
+            origin,
+            tool_scope: None,
+            ..AskUserQuestionConfig::default()
+        };
+        let error = PreparedPlugin::prepare(AskUserQuestionToolPlugin, config)
+            .err()
+            .expect("an incomplete origin must fail in prepare");
+        let PreparationError::Configuration(error) = error else {
+            panic!("expected a configuration error, got {error:?}");
+        };
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{error}");
+    }
+}
+
 /// 插件退役时，已经发出、仍在等待答复的提问必须收到终态。
 ///
 /// 工具注册被注销之后，已启动的执行体仍持有工具句柄并在等答复；如果退役只注销
@@ -50,7 +89,7 @@ async fn retiring_the_plugin_ends_its_pending_questions() -> Result<(), Box<dyn 
     let store = PendingQuestionStore::new();
     let config = AskUserQuestionConfig {
         store: store.clone(),
-        ..AskUserQuestionConfig::default()
+        ..config_with_origin("/work", "owner")
     };
     let fiber = context
         .spawn(PreparedPlugin::prepare(AskUserQuestionToolPlugin, config)?)

@@ -11,7 +11,7 @@ use codeagent_plugin_session_management::storage::{NewQuestionRecord, SqliteStor
 use codeagent_plugin_tool_ask_user::{
     PendingQuestion, QuestionPublisher, QuestionResultMetadata, QuestionStoreError,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// 以 SQLite 为事实来源的记录器。
 pub struct SqliteQuestionPublisher {
@@ -48,12 +48,18 @@ impl QuestionPublisher for SqliteQuestionPublisher {
                 "callID": tool.call_id,
             })
         });
+        // 可选字段没有值时不写键：契约把它们声明为 `skip_serializing_if =
+        // "Option::is_none"`，`json!` 会把 `None` 写成 `null`，严格解码的客户端会拒绝。
         let agent = pending.agent.as_ref().map(|agent| {
-            json!({
-                "id": agent.id,
-                "name": agent.name,
-                "color": agent.color,
-            })
+            let mut value = serde_json::Map::new();
+            value.insert("id".into(), json!(agent.id));
+            if let Some(name) = &agent.name {
+                value.insert("name".into(), json!(name));
+            }
+            if let Some(color) = &agent.color {
+                value.insert("color".into(), json!(color));
+            }
+            Value::Object(value)
         });
         let record = NewQuestionRecord {
             request_id: &pending.id,
