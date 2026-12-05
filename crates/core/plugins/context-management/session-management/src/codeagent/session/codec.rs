@@ -169,27 +169,12 @@ pub fn project(entry: &EntryValue) -> Projected {
 
 /// 权限模式在转录中的名称。
 pub fn permission_mode_name(mode: PermissionMode) -> &'static str {
-    match mode {
-        PermissionMode::AcceptEdits => "acceptEdits",
-        PermissionMode::BypassPermissions => "bypassPermissions",
-        PermissionMode::Default => "default",
-        PermissionMode::DontAsk => "dontAsk",
-        PermissionMode::Plan => "plan",
-        PermissionMode::Auto => "auto",
-    }
+    context_management_contracts::permission_mode_name(mode)
 }
 
 /// [`permission_mode_name`] 的逆映射；无法识别的名称返回 `None`。
 pub fn parse_permission_mode(name: &str) -> Option<PermissionMode> {
-    match name {
-        "acceptEdits" => Some(PermissionMode::AcceptEdits),
-        "bypassPermissions" => Some(PermissionMode::BypassPermissions),
-        "default" => Some(PermissionMode::Default),
-        "dontAsk" => Some(PermissionMode::DontAsk),
-        "plan" => Some(PermissionMode::Plan),
-        "auto" => Some(PermissionMode::Auto),
-        _ => None,
-    }
+    context_management_contracts::parse_permission_mode(name)
 }
 
 /// 标题是否为占位标题：`trim()` 后为空，或以 [`PLACEHOLDER_TITLE_PREFIXES`] 任一前缀开头。

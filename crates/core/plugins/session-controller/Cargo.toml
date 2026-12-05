@@ -33,9 +33,6 @@ workspace = true
 [dependencies.context-management-contracts]
 workspace = true
 
-[dependencies.codeagent-plugin-session-management]
-path = "../context-management/session-management"
-
 [dependencies.cordis-plugin-sdk]
 workspace = true
 

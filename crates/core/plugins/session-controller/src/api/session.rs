@@ -8,8 +8,6 @@
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
-use codeagent_plugin_session_management::codeagent::session::codec::parse_permission_mode;
-use codeagent_plugin_session_management::codeagent::transcript_jsonl::validate_session_id;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::{
@@ -17,6 +15,7 @@ use context_management_contracts::session::{
     SessionResponse,
 };
 use context_management_contracts::transcript::TranscriptError;
+use context_management_contracts::{parse_permission_mode, validate_session_id};
 use core_contracts::SessionId;
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, sync::Arc};

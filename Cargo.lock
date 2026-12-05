@@ -1472,7 +1472,6 @@ dependencies = [
  "axum",
  "codeagent-plugin-http-server",
  "codeagent-plugin-plugin-framework",
- "codeagent-plugin-session-management",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
