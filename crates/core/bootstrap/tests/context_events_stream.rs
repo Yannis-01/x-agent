@@ -523,6 +523,29 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["postTokens"], 20.0);
     assert_eq!(frame["properties"]["summaryText"], "summary");
 
+    let before = running.probe.bus().observation().notifications;
+    let rejected = context
+        .waterfall::<CompactionEndedEvent, _, _>(
+            CompactionEnded {
+                session_id: SessionId::from(MESSAGES),
+                operation_id: "op-rejected".to_owned(),
+                message_id: None,
+                reason: CompactionEndReason::Aborted,
+                error: Some("rejected".to_owned()),
+                pre_tokens: None,
+                post_tokens: None,
+                summary_text: None,
+            },
+            |_| async { Err(cordis_rs::CallbackError::new("rejected downstream")) },
+        )
+        .await;
+    assert!(rejected.is_err(), "the downstream error must propagate");
+    assert_eq!(
+        running.probe.bus().observation().notifications,
+        before,
+        "a rejected waterfall must not publish an ended notification"
+    );
+
     running.probe.emit::<CompactBoundaryEvent>(CompactBoundary {
         session_id: SessionId::from(MESSAGES),
         operation_id: "op-1".to_owned(),
@@ -666,18 +689,12 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
     );
     assert_eq!(info.finish, Some(AssistantMessageFinish::Error));
 
-    // 工具结果在转录里按 user 消息保存，对外同样归入 user 消息。
+    // 工具结果只通过 tool part 对外；消息头没有 tool 角色，不发成 user 消息。
     sessions
         .append_message(&session_id, text_message("t1", MessageRole::Tool), None)
         .await
         .unwrap();
-    let frame = next_event(&mut running.stream, "message.created").await;
-    let EventMessageCreatedPropertiesInfo::UserMessage(info) = message_created(&frame).info else {
-        panic!("a tool result is carried as a core-wire user message");
-    };
-    assert_eq!(info.id, "t1");
-
-    // system 角色的消息在 core-wire 里没有对应的类型：不产生 message.created。
+    // system 角色同样没有对应的消息头；工具结果和 system 都不应产生 message.created。
     sessions
         .append_message(&session_id, text_message("s1", MessageRole::System), None)
         .await

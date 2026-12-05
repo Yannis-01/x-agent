@@ -195,15 +195,12 @@ where
                 let bus = bus.clone();
                 let project = project.clone();
                 Box::pin(async move {
-                    match catch_unwind(AssertUnwindSafe(|| project(&args))) {
-                        Ok(Some(notification)) => {
-                            if let Some(input) = to_input(notification) {
-                                publish(&bus, input);
-                            } else {
-                                bus.note_mapping_drop(MappingDrop::InvalidContext);
-                            }
+                    let notification = match catch_unwind(AssertUnwindSafe(|| project(&args))) {
+                        Ok(Some(notification)) => Some(notification),
+                        Ok(None) => {
+                            bus.note_mapping_drop(MappingDrop::Filtered);
+                            None
                         }
-                        Ok(None) => bus.note_mapping_drop(MappingDrop::Filtered),
                         Err(_) => {
                             bus.note_mapping_drop(MappingDrop::Panicked);
                             tracing::warn!(
@@ -211,9 +208,18 @@ where
                                 mapping = name,
                                 "event_listener_panicked"
                             );
+                            None
+                        }
+                    };
+                    let output = next.run(args).await?;
+                    if let Some(notification) = notification {
+                        if let Some(input) = to_input(notification) {
+                            publish(&bus, input);
+                        } else {
+                            bus.note_mapping_drop(MappingDrop::InvalidContext);
                         }
                     }
-                    next.run(args).await
+                    Ok(output)
                 })
             })
             .options(ListenerOptions::global()))

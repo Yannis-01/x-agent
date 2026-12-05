@@ -1630,12 +1630,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     payload: serde_json::json!({
                         "timestamp": now_ms() as f64,
                         "sessionID": payload.session_id.as_str(),
-                        "messageID": payload
-                            .message_id
-                            .as_ref()
-                            .map(|id| id.0.as_str())
-                            .map(str::to_owned)
-                            .unwrap_or_else(|| format!("compact-summary-{}", payload.operation_id)),
+                        "messageID": format!("compact-summary-{}", payload.operation_id),
                         "reason": match payload.reason {
                             CompactionEndReason::Auto => "auto",
                             CompactionEndReason::Aborted => "manual",

@@ -68,7 +68,10 @@ pub(crate) fn message_info(session_id: &str, message: &Message) -> Option<Value>
     let role = match message.role {
         MessageRole::System => return None,
         MessageRole::Assistant => "assistant",
-        MessageRole::User | MessageRole::Tool => "user",
+        MessageRole::User => "user",
+        // 工具结果只通过 `message.part.*` 的 tool part 对外；消息头没有 tool 角色，
+        // 不能把它降级成 user 后发出。
+        MessageRole::Tool => return None,
     };
     let mut info = json!({
         "id": message.id.0,
@@ -96,8 +99,13 @@ pub(crate) fn message_info(session_id: &str, message: &Message) -> Option<Value>
         if message.is_api_error {
             info["error"] = json!({ "message": message_text(message) });
             info["finish"] = json!("error");
-        } else if message.stop_reason.is_some() {
-            info["finish"] = json!("completed");
+        } else if let Some(reason) = message.stop_reason.as_deref() {
+            info["finish"] = json!(match reason {
+                "end_turn" => "completed",
+                "tool_use" => "tool-calls-pending",
+                // 契约没有 max_tokens 等更细的终态；保留为 unknown，避免误报 completed。
+                _ => "unknown",
+            });
         }
     }
     if message
