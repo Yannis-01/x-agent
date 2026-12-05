@@ -78,7 +78,6 @@ pub(crate) async fn stream_instance_events(
     let scope = query.clone();
     let options = SseStreamOptions {
         routing: EventRouting {
-            owner_id: Some("local-user".into()),
             directory: query.directory,
             workspace: query.workspace,
             session_id: query.session_id,
@@ -109,7 +108,6 @@ pub(crate) async fn stream_global_events(
     };
     let options = SseStreamOptions {
         routing: EventRouting {
-            owner_id: Some("local-user".into()),
             ..EventRouting::default()
         },
         heartbeat_interval: None,

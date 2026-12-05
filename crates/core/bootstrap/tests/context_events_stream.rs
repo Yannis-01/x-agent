@@ -3,7 +3,7 @@
 //!
 //! 测试挂一个探针插件取得存储服务、`SessionService`、`SessionMetaService`、事件总线和 Cordis
 //! 上下文，用它们触发真实的会话操作或直接发布领域事件，再像客户端一样从 `GET /api/v1/event`
-//! 读取帧。每一帧去掉事件流附加的两个路由字段（`directory`、`ownerID`）后，都必须能解码成
+//! 读取帧。每一帧去掉事件流附加的路由字段（`directory`）后，都必须能解码成
 //! `core-wire` 为这类事件定义的结构。
 //! 会话由会话插件建立（`POST /api/v1/session` 走的同一条路径）：只有建立会话才产生对外的
 //! `session.created`，恢复已有会话不产生，但会话之后的事件照常到达事件流。
@@ -69,9 +69,9 @@ const MISSING: &str = "00000000-0000-4000-8000-000000000005";
 /// `POST /api/v1/session` 建立的会话。
 const LOCAL: &str = "00000000-0000-4000-8000-000000000006";
 
-/// 事件流在每条带会话的通知上附加的两个路由字段。它们是流按所有者和目录过滤事件的依据，
+/// 事件流在每条带会话的通知上附加的路由字段。它是流按目录过滤事件的依据，
 /// 不在 `core-wire` 的定义里。
-const ROUTING_FIELDS: [&str; 2] = ["directory", "ownerID"];
+const ROUTING_FIELDS: [&str; 1] = ["directory"];
 
 /// 哨兵会话的 ID。转录后端只接受 UUID 形状的会话 ID。
 fn sentinel_id(index: usize) -> String {
@@ -656,8 +656,8 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
 }
 
 /// `POST /api/v1/session` 建立的会话，它的会话与消息事件到达事件流：建立时是一次
-/// `session.created`，之后标题变更、追加消息和关闭各有对应的事件。事件带会话的工作目录和
-/// 本机使用者这个所有者，事件流按这两个字段过滤。
+/// `session.created`，之后标题变更、追加消息和关闭各有对应的事件。事件带会话的工作目录，
+/// 事件流按目录过滤。
 #[tokio::test]
 async fn events_reach_the_stream_for_sessions_registered_by_the_session_service() {
     let mut running = start().await;
@@ -673,7 +673,6 @@ async fn events_reach_the_stream_for_sessions_registered_by_the_session_service(
     assert_eq!(created.directory, running.cwd().to_string_lossy().as_ref());
     assert_eq!(created.title, "(session)");
     assert!(created.time.created > 0.0);
-    assert_eq!(frame["properties"]["ownerID"], "local-user");
 
     // 标题变更产生 `session.updated`，带变更后的标题和同一个工作目录。建立后标题插件可能
     // 补写初始元数据，读到本次写入的标题为止。

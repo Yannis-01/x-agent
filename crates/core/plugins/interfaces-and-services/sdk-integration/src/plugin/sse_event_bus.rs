@@ -66,8 +66,7 @@ impl Plugin for SseEventBusPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let mut options = config.options.clone();
-        options.require_source_context = config.source.is_some();
+        let options = config.options.clone();
         let generation = context.cancellation();
         let bus = tokio::task::spawn_blocking(move || {
             EventBus::new_with_generation(options, Some(generation))

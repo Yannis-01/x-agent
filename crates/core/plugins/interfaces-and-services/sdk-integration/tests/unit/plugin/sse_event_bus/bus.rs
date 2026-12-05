@@ -1,8 +1,8 @@
 //! 通知广播保序、token 定向通道路由与上下文规则。
 
-use super::{EventBus, EventBusOptions};
-use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 use super::super::service::SseEventBusBackend;
+use super::EventBus;
+use core_contracts::sse_event::EventAppendInput;
 
 #[test]
 fn broadcast_is_strictly_ordered_by_sequence() {
@@ -35,7 +35,7 @@ fn streaming_events_route_to_session_channel_only() {
     bus.append(EventAppendInput::new(
         "message.part.delta",
         Some("s1".to_owned()),
-        serde_json::json!({ "text": "a" }),
+        serde_json::json!({ "text": "a", "directory": "/repo" }),
     ))
     .expect("append");
     let event = streaming_rx.blocking_recv().expect("streaming event");
@@ -44,23 +44,23 @@ fn streaming_events_route_to_session_channel_only() {
 }
 
 #[test]
-fn require_source_context_rejects_session_events_without_routing() {
-    let bus = EventBus::new(EventBusOptions {
-        require_source_context: true,
-    })
-    .expect("bus");
-    let missing = bus.append(EventAppendInput::new(
-        "session.event",
-        Some("s1".to_owned()),
-        serde_json::json!({ "n": 1 }),
-    ));
-    assert!(matches!(missing, Err(EventAppendError::InvalidContext)));
-    let routed = bus.append(EventAppendInput::new(
-        "session.event",
-        Some("s1".to_owned()),
-        serde_json::json!({ "n": 1, "directory": "/repo", "ownerID": "owner-1" }),
-    ));
-    assert!(routed.is_ok());
+fn missing_directory_broadcasts_even_streaming_events() {
+    let bus = EventBus::new(Default::default()).expect("bus");
+    let mut global = bus.subscribe();
+    let mut session = bus.subscribe_streaming("s1");
+    for event_type in ["session.event", "message.part.delta"] {
+        bus.append(EventAppendInput::new(
+            event_type,
+            Some("s1".to_owned()),
+            serde_json::json!({ "n": 1 }),
+        ))
+        .expect("directory is optional");
+        assert_eq!(
+            global.blocking_recv().expect("global event").event_type,
+            event_type
+        );
+    }
+    assert!(session.try_recv().is_err());
 }
 
 #[test]
