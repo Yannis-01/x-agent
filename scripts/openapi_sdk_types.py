@@ -57,8 +57,7 @@ def references(schema):
 
 def doc_lines(description, indent=""):
     if not description:
-        # 生成代码同样参与 missing_docs 检查，契约里没有描述时给一句占位说明。
-        description = "Generated from the OpenAPI contract."
+        return []
     # These CLI metavariables in contract prose would otherwise be parsed as HTML
     # or Rust intra-doc links. Leave existing Markdown code spans and links intact.
     description = re.sub(
