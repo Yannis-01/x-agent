@@ -37,6 +37,9 @@ use codeagent_plugin_session_management::codeagent::session::config::SessionConf
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
+use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
@@ -60,6 +63,9 @@ use context_management_contracts::context::service::{
 };
 use context_management_contracts::session::service::{
     SessionMetaService, SessionMetaTitleService, SessionService,
+};
+use context_management_contracts::session_management::service::compact::{
+    CompactAutoService, CompactLlmService, CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
@@ -398,6 +404,18 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, ContextService>(ContextPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactService>(CompactPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactLlmService>(CompactLlmPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactAutoService>(
+            CompactAutoPlugin,
+            codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
+        )
         .await?;
     Ok(())
 }
