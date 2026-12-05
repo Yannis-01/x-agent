@@ -30,7 +30,7 @@ fn invalid(detail: &str) -> ToolRuntimeError {
         detail: detail.into(),
     }
 }
-fn parse(value: &Value, options: &WriteOptions) -> Result<Input, ToolRuntimeError> {
+fn parse(value: &Value) -> Result<Input, ToolRuntimeError> {
     let input: Input = serde_json::from_value(value.clone()).map_err(|_| {
         invalid("expected file_path, old_string, new_string and optional replace_all only")
     })?;
@@ -48,7 +48,7 @@ fn parse(value: &Value, options: &WriteOptions) -> Result<Input, ToolRuntimeErro
 /// Freezes the normalized path and LF-normalized strings before any policy,
 /// approval, guard or body so every phase assesses the same effective value.
 pub(crate) fn rewrite(value: Value, options: &WriteOptions) -> Result<Value, ToolRuntimeError> {
-    let input = parse(&value, options)?;
+    let input = parse(&value)?;
     let path = expand(&input.file_path, &options.main_cwd, options.home.as_deref())
         .map_err(|_| invalid("path cannot be normalized as an absolute local path"))?
         .to_str()
@@ -65,11 +65,8 @@ pub(crate) fn rewrite(value: Value, options: &WriteOptions) -> Result<Value, Too
     }
     Ok(effective)
 }
-pub(crate) fn validate_effective(
-    value: &Value,
-    options: &WriteOptions,
-) -> Result<(), ToolRuntimeError> {
-    let input = parse(value, options)?;
+pub(crate) fn validate_effective(value: &Value) -> Result<(), ToolRuntimeError> {
+    let input = parse(value)?;
     let path = normalize(Path::new(&input.file_path))
         .map_err(|_| invalid("effective file_path must be normalized and absolute"))?;
     if path.to_str() != Some(input.file_path.as_str())
@@ -88,7 +85,7 @@ pub(crate) async fn preflight(
     owner: GenerationCancellation,
     input: Arc<ToolPolicyInput>,
 ) -> Result<PreToolDecision, ToolRuntimeError> {
-    let args = parse(input.effective_arguments(), options)?;
+    let args = parse(input.effective_arguments())?;
     let path = Path::new(&args.file_path);
     let control = FileControl::new(
         input.origin().clone(),
@@ -164,7 +161,6 @@ pub(crate) fn definition(
     policy: ToolPolicyId,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
-    let validate_options = options.clone();
     Ok(ToolDefinition::new(
         ToolName::new(EDIT_TOOL_NAME)?,
         "Replace exact text in an existing UTF-8 file. file_path, old_string and new_string are required; replace_all defaults to false. old_string must match exactly once unless replace_all is true. LF line endings are used. The file is re-read and version-checked at publication; a concurrent change is rejected rather than merged.",
@@ -190,7 +186,7 @@ pub(crate) fn definition(
     }))
     .with_required_rewrites(vec![rewrite])
     .with_required_before(vec![policy])
-    .with_validate_input(Arc::new(move |value| validate_effective(value, &validate_options)))
+    .with_validate_input(Arc::new(|value| validate_effective(value)))
     .with_guard(Arc::new(move |input| {
         let (options, kia, owner) = (guard_options.clone(), guard_kia.clone(), guard_owner.clone());
         Box::pin(async move {
@@ -209,7 +205,7 @@ async fn execute(
     owner: GenerationCancellation,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
-    let input = parse(execution.prepared().effective_arguments(), options)?;
+    let input = parse(execution.prepared().effective_arguments())?;
     let path = Path::new(&input.file_path);
     let request = execution.prepared().context().request();
     let control = FileControl::new(

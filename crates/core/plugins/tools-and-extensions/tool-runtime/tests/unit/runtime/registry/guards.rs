@@ -37,26 +37,22 @@ async fn old_weak_snapshots_and_receipts_do_not_keep_withdrawn_domain_captures_a
         let owner = sdk.context().plugin(Producer, sink.clone()).await.unwrap();
         let (cancel, producer) = sink.lock().unwrap().take().unwrap();
         let authority = ToolAuthority::new();
-        let n = |v| std::num::NonZeroUsize::new(v).unwrap();
-        let registry =
-            LocalToolRegistry::new(authority.verifier(), test_recorder());
+        let registry = LocalToolRegistry::new(authority.verifier(), test_recorder());
         let target = registry
             .register(&authority.root_scope(), tool("target", echo()), options())
             .unwrap();
         let resource = Arc::new(());
         let witness = Arc::downgrade(&resource);
         let guard = registry
-            .register_guard(
-                ToolGuardBinding::new(
-                    target.clone(),
-                    Arc::new(move |_| {
-                        let _ = &resource;
-                        Box::pin(async { Ok(ToolGuardDecision::Allow) })
-                    }),
-                    cancel,
-                    producer,
-                ),
-            )
+            .register_guard(ToolGuardBinding::new(
+                target.clone(),
+                Arc::new(move |_| {
+                    let _ = &resource;
+                    Box::pin(async { Ok(ToolGuardDecision::Allow) })
+                }),
+                cancel,
+                producer,
+            ))
             .unwrap();
         let snapshot = registry.guards_snapshot(&target).unwrap();
         assert!(snapshot.entries[0].upgrade().unwrap().is_ready());

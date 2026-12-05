@@ -1,8 +1,5 @@
 use super::super::LocalToolRegistry;
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, Weak, mpsc},
-};
+use std::sync::{Arc, Weak, mpsc};
 use tool_execution_contracts::*;
 
 struct Captured {
@@ -19,7 +16,9 @@ impl Drop for Captured {
 #[test]
 fn revision_overflow_releases_the_uncommitted_aliased_candidate_outside_the_registry_lock() {
     let authority = ToolAuthority::new();
-    let registry = Arc::new(LocalToolRegistry::new(authority.verifier(), crate::runtime_unit_support::test_recorder(),
+    let registry = Arc::new(LocalToolRegistry::new(
+        authority.verifier(),
+        crate::runtime_unit_support::test_recorder(),
     ));
     registry.state.lock().unwrap().version = u64::MAX;
     let (dropped, received) = mpsc::channel();

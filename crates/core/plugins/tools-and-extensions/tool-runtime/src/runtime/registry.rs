@@ -11,9 +11,9 @@ mod query;
 mod rewrite;
 pub(super) use execution::ExecutionEntry;
 pub(super) use rewrite::RewriteEntry;
-use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(test)]
 use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tool_execution_contracts::{
     ScopeKey, ToolAccessPolicy, ToolAuthorityVerifier, ToolBeforeRegistration, ToolCatalog,
     ToolConflictPolicy, ToolDefinition, ToolInfo, ToolName, ToolPolicyId, ToolRegistration,
@@ -108,11 +108,7 @@ impl LocalToolRegistry {
     /// Test seam: install a finite projection cache. Production uses the
     /// unbounded default, but eviction behaviour is still verified explicitly.
     #[cfg(test)]
-    pub(crate) fn with_schema_cache(
-        mut self,
-        entries: NonZeroUsize,
-        bytes: NonZeroUsize,
-    ) -> Self {
+    pub(crate) fn with_schema_cache(mut self, entries: NonZeroUsize, bytes: NonZeroUsize) -> Self {
         self.schema_cache = Mutex::new(query::ProjectionCache::new(entries, bytes));
         self
     }
@@ -359,7 +355,10 @@ impl LocalToolRegistry {
             entry: entry.clone(),
         })
     }
-    pub(super) fn register_before(&self, binding: ToolBeforeBinding) -> Result<ToolBeforeRegistration, ToolRuntimeError> {
+    pub(super) fn register_before(
+        &self,
+        binding: ToolBeforeBinding,
+    ) -> Result<ToolBeforeRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics
                 .root(observability_service_contracts::OperationKind::Registry(

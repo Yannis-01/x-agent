@@ -7,7 +7,6 @@ use cordis_plugin_sdk::ServiceVisibility;
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use serde_json::json;
 use std::{
-    num::NonZeroUsize,
     sync::atomic::{AtomicUsize, Ordering},
     time::Duration,
 };
@@ -218,7 +217,7 @@ async fn wait_drop_and_runtime_remount_keep_actual_after_owner_and_old_service_c
     // Capacity no longer refuses a fresh call; the drain itself is what keeps
     // the retiring host busy, and the effect is still owned below.
     assert_eq!(f.host.active_execution_tasks(), 1);
-release.add_permits(1);
+    release.add_permits(1);
     let _report = retiring.await.unwrap().unwrap();
     slots(&f.host, 0).await;
     assert_eq!(dropped.load(Ordering::SeqCst), 1);

@@ -9,7 +9,7 @@ pub(crate) use locks::TargetLocks;
 pub(crate) use metrics::FsMetrics;
 pub(crate) use mutation::write_text;
 pub(crate) use path::{resolve, stat};
-pub(crate) use text::{read_bytes, read_text, too_large};
+pub(crate) use text::{read_bytes, read_text};
 
 use core_contracts::CancellationToken;
 use fs_contracts::{FsError, FsErrorCode};

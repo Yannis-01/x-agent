@@ -10,9 +10,9 @@ use core_contracts::{
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallMetadata, CallPurpose,
-    Chunk, ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest, FirstFrameClass,
-    MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, ThinkingConfig, TimerSet,
-    Transport, TransportPreference,
+    Chunk, ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest,
+    FirstFrameClass, MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, ThinkingConfig,
+    TimerSet, Transport, TransportPreference,
 };
 use model_providers_contracts::model_defaults::RequestOverrides;
 use serde_json::json;
@@ -89,7 +89,10 @@ impl HttpsModelProvider {
                 }
             }
         }
-        codec.encode(&call, &self.encode_context(request.remaining_tokens, format)?)
+        codec.encode(
+            &call,
+            &self.encode_context(request.remaining_tokens, format)?,
+        )
     }
 
     fn encode_context(

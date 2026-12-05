@@ -16,7 +16,6 @@ use tool_execution_contracts::{
     ToolRegistration, ToolRuntimeError,
 };
 
-
 /// Runtime mechanism parameters. Following the reference implementation, the
 /// runtime imposes no capacity ceilings on registration, policy counts,
 /// concurrent calls, input/schema size or notification ownership: those
@@ -55,7 +54,9 @@ impl ToolRuntimeLimits {
         if self.max_json_depth.get() > 128
             || [self.cancellation_poll, self.progress_interval]
                 .iter()
-                .any(|duration| duration.is_zero() || Instant::now().checked_add(*duration).is_none())
+                .any(|duration| {
+                    duration.is_zero() || Instant::now().checked_add(*duration).is_none()
+                })
             || self.governance_timeout.is_some_and(|duration| {
                 duration.is_zero() || Instant::now().checked_add(duration).is_none()
             })
@@ -617,7 +618,7 @@ impl NotificationPermit {
             {
                 return Err(RecordedNotificationRejection::Unavailable);
             }
-state
+            state
                 .notifications
                 .get_mut(&self.id)
                 .expect("admitted notification prefix")
