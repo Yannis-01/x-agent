@@ -6,8 +6,8 @@
 mod plugin;
 
 pub use plugin::{
-    Activation, Entry, ExtensionContextPlugin, Factory, SECTION_NAME, collect, collect_registered,
-    render,
+    Activation, Entry, ExtensionContextPlugin, Factory, MAX_BODY_CHARS, MAX_TOTAL_BODY_CHARS,
+    SECTION_NAME, collect, collect_registered, render, render_with_bodies,
 };
 
 mod descriptor;

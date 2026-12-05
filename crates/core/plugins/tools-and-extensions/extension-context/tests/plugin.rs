@@ -10,7 +10,10 @@
 //! 本插件的注册行为与每次请求的求值结果。
 
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
-use codeagent_plugin_extension_context::{ExtensionContextPlugin, SECTION_NAME};
+use codeagent_plugin_extension_context::{
+    Entry, ExtensionContextPlugin, MAX_BODY_CHARS, MAX_TOTAL_BODY_CHARS, SECTION_NAME,
+    render_with_bodies,
+};
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use context_management_contracts::context::context_attachments::{
     Attachment, AttachmentContext, AttachmentSerializeService, AttachmentType, CollectType,
@@ -299,6 +302,50 @@ async fn each_request_carries_the_skills_and_commands_as_a_static_attachment() {
     let review = text.find("`/review`").unwrap();
     let safe = text.find("`/safe-edit`").unwrap();
     assert!(review < safe, "{text}");
+    // The body of every listed skill and command travels with it, so the model
+    // can follow an asset without loading it through a tool.
+    assert_eq!(text.matches("正文：").count(), 4, "{text}");
+    assert_eq!(text.matches("  Body.\n").count(), 4, "{text}");
+    assert!(
+        text.contains("直接按该项的正文执行"),
+        "the listing tells the model how to use an asset: {text}"
+    );
+}
+
+#[test]
+fn bodies_are_cut_or_left_out_when_they_would_grow_the_listing_without_bound() {
+    let entry = |name: &str| Entry {
+        name: name.to_owned(),
+        description: format!("{name} description"),
+    };
+    // A body longer than the per-entry limit is cut and marked as such.
+    let long = "x".repeat(MAX_BODY_CHARS + 25);
+    let text = render_with_bodies(&[(entry("long"), Some(long))]);
+    assert!(text.contains("（正文过长，已截断）"), "{text}");
+    assert_eq!(text.matches('x').count(), MAX_BODY_CHARS, "{text}");
+
+    // Bodies are added in order until the total limit is used up; the rest are
+    // listed by name only and marked as left out.
+    let full = "y".repeat(MAX_BODY_CHARS);
+    let entries: Vec<(Entry, Option<String>)> = (0..6)
+        .map(|index| (entry(&format!("e{index}")), Some(full.clone())))
+        .collect();
+    let text = render_with_bodies(&entries);
+    let included = MAX_TOTAL_BODY_CHARS / MAX_BODY_CHARS;
+    assert_eq!(text.matches("正文：").count(), 6, "{text}");
+    assert_eq!(
+        text.matches("（正文过长，未纳入上下文）").count(),
+        6 - included,
+        "{text}"
+    );
+    assert_eq!(text.matches('y').count(), MAX_TOTAL_BODY_CHARS, "{text}");
+
+    // An asset whose body cannot be read is listed, and the gap is visible.
+    let text = render_with_bodies(&[(entry("gone"), None)]);
+    assert!(text.contains("（正文不可用）"), "{text}");
+
+    // Without assets there is no listing at all.
+    assert_eq!(render_with_bodies(&[]), "");
 }
 
 #[tokio::test]

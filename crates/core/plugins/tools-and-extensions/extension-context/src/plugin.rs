@@ -23,7 +23,7 @@ use context_management_contracts::session::{
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use skill_command_contracts::{
-    CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
+    CommandCatalogService, SkillCatalogService, SlashCommandOrigin, SlashCommandRegistryService,
 };
 use std::{convert::Infallible, io, sync::Arc};
 
@@ -36,16 +36,84 @@ pub struct Entry {
     pub description: String,
 }
 
+/// 单项正文最多放进上下文的字符数。
+pub const MAX_BODY_CHARS: usize = 4_000;
+/// 全部正文合计最多放进上下文的字符数；超出部分只列名称和描述。
+pub const MAX_TOTAL_BODY_CHARS: usize = 16_000;
+
+/// 只列名称和描述时清单开头的说明。
+const LISTING_HEADER: &str = "可用扩展（技能与命令）。调用方式：在输入中以 `/名称` 单独一行引用，正文会作为你的下一条指令载入。\n";
+
+/// 连同正文一起列出时清单开头的说明。
+const BODIED_LISTING_HEADER: &str = "可用扩展（技能与命令）。每一项的正文就是使用它时要遵循的指令：\n\
+     用户在输入中以 `/名称` 开头时，服务端会载入该项的正文并执行；\
+     用户用自然语言要求使用其中某一项时（例如“使用 hello 技能”），\
+     直接按该项的正文执行。\n";
+
 /// 把目录记录渲染成附件文本。没有可用资产时返回空串，此时不产出附件。
 pub fn render(entries: &[Entry]) -> String {
     if entries.is_empty() {
         return String::new();
     }
-    let mut out = String::from(
-        "可用扩展（技能与命令）。调用方式：在输入中以 `/名称` 单独一行引用，正文会作为你的下一条指令载入。\n",
-    );
+    let mut out = String::from(LISTING_HEADER);
     for entry in entries {
         out.push_str(&format!("- `/{}`: {}\n", entry.name, entry.description));
+    }
+    out
+}
+
+/// 把目录记录连同正文渲染成附件文本，模型据此不借助工具就能使用它们。
+///
+/// 模型不一定能调用加载技能的工具，所以每一项的正文直接放在上下文里：
+/// 用户在输入中写 `/名称` 时由服务端载入正文，用户用自然语言提出要求时，
+/// 模型按上下文里的正文执行。正文超过单项上限或合计上限时截断或省略，
+/// 并在清单里注明，清单本身不会无限增长。
+pub fn render_with_bodies(entries: &[(Entry, Option<String>)]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(BODIED_LISTING_HEADER);
+    let mut budget = MAX_TOTAL_BODY_CHARS;
+    for (entry, body) in entries {
+        out.push_str(&format!("- `/{}`: {}\n", entry.name, entry.description));
+        let body = body
+            .as_deref()
+            .map(|body| body.trim())
+            .filter(|body| !body.is_empty());
+        let text = match body {
+            Some(body) if budget > 0 => {
+                let (text, truncated) = fit(body, MAX_BODY_CHARS.min(budget));
+                budget -= text.chars().count();
+                let mut text = indented(text);
+                if truncated {
+                    text.insert_str(0, "  （正文过长，已截断）\n");
+                }
+                text
+            }
+            Some(_) => "  （正文过长，未纳入上下文）\n".to_owned(),
+            None => "  （正文不可用）\n".to_owned(),
+        };
+        out.push_str("  正文：\n");
+        out.push_str(&text);
+    }
+    out
+}
+
+/// 截取至多 `limit` 个字符，返回截取结果和是否发生了截断。
+fn fit(text: &str, limit: usize) -> (&str, bool) {
+    match text.char_indices().nth(limit) {
+        Some((index, _)) => (&text[..index], true),
+        None => (text, false),
+    }
+}
+
+/// 正文逐行缩进，保持它隶属于清单中的那一项。
+fn indented(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines() {
+        out.push_str("  ");
+        out.push_str(line);
+        out.push('\n');
     }
     out
 }
@@ -99,7 +167,7 @@ pub fn collect(
     entries
 }
 
-/// 当前可调用的扩展，已渲染成附件文本。来源的选择与之前一致：优先注册表。
+/// 当前可调用的扩展连同正文，已渲染成附件文本。来源的选择与之前一致：优先注册表。
 fn current_listing(
     registry: Option<&SlashCommandRegistryService>,
     skills: Option<&SkillCatalogService>,
@@ -109,7 +177,42 @@ fn current_listing(
         Some(registry) => collect_registered(registry),
         None => collect(skills, commands),
     };
-    render(&entries)
+    let entries: Vec<(Entry, Option<String>)> = entries
+        .into_iter()
+        .map(|entry| {
+            let body = body_of(registry, skills, commands, &entry.name);
+            (entry, body)
+        })
+        .collect();
+    render_with_bodies(&entries)
+}
+
+/// 读取一项的正文。
+///
+/// 注册表记录了每一项由技能还是命令提供，所以到对应的目录里读取；没有注册表
+/// 时依次尝试两个目录。由其他插件注册的命令没有对应的目录，取不到正文。
+fn body_of(
+    registry: Option<&SlashCommandRegistryService>,
+    skills: Option<&SkillCatalogService>,
+    commands: Option<&CommandCatalogService>,
+    name: &str,
+) -> Option<String> {
+    let from_skills = || {
+        skills
+            .and_then(|catalogue| catalogue.get(name).ok())
+            .map(|skill| skill.content)
+    };
+    let from_commands = || {
+        commands
+            .and_then(|catalogue| catalogue.get(name).ok())
+            .map(|command| command.content)
+    };
+    match registry.map(|registry| registry.origin_of(name)) {
+        Some(Some(SlashCommandOrigin::Skill)) => from_skills(),
+        Some(Some(SlashCommandOrigin::Command)) => from_commands(),
+        Some(_) => None,
+        None => from_skills().or_else(from_commands),
+    }
 }
 
 /// 把 `SkillListing` 附件转换成一条用户侧的消息，正文就是清单文本。
