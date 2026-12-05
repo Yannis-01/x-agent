@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::perf::PerfEnableResponse200;
 
+/// `POST /perf/enable` — 开启性能监控。
 pub const PERF_ENABLE: Contract = Contract {
     id: "perf.enable",
     visibility: "internal",

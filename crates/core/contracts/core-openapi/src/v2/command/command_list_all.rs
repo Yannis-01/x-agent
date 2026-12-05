@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::command::CommandListAllQuery;
 use core_wire::responses::command::CommandListAllResponse200;
 
+/// `GET /command/all` — List all commands (local + plugin + extension).
 pub const COMMAND_LIST_ALL: Contract = Contract {
     id: "command.listAll",
     visibility: "internal",

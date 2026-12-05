@@ -3,6 +3,7 @@ use core_wire::requests::session::SessionTurnDiffSummaryPath;
 use core_wire::requests::session::SessionTurnDiffSummaryQuery;
 use core_wire::responses::session::SessionTurnDiffSummaryResponse200;
 
+/// `GET /session/{sessionID}/turn-diffs/summary` — Get turn diff summaries (lightweight metadata without hunks).
 pub const SESSION_TURN_DIFF_SUMMARY: Contract = Contract {
     id: "session.turnDiffSummary",
     visibility: "internal",

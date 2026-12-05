@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::insights::InsightsGenerateBody;
 use core_wire::responses::insights::InsightsGenerateResponse200;
 
+/// `POST /insights/generate` — Generate insights report from session data.
 pub const INSIGHTS_GENERATE: Contract = Contract {
     id: "insights.generate",
     visibility: "internal",

@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionGoalActionPath;
 use core_wire::requests::session::SessionGoalActionQuery;
 use core_wire::responses::session::SessionGoalActionResponse200;
 
+/// `POST /session/{sessionID}/goal` — Execute goal action (show/set/budget/pause/resume/clear).
 pub const SESSION_GOAL_ACTION: Contract = Contract {
     id: "session.goal.action",
     visibility: "internal",

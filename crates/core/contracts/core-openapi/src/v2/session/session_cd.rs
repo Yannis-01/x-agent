@@ -3,6 +3,7 @@ use core_wire::requests::session::SessionCdBody;
 use core_wire::requests::session::SessionCdPath;
 use core_wire::responses::session::SessionCdResponse200;
 
+/// `POST /session/{sessionID}/cd` — 切换工作目录。
 pub const SESSION_CD: Contract = Contract {
     id: "session.cd",
     visibility: "internal",

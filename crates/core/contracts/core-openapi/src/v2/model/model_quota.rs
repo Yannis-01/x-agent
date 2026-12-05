@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::model::ModelQuotaPath;
 use core_wire::responses::model::ModelQuotaResponse200;
 
+/// `GET /model/{modelId}/quota` — 获取模型 token 额度信息。
 pub const MODEL_QUOTA: Contract = Contract {
     id: "model.quota",
     visibility: "internal",

@@ -3,6 +3,7 @@ use core_wire::requests::session::ReviewRuleCreateBody;
 use core_wire::requests::session::ReviewRuleCreatePath;
 use core_wire::responses::session::ReviewRuleCreateResponse200;
 
+/// `POST /session/{sessionID}/review-rules` — Create review rules from spec file (runAgent LLM query).
 pub const REVIEW_RULE_CREATE: Contract = Contract {
     id: "review.rule.create",
     visibility: "internal",

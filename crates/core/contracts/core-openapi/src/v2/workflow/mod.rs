@@ -12,6 +12,7 @@ mod workflow_skip_agent;
 pub use workflow_skip_agent::WORKFLOW_SKIP_AGENT;
 mod workflow_retry_agent;
 pub use workflow_retry_agent::WORKFLOW_RETRY_AGENT;
+/// V2 契约目录收录的工作流模板与运行管理操作。
 pub const CONTRACTS: &[&crate::Contract] = &[
     &WORKFLOW_TEMPLATES,
     &WORKFLOW_LIST,

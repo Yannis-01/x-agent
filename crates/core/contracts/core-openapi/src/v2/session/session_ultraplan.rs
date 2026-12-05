@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionUltraplanPath;
 use core_wire::requests::session::SessionUltraplanQuery;
 use core_wire::responses::session::SessionUltraplanResponse200;
 
+/// `POST /session/{sessionID}/ultraplan` — Run ultraplan for the session.
 pub const SESSION_ULTRAPLAN: Contract = Contract {
     id: "session.ultraplan",
     visibility: "internal",

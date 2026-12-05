@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::team::TeamMemberTerminatePath;
 use core_wire::responses::team::TeamMemberTerminateResponse200;
 
+/// `DELETE /team/{teamName}/members/{memberName}` — 强制终止 teammate。
 pub const TEAM_MEMBER_TERMINATE: Contract = Contract {
     id: "team.member.terminate",
     visibility: "internal",

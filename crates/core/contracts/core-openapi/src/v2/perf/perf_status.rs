@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::perf::PerfStatusResponse200;
 
+/// `GET /perf/status` — 获取性能监控状态。
 pub const PERF_STATUS: Contract = Contract {
     id: "perf.status",
     visibility: "internal",

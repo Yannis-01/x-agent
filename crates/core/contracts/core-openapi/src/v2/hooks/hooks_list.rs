@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::hooks::HooksListQuery;
 use core_wire::responses::hooks::HooksListResponse200;
 
+/// `GET /hooks` — 列出所有 hook 配置。
 pub const HOOKS_LIST: Contract = Contract {
     id: "hooks.list",
     visibility: "internal",

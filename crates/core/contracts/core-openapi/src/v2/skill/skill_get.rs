@@ -3,6 +3,7 @@ use core_wire::requests::skill::SkillGetPath;
 use core_wire::requests::skill::SkillGetQuery;
 use core_wire::responses::skill::SkillGetResponse200;
 
+/// `GET /skill/{name}` — 获取 skill 详情。
 pub const SKILL_GET: Contract = Contract {
     id: "skill.get",
     visibility: "internal",

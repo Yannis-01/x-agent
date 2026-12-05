@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::agent::AgentUpdateBody;
 use core_wire::responses::agent::AgentUpdateResponse200;
 
+/// `POST /agent/update` — Update custom agent configuration.
 pub const AGENT_UPDATE: Contract = Contract {
     id: "agent.update",
     visibility: "internal",

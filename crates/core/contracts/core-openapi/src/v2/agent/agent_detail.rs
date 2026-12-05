@@ -3,6 +3,7 @@ use core_wire::requests::agent::AgentDetailPath;
 use core_wire::requests::agent::AgentDetailQuery;
 use core_wire::responses::agent::AgentDetailResponse200;
 
+/// `GET /agent/{agentId}/detail` — 获取指定 Agent 完整详情。
 pub const AGENT_DETAIL: Contract = Contract {
     id: "agent.detail",
     visibility: "internal",

@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::workflow::WorkflowListQuery;
 use core_wire::responses::workflow::WorkflowListResponse200;
 
+/// `GET /workflow/list` — 列出工作流运行历史。
 pub const WORKFLOW_LIST: Contract = Contract {
     id: "workflow.list",
     visibility: "internal",

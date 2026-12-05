@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::assets::AssetsFromOcScanResponse200;
 
+/// `POST /assets/from-oc/scan` — Scan OpenCode assets for migration.
 pub const ASSETS_FROM_OC_SCAN: Contract = Contract {
     id: "assets.from_oc_scan",
     visibility: "internal",

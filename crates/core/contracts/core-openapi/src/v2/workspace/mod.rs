@@ -8,6 +8,7 @@ mod workspaces_trust_get;
 pub use workspaces_trust_get::WORKSPACES_TRUST_GET;
 mod workspaces_trust_set;
 pub use workspaces_trust_set::WORKSPACES_TRUST_SET;
+/// V2 契约目录收录的工作区操作。
 pub const CONTRACTS: &[&crate::Contract] = &[
     &WORKSPACES_CREATE,
     &WORKSPACES_LIST,

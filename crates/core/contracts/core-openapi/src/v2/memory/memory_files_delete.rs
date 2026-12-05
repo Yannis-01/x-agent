@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::memory::MemoryFilesDeleteBody;
 use core_wire::responses::memory::MemoryFilesDeleteResponse200;
 
+/// `DELETE /memory/files` — Delete a memory file.
 pub const MEMORY_FILES_DELETE: Contract = Contract {
     id: "memory.files.delete",
     visibility: "internal",

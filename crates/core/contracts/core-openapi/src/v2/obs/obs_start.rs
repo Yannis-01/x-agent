@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::obs::ObsStartBody;
 use core_wire::responses::obs::ObsStartResponse200;
 
+/// `POST /obs/start` — Start obs observability service.
 pub const OBS_START: Contract = Contract {
     id: "obs.start",
     visibility: "internal",

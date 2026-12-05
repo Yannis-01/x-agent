@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::component::ComponentListQuery;
 use core_wire::responses::component::ComponentListResponse200;
 
+/// `GET /components` — List all component declarations with installation status.
 pub const COMPONENT_LIST: Contract = Contract {
     id: "component.list",
     visibility: "internal",

@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::session::SessionHistoryQuery;
 use core_wire::responses::session::SessionHistoryResponse200;
 
+/// `GET /session/history` — Get input history (timestamped prompts) for a project directory.
 pub const SESSION_HISTORY: Contract = Contract {
     id: "session.history",
     visibility: "internal",

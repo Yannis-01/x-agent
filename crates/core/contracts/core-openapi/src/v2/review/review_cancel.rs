@@ -3,6 +3,7 @@ use core_wire::requests::review::ReviewCancelBody;
 use core_wire::requests::review::ReviewCancelPath;
 use core_wire::responses::review::ReviewCancelResponse200;
 
+/// `POST /session/{sessionID}/review/{reviewId}/cancel` — Cancel a running review.
 pub const REVIEW_CANCEL: Contract = Contract {
     id: "review.cancel",
     visibility: "internal",

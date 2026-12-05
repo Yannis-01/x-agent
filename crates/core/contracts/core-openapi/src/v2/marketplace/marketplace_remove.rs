@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::marketplace::MarketplaceRemovePath;
 use core_wire::responses::marketplace::MarketplaceRemoveResponse200;
 
+/// `DELETE /marketplaces/{marketplaceName}` — 移除市场源。
 pub const MARKETPLACE_REMOVE: Contract = Contract {
     id: "marketplace.remove",
     visibility: "internal",

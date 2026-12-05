@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::workflow::WorkflowRetryAgentPath;
 use core_wire::responses::workflow::WorkflowRetryAgentResponse200;
 
+/// `POST /workflow/{runId}/agents/{agentId}/retry` — 重试工作流中的指定 Agent。
 pub const WORKFLOW_RETRY_AGENT: Contract = Contract {
     id: "workflow.retryAgent",
     visibility: "internal",

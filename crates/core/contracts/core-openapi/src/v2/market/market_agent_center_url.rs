@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::market::MarketAgentCenterUrlResponse200;
 
+/// `GET /market/agent-center-url` — 获取 AgentCenter 门户 URL。
 pub const MARKET_AGENT_CENTER_URL: Contract = Contract {
     id: "market.agent-center-url",
     visibility: "internal",

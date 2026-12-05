@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::marketplace::MarketplaceDetailPath;
 use core_wire::responses::marketplace::MarketplaceDetailResponse200;
 
+/// `GET /marketplaces/{marketplaceName}` — 获取单个市场详情（含插件精简列表）。
 pub const MARKETPLACE_DETAIL: Contract = Contract {
     id: "marketplace.detail",
     visibility: "internal",

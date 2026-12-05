@@ -3,6 +3,7 @@ use core_wire::requests::session::SessionSubagentRecoveryListPath;
 use core_wire::requests::session::SessionSubagentRecoveryListQuery;
 use core_wire::responses::session::SessionSubagentRecoveryListResponse200;
 
+/// `GET /session/{sessionID}/subagent-recovery/candidates` — Scan for recoverable subagent candidates.
 pub const SESSION_SUBAGENT_RECOVERY_LIST: Contract = Contract {
     id: "session.subagent_recovery_list",
     visibility: "internal",

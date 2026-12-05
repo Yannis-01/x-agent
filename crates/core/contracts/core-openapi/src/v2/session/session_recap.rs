@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionRecapPath;
 use core_wire::requests::session::SessionRecapQuery;
 use core_wire::responses::session::SessionRecapResponse200;
 
+/// `POST /session/{sessionID}/recap` — Generate session recap.
 pub const SESSION_RECAP: Contract = Contract {
     id: "session.recap",
     visibility: "internal",

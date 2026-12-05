@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::permission::PermissionBlacklistResponse200;
 
+/// `GET /permission/blacklist` — 获取企业脱敏黑名单。
 pub const PERMISSION_BLACKLIST: Contract = Contract {
     id: "permission.blacklist",
     visibility: "internal",

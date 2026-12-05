@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::web::WebStartBody;
 use core_wire::responses::web::WebStartResponse200;
 
+/// `POST /web/start` — Start web service.
 pub const WEB_START: Contract = Contract {
     id: "web.start",
     visibility: "internal",

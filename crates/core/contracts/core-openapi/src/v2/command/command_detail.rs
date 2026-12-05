@@ -3,6 +3,7 @@ use core_wire::requests::command::CommandDetailPath;
 use core_wire::requests::command::CommandDetailQuery;
 use core_wire::responses::command::CommandDetailResponse200;
 
+/// `GET /command/{commandId}/detail` — Get command detail.
 pub const COMMAND_DETAIL: Contract = Contract {
     id: "command.detail",
     visibility: "internal",

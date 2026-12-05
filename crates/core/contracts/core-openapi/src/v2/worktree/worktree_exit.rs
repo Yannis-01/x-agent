@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::worktree::WorktreeExitBody;
 use core_wire::responses::worktree::WorktreeExitResponse200;
 
+/// `POST /worktree/exit` — 退出 worktree 会话，支持 keep（保留）和 remove（删除）两种模式。
 pub const WORKTREE_EXIT: Contract = Contract {
     id: "worktree.exit",
     visibility: "internal",

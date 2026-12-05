@@ -3,6 +3,7 @@ use core_wire::requests::agent::AgentDeleteBody;
 use core_wire::requests::agent::AgentDeleteQuery;
 use core_wire::responses::agent::AgentDeleteResponse200;
 
+/// `POST /agent/delete` — Delete custom agent.
 pub const AGENT_DELETE: Contract = Contract {
     id: "agent.delete",
     visibility: "internal",

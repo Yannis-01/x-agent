@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::log::LogUploadBody;
 use core_wire::responses::log::LogUploadResponse200;
 
+/// `POST /log/upload` — Upload session runtime logs.
 pub const LOG_UPLOAD: Contract = Contract {
     id: "log.upload",
     visibility: "internal",

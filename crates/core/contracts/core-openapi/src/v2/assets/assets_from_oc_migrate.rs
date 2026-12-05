@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::assets::AssetsFromOcMigrateBody;
 use core_wire::responses::assets::AssetsFromOcMigrateResponse200;
 
+/// `POST /assets/from-oc/migrate` — Migrate OpenCode assets with user decisions.
 pub const ASSETS_FROM_OC_MIGRATE: Contract = Contract {
     id: "assets.from_oc_migrate",
     visibility: "internal",

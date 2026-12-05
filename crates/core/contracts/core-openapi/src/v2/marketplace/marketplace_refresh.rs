@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::marketplace::MarketplaceRefreshPath;
 use core_wire::responses::marketplace::MarketplaceRefreshResponse200;
 
+/// `POST /marketplaces/{marketplaceName}/refresh` — 刷新市场源。
 pub const MARKETPLACE_REFRESH: Contract = Contract {
     id: "marketplace.refresh",
     visibility: "internal",

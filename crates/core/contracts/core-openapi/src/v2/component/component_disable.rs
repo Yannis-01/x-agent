@@ -3,6 +3,7 @@ use core_wire::requests::component::ComponentDisableBody;
 use core_wire::requests::component::ComponentDisableQuery;
 use core_wire::responses::component::ComponentDisableResponse200;
 
+/// `POST /components/disable` — Disable a component.
 pub const COMPONENT_DISABLE: Contract = Contract {
     id: "component.disable",
     visibility: "internal",

@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::session::ReviewRuleDeletePath;
 use core_wire::responses::session::ReviewRuleDeleteResponse200;
 
+/// `DELETE /session/{sessionID}/review-rules/{ruleSetId}` — Delete project review rule set.
 pub const REVIEW_RULE_DELETE: Contract = Contract {
     id: "review.rule.delete",
     visibility: "internal",

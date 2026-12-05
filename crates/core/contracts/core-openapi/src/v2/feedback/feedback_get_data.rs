@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::feedback::FeedbackGetDataQuery;
 use core_wire::responses::feedback::FeedbackGetDataResponse200;
 
+/// `GET /feedback` — Get feedback data for client (env info + log zip + URL constants).
 pub const FEEDBACK_GET_DATA: Contract = Contract {
     id: "feedback.getData",
     visibility: "internal",

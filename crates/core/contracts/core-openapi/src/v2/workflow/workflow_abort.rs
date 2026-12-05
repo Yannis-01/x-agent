@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::workflow::WorkflowAbortPath;
 use core_wire::responses::workflow::WorkflowAbortResponse200;
 
+/// `POST /workflow/{runId}/abort` — 终止运行中的工作流。
 pub const WORKFLOW_ABORT: Contract = Contract {
     id: "workflow.abort",
     visibility: "internal",

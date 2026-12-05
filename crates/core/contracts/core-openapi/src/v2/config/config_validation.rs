@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::config::ConfigValidationResponse200;
 
+/// `GET /config/validation` — Get settings validation errors.
 pub const CONFIG_VALIDATION: Contract = Contract {
     id: "config.validation",
     visibility: "internal",

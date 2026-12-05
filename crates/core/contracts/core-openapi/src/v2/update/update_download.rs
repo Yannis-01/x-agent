@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::events::update::UpdateDownloadEvent200TextEventStream;
 use core_wire::requests::update::UpdateDownloadBody;
 
+/// `POST /update/download` — 下载安装包（SSE 流式返回下载进度）。
 pub const UPDATE_DOWNLOAD: Contract = Contract {
     id: "update.download",
     visibility: "internal",

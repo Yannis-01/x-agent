@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::auth::AuthCliV3PermissionResponse200;
 
+/// `GET /auth/cli-v3-permission` — Query CLI v3 usage permission.
 pub const AUTH_CLI_V3_PERMISSION: Contract = Contract {
     id: "auth.cli_v3_permission",
     visibility: "internal",

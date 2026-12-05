@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::market::MarketPackagesInstallBody;
 use core_wire::responses::market::MarketPackagesInstallResponse200;
 
+/// `POST /market/packages/install` — 安装指定插件包。
 pub const MARKET_PACKAGES_INSTALL: Contract = Contract {
     id: "market.packages.install",
     visibility: "internal",

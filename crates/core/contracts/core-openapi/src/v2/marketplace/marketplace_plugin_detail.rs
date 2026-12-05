@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::marketplace::MarketplacePluginDetailPath;
 use core_wire::responses::marketplace::MarketplacePluginDetailResponse200;
 
+/// `GET /marketplaces/{marketplaceName}/plugins/{pluginName}` — 获取市场内单个插件详情。
 pub const MARKETPLACE_PLUGIN_DETAIL: Contract = Contract {
     id: "marketplace.plugin.detail",
     visibility: "internal",

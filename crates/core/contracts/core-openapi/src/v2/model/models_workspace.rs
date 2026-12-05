@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::model::ModelsWorkspaceQuery;
 use core_wire::responses::model::ModelsWorkspaceResponse200;
 
+/// `GET /model/workspace` — 获取工作空间模型拦截状态。
 pub const MODELS_WORKSPACE: Contract = Contract {
     id: "models.workspace",
     visibility: "internal",

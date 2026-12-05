@@ -3,6 +3,7 @@ use core_wire::requests::session::CommitCommandBody;
 use core_wire::requests::session::CommitCommandPath;
 use core_wire::responses::session::CommitCommandResponse200;
 
+/// `POST /session/{sessionID}/commit` — Execute /commit command (rule management or build commit prompt).
 pub const COMMIT_COMMAND: Contract = Contract {
     id: "commit.command",
     visibility: "internal",

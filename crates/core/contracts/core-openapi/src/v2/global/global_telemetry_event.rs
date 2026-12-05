@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::global::GlobalTelemetryEventBody;
 use core_wire::responses::global::GlobalTelemetryEventResponse200;
 
+/// `POST /global/telemetry-event` — Log a telemetry event from TUI side.
 pub const GLOBAL_TELEMETRY_EVENT: Contract = Contract {
     id: "global.telemetryEvent",
     visibility: "internal",

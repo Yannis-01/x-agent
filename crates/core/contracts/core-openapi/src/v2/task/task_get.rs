@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::task::TaskGetPath;
 use core_wire::responses::task::TaskGetResponse200;
 
+/// `GET /task/{taskId}` — 获取任务详情。
 pub const TASK_GET: Contract = Contract {
     id: "task.get",
     visibility: "internal",

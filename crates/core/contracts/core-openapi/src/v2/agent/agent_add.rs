@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::agent::AgentAddBody;
 use core_wire::responses::agent::AgentAddResponse200;
 
+/// `POST /agent/add` — 从 AI 应用市场安装 Agent。
 pub const AGENT_ADD: Contract = Contract {
     id: "agent.add",
     visibility: "internal",

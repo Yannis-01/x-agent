@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::perf::PerfHotspotsQuery;
 use core_wire::responses::perf::PerfHotspotsResponse200;
 
+/// `GET /perf/hotspots` — 查询性能热点。
 pub const PERF_HOTSPOTS: Contract = Contract {
     id: "perf.hotspots",
     visibility: "internal",

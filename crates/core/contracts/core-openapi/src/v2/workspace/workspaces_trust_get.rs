@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::workspace::WorkspacesTrustGetPath;
 use core_wire::responses::workspace::WorkspacesTrustGetResponse200;
 
+/// `GET /workspaces/{workspaceId}/trust` — Get workspace trust state and security risk assessment.
 pub const WORKSPACES_TRUST_GET: Contract = Contract {
     id: "workspaces.trust.get",
     visibility: "internal",

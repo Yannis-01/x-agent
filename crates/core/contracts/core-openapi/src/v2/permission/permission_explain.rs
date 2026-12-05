@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::permission::PermissionExplainPath;
 use core_wire::responses::permission::PermissionExplainResponse200;
 
+/// `GET /permission/{requestID}/explain` — Explain permission request risk via LLM.
 pub const PERMISSION_EXPLAIN: Contract = Contract {
     id: "permission.explain",
     visibility: "internal",

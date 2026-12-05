@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::sandbox::SandboxSetBody;
 use core_wire::responses::sandbox::SandboxSetResponse200;
 
+/// `POST /sandbox/set` — Update sandbox basic config.
 pub const SANDBOX_SET: Contract = Contract {
     id: "sandbox.set",
     visibility: "internal",

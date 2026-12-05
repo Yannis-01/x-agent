@@ -3,6 +3,7 @@ use core_wire::requests::component::ComponentEnableBody;
 use core_wire::requests::component::ComponentEnableQuery;
 use core_wire::responses::component::ComponentEnableResponse200;
 
+/// `POST /components/enable` — Enable a component.
 pub const COMPONENT_ENABLE: Contract = Contract {
     id: "component.enable",
     visibility: "internal",

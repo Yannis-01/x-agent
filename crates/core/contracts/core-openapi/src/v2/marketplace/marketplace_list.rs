@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::marketplace::MarketplaceListResponse200;
 
+/// `GET /marketplaces` — 列出所有已注册的市场摘要。
 pub const MARKETPLACE_LIST: Contract = Contract {
     id: "marketplace.list",
     visibility: "internal",

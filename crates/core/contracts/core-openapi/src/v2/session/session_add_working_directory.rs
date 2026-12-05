@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionAddWorkingDirectoryPath;
 use core_wire::requests::session::SessionAddWorkingDirectoryQuery;
 use core_wire::responses::session::SessionAddWorkingDirectoryResponse200;
 
+/// `POST /session/{sessionID}/working-directory` — 添加额外工作目录。
 pub const SESSION_ADD_WORKING_DIRECTORY: Contract = Contract {
     id: "session.addWorkingDirectory",
     visibility: "internal",

@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::team::TeamListResponse200;
 
+/// `GET /team` — 获取当前活跃的 Team 列表及成员状态。
 pub const TEAM_LIST: Contract = Contract {
     id: "team.list",
     visibility: "internal",

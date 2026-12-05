@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::sandbox::SandboxSetupBody;
 use core_wire::responses::sandbox::SandboxSetupResponse200;
 
+/// `POST /sandbox/setup` — Run Windows sandbox setup (elevated/unelevated).
 pub const SANDBOX_SETUP: Contract = Contract {
     id: "sandbox.setup",
     visibility: "internal",

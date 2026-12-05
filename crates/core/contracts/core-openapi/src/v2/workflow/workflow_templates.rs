@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::workflow::WorkflowTemplatesQuery;
 use core_wire::responses::workflow::WorkflowTemplatesResponse200;
 
+/// `GET /workflow/templates` — 列出可用工作流模板。
 pub const WORKFLOW_TEMPLATES: Contract = Contract {
     id: "workflow.templates",
     visibility: "internal",

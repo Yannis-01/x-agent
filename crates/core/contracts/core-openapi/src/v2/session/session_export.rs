@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionExportPath;
 use core_wire::requests::session::SessionExportQuery;
 use core_wire::responses::session::SessionExportResponse200;
 
+/// `POST /session/{sessionID}/export` — Export session messages as plain text file.
 pub const SESSION_EXPORT: Contract = Contract {
     id: "session.export",
     visibility: "internal",

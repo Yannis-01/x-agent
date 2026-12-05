@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::global::GlobalOptimizePromptBody;
 use core_wire::responses::global::GlobalOptimizePromptResponse200;
 
+/// `POST /global/optimize-prompt` — Optimize a user prompt using AI.
 pub const GLOBAL_OPTIMIZE_PROMPT: Contract = Contract {
     id: "global.optimizePrompt",
     visibility: "internal",

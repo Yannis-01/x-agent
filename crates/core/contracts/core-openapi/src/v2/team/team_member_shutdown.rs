@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::team::TeamMemberShutdownPath;
 use core_wire::responses::team::TeamMemberShutdownResponse200;
 
+/// `POST /team/{teamName}/members/{memberName}/shutdown` — 向 teammate 发送优雅关闭请求。
 pub const TEAM_MEMBER_SHUTDOWN: Contract = Contract {
     id: "team.member.shutdown",
     visibility: "internal",

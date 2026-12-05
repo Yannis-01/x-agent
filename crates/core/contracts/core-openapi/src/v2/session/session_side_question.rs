@@ -3,6 +3,7 @@ use core_wire::requests::session::SessionSideQuestionBody;
 use core_wire::requests::session::SessionSideQuestionPath;
 use core_wire::responses::session::SessionSideQuestionResponse200;
 
+/// `POST /session/{sessionID}/side-question` — 切线提问——不切换上下文发送侧问题。
 pub const SESSION_SIDE_QUESTION: Contract = Contract {
     id: "session.side_question",
     visibility: "internal",

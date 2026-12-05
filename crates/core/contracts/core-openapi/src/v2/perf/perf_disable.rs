@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::perf::PerfDisableResponse200;
 
+/// `POST /perf/disable` — 关闭性能监控。
 pub const PERF_DISABLE: Contract = Contract {
     id: "perf.disable",
     visibility: "internal",

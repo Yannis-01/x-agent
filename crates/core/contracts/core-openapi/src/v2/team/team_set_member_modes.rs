@@ -3,6 +3,7 @@ use core_wire::requests::team::TeamSetMemberModesBody;
 use core_wire::requests::team::TeamSetMemberModesPath;
 use core_wire::responses::team::TeamSetMemberModesResponse200;
 
+/// `PUT /team/{teamName}/members/modes` — 批量设置 teammate 的权限模式。
 pub const TEAM_SET_MEMBER_MODES: Contract = Contract {
     id: "team.set_member_modes",
     visibility: "internal",

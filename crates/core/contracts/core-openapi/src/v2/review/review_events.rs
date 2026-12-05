@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::events::review::ReviewEventsEvent200TextEventStream;
 use core_wire::requests::review::ReviewEventsPath;
 
+/// `GET /session/{sessionID}/review/{reviewId}/events` — Subscribe to review progress SSE stream.
 pub const REVIEW_EVENTS: Contract = Contract {
     id: "review.events",
     visibility: "internal",

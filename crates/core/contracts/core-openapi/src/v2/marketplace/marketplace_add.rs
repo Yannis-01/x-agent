@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::marketplace::MarketplaceAddBody;
 use core_wire::responses::marketplace::MarketplaceAddResponse200;
 
+/// `POST /marketplaces` — 添加市场源。
 pub const MARKETPLACE_ADD: Contract = Contract {
     id: "marketplace.add",
     visibility: "internal",

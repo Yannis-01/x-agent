@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::perf::PerfTimelineQuery;
 use core_wire::responses::perf::PerfTimelineResponse200;
 
+/// `GET /perf/timeline` — 查询性能事件时间线。
 pub const PERF_TIMELINE: Contract = Contract {
     id: "perf.timeline",
     visibility: "internal",

@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionResumeSubagentPath;
 use core_wire::requests::session::SessionResumeSubagentQuery;
 use core_wire::responses::session::SessionResumeSubagentResponse200;
 
+/// `POST /session/{sessionID}/subagent-recovery` — Execute subagent recovery.
 pub const SESSION_RESUME_SUBAGENT: Contract = Contract {
     id: "session.resumeSubagent",
     visibility: "internal",

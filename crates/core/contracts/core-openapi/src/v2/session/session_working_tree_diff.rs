@@ -3,6 +3,7 @@ use core_wire::requests::session::SessionWorkingTreeDiffPath;
 use core_wire::requests::session::SessionWorkingTreeDiffQuery;
 use core_wire::responses::session::SessionWorkingTreeDiffResponse200;
 
+/// `GET /session/{sessionID}/working-tree-diff` — Get working tree diff (uncommitted changes with structured hunks).
 pub const SESSION_WORKING_TREE_DIFF: Contract = Contract {
     id: "session.workingTreeDiff",
     visibility: "internal",

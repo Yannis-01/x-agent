@@ -4,6 +4,7 @@ use core_wire::requests::review::ReviewLocalReviewPath;
 use core_wire::requests::review::ReviewLocalReviewQuery;
 use core_wire::responses::review::ReviewLocalReviewResponse200;
 
+/// `POST /session/{sessionID}/review` — Run local code review (async — returns reviewId immediately).
 pub const REVIEW_LOCAL_REVIEW: Contract = Contract {
     id: "review.local_review",
     visibility: "internal",

@@ -3,6 +3,7 @@ use core_wire::requests::mcp::McpElicitationReplyBody;
 use core_wire::requests::mcp::McpElicitationReplyPath;
 use core_wire::responses::mcp::McpElicitationReplyResponse200;
 
+/// `POST /mcp/{name}/elicitation/reply` — 回复 MCP elicitation 请求。
 pub const MCP_ELICITATION_REPLY: Contract = Contract {
     id: "mcp.elicitation.reply",
     visibility: "internal",

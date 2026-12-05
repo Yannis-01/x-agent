@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::workflow::WorkflowSkipAgentPath;
 use core_wire::responses::workflow::WorkflowSkipAgentResponse200;
 
+/// `POST /workflow/{runId}/agents/{agentId}/skip` — 跳过工作流中的指定 Agent。
 pub const WORKFLOW_SKIP_AGENT: Contract = Contract {
     id: "workflow.skipAgent",
     visibility: "internal",

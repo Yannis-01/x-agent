@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::agent::AgentCreateBody;
 use core_wire::responses::agent::AgentCreateResponse200;
 
+/// `POST /agent/create` — Create custom agent.
 pub const AGENT_CREATE: Contract = Contract {
     id: "agent.create",
     visibility: "internal",

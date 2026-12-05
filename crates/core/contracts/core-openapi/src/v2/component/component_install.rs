@@ -3,6 +3,7 @@ use core_wire::requests::component::ComponentInstallBody;
 use core_wire::requests::component::ComponentInstallQuery;
 use core_wire::responses::component::ComponentInstallResponse200;
 
+/// `POST /components/install` — Batch install/upgrade/downgrade components.
 pub const COMPONENT_INSTALL: Contract = Contract {
     id: "component.install",
     visibility: "internal",

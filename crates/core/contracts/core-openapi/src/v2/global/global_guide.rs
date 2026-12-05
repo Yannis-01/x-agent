@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::global::GlobalGuideBody;
 use core_wire::responses::global::GlobalGuideResponse200;
 
+/// `POST /global/guide` — Generate a guidance prompt for the user's question.
 pub const GLOBAL_GUIDE: Contract = Contract {
     id: "global.guide",
     visibility: "internal",

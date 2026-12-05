@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::session::SessionSuggestionPath;
 use core_wire::responses::session::SessionSuggestionResponse200;
 
+/// `POST /session/{sessionID}/suggestion` — 基于会话上下文生成下一条输入建议。
 pub const SESSION_SUGGESTION: Contract = Contract {
     id: "session.suggestion",
     visibility: "internal",

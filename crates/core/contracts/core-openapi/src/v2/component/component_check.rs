@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::component::ComponentCheckQuery;
 use core_wire::responses::component::ComponentCheckResponse200;
 
+/// `GET /components/check` — Check and install built-in extension component updates.
 pub const COMPONENT_CHECK: Contract = Contract {
     id: "component.check",
     visibility: "internal",

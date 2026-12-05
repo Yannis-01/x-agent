@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::task::TaskListQuery;
 use core_wire::responses::task::TaskListResponse200;
 
+/// `GET /task` — 列出运行时任务。
 pub const TASK_LIST: Contract = Contract {
     id: "task.list",
     visibility: "internal",

@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::auth::AuthLogoutResponse200;
 
+/// `POST /auth/logout` — Logout and clear auth data.
 pub const AUTH_LOGOUT: Contract = Contract {
     id: "auth.logout",
     visibility: "internal",

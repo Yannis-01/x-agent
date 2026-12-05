@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::update::UpdateCheckResponse200;
 
+/// `GET /update/check` — 检查是否有新版本可用。
 pub const UPDATE_CHECK: Contract = Contract {
     id: "update.check",
     visibility: "internal",

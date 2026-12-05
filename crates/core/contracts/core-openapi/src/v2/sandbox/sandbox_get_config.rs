@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::sandbox::SandboxGetConfigResponse200;
 
+/// `GET /sandbox/config` — Get sandbox config and status.
 pub const SANDBOX_GET_CONFIG: Contract = Contract {
     id: "sandbox.getConfig",
     visibility: "internal",

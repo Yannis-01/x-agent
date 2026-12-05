@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::task::TaskCancelPath;
 use core_wire::responses::task::TaskCancelResponse200;
 
+/// `POST /task/{taskId}/cancel` — 取消任务。
 pub const TASK_CANCEL: Contract = Contract {
     id: "task.cancel",
     visibility: "internal",

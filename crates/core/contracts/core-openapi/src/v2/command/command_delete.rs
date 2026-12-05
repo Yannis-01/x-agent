@@ -3,6 +3,7 @@ use core_wire::requests::command::CommandDeletePath;
 use core_wire::requests::command::CommandDeleteQuery;
 use core_wire::responses::command::CommandDeleteResponse200;
 
+/// `DELETE /command/{commandId}` — Delete command.
 pub const COMMAND_DELETE: Contract = Contract {
     id: "command.delete",
     visibility: "internal",

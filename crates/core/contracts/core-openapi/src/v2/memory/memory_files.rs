@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::memory::MemoryFilesQuery;
 use core_wire::responses::memory::MemoryFilesResponse200;
 
+/// `GET /memory/files` — List memory files for a directory.
 pub const MEMORY_FILES: Contract = Contract {
     id: "memory.files",
     visibility: "internal",

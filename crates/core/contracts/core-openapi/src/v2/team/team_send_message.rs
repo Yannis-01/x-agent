@@ -3,6 +3,7 @@ use core_wire::requests::team::TeamSendMessageBody;
 use core_wire::requests::team::TeamSendMessagePath;
 use core_wire::responses::team::TeamSendMessageResponse200;
 
+/// `POST /team/{teamName}/messages` — 向 teammate 发送文本消息。
 pub const TEAM_SEND_MESSAGE: Contract = Contract {
     id: "team.sendMessage",
     visibility: "internal",

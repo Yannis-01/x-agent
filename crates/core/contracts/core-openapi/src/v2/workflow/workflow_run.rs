@@ -3,6 +3,7 @@ use core_wire::requests::workflow::WorkflowRunBody;
 use core_wire::requests::workflow::WorkflowRunPath;
 use core_wire::responses::workflow::WorkflowRunResponse200;
 
+/// `POST /workflow/{workflowName}/run` — 运行指定工作流。
 pub const WORKFLOW_RUN: Contract = Contract {
     id: "workflow.run",
     visibility: "internal",

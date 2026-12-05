@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionRemoveDirectoryPath;
 use core_wire::requests::session::SessionRemoveDirectoryQuery;
 use core_wire::responses::session::SessionRemoveDirectoryResponse200;
 
+/// `DELETE /session/{sessionID}/working-directory` — 删除额外工作目录。
 pub const SESSION_REMOVE_DIRECTORY: Contract = Contract {
     id: "session.remove_directory",
     visibility: "internal",

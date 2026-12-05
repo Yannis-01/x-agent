@@ -3,6 +3,7 @@ use core_wire::requests::workflow::WorkflowGetInstancePath;
 use core_wire::requests::workflow::WorkflowGetInstanceQuery;
 use core_wire::responses::workflow::WorkflowGetInstanceResponse200;
 
+/// `GET /workflow/{runId}` — 获取工作流运行详情。
 pub const WORKFLOW_GET_INSTANCE: Contract = Contract {
     id: "workflow.getInstance",
     visibility: "internal",

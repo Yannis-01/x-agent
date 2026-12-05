@@ -1,6 +1,7 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::responses::feed::FeedListResponse200;
 
+/// `GET /feed` — List feed items.
 pub const FEED_LIST: Contract = Contract {
     id: "feed.list",
     visibility: "internal",

@@ -3,6 +3,7 @@ use core_wire::requests::session::ReviewRuleListPath;
 use core_wire::requests::session::ReviewRuleListQuery;
 use core_wire::responses::session::ReviewRuleListResponse200;
 
+/// `GET /session/{sessionID}/review-rules` — List review rule sets.
 pub const REVIEW_RULE_LIST: Contract = Contract {
     id: "review.rule.list",
     visibility: "internal",

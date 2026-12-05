@@ -4,6 +4,7 @@ use core_wire::requests::session::SessionStatuslinePath;
 use core_wire::requests::session::SessionStatuslineQuery;
 use core_wire::responses::session::SessionStatuslineResponse200;
 
+/// `POST /session/{sessionID}/statusline` — 执行 statusLine 命令并返回 stdout。
 pub const SESSION_STATUSLINE: Contract = Contract {
     id: "session.statusline",
     visibility: "internal",

@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::update::UpdateInstallBody;
 use core_wire::responses::update::UpdateInstallResponse200;
 
+/// `POST /update/install` — 启动安装器（安装会替换当前进程，普通 JSON 响应）。
 pub const UPDATE_INSTALL: Contract = Contract {
     id: "update.install",
     visibility: "internal",

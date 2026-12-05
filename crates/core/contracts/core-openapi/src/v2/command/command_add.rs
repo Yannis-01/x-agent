@@ -2,6 +2,7 @@ use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::requests::command::CommandAddBody;
 use core_wire::responses::command::CommandAddResponse200;
 
+/// `POST /command/add` — Install command from AI Market.
 pub const COMMAND_ADD: Contract = Contract {
     id: "command.add",
     visibility: "internal",
