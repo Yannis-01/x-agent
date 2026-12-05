@@ -91,12 +91,10 @@ pub(super) async fn append_completed_block(
     sessions: Option<&ServiceRef<SessionService>>,
     session_id: &SessionId,
     block: &ContentBlock,
-    model_message_id: Option<&str>,
 ) -> Result<(), String> {
-    let (Some(sessions), Some(mut message)) = (sessions, block_message(block)) else {
+    let (Some(sessions), Some(message)) = (sessions, block_message(block)) else {
         return Ok(());
     };
-    message.model_response_id = model_message_id.map(str::to_owned);
     append_message(sessions, session_id, message).await
 }
 

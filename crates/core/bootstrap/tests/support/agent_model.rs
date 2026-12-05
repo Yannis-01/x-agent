@@ -1,56 +1,12 @@
-use cordis_rs::{Plugin, PluginRunContext, Service};
-use core_contracts::{CallContext, CancellationToken, ModelRouteScope};
+use core_contracts::CancellationToken;
 use futures_util::{StreamExt, stream};
-use model_access_contracts::{
-    inference::*,
-    services::{LlmRuntimeBinder, LlmRuntimeService},
-};
+use model_access_contracts::inference::*;
 use std::{
-    convert::Infallible,
-    io,
     num::NonZeroU32,
     sync::{Arc, Mutex},
 };
 
 pub struct TestModel<F>(pub F);
-
-impl<F> LlmRuntimeBinder for TestModel<F>
-where
-    F: Fn(AdapterCall) -> ChunkStream + Clone + Send + Sync + 'static,
-{
-    fn bind<'a>(
-        &'a self,
-        _: CallContext,
-        _: Option<&'a ModelRouteScope>,
-    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
-        Ok(Box::new(Self(self.0.clone())))
-    }
-}
-
-impl<F> Plugin for TestModel<F>
-where
-    F: Fn(AdapterCall) -> ChunkStream + Clone + Send + Sync + 'static,
-{
-    type Config = ();
-    type Input = ();
-    type PrepareError = Infallible;
-    type ApplyError = io::Error;
-
-    fn name(&self) -> &str {
-        LlmRuntimeService::NAME
-    }
-
-    fn prepare(&self, (): ()) -> Result<(), Infallible> {
-        Ok(())
-    }
-
-    async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
-        context
-            .provide(Arc::new(LlmRuntimeService::new(Self(self.0.clone()))))
-            .map_err(io::Error::other)?;
-        Ok(())
-    }
-}
 
 struct AgentModelBackend<F>(Mutex<Option<F>>);
 

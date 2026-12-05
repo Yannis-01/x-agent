@@ -33,19 +33,19 @@ Cordis 按 Rust 服务类型匹配依赖。目录推理的调用方须注入上�
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CallContext, ModelRouteScope};
 use core_runtime_services::llm::LlmRuntimeService;
-use model_access_contracts::inference::{ChunkStream, CoreError, ModelRequest};
+use model_access_contracts::inference::{AdapterCall, ChunkStream, CoreError};
 
 async fn stream_model(
     context: &PluginRunContext,
     call_context: CallContext,
     routes: Option<ModelRouteScope>,
-    input: ModelRequest,
+    input: AdapterCall,
 ) -> Result<ChunkStream, Box<dyn std::error::Error + Send + Sync>> {
     let service = context.get::<LlmRuntimeService>()?;
     let chunks = service.call_async(|service, _| async move {
         let runtime = service.bind(call_context, routes.as_ref())?;
         let prepared = runtime.prepare_call(None, Some(input.signal.clone())).await?;
-        Ok::<_, CoreError>(prepared.stream_request(input))
+        Ok::<_, CoreError>(prepared.stream(input))
     }).await??;
     Ok(chunks)
 }
@@ -53,34 +53,34 @@ async fn stream_model(
 
 `CallContext` 由可信宿主认证并授权，`turn_id` 须留空。工作区调用须传入与调用主体和工作区一致的 `ModelRouteScope`。已接纳的正式 Turn 由调度器提供绑定本轮模型的 `LlmRuntimeApi`。
 
-拿到 `LlmRuntimeApi` 后，调用方先通过 `prepare_call` 绑定模型并传入 `CallControls`，再将 `ModelRequest` 交给 `PreparedCall`。
+拿到 `LlmRuntimeApi` 后，调用方先通过 `prepare_call` 绑定模型并传入 `CallControls`，再将 `AdapterCall` 交给 `PreparedCall`。
 
 | 调用方式 | 返回内容 | 使用场景 |
 | --- | --- | --- |
-| `PreparedCall::complete_request(ModelRequest).await` | 聚合的终态或失败 | 权限模式的辅助判断等一次性推理 |
-| `PreparedCall::stream_request(ModelRequest)` | 逐块读取增量与 `Finish` 终态 | AgentLoop 等流式用例 |
+| `PreparedCall::complete(AdapterCall).await` | 聚合的终态或失败 | 权限模式的辅助判断等一次性推理 |
+| `PreparedCall::stream(AdapterCall)` | 逐块读取增量与 `Finish` 终态 | AgentLoop 等流式用例 |
 
-每个 `PreparedCall` 只有一次分发资格。`complete_request` 内部消费同一条流直到收到 `Finish`。旧的 `stream(AdapterCall)` 和 `complete(AdapterCall)` 继续提供兼容入口，并共用同一次分发资格。上下文模块通过 `model_context_window` 读取实际模型、总窗口和已声明的输入、输出上限。
+每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。两个入口共用同一次分发资格。上下文模块通过 `model_context_window` 读取实际模型、总窗口和已声明的输入、输出上限。
 
-流式调用从 `BlockStart` 的 `BlockHeader.message_id` 读取当前模型回复的 ID，并按 `block_index` 归集 `TextDelta` 和 `BlockCompleted`。`BlockCompleted` 只携带块索引和完成的内容。成功的 `Finish` 返回同一个 `ModelReply.message_id`，非流式 `complete_request` 直接返回本次调用的这个 `ModelReply`。新试次若对调用方可见，会用新流头切换回复 ID。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
+流式调用从 `BlockStart` 的 `BlockHeader.message_id` 读取当前模型回复的 ID，并按 `block_index` 归集 `TextDelta` 和 `BlockCompleted`。`BlockCompleted` 只携带块索引和完成的内容。成功的 `Finish` 返回同一个 `ModelReply.message_id`，非流式 `complete` 直接返回本次调用的这个 `ModelReply`。新试次若对调用方可见，会用新流头切换回复 ID。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
 
 ### 参数与返回值
 
 | 方法 | 参数 | 返回值 |
 | --- | --- | --- |
 | `prepare_call(options, signal).await` | `options` 可指定 `target` 和控制项覆盖。省略时使用当前作用域的默认值。`signal` 是可选的附加取消令牌 | `Ok(PreparedCall)` 携带已绑定的模型信息和重试提示。`Err(CoreError)` 表示准备失败。此步完成选模和绑定 |
-| `prepared.stream_request(input)` | `input` 是本次的 `ModelRequest` | `ChunkStream` 按需返回增量及唯一的 `Finish(Result<ModelReply, CallFailure>)`。开始轮询时才尝试分发，流在终态后结束 |
-| `prepared.complete_request(input).await` | 与 `stream_request` 相同的 `ModelRequest` | `Ok(ModelReply)` 携带回复 ID、完整内容、停止原因及用量。`Err(CallFailure)` 携带失败类别和已知用量。仅返回终态 |
+| `prepared.stream(input)` | `input` 是本次的 `AdapterCall` | `ChunkStream` 按需返回增量及唯一的 `Finish(Result<ModelReply, CallFailure>)`。开始轮询时才尝试分发，流在终态后结束 |
+| `prepared.complete(input).await` | 与 `stream` 相同的 `AdapterCall` | `Ok(ModelReply)` 携带回复 ID、完整内容、停止原因及用量。`Err(CallFailure)` 携带失败类别和已知用量。仅返回终态 |
 
 `ModelTargetOptions.route` 是接入 ID，对应 `ModelRef.provider_id`。例如两个接入都注册了 `org/model`，传 `route: Some("gateway-a".into())` 搭配 `model_id: Some("org/model".into())` 即选中 `gateway-a` 下的模型。目录调用仅传 `model_id` 时，该 ID 须在可见接入中唯一。仅传 `route` 时，它须匹配当前模型的接入。已绑定的正式 Turn 使用本轮模型，`target` 留 `None`。
 
-`PrepareCallOptions.controls` 可整体省略。需要调整控制项时，从 `CallControls::default()` 开始赋值。`temperature`、`top_p`、`max_output_tokens_override` 和 `effort_value` 优先于 `AdapterCall.params` 中的对应值。
+`PrepareCallOptions.controls` 可整体省略。需要调整控制项时，从 `CallControls::default()` 开始赋值。`temperature`、`top_p`、`max_output_tokens_override` 和 `effort_value` 均通过准备阶段传入。
 
 - `stop` 接收非空的文本序列列表，如 `Some(vec!["<END>".into()])`。内置 `openai-chat` 将它发送给上游，所选模型也须支持停止序列。当前 Core 的其他路由在准备阶段返回 `STOP_SEQUENCES_UNSUPPORTED`。
 - 显式指定 `tool_choice` 或 `output_format` 时，当前 Core 在准备阶段分别返回 `TOOL_CHOICE_UNSUPPORTED` 或 `OUTPUT_FORMAT_UNSUPPORTED`。
 - 两个提示缓存开关、`transport` 和 `speed` 保留为兼容字段。Core 公开推理入口收到非默认值时会发出 `control.degraded`。Provider 专用参数由该接入的配置和 codec 明确接收及编码。
 
-`ModelRequest` 由调用方提供下列字段。`ModelRequest::new` 接收消息和取消令牌，其他字段可按需赋值。
+`AdapterCall` 携带本次请求的内容、元数据和分发约束。
 
 | 字段 | 用途 |
 | --- | --- |
@@ -105,8 +105,8 @@ async fn stream_model(
 ```rust
 use core_contracts::CancellationToken;
 use model_access_contracts::inference::{
-    AdapterMessage, CallBudget, CallControls, CallFailure, CallPurpose,
-    CoreError, LlmRuntimeApi, MessageContent, ModelReply, ModelRequest, ModelTargetOptions,
+    AdapterCall, AdapterMessage, CallBudget, CallControls, CallFailure, CallPurpose,
+    CoreError, LlmRuntimeApi, MessageContent, ModelReply, ModelTargetOptions,
     PrepareCallOptions, Role,
 };
 use std::{num::NonZeroU32, time::Instant};
@@ -134,13 +134,17 @@ async fn ask_for_assistance(
         .await
         .map_err(AuxiliaryError::Prepare)?;
 
-    let mut request = ModelRequest::new(
-        vec![AdapterMessage { role: Role::User, content: MessageContent::Text(input) }],
+    let request = AdapterCall {
+        messages: vec![AdapterMessage { role: Role::User, content: MessageContent::Text(input) }],
+        system: vec![],
+        tools: vec![],
+        metadata: Default::default(),
+        purpose: CallPurpose::Auxiliary,
+        budget: Some(CallBudget { max_attempts: NonZeroU32::MIN, deadline }),
+        task_budget: None,
         signal,
-    );
-    request.purpose = CallPurpose::Auxiliary;
-    request.budget = Some(CallBudget { max_attempts: NonZeroU32::MIN, deadline });
-    prepared.complete_request(request).await.map_err(AuxiliaryError::Call)
+    };
+    prepared.complete(request).await.map_err(AuxiliaryError::Call)
 }
 ```
 

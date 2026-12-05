@@ -3,8 +3,8 @@
 use crate::CustomModels;
 use core_contracts::{CancellationToken, ModelProviderInfo, PublicModelError};
 use model_access_contracts::inference::{
-    AdapterMessage, CallControls, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
-    MessageContent, ModelRequest, ModelTargetOptions, PrepareCallOptions, Role,
+    AdapterCall, AdapterMessage, CallControls, CallPurpose, ContentBlock, CoreError, LlmRuntimeApi,
+    MessageContent, ModelTargetOptions, PrepareCallOptions, Role,
 };
 use std::time::{Duration, Instant};
 
@@ -66,15 +66,20 @@ impl CustomModels {
             )
             .await
             .map_err(|_| ProbeError::Failed("model is unavailable"))?;
-        let mut input = ModelRequest::new(
-            vec![AdapterMessage {
+        let input = AdapterCall {
+            messages: vec![AdapterMessage {
                 role: Role::User,
                 content: MessageContent::Text("Say 'Hello!' in exactly one word.".into()),
             }],
-            CancellationToken::new(),
-        );
-        input.purpose = CallPurpose::Probe;
-        let reply = prepared.complete_request(input).await.map_err(|error| {
+            system: Vec::new(),
+            tools: Vec::new(),
+            metadata: Default::default(),
+            purpose: CallPurpose::Probe,
+            budget: None,
+            task_budget: None,
+            signal: CancellationToken::new(),
+        };
+        let reply = prepared.complete(input).await.map_err(|error| {
             ProbeError::CallFailed(error.into_kernel_failure().to_public_error())
         })?;
         match reply.content.as_slice() {

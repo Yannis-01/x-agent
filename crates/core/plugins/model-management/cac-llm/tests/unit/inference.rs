@@ -1,6 +1,6 @@
 use super::*;
 use core_contracts::{ModelAdapter, ModelChunkStream, ModelProviderInfo, ModelUsage};
-use model_access_contracts::inference::{AdapterMessage, CallMetadata, CallParams};
+use model_access_contracts::inference::{AdapterMessage, CallMetadata};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CODECS: CodecRegistry = CodecRegistry {
@@ -75,7 +75,6 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     let prepared = bound.prepare_call(None, None).await.unwrap();
     let mut input = call(1);
     input.purpose = CallPurpose::Primary;
-    input.params.max_tokens = Some(11);
     let mut stream = prepared.stream(input);
     let Some(Chunk::BlockStart(header)) = stream.next().await else {
         panic!("expected an upstream message header");
@@ -241,7 +240,6 @@ fn call(input_token_count: u64) -> AdapterCall {
         }],
         system: vec![],
         tools: vec![],
-        params: CallParams::default(),
         metadata,
         purpose: CallPurpose::Primary,
         budget: None,
@@ -346,6 +344,7 @@ fn chat_codec_encodes_custom_tool_history() {
             model: "org/model".into(),
             capabilities: Arc::new(ModelCapabilities::default()),
             controls: CallControls::default(),
+            max_output_tokens: None,
         })
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&wire.body).unwrap();

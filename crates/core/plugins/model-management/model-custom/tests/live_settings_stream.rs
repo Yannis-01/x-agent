@@ -11,8 +11,8 @@ use core_contracts::{
 use core_runtime_services::llm::LlmRuntimeService;
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, CancellationToken, Chunk, ContentBlock,
-    MessageContent, Role, StopReason,
+    AdapterCall, AdapterMessage, CallControls, CallPurpose, CancellationToken, Chunk, ContentBlock,
+    MessageContent, PrepareCallOptions, Role, StopReason,
 };
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use std::{
@@ -78,6 +78,8 @@ async fn settings_model_streams_through_published_service() {
         panic!("unexpected chunks: {chunks:?}");
     };
     assert_eq!(header.model_request_id.as_deref(), Some("fixture-request"));
+    assert!(header.message_id.is_some());
+    assert_eq!(header.message_id, reply.message_id);
     assert_eq!(header.resolved_model_id, FIXTURE_MODEL);
     assert_eq!((first.as_str(), second.as_str()), ("Hel", "lo"));
     assert!(matches!(block, ContentBlock::Text { text, .. } if text == "Hello"));
@@ -187,10 +189,19 @@ async fn stream_registered_model(
             None,
         )
         .expect("could not bind LlmRuntimeService");
-    let prepared = llm.prepare_call(None, None).await.unwrap();
+    let mut controls = CallControls::default();
+    controls.max_output_tokens_override = Some(256);
+    let prepared = llm
+        .prepare_call(
+            Some(PrepareCallOptions {
+                target: None,
+                controls: Some(controls),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
     assert_eq!(prepared.model_info.model, model);
-    let mut params = CallParams::default();
-    params.max_tokens = Some(256);
     let chunks = prepared
         .stream(AdapterCall {
             messages: vec![AdapterMessage {
@@ -199,7 +210,6 @@ async fn stream_registered_model(
             }],
             system: Vec::new(),
             tools: Vec::new(),
-            params,
             metadata: Default::default(),
             purpose: CallPurpose::Primary,
             budget: None,

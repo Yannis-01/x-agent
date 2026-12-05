@@ -761,8 +761,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             assert!(
                 matches!(&call.messages[0].content, api::MessageContent::Text(text) if text == "hello")
             );
-            assert_eq!(call.params.temperature, Some(0.25));
-            assert_eq!(call.params.top_p, Some(0.75));
+            assert_eq!(context.controls.temperature, Some(0.25));
+            assert_eq!(context.controls.top_p, Some(0.75));
             assert!(call.tools.is_empty());
             let body = json!({ "target": context.model });
             Ok(api::EncodedRequest {
@@ -1213,7 +1213,7 @@ fn timed_sse<const N: usize>(
 
 #[tokio::test]
 async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() {
-    use model_access_contracts::inference::{CallControls, CallParams};
+    use model_access_contracts::inference::CallControls;
     use model_providers_contracts::model_defaults::ReasoningEffort;
 
     let messages = [KernelMessage::User("hello".to_owned())];
@@ -1253,10 +1253,6 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
             assert!(body.get("max_tokens").is_none());
             assert!(body.get("stop").is_none());
         }
-        let mut params = CallParams::default();
-        params.temperature = Some(0.4);
-        params.top_p = Some(0.7);
-        params.max_tokens = Some(96);
         let mut controls = CallControls::default();
         controls.temperature = Some(0.5);
         controls.top_p = Some(0.6);
@@ -1265,10 +1261,10 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
             controls.stop = Some(vec!["<END>".into(), "<DONE>".into()]);
         }
         for (controls, temperature, top_p, output_tokens) in [
-            (CallControls::default(), 0.4, 0.7, 96),
+            (CallControls::default(), 0.3, 0.8, 64),
             (controls, 0.5, 0.6, 104),
         ] {
-            let body = RequestOverrides::from_call(&controls, &params, None)
+            let body = RequestOverrides::from_call(&controls, None)
                 .scope(async { model.encode(&request, ResponseFormat::EventStream) })
                 .await
                 .unwrap();
@@ -1326,7 +1322,7 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
     use axum::{Json, Router, routing::post};
     use core_contracts::{ModelProviderInfo, ModelRef};
     use model_access_contracts::inference::{
-        AdapterCall, AdapterMessage, CallControls, CallMetadata, CallParams, CallPurpose,
+        AdapterCall, AdapterMessage, CallControls, CallMetadata, CallPurpose,
         ContentBlock, LlmRuntimeApi, MessageContent, PrepareCallOptions, Role, ToolSchema,
     };
     use std::collections::BTreeMap;
@@ -1429,7 +1425,6 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
             eager_input_streaming: None,
             strict: None,
         }],
-        params: CallParams::default(),
         metadata: CallMetadata::default(),
         purpose: CallPurpose::Primary,
         budget: None,

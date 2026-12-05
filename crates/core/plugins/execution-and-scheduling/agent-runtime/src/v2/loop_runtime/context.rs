@@ -3,14 +3,14 @@
 use super::StopState;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
-use model_access_contracts::inference::{AdapterMessage, ContentBlock, ModelRequest};
+use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
 use std::sync::{Arc, Mutex};
 
 /// 本轮摘要及阶段之间传递的内部数据。
 #[derive(Default)]
 pub(super) struct CurrentTurn {
     pub(super) summary: TurnSummary,
-    pub(super) request: Option<ModelRequest>,
+    pub(super) request: Option<AdapterCall>,
     pub(super) model_content: Vec<ContentBlock>,
     pub(super) tool_calls: Vec<ContentBlock>,
 }

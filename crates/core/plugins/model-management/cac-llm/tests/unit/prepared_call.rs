@@ -1,7 +1,7 @@
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
     AdapterCall, BlockHeader, CallPurpose, CancellationToken, Chunk, ChunkStream,
-    INVALID_PREPARED_CALL, ModelCapabilities, ModelInfo, ModelRef, ModelReply, ModelRequest,
+    INVALID_PREPARED_CALL, ModelCapabilities, ModelInfo, ModelRef, ModelReply,
     ModelUsage, PreparedCall, RetryHint, StopReason,
 };
 use std::{
@@ -14,7 +14,6 @@ fn input() -> AdapterCall {
         messages: Vec::new(),
         system: Vec::new(),
         tools: Vec::new(),
-        params: Default::default(),
         metadata: Default::default(),
         purpose: CallPurpose::Primary,
         budget: None,
@@ -60,9 +59,7 @@ async fn concurrent_dispatch_attempts_share_one_use() {
         }
     });
     let (left, right) = std::thread::scope(|scope| {
-        let left = scope.spawn(|| {
-            prepared.stream_request(ModelRequest::new(Vec::new(), CancellationToken::new()))
-        });
+        let left = scope.spawn(|| prepared.stream(input()));
         let right = scope.spawn(|| prepared.stream(input()));
         (left.join().unwrap(), right.join().unwrap())
     });
@@ -95,11 +92,11 @@ async fn concurrent_dispatch_attempts_share_one_use() {
 #[tokio::test]
 async fn cancelled_request_cannot_reach_dispatch() {
     let prepared = prepared(|_| panic!("cancelled call must not dispatch"));
-    let input = ModelRequest::new(Vec::new(), CancellationToken::new());
+    let input = input();
     input.signal.cancel();
     assert_eq!(
         prepared
-            .complete_request(input)
+            .complete(input)
             .await
             .unwrap_err()
             .to_public_error()
@@ -141,7 +138,7 @@ async fn first_content_has_a_header_and_success_reuses_its_message_id() {
         ]))
     });
     let chunks = call
-        .stream_request(ModelRequest::new(Vec::new(), CancellationToken::new()))
+        .stream(input())
         .collect::<Vec<_>>()
         .await;
     let [
@@ -159,15 +156,14 @@ async fn first_content_has_a_header_and_success_reuses_its_message_id() {
 #[tokio::test]
 async fn complete_assigns_a_fresh_message_id_to_each_terminal_only_reply() {
     let dispatch = |_| -> ChunkStream { Box::pin(stream::iter([success()])) };
-    let request = || ModelRequest::new(Vec::new(), CancellationToken::new());
     let first = prepared(dispatch)
-        .complete_request(request())
+        .complete(input())
         .await
         .unwrap()
         .message_id
         .unwrap();
     let second = prepared(dispatch)
-        .complete_request(request())
+        .complete(input())
         .await
         .unwrap()
         .message_id
