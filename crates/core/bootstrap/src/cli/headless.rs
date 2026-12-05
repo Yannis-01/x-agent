@@ -5,17 +5,10 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_cli_headless_commands::{HeadlessOutcome, HeadlessRequest};
-use codeagent_plugin_permission::contracts::permission::{
-    EvaluationScope, ManageSessionPermissionMode, ModeSelection,
-};
-use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, sync::oneshot};
-
-/// 无头模式没有审批交互通道，会话默认跳过审批；规则里的显式拒绝仍然生效。
-const HEADLESS_PERMISSION_MODE: &str = "bypassPermissions";
 
 /// What the service start hands to the headless run.
 pub(super) struct Hook {
@@ -35,7 +28,7 @@ pub(super) async fn drive(
 ) {
     let outcome = match wait_for_listener(address).await {
         Ok(()) => match wait_for_runtime(&context).await {
-            Ok(runtime) => run_prompt(&runtime, &sessions, &context, &hook.request).await,
+            Ok(runtime) => run_prompt(&runtime, &sessions, &hook.request).await,
             Err(error) => Err(error),
         },
         Err(error) => Err(error),
@@ -85,16 +78,12 @@ async fn wait_for_runtime(
 async fn run_prompt(
     runtime: &cordis_rs::ServiceRef<AgentRuntimeService>,
     sessions: &cordis_rs::ServiceRef<SessionService>,
-    context: &cordis_rs::Context,
     request: &HeadlessRequest,
 ) -> io::Result<HeadlessOutcome> {
     // 每次运行先经会话服务创建新会话，提示词之间互不影响；会话 ID 的生成规则归会话服务。
     let created = sessions
         .call_async(|service, _| async move {
-            service
-                .api
-                .create_session(CreateSessionParams::default())
-                .await
+            service.api.create_session(CreateSessionParams::default()).await
         })
         .await
         .map_err(|_| io::Error::other("the session service is not available"))?
@@ -102,28 +91,6 @@ async fn run_prompt(
             io::Error::other(format!("the session could not be created: {error:?}"))
         })?;
     let session = created.context.session_id;
-    // 无头模式没有审批交互通道：会话建立后切到 bypassPermissions，显式 Deny 仍然生效。
-    if let Ok(modes) = context.get::<SessionPermissionModeService>() {
-        let scope = EvaluationScope {
-            subject: "headless".into(),
-            workspace: None,
-            session: session.to_string(),
-        };
-        modes
-            .call_async(|service, _| async move {
-                service
-                    .set_session_permission_mode(ModeSelection::new(
-                        scope,
-                        HEADLESS_PERMISSION_MODE,
-                    ))
-                    .await
-            })
-            .await
-            .map_err(|error| io::Error::other(error.to_string()))?
-            .map_err(|error| {
-                io::Error::other(format!("headless permission mode failed: {error:?}"))
-            })?;
-    }
     // 选项只做转交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
     let mut options = AgentOptions::new(AgentId::new(session.as_str().to_owned()), "assistant");
     if let Some((provider, model)) = &request.model {

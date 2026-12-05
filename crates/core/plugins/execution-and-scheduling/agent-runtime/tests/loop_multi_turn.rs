@@ -264,6 +264,69 @@ async fn tool_policy_removes_git_bash_from_the_offered_tools() {
     assert_eq!(report.reply.as_deref(), Some("done"));
 }
 
+/// 上下文提供的工具清单按实例策略过滤：deny 的工具不下发，其余保留并补上内置 git-bash。
+#[tokio::test]
+async fn tool_policy_filters_the_tools_provided_by_the_context() {
+    let model = TestModel(|_| {
+        Ok(prepared(|call| {
+            let names: Vec<&str> = call.tools.iter().map(|tool| tool.name.as_str()).collect();
+            assert!(names.contains(&"Read"));
+            assert!(!names.contains(&"Glob"));
+            assert!(names.contains(&"git-bash"));
+            stream::iter([final_answer()]).boxed()
+        }))
+    });
+    let mut context = TestContext::default();
+    context.tools = vec![
+        model_access_contracts::inference::ToolSchema {
+            name: "Read".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        },
+        model_access_contracts::inference::ToolSchema {
+            name: "Glob".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        },
+    ];
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&runtime, context).await;
+    publish_model(&runtime, model).await;
+    let (plugin_ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<ContextService>()
+            .require::<LlmRuntimeService>(),
+    )
+    .await;
+    let mut agent_context =
+        agent_runtime_contracts::execution_and_scheduling::AgentContext::default();
+    agent_context.tool_policy = Some(ToolPolicy {
+        allow: None,
+        deny: vec!["Glob".into()],
+    });
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(LoopInput {
+            agent_context: Arc::new(agent_context),
+            ..input()
+        })
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+}
+
 /// 工具请求不可执行时仍然正常结算工具阶段。
 #[tokio::test]
 async fn rejected_tool_requests_are_recorded_for_the_turn() {

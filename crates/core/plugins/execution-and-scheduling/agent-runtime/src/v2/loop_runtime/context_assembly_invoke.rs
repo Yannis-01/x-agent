@@ -45,8 +45,8 @@ impl LoopEngine {
                 session_id, model, QuerySource(query_source.into()),
             ) => result?,
         };
-        let (mut messages, system) = if let Some(snapshot) = snapshot {
-            (snapshot.messages, snapshot.system)
+        let (mut messages, system, mut tools) = if let Some(snapshot) = snapshot {
+            (snapshot.messages, snapshot.system, snapshot.tools)
         } else {
             let system = (!agent.system_prompt.is_empty())
                 .then(|| SystemBlock {
@@ -55,9 +55,32 @@ impl LoopEngine {
                 })
                 .into_iter()
                 .collect();
-            (Vec::new(), system)
+            (Vec::new(), system, Vec::new())
         };
-        let tools = self.tool_schemas(ctx).await;
+        // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤并补上内置的 git-bash。
+        let policy = agent.tool_policy.as_ref();
+        tools.retain(|tool| {
+            policy.is_none_or(|policy| {
+                !policy.deny.iter().any(|denied| denied == &tool.name)
+                    && policy
+                        .allow
+                        .as_ref()
+                        .is_none_or(|allow| allow.iter().any(|allowed| allowed == &tool.name))
+            })
+        });
+        let git_bash_allowed = policy.is_none_or(|policy| {
+            !policy
+                .deny
+                .iter()
+                .any(|denied| denied == super::git_bash::NAME)
+                && policy.allow.as_ref().is_none_or(|allow| {
+                    allow.iter().any(|allowed| allowed == super::git_bash::NAME)
+                })
+        });
+        if git_bash_allowed {
+            tools.retain(|tool| tool.name != super::git_bash::NAME);
+            tools.push(super::git_bash::definition());
+        }
         let messages = ctx.request_messages.get_or_insert_with(|| {
             if messages.is_empty()
                 && let Some(history) = &self.conversation_history
