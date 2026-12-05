@@ -771,6 +771,7 @@ dependencies = [
  "getrandom 0.4.3",
  "hex",
  "http",
+ "http-body-util",
  "identity-and-credentials-contracts",
  "model-access-contracts",
  "opentelemetry",
