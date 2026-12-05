@@ -5,6 +5,11 @@ mod support;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_runtime_contracts::TurnAdmissionScope;
+use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageEvent, LoopStageNotification,
+};
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use context_management_contracts::BoxFuture;
@@ -35,7 +40,9 @@ use context_management_contracts::session_management::service::compact::{
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
+use core_contracts::{CancellationToken, ModelRef, ModelRole, ModelRouteScope, SessionId, TurnId};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
+use model_selection_contracts::services::ModelSelector;
 
 #[derive(Clone)]
 struct FakeMeter {
@@ -131,6 +138,82 @@ impl ContextTokenMeterApi for FakeMeter {
         _tools: Option<&ToolsContext>,
     ) -> Result<u64, CountTokensError> {
         Err(CountTokensError::ApiUnavailable)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct FakeSelector;
+
+impl ModelSelectionBackend for FakeSelector {
+    fn current(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<SessionModelChoice, ModelSelectionError> {
+        Ok(SessionModelChoice {
+            model: ModelRef {
+                provider_id: "test".to_owned(),
+                model_id: "model-a".to_owned(),
+            },
+            stored: None,
+            revision: None,
+        })
+    }
+
+    fn select_for_session(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+        _model: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        unimplemented!()
+    }
+
+    fn restore_default(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        unimplemented!()
+    }
+
+    fn resolve_role(
+        &self,
+        _role: ModelRole,
+        _session_id: Option<&str>,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        unimplemented!()
+    }
+
+    fn default_preference(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        unimplemented!()
+    }
+
+    fn set_default(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _model: Option<&ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        unimplemented!()
+    }
+
+    fn initial_model(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        unimplemented!()
+    }
+
+    fn initial_model_for(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _routes: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        unimplemented!()
     }
 }
 
@@ -270,6 +353,8 @@ async fn harness(
     let (runtime, root) = support::runtime();
     mount_meter(&root, tokens, window).await;
     let compact = mount_compact(&root, result).await;
+    mount_session(&root, "s").await;
+    mount_selector(&root).await;
     let warnings = mount_warning_listener(&root).await;
     let started = mount_started_listener(&root).await;
     let ended = mount_ended_listener(&root).await;
@@ -283,6 +368,29 @@ async fn harness(
         started,
         ended,
     }
+}
+
+async fn mount_session(root: &cordis_plugin_sdk::Context, session_id: &str) {
+    let session = support::FakeSession::new();
+    session.register(&SessionId::from(session_id));
+    root.plugin(support::FakeSessionPlugin, Arc::new(session))
+        .await
+        .unwrap();
+}
+
+async fn mount_selector(root: &cordis_plugin_sdk::Context) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.model-selector",
+            move |run: PluginRunContext, selector: Arc<ModelSelector>| async move {
+                run.provide(selector)?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        ModelSelector::new(FakeSelector),
+    )
+    .await
+    .unwrap();
 }
 
 async fn mount_meter(root: &cordis_plugin_sdk::Context, tokens: u64, window: u64) {
@@ -414,6 +522,32 @@ async fn mount_ended_listener(
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
     root.emit::<TurnStartEvent>(turn).unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+#[tokio::test]
+async fn loop_stage_turn_start_requests_compaction() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+
+    harness
+        .root
+        .emit::<LoopStageEvent>(LoopStageNotification {
+            session_id: session,
+            run_id: RunId::new("r"),
+            turn_id: Some(TurnId::new("r/1")),
+            stage: LoopStage::TurnStart,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert_eq!(
+        harness.compact.requests(),
+        vec![RequestRecord {
+            trigger: CompactTrigger::Auto,
+            model: "model-a".to_owned(),
+            instructions: None,
+        }]
+    );
 }
 
 #[tokio::test]

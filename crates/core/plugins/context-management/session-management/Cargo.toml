@@ -173,8 +173,8 @@
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
-[ "dependencies"."model-selection-storage" ]
-"path" = "../../../../common/model-selection-storage"
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
 
 [ "dependencies"."sdk-integration-contracts" ]
 "workspace" = true

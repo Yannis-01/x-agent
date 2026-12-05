@@ -1,4 +1,4 @@
-//! compact-auto：订阅 `turn.start`，做阈值触发与余量告警。
+//! compact-auto：订阅 `agent-runtime/loop-stage` 的 `TurnStart`，做阈值触发与余量告警。
 //!
 //! 触发方只经 compact 的 `request_compaction(trigger=Auto)` 入口启动压缩；压缩怎么压、
 //! 提交与事件编排都在 compact 主流程内完成。本插件只维护阈值、告警与 per-session 熔断。
@@ -7,20 +7,27 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_runtime_contracts::TurnAdmissionScope;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageNotification,
+};
 use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session_management::compact::{
     CompactRequest, CompactTrigger, CompactionCommitted, CompactionEndReason, CompactionEnded,
     CompactionFailure, CompactionStarted, TokenWarningState, TokenWarningStateChangedArgs,
 };
 use context_management_contracts::session_management::pending_deps::{
-    ToolsContext, TurnStartPayload,
+    QuerySource, ToolUseContext, ToolsContext, TurnStartPayload,
 };
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionEndedEvent, CompactionStartedEvent,
 };
 use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
-use core_contracts::SessionId;
+use core_contracts::{CancellationToken, SessionId};
+use model_access_contracts::ModelSelectionBackend;
+use model_selection_contracts::services::ModelSelector;
 use uuid::Uuid;
 
 use super::config::{
@@ -49,7 +56,7 @@ impl CompactAuto {
         }
     }
 
-    /// `turn.start` 订阅处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
+    /// 轮次开始处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
     pub async fn on_turn_start(&self, payload: TurnStartPayload) {
         let Some((tokens, window)) = self.measure(&payload) else {
             return;
@@ -77,6 +84,82 @@ impl CompactAuto {
         ) {
             self.start_compaction(payload, tokens).await;
         }
+    }
+
+    /// `LoopStageEvent` 的轮次开始入口：从运行事件补齐模型和会话消息后复用阈值逻辑。
+    pub async fn on_loop_stage(&self, payload: LoopStageNotification) {
+        if payload.stage != LoopStage::TurnStart {
+            return;
+        }
+        let Some(turn_id) = payload.turn_id else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_turn_start_without_turn_id"
+            );
+            return;
+        };
+        let Some(session) = self.run.get::<SessionService>().ok() else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_session_service_unavailable"
+            );
+            return;
+        };
+        let Some(messages) = session
+            .call(|service, _| service.api.get_session_messages(&payload.session_id, None))
+            .ok()
+            .and_then(Result::ok)
+            .map(|view| view.messages)
+        else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_session_messages_unavailable"
+            );
+            return;
+        };
+        let Some(selector) = self.run.get::<ModelSelector>().ok() else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_model_selector_unavailable"
+            );
+            return;
+        };
+        let Some(model) = selector
+            .call(|selector, _| {
+                selector.current(payload.session_id.as_str(), TurnAdmissionScope::Launcher)
+            })
+            .ok()
+            .and_then(Result::ok)
+            .map(|choice| choice.model)
+        else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_model_unavailable"
+            );
+            return;
+        };
+        self.on_turn_start(TurnStartPayload {
+            session_id: payload.session_id,
+            turn_id,
+            model,
+            input: String::new(),
+            tool_use_context: ToolUseContext {
+                // TODO: LoopStageNotification 暂不带本轮取消令牌；先使用独立令牌，
+                // 接入 Run 取消后再改为随 Turn 中止。
+                cancellation: CancellationToken::new(),
+                agent_id: None,
+            },
+            ide_selection: None,
+            queued_commands: Vec::new(),
+            messages,
+            query_source: QuerySource("agentloop".to_owned()),
+        })
+        .await;
     }
 
     fn should_skip(&self, payload: &TurnStartPayload) -> bool {
