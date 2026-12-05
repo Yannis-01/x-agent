@@ -253,7 +253,7 @@ async fn sdv_root_flag_can_carry_one_value() {
 async fn sdv_valued_root_flag_reads_its_options() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
-    let registry = registry(&root).await;
+    let _registry = registry(&root).await;
     let mut print = CommandSpec::flag("test.print", &["--print"], "Print a reply").with_positional(
         "prompt",
         "The prompt",
