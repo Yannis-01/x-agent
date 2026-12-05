@@ -256,6 +256,8 @@ async fn session_restored_event_does_not_write_static_sections() {
         session_id: session.clone(),
         source: SessionRestoreSource::Open,
         title: "(session)".into(),
+        cwd: Default::default(),
+        created_at: None,
     })
     .await
     .unwrap();

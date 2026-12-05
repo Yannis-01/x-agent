@@ -40,7 +40,9 @@ async fn second_submission_restores_closed_session_history() {
 
     let session_id = &id;
     context
-        .call_async(|service, _| async move { service.api.create_session_context(session_id).await })
+        .call_async(
+            |service, _| async move { service.api.create_session_context(session_id).await },
+        )
         .await
         .unwrap()
         .unwrap();
@@ -61,7 +63,11 @@ async fn second_submission_restores_closed_session_history() {
         .unwrap()
         .unwrap();
     session
-        .append_message(&id, support::user_message("second", "second question"), None)
+        .append_message(
+            &id,
+            support::user_message("second", "second question"),
+            None,
+        )
         .await
         .unwrap();
     let request = handle
@@ -220,6 +226,8 @@ async fn session_events_register_sessions_for_recovery() {
         session_id: restored.clone(),
         source: SessionRestoreSource::Open,
         title: "(session)".into(),
+        cwd: Default::default(),
+        created_at: None,
     })
     .unwrap();
     wait_registered(&context, &restored).await;

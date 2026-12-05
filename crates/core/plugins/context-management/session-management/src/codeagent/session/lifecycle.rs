@@ -261,13 +261,13 @@ impl Session {
         if let Some(existing) = self.register(entry)? {
             return Ok(existing);
         }
-        // 恢复通知带上会话当前的标题，与 `get_session` 用同一条标题回退链。在开启新的元数据
-        // 代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按默认标题处理。
-        let title = self
-            .get_session(session_id)
-            .await
-            .ok()
-            .and_then(|session| session.title)
+        // 恢复通知带上会话当前的标题、工作目录和创建时刻，与 `get_session` 用同一条标题回退
+        // 链。在开启新的元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按
+        // 默认标题处理。
+        let session = self.get_session(session_id).await.ok();
+        let title = session
+            .as_ref()
+            .and_then(|session| session.title.clone())
             .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
@@ -279,6 +279,10 @@ impl Session {
                 session_id: session_id.clone(),
                 source: SessionRestoreSource::Open,
                 title,
+                cwd: context.cwd.clone(),
+                created_at: session
+                    .as_ref()
+                    .and_then(|session| session.info.time.created),
             });
         Ok(SessionHandle {
             context,
