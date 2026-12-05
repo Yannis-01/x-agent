@@ -245,7 +245,6 @@ pub use provider_observation::{
     StoredProviderConfigBinding,
 };
 pub use session_catalog::SessionCatalogEntry;
-pub use session_create::SessionCreate;
 pub use session_deletion::{
     SessionArtifact, SessionDeletion, SessionDeletionPreview, SessionDeletionReceipt,
     SqliteSessionDeletionStore,

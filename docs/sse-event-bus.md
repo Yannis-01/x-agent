@@ -82,9 +82,11 @@ SQLite 检查游标是否保留与读取后续事件必须处于同一读事务�
 
 实例数据为 `{id, sourceID, sourceSequence, type, properties}`；全局数据为 `{directory, payload:实例数据}`。properties 保留 sessionID、可选 parentSessionID 及源头业务上下文。只有 durable 帧写 SSE `id:`，增量与传输信号均不写。
 
-全局白名单仅含 `session.created`、`session.updated`、`session.archived`、`session.restored`、`session.deleted`、`server.instance.disposed`。缺目录的业务事件不得借进程事件豁免传播。
+全局白名单仅含 `session.created`、`session.updated`、`session.archived`、`session.restored`、`session.deleted`、`session.next.deleted`、`server.instance.disposed`。缺目录的业务事件不得借进程事件豁免传播。
 
 会话删除事务清除持久 SSE 副本和旧来源，生成最小删除通知；发布删除通知时清除该会话缓存。失效来源不能由在途重试重新持久化。绑定会话不存在或被隔离后终止连接。
+
+会话关闭（`session/next/closed`）对客户端产生 `session.deleted`：关闭后会话不再可用，沿用它兼容既有客户端。会话删除（`session/next/deleted`）产生 `session.next.deleted`。两者都只带会话 ID。
 
 ## 6. 执行、容量与生命周期
 

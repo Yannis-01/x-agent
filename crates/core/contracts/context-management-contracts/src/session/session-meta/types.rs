@@ -110,7 +110,7 @@ pub struct DeleteSessionMetaParams {
 #[derive(Clone, Debug, Serialize)]
 #[serde(tag = "kind")]
 pub enum MetaError {
-    /// `session.meta.change.pre` 的订阅方拦截了本次变更。
+    /// `pre/session-meta-change` 的订阅方拦截了本次变更。
     Rejected {
         plugin_name: String,
         name: String,

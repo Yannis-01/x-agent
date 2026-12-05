@@ -1,10 +1,19 @@
 use super::*;
 
 #[test]
-fn default_session_id_has_timestamp_and_six_char_suffix() {
-    let id = generate_session_id(1_735_670_000_000, 0x0123_4567_89ab_cdef);
-    assert_eq!(id.as_str(), "session-1735670000000-012345");
-    assert_eq!(random_suffix(u128::MAX).len(), 6);
+fn default_session_id_is_a_lowercase_hyphenated_uuid() {
+    let id = generate_session_id(0x0123_4567_89ab_cdef);
+    assert_eq!(id.as_str(), "00000000-0000-4000-8123-456789abcdef");
+}
+
+#[test]
+fn default_session_id_is_uuid_v4_for_any_random_value() {
+    for random in [0, u128::MAX, 0x0123_4567_89ab_cdef, new_random()] {
+        let id = generate_session_id(random);
+        let uuid = Uuid::parse_str(id.as_str()).unwrap();
+        assert_eq!(uuid.get_version_num(), 4, "{id}");
+        assert_eq!(uuid.get_variant(), Variant::RFC4122, "{id}");
+    }
 }
 
 #[test]

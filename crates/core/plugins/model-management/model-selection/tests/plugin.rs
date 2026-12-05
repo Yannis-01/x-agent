@@ -1,7 +1,6 @@
 use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use codeagent_plugin_session_management::storage::SqliteStore;
-use context_management_contracts::{SessionCreateCommand, SessionCreator};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::ModelRef;
 use model_access_contracts::{
@@ -47,11 +46,9 @@ fn model_ref(provider_id: &str, model_id: &str) -> ModelRef {
 }
 
 fn create_session(store: &SqliteStore, session_id: &str, initial_model: &ModelRef) {
-    let id = session_id.into();
-    let command = SessionCreateCommand::new(&id, None)
-        .unwrap()
-        .with_initial_model(initial_model);
-    SessionCreator::create_session(store, command).unwrap();
+    store
+        .create_local_session_with_model(session_id, Some(initial_model))
+        .unwrap();
 }
 
 #[tokio::test]

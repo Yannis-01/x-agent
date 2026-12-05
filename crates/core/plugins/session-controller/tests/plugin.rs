@@ -10,6 +10,17 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
 };
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
+use context_management_contracts::CancellationToken;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::session::SessionApi;
+use context_management_contracts::session::{
+    AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
+    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
+    MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
+    ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
+    SessionLogEntry, SessionResponse,
+};
+use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
     FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
     sdk::PropertyContextExt,
@@ -174,7 +185,178 @@ impl Plugin for Dependencies {
             api: Box::new(runtime.clone()),
         }))
         .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SessionService {
+            api: Box::new(NoSessions),
+        }))
+        .map_err(io::Error::other)?;
         Ok(())
+    }
+}
+
+/// 会话服务的替身：这里的请求不经过会话接口，所有操作一律报会话不存在。
+struct NoSessions;
+
+impl SessionApi for NoSessions {
+    fn create_session(
+        &self,
+        _params: CreateSessionParams,
+    ) -> BoxFuture<'_, Result<SessionHandle, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _cwd: Option<std::path::PathBuf>,
+    ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn change_cwd(
+        &self,
+        _session_id: &SessionId,
+        _target_dir: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn list_sessions(
+        &self,
+        _params: ListSessionsParams,
+    ) -> BoxFuture<'_, Result<Vec<SessionResponse>, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn get_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn agentic_session_search<'a>(
+        &'a self,
+        _query: &'a str,
+        _logs: &'a [SessionLogEntry],
+        _signal: Option<CancellationToken>,
+    ) -> BoxFuture<'a, Result<Vec<SessionLogEntry>, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn check_cross_project_resume(
+        &self,
+        _session_id: &SessionId,
+        _new_cwd: &std::path::Path,
+    ) -> Result<CrossProjectResumeResult, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _filename: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ExportResponse, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn get_session_messages(
+        &self,
+        _session_id: &SessionId,
+        _revision: Option<&MessageRevision>,
+    ) -> Result<MessageView, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn append_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _message: Message,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
+        Box::pin(async {
+            Err(AppendMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn replace_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _range: MessageRange,
+        _messages: Vec<Message>,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
+        Box::pin(async {
+            Err(ReplaceMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn insert_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _before_message_id: Option<MessageId>,
+        _messages: Vec<Message>,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
+        Box::pin(async {
+            Err(InsertMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn delete_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _range: MessageRange,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
+        Box::pin(async {
+            Err(DeleteMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn rewind_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _message_id: MessageId,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
+        Box::pin(async {
+            Err(RewindMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn reset_messages<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
+        Box::pin(async { Err(ResetMessagesError(MessageWriteError::SessionNotFound)) })
     }
 }
 

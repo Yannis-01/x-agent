@@ -137,7 +137,10 @@ fn results_without_text_use_a_fixed_description() {
         let message = tool_result_message("call_1", &result);
 
         // `content` 是 JSON 值，字符串会带上 JSON 的引号。
-        assert_eq!(describe_result(&message), [format!("call_1:\"{text}\":true")]);
+        assert_eq!(
+            describe_result(&message),
+            [format!("call_1:\"{text}\":true")]
+        );
     }
 }
 

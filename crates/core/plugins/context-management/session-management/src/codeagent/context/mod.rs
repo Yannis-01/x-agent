@@ -30,7 +30,6 @@ use context_management_contracts::context::{
     PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
     SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::{ToolDefinition, ToolsContext};
@@ -40,6 +39,7 @@ use context_management_contracts::session::{
     MessageRole, MessageView, SessionError,
 };
 use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext, Service, ServiceLookupError};
+use core_contracts::ModelRef;
 
 fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, ServiceLookupError> {
     let service = run.get::<S>()?;
@@ -92,6 +92,12 @@ impl Context {
     /// 由会话创建/恢复事件通知本入口重建登记表。
     pub fn register_session(&self, session_id: &SessionId) {
         self.inner.registered().insert(session_id.clone());
+    }
+
+    /// 撤销会话的上下文登记：会话关闭后它不再可读，下次使用时经
+    /// [`ContextApi::create_session_context`] 恢复。
+    pub fn unregister_session(&self, session_id: &SessionId) {
+        self.inner.registered().remove(session_id);
     }
 
     /// 当前代次的上下文访问句柄：`Context` 的无状态克隆。
@@ -216,22 +222,31 @@ impl ContextApi for Context {
             if inner.registered().contains(session_id) {
                 return Err(ViewError::SessionAlreadyExists);
             }
-            let params = CreateSessionParams {
-                session_id: Some(session_id.clone()),
-                ..Default::default()
-            };
-            inner
-                .session
-                .api
-                .create_session(params)
-                .await
-                .map_err(|error| {
-                    // 重复创建是调用方可判定的状态，其余会话错误归为内部错误。
-                    match error {
-                        SessionError::AlreadyExists => ViewError::SessionAlreadyExists,
-                        error => ViewError::Internal(format!("{error:?}")),
-                    }
-                })?;
+            // 会话已存在（仍在会话插件内存里，或已落盘但被回收、进程重启后尚未加载）时恢复它：
+            // 新建会给同一份转录再追加一条 init 条目，并且看不到此前已落盘的消息。
+            match inner.session.api.open_session(session_id, None).await {
+                Ok(_) => {}
+                // 会话不存在：交给新建。
+                Err(SessionError::NotFound) => {
+                    let params = CreateSessionParams {
+                        session_id: Some(session_id.clone()),
+                        ..Default::default()
+                    };
+                    inner
+                        .session
+                        .api
+                        .create_session(params)
+                        .await
+                        .map_err(|error| {
+                            // 重复创建是调用方可判定的状态，其余会话错误归为内部错误。
+                            match error {
+                                SessionError::AlreadyExists => ViewError::SessionAlreadyExists,
+                                error => ViewError::Internal(format!("{error:?}")),
+                            }
+                        })?;
+                }
+                Err(error) => return Err(ViewError::Internal(format!("{error:?}"))),
+            }
             inner.registered().insert(session_id.clone());
             Ok(self.handle())
         })
@@ -245,14 +260,15 @@ impl ContextApi for Context {
             if !self.inner.registered().contains(session_id) {
                 return Ok(None);
             }
-            // 上下文登记仍在时，底层会话可能已被空闲回收。恢复历史后再交出句柄。
+            // 上下文登记仍在时，底层会话可能已不在内存（例如关闭事件处理之前）。
+            // 恢复历史后再交出句柄。
             self.inner
                 .run
                 .get::<SessionService>()
                 .map_err(|error| ViewError::Internal(error.to_string()))?
-                .call_async(|session, _| async move {
-                    session.api.open_session(session_id, None).await
-                })
+                .call_async(
+                    |session, _| async move { session.api.open_session(session_id, None).await },
+                )
                 .await
                 .map_err(|error| ViewError::Internal(error.to_string()))?
                 .map_err(map_session_error)?;

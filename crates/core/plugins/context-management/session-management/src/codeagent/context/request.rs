@@ -47,7 +47,8 @@ impl Inner {
             .map_err(|error| ViewError::Internal(format!("{error:?}")))?;
         // 静态附件段是请求级内容：每次组装都重新求值并前置，不写会话/transcript。
         // 会话消息与附件消息在此统一转换为模型适配器格式，内部各步骤只处理会话消息。
-        let mut session_messages = self.static_attachment_messages(session_id, model, &view.messages);
+        let mut session_messages =
+            self.static_attachment_messages(session_id, model, &view.messages);
         session_messages.extend(view.messages);
         Ok(RequestContext {
             session_id: session_id.clone(),

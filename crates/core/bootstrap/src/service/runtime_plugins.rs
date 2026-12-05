@@ -42,6 +42,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context_attachments:
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
@@ -56,7 +57,9 @@ use configuration_and_feature_flags_contracts::services::feature_flags::FeatureF
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
-use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::session::service::{
+    SessionMetaService, SessionMetaTitleService, SessionService,
+};
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
@@ -340,7 +343,9 @@ pub(super) async fn mount_context(
     state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let config_home = data_dir.join("session");
+    // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
+    // 设置的目录保持一致。
+    let config_home = data_dir.join(".cac");
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await?;
@@ -373,6 +378,10 @@ pub(super) async fn mount_context(
                 ..SessionConfig::from_env()
             },
         )
+        .await?;
+    // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
+    runtime
+        .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
         .await?;
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())

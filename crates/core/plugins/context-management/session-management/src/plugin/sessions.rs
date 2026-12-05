@@ -1,5 +1,3 @@
-mod session_create;
-pub use session_create::SessionCreatePlugin;
 mod session_catalog;
 pub use session_catalog::SessionCatalogPlugin;
 mod session_projection;

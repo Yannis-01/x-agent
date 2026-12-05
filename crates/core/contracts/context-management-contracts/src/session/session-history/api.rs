@@ -34,7 +34,7 @@ pub trait BackupService: Send + Sync {
     /// 成功返回 `Ok(())`；无需保存状态的服务可直接返回成功。快照落盘等失败返回 `HistoryError`，由调用方按 warn 降级消费，不中断流程。
     fn checkpoint(&self, session_id: &SessionId, ctx: &CheckpointCtx) -> Result<(), HistoryError>;
 
-    /// 会话恢复重建钩子：session-history 订阅 `session.state_restored` 重建 effects 注册表后分发，服务据此从落盘记录恢复自身状态（file-backup 恢复含 readHistory 的文件历史状态）。
+    /// 会话恢复重建钩子：session-history 订阅 `session/state-restored` 重建 effects 注册表后分发，服务据此从落盘记录恢复自身状态（file-backup 恢复含 readHistory 的文件历史状态）。
     /// # 参数
     /// - `session_id`：被恢复的会话 ID。
     /// # 返回值

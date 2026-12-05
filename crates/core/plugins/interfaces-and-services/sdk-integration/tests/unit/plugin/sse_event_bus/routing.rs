@@ -37,6 +37,7 @@ fn global_event_types_keep_v1_egress_contract() {
             "session.archived",
             "session.restored",
             "session.deleted",
+            "session.next.deleted",
             "permission.replied",
             "permission.mode_changed",
             "permission.rules_updated",

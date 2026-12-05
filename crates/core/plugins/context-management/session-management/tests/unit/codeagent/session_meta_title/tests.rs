@@ -1,5 +1,5 @@
 //! `session-meta-title` 的规则单元测试：占位标题过滤、显示优先级、AI 覆盖门控与
-//! `session.meta.change.pre` 决策。
+//! `pre/session-meta-change` 决策。
 //!
 //! 元数据端口用 `support::meta_service` 的假件（不经过 Cordis waterfall），因此门控直接调用
 //! `guard_change_pre` 验证；waterfall 的真实装配由 `tests/plugin/` 覆盖。
@@ -32,16 +32,16 @@ use serde_json::{Value, json};
 use super::*;
 #[path = "../../../support/fake_model.rs"]
 mod fake_model;
+use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};
 use fake_model::{
     FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
 };
-use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};
 
 fn sid(name: &str) -> SessionId {
     SessionId::from(name)
 }
 
-/// 构造一条 `session.meta.change.pre` 载荷（写入方默认为本插件）。
+/// 构造一条 `pre/session-meta-change` 载荷（写入方默认为本插件）。
 fn change(name: &str, value: Value, source: MetaChangeSource) -> MetaChangePayload {
     MetaChangePayload {
         session_id: sid("s"),

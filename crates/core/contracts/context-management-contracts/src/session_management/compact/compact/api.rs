@@ -14,7 +14,7 @@ pub trait CompactEngine: Send + Sync {
     /// # 参数
     /// - `session_id`：目标会话 ID。
     /// - `request`：同一修订的会话快照，含系统提示、消息与工具清单。
-    /// - `instructions`：经 `compact.pre_compact` 确定的自定义摘要要求，仅影响压缩提示词、不改变切分与锚点；`None` 时使用内置缺省压缩提示词。
+    /// - `instructions`：经 `pre/compact` 确定的自定义摘要要求，仅影响压缩提示词、不改变切分与锚点；`None` 时使用内置缺省压缩提示词。
     /// - `direction`：部分压缩方向：`UpTo` 摘要分界消息之前（不含）的消息并保留其后（剔除旧边界/旧摘要），`From` 摘要分界消息起（含）的消息并保留其前；`None` 为全量压缩。
     /// - `message_id`：部分压缩的分界消息 ID；`None` 为全量压缩。
     /// # 返回值
@@ -31,7 +31,7 @@ pub trait CompactEngine: Send + Sync {
 
 /// compact 的业务接口，提供压缩请求、摘要生成与引擎注册。
 pub trait CompactApi: Send + Sync {
-    /// 统一压缩入口，手动/auto/reactive 三种触发共用：在 compact 主流程内走多级路径（会话记忆查询事件→可拦截 hook 拦截→引擎插槽）产出候选，经结构校验后提交压缩边界，随后自清并发布 `compact.completed`。
+    /// 统一压缩入口，手动/auto/reactive 三种触发共用：在 compact 主流程内走多级路径（会话记忆查询事件→可拦截 hook 拦截→引擎插槽）产出候选，经结构校验后提交压缩边界，随后自清并发布 `compact/completed`。
     /// # 参数
     /// - `session_id`：目标会话 ID。
     /// - `request`：`trigger` 为触发来源（Manual/Auto/Reactive）；`custom_instructions` 为 `None` 时允许会话记忆快速路径，非空时跳过该路径且不使用预备摘要；`message_id` 与 `direction` 指定部分压缩的分界消息与方向，均为 `None` 时全量压缩；`deadline` 为单次压缩截止时间；`cancellation` 为用户取消/会话关闭信号。

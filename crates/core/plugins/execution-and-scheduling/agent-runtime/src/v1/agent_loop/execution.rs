@@ -11,7 +11,7 @@ use core_contracts::{
     ToolProgressPhase, TurnState,
 };
 use futures_util::StreamExt;
-use model_access_contracts::inference::{CallFailure, Chunk};
+use model_access_contracts::inference::{CallControls, CallFailure, Chunk, PrepareCallOptions};
 use std::fmt;
 
 mod model_inference;
@@ -371,7 +371,16 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> Kernel<'a, P, G> {
             };
             let runtime = model_runtime.bind(&request, child_context.clone());
             let input = turn_input(&request, &child_context);
-            let prepared = match runtime.prepare_call(None, Some(input.signal.clone())).await {
+            let mut controls = CallControls::default();
+            controls.max_output_tokens_override = u32::try_from(request.remaining_tokens).ok();
+            let options = PrepareCallOptions {
+                target: None,
+                controls: Some(controls),
+            };
+            let prepared = match runtime
+                .prepare_call(Some(options), Some(input.signal.clone()))
+                .await
+            {
                 Ok(prepared) => prepared,
                 Err(error) => return Ok(Err(kernel_prepare_failure(error))),
             };

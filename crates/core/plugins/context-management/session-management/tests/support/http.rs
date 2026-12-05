@@ -82,11 +82,17 @@ struct FakeHttpServer {
 
 impl HttpServer for FakeHttpServer {
     fn local_addr(&self) -> io::Result<SocketAddr> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "fake http server"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fake http server",
+        ))
     }
 
     fn listener_lease(&self) -> io::Result<Arc<std::net::TcpListener>> {
-        Err(io::Error::new(io::ErrorKind::Unsupported, "fake http server"))
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "fake http server",
+        ))
     }
 
     fn registrar(&self) -> io::Result<(HttpRegistrar, HttpMount)> {
@@ -116,7 +122,12 @@ impl HttpServer for FakeHttpServer {
         _router: axum::Router,
         _stop: BoxFuture<'static, ()>,
     ) -> BoxFuture<'_, io::Result<()>> {
-        Box::pin(async { Err(io::Error::new(io::ErrorKind::Unsupported, "fake http server")) })
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "fake http server",
+            ))
+        })
     }
 }
 

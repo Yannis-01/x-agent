@@ -1,8 +1,8 @@
 //! 把运行中产生的对话写回会话：轮次循环开始前写入用户输入，模型回复里每个内容块完成时各写入一条消息，
 //! 工具调用结束后把每个工具结果各写入一条消息。
 
-use super::{LoopContext, LoopEngine};
 use super::llm_request_invoke::result_text;
+use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, ToolResult};
 use context_management_contracts::{
     SessionId,
@@ -155,6 +155,8 @@ fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Messag
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
     }
 }
 

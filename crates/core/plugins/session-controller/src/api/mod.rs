@@ -1,7 +1,9 @@
-//! `prompt_async`、`abort` 与 `status` 三个入站接口的公共部分：代次依赖与错误响应。
+//! 入站接口：会话的增删查读（[`session`]），以及 `prompt_async`、`abort` 与 `status`；公共部分
+//! 是代次依赖与错误响应。
 
 pub mod abort;
 pub mod prompt_async;
+pub mod session;
 pub mod status;
 
 use agent_runtime_contracts::execution_and_scheduling::AgentError;

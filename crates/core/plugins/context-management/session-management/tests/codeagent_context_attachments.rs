@@ -22,7 +22,6 @@ use context_management_contracts::context::service::context_attachments::Attachm
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::pending_deps::{TurnEndEvent, TurnEndPayload, TurnStartPayload};
@@ -35,6 +34,7 @@ use cordis_plugin_sdk::{
     CallbackError, Context, Event, FiberHandle, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext, ResourceError, Runtime, Service, sdk::FunctionPlugin,
 };
+use core_contracts::ModelRef;
 use core_contracts::{CancellationToken, SessionId, TurnId};
 use serde_json::json;
 use support::FakeSession;
@@ -159,6 +159,8 @@ impl AttachmentSerializeService for TextSerializer {
             synthesized: false,
             is_api_error: false,
             stop_reason: None,
+            is_persist: true,
+            is_mute: false,
         })
     }
 }
@@ -217,6 +219,8 @@ fn user_message(text: &str) -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
     }
 }
 
@@ -310,7 +314,11 @@ impl ContextTokenMeterApi for FakeMeter {
         Ok((text.chars().count() / 4) as u64)
     }
 
-    fn estimate_messages(&self, messages: &[Message], _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_messages(
+        &self,
+        messages: &[Message],
+        _model: &ModelRef,
+    ) -> Result<u64, MeterError> {
         Ok(messages.len() as u64 * self.per_message_tokens)
     }
 

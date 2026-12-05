@@ -10,11 +10,11 @@ use context_management_contracts::context::{
     CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator, TokenCategory,
     TokenEstimate,
 };
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
 
 /// 测试用模型引用：计量只关心模型名，接入方固定为 `test`。
@@ -73,6 +73,8 @@ fn assistant_message(
         synthesized,
         is_api_error,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
     }
 }
 
@@ -89,6 +91,8 @@ fn text_message(id: &str, role: MessageRole, text: &str) -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
     }
 }
 

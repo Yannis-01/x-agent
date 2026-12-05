@@ -1,7 +1,7 @@
 //! Worker Memory 仅绑定精确签名身份和无权限的一元排序能力。
 
-use codeagent_plugin_extension_management::PluginManifestExt as _;
 use super::*;
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 
 #[test]
 fn memory_binding_accepts_only_exact_allowlisted_stateless_rank_capability() {

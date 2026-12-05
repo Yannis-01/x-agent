@@ -35,24 +35,20 @@ use context_management_contracts::context::{
     PromptSection, PromptSectionHandle, RequestContext, SessionWriteError, SystemMessageEdit,
     ViewError, parse_context_command,
 };
-use core_contracts::ModelRef;
-use model_access_contracts::inference::{
-    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
-};
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::{ToolCatalogApi, ToolCatalogError};
 use context_management_contracts::pending_deps::{ToolDefinition, ToolUseId, ToolsContext};
 use context_management_contracts::session::service::{
-    SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageBlock, MessageId, MessageKind, MessageRange, MessageRevision, MessageRole, MessageView,
     MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi,
-    SessionCreatedPayload, SessionError, SessionHandle, SessionInfo, SessionLogEntry,
-    SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
+    SessionClosedPayload, SessionCreatedPayload, SessionError, SessionHandle, SessionInfo,
+    SessionLogEntry, SessionResponse, SessionRestoreSource, SessionStateRestoredPayload,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
@@ -60,7 +56,11 @@ use cordis_plugin_sdk::{
     PluginRunContext, ResourceError, Runtime, Service, sdk::FunctionPlugin,
 };
 use core_contracts::CancellationToken;
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
+use model_access_contracts::inference::{
+    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
+};
 
 /// 假提示词服务的共享状态：固定文本、是否把 cwd 拼成第二段，以及调用留痕。
 struct PromptState {
@@ -275,6 +275,8 @@ fn msg(id: &str, role: MessageRole) -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
     }
 }
 
@@ -312,7 +314,11 @@ fn tool_schema() -> ToolSchema {
 
 /// 提示词文本：`RequestContext.system` 由系统块组成，这里取出各块的文本。
 fn system_texts(request: &RequestContext) -> Vec<&str> {
-    request.system.iter().map(|block| block.text.as_str()).collect()
+    request
+        .system
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect()
 }
 
 /// 单行系统提示词块。
@@ -336,7 +342,13 @@ fn attachment_payload(message: &AdapterMessage) -> &serde_json::Value {
     let MessageContent::Blocks(blocks) = &message.content else {
         panic!("expected block content, got {:?}", message.content);
     };
-    let [ContentBlock::Extension { block_type, payload }] = &blocks[..] else {
+    let [
+        ContentBlock::Extension {
+            block_type,
+            payload,
+        },
+    ] = &blocks[..]
+    else {
         panic!("expected one extension block, got {blocks:?}");
     };
     assert_eq!(block_type, "context.attachment");
@@ -534,7 +546,11 @@ impl ContextTokenMeterApi for FakeMeter {
         Ok((text.chars().count() / 4) as u64)
     }
 
-    fn estimate_messages(&self, messages: &[Message], _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_messages(
+        &self,
+        messages: &[Message],
+        _model: &ModelRef,
+    ) -> Result<u64, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
         }
@@ -703,6 +719,8 @@ impl ContextAttachmentsApi for NonStringSerializer {
             synthesized: false,
             is_api_error: false,
             stop_reason: None,
+            is_persist: true,
+            is_mute: false,
         })
     }
 
@@ -836,7 +854,8 @@ impl Plugin for StaticAttachmentsPlugin {
     }
 }
 
-/// 只对创建路径返回 `AlreadyExists` 的会话服务：其余入口不属于本用例，一律报不可用。
+/// 只对 `create_session` 返回 `AlreadyExists` 的会话服务：`open_session` 如实回报会话不存在，
+/// 其余入口不属于本用例，一律报不可用。
 #[derive(Clone)]
 struct AlreadyExistsSession;
 
@@ -861,7 +880,7 @@ impl SessionApi for AlreadyExistsSession {
         _session_id: &'a SessionId,
         _cwd: Option<PathBuf>,
     ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
-        Box::pin(async { Err(unused_session_entry()) })
+        Box::pin(async { Err(SessionError::NotFound) })
     }
 
     fn get_cwd(&self, _session_id: &SessionId) -> Result<PathBuf, SessionError> {
@@ -874,6 +893,13 @@ impl SessionApi for AlreadyExistsSession {
         _target_dir: PathBuf,
     ) -> Result<PathBuf, SessionError> {
         Err(unused_session_entry())
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(unused_session_entry()) })
     }
 
     fn close_session<'a>(
@@ -1031,6 +1057,24 @@ async fn wait_registered(context: &Arc<ContextService>, session_id: &SessionId) 
         assert!(
             Instant::now() < deadline,
             "timed out waiting for {session_id} to be registered"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// 轮询等待会话被关闭事件撤销登记（`emit` 不等待异步监听尾部）。
+async fn wait_unregistered(context: &Arc<ContextService>, session_id: &SessionId) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while context
+        .api
+        .get_session_context(session_id)
+        .await
+        .unwrap()
+        .is_some()
+    {
+        assert!(
+            Instant::now() < deadline,
+            "timed out waiting for {session_id} to be unregistered"
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

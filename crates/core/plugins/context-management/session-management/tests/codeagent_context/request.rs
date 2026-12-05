@@ -292,10 +292,7 @@ async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
 
     let cwd = fake.cwd().to_string_lossy().into_owned();
     // cwd 由 session 提供并进入组装选项，提示词段落因此带上会话目录。
-    assert_eq!(
-        system_texts(&request),
-        vec!["SYS", &format!("CWD:{cwd}")]
-    );
+    assert_eq!(system_texts(&request), vec!["SYS", &format!("CWD:{cwd}")]);
     let opts = prompt.seen().expect("prompt opts were not captured");
     assert_eq!(opts.cwd, Some(cwd));
     assert_eq!(opts.model, model());
@@ -383,7 +380,10 @@ async fn attachment_with_non_string_content_is_serialized_by_registry() {
 
     // 非字符串负载经注册表序列化，不再因为不是 String 被丢弃。
     assert_eq!(request.messages.len(), original_len + 1);
-    assert_eq!(attachment_payload(&request.messages[original_len])["serialized"], 42);
+    assert_eq!(
+        attachment_payload(&request.messages[original_len])["serialized"],
+        42
+    );
 }
 
 #[tokio::test]

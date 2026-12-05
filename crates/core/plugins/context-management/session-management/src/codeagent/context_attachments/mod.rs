@@ -18,7 +18,6 @@ use context_management_contracts::context::context_attachments::{
 use context_management_contracts::context::context_token_meter::MeterError;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::context::service::context_attachments::AttachmentsCollectEvent;
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::pending_deps::{TurnEndPayload, TurnStartPayload};
@@ -27,6 +26,7 @@ use context_management_contracts::session::{
     AppendMessageError, Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
 };
 use cordis_plugin_sdk::PluginRunContext;
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
 use serde_json::json;
 
@@ -484,7 +484,7 @@ impl ContextAttachments {
         }
     }
 
-    /// `session.closed` 订阅入口：丢弃该会话的自留项日期状态。
+    /// `session/next/closed` 订阅入口：丢弃该会话的自留项日期状态。
     pub fn on_session_closed(&self, session_id: &SessionId) {
         Self::locked(&self.last_dates).remove(session_id);
     }
@@ -553,6 +553,8 @@ impl ContextAttachments {
             synthesized: false,
             is_api_error: false,
             stop_reason: None,
+            is_persist: true,
+            is_mute: false,
         })
     }
 

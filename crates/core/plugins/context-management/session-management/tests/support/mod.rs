@@ -52,6 +52,8 @@ struct State {
     cwd: PathBuf,
     /// 追加调用次数（含失败）：用于断言写入路径的重试行为。
     appends: usize,
+    /// 为真时 `create_session` 一律失败：用于确认创建失败的错误映射。
+    fail_create: bool,
 }
 
 /// 进程内单会话存储的 `SessionApi` 假实现：按 `session_id` 登记会话，消息与修订全在内存。
@@ -68,6 +70,13 @@ impl FakeSession {
                 ..State::default()
             })),
         }
+    }
+
+    /// 创建一律失败的假会话存储：用于确认 `create_session` 的失败如何映射给调用方。
+    pub fn with_failing_create() -> Self {
+        let fake = Self::new();
+        fake.locked().fail_create = true;
+        fake
     }
 
     /// 登记会话，使读取与写入对该 `session_id` 可见。
@@ -144,7 +153,9 @@ impl SessionApi for FakeSession {
             .unwrap_or_else(|| SessionId::from("session-fake"));
         let result = {
             let mut state = self.locked();
-            if !state.sessions.insert(session_id.clone()) {
+            if state.fail_create {
+                Err(SessionError::Internal("fake session cannot create".into()))
+            } else if !state.sessions.insert(session_id.clone()) {
                 Err(SessionError::InvalidInput(format!(
                     "session {session_id} already exists"
                 )))
@@ -195,6 +206,13 @@ impl SessionApi for FakeSession {
         let previous = state.cwd.clone();
         state.cwd = target_dir;
         Ok(previous)
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
     }
 
     fn close_session<'a>(

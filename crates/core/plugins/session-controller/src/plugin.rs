@@ -1,8 +1,10 @@
-//! `session-controller` 的 Cordis 适配入口：解析依赖并注册 `prompt_async`、`abort` 与 `status` 三条路由。
+//! `session-controller` 的 Cordis 适配入口：解析依赖并注册会话的 HTTP 路由——会话的增删查读，
+//! 以及转交给 Agent Runtime 的 `prompt_async` 与 `abort`。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_runtime_events::{SessionStateChangedEvent, SessionStatusEvent};
+use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use core_wire::events::session::{
@@ -40,14 +42,18 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         Ok(())
     }
 
-    /// 两项依赖都是必需的：缺少任何一项时三条路由都无法完成请求。
+    /// 三项依赖都是必需的：缺少任何一项时路由都无法完成请求。
     fn inject(&self, _: &()) -> cordis_plugin_sdk::InjectSpec {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
+            .require::<SessionService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
+        let sessions = ctx
+            .service_snapshot::<SessionService>()
+            .map_err(io::Error::other)?;
         let runtime = ctx
             .service_snapshot::<AgentRuntimeService>()
             .map_err(io::Error::other)?;
@@ -56,6 +62,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .service_snapshot::<HttpServerService>()
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
+        api::session::register(&ctx, &registrar, sessions)?;
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,

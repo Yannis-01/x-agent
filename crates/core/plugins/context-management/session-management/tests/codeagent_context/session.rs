@@ -3,10 +3,9 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::Session;
 
 #[tokio::test]
-async fn second_submission_restores_swept_session_history() {
+async fn second_submission_restores_closed_session_history() {
     let dir = tempfile::tempdir().unwrap();
     let config = support::test_config(dir.path());
-    let idle_timeout = config.idle_timeout;
     let session = Session::new(
         support::transcript_service(&support::InMemoryBackend::new()),
         support::meta_service().0,
@@ -41,7 +40,9 @@ async fn second_submission_restores_swept_session_history() {
 
     let session_id = &id;
     context
-        .call_async(|service, _| async move { service.api.create_session_context(session_id).await })
+        .call_async(
+            |service, _| async move { service.api.create_session_context(session_id).await },
+        )
         .await
         .unwrap()
         .unwrap();
@@ -53,10 +54,8 @@ async fn second_submission_restores_swept_session_history() {
     answer.role = MessageRole::Assistant;
     session.append_message(&id, answer, None).await.unwrap();
 
-    assert_eq!(
-        session.sweep_idle(Instant::now() + idle_timeout).await,
-        [id.clone()]
-    );
+    // 会话离开内存（关闭），上下文插件的登记仍在：下一次读取必须先恢复历史。
+    assert!(session.close_session(&id).await.unwrap().disposed);
     let handle = context
         .call_async(|service, _| async move { service.api.get_session_context(session_id).await })
         .await
@@ -64,7 +63,11 @@ async fn second_submission_restores_swept_session_history() {
         .unwrap()
         .unwrap();
     session
-        .append_message(&id, support::user_message("second", "second question"), None)
+        .append_message(
+            &id,
+            support::user_message("second", "second question"),
+            None,
+        )
         .await
         .unwrap();
     let request = handle
@@ -121,20 +124,58 @@ async fn get_session_context_reflects_create_and_delete() {
 
 #[tokio::test]
 async fn create_session_context_maps_session_failure_to_internal() {
-    let fake = support::FakeSession::new();
-    let ghost = SessionId::from("ghost");
-    // 会话服务对已存在的 id 拒绝 `create_session`：任何会话错误都映射为 `Internal`。
-    fake.register(&ghost);
-    let (_runtime, _root, context) = mounted(Arc::new(fake)).await;
+    let fresh = SessionId::from("fresh");
+    // 会话不存在、恢复不到，创建又失败：任何会话错误都映射为 `Internal`。
+    let (_runtime, _root, context) =
+        mounted(Arc::new(support::FakeSession::with_failing_create())).await;
 
     assert!(matches!(
-        context.api.create_session_context(&ghost).await,
+        context.api.create_session_context(&fresh).await,
         Err(ViewError::Internal(_))
     ));
     assert!(matches!(
-        context.api.get_session_context(&ghost).await,
+        context.api.get_session_context(&fresh).await,
         Ok(None)
     ));
+}
+
+#[tokio::test]
+async fn create_session_context_adopts_a_live_session_it_does_not_know() {
+    let fake = support::FakeSession::new();
+    // 会话仍在会话服务里（例如本插件重启前创建的），只是本插件的登记表里没有它。
+    let live = SessionId::from("live");
+    fake.register(&live);
+    let (_runtime, _root, context) = mounted(Arc::new(fake)).await;
+
+    // 直接接管已有会话：不重复创建，也不把它当成内部错误。
+    assert!(context.api.create_session_context(&live).await.is_ok());
+    assert!(matches!(
+        context.api.get_session_context(&live).await,
+        Ok(Some(_))
+    ));
+}
+
+#[tokio::test]
+async fn session_closed_event_unregisters_the_context() {
+    let fake = Arc::new(support::FakeSession::new());
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let closed = SessionId::from("closed");
+    fake.register(&closed);
+    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
+        session_id: closed.clone(),
+        cwd: fake.cwd(),
+        params: Default::default(),
+    })
+    .unwrap();
+    wait_registered(&context, &closed).await;
+
+    // 会话关闭后必须撤销登记：否则后续读取会撞上已不在内存里的会话，
+    // 也不会再走恢复路径。
+    root.emit::<SessionClosedEvent>(SessionClosedPayload {
+        session_id: closed.clone(),
+    })
+    .unwrap();
+    wait_unregistered(&context, &closed).await;
 }
 
 #[tokio::test]
@@ -177,6 +218,7 @@ async fn session_events_register_sessions_for_recovery() {
     root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
         session_id: created.clone(),
         cwd: fake.cwd(),
+        params: Default::default(),
     })
     .unwrap();
     wait_registered(&context, &created).await;
@@ -185,6 +227,8 @@ async fn session_events_register_sessions_for_recovery() {
     root.emit::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
         session_id: restored.clone(),
         source: SessionRestoreSource::Open,
+        cwd: Default::default(),
+        created_at: None,
     })
     .unwrap();
     wait_registered(&context, &restored).await;

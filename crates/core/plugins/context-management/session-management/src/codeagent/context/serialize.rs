@@ -17,6 +17,8 @@ pub(super) fn synthetic_system_message(text: String) -> Message {
         synthesized: true,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
     }
 }
 
@@ -61,5 +63,7 @@ pub(super) fn string_attachment_message(
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
     })
 }
