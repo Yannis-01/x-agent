@@ -117,8 +117,8 @@ impl HttpsModelProvider {
         });
         controls.effort_value = wire.reasoning_effort.map(EffortValue);
         controls.transport = match format {
-            ResponseFormat::Json => TransportPreference::NonStream,
-            ResponseFormat::EventStream => TransportPreference::Stream,
+            ResponseFormat::Json => Some(TransportPreference::NonStream),
+            ResponseFormat::EventStream => Some(TransportPreference::Stream),
         };
         Ok(EncodeContext {
             model: self.model.clone(),

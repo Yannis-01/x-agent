@@ -306,11 +306,6 @@ impl HostInner {
                 .lock()
                 .map_err(|_| RecordedNotificationRejection::Unavailable)?;
             let closed = !terminal && (state.closed || sealed.load(Ordering::Acquire));
-            let occupied = state
-                .notifications
-                .values()
-                .filter(|owner| owner.phase == phase)
-                .count();
             if closed {
                 return Err(RecordedNotificationRejection::Closed);
             }

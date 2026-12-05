@@ -782,11 +782,12 @@ fn unsupported_controls(
             "effort_value",
         ),
         (
-            controls.enable_prompt_caching || controls.skip_cache_write,
+            controls.enable_prompt_caching == Some(true)
+                || controls.skip_cache_write == Some(true),
             "prompt_caching",
         ),
         (controls.speed.is_some(), "speed"),
-        (controls.transport != TransportPreference::Auto, "transport"),
+        (controls.transport.is_some_and(|transport| transport != TransportPreference::Auto), "transport"),
         (
             controls.temperature.is_some() && !supports_controls,
             "temperature",

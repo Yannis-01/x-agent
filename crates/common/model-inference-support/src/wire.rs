@@ -110,7 +110,10 @@ impl WireCallInput {
         Ok(Self {
             messages,
             tools,
-            streaming: !matches!(controls.transport, TransportPreference::NonStream),
+            streaming: !matches!(
+                controls.transport,
+                None | Some(TransportPreference::NonStream)
+            ),
             controls: WireModelControls {
                 temperature: controls.temperature,
                 top_p: controls.top_p,

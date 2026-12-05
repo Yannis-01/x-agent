@@ -11,10 +11,9 @@ mod query;
 mod rewrite;
 pub(super) use execution::ExecutionEntry;
 pub(super) use rewrite::RewriteEntry;
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, Mutex, MutexGuard},
-};
+use std::sync::{Arc, Mutex, MutexGuard};
+#[cfg(test)]
+use std::num::NonZeroUsize;
 use tool_execution_contracts::{
     ScopeKey, ToolAccessPolicy, ToolAuthorityVerifier, ToolBeforeRegistration, ToolCatalog,
     ToolConflictPolicy, ToolDefinition, ToolInfo, ToolName, ToolPolicyId, ToolRegistration,
