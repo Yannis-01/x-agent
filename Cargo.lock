@@ -1309,6 +1309,9 @@ dependencies = [
 name = "codeagent-plugin-permission"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-cac-llm",
+ "codeagent-plugin-model-access",
+ "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-tool-runtime",
  "configuration-and-feature-flags-contracts",
@@ -1316,6 +1319,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "futures-util",
  "model-access-contracts",
  "observability-service-contracts",
  "serde",
