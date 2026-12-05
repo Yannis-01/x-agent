@@ -37,11 +37,17 @@ fn session_record_reads_directory_title_and_times() {
     assert_eq!(titled.state, "Active");
     // 默认工作区的根目录是 `.`。
     assert_eq!(titled.directory, ".");
-    // 创建时更新时间等于创建时间。SQLite 的 CURRENT_TIMESTAMP 是 UTC 的 `年-月-日 时:分:秒`。
+    // 创建时更新时间等于创建时间；两者都是 Unix 秒。
     assert_eq!(titled.updated_at, titled.created_at);
-    assert_eq!(titled.created_at.len(), 19);
-    let stamp = titled.created_at.as_bytes();
-    assert_eq!((stamp[4], stamp[10]), (b'-', b' '));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs_f64();
+    assert!(
+        (titled.created_at - now).abs() < 60.0,
+        "{}",
+        titled.created_at
+    );
 
     // 旧式创建没有回执，也就没有标题。
     let legacy = store.session_record("legacy").unwrap().unwrap();

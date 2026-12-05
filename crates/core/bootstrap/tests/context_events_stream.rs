@@ -320,10 +320,7 @@ async fn session_created_follows_the_core_wire_session_event() {
         "a legacy create has no title receipt"
     );
     assert_eq!(info.project_id, "default");
-    assert_eq!(
-        info.slug, "session",
-        "the slug is derived from the default title"
-    );
+    assert_eq!(info.slug, CREATED, "the slug is the session id");
     assert!(info.time.created > 0.0);
 
     // 恢复已有会话：同一个对外事件，带恢复时解析出的会话标题。
@@ -339,7 +336,7 @@ async fn session_created_follows_the_core_wire_session_event() {
     assert_eq!(properties.session_id, RESUMED);
     assert_eq!(properties.info.id, RESUMED);
     assert_eq!(properties.info.title, "Fix login");
-    assert_eq!(properties.info.slug, "fix-login");
+    assert_eq!(properties.info.slug, RESUMED);
 
     // 领域事件 session/created 不产生对外的 session.created，否则首轮对话会重复通知。
     running
@@ -464,6 +461,10 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
         assert_eq!(info.id, id);
         assert_eq!(info.session_id, MESSAGES);
         assert!(info.time.created > 0.0);
+        assert!(
+            info.model_id.is_empty() && info.provider_id.is_empty() && info.agent.is_empty(),
+            "model, provider and agent have no source for a user message"
+        );
     }
 
     // assistant 消息带上 token 用量与结束原因。
@@ -492,6 +493,35 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
         Some(12.0)
     );
     assert_eq!(info.finish, Some(AssistantMessageFinish::Completed));
+
+    // API 出错的 assistant 消息带上错误信息，结束原因为 error。
+    let mut failed = text_message("a2", MessageRole::Assistant);
+    failed.is_api_error = true;
+    sessions
+        .append_message(&session_id, failed, None)
+        .await
+        .unwrap();
+    let frame = next_event(&mut running.stream, "message.created").await;
+    let EventMessageCreatedPropertiesInfo::AssistantMessage(info) = message_created(&frame).info
+    else {
+        panic!("a failed assistant message is carried as a core-wire assistant message");
+    };
+    assert_eq!(
+        info.error.map(|error| error.message),
+        Some("message a2".into())
+    );
+    assert_eq!(info.finish, Some(AssistantMessageFinish::Error));
+
+    // 工具结果在转录里按 user 消息保存，对外同样归入 user 消息。
+    sessions
+        .append_message(&session_id, text_message("t1", MessageRole::Tool), None)
+        .await
+        .unwrap();
+    let frame = next_event(&mut running.stream, "message.created").await;
+    let EventMessageCreatedPropertiesInfo::UserMessage(info) = message_created(&frame).info else {
+        panic!("a tool result is carried as a core-wire user message");
+    };
+    assert_eq!(info.id, "t1");
 
     // system 角色的消息在 core-wire 里没有对应的类型：不产生 message.created。
     sessions
