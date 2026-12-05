@@ -6,6 +6,7 @@
 //! 未带 token 的请求被宿主拒绝。
 
 use core_bootstrap::LocalService;
+use core_wire::responses::session::SessionContextResponse;
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
@@ -106,8 +107,8 @@ async fn session_and_context_endpoints_follow_the_api_design() {
 
     let (status, context) = request(address, "GET", &format!("{session}/context"), None, Some(AUTH)).await;
     assert_eq!(status, 200, "{context}");
-    assert_eq!(context["sessionId"], SESSION_ID, "{context}");
-    for field in ["tokenBudget", "totalTokens", "maxTokens", "percentage", "categories", "messageBreakdown", "apiUsage"] {
+    assert_eq!(context["session_id"], SESSION_ID, "{context}");
+    for field in ["token_budget", "totalTokens", "maxTokens", "rawMaxTokens", "model", "percentage", "categories", "messageBreakdown", "apiUsage"] {
         assert!(context.get(field).is_some(), "context response lacks `{field}`: {context}");
     }
 
@@ -118,6 +119,47 @@ async fn session_and_context_endpoints_follow_the_api_design() {
     let (status, gone) = request(address, "GET", &session, None, Some(AUTH)).await;
     assert_eq!(status, 404, "deleted session should be gone: {gone}");
     assert_error(&gone, "not_found", "session.not_found");
+
+    stop_server(stop, server).await;
+}
+
+/// `/context` 的响应必须能按 `core-openapi` 的 `SessionContextResponse` 解码：该结构启用了
+/// `deny_unknown_fields`，字段名或嵌套结构有偏差都会解码失败。V1 与 V2 返回同样的结构。
+#[tokio::test]
+async fn the_context_response_matches_the_core_wire_contract() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+        Some(AUTH),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+
+    for prefix in ["/api/v1", "/api/v2"] {
+        let path = format!("{prefix}/session/{SESSION_ID}/context");
+        let (status, body) = request(address, "GET", &path, None, Some(AUTH)).await;
+        assert_eq!(status, 200, "{path}: {body}");
+        let decoded: SessionContextResponse = serde_json::from_value(body.clone())
+            .unwrap_or_else(|error| panic!("{path}: {error}\n{body}"));
+        assert_eq!(decoded.session_id.as_deref(), Some(SESSION_ID), "{body}");
+        assert!(decoded.token_budget.is_some(), "{body}");
+        assert!(decoded.total_tokens.is_some(), "{body}");
+        assert!(decoded.max_tokens.is_some(), "{body}");
+        assert!(decoded.raw_max_tokens.is_some(), "{body}");
+        assert!(decoded.model.is_some(), "{body}");
+        assert!(decoded.percentage.is_some(), "{body}");
+        assert!(decoded.categories.is_some(), "{body}");
+        assert!(decoded.memory_files.is_some(), "{body}");
+        assert!(decoded.mcp_tools.is_some(), "{body}");
+        assert!(decoded.agents.is_some(), "{body}");
+        assert!(decoded.skills.is_some(), "{body}");
+        assert!(decoded.message_breakdown.is_some(), "{body}");
+        assert!(decoded.api_usage.is_some(), "{body}");
+    }
 
     stop_server(stop, server).await;
 }

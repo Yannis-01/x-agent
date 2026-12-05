@@ -6,14 +6,25 @@
 //! 会话上下文句柄、请求上下文组装与用量读取是进程内接口，经 `ContextService` 调用，不对外提供 HTTP。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
-use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
+use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use context_management_contracts::context::context::{ContextData, ViewError};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
 use core_contracts::{ModelRef, SessionId};
+use serde::Deserialize;
 use std::{io, sync::Arc};
 
-const CONTEXT: &str = "/api/v1/session/{session_id}/context";
+/// `GET /session/{sessionID}/context` 的 V1 与 V2 路径，处理相同。
+const CONTEXT_V1: &str = "/api/v1/session/{session_id}/context";
+const CONTEXT_V2: &str = "/api/v2/session/{session_id}/context";
+
+/// `GET /session/{sessionID}/context` 的 query param；字段名与对外 API 一致，全部可选。
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ContextQuery {
+    directory: Option<String>,
+    workspace: Option<String>,
+}
 
 /// 把上下文端点注册到当前运行代次的 HTTP 路由上。
 pub(crate) fn register(
@@ -21,18 +32,15 @@ pub(crate) fn register(
     http: &HttpRegistrar,
     context: Arc<ContextService>,
 ) -> io::Result<()> {
-    http.register(
-        ctx,
-        Method::GET,
-        CONTEXT,
-        {
+    for path in [CONTEXT_V1, CONTEXT_V2] {
+        http.register(ctx, Method::GET, path, {
             let context = Arc::clone(&context);
-            move |Path(session_id): Path<String>| {
+            move |Path(session_id): Path<String>, Query(_): Query<ContextQuery>| {
                 let context = Arc::clone(&context);
                 async move { get(&context, session_id).await }
             }
-        },
-    )?;
+        })?;
+    }
     Ok(())
 }
 
@@ -69,32 +77,60 @@ fn view_error(error: ViewError) -> ApiError {
     }
 }
 
-/// 对外的 `/context` 响应。`tokenBudget` 由总量、上限与占比重组。
+/// 对外的 `/context` 响应，字段与 `core-openapi` 的 `SessionContextResponse` 一致。
 ///
-/// 有两个字段暂不输出，等对应的数据来源可用后再补：`compact` 来自会话层的压缩状态，context
-/// 插件拿不到；`isAutoCompactEnabled` 在 `ContextData` 里没有对应的数据。
+/// 字段名按契约：`session_id`、`token_budget` 与 `apiUsage` 内部字段是 snake_case，其余是
+/// camelCase——契约本身就是这样混排的，客户端按契约解码。
+///
+/// 没有数据来源的字段不输出，契约里它们都是可选：`compact`、`attachments`、`summary`（会话层
+/// 的状态，context 插件拿不到）、`isAutoCompactEnabled`、`autoCompactBuffer`（`ContextData`
+/// 没有对应值）。
 fn response_json(session_id: &str, data: &ContextData) -> serde_json::Value {
     let usage: NormalizedTokenUsage = data.api_usage;
+    let skill_tokens: u64 = data.skill_info.iter().map(|skill| skill.tokens).sum();
     serde_json::json!({
-        "sessionId": session_id,
-        "tokenBudget": {
+        "session_id": session_id,
+        "token_budget": {
             "used": data.total_tokens,
             "available": data.max_tokens.saturating_sub(data.total_tokens),
             "percentage": data.percentage,
         },
         "totalTokens": data.total_tokens,
         "maxTokens": data.max_tokens,
+        // 上下文窗口没有单独的原始值来源，按契约填同一个上限。
+        "rawMaxTokens": data.max_tokens,
         "percentage": data.percentage,
+        // 会话模型要从会话层取；该端点用计量占位模型解析窗口，响应里报占位名。
+        "model": default_model().model_id,
         "categories": data.categories.iter().map(|item| serde_json::json!({
             "name": item.name,
             "tokens": item.tokens,
         })).collect::<Vec<_>>(),
-        "memoryFiles": data.memory_files,
-        "mcpTools": data.mcp_tools.iter().filter(|tool| tool.is_loaded).collect::<Vec<_>>(),
-        "agents": data.agents,
-        "skills": data.skill_info,
+        "memoryFiles": data.memory_files.iter().map(|file| serde_json::json!({
+            "type": file.r#type,
+            "path": file.path,
+            "tokens": file.tokens,
+        })).collect::<Vec<_>>(),
+        "mcpTools": data.mcp_tools.iter().filter(|tool| tool.is_loaded).map(|tool| serde_json::json!({
+            "name": tool.name,
+            "tokens": tool.tokens,
+        })).collect::<Vec<_>>(),
+        "agents": data.agents.iter().map(|agent| serde_json::json!({
+            "agentType": agent.agent_type,
+            "tokens": agent.tokens,
+        })).collect::<Vec<_>>(),
+        "skills": {
+            "tokens": skill_tokens,
+            "skillCount": data.skill_info.len(),
+        },
         "autoCompactThreshold": data.auto_compact_threshold,
-        "messageBreakdown": data.message_breakdown,
+        "messageBreakdown": {
+            "toolCallTokens": data.message_breakdown.tool_call_tokens,
+            "toolResultTokens": data.message_breakdown.tool_result_tokens,
+            "attachmentTokens": data.message_breakdown.attachment_tokens,
+            "assistantMessageTokens": data.message_breakdown.assistant_message_tokens,
+            "userMessageTokens": data.message_breakdown.user_message_tokens,
+        },
         "apiUsage": {
             "input_tokens": usage.input_tokens,
             "output_tokens": usage.output_tokens,
