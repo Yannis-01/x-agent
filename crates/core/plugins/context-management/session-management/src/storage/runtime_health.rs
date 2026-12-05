@@ -121,14 +121,17 @@ pub(super) fn validate_critical_schema(connection: &Connection) -> StorageResult
               ('operator_maintenance_commands','table','operator_maintenance_commands'),
               ('session_model_selections','table','session_model_selections'),
               ('session_model_switch_history','table','session_model_switch_history'),
-              ('turn_model_bindings','table','turn_model_bindings'),
+              ('turn_text_provider_bindings','table','turn_text_provider_bindings'),
               ('personal_default_models','table','personal_default_models')
          )
          SELECT EXISTS (
              SELECT 1 FROM expected e LEFT JOIN main.sqlite_schema s
              ON s.name=e.name AND s.type=e.kind AND s.tbl_name=e.target
              WHERE s.name IS NULL
-         )",
+         ) OR (
+             SELECT count(*) FROM pragma_table_info('turn_text_provider_bindings')
+             WHERE name IN ('provider_id', 'model_id', 'model_name', 'selection_revision', 'selection_source')
+         ) <> 5",
         [],
         |row| row.get(0),
     )?;

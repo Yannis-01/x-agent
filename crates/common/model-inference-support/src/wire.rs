@@ -2,6 +2,8 @@
 pub struct WireModelControls {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    /// Sequences that stop output when the upstream protocol supports them.
+    pub stop: Option<Vec<String>>,
     pub output_tokens: Option<u64>,
     pub enable_thinking: Option<bool>,
     pub reasoning_effort: Option<String>,
@@ -110,10 +112,11 @@ impl WireCallInput {
         Ok(Self {
             messages,
             tools,
-            streaming: !matches!(controls.transport, TransportPreference::NonStream),
+            streaming: controls.transport != Some(TransportPreference::NonStream),
             controls: WireModelControls {
                 temperature: controls.temperature,
                 top_p: controls.top_p,
+                stop: controls.stop.clone(),
                 output_tokens,
                 enable_thinking: controls
                     .thinking
@@ -241,7 +244,7 @@ pub fn project_chunks(
                                         ModelAction::TextTool(_) => StopReason::ToolUse,
                                     };
                                     ModelReply {
-                                        message_id: None,
+                                        message_id: header.message_id.clone(),
                                         content: std::mem::take(&mut blocks),
                                         usage: reply.usage,
                                         finish,

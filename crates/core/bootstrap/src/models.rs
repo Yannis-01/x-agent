@@ -8,13 +8,17 @@ use crate::{
     service::{critical_kernel::KernelService, critical_policy::PolicyService},
     turn_runner::{TurnRunner, TurnRunnerError},
 };
-use agent_runtime_contracts::{EffectLedger, TurnAdmissionScope, TurnContextStore};
+use agent_runtime_contracts::{
+    EffectLedger, TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionScope, TurnAdmissionWrite,
+    TurnContextStore,
+};
 use authorization_and_approval_contracts::RuntimeApprovalStore;
 use axum::http::HeaderMap;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
+use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
 use core_runtime_services::llm::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
@@ -81,7 +85,7 @@ pub struct ServerState {
     /// V2 对话运行时。会话命令入口通过它把技能或命令的正文作为提示词提交到
     /// 调用方指定的会话。
     agent_runtime: Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>>,
-    turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
+    turn_admission: Option<Arc<SqliteTurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
     pub(crate) devices: Option<DeviceCredentials>,
@@ -141,6 +145,8 @@ pub struct ServerState {
     /// `AskUserQuestion` 的装配结果；缺省表示本次启动没有启用问答工具。
     pub(crate) ask_user_question:
         Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>>,
+    pub(crate) transcript_session_models:
+        Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
@@ -199,6 +205,7 @@ impl ServerState {
             model_provider_management: None,
             model_selector: None,
             ask_user_question: None,
+            transcript_session_models: None,
             maintenance_dispatch: None,
         }
     }
@@ -258,8 +265,23 @@ impl ServerState {
         self.context_attachments = Some(service);
     }
 
-    pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {
+    pub(crate) fn bind_turn_admission(&mut self, service: Arc<SqliteTurnAdmissionService>) {
         self.turn_admission = Some(service);
+    }
+
+    pub(crate) fn commit_turn_admission(
+        &self,
+        plan: TurnAdmissionPlan<'_>,
+        model_name: Option<&str>,
+    ) -> Result<TurnAdmissionWrite, TurnAdmissionError> {
+        match &self.turn_admission {
+            Some(service) => service.commit_admission_with_model_name(plan, model_name),
+            None => self
+                .storage
+                .as_ref()
+                .ok_or(TurnAdmissionError::Unavailable(None))?
+                .commit_admission_with_model_name(plan, model_name),
+        }
     }
 
     pub(crate) fn bind_model_catalog(

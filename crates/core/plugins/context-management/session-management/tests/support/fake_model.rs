@@ -323,6 +323,22 @@ impl ModelSelectionCatalog for FakeCatalog {
         self.services.contains_key(model)
     }
 
+    fn role_model(
+        &self,
+        _scope: Option<&ModelRouteScope>,
+        _preferred_provider: Option<&str>,
+        role: ModelRole,
+    ) -> Option<ModelRef> {
+        self.adapters
+            .iter()
+            .find(|(_, adapter)| adapter.model_roles().contains(&role))
+            .map(|(model, _)| model.clone())
+            .or_else(|| {
+                self.is_available(&self.default)
+                    .then(|| self.default.clone())
+            })
+    }
+
     fn commit_if_available(
         &self,
         model: &ModelRef,

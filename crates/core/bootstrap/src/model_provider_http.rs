@@ -31,7 +31,7 @@ use codeagent_plugin_model_custom::{
 use configuration_and_feature_flags_contracts::settings::{
     Document, SettingsError, WritableSource,
 };
-use core_contracts::ModelRouteScope;
+use core_contracts::{ModelRef, ModelRouteScope};
 use serde::Deserialize;
 use serde_json::json;
 use std::{collections::BTreeMap, io, path::Path as FilePath, time::Duration};
@@ -121,6 +121,25 @@ impl ProviderManagement {
         project: impl FnOnce(BTreeMap<String, DeclaredCandidate>) -> T,
     ) -> io::Result<T> {
         self.providers.with_catalog_declarations(scope, project)
+    }
+
+    pub(crate) fn model_display_name(&self, model: &ModelRef) -> io::Result<Option<String>> {
+        self.model_display_name_for(None, model)
+    }
+
+    pub(crate) fn model_display_name_for(
+        &self,
+        scope: Option<&ModelRouteScope>,
+        model: &ModelRef,
+    ) -> io::Result<Option<String>> {
+        self.providers.model_display_name(scope, model)
+    }
+
+    pub(crate) fn model_display_names(
+        &self,
+        scope: &ModelRouteScope,
+    ) -> io::Result<BTreeMap<String, BTreeMap<String, String>>> {
+        self.providers.model_display_names(scope)
     }
 
     pub(crate) fn probe_unavailable_reason(

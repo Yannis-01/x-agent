@@ -446,7 +446,7 @@ async fn known_output_overflow_and_unsupported_text_never_send() {
 
 struct SessionSelectorFixture {
     current: Result<ModelRef, ModelSelectionError>,
-    initial: ModelRef,
+    initial: Result<ModelRef, ModelSelectionError>,
 }
 
 impl ModelSelectionBackend for SessionSelectorFixture {
@@ -465,7 +465,7 @@ impl ModelSelectionBackend for SessionSelectorFixture {
     }
 
     fn initial_model(&self, _: TurnAdmissionScope<'_>) -> Result<ModelRef, ModelSelectionError> {
-        Ok(self.initial.clone())
+        self.initial.clone()
     }
 
     fn initial_model_for(
@@ -553,7 +553,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
     context.session_id = Some("active-session".into());
     let selector = SessionSelectorFixture {
         current: Err(ModelSelectionError::SessionNotFound),
-        initial: default_model.clone(),
+        initial: Ok(default_model.clone()),
     };
     let bound =
         ScopedModelRuntime::for_catalog(&catalog, Some(&selector), None, context.clone(), CODECS);
@@ -626,7 +626,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
     ] {
         let selector = SessionSelectorFixture {
             current,
-            initial: model.clone(),
+            initial: Ok(model.clone()),
         };
         let bound = ScopedModelRuntime::for_catalog(
             &catalog,
@@ -641,4 +641,120 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
             .map(|prepared| prepared.model_info.model);
         assert_eq!(result, expected);
     }
+}
+
+#[tokio::test]
+async fn initial_session_without_defaults_dispatches_to_available_text_model() {
+    let image = ModelRef {
+        provider_id: "a-image".into(),
+        model_id: "image".into(),
+    };
+    let alternative = ModelRef {
+        provider_id: "b-text".into(),
+        model_id: "a-other".into(),
+    };
+    let expected = ModelRef {
+        provider_id: "b-text".into(),
+        model_id: "z-preferred".into(),
+    };
+    let later = ModelRef {
+        provider_id: "c-text".into(),
+        model_id: "text".into(),
+    };
+    let sends = Arc::new(AtomicUsize::new(0));
+    let adapter = |input, output, sends| -> Arc<dyn ModelAdapter> {
+        Arc::new(FakeModel {
+            sends,
+            capabilities: ModelCapabilities {
+                input_modalities: Some(input),
+                output_modalities: Some(output),
+                max_output_tokens: Some(32),
+                ..Default::default()
+            },
+            profile: None,
+        })
+    };
+    let image_adapter = adapter(vec![Modality::Text], vec![Modality::Image], Arc::default());
+    let expected_adapter = adapter(vec![Modality::Text], vec![Modality::Text], sends.clone());
+    let other_adapter = adapter(vec![Modality::Text], vec![Modality::Text], Arc::default());
+    let provider = |default: &ModelRef, models: Vec<String>| ModelProviderInfo {
+        id: default.provider_id.clone(),
+        name: default.provider_id.clone(),
+        models,
+        default_model: default.model_id.clone(),
+    };
+    let missing_default = ModelRef {
+        provider_id: "absent".into(),
+        model_id: "absent".into(),
+    };
+    let image_provider = provider(&image, vec![image.model_id.clone()]);
+    let catalog = crate::model_catalog(
+        missing_default.clone(),
+        vec![
+            provider(&later, vec![later.model_id.clone()]),
+            provider(
+                &expected,
+                vec![alternative.model_id.clone(), expected.model_id.clone()],
+            ),
+            image_provider.clone(),
+        ],
+        BTreeMap::from([
+            (image.clone(), image_adapter.clone()),
+            (expected.clone(), expected_adapter),
+            (alternative, other_adapter.clone()),
+            (later, other_adapter),
+        ]),
+    );
+    let mut context = runtime(&catalog).context;
+    context.session_id = Some("new-transcript-session".into());
+    let selector = SessionSelectorFixture {
+        current: Err(ModelSelectionError::SessionNotFound),
+        initial: Err(ModelSelectionError::ModelUnavailable),
+    };
+    let bound =
+        ScopedModelRuntime::for_catalog(&catalog, Some(&selector), None, context.clone(), CODECS);
+    let prepared = SessionModelFallback::Initial
+        .scope(&context, bound.prepare_call(None, None))
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, expected);
+    assert!(prepared.complete(call(1)).await.is_ok());
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+
+    let unavailable = SessionSelectorFixture {
+        current: Err(ModelSelectionError::SessionNotFound),
+        initial: Err(ModelSelectionError::Unavailable),
+    };
+    let bound = ScopedModelRuntime::for_catalog(
+        &catalog,
+        Some(&unavailable),
+        None,
+        context.clone(),
+        CODECS,
+    );
+    assert!(matches!(
+        SessionModelFallback::Initial
+            .scope(&context, bound.prepare_call(None, None))
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+
+    let image_only = crate::model_catalog(
+        missing_default,
+        vec![image_provider],
+        BTreeMap::from([(image, image_adapter)]),
+    );
+    let bound = ScopedModelRuntime::for_catalog(
+        &image_only,
+        Some(&selector),
+        None,
+        context.clone(),
+        CODECS,
+    );
+    assert!(matches!(
+        SessionModelFallback::Initial
+            .scope(&context, bound.prepare_call(None, None))
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
 }

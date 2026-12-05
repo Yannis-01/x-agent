@@ -2,14 +2,13 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use codeagent_plugin_agent_runtime::{
-    AgentRuntimePlugin, LlmRuntimePlugin, LlmRuntimeService, PLUGIN_ID,
-};
+use codeagent_plugin_agent_runtime::{AgentRuntimePlugin, PLUGIN_ID};
 use codeagent_plugin_plugin_framework::BuiltinRuntime;
 use context_management_contracts::context::service::ContextService;
-use cordis_rs::{FiberState, Service};
+use cordis_rs::{FiberState, PluginRunContext, Service, sdk::FunctionPlugin};
 use core_contracts::PluginId;
-use std::sync::Arc;
+use model_access_contracts::LlmRuntimeService;
+use std::{convert::Infallible, sync::Arc};
 
 #[path = "support/agent_context.rs"]
 mod agent_context;
@@ -27,7 +26,7 @@ async fn builtin_runtime_tracks_and_retires_the_agent_runtime_service() {
         .await
         .unwrap();
     let _runtime = builtin
-        .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, ())
+        .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
         .await
         .unwrap();
     let id = PluginId::from(PLUGIN_ID);
@@ -49,13 +48,19 @@ async fn published_model_service_is_used_by_the_runtime_and_retired_with_it() {
         .unwrap();
     builtin
         .mount_service::<_, LlmRuntimeService>(
-            LlmRuntimePlugin::new(LlmRuntimeService(Arc::new(TestModel(echo)))),
-            (),
+            FunctionPlugin::new(
+                LlmRuntimeService::NAME,
+                |ctx: PluginRunContext, service: Arc<LlmRuntimeService>| async move {
+                    ctx.provide(service).unwrap();
+                    Ok::<_, Infallible>(())
+                },
+            ),
+            LlmRuntimeService::new(TestModel(echo)),
         )
         .await
         .unwrap();
     let runtime = builtin
-        .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, ())
+        .mount_service::<_, AgentRuntimeService>(AgentRuntimePlugin, None)
         .await
         .unwrap();
     let receipt = runtime

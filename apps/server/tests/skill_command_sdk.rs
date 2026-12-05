@@ -28,7 +28,7 @@ use codeagent_sdk::{
         command::CommandListQuery,
         permission::{PermissionListQuery, PermissionReplyQuery, PermissionReplyRequest},
         prompt::{PromptAsyncRequest, SessionPromptAsyncQuery},
-        session::{SessionCommandQuery, SessionCreateQuery, SessionMessagesQuery},
+        session::{SessionCommandQuery, SessionMessagesQuery},
         skill::{SkillAddRequest, SkillListQuery},
     },
 };
@@ -285,23 +285,17 @@ impl Sdk {
             .unwrap_or_else(|error| panic!("GET {path} answered {text}: {error}"))
     }
 
-    /// 读取一个会话的消息。生成的客户端目前无法解析服务端返回的消息列表，见
-    /// `known_mismatches_between_the_contract_and_the_server`，所以这里用底层请求。
+    /// 通过生成的 SDK 读取消息响应中的 data 列表。
     async fn messages(&self, session: &str) -> Value {
-        let (status, messages, answer) = raw(
-            &self.fetch_v1,
-            Method::GET,
-            &format!("/session/{session}/message"),
-            None,
-        )
-        .await;
-        assert_eq!(status, 200, "{answer}");
-        messages
+        let page = self
+            .v1
+            .session_messages(session, None::<&SessionMessagesQuery>)
+            .await
+            .unwrap();
+        json_of(&page.data)
     }
 
-    /// 创建一个会话，返回会话编号。创建会话只有 v1 的服务端路径，并且目前只能
-    /// 用底层请求调用，原因见
-    /// `the_generated_client_cannot_read_the_session_answer_yet`。
+    /// 通过 v1 的底层请求客户端创建会话，返回会话编号。
     async fn new_session(&self) -> String {
         let (status, session, text) =
             raw(&self.fetch_v1, Method::POST, "/session", Some(&json!({}))).await;
@@ -324,15 +318,15 @@ fn names(items: &Value) -> Vec<String> {
         .collect()
 }
 
-/// 模型回复的正文，按顺序排列。
-fn assistant_texts(messages: &Value) -> Vec<String> {
+/// 给定角色的文本消息内容，按顺序排列。
+fn message_texts(messages: &Value, role: &str) -> Vec<String> {
     messages
         .as_array()
         .expect("the messages are an array")
         .iter()
-        .filter(|message| message["role"] == "assistant")
+        .filter(|message| message["info"]["role"] == role)
         .flat_map(|message| {
-            message["content"]
+            message["parts"]
                 .as_array()
                 .cloned()
                 .unwrap_or_default()
@@ -565,18 +559,7 @@ async fn every_skill_command_and_slash_command_operation_through_the_generated_s
     server.serve.abort();
 }
 
-/// 规范与服务端之间已知的不一致。它们不属于技能和命令的功能，但生成的客户端按规范
-/// 生成类型，所以在修正之前，相关的两个方法无法解析服务端的回答：
-///
-/// - 创建会话：服务端返回的会话数据中 `parentID` 为 `null`，规范把它定义为可以省略、
-///   但不能为空值的字符串。
-/// - 会话命令：规范规定返回值可以是任务的受理回执，也可以是一条直接展示的消息，
-///   生成的类型只有后一种；技能和命令作为提示词提交时，服务端返回的是受理回执。
-/// - 读取消息：规范定义的返回值是一个包含消息列表和游标的两元素结构，服务端
-///   返回的是消息列表本身。
-///
-/// 会话模块或规范修正后，这个测试会失败，届时应当把测试中对应的底层请求调用改回
-/// 正式的方法。
+/// 会话命令作为提示词提交时返回受理回执。生成的 SDK 目前只支持消息响应。
 #[tokio::test]
 async fn known_mismatches_between_the_contract_and_the_server() {
     let _serial = SERIAL.lock().await;
@@ -589,18 +572,6 @@ async fn known_mismatches_between_the_contract_and_the_server() {
     );
     settle().await;
     let sdk = Sdk::connect_to(server.address).await;
-    let error = sdk
-        .v1
-        .session_create(None::<&SessionCreateQuery>, &typed(json!({})))
-        .await
-        .expect_err("see the comment above");
-    assert!(
-        matches!(error, SdkError::Json(_)),
-        "the session answer can be read now, so switch `Sdk::new_session` back to the typed method"
-    );
-    // 同一个请求用底层请求发出时，服务端的回答是正常的。
-    assert!(!sdk.new_session().await.is_empty());
-
     let session = sdk.new_session().await;
     let error = sdk
         .v2
@@ -616,15 +587,6 @@ async fn known_mismatches_between_the_contract_and_the_server() {
         "the receipt of a session command can be read now, so switch the conversation test back to the typed method: {error:?}"
     );
 
-    let error = sdk
-        .v1
-        .session_messages(&session, None::<&SessionMessagesQuery>)
-        .await
-        .expect_err("see the comment above");
-    assert!(
-        matches!(error, SdkError::Json(_)),
-        "the messages of a session can be read now, so switch `Sdk::messages` back to the typed method: {error:?}"
-    );
     server.serve.abort();
 }
 
@@ -643,13 +605,11 @@ async fn the_conversation_operations_through_the_generated_sdk() {
     settle().await;
     let sdk = Sdk::connect_to(server.address).await;
 
-    // 创建会话只有 v1 的服务端路径；v2 的方法会到达一个不存在的路径。
+    // 生成的 SDK 未暴露会话创建方法，两个版本都通过底层请求访问兼容路由。
     let session = sdk.new_session().await;
-    refused!(
-        sdk.v2
-            .session_create(None::<&SessionCreateQuery>, &typed(json!({}))),
-        404
-    );
+    let (status, session_v2, answer) = sdk.call(Method::POST, "/session", Some(&json!({}))).await;
+    assert_eq!(status, 200, "{answer}");
+    assert!(session_v2["id"].as_str().is_some_and(|id| !id.is_empty()));
 
     // 会话命令：TUI 把用户输入的 `/名称` 发到这里。服务端返回任务的受理回执，
     // 生成的客户端目前无法解析它，见
@@ -679,15 +639,7 @@ async fn the_conversation_operations_through_the_generated_sdk() {
     let mut messages = Value::Null;
     for _ in 0..40 {
         messages = sdk.messages(&session).await;
-        let user_texts: Vec<&str> = messages
-            .as_array()
-            .map(|list| {
-                list.iter()
-                    .filter(|message| message["role"] == "user")
-                    .filter_map(|message| message["content"][0]["text"].as_str())
-                    .collect()
-            })
-            .unwrap_or_default();
+        let user_texts = message_texts(&messages, "user");
         let has_body = user_texts
             .iter()
             .any(|text| text.contains("Ship a release."));
@@ -697,13 +649,7 @@ async fn the_conversation_operations_through_the_generated_sdk() {
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
-    let user_texts: Vec<String> = messages
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|message| message["role"] == "user")
-        .filter_map(|message| message["content"][0]["text"].as_str().map(str::to_owned))
-        .collect();
+    let user_texts = message_texts(&messages, "user");
     assert!(
         user_texts
             .iter()
@@ -772,7 +718,7 @@ async fn the_skill_tool_answers_through_the_generated_sdk() {
             approvals += 1;
         }
         let messages = sdk.messages(&session).await;
-        if let Some(reply) = assistant_texts(&messages)
+        if let Some(reply) = message_texts(&messages, "assistant")
             .into_iter()
             .find(|text| text.contains("你好，这是技能 hello 的输出"))
         {
@@ -797,7 +743,7 @@ async fn the_skill_tool_answers_through_the_generated_sdk() {
     let mut ticks = 0;
     loop {
         let messages = sdk.messages(&session).await;
-        if assistant_texts(&messages)
+        if message_texts(&messages, "assistant")
             .iter()
             .any(|text| text.trim() == "pong")
         {
