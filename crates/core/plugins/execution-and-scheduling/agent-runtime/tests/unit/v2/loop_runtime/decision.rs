@@ -1,9 +1,8 @@
 use super::*;
+use model_access_contracts::inference::ContentBlock;
 
-/// 构造一个已结算的轮次：带指定数量的已提交工具调用和指定的错误。
-///
-/// 结算会把本轮的工作数据归档移走，所以判定只能依赖轮次摘要里的工具调用数。
-fn settled_turn(tool_calls: usize, errors: Vec<LoopError>) -> LoopContext {
+/// 构造一个已结算的轮次，附带已完成的工具调用和错误。
+fn settled_turn(tool_calls: Vec<ContentBlock>, errors: Vec<LoopError>) -> LoopContext {
     let mut ctx = LoopContext::for_test(
         LoopInput {
             runtime_id: "rt".into(),
@@ -18,7 +17,7 @@ fn settled_turn(tool_calls: usize, errors: Vec<LoopError>) -> LoopContext {
         LoopLimits::default(),
     );
     ctx.current_turn.summary.errors = errors;
-    ctx.current_turn.summary.tools_submitted = tool_calls as u32;
+    ctx.current_turn.tool_calls = tool_calls;
     ctx
 }
 
@@ -37,11 +36,20 @@ fn transient_error() -> LoopError {
 fn a_final_answer_completes_and_tool_calls_continue() {
     let engine = LoopEngine::new();
     assert_eq!(
-        engine.check_turn_end(&settled_turn(0, Vec::new())),
+        engine.check_turn_end(&settled_turn(Vec::new(), Vec::new())),
         TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Completed))
     );
     assert_eq!(
-        engine.check_turn_end(&settled_turn(1, Vec::new())),
+        engine.check_turn_end(&settled_turn(
+            vec![ContentBlock::ToolUse {
+                id: "call".into(),
+                name: "tool".into(),
+                input: serde_json::json!({}),
+                caller: None,
+                cache_control: None,
+            }],
+            Vec::new(),
+        )),
         TurnCheck::Decided(TurnDecision::NextTurn)
     );
 }
@@ -49,10 +57,10 @@ fn a_final_answer_completes_and_tool_calls_continue() {
 #[test]
 fn an_error_asks_for_a_retry_only_once() {
     let engine = LoopEngine::new();
-    let ctx = settled_turn(0, vec![transient_error()]);
+    let ctx = settled_turn(Vec::new(), vec![transient_error()]);
     assert_eq!(engine.check_turn_end(&ctx), TurnCheck::Retry);
     // 引擎决定重试这个错误之后，重试的那一轮再次出现同一个错误时不再重试。
-    let retry_turn = settled_turn(0, vec![transient_error()]);
+    let retry_turn = settled_turn(Vec::new(), vec![transient_error()]);
     retry_turn
         .stop_state()
         .lock()
@@ -67,13 +75,13 @@ fn an_error_asks_for_a_retry_only_once() {
 #[test]
 fn interruption_and_extension_stop_win_over_an_error() {
     let engine = LoopEngine::new();
-    let ctx = settled_turn(0, vec![transient_error()]);
+    let ctx = settled_turn(Vec::new(), vec![transient_error()]);
     ctx.stop_state().lock().unwrap().interrupt();
     assert_eq!(
         engine.check_turn_end(&ctx),
         TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Interrupted))
     );
-    let ctx = settled_turn(0, vec![transient_error()]);
+    let ctx = settled_turn(Vec::new(), vec![transient_error()]);
     ctx.stop_state()
         .lock()
         .unwrap()

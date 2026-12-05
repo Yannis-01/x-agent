@@ -1,4 +1,4 @@
-use super::{LoopContext, LoopEngine};
+use super::{LoopContext, LoopEngine, git_bash};
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
 use context_management_contracts::{
@@ -9,7 +9,7 @@ use context_management_contracts::{
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::ModelRef;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallParams, CallPurpose, MessageContent, Role, SystemBlock,
+    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, MessageContent, Role, SystemBlock,
 };
 
 impl LoopEngine {
@@ -44,7 +44,7 @@ impl LoopEngine {
                 session_id, model, QuerySource(query_source.into()),
             ) => result?,
         };
-        let (mut messages, system, tools) = if let Some(snapshot) = snapshot {
+        let (mut messages, system, mut tools) = if let Some(snapshot) = snapshot {
             (snapshot.messages, snapshot.system, snapshot.tools)
         } else {
             let system = (!agent.system_prompt.is_empty())
@@ -56,14 +56,31 @@ impl LoopEngine {
                 .collect();
             (Vec::new(), system, Vec::new())
         };
-        if let Some(history) = &self.conversation_history {
-            messages.extend(history.messages(session_id));
-        }
-        messages.push(AdapterMessage {
-            role: Role::User,
-            content: MessageContent::Text(ctx.input.prompt.text.clone()),
+        tools.retain(|tool| tool.name != git_bash::NAME);
+        tools.push(git_bash::definition());
+        let messages = ctx.request_messages.get_or_insert_with(|| {
+            if messages.is_empty() && let Some(history) = &self.conversation_history {
+                messages.extend(history.messages(session_id));
+            }
+            let prompt = &ctx.input.prompt.text;
+            let has_input = ctx.user_input_persisted && messages.last().is_some_and(|message| {
+                message.role == Role::User && match &message.content {
+                    MessageContent::Text(text) => text == prompt,
+                    MessageContent::Blocks(blocks) => matches!(
+                        blocks.as_slice(), [ContentBlock::Text { text, .. }] if text == prompt
+                    ),
+                }
+            });
+            if !has_input {
+                messages.push(AdapterMessage {
+                    role: Role::User,
+                    content: MessageContent::Text(prompt.clone()),
+                });
+            }
+            remove_incomplete_tools(&mut messages);
+            messages
         });
-        messages.extend_from_slice(&ctx.model_history);
+        let messages = messages.iter().chain(&ctx.model_history).cloned().collect();
         let mut metadata = model_access_contracts::inference::CallMetadata::default();
         metadata.query_source = Some(query_source.into());
         let mut params = CallParams::default();
@@ -133,4 +150,37 @@ fn context_error(error: ViewError) -> (LoopErrorReason, String) {
         ViewError::Internal(_) => "session context unavailable",
     };
     (LoopErrorReason::HandlerFailed, message.into())
+}
+
+/// Keep complete historical exchanges, when the transcript contains unfinished tool calls.
+fn remove_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
+    let mut complete = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for message in messages.iter() {
+        match &message.content {
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    match block {
+                        ContentBlock::ToolUse { id, .. } => pending.push(id),
+                        ContentBlock::ToolResult { tool_use_id, .. } if pending.contains(&tool_use_id) => {
+                            complete.insert(tool_use_id.clone());
+                        }
+                        _ => pending.clear(),
+                    }
+                }
+            }
+            MessageContent::Text(_) => pending.clear(),
+        }
+    }
+    messages.retain_mut(|message| match &mut message.content {
+        MessageContent::Blocks(blocks) => {
+            blocks.retain(|block| match block {
+                ContentBlock::ToolUse { id, .. } => complete.contains(id),
+                ContentBlock::ToolResult { tool_use_id, .. } => complete.contains(tool_use_id),
+                _ => true,
+            });
+            !blocks.is_empty()
+        }
+        MessageContent::Text(_) => true,
+    });
 }

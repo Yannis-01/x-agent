@@ -249,6 +249,61 @@ fn call(input_token_count: u64) -> AdapterCall {
     }
 }
 
+#[test]
+fn chat_codec_encodes_custom_tool_history() {
+    use model_access_contracts::inference::{EncodeContext, ToolSchema};
+    use serde_json::json;
+
+    let codec = cac_codec_openai::OpenAiChatCodec::new(
+        ProtocolProfile::openai_chat(),
+        cac_codec_openai::streaming::UsageMode::Strict,
+    );
+    let mut input = call(1);
+    input.tools.push(ToolSchema {
+        name: "git-bash".into(),
+        description: None,
+        input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+        cache_control: None,
+        allowed_callers: None,
+        defer_loading: None,
+        eager_input_streaming: None,
+        strict: None,
+    });
+    input.messages.extend([
+        AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolUse {
+                id: "call-1".into(),
+                name: "git-bash".into(),
+                input: json!({"command":"echo hello"}),
+                caller: None,
+                cache_control: None,
+            }]),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(),
+                content: Some(MessageContent::Text("hello".into())),
+                is_error: Some(false),
+                cache_control: None,
+            }]),
+        },
+    ]);
+    let wire = codec
+        .encode(&input, &EncodeContext {
+            model: "org/model".into(),
+            capabilities: Arc::new(ModelCapabilities::default()),
+            controls: CallControls::default(),
+        })
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&wire.body).unwrap();
+    assert_eq!(body["tools"][0]["function"]["name"], "git-bash");
+    assert_eq!(body["messages"][1]["tool_calls"][0]["id"], "call-1");
+    assert_eq!(body["messages"][2]["tool_call_id"], "call-1");
+    assert_eq!(body["messages"][2]["content"], "hello");
+}
+
 #[tokio::test]
 async fn window_and_preparation_do_not_send_then_dispatch_validates_the_actual_input() {
     let (catalog, model, sends) = fixture(vec![Modality::Text]);
@@ -431,7 +486,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
         },
         profile: None,
     });
-    let catalog = LlmRuntime::new(
+    let catalog = crate::model_catalog(
         default_model.clone(),
         vec![ModelProviderInfo {
             id: model.provider_id.clone(),

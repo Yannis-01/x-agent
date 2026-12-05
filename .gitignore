@@ -9,3 +9,5 @@ __pycache__/
 .worktrees/
 .idea/
 /.vscode/.local/
+/logs/
+/target*/

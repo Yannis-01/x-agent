@@ -13,7 +13,9 @@ use std::sync::{Arc, Mutex};
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
-use loop_services::{TestContext, loop_context, publish_context};
+use loop_services::{
+    TestContext, loop_context, model_context, publish_context, tool_then_final_model,
+};
 
 fn input() -> LoopInput {
     LoopInput {
@@ -179,7 +181,7 @@ async fn lifecycle_waterfall_errors_are_reported_and_open_turns_finalize() {
 }
 
 #[tokio::test]
-async fn cordis_waterfall_precedes_each_phase_notification() {
+async fn cordis_waterfall_precedes_notifications_for_executed_phases() {
     let (_runtime, ctx, _fiber) = host_context(None).await;
     let calls = Arc::new(Mutex::new(Vec::new()));
     let waterfall_calls = calls.clone();
@@ -195,8 +197,6 @@ async fn cordis_waterfall_precedes_each_phase_notification() {
                 (Phase::ContextAssembly, Some(PhaseResult::Completed)) => 1,
                 (Phase::ModelRequest, None) => 2,
                 (Phase::ModelRequest, Some(PhaseResult::Completed)) => 3,
-                (Phase::ToolExecution, None) => 4,
-                (Phase::ToolExecution, Some(PhaseResult::Completed)) => 5,
                 unexpected => panic!("unexpected Phase Waterfall input {unexpected:?}"),
             };
             let previous = args
@@ -231,21 +231,18 @@ async fn cordis_waterfall_precedes_each_phase_notification() {
         .await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let calls = calls.lock().unwrap();
-    let expected: Vec<_> = [
-        Phase::ContextAssembly,
-        Phase::ModelRequest,
-        Phase::ToolExecution,
-    ]
-    .into_iter()
-    .flat_map(|phase| {
-        [
-            ("waterfall", phase, None),
-            ("emit", phase, None),
-            ("waterfall", phase, Some(PhaseResult::Completed)),
-            ("emit", phase, Some(PhaseResult::Completed)),
-        ]
-    })
-    .collect();
+    let mut expected: Vec<_> = [Phase::ContextAssembly, Phase::ModelRequest]
+        .into_iter()
+        .flat_map(|phase| {
+            [
+                ("waterfall", phase, None),
+                ("emit", phase, None),
+                ("waterfall", phase, Some(PhaseResult::Completed)),
+                ("emit", phase, Some(PhaseResult::Completed)),
+            ]
+        })
+        .collect();
+    expected.push(("emit", Phase::ToolExecution, Some(PhaseResult::NotExecuted)));
     assert_eq!(*calls, expected);
 }
 
@@ -257,7 +254,7 @@ async fn after_phase_waterfall_error_preserves_the_result_and_skips_later_phases
         Phase::ToolExecution,
     ];
     for (index, failed_phase) in phases.into_iter().enumerate() {
-        let (_runtime, ctx, _fiber) = host_context(None).await;
+        let (_runtime, ctx) = model_context(tool_then_final_model()).await;
         let calls = Arc::new(Mutex::new(Vec::new()));
         let observed = calls.clone();
         ctx.on::<LoopPhaseWaterfall>(Listener::around(move |_, args: LoopPhaseHook, next| {

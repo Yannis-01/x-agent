@@ -5,8 +5,10 @@ mod context_assembly_invoke;
 mod decision;
 mod engine;
 mod extensions;
+mod git_bash;
 mod handle;
 mod llm_request_invoke;
+pub(crate) mod log;
 mod phases;
 mod session_append_invoke;
 mod stop_state;
@@ -25,6 +27,7 @@ use decision::{TurnCheck, TurnDecision};
 pub use engine::LoopEngine;
 pub use extensions::{HookFuture, LoopExtension};
 pub use handle::DefaultLoopHandle;
+pub use log::LOG_TARGET;
 use stop_state::StopState;
 
 /// 默认 Loop 的具体工厂类型。

@@ -242,8 +242,21 @@ impl ContextApi for Context {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<Option<ContextContext>, ViewError>> {
         Box::pin(async move {
-            let registered = self.inner.registered().contains(session_id);
-            Ok(registered.then(|| self.handle()))
+            if !self.inner.registered().contains(session_id) {
+                return Ok(None);
+            }
+            // 上下文登记仍在时，底层会话可能已被空闲回收。恢复历史后再交出句柄。
+            self.inner
+                .run
+                .get::<SessionService>()
+                .map_err(|error| ViewError::Internal(error.to_string()))?
+                .call_async(|session, _| async move {
+                    session.api.open_session(session_id, None).await
+                })
+                .await
+                .map_err(|error| ViewError::Internal(error.to_string()))?
+                .map_err(map_session_error)?;
+            Ok(Some(self.handle()))
         })
     }
 

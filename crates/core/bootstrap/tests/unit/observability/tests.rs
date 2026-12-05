@@ -1,5 +1,10 @@
 use super::config::*;
-use std::{cell::Cell, collections::BTreeMap, env};
+use std::{
+    cell::Cell,
+    collections::BTreeMap,
+    env, io,
+    sync::{Arc, Mutex},
+};
 
 #[path = "tests/collector.rs"]
 mod collector;
@@ -25,20 +30,23 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
 
     let captured = Captured::default();
     let writer = captured.clone();
-    tracing::subscriber::with_default(super::subscriber(None, move || writer.clone()), || {
-        tracing::error!(target: "codeagent_security", severity = "P0", "fixture security event");
-        tracing::warn!(
-            target: super::LOCAL_WORKER_DEPENDENCY_TARGET,
-            missing_optional_services = 1,
-            "worker_optional_dependencies_degraded"
-        );
-        tracing::warn!(
-            target: super::LOCAL_WASI_DEPENDENCY_TARGET,
-            missing_optional_services = 2,
-            "wasi_optional_dependencies_degraded"
-        );
-        tracing::error!(target: "external_dependency", "fixture external event");
-    });
+    tracing::subscriber::with_default(
+        super::subscriber(None, move || writer.clone(), std::io::sink),
+        || {
+            tracing::error!(target: "codeagent_security", severity = "P0", "fixture security event");
+            tracing::warn!(
+                target: super::LOCAL_WORKER_DEPENDENCY_TARGET,
+                missing_optional_services = 1,
+                "worker_optional_dependencies_degraded"
+            );
+            tracing::warn!(
+                target: super::LOCAL_WASI_DEPENDENCY_TARGET,
+                missing_optional_services = 2,
+                "wasi_optional_dependencies_degraded"
+            );
+            tracing::error!(target: "external_dependency", "fixture external event");
+        },
+    );
     let lines = captured.0.lock().unwrap();
     let lines: Vec<serde_json::Value> = std::str::from_utf8(&lines)
         .unwrap()
@@ -52,6 +60,75 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
     assert_eq!(lines[1]["fields"]["missing_optional_services"], 1);
     assert_eq!(lines[2]["target"], super::LOCAL_WASI_DEPENDENCY_TARGET);
     assert_eq!(lines[2]["fields"]["missing_optional_services"], 2);
+}
+
+/// SDV for `subscriber` 中 Agent Runtime 日志层与本机日志层的分工
+///
+/// # Brief
+/// 1. 用两个内存 writer 分别作为本机日志层和 Agent Runtime 文件层的输出。
+/// 2. 先后以 Agent Runtime 的 target、宿主自己的 target 和无关 target 各发一条事件。
+/// 3. 断言 Agent Runtime 的事件只进入文件层，宿主事件只进入本机层，无关 target 两处都不进入。
+#[test]
+fn sdv_observability_routes_agent_runtime_events_only_to_the_runtime_log() {
+    let local = Captured::default();
+    let runtime_log = Captured::default();
+    let local_writer = local.clone();
+    let runtime_writer = runtime_log.clone();
+    tracing::subscriber::with_default(
+        super::subscriber(
+            None,
+            move || local_writer.clone(),
+            move || runtime_writer.clone(),
+        ),
+        || {
+            tracing::info!(
+                target: codeagent_plugin_agent_runtime::LOG_TARGET,
+                "fixture runtime event"
+            );
+            tracing::info!(target: super::TARGET, "fixture host event");
+            tracing::info!(target: "external_dependency", "fixture external event");
+        },
+    );
+
+    let runtime_lines = runtime_log.lines();
+    assert_eq!(runtime_lines.len(), 1);
+    assert_eq!(runtime_lines[0]["target"], "codeagent_agent_runtime");
+    assert_eq!(
+        runtime_lines[0]["fields"]["message"],
+        "fixture runtime event"
+    );
+    assert_eq!(runtime_lines[0]["level"], "INFO");
+
+    let local_lines = local.lines();
+    assert_eq!(local_lines.len(), 1);
+    assert_eq!(local_lines[0]["target"], super::TARGET);
+    assert_eq!(local_lines[0]["fields"]["message"], "fixture host event");
+}
+
+/// 把写出的字节收集到共享缓冲区的 writer，供日志层测试断言输出。
+#[derive(Clone, Default)]
+struct Captured(Arc<Mutex<Vec<u8>>>);
+
+impl io::Write for Captured {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Captured {
+    /// 把捕获到的内容按 JSON 行解析；非 JSON 内容会让测试 panic。
+    fn lines(&self) -> Vec<serde_json::Value> {
+        let bytes = self.0.lock().unwrap();
+        std::str::from_utf8(&bytes)
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
 }
 
 fn variables(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Result<String, env::VarError> {
