@@ -10,7 +10,7 @@ use cmdline_contracts::{AppExit, CommandRegistry, ReadyController};
 use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_headless_commands::{
     Factory, HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessOutcome,
-    HeadlessRequest, HeadlessRun,
+    HeadlessRequest, HeadlessRun, PermissionMode,
 };
 use cordis_plugin_sdk::{Context, Runtime};
 
@@ -131,6 +131,8 @@ async fn sdv_print_accepts_both_spellings_and_prints_the_reply() {
         assert_eq!(asked.len(), 1, "{spelling}");
         assert_eq!(asked[0].prompt, "hello there", "{spelling}");
         assert_eq!(asked[0].model, None);
+        assert_eq!(asked[0].agent, None);
+        assert_eq!(asked[0].permission_mode, None);
         assert_eq!(asked[0].system_prompt, None);
         assert_eq!(asked[0].allowed_tools, None);
         assert!(asked[0].disallowed_tools.is_empty());
@@ -154,6 +156,10 @@ async fn sdv_print_options_are_forwarded_to_the_runtime() {
             "hi",
             "--model",
             "acme/llm-x",
+            "--agent",
+            "reviewer",
+            "--permission-mode",
+            "plan",
             "--system-prompt",
             "Be terse.",
             "--allowed-tools",
@@ -171,6 +177,8 @@ async fn sdv_print_options_are_forwarded_to_the_runtime() {
     assert_eq!(stdout, "hi\n\npong\n");
     let asked = asked.lock().unwrap();
     assert_eq!(asked[0].model, Some(("acme".into(), "llm-x".into())));
+    assert_eq!(asked[0].agent.as_deref(), Some("reviewer"));
+    assert_eq!(asked[0].permission_mode, Some(PermissionMode::Plan));
     assert_eq!(asked[0].system_prompt.as_deref(), Some("Be terse."));
     assert_eq!(
         asked[0].allowed_tools,
@@ -204,6 +212,8 @@ async fn sdv_print_rejects_invalid_option_combinations() {
     for invalid in [
         vec!["-p", "hi", "--model", "llm-x"],
         vec!["-p", "hi", "--model", "acme/"],
+        vec!["-p", "hi", "--agent", "   "],
+        vec!["-p", "hi", "--permission-mode", "unknown"],
         vec![
             "-p",
             "hi",
@@ -216,6 +226,39 @@ async fn sdv_print_rejects_invalid_option_combinations() {
         vec!["-p", "hi", "--system-prompt"],
     ] {
         assert!(validate(&fx, &invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[tokio::test]
+async fn sdv_print_does_not_register_options_without_create_or_run_fields() {
+    let fx = fixture(&[], true).await;
+    for unsupported in [
+        vec!["-p", "hi", "--fallback-model", "acme/backup"],
+        vec!["-p", "hi", "--thinking", "extended"],
+        vec!["-p", "hi", "--max-turns", "2"],
+        vec!["-p", "hi", "--max-budget-usd", "1"],
+        vec!["-p", "hi", "--task-budget", "10"],
+        vec!["-p", "hi", "--json-schema", "{}"],
+    ] {
+        assert!(validate(&fx, &unsupported).is_err(), "{unsupported:?}");
+    }
+}
+
+#[tokio::test]
+async fn sdv_print_accepts_all_session_permission_modes() {
+    for (name, expected) in [
+        ("default", PermissionMode::Default),
+        ("plan", PermissionMode::Plan),
+        ("acceptEdits", PermissionMode::AcceptEdits),
+        ("bypassPermissions", PermissionMode::BypassPermissions),
+        ("dontAsk", PermissionMode::DontAsk),
+        ("auto", PermissionMode::Auto),
+    ] {
+        let fx = fixture(&text_args(&["-p", "hi", "--permission-mode", name]), true).await;
+        let asked = Arc::clone(&fx.asked);
+        let (code, _) = run(fx).await;
+        assert_eq!(code, 0, "{name}");
+        assert_eq!(asked.lock().unwrap()[0].permission_mode, Some(expected));
     }
 }
 

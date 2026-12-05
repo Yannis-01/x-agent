@@ -9,6 +9,10 @@ pub struct HeadlessRequest {
     pub prompt: String,
     /// Provider and model to use; the runtime's default is used when omitted.
     pub model: Option<(String, String)>,
+    /// Agent name passed to session creation and the run's agent type.
+    pub agent: Option<String>,
+    /// Permission mode assigned to the new session.
+    pub permission_mode: Option<PermissionMode>,
     /// Text that replaces the default system prompt.
     pub system_prompt: Option<String>,
     /// Tool names that stay available; an empty list disables every tool.
@@ -17,6 +21,23 @@ pub struct HeadlessRequest {
     pub disallowed_tools: Vec<String>,
     /// Whether the user's prompt is printed before the reply.
     pub replay_user_messages: bool,
+}
+
+/// Permission modes accepted by session creation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PermissionMode {
+    /// Automatically accept edit operations.
+    AcceptEdits,
+    /// Bypass permission checks.
+    BypassPermissions,
+    /// Use the default permission policy.
+    Default,
+    /// Do not ask interactively; deny operations that require approval.
+    DontAsk,
+    /// Stay in planning mode and disallow mutating operations.
+    Plan,
+    /// Select permission behavior automatically.
+    Auto,
 }
 
 /// How one headless run ended.

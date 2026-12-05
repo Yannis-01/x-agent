@@ -8,7 +8,7 @@ use cmdline_contracts::{
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::json;
 
-use crate::{HeadlessBackend, HeadlessRequest, HeadlessService};
+use crate::{HeadlessBackend, HeadlessRequest, HeadlessService, PermissionMode};
 
 mod factory;
 pub use factory::{Activation, Factory};
@@ -16,6 +16,8 @@ pub use factory::{Activation, Factory};
 const PRINT: &str = "headless.print";
 const PROMPT: &str = "prompt";
 const MODEL: &str = "model";
+const AGENT: &str = "agent";
+const PERMISSION_MODE: &str = "permission-mode";
 const SYSTEM_PROMPT: &str = "system-prompt";
 const SYSTEM_PROMPT_FILE: &str = "system-prompt-file";
 const ALLOWED_TOOLS: &str = "allowed-tools";
@@ -91,6 +93,11 @@ impl Plugin for HeadlessCommandGroupPlugin {
             value(
                 MODEL,
                 "Model written as <provider>/<model>; the default model is used when omitted",
+            ),
+            value(AGENT, "Agent name used for the session and run"),
+            value(
+                PERMISSION_MODE,
+                "Session permission mode: default, plan, acceptEdits, bypassPermissions, dontAsk or auto",
             ),
             value(
                 SYSTEM_PROMPT,
@@ -208,6 +215,16 @@ fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
             Some((provider.trim().to_owned(), model.trim().to_owned()))
         }
     };
+    let agent = match text(intent, AGENT)? {
+        Some(value) if value.trim().is_empty() => {
+            return Err(ArgumentError("--agent requires a non-empty name".into()));
+        }
+        Some(value) => Some(value.trim().to_owned()),
+        None => None,
+    };
+    let permission_mode = text(intent, PERMISSION_MODE)?
+        .map(parse_permission_mode)
+        .transpose()?;
     let from_text = text(intent, SYSTEM_PROMPT)?;
     let from_file = text(intent, SYSTEM_PROMPT_FILE)?;
     if from_text.is_some() && from_file.is_some() {
@@ -236,11 +253,29 @@ fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
     Ok(HeadlessRequest {
         prompt: prompt.to_owned(),
         model,
+        agent,
+        permission_mode,
         system_prompt,
         allowed_tools: names(listed),
         disallowed_tools: names(text(intent, DISALLOWED_TOOLS)?).unwrap_or_default(),
         replay_user_messages: matches!(intent.options.get(REPLAY), Some(OptionValue::Present)),
     })
+}
+
+fn parse_permission_mode(value: &str) -> Result<PermissionMode, ArgumentError> {
+    let normalized = value.trim().to_ascii_lowercase().replace(['-', '_'], "");
+    match normalized.as_str() {
+        "acceptedits" => Ok(PermissionMode::AcceptEdits),
+        "bypasspermissions" => Ok(PermissionMode::BypassPermissions),
+        "default" => Ok(PermissionMode::Default),
+        "dontask" => Ok(PermissionMode::DontAsk),
+        "plan" => Ok(PermissionMode::Plan),
+        "auto" => Ok(PermissionMode::Auto),
+        _ => Err(ArgumentError(
+            "--permission-mode must be default, plan, acceptEdits, bypassPermissions, dontAsk or auto"
+                .into(),
+        )),
+    }
 }
 
 fn unavailable() -> CommandError {
