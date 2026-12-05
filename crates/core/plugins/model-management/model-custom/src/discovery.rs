@@ -3,9 +3,12 @@ use crate::{
     catalog_storage::{CatalogDatabase, CatalogKey, CatalogRow},
     settings::SettingsModelPolicy,
 };
-use core_contracts::{CustomModelGateway, Modality, ModelRouteScope};
+use core_contracts::{
+    CustomModelGateway, ErrorCategory, Modality, ModelAdapterIdentity, ModelRef, ModelRouteScope,
+};
+use model_access_contracts::inference::{EffortValue, ThinkingConfig};
 use model_providers_contracts::model_defaults::{
-    ModelDefaults, ReasoningEffort, SettingsModelGateway,
+    ModelDefaults, ReasoningEffort, ResolvedCallDefaults, SettingsModelGateway,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -81,6 +84,8 @@ impl CatalogSnapshot {
 struct CatalogPayload {
     schema_version: u8,
     profile_digest: String,
+    #[serde(rename = "providerId", skip_serializing_if = "Option::is_none")]
+    provider_id: Option<String>,
     models: Vec<CatalogModel>,
 }
 
@@ -89,6 +94,8 @@ struct CatalogPayload {
 struct CatalogModel {
     model_id: String,
     discovered: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    config_digest: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     context: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -233,13 +240,12 @@ impl RemoteModelsFetcher {
         for (id, adapter) in &registration.adapters {
             let capabilities = adapter.model_capabilities();
             let mut defaults = match &self.source {
-                ModelSource::Settings { policy, .. } => policy.defaults_for(id),
+                ModelSource::Settings { policy, .. } => policy.catalog_defaults_for(id),
                 ModelSource::Explicit(_) => ModelDefaults::default(),
             };
-            let custom_config = defaults
-                .reasoning_effort
-                .take()
-                .map(|reasoning_effort| CustomConfig { reasoning_effort });
+            defaults.max_output_tokens = defaults
+                .max_output_tokens
+                .or(capabilities.max_output_tokens);
             let protocol = &capabilities.protocol;
             // Only persist confirmed capabilities under the shared directory field names.
             let features = CatalogCapabilities {
@@ -273,6 +279,7 @@ impl RemoteModelsFetcher {
             let model = CatalogModel {
                 model_id: id.clone(),
                 discovered: discovered.contains(id),
+                config_digest: adapter_config_digest(&adapter.identity()),
                 context: capabilities.context_window,
                 input: capabilities.max_input_tokens,
                 output: capabilities.max_output_tokens,
@@ -280,7 +287,7 @@ impl RemoteModelsFetcher {
                     .then_some(Modalities { input, output }),
                 capabilities: (features != CatalogCapabilities::default()).then_some(features),
                 model_param: (defaults != ModelDefaults::default()).then_some(defaults),
-                custom_config,
+                custom_config: None,
             };
             digest.update(adapter.protocol_profile().unwrap_or_default().as_bytes());
             digest.update([0]);
@@ -290,6 +297,7 @@ impl RemoteModelsFetcher {
         let payload = CatalogPayload {
             schema_version: SCHEMA_VERSION,
             profile_digest: hex::encode(digest.finalize()),
+            provider_id: Some(registration.provider_id().to_owned()),
             models,
         };
         let fetched_at = snapshot
@@ -340,6 +348,85 @@ impl ActiveModelDiscovery {
                 (&self.fetcher.source, &proposed.source),
                 (ModelSource::Settings { policy: current, .. }, ModelSource::Settings { policy: next, .. }) if current == next
             )
+    }
+
+    pub(super) async fn call_defaults(
+        &self,
+        model: &ModelRef,
+        identity: &ModelAdapterIdentity,
+    ) -> Result<ResolvedCallDefaults, ErrorCategory> {
+        let (Some(cache), ModelSource::Settings { .. }) = (&self.cache, &self.fetcher.source)
+        else {
+            return Ok(ResolvedCallDefaults::default());
+        };
+        let Some(digest) = adapter_config_digest(identity) else {
+            return Ok(ResolvedCallDefaults::default());
+        };
+        if !self.is_active() {
+            return Err(ErrorCategory::Unavailable);
+        }
+
+        let row = cache
+            .read(&self.key)
+            .await
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        if let Some(controls) = cached_call_defaults(row.as_ref(), model, &digest) {
+            return self.check_cached_controls(controls);
+        }
+
+        // A cold project provider or an older cache row may need the current profile written first.
+        let mut current = self.current.lock().await;
+        let row = cache
+            .read(&self.key)
+            .await
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        if let Some(controls) = cached_call_defaults(row.as_ref(), model, &digest) {
+            return self.check_cached_controls(controls);
+        }
+        let restored;
+        let snapshot = if current.initialized {
+            &current.snapshot
+        } else {
+            restored = row.as_ref().and_then(decode_row).unwrap_or_default();
+            &restored
+        };
+        let registration = self
+            .fetcher
+            .registration(&snapshot.models)
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        let row = self
+            .fetcher
+            .row(snapshot, &registration)
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        if cached_call_defaults(Some(&row), model, &digest).is_none() {
+            return Err(ErrorCategory::Unavailable);
+        }
+        if !cache
+            .write(&self.key, &row, || self.is_active())
+            .await
+            .map_err(|_| ErrorCategory::Unavailable)?
+        {
+            return Err(ErrorCategory::Unavailable);
+        }
+        current.persisted = Some(row);
+
+        let stored = cache
+            .read(&self.key)
+            .await
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        let controls = cached_call_defaults(stored.as_ref(), model, &digest)
+            .ok_or(ErrorCategory::Unavailable)?;
+        self.check_cached_controls(controls)
+    }
+
+    fn check_cached_controls(
+        &self,
+        defaults: ResolvedCallDefaults,
+    ) -> Result<ResolvedCallDefaults, ErrorCategory> {
+        if !self.is_active() || defaults.controls.max_output_tokens_override == Some(0) {
+            return Err(ErrorCategory::Unavailable);
+        }
+        Ok(defaults)
     }
 
     pub fn retire(&self) {
@@ -507,7 +594,54 @@ impl ActiveModelDiscovery {
     }
 }
 
-fn decode_row(row: &CatalogRow) -> Option<CatalogSnapshot> {
+fn adapter_config_digest(identity: &ModelAdapterIdentity) -> Option<String> {
+    identity
+        .approval
+        .as_ref()
+        .or(identity.text.as_ref())
+        .map(|identity| hex::encode(identity.config_digest))
+}
+
+fn cached_call_defaults(
+    row: Option<&CatalogRow>,
+    model: &ModelRef,
+    digest: &str,
+) -> Option<ResolvedCallDefaults> {
+    let payload = decode_payload(row?)?;
+    if payload.provider_id.as_deref() != Some(model.provider_id.as_str()) {
+        return None;
+    }
+    let entry = payload.models.into_iter().find(|entry| {
+        entry.model_id == model.model_id && entry.config_digest.as_deref() == Some(digest)
+    })?;
+    let defaults = entry.model_param.unwrap_or_default();
+    let mut controls = defaults.call_controls.unwrap_or_default();
+    controls.temperature = controls.temperature.or(defaults.temperature);
+    controls.top_p = controls.top_p.or(defaults.top_p);
+    controls.stop = controls.stop.or(defaults.stop);
+    controls.max_output_tokens_override = controls
+        .max_output_tokens_override
+        .or(defaults.max_output_tokens)
+        .or(entry.output);
+    controls.thinking = controls
+        .thinking
+        .or(defaults.enable_thinking.map(|enabled| {
+            if enabled {
+                ThinkingConfig::Adaptive
+            } else {
+                ThinkingConfig::Disabled
+            }
+        }));
+    controls.effort_value = controls.effort_value.or_else(|| {
+        defaults
+            .reasoning_effort
+            .or(entry.custom_config.map(|config| config.reasoning_effort))
+            .map(|effort| EffortValue(effort.as_str().into()))
+    });
+    Some(ResolvedCallDefaults { controls })
+}
+
+fn decode_payload(row: &CatalogRow) -> Option<CatalogPayload> {
     let payload: CatalogPayload = serde_json::from_str(&row.payload).ok()?;
     if payload.schema_version != SCHEMA_VERSION
         || payload.profile_digest.len() != 64
@@ -518,6 +652,11 @@ fn decode_row(row: &CatalogRow) -> Option<CatalogSnapshot> {
     {
         return None;
     }
+    Some(payload)
+}
+
+fn decode_row(row: &CatalogRow) -> Option<CatalogSnapshot> {
+    let payload = decode_payload(row)?;
     let fetched_at = match row.fetched_at.as_deref() {
         Some(value) => Some(OffsetDateTime::parse(value, &Rfc3339).ok()?),
         None if payload.models.iter().any(|model| model.discovered) => return None,

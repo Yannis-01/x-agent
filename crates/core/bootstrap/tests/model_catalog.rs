@@ -8,11 +8,20 @@ use axum::{
 };
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use cordis_rs::{InjectSpec, Plugin, PluginRunContext, ServiceRef};
 use core_bootstrap::LocalService;
-use core_contracts::ModelRef;
+use core_contracts::{CallContext, ModelRef};
+use core_runtime_services::llm::{LlmRuntimeService, SessionModelFallback};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    convert::Infallible,
+    io,
+    net::SocketAddr,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -58,6 +67,143 @@ async fn complete(
         "choices": [{"message": {"role": "assistant", "content": "ack"}, "finish_reason": "stop"}],
         "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
     }))
+}
+
+struct ModelProbe;
+
+impl Plugin for ModelProbe {
+    type Config = mpsc::UnboundedSender<ServiceRef<LlmRuntimeService>>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test-model-probe"
+    }
+
+    fn prepare(&self, sender: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(sender)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none().require::<LlmRuntimeService>()
+    }
+
+    async fn apply(&self, context: PluginRunContext, sender: &Self::Input) -> io::Result<()> {
+        sender
+            .send(
+                context
+                    .get::<LlmRuntimeService>()
+                    .map_err(io::Error::other)?,
+            )
+            .map_err(io::Error::other)
+    }
+}
+
+#[tokio::test]
+async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
+    const ID: &str = "00000000-0000-4000-8000-000000000012";
+    let directory = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let (publish, mut receive) = mpsc::unbounded_channel();
+    service
+        .mount_plugin("test-model-probe".into(), ModelProbe, publish)
+        .await
+        .unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let gateway = service.artifact_gateway();
+    let server = tokio::spawn(service.serve_with_model_catalog(
+        catalog_config(listener.local_addr().unwrap()),
+        gateway,
+        async {
+            let _ = stopped.await;
+        },
+    ));
+
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({"sessionId": ID})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+
+    let path = format!("/api/v1/sessions/{ID}/model");
+    let (status, before) = request(address, "GET", &path, None).await;
+    assert_eq!(status, 200, "{before}");
+    assert_eq!(
+        before["model_selection"],
+        json!({"provider_id":"first","model_id":"model-a"})
+    );
+
+    let target = json!({"provider_id":"second","model_id":"model-b"});
+    let (status, selected) = request(
+        address,
+        "PUT",
+        &path,
+        Some(json!({"selection":{"kind":"fixed","model":target}})),
+    )
+    .await;
+    assert_eq!(status, 200, "{selected}");
+    assert_eq!(selected["model_selection"], target);
+    let (status, after) = request(address, "GET", &path, None).await;
+    assert_eq!(status, 200, "{after}");
+    assert_eq!(after, selected);
+
+    let main_database = directory.path().join("db").join("codeagent.sqlite");
+    let db = rusqlite::Connection::open_with_flags(
+        &main_database,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let stored: (String, String, Option<String>) = db
+        .query_row(
+            "SELECT provider_id, model_id, model_name FROM transcript_session_model_selections
+             WHERE session_id = ?1",
+            [ID],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(stored, ("second".into(), "model-b".into(), None));
+    let session_rows: i64 = db
+        .query_row(
+            "SELECT count(*) FROM sessions WHERE session_id = ?1",
+            [ID],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(session_rows, 0);
+    drop(db);
+
+    let probe = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
+    let prepared_model = probe
+        .call_async(|service, _| async move {
+            let mut context = CallContext::new(
+                "probe-request".into(),
+                "probe-trace".into(),
+                Instant::now() + DEADLINE,
+                "test-model-probe".into(),
+            );
+            context.session_id = Some(ID.into());
+            let api = service.bind(context.clone(), None).unwrap();
+            SessionModelFallback::Initial
+                .scope(&context, api.prepare_call(None, None))
+                .await
+                .unwrap()
+                .model_info
+                .model
+        })
+        .await
+        .unwrap();
+    assert_eq!(serde_json::to_value(prepared_model).unwrap(), target);
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -302,7 +448,18 @@ async fn start(
         .unwrap();
     let address = service.local_addr().unwrap();
     let gateway = service.artifact_gateway();
-    let config = CatalogConfig {
+    let (stop, stopped) = oneshot::channel();
+    let server =
+        tokio::spawn(
+            service.serve_with_model_catalog(catalog_config(upstream), gateway, async {
+                let _ = stopped.await;
+            }),
+        );
+    (address, stop, server)
+}
+
+fn catalog_config(upstream: SocketAddr) -> CatalogConfig<LoopbackModelProvider> {
+    CatalogConfig {
         default: ModelRef {
             provider_id: "first".into(),
             model_id: "model-a".into(),
@@ -322,12 +479,7 @@ async fn start(
             }
         })
         .into(),
-    };
-    let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
-        let _ = stopped.await;
-    }));
-    (address, stop, server)
+    }
 }
 
 async fn expect_request(

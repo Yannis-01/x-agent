@@ -11,21 +11,38 @@ use cordis_plugin_sdk::{
 
 use std::{convert::Infallible, sync::Arc};
 
-struct ManagedTurnAdmission {
-    backend: Arc<dyn TurnAdmissionStore>,
+use crate::storage::SqliteStore;
+
+/// 受插件生命周期约束的 SQLite Turn 受理服务。
+pub struct SqliteTurnAdmissionService {
+    backend: Arc<SqliteStore>,
     generation: GenerationCancellation,
 }
 
-impl ManagedTurnAdmission {
-    fn backend(&self) -> Result<&dyn TurnAdmissionStore, TurnAdmissionError> {
+impl Service for SqliteTurnAdmissionService {
+    const NAME: &'static str = "codeagent.turn.admission.sqlite";
+}
+
+impl SqliteTurnAdmissionService {
+    fn backend(&self) -> Result<&SqliteStore, TurnAdmissionError> {
         if self.generation.is_cancelled() {
             return Err(TurnAdmissionError::Unavailable(None));
         }
         Ok(self.backend.as_ref())
     }
+
+    /// 提交 Turn 受理计划，并在同一事务中记录所绑定模型的可选显示名。
+    pub fn commit_admission_with_model_name(
+        &self,
+        plan: TurnAdmissionPlan<'_>,
+        model_name: Option<&str>,
+    ) -> Result<TurnAdmissionWrite, TurnAdmissionError> {
+        self.backend()?
+            .commit_admission_with_model_name(plan, model_name)
+    }
 }
 
-impl TurnAdmissionStore for ManagedTurnAdmission {
+impl TurnAdmissionStore for SqliteTurnAdmissionService {
     fn queue_capacity(&self) -> usize {
         self.backend.queue_capacity()
     }
@@ -45,14 +62,14 @@ impl TurnAdmissionStore for ManagedTurnAdmission {
         &self,
         plan: TurnAdmissionPlan<'_>,
     ) -> Result<TurnAdmissionWrite, TurnAdmissionError> {
-        self.backend()?.commit_admission(plan)
+        self.commit_admission_with_model_name(plan, None)
     }
 }
 
 pub struct TurnAdmissionPlugin;
 
 impl Plugin for TurnAdmissionPlugin {
-    type Config = Arc<dyn TurnAdmissionStore>;
+    type Config = Arc<SqliteStore>;
     type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = ResourceError;
@@ -74,12 +91,12 @@ impl Plugin for TurnAdmissionPlugin {
         ctx: PluginRunContext,
         backend: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        ctx.provide(Arc::new(TurnAdmissionService::new(Arc::new(
-            ManagedTurnAdmission {
-                backend: Arc::clone(backend),
-                generation: ctx.cancellation(),
-            },
-        ))))?;
+        let admission = Arc::new(SqliteTurnAdmissionService {
+            backend: Arc::clone(backend),
+            generation: ctx.cancellation(),
+        });
+        ctx.provide(Arc::new(TurnAdmissionService::new(admission.clone())))?;
+        ctx.provide(admission)?;
         Ok(())
     }
 }

@@ -14,6 +14,7 @@ members = [
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
     "crates/common/local-credentials",
+    "crates/common/model-selection-storage",
     "crates/common/plugin-http",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",

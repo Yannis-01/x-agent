@@ -1292,6 +1292,8 @@ dependencies = [
  "core-plugin-catalog",
  "model-access-contracts",
  "model-selection-contracts",
+ "serde_json",
+ "storage-contracts",
  "tempfile",
  "tokio",
 ]
@@ -1519,6 +1521,7 @@ dependencies = [
  "http-body-util",
  "identity-and-credentials-contracts",
  "model-access-contracts",
+ "model-selection-storage",
  "rusqlite",
  "rustc-hash",
  "rustix",
@@ -1932,6 +1935,7 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
+ "agent-runtime-events",
  "async-stream",
  "async-trait",
  "authorization-and-approval-contracts",
@@ -2628,7 +2632,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -3886,6 +3890,7 @@ dependencies = [
 name = "model-providers-contracts"
 version = "0.1.0"
 dependencies = [
+ "cordis-rs",
  "core-contracts",
  "core-wire",
  "model-access-contracts",
@@ -3903,6 +3908,18 @@ dependencies = [
  "cordis-rs",
  "core-contracts",
  "model-access-contracts",
+]
+
+[[package]]
+name = "model-selection-storage"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "core-contracts",
+ "model-access-contracts",
+ "rusqlite",
+ "serde_json",
+ "sha2",
 ]
 
 [[package]]
@@ -4195,7 +4212,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7d8fae84b431384b68627d0f9b3b1245fcf9f46f6c0e3dc902e9dce64edd1967"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -4801,7 +4818,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -5480,7 +5497,7 @@ dependencies = [
  "getrandom 0.4.3",
  "once_cell",
  "rustix",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -6566,7 +6583,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

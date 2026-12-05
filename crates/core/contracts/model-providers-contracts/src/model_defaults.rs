@@ -1,9 +1,41 @@
 //! Core-local settings controls shared by Custom, the HTTPS provider and the inference bridge.
 
-use core_contracts::{CustomModelGateway, ModelAdapter};
+use core_contracts::{
+    CustomModelGateway, ErrorCategory, ModelAdapter, ModelAdapterIdentity, ModelRef,
+    ModelRouteScope,
+};
 use model_access_contracts::inference::{CallControls, ThinkingConfig};
 use serde::{Deserialize, Serialize};
-use std::{future::Future, io, sync::Arc};
+use std::{future::Future, io, pin::Pin, sync::Arc};
+
+/// Catalog values resolved for a bound model before merging request controls.
+#[derive(Default)]
+pub struct ResolvedCallDefaults {
+    /// The configured controls available to fill omitted request fields.
+    pub controls: CallControls,
+}
+
+/// Asynchronous result of a model call defaults lookup.
+pub type ModelCallDefaultsFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<ResolvedCallDefaults, ErrorCategory>> + Send + 'a>>;
+
+/// Reads the configured controls for an already authorized and bound model.
+pub trait ModelCallDefaultsReader: Send + Sync {
+    /// Looks up defaults for the bound adapter identity and optional workspace scope.
+    fn get<'a>(
+        &'a self,
+        model: &'a ModelRef,
+        scope: Option<&'a ModelRouteScope>,
+        identity: &'a ModelAdapterIdentity,
+    ) -> ModelCallDefaultsFuture<'a>;
+}
+
+/// Cordis service for resolving model call defaults.
+pub struct ModelCallDefaults(pub Arc<dyn ModelCallDefaultsReader>);
+
+impl cordis_rs::Service for ModelCallDefaults {
+    const NAME: &'static str = "codeagent.model.call-defaults";
+}
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -12,12 +44,18 @@ pub struct ModelDefaults {
     pub temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub top_p: Option<f64>,
+    /// Sequences that the upstream may use to stop generation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_output_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub enable_thinking: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Optional request controls from settings, used to seed the model catalog.
+    #[serde(rename = "callControls", skip_serializing_if = "Option::is_none")]
+    pub call_controls: Option<CallControls>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -48,6 +86,11 @@ impl ModelDefaults {
                 .is_some_and(|value| !(0.0..=1.0).contains(&value))
             || self
                 .max_output_tokens
+                .is_some_and(|value| value == 0 || output_limit.is_some_and(|limit| value > limit))
+            || self
+                .call_controls
+                .as_ref()
+                .and_then(|controls| controls.max_output_tokens_override)
                 .is_some_and(|value| value == 0 || output_limit.is_some_and(|limit| value > limit))
             || (self.enable_thinking == Some(false) && self.reasoning_effort.is_some())
         {
@@ -89,6 +132,8 @@ pub struct RequestOverrides {
     pub thinking: Option<ThinkingConfig>,
     pub reasoning_effort: Option<String>,
     pub remaining_context_tokens: Option<u64>,
+    /// The merged controls carried through to the upstream request encoder.
+    pub controls: CallControls,
 }
 
 tokio::task_local! {
@@ -107,10 +152,8 @@ impl RequestOverrides {
             max_output_tokens: controls.max_output_tokens_override,
             thinking: controls.thinking,
             remaining_context_tokens,
-            reasoning_effort: controls
-                .effort_value
-                .as_ref()
-                .map(|value| value.0.clone()),
+            controls: controls.clone(),
+            reasoning_effort: controls.effort_value.as_ref().map(|value| value.0.clone()),
         }
     }
 

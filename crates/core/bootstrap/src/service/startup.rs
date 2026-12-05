@@ -1126,6 +1126,12 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
 /// 信号，不依赖它传递增量。
 const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
 
+/// 运行态通知（`session.state_changed`/`session.status`）的最小发射间隔。
+///
+/// 通知只表达“当前状态”，窗口内丢弃中间态、窗口末补发最新一条是安全的；终态事件
+/// （`session.idle`/`session.completed`/`session.error`）不节流。
+const SESSION_STATUS_INTERVAL: Duration = Duration::from_millis(100);
+
 /// 事件流的订阅方是本机的使用者。只登记到会话服务的会话在存储层没有登记，没有存储层给出的
 /// 所有者，按它路由。
 const LOCAL_OWNER: &str = "local-user";
@@ -1213,6 +1219,10 @@ impl ServiceSessions {
 /// 两者都只带会话 ID：删除生效后不再有会话信息可回读，这与删除事务产生的最小删除通知一致。
 fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
+    use agent_runtime_events::{
+        SessionCompletedEvent, SessionErrorEvent, SessionIdleEvent, SessionStateChangedEvent,
+        SessionStatusEvent,
+    };
     use context_management_contracts::session::Message;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
@@ -1307,6 +1317,26 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         Some(Notification {
             payload,
             ..notification
+        })
+    }
+
+    /// 运行时的会话事件 → 通知：事件只带会话 ID，路由由 [`routing`] 从登记或会话插件发布的
+    /// 创建/恢复事件补齐；两处都没有记录时丢弃这一条。
+    fn runtime_notice(
+        store: &SqliteStore,
+        sessions: &ServiceSessions,
+        event_type: &'static str,
+        session_id: &str,
+        payload: serde_json::Value,
+    ) -> Option<Notification> {
+        Some(Notification {
+            event_type,
+            scope: NotificationScope::Session {
+                session_id: session_id.to_owned(),
+                routing: routing(store, sessions, session_id)?,
+            },
+            parent_session_id: None,
+            payload,
         })
     }
 
@@ -1444,6 +1474,89 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         )
         .into()
     };
+    // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，
+    // 路由字段由 `routing` 补齐。`session.status` 是会话控制器对 `session.state_changed`
+    // 的对外投影，两者都发，客户端按需消费其一即可。
+    let state_changed = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionStateChangedEvent>::new(
+            "session_state_changed",
+            Some(SESSION_STATUS_INTERVAL),
+            move |payload| {
+                runtime_notice(
+                    &store,
+                    &sessions,
+                    "session.state_changed",
+                    payload.properties.session_id.as_str(),
+                    serde_json::to_value(&payload.properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
+    let idle = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionIdleEvent>::new("session_idle", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "session.idle",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let completed = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionCompletedEvent>::new("session_completed", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "session.completed",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let failed = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionErrorEvent>::new("session_error", None, move |payload| {
+            // 错误事件允许省略会话 ID；没有会话就没有可路由的读者，直接丢弃。
+            let session_id = payload.properties.session_id.as_deref()?;
+            runtime_notice(
+                &store,
+                &sessions,
+                "session.error",
+                session_id,
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let status = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionStatusEvent>::new(
+            "session_status",
+            Some(SESSION_STATUS_INTERVAL),
+            move |payload| {
+                runtime_notice(
+                    &store,
+                    &sessions,
+                    "session.status",
+                    payload.properties.session_id.as_str(),
+                    serde_json::to_value(&payload.properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
     vec![
         created,
         restored,
@@ -1452,6 +1565,11 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         message_created,
         message_removed,
         meta_updated,
+        state_changed,
+        idle,
+        completed,
+        failed,
+        status,
     ]
 }
 

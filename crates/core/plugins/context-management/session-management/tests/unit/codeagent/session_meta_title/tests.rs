@@ -10,7 +10,6 @@
 //! 描述按设计从会话消息视图抽取（AR-ST-01）：只取用户与助手的对话文本，多条消息取尾部、
 //! 单条取头部；轮次取消信号中止模型调用。
 
-use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,16 +25,14 @@ use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 use core_contracts::SessionId;
 use core_contracts::{CancellationToken, ModelRole};
-use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 
 use super::*;
-#[path = "../../../support/fake_model.rs"]
-mod fake_model;
-use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};
-use fake_model::{
-    FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
+use crate::support::fake_model::{
+    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
+    user_text,
 };
+use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};
 
 fn sid(name: &str) -> SessionId {
     SessionId::from(name)
@@ -822,7 +819,7 @@ async fn generation_needs_a_model_catalog() {
     let session = sid("s");
 
     let without_catalog = SessionMetaTitle::new(meta.clone());
-    let empty = LlmRuntime::new(model_ref("missing"), Vec::new(), BTreeMap::new());
+    let empty = empty_catalog(model_ref("missing"));
     for title in [
         without_catalog,
         SessionMetaTitle::with_catalog(meta, Arc::new(empty)),

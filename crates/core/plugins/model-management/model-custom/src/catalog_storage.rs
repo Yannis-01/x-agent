@@ -14,7 +14,6 @@ const CACHE_KEY: &str = "cache_key";
 const SCOPE_KEY: &str = "scope_key";
 const PAYLOAD: &str = "payload_json";
 const FETCHED_AT: &str = "fetched_at";
-
 pub struct CatalogDatabase {
     storage: Arc<StorageService>,
     path: PathBuf,

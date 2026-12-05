@@ -6,6 +6,7 @@
 #![allow(dead_code)]
 
 pub mod env_lock;
+pub mod fake_model;
 pub mod http;
 mod session_helpers;
 #[allow(unused_imports)]

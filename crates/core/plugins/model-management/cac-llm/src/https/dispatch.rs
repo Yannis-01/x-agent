@@ -9,10 +9,10 @@ use core_contracts::{
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallMetadata, CallPurpose,
-    Chunk, ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest,
-    FirstFrameClass, MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, ThinkingConfig,
-    TimerSet, Transport, TransportPreference,
+    AdapterCall, AdapterMessage, BlockHeader, CallFailure, CallMetadata, CallPurpose, Chunk,
+    ContentBlock, DecodeContext, EffortValue, EncodeContext, EncodedRequest, FirstFrameClass,
+    MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, ThinkingConfig, TimerSet,
+    Transport, TransportPreference,
 };
 use model_providers_contracts::model_defaults::RequestOverrides;
 use serde_json::json;
@@ -89,10 +89,7 @@ impl HttpsModelProvider {
                 }
             }
         }
-        codec.encode(
-            &call,
-            &self.encode_context(request.remaining_tokens, format)?,
-        )
+        codec.encode(&call, &self.encode_context(request.remaining_tokens, format)?)
     }
 
     fn encode_context(
@@ -106,10 +103,10 @@ impl HttpsModelProvider {
             .map(u32::try_from)
             .transpose()
             .map_err(|_| ErrorCategory::Validation)?;
-        let mut controls = CallControls::default();
+        let mut controls = RequestOverrides::current().controls;
         controls.temperature = wire.temperature;
         controls.top_p = wire.top_p;
-        controls.stop = RequestOverrides::current().stop;
+        controls.stop = wire.stop;
         controls.max_output_tokens_override = max_output_tokens.filter(|_| wire.modern_chat_budget);
         controls.thinking = wire.enable_thinking.map(|enabled| {
             if enabled {
@@ -119,10 +116,18 @@ impl HttpsModelProvider {
             }
         });
         controls.effort_value = wire.reasoning_effort.map(EffortValue);
-        controls.transport = match format {
-            ResponseFormat::Json => Some(TransportPreference::NonStream),
-            ResponseFormat::EventStream => Some(TransportPreference::Stream),
-        };
+        controls.transport = Some(match controls.transport {
+            Some(TransportPreference::Stream) if self.codec.builtin.is_some() => {
+                TransportPreference::Stream
+            }
+            Some(TransportPreference::NonStream) if self.codec.builtin.is_some() => {
+                TransportPreference::NonStream
+            }
+            _ => match format {
+                ResponseFormat::Json => TransportPreference::NonStream,
+                ResponseFormat::EventStream => TransportPreference::Stream,
+            },
+        });
         Ok(EncodeContext {
             model: self.model.clone(),
             capabilities: Arc::new(self.model_capabilities()),
@@ -246,7 +251,8 @@ impl HttpsModelProvider {
                 if provider.codec.builtin != Some(super::HttpsModelProtocol::OpenAiChat) {
                     return Err(ErrorCategory::Validation.into());
                 }
-                let encoding = provider.encode_context(remaining_tokens, ResponseFormat::Json)?;
+                let mut encoding = provider.encode_context(remaining_tokens, ResponseFormat::Json)?;
+                encoding.controls.transport = Some(TransportPreference::NonStream);
                 let codec = provider.codec.codec.as_ref();
                 let encoded = codec.encode(&call, &encoding).map_err(CallFailure::into_kernel_failure)?;
                 provider.open_frames(codec, encoded, context).await

@@ -55,6 +55,24 @@ impl ProjectModelSnapshots {
         }
     }
 
+    pub(super) fn output_provider(
+        &self,
+        scope: &ModelRouteScope,
+        provider_id: &str,
+    ) -> Result<Option<ProviderSnapshot>, ErrorCategory> {
+        let Some(workspace) = &scope.workspace_id else {
+            return Ok(None);
+        };
+        let entries = self
+            .entries
+            .lock()
+            .map_err(|_| ErrorCategory::Unavailable)?;
+        Ok(entries
+            .get(&(scope.owner_id.clone(), workspace.clone()))
+            .and_then(|entry| entry.providers.get(provider_id))
+            .cloned())
+    }
+
     /// Load a trusted workspace's Settings when its revision changes.
     /// The publisher synchronously applies the route update while it holds the declaration lock.
     pub fn load(

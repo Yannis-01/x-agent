@@ -220,6 +220,7 @@ impl HttpsModelProvider {
         Ok(WireModelControls {
             temperature,
             top_p,
+            stop: overrides.stop.or_else(|| self.defaults.stop.clone()),
             output_tokens: (limit != u64::MAX).then_some(limit),
             enable_thinking,
             reasoning_effort,

@@ -221,14 +221,22 @@ impl LocalService {
         {
             return None;
         }
-        Some(crate::model_inference::catalog_runtime(
-            self.state.model_catalog()?,
-            self.state
-                .model_selector()
-                .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
-            routes,
-            context,
-        ))
+        let defaults = self
+            .runtime
+            .context()
+            .get::<model_providers_contracts::model_defaults::ModelCallDefaults>()
+            .ok();
+        Some(
+            crate::model_inference::catalog_runtime(
+                self.state.model_catalog()?,
+                self.state
+                    .model_selector()
+                    .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+                routes,
+                context,
+            )
+            .with_call_defaults(defaults),
+        )
     }
 
     pub(super) fn published_profile(

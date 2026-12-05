@@ -47,6 +47,7 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::Tr
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
+use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
@@ -271,7 +272,7 @@ pub(super) async fn mount(
         .await?;
     state.bind_effect_ledger(ledger);
     let admission = runtime
-        .mount_service::<_, TurnAdmissionService>(TurnAdmissionPlugin, storage.clone())
+        .mount_service::<_, SqliteTurnAdmissionService>(TurnAdmissionPlugin, storage.clone())
         .await?;
     state.bind_turn_admission(admission);
     let context = runtime

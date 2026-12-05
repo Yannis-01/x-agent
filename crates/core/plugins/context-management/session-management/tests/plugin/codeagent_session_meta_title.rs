@@ -9,10 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[path = "../support/fake_model.rs"]
-mod fake_model;
 use super::support::{FakeSession, FakeSessionPlugin, assistant_message, user_message};
 use super::support::{InMemoryBackend, ModelRef, SessionId};
+use crate::support::fake_model::{
+    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
+    user_text,
+};
 use codeagent_plugin_session_management::codeagent::session::codec::init_entry;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
@@ -34,10 +36,6 @@ use cordis_plugin_sdk::{
     Runtime, Service, sdk::FunctionPlugin,
 };
 use core_contracts::{CancellationToken, ModelRole, TurnId};
-use fake_model::{
-    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
-    user_text,
-};
 use model_access_contracts::services::LlmRuntime;
 use serde_json::{Value, json};
 use tokio::runtime::Handle;

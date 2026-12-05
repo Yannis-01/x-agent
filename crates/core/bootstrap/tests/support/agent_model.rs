@@ -1,12 +1,25 @@
-use core_contracts::CancellationToken;
+use core_contracts::{CallContext, CancellationToken, ModelRouteScope};
 use futures_util::{StreamExt, stream};
-use model_access_contracts::inference::*;
+use model_access_contracts::{LlmRuntimeBinder, inference::*};
 use std::{
     num::NonZeroU32,
     sync::{Arc, Mutex},
 };
 
 pub struct TestModel<F>(pub F);
+
+impl<F> LlmRuntimeBinder for TestModel<F>
+where
+    F: Fn(AdapterCall) -> ChunkStream + Clone + Send + Sync + 'static,
+{
+    fn bind<'a>(
+        &'a self,
+        _: CallContext,
+        _: Option<&'a ModelRouteScope>,
+    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, CoreError> {
+        Ok(Box::new(Self(self.0.clone())))
+    }
+}
 
 struct AgentModelBackend<F>(Mutex<Option<F>>);
 

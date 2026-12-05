@@ -74,7 +74,7 @@ async fn stream_model(
 
 `ModelTargetOptions.route` 是接入 ID，对应 `ModelRef.provider_id`。例如两个接入都注册了 `org/model`，传 `route: Some("gateway-a".into())` 搭配 `model_id: Some("org/model".into())` 即选中 `gateway-a` 下的模型。目录调用仅传 `model_id` 时，该 ID 须在可见接入中唯一。仅传 `route` 时，它须匹配当前模型的接入。已绑定的正式 Turn 使用本轮模型，`target` 留 `None`。
 
-`PrepareCallOptions.controls` 可整体省略。需要调整控制项时，从 `CallControls::default()` 开始赋值。`temperature`、`top_p`、`max_output_tokens_override` 和 `effort_value` 均通过准备阶段传入。
+`PrepareCallOptions.controls` 可整体省略。目录调用的 `prepare_call` 选定模型后，按当前作用域及 `provider_id + model_id` 从 SQLite 的 `custom_provider_models_cache.payload_json` 读取对应模型的 `modelParam`。同一份目录 JSON 保存模型能力上限和已配置的调用默认值，包括 `temperature`、`top_p`、`stop`、推理设置和 `callControls`。自定义模型可在 `modelDefaults[model_id]` 中设置默认值。`None` 使用数据库默认值，`Some` 覆盖对应字段。例如 `controls.enable_prompt_caching = Some(false)` 显式关闭缓存，`controls.transport = Some(TransportPreference::Auto)` 显式选择自动传输。输出上限优先取显式 `max_output_tokens_override`，其次取 SQLite 默认值，并受模型能力和预算限制。控制项的执行由所选适配器和协议决定。
 
 - `stop` 接收非空的文本序列列表，如 `Some(vec!["<END>".into()])`。内置 `openai-chat` 将它发送给上游，所选模型也须支持停止序列。当前 Core 的其他路由在准备阶段返回 `STOP_SEQUENCES_UNSUPPORTED`。
 - 显式指定 `tool_choice` 或 `output_format` 时，当前 Core 在准备阶段分别返回 `TOOL_CHOICE_UNSUPPORTED` 或 `OUTPUT_FORMAT_UNSUPPORTED`。
