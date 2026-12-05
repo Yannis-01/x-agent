@@ -2,6 +2,9 @@ use super::*;
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 
+/// 写入会话时带上的消息标识，与内容块事件里的 `messageID` 相同。
+const MESSAGE_ID: &str = "msg_3f9c1a7b2d4e";
+
 /// 模型回复里一个已完成的正文块。
 fn text(text: &str) -> ContentBlock {
     ContentBlock::Text {
@@ -48,7 +51,7 @@ fn describe(message: &Message) -> Vec<String> {
 
 #[test]
 fn completed_text_block_becomes_an_assistant_text_message() {
-    let message = block_message(&text("我来看一下")).expect("正文块应当生成消息");
+    let message = block_message(&text("我来看一下"), MESSAGE_ID).expect("正文块应当生成消息");
 
     assert!(matches!(message.role, MessageRole::Assistant));
     assert!(matches!(message.kind, MessageKind::Conversation));
@@ -57,7 +60,7 @@ fn completed_text_block_becomes_an_assistant_text_message() {
 
 #[test]
 fn completed_thinking_block_keeps_its_own_kind() {
-    let message = block_message(&thinking("先查文件")).expect("思考块应当生成消息");
+    let message = block_message(&thinking("先查文件"), MESSAGE_ID).expect("思考块应当生成消息");
 
     assert!(matches!(message.role, MessageRole::Assistant));
     assert_eq!(describe(&message), ["thinking:先查文件"]);
@@ -65,13 +68,25 @@ fn completed_thinking_block_keeps_its_own_kind() {
 
 #[test]
 fn completed_tool_use_block_keeps_id_name_and_input() {
-    let message = block_message(&tool_use("call_1")).expect("工具调用块应当生成消息");
+    let message = block_message(&tool_use("call_1"), MESSAGE_ID).expect("工具调用块应当生成消息");
 
     assert!(matches!(message.role, MessageRole::Assistant));
     assert_eq!(
         describe(&message),
         [r#"tool:call_1:read_file:{"path":"a.txt"}"#]
     );
+}
+
+/// 模型回复块写入会话的消息带有这次回复的消息标识，其余由会话服务补全的字段仍留空。
+#[test]
+fn model_reply_block_message_carries_the_message_id() {
+    for block in [text("我来看一下"), thinking("先查文件"), tool_use("call_1")] {
+        let message = block_message(&block, MESSAGE_ID).expect("模型回复块应当生成消息");
+
+        assert_eq!(message.id.0, MESSAGE_ID, "消息 ID 应当与内容块事件里的一致");
+        assert!(message.uuid.is_empty(), "UUID 仍由会话服务补全");
+        assert!(message.timestamp.is_empty(), "时间戳仍由会话服务补全");
+    }
 }
 
 #[test]
@@ -83,7 +98,7 @@ fn other_completed_blocks_are_not_written() {
         cache_control: None,
     };
 
-    assert!(block_message(&result).is_none());
+    assert!(block_message(&result, MESSAGE_ID).is_none());
 }
 
 #[test]
@@ -93,6 +108,10 @@ fn user_message_is_one_conversation_text_block() {
     assert!(matches!(message.role, MessageRole::User));
     assert!(matches!(message.kind, MessageKind::Conversation));
     assert_eq!(describe(&message), ["text:帮我看看这个文件"]);
+    assert!(
+        message.id.0.is_empty(),
+        "用户输入的消息 ID 仍由会话服务分配"
+    );
 }
 
 #[test]

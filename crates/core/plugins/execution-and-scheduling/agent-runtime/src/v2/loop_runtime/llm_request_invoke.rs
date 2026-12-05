@@ -1,5 +1,6 @@
 use super::{
     LoopContext, LoopEngine,
+    part_events_invoke::PartEventEmitter,
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -56,7 +57,8 @@ impl LoopEngine {
                 let api = service
                     .bind(call_context(&ctx.input), None)
                     .map_err(prepare_error)?;
-                request_model(ctx, api.as_ref(), sessions).await
+                let mut parts = PartEventEmitter::new(plugin_ctx, ctx.input.session_id.as_str());
+                request_model(ctx, api.as_ref(), sessions, &mut parts).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -93,6 +95,7 @@ async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
     sessions: Option<ServiceRef<SessionService>>,
+    parts: &mut PartEventEmitter<'_>,
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some(request) = ctx.current_turn.request.take() else {
         return Err((
@@ -139,6 +142,7 @@ async fn request_model(
                 "model_chunk"
             );
         }
+        parts.on_chunk(&chunk);
         match chunk {
             Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
@@ -146,7 +150,7 @@ async fn request_model(
                 usage = None;
             }
             Chunk::BlockCompleted { block_index, block } => {
-                append_completed_block(sessions.as_ref(), &session_id, &block)
+                append_completed_block(sessions.as_ref(), &session_id, parts.message_id(), &block)
                     .await
                     .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
                 if matches!(block, ContentBlock::ToolUse { .. }) {
@@ -154,38 +158,8 @@ async fn request_model(
                 }
             }
             Chunk::Usage(value) => usage = Some(value),
-            Chunk::Finish(Ok(mut reply)) => {
-                ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
-                ctx.payload.turn.model_response = reply
-                    .content
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::Text { text, .. } => Some(text.as_str()),
-                        _ => None,
-                    })
-                    .collect();
-                // 历史中的工具调用必须与本轮执行的已完成块一致。
-                reply
-                    .content
-                    .retain(|block| !matches!(block, ContentBlock::ToolUse { .. }));
-                ctx.current_turn.tool_calls = tools
-                    .into_iter()
-                    .map(|(index, block)| {
-                        let index = (index as usize).min(reply.content.len());
-                        reply.content.insert(index, block.clone());
-                        block
-                    })
-                    .collect();
-                ctx.payload.turn.tool_calls = ctx
-                    .current_turn
-                    .tool_calls
-                    .iter()
-                    .filter_map(|block| match block {
-                        ContentBlock::ToolUse { name, .. } => Some(name.clone()),
-                        _ => None,
-                    })
-                    .collect();
-                ctx.current_turn.model_content = reply.content;
+            Chunk::Finish(Ok(reply)) => {
+                complete_model_reply(ctx, reply, tools);
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => return Err(finish_error(ctx, error, usage)),
@@ -197,6 +171,43 @@ async fn request_model(
         LoopErrorReason::HandlerFailed,
         "model stream ended without a result".into(),
     ))
+}
+
+fn complete_model_reply(
+    ctx: &mut LoopContext,
+    mut reply: model_access_contracts::inference::ModelReply,
+    tools: BTreeMap<u32, ContentBlock>,
+) {
+    ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
+    ctx.payload.turn.model_response = reply
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect();
+    reply
+        .content
+        .retain(|block| !matches!(block, ContentBlock::ToolUse { .. }));
+    ctx.current_turn.tool_calls = tools
+        .into_iter()
+        .map(|(index, block)| {
+            let index = (index as usize).min(reply.content.len());
+            reply.content.insert(index, block.clone());
+            block
+        })
+        .collect();
+    ctx.payload.turn.tool_calls = ctx
+        .current_turn
+        .tool_calls
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::ToolUse { name, .. } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    ctx.current_turn.model_content = reply.content;
 }
 
 impl LoopContext {
@@ -240,9 +251,7 @@ impl LoopContext {
 /// 结果带文字时原样返回；没有文字的取消、跳过和结果未知按固定说明返回。
 pub(super) fn result_text(result: &ToolResult) -> &str {
     match result {
-        ToolResult::Completed(text) | ToolResult::Failed(text) | ToolResult::Rejected(text) => {
-            text
-        }
+        ToolResult::Completed(text) | ToolResult::Failed(text) | ToolResult::Rejected(text) => text,
         ToolResult::Cancelled => "tool call cancelled",
         ToolResult::Skipped => "tool call skipped",
         ToolResult::OutcomeUnknown => "tool outcome unknown",

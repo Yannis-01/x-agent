@@ -71,8 +71,9 @@ pub(super) async fn append_message(
 }
 
 /// 模型回复里一个已完成的内容块对应的助手消息，一个内容块一条消息。
+/// `message_id` 是这次模型回复的标识，与内容块事件里的 `messageID` 相同；
 /// 只有思考、正文和工具调用会写入会话，其他内容块返回 `None`。
-pub(super) fn block_message(block: &ContentBlock) -> Option<Message> {
+pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Message> {
     let block = match block {
         ContentBlock::Text { text, .. } => MessageBlock::Text(text.clone()),
         ContentBlock::Thinking { thinking, .. } => MessageBlock::Thinking(thinking.clone()),
@@ -85,17 +86,20 @@ pub(super) fn block_message(block: &ContentBlock) -> Option<Message> {
         },
         _ => return None,
     };
-    Some(conversation_message(MessageRole::Assistant, vec![block]))
+    let mut message = conversation_message(MessageRole::Assistant, vec![block]);
+    message.id = MessageId(message_id.to_owned());
+    Some(message)
 }
 
-/// 把模型回复里一个已完成的内容块写入会话。
+/// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`。
 /// 没有会话服务，或该内容块不需要写入时，什么也不做。
 pub(super) async fn append_completed_block(
     sessions: Option<&ServiceRef<SessionService>>,
     session_id: &SessionId,
+    message_id: &str,
     block: &ContentBlock,
 ) -> Result<(), String> {
-    let (Some(sessions), Some(message)) = (sessions, block_message(block)) else {
+    let (Some(sessions), Some(message)) = (sessions, block_message(block, message_id)) else {
         return Ok(());
     };
     append_message(sessions, session_id, message).await
@@ -142,6 +146,8 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
 }
 
 /// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。
+///
+/// 例外是模型回复块对应的助手消息：它们的 ID 由 Loop 指定（见 [`block_message`]），其余字段仍留空。
 fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
     Message {
         id: MessageId(String::new()),

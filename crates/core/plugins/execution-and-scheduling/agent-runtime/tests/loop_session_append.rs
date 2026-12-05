@@ -5,11 +5,13 @@ mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
+use agent_runtime_events::MessagePartUpdatedEvent;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
-use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime};
+use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
+use core_wire::events::message::Part;
 use futures_util::StreamExt;
 use loop_services::{
     RecordingSessions, TestContext, TestModel, loop_context, prepared, publish_context,
@@ -23,6 +25,84 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+/// 模型流在响应开始时给出的消息标识；每次回复各不相同。
+const MODEL_MESSAGE_ID: &str = "3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b";
+
+/// 模型流的响应开始标记：带模型调用分配的消息标识，`attempt` 是这次尝试的标识。
+fn start(message_id: &str, attempt: u32) -> Chunk {
+    Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+        attempt_id: attempt,
+        message_id: Some(message_id.into()),
+        model_request_id: None,
+        generation: None,
+        resolved_model_id: "model".into(),
+        resolved_model_name: None,
+        logical_model_id: None,
+        logical_model_name: None,
+    })
+}
+
+/// 一次模型回复里依次完成的三个内容块：推理块和两个正文块，最后是纯文本的成功终态。
+/// 响应开始标记带有模型调用分配的消息标识。
+///
+/// 这里不能带工具调用：测试模型对每次请求都给出同一串分片，带工具调用时每一轮之后都会续推，运行不会结束。
+fn reasoning_and_text_blocks() -> Vec<Chunk> {
+    let text = |body: &str| ContentBlock::Text {
+        text: body.into(),
+        citations: None,
+        cache_control: None,
+    };
+    vec![
+        start(MODEL_MESSAGE_ID, 1),
+        Chunk::BlockCompleted {
+            block_index: 0,
+            block: ContentBlock::Thinking {
+                thinking: "let me look".into(),
+                signature: None,
+            },
+        },
+        Chunk::BlockCompleted {
+            block_index: 1,
+            block: text("I will read it"),
+        },
+        Chunk::BlockCompleted {
+            block_index: 2,
+            block: text("all set"),
+        },
+        reply(vec![text("all set")], 1),
+    ]
+}
+
+/// 每次请求都给出同一串模型流：推理和两个正文块依次完成，最后是纯文本的成功终态。
+fn reasoning_and_text_model() -> impl LlmRuntimeApi + 'static {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter(reasoning_and_text_blocks()).boxed()
+        }))
+    })
+}
+
+/// 订阅内容块快照事件，按发出顺序记下每个事件所属的消息 ID。
+fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
+    let message_ids: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = message_ids.clone();
+    ctx.on::<MessagePartUpdatedEvent>(Listener::sync(
+        move |_, event: core_wire::events::message::EventMessagePartUpdated| {
+            let part = &event.properties.part;
+            let message_id = match part {
+                Part::TextPart(part) => part.message_id.clone(),
+                Part::ReasoningPart(part) => part.message_id.clone(),
+                Part::ToolPart(part) => part.message_id.clone(),
+                _ => String::new(),
+            };
+            recorded.lock().unwrap().push(message_id);
+            Ok(())
+        },
+    ))
+    .unwrap();
+    message_ids
+}
 
 fn input() -> LoopInput {
     LoopInput {
@@ -44,6 +124,7 @@ fn outline(message: &Message) -> String {
         .iter()
         .map(|block| match block {
             MessageBlock::Text(_) => "text".to_owned(),
+            MessageBlock::Thinking(_) => "thinking".to_owned(),
             MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
             MessageBlock::ToolResult {
                 tool_use_id, is_error, ..
@@ -181,6 +262,72 @@ async fn without_a_session_service_tool_results_are_not_written() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.usage.tool_calls, 1);
+}
+
+/// 一次模型回复里每个内容块的完成快照事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
+#[tokio::test]
+async fn every_completed_block_of_a_reply_carries_the_message_id_of_the_model_reply() {
+    let (plugin_ctx, _sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    let message_ids = listen_for_message_ids(&plugin_ctx);
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        message_ids.lock().unwrap().as_slice(),
+        [MODEL_MESSAGE_ID; 3],
+        "推理块和两个正文块的完成快照都应当带模型调用给出的消息 ID"
+    );
+}
+
+/// 写入会话的每个模型回复块都带上内容块事件里的消息 ID；用户输入的消息 ID 仍由会话服务分配。
+#[tokio::test]
+async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    let message_ids = listen_for_message_ids(&plugin_ctx);
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let event_message_id = message_ids.lock().unwrap()[0].clone();
+    assert_eq!(event_message_id, MODEL_MESSAGE_ID);
+    let appended = sessions.appended();
+    let outline: Vec<String> = appended.iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:thinking",
+            "Assistant:text",
+            "Assistant:text",
+        ]
+    );
+    for message in appended.iter().filter(|message| message.role == MessageRole::Assistant) {
+        assert_eq!(
+            message.id.0, event_message_id,
+            "模型回复块写入会话时应当带上内容块事件里的消息 ID"
+        );
+    }
+    for message in appended
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+    {
+        assert!(
+            message.id.0.is_empty(),
+            "用户输入的消息 ID 仍由会话服务分配，实际为 {:?}",
+            message.id.0
+        );
+    }
 }
 
 /// 第 2 次请求从会话读到第一轮的工具调用和结果，而不是只剩工具调用。

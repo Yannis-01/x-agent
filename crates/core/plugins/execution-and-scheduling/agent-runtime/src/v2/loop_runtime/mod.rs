@@ -8,6 +8,8 @@ mod extensions;
 mod handle;
 mod llm_request_invoke;
 pub(crate) mod log;
+mod part_events_invoke;
+mod part_snapshot;
 mod phases;
 mod session_append_invoke;
 mod stop_state;

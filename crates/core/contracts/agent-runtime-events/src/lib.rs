@@ -1,10 +1,12 @@
 //! Agent 生命周期与会话事件：状态机迁移完成后通过 Cordis `ctx.emit` 发布。
 //!
 //! `agent/*`、`loop/*` 是运行时内部生命周期事件；`session.*` 是客户端会话语义事件，
-//! 载荷直接复用 `core-wire` 的 wire DTO。订阅方通过 `ctx.on::<...>()` 按类型订阅。
+//! `message.part.*` 是模型回复内容块的事件；后两者的载荷直接复用 `core-wire` 的 wire DTO。
+//! 订阅方通过 `ctx.on::<...>()` 按类型订阅。
 
 use agent_runtime_contracts::execution_and_scheduling::{AgentIdentity, AgentState, RunId};
 use cordis_rs::Event;
+use core_wire::events::message::{EventMessagePartDelta, EventMessagePartUpdated};
 use core_wire::events::session::{
     EventSessionCompleted, EventSessionError, EventSessionIdle, EventSessionStateChanged,
     EventSessionStatus,
@@ -100,3 +102,25 @@ session_event!(
     /// `session.status`：会话状态通知（由 session-controller 监听 state_changed 后转发）。
     SessionStatusEvent => "session.status", EventSessionStatus
 );
+
+/// `message.part.updated`：一个消息内容块被创建或它的状态发生变化，载荷是内容块的完整快照。
+///
+/// 模型回复的内容块在开始、完成时各发布一次；工具块在开始执行和执行结束时另外发布。
+pub struct MessagePartUpdatedEvent;
+
+impl Event for MessagePartUpdatedEvent {
+    const NAME: &'static str = "agent-runtime/message-part-updated";
+    type Args = EventMessagePartUpdated;
+    type Output = ();
+}
+
+/// `message.part.delta`：一个消息内容块新增了一段文本，载荷是增量原文。
+///
+/// 文本、推理和工具输入的增量各发布一次；`field` 说明增量属于哪一种内容。
+pub struct MessagePartDeltaEvent;
+
+impl Event for MessagePartDeltaEvent {
+    const NAME: &'static str = "agent-runtime/message-part-delta";
+    type Args = EventMessagePartDelta;
+    type Output = ();
+}

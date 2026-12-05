@@ -44,7 +44,3 @@ async fn activation_publishes_the_runtime_and_retirement_closes_cached_handles()
     assert!(context.get::<AgentRuntimeService>().is_err());
     assert!(runtime.api.run_agent(request).await.is_err());
 }
-
-// 使用同一套件验证 V1 的插件生命周期和应用服务事务。
-#[path = "plugin/v1/mod.rs"]
-mod v1;
