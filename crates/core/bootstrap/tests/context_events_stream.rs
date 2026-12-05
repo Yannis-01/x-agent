@@ -24,10 +24,10 @@ use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service
 use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
-    AssistantMessageFinish, EventMessageUpdatedProperties, EventMessageUpdatedPropertiesInfo,
-    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo,
+    AssistantMessageFinish, EventMessageCreatedProperties, EventMessageUpdatedProperties,
+    EventMessageUpdatedPropertiesInfo, EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo,
 };
-use core_wire::events::message::{EventMessageUpdated, EventMessageRemoved};
+use core_wire::events::message::{EventMessageCreated, EventMessageUpdated, EventMessageRemoved};
 use core_wire::events::session::{
     EventSessionCreated, EventSessionCreatedProperties, EventSessionUpdated,
     EventSessionUpdatedProperties,
@@ -123,6 +123,12 @@ fn session_updated(frame: &Value) -> EventSessionUpdatedProperties {
 fn message_updated(frame: &Value) -> EventMessageUpdatedProperties {
     assert_eq!(frame["type"], "message.updated");
     let event: EventMessageUpdated = wire(frame);
+    event.properties
+}
+
+fn message_created(frame: &Value) -> EventMessageCreatedProperties {
+    assert_eq!(frame["type"], "message.created");
+    let event: EventMessageCreated = wire(frame);
     event.properties
 }
 
@@ -478,10 +484,10 @@ async fn session_updated_is_coalesced() {
     running.stop().await;
 }
 
-/// 追加 user 或 assistant 消息各产生一条 `message.updated`，并带上消息本身；删除区间和回退
-/// 为每条被移除的消息产生一条 `message.removed`；system 角色的消息不产生 `message.updated`
-/// （`core-wire` 没有对应的消息类型）；关闭会话产生 `session.deleted`（`session/next/closed`
-/// 的对外名），它只带会话 ID。
+/// 追加 user 或 assistant 消息各产生一条 `message.created` 与一条 `message.updated`，都带上
+/// 消息本身；删除区间和回退为每条被移除的消息产生一条 `message.removed`；system 角色的消息
+/// 两者都不产生（`core-wire` 没有对应的消息类型）；关闭会话产生 `session.deleted`
+/// （`session/next/closed` 的对外名），它只带会话 ID。
 #[tokio::test]
 async fn message_and_close_events_follow_the_core_wire_definitions() {
     let mut running = start().await;
@@ -569,14 +575,15 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
     };
     assert_eq!(info.id, "t1");
 
-    // system 角色的消息在 core-wire 里没有对应的类型：不产生 message.updated。
+    // system 角色的消息在 core-wire 里没有对应的类型：created 与 updated 都不产生。
     sessions
         .append_message(&session_id, text_message("s1", MessageRole::System), None)
         .await
         .unwrap();
     let seen = running.window().await;
     assert!(
-        seen.iter().all(|(name, _)| name != "message.updated"),
+        seen.iter()
+            .all(|(name, _)| name != "message.updated" && name != "message.created"),
         "{seen:?}"
     );
 
@@ -777,4 +784,39 @@ fn catalog() -> CatalogConfig<LoopbackModelProvider> {
         }]
         .into(),
     }
+}
+
+/// 追加一条消息同时产生 `message.created` 与 `message.updated`：两条帧的载荷相同，客户端可以
+/// 只订阅其中一个，也可以按 created 新增、updated 合并。
+#[tokio::test]
+async fn appending_a_message_announces_both_created_and_updated() {
+    let mut running = start().await;
+    let session_id = running.register(MESSAGES, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+    running
+        .probe
+        .sessions()
+        .api
+        .append_message(&session_id, text_message("m1", MessageRole::User), None)
+        .await
+        .unwrap();
+    let seen = running.window().await;
+    let created: Vec<&Value> = seen
+        .iter()
+        .filter(|(name, _)| name == "message.created")
+        .map(|(_, body)| body)
+        .collect();
+    let updated: Vec<&Value> = seen
+        .iter()
+        .filter(|(name, _)| name == "message.updated")
+        .map(|(_, body)| body)
+        .collect();
+    assert_eq!(created.len(), 1, "{seen:?}");
+    assert_eq!(updated.len(), 1, "{seen:?}");
+    assert_eq!(created[0]["properties"]["info"]["id"], "m1");
+    assert_eq!(updated[0]["properties"]["info"]["id"], "m1");
+    assert_eq!(
+        created[0]["properties"]["info"]["role"],
+        updated[0]["properties"]["info"]["role"]
+    );
 }
