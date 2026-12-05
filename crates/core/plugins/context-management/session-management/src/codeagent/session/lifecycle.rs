@@ -467,9 +467,14 @@ impl Session {
     /// The order matters: closing stops in-flight writes first, metadata goes next, the
     /// transcript last. A failed step aborts the rest. Missing metadata or transcript is not
     /// an error, so a partly failed delete can be retried.
+    ///
+    /// 未登记的会话（例如服务重启后尚未加载）没有进行中的写入，不需要关闭，直接删除元数据
+    /// 与转录。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
         self.get_session(session_id).await?;
-        self.close(session_id).await?;
+        if self.read_registry()?.get(session_id).is_some() {
+            self.close(session_id).await?;
+        }
         self.inner
             .meta
             .api

@@ -122,6 +122,55 @@ async fn session_and_context_endpoints_follow_the_api_design() {
     stop_server(stop, server).await;
 }
 
+/// 服务重启后，之前建立的会话没有加载进当前进程：它仍在会话列表里，也必须能通过接口删除。
+#[tokio::test]
+async fn session_created_before_a_restart_can_be_deleted() {
+    let directory = tempfile::tempdir().unwrap();
+    let session = format!("/api/v1/session/{SESSION_ID}");
+
+    // 第一次运行：建立会话，然后正常停止服务。
+    let (address, stop, server) = start(directory.path()).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+        Some(AUTH),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    stop_server(stop, server).await;
+
+    // 重启后：会话仍在列表里。
+    let (address, stop, server) = start(directory.path()).await;
+    let (status, listed) = request(address, "GET", "/api/v1/session", None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == SESSION_ID)),
+        "{listed}"
+    );
+
+    // 删除成功，之后不再能查到，也不再出现在列表里。
+    let (status, deleted) = request(address, "DELETE", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted, Value::Bool(true), "{deleted}");
+    let (status, gone) = request(address, "GET", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 404, "{gone}");
+    assert_error(&gone, "not_found", "session.not_found");
+    let (status, listed) = request(address, "GET", "/api/v1/session", None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|items| items.iter().all(|item| item["id"] != SESSION_ID)),
+        "{listed}"
+    );
+
+    stop_server(stop, server).await;
+}
+
 #[tokio::test]
 async fn plugin_endpoints_report_invalid_input_and_missing_sessions() {
     let directory = tempfile::tempdir().unwrap();
