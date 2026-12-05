@@ -348,6 +348,8 @@ impl LocalService {
                 return Err(error);
             }
         };
+        // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
+        super::runtime_plugins::mount_agent_runtime(&mut self.runtime).await?;
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
@@ -372,10 +374,13 @@ impl LocalService {
 
     /// 停止接收新请求，结束长连接并等待已经接收的请求完成。
     pub async fn serve_until(
-        self,
+        mut self,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
         self.require_no_wasi_routes()?;
+        if !self.maintenance {
+            super::runtime_plugins::mount_agent_runtime(&mut self.runtime).await?;
+        }
         self.serve(stop, None).await
     }
 
@@ -436,6 +441,7 @@ impl LocalService {
         let checkpoint_key = self.checkpoint_key.take();
         let wasi_memory = self.wasi_memory.take();
         bind_static_provider_admission(&mut self.state, &provider, is_provider_active);
+        super::runtime_plugins::mount_agent_runtime(&mut self.runtime).await?;
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {

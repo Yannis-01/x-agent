@@ -918,7 +918,6 @@ dependencies = [
 name = "codeagent-plugin-cli-headless-commands"
 version = "0.1.0"
 dependencies = [
- "agent-runtime-contracts",
  "cli-framework",
  "cmdline-contracts",
  "cmdline-host",
