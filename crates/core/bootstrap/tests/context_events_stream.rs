@@ -24,10 +24,10 @@ use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service
 use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
-    AssistantMessageFinish, EventMessageCreatedProperties, EventMessageCreatedPropertiesInfo,
+    AssistantMessageFinish, EventMessageUpdatedProperties, EventMessageUpdatedPropertiesInfo,
     EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo,
 };
-use core_wire::events::message::{EventMessageCreated, EventMessageRemoved};
+use core_wire::events::message::{EventMessageUpdated, EventMessageRemoved};
 use core_wire::events::session::{
     EventSessionCreated, EventSessionCreatedProperties, EventSessionUpdated,
     EventSessionUpdatedProperties,
@@ -120,9 +120,9 @@ fn session_updated(frame: &Value) -> EventSessionUpdatedProperties {
     event.properties
 }
 
-fn message_created(frame: &Value) -> EventMessageCreatedProperties {
-    assert_eq!(frame["type"], "message.created");
-    let event: EventMessageCreated = wire(frame);
+fn message_updated(frame: &Value) -> EventMessageUpdatedProperties {
+    assert_eq!(frame["type"], "message.updated");
+    let event: EventMessageUpdated = wire(frame);
     event.properties
 }
 
@@ -478,8 +478,8 @@ async fn session_updated_is_coalesced() {
     running.stop().await;
 }
 
-/// 追加 user 或 assistant 消息各产生一条 `message.created`，并带上消息本身；删除区间和回退
-/// 为每条被移除的消息产生一条 `message.removed`；system 角色的消息不产生 `message.created`
+/// 追加 user 或 assistant 消息各产生一条 `message.updated`，并带上消息本身；删除区间和回退
+/// 为每条被移除的消息产生一条 `message.removed`；system 角色的消息不产生 `message.updated`
 /// （`core-wire` 没有对应的消息类型）；关闭会话产生 `session.deleted`（`session/next/closed`
 /// 的对外名），它只带会话 ID。
 #[tokio::test]
@@ -497,11 +497,11 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
             .unwrap();
     }
     for id in ["m1", "m2", "m3"] {
-        let frame = next_event(&mut running.stream, "message.created").await;
-        let properties = message_created(&frame);
+        let frame = next_event(&mut running.stream, "message.updated").await;
+        let properties = message_updated(&frame);
         assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
         assert_eq!(properties.session_id, MESSAGES);
-        let EventMessageCreatedPropertiesInfo::UserMessage(info) = properties.info else {
+        let EventMessageUpdatedPropertiesInfo::UserMessage(info) = properties.info else {
             panic!("a user message is carried as a core-wire user message");
         };
         assert_eq!(info.id, id);
@@ -526,8 +526,8 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
         .append_message(&session_id, reply, None)
         .await
         .unwrap();
-    let frame = next_event(&mut running.stream, "message.created").await;
-    let EventMessageCreatedPropertiesInfo::AssistantMessage(info) = message_created(&frame).info
+    let frame = next_event(&mut running.stream, "message.updated").await;
+    let EventMessageUpdatedPropertiesInfo::AssistantMessage(info) = message_updated(&frame).info
     else {
         panic!("an assistant message is carried as a core-wire assistant message");
     };
@@ -547,8 +547,8 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
         .append_message(&session_id, failed, None)
         .await
         .unwrap();
-    let frame = next_event(&mut running.stream, "message.created").await;
-    let EventMessageCreatedPropertiesInfo::AssistantMessage(info) = message_created(&frame).info
+    let frame = next_event(&mut running.stream, "message.updated").await;
+    let EventMessageUpdatedPropertiesInfo::AssistantMessage(info) = message_updated(&frame).info
     else {
         panic!("a failed assistant message is carried as a core-wire assistant message");
     };
@@ -563,20 +563,20 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
         .append_message(&session_id, text_message("t1", MessageRole::Tool), None)
         .await
         .unwrap();
-    let frame = next_event(&mut running.stream, "message.created").await;
-    let EventMessageCreatedPropertiesInfo::UserMessage(info) = message_created(&frame).info else {
+    let frame = next_event(&mut running.stream, "message.updated").await;
+    let EventMessageUpdatedPropertiesInfo::UserMessage(info) = message_updated(&frame).info else {
         panic!("a tool result is carried as a core-wire user message");
     };
     assert_eq!(info.id, "t1");
 
-    // system 角色的消息在 core-wire 里没有对应的类型：不产生 message.created。
+    // system 角色的消息在 core-wire 里没有对应的类型：不产生 message.updated。
     sessions
         .append_message(&session_id, text_message("s1", MessageRole::System), None)
         .await
         .unwrap();
     let seen = running.window().await;
     assert!(
-        seen.iter().all(|(name, _)| name != "message.created"),
+        seen.iter().all(|(name, _)| name != "message.updated"),
         "{seen:?}"
     );
 
@@ -652,14 +652,14 @@ async fn events_reach_the_stream_for_sessions_registered_by_the_session_service(
         }
     }
 
-    // 追加消息产生 `message.created`。
+    // 追加消息产生 `message.updated`。
     sessions
         .api
         .append_message(&session_id, text_message("l1", MessageRole::User), None)
         .await
         .unwrap();
-    let frame = next_event(&mut running.stream, "message.created").await;
-    assert_eq!(message_created(&frame).session_id, LOCAL);
+    let frame = next_event(&mut running.stream, "message.updated").await;
+    assert_eq!(message_updated(&frame).session_id, LOCAL);
 
     // 关闭产生 `session.deleted`（`session/next/closed` 的对外名）。重新打开是一次恢复：不产生
     // `session.created`，但会话之后的事件照常到达。
@@ -677,8 +677,8 @@ async fn events_reach_the_stream_for_sessions_registered_by_the_session_service(
         .append_message(&session_id, text_message("l2", MessageRole::User), None)
         .await
         .unwrap();
-    let frame = next_event(&mut running.stream, "message.created").await;
-    assert_eq!(message_created(&frame).session_id, LOCAL);
+    let frame = next_event(&mut running.stream, "message.updated").await;
+    assert_eq!(message_updated(&frame).session_id, LOCAL);
     running.stop().await;
 }
 
