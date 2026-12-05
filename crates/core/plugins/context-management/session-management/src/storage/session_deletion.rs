@@ -186,6 +186,12 @@ impl SqliteStore {
                 "SessionDeleted",
                 serde_json::json!({"sessionID":session_id}),
             )?;
+            // 会话消失前先给仍在等待的问答一个终态，客户端的卡片才不会悬空。
+            crate::storage::questions::reject_session_questions_in(
+                tx,
+                session_id,
+                "session deleted",
+            )?;
             purge::session_data(tx, session_id)?;
             if tx.execute(
                 "DELETE FROM sessions WHERE session_id = ?1 AND state_version = ?2",

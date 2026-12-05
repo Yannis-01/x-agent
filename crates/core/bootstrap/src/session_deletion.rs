@@ -89,6 +89,11 @@ pub(crate) async fn delete(
             let id = SessionId::from(session_id.as_str());
             app.forget_deleted_session(&id);
             drop(app);
+            // 存储层已在删除事务里为该会话的提问写下拒绝事实；这里只唤醒仍在等待
+            // 答复的调用方并把它们移出挂起表，客户端不会再看到已删除会话的提问。
+            if let Some(questions) = state.ask_user_question() {
+                questions.tool().forget_session(&session_id);
+            }
             return Ok(json!({
                 "session_id": session_id, "state": "Deleted",
                 "state_version": receipt.state_version,
