@@ -519,8 +519,8 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["reason"], "auto");
     assert_eq!(frame["properties"]["text"], "summary");
     assert_eq!(frame["properties"]["recent"], "");
-    assert_eq!(frame["properties"]["preTokens"], 120.0);
-    assert_eq!(frame["properties"]["postTokens"], 20.0);
+    assert_eq!(frame["properties"]["preTokens"], 120.0_f64);
+    assert_eq!(frame["properties"]["postTokens"], 20.0_f64);
     assert_eq!(frame["properties"]["summaryText"], "summary");
 
     let before = running.probe.bus().observation().notifications;

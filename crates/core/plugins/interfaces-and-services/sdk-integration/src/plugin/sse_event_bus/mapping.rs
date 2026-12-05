@@ -39,6 +39,9 @@ pub struct Notification {
     pub payload: serde_json::Value,
 }
 
+/// 领域事件参数到通知的投影函数。
+type Projection<E: Event> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + Send + Sync>;
+
 /// 一条领域事件 → 通知的映射声明（组合根静态声明）。
 pub struct EventMapping<E>
 where
@@ -50,7 +53,7 @@ where
     /// 窗口末必发最新一条（trailing-edge）——末条状态迁移永不丢。
     pub min_interval: Option<Duration>,
     /// 投影：领域事件 → 通知；返回 `None` 表示本条过滤。
-    pub project: Arc<dyn Fn(&E::Args) -> Option<Notification> + Send + Sync>,
+    pub project: Projection<E>,
     event: PhantomData<fn() -> E>,
 }
 
@@ -162,7 +165,7 @@ where
     /// 映射名（观测计数与日志属性用）。
     pub name: &'static str,
     /// 投影：领域事件 → 通知；返回 `None` 表示本条过滤。
-    pub project: Arc<dyn Fn(&E::Args) -> Option<Notification> + Send + Sync>,
+    pub project: Projection<E>,
     event: PhantomData<fn() -> E>,
 }
 

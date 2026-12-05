@@ -1583,7 +1583,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
-                        "timestamp": now_ms() as f64,
+                        "timestamp": now_ms(),
                         "sessionID": payload.session_id.as_str(),
                         "messageID": format!("compact-summary-{}", payload.operation_id),
                         "reason": match payload.trigger {
@@ -1610,7 +1610,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
-                        "timestamp": now_ms() as f64,
+                        "timestamp": now_ms(),
                         "sessionID": payload.session_id.as_str(),
                         "messageID": format!("compact-summary-{}", payload.operation_id),
                         "text": payload.text,
@@ -1634,7 +1634,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
-                        "timestamp": now_ms() as f64,
+                        "timestamp": now_ms(),
                         "sessionID": payload.session_id.as_str(),
                         "messageID": format!("compact-summary-{}", payload.operation_id),
                         "reason": match payload.reason {

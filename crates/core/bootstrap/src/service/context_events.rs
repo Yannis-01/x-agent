@@ -63,7 +63,7 @@ pub(crate) fn session_info(session_id: &str, facts: &SessionFacts, title: &str) 
 /// 对应的线上结构，返回 `None`。
 pub(crate) fn message_info(session_id: &str, message: &Message) -> Option<Value> {
     let created = OffsetDateTime::parse(&message.timestamp, &Rfc3339)
-        .map(|time| unix_ms(time.unix_timestamp() as f64) + f64::from(time.nanosecond()) / 1e6)
+        .map(|time| unix_ms(time.unix_timestamp() as f64) + f64::from(time.nanosecond()) / 1e6_f64)
         .unwrap_or_default();
     let role = match message.role {
         MessageRole::System => return None,
