@@ -11,6 +11,7 @@ use context_management_contracts::context::context::{ContextData, ViewError};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
 use core_contracts::{ModelRef, SessionId};
+use context_management_contracts::validate_session_id;
 use serde::Deserialize;
 use std::{io, sync::Arc};
 
@@ -56,9 +57,13 @@ async fn get(
     context: &ContextService,
     session_id: String,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let id = SessionId::from(session_id.clone());
+    // 与会话端点一致：格式不对的会话 ID 是参数错误，不是"会话不存在"。
+    validate_session_id(&id)
+        .map_err(|_| ApiError::invalid_request("session.invalid_request", "invalid session id"))?;
     let data = context
         .api
-        .analyze_context(&SessionId::from(session_id.clone()), None, default_model())
+        .analyze_context(&id, None, default_model())
         .await
         .map_err(view_error)?;
     Ok(Json(response_json(&session_id, &data)))

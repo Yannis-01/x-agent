@@ -315,6 +315,13 @@ async fn plugin_endpoints_report_invalid_input_and_missing_sessions() {
     assert_eq!(status, 404, "{body}");
     assert_error(&body, "not_found", "session.not_found");
 
+    // 会话 ID 格式不对是参数错误，与会话端点一致。
+    for prefix in ["/api/v1", "/api/v2"] {
+        let (status, body) = request(address, "GET", &format!("{prefix}/session/not-a-session-id/context"), None, Some(AUTH)).await;
+        assert_eq!(status, 400, "{prefix}: {body}");
+        assert_error(&body, "invalid_request", "session.invalid_request");
+    }
+
     stop_server(stop, server).await;
 }
 
