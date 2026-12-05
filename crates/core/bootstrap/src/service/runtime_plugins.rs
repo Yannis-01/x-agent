@@ -336,7 +336,9 @@ pub(super) async fn mount_context(
     state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let config_home = data_dir.join("session");
+    // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
+    // 设置的目录保持一致。
+    let config_home = data_dir.join(".cac");
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await?;
