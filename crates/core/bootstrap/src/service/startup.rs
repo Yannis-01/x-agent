@@ -39,9 +39,16 @@ use configuration_and_feature_flags_contracts::{
     services::{SettingsProvider, feature_flags::FeatureFlagProvider},
 };
 use cordis_rs::{FiberState, Service};
-use core_contracts::PluginId;
+use core_contracts::{PluginId, sse_event::SessionRoutingContext};
 use sdk_integration_contracts::services::sse_event::SessionFactEvent;
-use std::{io, net::SocketAddr, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    io,
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 mod storage;
 use storage::StartupStorage;
@@ -1123,33 +1130,112 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
 /// 信号，不依赖它传递增量。
 const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
 
+/// 事件流的订阅方是本机的使用者。只登记到会话服务的会话在存储层没有登记，没有存储层给出的
+/// 所有者，按它路由。
+const LOCAL_OWNER: &str = "local-user";
+
+/// 只登记到会话服务的会话：组合根没有从存储层得到的登记数据。
+///
+/// 会话插件在会话登记和恢复时发布的事件带会话的工作目录和创建时刻，记在这里，供这个会话
+/// 之后的消息、标题变更和关闭事件使用；关闭时移除。
+#[derive(Default)]
+struct ServiceSessions(Mutex<HashMap<String, ServiceSession>>);
+
+#[derive(Clone)]
+struct ServiceSession {
+    cwd: PathBuf,
+    /// 创建时刻，Unix 毫秒。
+    created_at: f64,
+}
+
+impl ServiceSessions {
+    fn get(&self, session_id: &str) -> Option<ServiceSession> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
+    fn insert(&self, session_id: &str, session: ServiceSession) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(session_id.to_owned(), session);
+    }
+
+    fn remove(&self, session_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(session_id);
+    }
+}
+
 /// 上下文插件在 Cordis 事件总线上发布的会话与消息领域事件：翻译为客户端通知，载荷按
 /// `core-wire` 为对应事件定义的结构组装（见 [`super::context_events`]）。
 ///
-/// 这些事件只属于一个会话，不进入全局事件流：按负载里的会话 ID 查出路由，查不到时丢弃这一条
-/// （总线计入 `filtered`），事件流本身不受影响。`session.closed` 在 `core-wire` 里没有对应的
-/// 定义，只带会话 ID。
+/// 这些事件只属于一个会话，不进入全局事件流。存储层登记的会话由 `POST /api/v1/sessions`
+/// 建立，“会话已建立”的通知已经告知客户端，它登记到会话服务时不重复通知。`session.closed`
+/// 在 `core-wire` 里没有对应的定义，只带会话 ID。
 fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
-    use super::context_events;
+    use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use context_management_contracts::session::Message;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
-        MessageCreatedEvent, SessionClosedEvent, SessionStateRestoredEvent,
+        MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionStateRestoredEvent,
     };
 
-    /// 只带会话 ID 的会话通知；会话没有路由信息时返回 `None`。
+    let service_sessions = Arc::new(ServiceSessions::default());
+
+    /// 事件的路由信息。存储层登记的会话用登记的所有者和目录；只登记到会话服务的会话属于本机
+    /// 使用者，目录取自它登记时的事件。两处都没有记录时返回 `None`，这一条事件被丢弃（总线
+    /// 计入 `filtered`），事件流本身不受影响。
+    fn routing(
+        store: &SqliteStore,
+        sessions: &ServiceSessions,
+        session_id: &str,
+    ) -> Option<SessionRoutingContext> {
+        if let Some(routing) = store.session_routing(session_id).ok().flatten() {
+            return Some(routing);
+        }
+        let session = sessions.get(session_id)?;
+        Some(SessionRoutingContext {
+            owner_id: LOCAL_OWNER.to_owned(),
+            directory: session.cwd.to_string_lossy().into_owned(),
+        })
+    }
+
+    /// 组装会话信息所需的登记数据，来源与路由信息相同。会话服务登记的会话以当前时刻作为更新
+    /// 时刻：通知总在变更之后发出。
+    fn facts(
+        store: &SqliteStore,
+        sessions: &ServiceSessions,
+        session_id: &str,
+    ) -> Option<SessionFacts> {
+        if let Some(record) = store.session_record(session_id).ok().flatten() {
+            return Some(SessionFacts::from_record(record));
+        }
+        sessions.get(session_id).map(|session| SessionFacts {
+            directory: session.cwd.to_string_lossy().into_owned(),
+            created_at: session.created_at,
+            updated_at: now_ms(),
+        })
+    }
+
+    /// 只带会话 ID 的会话通知。
     fn identified(
         store: &SqliteStore,
+        sessions: &ServiceSessions,
         event_type: &'static str,
         session_id: &str,
     ) -> Option<Notification> {
-        let routing = store.session_routing(session_id).ok().flatten()?;
         Some(Notification {
             event_type,
             scope: NotificationScope::Session {
                 session_id: session_id.to_owned(),
-                routing,
+                routing: routing(store, sessions, session_id)?,
             },
             parent_session_id: None,
             payload: serde_json::json!({ "sessionID": session_id }),
@@ -1160,16 +1246,17 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     /// 解析好的显示标题。
     fn with_session_info(
         store: &SqliteStore,
+        sessions: &ServiceSessions,
         event_type: &'static str,
         session_id: &str,
         title: &str,
     ) -> Option<Notification> {
-        let notification = identified(store, event_type, session_id)?;
-        let record = store.session_record(session_id).ok().flatten()?;
+        let notification = identified(store, sessions, event_type, session_id)?;
+        let facts = facts(store, sessions, session_id)?;
         Some(Notification {
             payload: serde_json::json!({
                 "sessionID": session_id,
-                "info": context_events::session_info(session_id, &record, title),
+                "info": context_events::session_info(session_id, &facts, title),
             }),
             ..notification
         })
@@ -1180,11 +1267,12 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     /// 发布方拿不到消息内容（`message` 为 `None`）或者消息是 system 角色时没有 `info`。
     fn with_message_info(
         store: &SqliteStore,
+        sessions: &ServiceSessions,
         event_type: &'static str,
         session_id: &str,
         message: Option<&Message>,
     ) -> Option<Notification> {
-        let notification = identified(store, event_type, session_id)?;
+        let notification = identified(store, sessions, event_type, session_id)?;
         let mut payload = serde_json::json!({ "sessionID": session_id });
         if let Some(message) = message {
             payload["info"] = context_events::message_info(message, session_id)?;
@@ -1195,16 +1283,61 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         })
     }
 
+    let created = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionCreatedEvent>::new("session_created", None, move |payload| {
+            // 存储层登记的会话由“会话已建立”的通知告知客户端，这里不重复。
+            if store
+                .session_routing(payload.session_id.as_str())
+                .ok()
+                .flatten()
+                .is_some()
+            {
+                return None;
+            }
+            sessions.insert(
+                payload.session_id.as_str(),
+                ServiceSession {
+                    cwd: payload.cwd.clone(),
+                    created_at: now_ms(),
+                },
+            );
+            with_session_info(
+                &store,
+                &sessions,
+                "session.created",
+                payload.session_id.as_str(),
+                DEFAULT_TITLE,
+            )
+        })
+        .into()
+    };
     let restored = {
         let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
         EventMapping::<SessionStateRestoredEvent>::new(
             "session_state_restored",
             None,
             move |payload| {
+                // 新登记的时刻：转录没有可靠的创建时间时取当前时刻。
+                let created_at = payload
+                    .created_at
+                    .filter(|created_at| *created_at > 0)
+                    .map(|created_at| created_at as f64)
+                    .unwrap_or_else(now_ms);
+                sessions.insert(
+                    payload.session_id.as_str(),
+                    ServiceSession {
+                        cwd: payload.cwd.clone(),
+                        created_at,
+                    },
+                );
                 // 恢复已有会话不是新建，但对客户端同样意味着“会话已可用”：与新建共用
                 // `session.created`。
                 with_session_info(
                     &store,
+                    &sessions,
                     "session.created",
                     payload.session_id.as_str(),
                     &payload.title,
@@ -1215,16 +1348,26 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     };
     let closed = {
         let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
         EventMapping::<SessionClosedEvent>::new("session_closed", None, move |payload| {
-            identified(&store, "session.closed", payload.session_id.as_str())
+            let notification = identified(
+                &store,
+                &sessions,
+                "session.closed",
+                payload.session_id.as_str(),
+            );
+            sessions.remove(payload.session_id.as_str());
+            notification
         })
         .into()
     };
     let message_created = {
         let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
         EventMapping::<MessageCreatedEvent>::new("message_created", None, move |payload| {
             with_message_info(
                 &store,
+                &sessions,
                 "message.created",
                 payload.session_id.as_str(),
                 Some(&payload.message),
@@ -1234,10 +1377,12 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     };
     let message_removed = {
         let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
         EventMapping::<MessageRemovedEvent>::new("message_removed", None, move |payload| {
             let message = payload.info.as_ref().map(|info| &info.message);
             let mut notification = with_message_info(
                 &store,
+                &sessions,
                 "message.removed",
                 payload.session_id.as_str(),
                 message,
@@ -1249,12 +1394,14 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     };
     let meta_updated = {
         let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
         EventMapping::<SessionMetaUpdatedEvent>::new(
             "session_meta_updated",
             Some(SESSION_UPDATED_INTERVAL),
             move |payload| {
                 with_session_info(
                     &store,
+                    &sessions,
                     "session.updated",
                     payload.session_id.as_str(),
                     &payload.title,
@@ -1264,6 +1411,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         .into()
     };
     vec![
+        created,
         restored,
         closed,
         message_created,
@@ -1275,7 +1423,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
 /// 会话事实 → 通知。新建会话的事实按 `core-wire` 的定义带上会话信息：标题取创建回执里记录的
 /// 标题，没有回执（旧式创建）时用默认标题。
 fn project_session_fact(event: &SessionFactEvent, store: &SqliteStore) -> Option<Notification> {
-    use super::context_events::{self, DEFAULT_TITLE};
+    use super::context_events::{self, DEFAULT_TITLE, SessionFacts};
 
     let fact = &event.fact;
     let mut payload = fact.payload.clone();
@@ -1288,7 +1436,11 @@ fn project_session_fact(event: &SessionFactEvent, store: &SqliteStore) -> Option
             .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
         payload = serde_json::json!({
             "sessionID": session_id,
-            "info": context_events::session_info(session_id, &record, &title),
+            "info": context_events::session_info(
+                session_id,
+                &SessionFacts::from_record(record),
+                &title,
+            ),
         });
     }
     Some(Notification {

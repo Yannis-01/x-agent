@@ -5,7 +5,8 @@
 //! 上下文，用它们触发真实的会话操作或直接发布领域事件，再像客户端一样从 `GET /api/v1/event`
 //! 读取帧。每一帧去掉事件流附加的两个路由字段（`directory`、`ownerID`）后，都必须能解码成
 //! `core-wire` 为这类事件定义的结构。
-//! 会话一律通过存储服务的 `SessionCreator` 实现建立，这与 HTTP 接口使用的是同一条路径。
+//! 会话按两种方式建立：通过存储服务的 `SessionCreator` 实现（SDK 的 `POST /api/v1/sessions`），
+//! 或者只登记到会话服务（`POST /api/v1/session`）。两种方式建立会话的事件都必须到达事件流。
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
@@ -55,6 +56,8 @@ const RESUMED: &str = "00000000-0000-4000-8000-000000000002";
 const META: &str = "00000000-0000-4000-8000-000000000003";
 const MESSAGES: &str = "00000000-0000-4000-8000-000000000004";
 const MISSING: &str = "00000000-0000-4000-8000-000000000005";
+/// 只登记到会话服务、不在存储层建立的会话：本地模式下 `POST /api/v1/session` 建立的会话。
+const LOCAL: &str = "00000000-0000-4000-8000-000000000006";
 
 /// 事件流在每条带会话的通知上附加的两个路由字段。它们是流按所有者和目录过滤事件的依据，
 /// 不在 `core-wire` 的定义里。
@@ -569,6 +572,63 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
     // core-wire 没有定义 session.closed；它只带会话 ID。
     assert_eq!(payload_fields(&frame), ["sessionID"]);
     assert_eq!(frame["properties"]["sessionID"], MESSAGES);
+    running.stop().await;
+}
+
+/// `POST /api/v1/session` 建立的会话只登记到会话服务，不在存储层登记。它的会话与消息事件
+/// 同样到达事件流：登记时就是一次 `session.created`，之后标题变更、追加消息和关闭各有对应的
+/// 事件，重新打开再次产生 `session.created`。事件带会话的工作目录和本机使用者这个所有者，
+/// 事件流按这两个字段过滤。
+#[tokio::test]
+async fn events_reach_the_stream_for_sessions_registered_by_the_session_service() {
+    let mut running = start().await;
+    let session_id = running.register(LOCAL).await;
+    let sessions = running.probe.sessions();
+
+    // 登记即新建：立即产生 `session.created`，带会话的工作目录和默认标题。
+    let frame = next_event(&mut running.stream, "session.created").await;
+    let properties = session_created(&frame);
+    assert_eq!(properties.session_id, LOCAL);
+    let created = properties.info;
+    assert_eq!(created.id, LOCAL);
+    assert_eq!(created.directory, running.cwd().to_string_lossy().as_ref());
+    assert_eq!(created.title, "(session)");
+    assert!(created.time.created > 0.0);
+    assert_eq!(frame["properties"]["ownerID"], "local-user");
+
+    // 标题变更产生 `session.updated`，带变更后的标题和同一个工作目录。登记后标题插件可能
+    // 补写初始元数据，读到本次写入的标题为止。
+    set_title(&running.probe, LOCAL, "Local title").await;
+    loop {
+        let frame = next_event(&mut running.stream, "session.updated").await;
+        let properties = session_updated(&frame);
+        assert_eq!(properties.session_id, LOCAL);
+        if properties.info.title == "Local title" {
+            assert_eq!(properties.info.directory, created.directory);
+            assert!(properties.info.time.created > 0.0);
+            break;
+        }
+    }
+
+    // 追加消息产生 `message.created`。
+    sessions
+        .api
+        .append_message(&session_id, text_message("l1", MessageRole::User), None)
+        .await
+        .unwrap();
+    let frame = next_event(&mut running.stream, "message.created").await;
+    assert_eq!(message_created(&frame).session_id, LOCAL);
+
+    // 关闭产生 `session.closed`。重新打开是一次恢复：再次产生 `session.created`，标题是之前
+    // 写入的标题。
+    sessions.api.close_session(&session_id).await.unwrap();
+    let frame = next_event(&mut running.stream, "session.closed").await;
+    assert_eq!(frame["properties"]["sessionID"], LOCAL);
+    sessions.api.open_session(&session_id, None).await.unwrap();
+    let frame = next_event(&mut running.stream, "session.created").await;
+    let properties = session_created(&frame);
+    assert_eq!(properties.info.title, "Local title");
+    assert_eq!(properties.info.directory, created.directory);
     running.stop().await;
 }
 
