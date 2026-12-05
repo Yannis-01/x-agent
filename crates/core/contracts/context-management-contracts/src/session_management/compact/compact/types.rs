@@ -40,6 +40,8 @@ pub struct CompactionResult {
 pub struct CompactionCommitted {
     pub revision: MessageRevision,
     pub operation_id: OperationId,
+    /// 本次压缩生成的摘要正文，供结束事件与 SSE 一次性增量使用。
+    pub summary_text: String,
 }
 
 /// 压缩请求未能提交的终态，均携带操作 ID 供关联开始与增量事件。

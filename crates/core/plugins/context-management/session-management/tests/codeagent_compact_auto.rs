@@ -29,12 +29,13 @@ use context_management_contracts::session::{
 use context_management_contracts::session_management::compact::TokenWarningState;
 use context_management_contracts::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
-    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
+    CompactionDelta, CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
 };
 use context_management_contracts::session_management::pending_deps::TurnStartPayload;
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactService, CompactionEndedEvent, CompactionStartedEvent,
+    CompactAutoService, CompactService, CompactionDeltaEvent, CompactionEndedEvent,
+    CompactionStartedEvent,
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
@@ -265,6 +266,7 @@ impl CompactApi for FakeCompact {
                         revision_id: "2".to_owned(),
                     },
                     operation_id: "op".to_owned(),
+                    summary_text: "summary".to_owned(),
                 }),
                 FakeResult::Aborted => Err(CompactionFailure::Aborted {
                     operation_id: "op".to_owned(),
@@ -342,6 +344,7 @@ struct Harness {
     compact: FakeCompact,
     warnings: Arc<Mutex<Vec<TokenWarningState>>>,
     started: Arc<Mutex<Vec<CompactionStarted>>>,
+    deltas: Arc<Mutex<Vec<CompactionDelta>>>,
     ended: Arc<Mutex<Vec<CompactionEnded>>>,
 }
 
@@ -358,6 +361,7 @@ async fn harness(
     mount_selector(&root).await;
     let warnings = mount_warning_listener(&root).await;
     let started = mount_started_listener(&root).await;
+    let deltas = mount_delta_listener(&root).await;
     let ended = mount_ended_listener(&root).await;
 
     root.plugin(CompactAutoPlugin, config).await.unwrap();
@@ -367,6 +371,7 @@ async fn harness(
         compact,
         warnings,
         started,
+        deltas,
         ended,
     }
 }
@@ -520,6 +525,35 @@ async fn mount_ended_listener(
     ended
 }
 
+async fn mount_delta_listener(
+    root: &cordis_plugin_sdk::Context,
+) -> Arc<Mutex<Vec<CompactionDelta>>> {
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&deltas);
+    root.plugin(
+        FunctionPlugin::new(
+            "test.compaction-delta",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    run.on(
+                        Listener::<CompactionDeltaEvent>::around(move |_, args, next| {
+                            captured.lock().unwrap().push(args.clone());
+                            Box::pin(async move { next.run(args).await })
+                        })
+                        .options(ListenerOptions::global()),
+                    )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+    deltas
+}
+
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
     root.emit::<LoopStageEvent>(LoopStageNotification {
         session_id: turn.session_id,
@@ -610,14 +644,19 @@ async fn successful_compaction_publishes_correlated_started_and_ended_events() {
     .await;
 
     let started = harness.started.lock().unwrap();
+    let deltas = harness.deltas.lock().unwrap();
     let ended = harness.ended.lock().unwrap();
     assert_eq!(started.len(), 1);
     assert_eq!(started[0].trigger, CompactTrigger::Auto);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].operation_id, started[0].operation_id);
+    assert_eq!(deltas[0].text, "summary");
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].operation_id, started[0].operation_id);
     assert_eq!(ended[0].reason, CompactionEndReason::Auto);
     assert_eq!(ended[0].error, None);
     assert_eq!(ended[0].pre_tokens, Some(190_000));
+    assert_eq!(ended[0].summary_text.as_deref(), Some("summary"));
 }
 
 #[tokio::test]

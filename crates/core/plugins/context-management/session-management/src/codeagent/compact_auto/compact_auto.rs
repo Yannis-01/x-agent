@@ -15,13 +15,14 @@ use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session_management::compact::{
-    CompactRequest, CompactTrigger, CompactionCommitted, CompactionEndReason, CompactionEnded,
-    CompactionFailure, CompactionStarted, TokenWarningState, TokenWarningStateChangedArgs,
+    CompactRequest, CompactTrigger, CompactionCommitted, CompactionDelta, CompactionEndReason,
+    CompactionEnded, CompactionFailure, CompactionStarted, TokenWarningState,
+    TokenWarningStateChangedArgs,
 };
 use context_management_contracts::session_management::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
-    CompactService, CompactionEndedEvent, CompactionStartedEvent,
+    CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
 };
 use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
 use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
@@ -361,10 +362,21 @@ impl CompactAuto {
             CompactionFailure,
         >,
     ) {
+        let summary_text = match &outcome {
+            Ok(committed) => Some(committed.summary_text.clone()),
+            Err(_) => None,
+        };
         let (reason, error, record) = classify_outcome(outcome);
         self.apply_tracking(session_id, record);
-        self.publish_ended(session_id, operation_id, pre_tokens, reason, error)
-            .await;
+        self.publish_ended(
+            session_id,
+            operation_id,
+            pre_tokens,
+            reason,
+            error,
+            summary_text,
+        )
+        .await;
     }
 
     fn apply_tracking(&self, session_id: &SessionId, record: Option<bool>) {
@@ -387,8 +399,32 @@ impl CompactAuto {
         pre_tokens: u64,
         reason: CompactionEndReason,
         error: Option<String>,
+        summary_text: Option<String>,
     ) {
-        // TODO(design): 摘要增量文本来自 compact 主流程；当前回执不含正文，delta 事件待接入。
+        // 摘要不做真实流式增量：提交完成后把整段摘要作为一条 delta，与 ended 一起发送。
+        if let Some(text) = &summary_text {
+            let delta = CompactionDelta {
+                session_id: session_id.clone(),
+                operation_id: operation_id.to_owned(),
+                text: text.clone(),
+            };
+            if let Err(error) = self
+                .run
+                .context()
+                .waterfall::<CompactionDeltaEvent, _, _>(delta, |delta| async move {
+                    Ok::<_, CallbackError>(delta)
+                })
+                .await
+            {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    operation_id,
+                    error = ?error,
+                    "compact_auto_delta_publish_failed"
+                );
+            }
+        }
         let ended = CompactionEnded {
             session_id: session_id.clone(),
             operation_id: operation_id.to_owned(),
@@ -397,7 +433,7 @@ impl CompactAuto {
             error,
             pre_tokens: Some(pre_tokens),
             post_tokens: None,
-            summary_text: None,
+            summary_text,
         };
         if let Err(error) = self
             .run

@@ -161,6 +161,7 @@ impl Compact {
         Ok(CompactionCommitted {
             revision: committed.revision,
             operation_id: operation_id.to_owned(),
+            summary_text: raw_summary,
         })
     }
 
