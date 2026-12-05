@@ -44,7 +44,8 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
     let current = store.read_events(SESSION, 0, 100).unwrap();
     let after = current.last().unwrap().sequence;
     let event_path = format!("/api/v1/event?session_id={SESSION}");
-    let mut stream = sse::open(&router(state.clone()), &event_path, None, None).await;
+    let (_http, app) = sse::router(state.clone()).await;
+    let mut stream = sse::open(&app, &event_path, None, None).await;
 
     let model = ModelRef {
         provider_id: "fixture".into(),

@@ -927,6 +927,15 @@ impl LocalService {
             self.builtin_reattachment.as_ref(),
         )
         .await?;
+        if self.transport.sse {
+            self.runtime
+                .mount(
+                    core_contracts::PluginId::from("codeagent.event-http"),
+                    crate::events::http_plugin::Plugin,
+                    crate::events::http_plugin::config(self.state.clone()),
+                )
+                .await?;
+        }
         let sdk_ready_token = self.sdk_ready.then(|| {
             self.state
                 .auth_token

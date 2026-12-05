@@ -17,6 +17,7 @@ use core_contracts::{
 use std::sync::Arc;
 
 mod backend;
+pub(crate) mod http_plugin;
 mod controls;
 mod cursor_problem;
 mod sse_bus;

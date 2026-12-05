@@ -3,6 +3,73 @@ use cordis_rs::{PreparedPlugin, Runtime};
 use core_contracts::{VerifiedEventReadError, VerifiedEventReader};
 use std::sync::Arc;
 
+#[tokio::test]
+async fn event_http_routes_follow_the_plugin_lifetime() {
+    use axum::{
+        Router,
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use core_runtime_services::http_server::HttpServerService;
+    use tower::ServiceExt;
+
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let host = ctx
+        .plugin(
+            codeagent_plugin_http_server::HttpServerPlugin::bind("127.0.0.1:0".parse().unwrap())
+                .unwrap(),
+            (),
+        )
+        .await
+        .unwrap();
+    host.ready().await.unwrap();
+    let adapter = ctx
+        .plugin(
+            http_plugin::Plugin,
+            http_plugin::config(ServerState::default()),
+        )
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let app = ctx
+        .get::<HttpServerService>()
+        .unwrap()
+        .call(|service, _| service.0.clone().with_plugin_routes(Router::new()))
+        .unwrap();
+    for path in [
+        "/api/v1/event",
+        "/api/v1/event/snapshot",
+        "/api/v1/global/event",
+        "/api/v2/event",
+        "/api/v2/event/snapshot",
+        "/api/v2/global/event",
+    ] {
+        let request = || Request::builder().uri(path).body(Body::empty()).unwrap();
+        // No bus is installed: reaching the handler returns unavailable, not missing route.
+        assert_eq!(
+            app.clone().oneshot(request()).await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+    adapter.dispose().await.unwrap();
+    for path in [
+        "/api/v1/event",
+        "/api/v1/event/snapshot",
+        "/api/v1/global/event",
+        "/api/v2/event",
+        "/api/v2/event/snapshot",
+        "/api/v2/global/event",
+    ] {
+        let request = Request::builder().uri(path).body(Body::empty()).unwrap();
+        assert_eq!(
+            app.clone().oneshot(request).await.unwrap().status(),
+            StatusCode::NOT_FOUND
+        );
+    }
+    host.dispose().await.unwrap();
+}
+
 struct NativeFixture;
 
 impl VerifiedEventReader for NativeFixture {
