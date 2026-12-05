@@ -340,12 +340,15 @@ fn chat_codec_encodes_custom_tool_history() {
         },
     ]);
     let wire = codec
-        .encode(&input, &EncodeContext {
-            model: "org/model".into(),
-            capabilities: Arc::new(ModelCapabilities::default()),
-            controls: CallControls::default(),
-            max_output_tokens: None,
-        })
+        .encode(
+            &input,
+            &EncodeContext {
+                model: "org/model".into(),
+                capabilities: Arc::new(ModelCapabilities::default()),
+                controls: CallControls::default(),
+                max_output_tokens: None,
+            },
+        )
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&wire.body).unwrap();
     assert_eq!(body["tools"][0]["function"]["name"], "echo");

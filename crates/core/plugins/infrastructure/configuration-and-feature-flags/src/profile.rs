@@ -110,7 +110,7 @@ impl ProfileExt for Profile {
             return Err(invalid("fs.cwd", "必须使用绝对路径"));
         }
         if !(1..isize::MAX as usize).contains(&fs.max_text_bytes) {
-            return Err(invalid("fs.max_text_bytes", "文件大小上限无效"));
+            return Err(invalid("fs.max_text_bytes", "文本读取上限无效"));
         }
         if !(1..=8).contains(&self.storage.sqlite_read_connections) {
             return Err(invalid(

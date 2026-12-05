@@ -1,7 +1,7 @@
 use super::{
     LocalToolRegistry,
     owner::{HostInner, NotificationPermit, in_call_owner},
-    schema::{InputSchema, within_limits},
+    schema::{InputSchema, within_depth},
 };
 use cordis_plugin_sdk::{Context, DispatchMode, Event, EventRouting, GenerationCancellation};
 use core_contracts::*;
@@ -66,9 +66,6 @@ impl RuntimeEngine {
             Self {
                 registry: LocalToolRegistry::new(
                     host.authority.clone(),
-                    host.limits.max_registrations,
-                    host.limits.max_schema_cache_entries,
-                    host.limits.max_schema_cache_bytes,
                     host.diagnostics.recorder.clone(),
                 )
                 .with_notifications(
@@ -157,18 +154,24 @@ impl RuntimeEngine {
     }
     fn spawn_notification(&self, mut tail: NotificationTail, poll_prefix: bool) {
         let cancellation = self.cancellation.clone();
-        let timeout = self.host.limits.notification_timeout;
         self.host.executor.spawn(async move {
             if poll_prefix {
-                let immediate = futures_util::future::poll_fn(|context| Poll::Ready(Pin::new(&mut tail).poll(context))).await;
-                if immediate.is_ready() { return; }
+                let immediate = futures_util::future::poll_fn(|context| {
+                    Poll::Ready(Pin::new(&mut tail).poll(context))
+                })
+                .await;
+                if immediate.is_ready() {
+                    return;
+                }
             }
             let outcome = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Some(RecordedNotificationOutcome::Cancelled),
-                result = tokio::time::timeout(timeout, &mut tail) => result.err().map(|_| RecordedNotificationOutcome::Timeout),
+                _ = &mut tail => None,
             };
-            if let Some(outcome) = outcome { tail.set_outcome(outcome); }
+            if let Some(outcome) = outcome {
+                tail.set_outcome(outcome);
+            }
             drop(tail);
         });
     }
@@ -329,12 +332,8 @@ impl RuntimeEngine {
                 .with_subject(entry.definition.effect(), None),
         ));
         let limits = &self.host.limits;
-        if !within_limits(
-            &call.call.arguments,
-            limits.max_input_bytes.get(),
-            limits.max_json_depth.get(),
-        ) {
-            return Err(call.input_error("original input exceeds configured JSON limits"));
+        if !within_depth(&call.call.arguments, limits.max_json_depth.get()) {
+            return Err(call.input_error("original input exceeds the configured JSON depth"));
         }
         let mut pending = Arc::new(call.call.arguments.clone());
         let mut applied_registrations = Vec::new();
@@ -375,9 +374,7 @@ impl RuntimeEngine {
                             &self.context,
                             rewriter.binding.namespace(),
                             limits.cancellation_poll,
-                            limits.max_input_bytes.get(),
                             limits.max_json_depth.get(),
-                            limits.max_error_bytes.get(),
                         ),
                         ToolRuntimeError::Unavailable,
                     ),
@@ -403,12 +400,8 @@ impl RuntimeEngine {
             .set(applied_registrations)
             .map_err(|_| ToolRuntimeError::InvalidPreparation)?;
         let effective = pending;
-        if !within_limits(
-            &effective,
-            limits.max_input_bytes.get(),
-            limits.max_json_depth.get(),
-        ) {
-            return Err(call.input_error("prepared input exceeds configured JSON limits"));
+        if !within_depth(&effective, limits.max_json_depth.get()) {
+            return Err(call.input_error("prepared input exceeds the configured JSON depth"));
         }
         let schema = entry
             .schema
@@ -535,7 +528,7 @@ impl RuntimeEngine {
             }));
         match decision {
             PreToolDecision::Deny { reason } => {
-                return Ok(denied(reason, self.host.limits.max_error_bytes.get()));
+                return Ok(denied(reason));
             }
             PreToolDecision::Ask { .. } if failed => return Err(ToolRuntimeError::Unavailable),
             PreToolDecision::Ask { .. } => {
@@ -570,7 +563,7 @@ impl RuntimeEngine {
                 match resolution {
                     AskResolution::Allow => {}
                     AskResolution::Rejected { reason } => {
-                        return Ok(denied(reason, self.host.limits.max_error_bytes.get()));
+                        return Ok(denied(reason));
                     }
                     AskResolution::Cancelled => return Err(ToolRuntimeError::Cancelled),
                     AskResolution::Unavailable => return Err(ToolRuntimeError::Unavailable),
@@ -604,7 +597,7 @@ impl RuntimeEngine {
             ));
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason, self.host.limits.max_error_bytes.get()));
+                return Ok(denied(reason));
             }
         }
         for guard in &guards.entries {
@@ -635,7 +628,7 @@ impl RuntimeEngine {
             ).await?;
             call.boundary(self)?;
             if let ToolGuardDecision::Deny { reason } = result {
-                return Ok(denied(reason, self.host.limits.max_error_bytes.get()));
+                return Ok(denied(reason));
             }
         }
         call.boundary(self)?;
@@ -696,7 +689,7 @@ impl RuntimeEngine {
                 self.execute_stage(call.clone(), data, lease.entry.clone(), input.clone()),
             )
             .await
-            .map_err(|error| bounded_error(error, self.host.limits.max_error_bytes.get()));
+            .map_err(|error| error);
         if let Err(error) = &output
             && call.execution_exception.load(Ordering::Acquire)
         {
@@ -808,7 +801,7 @@ impl RuntimeEngine {
 }
 
 /// Drop the actual listener future and its callback claims before releasing
-/// notification capacity, including timeout, generation close and executor exit.
+/// notification owner, including timeout, generation close and executor exit.
 struct NotificationTail {
     future: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     permit: Option<NotificationPermit>,
@@ -937,7 +930,7 @@ impl Call {
                 .notice(RuntimeNotificationKind::Progress, follows),
         );
     }
-    async fn failure(&self, engine: &RuntimeEngine, bounded: &ToolRuntimeError) {
+    async fn failure(&self, engine: &RuntimeEngine, error: &ToolRuntimeError) {
         if self.failure_notified.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -953,7 +946,7 @@ impl Call {
                         .get()
                         .expect("execution is bound")
                         .clone(),
-                    bounded.clone(),
+                    error.clone(),
                     if self.started.load(Ordering::Acquire) {
                         ToolExecutionState::Unknown
                     } else {
@@ -1017,9 +1010,7 @@ impl Call {
                         self.observed_registration
                             .get()
                             .map(|_| invocation_registration(self)),
-                        outcome.map_err(|error| {
-                            bounded_error(error, engine.host.limits.max_error_bytes.get())
-                        }),
+                        outcome.map_err(|error| error),
                         execution,
                     )
                     .with_rewrite_report(self.rewrite_report())
@@ -1086,22 +1077,6 @@ fn invocation_registration(call: &Call) -> Arc<ToolInvocationRegistration> {
     }
 }
 
-pub(super) fn bounded_error(mut error: ToolRuntimeError, limit: usize) -> ToolRuntimeError {
-    let text = match &mut error {
-        ToolRuntimeError::InvalidDefinition { detail }
-        | ToolRuntimeError::InvalidInput { detail, .. }
-        | ToolRuntimeError::Execution { detail } => Some(detail),
-        _ => None,
-    };
-    if let Some(text) = text {
-        let mut end = text.len().min(limit);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        text.truncate(end);
-    }
-    error
-}
 struct PreparedBinding {
     owner: Weak<RuntimeEngine>,
     data: Arc<ToolPreparedData>,
@@ -1131,19 +1106,8 @@ impl ToolCatalog for RuntimeEngine {
             .root(OperationKind::Registry(RegistryOperation::Register));
         let result = (|| {
             self.require_active()?;
-            if definition.required_before().len() > self.host.limits.max_before_policies.get() {
-                return Err(ToolRuntimeError::InvalidDefinition {
-                    detail: "too many required before policies".into(),
-                });
-            }
-            if definition.required_after().len() > self.host.limits.max_after_policies.get() {
-                return Err(ToolRuntimeError::InvalidDefinition {
-                    detail: "too many required after policies".into(),
-                });
-            }
             let schema = InputSchema::compile(
                 &definition.input_schema,
-                self.host.limits.max_schema_bytes.get(),
                 self.host.limits.max_json_depth.get(),
             )?;
             self.registry.register_precompiled(
@@ -1188,8 +1152,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolGuardBinding,
     ) -> Result<ToolGuardRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_guard(binding, self.host.limits.max_guards.get())
+        self.registry.register_guard(binding)
     }
     fn unregister_guard(
         &self,
@@ -1203,8 +1166,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolAfterBinding,
     ) -> Result<ToolAfterRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_after(binding, self.host.limits.max_after_policies.get())
+        self.registry.register_after(binding)
     }
     fn unregister_after(
         &self,
@@ -1227,8 +1189,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolInputRewriteBinding,
     ) -> Result<ToolInputRewriteRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_rewrite(binding, self.host.limits.max_input_rewriters.get())
+        self.registry.register_rewrite(binding)
     }
     fn unregister_rewrite(
         &self,
@@ -1242,8 +1203,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolExecutionBinding,
     ) -> Result<ToolExecutionRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_execution(binding, self.host.limits.max_execution_extensions.get())
+        self.registry.register_execution(binding)
     }
     fn unregister_execution(
         &self,
@@ -1266,8 +1226,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolAskBinding,
     ) -> Result<ToolAskRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_ask(binding, self.host.limits.max_ask_handlers.get())
+        self.registry.register_ask(binding)
     }
     fn unregister_ask(&self, registration: &ToolAskRegistration) -> Result<bool, ToolRuntimeError> {
         self.require_active()?;
@@ -1278,8 +1237,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolBeforeBinding,
     ) -> Result<ToolBeforeRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_before(binding, self.host.limits.max_before_policies.get())
+        self.registry.register_before(binding)
     }
     fn unregister_before(
         &self,
@@ -1290,12 +1248,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
     }
 }
 
-fn denied(mut reason: String, limit: usize) -> ToolOutcome {
-    let mut end = reason.len().min(limit);
-    while !reason.is_char_boundary(end) {
-        end -= 1;
-    }
-    reason.truncate(end);
+fn denied(reason: String) -> ToolOutcome {
     ToolOutcome::Denied {
         reason,
         code: Some("policy_denied".into()),

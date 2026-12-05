@@ -11,10 +11,9 @@ mod query;
 mod rewrite;
 pub(super) use execution::ExecutionEntry;
 pub(super) use rewrite::RewriteEntry;
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, Mutex, MutexGuard},
-};
+#[cfg(test)]
+use std::num::NonZeroUsize;
+use std::sync::{Arc, Mutex, MutexGuard};
 use tool_execution_contracts::{
     ScopeKey, ToolAccessPolicy, ToolAuthorityVerifier, ToolBeforeRegistration, ToolCatalog,
     ToolConflictPolicy, ToolDefinition, ToolInfo, ToolName, ToolPolicyId, ToolRegistration,
@@ -81,7 +80,6 @@ pub(super) struct AdmissionChecks<'a> {
 pub struct LocalToolRegistry {
     diagnostics: super::diagnostics::Diagnostics,
     authority: ToolAuthorityVerifier,
-    capacity: NonZeroUsize,
     schema_cache: Mutex<query::ProjectionCache>,
     state: Mutex<State>,
     view: ToolRegistryViewReference,
@@ -95,22 +93,25 @@ impl LocalToolRegistry {
     /// an observation dependency, never an authorization cache or executor.
     pub fn new(
         authority: ToolAuthorityVerifier,
-        capacity: NonZeroUsize,
-        cache_entries: NonZeroUsize,
-        cache_bytes: NonZeroUsize,
         recorder: observability_service_contracts::OperationRecorder,
     ) -> Self {
         Self {
             diagnostics: super::diagnostics::Diagnostics::new(recorder),
             authority,
-            capacity,
-            schema_cache: Mutex::new(query::ProjectionCache::new(cache_entries, cache_bytes)),
+            schema_cache: Mutex::new(query::ProjectionCache::default()),
             state: Mutex::new(State::default()),
             view: ToolRegistryViewReference::from_runtime_generation(Arc::new(())),
             changed: None,
         }
     }
 
+    /// Test seam: install a finite projection cache. Production uses the
+    /// unbounded default, but eviction behaviour is still verified explicitly.
+    #[cfg(test)]
+    pub(crate) fn with_schema_cache(mut self, entries: NonZeroUsize, bytes: NonZeroUsize) -> Self {
+        self.schema_cache = Mutex::new(query::ProjectionCache::new(entries, bytes));
+        self
+    }
     pub(super) fn with_notifications(
         mut self,
         generation: Arc<()>,
@@ -357,7 +358,6 @@ impl LocalToolRegistry {
     pub(super) fn register_before(
         &self,
         binding: ToolBeforeBinding,
-        capacity: usize,
     ) -> Result<ToolBeforeRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics
@@ -368,7 +368,6 @@ impl LocalToolRegistry {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
             if !binding.is_active()
-                || state.before.len() >= capacity
                 || state
                     .before
                     .iter()
@@ -501,9 +500,6 @@ impl LocalToolRegistry {
                     name: collision.clone(),
                 });
             }
-        }
-        if state.entries.len() >= self.capacity.get() {
-            return Err(ToolRuntimeError::Unavailable);
         }
         let generation = state
             .registration_generation
