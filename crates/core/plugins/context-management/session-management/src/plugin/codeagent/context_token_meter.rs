@@ -37,6 +37,7 @@ impl Plugin for ContextTokenMeter {
         context: PluginRunContext,
         _input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        context.provide(Arc::new(self.window_cache()))?;
         context.provide(Arc::new(ContextTokenMeterService {
             api: Box::new(self.clone()),
         }))?;

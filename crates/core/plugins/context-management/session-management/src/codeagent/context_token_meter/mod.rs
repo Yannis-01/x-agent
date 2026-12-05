@@ -21,9 +21,11 @@ mod context_token_meter;
 pub mod estimation;
 mod stats;
 mod tokenizer;
+mod window_cache;
 
 /// 本插件的日志 target：子模块共用同一 target，按 `codeagent_context_token_meter=debug` 过滤。
 pub(super) const LOG_TARGET: &str = "codeagent_context_token_meter";
 
 pub use context_token_meter::ContextTokenMeter;
 pub use tokenizer::LocalTokenizer;
+pub use window_cache::ModelWindowCache;

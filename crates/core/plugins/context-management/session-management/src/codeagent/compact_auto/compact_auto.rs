@@ -25,8 +25,11 @@ use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
 };
 use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
-use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
-use model_access_contracts::ModelSelectionBackend;
+use core_contracts::{
+    CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, TraceId, TurnId,
+};
+use model_access_contracts::inference::ModelTargetOptions;
+use model_access_contracts::{LlmRuntimeService, ModelSelectionBackend};
 use model_selection_contracts::services::ModelSelector;
 use uuid::Uuid;
 
@@ -34,6 +37,7 @@ use super::config::{
     AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact, token_warning_state,
 };
 use super::state::AutoCompactTrackingState;
+use crate::codeagent::context_token_meter::ModelWindowCache;
 
 const LOG_TARGET: &str = "codeagent_compact_auto";
 /// 单次自动压缩的截止时间。
@@ -68,7 +72,13 @@ impl CompactAuto {
 
     /// 轮次开始处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
     async fn on_turn_start(&self, payload: AutoTurnStart) {
-        let Some((tokens, window)) = self.measure(&payload) else {
+        let model_window = self.query_model_context_window(&payload).await;
+        if let Some(window) = model_window {
+            if let Ok(cache) = self.run.get::<ModelWindowCache>() {
+                let _ = cache.call(|cache, _| cache.set(&payload.model, window));
+            }
+        }
+        let Some((tokens, window)) = self.measure(&payload, model_window) else {
             return;
         };
         let thresholds = self.config.thresholds(window);
@@ -248,9 +258,9 @@ impl CompactAuto {
     }
 
     /// 读取当前 token 与有效窗口；任一不可用时跳过本轮（响应式压缩兜底）。
-    fn measure(&self, payload: &AutoTurnStart) -> Option<(u64, u64)> {
+    fn measure(&self, payload: &AutoTurnStart, model_window: Option<u64>) -> Option<(u64, u64)> {
         let meter = self.meter(payload)?;
-        self.measure_with_meter(payload, &meter)
+        self.measure_with_meter(payload, &meter, model_window)
     }
 
     fn meter(&self, payload: &AutoTurnStart) -> Option<ServiceRef<ContextTokenMeterService>> {
@@ -273,6 +283,7 @@ impl CompactAuto {
         &self,
         payload: &AutoTurnStart,
         meter: &ServiceRef<ContextTokenMeterService>,
+        model_window: Option<u64>,
     ) -> Option<(u64, u64)> {
         // TODO(design): LoopStage 轮次起点当前不带工具清单；工具定义 token 由 meter 侧兜底。
         let tools = ToolsContext::default();
@@ -296,20 +307,44 @@ impl CompactAuto {
                         );
                     })
                     .ok()?;
-                let limits = service
-                    .api
-                    .get_effective_context_window_size(&payload.session_id, &payload.model)
-                    .map_err(|error| {
-                        tracing::debug!(
-                            target: LOG_TARGET,
-                            session_id = %payload.session_id,
-                            error = ?error,
-                            "compact_auto_window_unavailable"
-                        );
-                    })
-                    .ok()?;
-                Some((tokens, limits.context_window))
+                let context_window = match model_window {
+                    Some(window) => window,
+                    None => {
+                        service
+                            .api
+                            .get_effective_context_window_size(&payload.session_id, &payload.model)
+                            .map_err(|error| {
+                                tracing::debug!(
+                                    target: LOG_TARGET,
+                                    session_id = %payload.session_id,
+                                    error = ?error,
+                                    "compact_auto_window_unavailable"
+                                );
+                            })
+                            .ok()?
+                            .context_window
+                    }
+                };
+                Some((tokens, context_window))
             })
+            .ok()
+            .flatten()
+    }
+
+    /// 以模型运行时声明的窗口为准；服务缺失或查询失败时由 meter 的保守窗口兜底。
+    async fn query_model_context_window(&self, payload: &AutoTurnStart) -> Option<u64> {
+        let service = self.run.get::<LlmRuntimeService>().ok()?;
+        let context = model_call_context(&payload.session_id);
+        let target = model_target(&payload.model);
+        service
+            .call_async(|service, _| async move {
+                let api = service.bind(context, None).ok()?;
+                api.model_context_window(Some(target))
+                    .await
+                    .ok()
+                    .map(|window| u64::from(window.context_window))
+            })
+            .await
             .ok()
             .flatten()
     }
@@ -466,6 +501,25 @@ fn classify_outcome(
         Err(CompactionFailure::Failed { error, .. }) => {
             (CompactionEndReason::Auto, Some(error), Some(false))
         }
+    }
+}
+
+fn model_call_context(session_id: &SessionId) -> CallContext {
+    let request_id = Uuid::new_v4().to_string();
+    let mut context = CallContext::new(
+        RequestId::new(request_id.clone()),
+        TraceId::new(request_id),
+        Instant::now() + Duration::from_secs(5),
+        SubjectId::new("compact-auto"),
+    );
+    context.session_id = Some(session_id.clone());
+    context
+}
+
+fn model_target(model: &ModelRef) -> ModelTargetOptions {
+    ModelTargetOptions {
+        route: (!model.provider_id.is_empty()).then(|| model.provider_id.clone()),
+        model_id: Some(model.model_id.clone()),
     }
 }
 

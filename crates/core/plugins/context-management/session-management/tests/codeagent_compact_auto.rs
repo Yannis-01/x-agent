@@ -40,6 +40,11 @@ use context_management_contracts::session_management::service::compact::{
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
 use core_contracts::{CancellationToken, ModelRef, ModelRole, ModelRouteScope, SessionId, TurnId};
+use model_access_contracts::inference::{
+    CodecHandle, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions, PrepareCallOptions,
+    PreparedCall, ProtocolCodec, ProtocolProfile, RuntimeFuture,
+};
+use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
 use model_selection_contracts::services::ModelSelector;
 
@@ -300,6 +305,70 @@ fn config() -> AutoCompactConfig {
         window_override: None,
         blocking_limit_override: None,
     }
+}
+
+/// 只声明上下文窗口的模型替身；推理与编解码注册不应被自动压缩触达。
+#[derive(Clone)]
+struct WindowModel(u32);
+
+impl LlmRuntimeBinder for WindowModel {
+    fn bind<'a>(
+        &'a self,
+        _: core_contracts::CallContext,
+        _: Option<&'a ModelRouteScope>,
+    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, model_access_contracts::inference::CoreError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl LlmRuntimeApi for WindowModel {
+    fn prepare_call(
+        &self,
+        _: Option<PrepareCallOptions>,
+        _: Option<CancellationToken>,
+    ) -> RuntimeFuture<'_, PreparedCall> {
+        Box::pin(async { unreachable!("auto compaction only queries the context window") })
+    }
+
+    fn model_context_window(
+        &self,
+        _: Option<ModelTargetOptions>,
+    ) -> RuntimeFuture<'_, ModelContextWindow> {
+        Box::pin(async move {
+            Ok(ModelContextWindow {
+                model: ModelRef {
+                    provider_id: "test".to_owned(),
+                    model_id: "model-a".to_owned(),
+                },
+                context_window: self.0,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            })
+        })
+    }
+
+    fn register_codec(
+        &self,
+        _: ProtocolProfile,
+        _: Arc<dyn ProtocolCodec>,
+    ) -> Result<CodecHandle, model_access_contracts::inference::CoreError> {
+        unreachable!("auto compaction does not register codecs")
+    }
+}
+
+async fn mount_window_model(root: &cordis_plugin_sdk::Context, window: u32) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.window-model",
+            move |run: PluginRunContext, service: Arc<LlmRuntimeService>| async move {
+                run.provide(service)?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        LlmRuntimeService::new(WindowModel(window)),
+    )
+    .await
+    .unwrap();
 }
 
 fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload {
@@ -657,6 +726,27 @@ async fn successful_compaction_publishes_correlated_started_and_ended_events() {
     assert_eq!(ended[0].error, None);
     assert_eq!(ended[0].pre_tokens, Some(190_000));
     assert_eq!(ended[0].summary_text.as_deref(), Some("summary"));
+}
+
+#[tokio::test]
+async fn model_declared_context_window_prevents_auto_compaction() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    mount_window_model(&harness.root, 1_000_000).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    assert!(
+        harness.compact.requests().is_empty(),
+        "190k tokens must not trigger against a model-declared 1M window"
+    );
+    assert!(harness.started.lock().unwrap().is_empty());
+    let warnings = harness.warnings.lock().unwrap();
+    assert!(!warnings[0].is_above_auto_compact_threshold);
 }
 
 #[tokio::test]

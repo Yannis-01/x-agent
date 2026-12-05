@@ -17,9 +17,11 @@ use context_management_contracts::session_management::service::compact::{
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };
+use model_access_contracts::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::compact_auto::{AutoCompactConfig, CompactAuto};
+use crate::codeagent::context_token_meter::ModelWindowCache;
 
 /// 挂载失败原因：服务发布或事件订阅被拒。
 #[derive(Debug, thiserror::Error)]
@@ -52,6 +54,8 @@ impl Plugin for CompactAutoPlugin {
             .require::<CompactService>()
             .optional::<SessionService>()
             .optional::<ModelSelector>()
+            .optional::<LlmRuntimeService>()
+            .optional::<ModelWindowCache>()
     }
 
     async fn apply(

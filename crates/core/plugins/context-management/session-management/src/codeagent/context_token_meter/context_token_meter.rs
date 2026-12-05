@@ -31,6 +31,7 @@ use super::estimation::{
     tool_result_tokens,
 };
 use super::tokenizer::LocalTokenizer;
+use super::window_cache::ModelWindowCache;
 
 /// 未知模型窗口的保守默认值（设计 AR-EST 兜底：保守窗口避免低估）。
 const DEFAULT_CONTEXT_WINDOW: u64 = 200_000;
@@ -62,6 +63,8 @@ pub struct ContextTokenMeter {
     attachments: Attachments,
     /// 本地 BPE tokenizer：`None` 表示只走采样加权粗估（对照/测试路径）。
     tokenizer: Option<Arc<LocalTokenizer>>,
+    /// compact-auto 查询到的模型声明窗口；同步接口优先读取。
+    windows: ModelWindowCache,
 }
 
 impl Default for ContextTokenMeter {
@@ -111,7 +114,12 @@ impl ContextTokenMeter {
         Self {
             attachments: Attachments::default(),
             tokenizer: Some(Arc::new(LocalTokenizer::default())),
+            windows: ModelWindowCache::default(),
         }
+    }
+
+    pub fn window_cache(&self) -> ModelWindowCache {
+        self.windows.clone()
     }
 
     /// 只走采样加权粗估的实例：用于对照、测试与"本地词表不可用"的显式装配。
@@ -119,6 +127,7 @@ impl ContextTokenMeter {
         Self {
             attachments: Attachments::default(),
             tokenizer: None,
+            windows: ModelWindowCache::default(),
         }
     }
 
@@ -332,13 +341,16 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         session_id: &SessionId,
         model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
-        // TODO(design): 模型上下文窗口的权威来源（模型配置 / providers 元数据）尚未实现，
-        // 当前按模型族给保守窗口；未知模型回退默认值，不虚构更大窗口。
+        // 本接口是同步的，模型窗口查询（`LlmRuntimeService::model_context_window`）是异步的：
+        // compact-auto 在轮次起点先查权威窗口并写入缓存；这里优先读缓存，未命中时才按模型族
+        // 给保守窗口，未知模型回退默认值，不虚构更大窗口。
         let id = model.model_id.to_ascii_lowercase();
-        let context_window = WINDOW_RULES
-            .iter()
-            .find(|(family, _)| id.contains(family))
-            .map_or(DEFAULT_CONTEXT_WINDOW, |(_, window)| *window);
+        let context_window = self.windows.get(model).unwrap_or_else(|| {
+            WINDOW_RULES
+                .iter()
+                .find(|(family, _)| id.contains(family))
+                .map_or(DEFAULT_CONTEXT_WINDOW, |(_, window)| *window)
+        });
         tracing::debug!(
             target: LOG_TARGET,
             session_id = %session_id,
