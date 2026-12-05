@@ -233,8 +233,8 @@ impl SettingsPermissionRuleWriter {
             ConfigSource::Project => WritableSource::Project,
             ConfigSource::Local => WritableSource::Local,
             _ => {
-                return Err(PermissionError::StoreFailure(format!(
-                    "additional settings cannot be written: {:?}",
+                return Err(PermissionError::InvalidRequest(format!(
+                    "source {:?} cannot be written",
                     rules.source
                 )));
             }
@@ -371,9 +371,9 @@ impl SettingsPermissionRuleWriter {
 
     fn check_editable(&self, source: PermissionRuleSource) -> Result<(), PermissionError> {
         if source == PermissionRuleSource::AdditionalSettings {
-            // 规格里这个来源可编辑，但配置模块没有提供写入它的入口。
-            return Err(PermissionError::StoreFailure(
-                "additional settings cannot be written".into(),
+            // 规格里这个来源可编辑，但配置模块没有提供写入它的入口；在接通之前按不可写处理。
+            return Err(PermissionError::InvalidRequest(
+                "source additionalSettings cannot be written".into(),
             ));
         }
         if !is_editable_rule_source(source) {

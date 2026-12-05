@@ -380,3 +380,211 @@ async fn sdv_ask_flow_on_public_ask_waterfall() {
         result.outcome()
     );
 }
+
+/// 再挂一个监听同一个事件的插件，它总是返回给定的结论。
+async fn mount_listener<E>(
+    root: &cordis_plugin_sdk::Context,
+    name: &'static str,
+    decision: fn() -> E::Output,
+) where
+    E: cordis_plugin_sdk::Event + 'static,
+    E::Args: Send + Sync + 'static,
+    E::Output: Send + 'static,
+{
+    use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, sdk::FunctionPlugin};
+    root.spawn(
+        PreparedPlugin::prepare(
+            FunctionPlugin::new(name, move |ctx: PluginRunContext, _: Arc<()>| async move {
+                ctx.on::<E>(
+                    Listener::around(move |_, _, _| Box::pin(async move { Ok(decision()) }))
+                        .options(ListenerOptions::global()),
+                )
+                .map_err(std::io::Error::other)?;
+                Ok::<(), std::io::Error>(())
+            }),
+            (),
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+}
+
+async fn invoke(
+    service: &Arc<ToolRuntimeService>,
+    name: &str,
+    arguments: serde_json::Value,
+    context: ToolCallContext,
+) -> Arc<tool_execution_contracts::ToolInvocationResult> {
+    let call = ToolCall {
+        call_id: ToolCallId::from(format!("call-{name}")),
+        name: ToolName::new(name).unwrap(),
+        arguments,
+    };
+    match service.prepare(call, context).await.unwrap() {
+        ToolPreparation::Ready(prepared) => service.invoke(prepared).await.unwrap(),
+        ToolPreparation::Finished(result) => result,
+    }
+}
+
+/// SDV for other listeners on the public before waterfall.
+/// # Brief
+/// The permission plugin lets the rest of the waterfall run and keeps the stricter result: a later
+/// listener's deny is not skipped when the permission check allows, and a later allow does not weaken
+/// a permission deny.
+#[tokio::test]
+async fn sdv_before_waterfall_keeps_the_stricter_result() {
+    let (runtime, service, authority) = mount().await;
+    let context = call_context(&authority);
+    // 权限判断对 plan 模式的工具直接放行。
+    let allowed = invoke(&service, "EnterPlanMode", json!({}), context.clone()).await;
+    assert!(
+        matches!(allowed.outcome(), Ok(ToolOutcome::Completed(_))),
+        "{:?}",
+        allowed.outcome()
+    );
+    // 后挂的监听拒绝：最终结论是拒绝，权限判断的允许不会跳过它。
+    mount_listener::<tool_execution_contracts::services::tool_runtime::ToolBeforeEvent>(
+        &runtime.context(),
+        "test.deny-later",
+        || tool_execution_contracts::PreToolDecision::Deny {
+            reason: "another listener denied".into(),
+        },
+    )
+    .await;
+    let denied = invoke(&service, "EnterPlanMode", json!({}), context.clone()).await;
+    assert!(
+        matches!(denied.outcome(), Ok(ToolOutcome::Denied { .. })),
+        "{:?}",
+        denied.outcome()
+    );
+    // 权限判断拒绝时，别人的允许不能放宽结论。
+    service
+        .register(
+            &authority.root_scope(),
+            shell_tool(),
+            ToolRegistrationOptions::new(
+                ToolRegistrationOwner::new(),
+                ToolSourceId::new("test/shell").unwrap(),
+            ),
+        )
+        .unwrap();
+    let still_denied = invoke(
+        &service,
+        "Bash",
+        json!({ "command": "rm -rf /" }),
+        context.clone(),
+    )
+    .await;
+    assert!(
+        matches!(still_denied.outcome(), Ok(ToolOutcome::Denied { .. })),
+        "{:?}",
+        still_denied.outcome()
+    );
+}
+
+/// SDV for a later listener's ask on the public before waterfall.
+/// # Brief
+/// When the permission check allows but a later listener asks, the tool is not run and an approval
+/// request is created.
+#[tokio::test]
+async fn sdv_before_waterfall_keeps_a_later_ask() {
+    let (runtime, service, authority) = mount().await;
+    let context = call_context(&authority);
+    mount_listener::<tool_execution_contracts::services::tool_runtime::ToolBeforeEvent>(
+        &runtime.context(),
+        "test.ask-later",
+        || tool_execution_contracts::PreToolDecision::Ask {
+            reason: "another listener asked".into(),
+        },
+    )
+    .await;
+    let invoking = {
+        let service = service.clone();
+        let context = context.clone();
+        tokio::spawn(async move { invoke(&service, "EnterPlanMode", json!({}), context).await })
+    };
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    let pending = runtime
+        .context()
+        .get::<PermissionApprovalService>()
+        .unwrap()
+        .call_async(|s, _| async move {
+            s.list_pending_permissions(ListPendingPermissionsQuery::default())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(pending.permissions.len(), 1, "{pending:?}");
+    assert!(
+        !invoking.is_finished(),
+        "the tool ran despite the later ask"
+    );
+}
+
+/// SDV for the ask event when the approval plugin does not take a request.
+/// # Brief
+/// A request without a call id is not taken by the approval plugin: the handler reports it as untaken
+/// so that the listener passes the event on to later listeners instead of answering "unavailable".
+#[tokio::test]
+async fn sdv_untaken_ask_is_passed_on() {
+    use codeagent_plugin_permission_approval::permission_approval::HandleToolExecuteAsk;
+    use std::time::Instant;
+    use tool_execution_contracts::{
+        ToolAskInput, ToolAskRequest, ToolAuthority, ToolCall, ToolInvocationRegistration,
+        ToolPolicyInput, ToolRegistration, ToolSourceId,
+    };
+    fn ask_request(call_id: &str) -> ToolAskRequest {
+        let authority = ToolAuthority::new();
+        let caller = authority
+            .caller(
+                AgentId::from("agent".to_owned()),
+                SessionId::from("s".to_owned()),
+                Vec::new(),
+            )
+            .unwrap();
+        let name = ToolName::new("Ordinary").unwrap();
+        let registration = ToolRegistration::new(authority.root_scope(), name.clone(), 0);
+        let execution = ToolPolicyInput::new(
+            Arc::new(ToolCall {
+                call_id: ToolCallId::from(call_id.to_owned()),
+                name,
+                arguments: json!({}),
+            }),
+            caller.reference(),
+            Arc::new(ToolInvocationRegistration::new(
+                registration.reference(),
+                ToolSourceId::new("test-source").unwrap(),
+            )),
+            Arc::new(json!({})),
+            tool_execution_contracts::ToolCancellationView::new(
+                core_contracts::CancellationToken::new(),
+            ),
+            tool_execution_contracts::ToolCallOrigin::from_context(&CallContext::new(
+                "request-1".into(),
+                "trace-1".into(),
+                Instant::now() + Duration::from_secs(60),
+                "alice".into(),
+            )),
+        );
+        ToolAskRequest::new(
+            Arc::new(ToolAskInput::new(Arc::new(execution), Vec::new())),
+            (),
+        )
+    }
+    let (runtime, _service, _authority) = mount().await;
+    let approval = runtime
+        .context()
+        .get::<PermissionApprovalService>()
+        .unwrap();
+    let handler = HandleToolExecuteAsk::new(Arc::new(support::permission_approval::TestManager(
+        approval,
+    )));
+    let untaken = codeagent_plugin_permission_approval::permission_approval::handle_tool_execute_ask::handle_tool_ask(
+        &handler,
+        &ask_request(""),
+    )
+    .await;
+    assert_eq!(untaken, None, "an untaken request must be passed on");
+}

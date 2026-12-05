@@ -2,6 +2,18 @@ use axum::Router;
 use futures_util::future::BoxFuture;
 use std::{io, sync::Arc};
 
+/// 已由宿主访问中间件鉴别的请求调用者，随请求传给插件路由的处理函数。
+///
+/// 令牌校验和浏览器 CSRF 检查都由宿主在中间件内完成；插件只读取鉴别结果，
+/// 不再接触令牌。未配置任何鉴权的服务把所有请求鉴别为启动器。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RequestPrincipal {
+    /// 本机启动器，或未配置鉴权的服务收到的请求；可以访问全部会话。
+    Launcher,
+    /// 已校验的设备请求；`owner_id` 是设备所属的用户，只能访问该用户的会话。
+    Device { owner_id: String },
+}
+
 /// HTTP endpoint published by the built-in plugin for its active generation.
 pub struct HttpServerService(pub Arc<dyn HttpServer>);
 

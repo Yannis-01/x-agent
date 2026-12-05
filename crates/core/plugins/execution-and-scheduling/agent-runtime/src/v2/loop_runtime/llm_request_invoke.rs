@@ -1,0 +1,277 @@
+use super::{
+    LoopContext, LoopEngine,
+    session_append_invoke::{append_completed_block, session_service},
+};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopErrorReason, LoopInput, ToolResult, UsageSummary,
+};
+use context_management_contracts::session::service::SessionService;
+use cordis_plugin_sdk::{ServiceLookupError, ServiceRef};
+use core_contracts::{
+    CallContext, ErrorCategory, ModelFailureDetail, ModelRef, RequestId, SubjectId, TraceId,
+};
+use futures_util::StreamExt;
+use model_access_contracts::{
+    LlmRuntimeService,
+    inference::{
+        AdapterMessage, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi, MessageContent,
+        ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
+    },
+};
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
+
+/// 单次模型调用的最长等待时间；取消由本次运行的取消令牌负责，这里只做兜底。
+const MODEL_CALL_TIMEOUT: Duration = Duration::from_secs(600);
+
+impl LoopEngine {
+    pub(super) async fn llm_request(
+        &self,
+        ctx: &mut LoopContext,
+    ) -> Result<(), (LoopErrorReason, String)> {
+        let Some(plugin_ctx) = &self.plugin_ctx else {
+            return Ok(());
+        };
+        let service = match plugin_ctx.get::<LlmRuntimeService>() {
+            Ok(service) => service,
+            Err(error) => {
+                tracing::warn!(
+                    target: super::LOG_TARGET,
+                    error = ?error,
+                    "llm_runtime_service_lookup_failed"
+                );
+                return match error {
+                    ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. } => {
+                        Ok(())
+                    }
+                    error => Err((LoopErrorReason::HandlerFailed, error.to_string())),
+                };
+            }
+        };
+        let sessions = session_service(plugin_ctx)?;
+        service
+            .call_async(|service, _| async move {
+                let api = service
+                    .bind(call_context(&ctx.input), None)
+                    .map_err(prepare_error)?;
+                request_model(ctx, api.as_ref(), sessions).await
+            })
+            .await
+            .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
+    }
+}
+
+/// 模型调用的上下文：以本次 Run 标识请求，带上会话和取消信号，不属于任何轮次。
+pub(super) fn call_context(input: &LoopInput) -> CallContext {
+    let run_id = input.run_id.to_string();
+    let mut context = CallContext::new(
+        RequestId::new(run_id.clone()),
+        TraceId::new(run_id),
+        Instant::now() + MODEL_CALL_TIMEOUT,
+        SubjectId::from(crate::PLUGIN_ID),
+    );
+    context.session_id = Some(input.session_id.clone());
+    context.cancellation_token = input.cancellation.clone();
+    context
+}
+
+/// Convert a specified instance model into the catalog's model reference.
+pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
+    let selected = input.agent_context.model.as_ref()?;
+    if selected.provider.trim().is_empty() || selected.model.trim().is_empty() {
+        return None;
+    }
+    Some(ModelRef {
+        provider_id: selected.provider.clone(),
+        model_id: selected.model.clone(),
+    })
+}
+
+async fn request_model(
+    ctx: &mut LoopContext,
+    model: &dyn LlmRuntimeApi,
+    sessions: Option<ServiceRef<SessionService>>,
+) -> Result<(), (LoopErrorReason, String)> {
+    let Some(request) = ctx.current_turn.request.take() else {
+        return Err((
+            LoopErrorReason::InvalidRequest,
+            "missing model request context".into(),
+        ));
+    };
+    let signal = request.signal.clone();
+    let options = configured_model(&ctx.input).map(|selected| PrepareCallOptions {
+        target: Some(ModelTargetOptions {
+            route: Some(selected.provider_id),
+            model_id: Some(selected.model_id),
+        }),
+        ..Default::default()
+    });
+    let prepared = match model.prepare_call(options, Some(signal)).await {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(prepare_error(error)),
+    };
+    let mut chunks = prepared.stream(request);
+    let session_id = ctx.input.session_id.clone();
+    let mut tools = BTreeMap::new();
+    let mut usage = None;
+    let mut attempt = None;
+    let print_chunks = super::log::model_chunk_logging_enabled();
+    let mut chunk_sequence = 0;
+    while let Some(chunk) = chunks.next().await {
+        if print_chunks {
+            chunk_sequence += 1;
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                sequence = chunk_sequence,
+                chunk = ?std::mem::discriminant(&chunk),
+                "model_chunk"
+            );
+        }
+        match chunk {
+            Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
+                attempt = Some(header.attempt_id);
+                tools.clear();
+                usage = None;
+            }
+            Chunk::BlockCompleted { block_index, block } => {
+                append_completed_block(sessions.as_ref(), &session_id, &block)
+                    .await
+                    .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
+                if matches!(block, ContentBlock::ToolUse { .. }) {
+                    tools.insert(block_index, block);
+                }
+            }
+            Chunk::Usage(value) => usage = Some(value),
+            Chunk::Finish(Ok(mut reply)) => {
+                ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
+                ctx.payload.turn.model_response = reply
+                    .content
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                // 历史中的工具调用必须与本轮执行的已完成块一致。
+                reply
+                    .content
+                    .retain(|block| !matches!(block, ContentBlock::ToolUse { .. }));
+                ctx.current_turn.tool_calls = tools
+                    .into_iter()
+                    .map(|(index, block)| {
+                        let index = (index as usize).min(reply.content.len());
+                        reply.content.insert(index, block.clone());
+                        block
+                    })
+                    .collect();
+                ctx.payload.turn.tool_calls = ctx
+                    .current_turn
+                    .tool_calls
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolUse { name, .. } => Some(name.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                ctx.current_turn.model_content = reply.content;
+                return Ok(());
+            }
+            Chunk::Finish(Err(error)) => return Err(finish_error(ctx, error, usage)),
+            _ => {}
+        }
+    }
+    ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
+    Err((
+        LoopErrorReason::HandlerFailed,
+        "model stream ended without a result".into(),
+    ))
+}
+
+impl LoopContext {
+    /// 把本轮的模型消息归档到后续请求的历史；有工具调用时，紧随其后归档工具结果消息。
+    pub(super) fn remember_model_exchange(&mut self) {
+        let content = std::mem::take(&mut self.current_turn.model_content);
+        if content.is_empty() {
+            return;
+        }
+        self.model_history.push(AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(content),
+        });
+        // 工具调用和结果在本轮结算后仍会被续推监听器读取，这里只借用，不清空。
+        let results = self
+            .current_turn
+            .tool_calls
+            .iter()
+            .zip(self.payload.turn.tool_results.iter())
+            .map(|(call, result)| ContentBlock::ToolResult {
+                tool_use_id: match call {
+                    ContentBlock::ToolUse { id, .. } => id.clone(),
+                    _ => unreachable!("tool calls only contain ToolUse blocks"),
+                },
+                content: Some(MessageContent::Text(result_text(result))),
+                is_error: Some(!matches!(result, ToolResult::Completed(_))),
+                cache_control: None,
+            })
+            .collect::<Vec<_>>();
+        if results.is_empty() {
+            return;
+        }
+        self.model_history.push(AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(results),
+        });
+    }
+}
+
+/// 取出工具结果中可以交给模型的文字。
+fn result_text(result: &ToolResult) -> String {
+    match result {
+        ToolResult::Completed(text) | ToolResult::Failed(text) | ToolResult::Rejected(text) => {
+            text.clone()
+        }
+        ToolResult::Cancelled => "tool call cancelled".to_owned(),
+        ToolResult::Skipped => "tool call skipped".to_owned(),
+        ToolResult::OutcomeUnknown => "tool outcome unknown".to_owned(),
+    }
+}
+
+fn loop_usage(usage: ModelUsage) -> UsageSummary {
+    UsageSummary {
+        prompt_tokens: usage.input_tokens,
+        completion_tokens: usage.output_tokens,
+        ..UsageSummary::default()
+    }
+}
+
+fn prepare_error(error: CoreError) -> (LoopErrorReason, String) {
+    let reason = match error {
+        CoreError::Cancelled => LoopErrorReason::Cancelled,
+        CoreError::InvalidConfig => LoopErrorReason::InvalidRequest,
+        CoreError::Timeout => LoopErrorReason::Transient,
+        _ => LoopErrorReason::HandlerFailed,
+    };
+    (reason, error.to_string())
+}
+
+fn finish_error(
+    ctx: &mut LoopContext,
+    error: CallFailure,
+    usage: Option<ModelUsage>,
+) -> (LoopErrorReason, String) {
+    let failure = error.into_kernel_failure();
+    ctx.record_model_usage(true, failure.usage.or(usage).map(loop_usage).as_ref());
+    let reason = if failure.detail() == Some(ModelFailureDetail::ContextWindowExceeded) {
+        LoopErrorReason::ContextLimitExceeded
+    } else {
+        match failure.category {
+            ErrorCategory::Cancelled => LoopErrorReason::Cancelled,
+            ErrorCategory::Validation => LoopErrorReason::InvalidRequest,
+            ErrorCategory::Timeout | ErrorCategory::RateLimited => LoopErrorReason::Transient,
+            _ => LoopErrorReason::HandlerFailed,
+        }
+    };
+    (reason, failure.public_code().into())
+}

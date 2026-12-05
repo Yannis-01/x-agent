@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
@@ -44,7 +44,6 @@ pub(crate) mod plugin_admin;
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
-mod prompt_async;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
 mod wasi_memory;
@@ -64,6 +63,7 @@ pub use service::{
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
 pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
+mod commands;
 mod persistence;
 mod recovery_report;
 pub mod scheduler;
@@ -74,14 +74,14 @@ mod session_lifecycle;
 mod session_messages;
 mod session_projection;
 mod side_effects;
+mod skills;
+mod slash_commands;
 pub use side_effects::ArtifactGateway;
 mod status_observation;
 pub use status_observation::{
     ActivityObservation, CordisObservation, RuntimeObservations, SqliteObservation,
 };
 mod session_artifacts;
-mod session_catalog;
-mod sessions;
 mod text_tool_wire;
 pub mod turn_runner;
 mod turns;
@@ -128,10 +128,6 @@ fn router_with_transport(
                 .put(model_http::set_default_model)
                 .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
-        .route(
-            "/api/v1/sessions",
-            get(session_catalog::list).post(sessions::create_session),
-        )
         // SDK 权限接口：待审批列表和回复审批在 v1、v2 下都可以访问，规则接口只在 v2 下。
         .route(
             permission_http::PENDING_PATHS[0],
@@ -164,10 +160,6 @@ fn router_with_transport(
             post(browser_auth::issue).layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
-            session_projection::SESSION_PATH,
-            get(session_projection::get_snapshot),
-        )
-        .route(
             session_branches::PATH,
             post(session_branches::create_branch),
         )
@@ -193,14 +185,9 @@ fn router_with_transport(
             session_artifacts::CONTENT_PATH,
             get(session_artifacts::content),
         )
-        .route(session_messages::PATH, get(session_messages::get_message))
         .route(
             "/api/v1/sessions/{session_id}/turns",
             post(turns::submit_turn),
-        )
-        .route(
-            prompt_async::PATH,
-            post(prompt_async::submit).layer(axum::extract::DefaultBodyLimit::max(64 * 1024)),
         )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
@@ -212,8 +199,31 @@ fn router_with_transport(
             session_projection::SNAPSHOT_PATH,
             get(session_projection::get_snapshot),
         )
+        .route(session_messages::PATH, get(session_messages::get_message))
         .route("/api/v1/capabilities", get(get_capabilities))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
+        // Skills, prompt commands and the slash-command registry. Paths follow the
+        // OpenAPI contracts in core-openapi (singular resource, id in query/body).
+        .route("/api/v1/skill", get(skills::list))
+        .route("/api/v1/skill/exists", get(skills::exists))
+        .route("/api/v1/skill/detail", get(skills::detail))
+        .route("/api/v1/skill/enable", post(skills::enable))
+        .route("/api/v1/skill/disable", post(skills::disable))
+        .route("/api/v1/skill", delete(skills::delete))
+        .route("/api/v1/skill/validate", post(skills::validate))
+        .route("/api/v1/command", get(commands::list))
+        // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
+        // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
+        .route("/api/v1/commands", get(commands::list_all))
+        .route(
+            "/api/v1/command/{name}",
+            get(commands::detail).delete(commands::delete),
+        )
+        .route("/api/v1/slash-command", get(slash_commands::list_commands))
+        .route(
+            "/api/v1/slash-command/execute",
+            post(slash_commands::execute_command),
+        )
         .merge(plugin_admin::routes())
         .route(
             "/api/v1/capabilities/evaluate",
@@ -330,6 +340,7 @@ async fn get_capabilities(
         "sessions",
         "turns",
         "prompt_async",
+        "session_abort",
         "durable_events",
         "event_cursor",
         "notification_inbox",

@@ -19,7 +19,7 @@ use context_management_contracts::context::{
     ContextWindowLimits, CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator,
     TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::{Message, MessageBlock, MessageKind};
 use core_contracts::SessionId;
@@ -128,7 +128,7 @@ impl ContextTokenMeter {
     }
 
     /// 文本 token 计数：该模型的本地词表可用时精确计数，否则回退采样加权粗估。
-    fn text_tokens(&self, model: &ModelId, text: &str) -> u64 {
+    fn text_tokens(&self, model: &ModelRef, text: &str) -> u64 {
         match self
             .tokenizer
             .as_ref()
@@ -140,7 +140,7 @@ impl ContextTokenMeter {
     }
 
     /// 当前文本计数的实际口径：该模型词表已加载成功即精确计数，否则为采样加权。
-    pub(super) fn estimator_id(&self, model: &ModelId) -> &'static str {
+    pub(super) fn estimator_id(&self, model: &ModelRef) -> &'static str {
         match self.tokenizer.as_ref() {
             Some(tokenizer) if tokenizer.is_loaded(model) => ESTIMATOR_LOCAL_BPE,
             _ => ESTIMATOR_SAMPLED_WEIGHTS,
@@ -162,7 +162,7 @@ impl ContextTokenMeter {
 
     /// 单块的计数：文本/思考走精确计数链，工具调用带上工具名前缀，工具结果递归折算，
     /// image/document 走保守常量，附件块优先命中注册表、未注册走 common 兜底。
-    pub(super) fn block_tokens(&self, model: &ModelId, block: &MessageBlock) -> u64 {
+    pub(super) fn block_tokens(&self, model: &ModelRef, block: &MessageBlock) -> u64 {
         let count_text = |text: &str| self.text_tokens(model, text);
         match block {
             MessageBlock::Text(text) | MessageBlock::Thinking(text) => {
@@ -183,7 +183,7 @@ impl ContextTokenMeter {
     /// 附件块：按块内的 `type` 查注册表，命中走专属预估；未注册或负载不是文本时走 common 链。
     fn attachment_block_tokens(
         &self,
-        model: &ModelId,
+        model: &ModelRef,
         value: &Value,
         count_text: &dyn Fn(&str) -> u64,
     ) -> u64 {
@@ -216,7 +216,7 @@ impl ContextTokenMeter {
     }
 
     /// 单条消息的计数：逐块折算后求和（AR-ECOM-R02）。
-    pub(super) fn message_tokens(&self, model: &ModelId, message: &Message) -> u64 {
+    pub(super) fn message_tokens(&self, model: &ModelRef, message: &Message) -> u64 {
         message
             .content
             .iter()
@@ -227,7 +227,7 @@ impl ContextTokenMeter {
     /// 消息序列级计数：逐消息分派求和（AR-ECOM-R02）。
     pub(super) fn rough_token_count_estimation_for_messages(
         &self,
-        model: &ModelId,
+        model: &ModelRef,
         messages: &[Message],
     ) -> u64 {
         messages
@@ -240,7 +240,7 @@ impl ContextTokenMeter {
     pub(super) fn tools_tokens(
         &self,
         tools: &ToolsContext,
-        model: &ModelId,
+        model: &ModelRef,
     ) -> Result<u64, MeterError> {
         if tools.definitions.is_empty() {
             return Ok(0);
@@ -265,7 +265,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         session_id: &SessionId,
         messages: &[Message],
         tools: &ToolsContext,
-        model: &ModelId,
+        model: &ModelRef,
         input_only: bool,
     ) -> Result<u64, MeterError> {
         // TODO(design): `context.pre_usage` / `context.post_usage` 的 waterfall 分发尚未接线——
@@ -275,22 +275,22 @@ impl ContextTokenMeterApi for ContextTokenMeter {
             .total_tokens)
     }
 
-    fn estimate_text(&self, text: &str, model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_text(&self, text: &str, model: &ModelRef) -> Result<u64, MeterError> {
         Ok(self.text_tokens(model, text))
     }
 
-    fn estimate_messages(&self, messages: &[Message], model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_messages(&self, messages: &[Message], model: &ModelRef) -> Result<u64, MeterError> {
         Ok(self.rough_token_count_estimation_for_messages(model, messages))
     }
 
-    fn estimate_tools(&self, tools: &ToolsContext, model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, tools: &ToolsContext, model: &ModelRef) -> Result<u64, MeterError> {
         self.tools_tokens(tools, model)
     }
 
     fn estimate_attachment(
         &self,
         attachment: &Attachment,
-        model: &ModelId,
+        model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         let key = Self::attachment_key(attachment.r#type);
         let text_estimator: &TextEstimator<'_> = &|text: &str| {
@@ -330,11 +330,11 @@ impl ContextTokenMeterApi for ContextTokenMeter {
     fn get_effective_context_window_size(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
         // TODO(design): 模型上下文窗口的权威来源（模型配置 / providers 元数据）尚未实现，
         // 当前按模型族给保守窗口；未知模型回退默认值，不虚构更大窗口。
-        let id = model.0.to_ascii_lowercase();
+        let id = model.model_id.to_ascii_lowercase();
         let context_window = WINDOW_RULES
             .iter()
             .find(|(family, _)| id.contains(family))
@@ -342,7 +342,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         tracing::debug!(
             target: LOG_TARGET,
             session_id = %session_id,
-            model = %model.0,
+            model = %model.model_id,
             context_window,
             "context_window_resolved"
         );
@@ -388,7 +388,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
                     target: LOG_TARGET,
                     session_id = %session_id,
                     category = ?other,
-                    model = %opts.model.0,
+                    model = %opts.model.model_id,
                     "token_category_provider_absent"
                 );
                 Err(MeterError::EstimateFailed(format!(
@@ -401,14 +401,14 @@ impl ContextTokenMeterApi for ContextTokenMeter {
     fn get_token_details(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
     ) -> Result<TokenDetails, MeterError> {
         // TODO(design): 明细数据源（记忆文件逐文件 / MCP 工具逐工具 / 自定义 agent / skill）
         // 的提供方插件未实现；调用方按空明细记录并留痕。
         tracing::debug!(
             target: LOG_TARGET,
             session_id = %session_id,
-            model = %model.0,
+            model = %model.model_id,
             "token_details_provider_absent"
         );
         Err(MeterError::EstimateFailed(

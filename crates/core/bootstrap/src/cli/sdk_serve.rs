@@ -6,7 +6,7 @@ use std::{
     net::SocketAddr,
 };
 
-pub(super) const USAGE: &str = "codeagent-core serve --config-dir <path> [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
+pub(super) const USAGE: &str = "codeagent-core serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
 
 /// Parses the arguments of the legacy `codeagent-server serve` entry.
 pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<super::Options>> {
@@ -48,7 +48,7 @@ pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option
     let host = text(host)?;
     let port = text(port)?;
     let launch = ServerLaunch::new(
-        data_dir.ok_or_else(invalid)?,
+        data_dir.map(std::path::PathBuf::from),
         host.as_deref(),
         port.as_deref(),
         settings.map(std::path::PathBuf::from),
@@ -60,9 +60,13 @@ pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option
 
 /// Converts a validated launcher request into the shared server startup options.
 pub(super) fn launch_options(launch: ServerLaunch) -> io::Result<super::Options> {
+    let data_dir = match launch.data_dir {
+        Some(data_dir) => data_dir,
+        None => super::resident_data_dir::default_data_dir()?,
+    };
     let mut options = vec![
         "--data-dir".into(),
-        launch.data_dir.into_os_string(),
+        data_dir.into_os_string(),
         "--bind".into(),
         launch.bind.to_string().into(),
     ];

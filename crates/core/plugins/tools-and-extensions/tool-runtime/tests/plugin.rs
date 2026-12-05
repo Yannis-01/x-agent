@@ -1,9 +1,5 @@
 //! 验证已注册的工具目录可以经 Cordis 获取和撤回。
 
-#[path = "support/lookup.rs"]
-mod lookup;
-use lookup::lookup_service;
-
 use codeagent_plugin_tool_runtime::{ToolCatalog, ToolCatalogPlugin, ToolDescriptor};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use tokio::runtime::Handle;
@@ -25,10 +21,14 @@ async fn tool_plugin_publishes_registered_descriptors_and_handlers() {
         .await
         .unwrap();
 
-    let service = lookup_service::<ToolCatalog>(&context).unwrap();
-    assert_eq!(service.descriptors(), [echo]);
-    assert_eq!(service.invoke("echo", "fixture".into()).unwrap(), "fixture");
+    let service = context.get::<ToolCatalog>().unwrap();
+    service
+        .call(|service, _| {
+            assert_eq!(service.descriptors(), [echo]);
+            assert_eq!(service.invoke("echo", "fixture".into()).unwrap(), "fixture");
+        })
+        .unwrap();
 
     fiber.dispose().await.unwrap();
-    assert!(lookup_service::<ToolCatalog>(&context).is_err());
+    assert!(context.get::<ToolCatalog>().is_err());
 }

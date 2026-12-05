@@ -5,16 +5,16 @@ use crate::transport::{CONNECT_TIMEOUT, HttpTransport, model_request};
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
     ModelChunk, ModelChunkStream, ModelContentBlock, ModelFailure, ModelFailureDetail, ModelReply,
-    ModelStreamHeader, ModelUsage, TextOperation, TextToolCall, TextToolFeedback,
+    ModelStreamHeader, ModelUsage, TextToolFeedback,
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, BlockHeader, CallControls, CallFailure, CallMetadata, CallParams,
     CallPurpose, Chunk, ContentBlock, DecodeContext, EncodeContext, EncodedRequest,
     FirstFrameClass, MessageContent, ProtocolCodec, Role, SendFailure, SystemBlock, TimerSet,
-    ToolSchema, Transport, TransportPreference,
+    Transport, TransportPreference,
 };
-use serde_json::{Value, json};
+use serde_json::json;
 use std::{
     sync::{Arc, atomic::AtomicBool},
     time::{Duration, Instant},
@@ -32,23 +32,7 @@ impl HttpsModelProvider {
         let mut call = AdapterCall {
             messages: Vec::new(),
             system: Vec::new(),
-            tools: self
-                .tools
-                .iter()
-                .map(|operation| {
-                    let definition = self.tool_catalog.definition(*operation);
-                    ToolSchema {
-                        name: definition.name.to_owned(),
-                        description: Some(definition.description.to_owned()),
-                        input_schema: self.tool_catalog.input_schema().clone(),
-                        cache_control: None,
-                        allowed_callers: None,
-                        defer_loading: None,
-                        eager_input_streaming: None,
-                        strict: Some(true),
-                    }
-                })
-                .collect(),
+            tools: Vec::new(),
             params: CallParams::default(),
             metadata: CallMetadata::default(),
             purpose: CallPurpose::Primary,
@@ -193,6 +177,123 @@ impl HttpsModelProvider {
         let encoded = self
             .encode_call(codec.as_ref(), request, &context, format)
             .map_err(CallFailure::into_kernel_failure)?;
+        let (frames, decode, status) = self.open_frames(codec.as_ref(), encoded, context).await?;
+        let decoded = codec.decode(frames, &decode);
+        let builtin = self.codec.builtin.is_some();
+        Ok(Box::pin(stream::unfold(
+            (decoded, None, false),
+            move |(mut decoded, mut usage, finished)| async move {
+                if finished {
+                    return None;
+                }
+                let chunk = loop {
+                    match decoded.next().await {
+                        Some(Ok(Chunk::Usage(receipt))) => usage = Some(receipt),
+                        Some(Ok(chunk)) => match kernel_chunk(chunk, status, usage) {
+                            Ok(Some(chunk)) => break chunk,
+                            Ok(None) => continue,
+                            Err(mut failure) => {
+                                if builtin {
+                                    failure =
+                                        model_inference_support::protocol_failure(failure.category);
+                                }
+                                break ModelChunk::Finish(Err(decoded_failure(
+                                    failure, status, usage,
+                                )));
+                            }
+                        },
+                        Some(Err(failure)) => {
+                            break ModelChunk::Finish(Err(decoded_failure(
+                                failure.terminal.into_kernel_failure(),
+                                status,
+                                usage,
+                            )));
+                        }
+                        None => {
+                            break ModelChunk::Finish(Err(decoded_failure(
+                                ModelFailure::from_detail(ModelFailureDetail::Truncated),
+                                status,
+                                usage,
+                            )));
+                        }
+                    }
+                };
+                let finished = matches!(chunk, ModelChunk::Finish(_));
+                Some((chunk, (decoded, usage, finished)))
+            },
+        )))
+    }
+    pub(super) fn structured_stream(
+        &self,
+        mut call: AdapterCall,
+        context: CallContext,
+        remaining_tokens: u64,
+    ) -> model_access_contracts::inference::ChunkStream {
+        let provider = self.clone();
+        Box::pin(async_stream::stream! {
+            let result = async {
+                if !provider.is_active() {
+                    return Err(ErrorCategory::Unavailable.into());
+                }
+                if provider.codec.builtin != Some(super::HttpsModelProtocol::OpenAiChat) {
+                    return Err(ErrorCategory::Validation.into());
+                }
+                let wire = provider.wire_controls(remaining_tokens)?;
+                call.params.temperature = wire.temperature;
+                call.params.top_p = wire.top_p;
+                call.params.max_tokens = wire.output_tokens.map(u32::try_from).transpose()
+                    .map_err(|_| ErrorCategory::Validation)?;
+                let mut controls = CallControls::default();
+                controls.transport = TransportPreference::NonStream;
+                controls.max_output_tokens_override = call.params.max_tokens.filter(|_| wire.modern_chat_budget);
+                controls.thinking = wire.enable_thinking.map(|enabled| {
+                    use model_access_contracts::inference::ThinkingConfig;
+                    if enabled { ThinkingConfig::Adaptive } else { ThinkingConfig::Disabled }
+                });
+                controls.effort_value = wire.reasoning_effort.map(model_access_contracts::inference::EffortValue);
+                let codec = provider.codec.codec.as_ref();
+                let encoded = codec.encode(&call, &EncodeContext {
+                    model: provider.model.clone(),
+                    capabilities: Arc::new(provider.model_capabilities()),
+                    controls,
+                }).map_err(CallFailure::into_kernel_failure)?;
+                provider.open_frames(codec, encoded, context).await
+            }.await;
+            let (frames, decode, status) = match result {
+                Ok(value) => value,
+                Err(error) => {
+                    yield Chunk::Finish(Err(error.into()));
+                    return;
+                }
+            };
+            let mut decoded = provider.codec.codec.decode_structured(frames, &decode);
+            while let Some(item) = decoded.next().await {
+                let chunk = match item {
+                    Ok(Chunk::Finish(Err(error))) => Chunk::Finish(Err(preserve_status(error, status).into())),
+                    Ok(chunk) => chunk,
+                    Err(failure) => Chunk::Finish(Err(preserve_status(failure.terminal, status).into())),
+                };
+                let finished = matches!(chunk, Chunk::Finish(_));
+                yield chunk;
+                if finished { return; }
+            }
+            yield Chunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated).into()));
+        })
+    }
+
+    async fn open_frames(
+        &self,
+        codec: &dyn ProtocolCodec,
+        encoded: EncodedRequest,
+        context: CallContext,
+    ) -> Result<
+        (
+            model_access_contracts::inference::FrameStream,
+            DecodeContext,
+            Option<u16>,
+        ),
+        ModelFailure,
+    > {
         let streaming = encoded.streaming;
         let active = {
             let codec = Arc::downgrade(&self.codec);
@@ -230,7 +331,7 @@ impl HttpsModelProvider {
         let mut frames = transport
             .send(encoded, &timers, &signal)
             .await
-            .map_err(|error| map_send_failure(codec.as_ref(), error))?;
+            .map_err(|error| map_send_failure(codec, error))?;
         let status = frames.status_code;
         if let Some(first) = frames.frames.next().await {
             match first {
@@ -261,56 +362,12 @@ impl HttpsModelProvider {
             signal,
             transport,
         };
-        let decoded = codec.decode(frames, &decode);
-        let tools = self.tools.clone();
-        let builtin = self.codec.builtin.is_some();
-        Ok(Box::pin(stream::unfold(
-            (decoded, tools, None, false),
-            move |(mut decoded, tools, mut usage, finished)| async move {
-                if finished {
-                    return None;
-                }
-                let chunk = loop {
-                    match decoded.next().await {
-                        Some(Ok(Chunk::Usage(receipt))) => usage = Some(receipt),
-                        Some(Ok(chunk)) => match kernel_chunk(chunk, &tools, status, usage) {
-                            Ok(Some(chunk)) => break chunk,
-                            Ok(None) => continue,
-                            Err(mut failure) => {
-                                if builtin {
-                                    failure =
-                                        model_inference_support::protocol_failure(failure.category)
-                                            .with_usage(usage);
-                                }
-                                if let Some(status) = status {
-                                    failure = failure.with_upstream_status(status);
-                                }
-                                break ModelChunk::Finish(Err(failure));
-                            }
-                        },
-                        Some(Err(failure)) => {
-                            break ModelChunk::Finish(Err(preserve_status(
-                                failure.terminal,
-                                status,
-                            )));
-                        }
-                        None => {
-                            break ModelChunk::Finish(Err(ModelFailure::from_detail(
-                                ModelFailureDetail::Truncated,
-                            )));
-                        }
-                    }
-                };
-                let finished = matches!(chunk, ModelChunk::Finish(_));
-                Some((chunk, (decoded, tools, usage, finished)))
-            },
-        )))
+        Ok((frames, decode, status))
     }
 }
 
 fn kernel_chunk(
     chunk: Chunk,
-    tools: &[TextOperation],
     status: Option<u16>,
     usage: Option<ModelUsage>,
 ) -> Result<Option<ModelChunk>, ModelFailure> {
@@ -323,12 +380,7 @@ fn kernel_chunk(
         Chunk::BlockCompleted { block_index, block } => {
             let block = match block {
                 ContentBlock::Text { text, .. } => ModelContentBlock::Text { text },
-                ContentBlock::ToolUse {
-                    id, name, input, ..
-                } => {
-                    validate_tool(&id, &name, &input, tools)?;
-                    ModelContentBlock::ToolUse { id, name, input }
-                }
+                ContentBlock::ToolUse { .. } => return Err(ErrorCategory::Validation.into()),
                 _ => return Ok(None),
             };
             ModelChunk::BlockCompleted {
@@ -338,18 +390,16 @@ fn kernel_chunk(
             }
         }
         Chunk::Finish(finish) => ModelChunk::Finish(match finish {
-            Err(failure) => Err(preserve_status(failure, status)),
+            Err(failure) => Err(decoded_failure(
+                failure.into_kernel_failure(),
+                status,
+                usage,
+            )),
             Ok(reply) => {
                 let mut text = String::new();
-                let mut tool = None;
                 for block in reply.content {
                     match block {
                         ContentBlock::Text { text: content, .. } => text.push_str(&content),
-                        ContentBlock::ToolUse {
-                            id, name, input, ..
-                        } if tool.is_none() => {
-                            tool = Some(validate_tool(&id, &name, &input, tools)?);
-                        }
                         ContentBlock::ToolUse { .. } => {
                             return Err(ErrorCategory::Validation.into());
                         }
@@ -357,7 +407,7 @@ fn kernel_chunk(
                     }
                 }
                 Ok(ModelReply {
-                    action: tool.map_or(ModelAction::Final(text), ModelAction::TextTool),
+                    action: ModelAction::Final(text),
                     usage: reply.usage,
                 })
             }
@@ -366,33 +416,21 @@ fn kernel_chunk(
     }))
 }
 
-fn validate_tool(
-    id: &str,
-    name: &str,
-    input: &Value,
-    tools: &[TextOperation],
-) -> Result<TextToolCall, ModelFailure> {
-    let Some(operation) = tools.iter().copied().find(|op| tool_name(*op) == name) else {
-        return Err(ErrorCategory::Validation.into());
-    };
-    let text = input
-        .as_object()
-        .filter(|fields| fields.len() == 1)
-        .and_then(|fields| fields.get("text"))
-        .and_then(Value::as_str);
-    if id.is_empty() || id.len() > 128 || !id.bytes().all(|byte| byte.is_ascii_graphic()) {
-        return Err(ErrorCategory::Validation.into());
-    }
-    Ok(TextToolCall {
-        call_id: id.to_owned(),
-        operation,
-        text: text.ok_or(ErrorCategory::Validation)?.to_owned(),
-    })
-}
-
 fn preserve_status(mut failure: CallFailure, status: Option<u16>) -> ModelFailure {
     failure.status_code = failure.status_code.or(status);
     failure.into_kernel_failure()
+}
+
+fn decoded_failure(
+    mut failure: ModelFailure,
+    status: Option<u16>,
+    usage: Option<ModelUsage>,
+) -> ModelFailure {
+    if let (None, Some(status)) = (failure.upstream_status(), status) {
+        failure = failure.with_upstream_status(status);
+    }
+    let known = failure.usage.or(usage);
+    failure.with_usage(known)
 }
 
 fn map_send_failure(codec: &dyn ProtocolCodec, failure: SendFailure) -> ModelFailure {

@@ -10,11 +10,11 @@ async fn pre_context_final_overrides_system_prompt_and_tools() {
             Ok(PreContextDecision {
                 action: DecisionAction::Final,
                 system_message_edits: vec![
-                    SystemMessageEdit::Override(vec!["X".into()]),
-                    SystemMessageEdit::Append(vec!["Y".into()]),
+                    SystemMessageEdit::Override(vec![system_block("X")]),
+                    SystemMessageEdit::Append(vec![system_block("Y")]),
                 ],
                 additional_attachments: vec![],
-                tools_override: Some(vec![tool()]),
+                tools_override: Some(vec![tool_schema()]),
             })
         }),
     )
@@ -26,8 +26,8 @@ async fn pre_context_final_overrides_system_prompt_and_tools() {
         .await
         .unwrap();
 
-    assert_eq!(request.system_prompt, ["X", "Y"]);
-    assert_eq!(request.tools.definitions.len(), 1);
+    assert_eq!(system_texts(&request), ["X", "Y"]);
+    assert_eq!(request.tools.len(), 1);
 }
 
 #[tokio::test]
@@ -53,7 +53,7 @@ async fn pre_context_abort_returns_empty_context() {
                 action: DecisionAction::Abort,
                 system_message_edits: vec![],
                 additional_attachments: vec![],
-                tools_override: Some(vec![tool(), tool()]),
+                tools_override: Some(vec![tool_schema(), tool_schema()]),
             })
         }),
     )
@@ -65,10 +65,10 @@ async fn pre_context_abort_returns_empty_context() {
         .await
         .unwrap();
 
-    assert!(request.system_prompt.is_empty());
+    assert!(request.system.is_empty());
     assert!(request.messages.is_empty());
     // Abort 与 Final 互斥：工具清单清空，`tools_override` 不生效。
-    assert_eq!(request.tools, ToolsContext::default());
+    assert!(request.tools.is_empty());
     assert_eq!(request.session_id, s);
     assert_eq!(request.revision.revision_id, fake.revision().to_string());
     assert_eq!(request.model, model());
@@ -114,9 +114,9 @@ async fn post_context_final_overrides_system_prompt_and_tools() {
         Listener::<ContextPostContextEvent>::sync(|_, _| {
             Ok(PostContextDecision {
                 action: DecisionAction::Final,
-                system_message_edits: vec![SystemMessageEdit::Override(vec!["P".into()])],
+                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("P")])],
                 additional_attachments: vec![],
-                tools_override: Some(vec![tool()]),
+                tools_override: Some(vec![tool_schema()]),
             })
         }),
     )
@@ -128,8 +128,8 @@ async fn post_context_final_overrides_system_prompt_and_tools() {
         .await
         .unwrap();
 
-    assert_eq!(request.system_prompt, ["P"]);
-    assert_eq!(request.tools.definitions.len(), 1);
+    assert_eq!(system_texts(&request), ["P"]);
+    assert_eq!(request.tools.len(), 1);
 }
 
 #[tokio::test]
@@ -146,9 +146,9 @@ async fn post_context_abort_is_ignored() {
         Listener::<ContextPostContextEvent>::sync(|_, _| {
             Ok(PostContextDecision {
                 action: DecisionAction::Abort,
-                system_message_edits: vec![SystemMessageEdit::Override(vec!["dropped".into()])],
+                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("dropped")])],
                 additional_attachments: vec![attachment("dropped.txt")],
-                tools_override: Some(vec![tool()]),
+                tools_override: Some(vec![tool_schema()]),
             })
         }),
     )
@@ -263,7 +263,6 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
         msg("m1", MessageRole::User),
         msg("m2", MessageRole::Assistant),
     ]);
-    let messages = fake.messages_snapshot();
     let (_runtime, root, context) =
         mounted_with_setup(fake, FakePrompt::new("SYS"), |root| async move {
             root.plugin(
@@ -291,7 +290,7 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
 
     let source = QuerySource("subagent".into());
     handle
-        .get_request_context(&s, None, ModelId("model-x".into()), source.clone())
+        .get_request_context(&s, None, crate::support::model_ref("model-x"), source.clone())
         .await
         .unwrap();
 
@@ -300,10 +299,12 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
         .unwrap()
         .take()
         .expect("pre_context subscriber was not invoked");
-    assert_eq!(payload.model, ModelId("model-x".into()));
+    assert_eq!(payload.model, crate::support::model_ref("model-x"));
     assert_eq!(payload.query_source, source);
     assert_eq!(payload.session_id, s);
     // 订阅方看到的是即将组装的输入：消息与工具清单都要在场。
-    assert_eq!(format!("{:?}", payload.messages), format!("{messages:?}"));
-    assert_eq!(payload.tools.definitions, vec![tool()]);
+    // payload 携带模型适配器格式，无法与快照的 Debug 投影直接比较，按条数与内容核对。
+    assert_eq!(payload.messages.len(), 2);
+    assert_eq!(payload.tools.len(), 1);
+    assert_eq!(payload.tools[0].name, tool().name);
 }

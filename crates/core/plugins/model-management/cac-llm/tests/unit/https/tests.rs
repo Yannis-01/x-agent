@@ -20,6 +20,47 @@ use std::time::{Duration, Instant, SystemTime};
 
 const ENDPOINT: &str = "https://models.example.test/api/paas/v4/chat/completions";
 
+impl HttpsModelProvider {
+    fn new(endpoint: &str, model: String, bearer: &str) -> io::Result<Self> {
+        let endpoint = parse_endpoint(endpoint)?;
+        validate_model_id(&model)?;
+        let bearer = parse_bearer(bearer)?;
+        Ok(Self {
+            client: https_client()?,
+            endpoint,
+            base: None,
+            model,
+            bearer,
+            request_options: Arc::default(),
+            disable_thinking: false,
+            defaults: ModelDefaults::default(),
+            configured_output_limit: None,
+            usage_mode: UsageMode::Strict,
+            profile: HttpsModelProtocol::OpenAiChat.profile().into(),
+            codec: Arc::new(
+                HttpsModelProtocol::OpenAiChat
+                    .registered(ProtocolProfile::openai_chat(), UsageMode::Strict),
+            ),
+            codecs: None,
+            format: ResponseFormat::EventStream,
+        })
+    }
+
+    fn with_thinking_disabled(mut self) -> Self {
+        self.disable_thinking = true;
+        self
+    }
+}
+
+fn parse_endpoint(endpoint: &str) -> io::Result<Uri> {
+    parse_https_uri(endpoint)
+        .filter(|uri| uri.path() != "/")
+        .ok_or_else(|| io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "model endpoint must be an absolute HTTPS URL with a path and no user info or query",
+        ))
+}
+
 #[test]
 fn rejects_endpoints_that_cannot_be_used_as_fixed_https_destinations() {
     for endpoint in [
@@ -466,10 +507,8 @@ async fn responses_gateway_preserves_api_prefix_and_selects_wire_format() {
         assert_eq!(body["stream"], streaming);
         assert!(body.get("stream_options").is_none());
     }
-    let non_streaming = gateway
-        .with_streaming(false)
-        .model("gateway/model".into())
-        .unwrap();
+    let mut non_streaming = gateway.model("gateway/model".into()).unwrap();
+    non_streaming.format = ResponseFormat::Json;
     assert_ne!(
         provider.provider_identity().config_digest,
         non_streaming.provider_identity().config_digest
@@ -670,12 +709,12 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         .to_public_error();
     assert_eq!(public, nonstream);
 
-    let model = gateway
-        .with_streaming(false)
+    let mut model = gateway
         .model("model".into())
         .unwrap()
         .with_model_defaults(defaults, None)
         .unwrap();
+    model.format = ResponseFormat::Json;
     let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
         .collect()
         .await;
@@ -691,6 +730,17 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
 #[tokio::test]
 async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
     use model_access_contracts::inference as api;
+
+    const RECEIPT: api::ModelUsage = api::ModelUsage {
+        input_tokens: 1,
+        output_tokens: 2,
+        cached_input_tokens: 0,
+        cost_micros: 0,
+    };
+    const FINAL_RECEIPT: api::ModelUsage = api::ModelUsage {
+        output_tokens: 3,
+        ..RECEIPT
+    };
 
     struct FixtureCodec(api::ProtocolProfile);
 
@@ -713,6 +763,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             );
             assert_eq!(call.params.temperature, Some(0.25));
             assert_eq!(call.params.top_p, Some(0.75));
+            assert!(call.tools.is_empty());
             let body = json!({ "target": context.model });
             Ok(api::EncodedRequest {
                 method: api::HttpMethod::Post,
@@ -739,6 +790,45 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         ) -> api::AdapterChunkStream {
             Box::pin(frames.frames.map(|frame| {
                 let frame = frame.ok().unwrap();
+                let event = frame.event.as_deref();
+                match event {
+                    Some("usage") => return Ok(api::Chunk::Usage(RECEIPT)),
+                    Some("failed") => {
+                        let mut failure = api::CallFailure::from(ErrorCategory::Unavailable);
+                        if frame.data == b"final_receipt" {
+                            failure.usage = Some(FINAL_RECEIPT);
+                        }
+                        return Ok(api::Chunk::Finish(Err(failure)));
+                    }
+                    Some("decode_error") => {
+                        return Err(api::AttemptFailure {
+                            terminal: ErrorCategory::Unavailable.into(),
+                            advice: api::RetryAdvice::default(),
+                        });
+                    }
+                    Some("tool_block" | "tool_finish") => {
+                        let block = api::ContentBlock::ToolUse {
+                            id: "unexpected-call".into(),
+                            name: "uppercase".into(),
+                            input: json!({"text": "hello"}),
+                            caller: None,
+                            cache_control: None,
+                        };
+                        return Ok(if event == Some("tool_block") {
+                            api::Chunk::BlockCompleted {
+                                block_index: 0,
+                                block,
+                            }
+                        } else {
+                            api::Chunk::Finish(Ok(api::ModelReply {
+                                content: vec![block],
+                                usage: RECEIPT,
+                                finish: api::StopReason::ToolUse,
+                            }))
+                        });
+                    }
+                    _ => {}
+                }
                 assert_eq!(frame.event.as_deref(), Some("answer"));
                 let text = String::from_utf8(frame.data).unwrap();
                 Ok(api::Chunk::Finish(Ok(api::ModelReply {
@@ -747,12 +837,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                         citations: None,
                         cache_control: None,
                     }],
-                    usage: api::ModelUsage {
-                        input_tokens: 1,
-                        output_tokens: 2,
-                        cached_input_tokens: 0,
-                        cost_micros: 0,
-                    },
+                    usage: RECEIPT,
                     finish: api::StopReason::EndTurn,
                 })))
             }))
@@ -784,11 +869,24 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 if body["target"] == "blocked" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "fixture failure").into_response();
                 }
-                (
-                    [(header::CONTENT_TYPE, EVENT_STREAM)],
-                    "event: answer\ndata: fixture output\n\n",
-                )
-                    .into_response()
+                let event_stream = match body["target"].as_str().unwrap() {
+                    "truncated" => "event: usage\ndata: receipt\n\n",
+                    "failed" => "event: usage\ndata: receipt\n\nevent: failed\ndata: failed\n\n",
+                    "final_receipt" => {
+                        "event: usage\ndata: receipt\n\nevent: failed\ndata: final_receipt\n\n"
+                    }
+                    "decode_error" => {
+                        "event: usage\ndata: receipt\n\nevent: decode_error\ndata: failed\n\n"
+                    }
+                    "tool_block" => {
+                        "event: usage\ndata: receipt\n\nevent: tool_block\ndata: unexpected\n\n"
+                    }
+                    "tool_finish" => {
+                        "event: usage\ndata: receipt\n\nevent: tool_finish\ndata: unexpected\n\n"
+                    }
+                    _ => "event: answer\ndata: fixture output\n\n",
+                };
+                ([(header::CONTENT_TYPE, EVENT_STREAM)], event_stream).into_response()
             },
         ),
     );
@@ -830,7 +928,16 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 .build(),
         );
     let messages = [KernelMessage::User("hello".into())];
-    for (model, succeeds) in [("allowed", true), ("blocked", false)] {
+    for model in [
+        "allowed",
+        "blocked",
+        "truncated",
+        "failed",
+        "final_receipt",
+        "decode_error",
+        "tool_block",
+        "tool_finish",
+    ] {
         let provider = gateway.model(model.into()).unwrap();
         let request = KernelModelRequest {
             messages: &messages,
@@ -847,17 +954,33 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
         let chunks: Vec<_> = ModelAdapter::stream(&provider, request, context)
             .collect()
             .await;
-        if succeeds {
-            assert!(
+        match model {
+            "allowed" => assert!(
                 matches!(chunks.as_slice(), [ModelChunk::Finish(Ok(reply))]
                 if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "fixture output")),
                 "{chunks:?}"
-            );
-        } else {
-            assert!(
+            ),
+            "blocked" => assert!(
                 matches!(chunks.as_slice(), [ModelChunk::Finish(Err(failure))]
                 if failure.category == ErrorCategory::Validation && failure.upstream_status() == Some(503))
-            );
+            ),
+            _ => {
+                let [ModelChunk::Finish(Err(failure))] = chunks.as_slice() else {
+                    panic!("expected a terminal failure for {model}, got {chunks:?}");
+                };
+                let expected = if model == "final_receipt" {
+                    FINAL_RECEIPT
+                } else {
+                    RECEIPT
+                };
+                assert_eq!(failure.usage, Some(expected), "{model}");
+                assert_eq!(failure.upstream_status(), Some(200), "{model}");
+                if model == "truncated" {
+                    assert_eq!(failure.public_code(), "truncated");
+                } else if matches!(model, "tool_block" | "tool_finish") {
+                    assert_eq!(failure.category, ErrorCategory::Validation, "{model}");
+                }
+            }
         }
     }
     let provider = gateway.model("retired".into()).unwrap();
@@ -1175,4 +1298,167 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
             HttpsModelProtocol::OpenAiResponses => assert_eq!(body["reasoning"]["effort"], "high"),
         }
     }
+}
+
+#[tokio::test]
+async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
+    use axum::{Json, Router, routing::post};
+    use core_contracts::{ModelProviderInfo, ModelRef};
+    use model_access_contracts::inference::{
+        AdapterCall, AdapterMessage, CallMetadata, CallParams, CallPurpose, ContentBlock,
+        LlmRuntimeApi, MessageContent, Role, ToolSchema,
+    };
+    use std::collections::BTreeMap;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(|Json(request): Json<Value>| async move {
+            assert_eq!(request["stream"], false);
+            assert_eq!(request["tools"][0]["function"]["name"], "git-bash");
+            let messages = request["messages"].as_array().unwrap();
+            let (message, finish) = match messages.as_slice() {
+                [user] => {
+                    assert_eq!(user["content"], "run echo");
+                    (
+                        json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function",
+                    "function":{"name":"git-bash","arguments":"{\"command\":\"echo hello\"}"}}]}),
+                        "tool_calls",
+                    )
+                }
+                [user, assistant, result] => {
+                    assert_eq!(user["content"], "run echo");
+                    assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+                    assert_eq!(
+                        result,
+                        &json!({"role":"tool","tool_call_id":"call-1","content":"hello"})
+                    );
+                    (json!({"role":"assistant","content":"done"}), "stop")
+                }
+                _ => panic!("unexpected chat message count"),
+            };
+            Json(
+                json!({"choices":[{"message":message,"finish_reason":finish}],
+            "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}}),
+            )
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut gateway = HttpsModelGateway::new("https://models.example.test/v1", "fixture").unwrap();
+    gateway.base = format!("http://{address}/v1").parse().unwrap();
+    gateway.model_endpoint = format!("http://{address}/v1/chat/completions")
+        .parse()
+        .unwrap();
+    gateway.client = Client::builder(TokioExecutor::new())
+        .retry_canceled_requests(false)
+        .build(
+            HttpsConnectorBuilder::new()
+                .with_native_roots()
+                .unwrap()
+                .https_or_http()
+                .enable_http1()
+                .build(),
+        );
+    let model = ModelRef {
+        provider_id: "fixture".into(),
+        model_id: "chat".into(),
+    };
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(gateway.model(model.model_id.clone()).unwrap());
+    let catalog = crate::model_catalog(
+        model.clone(),
+        vec![ModelProviderInfo {
+            id: model.provider_id.clone(),
+            name: "Fixture".into(),
+            models: vec![model.model_id.clone()],
+            default_model: model.model_id.clone(),
+        }],
+        BTreeMap::from([(model, adapter)]),
+    );
+    let runtime = crate::ScopedModelRuntime::for_catalog(
+        &catalog,
+        None,
+        None,
+        CallContext::new(
+            "request".into(),
+            "trace".into(),
+            Instant::now() + Duration::from_secs(10),
+            "owner".into(),
+        ),
+        crate::CodecRegistry {
+            contains: |profile| profile == "openai-chat",
+            register: |_, _| unreachable!(),
+        },
+    );
+    let mut call = AdapterCall {
+        messages: vec![AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text("run echo".into()),
+        }],
+        system: vec![],
+        tools: vec![ToolSchema {
+            name: "git-bash".into(),
+            description: None,
+            input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        }],
+        params: CallParams::default(),
+        metadata: CallMetadata::default(),
+        purpose: CallPurpose::Primary,
+        budget: None,
+        task_budget: None,
+        signal: core_contracts::CancellationToken::new(),
+    };
+    let prepared = runtime.prepare_call(None, None).await.unwrap();
+    let mut stream = prepared.stream(call.clone());
+    let mut completed_tool = false;
+    let reply = loop {
+        match stream.next().await.unwrap() {
+            Chunk::BlockCompleted {
+                block:
+                    ContentBlock::ToolUse {
+                        id, name, input, ..
+                    },
+                ..
+            } => {
+                assert_eq!(
+                    (id.as_str(), name.as_str(), input),
+                    ("call-1", "git-bash", json!({"command":"echo hello"}))
+                );
+                completed_tool = true;
+            }
+            Chunk::Finish(reply) => break reply.unwrap(),
+            _ => {}
+        }
+    };
+    assert!(completed_tool);
+    call.messages.extend([
+        AdapterMessage {
+            role: Role::Assistant,
+            content: MessageContent::Blocks(reply.content),
+        },
+        AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Blocks(vec![ContentBlock::ToolResult {
+                tool_use_id: "call-1".into(),
+                content: Some(MessageContent::Text("hello".into())),
+                is_error: Some(false),
+                cache_control: None,
+            }]),
+        },
+    ]);
+    let reply = runtime
+        .prepare_call(None, None)
+        .await
+        .unwrap()
+        .complete(call)
+        .await
+        .unwrap();
+    assert!(matches!(&reply.content[..], [ContentBlock::Text { text, .. }] if text == "done"));
+    server.abort();
 }

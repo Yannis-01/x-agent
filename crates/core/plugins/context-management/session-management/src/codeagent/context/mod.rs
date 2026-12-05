@@ -30,7 +30,7 @@ use context_management_contracts::context::{
     PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
     SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::{ToolDefinition, ToolsContext};
@@ -189,7 +189,7 @@ impl Inner {
     fn prompt_opts(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         tools: &ToolsContext,
     ) -> PromptOpts {
         // TODO(design): additional_working_directories provider not implemented——工作目录
@@ -242,8 +242,21 @@ impl ContextApi for Context {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<Option<ContextContext>, ViewError>> {
         Box::pin(async move {
-            let registered = self.inner.registered().contains(session_id);
-            Ok(registered.then(|| self.handle()))
+            if !self.inner.registered().contains(session_id) {
+                return Ok(None);
+            }
+            // 上下文登记仍在时，底层会话可能已被空闲回收。恢复历史后再交出句柄。
+            self.inner
+                .run
+                .get::<SessionService>()
+                .map_err(|error| ViewError::Internal(error.to_string()))?
+                .call_async(|session, _| async move {
+                    session.api.open_session(session_id, None).await
+                })
+                .await
+                .map_err(|error| ViewError::Internal(error.to_string()))?
+                .map_err(map_session_error)?;
+            Ok(Some(self.handle()))
         })
     }
 
@@ -272,7 +285,7 @@ impl ContextContextApi for Context {
         &'a self,
         session_id: &'a SessionId,
         revision: Option<MessageRevision>,
-        model: ModelId,
+        model: ModelRef,
         query_source: QuerySource,
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(
@@ -307,7 +320,7 @@ impl ContextContextApi for Context {
         &'a self,
         session_id: &'a SessionId,
         revision: Option<MessageRevision>,
-        model: ModelId,
+        model: ModelRef,
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         Box::pin(async move {
             let view = self.inner.messages(session_id, revision.as_ref())?;
@@ -322,7 +335,7 @@ impl ContextContextApi for Context {
         &'a self,
         session_id: &'a SessionId,
         _args: ContextCommandArgs,
-        model: ModelId,
+        model: ModelRef,
     ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
         // 命令入口归 context：参数已由 `parse_context_command` 校验，编排复用 analyze_context。
         self.analyze_context(session_id, None, model)

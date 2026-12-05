@@ -16,6 +16,10 @@ use cmdline_host::{CmdlineHostConfig, CmdlineHostPlugin};
 use codeagent_plugin_cli_flag_commands::{
     FlagCommandGroupPlugin, FlagGroupConfig, PLUGIN_ID, PUBLIC_COMMAND_IDS,
 };
+use codeagent_plugin_cli_headless_commands::{
+    HeadlessBackend, HeadlessCommandGroupPlugin, HeadlessHostPlugin, HeadlessRequest, HeadlessRun,
+    HeadlessService, PLUGIN_ID as HEADLESS_PLUGIN_ID,
+};
 use codeagent_plugin_cli_plugin_commands::{
     PLUGIN_ID as PLUGIN_COMMANDS_PLUGIN_ID, PackageCheck, PluginCheckBackend,
     PluginCheckHostPlugin, PluginCheckRun, PluginCheckService,
@@ -157,6 +161,21 @@ async fn assemble(
             "CLI plugin command group did not activate",
         ));
     }
+    runtime
+        .mount_service::<_, HeadlessService>(
+            HeadlessHostPlugin,
+            Arc::new(HeadlessRunner) as Arc<dyn HeadlessBackend>,
+        )
+        .await?;
+    let headless = PluginId::from(HEADLESS_PLUGIN_ID);
+    runtime
+        .mount(headless.clone(), HeadlessCommandGroupPlugin, ())
+        .await?;
+    if runtime.settled_state(&headless).await? != Some(FiberState::Active) {
+        return Err(io::Error::other(
+            "CLI headless command group did not activate",
+        ));
+    }
     let id = PluginId::from(PLUGIN_ID);
     runtime
         .mount(
@@ -186,8 +205,11 @@ impl ServerLaunchBackend for Launcher {
             // 与旧 `serve` 入口相同：启动新服务，并在监听后写出就绪行。
             draining.store(true, Ordering::SeqCst);
             // 命令框架入口不装配特性开关提供者，与 main_with_commands 的行为一致。
-            let served =
-                with_extension(extension, super::run_service(options, true, false, None)).await;
+            let served = with_extension(
+                extension,
+                super::run_service(options, true, false, None, None),
+            )
+            .await;
             draining.store(false, Ordering::SeqCst);
             served
         })
@@ -201,7 +223,8 @@ impl PluginCheckBackend for PackageVerifier {
     fn verify(&self, package: Vec<u8>) -> PluginCheckRun {
         let context = self.0.clone();
         Box::pin(async move {
-            let trust = super::plugin_trust::build_keys().map_err(io::Error::other)?;
+            let trust = super::plugin_trust::build_keys()
+                .map_err(|error| io::Error::other(error.to_string()))?;
             let verified = context
                 .get::<PluginManagerService>()
                 .map_err(io::Error::other)?
@@ -216,6 +239,31 @@ impl PluginCheckBackend for PackageVerifier {
                     .to_lowercase(),
                 package_sha256: verified.package_sha256().to_owned(),
             })
+        })
+    }
+}
+/// Runs one prompt on the service assembled the same way as the server start.
+struct HeadlessRunner;
+
+impl HeadlessBackend for HeadlessRunner {
+    fn run(&self, request: HeadlessRequest) -> HeadlessRun {
+        Box::pin(async move {
+            let data_dir = super::resident_data_dir::default_data_dir()?;
+            let launch = ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
+                .map_err(|error| io::Error::other(error.to_string()))?;
+            let options = sdk_serve::launch_options(launch)?;
+            let (done, finished) = tokio::sync::oneshot::channel();
+            super::run_service(
+                options,
+                false,
+                false,
+                None,
+                Some(super::headless::Hook { request, done }),
+            )
+            .await?;
+            finished
+                .await
+                .map_err(|_| io::Error::other("the service stopped before the run finished"))?
         })
     }
 }

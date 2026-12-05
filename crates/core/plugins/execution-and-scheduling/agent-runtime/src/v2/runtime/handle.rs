@@ -42,7 +42,7 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
     fn verify_current_generation(&self) -> Result<(), AgentError> {
         if let Some(registry_handle) = self.registry_handle.upgrade() {
             let registry = registry_handle.lock().unwrap();
-            match registry.entries.get(&self.agent_instance.session_lane) {
+            match registry.entries.get(&self.agent_instance.session_id) {
                 Some(AgentEntry::Live(current)) if Arc::ptr_eq(current, &self.agent_instance) => {
                     return Ok(());
                 }
@@ -76,9 +76,9 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         self.agent_instance.join_worker().await?;
         if let Some(registry_handle) = self.registry_handle.upgrade() {
             let mut registry = registry_handle.lock().unwrap();
-            if matches!(registry.entries.get(&self.agent_instance.session_lane), Some(AgentEntry::Live(current)) if Arc::ptr_eq(current,&self.agent_instance))
+            if matches!(registry.entries.get(&self.agent_instance.session_id), Some(AgentEntry::Live(current)) if Arc::ptr_eq(current,&self.agent_instance))
             {
-                registry.entries.remove(&self.agent_instance.session_lane);
+                registry.entries.remove(&self.agent_instance.session_id);
             }
         }
         Ok(())
@@ -182,6 +182,7 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
         result.ok_or(AgentError::WorkerFaulted)
     }
 }
+
 enum ReportKey {
     Submission(SubmissionId),
     Run(RunId),

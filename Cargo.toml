@@ -1,5 +1,8 @@
 [workspace]
 resolver = "3"
+# 直接执行 "cargo build" 时只构建产品入口，产物位于 target/<profile>/codeagent-core.exe。
+# 需要全工作区时显式加 "--workspace"。
+default-members = ["apps/server"]
 members = [
     "apps/dev",
     "apps/server",
@@ -8,9 +11,6 @@ members = [
     "examples/plugins",
     "examples/plugins/agent",
     "examples/plugins/tools/greet-tool",
-    "crates/common/cac-codec-openai",
-    "crates/common/cac-codec-openai-responses",
-    "crates/common/model-inference-support",
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
     "crates/common/local-credentials",
@@ -24,6 +24,7 @@ members = [
     "crates/core/contracts/extension-management-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
+    "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
@@ -33,8 +34,6 @@ members = [
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
-    "crates/core/plugins/agent-permissions-and-security/permission",
-    "crates/core/plugins/agent-permissions-and-security/permission-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
@@ -56,6 +55,7 @@ members = [
     "crates/core/plugins/interfaces-and-services/cli-flag-commands",
     "crates/core/plugins/interfaces-and-services/cli-serve-commands",
     "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
+    "crates/core/plugins/interfaces-and-services/cli-headless-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",
@@ -69,12 +69,19 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-fs-search",
     "crates/core/plugins/tools-and-extensions/tool-shell",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
+    "crates/core/plugins/tools-and-extensions/skill-management",
+    "crates/core/plugins/tools-and-extensions/command-management",
+    "crates/core/plugins/tools-and-extensions/slash-command",
+    "crates/core/plugins/tools-and-extensions/skill-tool",
+    "crates/core/plugins/tools-and-extensions/extension-context",
+    "crates/core/plugins/session-controller",
     "crates/core/bootstrap",
 ]
 
-# The Cordis framework lives in its own repository and is pinned to a release
-# tag. Cargo.lock records the commit the tag resolves to, so --locked is
-# reproducible on every machine with read access to that repository.
+# The Cordis framework and the Agent contracts live in their own repositories.
+# Both are consumed from their default branches. Cargo.lock records the commit
+# each resolves to, so --locked is reproducible on every machine with read
+# access to those repositories.
 [workspace.dependencies]
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
@@ -95,6 +102,7 @@ fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
+skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }

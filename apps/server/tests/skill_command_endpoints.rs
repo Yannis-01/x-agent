@@ -1,0 +1,389 @@
+//! 通过真实 TCP socket 测试 skill / command / slash-command 端点。
+//!
+//! `core-bootstrap` 里的路由级测试使用 `tower::oneshot`，跳过了 TCP、
+//! HTTP 组帧和真实的 JSON 编解码。本套件以客户端的方式驱动真实的
+//! `LocalService`，从而证明端点已接入生产组合根并能正确讲线协议。
+//!
+//! 服务只接收数据目录，用户级的技能和命令目录仍从 `USERPROFILE` / `HOME`
+//! 推导。本套件会发送删除请求并提交 Turn，因此启动前把这两个变量指向
+//! 测试自己的临时目录，绝不触碰开发者机器上真实的 `~/.cac`。
+//! 环境变量是进程级的，所以四个测试用同一把锁串行执行。
+
+use core_bootstrap::LocalService;
+use std::{future::pending, net::SocketAddr, time::Duration};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    time::timeout,
+};
+
+const LAUNCHER: &str = "skill-command-smoke-fixture";
+
+/// 环境变量是进程级状态：四个测试必须依次启动服务，否则一个测试的
+/// `USERPROFILE` 会被另一个测试在服务启动途中改掉。
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 服务运行期间 `USERPROFILE` / `HOME` 指向的临时目录。它必须比服务活得久，
+/// 所以由调用方持有，直到服务停止。
+struct IsolatedHome(tempfile::TempDir);
+
+impl IsolatedHome {
+    fn new() -> Self {
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: 调用方持有 `SERIAL`，本二进制内没有其他线程在此刻读写环境变量；
+        // 服务在 `drop` 之前已停止，不会读到被恢复后的值。
+        unsafe {
+            std::env::set_var("USERPROFILE", directory.path());
+            std::env::set_var("HOME", directory.path());
+        }
+        Self(directory)
+    }
+}
+
+impl Drop for IsolatedHome {
+    fn drop(&mut self) {
+        // SAFETY: 同上，仍在 `SERIAL` 的保护之内。
+        unsafe {
+            std::env::remove_var("USERPROFILE");
+            std::env::remove_var("HOME");
+        }
+    }
+}
+
+/// 最小 HTTP/1.1 客户端：每个连接只发一个请求，随后关闭。
+async fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&serde_json::Value>,
+) -> (u16, serde_json::Value) {
+    let body = body.map_or_else(String::new, |v| v.to_string());
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    let authorization =
+        token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+    let request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n{authorization}\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(Duration::from_secs(5), socket.read_to_string(&mut response))
+        .await
+        .expect("server did not answer within 5s")
+        .unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let json = if body.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(body).unwrap_or_else(|e| panic!("invalid JSON `{body}`: {e}"))
+    };
+    (status, json)
+}
+
+/// 一个正在运行、目录完全隔离的服务。Rust 按字段声明顺序 drop，
+/// 所以锁放在最后：先停止服务、释放临时目录并恢复环境，最后才放行下一个测试。
+struct Running {
+    address: SocketAddr,
+    serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// 服务的可写数据目录（状态文件、数据库）。
+    data: tempfile::TempDir,
+    /// 项目级目录来自 `std::env::current_dir()`。服务从当前目录推导
+    /// `<cwd>/.cac/commands`，所以启动期间把当前目录切到临时目录，drop 时恢复。
+    _project: ProjectDir,
+    /// 用户级技能和命令目录的根，代替真实的 `~/.cac`。
+    _home: IsolatedHome,
+    /// 持有到测试结束，保证同一时刻只有一个测试在改环境变量。
+    _serial: tokio::sync::MutexGuard<'static, ()>,
+}
+
+impl Running {
+    /// 隔离的用户级技能目录（`<home>/.cac/skills`）。测试在这里写入夹具，
+    /// 服务每次查询都会重新扫描，所以启动后写入也能被看到。
+    fn user_skills_dir(&self) -> std::path::PathBuf {
+        self._home.0.path().join(".cac").join("skills")
+    }
+}
+
+/// 项目级目录来自 `std::env::current_dir()`。测试期间把它指向临时目录，
+/// 这样 `<cwd>/.cac/commands` 也落在夹具里。
+struct ProjectDir {
+    previous: std::path::PathBuf,
+    _directory: tempfile::TempDir,
+}
+
+impl ProjectDir {
+    fn enter() -> Self {
+        let previous = std::env::current_dir().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        // SAFETY: 当前目录同样是进程级状态；调用方持有 `SERIAL`。
+        unsafe {
+            std::env::set_current_dir(directory.path()).unwrap();
+        }
+        Self {
+            previous,
+            _directory: directory,
+        }
+    }
+}
+
+impl Drop for ProjectDir {
+    fn drop(&mut self) {
+        // SAFETY: 同上。
+        unsafe {
+            let _ = std::env::set_current_dir(&self.previous);
+        }
+    }
+}
+
+/// 调用方先取 `SERIAL`，再把它传入：守卫随 `Running` 一起存活到测试结束，
+/// 所以环境变量和当前目录在整个服务运行期间都只属于这一个测试。
+async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
+    let home = IsolatedHome::new();
+    let project = ProjectDir::enter();
+    let data = tempfile::tempdir().unwrap();
+    let service = LocalService::open(data.path(), "127.0.0.1:0".parse().unwrap(), LAUNCHER)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let serve = tokio::spawn(service.serve_until(pending()));
+    // 等监听器开始接受连接后再发第一个请求。
+    for _ in 0..50 {
+        if TcpStream::connect(address).await.is_ok() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    Running {
+        address,
+        data,
+        _home: home,
+        _project: project,
+        _serial,
+        serve,
+    }
+}
+
+fn asset_shape(v: &serde_json::Value, keys: &[&str]) {
+    for k in keys {
+        assert!(v.get(k).is_some(), "missing `{k}` in {v}");
+    }
+}
+
+#[tokio::test]
+async fn every_skill_command_and_slash_endpoint_is_reachable_over_tcp() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+
+    // (方法, 路径, 带有效 token 时的预期状态码)
+    let cases = [
+        ("GET", "/api/v1/skill", 200),
+        ("GET", "/api/v1/command", 200),
+        ("GET", "/api/v1/commands", 200),
+        ("GET", "/api/v1/slash-command", 200),
+        ("GET", "/api/v1/skill/exists?id=does-not-exist", 200),
+        ("GET", "/api/v1/skill/detail?id=does-not-exist", 404),
+        ("GET", "/api/v1/command/does-not-exist", 404),
+        ("DELETE", "/api/v1/command/does-not-exist", 404),
+    ];
+    for (method, path, want) in cases {
+        let (status, body) = request(address, method, path, Some(LAUNCHER), None).await;
+        assert_eq!(status, want, "{method} {path} -> {body}");
+    }
+
+    // 响应外层结构与 wire DTO 一致。
+    let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
+    assert!(skills.is_array(), "{skills}");
+    for s in skills.as_array().unwrap() {
+        asset_shape(s, &["name", "description", "scope", "enabled", "location"]);
+        assert!(
+            s["scope"] == "user" || s["scope"] == "project",
+            "scope must be user|project: {s}"
+        );
+    }
+    let (_, commands) = request(address, "GET", "/api/v1/command", Some(LAUNCHER), None).await;
+    assert!(commands.is_array());
+    for c in commands.as_array().unwrap() {
+        asset_shape(c, &["name", "description", "scope", "location"]);
+    }
+    let (_, slash) = request(
+        address,
+        "GET",
+        "/api/v1/slash-command",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert!(slash.is_array());
+    for c in slash.as_array().unwrap() {
+        asset_shape(c, &["name", "description", "aliases"]);
+    }
+    // 每个发现的技能同时也是一条斜杠命令：这就是 `/<name>` 契约。
+    let skill_names: Vec<&str> = skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["enabled"] == true)
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    let slash_names: Vec<&str> = slash
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| c["name"].as_str().unwrap())
+        .collect();
+    for name in &skill_names {
+        assert!(
+            slash_names.contains(name),
+            "skill `{name}` must be registered as a slash command"
+        );
+    }
+
+    server.serve.abort();
+}
+
+#[tokio::test]
+async fn every_endpoint_rejects_a_missing_or_wrong_token_over_tcp() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    let protected = [
+        ("GET", "/api/v1/skill"),
+        ("GET", "/api/v1/command"),
+        ("GET", "/api/v1/slash-command"),
+        ("POST", "/api/v1/slash-command/execute"),
+        ("POST", "/api/v1/skill/validate"),
+    ];
+    for (method, path) in protected {
+        let (status, _) = request(address, method, path, None, Some(&serde_json::json!({}))).await;
+        assert_eq!(status, 401, "{method} {path} without token");
+        let (status, _) = request(
+            address,
+            method,
+            path,
+            Some("not-the-token"),
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, 401, "{method} {path} with wrong token");
+    }
+    server.serve.abort();
+}
+
+#[tokio::test]
+async fn slash_execute_round_trips_json_over_tcp() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+
+    // 未知命令：错误外层结构是合法 JSON，并带有稳定的错误码。
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v1/slash-command/execute",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "line": "/definitely-not-registered" })),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(body["code"], "not_found");
+
+    // 格式错误的输入是校验错误，而不是 500。
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v1/slash-command/execute",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "line": "no-leading-slash" })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "validation");
+
+    // 对不可读的路径，validate 返回结构化的问题列表。
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v1/skill/validate",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "filePath": "Z:/definitely/missing/skill.md" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["valid"], false);
+    assert!(body["errors"].is_array());
+
+    server.serve.abort();
+}
+
+#[tokio::test]
+async fn enable_and_disable_persist_through_the_real_data_directory() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+
+    // 服务运行在隔离的空目录里，所以夹具由测试自己写入。必须是一个已知的
+    // 技能，下面的每一步才真正执行到：之前目录为空时，这里只会对一个不存在
+    // 的名称断言 404，禁用和落盘从未被验证过。
+    let skills_dir = server.user_skills_dir();
+    std::fs::create_dir_all(skills_dir.join("persist-me")).unwrap();
+    std::fs::write(
+        skills_dir.join("persist-me").join("SKILL.md"),
+        "---\nname: persist-me\ndescription: used by the persistence test\n---\nBody.\n",
+    )
+    .unwrap();
+    let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
+    let listed = skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "persist-me")
+        .expect("the fixture skill is listed");
+    assert_eq!(listed["enabled"], true, "a fresh skill starts enabled");
+
+    // 禁用。
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v1/skill/disable",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "id": "persist-me" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], true);
+
+    // 状态文件位于服务自己的数据目录中，并且记下了这个技能。
+    let state_path = server.data.path().join("extensions/skills.json");
+    let state =
+        std::fs::read_to_string(&state_path).expect("disabling a skill must write the state file");
+    assert!(
+        state.contains("persist-me"),
+        "the disabled set must be persisted: {state}"
+    );
+    // 列表反映持久化后的状态。
+    let (_, skills) = request(address, "GET", "/api/v1/skill", Some(LAUNCHER), None).await;
+    let listed = skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["name"] == "persist-me")
+        .unwrap();
+    assert_eq!(listed["enabled"], false);
+
+    // 重新启用。
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v1/skill/enable",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "id": "persist-me" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let state = std::fs::read_to_string(&state_path).unwrap();
+    assert!(
+        !state.contains("persist-me"),
+        "re-enabling must remove the skill from the disabled set: {state}"
+    );
+    server.serve.abort();
+}

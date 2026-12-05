@@ -85,7 +85,7 @@ async fn write_failure_propagates() {
         .attachments
         .write_attachment_messages(
             &session,
-            &ModelId("m".into()),
+            &crate::support::model_ref("m"),
             &[text_attachment(AttachmentType::File, "x")],
         )
         .await
@@ -124,7 +124,7 @@ async fn unserialized_attachments_are_skipped_with_warning() {
         .attachments
         .write_attachment_messages(
             &session,
-            &ModelId("m".into()),
+            &crate::support::model_ref("m"),
             &[binary_attachment(AttachmentType::Document)],
         )
         .await
@@ -156,7 +156,7 @@ async fn write_attachment_messages_uses_registered_serializer() {
         .attachments
         .write_attachment_messages(
             &session,
-            &ModelId("m".into()),
+            &crate::support::model_ref("m"),
             &[text_attachment(AttachmentType::File, "hello")],
         )
         .await

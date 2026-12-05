@@ -23,7 +23,12 @@ async fn policy_plugin_publishes_validated_advice_and_rejects_duplicate_rules() 
         .await
         .unwrap();
 
-    let policies = context.get::<PolicyRules>().unwrap().trace(context.clone()).original().clone();
+    let policies = context
+        .get::<PolicyRules>()
+        .unwrap()
+        .trace(context.clone())
+        .original()
+        .clone();
     assert!(policies.is_active());
     assert_eq!(
         policies.recommend("workspace.write", RiskLevel::High),

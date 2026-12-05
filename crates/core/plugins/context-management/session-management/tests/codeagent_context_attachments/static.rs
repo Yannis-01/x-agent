@@ -52,7 +52,7 @@ async fn static_sections_are_request_scoped_while_dynamic_is_persisted() {
         collect_type: CollectType::TurnStart,
         messages: Vec::new(),
         context_window: 0,
-        model: ModelId("test-model".into()),
+        model: crate::support::model_ref("test-model"),
     };
     assert_eq!(
         raw_attachment_texts(&harness.attachments.static_attachments(&static_context)),
@@ -98,7 +98,7 @@ async fn static_sections_are_truncated_from_tail_when_over_limit() {
         collect_type: CollectType::TurnStart,
         messages: Vec::new(),
         context_window: 100_000,
-        model: ModelId("test-model".into()),
+        model: crate::support::model_ref("test-model"),
     };
     let attachments = harness.attachments.static_attachments(&context);
 
@@ -135,7 +135,7 @@ async fn static_sections_are_not_truncated_when_window_is_unknown() {
         collect_type: CollectType::TurnStart,
         messages: Vec::new(),
         context_window: 0,
-        model: ModelId("test-model".into()),
+        model: crate::support::model_ref("test-model"),
     };
 
     assert_eq!(
@@ -177,7 +177,7 @@ async fn session_created_and_restored_do_not_persist_static_sections() {
         collect_type: CollectType::SessionCreate,
         messages: Vec::new(),
         context_window: 0,
-        model: ModelId("test-model".into()),
+        model: crate::support::model_ref("test-model"),
     };
     assert_eq!(
         raw_attachment_texts(&harness.attachments.static_attachments(&context)),
@@ -225,7 +225,7 @@ async fn session_closed_does_not_affect_request_static_sections() {
         collect_type: CollectType::SessionCreate,
         messages: Vec::new(),
         context_window: 0,
-        model: ModelId("test-model".into()),
+        model: crate::support::model_ref("test-model"),
     };
     assert_eq!(
         raw_attachment_texts(&harness.attachments.static_attachments(&context)),

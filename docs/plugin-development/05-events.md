@@ -110,9 +110,9 @@ async fn main() {
     let fiber = ctx.plugin(EventsPlugin, counter.clone()).await.unwrap();
     ctx.get::<TickSource>()
         .unwrap()
-        .call(|source, _| source.emit(&ctx, 2))
-        .unwrap()
+        .call_async(|source, caller| async move { source.emit(&caller, 2).await })
         .await
+        .unwrap()
         .unwrap();
     assert_eq!(counter.load(Ordering::SeqCst), 2);
     println!("active: 2");

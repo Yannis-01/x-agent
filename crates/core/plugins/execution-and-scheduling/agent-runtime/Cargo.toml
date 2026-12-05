@@ -11,6 +11,7 @@ source_components = ["agent-runtime", "agent-effects", "agent-loop", "agent-app"
 
 [dependencies]
 core-contracts = { workspace = true }
+core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk = { workspace = true }
 model-access-contracts = { workspace = true }
 
@@ -22,7 +23,8 @@ ed25519-dalek = "2.2"
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 futures-util = "0.3"
-tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "process", "rt", "sync", "time"] }
+tracing = "0.1"
 
 [features]
 default = ["cordis"]
@@ -34,6 +36,7 @@ codeagent-plugin-authorization-and-approval = { path = "../../agent-permissions-
 tempfile = "3"
 rusqlite = "0.32"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
+tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 
 [ "dependencies"."core-plugin-catalog" ]
 "path" = "../../../../../crates/core/contracts/core-plugin-catalog"

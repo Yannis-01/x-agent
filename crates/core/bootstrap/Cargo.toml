@@ -27,6 +27,9 @@
 [ "dependencies"."codeagent-plugin-cli-flag-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-flag-commands"
 
+[ "dependencies"."codeagent-plugin-cli-headless-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-headless-commands"
+
 [ "dependencies"."codeagent-plugin-cli-plugin-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-plugin-commands"
 
@@ -60,6 +63,9 @@
 
 [ "dependencies"."codeagent-plugin-agent-runtime" ]
 "path" = "../plugins/execution-and-scheduling/agent-runtime"
+
+[ "dependencies"."codeagent-plugin-session-controller" ]
+"path" = "../plugins/session-controller"
 
 [ "dependencies"."codeagent-plugin-session-management" ]
 "path" = "../plugins/context-management/session-management"
@@ -96,6 +102,24 @@
 
 [ "dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../plugins/tools-and-extensions/tool-runtime"
+
+[ "dependencies"."codeagent-plugin-tool-fs" ]
+"path" = "../plugins/tools-and-extensions/tool-fs"
+
+[ "dependencies"."codeagent-plugin-tool-fs-search" ]
+"path" = "../plugins/tools-and-extensions/tool-fs-search"
+
+[ "dependencies"."codeagent-plugin-tool-shell" ]
+"path" = "../plugins/tools-and-extensions/tool-shell"
+
+[ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
+"path" = "../plugins/infrastructure/local-subprocess-executor"
+
+[ "dependencies"."shell-contracts" ]
+"path" = "../contracts/shell-contracts"
+
+[ "dependencies"."subprocess-contracts" ]
+"path" = "../contracts/subprocess-contracts"
 
 [ "dependencies"."testcontainers" ]
 "version" = "=0.28.0"
@@ -185,6 +209,9 @@ version = "0.17"
 "version" = "0.1"
 "default-features" = false
 "features" = ["std"]
+
+[ "dependencies"."tracing-appender" ]
+"version" = "0.2"
 
 [ "dependencies"."tracing-opentelemetry" ]
 "version" = "0.32"
@@ -351,3 +378,21 @@ version = "0.17"
 
 [ "dependencies"."model-providers-contracts" ]
 "workspace" = true
+
+[ "dependencies"."codeagent-plugin-skill-management" ]
+path = "../plugins/tools-and-extensions/skill-management"
+
+[ "dependencies"."codeagent-plugin-command-management" ]
+path = "../plugins/tools-and-extensions/command-management"
+
+[ "dependencies"."codeagent-plugin-slash-command" ]
+path = "../plugins/tools-and-extensions/slash-command"
+
+[ "dependencies"."skill-command-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-extension-assets" ]
+path = "../../common/extension-assets"
+
+[ "dependencies"."extension-management-contracts" ]
+workspace = true

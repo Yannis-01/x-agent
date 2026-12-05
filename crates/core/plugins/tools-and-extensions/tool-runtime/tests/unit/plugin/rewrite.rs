@@ -35,12 +35,12 @@ impl Plugin for Wrapped {
         context: PluginRunContext,
         input: &Config,
     ) -> Result<(), Self::ApplyError> {
-        let receipt = install(context.clone(), &input.base).await?;
+        let (receipt, scoped) = install(context, &input.base).await?;
         if let Some(output) = &input.published {
             *output.lock().unwrap() = Some(receipt);
         }
         for wrapper in &input.wrappers {
-            context.on(wrapper.clone().options(ListenerOptions::global().prepend()))?;
+            scoped.on(wrapper.clone().options(ListenerOptions::global().prepend()))?;
         }
         Ok(())
     }
@@ -223,6 +223,83 @@ async fn replayed_receipts_cannot_skip_this_calls_registered_producer() {
     }
     assert_eq!(callbacks.load(Ordering::SeqCst), 2);
     for owner in [first, f.fiber] {
+        assert!(owner.dispose().await.unwrap().cleanup_failures.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn each_tool_uses_its_own_required_rewriter_when_several_are_registered() {
+    let f = Fixture::new(1).await;
+    let first_receipt = Arc::new(Mutex::new(None));
+    let first_slot = first_receipt.clone();
+    let first = f
+        .context
+        .plugin(
+            Wrapped,
+            Config {
+                base: ToolInputRewriterConfig {
+                    scope: f.authority.root_scope(),
+                    priority: 1,
+                    rewriter: Arc::new(move |input| {
+                        let mut value = input.arguments().clone();
+                        value["served_by"] = json!("first");
+                        Box::pin(async move { Ok(value) })
+                    }),
+                },
+                wrappers: vec![],
+                published: Some(first_slot),
+            },
+        )
+        .await
+        .unwrap();
+    let second_receipt = Arc::new(Mutex::new(None));
+    let second_slot = second_receipt.clone();
+    let second = f
+        .context
+        .plugin(
+            Wrapped,
+            Config {
+                base: ToolInputRewriterConfig {
+                    scope: f.authority.root_scope(),
+                    priority: 1,
+                    rewriter: Arc::new(move |input| {
+                        let mut value = input.arguments().clone();
+                        value["served_by"] = json!("second");
+                        Box::pin(async move { Ok(value) })
+                    }),
+                },
+                wrappers: vec![],
+                published: Some(second_slot),
+            },
+        )
+        .await
+        .unwrap();
+    let first_receipt = first_receipt.lock().unwrap().take().unwrap();
+    let second_receipt = second_receipt.lock().unwrap().take().unwrap();
+    f.register(tool("rewrite.first", echo()).with_required_rewrites(vec![first_receipt]));
+    f.register(tool("rewrite.second", echo()).with_required_rewrites(vec![second_receipt]));
+
+    let result = f
+        .invoke(call("rewrite.second", json!({})), f.call_context())
+        .await;
+    assert!(
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))),
+        "second tool failed: {:?}",
+        result.outcome()
+    );
+    let text = match result.outcome() {
+        Ok(ToolOutcome::Completed(value)) => value.content.clone(),
+        other => panic!("unexpected outcome: {other:?}"),
+    };
+    assert!(
+        text.contains("second"),
+        "served by the wrong rewriter: {text}"
+    );
+    assert!(
+        !text.contains("first"),
+        "served by the wrong rewriter: {text}"
+    );
+    for owner in [first, second, f.fiber] {
         assert!(owner.dispose().await.unwrap().cleanup_failures.is_empty());
     }
 }

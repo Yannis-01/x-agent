@@ -140,6 +140,7 @@ async fn sdv_serve_group_injection() {
 async fn sdv_serve_validates_launcher_arguments() {
     let fx = fixture(&[], None).await;
     for valid in [
+        vec!["serve"],
         vec!["serve", "--config-dir", "data"],
         vec![
             "serve",
@@ -159,7 +160,6 @@ async fn sdv_serve_validates_launcher_arguments() {
         assert!(validate(&fx, &valid).is_ok(), "{valid:?}");
     }
     for invalid in [
-        vec!["serve"],
         vec!["serve", "--config-dir", "data", "--host", "192.0.2.1"],
         vec!["serve", "--config-dir", "data", "--port", "70000"],
         vec!["serve", "--config-dir", "data", "--host"],
@@ -196,7 +196,7 @@ async fn sdv_serve_runs_the_host_launcher_until_it_stops() {
     {
         let requests = launcher.requests.lock().unwrap();
         assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].data_dir, PathBuf::from("data"));
+        assert_eq!(requests[0].data_dir, Some(PathBuf::from("data")));
         assert_eq!(requests[0].bind, "127.0.0.1:7000".parse().unwrap());
         assert_eq!(requests[0].settings, Some(PathBuf::from("profile.yaml")));
         assert_eq!(requests[0].token.as_deref(), Some("caller-token"));
@@ -226,7 +226,7 @@ async fn sdv_serve_without_a_host_launcher_fails_to_start() {
 #[tokio::test]
 async fn sdv_serve_keeps_the_token_out_of_debug_output() {
     let launch = ServerLaunch::new(
-        PathBuf::from("data"),
+        Some(PathBuf::from("data")),
         None,
         None,
         None,

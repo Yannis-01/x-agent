@@ -195,3 +195,31 @@ async fn sdv_plugin_validate_without_the_plugin_manager_fails() {
     let (code, _) = run(fx).await;
     assert_eq!(code, 2);
 }
+
+#[tokio::test]
+async fn sdv_plugin_validate_opens_the_path_exactly_as_given() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join(" leading-space.zip");
+    std::fs::write(&package, b"package").unwrap();
+    let path = package.to_string_lossy().into_owned();
+    let fx = fixture(&text_args(&["plugin", "validate", &path]), true).await;
+    let received = Arc::clone(&fx.received);
+    let (code, _) = run(fx).await;
+    assert_eq!(code, 0);
+    assert_eq!(*received.lock().unwrap(), vec![b"package".to_vec()]);
+}
+
+#[tokio::test]
+async fn sdv_plugin_validate_rejects_an_oversized_package() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("large.zip");
+    let file = std::fs::File::create(&package).unwrap();
+    file.set_len(64 * 1024 * 1024 + 1).unwrap();
+    drop(file);
+    let path = package.to_string_lossy().into_owned();
+    let fx = fixture(&text_args(&["plugin", "validate", &path]), true).await;
+    let received = Arc::clone(&fx.received);
+    let (code, _) = run(fx).await;
+    assert_eq!(code, 2);
+    assert!(received.lock().unwrap().is_empty());
+}

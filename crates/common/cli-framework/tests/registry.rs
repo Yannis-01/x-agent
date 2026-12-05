@@ -5,7 +5,9 @@ mod support;
 use std::{io, sync::Arc};
 
 use cli_framework::{InvocationParser, OutputFormat};
-use cmdline_contracts::{CommandGroupService, CommandRegistry, CommandSpec, HelpScope};
+use cmdline_contracts::{
+    CommandGroupService, CommandRegistry, CommandSpec, HelpScope, OptionSpec, OptionValue,
+};
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceGroup, Runtime, Service};
 use support::{Echo, GroupPlugin, inspect, parse, register_with_scope, registry, root_help};
 
@@ -229,4 +231,58 @@ async fn sdv_closing_only_the_registration_scope_rejects_cached_entries() {
     );
     assert!(entry.validate(&root, &intent).is_err());
     assert!(entry.execute(&root, &intent).await.is_err());
+}
+
+#[tokio::test]
+async fn sdv_root_flag_can_carry_one_value() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let registry = registry(&root).await;
+    let print = CommandSpec::flag("test.print", &["--print", "-p"], "Print a reply")
+        .with_positional("prompt", "The prompt", true);
+    let _group = root.plugin(GroupPlugin, vec![print]).await.unwrap();
+    for args in [["-p", "hello"], ["--print", "hello"]] {
+        let parsed = parse(&root, &args).unwrap();
+        assert_eq!(parsed.intent.id, "test.print");
+        assert_eq!(parsed.intent.positionals["prompt"], "hello");
+    }
+    assert!(parse(&root, &["-p"]).is_err());
+}
+
+#[tokio::test]
+async fn sdv_valued_root_flag_reads_its_options() {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let registry = registry(&root).await;
+    let mut print = CommandSpec::flag("test.print", &["--print"], "Print a reply").with_positional(
+        "prompt",
+        "The prompt",
+        true,
+    );
+    print.options = vec![
+        OptionSpec {
+            name: "model".into(),
+            description: "Model".into(),
+            takes_value: true,
+        },
+        OptionSpec {
+            name: "verbose".into(),
+            description: "Verbose".into(),
+            takes_value: false,
+        },
+    ];
+    let _group = root.plugin(GroupPlugin, vec![print]).await.unwrap();
+    let parsed = parse(
+        &root,
+        &["--print", "hello", "--model", "acme/one", "--verbose"],
+    )
+    .unwrap();
+    assert_eq!(parsed.intent.positionals["prompt"], "hello");
+    assert_eq!(
+        parsed.intent.options["model"],
+        OptionValue::Text("acme/one".into())
+    );
+    assert_eq!(parsed.intent.options["verbose"], OptionValue::Present);
+    let parsed = parse(&root, &["--print", "hello"]).unwrap();
+    assert!(parsed.intent.options.is_empty());
 }

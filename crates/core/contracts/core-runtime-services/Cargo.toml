@@ -57,3 +57,6 @@
 
 [ "dependencies"."agent-runtime-contracts" ]
 "workspace" = true
+
+[ "dependencies"."model-access-contracts" ]
+"workspace" = true

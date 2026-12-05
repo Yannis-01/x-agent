@@ -32,7 +32,12 @@ async fn retiring_scheduler_delivers_stop_and_waits_for_the_persisted_tail() {
         )
         .await
         .unwrap();
-    let service = ctx.get::<SchedulerService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .get::<SchedulerService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     let (_parent, signal) = watch::channel(false);
     let lock = Arc::new(tempfile::tempfile().unwrap());
     service.start((), signal.clone(), lock.clone()).unwrap();
@@ -64,13 +69,22 @@ async fn timeout_leaves_the_instance_lock_with_the_live_tail() {
         .spawn(PreparedPlugin::prepare(SchedulerPlugin::new(), (launcher, Duration::ZERO)).unwrap())
         .await
         .unwrap();
-    let service = ctx.get::<SchedulerService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx.get::<SchedulerService>().unwrap();
     let (_parent, signal) = watch::channel(false);
     let lock = Arc::new(tempfile::tempfile().unwrap());
     let live = Arc::downgrade(&lock);
-    service.start((), signal, lock).unwrap();
+    service
+        .call(|service, _| service.start((), signal, lock))
+        .unwrap()
+        .unwrap();
 
-    assert!(matches!(service.drain().await, Err(DrainError::TimedOut)));
+    assert!(matches!(
+        service
+            .call_async(|service, _| async move { service.drain().await })
+            .await
+            .unwrap(),
+        Err(DrainError::TimedOut)
+    ));
     assert!(live.upgrade().is_some());
     let report = fiber.dispose().await.unwrap();
     assert_eq!(report.cleanup_failures.len(), 1);

@@ -1,7 +1,7 @@
 //! 模拟 SQLite 已完成提交，运行时尚未看到当前修订。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use cordis_rs::{PreparedPlugin, Runtime};
 
 const YAML: &str = "rate_limit: { token_bucket_capacity: 2 }";
@@ -30,7 +30,15 @@ async fn retired_profile_service_rejects_reads_and_new_durable_updates() {
     )
     .unwrap();
     let fiber = ctx.spawn(prepared).await.unwrap();
-    profile.bind_service(ctx.get::<ProfileService>().unwrap().trace(ctx.clone()).original().clone()).unwrap();
+    profile
+        .bind_service(
+            ctx.get::<ProfileService>()
+                .unwrap()
+                .trace(ctx.clone())
+                .original()
+                .clone(),
+        )
+        .unwrap();
     assert_eq!(profile.read().unwrap()["revision"], 1);
     let preview = profile.change(command(None)).unwrap();
     let confirm = command(Some(

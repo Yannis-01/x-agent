@@ -1,16 +1,91 @@
-use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
-use codeagent_plugin_model_custom::{CustomModelPlugin, CustomModelPluginConfig, CustomSettings};
-use cordis_plugin_sdk::Runtime;
-use core_contracts::{CallContext, KernelMessage, KernelModelRequest, ModelAction, ModelChunk};
+use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway, LlmRuntimePlugin};
+use codeagent_plugin_model_custom::{
+    CustomModelPlugin, CustomModelPluginConfig, CustomSettings, ProviderRegistration,
+};
+use cordis_plugin_sdk::{Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use core_contracts::{
+    CallContext, CustomModelGateway, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
+    ModelAdapterIdentity, ModelChunk, ModelChunkStream, ModelContentBlock, ModelListFuture,
+    ModelRef, ModelReply, ModelStreamHeader, ModelUsage, TextProviderIdentity,
+};
+use core_runtime_services::llm::LlmRuntimeService;
 use futures_util::StreamExt;
-use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::inference::{
+    AdapterCall, AdapterMessage, CallParams, CallPurpose, CancellationToken, Chunk, ContentBlock,
+    MessageContent, Role, StopReason,
+};
+use model_providers_contracts::model_defaults::SettingsModelGateway;
 use std::{
-    env, fs,
+    env, fs, io,
     sync::Arc,
     time::{Duration, Instant},
 };
 use tokio::runtime::Handle;
 use zeroize::Zeroizing;
+
+const FIXTURE_MODEL: &str = "org/fixture";
+const FIXTURE_USAGE: ModelUsage = ModelUsage {
+    input_tokens: 5,
+    output_tokens: 2,
+    cached_input_tokens: 1,
+    cost_micros: 3,
+};
+const PROMPT: &str = "Reply with only the word Hello.";
+
+#[tokio::test]
+async fn settings_model_streams_through_published_service() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("settings.json");
+    fs::write(
+        &path,
+        br#"{"enterprise":{"providers":{"fixture":{
+            "protocol":"openai-chat","apiBaseUrl":"https://fixture.invalid/v1",
+            "apiKey":"fixture-key","mainModel":"org/fixture"
+        }}}}"#,
+    )
+    .unwrap();
+    let settings = CustomSettings::parse(Some(&fs::read(path).unwrap()), None).unwrap();
+    let (model, registrations) = settings
+        .prepare_chat(|url, key| {
+            assert_eq!(url, "https://fixture.invalid/v1");
+            assert_eq!(key, "fixture-key");
+            Ok(Arc::new(FixtureAdapter))
+        })
+        .unwrap()
+        .unwrap();
+    assert_eq!(model.provider_id, "fixture");
+    assert_eq!(model.model_id, FIXTURE_MODEL);
+
+    let chunks = stream_registered_model(model, registrations).await;
+    let [
+        Chunk::BlockStart(header),
+        Chunk::TextDelta {
+            block_index: 0,
+            text: first,
+        },
+        Chunk::TextDelta {
+            block_index: 0,
+            text: second,
+        },
+        Chunk::BlockCompleted {
+            block_index: 0,
+            block,
+        },
+        Chunk::Usage(usage),
+        Chunk::Finish(Ok(reply)),
+    ] = chunks.as_slice()
+    else {
+        panic!("unexpected chunks: {chunks:?}");
+    };
+    assert_eq!(header.model_request_id.as_deref(), Some("fixture-request"));
+    assert_eq!(header.resolved_model_id, FIXTURE_MODEL);
+    assert_eq!((first.as_str(), second.as_str()), ("Hel", "lo"));
+    assert!(matches!(block, ContentBlock::Text { text, .. } if text == "Hello"));
+    assert_eq!(*usage, FIXTURE_USAGE);
+    assert_eq!(reply.usage, FIXTURE_USAGE);
+    assert_eq!(reply.finish, StopReason::EndTurn);
+    assert_eq!(reply.content.as_slice(), std::slice::from_ref(block));
+}
 
 #[tokio::test]
 #[ignore = "sends a real model request using the explicitly supplied settings file"]
@@ -52,6 +127,36 @@ async fn live_settings_bind_and_dispatch_model() {
         .unwrap_or_else(|_| panic!("could not prepare HTTPS model registrations"))
         .expect("no eligible Settings provider");
 
+    let chunks = stream_registered_model(model, registrations).await;
+    let (finish, progress) = chunks.split_last().expect("model stream is empty");
+    let Chunk::Finish(result) = finish else {
+        panic!("model stream ended without a terminal chunk");
+    };
+    let reply = result.as_ref().unwrap_or_else(|failure| {
+        panic!("model stream failed: {}", failure.to_public_error().code)
+    });
+    assert!(
+        progress
+            .iter()
+            .any(|chunk| matches!(chunk, Chunk::TextDelta { text, .. } if !text.trim().is_empty()))
+    );
+    assert!(
+        reply.content.iter().any(
+            |block| matches!(block, ContentBlock::Text { text, .. } if !text.trim().is_empty())
+        )
+    );
+    assert!(reply.usage.output_tokens > 0);
+    assert!(
+        progress
+            .iter()
+            .any(|chunk| matches!(chunk, Chunk::Usage(usage) if *usage == reply.usage))
+    );
+}
+
+async fn stream_registered_model(
+    model: ModelRef,
+    registrations: Vec<ProviderRegistration>,
+) -> Vec<Chunk> {
     let runtime = Runtime::new(Handle::current());
     let context = runtime.context();
     let owner = codeagent_plugin_cac_llm::Factory
@@ -65,54 +170,112 @@ async fn live_settings_bind_and_dispatch_model() {
         )
         .await
         .expect("could not mount custom model plugin");
-    let models = context.get::<LlmRuntime>().unwrap();
-    let mut prepared = models
-        .call(|runtime, _| runtime.bind_model(&model))
-        .expect("could not access LlmRuntime")
-        .expect("could not prepare model call");
-    let messages = [KernelMessage::User(
-        "Reply with only the word Hello.".into(),
-    )];
-    let mut stream = prepared
-        .dispatch_chunks(
-            KernelModelRequest {
-                messages: &messages,
-                remaining_tokens: 256,
-                remaining_cost_micros: 100_000,
-            },
+    let service = context.plugin(LlmRuntimePlugin, ()).await.unwrap();
+    let published = context
+        .reflect()
+        .get::<LlmRuntimeService>(ServiceVisibility::Published)
+        .unwrap()
+        .expect("LlmRuntimeService was not published");
+    let llm = published
+        .bind(
             CallContext::new(
-                "live-settings-test".into(),
-                "live-settings-test".into(),
+                "settings-test".into(),
+                "settings-test".into(),
                 Instant::now() + Duration::from_secs(30),
-                "live-settings-test".into(),
+                "settings-test".into(),
             ),
+            None,
         )
-        .expect("could not start model stream");
-    let mut saw_text = false;
-    let mut saw_finish = false;
-    while let Some(chunk) = stream.next().await {
-        assert!(!saw_finish, "received a chunk after the final result");
-        match chunk {
-            ModelChunk::TextDelta { text, .. } => saw_text |= !text.trim().is_empty(),
-            ModelChunk::Finish(result) => {
-                let reply = result.unwrap_or_else(|failure| {
-                    panic!("model stream failed: {}", failure.category.code())
-                });
-                assert!(
-                    matches!(reply.action, ModelAction::Final(text) if !text.trim().is_empty())
-                );
-                assert!(reply.usage.output_tokens > 0);
-                saw_finish = true;
-            }
-            _ => {}
-        }
-    }
-    assert!(
-        saw_text && saw_finish,
-        "stream must emit text and finish successfully"
-    );
-    drop(stream);
-    drop(prepared);
+        .expect("could not bind LlmRuntimeService");
+    let prepared = llm.prepare_call(None, None).await.unwrap();
+    assert_eq!(prepared.model_info.model, model);
+    let mut params = CallParams::default();
+    params.max_tokens = Some(256);
+    let chunks = prepared
+        .stream(AdapterCall {
+            messages: vec![AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text(PROMPT.into()),
+            }],
+            system: Vec::new(),
+            tools: Vec::new(),
+            params,
+            metadata: Default::default(),
+            purpose: CallPurpose::Primary,
+            budget: None,
+            task_budget: None,
+            signal: CancellationToken::new(),
+        })
+        .collect()
+        .await;
+    drop(llm);
+    assert!(service.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(custom.dispose().await.unwrap().cleanup_failures.is_empty());
     assert!(owner.dispose().await.unwrap().cleanup_failures.is_empty());
+    chunks
+}
+
+struct FixtureAdapter;
+
+impl SettingsModelGateway for FixtureAdapter {}
+
+impl CustomModelGateway for FixtureAdapter {
+    fn list_models(&self) -> ModelListFuture<'_> {
+        panic!("settings supply the fixture model")
+    }
+
+    fn model_adapter(&self, id: &str) -> io::Result<Arc<dyn ModelAdapter>> {
+        assert_eq!(id, FIXTURE_MODEL);
+        Ok(Arc::new(Self))
+    }
+}
+
+impl ModelAdapter for FixtureAdapter {
+    fn identity(&self) -> ModelAdapterIdentity {
+        ModelAdapterIdentity {
+            approval: Some(TextProviderIdentity {
+                plugin_id: "fixture.provider".into(),
+                plugin_version: "1".into(),
+                config_digest: [0; 32],
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn protocol_profile(&self) -> Option<&str> {
+        Some("openai-chat")
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        _: CallContext,
+    ) -> ModelChunkStream<'a> {
+        assert!(matches!(request.messages, [KernelMessage::User(text)] if text == PROMPT));
+        Box::pin(futures_util::stream::iter([
+            ModelChunk::BlockStart(ModelStreamHeader {
+                message_id: Some("fixture-request".into()),
+                model_id: Some(FIXTURE_MODEL.into()),
+            }),
+            ModelChunk::TextDelta {
+                block_index: 0,
+                text: "Hel".into(),
+            },
+            ModelChunk::TextDelta {
+                block_index: 0,
+                text: "lo".into(),
+            },
+            ModelChunk::BlockCompleted {
+                block_index: 0,
+                block: ModelContentBlock::Text {
+                    text: "Hello".into(),
+                },
+                validated_usage: Some(FIXTURE_USAGE),
+            },
+            ModelChunk::Finish(Ok(ModelReply {
+                action: ModelAction::Final("Hello".into()),
+                usage: FIXTURE_USAGE,
+            })),
+        ]))
+    }
 }

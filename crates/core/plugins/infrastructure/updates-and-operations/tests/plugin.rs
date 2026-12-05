@@ -54,7 +54,12 @@ async fn maintenance_control_uses_real_ports_and_closes_old_write_admission_on_r
         snapshot_schema: "codeagent.snapshot.v1".into(),
     };
     let activation = Factory.activate(&ctx, ControlPlugin, config).await.unwrap();
-    let control = ctx.get::<MaintenanceControl>().unwrap().trace(ctx.clone()).original().clone();
+    // Retain a value snapshot to test the backend after Cordis withdrawal.
+    let control = ctx
+        .get::<MaintenanceControl>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
     assert!(control.is_active());
     drop(control.admit().unwrap());
     let foreign = agent_runtime_activity::DetachedWrites::default();
@@ -104,7 +109,12 @@ async fn update_facade_retires_with_its_provider_generation() {
         .activate(&ctx, ReleaseQueryPlugin::new(shutdown), config)
         .await
         .unwrap();
-    let facade = ctx.get::<UpdateFacadeService>().unwrap().trace(ctx.clone()).original().clone();
+    let facade = ctx
+        .get::<UpdateFacadeService>()
+        .unwrap()
+        .trace(ctx.clone())
+        .original()
+        .clone();
     assert!(facade.check_update().await.unwrap().offer.is_none());
     assert!(facade.check_version_access().await.unwrap().accessible);
 

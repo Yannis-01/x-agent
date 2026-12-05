@@ -319,3 +319,46 @@ async fn sdv_permission_asked_agent_fields() {
     }
     owner.dispose().await.unwrap();
 }
+
+/// SDV for the SDK field shapes of permission.asked.
+/// # Brief
+/// metadata is always an object and carries the agreed danger fields; tool only carries messageID and
+/// callID, and is absent when the request has neither.
+#[tokio::test]
+async fn sdv_permission_asked_uses_sdk_field_shapes() {
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let (asked_log, asked_sink) = log::<PermissionAskedProperties>();
+    listen::<_, PermissionAsked>(&root, "log-asked-shapes", asked_sink).await;
+    let (_owner, m) = support::permission_approval::mount(
+        &root,
+        Arc::new(TestClock::default()),
+        codeagent_plugin_permission_approval::ApprovalLimits::default(),
+    )
+    .await;
+    // 展示详情不是对象：metadata 仍然是对象。
+    let mut r = request("shape");
+    r.presentation.details = json!("not an object");
+    m.create_permission_ask(r).await.unwrap();
+    let asked = take(&asked_log);
+    assert_eq!(asked[0].tool, None);
+    let metadata = asked[0]
+        .metadata
+        .as_object()
+        .expect("metadata is an object");
+    assert_eq!(metadata.get("is_danger"), Some(&json!(false)));
+    // 有工具调用信息时，tool 只包含 messageID 和 callID。
+    let mut r = request("shape-2");
+    r.presentation.details = json!({
+        "tool": "Bash",
+        "call_id": "call-9",
+        "tool_call": { "callID": "call-9", "messageID": "message-9", "extra": "dropped" },
+    });
+    m.create_permission_ask(r).await.unwrap();
+    let asked = take(&asked_log);
+    let tool = asked[0].tool.clone().expect("tool is present");
+    assert_eq!(
+        tool,
+        json!({ "messageID": "message-9", "callID": "call-9" })
+    );
+}

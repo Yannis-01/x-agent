@@ -8,6 +8,19 @@ use serde_json::json;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use support::*;
 
+fn allowing(scope: ScopeKey, id: ToolPolicyId, runs: Arc<AtomicUsize>) -> ToolBeforePolicyConfig {
+    let counter = runs.clone();
+    ToolBeforePolicyConfig {
+        id,
+        scope,
+        priority: 0,
+        middleware: vec![],
+        evaluator: Arc::new(move |_| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(PreToolDecision::Allow) })
+        }),
+    }
+}
 struct CaptureBefore;
 struct BeforeConfig {
     policy: ToolBeforePolicyConfig,
@@ -33,19 +46,6 @@ impl Plugin for CaptureBefore {
     ) -> Result<(), Self::ApplyError> {
         install(context, &c.policy).await?;
         Ok(())
-    }
-}
-fn allowing(scope: ScopeKey, id: ToolPolicyId, runs: Arc<AtomicUsize>) -> ToolBeforePolicyConfig {
-    let counter = runs.clone();
-    ToolBeforePolicyConfig {
-        id,
-        scope,
-        priority: 0,
-        middleware: vec![],
-        evaluator: Arc::new(move |_| {
-            counter.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(PreToolDecision::Allow) })
-        }),
     }
 }
 async fn mount(f: &Fixture, id: ToolPolicyId, runs: Arc<AtomicUsize>) -> FiberHandle {

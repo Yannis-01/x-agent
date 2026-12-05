@@ -54,7 +54,7 @@ async fn injection_decision_drops_empty_and_duplicate_attachments() {
         .attachments
         .write_attachment_messages(
             &session,
-            &ModelId("m".into()),
+            &crate::support::model_ref("m"),
             &[
                 text_attachment(AttachmentType::File, ""),
                 text_attachment(AttachmentType::File, "a"),
@@ -88,7 +88,7 @@ async fn budget_drops_attachments_that_do_not_fit() {
         .attachments
         .write_attachment_messages(
             &session,
-            &ModelId("m".into()),
+            &crate::support::model_ref("m"),
             &[
                 text_attachment(AttachmentType::File, "a"),
                 text_attachment(AttachmentType::File, "b"),

@@ -130,31 +130,34 @@ async fn explicit_opt_in_exports_three_signals_to_loopback_collector() {
         .unwrap()
         .unwrap()
         .unwrap();
-    tracing::subscriber::with_default(subscriber(Some(&providers), std::io::sink), || {
-        tracing::warn!(detail = "sensitive-marker", "untrusted_detail");
-        tracing::error!(target: LOCAL_SECURITY_TARGET, severity = "P0", "fixture emergency");
-        tracing::warn!(
-            target: LOCAL_WORKER_DEPENDENCY_TARGET,
-            missing_optional_services = 1,
-            "worker_optional_dependencies_degraded"
-        );
-        tracing::warn!(
-            target: LOCAL_WASI_DEPENDENCY_TARGET,
-            parent: None,
-            missing_optional_services = 2,
-            "wasi_optional_dependencies_degraded"
-        );
-        let request = tracing::info_span!(target: TARGET, "http.request", status_code = 500);
-        request.in_scope(|| {
-            tracing::warn!(target: TARGET, status_code = 500, "http_request_failed");
-            let turn = turn_span(false);
-            let expected = trace_id(&turn).unwrap();
-            turn.in_scope(|| {
-                let component = component_span(Component::WorkerTool);
-                assert_eq!(trace_id(&component).as_deref(), Some(expected.as_str()));
+    tracing::subscriber::with_default(
+        subscriber(Some(&providers), std::io::sink, std::io::sink),
+        || {
+            tracing::warn!(detail = "sensitive-marker", "untrusted_detail");
+            tracing::error!(target: LOCAL_SECURITY_TARGET, severity = "P0", "fixture emergency");
+            tracing::warn!(
+                target: LOCAL_WORKER_DEPENDENCY_TARGET,
+                missing_optional_services = 1,
+                "worker_optional_dependencies_degraded"
+            );
+            tracing::warn!(
+                target: LOCAL_WASI_DEPENDENCY_TARGET,
+                parent: None,
+                missing_optional_services = 2,
+                "wasi_optional_dependencies_degraded"
+            );
+            let request = tracing::info_span!(target: TARGET, "http.request", status_code = 500);
+            request.in_scope(|| {
+                tracing::warn!(target: TARGET, status_code = 500, "http_request_failed");
+                let turn = turn_span(false);
+                let expected = trace_id(&turn).unwrap();
+                turn.in_scope(|| {
+                    let component = component_span(Component::WorkerTool);
+                    assert_eq!(trace_id(&component).as_deref(), Some(expected.as_str()));
+                });
             });
-        });
-    });
+        },
+    );
     let counter = providers
         .metrics
         .meter("codeagent")

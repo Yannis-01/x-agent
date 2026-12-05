@@ -108,7 +108,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 51), (Version::V2, 82)] {
+    for (version, operation_count) in [(Version::V1, 57), (Version::V2, 82)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(
@@ -240,7 +240,10 @@ fn default_export_excludes_internal_contracts_and_preserves_explicit_additions()
     for version in [Version::V1, Version::V2] {
         let public = export_openapi(version).unwrap();
         assert_eq!(
-            version.contracts().filter(|c| ids.contains(c.id)).count(),
+            version
+                .contracts()
+                .filter(|c| c.visibility == "internal")
+                .count(),
             if version == Version::V2 { 98 } else { 0 }
         );
         assert!(

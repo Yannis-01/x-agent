@@ -159,13 +159,33 @@ impl Plugin for TitleModifier {
     }
 }
 
-async fn mount_all(
+pub(super) async fn mount_all(
     dir: &Path,
     config: SessionConfig,
+) -> (Runtime, Vec<FiberHandle>, Arc<Mutex<Vec<String>>>) {
+    mount_all_with_http(dir, config, None).await
+}
+
+/// 同 [`mount_all`]，可选择先挂载记录路由的假 HTTP 服务，用于验证插件注册的端点。
+pub(super) async fn mount_all_with_http(
+    dir: &Path,
+    config: SessionConfig,
+    http: Option<support::http::RecordedRoutes>,
 ) -> (Runtime, Vec<FiberHandle>, Arc<Mutex<Vec<String>>>) {
     let runtime = Runtime::new(Handle::current());
     let ctx = runtime.context();
     let mut fibers = Vec::new();
+    if let Some(routes) = http {
+        fibers.push(
+            ctx.spawn(PreparedPlugin::prepare(
+                support::http::FakeHttpPlugin { routes },
+                (),
+            )
+            .unwrap())
+            .await
+            .unwrap(),
+        );
+    }
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(Transcript::new(), ()).unwrap())
             .await

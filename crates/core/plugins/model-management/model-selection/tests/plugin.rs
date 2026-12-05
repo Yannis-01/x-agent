@@ -164,30 +164,30 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         )
         .await
         .unwrap();
-    let selector = context
-        .reflect()
-        .get::<ModelSelector>(ServiceVisibility::Published)
-        .unwrap()
+    let selector = context.get::<ModelSelector>().unwrap();
+    selector
+        .call(|selector, _| {
+            assert_eq!(
+                selector.default_preference(OWNER).unwrap(),
+                Some(alternative.clone())
+            );
+            assert_eq!(selector.initial_model(OWNER).unwrap(), default);
+            assert_eq!(
+                selector.restore_default("before", OWNER),
+                Err(ModelSelectionError::ModelUnavailable)
+            );
+            assert_eq!(
+                selector.set_default(OWNER, Some(&alternative)),
+                Err(ModelSelectionError::ModelUnavailable)
+            );
+            assert_eq!(
+                selector.current("switched", OWNER).unwrap().model,
+                alternative
+            );
+            assert_eq!(selector.current("before", OWNER).unwrap().model, default);
+            assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
+        })
         .unwrap();
-    assert_eq!(
-        selector.default_preference(OWNER).unwrap(),
-        Some(alternative.clone())
-    );
-    assert_eq!(selector.initial_model(OWNER).unwrap(), default);
-    assert_eq!(
-        selector.restore_default("before", OWNER),
-        Err(ModelSelectionError::ModelUnavailable)
-    );
-    assert_eq!(
-        selector.set_default(OWNER, Some(&alternative)),
-        Err(ModelSelectionError::ModelUnavailable)
-    );
-    assert_eq!(
-        selector.current("switched", OWNER).unwrap().model,
-        alternative
-    );
-    assert_eq!(selector.current("before", OWNER).unwrap().model, default);
-    assert_eq!(selector.current("after", OWNER).unwrap().model, alternative);
     fiber.dispose().await.unwrap();
 }
 
@@ -251,6 +251,7 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         )
         .await
         .unwrap();
+    // The paused backend write must outlive Cordis withdrawal so its own commit fence is tested.
     let old_selector = context
         .reflect()
         .get::<ModelSelector>(ServiceVisibility::Published)
@@ -278,19 +279,23 @@ async fn write_validating_during_retirement_cannot_overwrite_the_next_generation
         )
         .await
         .unwrap();
-    let selector = context
-        .reflect()
-        .get::<ModelSelector>(ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let selector = context.get::<ModelSelector>().unwrap();
     selector
-        .select_for_session("session", OWNER, &next)
+        .call(|selector, _| selector.select_for_session("session", OWNER, &next))
+        .unwrap()
         .unwrap();
     resume.send(()).unwrap();
     assert_eq!(
         pending.await.unwrap(),
         Err(ModelSelectionError::Unavailable)
     );
-    assert_eq!(selector.current("session", OWNER).unwrap().model, next);
+    assert_eq!(
+        selector
+            .call(|selector, _| selector.current("session", OWNER))
+            .unwrap()
+            .unwrap()
+            .model,
+        next
+    );
     new.dispose().await.unwrap();
 }

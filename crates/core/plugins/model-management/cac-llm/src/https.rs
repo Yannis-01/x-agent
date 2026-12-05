@@ -6,8 +6,7 @@ use cac_codec_openai::streaming::UsageMode;
 use core_contracts::{
     CallContext, CustomModelGateway, ErrorCategory, KernelModelProvider, KernelModelRequest,
     Modality, ModelAdapter, ModelAdapterIdentity, ModelCapabilities, ModelChunk, ModelChunkStream,
-    ModelFailure, ModelFailureDetail, ModelListFuture, ModelReply, TextOperation,
-    TextProviderIdentity,
+    ModelFailure, ModelFailureDetail, ModelListFuture, ModelReply, TextProviderIdentity,
 };
 use futures_util::StreamExt;
 use http::{HeaderMap, HeaderName, HeaderValue, Request, Uri, header};
@@ -28,7 +27,6 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tool_execution_contracts::services::{TEXT_OPERATIONS, TextToolCatalog, text_tool_name};
 
 mod dispatch;
 mod registry;
@@ -103,44 +101,9 @@ pub struct HttpsModelProvider {
     codec: Arc<RegisteredCodec>,
     codecs: Option<HttpsCodecRegistry>,
     format: ResponseFormat,
-    tools: Arc<[TextOperation]>,
-    tool_catalog: Arc<TextToolCatalog>,
 }
 
 impl HttpsModelProvider {
-    pub fn new(endpoint: &str, model: String, bearer: &str) -> io::Result<Self> {
-        let endpoint = parse_endpoint(endpoint)?;
-        validate_model_id(&model)?;
-        let bearer = parse_bearer(bearer)?;
-        Ok(Self {
-            client: https_client()?,
-            endpoint,
-            base: None,
-            model,
-            bearer,
-            request_options: Arc::default(),
-            disable_thinking: false,
-            defaults: ModelDefaults::default(),
-            configured_output_limit: None,
-            usage_mode: UsageMode::Strict,
-            profile: HttpsModelProtocol::OpenAiChat.profile().into(),
-            codec: Arc::new(HttpsModelProtocol::OpenAiChat.registered(
-                model_access_contracts::inference::ProtocolProfile::openai_chat(),
-                UsageMode::Strict,
-            )),
-            codecs: None,
-            format: ResponseFormat::EventStream,
-            tools: Arc::new([]),
-            tool_catalog: Arc::new(TextToolCatalog::default()),
-        })
-    }
-
-    /// 仅由宿主为支持此字段的接入启用。不同配置生成不同的 Turn 绑定。
-    pub fn with_thinking_disabled(mut self) -> Self {
-        self.disable_thinking = true;
-        self
-    }
-
     #[cfg(test)]
     fn request(
         &self,
@@ -293,13 +256,6 @@ impl HttpsModelProvider {
         if matches!(self.format, ResponseFormat::Json) {
             digest.update(b"\0non-streaming");
         }
-        if !self.tools.is_empty() {
-            digest.update(b"\0authorized-text-tools\0");
-            for operation in self.tools.iter().copied() {
-                digest.update(text_tool_name(operation).as_bytes());
-                digest.update(b"\0");
-            }
-        }
         TextProviderIdentity {
             plugin_id: "codeagent.provider.https-text".into(),
             plugin_version: env!("CARGO_PKG_VERSION").into(),
@@ -312,7 +268,7 @@ impl ModelAdapter for HttpsModelProvider {
     fn identity(&self) -> ModelAdapterIdentity {
         let identity = self.provider_identity();
         ModelAdapterIdentity {
-            text: self.tools.is_empty().then(|| identity.clone()),
+            text: Some(identity.clone()),
             approval: Some(identity),
             pins_dispatch_configuration: true,
         }
@@ -347,6 +303,15 @@ impl ModelAdapter for HttpsModelProvider {
         self.preflight_call(self.codec.codec.as_ref(), request, context, self.format)
     }
 
+    fn stream_structured(
+        &self,
+        call: model_access_contracts::inference::AdapterCall,
+        context: CallContext,
+        remaining_tokens: u64,
+    ) -> Result<model_access_contracts::inference::ChunkStream, ErrorCategory> {
+        Ok(self.structured_stream(call, context, remaining_tokens))
+    }
+
     fn stream<'a>(
         &'a self,
         request: KernelModelRequest<'a>,
@@ -371,7 +336,7 @@ impl KernelModelProvider for HttpsModelProvider {
     }
 
     fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
-        self.tools.is_empty().then(|| self.provider_identity())
+        Some(self.provider_identity())
     }
 
     fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
@@ -415,9 +380,6 @@ pub struct HttpsModelGateway {
     profile: Arc<str>,
     codec: Arc<RegisteredCodec>,
     codecs: HttpsCodecRegistry,
-    format: ResponseFormat,
-    tools: Arc<[TextOperation]>,
-    tool_catalog: Arc<TextToolCatalog>,
 }
 
 impl HttpsModelGateway {
@@ -466,9 +428,6 @@ impl HttpsModelGateway {
             profile: profile.into(),
             codec,
             codecs: codecs.clone(),
-            format: ResponseFormat::EventStream,
-            tools: Arc::new([]),
-            tool_catalog: Arc::new(TextToolCatalog::default()),
         })
     }
 
@@ -493,30 +452,6 @@ impl HttpsModelGateway {
             top_p,
         });
         Ok(self)
-    }
-
-    /// 选择注册后模型适配器实际使用的传输模式。
-    pub fn with_streaming(mut self, streaming: bool) -> Self {
-        self.format = if streaming {
-            ResponseFormat::EventStream
-        } else {
-            ResponseFormat::Json
-        };
-        self
-    }
-
-    /// 只有受信任宿主可以声明固定操作。工具执行仍走宿主的权限门禁。
-    pub fn with_text_tools(
-        mut self,
-        tools: &[TextOperation],
-        catalog: Arc<TextToolCatalog>,
-    ) -> Self {
-        self.tools = TEXT_OPERATIONS
-            .into_iter()
-            .filter(|operation| tools.contains(operation))
-            .collect();
-        self.tool_catalog = catalog;
-        self
     }
 
     pub async fn list_models(&self) -> io::Result<Vec<String>> {
@@ -550,9 +485,7 @@ impl HttpsModelGateway {
             profile: self.profile.clone(),
             codec: self.codec.clone(),
             codecs: Some(self.codecs.clone()),
-            format: self.format,
-            tools: self.tools.clone(),
-            tool_catalog: self.tool_catalog.clone(),
+            format: ResponseFormat::EventStream,
         })
     }
 
@@ -702,15 +635,6 @@ pub(super) fn invalid_gateway_url() -> io::Error {
         io::ErrorKind::InvalidInput,
         "model gateway base URL must be an absolute HTTPS URL with no user info or query",
     )
-}
-
-fn parse_endpoint(endpoint: &str) -> io::Result<Uri> {
-    parse_https_uri(endpoint)
-        .filter(|uri| uri.path() != "/")
-        .ok_or_else(|| io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "model endpoint must be an absolute HTTPS URL with a path and no user info or query",
-        ))
 }
 
 fn parse_https_uri(endpoint: &str) -> Option<Uri> {

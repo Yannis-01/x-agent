@@ -3,8 +3,10 @@
 //! 启动模块负责验证环境和装配依赖，服务模块负责接纳请求和排空。
 //! 监听地址与实例锁由 LocalService 持有，后台工作按需要共享对应的租约。
 
+use context_management_contracts::session::service::SessionService;
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
+use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
@@ -65,6 +67,7 @@ mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
+pub(crate) use runtime_plugins::ToolAssembly;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
 mod session_recovery;
@@ -111,6 +114,10 @@ pub struct LocalService {
     instance_lock: Arc<File>,
     platform_login: Option<platform_login::PlatformLoginMount>,
     runtime: BuiltinRuntime,
+    // The subprocess host owns the native worker pool. Its executor view only
+    // holds a Weak reference, so the owner must outlive the tool plugins.
+    #[allow(dead_code)]
+    subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     pub(crate) resident_sdk: bool,
     sdk_ready: bool,
     transport: Transport,
@@ -226,11 +233,21 @@ impl LocalService {
         self.artifact_gateway.clone()
     }
 
-    /// 获取当前 Cordis 代次发布的对话服务，可提交输入并等待实例报告。
-    pub fn agent_runtime(
-        &self,
-    ) -> io::Result<Arc<codeagent_plugin_agent_runtime::v2::runtime::AgentRuntime>> {
+    /// 获取当前 Cordis 代次发布的对话 Runtime；业务入口由 `AgentRuntimeApi` 提供。
+    pub fn agent_runtime(&self) -> io::Result<Arc<AgentRuntimeService>> {
         self.runtime.service().map_err(io::Error::other)
+    }
+
+    /// 当前 Cordis 上下文；无头模式在运行前按名字现取尚未挂载的服务。
+    pub(crate) fn cordis_context(&self) -> cordis_rs::Context {
+        self.runtime.context()
+    }
+
+    pub(crate) fn session_service(&self) -> io::Result<cordis_rs::ServiceRef<SessionService>> {
+        self.runtime
+            .context()
+            .get::<SessionService>()
+            .map_err(io::Error::other)
     }
 
     /// Mount a trusted plugin whose service dependencies are declared through Cordis.

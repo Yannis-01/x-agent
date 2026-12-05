@@ -22,7 +22,7 @@ use crate::model_provider_http::ProviderManagement;
 use crate::{ServerState, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
-use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin};
+use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin};
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     SettingsPaths, storage::FileTarget,
@@ -33,6 +33,7 @@ use codeagent_plugin_model_custom::{
 };
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use core_contracts::ModelRef;
+use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::services::LlmRuntime;
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
@@ -336,11 +337,25 @@ impl LocalService {
                 return Err(error);
             }
         };
+        let llm_runtime_service = match self
+            .runtime
+            .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin, ())
+            .await
+        {
+            Ok(service) => service,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
+        super::runtime_plugins::mount_agent_runtime(&mut self.runtime).await?;
         let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
+        self.state.bind_llm_runtime_service(llm_runtime_service);
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {
@@ -359,10 +374,13 @@ impl LocalService {
 
     /// 停止接收新请求，结束长连接并等待已经接收的请求完成。
     pub async fn serve_until(
-        self,
+        mut self,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()> {
         self.require_no_wasi_routes()?;
+        if !self.maintenance {
+            super::runtime_plugins::mount_agent_runtime(&mut self.runtime).await?;
+        }
         self.serve(stop, None).await
     }
 
@@ -423,6 +441,7 @@ impl LocalService {
         let checkpoint_key = self.checkpoint_key.take();
         let wasi_memory = self.wasi_memory.take();
         bind_static_provider_admission(&mut self.state, &provider, is_provider_active);
+        super::runtime_plugins::mount_agent_runtime(&mut self.runtime).await?;
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {

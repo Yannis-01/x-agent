@@ -1,40 +1,46 @@
-//! 一个 Run 独占的执行上下文，保存当前轮工作数据、历史、预算和清理监听器。
+//! 一个 Run 独占的执行上下文，保存当前轮工作数据、历史和预算。
 
-use super::CleanupListener;
+use super::StopState;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
-use std::sync::Arc;
-use tokio::time::Instant;
+use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
+use std::sync::{Arc, Mutex};
+
+/// 本轮摘要及阶段之间传递的内部数据。
+#[derive(Default)]
+pub(super) struct CurrentTurn {
+    pub(super) summary: TurnSummary,
+    pub(super) request: Option<AdapterCall>,
+    pub(super) model_content: Vec<ContentBlock>,
+    pub(super) tool_calls: Vec<ContentBlock>,
+}
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
     /// 本次 Run 的固定输入：五级身份、prompt、共享实例上下文及独立取消令牌。
     pub(super) input: LoopInput,
-    /// 正在累积的终态报告；outcome、用量、错误、续推记录和清理结果都汇总于此。
+    /// 正在累积的终态报告；outcome、用量、错误和续推记录都汇总于此。
     pub(super) report: LoopReport,
-    /// 当前未结算 Turn 的摘要，结算后克隆进 report.turns。
-    pub(super) current: TurnSummary,
-    /// 本轮遇到可恢复错误（上下文超限、瞬时故障），允许扩展续推重试；
-    /// 若最终没有扩展续推，结算时升级为 fatal。
-    pub(super) recoverable: bool,
-    /// 遇到不可恢复错误；后续阶段与续推停止，但已开启的 Turn 仍走完 Finalize 与 TurnEnd。
-    pub(super) fatal: bool,
-    /// 扩展登记的清理监听器；取消或 Run 结束时统一等待，结果写入 report.cleanup。
-    pub(super) cleanup: Vec<Arc<dyn CleanupListener>>,
+    pub(super) current_turn: CurrentTurn,
+    /// 本次运行的停止状态；句柄登记中断，引擎登记停止、失败和重试记录。
+    pub(super) stop: Arc<Mutex<StopState>>,
     /// 本次 Run 的预算配置；轮数、token 与工具调用计数按 Run 独立累计。
     pub(super) limits: LoopLimits,
-    /// 按 max_duration 算出的绝对时限；到达时触发协作取消并记录 MaxDuration。
-    pub(super) deadline: Option<Instant>,
     /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
     pub(super) usage_unknown: bool,
     /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
     pub(super) history: Vec<LoopTurn>,
-    /// 交给扩展读写的数据：本轮工作数据 `turn` 与跨轮共享的扩展数据 `extras`。
-    /// 契约类型定义在 `core-contracts`，Waterfall 各边界的监听方都拿到它。
+    /// Initial session messages plus the current user input.
+    pub(super) request_messages: Option<Vec<AdapterMessage>>,
+    pub(super) user_input_persisted: bool,
+    /// Run 内已结算轮次的模型消息，供后续请求复用。
+    pub(super) model_history: Vec<AdapterMessage>,
+    /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
     pub payload: LoopPayload,
 }
 impl LoopContext {
-    pub(super) fn new(input: LoopInput, limits: LoopLimits) -> Self {
+    /// 为一次运行创建上下文；停止状态由句柄提供，句柄和引擎共享同一个对象。
+    pub(super) fn new(input: LoopInput, limits: LoopLimits, stop: Arc<Mutex<StopState>>) -> Self {
         let report = LoopReport::completed(
             input.runtime_id.clone(),
             input.session_id.clone(),
@@ -42,22 +48,28 @@ impl LoopContext {
             input.submission_id.clone(),
             input.run_id.clone(),
         );
-        let deadline = limits
-            .max_duration
-            .and_then(|duration| Instant::now().checked_add(duration));
+        let payload = LoopPayload {
+            agent_context: input.agent_context.clone(),
+            ..Default::default()
+        };
         Self {
             input,
             report,
             limits,
-            deadline,
             history: Vec::new(),
-            payload: Default::default(),
-            current: Default::default(),
-            fatal: false,
-            recoverable: false,
-            cleanup: Vec::new(),
+            request_messages: None,
+            user_input_persisted: false,
+            model_history: Vec::new(),
+            payload,
+            current_turn: CurrentTurn::default(),
+            stop,
             usage_unknown: false,
         }
+    }
+    /// 为测试创建一个使用独立停止状态的上下文。
+    #[cfg(test)]
+    pub(super) fn for_test(input: LoopInput, limits: LoopLimits) -> Self {
+        Self::new(input, limits, Arc::new(Mutex::new(StopState::new())))
     }
     /// 获取本次提交的原始输入，续推 Turn 继续关联该输入。
     pub fn prompt(&self) -> &Prompt {
@@ -75,7 +87,7 @@ impl LoopContext {
     pub fn is_cancelled(&self) -> bool {
         self.input.cancellation.is_cancelled()
     }
-    /// 等待显式取消或时限触发，中断正在等待的扩展操作。
+    /// 等待 Run 收到取消信号。
     pub async fn cancelled(&self) {
         self.input.cancellation.cancelled().await;
     }
@@ -95,24 +107,25 @@ impl LoopContext {
     pub fn history(&self) -> &[LoopTurn] {
         &self.history
     }
-    /// 返回已记录的首个停止原因，供后续阶段沿用。
-    pub fn stop_reason(&self) -> Option<&StopReason> {
-        self.report.stop_reason.as_ref()
+    /// 返回已登记的首个停止原因；被中断时它不代表运行的最终结果。
+    pub fn stop_reason(&self) -> Option<StopReason> {
+        self.stop.lock().unwrap().stop_reason().cloned()
     }
-    pub(super) fn skip_reason(&self) -> SkipReason {
-        if let Some(reason) = &self.report.stop_reason {
-            SkipReason::Stopped(reason.clone())
-        } else if self.input.cancellation.is_cancelled() {
-            SkipReason::Cancelled
-        } else {
-            SkipReason::PriorError(
-                self.current
-                    .errors
-                    .last()
-                    .expect("phase blocked by an error")
-                    .reason,
-            )
-        }
+    /// 返回本次运行共享的停止状态对象；测试用它直接设置停止状态。
+    #[cfg(test)]
+    pub(super) fn stop_state(&self) -> Arc<Mutex<StopState>> {
+        Arc::clone(&self.stop)
+    }
+    /// 返回是否不能再执行后续阶段或开启下一轮。
+    ///
+    /// 除了停止状态，还要看取消令牌：句柄创建之前由 Runtime 直接触发的取消
+    /// 不会经过停止状态对象。
+    pub(super) fn blocked(&self) -> bool {
+        self.input.cancellation.is_cancelled() || self.stop.lock().unwrap().blocked()
+    }
+    /// 返回本轮的最后一个错误；本轮没有出错时为空。
+    pub(super) fn turn_error(&self) -> Option<&LoopError> {
+        self.current_turn.summary.errors.last()
     }
     /// 获取已结束 Turn 的审计摘要。
     pub fn turns(&self) -> &[TurnSummary] {
@@ -120,30 +133,17 @@ impl LoopContext {
     }
     /// 查看当前 Turn 的提交事实、用量、阶段与错误。
     pub fn current_turn(&self) -> &TurnSummary {
-        &self.current
-    }
-    /// 登记本 Run 取消时必须等待的清理操作。
-    pub fn register_cleanup(&mut self, listener: Arc<dyn CleanupListener>) {
-        self.cleanup.push(listener)
+        &self.current_turn.summary
     }
     /// 由扩展请求在下一控制检查处停止，并保留提出原因。
     pub fn request_stop(&mut self, reason: impl Into<String>) {
         self.stop(StopReason::Requested(reason.into()))
     }
-    pub(super) fn record_cleanup(&mut self, report: CleanupReport) {
-        self.report.errors.extend(report.errors.iter().cloned());
-        self.report.cleanup = report;
-    }
+    /// 向停止状态登记一个停止原因；已有停止原因时保留先登记的那个。
     pub(super) fn stop(&mut self, reason: StopReason) {
-        self.report.stop_reason.get_or_insert(reason);
+        self.stop.lock().unwrap().stop(reason);
     }
-    pub(super) fn stopped(&mut self) -> bool {
-        if self.deadline.is_some_and(|d| Instant::now() >= d) {
-            self.stop(StopReason::MaxDuration);
-            self.input.cancellation.cancel();
-        }
-        self.input.cancellation.is_cancelled() || self.report.stop_reason.is_some()
-    }
+    /// 检查是否允许开启下一轮；达到轮数或续推次数上限时登记对应的停止原因。
     pub(super) fn allow_turn(&mut self) -> bool {
         let n = self.turns().len();
         let reason = if self
@@ -167,15 +167,17 @@ impl LoopContext {
         if n > 0 {
             self.check_model_budget();
         }
-        !self.stopped()
+        !self.blocked()
     }
     pub(super) fn open_turn(&mut self) {
         self.payload.turn = LoopTurn::default();
-        self.current = TurnSummary {
-            turn_id: TurnId::new(format!("{}/{}", self.input.run_id, self.turns().len() + 1)),
+        self.current_turn = CurrentTurn {
+            summary: TurnSummary {
+                turn_id: TurnId::new(format!("{}/{}", self.input.run_id, self.turns().len() + 1)),
+                ..Default::default()
+            },
             ..Default::default()
         };
-        self.recoverable = false;
         if let Some(last) = self.report.continuation_history.last_mut() {
             last.started_next_turn = true;
         }
@@ -187,11 +189,9 @@ impl LoopContext {
         message: String,
     ) {
         let error = LoopError {
-            turn_id: (!matches!(
-                phase,
-                ErrorPhase::LoopStart | ErrorPhase::LoopEnd | ErrorPhase::Cleanup
-            ) && !self.current.turn_id.is_empty())
-            .then(|| self.current.turn_id.clone()),
+            turn_id: (!matches!(phase, ErrorPhase::LoopStart | ErrorPhase::LoopEnd)
+                && !self.current_turn.summary.turn_id.is_empty())
+            .then(|| self.current_turn.summary.turn_id.clone()),
             phase,
             reason,
             message,
@@ -201,12 +201,12 @@ impl LoopContext {
             ),
         };
         if error.turn_id.is_some() && phase != ErrorPhase::Continuation {
-            self.current.errors.push(error.clone());
+            self.current_turn.summary.errors.push(error.clone());
         }
         self.report.errors.push(error);
     }
     pub(super) fn add_usage(&mut self, usage: &UsageSummary) {
-        for sum in [&mut self.current.usage, &mut self.report.usage] {
+        for sum in [&mut self.current_turn.summary.usage, &mut self.report.usage] {
             sum.prompt_tokens = sum.prompt_tokens.saturating_add(usage.prompt_tokens);
             sum.completion_tokens = sum
                 .completion_tokens
@@ -214,9 +214,9 @@ impl LoopContext {
         }
     }
     pub(super) fn record_model_usage(&mut self, submitted: bool, usage: Option<&UsageSummary>) {
-        self.current.model_submitted = submitted;
+        self.current_turn.summary.model_submitted = submitted;
         if submitted {
-            self.current.usage.model_requests = 1;
+            self.current_turn.summary.usage.model_requests = 1;
             self.report.usage.model_requests = self.report.usage.model_requests.saturating_add(1);
             self.usage_unknown |= usage.is_none();
         }
@@ -224,10 +224,16 @@ impl LoopContext {
             self.add_usage(usage);
         }
     }
+    /// 检查 token 预算；用量未知或达到上限时登记对应的停止原因。
+    ///
+    /// 用量未知是模型请求没有报告用量造成的。本轮出错时它不作为停止原因登记，
+    /// 否则会把一次失败的运行报告成预算停止；是否允许重试由 decide_after_error 判断。
     pub(super) fn check_model_budget(&mut self) {
         let usage = &self.report.usage;
         if self.usage_unknown {
-            self.stop(StopReason::UnknownUsage);
+            if self.current_turn.summary.errors.is_empty() {
+                self.stop(StopReason::UnknownUsage);
+            }
         } else if self
             .limits
             .max_tokens
@@ -245,11 +251,10 @@ impl LoopContext {
         {
             self.stop(StopReason::MaxToolCalls);
         }
-        self.stopped();
     }
     pub(super) fn record_continuation(&mut self, next: Continuation) {
         self.report.continuation_history.push(ContinuationRecord {
-            turn_id: self.current.turn_id.clone(),
+            turn_id: self.current_turn.summary.turn_id.clone(),
             source: next.source,
             reason: next.reason,
             is_continue: next.is_continue,

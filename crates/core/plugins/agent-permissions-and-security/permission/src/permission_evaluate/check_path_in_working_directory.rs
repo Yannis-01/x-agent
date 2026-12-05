@@ -19,6 +19,21 @@ impl WorkingDirectories {
         }
     }
 
+    /// 路径相对其所在允许目录的部分；路径不在任何允许目录内时返回 None。
+    /// 只有工作目录以下的路径段参与点文件检查，目录本身或其上级目录带点不算。
+    pub fn relative_to_working_directory(&self, path: &Path) -> Option<PathBuf> {
+        let path = normalize_path(path);
+        self.directories
+            .iter()
+            .filter(|directory| path.starts_with(directory))
+            .map(|directory| path.strip_prefix(directory).ok().map(Path::to_path_buf))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|mut prefixes| {
+                prefixes.sort_by_key(|relative| std::cmp::Reverse(relative.components().count()));
+                prefixes.into_iter().next()
+            })
+    }
+
     /// 判断路径是否在任一允许目录内，按路径段逐段比较，不使用字符串前缀。
     pub fn is_path_in_working_directory(&self, path: &Path) -> bool {
         let path = normalize_path(path);
@@ -50,6 +65,12 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     for component in resolved.components() {
         match component {
             Component::CurDir => {}
+            // 目标不存在时无法解析真实路径，这里按路径段去掉 ..：回到上一段，没有上一段时保留。
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(component.as_os_str());
+                }
+            }
             other => normalized.push(other.as_os_str()),
         }
     }

@@ -1,175 +1,245 @@
-//! 公共业务阶段按钩子、事件、控制检查和适配器调用的协议运行。
+//! 各业务阶段共用的执行骨架：钩子、事件和业务调用的顺序。
 
-use super::*;
+use super::{LoopContext, LoopEngine, LoopPhaseHook, LoopPhaseWaterfall, LoopStage, log::TurnLog};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopErrorReason, Phase, PhaseRecord, PhaseResult, SkipReason,
+};
+use futures_util::future::BoxFuture;
 
-impl<C: ContextAssemblyDelegate, M: ModelRequestDelegate, T: ToolExecutionDelegate>
-    EngineFactory<C, M, T>
-{
-    /// 包围一次阶段处理器调用，记录被跳过、失败或完成的事实。
-    pub(super) async fn execute_phase(&self, phase: Phase, ctx: &mut LoopContext) -> bool {
-        for ext in &self.extensions {
-            if ctx.stopped() {
-                break;
-            }
-            if let Err(e) = ext.before(phase, ctx).await {
-                ctx.record_error(phase.into(), LoopErrorReason::BeforeHook, e);
-                ctx.fatal = true;
-                break;
-            }
-        }
-        if let Err(e) = self.waterfall.before(phase, ctx).await {
-            ctx.record_error(phase.into(), LoopErrorReason::BeforeHook, e);
-            ctx.fatal = true;
-        }
-        if !self.event(LoopEvent::Before(phase), ctx).await {
-            ctx.fatal = true;
-        }
-        if phase == Phase::ModelRequest {
-            ctx.check_model_budget();
-        }
-        let mut result = PhaseResult::NotExecuted;
-        if !ctx.fatal && !ctx.stopped() {
-            match self.handler(phase, ctx).await {
-                Ok(executed) => {
-                    if executed {
-                        result = PhaseResult::Completed
-                    }
-                }
-                Err((reason, e)) => {
-                    result = PhaseResult::Failed;
-                    ctx.record_error(phase.into(), reason, e);
-                    if !ctx.recoverable && !ctx.stopped() {
-                        ctx.fatal = true;
-                    }
-                }
-            }
-        }
-        ctx.current.phases.push(PhaseRecord {
-            phase,
-            result,
-            skipped: (result == PhaseResult::NotExecuted).then(|| ctx.skip_reason()),
-        });
-        for ext in &self.extensions {
-            if let Err(e) = ext.after(phase, result, ctx).await {
-                ctx.record_error(phase.into(), LoopErrorReason::AfterHook, e);
-                ctx.fatal = true;
-            }
-        }
-        if let Err(e) = self.waterfall.after(phase, result, ctx).await {
-            ctx.record_error(phase.into(), LoopErrorReason::AfterHook, e);
-            ctx.fatal = true;
-        }
-        if !self.event(LoopEvent::After(phase), ctx).await {
-            ctx.fatal = true;
-        }
-        result == PhaseResult::Completed && !ctx.fatal && !ctx.stopped()
+/// 一个阶段的业务调用结果：成功，或携带错误原因和说明的失败。
+type HandlerResult = Result<(), (LoopErrorReason, String)>;
+
+/// 一个阶段的业务调用：接收引擎和上下文，异步返回业务结果。
+/// 上下文的借用只持续到这次调用结束。
+type PhaseHandler<'a> = BoxFuture<'a, HandlerResult>;
+
+/// 构造阶段业务调用的函数：借用引擎和上下文，返回装箱的业务调用。
+type PhaseHandlerFactory = for<'a> fn(&'a LoopEngine, &'a mut LoopContext) -> PhaseHandler<'a>;
+
+impl LoopEngine {
+    /// 执行上下文装配阶段。
+    pub(super) async fn run_context_assembly(&self, ctx: &mut LoopContext) {
+        self.run_phase(ctx, Phase::ContextAssembly, |engine, ctx| {
+            Box::pin(engine.context_assembly(ctx))
+        })
+        .await;
     }
 
-    /// 分派到对应服务并处理阶段专属数据，调用前后分别核对预算和提交事实。
-    async fn handler(
-        &self,
-        phase: Phase,
-        ctx: &mut LoopContext,
-    ) -> Result<bool, (LoopErrorReason, String)> {
-        let cancel = ctx.input.cancellation.clone();
-        let run_id = ctx.input.run_id.clone();
-        match phase {
-            Phase::ContextAssembly => {
-                let input = ContextAssemblyInput {
-                    run_id,
-                    history: ctx.history.clone(),
-                    prompt: ctx.input.prompt.clone(),
-                    context: ctx.input.agent_context.as_ref().clone(),
-                };
-                let out = self
-                    .context
-                    .execute_context_assembly(input, cancel)
-                    .await
-                    .map_err(|e| match e {
-                        ContextAssemblyError::Cancelled => {
-                            (LoopErrorReason::Cancelled, "cancelled".into())
-                        }
-                        ContextAssemblyError::Failed(m) => (LoopErrorReason::HandlerFailed, m),
-                    })?;
-                ctx.payload.turn.messages = out.messages;
-                ctx.add_usage(&out.usage);
+    /// 执行模型请求阶段；提交请求之前先检查 token 预算。
+    pub(super) async fn run_llm_request(&self, ctx: &mut LoopContext) {
+        ctx.check_model_budget();
+        self.run_phase(ctx, Phase::ModelRequest, |engine, ctx| {
+            Box::pin(engine.llm_request(ctx))
+        })
+        .await;
+    }
+
+    /// 执行本轮模型返回的工具调用。
+    pub(super) async fn run_tool_execution(&self, ctx: &mut LoopContext) {
+        self.run_phase(ctx, Phase::ToolExecution, |engine, ctx| {
+            Box::pin(async move {
+                engine.tool_execution(ctx).await;
+                Ok(())
+            })
+        })
+        .await;
+    }
+
+    /// 模型未返回工具调用时，只记录阶段结果；前后仍然留下阶段日志。
+    pub(super) fn skip_tool_execution(&self, ctx: &mut LoopContext) {
+        self.log_phase_started(ctx, Phase::ToolExecution);
+        self.record_phase(
+            ctx,
+            Phase::ToolExecution,
+            PhaseResult::NotExecuted,
+            self.skip_reason(ctx),
+        );
+        self.log_phase_finished(ctx, Phase::ToolExecution);
+        self.emit_phase_result(ctx);
+    }
+
+    /// 所有阶段共用的执行顺序。
+    ///
+    /// 已经停止或本轮已有错误时，阶段记为未执行并直接返回，不调用任何钩子。
+    /// 否则依次执行：前置扩展、前置 waterfall、阶段开始事件、业务调用、
+    /// 后置扩展、后置 waterfall、阶段结果事件。
+    async fn run_phase(&self, ctx: &mut LoopContext, phase: Phase, handler: PhaseHandlerFactory) {
+        self.log_phase_started(ctx, phase);
+        if let Some(skipped) = self.skip_reason(ctx) {
+            self.record_phase(ctx, phase, PhaseResult::NotExecuted, Some(skipped));
+            self.log_phase_finished(ctx, phase);
+            self.emit_phase_result(ctx);
+            return;
+        }
+
+        for ext in &self.extensions {
+            if ctx.blocked() {
+                break;
             }
-            Phase::ModelRequest => {
-                let input = ModelRequestInput {
-                    run_id,
-                    messages: ctx.payload.turn.messages.clone(),
-                    context: ctx.input.agent_context.as_ref().clone(),
-                };
-                let out = self
-                    .model
-                    .execute_model_request(input, cancel)
-                    .await
-                    .map_err(|failure| {
-                        ctx.record_model_usage(failure.submitted, failure.usage.as_ref());
-                        let e = failure.error;
-                        ctx.recoverable = matches!(
-                            e,
-                            ModelRequestError::ContextLimitExceeded(_)
-                                | ModelRequestError::Transient(_)
-                        );
-                        match e {
-                            ModelRequestError::Cancelled => {
-                                (LoopErrorReason::Cancelled, "cancelled".into())
-                            }
-                            ModelRequestError::ContextLimitExceeded(m) => {
-                                (LoopErrorReason::ContextLimitExceeded, m)
-                            }
-                            ModelRequestError::Transient(m) => (LoopErrorReason::Transient, m),
-                            ModelRequestError::InvalidRequest(m) => {
-                                (LoopErrorReason::InvalidRequest, m)
-                            }
-                            ModelRequestError::Failed(m) => (LoopErrorReason::HandlerFailed, m),
-                        }
-                    })?;
-                ctx.record_model_usage(out.submitted, Some(&out.usage));
-                ctx.usage_unknown |= out.usage_unknown;
-                ctx.payload.turn.model_response = out.response;
-                ctx.payload.turn.tool_calls = out.tool_calls;
-            }
-            Phase::ToolExecution => {
-                let count = u32::try_from(ctx.payload.turn.tool_calls.len()).map_err(|_| {
-                    (
-                        LoopErrorReason::HandlerFailed,
-                        "tool batch too large".into(),
-                    )
-                })?;
-                let total = ctx.report.usage.tool_calls.saturating_add(count);
-                if ctx.limits.max_tool_calls.is_some_and(|limit| total > limit) {
-                    ctx.stop(StopReason::MaxToolCalls);
-                    return Ok(false);
-                }
-                let input = ToolExecutionInput {
-                    run_id,
-                    tool_calls: ctx.payload.turn.tool_calls.clone(),
-                };
-                ctx.current.tools_submitted = count;
-                ctx.current.usage.tool_calls = count;
-                ctx.report.usage.tool_calls = total;
-                let out = self
-                    .tools
-                    .execute_tool_execution(input, cancel)
-                    .await
-                    .map_err(|e| match e {
-                        ToolExecutionError::Cancelled => {
-                            (LoopErrorReason::Cancelled, "cancelled".into())
-                        }
-                        ToolExecutionError::Failed(m) => (LoopErrorReason::HandlerFailed, m),
-                    })?;
-                if out.results.len() != count as usize {
-                    return Err((
-                        LoopErrorReason::HandlerFailed,
-                        "tool result count differs from submitted calls".into(),
-                    ));
-                }
-                ctx.payload.turn.tool_results = out.results;
-                ctx.add_usage(&out.usage);
+            if let Err(error) = ext.before(phase, ctx).await {
+                ctx.record_error(phase.into(), LoopErrorReason::BeforeHook, error);
+                break;
             }
         }
-        Ok(true)
+        self.run_phase_waterfall(ctx, phase, None).await;
+        self.emit_stage(ctx, LoopStage::Before(phase));
+
+        // 前置钩子可能已经让运行停止，或者让本轮出错；这时不执行业务。
+        let (result, skipped) = match self.skip_reason(ctx) {
+            Some(skipped) => (PhaseResult::NotExecuted, Some(skipped)),
+            None => {
+                let result = match handler(self, ctx).await {
+                    Ok(()) => PhaseResult::Completed,
+                    Err((reason, error)) => {
+                        ctx.record_error(phase.into(), reason, error);
+                        PhaseResult::Failed
+                    }
+                };
+                (result, None)
+            }
+        };
+        self.record_phase(ctx, phase, result, skipped);
+        self.log_phase_finished(ctx, phase);
+
+        for ext in &self.extensions {
+            if let Err(error) = ext.after(phase, result, ctx).await {
+                ctx.record_error(phase.into(), LoopErrorReason::AfterHook, error);
+            }
+        }
+        self.run_phase_waterfall(ctx, phase, Some(result)).await;
+        self.emit_phase_result(ctx);
+    }
+
+    /// 记录一个阶段开始：阶段名、轮次标识和当前轮次的摘要。
+    fn log_phase_started(&self, ctx: &LoopContext, phase: Phase) {
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            phase = ?phase,
+            turn_id = %ctx.current_turn.summary.turn_id,
+            current_turn = %TurnLog { ctx },
+            "phase_started"
+        );
+    }
+
+    /// 记录一个阶段结束：在开始日志的内容之外，附上这个阶段的结果和跳过原因。
+    fn log_phase_finished(&self, ctx: &LoopContext, phase: Phase) {
+        let record = ctx
+            .current_turn
+            .summary
+            .phases
+            .last()
+            .filter(|record| record.phase == phase);
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            phase = ?phase,
+            turn_id = %ctx.current_turn.summary.turn_id,
+            result = ?record.map(|record| record.result),
+            skipped = ?record.and_then(|record| record.skipped.clone()),
+            current_turn = %TurnLog { ctx },
+            "phase_finished"
+        );
+    }
+
+    /// 把阶段结果写入本轮记录；阶段没有执行业务时额外记录原因。
+    fn record_phase(
+        &self,
+        ctx: &mut LoopContext,
+        phase: Phase,
+        result: PhaseResult,
+        skipped: Option<SkipReason>,
+    ) {
+        ctx.current_turn.summary.phases.push(PhaseRecord {
+            phase,
+            result,
+            skipped,
+        });
+    }
+
+    /// 执行阶段 waterfall：返回后读取停止信号，再处理它报告的错误。
+    ///
+    /// 先读停止信号再处理错误：监听器可能既要求停止又返回错误，此时按它要求的停止处理。
+    async fn run_phase_waterfall(
+        &self,
+        ctx: &mut LoopContext,
+        phase: Phase,
+        result: Option<PhaseResult>,
+    ) {
+        let outcome = self.phase_waterfall(ctx, phase, result).await;
+        self.take_stop_signal(ctx);
+        if let Err(error) = outcome {
+            let reason = match result {
+                None => LoopErrorReason::BeforeHook,
+                Some(_) => LoopErrorReason::AfterHook,
+            };
+            ctx.record_error(phase.into(), reason, error);
+        }
+    }
+
+    /// 返回阶段不执行业务的原因；可以执行时返回空。
+    ///
+    /// 已经停止时按停止状态说明原因；本轮已有错误时说明是前面的错误导致的。
+    fn skip_reason(&self, ctx: &LoopContext) -> Option<SkipReason> {
+        let state = ctx.stop.lock().unwrap();
+        if state.interrupted() {
+            return Some(SkipReason::Cancelled);
+        }
+        if let Some(reason) = state.stop_reason() {
+            return Some(SkipReason::Stopped(reason.clone()));
+        }
+        ctx.turn_error()
+            .map(|error| SkipReason::PriorError(error.reason))
+    }
+
+    async fn phase_waterfall(
+        &self,
+        ctx: &mut LoopContext,
+        phase: Phase,
+        result: Option<PhaseResult>,
+    ) -> Result<(), String> {
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return Ok(());
+        };
+        let args = LoopPhaseHook {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.run_id().clone(),
+            turn_id: ctx.current_turn.summary.turn_id.clone(),
+            phase,
+            result,
+            payload: ctx.payload.clone(),
+        };
+        ctx.payload = plugin_ctx
+            .waterfall::<LoopPhaseWaterfall, _, _>(args, |args| async move { Ok(args.payload) })
+            .await
+            .map_err(|error| error.to_string())?;
+        Ok(())
+    }
+
+    fn emit_phase_result(&self, ctx: &LoopContext) {
+        let record = ctx
+            .current_turn
+            .summary
+            .phases
+            .last()
+            .expect("phase result was recorded");
+        let error = ctx
+            .current_turn
+            .summary
+            .errors
+            .iter()
+            .find(|error| error.phase == record.phase.into())
+            .map(|error| error.reason);
+        self.emit_stage(
+            ctx,
+            LoopStage::After {
+                phase: record.phase,
+                result: record.result,
+                skipped: record.skipped.clone(),
+                error,
+                tool_call_count: (record.phase == Phase::ModelRequest
+                    && record.result == PhaseResult::Completed
+                    && ctx.current_turn.summary.model_submitted)
+                    .then_some(ctx.current_turn.tool_calls.len()),
+            },
+        );
     }
 }

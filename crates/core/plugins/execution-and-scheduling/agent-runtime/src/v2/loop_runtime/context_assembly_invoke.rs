@@ -1,0 +1,186 @@
+use super::{LoopContext, LoopEngine, git_bash};
+use crate::v2::session_context::session_context;
+use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use context_management_contracts::{
+    SessionId,
+    context::{ContextApi, RequestContext, ViewError, service::ContextService},
+    pending_deps::QuerySource,
+};
+use cordis_plugin_sdk::ServiceLookupError;
+use core_contracts::ModelRef;
+use model_access_contracts::inference::{
+    AdapterCall, AdapterMessage, CallParams, CallPurpose, ContentBlock, MessageContent, Role, SystemBlock,
+};
+
+impl LoopEngine {
+    pub(super) async fn context_assembly(
+        &self,
+        ctx: &mut LoopContext,
+    ) -> Result<(), (LoopErrorReason, String)> {
+        let session_id = &ctx.input.session_id;
+        let agent = &ctx.input.agent_context;
+        let signal = ctx.input.cancellation.clone();
+        let query_source = if agent.parent_agent_id.is_some() {
+            "subagent"
+        } else {
+            "main"
+        };
+        // 未指定模型时传空模型；请求上下文仍按会话装配，模型相关段落由下游按未知模型处理。
+        let model = agent
+            .model
+            .as_ref()
+            .map(|model| ModelRef {
+                provider_id: model.provider.clone(),
+                model_id: model.model.clone(),
+            })
+            .unwrap_or_else(|| ModelRef {
+                provider_id: String::new(),
+                model_id: String::new(),
+            });
+        let snapshot = tokio::select! {
+            biased;
+            () = signal.cancelled() => return Err((LoopErrorReason::Cancelled, "cancelled".into())),
+            result = self.lookup_request_context(
+                session_id, model, QuerySource(query_source.into()),
+            ) => result?,
+        };
+        let (mut messages, system, mut tools) = if let Some(snapshot) = snapshot {
+            (snapshot.messages, snapshot.system, snapshot.tools)
+        } else {
+            let system = (!agent.system_prompt.is_empty())
+                .then(|| SystemBlock {
+                    text: agent.system_prompt.clone(),
+                    cache_control: None,
+                })
+                .into_iter()
+                .collect();
+            (Vec::new(), system, Vec::new())
+        };
+        tools.retain(|tool| tool.name != git_bash::NAME);
+        tools.push(git_bash::definition());
+        let messages = ctx.request_messages.get_or_insert_with(|| {
+            if messages.is_empty() && let Some(history) = &self.conversation_history {
+                messages.extend(history.messages(session_id));
+            }
+            let prompt = &ctx.input.prompt.text;
+            let has_input = ctx.user_input_persisted && messages.last().is_some_and(|message| {
+                message.role == Role::User && match &message.content {
+                    MessageContent::Text(text) => text == prompt,
+                    MessageContent::Blocks(blocks) => matches!(
+                        blocks.as_slice(), [ContentBlock::Text { text, .. }] if text == prompt
+                    ),
+                }
+            });
+            if !has_input {
+                messages.push(AdapterMessage {
+                    role: Role::User,
+                    content: MessageContent::Text(prompt.clone()),
+                });
+            }
+            remove_incomplete_tools(&mut messages);
+            messages
+        });
+        let messages = messages.iter().chain(&ctx.model_history).cloned().collect();
+        let mut metadata = model_access_contracts::inference::CallMetadata::default();
+        metadata.query_source = Some(query_source.into());
+        let mut params = CallParams::default();
+        params.max_tokens = agent
+            .model
+            .as_ref()
+            .and_then(|model| model.max_tokens)
+            .map(|n| u32::try_from(n).unwrap_or(u32::MAX));
+        ctx.current_turn.request = Some(AdapterCall {
+            messages,
+            system,
+            tools,
+            metadata,
+            signal,
+            params,
+            purpose: CallPurpose::Primary,
+            budget: None,
+            task_budget: None,
+        });
+        Ok(())
+    }
+
+    async fn lookup_request_context(
+        &self,
+        session_id: &SessionId,
+        model: ModelRef,
+        query_source: QuerySource,
+    ) -> Result<Option<RequestContext>, (LoopErrorReason, String)> {
+        let Some(plugin_ctx) = &self.plugin_ctx else {
+            return Ok(None);
+        };
+        let service = match plugin_ctx.get::<ContextService>() {
+            Ok(service) => service,
+            Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {
+                return Ok(None);
+            }
+            Err(error) => return Err((LoopErrorReason::HandlerFailed, error.to_string())),
+        };
+        service
+            .call_async(|service, _| async move {
+                request_context(service.api.as_ref(), session_id, model, query_source).await
+            })
+            .await
+            .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
+            .map(Some)
+            .map_err(context_error)
+    }
+}
+
+async fn request_context(
+    api: &dyn ContextApi,
+    session_id: &SessionId,
+    model: ModelRef,
+    query_source: QuerySource,
+) -> Result<RequestContext, ViewError> {
+    session_context(api, session_id)
+        .await?
+        .get_request_context(session_id, None, model, query_source)
+        .await
+}
+
+fn context_error(error: ViewError) -> (LoopErrorReason, String) {
+    let message = match error {
+        ViewError::SessionAlreadyExists => "session context already exists",
+        ViewError::SessionNotFound => "session context not found",
+        ViewError::InvalidRevision => "invalid session context revision",
+        ViewError::Internal(_) => "session context unavailable",
+    };
+    (LoopErrorReason::HandlerFailed, message.into())
+}
+
+/// Keep complete historical exchanges, when the transcript contains unfinished tool calls.
+fn remove_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
+    let mut complete = std::collections::HashSet::new();
+    let mut pending = Vec::new();
+    for message in messages.iter() {
+        match &message.content {
+            MessageContent::Blocks(blocks) => {
+                for block in blocks {
+                    match block {
+                        ContentBlock::ToolUse { id, .. } => pending.push(id),
+                        ContentBlock::ToolResult { tool_use_id, .. } if pending.contains(&tool_use_id) => {
+                            complete.insert(tool_use_id.clone());
+                        }
+                        _ => pending.clear(),
+                    }
+                }
+            }
+            MessageContent::Text(_) => pending.clear(),
+        }
+    }
+    messages.retain_mut(|message| match &mut message.content {
+        MessageContent::Blocks(blocks) => {
+            blocks.retain(|block| match block {
+                ContentBlock::ToolUse { id, .. } => complete.contains(id),
+                ContentBlock::ToolResult { tool_use_id, .. } => complete.contains(tool_use_id),
+                _ => true,
+            });
+            !blocks.is_empty()
+        }
+        MessageContent::Text(_) => true,
+    });
+}

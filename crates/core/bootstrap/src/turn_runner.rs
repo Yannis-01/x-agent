@@ -22,7 +22,6 @@ mod claim;
 mod context;
 mod models;
 mod provider_pin;
-mod runtime;
 #[cfg(test)]
 #[path = "../tests/unit/turn_runner/tests.rs"]
 mod tests;
@@ -108,20 +107,11 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         context: KernelContext,
         shutdown: &watch::Receiver<bool>,
     ) -> Result<TurnRunOutcome, TurnRunnerError> {
-        runtime::run_persistent(
+        self.run_active_checked(
             state,
-            &turn.session_id,
             &turn.turn_id,
             context,
-            async |context| {
-                self.run_active_checked(
-                    state,
-                    &turn.turn_id,
-                    context,
-                    Some((turn.state_version, shutdown)),
-                )
-                .await
-            },
+            Some((turn.state_version, shutdown)),
         )
         .await
     }
@@ -388,27 +378,18 @@ impl<'a, P: KernelModelProvider, G: KernelTextGateway> TurnRunner<'a, P, G> {
         authorization
             .require_matches(checkpoint)
             .map_err(|_| TurnRunnerError::PinnedRouteUnavailable)?;
-        runtime::run_persistent(
+        self.run_checked_approval(
             state,
-            &turn.session_id,
-            &turn.turn_id,
-            context,
-            async |context| {
-                self.run_checked_approval(
-                    state,
-                    ResumeRequest {
-                        state: state.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        approval_id: checkpoint.approval_id().clone(),
-                        waiting_version: version,
-                        context,
-                        key,
-                        original: None,
-                        authorization: Some(authorization),
-                        shutdown: Some(shutdown),
-                    },
-                )
-                .await
+            ResumeRequest {
+                state: state.clone(),
+                turn_id: turn.turn_id.clone(),
+                approval_id: checkpoint.approval_id().clone(),
+                waiting_version: version,
+                context,
+                key,
+                original: None,
+                authorization: Some(authorization),
+                shutdown: Some(shutdown),
             },
         )
         .await

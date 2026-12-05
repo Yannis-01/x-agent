@@ -86,9 +86,13 @@ async fn check_upgrade(shutdown: Shutdown) {
         .await
         .unwrap();
     server.ready().await.unwrap();
-    let http = ctx.get::<HttpServerService>().unwrap().trace(ctx.clone()).original().clone();
-    let addr = http.0.local_addr().unwrap();
-    let (registrar, mount) = http.0.registrar().unwrap();
+    let http = ctx
+        .get::<HttpServerService>()
+        .unwrap()
+        .call(|service, _| service.0.clone())
+        .unwrap();
+    let addr = http.local_addr().unwrap();
+    let (registrar, mount) = http.registrar().unwrap();
     let started = Arc::new(Notify::new());
     let dropped = Arc::new(Notify::new());
     let route = Arc::new(
@@ -104,17 +108,16 @@ async fn check_upgrade(shutdown: Shutdown) {
     );
     mount.bind(&route);
     route.ready().await.unwrap();
-    let app = http.0.clone().with_plugin_routes(Router::new());
+    let app = http.clone().with_plugin_routes(Router::new());
     let (stop, stopped) = oneshot::channel::<()>();
     let serving = tokio::spawn(async move {
-        http.0
-            .serve(
-                app,
-                Box::pin(async {
-                    let _ = stopped.await;
-                }),
-            )
-            .await
+        http.serve(
+            app,
+            Box::pin(async {
+                let _ = stopped.await;
+            }),
+        )
+        .await
     });
     let mut stream = TcpStream::connect(addr).await.unwrap();
     stream.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();

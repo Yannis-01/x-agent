@@ -1,9 +1,5 @@
 //! 工具门禁通过真实运行时代次保持权限路径和撤回行为。
 
-#[path = "support/lookup.rs"]
-mod lookup;
-use lookup::lookup_service;
-
 use codeagent_plugin_tool_runtime::{ToolGatewayPlugin, ToolGatewayService};
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{
@@ -77,8 +73,8 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
     let preparation =
         PreparedPlugin::prepare(ToolGatewayPlugin::new(), ApprovedOnly(calls.clone()));
     let fiber = context.spawn(preparation.unwrap()).await.unwrap();
-    let gateway = lookup_service::<ToolGatewayService>(&context).unwrap();
-    let bound = gateway.as_ref().clone();
+    let gateway = context.get::<ToolGatewayService>().unwrap();
+    let bound = gateway.call(|service, _| service.clone()).unwrap();
     let call = TextToolCall {
         call_id: "call".into(),
         operation: TextOperation::SaveArtifact,
@@ -90,7 +86,10 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Instant::now() + Duration::from_secs(5),
         "owner".into(),
     );
-    let budget = Budget { used_tool_calls: 1, ..Budget::new(2, 1) };
+    let budget = Budget {
+        used_tool_calls: 1,
+        ..Budget::new(2, 1)
+    };
 
     assert_eq!(
         bound
@@ -125,11 +124,16 @@ async fn gateway_forwards_bound_approval_and_rejects_new_calls_after_restart() {
         Err(ErrorCategory::Unavailable),
     ));
     assert_eq!(calls.load(Ordering::Relaxed), 2);
-    let current = lookup_service::<ToolGatewayService>(&context).unwrap();
+    let current = context.get::<ToolGatewayService>().unwrap();
     assert!(matches!(
         current
-            .invoke_for_turn(&call, Some(&approved), invocation, 7, budget)
+            .call_async(|gateway, _| async move {
+                gateway
+                    .invoke_for_turn(&call, Some(&approved), invocation, 7, budget)
+                    .await
+            })
             .await
+            .unwrap()
             .unwrap(),
         TextToolOutcome::Completed(_),
     ));

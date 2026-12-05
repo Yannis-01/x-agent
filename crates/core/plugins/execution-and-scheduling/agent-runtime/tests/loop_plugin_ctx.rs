@@ -1,0 +1,376 @@
+//! 验证 Loop 通过 Cordis 查找服务、发送通知和执行 Waterfall。
+
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopFactory, LoopHandle, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall,
+    LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+};
+use codeagent_plugin_agent_runtime::DefaultLoopFactory;
+use context_management_contracts::context::service::ContextService;
+use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
+use core_contracts::CancellationToken;
+use std::sync::{Arc, Mutex};
+
+#[path = "support/loop_services.rs"]
+mod loop_services;
+use loop_services::{
+    TestContext, loop_context, model_context, publish_context, tool_then_final_model,
+};
+
+fn input() -> LoopInput {
+    LoopInput {
+        runtime_id: "rt".into(),
+        session_id: "s".into(),
+        agent_instance_id: "a".into(),
+        submission_id: "sub".into(),
+        run_id: "r".into(),
+        agent_context: Default::default(),
+        prompt: Prompt::text("hello"),
+        cancellation: CancellationToken::new(),
+    }
+}
+
+#[tokio::test]
+async fn lifecycle_waterfalls_run_at_the_requested_boundaries() {
+    use LoopLifecycleStage::*;
+
+    let (_runtime, ctx, _fiber) = host_context(None).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let waterfall_calls = calls.clone();
+    let input = input();
+    let agent_context = input.agent_context.clone();
+    ctx.on::<LoopLifecycleWaterfall>(Listener::around(
+        move |_, mut args: LoopLifecycleHook, next| {
+            let calls = waterfall_calls.clone();
+            let agent_context = agent_context.clone();
+            Box::pin(async move {
+                tokio::task::yield_now().await;
+                assert!(Arc::ptr_eq(&args.payload.agent_context, &agent_context));
+                assert_eq!(args.session_id.as_str(), "s");
+                assert_eq!(args.run_id.as_str(), "r");
+                let (label, turn_id) = match args.stage {
+                    BeforeLoopStart => ("before loop start", None),
+                    BeforeTurnStart => ("before turn start", Some("r/1")),
+                    AfterTurnEnd => ("after turn end", Some("r/1")),
+                    BeforeLoopEnd => ("before loop end", None),
+                };
+                assert_eq!(args.turn_id.as_ref().map(|id| id.as_str()), turn_id);
+                let previous = args.payload.extras.insert("lifecycle".into(), label.into());
+                let expected = match args.stage {
+                    BeforeLoopStart => None,
+                    BeforeTurnStart => Some("before loop start"),
+                    AfterTurnEnd => Some("before turn start"),
+                    BeforeLoopEnd => Some("after turn end"),
+                };
+                assert_eq!(previous.as_deref(), expected);
+                calls.lock().unwrap().push(label);
+                next.run(args).await
+            })
+        },
+    ))
+    .unwrap();
+    let event_calls = calls.clone();
+    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
+        let label = match notice.stage {
+            LoopStage::LoopStart => "loop start",
+            LoopStage::TurnStart => "turn start",
+            LoopStage::TurnEnd => "turn end",
+            LoopStage::Finalized { .. } => "finalized",
+            LoopStage::LoopEnd { .. } => "loop end",
+            _ => return Ok(()),
+        };
+        event_calls.lock().unwrap().push(label);
+        Ok(())
+    }))
+    .unwrap();
+
+    let report = DefaultLoopFactory::new()
+        .with_plugin_ctx(ctx)
+        .create(input)
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(
+        *calls.lock().unwrap(),
+        [
+            "before loop start",
+            "loop start",
+            "before turn start",
+            "turn start",
+            "turn end",
+            "after turn end",
+            "finalized",
+            "before loop end",
+            "loop end",
+        ]
+    );
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+}
+
+#[tokio::test]
+async fn lifecycle_waterfall_errors_are_reported_and_open_turns_finalize() {
+    use LoopLifecycleStage::*;
+
+    // 运行结束前的 waterfall 出错时，运行结果已经确定，所以结果不受影响。
+    for (stage, phase, reason, turn_count, outcome) in [
+        (
+            BeforeLoopStart,
+            ErrorPhase::LoopStart,
+            LoopErrorReason::BeforeHook,
+            0,
+            LoopOutcome::Failed,
+        ),
+        (
+            BeforeTurnStart,
+            ErrorPhase::TurnStart,
+            LoopErrorReason::BeforeHook,
+            1,
+            LoopOutcome::Failed,
+        ),
+        (
+            AfterTurnEnd,
+            ErrorPhase::TurnEnd,
+            LoopErrorReason::AfterHook,
+            1,
+            LoopOutcome::Failed,
+        ),
+        (
+            BeforeLoopEnd,
+            ErrorPhase::LoopEnd,
+            LoopErrorReason::BeforeHook,
+            1,
+            LoopOutcome::Completed,
+        ),
+    ] {
+        let (_runtime, ctx, _fiber) = host_context(None).await;
+        ctx.on::<LoopLifecycleWaterfall>(Listener::around(
+            move |_, args: LoopLifecycleHook, next| {
+                Box::pin(async move {
+                    if args.stage == stage {
+                        return Err(CallbackError::new("lifecycle hook rejected"));
+                    }
+                    next.run(args).await
+                })
+            },
+        ))
+        .unwrap();
+        let report = DefaultLoopFactory::new()
+            .with_plugin_ctx(ctx)
+            .create(input())
+            .unwrap()
+            .run()
+            .await;
+
+        assert_eq!(report.outcome, outcome, "{stage:?}");
+        assert_eq!(report.turns.len(), turn_count);
+        assert!(report.turns.iter().all(|turn| turn.finalize_complete));
+        if stage == BeforeTurnStart {
+            assert!(
+                report.turns[0]
+                    .phases
+                    .iter()
+                    .all(|p| p.result == PhaseResult::NotExecuted)
+            );
+        }
+        assert_eq!(report.errors.len(), 1);
+        let error = &report.errors[0];
+        assert_eq!((error.phase, error.reason), (phase, reason));
+        let expected_turn = matches!(stage, BeforeTurnStart | AfterTurnEnd).then_some("r/1");
+        assert_eq!(error.turn_id.as_ref().map(|id| id.as_str()), expected_turn);
+    }
+}
+
+#[tokio::test]
+async fn cordis_waterfall_precedes_notifications_for_executed_phases() {
+    let (_runtime, ctx, _fiber) = host_context(None).await;
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let waterfall_calls = calls.clone();
+    ctx.on::<LoopPhaseWaterfall>(Listener::around(move |_, mut args: LoopPhaseHook, next| {
+        let calls = waterfall_calls.clone();
+        Box::pin(async move {
+            tokio::task::yield_now().await;
+            assert_eq!(args.session_id.as_str(), "s");
+            assert_eq!(args.run_id.as_str(), "r");
+            assert_eq!(args.turn_id.as_str(), "r/1");
+            let step = match (args.phase, args.result) {
+                (Phase::ContextAssembly, None) => 0,
+                (Phase::ContextAssembly, Some(PhaseResult::Completed)) => 1,
+                (Phase::ModelRequest, None) => 2,
+                (Phase::ModelRequest, Some(PhaseResult::Completed)) => 3,
+                unexpected => panic!("unexpected Phase Waterfall input {unexpected:?}"),
+            };
+            let previous = args
+                .payload
+                .extras
+                .insert("phase-step".into(), step.to_string());
+            assert_eq!(previous, (step > 0).then(|| (step - 1).to_string()));
+            calls
+                .lock()
+                .unwrap()
+                .push(("waterfall", args.phase, args.result));
+            next.run(args).await
+        })
+    }))
+    .unwrap();
+    let event_calls = calls.clone();
+    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
+        let (phase, result) = match notice.stage {
+            LoopStage::Before(phase) => (phase, None),
+            LoopStage::After { phase, result, .. } => (phase, Some(result)),
+            _ => return Ok(()),
+        };
+        event_calls.lock().unwrap().push(("emit", phase, result));
+        Ok(())
+    }))
+    .unwrap();
+    let report = DefaultLoopFactory::default()
+        .with_plugin_ctx(ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let calls = calls.lock().unwrap();
+    let mut expected: Vec<_> = [Phase::ContextAssembly, Phase::ModelRequest]
+        .into_iter()
+        .flat_map(|phase| {
+            [
+                ("waterfall", phase, None),
+                ("emit", phase, None),
+                ("waterfall", phase, Some(PhaseResult::Completed)),
+                ("emit", phase, Some(PhaseResult::Completed)),
+            ]
+        })
+        .collect();
+    expected.push(("emit", Phase::ToolExecution, Some(PhaseResult::NotExecuted)));
+    assert_eq!(*calls, expected);
+}
+
+#[tokio::test]
+async fn after_phase_waterfall_error_preserves_the_result_and_skips_later_phases() {
+    let phases = [
+        Phase::ContextAssembly,
+        Phase::ModelRequest,
+        Phase::ToolExecution,
+    ];
+    for (index, failed_phase) in phases.into_iter().enumerate() {
+        let (_runtime, ctx) = model_context(tool_then_final_model()).await;
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observed = calls.clone();
+        ctx.on::<LoopPhaseWaterfall>(Listener::around(move |_, args: LoopPhaseHook, next| {
+            let observed = observed.clone();
+            Box::pin(async move {
+                observed.lock().unwrap().push((args.phase, args.result));
+                if args.phase == failed_phase && args.result.is_some() {
+                    return Err(CallbackError::new("after phase hook rejected"));
+                }
+                next.run(args).await
+            })
+        }))
+        .unwrap();
+        let report = DefaultLoopFactory::new()
+            .with_plugin_ctx(ctx)
+            .create(input())
+            .unwrap()
+            .run()
+            .await;
+
+        assert_eq!(report.outcome, LoopOutcome::Failed);
+        let turn = &report.turns[0];
+        assert!(turn.finalize_complete);
+        assert_eq!(turn.errors.len(), 1);
+        assert_eq!(turn.errors[0].phase, failed_phase.into());
+        assert_eq!(turn.errors[0].reason, LoopErrorReason::AfterHook);
+        assert_eq!(turn.phases.len(), phases.len());
+        for (i, record) in turn.phases.iter().enumerate() {
+            assert_eq!(record.phase, phases[i]);
+            if i <= index {
+                assert_eq!(record.result, PhaseResult::Completed);
+            } else {
+                assert_eq!(record.result, PhaseResult::NotExecuted);
+                assert_eq!(
+                    record.skipped,
+                    Some(SkipReason::PriorError(LoopErrorReason::AfterHook))
+                );
+            }
+        }
+        let expected: Vec<_> = phases[..=index]
+            .iter()
+            .flat_map(|&phase| [(phase, None), (phase, Some(PhaseResult::Completed))])
+            .collect();
+        assert_eq!(*calls.lock().unwrap(), expected);
+    }
+}
+
+/// 挂载一个空插件，返回它的宿主上下文和用于退役的 Fiber 句柄。
+async fn host_context(
+    service: Option<TestContext>,
+) -> (Runtime, PluginRunContext, cordis_plugin_sdk::FiberHandle) {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let inject = if let Some(service) = service {
+        publish_context(&runtime, service).await;
+        InjectSpec::none().require::<ContextService>()
+    } else {
+        InjectSpec::none()
+    };
+    let (plugin_ctx, fiber) = loop_context(&runtime, inject).await;
+    (runtime, plugin_ctx, fiber)
+}
+
+/// SDV for `<DefaultLoopFactory as LoopFactory>::create` 的宿主上下文复制
+///
+/// # Brief
+/// 1. 用插件 `apply` 取得的 `PluginRunContext` 装配工厂并创建句柄。
+/// 2. 断言句柄在 `run` 前后都能取到上下文，且它跟随源插件的代次状态。
+#[tokio::test]
+async fn sdv_loop_handle_exposes_plugin_ctx_injected_into_factory() {
+    let (_runtime, plugin_ctx, fiber) = host_context(None).await;
+    let handle = DefaultLoopFactory::default()
+        .with_plugin_ctx(plugin_ctx.clone())
+        .create(input())
+        .unwrap();
+    let exposed = handle
+        .plugin_ctx()
+        .expect("factory context is copied to the handle");
+    assert!(!exposed.is_cancelled());
+
+    let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert!(!handle.plugin_ctx().unwrap().is_cancelled());
+
+    fiber.dispose().await.unwrap();
+    assert!(plugin_ctx.is_cancelled());
+    assert!(
+        handle.plugin_ctx().unwrap().is_cancelled(),
+        "the handle must share the generation of the injected context"
+    );
+}
+
+#[tokio::test]
+async fn loop_gets_or_creates_session_context_through_cordis() {
+    let context = TestContext::default();
+    let (_runtime, plugin_ctx, _fiber) = host_context(Some(context.clone())).await;
+    let factory = DefaultLoopFactory::new().with_plugin_ctx(plugin_ctx);
+    for _ in 0..2 {
+        let report = factory.create(input()).unwrap().run().await;
+        assert_eq!(report.outcome, LoopOutcome::Completed);
+    }
+    assert_eq!(
+        context.events(),
+        ["get", "create", "snapshot", "get", "snapshot"]
+    );
+}
+
+/// SDV for `<DefaultLoopFactory as LoopFactory>::create` 未注入宿主上下文的缺省行为
+///
+/// # Brief
+/// 1. 用未装配上下文的默认工厂创建句柄。
+/// 2. 断言 `plugin_ctx()` 为 `None`，且 Run 仍正常完成。
+#[tokio::test]
+async fn sdv_loop_handle_without_plugin_ctx_completes_normally() {
+    let handle = DefaultLoopFactory::default().create(input()).unwrap();
+    assert!(handle.plugin_ctx().is_none());
+
+    let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+}

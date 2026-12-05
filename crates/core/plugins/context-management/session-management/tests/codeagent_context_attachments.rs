@@ -22,7 +22,7 @@ use context_management_contracts::context::service::context_attachments::Attachm
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };
-use context_management_contracts::pending_deps::ModelId;
+use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::pending_deps::{TurnEndEvent, TurnEndPayload, TurnStartPayload};
@@ -231,7 +231,7 @@ fn turn_start(session_id: &SessionId, input: &str, messages: Vec<Message>) -> Tu
     TurnStartPayload {
         session_id: session_id.clone(),
         turn_id: TurnId::new("turn-test"),
-        model: ModelId("test-model".to_string()),
+        model: support::model_ref("test-model"),
         input: input.to_string(),
         tool_use_context: tool_ctx(None),
         ide_selection: None,
@@ -245,7 +245,7 @@ fn turn_end(session_id: &SessionId, agent: Option<&str>) -> TurnEndPayload {
     TurnEndPayload {
         session_id: session_id.clone(),
         turn_id: TurnId::new("turn-test"),
-        model: ModelId("test-model".to_string()),
+        model: support::model_ref("test-model"),
         tool_use_context: tool_ctx(agent),
         messages: Vec::new(),
         query_source: QuerySource("test".to_string()),
@@ -300,28 +300,28 @@ impl ContextTokenMeterApi for FakeMeter {
         _session_id: &SessionId,
         messages: &[Message],
         _tools: &ToolsContext,
-        _model: &ModelId,
+        _model: &ModelRef,
         _input_only: bool,
     ) -> Result<u64, MeterError> {
         Ok(messages.len() as u64 * self.per_message_tokens)
     }
 
-    fn estimate_text(&self, text: &str, _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_text(&self, text: &str, _model: &ModelRef) -> Result<u64, MeterError> {
         Ok((text.chars().count() / 4) as u64)
     }
 
-    fn estimate_messages(&self, messages: &[Message], _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_messages(&self, messages: &[Message], _model: &ModelRef) -> Result<u64, MeterError> {
         Ok(messages.len() as u64 * self.per_message_tokens)
     }
 
-    fn estimate_tools(&self, tools: &ToolsContext, _model: &ModelId) -> Result<u64, MeterError> {
+    fn estimate_tools(&self, tools: &ToolsContext, _model: &ModelRef) -> Result<u64, MeterError> {
         Ok(tools.definitions.len() as u64 * self.per_message_tokens)
     }
 
     fn estimate_attachment(
         &self,
         _attachment: &Attachment,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Ok(TokenEstimate {
             tokens: self.per_message_tokens,
@@ -340,7 +340,7 @@ impl ContextTokenMeterApi for FakeMeter {
     fn get_effective_context_window_size(
         &self,
         _session_id: &SessionId,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
         let window = self
             .window
@@ -374,7 +374,7 @@ impl ContextTokenMeterApi for FakeMeter {
     fn get_token_details(
         &self,
         _session_id: &SessionId,
-        _model: &ModelId,
+        _model: &ModelRef,
     ) -> Result<TokenDetails, MeterError> {
         Err(MeterError::EstimateFailed(
             "token details have no provider".to_string(),

@@ -21,7 +21,8 @@ pub use foreground::ShellForegroundOptions;
 pub use plugin::factory::{Activation, Factory};
 pub use plugin::{
     ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundConfig, ShellForegroundPlugin,
-    ShellForegroundPluginError, bash_rewriter, powershell_rewriter,
+    ShellForegroundPluginError, ShellToolConfig, ToolShellConfig, ToolShellPlugin,
+    ToolShellPluginError, bash_rewriter, powershell_rewriter,
 };
 pub use powershell::{
     POWERSHELL_DEFAULT_TIMEOUT_MS, POWERSHELL_MAX_TIMEOUT_MS, POWERSHELL_TOOL_NAME,

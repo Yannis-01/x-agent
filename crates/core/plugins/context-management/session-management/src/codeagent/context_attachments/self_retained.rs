@@ -10,7 +10,7 @@ impl ContextAttachments {
     pub(super) fn self_retained(
         &self,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         messages: &[Message],
     ) -> Vec<Attachment> {
         let meter = self.meter(session_id);
@@ -60,7 +60,7 @@ impl ContextAttachments {
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        model: &ModelId,
+        model: &ModelRef,
         meter: Option<&ContextTokenMeterService>,
     ) -> Option<Attachment> {
         let meter = meter?;
@@ -121,7 +121,7 @@ impl ContextAttachments {
     // TODO(design): changed_files provider not implemented——文件变更追踪（session-worktree /
     // file-backup）未接入本编排层。
     // TODO(design): critical_system_reminder provider not implemented——关键系统提醒的规则源未落地。
-    fn log_unimplemented_self_retained(&self, session_id: &SessionId, model: &ModelId) {
+    fn log_unimplemented_self_retained(&self, session_id: &SessionId, model: &ModelRef) {
         tracing::debug!(
             target: LOG_TARGET,
             session_id = %session_id,
