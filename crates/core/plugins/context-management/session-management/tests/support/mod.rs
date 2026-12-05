@@ -208,6 +208,13 @@ impl SessionApi for FakeSession {
         Ok(previous)
     }
 
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
     fn close_session<'a>(
         &'a self,
         session_id: &'a SessionId,

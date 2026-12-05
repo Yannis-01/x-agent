@@ -9,8 +9,8 @@
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::session_meta::{
-    MetaChangeDecision, MetaChangePayload, MetaCreateDecision, MetaCreatePayload,
-    MetaResumePayload, SessionMetaUpdatedPayload,
+    MetaChangeDecision, MetaChangePayload, MetaCreatePayload, MetaResumePayload,
+    SessionMetaUpdatedPayload,
 };
 
 /// 元数据变更与生命周期事件的出口。
@@ -21,8 +21,8 @@ pub trait MetaEventPort: Send + Sync {
     /// 变更生效后（内部 hook）：通知订阅方落盘后的最终值。
     fn change_post<'a>(&'a self, payload: MetaChangePayload) -> BoxFuture<'a, ()>;
 
-    /// 会话创建后（内部 hook）：业务领域插件在订阅方内写入初值。
-    fn create<'a>(&'a self, payload: MetaCreatePayload) -> BoxFuture<'a, MetaCreateDecision>;
+    /// 会话创建后（内部 hook）：把创建会话的请求参数转交给订阅方，由它们写入初值。
+    fn create<'a>(&'a self, payload: MetaCreatePayload) -> BoxFuture<'a, ()>;
 
     /// 恢复回填结束（内部 hook）：报告生效与失效的键。
     fn resume<'a>(&'a self, payload: MetaResumePayload) -> BoxFuture<'a, ()>;

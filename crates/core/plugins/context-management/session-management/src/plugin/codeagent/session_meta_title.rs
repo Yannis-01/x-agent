@@ -1,6 +1,7 @@
 //! `session-meta-title` 的 Cordis 适配入口：把 `SessionMetaTitle` 绑定进
-//! `SessionMetaTitleService`，接入模型目录，订阅 `turn.start` 触发标题生成，并把 AI 标题门控
-//! 挂到 `pre/session-meta-change` waterfall 上。
+//! `SessionMetaTitleService`，接入模型目录，订阅 `session-meta/create` 按创建请求里的 `title`
+//! 设置标题，订阅 `turn.start` 触发标题生成，并把 AI 标题门控挂到
+//! `pre/session-meta-change` waterfall 上。
 //!
 //! 服务类型与事件由共享契约层定义，本 crate 只负责生命周期：`prepare` → `inject` 声明
 //! `SessionMetaService`、`SessionService` 依赖与可选的 `LlmRuntime` → `apply` 订阅事件与门控并
@@ -32,9 +33,13 @@ use std::sync::Arc;
 
 use context_management_contracts::pending_deps::{TurnStartEvent, TurnStartPayload};
 use context_management_contracts::session::service::SessionMetaTitleService;
-use context_management_contracts::session::service::session_meta::SessionMetaChangePreEvent;
+use context_management_contracts::session::service::session_meta::{
+    SessionMetaChangePreEvent, SessionMetaCreateEvent,
+};
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
-use context_management_contracts::session::session_meta::{MetaChangeDecision, MetaChangePayload};
+use context_management_contracts::session::session_meta::{
+    MetaChangeDecision, MetaChangePayload, MetaCreatePayload,
+};
 use cordis_plugin_sdk::{
     Context, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError,
     Service,
@@ -90,6 +95,7 @@ impl Plugin for SessionMetaTitlePlugin {
             None => SessionMetaTitle::new(meta),
         };
         let session = ctx.service_snapshot::<SessionService>()?;
+        mount_create_title(&ctx, &title)?;
         mount_turn_start_generation(&ctx, title.clone(), session)?;
         mount_pre_write_gate(&ctx, &title)?;
         ctx.provide(Arc::new(SessionMetaTitleService {
@@ -105,6 +111,37 @@ impl Plugin for SessionMetaTitlePlugin {
 fn catalog_snapshot(context: &Context) -> Option<Arc<LlmRuntime>> {
     let catalog = context.get::<LlmRuntime>().ok()?;
     Some(Arc::clone(catalog.trace(context.clone()).original()))
+}
+
+/// 订阅 `session-meta/create`：创建请求里带有 `title` 时把它写成会话的自定义标题。
+///
+/// 写入在监听器里完成，发布 `session/created` 的一方不等它。
+fn mount_create_title(
+    ctx: &PluginRunContext,
+    title: &SessionMetaTitle,
+) -> Result<(), ResourceError> {
+    let title = title.clone();
+    ctx.on(
+        Listener::<SessionMetaCreateEvent>::new(move |_, payload: MetaCreatePayload| {
+            let title = title.clone();
+            async move {
+                if let Err(error) = title
+                    .on_session_created(&payload.session_id, &payload.params)
+                    .await
+                {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = payload.session_id.as_str(),
+                        error = ?error,
+                        "session_meta_title_create_failed"
+                    );
+                }
+                Ok(())
+            }
+        })
+        .options(ListenerOptions::global()),
+    )?;
+    Ok(())
 }
 
 /// 订阅 `turn.start`：每次轮次开始都尝试生成标题，已有标题时由门控跳过。

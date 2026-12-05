@@ -1,6 +1,6 @@
 use crate::session::session_meta::{
-    MetaChangeDecision, MetaChangePayload, MetaCreateDecision, MetaCreatePayload,
-    MetaResumePayload, SessionMetaUpdatedPayload,
+    MetaChangeDecision, MetaChangePayload, MetaCreatePayload, MetaResumePayload,
+    SessionMetaUpdatedPayload,
 };
 use cordis_rs::Event;
 
@@ -22,7 +22,7 @@ impl Event for SessionMetaChangePostEvent {
     type Output = ();
 }
 
-/// 收到 `session/created` 后发布的 Cordis 事件 `session-meta/create`，通过 `waterfall` 发布并等待各插件写入初值。
+/// 收到 `session/created` 后发布的 Cordis 事件 `session-meta/create`，通过 `emit` 分发，载荷带创建会话的请求参数。
 ///
 /// 只在**新建**会话时发布：恢复只发 `session/state-restored`，不重跑初值 hook。
 pub struct SessionMetaCreateEvent;
@@ -30,7 +30,7 @@ pub struct SessionMetaCreateEvent;
 impl Event for SessionMetaCreateEvent {
     const NAME: &'static str = "session-meta/create";
     type Args = MetaCreatePayload;
-    type Output = MetaCreateDecision;
+    type Output = ();
 }
 
 /// 元数据回填结束后发布的 Cordis 事件 `session-meta/resume`，通过 `emit` 分发。

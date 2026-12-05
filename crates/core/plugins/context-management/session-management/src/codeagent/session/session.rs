@@ -374,6 +374,13 @@ impl SessionApi for Session {
         Box::pin(async move { self.close(session_id).await })
     }
 
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move { self.delete(session_id).await })
+    }
+
     fn reset_messages<'a>(
         &'a self,
         session_id: &'a SessionId,

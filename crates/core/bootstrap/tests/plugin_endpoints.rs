@@ -122,6 +122,38 @@ async fn session_and_context_endpoints_follow_the_api_design() {
     stop_server(stop, server).await;
 }
 
+/// 创建会话的请求可以带 `title`：响应里的标题就是它，V1 与 V2 两个路径的处理相同。标题随后
+/// 由标题插件写入会话元数据，之后查询到的标题就是它。
+#[tokio::test]
+async fn creating_a_session_with_a_title_stores_the_title() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+    let first = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1";
+    let second = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f2";
+
+    for (path, id) in [("/api/v1/session", first), ("/api/v2/session", second)] {
+        let (status, created) = request(address, "POST", path, Some(json!({ "sessionId": id, "title": "Fix login" })), Some(AUTH)).await;
+        assert_eq!(status, 200, "{created}");
+        assert_eq!(created["id"], id, "{created}");
+        assert_eq!(created["title"], "Fix login", "{created}");
+    }
+
+    let session = format!("/api/v1/session/{first}");
+    let mut title = Value::Null;
+    for _ in 0..100 {
+        let (status, fetched) = request(address, "GET", &session, None, Some(AUTH)).await;
+        assert_eq!(status, 200, "{fetched}");
+        if fetched["title"] == "Fix login" {
+            title = fetched["title"].clone();
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(title, "Fix login", "the title is written to the session metadata");
+
+    stop_server(stop, server).await;
+}
+
 /// 服务重启后，之前建立的会话没有加载进当前进程：它仍在会话列表里，也必须能通过接口删除。
 #[tokio::test]
 async fn session_created_before_a_restart_can_be_deleted() {

@@ -20,6 +20,7 @@
 //! 删除会话不等待进行中的标题生成：与删除并发的那次生成写不进去，按会话不再活动处理。
 
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::num::NonZeroU32;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -182,6 +183,24 @@ impl SessionMetaTitle {
             }
         }
         Ok(None)
+    }
+
+    /// 会话创建时按创建请求里的 `title` 设置标题；请求没有给出非空 `title` 时不做任何事。
+    ///
+    /// 标题由创建接口的调用方给出，按用户命名处理（`TitleSource::User`），优先于首条消息
+    /// 和 AI 生成的标题。
+    pub async fn on_session_created(
+        &self,
+        session_id: &SessionId,
+        params: &BTreeMap<String, serde_json::Value>,
+    ) -> Result<(), MetaError> {
+        match params.get("title") {
+            Some(serde_json::Value::String(title)) => {
+                self.save_custom_title(session_id, title, TitleSource::User, None)
+                    .await
+            }
+            _ => Ok(()),
+        }
     }
 
     /// 用户（`TitleSource::User`）或系统自动（`TitleSource::Auto`）设置显示标题。

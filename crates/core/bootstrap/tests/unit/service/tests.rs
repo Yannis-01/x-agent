@@ -11,8 +11,7 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
     Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_configuration_and_feature_flags::Profile;
-use codeagent_plugin_session_management::storage::StorageError;
-use codeagent_plugin_session_management::storage::{SessionCreate, WriteTransactionOutcome};
+use codeagent_plugin_session_management::storage::WriteTransactionOutcome;
 use cordis_rs::Service;
 use core_contracts::CallContext;
 use core_contracts::PluginId;
@@ -56,15 +55,9 @@ async fn configured_write_telemetry_preserves_transactions_after_sink_failure_or
     samples.lock().unwrap().clear();
 
     store.create_legacy_local_session("success").unwrap();
-    let failure = store.create_local_session(SessionCreate {
-        session_id: "failure",
-        request_id: "private-request",
-        idempotency_key: "private-key",
-        workspace_id: "missing",
-        title: "private-title",
-        config_profile: "default",
-    });
-    assert!(matches!(failure, Err(StorageError::NotFound(_))));
+    // 同一会话重复登记失败，写入事务以错误结束。
+    let failure = store.create_legacy_local_session("success");
+    assert!(failure.is_err());
     let expected = [WriteTransactionOutcome::Ok, WriteTransactionOutcome::Error];
     assert_eq!(
         samples

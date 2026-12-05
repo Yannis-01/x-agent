@@ -6,10 +6,11 @@
 //! 调用方只依赖 `core-services` 即可按 `SessionMetaService::NAME` 解析，不需要依赖本插件。
 //!
 //! 订阅约定（供业务领域插件遵循）：
-//! - `session-meta/create` 与 `pre/session-meta-change` 是 waterfall：用 `Listener::mapper`
-//!   订阅（返回改写后的载荷即 `Modify`，返回 `Err(CallbackError::new(reason))` 视为拦截），
-//!   或用 `Listener::around` 短路返回 `Ok(MetaChangeDecision::Reject { .. })`；
-//! - `session/created` / `session/state-restored` / `session/closed` /
+//! - `pre/session-meta-change` 是 waterfall：用 `Listener::mapper` 订阅（返回改写后的载荷即
+//!   `Modify`，返回 `Err(CallbackError::new(reason))` 视为拦截），或用 `Listener::around`
+//!   短路返回 `Ok(MetaChangeDecision::Reject { .. })`；
+//! - `session-meta/create`（载荷带创建会话的请求参数）/ `session/created` / `session/state-restored` /
+//!   `session/closed` /
 //!   `post/session-meta-change` / `session-meta/resume` 是内部通知：用 `Listener::new` 订阅；
 //! - 对外公共通知只有 `session/updated`（`SessionMetaUpdatedEvent`），由本插件在事件耐久
 //!   提交并刷新 projection-cache 之后发布一次；领域插件不再各自发送公共 `session/updated`。
@@ -26,13 +27,13 @@ use context_management_contracts::session::service::{
     SessionCreatedEvent, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session_meta::{
-    MetaChangeDecision, MetaChangePayload, MetaCreateDecision, MetaCreatePayload,
-    MetaResumePayload, SessionMetaUpdatedPayload,
+    MetaChangeDecision, MetaChangePayload, MetaCreatePayload, MetaResumePayload,
+    SessionMetaUpdatedPayload,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
-    CallbackError, Context, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext,
-    ResourceError, Service,
+    Context, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError,
+    Service,
 };
 
 use crate::codeagent::session_meta::config::SessionMetaConfig;
@@ -100,7 +101,8 @@ impl Plugin for SessionMetaPlugin {
         ctx.on(Listener::<SessionCreatedEvent>::new(move |_ctx, payload| {
             let meta = created.clone();
             async move {
-                meta.on_session_created(&payload.session_id).await;
+                meta.on_session_created(&payload.session_id, payload.params)
+                    .await;
                 Ok(())
             }
         })
@@ -190,31 +192,9 @@ impl MetaEventPort for CordisMetaEvents {
         })
     }
 
-    fn create<'a>(&'a self, payload: MetaCreatePayload) -> BoxFuture<'a, MetaCreateDecision> {
+    fn create<'a>(&'a self, payload: MetaCreatePayload) -> BoxFuture<'a, ()> {
         Box::pin(async move {
-            let result = self
-                .ctx
-                .waterfall::<SessionMetaCreateEvent, _, _>(
-                    payload,
-                    |_args: MetaCreatePayload| async {
-                        Ok::<MetaCreateDecision, CallbackError>(MetaCreateDecision::Allow)
-                    },
-                )
-                .await;
-            match result {
-                Ok(decision) => decision,
-                Err(error) => {
-                    tracing::warn!(
-                        target: LOG_TARGET,
-                        event = SessionMetaCreateEvent::NAME,
-                        error = %error,
-                        "session_meta_create_failed"
-                    );
-                    MetaCreateDecision::Reject {
-                        reason: error.to_string(),
-                    }
-                }
-            }
+            self.emit::<SessionMetaCreateEvent>(payload);
         })
     }
 

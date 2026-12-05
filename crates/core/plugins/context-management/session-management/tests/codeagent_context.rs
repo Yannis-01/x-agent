@@ -877,6 +877,13 @@ impl SessionApi for AlreadyExistsSession {
         Err(unused_session_entry())
     }
 
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(unused_session_entry()) })
+    }
+
     fn close_session<'a>(
         &'a self,
         _session_id: &'a SessionId,

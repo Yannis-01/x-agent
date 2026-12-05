@@ -3129,39 +3129,6 @@ async fn message_events_carry_the_message_itself() {
 }
 
 #[tokio::test]
-async fn state_restored_carries_the_session_title() {
-    let h = harness();
-    let titled = seed_session(&h, "titled", "/p", 1, &[("msg-1", "first prompt")]);
-    h.meta.insert(&titled, "custom_title", json!("Fix login"));
-    let untitled = seed_session(&h, "untitled", "/p", 2, &[("msg-1", "first prompt")]);
-    h.sink.events.lock().unwrap().clear();
-    h.session.open_session(&titled, None).await.unwrap();
-    h.session.open_session(&untitled, None).await.unwrap();
-    let titles: Vec<(String, String)> = h
-        .sink
-        .events
-        .lock()
-        .unwrap()
-        .iter()
-        .filter_map(|event| match event {
-            RecordedEvent::StateRestored(payload) => Some((
-                payload.session_id.as_str().to_owned(),
-                payload.title.clone(),
-            )),
-            _ => None,
-        })
-        .collect();
-    // 标题按会话查询使用的回退链解析：自定义标题优先，其次首条 prompt。
-    assert_eq!(
-        titles,
-        [
-            ("titled".into(), "Fix login".into()),
-            ("untitled".into(), "first prompt".into())
-        ]
-    );
-}
-
-#[tokio::test]
 async fn insert_and_replace_do_not_publish_message_events() {
     let h = harness();
     let sid = create(&h, Some("s")).await.context.session_id;

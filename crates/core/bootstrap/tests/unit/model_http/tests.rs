@@ -339,14 +339,6 @@ async fn selection_validates_ownership_and_updates_snapshot() {
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
     test_catalog(&mut runtime, &mut state).await;
-    let creator = runtime
-        .mount_service::<_, crate::sessions::SessionCreateService>(
-            crate::sessions::SessionCreatePlugin,
-            Arc::new(store),
-        )
-        .await
-        .unwrap();
-    state.bind_session_creator(creator);
     let app = router(state);
     let token = token.expose_secret();
 

@@ -1,29 +1,33 @@
-//! `session` 插件发布的 HTTP 端点，按对外 API 设计实现：
-//! 列出、创建、查询、删除会话与读取消息。
+//! 会话的 HTTP 端点，按对外 API 设计实现：列出、创建、查询、删除会话与读取消息。
 //!
-//! 端点由 [`crate::plugin::codeagent::session::SessionPlugin`] 在 `apply` 中经
-//! `HttpServerService` 注册，随该插件的运行代次一起生效和退役。
+//! 会话本身由会话插件提供（`SessionService`），这里只负责接口。创建请求里的参数（例如
+//! `title`）属于接口层的约定：会话插件不解释它们，只把它们原样放进 `session/created` 事件，
+//! 由订阅方（例如 session-meta）取用。
 //!
 //! 契约里的会话与消息类型是进程内结构，不是传输类型；这里按对外 API 的字段名投影为 JSON。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
-use crate::codeagent::session::Session;
-use crate::codeagent::session::codec::parse_permission_mode;
-use crate::codeagent::transcript_jsonl::validate_session_id;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
+use codeagent_plugin_session_management::codeagent::session::codec::parse_permission_mode;
+use codeagent_plugin_session_management::codeagent::transcript_jsonl::validate_session_id;
 use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::{
     CreateSessionParams, ListSessionsParams, Message, MessageBlock, MessageRole, SessionError,
     SessionResponse,
 };
-use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::transcript::TranscriptError;
 use core_contracts::SessionId;
 use serde::Deserialize;
-use std::{io, sync::Arc};
+use std::{collections::BTreeMap, io, sync::Arc};
 
-const SESSION: &str = "/api/v1/session";
-const SESSION_BY_ID: &str = "/api/v1/session/{session_id}";
+/// `GET`（列出）与 `POST`（创建）会话的路径。
+pub const SESSION: &str = "/api/v1/session";
+/// `POST` 创建会话的 V2 路径，处理与 V1 相同。
+pub const SESSION_V2: &str = "/api/v2/session";
+/// `GET`（查询）与 `DELETE`（删除）单个会话的路径。
+pub const SESSION_BY_ID: &str = "/api/v1/session/{session_id}";
+/// `GET` 读取会话消息的路径。
 const MESSAGES: &str = "/api/v1/session/{session_id}/message";
 
 /// `GET /session` 与 `POST /session` 的 query param；字段名与对外 API 一致。
@@ -74,72 +78,50 @@ struct CreateBody {
 }
 
 /// 把会话端点注册到当前运行代次的 HTTP 路由上。
-pub(crate) fn register(
+pub fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
-    session: Session,
 ) -> io::Result<()> {
-    http.register(
-        ctx,
-        Method::GET,
-        SESSION,
-        {
+    http.register(ctx, Method::GET, SESSION, {
+        let sessions = Arc::clone(&sessions);
+        move |Query(query): Query<ListQuery>| {
             let sessions = Arc::clone(&sessions);
-            move |Query(query): Query<ListQuery>| {
-                let sessions = Arc::clone(&sessions);
-                async move { list(&sessions, query).await }
-            }
-        },
-    )?;
-    http.register(
-        ctx,
-        Method::POST,
-        SESSION,
-        {
+            async move { list(&sessions, query).await }
+        }
+    })?;
+    // 创建接口同时提供 V1 与 V2 两个路径，处理相同。请求体先按原始 JSON 接收：其中的参数要
+    // 原样转交给 `session/created` 的订阅方，然后再按接口约定解析。
+    for path in [SESSION, SESSION_V2] {
+        http.register(ctx, Method::POST, path, {
             let sessions = Arc::clone(&sessions);
-            move |Query(query): Query<SessionQuery>, Json(body): Json<CreateBody>| {
+            move |Query(query): Query<SessionQuery>, Json(body): Json<serde_json::Value>| {
                 let sessions = Arc::clone(&sessions);
                 async move { create(&sessions, query, body).await }
             }
-        },
-    )?;
-    http.register(
-        ctx,
-        Method::GET,
-        SESSION_BY_ID,
-        {
+        })?;
+    }
+    http.register(ctx, Method::GET, SESSION_BY_ID, {
+        let sessions = Arc::clone(&sessions);
+        move |Path(session_id): Path<String>| {
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                async move { get(&sessions, session_id).await }
-            }
-        },
-    )?;
-    http.register(
-        ctx,
-        Method::DELETE,
-        SESSION_BY_ID,
-        {
-            let session = session.clone();
-            move |Path(session_id): Path<String>| {
-                let session = session.clone();
-                async move { delete(&session, session_id).await }
-            }
-        },
-    )?;
-    http.register(
-        ctx,
-        Method::GET,
-        MESSAGES,
-        {
+            async move { get(&sessions, session_id).await }
+        }
+    })?;
+    http.register(ctx, Method::DELETE, SESSION_BY_ID, {
+        let sessions = Arc::clone(&sessions);
+        move |Path(session_id): Path<String>| {
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                async move { messages(&sessions, session_id).await }
-            }
-        },
-    )?;
+            async move { delete(&sessions, session_id).await }
+        }
+    })?;
+    http.register(ctx, Method::GET, MESSAGES, {
+        let sessions = Arc::clone(&sessions);
+        move |Path(session_id): Path<String>| {
+            let sessions = Arc::clone(&sessions);
+            async move { messages(&sessions, session_id).await }
+        }
+    })?;
     Ok(())
 }
 
@@ -151,11 +133,7 @@ async fn list(
         None | Some("") => None,
         Some("project") => Some(SessionScope::Project),
         Some("all") => Some(SessionScope::All),
-        Some(_) => {
-            return Err(invalid_request(
-                "scope must be one of: project, all",
-            ))
-        }
+        Some(_) => return Err(invalid_request("scope must be one of: project, all")),
     };
     let items = sessions
         .api
@@ -180,22 +158,37 @@ async fn list(
     Ok(Json(items.iter().map(session_json).collect()))
 }
 
+/// 创建会话。请求体里的全部参数原样转交给 `session/created` 的订阅方（键是请求里的字段
+/// 名），例如 `title`。标题由订阅方异步写入，响应里直接给出请求中的 `title`。
 async fn create(
     sessions: &SessionService,
     query: SessionQuery,
-    body: CreateBody,
+    body: serde_json::Value,
 ) -> Result<Json<serde_json::Value>, ApiError> {
+    let params: BTreeMap<String, serde_json::Value> = body
+        .as_object()
+        .map(|fields| {
+            fields
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let body: CreateBody =
+        serde_json::from_value(body).map_err(|_| invalid_request("invalid request body"))?;
     let id = |value: Option<String>| value.map(SessionId::from);
     let permission_mode = match body.permission_mode.as_deref() {
         None | Some("") => None,
-        Some(name) => Some(parse_permission_mode(name).ok_or_else(|| {
-            invalid_request("permission_mode is not a known permission mode")
-        })?),
+        Some(name) => Some(
+            parse_permission_mode(name)
+                .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))?,
+        ),
     };
     let session_id = match body.session_id {
         Some(value) => Some(SessionId::from(value)),
         None => None,
     };
+    let title = params.get("title").cloned();
     let created = sessions
         .api
         .create_session(CreateSessionParams {
@@ -211,6 +204,7 @@ async fn create(
             dispose_session_id: id(body.dispose_session_id),
             additional_directories: Vec::new(),
             disable_persistence: false,
+            params,
         })
         .await
         .map_err(session_error)?;
@@ -219,7 +213,13 @@ async fn create(
         .get_session(&created.context.session_id)
         .await
         .map_err(session_error)?;
-    Ok(Json(session_json(&response)))
+    let mut response = session_json(&response);
+    if let Some(serde_json::Value::String(title)) = title
+        && !title.trim().is_empty()
+    {
+        response["title"] = serde_json::json!(title);
+    }
+    Ok(Json(response))
 }
 
 async fn get(
@@ -237,13 +237,15 @@ async fn get(
     Ok(Json(session_json(&response)))
 }
 
-/// 删除是 session 插件自身的行为，不在 `SessionApi` 契约里；这里直接调用插件内部实现。
-async fn delete(session: &Session, session_id: String) -> Result<Json<bool>, ApiError> {
+/// 删除会话：关闭它，再删除它的元数据与转录文件。
+async fn delete(sessions: &SessionService, session_id: String) -> Result<Json<bool>, ApiError> {
     if let Err(error) = check_session_id(&session_id) {
         return Err(error);
     }
-    session
-        .delete(&SessionId::from(session_id))
+    let session_id = SessionId::from(session_id);
+    sessions
+        .api
+        .delete_session(&session_id)
         .await
         .map_err(session_error)?;
     Ok(Json(true))

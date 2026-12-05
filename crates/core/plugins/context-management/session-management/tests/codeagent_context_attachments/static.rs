@@ -255,7 +255,6 @@ async fn session_restored_event_does_not_write_static_sections() {
     root.parallel::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
         session_id: session.clone(),
         source: SessionRestoreSource::Open,
-        title: "(session)".into(),
         cwd: Default::default(),
         created_at: None,
     })

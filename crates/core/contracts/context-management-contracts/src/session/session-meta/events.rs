@@ -5,6 +5,8 @@
 //! [`SessionMetaUpdatedPayload`]（公共事件 `session/updated`）。
 
 use crate::SessionId;
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 
 use super::{MetaChangedEntry, MetaKey, MetaValue};
@@ -32,18 +34,12 @@ pub enum MetaChangeDecision {
     Reject { reason: String },
 }
 
-/// 收到 `session/created` 后通过 `waterfall` 发布 `session-meta/create`，等待各插件写入初值。
+/// 收到 `session/created` 后发布 `session-meta/create`，把创建会话的请求参数转交给各插件。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MetaCreatePayload {
     pub session_id: SessionId,
-}
-
-/// `session-meta/create` 等待全部订阅方的返回值。
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "snake_case")]
-pub enum MetaCreateDecision {
-    Allow,
-    Reject { reason: String },
+    /// 创建会话的请求参数（例如 `title`），键是请求里的字段名。
+    pub params: BTreeMap<String, serde_json::Value>,
 }
 
 /// 元数据投影恢复结束后通过 `emit` 发布 `session-meta/resume`（内部 hook）。

@@ -164,6 +164,7 @@ async fn session_closed_event_unregisters_the_context() {
     root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
         session_id: closed.clone(),
         cwd: fake.cwd(),
+        params: Default::default(),
     })
     .unwrap();
     wait_registered(&context, &closed).await;
@@ -217,6 +218,7 @@ async fn session_events_register_sessions_for_recovery() {
     root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
         session_id: created.clone(),
         cwd: fake.cwd(),
+        params: Default::default(),
     })
     .unwrap();
     wait_registered(&context, &created).await;
@@ -225,7 +227,6 @@ async fn session_events_register_sessions_for_recovery() {
     root.emit::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
         session_id: restored.clone(),
         source: SessionRestoreSource::Open,
-        title: "(session)".into(),
         cwd: Default::default(),
         created_at: None,
     })

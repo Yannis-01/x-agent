@@ -18,7 +18,7 @@
 mod read;
 mod write;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -162,7 +162,11 @@ impl SessionMeta {
     ///
     /// 只由**新建**会话的 `session/created` 触发；恢复走 `on_state_restored`，不会再跑初值
     /// hook（否则每次恢复都会覆盖已持久化的元数据）。
-    pub async fn on_session_created(&self, session_id: &SessionId) {
+    pub async fn on_session_created(
+        &self,
+        session_id: &SessionId,
+        params: BTreeMap<String, serde_json::Value>,
+    ) {
         // 事件是异步投递的：会话可能在 hook 执行前就关闭，此时不再插入空投影（关闭会话不驻留）。
         if self.inner.gate.is_active(session_id)
             && let Ok(mut cache) = self.inner.cache.write()
@@ -173,6 +177,7 @@ impl SessionMeta {
             .events
             .create(MetaCreatePayload {
                 session_id: session_id.clone(),
+                params,
             })
             .await;
     }

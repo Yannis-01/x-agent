@@ -28,7 +28,6 @@ use super::codec::{InitInfo, Projected, init_entry, project};
 use super::ids::{APP_VERSION, generate_session_id};
 use super::message_api::{boundary_entry, init_anchor, live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
-use super::queries::DEFAULT_TITLE;
 use super::registry::SessionEntry;
 use super::session::{Session, map_session_error};
 
@@ -59,6 +58,9 @@ impl Session {
         &self,
         params: CreateSessionParams,
     ) -> Result<SessionHandle, SessionError> {
+        // 创建请求的参数原样转交给 `session/created` 的订阅方，会话层不解释它们。
+        let mut params = params;
+        let create_params = std::mem::take(&mut params.params);
         let parts = CreateParts::from(params);
         self.validate_create(parts.session_id.as_ref(), parts.dispose_session_id.as_ref())?;
         let (entry, init) = self.plan_create(parts).await?;
@@ -69,7 +71,7 @@ impl Session {
         if self.register(entry)?.is_some() {
             return Err(already_registered());
         }
-        self.register_created(session_id, context, generation, init)
+        self.register_created(session_id, context, generation, init, create_params)
             .await
     }
 
@@ -193,6 +195,7 @@ impl Session {
         context: SessionContext,
         generation: u64,
         init: Option<EntryInput>,
+        params: std::collections::BTreeMap<String, Value>,
     ) -> Result<SessionHandle, SessionError> {
         // 登记成功后立刻打开元数据门闩：此后到达的 `session-meta/create` 初值写入才被允许。
         self.inner.meta.lifecycle.session_opened(&session_id);
@@ -238,6 +241,7 @@ impl Session {
         self.inner.events.created(SessionCreatedPayload {
             session_id,
             cwd: handle.context.cwd.clone(),
+            params,
         });
         Ok(handle)
     }
@@ -261,14 +265,13 @@ impl Session {
         if let Some(existing) = self.register(entry)? {
             return Ok(existing);
         }
-        // 恢复通知带上会话当前的标题、工作目录和创建时刻，与 `get_session` 用同一条标题回退
-        // 链。在开启新的元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按
-        // 默认标题处理。
-        let session = self.get_session(session_id).await.ok();
-        let title = session
-            .as_ref()
-            .and_then(|session| session.title.clone())
-            .unwrap_or_else(|| DEFAULT_TITLE.to_owned());
+        // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
+        // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
+        let created_at = self
+            .get_session(session_id)
+            .await
+            .ok()
+            .and_then(|session| session.info.time.created);
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
         // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
@@ -278,11 +281,8 @@ impl Session {
             .state_restored(SessionStateRestoredPayload {
                 session_id: session_id.clone(),
                 source: SessionRestoreSource::Open,
-                title,
                 cwd: context.cwd.clone(),
-                created_at: session
-                    .as_ref()
-                    .and_then(|session| session.info.time.created),
+                created_at,
             });
         Ok(SessionHandle {
             context,

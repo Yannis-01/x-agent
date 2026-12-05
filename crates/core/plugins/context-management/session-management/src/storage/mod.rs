@@ -177,7 +177,6 @@ mod session_deletion_fence;
 mod session_export;
 mod session_lifecycle;
 mod session_model_selection;
-mod session_record;
 mod session_recovery;
 mod snapshots;
 mod status_observation;
@@ -246,14 +245,12 @@ pub use provider_observation::{
     StoredProviderConfigBinding,
 };
 pub use session_catalog::SessionCatalogEntry;
-pub use session_create::SessionCreate;
 pub use session_deletion::{
     SessionArtifact, SessionDeletion, SessionDeletionPreview, SessionDeletionReceipt,
     SqliteSessionDeletionStore,
 };
 pub use session_deletion_fence::{DeletedSessionDigests, SessionDeletionFence};
 pub use session_export::{ExportAttachment, SessionExportAudit, SessionExportSnapshot};
-pub use session_record::SessionRecord;
 pub use snapshots::{SessionSnapshotRead, SnapshotTrigger};
 pub use status_observation::{QueueObservation, StorageObservation};
 pub use turn_restore::RestoredTurnQueue;

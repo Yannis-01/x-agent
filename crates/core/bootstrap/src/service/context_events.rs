@@ -5,9 +5,8 @@
 //! `core-wire` 的定义里，是事件流按所有者和目录过滤事件的依据；严格按 `core-wire` 类型解码的
 //! 客户端需要先去掉这两个字段。
 //!
-//! 时间一律是 Unix 毫秒，与会话查询接口一致。存储层登记的时刻是 Unix 秒，在这里换算。
+//! 时间一律是 Unix 毫秒，与会话查询接口一致。
 
-use codeagent_plugin_session_management::storage::SessionRecord;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
@@ -29,18 +28,7 @@ pub(crate) struct SessionFacts {
     pub(crate) updated_at: f64,
 }
 
-impl SessionFacts {
-    /// 取自存储层登记信息的数据。
-    pub(crate) fn from_record(record: SessionRecord) -> Self {
-        Self {
-            directory: record.directory,
-            created_at: unix_ms(record.created_at),
-            updated_at: unix_ms(record.updated_at),
-        }
-    }
-}
-
-/// 存储层登记的时刻是 Unix 秒，对外使用毫秒。
+/// 把 Unix 秒换成对外使用的毫秒。
 fn unix_ms(seconds: f64) -> f64 {
     seconds * 1000.0
 }

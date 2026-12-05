@@ -10,11 +10,13 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use crate::codeagent::session::Session;
+use crate::codeagent::session::config::SessionConfig;
+use crate::codeagent::session::events::SessionEventSink;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
-    MessageCreatedEvent,
-    SessionClosedEvent, SessionCreatedEvent, SessionMetaService, SessionService,
-    SessionStateRestoredEvent,
+    MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionMetaService,
+    SessionService, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session::{
     MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
@@ -25,14 +27,6 @@ use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
-use core_runtime_services::http_server::HttpServerService;
-
-use crate::codeagent::session::Session;
-use crate::codeagent::session::config::SessionConfig;
-use crate::codeagent::session::events::SessionEventSink;
-
-#[path = "session_http.rs"]
-mod session_http;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
@@ -44,8 +38,6 @@ pub enum SessionPluginError {
     Lookup(#[from] ServiceLookupError),
     #[error("session resource registration failed")]
     Resource(#[from] ResourceError),
-    #[error("session http endpoint registration failed")]
-    Http(#[from] std::io::Error),
     #[error("session plugin setup failed: {0}")]
     Setup(String),
 }
@@ -71,7 +63,6 @@ impl Plugin for SessionPlugin {
         InjectSpec::none()
             .require::<TranscriptService>()
             .require::<SessionMetaService>()
-            .optional::<HttpServerService>()
     }
 
     async fn apply(
@@ -90,16 +81,9 @@ impl Plugin for SessionPlugin {
             config.clone(),
         );
 
-        // HTTP 端点里的删除是插件自身的行为，需要具体的 `Session`，在它被移进服务之前留一份。
-        let http_session = session.clone();
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });
-        // HTTP 端点依赖宿主是否提供 HTTP 服务：提供时注册，未提供时插件照常发布服务。
-        if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
-            let registrar = http.registrar_for(&ctx)?;
-            session_http::register(&ctx, &registrar, Arc::clone(&sessions), http_session)?;
-        }
         ctx.provide(sessions)?;
         Ok(())
     }
