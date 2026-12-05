@@ -42,6 +42,7 @@ pub(super) async fn create_permission_ask(
     if id.trim().is_empty() {
         return Err(ApprovalError::RandomnessUnavailable);
     }
+    let _commit = permission_approval.committing();
     permission_approval.project(
         permission_approval
             .store

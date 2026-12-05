@@ -191,8 +191,8 @@ impl Plugin for PermissionEvaluatePlugin {
         let rules_context = ctx.context().clone();
         let rules = Arc::new(
             ManagePermissionRules::new(Arc::new(MemoryRuleStore::default()), matchers)
-                .with_notifications(Arc::new(move |_, _, rules| {
-                    let payload = rules_updated_event(rules);
+                .with_notifications(Arc::new(move |scope, _, rules| {
+                    let payload = rules_updated_event(&scope, rules);
                     if let Ok(dispatch) = rules_context.dispatch::<PermissionRulesUpdated>(
                         EventRouting::Broadcast,
                         payload,

@@ -8,7 +8,8 @@ use crate::contracts::permission_rules::{
 use crate::permission_rules::parse_permission_rules::parse_permission_rule;
 use configuration_and_feature_flags_contracts::services::{SettingsProvider, SettingsWriter};
 use configuration_and_feature_flags_contracts::settings::{
-    ConfigRead, ConfigSource, SettingsEdit, SettingsValue, WorkspaceBinding, WritableSource,
+    ConfigRead, ConfigSource, SettingsEdit, SettingsError, SettingsValue, WorkspaceBinding,
+    WritableSource,
 };
 use std::path::{Path, PathBuf};
 
@@ -99,6 +100,16 @@ fn store_error(error: impl std::fmt::Display) -> PermissionError {
     PermissionError::StoreFailure(error.to_string())
 }
 
+/// 配置模块返回的错误：由请求内容引起的按参数错误返回，其余按存储故障处理。
+fn settings_error(error: SettingsError) -> PermissionError {
+    match error {
+        SettingsError::InvalidRequest(_)
+        | SettingsError::InvalidTarget(_)
+        | SettingsError::SourceSyntax(_) => PermissionError::InvalidRequest(error.to_string()),
+        _ => PermissionError::StoreFailure(error.to_string()),
+    }
+}
+
 /// 某个配置来源下的三组规则原始字符串。
 #[derive(Clone, Debug, Default)]
 pub struct RulesOfSource {
@@ -178,7 +189,7 @@ impl SettingsPermissionRuleWriter {
                 flag_document: None,
             })
             .await
-            .map_err(store_error)
+            .map_err(settings_error)
     }
 
     /// 读取某个来源在指定工作目录下的规则原始字符串。
@@ -199,7 +210,7 @@ impl SettingsPermissionRuleWriter {
             .provider
             .read_config(&workspace, Some(config_source))
             .await
-            .map_err(store_error)?;
+            .map_err(settings_error)?;
         let ConfigRead::Layer(view) = read else {
             return Ok(empty());
         };
@@ -244,7 +255,7 @@ impl SettingsPermissionRuleWriter {
             .provider
             .read_config(&workspace, Some(config_source))
             .await
-            .map_err(store_error)?;
+            .map_err(settings_error)?;
         let ConfigRead::Layer(view) = read else {
             return Err(PermissionError::StoreFailure(
                 "settings layer is not readable".into(),
@@ -274,7 +285,7 @@ impl SettingsPermissionRuleWriter {
                 ),
             )
             .await
-            .map_err(store_error)?;
+            .map_err(settings_error)?;
         Ok(result.changed)
     }
 

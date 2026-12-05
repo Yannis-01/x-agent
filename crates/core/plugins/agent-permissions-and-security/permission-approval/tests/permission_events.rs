@@ -156,6 +156,8 @@ async fn sdv_permission_event_field_names() {
     }
     let rules = PermissionRulesUpdatedProperties {
         timestamp: 1,
+        // 工作区级的规则没有会话。
+        session_id: String::new(),
         allow_rules: Default::default(),
         deny_rules: Default::default(),
         ask_rules: Default::default(),
@@ -164,6 +166,13 @@ async fn sdv_permission_event_field_names() {
     for key in ["timestamp", "allowRules", "denyRules", "askRules"] {
         assert!(value.get(key).is_some(), "{key}");
     }
+    assert!(value.get("sessionID").is_none(), "{value}");
+    let rules = PermissionRulesUpdatedProperties {
+        session_id: "s".into(),
+        ..rules
+    };
+    let value = serde_json::to_value(&rules).unwrap();
+    assert_eq!(value["sessionID"], "s", "{value}");
     let timeout = PermissionTimeoutProperties {
         timestamp: 1,
         session_id: "s".into(),
@@ -259,6 +268,14 @@ async fn sdv_permission_rules_updated_event() {
     let events = take(&log);
     let last = events.last().expect("rules_updated event");
     assert_microsecond_timestamp(last.timestamp);
+    // 配置里的规则属于工作区，不属于某个会话。
+    assert!(last.session_id.is_empty());
+    assert!(
+        serde_json::to_value(&*last)
+            .unwrap()
+            .get("sessionID")
+            .is_none()
+    );
     assert_eq!(
         last.allow_rules.get("localSettings").map(|r| r.as_slice()),
         Some(&["Bash(git status)".to_owned()][..])

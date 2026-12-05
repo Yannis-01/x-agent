@@ -762,3 +762,24 @@ async fn split_global_update_reports_second_file_conflict_and_preserves_private_
         serde_json::from_slice(&fs::read(f.tmp.path().join(".cac.json")).unwrap()).unwrap();
     assert_eq!(disk["token"], "private");
 }
+
+#[test]
+fn binding_a_missing_directory_is_an_invalid_request() {
+    let tmp = TempDir::new().unwrap();
+    let engine = SettingsEngine::new(SettingsPaths {
+        user_dir: tmp.path().join("user"),
+        additional_dir: None,
+        home_dir: tmp.path().to_owned(),
+    });
+    let missing = tmp.path().join("missing");
+    let error = engine
+        .bind_workspace(WorkspaceBinding {
+            root: missing.clone(),
+            directory: missing,
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap_err();
+    // 目录不存在由调用方的入参造成，不能报告成存储故障。
+    assert!(matches!(error, SettingsError::InvalidRequest(_)), "{error}");
+}

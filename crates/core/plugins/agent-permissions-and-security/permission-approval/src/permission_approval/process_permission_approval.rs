@@ -6,12 +6,36 @@ use super::{
 use crate::contracts::permission_approval::*;
 use serde_json::Value;
 use std::sync::Arc;
-use std::{collections::BTreeMap, sync::Mutex};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+use tokio::sync::Notify;
 
 /// Prepared Cordis invocation, abandoned if the business transaction does not commit.
 pub(crate) type PreparedEffect = Box<dyn FnOnce() -> Result<(), ApprovalError> + Send>;
 pub(crate) type PrepareEffect =
     Arc<dyn Fn(String) -> Result<PreparedEffect, ApprovalError> + Send + Sync>;
+
+/// 发布闸：记录正在提交的请求数量。一次提交从写入存储开始，到对应事件发出为止。
+#[derive(Default)]
+struct Publication {
+    committing: AtomicUsize,
+    idle: Notify,
+}
+
+/// 一次进行中的提交；离开作用域时结束提交，最后一个提交结束时唤醒等待方。
+pub(super) struct CommitGuard<'a>(&'a Publication);
+impl Drop for CommitGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.committing.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.0.idle.notify_waiters();
+        }
+    }
+}
 
 /// 我们定义的审批协调器，组合存储、长期授权处理器目录、通知和时钟。
 /// 状态变化交给 Store 原子提交，协调器负责组织步骤。
@@ -28,6 +52,7 @@ pub struct PermissionApproval {
     // 按会话作用域记录连续超时的次数。
     timeout_streaks: Mutex<BTreeMap<AskScope, u32>>,
     signal: EffectSignal,
+    publication: Publication,
 }
 impl PermissionApproval {
     /// 使用配置里的默认超时；配置变更时插件通过它更新。
@@ -54,6 +79,7 @@ impl PermissionApproval {
             prepare_effect,
             signal,
             timeout_streaks: Mutex::new(BTreeMap::new()),
+            publication: Publication::default(),
         }
     }
     pub(crate) fn project<T>(&self, outcome: StoreOutcome<T>) -> Result<T, ApprovalError> {
@@ -63,8 +89,25 @@ impl PermissionApproval {
         }
         outcome.result
     }
+    /// 开始一次提交。提交结束之前，等待方即使看到结果就绪也不会返回，
+    /// 因此调用方恢复执行时，这次提交的事件已经发出。
+    pub(super) fn committing(&self) -> CommitGuard<'_> {
+        self.publication.committing.fetch_add(1, Ordering::AcqRel);
+        CommitGuard(&self.publication)
+    }
+    /// 等待已经开始的提交全部发出事件。
+    async fn await_publication(&self) {
+        loop {
+            let notified = self.publication.idle.notified();
+            if self.publication.committing.load(Ordering::Acquire) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
     /// Process due records and dispatch accepted unstarted business effects through Cordis.
     pub async fn maintenance(&self) -> Result<(), ApprovalError> {
+        let _commit = self.committing();
         self.project(self.store.collect().await?)?;
         for id in self.store.pending_effects().await? {
             if let Ok(start) = (self.prepare_effect)(id) {
@@ -75,10 +118,12 @@ impl PermissionApproval {
     }
     /// Business callback used by the host when this approval scope closes.
     pub async fn close(&self) -> Result<CancelScopeReceipt, ApprovalError> {
+        let _commit = self.committing();
         self.project(self.store.close_pending(None, None).await?)
     }
     pub(super) async fn read(&self, id: String) -> Result<AskRecord, ApprovalError> {
         self.maintenance().await?;
+        let _commit = self.committing();
         self.project(self.store.get(id).await?)
     }
     /// 连续超时多少次后，在等待结果里附带“可能无人值守”的提示。
@@ -272,6 +317,7 @@ impl ManagePermissionApproval for PermissionApproval {
     ) -> ApprovalFuture<'_, PendingAskPage> {
         Box::pin(async move {
             self.maintenance().await?;
+            let _commit = self.committing();
             self.project(self.store.get_pending_permission_asks(query).await?)
         })
     }
@@ -282,6 +328,7 @@ impl ManagePermissionApproval for PermissionApproval {
         // 列出所有会话范围下的待审批请求。
         Box::pin(async move {
             self.maintenance().await?;
+            let _commit = self.committing();
             let requests = self.project(
                 self.store
                     .list_all_pending(DEFAULT_PENDING_PAGE_SIZE)
@@ -311,6 +358,7 @@ impl ManagePermissionApproval for PermissionApproval {
                 (EffectPreparation::None, None)
             };
             // 3. 在 Store 中原子处理状态竞争、命令重放及效果记录，防止重复接受决定。
+            let _commit = self.committing();
             let outcome = self
                 .store
                 .transition(
@@ -331,6 +379,7 @@ impl ManagePermissionApproval for PermissionApproval {
             //    批准只影响当前请求。用户正常回复后重置该会话的连续超时计数。
             if result.applied {
                 if result.request.state == AskState::Rejected {
+                    let _commit = self.committing();
                     self.project(
                         self.store
                             .close_pending(
@@ -350,6 +399,7 @@ impl ManagePermissionApproval for PermissionApproval {
             // 已有最终结果就直接返回；因此 Reply 先于 wait 到达也不会丢失。
             let first = self.read(id.clone()).await?;
             if Self::ready(&first.view) {
+                self.await_publication().await;
                 return Ok(self.settle_wait(first.view));
             }
             // observe 原子读取并建立观察，避免“读取后、订阅前”错过状态变化。
@@ -359,6 +409,8 @@ impl ManagePermissionApproval for PermissionApproval {
             loop {
                 let current = observation.latest();
                 if Self::ready(&current.view) {
+                    // 状态就绪只说明存储已提交；等这次提交的事件发出后再放行调用方。
+                    self.await_publication().await;
                     return Ok(self.settle_wait(current.view.clone()));
                 }
                 if closing {
@@ -376,6 +428,7 @@ impl ManagePermissionApproval for PermissionApproval {
         Box::pin(async move {
             self.validate_command(&command.request_id, &command.command_id, None)?;
             self.read(command.request_id.clone()).await?;
+            let _commit = self.committing();
             self.project(
                 self.store
                     .transition(command.request_id.clone(), AskCommand::Cancel(command))
@@ -387,6 +440,9 @@ impl ManagePermissionApproval for PermissionApproval {
         &self,
         scope: AskScope,
     ) -> ApprovalFuture<'_, CancelScopeReceipt> {
-        Box::pin(async move { self.project(self.store.close_pending(Some(scope), None).await?) })
+        Box::pin(async move {
+            let _commit = self.committing();
+            self.project(self.store.close_pending(Some(scope), None).await?)
+        })
     }
 }
