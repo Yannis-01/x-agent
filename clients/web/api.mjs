@@ -84,11 +84,26 @@ export function newCommand() {
 
 const segment = encodeURIComponent;
 const validSegment = value => typeof value === "string" && value.trim() && value !== "." && value !== "..";
+const API_BASE_PATHS = { 1: "/api/v1", 2: "/api/v2" };
 const localRequest = { mode: "same-origin", credentials: "omit", redirect: "error", cache: "no-store" };
 const browserSecret = value => typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
 const validExportSize = size => Number.isSafeInteger(size) && size > 0 && size <= 20 * 1024 * 1024;
 const validDigest = value => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const validRevision = value => Number.isSafeInteger(value) && value >= 0;
+
+function validatePromptReceipt(receipt, sessionId) {
+    if (receipt?.session_id !== sessionId
+        || !["started", "queued"].includes(receipt.status)
+        || typeof receipt.prompt_id !== "string"
+        || typeof receipt.message_id !== "string"
+        || typeof receipt.workspace_id !== "string"
+        || (receipt.status === "started" && !receipt.prompt_id)
+        || (receipt.status === "queued"
+            && (typeof receipt.commandUuid !== "string" || !receipt.commandUuid))) {
+        throw new Error("服务端返回了无效的 prompt 回执。");
+    }
+    return receipt;
+}
 const workerResourceFields = new Set(["cpu_millis", "resident_memory_bytes", "disk_used_bytes", "active_calls"]);
 
 function validWorkerResources(value) {
@@ -221,8 +236,10 @@ export class ApiClient {
         this.#backupConfirmations = new WeakMap();
     }
 
-    async #request(path, { body, signal, cursor, limit, after, sessionId, lastEventId, streaming = false, accept, boundedError = false } = {}) {
+async #request(path, { body, signal, cursor, limit, after, sessionId, lastEventId, streaming = false, accept, boundedError = false, apiVersion = 1 } = {}) {
         if (!this.#token) throw new Error("客户端已断开。");
+        const apiBasePath = API_BASE_PATHS[apiVersion];
+        if (!apiBasePath) throw new Error("无效的 API 版本。");
         const headers = new Headers({
             Authorization: `Bearer ${this.#token}`,
             Accept: accept ?? (streaming ? "text/event-stream" : "application/json"),
@@ -239,7 +256,7 @@ export class ApiClient {
         if (lastEventId) headers.set("Last-Event-ID", lastEventId);
         if (cursor) query.set("cursor", cursor);
         const search = query.toString();
-        const url = `/api/v1${path}${search ? `?${search}` : ""}`;
+        const url = `${apiBasePath}${path}${search ? `?${search}` : ""}`;
         const response = await this.#fetch(url, {
             ...localRequest,
             method: body ? "POST" : "GET",
@@ -674,17 +691,29 @@ export class ApiClient {
         })).json();
     }
 
-    /** Submit a prompt to the V2 runtime loop; the response is a 202 receipt, not a Turn. */
-    async submitPrompt(sessionId, prompt, command, signal) {
-        const body = { prompt };
-        if (command?.request_id) body.request_id = command.request_id;
-        const receipt = await (await this.#request(`/sessions/${segment(sessionId)}/promptAsync`, {
-            signal, body,
-        })).json();
-        if (typeof receipt?.submission_id !== "string" || !receipt.submission_id) {
-            throw new Error("服务端返回了无效的 prompt 回执。");
+    /** Submit a prompt to the V2 runtime loop; returns the v2 receipt, not a Turn. */
+    async submitPrompt(sessionId, promptText, signal) {
+        if (!validSegment(sessionId) || typeof promptText !== "string" || !promptText.trim()) {
+            throw new Error("无效的 prompt 提交。");
         }
-        return receipt;
+        const receipt = await (await this.#request(`/session/${segment(sessionId)}/prompt_async`, {
+            apiVersion: 2,
+            signal,
+            body: { parts: [{ type: "text", text: promptText }] },
+        })).json();
+        return validatePromptReceipt(receipt, sessionId);
+    }
+
+    /** Stop the session's current Run; queued submissions continue afterwards. */
+    async abortSession(sessionId, signal) {
+        if (!validSegment(sessionId)) throw new Error("无效的会话标识。");
+        const accepted = await (await this.#request(`/session/${segment(sessionId)}/abort`, {
+            apiVersion: 2,
+            signal,
+            body: {},
+        })).json();
+        if (typeof accepted !== "boolean") throw new Error("服务端返回了无效的中止结果。");
+        return accepted;
     }
 
     async cancelTurn(turnId, stateVersion, reason, command, signal) {

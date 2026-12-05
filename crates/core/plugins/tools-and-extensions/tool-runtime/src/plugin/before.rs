@@ -26,6 +26,7 @@ impl ToolBeforePolicyPlugin {
         install(context, config).await
     }
 }
+
 impl Plugin for ToolBeforePolicyPlugin {
     type Config = ToolBeforePolicyConfig;
     type Input = Self::Config;

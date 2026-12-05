@@ -330,13 +330,20 @@ impl Plugin for PermissionEvaluatePlugin {
             config.clone(),
         ));
         ctx.on::<ToolBeforeEvent>(
-            Listener::around(move |_, request: ToolBeforeRequest, _| {
+            Listener::around(move |_, request: ToolBeforeRequest, next| {
                 let engine = engine.clone();
                 Box::pin(async move {
-                    let input = request.input().clone();
-                    handle_tool_execute_before(&engine, &input)
+                    // 这个事件是公共的，其他插件也可能监听。先给出权限判断，再让后面的监听继续执行，
+                    // 最后取其中更严格的结论，避免跳过别人的拒绝或询问。
+                    let own = handle_tool_execute_before(&engine, request.input())
                         .await
-                        .map_err(CallbackError::with_source)
+                        .map_err(CallbackError::with_source)?;
+                    let downstream = next.run(request).await?;
+                    Ok(
+                        crate::permission_evaluate::handle_tool_execute_before::stricter(
+                            own, downstream,
+                        ),
+                    )
                 })
             })
             .options(ListenerOptions::global()),

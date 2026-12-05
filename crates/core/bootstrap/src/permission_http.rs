@@ -266,7 +266,9 @@ fn request_failed(status: u16, detail: &str) -> Response {
     };
     (
         status,
-        Json(ErrorResponse::new(code, detail, status.is_server_error())),
+        Json(
+            ErrorResponse::new(code, detail, status.is_server_error()).with_status(status.as_u16()),
+        ),
     )
         .into_response()
 }

@@ -30,7 +30,7 @@ impl ContextAttachments {
         &self,
         meter: Option<&ContextTokenMeterService>,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         context_window: Option<u64>,
         sections: &mut StaticSections,
         dynamic: &[Attachment],
@@ -89,7 +89,7 @@ impl ContextAttachments {
         &self,
         meter: &ContextTokenMeterService,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         sections: &mut StaticSections,
         static_tokens: &mut u64,
         limit: u64,
@@ -121,7 +121,7 @@ impl ContextAttachments {
         &self,
         meter: &ContextTokenMeterService,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         sections: &StaticSections,
     ) -> Result<u64, MeterError> {
         let messages: Vec<_> = sections
@@ -140,7 +140,7 @@ impl ContextAttachments {
         &self,
         meter: &ContextTokenMeterService,
         session_id: &SessionId,
-        model: &ModelId,
+        model: &ModelRef,
         share: TokenShare<'_>,
     ) {
         let TokenShare {

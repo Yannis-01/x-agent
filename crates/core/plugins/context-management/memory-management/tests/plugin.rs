@@ -33,7 +33,7 @@ async fn memory_requires_sqlite_and_searches_the_committed_scope() {
         let mut revision = prior_revision;
         loop {
             if let Ok(memory) = context.get::<MemoryService>() {
-                break memory.trace(context.clone()).original().clone();
+                break memory;
             }
             revision = memory_fiber.wait_state(revision).await.unwrap().revision;
         }
@@ -62,14 +62,17 @@ async fn memory_requires_sqlite_and_searches_the_committed_scope() {
         )
         .unwrap();
     let hits = memory
-        .search(
-            &call,
-            "CAFE",
-            MemorySearchLimits {
-                max_results: 1,
-                max_snippet_bytes: 100,
-            },
-        )
+        .call(|memory, _| {
+            memory.search(
+                &call,
+                "CAFE",
+                MemorySearchLimits {
+                    max_results: 1,
+                    max_snippet_bytes: 100,
+                },
+            )
+        })
+        .unwrap()
         .unwrap();
     assert_eq!(hits[0].reference_id, "memory");
 

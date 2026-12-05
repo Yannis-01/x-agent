@@ -67,8 +67,6 @@ pub enum TurnRunnerError {
     AlreadyClaimed,
     Shutdown,
     KernelUnavailable,
-    /// Runtime 已隔离此执行代次，应用保留原 Turn 供恢复。
-    Runtime(agent_runtime_contracts::execution_and_scheduling::AgentError),
     ContextMismatch,
     PinnedRouteUnavailable,
     StateUnavailable,
@@ -91,7 +89,6 @@ impl fmt::Display for TurnRunnerError {
             Self::AlreadyClaimed => "turn already has an execution owner",
             Self::Shutdown => "turn scheduler is stopping",
             Self::KernelUnavailable => "the managed kernel is temporarily unavailable",
-            Self::Runtime(error) => return error.fmt(formatter),
             Self::ContextMismatch => "execution context does not match the stored turn",
             Self::PinnedRouteUnavailable => {
                 "the originally pinned runtime is temporarily unavailable"

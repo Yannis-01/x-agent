@@ -5,6 +5,8 @@
 use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, EntryValue, Revision,
 };
+use serde::ser::SerializeMap;
+use serde::{Serialize, Serializer};
 use serde_json::Value;
 
 use super::time::parse_iso8601_millis;
@@ -37,6 +39,9 @@ pub const IS_META: &str = "isMeta";
 pub const SESSION_ID: &str = "sessionId";
 /// 消息体。
 pub const MESSAGE: &str = "message";
+
+/// 落盘行顶层最先写出的键，按此顺序；条目里没有的键跳过。
+const LEADING_KEYS: [&str; 4] = [TYPE, SUBTYPE, UUID, TIMESTAMP];
 
 /// 按 `type` / `subtype` 判定条目类别。
 ///
@@ -107,11 +112,39 @@ pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
 }
 
 /// 编码为一行：紧凑 JSON + 末尾 `\n`。
+///
+/// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp`，便于按行浏览与检索；
+/// 其余键按映射原有的键名顺序排在其后。读取方按键取值，不依赖键序。
 pub fn encode_line(value: &EntryValue) -> Vec<u8> {
     // 序列化 serde_json::Value 不会失败：键恒为字符串、数字有限、底层写入 Vec 无 IO。
-    let mut line = serde_json::to_vec(value).expect("serializing serde_json::Value cannot fail");
+    let mut line =
+        serde_json::to_vec(&LeadingKeys(value)).expect("serializing serde_json::Value cannot fail");
     line.push(b'\n');
     line
+}
+
+/// 按固定键序序列化条目：先写 [`LEADING_KEYS`] 中出现的顶层键，再按映射原有顺序写其余键。
+struct LeadingKeys<'a>(&'a EntryValue);
+
+impl Serialize for LeadingKeys<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let Some(fields) = self.0.as_object() else {
+            // 非对象条目没有键序可言，原样写出。
+            return self.0.serialize(serializer);
+        };
+        let mut map = serializer.serialize_map(Some(fields.len()))?;
+        for key in LEADING_KEYS {
+            if let Some(value) = fields.get(key) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        for (key, value) in fields {
+            if !LEADING_KEYS.contains(&key.as_str()) {
+                map.serialize_entry(key, value)?;
+            }
+        }
+        map.end()
+    }
 }
 
 /// 读取 `timestamp` 字段并解析为 epoch 毫秒；字段缺失、非字符串或无法解析时返回 `None`。

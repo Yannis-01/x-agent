@@ -64,7 +64,15 @@ async fn capture_service(
     let context = runtime.context();
     let prepared = PreparedPlugin::prepare(SnapshotCapturePlugin, backend).unwrap();
     let fiber = context.spawn(prepared).await.unwrap();
-    (context.get::<SnapshotCaptureService>().unwrap().trace(context.clone()).original().clone(), fiber)
+    (
+        context
+            .get::<SnapshotCaptureService>()
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
+        fiber,
+    )
 }
 
 struct SelectedBackend(AtomicUsize);

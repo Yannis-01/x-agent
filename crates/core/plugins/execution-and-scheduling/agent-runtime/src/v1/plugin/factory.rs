@@ -4,20 +4,20 @@ use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle};
 use core_contracts::plugin_descriptor::LogicalPluginDescriptor;
 use std::io;
 
-/// 将 Runtime 安装到调用方指定的 Cordis 上下文。
+/// 把 Agent Runtime 安装到调用方指定的 Cordis 上下文。
 #[derive(Default)]
-pub struct Factory;
+pub struct AgentRuntimePlugin;
 
 /// 保存当前代次的 Fiber 句柄，供宿主观测和退役。
 pub struct Activation(FiberHandle);
 
-impl Factory {
-    /// 构造可供宿主挂载的插件工厂。
+impl AgentRuntimePlugin {
+    /// 构造可供宿主挂载的 Runtime 插件。
     pub const fn new() -> Self {
         Self
     }
 
-    /// 返回当前工厂发布的逻辑插件描述。
+    /// 返回当前 Runtime 插件发布的逻辑插件描述。
     pub fn descriptor(&self) -> &'static LogicalPluginDescriptor {
         crate::DESCRIPTOR
     }
@@ -25,7 +25,7 @@ impl Factory {
     /// 在目标上下文激活插件，返回此代次的控制句柄。
     pub async fn activate(self, context: &Context) -> io::Result<Activation> {
         context
-            .plugin(self, None)
+            .plugin(self, ())
             .await
             .map(Activation)
             .map_err(io::Error::other)

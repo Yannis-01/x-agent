@@ -1,6 +1,7 @@
 //! pre/post 决策 hook：单次 `query_with` 分发与 `Final` 覆盖项应用。
 
 use super::*;
+use model_access_contracts::inference::{SystemBlock, ToolSchema};
 
 impl Inner {
     /// 发布 hook 并取第一个响应的决策；无人响应返回 `None`，即默认流程。
@@ -35,22 +36,20 @@ impl Inner {
         &self,
         request: &mut RequestContext,
         edits: &[SystemMessageEdit],
-        tools_override: Option<&[ToolDefinition]>,
+        tools_override: Option<&[ToolSchema]>,
         attachments: &[Attachment],
     ) {
-        apply_edits(&mut request.system_prompt, edits);
+        apply_edits(&mut request.system, edits);
         if let Some(definitions) = tools_override {
-            request.tools = ToolsContext {
-                definitions: definitions.to_vec(),
-            };
+            request.tools = definitions.to_vec();
         }
         request
             .messages
-            .extend(self.attachment_messages(attachments));
+            .extend(super::request::adapter_messages(self.attachment_messages(attachments)));
     }
 }
 
-fn apply_edits(prompt: &mut Vec<String>, edits: &[SystemMessageEdit]) {
+fn apply_edits(prompt: &mut Vec<SystemBlock>, edits: &[SystemMessageEdit]) {
     for edit in edits {
         match edit {
             SystemMessageEdit::Append(lines) => prompt.extend_from_slice(lines),

@@ -15,8 +15,6 @@ use tokio::{
 pub(super) struct AcceptedInput {
     pub submission_id: SubmissionId,
     pub prompt: Prompt,
-    /// 宿主借用型服务的派发通道。
-    pub host_dispatch: Option<HostedRunDispatch>,
 }
 /// 活动 Run 的内部阶段；只用于迁移与取消判定，不直接对外发布。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -39,8 +37,6 @@ pub(super) struct ActiveRun<H> {
     pub stage: RunStage,
     pub cancellation_token: CancellationToken,
     pub pending_prompt: Option<Prompt>,
-    /// 进入活动槽后由唯一 worker 取走。
-    pub host_dispatch: Option<HostedRunDispatch>,
     pub loop_handle: Option<Arc<H>>,
     pub abort_requested: bool,
     /// 最近一次从真实 Loop 句柄读到的状态，发布时不再凭空合成。
@@ -58,10 +54,12 @@ pub(super) struct InstanceState<H> {
     pub next_run_seq: u64,
     pub snapshot_version: u64,
 }
-/// 持有不可变实例上下文、状态订阅和唯一 worker。
+/// 持有不可变实例上下文、代次上下文、状态订阅和唯一 worker。
 pub(super) struct AgentInstance<H: LoopHandle> {
+    /// 本次插件代次的 Cordis 上下文；随实例向下游（worker）传递。
+    pub(super) ctx: PluginRunContext,
     pub agent_context: Arc<AgentContext>,
-    pub session_lane: SessionLane,
+    pub session_id: SessionId,
     agent_options: AgentOptions,
     pub runtime_config: Arc<RuntimeConfig>,
     pub state: Mutex<InstanceState<H>>,
@@ -70,17 +68,34 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     worker_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
 
+/// 构造一代实例所需的装配输入；构造完成后所有权转交实例。
+pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
+    /// 本次插件代次的 Cordis 上下文，随实例向下游传递。
+    pub ctx: PluginRunContext,
+    pub identity: AgentIdentity,
+    pub session_id: SessionId,
+    pub generation: u64,
+    pub agent_options: AgentOptions,
+    pub runtime_config: Arc<RuntimeConfig>,
+    pub loop_factory: Arc<F>,
+    pub conversation_history: Option<ConversationHistory>,
+}
+
 impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// 为新代次构造上下文，用弱引用启动 worker，避免两个对象相互持有。
     pub fn new<F: LoopFactory<Handle = H> + 'static>(
-        identity: AgentIdentity,
-        session_lane: SessionLane,
-        generation: u64,
-        agent_options: AgentOptions,
-        runtime_config: Arc<RuntimeConfig>,
-        loop_factory: Arc<F>,
-        conversation_history: Option<ConversationHistory>,
+        assembly: AgentInstanceAssembly<F>,
     ) -> Arc<Self> {
+        let AgentInstanceAssembly {
+            ctx,
+            identity,
+            session_id,
+            generation,
+            agent_options,
+            runtime_config,
+            loop_factory,
+            conversation_history,
+        } = assembly;
         let agent_context = Arc::new(AgentContext {
             identity: identity.clone(),
             generation,
@@ -88,14 +103,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             parent_agent_id: agent_options.parent_agent_id.clone(),
             agent_name: agent_options.agent_name.clone(),
             agent_type: agent_options.agent_type.clone(),
-            source: agent_options.source.clone(),
+            mode: None,
             system_prompt: agent_options.system_prompt.clone(),
-            extras: agent_options.extras.clone(),
-            model: agent_options.model.clone().expect("normalized model"),
-            tool_policy: agent_options
-                .tool_policy
-                .clone()
-                .expect("normalized policy"),
+            // 空扩展与未声明等价；空来源表示调用方未声明，二者都不占位。
+            extras: (!agent_options.extras.is_empty()).then(|| agent_options.extras.clone()),
+            // 未指定模型时保持 `None`；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
+            model: agent_options.model.clone(),
+            // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
+            source: (!agent_options.source.is_empty()).then(|| agent_options.source.clone()),
+            tool_policy: agent_options.tool_policy.clone(),
         });
         let worker_wakeup = Arc::new(Notify::new());
         let snapshot_updates = watch::channel(AgentSnapshot {
@@ -116,8 +132,9 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 conversation_history,
             ));
             Self {
+                ctx,
                 agent_context,
-                session_lane,
+                session_id,
                 agent_options,
                 runtime_config,
                 state: Mutex::new(InstanceState {
@@ -152,11 +169,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         self.state.lock().unwrap().ensure_accepting().err()
     }
     /// 原子分配提交标识，并在返回回执前预留活动位置或加入队尾。
-    pub fn accept_input(
-        &self,
-        prompt: Prompt,
-        host_dispatch: Option<HostedRunDispatch>,
-    ) -> Result<RunAgentReceipt, AgentError> {
+    pub fn accept_input(&self, prompt: Prompt) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
         if state.active_run.is_some()
@@ -171,7 +184,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let input = AcceptedInput {
             submission_id: submission_id.clone(),
             prompt,
-            host_dispatch,
         };
         let disposition = if state.active_run.is_none() {
             RunDisposition::Started {
@@ -204,7 +216,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             stage: RunStage::Pending,
             cancellation_token: CancellationToken::new(),
             pending_prompt: Some(input.prompt),
-            host_dispatch: input.host_dispatch,
             loop_handle: None,
             abort_requested: false,
             observed_loop_status: None,
@@ -383,21 +394,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(loop_handle) = loop_handle {
             loop_handle.abort();
         }
-    }
-    /// 在目录锁保护下关闭空闲持久代次，唤醒 worker 使其退出。
-    pub fn retire_idle_generation(&self) -> bool {
-        let mut state = self.state.lock().unwrap();
-        if state.lifecycle != InstanceLifecycle::Active
-            || state.fault.is_some()
-            || state.active_run.is_some()
-            || !state.pending_inputs.is_empty()
-        {
-            return false;
-        }
-        state.lifecycle = InstanceLifecycle::Closed;
-        self.publish_snapshot(&mut state);
-        self.worker_wakeup.notify_one();
-        true
     }
     /// 等待同一个 worker 退出；超时保留任务句柄，便于后续重试。
     pub async fn join_worker(&self) -> Result<(), AgentError> {

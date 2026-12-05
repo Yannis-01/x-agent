@@ -1,17 +1,10 @@
 //! 会话读写端口的装配和访问。托管端口保留 Cordis 代次检查。
 
 use super::ServerState;
-use context_management_contracts::{SessionBranchWriter, SessionCreator, SessionMessageReader};
+use context_management_contracts::{SessionBranchWriter, SessionMessageReader};
 use std::sync::Arc;
 
 impl ServerState {
-    pub(crate) fn bind_session_creator(
-        &mut self,
-        service: Arc<crate::sessions::SessionCreateService>,
-    ) {
-        self.session_creator = Some(service);
-    }
-
     pub(crate) fn bind_session_deletion(
         &mut self,
         service: Arc<crate::session_deletion::SessionDeletionService>,
@@ -75,37 +68,6 @@ impl ServerState {
                 reader
             }),
             None => None,
-        }
-    }
-
-    pub(crate) fn bind_session_catalog(
-        &mut self,
-        service: Arc<crate::session_catalog::SessionCatalogService>,
-    ) {
-        self.session_catalog = Some(service);
-    }
-
-    pub(crate) fn session_catalog_reader(
-        &self,
-    ) -> Option<Arc<dyn context_management_contracts::SessionCatalogReader>> {
-        match &self.session_catalog {
-            Some(service) => Some(service.clone()),
-            // 嵌入式状态与夹具没有插件装配。生产状态安装读端口后不会走此分支。
-            None => self.storage.as_ref().map(|store| {
-                let backend: Arc<dyn context_management_contracts::SessionCatalogReader> =
-                    Arc::new(store.clone());
-                backend
-            }),
-        }
-    }
-
-    pub(crate) fn session_creator(&self) -> Option<&dyn SessionCreator> {
-        match &self.session_creator {
-            Some(service) => Some(service.as_ref()),
-            None => self
-                .storage
-                .as_ref()
-                .map(|store| store as &dyn SessionCreator),
         }
     }
 

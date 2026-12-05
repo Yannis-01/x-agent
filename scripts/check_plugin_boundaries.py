@@ -11,6 +11,9 @@ PLUGIN_DOMAINS = {
     "execution-and-scheduling", "interfaces-and-services",
     "agent-permissions-and-security", "infrastructure", "observability",
 }
+# Host-facing composition plugins that coordinate several domains sit directly under
+# plugins/ instead of claiming one business domain. Their domain label is the directory name.
+ROOT_LEVEL_PLUGINS = {"session-controller"}
 WIRE_DEPENDENCIES = {"serde", "serde_json", "schemars"}
 NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
@@ -89,7 +92,7 @@ def implements_plugin(source, namespaces, trait_paths=()):
 
 def split_scopes(code):
     """Separate lexical blocks while retaining grouped use items as one item."""
-    parts, children, position = [], [], 0
+    parts, children, position, skipped = [], [], 0, 0
     token = re.compile(r"\buse\s+[^;]+;|\{")
     while match := token.search(code, position):
         if match.group().startswith("use"):
@@ -103,7 +106,8 @@ def split_scopes(code):
         header = code[position:match.start()]
         module = bool(re.search(r"\bmod\s+\w+\s*$", header))
         parts.append(code[position:start] + "}")
-        children.append((code[start:end - 1], module))
+        children.append((code[start:end - 1], module, match.start() - skipped))
+        skipped += end - 1 - start
         position = end
     parts.append(code[position:])
     return "".join(parts), children
@@ -157,7 +161,7 @@ def scope_implements_plugin(code, namespaces, inherited_names=(), trait_paths=()
     return bool(re.search(pattern, code, re.DOTALL)) or any(
         scope_implements_plugin(child, namespaces if module else visible_namespaces,
                                 () if module else names, trait_paths)
-        for child, module in children)
+        for child, module, _ in children)
 
 
 PLUGIN_ROOT = ("crates", "core", "plugins")
@@ -237,9 +241,13 @@ def ownership_problems(location, manifest):
         return []
     problems = []
     ownership = manifest.get("package", {}).get("metadata", {}).get("codeagent", {})
-    if len(location.parts) != 5 or location.parts[3] not in PLUGIN_DOMAINS:
+    if len(location.parts) == 4 and location.name in ROOT_LEVEL_PLUGINS:
+        owner = location.name
+    elif len(location.parts) == 5 and location.parts[3] in PLUGIN_DOMAINS:
+        owner = location.parts[3]
+    else:
         return [f"{location}: plugins belong in crates/core/plugins/<business-domain>/<L2>"]
-    if ownership.get("domain") != location.parts[3]:
+    if ownership.get("domain") != owner:
         problems.append(f"{location}: package.metadata.codeagent.domain must match its business directory")
     expected = location.name.replace("-", "_")
     if ownership.get("plugin_id") != expected or ownership.get("logical_plugins") != [expected]:
@@ -295,6 +303,14 @@ def dependency_problems(root, location, name, dependency, base):
         allowed_plugin_dependency = (location.name == "permission-approval" and name == "codeagent-plugin-permission"
                                      and location.parent.name == "agent-permissions-and-security"
                                      and destination == Path("crates/core/plugins/agent-permissions-and-security/permission"))
+        # Tool suites install their own rewriters and before policies inside their Cordis
+        # generation, which requires the owned installer that only tool-runtime provides.
+        tool_suite_dependency = (
+            location.is_relative_to(Path("crates/core/plugins/tools-and-extensions"))
+            and name == "codeagent-plugin-tool-runtime"
+            and destination == TOOL_RUNTIME
+        )
+        allowed_plugin_dependency = allowed_plugin_dependency or tool_suite_dependency
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}
@@ -402,6 +418,15 @@ def expanded_imports(code):
             for item in use_paths(tree)]
 
 
+def extern_crate_aliases(code):
+    for source, alias in re.findall(
+        r"\bextern\s+crate\s+([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*;",
+        code,
+    ):
+        if alias != "_":
+            yield source, alias or source
+
+
 def crate_root_aliases(code, roots):
     """Resolve whole-crate aliases, including chains and grouped `self as` imports."""
     aliases = set(roots)
@@ -413,11 +438,7 @@ def crate_root_aliases(code, roots):
         parts = path.strip().lstrip(":").split("::")
         if len(parts) == 1 or (len(parts) == 2 and parts[1] == "self"):
             edges.append((parts[0], alias.strip()))
-    for match in re.finditer(
-        r"\bextern\s+crate\s+([A-Za-z_]\w*)(?:\s+as\s+([A-Za-z_]\w*))?\s*;",
-        code,
-    ):
-        edges.append((match[1], match[2] or match[1]))
+    edges.extend(extern_crate_aliases(code))
     for _ in range(len(edges) + 1):
         before = set(aliases)
         aliases.update(alias for source, alias in edges if source in aliases and alias != "_")
@@ -487,6 +508,265 @@ def adapter_problems(member, location, namespaces, sources):
     return problems
 
 
+REMOVED_SERVICE_METHOD = r"(lookup_service|try_service|peek_service)\s*(?=::\s*<|\()"
+CONTEXT_CHAIN = r"(?:\s*\.\s*(?:context|root|clone)\s*\(\s*\))*"
+SERVICE_RECEIVER = re.compile(rf"(?<![\w:.])({RUST_PATH})({CONTEXT_CHAIN})\s*\.\s*{REMOVED_SERVICE_METHOD}")
+SERVICE_TYPE = re.compile(
+    rf"(?<![\w:])(?:<\s*({RUST_PATH})\s*>|({RUST_PATH}))\s*::\s*{REMOVED_SERVICE_METHOD}"
+)
+RUST_REFERENCE = r"(?:&\s*(?:'\w+\s+)?(?:mut\s+)?)?"
+LET_PATTERN = r"\blet\s+((?:[^;{}=]|\{\})+?)\s*=(?!=|>)"
+CONDITION_LET = re.compile(LET_PATTERN)
+BLOCK_CONDITION = re.compile(rf"\b(?:if|while)\s+((?:{LET_PATTERN}|(?!\blet\b)[^;{{}}])+)(?=\{{)")
+
+
+def pattern_binding_names(pattern):
+    # Qualified paths, constructors and explicit field labels do not bind names.
+    pattern = re.sub(rf"(?<![\w:]){RUST_PATH}\s*(?=:(?!:)|[({{])", "", pattern)
+    pattern = re.sub(r"\b\w+(?:::\w+)+\b", "", pattern)
+    return set(re.findall(r"\b[A-Za-z_]\w*\b", pattern)) - {"ref", "mut", "_"}
+
+
+def match_arm_ranges(code):
+    """Locate arm patterns, guards and expressions in a flattened match body."""
+    stack = []
+    start = 0
+    arm = None
+    block_end = None
+    for token in re.finditer(r"::\s*<|=>|\{\}|[()\[\]<>,]", code):
+        value = token[0]
+        if value in {"(", "["} or value.startswith("::") or (value == "<" and stack and stack[-1] == ">"):
+            stack.append({"(": ")", "[": "]"}.get(value, ">"))
+        elif stack:
+            if value == stack[-1]:
+                stack.pop()
+        elif value == ",":
+            if arm:
+                yield *arm, token.start()
+            start, arm, block_end = token.end(), None, None
+        elif value == "=>" and arm is None:
+            arm = (start, token.start())
+        elif value == "{}" and arm:
+            if block_end is None or re.match(r"\s*else\b", code[block_end:token.start()]):
+                block_end = token.end()
+        elif value == "=>" and block_end is not None:
+            # A block expression can end its arm without a comma.
+            yield *arm, block_end
+            arm, block_end = (block_end, token.start()), None
+    if arm:
+        yield *arm, len(code)
+
+
+def block_receiver_bindings(prefix, bindings, condition_patterns):
+    """Retain visible receivers, removing names introduced by block patterns."""
+    bindings = dict(bindings)
+    patterns = list(condition_patterns)
+    loop = re.search(r"\bfor\s+(.+?)\s+in\b[^;{}]*$", prefix)
+    if loop:
+        patterns.append(loop[1])
+    closure = re.search(r"\|([^|]*)\|\s*(?:->[^;{}]*)?$", prefix)
+    if closure:
+        patterns.append(closure[1])
+    for pattern in patterns:
+        for name in re.findall(r"\b[A-Za-z_]\w*\b", pattern):
+            bindings.pop(name, None)
+    return bindings
+
+
+def function_type_parameters(signature):
+    """Extract type parameter names and the remaining signature."""
+    if not signature.startswith("<"):
+        return set(), signature
+    names = set()
+    delimiters = {"<": ">", "(": ")", "[": "]"}
+    stack = [">"]
+    start = 1
+    for token in re.finditer(r"->|[<>()\[\],]", signature[1:]):
+        value = token[0]
+        if len(stack) == 1 and value in {",", ">"}:
+            parameter = signature[start:1 + token.start()].strip()
+            name = re.match(r"(?:#\s*\[[^\]]*\]\s*)*(?!const\b)([A-Za-z_]\w*)", parameter)
+            if name:
+                names.add(name[1])
+            start = 1 + token.end()
+            if value == ">":
+                return names, signature[start:]
+        elif value == stack[-1]:
+            stack.pop()
+        elif value in delimiters:
+            stack.append(delimiters[value])
+    return names, ""
+
+
+def service_type_of(path, symbols):
+    return symbols.get(re.sub(r"\s+", "", path))
+
+
+def cordis_service_calls(code, roots, inherited, bindings, *, crate_root=True):
+    """Track Cordis receivers using local type and constructor evidence."""
+    code, children = split_scopes(code)
+    local_modules = set(re.findall(r"\bmod\s+(\w+)\s*(?=\{|;)", code))
+    aliases = crate_root_aliases(code, roots - local_modules)
+    framework_types = ("Context", "Runtime", "PluginRunContext")
+    symbols = dict(inherited)
+    for path in inherited:
+        if path.split("::", 1)[0] in local_modules:
+            del symbols[path]
+    symbols.update({f"{alias}::{name}": name for alias in aliases for name in framework_types})
+    absolute_roots = roots
+    if crate_root:
+        # Only crate-root extern declarations add aliases to the extern prelude.
+        absolute_roots = roots | {alias for source, alias in extern_crate_aliases(code) if source in roots}
+    symbols.update({f"::{root}::{name}": name for root in absolute_roots for name in framework_types})
+    for item in expanded_imports(code):
+        path, _, alias = item.partition(" as ")
+        if path.endswith("::*"):
+            for name in framework_types:
+                if kind := symbols.get(path[:-1] + name):
+                    symbols[name] = kind
+        else:
+            symbols[alias.strip() or path.rsplit("::", 1)[-1]] = symbols.get(path)
+    for name in re.findall(r"\b(?:struct|enum|trait)\s+(\w+)", code):
+        symbols.pop(name, None)
+
+    for name, path in re.findall(rf"\btype\s+(\w+)\s*=\s*({RUST_PATH})\s*;", code):
+        symbols[name] = service_type_of(path, symbols)
+
+    def receiver_kind(kind, chain):
+        for method in re.findall(r"\.\s*(\w+)", chain):
+            if method == "context" and kind in {"Runtime", "PluginRunContext"}:
+                kind = "Context"
+            elif method != "clone" and not (method == "root" and kind == "Context"):
+                return None
+        return kind
+
+    service_contexts = {"Context", "PluginRunContext"}
+    violations = {match[3] for match in SERVICE_TYPE.finditer(code)
+                  if service_type_of(match[1] or match[2], symbols) in service_contexts}
+    bindings = dict(bindings)
+    child_by_offset = {offset: child for child, _, offset in children}
+
+    def restore_pattern(start, end):
+        return re.sub(
+            r"\{\}",
+            lambda braces: "{" + child_by_offset.get(start + braces.start(), "") + "}",
+            code[start:end],
+        )
+
+    arm_bindings = []
+    for start, arrow, end in match_arm_ranges(code):
+        pattern = re.split(r"\bif\b", restore_pattern(start, arrow), maxsplit=1)[0]
+        arm_bindings.append((start, end, pattern_binding_names(pattern)))
+
+    condition_patterns = {}
+    declaration_code = list(code)
+    for condition in BLOCK_CONDITION.finditer(code):
+        offset = condition.end()
+        patterns = []
+        for match in CONDITION_LET.finditer(code, *condition.span(1)):
+            start, end = match.span(1)
+            pattern = restore_pattern(start, end)
+            # A named field or constructor in a pattern does not introduce a binding.
+            pattern = re.sub(rf"(?<![\w:]){RUST_PATH}\s*(?=:(?!:)|[({{])", "", pattern)
+            patterns.append(pattern)
+            # Condition bindings must not become declarations in the enclosing scope.
+            declaration_code[match.start():match.start() + 3] = "   "
+        condition_patterns[offset] = patterns
+    declarations = re.finditer(
+        r"\blet\s+([^=;]+?)(?:=\s*([^;]*))?;",
+        "".join(declaration_code),
+    )
+    events = [(match.end(), "let", match) for match in declarations]
+    events.extend((match.start(), "call", match) for match in SERVICE_RECEIVER.finditer(code))
+    events.extend((offset, "block", (child, module)) for child, module, offset in children)
+    for offset, event, value in sorted(events, key=lambda item: item[0]):
+        if event == "let":
+            pattern, expression = value.groups()
+            declaration = re.fullmatch(r"\s*(?:mut\s+)?(\w+)\s*(?::\s*(.+))?\s*", pattern)
+            if declaration is None:
+                start, end = value.span(1)
+                annotation = re.search(r"(?<!:):(?!:)", code[start:end])
+                if annotation:
+                    end = start + annotation.start()
+                for name in pattern_binding_names(restore_pattern(start, end)):
+                    bindings.pop(name, None)
+                continue
+            name, annotation = declaration.groups()
+            expression = expression or ""
+            annotated_type = re.fullmatch(rf"{RUST_REFERENCE}({RUST_PATH})\s*", annotation or "")
+            kind = service_type_of(annotated_type[1], symbols) if annotated_type else None
+            if not annotation:
+                constructor = re.match(rf"({RUST_PATH})\s*::\s*new\s*\(", expression)
+                copy = re.fullmatch(rf"{RUST_REFERENCE}(\w+)({CONTEXT_CHAIN})\s*", expression)
+                if constructor and service_type_of(constructor[1], symbols) == "Runtime":
+                    kind = "Runtime"
+                elif copy:
+                    kind = receiver_kind(bindings.get(copy[1]), copy[2])
+            bindings[name] = kind
+        elif event == "call":
+            receiver, chain, method = value.groups()
+            prefix = code[:offset].rstrip()
+            # Expression closures have no child block to isolate their bindings.
+            parameters = re.findall(r"\|([^|]*)\|", prefix.rsplit(";", 1)[-1])
+            shadowed = any(re.search(rf"\b{re.escape(receiver)}\b", item) for item in parameters)
+            shadowed |= any(start <= offset < end and receiver in names
+                            for start, end, names in arm_bindings)
+            if (not shadowed and not prefix.endswith((".", "::"))
+                    and receiver_kind(bindings.get(receiver), chain) in service_contexts):
+                violations.add(method)
+        else:
+            child, module = value
+            prefix = code[:offset]
+            header = re.search(r"\bfn\s+\w+\b\s*([^;{}]*)$", prefix)
+            child_bindings = {}
+            child_symbols = symbols
+            if header:
+                type_parameters, signature = function_type_parameters(header[1])
+                child_symbols = {path: kind for path, kind in symbols.items()
+                                 if path.split("::", 1)[0] not in type_parameters}
+                child_bindings = {
+                    name: service_type_of(path, child_symbols)
+                    for name, path in re.findall(
+                        rf"(?:\(|,)\s*(?:mut\s+)?(\w+)\s*:\s*{RUST_REFERENCE}({RUST_PATH})\s*(?=[,)])",
+                        signature,
+                    )
+                }
+            else:
+                child_bindings = block_receiver_bindings(
+                    prefix, bindings, condition_patterns.get(offset, ()),
+                )
+                for start, end, names in arm_bindings:
+                    if start <= offset < end:
+                        for name in names:
+                            child_bindings.pop(name, None)
+            if module:
+                child_symbols = {path: kind for path, kind in symbols.items()
+                                 if path.startswith("::")}
+            violations.update(cordis_service_calls(
+                child, roots if module else roots - local_modules,
+                child_symbols, {} if module else child_bindings,
+                crate_root=False,
+            ))
+    return violations
+
+
+def removed_cordis_service_calls(root, member, namespaces):
+    problems = []
+    for source in sorted(member.rglob("*.rs")):
+        relative = source.relative_to(member)
+        if set(relative.parts) & {"target", "tmp", ".git"}:
+            continue
+        code = rust_code(source.read_text(encoding="utf-8-sig"))
+        if not re.search(REMOVED_SERVICE_METHOD, code):
+            continue
+        for name in sorted(cordis_service_calls(code, namespaces, {}, {})):
+            problems.append(
+                f"{source.relative_to(root)}: unsupported Cordis v0.3 service API {name}; "
+                "use get with call/call_async, or explicit directory reflection"
+            )
+    return problems
+
+
 def resolve_model_symbols(symbols, imports):
     """Follow imports of the guarded types, including module aliases and globs."""
     symbols = dict(symbols)
@@ -536,7 +816,7 @@ def model_runtime_violations(code, qualified, inherited):
     constructors = re.findall(rf"(?<![\w:])(?:({RUST_PATH})|<\s*({RUST_PATH})\s*>)\s*::\s*new\b", code)
     if any(symbol(path or qualified_path) == "PreparedCall" for path, qualified_path in constructors):
         violations.add("construct PreparedCall")
-    for child, module in children:
+    for child, module, _ in children:
         violations.update(model_runtime_violations(child, qualified, qualified if module else visible))
     return violations
 
@@ -591,6 +871,8 @@ def check_boundaries(root):
             problems.append(f"{location}: Core workspace must not contain the FlagHubSDK package")
         problems.extend(ownership_problems(location, manifest))
         namespaces = {"cordis_rs", "cordis_plugin_sdk", "cordis_kernel"}
+        service_namespaces = set()
+
         model_namespaces = {"model_access_contracts"}
         provider_roots = {"std": {"std"}, "tokio": {"tokio"}}
         for table, production in dependency_tables(manifest):
@@ -603,6 +885,8 @@ def check_boundaries(root):
                     if base == member:
                         problems.append(f"{location}: Core workspace must not depend on FlagHubSDK ({name})")
                     continue
+                if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
+                    service_namespaces.add(name.replace("-", "_"))
                 if not production:
                     continue
                 if package in {"cordis-rs", "cordis-plugin-sdk", "cordis-kernel"}:
@@ -612,6 +896,8 @@ def check_boundaries(root):
                 if package == "tokio":
                     provider_roots["tokio"].add(name.replace("-", "_"))
                 problems.extend(dependency_problems(root, location, name, dependency, base))
+        if service_namespaces:
+            problems.extend(removed_cordis_service_calls(root, member, service_namespaces))
         sources = production_sources(member, targets)
         if location == BOOTSTRAP:
             problems.extend(model_runtime_problems(member, location, model_namespaces, sources))

@@ -61,9 +61,8 @@ async fn request_context_prepends_static_attachments_without_persisting_them() {
     // 静态段只出现在请求消息头部，且每次请求重新前置，不随请求次数累积。
     assert_eq!(first.messages.len(), 2);
     assert_eq!(second.messages.len(), 2);
-    assert_eq!(first.messages[0].kind, MessageKind::Attachment);
-    assert_eq!(first.messages[1].id, MessageId("m1".to_string()));
     assert!(format!("{:?}", first.messages[0].content).contains("static"));
+    assert_adapter_text_message(&first.messages[1], MessageRole::User, "t");
     // 静态段没有写入会话历史。
     assert_eq!(fake.messages_snapshot().len(), 1);
 }
@@ -113,11 +112,13 @@ async fn pre_context_final_appends_additional_attachments() {
 
     // 会话消息保持原样并排在前面，附件消息追加在其后。
     assert_eq!(request.messages.len(), session_messages.len() + 1);
-    assert_eq!(
-        format!("{:?}", &request.messages[..session_messages.len()]),
-        format!("{session_messages:?}")
-    );
-    assert_attachment_message(&request.messages[session_messages.len()], "pre.txt");
+    for (message, original) in request.messages[..session_messages.len()]
+        .iter()
+        .zip(&session_messages)
+    {
+        assert_adapter_text_message(message, original.role.clone(), "t");
+    }
+    assert_adapter_attachment_message(&request.messages[session_messages.len()], "pre.txt");
 }
 
 #[tokio::test]
@@ -144,7 +145,7 @@ async fn pre_context_dispatch_error_falls_back_to_the_default_request() {
             later_polls.lock().unwrap().push("final");
             Ok(PreContextDecision {
                 action: DecisionAction::Final,
-                system_message_edits: vec![SystemMessageEdit::Override(vec!["X".into()])],
+                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("X")])],
                 additional_attachments: vec![],
                 tools_override: None,
             })
@@ -160,7 +161,7 @@ async fn pre_context_dispatch_error_falls_back_to_the_default_request() {
 
     assert_eq!(*polls.lock().unwrap(), ["failing"]);
     // 分发失败按 fail-open 保留默认系统提示词。
-    assert_eq!(request.system_prompt, ["SYS"]);
+    assert_eq!(system_texts(&request), ["SYS"]);
 }
 
 #[tokio::test]
@@ -196,7 +197,7 @@ async fn post_context_subscriber_sees_assembled_request() {
         .take()
         .expect("post_context subscriber was not invoked");
     assert_eq!(payload.session_id, s);
-    assert_eq!(payload.context.system_prompt, ["SYS"]);
+    assert_eq!(system_texts(&payload.context), ["SYS"]);
     assert_eq!(payload.messages.len(), fake.messages_snapshot().len());
     // 订阅方放行（`Ok(None)`）后保持默认流程。
     assert_default_assembly(&request, &fake, &s);
@@ -229,7 +230,7 @@ async fn post_context_final_appends_attachment_message() {
         .unwrap();
 
     assert_eq!(request.messages.len(), original_len + 1);
-    assert_attachment_message(&request.messages[original_len], "a.txt");
+    assert_adapter_attachment_message(&request.messages[original_len], "a.txt");
 }
 
 #[tokio::test]
@@ -292,8 +293,8 @@ async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
     let cwd = fake.cwd().to_string_lossy().into_owned();
     // cwd 由 session 提供并进入组装选项，提示词段落因此带上会话目录。
     assert_eq!(
-        request.system_prompt,
-        vec!["SYS".to_string(), format!("CWD:{cwd}")]
+        system_texts(&request),
+        vec!["SYS", &format!("CWD:{cwd}")]
     );
     let opts = prompt.seen().expect("prompt opts were not captured");
     assert_eq!(opts.cwd, Some(cwd));
@@ -313,7 +314,7 @@ async fn get_request_context_without_tool_catalog_yields_empty_tools() {
         .await
         .unwrap();
 
-    assert!(request.tools.definitions.is_empty());
+    assert!(request.tools.is_empty());
 }
 
 #[tokio::test]
@@ -343,7 +344,8 @@ async fn get_request_context_uses_tool_catalog() {
         .unwrap();
 
     // 工具清单来自 tools 域的目录服务，而不是写死的空清单。
-    assert_eq!(request.tools.definitions, vec![tool()]);
+    assert_eq!(request.tools.len(), 1);
+    assert_eq!(request.tools[0].name, tool().name);
 }
 
 #[tokio::test]
@@ -381,13 +383,7 @@ async fn attachment_with_non_string_content_is_serialized_by_registry() {
 
     // 非字符串负载经注册表序列化，不再因为不是 String 被丢弃。
     assert_eq!(request.messages.len(), original_len + 1);
-    let [MessageBlock::Attachment(value)] = &request.messages[original_len].content[..] else {
-        panic!(
-            "expected one attachment block, got {:?}",
-            request.messages[original_len].content
-        );
-    };
-    assert_eq!(value["serialized"], 42);
+    assert_eq!(attachment_payload(&request.messages[original_len])["serialized"], 42);
 }
 
 #[tokio::test]
@@ -419,5 +415,5 @@ async fn string_attachment_falls_back_when_registry_declines() {
 
     // 注册表回报 SerializationFailed 时退回字符串兜底。
     assert_eq!(request.messages.len(), original_len + 1);
-    assert_attachment_message(&request.messages[original_len], "fallback.txt");
+    assert_adapter_attachment_message(&request.messages[original_len], "fallback.txt");
 }

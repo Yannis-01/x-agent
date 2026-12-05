@@ -5,6 +5,7 @@ use codeagent_plugin_agent_runtime::v1::recovery::{
 };
 use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
 use cordis_plugin_sdk::{FiberState, PreparedPlugin, Runtime};
+use cordis_plugin_sdk::{ServiceVisibility, sdk::PropertyContextExt};
 use core_contracts::SessionId;
 use std::sync::{Arc, Mutex};
 
@@ -34,7 +35,11 @@ async fn read_only_recovery_evidence_remains_available_when_application_recovery
         .unwrap();
     assert_eq!(recovery.ready().await.unwrap().state, FiberState::Active);
     assert_eq!(diagnostic.ready().await.unwrap().state, FiberState::Active);
-    let service = ctx.get::<RecoveryEvidenceService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .reflect()
+        .get::<RecoveryEvidenceService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
 
     app.dispose().await.unwrap();
     assert_eq!(recovery.ready().await.unwrap().state, FiberState::Pending);
@@ -87,7 +92,11 @@ async fn waits_for_dependencies_and_restores_the_published_application_state() {
         .await
         .unwrap();
     assert_eq!(recovery.ready().await.unwrap().state, FiberState::Active);
-    let service = ctx.get::<RecoveryService>().unwrap().trace(ctx.clone()).original().clone();
+    let service = ctx
+        .reflect()
+        .get::<RecoveryService>(ServiceVisibility::Published)
+        .unwrap()
+        .unwrap();
     let report = service.synchronize_startup().unwrap();
     assert_eq!(report.sessions_checked, 1);
     let plan = service.scan().unwrap();

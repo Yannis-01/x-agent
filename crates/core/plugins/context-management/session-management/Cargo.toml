@@ -63,6 +63,9 @@
 [ "dependencies"."serde_json" ]
 "version" = "1"
 
+[ "dependencies"."agent-plugin-http" ]
+"path" = "../../../../common/plugin-http"
+
 [ "dependencies"."sha2" ]
 "version" = "0.10"
 
@@ -109,6 +112,19 @@
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"
+
+[ "dev-dependencies"."axum" ]
+"version" = "0.8"
+
+[ "dev-dependencies"."http-body-util" ]
+"version" = "0.1"
+
+[ "dev-dependencies"."tower" ]
+"version" = "0.5"
+"features" = ["util"]
+
+[ "dev-dependencies"."futures-util" ]
+"version" = "0.3"
 
 [ "build-dependencies" ]
 

@@ -113,7 +113,10 @@ async fn native_projection_enforces_identity_and_does_not_fall_back_after_dispos
     state.bind_session_projection(
         context
             .get::<SessionProjectionService>()
-            .unwrap().trace(context.clone()).original().clone(),
+            .unwrap()
+            .trace(context.clone())
+            .original()
+            .clone(),
     );
     let app = router(state);
     let request = |path: &str| {

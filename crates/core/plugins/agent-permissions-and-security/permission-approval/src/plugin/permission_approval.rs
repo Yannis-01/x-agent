@@ -158,25 +158,36 @@ impl Plugin for PermissionApprovalPlugin {
             ));
         }
         let config = &config;
-        // 默认超时未单独设置时，从配置里读取 permissionWaitTimeoutMs；配置里也没有则永不超时。
-        // TODO(配置插件接入)：配置变更事件接入后，在收到事件时更新超时设置。
-        let mut limits = config.limits.clone();
-        if limits.default_timeout.is_none()
-            && let Some(reader) = &config.settings_reader
-            && let Ok(settings) = reader.read_permission_settings(None).await
-            && let Some(timeout) = settings.permission_wait_timeout
-        {
-            limits.default_timeout = Some(timeout);
-        }
-        let config = &ApprovalConfig {
-            limits,
-            ..config.clone()
+        // 配置里的默认超时：启动时读取 permissionWaitTimeoutMs，配置变更后重新读取。
+        // 单独设置的默认超时优先于配置；配置里也没有时永不超时。
+        let settings_timeout = crate::permission_approval::config::settings_timeout();
+        let load_timeout = {
+            let settings_timeout = settings_timeout.clone();
+            let reader = config.settings_reader.clone();
+            Arc::new(move || {
+                let settings_timeout = settings_timeout.clone();
+                let reader = reader.clone();
+                async move {
+                    let Some(reader) = reader else {
+                        return None;
+                    };
+                    let timeout = reader
+                        .read_permission_settings(None)
+                        .await
+                        .ok()
+                        .and_then(|settings| settings.permission_wait_timeout);
+                    if let Ok(mut value) = settings_timeout.write() {
+                        *value = timeout;
+                    }
+                    timeout
+                }
+            })
         };
         let factory = config.store_factory.clone().unwrap_or_else(|| {
-            Arc::new(MemoryStoreFactory::new(
-                config.limits.clone(),
-                config.clock.clone(),
-            ))
+            Arc::new(
+                MemoryStoreFactory::new(config.limits.clone(), config.clock.clone())
+                    .with_settings_timeout(settings_timeout.clone()),
+            )
         });
         let store = factory.open().await.map_err(std::io::Error::other)?;
         let events = config
@@ -198,14 +209,34 @@ impl Plugin for PermissionApprovalPlugin {
             }) as PreparedEffect)
         });
         // 2. 把存储、效果目录、时钟等组合成业务协调器。
-        let permission_approval = Arc::new(PermissionApproval::new(
+        let coordinator = PermissionApproval::new(
             config,
             store,
             Arc::new(CordisGetPermissionApprovalHandler(ctx.context().clone())),
             events,
             prepare,
             Arc::new(Cancellation(ctx.cancellation())),
-        ));
+        )
+        .with_settings_timeout(settings_timeout.clone());
+        let permission_approval = Arc::new(coordinator);
+        // 启动时读取一次配置里的默认超时。
+        load_timeout().await;
+        // 配置变更后重新读取默认超时；只影响之后创建的审批请求。
+        {
+            let load_timeout = load_timeout.clone();
+            ctx.on::<configuration_and_feature_flags_contracts::services::ConfigChanged>(
+                Listener::observer(move |_, change: configuration_and_feature_flags_contracts::services::SettingsChange| {
+                    let load_timeout = load_timeout.clone();
+                    let _ = &change;
+                    async move {
+                        load_timeout().await;
+                        Ok::<(), CallbackError>(())
+                    }
+                })
+                .options(ListenerOptions::global()),
+            )
+            .map_err(std::io::Error::other)?;
+        }
         let current = permission_approval.clone();
         let cancellation = ctx.cancellation();
         let clock = permission_approval.clock.clone();
@@ -300,15 +331,19 @@ impl Plugin for PermissionApprovalPlugin {
             permission_approval.clone(),
         ));
         ctx.on::<ToolAskEvent>(
-            Listener::around(move |_, request: ToolAskRequest, _| {
+            Listener::around(move |_, request: ToolAskRequest, next| {
                 let handler = handler.clone();
                 Box::pin(async move {
-                    Ok(
-                        crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(
-                            &handler, &request,
-                        )
-                        .await,
+                    // 这个事件是公共的。审批插件接管这次询问时直接给出结论，不再往下传，避免重复向用户询问；
+                    // 不接管时让事件继续传给后面的监听。
+                    match crate::permission_approval::handle_tool_execute_ask::handle_tool_ask(
+                        &handler, &request,
                     )
+                    .await
+                    {
+                        Some(result) => Ok(result),
+                        None => next.run(request).await,
+                    }
                 })
             })
             .options(ListenerOptions::global()),

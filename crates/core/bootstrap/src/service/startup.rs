@@ -25,6 +25,9 @@ use codeagent_plugin_configuration_and_feature_flags::{
     settings::{SettingsEngine, SettingsPaths},
 };
 use codeagent_plugin_extension_management::TrustedKeyRing;
+use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
+    SdkHttpAdapterPlugin, conversions,
+};
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
     SseEventBusConfig, SseEventBusPlugin,
@@ -58,7 +61,6 @@ pub(crate) type FeatureFlagStartupFactory = Box<dyn FnOnce() -> FeatureFlagStart
 /// 可信启动器提供的扩展配置，YAML Profile 只配置已由代码接受的能力。
 pub(crate) struct TrustedStartupPlugins {
     /// 可信宿主为进程内对话指定的模型，生命周期跟随本次 Cordis 挂载。
-    pub(super) agent_model: Option<codeagent_plugin_agent_runtime::SharedModel>,
     pub(super) package_trust: Option<TrustedKeyRing>,
     pub(super) feature_flags: Option<FeatureFlagStartupFactory>,
     pub(super) policy_rules: Vec<codeagent_plugin_security_checks::PolicyRule>,
@@ -150,15 +152,14 @@ impl LocalService {
         .await
     }
 
-    /// 用宿主提供的模型启动可写服务，调用方可通过 `agent_runtime()` 提交多轮对话。
+    /// 用宿主提供的模型启动可写服务，调用方可通过 `agent_runtime().service()` 提交多轮对话。
     /// HTTP Turn 的 Provider 和工具门禁由已有的 `serve_with_model` 接口装配。
     pub async fn open_with_agent_model(
         data_dir: &Path,
         addr: SocketAddr,
         bearer: &str,
         profile: &Profile,
-        model: impl agent_runtime_contracts::services::execution_and_scheduling::ModelRequestDelegate
-        + 'static,
+        model: impl model_access_contracts::inference::LlmRuntimeApi + 'static,
     ) -> io::Result<Self> {
         Self::open_configured(
             data_dir,
@@ -166,7 +167,6 @@ impl LocalService {
             bearer,
             profile,
             TrustedStartupPlugins {
-                agent_model: Some(codeagent_plugin_agent_runtime::SharedModel::new(model)),
                 ..Default::default()
             },
             async |_: &mut Self| Ok(()),
@@ -338,6 +338,16 @@ impl LocalService {
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
+            runtime
+                .mount_handle(
+                    PluginId::from(SdkHttpAdapterPlugin::NAME),
+                    SdkHttpAdapterPlugin,
+                    conversions::routes(),
+                )
+                .await?
+                .ready()
+                .await
+                .map_err(io::Error::other)?;
             let store = if recovered {
                 store
             } else {
@@ -384,13 +394,6 @@ impl LocalService {
                     persistence.clone(),
                 )
                 .await?;
-            // 诊断维护仍允许授权的只读目录查询，与持久事件使用相同的可信存储。
-            let catalog = runtime
-                .mount_service::<_, crate::session_catalog::SessionCatalogService>(
-                    crate::session_catalog::SessionCatalogPlugin,
-                    persistence.clone(),
-                )
-                .await?;
             let projection = runtime
                 .mount_service::<_, crate::session_projection::SessionProjectionService>(
                     crate::session_projection::SessionProjectionPlugin,
@@ -413,7 +416,6 @@ impl LocalService {
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
             state.bind_session_messages(messages);
-            state.bind_session_catalog(catalog);
             state.bind_session_projection(projection);
             state.bind_session_export(export);
             state.bind_recovery_evidence(recovery_evidence);
@@ -449,7 +451,7 @@ impl LocalService {
             state.auth_token = Some(bearer);
             if maintenance {
                 // 只读恢复保留存储与诊断入口，业务插件退出。
-                runtime_plugins::retire(&mut runtime).await?;
+                runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
                 let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
@@ -499,8 +501,9 @@ impl LocalService {
                     plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
-                // HTTP 调度器与进程内调用者共享同一个实例注册表和关停门禁。
-                state.agent_runtime = runtime_plugins::mount_v2(&mut runtime, plugins.agent_model).await?;
+                // 持久 Turn 由 V1 内核直接执行；V2 Runtime 的 HTTP 入口由 session-controller 插件注册。
+                runtime_plugins::mount_v2(&mut runtime).await?;
+                runtime_plugins::mount_session_controller(&mut runtime).await?;
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
                         crate::device_credentials::DeviceCredentialsPlugin,
@@ -539,6 +542,7 @@ impl LocalService {
                         return Err(error);
                     }
                 };
+                let subprocess_host = state.subprocess_host.clone();
                 let service = Self {
                     state,
                     snapshot_wake,
@@ -547,6 +551,7 @@ impl LocalService {
                     instance_lock,
                     platform_login: None,
                     runtime,
+                    subprocess_host,
                     sdk_ready: false,
                     resident_sdk: false,
                     transport,
@@ -726,7 +731,7 @@ impl LocalService {
                 if let Some(login) = service.platform_login.take() {
                     login.close().await?;
                 }
-                runtime_plugins::retire(&mut service.runtime).await?;
+                runtime_plugins::retire(&mut service.runtime, &mut service.state).await?;
                 critical_services::retire_execution_services(
                     &mut service.runtime,
                     &mut service.state,
@@ -915,11 +920,13 @@ pub async fn mount_sse_event_bus(
     runtime: &mut BuiltinRuntime,
     store: &SqliteStore,
 ) -> io::Result<Arc<SseEventBusService>> {
+    let mut mappings = vec![session_fact_mapping()];
+    mappings.extend(permission_event_mappings(Arc::new(store.clone())));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
             SseEventBusPlugin,
             SseEventBusConfig {
-                mappings: vec![session_fact_mapping()],
+                mappings,
                 options: EventBusOptions::default(),
                 source: Some(Arc::new(store.clone())),
             },
@@ -954,6 +961,72 @@ fn session_fact_event_type(fact: &str) -> &'static str {
         "TurnFailed" | "TurnFailedAfterReconciliation" => "task.failed",
         _ => "session.event",
     }
+}
+
+/// 审批插件在 Cordis 事件总线上广播的三个权限通知：转入事件通道，推送给客户端。
+/// 实例级事件流按会话的所有者和目录过滤，所以这里按负载里的会话 ID 查出这两项；
+/// 查不到会话时按全局通知发布，只进入全局事件流。
+fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+    use codeagent_plugin_permission::contracts::services::permission::events::{
+        PermissionAsked, PermissionReplied, PermissionTimeout,
+    };
+    fn notification<E>(
+        event_type: &'static str,
+        store: &SqliteStore,
+        session_id: String,
+        payload: serde_json::Value,
+    ) -> Option<Notification>
+    where
+        E: cordis_rs::Event<Output = ()>,
+    {
+        let scope = match store.session_routing(&session_id) {
+            Ok(Some(routing)) => NotificationScope::Session { session_id, routing },
+            _ => NotificationScope::Global,
+        };
+        Some(Notification {
+            event_type,
+            scope,
+            parent_session_id: None,
+            payload,
+        })
+    }
+    let asked = {
+        let store = store.clone();
+        EventMapping::<PermissionAsked>::new("permission_asked", None, move |properties| {
+            notification::<PermissionAsked>(
+                "permission.asked",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let replied = {
+        let store = store.clone();
+        EventMapping::<PermissionReplied>::new("permission_replied", None, move |properties| {
+            notification::<PermissionReplied>(
+                "permission.replied",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let timeout = {
+        let store = store.clone();
+        EventMapping::<PermissionTimeout>::new("permission_timeout", None, move |properties| {
+            notification::<PermissionTimeout>(
+                "permission.timeout",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    vec![asked, replied, timeout]
 }
 
 fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {

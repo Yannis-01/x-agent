@@ -317,6 +317,48 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_cli_serve_commands"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "session_controller",
+        domain: "session-controller",
+        directory: "crates/core/plugins/session-controller",
+        crate_name: Some("codeagent_plugin_session_controller"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "skill_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/skill-management",
+        crate_name: Some("codeagent_plugin_skill_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "command_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/command-management",
+        crate_name: Some("codeagent_plugin_command_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "slash_command",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/slash-command",
+        crate_name: Some("codeagent_plugin_slash_command"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "skill_tool",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/skill-tool",
+        crate_name: Some("codeagent_plugin_skill_tool"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "extension_context",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/extension-context",
+        crate_name: Some("codeagent_plugin_extension_context"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[

@@ -3,6 +3,8 @@ mod support;
 
 #[path = "plugin/codeagent_session.rs"]
 mod codeagent_session;
+#[path = "plugin/http.rs"]
+mod http;
 #[path = "plugin/codeagent_session_meta_title.rs"]
 mod codeagent_session_meta_title;
 #[path = "plugin/storage.rs"]

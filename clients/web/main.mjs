@@ -14,6 +14,10 @@ import { renderBackupOperations, renderObservations } from "./status-observation
 import { bindSessionCatalog, validSessionId } from "./session-catalog.mjs";
 import { bindBranches } from "./branches.mjs";
 import { bindSessionArtifacts } from "./artifacts.mjs";
+import {
+    canAbortPrompt, createPromptActivity, recordAbortAccepted, recordAbortNotAccepted,
+    recordPromptSubmitted,
+} from "./prompt-activity.mjs";
 import { runCommand, retainTurnSubmission } from "./commands.mjs";
 
 const ui = Object.fromEntries(Array.from(document.querySelectorAll("[id]"), node => [node.id, node]));
@@ -109,9 +113,13 @@ function indicator(node, label, state) {
     node.dataset.state = state;
 }
 
+function showNotice(message) {
+    ui.notice.textContent = message;
+    ui.notice.hidden = !message;
+}
+
 function notice(error) {
-    ui.notice.textContent = error?.message ?? "";
-    ui.notice.hidden = !error;
+    showNotice(error?.message ?? "");
 }
 
 async function operation(button, run) {
@@ -438,6 +446,10 @@ function renderLifecycle(current) {
         || current.lifecyclePending || current.deletionPending || Boolean(current.deleteDraft || current.branchOperation || current.resumePending)
         || (current.connection.sessionBranches && !current.connection.promptAsync
             && !current.projection.branches.selected);
+    const abortRun = ui["abort-run"];
+    abortRun.hidden = !(current.connection.promptAsync && current.connection.sessionAbort);
+    abortRun.disabled = !canAbortPrompt(current.promptActivity,
+        canWriteSession(current) && current.projection.acceptsTurns);
 }
 
 async function exportSession(current, confirming) {
@@ -801,6 +813,7 @@ function openSession(sessionId, target) {
         commands: new Map(),
         outputs: new Map(),
         navigation: target,
+        promptActivity: createPromptActivity(),
     };
     selected = current;
     sessionCatalog.selectionChanged();
@@ -878,6 +891,7 @@ async function startConnection(createClient, browserCredential = false) {
         }
         current.streaming = capabilities.transports.includes("sse");
         current.promptAsync = capabilities.features?.includes("prompt_async") === true;
+        current.sessionAbort = capabilities.features?.includes("session_abort") === true;
         current.websocketEvents = browserCredential && typeof WebSocket === "function"
             && capabilities.features?.includes("browser_websocket_events") === true;
         current.sessionBranches = capabilities.features?.includes("session_branches") === true;
@@ -943,14 +957,13 @@ onSubmit("submit-turn", async () => {
     renderLifecycle(current);
     try {
         if (promptMode) {
-            const receipt = await command(current, ["submit-prompt", input],
-                id => current.connection.api.submitPrompt(current.projection.sessionId, input, id,
-                    current.abort.signal),
-                retainTurnSubmission);
+            const receipt = await current.connection.api.submitPrompt(
+                current.projection.sessionId, input, current.abort.signal);
             if (selected === current) {
-                // promptAsync returns a submission receipt, not a persisted Turn.
+                recordPromptSubmitted(current.promptActivity);
+                // v2 prompt returns a runtime receipt, not a persisted Turn.
                 current.projection.recordTurn({
-                    turn_id: receipt.submission_id,
+                    turn_id: receipt.prompt_id || receipt.commandUuid,
                     state: "Submitted",
                     state_version: 0,
                 });
@@ -972,6 +985,34 @@ onSubmit("submit-turn", async () => {
         current.submittingTurn = false;
         render(current);
     }
+});
+
+ui["abort-run"].addEventListener("click", () => {
+    const current = selected;
+    if (!current || !canAbortPrompt(current.promptActivity,
+        canWriteSession(current) && current.projection.acceptsTurns)) return;
+    const { api } = current.connection;
+    const { signal } = current.abort;
+    current.promptActivity.abortPending = true;
+    renderLifecycle(current);
+    void (async () => {
+        try {
+            const accepted = await api.abortSession(current.projection.sessionId, signal);
+            if (selected !== current) return;
+            if (accepted) {
+                recordAbortAccepted(current.promptActivity);
+                showNotice("已请求停止当前运行；排队中的提交会在其后继续。");
+            } else {
+                recordAbortNotAccepted(current.promptActivity);
+                showNotice("当前没有正在运行的对话。");
+            }
+        } catch (error) {
+            if (selected === current) sessionWriteError(current, error);
+        } finally {
+            current.promptActivity.abortPending = false;
+            if (selected === current) render(current);
+        }
+    })();
 });
 
 ui["session-lifecycle"].addEventListener("click", () => {

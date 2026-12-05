@@ -2,7 +2,8 @@
 //! cannot erase its recorded value or propose a replacement through an ack.
 use super::schema::within_limits;
 use cordis_plugin_sdk::{
-    CallbackError, Context, DispatchMode, EventRouting, ListenerCall, ListenerResult,
+    CallbackError, Context, DispatchMode, EventNamespace, EventRouting, ListenerCall,
+    ListenerResult,
 };
 use futures_util::FutureExt;
 use serde_json::Value;
@@ -277,6 +278,7 @@ impl Drop for Cancel {
 pub(super) async fn evaluate(
     input: Arc<ToolInputRewriteInput>,
     runtime: &Context,
+    namespace: EventNamespace,
     cancellation_poll: Duration,
     max_bytes: usize,
     max_depth: usize,
@@ -293,6 +295,9 @@ pub(super) async fn evaluate(
     });
     let _cancel = Cancel(assessment.clone());
     let request = ToolInputRewriteRequest::new(input.clone(), assessment.clone());
+    let runtime = runtime
+        .with_event_namespace(namespace)
+        .map_err(|_| ToolRuntimeError::Unavailable)?;
     let selected = runtime
         .with_event_routing(EventRouting::Broadcast)
         .events()

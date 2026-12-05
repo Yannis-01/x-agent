@@ -137,3 +137,18 @@ fn pending_request_conforms_to_sdk_schema() {
         core_wire::responses::permission::PermissionRequestStatus::Pending
     ));
 }
+
+/// 错误响应体里的状态码与 HTTP 状态码一致，只有服务端错误才标记为可重试。
+#[tokio::test]
+async fn request_failed_body_matches_http_status() {
+    for (status, retryable) in [(400u16, false), (404, false), (500, true)] {
+        let response = request_failed(status, "detail").into_response();
+        assert_eq!(response.status().as_u16(), status);
+        let body = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], json!(status));
+        assert_eq!(json["retryable"], json!(retryable));
+    }
+}

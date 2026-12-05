@@ -3,7 +3,7 @@
 use codeagent_plugin_model_providers::{
     LoopbackModelPlugin, LoopbackModelProvider, LoopbackModelService,
 };
-use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
+use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
 use std::{
@@ -31,14 +31,10 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
         .spawn(PreparedPlugin::prepare(LoopbackModelPlugin, provider).unwrap())
         .await
         .unwrap();
-    let service = context
-        .reflect()
-        .get::<LoopbackModelService>(ServiceVisibility::Published)
-        .unwrap()
-        .unwrap();
+    let service = context.get::<LoopbackModelService>().unwrap();
     let snapshot = service
-        .as_ref()
-        .clone()
+        .call(|service, _| service.clone())
+        .unwrap()
         .with_text_tools(vec![TextOperation::Uppercase])
         .with_dispatch_fingerprint(Some([0x71; 32]));
     let probe = snapshot.probe_handle();
