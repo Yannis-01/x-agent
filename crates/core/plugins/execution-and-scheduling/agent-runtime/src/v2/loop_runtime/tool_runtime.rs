@@ -1,6 +1,6 @@
 //! 模型发起的工具调用经 Tool Runtime 执行；工具清单由上下文模块提供，不在这里查询。
 
-use super::{LoopContext, LoopEngine, git_bash};
+use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use core_contracts::{AgentId, CallContext, RequestId, SubjectId, ToolCallId, TraceId};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
@@ -28,12 +28,6 @@ impl LoopEngine {
         name: &str,
         input: &serde_json::Value,
     ) -> ToolResult {
-        if name == git_bash::NAME {
-            if !self.tool_permits(ctx, name) {
-                return ToolResult::Rejected("tool is disabled by the tool policy".into());
-            }
-            return git_bash::execute(input, &ctx.input.cancellation).await;
-        }
         let Some(access) = self.tool_runtime() else {
             return ToolResult::Rejected("unsupported tool".into());
         };
@@ -94,21 +88,6 @@ impl LoopEngine {
                 None
             }
         }
-    }
-
-    /// 实例的工具策略是否仍然提供这个工具名。
-    fn tool_permits(&self, ctx: &LoopContext, name: &str) -> bool {
-        ctx.input
-            .agent_context
-            .tool_policy
-            .as_ref()
-            .is_none_or(|policy| {
-                !policy.deny.iter().any(|denied| denied == name)
-                    && policy
-                        .allow
-                        .as_ref()
-                        .is_none_or(|allow| allow.iter().any(|allowed| allowed == name))
-            })
     }
 
     fn tool_access(

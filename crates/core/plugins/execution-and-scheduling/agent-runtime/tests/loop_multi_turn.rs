@@ -82,71 +82,6 @@ async fn final_reply_without_tools_ends_the_run_after_one_request() {
 }
 
 #[tokio::test]
-async fn git_bash_runs_and_returns_output_in_the_next_model_request() {
-    let model = TestModel(|_| {
-        Ok(prepared(|call| {
-            assert!(call.tools.iter().any(|tool| {
-                tool.name == "git-bash"
-                    && tool.input_schema["required"] == serde_json::json!(["command"])
-            }));
-            for message in &call.messages {
-                if let MessageContent::Blocks(blocks) = &message.content {
-                    for block in blocks {
-                        if let ContentBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                            is_error,
-                            ..
-                        } = block
-                        {
-                            assert_eq!(tool_use_id, "git-bash-test");
-                            assert_eq!(
-                                content.as_ref().and_then(|content| match content {
-                                    MessageContent::Text(text) => Some(text.as_str()),
-                                    _ => None,
-                                }),
-                                Some("loop-bash-ok")
-                            );
-                            assert_eq!(*is_error, Some(false));
-                            return stream::iter([final_answer()]).boxed();
-                        }
-                    }
-                }
-            }
-            let block = ContentBlock::ToolUse {
-                id: "git-bash-test".into(),
-                name: "git-bash".into(),
-                input: serde_json::json!({"command": "printf '%s' loop-bash-ok"}),
-                caller: None,
-                cache_control: None,
-            };
-            stream::iter([
-                Chunk::BlockCompleted {
-                    block_index: 0,
-                    block: block.clone(),
-                },
-                reply(vec![block], 1),
-            ])
-            .boxed()
-        }))
-    });
-    let (_runtime, plugin_ctx) = model_context(model).await;
-    let report = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
-            max_turns: Some(2),
-            ..Default::default()
-        })
-        .create(input())
-        .unwrap()
-        .run()
-        .await;
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(report.reply.as_deref(), Some("done"));
-    assert_eq!(report.usage.tool_calls, 1);
-}
-
-#[tokio::test]
 async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
@@ -235,36 +170,7 @@ async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
     )));
 }
 
-#[tokio::test]
-async fn tool_policy_removes_git_bash_from_the_offered_tools() {
-    let model = TestModel(|_| {
-        Ok(prepared(|call| {
-            // The policy denies git-bash, so the model must not see it in the tool list.
-            assert!(call.tools.iter().all(|tool| tool.name != "git-bash"));
-            stream::iter([final_answer()]).boxed()
-        }))
-    });
-    let (_runtime, plugin_ctx) = model_context(model).await;
-    let mut agent_context =
-        agent_runtime_contracts::execution_and_scheduling::AgentContext::default();
-    agent_context.tool_policy = Some(ToolPolicy {
-        allow: None,
-        deny: vec!["git-bash".into()],
-    });
-    let report = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .create(LoopInput {
-            agent_context: Arc::new(agent_context),
-            ..input()
-        })
-        .unwrap()
-        .run()
-        .await;
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(report.reply.as_deref(), Some("done"));
-}
-
-/// 上下文提供的工具清单按实例策略过滤：deny 的工具不下发，其余保留并补上内置 git-bash。
+/// 上下文提供的工具清单按实例策略过滤：deny 的工具不下发，其余原样保留。
 #[tokio::test]
 async fn tool_policy_filters_the_tools_provided_by_the_context() {
     let model = TestModel(|_| {
@@ -272,7 +178,6 @@ async fn tool_policy_filters_the_tools_provided_by_the_context() {
             let names: Vec<&str> = call.tools.iter().map(|tool| tool.name.as_str()).collect();
             assert!(names.contains(&"Read"));
             assert!(!names.contains(&"Glob"));
-            assert!(names.contains(&"git-bash"));
             stream::iter([final_answer()]).boxed()
         }))
     });

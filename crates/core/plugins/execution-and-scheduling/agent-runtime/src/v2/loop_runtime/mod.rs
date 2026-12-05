@@ -5,7 +5,6 @@ mod context_assembly_invoke;
 mod decision;
 mod engine;
 mod extensions;
-mod git_bash;
 mod handle;
 mod llm_request_invoke;
 pub(crate) mod log;

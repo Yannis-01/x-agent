@@ -11,7 +11,7 @@ fn decodes_tool_call_with_provider_index() {
                     "index": 0,
                     "id": "call_1",
                     "type": "function",
-                    "function": {"name": "git-bash", "arguments": r#"{"command":"echo hi"}"#}
+                    "function": {"name": "echo", "arguments": r#"{"command":"echo hi"}"#}
                 }]
             },
             "finish_reason": "tool_calls"
@@ -24,6 +24,6 @@ fn decodes_tool_call_with_provider_index() {
     assert!(reply.content.iter().any(|block| matches!(
         block,
         ContentBlock::ToolUse { id, name, input, .. }
-            if id == "call_1" && name == "git-bash" && *input == json!({"command": "echo hi"})
+            if id == "call_1" && name == "echo" && *input == json!({"command": "echo hi"})
     )));
 }
