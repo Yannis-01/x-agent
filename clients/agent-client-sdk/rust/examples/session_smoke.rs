@@ -32,6 +32,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         println!("session_get: {} {}", detail.id, detail.title);
         let messages = client.session_messages(&first.id, None).await?;
         println!("session_messages: {} messages", messages.data.len());
+        let context = client.session_context(&first.id, None).await?;
+        let context_json = serde_json::to_string(&context).unwrap_or_default();
+        println!(
+            "session_context: {}",
+            &context_json[..context_json.len().min(200)]
+        );
     }
 
     let body: SessionCreateRequest =
