@@ -13,7 +13,7 @@ pub(crate) struct AskSnapshot {
 impl LocalToolRegistry {
     pub(crate) fn register_ask(
         &self,
-        binding: ToolAskBinding,
+        binding: ToolAskBinding,
     ) -> Result<ToolAskRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics

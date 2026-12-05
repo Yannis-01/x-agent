@@ -194,9 +194,7 @@ impl Assessment {
     }
     fn fail(&self, error: ToolRuntimeError) {
         if let Ok(mut state) = self.state.lock() {
-            state
-                .failed
-                .get_or_insert(error);
+            state.failed.get_or_insert(error);
             state.closing = true;
             state.cancelled = true;
             state.candidate = None;

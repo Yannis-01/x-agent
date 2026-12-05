@@ -9,7 +9,7 @@ pub(crate) struct ExecutionEntry {
 impl LocalToolRegistry {
     pub(crate) fn register_execution(
         &self,
-        binding: ToolExecutionBinding,
+        binding: ToolExecutionBinding,
     ) -> Result<ToolExecutionRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics

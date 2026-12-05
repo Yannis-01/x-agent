@@ -115,7 +115,7 @@ async fn actual_notification_claim_branches_preserve_distinct_rejection_causes()
         .inner
         .reserve_notification_prefix(generation.clone(), &sealed)
         .unwrap();
-drop(permit);
+    drop(permit);
     host.inner.state.lock().unwrap().next = u64::MAX;
     assert!(matches!(
         host.inner

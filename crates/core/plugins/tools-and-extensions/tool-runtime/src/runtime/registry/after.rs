@@ -14,7 +14,7 @@ pub(crate) struct AfterSnapshot {
 impl LocalToolRegistry {
     pub(crate) fn register_after(
         &self,
-        binding: ToolAfterBinding,
+        binding: ToolAfterBinding,
     ) -> Result<ToolAfterRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics

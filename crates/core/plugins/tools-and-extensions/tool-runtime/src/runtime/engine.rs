@@ -156,15 +156,22 @@ impl RuntimeEngine {
         let cancellation = self.cancellation.clone();
         self.host.executor.spawn(async move {
             if poll_prefix {
-                let immediate = futures_util::future::poll_fn(|context| Poll::Ready(Pin::new(&mut tail).poll(context))).await;
-                if immediate.is_ready() { return; }
+                let immediate = futures_util::future::poll_fn(|context| {
+                    Poll::Ready(Pin::new(&mut tail).poll(context))
+                })
+                .await;
+                if immediate.is_ready() {
+                    return;
+                }
             }
             let outcome = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => Some(RecordedNotificationOutcome::Cancelled),
                 _ = &mut tail => None,
             };
-            if let Some(outcome) = outcome { tail.set_outcome(outcome); }
+            if let Some(outcome) = outcome {
+                tail.set_outcome(outcome);
+            }
             drop(tail);
         });
     }
@@ -1003,9 +1010,7 @@ impl Call {
                         self.observed_registration
                             .get()
                             .map(|_| invocation_registration(self)),
-                        outcome.map_err(|error| {
-                            error
-                        }),
+                        outcome.map_err(|error| error),
                         execution,
                     )
                     .with_rewrite_report(self.rewrite_report())
@@ -1147,8 +1152,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolGuardBinding,
     ) -> Result<ToolGuardRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_guard(binding)
+        self.registry.register_guard(binding)
     }
     fn unregister_guard(
         &self,
@@ -1162,8 +1166,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolAfterBinding,
     ) -> Result<ToolAfterRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_after(binding)
+        self.registry.register_after(binding)
     }
     fn unregister_after(
         &self,
@@ -1186,8 +1189,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolInputRewriteBinding,
     ) -> Result<ToolInputRewriteRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_rewrite(binding)
+        self.registry.register_rewrite(binding)
     }
     fn unregister_rewrite(
         &self,
@@ -1201,8 +1203,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolExecutionBinding,
     ) -> Result<ToolExecutionRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_execution(binding)
+        self.registry.register_execution(binding)
     }
     fn unregister_execution(
         &self,
@@ -1225,8 +1226,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolAskBinding,
     ) -> Result<ToolAskRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_ask(binding)
+        self.registry.register_ask(binding)
     }
     fn unregister_ask(&self, registration: &ToolAskRegistration) -> Result<bool, ToolRuntimeError> {
         self.require_active()?;
@@ -1237,8 +1237,7 @@ impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {
         binding: tool_execution_contracts::ToolBeforeBinding,
     ) -> Result<ToolBeforeRegistration, ToolRuntimeError> {
         self.require_active()?;
-        self.registry
-            .register_before(binding)
+        self.registry.register_before(binding)
     }
     fn unregister_before(
         &self,

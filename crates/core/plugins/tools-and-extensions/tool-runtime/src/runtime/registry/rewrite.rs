@@ -9,7 +9,7 @@ pub(crate) struct RewriteEntry {
 impl LocalToolRegistry {
     pub(crate) fn register_rewrite(
         &self,
-        binding: ToolInputRewriteBinding,
+        binding: ToolInputRewriteBinding,
     ) -> Result<ToolInputRewriteRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics

@@ -177,10 +177,7 @@ impl Assessment {
                     let restriction = state.restriction.clone().unwrap_or(AskResolution::Allow);
                     // A public listener may answer without claiming; its returned value is
                     // restricted below. Only a call nobody answered stays Unavailable.
-                    let resolution = state
-                        .resolved
-                        .clone()
-                        .unwrap_or(AskResolution::Allow);
+                    let resolution = state.resolved.clone().unwrap_or(AskResolution::Allow);
                     let resolution = restrict(restriction, resolution);
                     if state.failed || state.cancelled {
                         return restrict(resolution, AskResolution::Unavailable);

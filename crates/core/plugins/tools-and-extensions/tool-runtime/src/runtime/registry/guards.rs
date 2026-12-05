@@ -27,7 +27,7 @@ pub(crate) struct GuardSnapshot {
 impl LocalToolRegistry {
     pub(crate) fn register_guard(
         &self,
-        binding: ToolGuardBinding,
+        binding: ToolGuardBinding,
     ) -> Result<ToolGuardRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics
