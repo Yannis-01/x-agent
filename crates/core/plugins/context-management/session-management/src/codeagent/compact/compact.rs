@@ -41,6 +41,37 @@ impl Compact {
         }
     }
 
+    /// 服务重启后，旧会话只存在于转录里；压缩前先按需恢复并登记会话。
+    async fn ensure_session_open(&self, session_id: &SessionId) -> Result<(), CompactError> {
+        let session = self.run.get::<SessionService>().map_err(|error| {
+            CompactError::Engine(format!("session service unavailable: {error}"))
+        })?;
+        let sid = session_id.clone();
+        let read = session
+            .call_async(
+                move |service, _| async move { service.api.get_session_messages(&sid, None) },
+            )
+            .await
+            .map_err(|error| CompactError::Engine(format!("session read failed: {error}")))?;
+        match read {
+            Ok(_) => Ok(()),
+            Err(SessionError::NotFound) => {
+                let sid = session_id.clone();
+                session
+                    .call_async(move |service, _| async move {
+                        service.api.open_session(&sid, None).await
+                    })
+                    .await
+                    .map_err(|error| {
+                        CompactError::Engine(format!("session restore failed: {error}"))
+                    })?
+                    .map_err(map_session_error)?;
+                Ok(())
+            }
+            Err(error) => Err(map_session_error(error)),
+        }
+    }
+
     async fn session_messages(&self, session_id: &SessionId) -> Result<MessageView, CompactError> {
         let session = self.run.get::<SessionService>().map_err(|error| {
             CompactError::Engine(format!("session service unavailable: {error}"))
@@ -63,6 +94,7 @@ impl Compact {
         operation_id: &str,
     ) -> Result<CompactionCommitted, CompactError> {
         check_request(request.deadline, &request.cancellation)?;
+        self.ensure_session_open(session_id).await?;
         let CompactRequest {
             trigger,
             custom_instructions,
@@ -255,6 +287,7 @@ impl Compact {
         session_id: &SessionId,
         options: CompactRequest,
     ) -> Result<String, CompactError> {
+        self.ensure_session_open(session_id).await?;
         let engine = self.engine.get().ok_or_else(|| {
             tracing::warn!(target: LOG_TARGET, "compaction_engine_unavailable");
             CompactError::Engine("no compaction engine registered".to_string())
@@ -498,7 +531,10 @@ fn format_compact_summary(raw: &str) -> String {
 }
 
 fn map_session_error(error: SessionError) -> CompactError {
-    CompactError::Engine(format!("session unavailable: {error:?}"))
+    match error {
+        SessionError::NotFound => CompactError::Engine("SessionNotFound".to_owned()),
+        error => CompactError::Engine(format!("session unavailable: {error:?}")),
+    }
 }
 
 fn map_replace_error(error: ReplaceMessageError) -> CompactError {
