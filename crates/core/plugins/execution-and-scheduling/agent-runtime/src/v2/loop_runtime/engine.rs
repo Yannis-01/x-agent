@@ -241,7 +241,11 @@ impl LoopEngine {
         self.turn_start(ctx).await;
         self.run_context_assembly(ctx).await;
         self.run_llm_request(ctx).await;
-        self.run_tool_execution(ctx).await;
+        if ctx.current_turn.tool_calls.is_empty() {
+            self.skip_tool_execution(ctx);
+        } else {
+            self.run_tool_execution(ctx).await;
+        }
         self.turn_end(ctx).await;
         self.finalize(ctx).await;
     }

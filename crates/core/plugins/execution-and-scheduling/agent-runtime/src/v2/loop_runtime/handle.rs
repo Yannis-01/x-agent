@@ -105,6 +105,11 @@ impl LoopHandle for DefaultLoopHandle {
         fallback
             .scope(&call_context(&self.input), self.execute(&mut ctx))
             .await;
+        tracing::debug!(
+            target: super::LOG_TARGET,
+            report = ?ctx.report,
+            "loop_finished"
+        );
         ctx.report
     }
     fn run_id(&self) -> &RunId {

@@ -36,10 +36,19 @@ impl LoopEngine {
         };
         let service = match plugin_ctx.get::<LlmRuntimeService>() {
             Ok(service) => service,
-            Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {
-                return Ok(());
+            Err(error) => {
+                tracing::warn!(
+                    target: super::LOG_TARGET,
+                    error = ?error,
+                    "llm_runtime_service_lookup_failed"
+                );
+                return match error {
+                    ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. } => {
+                        Ok(())
+                    }
+                    error => Err((LoopErrorReason::HandlerFailed, error.to_string())),
+                };
             }
-            Err(error) => return Err((LoopErrorReason::HandlerFailed, error.to_string())),
         };
         let sessions = session_service(plugin_ctx)?;
         service
@@ -108,7 +117,18 @@ async fn request_model(
     let mut tools = BTreeMap::new();
     let mut usage = None;
     let mut attempt = None;
+    let print_chunks = super::log::model_chunk_logging_enabled();
+    let mut chunk_sequence = 0;
     while let Some(chunk) = chunks.next().await {
+        if print_chunks {
+            chunk_sequence += 1;
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                sequence = chunk_sequence,
+                chunk = ?std::mem::discriminant(&chunk),
+                "model_chunk"
+            );
+        }
         match chunk {
             Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
@@ -124,7 +144,7 @@ async fn request_model(
                 }
             }
             Chunk::Usage(value) => usage = Some(value),
-            Chunk::Finish(Ok(reply)) => {
+            Chunk::Finish(Ok(mut reply)) => {
                 ctx.record_model_usage(true, Some(&loop_usage(reply.usage)));
                 ctx.payload.turn.model_response = reply
                     .content
@@ -134,7 +154,18 @@ async fn request_model(
                         _ => None,
                     })
                     .collect();
-                ctx.current_turn.tool_calls = tools.into_values().collect();
+                // 历史中的工具调用必须与本轮执行的已完成块一致。
+                reply
+                    .content
+                    .retain(|block| !matches!(block, ContentBlock::ToolUse { .. }));
+                ctx.current_turn.tool_calls = tools
+                    .into_iter()
+                    .map(|(index, block)| {
+                        let index = (index as usize).min(reply.content.len());
+                        reply.content.insert(index, block.clone());
+                        block
+                    })
+                    .collect();
                 ctx.payload.turn.tool_calls = ctx
                     .current_turn
                     .tool_calls
@@ -181,7 +212,7 @@ impl LoopContext {
                     _ => unreachable!("tool calls only contain ToolUse blocks"),
                 },
                 content: Some(MessageContent::Text(result_text(result))),
-                is_error: Some(matches!(result, ToolResult::Failed(_))),
+                is_error: Some(!matches!(result, ToolResult::Completed(_))),
                 cache_control: None,
             })
             .collect::<Vec<_>>();

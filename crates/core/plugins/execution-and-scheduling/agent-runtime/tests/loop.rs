@@ -59,6 +59,15 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
     // 有工具调用的轮次不询问扩展，所以没有续推记录。
     assert!(report.continuation_history.is_empty());
     let notices = notifications.lock().unwrap();
+    let tool_phase_starts: Vec<_> = notices
+        .iter()
+        .filter(|notice| notice.stage == LoopStage::Before(Phase::ToolExecution))
+        .map(|notice| notice.turn_id.clone().unwrap())
+        .collect();
+    assert_eq!(tool_phase_starts, [report.turns[0].turn_id.clone()]);
+    assert!(report.turns[1].phases.iter().any(|phase| {
+        phase.phase == Phase::ToolExecution && phase.result == PhaseResult::NotExecuted
+    }));
     assert_eq!(notices.first().unwrap().stage, LoopStage::LoopStart);
     assert_eq!(
         notices.last().unwrap().stage,

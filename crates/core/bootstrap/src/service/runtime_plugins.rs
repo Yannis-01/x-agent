@@ -369,8 +369,14 @@ pub(super) async fn mount_v2(
         .await
 }
 
-/// 挂载会话控制路由。它在 Runtime 之后挂载，依赖的服务此时都已发布；
-/// 自身不发布服务，路由随插件代次注册和撤销。
+/// 挂载对话运行时和会话路由。必须在运行时依赖的模型服务发布之后调用：
+/// 运行时把模型服务声明为代次依赖，后发布的模型服务会把它连带回收。
+/// 会话路由在运行时之后挂载，自身不发布服务，随插件代次注册和撤销。
+pub(super) async fn mount_agent_runtime(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    mount_v2(runtime).await?;
+    mount_session_controller(runtime).await
+}
+
 pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     runtime
         .mount_handle(

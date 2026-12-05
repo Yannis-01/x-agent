@@ -20,6 +20,8 @@ pub fn schema(catalog: &TextToolCatalog, operation: TextOperation) -> Value {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireCall {
+    #[serde(rename = "index", default, skip_serializing)]
+    _index: Option<u32>,
     id: String,
     #[serde(rename = "type")]
     kind: String,
@@ -46,6 +48,7 @@ impl WireCall {
 
     pub fn from_fragments(id: String, kind: String, name: String, arguments: String) -> Self {
         Self {
+            _index: None,
             id,
             kind,
             function: FunctionCall { name, arguments },
@@ -57,6 +60,7 @@ impl WireCall {
             return Err(ErrorCategory::Validation);
         }
         Ok(Self {
+            _index: None,
             id: call.call_id.clone(),
             kind: "function".into(),
             function: FunctionCall {
@@ -65,6 +69,18 @@ impl WireCall {
                     .map_err(|_| ErrorCategory::Internal)?,
             },
         })
+    }
+
+    pub fn into_structured(self) -> Result<(String, String, Value), ErrorCategory> {
+        if self.kind != "function" || !valid_call_id(&self.id) || self.function.name.is_empty() {
+            return Err(ErrorCategory::Validation);
+        }
+        let input: Value = serde_json::from_str(&self.function.arguments)
+            .map_err(|_| ErrorCategory::Validation)?;
+        if !input.is_object() {
+            return Err(ErrorCategory::Validation);
+        }
+        Ok((self.id, self.function.name, input))
     }
 
     pub fn decode(self, enabled: &[TextOperation]) -> Result<TextToolCall, ErrorCategory> {

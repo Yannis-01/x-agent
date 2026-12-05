@@ -3,6 +3,7 @@
 //! 启动模块负责验证环境和装配依赖，服务模块负责接纳请求和排空。
 //! 监听地址与实例锁由 LocalService 持有，后台工作按需要共享对应的租约。
 
+use context_management_contracts::session::service::SessionService;
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
 use agent_runtime_contracts::services::AgentRuntimeService;
@@ -246,6 +247,18 @@ impl LocalService {
     /// 获取当前 Cordis 代次发布的对话 Runtime；业务入口由 `AgentRuntimeApi` 提供。
     pub fn agent_runtime(&self) -> io::Result<Arc<AgentRuntimeService>> {
         self.runtime.service().map_err(io::Error::other)
+    }
+
+    /// 当前 Cordis 上下文；无头模式在运行前按名字现取尚未挂载的服务。
+    pub(crate) fn cordis_context(&self) -> cordis_rs::Context {
+        self.runtime.context()
+    }
+
+    pub(crate) fn session_service(&self) -> io::Result<cordis_rs::ServiceRef<SessionService>> {
+        self.runtime
+            .context()
+            .get::<SessionService>()
+            .map_err(io::Error::other)
     }
 
     /// Mount a trusted plugin whose service dependencies are declared through Cordis.

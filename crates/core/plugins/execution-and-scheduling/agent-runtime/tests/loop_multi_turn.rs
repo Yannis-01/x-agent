@@ -1,4 +1,4 @@
-//! 验证模型流中的工具请求在工具阶段占位期间如何结算。
+//! 验证模型流中的工具请求如何结算并回传。
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
@@ -11,8 +11,8 @@ use cordis_plugin_sdk::{InjectSpec, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::{StreamExt, stream};
 use loop_services::{
-    TestContext, TestModel, loop_context, model_context, prepared, publish_context, publish_model,
-    reply, tool_block,
+    TestContext, TestModel, final_answer, loop_context, model_context, prepared, publish_context,
+    publish_model, reply, tool_block,
 };
 use model_access_contracts::inference::{Chunk, ContentBlock, MessageContent};
 use model_access_contracts::services::LlmRuntimeService;
@@ -56,7 +56,98 @@ fn completed_tool() -> Chunk {
 }
 
 #[tokio::test]
-async fn completed_tool_reaches_the_placeholder_without_submission() {
+async fn final_reply_without_tools_ends_the_run_after_one_request() {
+    let model = TestModel(|_| Ok(prepared(|_| stream::iter([final_answer()]).boxed())));
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let observer = Arc::new(ObserveTools::default());
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_extension(observer.clone())
+        .with_limits(LoopLimits {
+            max_turns: Some(2),
+            ..Default::default()
+        })
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.reply.as_deref(), Some("done"));
+    assert_eq!(report.turns.len(), 1);
+    assert!(report.turns[0].finalize_complete);
+    assert_eq!(report.usage.model_requests, 1);
+    assert_eq!(report.usage.tool_calls, 0);
+    assert!(observer.0.lock().unwrap().is_empty());
+    assert_eq!(handle.abort(), AbortResult::AlreadyCompleted);
+}
+
+#[tokio::test]
+async fn git_bash_runs_and_returns_output_in_the_next_model_request() {
+    let model = TestModel(|_| {
+        Ok(prepared(|call| {
+            assert!(call.tools.iter().any(|tool| {
+                tool.name == "git-bash"
+                    && tool.input_schema["required"] == serde_json::json!(["command"])
+            }));
+            for message in &call.messages {
+                if let MessageContent::Blocks(blocks) = &message.content {
+                    for block in blocks {
+                        if let ContentBlock::ToolResult {
+                            tool_use_id,
+                            content,
+                            is_error,
+                            ..
+                        } = block
+                        {
+                            assert_eq!(tool_use_id, "git-bash-test");
+                            assert_eq!(
+                                content.as_ref().and_then(|content| match content {
+                                    MessageContent::Text(text) => Some(text.as_str()),
+                                    _ => None,
+                                }),
+                                Some("loop-bash-ok")
+                            );
+                            assert_eq!(*is_error, Some(false));
+                            return stream::iter([final_answer()]).boxed();
+                        }
+                    }
+                }
+            }
+            let block = ContentBlock::ToolUse {
+                id: "git-bash-test".into(),
+                name: "git-bash".into(),
+                input: serde_json::json!({"command": "printf '%s' loop-bash-ok"}),
+                caller: None,
+                cache_control: None,
+            };
+            stream::iter([
+                Chunk::BlockCompleted {
+                    block_index: 0,
+                    block: block.clone(),
+                },
+                reply(vec![block], 1),
+            ])
+            .boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = model_context(model).await;
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_limits(LoopLimits {
+            max_turns: Some(2),
+            ..Default::default()
+        })
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.reply.as_deref(), Some("done"));
+    assert_eq!(report.usage.tool_calls, 1);
+}
+
+#[tokio::test]
+async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let model = TestModel(move |_| {
@@ -75,7 +166,7 @@ async fn completed_tool_reaches_the_placeholder_without_submission() {
                 .cloned()
                 .collect::<Vec<_>>();
             seen.lock().unwrap().push(blocks);
-            stream::iter([completed_tool(), reply(vec![tool_block("a", "first")], 1)]).boxed()
+            stream::iter([completed_tool(), final_answer()]).boxed()
         }))
     });
     let context = TestContext::default();
@@ -131,17 +222,22 @@ async fn completed_tool_reaches_the_placeholder_without_submission() {
     }));
     assert!(requests[1].iter().any(|block| matches!(
         block,
+        ContentBlock::ToolUse { id, .. } if id == "a"
+    )));
+    assert!(requests[1].iter().any(|block| matches!(
+        block,
         ContentBlock::ToolResult {
             tool_use_id,
             content: Some(MessageContent::Text(text)),
+            is_error: Some(true),
             ..
-        } if tool_use_id == "a" && text == "tool call return"
+        } if tool_use_id == "a" && text.contains("unsupported tool")
     )));
 }
 
-/// 临时默认实现为每个工具调用生成结果，本轮数据保留工具调用与结果。
+/// 工具请求不可执行时仍然正常结算工具阶段。
 #[tokio::test]
-async fn placeholder_tool_results_are_recorded_for_the_turn() {
+async fn rejected_tool_requests_are_recorded_for_the_turn() {
     let model = TestModel(|_| {
         Ok(prepared(|_| {
             stream::iter([completed_tool(), reply(vec![tool_block("a", "first")], 1)]).boxed()
