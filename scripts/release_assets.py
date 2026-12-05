@@ -33,6 +33,7 @@ EVENT_SCHEMA = "schemas/codeagent/v1/common/EventEnvelope.schema.json"
 REQUIRED = frozenset({"config/default.yaml", TRUST_ROOTS, DESCRIPTOR, DESCRIPTOR_HASH,
                       WORKER_PROTO, EVENT_SCHEMA, "Cargo.lock", "docs/operations-and-delivery.md"})
 VERSION_FIELDS = frozenset({"target", "version", "revision", "source_dirty", "rustc"})
+TUI_REVISION = "tui_revision"
 CALENDAR_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){3,6}")
 STABLE_SEMVER = re.compile(r"(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})")
 NUMERIC = r"0|[1-9][0-9]*"
@@ -114,6 +115,12 @@ def executable_names(target, with_update_tools=False):
     return {f"bin/{name}{suffix}" for name in binaries}
 
 
+def tui_executable_names(target):
+    executable_names(target)
+    suffix = ".exe" if target.endswith("-windows-msvc") else ""
+    return f"bin/codeagent{suffix}", f"bin/tui/codeagent-tui{suffix}"
+
+
 def resource_name(name):
     if not isinstance(name, str) or not SAFE_NAME.fullmatch(name):
         return False
@@ -125,7 +132,11 @@ def resource_name(name):
             or name.startswith("schemas/codeagent/v1/") and name.endswith(".schema.json"))
 
 
-def validate_layout(names, target):
+def validate_layout(names, target, *, tui=False):
+    if tui:
+        if sorted(names) != sorted(tui_executable_names(target)):
+            raise ReleaseError("TUI archives require exactly the product entry and the independent TUI")
+        return
     binaries = executable_names(target)
     tools = executable_names(target, with_update_tools=True) - binaries
     expected = REQUIRED | binaries
@@ -141,7 +152,7 @@ def validate_layout(names, target):
 
 
 def validate_metadata(meta):
-    if not isinstance(meta, dict) or set(meta) != VERSION_FIELDS:
+    if not isinstance(meta, dict) or set(meta) - {TUI_REVISION} != VERSION_FIELDS:
         raise ReleaseError("invalid release identity")
     executable_names(meta["target"])
     if (not valid_release_version(meta["version"])
@@ -149,6 +160,10 @@ def validate_metadata(meta):
             or type(meta["source_dirty"]) is not bool
             or not isinstance(meta["rustc"], str) or not meta["rustc"].startswith("rustc ") or len(meta["rustc"]) > 160):
         raise ReleaseError("invalid release version, revision, or compiler")
+    if TUI_REVISION in meta and not (
+        isinstance(meta[TUI_REVISION], str) and re.fullmatch(r"[a-f0-9]{40}", meta[TUI_REVISION])
+    ):
+        raise ReleaseError("invalid TUI source revision")
 
 
 def valid_release_version(version):
@@ -243,7 +258,7 @@ def require_release_validity(manifest, *, require_expiry=False):
 
 def package(output, assets, meta, *, build_time=None, expires_at=None):
     validate_metadata(meta)
-    validate_layout(list(assets), meta["target"])
+    validate_layout(list(assets), meta["target"], tui=TUI_REVISION in meta)
     built = release_timestamp(build_time, "build time") if build_time is not None else None
     if expires_at is not None:
         validate_expiration(expires_at, built)
@@ -461,10 +476,10 @@ def inspect_archive(path):
             names = list(archive.members) if is_tar else zip_members(archive)
             manifest = parse_json(archive.read(MANIFEST))
             if (not isinstance(manifest, dict)
-                    or set(manifest) - {"expires_at"} != VERSION_FIELDS | {"format_version", "files"}
+                    or set(manifest) - {"expires_at", TUI_REVISION} != VERSION_FIELDS | {"format_version", "files"}
                     or type(manifest["format_version"]) is not int or manifest["format_version"] != 1):
                 raise ReleaseError("unsupported release manifest")
-            validate_metadata({key: manifest[key] for key in VERSION_FIELDS})
+            validate_metadata({key: manifest[key] for key in VERSION_FIELDS | {TUI_REVISION} if key in manifest})
             build_time = None
             if is_tar:
                 require_unix_tar(manifest["target"])
@@ -476,13 +491,16 @@ def inspect_archive(path):
                 validate_expiration(manifest["expires_at"], build_time)
             files = manifest["files"]
             names.remove(MANIFEST)
-            validate_layout(names, manifest["target"])
+            is_tui = TUI_REVISION in manifest
+            validate_layout(names, manifest["target"], tui=is_tui)
             if not isinstance(files, dict) or sorted(files) != sorted(names):
                 raise ReleaseError("release manifest does not cover the exact archive contents")
             for name in names:
                 with archive.open(name) as item:
                     if files[name] != hash_stream(item, MAX_ASSET):
                         raise ReleaseError("release asset checksum failed")
+            if is_tui:
+                return manifest
             if archive.read(DESCRIPTOR_HASH).strip() != f"{files[DESCRIPTOR]}  descriptor.pb".encode():
                 raise ReleaseError("Protobuf descriptor does not match its repository checksum")
             keys = archive.read(TRUST_ROOTS)

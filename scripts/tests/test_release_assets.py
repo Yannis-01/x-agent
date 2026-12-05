@@ -1,21 +1,26 @@
 import os
 import shutil
+import signal
+import socket
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import (  # noqa: E402
-    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, installer_signature_request, package,
-    public_roots, release_bundle, sign_archive, signature_request, verify_archive,
+    SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, inspect_archive,
+    installer_signature_request, package, public_roots, release_bundle, sign_archive, signature_request, verify_archive,
     write_tar_zst,
 )
 from release import arguments as release_arguments  # noqa: E402
+from release_smoke import smoke_tui, tui_forwarding_probe  # noqa: E402
 
 # RFC 8032 已公开的向量，不用于发行。夹具只写临时目录。
 SEED = bytes.fromhex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60")
@@ -128,6 +133,152 @@ class ReleaseAssets(unittest.TestCase):
     def metadata(self):
         return {"target": "x86_64-pc-windows-msvc", "version": "0.1.0", "revision": "c" * 40,
                 "source_dirty": False, "rustc": "rustc 1.100.0"}
+
+    def test_standalone_tui_package_binds_both_binaries_and_source_revisions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            private, public = fixture_keys(root)
+            for target, suffix in (("x86_64-pc-windows-msvc", ".exe"),
+                                   ("aarch64-apple-darwin", ""),
+                                   ("x86_64-unknown-linux-gnu", "")):
+                with self.subTest(target=target):
+                    archive = root / f"{target}.zip"
+                    signature = root / f"{target}.zip.sig"
+                    entry = f"bin/codeagent{suffix}"
+                    tui = f"bin/tui/codeagent-tui{suffix}"
+                    assets = {entry: b"product-launcher", tui: b"independent-tui"}
+                    identity = {**self.metadata(), "target": target, "tui_revision": "a" * 40}
+                    with self.assertRaises(ReleaseError):
+                        package(archive, {entry: assets[entry]}, identity)
+                    with self.assertRaises(ReleaseError):
+                        package(archive, {entry: assets[entry], f"bin/codeagent-tui{suffix}": b"debug"}, identity)
+                    package(archive, assets, identity)
+                    sign_archive(archive, private, public, signature)
+                    manifest = verify_archive(archive, signature, public)
+                    self.assertEqual(manifest["revision"], identity["revision"])
+                    self.assertEqual(manifest["tui_revision"], identity["tui_revision"])
+                    self.assertEqual(set(manifest["files"]), set(assets))
+
+    def test_standalone_tui_smoke_checks_forwarding_and_session_id_creation(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary) / "tui.zip"
+            package(archive, {"bin/codeagent.exe": b"launcher", "bin/tui/codeagent-tui.exe": b"tui"},
+                    {**self.metadata(), "tui_revision": "a" * 40})
+            manifest = inspect_archive(archive)
+            for option, validation, output in (("--sessions", True, True), ("--session-id", True, True),
+                                                ("--sessions", False, True), ("--sessions", True, False)):
+                responses = [
+                    CompletedProcess([], 0, stdout="0.1.0 (CodeAgent)\n"),
+                    CompletedProcess([], 0, stdout="codeagent-tui 0.1.0\n"),
+                ]
+                probes = [
+                    (2, f"codeagent-tui: launch argument 1: {option} requires a value\n"),
+                    (1, "codeagent-tui: launch argument 1: invalid value for --session-id\n" if validation else "unknown launch option"),
+                    (2, "codeagent-tui: launch argument 1: invalid value for --output-format\n" if output else "unknown launch option"),
+                ]
+                with (
+                    self.subTest(option=option, validation=validation, output=output),
+                    patch("release_smoke.subprocess.run", side_effect=responses),
+                    patch("release_smoke.tui_forwarding_probe", side_effect=probes) as probe,
+                ):
+                    if not validation:
+                        with self.assertRaisesRegex(ReleaseError, "does not validate --session-id as a UUID"):
+                            smoke_tui(archive, manifest)
+                    elif not output:
+                        with self.assertRaisesRegex(ReleaseError, "did not forward the output format"):
+                            smoke_tui(archive, manifest)
+                    else:
+                        smoke_tui(archive, manifest)
+                    invocations = [[command[0].name, *command[1:]] for call in probe.call_args_list
+                                   for command in call.args]
+                    self.assertEqual(invocations[:2], [["codeagent.exe", "--sessions"],
+                                                        ["codeagent-tui.exe", "--session-id", "invalid"]])
+                    if validation:
+                        self.assertEqual(invocations[2], ["codeagent.exe", "--output-format", "invalid", "probe"])
+
+    def test_tui_forwarding_timeout_stops_the_launched_client(self):
+        client_source = """
+import pathlib, socket, sys, time
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    pathlib.Path(sys.argv[1]).write_text(str(listener.getsockname()[1]), encoding="ascii")
+    time.sleep(20)
+"""
+        launcher_source = """
+import subprocess, sys, time
+subprocess.Popen([sys.executable, "-c", sys.argv[1], sys.argv[2]])
+time.sleep(20)
+"""
+        with tempfile.TemporaryDirectory() as temporary:
+            ready = Path(temporary) / "port"
+            with self.assertRaisesRegex(ReleaseError, "timed out while forwarding"):
+                tui_forwarding_probe([sys.executable, "-c", launcher_source, client_source, ready],
+                                     cwd=temporary, env=os.environ, timeout=3)
+            port = int(ready.read_text(encoding="ascii"))
+            deadline = time.monotonic() + 1
+            while time.monotonic() < deadline:
+                with socket.socket() as probe:
+                    probe.settimeout(0.1)
+                    if probe.connect_ex(("127.0.0.1", port)) != 0:
+                        return
+                time.sleep(0.02)
+            self.fail("the probe's child was still listening after timeout cleanup")
+
+    @unittest.skipUnless(os.name == "posix", "POSIX uses an isolated process group")
+    def test_tui_forwarding_interrupt_cleans_the_group_and_propagates(self):
+        with patch("release_smoke.subprocess.Popen") as create, patch("release_smoke.os.killpg") as kill_group:
+            process = create.return_value.__enter__.return_value
+            process.pid = 123
+            process.wait.side_effect = [KeyboardInterrupt, -signal.SIGKILL]
+            process.poll.return_value = -signal.SIGKILL
+            with self.assertRaises(KeyboardInterrupt):
+                tui_forwarding_probe(["codeagent", "--sessions"], cwd=None, env=None)
+            kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+            self.assertEqual(process.wait.call_count, 2)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX routes SIGTERM through the verifier")
+    def test_tui_forwarding_sigterm_cleans_the_group_and_restores_the_handler(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with patch("release_smoke.subprocess.Popen") as create, patch("release_smoke.os.killpg") as kill_group:
+            process = create.return_value.__enter__.return_value
+            process.pid = 123
+            process.wait.return_value = -signal.SIGKILL
+            process.poll.return_value = -signal.SIGKILL
+
+            def enter_process():
+                signal.raise_signal(signal.SIGTERM)
+                return process
+
+            create.return_value.__enter__.side_effect = enter_process
+            with self.assertRaises(SystemExit) as stopped:
+                tui_forwarding_probe(["codeagent", "--sessions"], cwd=None, env=None)
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            kill_group.assert_called_once_with(process.pid, signal.SIGKILL)
+            process.wait.assert_called_once_with()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
+
+    @unittest.skipUnless(os.name == "posix", "POSIX routes SIGTERM through the verifier")
+    def test_tui_forwarding_sigterm_during_diagnostics_cancels_the_probe(self):
+        previous = signal.getsignal(signal.SIGTERM)
+        with (
+            patch("release_smoke.subprocess.Popen") as create,
+            patch("release_smoke.tempfile.TemporaryFile") as output,
+            patch("release_smoke.os.killpg") as kill_group,
+        ):
+            process = create.return_value.__enter__.return_value
+            process.wait.return_value = 2
+
+            def read_diagnostic():
+                signal.raise_signal(signal.SIGTERM)
+                return "codeagent-tui: launch argument 1: --sessions requires a value"
+
+            output.return_value.__enter__.return_value.read.side_effect = read_diagnostic
+            with self.assertRaises(SystemExit) as stopped:
+                tui_forwarding_probe(["codeagent", "--sessions"], cwd=None, env=None)
+            self.assertEqual(stopped.exception.code, 128 + signal.SIGTERM)
+            kill_group.assert_not_called()
+        self.assertEqual(signal.getsignal(signal.SIGTERM), previous)
 
     def test_deterministic_bundle_requires_an_independent_public_key_and_valid_signature(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -324,6 +324,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "cli_tui_commands",
+      "domain": "interfaces-and-services",
+      "directory": "crates/core/plugins/interfaces-and-services/cli-tui-commands",
+      "package": "codeagent-plugin-cli-tui-commands",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "session_controller",
       "domain": "session-controller",
       "directory": "crates/core/plugins/session-controller",

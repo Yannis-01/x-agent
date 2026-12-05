@@ -56,6 +56,7 @@ members = [
     "crates/core/plugins/interfaces-and-services/cli-serve-commands",
     "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
     "crates/core/plugins/interfaces-and-services/cli-headless-commands",
+    "crates/core/plugins/interfaces-and-services/cli-tui-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",

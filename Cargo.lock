@@ -971,6 +971,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-cli-tui-commands"
+version = "0.1.0"
+dependencies = [
+ "cli-framework",
+ "cmdline-contracts",
+ "cmdline-host",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "rustix",
+ "same-file",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "codeagent-plugin-command-management"
 version = "0.1.0"
 dependencies = [
@@ -1636,7 +1653,7 @@ version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
  "codeagent-plugin-observability-service",
-"context-management-contracts 0.1.0",
+ "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1912,6 +1929,7 @@ dependencies = [
  "codeagent-plugin-cli-integration",
  "codeagent-plugin-cli-plugin-commands",
  "codeagent-plugin-cli-serve-commands",
+ "codeagent-plugin-cli-tui-commands",
  "codeagent-plugin-command-management",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-core-primitives",

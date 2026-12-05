@@ -36,6 +36,9 @@
 [ "dependencies"."codeagent-plugin-cli-serve-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-serve-commands"
 
+[ "dependencies"."codeagent-plugin-cli-tui-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-tui-commands"
+
 [ "dependencies"."core-wire" ]
 "workspace" = true
 

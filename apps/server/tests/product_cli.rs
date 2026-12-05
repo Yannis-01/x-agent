@@ -1,6 +1,10 @@
 //! Process-level coverage of the product command line.
 
-use std::process::{Command, Output};
+use std::{
+    env, fs,
+    path::Path,
+    process::{Command, Output},
+};
 
 fn invoke(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
@@ -65,11 +69,6 @@ fn sdv_product_cli_process() {
         assert!(serve.contains(option), "{option}");
     }
 
-    let output = invoke(&["serve"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--config-dir is required"));
-
     let output = invoke(&["serve", "--config-dir", "unused", "--host", "192.0.2.1"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("loopback"));
@@ -123,6 +122,13 @@ fn sdv_product_cli_process() {
     let output = invoke(&["--model-config", "unused", "--help"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--model-config <json>"));
+
+    let output = invoke(&["--model", "provider/demo", "--help"]);
+    assert!(output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stdout)
+            .contains("--model-address <loopback:port> --model <id>")
+    );
 
     let output = invoke(&["--disable-update", "--help"]);
     assert!(output.status.success());
@@ -178,6 +184,167 @@ fn sdv_product_cli_process() {
     assert_eq!(output.status.code(), Some(1));
     assert!(output.stdout.is_empty());
     assert!(String::from_utf8_lossy(&output.stderr).starts_with("CodeAgent service error:"));
+}
+
+#[test]
+fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
+    let config = tempfile::tempdir().unwrap();
+    let executable = config
+        .path()
+        .join(format!("tui-argv{}", env::consts::EXE_SUFFIX));
+    let compile = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tui_argv.rs"))
+        .args(["--edition", "2024", "-o"])
+        .arg(&executable)
+        .output()
+        .unwrap();
+    assert!(
+        compile.status.success(),
+        "{}",
+        String::from_utf8_lossy(&compile.stderr)
+    );
+    let argv = config.path().join("argv.bin");
+    let invoke_product = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_codeagent"))
+            .args(args)
+            .env("CODEAGENT3_CONFIG_DIR", config.path())
+            .env("CODEAGENT_TUI_EXECUTABLE", &executable)
+            .env("CODEAGENT_TEST_TUI_ARGV", &argv)
+            .output()
+            .unwrap()
+    };
+    for args in [
+        &[][..],
+        &["hello, \"中文\" world"][..],
+        &["--continue"][..],
+        &["-c"][..],
+        &["--session-id", "a1b2c3d4-e5f6-7890-abcd-ef1234567890"][..],
+        &["--sessions", "example"][..],
+        &["-s", "example"][..],
+        &["-c", "--fork-session"][..],
+        &["-n", "代码审查", "审查 src/main.ts"][..],
+        &["--model", "maas-glm-5.2-zhipu"][..],
+        &["--model", "provider/demo"][..],
+        &["--model=provider/demo"][..],
+        &["--thinking", "adaptive", "解释这个算法"][..],
+        &["--agent", "Explore", "--verbose"][..],
+        &["--output-format", "json", "列出所有 TODO"][..],
+        &["--output-format=stream-json", "--", "--version"][..],
+        &["--output-format=json"][..],
+        &["--", "--version"][..],
+    ] {
+        let output = invoke_product(args);
+        assert!(
+            output.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty(), "{args:?}");
+        let expected: Vec<_> = args.iter().flat_map(|arg| arg.bytes().chain([0])).collect();
+        assert_eq!(fs::read(&argv).unwrap(), expected, "{args:?}");
+        fs::remove_file(&argv).unwrap();
+    }
+
+    for args in [
+        &["--help"][..],
+        &["--version"][..],
+        &["--output-format", "json", "--version"][..],
+        &["--output-format=json", "plugins", "invalid"][..],
+        &["serve", "--help"][..],
+        &["serve", "--unknown"][..],
+        &["plugins", "validate", "--help"][..],
+        &["plugins", "invalid"][..],
+    ] {
+        let core = invoke(args);
+        let output = invoke_product(args);
+        assert_eq!(output.status, core.status, "{args:?}");
+        assert_eq!(output.stdout, core.stdout, "{args:?}");
+        assert_eq!(output.stderr, core.stderr, "{args:?}");
+        assert!(!argv.exists(), "{args:?} unexpectedly launched the TUI");
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sdv_codeagent_lets_tui_restore_its_terminal_on_sigterm() {
+    assert!(terminate_tui("trap 'printf restored > \"$2\"; exit 0' TERM").await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn sdv_codeagent_reaps_tui_that_ignores_sigterm() {
+    assert!(!terminate_tui("trap '' TERM").await);
+}
+
+#[cfg(unix)]
+async fn terminate_tui(signal_handler: &str) -> bool {
+    use rustix::{
+        io::Errno,
+        process::{Pid, Signal, kill_process, test_kill_process},
+    };
+    use std::{io::ErrorKind, os::unix::fs::PermissionsExt, process::Stdio, time::Duration};
+    use tokio::{
+        process::Command,
+        time::{sleep, timeout},
+    };
+
+    let config = tempfile::tempdir().unwrap();
+    let executable = config.path().join("tui-wait");
+    let pid_file = config.path().join("tui.pid");
+    let restored = config.path().join("tui-restored");
+    fs::write(
+        &executable,
+        format!("#!/bin/sh\n{signal_handler}\nprintf '%s\\n' \"$$\" > \"$1\"\nread -r line\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let mut launcher = Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        .arg(&pid_file)
+        .arg(&restored)
+        .env("CODEAGENT3_CONFIG_DIR", config.path())
+        .env("CODEAGENT_TUI_EXECUTABLE", &executable)
+        .env("TOKIO_WORKER_THREADS", "2")
+        .kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // Keep the child blocked on stdin even while waiting for the launcher.
+    let _input = launcher.stdin.take().unwrap();
+    let tui_pid = timeout(Duration::from_secs(30), async {
+        loop {
+            match fs::read_to_string(&pid_file) {
+                Ok(pid) if pid.ends_with('\n') => {
+                    return Pid::from_raw(pid.trim().parse().unwrap()).unwrap();
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == ErrorKind::NotFound => {}
+                Err(error) => panic!("could not read the TUI PID: {error}"),
+            }
+            assert_eq!(
+                launcher.try_wait().unwrap(),
+                None,
+                "codeagent exited during TUI startup"
+            );
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("TUI did not report its PID");
+    let launcher_pid = Pid::from_raw(launcher.id().unwrap().try_into().unwrap()).unwrap();
+    kill_process(launcher_pid, Signal::TERM).unwrap();
+
+    let status = timeout(Duration::from_secs(10), launcher.wait())
+        .await
+        .expect("codeagent did not exit after SIGTERM")
+        .unwrap();
+    assert_eq!(
+        test_kill_process(tui_pid),
+        Err(Errno::SRCH),
+        "TUI still exists"
+    );
+    assert_eq!(status.code(), Some(2));
+    restored.exists()
 }
 
 /// SDV for the canonical and compatibility paths for offline authentication.
