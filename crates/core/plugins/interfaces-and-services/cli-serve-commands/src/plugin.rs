@@ -57,7 +57,11 @@ impl Plugin for ServeCommandGroupPlugin {
             "Start the local server and report its address and bearer token",
         );
         command.options = vec![
-            option(CONFIG_DIR, "Directory holding this server's data", true),
+            option(
+                CONFIG_DIR,
+                "Directory holding this server's data; defaults to the resident directory",
+                true,
+            ),
             option(
                 HOST,
                 "Loopback address to listen on; defaults to 127.0.0.1",
@@ -158,7 +162,7 @@ fn request(intent: &CommandIntent) -> Result<ServerLaunch, ArgumentError> {
         Some(OptionValue::Present) => Err(ArgumentError(format!("--{name} requires a value"))),
     };
     ServerLaunch::new(
-        text(CONFIG_DIR)?.ok_or_else(|| ArgumentError("--config-dir is required".into()))?,
+        text(CONFIG_DIR)?.map(std::path::PathBuf::from),
         text(HOST)?,
         text(PORT)?,
         text(SETTINGS)?.map(std::path::PathBuf::from),

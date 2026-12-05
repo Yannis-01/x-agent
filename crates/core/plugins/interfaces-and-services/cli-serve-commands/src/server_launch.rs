@@ -5,8 +5,8 @@ use std::{future::Future, io, path::PathBuf, pin::Pin, sync::Arc};
 /// A validated request to run the local server for an SDK launcher.
 #[derive(Clone, PartialEq, Eq)]
 pub struct ServerLaunch {
-    /// Directory holding this server's data.
-    pub data_dir: PathBuf,
+    /// Directory holding this server's data; the host's resident directory when omitted.
+    pub data_dir: Option<PathBuf>,
     /// Loopback listener; port 0 selects a free port.
     pub bind: std::net::SocketAddr,
     /// Optional YAML profile applied on top of the defaults.
@@ -40,7 +40,7 @@ impl std::fmt::Display for ServerLaunchError {
 impl ServerLaunch {
     /// Validate launcher input. `host` accepts loopback IP addresses and `localhost`.
     pub fn new(
-        data_dir: impl Into<PathBuf>,
+        data_dir: Option<PathBuf>,
         host: Option<&str>,
         port: Option<&str>,
         settings: Option<PathBuf>,
@@ -48,8 +48,10 @@ impl ServerLaunch {
     ) -> Result<Self, ServerLaunchError> {
         use std::net::{IpAddr, Ipv4Addr};
         let invalid = |reason: &str| ServerLaunchError(reason.to_owned());
-        let data_dir = data_dir.into();
-        if data_dir.as_os_str().is_empty() {
+        if data_dir
+            .as_ref()
+            .is_some_and(|dir| dir.as_os_str().is_empty())
+        {
             return Err(invalid("--config-dir requires a path"));
         }
         let ip = match host {
