@@ -67,6 +67,7 @@ mod plugin_supervision;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;
+pub(crate) use runtime_plugins::SkillCommandAssembly;
 pub(crate) use runtime_plugins::ToolAssembly;
 pub(crate) use runtime_plugins::ToolRuntimeHandle;
 mod scoped_operator_token;
@@ -186,6 +187,16 @@ impl LocalService {
     /// 已装配的工具运行时；可信调用方可在运行中的服务里注册工具和策略。
     pub fn tool_runtime(&self) -> Option<Arc<crate::service::ToolRuntimeHandle>> {
         self.state.tool_runtime.clone()
+    }
+
+    /// 已装配的上下文附件服务。可用技能与命令的清单登记为它的一个静态
+    /// 附件段（`available_extensions`），随每次请求提供给模型；可信调用方
+    /// 和联调测试通过这个句柄读取它。
+    pub fn context_attachments(
+        &self,
+    ) -> Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>
+    {
+        self.state.context_attachments.clone()
     }
 
     /// 为已授权的宿主调用方提供模型推理句柄。

@@ -816,7 +816,6 @@ fn duplicate_slash_registration_is_a_conflict() {
 
 use crate::device_credentials::{DeviceCredentials, DeviceCredentialsPlugin, TokenScope};
 use codeagent_plugin_session_management::storage::{SqliteStoragePlugin, SqliteStore};
-use cordis_rs::Service;
 use std::time::Duration;
 
 /// 挂载设备凭据服务并签发一枚只读令牌。返回的结构体必须比使用它的 `ServerState`

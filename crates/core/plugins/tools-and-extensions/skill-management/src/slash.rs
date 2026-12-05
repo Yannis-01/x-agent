@@ -9,7 +9,7 @@ use skill_command_contracts::{
     SkillCatalogService, SlashCommandRegistration, SlashCommandRegistryService,
 };
 use skill_command_contracts::{
-    SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult,
+    SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult, command_input,
 };
 use std::{
     future::Future,
@@ -25,7 +25,7 @@ struct SkillInvocation {
 impl SlashCommandHandler for SkillInvocation {
     fn execute<'a>(
         &'a self,
-        _raw_args: &'a str,
+        raw_args: &'a str,
         _context: &'a SlashCommandContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>
     {
@@ -33,7 +33,8 @@ impl SlashCommandHandler for SkillInvocation {
             let body = self.catalog.load(&self.name).map_err(|error| {
                 SlashCommandError::Failed(self.name.to_string(), error.to_string())
             })?;
-            Ok(SlashCommandResult::Submit(body))
+            // 用户在 `/名称` 之后输入的内容是这次调用的参数，要随正文一起提交。
+            Ok(SlashCommandResult::Submit(command_input(&body, raw_args)))
         })
     }
 }

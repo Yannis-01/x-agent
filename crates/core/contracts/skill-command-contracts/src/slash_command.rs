@@ -65,3 +65,29 @@ pub enum SlashCommandError {
     #[error("command /{0} failed: {1}")]
     Failed(String, String),
 }
+
+/// 提示词资产的正文中代表调用参数的占位符。
+pub const ARGUMENTS_PLACEHOLDER: &str = "$ARGUMENTS";
+
+/// 把一项技能或命令的正文与用户在 `/名称` 之后输入的参数组合成提交给模型的
+/// 内容。
+///
+/// 用户输入 `/review 42` 时，`42` 是这次调用的参数，正文如果不带上它，模型
+/// 就看不到用户输入的内容。规则如下：
+///
+/// - 正文里有 [`ARGUMENTS_PLACEHOLDER`] 时，每一处都替换为参数（首尾空白已
+///   去掉；没有参数时替换为空串），正文其余部分保持原样；
+/// - 正文里没有占位符而用户输入了参数时，把参数附在正文之后并标明，模型
+///   据此能看到它；
+/// - 没有参数时正文原样提交。
+pub fn command_input(body: &str, raw_args: &str) -> String {
+    let args = raw_args.trim();
+    if body.contains(ARGUMENTS_PLACEHOLDER) {
+        return body.replace(ARGUMENTS_PLACEHOLDER, args);
+    }
+    if args.is_empty() {
+        return body.to_owned();
+    }
+    // 正文末尾的空白先去掉，正文与参数之间恰好空一行。
+    format!("{}\n\n命令参数：\n{}\n", body.trim_end(), args)
+}

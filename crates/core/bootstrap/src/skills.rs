@@ -1,12 +1,14 @@
-//! 技能的 HTTP 边界，与 `core-openapi/src/v1/skill` 中的 OpenAPI 契约对齐：
+//! 技能的 HTTP 边界，与 `core-openapi/src/v1/skill` 和 `v2/skill` 中的 OpenAPI
+//! 契约对齐；两个版本声明的是同一组操作，这里由同一批处理函数提供服务：
 //!
-//! GET    /api/v1/skill              列表（query: directory, workspace, include_bundled）
-//! GET    /api/v1/skill/exists?id=   是否存在
-//! GET    /api/v1/skill/detail?id=   详情（正文超过 80 行 / 5000 字符时截断）
-//! POST   /api/v1/skill/enable       body { id, state? }
-//! POST   /api/v1/skill/disable      body { id }
-//! DELETE /api/v1/skill              body { id }
-//! POST   /api/v1/skill/validate     body { file_path }
+//! GET    /api/v{1,2}/skill              列表（query: directory, workspace, include_bundled）
+//! GET    /api/v{1,2}/skill/exists?id=   是否存在（isProject 指定只查项目级或用户级）
+//! POST   /api/v{1,2}/skill/add          新建一个空技能
+//! POST   /api/v{1,2}/skill/enable       body { id, state? }
+//! POST   /api/v{1,2}/skill/disable      body { id }
+//! DELETE /api/v{1,2}/skill              body { id }
+//! POST   /api/v{1,2}/skill/validate     body { file_path }
+//! GET    /api/v1/skill/detail?id=       详情（正文超过 80 行 / 5000 字符时截断）
 //!
 //! 资产通过 query 或 body 中的 `id` 定位，从不出现在路径里。
 
@@ -20,12 +22,13 @@ use axum::{
 use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
 use extension_management_contracts::extensions::{SkillDetail, SkillDetailResponse200};
 use extension_management_contracts::requests::skill::{
-    SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillListQuery,
-    SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
+    SkillAddRequest, SkillAddRequestScope, SkillDisableRequest, SkillEnableRequest,
+    SkillEnableRequestState, SkillListQuery, SkillRemoveRequest, SkillRemoveRequestScope,
+    SkillValidateRequest,
 };
 use extension_management_contracts::responses::skill::{
-    SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState, SkillInfoSource,
-    SkillValidateResponse, SkillValidationError,
+    SkillAddResponse, SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState,
+    SkillInfoSource, SkillValidateResponse, SkillValidationError,
 };
 use skill_command_contracts::{ExtensionError, ExtensionScope, SkillSummary};
 
@@ -148,7 +151,21 @@ pub(crate) async fn exists(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
-    let is_exist = service.get(&query.id).is_ok();
+    // 调用方指明作用域时只查该作用域：项目级和用户级可以各有一份同名技能，
+    // “用户级有没有”不能用它“项目级有没有”来回答。
+    let is_exist = match query.is_project {
+        Some(project) => service
+            .get_in_scope(
+                &query.id,
+                if project {
+                    ExtensionScope::Project
+                } else {
+                    ExtensionScope::User
+                },
+            )
+            .is_ok(),
+        None => service.get(&query.id).is_ok(),
+    };
     Json(SkillExistsResponse {
         success: true,
         message: None,
@@ -161,6 +178,64 @@ pub(crate) async fn exists(
 pub(crate) struct SkillExistsQueryParams {
     #[serde(default)]
     pub id: String,
+    /// 只检查项目级（`true`）或用户级（`false`）；缺省时两个作用域都算。
+    #[serde(default, rename = "isProject")]
+    pub is_project: Option<bool>,
+}
+
+/// `POST /skill/add`：在指定的作用域里新建一个空技能。
+///
+/// 请求里只有名称、版本和作用域，没有正文，所以新建的是一份带最小
+/// frontmatter 的 `SKILL.md`，正文留待补充。同名技能已经存在而不允许覆盖时
+/// 不改动任何文件，回执 `success: false` 并说明原因。
+pub(crate) async fn add(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    body: Option<Json<SkillAddRequest>>,
+) -> Response {
+    // 新建技能会写入磁盘，与删除一样属于写操作：要求 write 作用域的 token。
+    if state
+        .identify(&headers, crate::device_credentials::TokenScope::Write)
+        .is_none()
+    {
+        return unauthorized();
+    }
+    let Some(Json(request)) = body else {
+        return refused("id is required");
+    };
+    let Some(service) = state.managed_skills.clone() else {
+        return unavailable();
+    };
+    // 没有指定作用域时新建到用户级：它对所有项目都可用，也不会改动项目目录。
+    let scope = match request.scope {
+        Some(SkillAddRequestScope::Project) => ExtensionScope::Project,
+        _ => ExtensionScope::User,
+    };
+    let overwrite = request.is_over_write.unwrap_or(false);
+    let added = service.add_in_scope(&request.id, scope, overwrite);
+    match added {
+        Ok(true) => Json(SkillAddResponse {
+            success: true,
+            message: Some(format!("skill {} added", request.id)),
+            version: request.version.clone(),
+        })
+        .into_response(),
+        Ok(false) => refused(&format!(
+            "skill {} already exists; set isOverWrite to replace it",
+            request.id
+        )),
+        Err(error) => extension_error(error),
+    }
+}
+
+/// 没有做任何改动的回执：`success: false` 加原因。
+fn refused(message: &str) -> Response {
+    Json(SkillAddResponse {
+        success: false,
+        message: Some(message.to_owned()),
+        version: None,
+    })
+    .into_response()
 }
 
 pub(crate) async fn detail(

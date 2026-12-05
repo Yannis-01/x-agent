@@ -85,6 +85,18 @@ pub trait SkillProvider: Send + Sync + 'static {
             "this skill source cannot remove assets".to_owned(),
         ))
     }
+    /// 在这个来源里新建一个名为 `name` 的空技能，返回是否新建了。
+    ///
+    /// 同名技能已经存在而 `overwrite` 为 `false` 时什么都不写，返回 `false`；
+    /// `overwrite` 为 `true` 时替换原有的那一份。新建的技能带最小的
+    /// frontmatter，正文留待调用方或用户补充。不提供新建的来源保持默认实现，
+    /// 返回 `Unsupported`。
+    fn add(&self, name: &str, overwrite: bool) -> Result<bool, ExtensionError> {
+        let _ = (name, overwrite);
+        Err(ExtensionError::Unsupported(
+            "this skill source cannot add assets".to_owned(),
+        ))
+    }
     fn scope(&self) -> ExtensionScope {
         ExtensionScope::User
     }

@@ -78,6 +78,9 @@ enum PolicyBinding {
 pub struct ServerState {
     pub app: SharedState,
     managed_app: Option<Arc<AppService>>,
+    /// V2 对话运行时。会话命令入口通过它把技能或命令的正文作为提示词提交到
+    /// 调用方指定的会话。
+    agent_runtime: Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>>,
     turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
@@ -102,6 +105,8 @@ pub struct ServerState {
     pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
     pub(crate) tool_assembly: Option<crate::service::ToolAssembly>,
+    /// 挂载的 `Skill` 工具和上下文注入插件，退役时倒序卸载。
+    pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
     pub(crate) subprocess_host:
         Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     session_export: Option<Arc<crate::session_export::SessionExportService>>,
@@ -117,6 +122,9 @@ pub struct ServerState {
         Option<Arc<skill_command_contracts::SlashCommandRegistryService>>,
     pub(crate) managed_skills: Option<Arc<skill_command_contracts::SkillCatalogService>>,
     pub(crate) managed_commands: Option<Arc<skill_command_contracts::CommandCatalogService>>,
+    /// 上下文附件服务。上下文注入把可用资产清单登记为它的静态附件段。
+    pub(crate) context_attachments:
+        Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
     sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
@@ -142,6 +150,7 @@ impl ServerState {
         Self {
             app: Arc::new(Mutex::new(app)),
             managed_app: None,
+            agent_runtime: None,
             turn_admission: None,
             turn_context: None,
             auth_token: None,
@@ -164,6 +173,7 @@ impl ServerState {
             storage_service: None,
             tool_runtime: None,
             tool_assembly: None,
+            skill_command_assembly: None,
             subprocess_host: None,
             session_export: None,
             recovery_evidence: None,
@@ -175,6 +185,7 @@ impl ServerState {
             managed_slash_commands: None,
             managed_skills: None,
             managed_commands: None,
+            context_attachments: None,
             reapprovals: Default::default(),
             transients: Default::default(),
             sse_event_bus: None,
@@ -238,6 +249,13 @@ impl ServerState {
         service: Arc<skill_command_contracts::CommandCatalogService>,
     ) {
         self.managed_commands = Some(service);
+    }
+
+    pub(crate) fn bind_context_attachments(
+        &mut self,
+        service: Arc<context_management_contracts::context::service::ContextAttachmentsService>,
+    ) {
+        self.context_attachments = Some(service);
     }
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {
@@ -310,6 +328,21 @@ impl ServerState {
         }
         self.managed_app = Some(service);
         Ok(())
+    }
+
+    /// 保存启动时装配好的 V2 对话运行时。
+    pub(crate) fn bind_agent_runtime(
+        &mut self,
+        service: Arc<agent_runtime_contracts::services::AgentRuntimeService>,
+    ) {
+        self.agent_runtime = Some(service);
+    }
+
+    /// V2 对话运行时；维护模式下没有装配，返回 `None`。
+    pub(crate) fn agent_runtime(
+        &self,
+    ) -> Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>> {
+        self.agent_runtime.clone()
     }
 
     pub(crate) fn bind_turn_lifecycle(

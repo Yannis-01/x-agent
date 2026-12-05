@@ -24,6 +24,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
 };
+use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
@@ -46,6 +47,7 @@ use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
+use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
@@ -69,6 +71,61 @@ mod tool_runtime;
 mod tools;
 pub(crate) use tool_runtime::ToolRuntimeHandle;
 pub(crate) use tools::ToolAssembly;
+
+/// 挂载技能与命令对外入口的插件，按挂载顺序记录，退役时倒序卸载。
+///
+/// 这里是 `Skill` 工具和上下文注入（把可用资产清单放进每次请求）的接线点。
+/// 两者都依赖斜杠注册表、技能目录和命令目录，所以必须在它们之后挂载；
+/// `Skill` 工具另外依赖工具运行时。
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SkillCommandAssembly {
+    mounted: Vec<PluginId>,
+}
+
+/// 挂载 `Skill` 工具和上下文注入。调用方保证斜杠注册表、两个目录和工具
+/// 运行时都已发布。
+async fn mount_skill_command(
+    runtime: &mut BuiltinRuntime,
+    tools: &ToolRuntimeHandle,
+) -> io::Result<SkillCommandAssembly> {
+    let mut assembly = SkillCommandAssembly::default();
+    // `Skill` 工具注册在宿主签发的根 scope 上，与其他工具的做法一致。
+    let config = SkillToolConfig::from_authority(&tools.authority);
+    runtime
+        .mount(
+            PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID),
+            SkillToolPlugin,
+            config,
+        )
+        .await?;
+    assembly
+        .mounted
+        .push(PluginId::from(codeagent_plugin_skill_tool::PLUGIN_ID));
+    runtime
+        .mount(
+            PluginId::from(codeagent_plugin_extension_context::PLUGIN_ID),
+            ExtensionContextPlugin,
+            (),
+        )
+        .await?;
+    assembly.mounted.push(PluginId::from(
+        codeagent_plugin_extension_context::PLUGIN_ID,
+    ));
+    Ok(assembly)
+}
+
+async fn retire_skill_command(
+    runtime: &mut BuiltinRuntime,
+    assembly: SkillCommandAssembly,
+) -> io::Result<()> {
+    for id in assembly.mounted.into_iter().rev() {
+        runtime
+            .unmount(&id)
+            .await
+            .map_err(|error| io::Error::other(format!("unmount {}: {error}", id.as_str())))?;
+    }
+    Ok(())
+}
 
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
@@ -105,7 +162,7 @@ pub(super) async fn mount(
     runtime
         .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
         .await?;
-    mount_context(runtime, data_dir).await?;
+    mount_context(runtime, state, data_dir).await?;
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -132,6 +189,11 @@ pub(super) async fn mount(
         .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
         .await?;
     state.bind_commands(commands);
+    // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
+    // `Skill` 工具和上下文注入。
+    let assembly =
+        mount_skill_command(runtime, state.tool_runtime.as_ref().expect("tool runtime")).await?;
+    state.skill_command_assembly = Some(assembly);
     let artifacts = runtime
         .mount_service::<_, SessionArtifactService>(SessionArtifactPlugin, storage.clone())
         .await?;
@@ -266,7 +328,11 @@ async fn mount_permissions(
 }
 
 /// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt/attachments/context。
-pub(super) async fn mount_context(runtime: &mut BuiltinRuntime, data_dir: &Path) -> io::Result<()> {
+pub(super) async fn mount_context(
+    runtime: &mut BuiltinRuntime,
+    state: &mut ServerState,
+    data_dir: &Path,
+) -> io::Result<()> {
     let config_home = data_dir.join("session");
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
@@ -304,9 +370,12 @@ pub(super) async fn mount_context(runtime: &mut BuiltinRuntime, data_dir: &Path)
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
         .await?;
-    runtime
+    let attachments = runtime
         .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
         .await?;
+    // 保留附件服务的句柄：上下文注入把可用资产清单登记为它的静态附件段，
+    // 联调和测试需要通过它确认清单确实进入了每次请求。
+    state.bind_context_attachments(attachments);
     runtime
         .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
         .await?;
@@ -333,11 +402,16 @@ pub(super) async fn mount_v2(
 /// 挂载对话运行时和会话路由。必须在运行时依赖的模型服务发布之后调用：
 /// 运行时把模型服务声明为代次依赖，后发布的模型服务会把它连带回收。
 /// 会话路由在运行时之后挂载，自身不发布服务，随插件代次注册和撤销。
+///
+/// 运行时可能在模型服务上线后重新挂载，所以每次挂载都把新的句柄交给
+/// `state`，斜杠命令的会话命令入口用它提交提示词。
 pub(super) async fn mount_agent_runtime(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
+    state: &mut ServerState,
 ) -> io::Result<()> {
-    mount_v2(runtime, tool_runtime).await?;
+    let service = mount_v2(runtime, tool_runtime).await?;
+    state.bind_agent_runtime(service);
     mount_session_controller(runtime).await
 }
 
@@ -390,6 +464,11 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
+    // 必须先于它们卸载。
+    if let Some(assembly) = state.skill_command_assembly.take() {
+        retire_skill_command(runtime, assembly).await?;
+    }
     if let Some(assembly) = state.tool_assembly.take() {
         tools::retire(runtime, assembly).await?;
     }

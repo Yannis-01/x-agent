@@ -299,6 +299,15 @@ async fn each_request_carries_the_skills_and_commands_as_a_static_attachment() {
     let review = text.find("`/review`").unwrap();
     let safe = text.find("`/safe-edit`").unwrap();
     assert!(review < safe, "{text}");
+    // By default only names and descriptions travel: the model loads a body
+    // through the Skill tool when it uses an asset, so a request does not
+    // carry every body.
+    assert!(!text.contains("正文："), "{text}");
+    assert!(!text.contains("Body."), "{text}");
+    assert!(
+        text.contains("请调用 Skill 工具加载它"),
+        "the listing tells the model how to load an asset: {text}"
+    );
 }
 
 #[tokio::test]
@@ -341,9 +350,12 @@ async fn the_listing_follows_the_catalogue_without_remounting() {
 }
 
 #[tokio::test]
-async fn the_listing_serialises_into_one_user_side_attachment_message() {
+async fn the_listing_serialises_into_one_user_side_text_message() {
     // The registered serializer decides the message shape. It must produce a
-    // single user-role attachment message whose block carries the listing.
+    // single user-role message whose one block is plain text: the model layer
+    // forwards text, tool calls and two kernel system blocks to the model and
+    // rejects an attachment block before the request is sent, which leaves the
+    // conversation waiting without an error.
     let f = fixture(true, true).await;
     let attachments = f.attachments();
     let produced = attachments
@@ -362,20 +374,16 @@ async fn the_listing_serialises_into_one_user_side_attachment_message() {
         message.kind,
         context_management_contracts::session::MessageKind::Attachment
     );
-    assert_eq!(message.content.len(), 1);
-    match &message.content[0] {
-        context_management_contracts::session::MessageBlock::Attachment(value) => {
-            assert_eq!(value["type"], "skill_listing");
-            // The whole listing travels as the block's content, header included.
-            let content = value["content"].as_str().unwrap();
-            assert!(content.starts_with("可用扩展"), "{content}");
-            assert!(
-                content.contains("`/safe-edit`: Edit with care"),
-                "{content}"
-            );
-        }
-        other => panic!("expected an attachment block, got {other:?}"),
-    }
+    let [context_management_contracts::session::MessageBlock::Text(content)] = &message.content[..]
+    else {
+        panic!("expected exactly one text block, got {:?}", message.content);
+    };
+    // The whole listing travels as the text, header included.
+    assert!(content.starts_with("可用扩展"), "{content}");
+    assert!(
+        content.contains("`/safe-edit`: Edit with care"),
+        "{content}"
+    );
 }
 
 #[tokio::test]
