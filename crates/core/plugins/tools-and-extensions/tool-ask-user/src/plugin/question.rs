@@ -110,14 +110,20 @@ pub struct AskUserQuestionToolPlugin;
 impl Plugin for AskUserQuestionToolPlugin {
     type Config = AskUserQuestionConfig;
     type Input = AskUserQuestionConfig;
-    type PrepareError = std::convert::Infallible;
+    type PrepareError = std::io::Error;
     type ApplyError = std::io::Error;
 
     fn name(&self) -> &str {
         AskUserQuestionService::NAME
     }
 
+    /// 归属不完整时拒绝挂载：否则工具照样登记，却会把提问记到一个谁也查不到的
+    /// 所有者下，用户看不到卡片，等待方也等不到答复。
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        config
+            .origin
+            .validate()
+            .map_err(|detail| std::io::Error::new(std::io::ErrorKind::InvalidInput, detail))?;
         Ok(config)
     }
 
