@@ -71,6 +71,17 @@ impl Plugin for CompactAutoPlugin {
             }
         })
         .options(ListenerOptions::global()))?;
+        context.on(Listener::<LoopStageEvent>::observer({
+            let auto = auto.clone();
+            move |_, payload| {
+                let auto = auto.clone();
+                async move {
+                    auto.on_loop_stage(payload).await;
+                    Ok(())
+                }
+            }
+        })
+        .options(ListenerOptions::global()))?;
         context.on(Listener::<SessionClosedEvent>::observer({
             let auto = auto.clone();
             move |_, payload| {
