@@ -137,7 +137,7 @@ def merge_components(documents):
 
 
 class Generator:
-    def __init__(self, documents):
+    def __init__(self, documents, *, domain_aliases=None):
         if any(not doc["openapi"].startswith("3.1.") for doc in documents):
             raise ValueError("Expected OpenAPI 3.1")
         self.schemas, self.original_names, mappings = merge_components(documents)
@@ -149,7 +149,7 @@ class Generator:
         operations = defaultdict(dict)
         for version, (document, names) in enumerate(zip(documents, mappings), 1):
             self.roots = defaultdict(list)
-            self.collect_operations(document["paths"])
+            self.collect_operations(document["paths"], domain_aliases or {})
             for home, entries in self.roots.items():
                 for name, schema, description in entries:
                     key = (home[0], name)
@@ -180,15 +180,14 @@ class Generator:
     def add(self, home, name, schema, description):
         self.roots[home].append((name, schema, description))
 
-    def collect_operations(self, paths):
+    def collect_operations(self, paths, domain_aliases):
         for path, item in paths.items():
             for method, operation in item.items():
                 if method not in METHODS:
                     continue
                 operation_id = operation["operationId"]
                 domain = identifier(operation.get("tags", ["common"])[0])
-                if domain == "workspaces":
-                    domain = "workspace"
+                domain = domain_aliases.get(domain, domain)
                 name = identifier(operation_id, pascal=True)
                 location = f"{method.upper()} {path} (`{operation_id}`)."
                 params = {(p["in"], p["name"]): p for p in item.get("parameters", [])}

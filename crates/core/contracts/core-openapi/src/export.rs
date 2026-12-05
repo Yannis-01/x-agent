@@ -20,8 +20,8 @@ pub fn export_openapi_with_contracts<'a>(
         version
             .contracts()
             .map(|c| -> &'a Contract { c })
-            .chain(additional)
-            .filter(|c| c.visibility == "public"),
+            .filter(|c| c.visibility == "public")
+            .chain(additional),
     )
 }
 

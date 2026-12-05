@@ -223,7 +223,7 @@ fn published_contract_preserves_parameter_order_and_component_ids() {
 }
 
 #[test]
-fn internal_contracts_remain_private_even_when_supplied_to_the_exporter() {
+fn default_export_excludes_internal_contracts_and_preserves_explicit_additions() {
     use std::collections::HashSet;
     let catalog: Vec<_> = Version::V2
         .contracts()
@@ -243,9 +243,27 @@ fn internal_contracts_remain_private_even_when_supplied_to_the_exporter() {
             version.contracts().filter(|c| ids.contains(c.id)).count(),
             if version == Version::V2 { 98 } else { 0 }
         );
-        let combined =
-            core_openapi::export_openapi_with_contracts(version, catalog.iter().copied()).unwrap();
-        assert_eq!(public, combined);
+        assert!(
+            public["paths"]
+                .as_object()
+                .unwrap()
+                .values()
+                .all(|methods| methods
+                    .as_object()
+                    .unwrap()
+                    .values()
+                    .all(|op| op["x-codeagent-visibility"] == "public"))
+        );
+        let custom = Contract {
+            id: "custom.internal",
+            path: "/custom/internal",
+            ..*catalog[0]
+        };
+        let combined = core_openapi::export_openapi_with_contracts(version, [&custom]).unwrap();
+        assert_eq!(
+            combined["paths"][custom.path][custom.method.to_ascii_lowercase()]["operationId"],
+            custom.id
+        );
     }
 }
 
