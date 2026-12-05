@@ -230,6 +230,11 @@ fn validate_spec(spec: &CommandSpec) -> Result<(), RegistryError> {
                 })
                 && spec.role == CommandRole::Command
         }
+        CommandRoute::Fallback => {
+            spec.role == CommandRole::Command
+                && spec.positionals.is_empty()
+                && spec.options.is_empty()
+        }
     };
     let arguments = spec
         .positionals
@@ -261,6 +266,7 @@ fn conflict(left: &CommandSpec, right: &CommandSpec) -> bool {
         (CommandRoute::Flag(left), CommandRoute::Flag(right)) => {
             left.iter().any(|name| right.contains(name))
         }
+        (CommandRoute::Fallback, CommandRoute::Fallback) => true,
         (
             CommandRoute::Subcommand {
                 path: left,

@@ -16,6 +16,8 @@ pub enum CommandRoute {
         /// Alternate first segment for a two-segment path.
         parent_aliases: Vec<String>,
     },
+    /// Receives the original arguments when no explicit command claims them.
+    Fallback,
 }
 
 /// A special role the parser can recognize without knowing the command ID.
@@ -85,6 +87,11 @@ impl CommandSpec {
             },
             description,
         )
+    }
+
+    /// Declare the default command for otherwise unclaimed arguments.
+    pub fn fallback(id: &str, description: &str) -> Self {
+        Self::new(id, CommandRoute::Fallback, description)
     }
 
     fn new(id: &str, route: CommandRoute, description: &str) -> Self {

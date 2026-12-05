@@ -16,6 +16,10 @@
 "optional" = true
 
 [[ "bin" ]]
+"name" = "codeagent"
+"path" = "src/product_main.rs"
+
+[[ "bin" ]]
 "name" = "codeagent-core"
 "path" = "src/main.rs"
 
@@ -253,7 +257,7 @@
 
 [ "target"."cfg(unix)"."dev-dependencies"."rustix" ]
 "version" = "1"
-"features" = ["fs"]
+"features" = ["fs", "process"]
 
 [ "features" ]
 "container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]

@@ -7,7 +7,7 @@
 use super::*;
 use axum::body::{Body, to_bytes};
 use codeagent_plugin_command_management::{CommandCatalog, CommandConfig};
-use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig};
+use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig, SkillSlashSync};
 use http::{Method, Request, StatusCode};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use std::{fs, path::Path, sync::Arc};
@@ -549,7 +549,7 @@ impl SlashCommandHandler for EchoHandler {
 /// 持有返回的 `KeepAlive`。
 struct KeepAlive {
     _echo: skill_command_contracts::SlashCommandRegistration,
-    _sync: Arc<codeagent_plugin_skill_management::SkillSlashSync>,
+    _sync: Arc<SkillSlashSync>,
     _user: TempDir,
 }
 
@@ -576,14 +576,11 @@ async fn slash_fixture(with_token: bool) -> (axum::Router, KeepAlive) {
     let catalog = Arc::new(SkillCatalogService::new(
         SkillCatalog::load(&SkillConfig::new(user.path(), project.path())).unwrap(),
     ));
-    let sync = Arc::new(codeagent_plugin_skill_management::SkillSlashSync::new());
-    // The synchroniser registers from a snapshot taken off the async runtime,
-    // the same way the plugin does on startup.
-    if let Some(skills) =
-        codeagent_plugin_skill_management::SkillSlashSync::snapshot(catalog.clone()).await
-    {
-        sync.sync(&registry, &catalog, skills);
-    }
+    let sync = Arc::new(SkillSlashSync::new());
+    let skills = SkillSlashSync::snapshot(catalog.clone())
+        .await
+        .expect("the test skill catalog is readable");
+    sync.sync(&registry, &catalog, skills);
     state.bind_skills(catalog.clone());
     (
         router(state),
