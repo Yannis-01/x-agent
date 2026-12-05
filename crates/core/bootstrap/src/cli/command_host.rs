@@ -161,7 +161,6 @@ async fn assemble(
             "CLI plugin command group did not activate",
         ));
     }
-    let context = runtime.context();
     runtime
         .mount_service::<_, HeadlessService>(
             HeadlessHostPlugin,
