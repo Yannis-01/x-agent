@@ -1,13 +1,17 @@
-//! Runtime 的内部调度实现：受理输入、维护实例目录并按实例队列调度 worker。
+//! Runtime 的内部调度实现：受理输入、维护实例注册表并按实例队列调度 worker。
 //!
 //! 本对象不实现对外契约，只提供固有方法供 `AgentRuntime` 调用；每组插件
 //! 代次由 Runtime 创建一次，`sessionId → AgentInstance` 的目录因此天然共享。
 
 use super::*;
+use futures_util::FutureExt;
 use tool_execution_contracts::ToolAuthority;
 
 /// Runtime 的内部调度器。它持有一次插件代次的全部调度状态和 Cordis 上下文。
-pub struct AgentRuntimeController<F: LoopFactory = DefaultLoopFactory> {
+pub struct AgentRuntimeController<F: LoopFactory = DefaultLoopFactory>
+where
+    F::Handle: 'static,
+{
     /// 本次插件代次的 Cordis 上下文；创建实例时向下游传递。
     ctx: PluginRunContext,
     /// 本次插件代次的运行时标识，写入每个实例身份与报告归属校验。
@@ -18,7 +22,7 @@ pub struct AgentRuntimeController<F: LoopFactory = DefaultLoopFactory> {
     loop_factory: Arc<F>,
     /// 启用上下文装配时记录的公开对话，供同一实例的后续输入复用。
     conversation_history: Option<ConversationHistory>,
-    /// `SessionId → Creating | Live` 实例目录；创建占位与发布在同一把锁内完成。
+    /// `SessionId → 实例` 目录与进行中的共享创建；发布与摘除都在同一把锁内完成。
     instance_directory: AgentRegistryHandle<F::Handle>,
 }
 
@@ -53,7 +57,7 @@ where
         Self::assemble(ctx, runtime_config, loop_factory, None)
     }
 
-    /// 校验限额与默认模型，然后建立本次代次的实例目录。
+    /// 校验限额与默认模型，然后建立本次代次的实例注册表。
     fn assemble(
         ctx: PluginRunContext,
         runtime_config: RuntimeConfig,
@@ -94,10 +98,7 @@ where
             .unwrap()
             .entries
             .values()
-            .filter_map(|entry| match entry {
-                AgentEntry::Live(agent_instance) => Some(agent_instance.clone()),
-                _ => None,
-            })
+            .cloned()
             .collect::<Vec<_>>();
         Ok(agent_instances
             .iter()
@@ -113,19 +114,19 @@ where
             .await
     }
 
-    /// 关闭实例并移出实例目录；不卸载、不删除会话。
+    /// 关闭实例并移出实例注册表；不卸载、不删除会话。
+    ///
+    /// 创建中的会话按 `ClosingDuringCreation` 结束：移除共享创建项并取消 closed 令牌，
+    /// 等待同一 future 的请求都会收到稳定错误。
     pub async fn dispose(&self, session_id: &SessionId) -> Result<(), AgentError> {
         let handle = {
             let mut registry = self.instance_directory.lock().unwrap();
+            if let Some(slot) = registry.creating.remove(session_id) {
+                slot.tokens.closed.cancel();
+                return Ok(());
+            }
             match registry.entries.get(session_id) {
-                Some(AgentEntry::Creating(creation_transaction)) => {
-                    creation_transaction
-                        .publish_result
-                        .send_replace(Some(Err(AgentError::ClosingDuringCreation)));
-                    registry.entries.remove(session_id);
-                    return Ok(());
-                }
-                Some(AgentEntry::Live(agent_instance)) => {
+                Some(agent_instance) => {
                     AgentHandle::new(agent_instance.clone(), &self.instance_directory)
                 }
                 None => return Err(AgentError::NotFound),
@@ -134,32 +135,33 @@ where
         handle.dispose().await
     }
 
-    /// 先关闭全局受理门禁，再按模式收敛所有实例。
+    /// 先关闭全局受理门禁，再按模式收敛所有实例；进行中的创建以 `RuntimeClosed` 结束。
     pub async fn shutdown(&self, mode: ShutdownMode) -> Result<(), AgentError> {
-        let agent_instances = {
+        let (agent_instances, creations, creation_tasks) = {
             let mut registry = self.instance_directory.lock().unwrap();
             if registry.lifecycle == RuntimeLifecycle::Closed {
                 return Ok(());
             }
             registry.lifecycle = RuntimeLifecycle::Closing;
-            registry.entries.retain(|_, entry| match entry {
-                AgentEntry::Creating(creation_transaction) => {
-                    creation_transaction
-                        .publish_result
-                        .send_replace(Some(Err(AgentError::RuntimeClosed)));
-                    false
-                }
-                AgentEntry::Live(_) => true,
-            });
-            registry
-                .entries
-                .values()
-                .filter_map(|entry| match entry {
-                    AgentEntry::Live(agent_instance) => Some(agent_instance.clone()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
+            let creations = registry
+                .creating
+                .drain()
+                .map(|(_, slot)| slot)
+                .collect::<Vec<_>>();
+            let creation_tasks = creations
+                .iter()
+                .filter_map(|slot| slot.task.lock().unwrap().take())
+                .collect::<Vec<_>>();
+            let agent_instances = registry.entries.values().cloned().collect::<Vec<_>>();
+            (agent_instances, creations, creation_tasks)
         };
+        for slot in &creations {
+            slot.tokens.shutdown.cancel();
+        }
+        // 取消后等创建 future 结束，确保等待者先拿到错误再收敛实例。
+        for task in creation_tasks {
+            let _ = task.await;
+        }
         for agent_instance in &agent_instances {
             agent_instance.begin_shutdown(mode);
         }
@@ -198,87 +200,22 @@ where
             &session_id,
             &request,
             self.runtime_config.max_instances,
+            |tokens| self.creation_future(tokens, &request),
         )? {
-            InstanceAcquisition::Create(creation_reservation) => {
-                let mut published = creation_reservation
-                    .creation_transaction
-                    .publish_result
-                    .subscribe();
-                let preparation = tokio::select! {
-                    biased;
-                    retired = published.wait_for(Option::is_some) => {
-                        let reason = retired.ok().and_then(|value| {
-                            value.as_ref().and_then(|result| result.as_ref().err()).copied()
-                        });
-                        Err(reason.unwrap_or(AgentError::CreationInterrupted))
-                    },
-                    prepared = timeout(self.runtime_config.creation_timeout, self.prepare_session(&request)) => {
-                        prepared.unwrap_or(Err(AgentError::CreationTimeout))
-                    },
-                };
-                let mut registry = self.instance_directory.lock().unwrap();
-                if !matches!(registry.entries.get(&creation_reservation.session_id), Some(AgentEntry::Creating(creation_transaction)) if Arc::ptr_eq(creation_transaction, &creation_reservation.creation_transaction))
-                {
-                    return Err(published
-                        .borrow()
-                        .as_ref()
-                        .and_then(|result| result.as_ref().err())
-                        .copied()
-                        .unwrap_or(AgentError::ClosingDuringCreation));
-                }
-                if let Err(error) = preparation {
-                    registry.entries.remove(&creation_reservation.session_id);
-                    creation_reservation
-                        .creation_transaction
-                        .publish_result
-                        .send_replace(Some(Err(error)));
-                    return Err(error);
-                }
-                let identity = AgentIdentity {
-                    runtime_id: self.runtime_id.clone(),
-                    session_id: request.session_id.clone(),
-                    agent_instance_id: format!(
-                        "{}-i{}",
-                        self.runtime_id, creation_reservation.instance_generation
-                    )
-                    .into(),
-                };
-                let agent_instance = AgentInstance::new(AgentInstanceAssembly {
-                    ctx: self.ctx.clone(),
-                    identity,
-                    session_id: session_id.clone(),
-                    generation: creation_reservation.instance_generation,
-                    agent_options: request.agent_options,
-                    runtime_config: self.runtime_config.clone(),
-                    loop_factory: self.loop_factory.clone(),
-                    conversation_history: self.conversation_history.clone(),
-                });
-                let receipt = agent_instance.accept_input(request.prompt)?;
-                registry
-                    .entries
-                    .insert(session_id.clone(), AgentEntry::Live(agent_instance.clone()));
-                creation_reservation
-                    .creation_transaction
-                    .publish_result
-                    .send_replace(Some(Ok(agent_instance.clone())));
+            InstanceAcquisition::Create(slot) => {
+                // 创建者被取消时让共享 future 以 CreationInterrupted 结束并清理注册表项。
+                let _guard = registry::CreatorGuard(slot.tokens.aborted.clone());
+                let (agent_instance, receipt) = slot.result.clone().await?;
                 return Ok((
                     receipt,
                     AgentHandle::new(agent_instance, &self.instance_directory),
                 ));
             }
-            InstanceAcquisition::Join(creation_transaction) => {
-                let mut published = creation_transaction.publish_result.subscribe();
-                let created = published
-                    .wait_for(Option::is_some)
-                    .await
-                    .map_err(|_| AgentError::CreationInterrupted)?
-                    .clone();
-                created.expect("watch condition checked")?
-            }
+            InstanceAcquisition::Join(slot) => slot.result.clone().await?.0,
             InstanceAcquisition::Live(agent_instance) => {
                 timeout(
                     self.runtime_config.creation_timeout,
-                    self.prepare_session(&request),
+                    prepare_session(self.ctx.clone(), session_id.clone()),
                 )
                 .await
                 .map_err(|_| AgentError::CreationTimeout)??;
@@ -291,13 +228,9 @@ where
                 Err(AgentError::RuntimeClosed)
             } else {
                 match registry.entries.get(&session_id) {
-                    Some(AgentEntry::Live(current)) if Arc::ptr_eq(current, &agent_instance) => {
-                        Ok(())
-                    }
+                    Some(current) if Arc::ptr_eq(current, &agent_instance) => Ok(()),
                     // 另一代次已接管该会话：本请求在竞争中落后。
-                    Some(AgentEntry::Live(_)) | Some(AgentEntry::Creating(_)) => {
-                        Err(AgentError::StaleInstance)
-                    }
+                    Some(_) => Err(AgentError::StaleInstance),
                     // 代次在输入发布前被处置或退役。
                     None => Err(agent_instance
                         .current_admission_error()
@@ -313,40 +246,123 @@ where
         ))
     }
 
-    /// 经上下文插件取得会话的上下文；会话尚未创建时由上下文插件创建。
-    async fn prepare_session(&self, request: &RunAgentRequest) -> Result<(), AgentError> {
-        let service = self
-            .ctx
-            .get::<ContextService>()
-            .map_err(|_| AgentError::SessionUnavailable)?;
+    /// 为一个会话构建共享创建 future：准备上下文、构造实例、受理创建者输入并发布。
+    fn creation_future(
+        &self,
+        tokens: registry::CreationTokens,
+        request: &RunAgentRequest,
+    ) -> registry::CreationFuture<F::Handle> {
+        let registry_handle = self.instance_directory.clone();
+        let ctx = self.ctx.clone();
+        let runtime_id = self.runtime_id.clone();
         let session_id = request.session_id.clone();
-        service
-            .call_async(|service, _| async move {
-                session_context(service.api.as_ref(), &session_id).await
-            })
-            .await
-            .map_err(|_| AgentError::SessionUnavailable)?
-            // Runtime 只负责确保会话上下文存在；装配请求上下文时由 Loop 自行读取。
-            .map(|_| ())
-            .map_err(|_| AgentError::SessionLoadFailed)
+        let agent_options = request.agent_options.clone();
+        let prompt = request.prompt.clone();
+        let runtime_config = self.runtime_config.clone();
+        let loop_factory = self.loop_factory.clone();
+        let conversation_history = self.conversation_history.clone();
+        let generation = tokens.generation;
+        let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
+            Box::pin(async move {
+                let fail = |error: AgentError| {
+                    registry::withdraw_creation(&registry_handle, &session_id, generation);
+                    error
+                };
+                if tokens.shutdown.is_cancelled() {
+                    return Err(fail(AgentError::RuntimeClosed));
+                }
+                if tokens.closed.is_cancelled() {
+                    return Err(fail(AgentError::ClosingDuringCreation));
+                }
+                if tokens.aborted.is_cancelled() {
+                    return Err(fail(AgentError::CreationInterrupted));
+                }
+                let prepared = tokio::select! {
+                    biased;
+                    _ = tokens.shutdown.cancelled() => Err(AgentError::RuntimeClosed),
+                    _ = tokens.closed.cancelled() => Err(AgentError::ClosingDuringCreation),
+                    _ = tokens.aborted.cancelled() => Err(AgentError::CreationInterrupted),
+                    prepared = timeout(
+                        runtime_config.creation_timeout,
+                        prepare_session(ctx.clone(), session_id.clone()),
+                    ) => prepared.unwrap_or(Err(AgentError::CreationTimeout)),
+                };
+                if let Err(error) = prepared {
+                    return Err(fail(error));
+                }
+                let identity = AgentIdentity {
+                    runtime_id: runtime_id.clone(),
+                    session_id: session_id.clone(),
+                    agent_instance_id: format!("{runtime_id}-i{generation}").into(),
+                };
+                let agent_instance = AgentInstance::new(AgentInstanceAssembly {
+                    ctx,
+                    identity,
+                    session_id: session_id.clone(),
+                    generation,
+                    agent_options,
+                    runtime_config: runtime_config.clone(),
+                    loop_factory,
+                    conversation_history,
+                });
+                let receipt = match agent_instance.accept_input(prompt) {
+                    Ok(receipt) => receipt,
+                    Err(error) => return Err(fail(error)),
+                };
+                let published = {
+                    let mut registry = registry_handle.lock().unwrap();
+                    if registry.lifecycle != RuntimeLifecycle::Open {
+                        Err(AgentError::RuntimeClosed)
+                    } else if registry
+                        .creating
+                        .get(&session_id)
+                        .map(|slot| slot.tokens.generation)
+                        != Some(generation)
+                    {
+                        Err(AgentError::ClosingDuringCreation)
+                    } else {
+                        registry.creating.remove(&session_id);
+                        registry
+                            .entries
+                            .insert(session_id.clone(), agent_instance.clone());
+                        Ok(())
+                    }
+                };
+                if let Err(error) = published {
+                    return Err(fail(error));
+                }
+                Ok((agent_instance, receipt))
+            });
+        future.shared()
     }
 
-    /// 只返回已发布实例，创建阶段的占位无法取得控制句柄。
+    /// 只返回已发布实例，创建阶段的快照不可见。
     fn get_instance(&self, session_id: &SessionId) -> Option<AgentHandle<F::Handle>> {
-        match self
+        let agent_instance = self
             .instance_directory
             .lock()
             .unwrap()
             .entries
             .get(session_id)
-        {
-            Some(AgentEntry::Live(agent_instance)) => Some(AgentHandle::new(
-                agent_instance.clone(),
-                &self.instance_directory,
-            )),
-            _ => None,
-        }
+            .cloned()?;
+        Some(AgentHandle::new(agent_instance, &self.instance_directory))
     }
+}
+
+/// 经上下文插件取得会话的上下文；会话尚未创建时由上下文插件创建。
+async fn prepare_session(ctx: PluginRunContext, session_id: SessionId) -> Result<(), AgentError> {
+    let service = ctx
+        .get::<ContextService>()
+        .map_err(|_| AgentError::SessionUnavailable)?;
+    service
+        .call_async(
+            |service, _| async move { session_context(service.api.as_ref(), &session_id).await },
+        )
+        .await
+        .map_err(|_| AgentError::SessionUnavailable)?
+        // Runtime 只负责确保会话上下文存在；装配请求上下文时由 Loop 自行读取。
+        .map(|_| ())
+        .map_err(|_| AgentError::SessionLoadFailed)
 }
 
 /// 拒绝会让实例无法受理或无法结算的零值配置。

@@ -1,6 +1,6 @@
-//! `session-controller` 的 Cordis 适配入口：解析依赖并注册 `prompt_async` 与 `abort` 两条路由。
+//! `session-controller` 的 Cordis 适配入口：解析依赖并注册 `prompt_async`、`abort` 与 `status` 三条路由。
 
-use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH};
+use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use std::{convert::Infallible, io, sync::Arc};
@@ -8,7 +8,7 @@ use std::{convert::Infallible, io, sync::Arc};
 mod factory;
 pub use factory::{Activation, Factory};
 
-/// 把会话输入与中止请求接入 HTTP，并转交给 Agent Runtime。
+/// 把会话输入、中止与状态查询接入 HTTP，并转交给 Agent Runtime。
 pub struct SessionControllerPlugin;
 
 impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
@@ -25,7 +25,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         Ok(())
     }
 
-    /// 两项依赖都是必需的：缺少任何一项时两条路由都无法完成请求。
+    /// 两项依赖都是必需的：缺少任何一项时三条路由都无法完成请求。
     fn inject(&self, _: &()) -> cordis_plugin_sdk::InjectSpec {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<HttpServerService>()
@@ -68,6 +68,14 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
                   path: axum::extract::Path<String>| {
                 let generation = Arc::clone(&generation);
                 async move { api::abort::abort(generation.active(), principal, path).await }
+            }
+        })?;
+        // 只读查询没有请求体与路径参数：鉴权后的调用者直接拿到全部实例的忙闲投影。
+        registrar.register(&ctx, agent_plugin_http::Method::GET, SESSION_STATUS_PATH, {
+            let generation = Arc::clone(&generation);
+            move |principal: Option<axum::extract::Extension<RequestPrincipal>>| {
+                let generation = Arc::clone(&generation);
+                async move { api::status::status(generation.active(), principal).await }
             }
         })
     }
