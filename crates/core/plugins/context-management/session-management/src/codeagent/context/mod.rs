@@ -94,6 +94,12 @@ impl Context {
         self.inner.registered().insert(session_id.clone());
     }
 
+    /// 撤销会话的上下文登记：会话关闭（含空闲回收）后它不再可读，下次使用时经
+    /// [`ContextApi::create_session_context`] 恢复。
+    pub fn unregister_session(&self, session_id: &SessionId) {
+        self.inner.registered().remove(session_id);
+    }
+
     /// 当前代次的上下文访问句柄：`Context` 的无状态克隆。
     fn handle(&self) -> ContextContext {
         Arc::new(self.clone())
@@ -216,22 +222,31 @@ impl ContextApi for Context {
             if inner.registered().contains(session_id) {
                 return Err(ViewError::SessionAlreadyExists);
             }
-            let params = CreateSessionParams {
-                session_id: Some(session_id.clone()),
-                ..Default::default()
-            };
-            inner
-                .session
-                .api
-                .create_session(params)
-                .await
-                .map_err(|error| {
-                    // 重复创建是调用方可判定的状态，其余会话错误归为内部错误。
-                    match error {
-                        SessionError::AlreadyExists => ViewError::SessionAlreadyExists,
-                        error => ViewError::Internal(format!("{error:?}")),
-                    }
-                })?;
+            // 会话已存在（仍在会话插件内存里，或已落盘但被回收、进程重启后尚未加载）时恢复它：
+            // 新建会给同一份转录再追加一条 init 条目，并且看不到此前已落盘的消息。
+            match inner.session.api.open_session(session_id, None).await {
+                Ok(_) => {}
+                // 会话不存在：交给新建。
+                Err(SessionError::NotFound) => {
+                    let params = CreateSessionParams {
+                        session_id: Some(session_id.clone()),
+                        ..Default::default()
+                    };
+                    inner
+                        .session
+                        .api
+                        .create_session(params)
+                        .await
+                        .map_err(|error| {
+                            // 重复创建是调用方可判定的状态，其余会话错误归为内部错误。
+                            match error {
+                                SessionError::AlreadyExists => ViewError::SessionAlreadyExists,
+                                error => ViewError::Internal(format!("{error:?}")),
+                            }
+                        })?;
+                }
+                Err(error) => return Err(ViewError::Internal(format!("{error:?}"))),
+            }
             inner.registered().insert(session_id.clone());
             Ok(self.handle())
         })

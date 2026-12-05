@@ -12,7 +12,7 @@ use context_management_contracts::context::service::{
 };
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::session::service::{
-    SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
+    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
 use core_runtime_services::http_server::HttpServerService;
 use cordis_plugin_sdk::{
@@ -88,6 +88,8 @@ impl Plugin for ContextPlugin {
 
 /// 订阅会话创建/恢复事件补登记上下文句柄：插件重启后存活会话不会再走
 /// `create_session_context`，只有事件能告诉本插件这些会话应当可读。
+/// 会话关闭（含空闲回收）时撤销登记：会话已离开会话插件的内存，下一次使用必须重新走
+/// `create_session_context` 的恢复路径，而不是继续拿旧句柄去读。
 /// 事件来自其他插件，按全局监听注册；登记失败不阻断会话事件发布方。
 fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<SessionCreatedEvent>::observer({
@@ -102,6 +104,14 @@ fn register_recovery(context: &PluginRunContext, api: &Arc<Context>) -> Result<(
         let api = Arc::clone(api);
         move |_, payload| {
             api.register_session(&payload.session_id);
+            async { Ok(()) }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    context.on(Listener::<SessionClosedEvent>::observer({
+        let api = Arc::clone(api);
+        move |_, payload| {
+            api.unregister_session(&payload.session_id);
             async { Ok(()) }
         }
     })

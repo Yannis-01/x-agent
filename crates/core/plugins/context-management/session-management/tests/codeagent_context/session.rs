@@ -121,20 +121,56 @@ async fn get_session_context_reflects_create_and_delete() {
 
 #[tokio::test]
 async fn create_session_context_maps_session_failure_to_internal() {
-    let fake = support::FakeSession::new();
-    let ghost = SessionId::from("ghost");
-    // 会话服务对已存在的 id 拒绝 `create_session`：任何会话错误都映射为 `Internal`。
-    fake.register(&ghost);
-    let (_runtime, _root, context) = mounted(Arc::new(fake)).await;
+    let fresh = SessionId::from("fresh");
+    // 会话不存在、恢复不到，创建又失败：任何会话错误都映射为 `Internal`。
+    let (_runtime, _root, context) =
+        mounted(Arc::new(support::FakeSession::with_failing_create())).await;
 
     assert!(matches!(
-        context.api.create_session_context(&ghost).await,
+        context.api.create_session_context(&fresh).await,
         Err(ViewError::Internal(_))
     ));
     assert!(matches!(
-        context.api.get_session_context(&ghost).await,
+        context.api.get_session_context(&fresh).await,
         Ok(None)
     ));
+}
+
+#[tokio::test]
+async fn create_session_context_adopts_a_live_session_it_does_not_know() {
+    let fake = support::FakeSession::new();
+    // 会话仍在会话服务里（例如本插件重启前创建的），只是本插件的登记表里没有它。
+    let live = SessionId::from("live");
+    fake.register(&live);
+    let (_runtime, _root, context) = mounted(Arc::new(fake)).await;
+
+    // 直接接管已有会话：不重复创建，也不把它当成内部错误。
+    assert!(context.api.create_session_context(&live).await.is_ok());
+    assert!(matches!(
+        context.api.get_session_context(&live).await,
+        Ok(Some(_))
+    ));
+}
+
+#[tokio::test]
+async fn session_closed_event_unregisters_the_context() {
+    let fake = Arc::new(support::FakeSession::new());
+    let (_runtime, root, context) = mounted(fake.clone()).await;
+    let closed = SessionId::from("closed");
+    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
+        session_id: closed.clone(),
+        cwd: fake.cwd(),
+    })
+    .unwrap();
+    wait_registered(&context, &closed).await;
+
+    // 会话关闭（含空闲回收）后必须撤销登记：否则后续读取会撞上已不在内存里的会话，
+    // 也不会再走恢复路径。
+    root.emit::<SessionClosedEvent>(SessionClosedPayload {
+        session_id: closed.clone(),
+    })
+    .unwrap();
+    wait_unregistered(&context, &closed).await;
 }
 
 #[tokio::test]

@@ -3,6 +3,8 @@ mod support;
 
 #[path = "plugin/codeagent_session.rs"]
 mod codeagent_session;
+#[path = "plugin/context_recovery.rs"]
+mod context_recovery;
 #[path = "plugin/http.rs"]
 mod http;
 #[path = "plugin/codeagent_session_meta_title.rs"]

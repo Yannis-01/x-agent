@@ -95,10 +95,9 @@ impl Session {
         if let Some(previous) = dispose_session_id {
             self.dispose(&previous).await;
         }
-        // 会话 ID 的时间戳取自本次创建的第一次时钟读数。
         let (created_at_ms, now) = self.now();
-        let session_id =
-            session_id.unwrap_or_else(|| generate_session_id(created_at_ms, (self.inner.random)()));
+        // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
+        let session_id = session_id.unwrap_or_else(|| generate_session_id((self.inner.random)()));
         // ③ 权限模式缺省为 default；附加目录只保留已存在的目录。
         let permission_mode = permission_mode.unwrap_or(PermissionMode::Default);
         let additional_directories = existing_directories(additional_directories);

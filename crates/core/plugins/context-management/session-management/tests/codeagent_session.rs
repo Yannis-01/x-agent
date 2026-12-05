@@ -3,7 +3,7 @@
 //!
 //! 时钟与随机源经 `Session::with_clock` / `with_random` 注入：时钟是每次调用 +1 的毫秒计数器
 //! （首值 `1_735_670_000_000`，ISO 时间由毫秒换算），随机源是首值 `0xaa` 的递增计数器，因此默认
-//! 分配的会话 ID 恒为 `session-1735670000000-000000`，而补全出的消息 uuid 互不相同。
+//! 分配的会话 ID 恒为 `00000000-0000-4000-8000-0000000000aa`，而补全出的消息 uuid 互不相同。
 
 #[path = "support/mod.rs"]
 mod support;
@@ -77,8 +77,9 @@ fn harness() -> Harness {
     }
 }
 
-/// 每次调用 +1 的随机源计数器，首值 `0xaa`：默认会话 ID 的随机后缀恒为 `000000`（后缀取
-/// 16 位十六进制表示的前 6 位，计数器的任何小值都落在后 10 位），而补全出的消息 uuid 互不相同。
+/// 每次调用 +1 的随机源计数器，首值 `0xaa`：默认会话 ID 恒为
+/// `00000000-0000-4000-8000-0000000000aa`（版本位与变体位由生成函数固定），而补全出的
+/// 消息 uuid 互不相同。
 fn counting_random() -> Random {
     let counter = Mutex::new(0xaa_u128);
     Arc::new(move || {
@@ -224,7 +225,7 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
     let handle = create(&h, None).await;
     assert_eq!(
         handle.context.session_id.as_str(),
-        "session-1735670000000-000000"
+        "00000000-0000-4000-8000-0000000000aa"
     );
     assert_eq!(handle.context.cwd, std::env::current_dir().unwrap());
     assert!(handle.generation > 0);

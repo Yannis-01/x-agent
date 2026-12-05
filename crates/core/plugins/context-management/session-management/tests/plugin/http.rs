@@ -13,7 +13,7 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 use tower::ServiceExt;
 
-/// 转录存储只接受 UUID 形状或系统生成的会话 ID。
+/// 转录存储只接受 UUID 形状的会话 ID。
 const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");
@@ -137,6 +137,53 @@ async fn unknown_session_is_404_with_the_error_envelope() {
         assert_eq!(status, 404, "{route:?}: {body}");
         assert_error(&body, "not_found", "session.not_found");
     }
+}
+
+#[tokio::test]
+async fn messages_of_a_reclaimed_session_are_restored_from_the_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = support::http::RecordedRoutes::default();
+    // 保留运行时：用例要经会话服务写入消息，再让会话离开内存。
+    let (runtime, _fibers, _seen) = mount_all_with_http(
+        dir.path(),
+        support::test_config(dir.path()),
+        Some(routes.clone()),
+    )
+    .await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "session plugin did not register its {SESSION_ROUTES} endpoints"
+    );
+    let sessions = runtime
+        .context()
+        .service_snapshot::<context_management_contracts::session::service::SessionService>()
+        .unwrap();
+    let id = core_contracts::SessionId::from(SESSION_ID);
+    call(
+        &routes,
+        CREATE,
+        "/api/v1/session",
+        Some(serde_json::json!({ "sessionId": SESSION_ID })),
+    )
+    .await;
+    sessions
+        .api
+        .append_message(&id, support::user_message("m1", "earlier"), None)
+        .await
+        .unwrap();
+    // 空闲回收与关闭走同一条收尾：会话离开内存，转录保留。
+    sessions.api.close_session(&id).await.unwrap();
+
+    let (status, messages) = call(
+        &routes,
+        MESSAGES,
+        &format!("/api/v1/session/{SESSION_ID}/message"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{messages}");
+    assert_eq!(messages.as_array().map(Vec::len), Some(1), "{messages}");
+    assert_eq!(messages[0]["id"], "m1", "{messages}");
 }
 
 #[tokio::test]

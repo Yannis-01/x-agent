@@ -26,26 +26,12 @@ fn is_uuid_shape(value: &str) -> bool {
         })
 }
 
-/// 会话服务默认 ID：`session-<毫秒>-<6 位十六进制>`。只接受这一形状，避免把任意文本拼进路径。
-fn is_generated_session_id(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("session-") else {
-        return false;
-    };
-    let Some((millis, suffix)) = rest.rsplit_once('-') else {
-        return false;
-    };
-    !millis.is_empty()
-        && millis.bytes().all(|byte| byte.is_ascii_digit())
-        && suffix.len() == 6
-        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 /// 校验会话 ID 为 UUID 形状（8-4-4-4-12 十六进制，大小写不敏感）。
 ///
 /// 非法 ID 返回 [`TranscriptError::BackendUnavailable`]；必须在把 ID 拼进路径之前调用，
 /// 以拦住 `../x` 之类的目录穿越输入。
 pub fn validate_session_id(session_id: &SessionId) -> Result<(), TranscriptError> {
-    if is_uuid_shape(session_id.as_str()) || is_generated_session_id(session_id.as_str()) {
+    if is_uuid_shape(session_id.as_str()) {
         Ok(())
     } else {
         tracing::debug!(target: LOG_TARGET, %session_id, "invalid session id");

@@ -249,21 +249,33 @@ async fn delete(session: &Session, session_id: String) -> Result<Json<bool>, Api
     Ok(Json(true))
 }
 
+/// 读取会话消息。会话未登记（已被空闲回收，或进程重启后尚未加载）时先从转录恢复：
+/// 它仍出现在会话列表与详情里，消息不应因此读不到。没有可恢复的转录时仍是 404。
 async fn messages(
     sessions: &SessionService,
     session_id: String,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
-    if let Err(error) = check_session_id(&session_id) {
-        return Err(error);
-    }
-    let view = sessions
-        .api
-        .get_session_messages(&SessionId::from(session_id), None)
-        .map_err(session_error)?;
+    check_session_id(&session_id)?;
+    let session_id = SessionId::from(session_id);
+    let view = match sessions.api.get_session_messages(&session_id, None) {
+        Ok(view) => view,
+        Err(SessionError::NotFound) => {
+            sessions
+                .api
+                .open_session(&session_id, None)
+                .await
+                .map_err(session_error)?;
+            sessions
+                .api
+                .get_session_messages(&session_id, None)
+                .map_err(session_error)?
+        }
+        Err(error) => return Err(session_error(error)),
+    };
     Ok(Json(view.messages.iter().map(message_json).collect()))
 }
 
-/// 转录存储只接受 UUID 形状或系统生成的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
+/// 转录存储只接受 UUID 形状的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
 /// 以免被存储层报成“后端不可用”。
 fn check_session_id(session_id: &str) -> Result<(), ApiError> {
     if validate_session_id(&SessionId::from(session_id.to_owned())).is_ok() {
