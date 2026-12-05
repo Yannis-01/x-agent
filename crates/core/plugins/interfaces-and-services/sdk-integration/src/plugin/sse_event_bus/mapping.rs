@@ -40,7 +40,7 @@ pub struct Notification {
 }
 
 /// 领域事件参数到通知的投影函数。
-type Projection<E: Event> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + Send + Sync>;
+type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + Send + Sync>;
 
 /// 一条领域事件 → 通知的映射声明（组合根静态声明）。
 pub struct EventMapping<E>
