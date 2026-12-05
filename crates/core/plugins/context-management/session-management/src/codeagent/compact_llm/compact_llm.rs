@@ -262,7 +262,7 @@ fn validate_summary(raw: &str) -> Result<String, CompactError> {
     let summary = summary.trim();
     if summary.is_empty() {
         return Err(CompactError::Engine(
-            "Failed to generate conversation summary - response did not contain valid text content"
+            "summary model returned no text; the model may have exhausted its output budget"
                 .to_owned(),
         ));
     }

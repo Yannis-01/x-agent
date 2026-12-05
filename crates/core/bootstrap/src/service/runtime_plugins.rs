@@ -409,13 +409,18 @@ pub(super) async fn mount_context(
         .mount_service::<_, CompactService>(CompactPlugin, ())
         .await?;
     runtime
-        .mount_service::<_, CompactLlmService>(CompactLlmPlugin, ())
-        .await?;
-    runtime
         .mount_service::<_, CompactAutoService>(
             CompactAutoPlugin,
             codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
         )
+        .await?;
+    Ok(())
+}
+
+/// 摘要引擎依赖模型运行时，必须在 `LlmRuntimeService` 发布之后再挂载。
+pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_service::<_, CompactLlmService>(CompactLlmPlugin, ())
         .await?;
     Ok(())
 }

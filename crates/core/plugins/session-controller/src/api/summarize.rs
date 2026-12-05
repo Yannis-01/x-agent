@@ -158,8 +158,14 @@ fn compact_error(error: CompactError) -> Box<ErrorResponse> {
         CompactError::Engine(detail) if detail.contains("SessionNotFound") => {
             ("not_found", "session not found".to_owned(), false, 404)
         }
-        CompactError::Engine(_) | CompactError::EngineAlreadyRegistered => {
-            ("internal", "compaction failed".to_owned(), false, 500)
+        CompactError::Engine(detail) => (
+            "internal",
+            format!("compaction failed: {detail}"),
+            false,
+            500,
+        ),
+        CompactError::EngineAlreadyRegistered => {
+            ("internal", "compaction engine unavailable".to_owned(), false, 500)
         }
     };
     Box::new(problem(code, &detail, retryable).with_status(status))

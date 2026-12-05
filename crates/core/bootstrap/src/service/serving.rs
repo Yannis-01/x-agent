@@ -407,6 +407,7 @@ impl LocalService {
                 return Err(error);
             }
         };
+        super::runtime_plugins::mount_compact_llm(&mut self.runtime).await?;
         // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
         let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(
