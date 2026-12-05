@@ -2,10 +2,13 @@
 import json
 from pathlib import Path
 import sys
+import tempfile
 import unittest
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from openapi_sdk_types import METHODS
+import generate_rust_sdk as sdk
+from openapi_sdk_types import METHODS, doc_lines
 from generate_rust_sdk import ROOT, check_path_parameter
 
 SCALAR_QUERY_TYPES = {"string", "boolean", "integer", "number"}
@@ -37,6 +40,63 @@ class PathParameterTests(unittest.TestCase):
             with self.subTest(schema=schema):
                 with self.assertRaisesRegex(ValueError, "unsupported path parameter"):
                     check_path_parameter("op", "id", schema)
+
+
+class SnapshotGenerationTests(unittest.TestCase):
+    def test_cli_placeholders_are_literal_in_rustdoc(self):
+        description = "Use <directory> or [dir]. See [dir](./dir) and `cmd [dir] <name>`."
+        self.assertEqual(doc_lines(description), [
+            '#[doc = "Use `<directory>` or `[dir]`. See [dir](./dir) and `cmd [dir] <name>`."]'
+        ])
+
+    def test_no_arguments_generate_public_sdk_from_default_snapshots_without_cargo(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            snapshots = root / "contracts/openapi"
+            snapshots.mkdir(parents=True)
+            for version in ("v1", "v2"):
+                (snapshots / f"openapi-{version}.json").write_text(json.dumps({
+                    "openapi": "3.1.0", "paths": {}, "components": {"schemas": {}},
+                }))
+            out = root / "gen"
+            with patch.object(sdk, "ROOT", root), patch.object(sdk, "OUTPUT", out), patch.object(
+                sys, "argv", ["generate_rust_sdk.py"]
+            ), patch.object(sdk.subprocess, "check_output", side_effect=AssertionError("unexpected Cargo invocation")):
+                sdk.main()
+            self.assertEqual({p.name for p in out.iterdir()}, {"mod.rs", "types.rs", "v1.rs", "v2.rs"})
+
+    def test_snapshots_preserve_public_paths_and_replace_the_internal_module(self):
+        operation = {
+            "operationId": "workspaces.lookup", "tags": ["workspaces"],
+            "parameters": [{"in": "path", "name": "id", "required": True,
+                            "schema": {"type": "string"}}],
+            "responses": {"200": {"description": "OK", "content": {
+                "application/json": {"schema": {"type": "string"}}}}},
+            "x-codeagent-response-kind": "json",
+        }
+        document = {"openapi": "3.1.0", "components": {"schemas": {}},
+                    "paths": {"/workspaces/{id}": {"get": operation}}}
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            public = root / "public.json"
+            internal = root / "internal.json"
+            public.write_text(json.dumps(document))
+            operation.update({"operationId": "workspaces.inspect", "x-codeagent-visibility": "internal"})
+            internal.write_text(json.dumps(document))
+            args = ["generate_rust_sdk.py", str(public), str(public)]
+            out = root / "gen"
+            with patch.object(sdk, "OUTPUT", out), patch.object(
+                sdk.subprocess, "check_output", side_effect=AssertionError("unexpected Cargo invocation")
+            ):
+                with patch.object(sys, "argv", args + ["--internal", str(internal)]):
+                    sdk.main()
+                self.assertIn("pub mod workspaces {", (out / "types.rs").read_text())
+                self.assertIn("pub mod workspace {", (out / "internal_types.rs").read_text())
+                self.assertNotIn("workspaces.inspect", (out / "v2.rs").read_text())
+                with patch.object(sys, "argv", args):
+                    sdk.main()
+                self.assertNotIn("pub mod internal;", (out / "types.rs").read_text())
+                self.assertFalse((out / "internal_types.rs").exists())
 
 
 class PublicSurfaceTests(unittest.TestCase):

@@ -15,14 +15,46 @@ pub fn export_openapi_with_contracts<'a>(
     version: Version,
     additional: impl IntoIterator<Item = &'a Contract>,
 ) -> serde_json::Result<Value> {
+    export(
+        Components::new()?,
+        version
+            .contracts()
+            .map(|c| -> &'a Contract { c })
+            .filter(|c| c.visibility == "public")
+            .chain(additional),
+    )
+}
+
+/// Builds the internal v2 document for a given server build version.
+pub fn export_internal_openapi(build_version: &str) -> serde_json::Result<Value> {
     let mut components = Components::new()?;
+    for schema in [
+        crate::Schema::of::<core_wire::responses::app::AgentInfo>(),
+        crate::Schema::of::<core_wire::responses::config::ConfigInfo>(),
+        crate::Schema::of::<core_wire::responses::permission::PermissionRequest>(),
+        crate::Schema::of::<core_wire::responses::session::SessionChangedFileStatus>(),
+        crate::Schema::of::<core_wire::events::global::GlobalEvent>(),
+    ] {
+        components.payload(schema, true)?;
+    }
+    let mut document = export(
+        components,
+        Version::V2
+            .contracts()
+            .filter(|c| c.visibility == "internal"),
+    )?;
+    document["info"]["version"] = json!(build_version);
+    Ok(document)
+}
+
+fn export<'a>(
+    mut components: Components,
+    contracts: impl Iterator<Item = &'a Contract>,
+) -> serde_json::Result<Value> {
     let mut paths = Map::new();
     let mut operations = HashSet::new();
     let mut path_templates = HashMap::new();
-    let builtins = version
-        .contracts()
-        .map(|contract| -> &'a Contract { contract });
-    for contract in builtins.chain(additional) {
+    for contract in contracts {
         let mut template = String::new();
         let mut remaining = contract.path;
         while let Some((prefix, placeholder)) = remaining.split_once('{') {
