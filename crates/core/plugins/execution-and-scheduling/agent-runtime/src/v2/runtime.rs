@@ -5,6 +5,7 @@
 //! 上下文沿 Runtime → Controller → Instance 向下游传递。
 
 mod controller;
+mod events;
 mod handle;
 mod instance;
 mod registry;

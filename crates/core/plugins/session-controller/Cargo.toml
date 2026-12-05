@@ -27,6 +27,9 @@ workspace = true
 [dependencies.core-wire]
 workspace = true
 
+[dependencies.agent-runtime-events]
+workspace = true
+
 [dependencies.cordis-plugin-sdk]
 workspace = true
 
