@@ -159,34 +159,42 @@ class ReleaseAssets(unittest.TestCase):
                     self.assertEqual(manifest["tui_revision"], identity["tui_revision"])
                     self.assertEqual(set(manifest["files"]), set(assets))
 
-    def test_standalone_tui_smoke_checks_forwarding_and_requires_the_session_id_alias(self):
+    def test_standalone_tui_smoke_checks_forwarding_and_session_id_creation(self):
         with tempfile.TemporaryDirectory() as temporary:
             archive = Path(temporary) / "tui.zip"
             package(archive, {"bin/codeagent.exe": b"launcher", "bin/tui/codeagent-tui.exe": b"tui"},
                     {**self.metadata(), "tui_revision": "a" * 40})
             manifest = inspect_archive(archive)
-            for option, alias_supported in (("--sessions", True), ("--session-id", True), ("--sessions", False)):
-                alias_diagnostic = "--session-id requires a value" if alias_supported else "unknown launch option"
+            for option, validation, output in (("--sessions", True, True), ("--session-id", True, True),
+                                                ("--sessions", False, True), ("--sessions", True, False)):
                 responses = [
                     CompletedProcess([], 0, stdout="0.1.0 (CodeAgent)\n"),
                     CompletedProcess([], 0, stdout="codeagent-tui 0.1.0\n"),
-                    CompletedProcess([], 1, stderr=f"codeagent-tui: launch argument 1: {alias_diagnostic}\n"),
+                ]
+                probes = [
+                    (2, f"codeagent-tui: launch argument 1: {option} requires a value\n"),
+                    (1, "codeagent-tui: launch argument 1: invalid value for --session-id\n" if validation else "unknown launch option"),
+                    (2, "codeagent-tui: launch argument 1: invalid value for --output-format\n" if output else "unknown launch option"),
                 ]
                 with (
-                    self.subTest(option=option, alias_supported=alias_supported),
-                    patch("release_smoke.subprocess.run", side_effect=responses) as run,
-                    patch("release_smoke.tui_forwarding_probe",
-                          return_value=(2, f"codeagent-tui: launch argument 1: {option} requires a value\n")) as probe,
+                    self.subTest(option=option, validation=validation, output=output),
+                    patch("release_smoke.subprocess.run", side_effect=responses),
+                    patch("release_smoke.tui_forwarding_probe", side_effect=probes) as probe,
                 ):
-                    if alias_supported:
-                        smoke_tui(archive, manifest)
-                    else:
-                        with self.assertRaisesRegex(ReleaseError, "does not support the --session-id launch option"):
+                    if not validation:
+                        with self.assertRaisesRegex(ReleaseError, "does not validate --session-id as a UUID"):
                             smoke_tui(archive, manifest)
-                    launcher, session_flag = probe.call_args.args[0]
-                    tui, alias_flag = run.call_args.args[0]
-                    self.assertEqual((launcher.name, session_flag), ("codeagent.exe", "--sessions"))
-                    self.assertEqual((tui.name, alias_flag), ("codeagent-tui.exe", "--session-id"))
+                    elif not output:
+                        with self.assertRaisesRegex(ReleaseError, "did not forward the output format"):
+                            smoke_tui(archive, manifest)
+                    else:
+                        smoke_tui(archive, manifest)
+                    invocations = [[command[0].name, *command[1:]] for call in probe.call_args_list
+                                   for command in call.args]
+                    self.assertEqual(invocations[:2], [["codeagent.exe", "--sessions"],
+                                                        ["codeagent-tui.exe", "--session-id", "invalid"]])
+                    if validation:
+                        self.assertEqual(invocations[2], ["codeagent.exe", "--output-format", "invalid", "probe"])
 
     def test_tui_forwarding_timeout_stops_the_launched_client(self):
         client_source = """

@@ -161,9 +161,12 @@ def smoke_tui(snapshot, manifest):
             for flag in ("--sessions", "--session-id")
         ):
             raise ReleaseError("packaged codeagent did not forward the session argument to its installed TUI")
-        # Check the product alias on the packaged TUI before it enters the terminal.
-        result = subprocess.run([root / tui, "--session-id"], cwd=root, env=environment,
-                                capture_output=True, encoding="utf-8", timeout=30)
-        if (result.returncode <= 0
-                or "codeagent-tui: launch argument 1: --session-id requires a value" not in result.stderr):
-            raise ReleaseError("packaged codeagent-tui does not support the --session-id launch option")
+        # UUID validation distinguishes the new session-creation option from the older resume alias.
+        status, diagnostic = tui_forwarding_probe([root / tui, "--session-id", "invalid"],
+                                                  cwd=root, env=environment)
+        if status <= 0 or "codeagent-tui: launch argument 1: invalid value for --session-id" not in diagnostic:
+            raise ReleaseError("packaged codeagent-tui does not validate --session-id as a UUID")
+        status, diagnostic = tui_forwarding_probe([root / entry, "--output-format", "invalid", "probe"],
+                                                  cwd=root, env=environment)
+        if status != 2 or "codeagent-tui: launch argument 1: invalid value for --output-format" not in diagnostic:
+            raise ReleaseError("packaged codeagent did not forward the output format to its installed TUI")

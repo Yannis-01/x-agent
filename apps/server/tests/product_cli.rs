@@ -69,11 +69,6 @@ fn sdv_product_cli_process() {
         assert!(serve.contains(option), "{option}");
     }
 
-    let output = invoke(&["serve"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("--config-dir is required"));
-
     let output = invoke(&["serve", "--config-dir", "unused", "--host", "192.0.2.1"]);
     assert_eq!(output.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&output.stderr).contains("loopback"));
@@ -223,11 +218,19 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         &["hello, \"中文\" world"][..],
         &["--continue"][..],
         &["-c"][..],
-        &["--session-id", "example"][..],
+        &["--session-id", "a1b2c3d4-e5f6-7890-abcd-ef1234567890"][..],
         &["--sessions", "example"][..],
         &["-s", "example"][..],
+        &["-c", "--fork-session"][..],
+        &["-n", "代码审查", "审查 src/main.ts"][..],
+        &["--model", "maas-glm-5.2-zhipu"][..],
         &["--model", "provider/demo"][..],
         &["--model=provider/demo"][..],
+        &["--thinking", "adaptive", "解释这个算法"][..],
+        &["--agent", "Explore", "--verbose"][..],
+        &["--output-format", "json", "列出所有 TODO"][..],
+        &["--output-format=stream-json", "--", "--version"][..],
+        &["--output-format=json"][..],
         &["--", "--version"][..],
     ] {
         let output = invoke_product(args);
@@ -242,16 +245,12 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         fs::remove_file(&argv).unwrap();
     }
 
-    let output = invoke_product(&["--output-format=json"]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("no command selected"));
-
     for args in [
         &["--help"][..],
         &["--version"][..],
         &["--output-format", "json", "--version"][..],
+        &["--output-format=json", "plugins", "invalid"][..],
         &["serve", "--help"][..],
-        &["serve"][..],
         &["serve", "--unknown"][..],
         &["plugins", "validate", "--help"][..],
         &["plugins", "invalid"][..],

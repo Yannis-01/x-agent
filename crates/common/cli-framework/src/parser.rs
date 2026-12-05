@@ -102,7 +102,24 @@ impl InvocationParser {
 }
 
 fn has_explicit_selector(args: &[OsString], specs: &[CommandSpec]) -> bool {
-    let first = args.first();
+    // A leading format option can modify a registered management command. On its own it
+    // belongs to the fallback, which has its own formats and prompt arguments.
+    let mut command_args = args;
+    while let Some((first, rest)) = command_args.split_first() {
+        if first == "--output-format" {
+            match rest.split_first() {
+                Some((value, tail)) if !value.as_encoded_bytes().starts_with(b"-") => {
+                    command_args = tail;
+                }
+                _ => break,
+            }
+        } else if matches_flag(first, "--output-format") {
+            command_args = rest;
+        } else {
+            break;
+        }
+    }
+    let first = command_args.first();
     if specs.iter().any(|spec| match &spec.route {
         CommandRoute::Subcommand {
             path,
@@ -118,17 +135,12 @@ fn has_explicit_selector(args: &[OsString], specs: &[CommandSpec]) -> bool {
         return true;
     }
 
-    for arg in args.iter().take_while(|arg| *arg != "--") {
-        if matches_flag(arg, "--output-format")
-            || specs.iter().any(|spec| match &spec.route {
-                CommandRoute::Flag(flags) => flags.iter().any(|flag| matches_flag(arg, flag)),
-                _ => false,
-            })
-        {
-            return true;
-        }
-    }
-    false
+    args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        specs.iter().any(|spec| match &spec.route {
+            CommandRoute::Flag(flags) => flags.iter().any(|flag| matches_flag(arg, flag)),
+            _ => false,
+        })
+    })
 }
 
 fn matches_flag(arg: &OsStr, flag: &str) -> bool {

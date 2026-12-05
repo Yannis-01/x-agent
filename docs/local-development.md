@@ -23,7 +23,7 @@ $env:Path = "$(Resolve-Path .\target\debug);$env:Path"
 codeagent
 ```
 
-TUI 安装包提供 `bin/codeagent` 和 `bin/tui/codeagent-tui`，Windows 文件名带 `.exe`。解压后可直接从 `bin` 调用 `codeagent`。用 `codeagent "hello"` 预填提示词，用 `codeagent --continue` 或 `codeagent --session-id <id>` 恢复会话。 [TUI 包的构建与校验](operations-and-delivery.md#独立-tui-安装包)
+TUI 安装包提供 `bin/codeagent` 和 `bin/tui/codeagent-tui`，Windows 文件名带 `.exe`。解压后可直接从 `bin` 调用 `codeagent`。`codeagent "hello"` 预填提示词，`codeagent -c` 恢复当前项目最近的会话，`codeagent -s <name-or-id>` 精确恢复会话，`codeagent --session-id <uuid>` 创建指定 ID 的会话。 [TUI 包的构建与校验](operations-and-delivery.md#独立-tui-安装包)
 
 ## 本机服务器
 
