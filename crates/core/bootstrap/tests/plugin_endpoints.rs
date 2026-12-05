@@ -6,7 +6,9 @@
 //! 未带 token 的请求被宿主拒绝。
 
 use core_bootstrap::LocalService;
-use core_wire::responses::session::{MessageWithPartsArrayWithCursor, Session, SessionContextResponse};
+use core_wire::responses::session::{
+    MessageWithPartsArrayWithCursor, Session, SessionContextResponse,
+};
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{
@@ -36,9 +38,11 @@ async fn start(
     let address = service.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
-        service.serve_until(async {
-            let _ = stopped.await;
-        }).await
+        service
+            .serve_until(async {
+                let _ = stopped.await;
+            })
+            .await
     });
     (address, stop, server)
 }
@@ -89,7 +93,14 @@ async fn session_and_context_endpoints_follow_the_api_design() {
     let (address, stop, server) = start(directory.path()).await;
     let session = format!("/api/v1/session/{SESSION_ID}");
 
-    let (status, created) = request(address, "POST", "/api/v1/session", Some(json!({ "sessionId": SESSION_ID })), Some(AUTH)).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+        Some(AUTH),
+    )
+    .await;
     assert_eq!(status, 200, "{created}");
     assert_eq!(created["id"], SESSION_ID, "{created}");
 
@@ -99,18 +110,50 @@ async fn session_and_context_endpoints_follow_the_api_design() {
 
     let (status, listed) = request(address, "GET", "/api/v1/session", None, Some(AUTH)).await;
     assert_eq!(status, 200, "{listed}");
-    assert!(listed.as_array().is_some_and(|items| items.iter().any(|item| item["id"] == SESSION_ID)), "{listed}");
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == SESSION_ID)),
+        "{listed}"
+    );
 
-    let (status, messages) = request(address, "GET", &format!("{session}/message"), None, Some(AUTH)).await;
+    let (status, messages) = request(
+        address,
+        "GET",
+        &format!("{session}/message"),
+        None,
+        Some(AUTH),
+    )
+    .await;
     assert_eq!(status, 200, "{messages}");
     assert!(messages.get("data").is_some(), "{messages}");
     assert!(messages.get("cursor").is_some(), "{messages}");
 
-    let (status, context) = request(address, "GET", &format!("{session}/context"), None, Some(AUTH)).await;
+    let (status, context) = request(
+        address,
+        "GET",
+        &format!("{session}/context"),
+        None,
+        Some(AUTH),
+    )
+    .await;
     assert_eq!(status, 200, "{context}");
     assert_eq!(context["session_id"], SESSION_ID, "{context}");
-    for field in ["token_budget", "totalTokens", "maxTokens", "rawMaxTokens", "model", "percentage", "categories", "messageBreakdown", "apiUsage"] {
-        assert!(context.get(field).is_some(), "context response lacks `{field}`: {context}");
+    for field in [
+        "token_budget",
+        "totalTokens",
+        "maxTokens",
+        "rawMaxTokens",
+        "model",
+        "percentage",
+        "categories",
+        "messageBreakdown",
+        "apiUsage",
+    ] {
+        assert!(
+            context.get(field).is_some(),
+            "context response lacks `{field}`: {context}"
+        );
     }
 
     let (status, deleted) = request(address, "DELETE", &session, None, Some(AUTH)).await;
@@ -243,7 +286,14 @@ async fn creating_a_session_with_a_title_stores_the_title() {
     let second = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f2";
 
     for (path, id) in [("/api/v1/session", first), ("/api/v2/session", second)] {
-        let (status, created) = request(address, "POST", path, Some(json!({ "sessionId": id, "title": "Fix login" })), Some(AUTH)).await;
+        let (status, created) = request(
+            address,
+            "POST",
+            path,
+            Some(json!({ "sessionId": id, "title": "Fix login" })),
+            Some(AUTH),
+        )
+        .await;
         assert_eq!(status, 200, "{created}");
         assert_eq!(created["id"], id, "{created}");
         assert_eq!(created["title"], "Fix login", "{created}");
@@ -260,7 +310,10 @@ async fn creating_a_session_with_a_title_stores_the_title() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
-    assert_eq!(title, "Fix login", "the title is written to the session metadata");
+    assert_eq!(
+        title, "Fix login",
+        "the title is written to the session metadata"
+    );
 
     stop_server(stop, server).await;
 }
@@ -307,7 +360,9 @@ async fn the_v2_paths_serve_the_same_session_endpoints() {
     .await;
     assert_eq!(status, 200, "{messages}");
     assert!(
-        messages["data"].as_array().is_some_and(|items| items.is_empty()),
+        messages["data"]
+            .as_array()
+            .is_some_and(|items| items.is_empty()),
         "{messages}"
     );
 
@@ -376,17 +431,38 @@ async fn plugin_endpoints_report_invalid_input_and_missing_sessions() {
     let directory = tempfile::tempdir().unwrap();
     let (address, stop, server) = start(directory.path()).await;
 
-    let (status, body) = request(address, "GET", "/api/v1/session/not-a-session-id", None, Some(AUTH)).await;
+    let (status, body) = request(
+        address,
+        "GET",
+        "/api/v1/session/not-a-session-id",
+        None,
+        Some(AUTH),
+    )
+    .await;
     assert_eq!(status, 400, "{body}");
     assert_error(&body, "invalid_request", "session.invalid_request");
 
-    let (status, body) = request(address, "GET", &format!("/api/v1/session/{MISSING_ID}/context"), None, Some(AUTH)).await;
+    let (status, body) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{MISSING_ID}/context"),
+        None,
+        Some(AUTH),
+    )
+    .await;
     assert_eq!(status, 404, "{body}");
     assert_error(&body, "not_found", "session.not_found");
 
     // 会话 ID 格式不对是参数错误，与会话端点一致。
     for prefix in ["/api/v1", "/api/v2"] {
-        let (status, body) = request(address, "GET", &format!("{prefix}/session/not-a-session-id/context"), None, Some(AUTH)).await;
+        let (status, body) = request(
+            address,
+            "GET",
+            &format!("{prefix}/session/not-a-session-id/context"),
+            None,
+            Some(AUTH),
+        )
+        .await;
         assert_eq!(status, 400, "{prefix}: {body}");
         assert_error(&body, "invalid_request", "session.invalid_request");
     }

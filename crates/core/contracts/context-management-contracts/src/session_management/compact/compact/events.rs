@@ -6,10 +6,10 @@ use crate::session_management::compact::CompactTrigger;
 use crate::session_management::compact::CompactionResult;
 use crate::session_management::compact::compact_prepare::{PrefixFingerprint, PreparedLease};
 use crate::session_management::context::RequestContext;
-use core_contracts::ModelRef;
 use crate::session_management::pending_deps::QuerySource;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
+use core_contracts::ModelRef;
 
 /// `pre/compact` 的载荷。引擎调用前经 `waterfall` 允许扩展取消或覆盖压缩参数。
 #[derive(Clone, Debug)]

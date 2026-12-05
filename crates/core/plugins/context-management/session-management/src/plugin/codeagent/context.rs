@@ -14,11 +14,11 @@ use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
 };
-use core_runtime_services::http_server::HttpServerService;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
+use core_runtime_services::http_server::HttpServerService;
 
 use crate::codeagent::context::Context;
 

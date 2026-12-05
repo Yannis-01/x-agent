@@ -83,8 +83,8 @@ pub fn sample_message() -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: Some("end_turn".into()),
-            is_persist: true,
-            is_mute: false,
+        is_persist: true,
+        is_mute: false,
     }
 }
 
@@ -102,8 +102,8 @@ pub fn user_message(id: &str, text: &str) -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
-            is_persist: true,
-            is_mute: false,
+        is_persist: true,
+        is_mute: false,
     }
 }
 
@@ -136,8 +136,8 @@ pub fn message(
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
-            is_persist: true,
-            is_mute: false,
+        is_persist: true,
+        is_mute: false,
     }
 }
 

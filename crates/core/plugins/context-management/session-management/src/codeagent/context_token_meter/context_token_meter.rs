@@ -19,9 +19,9 @@ use context_management_contracts::context::{
     ContextWindowLimits, CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator,
     TokenCategory, TokenDetails, TokenEstimate,
 };
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::{Message, MessageBlock, MessageKind};
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
 use serde_json::Value;
 

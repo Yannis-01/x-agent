@@ -63,7 +63,10 @@ async fn call(
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     // 非法的 JSON 响应体（例如提取器的拒绝文本）原样带出，便于定位失败原因。
     let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        Value::String(format!("<non-JSON body: {}>", String::from_utf8_lossy(&bytes)))
+        Value::String(format!(
+            "<non-JSON body: {}>",
+            String::from_utf8_lossy(&bytes)
+        ))
     });
     (status, value)
 }
@@ -72,8 +75,12 @@ async fn call(
 async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) {
     let dir = tempfile::tempdir().unwrap();
     let routes = support::http::RecordedRoutes::default();
-    let (runtime, _fibers, _seen) =
-        mount_all_with_http(dir.path(), support::test_config(dir.path()), Some(routes.clone())).await;
+    let (runtime, _fibers, _seen) = mount_all_with_http(
+        dir.path(),
+        support::test_config(dir.path()),
+        Some(routes.clone()),
+    )
+    .await;
     assert!(
         support::http::wait_for_routes(&routes, SESSION_ROUTES * 2).await,
         "session plugin did not register its {SESSION_ROUTES} endpoints twice"
@@ -118,7 +125,15 @@ async fn get_and_list_return_the_session_response_shape() {
 
     let (status, fetched) = call(&routes, GET, &format!("/api/v1/session/{id}"), None).await;
     assert_eq!(status, 200, "{fetched}");
-    for field in ["id", "slug", "directory", "projectID", "version", "time", "title"] {
+    for field in [
+        "id",
+        "slug",
+        "directory",
+        "projectID",
+        "version",
+        "time",
+        "title",
+    ] {
         assert!(
             fetched.get(field).is_some(),
             "fetched session lacks `{field}`: {fetched}"
@@ -234,7 +249,10 @@ async fn delete_removes_the_session() {
     assert_eq!(status, 404, "deleted session should be gone: {body}");
 
     let (status, body) = call(&routes, DELETE, &path, None).await;
-    assert_eq!(status, 404, "deleting twice should report not found: {body}");
+    assert_eq!(
+        status, 404,
+        "deleting twice should report not found: {body}"
+    );
 }
 
 /// 删除成功后发布 `session/next/deleted`，并在删除返回前等到订阅方执行完成：删除接口返回时，
@@ -299,19 +317,17 @@ impl Plugin for DeleteRecorder {
         _input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let seen = Arc::clone(&self.seen);
-        ctx.on(
-            Listener::<SessionDeletedEvent>::new(
-                move |_ctx, payload: SessionDeletedPayload| {
-                    let seen = Arc::clone(&seen);
-                    async move {
-                        seen.lock().unwrap().push(payload.session_id);
-                        Ok(())
-                    }
-                },
-            )
-            .options(ListenerOptions::global()),
+        ctx.on(Listener::<SessionDeletedEvent>::new(
+            move |_ctx, payload: SessionDeletedPayload| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(payload.session_id);
+                    Ok(())
+                }
+            },
         )
-        .map_err(std::io::Error::other)?;
+        .options(ListenerOptions::global()))
+            .map_err(std::io::Error::other)?;
         Ok(())
     }
 }

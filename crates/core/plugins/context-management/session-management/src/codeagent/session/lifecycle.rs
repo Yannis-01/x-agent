@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::session::{
-    CloseReport, CreateSessionParams, SessionCreatedPayload, SessionRestoreSource,
-    SessionDeletedPayload, SessionStateRestoredPayload, SessionTime,
+    CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
+    SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{

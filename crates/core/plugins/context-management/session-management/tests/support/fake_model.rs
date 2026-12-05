@@ -9,8 +9,8 @@ use std::time::{Duration, Instant};
 
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
-    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelReply,
-    ModelRole, ModelRouteScope, ModelRef, SessionId, TextOperation, TextProviderIdentity,
+    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
+    ModelReply, ModelRole, ModelRouteScope, SessionId, TextOperation, TextProviderIdentity,
     TextToolCall, TurnId,
 };
 use futures_util::{StreamExt, stream};

@@ -71,8 +71,8 @@ impl Plugin for TitleSeeder {
         let created_seen = self.seen.clone();
         // `session-meta/create` 是普通 emit 事件（`Output = ()`），不是 waterfall，用 `new`
         // 注册；`mapper` 只用于有决策输出的事件。
-        ctx.on(Listener::<SessionMetaCreateEvent>::new(
-            move |_ctx, payload: MetaCreatePayload| {
+        ctx.on(
+            Listener::<SessionMetaCreateEvent>::new(move |_ctx, payload: MetaCreatePayload| {
                 let meta = meta.clone();
                 let seen = created_seen.clone();
                 async move {
@@ -91,10 +91,10 @@ impl Plugin for TitleSeeder {
                     seen.lock().unwrap().push("create".to_string());
                     Ok(())
                 }
-            },
+            })
+            .options(ListenerOptions::global()),
         )
-        .options(ListenerOptions::global()))
-            .map_err(std::io::Error::other)?;
+        .map_err(std::io::Error::other)?;
         let resume_seen = self.seen.clone();
         ctx.on(Listener::<SessionMetaResumeEvent>::new(
             move |_ctx, _payload: MetaResumePayload| {
@@ -175,11 +175,9 @@ pub(super) async fn mount_all_with_http(
     let mut fibers = Vec::new();
     if let Some(routes) = http {
         fibers.push(
-            ctx.spawn(PreparedPlugin::prepare(
-                support::http::FakeHttpPlugin { routes },
-                (),
+            ctx.spawn(
+                PreparedPlugin::prepare(support::http::FakeHttpPlugin { routes }, ()).unwrap(),
             )
-            .unwrap())
             .await
             .unwrap(),
         );

@@ -10,12 +10,10 @@ use context_management_contracts::session::service::session_revert::events::{
 };
 use context_management_contracts::session_management::service::compact::compact::events::{
     CompactBoundaryEvent, CompactCompletedEvent, CompactManualRequestedEvent,
-    CompactPostCompactEvent, CompactPreCompactEvent, CompactTriggeredEvent,
-    CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent, SessionCompactedEvent,
+    CompactPostCompactEvent, CompactPreCompactEvent, CompactTriggeredEvent, CompactionDeltaEvent,
+    CompactionEndedEvent, CompactionStartedEvent, SessionCompactedEvent,
 };
-use context_management_contracts::session_management::service::compact::compact_auto::events::{
-    TokenWarningStateChangedEvent,
-};
+use context_management_contracts::session_management::service::compact::compact_auto::events::TokenWarningStateChangedEvent;
 use cordis_rs::Event;
 
 #[test]
@@ -44,10 +42,7 @@ fn session_and_message_events_use_slash_names() {
     assert_eq!(SessionRevertedEvent::NAME, "session/reverted");
     assert_eq!(MessageRemovedEvent::NAME, "message/removed");
     assert_eq!(SessionMetaChangePreEvent::NAME, "pre/session-meta-change");
-    assert_eq!(
-        SessionMetaChangePostEvent::NAME,
-        "post/session-meta-change"
-    );
+    assert_eq!(SessionMetaChangePostEvent::NAME, "post/session-meta-change");
     assert_eq!(SessionMetaCreateEvent::NAME, "session-meta/create");
     assert_eq!(SessionMetaResumeEvent::NAME, "session-meta/resume");
     assert_eq!(SessionMetaUpdatedEvent::NAME, "session/updated");

@@ -35,10 +35,6 @@ use context_management_contracts::context::{
     PromptSection, PromptSectionHandle, RequestContext, SessionWriteError, SystemMessageEdit,
     ViewError, parse_context_command,
 };
-use core_contracts::ModelRef;
-use model_access_contracts::inference::{
-    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
-};
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::{ToolCatalogApi, ToolCatalogError};
@@ -60,7 +56,11 @@ use cordis_plugin_sdk::{
     PluginRunContext, ResourceError, Runtime, Service, sdk::FunctionPlugin,
 };
 use core_contracts::CancellationToken;
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
+use model_access_contracts::inference::{
+    AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
+};
 
 /// 假提示词服务的共享状态：固定文本、是否把 cwd 拼成第二段，以及调用留痕。
 struct PromptState {
@@ -275,8 +275,8 @@ fn msg(id: &str, role: MessageRole) -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
-            is_persist: true,
-            is_mute: false,
+        is_persist: true,
+        is_mute: false,
     }
 }
 
@@ -314,7 +314,11 @@ fn tool_schema() -> ToolSchema {
 
 /// 提示词文本：`RequestContext.system` 由系统块组成，这里取出各块的文本。
 fn system_texts(request: &RequestContext) -> Vec<&str> {
-    request.system.iter().map(|block| block.text.as_str()).collect()
+    request
+        .system
+        .iter()
+        .map(|block| block.text.as_str())
+        .collect()
 }
 
 /// 单行系统提示词块。
@@ -338,7 +342,13 @@ fn attachment_payload(message: &AdapterMessage) -> &serde_json::Value {
     let MessageContent::Blocks(blocks) = &message.content else {
         panic!("expected block content, got {:?}", message.content);
     };
-    let [ContentBlock::Extension { block_type, payload }] = &blocks[..] else {
+    let [
+        ContentBlock::Extension {
+            block_type,
+            payload,
+        },
+    ] = &blocks[..]
+    else {
         panic!("expected one extension block, got {blocks:?}");
     };
     assert_eq!(block_type, "context.attachment");
@@ -536,7 +546,11 @@ impl ContextTokenMeterApi for FakeMeter {
         Ok((text.chars().count() / 4) as u64)
     }
 
-    fn estimate_messages(&self, messages: &[Message], _model: &ModelRef) -> Result<u64, MeterError> {
+    fn estimate_messages(
+        &self,
+        messages: &[Message],
+        _model: &ModelRef,
+    ) -> Result<u64, MeterError> {
         if self.fails {
             return Err(MeterError::EstimateFailed("meter unavailable".into()));
         }
@@ -705,8 +719,8 @@ impl ContextAttachmentsApi for NonStringSerializer {
             synthesized: false,
             is_api_error: false,
             stop_reason: None,
-                    is_persist: true,
-                    is_mute: false,
+            is_persist: true,
+            is_mute: false,
         })
     }
 

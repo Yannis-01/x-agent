@@ -3,7 +3,6 @@
 #[path = "tests/workspace_settings.rs"]
 mod workspace_settings;
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::{LocalService, startup::TrustedStartupPlugins};
 use crate::observability::storage_metrics::StorageTelemetryService;
 use crate::observability::tool_metrics::ToolTelemetryService;
@@ -11,6 +10,7 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
     Budget, KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_session_management::storage::WriteTransactionOutcome;
 use cordis_rs::Service;
 use core_contracts::CallContext;

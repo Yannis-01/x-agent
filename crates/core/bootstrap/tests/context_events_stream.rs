@@ -24,8 +24,8 @@ use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service
 use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
-    AssistantMessageFinish, EventMessageCreatedProperties, EventMessageRemovedProperties,
-    EventMessageRemovedPropertiesInfo, EventMessageCreatedPropertiesInfo,
+    AssistantMessageFinish, EventMessageCreatedProperties, EventMessageCreatedPropertiesInfo,
+    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo,
 };
 use core_wire::events::message::{EventMessageCreated, EventMessageRemoved};
 use core_wire::events::session::{

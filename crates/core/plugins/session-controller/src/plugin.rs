@@ -4,8 +4,8 @@
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use agent_runtime_events::{SessionStateChangedEvent, SessionStatusEvent};
-use cordis_plugin_sdk::Listener;
 use context_management_contracts::session::service::SessionService;
+use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use core_wire::events::session::{
     EventSessionStatus, EventSessionStatusProperties, EventSessionStatusType, SessionStatus,

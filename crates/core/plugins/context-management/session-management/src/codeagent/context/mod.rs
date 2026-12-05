@@ -30,7 +30,6 @@ use context_management_contracts::context::{
     PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
     SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::{ToolDefinition, ToolsContext};
@@ -40,6 +39,7 @@ use context_management_contracts::session::{
     MessageRole, MessageView, SessionError,
 };
 use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext, Service, ServiceLookupError};
+use core_contracts::ModelRef;
 
 fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, ServiceLookupError> {
     let service = run.get::<S>()?;
@@ -266,9 +266,9 @@ impl ContextApi for Context {
                 .run
                 .get::<SessionService>()
                 .map_err(|error| ViewError::Internal(error.to_string()))?
-                .call_async(|session, _| async move {
-                    session.api.open_session(session_id, None).await
-                })
+                .call_async(
+                    |session, _| async move { session.api.open_session(session_id, None).await },
+                )
                 .await
                 .map_err(|error| ViewError::Internal(error.to_string()))?
                 .map_err(map_session_error)?;

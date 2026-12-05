@@ -10,8 +10,8 @@ use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use context_management_contracts::context::context::{ContextData, ViewError};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
-use core_contracts::{ModelRef, SessionId};
 use context_management_contracts::validate_session_id;
+use core_contracts::{ModelRef, SessionId};
 use serde::Deserialize;
 use std::{io, sync::Arc};
 

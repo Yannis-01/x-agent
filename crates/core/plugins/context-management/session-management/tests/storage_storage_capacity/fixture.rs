@@ -1,8 +1,6 @@
 //! 使用公开存储接口准备可重现的本地文件、会话和应用写入命令。
 
-use codeagent_plugin_session_management::storage::{
-    MessageTurnAdmission, SqliteStore,
-};
+use codeagent_plugin_session_management::storage::{MessageTurnAdmission, SqliteStore};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};

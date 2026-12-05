@@ -21,9 +21,8 @@ use codeagent_plugin_session_management::codeagent::session_meta::store::{
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangeDecision, MetaChangePayload,
-    MetaChangeSource, MetaCreatePayload, MetaError, MetaReceipt,
-    MetaResumePayload, MetaValue, SessionMetaLifecycle, SessionMetaUpdatedPayload,
-    SetSessionMetaParams,
+    MetaChangeSource, MetaCreatePayload, MetaError, MetaReceipt, MetaResumePayload, MetaValue,
+    SessionMetaLifecycle, SessionMetaUpdatedPayload, SetSessionMetaParams,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
@@ -687,7 +686,9 @@ async fn public_metadata_change_emits_one_session_updated() {
 async fn internal_hooks_are_not_public_metadata_protocol() {
     let h = harness();
     h.seed_session();
-    h.meta.on_session_created(&h.sid(), Default::default()).await;
+    h.meta
+        .on_session_created(&h.sid(), Default::default())
+        .await;
     h.set("k", json!(1)).await;
     h.meta.on_state_restored(&h.sid()).await;
     h.meta.on_session_closed(&h.sid()).await;
@@ -993,7 +994,9 @@ async fn an_older_projection_cannot_downgrade_the_rows() {
 async fn restoring_a_session_does_not_replay_the_create_hook() {
     let h = harness();
     h.seed_session();
-    h.meta.on_session_created(&h.sid(), Default::default()).await;
+    h.meta
+        .on_session_created(&h.sid(), Default::default())
+        .await;
     h.set("title", json!("kept")).await;
     h.meta.on_session_closed(&h.sid()).await;
     // 生产路径里 session 在 open 成功后重新开门闩；测试补上这一步。
