@@ -1317,7 +1317,13 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         let notification = identified(store, sessions, event_type, session_id)?;
         let mut payload = serde_json::json!({ "sessionID": session_id });
         if let Some(message) = message {
-            payload["info"] = context_events::message_info(session_id, message)?;
+            // system/tool 没有可表达的消息头；删除通知仍应保留 sessionID/messageID，
+            // 不能因为可选的 info 转换失败而丢掉整条通知。
+            if let Some(info) = context_events::message_info(session_id, message) {
+                payload["info"] = info;
+            } else if event_type == "message.created" {
+                return None;
+            }
         }
         Some(Notification {
             payload,

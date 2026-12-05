@@ -705,6 +705,22 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
         "{seen:?}"
     );
 
+    // 工具消息没有消息头，但删除通知仍要带 messageID，不能整条丢失。
+    sessions
+        .delete_message(
+            &session_id,
+            MessageRange {
+                start: MessageId("t1".into()),
+                end: MessageId("t1".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let frame = next_event(&mut running.stream, "message.removed").await;
+    assert_eq!(frame["properties"]["messageID"], "t1");
+    assert!(frame["properties"].get("info").is_none());
+
     sessions
         .delete_message(
             &session_id,
