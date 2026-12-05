@@ -200,6 +200,10 @@ impl ModelAdapter for RetryAdapter {
         self.inner.protocol_profile()
     }
 
+    fn supports_stop_sequences(&self) -> bool {
+        self.inner.supports_stop_sequences()
+    }
+
     fn publication_revision(&self) -> Option<[u8; 32]> {
         self.publication_revision
     }

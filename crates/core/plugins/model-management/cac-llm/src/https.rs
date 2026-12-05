@@ -286,6 +286,10 @@ impl ModelAdapter for HttpsModelProvider {
         Some(&self.profile)
     }
 
+    fn supports_stop_sequences(&self) -> bool {
+        self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat)
+    }
+
     fn is_active(&self) -> bool {
         let Some(codecs) = &self.codecs else {
             return true;

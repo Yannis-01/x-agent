@@ -31,6 +31,8 @@ struct ChatRequest<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    stop: Option<&'a [String]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
     stream: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,13 +77,14 @@ pub fn encode(
     request: &KernelModelRequest<'_>,
     options: ChatOptions<'_>,
 ) -> Result<Bytes, ErrorCategory> {
-    encode_with_schemas(request, options, None)
+    encode_with_schemas(request, options, None, None)
 }
 
 fn encode_with_schemas(
     request: &KernelModelRequest<'_>,
     options: ChatOptions<'_>,
     schemas: Option<&[model_access_contracts::inference::ToolSchema]>,
+    stop: Option<&[String]>,
 ) -> Result<Bytes, ErrorCategory> {
     let ChatOptions {
         model,
@@ -160,6 +163,7 @@ fn encode_with_schemas(
         max_completion_tokens: output_tokens.filter(|_| controls.modern_chat_budget),
         temperature: controls.temperature,
         top_p: controls.top_p,
+        stop,
         reasoning_effort: controls.reasoning_effort,
         stream: streaming,
         stream_options: streaming.then_some(StreamOptions {

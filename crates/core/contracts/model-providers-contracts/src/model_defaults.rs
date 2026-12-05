@@ -1,7 +1,7 @@
 //! Core-local settings controls shared by Custom, the HTTPS provider and the inference bridge.
 
 use core_contracts::{CustomModelGateway, ModelAdapter};
-use model_access_contracts::inference::{CallControls, CallParams, LowEffort, ThinkingConfig};
+use model_access_contracts::inference::{CallControls, ThinkingConfig};
 use serde::{Deserialize, Serialize};
 use std::{future::Future, io, sync::Arc};
 
@@ -84,6 +84,7 @@ pub trait SettingsModelGateway: CustomModelGateway {
 pub struct RequestOverrides {
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    pub stop: Option<Vec<String>>,
     pub max_output_tokens: Option<u32>,
     pub thinking: Option<ThinkingConfig>,
     pub reasoning_effort: Option<String>,
@@ -97,22 +98,19 @@ tokio::task_local! {
 impl RequestOverrides {
     pub fn from_call(
         controls: &CallControls,
-        params: &CallParams,
         remaining_context_tokens: Option<u64>,
     ) -> Self {
         Self {
-            temperature: params.temperature,
-            top_p: params.top_p,
-            max_output_tokens: controls.max_output_tokens_override.or(params.max_tokens),
+            temperature: controls.temperature,
+            top_p: controls.top_p,
+            stop: controls.stop.clone(),
+            max_output_tokens: controls.max_output_tokens_override,
             thinking: controls.thinking,
             remaining_context_tokens,
             reasoning_effort: controls
                 .effort_value
                 .as_ref()
-                .map(|value| value.0.clone())
-                .or_else(|| {
-                    (params.reasoning_effort_override == Some(LowEffort::Low)).then(|| "low".into())
-                }),
+                .map(|value| value.0.clone()),
         }
     }
 

@@ -14,8 +14,8 @@ use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService,
     inference::{
-        AdapterMessage, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi, MessageContent,
-        ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
+        AdapterMessage, CallControls, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
+        MessageContent, ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
     },
 };
 use std::{
@@ -101,13 +101,23 @@ async fn request_model(
         ));
     };
     let signal = request.signal.clone();
-    let options = configured_model(&ctx.input).map(|selected| PrepareCallOptions {
-        target: Some(ModelTargetOptions {
-            route: Some(selected.provider_id),
-            model_id: Some(selected.model_id),
-        }),
-        ..Default::default()
+    let target = configured_model(&ctx.input).map(|selected| ModelTargetOptions {
+        route: Some(selected.provider_id),
+        model_id: Some(selected.model_id),
     });
+    let controls = ctx
+        .input
+        .agent_context
+        .model
+        .as_ref()
+        .and_then(|model| model.max_tokens)
+        .map(|limit| {
+            let mut controls = CallControls::default();
+            controls.max_output_tokens_override = Some(u32::try_from(limit).unwrap_or(u32::MAX));
+            controls
+        });
+    let options =
+        (target.is_some() || controls.is_some()).then_some(PrepareCallOptions { target, controls });
     let prepared = match model.prepare_call(options, Some(signal)).await {
         Ok(prepared) => prepared,
         Err(error) => return Err(prepare_error(error)),
