@@ -1,35 +1,34 @@
-//! `POST /api/v1|v2/session/{session_id}/summarize`：生成一次压缩摘要。
-//!
-//! HTTP 路径是同步摘要入口：请求体带 provider/model，会话不存在时
-//! 由 compact 上报；v1 返回 Boolean，v2 返回摘要文本与触发信息。
+//! compact 自己的 HTTP 入口：`POST /api/v1|v2/session/{session_id}/summarize`。
 
-use super::{ApiResult, SUMMARIZE_V1_PATH, SUMMARIZE_V2_PATH, error_response, problem};
+use std::io;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
 use agent_plugin_http::{Json, Method, Path};
+use axum::response::IntoResponse;
 use context_management_contracts::CancellationToken;
 use context_management_contracts::session::MessageId;
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactError, CompactRequest, CompactTrigger,
+    CompactApi, CompactDirection, CompactError, CompactRequest, CompactTrigger,
 };
 use context_management_contracts::session_management::service::compact::CompactService;
-use cordis_plugin_sdk::ServiceRef;
-use core_contracts::ModelRef;
-use core_contracts::SessionId;
+use core_contracts::{ModelRef, SessionId};
 use core_wire::ErrorResponse;
 use core_wire::requests::session::{SessionSummarizeBody, SessionSummarizeRequestDirection};
 use core_wire::responses::session::{
     SessionSummarizeResponse, SessionSummarizeResponseDirection, SessionSummarizeResponseResult,
     SessionSummarizeResponseTrigger,
 };
-use std::time::{Duration, Instant};
 
+const SUMMARIZE_V1_PATH: &str = "/api/v1/session/{session_id}/summarize";
+const SUMMARIZE_V2_PATH: &str = "/api/v2/session/{session_id}/summarize";
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// 把 v1/v2 summarize 路由挂到当前 HTTP 代次。
-pub fn register(
+pub(super) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &agent_plugin_http::HttpRegistrar,
-    compact: ServiceRef<CompactService>,
-) -> std::io::Result<()> {
+    compact: Arc<CompactService>,
+) -> io::Result<()> {
     http.register(ctx, Method::POST, SUMMARIZE_V1_PATH, {
         let compact = compact.clone();
         move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
@@ -43,7 +42,6 @@ pub fn register(
         }
     })?;
     http.register(ctx, Method::POST, SUMMARIZE_V2_PATH, {
-        let compact = compact;
         move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
             let compact = compact.clone();
             async move {
@@ -57,12 +55,11 @@ pub fn register(
     Ok(())
 }
 
-/// 调用 compact 生成摘要，并把内部错误映射为 HTTP 语义。
 async fn summarize(
-    compact: ServiceRef<CompactService>,
+    compact: Arc<CompactService>,
     session_id: String,
     body: SessionSummarizeBody,
-) -> ApiResult<SessionSummarizeResponse> {
+) -> Result<SessionSummarizeResponse, Box<ErrorResponse>> {
     let trigger = if body.auto == Some(true) {
         CompactTrigger::Auto
     } else {
@@ -83,11 +80,9 @@ async fn summarize(
     };
     let session_id = SessionId::from(session_id);
     let summary = compact
-        .call_async(
-            |service, _| async move { service.api.generate_summary(&session_id, request).await },
-        )
+        .api
+        .generate_summary(&session_id, request)
         .await
-        .map_err(|_| Box::new(problem("unavailable", "compact service unavailable", true)))?
         .map_err(compact_error)?;
     Ok(SessionSummarizeResponse {
         result: SessionSummarizeResponseResult::Ok,
@@ -125,6 +120,16 @@ fn response_direction(value: CompactDirection) -> SessionSummarizeResponseDirect
         CompactDirection::UpTo => SessionSummarizeResponseDirection::UpTo,
         CompactDirection::From => SessionSummarizeResponseDirection::From,
     }
+}
+
+fn problem(code: &str, detail: &str, retryable: bool) -> ErrorResponse {
+    ErrorResponse::new(code, detail, retryable)
+}
+
+fn error_response(error: Box<ErrorResponse>) -> axum::response::Response {
+    let status = axum::http::StatusCode::from_u16(error.status)
+        .expect("ErrorResponse carries a valid HTTP status");
+    (status, Json(error)).into_response()
 }
 
 fn compact_error(error: CompactError) -> Box<ErrorResponse> {

@@ -20,10 +20,6 @@ use context_management_contracts::session::{
     ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
     SessionLogEntry, SessionResponse,
 };
-use context_management_contracts::session_management::compact::{
-    CompactApi, CompactEngine, CompactError, CompactRequest, CompactionCommitted, CompactionFailure,
-};
-use context_management_contracts::session_management::service::compact::CompactService;
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
     FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
@@ -40,50 +36,6 @@ const PROMPT_PATH: &str = "/api/v2/session/session-1/prompt_async";
 const ABORT_PATH: &str = "/api/v2/session/session-1/abort";
 const OTHER_SESSION_ABORT_PATH: &str = "/api/v2/session/session-2/abort";
 const STATUS_PATH: &str = "/api/v2/session/status";
-const SUMMARIZE_PATH: &str = "/api/v2/session/session-1/summarize";
-
-/// 记录摘要请求模型的 compact 替身；摘要正文固定，便于断言 HTTP 只做转发。
-#[derive(Clone, Default)]
-struct FakeCompact {
-    models: Arc<std::sync::Mutex<Vec<(String, String)>>>,
-}
-
-impl FakeCompact {
-    fn new() -> Self {
-        Self::default()
-    }
-}
-
-impl CompactApi for FakeCompact {
-    fn request_compaction<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        _request: CompactRequest,
-    ) -> BoxFuture<'a, Result<CompactionCommitted, CompactionFailure>> {
-        Box::pin(async {
-            Err(CompactionFailure::Failed {
-                error: "not used by summarize endpoint".to_owned(),
-                operation_id: "test".to_owned(),
-            })
-        })
-    }
-
-    fn generate_summary<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        request: CompactRequest,
-    ) -> BoxFuture<'a, Result<String, CompactError>> {
-        self.models
-            .lock()
-            .expect("models lock")
-            .push((request.model.provider_id, request.model.model_id));
-        Box::pin(async { Ok("summary from fake".to_owned()) })
-    }
-
-    fn register_engine(&self, _engine: Box<dyn CompactEngine>) -> Result<(), CompactError> {
-        Ok(())
-    }
-}
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
@@ -211,7 +163,7 @@ impl AgentRuntimeApi for FakeRuntime {
 struct Dependencies;
 
 impl Plugin for Dependencies {
-    type Config = (FakeRuntime, Arc<FakeCompact>);
+    type Config = FakeRuntime;
     type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
@@ -229,13 +181,8 @@ impl Plugin for Dependencies {
     }
 
     async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
-        let (runtime, compact) = dependencies;
         ctx.provide(Arc::new(AgentRuntimeService {
-            api: Box::new(runtime.clone()),
-        }))
-        .map_err(io::Error::other)?;
-        ctx.provide(Arc::new(CompactService {
-            api: Box::new((**compact).clone()),
+            api: Box::new(dependencies.clone()),
         }))
         .map_err(io::Error::other)?;
         ctx.provide(Arc::new(SessionService {
@@ -417,7 +364,6 @@ impl SessionApi for NoSessions {
 struct Host {
     host: Runtime,
     runtime: Arc<FakeRuntime>,
-    compact: Arc<FakeCompact>,
     router: Router,
 }
 
@@ -427,10 +373,6 @@ async fn start() -> Host {
 }
 
 async fn start_with(runtime: FakeRuntime) -> Host {
-    start_with_compact(runtime, Arc::new(FakeCompact::new())).await
-}
-
-async fn start_with_compact(runtime: FakeRuntime, compact: Arc<FakeCompact>) -> Host {
     let host = Runtime::new(tokio::runtime::Handle::current());
     let context = host.context();
     let runtime = Arc::new(runtime);
@@ -446,7 +388,7 @@ async fn start_with_compact(runtime: FakeRuntime, compact: Arc<FakeCompact>) -> 
         .expect("HTTP server plugin");
     http.ready().await.expect("HTTP server ready");
     context
-        .plugin(Dependencies, ((*runtime).clone(), Arc::clone(&compact)))
+        .plugin(Dependencies, (*runtime).clone())
         .await
         .expect("dependency plugin");
     let router = context
@@ -460,7 +402,6 @@ async fn start_with_compact(runtime: FakeRuntime, compact: Arc<FakeCompact>) -> 
     Host {
         host,
         runtime,
-        compact,
         router,
     }
 }
@@ -567,28 +508,6 @@ async fn prompt_async_accepts_input() {
     assert!(
         options.model.is_none(),
         "a request without a model must leave it unset"
-    );
-}
-
-#[tokio::test]
-async fn summarize_returns_the_generated_summary_and_the_requested_model() {
-    let host = start().await;
-    host.mount().await;
-    let response = host
-        .send(
-            axum::http::Method::POST,
-            SUMMARIZE_PATH,
-            r#"{"providerID":"provider","modelID":"model"}"#,
-        )
-        .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let body = body_json(response).await;
-    assert_eq!(body["result"], "ok", "{body}");
-    assert_eq!(body["summaryText"], "summary from fake", "{body}");
-    assert_eq!(body["trigger"], "manual", "{body}");
-    assert_eq!(
-        host.compact.models.lock().expect("models lock").as_slice(),
-        [("provider".to_owned(), "model".to_owned())]
     );
 }
 

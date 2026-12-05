@@ -4,7 +4,6 @@
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session_management::service::compact::CompactService;
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use std::{convert::Infallible, io, sync::Arc};
@@ -35,7 +34,6 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
             .require::<SessionService>()
-            .require::<CompactService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
@@ -45,14 +43,12 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         let runtime = ctx
             .service_snapshot::<AgentRuntimeService>()
             .map_err(io::Error::other)?;
-        let compact = ctx.get::<CompactService>().map_err(io::Error::other)?;
         let generation = Arc::new(api::Generation::new(runtime, ctx.cancellation()));
         let http = ctx
             .service_snapshot::<HttpServerService>()
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
         api::session::register(&ctx, &registrar, sessions)?;
-        api::summarize::register(&ctx, &registrar, compact)?;
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,

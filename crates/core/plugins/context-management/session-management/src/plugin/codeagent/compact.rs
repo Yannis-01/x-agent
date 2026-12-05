@@ -1,12 +1,14 @@
 //! 在当前 Cordis 代次发布 `CompactService`。
 
 use std::convert::Infallible;
+use std::io;
 use std::sync::Arc;
 
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session_management::service::compact::CompactService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use core_runtime_services::http_server::HttpServerService;
 
 use crate::codeagent::compact::Compact;
 
@@ -17,7 +19,7 @@ impl Plugin for CompactPlugin {
     type Config = ();
     type Input = ();
     type PrepareError = Infallible;
-    type ApplyError = ResourceError;
+    type ApplyError = io::Error;
 
     fn name(&self) -> &str {
         CompactService::NAME
@@ -32,6 +34,7 @@ impl Plugin for CompactPlugin {
         InjectSpec::none()
             .require::<SessionService>()
             .optional::<ContextService>()
+            .optional::<HttpServerService>()
     }
 
     async fn apply(
@@ -41,9 +44,16 @@ impl Plugin for CompactPlugin {
     ) -> Result<(), Self::ApplyError> {
         // 使用当前代次的服务视图解析 ContextService。
         let compact = Compact::new(context.clone());
-        context.provide(Arc::new(CompactService {
+        let compact = Arc::new(CompactService {
             api: Box::new(compact),
-        }))?;
+        });
+        context
+            .provide(Arc::clone(&compact))
+            .map_err(io::Error::other)?;
+        if let Ok(http) = context.service_snapshot::<HttpServerService>() {
+            let registrar = http.registrar_for(&context)?;
+            super::compact_http::register(&context, &registrar, compact)?;
+        }
         Ok(())
     }
 }

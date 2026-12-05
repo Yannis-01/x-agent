@@ -15,7 +15,18 @@ impl Inner {
         model: ModelRef,
         query_source: QuerySource,
     ) -> Result<RequestContext, ViewError> {
-        let view = self.messages(session_id, revision.as_ref())?;
+        let view = match self.messages(session_id, revision.as_ref()) {
+            Ok(view) => view,
+            Err(ViewError::SessionNotFound) => {
+                self.session
+                    .api
+                    .open_session(session_id, None)
+                    .await
+                    .map_err(map_session_error)?;
+                self.messages(session_id, revision.as_ref())?
+            }
+            Err(error) => return Err(error),
+        };
         let tools = self.tools(session_id);
         let base = self
             .base_request(session_id, &model, &tools, view, query_source.clone())

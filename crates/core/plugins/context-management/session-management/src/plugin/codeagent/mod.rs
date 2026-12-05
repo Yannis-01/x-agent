@@ -5,6 +5,7 @@
 
 pub mod compact;
 pub mod compact_auto;
+pub mod compact_http;
 pub mod compact_history_prune;
 pub mod compact_llm;
 pub mod compact_prepare;

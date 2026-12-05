@@ -1514,6 +1514,7 @@ dependencies = [
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
+ "core-wire",
  "flate2",
  "futures-core",
  "futures-executor",
