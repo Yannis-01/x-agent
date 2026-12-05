@@ -19,7 +19,7 @@ use core_wire::events::message::{
     EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
     EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType, Part,
 };
-use model_access_contracts::inference::{Chunk, ContentBlock, ReasoningDelta};
+use model_access_contracts::inference::{BlockHeader, Chunk, ContentBlock, ReasoningDelta};
 use std::collections::BTreeMap;
 
 /// 文本增量的字段名。
@@ -35,16 +35,16 @@ pub(super) struct PartEventEmitter<'a> {
     plugin_ctx: &'a PluginRunContext,
     /// 事件所属的会话标识。
     session_id: String,
-    /// 当前这次模型回复的消息标识；这次回复里的所有内容块共用。
+    /// 当前这次模型回复的消息标识，由模型调用在响应开始时给出；这次回复里的所有内容块共用。
     message_id: String,
-    /// 当前这次模型回复的尝试标识；流给出新的尝试标识时重新创建消息。
+    /// 当前这次模型回复的尝试标识；流给出新的尝试标识时采用新的消息标识。
     attempt: Option<u32>,
     /// 当前这次模型回复里已经开始的内容块，以及各自的开始时间（Unix 纪元起的毫秒数）。
     started_blocks: BTreeMap<u32, u64>,
 }
 
 impl<'a> PartEventEmitter<'a> {
-    /// 为一次 Run 创建发布器；第一次读到响应开始标记时才创建消息。
+    /// 为一次 Run 创建发布器；消息标识在第一次读到响应开始标记时得到。
     pub(super) fn new(plugin_ctx: &'a PluginRunContext, session_id: &str) -> Self {
         Self {
             plugin_ctx,
@@ -58,7 +58,7 @@ impl<'a> PartEventEmitter<'a> {
     /// 处理一个流分片并发布对应的事件；不产生事件的分片在这里被忽略。
     pub(super) fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {
-            Chunk::BlockStart(header) => self.begin_response(header.attempt_id),
+            Chunk::BlockStart(header) => self.begin_response(header),
             Chunk::TextDelta { block_index, text } => {
                 let (identity, started_at_ms, just_started) = self.begin_block(*block_index);
                 if just_started {
@@ -85,26 +85,22 @@ impl<'a> PartEventEmitter<'a> {
         }
     }
 
-    /// 响应开始：流给出新的尝试标识时，为这次模型回复创建新的消息。
+    /// 响应开始：采用模型调用给出的消息标识；流给出新的尝试标识时，之后的内容块属于新的消息。
     ///
-    /// 自动重试会让同一次请求里出现多个尝试；重试前后的内容不能拼成一条消息。
-    fn begin_response(&mut self, attempt_id: u32) {
-        if self.attempt == Some(attempt_id) {
+    /// 自动重试会让同一次请求里出现多个尝试，每次尝试有自己的消息标识；重试前后的内容不能拼成一条消息。
+    fn begin_response(&mut self, header: &BlockHeader) {
+        if self.attempt == Some(header.attempt_id) {
             return;
         }
-        self.attempt = Some(attempt_id);
-        self.message_id = next_message_id();
+        self.attempt = Some(header.attempt_id);
+        self.message_id = header.message_id.clone().unwrap_or_default();
         self.started_blocks.clear();
     }
 
     /// 返回内容块的身份和开始时间，并说明这个分片是否是该块的第一个分片。
     ///
     /// 块第一次出现时把当前时间记为开始时间；之后沿用第一次记下的值。
-    /// 流还没有给出响应开始标记时，先为这次回复创建消息。
     fn begin_block(&mut self, block_index: u32) -> (PartIdentity, u64, bool) {
-        if self.message_id.is_empty() {
-            self.message_id = next_message_id();
-        }
         let mut just_started = false;
         let started_at_ms = *self.started_blocks.entry(block_index).or_insert_with(|| {
             just_started = true;
@@ -136,10 +132,9 @@ impl<'a> PartEventEmitter<'a> {
         }
     }
 
-    /// 当前这次模型回复的消息标识。
+    /// 当前这次模型回复的消息标识，写入会话时使用。
     ///
-    /// 流还没有给出任何分片时返回空串；内容块完成分片到达时消息一定已经分配，
-    /// 因为发布器先于会话写入处理同一个分片。
+    /// 内容块完成分片到达时消息标识一定已经得到，因为发布器先于会话写入处理同一个分片。
     pub(super) fn message_id(&self) -> &str {
         &self.message_id
     }
@@ -222,19 +217,6 @@ fn completed_part(identity: &PartIdentity, block: &ContentBlock, time: PartTime)
         } => Some(tool_ready(identity, id, name, input, time.started_at_ms)),
         _ => None,
     }
-}
-
-/// 消息标识的随机部分：6 个字节，编码后是 12 位十六进制。
-const MESSAGE_RANDOM_BYTES: usize = 6;
-
-/// 分配本次模型回复的消息标识，形如 `msg_<12 位十六进制>`，例如 `msg_3f9c1a7b2d4e`。
-///
-/// 随机部分取自系统随机源；与参考实现的生成方式一致，同一会话里先后两条回复的标识互不相同。
-fn next_message_id() -> String {
-    let mut random = [0u8; MESSAGE_RANDOM_BYTES];
-    // 取不到随机数时随机部分为全零，标识退化为固定值；这只在系统没有随机源时才会发生。
-    getrandom::fill(&mut random).unwrap_or_default();
-    format!("msg_{}", hex::encode(random))
 }
 
 /// 事件标识的分配序号；在进程内递增，让每个事件的标识都不相同。

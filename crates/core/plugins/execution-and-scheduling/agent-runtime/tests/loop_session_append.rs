@@ -26,7 +26,25 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 
+/// 模型流在响应开始时给出的消息标识；每次回复各不相同。
+const MODEL_MESSAGE_ID: &str = "3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b";
+
+/// 模型流的响应开始标记：带模型调用分配的消息标识，`attempt` 是这次尝试的标识。
+fn start(message_id: &str, attempt: u32) -> Chunk {
+    Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+        attempt_id: attempt,
+        message_id: Some(message_id.into()),
+        model_request_id: None,
+        generation: None,
+        resolved_model_id: "model".into(),
+        resolved_model_name: None,
+        logical_model_id: None,
+        logical_model_name: None,
+    })
+}
+
 /// 一次模型回复里依次完成的三个内容块：推理块和两个正文块，最后是纯文本的成功终态。
+/// 响应开始标记带有模型调用分配的消息标识。
 ///
 /// 这里不能带工具调用：测试模型对每次请求都给出同一串分片，带工具调用时每一轮之后都会续推，运行不会结束。
 fn reasoning_and_text_blocks() -> Vec<Chunk> {
@@ -36,6 +54,7 @@ fn reasoning_and_text_blocks() -> Vec<Chunk> {
         cache_control: None,
     };
     vec![
+        start(MODEL_MESSAGE_ID, 1),
         Chunk::BlockCompleted {
             block_index: 0,
             block: ContentBlock::Thinking {
@@ -245,9 +264,9 @@ async fn without_a_session_service_tool_results_are_not_written() {
     assert_eq!(report.usage.tool_calls, 1);
 }
 
-/// 一次模型回复里每个内容块的完成快照事件都带同一个消息 ID，这个 ID 不是按序号生成的。
+/// 一次模型回复里每个内容块的完成快照事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
 #[tokio::test]
-async fn every_completed_block_of_a_reply_carries_the_same_message_id() {
+async fn every_completed_block_of_a_reply_carries_the_message_id_of_the_model_reply() {
     let (plugin_ctx, _sessions) = loop_with_sessions(reasoning_and_text_model()).await;
     let message_ids = listen_for_message_ids(&plugin_ctx);
 
@@ -259,22 +278,10 @@ async fn every_completed_block_of_a_reply_carries_the_same_message_id() {
         .await;
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
-    let message_ids = message_ids.lock().unwrap().clone();
-    assert_eq!(message_ids.len(), 3, "推理块和两个正文块各有一个完成快照");
-    let first = &message_ids[0];
-    assert!(
-        message_ids.iter().all(|message_id| message_id == first),
-        "同一次回复的内容块应当共用一个消息 ID，实际为 {message_ids:?}"
-    );
-    assert!(
-        first.starts_with("msg_") && first.len() == "msg_".len() + 12,
-        "消息 ID 应当是 msg_ 加 12 位十六进制，实际为 {first}"
-    );
-    assert!(
-        first["msg_".len()..]
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit()),
-        "消息 ID 的前缀之后应当全是十六进制字符，实际为 {first}"
+    assert_eq!(
+        message_ids.lock().unwrap().as_slice(),
+        [MODEL_MESSAGE_ID; 3],
+        "推理块和两个正文块的完成快照都应当带模型调用给出的消息 ID"
     );
 }
 
@@ -293,6 +300,7 @@ async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let event_message_id = message_ids.lock().unwrap()[0].clone();
+    assert_eq!(event_message_id, MODEL_MESSAGE_ID);
     let appended = sessions.appended();
     let outline: Vec<String> = appended.iter().map(outline).collect();
     assert_eq!(

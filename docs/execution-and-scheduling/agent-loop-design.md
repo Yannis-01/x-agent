@@ -467,7 +467,7 @@ Model Request 读取模型流时，把流分片转换成消息内容块事件，
 
 | 流分片 | 发布的事件 |
 |---|---|
-| `Chunk::BlockStart` | 不发布事件。它是本次模型回复的开始标记，不代表任何内容块开始；Loop 在此时为这次回复创建消息标识 |
+| `Chunk::BlockStart` | 不发布事件。它是本次模型回复的开始标记，不代表任何内容块开始；Loop 在此时采用模型调用给出的消息标识 |
 | 正文块或推理块的第一个增量分片 | 一个 `message.part.updated`：该块的快照，文字为空，`time` 只有 `start` |
 | `Chunk::TextDelta` | 一个 `message.part.delta`，`field` 为 `text` |
 | `Chunk::ReasoningDelta` | 一个 `message.part.delta`，`field` 为 `thinking` |
@@ -481,7 +481,7 @@ Model Request 读取模型流时，把流分片转换成消息内容块事件，
 - `id`：事件自身的标识，形如 `evt_<序号>`，序号在进程内递增。
 - `properties.sessionID`：本次 Run 的会话标识。
 - `part.id`、`properties.partID`：形如 `prt_<块索引>`，块索引取流分片的 `block_index`。
-- `part.messageID`、`properties.messageID`：本次模型回复的标识，形如 `msg_<12 位十六进制>`，例如 `msg_3f9c1a7b2d4e`。随机部分取自系统随机源，每次分配都不同。同一次回复的内容块共用；流给出新的尝试标识时重新分配，重试前后的内容不拼成一条消息。订阅方按它把同一次回复的内容块拼成一条完整的消息。
+- `part.messageID`、`properties.messageID`：本次模型回复的标识，取自响应开始标记 `Chunk::BlockStart` 的 `message_id`，由模型调用分配，Loop 不生成。同一次回复的内容块共用；流给出新的尝试标识时采用新的标识，重试前后的内容不拼成一条消息。订阅方按它把同一次回复的内容块拼成一条完整的消息，也可以按它在会话里找到这次回复写入的消息。
 - `properties.time`、`part.time`：Unix 纪元起的毫秒数。块的开始时间取该块第一个分片到达的时刻，完成时间取完成分片到达的时刻。
 - 正文块对应 `Part::TextPart`，推理块对应 `Part::ReasoningPart`，工具调用块对应 `Part::ToolPart`。推理块的签名放在 `metadata.signature`；工具块在模型输出完成时状态为 `running`，工具执行过程中的状态变化不在 Model Request 阶段发布。
 - `task_id`、`agent_id`、`backgroundQuery`、`displayDelta`：留空，序列化时省略。图片、脱敏推理、扩展等没有对应 part 的内容块不发布事件。

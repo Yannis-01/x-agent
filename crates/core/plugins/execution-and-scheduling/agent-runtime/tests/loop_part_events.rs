@@ -59,12 +59,14 @@ fn text_stream() -> Vec<Chunk> {
     ]
 }
 
+/// 模型调用为一次回复给出的消息标识。
+const MESSAGE_ID: &str = "3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b";
+
 /// 一次模型回复的开始标记；`attempt` 是这次尝试的标识。
 fn start(attempt: u32) -> Chunk {
     Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
         attempt_id: attempt,
-        // 仓库里的模型适配器都不设置它，消息标识由 Loop 自己分配。
-        message_id: None,
+        message_id: Some(MESSAGE_ID.into()),
         model_request_id: None,
         generation: None,
         resolved_model_id: "model".into(),
