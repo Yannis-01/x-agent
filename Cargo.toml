@@ -111,6 +111,7 @@ skill-command-contracts = { path = "crates/core/contracts/skill-command-contract
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
+debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }

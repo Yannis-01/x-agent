@@ -283,7 +283,7 @@ def main():
             cwd=ROOT,
         ))
     files = {
-        "mod.rs": HEADER + "#![allow(missing_docs)]\npub mod types;\npub mod v1;\npub mod v2;\n",
+        "mod.rs": HEADER + "pub mod types;\npub mod v1;\npub mod v2;\n",
         "types.rs": render_types(blocks, "crate::generated::types"),
     }
     if internal is not None:
