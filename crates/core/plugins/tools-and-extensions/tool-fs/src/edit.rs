@@ -43,9 +43,6 @@ fn parse(value: &Value, options: &WriteOptions) -> Result<Input, ToolRuntimeErro
     if input.old_string.contains('\0') || input.new_string.contains('\0') {
         return Err(invalid("old_string and new_string must be NUL-free"));
     }
-    if input.new_string.len() > options.max_content_bytes {
-        return Err(invalid("new_string exceeds the trusted byte limit"));
-    }
     Ok(input)
 }
 /// Freezes the normalized path and LF-normalized strings before any policy,
@@ -251,9 +248,6 @@ async fn execute(
         Ok(result) => result,
         Err(message) => return known(message),
     };
-    if updated.len() > options.max_content_bytes {
-        return known("Edited content exceeds the trusted byte limit");
-    }
     let outcome = match control
         .settle_write(fs.write_text(
             &target,

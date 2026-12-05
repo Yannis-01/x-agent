@@ -34,10 +34,8 @@ fn parse(value: &Value, options: &WriteOptions) -> Result<Input, ToolRuntimeErro
     if input.file_path.is_empty() || input.file_path.contains('\0') {
         return Err(invalid("file_path must be nonempty and NUL-free"));
     }
-    if input.content.contains('\0') || input.content.len() > options.max_content_bytes {
-        return Err(invalid(
-            "content must be NUL-free text within the trusted byte limit",
-        ));
+    if input.content.contains('\0') {
+        return Err(invalid("content must be NUL-free text"));
     }
     Ok(input)
 }

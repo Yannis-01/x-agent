@@ -21,7 +21,9 @@ use tracing::Instrument;
 pub struct FileSystemConfig {
     /// Default directory for relative paths.
     pub cwd: PathBuf,
-    /// Maximum size of a text read or write, in bytes.
+    /// Maximum size of a text read, in bytes. Writes are not bounded: the
+    /// model's own output ceiling is the real limit, matching the reference
+    /// CLI implementation.
     pub max_text_bytes: usize,
 }
 
@@ -211,9 +213,6 @@ impl FileStore for ManagedFileSystem {
     ) -> FsFuture<'a, FsWriteOutcome> {
         Box::pin(async move {
             file_system::check_cancelled(signal)?;
-            if content.len() > self.config.max_text_bytes {
-                return Err(file_system::too_large(self.config.max_text_bytes));
-            }
             let waiting = Instant::now();
             let lock = self.locks.acquire(target.key(), signal).await?;
             self.io.metrics.lock_wait(waiting.elapsed());

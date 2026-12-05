@@ -88,8 +88,6 @@ pub struct WriteOptions {
     pub main_cwd: PathBuf,
     pub home: Option<PathBuf>,
     pub grants: WritePathGrants,
-    /// Domain input bound; the canonical provider may impose a smaller bound.
-    pub max_content_bytes: usize,
     /// A diff may display a UTF-8 prefix without implying model knowledge.
     pub max_preview_bytes: usize,
     pub cancellation_poll: Duration,
@@ -100,7 +98,6 @@ impl WriteOptions {
             main_cwd,
             home: None,
             grants,
-            max_content_bytes: 16 * 1024 * 1024,
             max_preview_bytes: 256 * 1024,
             cancellation_poll: Duration::from_millis(2),
         }
@@ -108,7 +105,6 @@ impl WriteOptions {
     pub(crate) fn validate(&self) -> Result<(), ToolRuntimeError> {
         if !self.main_cwd.is_absolute()
             || self.home.as_ref().is_some_and(|p| !p.is_absolute())
-            || !(1..isize::MAX as usize).contains(&self.max_content_bytes)
             || !(1..isize::MAX as usize).contains(&self.max_preview_bytes)
             || self.cancellation_poll.is_zero()
             || self.cancellation_poll > Duration::from_secs(1)

@@ -162,12 +162,14 @@ async fn local_reads_offer_bounded_bytes_and_utf8() {
             let intent = FsWriteIntent::ReplaceIfVersion {
                 version: read.version,
             };
+            // Writes are not size-bounded; only reads honour max_text_bytes.
+            let written = files
+                .write_text(&text, "longer", intent.clone(), &signal)
+                .await
+                .unwrap();
+            assert_eq!(written.operation, FsWriteOperation::Update);
             assert_eq!(
-                files
-                    .write_text(&text, "longer", intent.clone(), &signal)
-                    .await
-                    .unwrap_err()
-                    .code,
+                files.read_text(&text, &signal).await.unwrap_err().code,
                 FsErrorCode::TooLarge
             );
             signal.cancel();
@@ -181,7 +183,7 @@ async fn local_reads_offer_bounded_bytes_and_utf8() {
             );
             assert_eq!(
                 std::fs::read_to_string(workspace.path().join("utf8.txt")).unwrap(),
-                "中\n"
+                "longer"
             );
         })
         .await
