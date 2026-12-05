@@ -47,6 +47,9 @@ use codeagent_plugin_session_management::storage::{
 };
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
+use codeagent_plugin_tool_ask_user::{
+    AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
+};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
@@ -165,6 +168,32 @@ pub(super) async fn mount(
         .mount_service::<_, RuntimeApprovalService>(RuntimeApprovalPlugin, storage.clone())
         .await?;
     state.bind_runtime_approval(approval);
+    // 问答工具与审批共用同一份存储：挂起表在进程内，事实与事件落在会话库。
+    // 重启后旧的“挂起”记录不能继续留在库里，否则 GET /question 会返回已经没人等待的卡片。
+    storage
+        .abandon_pending_questions()
+        .map_err(io::Error::other)?;
+    let question = runtime
+        .mount_service::<_, AskUserQuestionService>(
+            AskUserQuestionToolPlugin,
+            AskUserQuestionConfig {
+                store: PendingQuestionStore::new(),
+                publisher: Arc::new(crate::question_publisher::SqliteQuestionPublisher::new(
+                    storage.clone(),
+                )),
+                // 工具运行时在上方已经挂载：按设计把工具静态登记到同一个根作用域，
+                // 模型侧才能发现并调用它；插件退役时由 effect 代次一并注销。
+                tool_scope: state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+                // 启用门控的结论由接入层给出：ACP 客户端未声明表单交互能力时关闭。
+                // 非 ACP 接入没有这个约束，默认启用。
+                ..AskUserQuestionConfig::default()
+            },
+        )
+        .await?;
+    state.bind_ask_user_question(question);
     let ledger = runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
@@ -290,12 +319,13 @@ pub(super) async fn mount_context(runtime: &mut BuiltinRuntime, data_dir: &Path)
 /// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
 /// 未配置模型时 Loop 跳过模型请求；退役时由 Cordis 按代次撤销。
 pub(super) async fn mount_v2(
-    runtime: &mut BuiltinRuntime
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
 ) -> io::Result<Arc<AgentRuntimeService>> {
     runtime
         .mount_service::<_, AgentRuntimeService>(
             codeagent_plugin_agent_runtime::AgentRuntimePlugin,
-            (),
+            tool_runtime.map(|handle| handle.authority.clone()),
         )
         .await
 }
@@ -303,8 +333,11 @@ pub(super) async fn mount_v2(
 /// 挂载对话运行时和会话路由。必须在运行时依赖的模型服务发布之后调用：
 /// 运行时把模型服务声明为代次依赖，后发布的模型服务会把它连带回收。
 /// 会话路由在运行时之后挂载，自身不发布服务，随插件代次注册和撤销。
-pub(super) async fn mount_agent_runtime(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    mount_v2(runtime).await?;
+pub(super) async fn mount_agent_runtime(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+) -> io::Result<()> {
+    mount_v2(runtime, tool_runtime).await?;
     mount_session_controller(runtime).await
 }
 
@@ -383,6 +416,8 @@ pub(super) async fn retire(
         TurnAdmissionService::NAME,
         EffectLedgerService::NAME,
         RuntimeApprovalService::NAME,
+        // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
+        AskUserQuestionService::NAME,
         TurnLifecycleService::NAME,
         SessionBranchService::NAME,
         NotificationService::NAME,

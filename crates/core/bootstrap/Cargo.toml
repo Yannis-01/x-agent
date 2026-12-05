@@ -106,6 +106,9 @@
 [ "dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../plugins/tools-and-extensions/tool-runtime"
 
+[ "dependencies"."codeagent-plugin-tool-ask-user" ]
+"path" = "../plugins/tools-and-extensions/tool-ask-user"
+
 [ "dependencies"."codeagent-plugin-tool-fs" ]
 "path" = "../plugins/tools-and-extensions/tool-fs"
 

@@ -1317,14 +1317,14 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
         "/v1/chat/completions",
         post(|Json(request): Json<Value>| async move {
             assert_eq!(request["stream"], false);
-            assert_eq!(request["tools"][0]["function"]["name"], "git-bash");
+            assert_eq!(request["tools"][0]["function"]["name"], "echo");
             let messages = request["messages"].as_array().unwrap();
             let (message, finish) = match messages.as_slice() {
                 [user] => {
                     assert_eq!(user["content"], "run echo");
                     (
                         json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function",
-                    "function":{"name":"git-bash","arguments":"{\"command\":\"echo hello\"}"}}]}),
+                    "function":{"name":"echo","arguments":"{\"command\":\"echo hello\"}"}}]}),
                         "tool_calls",
                     )
                 }
@@ -1398,7 +1398,7 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
         }],
         system: vec![],
         tools: vec![ToolSchema {
-            name: "git-bash".into(),
+            name: "echo".into(),
             description: None,
             input_schema: json!({"type":"object","properties":{"command":{"type":"string"}},"required":["command"]}),
             cache_control: None,
@@ -1428,7 +1428,7 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
             } => {
                 assert_eq!(
                     (id.as_str(), name.as_str(), input),
-                    ("call-1", "git-bash", json!({"command":"echo hello"}))
+                    ("call-1", "echo", json!({"command":"echo hello"}))
                 );
                 completed_tool = true;
             }

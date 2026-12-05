@@ -37,29 +37,29 @@ case "${0##*/}" in
             xwin) dir="$dir/x86_64-pc-windows-msvc/release"; suffix=".exe" ;;
             *) exit 92 ;;
         esac
-        available_bins=(codeagent codeagent-core codeagent-server)
-        requested_bins=()
+        binaries=()
         while (( $# )); do
-            case "$1" in
-                --workspace)
-                    available_bins+=(codeagent-client codeagent-tui codeagent-plugin-pack
-                                     codeagent-updater codeagent-launcher)
-                    ;;
-                --bin)
-                    shift
-                    requested_bins+=("$1")
-                    ;;
-            esac
+            if [[ "$1" == -p ]]; then
+                shift
+                case "$1" in
+                    codeagent-core) binaries+=(codeagent codeagent-core codeagent-server) ;;
+                    core-sdk) binaries+=(codeagent-client) ;;
+                    agent-client-tui) binaries+=(codeagent-tui) ;;
+                    codeagent-plugin-extension-management) binaries+=(codeagent-plugin-pack) ;;
+                    codeagent-plugin-updates-and-operations) binaries+=(codeagent-updater codeagent-launcher) ;;
+                    *) exit 93 ;;
+                esac
+            fi
             shift
         done
+        if (( ${#binaries[@]} == 0 )); then
+            binaries=(codeagent codeagent-core codeagent-server)
+        fi
         phase=${CARGO_TARGET_DIR##*/}
         barrier "$phase"
         [[ ! -e "$STATE/$phase.fail" ]] || exit 47
         mkdir -p "$dir"
-        for bin in "${available_bins[@]}"; do
-            if (( ${#requested_bins[@]} )) && [[ " ${requested_bins[*]} " != *" $bin "* ]]; then
-                continue
-            fi
+        for bin in "${binaries[@]}"; do
             echo fixture > "$dir/$bin$suffix"
             chmod +x "$dir/$bin$suffix"
         done

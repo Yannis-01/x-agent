@@ -61,3 +61,6 @@
 [ "dependencies"."tokio" ]
 "version" = "1"
 "features" = ["macros", "rt", "sync", "time"]
+
+[ "dependencies"."context-management-contracts" ]
+"workspace" = true

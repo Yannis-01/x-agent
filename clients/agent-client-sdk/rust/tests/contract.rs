@@ -442,3 +442,68 @@ async fn find_files_encodes_directories_as_repeated_query_keys() {
     assert_eq!(client.find_files(&query).await.unwrap(), ["single"]);
     server.abort();
 }
+
+#[tokio::test]
+async fn internal_types_work_with_a_handwritten_http_request() {
+    use codeagent_sdk::types::internal::{
+        requests::session::{
+            SessionRemoveDirectoryBody, SessionRemoveDirectoryPath, SessionRemoveDirectoryQuery,
+        },
+        responses::session::SessionRemoveDirectoryResponse200,
+    };
+    use http_body_util::BodyExt;
+    let app = Router::new().route(
+        "/api/v2/session/{id}/working-directory",
+        axum::routing::delete(|Path(id): Path<String>, OriginalUri(uri): OriginalUri, Json(body): Json<Value>| async move {
+            assert_eq!(id, "s1");
+            assert_eq!(uri.query(), Some("workspace=w1"));
+            assert_eq!(body, json!({"path": "/old"}));
+            Json(json!({"directories":[]}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let options = ClientOptions::new(
+        format!("http://{}", listener.local_addr().unwrap()),
+        "fixture",
+        "key",
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let fetch = v2::create_code_agent_client_fetch(options).await.unwrap();
+    let path = SessionRemoveDirectoryPath {
+        session_id: "s1".into(),
+    };
+    let query = SessionRemoveDirectoryQuery {
+        directory: None,
+        workspace: Some("w1".into()),
+    };
+    let body = SessionRemoveDirectoryBody {
+        path: "/old".into(),
+        persist: None,
+    };
+    let response = fetch
+        .delete(
+            &format!("/session/{}/working-directory", path.session_id),
+            Some(&json!(query)),
+            Some(&json!(body)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let result: SessionRemoveDirectoryResponse200 = serde_json::from_slice(&bytes).unwrap();
+    assert!(result.directories.is_empty());
+    server.abort();
+}
+
+#[test]
+fn internal_types_decode_sse_frames_and_reuse_public_components() {
+    use codeagent_sdk::types::{internal, responses};
+    let event: internal::events::update::UpdateDownloadEvent200TextEventStream =
+        serde_json::from_str(r#"{"type":"progress","percent":25,"downloaded":1,"total":4}"#)
+            .unwrap();
+    assert!(
+        matches!(event, internal::events::update::UpdateDownloadEvent::UpdateDownloadProgressFrame(frame) if frame.percent == 25.0_f64)
+    );
+    let shared: internal::responses::command::CommandInfoArray = Vec::new();
+    let _: responses::command::CommandInfoArray = shared;
+}

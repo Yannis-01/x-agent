@@ -1,3 +1,4 @@
+use codeagent_plugin_configuration_and_feature_flags::Profile;
 use codeagent_plugin_http_server::{HttpRegistrar, Json, Method, header};
 use codeagent_sdk::{
     ClientCredentials, EventData, SdkError, ServerOptions, SseOptions, create_code_agent,
@@ -94,10 +95,14 @@ async fn sdk_child_host() {
     let Some(data) = std::env::var_os(FIXTURE_DATA) else {
         return;
     };
-    let mut service = LocalService::open(
+    // The fixture plugin owns the SSE routes exercised by both SDK versions.
+    let mut profile = Profile::default();
+    profile.transport.sse = false;
+    let mut service = LocalService::open_with_profile(
         std::path::Path::new(&data),
         "127.0.0.1:0".parse().unwrap(),
         TOKEN,
+        &profile,
     )
     .await
     .unwrap();
@@ -121,7 +126,7 @@ async fn sdk_child_host() {
 async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
     let data = tempfile::tempdir().unwrap();
     let data_path = data.path().canonicalize().unwrap();
-    let mut options = ServerOptions::new(std::env::current_dir().unwrap(), &data_path);
+    let mut options = ServerOptions::new(&data_path, &data_path);
     options.binary_path = Some(std::env::current_exe().unwrap());
     options.binary_args = ["--exact", "sdk_child_host", "--nocapture", "--"]
         .map(Into::into)
@@ -209,7 +214,7 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
 async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route() {
     let data = tempfile::tempdir().unwrap();
     let data_path = data.path().canonicalize().unwrap();
-    let mut options = ServerOptions::new(std::env::current_dir().unwrap(), &data_path);
+    let mut options = ServerOptions::new(&data_path, &data_path);
     options.binary_path = Some(env!("CARGO_BIN_EXE_codeagent-core").into());
     options.timeout_ms = Some(10_000);
     let profile = data_path.join("sdk-profile.yaml");

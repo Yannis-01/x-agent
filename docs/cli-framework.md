@@ -71,7 +71,7 @@ codeagent-core --print <prompt> [...]
 | `--disallowed-tools <names>` | 禁用列出的工具，优先于白名单 |
 | `--replay-user-messages` | 输出回复之前先打印提示词 |
 
-这些选项原样交给 agent-runtime 的提交接口，缺省项由运行时补全。模型和权限由运行时自身的配置决定，命令不做额外检查。
+这些选项原样交给 agent-runtime 的提交接口，缺省项由运行时补全。模型和权限由运行时自身的配置决定，命令不做额外检查。模型看到的工具清单来自上下文模块经 Tool Runtime 组装的结果：文件、搜索、Shell 等已注册工具都会随请求下发；`--tools`、`--disallowed-tools` 在 agent-runtime 拿到清单后按实例策略过滤。
 
 设计里还有以下选项，运行时的提交接口目前没有对应字段，暂不提供：`--fallback-model`、`--append-system-prompt`、`--thinking`、`--max-thinking-tokens`、`--agent`、`--agents`、`--max-turns`、`--max-budget-usd`、`--task-budget`、`--verbose`、`--include-partial-messages`、`--json-schema`、`--mcp-config`。
 

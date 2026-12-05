@@ -26,7 +26,7 @@ jobs:
       - name: Generate the Rust SDK from the wire contracts
         run: |
           python3 -B scripts/export_openapi.py
-          python3 -B scripts/generate_rust_sdk.py
+          python3 -B scripts/generate_rust_sdk.py --from-source
       - run: cargo +stable fmt --all -- --check
       - uses: actions/upload-artifact@v4
         with:
