@@ -13,6 +13,8 @@ mod report;
 mod request;
 mod serialize;
 
+pub(crate) use request::adapter_messages;
+
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};

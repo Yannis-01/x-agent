@@ -12,20 +12,19 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
 use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session_management::compact::{
     CompactRequest, CompactTrigger, CompactionCommitted, CompactionEndReason, CompactionEnded,
     CompactionFailure, CompactionStarted, TokenWarningState, TokenWarningStateChangedArgs,
 };
-use context_management_contracts::session_management::pending_deps::{
-    QuerySource, ToolUseContext, ToolsContext, TurnStartPayload,
-};
+use context_management_contracts::session_management::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionEndedEvent, CompactionStartedEvent,
 };
 use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
-use core_contracts::{CancellationToken, SessionId};
+use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
 use model_access_contracts::ModelSelectionBackend;
 use model_selection_contracts::services::ModelSelector;
 use uuid::Uuid;
@@ -38,6 +37,16 @@ use super::state::AutoCompactTrackingState;
 const LOG_TARGET: &str = "codeagent_compact_auto";
 /// 单次自动压缩的截止时间。
 const COMPACTION_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
+/// 自动压缩关注的轮次起点：只保留触发所需的会话、模型、取消与消息快照。
+struct AutoTurnStart {
+    session_id: SessionId,
+    turn_id: TurnId,
+    model: ModelRef,
+    cancellation: CancellationToken,
+    messages: Vec<Message>,
+    query_source: QuerySource,
+}
 
 /// 自动压缩触发插件：持有配置、进程级会话状态与当前 Cordis 代次。
 #[derive(Clone)]
@@ -57,7 +66,7 @@ impl CompactAuto {
     }
 
     /// 轮次开始处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
-    pub async fn on_turn_start(&self, payload: TurnStartPayload) {
+    async fn on_turn_start(&self, payload: AutoTurnStart) {
         let Some((tokens, window)) = self.measure(&payload) else {
             return;
         };
@@ -143,26 +152,20 @@ impl CompactAuto {
             );
             return;
         };
-        self.on_turn_start(TurnStartPayload {
+        self.on_turn_start(AutoTurnStart {
             session_id: payload.session_id,
             turn_id,
             model,
-            input: String::new(),
-            tool_use_context: ToolUseContext {
-                // TODO: LoopStageNotification 暂不带本轮取消令牌；先使用独立令牌，
-                // 接入 Run 取消后再改为随 Turn 中止。
-                cancellation: CancellationToken::new(),
-                agent_id: None,
-            },
-            ide_selection: None,
-            queued_commands: Vec::new(),
+            // TODO(compact-auto): LoopStageNotification 暂不带本轮取消令牌；
+            // 先使用独立令牌，接入 Run 取消后再改为随 Turn 中止。
+            cancellation: CancellationToken::new(),
             messages,
             query_source: QuerySource("agentloop".to_owned()),
         })
         .await;
     }
 
-    fn should_skip(&self, payload: &TurnStartPayload) -> bool {
+    fn should_skip(&self, payload: &AutoTurnStart) -> bool {
         self.config.disabled || recursion_guard(&payload.query_source)
     }
 
@@ -182,7 +185,7 @@ impl CompactAuto {
         allowed && state.begin_compaction()
     }
 
-    async fn start_compaction(&self, payload: TurnStartPayload, tokens: u64) {
+    async fn start_compaction(&self, payload: AutoTurnStart, tokens: u64) {
         let compact = match self.run.get::<CompactService>() {
             Ok(compact) => compact,
             Err(error) => {
@@ -197,8 +200,8 @@ impl CompactAuto {
             }
         };
         let operation_id = Uuid::new_v4().to_string();
-        // TODO(design): compact 正式实现提交链后，started/ended 应统一使用
-        // `request_compaction` 回执的 operation_id；当前 CompactRequest 不接收外部操作 ID。
+        // TODO(design): started/ended 的 operation_id 仍需与 request_compaction 内部生成的
+        // 回执对齐；当前 CompactRequest 不接收外部操作 ID。
         self.publish_started(&payload.session_id, &operation_id);
         let request = CompactRequest {
             trigger: CompactTrigger::Auto,
@@ -207,7 +210,7 @@ impl CompactAuto {
             direction: None,
             model: payload.model.clone(),
             deadline: Instant::now() + COMPACTION_DEADLINE,
-            cancellation: payload.tool_use_context.cancellation.clone(),
+            cancellation: payload.cancellation.clone(),
         };
         let session_id = payload.session_id.clone();
         let outcome = match compact
@@ -244,12 +247,12 @@ impl CompactAuto {
     }
 
     /// 读取当前 token 与有效窗口；任一不可用时跳过本轮（响应式压缩兜底）。
-    fn measure(&self, payload: &TurnStartPayload) -> Option<(u64, u64)> {
+    fn measure(&self, payload: &AutoTurnStart) -> Option<(u64, u64)> {
         let meter = self.meter(payload)?;
         self.measure_with_meter(payload, &meter)
     }
 
-    fn meter(&self, payload: &TurnStartPayload) -> Option<ServiceRef<ContextTokenMeterService>> {
+    fn meter(&self, payload: &AutoTurnStart) -> Option<ServiceRef<ContextTokenMeterService>> {
         let meter = match self.run.get::<ContextTokenMeterService>() {
             Ok(meter) => meter,
             Err(error) => {
@@ -267,10 +270,10 @@ impl CompactAuto {
 
     fn measure_with_meter(
         &self,
-        payload: &TurnStartPayload,
+        payload: &AutoTurnStart,
         meter: &ServiceRef<ContextTokenMeterService>,
     ) -> Option<(u64, u64)> {
-        // TODO(design): turn.start 载荷当前不带工具清单；工具定义 token 由 meter 侧兜底。
+        // TODO(design): LoopStage 轮次起点当前不带工具清单；工具定义 token 由 meter 侧兜底。
         let tools = ToolsContext::default();
         meter
             .call(|service, _| {

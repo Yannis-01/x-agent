@@ -1,4 +1,4 @@
-//! compact-auto 的 Cordis 适配：订阅 turn.start 做阈值触发与余量告警的事件驱动测试。
+//! compact-auto 的 Cordis 适配：订阅 loop-stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
 
 mod support;
 
@@ -31,9 +31,7 @@ use context_management_contracts::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
     CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
 };
-use context_management_contracts::session_management::pending_deps::{
-    TurnStartEvent, TurnStartPayload,
-};
+use context_management_contracts::session_management::pending_deps::TurnStartPayload;
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactService, CompactionEndedEvent, CompactionStartedEvent,
@@ -329,8 +327,10 @@ fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload
             synthesized: false,
             is_api_error: false,
             stop_reason: None,
+            is_persist: true,
+            is_mute: false,
         }],
-        // 递归守卫只看来源标签，切片内容不参与判定。
+        // 旧测试仍构造来源标签；LoopStageEvent 入口不携带它。
         query_source: QuerySource(source.to_owned()),
     }
 }
@@ -520,7 +520,13 @@ async fn mount_ended_listener(
 }
 
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
-    root.emit::<TurnStartEvent>(turn).unwrap();
+    root.emit::<LoopStageEvent>(LoopStageNotification {
+        session_id: turn.session_id,
+        run_id: RunId::new("r"),
+        turn_id: Some(turn.turn_id),
+        stage: LoopStage::TurnStart,
+    })
+    .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 }
 
@@ -628,17 +634,6 @@ async fn failed_compaction_reports_the_engine_error_in_the_ended_event() {
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].reason, CompactionEndReason::Auto);
     assert_eq!(ended[0].error.as_deref(), Some("engine unavailable"));
-}
-
-#[tokio::test]
-async fn recursion_guard_sources_never_request_compaction() {
-    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
-    let session = SessionId::from("s");
-
-    emit(&harness.root, turn_start(&session, "t1", "compact")).await;
-
-    assert!(harness.compact.requests().is_empty());
-    assert_eq!(harness.warnings.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

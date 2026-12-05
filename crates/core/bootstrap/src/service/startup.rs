@@ -1230,6 +1230,12 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
         SessionStateRestoredEvent,
     };
+    use context_management_contracts::session_management::compact::{
+        CompactBoundary, SessionCompacted,
+    };
+    use context_management_contracts::session_management::service::compact::{
+        CompactBoundaryEvent, SessionCompactedEvent,
+    };
 
     let service_sessions = Arc::new(ServiceSessions::default());
 
@@ -1557,6 +1563,53 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         )
         .into()
     };
+    let session_compacted = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionCompactedEvent>::new(
+            "session_compacted",
+            None,
+            move |payload: &SessionCompacted| {
+                Some(Notification {
+                    event_type: "session.compacted",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        routing: routing(&store, &sessions, payload.session_id.as_str())?,
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionId": payload.session_id.as_str(),
+                        "operationId": payload.operation_id,
+                        "revision": payload.revision.revision_id,
+                    }),
+                })
+            },
+        )
+        .into()
+    };
+    let compact_boundary = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<CompactBoundaryEvent>::new(
+            "compact_boundary",
+            None,
+            move |payload: &CompactBoundary| {
+                Some(Notification {
+                    event_type: "compact_boundary",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        routing: routing(&store, &sessions, payload.session_id.as_str())?,
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionId": payload.session_id.as_str(),
+                        "operationId": payload.operation_id,
+                    }),
+                })
+            },
+        )
+        .into()
+    };
     vec![
         created,
         restored,
@@ -1570,6 +1623,8 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         completed,
         failed,
         status,
+        session_compacted,
+        compact_boundary,
     ]
 }
 

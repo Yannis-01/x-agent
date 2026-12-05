@@ -3,6 +3,8 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use context_management_contracts::context::service::ContextService;
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session_management::service::compact::CompactService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 
@@ -26,8 +28,10 @@ impl Plugin for CompactPlugin {
     }
 
     fn inject(&self, (): &Self::Input) -> InjectSpec {
-        // 摘要生成时解析 ContextService，因此压缩服务可以先发布。
+        // 摘要生成时解析 ContextService；提交边界时写回 SessionService。
         InjectSpec::none()
+            .require::<SessionService>()
+            .optional::<ContextService>()
     }
 
     async fn apply(

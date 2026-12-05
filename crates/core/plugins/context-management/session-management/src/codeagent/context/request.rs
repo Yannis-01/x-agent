@@ -228,11 +228,15 @@ fn tool_schemas(tools: &ToolsContext) -> Vec<ToolSchema> {
         .collect()
 }
 
-pub(super) fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
+pub(crate) fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
     messages.into_iter().filter_map(adapter_message).collect()
 }
 
 fn adapter_message(message: Message) -> Option<AdapterMessage> {
+    // 压缩边界只标记上下文起点，不进入模型消息；摘要消息紧随其后进入请求。
+    if message.kind == MessageKind::CompactBoundary {
+        return None;
+    }
     let role = match message.role {
         MessageRole::Assistant => Role::Assistant,
         MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,

@@ -29,9 +29,8 @@ use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService,
     inference::{
-        AdapterCall, AdapterMessage, CallBudget, CallControls, CallMetadata, CallParams,
-        CallPurpose, Chunk, ContentBlock, MessageContent, ModelTargetOptions, PrepareCallOptions,
-        Role, SystemBlock,
+        AdapterCall, AdapterMessage, CallBudget, CallControls, CallMetadata, CallPurpose, Chunk,
+        ContentBlock, MessageContent, ModelTargetOptions, PrepareCallOptions, Role, SystemBlock,
     },
 };
 use uuid::Uuid;
@@ -128,8 +127,7 @@ impl PromptPlan {
         if messages.len() < 2 {
             return Err(CompactError::NotEnoughMessages);
         }
-        // TODO(contracts): RequestContext 已改为模型可见快照且不再携带消息 ID；
-        // 部分压缩的分界选择暂由 compact 主流程负责，引擎按给定消息全量摘要。
+        // compact 主流程已按 direction 切好 RequestContext.messages；这里只消费切好的快照。
         let (summary_instructions, transcript) = prompt::build_messages(
             &request.system,
             &messages,
@@ -211,6 +209,7 @@ impl CompactEngine for CompactLlm {
         message_id: Option<MessageId>,
     ) -> BoxFuture<'a, Result<String, CompactError>> {
         Box::pin(async move {
+            // 部分压缩的区间已由 compact 主流程切好，引擎不需要再解释消息 ID。
             let _ = message_id;
             let plan = PromptPlan::build(request, instructions, direction)?;
             // 引擎不知道触发来源（契约只传方向）；计时维度按手动入口记录，仅作诊断。
@@ -309,8 +308,6 @@ impl SummaryClient for RuntimeSummaryClient {
                 target: Some(model_target(&model)),
                 controls: Some(controls),
             };
-            let mut params = CallParams::default();
-            params.max_tokens = Some(SUMMARY_MAX_OUTPUT_TOKENS as u32);
             let mut metadata = CallMetadata::default();
             metadata.query_source = Some("compact".to_owned());
             metadata.trace_id = Some(Uuid::new_v4().to_string());
@@ -325,7 +322,6 @@ impl SummaryClient for RuntimeSummaryClient {
                     cache_control: None,
                 }],
                 tools: Vec::new(),
-                params,
                 metadata,
                 purpose: CallPurpose::Compaction,
                 budget: Some(CallBudget {

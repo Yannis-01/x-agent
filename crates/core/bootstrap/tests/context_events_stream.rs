@@ -17,8 +17,14 @@ use context_management_contracts::session::service::{
 use context_management_contracts::session::session_meta::SetSessionMetaParams;
 use context_management_contracts::session::session_meta_title::TitleSource;
 use context_management_contracts::session::{
-    CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRange, MessageRole,
-    SessionClosedPayload,
+    CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRange,
+    MessageRevision, MessageRole, SessionClosedPayload,
+};
+use context_management_contracts::session_management::compact::{
+    CompactBoundary, SessionCompacted,
+};
+use context_management_contracts::session_management::service::compact::{
+    CompactBoundaryEvent, SessionCompactedEvent,
 };
 use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service};
 use core_bootstrap::LocalService;
@@ -423,6 +429,37 @@ async fn event_without_routing_is_dropped() {
         after.mapping_dropped_invalid_context, before.mapping_dropped_invalid_context,
         "a session without routing is not a context failure of the bus"
     );
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn compact_events_carry_the_compaction_boundary_payload() {
+    let mut running = start().await;
+    running.register(MESSAGES, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    running
+        .probe
+        .emit::<SessionCompactedEvent>(SessionCompacted {
+            session_id: SessionId::from(MESSAGES),
+            operation_id: "op-1".to_owned(),
+            revision: MessageRevision {
+                revision_id: "7".to_owned(),
+            },
+        });
+    let frame = next_event(&mut running.stream, "session.compacted").await;
+    assert_eq!(frame["properties"]["sessionId"], MESSAGES);
+    assert_eq!(frame["properties"]["operationId"], "op-1");
+    assert_eq!(frame["properties"]["revision"], "7");
+
+    running.probe.emit::<CompactBoundaryEvent>(CompactBoundary {
+        session_id: SessionId::from(MESSAGES),
+        operation_id: "op-1".to_owned(),
+    });
+    let frame = next_event(&mut running.stream, "compact_boundary").await;
+    assert_eq!(frame["properties"]["sessionId"], MESSAGES);
+    assert_eq!(frame["properties"]["operationId"], "op-1");
+
     running.stop().await;
 }
 
