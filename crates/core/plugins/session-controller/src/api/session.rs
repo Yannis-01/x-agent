@@ -20,14 +20,9 @@ use core_contracts::SessionId;
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, sync::Arc};
 
-/// `GET`（列出）与 `POST`（创建）会话的路径。
-pub const SESSION: &str = "/api/v1/session";
-/// `POST` 创建会话的 V2 路径，处理与 V1 相同。
-pub const SESSION_V2: &str = "/api/v2/session";
-/// `GET`（查询）与 `DELETE`（删除）单个会话的路径。
-pub const SESSION_BY_ID: &str = "/api/v1/session/{session_id}";
-/// `GET` 读取会话消息的路径。
-const MESSAGES: &str = "/api/v1/session/{session_id}/message";
+/// 注册的 API 版本前缀。两个版本的会话端点参数与响应格式相同（见 `core-openapi` 的 v1/v2
+/// 定义），这里为同一组处理各注册一次。
+const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 
 /// `GET /session` 与 `POST /session` 的 query param；字段名与对外 API 一致。
 #[derive(Default, Deserialize)]
@@ -76,51 +71,55 @@ struct CreateBody {
     dispose_session_id: Option<String>,
 }
 
-/// 把会话端点注册到当前运行代次的 HTTP 路由上。
+/// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、创建、查询、删除会话与读取消息，V1 与
+/// V2 各注册一次，处理相同。
 pub fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
 ) -> io::Result<()> {
-    http.register(ctx, Method::GET, SESSION, {
-        let sessions = Arc::clone(&sessions);
-        move |Query(query): Query<ListQuery>| {
+    for prefix in VERSIONS {
+        let collection = format!("{prefix}/session");
+        let by_id = format!("{prefix}/session/{{session_id}}");
+        let message_path = format!("{prefix}/session/{{session_id}}/message");
+        http.register(ctx, Method::GET, &collection, {
             let sessions = Arc::clone(&sessions);
-            async move { list(&sessions, query).await }
-        }
-    })?;
-    // 创建接口同时提供 V1 与 V2 两个路径，处理相同。请求体先按原始 JSON 接收：其中的参数要
-    // 原样转交给 `session/created` 的订阅方，然后再按接口约定解析。
-    for path in [SESSION, SESSION_V2] {
-        http.register(ctx, Method::POST, path, {
+            move |Query(query): Query<ListQuery>| {
+                let sessions = Arc::clone(&sessions);
+                async move { list(&sessions, query).await }
+            }
+        })?;
+        // 请求体先按原始 JSON 接收：其中的参数要原样转交给 `session/created` 的订阅方，然后再
+        // 按接口约定解析。
+        http.register(ctx, Method::POST, &collection, {
             let sessions = Arc::clone(&sessions);
             move |Query(query): Query<SessionQuery>, Json(body): Json<serde_json::Value>| {
                 let sessions = Arc::clone(&sessions);
                 async move { create(&sessions, query, body).await }
             }
         })?;
+        http.register(ctx, Method::GET, &by_id, {
+            let sessions = Arc::clone(&sessions);
+            move |Path(session_id): Path<String>| {
+                let sessions = Arc::clone(&sessions);
+                async move { get(&sessions, session_id).await }
+            }
+        })?;
+        http.register(ctx, Method::DELETE, &by_id, {
+            let sessions = Arc::clone(&sessions);
+            move |Path(session_id): Path<String>| {
+                let sessions = Arc::clone(&sessions);
+                async move { delete(&sessions, session_id).await }
+            }
+        })?;
+        http.register(ctx, Method::GET, &message_path, {
+            let sessions = Arc::clone(&sessions);
+            move |Path(session_id): Path<String>| {
+                let sessions = Arc::clone(&sessions);
+                async move { messages(&sessions, session_id).await }
+            }
+        })?;
     }
-    http.register(ctx, Method::GET, SESSION_BY_ID, {
-        let sessions = Arc::clone(&sessions);
-        move |Path(session_id): Path<String>| {
-            let sessions = Arc::clone(&sessions);
-            async move { get(&sessions, session_id).await }
-        }
-    })?;
-    http.register(ctx, Method::DELETE, SESSION_BY_ID, {
-        let sessions = Arc::clone(&sessions);
-        move |Path(session_id): Path<String>| {
-            let sessions = Arc::clone(&sessions);
-            async move { delete(&sessions, session_id).await }
-        }
-    })?;
-    http.register(ctx, Method::GET, MESSAGES, {
-        let sessions = Arc::clone(&sessions);
-        move |Path(session_id): Path<String>| {
-            let sessions = Arc::clone(&sessions);
-            async move { messages(&sessions, session_id).await }
-        }
-    })?;
     Ok(())
 }
 

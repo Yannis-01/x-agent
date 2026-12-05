@@ -154,6 +154,63 @@ async fn creating_a_session_with_a_title_stores_the_title() {
     stop_server(stop, server).await;
 }
 
+/// V2 与 V1 提供同一组会话端点：列出、查询、删除会话与读取消息，参数与响应格式相同。
+#[tokio::test]
+async fn the_v2_paths_serve_the_same_session_endpoints() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v2/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+        Some(AUTH),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+
+    // 列出会话：V2 返回刚建立的会话。
+    let (status, listed) = request(address, "GET", "/api/v2/session", None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(
+        listed
+            .as_array()
+            .is_some_and(|items| items.iter().any(|item| item["id"] == SESSION_ID)),
+        "{listed}"
+    );
+
+    // 查询单个会话。
+    let session = format!("/api/v2/session/{SESSION_ID}");
+    let (status, fetched) = request(address, "GET", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{fetched}");
+    assert_eq!(fetched["id"], SESSION_ID, "{fetched}");
+
+    // 读取消息：新建会话还没有消息。
+    let (status, messages) = request(
+        address,
+        "GET",
+        &format!("/api/v2/session/{SESSION_ID}/message"),
+        None,
+        Some(AUTH),
+    )
+    .await;
+    assert_eq!(status, 200, "{messages}");
+    assert!(
+        messages.as_array().is_some_and(|items| items.is_empty()),
+        "{messages}"
+    );
+
+    // 删除会话，之后不再能查到。
+    let (status, deleted) = request(address, "DELETE", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 200, "{deleted}");
+    assert_eq!(deleted, Value::Bool(true), "{deleted}");
+    let (status, gone) = request(address, "GET", &session, None, Some(AUTH)).await;
+    assert_eq!(status, 404, "{gone}");
+    assert_error(&gone, "not_found", "session.not_found");
+
+    stop_server(stop, server).await;
+}
+
 /// 服务重启后，之前建立的会话没有加载进当前进程：它仍在会话列表里，也必须能通过接口删除。
 #[tokio::test]
 async fn session_created_before_a_restart_can_be_deleted() {
