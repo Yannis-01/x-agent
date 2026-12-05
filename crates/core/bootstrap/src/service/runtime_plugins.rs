@@ -24,7 +24,7 @@ use codeagent_plugin_configuration_and_feature_flags::{
     FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
     feature_flags::config_from_process,
 };
-use codeagent_plugin_extension_context::{ExtensionContextConfig, ExtensionContextPlugin};
+use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
@@ -105,29 +105,13 @@ async fn mount_skill_command(
         .mount(
             PluginId::from(codeagent_plugin_extension_context::PLUGIN_ID),
             ExtensionContextPlugin,
-            ExtensionContextConfig {
-                include_bodies: skill_listing_bodies_requested(),
-            },
+            (),
         )
         .await?;
     assembly.mounted.push(PluginId::from(
         codeagent_plugin_extension_context::PLUGIN_ID,
     ));
     Ok(assembly)
-}
-
-/// 是否要求把技能和命令的正文也放进上下文的清单。
-///
-/// 模型能调用 `Skill` 工具时不需要，清单只列名称和描述。只有在模型拿不到
-/// 这个工具、又需要它按正文执行时，才用环境变量
-/// `CODEAGENT_SKILL_LISTING_BODIES=1` 打开，代价是每次请求都携带全部正文。
-fn skill_listing_bodies_requested() -> bool {
-    std::env::var("CODEAGENT_SKILL_LISTING_BODIES").is_ok_and(|value| {
-        matches!(
-            value.trim().to_ascii_lowercase().as_str(),
-            "1" | "true" | "on"
-        )
-    })
 }
 
 async fn retire_skill_command(

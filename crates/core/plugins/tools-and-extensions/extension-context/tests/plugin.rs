@@ -10,10 +10,7 @@
 //! 本插件的注册行为与每次请求的求值结果。
 
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
-use codeagent_plugin_extension_context::{
-    Entry, ExtensionContextConfig, ExtensionContextPlugin, MAX_BODY_CHARS, MAX_TOTAL_BODY_CHARS,
-    SECTION_NAME, render_with_bodies,
-};
+use codeagent_plugin_extension_context::{ExtensionContextPlugin, SECTION_NAME};
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use context_management_contracts::context::context_attachments::{
     Attachment, AttachmentContext, AttachmentSerializeService, AttachmentType, CollectType,
@@ -212,22 +209,8 @@ struct Fixture {
     _project: tempfile::TempDir,
 }
 
-/// 挂载附件服务 → 两个目录 → 本插件，使用默认配置。
+/// 挂载附件服务 → 两个目录 → 本插件。
 async fn fixture(with_commands: bool, with_skills: bool) -> Fixture {
-    fixture_with(
-        with_commands,
-        with_skills,
-        ExtensionContextConfig::default(),
-    )
-    .await
-}
-
-/// 挂载附件服务 → 两个目录 → 本插件，使用给定的配置。
-async fn fixture_with(
-    with_commands: bool,
-    with_skills: bool,
-    config: ExtensionContextConfig,
-) -> Fixture {
     let skills = tempfile::TempDir::new().unwrap();
     let commands = tempfile::TempDir::new().unwrap();
     let project = tempfile::TempDir::new().unwrap();
@@ -257,7 +240,7 @@ async fn fixture_with(
         .await
         .unwrap();
     }
-    root.plugin(ExtensionContextPlugin, config).await.unwrap();
+    root.plugin(ExtensionContextPlugin, ()).await.unwrap();
     Fixture {
         state,
         _runtime: Arc::new(runtime),
@@ -325,60 +308,6 @@ async fn each_request_carries_the_skills_and_commands_as_a_static_attachment() {
         text.contains("请调用 Skill 工具加载它"),
         "the listing tells the model how to load an asset: {text}"
     );
-}
-
-#[tokio::test]
-async fn bodies_are_listed_only_when_the_plugin_is_configured_to_include_them() {
-    // The fallback for a model that cannot call the Skill tool: every body is
-    // put into the listing, so the model can follow an asset without a tool.
-    let f = fixture_with(
-        true,
-        true,
-        ExtensionContextConfig {
-            include_bodies: true,
-        },
-    )
-    .await;
-    let text = listing(&f.attachments()).expect("the listing is attached to every request");
-    assert!(text.contains("`/deploy`: Ship the workspace"), "{text}");
-    assert_eq!(text.matches("正文：").count(), 4, "{text}");
-    assert_eq!(text.matches("  Body.\n").count(), 4, "{text}");
-}
-
-#[test]
-fn bodies_are_cut_or_left_out_when_they_would_grow_the_listing_without_bound() {
-    let entry = |name: &str| Entry {
-        name: name.to_owned(),
-        description: format!("{name} description"),
-    };
-    // A body longer than the per-entry limit is cut and marked as such.
-    let long = "x".repeat(MAX_BODY_CHARS + 25);
-    let text = render_with_bodies(&[(entry("long"), Some(long))]);
-    assert!(text.contains("（正文过长，已截断）"), "{text}");
-    assert_eq!(text.matches('x').count(), MAX_BODY_CHARS, "{text}");
-
-    // Bodies are added in order until the total limit is used up; the rest are
-    // listed by name only and marked as left out.
-    let full = "y".repeat(MAX_BODY_CHARS);
-    let entries: Vec<(Entry, Option<String>)> = (0..6)
-        .map(|index| (entry(&format!("e{index}")), Some(full.clone())))
-        .collect();
-    let text = render_with_bodies(&entries);
-    let included = MAX_TOTAL_BODY_CHARS / MAX_BODY_CHARS;
-    assert_eq!(text.matches("正文：").count(), 6, "{text}");
-    assert_eq!(
-        text.matches("（正文过长，未纳入上下文）").count(),
-        6 - included,
-        "{text}"
-    );
-    assert_eq!(text.matches('y').count(), MAX_TOTAL_BODY_CHARS, "{text}");
-
-    // An asset whose body cannot be read is listed, and the gap is visible.
-    let text = render_with_bodies(&[(entry("gone"), None)]);
-    assert!(text.contains("（正文不可用）"), "{text}");
-
-    // Without assets there is no listing at all.
-    assert_eq!(render_with_bodies(&[]), "");
 }
 
 #[tokio::test]
@@ -559,9 +488,7 @@ async fn with_a_registry_the_listing_follows_what_is_actually_registered() {
     root.plugin(SkillPlugin, SkillConfig::new(user.path(), project.path()))
         .await
         .unwrap();
-    root.plugin(ExtensionContextPlugin, ExtensionContextConfig::default())
-        .await
-        .unwrap();
+    root.plugin(ExtensionContextPlugin, ()).await.unwrap();
 
     let text = listing(&FakeAttachments(state)).unwrap();
     assert!(
