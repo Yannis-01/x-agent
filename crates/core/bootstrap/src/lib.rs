@@ -52,7 +52,6 @@ pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
-pub use service::{mount_sse_event_bus, platform_login};
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,
@@ -63,6 +62,7 @@ pub use service::{
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
 pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
+pub use service::{mount_sse_event_bus, platform_login};
 mod commands;
 mod persistence;
 mod question_http;
@@ -262,12 +262,6 @@ fn router_with_transport(
         )
         .route(recovery_report::PATH, get(recovery_report::get))
         .route("/api/v1/status", get(get_status));
-    if transport.sse {
-        routes = routes
-            .route("/api/v1/event", get(events::stream_instance_events))
-            .route("/api/v1/event/snapshot", get(events::event_snapshot))
-            .route("/api/v1/global/event", get(events::stream_global_events));
-    }
     if transport.websocket {
         routes = routes
             .route(
