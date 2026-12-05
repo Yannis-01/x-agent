@@ -5,11 +5,13 @@ mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
+use agent_runtime_events::MessagePartUpdatedEvent;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
-use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime};
+use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
+use core_wire::events::message::Part;
 use futures_util::StreamExt;
 use loop_services::{
     RecordingSessions, TestContext, TestModel, loop_context, prepared, publish_context,
@@ -23,6 +25,65 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
+
+/// 一次模型回复里依次完成的三个内容块：推理块和两个正文块，最后是纯文本的成功终态。
+///
+/// 这里不能带工具调用：测试模型对每次请求都给出同一串分片，带工具调用时每一轮之后都会续推，运行不会结束。
+fn reasoning_and_text_blocks() -> Vec<Chunk> {
+    let text = |body: &str| ContentBlock::Text {
+        text: body.into(),
+        citations: None,
+        cache_control: None,
+    };
+    vec![
+        Chunk::BlockCompleted {
+            block_index: 0,
+            block: ContentBlock::Thinking {
+                thinking: "let me look".into(),
+                signature: None,
+            },
+        },
+        Chunk::BlockCompleted {
+            block_index: 1,
+            block: text("I will read it"),
+        },
+        Chunk::BlockCompleted {
+            block_index: 2,
+            block: text("all set"),
+        },
+        reply(vec![text("all set")], 1),
+    ]
+}
+
+/// 每次请求都给出同一串模型流：推理和两个正文块依次完成，最后是纯文本的成功终态。
+fn reasoning_and_text_model() -> impl LlmRuntimeApi + 'static {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter(reasoning_and_text_blocks()).boxed()
+        }))
+    })
+}
+
+/// 订阅内容块快照事件，按发出顺序记下每个事件所属的消息 ID。
+fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
+    let message_ids: Arc<Mutex<Vec<String>>> = Arc::default();
+    let recorded = message_ids.clone();
+    ctx.on::<MessagePartUpdatedEvent>(Listener::sync(
+        move |_, event: core_wire::events::message::EventMessagePartUpdated| {
+            let part = &event.properties.part;
+            let message_id = match part {
+                Part::TextPart(part) => part.message_id.clone(),
+                Part::ReasoningPart(part) => part.message_id.clone(),
+                Part::ToolPart(part) => part.message_id.clone(),
+                _ => String::new(),
+            };
+            recorded.lock().unwrap().push(message_id);
+            Ok(())
+        },
+    ))
+    .unwrap();
+    message_ids
+}
 
 fn input() -> LoopInput {
     LoopInput {
@@ -44,6 +105,7 @@ fn outline(message: &Message) -> String {
         .iter()
         .map(|block| match block {
             MessageBlock::Text(_) => "text".to_owned(),
+            MessageBlock::Thinking(_) => "thinking".to_owned(),
             MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
             MessageBlock::ToolResult {
                 tool_use_id, is_error, ..
@@ -181,6 +243,83 @@ async fn without_a_session_service_tool_results_are_not_written() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.usage.tool_calls, 1);
+}
+
+/// 一次模型回复里每个内容块的完成快照事件都带同一个消息 ID，这个 ID 不是按序号生成的。
+#[tokio::test]
+async fn every_completed_block_of_a_reply_carries_the_same_message_id() {
+    let (plugin_ctx, _sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    let message_ids = listen_for_message_ids(&plugin_ctx);
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let message_ids = message_ids.lock().unwrap().clone();
+    assert_eq!(message_ids.len(), 3, "推理块和两个正文块各有一个完成快照");
+    let first = &message_ids[0];
+    assert!(
+        message_ids.iter().all(|message_id| message_id == first),
+        "同一次回复的内容块应当共用一个消息 ID，实际为 {message_ids:?}"
+    );
+    assert!(
+        first.starts_with("msg_") && first.len() == "msg_".len() + 12,
+        "消息 ID 应当是 msg_ 加 12 位十六进制，实际为 {first}"
+    );
+    assert!(
+        first["msg_".len()..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit()),
+        "消息 ID 的前缀之后应当全是十六进制字符，实际为 {first}"
+    );
+}
+
+/// 写入会话的每个模型回复块都带上内容块事件里的消息 ID；用户输入的消息 ID 仍由会话服务分配。
+#[tokio::test]
+async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    let message_ids = listen_for_message_ids(&plugin_ctx);
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let event_message_id = message_ids.lock().unwrap()[0].clone();
+    let appended = sessions.appended();
+    let outline: Vec<String> = appended.iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:thinking",
+            "Assistant:text",
+            "Assistant:text",
+        ]
+    );
+    for message in appended.iter().filter(|message| message.role == MessageRole::Assistant) {
+        assert_eq!(
+            message.id.0, event_message_id,
+            "模型回复块写入会话时应当带上内容块事件里的消息 ID"
+        );
+    }
+    for message in appended
+        .iter()
+        .filter(|message| message.role == MessageRole::User)
+    {
+        assert!(
+            message.id.0.is_empty(),
+            "用户输入的消息 ID 仍由会话服务分配，实际为 {:?}",
+            message.id.0
+        );
+    }
 }
 
 /// 第 2 次请求从会话读到第一轮的工具调用和结果，而不是只剩工具调用。

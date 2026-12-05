@@ -481,7 +481,7 @@ Model Request 读取模型流时，把流分片转换成消息内容块事件，
 - `id`：事件自身的标识，形如 `evt_<序号>`，序号在进程内递增。
 - `properties.sessionID`：本次 Run 的会话标识。
 - `part.id`、`properties.partID`：形如 `prt_<块索引>`，块索引取流分片的 `block_index`。
-- `part.messageID`、`properties.messageID`：本次模型回复的标识，形如 `msg_<序号>`。同一次回复的内容块共用；流给出新的尝试标识时重新创建，重试前后的内容不拼成一条消息。
+- `part.messageID`、`properties.messageID`：本次模型回复的标识，形如 `msg_<12 位十六进制>`，例如 `msg_3f9c1a7b2d4e`。随机部分取自系统随机源，每次分配都不同。同一次回复的内容块共用；流给出新的尝试标识时重新分配，重试前后的内容不拼成一条消息。订阅方按它把同一次回复的内容块拼成一条完整的消息。
 - `properties.time`、`part.time`：Unix 纪元起的毫秒数。块的开始时间取该块第一个分片到达的时刻，完成时间取完成分片到达的时刻。
 - 正文块对应 `Part::TextPart`，推理块对应 `Part::ReasoningPart`，工具调用块对应 `Part::ToolPart`。推理块的签名放在 `metadata.signature`；工具块在模型输出完成时状态为 `running`，工具执行过程中的状态变化不在 Model Request 阶段发布。
 - `task_id`、`agent_id`、`backgroundQuery`、`displayDelta`：留空，序列化时省略。图片、脱敏推理、扩展等没有对应 part 的内容块不发布事件。
@@ -514,14 +514,16 @@ Loop 在三个时机把运行中产生的对话写回会话，都通过 `Session
 | 时机 | 写入内容 |
 |---|---|
 | 轮次循环开始前 | 本次运行的用户输入，一条 `User` 消息 |
-| Model Request 中每个内容块完成时 | 模型回复里已完成的思考、正文和工具调用，每个内容块一条 `Assistant` 消息 |
+| Model Request 中每个内容块完成时 | 模型回复里已完成的思考、正文和工具调用，每个内容块一条 `Assistant` 消息，消息 ID 是这次模型回复的标识 |
 | Tool Execution 归集结果后 | 本轮每个工具结果，一条 `Tool` 消息 |
 
 写入规则：
 
 - 会话服务未发布或未声明时不写入，运行照常进行。
-- 消息的 ID、UUID 和时间戳留空，由会话服务在写入时补全；Loop 不校验修订。
+- 用户输入和工具结果的消息，ID、UUID 和时间戳留空，由会话服务在写入时补全。
+- 模型回复块对应的 `Assistant` 消息，ID 由 Loop 指定，取这次模型回复的标识，与内容块事件里的 `messageID`（见 6.3.1）相同；UUID 和时间戳仍由会话服务补全。同一次回复写出的多条消息因此带有相同的 ID，订阅方可以按事件里的 `messageID` 在会话里找到这次回复的内容。
 - 工具结果只有 `Completed` 不标记为出错，`Failed`、`Rejected`、`Cancelled`、`Skipped` 和 `OutcomeUnknown` 都标记为 `is_error`。没有文字的结果按固定说明写入。
+- Loop 不校验修订。
 - 写入失败时该阶段记为错误并结束本次运行：用户输入写入失败记在 Loop Start，模型回复块写入失败记在 Model Request，工具结果写入失败记在 Tool Execution。已经写入的消息不回滚。
 
 Loop 只决定“什么时候写入什么”。是否落盘、如何压缩和裁剪历史仍由会话模块负责，Finalize 不写入会话。

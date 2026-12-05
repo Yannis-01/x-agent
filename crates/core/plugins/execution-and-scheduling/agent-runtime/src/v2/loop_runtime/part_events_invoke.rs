@@ -136,6 +136,14 @@ impl<'a> PartEventEmitter<'a> {
         }
     }
 
+    /// 当前这次模型回复的消息标识。
+    ///
+    /// 流还没有给出任何分片时返回空串；内容块完成分片到达时消息一定已经分配，
+    /// 因为发布器先于会话写入处理同一个分片。
+    pub(super) fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
     /// 发布一个增量事件；`field` 说明增量属于哪一种内容。
     fn emit_delta(&self, identity: &PartIdentity, field: &str, delta: &str) {
         let emitted = self
@@ -216,14 +224,17 @@ fn completed_part(identity: &PartIdentity, block: &ContentBlock, time: PartTime)
     }
 }
 
-/// 消息标识的分配序号；在进程内递增。
-static MESSAGE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// 消息标识的随机部分：6 个字节，编码后是 12 位十六进制。
+const MESSAGE_RANDOM_BYTES: usize = 6;
 
-/// 分配本次模型回复的消息标识，形如 `msg_<序号>`。
+/// 分配本次模型回复的消息标识，形如 `msg_<12 位十六进制>`，例如 `msg_3f9c1a7b2d4e`。
+///
+/// 随机部分取自系统随机源；与参考实现的生成方式一致，同一会话里先后两条回复的标识互不相同。
 fn next_message_id() -> String {
-    use std::sync::atomic::Ordering;
-    let sequence = MESSAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
-    format!("msg_{sequence}")
+    let mut random = [0u8; MESSAGE_RANDOM_BYTES];
+    // 取不到随机数时随机部分为全零，标识退化为固定值；这只在系统没有随机源时才会发生。
+    getrandom::fill(&mut random).unwrap_or_default();
+    format!("msg_{}", hex::encode(random))
 }
 
 /// 事件标识的分配序号；在进程内递增，让每个事件的标识都不相同。

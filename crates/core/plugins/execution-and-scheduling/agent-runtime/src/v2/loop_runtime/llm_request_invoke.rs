@@ -160,7 +160,7 @@ async fn consume_model_stream(
                 usage = None;
             }
             Chunk::BlockCompleted { block_index, block } => {
-                append_completed_block(sessions.as_ref(), &session_id, &block)
+                append_completed_block(sessions.as_ref(), &session_id, parts.message_id(), &block)
                     .await
                     .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
                 if matches!(block, ContentBlock::ToolUse { .. }) {
