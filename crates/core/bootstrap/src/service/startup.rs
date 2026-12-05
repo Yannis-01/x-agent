@@ -964,12 +964,58 @@ fn session_fact_event_type(fact: &str) -> &'static str {
     }
 }
 
-/// 审批插件在 Cordis 事件总线上广播的三个权限通知：转入事件通道，推送给客户端。
+/// 事件内容以 SDK 定义的字段为准，再补上内部事件的附加字段。
+/// SDK 要求的字段由 SDK 类型给出，附加字段不覆盖同名的 SDK 字段。
+fn sdk_event_payload<T: serde::Serialize>(
+    sdk: T,
+    extra: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(sdk).ok()?;
+    if let (Some(object), Some(extra)) = (value.as_object_mut(), extra.as_object()) {
+        for (key, item) in extra {
+            object.entry(key.clone()).or_insert_with(|| item.clone());
+        }
+    }
+    Some(value)
+}
+
+/// `permission.timeout`：SDK 要求 `requestId` 和 `reason`；内部事件用的是 `requestID`，两者都保留。
+fn permission_timeout_payload(
+    properties: &codeagent_plugin_permission::contracts::services::permission::events::PermissionTimeoutProperties,
+) -> Option<serde_json::Value> {
+    let extra = serde_json::to_value(properties).ok()?;
+    sdk_event_payload(
+        core_wire::events::permission::EventPermissionTimeoutProperties {
+            request_id: properties.request_id.clone(),
+            reason: properties.reason.clone(),
+        },
+        &extra,
+    )
+}
+
+/// `permission.mode_changed`：字段按 SDK 定义，附带内部的时间戳。
+fn permission_mode_changed_payload(
+    properties: &codeagent_plugin_permission::contracts::services::permission::events::PermissionModeChangedProperties,
+) -> Option<serde_json::Value> {
+    let extra = serde_json::to_value(properties).ok()?;
+    sdk_event_payload(
+        core_wire::events::permission::EventPermissionModeChangedProperties {
+            session_id: properties.session_id.clone(),
+            mode: properties.mode.clone(),
+            available: Some(properties.available),
+            unavailable_reason: properties.unavailable_reason.clone(),
+        },
+        &extra,
+    )
+}
+
+/// 权限插件在 Cordis 事件总线上广播的权限通知：转入事件通道，推送给客户端。
 /// 实例级事件流按会话的所有者和目录过滤，所以这里按负载里的会话 ID 查出这两项；
 /// 查不到会话时按全局通知发布，只进入全局事件流。
 fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     use codeagent_plugin_permission::contracts::services::permission::events::{
-        PermissionAsked, PermissionReplied, PermissionTimeout,
+        PermissionAsked, PermissionModeChanged, PermissionReplied, PermissionRulesUpdated,
+        PermissionTimeout,
     };
     fn notification<E>(
         event_type: &'static str,
@@ -1022,12 +1068,46 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                 "permission.timeout",
                 &store,
                 properties.session_id.clone(),
-                serde_json::to_value(properties).ok()?,
+                permission_timeout_payload(properties)?,
             )
         })
         .into()
     };
-    vec![asked, replied, timeout]
+    // 会话权限模式切换。
+    let mode_changed = {
+        let store = store.clone();
+        EventMapping::<PermissionModeChanged>::new(
+            "permission_mode_changed",
+            None,
+            move |properties| {
+                notification::<PermissionModeChanged>(
+                    "permission.mode_changed",
+                    &store,
+                    properties.session_id.clone(),
+                    permission_mode_changed_payload(properties)?,
+                )
+            },
+        )
+        .into()
+    };
+    // 规则更新：规则属于某个会话时按会话路由；工作区级的规则没有会话，只进入全局事件流。
+    let rules_updated = {
+        let store = store.clone();
+        EventMapping::<PermissionRulesUpdated>::new(
+            "permission_rules_updated",
+            None,
+            move |properties| {
+                notification::<PermissionRulesUpdated>(
+                    "permission.rules_updated",
+                    &store,
+                    properties.session_id.clone(),
+                    serde_json::to_value(properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
+    vec![asked, replied, timeout, mode_changed, rules_updated]
 }
 
 fn project_session_fact(event: &SessionFactEvent) -> Option<Notification> {
@@ -1050,3 +1130,6 @@ fn env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
         .map(|value| value.clamp(min, max))
         .unwrap_or(default)
 }
+#[cfg(test)]
+#[path = "../../tests/unit/service/startup/tests.rs"]
+mod tests;

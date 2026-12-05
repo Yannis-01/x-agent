@@ -38,6 +38,8 @@ fn global_event_types_keep_v1_egress_contract() {
             "session.restored",
             "session.deleted",
             "permission.replied",
+            "permission.mode_changed",
+            "permission.rules_updated",
         ],
         "本系统新增的类型只增不减"
     );

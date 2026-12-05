@@ -4,12 +4,15 @@ use crate::contracts::services::permission::events::{
 };
 use std::collections::BTreeMap;
 /// 根据一批规则生成 `permission.rules_updated` 事件的内容，规则按来源分组。
+/// 规则属于某个会话时带上会话 ID；工作区级的规则没有会话。
 pub fn rules_updated_event(
+    scope: &crate::contracts::permission::EvaluationScope,
     rules: &[crate::contracts::permission_rules::RuleSpec],
 ) -> PermissionRulesUpdatedProperties {
     use crate::contracts::permission::DecisionVote;
     let mut event = PermissionRulesUpdatedProperties {
         timestamp: event_timestamp(),
+        session_id: scope.session.clone(),
         allow_rules: BTreeMap::new(),
         deny_rules: BTreeMap::new(),
         ask_rules: BTreeMap::new(),
