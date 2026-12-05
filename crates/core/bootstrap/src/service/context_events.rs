@@ -9,7 +9,7 @@
 
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use serde_json::{Value, json};
-use time::OffsetDateTime;
+use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 
 /// 没有任何标题来源时的会话标题，与会话查询的标题回退链终点一致。
 pub(crate) const DEFAULT_TITLE: &str = "(session)";
@@ -57,54 +57,68 @@ pub(crate) fn session_info(session_id: &str, facts: &SessionFacts, title: &str) 
     })
 }
 
-/// `message.created` 与 `message.removed` 的 `info`：消息角色与消息本体。
+/// `message.created` 与 `message.removed` 的 `info`：`core-wire` 定义的用户或助手消息头。
 ///
-/// 结构是 `{ type, message }`：`type` 是角色，`message` 是进入视图的那条消息，`content` 按块
-/// 展开成带类型标签的数组。system 角色没有对应的线上结构，返回 `None`。
-pub(crate) fn message_info(message: &Message) -> Option<Value> {
+/// 正文由随后的 `message.part.*` 事件携带，这里只放消息身份、时间和角色。system 角色没有
+/// 对应的线上结构，返回 `None`。
+pub(crate) fn message_info(session_id: &str, message: &Message) -> Option<Value> {
+    let created = OffsetDateTime::parse(&message.timestamp, &Rfc3339)
+        .map(|time| unix_ms(time.unix_timestamp() as f64) + f64::from(time.nanosecond()) / 1e6)
+        .unwrap_or_default();
     let role = match message.role {
         MessageRole::System => return None,
-        MessageRole::User => "user",
-        MessageRole::Tool => "tool",
         MessageRole::Assistant => "assistant",
+        MessageRole::User | MessageRole::Tool => "user",
     };
-    let content: Vec<Value> = message
+    let mut info = json!({
+        "id": message.id.0,
+        "sessionID": session_id,
+        "role": role,
+        "time": { "created": created },
+    });
+    if role == "user" {
+        // 用户消息的模型、接入方与代理标识在当前消息模型中没有来源，按契约要求给空串。
+        info["modelID"] = json!("");
+        info["providerID"] = json!("");
+        info["agent"] = json!("");
+    } else {
+        if let Some(model) = &message.model_response_id {
+            info["modelID"] = json!(model);
+        }
+        if let Some(usage) = message.usage {
+            info["tokens"] = json!({
+                "input": usage.input_tokens,
+                "output": usage.output_tokens,
+                "cacheWrite": usage.cache_creation_input_tokens,
+                "cacheRead": usage.cache_read_input_tokens,
+            });
+        }
+        if message.is_api_error {
+            info["error"] = json!({ "message": message_text(message) });
+            info["finish"] = json!("error");
+        } else if message.stop_reason.is_some() {
+            info["finish"] = json!("completed");
+        }
+    }
+    if message
+        .meta
+        .get("isCompactSummary")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        info["isCompactSummary"] = json!(true);
+    }
+    Some(info)
+}
+
+fn message_text(message: &Message) -> String {
+    message
         .content
         .iter()
-        .map(|block| match block {
-            MessageBlock::Text(text) => json!({ "type": "text", "text": text }),
-            MessageBlock::Thinking(text) => json!({ "type": "thinking", "text": text }),
-            MessageBlock::ToolUse { id, name, input } => json!({
-                "type": "tool_use",
-                "id": id.0,
-                "name": name,
-                "input": input,
-            }),
-            MessageBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-            } => json!({
-                "type": "tool_result",
-                "toolUseID": tool_use_id.0,
-                "content": content,
-                "isError": is_error,
-            }),
-            MessageBlock::Image(source) => json!({ "type": "image", "source": source }),
-            MessageBlock::Document(source) => json!({ "type": "document", "source": source }),
-            MessageBlock::Attachment(value) => json!({ "type": "attachment", "value": value }),
-            MessageBlock::Extension(value) => json!({ "type": "extension", "value": value }),
+        .filter_map(|block| match block {
+            MessageBlock::Text(text) | MessageBlock::Thinking(text) => Some(text.as_str()),
+            _ => None,
         })
-        .collect();
-    Some(json!({
-        "type": role,
-        "message": {
-            "id": message.id.0,
-            "type": "message",
-            "role": role,
-            "content": content,
-            "model": message.model_response_id,
-            "stop_reason": message.stop_reason,
-        },
-    }))
+        .collect::<Vec<_>>()
+        .join("\n")
 }

@@ -151,6 +151,77 @@ where
     }
 }
 
+/// 一条 waterfall 领域事件 → 通知的映射声明。
+///
+/// waterfall 的监听必须返回事件输出，不能像 observer 一样只旁路消费；这里先发布通知，再把
+/// 原参数交给后续处理器，保证压缩主流程的返回值不受事件转发影响。
+pub struct WaterfallEventMapping<E>
+where
+    E: Event,
+{
+    /// 映射名（观测计数与日志属性用）。
+    pub name: &'static str,
+    /// 投影：领域事件 → 通知；返回 `None` 表示本条过滤。
+    pub project: Arc<dyn Fn(&E::Args) -> Option<Notification> + Send + Sync>,
+    event: PhantomData<fn() -> E>,
+}
+
+impl<E> WaterfallEventMapping<E>
+where
+    E: Event,
+{
+    /// 新建 waterfall 映射声明。
+    pub fn new(
+        name: &'static str,
+        project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
+    ) -> Self {
+        Self {
+            name,
+            project: Arc::new(project),
+            event: PhantomData,
+        }
+    }
+
+    fn register(
+        &self,
+        context: &PluginRunContext,
+        bus: &SseEventBusService,
+    ) -> Result<(), std::io::Error> {
+        let bus = bus.clone();
+        let project = self.project.clone();
+        let name = self.name;
+        context
+            .on(Listener::<E>::around(move |_, args, next| {
+                let bus = bus.clone();
+                let project = project.clone();
+                Box::pin(async move {
+                    match catch_unwind(AssertUnwindSafe(|| project(&args))) {
+                        Ok(Some(notification)) => {
+                            if let Some(input) = to_input(notification) {
+                                publish(&bus, input);
+                            } else {
+                                bus.note_mapping_drop(MappingDrop::InvalidContext);
+                            }
+                        }
+                        Ok(None) => bus.note_mapping_drop(MappingDrop::Filtered),
+                        Err(_) => {
+                            bus.note_mapping_drop(MappingDrop::Panicked);
+                            tracing::warn!(
+                                target: TARGET,
+                                mapping = name,
+                                "event_listener_panicked"
+                            );
+                        }
+                    }
+                    next.run(args).await
+                })
+            })
+            .options(ListenerOptions::global()))
+            .map_err(std::io::Error::other)?;
+        Ok(())
+    }
+}
+
 /// 擦除事件类型参数的映射（组件装配参数）。
 #[derive(Clone)]
 pub struct ErasedMapping {
@@ -164,6 +235,17 @@ where
     E: Event<Output = ()>,
 {
     fn from(mapping: EventMapping<E>) -> Self {
+        Self {
+            register: Arc::new(move |context, bus| mapping.register(context, bus)),
+        }
+    }
+}
+
+impl<E> From<WaterfallEventMapping<E>> for ErasedMapping
+where
+    E: Event,
+{
+    fn from(mapping: WaterfallEventMapping<E>) -> Self {
         Self {
             register: Arc::new(move |context, bus| mapping.register(context, bus)),
         }

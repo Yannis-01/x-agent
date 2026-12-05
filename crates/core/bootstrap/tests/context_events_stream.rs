@@ -21,10 +21,12 @@ use context_management_contracts::session::{
     MessageRevision, MessageRole, SessionClosedPayload,
 };
 use context_management_contracts::session_management::compact::{
-    CompactBoundary, SessionCompacted,
+    CompactBoundary, CompactTrigger, CompactionDelta, CompactionEndReason, CompactionEnded,
+    CompactionStarted, SessionCompacted,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactBoundaryEvent, SessionCompactedEvent,
+    CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
+    SessionCompactedEvent,
 };
 use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service};
 use core_bootstrap::LocalService;
@@ -69,9 +71,9 @@ const MISSING: &str = "00000000-0000-4000-8000-000000000005";
 /// `POST /api/v1/session` 建立的会话。
 const LOCAL: &str = "00000000-0000-4000-8000-000000000006";
 
-/// 事件流在每条带会话的通知上附加的两个路由字段。它们是流按所有者和目录过滤事件的依据，
-/// 不在 `core-wire` 的定义里。
-const ROUTING_FIELDS: [&str; 2] = ["directory", "ownerID"];
+/// 事件流在每条带会话的通知上附加的目录字段。它是流按目录过滤事件的依据，不在 `core-wire`
+/// 的定义里。
+const ROUTING_FIELDS: [&str; 1] = ["directory"];
 
 /// 哨兵会话的 ID。转录后端只接受 UUID 形状的会话 ID。
 fn sentinel_id(index: usize) -> String {
@@ -452,6 +454,75 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["operationId"], "op-1");
     assert_eq!(frame["properties"]["revision"], "7");
 
+    running
+        .probe
+        .emit::<CompactionStartedEvent>(CompactionStarted {
+            session_id: SessionId::from(MESSAGES),
+            operation_id: "op-1".to_owned(),
+            trigger: CompactTrigger::Auto,
+        });
+    let frame = next_event(&mut running.stream, "session.next.compaction.started").await;
+    assert_eq!(frame["properties"]["sessionID"], MESSAGES);
+    assert_eq!(frame["properties"]["messageID"], "compact-summary-op-1");
+    assert_eq!(frame["properties"]["reason"], "auto");
+    assert!(frame["properties"]["timestamp"].is_number());
+
+    let context = running
+        .probe
+        .0
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("the probe plugin is active")
+        .context()
+        .clone();
+    let mut streaming = running.probe.bus().subscribe_streaming(MESSAGES);
+    context
+        .waterfall::<CompactionDeltaEvent, _, _>(
+            CompactionDelta {
+                session_id: SessionId::from(MESSAGES),
+                operation_id: "op-1".to_owned(),
+                text: "summary chunk".to_owned(),
+            },
+            |args| async move { Ok(args) },
+        )
+        .await
+        .expect("the delta event is dispatched");
+    let delta = tokio::time::timeout(Duration::from_secs(2), streaming.recv())
+        .await
+        .expect("the compaction delta is delivered")
+        .expect("the streaming channel remains open");
+    assert_eq!(delta.event_type, "session.next.compaction.delta");
+    assert_eq!(delta.payload["messageID"], "compact-summary-op-1");
+    assert_eq!(delta.payload["text"], "summary chunk");
+    running.probe.bus().unsubscribe_streaming(MESSAGES);
+
+    context
+        .waterfall::<CompactionEndedEvent, _, _>(
+            CompactionEnded {
+                session_id: SessionId::from(MESSAGES),
+                operation_id: "op-1".to_owned(),
+                message_id: Some(MessageId("compact-summary-op-1".to_owned())),
+                reason: CompactionEndReason::Auto,
+                error: None,
+                pre_tokens: Some(120),
+                post_tokens: Some(20),
+                summary_text: Some("summary".to_owned()),
+            },
+            |args| async move { Ok(args) },
+        )
+        .await
+        .expect("the ended event is dispatched");
+    let frame = next_event(&mut running.stream, "session.next.compaction.ended").await;
+    assert_eq!(frame["properties"]["sessionID"], MESSAGES);
+    assert_eq!(frame["properties"]["messageID"], "compact-summary-op-1");
+    assert_eq!(frame["properties"]["reason"], "auto");
+    assert_eq!(frame["properties"]["text"], "summary");
+    assert_eq!(frame["properties"]["recent"], "");
+    assert_eq!(frame["properties"]["preTokens"], 120.0);
+    assert_eq!(frame["properties"]["postTokens"], 20.0);
+    assert_eq!(frame["properties"]["summaryText"], "summary");
+
     running.probe.emit::<CompactBoundaryEvent>(CompactBoundary {
         session_id: SessionId::from(MESSAGES),
         operation_id: "op-1".to_owned(),
@@ -673,7 +744,6 @@ async fn events_reach_the_stream_for_sessions_registered_by_the_session_service(
     assert_eq!(created.directory, running.cwd().to_string_lossy().as_ref());
     assert_eq!(created.title, "(session)");
     assert!(created.time.created > 0.0);
-    assert_eq!(frame["properties"]["ownerID"], "local-user");
 
     // 标题变更产生 `session.updated`，带变更后的标题和同一个工作目录。建立后标题插件可能
     // 补写初始元数据，读到本次写入的标题为止。

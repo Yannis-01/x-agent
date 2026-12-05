@@ -31,7 +31,7 @@ use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
-    SseEventBusConfig, SseEventBusPlugin,
+    SseEventBusConfig, SseEventBusPlugin, WaterfallEventMapping,
 };
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use configuration_and_feature_flags_contracts::{
@@ -1231,10 +1231,12 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         SessionStateRestoredEvent,
     };
     use context_management_contracts::session_management::compact::{
-        CompactBoundary, SessionCompacted,
+        CompactBoundary, CompactTrigger, CompactionDelta, CompactionEndReason, CompactionEnded,
+        CompactionStarted, SessionCompacted,
     };
     use context_management_contracts::session_management::service::compact::{
-        CompactBoundaryEvent, SessionCompactedEvent,
+        CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
+        SessionCompactedEvent,
     };
 
     let service_sessions = Arc::new(ServiceSessions::default());
@@ -1315,7 +1317,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         let notification = identified(store, sessions, event_type, session_id)?;
         let mut payload = serde_json::json!({ "sessionID": session_id });
         if let Some(message) = message {
-            payload["info"] = context_events::message_info(message)?;
+            payload["info"] = context_events::message_info(session_id, message)?;
         }
         Some(Notification {
             payload,
@@ -1560,6 +1562,96 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         )
         .into()
     };
+    let compaction_started = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<CompactionStartedEvent>::new(
+            "compaction_started",
+            None,
+            move |payload: &CompactionStarted| {
+                Some(Notification {
+                    event_type: "session.next.compaction.started",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "timestamp": now_ms() as f64,
+                        "sessionID": payload.session_id.as_str(),
+                        "messageID": format!("compact-summary-{}", payload.operation_id),
+                        "reason": match payload.trigger {
+                            CompactTrigger::Manual => "manual",
+                            CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
+                        },
+                    }),
+                })
+            },
+        )
+        .into()
+    };
+    let compaction_delta = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        WaterfallEventMapping::<CompactionDeltaEvent>::new(
+            "compaction_delta",
+            move |payload: &CompactionDelta| {
+                Some(Notification {
+                    event_type: "session.next.compaction.delta",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "timestamp": now_ms() as f64,
+                        "sessionID": payload.session_id.as_str(),
+                        "messageID": format!("compact-summary-{}", payload.operation_id),
+                        "text": payload.text,
+                    }),
+                })
+            },
+        )
+        .into()
+    };
+    let compaction_ended = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        WaterfallEventMapping::<CompactionEndedEvent>::new(
+            "compaction_ended",
+            move |payload: &CompactionEnded| {
+                Some(Notification {
+                    event_type: "session.next.compaction.ended",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(routing(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "timestamp": now_ms() as f64,
+                        "sessionID": payload.session_id.as_str(),
+                        "messageID": payload
+                            .message_id
+                            .as_ref()
+                            .map(|id| id.0.as_str())
+                            .map(str::to_owned)
+                            .unwrap_or_else(|| format!("compact-summary-{}", payload.operation_id)),
+                        "reason": match payload.reason {
+                            CompactionEndReason::Auto => "auto",
+                            CompactionEndReason::Aborted => "manual",
+                        },
+                        "text": payload.summary_text.as_deref().unwrap_or_default(),
+                        "recent": "",
+                        "preTokens": payload.pre_tokens.map(|value| value as f64),
+                        "postTokens": payload.post_tokens.map(|value| value as f64),
+                        "summaryText": payload.summary_text,
+                        "error": payload.error,
+                    }),
+                })
+            },
+        )
+        .into()
+    };
     let session_compacted = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
@@ -1620,6 +1712,9 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         completed,
         failed,
         status,
+        compaction_started,
+        compaction_delta,
+        compaction_ended,
         session_compacted,
         compact_boundary,
     ]
