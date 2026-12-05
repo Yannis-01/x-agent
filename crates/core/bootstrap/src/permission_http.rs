@@ -3,7 +3,10 @@
 use crate::{ErrorResponse, ServerState, validation_response};
 use axum::{
     Json,
-    extract::{Path, Query, State, rejection::JsonRejection},
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -18,11 +21,10 @@ use codeagent_plugin_permission_approval::contracts::permission_approval::{
 };
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use core_wire::requests::permission::{
-    PermissionListQuery, PermissionReplyPath, PermissionReplyQuery, PermissionReplyRequest,
-    PermissionReplyRequestReply, PermissionRuleAddRequest, PermissionRuleAddRequestRuleBehavior,
-    PermissionRuleAddRequestSource, PermissionRuleDeleteRequest,
-    PermissionRuleDeleteRequestRuleBehavior, PermissionRuleDeleteRequestSource,
-    PermissionRulesListQuery, PermissionRulesListQueryBehavior,
+    PermissionListQuery, PermissionReplyPath, PermissionReplyRequest, PermissionReplyRequestReply,
+    PermissionRuleAddRequest, PermissionRuleAddRequestRuleBehavior, PermissionRuleAddRequestSource,
+    PermissionRuleDeleteRequest, PermissionRuleDeleteRequestRuleBehavior,
+    PermissionRuleDeleteRequestSource, PermissionRulesListQuery, PermissionRulesListQueryBehavior,
 };
 use core_wire::responses::permission::{
     PermissionRequest, PermissionRuleAddResponse, PermissionRuleItem, PermissionRulesListResponse,
@@ -50,8 +52,11 @@ pub(crate) const RULES_PATH: &str = "/api/v2/permission/rules";
 /// 列出全部待审批请求。
 pub(crate) async fn list_permissions(
     State(state): State<ServerState>,
-    Query(query): Query<PermissionListQuery>,
+    query: Result<Query<PermissionListQuery>, QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return validation_response("invalid permission query", None);
+    };
     let Some(service) = state.permission_approval() else {
         return unavailable();
     };
@@ -73,10 +78,12 @@ pub(crate) async fn list_permissions(
 /// 回复一条审批请求；没有传决策时按拒绝处理。
 pub(crate) async fn reply_permission(
     State(state): State<ServerState>,
-    Path(path): Path<PermissionReplyPath>,
-    Query(_query): Query<PermissionReplyQuery>,
+    path: Result<Path<PermissionReplyPath>, PathRejection>,
     body: Result<Json<PermissionReplyRequest>, JsonRejection>,
 ) -> Response {
+    let Ok(Path(path)) = path else {
+        return validation_response("invalid permission request id", None);
+    };
     let Ok(Json(body)) = body else {
         return validation_response("invalid permission reply", None);
     };
@@ -99,8 +106,11 @@ pub(crate) async fn reply_permission(
 /// 查询各配置来源里的权限规则。
 pub(crate) async fn list_rules(
     State(state): State<ServerState>,
-    Query(query): Query<PermissionRulesListQuery>,
+    query: Result<Query<PermissionRulesListQuery>, QueryRejection>,
 ) -> Response {
+    let Ok(Query(query)) = query else {
+        return validation_response("invalid permission query", None);
+    };
     let Some(service) = state.rule_editor() else {
         return unavailable();
     };

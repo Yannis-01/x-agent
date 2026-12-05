@@ -178,3 +178,39 @@ async fn request(
     .await
     .unwrap()
 }
+
+/// SDV for the SDK permission rejections.
+/// # Brief
+/// An unknown rule behavior in the query string and a rule request for a directory that does not
+/// exist both answer 400 with the shared JSON error envelope; the first has the `validation`
+/// code, the second `permission.invalid_request`.
+#[tokio::test]
+async fn sdv_sdk_permission_rejections_share_the_error_envelope() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+
+    let (status, body) = request(
+        address,
+        None,
+        "GET",
+        "/api/v2/permission/rules?behavior=bogus",
+        None,
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "validation", "{body}");
+
+    let missing = directory.path().join("not-created");
+    let added = json!({
+        "source": "localSettings",
+        "ruleBehavior": "allow",
+        "ruleValue": {"toolName": "Bash", "ruleContent": "git status"},
+        "directory": missing.to_string_lossy(),
+    });
+    let (status, body) = request(address, None, "POST", RULES, Some(added)).await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "permission.invalid_request", "{body}");
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
