@@ -243,6 +243,13 @@ pub(super) async fn mount(
                 publisher: Arc::new(crate::question_publisher::SqliteQuestionPublisher::new(
                     storage.clone(),
                 )),
+                // 提问的归属由装配方给出，与文件、Shell 工具的工作目录一样不取自
+                // 调用上下文：客户端按目录收敛待答复卡片，按所有者校验归属。
+                // 所有者与本机启动者在 HTTP 侧的身份一致。
+                origin: codeagent_plugin_tool_ask_user::QuestionOrigin {
+                    directory: tool_cwd.to_string_lossy().into_owned(),
+                    owner_id: "local-user".to_owned(),
+                },
                 // 工具运行时在上方已经挂载：按设计把工具静态登记到同一个根作用域，
                 // 模型侧才能发现并调用它；插件退役时由 effect 代次一并注销。
                 tool_scope: state

@@ -21,7 +21,7 @@ pub use question::{
     AskUserQuestionTool, CANCELLED_REASON, DECLINED_REASON, MAX_QUESTIONS, MIN_QUESTIONS,
     NoopQuestionPublisher, PendingQuestion, PendingQuestionAgent, PendingQuestionStore,
     PendingQuestionTool, PreviewViolation, Question, QuestionAnswer, QuestionDecision,
-    QuestionOption, QuestionPublisher, QuestionResultMetadata, QuestionStoreError,
+    QuestionOption, QuestionOrigin, QuestionPublisher, QuestionResultMetadata, QuestionStoreError,
     QuestionToolError, QuestionToolResult, QuestionValidationError, TIMEOUT_REASON, finish,
     option_labels, project_wire_answers, validate,
 };
