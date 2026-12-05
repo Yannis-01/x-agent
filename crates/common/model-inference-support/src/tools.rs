@@ -20,6 +20,8 @@ pub fn schema(catalog: &TextToolCatalog, operation: TextOperation) -> Value {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct WireCall {
+    #[serde(rename = "index", default, skip_serializing)]
+    _index: Option<u32>,
     id: String,
     #[serde(rename = "type")]
     kind: String,
@@ -46,6 +48,7 @@ impl WireCall {
 
     pub fn from_fragments(id: String, kind: String, name: String, arguments: String) -> Self {
         Self {
+            _index: None,
             id,
             kind,
             function: FunctionCall { name, arguments },
@@ -57,6 +60,7 @@ impl WireCall {
             return Err(ErrorCategory::Validation);
         }
         Ok(Self {
+            _index: None,
             id: call.call_id.clone(),
             kind: "function".into(),
             function: FunctionCall {
