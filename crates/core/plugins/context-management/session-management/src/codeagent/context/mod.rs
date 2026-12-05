@@ -94,7 +94,7 @@ impl Context {
         self.inner.registered().insert(session_id.clone());
     }
 
-    /// 撤销会话的上下文登记：会话关闭（含空闲回收）后它不再可读，下次使用时经
+    /// 撤销会话的上下文登记：会话关闭后它不再可读，下次使用时经
     /// [`ContextApi::create_session_context`] 恢复。
     pub fn unregister_session(&self, session_id: &SessionId) {
         self.inner.registered().remove(session_id);
@@ -260,7 +260,8 @@ impl ContextApi for Context {
             if !self.inner.registered().contains(session_id) {
                 return Ok(None);
             }
-            // 上下文登记仍在时，底层会话可能已被空闲回收。恢复历史后再交出句柄。
+            // 上下文登记仍在时，底层会话可能已不在内存（例如关闭事件处理之前）。
+            // 恢复历史后再交出句柄。
             self.inner
                 .run
                 .get::<SessionService>()

@@ -7,7 +7,6 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::session::{
@@ -29,7 +28,7 @@ use super::codec::{InitInfo, Projected, init_entry, project};
 use super::ids::{APP_VERSION, generate_session_id};
 use super::message_api::{boundary_entry, init_anchor, live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
-use super::registry::{LeaseCounts, SessionEntry};
+use super::registry::SessionEntry;
 use super::session::{Session, map_session_error};
 
 /// 下一个会话代次：进程级单调计数器，首个代次为 1。
@@ -90,8 +89,7 @@ impl Session {
         } = parts;
         let cwd = resolve_cwd(cwd)?;
         // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
-        // disposeSession 一致），不经过 `close_session` 的租约检查：切换会话会无视旧会话
-        // 尚未释放的活动租约。
+        // disposeSession 一致）。
         if let Some(previous) = dispose_session_id {
             self.dispose(&previous).await;
         }
@@ -354,8 +352,6 @@ impl Session {
             disable_persistence: false,
             init_uuid,
             additional_directories: Vec::new(),
-            leases: LeaseCounts::default(),
-            last_activity: Instant::now(),
             disposed: false,
             write_lock: Arc::default(),
         })
@@ -429,19 +425,11 @@ impl Session {
         Ok(std::mem::replace(&mut entry.context.cwd, target_dir))
     }
 
-    /// 关闭会话（D9）：未登记 → `Err(NotFound)`；仍持有活动租约时不销毁，返回
-    /// `disposed: false`；否则走 dispose 链，`disposed` 取它的结果——会话已在销毁流程中时为
-    /// `false`，不重复销毁。
+    /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
+    /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
-        // 租约检查与 `disposed` 标记在同一个注册表写锁临界区内完成：检查通过后不会再有新租约
-        // 进来（`activity_started` 对已标记条目直接拒绝），因此不会销毁仍在使用的会话。
-        let Some(ticket) = self.mark_disposed_if_idle(session_id)? else {
-            return Ok(CloseReport {
-                hooks_elapsed: None,
-                mcp_disconnect_failures: Vec::new(),
-                skipped_resources: Vec::new(),
-                disposed: false,
-            });
+        let Some(ticket) = self.mark_disposed(session_id) else {
+            return Err(SessionError::NotFound);
         };
         let disposed = self.finish_dispose(session_id, ticket).await;
         Ok(CloseReport {
@@ -666,8 +654,6 @@ impl NewSession {
             disable_persistence: self.disable_persistence,
             init_uuid: None,
             additional_directories: self.additional_directories,
-            leases: LeaseCounts::default(),
-            last_activity: Instant::now(),
             disposed: false,
             write_lock: Arc::default(),
         }

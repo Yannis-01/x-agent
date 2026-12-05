@@ -10,7 +10,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::events::SessionEventSink;
 use context_management_contracts::BoxFuture;
@@ -865,10 +864,8 @@ fn transcript_service_routes_to_the_backend_under_the_jsonl_kind() {
 }
 
 #[test]
-fn test_config_points_at_the_given_directory_with_minute_timers() {
+fn test_config_points_at_the_given_directory() {
     let config = test_config(Path::new("/cfg"));
     assert_eq!(config.config_home, Path::new("/cfg"));
-    assert_eq!(config.idle_timeout, Duration::from_secs(60));
-    assert_eq!(config.sweep_interval, Duration::from_secs(60));
     assert_eq!(config.brand, "codeagent");
 }

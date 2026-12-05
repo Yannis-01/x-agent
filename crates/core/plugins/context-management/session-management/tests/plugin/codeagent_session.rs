@@ -1,6 +1,6 @@
 //! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
 //! 覆盖 `session.created` → `session.meta.create` 初值、`state_restored` → 逐条重放与
-//! `session.meta.resume`、活动事件驱动的租约计数，以及空闲扫描任务回收会话。
+//! `session.meta.resume`。
 
 use super::support;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
@@ -20,12 +20,8 @@ use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent, SessionMetaResumeEvent, SessionMetaService,
 };
-use context_management_contracts::session::service::{
-    SessionActivityStartedEvent, SessionActivityStoppedEvent, SessionClosedEvent, SessionService,
-};
-use context_management_contracts::session::session::{
-    CreateSessionParams, SessionActivityPayload, SessionActivityReason, SessionError,
-};
+use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::session::session_meta::{
     MetaChangePayload, MetaCreatePayload, MetaResumePayload, SetSessionMetaParams,
 };
@@ -363,67 +359,6 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
             .unwrap(),
         Some(json!("modified"))
     );
-    for fiber in fibers.into_iter().rev() {
-        fiber.dispose().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn activity_events_drive_leases_through_cordis() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runtime, fibers, _) = mount_all(dir.path(), support::test_config(dir.path())).await;
-    let service = runtime
-        .context()
-        .service_snapshot::<SessionService>()
-        .unwrap();
-    let sid = service
-        .api
-        .create_session(CreateSessionParams::default())
-        .await
-        .unwrap()
-        .context
-        .session_id;
-    runtime
-        .context()
-        .emit::<SessionActivityStartedEvent>(SessionActivityPayload {
-            session_id: sid.clone(),
-            reason: SessionActivityReason::ToolExec,
-        })
-        .unwrap();
-    let report = service.api.close_session(&sid).await.unwrap();
-    assert!(!report.disposed);
-    runtime
-        .context()
-        .emit::<SessionActivityStoppedEvent>(SessionActivityPayload {
-            session_id: sid.clone(),
-            reason: SessionActivityReason::ToolExec,
-        })
-        .unwrap();
-    assert!(service.api.close_session(&sid).await.unwrap().disposed);
-    for fiber in fibers.into_iter().rev() {
-        fiber.dispose().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn idle_sweeper_reclaims_idle_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = support::test_config(dir.path());
-    config.idle_timeout = Duration::from_millis(500);
-    config.sweep_interval = Duration::from_millis(50);
-    let (runtime, fibers, _) = mount_all(dir.path(), config).await;
-    let service = runtime
-        .context()
-        .service_snapshot::<SessionService>()
-        .unwrap();
-    let sid = service
-        .api
-        .create_session(CreateSessionParams::default())
-        .await
-        .unwrap()
-        .context
-        .session_id;
-    wait_until(|| matches!(service.api.get_cwd(&sid), Err(SessionError::NotFound))).await;
     for fiber in fibers.into_iter().rev() {
         fiber.dispose().await.unwrap();
     }

@@ -3,9 +3,8 @@
 //! 消费的服务：`TranscriptService`（转录读写与落盘）、`SessionMetaService`（元数据读取）。
 //! 发布的事件：`session.created`（**仅新建**登记完成；恢复不重发）、`session.state_restored`
 //! （转录恢复后、SessionStart hook 之前）、`session.closed`（dispose 完成）；出口是
-//! [`events::SessionEventSink`] 端口，由 Cordis 适配器转发到事件总线。
-//! 订阅的事件：`session.activity_started` / `session.activity_stopped`（维护租约计数），
-//! 空闲扫描任务按 `SessionConfig::idle_timeout` 回收无租约会话。
+//! [`events::SessionEventSink`] 端口，由 Cordis 适配器转发到事件总线。登记进注册表的会话
+//! 只在显式关闭或销毁时移除，进程不做空闲回收。
 //!
 //! 设计偏差：D3（`reset_messages` 固定 KeepIdentity）、D4（中段编辑 = 锚定前驱的
 //! `RevertBoundary` + 重写后缀）、D5（`rewind_message` 无两阶段标记）。扩展元数据一律经
@@ -24,7 +23,6 @@ pub mod codec;
 pub mod config;
 pub mod events;
 pub(crate) mod export;
-pub mod heartbeat;
 pub mod ids;
 mod lifecycle;
 pub(crate) mod message_api;

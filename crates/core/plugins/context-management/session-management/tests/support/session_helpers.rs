@@ -12,7 +12,6 @@ use std::future::ready;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::config::{
     DEFAULT_BRAND, SessionConfig,
@@ -350,12 +349,10 @@ impl SessionMetaLifecycle for FakeLifecycle {
     }
 }
 
-/// 测试用配置：配置根目录指向 `dir`，空闲回收阈值与扫描周期都是 60 秒，品牌名 `codeagent`。
+/// 测试用配置：配置根目录指向 `dir`，品牌名 `codeagent`。
 pub fn test_config(dir: &Path) -> SessionConfig {
     SessionConfig {
         config_home: dir.to_path_buf(),
-        idle_timeout: Duration::from_secs(60),
-        sweep_interval: Duration::from_secs(60),
         brand: DEFAULT_BRAND.to_owned(),
     }
 }

@@ -171,7 +171,7 @@ async fn messages_of_a_reclaimed_session_are_restored_from_the_transcript() {
         .append_message(&id, support::user_message("m1", "earlier"), None)
         .await
         .unwrap();
-    // 空闲回收与关闭走同一条收尾：会话离开内存，转录保留。
+    // 会话关闭后离开内存，转录保留。
     sessions.api.close_session(&id).await.unwrap();
 
     let (status, messages) = call(

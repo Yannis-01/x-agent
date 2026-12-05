@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Instant;
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::SessionContext;
@@ -15,22 +14,6 @@ use core_contracts::{SessionId, WorkspaceId};
 use tokio::sync::Mutex;
 
 use super::message_log::MessageLog;
-
-/// 会话持有的活动租约计数，按来源分维度统计。
-#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LeaseCounts {
-    /// 工具执行中的租约数。
-    pub tool_exec: u32,
-    /// 模型调用中的租约数。
-    pub api_call: u32,
-}
-
-impl LeaseCounts {
-    /// 租约总数。
-    pub fn total(&self) -> u32 {
-        self.tool_exec + self.api_call
-    }
-}
 
 /// 一个已登记会话在内存中的全部状态。
 pub(crate) struct SessionEntry {
@@ -56,10 +39,6 @@ pub(crate) struct SessionEntry {
     pub init_uuid: Option<String>,
     /// 会话级附加工作目录（只含调用方给出的已存在目录）。
     pub additional_directories: Vec<PathBuf>,
-    /// 活动租约计数。
-    pub leases: LeaseCounts,
-    /// 最近一次活动时刻，空闲回收从此起算。
-    pub last_activity: Instant,
     /// 是否已进入销毁流程：标记后不再接受新的消息写入，重复的销毁请求据此跳过。
     pub disposed: bool,
     /// 串行化该会话消息写入的异步锁。
@@ -102,11 +81,6 @@ impl Registry {
     /// 已登记的会话数。
     pub fn len(&self) -> usize {
         self.sessions.len()
-    }
-
-    /// 已登记的会话 ID。
-    pub fn ids(&self) -> Vec<SessionId> {
-        self.sessions.keys().cloned().collect()
     }
 }
 

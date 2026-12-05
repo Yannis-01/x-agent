@@ -3,10 +3,9 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session::Session;
 
 #[tokio::test]
-async fn second_submission_restores_swept_session_history() {
+async fn second_submission_restores_closed_session_history() {
     let dir = tempfile::tempdir().unwrap();
     let config = support::test_config(dir.path());
-    let idle_timeout = config.idle_timeout;
     let session = Session::new(
         support::transcript_service(&support::InMemoryBackend::new()),
         support::meta_service().0,
@@ -53,10 +52,8 @@ async fn second_submission_restores_swept_session_history() {
     answer.role = MessageRole::Assistant;
     session.append_message(&id, answer, None).await.unwrap();
 
-    assert_eq!(
-        session.sweep_idle(Instant::now() + idle_timeout).await,
-        [id.clone()]
-    );
+    // 会话离开内存（关闭），上下文插件的登记仍在：下一次读取必须先恢复历史。
+    assert!(session.close_session(&id).await.unwrap().disposed);
     let handle = context
         .call_async(|service, _| async move { service.api.get_session_context(session_id).await })
         .await
@@ -157,6 +154,7 @@ async fn session_closed_event_unregisters_the_context() {
     let fake = Arc::new(support::FakeSession::new());
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let closed = SessionId::from("closed");
+    fake.register(&closed);
     root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
         session_id: closed.clone(),
         cwd: fake.cwd(),
@@ -164,7 +162,7 @@ async fn session_closed_event_unregisters_the_context() {
     .unwrap();
     wait_registered(&context, &closed).await;
 
-    // 会话关闭（含空闲回收）后必须撤销登记：否则后续读取会撞上已不在内存里的会话，
+    // 会话关闭后必须撤销登记：否则后续读取会撞上已不在内存里的会话，
     // 也不会再走恢复路径。
     root.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: closed.clone(),

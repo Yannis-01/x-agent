@@ -18,8 +18,6 @@ fn entry(session_id: &str, generation: u64) -> SessionEntry {
         disable_persistence: false,
         init_uuid: None,
         additional_directories: Vec::new(),
-        leases: LeaseCounts::default(),
-        last_activity: Instant::now(),
         disposed: false,
         write_lock: Arc::default(),
     }

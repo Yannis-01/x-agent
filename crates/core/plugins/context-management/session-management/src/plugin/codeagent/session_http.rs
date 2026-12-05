@@ -249,7 +249,7 @@ async fn delete(session: &Session, session_id: String) -> Result<Json<bool>, Api
     Ok(Json(true))
 }
 
-/// 读取会话消息。会话未登记（已被空闲回收，或进程重启后尚未加载）时先从转录恢复：
+/// 读取会话消息。会话未登记（例如进程重启后尚未加载，或已被关闭）时先从转录恢复：
 /// 它仍出现在会话列表与详情里，消息不应因此读不到。没有可恢复的转录时仍是 404。
 async fn messages(
     sessions: &SessionService,
