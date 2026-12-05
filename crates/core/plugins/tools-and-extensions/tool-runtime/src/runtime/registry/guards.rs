@@ -27,8 +27,7 @@ pub(crate) struct GuardSnapshot {
 impl LocalToolRegistry {
     pub(crate) fn register_guard(
         &self,
-        binding: ToolGuardBinding,
-        capacity: usize,
+        binding: ToolGuardBinding,
     ) -> Result<ToolGuardRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics
@@ -38,7 +37,7 @@ impl LocalToolRegistry {
         let result = (|| {
             self.authority.validate_scope(binding.target().scope())?;
             let mut state = self.state()?;
-            if !binding.is_active() || state.guards.len() >= capacity {
+            if !binding.is_active() {
                 return Err(ToolRuntimeError::Unavailable);
             }
             if !state

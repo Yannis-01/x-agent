@@ -19,12 +19,7 @@ impl Drop for Captured {
 #[test]
 fn revision_overflow_releases_the_uncommitted_aliased_candidate_outside_the_registry_lock() {
     let authority = ToolAuthority::new();
-    let registry = Arc::new(LocalToolRegistry::new(
-        authority.verifier(),
-        NonZeroUsize::new(4).unwrap(),
-        NonZeroUsize::new(16).unwrap(),
-        NonZeroUsize::new(65_536).unwrap(),
-        crate::runtime_unit_support::test_recorder(),
+    let registry = Arc::new(LocalToolRegistry::new(authority.verifier(), crate::runtime_unit_support::test_recorder(),
     ));
     registry.state.lock().unwrap().version = u64::MAX;
     let (dropped, received) = mpsc::channel();

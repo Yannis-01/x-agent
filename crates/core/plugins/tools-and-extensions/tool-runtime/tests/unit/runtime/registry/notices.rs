@@ -5,12 +5,7 @@ fn max_revision_retirement_is_once_terminal_and_still_closes_the_actual_registry
     let authority = ToolAuthority::new();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let saved = seen.clone();
-    let registry = LocalToolRegistry::new(
-        authority.verifier(),
-        NonZeroUsize::new(1).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(262144).unwrap(),
-        crate::runtime_unit_support::test_recorder(),
+    let registry = LocalToolRegistry::new(authority.verifier(), crate::runtime_unit_support::test_recorder(),
     )
     .with_notifications(
         Arc::new(()),
@@ -45,12 +40,7 @@ fn definition() -> ToolDefinition {
 #[test]
 fn exhausted_registration_and_view_counters_never_partially_mutate_or_publish() {
     let authority = ToolAuthority::new();
-    let registry = LocalToolRegistry::new(
-        authority.verifier(),
-        NonZeroUsize::new(1).unwrap(),
-        NonZeroUsize::new(32).unwrap(),
-        NonZeroUsize::new(262144).unwrap(),
-        crate::runtime_unit_support::test_recorder(),
+    let registry = LocalToolRegistry::new(authority.verifier(), crate::runtime_unit_support::test_recorder(),
     );
     let options = || {
         ToolRegistrationOptions::new(

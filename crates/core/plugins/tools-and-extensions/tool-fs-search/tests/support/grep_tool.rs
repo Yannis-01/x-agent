@@ -32,7 +32,7 @@ impl Fixture {
         let host = Arc::new(
             ToolRuntimeHost::new(
                 authority.verifier(),
-                runtime_support::limits(8),
+                runtime_support::limits(),
                 tokio::runtime::Handle::current(),
                 runtime_support::test_recorder(),
             )

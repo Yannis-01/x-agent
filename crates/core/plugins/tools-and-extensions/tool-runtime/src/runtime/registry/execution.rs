@@ -9,8 +9,7 @@ pub(crate) struct ExecutionEntry {
 impl LocalToolRegistry {
     pub(crate) fn register_execution(
         &self,
-        binding: ToolExecutionBinding,
-        capacity: usize,
+        binding: ToolExecutionBinding,
     ) -> Result<ToolExecutionRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics
@@ -22,7 +21,6 @@ impl LocalToolRegistry {
             let mut state = self.state()?;
             if !binding.is_active()
                 || !(binding.has_around() || binding.has_delegate())
-                || state.execution.len() >= capacity
                 || state
                     .execution
                     .iter()

@@ -39,7 +39,7 @@ async fn old_weak_snapshots_and_receipts_do_not_keep_withdrawn_domain_captures_a
         let authority = ToolAuthority::new();
         let n = |v| std::num::NonZeroUsize::new(v).unwrap();
         let registry =
-            LocalToolRegistry::new(authority.verifier(), n(4), n(4), n(65536), test_recorder());
+            LocalToolRegistry::new(authority.verifier(), test_recorder());
         let target = registry
             .register(&authority.root_scope(), tool("target", echo()), options())
             .unwrap();
@@ -56,7 +56,6 @@ async fn old_weak_snapshots_and_receipts_do_not_keep_withdrawn_domain_captures_a
                     cancel,
                     producer,
                 ),
-                1,
             )
             .unwrap();
         let snapshot = registry.guards_snapshot(&target).unwrap();

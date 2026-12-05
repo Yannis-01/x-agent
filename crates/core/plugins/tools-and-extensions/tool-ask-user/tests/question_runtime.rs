@@ -39,7 +39,7 @@ async fn mount() -> Result<Mounted, Box<dyn std::error::Error>> {
     let host = Arc::new(
         ToolRuntimeHost::new(
             authority.verifier(),
-            limits(4),
+            limits(),
             tokio::runtime::Handle::current(),
             support::test_recorder(),
         )

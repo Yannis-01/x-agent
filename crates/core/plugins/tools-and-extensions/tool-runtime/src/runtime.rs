@@ -8,8 +8,8 @@
 //! restrictions monotonically. Ask uses a separate single-claim typed waterfall
 //! over registered owners; only its bound Allow continues through guards and
 //! admission. Around wraps delegate and local execution; independent rewrite
-//! callbacks pass bounded whole values into validation and freezing. Output
-//! policies run after the descriptor; execution feedback accepts bounded generic
+//! callbacks pass whole values into validation and freezing. Output
+//! policies run after the descriptor; execution feedback accepts generic
 //! progress with independent channel throttling and a terminal best-effort flush.
 //! The single input rewrite channel fails on unhandled errors. Optional fallback
 //! is an explicit listener return, never a Runtime decision. Required exact
@@ -17,20 +17,20 @@
 //! Bodies return raw values or domain refusals. Each definition explicitly
 //! materializes raw values with its synchronous descriptor before the existing
 //! common outcome/freeze exit; Runtime never reads raw value fields.
-//! Schema queries resolve and authorize on every request, then share a bounded
+//! Schema queries resolve and authorize on every request, then share a
 //! data-only projection cache. The Service still validates/refilters fresh rows;
 //! cached bytes never stand in for authority or a current registration lease.
 //! Whole-artifact after producers use finite real effect ownership; optional
 //! failures keep the previous artifact and required failures close settlement.
-//! Execution and after data share one bounded context collector, sealed with
+//! Execution and after data share one context collector, sealed with
 //! the same final result; message roles and persistence stay with callers.
 //! Explicit aliases resolve to the same canonical registration before access
 //! checks. Model schemas remain canonical-only; original request names survive
 //! preparation, execution and result correlation and are rechecked at admission.
 //! Progress uses the same finite read-only notification owner, not effect slots.
 //! Synchronous prefixes are owned before entry and atomically transfer to the
-//! separately bounded asynchronous-tail phase. Both remain in retirement drain;
-//! capacity loss never waits for a tool slot or changes the frozen outcome.
+//! asynchronous-tail phase. Both remain in retirement drain; closing never
+//! waits for a tool slot or changes the frozen outcome.
 //! Accepted report counts/JSON bytes and complete-value tails do not interpret
 //! domain streams; notification loss does not change the invocation result.
 //! Diagnostics uses the formal observation writer supplied by trusted assembly.

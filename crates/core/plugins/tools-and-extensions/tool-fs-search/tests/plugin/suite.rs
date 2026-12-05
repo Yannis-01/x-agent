@@ -14,7 +14,7 @@ async fn suite_registers_glob_and_grep_and_withdraws_them_together() {
     let host = std::sync::Arc::new(
         codeagent_plugin_tool_runtime::ToolRuntimeHost::new(
             authority.verifier(),
-            runtime_support::limits(8),
+            runtime_support::limits(),
             tokio::runtime::Handle::current(),
             runtime_support::test_recorder(),
         )
