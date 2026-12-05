@@ -67,7 +67,7 @@ features = ["rt", "sync", "time", "macros"]
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-features = ["rt", "macros", "time"]
+features = ["rt", "macros", "rt-multi-thread", "time"]
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"
