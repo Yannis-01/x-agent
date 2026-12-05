@@ -1935,6 +1935,7 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
+ "agent-runtime-events",
  "async-stream",
  "async-trait",
  "authorization-and-approval-contracts",

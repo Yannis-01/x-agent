@@ -3,24 +3,9 @@
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use agent_runtime_events::{SessionStateChangedEvent, SessionStatusEvent};
 use context_management_contracts::session::service::SessionService;
-use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
-use core_wire::events::session::{
-    EventSessionStatus, EventSessionStatusProperties, EventSessionStatusType, SessionStatus,
-    SessionStatusBusy, SessionStatusBusyType, SessionStatusIdle, SessionStatusIdleType,
-    SessionStatusRequiresAction, SessionStatusRequiresActionDetails,
-    SessionStatusRequiresActionType,
-};
-use std::{
-    convert::Infallible,
-    io,
-    sync::{
-        Arc,
-        atomic::{AtomicU64, Ordering},
-    },
-};
+use std::{convert::Infallible, io, sync::Arc};
 
 mod factory;
 pub use factory::{Activation, Factory};
@@ -101,58 +86,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             }
         })?;
 
-        // 监听会话状态变化，转成 session.status 通知。
-        let status_seq = Arc::new(AtomicU64::new(0));
-        let emitter = ctx.clone();
-        let _status_listener = ctx
-            .on(Listener::<SessionStateChangedEvent>::sync(
-                move |_, payload| {
-                    use core_wire::events::session::EventSessionStateChangedPropertiesState;
-                    let status = match payload.properties.state {
-                        EventSessionStateChangedPropertiesState::Idle => {
-                            SessionStatus::Idle(SessionStatusIdle {
-                                field_type: SessionStatusIdleType::Idle,
-                                running_subagents: None,
-                            })
-                        }
-                        EventSessionStateChangedPropertiesState::Running => {
-                            SessionStatus::Busy(SessionStatusBusy {
-                                field_type: SessionStatusBusyType::Busy,
-                            })
-                        }
-                        EventSessionStateChangedPropertiesState::RequiresAction => {
-                            SessionStatus::RequiresAction(SessionStatusRequiresAction {
-                                field_type: SessionStatusRequiresActionType::RequiresAction,
-                                details: SessionStatusRequiresActionDetails {
-                                    tool_name: String::new(),
-                                    action_description: String::new(),
-                                    tool_use_id: String::new(),
-                                    request_id: String::new(),
-                                    input: None,
-                                },
-                            })
-                        }
-                    };
-                    let session_id = payload.properties.session_id.clone();
-                    let id = format!(
-                        "evt_{}_{}",
-                        session_id,
-                        status_seq.fetch_add(1, Ordering::Relaxed)
-                    );
-                    let _ = emitter.emit::<SessionStatusEvent>(EventSessionStatus {
-                        id,
-                        field_type: EventSessionStatusType::SessionStatus,
-                        properties: EventSessionStatusProperties {
-                            session_id,
-                            status,
-                            permission_mode: None,
-                            stash_status: None,
-                        },
-                    });
-                    Ok(())
-                },
-            ))
-            .map_err(io::Error::other)?;
+        // 会话状态通知与 HTTP 路由分开维护：见 `event` 模块。
+        crate::event::mount(&ctx)?;
         Ok(())
     }
 }
