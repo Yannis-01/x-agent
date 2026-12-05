@@ -1,0 +1,34 @@
+use super::*;
+
+fn request() -> HeadlessRequest {
+    HeadlessRequest {
+        prompt: "hello".into(),
+        model: Some(("acme".into(), "llm-x".into())),
+        agent: Some("reviewer".into()),
+        permission_mode: Some(HeadlessPermissionMode::Plan),
+        system_prompt: Some("Custom system prompt.".into()),
+        allowed_tools: Some(vec!["Read".into()]),
+        disallowed_tools: vec!["Bash".into()],
+        replay_user_messages: false,
+    }
+}
+
+#[test]
+fn headless_options_use_session_and_run_fields() {
+    let request = request();
+    let session = session_params(&request);
+    assert_eq!(session.agent.as_deref(), Some("reviewer"));
+    assert_eq!(session.model.as_deref(), Some("acme/llm-x"));
+    assert_eq!(session.permission_mode, Some(PermissionMode::Plan));
+
+    let options = agent_options(&request, "session");
+    assert_eq!(options.agent_type, "reviewer");
+    let model = options.model.unwrap();
+    assert_eq!(model.provider, "acme");
+    assert_eq!(model.model, "llm-x");
+    assert_eq!(options.system_prompt, "Custom system prompt.");
+    let policy = options.tool_policy.unwrap();
+    assert_eq!(policy.allow, Some(vec!["Read".into()]));
+    assert_eq!(policy.deny, vec!["Bash".to_owned()]);
+    assert!(options.extras.is_empty());
+}

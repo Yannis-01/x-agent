@@ -4,11 +4,18 @@ use agent_runtime_contracts::execution_and_scheduling::{
     SubmissionOutcome, ToolPolicy,
 };
 use agent_runtime_contracts::services::AgentRuntimeService;
-use codeagent_plugin_cli_headless_commands::{HeadlessOutcome, HeadlessRequest};
+use codeagent_plugin_cli_headless_commands::{
+    HeadlessOutcome, HeadlessRequest, PermissionMode as HeadlessPermissionMode,
+};
+use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, sync::oneshot};
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/tests/headless.rs"]
+mod tests;
 
 /// What the service start hands to the headless run.
 pub(super) struct Hook {
@@ -81,10 +88,9 @@ async fn run_prompt(
     request: &HeadlessRequest,
 ) -> io::Result<HeadlessOutcome> {
     // 每次运行先经会话服务创建新会话，提示词之间互不影响；会话 ID 的生成规则归会话服务。
+    let session_params = session_params(request);
     let created = sessions
-        .call_async(|service, _| async move {
-            service.api.create_session(CreateSessionParams::default()).await
-        })
+        .call_async(|service, _| async move { service.api.create_session(session_params).await })
         .await
         .map_err(|_| io::Error::other("the session service is not available"))?
         .map_err(|error: SessionError| {
@@ -92,19 +98,7 @@ async fn run_prompt(
         })?;
     let session = created.context.session_id;
     // 选项只做转交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
-    let mut options = AgentOptions::new(AgentId::new(session.as_str().to_owned()), "assistant");
-    if let Some((provider, model)) = &request.model {
-        options.model = Some(ModelRef::new(provider.clone(), model.clone()));
-    }
-    if let Some(system_prompt) = &request.system_prompt {
-        options.system_prompt = system_prompt.clone();
-    }
-    if request.allowed_tools.is_some() || !request.disallowed_tools.is_empty() {
-        options.tool_policy = Some(ToolPolicy {
-            allow: request.allowed_tools.clone(),
-            deny: request.disallowed_tools.clone(),
-        });
-    }
+    let options = agent_options(request, session.as_str());
     let submission = RunAgentRequest::new(
         session.clone(),
         Prompt::text(request.prompt.clone()),
@@ -147,6 +141,49 @@ async fn run_prompt(
             failure(&format!("the run was not processed: {reason:?}"))
         }
     })
+}
+
+fn session_params(request: &HeadlessRequest) -> CreateSessionParams {
+    CreateSessionParams {
+        agent: request.agent.clone(),
+        model: request
+            .model
+            .as_ref()
+            .map(|(provider, model)| format!("{provider}/{model}")),
+        permission_mode: request.permission_mode.map(permission_mode),
+        ..Default::default()
+    }
+}
+
+fn permission_mode(mode: HeadlessPermissionMode) -> PermissionMode {
+    match mode {
+        HeadlessPermissionMode::AcceptEdits => PermissionMode::AcceptEdits,
+        HeadlessPermissionMode::BypassPermissions => PermissionMode::BypassPermissions,
+        HeadlessPermissionMode::Default => PermissionMode::Default,
+        HeadlessPermissionMode::DontAsk => PermissionMode::DontAsk,
+        HeadlessPermissionMode::Plan => PermissionMode::Plan,
+        HeadlessPermissionMode::Auto => PermissionMode::Auto,
+    }
+}
+
+fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {
+    let mut options = AgentOptions::new(AgentId::new(session.to_owned()), "assistant");
+    if let Some((provider, model)) = &request.model {
+        options.model = Some(ModelRef::new(provider.clone(), model.clone()));
+    }
+    if let Some(agent) = &request.agent {
+        options.agent_type = agent.clone();
+    }
+    if let Some(system_prompt) = &request.system_prompt {
+        options.system_prompt = system_prompt.clone();
+    }
+    if request.allowed_tools.is_some() || !request.disallowed_tools.is_empty() {
+        options.tool_policy = Some(ToolPolicy {
+            allow: request.allowed_tools.clone(),
+            deny: request.disallowed_tools.clone(),
+        });
+    }
+    options
 }
 
 fn failure(reason: &str) -> HeadlessOutcome {

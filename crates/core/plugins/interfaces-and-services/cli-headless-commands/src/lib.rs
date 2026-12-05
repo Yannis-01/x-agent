@@ -7,4 +7,6 @@ mod port;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, Factory, HeadlessCommandGroupPlugin, HeadlessHostPlugin};
-pub use port::{HeadlessBackend, HeadlessOutcome, HeadlessRequest, HeadlessRun, HeadlessService};
+pub use port::{
+    HeadlessBackend, HeadlessOutcome, HeadlessRequest, HeadlessRun, HeadlessService, PermissionMode,
+};
