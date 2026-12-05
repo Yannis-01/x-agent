@@ -298,16 +298,22 @@ fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value
     let created = created_millis(&message.timestamp);
     match message.role {
         MessageRole::System => None,
-        MessageRole::User | MessageRole::Tool => Some(serde_json::json!({
-            "id": message.id.0,
-            "sessionID": session_id,
-            "role": "user",
-            "time": { "created": created },
-            // user 消息必填的模型、接入方与代理标识没有数据来源，留空。
-            "modelID": "",
-            "providerID": "",
-            "agent": "",
-        })),
+        MessageRole::User | MessageRole::Tool => {
+            let mut info = serde_json::json!({
+                "id": message.id.0,
+                "sessionID": session_id,
+                "role": "user",
+                "time": { "created": created },
+                // user 消息必填的模型、接入方与代理标识没有数据来源，留空。
+                "modelID": "",
+                "providerID": "",
+                "agent": "",
+            });
+            if message.id.0.starts_with("compact-summary-") {
+                info["isCompactSummary"] = serde_json::json!(true);
+            }
+            Some(info)
+        }
         MessageRole::Assistant => {
             let mut info = serde_json::json!({
                 "id": message.id.0,

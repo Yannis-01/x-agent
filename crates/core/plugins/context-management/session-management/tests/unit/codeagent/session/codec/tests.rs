@@ -52,6 +52,18 @@ fn message_round_trips_through_the_transcript_envelope() {
 }
 
 #[test]
+fn compact_summary_message_is_marked_in_the_transcript_entry() {
+    let message = Message {
+        id: MessageId("compact-summary-op-1".into()),
+        ..support::sample_message()
+    };
+    let input = message_entry(&message, Path::new("/w"));
+    assert_eq!(input.is_compact_summary, Some(true));
+    let json = serde_json::to_value(input).unwrap();
+    assert_eq!(json["isCompactSummary"], true);
+}
+
+#[test]
 fn tool_role_is_stored_as_user_type_with_tool_role_in_the_envelope() {
     let tool = support::user_message("msg-9", "x");
     let tool = Message {

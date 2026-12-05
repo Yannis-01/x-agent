@@ -94,12 +94,17 @@ pub fn init_entry(
 
 /// 把 `Message` 编码为转录条目：盘上 `type` 由角色决定，`message` 为投影信封。
 pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
-    transcript_input(
+    let mut entry = transcript_input(
         chain_input(Some(message.uuid.clone()), &message.timestamp, cwd),
         disk_type(message.role),
         None,
         envelope(message),
-    )
+    );
+    // `Message` 本身没有 meta 字段；压缩摘要在转录层用顶层 `isCompactSummary` 标记。
+    if message.id.0.starts_with("compact-summary-") {
+        entry.is_compact_summary = Some(true);
+    }
+    entry
 }
 
 /// 角色对应的盘上 `type`：`Tool` 角色落盘为 `user`，真实角色由信封 `role` 保留。
