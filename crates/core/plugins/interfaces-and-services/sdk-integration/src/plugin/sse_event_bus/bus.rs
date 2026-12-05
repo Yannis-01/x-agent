@@ -98,11 +98,7 @@ impl EventBus {
 
     /// 当前最新事件 ID（快照参考截点与诊断用）。
     pub fn current_event_id(&self) -> String {
-        format!(
-            "evt_{}_{}",
-            self.current_epoch(),
-            self.sequence.load(Ordering::Acquire)
-        )
+        format!("evt_{}", self.sequence.load(Ordering::Acquire))
     }
 
     /// 注册进程内监听器（扩展钩子）。
@@ -177,7 +173,7 @@ impl EventBus {
             .map_err(|_| EventAppendError::SequenceExhausted)?
             + 1;
         let event = ServerEvent {
-            id: format!("evt_{}_{}", self.current_epoch(), sequence),
+            id: format!("evt_{sequence}"),
             sequence,
             event_type: input.event_type,
             session_id: input.session_id,
