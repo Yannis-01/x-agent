@@ -1636,6 +1636,7 @@ version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
  "codeagent-plugin-observability-service",
+"context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",

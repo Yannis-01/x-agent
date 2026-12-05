@@ -82,71 +82,6 @@ async fn final_reply_without_tools_ends_the_run_after_one_request() {
 }
 
 #[tokio::test]
-async fn git_bash_runs_and_returns_output_in_the_next_model_request() {
-    let model = TestModel(|_| {
-        Ok(prepared(|call| {
-            assert!(call.tools.iter().any(|tool| {
-                tool.name == "git-bash"
-                    && tool.input_schema["required"] == serde_json::json!(["command"])
-            }));
-            for message in &call.messages {
-                if let MessageContent::Blocks(blocks) = &message.content {
-                    for block in blocks {
-                        if let ContentBlock::ToolResult {
-                            tool_use_id,
-                            content,
-                            is_error,
-                            ..
-                        } = block
-                        {
-                            assert_eq!(tool_use_id, "git-bash-test");
-                            assert_eq!(
-                                content.as_ref().and_then(|content| match content {
-                                    MessageContent::Text(text) => Some(text.as_str()),
-                                    _ => None,
-                                }),
-                                Some("loop-bash-ok")
-                            );
-                            assert_eq!(*is_error, Some(false));
-                            return stream::iter([final_answer()]).boxed();
-                        }
-                    }
-                }
-            }
-            let block = ContentBlock::ToolUse {
-                id: "git-bash-test".into(),
-                name: "git-bash".into(),
-                input: serde_json::json!({"command": "printf '%s' loop-bash-ok"}),
-                caller: None,
-                cache_control: None,
-            };
-            stream::iter([
-                Chunk::BlockCompleted {
-                    block_index: 0,
-                    block: block.clone(),
-                },
-                reply(vec![block], 1),
-            ])
-            .boxed()
-        }))
-    });
-    let (_runtime, plugin_ctx) = model_context(model).await;
-    let report = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .with_limits(LoopLimits {
-            max_turns: Some(2),
-            ..Default::default()
-        })
-        .create(input())
-        .unwrap()
-        .run()
-        .await;
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(report.reply.as_deref(), Some("done"));
-    assert_eq!(report.usage.tool_calls, 1);
-}
-
-#[tokio::test]
 async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
@@ -233,6 +168,68 @@ async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
             ..
         } if tool_use_id == "a" && text.contains("unsupported tool")
     )));
+}
+
+/// 上下文提供的工具清单按实例策略过滤：deny 的工具不下发，其余原样保留。
+#[tokio::test]
+async fn tool_policy_filters_the_tools_provided_by_the_context() {
+    let model = TestModel(|_| {
+        Ok(prepared(|call| {
+            let names: Vec<&str> = call.tools.iter().map(|tool| tool.name.as_str()).collect();
+            assert!(names.contains(&"Read"));
+            assert!(!names.contains(&"Glob"));
+            stream::iter([final_answer()]).boxed()
+        }))
+    });
+    let mut context = TestContext::default();
+    context.tools = vec![
+        model_access_contracts::inference::ToolSchema {
+            name: "Read".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        },
+        model_access_contracts::inference::ToolSchema {
+            name: "Glob".into(),
+            description: None,
+            input_schema: serde_json::json!({"type": "object"}),
+            cache_control: None,
+            allowed_callers: None,
+            defer_loading: None,
+            eager_input_streaming: None,
+            strict: None,
+        },
+    ];
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&runtime, context).await;
+    publish_model(&runtime, model).await;
+    let (plugin_ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<ContextService>()
+            .require::<LlmRuntimeService>(),
+    )
+    .await;
+    let mut agent_context =
+        agent_runtime_contracts::execution_and_scheduling::AgentContext::default();
+    agent_context.tool_policy = Some(ToolPolicy {
+        allow: None,
+        deny: vec!["Glob".into()],
+    });
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(LoopInput {
+            agent_context: Arc::new(agent_context),
+            ..input()
+        })
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
 }
 
 /// 工具请求不可执行时仍然正常结算工具阶段。

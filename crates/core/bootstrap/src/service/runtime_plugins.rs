@@ -319,12 +319,13 @@ pub(super) async fn mount_context(runtime: &mut BuiltinRuntime, data_dir: &Path)
 /// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
 /// 未配置模型时 Loop 跳过模型请求；退役时由 Cordis 按代次撤销。
 pub(super) async fn mount_v2(
-    runtime: &mut BuiltinRuntime
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
 ) -> io::Result<Arc<AgentRuntimeService>> {
     runtime
         .mount_service::<_, AgentRuntimeService>(
             codeagent_plugin_agent_runtime::AgentRuntimePlugin,
-            (),
+            tool_runtime.map(|handle| handle.authority.clone()),
         )
         .await
 }
@@ -332,8 +333,11 @@ pub(super) async fn mount_v2(
 /// 挂载对话运行时和会话路由。必须在运行时依赖的模型服务发布之后调用：
 /// 运行时把模型服务声明为代次依赖，后发布的模型服务会把它连带回收。
 /// 会话路由在运行时之后挂载，自身不发布服务，随插件代次注册和撤销。
-pub(super) async fn mount_agent_runtime(runtime: &mut BuiltinRuntime) -> io::Result<()> {
-    mount_v2(runtime).await?;
+pub(super) async fn mount_agent_runtime(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+) -> io::Result<()> {
+    mount_v2(runtime, tool_runtime).await?;
     mount_session_controller(runtime).await
 }
 

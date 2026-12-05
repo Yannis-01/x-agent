@@ -13,6 +13,7 @@ use codeagent_plugin_tool_fs::{
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
+use codeagent_plugin_tool_runtime::{ToolCatalogProviderInput, ToolCatalogProviderPlugin};
 use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
     ShellToolConfig, ToolShellConfig, ToolShellPlugin,
@@ -200,6 +201,19 @@ pub(super) async fn mount(
         )
         .await?;
     }
+    // 目录提供方在具体工具之后挂载：它的清单查询在每次请求时发生，
+    // 不缓存注册结果，但退役顺序与工具一致，先于运行时消失。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.catalog",
+        ToolCatalogProviderPlugin,
+        ToolCatalogProviderInput {
+            runtime: Arc::clone(&tools.service),
+            authority: Arc::clone(&tools.authority),
+        },
+    )
+    .await?;
     Ok((ToolAssembly { mounted }, Arc::new(native)))
 }
 

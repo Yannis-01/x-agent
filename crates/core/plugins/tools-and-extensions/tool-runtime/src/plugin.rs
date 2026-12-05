@@ -15,9 +15,11 @@ pub use rewrite::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
 mod runtime;
 pub use runtime::{ToolRuntimeProviderError, ToolRuntimeProviderPlugin};
 
+mod catalog;
 mod gateway;
 mod text_catalog;
 
+pub use catalog::{ToolCatalogProviderInput, ToolCatalogProviderPlugin};
 pub use gateway::{ToolGatewayPlugin, ToolGatewayService};
 pub use text_catalog::{
     TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin, TextToolDefinition, text_tool_name,
@@ -28,7 +30,7 @@ use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Ser
 use std::{convert::Infallible, sync::Arc};
 
 impl Service for ToolCatalog {
-    const NAME: &'static str = "codeagent.tool.catalog";
+    const NAME: &'static str = "codeagent.tool.catalog.text";
 }
 
 /// 发布启动时装配的工具目录，调用方仍负责冒用防护、审批和副作用授权。

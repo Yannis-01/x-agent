@@ -97,6 +97,8 @@ pub async fn loop_context(
 #[derive(Clone, Default)]
 pub struct TestContext {
     events: Arc<Mutex<Vec<&'static str>>>,
+    /// 快照里携带的工具清单；默认为空，需要验证工具过滤时由测试设置。
+    pub tools: Vec<model_access_contracts::inference::ToolSchema>,
 }
 
 impl TestContext {
@@ -160,7 +162,7 @@ impl ContextContextApi for TestContext {
                     cache_control: None,
                 }],
                 messages: Vec::new(),
-                tools: Vec::new(),
+                tools: self.tools.clone(),
             })
         })
     }
