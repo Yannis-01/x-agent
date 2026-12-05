@@ -1,10 +1,13 @@
-//! 提示词命令资产的 HTTP 边界，与 `core-openapi/src/v1/command` 中的
-//! OpenAPI 契约对齐：
+//! 提示词命令资产的 HTTP 边界，与 `core-openapi/src/v1/command` 和 `v2/command`
+//! 中的 OpenAPI 契约对齐：
 //!
-//! GET    /api/v1/command          列出已安装命令
-//! GET    /api/v1/commands      已安装 + 市场（市场暂为空）
-//! GET    /api/v1/command/{name}   单个命令的元数据
-//! DELETE /api/v1/command/{name}   删除底层文件
+//! GET    /api/v{1,2}/command                  列出已安装命令
+//! GET    /api/v1/commands                     已安装 + 市场（市场暂为空）
+//! GET    /api/v1/command/{name}               单个命令的元数据
+//! DELETE /api/v1/command/{name}               删除底层文件
+//! GET    /api/v2/command/all                  v2 的全部命令，直接返回数组
+//! GET    /api/v2/command/{commandId}/detail   v2 的命令详情
+//! DELETE /api/v2/command/{commandId}          v2 的删除，回执带文件位置
 //!
 //! 嵌套资产的 `name` 可以使用 `namespace:command` 形式。
 
@@ -15,8 +18,13 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use core_wire::requests::command::CommandListQuery;
+use core_wire::requests::command::{
+    CommandDetailPath, CommandDetailQuery,
+    CommandDetailQueryScope, CommandDeletePath, CommandDeleteQuery, CommandDeleteQueryScope,
+    CommandListAllQuery, CommandListQuery,
+};
 use core_wire::responses::command::{
+    CommandDeleteResponse, CommandDetailData, CommandDetailResponse,
     CommandInfo, CommandInfoScope, CommandInfoSource, CommandInfoType,
 };
 use extension_management_contracts::extensions::{CommandAllResponse, CommandRemoveResponse};
@@ -189,6 +197,105 @@ pub(crate) async fn delete(
         .into_response(),
         // 目录里已经没有这个命令：如实报告未删除，不回执成功。
         Ok(false) => extension_error(ExtensionError::NotFound(name)),
+        Err(error) => extension_error(error),
+    }
+}
+
+/// `GET /api/v2/command/all`：v2 的全部命令。契约的回执是数组本身，没有
+/// v1 那层 `{ commands, market_commands }` 包装。
+pub(crate) async fn list_all_v2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Query(_query): Query<CommandListAllQuery>,
+) -> Response {
+    if require_read(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    let Some(service) = state.managed_commands.clone() else {
+        return unavailable();
+    };
+    let commands = match service.list() {
+        Ok(value) => value,
+        Err(error) => return extension_error(error),
+    };
+    let items: Vec<CommandInfo> = commands
+        .iter()
+        .map(|c| info(&c.name, &c.description, c.scope, &c.path))
+        .collect();
+    Json(items).into_response()
+}
+
+/// `GET /api/v2/command/{commandId}/detail`：v2 的命令详情，只返回元数据。
+/// 契约把回执定义为可空：命令不存在时返回 `null`。
+pub(crate) async fn detail_v2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(path): Path<CommandDetailPath>,
+    Query(query): Query<CommandDetailQuery>,
+) -> Response {
+    if require_read(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    let Some(service) = state.managed_commands.clone() else {
+        return unavailable();
+    };
+    let wanted = query.scope.map(|scope| match scope {
+        CommandDetailQueryScope::User => ExtensionScope::User,
+        CommandDetailQueryScope::Project => ExtensionScope::Project,
+    });
+    let command = match service.get(&path.command_id) {
+        Ok(value) => value,
+        Err(ExtensionError::NotFound(_)) => return Json(CommandDetailResponse::None).into_response(),
+        Err(error) => return extension_error(error),
+    };
+    if wanted.is_some_and(|scope| scope != command.summary.scope) {
+        return Json(CommandDetailResponse::None).into_response();
+    }
+    Json(CommandDetailResponse::Some(CommandDetailData {
+        command_id: command.summary.name.clone(),
+        location: command.summary.path.clone(),
+        description: Some(command.summary.description.clone()),
+        version: None,
+    }))
+    .into_response()
+}
+
+/// `DELETE /api/v2/command/{commandId}`：v2 的删除。与 v1 一样由目录使用
+/// 磁盘上的原生路径删除；回执里带上被删除文件的位置。
+pub(crate) async fn delete_v2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(path): Path<CommandDeletePath>,
+    Query(query): Query<CommandDeleteQuery>,
+) -> Response {
+    // 删除属于写操作：要求 write 作用域的 token。
+    if state
+        .identify(&headers, crate::device_credentials::TokenScope::Write)
+        .is_none()
+    {
+        return unauthorized();
+    }
+    let Some(service) = state.managed_commands.clone() else {
+        return unavailable();
+    };
+    let wanted = query.scope.map(|scope| match scope {
+        CommandDeleteQueryScope::User => ExtensionScope::User,
+        CommandDeleteQueryScope::Project => ExtensionScope::Project,
+    });
+    let command = match service.get(&path.command_id) {
+        Ok(value) => value,
+        Err(error) => return extension_error(error),
+    };
+    if wanted.is_some_and(|scope| scope != command.summary.scope) {
+        return extension_error(ExtensionError::NotFound(path.command_id));
+    }
+    match service.remove(&path.command_id) {
+        Ok(true) => Json(CommandDeleteResponse {
+            path: command.summary.path.clone(),
+        })
+        .into_response(),
+        // 目录里已经没有这个命令：如实报告未删除，不回执成功。
+        Ok(false) => extension_error(ExtensionError::NotFound(path.command_id)),
         Err(error) => extension_error(error),
     }
 }

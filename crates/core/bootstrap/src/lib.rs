@@ -213,18 +213,30 @@ fn router_with_transport(
         .route("/api/v1/skill/disable", post(skills::disable))
         .route("/api/v1/skill", delete(skills::delete))
         .route("/api/v1/skill/validate", post(skills::validate))
-        .route("/api/v1/skill/add", post(skills::add))
         // The v2 contract declares the same skill and command operations under
         // `/api/v2`. Clients whose SDK was generated from it call these paths.
         .route("/api/v2/skill", get(skills::list))
         .route("/api/v2/skill", delete(skills::delete))
-        .route("/api/v2/skill/add", post(skills::add))
         .route("/api/v2/skill/exists", get(skills::exists))
         .route("/api/v2/skill/enable", post(skills::enable))
         .route("/api/v2/skill/disable", post(skills::disable))
         .route("/api/v2/skill/validate", post(skills::validate))
         .route("/api/v2/command", get(commands::list))
         .route("/api/v1/command", get(commands::list))
+        // v2 declares the remaining command operations under `/api/v2/command`
+        // as well. The static `all` segment is matched before the
+        // `{commandId}` capture, so a command literally named `all` is reached
+        // through its v1 path.
+        .route("/api/v2/command/all", get(commands::list_all_v2))
+        .route(
+            "/api/v2/command/{commandId}/detail",
+            get(commands::detail_v2),
+        )
+        .route(
+            "/api/v2/command/{commandId}",
+            delete(commands::delete_v2),
+        )
+        .route("/api/v2/skill/{name}", get(skills::detail_v2))
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
         .route("/api/v1/commands", get(commands::list_all))
@@ -235,6 +247,13 @@ fn router_with_transport(
         .route("/api/v1/slash-command", get(slash_commands::list_commands))
         .route(
             "/api/v1/slash-command/execute",
+            post(slash_commands::execute_command),
+        )
+        // The v2 contract declares no slash-command operation; the same two
+        // handlers answer under `/api/v2` so that a v2-only client is served.
+        .route("/api/v2/slash-command", get(slash_commands::list_commands))
+        .route(
+            "/api/v2/slash-command/execute",
             post(slash_commands::execute_command),
         )
         // Clients send a `/name arguments` line the user typed to the session
