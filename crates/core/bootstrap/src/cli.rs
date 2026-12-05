@@ -745,10 +745,12 @@ async fn run_service(
     let halted = match headless {
         Some(hook) => {
             // 无头模式只借用已装配的运行时提交一次对话，结束后由它触发停机。
+            // 运行时在模型服务发布之后才挂载，因此这里只传上下文，运行前现取服务。
             let (halt, halted) = tokio::sync::oneshot::channel();
-            let runtime = service.agent_runtime()?;
+            let sessions = service.session_service()?;
+            let context = service.cordis_context();
             let address = service.local_addr()?;
-            tokio::spawn(headless::drive(runtime, address, hook, halt));
+            tokio::spawn(headless::drive(sessions, context, address, hook, halt));
             Some(halted)
         }
         None => None,

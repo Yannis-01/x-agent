@@ -501,9 +501,7 @@ impl LocalService {
                     plugins.feature_flags.map_or_else(FeatureFlagStartup::default, |factory| factory()),
                 )
                 .await?;
-                // 持久 Turn 由 V1 内核直接执行；V2 Runtime 的 HTTP 入口由 session-controller 插件注册。
-                runtime_plugins::mount_v2(&mut runtime).await?;
-                runtime_plugins::mount_session_controller(&mut runtime).await?;
+                // 持久 Turn 由 V1 内核直接执行；V2 Runtime 在模型服务发布之后由各服务入口挂载。
                 let devices = runtime
                     .mount_service::<_, crate::device_credentials::DeviceCredentials>(
                         crate::device_credentials::DeviceCredentialsPlugin,
