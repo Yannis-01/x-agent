@@ -3,10 +3,9 @@ use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId, AgentOptions, ModelRef, Prompt, RunAgentRequest, SubmissionOutcome,
     ToolPolicy,
 };
-use agent_runtime_contracts::services::AgentRuntimeService;
-use codeagent_plugin_cli_headless_commands::{HeadlessOutcome, HeadlessRequest};
+use codeagent_plugin_cli_headless_commands::{HeadlessOutcome, HeadlessRequest, RuntimeCapture};
 use core_contracts::SessionId;
-use std::{io, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, sync::oneshot};
 
 /// What the service start hands to the headless run.
@@ -18,13 +17,13 @@ pub(super) struct Hook {
 /// Waits until the service accepts connections, runs the prompt and reports the outcome.
 /// The outcome is reported first; the halt signal then lets the service shut down.
 pub(super) async fn drive(
-    runtime: Arc<AgentRuntimeService>,
+    capture: RuntimeCapture,
     address: SocketAddr,
     hook: Hook,
     halt: oneshot::Sender<()>,
 ) {
     let outcome = match wait_for_listener(address).await {
-        Ok(()) => run_prompt(&runtime, &hook.request).await,
+        Ok(()) => run_prompt(&capture, &hook.request).await,
         Err(error) => Err(error),
     };
     let _ = hook.done.send(outcome);
@@ -47,11 +46,11 @@ async fn wait_for_listener(address: SocketAddr) -> io::Result<()> {
 }
 
 async fn run_prompt(
-    runtime: &AgentRuntimeService,
+    capture: &RuntimeCapture,
     request: &HeadlessRequest,
 ) -> io::Result<HeadlessOutcome> {
     // 每次运行使用新的会话，提示词之间互不影响。
-    let session = format!("headless-{}", random_suffix()?);
+    let session = new_session_id()?;
     // 选项只做转交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
     let mut options = AgentOptions::new(AgentId::new(session.clone()), "assistant");
     if let Some((provider, model)) = &request.model {
@@ -72,11 +71,27 @@ async fn run_prompt(
         Prompt::text(request.prompt.clone()),
         options,
     );
-    let receipt = runtime
-        .api
-        .run_agent(submission)
-        .await
-        .map_err(|error: AgentError| io::Error::other(error.to_string()))?;
+    // 服务刚监听时运行时会随模型服务重启一次；遇上一代正在关闭就等下一代开放后重试。
+    let deadline = Duration::from_secs(30);
+    let started = std::time::Instant::now();
+    let receipt = loop {
+        let result = match capture.open() {
+            Some(runtime) => runtime.api.run_agent(submission.clone()).await,
+            None => Err(AgentError::RuntimeClosed),
+        };
+        match result {
+            Ok(receipt) => break receipt,
+            Err(AgentError::RuntimeClosed) if started.elapsed() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => {
+                return Err(io::Error::other(error.to_string()));
+            }
+        }
+    };
+    let runtime = capture
+        .open()
+        .ok_or_else(|| io::Error::other("the agent runtime closed before the run finished"))?;
     let report = runtime
         .api
         .wait_submission(&session_id, &receipt.submission_id)
@@ -113,8 +128,18 @@ fn failure(reason: &str) -> HeadlessOutcome {
     }
 }
 
-fn random_suffix() -> io::Result<String> {
+/// 会话 ID 必须是 UUID 形状，会话管理模块按此校验后才登记会话记录后端。
+fn new_session_id() -> io::Result<String> {
     let mut bytes = [0u8; 16];
     getrandom::fill(&mut bytes).map_err(io::Error::other)?;
-    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    let hex: Vec<String> = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
+    let group = |range: std::ops::Range<usize>| hex[range].concat();
+    Ok(format!(
+        "{}-{}-{}-{}-{}",
+        group(0..4),
+        group(4..6),
+        group(6..8),
+        group(8..10),
+        group(10..16)
+    ))
 }

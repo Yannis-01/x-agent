@@ -1,6 +1,13 @@
 //! What the headless command asks of the host, and the service slot that carries it.
+use agent_runtime_contracts::execution_and_scheduling::RuntimeLifecycle;
+use agent_runtime_contracts::services::AgentRuntimeService;
 use cordis_plugin_sdk::Service;
-use std::{future::Future, io, pin::Pin, sync::Arc};
+use std::{
+    future::Future,
+    io,
+    pin::Pin,
+    sync::{Arc, RwLock},
+};
 
 /// One headless run, after its options were checked.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -59,4 +66,29 @@ impl HeadlessService {
 
 impl Service for HeadlessService {
     const NAME: &'static str = "codeagent.cli.headless-run";
+}
+
+/// Remembers the agent runtime of the current plugin generation.
+///
+/// The service replaces its model catalog when it starts listening, and the agent
+/// runtime restarts with it. A component that requires the runtime is restarted as
+/// well, so what this records is always the generation that is accepting work.
+#[derive(Clone, Default)]
+pub struct RuntimeCapture(Arc<RwLock<Option<Arc<AgentRuntimeService>>>>);
+
+impl RuntimeCapture {
+    /// The runtime recorded most recently, when its generation still accepts work.
+    pub fn open(&self) -> Option<Arc<AgentRuntimeService>> {
+        self.0
+            .read()
+            .ok()
+            .and_then(|slot| slot.clone())
+            .filter(|runtime| runtime.api.lifecycle() == RuntimeLifecycle::Open)
+    }
+
+    pub(crate) fn record(&self, runtime: Arc<AgentRuntimeService>) {
+        if let Ok(mut slot) = self.0.write() {
+            *slot = Some(runtime);
+        }
+    }
 }

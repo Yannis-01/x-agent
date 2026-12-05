@@ -8,7 +8,8 @@ use cmdline_contracts::{
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::json;
 
-use crate::{HeadlessBackend, HeadlessRequest, HeadlessService};
+use crate::{HeadlessBackend, HeadlessRequest, HeadlessService, RuntimeCapture};
+use agent_runtime_contracts::services::AgentRuntimeService;
 
 mod factory;
 pub use factory::{Activation, Factory};
@@ -47,6 +48,39 @@ impl Plugin for HeadlessHostPlugin {
     async fn apply(&self, ctx: PluginRunContext, backend: &Self::Input) -> io::Result<()> {
         ctx.provide(Arc::new(HeadlessService::shared(backend.clone())))
             .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// Records the current agent runtime for the headless command.
+///
+/// Requiring the runtime makes this component restart whenever the runtime is
+/// republished, so the recorded generation never goes stale.
+pub struct RuntimeCapturePlugin;
+
+impl Plugin for RuntimeCapturePlugin {
+    type Config = RuntimeCapture;
+    type Input = RuntimeCapture;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "codeagent.cli.headless-runtime-capture"
+    }
+
+    fn prepare(&self, capture: RuntimeCapture) -> Result<Self::Input, Infallible> {
+        Ok(capture)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none().require::<AgentRuntimeService>()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, capture: &Self::Input) -> io::Result<()> {
+        let runtime = ctx
+            .service_snapshot::<AgentRuntimeService>()
+            .map_err(io::Error::other)?;
+        capture.record(runtime);
         Ok(())
     }
 }

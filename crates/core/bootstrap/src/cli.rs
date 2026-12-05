@@ -1,10 +1,10 @@
 //! 单用户回环服务的命令行启动入口。
 
 pub use crate::service::FeatureFlagStartup;
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use crate::service::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_custom::CustomModelConfig;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::{
@@ -21,6 +21,8 @@ mod checkpoint_key;
 mod command_host;
 #[path = "cli/headless.rs"]
 mod headless;
+use codeagent_plugin_cli_headless_commands::{RuntimeCapture, RuntimeCapturePlugin};
+use core_contracts::PluginId;
 #[path = "cli/install_plugin.rs"]
 mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
@@ -746,9 +748,17 @@ async fn run_service(
         Some(hook) => {
             // 无头模式只借用已装配的运行时提交一次对话，结束后由它触发停机。
             let (halt, halted) = tokio::sync::oneshot::channel();
-            let runtime = service.agent_runtime()?;
+            // 服务开始监听时会重新发布对话 Runtime；由跟随其重启的组件记录最新的一份。
+            let capture = RuntimeCapture::default();
+            service
+                .mount_plugin(
+                    PluginId::from("cli_headless_commands.runtime_capture"),
+                    RuntimeCapturePlugin,
+                    capture.clone(),
+                )
+                .await?;
             let address = service.local_addr()?;
-            tokio::spawn(headless::drive(runtime, address, hook, halt));
+            tokio::spawn(headless::drive(capture, address, hook, halt));
             Some(halted)
         }
         None => None,
