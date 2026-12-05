@@ -87,7 +87,6 @@ async fn complete_with_runtime(
             cache_control: None,
         }],
         tools: Vec::new(),
-        params: Default::default(),
         metadata: Default::default(),
         purpose: CallPurpose::AutoClassifier,
         budget: None,
