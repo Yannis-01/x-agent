@@ -163,35 +163,6 @@ impl SkillProvider for FileSystemSkillProvider {
         }
     }
 
-    /// 新建一个目录形式的空技能 `<name>/SKILL.md`，带最小的 frontmatter，
-    /// 正文留待补充。同名技能（目录形式或单文件形式）已经存在时，只有允许
-    /// 覆盖才替换它，否则什么都不写。
-    fn add(&self, name: &str, overwrite: bool) -> Result<bool, ExtensionError> {
-        validate_skill_name(name)
-            .map_err(|error| ExtensionError::Invalid(name.to_owned(), error.to_string()))?;
-        let directory = self.root.join(name);
-        let file = directory.join("SKILL.md");
-        let single_file = self.root.join(format!("{name}.md"));
-        if (file.is_file() || single_file.is_file()) && !overwrite {
-            return Ok(false);
-        }
-        let unavailable = |error: std::io::Error| {
-            ExtensionError::Unavailable(format!(
-                "skill file could not be written: {}",
-                error.kind()
-            ))
-        };
-        // 覆盖时先清掉原有的一份，目录形式连目录一起清，避免留下旧文件。
-        for stale in [&directory, &single_file] {
-            if stale.exists() {
-                remove_any(stale).map_err(unavailable)?;
-            }
-        }
-        fs::create_dir_all(&directory).map_err(unavailable)?;
-        fs::write(&file, empty_skill(name)).map_err(unavailable)?;
-        Ok(true)
-    }
-
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
         let skill = self
             .scan()
@@ -473,31 +444,6 @@ impl SkillCatalogBackend for SkillCatalog {
         Err(ExtensionError::NotFound(name.to_owned()))
     }
 
-    fn add_in_scope(
-        &self,
-        name: &str,
-        scope: ExtensionScope,
-        overwrite: bool,
-    ) -> Result<bool, ExtensionError> {
-        // 与删除一样，退役的目录不再新建文件。
-        if self.is_retired()? {
-            return Err(ExtensionError::Unavailable(
-                "skill catalogue is retired".to_owned(),
-            ));
-        }
-        // 新建交给挂在该作用域上的来源完成，不做同名裁决。
-        let providers = self.provider_snapshot()?;
-        for (_, provider) in &providers {
-            if provider.scope() != scope {
-                continue;
-            }
-            return provider.add(name, overwrite);
-        }
-        Err(ExtensionError::Unsupported(format!(
-            "no skill source is mounted for the {scope} scope"
-        )))
-    }
-
     fn load(&self, name: &str) -> Result<String, ExtensionError> {
         if !self.enabled(name)? {
             return Err(ExtensionError::Disabled(name.to_owned()));
@@ -683,14 +629,6 @@ fn remove_any(target: &Path) -> std::io::Result<bool> {
         std::fs::remove_file(target)
     }?;
     Ok(true)
-}
-
-/// 新建技能时写入的初始文件：只带名称和一行占位说明，正文留待补充。
-fn empty_skill(name: &str) -> String {
-    format!(
-        "---\nname: {name}\ndescription: Describe what this skill does.\n---\n\n\
-         Replace this text with the instructions to follow when the skill is used.\n"
-    )
 }
 
 fn first_line(content: &str) -> String {
