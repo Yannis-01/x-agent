@@ -109,23 +109,3 @@ subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
-
-# Local checkout for master1204 development.
-[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]
-agent-runtime-contracts = { path = "../CodeAgentContracts/crates/agent-runtime-contracts" }
-authorization-and-approval-contracts = { path = "../CodeAgentContracts/crates/authorization-and-approval-contracts" }
-background-jobs-contracts = { path = "../CodeAgentContracts/crates/background-jobs-contracts" }
-configuration-and-feature-flags-contracts = { path = "../CodeAgentContracts/crates/configuration-and-feature-flags-contracts" }
-context-management-contracts = { path = "../CodeAgentContracts/crates/context-management-contracts" }
-core-contracts = { path = "../CodeAgentContracts/crates/core-contracts" }
-core-domain-events = { path = "../CodeAgentContracts/crates/core-domain-events" }
-core-proto = { path = "../CodeAgentContracts/crates/core-proto" }
-core-wire = { path = "../CodeAgentContracts/crates/core-wire" }
-fs-contracts = { path = "../CodeAgentContracts/crates/fs-contracts" }
-identity-and-credentials-contracts = { path = "../CodeAgentContracts/crates/identity-and-credentials-contracts" }
-model-access-contracts = { path = "../CodeAgentContracts/crates/model-access-contracts" }
-observability-service-contracts = { path = "../CodeAgentContracts/crates/observability-service-contracts" }
-plugin-framework-contracts = { path = "../CodeAgentContracts/crates/plugin-framework-contracts" }
-sdk-integration-contracts = { path = "../CodeAgentContracts/crates/sdk-integration-contracts" }
-storage-contracts = { path = "../CodeAgentContracts/crates/storage-contracts" }
-tool-execution-contracts = { path = "../CodeAgentContracts/crates/tool-execution-contracts" }
