@@ -750,6 +750,28 @@ async fn model_declared_context_window_prevents_auto_compaction() {
 }
 
 #[tokio::test]
+async fn lowering_model_declared_window_triggers_auto_compaction() {
+    let harness = harness(config(), 90_000, 200_000, FakeResult::Success).await;
+    mount_window_model(&harness.root, 80_000).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    assert_eq!(
+        harness.compact.requests().len(),
+        1,
+        "90k tokens must trigger against an 80k model window"
+    );
+    assert_eq!(harness.started.lock().unwrap().len(), 1);
+    assert_eq!(harness.deltas.lock().unwrap().len(), 1);
+    assert_eq!(harness.ended.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
 async fn failed_compaction_reports_the_engine_error_in_the_ended_event() {
     let harness = harness(config(), 190_000, 200_000, FakeResult::Failed).await;
     let session = SessionId::from("s");

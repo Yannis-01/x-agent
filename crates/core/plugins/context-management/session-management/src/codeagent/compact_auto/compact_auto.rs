@@ -37,7 +37,6 @@ use super::config::{
     AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact, token_warning_state,
 };
 use super::state::AutoCompactTrackingState;
-use crate::codeagent::context_token_meter::ModelWindowCache;
 
 const LOG_TARGET: &str = "codeagent_compact_auto";
 /// 单次自动压缩的截止时间。
@@ -73,11 +72,6 @@ impl CompactAuto {
     /// 轮次开始处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
     async fn on_turn_start(&self, payload: AutoTurnStart) {
         let model_window = self.query_model_context_window(&payload).await;
-        if let Some(window) = model_window {
-            if let Ok(cache) = self.run.get::<ModelWindowCache>() {
-                let _ = cache.call(|cache, _| cache.set(&payload.model, window));
-            }
-        }
         let Some((tokens, window)) = self.measure(&payload, model_window) else {
             return;
         };

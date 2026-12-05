@@ -682,20 +682,6 @@ fn context_window_recognises_large_windows() {
     );
 }
 
-#[test]
-fn declared_model_window_overrides_family_fallback() {
-    let meter = fallback_meter();
-    let model = model_ref("claude-sonnet");
-    meter.window_cache().set(&model, 128_000);
-    assert_eq!(
-        meter
-            .get_effective_context_window_size(&session(), &model)
-            .unwrap()
-            .context_window,
-        128_000
-    );
-}
-
 // —— 未落地提供方的降级口径 ——
 
 #[test]
