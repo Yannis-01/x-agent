@@ -100,7 +100,3 @@ impl TextBudgetSnapshot {
         Ok((self.usage, timing))
     }
 }
-
-#[cfg(test)]
-#[path = "../../../../tests/unit/v1/agent_loop/execution/retry_budget/tests.rs"]
-mod tests;

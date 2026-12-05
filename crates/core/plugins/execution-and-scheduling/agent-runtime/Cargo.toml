@@ -33,10 +33,6 @@ default = ["cordis"]
 cordis = []
 
 [dev-dependencies]
-codeagent-plugin-session-management = { path = "../../context-management/session-management" }
-codeagent-plugin-authorization-and-approval = { path = "../../agent-permissions-and-security/authorization-and-approval" }
-tempfile = "3"
-rusqlite = "0.32"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 

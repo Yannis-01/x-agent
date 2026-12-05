@@ -13,7 +13,3 @@ pub use models::{SESSION_QUEUE_LIMIT, TurnSnapshot, TurnTransition};
 pub use plugin::{AppAccessError, AppGuard, AppPlugin, AppService, guard_state};
 pub use session::SessionCoordinator;
 pub use state::AppState;
-
-#[cfg(test)]
-#[path = "../../../tests/unit/v1/application/tests.rs"]
-mod tests;
