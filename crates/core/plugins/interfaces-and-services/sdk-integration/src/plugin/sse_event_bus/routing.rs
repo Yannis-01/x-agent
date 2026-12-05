@@ -11,7 +11,7 @@ use core_contracts::sse_event::ServerEvent;
 /// 前半段为 v1 出口兼容契约的全集（20 个，不可收缩——SDK 转换层无法凭空补出
 /// 服务端未放行的全局事件）；后半段为本系统新增的会话生命周期类型（只增不减）。
 /// 尚未实现的类型（team.*/plugin.*/mcp.* 等）不会出现，出现即直通。
-pub const GLOBAL_EVENT_TYPES: [&str; 28] = [
+pub const GLOBAL_EVENT_TYPES: [&str; 29] = [
     // v1 出口兼容契约全集（原样保留）
     "team.member.status.changed",
     "team.member.mode.changed",
@@ -39,6 +39,7 @@ pub const GLOBAL_EVENT_TYPES: [&str; 28] = [
     "session.archived",
     "session.restored",
     "session.deleted",
+    "session.next.deleted",
     "permission.replied",
     "permission.mode_changed",
     // 工作区级的规则更新没有会话，只能从全局事件流收到。

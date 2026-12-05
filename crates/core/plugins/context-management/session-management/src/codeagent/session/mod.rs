@@ -2,7 +2,8 @@
 //!
 //! 消费的服务：`TranscriptService`（转录读写与落盘）、`SessionMetaService`（元数据读取）。
 //! 发布的事件：`session/created`（**仅新建**登记完成；恢复不重发）、`session/state-restored`
-//! （转录恢复后、SessionStart hook 之前）、`session/closed`（dispose 完成）、
+//! （转录恢复后、SessionStart hook 之前）、`session/next/closed`（dispose 完成）、
+//! `session/next/deleted`（删除完成）、
 //! `message/created`（追加成功的消息，每条一次）与 `message/removed`（被删除或回退移除的
 //! 消息，每条一次）；出口是
 //! [`events::SessionEventSink`] 端口，由 Cordis 适配器转发到事件总线。登记进注册表的会话

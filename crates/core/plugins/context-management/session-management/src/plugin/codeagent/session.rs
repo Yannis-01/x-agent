@@ -4,8 +4,10 @@
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 提供服务实例；
 //! 调用方只依赖 `core-services` 即可按 `SessionService::NAME` 解析，不需要依赖本插件。
 //!
-//! 事件接线：`session/created` / `session/state-restored` / `session/closed` / `message/created` /
-//! `message/removed` 由 [`CordisEventSink`] 经 `ctx.emit` 发布，`session-meta` 等订阅方按需回填。
+//! 事件接线：`session/created` / `session/state-restored` / `session/next/closed` /
+//! `message/created` / `message/removed` 由 [`CordisEventSink`] 经 `ctx.emit` 发布，`session-meta`
+//! 等订阅方按需回填；`session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在删除
+//! 返回前等待订阅方完成。
 
 use std::convert::Infallible;
 use std::sync::Arc;
@@ -13,13 +15,15 @@ use std::sync::Arc;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
+use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
-    MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionMetaService,
-    SessionService, SessionStateRestoredEvent,
+    MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
+    SessionMetaService, SessionService, SessionStateRestoredEvent,
 };
 use context_management_contracts::session::session::{
-    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
 use context_management_contracts::transcript::service::TranscriptService;
@@ -126,5 +130,19 @@ impl SessionEventSink for CordisEventSink {
 
     fn message_removed(&self, payload: MessageRemovedPayload) {
         self.emit::<MessageRemovedEvent>(payload);
+    }
+
+    fn deleted<'a>(&'a self, payload: SessionDeletedPayload) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            // 通知型事件没有决策：等全部订阅方执行完成再返回删除结果；失败只记 warn。
+            if let Err(error) = self.ctx.parallel::<SessionDeletedEvent>(payload).await {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    event = SessionDeletedEvent::NAME,
+                    error = %error,
+                    "session_event_emit_failed"
+                );
+            }
+        })
     }
 }

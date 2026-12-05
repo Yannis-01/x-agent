@@ -47,7 +47,7 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 mod storage;
@@ -1133,38 +1133,71 @@ const LOCAL_OWNER: &str = "local-user";
 /// 只登记到会话服务的会话：组合根没有从存储层得到的登记数据。
 ///
 /// 会话插件在会话登记和恢复时发布的事件带会话的工作目录和创建时刻，记在这里，供这个会话
-/// 之后的消息、标题变更和关闭事件使用；关闭时移除。
+/// 之后的消息、标题变更、关闭和删除事件使用。
 #[derive(Default)]
 struct ServiceSessions(Mutex<HashMap<String, ServiceSession>>);
+
+/// 关闭后保留会话路由信息的时长。
+///
+/// 删除请求在同一个调用里先关闭会话、再移除数据、最后发布 `session/next/deleted`，所以关闭后不
+/// 立即丢弃路由，删除通知还要用它。超过窗口的关闭会话在下一次登记或关闭时清理，避免长时间
+/// 运行后无限积累。
+const CLOSED_SESSION_RETENTION: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 struct ServiceSession {
     cwd: PathBuf,
     /// 创建时刻，Unix 毫秒。
     created_at: f64,
+    /// 关闭时刻；`None` 表示会话仍打开。关闭后不立即丢弃：删除通知还要用这条路由。
+    closed_at: Option<Instant>,
+}
+
+impl ServiceSession {
+    fn expired(&self) -> bool {
+        self.closed_at
+            .is_some_and(|closed_at| closed_at.elapsed() >= CLOSED_SESSION_RETENTION)
+    }
 }
 
 impl ServiceSessions {
     fn get(&self, session_id: &str) -> Option<ServiceSession> {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .get(session_id)
-            .cloned()
+        self.with(|sessions| {
+            sessions.retain(|_, session| !session.expired());
+            sessions.get(session_id).cloned()
+        })
     }
 
     fn insert(&self, session_id: &str, session: ServiceSession) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .insert(session_id.to_owned(), session);
+        self.with(|sessions| {
+            sessions.retain(|_, session| !session.expired());
+            sessions.insert(session_id.to_owned(), session);
+        });
+    }
+
+    /// 会话关闭：保留它的路由，直到删除通知用完或过了保留窗口。
+    fn close(&self, session_id: &str) {
+        self.with(|sessions| {
+            sessions.retain(|_, session| !session.expired());
+            if let Some(session) = sessions.get_mut(session_id) {
+                session.closed_at = Some(Instant::now());
+            }
+        });
     }
 
     fn remove(&self, session_id: &str) {
-        self.0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .remove(session_id);
+        self.with(|sessions| {
+            sessions.remove(session_id);
+        });
+    }
+
+    fn with<R>(&self, update: impl FnOnce(&mut HashMap<String, ServiceSession>) -> R) -> R {
+        update(
+            &mut *self
+                .0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 }
 
@@ -1173,15 +1206,19 @@ impl ServiceSessions {
 ///
 /// 这些事件只属于一个会话，不进入全局事件流。`session.created` 只在会话插件创建会话时产生，
 /// 标题取创建请求里的 `title`。恢复已有会话不产生通知，只记下它的工作目录和创建时刻，供它
-/// 之后的标题变更、消息和关闭事件路由。`session.closed` 在 `core-wire` 里没有对应的定义，只带
-/// 会话 ID。
+/// 之后的标题变更、消息和关闭事件路由。
+///
+/// 会话关闭（`session/next/closed`）映射为对外 `session.deleted`：关闭后会话不再可用，沿用
+/// 它兼容既有客户端。会话删除（`session/next/deleted`）映射为 `session.next.deleted`。
+/// 两者都只带会话 ID：删除生效后不再有会话信息可回读，这与删除事务产生的最小删除通知一致。
 fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use context_management_contracts::session::Message;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
-        MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionStateRestoredEvent,
+        MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
+        SessionStateRestoredEvent,
     };
 
     let service_sessions = Arc::new(ServiceSessions::default());
@@ -1282,6 +1319,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                 ServiceSession {
                     cwd: payload.cwd.clone(),
                     created_at: now_ms(),
+                    closed_at: None,
                 },
             );
             // 标题取创建请求里的 `title`，没有给出时用默认标题；随后的标题变更由
@@ -1315,6 +1353,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     ServiceSession {
                         cwd: payload.cwd.clone(),
                         created_at,
+                        closed_at: None,
                     },
                 );
                 None
@@ -1329,7 +1368,25 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
             let notification = identified(
                 &store,
                 &sessions,
-                "session.closed",
+                // 关闭后会话不再可用：对外沿用 `session.deleted`，兼容既有客户端。
+                "session.deleted",
+                payload.session_id.as_str(),
+            );
+            // 不立即丢弃路由：同一个删除调用紧接着发布 `session/next/deleted`，还要用这条登记。
+            sessions.close(payload.session_id.as_str());
+            notification
+        })
+        .into()
+    };
+    let deleted = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<SessionDeletedEvent>::new("session_deleted", None, move |payload| {
+            // 删除已生效，之后不会再有这个会话的事件：通知先取路由，再丢弃登记。
+            let notification = identified(
+                &store,
+                &sessions,
+                "session.next.deleted",
                 payload.session_id.as_str(),
             );
             sessions.remove(payload.session_id.as_str());
@@ -1390,6 +1447,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         created,
         restored,
         closed,
+        deleted,
         message_created,
         message_removed,
         meta_updated,

@@ -11,7 +11,7 @@
 //! 内部 hook：`session-meta/create` / `pre/session-meta-change` / `post/session-meta-change` /
 //! `session-meta/resume`，不作为公共事件协议。
 //! 订阅的事件：`session/created`（**仅新建**时触发 create hook）、`session/state-restored`
-//! （校验 cache 并补 replay/重建，不重跑初值 hook）、`session/closed`（在会话写锁内标记关闭
+//! （校验 cache 并补 replay/重建，不重跑初值 hook）、`session/next/closed`（在会话写锁内标记关闭
 //! 并清理内存投影）。
 //!
 //! 已知限制：

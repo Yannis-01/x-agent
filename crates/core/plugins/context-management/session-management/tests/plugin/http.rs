@@ -9,8 +9,16 @@ use super::support;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use agent_plugin_http::Method;
 use axum::{body::Body, extract::Request};
+use context_management_contracts::session::service::SessionDeletedEvent;
+use context_management_contracts::session::session::SessionDeletedPayload;
+use cordis_plugin_sdk::{
+    FiberState, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin,
+};
+use core_contracts::SessionId;
 use http_body_util::BodyExt;
 use serde_json::Value;
+use std::convert::Infallible;
+use std::sync::{Arc, Mutex};
 use tower::ServiceExt;
 
 /// 转录存储只接受 UUID 形状的会话 ID。
@@ -209,6 +217,108 @@ async fn delete_removes_the_session() {
 
     let (status, body) = call(&routes, DELETE, &path, None).await;
     assert_eq!(status, 404, "deleting twice should report not found: {body}");
+}
+
+/// 删除成功后发布 `session/next/deleted`，并在删除返回前等到订阅方执行完成：删除接口返回时，
+/// 订阅方已经见过这个会话被删除。
+#[tokio::test]
+async fn delete_publishes_session_deleted_and_waits_for_its_subscribers() {
+    let dir = tempfile::tempdir().unwrap();
+    let routes = support::http::RecordedRoutes::default();
+    let (runtime, _fibers, _seen) = mount_all_with_http(
+        dir.path(),
+        support::test_config(dir.path()),
+        Some(routes.clone()),
+    )
+    .await;
+    assert!(
+        support::http::wait_for_routes(&routes, SESSION_ROUTES).await,
+        "session plugin did not register its {SESSION_ROUTES} endpoints"
+    );
+    call(
+        &routes,
+        CREATE,
+        "/api/v1/session",
+        Some(serde_json::json!({ "sessionId": SESSION_ID })),
+    )
+    .await;
+
+    // 订阅方记录下来删除事件；它在删除请求返回之前必须已经执行完成。
+    let deleted = Arc::new(Mutex::new(Vec::new()));
+    let recorder = runtime
+        .context()
+        .spawn(
+            PreparedPlugin::prepare(
+                DeleteRecorder {
+                    seen: Arc::clone(&deleted),
+                },
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        recorder.settle().await.unwrap().state,
+        FiberState::Active,
+        "the delete recorder did not start"
+    );
+
+    let (status, body) = call(
+        &routes,
+        DELETE,
+        &format!("/api/v1/session/{SESSION_ID}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        deleted.lock().unwrap().as_slice(),
+        [SessionId::from(SESSION_ID)],
+        "delete must not return before its subscribers ran"
+    );
+}
+
+/// 订阅 `session/next/deleted` 的探针插件：记下被删除的会话。
+struct DeleteRecorder {
+    seen: Arc<Mutex<Vec<SessionId>>>,
+}
+
+impl Plugin for DeleteRecorder {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.session-delete-recorder"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(())
+    }
+
+    async fn apply(
+        &self,
+        ctx: PluginRunContext,
+        _input: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let seen = Arc::clone(&self.seen);
+        ctx.on(
+            Listener::<SessionDeletedEvent>::new(
+                move |_ctx, payload: SessionDeletedPayload| {
+                    let seen = Arc::clone(&seen);
+                    async move {
+                        seen.lock().unwrap().push(payload.session_id);
+                        Ok(())
+                    }
+                },
+            )
+            .options(ListenerOptions::global()),
+        )
+        .map_err(std::io::Error::other)?;
+        Ok(())
+    }
 }
 
 /// 断言响应体符合错误信封 `{ "error": { "code", "error_code", "message" } }`。

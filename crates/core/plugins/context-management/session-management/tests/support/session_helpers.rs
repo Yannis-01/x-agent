@@ -23,7 +23,8 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::{
-    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangedEntry, MetaError, MetaKey,
@@ -140,6 +141,7 @@ pub enum RecordedEvent {
     Created(SessionCreatedPayload),
     StateRestored(SessionStateRestoredPayload),
     Closed(SessionClosedPayload),
+    Deleted(SessionDeletedPayload),
     MessageCreated(MessageCreatedPayload),
     MessageRemoved(MessageRemovedPayload),
 }
@@ -162,6 +164,11 @@ impl SessionEventSink for RecordingEventSink {
 
     fn closed(&self, payload: SessionClosedPayload) {
         self.record(RecordedEvent::Closed(payload));
+    }
+
+    fn deleted<'a>(&'a self, payload: SessionDeletedPayload) -> BoxFuture<'a, ()> {
+        self.record(RecordedEvent::Deleted(payload));
+        Box::pin(async {})
     }
 
     fn message_created(&self, payload: MessageCreatedPayload) {

@@ -1,11 +1,13 @@
 //! `session` 插件生命周期事件的出口端口。
 //!
-//! 会话登记、状态恢复、关闭以及消息的新增与移除抽象为 [`SessionEventSink`]，让实现只依赖一个窄接口：生产环境由
+//! 会话登记、状态恢复、关闭、删除以及消息的新增与移除抽象为 [`SessionEventSink`]，让实现只依赖一个窄接口：生产环境由
 //! 插件适配层把事件转发到 Cordis 事件总线，测试以记录型假件替换。订阅方失败不得外溢到
 //! 发布方，这条约束由实现方保证。
 
+use context_management_contracts::BoxFuture;
 use context_management_contracts::session::session::{
-    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
 
@@ -18,7 +20,7 @@ pub trait SessionEventSink: Send + Sync {
     fn created(&self, payload: SessionCreatedPayload);
     /// 转录恢复后、SessionStart hook 之前发布 `session/state-restored`。
     fn state_restored(&self, payload: SessionStateRestoredPayload);
-    /// 会话完成 dispose 后发布 `session/closed`。
+    /// 会话完成 dispose 后发布 `session/next/closed`。
     fn closed(&self, payload: SessionClosedPayload);
     /// 一条消息追加成功并进入视图后发布 `message/created`。
     ///
@@ -26,4 +28,9 @@ pub trait SessionEventSink: Send + Sync {
     fn message_created(&self, payload: MessageCreatedPayload);
     /// 一条消息被删除或回退移除后发布 `message/removed`；每条被移除的消息各发布一次。
     fn message_removed(&self, payload: MessageRemovedPayload);
+    /// 会话删除完成（元数据与转录都已移除）后发布 `session/next/deleted`。
+    ///
+    /// 通知型事件，没有决策可返回：实现方以 `parallel` 分发并等待全部订阅方执行完成，
+    /// 订阅方失败只记 warn，不外溢到删除结果。
+    fn deleted<'a>(&'a self, payload: SessionDeletedPayload) -> BoxFuture<'a, ()>;
 }

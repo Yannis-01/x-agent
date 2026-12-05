@@ -37,11 +37,16 @@ use std::{
     collections::HashSet,
     convert::Infallible,
     io,
+    net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::{io::BufReader, net::TcpStream, sync::oneshot};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    net::TcpStream,
+    sync::oneshot,
+};
 
 #[path = "support/event_stream.rs"]
 mod event_stream;
@@ -210,6 +215,7 @@ struct Running {
     directory: Arc<tempfile::TempDir>,
     probe: Arc<Probe>,
     stream: BufReader<TcpStream>,
+    address: SocketAddr,
     stop: Option<oneshot::Sender<()>>,
     server: tokio::task::JoinHandle<io::Result<()>>,
     sentinels: usize,
@@ -243,10 +249,39 @@ async fn start() -> Running {
         directory,
         probe,
         stream,
+        address,
         stop: Some(stop),
         server,
         sentinels: 0,
     }
+}
+
+/// 发送一条带鉴权的 HTTP 请求，返回状态码与 JSON 响应体；与客户端一样走真实的端点。
+async fn request(
+    address: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> (u16, Value) {
+    tokio::time::timeout(DEADLINE, async {
+        let mut socket = TcpStream::connect(address).await.unwrap();
+        let body = body.map_or_else(String::new, |value| value.to_string());
+        let headers = format!(
+            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\n\
+             Content-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n",
+            body.len()
+        );
+        let message = format!("{headers}{body}");
+        socket.write_all(message.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        socket.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        let (headers, body) = text.split_once("\r\n\r\n").unwrap();
+        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        (status, serde_json::from_str(body).unwrap_or(Value::Null))
+    })
+    .await
+    .unwrap()
 }
 
 impl Running {
@@ -336,10 +371,11 @@ async fn session_created_is_only_emitted_when_a_session_is_created() {
     assert_eq!(properties.session_id, UNTITLED);
     assert_eq!(properties.info.title, "(session)");
 
-    // 关闭后重新打开是一次恢复：不产生 session.created。
+    // 关闭后重新打开是一次恢复：不产生 session.created。关闭的对外名是 `session.deleted`
+    // （`session/next/closed` 的映射结果）。
     let sessions = running.probe.sessions();
     sessions.api.close_session(&titled).await.unwrap();
-    next_event(&mut running.stream, "session.closed").await;
+    next_event(&mut running.stream, "session.deleted").await;
     sessions.api.open_session(&titled, None).await.unwrap();
     let before = running.window().await;
     assert!(before.iter().all(|(name, _)| name != "session.created"));
@@ -375,7 +411,7 @@ async fn event_without_routing_is_dropped() {
         });
     let seen = running.window().await;
     assert!(
-        seen.iter().all(|(name, _)| name != "session.closed"),
+        seen.iter().all(|(name, _)| name != "session.deleted"),
         "{seen:?}"
     );
     let after = bus.observation();
@@ -444,7 +480,8 @@ async fn session_updated_is_coalesced() {
 
 /// 追加 user 或 assistant 消息各产生一条 `message.created`，并带上消息本身；删除区间和回退
 /// 为每条被移除的消息产生一条 `message.removed`；system 角色的消息不产生 `message.created`
-/// （`core-wire` 没有对应的消息类型）；关闭会话产生 `session.closed`，它只带会话 ID。
+/// （`core-wire` 没有对应的消息类型）；关闭会话产生 `session.deleted`（`session/next/closed`
+/// 的对外名），它只带会话 ID。
 #[tokio::test]
 async fn message_and_close_events_follow_the_core_wire_definitions() {
     let mut running = start().await;
@@ -574,8 +611,8 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
     assert_eq!(message_removed(&frame).message_id, "m1");
 
     sessions.close_session(&session_id).await.unwrap();
-    let frame = next_event(&mut running.stream, "session.closed").await;
-    // core-wire 没有定义 session.closed；它只带会话 ID。
+    let frame = next_event(&mut running.stream, "session.deleted").await;
+    // 关闭映射为对外的 session.deleted；它只带会话 ID。
     assert_eq!(payload_fields(&frame), ["sessionID"]);
     assert_eq!(frame["properties"]["sessionID"], MESSAGES);
     running.stop().await;
@@ -624,10 +661,10 @@ async fn events_reach_the_stream_for_sessions_registered_by_the_session_service(
     let frame = next_event(&mut running.stream, "message.created").await;
     assert_eq!(message_created(&frame).session_id, LOCAL);
 
-    // 关闭产生 `session.closed`。重新打开是一次恢复：不产生 `session.created`，但会话之后
-    // 的事件照常到达。
+    // 关闭产生 `session.deleted`（`session/next/closed` 的对外名）。重新打开是一次恢复：不产生
+    // `session.created`，但会话之后的事件照常到达。
     sessions.api.close_session(&session_id).await.unwrap();
-    let frame = next_event(&mut running.stream, "session.closed").await;
+    let frame = next_event(&mut running.stream, "session.deleted").await;
     assert_eq!(frame["properties"]["sessionID"], LOCAL);
     sessions.api.open_session(&session_id, None).await.unwrap();
     let seen = running.window().await;
@@ -642,6 +679,36 @@ async fn events_reach_the_stream_for_sessions_registered_by_the_session_service(
         .unwrap();
     let frame = next_event(&mut running.stream, "message.created").await;
     assert_eq!(message_created(&frame).session_id, LOCAL);
+    running.stop().await;
+}
+
+/// 删除会话成功后在事件流上留下两条通知：关闭（`session/next/closed`）映射的
+/// `session.deleted`，以及删除（`session/next/deleted`）映射的 `session.next.deleted`。
+/// 只登记到会话服务的会话没有存储层登记，删除通知仍要用关闭前记下的路由。
+#[tokio::test]
+async fn deleting_a_session_reaches_the_stream_as_session_next_deleted() {
+    let mut running = start().await;
+    running.register(LOCAL, &[]).await;
+    // 登记先产生 `session.created`，确保会话已经登记；删除通知要用这条登记解算路由。
+    next_event(&mut running.stream, "session.created").await;
+
+    let (status, body) = request(
+        running.address,
+        "DELETE",
+        &format!("/api/v1/session/{LOCAL}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, Value::Bool(true), "{body}");
+
+    // 删除先关闭会话：对外沿用 `session.deleted`。
+    let frame = next_event(&mut running.stream, "session.deleted").await;
+    assert_eq!(frame["properties"]["sessionID"], LOCAL);
+    // 删除生效后发出新增的 `session.next.deleted`，同样只带会话 ID。
+    let frame = next_event(&mut running.stream, "session.next.deleted").await;
+    assert_eq!(payload_fields(&frame), ["sessionID"]);
+    assert_eq!(frame["properties"]["sessionID"], LOCAL);
     running.stop().await;
 }
 

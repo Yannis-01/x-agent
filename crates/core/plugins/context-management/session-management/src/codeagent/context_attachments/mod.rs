@@ -484,7 +484,7 @@ impl ContextAttachments {
         }
     }
 
-    /// `session/closed` 订阅入口：丢弃该会话的自留项日期状态。
+    /// `session/next/closed` 订阅入口：丢弃该会话的自留项日期状态。
     pub fn on_session_closed(&self, session_id: &SessionId) {
         Self::locked(&self.last_dates).remove(session_id);
     }

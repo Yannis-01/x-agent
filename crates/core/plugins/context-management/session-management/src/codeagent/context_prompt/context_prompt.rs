@@ -307,7 +307,7 @@ impl ContextPrompt {
         sessions.entry(session_id.clone()).or_default().generation += 1;
     }
 
-    /// `session/closed` 订阅入口：会话关闭后丢弃它的分段缓存（普通段、易失段快照与轮次代次），
+    /// `session/next/closed` 订阅入口：会话关闭后丢弃它的分段缓存（普通段、易失段快照与轮次代次），
     /// 避免已关闭会话的内存残留。先递增修订号，在途求值回填时看到新修订号会放弃写入。
     pub fn on_session_closed(&self, session_id: &SessionId) {
         self.revision.fetch_add(1, Ordering::Relaxed);

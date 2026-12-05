@@ -10,7 +10,7 @@
 //!   `Modify`，返回 `Err(CallbackError::new(reason))` 视为拦截），或用 `Listener::around`
 //!   短路返回 `Ok(MetaChangeDecision::Reject { .. })`；
 //! - `session-meta/create`（载荷带创建会话的请求参数）/ `session/created` / `session/state-restored` /
-//!   `session/closed` /
+//!   `session/next/closed` /
 //!   `post/session-meta-change` / `session-meta/resume` 是内部通知：用 `Listener::new` 订阅；
 //! - 对外公共通知只有 `session/updated`（`SessionMetaUpdatedEvent`），由本插件在事件耐久
 //!   提交并刷新 projection-cache 之后发布一次；领域插件不再各自发送公共 `session/updated`。

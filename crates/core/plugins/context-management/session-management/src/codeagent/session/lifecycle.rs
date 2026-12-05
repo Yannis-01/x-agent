@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::session::{
     CloseReport, CreateSessionParams, SessionCreatedPayload, SessionRestoreSource,
-    SessionStateRestoredPayload, SessionTime,
+    SessionDeletedPayload, SessionStateRestoredPayload, SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
@@ -470,6 +470,9 @@ impl Session {
     ///
     /// 未登记的会话（例如服务重启后尚未加载）没有进行中的写入，不需要关闭，直接删除元数据
     /// 与转录。
+    ///
+    /// 删除成功后发布 `session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
+    /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
         self.get_session(session_id).await?;
         if self.read_registry()?.get(session_id).is_some() {
@@ -487,6 +490,12 @@ impl Session {
             .delete_transcript(session_id, true)
             .await
             .map_err(SessionError::Transcript)?;
+        self.inner
+            .events
+            .deleted(SessionDeletedPayload {
+                session_id: session_id.clone(),
+            })
+            .await;
         Ok(())
     }
 
