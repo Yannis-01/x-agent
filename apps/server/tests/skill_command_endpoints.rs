@@ -667,10 +667,9 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
         "the command is registered as a slash command: {registered:?}"
     );
 
-    // Executing a command submits a Turn, and a Turn belongs to a session. The
-    // server insists on one: without a session the call is a validation error,
-    // and with a session that does not exist it is "not found". Neither is
-    // accepted and silently dropped.
+    // Executing a command submits the body to a session, so a session is
+    // required: without one the call is a validation error, and a session that
+    // does not exist is "not found". Nothing is accepted and silently dropped.
     fn status_of(
         result: &Result<core_sdk::SlashCommandExecuteResponse, core_sdk::ClientError>,
     ) -> u16 {
@@ -686,6 +685,32 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
         .execute_slash_command("/release", Some("skill-command-smoke-session"), None)
         .await;
     assert_eq!(status_of(&unknown_session), 404, "{unknown_session:?}");
+
+    // The turn admission only knows the sessions it recorded itself. A session
+    // a client created through the API belongs to the conversation runtime
+    // instead, and the body is submitted there: the answer is the body and an
+    // id to follow the run with, as for any other submission.
+    let address = server.address;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let session_id = created["id"].as_str().expect("a session id");
+    let executed = client
+        .execute_slash_command("/release", Some(session_id), None)
+        .await
+        .expect("the body is submitted to the session");
+    assert_eq!(executed.kind, "submit", "{executed:?}");
+    assert!(
+        executed.turn_id.as_deref().is_some_and(|id| !id.is_empty()),
+        "{executed:?}"
+    );
+    assert!(!executed.content.trim().is_empty(), "{executed:?}");
 
     // An unknown command is refused before any session is looked at.
     let unknown = client

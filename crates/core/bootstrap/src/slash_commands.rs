@@ -162,10 +162,10 @@ pub(crate) async fn execute_command(
                             .into_response();
                     }
                 };
-            let admission = crate::turns::execute_submit(
+            let (parts, body) = crate::turns::execute_submit(
                 &state,
                 &identity,
-                session_id,
+                session_id.clone(),
                 SubmitTurnRequest {
                     request_id,
                     idempotency_key,
@@ -174,8 +174,33 @@ pub(crate) async fn execute_command(
                     model: None,
                     client_capabilities: Vec::new(),
                 },
-            );
-            submit_result(admission, content).await
+            )
+            .into_parts();
+            // 接纳路径只认识它自己记录的会话。客户端通过 `POST /api/v1/session`
+            // 创建的会话不在其中，它会回答“资源不存在”。这类会话由对话运行时
+            // 持有，所以改为提交给对话运行时，与 `prompt_async` 是同一条通道。
+            // 这条通道不识别幂等键，用同一个键重试会再提交一次。
+            if parts.status == StatusCode::NOT_FOUND {
+                let runtime = submit_to_runtime(
+                    &state,
+                    &session_id,
+                    Prompt::text(content.clone()),
+                    None,
+                    None,
+                )
+                .await;
+                return match runtime {
+                    Ok(receipt) => submitted(
+                        content,
+                        (!receipt.prompt_id.is_empty()).then_some(receipt.prompt_id),
+                    ),
+                    // 对话运行时也加载不了这个会话，说明它确实不存在：把接纳
+                    // 路径的回答原样返回。
+                    Err(AgentError::SessionLoadFailed) => Response::from_parts(parts, body),
+                    Err(error) => runtime_error(error),
+                };
+            }
+            submit_result(Response::from_parts(parts, body), content).await
         }
     }
 }
@@ -202,6 +227,11 @@ async fn submit_result(admission: Response, content: String) -> Response {
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned)
     });
+    submitted(content, turn_id)
+}
+
+/// 正文已提交时的响应：`type` 为 `submit`，`turn_id` 用于跟进结果。
+fn submitted(content: String, turn_id: Option<String>) -> Response {
     (
         StatusCode::OK,
         Json(SlashCommandExecuteResponse {
@@ -300,7 +330,52 @@ pub(crate) async fn session_command(
         SlashCommandResult::Text(content) => {
             text_message(session_id, request.message_id.as_deref(), content)
         }
-        SlashCommandResult::Submit(content) => submit(&state, session_id, request, content).await,
+        SlashCommandResult::Submit(content) => {
+            // 正文是本轮的输入；请求附带的文件原样随输入一起提交。
+            let mut parts = vec![PromptPart::Text {
+                text: content.clone(),
+            }];
+            for part in request.parts.unwrap_or_default() {
+                parts.push(PromptPart::File {
+                    id: part.id,
+                    media_type: part.mime,
+                    filename: part.filename,
+                    url: part.url,
+                    source: part.source,
+                });
+            }
+            let receipt = submit_to_runtime(
+                &state,
+                session_id,
+                Prompt {
+                    text: content,
+                    parts,
+                },
+                request.agent,
+                request.message_id.as_deref(),
+            )
+            .await;
+            match receipt {
+                Ok(RuntimeReceipt {
+                    status,
+                    prompt_id,
+                    message_id,
+                    command_uuid,
+                }) => (
+                    StatusCode::ACCEPTED,
+                    Json(AcceptedPromptResponse {
+                        session_id: session_id.to_owned(),
+                        prompt_id,
+                        message_id,
+                        status,
+                        workspace_id: "workspace-local".into(),
+                        command_uuid,
+                    }),
+                )
+                    .into_response(),
+                Err(error) => runtime_error(error),
+            }
+        }
     }
 }
 
@@ -351,81 +426,49 @@ fn text_message(session_id: &str, message_id: Option<&str>, content: String) -> 
     .into_response()
 }
 
-/// 把技能或命令的正文作为一条输入提交给该会话的对话运行时。
-async fn submit(
+/// 对话运行时对一条输入的受理结果，字段与 `prompt_async` 的回执对应。
+struct RuntimeReceipt {
+    status: AcceptedPromptResponseStatus,
+    prompt_id: String,
+    message_id: String,
+    command_uuid: Option<String>,
+}
+
+/// 把一条输入提交给该会话的对话运行时，也就是 `prompt_async` 使用的通道。
+///
+/// 这条通道不依赖任务接纳路径自己的会话记录，所以接纳路径不认识的会话
+/// （例如客户端通过 `POST /api/v1/session` 创建的会话）也能在这里提交。会话
+/// 本身必须已经存在：不存在时运行时回答 [`AgentError::SessionLoadFailed`]。
+/// 这条通道不识别幂等键，所以同一条输入重试会提交两次。
+async fn submit_to_runtime(
     state: &ServerState,
     session_id: &str,
-    request: SessionCommandRequest,
-    content: String,
-) -> Response {
-    let Some(runtime) = state.agent_runtime() else {
-        let status = StatusCode::SERVICE_UNAVAILABLE;
-        return (
-            status,
-            Json(
-                ErrorResponse::new("unavailable", "agent runtime is unavailable", false)
-                    .with_status(status.as_u16()),
-            ),
-        )
-            .into_response();
-    };
-    // 正文是本轮的输入；请求附带的文件原样随输入一起提交。
-    let mut parts = vec![PromptPart::Text {
-        text: content.clone(),
-    }];
-    for part in request.parts.unwrap_or_default() {
-        parts.push(PromptPart::File {
-            id: part.id,
-            media_type: part.mime,
-            filename: part.filename,
-            url: part.url,
-            source: part.source,
-        });
-    }
+    prompt: Prompt,
+    agent: Option<String>,
+    message_id: Option<&str>,
+) -> Result<RuntimeReceipt, AgentError> {
+    let runtime = state.agent_runtime().ok_or(AgentError::RuntimeClosed)?;
     let mut options = AgentOptions::new(AgentId::new(session_id.to_owned()), "main");
-    options.agent_type = request
-        .agent
+    options.agent_type = agent
         .map(|agent| agent.trim().to_owned())
         .unwrap_or_default();
-    let submission = RunAgentRequest::new(
-        SessionId::from(session_id),
-        Prompt {
-            text: content,
-            parts,
-        },
-        options,
-    );
-    let receipt = match runtime.api.run_agent(submission).await {
-        Ok(receipt) => receipt,
-        Err(error) => return runtime_error(error),
-    };
+    let submission = RunAgentRequest::new(SessionId::from(session_id), prompt, options);
+    let receipt = runtime.api.run_agent(submission).await?;
     let submission_id = receipt.submission_id.to_string();
-    let (status, prompt_id, message_id, command_uuid) = match receipt.disposition {
-        RunDisposition::Started { run_id } => (
-            AcceptedPromptResponseStatus::Started,
-            run_id.to_string(),
-            request.message_id.unwrap_or_else(|| submission_id.clone()),
-            None,
-        ),
-        RunDisposition::Queued { .. } => (
-            AcceptedPromptResponseStatus::Queued,
-            String::new(),
-            String::new(),
-            Some(submission_id),
-        ),
-    };
-    (
-        StatusCode::ACCEPTED,
-        Json(AcceptedPromptResponse {
-            session_id: session_id.to_owned(),
-            prompt_id,
-            message_id,
-            status,
-            workspace_id: "workspace-local".into(),
-            command_uuid,
-        }),
-    )
-        .into_response()
+    Ok(match receipt.disposition {
+        RunDisposition::Started { run_id } => RuntimeReceipt {
+            status: AcceptedPromptResponseStatus::Started,
+            prompt_id: run_id.to_string(),
+            message_id: message_id.map(str::to_owned).unwrap_or(submission_id),
+            command_uuid: None,
+        },
+        RunDisposition::Queued { .. } => RuntimeReceipt {
+            status: AcceptedPromptResponseStatus::Queued,
+            prompt_id: String::new(),
+            message_id: String::new(),
+            command_uuid: Some(submission_id),
+        },
+    })
 }
 
 /// 对话运行时拒绝受理时的错误，状态码与 `prompt_async` 的约定一致。
