@@ -51,7 +51,8 @@ impl KernelModelProvider for StreamingRuntime {
 }
 
 impl TurnModelRuntime for StreamingRuntime {
-    fn bind(&self, _: &KernelModelRequest<'_>, _: CallContext) -> Box<dyn LlmRuntimeApi + '_> {
+    fn bind(&self, request: &KernelModelRequest<'_>, _: CallContext) -> Box<dyn LlmRuntimeApi + '_> {
+        assert_eq!(request.remaining_tokens, 100);
         Box::new(self.clone())
     }
 }
@@ -83,7 +84,6 @@ impl LlmRuntimeApi for StreamingRuntime {
                 FixtureDispatch(Mutex::new(Some(move |input: AdapterCall| -> ChunkStream {
                     assert_eq!(input.purpose, CallPurpose::Primary);
                     assert!(!input.signal.is_cancelled());
-                    assert_eq!(input.params.max_tokens, Some(100));
                     assert_eq!(
                         input.system,
                         [SystemBlock {

@@ -63,6 +63,8 @@ fn text_stream() -> Vec<Chunk> {
 fn start(attempt: u32) -> Chunk {
     Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
         attempt_id: attempt,
+        // 仓库里的模型适配器都不设置它，消息标识由 Loop 自己分配。
+        message_id: None,
         model_request_id: None,
         generation: None,
         resolved_model_id: "model".into(),

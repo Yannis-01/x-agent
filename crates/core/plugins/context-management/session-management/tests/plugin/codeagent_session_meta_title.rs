@@ -1,6 +1,6 @@
 //! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
-//! `session.meta.change.pre` 上的 AI 覆盖门控真的接进了 waterfall，以及 `turn.start` 在后台
+//! `pre/session-meta-change` 上的 AI 覆盖门控真的接进了 waterfall，以及 `turn.start` 在后台
 //! 触发标题生成。消息视图由内存版 `SessionService` 提供。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
@@ -9,13 +9,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[path = "../support/fake_model.rs"]
-mod fake_model;
-use fake_model::{
-    FakeModel, ModelCallLog, Reply, fake_catalog, fake_model, recorded_calls, user_text,
-};
 use super::support::{FakeSession, FakeSessionPlugin, assistant_message, user_message};
 use super::support::{InMemoryBackend, ModelRef, SessionId};
+use crate::support::fake_model::{
+    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
+    user_text,
+};
 use codeagent_plugin_session_management::codeagent::session::codec::init_entry;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
@@ -444,7 +443,7 @@ async fn turn_start_for_an_unregistered_session_is_ignored() {
     mounted.dispose().await;
 }
 
-/// AI 标题落盘后由 session-meta 发布一次 `session.updated`。
+/// AI 标题落盘后由 session-meta 发布一次 `session/updated`。
 #[tokio::test]
 async fn an_ai_title_is_announced_as_session_updated() {
     let dir = tempfile::tempdir().unwrap();
@@ -504,12 +503,12 @@ async fn an_ai_title_is_announced_as_session_updated() {
 
     assert!(
         ai_title_update(&updates, &mounted.session).await.is_some(),
-        "AI 标题落盘后应发布 session.updated"
+        "AI 标题落盘后应发布 session/updated"
     );
     mounted.dispose().await;
 }
 
-/// 等到本会话出现携带 `ai_title` 变更项的 `session.updated`；超时返回 `None`。
+/// 等到本会话出现携带 `ai_title` 变更项的 `session/updated`；超时返回 `None`。
 async fn ai_title_update(
     updates: &Arc<std::sync::Mutex<Vec<SessionMetaUpdatedPayload>>>,
     session: &SessionId,
@@ -796,14 +795,10 @@ fn title_plugin_declares_the_model_catalog_as_optional() {
 #[tokio::test]
 async fn title_plugin_activates_with_a_published_model_catalog() {
     let dir = tempfile::tempdir().unwrap();
-    let catalog = Arc::new(LlmRuntime::new(
-        ModelRef {
-            provider_id: "test".into(),
-            model_id: "model".into(),
-        },
-        Vec::new(),
-        Default::default(),
-    ));
+    let catalog = Arc::new(empty_catalog(ModelRef {
+        provider_id: "test".into(),
+        model_id: "model".into(),
+    }));
     let (runtime, fibers, _backend, _messages) =
         mount_runtime_with_catalog(dir.path(), Some(catalog)).await;
     let session = seed_session(runtime.context(), dir.path()).await;

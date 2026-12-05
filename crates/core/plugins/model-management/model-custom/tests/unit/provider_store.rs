@@ -10,6 +10,30 @@ fn valid_url(url: &str) -> bool {
 }
 
 #[test]
+fn model_display_name_is_optional_and_uses_the_selected_provider() {
+    let user = document(
+        r#"{
+            "enterprise":{"providers":{
+                "named":{"modelCapabilities":{"model":{"name":" DeepSeek V4 Flash "}}},
+                "unnamed":{"modelCapabilities":{"model":{"name":" "}}}
+            }},
+            "providers":{"legacy":{"models":{"model":{"name":"Legacy model"}}}}
+        }"#,
+    );
+
+    assert_eq!(
+        model_display_name(&user, "named", "model"),
+        Some("DeepSeek V4 Flash")
+    );
+    assert_eq!(model_display_name(&user, "unnamed", "model"), None);
+    assert_eq!(model_display_name(&user, "named", "another"), None);
+    assert_eq!(
+        model_display_name(&user, "legacy", "model"),
+        Some("Legacy model")
+    );
+}
+
+#[test]
 fn provider_candidate_reason_reflects_registered_profiles() {
     let user = document(
         r#"{"enterprise":{"providers":{"lab":{

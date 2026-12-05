@@ -5,7 +5,8 @@
 //! 两条路径都不会回退成“空答案”——那会让模型把未经用户确认的结果当成真实答复。
 
 use crate::question::{
-    AskUserQuestionTool, NoopQuestionPublisher, PendingQuestionStore, QuestionPublisher,
+    AskUserQuestionTool, NoopQuestionPublisher, PendingQuestionStore, QuestionOrigin,
+    QuestionPublisher,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use std::sync::Arc;
@@ -73,6 +74,11 @@ pub struct AskUserQuestionConfig {
     pub store: PendingQuestionStore,
     /// 提问与答复事实的发布端口，负责落库和事件。
     pub publisher: Arc<dyn QuestionPublisher>,
+    /// 提问的归属（工作目录与资源所有者），由装配方给出。
+    ///
+    /// 与文件、Shell 工具的工作目录一样来自装配而不是调用上下文：事件按目录过滤，
+    /// 归属按所有者校验，模型无法通过参数把提问记到别人名下。
+    pub origin: QuestionOrigin,
     /// 工具运行时的授权范围；为 `None` 时不向运行时登记，只发布本插件的服务。
     pub tool_scope: Option<ScopeKey>,
     /// 启用门控，对应设计里的 `checkAskUserEnabled`。
@@ -88,6 +94,10 @@ impl Default for AskUserQuestionConfig {
         Self {
             store: PendingQuestionStore::new(),
             publisher: Arc::new(NoopQuestionPublisher),
+            origin: QuestionOrigin {
+                directory: String::new(),
+                owner_id: String::new(),
+            },
             tool_scope: None,
             enabled: true,
         }
@@ -100,14 +110,20 @@ pub struct AskUserQuestionToolPlugin;
 impl Plugin for AskUserQuestionToolPlugin {
     type Config = AskUserQuestionConfig;
     type Input = AskUserQuestionConfig;
-    type PrepareError = std::convert::Infallible;
+    type PrepareError = std::io::Error;
     type ApplyError = std::io::Error;
 
     fn name(&self) -> &str {
         AskUserQuestionService::NAME
     }
 
+    /// 归属不完整时拒绝挂载：否则工具照样登记，却会把提问记到一个谁也查不到的
+    /// 所有者下，用户看不到卡片，等待方也等不到答复。
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        config
+            .origin
+            .validate()
+            .map_err(|detail| std::io::Error::new(std::io::ErrorKind::InvalidInput, detail))?;
         Ok(config)
     }
 
@@ -124,6 +140,7 @@ impl Plugin for AskUserQuestionToolPlugin {
         let service = Arc::new(AskUserQuestionService::new(AskUserQuestionTool::new(
             config.store.clone(),
             config.publisher.clone(),
+            config.origin.clone(),
         )));
         context
             .provide(service.clone())

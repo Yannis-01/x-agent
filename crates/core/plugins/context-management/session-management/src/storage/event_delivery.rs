@@ -1,7 +1,7 @@
 //! 权威快照、订阅范围与会话路由解析端口。
 
 use super::{SqliteStore, StorageError, StorageResult};
-use core_contracts::sse_event::{SessionRoutingContext, SseEventSource};
+use core_contracts::sse_event::SseEventSource;
 use rusqlite::{OptionalExtension, params};
 use serde_json::{Value, json};
 
@@ -38,29 +38,26 @@ fn finish_integrity<T>(
     })
 }
 
-fn routing_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<SessionRoutingContext> {
-    Ok(SessionRoutingContext {
-        owner_id: row.get(0)?,
-        directory: row.get(1)?,
-    })
+fn directory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<String> {
+    row.get(0)
 }
 
-/// 事务内捕获会话路由上下文（owner 与 directory）；会话行不存在返回 `None`。
+/// 事务内捕获会话目录；会话行不存在返回 `None`。
 ///
 /// 删除类事务在 DELETE 前经过本函数，捕获仍然成立。
-pub(crate) fn capture_routing(
+pub(crate) fn capture_directory(
     transaction: &rusqlite::Transaction<'_>,
     session: &str,
-) -> StorageResult<Option<SessionRoutingContext>> {
-    let routing = transaction
+) -> StorageResult<Option<String>> {
+    let directory = transaction
         .query_row(
-            "SELECT w.owner_id, w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
+            "SELECT w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
              WHERE s.session_id=?1",
             params![session],
-            routing_row,
+            directory_row,
         )
         .optional()?;
-    Ok(routing)
+    Ok(directory)
 }
 
 /// 事务内捕获路由并记入待发事实（直接事实点：不经 events 表追加的场景）。
@@ -71,12 +68,12 @@ pub(crate) fn stage_fact(
     fact: &str,
     payload: Value,
 ) -> StorageResult<()> {
-    if let Some(routing) = capture_routing(transaction, session_id)? {
+    if let Some(directory) = capture_directory(transaction, session_id)? {
         crate::storage::events::stage_session_fact(core_contracts::sse_event::SessionFact {
             session_id: session_id.to_owned(),
             turn_id: None,
             parent_session_id: None,
-            routing,
+            directory: Some(directory),
             fact: fact.to_owned(),
             payload,
         });
@@ -85,14 +82,14 @@ pub(crate) fn stage_fact(
 }
 
 impl SseEventSource for SqliteStore {
-    fn session_routing(&self, session: &str) -> Result<Option<SessionRoutingContext>, String> {
+    fn session_directory(&self, session: &str) -> Result<Option<String>, String> {
         self.with_read_connection(|connection| {
             Ok(connection
                 .query_row(
-                    "SELECT w.owner_id, w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
+                    "SELECT w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
                      WHERE s.session_id=?1",
                     params![session],
-                    routing_row,
+                    directory_row,
                 )
                 .optional()?)
         })

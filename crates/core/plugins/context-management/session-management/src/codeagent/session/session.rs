@@ -263,7 +263,7 @@ impl Session {
     /// 标记会话为 `disposed`，返回它的写锁、持久化开关与「本次是否新标记」。会话未登记或注册表
     /// 锁中毒时返回 `None`；已经标记过的会话再标记一次返回同样的写锁与开关（`false`），让被取消
     /// 的销毁请求可以重试收尾。
-    fn mark_disposed(&self, session_id: &SessionId) -> Option<DisposeTicket> {
+    pub(super) fn mark_disposed(&self, session_id: &SessionId) -> Option<DisposeTicket> {
         let mut registry = self.write_registry().ok()?;
         let entry = registry.get_mut(session_id)?;
         let newly_marked = !entry.disposed;
@@ -276,34 +276,6 @@ impl Session {
             newly_marked,
             generation,
         })
-    }
-
-    /// 「没有活动租约才标记 `disposed`」：租约检查和标记在同一个注册表写锁临界区内完成，
-    /// 因此检查通过之后不会有新租约插进来（`activity_started` 对已 disposed 条目直接拒绝），
-    /// `close_session` 不会销毁仍有租约的会话。
-    ///
-    /// 返回 `Ok(None)` 表示会话仍有租约（未标记）；未登记返回 `Err(NotFound)`。已经处于销毁
-    /// 流程中的条目照旧返回它的写锁，让被取消的销毁可以重试收尾。
-    pub(super) fn mark_disposed_if_idle(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Option<DisposeTicket>, SessionError> {
-        let mut registry = self.write_registry()?;
-        let Some(entry) = registry.get_mut(session_id) else {
-            return Err(SessionError::NotFound);
-        };
-        if !entry.disposed && entry.leases.total() > 0 {
-            return Ok(None);
-        }
-        let newly_marked = !entry.disposed;
-        entry.disposed = true;
-        let generation = self.inner.meta.lifecycle.begin_closing(session_id);
-        Ok(Some(DisposeTicket {
-            write_lock: entry.write_lock.clone(),
-            disable_persistence: entry.disable_persistence,
-            newly_marked,
-            generation,
-        }))
     }
 
     /// 同步登记会话。ID 已登记时不覆盖原条目，返回 `Ok(Some(已登记会话的句柄))`；
@@ -400,6 +372,13 @@ impl SessionApi for Session {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
         Box::pin(async move { self.close(session_id).await })
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async move { self.delete(session_id).await })
     }
 
     fn reset_messages<'a>(

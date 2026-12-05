@@ -15,7 +15,7 @@ use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService,
     inference::{
-        AdapterCall, AdapterMessage, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
+        AdapterMessage, CallControls, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
         MessageContent, ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
     },
 };
@@ -97,45 +97,35 @@ async fn request_model(
     sessions: Option<ServiceRef<SessionService>>,
     parts: &mut PartEventEmitter<'_>,
 ) -> Result<(), (LoopErrorReason, String)> {
-    let request = take_model_request(ctx)?;
-    let signal = request.signal.clone();
-    let prepared = prepare_model_call(model, configured_model(&ctx.input), signal).await?;
-    consume_model_stream(ctx, prepared.stream(request), sessions, parts).await
-}
-
-fn take_model_request(ctx: &mut LoopContext) -> Result<AdapterCall, (LoopErrorReason, String)> {
-    ctx.current_turn.request.take().ok_or_else(|| {
-        (
+    let Some(request) = ctx.current_turn.request.take() else {
+        return Err((
             LoopErrorReason::InvalidRequest,
             "missing model request context".into(),
-        )
-    })
-}
-
-async fn prepare_model_call(
-    model: &dyn LlmRuntimeApi,
-    selected_model: Option<ModelRef>,
-    signal: core_contracts::CancellationToken,
-) -> Result<model_access_contracts::inference::PreparedCall, (LoopErrorReason, String)> {
-    let options = selected_model.map(|selected| PrepareCallOptions {
-        target: Some(ModelTargetOptions {
-            route: Some(selected.provider_id),
-            model_id: Some(selected.model_id),
-        }),
-        ..Default::default()
+        ));
+    };
+    let signal = request.signal.clone();
+    let target = configured_model(&ctx.input).map(|selected| ModelTargetOptions {
+        route: Some(selected.provider_id),
+        model_id: Some(selected.model_id),
     });
-    model
-        .prepare_call(options, Some(signal))
-        .await
-        .map_err(prepare_error)
-}
-
-async fn consume_model_stream(
-    ctx: &mut LoopContext,
-    mut chunks: impl futures_util::Stream<Item = Chunk> + Unpin,
-    sessions: Option<ServiceRef<SessionService>>,
-    parts: &mut PartEventEmitter<'_>,
-) -> Result<(), (LoopErrorReason, String)> {
+    let controls = ctx
+        .input
+        .agent_context
+        .model
+        .as_ref()
+        .and_then(|model| model.max_tokens)
+        .map(|limit| {
+            let mut controls = CallControls::default();
+            controls.max_output_tokens_override = Some(u32::try_from(limit).unwrap_or(u32::MAX));
+            controls
+        });
+    let options =
+        (target.is_some() || controls.is_some()).then_some(PrepareCallOptions { target, controls });
+    let prepared = match model.prepare_call(options, Some(signal)).await {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(prepare_error(error)),
+    };
+    let mut chunks = prepared.stream(request);
     let session_id = ctx.input.session_id.clone();
     let mut tools = BTreeMap::new();
     let mut usage = None;

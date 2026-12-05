@@ -32,6 +32,9 @@
 [ "dev-dependencies"."codeagent-sdk" ]
 "path" = "../../clients/agent-client-sdk/rust"
 
+[ "dev-dependencies"."http-body-util" ]
+"version" = "0.1"
+
 [ "dev-dependencies"."codeagent-plugin-http-server" ]
 "path" = "../../crates/core/plugins/interfaces-and-services/http-server"
 

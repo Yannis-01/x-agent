@@ -1,6 +1,6 @@
 use super::*;
 use core_contracts::{ModelAdapter, ModelChunkStream, ModelProviderInfo, ModelUsage};
-use model_access_contracts::inference::{AdapterMessage, CallMetadata, CallParams};
+use model_access_contracts::inference::{AdapterMessage, CallMetadata};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const CODECS: CodecRegistry = CodecRegistry {
@@ -75,12 +75,12 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     let prepared = bound.prepare_call(None, None).await.unwrap();
     let mut input = call(1);
     input.purpose = CallPurpose::Primary;
-    input.params.max_tokens = Some(11);
     let mut stream = prepared.stream(input);
     let Some(Chunk::BlockStart(header)) = stream.next().await else {
         panic!("expected an upstream message header");
     };
     assert_eq!(header.model_request_id.as_deref(), Some("upstream-request"));
+    assert!(uuid::Uuid::parse_str(header.message_id.as_deref().unwrap()).is_ok());
     assert_eq!(header.resolved_model_id, "upstream-model");
     assert_eq!(header.logical_model_id.as_deref(), Some("model"));
     assert!(matches!(
@@ -240,13 +240,62 @@ fn call(input_token_count: u64) -> AdapterCall {
         }],
         system: vec![],
         tools: vec![],
-        params: CallParams::default(),
         metadata,
         purpose: CallPurpose::Primary,
         budget: None,
         task_budget: None,
         signal: CancellationToken::new(),
     }
+}
+
+#[tokio::test]
+async fn prepare_rejects_unsupported_request_constraints_before_dispatch() {
+    use model_access_contracts::inference::{JsonFormat, ToolChoice};
+
+    let (catalog, _, sends) = fixture_with_profile(vec![Modality::Text], Some("openai-chat"));
+    let runtime = runtime(&catalog);
+    let options = |controls| {
+        Some(PrepareCallOptions {
+            target: None,
+            controls: Some(controls),
+        })
+    };
+
+    let mut controls = CallControls::default();
+    controls.tool_choice = Some(ToolChoice::None);
+    assert_eq!(
+        runtime.prepare_call(options(controls), None).await.err(),
+        Some(CoreError::Unavailable {
+            code: "TOOL_CHOICE_UNSUPPORTED"
+        })
+    );
+
+    let mut controls = CallControls::default();
+    controls.output_format = Some(JsonFormat(serde_json::json!({"type": "json_object"})));
+    assert_eq!(
+        runtime.prepare_call(options(controls), None).await.err(),
+        Some(CoreError::Unavailable {
+            code: "OUTPUT_FORMAT_UNSUPPORTED"
+        })
+    );
+
+    let mut controls = CallControls::default();
+    controls.stop = Some(vec![String::new()]);
+    assert_eq!(
+        runtime
+            .prepare_call(options(controls.clone()), None)
+            .await
+            .err(),
+        Some(CoreError::InvalidConfig)
+    );
+    controls.stop = Some(vec!["<END>".to_owned()]);
+    assert_eq!(
+        runtime.prepare_call(options(controls), None).await.err(),
+        Some(CoreError::Unavailable {
+            code: "STOP_SEQUENCES_UNSUPPORTED"
+        })
+    );
+    assert_eq!(sends.load(Ordering::Relaxed), 0);
 }
 
 #[test]
@@ -291,11 +340,15 @@ fn chat_codec_encodes_custom_tool_history() {
         },
     ]);
     let wire = codec
-        .encode(&input, &EncodeContext {
-            model: "org/model".into(),
-            capabilities: Arc::new(ModelCapabilities::default()),
-            controls: CallControls::default(),
-        })
+        .encode(
+            &input,
+            &EncodeContext {
+                model: "org/model".into(),
+                capabilities: Arc::new(ModelCapabilities::default()),
+                controls: CallControls::default(),
+                max_output_tokens: None,
+            },
+        )
         .unwrap();
     let body: serde_json::Value = serde_json::from_slice(&wire.body).unwrap();
     assert_eq!(body["tools"][0]["function"]["name"], "echo");
@@ -396,7 +449,7 @@ async fn known_output_overflow_and_unsupported_text_never_send() {
 
 struct SessionSelectorFixture {
     current: Result<ModelRef, ModelSelectionError>,
-    initial: ModelRef,
+    initial: Result<ModelRef, ModelSelectionError>,
 }
 
 impl ModelSelectionBackend for SessionSelectorFixture {
@@ -415,7 +468,7 @@ impl ModelSelectionBackend for SessionSelectorFixture {
     }
 
     fn initial_model(&self, _: TurnAdmissionScope<'_>) -> Result<ModelRef, ModelSelectionError> {
-        Ok(self.initial.clone())
+        self.initial.clone()
     }
 
     fn initial_model_for(
@@ -503,7 +556,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
     context.session_id = Some("active-session".into());
     let selector = SessionSelectorFixture {
         current: Err(ModelSelectionError::SessionNotFound),
-        initial: default_model.clone(),
+        initial: Ok(default_model.clone()),
     };
     let bound =
         ScopedModelRuntime::for_catalog(&catalog, Some(&selector), None, context.clone(), CODECS);
@@ -576,7 +629,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
     ] {
         let selector = SessionSelectorFixture {
             current,
-            initial: model.clone(),
+            initial: Ok(model.clone()),
         };
         let bound = ScopedModelRuntime::for_catalog(
             &catalog,
@@ -591,4 +644,120 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
             .map(|prepared| prepared.model_info.model);
         assert_eq!(result, expected);
     }
+}
+
+#[tokio::test]
+async fn initial_session_without_defaults_dispatches_to_available_text_model() {
+    let image = ModelRef {
+        provider_id: "a-image".into(),
+        model_id: "image".into(),
+    };
+    let alternative = ModelRef {
+        provider_id: "b-text".into(),
+        model_id: "a-other".into(),
+    };
+    let expected = ModelRef {
+        provider_id: "b-text".into(),
+        model_id: "z-preferred".into(),
+    };
+    let later = ModelRef {
+        provider_id: "c-text".into(),
+        model_id: "text".into(),
+    };
+    let sends = Arc::new(AtomicUsize::new(0));
+    let adapter = |input, output, sends| -> Arc<dyn ModelAdapter> {
+        Arc::new(FakeModel {
+            sends,
+            capabilities: ModelCapabilities {
+                input_modalities: Some(input),
+                output_modalities: Some(output),
+                max_output_tokens: Some(32),
+                ..Default::default()
+            },
+            profile: None,
+        })
+    };
+    let image_adapter = adapter(vec![Modality::Text], vec![Modality::Image], Arc::default());
+    let expected_adapter = adapter(vec![Modality::Text], vec![Modality::Text], sends.clone());
+    let other_adapter = adapter(vec![Modality::Text], vec![Modality::Text], Arc::default());
+    let provider = |default: &ModelRef, models: Vec<String>| ModelProviderInfo {
+        id: default.provider_id.clone(),
+        name: default.provider_id.clone(),
+        models,
+        default_model: default.model_id.clone(),
+    };
+    let missing_default = ModelRef {
+        provider_id: "absent".into(),
+        model_id: "absent".into(),
+    };
+    let image_provider = provider(&image, vec![image.model_id.clone()]);
+    let catalog = crate::model_catalog(
+        missing_default.clone(),
+        vec![
+            provider(&later, vec![later.model_id.clone()]),
+            provider(
+                &expected,
+                vec![alternative.model_id.clone(), expected.model_id.clone()],
+            ),
+            image_provider.clone(),
+        ],
+        BTreeMap::from([
+            (image.clone(), image_adapter.clone()),
+            (expected.clone(), expected_adapter),
+            (alternative, other_adapter.clone()),
+            (later, other_adapter),
+        ]),
+    );
+    let mut context = runtime(&catalog).context;
+    context.session_id = Some("new-transcript-session".into());
+    let selector = SessionSelectorFixture {
+        current: Err(ModelSelectionError::SessionNotFound),
+        initial: Err(ModelSelectionError::ModelUnavailable),
+    };
+    let bound =
+        ScopedModelRuntime::for_catalog(&catalog, Some(&selector), None, context.clone(), CODECS);
+    let prepared = SessionModelFallback::Initial
+        .scope(&context, bound.prepare_call(None, None))
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, expected);
+    assert!(prepared.complete(call(1)).await.is_ok());
+    assert_eq!(sends.load(Ordering::Relaxed), 1);
+
+    let unavailable = SessionSelectorFixture {
+        current: Err(ModelSelectionError::SessionNotFound),
+        initial: Err(ModelSelectionError::Unavailable),
+    };
+    let bound = ScopedModelRuntime::for_catalog(
+        &catalog,
+        Some(&unavailable),
+        None,
+        context.clone(),
+        CODECS,
+    );
+    assert!(matches!(
+        SessionModelFallback::Initial
+            .scope(&context, bound.prepare_call(None, None))
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+
+    let image_only = crate::model_catalog(
+        missing_default,
+        vec![image_provider],
+        BTreeMap::from([(image, image_adapter)]),
+    );
+    let bound = ScopedModelRuntime::for_catalog(
+        &image_only,
+        Some(&selector),
+        None,
+        context.clone(),
+        CODECS,
+    );
+    assert!(matches!(
+        SessionModelFallback::Initial
+            .scope(&context, bound.prepare_call(None, None))
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
 }

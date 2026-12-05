@@ -22,7 +22,9 @@
 | transient | `message.part.delta`、`message.part.updated` | 不持久化、不回放 | 清除预览，以最终消息补齐 |
 | transport | `server.connected`、`server.heartbeat`、`server.replay_truncated` | 由连接现场产生 | 重连或重新取快照 |
 
-持久事件 ID 为 `evt_<epoch>_<sequence>`。epoch 使用系统随机源生成 128 位身份，编码为 32 位小写十六进制；随机源失败则启动失败。sequence 单调递增，上限为 `i64::MAX`。不依赖 epoch 文件。
+实例流还推送运行时的会话生命周期事件：`session.state_changed`、`session.status`、`session.idle`、`session.completed` 与 `session.error`。它们属于会话范围，载荷只带会话 ID，`directory` 与 `ownerID` 由组合根按会话登记补齐后注入 `properties`；未登记路由的会话丢弃该条通知。这些类型只在实例流上发布：不进入全局流的 `GLOBAL_EVENT_TYPES` 白名单，也不写回放表（`LiveOnly`）。一次 Run 的终态以 `session.completed` 的 `reason` 为准（`completed`/`failed`/`aborted`）；`session.error` 与之并列发出，被取消的 Run 同样带一条 `cancelled` 错误，客户端不应把它当作失败终态。新实例创建完成时对外状态已经是 `busy`，状态机没有 `idle → busy` 迁移，因此首次 Run 只补发一条 `session.status(busy)`，不产生 `session.state_changed`。
+
+事件 ID 为 `evt_<sequence>`，兼容旧协议。sequence 在当前总线实例内单调递增，上限为 `i64::MAX`；初始参考 ID 为 `evt_0`，第一条事件为 `evt_1`。总线重建后序号重新开始，ID 不保证跨实例唯一，也不是持久投递确认。epoch 作为独立的实例身份保留，不再拼入 ID；它使用系统随机源生成 128 位身份，编码为 32 位小写十六进制，随机源失败则启动失败。不依赖 epoch 文件。
 
 durable 另有稳定 `sourceID`、单调 `sourceSequence`。来源序号在 JSON 传输中使用十进制字符串，避免 JavaScript 大整数失真。它与业务会话序号、传输序号分别使用，不能相互代替。
 
@@ -82,9 +84,11 @@ SQLite 检查游标是否保留与读取后续事件必须处于同一读事务�
 
 实例数据为 `{id, sourceID, sourceSequence, type, properties}`；全局数据为 `{directory, payload:实例数据}`。properties 保留 sessionID、可选 parentSessionID 及源头业务上下文。只有 durable 帧写 SSE `id:`，增量与传输信号均不写。
 
-全局白名单仅含 `session.created`、`session.updated`、`session.archived`、`session.restored`、`session.deleted`、`server.instance.disposed`。缺目录的业务事件不得借进程事件豁免传播。
+全局白名单仅含 `session.created`、`session.updated`、`session.archived`、`session.restored`、`session.deleted`、`session.next.deleted`、`server.instance.disposed`。缺目录的业务事件不得借进程事件豁免传播。
 
 会话删除事务清除持久 SSE 副本和旧来源，生成最小删除通知；发布删除通知时清除该会话缓存。失效来源不能由在途重试重新持久化。绑定会话不存在或被隔离后终止连接。
+
+会话关闭（`session/next/closed`）对客户端产生 `session.deleted`：关闭后会话不再可用，沿用它兼容既有客户端。会话删除（`session/next/deleted`）产生 `session.next.deleted`。两者都只带会话 ID。
 
 ## 6. 执行、容量与生命周期
 

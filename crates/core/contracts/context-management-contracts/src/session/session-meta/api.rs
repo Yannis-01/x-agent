@@ -1,13 +1,13 @@
 //! session-meta 的业务 trait 接口。
 //!
-//! 写入以 `MetadataChanged` 事件为事实：先经内部 `session.meta.change.pre` hook 放行/改写，
+//! 写入以 `MetadataChanged` 事件为事实：先经内部 `pre/session-meta-change` hook 放行/改写，
 //! 再调用 `transcript.append_entry` 追加事件；事件耐久提交后才刷新 projection-cache，并发布
-//! 一次对外 `session.updated`。读取优先使用内存投影，projection-cache 落后时从事件日志补
+//! 一次对外 `session/updated`。读取优先使用内存投影，projection-cache 落后时从事件日志补
 //! replay，失效时完整重建。
 //!
 //! 并发语义：同一会话内「提交后的投影更新 + projection-cache 落盘」是串行的，并且只按
 //! transcript 修订顺序叠加；被更晚提交越过的写入不会把旧值写回投影，也不会补发
-//! `session.updated`。`metadata_projection_revision` 只是辅助水位（并发下允许重复），
+//! `session/updated`。`metadata_projection_revision` 只是辅助水位（并发下允许重复），
 //! 事实先后一律以 `transcript_revision` 为准。
 
 use super::{
@@ -20,9 +20,9 @@ use crate::SessionId;
 pub trait SessionMetaApi: Send + Sync {
     /// 写入一项会话元数据。
     ///
-    /// 流程固定为：读取当前投影取得旧值 → 内部 `session.meta.change.pre`（Allow/Modify/Reject）
+    /// 流程固定为：读取当前投影取得旧值 → 内部 `pre/session-meta-change`（Allow/Modify/Reject）
     /// → 以最终值追加 `MetadataChanged` → 事件耐久提交成功 → 更新内存 cache 与 `session_meta`
-    /// projection-cache → 内部 `change.post` → 对外发布一次 `session.updated`。
+    /// projection-cache → 内部 `change.post` → 对外发布一次 `session/updated`。
     /// # 参数
     /// - `params`：目标会话、写入方、字段名、值、幂等键与预期修订。
     /// # 返回值

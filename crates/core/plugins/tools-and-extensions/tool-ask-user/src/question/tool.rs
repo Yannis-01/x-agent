@@ -112,16 +112,51 @@ impl QuestionPublisher for NoopQuestionPublisher {
     }
 }
 
+/// 一次提问的归属：工作目录与资源所有者。
+///
+/// 两者都是宿主的部署事实，由装配方在挂载时给出，与调用上下文无关：客户端按
+/// 目录收敛待答复卡片、按所有者校验归属，模型无法通过参数把它们改成别人。
+/// 两项都必填：缺了任何一项，提问就会记到一个谁也查不到的归属下。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct QuestionOrigin {
+    /// 提问所属的工作目录。
+    pub directory: String,
+    /// 提问所属的资源所有者，与 `GET /question` 的调用方身份一致。
+    pub owner_id: String,
+}
+
+impl QuestionOrigin {
+    /// 归属不完整时返回说明，装配方据此拒绝挂载而不是登记一个会生成隐形提问的工具。
+    pub fn validate(&self) -> Result<(), String> {
+        if self.directory.trim().is_empty() {
+            return Err("question origin requires a working directory".to_owned());
+        }
+        if self.owner_id.trim().is_empty() {
+            return Err("question origin requires an owner".to_owned());
+        }
+        Ok(())
+    }
+}
+
 /// 面向模型的工具声明与执行入口。
 pub struct AskUserQuestionTool {
     store: PendingQuestionStore,
     publisher: Arc<dyn QuestionPublisher>,
+    origin: QuestionOrigin,
 }
 
 impl AskUserQuestionTool {
-    /// 用挂起表与事实记录端口装配一个执行体。
-    pub fn new(store: PendingQuestionStore, publisher: Arc<dyn QuestionPublisher>) -> Self {
-        Self { store, publisher }
+    /// 用挂起表、事实记录端口与提问归属装配一个执行体。
+    pub fn new(
+        store: PendingQuestionStore,
+        publisher: Arc<dyn QuestionPublisher>,
+        origin: QuestionOrigin,
+    ) -> Self {
+        Self {
+            store,
+            publisher,
+            origin,
+        }
     }
 
     /// 登记到工具运行时的定义。
@@ -192,7 +227,7 @@ impl AskUserQuestionTool {
         execution: ToolExecution,
     ) -> Result<ToolBodyOutput, ToolRuntimeError> {
         let context = execution.prepared().context();
-        let Some(request) = ask_request(context) else {
+        let Some(request) = ask_request(context, &self.origin) else {
             return Err(ToolRuntimeError::Unavailable);
         };
         let arguments = execution.prepared().effective_arguments();
@@ -564,22 +599,28 @@ pub fn option_labels(question: &super::model::Question) -> impl Iterator<Item = 
 
 /// 从工具运行时的调用上下文推导发起提问所需的身份信息。
 ///
-/// 所有者、会话与轮次都取自运行时验证过的上下文，绝不取自模型参数：模型无法伪造
-/// 别人的会话来提问。没有会话的调用无处展示问答卡片，按不可用处理。
-fn ask_request(context: &ToolCallContext) -> Option<AskRequest> {
+/// 会话取自运行时验证过的上下文，绝不取自模型参数：模型无法伪造别人的会话来
+/// 提问。工作目录与所有者来自装配方给定的 [`QuestionOrigin`]：调用上下文里的
+/// `subject_id` 是发起调用的插件，`workspace_id` 是工作区标识，都不是资源所有者
+/// 或工作目录。没有会话的调用无处展示问答卡片，按不可用处理。
+fn ask_request(context: &ToolCallContext, origin: &QuestionOrigin) -> Option<AskRequest> {
     let request = context.request();
     let caller = context.access().caller();
     let session_id = request.session_id.as_ref()?.as_str().to_owned();
-    // 子代理提问时带上来源，客户端据此走非模态的横幅而不是主对话框。
-    let agent = (!caller.agent_id().as_str().is_empty()).then(|| PendingQuestionAgent {
-        id: caller.agent_id().as_str().to_owned(),
-        name: None,
-        color: None,
-    });
+    // 子代理提问时带上来源，客户端据此走非模态的横幅而不是主对话框。主代理没有
+    // 来源：v2 Loop 用会话 ID 作为调用方 agent_id，与子代理 ID 无法区分，所以只有
+    // 调用方 agent_id 与会话 ID 不同时才视为子代理。
+    let caller_agent = caller.agent_id().as_str();
+    let agent =
+        (!caller_agent.is_empty() && caller_agent != session_id).then(|| PendingQuestionAgent {
+            id: caller_agent.to_owned(),
+            name: None,
+            color: None,
+        });
     Some(AskRequest {
         session_id,
-        directory: request.workspace_id.as_ref()?.as_str().to_owned(),
-        owner_id: request.subject_id.as_str().to_owned(),
+        directory: origin.directory.clone(),
+        owner_id: origin.owner_id.clone(),
         turn_id: request.turn_id.as_ref().map(|id| id.as_str().to_owned()),
         tool: None,
         agent,

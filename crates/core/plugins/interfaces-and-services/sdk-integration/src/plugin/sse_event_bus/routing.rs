@@ -11,7 +11,7 @@ use core_contracts::sse_event::ServerEvent;
 /// 前半段为 v1 出口兼容契约的全集（20 个，不可收缩——SDK 转换层无法凭空补出
 /// 服务端未放行的全局事件）；后半段为本系统新增的会话生命周期类型（只增不减）。
 /// 尚未实现的类型（team.*/plugin.*/mcp.* 等）不会出现，出现即直通。
-pub const GLOBAL_EVENT_TYPES: [&str; 28] = [
+pub const GLOBAL_EVENT_TYPES: [&str; 29] = [
     // v1 出口兼容契约全集（原样保留）
     "team.member.status.changed",
     "team.member.mode.changed",
@@ -39,6 +39,7 @@ pub const GLOBAL_EVENT_TYPES: [&str; 28] = [
     "session.archived",
     "session.restored",
     "session.deleted",
+    "session.next.deleted",
     "permission.replied",
     "permission.mode_changed",
     // 工作区级的规则更新没有会话，只能从全局事件流收到。
@@ -48,7 +49,7 @@ pub const GLOBAL_EVENT_TYPES: [&str; 28] = [
 /// 实例级流的路由参数。
 #[derive(Clone, Debug, Default)]
 pub struct EventRouting {
-    /// 由接入层验证的所有者；业务事件必须显式携带相同 ownerID。
+    /// 由接入层验证的所有者；事件本身不再携带 ownerID。
     pub owner_id: Option<String>,
     /// 事件目录过滤键；`None` 表示不过滤（接收全部事件）。
     pub directory: Option<String>,
@@ -62,16 +63,6 @@ pub struct EventRouting {
 ///
 /// 定向订阅拒绝缺少目录的业务事件。
 pub(crate) fn matches_instance(event: &ServerEvent, routing: &EventRouting) -> bool {
-    if let Some(owner) = routing.owner_id.as_deref() {
-        if event
-            .payload
-            .get("ownerID")
-            .and_then(serde_json::Value::as_str)
-            != Some(owner)
-        {
-            return false;
-        }
-    }
     match (&routing.directory, event.directory()) {
         (None, _) => true,
         (Some(_), None) => {

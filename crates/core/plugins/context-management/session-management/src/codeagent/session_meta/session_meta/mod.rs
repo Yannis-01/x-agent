@@ -3,7 +3,7 @@
 //! 事实源是转录里的 `MetadataChanged` 事件；内存投影与 `session_meta` 表都是可重建的 cache。
 //!
 //! - 写入顺序固定为：读取当前投影 → 内部 `change.pre` → 追加 `MetadataChanged` → 事件耐久
-//!   提交成功 → 更新内存与表 → 内部 `change.post` → 对外发布一次 `session.updated`。
+//!   提交成功 → 更新内存与表 → 内部 `change.post` → 对外发布一次 `session/updated`。
 //! - 「事件提交后的投影更新 + 表落盘」在同一会话写锁内串行，并且只按 transcript 修订顺序
 //!   叠加：水位已经越过本次修订时不再写回旧值，出现空洞时先补 replay，因此内存投影、
 //!   `session_meta` 行与 checkpoint 始终对应同一修订；`replace_session` 在事务内复核水位，
@@ -11,14 +11,14 @@
 //! - 读取优先命中内存投影（一次成功的 reconcile 之前不做转录读取）；投影落后时只从
 //!   checkpoint 之后补 replay；投影不存在、版本不兼容或不可信时从事件起点完整重建。
 //! - 恢复只做投影，不把旧行重新当成业务写入，也不追加重复事件；恢复结束以内部
-//!   `session.meta.resume` 通知领域插件。
+//!   `session-meta/resume` 通知领域插件。
 //! - SQLite 写失败不会回滚已提交的事实事件：内存投影继续有效，并标记 stale 让下一次恢复
 //!   从事件日志重建。
 
 mod read;
 mod write;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, RwLock, RwLockReadGuard, Weak};
 
 use tokio::sync::Mutex as AsyncMutex;
@@ -158,11 +158,15 @@ impl SessionMeta {
     }
 
     /// 会话创建后调用：投影缓存可以为空（初值必须以 `MetadataChanged` 事实提交），随后交给
-    /// `session.meta.create` 的订阅方写初值。
+    /// `session-meta/create` 的订阅方写初值。
     ///
-    /// 只由**新建**会话的 `session.created` 触发；恢复走 `on_state_restored`，不会再跑初值
+    /// 只由**新建**会话的 `session/created` 触发；恢复走 `on_state_restored`，不会再跑初值
     /// hook（否则每次恢复都会覆盖已持久化的元数据）。
-    pub async fn on_session_created(&self, session_id: &SessionId) {
+    pub async fn on_session_created(
+        &self,
+        session_id: &SessionId,
+        params: BTreeMap<String, serde_json::Value>,
+    ) {
         // 事件是异步投递的：会话可能在 hook 执行前就关闭，此时不再插入空投影（关闭会话不驻留）。
         if self.inner.gate.is_active(session_id)
             && let Ok(mut cache) = self.inner.cache.write()
@@ -173,6 +177,7 @@ impl SessionMeta {
             .events
             .create(MetaCreatePayload {
                 session_id: session_id.clone(),
+                params,
             })
             .await;
     }

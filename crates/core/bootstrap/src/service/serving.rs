@@ -31,10 +31,13 @@ use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
     GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots,
 };
-use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
+use codeagent_plugin_model_selection::{
+    ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
+};
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
-use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
 use std::{
@@ -44,6 +47,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use storage_contracts::services::StorageService;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -294,6 +298,7 @@ impl LocalService {
                 settings_model_credentials::decrypt,
                 settings_profile_available,
             ));
+            models.bind_project_snapshots(snapshots.clone());
             let loader = snapshots.clone();
             let source = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
@@ -323,12 +328,66 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(io::Error::other("model selection requires session storage"));
         };
+        let context = self.runtime.context();
+        let transcript_models = async {
+            let storage = context.get::<StorageService>().map_err(io::Error::other)?;
+            let sessions = context.get::<SessionService>().map_err(io::Error::other)?;
+            let metadata = context
+                .get::<SessionMetaService>()
+                .map_err(io::Error::other)?;
+            let path = self.data_dir.join("db").join("codeagent.sqlite");
+            let database = storage
+                .call_async(|service, _| async move { service.open_database(path).await })
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>(TranscriptModelStore::new(database, sessions, metadata))
+        }
+        .await;
+        let transcript_models = match transcript_models {
+            Ok(store) => store,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
+            .with_transcript_models(transcript_models);
+        if let Some(management) = self.state.model_provider_management.clone() {
+            let default_management = management.clone();
+            let default_store = store.clone();
+            selection_config = selection_config
+                .with_named_defaults(
+                    move |model| {
+                        default_management
+                            .model_display_name(model)
+                            .map_err(|_| ModelSelectionError::Unavailable)
+                    },
+                    move |scope, model, name| {
+                        default_store.write_default_with_name(scope, model, name)
+                    },
+                )
+                .with_named_switch_history(
+                    move |routes| {
+                        management
+                            .model_display_names(routes)
+                            .map_err(|_| ModelSelectionError::Unavailable)
+                    },
+                    move |session_id, scope, model, previous_default, source, names| {
+                        store.write_session_with_names(
+                            session_id,
+                            scope,
+                            model,
+                            previous_default,
+                            source,
+                            &|model| names.get(&model.provider_id)?.get(&model.model_id).cloned(),
+                        )
+                    },
+                );
+        }
         let selector = match self
             .runtime
-            .mount_service::<_, ModelSelector>(
-                ModelSelectionPlugin,
-                SelectionConfig::new(Arc::new(store), catalog.clone()),
-            )
+            .mount_service::<_, ModelSelector>(ModelSelectionPlugin, selection_config)
             .await
         {
             Ok(service) => service,
@@ -348,19 +407,23 @@ impl LocalService {
                 return Err(error);
             }
         };
+        super::runtime_plugins::mount_compact_llm(&mut self.runtime).await?;
         // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
-let tool_runtime = self.tool_runtime();
+        let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
         )
-        .await?;        let gateway = self.bind_tool_gateway(gateway).await?;
+        .await?;
+        let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
         self.state.bind_llm_runtime_service(llm_runtime_service);
+        self.state.transcript_session_models =
+            self.runtime.context().get::<TranscriptModelStore>().ok();
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {
@@ -384,13 +447,14 @@ let tool_runtime = self.tool_runtime();
     ) -> io::Result<()> {
         self.require_no_wasi_routes()?;
         if !self.maintenance {
-let tool_runtime = self.tool_runtime();
-        super::runtime_plugins::mount_agent_runtime(
-            &mut self.runtime,
-            tool_runtime.as_deref(),
-            &mut self.state,
-        )
-        .await?;        }
+            let tool_runtime = self.tool_runtime();
+            super::runtime_plugins::mount_agent_runtime(
+                &mut self.runtime,
+                tool_runtime.as_deref(),
+                &mut self.state,
+            )
+            .await?;
+        }
         self.serve(stop, None).await
     }
 
@@ -451,13 +515,14 @@ let tool_runtime = self.tool_runtime();
         let checkpoint_key = self.checkpoint_key.take();
         let wasi_memory = self.wasi_memory.take();
         bind_static_provider_admission(&mut self.state, &provider, is_provider_active);
-let tool_runtime = self.tool_runtime();
+        let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
         )
-        .await?;        self.serve(
+        .await?;
+        self.serve(
             stop,
             Some(Box::new(move |state, signal| {
                 Box::pin(async move {

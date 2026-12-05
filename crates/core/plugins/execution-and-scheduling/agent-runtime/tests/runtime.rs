@@ -121,14 +121,16 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
 
 /// 未指定模型时不提交模型目标；显式指定时按规范化后的快照提交。
 #[tokio::test]
-async fn model_target_is_sent_only_for_a_specified_model() {
+async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&observed);
     let model = TestModel(move |options: Option<PrepareCallOptions>| {
-        recorder
-            .lock()
-            .unwrap()
-            .push(options.and_then(|options| options.target));
+        recorder.lock().unwrap().push(options.map(|options| {
+            let limit = options
+                .controls
+                .and_then(|controls| controls.max_output_tokens_override);
+            (options.target, limit)
+        }));
         Ok(prepared(|_| stream::iter([final_answer()]).boxed()))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
@@ -149,7 +151,9 @@ async fn model_target_is_sent_only_for_a_specified_model() {
         .await
         .unwrap();
     let mut options = AgentOptions::new("agent".into(), "assistant");
-    options.model = Some(ModelRef::new(" provider ", " model "));
+    let mut selected = ModelRef::new(" provider ", " model ");
+    selected.max_tokens = Some(64);
+    options.model = Some(selected);
     let specified = runtime
         .api
         .run_agent(RunAgentRequest::new(
@@ -174,11 +178,14 @@ async fn model_target_is_sent_only_for_a_specified_model() {
         );
         assert_eq!(
             targets[1],
-            Some(ModelTargetOptions {
-                route: Some("provider".into()),
-                model_id: Some("model".into()),
-            }),
-            "the specified model is trimmed and forwarded as the target"
+            Some((
+                Some(ModelTargetOptions {
+                    route: Some("provider".into()),
+                    model_id: Some("model".into()),
+                }),
+                Some(64),
+            )),
+            "the model and its output limit are passed during preparation"
         );
     }
 

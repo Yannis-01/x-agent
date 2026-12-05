@@ -125,6 +125,10 @@ impl SessionApi for RecordingSessions {
         unreachable!("the agent loop never closes a session")
     }
 
+    fn delete_session<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<(), SessionError>> {
+        unreachable!("the agent loop never deletes a session")
+    }
+
     fn reset_messages<'a>(
         &'a self,
         _: &'a SessionId,

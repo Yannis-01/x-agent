@@ -19,7 +19,7 @@ use std::{
 };
 
 mod history;
-use history::{applied_migration_count, migration_count, record_migration};
+use history::{migration_count, read_history, reconcile_history, record_migration};
 
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 static MEMORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
@@ -121,12 +121,13 @@ async fn apply(connection: &mut SqliteConnection) -> Result<(), MigrateError> {
     // SQLx 自带的逐脚本事务成为保存点，确保整个计划和备份账本一起提交。
     let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
     let migrator = Migrator::new(EmbeddedMigrations).await?;
-    let prior_count = applied_migration_count(&mut transaction).await?;
+    let history = read_history(&mut transaction).await?;
     let had_workspaces: bool = query_scalar(
         "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'workspaces')",
     )
     .fetch_one(&mut *transaction)
     .await?;
+    reconcile_history(&mut transaction, &migrator, &history).await?;
     migrator.run(&mut *transaction).await?;
     transaction
         .execute(
@@ -138,7 +139,7 @@ async fn apply(connection: &mut SqliteConnection) -> Result<(), MigrateError> {
              WHERE schema_migrations.checksum <> excluded.checksum",
         )
         .await?;
-    if had_workspaces && prior_count < migration_count(&migrator) as i64 {
+    if had_workspaces && history.len() < migration_count(&migrator) {
         record_migration(&mut transaction, &migrator).await?;
     }
     transaction.commit().await?;

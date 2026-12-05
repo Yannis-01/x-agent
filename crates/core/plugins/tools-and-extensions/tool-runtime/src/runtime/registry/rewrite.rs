@@ -10,7 +10,6 @@ impl LocalToolRegistry {
     pub(crate) fn register_rewrite(
         &self,
         binding: ToolInputRewriteBinding,
-        capacity: usize,
     ) -> Result<ToolInputRewriteRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics
@@ -21,7 +20,6 @@ impl LocalToolRegistry {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
             if !binding.is_active()
-                || state.rewrites.len() >= capacity
                 || state
                     .rewrites
                     .iter()

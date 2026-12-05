@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 
 fn event(kind: &str, payload: Value) -> ServerEvent {
     ServerEvent {
-        id: "evt_epoch_7".into(),
+        id: "evt_7".into(),
         sequence: 7,
         event_type: kind.into(),
         payload,

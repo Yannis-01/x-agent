@@ -37,15 +37,20 @@ use codeagent_plugin_session_management::codeagent::session::config::SessionConf
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStoreConfig;
+use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
 use codeagent_plugin_session_management::storage::{
     SessionDeletionFence, SqliteSessionDeletionStore,
 };
+use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
@@ -56,7 +61,12 @@ use configuration_and_feature_flags_contracts::services::feature_flags::FeatureF
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
-use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use context_management_contracts::session::service::{
+    SessionMetaService, SessionMetaTitleService, SessionService,
+};
+use context_management_contracts::session_management::service::compact::{
+    CompactAutoService, CompactLlmService, CompactService,
+};
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
@@ -243,6 +253,13 @@ pub(super) async fn mount(
                 publisher: Arc::new(crate::question_publisher::SqliteQuestionPublisher::new(
                     storage.clone(),
                 )),
+                // 提问的归属由装配方给出，与文件、Shell 工具的工作目录一样不取自
+                // 调用上下文：客户端按目录收敛待答复卡片，按所有者校验归属。
+                // 所有者与本机启动者在 HTTP 侧的身份一致。
+                origin: codeagent_plugin_tool_ask_user::QuestionOrigin {
+                    directory: tool_cwd.to_string_lossy().into_owned(),
+                    owner_id: "local-user".to_owned(),
+                },
                 // 工具运行时在上方已经挂载：按设计把工具静态登记到同一个根作用域，
                 // 模型侧才能发现并调用它；插件退役时由 effect 代次一并注销。
                 tool_scope: state
@@ -261,7 +278,7 @@ pub(super) async fn mount(
         .await?;
     state.bind_effect_ledger(ledger);
     let admission = runtime
-        .mount_service::<_, TurnAdmissionService>(TurnAdmissionPlugin, storage.clone())
+        .mount_service::<_, SqliteTurnAdmissionService>(TurnAdmissionPlugin, storage.clone())
         .await?;
     state.bind_turn_admission(admission);
     let context = runtime
@@ -333,7 +350,9 @@ pub(super) async fn mount_context(
     state: &mut ServerState,
     data_dir: &Path,
 ) -> io::Result<()> {
-    let config_home = data_dir.join("session");
+    // 配置根目录沿用现网布局 `<data-dir>/.cac`：会话转录落在其下的 `projects/`，与技能、命令和
+    // 设置的目录保持一致。
+    let config_home = data_dir.join(".cac");
     runtime
         .mount_service::<_, TranscriptService>(Transcript::new(), ())
         .await?;
@@ -367,6 +386,10 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
+    // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
+    runtime
+        .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
+        .await?;
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
         .await?;
@@ -381,6 +404,23 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, ContextService>(ContextPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactService>(CompactPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactAutoService>(
+            CompactAutoPlugin,
+            codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
+        )
+        .await?;
+    Ok(())
+}
+
+/// 摘要引擎依赖模型运行时，必须在 `LlmRuntimeService` 发布之后再挂载。
+pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_service::<_, CompactLlmService>(CompactLlmPlugin, ())
         .await?;
     Ok(())
 }

@@ -127,6 +127,7 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
             .optional::<model_access_contracts::services::ModelProviderService>()
+            .optional::<model_access_contracts::LlmRuntimeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
     }
@@ -278,10 +279,13 @@ impl Plugin for PermissionApprovalPlugin {
             permission_approval.clone(),
         )))
         .map_err(std::io::Error::other)?;
-        // 审批风险解释：模型服务已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
-        if ctx
-            .service_snapshot::<model_access_contracts::services::ModelProviderService>()
+        // 审批风险解释：模型模块已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
+        if (ctx
+            .service_snapshot::<model_access_contracts::LlmRuntimeService>()
             .is_ok()
+            || ctx
+                .service_snapshot::<model_access_contracts::services::ModelProviderService>()
+                .is_ok())
             && let Some(settings) = config.settings_reader.clone()
         {
             let context = ctx.context().clone();

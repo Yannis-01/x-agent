@@ -1026,6 +1026,10 @@ impl BoundRouteBackend for PinnedRoute {
         self.route.protocol_profile.as_deref()
     }
 
+    fn supports_stop_sequences(&self) -> bool {
+        self.route.adapter.supports_stop_sequences()
+    }
+
     fn dispatch_structured(
         &mut self,
         call: model_access_contracts::inference::AdapterCall,

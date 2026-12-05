@@ -246,7 +246,7 @@ async fn sse_can_read_fragmented_frames_and_does_not_advance_on_a_gap() {
             ": cadence\r\n\r\nevent: server.connected\r\ndata: {{\"epoch\":\"{EPOCH}\"}}\r\n\r\n",
         );
         for (bus, business) in [(1, 1), (2, 3)] {
-            let id = format!("evt_{EPOCH}_{bus}");
+            let id = format!("evt_{bus}");
             let envelope = json!({
                 "type": "session.updated", "id": id, "sourceSequence": bus,
                 "properties": {
@@ -275,7 +275,7 @@ async fn sse_can_read_fragmented_frames_and_does_not_advance_on_a_gap() {
         "/api/v1/event/snapshot",
         get(|| async {
             Json(json!({
-                "epoch": EPOCH, "last_event_id": format!("evt_{EPOCH}_0"), "source_sequence": 0,
+                "epoch": EPOCH, "last_event_id": "evt_0", "source_sequence": 0,
                 "state": {"sessions": [{"snapshot": {"session_id": SESSION,
                     "state": "Active", "state_version": 0, "last_sequence": 0}}]}
             }))

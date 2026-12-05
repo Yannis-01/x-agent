@@ -1,6 +1,6 @@
 //! One whole-value producer per bound Cordis step. Transport wrappers
 //! cannot erase its recorded value or propose a replacement through an ack.
-use super::schema::within_limits;
+use super::schema::within_depth;
 use cordis_plugin_sdk::{
     CallbackError, Context, DispatchMode, EventNamespace, EventRouting, ListenerCall,
     ListenerResult,
@@ -20,9 +20,7 @@ use tool_execution_contracts::{ToolInputRewriteInput, ToolInputRewriter, ToolRun
 
 pub(crate) struct Assessment {
     input: Arc<ToolInputRewriteInput>,
-    max_bytes: usize,
     max_depth: usize,
-    max_error_bytes: usize,
     state: Mutex<State>,
     changed: Notify,
     stopped: Notify,
@@ -113,10 +111,10 @@ impl Assessment {
                 return Err(CallbackError::new("input rewriter failed"));
             }
         };
-        if !within_limits(&value, assessment.max_bytes, assessment.max_depth) {
+        if !within_depth(&value, assessment.max_depth) {
             assessment.fail(ToolRuntimeError::InvalidInput {
                 name: assessment.input.call().name.clone(),
-                detail: "input rewriter exceeded configured JSON limits".into(),
+                detail: "input rewriter exceeded the supported JSON depth".into(),
             });
             return Err(CallbackError::new("input rewriter exceeded value limits"));
         }
@@ -196,9 +194,7 @@ impl Assessment {
     }
     fn fail(&self, error: ToolRuntimeError) {
         if let Ok(mut state) = self.state.lock() {
-            state
-                .failed
-                .get_or_insert_with(|| super::engine::bounded_error(error, self.max_error_bytes));
+            state.failed.get_or_insert(error);
             state.closing = true;
             state.cancelled = true;
             state.candidate = None;
@@ -280,15 +276,11 @@ pub(super) async fn evaluate(
     runtime: &Context,
     namespace: EventNamespace,
     cancellation_poll: Duration,
-    max_bytes: usize,
     max_depth: usize,
-    max_error_bytes: usize,
 ) -> Result<Arc<Value>, ToolRuntimeError> {
     let assessment = Arc::new(Assessment {
         input: input.clone(),
-        max_bytes,
         max_depth,
-        max_error_bytes,
         state: Mutex::new(State::default()),
         changed: Notify::new(),
         stopped: Notify::new(),

@@ -5,12 +5,8 @@ use tool_execution_contracts::ToolRuntimeError;
 
 pub(super) struct InputSchema(Value);
 impl InputSchema {
-    pub(super) fn compile(
-        schema: &Value,
-        max_bytes: usize,
-        max_depth: usize,
-    ) -> Result<Self, ToolRuntimeError> {
-        if !within_limits(schema, max_bytes, max_depth) || !supported(schema, 0, max_depth) {
+    pub(super) fn compile(schema: &Value, max_depth: usize) -> Result<Self, ToolRuntimeError> {
+        if !within_depth(schema, max_depth) || !supported(schema, 0, max_depth) {
             return Err(ToolRuntimeError::InvalidDefinition {
                 detail: "unsupported or excessive input schema".into(),
             });
@@ -22,43 +18,26 @@ impl InputSchema {
     }
 }
 
-pub(super) fn within_limits(value: &Value, max_bytes: usize, max_depth: usize) -> bool {
-    fn depth(value: &Value, current: usize, max_depth: usize, max_bytes: usize) -> bool {
+/// Depth-only JSON bound. Size is not limited: following the reference
+/// implementations, argument and schema size belong to the concrete tool. The
+/// recursive walk still needs a depth bound, or hostile nesting overflows the
+/// stack before serde_json's own limit applies.
+pub(super) fn within_depth(value: &Value, max_depth: usize) -> bool {
+    fn depth(value: &Value, current: usize, max_depth: usize) -> bool {
         if current >= max_depth {
             return false;
         }
         match value {
-            Value::Array(items) => {
-                items.len() <= max_bytes
-                    && items
-                        .iter()
-                        .all(|value| depth(value, current + 1, max_depth, max_bytes))
-            }
-            Value::Object(items) => {
-                items.len() <= max_bytes
-                    && items.iter().all(|(key, value)| {
-                        key.len() <= max_bytes && depth(value, current + 1, max_depth, max_bytes)
-                    })
-            }
-            Value::String(value) => value.len() <= max_bytes,
+            Value::Array(items) => items
+                .iter()
+                .all(|value| depth(value, current + 1, max_depth)),
+            Value::Object(items) => items
+                .iter()
+                .all(|(_, value)| depth(value, current + 1, max_depth)),
             _ => true,
         }
     }
-    struct Limited(usize);
-    impl std::io::Write for Limited {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            if bytes.len() > self.0 {
-                return Err(std::io::Error::other("JSON limit"));
-            }
-            self.0 -= bytes.len();
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-    depth(value, 0, max_depth, max_bytes)
-        && serde_json::to_writer(Limited(max_bytes), value).is_ok()
+    depth(value, 0, max_depth)
 }
 fn bound(fields: &Map<String, Value>, key: &str) -> Option<usize> {
     fields

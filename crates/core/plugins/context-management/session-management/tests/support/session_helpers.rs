@@ -12,7 +12,6 @@ use std::future::ready;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::config::{
     DEFAULT_BRAND, SessionConfig,
@@ -24,13 +23,15 @@ use context_management_contracts::context::context_token_meter::NormalizedTokenU
 use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::{
-    SessionClosedPayload, SessionCreatedPayload, SessionStateRestoredPayload,
+    MessageCreatedPayload, SessionClosedPayload, SessionCreatedPayload, SessionDeletedPayload,
+    SessionStateRestoredPayload,
 };
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangedEntry, MetaError, MetaKey,
     MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SessionMetaLifecycle,
     SetSessionMetaParams,
 };
+use context_management_contracts::session::session_revert::events::MessageRemovedPayload;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
@@ -82,6 +83,9 @@ pub fn sample_message() -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: Some("end_turn".into()),
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -99,6 +103,9 @@ pub fn user_message(id: &str, text: &str) -> Message {
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -131,6 +138,9 @@ pub fn message(
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -140,6 +150,9 @@ pub enum RecordedEvent {
     Created(SessionCreatedPayload),
     StateRestored(SessionStateRestoredPayload),
     Closed(SessionClosedPayload),
+    Deleted(SessionDeletedPayload),
+    MessageCreated(MessageCreatedPayload),
+    MessageRemoved(MessageRemovedPayload),
 }
 
 /// 记录型事件订阅方：`fail` 为真时记一条 warn 并丢弃事件，模拟订阅方失败不外溢到发布方。
@@ -160,6 +173,19 @@ impl SessionEventSink for RecordingEventSink {
 
     fn closed(&self, payload: SessionClosedPayload) {
         self.record(RecordedEvent::Closed(payload));
+    }
+
+    fn deleted<'a>(&'a self, payload: SessionDeletedPayload) -> BoxFuture<'a, ()> {
+        self.record(RecordedEvent::Deleted(payload));
+        Box::pin(async {})
+    }
+
+    fn message_created(&self, payload: MessageCreatedPayload) {
+        self.record(RecordedEvent::MessageCreated(payload));
+    }
+
+    fn message_removed(&self, payload: MessageRemovedPayload) {
+        self.record(RecordedEvent::MessageRemoved(payload));
     }
 }
 
@@ -350,12 +376,10 @@ impl SessionMetaLifecycle for FakeLifecycle {
     }
 }
 
-/// 测试用配置：配置根目录指向 `dir`，空闲回收阈值与扫描周期都是 60 秒，品牌名 `codeagent`。
+/// 测试用配置：配置根目录指向 `dir`，品牌名 `codeagent`。
 pub fn test_config(dir: &Path) -> SessionConfig {
     SessionConfig {
         config_home: dir.to_path_buf(),
-        idle_timeout: Duration::from_secs(60),
-        sweep_interval: Duration::from_secs(60),
         brand: DEFAULT_BRAND.to_owned(),
     }
 }

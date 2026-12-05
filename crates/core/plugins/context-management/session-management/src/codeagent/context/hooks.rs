@@ -43,9 +43,9 @@ impl Inner {
         if let Some(definitions) = tools_override {
             request.tools = definitions.to_vec();
         }
-        request
-            .messages
-            .extend(super::request::adapter_messages(self.attachment_messages(attachments)));
+        request.messages.extend(super::request::adapter_messages(
+            self.attachment_messages(attachments),
+        ));
     }
 }
 
