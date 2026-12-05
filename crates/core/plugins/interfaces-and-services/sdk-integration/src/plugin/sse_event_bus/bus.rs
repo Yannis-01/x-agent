@@ -11,11 +11,11 @@
 //! 端口契约不变，仅切换本模块内部实现。
 
 use super::epoch::EpochManager;
+use super::service::SseEventBusBackend;
 use core_contracts::sse_event::{
     EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
     is_streaming_event_type,
 };
-use super::service::SseEventBusBackend;
 use std::{
     collections::HashMap,
     sync::{
@@ -135,19 +135,17 @@ impl EventBus {
     ) -> Result<EventAppendReceipt, EventAppendError> {
         let _activity = self.activity.admit().ok_or(EventAppendError::Retired)?;
         let streaming = is_streaming_event_type(&input.event_type);
-        // 上下文规则：有会话的事件必须自带路由属性（directory/ownerID 由源头填入 payload）。
+        // 上下文规则：有会话的事件必须自带目录（由源头填入 payload）。
         if self.require_source_context
             && input
                 .session_id
                 .as_deref()
                 .is_some_and(|session| !session.is_empty())
-            && ["directory", "ownerID"].iter().any(|key| {
-                input
-                    .payload
-                    .get(key)
-                    .and_then(serde_json::Value::as_str)
-                    .is_none_or(str::is_empty)
-            })
+            && input
+                .payload
+                .get("directory")
+                .and_then(serde_json::Value::as_str)
+                .is_none_or(str::is_empty)
         {
             return Err(EventAppendError::InvalidContext);
         }

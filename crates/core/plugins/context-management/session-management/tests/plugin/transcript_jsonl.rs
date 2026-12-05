@@ -50,6 +50,7 @@ fn user_input(cwd: &str, text: &str) -> EntryInput {
             user_type: "external".into(),
             version: "1".into(),
         },
+        meta: Default::default(),
         r#type: MessageType::User,
         is_meta: None,
         is_auto_wake_up: None,

@@ -1,0 +1,438 @@
+//! compact-auto：订阅 `agent-runtime/loop-stage` 的 `TurnStart`，做阈值触发与余量告警。
+//!
+//! 触发方只经 compact 的 `request_compaction(trigger=Auto)` 入口启动压缩；压缩怎么压、
+//! 提交与事件编排都在 compact 主流程内完成。本插件只维护阈值、告警与 per-session 熔断。
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent_runtime_contracts::TurnAdmissionScope;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageNotification,
+};
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::Message;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session_management::compact::{
+    CompactRequest, CompactTrigger, CompactionCommitted, CompactionEndReason, CompactionEnded,
+    CompactionFailure, CompactionStarted, TokenWarningState, TokenWarningStateChangedArgs,
+};
+use context_management_contracts::session_management::pending_deps::{QuerySource, ToolsContext};
+use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
+use context_management_contracts::session_management::service::compact::{
+    CompactService, CompactionEndedEvent, CompactionStartedEvent,
+};
+use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
+use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
+use model_access_contracts::ModelSelectionBackend;
+use model_selection_contracts::services::ModelSelector;
+use uuid::Uuid;
+
+use super::config::{
+    AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact, token_warning_state,
+};
+use super::state::AutoCompactTrackingState;
+
+const LOG_TARGET: &str = "codeagent_compact_auto";
+/// 单次自动压缩的截止时间。
+const COMPACTION_DEADLINE: Duration = Duration::from_secs(10 * 60);
+
+/// 自动压缩关注的轮次起点：只保留触发所需的会话、模型、取消与消息快照。
+struct AutoTurnStart {
+    session_id: SessionId,
+    turn_id: TurnId,
+    model: ModelRef,
+    cancellation: CancellationToken,
+    messages: Vec<Message>,
+    query_source: QuerySource,
+}
+
+/// 自动压缩触发插件：持有配置、进程级会话状态与当前 Cordis 代次。
+#[derive(Clone)]
+pub struct CompactAuto {
+    run: PluginRunContext,
+    config: AutoCompactConfig,
+    sessions: Arc<Mutex<HashMap<SessionId, AutoCompactTrackingState>>>,
+}
+
+impl CompactAuto {
+    pub fn new(run: PluginRunContext, config: AutoCompactConfig) -> Self {
+        Self {
+            run,
+            config,
+            sessions: Arc::default(),
+        }
+    }
+
+    /// 轮次开始处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
+    async fn on_turn_start(&self, payload: AutoTurnStart) {
+        let Some((tokens, window)) = self.measure(&payload) else {
+            return;
+        };
+        let thresholds = self.config.thresholds(window);
+        let warning = token_warning_state(tokens, window, self.config.auto_enabled, thresholds);
+        self.publish_warning(&payload.session_id, warning);
+
+        if self.should_skip(&payload) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                disabled = self.config.disabled,
+                query_source = %payload.query_source.0,
+                "compact_auto_skipped"
+            );
+            return;
+        }
+
+        if self.begin_attempt(
+            &payload.session_id,
+            payload.turn_id.as_str(),
+            tokens,
+            thresholds,
+        ) {
+            self.start_compaction(payload, tokens).await;
+        }
+    }
+
+    /// `LoopStageEvent` 的轮次开始入口：从运行事件补齐模型和会话消息后复用阈值逻辑。
+    pub async fn on_loop_stage(&self, payload: LoopStageNotification) {
+        if payload.stage != LoopStage::TurnStart {
+            return;
+        }
+        let Some(turn_id) = payload.turn_id else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_turn_start_without_turn_id"
+            );
+            return;
+        };
+        let Some(session) = self.run.get::<SessionService>().ok() else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_session_service_unavailable"
+            );
+            return;
+        };
+        let Some(messages) = session
+            .call(|service, _| service.api.get_session_messages(&payload.session_id, None))
+            .ok()
+            .and_then(Result::ok)
+            .map(|view| view.messages)
+        else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_session_messages_unavailable"
+            );
+            return;
+        };
+        let Some(selector) = self.run.get::<ModelSelector>().ok() else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_model_selector_unavailable"
+            );
+            return;
+        };
+        let Some(model) = selector
+            .call(|selector, _| {
+                selector.current(payload.session_id.as_str(), TurnAdmissionScope::Launcher)
+            })
+            .ok()
+            .and_then(Result::ok)
+            .map(|choice| choice.model)
+        else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                "compact_auto_model_unavailable"
+            );
+            return;
+        };
+        self.on_turn_start(AutoTurnStart {
+            session_id: payload.session_id,
+            turn_id,
+            model,
+            // TODO(compact-auto): LoopStageNotification 暂不带本轮取消令牌；
+            // 先使用独立令牌，接入 Run 取消后再改为随 Turn 中止。
+            cancellation: CancellationToken::new(),
+            messages,
+            query_source: QuerySource("agentloop".to_owned()),
+        })
+        .await;
+    }
+
+    fn should_skip(&self, payload: &AutoTurnStart) -> bool {
+        self.config.disabled || recursion_guard(&payload.query_source)
+    }
+
+    fn begin_attempt(
+        &self,
+        session_id: &SessionId,
+        turn_id: &str,
+        tokens: u64,
+        thresholds: Thresholds,
+    ) -> bool {
+        let mut sessions = self.sessions();
+        let state = sessions.entry(session_id.clone()).or_default();
+        state.on_turn_start(turn_id);
+        let allowed = !state.breaker_open()
+            && !state.compacted
+            && should_auto_compact(tokens, self.config.auto_enabled, thresholds);
+        allowed && state.begin_compaction()
+    }
+
+    async fn start_compaction(&self, payload: AutoTurnStart, tokens: u64) {
+        let compact = match self.run.get::<CompactService>() {
+            Ok(compact) => compact,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %payload.session_id,
+                    error = ?error,
+                    "compact_auto_compact_service_unavailable"
+                );
+                self.clear_compacting(&payload.session_id);
+                return;
+            }
+        };
+        let operation_id = Uuid::new_v4().to_string();
+        // TODO(design): started/ended 的 operation_id 仍需与 request_compaction 内部生成的
+        // 回执对齐；当前 CompactRequest 不接收外部操作 ID。
+        self.publish_started(&payload.session_id, &operation_id);
+        let request = CompactRequest {
+            trigger: CompactTrigger::Auto,
+            custom_instructions: None,
+            message_id: None,
+            direction: None,
+            model: payload.model.clone(),
+            deadline: Instant::now() + COMPACTION_DEADLINE,
+            cancellation: payload.cancellation.clone(),
+        };
+        let session_id = payload.session_id.clone();
+        let outcome = match compact
+            .call_async(|service, _| async move {
+                service.api.request_compaction(&session_id, request).await
+            })
+            .await
+        {
+            Ok(outcome) => outcome,
+            Err(error) => Err(CompactionFailure::Failed {
+                error: error.to_string(),
+                operation_id: operation_id.clone(),
+            }),
+        };
+        self.record_outcome(&payload.session_id, &operation_id, tokens, outcome)
+            .await;
+    }
+
+    /// `session.closed` 订阅处理器：清除会话级熔断与轮次状态。
+    pub fn on_session_closed(&self, session_id: &SessionId) {
+        self.sessions().remove(session_id);
+    }
+
+    fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, AutoCompactTrackingState>> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn clear_compacting(&self, session_id: &SessionId) {
+        if let Some(state) = self.sessions().get_mut(session_id) {
+            state.end_compaction();
+        }
+    }
+
+    /// 读取当前 token 与有效窗口；任一不可用时跳过本轮（响应式压缩兜底）。
+    fn measure(&self, payload: &AutoTurnStart) -> Option<(u64, u64)> {
+        let meter = self.meter(payload)?;
+        self.measure_with_meter(payload, &meter)
+    }
+
+    fn meter(&self, payload: &AutoTurnStart) -> Option<ServiceRef<ContextTokenMeterService>> {
+        let meter = match self.run.get::<ContextTokenMeterService>() {
+            Ok(meter) => meter,
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %payload.session_id,
+                    error = ?error,
+                    "compact_auto_meter_unavailable"
+                );
+                return None;
+            }
+        };
+        Some(meter)
+    }
+
+    fn measure_with_meter(
+        &self,
+        payload: &AutoTurnStart,
+        meter: &ServiceRef<ContextTokenMeterService>,
+    ) -> Option<(u64, u64)> {
+        // TODO(design): LoopStage 轮次起点当前不带工具清单；工具定义 token 由 meter 侧兜底。
+        let tools = ToolsContext::default();
+        meter
+            .call(|service, _| {
+                let tokens = service
+                    .api
+                    .get_token(
+                        &payload.session_id,
+                        &payload.messages,
+                        &tools,
+                        &payload.model,
+                        true,
+                    )
+                    .map_err(|error| {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            session_id = %payload.session_id,
+                            error = ?error,
+                            "compact_auto_token_estimate_failed"
+                        );
+                    })
+                    .ok()?;
+                let limits = service
+                    .api
+                    .get_effective_context_window_size(&payload.session_id, &payload.model)
+                    .map_err(|error| {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            session_id = %payload.session_id,
+                            error = ?error,
+                            "compact_auto_window_unavailable"
+                        );
+                    })
+                    .ok()?;
+                Some((tokens, limits.context_window))
+            })
+            .ok()
+            .flatten()
+    }
+
+    fn publish_warning(&self, session_id: &SessionId, state: TokenWarningState) {
+        if let Err(error) =
+            self.run
+                .context()
+                .emit::<TokenWarningStateChangedEvent>(TokenWarningStateChangedArgs {
+                    session_id: session_id.clone(),
+                    state,
+                })
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                error = ?error,
+                "compact_auto_warning_publish_failed"
+            );
+        }
+    }
+
+    fn publish_started(&self, session_id: &SessionId, operation_id: &str) {
+        if let Err(error) = self
+            .run
+            .context()
+            .emit::<CompactionStartedEvent>(CompactionStarted {
+                session_id: session_id.clone(),
+                operation_id: operation_id.to_owned(),
+                trigger: CompactTrigger::Auto,
+            })
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                operation_id,
+                error = ?error,
+                "compact_auto_started_publish_failed"
+            );
+        }
+    }
+
+    async fn record_outcome(
+        &self,
+        session_id: &SessionId,
+        operation_id: &str,
+        pre_tokens: u64,
+        outcome: Result<
+            context_management_contracts::session_management::compact::CompactionCommitted,
+            CompactionFailure,
+        >,
+    ) {
+        let (reason, error, record) = classify_outcome(outcome);
+        self.apply_tracking(session_id, record);
+        self.publish_ended(session_id, operation_id, pre_tokens, reason, error)
+            .await;
+    }
+
+    fn apply_tracking(&self, session_id: &SessionId, record: Option<bool>) {
+        let mut sessions = self.sessions();
+        // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
+        if let Some(state) = sessions.get_mut(session_id) {
+            state.end_compaction();
+            match record {
+                Some(true) => state.record_success(),
+                Some(false) => state.record_failure(),
+                None => {}
+            }
+        }
+    }
+
+    async fn publish_ended(
+        &self,
+        session_id: &SessionId,
+        operation_id: &str,
+        pre_tokens: u64,
+        reason: CompactionEndReason,
+        error: Option<String>,
+    ) {
+        // TODO(design): 摘要增量文本来自 compact 主流程；当前回执不含正文，delta 事件待接入。
+        let ended = CompactionEnded {
+            session_id: session_id.clone(),
+            operation_id: operation_id.to_owned(),
+            message_id: None,
+            reason,
+            error,
+            pre_tokens: Some(pre_tokens),
+            post_tokens: None,
+            summary_text: None,
+        };
+        if let Err(error) = self
+            .run
+            .context()
+            .waterfall::<CompactionEndedEvent, _, _>(ended, |ended| async move {
+                Ok::<_, CallbackError>(ended)
+            })
+            .await
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                operation_id,
+                error = ?error,
+                "compact_auto_ended_publish_failed"
+            );
+        }
+    }
+}
+
+fn classify_outcome(
+    outcome: Result<CompactionCommitted, CompactionFailure>,
+) -> (CompactionEndReason, Option<String>, Option<bool>) {
+    match outcome {
+        Ok(_) => (CompactionEndReason::Auto, None, Some(true)),
+        Err(CompactionFailure::Aborted { .. }) => {
+            // abort 不计入熔断计数。
+            (CompactionEndReason::Aborted, None, None)
+        }
+        Err(CompactionFailure::Failed { error, .. }) => {
+            (CompactionEndReason::Auto, Some(error), Some(false))
+        }
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/compact_auto/tests.rs"]
+mod tests;

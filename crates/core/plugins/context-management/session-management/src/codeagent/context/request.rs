@@ -15,7 +15,18 @@ impl Inner {
         model: ModelRef,
         query_source: QuerySource,
     ) -> Result<RequestContext, ViewError> {
-        let view = self.messages(session_id, revision.as_ref())?;
+        let view = match self.messages(session_id, revision.as_ref()) {
+            Ok(view) => view,
+            Err(ViewError::SessionNotFound) => {
+                self.session
+                    .api
+                    .open_session(session_id, None)
+                    .await
+                    .map_err(map_session_error)?;
+                self.messages(session_id, revision.as_ref())?
+            }
+            Err(error) => return Err(error),
+        };
         let tools = self.tools(session_id);
         let base = self
             .base_request(session_id, &model, &tools, view, query_source.clone())
@@ -228,11 +239,15 @@ fn tool_schemas(tools: &ToolsContext) -> Vec<ToolSchema> {
         .collect()
 }
 
-pub(super) fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
+pub(crate) fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
     messages.into_iter().filter_map(adapter_message).collect()
 }
 
 fn adapter_message(message: Message) -> Option<AdapterMessage> {
+    // 压缩边界只标记上下文起点，不进入模型消息；摘要消息紧随其后进入请求。
+    if message.kind == MessageKind::CompactBoundary {
+        return None;
+    }
     let role = match message.role {
         MessageRole::Assistant => Role::Assistant,
         MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,

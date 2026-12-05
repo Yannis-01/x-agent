@@ -172,17 +172,17 @@ impl Plugin for Dependencies {
         "test.session_controller.dependencies"
     }
 
-    fn prepare(&self, runtime: Self::Config) -> Result<Self::Input, Infallible> {
-        Ok(runtime)
+    fn prepare(&self, dependencies: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(dependencies)
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: PluginRunContext, runtime: &Self::Input) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
         ctx.provide(Arc::new(AgentRuntimeService {
-            api: Box::new(runtime.clone()),
+            api: Box::new(dependencies.clone()),
         }))
         .map_err(io::Error::other)?;
         ctx.provide(Arc::new(SessionService {

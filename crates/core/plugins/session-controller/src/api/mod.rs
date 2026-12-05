@@ -27,7 +27,6 @@ pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
 pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
 /// `GET /api/v2/session/status` 的 HTTP 路径，对应 `session.status` 契约。
 pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
-
 /// 一次插件代次持有的依赖：受理输入的 Runtime 与代次的存活信号。
 ///
 /// 路由处理器不能携带状态，所以在注册路由时把本代次的一份引用绑定进去。代次退役后

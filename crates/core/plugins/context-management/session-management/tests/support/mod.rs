@@ -335,16 +335,55 @@ impl SessionApi for FakeSession {
 
     fn replace_message<'a>(
         &'a self,
-        _session_id: &'a SessionId,
-        _range: context_management_contracts::session::MessageRange,
-        _messages: Vec<Message>,
-        _expected_revision: Option<MessageRevision>,
+        session_id: &'a SessionId,
+        range: context_management_contracts::session::MessageRange,
+        messages: Vec<Message>,
+        expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
-        Box::pin(async {
-            Err(ReplaceMessageError::Write(write_unsupported(
-                "replace_message",
-            )))
-        })
+        let mut state = self.locked();
+        if !state.sessions.contains(session_id) {
+            return Box::pin(async {
+                Err(ReplaceMessageError::Write(
+                    MessageWriteError::SessionNotFound,
+                ))
+            });
+        }
+        if let Some(expected) = &expected_revision {
+            let current = revision_of(&state);
+            if expected.revision_id != current.revision_id {
+                let stale = MessageWriteError::StaleRevision {
+                    expected: expected.clone(),
+                    actual: current,
+                };
+                return Box::pin(async move { Err(ReplaceMessageError::Write(stale)) });
+            }
+        }
+        let Some(start) = state
+            .messages
+            .iter()
+            .position(|message| message.id == range.start)
+        else {
+            return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
+        };
+        let Some(end) = state
+            .messages
+            .iter()
+            .position(|message| message.id == range.end)
+        else {
+            return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
+        };
+        if start > end {
+            return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
+        }
+        state.messages.splice(start..=end, messages);
+        state.revision += 1;
+        let receipt = AppendReceipt {
+            entry_seq: state.messages.len() as u64,
+            revision: state.revision,
+            receipt_id: format!("{session_id}:{}", state.revision),
+            uuid: uuid::Uuid::new_v4().to_string(),
+        };
+        Box::pin(async move { Ok(receipt) })
     }
 
     fn insert_message<'a>(

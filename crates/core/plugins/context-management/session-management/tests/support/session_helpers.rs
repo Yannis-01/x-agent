@@ -85,6 +85,7 @@ pub fn sample_message() -> Message {
         stop_reason: Some("end_turn".into()),
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -104,6 +105,7 @@ pub fn user_message(id: &str, text: &str) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -138,6 +140,7 @@ pub fn message(
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 

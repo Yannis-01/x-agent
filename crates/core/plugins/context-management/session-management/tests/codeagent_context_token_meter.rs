@@ -75,6 +75,7 @@ fn assistant_message(
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -93,6 +94,7 @@ fn text_message(id: &str, role: MessageRole, text: &str) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 

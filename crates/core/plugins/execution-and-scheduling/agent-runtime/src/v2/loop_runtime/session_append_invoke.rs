@@ -157,6 +157,7 @@ fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Messag
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 

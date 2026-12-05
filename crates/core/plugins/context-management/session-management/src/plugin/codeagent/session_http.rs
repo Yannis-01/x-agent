@@ -179,12 +179,22 @@ async fn messages(
         }
         Err(error) => return Err(session_error(error)),
     };
+    // 工具结果在后续消息里，先按调用 ID 建索引，供工具 part 合并成完成或失败状态。
+    let mut results: std::collections::HashMap<&str, (&Message, &MessageBlock)> =
+        std::collections::HashMap::new();
+    for message in &view.messages {
+        for block in &message.content {
+            if let MessageBlock::ToolResult { tool_use_id, .. } = block {
+                results.insert(tool_use_id.0.as_str(), (message, block));
+            }
+        }
+    }
     // 契约是 `MessageWithPartsArrayWithCursor`：`data` 加前后页游标。本端点不分页，游标恒为
     // null（契约里两端的 null 表示没有更多数据）。
     let data: Vec<serde_json::Value> = view
         .messages
         .iter()
-        .filter_map(|message| message_with_parts(session_id.as_str(), message))
+        .filter_map(|message| message_with_parts(session_id.as_str(), message, &results))
         .collect();
     Ok(Json(serde_json::json!({
         "data": data,
@@ -266,13 +276,19 @@ fn session_json(item: &SessionResponse) -> serde_json::Value {
 ///
 /// `core-wire` 只有 user 与 assistant 两种消息：工具结果在转录里按 user 消息保存，同样归入
 /// user；system 角色没有对应的线上结构，整条跳过。
-fn message_with_parts(session_id: &str, message: &Message) -> Option<serde_json::Value> {
+fn message_with_parts(
+    session_id: &str,
+    message: &Message,
+    results: &std::collections::HashMap<&str, (&Message, &MessageBlock)>,
+) -> Option<serde_json::Value> {
     let info = message_info(session_id, message)?;
     let parts: Vec<serde_json::Value> = message
         .content
         .iter()
         .enumerate()
-        .filter_map(|(index, block)| part_json(session_id, &message.id.0, message, index, block))
+        .filter_map(|(index, block)| {
+            part_json(session_id, &message.id.0, message, index, block, results)
+        })
         .collect();
     Some(serde_json::json!({ "info": info, "parts": parts }))
 }
@@ -282,16 +298,27 @@ fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value
     let created = created_millis(&message.timestamp);
     match message.role {
         MessageRole::System => None,
-        MessageRole::User | MessageRole::Tool => Some(serde_json::json!({
-            "id": message.id.0,
-            "sessionID": session_id,
-            "role": "user",
-            "time": { "created": created },
-            // user 消息必填的模型、接入方与代理标识没有数据来源，留空。
-            "modelID": "",
-            "providerID": "",
-            "agent": "",
-        })),
+        MessageRole::User | MessageRole::Tool => {
+            let mut info = serde_json::json!({
+                "id": message.id.0,
+                "sessionID": session_id,
+                "role": "user",
+                "time": { "created": created },
+                // user 消息必填的模型、接入方与代理标识没有数据来源，留空。
+                "modelID": "",
+                "providerID": "",
+                "agent": "",
+            });
+            if message
+                .meta
+                .get("isCompactSummary")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+            {
+                info["isCompactSummary"] = serde_json::json!(true);
+            }
+            Some(info)
+        }
         MessageRole::Assistant => {
             let mut info = serde_json::json!({
                 "id": message.id.0,
@@ -357,6 +384,7 @@ fn part_json(
     message: &Message,
     index: usize,
     block: &MessageBlock,
+    results: &std::collections::HashMap<&str, (&Message, &MessageBlock)>,
 ) -> Option<serde_json::Value> {
     let id = format!("{message_id}-{index}");
     let created = created_millis(&message.timestamp);
@@ -380,38 +408,57 @@ fn part_json(
             id: call_id,
             name,
             input,
-        } => Some(serde_json::json!({
-            "id": id,
-            "sessionID": session_id,
-            "messageID": message_id,
-            "type": "tool",
-            "callID": call_id.0,
-            "tool": name,
-            "state": {
-                "status": "pending",
-                "input": input.as_object().cloned().unwrap_or_default(),
-                "raw": input.to_string(),
-            },
-        })),
-        MessageBlock::ToolResult {
-            tool_use_id,
-            content,
-            ..
-        } => Some(serde_json::json!({
-            "id": id,
-            "sessionID": session_id,
-            "messageID": message_id,
-            "type": "text",
-            // 结果块是工具调用的输出；`core-wire` 的 text part 没有调用 ID 字段，把调用 ID
-            // 拼进文本，客户端仍能按它对应回 tool part。
-            "text": format!(
-                "[{}] {}",
-                tool_use_id.0,
-                content.as_str().map_or_else(|| content.to_string(), str::to_owned)
-            ),
-            "synthetic": true,
-            "ignored": false,
-        })),
+        } => {
+            let input_map = input.as_object().cloned().unwrap_or_default();
+            let start = created;
+            // 工具结果为 `completed` 或 `error`；调用还没有结果时是 `pending`。
+            let state = match results.get(call_id.0.as_str()) {
+                Some((
+                    result_message,
+                    MessageBlock::ToolResult {
+                        content, is_error, ..
+                    },
+                )) => {
+                    let end = created_millis(&result_message.timestamp);
+                    let text = content
+                        .as_str()
+                        .map_or_else(|| content.to_string(), str::to_owned);
+                    if *is_error {
+                        serde_json::json!({
+                            "status": "error",
+                            "input": input_map,
+                            "error": text,
+                            "time": { "start": start, "end": end },
+                        })
+                    } else {
+                        serde_json::json!({
+                            "status": "completed",
+                            "input": input_map,
+                            "output": text,
+                            "title": name,
+                            "metadata": {},
+                            "time": { "start": start, "end": end },
+                        })
+                    }
+                }
+                _ => serde_json::json!({
+                    "status": "pending",
+                    "input": input_map,
+                    "raw": input.to_string(),
+                }),
+            };
+            Some(serde_json::json!({
+                "id": id,
+                "sessionID": session_id,
+                "messageID": message_id,
+                "type": "tool",
+                "callID": call_id.0,
+                "tool": name,
+                "state": state,
+            }))
+        }
+        // 工具结果已经并入对应的 tool part，不再单独出 part。
+        MessageBlock::ToolResult { .. } => None,
         MessageBlock::Image(_)
         | MessageBlock::Document(_)
         | MessageBlock::Attachment(_)

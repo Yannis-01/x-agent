@@ -161,6 +161,7 @@ impl AttachmentSerializeService for TextSerializer {
             stop_reason: None,
             is_persist: true,
             is_mute: false,
+            meta: Default::default(),
         })
     }
 }
@@ -221,6 +222,7 @@ fn user_message(text: &str) -> Message {
         stop_reason: None,
         is_persist: true,
         is_mute: false,
+        meta: Default::default(),
     }
 }
 

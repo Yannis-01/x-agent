@@ -62,8 +62,8 @@ impl TransientHub {
     ) -> Option<TurnSignals> {
         let route = if let Some(bus) = bus {
             let session = call.session_id.as_ref()?.as_str().to_owned();
-            let routing = bus.routing_async(session).await.ok().flatten();
-            routing.map(|routing| (bus, routing.directory))
+            let directory = bus.directory_async(session).await.ok().flatten();
+            directory.map(|directory| (bus, directory))
         } else {
             None
         };

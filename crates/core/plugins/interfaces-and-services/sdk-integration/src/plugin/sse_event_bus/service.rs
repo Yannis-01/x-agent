@@ -1,8 +1,8 @@
 //! SSE 总线的运行状态、快照队列与生命周期。
 
 use core_contracts::sse_event::{
-    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration,
-    SseEventBusObservation, ServerEvent, SessionRoutingContext,
+    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
+    SseEventBusObservation,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -145,11 +145,11 @@ impl SseEventBusService {
         self
     }
 
-    /// 解析会话的路由上下文（owner 与 directory）。
-    pub async fn routing_async(
+    /// 解析会话目录。
+    pub async fn directory_async(
         &self,
         session: String,
-    ) -> Result<Option<SessionRoutingContext>, EventAppendError> {
+    ) -> Result<Option<String>, EventAppendError> {
         let source = self.2.clone().ok_or(EventAppendError::Unavailable)?;
         let queue = self
             .1
@@ -158,7 +158,7 @@ impl SseEventBusService {
             .map_err(|_| EventAppendError::Busy)?;
         tokio::task::spawn_blocking(move || {
             let _queue = queue;
-            source.session_routing(&session)
+            source.session_directory(&session)
         })
         .await
         .map_err(|_| EventAppendError::Unavailable)?

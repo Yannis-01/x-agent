@@ -88,6 +88,7 @@ fn resolve<T>(future: BoxFuture<'_, T>) -> T {
 fn user_input(chain: ChainEntryInput, text: &str) -> TranscriptMessageInput {
     TranscriptMessageInput {
         chain,
+        meta: Default::default(),
         r#type: MessageType::User,
         is_meta: None,
         is_auto_wake_up: None,

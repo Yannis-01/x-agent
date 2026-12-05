@@ -1,3 +1,5 @@
+mod session_create;
+pub use session_create::SESSION_CREATE;
 mod session_list;
 pub use session_list::SESSION_LIST;
 mod session_status;
@@ -27,6 +29,7 @@ pub use session_revert::SESSION_REVERT;
 mod session_summarize;
 pub use session_summarize::SESSION_SUMMARIZE;
 pub const CONTRACTS: &[&crate::Contract] = &[
+    &SESSION_CREATE,
     &SESSION_LIST,
     &SESSION_STATUS,
     &SESSION_GET,
