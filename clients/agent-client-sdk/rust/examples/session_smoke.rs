@@ -1,0 +1,40 @@
+//! 冒烟验证：用生成的 v1 客户端调用会话端点。
+
+use codeagent_sdk::{ClientOptions, v1};
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let options = ClientOptions {
+        base_url: "http://127.0.0.1:8765".to_string(),
+        auth_token: Some("1234".to_string()),
+        directory: None,
+        app_id: "smoke".to_string(),
+        api_key: "smoke".to_string(),
+        throw_on_error: true,
+        timeout: None,
+        fetch: None,
+        interceptors: Default::default(),
+        request_validator: None,
+        response_validator: None,
+        response_transformer: None,
+    };
+    let client = v1::create_code_agent_client_data(options).await?;
+    let sessions = client.session_list(None).await?;
+    println!("session_list: {} sessions", sessions.len());
+    if let Some(first) = sessions.first() {
+        println!("first: {} {}", first.id, first.title);
+        let detail = client.session_get(&first.id, None).await?;
+        println!("session_get: {} {}", detail.id, detail.title);
+        let messages = client.session_messages(&first.id, None).await?;
+        println!("session_messages: {} messages", messages.data.len());
+        for message in messages.data.iter().take(3) {
+            println!(
+                "  {} parts={} first_type={:?}",
+                message.parts.len(),
+                message.parts.len(),
+                message.parts.first().map(|part| serde_json::to_value(part).unwrap_or_default())
+            );
+        }
+    }
+    Ok(())
+}
