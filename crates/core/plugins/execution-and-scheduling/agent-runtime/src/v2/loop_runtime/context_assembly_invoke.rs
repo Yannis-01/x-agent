@@ -69,11 +69,6 @@ impl LoopEngine {
             })
         });
         let messages = ctx.request_messages.get_or_insert_with(|| {
-            if messages.is_empty()
-                && let Some(history) = &self.conversation_history
-            {
-                messages.extend(history.messages(session_id));
-            }
             let prompt = &ctx.input.prompt.text;
             let has_input = ctx.user_input_persisted && messages.last().is_some_and(|message| {
                 message.role == Role::User

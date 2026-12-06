@@ -20,8 +20,6 @@ where
     runtime_config: Arc<RuntimeConfig>,
     /// 为每个 Run 创建独立句柄的装配；实例持有其共享引用。
     loop_factory: Arc<F>,
-    /// 启用上下文装配时记录的公开对话，供同一实例的后续输入复用。
-    conversation_history: Option<ConversationHistory>,
     /// `SessionId → 实例` 目录与进行中的共享创建；发布与摘除都在同一把锁内完成。
     instance_directory: AgentRegistryHandle<F::Handle>,
 }
@@ -32,14 +30,12 @@ impl AgentRuntimeController<DefaultLoopFactory> {
         ctx: PluginRunContext,
         tool_authority: Option<Arc<ToolAuthority>>,
     ) -> Result<Self, AgentError> {
-        let history = ConversationHistory::default();
         let mut loop_factory = DefaultLoopFactory::new()
-            .with_plugin_ctx(ctx.clone())
-            .with_conversation_history(history.clone());
+            .with_plugin_ctx(ctx.clone());
         if let Some(authority) = tool_authority {
             loop_factory = loop_factory.with_tool_authority(authority);
         }
-        Self::assemble(ctx, RuntimeConfig::default(), loop_factory, Some(history))
+        Self::assemble(ctx, RuntimeConfig::default(), loop_factory)
     }
 }
 
@@ -54,7 +50,7 @@ where
         runtime_config: RuntimeConfig,
         loop_factory: F,
     ) -> Result<Self, AgentError> {
-        Self::assemble(ctx, runtime_config, loop_factory, None)
+        Self::assemble(ctx, runtime_config, loop_factory)
     }
 
     /// 校验限额与默认模型，然后建立本次代次的实例注册表。
@@ -62,7 +58,6 @@ where
         ctx: PluginRunContext,
         runtime_config: RuntimeConfig,
         loop_factory: F,
-        conversation_history: Option<ConversationHistory>,
     ) -> Result<Self, AgentError> {
         validate_runtime_config(&runtime_config)?;
         Ok(Self {
@@ -70,7 +65,6 @@ where
             runtime_id: format!("runtime-{}", NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)).into(),
             runtime_config: Arc::new(runtime_config),
             loop_factory: Arc::new(loop_factory),
-            conversation_history,
             instance_directory: Arc::new(Mutex::new(AgentRegistry::default())),
         })
     }
@@ -260,7 +254,6 @@ where
         let prompt = request.prompt.clone();
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
-        let conversation_history = self.conversation_history.clone();
         let generation = tokens.generation;
         let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
             Box::pin(async move {
@@ -303,7 +296,6 @@ where
                     agent_options,
                     runtime_config: runtime_config.clone(),
                     loop_factory,
-                    conversation_history,
                 });
                 let receipt = match agent_instance.accept_input(prompt) {
                     Ok(receipt) => receipt,

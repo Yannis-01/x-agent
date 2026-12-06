@@ -1,6 +1,5 @@
 //! V2 新增的 Agent Runtime、Agent Loop 。
 
-mod conversation_history;
 /// 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。
 pub mod loop_runtime;
 /// 按 Session 路由输入，管理实例代次、受理门禁和 worker 的关闭。

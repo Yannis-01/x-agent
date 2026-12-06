@@ -5,7 +5,6 @@ use super::{
     LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopLimits,
     LoopStage, LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
 };
-use crate::v2::conversation_history::ConversationHistory;
 use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, ErrorPhase, LoopCreateError, LoopErrorReason, LoopInput, LoopOutcome, StopReason,
 };
@@ -21,7 +20,6 @@ pub struct LoopEngine {
     pub(super) limits: LoopLimits,
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     pub(super) plugin_ctx: Option<PluginRunContext>,
-    pub(super) conversation_history: Option<ConversationHistory>,
     /// 宿主签发的工具权限域；工具目录查询与调用按它的根作用域发起。
     /// 未注入时不访问 Tool Runtime，只保留内置工具。
     pub(super) tool_authority: Option<Arc<ToolAuthority>>,
@@ -37,7 +35,6 @@ impl LoopEngine {
             extensions: Vec::new(),
             limits: LoopLimits::default(),
             plugin_ctx: None,
-            conversation_history: None,
             tool_authority: None,
         }
     }
@@ -50,10 +47,6 @@ impl LoopEngine {
     pub fn with_extension(mut self, extension: Arc<dyn LoopExtension>) -> Self {
         self.extensions.push(extension);
         self.extensions.sort_by_key(|e| e.priority());
-        self
-    }
-    pub(crate) fn with_conversation_history(mut self, history: ConversationHistory) -> Self {
-        self.conversation_history = Some(history);
         self
     }
     /// 绑定宿主签发的工具权限域；工具目录查询与调用都按它发起。
