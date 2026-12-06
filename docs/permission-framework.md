@@ -196,7 +196,7 @@ evaluate_permission
 
 | 配置项 | 用途 | 读取时机 |
 |---|---|---|
-| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default` | 每次为新会话建立记录时 |
+| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default`。写 `bypass` 与写 `bypassPermissions` 等价（TUI 的配置检查只接受 `bypass`）；其他名称必须与模式 ID 完全一致，无法识别时退回 `default` | 每次为新会话建立记录时 |
 | `permissions.allow` / `deny` / `ask` | 权限规则，保留配置分层对应的来源 | 插件启动时加载，配置变更时自动重新加载 |
 | `permissions.additionalDirectories` | 额外工作目录 | 每次权限判断 |
 | `permissions.disableBypassPermissionsMode` | 禁用 bypass 模式 | 插件启动时读取，配置变更时更新 |
