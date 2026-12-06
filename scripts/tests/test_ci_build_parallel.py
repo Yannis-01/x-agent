@@ -27,7 +27,6 @@ class CiBuildParallel(unittest.TestCase):
         for name in ("check_ssot_layout", "generate_core_plugin_catalog", "check_plugin_boundaries",
                      "check_test_layout", "export_openapi", "generate_rust_sdk"):
             (scripts / f"{name}.py").touch()
-        (self.root / "CodeAgentTUI").mkdir()
         self.bin = self.root / "bin"
         self.bin.mkdir()
         formatter = self.bin / "rustfmt"
@@ -46,7 +45,7 @@ class CiBuildParallel(unittest.TestCase):
 
     def start(self, **settings):
         env = dict(HOME=str(self.root), PATH=f"{self.bin}:/usr/bin:/bin", CI="true",
-                   CI_TOOLS_CACHE=str(self.root / "tools"), STATE=str(self.root), CODEAGENT_TUI_WORKSPACE=str(self.root / "CodeAgentTUI"), CARGO_BUILD_JOBS="4")
+                   CI_TOOLS_CACHE=str(self.root / "tools"), STATE=str(self.root), CARGO_BUILD_JOBS="4")
         env.update(settings)
         self.log = self.root / "console.log"
         with self.log.open("wb") as log:
@@ -88,16 +87,12 @@ class CiBuildParallel(unittest.TestCase):
             pass
 
     def assert_release_artifacts(self, platforms=BRANCHES[:-1]):
-        names = []
-        for platform in platforms:
-            windows = platform == "windows-x86_64"
-            suffix = ".exe" if windows else ""
-            names.extend(f"{platform}/bin/{name}" for name in (
-                "codeagent" + suffix,
-                "tui/codeagent-tui" + suffix))
+        binaries = ("codeagent", "codeagent-server", "codeagent-client", "codeagent-tui",
+                    "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        expected = [f"{platform}/{binary}{'.exe' if platform == 'windows-x86_64' else ''}"
+                    for platform in platforms for binary in binaries]
         paths = [Path(line) for line in (self.root / "dist").read_text().splitlines()]
-        actual = [str(path.relative_to(next(p for p in path.parents if p.name == "dist"))) for path in paths]
-        self.assertCountEqual(actual, names)
+        self.assertCountEqual([f"{path.parent.name}/{path.name}" for path in paths], expected)
         self.assertEqual((self.root / "saveDist.calls").read_text().splitlines(), ["saved"])
 
     def test_mr_saves_only_windows_while_gate_is_running(self):

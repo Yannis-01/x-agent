@@ -284,7 +284,7 @@ def write_zip(staged, assets, meta, build_time):
         for name, asset in sorted(assets.items()):
             with archive.open(zip_entry(name), "w") as item, reader(asset) as source:
                 hashes[name] = hash_stream(source, min(MAX_ASSET, MAX_ARCHIVE - destination.tell()), item)
-        archive.writestr(zip_entry(MANIFEST), canonical({"format_version": 2 if TUI_REVISION in meta else 1, **meta, "files": hashes}))
+        archive.writestr(zip_entry(MANIFEST), canonical({"format_version": 1, **meta, "files": hashes}))
         if build_time is not None:
             # Older workers ignore the authenticated comment.
             archive.comment = BUILD_TIME_COMMENT + build_time.encode("ascii")
@@ -327,7 +327,7 @@ def write_tar_zst(staged, assets, meta, build_time):
                     hashed = HashingReader(source)
                     archive.addfile(tar_entry(name, size), hashed)
                     hashes[name] = hashed.digest.hexdigest()
-            manifest = canonical({"format_version": 2 if TUI_REVISION in meta else 1, **meta, "files": hashes})
+            manifest = canonical({"format_version": 1, **meta, "files": hashes})
             if len(manifest) > member_limit(MANIFEST) or total + len(manifest) > MAX_TAR_PAYLOAD:
                 raise ReleaseError("tar.zst release payload exceeds its byte budget")
             total += len(manifest)
@@ -477,8 +477,7 @@ def inspect_archive(path):
             manifest = parse_json(archive.read(MANIFEST))
             if (not isinstance(manifest, dict)
                     or set(manifest) - {"expires_at", TUI_REVISION} != VERSION_FIELDS | {"format_version", "files"}
-                    or type(manifest["format_version"]) is not int or manifest["format_version"] not in (1, 2)
-                    or (manifest["format_version"] == 2 and TUI_REVISION not in manifest)):
+                    or type(manifest["format_version"]) is not int or manifest["format_version"] != 1):
                 raise ReleaseError("unsupported release manifest")
             validate_metadata({key: manifest[key] for key in VERSION_FIELDS | {TUI_REVISION} if key in manifest})
             build_time = None

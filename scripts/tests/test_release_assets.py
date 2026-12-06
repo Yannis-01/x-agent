@@ -169,7 +169,7 @@ class ReleaseAssets(unittest.TestCase):
                 archive = Path(temporary, target + ".zip")
                 package(archive, assets, identity)
                 with self.subTest(target=target), zipfile.ZipFile(archive) as bundle:
-                    self.assertEqual(inspect_archive(archive)["format_version"], 2)
+                    self.assertEqual(inspect_archive(archive)["format_version"], 1)
                     self.assertEqual(bundle.read(entry), assets[entry])
                     self.assertEqual(bundle.getinfo(entry).external_attr >> 16, stat.S_IFREG | 0o755)
                 if not entry.endswith(".exe") and shutil.which("zstd"):

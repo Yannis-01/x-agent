@@ -17,7 +17,7 @@ case "${0##*/}" in
     saveReport) cat > "$STATE/report" ;;
     saveDist)
         [[ ! -e "$STATE/saveDist.fail" ]] || exit 53
-        find "$@" \( -type f -o -type l \) -print > "$STATE/dist"
+        find "$@" -type f -print > "$STATE/dist"
         echo saved >> "$STATE/saveDist.calls"
         ;;
     saveLogs)
@@ -42,8 +42,7 @@ case "${0##*/}" in
             if [[ "$1" == -p ]]; then
                 shift
                 case "$1" in
-                    codeagent-core) binaries+=(codeagent) ;;
-                    codeagent-tui) binaries+=(codeagent-tui) ;;
+                    codeagent-core) binaries+=(codeagent codeagent-server) ;;
                     core-sdk) binaries+=(codeagent-client) ;;
                     agent-client-tui) binaries+=(codeagent-tui) ;;
                     codeagent-plugin-extension-management) binaries+=(codeagent-plugin-pack) ;;
@@ -57,10 +56,8 @@ case "${0##*/}" in
             binaries=(codeagent codeagent-server)
         fi
         phase=${CARGO_TARGET_DIR##*/}
-        if [[ $phase != tui ]]; then
-            barrier "$phase"
-            [[ ! -e "$STATE/$phase.fail" ]] || exit 47
-        fi
+        barrier "$phase"
+        [[ ! -e "$STATE/$phase.fail" ]] || exit 47
         mkdir -p "$dir"
         for bin in "${binaries[@]}"; do
             echo fixture > "$dir/$bin$suffix"

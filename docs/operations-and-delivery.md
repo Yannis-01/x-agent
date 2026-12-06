@@ -466,7 +466,7 @@ codeagent-launcher --root <安装目录> -- --data-dir <服务数据目录>
 
 可读取旧版指针的短 Git 提交和旧状态文件的代次、失败次数。版本目录始终从本机安装根推导。缺少执行器记录的旧版暂存文件保留，候选需要从签名包重新准备。
 
-启动器可直接从有完整版本指针的旧安装 `bin/` 启动。无原生发行清单的历史版本可使用 `codeagent-core`，Windows 使用对应的 `.exe`。普通启动先查当前、上一版本，再查安装根的 `bin/` 和进程的 PATH。任一版本目录都须通过 `install.complete` 检查。托管服务从签名服务包选择 `codeagent-server`，从格式 2 桌面包选择 `codeagent`。已安装的更新器需支持格式 2 才能激活原生桌面包。只有格式 1 更新器的托管机器，先用含新版更新器的完整格式 1 服务包升级，再发布格式 2 桌面包。直接解压联调 ZIP 可独立启动。原生发布门禁会用真实二进制验收旧版启动和未完成版本的回退。
+启动器可直接从有完整版本指针的旧安装 `bin/` 启动。无原生发行清单的历史版本可使用 `codeagent-core`，Windows 使用对应的 `.exe`。普通启动先查当前、上一版本，再查安装根的 `bin/` 和进程的 PATH。任一版本目录都须通过 `install.complete` 检查。签名候选及托管服务使用版本目录中的 `codeagent-server`。原生发布门禁会用真实二进制验收旧版启动和未完成版本的回退。
 
 新安装的更新事务原子创建 `updates/update.lock`，其中记录 PID、进程名、时间戳和执行器版本。准备进程取得锁后才消费一次性任务，事务结束时释放记录。持有操作系统锁的事务继续独占执行。没有操作系统锁的历史 JSON 租约在达到 600 秒、持有进程退出或 PID 已对应其他程序时可接管。内容损坏或来源不明的空文件保留供排查。已识别的旧 Rust 安装沿用原有的空锁文件，让新旧二进制继续在同一个文件上互斥。新版保留自身写入的检查点代次，以识别回退后旧执行器留下的空锁。
 
@@ -527,9 +527,9 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup-windows.signin
 
 ### 独立 TUI 安装包
 
-桌面包包含 Core 原生程序 `bin/codeagent` 和独立 TUI `bin/tui/codeagent-tui`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的两个条目都是可执行普通文件。桌面签名清单格式为 2，格式 1 的服务更新包继续使用原布局。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。
+桌面包包含 Core 原生程序 `bin/codeagent` 和独立 TUI `bin/tui/codeagent-tui`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的两个条目都是可执行普通文件。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。
 
-Jenkins 的产品构建使用 `.ci/release.sh` 固定的外部 TUI 提交。可用 `CODEAGENT_TUI_REVISION` 指定另一提交，或用 `CODEAGENT_TUI_WORKSPACE` 选择已有检出。
+Jenkins 将 `codeagent`、`codeagent-server`、`codeagent-client`、Core 仓的调试客户端 `codeagent-tui`、`codeagent-plugin-pack`、`codeagent-updater` 和 `codeagent-launcher` 平铺在各平台的工件目录。桌面包使用下面的 `--tui-workspace` 命令单独构建。
 
 在 Windows、Linux 或 macOS 的原生构建机上检出两个仓库，在 Core 根目录构建归档。Core 使用 Rust stable，TUI 应用使用其检出目录声明的工具链。签名和验证使用前文的发行签名流程。`verify --smoke` 在临时目录解包，核对两个二进制的版本，并通过实际入口检查会话参数转交、`--session-id` 的 UUID 校验和 `--output-format` 的格式校验。正式验收需要选择具备这些参数的 TUI 提交。
 
