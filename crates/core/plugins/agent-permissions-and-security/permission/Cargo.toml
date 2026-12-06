@@ -54,6 +54,9 @@ features = ["rt", "sync", "time", "macros"]
 [ "dependencies"."tool-execution-contracts" ]
 "workspace" = true
 
+[ "dependencies"."permission-contracts" ]
+workspace = true
+
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 

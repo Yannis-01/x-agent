@@ -1,19 +1,18 @@
 //! `PATCH /api/v{1,2}/session/{session_id}`（`session.update`）：识别请求里的更新字段，分发给
 //! 拥有该字段的领域服务，再把会话和各服务的实际结果组装成响应。
 //!
-//! 目前只有权限模式有写入路径：交给权限插件按会话切换，响应带上它返回的实际生效模式。
-//! 其余契约字段尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的成功响应。
+//! 目前只有权限模式有写入路径：经共享契约交给权限插件按会话切换，响应带上它返回的实际生效
+//! 模式。其余契约字段尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的成功响应。
 //! 凭据校验由宿主统一完成，这里不判断调用者身份。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
-use codeagent_plugin_permission::contracts::permission::{
-    EvaluationScope, ManageSessionPermissionMode, ModeSelection,
-};
-use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::SessionId;
 use core_wire::requests::prompt::PermissionModeInput;
 use core_wire::requests::session::SessionUpdateBody;
+use permission_contracts::{
+    SessionModeSwitch, SessionPermissionModeSwitchService, SwitchSessionPermissionMode,
+};
 use std::{io, sync::Arc};
 
 /// 更新会话的 V1 与 V2 路径，处理相同。
@@ -89,22 +88,21 @@ async fn switch_permission_mode(
         .and_then(|value| value.as_str().map(str::to_owned))
         .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))?;
     let service = context
-        .get::<SessionPermissionModeService>()
+        .get::<SessionPermissionModeSwitchService>()
         .map_err(|_| ApiError::internal("permission service is unavailable"))?;
-    let scope = EvaluationScope {
+    let switch = SessionModeSwitch {
         subject: tool_caller_subject(),
         workspace: None,
         session: session_id.to_string(),
+        mode,
     };
-    let snapshot = service
-        .call_async(move |service, _| {
-            let command = ModeSelection::new(scope, mode);
-            async move { service.set_session_permission_mode(command).await }
+    service
+        .call_async(move |service, _| async move {
+            service.switch_session_permission_mode(switch).await
         })
         .await
         .map_err(|_| ApiError::internal("permission service is unavailable"))?
-        .map_err(|_| invalid_request("permission_mode was not applied"))?;
-    Ok(snapshot.binding.mode_id)
+        .map_err(|_| invalid_request("permission_mode was not applied"))
 }
 
 /// 工具执行时调用方使用的主体：对话运行时的插件标识。

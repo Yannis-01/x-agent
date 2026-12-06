@@ -1,5 +1,6 @@
 //! 从宿主公开接口验证 session-controller 的会话控制路由经过真实宿主的 HTTP 访问。
 
+use core_bootstrap::LocalService;
 use std::{net::SocketAddr, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -116,12 +117,12 @@ async fn session_controller_routes_are_served_by_the_running_host() {
 async fn a_generated_session_is_a_uuid_v4_stored_under_dot_cac_projects() {
     const TOKEN: &str = "session-storage-server-token";
     let data = tempfile::tempdir().unwrap();
-    let service = LocalService::open_with_agent_model(
+    // 这里只验证会话 ID 与存储位置，不发起模型请求，按默认配置启动即可。
+    let service = LocalService::open_with_profile(
         data.path(),
         "127.0.0.1:0".parse().unwrap(),
         TOKEN,
         &Default::default(),
-        agent_model::TestModel(remember_name),
     )
     .await
     .unwrap();

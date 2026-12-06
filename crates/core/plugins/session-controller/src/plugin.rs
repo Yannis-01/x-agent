@@ -3,10 +3,10 @@
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, io, sync::Arc};
 
 mod factory;
@@ -36,7 +36,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .require::<AgentRuntimeService>()
             .require::<SessionService>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
-            .optional::<SessionPermissionModeService>()
+            .optional::<SessionPermissionModeSwitchService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
