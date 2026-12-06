@@ -15,6 +15,7 @@ fn invoke(args: &[&str]) -> Output {
 
 #[test]
 fn sdv_product_cli_process() {
+    let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     let output = invoke(&["--version"]);
     assert!(
         output.status.success(),
@@ -23,7 +24,7 @@ fn sdv_product_cli_process() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        concat!(env!("CARGO_PKG_VERSION"), " (CodeAgent)\n")
+        format!("{version} (CodeAgent)\n")
     );
     assert!(output.stderr.is_empty());
 
@@ -98,7 +99,7 @@ fn sdv_product_cli_process() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!({
-            "ok": true, "command_id": "flag.version", "data": { "version": env!("CARGO_PKG_VERSION"), "product": "CodeAgent" },
+            "ok": true, "command_id": "flag.version", "data": { "version": version, "product": "CodeAgent" },
         })
     );
     assert!(output.stderr.is_empty());
@@ -183,6 +184,7 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
     );
     let argv = config.path().join("argv.bin");
     let listener = config.path().join("tui-listener");
+    let data_dir = config.path().join(".cac");
     let invoke_product = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
         if args.is_empty() {
@@ -193,7 +195,7 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
             .args(args)
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT_SERVER_URL")
-            .env("CODEAGENT3_CONFIG_DIR", config.path())
+            .env("CODEAGENT3_CONFIG_DIR", &data_dir)
             .env("CODEAGENT_TUI_EXECUTABLE", &executable)
             .env("CODEAGENT_TEST_TUI_ARGV", &argv)
             .output()
@@ -233,6 +235,14 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         fs::remove_file(&argv).unwrap();
     }
 
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
     let address: std::net::SocketAddr = fs::read_to_string(&listener).unwrap().parse().unwrap();
     assert!(
         std::net::TcpStream::connect(address).is_err(),

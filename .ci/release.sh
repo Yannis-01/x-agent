@@ -52,7 +52,8 @@ esac
 # Publish one complete flat toolset, including when this output directory is reused.
 mkdir -p "$2/dist"
 staging=$(mktemp -d "$2/dist-$platform.XXXXXXXX")
-trap 'rm -rf -- "$staging"' EXIT
+# If rollback itself fails, keep the previous release for recovery.
+trap '[[ -e "$staging/previous" ]] || rm -rf -- "$staging"' EXIT
 mkdir "$staging/product"
 missing=()
 for name in "${release_binaries[@]}"; do
@@ -67,8 +68,5 @@ if (( ${#missing[@]} )); then
     printf 'Missing or invalid release artifact: %s\n' "${missing[@]}" >&2
     exit 1
 fi
-if [[ -e "$dist_dir" ]]; then mv -- "$dist_dir" "$staging/previous"; fi
-if ! mv -- "$staging/product" "$dist_dir"; then
-    if [[ -e "$staging/previous" ]]; then mv -- "$staging/previous" "$dist_dir"; fi
-    exit 1
-fi
+python3 "$(dirname "$0")/publish_release.py" "$staging" "$dist_dir"
+rm -rf -- "$staging/previous"

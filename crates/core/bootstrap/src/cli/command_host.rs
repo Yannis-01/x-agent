@@ -249,7 +249,7 @@ impl LocalTuiHost for Launcher {
                 .ok_or_else(|| {
                     io::Error::other("a local Core requires an absolute config directory")
                 })?;
-            std::fs::create_dir_all(&directory)?;
+            crate::service::create_data_dir(&directory)?;
             let launch = ServerLaunch::new(
                 Some(directory.canonicalize()?),
                 Some("127.0.0.1"),

@@ -1406,7 +1406,37 @@ fn legacy_launcher_finds_its_root_and_skips_an_unfinished_version_before_searchi
     fs::remove_file(root.join("bin/codeagent")).unwrap();
     assert_eq!(launch_from_root(), Some(13));
     fs::remove_file(first_path.join("codeagent-core")).unwrap();
+    assert_eq!(launch_from_root(), Some(14));
+    fs::remove_file(later_path.join("codeagent-server")).unwrap();
     assert_eq!(launch_from_root(), Some(16));
+}
+
+#[cfg(unix)]
+#[test]
+fn truncated_manifest_does_not_block_the_committed_server_or_rollback() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let active = build("3.0.0", 'a');
+    stage(&install, &active, b"#!/bin/sh\nexit 0\n");
+    assert_eq!(
+        install.activate_pending().unwrap(),
+        ActivationOutcome::Committed
+    );
+    let version = root
+        .path()
+        .join("versions")
+        .join(&active.version)
+        .join(&active.commit_id);
+    fs::write(version.join("release.json"), b"{").unwrap();
+    assert_eq!(install.launch(&["--start"], || false).unwrap(), 0);
+
+    stage(&install, &build("3.0.1", 'b'), b"#!/bin/sh\nexit 1\n");
+    assert_eq!(
+        install.activate_pending().unwrap(),
+        ActivationOutcome::RolledBack
+    );
+    assert_eq!(install.current().unwrap(), Some(active));
+    assert_eq!(install.launch(&["--start"], || false).unwrap(), 0);
 }
 
 #[cfg(unix)]

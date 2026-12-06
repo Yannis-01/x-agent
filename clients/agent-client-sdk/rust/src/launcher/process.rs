@@ -519,7 +519,24 @@ pub(crate) fn installed_runtime(directory: &Path) -> Option<PathBuf> {
     ]
     .into_iter()
     .map(|name| directory.join(name))
-    .find(|candidate| candidate.is_file())
+    .find(|candidate| {
+        if !candidate.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let Ok(path) = CString::new(candidate.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // The path is NUL-terminated. Check access with the credentials used by spawn.
+            unsafe {
+                libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+            }
+        }
+        #[cfg(not(unix))]
+        true
+    })
 }
 
 pub(crate) fn configured_runtime_dirs() -> impl Iterator<Item = PathBuf> {

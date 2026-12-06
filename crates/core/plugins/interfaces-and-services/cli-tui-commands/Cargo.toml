@@ -22,6 +22,9 @@ rustix = { version = "1", features = ["process"] }
 [target.'cfg(not(unix))'.dependencies]
 same-file = "1"
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_System_Console", "Win32_System_Threading"] }
+
 [dev-dependencies]
 cli-framework = { path = "../../../../common/cli-framework" }
 cmdline-host = { path = "../../../../common/cmdline-host" }

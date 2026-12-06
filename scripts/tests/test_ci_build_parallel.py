@@ -14,6 +14,38 @@ TOOLS = Path(__file__).parent / "fixtures/ci_parallel_tools.sh"
 BRANCHES = ("linux-x86_64", "linux-arm64", "windows-x86_64", "gate")
 
 
+@unittest.skipUnless(os.name == "posix", "Jenkins publishes on Unix")
+class ReleasePublish(unittest.TestCase):
+    def test_concurrent_publish_and_failed_replacement_keep_a_complete_flat_release(self):
+        script = ROOT / ".ci/publish_release.py"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dest = root / "dist" / "linux-arm64"
+            dest.parent.mkdir()
+            names = ("codeagent", "codeagent-tui", "codeagent-plugin-pack", "codeagent-launcher", "codeagent-updater")
+            writers = []
+            for version in range(12):
+                staging = root / str(version)
+                product = staging / "product"
+                product.mkdir(parents=True)
+                for name in names:
+                    (product / name).write_text(str(version))
+                writers.append(subprocess.Popen([sys.executable, script, staging, dest]))
+            self.assertEqual([p.wait(timeout=15) for p in writers], [0] * len(writers))
+            self.assertEqual({p.name for p in dest.iterdir()}, set(names))
+            versions = {(dest / name).read_text() for name in names}
+            self.assertEqual(len(versions), 1)
+            # Each displaced release was a whole directory in the next publisher's backup.
+            self.assertEqual(versions | {(p / names[0]).read_text() for p in root.glob("*/previous")},
+                             {str(v) for v in range(len(writers))})
+            failed = root / "failed"
+            failed.mkdir()
+            result = subprocess.run([sys.executable, script, failed, dest], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((failed / "previous").exists())
+            self.assertEqual({(dest / name).read_text() for name in names}, versions)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "Jenkins builds run in a Linux sandbox")
 class CiBuildParallel(unittest.TestCase):
     def setUp(self):

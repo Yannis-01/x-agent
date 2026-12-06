@@ -21,6 +21,8 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 
 mod factory;
+#[cfg(windows)]
+mod windows_console;
 pub use factory::Factory;
 
 #[cfg(test)]
@@ -164,6 +166,9 @@ impl TerminalClient {
         #[cfg(not(unix))]
         let terminate = std::future::pending::<Option<()>>();
 
+        #[cfg(windows)]
+        let console = windows_console::prepare(&mut self.command);
+
         let mut child = self
             .command
             .spawn()
@@ -174,10 +179,18 @@ impl TerminalClient {
             _ = terminate => None,
             () = shutdown => None,
         };
-        let Some(status) = status else {
-            stop_child(&mut child).await?;
-            return Err(io::Error::other("the terminal command was cancelled"));
+        let cancelled = status.is_none();
+        let status = match status {
+            Some(status) => status,
+            None => stop_child(&mut child).await?,
         };
+        #[cfg(windows)]
+        if !status.success() {
+            console.restore_after_interrupt();
+        }
+        if cancelled {
+            return Err(io::Error::other("the terminal command was cancelled"));
+        }
         if !status.success() {
             return Err(io::Error::other(format!(
                 "codeagent-tui exited with {status}"
@@ -187,17 +200,20 @@ impl TerminalClient {
     }
 }
 
-async fn stop_child(child: &mut Child) -> io::Result<()> {
+async fn stop_child(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
     request_child_stop(child);
 
-    // Windows delivers Ctrl+C to the attached console processes, including the TUI.
+    #[cfg(windows)]
+    windows_console::request_stop(child);
+
     // Give the child time to restore the inherited terminal before escalating.
     const TERMINAL_RESTORE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
     if let Ok(status) = tokio::time::timeout(TERMINAL_RESTORE_GRACE, child.wait()).await {
-        return status.map(|_| ());
+        return status;
     }
-    child.kill().await
+    child.start_kill()?;
+    child.wait().await
 }
 
 #[cfg(unix)]

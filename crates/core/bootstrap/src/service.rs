@@ -384,7 +384,7 @@ fn report_status(status: &StatusFile, reason: ReasonCode) {
     }
 }
 
-pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
+pub(crate) fn create_data_dir(data_dir: &Path) -> io::Result<()> {
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -392,7 +392,11 @@ pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
         use std::os::unix::fs::DirBuilderExt;
         directory.mode(0o700);
     }
-    directory.create(data_dir)?;
+    directory.create(data_dir)
+}
+
+pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
+    create_data_dir(data_dir)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)
