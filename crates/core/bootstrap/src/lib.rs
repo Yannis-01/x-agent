@@ -88,7 +88,6 @@ pub use worker_provider::VerifiedWorkerProvider;
 pub use worker_text_tool::{VerifiedWorkerTextTool, WorkerTextGateway};
 mod write_json;
 pub use models::*;
-use persistence::SNAPSHOT_SCHEMA_VERSION;
 pub use persistence::TurnPersistenceError;
 
 pub fn router(state: ServerState) -> Router {

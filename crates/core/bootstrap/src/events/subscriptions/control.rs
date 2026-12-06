@@ -1,9 +1,8 @@
 //! 显式订阅只在握手绑定会话内切换持久位置，快照沿用 HTTP 投影。
 
-use super::{EventReadError, Subscription, open_subscription};
+use super::{Subscription, open_subscription};
 use crate::{
     ErrorResponse, EventQuery,
-    device_credentials::TokenScope,
     events::controls::{
         ControlSession, MAX_CONTROL_RESPONSE_BYTES, Subscribe, internal_error, problem,
         response_frame,
@@ -26,7 +25,7 @@ pub(super) async fn subscribe(
     }
     let snapshot = json!({
         "sessionID": controls.session_id.clone(),
-        "lastSequence": 0,
+        "lastSequence": 0_i32,
     });
     let query = EventQuery {
         cursor: Some(

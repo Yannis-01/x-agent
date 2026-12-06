@@ -136,7 +136,7 @@ pub(super) async fn mount(
     state: &mut ServerState,
     profile: Option<PublishedProfile>,
     data_dir: &Path,
-    deletion_fence: SessionDeletionFence,
+    _deletion_fence: SessionDeletionFence,
     feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
     let tool_cwd = profile

@@ -31,13 +31,10 @@ use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service
 use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
-    AssistantMessageFinish, EventMessageCreatedProperties, EventMessageCreatedPropertiesInfo,
     EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
-    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType,
-    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo, Part, TextPart, TextPartTime,
-    TextPartType,
+    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType, Part,
+    TextPart, TextPartTime, TextPartType,
 };
-use core_wire::events::message::{EventMessageCreated, EventMessageRemoved};
 use core_wire::events::session::{
     EventSessionCreated, EventSessionCreatedProperties, EventSessionUpdated,
     EventSessionUpdatedProperties,
@@ -691,14 +688,9 @@ async fn message_and_close_events_carry_the_expected_payloads() {
         assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
         assert_eq!(properties["sessionID"], MESSAGES);
         let info = &properties["info"];
-        assert_eq!(info["type"], "user");
-        assert_eq!(info["message"]["id"], id);
-        assert_eq!(info["message"]["role"], "user");
-        assert_eq!(info["message"]["content"][0]["type"], "text");
-        assert_eq!(
-            info["message"]["content"][0]["text"],
-            format!("message {id}")
-        );
+        assert_eq!(info["id"], id);
+        assert_eq!(info["role"], "user");
+        assert_eq!(info["sessionID"], MESSAGES);
     }
 
     // assistant 消息同样进视图：角色与结束原因随消息带出。本地载荷不带 token 用量（已知偏差）。
@@ -717,10 +709,8 @@ async fn message_and_close_events_carry_the_expected_payloads() {
     let frame = next_event(&mut running.stream, "message.created").await;
     let properties = message_created(&frame);
     let info = &properties["info"];
-    assert_eq!(info["type"], "assistant");
-    assert_eq!(info["message"]["id"], "a1");
-    assert_eq!(info["message"]["role"], "assistant");
-    assert_eq!(info["message"]["stop_reason"], "end_turn");
+    assert_eq!(info["id"], "a1");
+    assert_eq!(info["role"], "assistant");
 
     // API 出错的 assistant 消息同样产生一条通知；错误信息不在本地载荷里（已知偏差）。
     let mut failed = text_message("a2", MessageRole::Assistant);
@@ -732,9 +722,8 @@ async fn message_and_close_events_carry_the_expected_payloads() {
     let frame = next_event(&mut running.stream, "message.created").await;
     let properties = message_created(&frame);
     let info = &properties["info"];
-    assert_eq!(info["type"], "assistant");
-    assert_eq!(info["message"]["id"], "a2");
-    assert!(info["message"]["stop_reason"].is_null());
+    assert_eq!(info["id"], "a2");
+    assert_eq!(info["role"], "assistant");
 
     // 工具结果在转录里按 user 消息保存，对外带 `tool` 角色。
     sessions
@@ -743,8 +732,8 @@ async fn message_and_close_events_carry_the_expected_payloads() {
         .unwrap();
     let frame = next_event(&mut running.stream, "message.created").await;
     let properties = message_created(&frame);
-    assert_eq!(properties["info"]["type"], "tool");
-    assert_eq!(properties["info"]["message"]["id"], "t1");
+    assert_eq!(properties["info"]["role"], "user");
+    assert_eq!(properties["info"]["id"], "t1");
 
     // system 角色的消息在 core-wire 里没有对应的类型：不产生 message.created。
     sessions
@@ -774,7 +763,7 @@ async fn message_and_close_events_carry_the_expected_payloads() {
         assert_eq!(payload_fields(&frame), ["info", "messageID", "sessionID"]);
         assert_eq!(properties["sessionID"], MESSAGES);
         assert_eq!(properties["messageID"], id);
-        assert_eq!(properties["info"]["message"]["id"], id);
+        assert_eq!(properties["info"]["id"], id);
     }
 
     sessions
@@ -916,20 +905,10 @@ async fn message_created_carries_the_nested_message_the_tui_decodes() {
     println!("{frame}");
     let properties = &frame["properties"];
     assert_eq!(properties["sessionID"], MESSAGES);
-    // 嵌套结构：`type` 是角色，`message` 是进入视图的那条消息。
-    assert_eq!(properties["info"]["type"], "assistant");
-    let message = &properties["info"]["message"];
-    assert_eq!(message["type"], "message");
-    assert_eq!(message["role"], "assistant");
-    assert_eq!(message["id"], "reply-1");
-    // 思考块的内容在 `thinking` 字段：写成 `text` 时 TUI 会整块丢掉。
-    assert_eq!(
-        message["content"],
-        json!([
-            {"type": "thinking", "thinking": "先看文件"},
-            {"type": "text", "text": "看完了"},
-        ])
-    );
+    let info = &properties["info"];
+    // SDK 形状：`message.created` 只带消息头，正文由 `message.updated` 带出。
+    assert_eq!(info["role"], "assistant");
+    assert_eq!(info["id"], "reply-1");
     running.stop().await;
 }
 

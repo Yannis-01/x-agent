@@ -1266,21 +1266,11 @@ fn question_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     vec![asked, replied, rejected]
 }
 
-/// `session.updated` 的最小发射间隔：窗口内只保留最后一次通知。
-///
-/// 通知带的是变更后的完整会话信息，合并不会丢掉变更内容；客户端把它当作“重新读取会话”的
-/// 信号，不依赖它传递增量。
-const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
-
 /// 运行态通知（`session.state_changed`/`session.status`）的最小发射间隔。
 ///
 /// 通知只表达“当前状态”，窗口内丢弃中间态、窗口末补发最新一条是安全的；终态事件
 /// （`session.idle`/`session.completed`/`session.error`）不节流。
 const SESSION_STATUS_INTERVAL: Duration = Duration::from_millis(100);
-
-/// 事件流的订阅方是本机的使用者。只登记到会话服务的会话在存储层没有登记，没有存储层给出的
-/// 所有者，按它路由。
-const LOCAL_OWNER: &str = "local-user";
 
 /// 只登记到会话服务的会话：组合根没有从存储层得到的登记数据。
 ///

@@ -3,9 +3,7 @@
 use crate::{
     ErrorResponse, RequestIdentity, ServerState,
     device_credentials::TokenScope,
-    model_scope::{
-        ModelScopeError, admission_scope, authorize_model_catalog_scope, load_session_model_scope,
-    },
+    model_scope::{ModelScopeError, authorize_model_catalog_scope, load_session_model_scope},
     write_json::WriteJson,
 };
 use agent_runtime_contracts::TurnAdmissionScope;
@@ -340,22 +338,6 @@ fn transcript_session_error(error: TranscriptModelError) -> ModelHttpError {
         TranscriptModelError::SessionNotFound => ModelHttpError::SessionNotFound,
         TranscriptModelError::Unavailable => ModelHttpError::Unavailable,
     }
-}
-
-pub(crate) fn session_selection(
-    state: &ServerState,
-    session_id: &str,
-    owner: Option<&str>,
-) -> Result<Option<ModelReference>, ModelSelectionError> {
-    state
-        .model_selector()
-        .map(|selector| {
-            load_session_model_scope(state, session_id, admission_scope(owner))?;
-            selector
-                .current(session_id, admission_scope(owner))
-                .map(|choice| model_reference(choice.model))
-        })
-        .transpose()
 }
 
 pub(crate) async fn get_default_model(
