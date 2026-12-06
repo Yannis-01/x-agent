@@ -236,14 +236,27 @@ impl ModelSelectionBackend for Selection {
         scope: TurnAdmissionScope<'_>,
     ) -> Result<SessionModelChoice, ModelSelectionError> {
         self.require_active()?;
-        let stored = self.config.store.read_session(session_id, scope)?;
+        let stored = match self.config.store.read_session(session_id, scope) {
+            Ok(stored) => stored,
+            Err(ModelSelectionError::SessionNotFound) => None,
+            Err(error) => return Err(error),
+        };
         let revision = stored.as_ref().map(|selection| selection.revision);
         let stored = stored.map(|selection| selection.model);
         // 旧会话的缺省读值仍取部署默认，个人偏好只在创建时读取。
         let model = match &stored {
             Some(model) => model.clone(),
             None => {
-                let routes = self.config.store.session_scope(session_id, scope)?;
+                let routes = match self.config.store.session_scope(session_id, scope) {
+                    Ok(routes) => routes,
+                    Err(ModelSelectionError::SessionNotFound) => match scope {
+                        TurnAdmissionScope::Owner(owner) => ModelRouteScope::new(owner, None),
+                        TurnAdmissionScope::Launcher => {
+                            return Err(ModelSelectionError::ModelUnavailable);
+                        }
+                    },
+                    Err(error) => return Err(error),
+                };
                 self.config
                     .catalog
                     .deployment_default_for(&routes)

@@ -6,9 +6,9 @@
 use context_management_contracts::context::{
     AnchorSource, EstimateAnchor, EstimateBreakdown, MeterError,
 };
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::Message;
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
 
 use super::LOG_TARGET;

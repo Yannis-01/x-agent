@@ -54,13 +54,22 @@ pub(crate) fn load_session_model_scope(
     session_id: &str,
     identity: TurnAdmissionScope<'_>,
 ) -> Result<Option<ModelRouteScope>, ModelSelectionError> {
-    let Some(store) = state.storage.as_ref() else {
+    let owner = match identity {
+        TurnAdmissionScope::Owner(owner) => owner,
+        TurnAdmissionScope::Launcher => return Ok(None),
+    };
+    let Some(sessions) = state.session_service() else {
         return Ok(None);
     };
-    let (scope, root) = store
-        .model_session_scope(session_id, identity)
-        .map_err(|_| ModelSelectionError::Unavailable)?
-        .ok_or(ModelSelectionError::SessionNotFound)?;
+    let cwd = sessions
+        .api
+        .get_cwd(&core_contracts::SessionId::from(session_id.to_owned()))
+        .map_err(|_| ModelSelectionError::SessionNotFound)?;
+    let root = cwd
+        .to_str()
+        .ok_or(ModelSelectionError::Unavailable)?
+        .to_owned();
+    let scope = ModelRouteScope::new(owner.to_owned(), None);
     load_workspace_settings(state, &scope, &root)?;
     Ok(Some(scope))
 }

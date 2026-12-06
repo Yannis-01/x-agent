@@ -395,24 +395,6 @@ impl LocalService {
             // 业务插件退役不影响事件流的汇聚与分发。
             let event_bus =
                 mount_sse_event_bus(&mut runtime, &store).await?;
-            let messages = runtime
-                .mount_service::<_, crate::session_messages::SessionMessageService>(
-                    crate::session_messages::SessionMessagePlugin,
-                    persistence.clone(),
-                )
-                .await?;
-            let projection = runtime
-                .mount_service::<_, crate::session_projection::SessionProjectionService>(
-                    crate::session_projection::SessionProjectionPlugin,
-                    persistence.clone(),
-                )
-                .await?;
-            let export = runtime
-                .mount_service::<_, crate::session_export::SessionExportService>(
-                    crate::session_export::SessionExportPlugin,
-                    persistence,
-                )
-                .await?;
             let recovery_evidence = runtime
                 .mount_service::<_, codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>(
                     codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidencePlugin,
@@ -422,9 +404,6 @@ impl LocalService {
             let mut state = ServerState::with_storage(store.clone());
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
-            state.bind_session_messages(messages);
-            state.bind_session_projection(projection);
-            state.bind_session_export(export);
             state.bind_recovery_evidence(recovery_evidence);
             let recovery = if recovered {
                 None

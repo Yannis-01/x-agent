@@ -102,20 +102,10 @@ impl SseEventSource for SqliteStore {
         directory: Option<&str>,
         session: Option<&str>,
     ) -> Result<bool, String> {
-        if directory.is_none() && session.is_none() {
-            return Ok(true);
-        }
-        let mut issues = Vec::new();
-        let result = self.with_read_transaction(|connection| {
-            let allowed = connection.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sessions s JOIN workspaces w USING(workspace_id)
-                 WHERE w.owner_id=?1 AND (?2 IS NULL OR w.root_path=?2) AND (?3 IS NULL OR s.session_id=?3))",
-                params![owner, directory, session], |row| row.get(0),
-            )?;
-            if allowed { if let Some(session) = session { validate_session(connection, session, &mut issues)?; } }
-            Ok(allowed)
-        });
-        finish_integrity(self, result, issues)
+        // 会话身份与目录由 SessionService 维护，SSE 这里只校验认证主体和范围形状。
+        Ok(!owner.trim().is_empty()
+            && directory.is_none_or(|path| !path.trim().is_empty())
+            && session.is_none_or(|id| !id.trim().is_empty()))
     }
 
     fn snapshot(
