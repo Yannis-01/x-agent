@@ -4,7 +4,7 @@
 
 **Goal:** 用户中止一次运行时，Loop 立即停止等待工具调用并进入结算；会话里每个工具调用都有结果并写明请求被用户终止；句柄状态每次变化都发出事件；shell 进程在收到结束信号后立即被强制结束。
 
-**Architecture:** 改动集中在 `agent-runtime` 的循环层（`loop_runtime`）和运行时层：工具等待与运行令牌取消赛跑，中止后每个调用由循环补写结果；轮次结算开始时向会话追加一条终止说明；中止后的结算写入共用一个 3 秒时限；句柄在状态变化并释放锁之后发出新的 `LoopStatusEvent`。事件类型定义在外部契约仓 CodeAgentContracts，本仓刷新依赖。执行器宽限期在 `bootstrap` 的装配处改为 0，执行器代码不动。
+**Architecture:** 改动集中在 `agent-runtime` 的循环层（`loop_runtime`）和运行时层：工具等待与运行令牌取消赛跑，中止后每个调用由循环补写结果；轮次结算开始时向会话追加一条终止说明；中止后的结算写入共用一个 3 秒时限；句柄在状态变化并释放锁之后发出新的 `LoopStatusEvent`。事件类型定义在外部契约仓 CodeAgentContracts，本仓刷新依赖。shell 的宽限期在 `bootstrap` 的装配处从 5 秒改为 1 秒，`tool-shell` 和执行器的代码不动。
 
 **Tech Stack:** Rust、tokio（`select!`、`time::timeout`）、Cordis 插件 SDK（`PluginRunContext::emit`、`Listener::sync`）、cargo git 依赖（CodeAgentContracts）、Python 3 标准库（e2e 驱动脚本）。
 
@@ -21,7 +21,7 @@
   - 终止说明的 `meta`：键 `agentInterrupted`，值 `user`
   - 客户端工具终态事件的文字保持 `operation was cancelled`（不改）。
   - 新事件名：`agent-runtime/loop-status`。
-- 结算写入总时限 `3s`，从第一次结算写入开始计时；执行器宽限期 `5s` → `0`。
+- 结算写入总时限 `3s`，从第一次结算写入开始计时；shell 宽限期 `5s` → `1s`（执行器先温和地请求进程树退出，最多等 1 秒，然后强制结束）。
 - 测试一律放在 crate 的 `tests/` 下（单元测试 `tests/unit/`，集成测试 `tests/<name>.rs`，辅助 `tests/support/`）；`src/` 里不新增测试，只沿用已有的 `#[cfg(test)] #[path]` 入口。提交前运行 `python -B scripts/check_test_layout.py`。
 - 日志和操作记录属性里不得出现提示词、模型响应、工具参数与输出、HTTP 正文、本机绝对路径。
 - 运行证据只写入 `tmp/`、`target/`、`e2e/runs/`。
@@ -53,12 +53,12 @@
 | `P/tests/loop.rs` | 状态事件的集成测试 10–13 | 6 |
 | `P/tests/support/session_recorder.rs` | 替身增加“写入前等待”能力 | 5 |
 | `P/tests/loop_session_append.rs` | 终止说明的集成测试 7、8 | 4、5 |
-| `crates/core/bootstrap/src/service/runtime_plugins/tools.rs` | `termination_grace` 改为 0 | 7 |
-| `crates/core/plugins/tools-and-extensions/tool-shell/src/shell.rs` | 配置校验允许 0 宽限期 | 7 |
-| `crates/core/plugins/tools-and-extensions/tool-shell/tests/shell_cancellation.rs` | 0 宽限期下取消立即结束进程 | 7 |
+| `crates/core/bootstrap/src/service/runtime_plugins/tools.rs` | `termination_grace` 改为 1 秒 | 7 |
 | `P/tests/unit/v2/loop_runtime/context.rs` | 结算时限的单测 | 5 |
 | `docs/execution-and-scheduling/agent-loop-design.md` | 同步取消结算、结果文字、终止说明、结算时限、状态事件 | 2、3、4、5、6 |
 | `e2e/run_e2e.py`、`e2e/README.md` | 时限改为 1 秒；核对会话末尾的工具结果和终止说明；记录无法构造的场景 | 8 |
+
+执行范围（2026-12-07 决定）：现在只执行 Task 1 在契约仓里的部分（Step 1–5 和本地提交；Step 6 的推送与合入、Step 7–9 在本仓刷新依赖，都等确认后再做）。Task 2–9（本仓的实现）后续再执行。
 
 任务顺序：1 → 2 → 3 → 4 → 5 → 6 → 7 → 8。任务 2、3、4、5、7、8 不依赖任务 1；如果契约仓暂时无法合入，可以先做这些任务，最后做 1 和 6。
 
@@ -1599,107 +1599,17 @@ git commit -m "feat(agent-runtime): emit a loop status event whenever the handle
 
 ---
 
-## Task 7: shell 收到结束信号后立即强制结束进程树
+## Task 7: shell 的宽限期从 5 秒改为 1 秒
 
 **Files:**
-- 修改：`crates/core/plugins/tools-and-extensions/tool-shell/src/shell.rs`（`ShellExecutorConfig::validate`）
-- 修改：`crates/core/plugins/tools-and-extensions/tool-shell/tests/shell_cancellation.rs`
 - 修改：`crates/core/bootstrap/src/service/runtime_plugins/tools.rs:115`
-- 修改：`docs/execution-and-scheduling/agent-loop-design.md`（如该文档提到了 shell 的宽限期；没有提到就不改）
 
 **Interfaces:**
-- 配置取值：`ShellExecutorConfig::termination_grace` 允许 `Duration::ZERO`，含义是收到结束信号后不等待，直接强制结束进程树。执行器（`local-subprocess-executor`）的代码不改，它已经接受 0：`executor.rs` 只检查 `checked_add` 是否溢出，`process_tree.rs::terminate` 在 `elapsed() >= grace` 时立即强制结束。
+- 配置取值：宿主装配的 shell 执行器 `termination_grace` 从 `Duration::from_secs(5)` 改为 `Duration::from_secs(1)`。`tool-shell` 的配置校验要求宽限期为正数，1 秒满足它，`tool-shell` 和执行器的代码不动。
 
-设计文档 4.6。写计划时核对代码发现一处设计没有覆盖到的地方：`ShellExecutorConfig::validate` 目前要求宽限期为正数（`shell.rs:38` 的 `self.termination_grace.is_zero()` 会让挂载插件时返回 `InvalidRequest`）。所以只把 `bootstrap` 的配置改成 0 会让 shell 工具挂载失败，本任务必须同时放宽这条校验。这是 `tool-shell` 的配置校验，不是执行器代码。
+设计文档 4.6：收到结束信号后，执行器先温和地请求进程树退出，最多等 1 秒，然后强制结束整个进程树并确认退出。循环不等进程结束，所以这段等待不占用中止到 idle 的时间。
 
-- [ ] **Step 1: 写失败的集成测试。** 在 `tool-shell/tests/shell_cancellation.rs` 末尾追加：
-
-```rust
-/// A zero termination grace is a valid configuration: cancellation ends the
-/// process tree at once instead of waiting for a graceful exit.
-#[tokio::test]
-async fn zero_termination_grace_is_accepted_and_ends_the_process_tree_at_once() {
-    for (kind, _) in shell_environment::programs() {
-        let f = Fixture::configured(
-            kind,
-            |_, shell| shell.shell.termination_grace = Duration::ZERO,
-            Some(PreToolDecision::Allow),
-        )
-        .await;
-        let token = CancellationToken::new();
-        let context = call_context_with_token(&f, token.clone());
-        let name = tool_name(kind);
-        let started = std::time::Instant::now();
-        let service = f.service.clone();
-        let prepare = service
-            .prepare(
-                call(name, serde_json::json!({ "command": waiting_script(kind) })),
-                context,
-            )
-            .await
-            .unwrap();
-        let prepared = match prepare {
-            ToolPreparation::Ready(prepared) => prepared,
-            ToolPreparation::Finished(result) => panic!("unexpected finish: {result:?}"),
-        };
-        let execution = tokio::spawn(async move { service.invoke(prepared).await.unwrap() });
-        wait_for_start(&f).await;
-        token.cancel();
-        let invocation = tokio::time::timeout(Duration::from_secs(15), execution)
-            .await
-            .unwrap()
-            .unwrap();
-        assert!(
-            matches!(invocation.outcome(), Err(ToolRuntimeError::Cancelled)),
-            "{kind:?}: {:?}",
-            invocation.outcome()
-        );
-        assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "{kind:?}: a zero grace must not wait before forcing the process tree to end: {:?}",
-            started.elapsed()
-        );
-        assert_eq!(f.native.snapshot().occupied, 0);
-        close(f).await;
-    }
-}
-```
-
-- [ ] **Step 2: 运行测试，确认失败原因是配置被拒绝。**
-
-```powershell
-cargo test -p codeagent-plugin-tool-shell --test shell_cancellation zero_termination_grace
-```
-
-预期：失败，错误信息里是 `called ``Result::unwrap()`` on an ``Err`` value` 和 `InvalidRequest`，说明 `termination grace positive` 这条校验拒绝了 0。
-
-- [ ] **Step 3: 放宽配置校验。** 把 `shell.rs` 里 `ShellExecutorConfig` 的文档注释和 `validate` 改为：
-
-```rust
-    /// Native termination grace; zero ends the process tree as soon as cancellation
-    /// arrives. a shell timeout does not skip resource cleanup.
-    pub termination_grace: Duration,
-```
-
-```rust
-    pub(crate) fn validate(&self) -> Result<(), ShellError> {
-        if Instant::now().checked_add(self.termination_grace).is_none()
-            || [&self.bash, &self.powershell]
-                .into_iter()
-                .flatten()
-                .any(|program| program.is_empty())
-        {
-            return Err(ShellError::InvalidRequest {
-                detail: "interpreter names must be nonempty and termination grace representable".into(),
-            });
-        }
-        Ok(())
-    }
-```
-
-- [ ] **Step 4: 运行测试。** 同 Step 2 的命令。预期：通过，耗时在 1 秒量级（启动 shell 加上强制结束）。
-
-- [ ] **Step 5: 把宿主装配的宽限期改为 0。** 在 `crates/core/bootstrap/src/service/runtime_plugins/tools.rs` 里把：
+- [ ] **Step 1: 修改宿主装配的宽限期。** 在 `crates/core/bootstrap/src/service/runtime_plugins/tools.rs` 里把：
 
 ```rust
                     termination_grace: Duration::from_secs(5),
@@ -1708,11 +1618,11 @@ cargo test -p codeagent-plugin-tool-shell --test shell_cancellation zero_termina
 改成：
 
 ```rust
-                    // 收到结束信号后立即强制结束进程树，不等工具自己退出。
-                    termination_grace: Duration::ZERO,
+                    // 收到结束信号后最多等 1 秒让进程树自己退出，然后强制结束。
+                    termination_grace: Duration::from_secs(1),
 ```
 
-- [ ] **Step 6: 回归执行器和 shell 的现有测试。**
+- [ ] **Step 2: 回归 shell 和执行器的现有测试。**
 
 ```powershell
 cargo test -p codeagent-plugin-tool-shell
@@ -1720,13 +1630,13 @@ cargo test -p codeagent-plugin-local-subprocess-executor
 cargo test -p codeagent-bootstrap
 ```
 
-预期：全部通过。执行器和 shell 的现有测试用自己的宽限期（50ms、100ms、800ms），不依赖 `bootstrap` 的默认值。超时路径现在在 `bootstrap` 装配下也是立即强制结束，这是设计文档 4.6 写明的取舍。
+预期：全部通过。这两个 crate 的现有测试用自己的宽限期（50ms、100ms、800ms、5 秒），不依赖 `bootstrap` 的默认值。`bootstrap` 没有断言这个配置值的测试，所以本任务不新增测试；实际效果在 Task 8 的 e2e 里验证。
 
-- [ ] **Step 7: 提交。**
+- [ ] **Step 3: 提交。**
 
 ```powershell
-git add crates/core/plugins/tools-and-extensions/tool-shell/src/shell.rs crates/core/plugins/tools-and-extensions/tool-shell/tests/shell_cancellation.rs crates/core/bootstrap/src/service/runtime_plugins/tools.rs
-git commit -m "feat(tool-shell): end the process tree at once when asked to stop"
+git add crates/core/bootstrap/src/service/runtime_plugins/tools.rs
+git commit -m "feat(bootstrap): shorten the shell termination grace to one second"
 ```
 
 ---
@@ -1753,7 +1663,7 @@ ABORT_LATENCY_LIMIT = 8.0
 
 ```python
 # 中止请求发出后，运行必须在这个时间内报告结束；超过它说明中止没有打断正在进行的工作。
-# 循环不再等待工具调用，shell 收到结束信号后立即强制结束进程树，所以上限是 1 秒。
+# 循环不再等待工具调用，所以上限是 1 秒；进程树在中止后最多再等 1 秒的宽限期才被强制结束，这不占用循环。
 ABORT_LATENCY_LIMIT = 1.0
 ```
 
@@ -1856,7 +1766,7 @@ Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" | Where-Object { $
 3. 把以“间隔超过 1 秒时脚本额外打印一行 `ABORT SLOW`”开头的整段替换为：
 
 ```markdown
-间隔超过 1 秒时脚本额外打印一行 `ABORT SLOW`。循环在运行被中止后不再等待工具调用，直接补写工具结果并结束运行；shell 工具收到结束信号后立即强制结束进程树，宿主配置的宽限期（`crates/core/bootstrap/src/service/runtime_plugins/tools.rs` 里的 `termination_grace`）是 0。所以工具执行中中止和模型生成中中止的间隔都在 0.1 秒以内。回到 idle 和进程实际结束是两个时刻：旧进程的退出确认由执行器负责，不占用循环。
+间隔超过 1 秒时脚本额外打印一行 `ABORT SLOW`。循环在运行被中止后不再等待工具调用，直接补写工具结果并结束运行，不等待进程结束。shell 工具收到结束信号后，执行器最多等宿主配置的宽限期（`crates/core/bootstrap/src/service/runtime_plugins/tools.rs` 里的 `termination_grace`，现在是 1 秒），然后强制结束进程树。所以工具执行中中止和模型生成中中止的间隔都在 0.1 秒以内。回到 idle 和进程实际结束是两个时刻：旧进程在 1 秒宽限期之后被强制结束，退出确认由执行器负责，不占用循环。
 ```
 
 4. 「还没有验证的场景」增加两条：
@@ -1896,7 +1806,7 @@ cargo test -p codeagent-plugin-local-subprocess-executor
 | 4.4 已取消结果的文字 | Task 3 | `results_without_text_use_a_fixed_description` |
 | 4.4 终止说明 | Task 4 | `interruption_notice_is_a_synthesized_user_message_marked_for_clients`、`sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice`、`an_abort_during_model_generation_writes_only_the_interruption_notice` |
 | 4.5 结算写入时限 | Task 5 | `context.rs` 单测 3 个、两个超时集成测试 |
-| 4.6 进程结束 | Task 7 | `zero_termination_grace_is_accepted_and_ends_the_process_tree_at_once` |
+| 4.6 进程结束 | Task 7 | 没有单元测试；Task 8 的 e2e 确认中止后没有残留进程 |
 | 4.7 状态事件 | Task 1、6 | `loop.rs` 的两个状态事件测试、契约仓测试 |
 | 6.1 句柄 9 | 现有行为 | `abort_finalizes_the_turn_and_seals_the_handle` |
 | 6.2 e2e | Task 8 | 用例 06、07、09、10、11、12 |
@@ -1910,4 +1820,4 @@ cargo test -p codeagent-plugin-local-subprocess-executor
 3. `tmp/`、`target/`：构建产物和运行证据，按仓库约定保留在忽略目录里，不手工删除。
 4. 计划执行过程中产生的临时打印（Task 8 Step 3 里临时加的调试输出）在提交或结束前删除。
 
-- [ ] **Step 4: 在最终说明里报告。** 包括：每个任务的提交号；`cargo test` 和 e2e 的实际结果；e2e 各用例的中止到 idle 的耗时，与设计文档 1.1 表格的对比；Step 3 的清理审查结果（删除了什么、保留了什么及原因）；与设计不一致的地方（目前已知两处：`tool-shell` 的配置校验需要放宽才能使用 0 宽限期；e2e 用例 13 无法构造，由集成测试覆盖）。
+- [ ] **Step 4: 在最终说明里报告。** 包括：每个任务的提交号；`cargo test` 和 e2e 的实际结果；e2e 各用例的中止到 idle 的耗时，与设计文档 1.1 表格的对比；Step 3 的清理审查结果（删除了什么、保留了什么及原因）；与设计不一致的地方（目前已知一处：e2e 用例 13 无法构造，由集成测试覆盖）。

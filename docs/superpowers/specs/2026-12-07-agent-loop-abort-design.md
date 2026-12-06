@@ -136,8 +136,8 @@ The tool call was cancelled by the user before it completed. Any partial effects
 
 - 循环只负责丢弃工具调用，不负责也不等待进程结束。
 - shell 工具被丢弃时发出结束信号。结束进程树由执行器的独立监督任务负责，它不依赖循环是否还在等待。
-- 执行器的宽限期从 5 秒改为 0：收到结束信号后立即强制结束整个进程树，再确认进程已经退出。确认环节有自己的时限，不占用循环。写实现计划时核对代码发现：shell 工具的配置校验（`tool-shell` 的 `ShellExecutorConfig::validate`）目前要求宽限期为正数，需要一并放宽才能配置为 0；执行器本身的代码不改，它已经接受 0。
-- 取舍：工具超时也改为立即强制结束。在非 Windows 平台上，这意味着会响应 TERM 信号的工具在超时后来不及做清理。Windows 上温和结束对控制台进程基本不起作用，原来的 5 秒多数情况下只是在等待。
+- 执行器的宽限期从 5 秒改为 1 秒：收到结束信号后先温和地请求进程树退出，最多等 1 秒，然后强制结束整个进程树，再确认进程已经退出。确认环节有自己的时限，不占用循环。宽限期定为 1 秒而不是 0：`tool-shell` 的配置校验要求宽限期为正数，1 秒不需要改 `tool-shell` 和执行器的代码，也给响应结束信号的进程留出短暂的清理时间。
+- 取舍：工具超时也只留 1 秒的清理时间。在非 Windows 平台上，响应 TERM 信号的工具需要在 1 秒内完成清理。Windows 上温和结束对控制台进程基本不起作用，原来的 5 秒多数情况下只是在等待。
 - 回到 idle 和进程实际结束是两个时刻。下一条消息紧接着运行时，旧进程可能还在退出确认的过程中。
 
 ### 4.7 状态与事件
@@ -225,7 +225,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 ### 6.3 回归检查
 
 - `cargo check --workspace --all-targets --locked`。
-- 宽限期改为 0 之后，工具超时的路径改为立即强制结束，重跑执行器和 shell 现有的超时测试。
+- 宽限期改为 1 秒之后，重跑执行器和 shell 现有的超时测试。
 - tool-runtime 本次不改代码，它的现有测试只做回归。
 
 ## 7. 涉及的代码位置
@@ -237,8 +237,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 | `agent-runtime/src/v2/loop_runtime/session_append_invoke.rs` | 终止说明的构造；结算写入的时限 |
 | `agent-runtime/src/v2/loop_runtime/engine.rs` | 轮次结算开始时写入终止说明 |
 | `agent-runtime/src/v2/loop_runtime/handle.rs` | 状态变化时发出事件 |
-| `bootstrap/src/service/runtime_plugins/tools.rs` | 执行器宽限期改为 0 |
-| `tool-shell/src/shell.rs` | 配置校验允许 0 宽限期 |
+| `bootstrap/src/service/runtime_plugins/tools.rs` | 执行器宽限期改为 1 秒 |
 | CodeAgentContracts：`agent-runtime-contracts` | 新增 `LoopStatusEvent` 和通知类型 |
 
 ## 8. 与概要设计 V1.1 的对应
