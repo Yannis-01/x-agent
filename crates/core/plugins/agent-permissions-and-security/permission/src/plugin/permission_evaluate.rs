@@ -16,6 +16,7 @@ use crate::contracts::services::permission_rules::{
 use crate::permission_evaluate::EvaluatePermission;
 use crate::permission_evaluate::handle_tool_execute_before::handle_tool_execute_before;
 use crate::permission_evaluate::list_available_permission_modes::ListAvailablePermissionModesImpl;
+use crate::permission_evaluate::session_mode_switch::SessionModeSwitcher;
 use crate::permission_evaluate::session_permission_adapters::{
     SessionMetaPermissionModeStore, SessionServiceDirectoryReader,
 };
@@ -43,6 +44,7 @@ use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
 };
+use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, sync::Arc};
 use tool_execution_contracts::services::tool_runtime::{ToolBeforeEvent, ToolBeforeRequest};
 
@@ -188,6 +190,10 @@ impl Plugin for PermissionEvaluatePlugin {
         );
         let session_records = sessions.clone();
         let shared_sessions = sessions.clone();
+        // 其他插件经共享契约切换会话权限模式：这里发布只依赖契约的服务槽。
+        let switcher = Arc::new(SessionModeSwitcher(Arc::clone(&sessions)));
+        ctx.provide(Arc::new(SessionPermissionModeSwitchService::new(switcher)))
+            .map_err(std::io::Error::other)?;
         ctx.provide(Arc::new(SessionPermissionModeService::new(sessions)))
             .map_err(std::io::Error::other)?;
         // 2. 规则：作为一个可选检查项接入，启动时加载内置规则和配置里的规则。
