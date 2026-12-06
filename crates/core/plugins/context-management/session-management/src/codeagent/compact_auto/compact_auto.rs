@@ -201,10 +201,9 @@ impl CompactAuto {
             }
         };
         let operation_id = Uuid::new_v4().to_string();
-        // TODO(design): started/ended 的 operation_id 仍需与 request_compaction 内部生成的
-        // 回执对齐；当前 CompactRequest 不接收外部操作 ID。
         self.publish_started(&payload.session_id, &operation_id);
         let request = CompactRequest {
+            operation_id: operation_id.clone(),
             trigger: CompactTrigger::Auto,
             custom_instructions: None,
             message_id: None,

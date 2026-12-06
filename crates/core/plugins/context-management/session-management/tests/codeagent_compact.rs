@@ -175,6 +175,7 @@ async fn request_compaction_writes_boundary_and_summary() {
         .unwrap()
         .unwrap();
     let request = CompactRequest {
+        operation_id: "op".to_owned(),
         trigger: CompactTrigger::Manual,
         custom_instructions: None,
         message_id: None,
@@ -195,6 +196,9 @@ async fn request_compaction_writes_boundary_and_summary() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
     assert_eq!(messages[1].kind, MessageKind::Conversation);
+    assert_eq!(messages[0].id.0, "compact-boundary-op");
+    assert_eq!(messages[1].id.0, "compact-summary-op");
+    assert_eq!(committed.operation_id, "op");
     let MessageBlock::Text(text) = &messages[1].content[0] else {
         panic!("summary message must be text");
     };
@@ -253,6 +257,7 @@ async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<Messa
                 .request_compaction(
                     &session_id,
                     CompactRequest {
+                        operation_id: "op".to_owned(),
                         trigger: CompactTrigger::Manual,
                         custom_instructions: None,
                         message_id: Some(MessageId("m2".to_owned())),
