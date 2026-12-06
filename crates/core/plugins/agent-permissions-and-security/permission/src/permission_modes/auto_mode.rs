@@ -34,8 +34,8 @@ const MAX_TOTAL_DENIALS: u32 = 20;
 pub struct AutoMode {
     classifier: Option<Arc<dyn AutoClassifier>>,
     // TODO(拒绝计数存放位置)：设计稿要求把计数保存在会话权限记录的模式状态里；
-    // 模式判断接口目前只返回判断结果，暂时按会话作用域保存在模式对象里，进程重启后清零。
-    denials: Mutex<BTreeMap<EvaluationScope, (u32, u32)>>,
+    // 模式判断接口目前只返回判断结果，暂时按会话 ID 保存在模式对象里，进程重启后清零。
+    denials: Mutex<BTreeMap<String, (u32, u32)>>,
 }
 
 impl AutoMode {
@@ -47,20 +47,20 @@ impl AutoMode {
         }
     }
 
-    fn reset_consecutive(&self, scope: &EvaluationScope) {
+    fn reset_consecutive(&self, session_id: &str) {
         if let Ok(mut denials) = self.denials.lock()
-            && let Some(entry) = denials.get_mut(scope)
+            && let Some(entry) = denials.get_mut(session_id)
         {
             entry.0 = 0;
         }
     }
 
-    fn record_denial(&self, scope: &EvaluationScope) -> Result<(u32, u32), PermissionError> {
+    fn record_denial(&self, session_id: &str) -> Result<(u32, u32), PermissionError> {
         let mut denials = self
             .denials
             .lock()
             .map_err(|_| PermissionError::StoreFailure("auto mode denial state poisoned".into()))?;
-        let entry = denials.entry(scope.clone()).or_insert((0, 0));
+        let entry = denials.entry(session_id.to_owned()).or_insert((0, 0));
         entry.0 = entry.0.saturating_add(1);
         entry.1 = entry.1.saturating_add(1);
         Ok(*entry)
@@ -101,21 +101,21 @@ impl PermissionMode for AutoMode {
             };
             match classifier.classify(eval).await? {
                 AutoClassify::Allow => {
-                    self.reset_consecutive(&eval.session.scope);
+                    self.reset_consecutive(&eval.session.session_id);
                     Ok(mode_vote(
                         DecisionVote::Allow,
                         "auto mode classifier allowed the operation",
                     ))
                 }
                 AutoClassify::Ask => {
-                    self.reset_consecutive(&eval.session.scope);
+                    self.reset_consecutive(&eval.session.session_id);
                     Ok(mode_vote(
                         DecisionVote::Ask,
                         "auto mode classifier asked for confirmation",
                     ))
                 }
                 AutoClassify::Deny => {
-                    let (consecutive, total) = self.record_denial(&eval.session.scope)?;
+                    let (consecutive, total) = self.record_denial(&eval.session.session_id)?;
                     if consecutive >= MAX_CONSECUTIVE_DENIALS || total >= MAX_TOTAL_DENIALS {
                         return Ok(mode_vote(
                             DecisionVote::Ask,

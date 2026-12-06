@@ -19,6 +19,10 @@ pub fn scope() -> EvaluationScope {
         session: "s".into(),
     }
 }
+/// 测试会话的 ID；会话权限模式只按它记录。
+pub fn session() -> String {
+    scope().session
+}
 pub fn call() -> FrozenToolCall {
     // TODO(权限请求映射)：这些是可控测试资料，真实事件字段、类型及参数格式仍待上游提供。
     FrozenToolCall {
@@ -141,7 +145,7 @@ pub async fn open(root: &Context, mode: &str) {
     root.get::<SessionPermissionModeService>()
         .unwrap()
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(ModeSelection::new(scope(), mode))
+            s.set_session_permission_mode(ModeSelection::new(session(), mode))
                 .await
         })
         .await
@@ -167,22 +171,22 @@ impl ManageSessionPermissionMode for TestSessionPermissionMode {
     }
     fn get_session_permission_mode(
         &self,
-        scope: EvaluationScope,
+        session_id: String,
     ) -> PermissionFuture<'_, SessionSnapshot> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.get_session_permission_mode(scope).await })
+                .call_async(|s, _| async move { s.get_session_permission_mode(session_id).await })
                 .await
                 .map_err(session_error)?
         })
     }
     fn restore_session_permission_mode(
         &self,
-        scope: EvaluationScope,
+        session_id: String,
     ) -> PermissionFuture<'_, SessionSnapshot> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.restore_session_permission_mode(scope).await })
+                .call_async(|s, _| async move { s.restore_session_permission_mode(session_id).await })
                 .await
                 .map_err(session_error)?
         })
@@ -264,7 +268,7 @@ pub async fn set_mode(root: &Context, mode: &str) {
     root.get::<SessionPermissionModeService>()
         .unwrap()
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(ModeSelection::new(scope(), mode.to_owned()))
+            s.set_session_permission_mode(ModeSelection::new(session(), mode))
                 .await
         })
         .await

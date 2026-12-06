@@ -704,7 +704,7 @@ impl Chain {
             .get::<SessionPermissionModeService>()
             .unwrap()
             .call_async(
-                |service, _| async move { service.get_session_permission_mode(scope()).await },
+                |service, _| async move { service.get_session_permission_mode(super::permission_evaluate::session()).await },
             )
             .await
             .unwrap()

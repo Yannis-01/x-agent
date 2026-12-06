@@ -1,7 +1,7 @@
 //! SDK HTTP 接口 permission.modes：按会话和工作目录列出当前可用的权限模式。
 use crate::contracts::permission::{
-    AvailablePermissionModes, EvaluationScope, GetPermissionMode, ModeBinding, PermissionFuture,
-    SessionPaths, SessionSnapshot,
+    AvailablePermissionModes, GetPermissionMode, ModeBinding, PermissionFuture, SessionPaths,
+    SessionSnapshot,
 };
 use crate::contracts::permission::{
     ListAvailablePermissionModes, ListAvailablePermissionModesQuery, PermissionModeInfo,
@@ -50,18 +50,14 @@ impl ListAvailablePermissionModes for ListAvailablePermissionModesImpl {
             {
                 return Ok(default_only());
             }
-            // 会话已有权限记录时用它的状态判断；没有记录时用一个只带会话和工作目录的临时状态，
+            // 会话已有权限记录时用它的状态判断；没有记录时用一个只带会话 ID 和工作目录的临时状态，
             // 查询可用模式不会为会话建立权限记录。
             let session = match &query.session_id {
                 Some(session_id) => self.sessions.find_session_permission_mode(session_id),
                 None => None,
             };
             let session = session.unwrap_or_else(|| SessionSnapshot {
-                scope: EvaluationScope {
-                    subject: "*".into(),
-                    workspace: query.workspace.clone(),
-                    session: query.session_id.clone().unwrap_or_default(),
-                },
+                session_id: query.session_id.clone().unwrap_or_default(),
                 revision: 0,
                 binding: ModeBinding {
                     mode_id: "default".into(),
