@@ -373,6 +373,7 @@ impl RuntimeEngine {
                             input,
                             &self.context,
                             rewriter.binding.namespace(),
+                            rewriter.binding.routing().clone(),
                             limits.cancellation_poll,
                             limits.max_json_depth.get(),
                         ),

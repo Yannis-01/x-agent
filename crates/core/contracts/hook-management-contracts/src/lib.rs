@@ -392,6 +392,14 @@ pub trait CodeAgentHooks: Send + Sync {
     fn event_catalog(&self) -> Vec<HookEventMetadata>;
     fn hooks_disabled(&self, cwd: &std::path::Path, session_id: &str) -> Result<bool, HookError>;
     fn list(&self, cwd: &std::path::Path, session_id: &str) -> Result<Vec<HookInfo>, HookError>;
+    /// Load the settings-backed hook snapshot for a directory before listing or
+    /// dispatching. The HTTP projection calls this on demand so a freshly
+    /// connected client sees user and project hooks without a prior session.
+    fn prepare_settings<'a>(
+        &'a self,
+        cwd: &'a std::path::Path,
+        session_id: &'a str,
+    ) -> HookFuture<'a, ()>;
     fn set_disabled(&self, disabled: bool) -> Result<(), HookError>;
     fn end_session(&self, session_id: &str) -> Result<(), HookError>;
 

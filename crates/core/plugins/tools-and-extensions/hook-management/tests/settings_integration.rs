@@ -161,6 +161,24 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
 }
 
 #[tokio::test]
+async fn http_listing_prepares_cwd_settings_without_a_session() {
+    let fixture = Fixture::new().await;
+    let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;
+    service
+        .0
+        .prepare_settings(&fixture.root, "")
+        .await
+        .unwrap();
+    let rows = service.0.list(&fixture.root, "").unwrap();
+    assert!(
+        rows.iter().any(|entry| entry.event == "PreToolUse"),
+        "settings hooks must be listed after preparing the cwd"
+    );
+    fiber.dispose().await.unwrap();
+    fixture.settings.dispose().await.unwrap();
+}
+
+#[tokio::test]
 async fn lifecycle_selects_settings_by_session_or_cwd_and_closes_only_the_session() {
     let fixture = Fixture::new().await;
     let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;

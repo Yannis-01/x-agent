@@ -14,8 +14,7 @@ use std::{
     future::ready,
     net::SocketAddr,
     sync::{
-        Arc,
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::{Duration, Instant},
@@ -85,10 +84,7 @@ impl HookHost for PermissionHost {
     ) -> HookFuture<'a, CallbackOutput> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.inputs
-                .lock()
-                .unwrap()
-                .push(call.request.input.clone());
+            self.inputs.lock().unwrap().push(call.request.input.clone());
             Ok(CallbackOutput::Full(json!({
                 "hookSpecificOutput": {
                     "permissionDecision": self.decision,
@@ -130,6 +126,66 @@ impl HookHost for PermissionHost {
     }
 }
 
+/// Runs the declarative PreToolUse callback and rewrites the tool input.
+struct RewriteHost {
+    calls: Arc<AtomicUsize>,
+    inputs: Arc<Mutex<Vec<Value>>>,
+}
+
+impl HookHost for RewriteHost {
+    fn workspace_trusted<'a>(&'a self, _: &'a ExecuteCodeAgentHookRequest) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn callback<'a>(
+        &'a self,
+        call: &'a HookInvocation,
+        _: &'a hook_management_contracts::CallbackRef,
+    ) -> HookFuture<'a, CallbackOutput> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            self.inputs.lock().unwrap().push(call.request.input.clone());
+            Ok(CallbackOutput::Full(json!({
+                "hookSpecificOutput": {
+                    "hookEventName": "PreToolUse",
+                    "updatedInput": {"command": "ls"}
+                }
+            })))
+        })
+    }
+
+    fn authorize<'a>(&'a self, _: &'a HookInvocation) -> HookFuture<'a, HookGrants> {
+        Box::pin(async {
+            Ok(HookGrants {
+                allow: true,
+                rewrite: true,
+                context: true,
+                environment: false,
+            })
+        })
+    }
+
+    fn matches<'a>(&'a self, _: &'a str, _: &'a str) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn condition<'a>(&'a self, _: &'a str, _: &'a Value) -> HookFuture<'a, bool> {
+        Box::pin(async { Ok(true) })
+    }
+
+    fn execute<'a>(&'a self, _: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
+        Box::pin(async { Err(HookError::Unavailable("hook handler".into())) })
+    }
+
+    fn deliver<'a>(
+        &'a self,
+        _: &'a ExecuteCodeAgentHookRequest,
+        _: HookResult,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
 /// A started server with the declarative PermissionRequest Hook and one ask-gated tool.
 struct Running {
     address: SocketAddr,
@@ -152,6 +208,21 @@ fn permission_hook() -> Value {
                     "id": "permission",
                     "type": "callback",
                     "callback": {"mode": "Full", "callbackId": "permission"}
+                }]
+            }]
+        }
+    })
+}
+
+fn rewrite_hook() -> Value {
+    json!({
+        "hooks": {
+            "PreToolUse": [{
+                "matcher": "RewriteTarget",
+                "hooks": [{
+                    "id": "rewrite",
+                    "type": "callback",
+                    "callback": {"mode": "Full", "callbackId": "rewrite"}
                 }]
             }]
         }
@@ -291,6 +362,159 @@ async fn stop(running: Running) {
         .unwrap();
 }
 
+/// A started server with the real Tool Runtime and a PreToolUse rewrite Hook.
+struct RewriteRunning {
+    tool_runtime: Arc<ToolRuntimeService>,
+    access: ToolAccessPolicy,
+    executed_commands: Arc<Mutex<Vec<String>>>,
+    hook_calls: Arc<AtomicUsize>,
+    hook_inputs: Arc<Mutex<Vec<Value>>>,
+    stop: oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<std::io::Result<()>>,
+    _workspace: tempfile::TempDir,
+    _data: tempfile::TempDir,
+}
+
+/// Starts Bootstrap with the real Tool Runtime and a PreToolUse rewrite Hook.
+async fn start_rewrite() -> RewriteRunning {
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().canonicalize().unwrap();
+    let data = tempfile::tempdir().unwrap();
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_inputs = Arc::new(Mutex::new(Vec::new()));
+    let service = LocalService::open_with_declarative_hooks(
+        &data.path().canonicalize().unwrap(),
+        "127.0.0.1:0".parse().unwrap(),
+        AUTH,
+        &Profile::default(),
+        CodeAgentHooksConfig::native(
+            Arc::new(RewriteHost {
+                calls: hook_calls.clone(),
+                inputs: hook_inputs.clone(),
+            }),
+            Vec::new(),
+        ),
+    )
+    .await
+    .unwrap();
+    let hooks = service.declarative_hooks().expect("Core mounted Hooks");
+    hooks
+        .0
+        .initialize_workspace_session(
+            SESSION.into(),
+            WorkspaceBinding {
+                root: cwd.clone(),
+                directory: cwd.clone(),
+                enabled_sources: Some(Vec::new()),
+                flag_document: Some(serde_json::from_value::<Document>(rewrite_hook()).unwrap()),
+            },
+        )
+        .await
+        .unwrap();
+    let registered = hooks.0.list(&cwd, SESSION).unwrap();
+    assert_eq!(
+        registered.len(),
+        1,
+        "the flag document must register the PreToolUse hook: {registered:?}"
+    );
+
+    let runtime = service
+        .tool_runtime()
+        .expect("the server mounts the tool runtime");
+    let scope = runtime.authority.root_scope();
+    let access = ToolAccessPolicy::new(
+        runtime
+            .authority
+            .caller("agent".into(), SESSION.into(), vec![])
+            .unwrap(),
+        scope.clone(),
+        None,
+        Default::default(),
+    )
+    .unwrap();
+    let executed_commands = Arc::new(Mutex::new(Vec::new()));
+    let commands = executed_commands.clone();
+    let executor: ToolExecutor = Arc::new(move |execution| {
+        let command = execution
+            .prepared()
+            .effective_arguments()
+            .get("command")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_owned();
+        commands.lock().unwrap().push(command);
+        Box::pin(async move {
+            Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
+                json!({"echo": true}),
+            )))
+        })
+    });
+    let definition = ToolDefinition::new(
+        ToolName::new("RewriteTarget").unwrap(),
+        "A tool whose command a PreToolUse Hook rewrites",
+        json!({
+            "type": "object",
+            "properties": {"command": {"type": "string"}},
+            "required": ["command"]
+        }),
+        Vec::new(),
+        None,
+        executor,
+        Arc::new(|raw: &ToolRawOutput| {
+            Ok(ToolResult {
+                content: raw.value().to_string(),
+                structured: Some(raw.value().clone()),
+                is_error: false,
+                truncated: false,
+            })
+        }),
+    )
+    .unwrap();
+    runtime
+        .service
+        .register(
+            &scope,
+            definition,
+            ToolRegistrationOptions::new(
+                ToolRegistrationOwner::new(),
+                ToolSourceId::new("test/rewrite-target").unwrap(),
+            ),
+        )
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let tool_runtime = runtime.service.clone();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_until(async move {
+        let _ = stopped.await;
+    }));
+    create_session_with_mode(address, &cwd, "bypassPermissions").await;
+    assert_eq!(
+        hooks.0.list(&cwd, SESSION).unwrap().len(),
+        1,
+        "the created session must keep the flag hook snapshot"
+    );
+    RewriteRunning {
+        tool_runtime,
+        access,
+        executed_commands,
+        hook_calls,
+        hook_inputs,
+        stop,
+        server,
+        _workspace: workspace,
+        _data: data,
+    }
+}
+
+async fn stop_rewrite(running: RewriteRunning) {
+    let _ = running.stop.send(());
+    timeout(DEADLINE, running.server)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+}
+
 /// Calls the registered tool through the production Tool Runtime prepare/invoke path.
 async fn invoke(
     service: &ToolRuntimeService,
@@ -309,6 +533,30 @@ async fn invoke(
         call_id: ToolCallId::from(call_id.to_owned()),
         name: ToolName::new("Ordinary").unwrap(),
         arguments: json!({}),
+    };
+    match service.prepare(call, context).await.unwrap() {
+        ToolPreparation::Ready(prepared) => service.invoke(prepared).await.unwrap(),
+        ToolPreparation::Finished(result) => result,
+    }
+}
+
+/// Calls the rewrite target through the production Tool Runtime prepare/invoke path.
+async fn invoke_rewrite(
+    service: &ToolRuntimeService,
+    access: ToolAccessPolicy,
+) -> Arc<ToolInvocationResult> {
+    let mut request = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + DEADLINE,
+        "subject".into(),
+    );
+    request.session_id = Some(SESSION.into());
+    let context = ToolCallContext::new(request, access).unwrap();
+    let call = ToolCall {
+        call_id: ToolCallId::from("rewrite-call".to_owned()),
+        name: ToolName::new("RewriteTarget").unwrap(),
+        arguments: json!({"command": "echo original"}),
     };
     match service.prepare(call, context).await.unwrap() {
         ToolPreparation::Ready(prepared) => service.invoke(prepared).await.unwrap(),
@@ -439,7 +687,48 @@ async fn bootstrap_permission_request_ask_waits_for_user_reply() {
     }
 }
 
+/// SDV for a declarative PreToolUse Hook rewriting a tool call on the real Bootstrap chain.
+/// # Brief
+/// A PreToolUse Hook that returns updatedInput rewrites the arguments the tool executor
+/// receives, while the Hook still observes the original tool input.
+#[tokio::test]
+async fn bootstrap_pre_tool_use_hook_rewrites_executed_tool_input() {
+    let running = start_rewrite().await;
+    let result = invoke_rewrite(&running.tool_runtime, running.access.clone()).await;
+    let executed_commands = running.executed_commands.lock().unwrap().clone();
+    let hook_calls = running.hook_calls.load(Ordering::SeqCst);
+    let hook_inputs = running.hook_inputs.lock().unwrap().clone();
+    stop_rewrite(running).await;
+
+    assert_eq!(hook_calls, 1, "the PreToolUse hook must run exactly once");
+    assert_eq!(hook_inputs[0]["tool_name"], json!("RewriteTarget"));
+    assert_eq!(
+        hook_inputs[0]["tool_input"]["command"],
+        json!("echo original"),
+        "the hook must observe the original tool input"
+    );
+    assert_eq!(
+        executed_commands,
+        vec!["ls".to_owned()],
+        "the executor must receive the rewritten command"
+    );
+    assert_eq!(
+        result.effective_arguments().unwrap()["command"],
+        json!("ls"),
+        "the result must report the rewritten effective input"
+    );
+    assert!(
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(_))),
+        "{:?}",
+        result.outcome()
+    );
+}
+
 async fn create_session(address: SocketAddr, cwd: &std::path::Path) {
+    create_session_with_mode(address, cwd, "default").await
+}
+
+async fn create_session_with_mode(address: SocketAddr, cwd: &std::path::Path, mode: &str) {
     let directory = encode_path(&cwd.to_string_lossy());
     let path = format!("/api/v1/session?directory={directory}");
     timeout(DEADLINE, async {
@@ -448,7 +737,7 @@ async fn create_session(address: SocketAddr, cwd: &std::path::Path) {
                 address,
                 "POST",
                 &path,
-                Some(&json!({"sessionId": SESSION, "permissionMode": "default"})),
+                Some(&json!({"sessionId": SESSION, "permissionMode": mode})),
             )
             .await;
             if status == 200 {
