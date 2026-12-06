@@ -261,8 +261,9 @@ impl HeadlessBackend for HeadlessRunner {
     fn run(&self, request: HeadlessRequest) -> HeadlessRun {
         Box::pin(async move {
             let data_dir = super::resident_data_dir::default_data_dir()?;
-            let launch = ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
-                .map_err(|error| io::Error::other(error.to_string()))?;
+            let launch =
+                ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
             let options = sdk_serve::launch_options(launch)?;
             let (done, finished) = tokio::sync::oneshot::channel();
             super::run_service(

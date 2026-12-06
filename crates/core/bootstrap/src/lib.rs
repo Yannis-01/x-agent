@@ -233,10 +233,7 @@ fn router_with_transport(
             "/api/v2/command/{commandId}/detail",
             get(commands::detail_v2),
         )
-        .route(
-            "/api/v2/command/{commandId}",
-            delete(commands::delete_v2),
-        )
+        .route("/api/v2/command/{commandId}", delete(commands::delete_v2))
         .route("/api/v2/skill/{name}", get(skills::detail_v2))
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。

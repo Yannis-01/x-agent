@@ -1,7 +1,7 @@
 //! 通过本机调度器验证记忆检索开关、持久权限和模型预算。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 
 const NOW: &str = "2026-11-22T00:00:00Z";
 const SUBJECT: &str = "local-user";

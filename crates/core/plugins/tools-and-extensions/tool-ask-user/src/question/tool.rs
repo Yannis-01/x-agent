@@ -3,13 +3,13 @@
 //! 执行体不直接发事件：状态变化通过 [`QuestionEvents`] 端口交给集成层，由它决定
 //! 如何通知客户端。这样问答工具只承担“合法的表单 + 一次性的决策”这一件事。
 
+use super::events::{
+    QuestionAskedProperties, QuestionRejectedProperties, QuestionRepliedProperties,
+};
 use super::model::{
     ASK_USER_QUESTION_DESCRIPTION, ASK_USER_QUESTION_TOOL_NAME, AskUserQuestionInput,
     AskUserQuestionOutput, PendingQuestion, PendingQuestionAgent, PendingQuestionTool,
     QuestionAnswer,
-};
-use super::events::{
-    QuestionAskedProperties, QuestionRejectedProperties, QuestionRepliedProperties,
 };
 use super::store::{PendingQuestionStore, QuestionDecision, QuestionStoreError};
 use super::validate::{self, QuestionValidationError};
@@ -481,7 +481,8 @@ impl AskUserQuestionTool {
                 QuestionDecision::rejected(reason.unwrap_or(DECLINED_REASON)),
             )
             .map_err(QuestionToolError::Store)?;
-        self.events.rejected(super::events::rejected(&pending, reason, event_timestamp()));
+        self.events
+            .rejected(super::events::rejected(&pending, reason, event_timestamp()));
         Ok(())
     }
 
@@ -491,8 +492,11 @@ impl AskUserQuestionTool {
     /// 不让一次写入失败把整个会话的中止卡住。
     pub fn reject_session(&self, session_id: &str, reason: &str) {
         for pending in self.store.reject_session(session_id, reason) {
-            self.events
-                .rejected(super::events::rejected(&pending, Some(reason), event_timestamp()));
+            self.events.rejected(super::events::rejected(
+                &pending,
+                Some(reason),
+                event_timestamp(),
+            ));
         }
     }
 

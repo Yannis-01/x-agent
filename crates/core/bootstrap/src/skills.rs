@@ -19,18 +19,17 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
 use core_wire::requests::skill::{SkillGetPath, SkillGetQuery};
 use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
-use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
 use extension_management_contracts::extensions::{SkillDetail, SkillDetailResponse200};
 use extension_management_contracts::requests::skill::{
-    SkillDisableRequest, SkillEnableRequest,
-    SkillEnableRequestState, SkillListQuery, SkillRemoveRequest, SkillRemoveRequestScope,
-    SkillValidateRequest,
+    SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillListQuery,
+    SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
 };
 use extension_management_contracts::responses::skill::{
-    SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState,
-    SkillInfoSource, SkillValidateResponse, SkillValidationError,
+    SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState, SkillInfoSource,
+    SkillValidateResponse, SkillValidationError,
 };
 use skill_command_contracts::{ExtensionError, ExtensionScope, SkillSummary};
 

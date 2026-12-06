@@ -105,7 +105,10 @@ pub struct QuestionTool {
 }
 
 /// 由挂起记录构造 `question.asked` 的负载。
-pub(super) fn asked(pending: &PendingQuestion, timestamp: EventTimestamp) -> QuestionAskedProperties {
+pub(super) fn asked(
+    pending: &PendingQuestion,
+    timestamp: EventTimestamp,
+) -> QuestionAskedProperties {
     QuestionAskedProperties {
         timestamp,
         id: pending.id.clone(),
@@ -164,7 +167,10 @@ pub(super) fn rejected(
 }
 
 /// 取子代理的一个可选字段。
-fn agent_field<T>(agent: Option<&PendingQuestionAgent>, pick: impl Fn(&PendingQuestionAgent) -> T) -> Option<T> {
+fn agent_field<T>(
+    agent: Option<&PendingQuestionAgent>,
+    pick: impl Fn(&PendingQuestionAgent) -> T,
+) -> Option<T> {
     agent.map(pick)
 }
 

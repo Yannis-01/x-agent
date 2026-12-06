@@ -15,7 +15,13 @@ pub(crate) fn catalog_runtime<'a>(
     routes: Option<&'a ModelRouteScope>,
     context: CallContext,
 ) -> ScopedModelRuntime<'a> {
-    ScopedModelRuntime::for_catalog(catalog, selector, routes, context, CodecRegistry::https_builtins())
+    ScopedModelRuntime::for_catalog(
+        catalog,
+        selector,
+        routes,
+        context,
+        CodecRegistry::https_builtins(),
+    )
 }
 
 pub(crate) struct BoundTurnRuntime<'a>(pub &'a ModelProviderService);

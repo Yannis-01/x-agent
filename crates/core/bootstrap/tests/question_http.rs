@@ -66,13 +66,10 @@ async fn start(directory: &Path) -> (SocketAddr, oneshot::Sender<()>, JoinHandle
     let address = service.local_addr().unwrap();
     let gateway = service.artifact_gateway();
     // 这里不发起模型请求；目录只是服务启动需要的最小配置。
-    let route = LoopbackModelProvider::new(
-        "127.0.0.1:9".parse().unwrap(),
-        "model-a",
-        Some("key-a"),
-    )
-    .unwrap()
-    .with_dispatch_fingerprint(None);
+    let route =
+        LoopbackModelProvider::new("127.0.0.1:9".parse().unwrap(), "model-a", Some("key-a"))
+            .unwrap()
+            .with_dispatch_fingerprint(None);
     let config = CatalogConfig {
         default: ModelRef {
             provider_id: "first".into(),

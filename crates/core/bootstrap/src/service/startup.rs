@@ -1124,9 +1124,7 @@ fn permission_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
 /// 与权限审批一致，问答状态只存在于进程内的挂起表，事件直接来自工具插件，
 /// 不经过会话存储，因此这里不需要读库，只用会话目录决定通知范围。
 fn question_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
-    use codeagent_plugin_tool_ask_user::{
-        QuestionAsked, QuestionRejected, QuestionReplied,
-    };
+    use codeagent_plugin_tool_ask_user::{QuestionAsked, QuestionRejected, QuestionReplied};
     fn notification<E>(
         event_type: &'static str,
         store: &SqliteStore,
@@ -1549,37 +1547,29 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     let part_updated = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartUpdatedEvent>::new(
-            "message_part_updated",
-            None,
-            move |payload| {
-                runtime_notice(
-                    &store,
-                    &sessions,
-                    "message.part.updated",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
-            },
-        )
+        EventMapping::<MessagePartUpdatedEvent>::new("message_part_updated", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "message.part.updated",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
         .into()
     };
     let part_delta = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartDeltaEvent>::new(
-            "message_part_delta",
-            None,
-            move |payload| {
-                runtime_notice(
-                    &store,
-                    &sessions,
-                    "message.part.delta",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
-            },
-        )
+        EventMapping::<MessagePartDeltaEvent>::new("message_part_delta", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "message.part.delta",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
         .into()
     };
     // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，
