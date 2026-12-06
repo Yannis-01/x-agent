@@ -49,10 +49,10 @@ impl SeenResults {
             })
             .flatten()
             .filter_map(|block| match block {
-                ContentBlock::ToolResult { content, .. } => match content {
-                    Some(MessageContent::Text(text)) => Some(text.clone()),
-                    _ => None,
-                },
+                ContentBlock::ToolResult {
+                    content: Some(MessageContent::Text(text)),
+                    ..
+                } => Some(text.clone()),
                 _ => None,
             })
             .collect();

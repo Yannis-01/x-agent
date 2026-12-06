@@ -505,12 +505,10 @@ impl ToolGateway for FakeToolRuntime {
             }
             self.record(&call.id, CallEvent::Started);
             let gate = self.gate(&call.id);
-            loop {
-                tokio::select! {
-                    biased;
-                    () = request.cancellation_token.cancelled() => break,
-                    () = gate.notified() => break,
-                }
+            tokio::select! {
+                biased;
+                () = request.cancellation_token.cancelled() => (),
+                () = gate.notified() => (),
             }
             let outcome = match Self::cancelled_outcome(&request) {
                 Some(outcome) => outcome,
