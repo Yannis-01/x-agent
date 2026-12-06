@@ -1,4 +1,4 @@
-use crate::settings::{ChangeFuture, ChangeHook, SettingsEngine};
+use crate::settings::{ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths};
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use configuration_and_feature_flags_contracts::services::{
     BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
@@ -150,15 +150,21 @@ impl SettingsBackend for Services {
 #[derive(Default)]
 pub struct SettingsPlugin;
 impl Plugin for SettingsPlugin {
-    type Config = Arc<SettingsEngine>;
-    type Input = Self::Config;
-    type PrepareError = Infallible;
+    /// Explicit paths override the process environment for this plugin instance.
+    type Config = Option<SettingsPaths>;
+    /// Cordis keeps the field catalog and workspace bindings across restarts of this instance.
+    type Input = Arc<SettingsEngine>;
+    type PrepareError = SettingsError;
     type ApplyError = ResourceError;
     fn name(&self) -> &str {
         SettingsProvider::NAME
     }
-    fn prepare(&self, engine: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(engine)
+    fn prepare(&self, paths: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        let paths = match paths {
+            Some(paths) => paths,
+            None => SettingsPaths::from_env()?,
+        };
+        Ok(Arc::new(SettingsEngine::new(paths)))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()

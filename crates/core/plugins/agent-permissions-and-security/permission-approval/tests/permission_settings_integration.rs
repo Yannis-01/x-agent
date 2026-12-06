@@ -1,9 +1,6 @@
 //! 权限模块通过配置模块的真实服务读取配置：挂载真实的配置插件，验证规则和默认模式来自配置文件。
 pub mod support;
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
-};
+use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use codeagent_plugin_permission::contracts::permission::{
     DecisionVote, ManageSessionPermissionMode, ModeSelection, PermissionDecision, PermissionError,
 };
@@ -20,17 +17,16 @@ use codeagent_plugin_permission_approval::contracts::permission_approval::*;
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
 use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use configuration_and_feature_flags_contracts::settings::WritableSource;
 use configuration_and_feature_flags_contracts::settings::{ConfigRead, WorkspaceBinding};
-use configuration_and_feature_flags_contracts::settings::{
-    ConfigSource, SettingsEdit, SettingsValue, WritableSource, WriteFields,
-};
 use cordis_plugin_sdk::{Context, PreparedPlugin, ServiceRef};
 use serde_json::json;
 use std::{future::Future, pin::Pin, sync::Arc};
 use support::permission_approval::{TestManager, request as ask_request};
 use support::permission_evaluate::{evaluate_request, request, runtime, scope};
+use support::settings::{set_field, write_user_settings};
 
-fn write_settings(name: &str, body: &str) -> (Arc<SettingsEngine>, std::path::PathBuf) {
+fn write_settings(name: &str, body: &str) -> (SettingsPaths, std::path::PathBuf) {
     let root_dir = std::env::temp_dir().join(format!(
         "permission-settings-{name}-{}-{}",
         std::process::id(),
@@ -39,15 +35,7 @@ fn write_settings(name: &str, body: &str) -> (Arc<SettingsEngine>, std::path::Pa
             .unwrap()
             .as_nanos()
     ));
-    let user_dir = root_dir.join("user");
-    std::fs::create_dir_all(&user_dir).unwrap();
-    std::fs::write(user_dir.join("settings.json"), body).unwrap();
-    let engine = Arc::new(SettingsEngine::new(SettingsPaths {
-        home_dir: root_dir.clone(),
-        user_dir,
-        additional_dir: None,
-    }));
-    (engine, root_dir)
+    (write_user_settings(&root_dir, body), root_dir)
 }
 
 /// 不会被取消的效果信号。
@@ -77,7 +65,7 @@ async fn sdv_settings_from_configuration_plugin() {
             .unwrap()
             .as_nanos()
     ));
-    let (engine, root_dir) = write_settings(
+    let (paths, root_dir) = write_settings(
         "main",
         &format!(
             r#"{{"permissions":{{"defaultMode":"acceptEdits","allow":["Bash(git status)"],"deny":["deny-tool"],"additionalDirectories":[{}],"disableBypassPermissionsMode":true}}}}"#,
@@ -88,7 +76,7 @@ async fn sdv_settings_from_configuration_plugin() {
     let runtime = runtime();
     let root = runtime.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     let permission = root
@@ -171,15 +159,21 @@ async fn sdv_settings_from_configuration_plugin() {
     ));
 
     // 权限模块登记过的配置项，才能在配置模块的读取结果里看到。
-    let workspace = engine
+    let reader = root
+        .get::<SettingsProvider>()
+        .unwrap()
+        .call(|s, _| s.clone())
+        .unwrap();
+    let workspace = reader
         .bind_workspace(WorkspaceBinding {
             root: root_dir.clone(),
             directory: root_dir.clone(),
             enabled_sources: None,
             flag_document: None,
         })
+        .await
         .unwrap();
-    let ConfigRead::Workspace(view) = engine.read_config(&workspace, None).await.unwrap() else {
+    let ConfigRead::Workspace(view) = reader.read_config(&workspace, None).await.unwrap() else {
         panic!("expected workspace config");
     };
     assert_eq!(
@@ -198,11 +192,11 @@ async fn sdv_settings_from_configuration_plugin() {
 /// permissionWaitTimeoutMs in the settings file becomes the default timeout of asks created by the approval plugin.
 #[tokio::test]
 async fn sdv_approval_timeout_from_configuration_plugin() {
-    let (engine, root_dir) = write_settings("timeout", r#"{"permissionWaitTimeoutMs":60}"#);
+    let (paths, root_dir) = write_settings("timeout", r#"{"permissionWaitTimeoutMs":60}"#);
     let runtime = runtime();
     let root = runtime.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     // 权限插件和审批插件会登记同一批配置项，两个都挂载时登记不能互相影响。
@@ -315,11 +309,11 @@ async fn list_rules(
 /// read-only sources and malformed rules are rejected.
 #[tokio::test]
 async fn sdv_rule_add_delete_load_through_configuration_plugin() {
-    let (engine, root_dir) = write_settings("rules", r#"{"permissions":{"deny":["deny-tool"]}}"#);
+    let (paths, root_dir) = write_settings("rules", r#"{"permissions":{"deny":["deny-tool"]}}"#);
     let runtime = runtime();
     let root = runtime.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     let permission = root
@@ -450,11 +444,11 @@ async fn sdv_rule_add_delete_load_through_configuration_plugin() {
 /// A rule written through the configuration plugin's own writer takes effect without restarting.
 #[tokio::test]
 async fn sdv_config_change_reloads_rules() {
-    let (engine, root_dir) = write_settings("reload", r#"{"permissions":{}}"#);
+    let (paths, root_dir) = write_settings("reload", r#"{"permissions":{}}"#);
     let runtime = runtime();
     let root = runtime.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     let permission = root
@@ -470,36 +464,14 @@ async fn sdv_config_change_reloads_rules() {
     assert!(matches!(before, PermissionDecision::Ask(_)));
 
     // 绕过规则接口，直接通过配置模块写入一条拒绝规则。
-    let workspace = engine
-        .bind_workspace(WorkspaceBinding {
-            root: root_dir.clone(),
-            directory: root_dir.clone(),
-            enabled_sources: None,
-            flag_document: None,
-        })
-        .unwrap();
-    let ConfigRead::Layer(view) = engine
-        .read_config(&workspace, Some(ConfigSource::User))
-        .await
-        .unwrap()
-    else {
-        panic!("expected a settings layer");
-    };
-    let hash = view.layer.hash.unwrap();
-    engine
-        .write_fields(
-            &workspace,
-            WriteFields::edits(
-                WritableSource::User,
-                hash,
-                vec![SettingsEdit::Set {
-                    path: "permissions.deny".into(),
-                    value: SettingsValue::from(json!(["some-tool"])),
-                }],
-            ),
-        )
-        .await
-        .unwrap();
+    set_field(
+        &root,
+        &root_dir,
+        WritableSource::User,
+        "permissions.deny",
+        json!(["some-tool"]),
+    )
+    .await;
 
     // 配置变更通知是异步到达的，最多等待一小段时间。
     let mut denied = false;
@@ -520,17 +492,146 @@ async fn sdv_config_change_reloads_rules() {
     let _ = std::fs::remove_dir_all(&root_dir);
 }
 
+#[tokio::test]
+async fn settings_restart_preserves_the_catalog_with_the_permission_plugin_mounted() {
+    use configuration_and_feature_flags_contracts::{
+        services::ConfigSchemaRegistry,
+        settings::{FieldSpec, Registration},
+    };
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let paths = write_user_settings(temp.path(), "{}");
+    let schema_file = paths.user_dir.join("settings.schema.json");
+    let rt = runtime();
+    let root = rt.context();
+    let settings = root.plugin(SettingsPlugin, Some(paths)).await.unwrap();
+    let permission = root
+        .plugin(PermissionEvaluatePlugin, PermissionConfig::default())
+        .await
+        .unwrap();
+    permission.ready().await.unwrap();
+
+    // 权限插件可以再次 apply。额外登记一个只写一次的字段，可验证注册表本身得到保留。
+    root.get::<ConfigSchemaRegistry>()
+        .unwrap()
+        .call(|registry, _| {
+            registry.register_fields(Registration::new(
+                "restart-test",
+                [FieldSpec::boolean("registeredOnce")],
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    let read_schema = || -> serde_json::Value {
+        serde_json::from_slice(&std::fs::read(&schema_file).unwrap()).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while read_schema()["properties"].get("registeredOnce").is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the initial schema should include the last registration");
+    std::fs::remove_file(&schema_file).unwrap();
+    let before = settings.state().generation_id;
+    assert_ne!(settings.restart().await.unwrap().generation_id, before);
+    let schema = read_schema();
+    for (field, kind) in [
+        ("permissions", "object"),
+        ("permissionExplainerEnabled", "boolean"),
+        ("permissionWaitTimeoutMs", "integer"),
+        ("registeredOnce", "boolean"),
+    ] {
+        assert_eq!(
+            schema["properties"][field]["type"],
+            json!([kind, "null"]),
+            "{field}"
+        );
+    }
+    permission.retire().await.unwrap();
+    settings.retire().await.unwrap();
+}
+
+#[tokio::test]
+async fn external_settings_edit_reloads_live_permission_rules_after_settings_restart() {
+    use codeagent_plugin_permission::contracts::{
+        permission_rules::RuleManagement, services::permission_rules::RuleManagementService,
+    };
+    use codeagent_plugin_permission::permission_rules::workspace_rule_scope;
+    use std::time::Duration;
+
+    let temp = tempfile::tempdir().unwrap();
+    let paths = write_user_settings(
+        temp.path(),
+        r#"{"permissions":{"allow":["Read(one.txt)"]}}"#,
+    );
+    let file = paths.user_dir.join("settings.json");
+    let rt = runtime();
+    let root = rt.context();
+    let settings = root.plugin(SettingsPlugin, Some(paths)).await.unwrap();
+    let permission = root
+        .plugin(
+            PermissionEvaluatePlugin,
+            PermissionConfig {
+                default_working_directory: Some(temp.path().into()),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    permission.ready().await.unwrap();
+    settings.restart().await.unwrap();
+    let generation = permission.settle().await.unwrap().generation_id;
+    // 只查权限插件的内存规则，不触发 Settings 读盘或主动刷新。
+    let rules = root.get::<RuleManagementService>().unwrap();
+    let scope = workspace_rule_scope(temp.path().to_str().unwrap());
+    let snapshot = || {
+        let scope = scope.clone();
+        rules.call_async(move |service, _| async move { service.get_permission_rules(scope).await })
+    };
+    let allow = parse_permission_rule(
+        "Read(one.txt)",
+        DecisionVote::Allow,
+        PermissionRuleSource::UserSettings,
+    )
+    .unwrap();
+    let deny = parse_permission_rule(
+        "Read(one.txt)",
+        DecisionVote::Deny,
+        PermissionRuleSource::UserSettings,
+    )
+    .unwrap();
+    let before = snapshot().await.unwrap().unwrap().rules;
+    assert!(before.contains(&allow) && !before.contains(&deny));
+    std::fs::write(file, r#"{"permissions":{"deny":["Read(one.txt)"]}}"#).unwrap();
+    tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let current = snapshot().await.unwrap().unwrap().rules;
+            if current.contains(&deny) && !current.contains(&allow) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the external edit should replace the live permission rule");
+    assert_eq!(permission.state().generation_id, generation);
+    permission.retire().await.unwrap();
+    settings.retire().await.unwrap();
+}
+
 /// SDV for the "always allow" rule written back to settings.
 /// # Brief
 /// The settings rule effect appends the allowed rule to the user settings file through the rule
 /// editor, writes it only once, and the rule takes effect in memory at once.
 #[tokio::test]
 async fn sdv_always_allow_writes_rule_to_settings() {
-    let (engine, root_dir) = write_settings("always", r#"{"permissions":{}}"#);
+    let (paths, root_dir) = write_settings("always", r#"{"permissions":{}}"#);
     let runtime = runtime();
     let root = runtime.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     let permission = root
@@ -605,12 +706,12 @@ async fn sdv_always_allow_writes_rule_to_settings() {
 /// changes; a request created after the change uses the new timeout, and one created before it keeps its own.
 #[tokio::test]
 async fn sdv_approval_timeout_follows_configuration_changes() {
-    let (engine, root_dir) =
+    let (paths, root_dir) =
         write_settings("timeout-change", r#"{"permissionWaitTimeoutMs":600000}"#);
     let runtime = runtime();
     let root = runtime.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     let approval = root
@@ -637,36 +738,14 @@ async fn sdv_approval_timeout_follows_configuration_changes() {
     );
 
     // 通过配置模块把超时改短。
-    let workspace = engine
-        .bind_workspace(WorkspaceBinding {
-            root: root_dir.clone(),
-            directory: root_dir.clone(),
-            enabled_sources: None,
-            flag_document: None,
-        })
-        .unwrap();
-    let ConfigRead::Layer(view) = engine
-        .read_config(&workspace, Some(ConfigSource::User))
-        .await
-        .unwrap()
-    else {
-        panic!("expected a settings layer");
-    };
-    let hash = view.layer.hash.unwrap();
-    engine
-        .write_fields(
-            &workspace,
-            WriteFields::edits(
-                WritableSource::User,
-                hash,
-                vec![SettingsEdit::Set {
-                    path: "permissionWaitTimeoutMs".into(),
-                    value: SettingsValue::from(json!(60)),
-                }],
-            ),
-        )
-        .await
-        .unwrap();
+    set_field(
+        &root,
+        &root_dir,
+        WritableSource::User,
+        "permissionWaitTimeoutMs",
+        json!(60),
+    )
+    .await;
 
     // 变更通知异步到达：之后新建的请求按新的超时过期。
     let mut expired_after_change = false;
@@ -709,11 +788,11 @@ async fn sdv_approval_timeout_follows_configuration_changes() {
 /// directory; the same request with a directory is accepted.
 #[tokio::test]
 async fn sdv_rule_request_with_workspace_only_is_rejected() {
-    let (engine, root_dir) = write_settings("workspace-only", r#"{"permissions":{}}"#);
+    let (paths, root_dir) = write_settings("workspace-only", r#"{"permissions":{}}"#);
     let runtime = runtime();
     let root = runtime.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     let permission = root
@@ -763,14 +842,14 @@ async fn sdv_default_mode_accepts_the_short_bypass_name() {
         ("bypassPermissions", "bypassPermissions", true),
         ("not-a-mode", "default", false),
     ] {
-        let (engine, _root_dir) = write_settings(
+        let (paths, _root_dir) = write_settings(
             name,
             &format!(r#"{{"permissions":{{"defaultMode":"{name}"}}}}"#),
         );
         let runtime = runtime();
         let root = runtime.context();
         let settings = root
-            .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+            .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
             .await
             .unwrap();
         let permission = root

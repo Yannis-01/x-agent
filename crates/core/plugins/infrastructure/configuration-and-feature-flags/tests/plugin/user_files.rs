@@ -1,7 +1,4 @@
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
-};
+use codeagent_plugin_configuration_and_feature_flags::SettingsPlugin;
 use configuration_and_feature_flags_contracts::{
     services::{
         ConfigChanged, ConfigSchemaRegistry, SettingsProvider,
@@ -17,7 +14,6 @@ use std::{
     env, fs, io,
     path::Path,
     process::Command,
-    sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 use tokio::sync::mpsc;
@@ -56,16 +52,14 @@ async fn configured_directory_follows_late_registration_and_external_recreation(
         return;
     };
     let root = Path::new(&root);
-    let paths = SettingsPaths::from_env().unwrap();
-    assert_eq!(paths.user_dir, root.join("profiles/custom"));
-    assert!(!paths.user_dir.exists());
-    let schema = paths.user_dir.join("settings.schema.json");
-    let settings = paths.user_dir.join("settings.json");
-    let engine = Arc::new(SettingsEngine::new(paths));
+    let user_dir = root.join("profiles/custom");
+    assert!(!user_dir.exists());
+    let schema = user_dir.join("settings.schema.json");
+    let settings = user_dir.join("settings.json");
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
     let plugin = ctx
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, None).unwrap())
         .await
         .unwrap();
     plugin.ready().await.unwrap();

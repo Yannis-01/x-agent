@@ -20,10 +20,7 @@ use crate::{
         },
     },
 };
-use codeagent_plugin_configuration_and_feature_flags::{
-    Profile, SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
-};
+use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
     SdkHttpAdapterPlugin, conversions,
@@ -439,12 +436,8 @@ impl LocalService {
                 runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
-                let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
                 runtime
-                    .mount_service::<_, SettingsProvider>(
-                        SettingsPlugin,
-                        Arc::new(SettingsEngine::new(paths)),
-                    )
+                    .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
                     .await?;
                 let telemetry = runtime
                     .mount_service::<_, ToolTelemetryService>(

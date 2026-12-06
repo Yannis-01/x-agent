@@ -8,6 +8,8 @@ use std::sync::Arc;
 mod feature_flags;
 #[path = "plugin/settings_review.rs"]
 mod settings_review;
+#[path = "support/settings.rs"]
+mod settings_support;
 #[path = "plugin/user_files.rs"]
 mod user_files;
 
@@ -18,26 +20,22 @@ fn published_service<S: Service>(context: &Context) -> Arc<S> {
 
 #[tokio::test]
 async fn one_settings_plugin_serves_two_workspaces_and_retires_all_published_ports() {
-    use codeagent_plugin_configuration_and_feature_flags::{
-        SettingsPlugin,
-        settings::{SettingsEngine, SettingsPaths, WorkspaceBinding, catalog::SchemaKind},
+    use codeagent_plugin_configuration_and_feature_flags::settings::{
+        SettingsPaths, WorkspaceBinding, catalog::SchemaKind,
     };
     use configuration_and_feature_flags_contracts::services::{
         ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
     };
     use configuration_and_feature_flags_contracts::settings::*;
     let tmp = tempfile::tempdir().unwrap();
-    let engine = Arc::new(SettingsEngine::new(SettingsPaths {
+    let paths = SettingsPaths {
         home_dir: tmp.path().into(),
         user_dir: tmp.path().join("u"),
         additional_dir: None,
-    }));
+    };
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let ctx = runtime.context();
-    let fiber = ctx
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
-        .await
-        .unwrap();
+    let (fiber, engine) = settings_support::mount(&ctx, paths).await;
     let registry = published_service::<ConfigSchemaRegistry>(&ctx);
     let reader = published_service::<SettingsProvider>(&ctx);
     let writer = published_service::<SettingsWriter>(&ctx);

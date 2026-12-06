@@ -1,12 +1,11 @@
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, WorkspaceBinding},
+use codeagent_plugin_configuration_and_feature_flags::settings::{
+    ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, WorkspaceBinding,
 };
 use configuration_and_feature_flags_contracts::services::settings_events::{
     ChangeOrigin, ChangeTarget, SettingsChange,
 };
 use configuration_and_feature_flags_contracts::settings::*;
-use cordis_plugin_sdk::{PreparedPlugin, Runtime};
+use cordis_plugin_sdk::Runtime;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -16,12 +15,15 @@ use std::{
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
-fn engine(root: &Path) -> Arc<SettingsEngine> {
-    Arc::new(SettingsEngine::new(SettingsPaths {
+#[path = "support/settings.rs"]
+mod settings_support;
+
+fn paths(root: &Path) -> SettingsPaths {
+    SettingsPaths {
         user_dir: root.join("user"),
         home_dir: root.to_owned(),
         additional_dir: None,
-    }))
+    }
 }
 
 fn binding(root: &Path, sources: Vec<ConfigSource>) -> WorkspaceBinding {
@@ -40,7 +42,7 @@ async fn reopening_after_the_last_user_of_a_source_loads_changes_made_while_clos
     let file = root.join("user/settings.json");
     fs::create_dir(file.parent().unwrap()).unwrap();
     fs::write(&file, r#"{"model":"old"}"#).unwrap();
-    let engine = engine(root);
+    let engine = SettingsEngine::new(paths(root));
     let input = binding(root, vec![ConfigSource::User]);
     let first = engine.bind_workspace(input.clone()).unwrap();
     let initial = engine
@@ -76,7 +78,7 @@ fn global_preferences_cannot_alias_a_layer_file() {
         } // Windows without symlink privileges
         panic!("{e}");
     }
-    let engine = engine(root);
+    let engine = SettingsEngine::new(paths(root));
     assert!(matches!(
         engine.bind_workspace(binding(root, vec![ConfigSource::User])),
         Err(SettingsError::InvalidTarget(_))
@@ -87,7 +89,7 @@ fn global_preferences_cannot_alias_a_layer_file() {
 async fn global_views_follow_user_settings_when_the_workspace_disables_that_layer() {
     let tmp = tempdir().unwrap();
     let root = tmp.path();
-    let engine = engine(root);
+    let engine = SettingsEngine::new(paths(root));
     engine
         .register_fields(Registration::new("model", [FieldSpec::string("model")]))
         .unwrap();
@@ -111,17 +113,12 @@ async fn a_failed_initial_creation_still_watches_for_an_external_user_file() {
     // The bootstrap cannot acquire its lock. An external editor can still create the file.
     fs::create_dir_all(user.join("settings.json.lock")).unwrap();
     let settings = user.join("settings.json");
-    let engine = engine(root);
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (plugin, engine) = settings_support::mount(&runtime.context(), paths(root)).await;
     engine
         .register_fields(Registration::new("example", [FieldSpec::string("label")]))
         .unwrap();
     let mut events = engine.subscribe();
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let plugin = runtime
-        .context()
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
-        .await
-        .unwrap();
     plugin.ready().await.unwrap();
     assert!(!settings.exists());
     fs::write(&settings, r#"{"label":"created later"}"#).unwrap();
@@ -167,13 +164,9 @@ impl ChangeHook for SlowHook {
 async fn a_pending_hook_does_not_delay_other_workspaces_or_global_polling_without_a_get() {
     let tmp = tempdir().unwrap();
     let root = fs::canonicalize(tmp.path()).unwrap();
-    let engine = engine(&root);
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let context = runtime.context();
-    let plugin = context
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
-        .await
-        .unwrap();
+    let (plugin, engine) = settings_support::mount(&context, paths(&root)).await;
     let mut paths = Vec::new();
     for name in ["a", "b"] {
         let project = root.join(name);
