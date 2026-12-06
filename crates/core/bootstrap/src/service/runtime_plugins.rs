@@ -210,19 +210,13 @@ pub(super) async fn mount(
         .mount_service::<_, RuntimeApprovalService>(RuntimeApprovalPlugin, storage.clone())
         .await?;
     state.bind_runtime_approval(approval);
-    // 问答工具与审批共用同一份存储：挂起表在进程内，事实与事件落在会话库。
-    // 重启后旧的“挂起”记录不能继续留在库里，否则 GET /question 会返回已经没人等待的卡片。
-    storage
-        .abandon_pending_questions()
-        .map_err(io::Error::other)?;
+    // 问答与审批一样只在进程内保存待答复状态：等待方随进程消失，重启后不存在
+    // 仍然可答复的卡片。提问、答复与拒绝经宿主事件总线通知客户端。
     let question = runtime
         .mount_service::<_, AskUserQuestionService>(
             AskUserQuestionToolPlugin,
             AskUserQuestionConfig {
                 store: PendingQuestionStore::new(),
-                publisher: Arc::new(crate::question_publisher::SqliteQuestionPublisher::new(
-                    storage.clone(),
-                )),
                 // 提问的归属由装配方给出，与文件、Shell 工具的工作目录一样不取自
                 // 调用上下文：客户端按目录收敛待答复卡片，按所有者校验归属。
                 // 所有者与本机启动者在 HTTP 侧的身份一致。
@@ -275,12 +269,16 @@ pub(super) async fn mount(
             .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
             .await?,
     );
-    mount_permissions(runtime, state).await
+    Ok(())
 }
 
 /// 加载权限插件和审批插件：SDK 的权限接口、工具执行前的权限判断和"始终允许"都由它们提供。
 /// 权限插件先加载，审批插件启动时会使用它发布的服务。
-async fn mount_permissions(
+///
+/// 两个插件都把模型服务声明为依赖，模型服务发布后会重启并重新发布服务，连带依赖它们的审批插件
+/// 再次重启。服务入口在模型服务发布之后再调用这里，它们各自只启动一次；挂载时取得的服务实例
+/// 也就是之后一直有效的实例。
+pub(super) async fn mount_permissions(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
@@ -316,6 +314,8 @@ async fn mount_permissions(
     let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
     state.bind_permission_explainer(explainer);
+    // 上面的实例只代表挂载时的代次；接口每次请求都通过上下文解析当前的服务。
+    state.bind_permission_context(runtime.context());
     Ok(())
 }
 

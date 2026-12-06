@@ -290,17 +290,19 @@ fn reasoning_and_tool_stream() -> Vec<Chunk> {
     ]
 }
 
-/// 一轮模型回复（先推理、后工具调用）产生的事件，按发出顺序排列。
-const REASONING_AND_TOOL_TURN: [&str; 6] = [
+/// 一轮模型回复（先推理、后工具调用）产生的事件，按发出顺序排列。工具调用在执行结束后
+/// 再发布一条终态；这个运行里没有工具运行时，所以工具被拒绝，终态为出错。
+const REASONING_AND_TOOL_TURN: [&str; 7] = [
     "updated reasoning:\"\"",
     "delta prt_0 thinking \"let me \"",
     "delta prt_0 thinking \"think\"",
     "updated reasoning:\"let me think\"",
     "delta prt_1 tool_input \"{\\\"text\\\":\"",
     "updated tool:save_artifact:running",
+    "updated tool:save_artifact:error",
 ];
 
-/// 推理块和工具输入的增量分别使用各自的字段名；工具块完成时状态为运行中。
+/// 推理块和工具输入的增量分别使用各自的字段名；工具块在模型输出完成时状态为运行中，执行结束后带终态。
 #[tokio::test(start_paused = true)]
 async fn reasoning_and_tool_blocks_publish_their_own_events() {
     let (seen, report) = tokio::time::timeout(

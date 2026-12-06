@@ -66,7 +66,6 @@ pub use service::{mount_sse_event_bus, platform_login};
 mod commands;
 mod persistence;
 mod question_http;
-mod question_publisher;
 mod recovery_report;
 pub mod scheduler;
 mod side_effects;
@@ -237,9 +236,12 @@ fn router_with_transport(
             post(approval::respond_approval),
         )
         .route(approval::owner::READ_PATH, get(approval::owner::pending))
-        .route(question_http::LIST_PATH, get(question_http::list))
-        .route(question_http::REPLY_PATH, post(question_http::reply))
-        .route(question_http::REJECT_PATH, post(question_http::reject))
+        .route(question_http::LIST_PATHS[0], get(question_http::list))
+        .route(question_http::LIST_PATHS[1], get(question_http::list))
+        .route(question_http::REPLY_PATHS[0], post(question_http::reply))
+        .route(question_http::REPLY_PATHS[1], post(question_http::reply))
+        .route(question_http::REJECT_PATHS[0], post(question_http::reject))
+        .route(question_http::REJECT_PATHS[1], post(question_http::reject))
         .route(notifications::LIST_PATH, get(notifications::list))
         .route(
             notifications::ACKNOWLEDGE_PATH,

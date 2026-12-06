@@ -176,13 +176,13 @@ cargo test --locked -p codeagent-plugin-tool-runtime --test plugin --no-run --me
 
 ### 4.3 运行完整服务
 
-这里启动的是 `codeagent-core` 本机 Agent 后端：它提供会话、Turn、模型与工具执行入口、HTTP API 和事件传输，同时在 `/ui` 提供 Web 工作台。Web、CLI 和 TUI 是连接同一后端的消费端，模型 Provider 则是后端调用的另一项服务。
+这里启动的是 `codeagent` 本机 Agent 后端：它提供会话、Turn、模型与工具执行入口、HTTP API 和事件传输，同时在 `/ui` 提供 Web 工作台。Web、CLI 和 TUI 是连接同一后端的消费端，模型 Provider 则是后端调用的另一项服务。
 
 服务需要本地启动环境提供 `CODEAGENT_BEARER_TOKEN`。手动调试新实例时，可以在当前 PowerShell 会话中生成临时开发令牌；客户端使用相同令牌，真实凭据不写入代码和日志。
 
 ```powershell
 $env:CODEAGENT_BEARER_TOKEN = [Guid]::NewGuid().ToString('N')
-cargo run --locked -p codeagent-core --bin codeagent-core -- `
+cargo run --locked -p codeagent-core --bin codeagent -- `
   --data-dir ./tmp/dev-instance `
   --bind 127.0.0.1:18765
 ```
@@ -192,7 +192,7 @@ cargo run --locked -p codeagent-core --bin codeagent-core -- `
 | `CODEAGENT_BEARER_TOKEN` | 传给本次服务进程的开发认证令牌；客户端连接时需要匹配的认证凭据 |
 | `--locked` | Cargo 使用已提交的 `Cargo.lock`，需要改动锁文件时直接失败 |
 | `-p codeagent-core` | 选择要构建和运行的 Rust package |
-| `--bin codeagent-core` | 选择该 package 中的服务端可执行程序 |
+| `--bin codeagent` | 选择该 package 中的服务端可执行程序 |
 | Cargo 参数后的 `--` | 后续参数传给 `codeagent-core`，不再由 Cargo 解析 |
 | `--data-dir ./tmp/dev-instance` | 本次服务实例的数据目录，保存持久状态等本机数据；此相对路径基于启动命令所在的仓库根目录，与仓库代码目录、模型数据目录分别配置 |
 | `--bind 127.0.0.1:18765` | CodeAgent 后端监听的回环 IP 与端口；本例显式选择开发端口，客户端地址必须与之匹配 |
@@ -217,7 +217,7 @@ Web 入口为 `http://127.0.0.1:18765/ui`，API 仍需认证。使用单独的�
 Windows 下要在第二个终端使用系统凭据，先在服务启动参数中追加 `--windows-client-credentials`。这是无需取值的开关，会为本次地址在当前登录会话的系统凭据库中写入并续签短期设备令牌。例如，先正常停止前面的调试实例，再在已设置服务令牌的终端运行：
 
 ```powershell
-cargo run --locked -p codeagent-core --bin codeagent-core -- `
+cargo run --locked -p codeagent-core --bin codeagent -- `
   --data-dir ./tmp/dev-instance `
   --bind 127.0.0.1:18765 `
   --windows-client-credentials

@@ -215,7 +215,7 @@ async fn shipped_binary_creates_sdk_clients_and_restarts_without_admission_route
     let data = tempfile::tempdir().unwrap();
     let data_path = data.path().canonicalize().unwrap();
     let mut options = ServerOptions::new(&data_path, &data_path);
-    options.binary_path = Some(env!("CARGO_BIN_EXE_codeagent-core").into());
+    options.binary_path = Some(env!("CARGO_BIN_EXE_codeagent").into());
     options.timeout_ms = Some(10_000);
     let profile = data_path.join("sdk-profile.yaml");
     std::fs::write(&profile, "{}").unwrap();

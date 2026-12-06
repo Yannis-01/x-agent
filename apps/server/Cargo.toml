@@ -3,7 +3,7 @@
 "name" = "codeagent-core"
 "version" = "0.1.0"
 "edition" = "2024"
-"default-run" = "codeagent-core"
+"default-run" = "codeagent"
 
 [ "dependencies" ]
 
@@ -17,10 +17,6 @@
 
 [[ "bin" ]]
 "name" = "codeagent"
-"path" = "src/product_main.rs"
-
-[[ "bin" ]]
-"name" = "codeagent-core"
 "path" = "src/main.rs"
 
 [[ "bin" ]]

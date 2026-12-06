@@ -15,7 +15,7 @@ impl Factory {
     /// Mount the command group in the supplied context.
     pub async fn activate(&self, context: &Context) -> io::Result<FiberHandle> {
         context
-            .plugin(super::TuiCommandGroupPlugin, ())
+            .plugin(super::TuiCommandGroupPlugin, None)
             .await
             .map_err(io::Error::other)
     }

@@ -409,7 +409,14 @@ async fn run(
         print_usage(sdk_mode);
         return Ok(());
     };
-    run_service(options, sdk_mode, resident_mode, feature_flags, None).await
+    run_service(
+        options,
+        sdk_mode.then_some(sdk_serve::Ready::Stdout),
+        resident_mode,
+        feature_flags,
+        None,
+    )
+    .await
 }
 
 fn print_usage(sdk_mode: bool) {
@@ -427,12 +434,12 @@ fn print_usage(sdk_mode: bool) {
     println!("{}", session_recovery::USAGE);
     println!("{}", service_definition::USAGE);
     println!("{}", service_manager::USAGE);
-    println!("codeagent-core resident-stop [--data-dir <absolute-path>]");
+    println!("codeagent resident-stop [--data-dir <absolute-path>]");
 }
 
 async fn run_service(
     options: Options,
-    sdk_mode: bool,
+    sdk: Option<sdk_serve::Ready>,
     resident_mode: bool,
     feature_flags: Option<FeatureFlagStartupFactory>,
     headless: Option<headless::Hook>,
@@ -452,6 +459,7 @@ async fn run_service(
         disable_update,
         token,
     } = options;
+    let sdk_mode = sdk.is_some();
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
     }
@@ -474,7 +482,11 @@ async fn run_service(
         }
         return Ok(());
     }
-    let observability = core_bootstrap::observability::Observability::initialize();
+    let observability = if matches!(sdk, Some(sdk_serve::Ready::Terminal { .. })) {
+        core_bootstrap::observability::Observability::for_terminal(&data_dir)?
+    } else {
+        core_bootstrap::observability::Observability::initialize()
+    };
     #[cfg(not(windows))]
     if windows_client_credentials {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -755,21 +767,37 @@ async fn run_service(
         }
         None => None,
     };
+    let mut terminal_closed = None;
+    let mut notify_terminal = None;
     if halted.is_some() {
         // 无头模式不输出监听地址，标准输出只留给命令结果。
-    } else if sdk_mode {
-        service.enable_sdk_ready();
+    } else if let Some(sdk) = sdk {
+        let output = match sdk {
+            sdk_serve::Ready::Stdout => sdk_serve::ReadyOutput::Stdout,
+            sdk_serve::Ready::Terminal {
+                ready,
+                closed,
+                stopping,
+            } => {
+                terminal_closed = Some(closed);
+                notify_terminal = Some(stopping);
+                sdk_serve::ReadyOutput::Terminal(ready)
+            }
+        };
+        service.enable_sdk_ready(output);
     } else {
         println!("CodeAgent listening on http://{}", service.local_addr()?);
     }
     let stop = async move {
-        match halted {
+        match halted.or(terminal_closed) {
             Some(halted) => tokio::select! {
                 () = stop => {}
                 _ = halted => {}
             },
             None => stop.await,
         }
+        // Close the client SSE connection before waiting for HTTP graceful shutdown.
+        drop(notify_terminal);
     };
     observability.ready();
     let serve = async {
