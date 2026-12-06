@@ -630,6 +630,9 @@ git commit -m "feat(agent-runtime): say when a tool call was cancelled by the us
 
 ## Task 4: 轮次结算开始时写入终止说明
 
+> **执行记录（2026-12-07，提交 8853ca43、e136e9f8）：** 实际实现比下面的原文多覆盖两种中止时机：（1）“被用户中止”的判定是「停止状态已登记中断 **或** 运行令牌已取消」，因为运行时层是先取消令牌、后登记中断；（2）两轮之间被受理的中止没有轮次结算，所以 `handle.rs` 的 `execute()` 在 `BeforeLoopEnd` 之后、报告结算之前再调用一次 `append_interruption_notice`，由 `LoopContext.interruption_notice_written` 保证同一次运行最多写一条。下面的代码以仓库为准。
+
+
 **Files:**
 - 修改：`P/src/v2/loop_runtime/session_append_invoke.rs`
 - 修改：`P/src/v2/loop_runtime/engine.rs`（`finalize`）
@@ -1109,15 +1112,28 @@ async fn sdv_settlement_writes_that_exceed_the_time_limit_are_reported() {
     );
 
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
-    assert_eq!(report.errors.len(), 2, "one error per settlement write that was given up");
-    assert_eq!(report.errors[0].phase, ErrorPhase::ToolExecution);
-    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
-    assert!(report.errors[0].message.contains("tool result a was not written"));
-    assert!(report.errors[0].message.contains("time limit"));
-    assert_eq!(report.errors[1].phase, ErrorPhase::Finalize);
-    assert_eq!(report.errors[1].reason, LoopErrorReason::HandlerFailed);
-    assert!(report.errors[1].message.contains("interruption notice"));
-    assert!(report.errors[1].message.contains("time limit"));
+    // 只看结算写入的错误：模型请求被取消等其他错误不在本测试的范围内。
+    let settlement: Vec<&LoopError> = report
+        .errors
+        .iter()
+        .filter(|error| error.message.contains("was not written") || error.message.contains("interruption notice"))
+        .collect();
+    assert_eq!(settlement.len(), 2, "one error per settlement write that was given up");
+    assert!(settlement.iter().all(|error| error.reason == LoopErrorReason::HandlerFailed));
+    assert!(
+        matches!(settlement[0].phase, ErrorPhase::ToolExecution)
+            && settlement[0].message.contains("tool result a was not written")
+            && settlement[0].message.contains("time limit"),
+        "{:?}",
+        settlement[0]
+    );
+    assert!(
+        matches!(settlement[1].phase, ErrorPhase::Finalize)
+            && settlement[1].message.contains("interruption notice")
+            && settlement[1].message.contains("time limit"),
+        "{:?}",
+        settlement[1]
+    );
     let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
     assert_eq!(
         outline,
@@ -1152,11 +1168,16 @@ async fn an_interruption_notice_that_exceeds_the_time_limit_is_reported() {
         .unwrap();
 
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
-    assert_eq!(report.errors.len(), 1);
-    assert_eq!(report.errors[0].phase, ErrorPhase::Finalize);
-    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
-    assert!(report.errors[0].message.contains("interruption notice"));
-    assert!(report.errors[0].message.contains("time limit"));
+    // 模型请求被取消也会记一条错误，这里只看终止说明的那一条。
+    let notices: Vec<&LoopError> = report
+        .errors
+        .iter()
+        .filter(|error| error.message.contains("interruption notice"))
+        .collect();
+    assert_eq!(notices.len(), 1, "{:?}", report.errors);
+    assert_eq!(notices[0].phase, ErrorPhase::Finalize);
+    assert_eq!(notices[0].reason, LoopErrorReason::HandlerFailed);
+    assert!(notices[0].message.contains("time limit"));
     let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
     assert_eq!(outline, ["User:text"], "only the user input was written");
 }
