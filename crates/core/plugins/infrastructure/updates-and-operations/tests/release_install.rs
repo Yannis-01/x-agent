@@ -1398,9 +1398,15 @@ fn legacy_launcher_finds_its_root_and_skips_an_unfinished_version_before_searchi
             .unwrap()
             .code()
     };
+    put_executable(&root.join("bin/codeagent"), b"#!/bin/sh\nexit 15\n");
+    put_executable(&first_path.join("codeagent"), b"#!/bin/sh\nexit 16\n");
     assert_eq!(launch_from_root(), Some(12));
     fs::remove_file(root.join("bin/codeagent-core")).unwrap();
+    assert_eq!(launch_from_root(), Some(15));
+    fs::remove_file(root.join("bin/codeagent")).unwrap();
     assert_eq!(launch_from_root(), Some(13));
+    fs::remove_file(first_path.join("codeagent-core")).unwrap();
+    assert_eq!(launch_from_root(), Some(16));
 }
 
 #[cfg(unix)]

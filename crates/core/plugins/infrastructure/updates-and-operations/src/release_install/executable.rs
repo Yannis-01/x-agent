@@ -10,6 +10,7 @@ use std::{
 
 const SERVER: &str = "codeagent-server";
 const LEGACY_CORE: &str = "codeagent-core";
+const STANDALONE_NAMES: [&str; 3] = [SERVER, LEGACY_CORE, "codeagent"];
 
 #[derive(Clone, Copy)]
 enum ExecutableLayout {
@@ -46,7 +47,7 @@ impl ReleaseInstall {
         }
         let bin = self.root.join("bin");
         if local_directory(&bin)?
-            && let Some(binary) = local_executable(&bin, &[SERVER, LEGACY_CORE])?
+            && let Some(binary) = local_executable(&bin, &STANDALONE_NAMES)?
         {
             return Ok(binary);
         }
@@ -167,7 +168,7 @@ fn is_executable(_: &Metadata) -> bool {
 
 fn executable_on_path() -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    let names = [executable_name(SERVER), executable_name(LEGACY_CORE)];
+    let names = STANDALONE_NAMES.map(executable_name);
     for directory in env::split_paths(&path) {
         let directory = if directory.as_os_str().is_empty() {
             env::current_dir().ok()

@@ -87,8 +87,10 @@ class CiBuildParallel(unittest.TestCase):
             pass
 
     def assert_release_artifacts(self, platforms=BRANCHES[:-1]):
-        binaries = ("codeagent", "codeagent-server", "codeagent-client", "codeagent-tui",
-                    "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        binaries = ("codeagent", "codeagent-tui", "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        for platform in platforms:
+            built = (self.root / f"{platform}.binaries").read_text().splitlines()
+            self.assertCountEqual(built, binaries)
         expected = [f"{platform}/{binary}{'.exe' if platform == 'windows-x86_64' else ''}"
                     for platform in platforms for binary in binaries]
         paths = [Path(line) for line in (self.root / "dist").read_text().splitlines()]
