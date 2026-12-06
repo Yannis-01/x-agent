@@ -14,7 +14,7 @@ mod worker;
 
 use crate::{
     DefaultLoopFactory,
-    v2::{conversation_history::ConversationHistory, session_context::session_context},
+    v2::session_context::session_context,
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;

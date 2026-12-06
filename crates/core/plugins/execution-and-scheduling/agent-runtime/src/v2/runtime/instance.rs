@@ -80,7 +80,6 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     pub agent_options: AgentOptions,
     pub runtime_config: Arc<RuntimeConfig>,
     pub loop_factory: Arc<F>,
-    pub conversation_history: Option<ConversationHistory>,
 }
 
 impl<H: LoopHandle + 'static> AgentInstance<H> {
@@ -96,7 +95,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             agent_options,
             runtime_config,
             loop_factory,
-            conversation_history,
         } = assembly;
         let agent_context = Arc::new(AgentContext {
             identity: identity.clone(),
@@ -132,7 +130,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 weak.clone(),
                 worker_wakeup.clone(),
                 loop_factory,
-                conversation_history,
             ));
             let instance = Self {
                 ctx,
