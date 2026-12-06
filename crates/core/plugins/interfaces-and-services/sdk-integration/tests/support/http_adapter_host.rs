@@ -38,6 +38,32 @@ impl Plugin for Answers {
             .service_snapshot::<HttpServerService>()
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
+        // 会话模块 v1 更新端点的替身：回显实际生效的权限模式，正文不合法时返回错误信封。
+        registrar.register(
+            &ctx,
+            Method::PATCH,
+            "/api/v1/session/{sessionID}",
+            |Path(session): Path<String>, Json(body): Json<serde_json::Value>| async move {
+                let mode = body.get("permission_mode").cloned();
+                match mode {
+                    Some(mode) if mode.is_string() => Json(serde_json::json!({
+                        "id": session,
+                        "directory": "project",
+                        "projectID": "project",
+                        "title": serde_json::Value::Null,
+                        "metadata": {},
+                        "time": {"created": 1.0, "updated": 1.0},
+                        "permission_mode": mode,
+                    }))
+                    .into_response(),
+                    _ => ApiError::invalid_request(
+                        "session.invalid_request",
+                        "session update field is not supported",
+                    )
+                    .into_response(),
+                }
+            },
+        )?;
         registrar.register(
             &ctx,
             Method::GET,
@@ -273,7 +299,7 @@ impl TestHost {
             .unwrap()
             .layer(middleware::from_fn(
                 |mut req: Request, next: Next| async move {
-                    if !(req.method() == Method::POST
+                    if !(req.method() == Method::PATCH || req.method() == Method::POST
                         || (req.method() == Method::GET
                             && matches!(
                                 req.uri().path(),

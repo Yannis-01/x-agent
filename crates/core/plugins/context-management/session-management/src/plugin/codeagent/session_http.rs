@@ -1,5 +1,5 @@
 //! `session` 插件发布的 HTTP 端点，按对外 API 设计实现：
-//! 列出、创建、查询、删除会话与读取消息。
+//! 列出、创建、查询、更新、删除会话与读取消息。
 //!
 //! 端点由 [`crate::plugin::codeagent::session::SessionPlugin`] 在 `apply` 中经
 //! `HttpServerService` 注册，随该插件的运行代次一起生效和退役。
@@ -11,13 +11,19 @@ use crate::codeagent::session::Session;
 use crate::codeagent::session::codec::parse_permission_mode;
 use crate::codeagent::transcript_jsonl::validate_session_id;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
-use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::{
+    SessionService, session_update::SessionUpdatePreEvent,
+};
+use context_management_contracts::session::session::SessionScope;
+use context_management_contracts::session::session_update::{
+    SessionUpdateDecision, SessionUpdateField, SessionUpdatePayload,
+};
 use context_management_contracts::session::{
     CreateSessionParams, ListSessionsParams, Message, MessageBlock, MessageRole, SessionError,
     SessionResponse,
 };
-use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::transcript::TranscriptError;
+use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use serde::Deserialize;
 use std::{io, sync::Arc};
@@ -76,6 +82,7 @@ struct CreateBody {
 /// 把会话端点注册到当前运行代次的 HTTP 路由上。
 pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
+    context: &Context,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
     session: Session,
@@ -113,6 +120,20 @@ pub(crate) fn register(
             move |Path(session_id): Path<String>| {
                 let sessions = Arc::clone(&sessions);
                 async move { get(&sessions, session_id).await }
+            }
+        },
+    )?;
+    let update_context = context.clone();
+    http.register(
+        ctx,
+        Method::PATCH,
+        SESSION_BY_ID,
+        {
+            let sessions = Arc::clone(&sessions);
+            move |Path(session_id): Path<String>, Json(body): Json<serde_json::Map<String, serde_json::Value>>| {
+                let sessions = Arc::clone(&sessions);
+                let context = update_context.clone();
+                async move { update(&context, &sessions, session_id, body).await }
             }
         },
     )?;
@@ -237,6 +258,66 @@ async fn get(
     Ok(Json(session_json(&response)))
 }
 
+/// `session.update`：会话不拥有的字段先经 `session.update.pre` waterfall 交给订阅方处理，
+/// 订阅方登记实际生效值后才成功；没有订阅方处理的字段按无效请求拒绝，不返回未生效的成功响应。
+async fn update(
+    context: &Context,
+    sessions: &SessionService,
+    session_id: String,
+    body: serde_json::Map<String, serde_json::Value>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    check_session_id(&session_id)?;
+    sessions
+        .api
+        .get_session(&SessionId::from(session_id.clone()))
+        .await
+        .map_err(session_error)?;
+    let mut fields = Vec::new();
+    for (name, value) in body {
+        match name.as_str() {
+            "permission_mode" if value.is_string() => {
+                fields.push(SessionUpdateField { name, value })
+            }
+            "permission_mode" => {
+                return Err(invalid_request("permission_mode must be a mode name"));
+            }
+            // 其余契约字段尚无写入路径：明确拒绝，避免调用方把未生效当作成功。
+            _ => return Err(invalid_request("session update field is not supported")),
+        }
+    }
+    let payload = SessionUpdatePayload {
+        session_id: SessionId::from(session_id.clone()),
+        subject: String::new(),
+        workspace: None,
+        fields,
+        applied: Default::default(),
+    };
+    let decision = context
+        .waterfall::<SessionUpdatePreEvent, _, _>(payload.clone(), |_| async move {
+            Ok(SessionUpdateDecision::Allow)
+        })
+        .await;
+    match decision {
+        Ok(SessionUpdateDecision::Allow) => {}
+        Ok(SessionUpdateDecision::Reject { reason }) => return Err(invalid_request(&reason)),
+        Err(_) => return Err(invalid_request("session update was rejected")),
+    }
+    for field in &payload.fields {
+        if payload.applied.get(&field.name).is_none() {
+            return Err(invalid_request("session update field has no handler"));
+        }
+    }
+    let response = sessions
+        .api
+        .get_session(&SessionId::from(session_id))
+        .await
+        .map_err(session_error)?;
+    let mut json = session_json(&response);
+    for (name, value) in payload.applied.iter() {
+        json[name.as_str()] = value;
+    }
+    Ok(Json(json))
+}
 /// 删除是 session 插件自身的行为，不在 `SessionApi` 契约里；这里直接调用插件内部实现。
 async fn delete(session: &Session, session_id: String) -> Result<Json<bool>, ApiError> {
     if let Err(error) = check_session_id(&session_id) {

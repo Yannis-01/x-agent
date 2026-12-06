@@ -34,6 +34,8 @@ use configuration_and_feature_flags_contracts::services::{
     ConfigChanged, SettingsChange, SettingsProvider, SettingsWriter,
 };
 use context_management_contracts::session::service::SessionMetaService;
+use context_management_contracts::session::service::session_update::SessionUpdatePreEvent;
+use context_management_contracts::session::session_update::{SessionUpdateDecision, SessionUpdatePayload};
 use context_management_contracts::session::service::session::SessionService;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
 use context_management_contracts::session::session::events::SessionClosedPayload;
@@ -183,6 +185,21 @@ impl Plugin for PermissionEvaluatePlugin {
         let shared_sessions = sessions.clone();
         ctx.provide(Arc::new(SessionPermissionModeService::new(sessions)))
             .map_err(std::io::Error::other)?;
+        // 会话更新里的权限模式由本插件切换：成功后交给后续订阅方，失败则终止本次更新。
+        let update_context = ctx.context().clone();
+        ctx.on(Listener::<SessionUpdatePreEvent>::around(
+            move |_ctx, payload: SessionUpdatePayload, next| {
+                let context = update_context.clone();
+                Box::pin(async move {
+                    match crate::permission_evaluate::session_update::apply(&context, &payload).await {
+                        Ok(()) => next.run(payload).await,
+                        Err(reason) => Ok(SessionUpdateDecision::Reject { reason }),
+                    }
+                })
+            },
+        )
+        .options(ListenerOptions::global()))
+        .map_err(std::io::Error::other)?;
         // 2. 规则：作为一个可选检查项接入，启动时加载内置规则和配置里的规则。
         let matchers = Arc::new(GetPermissionRuleMatcherWithDefaults::new(Arc::new(
             CordisGetPermissionRuleMatcher(ctx.context().clone()),

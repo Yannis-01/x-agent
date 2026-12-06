@@ -19,6 +19,8 @@ pub mod session_meta_cwd;
 pub mod session_meta_title;
 #[path = "session-revert/mod.rs"]
 pub mod session_revert;
+#[path = "session-update/mod.rs"]
+pub mod session_update;
 #[path = "session-worktree/mod.rs"]
 pub mod session_worktree;
 

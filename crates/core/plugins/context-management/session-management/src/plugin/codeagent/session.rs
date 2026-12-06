@@ -135,7 +135,13 @@ impl Plugin for SessionPlugin {
         // HTTP 端点依赖宿主是否提供 HTTP 服务：提供时注册，未提供时插件照常发布服务。
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
-            session_http::register(&ctx, &registrar, Arc::clone(&sessions), http_session)?;
+            session_http::register(
+                &ctx,
+                &ctx.context(),
+                &registrar,
+                Arc::clone(&sessions),
+                http_session,
+            )?;
         }
         ctx.provide(sessions)?;
         Ok(())
