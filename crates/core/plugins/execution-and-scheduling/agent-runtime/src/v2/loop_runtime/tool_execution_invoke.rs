@@ -5,6 +5,7 @@ use super::{
 };
 use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolResult};
 use model_access_contracts::inference::ContentBlock;
+use std::{future::Future, pin::Pin};
 use tool_execution_contracts::ToolPreparedCall;
 
 impl LoopEngine {
@@ -17,7 +18,7 @@ impl LoopEngine {
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
-        let results = self.run_batch(ctx).await;
+        let results = BatchRunner { runtime: self, ctx }.run_batch().await;
         // 工具调用计数按模型给出的调用数量累计，与执行方式和单个调用的结果无关。
         let count = u32::try_from(ctx.current_turn.tool_calls.len()).unwrap_or(u32::MAX);
         ctx.payload.turn.tool_results = results;
@@ -39,31 +40,44 @@ impl LoopEngine {
         .await
         .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
+}
 
+/// 编排一批工具调用的执行：准备、判定如何执行、执行、归并结果。
+///
+/// 它只通过 [`BatchRuntime`] 访问工具运行时，所以同一个编排既可以配合真实的工具运行时
+/// 服务，也可以配合单元测试提供的替身。
+struct BatchRunner<'a, R> {
+    /// 本轮的执行上下文：取消令牌和模型返回的工具调用都从这里读取。
+    ctx: &'a LoopContext,
+    /// 准备和执行工具调用的地方。
+    runtime: &'a R,
+}
+
+impl<R: BatchRuntime> BatchRunner<'_, R> {
     /// 执行本轮的全部工具调用，按调用顺序返回每个调用的结果。
     ///
     /// 先准备第一个调用并读取它的执行方式：必须独占执行时整批逐个执行，后面的调用
     /// 轮到时再准备。否则把其余调用也准备出来再判定一次，这样后面出现的独占调用
     /// 也能让整批改为逐个执行。
-    async fn run_batch(&self, ctx: &LoopContext) -> Vec<ToolResult> {
-        let calls = tool_calls(ctx);
+    async fn run_batch(&self) -> Vec<ToolResult> {
+        let calls = tool_calls(self.ctx);
         let mut slots = ResultSlots::new(calls.len());
         let Some((first, rest)) = calls.split_first() else {
             return Vec::new();
         };
-        let Preparation::Ready(first) = self.prepare_slot(ctx, &mut slots, 0, first).await else {
+        let Preparation::Ready(first) = self.prepare_slot(&mut slots, 0, first).await else {
             return collected(slots);
         };
         if first.requires_sequential() {
-            self.run_sequential(ctx, &mut slots, first, rest).await;
+            self.run_sequential(&mut slots, first, rest).await;
             return collected(slots);
         }
         // 第一个调用可以与其他调用同时执行，或者已经有结果：把其余调用也准备出来，
         // 这样后面出现的独占调用也能让整批改为逐个执行。
         let mut batch = vec![first];
-        if !self.prepare_rest(ctx, &mut slots, rest, &mut batch).await {
-            return collected(slots);
-        }
+        // 准备后面的调用时服务调用本身出错：出错的调用及其后面的调用已经记为不可用，
+        // 不再准备它们。出错之前已经准备好的调用照常执行，所以这里照常往下走。
+        self.prepare_rest(&mut slots, rest, &mut batch).await;
         match batch_mode(&batch) {
             // 这一批里已经准备好的调用按调用顺序逐个执行；没有需要再准备的调用。
             BatchMode::Sequential => self.run_prepared_in_order(&mut slots, 0, &batch).await,
@@ -74,23 +88,21 @@ impl LoopEngine {
 
     /// 按调用顺序准备第一个调用之外的全部调用，把准备结果追加到 `batch`。
     ///
-    /// 返回是否全部准备完成。服务调用本身出错时，从出错的那一个调用起剩余的调用都
-    /// 记为不可用，不再准备后面的调用，这时返回假。
+    /// 服务调用本身出错时，从出错的那一个调用起剩余的调用都记为不可用，不再准备后面的
+    /// 调用，已经追加到 `batch` 的准备结果保持不变。
     async fn prepare_rest(
         &self,
-        ctx: &LoopContext,
         slots: &mut ResultSlots<ToolResult>,
         rest: &[ToolCallRef<'_>],
         batch: &mut Vec<PreparedSlot<ToolPreparedCall>>,
-    ) -> bool {
+    ) {
         for (offset, call) in rest.iter().enumerate() {
             let index = offset + 1;
-            match self.prepare_slot(ctx, slots, index, call).await {
+            match self.prepare_slot(slots, index, call).await {
                 Preparation::Ready(slot) => batch.push(slot),
-                Preparation::Unavailable => return false,
+                Preparation::Unavailable => return,
             }
         }
-        true
     }
 
     /// 准备一个调用。调用如果已经有结果，把结果写进它的槽位。
@@ -99,12 +111,11 @@ impl LoopEngine {
     /// 起都记为不可用，并返回 [`Preparation::Unavailable`]，调用方不再准备后面的调用。
     async fn prepare_slot(
         &self,
-        ctx: &LoopContext,
         slots: &mut ResultSlots<ToolResult>,
         index: usize,
         call: &ToolCallRef<'_>,
     ) -> Preparation {
-        let slot = self.prepare_tool(ctx, call.id, call.name, call.input).await;
+        let slot = self.runtime.prepare(self.ctx, call).await;
         let Some(slot) = slot else {
             fill_from(slots, index, unavailable_result());
             return Preparation::Unavailable;
@@ -122,7 +133,6 @@ impl LoopEngine {
     /// 后面的调用不再准备和执行，各记为已取消。
     async fn run_sequential(
         &self,
-        ctx: &LoopContext,
         slots: &mut ResultSlots<ToolResult>,
         leading: PreparedSlot<ToolPreparedCall>,
         rest: &[ToolCallRef<'_>],
@@ -131,11 +141,11 @@ impl LoopEngine {
         for (offset, call) in rest.iter().enumerate() {
             let index = offset + 1;
             // 还没有准备的调用在运行取消后不再准备，直接记为已取消。
-            if ctx.is_cancelled() {
+            if self.ctx.is_cancelled() {
                 fill_from(slots, index, ToolResult::Cancelled);
                 return;
             }
-            let Preparation::Ready(slot) = self.prepare_slot(ctx, slots, index, call).await else {
+            let Preparation::Ready(slot) = self.prepare_slot(slots, index, call).await else {
                 return;
             };
             self.run_prepared_in_order(slots, index, &[slot]).await;
@@ -172,7 +182,7 @@ impl LoopEngine {
         let PreparedSlot::Runnable { call, .. } = slot else {
             return;
         };
-        let result = self.invoke_tool(call.clone()).await;
+        let result = self.runtime.invoke(call.clone()).await;
         slots.put(index, result);
     }
 
@@ -196,7 +206,7 @@ impl LoopEngine {
         let executed: Vec<(usize, ToolResult)> = futures_util::future::join_all(
             running
                 .into_iter()
-                .map(|(index, call)| async move { (index, self.invoke_tool(call).await) }),
+                .map(|(index, call)| async move { (index, self.runtime.invoke(call).await) }),
         )
         .await;
         for (index, result) in executed {
@@ -222,6 +232,46 @@ enum Preparation {
     /// 服务调用本身出错：宿主上下文已失效，或者工具运行时服务已被撤下。从这个调用起
     /// 的槽位都已经记为不可用，本轮后面的调用不再准备。
     Unavailable,
+}
+
+/// 编排一批工具调用时，对工具运行时的全部需要：准备一个调用，执行一个已经准备好的
+/// 调用。
+///
+/// 编排只通过这个 trait 访问工具运行时。生产环境里由 [`LoopEngine`] 实现，走真实的
+/// 工具运行时服务；单元测试提供自己的实现，用来构造真实服务无法构造的情形，例如
+/// 准备到一半时服务调用本身出错。
+trait BatchRuntime {
+    /// 准备一次模型发起的工具调用。
+    ///
+    /// 返回待执行的调用，或者一个已经确定的结果；服务调用本身出错时返回 `None`。
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a LoopContext,
+        call: &'a ToolCallRef<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<PreparedSlot<ToolPreparedCall>>> + Send + 'a>>;
+
+    /// 执行一个已经准备好的调用，返回它的结果。
+    fn invoke<'a>(
+        &'a self,
+        call: ToolPreparedCall,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>>;
+}
+
+impl BatchRuntime for LoopEngine {
+    fn prepare<'a>(
+        &'a self,
+        ctx: &'a LoopContext,
+        call: &'a ToolCallRef<'a>,
+    ) -> Pin<Box<dyn Future<Output = Option<PreparedSlot<ToolPreparedCall>>> + Send + 'a>> {
+        Box::pin(self.prepare_tool(ctx, call.id, call.name, call.input))
+    }
+
+    fn invoke<'a>(
+        &'a self,
+        call: ToolPreparedCall,
+    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+        Box::pin(self.invoke_tool(call))
+    }
 }
 
 /// 按调用顺序取出本轮的工具调用。
