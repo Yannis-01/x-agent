@@ -147,7 +147,10 @@ fn unsuccessful_tool_results_are_marked_as_error() {
 #[test]
 fn results_without_text_use_a_fixed_description() {
     let expected = [
-        (ToolResult::Cancelled, "tool call cancelled"),
+        (
+            ToolResult::Cancelled,
+            "The tool call was cancelled by the user before it completed. Any partial effects are unknown.",
+        ),
         (ToolResult::Skipped, "tool call skipped"),
         (ToolResult::OutcomeUnknown, "tool outcome unknown"),
     ];

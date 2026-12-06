@@ -536,7 +536,7 @@ trait ToolExecutionHandler: Send + Sync {
 | 没有启动 | 其他错误 | `Rejected`，文字是错误说明 |
 | 已经启动 | 其他错误 | `Failed`，文字是错误说明 |
 
-没有启动就被取消的调用因此记为 `Cancelled`。这条规则同样作用于准备阶段就因为运行已取消而结束的调用。两种结果在会话里都写成出错的工具结果；交给模型的文字，`Cancelled` 是固定说明 `tool call cancelled`，`Rejected` 是 Tool Runtime 的错误说明。
+没有启动就被取消的调用因此记为 `Cancelled`。这条规则同样作用于准备阶段就因为运行已取消而结束的调用。两种结果在会话里都写成出错的工具结果；交给模型的文字，`Cancelled` 是固定说明 `The tool call was cancelled by the user before it completed. Any partial effects are unknown.`，后半句提示模型这次调用可能已经做了一部分；`Rejected` 是 Tool Runtime 的错误说明。
 
 **工具运行时服务不可用。** 工具运行时不可用时，有两种会在当前框架下出现的表现，另有一条针对服务调用本身出错的防御规则。Loop 在每次准备或执行一个调用之前，都先重新查找工具运行时服务，所以服务被撤下时落在第一种表现上，不会走到服务调用。
 
