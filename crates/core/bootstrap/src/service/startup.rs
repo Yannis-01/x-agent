@@ -1109,6 +1109,10 @@ const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
 /// （`session.idle`/`session.completed`/`session.error`）不节流。
 const SESSION_STATUS_INTERVAL: Duration = Duration::from_millis(100);
 
+/// 事件流的订阅方是本机的使用者。只登记到会话服务的会话在存储层没有登记，没有存储层给出的
+/// 所有者，按它路由。
+const LOCAL_OWNER: &str = "local-user";
+
 /// 只登记到会话服务的会话：组合根没有从存储层得到的登记数据。
 ///
 /// 会话插件在会话登记和恢复时发布的事件带会话的工作目录和创建时刻，记在这里，供这个会话
@@ -1197,6 +1201,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         SessionIdleEvent, SessionStateChangedEvent, SessionStatusEvent,
     };
     use context_management_contracts::session::Message;
+    use context_management_contracts::session::session_meta::MetaChangedEntry;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
@@ -1256,20 +1261,21 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     }
 
     /// 带会话信息的会话通知：`session.created` 与 `session.updated`。`title` 是事件的发布方
-    /// 解析好的显示标题。
+    /// 解析好的显示标题；`changed` 是本次提交的元数据变更（`session.created` 传空切片）。
     fn with_session_info(
         store: &SqliteStore,
         sessions: &ServiceSessions,
         event_type: &'static str,
         session_id: &str,
         title: &str,
+        changed: &[MetaChangedEntry],
     ) -> Option<Notification> {
         let notification = identified(store, sessions, event_type, session_id)?;
         let facts = facts(sessions, session_id)?;
         Some(Notification {
             payload: serde_json::json!({
                 "sessionID": session_id,
-                "info": context_events::session_info(session_id, &facts, title),
+                "info": context_events::session_info(session_id, &facts, title, changed),
             }),
             ..notification
         })
@@ -1337,6 +1343,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                 "session.created",
                 payload.session_id.as_str(),
                 title.as_deref().unwrap_or(DEFAULT_TITLE),
+                &[],
             )
         })
         .into()
@@ -1437,7 +1444,8 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<SessionMetaUpdatedEvent>::new(
             "session_meta_updated",
-            Some(SESSION_UPDATED_INTERVAL),
+            // 每次写入各发一条：通知带的是本次变更，合并会丢掉中间那次写入的键。
+            None,
             move |payload| {
                 with_session_info(
                     &store,
@@ -1445,6 +1453,7 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
                     "session.updated",
                     payload.session_id.as_str(),
                     &payload.title,
+                    &payload.changed_entries,
                 )
             },
         )
