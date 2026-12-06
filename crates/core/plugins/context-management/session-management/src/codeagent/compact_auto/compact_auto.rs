@@ -23,7 +23,7 @@ use context_management_contracts::session_management::service::compact::compact_
 use context_management_contracts::session_management::service::compact::{
     CompactService, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
 };
-use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
+use cordis_plugin_sdk::{PluginRunContext, ServiceRef};
 use core_contracts::{
     CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, TraceId, TurnId,
 };
@@ -487,14 +487,7 @@ impl CompactAuto {
                 operation_id: operation_id.to_owned(),
                 text: text.clone(),
             };
-            if let Err(error) = self
-                .run
-                .context()
-                .waterfall::<CompactionDeltaEvent, _, _>(delta, |delta| async move {
-                    Ok::<_, CallbackError>(delta)
-                })
-                .await
-            {
+            if let Err(error) = self.run.context().emit::<CompactionDeltaEvent>(delta) {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
@@ -514,14 +507,7 @@ impl CompactAuto {
             post_tokens: None,
             summary_text,
         };
-        if let Err(error) = self
-            .run
-            .context()
-            .waterfall::<CompactionEndedEvent, _, _>(ended, |ended| async move {
-                Ok::<_, CallbackError>(ended)
-            })
-            .await
-        {
+        if let Err(error) = self.run.context().emit::<CompactionEndedEvent>(ended) {
             tracing::warn!(
                 target: LOG_TARGET,
                 session_id = %session_id,

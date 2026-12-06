@@ -31,7 +31,7 @@ use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     ErasedMapping, EventBusOptions, EventMapping, Notification, NotificationScope,
-    SseEventBusConfig, SseEventBusPlugin, WaterfallEventMapping,
+    SseEventBusConfig, SseEventBusPlugin,
 };
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use configuration_and_feature_flags_contracts::{
@@ -1029,8 +1029,7 @@ fn permission_event_mappings(
                 sessions
                     .get(&session_id)
                     .map(|session| session.cwd.to_string_lossy().into_owned())
-            })
-        {
+            }) {
             Some(directory) => NotificationScope::Session {
                 session_id,
                 directory: Some(directory),
@@ -1051,7 +1050,13 @@ fn permission_event_mappings(
             let session_id = properties.session_id.clone();
             let mut payload = serde_json::to_value(properties).ok()?;
             complete_tool_message_id(&sessions, &session_id, &mut payload);
-            notification::<PermissionAsked>("permission.asked", &store, &sessions, session_id, payload)
+            notification::<PermissionAsked>(
+                "permission.asked",
+                &store,
+                &sessions,
+                session_id,
+                payload,
+            )
         })
         .into()
     };
@@ -1094,7 +1099,7 @@ fn permission_event_mappings(
                 notification::<PermissionModeChanged>(
                     "permission.mode_changed",
                     &store,
-                &sessions,
+                    &sessions,
                     properties.session_id.clone(),
                     permission_mode_changed_payload(properties)?,
                 )
@@ -1113,7 +1118,7 @@ fn permission_event_mappings(
                 notification::<PermissionRulesUpdated>(
                     "permission.rules_updated",
                     &store,
-                &sessions,
+                    &sessions,
                     properties.session_id.clone(),
                     serde_json::to_value(properties).ok()?,
                 )
@@ -1360,7 +1365,6 @@ fn context_event_mappings(
         CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
         SessionCompactedEvent,
     };
-
 
     /// 事件的目录。存储层登记的会话用登记的目录；其余会话属于本机使用者，目录取自会话插件
     /// 在它创建或恢复会话时发布的事件。两处都没有记录时返回 `None`，这一条事件被丢弃
@@ -1802,8 +1806,9 @@ fn context_event_mappings(
     let compaction_delta = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        WaterfallEventMapping::<CompactionDeltaEvent>::new(
+        EventMapping::<CompactionDeltaEvent>::new(
             "compaction_delta",
+            None,
             move |payload: &CompactionDelta| {
                 Some(Notification {
                     event_type: "session.next.compaction.delta",
@@ -1826,8 +1831,9 @@ fn context_event_mappings(
     let compaction_ended = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        WaterfallEventMapping::<CompactionEndedEvent>::new(
+        EventMapping::<CompactionEndedEvent>::new(
             "compaction_ended",
+            None,
             move |payload: &CompactionEnded| {
                 let mut properties = serde_json::json!({
                     "timestamp": now_ms(),

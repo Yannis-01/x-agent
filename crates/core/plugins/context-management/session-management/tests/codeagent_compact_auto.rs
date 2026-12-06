@@ -502,13 +502,11 @@ async fn mount_ended_listener(
             move |run: PluginRunContext, _: Arc<()>| {
                 let captured = Arc::clone(&captured);
                 async move {
-                    run.on(
-                        Listener::<CompactionEndedEvent>::around(move |_, args, next| {
-                            captured.lock().unwrap().push(args.clone());
-                            Box::pin(async move { next.run(args).await })
-                        })
-                        .options(ListenerOptions::global()),
-                    )?;
+                    run.on(Listener::<CompactionEndedEvent>::observer(move |_, args| {
+                        captured.lock().unwrap().push(args);
+                        async { Ok(()) }
+                    })
+                    .options(ListenerOptions::global()))?;
                     Ok::<_, ResourceError>(())
                 }
             },
@@ -531,13 +529,11 @@ async fn mount_delta_listener(
             move |run: PluginRunContext, _: Arc<()>| {
                 let captured = Arc::clone(&captured);
                 async move {
-                    run.on(
-                        Listener::<CompactionDeltaEvent>::around(move |_, args, next| {
-                            captured.lock().unwrap().push(args.clone());
-                            Box::pin(async move { next.run(args).await })
-                        })
-                        .options(ListenerOptions::global()),
-                    )?;
+                    run.on(Listener::<CompactionDeltaEvent>::observer(move |_, args| {
+                        captured.lock().unwrap().push(args);
+                        async { Ok(()) }
+                    })
+                    .options(ListenerOptions::global()))?;
                     Ok::<_, ResourceError>(())
                 }
             },
