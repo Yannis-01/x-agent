@@ -23,6 +23,7 @@ members = [
     "crates/core/contracts/cmdline-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/extension-management-contracts",
+    "crates/core/contracts/hook-management-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/skill-command-contracts",
@@ -68,6 +69,7 @@ members = [
     "crates/core/plugins/model-management/model-providers",
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
+    "crates/core/plugins/tools-and-extensions/hook-management",
     "crates/core/plugins/tools-and-extensions/tool-runtime",
     "crates/core/plugins/tools-and-extensions/tool-fs",
     "crates/core/plugins/tools-and-extensions/tool-fs-search",
@@ -87,6 +89,7 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

@@ -49,6 +49,7 @@ mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 mod file_maintenance;
+mod hook_host;
 mod hot_profile;
 pub(crate) mod maintenance_credentials;
 pub(crate) mod maintenance_notice;

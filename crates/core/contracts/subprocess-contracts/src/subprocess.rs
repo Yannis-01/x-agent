@@ -17,6 +17,9 @@ pub type SubprocessEnvironment = BTreeMap<OsString, Option<OsString>>;
 pub enum SubprocessStdin {
     Ignore,
     Bytes(Vec<u8>),
+    /// Best-effort payload: a range that closes its input before reading everything is a normal
+    /// exit, not a failed wait. Used by handlers that must preserve the child's own exit status.
+    BytesIgnoringClosedInput(Vec<u8>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
