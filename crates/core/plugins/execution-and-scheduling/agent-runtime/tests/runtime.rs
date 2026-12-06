@@ -2,10 +2,11 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
+use agent_runtime_events::*;
 use codeagent_plugin_agent_runtime::{
     AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
 };
-use cordis_plugin_sdk::Runtime;
+use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{ContentBlock, ModelTargetOptions, PrepareCallOptions};
@@ -120,14 +121,16 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
 
 /// 未指定模型时不提交模型目标；显式指定时按规范化后的快照提交。
 #[tokio::test]
-async fn model_target_is_sent_only_for_a_specified_model() {
+async fn model_target_and_output_limit_are_sent_for_a_specified_model() {
     let observed = Arc::new(Mutex::new(Vec::new()));
     let recorder = Arc::clone(&observed);
     let model = TestModel(move |options: Option<PrepareCallOptions>| {
-        recorder
-            .lock()
-            .unwrap()
-            .push(options.and_then(|options| options.target));
+        recorder.lock().unwrap().push(options.map(|options| {
+            let limit = options
+                .controls
+                .and_then(|controls| controls.max_output_tokens_override);
+            (options.target, limit)
+        }));
         Ok(prepared(|_| stream::iter([final_answer()]).boxed()))
     });
     let host = Runtime::new(tokio::runtime::Handle::current());
@@ -148,7 +151,9 @@ async fn model_target_is_sent_only_for_a_specified_model() {
         .await
         .unwrap();
     let mut options = AgentOptions::new("agent".into(), "assistant");
-    options.model = Some(ModelRef::new(" provider ", " model "));
+    let mut selected = ModelRef::new(" provider ", " model ");
+    selected.max_tokens = Some(64);
+    options.model = Some(selected);
     let specified = runtime
         .api
         .run_agent(RunAgentRequest::new(
@@ -173,11 +178,14 @@ async fn model_target_is_sent_only_for_a_specified_model() {
         );
         assert_eq!(
             targets[1],
-            Some(ModelTargetOptions {
-                route: Some("provider".into()),
-                model_id: Some("model".into()),
-            }),
-            "the specified model is trimmed and forwarded as the target"
+            Some((
+                Some(ModelTargetOptions {
+                    route: Some("provider".into()),
+                    model_id: Some("model".into()),
+                }),
+                Some(64),
+            )),
+            "the model and its output limit are passed during preparation"
         );
     }
 
@@ -404,35 +412,40 @@ fn controlled(
     )
 }
 
-/// Loop 自中断（未经 abort）也应从实时句柄进入快照与订阅流。
+/// 读取时的 Loop 采样只进入本次返回的 AgentState，不改变已发布快照。
 #[tokio::test]
-async fn loop_interrupting_is_visible_in_status_and_subscription_without_abort() {
+async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
     let test_context = support::context_test_context().await;
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "status")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     let driver = calls.recv().await.unwrap();
-    let mut updates = handle.subscribe_status();
+    let updates = handle.subscribe_state();
 
     driver.interrupting.store(true, Ordering::SeqCst);
     let snapshot = handle.status();
-    assert_eq!(snapshot.status, AgentStatus::Interrupting);
-    assert_eq!(snapshot.loop_status, Some(LoopStatus::Interrupting));
-    assert!(
-        !snapshot.abort_requested,
-        "Interrupting must come from observation, not an abort request"
+    assert_eq!(
+        snapshot.agent_state.agent_status,
+        AgentStatus::Running,
+        "loop observation must not drive the instance status"
+    );
+    assert_eq!(
+        snapshot.agent_state.loop_status,
+        LoopStatus::Interrupting,
+        "the read samples the loop handle"
     );
 
-    tokio::time::timeout(std::time::Duration::from_secs(1), updates.changed())
-        .await
-        .expect("watch must observe the refreshed loop status")
-        .expect("watch sender must stay alive");
-    let published = updates.borrow().clone();
-    assert_eq!(published.status, AgentStatus::Interrupting);
-    assert_eq!(published.loop_status, Some(LoopStatus::Interrupting));
+    // watch 只承载 Runtime 的调度事件；Loop 侧的观测不发布，也不唤醒订阅者。
     assert!(
-        !published.abort_requested,
-        "the published snapshot must also be observation-driven"
+        !updates.has_changed().unwrap(),
+        "a loop-side observation must not publish to the watch"
+    );
+    let published = updates.borrow().clone();
+    assert_eq!(published.agent_status, AgentStatus::Running);
+    assert_eq!(
+        published.loop_status,
+        LoopStatus::Running,
+        "the published state keeps the transition-time loop status"
     );
 
     driver.complete();
@@ -440,50 +453,41 @@ async fn loop_interrupting_is_visible_in_status_and_subscription_without_abort()
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 状态未变化时重复读取快照不推进版本；真实变化只发布一次。
+/// 读取快照只采样 Loop，不写回；发布只由调度事件触发。
 #[tokio::test]
-async fn status_reads_do_not_advance_version_until_the_loop_status_changes() {
+async fn status_reads_sample_the_loop_without_publishing() {
     let test_context = support::context_test_context().await;
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "version")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     let driver = calls.recv().await.unwrap();
-    let updates = handle.subscribe_status();
+    let updates = handle.subscribe_state();
 
     let first = handle.status();
-    assert_eq!(first.status, AgentStatus::Running);
-    assert_eq!(first.loop_status, Some(LoopStatus::Running));
+    assert_eq!(first.agent_state.agent_status, AgentStatus::Running);
+    assert_eq!(first.agent_state.loop_status, LoopStatus::Running);
     let second = handle.status();
     assert_eq!(
-        second.version, first.version,
-        "a stable read must not republish"
+        second.agent_state, first.agent_state,
+        "a stable read repeats"
     );
-    assert_eq!(second.status, first.status);
-    assert_eq!(second.loop_status, first.loop_status);
-    assert_eq!(updates.borrow().clone(), first);
 
     driver.interrupting.store(true, Ordering::SeqCst);
     let observed = handle.status();
-    assert_eq!(observed.status, AgentStatus::Interrupting);
-    assert_eq!(observed.loop_status, Some(LoopStatus::Interrupting));
     assert_eq!(
-        observed.version,
-        first.version + 1,
-        "a real observation change must publish exactly once"
+        observed.agent_state.agent_status,
+        AgentStatus::Running,
+        "a loop-side interrupt is an observation, not an instance status"
     );
-    assert_eq!(updates.borrow().clone(), observed);
-
-    let stable = handle.status();
-    assert_eq!(stable.version, observed.version);
-    assert_eq!(stable.status, observed.status);
-    assert_eq!(stable.loop_status, observed.loop_status);
-    assert_eq!(updates.borrow().clone(), stable);
+    assert_eq!(observed.agent_state.loop_status, LoopStatus::Interrupting);
+    // 已发布快照不承载 Loop 观测。
+    let published = updates.borrow().clone();
+    assert_eq!(published.loop_status, LoopStatus::Running);
 
     driver.complete();
     handle.wait(receipt.submission_id).await.unwrap();
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
-
 /// 让多个会话同时持有活动 Run，核对会话内 FIFO 与取消隔离。
 #[tokio::test]
 async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
@@ -508,8 +512,8 @@ async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
     parallel_request.agent_options.source = "compact".into();
     let parallel = runtime.run_agent(parallel_request).await.unwrap();
     let other = calls.recv().await.unwrap();
-    assert!(control.input.agent_context.source.is_empty());
-    assert_eq!(other.input.agent_context.source, "compact");
+    assert!(control.input.agent_context.source.is_none());
+    assert_eq!(other.input.agent_context.source.as_deref(), Some("compact"));
     assert_ne!(first.instance_id, parallel.instance_id);
     assert!(!Arc::ptr_eq(
         &control.input.agent_context,
@@ -629,7 +633,8 @@ async fn malformed_report_cleanup_failure_and_panics_quarantine_the_instance() {
             handle.wait(queued.submission_id).await.unwrap().outcome,
             SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted)
         );
-        assert_eq!(handle.status().status, AgentStatus::Faulted);
+        // 故障不再是一个状态：对外回到 Idle，故障通过受理错误码表达。
+        assert_eq!(handle.status().agent_state.agent_status, AgentStatus::Idle);
         assert_eq!(
             handle.abort().await.unwrap().disposition,
             AbortDisposition::NotRunning
@@ -704,8 +709,11 @@ async fn shutdown_timeout_closes_admission_retry_joins_original_run() {
         AgentError::CleanupTimeout
     );
     assert_eq!(runtime.lifecycle(), RuntimeLifecycle::Closing);
-    assert_eq!(handle.status().status, AgentStatus::Disposing);
-    assert!(!handle.status().abort_requested);
+    // 关闭把 Agent 状态推进到 Disposing；活动 Run 仍在取消/结算。
+    assert_eq!(
+        handle.status().agent_state.agent_status,
+        AgentStatus::Disposing
+    );
     assert!(control.input.cancellation.is_cancelled());
     assert_eq!(
         runtime
@@ -788,5 +796,165 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
         handle.wait("other".into()).await.unwrap_err(),
         AgentError::UnknownId
     );
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 状态机对外只呈现 idle/busy，并按动作发出事件。
+#[tokio::test]
+async fn state_machine_emits_lifecycle_events_through_ctx() {
+    let test_context = support::context_test_context().await;
+    let seen = Arc::new(Mutex::new(
+        Vec::<(&'static str, AgentLifecycleEventPayload)>::new(),
+    ));
+    let mut guards = Vec::new();
+    macro_rules! listen {
+        ($event:ty, $name:literal) => {{
+            let sink = seen.clone();
+            guards.push(
+                test_context
+                    .ctx
+                    .on(Listener::<$event>::sync(move |_, payload| {
+                        sink.lock().unwrap().push(($name, payload));
+                        Ok(())
+                    }))
+                    .unwrap(),
+            );
+        }};
+    }
+    listen!(AgentCreatedEvent, "agent/created");
+    listen!(AgentStartedEvent, "agent/started");
+    listen!(AgentAbortedEvent, "agent/aborted");
+    listen!(AgentDisposingEvent, "agent/disposing");
+    listen!(AgentDisposedEvent, "agent/disposed");
+    listen!(LoopStartedEvent, "loop/started");
+    listen!(LoopAbortedEvent, "loop/aborted");
+    listen!(LoopFinishedEvent, "loop/finished");
+
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "state")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let control = calls.recv().await.unwrap();
+
+    // 等 Loop 句柄绑定，此时 create/started 与 loop/started 已经同步发出。
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        loop {
+            if handle.status().agent_state.loop_status == LoopStatus::Running {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("loop must be bound");
+
+    let mut cursor = 0;
+    let mut take = |cursor: &mut usize| {
+        let all = seen.lock().unwrap();
+        let names: Vec<&str> = all[*cursor..].iter().map(|(name, _)| *name).collect();
+        *cursor = all.len();
+        names
+    };
+    assert_eq!(
+        take(&mut cursor),
+        ["agent/created", "agent/started", "loop/started"]
+    );
+    let view = handle.snapshot_view();
+    assert_eq!(view.identity.session_id.as_str(), "s");
+    assert_eq!(
+        view.agent_state.status,
+        VisibilityStatus::Busy,
+        "an active run is busy"
+    );
+
+    handle.abort().await.unwrap();
+    assert_eq!(take(&mut cursor), ["agent/aborted", "loop/aborted"]);
+
+    control.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+    assert_eq!(take(&mut cursor), ["loop/finished"]);
+    assert_eq!(
+        handle.snapshot_view().agent_state.status,
+        VisibilityStatus::Idle,
+        "a settled run is idle"
+    );
+
+    handle.dispose().await.unwrap();
+    assert_eq!(take(&mut cursor), ["agent/disposing", "agent/disposed"]);
+    let all = seen.lock().unwrap();
+    let (_, disposed) = all.last().unwrap();
+    assert_eq!(disposed.agent_state.agent_status, AgentStatus::Disposed);
+    assert_eq!(disposed.identity.session_id.as_str(), "s");
+
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 会话事件经 ctx.emit 发布：completed → state_changed → idle。
+#[tokio::test]
+async fn session_events_are_emitted_through_ctx() {
+    let test_context = support::context_test_context().await;
+    let seen = Arc::new(Mutex::new(
+        Vec::<(&'static str, Option<String>, String)>::new(),
+    ));
+    let mut guards = Vec::new();
+    macro_rules! listen {
+        ($event:ty, $name:literal, $session:expr, |$payload:ident| $detail:expr) => {{
+            let sink = seen.clone();
+            guards.push(
+                test_context
+                    .ctx
+                    .on(Listener::<$event>::sync(move |_, $payload| {
+                        sink.lock().unwrap().push(($name, $session, $detail));
+                        Ok(())
+                    }))
+                    .unwrap(),
+            );
+        }};
+    }
+    listen!(
+        SessionStateChangedEvent,
+        "session.state_changed",
+        Some(payload.properties.session_id.clone()),
+        |payload| format!("{:?}", payload.properties.state)
+    );
+    listen!(
+        SessionIdleEvent,
+        "session.idle",
+        Some(payload.properties.session_id.clone()),
+        |payload| payload.properties.session_id.clone()
+    );
+    listen!(
+        SessionCompletedEvent,
+        "session.completed",
+        Some(payload.properties.session_id.clone()),
+        |payload| format!(
+            "{}:{:?}",
+            payload.properties.prompt_id, payload.properties.reason
+        )
+    );
+    listen!(SessionErrorEvent, "session.error", None, |payload| format!(
+        "{:?}",
+        payload.properties.error
+    ));
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "events")).await.unwrap();
+    let run_id = match &receipt.disposition {
+        RunDisposition::Started { run_id } => run_id.clone(),
+        _ => panic!("the first prompt must start a run"),
+    };
+    let handle = runtime.get(&"s".into()).unwrap();
+    let control = calls.recv().await.unwrap();
+    control.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+
+    let recorded = seen.lock().unwrap().clone();
+    let names: Vec<&str> = recorded.iter().map(|(name, _, _)| *name).collect();
+    assert_eq!(
+        names,
+        ["session.completed", "session.state_changed", "session.idle"]
+    );
+    assert_eq!(recorded[0].2, format!("{run_id}:Variant1(Completed)"));
+    assert!(recorded[1].2.contains("Idle"));
+    assert_eq!(recorded[2].1.as_deref(), Some("s"));
+
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

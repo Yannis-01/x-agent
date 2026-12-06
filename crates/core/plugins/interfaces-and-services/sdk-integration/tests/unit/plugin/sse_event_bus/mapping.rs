@@ -1,7 +1,6 @@
 //! 映射与 trailing-edge 限速。
 
 use super::{Admission, Notification, NotificationScope, Throttler, to_input};
-use core_contracts::sse_event::SessionRoutingContext;
 use std::time::Duration;
 
 fn input(session: &str, state: &str) -> core_contracts::sse_event::EventAppendInput {
@@ -63,10 +62,7 @@ fn session_scope_carries_routing_into_payload() {
         event_type: "task.completed",
         scope: NotificationScope::Session {
             session_id: "s1".to_owned(),
-            routing: SessionRoutingContext {
-                owner_id: "owner-1".to_owned(),
-                directory: "/repo".to_owned(),
-            },
+            directory: Some("/repo".to_owned()),
         },
         parent_session_id: None,
         payload: serde_json::json!({ "state": "done" }),
@@ -74,12 +70,12 @@ fn session_scope_carries_routing_into_payload() {
     let input = to_input(notification).expect("session scope must resolve");
     assert_eq!(input.session_id.as_deref(), Some("s1"));
     assert_eq!(input.payload["directory"], "/repo");
-    assert_eq!(input.payload["ownerID"], "owner-1");
+    assert!(input.payload.get("ownerID").is_none());
     assert_eq!(input.event_type, "task.completed");
 }
 
 #[test]
-fn global_scope_requires_registered_vocabulary() {
+fn global_scope_accepts_business_event_types() {
     let global = |event_type: &'static str| Notification {
         event_type,
         scope: NotificationScope::Global,
@@ -90,7 +86,7 @@ fn global_scope_requires_registered_vocabulary() {
     assert!(registered.is_some());
     let unregistered = to_input(global("tool.progress.changed"));
     assert!(
-        unregistered.is_none(),
-        "未登记全局白名单的纯全局通知必须拒绝"
+        unregistered.is_some(),
+        "没有 directory 的业务通知进入全局流"
     );
 }

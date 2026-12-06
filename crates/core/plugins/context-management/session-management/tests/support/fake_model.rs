@@ -9,11 +9,16 @@ use std::time::{Duration, Instant};
 
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
-    ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelReply, ModelRole,
-    SessionId, TextOperation, TextToolCall, TurnId,
+    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
+    ModelReply, ModelRole, ModelRouteScope, SessionId, TextOperation, TextProviderIdentity,
+    TextToolCall, TurnId,
 };
-use futures_util::stream;
-use model_access_contracts::services::LlmRuntime;
+use futures_util::{StreamExt, stream};
+use model_access_contracts::services::{
+    AdapterHandle, AdapterRegistration, BoundModelRoute, BoundRouteBackend, LlmRuntime,
+    ModelBackend, ModelProviderService, ModelRuntimeBackend, ScopedAdapterHandle,
+};
+use model_access_contracts::{ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError};
 
 use crate::support::model_ref;
 
@@ -129,9 +134,33 @@ pub fn fake_model(
     }
 }
 
-/// 用一组假模型构造真实目录：第一个模型是部署默认。
+/// 用一组假模型构造目录：第一个模型是部署默认。
 pub fn fake_catalog(models: &[FakeModel]) -> LlmRuntime {
-    let routes = models
+    let default = model_ref(models[0].model_id);
+    let providers = vec![ModelProviderInfo {
+        id: "test".into(),
+        name: "test provider".into(),
+        models: models
+            .iter()
+            .map(|model| model.model_id.to_owned())
+            .collect(),
+        default_model: models[0].model_id.to_owned(),
+    }];
+    let services = models
+        .iter()
+        .map(|model| {
+            let adapter = Arc::new(model.clone()) as Arc<dyn ModelAdapter>;
+            (
+                model_ref(model.model_id),
+                ModelProviderService::new(AdapterBackend {
+                    model: model_ref(model.model_id),
+                    capabilities: ModelCapabilities::default(),
+                    adapter,
+                }),
+            )
+        })
+        .collect();
+    let adapters = models
         .iter()
         .map(|model| {
             (
@@ -139,20 +168,323 @@ pub fn fake_catalog(models: &[FakeModel]) -> LlmRuntime {
                 Arc::new(model.clone()) as Arc<dyn ModelAdapter>,
             )
         })
-        .collect::<BTreeMap<_, _>>();
-    LlmRuntime::new(
-        model_ref(models[0].model_id),
-        vec![ModelProviderInfo {
-            id: "test".into(),
-            name: "test provider".into(),
-            models: models
-                .iter()
-                .map(|model| model.model_id.to_owned())
-                .collect(),
-            default_model: models[0].model_id.to_owned(),
-        }],
-        routes,
-    )
+        .collect();
+    LlmRuntime::new(Arc::new(FakeCatalog {
+        default,
+        providers,
+        services,
+        adapters,
+    }))
+}
+
+/// 空目录：没有任何可用模型，用来验证模型不可用时的行为。
+pub fn empty_catalog(default: ModelRef) -> LlmRuntime {
+    LlmRuntime::new(Arc::new(FakeCatalog {
+        default,
+        providers: Vec::new(),
+        services: BTreeMap::new(),
+        adapters: BTreeMap::new(),
+    }))
+}
+
+/// 把假模型的 `ModelAdapter` 包装成目录返回的 provider 服务。
+struct AdapterBackend {
+    model: ModelRef,
+    capabilities: ModelCapabilities,
+    adapter: Arc<dyn ModelAdapter>,
+}
+
+impl ModelBackend for AdapterBackend {
+    fn is_active(&self) -> bool {
+        true
+    }
+
+    fn bind_model(&self) -> Result<BoundModelRoute, ErrorCategory> {
+        Ok(BoundModelRoute::new(BoundFakeModel {
+            model: self.model.clone(),
+            capabilities: self.capabilities.clone(),
+            adapter: self.adapter.clone(),
+        }))
+    }
+
+    fn preflight(
+        &self,
+        _request: &KernelModelRequest<'_>,
+        _context: &CallContext,
+    ) -> Result<(), ErrorCategory> {
+        Ok(())
+    }
+
+    fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
+        None
+    }
+
+    fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
+        None
+    }
+
+    fn pins_dispatch_configuration(&self) -> bool {
+        false
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        self.adapter.stream(request, context)
+    }
+
+    fn complete<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> model_access_contracts::services::ModelFuture<'a> {
+        // 非流式调用：把假适配器的流收集到结束帧。
+        Box::pin(async move {
+            let mut chunks = self.adapter.stream(request, context);
+            while let Some(chunk) = chunks.next().await {
+                if let ModelChunk::Finish(reply) = chunk {
+                    return reply;
+                }
+            }
+            Err(ModelFailure::from(ErrorCategory::Unavailable))
+        })
+    }
+}
+
+/// 测试用的模型目录：只实现查询，注册与路由变更不会被调用。
+struct FakeCatalog {
+    default: ModelRef,
+    providers: Vec<ModelProviderInfo>,
+    services: BTreeMap<ModelRef, ModelProviderService>,
+    adapters: BTreeMap<ModelRef, Arc<dyn ModelAdapter>>,
+}
+
+impl FakeCatalog {
+    /// 绑定到一个固定模型：能力取默认值，重试一次。
+    fn bind(&self, model: &ModelRef) -> Result<BoundModelRoute, ErrorCategory> {
+        let adapter = self
+            .adapters
+            .get(model)
+            .cloned()
+            .ok_or(ErrorCategory::Unavailable)?;
+        Ok(BoundModelRoute::new(BoundFakeModel {
+            model: model.clone(),
+            capabilities: ModelCapabilities::default(),
+            adapter,
+        }))
+    }
+}
+
+/// 已绑定的假模型路由：把分派原样转给假适配器。
+struct BoundFakeModel {
+    model: ModelRef,
+    capabilities: ModelCapabilities,
+    adapter: Arc<dyn ModelAdapter>,
+}
+
+impl BoundRouteBackend for BoundFakeModel {
+    fn model_ref(&self) -> &ModelRef {
+        &self.model
+    }
+
+    fn model_capabilities(&self) -> &ModelCapabilities {
+        &self.capabilities
+    }
+
+    fn retry_max_attempts(&self) -> NonZeroU32 {
+        NonZeroU32::new(1).expect("one retry attempt")
+    }
+
+    fn publication_revision(&self) -> Option<[u8; 32]> {
+        None
+    }
+
+    fn protocol_profile(&self) -> Option<&str> {
+        None
+    }
+
+    fn dispatch_chunks<'a>(
+        &'a mut self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> Result<ModelChunkStream<'a>, ErrorCategory> {
+        Ok(self.adapter.stream(request, context))
+    }
+}
+
+impl ModelSelectionCatalog for FakeCatalog {
+    fn deployment_default(&self) -> &ModelRef {
+        &self.default
+    }
+
+    fn is_available(&self, model: &ModelRef) -> bool {
+        self.services.contains_key(model)
+    }
+
+    fn role_model(
+        &self,
+        _scope: Option<&ModelRouteScope>,
+        _preferred_provider: Option<&str>,
+        role: ModelRole,
+    ) -> Option<ModelRef> {
+        self.adapters
+            .iter()
+            .find(|(_, adapter)| adapter.model_roles().contains(&role))
+            .map(|(model, _)| model.clone())
+            .or_else(|| {
+                self.is_available(&self.default)
+                    .then(|| self.default.clone())
+            })
+    }
+
+    fn commit_if_available(
+        &self,
+        model: &ModelRef,
+        commit: ModelSelectionCommit<'_>,
+    ) -> Result<(), ModelSelectionError> {
+        if self.services.contains_key(model) {
+            commit()
+        } else {
+            Err(ModelSelectionError::ModelUnavailable)
+        }
+    }
+}
+
+impl ModelRuntimeBackend for FakeCatalog {
+    fn default_model(&self) -> &ModelRef {
+        &self.default
+    }
+
+    fn effective_default(&self) -> Option<ModelRef> {
+        Some(self.default.clone())
+    }
+
+    fn providers(&self) -> Vec<ModelProviderInfo> {
+        self.providers.clone()
+    }
+
+    fn providers_for(&self, _scope: &ModelRouteScope) -> Vec<ModelProviderInfo> {
+        self.providers.clone()
+    }
+
+    fn resolve(&self, model: &ModelRef) -> Option<ModelProviderService> {
+        self.services.get(model).cloned()
+    }
+
+    fn resolve_for(
+        &self,
+        _scope: &ModelRouteScope,
+        model: &ModelRef,
+    ) -> Option<ModelProviderService> {
+        self.services.get(model).cloned()
+    }
+
+    fn default_for(&self, _scope: &ModelRouteScope) -> Option<ModelRef> {
+        Some(self.default.clone())
+    }
+
+    fn resolve_unique_approval_identity(
+        &self,
+        _identity: &TextProviderIdentity,
+    ) -> Option<ModelProviderService> {
+        None
+    }
+
+    fn resolve_unique_approval_identity_for(
+        &self,
+        _scope: &ModelRouteScope,
+        _identity: &TextProviderIdentity,
+    ) -> Option<ModelProviderService> {
+        None
+    }
+
+    fn bind_model(&self, model: &ModelRef) -> Result<BoundModelRoute, ErrorCategory> {
+        self.bind(model)
+    }
+
+    fn bind_model_for(
+        &self,
+        _scope: &ModelRouteScope,
+        model: &ModelRef,
+    ) -> Result<BoundModelRoute, ErrorCategory> {
+        self.bind(model)
+    }
+
+    fn model_capabilities_for(
+        &self,
+        _scope: Option<&ModelRouteScope>,
+        model: &ModelRef,
+    ) -> Option<ModelCapabilities> {
+        self.adapters
+            .contains_key(model)
+            .then(ModelCapabilities::default)
+    }
+
+    fn register_adapter(
+        &self,
+        _provider: ModelProviderInfo,
+        _adapters: BTreeMap<String, Arc<dyn ModelAdapter>>,
+    ) -> Result<AdapterHandle, ErrorCategory> {
+        unimplemented!("the fake catalog does not register adapters")
+    }
+
+    fn register_adapters(
+        &self,
+        _registrations: Vec<AdapterRegistration>,
+        _unlisted_provider_ids: &[String],
+    ) -> Result<Vec<AdapterHandle>, ErrorCategory> {
+        unimplemented!("the fake catalog does not register adapters")
+    }
+
+    fn replace_registered_adapters(
+        &self,
+        _handles: &mut Vec<AdapterHandle>,
+        _registrations: Vec<AdapterRegistration>,
+        _unlisted_provider_ids: &[String],
+    ) -> Result<(), ErrorCategory> {
+        unimplemented!("the fake catalog does not register adapters")
+    }
+
+    fn replace_registered_adapters_with_default(
+        &self,
+        _handles: &mut Vec<AdapterHandle>,
+        _registrations: Vec<AdapterRegistration>,
+        _unlisted_provider_ids: &[String],
+        _default: Option<ModelRef>,
+    ) -> Result<(), ErrorCategory> {
+        unimplemented!("the fake catalog does not register adapters")
+    }
+
+    fn register_scoped_adapters(
+        &self,
+        _scope: &ModelRouteScope,
+        _registrations: Vec<AdapterRegistration>,
+        _shadowed_provider_ids: Vec<String>,
+    ) -> Result<ScopedAdapterHandle, ErrorCategory> {
+        unimplemented!("the fake catalog does not register adapters")
+    }
+
+    fn register_scoped_adapters_with_visibility(
+        &self,
+        _scope: &ModelRouteScope,
+        _registrations: Vec<AdapterRegistration>,
+        _shadowed_provider_ids: Vec<String>,
+        _unlisted_provider_ids: &[String],
+    ) -> Result<ScopedAdapterHandle, ErrorCategory> {
+        unimplemented!("the fake catalog does not register adapters")
+    }
+
+    fn with_pinned_model(
+        &self,
+        _scope: Option<&ModelRouteScope>,
+        _model: &ModelRef,
+        _identity: &TextProviderIdentity,
+        commit: &mut dyn FnMut(),
+    ) {
+        commit();
+    }
 }
 
 /// 假模型收到的用户消息文本（系统提示之后的唯一一条消息）。

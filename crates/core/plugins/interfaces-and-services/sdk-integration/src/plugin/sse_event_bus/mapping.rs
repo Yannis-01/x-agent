@@ -4,10 +4,9 @@
 //! 领域事件自带路由上下文（监听路径零查询）；投影决定目标通知类型与载荷；
 //! 限速只合并窗口内中间态，窗口末必发最新一条。
 
-use super::routing::GLOBAL_EVENT_TYPES;
-use cordis_plugin_sdk::{Event, Listener, ListenerOptions, PluginRunContext};
-use core_contracts::sse_event::{EventAppendError, EventAppendInput, SessionRoutingContext};
 use super::service::{MappingDrop, SseEventBusService};
+use cordis_plugin_sdk::{Event, Listener, ListenerOptions, PluginRunContext};
+use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 use std::{
     collections::HashMap,
     marker::PhantomData,
@@ -20,11 +19,11 @@ const TARGET: &str = "codeagent_sse_event_bus";
 /// 无会话通知的限速分桶键。
 const GLOBAL_BUCKET: &str = "__global__";
 
-/// 通知范围：会话内必须携带路由上下文；纯全局类型必须已登记 `GLOBAL_EVENT_TYPES`。
+/// 通知归属。directory 缺失时进入全局事件流。
 pub enum NotificationScope {
     Session {
         session_id: String,
-        routing: SessionRoutingContext,
+        directory: Option<String>,
     },
     Global,
 }
@@ -181,7 +180,7 @@ impl ErasedMapping {
     }
 }
 
-/// 通知 → 总线输入。会话内通知携带路由上下文；纯全局类型未登记白名单时拒绝。
+/// 通知 → 总线输入。不要求 owner；缺少 directory 的事件由总线全局分发。
 fn to_input(notification: Notification) -> Option<EventAppendInput> {
     let Notification {
         event_type,
@@ -192,22 +191,14 @@ fn to_input(notification: Notification) -> Option<EventAppendInput> {
     let session_id = match scope {
         NotificationScope::Session {
             session_id,
-            routing,
+            directory,
         } => {
-            let directory = serde_json::json!(routing.directory);
-            let owner = serde_json::json!(routing.owner_id);
             if let serde_json::Value::Object(map) = &mut payload {
-                map.insert("directory".into(), directory);
-                map.insert("ownerID".into(), owner);
+                map.insert("directory".into(), serde_json::json!(directory));
             }
             Some(session_id)
         }
-        NotificationScope::Global => {
-            if !GLOBAL_EVENT_TYPES.contains(&event_type) {
-                return None;
-            }
-            None
-        }
+        NotificationScope::Global => None,
     };
     Some(EventAppendInput {
         event_type: event_type.to_owned(),

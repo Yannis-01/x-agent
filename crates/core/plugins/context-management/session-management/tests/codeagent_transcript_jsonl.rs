@@ -298,6 +298,7 @@ fn message_input(
     };
     EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
         chain: chain_input(cwd, uuid, second),
+        meta: Default::default(),
         r#type: kind,
         is_meta: None,
         is_auto_wake_up: None,

@@ -39,7 +39,7 @@ async fn mount() -> Result<Mounted, Box<dyn std::error::Error>> {
     let host = Arc::new(
         ToolRuntimeHost::new(
             authority.verifier(),
-            limits(4),
+            limits(),
             tokio::runtime::Handle::current(),
             support::test_recorder(),
         )
@@ -60,6 +60,10 @@ async fn mount() -> Result<Mounted, Box<dyn std::error::Error>> {
         AskUserQuestionToolPlugin,
         AskUserQuestionConfig {
             tool_scope: Some(authority.root_scope()),
+            origin: codeagent_plugin_tool_ask_user::QuestionOrigin {
+                directory: "/work".to_owned(),
+                owner_id: "alice".to_owned(),
+            },
             ..Default::default()
         },
     )?)
@@ -100,7 +104,7 @@ impl Mounted {
             "alice".into(),
         );
         request.session_id = Some(SessionId::from("s".to_owned()));
-        request.workspace_id = Some("w".into());
+        // 调用上下文不带工作区：提问的目录来自装配方，而不是调用上下文。
         request.turn_id = Some(TurnId::from(turn.to_owned()));
         ToolCallContext::new(request, access).unwrap()
     }
@@ -196,6 +200,15 @@ async fn a_reply_completes_the_call_with_the_answer() {
         tokio::spawn(async move { service.invoke(prepared).await.unwrap() })
     };
     let request_id = pending_request(&mounted.questions).await;
+    // 提问归到装配方给出的工作目录：调用上下文里没有工作区，也不该影响它。
+    let pending = mounted
+        .questions
+        .tool()
+        .store()
+        .pending(&request_id)
+        .unwrap();
+    assert_eq!(pending.directory, "/work");
+    assert_eq!(pending.owner_id, "alice");
     mounted
         .questions
         .tool()

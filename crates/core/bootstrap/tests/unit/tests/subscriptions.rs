@@ -1,6 +1,6 @@
 //! Verify live notifications, snapshot recovery, and the persisted session cursor contract.
 
-use crate::{ServerState, router, tests::sse_bus_support as sse};
+use crate::{ServerState, tests::sse_bus_support as sse};
 use axum::{
     Router,
     body::{Body, BodyDataStream},
@@ -95,7 +95,7 @@ async fn sse_reconnect_uses_the_snapshot_and_delivers_only_live_notifications() 
     let store = store_with_session();
     let mut state = ServerState::with_storage(store.clone());
     let _bus = sse::mount(&mut state).await;
-    let app = router(state);
+    let (_http, app) = sse::router(state).await;
 
     let mut first = sse::open(&app, STREAM, None, None).await;
     let (_, connected) = sse::next_event(&mut first, "server.connected").await;
@@ -135,7 +135,7 @@ async fn sse_reconnect_uses_the_snapshot_and_delivers_only_live_notifications() 
 #[tokio::test]
 async fn future_cursor_is_rejected_and_zero_is_valid_for_empty_session() {
     let store = store_with_session();
-    let app = router(ServerState::with_storage(store.clone()));
+    let (_http, app) = sse::router(ServerState::with_storage(store.clone())).await;
     assert_eq!(
         get_status(&app, &format!("{EVENTS}?cursor={SESSION}:0")).await,
         StatusCode::OK
@@ -152,7 +152,7 @@ async fn configured_bearer_is_required_for_event_http_and_sse() {
     let mut state = ServerState::with_storage(store_with_session());
     state.auth_token = Some("event-secret".into());
     let _bus = sse::mount(&mut state).await;
-    let app = router(state);
+    let (_http, app) = sse::router(state).await;
     for path in [EVENTS, STREAM, SNAPSHOT, "/api/v1/global/event"] {
         for (bearer, status) in [
             (None, StatusCode::UNAUTHORIZED),
@@ -184,7 +184,7 @@ async fn sequence_gap_requires_recovery_before_events_can_be_read() {
     create_session(&store);
     let mut state = ServerState::with_storage(store.clone());
     let mut bus = sse::mount(&mut state).await;
-    let app = router(state);
+    let (_http, app) = sse::router(state).await;
     let mut body = sse::open(&app, STREAM, None, None).await;
     append(&store, 1);
     next_sse(&mut body, 1).await;
@@ -217,7 +217,7 @@ async fn websocket_and_sse_continue_with_the_same_committed_facts() {
     let mut state = ServerState::with_storage(store.clone());
     state.auth_token = Some("event-secret".into());
     let _bus = sse::mount(&mut state).await;
-    let app = router(state);
+    let (_http, app) = sse::router(state).await;
     append(&store, 1);
     append(&store, 2);
 

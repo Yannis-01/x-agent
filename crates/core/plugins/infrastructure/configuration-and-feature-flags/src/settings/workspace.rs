@@ -164,7 +164,16 @@ impl Workspace {
 }
 
 fn canonical_directory(path: &Path) -> Result<PathBuf, SettingsError> {
-    let path = std::fs::canonicalize(path).map_err(|e| SettingsError::Storage(e.to_string()))?;
+    let path = std::fs::canonicalize(path).map_err(|error| {
+        // 调用方给出的目录不存在是入参错误；其余读写故障才视为存储故障。
+        if error.kind() == std::io::ErrorKind::NotFound {
+            SettingsError::InvalidRequest(
+                "workspace root and working directory must be existing directories".into(),
+            )
+        } else {
+            SettingsError::Storage(error.to_string())
+        }
+    })?;
     if !path.is_dir() {
         return Err(SettingsError::InvalidRequest(
             "workspace root and working directory must be directories".into(),

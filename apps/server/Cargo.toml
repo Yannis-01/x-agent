@@ -16,6 +16,10 @@
 "optional" = true
 
 [[ "bin" ]]
+"name" = "codeagent"
+"path" = "src/product_main.rs"
+
+[[ "bin" ]]
 "name" = "codeagent-core"
 "path" = "src/main.rs"
 
@@ -27,6 +31,9 @@
 
 [ "dev-dependencies"."codeagent-sdk" ]
 "path" = "../../clients/agent-client-sdk/rust"
+
+[ "dev-dependencies"."http-body-util" ]
+"version" = "0.1"
 
 [ "dev-dependencies"."codeagent-plugin-http-server" ]
 "path" = "../../crates/core/plugins/interfaces-and-services/http-server"
@@ -253,7 +260,7 @@
 
 [ "target"."cfg(unix)"."dev-dependencies"."rustix" ]
 "version" = "1"
-"features" = ["fs"]
+"features" = ["fs", "process"]
 
 [ "features" ]
 "container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]
@@ -277,4 +284,7 @@
 "workspace" = true
 
 [ "dev-dependencies"."model-access-contracts" ]
+"workspace" = true
+
+[ "dev-dependencies"."tool-execution-contracts" ]
 "workspace" = true

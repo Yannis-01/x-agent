@@ -26,10 +26,13 @@ workspace = true
 
 [dependencies.codeagent-plugin-permission]
 path = "../agent-permissions-and-security/permission"
+[dependencies.core-wire]
+workspace = true
 
 [dependencies.context-management-contracts]
 workspace = true
-[dependencies.core-wire]
+
+[dependencies.agent-runtime-events]
 workspace = true
 
 [dependencies.cordis-plugin-sdk]

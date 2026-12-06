@@ -1,10 +1,7 @@
 //! 通过真实回环 HTTP 核对会话更新：v1 和 v2 的 `session.update` 都由 session-controller 分发给权限插件切换权限模式，
 //! 并把实际生效的模式返回给调用方。
 
-use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
-use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::LocalService;
-use core_contracts::ModelRef;
 use serde_json::{Value, json};
 use std::{io, net::SocketAddr, path::Path, time::Duration};
 use tokio::{
@@ -26,6 +23,18 @@ const DEADLINE: Duration = Duration::from_secs(10);
 async fn sdv_session_update_switches_the_permission_mode_on_v1_and_v2() {
     let directory = tempfile::tempdir().unwrap();
     let (address, stop, server) = start(directory.path()).await;
+    // 服务开始监听后会话路由仍在装配；等列表接口可用后再发送业务请求。
+    timeout(DEADLINE, async {
+        loop {
+            let (status, _) = request(address, None, "GET", "/api/v1/session", None).await;
+            if status == 200 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
     let session = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
     let created = json!({ "sessionId": session });
     let (status, body) = request(address, None, "POST", "/api/v1/session", Some(created)).await;
@@ -94,33 +103,20 @@ async fn sdv_session_update_switches_the_permission_mode_on_v1_and_v2() {
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
 
+/// 启动真实服务；对话运行时不发起模型请求，这里不需要模型目录。
 async fn start(directory: &Path) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<io::Result<()>>) {
     let service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
         .await
         .unwrap();
     let address = service.local_addr().unwrap();
-    let gateway = service.artifact_gateway();
-    // 这里不发起模型请求；目录只是服务启动需要的最小配置。
-    let route =
-        LoopbackModelProvider::new("127.0.0.1:9".parse().unwrap(), "model-a", Some("key-a"))
-            .unwrap()
-            .with_dispatch_fingerprint(None);
-    let config = CatalogConfig {
-        default: ModelRef {
-            provider_id: "first".into(),
-            model_id: "model-a".into(),
-        },
-        providers: [ProviderRegistration {
-            id: "first".into(),
-            name: "first".into(),
-            models: [("model-a".into(), route)].into(),
-        }]
-        .into(),
-    };
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
-        let _ = stopped.await;
-    }));
+    let server = tokio::spawn(async move {
+        service
+            .serve_until(async {
+                let _ = stopped.await;
+            })
+            .await
+    });
     (address, stop, server)
 }
 

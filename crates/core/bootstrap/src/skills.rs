@@ -1,31 +1,36 @@
-//! 技能的 HTTP 边界，与 `core-openapi/src/v1/skill` 中的 OpenAPI 契约对齐：
+//! 技能的 HTTP 边界，与 `core-openapi/src/v1/skill` 和 `v2/skill` 中的 OpenAPI
+//! 契约对齐；两个版本声明的是同一组操作，这里由同一批处理函数提供服务：
 //!
-//! GET    /api/v1/skill              列表（query: directory, workspace, include_bundled）
-//! GET    /api/v1/skill/exists?id=   是否存在
-//! GET    /api/v1/skill/detail?id=   详情（正文超过 80 行 / 5000 字符时截断）
-//! POST   /api/v1/skill/enable       body { id, state? }
-//! POST   /api/v1/skill/disable      body { id }
-//! DELETE /api/v1/skill              body { id }
-//! POST   /api/v1/skill/validate     body { file_path }
+//! GET    /api/v{1,2}/skill              列表（query: directory, workspace, include_bundled）
+//! GET    /api/v{1,2}/skill/exists?id=   是否存在（isProject 指定只查项目级或用户级）
+//! POST   /api/v{1,2}/skill/enable       body { id, state? }
+//! POST   /api/v{1,2}/skill/disable      body { id }
+//! DELETE /api/v{1,2}/skill              body { id }
+//! POST   /api/v{1,2}/skill/validate     body { file_path }
+//! GET    /api/v1/skill/detail?id=       详情（正文超过 80 行 / 5000 字符时截断）
+//! GET    /api/v2/skill/{name}           详情，形状按 v2 契约的 `SkillDetailResponse`
 //!
-//! 资产通过 query 或 body 中的 `id` 定位，从不出现在路径里。
+//! 资产通过 query 或 body 中的 `id` 定位；v2 的详情是例外，名称在路径里。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState};
 use axum::{
     Json,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
+use core_wire::requests::skill::{SkillGetPath, SkillGetQuery};
+use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
 use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
 use extension_management_contracts::extensions::{SkillDetail, SkillDetailResponse200};
 use extension_management_contracts::requests::skill::{
-    SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillListQuery,
-    SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
+    SkillDisableRequest, SkillEnableRequest,
+    SkillEnableRequestState, SkillListQuery, SkillRemoveRequest, SkillRemoveRequestScope,
+    SkillValidateRequest,
 };
 use extension_management_contracts::responses::skill::{
-    SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState, SkillInfoSource,
-    SkillValidateResponse, SkillValidationError,
+    SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState,
+    SkillInfoSource, SkillValidateResponse, SkillValidationError,
 };
 use skill_command_contracts::{ExtensionError, ExtensionScope, SkillSummary};
 
@@ -148,7 +153,21 @@ pub(crate) async fn exists(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
-    let is_exist = service.get(&query.id).is_ok();
+    // 调用方指明作用域时只查该作用域：项目级和用户级可以各有一份同名技能，
+    // “用户级有没有”不能用它“项目级有没有”来回答。
+    let is_exist = match query.is_project {
+        Some(project) => service
+            .get_in_scope(
+                &query.id,
+                if project {
+                    ExtensionScope::Project
+                } else {
+                    ExtensionScope::User
+                },
+            )
+            .is_ok(),
+        None => service.get(&query.id).is_ok(),
+    };
     Json(SkillExistsResponse {
         success: true,
         message: None,
@@ -161,6 +180,51 @@ pub(crate) async fn exists(
 pub(crate) struct SkillExistsQueryParams {
     #[serde(default)]
     pub id: String,
+    /// 只检查项目级（`true`）或用户级（`false`）；缺省时两个作用域都算。
+    #[serde(default, rename = "isProject")]
+    pub is_project: Option<bool>,
+}
+
+/// `GET /api/v2/skill/{name}`：v2 的详情。与 v1 的详情读取同一份数据，
+/// 回执的形状按 v2 契约：`{ success, message, data }`。技能不存在时返回 404。
+pub(crate) async fn detail_v2(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    Path(path): Path<SkillGetPath>,
+    Query(_query): Query<SkillGetQuery>,
+) -> Response {
+    if require_read(&state, &headers).is_none() {
+        return unauthorized();
+    }
+    let Some(service) = state.managed_skills.clone() else {
+        return unavailable();
+    };
+    let skill = match service.get(&path.name) {
+        Ok(value) => value,
+        Err(error) => return extension_error(error),
+    };
+    let (content, truncated) = truncate(&skill.content);
+    let scope = match skill.summary.scope {
+        ExtensionScope::User => SkillDetailDataScope::User,
+        ExtensionScope::Project => SkillDetailDataScope::Project,
+    };
+    Json(SkillDetailResponse {
+        success: true,
+        message: format!("skill {} detail", path.name),
+        data: SkillDetailData {
+            id: skill.summary.name.clone(),
+            description: skill.summary.description.clone(),
+            scope,
+            // 文件型技能不属于任何插件。
+            plugin_name: String::new(),
+            location: skill.summary.path.clone(),
+            content,
+            truncated,
+            original_lines: skill.content.lines().count() as f64,
+            original_chars: skill.content.chars().count() as f64,
+        },
+    })
+    .into_response()
 }
 
 pub(crate) async fn detail(

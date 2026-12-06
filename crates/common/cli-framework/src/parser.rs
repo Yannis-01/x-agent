@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, ffi::OsString};
+use std::{
+    collections::BTreeMap,
+    ffi::{OsStr, OsString},
+};
 
 use clap::{Arg, ArgAction, ArgMatches, Command, builder::ValueParser, error::ErrorKind};
 use cmdline_contracts::{
@@ -51,6 +54,20 @@ impl InvocationParser {
         specs: &[CommandSpec],
         default: OutputFormat,
     ) -> Result<ParsedInvocation, ParseError> {
+        if let Some(fallback) = specs
+            .iter()
+            .find(|spec| spec.route == CommandRoute::Fallback)
+            && !has_explicit_selector(args, specs)
+        {
+            return Ok(ParsedInvocation {
+                intent: CommandIntent {
+                    id: fallback.id.clone(),
+                    raw_args: args.to_vec().into(),
+                    ..Default::default()
+                },
+                format: default,
+            });
+        }
         let format = output_format(args, default).map_err(|error| ParseError {
             error,
             format: OutputFormat::Text,
@@ -82,6 +99,58 @@ impl InvocationParser {
         }
         Ok(())
     }
+}
+
+fn has_explicit_selector(args: &[OsString], specs: &[CommandSpec]) -> bool {
+    // A leading format option can modify a registered management command. On its own it
+    // belongs to the fallback, which has its own formats and prompt arguments.
+    let mut command_args = args;
+    while let Some((first, rest)) = command_args.split_first() {
+        if first == "--output-format" {
+            match rest.split_first() {
+                Some((value, tail)) if !value.as_encoded_bytes().starts_with(b"-") => {
+                    command_args = tail;
+                }
+                _ => break,
+            }
+        } else if matches_flag(first, "--output-format") {
+            command_args = rest;
+        } else {
+            break;
+        }
+    }
+    let first = command_args.first();
+    if specs.iter().any(|spec| match &spec.route {
+        CommandRoute::Subcommand {
+            path,
+            parent_aliases,
+        } => first.is_some_and(|first| {
+            path.first()
+                .into_iter()
+                .chain(parent_aliases)
+                .any(|name| first == name.as_str())
+        }),
+        _ => false,
+    }) {
+        return true;
+    }
+
+    args.iter().take_while(|arg| *arg != "--").any(|arg| {
+        specs.iter().any(|spec| match &spec.route {
+            CommandRoute::Flag(flags) => flags.iter().any(|flag| matches_flag(arg, flag)),
+            _ => false,
+        })
+    })
+}
+
+fn matches_flag(arg: &OsStr, flag: &str) -> bool {
+    let arg = arg.as_encoded_bytes();
+    if let Some(long) = arg.strip_prefix(b"--") {
+        let name = long.split(|byte| *byte == b'=').next().unwrap_or_default();
+        return flag.as_bytes().strip_prefix(b"--") == Some(name);
+    }
+    // Clap accepts short flag clusters and values attached to a short flag.
+    matches!(flag.as_bytes(), [b'-', short] if arg.get(1) == Some(short)) && arg.starts_with(b"-")
 }
 
 fn output_format(args: &[OsString], default: OutputFormat) -> Result<OutputFormat, ArgumentError> {
@@ -141,7 +210,11 @@ fn parse_intent(args: &[OsString], specs: &[CommandSpec]) -> Result<CommandInten
             } else {
                 HelpScope::Command(path.iter().map(|name| (*name).to_owned()).collect())
             },
-            commands: specs.to_vec().into(),
+            commands: specs
+                .iter()
+                .filter(|spec| spec.route != CommandRoute::Fallback)
+                .cloned()
+                .collect(),
             output_formats: &OutputFormat::NAMES,
         });
     } else if let Some(value) = valued_flag(selected) {
@@ -205,6 +278,7 @@ fn select<'a>(
             CommandRoute::Subcommand {
                 path: command_path, ..
             } => command_path.as_slice() == path,
+            CommandRoute::Fallback => false,
         };
         if !active {
             continue;
@@ -212,6 +286,7 @@ fn select<'a>(
         let compatible_with_help = match &spec.route {
             CommandRoute::Flag(_) => path.is_empty() && spec.role == CommandRole::Version,
             CommandRoute::Subcommand { .. } => true,
+            CommandRoute::Fallback => false,
         };
         if chosen.is_some() || (wants_help && !compatible_with_help) {
             return Err(ArgumentError("select one main command".into()));
@@ -331,6 +406,7 @@ fn build_parser(specs: &[CommandSpec], help: Option<&CommandSpec>) -> Command {
                 }
                 _ => {}
             },
+            CommandRoute::Fallback => {}
         }
     }
     for (group, aliases) in groups.into_values() {

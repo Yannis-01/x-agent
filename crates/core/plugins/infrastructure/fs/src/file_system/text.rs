@@ -120,7 +120,7 @@ fn not_text(target: &FsTarget) -> FsError {
     )
 }
 
-pub(crate) fn too_large(limit: usize) -> FsError {
+fn too_large(limit: usize) -> FsError {
     FsError::new(
         FsErrorCode::TooLarge,
         format!("file exceeds the {limit} byte limit"),

@@ -15,6 +15,9 @@
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
 
+[ "dependencies"."agent-runtime-events" ]
+"workspace" = true
+
 [ "dependencies"."cli-framework" ]
 "path" = "../../common/cli-framework"
 
@@ -35,6 +38,9 @@
 
 [ "dependencies"."codeagent-plugin-cli-serve-commands" ]
 "path" = "../plugins/interfaces-and-services/cli-serve-commands"
+
+[ "dependencies"."codeagent-plugin-cli-tui-commands" ]
+"path" = "../plugins/interfaces-and-services/cli-tui-commands"
 
 [ "dependencies"."core-wire" ]
 "workspace" = true
@@ -399,3 +405,9 @@ path = "../../common/extension-assets"
 
 [ "dependencies"."extension-management-contracts" ]
 workspace = true
+
+[ "dependencies"."codeagent-plugin-skill-tool" ]
+path = "../plugins/tools-and-extensions/skill-tool"
+
+[ "dependencies"."codeagent-plugin-extension-context" ]
+path = "../plugins/tools-and-extensions/extension-context"

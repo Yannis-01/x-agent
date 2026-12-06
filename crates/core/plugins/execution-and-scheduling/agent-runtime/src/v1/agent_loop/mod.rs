@@ -28,7 +28,3 @@ pub use execution_ports::{
 pub use core_contracts::{Budget, KernelError};
 
 pub use turn_machine::TurnMachine;
-
-#[cfg(test)]
-#[path = "../../../tests/unit/v1/agent_loop/tests.rs"]
-mod tests;

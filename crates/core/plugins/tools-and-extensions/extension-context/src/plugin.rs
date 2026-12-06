@@ -1,8 +1,8 @@
 //! 扩展上下文插件：把可用的技能与命令目录作为静态附件注入每次请求。
 //!
-//! 模型通过请求消息列表发现 `/name` 形式的技能和命令。本插件向
-//! `ContextAttachmentsService` 注册一个静态附件段；每次组装请求时重新求值，
-//! 因此目录变化无需重新注册即可反映到请求中。
+//! 模型通过请求消息列表发现 `/name` 形式的技能和命令，需要时调用 `Skill`
+//! 工具加载正文。本插件向 `ContextAttachmentsService` 注册一个静态附件段；
+//! 每次组装请求时重新求值，因此目录变化无需重新注册即可反映到请求中。
 //!
 //! 注入分两步，对应附件服务的两个注册入口：
 //!
@@ -10,6 +10,9 @@
 //!    一条用户侧的附件消息。
 //! 2. 注册静态附件段，每次收集时从斜杠注册表（或两个目录）读出当前可用的
 //!    扩展，产出一个 `SkillListing` 附件。
+//!
+//! 清单只列名称和描述：正文在某一項被使用时才通过 `Skill` 工具进入上下文，
+//! 每次请求不携带任何正文。
 //!
 //! 附件服务和三个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
 //! 缺少某个来源时只是不列那一类。
@@ -36,14 +39,18 @@ pub struct Entry {
     pub description: String,
 }
 
+/// 清单开头的说明：告诉模型怎样使用其中的一项。
+const LISTING_HEADER: &str = "可用扩展（技能与命令）。用户要求使用其中某一项时，\
+     例如“使用 hello 技能”，或者输入以 `/名称` 开头，\
+     请调用 Skill 工具加载它，name 填写斜杠后面的名称。\
+     正文载入后严格按照正文执行，用户在请求中给出的内容就是这次使用的参数。\n";
+
 /// 把目录记录渲染成附件文本。没有可用资产时返回空串，此时不产出附件。
 pub fn render(entries: &[Entry]) -> String {
     if entries.is_empty() {
         return String::new();
     }
-    let mut out = String::from(
-        "可用扩展（技能与命令）。调用方式：在输入中以 `/名称` 单独一行引用，正文会作为你的下一条指令载入。\n",
-    );
+    let mut out = String::from(LISTING_HEADER);
     for entry in entries {
         out.push_str(&format!("- `/{}`: {}\n", entry.name, entry.description));
     }
@@ -112,11 +119,17 @@ fn current_listing(
     render(&entries)
 }
 
-/// 把 `SkillListing` 附件转换成一条用户侧的附件消息。
+/// 把 `SkillListing` 附件转换成一条用户侧的消息，正文就是清单文本。
 ///
-/// 附件服务对未注册序列化服务的字符串负载有兜底实现，但那条路径不区分
-/// 附件类型。这里显式登记，让技能列表的消息形状由本插件决定，并与
-/// `AttachmentType::SkillListing` 这个设计里预留的类型对应。
+/// 附件服务对未注册序列化服务的字符串负载有兜底实现，但兜底和此前这里的
+/// 实现都把内容包装成附件块（`context.attachment`）。模型接入层只向模型转发
+/// 三类内容：文本、工具调用与结果、`kernel.system` 和 `kernel.retrieved_context`
+/// 两种系统内容。遇到附件块时它在发出请求之前就返回参数校验错误，而运行时
+/// 对这种错误既不报错也不结束，对话会一直停在那里。
+///
+/// 所以这里显式登记序列化服务，并把清单作为**文本块**交给模型：一条用户侧
+/// 消息，内容为清单全文。消息的类别仍然是附件，表明它来自请求级的附件段，
+/// 而不是用户输入。
 struct SkillListingSerializer;
 
 impl AttachmentSerializeService for SkillListingSerializer {
@@ -131,16 +144,16 @@ impl AttachmentSerializeService for SkillListingSerializer {
             uuid: id,
             role: MessageRole::User,
             kind: MessageKind::Attachment,
-            content: vec![MessageBlock::Attachment(serde_json::json!({
-                "type": AttachmentType::SkillListing,
-                "content": text,
-            }))],
+            content: vec![MessageBlock::Text(text.clone())],
             timestamp: chrono::Utc::now().to_rfc3339(),
             model_response_id: None,
             usage: None,
             synthesized: false,
             is_api_error: false,
             stop_reason: None,
+            is_persist: true,
+            is_mute: false,
+            meta: Default::default(),
         })
     }
 }

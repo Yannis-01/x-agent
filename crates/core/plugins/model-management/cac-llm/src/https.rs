@@ -220,6 +220,7 @@ impl HttpsModelProvider {
         Ok(WireModelControls {
             temperature,
             top_p,
+            stop: overrides.stop.or_else(|| self.defaults.stop.clone()),
             output_tokens: (limit != u64::MAX).then_some(limit),
             enable_thinking,
             reasoning_effort,
@@ -284,6 +285,10 @@ impl ModelAdapter for HttpsModelProvider {
 
     fn protocol_profile(&self) -> Option<&str> {
         Some(&self.profile)
+    }
+
+    fn supports_stop_sequences(&self) -> bool {
+        self.codec.builtin == Some(HttpsModelProtocol::OpenAiChat)
     }
 
     fn is_active(&self) -> bool {

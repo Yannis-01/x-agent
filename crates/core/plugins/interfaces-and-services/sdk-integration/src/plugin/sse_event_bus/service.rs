@@ -1,8 +1,8 @@
 //! SSE 总线的运行状态、快照队列与生命周期。
 
 use core_contracts::sse_event::{
-    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration,
-    SseEventBusObservation, ServerEvent, SessionRoutingContext,
+    EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
+    SseEventBusObservation,
 };
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -56,8 +56,8 @@ impl Counters {
 pub trait SseEventBusBackend: Send + Sync + 'static {
     /// token 定向通道数（观测用）。
     fn streaming_channels_count(&self) -> usize;
-    /// 追加事件并实时分发。流式增量事件走 per-session 定向通道，
-    /// 不进广播；其余事件领号后广播，恒瞬态（不持久化、不回放）。
+    /// 追加事件并实时分发：领号后全局广播（含流式增量），恒瞬态
+    /// （不持久化、不回放）。
     fn append(&self, input: EventAppendInput) -> Result<EventAppendReceipt, EventAppendError>;
 
     /// 所属总线代次是否已退役。
@@ -66,10 +66,11 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
     /// 观察总线退役信号；退役后新订阅者立即读到 true。
     fn retirement(&self) -> tokio::sync::watch::Receiver<bool>;
 
-    /// 订阅非流式事件的全局广播（恢复时先订阅再拉快照，先开窗）。
+    /// 订阅事件的全局广播（恢复时先订阅再拉快照，先开窗）。
     fn subscribe(&self) -> broadcast::Receiver<ServerEvent>;
 
     /// 订阅指定会话的流式增量定向通道（惰性创建）。
+    /// 已停用：分片流随全局广播分发，通道不再接收事件；保留订阅接线兼容。
     fn subscribe_streaming(&self, session_id: &str) -> broadcast::Receiver<ServerEvent>;
 
     /// 退订定向通道；通道无订阅者时移除。
@@ -145,11 +146,11 @@ impl SseEventBusService {
         self
     }
 
-    /// 解析会话的路由上下文（owner 与 directory）。
-    pub async fn routing_async(
+    /// 解析会话目录。
+    pub async fn directory_async(
         &self,
         session: String,
-    ) -> Result<Option<SessionRoutingContext>, EventAppendError> {
+    ) -> Result<Option<String>, EventAppendError> {
         let source = self.2.clone().ok_or(EventAppendError::Unavailable)?;
         let queue = self
             .1
@@ -158,7 +159,7 @@ impl SseEventBusService {
             .map_err(|_| EventAppendError::Busy)?;
         tokio::task::spawn_blocking(move || {
             let _queue = queue;
-            source.session_routing(&session)
+            source.session_directory(&session)
         })
         .await
         .map_err(|_| EventAppendError::Unavailable)?
@@ -237,17 +238,17 @@ impl SseEventBusService {
         self.0.retirement()
     }
 
-    /// 订阅非流式事件的全局广播。
+    /// 订阅事件的全局广播。
     pub fn subscribe(&self) -> broadcast::Receiver<ServerEvent> {
         self.0.subscribe()
     }
 
-    /// 订阅指定会话的流式增量定向通道。
+    /// 订阅指定会话的流式增量定向通道（已停用，保留接线兼容）。
     pub fn subscribe_streaming(&self, session_id: &str) -> broadcast::Receiver<ServerEvent> {
         self.0.subscribe_streaming(session_id)
     }
 
-    /// 退订定向通道。
+    /// 退订定向通道（已停用，保留接线兼容）。
     pub fn unsubscribe_streaming(&self, session_id: &str) {
         self.0.unsubscribe_streaming(session_id)
     }

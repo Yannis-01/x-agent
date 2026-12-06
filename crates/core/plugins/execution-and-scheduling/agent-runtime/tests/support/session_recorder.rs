@@ -1,0 +1,230 @@
+//! 记录追加消息的会话服务替身，供各测试目标共用；本目录不放 `#[test]`。
+//!
+//! 只实现了追加消息；Loop 不应调用会话服务的其他操作，所以它们一旦被调用就直接 panic。
+
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::*;
+use context_management_contracts::transcript::AppendReceipt;
+use context_management_contracts::{BoxFuture, SessionId};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+/// 条数上限未设置时的取值：`usize` 的最大值，表示永不触及。
+const NO_LIMIT: usize = usize::MAX;
+
+/// 记录追加消息的会话服务替身。
+#[derive(Clone)]
+pub struct RecordingSessions {
+    state: Arc<RecordingState>,
+}
+
+/// 替身的共享状态：已追加的消息，以及拒绝追加的条件。
+struct RecordingState {
+    /// 已成功追加的消息，按写入顺序。
+    appended: std::sync::Mutex<Vec<Message>>,
+    /// 为真时拒绝所有追加。
+    refusing: AtomicBool,
+    /// 已成功追加的条数。
+    written: AtomicUsize,
+    /// 写满这么多条之后拒绝追加。
+    limit: AtomicUsize,
+}
+
+impl Default for RecordingSessions {
+    fn default() -> Self {
+        Self {
+            state: Arc::new(RecordingState {
+                appended: std::sync::Mutex::new(Vec::new()),
+                refusing: AtomicBool::new(false),
+                written: AtomicUsize::new(0),
+                limit: AtomicUsize::new(NO_LIMIT),
+            }),
+        }
+    }
+}
+
+impl RecordingSessions {
+    /// 按写入顺序返回已追加的消息。
+    pub fn appended(&self) -> Vec<Message> {
+        self.state.appended.lock().unwrap().clone()
+    }
+
+    /// 让之后的追加全部失败，用于检验写入失败时的结算。
+    pub fn refuse_appends(&self) {
+        self.state.refusing.store(true, Ordering::SeqCst);
+    }
+
+    /// 写满指定条数之后拒绝追加；用于只让某一种消息写入失败。
+    pub fn refuse_appends_after(&self, written: usize) {
+        self.state.limit.store(written, Ordering::SeqCst);
+    }
+}
+
+/// 替身拒绝追加时返回的错误说明。
+const REFUSED: &str = "session append refused by the test";
+
+impl SessionApi for RecordingSessions {
+    fn append_message<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        message: Message,
+        _: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
+        Box::pin(async move {
+            let written = self.state.written.load(Ordering::SeqCst);
+            let over_limit = written >= self.state.limit.load(Ordering::SeqCst);
+            if self.state.refusing.load(Ordering::SeqCst) || over_limit {
+                return Err(AppendMessageError::Write(MessageWriteError::Internal(
+                    REFUSED.into(),
+                )));
+            }
+            let mut appended = self.state.appended.lock().unwrap();
+            appended.push(message);
+            self.state.written.fetch_add(1, Ordering::SeqCst);
+            let revision = appended.len() as u64;
+            Ok(AppendReceipt {
+                entry_seq: revision,
+                revision,
+                receipt_id: format!("{session_id}:{revision}"),
+                uuid: format!("message-{revision}"),
+            })
+        })
+    }
+
+    fn create_session(
+        &self,
+        _: CreateSessionParams,
+    ) -> BoxFuture<'_, Result<SessionHandle, SessionError>> {
+        unreachable!("the agent loop never creates a session")
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<std::path::PathBuf>,
+    ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
+        unreachable!("the agent loop never opens a session")
+    }
+
+    fn get_cwd(&self, _: &SessionId) -> Result<std::path::PathBuf, SessionError> {
+        unreachable!("the agent loop never reads the working directory")
+    }
+
+    fn change_cwd(
+        &self,
+        _: &SessionId,
+        _: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, SessionError> {
+        unreachable!("the agent loop never changes the working directory")
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
+        unreachable!("the agent loop never closes a session")
+    }
+
+    fn delete_session<'a>(&'a self, _: &'a SessionId) -> BoxFuture<'a, Result<(), SessionError>> {
+        unreachable!("the agent loop never deletes a session")
+    }
+
+    fn reset_messages<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
+        unreachable!("the agent loop never resets messages")
+    }
+
+    fn get_session_messages(
+        &self,
+        _: &SessionId,
+        _: Option<&MessageRevision>,
+    ) -> Result<MessageView, SessionError> {
+        unreachable!("the agent loop reads the session through the context service")
+    }
+
+    fn list_sessions(
+        &self,
+        _: ListSessionsParams,
+    ) -> BoxFuture<'_, Result<Vec<SessionResponse>, SessionError>> {
+        unreachable!("the agent loop never lists sessions")
+    }
+
+    fn get_session<'a>(
+        &'a self,
+        _: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
+        unreachable!("the agent loop never reads session details")
+    }
+
+    fn agentic_session_search<'a>(
+        &'a self,
+        _: &'a str,
+        _: &'a [SessionLogEntry],
+        _: Option<core_contracts::CancellationToken>,
+    ) -> BoxFuture<'a, Result<Vec<SessionLogEntry>, SessionError>> {
+        unreachable!("the agent loop never searches sessions")
+    }
+
+    fn check_cross_project_resume(
+        &self,
+        _: &SessionId,
+        _: &std::path::Path,
+    ) -> Result<CrossProjectResumeResult, SessionError> {
+        unreachable!("the agent loop never checks cross-project resume")
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ExportResponse, SessionError>> {
+        unreachable!("the agent loop never exports a session")
+    }
+
+    fn replace_message<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: MessageRange,
+        _: Vec<Message>,
+        _: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
+        unreachable!("the agent loop only appends messages")
+    }
+
+    fn insert_message<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: Option<MessageId>,
+        _: Vec<Message>,
+        _: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
+        unreachable!("the agent loop only appends messages")
+    }
+
+    fn delete_message<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: MessageRange,
+        _: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
+        unreachable!("the agent loop only appends messages")
+    }
+
+    fn rewind_message<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: MessageId,
+        _: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
+        unreachable!("the agent loop only appends messages")
+    }
+}
+
+/// 把会话服务替身包装成可以发布到 Cordis 的服务。
+pub fn session_service(sessions: RecordingSessions) -> SessionService {
+    SessionService {
+        api: Box::new(sessions),
+    }
+}

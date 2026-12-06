@@ -14,6 +14,7 @@ members = [
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
     "crates/common/local-credentials",
+    "crates/common/model-selection-storage",
     "crates/common/plugin-http",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
@@ -33,6 +34,7 @@ members = [
     "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
+    "crates/core/contracts/agent-runtime-events",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
@@ -56,6 +58,7 @@ members = [
     "crates/core/plugins/interfaces-and-services/cli-serve-commands",
     "crates/core/plugins/interfaces-and-services/cli-plugin-commands",
     "crates/core/plugins/interfaces-and-services/cli-headless-commands",
+    "crates/core/plugins/interfaces-and-services/cli-tui-commands",
     "crates/core/plugins/interfaces-and-services/sdk-integration",
     "crates/core/plugins/model-management/cac-llm",
     "crates/core/plugins/model-management/model-access",
@@ -89,6 +92,7 @@ core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
+agent-runtime-events = { path = "crates/core/contracts/agent-runtime-events" }
 agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

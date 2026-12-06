@@ -1,9 +1,10 @@
 //! 请求作用域内的模型推理。认证后的调用上下文由宿主提供。
 
 use agent_runtime_contracts::TurnAdmissionScope;
+use cordis_plugin_sdk::ServiceRef;
 use core_contracts::{
     CallContext, CancellationToken, ErrorCategory, KernelMessage, KernelModelRequest, Modality,
-    ModelAction, ModelCapabilities, ModelChunk, ModelContentBlock, ModelFailure,
+    ModelAction, ModelAdapter as _, ModelCapabilities, ModelChunk, ModelContentBlock, ModelFailure,
     ModelFailureDetail, ModelRef, ModelRouteScope, TextToolCall, TextToolFeedback,
 };
 use core_runtime_services::llm::SessionModelFallback;
@@ -19,7 +20,10 @@ use model_access_contracts::{
     },
     services::{BoundModelRoute as BoundRoute, LlmRuntime, ModelProviderService},
 };
-use model_providers_contracts::model_defaults::RequestOverrides;
+use model_providers_contracts::model_defaults::{
+    ModelCallDefaults, RequestOverrides, ResolvedCallDefaults,
+};
+use model_selection_contracts::TranscriptModelSelection;
 use std::{
     collections::BTreeMap,
     num::NonZeroU32,
@@ -111,6 +115,8 @@ struct CatalogScope<'a> {
     catalog: &'a LlmRuntime,
     selector: Option<&'a dyn ModelSelectionBackend>,
     routes: Option<&'a ModelRouteScope>,
+    session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
+    call_defaults: Option<ServiceRef<ModelCallDefaults>>,
 }
 
 impl<'a> ScopedModelRuntime<'a> {
@@ -123,15 +129,36 @@ impl<'a> ScopedModelRuntime<'a> {
         context: CallContext,
         codecs: CodecRegistry,
     ) -> Self {
+        Self::for_catalog_with_session_models(catalog, selector, routes, context, codecs, None)
+    }
+
+    pub(crate) fn for_catalog_with_session_models(
+        catalog: &'a LlmRuntime,
+        selector: Option<&'a dyn ModelSelectionBackend>,
+        routes: Option<&'a ModelRouteScope>,
+        context: CallContext,
+        codecs: CodecRegistry,
+        session_models: Option<&'a ServiceRef<TranscriptModelSelection>>,
+    ) -> Self {
         Self {
             source: RouteSource::Catalog(CatalogScope {
                 catalog,
                 selector,
                 routes,
+                session_models,
+                call_defaults: None,
             }),
             context,
             codecs,
         }
+    }
+
+    /// Provide the database-backed defaults port for catalog-based calls.
+    pub fn with_call_defaults(mut self, defaults: Option<ServiceRef<ModelCallDefaults>>) -> Self {
+        if let RouteSource::Catalog(scope) = &mut self.source {
+            scope.call_defaults = defaults;
+        }
+        self
     }
 
     /// Create a handle for the Provider and budget already admitted by the host.
@@ -160,7 +187,7 @@ impl<'a> ScopedModelRuntime<'a> {
 impl CatalogScope<'_> {
     /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
     /// 仅提供模型 ID 时须唯一匹配一个接入。仅提供接入时须与默认模型的接入一致。
-    fn target(
+    async fn target(
         &self,
         target: Option<ModelTargetOptions>,
         context: &CallContext,
@@ -213,7 +240,29 @@ impl CatalogScope<'_> {
                         match SessionModelFallback::for_call(context) {
                             Some(SessionModelFallback::Selected(model)) => model,
                             Some(SessionModelFallback::Initial) => {
-                                self.initial_model(selector, admission)?
+                                let stored = match self.session_models {
+                                    Some(store) => {
+                                        let id = session.clone();
+                                        store
+                                            .call_async(
+                                                |store, _| async move { store.0.get(&id).await },
+                                            )
+                                            .await
+                                            .map_err(|_| MODEL_UNAVAILABLE)?
+                                            .map_err(|_| MODEL_UNAVAILABLE)?
+                                    }
+                                    None => None,
+                                };
+                                match stored {
+                                    Some(model) => model,
+                                    None => crate::initial_transcript_model(
+                                        self.catalog,
+                                        selector,
+                                        admission,
+                                        self.routes,
+                                    )
+                                    .map_err(|_| MODEL_UNAVAILABLE)?,
+                                }
                             }
                             None => return Err(MODEL_UNAVAILABLE),
                         }
@@ -269,20 +318,63 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 return Err(CoreError::Timeout);
             }
             let options = options.unwrap_or_default();
-            let (route, budget) = match &self.source {
+            let controls = options.controls.unwrap_or_default();
+            if controls.tool_choice.is_some() {
+                return Err(CoreError::Unavailable {
+                    code: "TOOL_CHOICE_UNSUPPORTED",
+                });
+            }
+            if controls.output_format.is_some() {
+                return Err(CoreError::Unavailable {
+                    code: "OUTPUT_FORMAT_UNSUPPORTED",
+                });
+            }
+            if controls.max_output_tokens_override == Some(0)
+                || controls.stop.as_ref().is_some_and(|sequences| {
+                    sequences.is_empty() || sequences.iter().any(String::is_empty)
+                })
+            {
+                return Err(CoreError::InvalidConfig);
+            }
+            let (route, budget, defaults) = match &self.source {
                 RouteSource::Catalog(scope) => {
-                    let model = scope.target(options.target, &self.context)?;
-                    let route = match scope.routes {
-                        Some(routes) => scope.catalog.bind_model_for(routes, &model),
-                        None => scope.catalog.bind_model(&model),
-                    }?;
-                    (route, None)
+                    let model = scope.target(options.target, &self.context).await?;
+                    if let Some(defaults) = &scope.call_defaults {
+                        let provider = scope
+                            .routes
+                            .map_or_else(
+                                || scope.catalog.resolve(&model),
+                                |routes| scope.catalog.resolve_for(routes, &model),
+                            )
+                            .ok_or(MODEL_UNAVAILABLE)?;
+                        let route = provider.bind_model()?;
+                        let identity = provider.identity();
+                        let routes = scope.routes.cloned();
+                        let call_defaults = defaults
+                            .call_async(|reader, _| async move {
+                                reader.0.get(&model, routes.as_ref(), &identity).await
+                            })
+                            .await
+                            .map_err(|_| MODEL_UNAVAILABLE)?
+                            .map_err(|_| MODEL_UNAVAILABLE)?;
+                        (route, None, call_defaults)
+                    } else {
+                        let route = match scope.routes {
+                            Some(routes) => scope.catalog.bind_model_for(routes, &model),
+                            None => scope.catalog.bind_model(&model),
+                        }?;
+                        (route, None, ResolvedCallDefaults::default())
+                    }
                 }
                 RouteSource::Turn { provider, budget } => {
                     if options.target.is_some() {
                         return Err(CoreError::InvalidConfig);
                     }
-                    (provider.bind_model()?, Some(*budget))
+                    (
+                        provider.bind_model()?,
+                        Some(*budget),
+                        ResolvedCallDefaults::default(),
+                    )
                 }
             };
             if route
@@ -293,9 +385,11 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     code: PROTOCOL_PROFILE_UNREGISTERED,
                 });
             }
-            let controls = options.controls.unwrap_or_default();
-            if controls.max_output_tokens_override == Some(0) {
-                return Err(CoreError::InvalidConfig);
+            let controls = merge_controls(controls, defaults.controls);
+            if controls.stop.is_some() && !route.supports_stop_sequences() {
+                return Err(CoreError::Unavailable {
+                    code: "STOP_SEQUENCES_UNSUPPORTED",
+                });
             }
             let model = route.model_ref().clone();
             let context = self.context.clone();
@@ -307,6 +401,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                 RetryHint {
                     max_attempts: route.retry_max_attempts(),
                 },
+                route.publication_revision(),
                 move |call| stream_route(route, model, context, signal, controls, call, budget),
             ))
         })
@@ -320,7 +415,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
         Box::pin(async move {
             let (model, capabilities) = match &self.source {
                 RouteSource::Catalog(scope) => {
-                    let model = scope.target(target, &self.context)?;
+                    let model = scope.target(target, &self.context).await?;
                     let capabilities = scope
                         .catalog
                         .model_capabilities_for(scope.routes, &model)
@@ -364,6 +459,26 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
 /// 准备阶段的 `controls`、宿主 `context` 和调用方的请求预算。`signal` 是准备阶段的
 /// 附加取消令牌，`turn` 携带内核的剩余 token 和费用预算。
 /// 返回模型域分片，最终以唯一的成功或失败终态交付已知用量。
+fn merge_controls(explicit: CallControls, mut defaults: CallControls) -> CallControls {
+    defaults.temperature = explicit.temperature.or(defaults.temperature);
+    defaults.top_p = explicit.top_p.or(defaults.top_p);
+    defaults.stop = explicit.stop.or(defaults.stop);
+    defaults.thinking = explicit.thinking.or(defaults.thinking);
+    defaults.effort_value = explicit.effort_value.or(defaults.effort_value);
+    defaults.max_output_tokens_override = explicit
+        .max_output_tokens_override
+        .or(defaults.max_output_tokens_override);
+    defaults.enable_prompt_caching = explicit
+        .enable_prompt_caching
+        .or(defaults.enable_prompt_caching);
+    defaults.skip_cache_write = explicit.skip_cache_write.or(defaults.skip_cache_write);
+    defaults.tool_choice = explicit.tool_choice.or(defaults.tool_choice);
+    defaults.output_format = explicit.output_format.or(defaults.output_format);
+    defaults.speed = explicit.speed.or(defaults.speed);
+    defaults.transport = explicit.transport.or(defaults.transport);
+    defaults
+}
+
 fn stream_route(
     route: BoundRoute,
     model: ModelRef,
@@ -399,22 +514,14 @@ fn stream_route(
             return;
         }
         let capabilities = route.model_capabilities();
-        let mut params = call.params.clone();
-        // Agent Loop 在 max_tokens 中携带同一份 Turn 预算。实际预算由 TurnBudget 限制。
-        if let Some(budget) = turn
-            && params.max_tokens.is_some_and(|limit| u64::from(limit) == budget.tokens)
-        {
-            params.max_tokens = None;
-        }
         let output_limit = controls.max_output_tokens_override
-            .or(params.max_tokens)
             .or(capabilities.max_output_tokens);
         let output_limit = match (output_limit, capabilities.max_output_tokens) {
             (Some(limit), Some(maximum)) => Some(limit.min(maximum)),
             _ => output_limit,
         };
         let supports_controls = matches!(route.protocol_profile(), Some("openai-chat" | "openai-responses"));
-        let explicit_output = controls.max_output_tokens_override.or(params.max_tokens).is_some();
+        let explicit_output = controls.max_output_tokens_override.is_some();
         let checked_output = if turn.is_some_and(|budget| budget.tokens == 0) {
             Some(0)
         } else if supports_controls && !explicit_output {
@@ -426,11 +533,12 @@ fn stream_route(
             let remaining_context_tokens = capabilities.context_window.map(u64::from)
                 .zip(call.metadata.input_token_count)
                 .map(|(window, input)| window.saturating_sub(input));
-            RequestOverrides::from_call(&controls, &params, remaining_context_tokens)
+            RequestOverrides::from_call(&controls, remaining_context_tokens)
         } else {
-            RequestOverrides::default()
+            RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
-        for control in unsupported_controls(&call, &controls, supports_controls) {
+        let structured = turn.is_none() && !call.tools.is_empty();
+        for control in unsupported_controls(&controls, supports_controls, structured) {
             yield Chunk::Extension {
                 block_index: None,
                 kind: "control.degraded".into(),
@@ -442,7 +550,7 @@ fn stream_route(
                 legacy_event_sink: call.metadata.legacy_event_sink.clone(),
             });
         }
-        if turn.is_none() && !call.tools.is_empty() {
+        if structured {
             let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
                 .map_err(CallFailure::from)
                 .and_then(|()| validate_window(capabilities, call.metadata.input_token_count, checked_output).map_err(CallFailure::from));
@@ -513,6 +621,7 @@ fn stream_route(
                         .then(|| model.model_id.clone());
                     yield Chunk::BlockStart(BlockHeader {
                         attempt_id: 1,
+                        message_id: None,
                         model_request_id: header.message_id,
                         generation,
                         resolved_model_id,
@@ -756,9 +865,9 @@ fn require_text(capabilities: &ModelCapabilities, has_text: bool) -> Result<(), 
 }
 
 fn unsupported_controls(
-    call: &AdapterCall,
     controls: &CallControls,
     supports_controls: bool,
+    structured: bool,
 ) -> impl Iterator<Item = &'static str> {
     [
         (
@@ -770,22 +879,25 @@ fn unsupported_controls(
             "effort_value",
         ),
         (
-            controls.enable_prompt_caching || controls.skip_cache_write,
+            controls.enable_prompt_caching == Some(true) || controls.skip_cache_write == Some(true),
             "prompt_caching",
         ),
+        (controls.speed.is_some(), "speed"),
         (controls.tool_choice.is_some(), "tool_choice"),
         (controls.output_format.is_some(), "output_format"),
-        (controls.speed.is_some(), "speed"),
-        (controls.transport != TransportPreference::Auto, "transport"),
         (
-            call.params.temperature.is_some() && !supports_controls,
+            match controls.transport {
+                Some(TransportPreference::Stream) => !supports_controls || structured,
+                Some(TransportPreference::NonStream) => !supports_controls,
+                _ => false,
+            },
+            "transport",
+        ),
+        (
+            controls.temperature.is_some() && !supports_controls,
             "temperature",
         ),
-        (call.params.top_p.is_some() && !supports_controls, "top_p"),
-        (
-            call.params.reasoning_effort_override.is_some() && !supports_controls,
-            "reasoning_effort_override",
-        ),
+        (controls.top_p.is_some() && !supports_controls, "top_p"),
     ]
     .into_iter()
     .filter_map(|(requested, control)| requested.then_some(control))
@@ -829,6 +941,7 @@ fn domain_reply(reply: core_contracts::ModelReply) -> ModelReply {
         ),
     };
     ModelReply {
+        message_id: None,
         content: vec![block],
         usage: reply.usage,
         finish,

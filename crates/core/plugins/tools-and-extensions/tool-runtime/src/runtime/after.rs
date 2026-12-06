@@ -3,7 +3,7 @@ use super::{
     engine::{Call, RuntimeEngine},
     owner::{ExecutionPermit, HostInner, in_call_owner},
     registry::AfterSnapshot,
-    schema::within_limits,
+    schema::within_depth,
 };
 use cordis_plugin_sdk::{CallbackError, DispatchMode, EventRouting, ListenerCall, ListenerResult};
 use core_contracts::*;
@@ -16,7 +16,7 @@ use std::{
     future::Future,
     panic::AssertUnwindSafe,
     sync::{Arc, Mutex, Weak},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::sync::{Notify, oneshot};
 use tool_execution_contracts::{ToolAfterEvent, ToolAfterReceipt, ToolAfterRequest};
@@ -213,7 +213,7 @@ impl Assessment {
                 .map_err(|_| CallbackError::new("output governance producer failed"))?;
             if !valid_draft(&draft, &running.host) {
                 return Err(CallbackError::new(
-                    "output governance candidate exceeds limits",
+                    "output governance candidate exceeds the configured JSON depth",
                 ));
             }
             let candidate = Arc::new(draft);
@@ -316,33 +316,14 @@ impl Drop for Producer {
     }
 }
 fn valid_draft(draft: &ToolOutputDraft, host: &HostInner) -> bool {
-    let limits = &host.limits;
-    let mut bytes = draft.result.content.len();
-    if bytes > limits.max_after_value_bytes.get()
-        || draft.context.len() > limits.max_context_entries.get()
-    {
-        return false;
-    }
-    for value in draft.result.structured.iter().chain(draft.context.iter()) {
-        if !within_limits(
-            value,
-            limits.max_after_value_bytes.get(),
-            limits.max_json_depth.get(),
-        ) {
-            return false;
-        }
-        let Ok(encoded) = serde_json::to_vec(value) else {
-            return false;
-        };
-        let Some(total) = bytes
-            .checked_add(encoded.len())
-            .filter(|n| *n <= limits.max_after_value_bytes.get())
-        else {
-            return false;
-        };
-        bytes = total;
-    }
-    true
+    // Size is not bounded here: the concrete tool owns its result ceiling.
+    // Depth still is, because the recursive walk must terminate safely.
+    draft
+        .result
+        .structured
+        .iter()
+        .chain(draft.context.iter())
+        .all(|value| within_depth(value, host.limits.max_json_depth.get()))
 }
 async fn evaluate(
     engine: &RuntimeEngine,
@@ -351,9 +332,12 @@ async fn evaluate(
     raw: ToolRawOutput,
     previous: Arc<ToolResult>,
 ) -> Result<Arc<ToolOutputDraft>, ToolRuntimeError> {
-    let deadline = Instant::now()
-        .checked_add(engine.host.limits.governance_timeout)
-        .ok_or(ToolRuntimeError::Unavailable)?;
+    let deadline = engine
+        .host
+        .limits
+        .governance_timeout
+        .and_then(|timeout| Instant::now().checked_add(timeout))
+        .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400 * 365));
     let stop = CancellationToken::new();
     let input = Arc::new(ToolAfterInput::new(
         execution,

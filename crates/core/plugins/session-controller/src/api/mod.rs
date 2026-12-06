@@ -1,8 +1,11 @@
-//! `prompt_async`、`abort` 与 `session_update` 三个入站接口的公共部分：代次依赖与错误响应。
+//! 入站接口：会话的创建（[`session`]）与更新（[`session_update`]），以及 `prompt_async`、`abort` 与 `status`；公共部分
+//! 是代次依赖与错误响应。
 
 pub mod abort;
 pub mod prompt_async;
+pub mod session;
 pub mod session_update;
+pub mod status;
 
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
@@ -23,33 +26,22 @@ pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
 pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
 /// `POST /api/v2/session/{session_id}/abort` 的 HTTP 路径。
 pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
-/// `PATCH /api/v2/session/{session_id}` 与 `PATCH /api/v1/session/{session_id}` 的 HTTP 路径。
-pub const UPDATE_PATHS: [&str; 2] = [
-    "/api/v2/session/{session_id}",
-    "/api/v1/session/{session_id}",
-];
-
+/// `GET /api/v2/session/status` 的 HTTP 路径，对应 `session.status` 契约。
+pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
 /// 一次插件代次持有的依赖：受理输入的 Runtime 与代次的存活信号。
 ///
 /// 路由处理器不能携带状态，所以在注册路由时把本代次的一份引用绑定进去。代次退役后
 /// Cordis 撤销路由；在撤销完成前到达的请求由 `active` 拦下，不再访问已释放的服务。
 pub struct Generation {
     runtime: Arc<AgentRuntimeService>,
-    /// 本代次的 Cordis 上下文；会话更新在请求时按名字解析会话与权限服务。
-    context: cordis_plugin_sdk::Context,
     cancellation: GenerationCancellation,
 }
 
 impl Generation {
     /// 用本次代次已解析的依赖构造句柄。
-    pub fn new(
-        runtime: Arc<AgentRuntimeService>,
-        context: cordis_plugin_sdk::Context,
-        cancellation: GenerationCancellation,
-    ) -> Self {
+    pub fn new(runtime: Arc<AgentRuntimeService>, cancellation: GenerationCancellation) -> Self {
         Self {
             runtime,
-            context,
             cancellation,
         }
     }

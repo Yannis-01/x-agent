@@ -7,12 +7,11 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::session::{
-    CloseReport, CreateSessionParams, SessionCreatedPayload, SessionRestoreSource,
-    SessionStateRestoredPayload, SessionTime,
+    CloseReport, CreateSessionParams, SessionCreatedPayload, SessionDeletedPayload,
+    SessionRestoreSource, SessionStateRestoredPayload, SessionTime,
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
@@ -29,7 +28,7 @@ use super::codec::{InitInfo, Projected, init_entry, project};
 use super::ids::{APP_VERSION, generate_session_id};
 use super::message_api::{boundary_entry, init_anchor, live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
-use super::registry::{LeaseCounts, SessionEntry};
+use super::registry::SessionEntry;
 use super::session::{Session, map_session_error};
 
 /// 下一个会话代次：进程级单调计数器，首个代次为 1。
@@ -59,6 +58,9 @@ impl Session {
         &self,
         params: CreateSessionParams,
     ) -> Result<SessionHandle, SessionError> {
+        // 创建请求的参数原样转交给 `session/created` 的订阅方，会话层不解释它们。
+        let mut params = params;
+        let create_params = std::mem::take(&mut params.params);
         let parts = CreateParts::from(params);
         self.validate_create(parts.session_id.as_ref(), parts.dispose_session_id.as_ref())?;
         let (entry, init) = self.plan_create(parts).await?;
@@ -69,7 +71,7 @@ impl Session {
         if self.register(entry)?.is_some() {
             return Err(already_registered());
         }
-        self.register_created(session_id, context, generation, init)
+        self.register_created(session_id, context, generation, init, create_params)
             .await
     }
 
@@ -90,15 +92,13 @@ impl Session {
         } = parts;
         let cwd = resolve_cwd(cwd)?;
         // 先销毁旧会话；旧会话未登记时无事发生。这里直接走 dispose（与设计的
-        // disposeSession 一致），不经过 `close_session` 的租约检查：切换会话会无视旧会话
-        // 尚未释放的活动租约。
+        // disposeSession 一致）。
         if let Some(previous) = dispose_session_id {
             self.dispose(&previous).await;
         }
-        // 会话 ID 的时间戳取自本次创建的第一次时钟读数。
         let (created_at_ms, now) = self.now();
-        let session_id =
-            session_id.unwrap_or_else(|| generate_session_id(created_at_ms, (self.inner.random)()));
+        // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
+        let session_id = session_id.unwrap_or_else(|| generate_session_id((self.inner.random)()));
         // ③ 权限模式缺省为 default；附加目录只保留已存在的目录。
         let permission_mode = permission_mode.unwrap_or(PermissionMode::Default);
         let additional_directories = existing_directories(additional_directories);
@@ -195,8 +195,9 @@ impl Session {
         context: SessionContext,
         generation: u64,
         init: Option<EntryInput>,
+        params: std::collections::BTreeMap<String, Value>,
     ) -> Result<SessionHandle, SessionError> {
-        // 登记成功后立刻打开元数据门闩：此后到达的 `session.meta.create` 初值写入才被允许。
+        // 登记成功后立刻打开元数据门闩：此后到达的 `session-meta/create` 初值写入才被允许。
         self.inner.meta.lifecycle.session_opened(&session_id);
         let registry = &self.inner.registry;
         let cleanup_session = session_id.clone();
@@ -240,6 +241,7 @@ impl Session {
         self.inner.events.created(SessionCreatedPayload {
             session_id,
             cwd: handle.context.cwd.clone(),
+            params,
         });
         Ok(handle)
     }
@@ -263,15 +265,24 @@ impl Session {
         if let Some(existing) = self.register(entry)? {
             return Ok(existing);
         }
+        // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
+        // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
+        let created_at = self
+            .get_session(session_id)
+            .await
+            .ok()
+            .and_then(|session| session.info.time.created);
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
-        // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session.meta.create`
+        // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
         //    的初值逻辑会在每次恢复时覆盖已持久化的元数据）。
         self.inner
             .events
             .state_restored(SessionStateRestoredPayload {
                 session_id: session_id.clone(),
                 source: SessionRestoreSource::Open,
+                cwd: context.cwd.clone(),
+                created_at,
             });
         Ok(SessionHandle {
             context,
@@ -355,8 +366,6 @@ impl Session {
             disable_persistence: false,
             init_uuid,
             additional_directories: Vec::new(),
-            leases: LeaseCounts::default(),
-            last_activity: Instant::now(),
             disposed: false,
             write_lock: Arc::default(),
         })
@@ -430,19 +439,11 @@ impl Session {
         Ok(std::mem::replace(&mut entry.context.cwd, target_dir))
     }
 
-    /// 关闭会话（D9）：未登记 → `Err(NotFound)`；仍持有活动租约时不销毁，返回
-    /// `disposed: false`；否则走 dispose 链，`disposed` 取它的结果——会话已在销毁流程中时为
-    /// `false`，不重复销毁。
+    /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
+    /// 会话已在销毁流程中时为 `false`，不重复销毁。注册表锁中毒时同样按未登记处理。
     pub(super) async fn close(&self, session_id: &SessionId) -> Result<CloseReport, SessionError> {
-        // 租约检查与 `disposed` 标记在同一个注册表写锁临界区内完成：检查通过后不会再有新租约
-        // 进来（`activity_started` 对已标记条目直接拒绝），因此不会销毁仍在使用的会话。
-        let Some(ticket) = self.mark_disposed_if_idle(session_id)? else {
-            return Ok(CloseReport {
-                hooks_elapsed: None,
-                mcp_disconnect_failures: Vec::new(),
-                skipped_resources: Vec::new(),
-                disposed: false,
-            });
+        let Some(ticket) = self.mark_disposed(session_id) else {
+            return Err(SessionError::NotFound);
         };
         let disposed = self.finish_dispose(session_id, ticket).await;
         Ok(CloseReport {
@@ -466,9 +467,17 @@ impl Session {
     /// The order matters: closing stops in-flight writes first, metadata goes next, the
     /// transcript last. A failed step aborts the rest. Missing metadata or transcript is not
     /// an error, so a partly failed delete can be retried.
+    ///
+    /// 未登记的会话（例如服务重启后尚未加载）没有进行中的写入，不需要关闭，直接删除元数据
+    /// 与转录。
+    ///
+    /// 删除成功后发布 `session/next/deleted`。它是通知型事件：只在删除已生效后发出，删除返回前
+    /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
         self.get_session(session_id).await?;
-        self.close(session_id).await?;
+        if self.read_registry()?.get(session_id).is_some() {
+            self.close(session_id).await?;
+        }
         self.inner
             .meta
             .api
@@ -481,6 +490,12 @@ impl Session {
             .delete_transcript(session_id, true)
             .await
             .map_err(SessionError::Transcript)?;
+        self.inner
+            .events
+            .deleted(SessionDeletedPayload {
+                session_id: session_id.clone(),
+            })
+            .await;
         Ok(())
     }
 
@@ -667,8 +682,6 @@ impl NewSession {
             disable_persistence: self.disable_persistence,
             init_uuid: None,
             additional_directories: self.additional_directories,
-            leases: LeaseCounts::default(),
-            last_activity: Instant::now(),
             disposed: false,
             write_lock: Arc::default(),
         }

@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, post, put},
+    routing::{delete, get, post},
 };
 use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
@@ -52,7 +52,6 @@ pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
 mod service;
-pub use service::{mount_sse_event_bus, platform_login};
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,
@@ -63,6 +62,7 @@ pub use service::{
 pub use service::{InstalledWorkerRuntime, WorkerBinding};
 pub use service::{LocalService, ReasonCode, ServiceState, ServiceStatus, StatusFile};
 pub use service::{confirm_local_session_recovery, initialize_local_worker_state};
+pub use service::{mount_sse_event_bus, platform_login};
 mod commands;
 mod persistence;
 mod question_http;
@@ -122,7 +122,9 @@ fn router_with_transport(
         .merge(model_provider_http::routes())
         .route(
             model_http::SELECTION_PATH,
-            put(model_http::select_model).layer(axum::extract::DefaultBodyLimit::max(4096)),
+            get(model_http::get_session_model)
+                .put(model_http::select_model)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
         )
         .route(
             model_http::DEFAULT_MODEL_PATH,
@@ -213,7 +215,30 @@ fn router_with_transport(
         .route("/api/v1/skill/disable", post(skills::disable))
         .route("/api/v1/skill", delete(skills::delete))
         .route("/api/v1/skill/validate", post(skills::validate))
+        // The v2 contract declares the same skill and command operations under
+        // `/api/v2`. Clients whose SDK was generated from it call these paths.
+        .route("/api/v2/skill", get(skills::list))
+        .route("/api/v2/skill", delete(skills::delete))
+        .route("/api/v2/skill/exists", get(skills::exists))
+        .route("/api/v2/skill/enable", post(skills::enable))
+        .route("/api/v2/skill/disable", post(skills::disable))
+        .route("/api/v2/skill/validate", post(skills::validate))
+        .route("/api/v2/command", get(commands::list))
         .route("/api/v1/command", get(commands::list))
+        // v2 declares the remaining command operations under `/api/v2/command`
+        // as well. The static `all` segment is matched before the
+        // `{commandId}` capture, so a command literally named `all` is reached
+        // through its v1 path.
+        .route("/api/v2/command/all", get(commands::list_all_v2))
+        .route(
+            "/api/v2/command/{commandId}/detail",
+            get(commands::detail_v2),
+        )
+        .route(
+            "/api/v2/command/{commandId}",
+            delete(commands::delete_v2),
+        )
+        .route("/api/v2/skill/{name}", get(skills::detail_v2))
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
         .route("/api/v1/commands", get(commands::list_all))
@@ -225,6 +250,19 @@ fn router_with_transport(
         .route(
             "/api/v1/slash-command/execute",
             post(slash_commands::execute_command),
+        )
+        // The v2 contract declares no slash-command operation; the same two
+        // handlers answer under `/api/v2` so that a v2-only client is served.
+        .route("/api/v2/slash-command", get(slash_commands::list_commands))
+        .route(
+            "/api/v2/slash-command/execute",
+            post(slash_commands::execute_command),
+        )
+        // Clients send a `/name arguments` line the user typed to the session
+        // command route of the v2 contract; the server loads the asset's body.
+        .route(
+            "/api/v2/session/{session_id}/command",
+            post(slash_commands::session_command),
         )
         .merge(plugin_admin::routes())
         .route(
@@ -262,12 +300,6 @@ fn router_with_transport(
         )
         .route(recovery_report::PATH, get(recovery_report::get))
         .route("/api/v1/status", get(get_status));
-    if transport.sse {
-        routes = routes
-            .route("/api/v1/event", get(events::stream_instance_events))
-            .route("/api/v1/event/snapshot", get(events::event_snapshot))
-            .route("/api/v1/global/event", get(events::stream_global_events));
-    }
     if transport.websocket {
         routes = routes
             .route(

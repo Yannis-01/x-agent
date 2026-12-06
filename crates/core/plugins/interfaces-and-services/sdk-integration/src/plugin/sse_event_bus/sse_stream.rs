@@ -5,6 +5,7 @@
 //! 恢复由客户端拉权威快照完成，本流不做回放；广播或定向通道 Lagged 时
 //! 推 `server.stream_reset` 信号触发快照对齐。
 
+use super::SseEventBusService;
 use super::{
     encode,
     routing::{EventRouting, matches_global, matches_instance},
@@ -13,7 +14,6 @@ use super::{
 use axum::response::sse::{Event as SseEvent, Sse};
 use core_contracts::sse_event::ServerEvent;
 use futures_util::{Future, FutureExt, Stream, stream};
-use super::SseEventBusService;
 use std::{io, pin::Pin, time::Duration};
 use tokio::{
     sync::broadcast::{Receiver, error::RecvError},
@@ -225,7 +225,7 @@ impl SseStreamState {
                                 LiveFrame::Skip
                             } else {
                                 let passes = if self.global {
-                                    matches_global(&event) && matches_instance(&event, &self.routing)
+                                    matches_global(&event) && (event.directory().is_none() || matches_instance(&event, &self.routing))
                                 } else {
                                     matches_instance(&event, &self.routing)
                                 };

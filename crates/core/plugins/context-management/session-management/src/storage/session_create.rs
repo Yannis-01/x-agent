@@ -1,106 +1,29 @@
-//! 单用户 Session 创建事务和幂等回执。
+//! 本机会话在主存储里的登记：写入会话记录、首个分支和 `SessionCreated` 事实。
+//!
+//! 会话的建立由会话插件完成，不经过这里；这个登记只供仍在主存储上工作的功能及其测试使用。
 
-use crate::storage::{
-    SqliteStore, StorageError, StorageResult, session_model_selection::save_selection,
-};
-use context_management_contracts::{SessionCreateCommand, SessionCreateError, SessionCreator};
+use crate::storage::{SqliteStore, StorageError, StorageResult};
 use core_contracts::ModelRef;
-use rusqlite::{OptionalExtension, Transaction, params};
+use model_selection_storage::sqlite::save_selection;
+use rusqlite::{Transaction, params};
 
 pub(super) const LOCAL_OWNER: &str = "local-user";
 const LOCAL_WORKSPACE: &str = "workspace-local";
 
-pub struct SessionCreate<'a> {
-    pub session_id: &'a str,
-    pub request_id: &'a str,
-    pub idempotency_key: &'a str,
-    pub workspace_id: &'a str,
-    pub title: &'a str,
-    pub config_profile: &'a str,
-}
-
-impl SessionCreator for SqliteStore {
-    fn create_session(&self, command: SessionCreateCommand<'_>) -> Result<(), SessionCreateError> {
-        let session_id = command.session_id().as_str();
-        let result = match command.request() {
-            Some(request) => self.create_local_session_with_model(
-                SessionCreate {
-                    session_id,
-                    request_id: request.request_id.as_str(),
-                    idempotency_key: request.idempotency_key.as_str(),
-                    workspace_id: request.workspace_id.as_str(),
-                    title: &request.title,
-                    config_profile: &request.config_profile,
-                },
-                command.initial_model(),
-            ),
-            None => {
-                self.create_legacy_local_session_with_model(session_id, command.initial_model())
-            }
-        };
-        result.map_err(SessionCreateError::from)
-    }
-}
-
-impl From<StorageError> for SessionCreateError {
-    fn from(error: StorageError) -> Self {
-        match error {
-            StorageError::DuplicateIdempotency | StorageError::Conflict(_) => Self::Conflict,
-            StorageError::WriteContention => Self::Busy,
-            StorageError::NotFound(_) => Self::WorkspaceNotFound,
-            _ => Self::Unavailable,
-        }
-    }
-}
-
 impl SqliteStore {
-    /// 兼容旧只发送 Session ID 的请求，同样在事务内检查默认工作区归属。
+    /// 在默认工作区下登记一个本机会话。
     pub fn create_legacy_local_session(&self, session_id: &str) -> StorageResult<()> {
-        self.create_legacy_local_session_with_model(session_id, None)
+        self.create_local_session_with_model(session_id, None)
     }
 
-    fn create_legacy_local_session_with_model(
+    /// 在默认工作区下登记一个本机会话，并记下它选定的模型。
+    pub fn create_local_session_with_model(
         &self,
         session_id: &str,
         initial_model: Option<&ModelRef>,
     ) -> StorageResult<()> {
         self.with_immediate_write_transaction(|transaction| {
             insert_local_session(transaction, LOCAL_WORKSPACE, session_id, initial_model)
-        })
-    }
-
-    /// 工作区检查、Session、首个 Branch 和原命令回执共享一个事务。
-    pub fn create_local_session(&self, request: SessionCreate<'_>) -> StorageResult<()> {
-        self.create_local_session_with_model(request, None)
-    }
-
-    fn create_local_session_with_model(
-        &self,
-        request: SessionCreate<'_>,
-        initial_model: Option<&ModelRef>,
-    ) -> StorageResult<()> {
-        self.with_immediate_write_transaction(|transaction| {
-            let matching = transaction.query_row(
-                "SELECT request_id = ?3 AND session_id = ?4 AND workspace_id = ?5
-                        AND title = ?6 AND config_profile = ?7
-                 FROM session_create_receipts WHERE owner_id = ?1 AND idempotency_key = ?2",
-                params![LOCAL_OWNER, request.idempotency_key, request.request_id,
-                    request.session_id, request.workspace_id, request.title, request.config_profile],
-                |row| row.get::<_, bool>(0),
-            ).optional()?;
-            match matching {
-                Some(true) => return Ok(()),
-                Some(false) => return Err(StorageError::DuplicateIdempotency),
-                None => {}
-            }
-            insert_local_session(transaction, request.workspace_id, request.session_id, initial_model)?;
-            transaction.execute(
-                "INSERT INTO session_create_receipts(owner_id, idempotency_key, request_id, session_id,
-                    workspace_id, title, config_profile) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![LOCAL_OWNER, request.idempotency_key, request.request_id, request.session_id,
-                    request.workspace_id, request.title, request.config_profile],
-            )?;
-            Ok(())
         })
     }
 }

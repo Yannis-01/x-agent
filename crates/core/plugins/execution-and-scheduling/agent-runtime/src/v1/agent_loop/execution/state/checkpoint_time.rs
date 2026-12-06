@@ -69,7 +69,3 @@ impl CheckpointTime {
             .ok_or(CheckpointError::Timing)
     }
 }
-
-#[cfg(test)]
-#[path = "../../../../../tests/unit/v1/agent_loop/execution/state/checkpoint_time/tests.rs"]
-mod tests;

@@ -14,6 +14,8 @@ core-contracts = { workspace = true }
 core-runtime-services = { path = "../../../contracts/core-runtime-services" }
 cordis-plugin-sdk = { workspace = true }
 model-access-contracts = { workspace = true }
+agent-runtime-events = { workspace = true }
+core-wire = { workspace = true }
 
 getrandom = "0.4"
 hex = "0.4"
@@ -31,10 +33,6 @@ default = ["cordis"]
 cordis = []
 
 [dev-dependencies]
-codeagent-plugin-session-management = { path = "../../context-management/session-management" }
-codeagent-plugin-authorization-and-approval = { path = "../../agent-permissions-and-security/authorization-and-approval" }
-tempfile = "3"
-rusqlite = "0.32"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 

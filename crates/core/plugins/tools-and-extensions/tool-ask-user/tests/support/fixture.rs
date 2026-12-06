@@ -22,38 +22,13 @@ pub fn lookup_service<S: Service>(context: &Context) -> Result<Arc<S>, ServiceLo
 }
 
 /// A limit profile sized for a single-tool test runtime.
-pub fn limits(capacity: usize) -> ToolRuntimeLimits {
-    let n = |v: usize| NonZeroUsize::new(v).unwrap();
+pub fn limits() -> ToolRuntimeLimits {
+    let n = |v| NonZeroUsize::new(v).unwrap();
     ToolRuntimeLimits {
-        max_active: n(capacity),
-        max_notification_tasks: n(4),
-        max_registrations: n(64),
-        max_before_policies: n(32),
-        max_guards: n(32),
-        max_ask_handlers: n(32),
-        max_execution_extensions: n(32),
-        max_execution_tasks: n(64),
-        max_input_rewriters: n(32),
-        max_after_policies: n(32),
-        max_after_value_bytes: n(4 * 1024 * 1024),
-        max_context_entries: n(16),
-        max_context_bytes: n(4096),
-        governance_timeout: Duration::from_secs(2),
-        max_progress_channels: n(8),
-        max_progress_channel_bytes: n(64),
-        max_progress_delta_bytes: n(1024),
-        max_progress_tail_bytes: n(4096),
-        max_progress_tail_entries: n(8),
-        progress_interval: Duration::from_millis(20),
-        max_error_bytes: n(128),
-        max_schema_bytes: n(4096),
-        max_schema_cache_entries: n(32),
-        max_schema_cache_bytes: n(262_144),
-        max_input_bytes: n(4096),
         max_json_depth: n(32),
         cancellation_poll: Duration::from_millis(2),
-        retirement_timeout: Duration::from_millis(100),
-        notification_timeout: Duration::from_millis(30),
+        progress_interval: Duration::from_millis(20),
+        governance_timeout: Some(Duration::from_secs(2)),
     }
 }
 

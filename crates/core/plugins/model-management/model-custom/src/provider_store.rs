@@ -154,6 +154,7 @@ impl CandidateUnavailable {
 pub struct DeclaredCandidate {
     pub model_ids: Vec<String>,
     pub unavailable_reason: CandidateUnavailable,
+    pub(super) model_names: BTreeMap<String, String>,
 }
 
 pub struct DeclaredCandidates {
@@ -204,11 +205,13 @@ pub fn declared_candidates_with_profiles(
                 &has_environment_credential,
                 &profile_available,
             );
+            let model_names = configured_model_names(entry, "modelCapabilities");
             Ok((
                 id.clone(),
                 DeclaredCandidate {
                     model_ids,
                     unavailable_reason,
+                    model_names,
                 },
             ))
         })
@@ -506,6 +509,55 @@ fn field<'a>(document: &'a Document, key: &str) -> Option<&'a str> {
 
 fn nonblank<'a>(document: &'a Document, key: &str) -> Option<&'a str> {
     field(document, key).filter(|value| !value.trim().is_empty())
+}
+
+pub(super) fn model_display_name<'a>(
+    document: &'a Document,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<&'a str> {
+    let custom = custom_providers(document).ok().flatten();
+    let models = if let Some(provider) = custom.and_then(|providers| providers.get(provider_id)) {
+        table(provider.as_object()?, "modelCapabilities")
+            .ok()
+            .flatten()?
+    } else {
+        let providers = table(document, "providers").ok().flatten()?;
+        let provider = providers.get(provider_id)?.as_object()?;
+        table(provider, "models").ok().flatten()?
+    };
+    model_row_name(models.get(model_id)?)
+}
+
+fn model_row_name(row: &SettingsValue) -> Option<&str> {
+    nonblank(row.as_object()?, "name").map(str::trim)
+}
+
+fn configured_model_names(provider: &Document, field: &str) -> BTreeMap<String, String> {
+    table(provider, field)
+        .ok()
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, row)| Some((id.clone(), model_row_name(row)?.to_owned())))
+        .collect()
+}
+
+pub(super) fn legacy_model_names(
+    document: &Document,
+) -> BTreeMap<String, BTreeMap<String, String>> {
+    table(document, "providers")
+        .ok()
+        .flatten()
+        .into_iter()
+        .flatten()
+        .filter_map(|(id, row)| {
+            Some((
+                id.clone(),
+                configured_model_names(row.as_object()?, "models"),
+            ))
+        })
+        .collect()
 }
 
 fn disabled(document: &Document) -> bool {

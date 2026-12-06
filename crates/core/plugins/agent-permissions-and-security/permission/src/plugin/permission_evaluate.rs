@@ -36,7 +36,9 @@ use configuration_and_feature_flags_contracts::services::{
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::session::SessionService;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionClosedPayload;
+use context_management_contracts::session::session::events::SessionCreatedPayload;
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
@@ -69,6 +71,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<SessionService>()
             .optional::<SessionMetaService>()
             .optional::<model_access_contracts::services::ModelProviderService>()
+            .optional::<model_access_contracts::LlmRuntimeService>()
             // 工具运行时是可选依赖：挂载后登记 plan 模式的两个工具。
             .optional::<tool_execution_contracts::ToolRuntimeService>()
     }
@@ -134,11 +137,15 @@ impl Plugin for PermissionEvaluatePlugin {
             .default_working_directory
             .clone()
             .or_else(|| std::env::current_dir().ok());
-        // auto 模式的分类器：没有单独指定、并且模型服务已挂载时，默认用模型判断操作是否安全。
+        // auto 模式的分类器：没有单独指定、并且模型模块已挂载时，默认用模型判断操作是否安全。
+        // 模型模块按配置文件装配时发布对话运行时服务，以 Worker Provider 方式启动时发布模型服务槽。
         if config.auto_classifier.is_none()
-            && ctx
-                .service_snapshot::<model_access_contracts::services::ModelProviderService>()
+            && (ctx
+                .service_snapshot::<model_access_contracts::LlmRuntimeService>()
                 .is_ok()
+                || ctx
+                    .service_snapshot::<model_access_contracts::services::ModelProviderService>()
+                    .is_ok())
         {
             config.auto_classifier = Some(Arc::new(crate::permission_modes::ModelAutoClassifier::new(
                 crate::permission_evaluate::complete_model_text::share(
@@ -191,8 +198,8 @@ impl Plugin for PermissionEvaluatePlugin {
         let rules_context = ctx.context().clone();
         let rules = Arc::new(
             ManagePermissionRules::new(Arc::new(MemoryRuleStore::default()), matchers)
-                .with_notifications(Arc::new(move |_, _, rules| {
-                    let payload = rules_updated_event(rules);
+                .with_notifications(Arc::new(move |scope, _, rules| {
+                    let payload = rules_updated_event(&scope, rules);
                     if let Ok(dispatch) = rules_context.dispatch::<PermissionRulesUpdated>(
                         EventRouting::Broadcast,
                         payload,
@@ -287,6 +294,22 @@ impl Plugin for PermissionEvaluatePlugin {
             )
             .map_err(std::io::Error::other)?;
         }
+        // 创建会话时指定的权限模式随 session/created 的请求参数转交；记为该会话的初始模式，
+        // 权限模块建立该会话的记录时使用它。
+        let creation_records = session_records.clone();
+        ctx.on::<SessionCreatedEvent>(Listener::observer_sync(
+            move |_, payload: SessionCreatedPayload| {
+                if let Some(mode) = payload
+                    .params
+                    .get("permissionMode")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    creation_records.set_initial_mode(&payload.session_id.to_string(), mode);
+                }
+                Ok(())
+            },
+        ))
+        .map_err(std::io::Error::other)?;
         // 会话销毁后删除该会话的权限记录。
         ctx.on::<SessionClosedEvent>(
             Listener::observer(move |_, payload: SessionClosedPayload| {

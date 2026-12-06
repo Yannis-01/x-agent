@@ -761,8 +761,8 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             assert!(
                 matches!(&call.messages[0].content, api::MessageContent::Text(text) if text == "hello")
             );
-            assert_eq!(call.params.temperature, Some(0.25));
-            assert_eq!(call.params.top_p, Some(0.75));
+            assert_eq!(context.controls.temperature, Some(0.25));
+            assert_eq!(context.controls.top_p, Some(0.75));
             assert!(call.tools.is_empty());
             let body = json!({ "target": context.model });
             Ok(api::EncodedRequest {
@@ -821,6 +821,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                             }
                         } else {
                             api::Chunk::Finish(Ok(api::ModelReply {
+                                message_id: None,
                                 content: vec![block],
                                 usage: RECEIPT,
                                 finish: api::StopReason::ToolUse,
@@ -832,6 +833,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 assert_eq!(frame.event.as_deref(), Some("answer"));
                 let text = String::from_utf8(frame.data).unwrap();
                 Ok(api::Chunk::Finish(Ok(api::ModelReply {
+                    message_id: None,
                     content: vec![api::ContentBlock::Text {
                         text,
                         citations: None,
@@ -1118,6 +1120,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
                 capabilities: Arc::new(ModelCapabilities::default()),
                 header: BlockHeader {
                     attempt_id: 0,
+                    message_id: None,
                     model_request_id: None,
                     generation: None,
                     resolved_model_id: "model".into(),
@@ -1210,6 +1213,7 @@ fn timed_sse<const N: usize>(
 
 #[tokio::test]
 async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() {
+    use model_access_contracts::inference::CallControls;
     use model_providers_contracts::model_defaults::ReasoningEffort;
 
     let messages = [KernelMessage::User("hello".to_owned())];
@@ -1247,20 +1251,33 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
             assert_eq!(body["temperature"], 0.3);
             assert_eq!(body["top_p"], 0.8);
             assert!(body.get("max_tokens").is_none());
+            assert!(body.get("stop").is_none());
         }
-        let overrides = RequestOverrides {
-            temperature: Some(0.5),
-            max_output_tokens: Some(104),
-            ..RequestOverrides::default()
-        };
-        let body = overrides
-            .scope(async { model.encode(&request, ResponseFormat::EventStream) })
-            .await
-            .unwrap();
-        let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body[output_key], 104);
-        assert_eq!(body["temperature"], 0.5);
-        assert_eq!(body["top_p"], 0.8);
+        let mut controls = CallControls::default();
+        controls.temperature = Some(0.5);
+        controls.top_p = Some(0.6);
+        controls.max_output_tokens_override = Some(104);
+        if protocol == HttpsModelProtocol::OpenAiChat {
+            controls.stop = Some(vec!["<END>".into(), "<DONE>".into()]);
+        }
+        for (controls, temperature, top_p, output_tokens) in [
+            (CallControls::default(), 0.3, 0.8, 64),
+            (controls, 0.5, 0.6, 104),
+        ] {
+            let body = RequestOverrides::from_call(&controls, None)
+                .scope(async { model.encode(&request, ResponseFormat::EventStream) })
+                .await
+                .unwrap();
+            let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(body[output_key], output_tokens);
+            assert_eq!(body["temperature"], temperature);
+            assert_eq!(body["top_p"], top_p);
+            if let Some(stop) = &controls.stop {
+                assert_eq!(body["stop"], json!(stop));
+            } else {
+                assert!(body.get("stop").is_none());
+            }
+        }
 
         let capability_error = gateway
             .model("test-model".into())
@@ -1305,8 +1322,8 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
     use axum::{Json, Router, routing::post};
     use core_contracts::{ModelProviderInfo, ModelRef};
     use model_access_contracts::inference::{
-        AdapterCall, AdapterMessage, CallMetadata, CallParams, CallPurpose, ContentBlock,
-        LlmRuntimeApi, MessageContent, Role, ToolSchema,
+        AdapterCall, AdapterMessage, CallControls, CallMetadata, CallPurpose,
+        ContentBlock, LlmRuntimeApi, MessageContent, PrepareCallOptions, Role, ToolSchema,
     };
     use std::collections::BTreeMap;
     use tokio::net::TcpListener;
@@ -1317,6 +1334,7 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
         "/v1/chat/completions",
         post(|Json(request): Json<Value>| async move {
             assert_eq!(request["stream"], false);
+            assert_eq!(request["stop"], json!(["<END>"]));
             assert_eq!(request["tools"][0]["function"]["name"], "echo");
             let messages = request["messages"].as_array().unwrap();
             let (message, finish) = match messages.as_slice() {
@@ -1407,14 +1425,19 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
             eager_input_streaming: None,
             strict: None,
         }],
-        params: CallParams::default(),
         metadata: CallMetadata::default(),
         purpose: CallPurpose::Primary,
         budget: None,
         task_budget: None,
         signal: core_contracts::CancellationToken::new(),
     };
-    let prepared = runtime.prepare_call(None, None).await.unwrap();
+    let mut controls = CallControls::default();
+    controls.stop = Some(vec!["<END>".into()]);
+    let options = Some(PrepareCallOptions {
+        target: None,
+        controls: Some(controls),
+    });
+    let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
     let mut completed_tool = false;
     let reply = loop {
@@ -1453,7 +1476,7 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
         },
     ]);
     let reply = runtime
-        .prepare_call(None, None)
+        .prepare_call(options, None)
         .await
         .unwrap()
         .complete(call)

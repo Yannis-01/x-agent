@@ -1,0 +1,298 @@
+//! compact 提交路径：引擎产摘要后，用压缩边界和摘要替换消息区间。
+
+mod support;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
+use context_management_contracts::BoxFuture;
+use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::context::service::ContextService;
+use context_management_contracts::context::{
+    ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData, RequestContext,
+    ViewError,
+};
+use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::session::{
+    MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
+};
+use context_management_contracts::session_management::compact::{
+    CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger,
+};
+use context_management_contracts::session_management::service::compact::CompactService;
+use cordis_plugin_sdk::sdk::FunctionPlugin;
+use cordis_plugin_sdk::{PluginRunContext, ResourceError};
+use core_contracts::{CancellationToken, ModelRef, SessionId};
+
+struct FakeContext;
+
+impl ContextContextApi for FakeContext {
+    fn get_request_context<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _revision: Option<MessageRevision>,
+        model: ModelRef,
+        query_source: QuerySource,
+    ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
+        Box::pin(async move {
+            Ok(RequestContext {
+                session_id: session_id.clone(),
+                revision: MessageRevision {
+                    revision_id: "1".to_owned(),
+                },
+                model,
+                query_source,
+                system: Vec::new(),
+                messages: Vec::new(),
+                tools: Vec::new(),
+            })
+        })
+    }
+
+    fn get_usage<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<Option<NormalizedTokenUsage>, ViewError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn analyze_context<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _revision: Option<MessageRevision>,
+        _model: ModelRef,
+    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        Box::pin(async { unimplemented!("not used by compaction") })
+    }
+
+    fn run_context_command<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _args: ContextCommandArgs,
+        _model: ModelRef,
+    ) -> BoxFuture<'a, Result<ContextData, ViewError>> {
+        Box::pin(async { unimplemented!("not used by compaction") })
+    }
+}
+
+impl ContextApi for FakeContext {
+    fn create_session_context<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<ContextContext, ViewError>> {
+        Box::pin(async { unimplemented!("not used by compaction") })
+    }
+
+    fn get_session_context<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<ContextContext>, ViewError>> {
+        Box::pin(async { unimplemented!("not used by compaction") })
+    }
+
+    fn delete_session_context<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), ViewError>> {
+        Box::pin(async { unimplemented!("not used by compaction") })
+    }
+}
+
+struct FakeEngine {
+    seen_message_counts: Arc<Mutex<Vec<usize>>>,
+}
+
+impl CompactEngine for FakeEngine {
+    fn compact<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        request: &'a RequestContext,
+        _instructions: Option<String>,
+        _direction: Option<CompactDirection>,
+        _message_id: Option<context_management_contracts::session::MessageId>,
+    ) -> BoxFuture<'a, Result<String, CompactError>> {
+        let count = request.messages.len();
+        Box::pin(async move {
+            self.seen_message_counts.lock().unwrap().push(count);
+            Ok("summary text".to_owned())
+        })
+    }
+}
+
+async fn mount_context(root: &cordis_plugin_sdk::Context) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.context",
+            move |run: PluginRunContext, _: Arc<()>| async move {
+                run.provide(Arc::new(ContextService {
+                    api: Box::new(FakeContext),
+                }))?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn request_compaction_writes_boundary_and_summary() {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            MessageRole::User,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hello".to_owned())],
+        ),
+        support::message(
+            "m2",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hi".to_owned())],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
+    service
+        .call(|service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: Arc::clone(&seen_message_counts),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    let request = CompactRequest {
+        trigger: CompactTrigger::Manual,
+        custom_instructions: None,
+        message_id: None,
+        direction: None,
+        model: support::model_ref("model-a"),
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancellation: CancellationToken::new(),
+    };
+    let committed = service
+        .call_async(move |service, _| async move {
+            service.api.request_compaction(&session_id, request).await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    let messages = session.messages_snapshot();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
+    assert_eq!(messages[1].kind, MessageKind::Conversation);
+    let MessageBlock::Text(text) = &messages[1].content[0] else {
+        panic!("summary message must be text");
+    };
+    assert_eq!(text, "Compact summary\nsummary text");
+    assert_eq!(
+        committed.revision.revision_id,
+        session.revision().to_string()
+    );
+}
+
+async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<MessageKind>) {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            MessageRole::User,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("first".to_owned())],
+        ),
+        support::message(
+            "m2",
+            MessageRole::User,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("pivot".to_owned())],
+        ),
+        support::message(
+            "m3",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("last".to_owned())],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
+    service
+        .call(|service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: Arc::clone(&seen_message_counts),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(
+                    &session_id,
+                    CompactRequest {
+                        trigger: CompactTrigger::Manual,
+                        custom_instructions: None,
+                        message_id: Some(MessageId("m2".to_owned())),
+                        direction: Some(direction),
+                        model: support::model_ref("model-a"),
+                        deadline: Instant::now() + Duration::from_secs(30),
+                        cancellation: CancellationToken::new(),
+                    },
+                )
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+    let count = seen_message_counts.lock().unwrap()[0];
+    let kinds = session
+        .messages_snapshot()
+        .into_iter()
+        .map(|message| message.kind)
+        .collect();
+    (count, kinds)
+}
+
+#[tokio::test]
+async fn up_to_summarizes_only_messages_before_the_pivot() {
+    let (count, kinds) = commit_with_direction(CompactDirection::UpTo).await;
+    assert_eq!(count, 1);
+    assert_eq!(kinds.len(), 4);
+    assert_eq!(kinds[0], MessageKind::CompactBoundary);
+    assert_eq!(kinds[1], MessageKind::Conversation);
+    assert_eq!(kinds[2], MessageKind::Conversation);
+    assert_eq!(kinds[3], MessageKind::Conversation);
+}
+
+#[tokio::test]
+async fn from_summarizes_only_messages_from_the_pivot() {
+    let (count, kinds) = commit_with_direction(CompactDirection::From).await;
+    assert_eq!(count, 2);
+    assert_eq!(kinds.len(), 3);
+    assert_eq!(kinds[0], MessageKind::Conversation);
+    assert_eq!(kinds[1], MessageKind::CompactBoundary);
+    assert_eq!(kinds[2], MessageKind::Conversation);
+}

@@ -12,6 +12,19 @@ cargo dev --output-format json --version
 
 在仓库根目录，`cargo dev` 选择开发启动器。未指定包的 `cargo build` 默认只构建产品入口，产物为 `target/debug/codeagent-core.exe`；`cargo check` 和 `cargo test` 同样只覆盖该入口，需要全工作区时加 `--workspace`。用 `cargo run -p codeagent-core --bin codeagent-core -- --version` 可直接运行命令。
 
+## 终端界面
+
+先在 `CodeAgentTUI` 仓库根目录运行 `cargo build --locked -p codeagent-tui`。两个仓库放在同一父目录时，在 Core 仓库根目录执行以下命令。
+
+```powershell
+cargo build --locked -p codeagent-core --bin codeagent
+$env:CODEAGENT_TUI_EXECUTABLE = (Resolve-Path ..\CodeAgentTUI\target\debug\codeagent-tui.exe).Path
+$env:Path = "$(Resolve-Path .\target\debug);$env:Path"
+codeagent
+```
+
+TUI 安装包提供 `bin/codeagent` 和 `bin/tui/codeagent-tui`，Windows 文件名带 `.exe`。解压后可直接从 `bin` 调用 `codeagent`。`codeagent "hello"` 预填提示词，`codeagent -c` 恢复当前项目最近的会话，`codeagent -s <name-or-id>` 精确恢复会话，`codeagent --session-id <uuid>` 创建指定 ID 的会话。 [TUI 包的构建与校验](operations-and-delivery.md#独立-tui-安装包)
+
 ## 本机服务器
 
 Git Bash 终端使用 `./dev`，PowerShell 终端使用 `./dev.cmd`。

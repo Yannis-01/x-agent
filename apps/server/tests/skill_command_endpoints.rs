@@ -88,6 +88,18 @@ async fn request(
 struct Running {
     address: SocketAddr,
     serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// 服务启动后装配好的工具运行时。`LocalService` 在开始监听时被消费，
+    /// 所以要在那之前取出。查询工具需要一个由权限签发者创建的访问策略，
+    /// 因此签发者和服务句柄都要保留；两者都由 `Arc` 组成，服务运行期间一直有效。
+    tool_runtime: Option<(
+        std::sync::Arc<tool_execution_contracts::ToolRuntimeService>,
+        std::sync::Arc<tool_execution_contracts::ToolAuthority>,
+    )>,
+    /// 服务启动后装配好的上下文附件服务。可用资产的清单登记为它的一个
+    /// 静态附件段，测试通过它确认清单确实进入了请求。
+    attachments: Option<
+        std::sync::Arc<context_management_contracts::context::service::ContextAttachmentsService>,
+    >,
     /// 服务的可写数据目录（状态文件、数据库）。
     data: tempfile::TempDir,
     /// 项目级目录来自 `std::env::current_dir()`。服务从当前目录推导
@@ -105,6 +117,34 @@ impl Running {
     fn user_skills_dir(&self) -> std::path::PathBuf {
         self._home.0.path().join(".cac").join("skills")
     }
+
+    /// 隔离的用户级命令目录（`<home>/.cac/commands`）。
+    fn user_commands_dir(&self) -> std::path::PathBuf {
+        self._home.0.path().join(".cac").join("commands")
+    }
+}
+
+/// 安装一个技能和一个命令作为夹具，返回技能文件的路径。
+///
+/// 两个目录每秒轮询一次，新资产要到下一轮才登记进斜杠注册表，而 Skill 工具
+/// 和资产清单都以注册表记录的归属为准，所以写完之后等一轮。
+async fn install_assets(server: &Running) -> std::path::PathBuf {
+    let skill = server.user_skills_dir().join("deploy").join("SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: deploy\ndescription: Ship the workspace\n---\nRun the deploy.\n",
+    )
+    .unwrap();
+    let command = server.user_commands_dir().join("release.md");
+    std::fs::create_dir_all(command.parent().unwrap()).unwrap();
+    std::fs::write(
+        &command,
+        "---\ndescription: Cut a release\n---\nShip a release.\n",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    skill
 }
 
 /// 项目级目录来自 `std::env::current_dir()`。测试期间把它指向临时目录，
@@ -148,6 +188,12 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
         .await
         .unwrap();
     let address = service.local_addr().unwrap();
+    let tool_runtime = service
+        .tool_runtime()
+        // The handle sits behind an `Arc`, so its fields are cloned rather
+        // than moved out; both are `Arc`s themselves, so this is cheap.
+        .map(|handle| (handle.service.clone(), handle.authority.clone()));
+    let attachments = service.context_attachments();
     let serve = tokio::spawn(service.serve_until(pending()));
     // 等监听器开始接受连接后再发第一个请求。
     for _ in 0..50 {
@@ -163,6 +209,8 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
         _project: project,
         _serial,
         serve,
+        tool_runtime,
+        attachments,
     }
 }
 
@@ -385,5 +433,728 @@ async fn enable_and_disable_persist_through_the_real_data_directory() {
         !state.contains("persist-me"),
         "re-enabling must remove the skill from the disabled set: {state}"
     );
+    server.serve.abort();
+}
+
+/// 启动真实的服务，确认 agent 调用技能或命令所依赖的两个入口已经接通：
+/// `Skill` 工具注册在工具运行时里，模型能发现并调用它。
+#[tokio::test]
+async fn the_server_registers_the_skill_tool_at_startup() {
+    // Listing the registered tools needs an access policy, which only the
+    // authority that issued the registrations can mint.
+    use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolSchemaQuery};
+    let server = start(SERIAL.lock().await).await;
+    let (runtime, authority) = server
+        .tool_runtime
+        .expect("the server assembles a tool runtime");
+    let caller = authority
+        .caller("skill-command-smoke".into(), "session".into(), Vec::new())
+        .expect("the authority mints a caller");
+    let access = ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default())
+        .expect("the authority accepts the root scope");
+    let listed = runtime
+        .schemas(&ToolSchemaQuery::new(access))
+        .expect("the registered tools can be listed");
+    let names: Vec<String> = listed
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.as_str().to_owned())
+        .collect();
+    assert!(
+        names.iter().any(|name| name == "Skill"),
+        "the Skill tool must be registered at startup; registered tools: {names:?}"
+    );
+    server.serve.abort();
+}
+
+/// 启动真实的服务，确认可用资产的清单进入了每次请求：上下文注入把它
+/// 登记为附件服务的一个静态附件段，模型据此发现可以调用哪些技能和命令。
+#[tokio::test]
+async fn the_server_puts_the_available_assets_into_every_request() {
+    use context_management_contracts::context::context_attachments::{
+        AttachmentContext, AttachmentType, CollectType, ContextAttachmentsApi,
+    };
+    use core_contracts::SessionId;
+
+    let server = start(SERIAL.lock().await).await;
+    // Give the catalogue something to list. The catalogues rescan on every
+    // query, so a skill written after startup is picked up without a restart.
+    let skills = server.user_skills_dir();
+    std::fs::create_dir_all(skills.join("deploy")).unwrap();
+    std::fs::write(
+        skills.join("deploy").join("SKILL.md"),
+        "---\nname: deploy\ndescription: Ship the workspace\n---\nRun the deploy.\n",
+    )
+    .unwrap();
+    // The skill catalogue registers a new asset with the slash registry on
+    // its next poll, which runs once a second, and the listing is built from
+    // the registry. Wait for that poll before reading the listing.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    let attachments = server
+        .attachments
+        .expect("the server assembles the context attachments service");
+    let request = AttachmentContext {
+        session_id: SessionId::from("skill-command-smoke"),
+        collect_type: CollectType::TurnStart,
+        messages: Vec::new(),
+        context_window: 0,
+        model: core_contracts::ModelRef {
+            provider_id: "test-provider".into(),
+            model_id: "test-model".into(),
+        },
+    };
+    let listing = attachments
+        .api
+        .static_attachments(&request)
+        .into_iter()
+        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
+        .map(|attachment| {
+            attachment
+                .content
+                .downcast_ref::<String>()
+                .cloned()
+                .expect("the skill listing carries text")
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        listing.contains("`/deploy`: Ship the workspace"),
+        "the listing must describe the installed skill; got: {listing:?}"
+    );
+    server.serve.abort();
+}
+
+/// 通过 SDK 调用技能、命令和斜杠命令的全部读写在真实的服务上走一遍。
+#[tokio::test]
+async fn every_skill_and_command_call_of_the_sdk_works() {
+    let server = start(SERIAL.lock().await).await;
+    let skill_file = install_assets(&server).await;
+    let client = core_sdk::Client::connect(server.address, Some(LAUNCHER))
+        .await
+        .unwrap();
+
+    // Skills: list, exists, detail, disable, enable, validate.
+    let skill = |skills: &[core_sdk::SkillInfo]| {
+        skills
+            .iter()
+            .find(|skill| skill.name == "deploy")
+            .cloned()
+            .expect("the installed skill is listed")
+    };
+    let listed = client.list_skills().await.unwrap();
+    let deploy = skill(&listed);
+    assert_eq!(deploy.description.as_deref(), Some("Ship the workspace"));
+    assert_eq!(deploy.enabled, Some(true));
+
+    let exists = client.skill_exists("deploy").await.unwrap();
+    assert!(exists.success && exists.data.is_exist, "{exists:?}");
+    let missing = client.skill_exists("not-installed").await.unwrap();
+    assert!(!missing.data.is_exist, "{missing:?}");
+
+    let detail = client.skill_detail("deploy").await.unwrap();
+    assert!(
+        detail.content.trim().ends_with("Run the deploy."),
+        "the detail carries the skill's body: {:?}",
+        detail.content
+    );
+    assert!(!detail.truncated, "{detail:?}");
+
+    client.disable_skill("deploy").await.unwrap();
+    assert_eq!(
+        skill(&client.list_skills().await.unwrap()).enabled,
+        Some(false)
+    );
+    client.enable_skill("deploy", None).await.unwrap();
+    assert_eq!(
+        skill(&client.list_skills().await.unwrap()).enabled,
+        Some(true)
+    );
+
+    let report = client
+        .validate_skill(&skill_file.to_string_lossy())
+        .await
+        .unwrap();
+    assert!(
+        report.valid,
+        "the installed skill must validate: {report:?}"
+    );
+
+    // Commands: list, detail, list-all. These types come from the wire crate;
+    // they are compared as JSON so the test does not depend on field types.
+    let as_json = |value: &dyn erased::Json| value.as_json();
+    mod erased {
+        pub trait Json {
+            fn as_json(&self) -> serde_json::Value;
+        }
+        impl<T: serde::Serialize> Json for T {
+            fn as_json(&self) -> serde_json::Value {
+                serde_json::to_value(self).unwrap()
+            }
+        }
+    }
+    let commands = client.list_commands().await.unwrap();
+    let release = commands
+        .iter()
+        .find(|command| as_json(command)["name"] == "release")
+        .expect("the installed command is listed");
+    assert_eq!(as_json(release)["description"], "Cut a release");
+    let detail = client.command_detail("release").await.unwrap();
+    assert_eq!(as_json(&detail)["name"], "release");
+    let all = client.list_all_commands().await.unwrap();
+    assert!(
+        all.commands
+            .iter()
+            .any(|command| as_json(command)["name"] == "release")
+    );
+
+    // Deleting through the SDK removes the asset from the disk and from the
+    // catalogue; nothing is deleted for an asset that is not installed.
+    let scratch_skill = server.user_skills_dir().join("scratch").join("SKILL.md");
+    std::fs::create_dir_all(scratch_skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &scratch_skill,
+        "---\nname: scratch\ndescription: To be deleted\n---\nBody.\n",
+    )
+    .unwrap();
+    let scratch_command = server.user_commands_dir().join("scratch.md");
+    std::fs::write(
+        &scratch_command,
+        "---\ndescription: To be deleted\n---\nBody.\n",
+    )
+    .unwrap();
+    let removed = client.delete_skill("scratch").await.unwrap();
+    assert_eq!(as_json(&removed)["success"], true, "{removed:?}");
+    assert!(
+        !scratch_skill.parent().unwrap().exists(),
+        "the skill's directory is gone"
+    );
+    assert!(
+        client
+            .list_skills()
+            .await
+            .unwrap()
+            .iter()
+            .all(|skill| skill.name != "scratch")
+    );
+    let removed = client.delete_command("scratch").await.unwrap();
+    assert_eq!(as_json(&removed)["success"], true, "{removed:?}");
+    assert!(!scratch_command.exists(), "the command's file is gone");
+    assert!(
+        client
+            .list_commands()
+            .await
+            .unwrap()
+            .iter()
+            .all(|command| as_json(command)["name"] != "scratch")
+    );
+    assert!(client.delete_skill("not-installed").await.is_err());
+    assert!(client.delete_command("not-installed").await.is_err());
+
+    // Slash commands: the registry lists both assets, and executing a command
+    // through the SDK submits its body as a Turn.
+    let slash = client.list_slash_commands().await.unwrap();
+    let registered: Vec<String> = slash
+        .iter()
+        .map(|info| info.name.trim_start_matches('/').to_owned())
+        .collect();
+    assert!(
+        registered.iter().any(|name| name == "deploy"),
+        "the skill is registered as a slash command: {registered:?}"
+    );
+    assert!(
+        registered.iter().any(|name| name == "release"),
+        "the command is registered as a slash command: {registered:?}"
+    );
+
+    // Executing a command submits the body to a session, so a session is
+    // required: without one the call is a validation error, and a session that
+    // does not exist is "not found". Nothing is accepted and silently dropped.
+    fn status_of(
+        result: &Result<core_sdk::SlashCommandExecuteResponse, core_sdk::ClientError>,
+    ) -> u16 {
+        match result {
+            Ok(_) => 200,
+            Err(core_sdk::ClientError::Api(problem)) => u16::from(problem.status),
+            Err(error) => panic!("an unexpected SDK error: {error:?}"),
+        }
+    }
+    let no_session = client.execute_slash_command("/release", None, None).await;
+    assert_eq!(status_of(&no_session), 400, "{no_session:?}");
+    let unknown_session = client
+        .execute_slash_command("/release", Some("skill-command-smoke-session"), None)
+        .await;
+    assert_eq!(status_of(&unknown_session), 404, "{unknown_session:?}");
+
+    // The turn admission only knows the sessions it recorded itself. A session
+    // a client created through the API belongs to the conversation runtime
+    // instead, and the body is submitted there: the answer is the body and an
+    // id to follow the run with, as for any other submission.
+    let address = server.address;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let session_id = created["id"].as_str().expect("a session id");
+    let executed = client
+        .execute_slash_command("/release", Some(session_id), None)
+        .await
+        .expect("the body is submitted to the session");
+    assert_eq!(executed.kind, "submit", "{executed:?}");
+    assert!(
+        executed.turn_id.as_deref().is_some_and(|id| !id.is_empty()),
+        "{executed:?}"
+    );
+    assert!(!executed.content.trim().is_empty(), "{executed:?}");
+
+    // An unknown command is refused before any session is looked at.
+    let unknown = client
+        .execute_slash_command("/definitely-not-registered", None, None)
+        .await;
+    assert_eq!(status_of(&unknown), 404, "{unknown:?}");
+    server.serve.abort();
+}
+
+/// 模型一侧看到的 `Skill` 工具：注册在服务的工具运行时里，是只读工具，
+/// 只接受一个必填参数 `name`。
+///
+/// 执行一次工具调用要经过执行前的权限策略，而策略会读取这次调用所属会话的
+/// 元数据，所以调用必须属于一个真实存在的会话。本套件启动的服务没有创建
+/// 会话的接口（`Client::create_session` 返回 404），无法在这里执行调用；
+/// 加载技能和命令正文的逻辑由 `skill-tool` 自己的测试覆盖。
+#[tokio::test]
+async fn the_skill_tool_is_exposed_to_the_model() {
+    use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolEffect, ToolSchemaQuery};
+
+    let server = start(SERIAL.lock().await).await;
+    let (runtime, authority) = server
+        .tool_runtime
+        .clone()
+        .expect("the server assembles a tool runtime");
+    let caller = authority
+        .caller("skill-command-smoke".into(), "session".into(), Vec::new())
+        .unwrap();
+    let access =
+        ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default()).unwrap();
+    let listed = runtime
+        .schemas(&ToolSchemaQuery::new(access))
+        .expect("the registered tools can be listed");
+    let skill = listed
+        .infos()
+        .iter()
+        .find(|info| info.schema.name.as_str() == "Skill")
+        .expect("the Skill tool is registered");
+    assert_eq!(skill.effect, ToolEffect::ReadOnly);
+    assert_eq!(
+        skill.schema.input_schema["required"],
+        serde_json::json!(["name"]),
+        "the model names the asset to load: {}",
+        skill.schema.input_schema
+    );
+    assert!(
+        skill.schema.input_schema["properties"]["name"].is_object(),
+        "{}",
+        skill.schema.input_schema
+    );
+    server.serve.abort();
+}
+
+/// TUI 内置的 SDK 是按 v2 接口规范生成的，它的技能面板和命令面板全部走
+/// `/api/v2`。这里按 TUI 实际发送的请求逐个重放：同样的路径、查询参数和
+/// 请求体，确认服务端在 v2 下给出与 v1 相同的结果，返回的字段也恰好是 TUI
+/// 的类型所认识的那一些。
+#[tokio::test]
+async fn the_requests_the_tui_sends_work_on_the_v2_paths() {
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let address = server.address;
+    // The TUI passes the directory it is connected to with every call.
+    let directory = query_value(&server.user_skills_dir().to_string_lossy());
+
+    // List: the TUI asks for bundled skills as well.
+    let (status, skills) = request(
+        address,
+        "GET",
+        &format!("/api/v2/skill?directory={directory}&includeBundled=true"),
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{skills}");
+    let deploy = skills
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|skill| skill["name"] == "deploy")
+        .expect("the installed skill is listed");
+    // Exactly the fields the TUI's type knows; it refuses unknown ones.
+    let known = [
+        "name",
+        "description",
+        "location",
+        "content",
+        "userInvocable",
+        "source",
+        "scope",
+        "enabled",
+        "skillState",
+        "pluginName",
+    ];
+    for key in deploy.as_object().expect("an object").keys() {
+        assert!(known.contains(&key.as_str()), "unknown field {key}");
+    }
+    for required in ["name", "location", "content"] {
+        assert!(
+            deploy.get(required).is_some(),
+            "{required} is required by the TUI"
+        );
+    }
+    assert_eq!(deploy["scope"], "user");
+    assert_eq!(deploy["enabled"], true);
+    assert_eq!(deploy["skillState"], "on");
+
+    // Exists: the TUI names the scope it is asking about.
+    let exists = |project: bool| {
+        format!("/api/v2/skill/exists?id=deploy&directory={directory}&isProject={project}")
+    };
+    let (status, body) = request(address, "GET", &exists(false), Some(LAUNCHER), None).await;
+    assert_eq!(
+        (status, body["data"]["isExist"].clone()),
+        (200, serde_json::json!(true)),
+        "{body}"
+    );
+    let (_, body) = request(address, "GET", &exists(true), Some(LAUNCHER), None).await;
+    assert_eq!(
+        body["data"]["isExist"], false,
+        "the skill is a user-level one: {body}"
+    );
+
+    // Disable and enable. Both carry the same request body.
+    let toggle = serde_json::json!({ "id": "deploy", "directory": directory });
+    let (status, receipt) = request(
+        address,
+        "POST",
+        "/api/v2/skill/disable",
+        Some(LAUNCHER),
+        Some(&toggle),
+    )
+    .await;
+    assert_eq!(
+        (status, receipt["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{receipt}"
+    );
+    assert!(receipt["message"].is_string(), "{receipt}");
+    let (status, receipt) = request(
+        address,
+        "POST",
+        "/api/v2/skill/enable",
+        Some(LAUNCHER),
+        Some(&toggle),
+    )
+    .await;
+    assert_eq!(
+        (status, receipt["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{receipt}"
+    );
+
+    // A skill for the removal below to take away, written the way a user adds
+    // one: `skill.add` installs a skill from the marketplace, which is not
+    // delivered yet, so the server offers no way to add a skill.
+    let file = server.user_skills_dir().join("fresh").join("SKILL.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        &file,
+        "---\nname: fresh\ndescription: To be removed\n---\nBody.\n",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+
+    // Remove.
+    let removal = serde_json::json!({ "id": "fresh", "scope": "user", "directory": directory });
+    let (status, body) = request(
+        address,
+        "DELETE",
+        "/api/v2/skill",
+        Some(LAUNCHER),
+        Some(&removal),
+    )
+    .await;
+    assert_eq!(
+        (status, body["success"].clone()),
+        (200, serde_json::json!(true)),
+        "{body}"
+    );
+    assert!(!file.exists());
+
+    // Commands.
+    let (status, commands) = request(
+        address,
+        "GET",
+        &format!("/api/v2/command?directory={directory}"),
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{commands}");
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "release"),
+        "{commands}"
+    );
+    server.serve.abort();
+}
+
+/// Encode a value for a query string: letters, digits and `-_.~` stay as they
+/// are, everything else becomes `%XX`.
+fn query_value(value: &str) -> String {
+    let mut encoded = String::new();
+    for byte in value.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
+}
+
+/// 客户端（例如 TUI）把用户输入的 `/名称 参数` 拆成命令名和参数，发到会话命令
+/// 接口。服务端载入对应的技能或命令，把正文作为输入提交给该会话，并返回
+/// 受理回执；模型因此不需要通过工具来加载技能。
+#[tokio::test]
+async fn a_session_command_loads_the_asset_and_submits_it_to_the_session() {
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let address = server.address;
+
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().expect("a session id");
+    let command = format!("/api/v2/session/{session_id}/command");
+
+    // A skill, with the fields the TUI sends. A field without a value is left
+    // out rather than sent as null, which is also how the TUI's SDK does it.
+    let (status, receipt) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({
+            "messageID": "message-1",
+            "command": "deploy",
+            "arguments": "",
+        })),
+    )
+    .await;
+    assert_eq!(status, 202, "{receipt}");
+    assert_eq!(receipt["status"], "started", "{receipt}");
+    assert_eq!(receipt["session_id"], session_id, "{receipt}");
+    assert_eq!(receipt["message_id"], "message-1", "{receipt}");
+    assert!(
+        receipt["prompt_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()),
+        "{receipt}"
+    );
+
+    // A command, with arguments.
+    let (status, receipt) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "command": "release", "arguments": "hello world" })),
+    )
+    .await;
+    assert_eq!(status, 202, "{receipt}");
+
+    // An unregistered name is not found, and a request without a command is
+    // refused; neither reaches the session.
+    let (status, body) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "command": "not-registered" })),
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+    let (status, body) = request(
+        address,
+        "POST",
+        &command,
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "arguments": "x" })),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+
+    // The route needs a token like every write.
+    let (status, _) = request(
+        address,
+        "POST",
+        &command,
+        None,
+        Some(&serde_json::json!({ "command": "deploy" })),
+    )
+    .await;
+    assert_eq!(status, 401);
+    server.serve.abort();
+}
+
+/// v2 契约为技能、命令和斜杠命令声明的其余操作。TUI 的 SDK 由 v2 契约生成，
+/// 所以这些路径必须提供与 v1 相同的结果。
+#[tokio::test]
+async fn the_remaining_v2_paths_of_skills_commands_and_slash_commands_work() {
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let address = server.address;
+
+    // Skill detail: the name is in the path, the answer carries the body.
+    let (status, skill) =
+        request(address, "GET", "/api/v2/skill/deploy", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{skill}");
+    assert_eq!(skill["success"], true, "{skill}");
+    assert_eq!(skill["data"]["id"], "deploy", "{skill}");
+    assert_eq!(skill["data"]["content"], "Run the deploy.", "{skill}");
+    assert_eq!(skill["data"]["scope"], "user", "{skill}");
+    let (status, body) = request(
+        address,
+        "GET",
+        "/api/v2/skill/not-installed",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+
+    // Every command: the answer is the array itself.
+    let (status, commands) =
+        request(address, "GET", "/api/v2/command/all", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{commands}");
+    assert!(
+        commands
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "release"),
+        "{commands}"
+    );
+
+    // Command detail: metadata only; a missing command answers `null`.
+    let (status, detail) = request(
+        address,
+        "GET",
+        "/api/v2/command/release/detail",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["commandId"], "release", "{detail}");
+    assert_eq!(detail["description"], "Cut a release", "{detail}");
+    let (status, missing) = request(
+        address,
+        "GET",
+        "/api/v2/command/not-registered/detail",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(
+        (status, missing.clone()),
+        (200, serde_json::Value::Null),
+        "{missing}"
+    );
+
+    // Command removal answers with the file it took away.
+    let scratch = server.user_commands_dir().join("scratch-v2.md");
+    std::fs::write(&scratch, "---\ndescription: scratch\n---\nBody.\n").unwrap();
+    let (status, removed) = request(
+        address,
+        "DELETE",
+        "/api/v2/command/scratch-v2",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{removed}");
+    assert!(
+        removed["path"]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .ends_with("scratch-v2.md"),
+        "{removed}"
+    );
+    assert!(!scratch.exists());
+    let (status, body) = request(
+        address,
+        "DELETE",
+        "/api/v2/command/scratch-v2",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+
+    // The slash commands answer under v2 exactly as they do under v1.
+    let (status, listed) = request(
+        address,
+        "GET",
+        "/api/v2/slash-command",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{listed}");
+    assert!(
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|command| command["name"] == "release"),
+        "{listed}"
+    );
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let (status, executed) = request(
+        address,
+        "POST",
+        "/api/v2/slash-command/execute",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({
+            "line": "/release",
+            "session_id": session["id"],
+        })),
+    )
+    .await;
+    assert_eq!(status, 200, "{executed}");
+    assert_eq!(executed["type"], "submit", "{executed}");
+    assert_eq!(executed["content"], "Ship a release.", "{executed}");
     server.serve.abort();
 }

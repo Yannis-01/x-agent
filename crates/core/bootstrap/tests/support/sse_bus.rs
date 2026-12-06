@@ -81,3 +81,32 @@ pub(crate) async fn next_event(
     .await
     .unwrap_or_else(|_| panic!("SSE did not deliver {expected_type}"))
 }
+
+/// Exercise event endpoints through their production HTTP plugin registration.
+pub(crate) async fn router(state: ServerState) -> (impl Sized, Router) {
+    let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let host = ctx
+        .plugin(
+            codeagent_plugin_http_server::HttpServerPlugin::bind("127.0.0.1:0".parse().unwrap())
+                .unwrap(),
+            (),
+        )
+        .await
+        .unwrap();
+    host.ready().await.unwrap();
+    let adapter = ctx
+        .plugin(
+            crate::events::http_plugin::Plugin,
+            crate::events::http_plugin::config(state.clone()),
+        )
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let app = ctx
+        .get::<core_runtime_services::http_server::HttpServerService>()
+        .unwrap()
+        .call(|service, _| service.0.clone().with_plugin_routes(crate::router(state)))
+        .unwrap();
+    ((runtime, host, adapter), app)
+}

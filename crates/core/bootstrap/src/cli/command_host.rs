@@ -29,6 +29,7 @@ use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
 };
+use codeagent_plugin_cli_tui_commands::{PLUGIN_ID as TUI_PLUGIN_ID, TuiCommandGroupPlugin};
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
@@ -47,7 +48,7 @@ const INTERRUPT_GRACE: Duration = Duration::from_secs(1);
 #[path = "../../tests/unit/cli/tests/command_host.rs"]
 mod tests;
 
-pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
+pub(super) async fn run(args: Vec<OsString>, version: &str, with_tui: bool) -> io::Result<u8> {
     let mut runtime = BuiltinRuntime::new();
     let draining = Arc::new(AtomicBool::new(false));
     let login = platform_login::LoginInterruption::new();
@@ -59,6 +60,7 @@ pub(super) async fn run(args: Vec<OsString>, version: &str) -> io::Result<u8> {
             &mut runtime,
             host,
             version,
+            with_tui,
             draining.clone(),
             &login,
         ))
@@ -113,6 +115,7 @@ async fn assemble(
     runtime: &mut BuiltinRuntime,
     host: CmdlineHostConfig,
     version: &str,
+    with_tui: bool,
     draining: Arc<AtomicBool>,
     login: &platform_login::LoginInterruption,
 ) -> io::Result<()> {
@@ -127,6 +130,15 @@ async fn assemble(
                 .with_before_execute_exemptions(PUBLIC_COMMAND_IDS),
         )
         .await?;
+    if with_tui {
+        let tui = PluginId::from(TUI_PLUGIN_ID);
+        runtime
+            .mount(tui.clone(), TuiCommandGroupPlugin, ())
+            .await?;
+        if runtime.settled_state(&tui).await? != Some(FiberState::Active) {
+            return Err(io::Error::other("CLI TUI command group did not activate"));
+        }
+    }
     runtime
         .mount_service::<_, ServerLaunchService>(
             ServerLaunchPlugin,

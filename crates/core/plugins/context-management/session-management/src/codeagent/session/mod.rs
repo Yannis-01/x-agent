@@ -1,11 +1,13 @@
 //! `session` 插件的核心实现：会话注册表、生命周期、消息读写与修订仲裁、查询与检索。
 //!
 //! 消费的服务：`TranscriptService`（转录读写与落盘）、`SessionMetaService`（元数据读取）。
-//! 发布的事件：`session.created`（**仅新建**登记完成；恢复不重发）、`session.state_restored`
-//! （转录恢复后、SessionStart hook 之前）、`session.closed`（dispose 完成）；出口是
-//! [`events::SessionEventSink`] 端口，由 Cordis 适配器转发到事件总线。
-//! 订阅的事件：`session.activity_started` / `session.activity_stopped`（维护租约计数），
-//! 空闲扫描任务按 `SessionConfig::idle_timeout` 回收无租约会话。
+//! 发布的事件：`session/created`（**仅新建**登记完成；恢复不重发）、`session/state-restored`
+//! （转录恢复后、SessionStart hook 之前）、`session/next/closed`（dispose 完成）、
+//! `session/next/deleted`（删除完成）、
+//! `message/created`（追加成功的消息，每条一次）与 `message/removed`（被删除或回退移除的
+//! 消息，每条一次）；出口是
+//! [`events::SessionEventSink`] 端口，由 Cordis 适配器转发到事件总线。登记进注册表的会话
+//! 只在显式关闭或销毁时移除，进程不做空闲回收。
 //!
 //! 设计偏差：D3（`reset_messages` 固定 KeepIdentity）、D4（中段编辑 = 锚定前驱的
 //! `RevertBoundary` + 重写后缀）、D5（`rewind_message` 无两阶段标记）。扩展元数据一律经
@@ -24,7 +26,6 @@ pub mod codec;
 pub mod config;
 pub mod events;
 pub(crate) mod export;
-pub mod heartbeat;
 pub mod ids;
 mod lifecycle;
 pub(crate) mod message_api;

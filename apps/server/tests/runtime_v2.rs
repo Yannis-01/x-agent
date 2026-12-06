@@ -109,3 +109,65 @@ async fn session_controller_routes_are_served_by_the_running_host() {
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();
 }
+
+/// 不指定 ID 创建会话时，系统分配 UUID v4；会话转录落在 `<data-dir>/.cac/projects/` 下，
+/// 不再使用旧版的 `session-<毫秒>-<后缀>` ID 与 `session/projects` 目录。
+#[tokio::test]
+async fn a_generated_session_is_a_uuid_v4_stored_under_dot_cac_projects() {
+    const TOKEN: &str = "session-storage-server-token";
+    let data = tempfile::tempdir().unwrap();
+    let service = LocalService::open_with_agent_model(
+        data.path(),
+        "127.0.0.1:0".parse().unwrap(),
+        TOKEN,
+        &Default::default(),
+        agent_model::TestModel(remember_name),
+    )
+    .await
+    .unwrap();
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running = tokio::spawn(service.serve_until(async {
+        let _ = stopped.await;
+    }));
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !request(address, "GET", "/health", None, "")
+            .await
+            .starts_with("HTTP/1.1 200")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the host must become ready");
+
+    let created = request(address, "POST", "/api/v1/session", Some(TOKEN), "{}").await;
+    let (status, session) = status_and_body(&created);
+    assert!(status.starts_with("HTTP/1.1 200"), "{created}");
+    let id = session["id"].as_str().unwrap();
+
+    // UUID v4：8-4-4-4-12 的小写十六进制，版本位为 4，变体位为 8/9/a/b。
+    let groups: Vec<usize> = id.split('-').map(str::len).collect();
+    assert_eq!(groups, [8, 4, 4, 4, 12], "{id}");
+    assert!(
+        id.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte) || byte == b'-'),
+        "{id}"
+    );
+    assert_eq!(&id[14..15], "4", "{id}");
+    assert!(matches!(&id[19..20], "8" | "9" | "a" | "b"), "{id}");
+
+    // 转录只出现在 `.cac/projects/<项目目录>/<会话 ID>.jsonl`。
+    let projects = data.path().join(".cac").join("projects");
+    let stored: Vec<_> = std::fs::read_dir(&projects)
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.path().join(format!("{id}.jsonl")))
+        .filter(|path| path.is_file())
+        .collect();
+    assert_eq!(stored.len(), 1, "{stored:?}");
+    assert!(!data.path().join("session").join("projects").exists());
+
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+}

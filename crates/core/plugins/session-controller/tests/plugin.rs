@@ -1,14 +1,26 @@
-//! 通过真实 HTTP 服务在进程内请求两条路由，检验路由注册、会话可见性与代次退役。
+//! 通过真实 HTTP 服务在进程内请求三条路由，检验路由注册、会话可见性与代次退役。
 
 use agent_runtime_contracts::execution_and_scheduling::{
-    AbortDisposition, AbortReceipt, AgentError, AgentOptions, AgentSnapshot, ModelRef, Prompt,
-    PromptPart, RunAgentReceipt, RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId,
-    SubmissionOutcome, SubmissionReport, ToolPolicy,
+    AbortDisposition, AbortReceipt, AgentError, AgentIdentity, AgentOptions, AgentSnapshot,
+    AgentState, AgentStatus, LoopStatus, ModelRef, Prompt, PromptPart, RunAgentReceipt,
+    RunDisposition, RuntimeLifecycle, ShutdownMode, SubmissionId, SubmissionOutcome,
+    SubmissionReport, ToolPolicy, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
 };
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
+use context_management_contracts::CancellationToken;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::session::SessionApi;
+use context_management_contracts::session::{
+    AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
+    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
+    MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
+    ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
+    SessionLogEntry, SessionResponse,
+};
+use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
     FiberState, InjectSpec, Plugin, PluginRunContext, Runtime, ServiceVisibility,
     sdk::PropertyContextExt,
@@ -23,11 +35,14 @@ const SESSION: &str = "session-1";
 const PROMPT_PATH: &str = "/api/v2/session/session-1/prompt_async";
 const ABORT_PATH: &str = "/api/v2/session/session-1/abort";
 const OTHER_SESSION_ABORT_PATH: &str = "/api/v2/session/session-2/abort";
+const STATUS_PATH: &str = "/api/v2/session/status";
 
 /// 记录收到的请求并返回固定结果的 Runtime 替身；克隆之间共享同一份记录。
 struct FakeRuntime {
     runs: Arc<std::sync::Mutex<Vec<(String, Prompt, AgentOptions)>>>,
     aborts: Arc<std::sync::Mutex<Vec<String>>>,
+    snapshots: Arc<std::sync::Mutex<Vec<AgentSnapshot>>>,
+    list_error: Option<AgentError>,
     run_error: Option<AgentError>,
     abort_disposition: AbortDisposition,
 }
@@ -37,6 +52,8 @@ impl Clone for FakeRuntime {
         Self {
             runs: Arc::clone(&self.runs),
             aborts: Arc::clone(&self.aborts),
+            snapshots: Arc::clone(&self.snapshots),
+            list_error: self.list_error,
             run_error: self.run_error,
             abort_disposition: self.abort_disposition,
         }
@@ -48,6 +65,8 @@ impl FakeRuntime {
         Self {
             runs: Arc::new(std::sync::Mutex::new(Vec::new())),
             aborts: Arc::new(std::sync::Mutex::new(Vec::new())),
+            snapshots: Arc::new(std::sync::Mutex::new(Vec::new())),
+            list_error: None,
             run_error: None,
             abort_disposition: AbortDisposition::NotRunning,
         }
@@ -93,12 +112,21 @@ impl AgentRuntimeApi for FakeRuntime {
             })
         })
     }
-    fn status(&self, _session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
-        Err(AgentError::NotFound)
+    fn status(&self, session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
+        self.snapshots
+            .lock()
+            .expect("snapshots lock")
+            .iter()
+            .find(|snapshot| &snapshot.identity.session_id == session_id)
+            .cloned()
+            .ok_or(AgentError::NotFound)
     }
 
     fn list(&self) -> Result<Vec<AgentSnapshot>, AgentError> {
-        Ok(Vec::new())
+        if let Some(error) = self.list_error {
+            return Err(error);
+        }
+        Ok(self.snapshots.lock().expect("snapshots lock").clone())
     }
 
     fn abort<'a>(
@@ -144,20 +172,191 @@ impl Plugin for Dependencies {
         "test.session_controller.dependencies"
     }
 
-    fn prepare(&self, runtime: Self::Config) -> Result<Self::Input, Infallible> {
-        Ok(runtime)
+    fn prepare(&self, dependencies: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(dependencies)
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
     }
 
-    async fn apply(&self, ctx: PluginRunContext, runtime: &Self::Input) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, dependencies: &Self::Input) -> io::Result<()> {
         ctx.provide(Arc::new(AgentRuntimeService {
-            api: Box::new(runtime.clone()),
+            api: Box::new(dependencies.clone()),
+        }))
+        .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SessionService {
+            api: Box::new(NoSessions),
         }))
         .map_err(io::Error::other)?;
         Ok(())
+    }
+}
+
+/// 会话服务的替身：这里的请求不经过会话接口，所有操作一律报会话不存在。
+struct NoSessions;
+
+impl SessionApi for NoSessions {
+    fn create_session(
+        &self,
+        _params: CreateSessionParams,
+    ) -> BoxFuture<'_, Result<SessionHandle, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn open_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _cwd: Option<std::path::PathBuf>,
+    ) -> BoxFuture<'a, Result<SessionHandle, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn get_cwd(&self, _session_id: &SessionId) -> Result<std::path::PathBuf, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn change_cwd(
+        &self,
+        _session_id: &SessionId,
+        _target_dir: std::path::PathBuf,
+    ) -> Result<std::path::PathBuf, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn close_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<CloseReport, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<(), SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn list_sessions(
+        &self,
+        _params: ListSessionsParams,
+    ) -> BoxFuture<'_, Result<Vec<SessionResponse>, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn get_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn agentic_session_search<'a>(
+        &'a self,
+        _query: &'a str,
+        _logs: &'a [SessionLogEntry],
+        _signal: Option<CancellationToken>,
+    ) -> BoxFuture<'a, Result<Vec<SessionLogEntry>, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn check_cross_project_resume(
+        &self,
+        _session_id: &SessionId,
+        _new_cwd: &std::path::Path,
+    ) -> Result<CrossProjectResumeResult, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn export_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _filename: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<ExportResponse, SessionError>> {
+        Box::pin(async { Err(SessionError::NotFound) })
+    }
+
+    fn get_session_messages(
+        &self,
+        _session_id: &SessionId,
+        _revision: Option<&MessageRevision>,
+    ) -> Result<MessageView, SessionError> {
+        Err(SessionError::NotFound)
+    }
+
+    fn append_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _message: Message,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
+        Box::pin(async {
+            Err(AppendMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn replace_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _range: MessageRange,
+        _messages: Vec<Message>,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, ReplaceMessageError>> {
+        Box::pin(async {
+            Err(ReplaceMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn insert_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _before_message_id: Option<MessageId>,
+        _messages: Vec<Message>,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, InsertMessageError>> {
+        Box::pin(async {
+            Err(InsertMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn delete_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _range: MessageRange,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, DeleteMessageError>> {
+        Box::pin(async {
+            Err(DeleteMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn rewind_message<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _message_id: MessageId,
+        _expected_revision: Option<MessageRevision>,
+    ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
+        Box::pin(async {
+            Err(RewindMessageError::Write(
+                MessageWriteError::SessionNotFound,
+            ))
+        })
+    }
+
+    fn reset_messages<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
+        Box::pin(async { Err(ResetMessagesError(MessageWriteError::SessionNotFound)) })
     }
 }
 
@@ -255,6 +454,22 @@ fn prompt_body_with_model(text: &str, provider: &str, model: &str) -> String {
         "model": { "providerID": provider, "modelID": model },
     })
     .to_string()
+}
+
+/// 构造一份实例快照；`status` 即 Runtime 由实例事实与 Run/Loop 算出的 idle/busy。
+fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
+    AgentSnapshot {
+        identity: AgentIdentity {
+            runtime_id: "runtime-test".into(),
+            session_id: SessionId::from(session),
+            agent_instance_id: format!("{session}-instance").into(),
+        },
+        agent_state: AgentState {
+            status,
+            loop_status: LoopStatus::Idle,
+            agent_status: AgentStatus::Idle,
+        },
+    }
 }
 
 #[tokio::test]
@@ -388,16 +603,17 @@ async fn any_session_id_reaches_the_runtime_for_both_routes() {
     );
 }
 
-/// `session_update` 在 v1 和 v2 都已注册：没有调用者身份时拒绝；宿主没有挂载会话服务时
-/// `session_update` 在 v1 和 v2 都已注册：宿主没有挂载会话服务时返回服务不可用，而不是报告更新成功；
+/// `session_update` 在 v1 和 v2 都已注册：会话不存在时返回 404，而不是报告更新成功；
 /// 没有写入路径的字段在分发之前就被拒绝。凭据校验由宿主统一完成，不在这里重复。
 #[tokio::test]
 async fn session_update_is_served_on_both_versions() {
     let host = start().await;
     host.mount().await;
-    let update = format!("/api/v2/session/{SESSION}");
 
-    for path in [update, format!("/api/v1/session/{SESSION}")] {
+    for path in [
+        format!("/api/v2/session/{SESSION}"),
+        format!("/api/v1/session/{SESSION}"),
+    ] {
         let response = host
             .send(
                 axum::http::Method::PATCH,
@@ -405,8 +621,12 @@ async fn session_update_is_served_on_both_versions() {
                 r#"{"permission_mode":"plan"}"#,
             )
             .await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE, "{path}");
-        assert_eq!(body_json(response).await["code"], "unavailable", "{path}");
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            body_json(response).await["error"]["error_code"],
+            "session.not_found",
+            "{path}"
+        );
     }
 
     let response = host
@@ -418,6 +638,7 @@ async fn session_update_is_served_on_both_versions() {
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
+
 #[tokio::test]
 async fn requests_without_a_principal_are_refused() {
     let host = start().await;
@@ -461,6 +682,9 @@ async fn retirement_removes_both_routes() {
         .expect("retirement succeeds");
     let after = host.send(axum::http::Method::POST, ABORT_PATH, "").await;
     assert_eq!(after.status(), StatusCode::NOT_FOUND);
+    // 只读路由随同一代次撤销，退役后不能再读到旧实例目录。
+    let status = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(status.status(), StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -665,4 +889,90 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert!(options.agent_type.is_empty());
+}
+
+/// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。
+#[tokio::test]
+async fn session_status_reads_agent_state_status() {
+    let mut runtime = FakeRuntime::new();
+    runtime.snapshots = Arc::new(std::sync::Mutex::new(vec![
+        snapshot(SESSION, VisibilityStatus::Idle),
+        snapshot("session-2", VisibilityStatus::Busy),
+        snapshot("session-3", VisibilityStatus::Busy),
+        snapshot("session-4", VisibilityStatus::Busy),
+        snapshot("session-5", VisibilityStatus::Idle),
+        snapshot("session-6", VisibilityStatus::Idle),
+        // ask 已发出、reply 未到达：requires_action。
+        snapshot("session-7", VisibilityStatus::RequiresAction),
+    ]));
+    let host = start_with(runtime).await;
+    host.mount().await;
+    let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_json(response).await;
+    assert_eq!(
+        body,
+        serde_json::json!({
+            "session-1": { "type": "idle" },
+            "session-2": { "type": "busy" },
+            "session-3": { "type": "busy" },
+            "session-4": { "type": "busy" },
+            "session-5": { "type": "idle" },
+            "session-6": { "type": "idle" },
+            "session-7": { "type": "requires_action" },
+        })
+    );
+    // 响应体必须能被契约类型原样解码，避免只靠 JSON 字面量自洽。
+    let statuses: core_wire::responses::session::SessionStatusMap =
+        serde_json::from_value(body).expect("body matches the session status contract");
+    assert!(matches!(
+        statuses[SESSION],
+        core_wire::responses::session::SessionStatusMapValueValue::Idle(_)
+    ));
+    assert!(matches!(
+        statuses["session-2"],
+        core_wire::responses::session::SessionStatusMapValueValue::Busy(_)
+    ));
+    assert!(matches!(
+        statuses["session-7"],
+        core_wire::responses::session::SessionStatusMapValueValue::RequiresAction(_)
+    ));
+}
+
+#[tokio::test]
+async fn session_status_is_empty_without_live_instances() {
+    let host = start().await;
+    host.mount().await;
+    let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await, serde_json::json!({}));
+}
+
+#[tokio::test]
+async fn status_requests_without_a_principal_are_refused() {
+    let host = start().await;
+    host.mount().await;
+    let request = Request::builder()
+        .method(axum::http::Method::GET)
+        .uri(STATUS_PATH)
+        .body(Body::empty())
+        .expect("valid request");
+    let response = host
+        .router
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("route answers");
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn status_reports_an_unavailable_instance_directory() {
+    let mut runtime = FakeRuntime::new();
+    runtime.list_error = Some(AgentError::WorkerFaulted);
+    let host = start_with(runtime).await;
+    host.mount().await;
+    let response = host.send(axum::http::Method::GET, STATUS_PATH, "").await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(body_json(response).await["code"], "unavailable");
 }

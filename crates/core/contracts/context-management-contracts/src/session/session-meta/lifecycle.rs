@@ -31,7 +31,7 @@ pub trait SessionMetaLifecycle: Send + Sync {
     /// 排空该代次的在途许可，然后清内存投影、回收会话锁槽位并删除门闩条目。
     ///
     /// 关闭方在这里等待；等待范围只有真实在途的元数据操作（以及正在执行的
-    /// `session.meta.change.pre` hook），不会阻塞后续的读取。
+    /// `pre/session-meta-change` hook），不会阻塞后续的读取。
     fn finish_closing<'a>(
         &'a self,
         session_id: &'a SessionId,

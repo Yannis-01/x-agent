@@ -8,7 +8,10 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import ReleaseError  # noqa: E402
-from release_build import ROOT, TARGET_PACKAGES, build_timestamp, cargo_artifacts, rust_identity, source_assets  # noqa: E402
+from release_build import (  # noqa: E402
+    ROOT, TARGET_PACKAGES, build_timestamp, cargo_artifacts, compile_binaries, native_identity,
+    rust_identity, source_assets,
+)
 
 
 class ReleaseBuild(unittest.TestCase):
@@ -26,6 +29,20 @@ class ReleaseBuild(unittest.TestCase):
             )
         environment = popen.call_args.kwargs["environment"] if "environment" in popen.call_args.kwargs else popen.call_args.kwargs["env"]
         self.assertEqual(Path(environment["CARGO_TARGET_DIR"]), target_root / "cargo")
+        self.assertEqual(popen.call_args.args[0][:3], ["cargo", "+stable", "build"])
+
+    def test_core_probes_stable_and_tui_compiles_with_its_workspace_toolchain(self):
+        target = "aarch64-apple-darwin"
+        with patch("release_build.command_output", return_value=f"rustc 1.100.1\nhost: {target}\n") as rustc:
+            self.assertEqual(native_identity(), ("rustc 1.100.1", target))
+        rustc.assert_called_once_with("rustc", "+stable", "-vV")
+
+        tui_workspace = ROOT / "CodeAgentTUI"
+        with patch("release_build.subprocess.Popen") as popen, patch("release_build.cargo_artifacts", return_value={}):
+            popen.return_value.__enter__.return_value.wait.return_value = 0
+            compile_binaries(tui_workspace, target, {"codeagent-tui": "codeagent-tui"}, True, {}, None)
+        self.assertEqual(popen.call_args.args[0][:2], ["cargo", "build"])
+        self.assertEqual(popen.call_args.kwargs["cwd"], tui_workspace)
 
     def test_build_time_can_be_fixed_for_reproducible_builds(self):
         with patch.dict("os.environ", {"SOURCE_DATE_EPOCH": "946684800"}):

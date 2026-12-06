@@ -34,6 +34,13 @@ pub use client::{
     PluginInventory, PluginRejection, PluginRevocationView, SessionBranch,
     SessionDeleteConfirmation, SessionExportConfirmation, SessionExportReceipt,
 };
+/// 技能、提示词命令和斜杠命令调用的返回类型。这些方法返回的类型都出自
+/// 契约包，这里在顶层重新导出，调用方不必再依赖契约包就能标注返回值。
+pub use client::{
+    CommandAllResponse, CommandRemoveResponse, SkillDetail, SkillDisableResponse,
+    SkillEnableResponse, SkillExistsResponse, SkillInfo, SkillRemoveResponse,
+    SkillValidateResponse, SlashCommandExecuteResponse, SlashCommandInfo,
+};
 pub use client::{
     DiagnosticsExportCommand, DiagnosticsExportConfirmation, DiagnosticsExportReceipt,
 };
@@ -48,6 +55,7 @@ pub use client::{
 pub use client::{
     SessionArtifactEntry, SessionArtifactPage, SessionCatalogEntry, SessionCatalogPage,
 };
+pub use core_wire::responses::command::CommandInfo;
 pub use maintenance::MaintenanceClient;
 pub use maintenance_operator::{
     MaintenanceAction, MaintenanceCommand, MaintenanceConfirmation, MaintenanceOperator,

@@ -83,6 +83,9 @@ pub struct PermissionModeChangedProperties {
 pub struct PermissionRulesUpdatedProperties {
     /// 事件时间戳，微秒。
     pub timestamp: EventTimestamp,
+    /// 规则所属的会话 ID；工作区级的规则没有会话，此时不带这个字段。
+    #[serde(rename = "sessionID", skip_serializing_if = "String::is_empty")]
+    pub session_id: String,
     /// 按来源分组的允许规则。
     pub allow_rules: BTreeMap<String, Vec<String>>,
     /// 按来源分组的拒绝规则。

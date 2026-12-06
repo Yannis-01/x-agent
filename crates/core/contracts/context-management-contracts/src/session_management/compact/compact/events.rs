@@ -6,12 +6,12 @@ use crate::session_management::compact::CompactTrigger;
 use crate::session_management::compact::CompactionResult;
 use crate::session_management::compact::compact_prepare::{PrefixFingerprint, PreparedLease};
 use crate::session_management::context::RequestContext;
-use core_contracts::ModelRef;
 use crate::session_management::pending_deps::QuerySource;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
+use core_contracts::ModelRef;
 
-/// `compact.pre_compact` 的载荷。引擎调用前经 `waterfall` 允许扩展取消或覆盖压缩参数。
+/// `pre/compact` 的载荷。引擎调用前经 `waterfall` 允许扩展取消或覆盖压缩参数。
 #[derive(Clone, Debug)]
 pub struct PreCompactPayload {
     pub session_id: SessionId,
@@ -35,7 +35,7 @@ pub struct CompactKeepConfig {
     pub message_ids: Vec<MessageId>,
 }
 
-/// `compact.pre_compact` 的决策。
+/// `pre/compact` 的决策。
 #[derive(Clone, Debug)]
 pub struct PreCompactDecision {
     pub action: DecisionAction,
@@ -44,7 +44,7 @@ pub struct PreCompactDecision {
     pub additional_keep_config: Option<CompactKeepConfig>,
 }
 
-/// `compact.post_compact` 的载荷。引擎返回候选后、校验及提交前，经 `waterfall` 分发。
+/// `post/compact` 的载荷。引擎返回候选后、校验及提交前，经 `waterfall` 分发。
 #[derive(Clone, Debug)]
 pub struct PostCompactPayload {
     pub session_id: SessionId,
@@ -55,7 +55,7 @@ pub struct PostCompactPayload {
     pub candidate: CompactionResult,
 }
 
-/// `compact.post_compact` 的决策。此阶段仅接受 `Final`。
+/// `post/compact` 的决策。此阶段仅接受 `Final`。
 #[derive(Clone, Debug)]
 pub struct PostCompactDecision {
     pub action: DecisionAction,
@@ -73,7 +73,7 @@ pub enum CleanupReason {
     ErrorRecovery,
 }
 
-/// `compact.completed` 的载荷，压缩收尾后通过 `emit` 通知。
+/// `compact/completed` 的载荷，压缩收尾后通过 `emit` 通知。
 #[derive(Clone)]
 pub struct CompactCompletedArgs {
     pub session_id: SessionId,
@@ -84,7 +84,7 @@ pub struct CompactCompletedArgs {
     pub revision: MessageRevision,
 }
 
-/// `compact.triggered` 的输入，通过 `waterfall` 查询并接入可复用的预备摘要。
+/// `compact/triggered` 的输入，通过 `waterfall` 查询并接入可复用的预备摘要。
 #[derive(Clone)]
 pub struct CompactTriggeredArgs {
     pub session_id: SessionId,
@@ -98,7 +98,7 @@ pub struct CompactTriggeredArgs {
     pub interceptable: bool,
 }
 
-/// `compact.manual_requested` 的输入，通过 `waterfall` 允许响应式策略接管手动压缩。
+/// `compact/manual-requested` 的输入，通过 `waterfall` 允许响应式策略接管手动压缩。
 #[derive(Clone)]
 pub struct CompactManualRequestedArgs {
     pub session_id: SessionId,
@@ -107,19 +107,19 @@ pub struct CompactManualRequestedArgs {
     pub interceptable: bool,
 }
 
-/// `compact.triggered` 的决策，决定是否使用预备摘要。
+/// `compact/triggered` 的决策，决定是否使用预备摘要。
 pub enum CompactTriggeredDecision {
     Continue,
     UsePreparedSummary(PreparedLease),
 }
 
-/// `compact.manual_requested` 的决策，决定是否使用响应式压缩结果。
+/// `compact/manual-requested` 的决策，决定是否使用响应式压缩结果。
 pub enum CompactManualRequestedDecision {
     Continue,
     UseCompactionResult(Box<CompactionResult>),
 }
 
-/// 自动或响应式压缩开始时通过 `emit` 发布 `session.next.compaction.started`。
+/// 自动或响应式压缩开始时通过 `emit` 发布 `compaction/started`。
 #[derive(Clone, Debug)]
 pub struct CompactionStarted {
     pub session_id: SessionId,
@@ -127,7 +127,7 @@ pub struct CompactionStarted {
     pub trigger: CompactTrigger,
 }
 
-/// `session.next.compaction.delta` 通过 `waterfall` 分发摘要增量，输入与输出均为此类型。
+/// `compaction/delta` 通过 `waterfall` 分发摘要增量，输入与输出均为此类型。
 #[derive(Clone, Debug)]
 pub struct CompactionDelta {
     pub session_id: SessionId,
@@ -135,7 +135,7 @@ pub struct CompactionDelta {
     pub text: String,
 }
 
-/// `session.next.compaction.ended` 通过 `waterfall` 分发压缩终态，输入与输出均为此类型。
+/// `compaction/ended` 通过 `waterfall` 分发压缩终态，输入与输出均为此类型。
 /// `operation_id` 与同一次压缩的 `CompactionStarted`、`CompactionDelta` 一致，供订阅方关联合并展示；未生成摘要消息的终态（如创建消息前取消）`message_id` 为 `None`。
 #[derive(Clone, Debug)]
 pub struct CompactionEnded {

@@ -9,7 +9,9 @@ use context_management_contracts::{
     },
     pending_deps::QuerySource,
     session::MessageRevision,
+    session::service::SessionService,
 };
+pub use session_recorder::RecordingSessions;
 use cordis_plugin_sdk::{FiberHandle, InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
 use core_contracts::{CallContext, ModelRouteScope};
 use futures_util::StreamExt;
@@ -23,6 +25,9 @@ use std::{
     },
 };
 use tokio::sync::{Notify, mpsc};
+
+#[path = "session_recorder.rs"]
+mod session_recorder;
 
 pub async fn publish_model(runtime: &Runtime, model: impl LlmRuntimeApi + 'static) {
     runtime
@@ -70,6 +75,27 @@ pub async fn publish_context(runtime: &Runtime, context: impl ContextApi + 'stat
         .unwrap();
 }
 
+/// 发布会话服务替身；返回的句柄用于读取 Loop 写入的消息，或让之后的写入失败。
+pub async fn publish_sessions(runtime: &Runtime) -> RecordingSessions {
+    let sessions = RecordingSessions::default();
+    runtime
+        .context()
+        .plugin(
+            FunctionPlugin::new(
+                "test.session-provider",
+                |ctx: PluginRunContext, service: Arc<SessionService>| async move {
+                    ctx.provide(service).unwrap();
+                    Ok::<_, Infallible>(())
+                },
+            )
+            .inject(InjectSpec::none()),
+            session_recorder::session_service(sessions.clone()),
+        )
+        .await
+        .unwrap();
+    sessions
+}
+
 pub async fn loop_context(
     runtime: &Runtime,
     inject: InjectSpec,
@@ -99,6 +125,8 @@ pub struct TestContext {
     events: Arc<Mutex<Vec<&'static str>>>,
     /// 快照里携带的工具清单；默认为空，需要验证工具过滤时由测试设置。
     pub tools: Vec<model_access_contracts::inference::ToolSchema>,
+    /// 快照里携带的历史消息；默认为空，需要验证历史装配时由测试设置。
+    pub history: Vec<AdapterMessage>,
 }
 
 impl TestContext {
@@ -161,7 +189,7 @@ impl ContextContextApi for TestContext {
                     text: "system from context".into(),
                     cache_control: None,
                 }],
-                messages: Vec::new(),
+                messages: self.history.clone(),
                 tools: self.tools.clone(),
             })
         })
@@ -372,6 +400,7 @@ where
     }
 }
 
+/// 一次性分发的测试后端：`stream` 取走闭包，`complete` 在本套件里不使用。
 struct FixtureDispatch<F>(Mutex<Option<F>>);
 
 impl<F> PreparedCallBackend for FixtureDispatch<F>
@@ -420,6 +449,7 @@ pub fn tool_block(id: &str, text: &str) -> ContentBlock {
 
 pub fn reply(content: Vec<ContentBlock>, input_tokens: u64) -> Chunk {
     Chunk::Finish(Ok(ModelReply {
+        message_id: None,
         content,
         finish: StopReason::EndTurn,
         usage: ModelUsage {

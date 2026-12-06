@@ -1,9 +1,9 @@
 //! compact 的数据结构与错误类型。
 
 use crate::CancellationToken;
-use core_contracts::ModelRef;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
+use core_contracts::ModelRef;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

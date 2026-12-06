@@ -51,6 +51,8 @@ def release_artifact(source, *, delivery=False):
     with pin_signing_key(source.public_key) as signing_key, archive_snapshot(source.archive, budget) as (snapshot, payload):
         verify_message(payload, source.signature, signing_key.path)
         manifest = inspect_archive(snapshot)
+        if "tui_revision" in manifest:
+            raise ReleaseError("Core compatibility gates require a Core release archive")
         if manifest["source_dirty"] or stable_version_key(manifest["version"]) is None:
             raise ReleaseError("compatibility gate requires a clean stable release")
         yield ReleaseArtifact(snapshot, payload[-32:].hex(), manifest, signing_key)

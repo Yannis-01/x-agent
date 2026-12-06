@@ -6,7 +6,7 @@ use crate::session::session_meta::MetaError;
 use crate::session::session_meta_title::TitleSource;
 use std::path::PathBuf;
 
-/// 标题通过 session-meta 存取与写入，门控经 session.meta.change.pre 执行。
+/// 标题通过 session-meta 存取与写入，门控经 pre/session-meta-change 执行。
 pub trait SessionMetaTitleApi: Send + Sync {
     /// 读取会话标题。
     /// # 参数
@@ -18,7 +18,7 @@ pub trait SessionMetaTitleApi: Send + Sync {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<Option<String>, MetaError>>;
 
-    /// 保存会话的自定义标题并记录修改来源：经 session-meta 的 `set_session_meta` 写入 `custom_title`，生效与 `session.updated` 推送在 change.post 处理器内完成。占位标题（如 "New session"、"untitled:"、空串）跳过落盘、仅更新缓存，且不阻止后续 AI 生成。
+    /// 保存会话的自定义标题并记录修改来源：经 session-meta 的 `set_session_meta` 写入 `custom_title`，生效与 `session/updated` 推送在 change.post 处理器内完成。占位标题（如 "New session"、"untitled:"、空串）跳过落盘、仅更新缓存，且不阻止后续 AI 生成。
     /// # 参数
     /// - `session_id`：目标会话 ID。
     /// - `title`：自定义标题。

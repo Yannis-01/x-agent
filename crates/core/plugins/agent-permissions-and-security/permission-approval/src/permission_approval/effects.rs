@@ -11,9 +11,10 @@ pub(crate) async fn process(
     id: String,
     make_signal: MakeSignal,
 ) -> Result<(), ApprovalError> {
-    let Some(claim) =
+    let Some(claim) = ({
+        let _commit = permission_approval.committing();
         permission_approval.project(permission_approval.store.claim_effect(id).await?)?
-    else {
+    }) else {
         return Ok(());
     };
     let signal = make_signal(claim.deadline_mono);
@@ -46,6 +47,7 @@ pub(crate) async fn process(
     .unwrap_or_else(|_| {
         EffectApplyOutcome::OutcomeUnknown("effect handler panicked after admission".into())
     });
+    let _commit = permission_approval.committing();
     permission_approval.project(
         permission_approval
             .store

@@ -37,10 +37,7 @@ impl LoopEngine {
     /// 执行本轮模型返回的工具调用。
     pub(super) async fn run_tool_execution(&self, ctx: &mut LoopContext) {
         self.run_phase(ctx, Phase::ToolExecution, |engine, ctx| {
-            Box::pin(async move {
-                engine.tool_execution(ctx).await;
-                Ok(())
-            })
+            Box::pin(engine.tool_execution(ctx))
         })
         .await;
     }

@@ -1,5 +1,5 @@
 mod turn_admission;
-pub use turn_admission::TurnAdmissionPlugin;
+pub use turn_admission::{SqliteTurnAdmissionService, TurnAdmissionPlugin};
 mod turn_context;
 pub use turn_context::TurnContextPlugin;
 mod turn_lifecycle;

@@ -3,8 +3,8 @@
 use super::{AdmissionOutcome, MessageTurnAdmission};
 use crate::storage::{
     SnapshotTrigger, SqliteStore, StorageError, StorageResult,
+    model_selection_port::require_visible_session,
     provider_observation::ProviderConfigBinding,
-    session_model_selection::{read_selection, require_visible_session},
     session_recovery::read_session_recovery,
     turn_state::{TurnVersion, TurnWrite},
 };
@@ -13,6 +13,7 @@ use agent_runtime_contracts::{
     TurnAdmissionRequest, TurnAdmissionStore, TurnAdmissionWrite,
 };
 use core_contracts::TurnState;
+use model_selection_storage::sqlite::{read_selection, write_turn_model_binding};
 use rusqlite::{Connection, OptionalExtension, params};
 
 impl TurnAdmissionStore for SqliteStore {
@@ -48,6 +49,17 @@ impl TurnAdmissionStore for SqliteStore {
     fn commit_admission(
         &self,
         plan: TurnAdmissionPlan<'_>,
+    ) -> Result<TurnAdmissionWrite, TurnAdmissionError> {
+        self.commit_admission_with_model_name(plan, None)
+    }
+}
+
+impl SqliteStore {
+    /// 在主库中受理 Turn，同时保存模型绑定及其可选显示名。
+    pub fn commit_admission_with_model_name(
+        &self,
+        plan: TurnAdmissionPlan<'_>,
+        model_name: Option<&str>,
     ) -> Result<TurnAdmissionWrite, TurnAdmissionError> {
         self.check_admission_health()?;
         let request = plan.request;
@@ -159,19 +171,17 @@ impl TurnAdmissionStore for SqliteStore {
                 let AdmissionOutcome::Committed(queue_sequence) = result else {
                     return Err(StorageError::DuplicateIdempotency);
                 };
-                if let Some(model) = plan.model {
-                    db.execute(
-                        "INSERT INTO turn_model_bindings(turn_id, provider_id, model_id,
-                             selection_revision, selection_source)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            plan.turn_id,
-                            model.selected.provider_id,
-                            model.selected.model_id,
-                            model.expected_revision,
-                            selection_source,
-                        ],
-                    )?;
+                if let Some(model) = plan.model
+                    && !write_turn_model_binding(
+                        db,
+                        plan.turn_id,
+                        model.selected,
+                        model.expected_revision,
+                        selection_source,
+                        model_name,
+                    )?
+                {
+                    return Err(StorageError::TurnConflict);
                 }
                 if let Some(model) = requested_model.as_deref() {
                     db.execute(

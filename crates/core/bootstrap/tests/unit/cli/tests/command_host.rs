@@ -18,6 +18,7 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
         &mut runtime,
         host,
         "1.2.3",
+        false,
         Arc::new(AtomicBool::new(false)),
         &login,
     )
@@ -61,6 +62,6 @@ async fn product_cli_registers_commands_before_ready_and_retires_them_on_shutdow
 #[tokio::test]
 async fn ut_prepare_update_task_remains_synchronous() {
     let args = [OsString::from("--prepare-update-task")];
-    let code = crate::cli::run_main(args.into_iter(), Some("1.2.3"), None);
+    let code = crate::cli::run_main(args.into_iter(), Some("1.2.3"), None, false);
     assert_eq!(code, ExitCode::from(2));
 }

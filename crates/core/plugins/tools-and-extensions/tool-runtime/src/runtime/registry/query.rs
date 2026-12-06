@@ -42,6 +42,14 @@ pub(super) struct ProjectionCache {
     entry_limit: usize,
     byte_limit: usize,
 }
+impl Default for ProjectionCache {
+    fn default() -> Self {
+        Self::new(
+            NonZeroUsize::new(usize::MAX).expect("nonzero"),
+            NonZeroUsize::new(usize::MAX).expect("nonzero"),
+        )
+    }
+}
 impl ProjectionCache {
     pub(super) fn new(entries: NonZeroUsize, bytes: NonZeroUsize) -> Self {
         Self {

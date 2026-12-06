@@ -46,6 +46,9 @@ impl ProtocolCodec for OpenAiResponsesCodec {
         call: &AdapterCall,
         context: &EncodeContext,
     ) -> Result<EncodedRequest, CallFailure> {
+        if context.controls.stop.is_some() {
+            return Err(ErrorCategory::Validation.into());
+        }
         let input = WireCallInput::from_call(call, context)?;
         let body = encode(
             &input.request(),

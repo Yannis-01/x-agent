@@ -9,6 +9,7 @@
 | `FlagCommandGroupPlugin` | `codeagent-plugin-cli-flag-commands` | 注册版本和帮助，提供这两个命令的执行端口 |
 | `ServerLaunchPlugin` | `codeagent-plugin-cli-serve-commands` | 提供 `ServerLaunchService`；启动实现由 bootstrap 给出 |
 | `ServeCommandGroupPlugin` | `codeagent-plugin-cli-serve-commands` | 注册 `serve`，校验参数后通过 `ServerLaunchService` 启动服务；启动请求和 Service 槽定义在该插件 crate 内 |
+| `TuiCommandGroupPlugin` | `codeagent-plugin-cli-tui-commands` | 接收交互调用的原始参数，启动独立 CodeAgentTUI 进程并等待它退出 |
 | `PluginCheckHostPlugin` | `codeagent-plugin-cli-plugin-commands` | 提供 `PluginCheckService`；校验由 bootstrap 转给插件管理服务 |
 | `PluginCommandGroupPlugin` | `codeagent-plugin-cli-plugin-commands` | 注册 `plugin validate`，命令组别名 `plugins` |
 | `HeadlessHostPlugin` | `codeagent-plugin-cli-headless-commands` | 提供 `HeadlessService`；bootstrap 按服务端的方式装配运行时 |
@@ -23,6 +24,10 @@ cargo dev --output-format json --version
 ```
 
 版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent-core --help` 查看帮助。无参数调用沿用服务入口的用法检查。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
+## TUI 启动
+
+`codeagent` 优先处理已注册的 CLI 命令，例如 `--version` 和 `serve --help`。无参数、初始提示词和会话恢复参数交给 TUI 命令组。它启动独立 TUI 子进程，传递原始操作系统参数，并继承当前终端。用 `codeagent -- "--version"` 可以将看起来像命令选项的文字作为初始提示词。 [本地构建与启动](local-development.md#终端界面)
+
 ## serve 命令
 
 ```powershell

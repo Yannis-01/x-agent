@@ -18,21 +18,3 @@ fn session_project_dir_is_config_home_projects_sanitized_cwd() {
         Path::new("/home/u/.codeagent-config/projects/-w-p")
     );
 }
-
-#[test]
-fn idle_timeout_env_is_clamped_to_the_design_range() {
-    assert_eq!(
-        parse_idle_timeout_ms(Some("5000")),
-        Duration::from_millis(5_000)
-    );
-    for raw in ["999", "86400001", "abc"] {
-        assert_eq!(
-            parse_idle_timeout_ms(Some(raw)),
-            Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS)
-        );
-    }
-    assert_eq!(
-        parse_idle_timeout_ms(None),
-        Duration::from_millis(DEFAULT_IDLE_TIMEOUT_MS)
-    );
-}

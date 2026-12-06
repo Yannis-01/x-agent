@@ -228,29 +228,6 @@ async fn write_rejects_invalid_shape_before_fs() {
 }
 
 #[tokio::test]
-async fn write_content_over_limit_is_rejected() {
-    let f = Fixture::new().await;
-    let mut limited = options(&f);
-    limited.max_content_bytes = 4;
-    let _owner = f
-        .context
-        .plugin(WritePlugin, mount_write(&f, limited).await)
-        .await
-        .unwrap();
-    let invocation = f
-        .invoke(call(
-            WRITE_TOOL_NAME,
-            json!({"file_path": f.main.join("x"), "content": "12345"}),
-        ))
-        .await;
-    assert!(matches!(
-        invocation.outcome(),
-        Err(ToolRuntimeError::InvalidInput { .. })
-    ));
-    f.close().await;
-}
-
-#[tokio::test]
 async fn overwrite_refuses_when_the_version_changes_before_publication() {
     let f = Fixture::new().await;
     let path = f.main.join("stale.txt");

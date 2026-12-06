@@ -403,7 +403,3 @@ impl tool_execution_contracts::services::ArtifactBackend for ManagedArtifactApi 
         Some(self.0.0.as_ref()?.clone())
     }
 }
-
-#[cfg(test)]
-#[path = "../../../tests/unit/v1/effects/artifact/tests.rs"]
-mod tests;

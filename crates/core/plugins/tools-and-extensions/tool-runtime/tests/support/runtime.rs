@@ -25,36 +25,12 @@ use std::{
 use tool_execution_contracts::*;
 
 pub fn limits(capacity: usize) -> ToolRuntimeLimits {
+    let _ = capacity;
     ToolRuntimeLimits {
-        max_active: NonZeroUsize::new(capacity).unwrap(),
-        max_notification_tasks: NonZeroUsize::new(4).unwrap(),
-        max_registrations: NonZeroUsize::new(64).unwrap(),
-        max_before_policies: NonZeroUsize::new(32).unwrap(),
-        max_guards: NonZeroUsize::new(32).unwrap(),
-        max_ask_handlers: NonZeroUsize::new(32).unwrap(),
-        max_execution_extensions: NonZeroUsize::new(32).unwrap(),
-        max_execution_tasks: NonZeroUsize::new(64).unwrap(),
-        max_input_rewriters: NonZeroUsize::new(32).unwrap(),
-        max_after_policies: NonZeroUsize::new(32).unwrap(),
-        max_after_value_bytes: NonZeroUsize::new(4194304).unwrap(),
-        max_context_entries: NonZeroUsize::new(16).unwrap(),
-        max_context_bytes: NonZeroUsize::new(4096).unwrap(),
-        governance_timeout: Duration::from_secs(2),
-        max_progress_channels: NonZeroUsize::new(8).unwrap(),
-        max_progress_channel_bytes: NonZeroUsize::new(64).unwrap(),
-        max_progress_delta_bytes: NonZeroUsize::new(1024).unwrap(),
-        max_progress_tail_bytes: NonZeroUsize::new(4096).unwrap(),
-        max_progress_tail_entries: NonZeroUsize::new(8).unwrap(),
-        progress_interval: Duration::from_millis(20),
-        max_error_bytes: NonZeroUsize::new(128).unwrap(),
-        max_schema_bytes: NonZeroUsize::new(4096).unwrap(),
-        max_schema_cache_entries: NonZeroUsize::new(32).unwrap(),
-        max_schema_cache_bytes: NonZeroUsize::new(262_144).unwrap(),
-        max_input_bytes: NonZeroUsize::new(4096).unwrap(),
         max_json_depth: NonZeroUsize::new(32).unwrap(),
         cancellation_poll: Duration::from_millis(2),
-        retirement_timeout: Duration::from_millis(100),
-        notification_timeout: Duration::from_millis(30),
+        progress_interval: Duration::from_millis(20),
+        governance_timeout: Some(Duration::from_secs(2)),
     }
 }
 pub struct Fixture {
