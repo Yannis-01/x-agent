@@ -42,11 +42,17 @@ impl LoopEngine {
         }
     }
 
-    /// 运行被用户中止时，在轮次结算开始处把终止说明写进会话。
+    /// 运行被用户中止时把终止说明写进会话：轮次结算开始处写一次，运行结束前再补写一次。
     ///
-    /// 没有会话服务时什么也不做。写入失败记为结算阶段的错误，运行照常结束。
+    /// 停止状态已登记中断，或者运行令牌已取消，都按“被用户中止”处理：令牌只在受理中止时被取消，
+    /// Pending 阶段被取消的运行不会进入轮次结算。
+    /// 同一次运行最多写一条。没有会话服务时什么也不做；写入失败记为结算阶段的错误，运行照常结束。
     pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
-        let interrupted = ctx.stop.lock().unwrap().interrupted();
+        if ctx.interruption_notice_written {
+            return;
+        }
+        let interrupted =
+            ctx.stop.lock().unwrap().interrupted() || ctx.input.cancellation.is_cancelled();
         if !interrupted {
             return;
         }
@@ -57,6 +63,7 @@ impl LoopEngine {
             Ok(sessions) => sessions,
             Err((reason, error)) => {
                 let message = format!("the interruption notice was not written: {error}");
+                ctx.interruption_notice_written = true;
                 ctx.record_error(ErrorPhase::Finalize, reason, message);
                 return;
             }
@@ -64,9 +71,16 @@ impl LoopEngine {
         let Some(sessions) = sessions else {
             return;
         };
-        if let Err(error) = append_message(&sessions, &ctx.input.session_id, interruption_message()).await {
+        ctx.interruption_notice_written = true;
+        if let Err(error) =
+            append_message(&sessions, &ctx.input.session_id, interruption_message()).await
+        {
             let message = format!("the interruption notice was not written: {error}");
-            ctx.record_error(ErrorPhase::Finalize, LoopErrorReason::HandlerFailed, message);
+            ctx.record_error(
+                ErrorPhase::Finalize,
+                LoopErrorReason::HandlerFailed,
+                message,
+            );
         }
     }
 }

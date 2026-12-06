@@ -36,6 +36,9 @@ pub struct LoopContext {
     /// Initial session messages plus the current user input.
     pub(super) request_messages: Option<Vec<AdapterMessage>>,
     pub(super) user_input_persisted: bool,
+    /// 终止说明是否已经尝试写入会话。同一次运行最多写一条：轮次结算处写过（或写入失败）之后，
+    /// 运行结束前的补写不再重复。
+    pub(super) interruption_notice_written: bool,
     /// Run 内已结算轮次的模型消息，供后续请求复用。
     pub(super) model_history: Vec<AdapterMessage>,
     /// 本轮模型回复里每个工具调用对应的内容块，工具执行结束时在这个内容块上发布终态。
@@ -64,6 +67,7 @@ impl LoopContext {
             history: Vec::new(),
             request_messages: None,
             user_input_persisted: false,
+            interruption_notice_written: false,
             model_history: Vec::new(),
             tool_parts: BTreeMap::new(),
             payload,

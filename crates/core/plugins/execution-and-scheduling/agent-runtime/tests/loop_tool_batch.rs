@@ -11,13 +11,13 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
+use context_management_contracts::session::{MessageBlock, MessageRole};
 use cordis_plugin_sdk::{InjectSpec, Runtime, ServiceLease};
 use core_contracts::CancellationToken;
 use futures_util::StreamExt;
 use loop_services::{
     TestContext, TestModel, prepared, publish_context, publish_model, publish_sessions, reply,
 };
-use context_management_contracts::session::{MessageBlock, MessageRole};
 use model_access_contracts::inference::{Chunk, ContentBlock, LlmRuntimeApi, MessageContent};
 use std::sync::{
     Arc, Mutex,
@@ -1512,7 +1512,10 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
         .expect("the loop waited for the running call after the abort");
 
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
-    assert!(!report.turns[0].succeeded, "an interrupted turn did not succeed");
+    assert!(
+        !report.turns[0].succeeded,
+        "an interrupted turn did not succeed"
+    );
     let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
     assert_eq!(
         outline,
@@ -1527,9 +1530,7 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
 
     let messages = sessions.appended();
     let MessageBlock::ToolResult {
-        content,
-        is_error,
-        ..
+        content, is_error, ..
     } = &messages[2].content[0]
     else {
         panic!("the third message is the tool result of call a");

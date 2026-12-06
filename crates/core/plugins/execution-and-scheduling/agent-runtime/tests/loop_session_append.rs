@@ -14,8 +14,8 @@ use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
 use core_wire::events::message::Part;
 use futures_util::StreamExt;
 use loop_services::{
-    RecordingSessions, TestContext, TestModel, loop_context, prepared, publish_context,
-    publish_model, publish_sessions, reply, tool_block,
+    RecordingSessions, TestContext, TestModel, final_answer_model, loop_context, prepared,
+    publish_context, publish_model, publish_sessions, reply, tool_block,
 };
 use model_access_contracts::inference::{
     AdapterMessage, Chunk, ContentBlock, LlmRuntimeApi, MessageContent, Role,
@@ -587,4 +587,203 @@ async fn an_abort_during_model_generation_writes_only_the_interruption_notice() 
     assert!(!report.turns[0].succeeded);
     let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
     assert_eq!(outline, ["User:text", "User:text"]);
+}
+
+/// 会话里终止说明的条数：合成的用户消息，正文是终止说明。
+fn notices(sessions: &RecordingSessions) -> usize {
+    sessions
+        .appended()
+        .iter()
+        .filter(|message| {
+            message.synthesized
+                && matches!(message.role, MessageRole::User)
+                && matches!(
+                    message.content.as_slice(),
+                    [MessageBlock::Text(text)] if text == "[Request interrupted by user]"
+                )
+        })
+        .count()
+}
+
+/// 结算钩子：进入时通知测试；`hold` 为真时等到运行被取消才返回，用来在结算期间受理中止。
+#[derive(Default)]
+struct FinalizeGate {
+    started: tokio::sync::Notify,
+    hold: AtomicBool,
+}
+impl LoopExtension for FinalizeGate {
+    fn finalize<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.started.notify_one();
+            if self.hold.load(Ordering::SeqCst) {
+                ctx.cancelled().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+/// 两轮之间被中止：第 1 轮正常结算、续推已允许，在开启第 2 轮之前中止被受理。
+/// 这段时间没有轮次结算，终止说明由运行结束前的补写完成，并且只写一条。
+#[tokio::test]
+async fn an_abort_between_turns_is_written_as_one_interruption_notice() {
+    let finalized = Arc::new(FinalizeGate::default());
+    let waiting = Arc::new(tokio::sync::Notify::new());
+    let (plugin_ctx, sessions) = loop_with_sessions(tool_then_wait(waiting)).await;
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .with_extension(finalized.clone())
+            .create(input())
+            .unwrap(),
+    );
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        finalized.started.notified(),
+    )
+    .await
+    .expect("the first turn was not finalized");
+    // 结算钩子在终止说明之前运行，此时还没有中止，第 1 轮的结算不写终止说明；
+    // 引擎在开启下一轮之前会让出执行，中止正好落在两轮之间。
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the aborted run did not end")
+        .unwrap();
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert_eq!(
+        report.turns.len(),
+        1,
+        "the abort was accepted before the second turn opened"
+    );
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Tool:result:a:true",
+            "User:text",
+        ],
+        "the notice follows the first turn and nothing else is written"
+    );
+    assert_eq!(notices(&sessions), 1, "the notice is written exactly once");
+}
+
+/// 结算钩子里才受理的中止：带会话服务时，终止说明在轮次结算处写入。
+#[tokio::test]
+async fn a_late_abort_in_finalize_writes_the_interruption_notice() {
+    let gate = Arc::new(FinalizeGate {
+        hold: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .with_extension(gate.clone())
+            .create(input())
+            .unwrap(),
+    );
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.started.notified())
+        .await
+        .expect("finalize was not reached");
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the aborted run did not end")
+        .unwrap();
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert!(report.turns[0].finalize_complete);
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline.last().map(String::as_str),
+        Some("User:text"),
+        "the notice is the last message: {outline:?}"
+    );
+    assert_eq!(notices(&sessions), 1, "the notice is written exactly once");
+}
+
+/// 终止说明写入失败：记为结算阶段不可重试的错误，运行仍以被中断结束，并且只记一次。
+///
+/// 模型请求正常完成、在结算钩子里受理中止：报告里除终止说明之外没有别的出错来源，
+/// 所以可以要求整份报告恰好一条错误。
+#[tokio::test]
+async fn a_refused_interruption_notice_is_one_finalize_error() {
+    let gate = Arc::new(FinalizeGate {
+        hold: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let (plugin_ctx, sessions) = loop_with_sessions(final_answer_model()).await;
+    // 用户输入已经写入；之后的追加全部被拒绝，被拒绝的只会是终止说明。
+    sessions.refuse_appends_after(1);
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .with_extension(gate.clone())
+            .create(input())
+            .unwrap(),
+    );
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
+    tokio::time::timeout(std::time::Duration::from_secs(5), gate.started.notified())
+        .await
+        .expect("finalize was not reached");
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the aborted run did not end")
+        .unwrap();
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert_eq!(
+        report.errors.len(),
+        1,
+        "only the refused notice is an error: {:?}",
+        report
+            .errors
+            .iter()
+            .map(|error| (&error.phase, &error.reason))
+            .collect::<Vec<_>>()
+    );
+    let error = &report.errors[0];
+    assert_eq!(error.phase, ErrorPhase::Finalize);
+    assert_eq!(error.reason, LoopErrorReason::HandlerFailed);
+    assert!(!error.retryable);
+    assert!(
+        error.message.contains("interruption notice"),
+        "{}",
+        error.message
+    );
+    assert_eq!(
+        sessions.appended().len(),
+        1,
+        "only the user input was written"
+    );
+    assert_eq!(notices(&sessions), 0);
+}
+
+/// 第 1 次请求返回一个工具调用，之后的请求一直不返回：开始后通知测试，然后等待运行被取消。
+fn tool_then_wait(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi + 'static {
+    let first = Arc::new(AtomicBool::new(true));
+    TestModel(move |_| {
+        let (first, started) = (first.clone(), started.clone());
+        Ok(prepared(move |call| {
+            if first.swap(false, Ordering::SeqCst) {
+                return futures_util::stream::iter(tool_call_chunks()).boxed();
+            }
+            futures_util::stream::once(async move {
+                started.notify_one();
+                call.signal.cancelled().await;
+                Chunk::Finish(Err(core_contracts::ErrorCategory::Cancelled.into()))
+            })
+            .boxed()
+        }))
+    })
 }
