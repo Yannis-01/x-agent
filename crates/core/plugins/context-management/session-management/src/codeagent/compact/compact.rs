@@ -122,7 +122,7 @@ impl Compact {
             start: view.messages[start].id.clone(),
             end: view.messages[end].id.clone(),
         };
-        // 引擎跑之前把选择权交给插件：`pre/compact` 可以中止，也可以改写摘要指令。
+        // 引擎跑之前把选择权交给插件：`pre/compact` 可以中止、改写摘要指令，或直接给出压缩结果。
         let pre_decision = self
             .run
             .context()
@@ -139,6 +139,7 @@ impl Compact {
                     Ok::<_, CallbackError>(PreCompactDecision {
                         action: DecisionAction::Final,
                         custom_instructions_override: payload.custom_instructions,
+                        provided_result: None,
                     })
                 },
             )
@@ -150,20 +151,38 @@ impl Compact {
         let custom_instructions = pre_decision
             .custom_instructions_override
             .or(custom_instructions);
-        let rerun_message_id = message_id.clone();
-        let engine_request = CompactRequest {
-            operation_id: operation_id.to_owned(),
-            trigger,
-            custom_instructions,
-            message_id: message_id.clone(),
-            direction,
-            model: model.clone(),
-            deadline,
-            cancellation: cancellation.clone(),
+        // 插件直接给出结果时跳过引擎：压缩不再调用模型。
+        let candidate = if let Some(provided) = pre_decision.provided_result {
+            provided
+        } else {
+            let engine_request = CompactRequest {
+                operation_id: operation_id.to_owned(),
+                trigger,
+                custom_instructions,
+                message_id: message_id.clone(),
+                direction,
+                model: model.clone(),
+                deadline,
+                cancellation: cancellation.clone(),
+            };
+            let raw_summary = self.run_engine(session_id, engine_request).await?;
+            check_request(deadline, &cancellation)?;
+            CompactionResult {
+                boundary_marker: boundary_message(operation_id),
+                summary_messages: vec![summary_message(operation_id, &raw_summary)],
+                attachments: Vec::new(),
+                hook_results: Vec::new(),
+                messages_to_keep: None,
+                pre_compact_token_count: 0,
+                post_compact_token_count: 0,
+                true_post_compact_token_count: 0,
+                trigger,
+                messages_summarized: (end - start + 1) as u32,
+                direction,
+                raw_summary,
+            }
         };
-        let mut raw_summary = self.run_engine(session_id, engine_request).await?;
-        check_request(deadline, &cancellation)?;
-        // 候选结果已出、尚未落库：`post/compact` 可以中止，或用新指令重跑一次引擎。
+        // 候选结果已出、尚未落库：`post/compact` 可以丢弃，也可以直接替换这份结果。
         let post_decision = self
             .run
             .context()
@@ -174,25 +193,12 @@ impl Compact {
                     model: model.clone(),
                     trigger,
                     query_source: QuerySource("compact".to_owned()),
-                    candidate: CompactionResult {
-                        boundary_marker: boundary_message(operation_id),
-                        summary_messages: vec![summary_message(operation_id, &raw_summary)],
-                        attachments: Vec::new(),
-                        hook_results: Vec::new(),
-                        messages_to_keep: None,
-                        pre_compact_token_count: 0,
-                        post_compact_token_count: 0,
-                        true_post_compact_token_count: 0,
-                        trigger,
-                        messages_summarized: (end - start + 1) as u32,
-                        direction,
-                        raw_summary: raw_summary.clone(),
-                    },
+                    candidate: candidate.clone(),
                 },
                 |_payload| async move {
                     Ok::<_, CallbackError>(PostCompactDecision {
                         action: DecisionAction::Final,
-                        custom_instructions_override: None,
+                        result_override: None,
                     })
                 },
             )
@@ -203,28 +209,10 @@ impl Compact {
         if post_decision.action == DecisionAction::Abort {
             return Err(CompactError::Aborted);
         }
-        if let Some(instructions) = post_decision.custom_instructions_override {
-            raw_summary = self
-                .run_engine(
-                    session_id,
-                    CompactRequest {
-                        operation_id: operation_id.to_owned(),
-                        trigger,
-                        custom_instructions: Some(instructions),
-                        message_id: rerun_message_id,
-                        direction,
-                        model: model.clone(),
-                        deadline,
-                        cancellation: cancellation.clone(),
-                    },
-                )
-                .await?;
-            check_request(deadline, &cancellation)?;
-        }
-        let messages = vec![
-            boundary_message(operation_id),
-            summary_message(operation_id, &raw_summary),
-        ];
+        let result = post_decision.result_override.unwrap_or(candidate);
+        let mut messages = Vec::with_capacity(1 + result.summary_messages.len());
+        messages.push(result.boundary_marker.clone());
+        messages.extend(result.summary_messages.iter().cloned());
         for attempt in 0..=COMMIT_RETRIES {
             // 正常回合可能在摘要生成期间继续追加消息；用最新修订重试替换已选定的区间。
             let current = self.session_messages(session_id).await?;
@@ -266,7 +254,7 @@ impl Compact {
         Ok(CompactionCommitted {
             revision: committed.revision,
             operation_id: operation_id.to_owned(),
-            summary_text: raw_summary,
+            summary_text: result.raw_summary,
         })
     }
 

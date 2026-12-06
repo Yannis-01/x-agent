@@ -27,6 +27,8 @@ pub struct PreCompactPayload {
 pub struct PreCompactDecision {
     pub action: DecisionAction,
     pub custom_instructions_override: Option<String>,
+    /// 直接作为压缩结果使用的内容：给出后不再调用压缩引擎。
+    pub provided_result: Option<CompactionResult>,
 }
 
 /// `post/compact` 的载荷。引擎返回候选后、校验及提交前，经 `waterfall` 分发。
@@ -44,7 +46,8 @@ pub struct PostCompactPayload {
 #[derive(Clone, Debug)]
 pub struct PostCompactDecision {
     pub action: DecisionAction,
-    pub custom_instructions_override: Option<String>,
+    /// 替换候选结果：给出后用这份结果落库。
+    pub result_override: Option<CompactionResult>,
 }
 
 /// 压缩终态通知里的清理原因。
