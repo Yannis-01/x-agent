@@ -88,15 +88,6 @@ pub enum CallEvent {
     Ended,
 }
 
-/// 测试为一个调用指定的结局，在放行之后生效。
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum CallOutcome {
-    /// 工具执行成功，返回给定的文字。
-    Completed(String),
-    /// 工具执行失败，说明为给定的文字。
-    Failed(String),
-}
-
 /// 替身默认给出的成功文字：工具名加上调用标识。
 fn default_text(call: &CallRecord) -> String {
     format!("{}:{}", call.name, call.id)
@@ -117,14 +108,18 @@ struct State {
     events: Mutex<Vec<(String, CallEvent)>>,
     /// 每个调用各自的放行信号，按调用标识索引。
     gates: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
-    /// 测试为每个调用指定的结局，按调用标识索引；没有指定的调用成功并返回默认文字。
-    outcomes: Mutex<BTreeMap<String, CallOutcome>>,
+    /// 测试为每个调用指定的失败说明，按调用标识索引；没有指定的调用成功并返回默认文字。
+    failures: Mutex<BTreeMap<String, String>>,
     /// 测试指定在准备阶段就被拒绝的调用，按调用标识索引，值是拒绝原因。
     rejected: Mutex<BTreeMap<String, String>>,
     /// 为真时 `prepare` 整体返回“运行时不可用”，模拟服务调用出错。
     unavailable: AtomicBool,
     /// 为真时 `execution_mode` 对所有调用返回错误，模拟模式查询出错。
     mode_query_fails: AtomicBool,
+    /// 被停住的准备，按调用标识索引；为真表示这次准备停在“已记录、尚未返回”处。
+    preparation_holds: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    /// 停住的准备等待的继续信号，按调用标识索引。
+    preparation_resumes: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 /// 工具运行时替身；克隆共享同一份状态。
@@ -147,10 +142,12 @@ impl FakeToolRuntime {
             state: Arc::new(State {
                 events: Mutex::new(Vec::new()),
                 gates: Mutex::new(BTreeMap::new()),
-                outcomes: Mutex::new(BTreeMap::new()),
+                failures: Mutex::new(BTreeMap::new()),
                 rejected: Mutex::new(BTreeMap::new()),
                 unavailable: AtomicBool::new(false),
                 mode_query_fails: AtomicBool::new(false),
+                preparation_holds: Mutex::new(BTreeMap::new()),
+                preparation_resumes: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -198,13 +195,13 @@ impl FakeToolRuntime {
             .insert(id.to_owned(), reason.to_owned());
     }
 
-    /// 为一个调用指定放行之后的结局；没有指定的调用成功并返回默认文字。
-    pub fn set_outcome(&self, id: &str, outcome: CallOutcome) {
+    /// 让一个调用在放行之后执行失败，说明由测试指定；没有指定的调用成功并返回默认文字。
+    pub fn fail_call(&self, id: &str, detail: &str) {
         self.state
-            .outcomes
+            .failures
             .lock()
             .unwrap()
-            .insert(id.to_owned(), outcome);
+            .insert(id.to_owned(), detail.to_owned());
     }
 
     /// 让之后的 `prepare` 整体返回“运行时不可用”。
@@ -215,6 +212,57 @@ impl FakeToolRuntime {
     /// 让之后所有调用的 `execution_mode` 返回错误。
     pub fn fail_mode_query(&self) {
         self.state.mode_query_fails.store(true, Ordering::SeqCst);
+    }
+
+    /// 让一个调用的准备停在“已记录、尚未返回”处，直到测试放行这次准备。
+    ///
+    /// 用来稳定地制造“调用已经准备好、还没有开始执行”的时点：此时另一个调用可以已经
+    /// 准备好，而整批还没有开始执行。
+    pub fn hold_preparation(&self, id: &str) {
+        self.preparation_gate(id).store(true, Ordering::SeqCst);
+    }
+
+    /// 放行一次被停住的准备。
+    pub fn resume_preparation(&self, id: &str) {
+        self.preparation_gate(id).store(false, Ordering::SeqCst);
+        self.preparation_signal(id).notify_one();
+    }
+
+    /// 取一个调用“准备是否被停住”的标记；该调用还没有标记时新建一个。
+    fn preparation_gate(&self, id: &str) -> Arc<AtomicBool> {
+        Arc::clone(
+            self.state
+                .preparation_holds
+                .lock()
+                .unwrap()
+                .entry(id.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// 取一个调用“准备可以继续”的信号；该调用还没有信号时新建一个。
+    fn preparation_signal(&self, id: &str) -> Arc<tokio::sync::Notify> {
+        Arc::clone(
+            self.state
+                .preparation_resumes
+                .lock()
+                .unwrap()
+                .entry(id.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// 一次准备被停住时，等到测试放行它。
+    async fn wait_for_preparation_resume(&self, id: &str) {
+        let signal = self.preparation_signal(id);
+        loop {
+            // 先重新读取标记再等待：放行发生在读取之后时，通知不会丢失。
+            let notified = signal.notified();
+            if !self.preparation_gate(id).load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// 取一个调用的放行信号；该调用还没有信号时新建一个。
@@ -347,12 +395,9 @@ impl FakeToolRuntime {
 
     /// 测试为这个调用指定的结局；没有指定时成功并返回默认文字。
     fn configured_outcome(&self, call: &CallRecord) -> Result<ToolOutcome, ToolRuntimeError> {
-        match self.state.outcomes.lock().unwrap().get(&call.id).cloned() {
+        match self.state.failures.lock().unwrap().get(&call.id).cloned() {
             None => Ok(ToolOutcome::Completed(ToolResult::text(default_text(call)))),
-            Some(CallOutcome::Completed(text)) => {
-                Ok(ToolOutcome::Completed(ToolResult::text(text)))
-            }
-            Some(CallOutcome::Failed(text)) => Err(ToolRuntimeError::Execution { detail: text }),
+            Some(detail) => Err(ToolRuntimeError::Execution { detail }),
         }
     }
 }
@@ -374,6 +419,10 @@ impl ToolGateway for FakeToolRuntime {
                 arguments: call.arguments.clone(),
             };
             self.record(&record.id, CallEvent::Prepared);
+            // 测试可以停住这次准备，制造“已经准备好、还没有交给 Loop”的时点。
+            if self.preparation_gate(&record.id).load(Ordering::SeqCst) {
+                self.wait_for_preparation_resume(&record.id).await;
+            }
             let rejection = self.state.rejected.lock().unwrap().get(&record.id).cloned();
             if let Some(reason) = rejection {
                 return Ok(ToolPreparation::Finished(invocation_result(
