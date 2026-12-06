@@ -28,7 +28,9 @@ fn broadcast_is_strictly_ordered_by_sequence() {
 }
 
 #[test]
-fn streaming_events_route_to_session_channel_only() {
+fn streaming_events_broadcast_with_notifications() {
+    // /event 契约从来没有 sessionId 定向通道：分片流与通知同走全局广播，
+    // 由实例级流按 directory 过滤、客户端按 sessionID 软分流。
     let bus = EventBus::new(Default::default()).expect("bus");
     let mut broadcast_rx = bus.subscribe();
     let mut streaming_rx = bus.subscribe_streaming("s1");
@@ -38,13 +40,13 @@ fn streaming_events_route_to_session_channel_only() {
         serde_json::json!({ "text": "a", "directory": "/repo" }),
     ))
     .expect("append");
-    let event = streaming_rx.blocking_recv().expect("streaming event");
+    let event = broadcast_rx.blocking_recv().expect("broadcast event");
     assert_eq!(event.event_type, "message.part.delta");
-    assert!(broadcast_rx.try_recv().is_err(), "流式增量不得进入全局广播");
+    assert!(streaming_rx.try_recv().is_err(), "定向通道不再承载分片流");
 }
 
 #[test]
-fn missing_directory_broadcasts_even_streaming_events() {
+fn events_without_directory_broadcast_too() {
     let bus = EventBus::new(Default::default()).expect("bus");
     let mut global = bus.subscribe();
     let mut session = bus.subscribe_streaming("s1");
