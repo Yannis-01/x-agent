@@ -22,7 +22,7 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, Ordering},
 };
-use tool_services::FakeToolRuntime;
+use tool_services::{CallEvent, FakeToolRuntime};
 
 /// 等待工具运行时的最长时间；超过它说明被测行为没有发生，测试失败而不是挂住。
 const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1156,4 +1156,147 @@ async fn sdv_a_call_cancelled_before_it_starts_is_reported_as_cancelled() {
         [ToolResult::Cancelled, ToolResult::Cancelled],
         "a call that the tool runtime reports as cancelled before it started is cancelled, not rejected"
     );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回三个必须独占执行的调用，三个调用都不放行。
+/// 2. 确认放行前只有第一个调用被准备和开始。
+/// 3. 放行第一个调用，确认第二个调用是在第一个调用结束之后才开始准备的。
+#[tokio::test]
+async fn sdv_a_batch_of_only_exclusive_calls_is_prepared_one_at_a_time() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(
+            vec![("a", "solo"), ("b", "solo"), ("c", "solo")],
+            seen.clone(),
+        ),
+    )
+    .await;
+    let (_handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    assert_eq!(
+        fake.prepared_ids(),
+        ["a"],
+        "a batch of only exclusive calls is prepared one call at a time"
+    );
+    assert_eq!(fake.started_ids(), ["a"]);
+
+    fake.release("a");
+    wait_started(&fake, 2).await;
+    let events = fake.events();
+    let first_ended = position(&events, "a", CallEvent::Ended);
+    let second_prepared = position(&events, "b", CallEvent::Prepared);
+    assert!(
+        first_ended < second_prepared,
+        "the second call is prepared only after the first has ended: {events:?}"
+    );
+    assert_eq!(fake.prepared_ids(), ["a", "b"]);
+    assert_eq!(fake.ended_ids(), ["a"]);
+
+    fake.release("b");
+    wait_started(&fake, 3).await;
+    fake.release("c");
+    let results = running.results();
+    let report = running.report().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        results.turns()[0],
+        [
+            ToolResult::Completed("solo:a".into()),
+            ToolResult::Completed("solo:b".into()),
+            ToolResult::Completed("solo:c".into())
+        ]
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型只返回一个必须独占执行的调用，第二次请求返回最终答复。
+/// 2. 确认运行完成，第一轮的工具结果是这个调用的结果，工具调用用量为 1。
+#[tokio::test]
+async fn sdv_a_single_exclusive_call_runs_and_returns_its_result() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "solo")], seen.clone()),
+    )
+    .await;
+    let (_handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    fake.release("a");
+    let results = running.results();
+    let report = running.report().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(results.turns()[0], [ToolResult::Completed("solo:a".into())]);
+    assert_eq!(report.usage.tool_calls, 1);
+    assert_eq!(
+        report.turns.len(),
+        2,
+        "the run continues with a second request"
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回三个调用，最后一个必须独占执行；替身让第一个调用在准备时直接被拒绝。
+/// 2. 确认放行前只有第二个调用开始，第一个调用不参与判定。
+/// 3. 放行第二个调用，确认最后一个调用在第二个调用结束之前没有开始。
+#[tokio::test]
+async fn sdv_a_rejected_first_call_does_not_hide_an_exclusive_call_later_in_the_batch() {
+    let seen = SeenResults::default();
+    let fake = FakeToolRuntime::new();
+    fake.reject_during_preparation("a", "denied by the test");
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        fake,
+        tool_then_answer(
+            vec![("a", "fast"), ("b", "fast"), ("c", "solo")],
+            seen.clone(),
+        ),
+    )
+    .await;
+    let (_handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    assert_eq!(
+        fake.started_ids(),
+        ["b"],
+        "the rejected call never runs, and the batch stays sequential"
+    );
+
+    fake.release("b");
+    wait_started(&fake, 2).await;
+    assert_eq!(fake.started_ids(), ["b", "c"]);
+    assert_eq!(
+        fake.ended_ids(),
+        ["b"],
+        "the exclusive call starts only after the previous call has ended"
+    );
+
+    fake.release("c");
+    let results = running.results();
+    let report = running.report().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        results.turns()[0],
+        [
+            ToolResult::Rejected("denied by the test".into()),
+            ToolResult::Completed("fast:b".into()),
+            ToolResult::Completed("solo:c".into())
+        ]
+    );
+}
+
+/// 返回某个调用的某种经过在事件日志里的位置；日志里没有这个经过时让测试失败。
+fn position(events: &[(String, CallEvent)], id: &str, event: CallEvent) -> usize {
+    events
+        .iter()
+        .position(|(seen, kind)| seen == id && *kind == event)
+        .unwrap_or_else(|| panic!("no {event:?} event for call {id} in {events:?}"))
 }
