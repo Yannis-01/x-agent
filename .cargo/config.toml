@@ -4,7 +4,7 @@ dev = ["run", "-p", "codeagent-dev-launcher", "--"]
 
 [target.x86_64-pc-windows-msvc]
 rustflags = [
-    "-C", "link-arg=/STACK:2097152",
+    "-C", "link-arg=/STACK:8388608",
 ]
 
 [build]
