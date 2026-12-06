@@ -329,7 +329,10 @@ fn resolve_mode(spec: ToolSpec, arguments: &serde_json::Value) -> ToolExecutionM
 
 /// 按工具名找到替身提供的工具。
 fn tool_spec(name: &ToolName) -> Option<ToolSpec> {
-    TOOLS.iter().copied().find(|tool| tool.name == name.as_str())
+    TOOLS
+        .iter()
+        .copied()
+        .find(|tool| tool.name == name.as_str())
 }
 
 /// 由一次调用记录构造契约里的工具调用。
@@ -386,7 +389,9 @@ fn tool_info(call: &CallRecord) -> Arc<ToolInfo> {
 
 impl FakeToolRuntime {
     /// 运行已取消时返回取消结局；与真实运行时一致，已取消时工具体不会执行。
-    fn cancelled_outcome(request: &core_contracts::CallContext) -> Option<Result<ToolOutcome, ToolRuntimeError>> {
+    fn cancelled_outcome(
+        request: &core_contracts::CallContext,
+    ) -> Option<Result<ToolOutcome, ToolRuntimeError>> {
         request
             .cancellation_token
             .is_cancelled()
@@ -455,9 +460,7 @@ impl ToolGateway for FakeToolRuntime {
                 call: record,
                 invoked: Arc::new(AtomicBool::new(false)),
             };
-            Ok(ToolPreparation::Ready(ToolPreparedCall::new(
-                data, binding,
-            )))
+            Ok(ToolPreparation::Ready(ToolPreparedCall::new(data, binding)))
         })
     }
 
@@ -562,10 +565,7 @@ impl ToolCatalog for FakeToolRuntime {
 }
 
 impl ToolRuntimeBackend for FakeToolRuntime {
-    fn drain_registration<'a>(
-        &'a self,
-        _: &'a ToolRegistration,
-    ) -> ToolRuntimeFuture<'a, ()> {
+    fn drain_registration<'a>(&'a self, _: &'a ToolRegistration) -> ToolRuntimeFuture<'a, ()> {
         unreachable!("the agent loop never drains a registration")
     }
 
@@ -576,10 +576,7 @@ impl ToolRuntimeBackend for FakeToolRuntime {
         unreachable!("the agent loop never registers a guard")
     }
 
-    fn unregister_guard(
-        &self,
-        _: &ToolGuardRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
+    fn unregister_guard(&self, _: &ToolGuardRegistration) -> Result<bool, ToolRuntimeError> {
         unreachable!("the agent loop never unregisters a guard")
     }
 
@@ -590,10 +587,7 @@ impl ToolRuntimeBackend for FakeToolRuntime {
         unreachable!("the agent loop never registers an after policy")
     }
 
-    fn unregister_after(
-        &self,
-        _: &ToolAfterRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
+    fn unregister_after(&self, _: &ToolAfterRegistration) -> Result<bool, ToolRuntimeError> {
         unreachable!("the agent loop never unregisters an after policy")
     }
 
@@ -636,17 +630,11 @@ impl ToolRuntimeBackend for FakeToolRuntime {
         unreachable!("the agent loop never drains an execution extension")
     }
 
-    fn register_ask(
-        &self,
-        _: ToolAskBinding,
-    ) -> Result<ToolAskRegistration, ToolRuntimeError> {
+    fn register_ask(&self, _: ToolAskBinding) -> Result<ToolAskRegistration, ToolRuntimeError> {
         unreachable!("the agent loop never registers an ask handler")
     }
 
-    fn unregister_ask(
-        &self,
-        _: &ToolAskRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
+    fn unregister_ask(&self, _: &ToolAskRegistration) -> Result<bool, ToolRuntimeError> {
         unreachable!("the agent loop never unregisters an ask handler")
     }
 
@@ -657,10 +645,7 @@ impl ToolRuntimeBackend for FakeToolRuntime {
         unreachable!("the agent loop never registers a before policy")
     }
 
-    fn unregister_before(
-        &self,
-        _: &ToolBeforeRegistration,
-    ) -> Result<bool, ToolRuntimeError> {
+    fn unregister_before(&self, _: &ToolBeforeRegistration) -> Result<bool, ToolRuntimeError> {
         unreachable!("the agent loop never unregisters a before policy")
     }
 }

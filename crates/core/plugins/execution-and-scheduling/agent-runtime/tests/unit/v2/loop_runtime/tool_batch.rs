@@ -48,7 +48,10 @@ fn ut_settled_calls_do_not_affect_the_mode() {
 
 #[test]
 fn ut_a_failed_mode_query_is_treated_as_exclusive() {
-    let batch = vec![runnable(CallEffect::Parallel), runnable(CallEffect::Unknown)];
+    let batch = vec![
+        runnable(CallEffect::Parallel),
+        runnable(CallEffect::Unknown),
+    ];
     assert_eq!(batch_mode(&batch), BatchMode::Sequential);
 }
 
@@ -60,7 +63,11 @@ fn ut_results_are_ordered_by_slot() {
     slots.put(1, "second".to_owned());
     assert_eq!(
         slots.collect_in_call_order(),
-        Some(vec!["first".to_owned(), "second".to_owned(), "third".to_owned()])
+        Some(vec![
+            "first".to_owned(),
+            "second".to_owned(),
+            "third".to_owned()
+        ])
     );
 }
 

@@ -93,7 +93,9 @@ impl LoopEngine {
         index: usize,
         call: &ToolCallRef<'_>,
     ) -> Option<PreparedSlot<ToolPreparedCall>> {
-        let slot = self.prepare_tool(ctx, call.id, call.name, call.input).await?;
+        let slot = self
+            .prepare_tool(ctx, call.id, call.name, call.input)
+            .await?;
         if let PreparedSlot::Settled(result) = &slot {
             slots.put(index, result.clone());
         }
@@ -183,11 +185,12 @@ impl LoopEngine {
                 PreparedSlot::Settled(_) => None,
             })
             .collect();
-        let executed: Vec<(usize, ToolResult)> =
-            futures_util::future::join_all(running.into_iter().map(|(index, call)| async move {
-                (index, self.invoke_tool(call).await)
-            }))
-            .await;
+        let executed: Vec<(usize, ToolResult)> = futures_util::future::join_all(
+            running
+                .into_iter()
+                .map(|(index, call)| async move { (index, self.invoke_tool(call).await) }),
+        )
+        .await;
         for (index, result) in executed {
             slots.put(index, result);
         }
@@ -210,7 +213,9 @@ fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
         .tool_calls
         .iter()
         .map(|block| match block {
-            ContentBlock::ToolUse { id, name, input, .. } => ToolCallRef { id, name, input },
+            ContentBlock::ToolUse {
+                id, name, input, ..
+            } => ToolCallRef { id, name, input },
             _ => unreachable!("tool calls only contain ToolUse blocks"),
         })
         .collect()

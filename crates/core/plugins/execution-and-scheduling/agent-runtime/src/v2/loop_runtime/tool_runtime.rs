@@ -12,8 +12,8 @@ use core_contracts::{AgentId, CallContext, RequestId, SubjectId, ToolCallId, Tra
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionMode,
-    ToolExecutionState, ToolGateway, ToolInvocationResult, ToolName, ToolOutcome,
-    ToolPreparation, ToolPreparedCall, ToolRuntimeError, ToolRuntimeService,
+    ToolExecutionState, ToolGateway, ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation,
+    ToolPreparedCall, ToolRuntimeError, ToolRuntimeService,
 };
 
 /// 单个工具调用的最长等待；Run 的取消令牌仍然是更高优先级的停止信号。
@@ -97,11 +97,7 @@ impl LoopEngine {
     /// 读取一个待执行调用的执行方式；查询出错时按必须独占执行处理。
     ///
     /// 查询出错不代表调用被拒绝：它沿用已有的准备凭据照常执行，只是不与其他调用同时执行。
-    fn call_effect(
-        &self,
-        access: &ToolRuntimeAccess,
-        prepared: &ToolPreparedCall,
-    ) -> CallEffect {
+    fn call_effect(&self, access: &ToolRuntimeAccess, prepared: &ToolPreparedCall) -> CallEffect {
         let query = access
             .service
             .call(|service, _| service.execution_mode(prepared));
