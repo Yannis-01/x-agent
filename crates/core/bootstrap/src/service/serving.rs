@@ -786,6 +786,9 @@ impl LocalService {
         stop: impl Future<Output = ()> + Send + 'static,
         start_scheduler: Option<LaunchScheduler>,
     ) -> io::Result<()> {
+        // 权限插件和审批插件依赖模型服务。所有运行入口都在模型服务发布之后才走到这里，
+        // 在这里挂载它们各自只启动一次，挂载时取得的服务实例之后一直有效。
+        super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
         let snapshots = self.snapshot_capture()?;

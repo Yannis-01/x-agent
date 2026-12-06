@@ -299,12 +299,16 @@ pub(super) async fn mount(
             .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
             .await?,
     );
-    mount_permissions(runtime, state).await
+    Ok(())
 }
 
 /// 加载权限插件和审批插件：SDK 的权限接口、工具执行前的权限判断和"始终允许"都由它们提供。
 /// 权限插件先加载，审批插件启动时会使用它发布的服务。
-async fn mount_permissions(
+///
+/// 两个插件都把模型服务声明为依赖，模型服务发布后会重启并重新发布服务，连带依赖它们的审批插件
+/// 再次重启。服务入口在模型服务发布之后再调用这里，它们各自只启动一次；挂载时取得的服务实例
+/// 也就是之后一直有效的实例。
+pub(super) async fn mount_permissions(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {

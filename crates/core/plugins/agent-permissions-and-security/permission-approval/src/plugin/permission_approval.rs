@@ -118,6 +118,8 @@ impl Plugin for PermissionApprovalPlugin {
     /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
     /// 权限插件的会话权限服务和规则编辑服务也是可选依赖：声明后，插件启动时它们如果已挂载就一定能取到，
     /// “始终允许”的两种授权处理器依赖这两个服务。
+    /// 模型服务不声明为依赖：审批插件启动时不使用它，风险解释在调用时才查找；声明会让插件在模型服务
+    /// 发布后无故重启，内存里的待审批请求随之丢失。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         use configuration_and_feature_flags_contracts::services::{
             ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
@@ -126,8 +128,6 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
-            .optional::<model_access_contracts::services::ModelProviderService>()
-            .optional::<model_access_contracts::LlmRuntimeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
     }
