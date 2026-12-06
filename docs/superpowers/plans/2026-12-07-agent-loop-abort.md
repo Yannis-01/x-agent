@@ -81,12 +81,13 @@ git pull --ff-only
 git switch -c feat/loop-status-event
 ```
 
-- [ ] **Step 2: 写失败的测试。** 在 `tests/execution_and_scheduling.rs` 末尾追加，并在文件顶部的 `use` 区补一行导入：
+- [ ] **Step 2: 写失败的测试。** 在 `tests/execution_and_scheduling.rs` 末尾追加，并在文件顶部的 `use` 区补两行导入（`NAME` 是 `Event` trait 的关联常量，测试里必须把 trait 引入作用域）：
 
 ```rust
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStatusEvent, LoopStatusNotification,
 };
+use cordis_rs::Event;
 ```
 
 ```rust
