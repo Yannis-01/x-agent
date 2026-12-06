@@ -51,10 +51,7 @@ impl LoopEngine {
         let Some((first, rest)) = calls.split_first() else {
             return Vec::new();
         };
-        // 第一个调用的服务调用出错：宿主上下文已失效或服务已撤下，本轮每个调用都无法
-        // 再取得结果。
-        let Some(first) = self.prepare_slot(ctx, &mut slots, 0, first).await else {
-            fill_from(&mut slots, 0, unavailable_result());
+        let Preparation::Ready(first) = self.prepare_slot(ctx, &mut slots, 0, first).await else {
             return collected(slots);
         };
         if first.requires_sequential() {
@@ -64,18 +61,8 @@ impl LoopEngine {
         // 第一个调用可以与其他调用同时执行，或者已经有结果：把其余调用也准备出来，
         // 这样后面出现的独占调用也能让整批改为逐个执行。
         let mut batch = vec![first];
-        for (offset, call) in rest.iter().enumerate() {
-            let index = offset + 1;
-            let slot = match self.prepare_slot(ctx, &mut slots, index, call).await {
-                Some(slot) => slot,
-                // 服务调用出错：宿主上下文已失效或服务已撤下，后面的调用都无法再取得
-                // 结果，不再尝试准备它们。已经准备好的调用照常结算。
-                None => {
-                    fill_from(&mut slots, index, unavailable_result());
-                    break;
-                }
-            };
-            batch.push(slot);
+        if !self.prepare_rest(ctx, &mut slots, rest, &mut batch).await {
+            return collected(slots);
         }
         match batch_mode(&batch) {
             // 这一批里已经准备好的调用按调用顺序逐个执行；没有需要再准备的调用。
@@ -85,24 +72,47 @@ impl LoopEngine {
         collected(slots)
     }
 
-    /// 准备一个调用并把已有结果写进它的槽位；返回它是否等待执行。
+    /// 按调用顺序准备第一个调用之外的全部调用，把准备结果追加到 `batch`。
     ///
-    /// 服务调用本身出错时返回 `None`：调用方的宿主上下文已经失效，或者工具运行时服务
-    /// 已经被撤下。
+    /// 返回是否全部准备完成。服务调用本身出错时，从出错的那一个调用起剩余的调用都
+    /// 记为不可用，不再准备后面的调用，这时返回假。
+    async fn prepare_rest(
+        &self,
+        ctx: &LoopContext,
+        slots: &mut ResultSlots<ToolResult>,
+        rest: &[ToolCallRef<'_>],
+        batch: &mut Vec<PreparedSlot<ToolPreparedCall>>,
+    ) -> bool {
+        for (offset, call) in rest.iter().enumerate() {
+            let index = offset + 1;
+            match self.prepare_slot(ctx, slots, index, call).await {
+                Preparation::Ready(slot) => batch.push(slot),
+                Preparation::Unavailable => return false,
+            }
+        }
+        true
+    }
+
+    /// 准备一个调用。调用如果已经有结果，把结果写进它的槽位。
+    ///
+    /// 服务调用本身出错时，这个调用和它后面的调用都无法再取得结果：从这个调用的槽位
+    /// 起都记为不可用，并返回 [`Preparation::Unavailable`]，调用方不再准备后面的调用。
     async fn prepare_slot(
         &self,
         ctx: &LoopContext,
         slots: &mut ResultSlots<ToolResult>,
         index: usize,
         call: &ToolCallRef<'_>,
-    ) -> Option<PreparedSlot<ToolPreparedCall>> {
-        let slot = self
-            .prepare_tool(ctx, call.id, call.name, call.input)
-            .await?;
+    ) -> Preparation {
+        let slot = self.prepare_tool(ctx, call.id, call.name, call.input).await;
+        let Some(slot) = slot else {
+            fill_from(slots, index, unavailable_result());
+            return Preparation::Unavailable;
+        };
         if let PreparedSlot::Settled(result) = &slot {
             slots.put(index, result.clone());
         }
-        Some(slot)
+        Preparation::Ready(slot)
     }
 
     /// 逐个执行本轮的调用：轮到每个调用时才准备它，准备后立即执行。
@@ -125,14 +135,8 @@ impl LoopEngine {
                 fill_from(slots, index, ToolResult::Cancelled);
                 return;
             }
-            let slot = match self.prepare_slot(ctx, slots, index, call).await {
-                Some(slot) => slot,
-                // 服务调用出错：宿主上下文已失效或服务已撤下，这个调用和它后面的调用
-                // 都无法再取得结果，不再尝试准备它们。
-                None => {
-                    fill_from(slots, index, unavailable_result());
-                    return;
-                }
+            let Preparation::Ready(slot) = self.prepare_slot(ctx, slots, index, call).await else {
+                return;
             };
             self.run_prepared_in_order(slots, index, &[slot]).await;
         }
@@ -209,6 +213,15 @@ struct ToolCallRef<'a> {
     name: &'a str,
     /// 模型给出的调用参数。
     input: &'a serde_json::Value,
+}
+
+/// 准备一个调用的结局。
+enum Preparation {
+    /// 准备成功。调用如果已经有结果，它的结果已经写进了槽位。
+    Ready(PreparedSlot<ToolPreparedCall>),
+    /// 服务调用本身出错：宿主上下文已失效，或者工具运行时服务已被撤下。从这个调用起
+    /// 的槽位都已经记为不可用，本轮后面的调用不再准备。
+    Unavailable,
 }
 
 /// 按调用顺序取出本轮的工具调用。
