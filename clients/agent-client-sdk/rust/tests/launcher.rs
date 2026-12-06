@@ -481,6 +481,7 @@ async fn child_stderr_is_drained_and_forwarded_only_on_request() {
         let directory = tempfile::tempdir().unwrap();
         let mut options = shell_options(
             r#"
+            echo "$$" > "$MARKERS/pid.tmp" && mv "$MARKERS/pid.tmp" "$MARKERS/pid"
             printf '\036KERNEL\036kernel-notice\n' >&2
             echo '{"type":"codeagent.server.ready","base_url":"http://127.0.0.1:1","auth":{"token":"fixture"}}'
             while [ ! -f "$MARKERS/go" ]; do sleep 0.01; done
@@ -494,9 +495,31 @@ async fn child_stderr_is_drained_and_forwarded_only_on_request() {
             .env
             .insert("MARKERS".into(), directory.path().into());
         if mode == "forward" {
-            options.forward_stderr = true;
+            options = options.with_forward_stderr(true);
         }
+        let early_pid = if mode == "early-forward" {
+            start_early_spawn(options.clone().with_forward_stderr(true));
+            Some(
+                tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                    loop {
+                        if let Ok(pid) = std::fs::read_to_string(directory.path().join("pid")) {
+                            break pid.trim().parse::<u32>().unwrap();
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                    }
+                })
+                .await
+                .unwrap(),
+            )
+        } else {
+            None
+        };
         let server = create_code_agent_server(options).await.unwrap();
+        assert_ne!(
+            early_pid,
+            Some(server.ready().pid),
+            "reused a noisy prelaunch"
+        );
         std::fs::write(directory.path().join("go"), []).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             while !directory.path().join("done").exists() {
@@ -508,7 +531,7 @@ async fn child_stderr_is_drained_and_forwarded_only_on_request() {
         server.close().await.unwrap();
         return;
     }
-    for mode in ["default", "forward"] {
+    for mode in ["default", "forward", "early-forward"] {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
@@ -524,6 +547,8 @@ async fn child_stderr_is_drained_and_forwarded_only_on_request() {
         );
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(stderr.contains("child-log-after-ready"), mode == "forward");
-        assert_eq!(stderr.contains("kernel-notice"), mode == "forward");
+        if mode != "early-forward" {
+            assert_eq!(stderr.contains("kernel-notice"), mode == "forward");
+        }
     }
 }

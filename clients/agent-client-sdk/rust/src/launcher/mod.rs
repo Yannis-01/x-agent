@@ -65,9 +65,6 @@ pub struct ServerOptions {
     pub timeout_ms: Option<u64>,
     pub skip_safe_check: bool,
     pub process_monitoring_enabled: bool,
-    /// Mirror child stderr to the parent terminal. Defaults to false.
-    /// When enabled, only kernel notifications are forwarded before readiness.
-    pub forward_stderr: bool,
     pub on_log: Option<Logger>,
     pub settings_path: Option<PathBuf>,
     pub directory: Option<Directory>,
@@ -77,6 +74,26 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
+    const FORWARD_STDERR_ENV: &str = "CODEAGENT3_SDK_FORWARD_STDERR";
+
+    /// Enable forwarding child stderr after readiness (kernel notifications only before readiness).
+    /// Defaults to false. Only this launch's explicit environment is consulted.
+    pub fn with_forward_stderr(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.env.insert(Self::FORWARD_STDERR_ENV.into(), "1".into());
+        } else {
+            self.env
+                .remove(std::ffi::OsStr::new(Self::FORWARD_STDERR_ENV));
+        }
+        self
+    }
+
+    fn forwards_stderr(&self) -> bool {
+        self.env
+            .get(std::ffi::OsStr::new(Self::FORWARD_STDERR_ENV))
+            .is_some_and(|value| value == "1")
+    }
+
     pub fn with_credentials(
         mut self,
         app_id: impl Into<String>,
@@ -101,7 +118,6 @@ impl ServerOptions {
             timeout_ms: None,
             skip_safe_check: false,
             process_monitoring_enabled: true,
-            forward_stderr: false,
             on_log: None,
             settings_path: None,
             directory: None,

@@ -293,7 +293,7 @@ pub(super) async fn start_until(
         stderr,
         tail.clone(),
         ready_flag.clone(),
-        options.forward_stderr,
+        options.forwards_stderr(),
     ));
     let mut running = Running {
         child: Arc::new(tokio::sync::Mutex::new(managed)),
