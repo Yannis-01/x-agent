@@ -275,6 +275,7 @@ pub(super) async fn evaluate(
     input: Arc<ToolInputRewriteInput>,
     runtime: &Context,
     namespace: EventNamespace,
+    routing: EventRouting,
     cancellation_poll: Duration,
     max_depth: usize,
 ) -> Result<Arc<Value>, ToolRuntimeError> {
@@ -289,9 +290,9 @@ pub(super) async fn evaluate(
     let request = ToolInputRewriteRequest::new(input.clone(), assessment.clone());
     let runtime = runtime
         .with_event_namespace(namespace)
+        .map(|runtime| runtime.with_event_routing(routing))
         .map_err(|_| ToolRuntimeError::Unavailable)?;
     let selected = runtime
-        .with_event_routing(EventRouting::Broadcast)
         .events()
         .dispatch::<ToolInputRewriteEvent>(DispatchMode::Waterfall, request)
         .map_err(|_| ToolRuntimeError::Unavailable)?;
