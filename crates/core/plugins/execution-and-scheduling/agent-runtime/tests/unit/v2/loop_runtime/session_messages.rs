@@ -176,6 +176,24 @@ async fn tool_results_are_not_written_without_a_session_service() {
         .expect("没有会话服务时不写入，也不算失败");
 }
 
+/// 终止说明是一条合成的用户消息：会落盘、客户端能收到，并带有 `agentInterrupted` 标记。
+#[test]
+fn interruption_notice_is_a_synthesized_user_message_marked_for_clients() {
+    let message = interruption_message();
+
+    assert!(matches!(message.role, MessageRole::User));
+    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert_eq!(describe(&message), ["text:[Request interrupted by user]"]);
+    assert!(message.synthesized, "it is written by the loop, not typed by the user");
+    assert!(message.is_persist, "the next request after a restart still sees it");
+    assert!(!message.is_mute, "the client receives it");
+    assert_eq!(
+        message.meta.get("agentInterrupted"),
+        Some(&serde_json::json!("user"))
+    );
+    assert!(message.id.0.is_empty(), "the session service assigns the ID");
+}
+
 /// 把工具结果消息的各块转成简写，便于核对内容和种类。
 fn describe_result(message: &Message) -> Vec<String> {
     message

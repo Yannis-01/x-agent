@@ -294,6 +294,9 @@ impl LoopEngine {
                 complete = false;
             }
         }
+        // 放在扩展钩子之后：在钩子里才被受理的中止（见 tests/loop.rs 的
+        // `late_abort_in_finalize_returns_interrupted`）同样要留下终止说明。
+        self.append_interruption_notice(ctx).await;
         ctx.current_turn.summary.finalize_complete = complete;
         ctx.check_final_budget();
         self.record_turn_outcome(ctx);

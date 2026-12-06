@@ -17,6 +17,7 @@ use futures_util::StreamExt;
 use loop_services::{
     TestContext, TestModel, prepared, publish_context, publish_model, publish_sessions, reply,
 };
+use context_management_contracts::session::{MessageBlock, MessageRole};
 use model_access_contracts::inference::{Chunk, ContentBlock, LlmRuntimeApi, MessageContent};
 use std::sync::{
     Arc, Mutex,
@@ -946,7 +947,6 @@ async fn sdv_next_request_receives_tool_results_in_call_order() {
 
 /// 每条会话消息一行简写：角色加上各内容块的种类，便于核对写入顺序。
 fn outline(message: &context_management_contracts::session::Message) -> String {
-    use context_management_contracts::session::MessageBlock;
     let blocks = message
         .content
         .iter()
@@ -1487,5 +1487,70 @@ async fn sdv_abort_does_not_wait_for_a_running_call() {
             CallEvent::Invoked,
             CallEvent::Started
         ]
+    );
+}
+
+/// SDV for `LoopEngine::finalize`
+///
+/// # Brief
+/// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。
+/// 2. 确认会话里先写被取消的工具结果，再写终止说明；该轮记为未成功，运行结果为被中断。
+#[tokio::test]
+async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "solo")], seen),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    handle.abort();
+    let report = tokio::time::timeout(WAIT, running.report())
+        .await
+        .expect("the loop waited for the running call after the abort");
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert!(!report.turns[0].succeeded, "an interrupted turn did not succeed");
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Tool:result:a:true",
+            "User:text",
+        ],
+        "the cancelled result is written first and the notice last"
+    );
+
+    let messages = sessions.appended();
+    let MessageBlock::ToolResult {
+        content,
+        is_error,
+        ..
+    } = &messages[2].content[0]
+    else {
+        panic!("the third message is the tool result of call a");
+    };
+    assert_eq!(is_error, &true);
+    assert_eq!(
+        content,
+        &serde_json::json!(
+            "The tool call was cancelled by the user before it completed. Any partial effects are unknown."
+        )
+    );
+
+    let notice = messages.last().expect("the interruption notice is written");
+    assert!(matches!(notice.role, MessageRole::User));
+    let [MessageBlock::Text(text)] = notice.content.as_slice() else {
+        panic!("the notice is one text block");
+    };
+    assert_eq!(text, "[Request interrupted by user]");
+    assert!(notice.synthesized && notice.is_persist && !notice.is_mute);
+    assert_eq!(
+        notice.meta.get("agentInterrupted"),
+        Some(&serde_json::json!("user"))
     );
 }

@@ -41,6 +41,34 @@ impl LoopEngine {
             ctx.user_input_persisted = true;
         }
     }
+
+    /// 运行被用户中止时，在轮次结算开始处把终止说明写进会话。
+    ///
+    /// 没有会话服务时什么也不做。写入失败记为结算阶段的错误，运行照常结束。
+    pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
+        let interrupted = ctx.stop.lock().unwrap().interrupted();
+        if !interrupted {
+            return;
+        }
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let sessions = match session_service(plugin_ctx) {
+            Ok(sessions) => sessions,
+            Err((reason, error)) => {
+                let message = format!("the interruption notice was not written: {error}");
+                ctx.record_error(ErrorPhase::Finalize, reason, message);
+                return;
+            }
+        };
+        let Some(sessions) = sessions else {
+            return;
+        };
+        if let Err(error) = append_message(&sessions, &ctx.input.session_id, interruption_message()).await {
+            let message = format!("the interruption notice was not written: {error}");
+            ctx.record_error(ErrorPhase::Finalize, LoopErrorReason::HandlerFailed, message);
+        }
+    }
 }
 
 /// 取会话写入服务。服务未发布或未声明时视为不需要写入，返回 `None`。
@@ -170,6 +198,23 @@ fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Messag
 /// 用户输入对应的用户消息，只包含输入正文。
 fn user_message(text: &str) -> Message {
     conversation_message(MessageRole::User, vec![MessageBlock::Text(text.to_owned())])
+}
+
+/// 用户中止一次运行后写进会话的终止说明。
+pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
+
+/// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
+///
+/// 角色是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
+/// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
+pub(super) fn interruption_message() -> Message {
+    let mut message = user_message(INTERRUPTION_NOTICE);
+    message.synthesized = true;
+    message.meta.insert(
+        "agentInterrupted".to_owned(),
+        Value::String("user".to_owned()),
+    );
+    message
 }
 
 #[cfg(test)]

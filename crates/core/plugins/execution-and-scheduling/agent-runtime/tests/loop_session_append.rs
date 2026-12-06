@@ -547,3 +547,44 @@ fn outline_blocks(messages: &[AdapterMessage]) -> Vec<ContentBlock> {
         .cloned()
         .collect()
 }
+
+/// 模型请求一直不返回：它开始后通知测试，然后等待运行被取消。
+fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi + 'static {
+    TestModel(move |_| {
+        let started = started.clone();
+        Ok(prepared(move |call| {
+            futures_util::stream::once(async move {
+                started.notify_one();
+                call.signal.cancelled().await;
+                Chunk::Finish(Err(core_contracts::ErrorCategory::Cancelled.into()))
+            })
+            .boxed()
+        }))
+    })
+}
+
+/// 模型生成期间被中止：没有工具结果，会话里只多一条终止说明。
+#[tokio::test]
+async fn an_abort_during_model_generation_writes_only_the_interruption_notice() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (plugin_ctx, sessions) = loop_with_sessions(waiting_model(started.clone())).await;
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap(),
+    );
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
+    started.notified().await;
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+        .await
+        .expect("the aborted run did not end")
+        .unwrap();
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert!(!report.turns[0].succeeded);
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(outline, ["User:text", "User:text"]);
+}

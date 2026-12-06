@@ -733,6 +733,8 @@ Finalize 负责读取并归档当前 Turn 的 `LoopError`，从 `current_turn` �
 
 Finalize 不负责自动压缩上下文、启动下一次模型请求、启动工具、持久化 Session 或启动下一个 Loop。
 
+**中止后的终止说明。** 运行被用户中止时，Finalize 在扩展的结算钩子返回之后、预算检查之前，向会话追加一条终止说明：角色为用户，内容是 `[Request interrupted by user]`，`synthesized` 为真，`kind` 为对话，落盘，不静音，`meta` 里带 `agentInterrupted`（值为 `user`）。它排在所有工具结果之后；之后如果有排队的新输入，新输入排在它后面。没有会话服务时不写；写入失败记为结算阶段的错误（`HandlerFailed`），运行仍然以“被中断”结束。
+
 Finalize 不完整时默认禁止续推。
 
 ~~~rust
