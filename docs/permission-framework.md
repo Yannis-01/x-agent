@@ -75,7 +75,7 @@ auto 模式的分类器通过 `AutoClassifier` 接入，目前还没有默认实
 `SessionPermissionMode` 是会话权限状态的实现，保存在插件内存里：
 
 ```text
-sessionId（实际键是 subject + workspace + session）
+sessionId（权限记录只按 sessionId 区分，一个会话一个权限模式；其他插件经 permission-contracts 的查询服务槽按 sessionId 读取）
   → 当前模式、模式状态、版本
   → 进入 plan 之前的模式
   → 会话路径缓存（工作目录、原始工作目录、依赖会话信息的白名单路径）

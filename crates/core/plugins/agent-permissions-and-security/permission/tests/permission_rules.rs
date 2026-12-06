@@ -26,7 +26,7 @@ fn evaluation() -> Evaluation {
     Evaluation {
         request: call(),
         session: SessionSnapshot {
-            scope: scope(),
+            session_id: scope().session,
             revision: 0,
             binding: ModeBinding {
                 mode_id: "m".into(),

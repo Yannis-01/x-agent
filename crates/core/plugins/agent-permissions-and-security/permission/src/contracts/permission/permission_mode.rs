@@ -14,8 +14,8 @@ pub struct ModeDescriptor {
 /// Pure state-transition context.
 #[derive(Clone, Debug)]
 pub struct ModeTransition {
-    /// Session scope.
-    pub scope: EvaluationScope,
+    /// 发生切换的会话 ID。
+    pub session_id: String,
     /// Prior mode, if any.
     pub previous_mode: Option<String>,
     /// Whether the prior implementation can be called.

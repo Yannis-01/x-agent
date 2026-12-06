@@ -76,8 +76,7 @@ async fn update(
 
 /// 让权限插件切换这个会话的权限模式，返回它给出的实际生效模式。
 ///
-/// 作用域与工具执行一致：对话运行时以自己的插件标识发起工具调用，这里沿用同一主体，
-/// 切换的才是工具执行读取的那条权限记录。
+/// 会话的权限模式只按 sessionId 记录，这里切换的就是工具执行读取的那条记录。
 async fn switch_permission_mode(
     context: &cordis_plugin_sdk::Context,
     session_id: &SessionId,
@@ -91,8 +90,6 @@ async fn switch_permission_mode(
         .get::<SessionPermissionModeSwitchService>()
         .map_err(|_| ApiError::internal("permission service is unavailable"))?;
     let switch = SessionModeSwitch {
-        subject: tool_caller_subject(),
-        workspace: None,
         session: session_id.to_string(),
         mode,
     };
@@ -103,14 +100,6 @@ async fn switch_permission_mode(
         .await
         .map_err(|_| ApiError::internal("permission service is unavailable"))?
         .map_err(|_| invalid_request("permission_mode was not applied"))
-}
-
-/// 工具执行时调用方使用的主体：对话运行时的插件标识。
-fn tool_caller_subject() -> String {
-    core_plugin_catalog::find("agent_runtime")
-        .expect("agent_runtime is a built-in plugin")
-        .plugin_id
-        .to_owned()
 }
 
 fn invalid_request(message: &str) -> ApiError {

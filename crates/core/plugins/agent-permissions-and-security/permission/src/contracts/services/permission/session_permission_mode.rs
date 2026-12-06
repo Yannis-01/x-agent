@@ -26,15 +26,15 @@ impl ManageSessionPermissionMode for SessionPermissionModeService {
     }
     fn get_session_permission_mode(
         &self,
-        scope: EvaluationScope,
+        session_id: String,
     ) -> PermissionFuture<'_, SessionSnapshot> {
-        self.0.get_session_permission_mode(scope)
+        self.0.get_session_permission_mode(session_id)
     }
     fn restore_session_permission_mode(
         &self,
-        scope: EvaluationScope,
+        session_id: String,
     ) -> PermissionFuture<'_, SessionSnapshot> {
-        self.0.restore_session_permission_mode(scope)
+        self.0.restore_session_permission_mode(session_id)
     }
     fn remove_session_permission_modes(&self, session_id: String) -> PermissionFuture<'_, ()> {
         self.0.remove_session_permission_modes(session_id)
