@@ -428,6 +428,15 @@ impl ToolGateway for FakeToolRuntime {
             if self.preparation_gate(&record.id).load(Ordering::SeqCst) {
                 self.wait_for_preparation_resume(&record.id).await;
             }
+            // 与真实运行时一致：运行已取消时准备直接结束，调用没有启动，工具体不会执行。
+            if let Some(outcome) = Self::cancelled_outcome(context.request()) {
+                return Ok(ToolPreparation::Finished(invocation_result(
+                    &record,
+                    context.access(),
+                    outcome,
+                    ToolExecutionState::NotStarted,
+                )));
+            }
             let rejection = self.state.rejected.lock().unwrap().get(&record.id).cloned();
             if let Some(reason) = rejection {
                 return Ok(ToolPreparation::Finished(invocation_result(

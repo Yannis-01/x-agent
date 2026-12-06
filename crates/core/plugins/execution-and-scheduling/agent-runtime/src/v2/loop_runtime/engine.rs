@@ -57,7 +57,10 @@ impl LoopEngine {
         self
     }
     /// 绑定宿主签发的工具权限域；工具目录查询与调用都按它发起。
-    pub(crate) fn with_tool_authority(mut self, authority: Arc<ToolAuthority>) -> Self {
+    ///
+    /// 与 `with_limits`、`with_extension`、`with_plugin_ctx` 一样是装配入口：组合根用它
+    /// 接入工具权限，集成测试用它构造带工具权限的 Loop 引擎。
+    pub fn with_tool_authority(mut self, authority: Arc<ToolAuthority>) -> Self {
         self.tool_authority = Some(authority);
         self
     }

@@ -6,9 +6,13 @@ mod loop_services;
 mod tool_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    AgentRuntimeService, LoopFactory, LoopHandle,
+};
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
-use cordis_plugin_sdk::{Runtime, ServiceLease};
+use codeagent_plugin_agent_runtime::v2::loop_runtime::LoopEngine;
+use cordis_plugin_sdk::{InjectSpec, Runtime, ServiceLease};
+use core_contracts::CancellationToken;
 use futures_util::StreamExt;
 use loop_services::{
     TestContext, TestModel, prepared, publish_context, publish_model, publish_sessions, reply,
@@ -25,6 +29,26 @@ const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// 一个已取消的工具调用写入会话的文字；`ToolResult::Cancelled` 不带说明，使用固定文字。
 const CANCELLED: &str = "tool call cancelled";
+
+/// 直接运行 Loop 引擎时使用的一次运行输入。
+///
+/// 调用工具需要有效的调用方身份，所以这里必须带上 Agent 标识；经 Runtime 运行时，
+/// Runtime 会从 `AgentOptions` 里填好它。
+fn input() -> LoopInput {
+    LoopInput {
+        runtime_id: "rt".into(),
+        session_id: "s".into(),
+        agent_instance_id: "a".into(),
+        submission_id: "sub".into(),
+        run_id: "r".into(),
+        agent_context: Arc::new(AgentContext {
+            agent_id: AgentId::from("agent"),
+            ..Default::default()
+        }),
+        prompt: Prompt::text("run the tools"),
+        cancellation: CancellationToken::new(),
+    }
+}
 
 /// 记录模型每次请求里收到的工具结果文字，按请求先后和块在请求里的先后排列。
 ///
@@ -175,6 +199,42 @@ async fn runtime_with(
         .unwrap();
     let runtime = context.lease::<AgentRuntimeService>().unwrap();
     (host, runtime, fake, sessions)
+}
+
+/// 装配一个带工具权限的 Loop 引擎，用于需要断言轮次明细的测试。
+///
+/// 直接运行 Loop 引擎拿到的是 `LoopReport`，它带有每一轮的记录（提交的工具调用数、
+/// 单轮的错误）；经 Runtime 运行拿到的是 `RunReport`，没有这些明细。
+///
+/// 返回宿主、Loop 引擎、工具运行时替身和会话替身。宿主和 Fiber 句柄必须由调用方持有到
+/// 测试结束，否则运行上下文会提前关闭。
+async fn engine_with_tools(
+    fake: FakeToolRuntime,
+    model: impl LlmRuntimeApi + 'static,
+) -> (
+    Runtime,
+    LoopEngine,
+    FakeToolRuntime,
+    loop_services::RecordingSessions,
+    cordis_plugin_sdk::FiberHandle,
+) {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_model(&host, model).await;
+    let sessions = publish_sessions(&host).await;
+    tool_services::publish_tools(&host, &fake).await;
+    // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
+    let (plugin_ctx, fiber) = loop_services::loop_context(
+        &host,
+        InjectSpec::none()
+            .require::<model_access_contracts::services::LlmRuntimeService>()
+            .optional::<context_management_contracts::session::service::SessionService>()
+            .optional::<tool_execution_contracts::ToolRuntimeService>(),
+    )
+    .await;
+    let engine = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_tool_authority(Arc::new(tool_execution_contracts::ToolAuthority::new()));
+    (host, engine, fake, sessions, fiber)
 }
 
 /// 会话里的工具结果文字，按写入顺序。
@@ -654,11 +714,6 @@ async fn sdv_abort_during_a_sequential_batch_answers_every_call() {
 /// 1. 模型返回两个可并行工具的调用；把第二个的准备停住，让整批停在“都已准备好”。
 /// 2. 此时中断运行，再放行准备。
 /// 3. 确认两个调用的工具体都没有执行，结果都是已取消。
-// 待裁决：这个时点是本变更新引入的。运行时返回的是“未启动 + 已取消”，而既有的
-// `tool_result` 把未启动调用的任何错误都记为已拒绝，所以实际结果是
-// Rejected("tool call was cancelled")，与本场景期望的 Cancelled 不一致。
-// 上面两条断言（工具体没有执行、每个调用都有结果）成立；裁决后去掉本标记。
-#[ignore = "pending ruling: a prepared call cancelled before it runs is rejected, not cancelled"]
 #[tokio::test]
 async fn sdv_abort_after_preparation_cancels_prepared_calls_without_running_them() {
     let seen = SeenResults::default();
@@ -795,46 +850,53 @@ fn outline(message: &context_management_contracts::session::Message) -> String {
 ///
 /// # Brief
 /// 1. 模型返回两个可并行工具的调用；会话在写入 4 条消息之后拒绝写入。
-/// 2. 确认第二个工具结果没有被写入，本轮在工具执行阶段出错，运行结果为失败。
+/// 2. 确认第二个工具结果没有被写入，本轮在工具执行阶段记为出错，运行结果为失败。
 #[tokio::test]
 async fn sdv_a_failed_result_append_fails_the_tool_phase() {
     let seen = SeenResults::default();
-    let fake = FakeToolRuntime::new();
-    let (_host, runtime, fake, sessions) = runtime_with(
-        fake,
+    let (_host, engine, fake, sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
     // 用户输入、两个工具调用和第一个工具结果先写入，之后拒绝：被拒绝的只会是第二个结果。
     sessions.refuse_appends_after(4);
-    let submission = submit(&runtime).await;
+    let handle = Arc::new(engine.create(input()).unwrap());
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
 
     wait_started(&fake, 2).await;
     fake.release("a");
     fake.release("b");
-    let report = run_report(&runtime, submission).await;
+    let report = task.await.unwrap();
+
     assert_eq!(report.outcome, LoopOutcome::Failed);
     assert_eq!(
         sessions.appended().len(),
         4,
         "the messages written before the failure are kept"
     );
-    assert_eq!(report.errors.len(), 1);
-    assert_eq!(report.errors[0].phase, ErrorPhase::ToolExecution);
-    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
+    let turn = &report.turns[0];
+    assert_eq!(
+        turn.errors.len(),
+        1,
+        "the failed append fails the turn in the tool phase"
+    );
+    assert_eq!(turn.errors[0].phase, ErrorPhase::ToolExecution);
+    assert_eq!(turn.errors[0].reason, LoopErrorReason::HandlerFailed);
 }
 
 /// SDV for `LoopEngine::tool_execution`
 ///
 /// # Brief
-/// 1. 模型返回三个可并行工具的调用：一个失败、一个因取消得到已取消、一个成功。
-/// 2. 确认工具调用用量按调用数量累计，是 3。
+/// 1. 模型返回三个可并行工具的调用：第一个失败，第二个因取消得到已取消，第三个成功。
+/// 2. 确认本轮提交的工具调用数和整个运行的工具调用用量都是 3。
 #[tokio::test]
 async fn sdv_tool_call_counts_follow_the_number_of_calls() {
     let seen = SeenResults::default();
     let fake = FakeToolRuntime::new();
     fake.fail_call("a", "boom");
-    let (_host, runtime, fake, _sessions) = runtime_with(
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
         fake,
         tool_then_answer(
             vec![("a", "fast"), ("b", "fast"), ("c", "fast")],
@@ -842,19 +904,27 @@ async fn sdv_tool_call_counts_follow_the_number_of_calls() {
         ),
     )
     .await;
-    let submission = submit(&runtime).await;
+    let handle = Arc::new(engine.create(input()).unwrap());
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
 
     wait_started(&fake, 3).await;
-    // 第二个调用在执行期间被中断运行取消；其余两个调用各自返回。
+    // 第一个调用返回失败；随后运行被中断，第二个调用因取消结算，第三个调用的工具体不运行。
     fake.release("a");
-    abort(&runtime).await;
+    wait_ended(&fake, 1).await;
+    handle.abort();
     fake.release("b");
     fake.release("c");
-    let report = run_report(&runtime, submission).await;
+    let report = task.await.unwrap();
+
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(
+        report.turns[0].tools_submitted, 3,
+        "the turn counts every call the model asked for"
+    );
+    assert_eq!(
         report.usage.tool_calls, 3,
-        "every call the model asked for is counted, whatever its result"
+        "the run counts every call, whatever its result"
     );
 }
 
@@ -953,5 +1023,42 @@ async fn sdv_a_failed_mode_query_keeps_the_batch_sequential_and_still_runs_the_c
         seen.requests()[1],
         ["fast:a", "fast:b"],
         "the call keeps its own preparation and returns its own result"
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回两个可并行工具的调用；把第二个的准备停住，让第一个调用已经准备好。
+/// 2. 此时中断运行，再放行准备：第二个调用的准备在运行已取消后继续，Tool Runtime
+///    直接给出“调用没有启动、运行已取消”的结果。
+/// 3. 确认第二个调用的结果是已取消，不是已拒绝；它的工具体没有执行。
+#[tokio::test]
+async fn sdv_a_call_cancelled_before_it_starts_is_reported_as_cancelled() {
+    let seen = SeenResults::default();
+    // 第二个调用的准备停在返回之前；整批因此停在“第一个已准备好，第二个准备中”。
+    let fake = FakeToolRuntime::new();
+    fake.hold_preparation("b");
+    let (_host, runtime, fake, sessions) = runtime_with(
+        fake,
+        tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
+    )
+    .await;
+    let submission = submit(&runtime).await;
+
+    wait_for(|| fake.prepared_ids().len() >= 2).await;
+    abort(&runtime).await;
+    fake.resume_preparation("b");
+    run_report(&runtime, submission).await;
+
+    assert_eq!(
+        fake.started_ids(),
+        Vec::<String>::new(),
+        "no call body runs once the run is cancelled"
+    );
+    assert_eq!(
+        session_tool_results(&sessions),
+        [CANCELLED, CANCELLED],
+        "a call that the tool runtime reports as cancelled before it started is cancelled, not rejected"
     );
 }

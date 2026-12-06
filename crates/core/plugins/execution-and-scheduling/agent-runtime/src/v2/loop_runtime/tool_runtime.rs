@@ -200,16 +200,22 @@ fn runtime_error_result(error: ToolRuntimeError) -> ToolResult {
 
 /// 把工具运行时返回的调用结果转成 Loop 的结果。
 ///
-/// 已完成的调用保留它返回的文字，被拒绝的调用保留拒绝原因；运行时报告的错误按调用
-/// 是否已经启动区分：没有启动的按拒绝处理，启动之后的取消按取消结算，其余按失败处理。
+/// 已完成的调用保留它返回的文字，被拒绝的调用保留拒绝原因。运行时报告的错误按下面的
+/// 规则转换，其中取消不看调用是否启动：被取消的调用是被取消的，不是被策略或参数拒绝的。
+///
+/// | 工具体是否启动 | 运行时给出的结果 | Loop 的结果 |
+/// |---|---|---|
+/// | 任意 | 取消 | `Cancelled` |
+/// | 没有启动 | 其他错误 | `Rejected`，文字是错误说明 |
+/// | 已经启动 | 其他错误 | `Failed`，文字是错误说明 |
 fn tool_result(result: &ToolInvocationResult) -> ToolResult {
     match result.outcome() {
         Ok(ToolOutcome::Completed(tool)) => ToolResult::Completed(tool.content.clone()),
         Ok(ToolOutcome::Denied { reason, .. }) => ToolResult::Rejected(reason.clone()),
         Err(error) => match (result.execution(), error) {
-            (ToolExecutionState::NotStarted, error) => ToolResult::Rejected(error.to_string()),
             (_, ToolRuntimeError::Cancelled) => ToolResult::Cancelled,
-            _ => ToolResult::Failed(error.to_string()),
+            (ToolExecutionState::NotStarted, error) => ToolResult::Rejected(error.to_string()),
+            (_, error) => ToolResult::Failed(error.to_string()),
         },
     }
 }
