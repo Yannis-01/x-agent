@@ -1,12 +1,10 @@
-//! EventBus：领域事件通知广播与 token 定向通道。
+//! EventBus：领域事件通知广播。
 //!
-//! 分发模型（单频道）：
-//! - 非流式通知：领号（短锁）→ 全局 broadcast（收端过滤），恒瞬态——不持久化、
-//!   不回放，恢复统一走权威快照。复杂度 O(在线流数 × 事件数)，单机规模充裕。
-//! - 带目录的流式增量（`STREAMING_EVENT_TYPES`）：不走全局 broadcast，按 `session_id`
-//!   路由到专属定向通道，复杂度 O(1)；lagging 即丢，由收端推 stream_reset 信号
-//!   触发快照对齐。
-//! - 缺少目录的事件（含流式增量）：进入全局 broadcast，由全局 SSE 出口接收。
+//! 分发模型（单频道）：全部事件（含 `message.part.*` 流式增量）领号（短锁）→
+//! 全局 broadcast，恒瞬态——不持久化、不回放，恢复统一走权威快照。实例级流
+//! 按 `directory` 过滤、客户端按 `properties.sessionID` 软分流：`/event` 契约
+//! 从来没有 sessionId 定向通道，分片流不按会话分路。复杂度 O(在线流数 × 事件数)，
+//! 单机规模充裕。
 //!
 //! 云化扩展点：多租户/大规模并发演进为按 directory 分桶的多频道架构时，
 //! 端口契约不变，仅切换本模块内部实现。
@@ -15,7 +13,6 @@ use super::epoch::EpochManager;
 use super::service::SseEventBusBackend;
 use core_contracts::sse_event::{
     EventAppendError, EventAppendInput, EventAppendReceipt, EventRegistration, ServerEvent,
-    is_streaming_event_type,
 };
 use std::{
     collections::HashMap,
@@ -48,7 +45,8 @@ pub struct EventBusOptions {}
 /// `super::mapping` 映射汇入。总线不反向依赖任何业务域。
 pub struct EventBus {
     broadcast_tx: RwLock<Option<Sender<ServerEvent>>>,
-    // 流式增量 per-session 定向通道，惰性创建，无订阅者时由退订方触发清理。
+    // 已停用的 per-session 定向通道：分片流改随全局广播分发后不再承载事件；
+    // 保留通道与订阅 API 兼容既有接线（惰性创建，无订阅者时由退订方触发清理）。
     streaming_channels: RwLock<HashMap<String, Sender<ServerEvent>>>,
     listeners: Arc<RwLock<Vec<Arc<dyn Fn(&ServerEvent) + Send + Sync>>>>,
     sequence: AtomicU64,
@@ -124,27 +122,16 @@ impl EventBus {
         write_lock(&self.listeners).clear();
     }
 
-    /// 追加事件并实时分发。
+    /// 追加事件并实时分发：领号（短锁）后全局广播，恒瞬态——不持久化、不回放。
     fn append_event(
         &self,
         input: EventAppendInput,
     ) -> Result<EventAppendReceipt, EventAppendError> {
         let _activity = self.activity.admit().ok_or(EventAppendError::Retired)?;
-        let streaming = is_streaming_event_type(&input.event_type)
-            && input
-                .payload
-                .get("directory")
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|value| !value.trim().is_empty());
-        let _notify_guard = if streaming {
-            None
-        } else {
-            Some(
-                self.notify_lock
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner()),
-            )
-        };
+        let _notify_guard = self
+            .notify_lock
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
         if self.is_retired() {
             return Err(EventAppendError::Retired);
         }
@@ -168,10 +155,6 @@ impl EventBus {
                 .format(&Rfc3339)
                 .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into()),
         };
-        if streaming {
-            self.push_streaming(&event);
-            return Ok(EventAppendReceipt { event });
-        }
         // 顺序：短锁内领号并广播（广播严格按号有序），锁外执行监听器。
         if let Some(sender) = read_lock(&self.broadcast_tx).as_ref() {
             let _ = sender.send(event.clone());
@@ -185,20 +168,6 @@ impl EventBus {
             }
         }
         Ok(EventAppendReceipt { event })
-    }
-
-    /// 流式增量走 per-session 定向通道（惰性创建）。
-    fn push_streaming(&self, event: &ServerEvent) {
-        let Some(session_id) = event.session_id.as_deref() else {
-            // 无会话的流式增量没有定向目标，直接丢弃（瞬态，靠终态兜底）。
-            return;
-        };
-        let channel = read_lock(&self.streaming_channels).get(session_id).cloned();
-        let Some(channel) = channel else {
-            return;
-        };
-        // lagging 订阅者丢失增量，由收端推 stream_reset 信号触发快照对齐。
-        let _ = channel.send(event.clone());
     }
 }
 
@@ -254,6 +223,8 @@ impl SseEventBusBackend for EventBus {
         broadcast::channel(BROADCAST_CAPACITY).1
     }
 
+    /// 订阅指定会话的流式增量定向通道（惰性创建）。
+    /// 已停用：分片流随全局广播分发，通道不再接收事件；保留订阅接线兼容。
     fn subscribe_streaming(&self, session_id: &str) -> broadcast::Receiver<ServerEvent> {
         let mut channels = write_lock(&self.streaming_channels);
         if self.is_retired() {

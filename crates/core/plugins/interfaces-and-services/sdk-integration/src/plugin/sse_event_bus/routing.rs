@@ -3,6 +3,9 @@
 //! 两个隔离维度串行嵌套：服务端按 `directory` 硬过滤（同项目跨会话可见），
 //! 客户端按 `properties.sessionID` 软分流。`workspace` 是名义维度，
 //! 沿用现状保留在查询参数中但不作为实际隔离键。
+//!
+//! 临时状态：业务插件尚未发出 `directory`，实例级流暂时放行无目录事件
+//! （见 [`matches_instance`]）；业务侧接入后恢复硬过滤。
 
 use core_contracts::sse_event::ServerEvent;
 
@@ -49,25 +52,31 @@ pub const GLOBAL_EVENT_TYPES: [&str; 29] = [
 /// 实例级流的路由参数。
 #[derive(Clone, Debug, Default)]
 pub struct EventRouting {
-    /// 事件目录过滤键；`None` 接收所有带目录的事件，无目录事件走全局流。
+    /// 事件目录过滤键；`None` 接收所有事件。临时：无目录事件也放行实例级流。
     pub directory: Option<String>,
     /// 名义维度：沿用查询参数兼容，不作为实际隔离键。
     pub workspace: Option<String>,
-    /// 绑定的会话 ID。设置后 SSE 流额外接入该会话的流式增量定向通道。
+    /// 绑定的会话 ID。定向通道已停用（分片流随广播分发、按 sessionID 软分流），
+    /// 参数保留兼容既有订阅方。
     pub session_id: Option<String>,
 }
 
 /// 判断事件是否应推给实例级流。
 ///
-/// 定向订阅拒绝缺少目录的业务事件；`server.instance.disposed` 是实例级生命周期信号，
-/// 无目录也无会话，不受目录过滤约束，仍须到达已建立的实例流连接。
+/// `server.instance.disposed` 是实例级生命周期信号，无目录也无会话，
+/// 不受目录过滤约束，仍须到达已建立的实例流连接。
+///
+/// 临时放行：业务插件尚未在事件载荷上发出 `directory`，无目录事件暂时进入
+/// 全部实例级流，避免实例 SSE 断流；带目录的事件仍按目录硬过滤。
+/// 业务侧接入 directory 后恢复"缺目录只走全局流"的硬过滤。
 pub(crate) fn matches_instance(event: &ServerEvent, routing: &EventRouting) -> bool {
     if event.session_id.is_none() && event.event_type == "server.instance.disposed" {
         return true;
     }
     match (&routing.directory, event.directory()) {
-        (None, _) => event.directory().is_some(),
-        (Some(_), None) => false,
+        // 临时：无目录事件放行所有实例流（含 `message.part.*` 等流式增量的广播路径）。
+        (_, None) => true,
+        (None, _) => true,
         (Some(expected), Some(actual)) => directories_equal(expected, actual),
     }
 }
