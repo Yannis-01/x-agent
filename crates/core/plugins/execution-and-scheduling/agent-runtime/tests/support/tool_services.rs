@@ -6,7 +6,7 @@
 //!
 //! 只实现了工具调用路径（准备、查询执行模式和执行）；其余操作一旦被调用就直接 panic。
 
-use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
+use cordis_plugin_sdk::{FiberHandle, InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -82,6 +82,10 @@ pub struct CallRecord {
 pub enum CallEvent {
     /// 替身收到了一次 `prepare` 并返回了待执行的调用。
     Prepared,
+    /// 替身在一次 `prepare` 里直接返回了已经确定的结果，这个调用不再经过 `invoke`。
+    Settled,
+    /// 替身收到了一次 `invoke`；这时它的准备已经返回，工具体可能还没有开始执行。
+    Invoked,
     /// 替身收到了一次 `invoke`，工具体开始执行。
     Started,
     /// 工具体执行结束，替身即将返回结果。
@@ -112,14 +116,23 @@ struct State {
     failures: Mutex<BTreeMap<String, String>>,
     /// 测试指定在准备阶段就被拒绝的调用，按调用标识索引，值是拒绝原因。
     rejected: Mutex<BTreeMap<String, String>>,
-    /// 为真时 `prepare` 整体返回“运行时不可用”，模拟服务调用出错。
+    /// 为真时后端对每次 `prepare` 都返回“运行时不可用”的错误。
+    ///
+    /// 这是运行时后端对这一次调用返回不可用，不是服务调用本身出错；后者只能通过撤下
+    /// 已发布的服务来模拟（见 [`publish_tools_with_handle`]）。
     unavailable: AtomicBool,
+    /// 替身收到 `prepare` 的次数；后端返回不可用时准备请求同样会被计数。
+    preparations: std::sync::atomic::AtomicUsize,
     /// 为真时 `execution_mode` 对所有调用返回错误，模拟模式查询出错。
     mode_query_fails: AtomicBool,
     /// 被停住的准备，按调用标识索引；为真表示这次准备停在“已记录、尚未返回”处。
     preparation_holds: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     /// 停住的准备等待的继续信号，按调用标识索引。
     preparation_resumes: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
+    /// 被停住的执行，按调用标识索引；为真表示这次执行停在“已收到、尚未开始”处。
+    invoke_holds: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
+    /// 停住的执行等待的继续信号，按调用标识索引。
+    invoke_resumes: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
 }
 
 /// 工具运行时替身；克隆共享同一份状态。
@@ -145,9 +158,12 @@ impl FakeToolRuntime {
                 failures: Mutex::new(BTreeMap::new()),
                 rejected: Mutex::new(BTreeMap::new()),
                 unavailable: AtomicBool::new(false),
+                preparations: std::sync::atomic::AtomicUsize::new(0),
                 mode_query_fails: AtomicBool::new(false),
                 preparation_holds: Mutex::new(BTreeMap::new()),
                 preparation_resumes: Mutex::new(BTreeMap::new()),
+                invoke_holds: Mutex::new(BTreeMap::new()),
+                invoke_resumes: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -170,6 +186,25 @@ impl FakeToolRuntime {
     /// 返回已结束的调用标识，按结束发生的顺序。
     pub fn ended_ids(&self) -> Vec<String> {
         self.ids_of(CallEvent::Ended)
+    }
+
+    /// 返回已收到执行的调用标识，按发生的顺序；一个调用收到执行，说明它的准备已经返回。
+    pub fn invoked_ids(&self) -> Vec<String> {
+        self.ids_of(CallEvent::Invoked)
+    }
+
+    /// 返回替身收到 `prepare` 的次数，包括后端返回不可用的那些准备请求。
+    pub fn preparations(&self) -> usize {
+        self.state.preparations.load(Ordering::SeqCst)
+    }
+
+    /// 返回一个调用在替身里的全部经过，按发生顺序。
+    pub fn events_of(&self, id: &str) -> Vec<CallEvent> {
+        self.events()
+            .into_iter()
+            .filter(|(seen, _)| seen == id)
+            .map(|(_, kind)| kind)
+            .collect()
     }
 
     /// 返回某种经过的调用标识序列。
@@ -226,6 +261,57 @@ impl FakeToolRuntime {
     pub fn resume_preparation(&self, id: &str) {
         self.preparation_gate(id).store(false, Ordering::SeqCst);
         self.preparation_signal(id).notify_one();
+    }
+
+    /// 让一个调用的执行停在“已收到 `invoke`、尚未开始”处，直到测试放行这次执行。
+    ///
+    /// 用来稳定地制造“整批的准备都已返回、还没有任何调用开始执行”的时点：调用已经交给
+    /// 替身执行，但替身还没有记录“已开始”，工具体没有运行。
+    pub fn hold_invocation(&self, id: &str) {
+        self.invocation_gate(id).store(true, Ordering::SeqCst);
+    }
+
+    /// 放行一次被停住的执行。
+    pub fn resume_invocation(&self, id: &str) {
+        self.invocation_gate(id).store(false, Ordering::SeqCst);
+        self.invocation_signal(id).notify_one();
+    }
+
+    /// 取一个调用“执行是否被停住”的标记；该调用还没有标记时新建一个。
+    fn invocation_gate(&self, id: &str) -> Arc<AtomicBool> {
+        Arc::clone(
+            self.state
+                .invoke_holds
+                .lock()
+                .unwrap()
+                .entry(id.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// 取一个调用“执行可以继续”的信号；该调用还没有信号时新建一个。
+    fn invocation_signal(&self, id: &str) -> Arc<tokio::sync::Notify> {
+        Arc::clone(
+            self.state
+                .invoke_resumes
+                .lock()
+                .unwrap()
+                .entry(id.to_owned())
+                .or_default(),
+        )
+    }
+
+    /// 一次执行被停住时，等到测试放行它。
+    async fn wait_for_invocation_resume(&self, id: &str) {
+        let signal = self.invocation_signal(id);
+        loop {
+            // 先创建等待再读取标记：放行发生在读取之后时，通知不会丢失。
+            let notified = signal.notified();
+            if !self.invocation_gate(id).load(Ordering::SeqCst) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// 取一个调用“准备是否被停住”的标记；该调用还没有标记时新建一个。
@@ -294,6 +380,14 @@ pub fn tool_runtime_service(fake: &FakeToolRuntime) -> ToolRuntimeService {
 
 /// 把替身作为工具运行时服务发布到宿主。
 pub async fn publish_tools(runtime: &Runtime, fake: &FakeToolRuntime) {
+    publish_tools_with_handle(runtime, fake).await;
+}
+
+/// 把替身作为工具运行时服务发布到宿主；之后撤下返回的插件句柄，就撤下了这个服务。
+///
+/// 服务被撤下之后，经服务句柄发起的调用返回外层的 `Err`。这与让后端对某一次调用
+/// 返回不可用是两种不同的情况。
+pub async fn publish_tools_with_handle(runtime: &Runtime, fake: &FakeToolRuntime) -> FiberHandle {
     runtime
         .context()
         .plugin(
@@ -308,7 +402,7 @@ pub async fn publish_tools(runtime: &Runtime, fake: &FakeToolRuntime) {
             tool_runtime_service(fake),
         )
         .await
-        .unwrap();
+        .unwrap()
 }
 
 /// 解析一个调用的执行模式：`mixed` 工具按调用参数决定，其余工具使用注册时声明的模式。
@@ -415,6 +509,7 @@ impl ToolGateway for FakeToolRuntime {
         context: ToolCallContext,
     ) -> ToolPreparationFuture<'a> {
         Box::pin(async move {
+            self.state.preparations.fetch_add(1, Ordering::SeqCst);
             if self.state.unavailable.load(Ordering::SeqCst) {
                 return Err(ToolRuntimeError::Unavailable);
             }
@@ -430,6 +525,7 @@ impl ToolGateway for FakeToolRuntime {
             }
             // 与真实运行时一致：运行已取消时准备直接结束，调用没有启动，工具体不会执行。
             if let Some(outcome) = Self::cancelled_outcome(context.request()) {
+                self.record(&record.id, CallEvent::Settled);
                 return Ok(ToolPreparation::Finished(invocation_result(
                     &record,
                     context.access(),
@@ -439,6 +535,7 @@ impl ToolGateway for FakeToolRuntime {
             }
             let rejection = self.state.rejected.lock().unwrap().get(&record.id).cloned();
             if let Some(reason) = rejection {
+                self.record(&record.id, CallEvent::Settled);
                 return Ok(ToolPreparation::Finished(invocation_result(
                     &record,
                     context.access(),
@@ -450,6 +547,7 @@ impl ToolGateway for FakeToolRuntime {
             let mode = match tool_spec(&call.name) {
                 Some(spec) => resolve_mode(spec, &record.arguments),
                 None => {
+                    self.record(&record.id, CallEvent::Settled);
                     return Ok(ToolPreparation::Finished(invocation_result(
                         &record,
                         context.access(),
@@ -503,6 +601,11 @@ impl ToolGateway for FakeToolRuntime {
             let call = binding.call;
             let request = prepared.data().context().request().clone();
             let access = prepared.data().context().access().clone();
+            self.record(&call.id, CallEvent::Invoked);
+            // 测试可以停住这次执行，制造“整批的准备都已返回、还没有任何调用开始执行”的时点。
+            if self.invocation_gate(&call.id).load(Ordering::SeqCst) {
+                self.wait_for_invocation_resume(&call.id).await;
+            }
             // 与真实运行时一致：放行之前先读取运行的取消令牌，已取消时工具体不执行。
             if let Some(outcome) = Self::cancelled_outcome(&request) {
                 return Ok(invocation_result(
