@@ -12,6 +12,12 @@
 [ "dependencies"."async-stream" ]
 "version" = "0.3"
 
+[ "dependencies"."codeagent-plugin-hook-management" ]
+"path" = "../plugins/tools-and-extensions/hook-management"
+
+[ "dependencies"."hook-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
 

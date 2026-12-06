@@ -289,6 +289,14 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "hook_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/hook-management",
+      "package": "codeagent-plugin-hook-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
       "plugin_id": "permission",
       "domain": "agent-permissions-and-security",
       "directory": "crates/core/plugins/agent-permissions-and-security/permission",
