@@ -1651,7 +1651,7 @@ git commit -m "feat(agent-runtime): emit a loop status event whenever the handle
 ```powershell
 cargo test -p codeagent-plugin-tool-shell
 cargo test -p codeagent-plugin-local-subprocess-executor
-cargo test -p codeagent-bootstrap
+cargo test -p core-bootstrap
 ```
 
 预期：全部通过。这两个 crate 的现有测试用自己的宽限期（50ms、100ms、800ms、5 秒），不依赖 `bootstrap` 的默认值。`bootstrap` 没有断言这个配置值的测试，所以本任务不新增测试；实际效果在 Task 8 的 e2e 里验证。
