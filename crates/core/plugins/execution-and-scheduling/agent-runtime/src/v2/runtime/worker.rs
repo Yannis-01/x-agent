@@ -249,7 +249,7 @@ fn settle_run<H: LoopHandle + 'static>(
         outcome: loop_outcome,
         abort_requested,
         errors: report_errors,
-        agent_error: state.fault.clone(),
+        agent_error: state.fault,
         transition,
         status_change,
     };

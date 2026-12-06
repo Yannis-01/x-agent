@@ -57,7 +57,9 @@ impl LoopEngine {
         self
     }
     /// 绑定宿主签发的工具权限域；工具目录查询与调用都按它发起。
-    pub(crate) fn with_tool_authority(mut self, authority: Arc<ToolAuthority>) -> Self {
+    ///
+    /// 未注入时不访问 Tool Runtime，模型发起的每个工具调用都按不支持的工具拒绝。
+    pub fn with_tool_authority(mut self, authority: Arc<ToolAuthority>) -> Self {
         self.tool_authority = Some(authority);
         self
     }
