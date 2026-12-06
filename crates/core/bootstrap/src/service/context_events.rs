@@ -8,11 +8,12 @@
 //! 时间一律是 Unix 毫秒，与会话查询接口一致。
 
 use codeagent_plugin_permission::permission_evaluate::session_permission_adapters::PERMISSION_MODE_META_NAME;
+use codeagent_plugin_session_management::codeagent::session::codec;
 use codeagent_plugin_session_management::codeagent::session::queries::{
     META_CUSTOM_TITLE, META_FIRST_PROMPT, META_TAG,
 };
 use context_management_contracts::session::session_meta::MetaChangedEntry;
-use context_management_contracts::session::{Message, MessageBlock, MessageRole};
+use context_management_contracts::session::{Message, MessageRole};
 use core_wire::requests::prompt::PermissionModeInput;
 use serde_json::{Map, Value, json};
 use time::OffsetDateTime;
@@ -123,7 +124,10 @@ fn mirror_top_level_field(info: &mut Value, name: &str, text: &str) {
 /// `message.created` 与 `message.removed` 的 `info`：消息角色与消息本体。
 ///
 /// 结构是 `{ type, message }`：`type` 是角色，`message` 是进入视图的那条消息，`content` 按块
-/// 展开成带类型标签的数组。system 角色没有对应的线上结构，返回 `None`。
+/// 展开成带类型标签的数组。内容块的形状与转录一致，共用
+/// `session_management::codeagent::session::codec::block_value`——思考块的内容字段是
+/// `thinking`（不是 `text`），工具结果用 `tool_use_id` / `is_error`。system 角色没有对应的
+/// 线上结构，返回 `None`。
 pub(crate) fn message_info(message: &Message) -> Option<Value> {
     let role = match message.role {
         MessageRole::System => return None,
@@ -131,34 +135,7 @@ pub(crate) fn message_info(message: &Message) -> Option<Value> {
         MessageRole::Tool => "tool",
         MessageRole::Assistant => "assistant",
     };
-    let content: Vec<Value> = message
-        .content
-        .iter()
-        .map(|block| match block {
-            MessageBlock::Text(text) => json!({ "type": "text", "text": text }),
-            MessageBlock::Thinking(text) => json!({ "type": "thinking", "text": text }),
-            MessageBlock::ToolUse { id, name, input } => json!({
-                "type": "tool_use",
-                "id": id.0,
-                "name": name,
-                "input": input,
-            }),
-            MessageBlock::ToolResult {
-                tool_use_id,
-                content,
-                is_error,
-            } => json!({
-                "type": "tool_result",
-                "toolUseID": tool_use_id.0,
-                "content": content,
-                "isError": is_error,
-            }),
-            MessageBlock::Image(source) => json!({ "type": "image", "source": source }),
-            MessageBlock::Document(source) => json!({ "type": "document", "source": source }),
-            MessageBlock::Attachment(value) => json!({ "type": "attachment", "value": value }),
-            MessageBlock::Extension(value) => json!({ "type": "extension", "value": value }),
-        })
-        .collect();
+    let content: Vec<Value> = message.content.iter().map(codec::block_value).collect();
     Some(json!({
         "type": role,
         "message": {

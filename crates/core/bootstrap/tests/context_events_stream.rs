@@ -885,6 +885,54 @@ async fn deleting_a_session_reaches_the_stream_as_session_next_deleted() {
     running.stop().await;
 }
 
+/// 现在发出的 `message.created` 载荷是嵌套的 `{ type, message }`，内容块按转录的形状展开。
+///
+/// TUI 的 `decode_sdk_message` 正是按这几个字段解析：`info.message.role == "assistant"`、
+/// 非空 `message.id`、思考块取 `block["thinking"]`、正文取 `block["text"]`。这里把实际发出
+/// 的帧钉住，避免形状再漂移。
+#[tokio::test]
+async fn message_created_carries_the_nested_message_the_tui_decodes() {
+    let mut running = start().await;
+    let session_id = running.register(MESSAGES, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    let reply = Message {
+        role: MessageRole::Assistant,
+        content: vec![
+            MessageBlock::Thinking("先看文件".into()),
+            MessageBlock::Text("看完了".into()),
+        ],
+        ..text_message("reply-1", MessageRole::Assistant)
+    };
+    running
+        .probe
+        .sessions()
+        .api
+        .append_message(&session_id, reply, None)
+        .await
+        .unwrap();
+
+    let frame = next_event(&mut running.stream, "message.created").await;
+    println!("{frame}");
+    let properties = &frame["properties"];
+    assert_eq!(properties["sessionID"], MESSAGES);
+    // 嵌套结构：`type` 是角色，`message` 是进入视图的那条消息。
+    assert_eq!(properties["info"]["type"], "assistant");
+    let message = &properties["info"]["message"];
+    assert_eq!(message["type"], "message");
+    assert_eq!(message["role"], "assistant");
+    assert_eq!(message["id"], "reply-1");
+    // 思考块的内容在 `thinking` 字段：写成 `text` 时 TUI 会整块丢掉。
+    assert_eq!(
+        message["content"],
+        json!([
+            {"type": "thinking", "thinking": "先看文件"},
+            {"type": "text", "text": "看完了"},
+        ])
+    );
+    running.stop().await;
+}
+
 fn text_message(id: &str, role: MessageRole) -> Message {
     Message {
         id: MessageId(id.into()),
