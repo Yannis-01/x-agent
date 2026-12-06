@@ -331,6 +331,7 @@ fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload
 struct Harness {
     _runtime: cordis_plugin_sdk::Runtime,
     root: cordis_plugin_sdk::Context,
+    session: support::FakeSession,
     compact: FakeCompact,
     warnings: Arc<Mutex<Vec<TokenWarningState>>>,
     started: Arc<Mutex<Vec<CompactionStarted>>>,
@@ -357,7 +358,7 @@ async fn harness_with_model_window(
     let (runtime, root) = support::runtime();
     mount_meter(&root, tokens, window).await;
     let compact = mount_compact(&root, result).await;
-    mount_session(&root, "s").await;
+    let session = mount_session(&root, "s").await;
     mount_window_model(&root, model_window).await;
     let warnings = mount_warning_listener(&root).await;
     let started = mount_started_listener(&root).await;
@@ -368,6 +369,7 @@ async fn harness_with_model_window(
     Harness {
         _runtime: runtime,
         root,
+        session,
         compact,
         warnings,
         started,
@@ -376,12 +378,20 @@ async fn harness_with_model_window(
     }
 }
 
-async fn mount_session(root: &cordis_plugin_sdk::Context, session_id: &str) {
+async fn mount_session(
+    root: &cordis_plugin_sdk::Context,
+    session_id: &str,
+) -> support::FakeSession {
     let session = support::FakeSession::new();
     session.register(&SessionId::from(session_id));
-    root.plugin(support::FakeSessionPlugin, Arc::new(session))
+    let seed = turn_start(&SessionId::from(session_id), "seed", "test");
+    let mut second = seed.messages[0].clone();
+    second.id = MessageId("m2".to_owned());
+    session.set_messages(vec![seed.messages[0].clone(), second]);
+    root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
         .await
         .unwrap();
+    session
 }
 
 async fn mount_meter(root: &cordis_plugin_sdk::Context, tokens: u64, window: u64) {
@@ -574,6 +584,28 @@ async fn loop_stage_turn_start_requests_compaction() {
             instructions: None,
         }]
     );
+}
+
+#[tokio::test]
+async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+    let message = turn_start(&session, "seed", "test").messages.remove(0);
+    harness.session.set_messages(vec![message]);
+
+    harness
+        .root
+        .emit::<LoopStageEvent>(LoopStageNotification {
+            session_id: session,
+            run_id: RunId::new("r"),
+            turn_id: Some(TurnId::new("r/1")),
+            stage: LoopStage::TurnStart,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(harness.compact.requests().is_empty());
+    assert!(harness.started.lock().unwrap().is_empty());
 }
 
 #[tokio::test]

@@ -132,6 +132,17 @@ impl CompactAuto {
             );
             return;
         };
+        // 首个 TurnStart 发生在用户消息落库前，此时没有可压缩的对话区间；等下一轮再触发，
+        // 避免把一次必然失败的压缩计入熔断。
+        if messages.len() < 2 {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                messages = messages.len(),
+                "compact_auto_not_enough_messages"
+            );
+            return;
+        }
         let Some((model, model_window)) = self.query_resolved_model(&payload.session_id).await
         else {
             tracing::debug!(
