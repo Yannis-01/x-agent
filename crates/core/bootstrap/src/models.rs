@@ -30,7 +30,6 @@ use std::{
 use subtle::ConstantTimeEq;
 
 mod http;
-mod session_ports;
 
 pub use http::*;
 
@@ -100,12 +99,6 @@ pub struct ServerState {
     permission_explainer: Option<Arc<crate::permission_http::Explainer>>,
     notification_inbox: Option<Arc<crate::notifications::NotificationService>>,
     effect_ledger: Option<Arc<crate::side_effects::EffectLedgerService>>,
-    session_deletion: Option<Arc<crate::session_deletion::SessionDeletionService>>,
-    session_lifecycle: Option<Arc<crate::session_lifecycle::SessionLifecycleService>>,
-    session_branch: Option<Arc<crate::session_branches::SessionBranchService>>,
-    session_messages: Option<Arc<crate::session_messages::SessionMessageService>>,
-    session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
-    session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
     pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
     pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
@@ -114,7 +107,6 @@ pub struct ServerState {
     pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
     pub(crate) subprocess_host:
         Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
     tool_telemetry: Option<Arc<crate::observability::tool_metrics::ToolTelemetryService>>,
@@ -148,6 +140,7 @@ pub struct ServerState {
         Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>>,
     pub(crate) transcript_session_models:
         Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
+    session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
@@ -171,19 +164,12 @@ impl ServerState {
             permission_explainer: None,
             notification_inbox: None,
             effect_ledger: None,
-            session_deletion: None,
-            session_lifecycle: None,
-            session_branch: None,
-            session_messages: None,
-            session_projection: None,
-            session_artifacts: None,
             file_system: None,
             storage_service: None,
             tool_runtime: None,
             tool_assembly: None,
             skill_command_assembly: None,
             subprocess_host: None,
-            session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,
             capability_gateway: Arc::new(Mutex::new(CapabilityGateway::default())),
@@ -208,6 +194,7 @@ impl ServerState {
             model_selector: None,
             ask_user_question: None,
             transcript_session_models: None,
+            session_service: None,
             maintenance_dispatch: None,
         }
     }
@@ -265,6 +252,19 @@ impl ServerState {
         service: Arc<context_management_contracts::context::service::ContextAttachmentsService>,
     ) {
         self.context_attachments = Some(service);
+    }
+
+    pub(crate) fn bind_session_service(
+        &mut self,
+        service: Arc<context_management_contracts::session::service::SessionService>,
+    ) {
+        self.session_service = Some(service);
+    }
+
+    pub(crate) fn session_service(
+        &self,
+    ) -> Option<&Arc<context_management_contracts::session::service::SessionService>> {
+        self.session_service.as_ref()
     }
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<SqliteTurnAdmissionService>) {

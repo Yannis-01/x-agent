@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::service::ContextService;
@@ -26,6 +26,8 @@ use uuid::Uuid;
 use crate::codeagent::context::adapter_messages;
 
 const LOG_TARGET: &str = "codeagent_compact";
+const COMMIT_RETRIES: usize = 40;
+const COMMIT_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// 获取会话上下文，调用已注册的压缩引擎，并记录摘要生成结果。
 #[derive(Clone)]
@@ -97,6 +99,7 @@ impl Compact {
         check_request(request.deadline, &request.cancellation)?;
         self.ensure_session_open(session_id).await?;
         let CompactRequest {
+            operation_id: _,
             trigger,
             custom_instructions,
             message_id,
@@ -117,9 +120,8 @@ impl Compact {
             start: view.messages[start].id.clone(),
             end: view.messages[end].id.clone(),
         };
-        let expected = view.revision.clone();
-
         let engine_request = CompactRequest {
+            operation_id: operation_id.to_owned(),
             trigger,
             custom_instructions,
             message_id: message_id.clone(),
@@ -130,25 +132,39 @@ impl Compact {
         };
         let raw_summary = self.run_engine(session_id, engine_request).await?;
         check_request(deadline, &cancellation)?;
-        let sid = session_id.clone();
         let messages = vec![
             boundary_message(operation_id),
             summary_message(operation_id, &raw_summary),
         ];
-        session
-            .call_async(move |service, _| {
-                let range = range.clone();
-                let messages = messages.clone();
-                async move {
-                    service
-                        .api
-                        .replace_message(&sid, range, messages, Some(expected))
-                        .await
+        for attempt in 0..=COMMIT_RETRIES {
+            // 正常回合可能在摘要生成期间继续追加消息；用最新修订重试替换已选定的区间。
+            let current = self.session_messages(session_id).await?;
+            let expected = current.revision.clone();
+            let sid = session_id.clone();
+            let range = range.clone();
+            let messages = messages.clone();
+            let replaced = session
+                .call_async(move |service, _| {
+                    let range = range.clone();
+                    let messages = messages.clone();
+                    async move {
+                        service
+                            .api
+                            .replace_message(&sid, range, messages, Some(expected))
+                            .await
+                    }
+                })
+                .await
+                .map_err(|error| CompactError::Engine(format!("session write failed: {error}")))?
+                .map_err(map_replace_error);
+            match replaced {
+                Ok(_) => break,
+                Err(CompactError::RevisionConflict) if attempt < COMMIT_RETRIES => {
+                    tokio::time::sleep(COMMIT_RETRY_DELAY).await;
                 }
-            })
-            .await
-            .map_err(|error| CompactError::Engine(format!("session write failed: {error}")))?
-            .map_err(map_replace_error)?;
+                Err(error) => return Err(error),
+            }
+        }
 
         let sid = session_id.clone();
         let committed = session
@@ -161,6 +177,7 @@ impl Compact {
         Ok(CompactionCommitted {
             revision: committed.revision,
             operation_id: operation_id.to_owned(),
+            summary_text: raw_summary,
         })
     }
 
@@ -193,7 +210,7 @@ impl CompactApi for Compact {
         session_id: &'a SessionId,
         request: CompactRequest,
     ) -> BoxFuture<'a, Result<CompactionCommitted, CompactionFailure>> {
-        let operation_id = uuid::Uuid::new_v4().to_string();
+        let operation_id = request.operation_id.clone();
         let span = tracing::info_span!(
             target: LOG_TARGET,
             "request_compaction",

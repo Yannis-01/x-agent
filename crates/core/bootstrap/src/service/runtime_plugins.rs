@@ -8,10 +8,6 @@ use crate::persistence::{TurnLifecyclePlugin, TurnLifecycleService};
 use crate::{
     ServerState,
     notifications::{NotificationPlugin, NotificationService},
-    session_artifacts::{SessionArtifactPlugin, SessionArtifactService},
-    session_branches::{SessionBranchPlugin, SessionBranchService},
-    session_deletion::{SessionDeletionPlugin, SessionDeletionService},
-    session_lifecycle::{SessionLifecyclePlugin, SessionLifecycleService},
     side_effects::{EffectLedgerPlugin, EffectLedgerService},
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
@@ -47,9 +43,7 @@ use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlug
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
-use codeagent_plugin_session_management::storage::{
-    SessionDeletionFence, SqliteSessionDeletionStore,
-};
+use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
@@ -204,34 +198,10 @@ pub(super) async fn mount(
     let assembly =
         mount_skill_command(runtime, state.tool_runtime.as_ref().expect("tool runtime")).await?;
     state.skill_command_assembly = Some(assembly);
-    let artifacts = runtime
-        .mount_service::<_, SessionArtifactService>(SessionArtifactPlugin, storage.clone())
-        .await?;
-    state.bind_session_artifacts(artifacts);
-    let deletion = runtime
-        .mount_service::<_, SessionDeletionService>(
-            SessionDeletionPlugin,
-            Arc::new(SqliteSessionDeletionStore::new(
-                storage.clone(),
-                data_dir.to_owned(),
-                deletion_fence,
-                crate::side_effects::MAX_ARTIFACT_BYTES,
-            )),
-        )
-        .await?;
-    state.bind_session_deletion(deletion);
-    let session_lifecycle = runtime
-        .mount_service::<_, SessionLifecycleService>(SessionLifecyclePlugin, storage.clone())
-        .await?;
-    state.bind_session_lifecycle(session_lifecycle);
     let notifications = runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())
         .await?;
     state.bind_notification_inbox(notifications);
-    let branches = runtime
-        .mount_service::<_, SessionBranchService>(SessionBranchPlugin, storage.clone())
-        .await?;
-    state.bind_session_branch(branches);
     let lifecycle = runtime
         .mount_service::<_, TurnLifecycleService>(TurnLifecyclePlugin, storage.clone())
         .await?;
@@ -382,7 +352,7 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    runtime
+    let session_service = runtime
         .mount_service::<_, SessionService>(
             SessionPlugin,
             SessionConfig {
@@ -391,6 +361,7 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
+    state.bind_session_service(session_service);
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
@@ -543,11 +514,7 @@ pub(super) async fn retire(
         // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
         AskUserQuestionService::NAME,
         TurnLifecycleService::NAME,
-        SessionBranchService::NAME,
         NotificationService::NAME,
-        SessionLifecycleService::NAME,
-        SessionDeletionService::NAME,
-        SessionArtifactService::NAME,
         FeatureFlagSdk::NAME,
         ProfileService::NAME,
         RecoveryService::NAME,

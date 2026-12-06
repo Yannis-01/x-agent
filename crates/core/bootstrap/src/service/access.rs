@@ -272,16 +272,15 @@ impl LocalAccess {
                 ),
             ));
         }
-        // 已升级连接同时校验设备归属和 Session 是否仍存在。删除后启动器的旧订阅也结束。
-        let visible = match self.state.session_projection_reader() {
-            Some(reader) => reader
-                .session_visible(session_id, identity.session_owner())
-                .unwrap_or(false),
-            None => {
-                matches!(identity, RequestIdentity::Launcher)
-                    && self.state.allows_ephemeral_session_access()
-            }
-        };
+        let identity_allowed =
+            matches!(identity, RequestIdentity::Launcher) || identity.session_owner().is_some();
+        let visible = identity_allowed
+            && self.state.session_service().is_some_and(|sessions| {
+                sessions
+                    .api
+                    .get_cwd(&core_contracts::SessionId::from(session_id.to_owned()))
+                    .is_ok()
+            });
         if !visible {
             return Err((
                 StatusCode::NOT_FOUND,

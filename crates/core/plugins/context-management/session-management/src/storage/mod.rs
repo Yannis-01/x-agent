@@ -15,8 +15,6 @@ pub use policy_audit::{AutomaticPolicyDecision, PolicyEvaluationAudit};
 mod plugin_install_audit;
 pub use plugin_install_audit::PluginInstallationAudit;
 
-mod tool_recording;
-
 mod runtime_health;
 pub use runtime_health::RuntimeStorageFault;
 mod write_observation;

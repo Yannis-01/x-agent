@@ -17,7 +17,9 @@ mod transform;
 pub use bus::{
     BROADCAST_CAPACITY, EventBus, EventBusOptions, EventListener, STREAMING_CHANNEL_CAPACITY,
 };
-pub use mapping::{ErasedMapping, EventMapping, Notification, NotificationScope};
+pub use mapping::{
+    ErasedMapping, EventMapping, Notification, NotificationScope, WaterfallEventMapping,
+};
 pub use routing::{EventRouting, GLOBAL_EVENT_TYPES};
 pub use sse_stream::{
     DEFAULT_HEARTBEAT_INTERVAL_MS, SseStreamOptions, Termination, create_global_sse_stream,

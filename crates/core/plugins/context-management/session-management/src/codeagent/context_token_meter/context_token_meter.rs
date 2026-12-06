@@ -332,8 +332,9 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         session_id: &SessionId,
         model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
-        // TODO(design): 模型上下文窗口的权威来源（模型配置 / providers 元数据）尚未实现，
-        // 当前按模型族给保守窗口；未知模型回退默认值，不虚构更大窗口。
+        // 本接口是同步的，模型窗口查询（`LlmRuntimeService::model_context_window`）是异步的；
+        // compact-auto 在轮次起点直接使用模型声明窗口，这里只保留其它同步调用点的保守兜底。
+        // 未知模型回退默认值，不虚构更大窗口。
         let id = model.model_id.to_ascii_lowercase();
         let context_window = WINDOW_RULES
             .iter()

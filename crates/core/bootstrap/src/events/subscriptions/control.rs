@@ -8,7 +8,6 @@ use crate::{
         ControlSession, MAX_CONTROL_RESPONSE_BYTES, Subscribe, internal_error, problem,
         response_frame,
     },
-    session_projection,
 };
 use axum::{Json, response::IntoResponse};
 use serde_json::{Value, json};
@@ -25,31 +24,15 @@ pub(super) async fn subscribe(
         );
         return Err(response_frame(response, "snapshot", request_id).await);
     }
-    let Some(identity) = controls.state.identify(&controls.headers, TokenScope::Read) else {
-        return Err(response_frame(
-            EventReadError::Unauthorized.into_response(),
-            "snapshot",
-            request_id,
-        )
-        .await);
-    };
-    let snapshot = match session_projection::read_snapshot(
-        &controls.state,
-        &controls.session_id,
-        identity.session_owner(),
-    )
-    .await
-    {
-        Ok(snapshot) => snapshot,
-        Err(error) => {
-            return Err(response_frame(error.into_response(), "snapshot", request_id).await);
-        }
-    };
+    let snapshot = json!({
+        "sessionID": controls.session_id.clone(),
+        "lastSequence": 0,
+    });
     let query = EventQuery {
         cursor: Some(
             command
                 .cursor
-                .unwrap_or_else(|| format!("{}:{}", controls.session_id, snapshot.last_sequence)),
+                .unwrap_or_else(|| format!("{}:0", controls.session_id)),
         ),
         limit: None,
     };

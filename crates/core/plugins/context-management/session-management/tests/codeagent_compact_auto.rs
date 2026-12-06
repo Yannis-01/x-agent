@@ -5,7 +5,6 @@ mod support;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageEvent, LoopStageNotification,
@@ -29,18 +28,22 @@ use context_management_contracts::session::{
 use context_management_contracts::session_management::compact::TokenWarningState;
 use context_management_contracts::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
-    CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
+    CompactionDelta, CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
 };
 use context_management_contracts::session_management::pending_deps::TurnStartPayload;
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactService, CompactionEndedEvent, CompactionStartedEvent,
+    CompactAutoService, CompactService, CompactionDeltaEvent, CompactionEndedEvent,
+    CompactionStartedEvent,
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, ModelRef, ModelRole, ModelRouteScope, SessionId, TurnId};
-use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
-use model_selection_contracts::services::ModelSelector;
+use core_contracts::{CancellationToken, ModelRef, ModelRouteScope, SessionId, TurnId};
+use model_access_contracts::inference::{
+    CodecHandle, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions, PrepareCallOptions,
+    PreparedCall, ProtocolCodec, ProtocolProfile, RuntimeFuture,
+};
+use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
 
 #[derive(Clone)]
 struct FakeMeter {
@@ -140,82 +143,6 @@ impl ContextTokenMeterApi for FakeMeter {
 }
 
 #[derive(Clone, Copy)]
-struct FakeSelector;
-
-impl ModelSelectionBackend for FakeSelector {
-    fn current(
-        &self,
-        _session_id: &str,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<SessionModelChoice, ModelSelectionError> {
-        Ok(SessionModelChoice {
-            model: ModelRef {
-                provider_id: "test".to_owned(),
-                model_id: "model-a".to_owned(),
-            },
-            stored: None,
-            revision: None,
-        })
-    }
-
-    fn select_for_session(
-        &self,
-        _session_id: &str,
-        _scope: TurnAdmissionScope<'_>,
-        _model: &ModelRef,
-    ) -> Result<(), ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn restore_default(
-        &self,
-        _session_id: &str,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn resolve_role(
-        &self,
-        _role: ModelRole,
-        _session_id: Option<&str>,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn default_preference(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<Option<ModelRef>, ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn set_default(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-        _model: Option<&ModelRef>,
-    ) -> Result<(), ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn initial_model(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn initial_model_for(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-        _routes: &ModelRouteScope,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        unimplemented!()
-    }
-}
-
-#[derive(Clone, Copy)]
 enum FakeResult {
     Success,
     Aborted,
@@ -265,6 +192,7 @@ impl CompactApi for FakeCompact {
                         revision_id: "2".to_owned(),
                     },
                     operation_id: "op".to_owned(),
+                    summary_text: "summary".to_owned(),
                 }),
                 FakeResult::Aborted => Err(CompactionFailure::Aborted {
                     operation_id: "op".to_owned(),
@@ -298,6 +226,70 @@ fn config() -> AutoCompactConfig {
         window_override: None,
         blocking_limit_override: None,
     }
+}
+
+/// 只声明上下文窗口的模型替身；推理与编解码注册不应被自动压缩触达。
+#[derive(Clone)]
+struct WindowModel(u32);
+
+impl LlmRuntimeBinder for WindowModel {
+    fn bind<'a>(
+        &'a self,
+        _: core_contracts::CallContext,
+        _: Option<&'a ModelRouteScope>,
+    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, model_access_contracts::inference::CoreError> {
+        Ok(Box::new(self.clone()))
+    }
+}
+
+impl LlmRuntimeApi for WindowModel {
+    fn prepare_call(
+        &self,
+        _: Option<PrepareCallOptions>,
+        _: Option<CancellationToken>,
+    ) -> RuntimeFuture<'_, PreparedCall> {
+        Box::pin(async { unreachable!("auto compaction only queries the context window") })
+    }
+
+    fn model_context_window(
+        &self,
+        _: Option<ModelTargetOptions>,
+    ) -> RuntimeFuture<'_, ModelContextWindow> {
+        Box::pin(async move {
+            Ok(ModelContextWindow {
+                model: ModelRef {
+                    provider_id: "test".to_owned(),
+                    model_id: "model-a".to_owned(),
+                },
+                context_window: self.0,
+                max_input_tokens: None,
+                max_output_tokens: None,
+            })
+        })
+    }
+
+    fn register_codec(
+        &self,
+        _: ProtocolProfile,
+        _: Arc<dyn ProtocolCodec>,
+    ) -> Result<CodecHandle, model_access_contracts::inference::CoreError> {
+        unreachable!("auto compaction does not register codecs")
+    }
+}
+
+async fn mount_window_model(root: &cordis_plugin_sdk::Context, window: u32) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.window-model",
+            move |run: PluginRunContext, service: Arc<LlmRuntimeService>| async move {
+                run.provide(service)?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        LlmRuntimeService::new(WindowModel(window)),
+    )
+    .await
+    .unwrap();
 }
 
 fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload {
@@ -339,9 +331,11 @@ fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload
 struct Harness {
     _runtime: cordis_plugin_sdk::Runtime,
     root: cordis_plugin_sdk::Context,
+    session: support::FakeSession,
     compact: FakeCompact,
     warnings: Arc<Mutex<Vec<TokenWarningState>>>,
     started: Arc<Mutex<Vec<CompactionStarted>>>,
+    deltas: Arc<Mutex<Vec<CompactionDelta>>>,
     ended: Arc<Mutex<Vec<CompactionEnded>>>,
 }
 
@@ -351,47 +345,53 @@ async fn harness(
     window: u64,
     result: FakeResult,
 ) -> Harness {
+    harness_with_model_window(config, tokens, window, result, 200_000).await
+}
+
+async fn harness_with_model_window(
+    config: AutoCompactConfig,
+    tokens: u64,
+    window: u64,
+    result: FakeResult,
+    model_window: u32,
+) -> Harness {
     let (runtime, root) = support::runtime();
     mount_meter(&root, tokens, window).await;
     let compact = mount_compact(&root, result).await;
-    mount_session(&root, "s").await;
-    mount_selector(&root).await;
+    let session = mount_session(&root, "s").await;
+    mount_window_model(&root, model_window).await;
     let warnings = mount_warning_listener(&root).await;
     let started = mount_started_listener(&root).await;
+    let deltas = mount_delta_listener(&root).await;
     let ended = mount_ended_listener(&root).await;
 
     root.plugin(CompactAutoPlugin, config).await.unwrap();
     Harness {
         _runtime: runtime,
         root,
+        session,
         compact,
         warnings,
         started,
+        deltas,
         ended,
     }
 }
 
-async fn mount_session(root: &cordis_plugin_sdk::Context, session_id: &str) {
+async fn mount_session(
+    root: &cordis_plugin_sdk::Context,
+    session_id: &str,
+) -> support::FakeSession {
     let session = support::FakeSession::new();
     session.register(&SessionId::from(session_id));
-    root.plugin(support::FakeSessionPlugin, Arc::new(session))
+    let seed = turn_start(&SessionId::from(session_id), "seed", "test");
+    let mut second = seed.messages[0].clone();
+    second.id = MessageId("m2".to_owned());
+    session.set_messages(vec![seed.messages[0].clone(), second]);
+    root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
         .await
         .unwrap();
-}
-
-async fn mount_selector(root: &cordis_plugin_sdk::Context) {
-    root.plugin(
-        FunctionPlugin::new(
-            "test.model-selector",
-            move |run: PluginRunContext, selector: Arc<ModelSelector>| async move {
-                run.provide(selector)?;
-                Ok::<_, ResourceError>(())
-            },
-        ),
-        ModelSelector::new(FakeSelector),
-    )
-    .await
-    .unwrap();
+    session
 }
 
 async fn mount_meter(root: &cordis_plugin_sdk::Context, tokens: u64, window: u64) {
@@ -520,6 +520,35 @@ async fn mount_ended_listener(
     ended
 }
 
+async fn mount_delta_listener(
+    root: &cordis_plugin_sdk::Context,
+) -> Arc<Mutex<Vec<CompactionDelta>>> {
+    let deltas = Arc::new(Mutex::new(Vec::new()));
+    let captured = Arc::clone(&deltas);
+    root.plugin(
+        FunctionPlugin::new(
+            "test.compaction-delta",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let captured = Arc::clone(&captured);
+                async move {
+                    run.on(
+                        Listener::<CompactionDeltaEvent>::around(move |_, args, next| {
+                            captured.lock().unwrap().push(args.clone());
+                            Box::pin(async move { next.run(args).await })
+                        })
+                        .options(ListenerOptions::global()),
+                    )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+    deltas
+}
+
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
     root.emit::<LoopStageEvent>(LoopStageNotification {
         session_id: turn.session_id,
@@ -555,6 +584,28 @@ async fn loop_stage_turn_start_requests_compaction() {
             instructions: None,
         }]
     );
+}
+
+#[tokio::test]
+async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+    let message = turn_start(&session, "seed", "test").messages.remove(0);
+    harness.session.set_messages(vec![message]);
+
+    harness
+        .root
+        .emit::<LoopStageEvent>(LoopStageNotification {
+            session_id: session,
+            run_id: RunId::new("r"),
+            turn_id: Some(TurnId::new("r/1")),
+            stage: LoopStage::TurnStart,
+        })
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    assert!(harness.compact.requests().is_empty());
+    assert!(harness.started.lock().unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -610,14 +661,62 @@ async fn successful_compaction_publishes_correlated_started_and_ended_events() {
     .await;
 
     let started = harness.started.lock().unwrap();
+    let deltas = harness.deltas.lock().unwrap();
     let ended = harness.ended.lock().unwrap();
     assert_eq!(started.len(), 1);
     assert_eq!(started[0].trigger, CompactTrigger::Auto);
+    assert_eq!(deltas.len(), 1);
+    assert_eq!(deltas[0].operation_id, started[0].operation_id);
+    assert_eq!(deltas[0].text, "summary");
     assert_eq!(ended.len(), 1);
     assert_eq!(ended[0].operation_id, started[0].operation_id);
     assert_eq!(ended[0].reason, CompactionEndReason::Auto);
     assert_eq!(ended[0].error, None);
     assert_eq!(ended[0].pre_tokens, Some(190_000));
+    assert_eq!(ended[0].summary_text.as_deref(), Some("summary"));
+}
+
+#[tokio::test]
+async fn model_declared_context_window_prevents_auto_compaction() {
+    let harness =
+        harness_with_model_window(config(), 190_000, 200_000, FakeResult::Success, 1_000_000).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    assert!(
+        harness.compact.requests().is_empty(),
+        "190k tokens must not trigger against a model-declared 1M window"
+    );
+    assert!(harness.started.lock().unwrap().is_empty());
+    let warnings = harness.warnings.lock().unwrap();
+    assert!(!warnings[0].is_above_auto_compact_threshold);
+}
+
+#[tokio::test]
+async fn lowering_model_declared_window_triggers_auto_compaction() {
+    let harness =
+        harness_with_model_window(config(), 90_000, 200_000, FakeResult::Success, 80_000).await;
+    let session = SessionId::from("s");
+
+    emit(
+        &harness.root,
+        turn_start(&session, "t1", "repl_main_thread"),
+    )
+    .await;
+
+    assert_eq!(
+        harness.compact.requests().len(),
+        1,
+        "90k tokens must trigger against an 80k model window"
+    );
+    assert_eq!(harness.started.lock().unwrap().len(), 1);
+    assert_eq!(harness.deltas.lock().unwrap().len(), 1);
+    assert_eq!(harness.ended.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]

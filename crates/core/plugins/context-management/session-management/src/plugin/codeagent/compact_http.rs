@@ -74,6 +74,7 @@ async fn summarize(
     };
     let direction = body.direction.map(direction_from_request);
     let request = CompactRequest {
+        operation_id: uuid::Uuid::new_v4().to_string(),
         trigger,
         custom_instructions: body.custom_instructions,
         message_id: body.message_id.map(MessageId),
