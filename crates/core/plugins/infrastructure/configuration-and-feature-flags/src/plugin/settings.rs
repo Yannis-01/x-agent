@@ -44,6 +44,34 @@ struct Services {
     activity: DetachedWrites,
 }
 
+async fn export_schema(engine: &SettingsEngine, retrying: bool) -> bool {
+    let failed = engine.export_user_schema().await.is_err();
+    if failed && !retrying {
+        tracing::warn!("User settings schema export failed and will be retried");
+    }
+    failed
+}
+
+async fn watch_schema(
+    engine: Arc<SettingsEngine>,
+    stop: GenerationCancellation,
+) -> tokio::task::JoinHandle<()> {
+    // Subscribe before taking the snapshot so a registration during export is retained.
+    let mut catalog = engine.catalog_changes();
+    let mut retry = export_schema(&engine, false).await;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                change = catalog.changed() => if change.is_err() { break },
+                _ = tokio::time::sleep(Duration::from_secs(5)), if retry => {}
+            }
+            retry = export_schema(&engine, retry).await;
+        }
+    })
+}
+
 impl Services {
     fn admit(&self) -> Result<DetachedWritePermit, SettingsError> {
         if !self.active.is_cancelled()
@@ -149,13 +177,17 @@ impl Plugin for SettingsPlugin {
         ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
         let mut notices = engine.subscribe();
-        let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone(), Arc::downgrade(engine)));
-        engine.set_change_hook(Some(hook.clone()));
         let watcher = engine.clone();
         let lease = engine.watch_lease();
         let stop = ctx.cancellation();
+        if engine.initialize_user_settings().await.is_err() {
+            tracing::warn!("User settings file initialization failed");
+        }
         // Establish the baseline before the first external file change.
         let _ = engine.poll_global().await;
+        let schema_watch = watch_schema(engine.clone(), ctx.cancellation()).await;
+        let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone(), Arc::downgrade(engine)));
+        engine.set_change_hook(Some(hook.clone()));
         let preferences = engine.clone();
         let stop_preferences = ctx.cancellation();
         let global_watch = tokio::spawn(async move {
@@ -206,6 +238,7 @@ impl Plugin for SettingsPlugin {
                 services.activity.close_and_drain().await;
                 let _ = watch.await;
                 let _ = global_watch.await;
+                let _ = schema_watch.await;
                 notify.abort();
                 let _ = notify.await;
                 retiring_engine.remove_change_hook(&retiring_hook);

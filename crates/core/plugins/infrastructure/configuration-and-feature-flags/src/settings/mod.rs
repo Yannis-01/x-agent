@@ -9,6 +9,7 @@ mod hooks;
 mod io;
 mod snapshot;
 pub mod storage;
+mod user_files;
 mod validation;
 mod watch;
 mod workspace;
@@ -34,6 +35,7 @@ pub struct SettingsEngine {
 struct Inner {
     paths: SettingsPaths,
     state: Mutex<State>,
+    catalog_changed: tokio::sync::watch::Sender<()>,
     global_target: OnceLock<storage::FileTarget>,
     watch: Mutex<watch::DirectoryWatch>,
     hook: Mutex<Option<Arc<dyn ChangeHook>>>,
@@ -195,6 +197,7 @@ impl SettingsEngine {
             inner: Arc::new(Inner {
                 paths,
                 state: Mutex::new(State::default()),
+                catalog_changed: tokio::sync::watch::channel(()).0,
                 global_target: OnceLock::new(),
                 watch: Mutex::default(),
                 hook: Mutex::new(None),
@@ -211,6 +214,7 @@ impl SettingsEngine {
             state.catalog = Arc::new(catalog);
             state.catalog_epoch += 1;
             state.snapshots.clear();
+            self.inner.catalog_changed.send_replace(());
         }
         Ok(())
     }

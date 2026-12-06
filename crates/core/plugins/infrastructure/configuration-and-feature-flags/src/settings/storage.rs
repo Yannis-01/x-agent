@@ -1,5 +1,6 @@
 //! Lock and publish a whole physical settings file. The guard intentionally remains alive
 //! after commit so the caller can publish the corresponding in-memory record under the lock.
+mod generated;
 mod gitignore;
 mod path;
 #[cfg(unix)]

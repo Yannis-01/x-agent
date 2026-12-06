@@ -103,6 +103,48 @@ async fn global_views_follow_user_settings_when_the_workspace_disables_that_laye
     ));
 }
 
+#[tokio::test]
+async fn a_failed_initial_creation_still_watches_for_an_external_user_file() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    let user = root.join("user");
+    // The bootstrap cannot acquire its lock. An external editor can still create the file.
+    fs::create_dir_all(user.join("settings.json.lock")).unwrap();
+    let settings = user.join("settings.json");
+    let engine = engine(root);
+    engine
+        .register_fields(Registration::new("example", [FieldSpec::string("label")]))
+        .unwrap();
+    let mut events = engine.subscribe();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let plugin = runtime
+        .context()
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+        .await
+        .unwrap();
+    plugin.ready().await.unwrap();
+    assert!(!settings.exists());
+    fs::write(&settings, r#"{"label":"created later"}"#).unwrap();
+    let event = tokio::time::timeout(Duration::from_secs(12), events.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(event.origin, ChangeOrigin::ExternalChange);
+    assert_eq!(
+        event.target,
+        ChangeTarget::SettingsLayer(ConfigSource::User)
+    );
+    let workspace = engine
+        .bind_workspace(binding(root, vec![ConfigSource::User]))
+        .unwrap();
+    let ConfigRead::Workspace(view) = engine.read_config(&workspace, None).await.unwrap() else {
+        panic!()
+    };
+    assert_eq!(view.effective["label"], "created later");
+    engine.close_workspace(&workspace);
+    plugin.retire().await.unwrap();
+}
+
 struct SlowHook {
     path: PathBuf,
     started: Notify,

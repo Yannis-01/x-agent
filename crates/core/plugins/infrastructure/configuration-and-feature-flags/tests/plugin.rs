@@ -8,6 +8,8 @@ use std::sync::Arc;
 mod feature_flags;
 #[path = "plugin/settings_review.rs"]
 mod settings_review;
+#[path = "plugin/user_files.rs"]
+mod user_files;
 
 fn published_service<S: Service>(context: &Context) -> Arc<S> {
     let service = context.get::<S>().unwrap();
