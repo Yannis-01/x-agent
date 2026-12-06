@@ -316,7 +316,9 @@ async fn mount_permissions(
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
-    use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+    use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
+        ExplainPermissionService, PermissionApprovalService,
+    };
 
     // 工具运行时已挂载时，把它的授权范围交给权限插件，权限插件据此登记 plan 模式的两个工具。
     let permission_config = codeagent_plugin_permission::PermissionConfig {
@@ -340,7 +342,10 @@ async fn mount_permissions(
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
         )
         .await?;
+    // 审批插件只有在能读取配置时才发布风险解释服务。
+    let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
+    state.bind_permission_explainer(explainer);
     Ok(())
 }
 

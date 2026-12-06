@@ -150,6 +150,10 @@ fn router_with_transport(
             post(permission_http::reply_permission),
         )
         .route(
+            permission_http::EXPLAIN_PATH,
+            get(permission_http::explain_permission),
+        )
+        .route(
             permission_http::RULES_PATH,
             get(permission_http::list_rules)
                 .post(permission_http::add_rule)
