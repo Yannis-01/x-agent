@@ -10,6 +10,7 @@
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+use agent_runtime_events::{MessagePartDeltaEvent, MessagePartUpdatedEvent};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionMetaTitleService, SessionService,
@@ -31,7 +32,10 @@ use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
     AssistantMessageFinish, EventMessageCreatedProperties, EventMessageCreatedPropertiesInfo,
-    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo,
+    EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
+    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType,
+    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo, Part, TextPart, TextPartTime,
+    TextPartType,
 };
 use core_wire::events::message::{EventMessageCreated, EventMessageRemoved};
 use core_wire::events::session::{
@@ -68,6 +72,8 @@ const MESSAGES: &str = "00000000-0000-4000-8000-000000000004";
 const MISSING: &str = "00000000-0000-4000-8000-000000000005";
 /// `POST /api/v1/session` 建立的会话。
 const LOCAL: &str = "00000000-0000-4000-8000-000000000006";
+/// 发出内容块事件的会话。
+const PARTS: &str = "00000000-0000-4000-8000-000000000007";
 
 /// 事件流在每条带会话的通知上附加的路由字段。它是流按目录过滤事件的依据，
 /// 不在 `core-wire` 的定义里。
@@ -135,6 +141,18 @@ fn message_created(frame: &Value) -> EventMessageCreatedProperties {
 fn message_removed(frame: &Value) -> EventMessageRemovedProperties {
     assert_eq!(frame["type"], "message.removed");
     let event: EventMessageRemoved = wire(frame);
+    event.properties
+}
+
+fn message_part_updated(frame: &Value) -> EventMessagePartUpdatedProperties {
+    assert_eq!(frame["type"], "message.part.updated");
+    let event: EventMessagePartUpdated = wire(frame);
+    event.properties
+}
+
+fn message_part_delta(frame: &Value) -> EventMessagePartDeltaProperties {
+    assert_eq!(frame["type"], "message.part.delta");
+    let event: EventMessagePartDelta = wire(frame);
     event.properties
 }
 
@@ -460,6 +478,103 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["sessionId"], MESSAGES);
     assert_eq!(frame["properties"]["operationId"], "op-1");
 
+    running.stop().await;
+}
+
+/// Agent 运行时发布的模型回复内容块事件经组合根映射为 SSE 通知：`message.part.updated` 带
+/// 内容块的完整快照，`message.part.delta` 带文本增量。两者随广播分发，到达未声明目录过滤的
+/// 实例级事件流；帧去掉路由字段（`directory`）后必须能解码成 `core-wire` 为这两类事件定义
+/// 的结构。
+#[tokio::test]
+async fn message_part_events_reach_the_event_stream() {
+    let mut running = start().await;
+    running.register(PARTS, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    running
+        .probe
+        .emit::<MessagePartUpdatedEvent>(EventMessagePartUpdated {
+            id: "evt_part_1".into(),
+            field_type: EventMessagePartUpdatedType::MessagePartUpdated,
+            properties: EventMessagePartUpdatedProperties {
+                session_id: PARTS.into(),
+                part: Part::TextPart(TextPart {
+                    id: "prt_0".into(),
+                    session_id: PARTS.into(),
+                    message_id: "m1".into(),
+                    field_type: TextPartType::Text,
+                    text: "hello".into(),
+                    synthetic: None,
+                    ignored: None,
+                    time: Some(TextPartTime {
+                        start: 1.0,
+                        end: Some(2.0),
+                    }),
+                    metadata: None,
+                }),
+                time: 2.0,
+                task_id: None,
+                agent_id: None,
+                background_query: None,
+            },
+        });
+    let frame = next_event(&mut running.stream, "message.part.updated").await;
+    let properties = message_part_updated(&frame);
+    assert_eq!(properties.session_id, PARTS);
+    let Part::TextPart(part) = properties.part else {
+        panic!("the frame carries a core-wire text part");
+    };
+    assert_eq!(part.id, "prt_0");
+    assert_eq!(part.message_id, "m1");
+    assert_eq!(part.text, "hello");
+    assert_eq!(
+        part.time.map(|time| (time.start, time.end)),
+        Some((1.0, Some(2.0)))
+    );
+
+    running
+        .probe
+        .emit::<MessagePartDeltaEvent>(EventMessagePartDelta {
+            id: "evt_part_2".into(),
+            field_type: EventMessagePartDeltaType::MessagePartDelta,
+            properties: EventMessagePartDeltaProperties {
+                session_id: PARTS.into(),
+                message_id: "m1".into(),
+                part_id: "prt_0".into(),
+                field: "text".into(),
+                delta: "hello".into(),
+                display_delta: None,
+                agent_id: None,
+                background_query: None,
+            },
+        });
+    let frame = next_event(&mut running.stream, "message.part.delta").await;
+    let properties = message_part_delta(&frame);
+    assert_eq!(properties.session_id, PARTS);
+    assert_eq!(properties.message_id, "m1");
+    assert_eq!(properties.part_id, "prt_0");
+    assert_eq!(properties.field, "text");
+    assert_eq!(properties.delta, "hello");
+
+    // 增量按序累积：第二条增量到达同一条流，内容与顺序都保持原样。
+    running
+        .probe
+        .emit::<MessagePartDeltaEvent>(EventMessagePartDelta {
+            id: "evt_part_3".into(),
+            field_type: EventMessagePartDeltaType::MessagePartDelta,
+            properties: EventMessagePartDeltaProperties {
+                session_id: PARTS.into(),
+                message_id: "m1".into(),
+                part_id: "prt_0".into(),
+                field: "text".into(),
+                delta: "!".into(),
+                display_delta: None,
+                agent_id: None,
+                background_query: None,
+            },
+        });
+    let frame = next_event(&mut running.stream, "message.part.delta").await;
+    assert_eq!(message_part_delta(&frame).delta, "!");
     running.stop().await;
 }
 
