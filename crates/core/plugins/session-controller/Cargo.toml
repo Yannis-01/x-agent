@@ -24,6 +24,11 @@ workspace = true
 [dependencies.core-contracts]
 workspace = true
 
+[dependencies.codeagent-plugin-permission]
+path = "../agent-permissions-and-security/permission"
+
+[dependencies.context-management-contracts]
+workspace = true
 [dependencies.core-wire]
 workspace = true
 

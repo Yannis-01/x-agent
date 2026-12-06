@@ -1,7 +1,8 @@
-//! `session-controller` 的 Cordis 适配入口：解析依赖并注册 `prompt_async` 与 `abort` 两条路由。
+//! `session-controller` 的 Cordis 适配入口：解析依赖并注册 `prompt_async`、`abort` 与 `session_update` 路由。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use std::{convert::Infallible, io, sync::Arc};
 
@@ -30,13 +31,20 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         cordis_plugin_sdk::InjectSpec::none()
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
+            // 会话更新用到会话与权限服务；没有挂载时对应请求返回服务不可用，其余路由不受影响。
+            .optional::<context_management_contracts::session::service::SessionService>()
+            .optional::<SessionPermissionModeService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
         let runtime = ctx
             .service_snapshot::<AgentRuntimeService>()
             .map_err(io::Error::other)?;
-        let generation = Arc::new(api::Generation::new(runtime, ctx.cancellation()));
+        let generation = Arc::new(api::Generation::new(
+            runtime,
+            ctx.context().clone(),
+            ctx.cancellation(),
+        ));
         let http = ctx
             .service_snapshot::<HttpServerService>()
             .map_err(io::Error::other)?;
@@ -69,6 +77,26 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
                 let generation = Arc::clone(&generation);
                 async move { api::abort::abort(generation.active(), principal, path).await }
             }
-        })
+        })?;
+        for path in api::UPDATE_PATHS {
+            registrar.register(&ctx, agent_plugin_http::Method::PATCH, path, {
+                let generation = Arc::clone(&generation);
+                move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
+                      path: axum::extract::Path<String>,
+                      body: axum::body::Body| {
+                    let generation = Arc::clone(&generation);
+                    async move {
+                        api::session_update::session_update(
+                            generation.active(),
+                            principal,
+                            path,
+                            body,
+                        )
+                        .await
+                    }
+                }
+            })?;
+        }
+        Ok(())
     }
 }

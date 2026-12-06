@@ -21,10 +21,9 @@ const CREATE: (Method, &str) = (Method::POST, "/api/v1/session");
 const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
 const DELETE: (Method, &str) = (Method::DELETE, "/api/v1/session/{session_id}");
 const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
-const UPDATE: (Method, &str) = (Method::PATCH, "/api/v1/session/{session_id}");
 
 /// session 插件按设计注册的端点数。
-const SESSION_ROUTES: usize = 6;
+const SESSION_ROUTES: usize = 5;
 
 /// 向某个已注册的 Router 发请求，返回状态码与 JSON 响应体。
 async fn call(
@@ -70,7 +69,7 @@ async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes) {
 #[tokio::test]
 async fn session_plugin_registers_exactly_the_designed_endpoints() {
     let (_dir, routes) = mount().await;
-    for route in [LIST, CREATE, GET, DELETE, MESSAGES, UPDATE] {
+    for route in [LIST, CREATE, GET, DELETE, MESSAGES] {
         assert!(
             routes.router(route.0.clone(), route.1).is_some(),
             "{route:?} was not registered"
@@ -163,109 +162,6 @@ async fn delete_removes_the_session() {
 
     let (status, body) = call(&routes, DELETE, &path, None).await;
     assert_eq!(status, 404, "deleting twice should report not found: {body}");
-}
-
-#[tokio::test]
-async fn update_without_fields_returns_the_current_session() {
-    let (_dir, routes) = mount().await;
-    call(
-        &routes,
-        CREATE,
-        "/api/v1/session",
-        Some(serde_json::json!({ "sessionId": SESSION_ID })),
-    )
-    .await;
-    let (status, body) = call(
-        &routes,
-        UPDATE,
-        &format!("/api/v1/session/{SESSION_ID}"),
-        Some(serde_json::json!({})),
-    )
-    .await;
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(body["id"], SESSION_ID, "{body}");
-}
-
-#[tokio::test]
-async fn update_of_an_unknown_session_is_404() {
-    let (_dir, routes) = mount().await;
-    let missing = "00000000-0000-4000-8000-000000000000";
-    let (status, body) = call(
-        &routes,
-        UPDATE,
-        &format!("/api/v1/session/{missing}"),
-        Some(serde_json::json!({ "permission_mode": "default" })),
-    )
-    .await;
-    assert_eq!(status, 404, "{body}");
-    assert_error(&body, "not_found", "session.not_found");
-}
-
-#[tokio::test]
-async fn update_rejects_fields_the_session_module_does_not_write() {
-    let (_dir, routes) = mount().await;
-    call(
-        &routes,
-        CREATE,
-        "/api/v1/session",
-        Some(serde_json::json!({ "sessionId": SESSION_ID })),
-    )
-    .await;
-    for body in [
-        serde_json::json!({ "title": "renamed" }),
-        serde_json::json!({ "unknownField": 1 }),
-        serde_json::json!({ "permission_mode": 1 }),
-    ] {
-        let (status, response) = call(
-            &routes,
-            UPDATE,
-            &format!("/api/v1/session/{SESSION_ID}"),
-            Some(body.clone()),
-        )
-        .await;
-        assert_eq!(status, 400, "{body}: {response}");
-        assert_error(&response, "invalid_request", "session.invalid_request");
-    }
-}
-
-/// 没有订阅方处理权限模式时不能返回成功：调用方会把空的模式当成已切换。
-#[tokio::test]
-async fn update_fails_when_no_plugin_handles_the_permission_mode() {
-    let (_dir, routes) = mount().await;
-    call(
-        &routes,
-        CREATE,
-        "/api/v1/session",
-        Some(serde_json::json!({ "sessionId": SESSION_ID })),
-    )
-    .await;
-    let (status, body) = call(
-        &routes,
-        UPDATE,
-        &format!("/api/v1/session/{SESSION_ID}"),
-        Some(serde_json::json!({ "permission_mode": "acceptEdits" })),
-    )
-    .await;
-    assert_eq!(status, 400, "{body}");
-    assert_error(&body, "invalid_request", "session.invalid_request");
-}
-
-/// 断言响应体符合错误信封 `{ "error": { "code", "error_code", "message" } }`。
-fn assert_error(body: &Value, code: &str, error_code: &str) {
-    assert_eq!(body["error"]["code"], code, "{body}");
-    assert_eq!(body["error"]["error_code"], error_code, "{body}");
-    assert!(body["error"]["message"].is_string(), "{body}");
-}
-
-#[tokio::test]
-async fn session_plugin_publishes_its_service_without_http() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runtime, _fibers, _seen) =
-        mount_all_with_http(dir.path(), support::test_config(dir.path()), None).await;
-    runtime
-        .context()
-        .service_snapshot::<context_management_contracts::session::service::SessionService>()
-        .expect("SessionService should be published without an HTTP service");
 }
 
 /// 断言响应体符合错误信封 `{ "error": { "code", "error_code", "message" } }`。

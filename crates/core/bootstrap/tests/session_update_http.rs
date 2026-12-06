@@ -1,4 +1,4 @@
-//! 通过真实回环 HTTP 核对会话更新：v1 和 v2 的 `session.update` 都经会话模块和权限插件切换权限模式，
+//! 通过真实回环 HTTP 核对会话更新：v1 和 v2 的 `session.update` 都由 session-controller 分发给权限插件切换权限模式，
 //! 并把实际生效的模式返回给调用方。
 
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
