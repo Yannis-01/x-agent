@@ -4,6 +4,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::DecisionAction;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::SessionService;
@@ -13,12 +14,13 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::session_management::compact::{
     CompactApi, CompactBoundary, CompactDirection, CompactEngine, CompactError, CompactRequest,
-    CompactionCommitted, CompactionFailure, SessionCompacted,
+    CompactionCommitted, CompactionFailure, CompactionResult, PostCompactDecision,
+    PostCompactPayload, PreCompactDecision, PreCompactPayload, SessionCompacted,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactBoundaryEvent, SessionCompactedEvent,
+    CompactBoundaryEvent, CompactPostCompactEvent, CompactPreCompactEvent, SessionCompactedEvent,
 };
-use cordis_plugin_sdk::PluginRunContext;
+use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::{CancellationToken, SessionId};
 use tracing::Instrument;
 use uuid::Uuid;
@@ -120,6 +122,37 @@ impl Compact {
             start: view.messages[start].id.clone(),
             end: view.messages[end].id.clone(),
         };
+        // 引擎跑之前把选择权交给插件：`pre/compact` 可以中止，也可以改写摘要指令。
+        let pre_decision = self
+            .run
+            .context()
+            .waterfall::<CompactPreCompactEvent, _, _>(
+                PreCompactPayload {
+                    session_id: session_id.clone(),
+                    messages: view.messages.clone(),
+                    model: model.clone(),
+                    trigger,
+                    custom_instructions: custom_instructions.clone(),
+                    query_source: QuerySource("compact".to_owned()),
+                },
+                |payload| async move {
+                    Ok::<_, CallbackError>(PreCompactDecision {
+                        action: DecisionAction::Final,
+                        custom_instructions_override: payload.custom_instructions,
+                        strategy_override: None,
+                        additional_keep_config: None,
+                    })
+                },
+            )
+            .await
+            .map_err(|error| CompactError::Engine(format!("pre/compact hook failed: {error:?}")))?;
+        if pre_decision.action == DecisionAction::Abort {
+            return Err(CompactError::Aborted);
+        }
+        let custom_instructions = pre_decision
+            .custom_instructions_override
+            .or(custom_instructions);
+        let rerun_message_id = message_id.clone();
         let engine_request = CompactRequest {
             operation_id: operation_id.to_owned(),
             trigger,
@@ -130,8 +163,77 @@ impl Compact {
             deadline,
             cancellation: cancellation.clone(),
         };
-        let raw_summary = self.run_engine(session_id, engine_request).await?;
+        let mut raw_summary = self.run_engine(session_id, engine_request).await?;
         check_request(deadline, &cancellation)?;
+        // 候选结果已出、尚未落库：`post/compact` 可以中止，或用新指令重跑一次引擎。
+        let post_decision = self
+            .run
+            .context()
+            .waterfall::<CompactPostCompactEvent, _, _>(
+                PostCompactPayload {
+                    session_id: session_id.clone(),
+                    messages: view.messages.clone(),
+                    model: model.clone(),
+                    trigger,
+                    query_source: QuerySource("compact".to_owned()),
+                    candidate: CompactionResult {
+                        boundary_marker: boundary_message(operation_id),
+                        summary_messages: vec![summary_message(operation_id, &raw_summary)],
+                        attachments: Vec::new(),
+                        hook_results: Vec::new(),
+                        messages_to_keep: None,
+                        pre_compact_token_count: 0,
+                        post_compact_token_count: 0,
+                        true_post_compact_token_count: 0,
+                        trigger,
+                        messages_summarized: (end - start + 1) as u32,
+                        direction,
+                        raw_summary: raw_summary.clone(),
+                    },
+                },
+                |_payload| async move {
+                    Ok::<_, CallbackError>(PostCompactDecision {
+                        action: DecisionAction::Final,
+                        custom_instructions_override: None,
+                        strategy_override: None,
+                        additional_keep_config: None,
+                    })
+                },
+            )
+            .await
+            .map_err(|error| {
+                CompactError::Engine(format!("post/compact hook failed: {error:?}"))
+            })?;
+        if post_decision.action == DecisionAction::Abort {
+            return Err(CompactError::Aborted);
+        }
+        if let Some(instructions) = post_decision.custom_instructions_override {
+            raw_summary = self
+                .run_engine(
+                    session_id,
+                    CompactRequest {
+                        operation_id: operation_id.to_owned(),
+                        trigger,
+                        custom_instructions: Some(instructions),
+                        message_id: rerun_message_id,
+                        direction,
+                        model: model.clone(),
+                        deadline,
+                        cancellation: cancellation.clone(),
+                    },
+                )
+                .await?;
+            check_request(deadline, &cancellation)?;
+        }
+        if post_decision.strategy_override.is_some()
+            || post_decision.additional_keep_config.is_some()
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                "compact_hook_overrides_ignored"
+            );
+        }
         let messages = vec![
             boundary_message(operation_id),
             summary_message(operation_id, &raw_summary),
