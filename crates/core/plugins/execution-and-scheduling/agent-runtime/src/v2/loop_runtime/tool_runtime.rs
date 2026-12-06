@@ -1,13 +1,19 @@
 //! 模型发起的工具调用经 Tool Runtime 执行；工具清单由上下文模块提供，不在这里查询。
+//!
+//! 一个调用分两步：`prepare_tool` 校验调用并交给工具运行时，得到待执行的调用或已经
+//! 确定的结果；`invoke_tool` 执行一个待执行的调用。何时执行由工具执行阶段按判定结果决定。
 
-use super::{LoopContext, LoopEngine};
+use super::{
+    LoopContext, LoopEngine,
+    tool_batch::{CallEffect, PreparedSlot},
+};
 use agent_runtime_contracts::execution_and_scheduling::ToolResult;
 use core_contracts::{AgentId, CallContext, RequestId, SubjectId, ToolCallId, TraceId};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionState, ToolGateway,
-    ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation, ToolRuntimeError,
-    ToolRuntimeService,
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionMode,
+    ToolExecutionState, ToolGateway, ToolInvocationResult, ToolName, ToolOutcome,
+    ToolPreparation, ToolPreparedCall, ToolRuntimeError, ToolRuntimeService,
 };
 
 /// 单个工具调用的最长等待；Run 的取消令牌仍然是更高优先级的停止信号。
@@ -20,31 +26,48 @@ struct ToolRuntimeAccess {
 }
 
 impl LoopEngine {
-    /// 执行一次模型发起的工具调用，返回下一次请求里交给模型的文字。
-    pub(super) async fn execute_tool(
+    /// 准备一次模型发起的工具调用：校验名称和策略，然后交给工具运行时。
+    ///
+    /// 返回待执行的调用，或者一个已经确定的结果。工具运行时整体不可用时返回 `None`：
+    /// 这时该调用没有办法再取得结果，本批其余的调用也无法准备。
+    pub(super) async fn prepare_tool(
         &self,
         ctx: &LoopContext,
         id: &str,
         name: &str,
         input: &serde_json::Value,
-    ) -> ToolResult {
+    ) -> Option<PreparedSlot<ToolPreparedCall>> {
         let Some(access) = self.tool_runtime() else {
-            return ToolResult::Rejected("unsupported tool".into());
+            return Some(PreparedSlot::Settled(ToolResult::Rejected(
+                "unsupported tool".into(),
+            )));
         };
         let tool_name = match ToolName::new(name) {
             Ok(tool_name) => tool_name,
-            Err(_) => return ToolResult::Rejected("invalid tool name".into()),
+            Err(_) => {
+                return Some(PreparedSlot::Settled(ToolResult::Rejected(
+                    "invalid tool name".into(),
+                )));
+            }
         };
         let Some(policy) = self.tool_access(ctx, &access.authority) else {
-            return ToolResult::Rejected("tool caller identity is invalid".into());
+            return Some(PreparedSlot::Settled(ToolResult::Rejected(
+                "tool caller identity is invalid".into(),
+            )));
         };
         if !policy.permits_name(&tool_name) {
-            return ToolResult::Rejected("tool is disabled by the tool policy".into());
+            return Some(PreparedSlot::Settled(ToolResult::Rejected(
+                "tool is disabled by the tool policy".into(),
+            )));
         }
         let request = self.tool_request_context(ctx);
         let call_context = match ToolCallContext::new(request, policy) {
             Ok(call_context) => call_context,
-            Err(error) => return ToolResult::Rejected(error.to_string()),
+            Err(error) => {
+                return Some(PreparedSlot::Settled(ToolResult::Rejected(
+                    error.to_string(),
+                )));
+            }
         };
         let call = ToolCall {
             call_id: ToolCallId::new(id),
@@ -57,24 +80,52 @@ impl LoopEngine {
             .await
         {
             Ok(Ok(preparation)) => preparation,
-            Ok(Err(error)) => return runtime_error_result(error),
-            Err(_) => return ToolResult::Failed("tool runtime is unavailable".into()),
+            // 运行时拒绝了这次准备：取消、超时、执行失败和其他拒绝各自结算。
+            Ok(Err(error)) => return Some(PreparedSlot::Settled(runtime_error_result(error))),
+            // 服务调用出错表示运行时不可用，不是单个调用的问题。
+            Err(_) => return None,
         };
-        let result = match prepared {
-            ToolPreparation::Ready(prepared) => {
-                match access
-                    .service
-                    .call_async(move |service, _| async move { service.invoke(prepared).await })
-                    .await
-                {
-                    Ok(Ok(result)) => result,
-                    Ok(Err(error)) => return runtime_error_result(error),
-                    Err(_) => return ToolResult::Failed("tool runtime is unavailable".into()),
-                }
-            }
-            ToolPreparation::Finished(result) => result,
+        Some(match prepared {
+            ToolPreparation::Ready(prepared) => PreparedSlot::Runnable {
+                effect: self.call_effect(&access, &prepared),
+                call: prepared,
+            },
+            ToolPreparation::Finished(result) => PreparedSlot::Settled(tool_result(&result)),
+        })
+    }
+
+    /// 读取一个待执行调用的执行方式；查询出错时按必须独占执行处理。
+    ///
+    /// 查询出错不代表调用被拒绝：它沿用已有的准备凭据照常执行，只是不与其他调用同时执行。
+    fn call_effect(
+        &self,
+        access: &ToolRuntimeAccess,
+        prepared: &ToolPreparedCall,
+    ) -> CallEffect {
+        let query = access
+            .service
+            .call(|service, _| service.execution_mode(prepared));
+        match query {
+            Ok(Ok(ToolExecutionMode::Parallel)) => CallEffect::Parallel,
+            Ok(Ok(ToolExecutionMode::Exclusive)) => CallEffect::Exclusive,
+            Ok(Err(_)) | Err(_) => CallEffect::Unknown,
+        }
+    }
+
+    /// 执行一个已准备的调用，返回下一次请求里交给模型的结果。
+    pub(super) async fn invoke_tool(&self, prepared: ToolPreparedCall) -> ToolResult {
+        let Some(access) = self.tool_runtime() else {
+            return ToolResult::Failed("tool runtime is unavailable".into());
         };
-        tool_result(&result)
+        match access
+            .service
+            .call_async(move |service, _| async move { service.invoke(prepared).await })
+            .await
+        {
+            Ok(Ok(result)) => tool_result(&result),
+            Ok(Err(error)) => runtime_error_result(error),
+            Err(_) => ToolResult::Failed("tool runtime is unavailable".into()),
+        }
     }
 
     /// Tool Runtime 与宿主签发的权限域必须同时存在，否则不发起任何调用。
@@ -151,6 +202,10 @@ fn runtime_error_result(error: ToolRuntimeError) -> ToolResult {
     }
 }
 
+/// 把工具运行时返回的调用结果转成 Loop 的结果。
+///
+/// 已完成的调用保留它返回的文字，被拒绝的调用保留拒绝原因；运行时报告的错误按调用
+/// 是否已经启动区分：没有启动的按拒绝处理，启动之后的取消按取消结算，其余按失败处理。
 fn tool_result(result: &ToolInvocationResult) -> ToolResult {
     match result.outcome() {
         Ok(ToolOutcome::Completed(tool)) => ToolResult::Completed(tool.content.clone()),

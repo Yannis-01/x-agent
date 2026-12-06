@@ -42,21 +42,27 @@ pub(super) enum PreparedSlot<T> {
     },
 }
 
+impl<T> PreparedSlot<T> {
+    /// 返回这个调用是否要求整批逐个执行：必须独占执行，或者执行方式未知。
+    ///
+    /// 准备阶段已有结果的调用没有执行方式，不参与判定，所以返回假。
+    pub(super) fn requires_sequential(&self) -> bool {
+        matches!(
+            self,
+            Self::Runnable {
+                effect: CallEffect::Exclusive | CallEffect::Unknown,
+                ..
+            }
+        )
+    }
+}
+
 /// 判定一批调用如何执行。
 ///
 /// 只要有一个待执行的调用必须独占执行，或者它的执行方式未知，整批就逐个执行；
 /// 准备阶段已有结果的调用没有执行模式，不参与判定。
 pub(super) fn batch_mode<T>(batch: &[PreparedSlot<T>]) -> BatchMode {
-    let needs_exclusive = batch.iter().any(|slot| {
-        matches!(
-            slot,
-            PreparedSlot::Runnable {
-                effect: CallEffect::Exclusive | CallEffect::Unknown,
-                ..
-            }
-        )
-    });
-    if needs_exclusive {
+    if batch.iter().any(PreparedSlot::requires_sequential) {
         BatchMode::Sequential
     } else {
         BatchMode::Parallel
@@ -87,6 +93,11 @@ impl<T> ResultSlots<T> {
         if let Some(slot) = self.slots.get_mut(index) {
             *slot = Some(result);
         }
+    }
+
+    /// 返回槽位的数量，也就是这一批调用的数量。
+    pub(super) fn len(&self) -> usize {
+        self.slots.len()
     }
 
     /// 按调用顺序取出全部结果；还有调用没有结果时返回 `None`。

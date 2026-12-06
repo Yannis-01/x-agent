@@ -1,31 +1,25 @@
 use super::{
     LoopContext, LoopEngine,
     session_append_invoke::{append_tool_results, session_service},
+    tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
-use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolResult};
 use model_access_contracts::inference::ContentBlock;
+use tool_execution_contracts::ToolPreparedCall;
 
 impl LoopEngine {
     /// 执行本轮模型返回的工具调用，结果按调用顺序归集。
     ///
-    /// 所有调用结束后，把每个工具结果写入会话。写入失败记为工具阶段的错误：
-    /// 工具本身已经执行完，但会话里缺少结果，所以本轮按失败结算。
+    /// 先准备第一个调用并按它的执行方式决定这一批如何执行；全部调用结束后，把每个
+    /// 工具结果按调用顺序写入会话。写入失败记为工具阶段的错误：工具本身已经执行完，
+    /// 但会话里缺少结果，所以本轮按失败结算。
     pub(super) async fn tool_execution(
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
-        let mut results = Vec::with_capacity(ctx.current_turn.tool_calls.len());
-        for block in &ctx.current_turn.tool_calls {
-            let ContentBlock::ToolUse {
-                id, name, input, ..
-            } = block
-            else {
-                unreachable!("tool calls only contain ToolUse blocks");
-            };
-            let result = self.execute_tool(ctx, id, name, input).await;
-            results.push(result);
-        }
-        let count = results.len() as u32;
+        let results = self.run_batch(ctx).await;
+        // 工具调用计数按模型给出的调用数量累计，与执行方式和单个调用的结果无关。
+        let count = u32::try_from(ctx.current_turn.tool_calls.len()).unwrap_or(u32::MAX);
         ctx.payload.turn.tool_results = results;
         ctx.current_turn.summary.usage.tool_calls = count;
         ctx.current_turn.summary.tools_submitted = count;
@@ -45,4 +39,199 @@ impl LoopEngine {
         .await
         .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
+
+    /// 执行本轮的全部工具调用，按调用顺序返回每个调用的结果。
+    ///
+    /// 先准备第一个调用并读取它的执行方式：必须独占执行时整批逐个执行，后面的调用
+    /// 轮到时再准备。否则把其余调用也准备出来再判定一次，这样后面出现的独占调用
+    /// 也能让整批改为逐个执行。
+    async fn run_batch(&self, ctx: &LoopContext) -> Vec<ToolResult> {
+        let calls = tool_calls(ctx);
+        let mut slots = ResultSlots::new(calls.len());
+        let Some((first, rest)) = calls.split_first() else {
+            return Vec::new();
+        };
+        // 第一个调用准备不出来，说明工具运行时不可用：本轮每个调用都无法取得结果。
+        let Some(first) = self.prepare_slot(ctx, &mut slots, 0, first).await else {
+            fill_from(&mut slots, 0, unavailable_result());
+            return collected(slots);
+        };
+        if first.requires_sequential() {
+            self.run_sequential(ctx, &mut slots, first, rest).await;
+            return collected(slots);
+        }
+        // 第一个调用可以与其他调用同时执行，或者已经有结果：把其余调用也准备出来，
+        // 这样后面出现的独占调用也能让整批改为逐个执行。
+        let mut batch = vec![first];
+        for (offset, call) in rest.iter().enumerate() {
+            let index = offset + 1;
+            let slot = match self.prepare_slot(ctx, &mut slots, index, call).await {
+                Some(slot) => slot,
+                // 工具运行时不可用：后面的调用都无法准备。已经准备好的调用照常结算。
+                None => {
+                    fill_from(&mut slots, index, unavailable_result());
+                    break;
+                }
+            };
+            batch.push(slot);
+        }
+        match batch_mode(&batch) {
+            // 这一批里已经准备好的调用按调用顺序逐个执行；没有需要再准备的调用。
+            BatchMode::Sequential => self.run_prepared_in_order(&mut slots, 0, &batch).await,
+            BatchMode::Parallel => self.run_parallel(&mut slots, batch).await,
+        }
+        collected(slots)
+    }
+
+    /// 准备一个调用并把已有结果写进它的槽位；返回它是否等待执行。
+    ///
+    /// 工具运行时整体不可用时返回 `None`。
+    async fn prepare_slot(
+        &self,
+        ctx: &LoopContext,
+        slots: &mut ResultSlots<ToolResult>,
+        index: usize,
+        call: &ToolCallRef<'_>,
+    ) -> Option<PreparedSlot<ToolPreparedCall>> {
+        let slot = self.prepare_tool(ctx, call.id, call.name, call.input).await?;
+        if let PreparedSlot::Settled(result) = &slot {
+            slots.put(index, result.clone());
+        }
+        Some(slot)
+    }
+
+    /// 逐个执行本轮的调用：轮到每个调用时才准备它，准备后立即执行。
+    ///
+    /// `leading` 是已经准备好的第一个调用，直接执行，不再准备；`rest` 是还没有准备的
+    /// 调用，按顺序逐个准备并执行。准备下一个调用之前检查取消令牌：运行已取消时，
+    /// 后面的调用不再准备和执行，各记为已取消。
+    async fn run_sequential(
+        &self,
+        ctx: &LoopContext,
+        slots: &mut ResultSlots<ToolResult>,
+        leading: PreparedSlot<ToolPreparedCall>,
+        rest: &[ToolCallRef<'_>],
+    ) {
+        self.run_prepared_in_order(slots, 0, &[leading]).await;
+        for (offset, call) in rest.iter().enumerate() {
+            let index = offset + 1;
+            // 还没有准备的调用在运行取消后不再准备，直接记为已取消。
+            if ctx.is_cancelled() {
+                fill_from(slots, index, ToolResult::Cancelled);
+                return;
+            }
+            let slot = match self.prepare_slot(ctx, slots, index, call).await {
+                Some(slot) => slot,
+                // 工具运行时不可用：这个调用和它后面的调用都无法取得结果。
+                None => {
+                    fill_from(slots, index, unavailable_result());
+                    return;
+                }
+            };
+            self.run_prepared_in_order(slots, index, &[slot]).await;
+        }
+    }
+
+    /// 按顺序执行一批已经准备好的调用，一个返回之后才开始下一个。
+    ///
+    /// `first_index` 是这批调用里第一个调用的下标。已经准备好的调用全部照常执行：运行
+    /// 已取消时也调用工具运行时，由它按取消结算。丢弃一个已准备的调用等于请求取消，
+    /// 但 Loop 拿不到它的终态。
+    async fn run_prepared_in_order(
+        &self,
+        slots: &mut ResultSlots<ToolResult>,
+        first_index: usize,
+        prepared: &[PreparedSlot<ToolPreparedCall>],
+    ) {
+        for (offset, slot) in prepared.iter().enumerate() {
+            self.run_one(slots, first_index + offset, slot).await;
+        }
+    }
+
+    /// 执行一个准备结果，把结果写进下标为 `index` 的槽位。
+    ///
+    /// 已有结果的调用在准备时就已经写入了结果，这里什么也不做。待执行的调用在运行
+    /// 已取消时仍然执行：结果取自工具运行时的返回，运行时在放行之前会读取取消令牌并
+    /// 按取消结算，工具体不会执行。
+    async fn run_one(
+        &self,
+        slots: &mut ResultSlots<ToolResult>,
+        index: usize,
+        slot: &PreparedSlot<ToolPreparedCall>,
+    ) {
+        let PreparedSlot::Runnable { call, .. } = slot else {
+            return;
+        };
+        let result = self.invoke_tool(call.clone()).await;
+        slots.put(index, result);
+    }
+
+    /// 同时执行一批已经准备好的调用，等它们全部返回。
+    ///
+    /// 待执行的调用一起放行；已有结果的调用不需要执行。每个调用的结果带着它在批次里的
+    /// 位置返回，全部返回之后才写进各自的槽位，等待期间不持有任何锁。
+    async fn run_parallel(
+        &self,
+        slots: &mut ResultSlots<ToolResult>,
+        batch: Vec<PreparedSlot<ToolPreparedCall>>,
+    ) {
+        let running: Vec<(usize, ToolPreparedCall)> = batch
+            .into_iter()
+            .enumerate()
+            .filter_map(|(index, slot)| match slot {
+                PreparedSlot::Runnable { call, .. } => Some((index, call)),
+                PreparedSlot::Settled(_) => None,
+            })
+            .collect();
+        let executed: Vec<(usize, ToolResult)> =
+            futures_util::future::join_all(running.into_iter().map(|(index, call)| async move {
+                (index, self.invoke_tool(call).await)
+            }))
+            .await;
+        for (index, result) in executed {
+            slots.put(index, result);
+        }
+    }
+}
+
+/// 一个工具调用在模型回复里的三个字段；准备和执行按借用读取它们。
+struct ToolCallRef<'a> {
+    /// 模型给出的调用标识。
+    id: &'a str,
+    /// 被调用的工具名。
+    name: &'a str,
+    /// 模型给出的调用参数。
+    input: &'a serde_json::Value,
+}
+
+/// 按调用顺序取出本轮的工具调用。
+fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
+    ctx.current_turn
+        .tool_calls
+        .iter()
+        .map(|block| match block {
+            ContentBlock::ToolUse { id, name, input, .. } => ToolCallRef { id, name, input },
+            _ => unreachable!("tool calls only contain ToolUse blocks"),
+        })
+        .collect()
+}
+
+/// 工具运行时不可用时一个调用的结果；这个调用没有办法再取得结果。
+fn unavailable_result() -> ToolResult {
+    ToolResult::Failed("tool runtime is unavailable".into())
+}
+
+/// 把从 `from` 起的每个槽位填上同一个结果。
+fn fill_from(slots: &mut ResultSlots<ToolResult>, from: usize, result: ToolResult) {
+    for index in from..slots.len() {
+        slots.put(index, result.clone());
+    }
+}
+
+/// 按调用顺序取出全部结果。
+///
+/// 到这里时每个槽位都已经填上结果：已有结果的调用在准备时写入，其余调用在执行、取消
+/// 或运行时不可用时写入。
+fn collected(slots: ResultSlots<ToolResult>) -> Vec<ToolResult> {
+    slots.collect_in_call_order().unwrap_or_default()
 }
