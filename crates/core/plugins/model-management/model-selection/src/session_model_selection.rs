@@ -1,4 +1,4 @@
-//! 会话当前模型选择，由模型插件维护在主库。
+//! Model selections for transcript-backed sessions, stored in the main SQLite database.
 
 use context_management_contracts::session::{
     SessionError,
@@ -18,7 +18,7 @@ pub use model_selection_contracts::TranscriptModelError;
 pub struct TranscriptModelStore {
     database: DatabaseHandle,
     sessions: ServiceRef<SessionService>,
-    metadata: ServiceRef<SessionMetaService>,
+    legacy_metadata: ServiceRef<SessionMetaService>,
 }
 
 impl Service for TranscriptModelStore {
@@ -32,16 +32,16 @@ impl TranscriptModelReader for TranscriptModelStore {
 }
 
 impl TranscriptModelStore {
-    /// 使用主库连接、会话查询和会话元数据服务构建模型映射存储。
+    /// 使用主库连接、会话查询和旧会话元数据服务构建模型映射存储。
     pub fn new(
         database: DatabaseHandle,
         sessions: ServiceRef<SessionService>,
-        metadata: ServiceRef<SessionMetaService>,
+        legacy_metadata: ServiceRef<SessionMetaService>,
     ) -> Self {
         Self {
             database,
             sessions,
-            metadata,
+            legacy_metadata,
         }
     }
 
@@ -88,7 +88,7 @@ impl TranscriptModelSession<'_> {
         let lookup = self.id.clone();
         let legacy = self
             .store
-            .metadata
+            .legacy_metadata
             .call_async(|service, _| async move {
                 service
                     .api

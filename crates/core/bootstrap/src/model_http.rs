@@ -3,7 +3,9 @@
 use crate::{
     ErrorResponse, RequestIdentity, ServerState,
     device_credentials::TokenScope,
-    model_scope::{ModelScopeError, authorize_model_catalog_scope},
+    model_scope::{
+        ModelScopeError, admission_scope, authorize_model_catalog_scope, load_session_model_scope,
+    },
     write_json::WriteJson,
 };
 use agent_runtime_contracts::TurnAdmissionScope;
@@ -220,10 +222,38 @@ async fn session_model(
         SessionModelRequest::Read => TokenScope::Read,
         _ => TokenScope::Write,
     };
-    if state.identify(&headers, token_scope).is_none() {
+    let Some(identity) = state.identify(&headers, token_scope) else {
         return ModelHttpError::Unauthorized.into_response();
+    };
+    let launcher = matches!(identity, RequestIdentity::Launcher);
+    let primary_state = state.clone();
+    let primary_id = session_id.clone();
+    let primary_request = request.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let scope = identity.admission_scope();
+        load_session_model_scope(&primary_state, &primary_id, scope)?;
+        let selector = primary_state
+            .model_selector()
+            .ok_or(ModelHttpError::Unavailable)?;
+        match primary_request {
+            SessionModelRequest::Read => Ok(selector.current(&primary_id, scope)?.model),
+            SessionModelRequest::Set(model) => {
+                selector.select_for_session(&primary_id, scope, &model)?;
+                Ok(model)
+            }
+            SessionModelRequest::RestoreDefault => {
+                Ok(selector.restore_default(&primary_id, scope)?)
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(Err(ModelHttpError::SessionNotFound)) if launcher => {
+            model_response(transcript_session_model(&state, &session_id, request).await)
+        }
+        Ok(result) => model_response(result),
+        Err(_) => ModelHttpError::Unavailable.into_response(),
     }
-    model_response(transcript_session_model(&state, &session_id, request).await)
 }
 
 fn model_response(result: Result<ModelRef, ModelHttpError>) -> Response {
@@ -247,7 +277,7 @@ async fn transcript_session_model(
     let Some(port) = state.transcript_session_models.as_ref() else {
         return Err(ModelHttpError::SessionNotFound);
     };
-    // 当前模型由模型插件维护；这里只负责认证，会话存在性由 SessionService 校验。
+    // 转录会话尚无设备归属映射，此路径只接受已通过认证的 Launcher。
     let session_id = SessionId::from(session_id);
     let state = state.clone();
     let port = port.clone();
@@ -310,6 +340,22 @@ fn transcript_session_error(error: TranscriptModelError) -> ModelHttpError {
         TranscriptModelError::SessionNotFound => ModelHttpError::SessionNotFound,
         TranscriptModelError::Unavailable => ModelHttpError::Unavailable,
     }
+}
+
+pub(crate) fn session_selection(
+    state: &ServerState,
+    session_id: &str,
+    owner: Option<&str>,
+) -> Result<Option<ModelReference>, ModelSelectionError> {
+    state
+        .model_selector()
+        .map(|selector| {
+            load_session_model_scope(state, session_id, admission_scope(owner))?;
+            selector
+                .current(session_id, admission_scope(owner))
+                .map(|choice| model_reference(choice.model))
+        })
+        .transpose()
 }
 
 pub(crate) async fn get_default_model(
