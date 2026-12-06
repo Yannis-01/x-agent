@@ -40,6 +40,11 @@ async fn list(hooks: &CodeAgentHooksService, query: HooksQuery) -> Result<Json<V
         .or_else(|| std::env::current_dir().ok())
         .ok_or_else(|| ApiError::internal("current directory unavailable"))?;
     let session_id = query.session_id.unwrap_or_default();
+    hooks
+        .0
+        .prepare_settings(&cwd, &session_id)
+        .await
+        .map_err(|error| ApiError::internal(error.to_string()))?;
     let entries = hooks
         .0
         .list(&cwd, &session_id)
@@ -58,7 +63,16 @@ async fn list(hooks: &CodeAgentHooksService, query: HooksQuery) -> Result<Json<V
             .expect("hook event group is an array")
             .push(entry_json(entry));
     }
-    let event_metadata: Vec<Value> = catalog.iter().map(|metadata| json!({"event": metadata.event, "summary": metadata.event, "description": metadata.event, "matcherField": null, "matcherValues": null})).collect();
+    let event_metadata: Vec<Value> = catalog
+        .iter()
+        .map(|metadata| {
+            let mut entry = Map::new();
+            entry.insert("event".into(), json!(metadata.event));
+            entry.insert("summary".into(), json!(metadata.event));
+            entry.insert("description".into(), json!(metadata.event));
+            Value::Object(entry)
+        })
+        .collect();
     let hook_events: Vec<&str> = catalog
         .iter()
         .map(|metadata| metadata.event.as_str())
@@ -69,7 +83,25 @@ async fn list(hooks: &CodeAgentHooksService, query: HooksQuery) -> Result<Json<V
 }
 
 fn entry_json(entry: &HookInfo) -> Value {
-    json!({"event": entry.event, "config": entry.config, "source": source_name(entry.source), "matcher": entry.matcher, "pluginName": entry.plugin_name, "id": entry.id, "handlerType": entry.handler_type, "originId": entry.origin_id, "enabled": entry.enabled, "triggerAvailable": entry.trigger_available, "unavailableReason": entry.unavailable_reason})
+    let mut value = Map::new();
+    value.insert("event".into(), json!(entry.event));
+    value.insert("config".into(), entry.config.clone());
+    value.insert("source".into(), json!(source_name(entry.source)));
+    value.insert("id".into(), json!(entry.id));
+    value.insert("handlerType".into(), json!(entry.handler_type));
+    value.insert("originId".into(), json!(entry.origin_id));
+    value.insert("enabled".into(), json!(entry.enabled));
+    value.insert("triggerAvailable".into(), json!(entry.trigger_available));
+    if let Some(matcher) = &entry.matcher {
+        value.insert("matcher".into(), json!(matcher));
+    }
+    if let Some(plugin_name) = &entry.plugin_name {
+        value.insert("pluginName".into(), json!(plugin_name));
+    }
+    if let Some(reason) = &entry.unavailable_reason {
+        value.insert("unavailableReason".into(), json!(reason));
+    }
+    Value::Object(value)
 }
 
 fn source_name(source: HookSourceKind) -> &'static str {
@@ -81,3 +113,7 @@ fn source_name(source: HookSourceKind) -> &'static str {
         HookSourceKind::Session => "sessionHook",
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/plugin_http.rs"]
+mod tests;

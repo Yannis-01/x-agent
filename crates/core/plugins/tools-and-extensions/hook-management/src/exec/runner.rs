@@ -1137,6 +1137,22 @@ impl CodeAgentHooks for HooksHandle {
         })
     }
 
+    fn prepare_settings<'a>(
+        &'a self,
+        cwd: &'a std::path::Path,
+        session_id: &'a str,
+    ) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .prepare_settings(
+                    (!session_id.is_empty()).then_some(session_id),
+                    cwd,
+                    false,
+                )
+                .await
+        })
+    }
+
     fn replace(&self, registrations: Vec<HookRegistration>) -> Result<u64, HookError> {
         self.0.available()?;
         self.0.store.replace(HookScope::Global, registrations)
