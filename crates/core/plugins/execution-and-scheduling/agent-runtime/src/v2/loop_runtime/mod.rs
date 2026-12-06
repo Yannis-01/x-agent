@@ -13,6 +13,7 @@ mod part_snapshot;
 mod phases;
 mod session_append_invoke;
 mod stop_state;
+mod tool_batch;
 mod tool_execution_invoke;
 mod tool_runtime;
 
