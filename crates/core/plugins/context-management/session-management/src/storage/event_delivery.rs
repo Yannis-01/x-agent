@@ -102,7 +102,9 @@ impl SseEventSource for SqliteStore {
         directory: Option<&str>,
         session: Option<&str>,
     ) -> Result<bool, String> {
-        if directory.is_none() && session.is_none() {
+        // `directory` 只是实例流的过滤键：本机使用者订阅任意目录都不要求该目录已有登记的会话，
+        // 新目录在创建首个会话之前同样可以订阅。只有显式绑定会话时才校验归属。
+        if session.is_none() {
             return Ok(true);
         }
         let mut issues = Vec::new();
