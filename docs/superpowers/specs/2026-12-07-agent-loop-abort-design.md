@@ -1,6 +1,6 @@
 # Agent Loop 中止（Abort）重设计
 
-> 状态：待审阅。本文定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）在用户中止一次运行时的行为，重点是工具执行中的中止。停止状态沿用 [Agent Loop 停止逻辑重设计](2026-12-04-loop-stop-logic-design.md) 定义的 `StopState`，本文不新增停止状态。
+> 状态：已确认，待实现。实现计划见 [Agent Loop 中止重设计 Implementation Plan](../plans/2026-12-07-agent-loop-abort.md)。本文定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）在用户中止一次运行时的行为，重点是工具执行中的中止。停止状态沿用 [Agent Loop 停止逻辑重设计](2026-12-04-loop-stop-logic-design.md) 定义的 `StopState`，本文不新增停止状态。
 
 ## 1. 背景
 
@@ -136,7 +136,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 
 - 循环只负责丢弃工具调用，不负责也不等待进程结束。
 - shell 工具被丢弃时发出结束信号。结束进程树由执行器的独立监督任务负责，它不依赖循环是否还在等待。
-- 执行器的宽限期从 5 秒改为 0：收到结束信号后立即强制结束整个进程树，再确认进程已经退出。确认环节有自己的时限，不占用循环。
+- 执行器的宽限期从 5 秒改为 0：收到结束信号后立即强制结束整个进程树，再确认进程已经退出。确认环节有自己的时限，不占用循环。写实现计划时核对代码发现：shell 工具的配置校验（`tool-shell` 的 `ShellExecutorConfig::validate`）目前要求宽限期为正数，需要一并放宽才能配置为 0；执行器本身的代码不改，它已经接受 0。
 - 取舍：工具超时也改为立即强制结束。在非 Windows 平台上，这意味着会响应 TERM 信号的工具在超时后来不及做清理。Windows 上温和结束对控制台进程基本不起作用，原来的 5 秒多数情况下只是在等待。
 - 回到 idle 和进程实际结束是两个时刻。下一条消息紧接着运行时，旧进程可能还在退出确认的过程中。
 
@@ -213,7 +213,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 
 | 编号 | 场景 | 断言 |
 |---|---|---|
-| 13 | 并行执行多个 Bash 时中止 | 整批进程树都结束 |
+| 13 | 并行执行多个 Bash 时中止 | 整批进程树都结束。**当前无法构造**：`Bash` 是独占调用，现有工具里没有可以并行、单次又足够慢的工具。整批在途调用一起丢弃由 `agent-runtime` 的集成测试覆盖（`tests/loop_tool_batch.rs`），e2e 不新增这条用例 |
 
 所有用例共同断言：
 
@@ -238,6 +238,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 | `agent-runtime/src/v2/loop_runtime/engine.rs` | 轮次结算开始时写入终止说明 |
 | `agent-runtime/src/v2/loop_runtime/handle.rs` | 状态变化时发出事件 |
 | `bootstrap/src/service/runtime_plugins/tools.rs` | 执行器宽限期改为 0 |
+| `tool-shell/src/shell.rs` | 配置校验允许 0 宽限期 |
 | CodeAgentContracts：`agent-runtime-contracts` | 新增 `LoopStatusEvent` 和通知类型 |
 
 ## 8. 与概要设计 V1.1 的对应
