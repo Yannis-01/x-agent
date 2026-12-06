@@ -74,6 +74,26 @@ pub struct ServerOptions {
 }
 
 impl ServerOptions {
+    const FORWARD_STDERR_ENV: &str = "CODEAGENT3_SDK_FORWARD_STDERR";
+
+    /// Enable forwarding child stderr after readiness (kernel notifications only before readiness).
+    /// Defaults to false. Only this launch's explicit environment is consulted.
+    pub fn with_forward_stderr(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.env.insert(Self::FORWARD_STDERR_ENV.into(), "1".into());
+        } else {
+            self.env
+                .remove(std::ffi::OsStr::new(Self::FORWARD_STDERR_ENV));
+        }
+        self
+    }
+
+    fn forwards_stderr(&self) -> bool {
+        self.env
+            .get(std::ffi::OsStr::new(Self::FORWARD_STDERR_ENV))
+            .is_some_and(|value| value == "1")
+    }
+
     pub fn with_credentials(
         mut self,
         app_id: impl Into<String>,
