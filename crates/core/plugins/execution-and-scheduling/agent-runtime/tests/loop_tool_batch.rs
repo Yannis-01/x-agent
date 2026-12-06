@@ -1611,3 +1611,85 @@ async fn sdv_settlement_writes_that_exceed_the_time_limit_are_reported() {
         "neither the tool result nor the notice was written"
     );
 }
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回三个可并行的调用；它们开始执行后让会话的每次写入都等待 10 秒，再中止运行。
+/// 2. 确认三个工具结果在同一个结算时限处各自放弃、各记一条错误，终止说明再记一条；
+///    循环只等了一次时限，运行仍然以被中断结束。
+#[tokio::test]
+async fn sdv_every_settlement_write_that_runs_out_of_time_is_reported() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "fast"), ("b", "fast"), ("c", "fast")], seen),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 3).await;
+    // 此后的每次写入都要等 10 秒，超过结算写入的 3 秒时限。
+    sessions.delay_appends(std::time::Duration::from_secs(10));
+    handle.abort();
+    let started = std::time::Instant::now();
+    let report = tokio::time::timeout(WAIT, running.report())
+        .await
+        .expect("the loop did not give up on the settlement writes");
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the settlement writes are bounded by one time limit: {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    let errors: Vec<(&ErrorPhase, &str)> = report
+        .errors
+        .iter()
+        .map(|error| (&error.phase, error.message.as_str()))
+        .collect();
+    let tool_errors: Vec<&str> = errors
+        .iter()
+        .filter(|(phase, _)| **phase == ErrorPhase::ToolExecution)
+        .map(|(_, message)| *message)
+        .collect();
+    assert_eq!(
+        tool_errors.len(),
+        3,
+        "one error per tool result that was given up: {errors:?}"
+    );
+    for (message, id) in tool_errors.iter().zip(["a", "b", "c"]) {
+        assert!(
+            message.contains(&format!("tool result {id} was not written"))
+                && message.contains("time limit"),
+            "the error names the call and the time limit: {message}"
+        );
+    }
+    let notice_errors: Vec<&str> = errors
+        .iter()
+        .filter(|(phase, _)| **phase == ErrorPhase::Finalize)
+        .map(|(_, message)| *message)
+        .collect();
+    assert_eq!(notice_errors.len(), 1, "{errors:?}");
+    assert!(
+        notice_errors[0].contains("interruption notice") && notice_errors[0].contains("time limit"),
+        "the notice error names the notice and the time limit: {}",
+        notice_errors[0]
+    );
+    assert_eq!(report.errors.len(), 4, "{errors:?}");
+    for error in &report.errors {
+        assert_eq!(error.reason, LoopErrorReason::HandlerFailed);
+    }
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Assistant:use:b",
+            "Assistant:use:c"
+        ],
+        "no tool result and no notice was written"
+    );
+}

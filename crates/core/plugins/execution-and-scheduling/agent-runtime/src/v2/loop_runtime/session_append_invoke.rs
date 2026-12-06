@@ -84,19 +84,40 @@ impl LoopEngine {
 }
 
 /// 结算写入超过时限时的错误说明；调用方在前面加上是哪一条写入没有写成。
+///
+/// 文字里的时长必须与 [`SETTLEMENT_TIMEOUT`](super::SETTLEMENT_TIMEOUT) 保持一致。
 const SETTLEMENT_TIMEOUT_ERROR: &str = "the settlement writes exceeded their time limit of 3s";
+
+/// 一次结算写入没有写成的原因。
+enum SettlementWriteError {
+    /// 写入超过了结算时限的剩余时间，循环不再等它。
+    TimedOut,
+    /// 会话服务拒绝了这次写入，或者服务调用本身出错。
+    Failed(String),
+}
+
+impl std::fmt::Display for SettlementWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str(SETTLEMENT_TIMEOUT_ERROR),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
 
 /// 把一条消息写入会话；运行被取消后只允许用到结算时限的剩余时间。
 ///
-/// 没有被取消的运行不受时限约束。被取消后，超过剩余时间的写入按失败返回：
-/// 这条写入不会完成，调用方按写入失败处理。
+/// 没有被取消的运行不受时限约束。被取消后，超过剩余时间的写入按超时返回：
+/// 循环不再等这次写入，它是否落盘由会话服务决定。
 async fn append_settling(
     ctx: &mut LoopContext,
     sessions: &ServiceRef<SessionService>,
     message: Message,
-) -> Result<(), String> {
+) -> Result<(), SettlementWriteError> {
     let Some(left) = ctx.settle_budget() else {
-        return append_message(sessions, &ctx.input.session_id, message).await;
+        return append_message(sessions, &ctx.input.session_id, message)
+            .await
+            .map_err(SettlementWriteError::Failed);
     };
     match tokio::time::timeout(
         left,
@@ -104,8 +125,8 @@ async fn append_settling(
     )
     .await
     {
-        Ok(result) => result,
-        Err(_) => Err(SETTLEMENT_TIMEOUT_ERROR.to_owned()),
+        Ok(result) => result.map_err(SettlementWriteError::Failed),
+        Err(_) => Err(SettlementWriteError::TimedOut),
     }
 }
 
@@ -174,7 +195,10 @@ pub(super) async fn append_completed_block(
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
 ///
 /// 没有会话服务时什么也不做。运行被取消后，写入受结算时限约束（见 [`append_settling`]）；
-/// 时限用完时后面的结果不再写入。写入失败立即返回，已经写入的结果不回滚；
+/// 时限用完时后面的结果不再写入，每个没有写成的结果各记一条工具执行阶段的错误，
+/// 循环继续处理下一个结果并正常返回：超时只会发生在被中止的运行里，这一轮本来就不会成功。
+///
+/// 会话服务拒绝写入或服务调用出错时立即返回错误，已经写入的结果不回滚；
 /// 返回的错误说明里带上出错的工具调用 ID。
 pub(super) async fn append_tool_results(
     ctx: &mut LoopContext,
@@ -189,9 +213,19 @@ pub(super) async fn append_tool_results(
         let ContentBlock::ToolUse { id, .. } = call else {
             unreachable!("tool calls only contain ToolUse blocks");
         };
-        append_settling(ctx, sessions, tool_result_message(id, result))
-            .await
-            .map_err(|error| format!("tool result {id} was not written: {error}"))?;
+        if let Err(error) = append_settling(ctx, sessions, tool_result_message(id, result)).await {
+            let message = format!("tool result {id} was not written: {error}");
+            match error {
+                SettlementWriteError::TimedOut => {
+                    ctx.record_error(
+                        ErrorPhase::ToolExecution,
+                        LoopErrorReason::HandlerFailed,
+                        message,
+                    );
+                }
+                SettlementWriteError::Failed(_) => return Err(message),
+            }
+        }
     }
     Ok(())
 }
