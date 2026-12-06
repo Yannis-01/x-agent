@@ -88,19 +88,32 @@ impl<'a> PartEventEmitter<'a> {
     /// 响应开始：采用模型调用给出的消息标识；流给出新的尝试标识时，之后的内容块属于新的消息。
     ///
     /// 自动重试会让同一次请求里出现多个尝试，每次尝试有自己的消息标识；重试前后的内容不能拼成一条消息。
+    ///
+    /// 适配器不带响应开始标记、或者标记里没有消息标识时，在这里补一个（见
+    /// [`Self::ensure_message_id`]）：缺了它，写回会话的每个内容块会被逐条编号成不同的消息，
+    /// 客户端的 part 事件也对不上这条回复。
     fn begin_response(&mut self, header: &BlockHeader) {
         if self.attempt == Some(header.attempt_id) {
             return;
         }
         self.attempt = Some(header.attempt_id);
         self.message_id = header.message_id.clone().unwrap_or_default();
+        self.ensure_message_id();
         self.started_blocks.clear();
+    }
+
+    /// 保证这次回复有消息标识：没有时补一个，同一次尝试的所有内容块共用。
+    fn ensure_message_id(&mut self) {
+        if self.message_id.is_empty() {
+            self.message_id = next_message_id();
+        }
     }
 
     /// 返回内容块的身份和开始时间，并说明这个分片是否是该块的第一个分片。
     ///
     /// 块第一次出现时把当前时间记为开始时间；之后沿用第一次记下的值。
     fn begin_block(&mut self, block_index: u32) -> (PartIdentity, u64, bool) {
+        self.ensure_message_id();
         let mut just_started = false;
         let started_at_ms = *self.started_blocks.entry(block_index).or_insert_with(|| {
             just_started = true;
@@ -227,4 +240,17 @@ fn next_event_id() -> String {
     use std::sync::atomic::Ordering;
     let sequence = EVENT_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
     format!("evt_{sequence}")
+}
+
+/// 回复标识的分配序号；与事件标识分开计数。
+static MESSAGE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 分配一个新的回复标识，形如 `msg_<毫秒>_<序号>`。
+///
+/// 只在适配器没给出消息标识时使用：时间戳带上进程内的序号，同一进程里不会重复，跨进程重启
+/// 也不会与已落盘的消息重号。
+fn next_message_id() -> String {
+    use std::sync::atomic::Ordering;
+    let sequence = MESSAGE_SEQUENCE.fetch_add(1, Ordering::Relaxed) + 1;
+    format!("msg_{}_{sequence}", now_ms())
 }
