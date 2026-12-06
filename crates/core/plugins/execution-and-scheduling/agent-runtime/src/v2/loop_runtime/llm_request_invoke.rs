@@ -131,10 +131,10 @@ async fn request_model(
     let mut usage = None;
     let mut attempt = None;
     let print_chunks = super::log::model_chunk_logging_enabled();
-    let mut chunk_sequence = 0;
+    let mut chunk_sequence = 0i32;
     while let Some(chunk) = chunks.next().await {
         if print_chunks {
-            chunk_sequence += 1;
+            chunk_sequence += 1i32;
             tracing::debug!(
                 target: super::LOG_TARGET,
                 sequence = chunk_sequence,

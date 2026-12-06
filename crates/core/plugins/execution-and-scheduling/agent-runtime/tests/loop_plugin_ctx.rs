@@ -193,17 +193,17 @@ async fn cordis_waterfall_precedes_notifications_for_executed_phases() {
             assert_eq!(args.run_id.as_str(), "r");
             assert_eq!(args.turn_id.as_str(), "r/1");
             let step = match (args.phase, args.result) {
-                (Phase::ContextAssembly, None) => 0,
-                (Phase::ContextAssembly, Some(PhaseResult::Completed)) => 1,
-                (Phase::ModelRequest, None) => 2,
-                (Phase::ModelRequest, Some(PhaseResult::Completed)) => 3,
+                (Phase::ContextAssembly, None) => 0i32,
+                (Phase::ContextAssembly, Some(PhaseResult::Completed)) => 1i32,
+                (Phase::ModelRequest, None) => 2i32,
+                (Phase::ModelRequest, Some(PhaseResult::Completed)) => 3i32,
                 unexpected => panic!("unexpected Phase Waterfall input {unexpected:?}"),
             };
             let previous = args
                 .payload
                 .extras
                 .insert("phase-step".into(), step.to_string());
-            assert_eq!(previous, (step > 0).then(|| (step - 1).to_string()));
+            assert_eq!(previous, (step > 0i32).then(|| (step - 1i32).to_string()));
             calls
                 .lock()
                 .unwrap()
@@ -351,7 +351,7 @@ async fn loop_gets_or_creates_session_context_through_cordis() {
     let context = TestContext::default();
     let (_runtime, plugin_ctx, _fiber) = host_context(Some(context.clone())).await;
     let factory = DefaultLoopFactory::new().with_plugin_ctx(plugin_ctx);
-    for _ in 0..2 {
+    for _ in 0i32..2i32 {
         let report = factory.create(input()).unwrap().run().await;
         assert_eq!(report.outcome, LoopOutcome::Completed);
     }
