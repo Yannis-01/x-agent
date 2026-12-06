@@ -1,7 +1,7 @@
 //! 转交托管服务的公开启动选项，复用二进制的参数与 Profile 校验。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::{OsString, Path, invalid, io, normalized_path};
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_configuration_and_feature_flags::{Profile, Transport};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use std::net::SocketAddr;

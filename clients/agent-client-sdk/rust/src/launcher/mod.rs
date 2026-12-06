@@ -6,7 +6,7 @@ mod health;
 #[cfg(windows)]
 mod job_object;
 mod process;
-pub(crate) use process::configured_runtime_dirs;
+pub(crate) use process::{configured_runtime_dirs, installed_runtime};
 
 pub use early::{kill_early_spawn, start_early_spawn};
 pub use events::{

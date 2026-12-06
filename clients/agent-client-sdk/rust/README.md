@@ -30,7 +30,7 @@ println!("{}", serde_json::json!({
 }));
 ```
 
-部署时将支持常驻协议的 `codeagent-core`（Windows 为 `codeagent-core.exe`）放在应用可执行文件旁边。SDK 也识别打包名 `codeagentcli`，并支持已配置的 `CODEAGENT_BINARY_PATH` 或 SDK 运行时目录。默认服务数据目录按当前用户选择：
+部署时将支持常驻协议的 `codeagent`（Windows 为 `codeagent.exe`）放在应用可执行文件旁边。SDK 也识别旧版 `codeagent-core` 和运行时包 `codeagentcli`，并支持已配置的 `CODEAGENT_BINARY_PATH` 或 SDK 运行时目录。默认服务数据目录按当前用户选择：
 
 - macOS：`~/Library/Application Support/codeagent/resident`
 - Linux：`$XDG_DATA_HOME/codeagent/resident`，未设置时使用 `~/.local/share/codeagent/resident`
@@ -38,7 +38,7 @@ println!("{}", serde_json::json!({
 
 多个项目默认共享服务。需要指定项目工作目录、使用隔离的数据目录或自定义宿主时，用 `connect_or_start_resident_with_options`，从 `ResidentOptions::default()` 开始只设置需要覆盖的字段。Unix 下已有的按需数据目录须属于当前用户，权限为 `0700`。Windows 下首次拉起需要调用进程所在的 Job 允许创建独立子进程。
 
-应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent-core resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
+应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
 
 SDK 通过本机回环 HTTP 发送短期设备读写令牌。宿主加密保存发现记录，SDK 在令牌到期前按需刷新。普通业务客户端没有停机权限。
 

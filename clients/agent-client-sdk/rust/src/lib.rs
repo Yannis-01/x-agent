@@ -38,6 +38,7 @@ pub use runtime::{
 };
 
 #[path = "gen/mod.rs"]
+#[allow(missing_docs)]
 pub mod generated;
 pub use generated::{types, v1, v2};
 

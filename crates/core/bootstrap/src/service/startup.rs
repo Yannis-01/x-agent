@@ -535,7 +535,7 @@ impl LocalService {
                     platform_login: None,
                     runtime,
                     subprocess_host,
-                    sdk_ready: false,
+                    sdk_ready: None,
                     resident_sdk: false,
                     transport,
                     bucket,
@@ -909,6 +909,7 @@ pub async fn mount_sse_event_bus(
         Arc::new(store.clone()),
         Arc::clone(&sessions),
     ));
+    mappings.extend(question_event_mappings(Arc::new(store.clone())));
     mappings.extend(context_event_mappings(Arc::new(store.clone()), sessions));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
@@ -941,9 +942,6 @@ fn session_fact_mapping() -> ErasedMapping {
 fn session_fact_event_type(fact: &str) -> &'static str {
     match fact {
         "ApprovalRequested" => "permission.asked",
-        "QuestionAsked" => "question.asked",
-        "QuestionReplied" => "question.replied",
-        "QuestionRejected" => "question.rejected",
         "SessionArchived" => "session.archived",
         "SessionRestored" => "session.restored",
         "SessionDeleted" => "session.deleted",
@@ -1145,6 +1143,75 @@ fn permission_event_mappings(
         .into()
     };
     vec![asked, replied, timeout, mode_changed, rules_updated]
+}
+
+/// 问答通知映射：`question.asked` / `question.replied` / `question.rejected` 按
+/// 会话路由，客户端据此在会话切换时重新渲染问答卡片。
+///
+/// 与权限审批一致，问答状态只存在于进程内的挂起表，事件直接来自工具插件，
+/// 不经过会话存储，因此这里不需要读库，只用会话目录决定通知范围。
+fn question_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+    use codeagent_plugin_tool_ask_user::{QuestionAsked, QuestionRejected, QuestionReplied};
+    fn notification<E>(
+        event_type: &'static str,
+        store: &SqliteStore,
+        session_id: String,
+        payload: serde_json::Value,
+    ) -> Option<Notification>
+    where
+        E: cordis_rs::Event<Output = ()>,
+    {
+        let scope = match store.session_directory(&session_id) {
+            Ok(Some(directory)) => NotificationScope::Session {
+                session_id,
+                directory: Some(directory),
+            },
+            _ => NotificationScope::Global,
+        };
+        Some(Notification {
+            event_type,
+            scope,
+            parent_session_id: None,
+            payload,
+        })
+    }
+    let asked = {
+        let store = store.clone();
+        EventMapping::<QuestionAsked>::new("question_asked", None, move |properties| {
+            notification::<QuestionAsked>(
+                "question.asked",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let replied = {
+        let store = store.clone();
+        EventMapping::<QuestionReplied>::new("question_replied", None, move |properties| {
+            notification::<QuestionReplied>(
+                "question.replied",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let rejected = {
+        let store = store.clone();
+        EventMapping::<QuestionRejected>::new("question_rejected", None, move |properties| {
+            notification::<QuestionRejected>(
+                "question.rejected",
+                &store,
+                properties.session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    vec![asked, replied, rejected]
 }
 
 /// `session.updated` 的最小发射间隔：窗口内只保留最后一次通知。
@@ -1600,37 +1667,29 @@ fn context_event_mappings(
     let part_updated = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartUpdatedEvent>::new(
-            "message_part_updated",
-            None,
-            move |payload| {
-                runtime_notice(
-                    &store,
-                    &sessions,
-                    "message.part.updated",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
-            },
-        )
+        EventMapping::<MessagePartUpdatedEvent>::new("message_part_updated", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "message.part.updated",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
         .into()
     };
     let part_delta = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartDeltaEvent>::new(
-            "message_part_delta",
-            None,
-            move |payload| {
-                runtime_notice(
-                    &store,
-                    &sessions,
-                    "message.part.delta",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
-            },
-        )
+        EventMapping::<MessagePartDeltaEvent>::new("message_part_delta", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "message.part.delta",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
         .into()
     };
     // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，

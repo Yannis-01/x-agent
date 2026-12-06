@@ -14,7 +14,7 @@ cargo run --locked -p codeagent-plugin-extension-management --bin codeagent-plug
 3. 使用已受目标服务端发行信任的发布密钥。源码构建通过编译时 `CODEAGENT_PLUGIN_TRUSTED_KEYS` 注入信任列表（`[{"key_id":"...","public_key_hex":"..."}]`）；未配置的构建不会信任任何包。停止目标实例后，从仓库根目录在专用测试数据目录演练安装（`TEST_DATA_DIR` 替换成实际路径）：
 
 ```sh
-cargo run --locked -p codeagent-core --bin codeagent-core -- install-plugin --data-dir TEST_DATA_DIR --package plugin.zip
+cargo run --locked -p codeagent-core --bin codeagent -- install-plugin --data-dir TEST_DATA_DIR --package plugin.zip
 ```
 
 4. 安装成功不等于路由已启用：按目标实例配置选择插件、启动并从真实客户端验证健康状态和端到端调用。正式发行还要按[运维与交付](../operations-and-delivery.md)检查版本认证、信任与回退要求。

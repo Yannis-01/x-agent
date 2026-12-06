@@ -1,8 +1,8 @@
 //! 问答域的三个对外接口：列表、答复与拒绝。
 //!
-//! 契约里的路径不带版本前缀，宿主统一挂在 `/api/v1` 下；路径参数在服务端使用
-//! snake_case，与其余路由保持一致。三个接口都不返回外壳，成功体就是契约声明的
-//! DTO 本身，错误体使用统一的 Problem Details。
+//! 契约里的路径不带版本前缀，宿主把同一组 handler 同时挂在 `/api/v1` 与
+//! `/api/v2` 下；路径参数在服务端使用 snake_case，与其余路由保持一致。三个接口
+//! 都不返回外壳，成功体就是契约声明的 DTO 本身，错误体使用统一的 Problem Details。
 
 use crate::models::{RequestIdentity, ServerState};
 use crate::service::LocalAccess;
@@ -20,12 +20,18 @@ use core_wire::{ErrorResponse, events::question::QuestionInfo};
 use identity_and_credentials_contracts::TokenScope;
 use serde::Deserialize;
 
-/// `GET /question`。
-pub(crate) const LIST_PATH: &str = "/api/v1/question";
-/// `POST /question/{requestID}/reply`。
-pub(crate) const REPLY_PATH: &str = "/api/v1/question/{request_id}/reply";
-/// `POST /question/{requestID}/reject`。
-pub(crate) const REJECT_PATH: &str = "/api/v1/question/{request_id}/reject";
+/// `question.list`：`GET /question`，v1 和 v2 的定义相同。
+pub(crate) const LIST_PATHS: [&str; 2] = ["/api/v1/question", "/api/v2/question"];
+/// `question.reply`：`POST /question/{requestID}/reply`，v1 和 v2 的定义相同。
+pub(crate) const REPLY_PATHS: [&str; 2] = [
+    "/api/v1/question/{request_id}/reply",
+    "/api/v2/question/{request_id}/reply",
+];
+/// `question.reject`：`POST /question/{requestID}/reject`，v1 和 v2 的定义相同。
+pub(crate) const REJECT_PATHS: [&str; 2] = [
+    "/api/v1/question/{request_id}/reject",
+    "/api/v2/question/{request_id}/reject",
+];
 
 /// 列表与回复共用的查询参数。
 ///

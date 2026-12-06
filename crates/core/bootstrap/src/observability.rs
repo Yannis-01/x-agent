@@ -42,12 +42,34 @@ pub struct Observability(Option<Providers>);
 impl Observability {
     /// 在 Tokio 运行时内初始化一次，默认只写本机 JSON 日志。
     pub fn initialize() -> Self {
+        Self::with_local_writer(std::io::stderr)
+    }
+
+    /// Keep local server diagnostics off the terminal inherited by the UI.
+    pub fn for_terminal(data_dir: &std::path::Path) -> std::io::Result<Self> {
+        let logs = data_dir.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let log = options.open(logs.join("core-stderr.log"))?;
+        Ok(Self::with_local_writer(std::sync::Mutex::new(log)))
+    }
+
+    fn with_local_writer<L>(local: L) -> Self
+    where
+        L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    {
         let (providers, rejected) = match config::configure(|key| env::var(key), Providers::new) {
             Ok(Some(Some(providers))) => (Some(providers), false),
             Ok(None) => (None, false),
             Ok(Some(None)) | Err(_) => (None, true),
         };
-        let initialized = subscriber(providers.as_ref(), std::io::stderr, runtime_log_writer())
+        let initialized = subscriber(providers.as_ref(), local, runtime_log_writer())
             .try_init()
             .is_ok();
         if !initialized {

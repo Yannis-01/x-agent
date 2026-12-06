@@ -50,6 +50,16 @@ fn rules_of(permissions: Option<&Value>, key: &str) -> Vec<String> {
     strings(permissions.and_then(|p| p.get(key)))
 }
 
+/// TUI 等客户端在配置里把 bypass 模式写成 `bypass`，服务端的模式 ID 是 `bypassPermissions`；
+/// 读取配置时把这个写法换成模式 ID，其余名称保持原样。
+fn configured_default_mode(mode: &str) -> String {
+    if mode.trim() == "bypass" {
+        crate::permission_modes::BYPASS_PERMISSIONS_MODE_ID.to_owned()
+    } else {
+        mode.to_owned()
+    }
+}
+
 /// 从合并后的配置里取出权限模块需要的各项。
 pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettings {
     let permissions = effective.get("permissions");
@@ -63,7 +73,7 @@ pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettin
         default_mode: permissions
             .and_then(|p| p.get("defaultMode"))
             .and_then(Value::as_str)
-            .map(str::to_owned),
+            .map(configured_default_mode),
         allow_rules: rules_of(permissions, "allow"),
         deny_rules: rules_of(permissions, "deny"),
         ask_rules: rules_of(permissions, "ask"),

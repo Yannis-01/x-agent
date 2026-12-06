@@ -1,8 +1,7 @@
 use crate::{
     ASK_USER_QUESTION_TOOL_NAME, AskRequest, AskUserQuestionOutcome, AskUserQuestionTool,
-    NoopQuestionPublisher, PendingQuestion, PendingQuestionStore, QuestionAnswer, QuestionDecision,
-    QuestionOrigin, QuestionPublisher, QuestionResultMetadata, QuestionStoreError,
-    QuestionToolError,
+    NoopQuestionEvents, PendingQuestionStore, QuestionAnswer, QuestionDecision, QuestionOrigin,
+    QuestionStoreError, QuestionToolError,
 };
 use std::sync::{Arc, Mutex};
 
@@ -27,61 +26,42 @@ fn origin() -> QuestionOrigin {
 fn tool() -> Arc<AskUserQuestionTool> {
     Arc::new(AskUserQuestionTool::new(
         PendingQuestionStore::new(),
-        Arc::new(NoopQuestionPublisher),
+        Arc::new(NoopQuestionEvents),
         origin(),
     ))
 }
 
-/// 记录器：可以被告知下一次写入如何失败，用来模拟会话存储暂时不可写，
-/// 或者提问已在存储层被结束（例如所属会话被删除）。
-struct FailingPublisher {
-    /// `Some(error)` 时下一次答复写入返回该错误；`None` 表示写入成功。
-    reply_failure: Mutex<Option<QuestionStoreError>>,
+/// 记录已发出的事件，用来核对提问、答复与拒绝各发了一次通知。
+#[derive(Default)]
+struct RecordingEvents {
+    asked: Mutex<Vec<String>>,
+    replied: Mutex<Vec<String>>,
+    rejected: Mutex<Vec<String>>,
 }
 
-impl FailingPublisher {
-    fn failing(error: QuestionStoreError) -> Self {
-        Self {
-            reply_failure: Mutex::new(Some(error)),
-        }
+impl crate::QuestionEvents for RecordingEvents {
+    fn asked(&self, event: crate::QuestionAskedProperties) {
+        self.asked.lock().unwrap().push(event.id);
     }
-}
-
-impl QuestionPublisher for FailingPublisher {
-    fn asked(&self, _pending: &PendingQuestion) -> Result<(), QuestionStoreError> {
-        Ok(())
+    fn replied(&self, event: crate::QuestionRepliedProperties) {
+        self.replied.lock().unwrap().push(event.request_id);
     }
-    fn replied(
-        &self,
-        _pending: &PendingQuestion,
-        _answers: &[Vec<String>],
-        _metadata: &QuestionResultMetadata,
-    ) -> Result<(), QuestionStoreError> {
-        match self.reply_failure.lock().unwrap().clone() {
-            Some(error) => Err(error),
-            None => Ok(()),
-        }
-    }
-    fn rejected(
-        &self,
-        _pending: &PendingQuestion,
-        _reason: Option<&str>,
-    ) -> Result<(), QuestionStoreError> {
-        Ok(())
+    fn rejected(&self, event: crate::QuestionRejectedProperties) {
+        self.rejected.lock().unwrap().push(event.request_id);
     }
 }
 
 const VALID: &str = r#"{"questions":[{"question":"选哪个？","header":"选择","options":[{"label":"A","description":"选 A"},{"label":"B","description":"选 B"}]}]}"#;
 
-/// 用给定的记录器发起一次有效提问，返回工具、提问 ID 和等待方的接收端。
+/// 用给定的事件出口发起一次有效提问，返回工具、提问 ID 和等待方的接收端。
 fn ask_with(
-    publisher: Arc<dyn QuestionPublisher>,
+    events: Arc<dyn crate::QuestionEvents>,
 ) -> (
     AskUserQuestionTool,
     String,
     tokio::sync::oneshot::Receiver<QuestionDecision>,
 ) {
-    let tool = AskUserQuestionTool::new(PendingQuestionStore::new(), publisher, origin());
+    let tool = AskUserQuestionTool::new(PendingQuestionStore::new(), events, origin());
     let AskUserQuestionOutcome::Waiting {
         request_id,
         decision,
@@ -100,80 +80,43 @@ fn answer() -> Vec<QuestionAnswer> {
     }]
 }
 
+/// 提问、答复与拒绝各发出一次通知，负载沿用契约的字段名。
 #[test]
-fn a_failed_persistence_keeps_the_question_pending_for_a_retry() {
-    let publisher = Arc::new(FailingPublisher::failing(QuestionStoreError::Persistence));
-    let (tool, request_id, _) = ask_with(publisher.clone());
+fn asking_replying_and_rejecting_each_publish_one_event() {
+    let events = Arc::new(RecordingEvents::default());
+    let (tool, request_id, decision) = ask_with(events.clone());
+    assert_eq!(*events.asked.lock().unwrap(), vec![request_id.clone()]);
 
-    // 存储暂时不可写：提交不被确认，错误如实返回，提问仍然挂着。
-    assert!(matches!(
-        tool.reply(&request_id, answer()),
-        Err(QuestionToolError::Store(QuestionStoreError::Persistence))
-    ));
-    assert_eq!(tool.store().len(), 1, "the question must stay pending");
-
-    // 存储恢复后重试同一份答案：这次落库成功，提问才被收口。
-    *publisher.reply_failure.lock().unwrap() = None;
     let result = tool.reply(&request_id, answer()).unwrap();
     assert_eq!(result.content.answers["选哪个？"], "B");
     assert!(tool.store().is_empty());
+    assert!(matches!(
+        decision.blocking_recv(),
+        Ok(QuestionDecision::Replied { .. })
+    ));
+    assert_eq!(*events.replied.lock().unwrap(), vec![request_id]);
+    assert!(events.rejected.lock().unwrap().is_empty());
 }
 
 #[test]
-fn a_question_already_ended_in_storage_is_closed_instead_of_retried() {
-    // 场景：答复开始提交后，所属会话被删除。删除事务已在存储层结束了这条提问，
-    // 因此随后的写入报告“已结束”，而不是存储故障。
-    let publisher = Arc::new(FailingPublisher::failing(QuestionStoreError::NotFound));
-    let (tool, request_id, decision) = ask_with(publisher);
-
-    assert!(matches!(
-        tool.reply(&request_id, answer()),
-        Err(QuestionToolError::Store(QuestionStoreError::NotFound))
-    ));
-    // 这条提问不会再等到答复：它已从挂起表移除，客户端看不到它，也无法再提交。
+/// 拒绝发出一次 `question.rejected`，等待方被唤醒并得知提问已取消。
+#[test]
+fn rejecting_publishes_one_event_and_wakes_the_waiter() {
+    let events = Arc::new(RecordingEvents::default());
+    let (tool, request_id, decision) = ask_with(events.clone());
+    tool.reject(&request_id, None).unwrap();
     assert!(tool.store().is_empty());
-    assert!(matches!(
-        tool.reply(&request_id, answer()),
-        Err(QuestionToolError::Store(QuestionStoreError::NotFound))
-    ));
-    // 等待方被唤醒并得知提问已取消，而不是永远挂着。
+    assert_eq!(*events.rejected.lock().unwrap(), vec![request_id.clone()]);
+    assert!(events.replied.lock().unwrap().is_empty());
     assert!(matches!(
         decision.blocking_recv(),
         Ok(QuestionDecision::Rejected { .. })
     ));
-}
-
-#[test]
-fn a_failed_question_record_does_not_leave_the_tool_waiting() {
-    struct Refusing;
-    impl QuestionPublisher for Refusing {
-        fn asked(&self, _pending: &PendingQuestion) -> Result<(), QuestionStoreError> {
-            Err(QuestionStoreError::Persistence)
-        }
-        fn replied(
-            &self,
-            _pending: &PendingQuestion,
-            _answers: &[Vec<String>],
-            _metadata: &QuestionResultMetadata,
-        ) -> Result<(), QuestionStoreError> {
-            Ok(())
-        }
-        fn rejected(
-            &self,
-            _pending: &PendingQuestion,
-            _reason: Option<&str>,
-        ) -> Result<(), QuestionStoreError> {
-            Ok(())
-        }
-    }
-    let tool = AskUserQuestionTool::new(PendingQuestionStore::new(), Arc::new(Refusing), origin());
-
-    // 提问事实写不进去：这次提问不进入等待，也不占用本轮的交互名额。
+    // 已收口的提问不能再提交：重复拒绝报告“已结束”。
     assert!(matches!(
-        tool.ask(VALID, request("turn-1")),
-        Err(QuestionToolError::Store(QuestionStoreError::Persistence))
+        tool.reject(&request_id, None),
+        Err(QuestionToolError::Store(QuestionStoreError::NotFound))
     ));
-    assert!(tool.store().is_empty());
 }
 
 #[test]

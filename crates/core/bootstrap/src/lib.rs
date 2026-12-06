@@ -66,7 +66,6 @@ pub use service::{mount_sse_event_bus, platform_login};
 mod commands;
 mod persistence;
 mod question_http;
-mod question_publisher;
 mod recovery_report;
 pub mod scheduler;
 mod session_branches;
@@ -238,10 +237,7 @@ fn router_with_transport(
             "/api/v2/command/{commandId}/detail",
             get(commands::detail_v2),
         )
-        .route(
-            "/api/v2/command/{commandId}",
-            delete(commands::delete_v2),
-        )
+        .route("/api/v2/command/{commandId}", delete(commands::delete_v2))
         .route("/api/v2/skill/{name}", get(skills::detail_v2))
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
@@ -278,9 +274,12 @@ fn router_with_transport(
             post(approval::respond_approval),
         )
         .route(approval::owner::READ_PATH, get(approval::owner::pending))
-        .route(question_http::LIST_PATH, get(question_http::list))
-        .route(question_http::REPLY_PATH, post(question_http::reply))
-        .route(question_http::REJECT_PATH, post(question_http::reject))
+        .route(question_http::LIST_PATHS[0], get(question_http::list))
+        .route(question_http::LIST_PATHS[1], get(question_http::list))
+        .route(question_http::REPLY_PATHS[0], post(question_http::reply))
+        .route(question_http::REPLY_PATHS[1], post(question_http::reply))
+        .route(question_http::REJECT_PATHS[0], post(question_http::reject))
+        .route(question_http::REJECT_PATHS[1], post(question_http::reject))
         .route(notifications::LIST_PATH, get(notifications::list))
         .route(
             notifications::ACKNOWLEDGE_PATH,
