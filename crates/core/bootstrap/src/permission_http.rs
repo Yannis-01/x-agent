@@ -59,6 +59,27 @@ pub(crate) const EXPLAIN_PATH: &str = "/api/v2/permission/{requestID}/explain";
 /// 解释没有生成时返回的原因。请求不存在、功能关闭和模型调用失败在插件里都表现为没有结果。
 pub(crate) const EXPLAIN_FAILED: &str = "permission explanation was not generated: the request does not exist, the feature is disabled, or the model call failed";
 
+/// 经当前代次的服务调用权限接口。登记了 Cordis 上下文时每次都解析当前实例：权限插件会在依赖
+/// 变化后重启，挂载时取得的实例随即退役，新的审批请求登记在新的实例里。没有登记上下文时（测试）
+/// 直接调用挂载时取得的实例。服务不可用或调用失败时按服务不可用响应。
+macro_rules! permission_call {
+    ($state:expr, $fallback:expr, $service:ty, |$current:ident| $body:expr) => {
+        match $state.permission_context() {
+            Some(context) => match context.get::<$service>() {
+                Ok(current) => match current.call_async(move |$current, _| async move { $body }).await {
+                    Ok(result) => result,
+                    Err(_) => return unavailable(),
+                },
+                Err(_) => return unavailable(),
+            },
+            None => {
+                let $current = $fallback.as_ref();
+                $body
+            }
+        }
+    };
+}
+
 /// 列出全部待审批请求。
 pub(crate) async fn list_permissions(
     State(state): State<ServerState>,
@@ -70,12 +91,14 @@ pub(crate) async fn list_permissions(
     let Some(service) = state.permission_approval() else {
         return unavailable();
     };
-    let result = service
-        .list_pending_permissions(ListPendingPermissionsQuery {
-            directory: query.directory,
-            workspace: query.workspace,
-        })
-        .await;
+    let result = permission_call!(state, service, ApprovalService, |service| {
+        service
+            .list_pending_permissions(ListPendingPermissionsQuery {
+                directory: query.directory,
+                workspace: query.workspace,
+            })
+            .await
+    });
     match result {
         Ok(pending) => match pending_requests(&pending.permissions) {
             Ok(requests) => Json(requests).into_response(),
@@ -100,13 +123,15 @@ pub(crate) async fn reply_permission(
     let Some(service) = state.permission_approval() else {
         return unavailable();
     };
-    let result = service
-        .reply_permission(ReplyPermission {
-            request_id: path.request_id,
-            reply: body.reply.map(reply_choice),
-            message: body.message,
-        })
-        .await;
+    let result = permission_call!(state, service, ApprovalService, |service| {
+        service
+            .reply_permission(ReplyPermission {
+                request_id: path.request_id,
+                reply: body.reply.map(reply_choice),
+                message: body.message,
+            })
+            .await
+    });
     match result {
         Ok(replied) => Json(replied).into_response(),
         Err(error) => request_failed(error.http_status(), &error.to_string()),
@@ -124,13 +149,15 @@ pub(crate) async fn list_rules(
     let Some(service) = state.rule_editor() else {
         return unavailable();
     };
-    let result = service
-        .list_permission_rules(ListPermissionRulesQuery {
-            behavior: query.behavior.map(listed_behavior),
-            directory: query.directory,
-            workspace: query.workspace,
-        })
-        .await;
+    let result = permission_call!(state, service, RuleEditor, |editor| {
+        editor
+            .list_permission_rules(ListPermissionRulesQuery {
+                behavior: query.behavior.map(listed_behavior),
+                directory: query.directory,
+                workspace: query.workspace,
+            })
+            .await
+    });
     match result {
         Ok(rules) => match rule_items(&rules) {
             Ok(rules) => Json(PermissionRulesListResponse { rules }).into_response(),
@@ -151,18 +178,20 @@ pub(crate) async fn add_rule(
     let Some(service) = state.rule_editor() else {
         return unavailable();
     };
-    let result = service
-        .add_permission_rule(AddPermissionRuleRequest {
-            source: added_source(body.source),
-            behavior: rule_behavior(body.rule_behavior),
-            rule_value: PermissionRuleValue {
-                tool_name: body.rule_value.tool_name,
-                rule_content: body.rule_value.rule_content,
-            },
-            directory: body.directory,
-            workspace: body.workspace,
-        })
-        .await;
+    let result = permission_call!(state, service, RuleEditor, |editor| {
+        editor
+            .add_permission_rule(AddPermissionRuleRequest {
+                source: added_source(body.source),
+                behavior: rule_behavior(body.rule_behavior),
+                rule_value: PermissionRuleValue {
+                    tool_name: body.rule_value.tool_name,
+                    rule_content: body.rule_value.rule_content,
+                },
+                directory: body.directory,
+                workspace: body.workspace,
+            })
+            .await
+    });
     match result {
         Ok(receipt) => match rule_item(&receipt.rule) {
             Ok(rule) => Json(PermissionRuleAddResponse {
@@ -187,15 +216,17 @@ pub(crate) async fn delete_rule(
     let Some(service) = state.rule_editor() else {
         return unavailable();
     };
-    let result = service
-        .delete_permission_rule(DeletePermissionRuleRequest {
-            source: deleted_source(body.source),
-            behavior: deleted_behavior(body.rule_behavior),
-            raw_rule_string: body.raw_rule_string,
-            directory: body.directory,
-            workspace: body.workspace,
-        })
-        .await;
+    let result = permission_call!(state, service, RuleEditor, |editor| {
+        editor
+            .delete_permission_rule(DeletePermissionRuleRequest {
+                source: deleted_source(body.source),
+                behavior: deleted_behavior(body.rule_behavior),
+                raw_rule_string: body.raw_rule_string,
+                directory: body.directory,
+                workspace: body.workspace,
+            })
+            .await
+    });
     match result {
         Ok(deleted) => Json(deleted).into_response(),
         Err(error) => request_failed(error.http_status(), &error.to_string()),
@@ -214,10 +245,10 @@ pub(crate) async fn explain_permission(
         return unavailable();
     };
     // 插件把请求不存在、功能关闭和模型调用失败都作为没有生成解释返回；返回错误时同样按未生成处理。
-    let explanation = service
-        .explain_permission(&path.request_id)
-        .await
-        .unwrap_or(None);
+    let explanation = permission_call!(state, service, Explainer, |explainer| {
+        explainer.explain_permission(&path.request_id).await
+    })
+    .unwrap_or(None);
     explain_response(explanation).into_response()
 }
 

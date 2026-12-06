@@ -159,6 +159,7 @@ async fn request_model(
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
+                ctx.tool_parts = parts.take_tool_parts();
                 complete_model_reply(ctx, reply, tools);
                 return Ok(());
             }

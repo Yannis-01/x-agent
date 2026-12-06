@@ -4,7 +4,10 @@ use super::StopState;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use core_contracts::TurnId;
 use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
+use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
+
+use super::part_events_invoke::ToolPartLocation;
 
 /// 本轮摘要及阶段之间传递的内部数据。
 #[derive(Default)]
@@ -35,6 +38,8 @@ pub struct LoopContext {
     pub(super) user_input_persisted: bool,
     /// Run 内已结算轮次的模型消息，供后续请求复用。
     pub(super) model_history: Vec<AdapterMessage>,
+    /// 本轮模型回复里每个工具调用对应的内容块，工具执行结束时在这个内容块上发布终态。
+    pub(super) tool_parts: BTreeMap<String, ToolPartLocation>,
     /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
     pub payload: LoopPayload,
 }
@@ -60,6 +65,7 @@ impl LoopContext {
             request_messages: None,
             user_input_persisted: false,
             model_history: Vec::new(),
+            tool_parts: BTreeMap::new(),
             payload,
             current_turn: CurrentTurn::default(),
             stop,

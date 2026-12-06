@@ -41,6 +41,17 @@ pub(super) struct PartEventEmitter<'a> {
     attempt: Option<u32>,
     /// 当前这次模型回复里已经开始的内容块，以及各自的开始时间（Unix 纪元起的毫秒数）。
     started_blocks: BTreeMap<u32, u64>,
+    /// 本轮每个工具调用所在的内容块：客户端之后收到的工具终态要更新到同一个内容块上。
+    tool_parts: BTreeMap<String, ToolPartLocation>,
+}
+
+/// 一个工具调用对应的内容块的位置，以及模型开始输出这个块的时间。
+#[derive(Clone)]
+pub(super) struct ToolPartLocation {
+    pub session_id: String,
+    pub message_id: String,
+    pub part_id: String,
+    pub started_at_ms: u64,
 }
 
 impl<'a> PartEventEmitter<'a> {
@@ -52,7 +63,13 @@ impl<'a> PartEventEmitter<'a> {
             message_id: String::new(),
             attempt: None,
             started_blocks: BTreeMap::new(),
+            tool_parts: BTreeMap::new(),
         }
+    }
+
+    /// 取走本轮记录的工具调用位置，供工具执行阶段发布终态。
+    pub(super) fn take_tool_parts(&mut self) -> BTreeMap<String, ToolPartLocation> {
+        std::mem::take(&mut self.tool_parts)
     }
 
     /// 处理一个流分片并发布对应的事件；不产生事件的分片在这里被忽略。
@@ -118,6 +135,17 @@ impl<'a> PartEventEmitter<'a> {
             started_at_ms,
             ended_at_ms: now_ms(),
         };
+        if let ContentBlock::ToolUse { id, .. } = block {
+            self.tool_parts.insert(
+                id.clone(),
+                ToolPartLocation {
+                    session_id: identity.session_id.clone(),
+                    message_id: identity.message_id.clone(),
+                    part_id: identity.part_id.clone(),
+                    started_at_ms,
+                },
+            );
+        }
         if let Some(part) = completed_part(&identity, block, time) {
             self.emit_updated(part);
         }
@@ -162,23 +190,34 @@ impl<'a> PartEventEmitter<'a> {
 
     /// 发布一个内容块快照事件；`part` 是内容块在这一刻的完整状态。
     fn emit_updated(&self, part: Part) {
-        let emitted = self
-            .plugin_ctx
-            .emit::<MessagePartUpdatedEvent>(EventMessagePartUpdated {
-                id: next_event_id(),
-                field_type: EventMessagePartUpdatedType::MessagePartUpdated,
-                properties: EventMessagePartUpdatedProperties {
-                    session_id: self.session_id.clone(),
-                    part,
-                    time: now_ms() as f64,
-                    task_id: None,
-                    agent_id: None,
-                    background_query: None,
-                },
-            });
+        let emitted = emit_part_updated(self.plugin_ctx, &self.session_id, part);
         self.report_failure("message.part.updated", emitted);
     }
 
+}
+
+/// 发布一条内容块快照事件。工具执行阶段在发布器已经释放之后更新工具的终态，所以发布逻辑放在这里共用。
+pub(super) fn emit_part_updated(
+    plugin_ctx: &PluginRunContext,
+    session_id: &str,
+    part: Part,
+) -> Result<(), cordis_plugin_sdk::DispatchError> {
+    plugin_ctx
+        .emit::<MessagePartUpdatedEvent>(EventMessagePartUpdated {
+            id: next_event_id(),
+            field_type: EventMessagePartUpdatedType::MessagePartUpdated,
+            properties: EventMessagePartUpdatedProperties {
+                session_id: session_id.to_owned(),
+                part,
+                time: now_ms() as f64,
+                task_id: None,
+                agent_id: None,
+                background_query: None,
+            },
+        })
+}
+
+impl PartEventEmitter<'_> {
     /// 事件发布失败时记录一条调试日志；通知事件失败不影响模型请求。
     fn report_failure(&self, event: &str, emitted: Result<(), cordis_plugin_sdk::DispatchError>) {
         if let Err(error) = emitted {
