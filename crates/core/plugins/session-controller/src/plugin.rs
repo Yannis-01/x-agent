@@ -81,18 +81,10 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         for path in api::UPDATE_PATHS {
             registrar.register(&ctx, agent_plugin_http::Method::PATCH, path, {
                 let generation = Arc::clone(&generation);
-                move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                      path: axum::extract::Path<String>,
-                      body: axum::body::Body| {
+                move |path: axum::extract::Path<String>, body: axum::body::Body| {
                     let generation = Arc::clone(&generation);
                     async move {
-                        api::session_update::session_update(
-                            generation.active(),
-                            principal,
-                            path,
-                            body,
-                        )
-                        .await
+                        api::session_update::session_update(generation.active(), path, body).await
                     }
                 }
             })?;

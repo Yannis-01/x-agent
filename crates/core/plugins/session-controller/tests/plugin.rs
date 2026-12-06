@@ -389,25 +389,13 @@ async fn any_session_id_reaches_the_runtime_for_both_routes() {
 }
 
 /// `session_update` 在 v1 和 v2 都已注册：没有调用者身份时拒绝；宿主没有挂载会话服务时
-/// 返回服务不可用，而不是报告更新成功；没有写入路径的字段在分发之前就被拒绝。
+/// `session_update` 在 v1 和 v2 都已注册：宿主没有挂载会话服务时返回服务不可用，而不是报告更新成功；
+/// 没有写入路径的字段在分发之前就被拒绝。凭据校验由宿主统一完成，不在这里重复。
 #[tokio::test]
 async fn session_update_is_served_on_both_versions() {
     let host = start().await;
     host.mount().await;
     let update = format!("/api/v2/session/{SESSION}");
-    let without_principal = Request::builder()
-        .method(axum::http::Method::PATCH)
-        .uri(&update)
-        .header(axum::http::header::CONTENT_TYPE, "application/json")
-        .body(Body::from(r#"{"permission_mode":"plan"}"#))
-        .expect("valid request");
-    let response = host
-        .router
-        .clone()
-        .oneshot(without_principal)
-        .await
-        .expect("route answers");
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
 
     for path in [update, format!("/api/v1/session/{SESSION}")] {
         let response = host

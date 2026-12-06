@@ -6,11 +6,11 @@
 
 use super::{
     ApiResult, Generation, MAX_PROMPT_BYTES, error_response, problem, read_json,
-    runtime_unavailable, unauthenticated, valid_session_id,
+    runtime_unavailable, valid_session_id,
 };
 use axum::{
     Json,
-    extract::{Extension, Path},
+    extract::Path,
     http::StatusCode,
     response::{IntoResponse, Response},
 };
@@ -21,25 +21,20 @@ use codeagent_plugin_permission::contracts::services::permission::SessionPermiss
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::{SessionError, SessionResponse};
 use core_contracts::SessionId;
-use core_runtime_services::http_server::RequestPrincipal;
 use core_wire::requests::prompt::PermissionModeInput;
 use core_wire::requests::session::SessionUpdateBody;
 use core_wire::responses::session::Session;
 use std::sync::Arc;
 
 /// `session_update` 的 HTTP 边界：只做提取，字段分发与响应组装交给 [`update`]。
+/// 凭据校验由宿主统一完成，这里不再判断调用者身份。
 ///
 /// `generation` 是注册路由时绑定的本次代次依赖；代次已退役时由调用方传入 `None`。
 pub async fn session_update(
     generation: Option<Arc<Generation>>,
-    principal: Option<Extension<RequestPrincipal>>,
     Path(session_id): Path<String>,
     body: axum::body::Body,
 ) -> Response {
-    // 调用者身份只由宿主在凭据检查通过后写入；没有身份说明请求未经宿主鉴别。
-    if principal.is_none() {
-        return error_response(Box::new(unauthenticated()));
-    }
     let Some(generation) = generation else {
         return error_response(Box::new(runtime_unavailable()));
     };
