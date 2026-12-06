@@ -139,6 +139,8 @@ struct State {
     invoke_holds: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
     /// 停住的执行等待的继续信号，按调用标识索引。
     invoke_resumes: Mutex<BTreeMap<String, Arc<tokio::sync::Notify>>>,
+    /// 执行时不响应取消令牌的调用，按调用标识索引；为真表示这次执行只等待放行。
+    cancellation_ignored: Mutex<BTreeMap<String, Arc<AtomicBool>>>,
 }
 
 /// 工具运行时替身；克隆共享同一份状态。
@@ -170,6 +172,7 @@ impl FakeToolRuntime {
                 preparation_resumes: Mutex::new(BTreeMap::new()),
                 invoke_holds: Mutex::new(BTreeMap::new()),
                 invoke_resumes: Mutex::new(BTreeMap::new()),
+                cancellation_ignored: Mutex::new(BTreeMap::new()),
             }),
         }
     }
@@ -275,6 +278,26 @@ impl FakeToolRuntime {
     /// 替身执行，但替身还没有记录“已开始”，工具体没有运行。
     pub fn hold_invocation(&self, id: &str) {
         self.invocation_gate(id).store(true, Ordering::SeqCst);
+    }
+
+    /// 让一个调用的执行不响应运行的取消令牌：它只等待 [`Self::release`]，不放行就一直
+    /// 不返回。
+    ///
+    /// 用来证明循环在运行被取消后自己放弃等待，而不是靠工具运行时自行按取消结算。
+    pub fn ignore_cancellation(&self, id: &str) {
+        self.cancellation_flag(id).store(true, Ordering::SeqCst);
+    }
+
+    /// 取一个调用“执行时不响应取消”的标记；该调用还没有标记时新建一个。
+    fn cancellation_flag(&self, id: &str) -> Arc<AtomicBool> {
+        Arc::clone(
+            self.state
+                .cancellation_ignored
+                .lock()
+                .unwrap()
+                .entry(id.to_owned())
+                .or_default(),
+        )
     }
 
     /// 放行一次被停住的执行。
@@ -646,7 +669,12 @@ impl ToolGateway for FakeToolRuntime {
                 self.wait_for_invocation_resume(&call.id).await;
             }
             // 与真实运行时一致：放行之前先读取运行的取消令牌，已取消时工具体不执行。
-            if let Some(outcome) = Self::cancelled_outcome(&request) {
+            // 测试指定不响应取消的调用是例外：它只等待放行。
+            let ignores_cancellation = self.cancellation_flag(&call.id).load(Ordering::SeqCst);
+            let cancelled = (!ignores_cancellation)
+                .then(|| Self::cancelled_outcome(&request))
+                .flatten();
+            if let Some(outcome) = cancelled {
                 return Ok(invocation_result(
                     &call,
                     &access,
@@ -656,14 +684,18 @@ impl ToolGateway for FakeToolRuntime {
             }
             self.record(&call.id, CallEvent::Started);
             let gate = self.gate(&call.id);
-            tokio::select! {
-                biased;
-                () = request.cancellation_token.cancelled() => (),
-                () = gate.notified() => (),
+            if ignores_cancellation {
+                gate.notified().await;
+            } else {
+                tokio::select! {
+                    biased;
+                    () = request.cancellation_token.cancelled() => (),
+                    () = gate.notified() => (),
+                }
             }
             let outcome = match Self::cancelled_outcome(&request) {
-                Some(outcome) => outcome,
-                None => self.configured_outcome(&call),
+                Some(outcome) if !ignores_cancellation => outcome,
+                _ => self.configured_outcome(&call),
             };
             self.record(&call.id, CallEvent::Ended);
             Ok(invocation_result(

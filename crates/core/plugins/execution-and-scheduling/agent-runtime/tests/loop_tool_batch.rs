@@ -1449,13 +1449,17 @@ fn position(events: &[(String, CallEvent)], id: &str, event: CallEvent) -> usize
 /// SDV for `LoopEngine::tool_execution`
 ///
 /// # Brief
-/// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。
-/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为已取消。
+/// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。这个调用不响应
+///    取消令牌，工具运行时自己不会按取消结算它。
+/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为已取消，工具
+///    运行里它没有结束。
 #[tokio::test]
 async fn sdv_abort_does_not_wait_for_a_running_call() {
     let seen = SeenResults::default();
+    let fake = FakeToolRuntime::new();
+    fake.ignore_cancellation("a");
     let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
-        FakeToolRuntime::new(),
+        fake,
         tool_then_answer(vec![("a", "solo")], seen.clone()),
     )
     .await;
@@ -1475,14 +1479,13 @@ async fn sdv_abort_does_not_wait_for_a_running_call() {
         [ToolResult::Cancelled],
         "the abandoned call is answered as cancelled"
     );
-    // 循环不等这次调用；替身运行时自己按取消结算它，没有等到放行。
+    // 循环放弃了等待：替身没有返回，所以没有记录“已结束”。
     assert_eq!(
         fake.events_of("a"),
         [
             CallEvent::Prepared,
             CallEvent::Invoked,
-            CallEvent::Started,
-            CallEvent::Ended
+            CallEvent::Started
         ]
     );
 }
