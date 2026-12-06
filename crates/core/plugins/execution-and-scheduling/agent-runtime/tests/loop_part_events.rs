@@ -361,7 +361,9 @@ async fn blocks_without_a_start_marker_share_one_message_id() {
         let sink = ids.clone();
         ctx.on::<MessagePartDeltaEvent>(Listener::sync(
             move |_, event: core_wire::events::message::EventMessagePartDelta| {
-                sink.lock().unwrap().push(event.properties.message_id.clone());
+                sink.lock()
+                    .unwrap()
+                    .push(event.properties.message_id.clone());
                 Ok(())
             },
         ))

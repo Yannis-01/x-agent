@@ -7,10 +7,10 @@
 //! `core-wire` 为这类事件定义的结构。
 //! 会话由会话插件建立（`POST /api/v1/session` 走的同一条路径）：只有建立会话才产生对外的
 //! `session.created`，恢复已有会话不产生，但会话之后的事件照常到达事件流。
+use agent_runtime_events::{MessagePartDeltaEvent, MessagePartUpdatedEvent};
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
-use agent_runtime_events::{MessagePartDeltaEvent, MessagePartUpdatedEvent};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionMetaTitleService, SessionService,

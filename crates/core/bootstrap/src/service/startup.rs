@@ -1180,13 +1180,13 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         SessionIdleEvent, SessionStateChangedEvent, SessionStatusEvent,
     };
     use context_management_contracts::session::Message;
-    use context_management_contracts::session::session_meta::MetaChangedEntry;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
         MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
         SessionStateRestoredEvent,
     };
+    use context_management_contracts::session::session_meta::MetaChangedEntry;
     use context_management_contracts::session_management::compact::{
         CompactBoundary, CompactTrigger, CompactionDelta, CompactionEndReason, CompactionEnded,
         CompactionStarted, SessionCompacted,
@@ -1453,37 +1453,29 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     let part_updated = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartUpdatedEvent>::new(
-            "message_part_updated",
-            None,
-            move |payload| {
-                runtime_notice(
-                    &store,
-                    &sessions,
-                    "message.part.updated",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
-            },
-        )
+        EventMapping::<MessagePartUpdatedEvent>::new("message_part_updated", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "message.part.updated",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
         .into()
     };
     let part_delta = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartDeltaEvent>::new(
-            "message_part_delta",
-            None,
-            move |payload| {
-                runtime_notice(
-                    &store,
-                    &sessions,
-                    "message.part.delta",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
-                )
-            },
-        )
+        EventMapping::<MessagePartDeltaEvent>::new("message_part_delta", None, move |payload| {
+            runtime_notice(
+                &store,
+                &sessions,
+                "message.part.delta",
+                payload.properties.session_id.as_str(),
+                serde_json::to_value(&payload.properties).ok()?,
+            )
+        })
         .into()
     };
     // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，

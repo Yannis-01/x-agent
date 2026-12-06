@@ -67,7 +67,12 @@ fn known_keys_are_mirrored_to_the_existing_top_level_fields() {
 #[test]
 fn a_key_without_a_top_level_field_is_only_carried_in_metadata() {
     // `ai_title` 没有对应的 core-wire 字段：只进 metadata，不为它新增契约字段。
-    let info = session_info("s1", &facts(), "t", &[changed("ai_title", json!("AI title"))]);
+    let info = session_info(
+        "s1",
+        &facts(),
+        "t",
+        &[changed("ai_title", json!("AI title"))],
+    );
 
     assert_eq!(info["metadata"]["ai_title"], json!("AI title"));
     assert!(info.get("aiTitle").is_none());
@@ -83,7 +88,10 @@ fn a_value_that_is_not_a_string_is_only_carried_in_metadata() {
         &[changed("permission_mode", json!({ "mode": "plan" }))],
     );
 
-    assert_eq!(info["metadata"]["permission_mode"], json!({ "mode": "plan" }));
+    assert_eq!(
+        info["metadata"]["permission_mode"],
+        json!({ "mode": "plan" })
+    );
     assert!(info.get("permission_mode").is_none());
 }
 
@@ -96,7 +104,10 @@ fn an_unknown_permission_mode_is_only_carried_in_metadata() {
         &[changed("permission_mode", json!("some-future-mode"))],
     );
 
-    assert_eq!(info["metadata"]["permission_mode"], json!("some-future-mode"));
+    assert_eq!(
+        info["metadata"]["permission_mode"],
+        json!("some-future-mode")
+    );
     assert!(info.get("permission_mode").is_none());
 }
 
