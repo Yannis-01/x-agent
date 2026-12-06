@@ -520,7 +520,7 @@ async fn sdv_mode_grant_conflict() {
     reference
         .call_async(|s, _| async move {
             s.set_session_permission_mode(ModeSelection::new(
-                support::permission_evaluate::scope(),
+                support::permission_evaluate::session(),
                 "a",
             ))
             .await
@@ -544,7 +544,7 @@ async fn sdv_mode_grant_conflict() {
     ));
     let current = reference
         .call_async(|s, _| async move {
-            s.get_session_permission_mode(support::permission_evaluate::scope())
+            s.get_session_permission_mode(support::permission_evaluate::session())
                 .await
         })
         .await

@@ -46,7 +46,7 @@ impl EvaluatePermission {
         // 1. 按 sessionId 从本插件的状态表取得会话权限状态（当前模式、工作目录等）。
         let session = self
             .sessions
-            .get_session_permission_mode(request.scope.clone())
+            .get_session_permission_mode(request.scope.session.clone())
             .await?;
         // 2. 找到当前模式，并检查状态格式和可用性。
         let mode = self
