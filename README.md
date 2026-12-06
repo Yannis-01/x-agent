@@ -14,7 +14,7 @@ CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent �
 - **模型与工具执行**：访问 OpenAI-compatible 模型端点；工具经工具运行时登记，通过权限与安全检查后执行。
 - **接入与事件**：本机回环 HTTP API（v1 与 v2 两个版本），事件经 WebSocket、SSE 或 HTTP 分页接收。客户端断线后先读取会话快照，再从游标处续读。
 - **网页工作台**：服务在 `/ui` 提供一个网页客户端。
-- **平台插件**：44 个逻辑插件中 37 个已交付，按 8 个业务域组织，见[插件清单](#插件清单)。
+- **平台插件**：52 个逻辑插件中 45 个已交付，按 8 个业务域组织，另有 1 个不占业务域的根层编排插件，见[插件清单](#插件清单)。
 - **动态插件**：签名插件包经宿主核验制品、兼容性和能力后才会被选用。
 - **常驻宿主**：Rust SDK 可以在应用首次连接时按需拉起后台宿主，同一数据目录的应用共享该实例。
 
@@ -245,14 +245,15 @@ cargo test --workspace --all-targets --locked
 |---|---|---|
 | `context-management` | `session_management`、`memory_management` | `context_assembly` |
 | `model-management` | `model_providers`、`model_access`、`model_custom`、`model_selection`、`cac_llm` | 无 |
-| `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`extension_management` | `ecosystem_compatibility` |
+| `tools-and-extensions` | `tool_runtime`、`tool_fs`、`tool_fs_search`、`tool_shell`、`tool_ask_user`、`slash_command`、`command_management`、`skill_management`、`skill_tool`、`extension_context`、`extension_management` | `ecosystem_compatibility` |
 | `execution-and-scheduling` | `agent_runtime`、`background_jobs` | `task_management`、`execution_plans`、`agent_coordination` |
-| `interfaces-and-services` | `sdk_integration`、`cli_integration`、`cli_flag_commands`、`http_server`、`cli_plugin_commands`、`cli_serve_commands` | `acp_integration` |
+| `interfaces-and-services` | `sdk_integration`、`cli_integration`、`cli_flag_commands`、`http_server`、`cli_plugin_commands`、`cli_serve_commands`、`cli_headless_commands`、`cli_tui_commands` | `acp_integration` |
 | `agent-permissions-and-security` | `authorization_and_approval`、`security_checks`、`permission`、`permission_approval` | 无 |
 | `infrastructure` | `configuration_and_feature_flags`、`updates_and_operations`、`plugin_framework`、`core_primitives`、`sandbox_isolation`、`runtime_diagnostics`、`debug_sessions`、`identity_and_credentials`、`fs`、`storage`、`local_subprocess_executor` | `kia_checks` |
 | `observability` | `observability_service` | 无 |
+| —（根层） | `session_controller` | 无 |
 
-预留的逻辑插件只保留了 ID 和端口契约，没有实现 crate。
+`session_controller` 是面向宿主的编排插件，直接位于 `crates/core/plugins/` 下，不占业务域。预留的逻辑插件只保留了 ID 和端口契约，没有实现 crate。
 
 ### 教程与示例
 
