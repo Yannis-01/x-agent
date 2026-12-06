@@ -188,6 +188,8 @@ git commit -m "chore(deps): refresh CodeAgentContracts for LoopStatusEvent"
 
 ## Task 2: 中止时循环停止等待工具
 
+> **执行记录（2026-12-07，提交 d07af13e、0882ca38）：** 下面的测试代码有两处在实际执行时无法构造出预期场景，已按本任务的意图调整，以仓库里的代码为准：（1）两个可并行的单元测试改为在替身执行调用时触发取消，替身没有 `yielding` 字段；（2）集成测试 `sdv_abort_does_not_wait_for_a_running_call` 用替身的 `ignore_cancellation("a")` 让调用不响应取消，最后断言 `fake.events_of("a") == [Prepared, Invoked, Started]`，这样回退实现时会超时失败。另外，单元测试的取消用例用 `tokio::time::timeout` 包住 `run_batch`。
+
 **Files:**
 - 修改：`P/src/v2/loop_runtime/tool_execution_invoke.rs`
 - 修改：`P/tests/unit/v2/loop_runtime/tool_execution_invoke.rs`
