@@ -9,6 +9,9 @@ use codeagent_plugin_permission::{
         StoreSessionPermissionMode,
     },
 };
+use context_management_contracts::SessionId;
+use context_management_contracts::session::service::session::events::SessionCreatedEvent;
+use context_management_contracts::session::session::events::SessionCreatedPayload;
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin};
 use std::sync::{
     Arc,
@@ -965,5 +968,81 @@ async fn sdv_mode_store_invalid_saved_mode() {
         store.saved.lock().unwrap().get("s").map(String::as_str),
         Some("default")
     );
+    plugin.dispose().await.unwrap();
+}
+
+/// SDV for the permission mode given at session creation.
+/// # Brief
+/// A `permissionMode` in the session/created parameters becomes the session's initial mode and is
+/// saved; a session without it uses the configured default; an unknown name falls back to default; a mode that
+/// is already saved is not replaced.
+#[tokio::test]
+async fn sdv_mode_from_session_creation() {
+    let runtime = support::permission_evaluate::runtime();
+    let root = runtime.context();
+    let store = Arc::new(MemoryModeStore::default());
+    store
+        .saved
+        .lock()
+        .unwrap()
+        .insert("saved".into(), "default".into());
+    let plugin = mount_with_store(
+        &root,
+        Some(Defaults::new(vec![Ok(Some("acceptEdits".into()))])),
+        None,
+        Some(store.clone()),
+    )
+    .await;
+    let created = |session: &str, mode: Option<&str>| {
+        let mut params = BTreeMap::new();
+        if let Some(mode) = mode {
+            params.insert("permissionMode".to_owned(), serde_json::json!(mode));
+        }
+        root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
+            session_id: SessionId::from(session),
+            cwd: Default::default(),
+            params,
+        })
+        .unwrap();
+    };
+    let session = |name: &str| EvaluationScope {
+        session: name.into(),
+        ..scope()
+    };
+
+    // 创建会话时指定了模式：直接使用并保存，不读取配置的默认模式。
+    created("s", Some("plan"));
+    let snapshot = get(&root, scope()).await.unwrap();
+    assert_eq!(snapshot.binding.mode_id, "plan");
+    assert_eq!(
+        store.saved.lock().unwrap().get("s").map(String::as_str),
+        Some("plan")
+    );
+    assert_eq!(store.saves.load(Ordering::SeqCst), 1);
+
+    // 没有指定：使用配置的默认模式。
+    created("plain", None);
+    assert_eq!(
+        get(&root, session("plain")).await.unwrap().binding.mode_id,
+        "acceptEdits"
+    );
+    // 指定的名称不存在：和已保存但不可用的模式一样，回退到内置的 default。
+    created("unknown", Some("not-a-mode"));
+    assert_eq!(
+        get(&root, session("unknown"))
+            .await
+            .unwrap()
+            .binding
+            .mode_id,
+        "default"
+    );
+
+    // 已经保存过的模式不会被创建时的参数覆盖。
+    created("saved", Some("plan"));
+    assert_eq!(
+        get(&root, session("saved")).await.unwrap().binding.mode_id,
+        "default"
+    );
+
     plugin.dispose().await.unwrap();
 }

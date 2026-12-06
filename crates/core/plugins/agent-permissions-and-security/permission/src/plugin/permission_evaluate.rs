@@ -36,7 +36,9 @@ use configuration_and_feature_flags_contracts::services::{
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::session::SessionService;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionClosedPayload;
+use context_management_contracts::session::session::events::SessionCreatedPayload;
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
@@ -292,6 +294,22 @@ impl Plugin for PermissionEvaluatePlugin {
             )
             .map_err(std::io::Error::other)?;
         }
+        // 创建会话时指定的权限模式随 session/created 的请求参数转交；记为该会话的初始模式，
+        // 权限模块建立该会话的记录时使用它。
+        let creation_records = session_records.clone();
+        ctx.on::<SessionCreatedEvent>(Listener::observer_sync(
+            move |_, payload: SessionCreatedPayload| {
+                if let Some(mode) = payload
+                    .params
+                    .get("permissionMode")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    creation_records.set_initial_mode(&payload.session_id.to_string(), mode);
+                }
+                Ok(())
+            },
+        ))
+        .map_err(std::io::Error::other)?;
         // 会话销毁后删除该会话的权限记录。
         ctx.on::<SessionClosedEvent>(
             Listener::observer(move |_, payload: SessionClosedPayload| {
