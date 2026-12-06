@@ -1203,8 +1203,8 @@ impl ServiceSessions {
     }
 }
 
-/// 上下文插件在 Cordis 事件总线上发布的会话与消息领域事件：翻译为客户端通知，载荷按
-/// `core-wire` 为对应事件定义的结构组装（见 [`super::context_events`]）。
+/// 上下文插件与 Agent 运行时在 Cordis 事件总线上发布的会话与消息领域事件：翻译为客户端
+/// 通知，载荷按 `core-wire` 为对应事件定义的结构组装（见 [`super::context_events`]）。
 ///
 /// 这些事件只属于一个会话，不进入全局事件流。`session.created` 只在会话插件创建会话时产生，
 /// 标题取创建请求里的 `title`。恢复已有会话不产生通知，只记下它的工作目录和创建时刻，供它
@@ -1216,8 +1216,8 @@ impl ServiceSessions {
 fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use agent_runtime_events::{
-        SessionCompletedEvent, SessionErrorEvent, SessionIdleEvent, SessionStateChangedEvent,
-        SessionStatusEvent,
+        MessagePartDeltaEvent, MessagePartUpdatedEvent, SessionCompletedEvent, SessionErrorEvent,
+        SessionIdleEvent, SessionStateChangedEvent, SessionStatusEvent,
     };
     use context_management_contracts::session::Message;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
@@ -1473,6 +1473,46 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         )
         .into()
     };
+    // 模型回复内容块事件（Agent 运行时发布）：`message.part.updated` 带内容块的完整快照，
+    // `message.part.delta` 带文本增量。不设节流——中间增量不能合并；总线恒瞬态，事件随
+    // 广播分发、实例级流按 directory 过滤，消费落后由收端的 `server.stream_reset` 触发
+    // 快照对齐。路由不到目录的事件照 [`runtime_notice`] 的约定丢弃。
+    let part_updated = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<MessagePartUpdatedEvent>::new(
+            "message_part_updated",
+            None,
+            move |payload| {
+                runtime_notice(
+                    &store,
+                    &sessions,
+                    "message.part.updated",
+                    payload.properties.session_id.as_str(),
+                    serde_json::to_value(&payload.properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
+    let part_delta = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<MessagePartDeltaEvent>::new(
+            "message_part_delta",
+            None,
+            move |payload| {
+                runtime_notice(
+                    &store,
+                    &sessions,
+                    "message.part.delta",
+                    payload.properties.session_id.as_str(),
+                    serde_json::to_value(&payload.properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
     // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，
     // 路由字段由 `routing` 补齐。`session.status` 是会话控制器对 `session.state_changed`
     // 的对外投影，两者都发，客户端按需消费其一即可。
@@ -1611,6 +1651,8 @@ fn context_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
         message_created,
         message_removed,
         meta_updated,
+        part_updated,
+        part_delta,
         state_changed,
         idle,
         completed,
