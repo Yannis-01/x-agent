@@ -17,7 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from release_assets import (  # noqa: E402
     SIGN_DOMAIN, TAR_SIGN_DOMAIN, ReleaseError, archive_snapshot, inspect_archive,
     installer_signature_request, package, public_roots, release_bundle, sign_archive, signature_request, verify_archive,
-    write_tar_zst,
+    tui_executable_names, write_tar_zst,
 )
 from release import arguments as release_arguments  # noqa: E402
 from release_smoke import smoke_tui, tui_forwarding_probe  # noqa: E402
@@ -158,6 +158,26 @@ class ReleaseAssets(unittest.TestCase):
                     self.assertEqual(manifest["revision"], identity["revision"])
                     self.assertEqual(manifest["tui_revision"], identity["tui_revision"])
                     self.assertEqual(set(manifest["files"]), set(assets))
+
+    def test_native_product_is_a_regular_executable_in_zip_and_tar(self):
+        import stat
+        with tempfile.TemporaryDirectory() as temporary:
+            for target in ("aarch64-apple-darwin", "x86_64-unknown-linux-gnu", "x86_64-pc-windows-msvc"):
+                entry, tui = tui_executable_names(target)
+                assets = {entry: b"native core", tui: b"native tui"}
+                identity = {**self.metadata(), "target": target, "tui_revision": "a" * 40}
+                archive = Path(temporary, target + ".zip")
+                package(archive, assets, identity)
+                with self.subTest(target=target), zipfile.ZipFile(archive) as bundle:
+                    self.assertEqual(inspect_archive(archive)["format_version"], 2)
+                    self.assertEqual(bundle.read(entry), assets[entry])
+                    self.assertEqual(bundle.getinfo(entry).external_attr >> 16, stat.S_IFREG | 0o755)
+                if not entry.endswith(".exe") and shutil.which("zstd"):
+                    archive = Path(temporary, target + ".tar.zst")
+                    package(archive, assets, identity)
+                    with release_bundle(archive) as bundle:
+                        self.assertTrue(bundle.members[entry].isreg())
+                        self.assertEqual(bundle.read(entry), assets[entry])
 
     def test_standalone_tui_smoke_checks_forwarding_and_session_id_creation(self):
         with tempfile.TemporaryDirectory() as temporary:

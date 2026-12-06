@@ -1840,7 +1840,7 @@ impl Fixture {
         interval_ms: u64,
         managed: bool,
     ) -> Server {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-core"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
         command
             .args(["--data-dir"])
             .arg(&self.data)

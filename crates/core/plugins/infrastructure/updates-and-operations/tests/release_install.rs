@@ -1660,6 +1660,75 @@ fn signing_key() -> SigningKey {
     SigningKey::from_bytes(&[0x41; 32])
 }
 
+#[cfg(unix)]
+#[test]
+fn desktop_upgrade_uses_the_signed_core_and_rolls_back_to_the_previous_layout() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let legacy = build("3.0.0", 'a');
+    let desktop = build("3.1.0", 'b');
+    let broken = build("3.2.0", 'c');
+    stage(&install, &legacy, b"#!/bin/sh\nexit 0\n");
+    assert_eq!(
+        install.activate_pending().unwrap(),
+        ActivationOutcome::Committed
+    );
+    let key = signing_key().verifying_key().to_bytes();
+    for (candidate, program, outcome) in [
+        (
+            &broken,
+            &b"#!/bin/sh\nexit 1\n"[..],
+            ActivationOutcome::RolledBack,
+        ),
+        (
+            &desktop,
+            &b"#!/bin/sh\n[ \"$1\" = --probe ] && exit 23\nexit 0\n"[..],
+            ActivationOutcome::Committed,
+        ),
+    ] {
+        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
+        let mut files = BTreeMap::new();
+        let options = SimpleFileOptions::default().unix_permissions(0o755);
+        for (name, bytes) in [
+            ("bin/codeagent", program),
+            ("bin/tui/codeagent-tui", &b"#!/bin/sh\nexit 92\n"[..]),
+        ] {
+            zip.start_file(name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+            files.insert(name, hex::encode(Sha256::digest(bytes)));
+        }
+        zip.start_file(
+            "release.json",
+            SimpleFileOptions::default().unix_permissions(0o644),
+        )
+        .unwrap();
+        serde_json::to_writer(
+            &mut zip,
+            &json!({
+                "format_version": 2, "version": candidate.version, "revision": candidate.commit_id,
+                "tui_revision": "d".repeat(40), "source_dirty": false, "rustc": "rustc test",
+                "target": native_target(), "files": files,
+            }),
+        )
+        .unwrap();
+        let bytes = zip.finish().unwrap().into_inner();
+        let mut message = b"codeagent.release-zip.v1\0".to_vec();
+        message.extend(Sha256::digest(&bytes));
+        let signature = signing_key().sign(&message).to_bytes();
+        install
+            .prepare(bytes.as_slice(), &signature, &key, None, Some(candidate))
+            .unwrap();
+        assert_eq!(install.activate_pending().unwrap(), outcome);
+        if outcome == ActivationOutcome::RolledBack {
+            assert_eq!(install.current().unwrap(), Some(legacy.clone()));
+            assert_eq!(install.launch(&["--probe"], || false).unwrap(), 0);
+        }
+    }
+    assert_eq!(install.previous().unwrap(), Some(legacy));
+    assert_eq!(install.current().unwrap(), Some(desktop));
+    assert_eq!(install.launch(&["--probe"], || false).unwrap(), 23);
+}
+
 fn signed_archive(build: &Build, server: &[u8], invalid: Option<&str>) -> (Vec<u8>, [u8; 64]) {
     signed_archive_with_tools(build, server, invalid, &[])
 }

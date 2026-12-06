@@ -1,4 +1,5 @@
-//! Core process entry; startup and assembly live in core-bootstrap.
+//! Native product entry. The Core CLI selects interactive, service, or headless mode.
 fn main() -> std::process::ExitCode {
-    core_bootstrap::cli::main_with_commands(env!("CARGO_PKG_VERSION"))
+    let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
+    core_bootstrap::cli::main_with_tui(version)
 }

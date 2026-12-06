@@ -1010,11 +1010,12 @@ impl LocalService {
                 )
                 .await?;
         }
-        let sdk_ready_token = self.sdk_ready.then(|| {
+        let sdk_ready = self.sdk_ready.is_some();
+        let sdk_ready_token = self.sdk_ready.map(|output| {
             self.state
                 .auth_token
                 .clone()
-                .map(zeroize::Zeroizing::new)
+                .map(|token| (output, zeroize::Zeroizing::new(token)))
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
         let mut app = build_router(
@@ -1022,7 +1023,7 @@ impl LocalService {
                 state: self.state,
                 transport: self.transport,
                 release_routes,
-                sdk_ready: self.sdk_ready,
+                sdk_ready,
                 resident: self.resident_sdk,
                 plugin_http: self.http.clone(),
                 edge: self
@@ -1575,7 +1576,12 @@ struct ListenerStartup {
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
-    sdk_ready_token: Option<io::Result<zeroize::Zeroizing<String>>>,
+    sdk_ready_token: Option<
+        io::Result<(
+            crate::cli::sdk_serve::ReadyOutput,
+            zeroize::Zeroizing<String>,
+        )>,
+    >,
     reattachment: io::Result<bool>,
     listener_lease: Option<Arc<std::net::TcpListener>>,
     launcher_renewal_started: Instant,
@@ -1629,7 +1635,8 @@ async fn listen(
         let stop_primary_on_shutdown = stop_primary.clone();
         async {
             if let Some(token) = sdk_ready_token {
-                crate::cli::sdk_serve::write_ready(address, &token?)?;
+                let (output, token) = token?;
+                output.publish(address, token)?;
             }
             http.0
                 .serve(

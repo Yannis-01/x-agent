@@ -27,7 +27,7 @@ TUI_TARGET="$TUI/target"
   python3 -B scripts/export_openapi.py
   python3 -B scripts/generate_rust_sdk.py --from-source
   cargo check --workspace --all-targets --locked
-  cargo build --release --locked -p codeagent-core --bin codeagent --bin codeagent-core
+  cargo build --release --locked -p codeagent-core --bin codeagent
 )
 ```
 
@@ -44,7 +44,7 @@ TUI_TARGET="$TUI/target"
 
 ## 3. 组包、核验、发布到指定目录
 
-`codeagent` 提供产品 CLI 入口，CLI 的 TUI 插件按相邻的 `tui/codeagent-tui` 查找外部客户端。TUI 通过 Rust SDK 连接 `codeagent-core`。ZIP 根目录应为 `bin/`，只收录三个可执行文件。命令中的 `SKILL` 指向本技能目录；若在独立分支维护技能，请使用该分支中的路径。
+`codeagent` 提供产品 CLI 入口，CLI 的 TUI 插件按相邻的 `tui/codeagent-tui` 查找外部客户端。Core 在本进程内准备 SDK 服务，就绪后启动 TUI 并传入连接参数。ZIP 中的 `bin/codeagent` 与 `bin/tui/codeagent-tui` 均为原生可执行文件。命令中的 `SKILL` 指向本技能目录；若在独立分支维护技能，请使用该分支中的路径。
 
 ```sh
 SKILL="$CORE/.agents/skills/core-tui-integration"
@@ -54,7 +54,7 @@ CANDIDATE=$("$SKILL/scripts/package-macos-arm64.sh" \
 (cd "$CANDIDATE" && shasum -a 256 -c archive.sha256)
 ```
 
-脚本检查二进制架构、执行权限与解压后的 SHA-256，每次生成独立候选目录。在候选包设置 `BIN="$CANDIDATE/macos-arm64/bin"`，执行下一节的启动冒烟。用户要求覆盖旧联调包时，确认 `DIST` 为旧 ZIP 的父目录；依次完成发布和指纹复核，再用该目录做正式联调。
+脚本检查二进制架构、执行权限、解压后两个普通文件的类型与 SHA-256，每次生成独立候选目录。在候选包设置 `BIN="$CANDIDATE/macos-arm64/bin"`，执行下一节的启动冒烟。用户要求覆盖旧联调包时，确认 `DIST` 为旧 ZIP 的父目录；依次完成发布和指纹复核，再用该目录做正式联调。
 
 ```sh
 # DIST 例如 "$CORE/tmp/dist"，也可为用户指定的绝对路径。
@@ -62,7 +62,12 @@ CANDIDATE=$("$SKILL/scripts/package-macos-arm64.sh" \
   set -eu
   : "${DIST:?先设置联调包的目标目录}"
   mkdir -p "$DIST/macos-arm64"
-  rsync -a --checksum "$CANDIDATE/macos-arm64/" "$DIST/macos-arm64/"
+  # 用已验证的完整目录替换旧布局，先保留可回退的旧目录。
+  saved=$(mktemp -d "$DIST/previous.XXXXXXXX")
+  mv "$DIST/macos-arm64" "$saved/macos-arm64"
+  if ! mv "$CANDIDATE/macos-arm64" "$DIST/macos-arm64"; then
+    mv "$saved/macos-arm64" "$DIST/macos-arm64"; exit 1
+  fi
   rsync -a --checksum "$CANDIDATE/codeagent-v2-tui-macos-arm64.zip" "$DIST/"
   (cd "$DIST/macos-arm64" && shasum -a 256 -c "$CANDIDATE/binaries.sha256")
   (cd "$DIST" && shasum -a 256 -c "$CANDIDATE/archive.sha256")
@@ -71,13 +76,13 @@ CANDIDATE=$("$SKILL/scripts/package-macos-arm64.sh" \
 
 ## 4. 从包内入口联调并交付
 
-将 `TEST_WORKSPACE` 设为专用测试工作区的绝对路径。沿用已配置可用的模型，或将 `CODEAGENT3_CONFIG_DIR` 指向私有测试配置目录。先用 Core 的 `-p` 走一次真实模型请求，再在真实 PTY 中从产品 CLI 连发两轮。清除会把 CLI 指向别处的 `CODEAGENT_TUI_EXECUTABLE` 覆盖，以验证包布局。用户要求的专项按[联调验收方法](references/acceptance.md)执行。
+将 `TEST_WORKSPACE` 设为专用测试工作区的绝对路径。沿用已配置可用的模型，或将 `CODEAGENT3_CONFIG_DIR` 指向私有测试配置目录。先用 Core 的 `-p` 走一次真实模型请求，再在真实 PTY 中从产品 CLI 连发两轮。清除现有服务、私有 Core 与 TUI 路径的覆盖，以验证解压包自己启动本地服务。用户要求的专项按[联调验收方法](references/acceptance.md)执行。
 
 ```sh
 BIN="$DIST/macos-arm64/bin"
-(cd "$TEST_WORKSPACE" && "$BIN/codeagent-core" -p '只回复 1+1 的结果')
-(cd "$TEST_WORKSPACE" && env -u CODEAGENT_TUI_EXECUTABLE \
-  "$BIN/codeagent" --binary "$BIN/codeagent-core")
+(cd "$TEST_WORKSPACE" && "$BIN/codeagent" -p '只回复 1+1 的结果')
+(cd "$TEST_WORKSPACE" && env -u CODEAGENT_TUI_EXECUTABLE -u CODEAGENT_SERVER_URL -u CODEAGENT_BINARY_PATH \
+  PATH="$BIN:$PATH" codeagent)
 ```
 
 交付时给出 ZIP、解压目录和实际运行入口的绝对路径，两仓提交、二进制与 ZIP 的 SHA-256、模型名、会话 ID、各用例预期与实测、仍存在的阻断。把脱敏证据放在忽略的 `tmp/`。保留复验所需的终端片段、状态和哈希，清理本轮临时配置、进程及重复产物。

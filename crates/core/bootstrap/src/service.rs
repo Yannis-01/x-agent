@@ -121,7 +121,7 @@ pub struct LocalService {
     #[allow(dead_code)]
     subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     pub(crate) resident_sdk: bool,
-    sdk_ready: bool,
+    sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -294,8 +294,8 @@ impl LocalService {
         Ok(fiber)
     }
 
-    pub(crate) fn enable_sdk_ready(&mut self) {
-        self.sdk_ready = true;
+    pub(crate) fn enable_sdk_ready(&mut self, output: crate::cli::sdk_serve::ReadyOutput) {
+        self.sdk_ready = Some(output);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {

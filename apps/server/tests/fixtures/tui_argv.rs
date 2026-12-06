@@ -1,6 +1,30 @@
-use std::{env, fs::File, io::{self, Write}};
+use std::{
+    env,
+    fs::{self, File},
+    io::{self, BufRead, BufReader, Write},
+    net::TcpStream,
+    time::Duration,
+};
 
 fn main() -> io::Result<()> {
+    if let Some(report) = env::var_os("CODEAGENT_TEST_TUI_LISTENER") {
+        let url = env::var("CODEAGENT_SERVER_URL").expect("product SDK endpoint");
+        let token = env::var("CODEAGENT_AUTH_TOKEN").expect("product SDK bearer");
+        let address = url.strip_prefix("http://").expect("local SDK endpoint");
+        let mut stream = TcpStream::connect(address)?;
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        write!(
+            stream,
+            "GET /health HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )?;
+        let mut status = String::new();
+        BufReader::new(stream).read_line(&mut status)?;
+        assert!(
+            status.starts_with("HTTP/1.1 200 "),
+            "local SDK server was not ready"
+        );
+        fs::write(report, address)?;
+    }
     let path = env::var_os("CODEAGENT_TEST_TUI_ARGV").expect("test argv output path");
     let mut out = File::create(path)?;
     for arg in env::args_os().skip(1) {

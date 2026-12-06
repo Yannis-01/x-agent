@@ -4,8 +4,8 @@
 
 | 方式 | 操作 | 可验证的结果 |
 |---|---|---|
-| Core 单独运行 | 从包内运行 `codeagent-core -p '只回复 1+1 的结果'` | 进程退出成功且输出正确答案，可以继续检查 SDK/TUI |
-| TUI 启动私有 Core | 在 PTY 中执行 `codeagent --binary <包内的 codeagent-core>` | CLI 插件定位、SDK 拉起子进程、模型对话、审批与终端日志隔离 |
+| Core 单独运行 | 从包内运行 `codeagent -p '只回复 1+1 的结果'` | 进程退出成功且输出正确答案，可以继续检查 SDK/TUI |
+| 本地交互 | 从解压包的 `bin` 取 PATH，在 PTY 中直接执行 `codeagent` | 确认 Core PID 拥有回环监听且只拉起一个 TUI。连续两轮对话复用同一会话，退出后两个 PID 和监听均消失。 |
 | 两个 TUI 连接常驻 Core | 启动一个 Core，两个独立 TUI 先后用 `--server-url` 和同一会话 ID 连接 | 客户端退出后，服务端仍在等待的问题可以由新客户端加载、回答 |
 
 使用含有效模型配置的测试环境；需要临时配置时，将其权限限为当前用户可读，只复制模型请求所需设置。预先创建空的 `TEST_WORKSPACE`，使用绝对路径。Core 会话、临时配置与真实项目数据分开存放。证据只取会话和请求 ID、状态、文件摘要以及无凭据的终端画面。
@@ -17,7 +17,7 @@
 ```sh
 set +x
 RUN=$(mktemp -d)
-(cd "$TEST_WORKSPACE" && exec "$BIN/codeagent-core" serve \
+(cd "$TEST_WORKSPACE" && exec "$BIN/codeagent" serve \
     --config-dir "$RUN/data" --port 0) >"$RUN/ready" 2>"$RUN/core.log" &
 CORE_PID=$!
 ```

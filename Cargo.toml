@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-# 直接执行 "cargo build" 时只构建产品入口，产物位于 target/<profile>/codeagent-core.exe。
+# 直接执行 "cargo build" 时只构建产品入口，原生入口位于 target/<profile>/codeagent（Windows 为 codeagent.exe）。
 # 需要全工作区时显式加 "--workspace"。
 default-members = ["apps/server"]
 members = [

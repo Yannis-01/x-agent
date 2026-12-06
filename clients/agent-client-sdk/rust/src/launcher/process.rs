@@ -493,16 +493,33 @@ pub fn resolve_bundled_runtime(options: &ServerOptions) -> Result<PathBuf, Launc
     {
         return absolute_binary(path);
     }
-    let name = bundled_runtime_name();
-    for directory in configured_runtime_dirs().chain(std::iter::once(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("bin"),
-    )) {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
+    let installed_bin = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    for directory in configured_runtime_dirs()
+        .chain(installed_bin)
+        .chain(std::iter::once(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("bin"),
+        ))
+    {
+        if let Some(candidate) = installed_runtime(&directory) {
             return absolute_binary(candidate);
         }
     }
     Err(LaunchError::BinaryNotFound)
+}
+
+/// Old product bundles can have a separate launcher named codeagent next to the actual Core.
+pub(crate) fn installed_runtime(directory: &Path) -> Option<PathBuf> {
+    let suffix = env::consts::EXE_SUFFIX;
+    [
+        format!("codeagent-core{suffix}"),
+        bundled_runtime_name().to_owned(),
+        format!("codeagent{suffix}"),
+    ]
+    .into_iter()
+    .map(|name| directory.join(name))
+    .find(|candidate| candidate.is_file())
 }
 
 pub(crate) fn configured_runtime_dirs() -> impl Iterator<Item = PathBuf> {
@@ -639,3 +656,7 @@ fn stderr_tail(tail: &StderrTail) -> String {
         .map_or(0, |(index, _)| index);
     text[first..].to_owned()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/launcher/installed_runtime.rs"]
+mod installed_runtime_tests;

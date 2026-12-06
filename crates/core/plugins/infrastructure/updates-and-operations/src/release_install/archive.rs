@@ -75,6 +75,7 @@ impl ArchiveFormat {
 #[serde(deny_unknown_fields)]
 struct Manifest {
     format_version: u32,
+    tui_revision: Option<String>,
     target: String,
     version: String,
     revision: String,
@@ -87,6 +88,27 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn desktop_product(&self) -> bool {
+        let suffix = std::env::consts::EXE_SUFFIX;
+        self.format_version == 2
+            && self.tui_revision.as_ref().is_some_and(|revision| {
+                revision.len() == 40
+                    && revision
+                        .bytes()
+                        .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c))
+            })
+            && self.files.len() == 2
+            && self.files.contains_key(&format!("bin/codeagent{suffix}"))
+            && self
+                .files
+                .contains_key(&format!("bin/tui/codeagent-tui{suffix}"))
+    }
+
+    fn supported_layout(&self, names: &BTreeSet<String>) -> bool {
+        self.desktop_product()
+            || (self.format_version == 1 && self.tui_revision.is_none() && valid_layout(names))
+    }
+
     fn check_validity(&self, build_time: Option<&str>) -> io::Result<()> {
         if let Some(deadline) = self.expires_at {
             if build_time
@@ -122,6 +144,22 @@ pub(super) fn is_expired(error: &io::Error) -> bool {
         .is_some_and(|cause| cause.is::<ExpiredArchive>())
 }
 
+/// Resolve only an installed native desktop entry whose signed manifest names this build.
+pub(super) fn has_desktop_entry(directory: &Path, build: &Build) -> io::Result<bool> {
+    let path = directory.join(MANIFEST);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if meta.is_file() => {}
+        Ok(_) => return Err(invalid("release manifest must be a regular file")),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(error) => return Err(error),
+    }
+    let manifest: Manifest = serde_json::from_slice(&strict_read(&path, MAX_METADATA)?)?;
+    Ok(manifest.desktop_product()
+        && manifest.target == super::native_target()
+        && manifest.version == build.version
+        && manifest.revision == build.commit_id)
+}
+
 pub(super) fn check_staged_manifest(
     directory: &Path,
     build: &Build,
@@ -138,7 +176,8 @@ pub(super) fn check_staged_manifest(
         Err(error) => return Err(error),
     }
     let manifest: Manifest = serde_json::from_slice(&strict_read(&path, MAX_METADATA)?)?;
-    if manifest.format_version != 1
+    if !(manifest.format_version == 1 && manifest.tui_revision.is_none()
+        || manifest.desktop_product())
         || manifest.version != build.version
         || manifest.revision != build.commit_id
         || manifest.target != super::native_target()
@@ -236,7 +275,6 @@ impl VerifiedArchive {
         };
         let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
         if !names.remove(MANIFEST)
-            || manifest.format_version != 1
             || manifest.target != super::native_target()
             || manifest.source_dirty
             || !manifest.rustc.starts_with("rustc ")
@@ -246,7 +284,7 @@ impl VerifiedArchive {
                 .files
                 .values()
                 .any(|digest| !canonical_digest(digest))
-            || !valid_layout(&names)
+            || !manifest.supported_layout(&names)
         {
             return Err(invalid(
                 "unexpected release manifest, target or member list",

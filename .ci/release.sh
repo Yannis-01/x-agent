@@ -3,61 +3,65 @@ set -euo pipefail
 
 platform=$1
 dist_dir="$2/dist/$platform"
-# Each Release needs its own host-profile build lock, including cross targets.
-# Place every platform below the cache root managed by the Jenkins runner.
-export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/$platform"
-# The workspace defaults to apps/server; the distribution also ships four companion packages.
-release_packages=(
-    -p codeagent-core
-    -p core-sdk
-    -p agent-client-tui
-    -p codeagent-plugin-extension-management
-    -p codeagent-plugin-updates-and-operations
-)
+mkdir -p "${CARGO_TARGET_DIR:-target}/$platform" "$2"
+target_root=$(cd "${CARGO_TARGET_DIR:-target}/$platform" && pwd -P)
+scratch=$(mktemp -d "$2/tui-$platform.XXXXXXXX")
+trap 'rm -rf -- "$scratch"' EXIT
+
+# The product TUI is built from its own workspace and Rust toolchain.
+if [[ -n ${CODEAGENT_TUI_WORKSPACE:-} ]]; then
+    tui=$(cd "$CODEAGENT_TUI_WORKSPACE" && pwd -P)
+else
+    tui="$scratch/CodeAgentTUI"
+    git init -q "$tui"
+    git -C "$tui" fetch -q --depth 1 "${CODEAGENT_TUI_REPOSITORY:-https://gitcode.com/rit-cac/CodeAgentTUI.git}" \
+        "${CODEAGENT_TUI_REVISION:-5497b5f3f8586d3fbc14a7e9614a07db72cb5d83}"
+    git -C "$tui" checkout -q --detach FETCH_HEAD
+    tui=$(cd "$tui" && pwd -P)
+fi
+# Record the exact UI checkout next to the Cargo build output in the CI log.
+git -C "$tui" rev-parse HEAD
+
 suffix=
+subdir=release
 case "$platform" in
     linux-x86_64)
         target="${LINUX_X86_64_TARGET:-x86_64-unknown-linux-gnu}"
         host=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
-        if [[ -z "$host" ]]; then
-            echo "Cannot identify the Rust host architecture" >&2
-            exit 1
-        fi
+        [[ -n "$host" ]] || { echo "Cannot identify the Rust host architecture" >&2; exit 1; }
         if [[ "$host" == "$target" ]]; then
-            cargo build --release --locked --bins "${release_packages[@]}"
-            out_dir="$CARGO_TARGET_DIR/release"
+            build=(cargo build)
         else
-            cargo zigbuild --release --target "${LINUX_X86_64_ZIG_TARGET:-x86_64-unknown-linux-gnu.2.28}" --locked --bins "${release_packages[@]}"
-            out_dir="$CARGO_TARGET_DIR/$target/release"
+            build=(cargo zigbuild --target "${LINUX_X86_64_ZIG_TARGET:-x86_64-unknown-linux-gnu.2.28}")
+            subdir="$target/release"
         fi
         ;;
     linux-arm64)
-        cargo zigbuild --release --target "${LINUX_ARM64_ZIG_TARGET:-aarch64-unknown-linux-gnu.2.28}" --locked --bins "${release_packages[@]}"
-        out_dir="$CARGO_TARGET_DIR/${LINUX_ARM64_TARGET:-aarch64-unknown-linux-gnu}/release"
+        build=(cargo zigbuild --target "${LINUX_ARM64_ZIG_TARGET:-aarch64-unknown-linux-gnu.2.28}")
+        subdir="${LINUX_ARM64_TARGET:-aarch64-unknown-linux-gnu}/release"
         ;;
     windows-x86_64)
         target="${WINDOWS_TARGET:-x86_64-pc-windows-msvc}"
-        XWIN_ARCH="${XWIN_ARCH:-x86_64}" cargo xwin build --release --target "$target" --locked --bins "${release_packages[@]}"
-        out_dir="$CARGO_TARGET_DIR/$target/release"
+        export XWIN_ARCH="${XWIN_ARCH:-x86_64}"
+        build=(cargo xwin build --target "$target")
+        subdir="$target/release"
         suffix=.exe
         ;;
-    *)
-        echo "Unknown release platform: $platform" >&2
-        exit 2
-        ;;
+    *) echo "Unknown release platform: $platform" >&2; exit 2 ;;
 esac
 
-mkdir -p "$dist_dir"
-missing=()
-for name in codeagent codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher; do
-    path="$out_dir/$name$suffix"
-    if [[ -f "$path" ]] && { [[ -n "$suffix" && -s "$path" ]] || [[ -z "$suffix" && -x "$path" ]]; }; then
-        cp -- "$path" "$dist_dir/"
-    else
-        missing+=("$path")
-    fi
-done
-if (( ${#missing[@]} )); then
-    printf 'Missing or invalid release artifact: %s\n' "${missing[@]}" >&2
+CARGO_TARGET_DIR="$target_root" "${build[@]}" --release --locked -p codeagent-core --bin codeagent
+(cd "$tui" && unset RUSTUP_TOOLCHAIN && CARGO_TARGET_DIR="$target_root/tui" \
+    "${build[@]}" --release --locked -p codeagent-tui --bin codeagent-tui)
+
+bundle="$scratch/product"
+mkdir -p "$bundle/bin/tui"
+install -m 755 "$target_root/$subdir/codeagent$suffix" "$bundle/bin/"
+install -m 755 "$target_root/tui/$subdir/codeagent-tui$suffix" "$bundle/bin/tui/"
+# Stage the complete product before replacing a previous CI artifact directory.
+mkdir -p "$2/dist"
+if [[ -e "$dist_dir" ]]; then mv -- "$dist_dir" "$scratch/previous"; fi
+if ! mv -- "$bundle" "$dist_dir"; then
+    if [[ -e "$scratch/previous" ]]; then mv -- "$scratch/previous" "$dist_dir"; fi
     exit 1
 fi

@@ -70,7 +70,7 @@
 | 文档与布局 | `python -B scripts/check_test_layout.py`；`python -B scripts/cordis_api_audit/build_api_reference.py` 及同命令 `--check` | 通过 |
 | 补丁空白 | `git -c core.safecrlf=false -c core.whitespace=cr-at-eol diff --check HEAD` | 通过 |
 
-Chrome 复验前执行 `cargo build -p codeagent-core --bin codeagent-core --offline --locked`，设置 `CODEAGENT_TEST_CHROME` 为本机 Chrome 可执行文件，`CODEAGENT_TEST_SERVER` 为本仓 `target/debug/codeagent-core.exe` 的绝对路径。常规与浏览器结果有 1 项重叠，合计覆盖 140 个不同 Web 用例。
+Chrome 复验前执行 `cargo build -p codeagent-core --bin codeagent --offline --locked`，设置 `CODEAGENT_TEST_CHROME` 为本机 Chrome 可执行文件，`CODEAGENT_TEST_SERVER` 为本仓 `target/debug/codeagent.exe` 的绝对路径。常规与浏览器结果有 1 项重叠，合计覆盖 140 个不同 Web 用例。
 
 部分本机服务/文件锁测试在沙箱内返回 Windows 拒绝访问，已获准在本机权限下重跑通过。两项容量基准仍按独立性能流程执行；本次验证容量限制的正确性，不声称吞吐或压力指标达标。
 

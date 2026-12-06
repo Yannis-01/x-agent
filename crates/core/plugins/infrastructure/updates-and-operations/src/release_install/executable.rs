@@ -8,6 +8,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+const PRODUCT: &str = "codeagent";
 const SERVER: &str = "codeagent-server";
 const LEGACY_CORE: &str = "codeagent-core";
 
@@ -46,7 +47,7 @@ impl ReleaseInstall {
         }
         let bin = self.root.join("bin");
         if local_directory(&bin)?
-            && let Some(binary) = local_executable(&bin, &[SERVER, LEGACY_CORE])?
+            && let Some(binary) = local_executable(&bin, &[SERVER, LEGACY_CORE, PRODUCT])?
         {
             return Ok(binary);
         }
@@ -88,9 +89,18 @@ impl ReleaseInstall {
             return Ok(None);
         }
 
-        let native = local_executable(&bin, &[SERVER])?;
-        if native.is_some() || matches!(layout, ExecutableLayout::Native) {
-            return Ok(native);
+        if super::archive::has_desktop_entry(&target, build)? {
+            let tui = bin.join("tui");
+            if !local_directory(&tui)? || local_executable(&tui, &["codeagent-tui"])?.is_none() {
+                return Ok(None);
+            }
+            return local_executable(&bin, &[PRODUCT]);
+        }
+        if let Some(server) = local_executable(&bin, &[SERVER])? {
+            return Ok(Some(server));
+        }
+        if matches!(layout, ExecutableLayout::Native) {
+            return Ok(None);
         }
         // The native ZIP manifest names codeagent-server. The old installed layout has no
         // such manifest and can legitimately have only codeagent-core.
@@ -167,7 +177,11 @@ fn is_executable(_: &Metadata) -> bool {
 
 fn executable_on_path() -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    let names = [executable_name(SERVER), executable_name(LEGACY_CORE)];
+    let names = [
+        executable_name(SERVER),
+        executable_name(LEGACY_CORE),
+        executable_name(PRODUCT),
+    ];
     for directory in env::split_paths(&path) {
         let directory = if directory.as_os_str().is_empty() {
             env::current_dir().ok()
