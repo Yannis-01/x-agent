@@ -346,6 +346,8 @@ async fn mount_permissions(
     let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
     state.bind_permission_explainer(explainer);
+    // 上面的实例只代表挂载时的代次；接口每次请求都通过上下文解析当前的服务。
+    state.bind_permission_context(runtime.context());
     Ok(())
 }
 
