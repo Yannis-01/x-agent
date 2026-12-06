@@ -13,7 +13,7 @@ mod resident;
 mod runtime;
 pub use resident::{
     ResidentConnection, ResidentError, ResidentOptions, connect_or_start_resident,
-    connect_or_start_resident_with_options, ensure_resident_connection,
+    connect_or_start_resident_with_options, ensure_resident_connection, resident_client_options,
 };
 
 pub use bug_log::{

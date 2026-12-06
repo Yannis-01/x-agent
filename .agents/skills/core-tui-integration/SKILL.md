@@ -44,7 +44,7 @@ TUI_TARGET="$TUI/target"
 
 ## 3. 组包、核验、发布到指定目录
 
-`codeagent` 提供产品 CLI 入口，CLI 的 TUI 插件按相邻的 `tui/codeagent-tui` 查找外部客户端。Core 在本进程内准备 SDK 服务，就绪后启动 TUI 并传入连接参数。ZIP 中的 `bin/codeagent` 与 `bin/tui/codeagent-tui` 均为原生可执行文件。命令中的 `SKILL` 指向本技能目录；若在独立分支维护技能，请使用该分支中的路径。
+`codeagent` 提供产品 CLI 入口，CLI 的 TUI 插件按相邻的 `tui/codeagent-tui` 查找外部客户端。默认入口先发现或启动独立常驻 Core，再启动 TUI 并交接共享宿主上下文；TUI 使用可续签 SDK transport，退出不停止宿主。`codeagent --standalone` 保留在当前进程装配私有 Core、随窗口退出的行为。ZIP 中的两个入口均为原生可执行文件。命令中的 `SKILL` 指向本技能目录；若在独立分支维护技能，请使用该分支中的路径。
 
 ```sh
 SKILL="$CORE/.agents/skills/core-tui-integration"
@@ -76,7 +76,7 @@ CANDIDATE=$("$SKILL/scripts/package-macos-arm64.sh" \
 
 ## 4. 从包内入口联调并交付
 
-将 `TEST_WORKSPACE` 设为专用测试工作区的绝对路径。沿用已配置可用的模型，或将 `CODEAGENT3_CONFIG_DIR` 指向私有测试配置目录。先用 Core 的 `-p` 走一次真实模型请求，再在真实 PTY 中从产品 CLI 连发两轮。清除现有服务、私有 Core 与 TUI 路径的覆盖，以验证解压包自己启动本地服务。用户要求的专项按[联调验收方法](references/acceptance.md)执行。
+将 `TEST_WORKSPACE` 设为专用测试工作区的绝对路径，`CODEAGENT3_CONFIG_DIR` 指向独立的绝对测试数据目录，并仅复制本轮需要的模型配置。先用 Core 的 `-p` 走一次真实模型请求，再在真实 PTY 中从产品 CLI 连发两轮。清除现有服务、私有 Core 与 TUI 路径的覆盖，以验证解压包自己启动本地服务。默认窗口退出后显式执行 `codeagent resident-stop --data-dir <本轮测试目录>`；不停止用户原有宿主。用户要求的专项按[联调验收方法](references/acceptance.md)执行。
 
 ```sh
 BIN="$DIST/macos-arm64/bin"

@@ -1,6 +1,6 @@
 # Core 实现导览
 
-`codeagent-core` 是 Cargo 包名，产出的原生进程入口是 `codeagent`。`core-bootstrap` 在本进程内完成服务装配。交互启动时 Core 在回环地址就绪后拉起 `bin/tui/codeagent-tui`。Cordis 管理插件生命周期与代次资源，应用编排持有 Session 和 Turn 状态。调度器从持久化队列接纳 Turn，按已绑定的模型和能力代次执行。 [启动入口](../apps/server/src/main.rs) · [装配模块](../crates/core/bootstrap/src/lib.rs) · [插件清单](../contracts/core-plugins.json)
+`codeagent-core` 是 Cargo 包名，产出的原生进程入口是 `codeagent`。默认交互命令先发现或启动独立的常驻 Core，再拉起 `bin/tui/codeagent-tui`。同一用户和数据目录的客户端共享宿主；关闭 TUI 不停止 Core。`codeagent --standalone` 在当前进程装配私有 Core，并随 TUI 退出。Cordis 管理插件生命周期与代次资源，应用编排持有 Session 和 Turn 状态。调度器从持久化队列接纳 Turn，按已绑定的模型和能力代次执行。 [启动入口](../apps/server/src/main.rs) · [装配模块](../crates/core/bootstrap/src/lib.rs) · [插件清单](../contracts/core-plugins.json)
 
 [CodeAgentDesign 设计规格](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/CodeAgent%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E%E4%B9%A6.md) · [迁移前版本](https://atomgit.com/rit-cac/CodeAgentCore/blob/717d0a294cf757ef6a6044cc0afd429ab90cdf31/docs/codeagent-architecture.md)
 

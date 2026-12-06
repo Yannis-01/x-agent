@@ -30,7 +30,7 @@ use codeagent_plugin_cli_serve_commands::{
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
 };
 use codeagent_plugin_cli_tui_commands::{
-    LocalTuiHost, PLUGIN_ID as TUI_PLUGIN_ID, TerminalClient, TuiCommandGroupPlugin,
+    LocalCoreMode, LocalTuiHost, PLUGIN_ID as TUI_PLUGIN_ID, TerminalClient, TuiCommandGroupPlugin,
 };
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
@@ -239,16 +239,25 @@ impl LocalTuiHost for Launcher {
     fn run(
         &self,
         mut terminal: TerminalClient,
+        mode: LocalCoreMode,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
         Box::pin(async move {
-            let configured =
-                std::env::var_os("CODEAGENT3_CONFIG_DIR").map(std::path::PathBuf::from);
-            let directory = configured
-                .or_else(|| std::env::home_dir().map(|home| home.join(".cac")))
-                .filter(|p| p.is_absolute())
-                .ok_or_else(|| {
-                    io::Error::other("a local Core requires an absolute config directory")
-                })?;
+            let directory = super::resident_data_dir::default_data_dir()?;
+            if mode == LocalCoreMode::Shared {
+                let shared_directory = directory.clone();
+                let connection = tokio::task::spawn_blocking(move || {
+                    super::service_manager::resident::connect(&directory)
+                })
+                .await
+                .map_err(io::Error::other)??;
+                terminal.connect_resident(
+                    connection.address,
+                    &connection.token,
+                    &shared_directory,
+                    &std::env::current_exe()?,
+                )?;
+                return terminal.run(std::future::pending()).await;
+            }
             crate::service::create_data_dir(&directory)?;
             let launch = ServerLaunch::new(
                 Some(directory.canonicalize()?),
