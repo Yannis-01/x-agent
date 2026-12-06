@@ -240,19 +240,13 @@ pub(super) async fn mount(
         .mount_service::<_, RuntimeApprovalService>(RuntimeApprovalPlugin, storage.clone())
         .await?;
     state.bind_runtime_approval(approval);
-    // 问答工具与审批共用同一份存储：挂起表在进程内，事实与事件落在会话库。
-    // 重启后旧的“挂起”记录不能继续留在库里，否则 GET /question 会返回已经没人等待的卡片。
-    storage
-        .abandon_pending_questions()
-        .map_err(io::Error::other)?;
+    // 问答与审批一样只在进程内保存待答复状态：等待方随进程消失，重启后不存在
+    // 仍然可答复的卡片。提问、答复与拒绝经宿主事件总线通知客户端。
     let question = runtime
         .mount_service::<_, AskUserQuestionService>(
             AskUserQuestionToolPlugin,
             AskUserQuestionConfig {
                 store: PendingQuestionStore::new(),
-                publisher: Arc::new(crate::question_publisher::SqliteQuestionPublisher::new(
-                    storage.clone(),
-                )),
                 // 提问的归属由装配方给出，与文件、Shell 工具的工作目录一样不取自
                 // 调用上下文：客户端按目录收敛待答复卡片，按所有者校验归属。
                 // 所有者与本机启动者在 HTTP 侧的身份一致。
