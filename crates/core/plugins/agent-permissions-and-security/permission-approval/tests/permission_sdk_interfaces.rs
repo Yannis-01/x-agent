@@ -383,16 +383,14 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
 
     // 查询可用模式不会为会话建立权限记录；查询会话权限模式会建立记录并返回默认模式。
     let service = root.get::<SessionPermissionModeService>().unwrap();
-    let session = codeagent_plugin_permission::contracts::permission::EvaluationScope {
-        subject: "*".to_owned(),
-        workspace: None,
-        session: "s".to_owned(),
-    };
-    let mode = |scope: codeagent_plugin_permission::contracts::permission::EvaluationScope| {
+    let session = "s".to_owned();
+    let mode = |session: String| {
         let service = service.clone();
         async move {
             service
-                .call_async(move |s, _| async move { s.get_session_permission_mode(scope).await })
+                .call_async(move |s, _| async move {
+                    s.get_session_permission_mode(session).await
+                })
                 .await
                 .map_err(|_| {
                     PermissionError::StoreFailure("session mode service is unavailable".into())

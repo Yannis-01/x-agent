@@ -1,7 +1,8 @@
-//! 权限插件对外发布的共享契约：会话权限模式切换的端口与服务槽。
+//! 权限插件对外发布的共享契约：按会话切换和查询权限模式的端口与服务槽。
 //!
-//! 权限插件实现端口并发布 [`SessionPermissionModeSwitchService`]；其他插件只依赖本 crate，
-//! 经 Cordis 服务引用调用，不依赖权限插件的实现。
+//! 权限插件实现端口并发布 [`SessionPermissionModeSwitchService`] 和
+//! [`SessionPermissionModeQueryService`]；其他插件只依赖本 crate，经 Cordis 服务引用调用，
+//! 不依赖权限插件的实现。
 
 use cordis_plugin_sdk::Service;
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -12,10 +13,6 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 /// 一次切换会话权限模式的请求。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionModeSwitch {
-    /// 发起切换的主体。
-    pub subject: String,
-    /// 请求所属的工作区。
-    pub workspace: Option<String>,
     /// 被切换的会话。
     pub session: String,
     /// 目标模式 ID。
@@ -38,7 +35,23 @@ pub trait SwitchSessionPermissionMode: Send + Sync {
     ) -> BoxFuture<'a, Result<String, SessionModeSwitchError>>;
 }
 
-/// 权限插件发布的服务槽。
+/// 按会话查询权限模式的端口，返回会话当前生效的模式 ID。
+pub trait QuerySessionPermissionMode: Send + Sync {
+    /// 查询会话的权限模式。
+    fn get_session_permission_mode<'a>(
+        &'a self,
+        session_id: String,
+    ) -> BoxFuture<'a, Result<String, SessionModeQueryError>>;
+}
+
+/// 查询失败的原因。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionModeQueryError {
+    /// 会话的权限状态目前读不出来；载荷是供调用方记录的原因。
+    Unavailable(String),
+}
+
+/// 权限插件发布的切换服务槽。
 pub struct SessionPermissionModeSwitchService(Arc<dyn SwitchSessionPermissionMode>);
 
 impl SessionPermissionModeSwitchService {
@@ -58,5 +71,28 @@ impl SwitchSessionPermissionMode for SessionPermissionModeSwitchService {
         switch: SessionModeSwitch,
     ) -> BoxFuture<'a, Result<String, SessionModeSwitchError>> {
         self.0.switch_session_permission_mode(switch)
+    }
+}
+
+/// 权限插件发布的查询服务槽。
+pub struct SessionPermissionModeQueryService(Arc<dyn QuerySessionPermissionMode>);
+
+impl SessionPermissionModeQueryService {
+    /// 用权限插件的端口实现构造服务。
+    pub fn new(backend: Arc<dyn QuerySessionPermissionMode>) -> Self {
+        Self(backend)
+    }
+}
+
+impl Service for SessionPermissionModeQueryService {
+    const NAME: &'static str = "codeagent.permission.session_mode.query";
+}
+
+impl QuerySessionPermissionMode for SessionPermissionModeQueryService {
+    fn get_session_permission_mode<'a>(
+        &'a self,
+        session_id: String,
+    ) -> BoxFuture<'a, Result<String, SessionModeQueryError>> {
+        self.0.get_session_permission_mode(session_id)
     }
 }
