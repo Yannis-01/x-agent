@@ -51,7 +51,8 @@ impl LoopEngine {
         let Some((first, rest)) = calls.split_first() else {
             return Vec::new();
         };
-        // 第一个调用准备不出来，说明工具运行时不可用：本轮每个调用都无法取得结果。
+        // 第一个调用的服务调用出错：宿主上下文已失效或服务已撤下，本轮每个调用都无法
+        // 再取得结果。
         let Some(first) = self.prepare_slot(ctx, &mut slots, 0, first).await else {
             fill_from(&mut slots, 0, unavailable_result());
             return collected(slots);
@@ -67,7 +68,8 @@ impl LoopEngine {
             let index = offset + 1;
             let slot = match self.prepare_slot(ctx, &mut slots, index, call).await {
                 Some(slot) => slot,
-                // 工具运行时不可用：后面的调用都无法准备。已经准备好的调用照常结算。
+                // 服务调用出错：宿主上下文已失效或服务已撤下，后面的调用都无法再取得
+                // 结果，不再尝试准备它们。已经准备好的调用照常结算。
                 None => {
                     fill_from(&mut slots, index, unavailable_result());
                     break;
@@ -85,7 +87,8 @@ impl LoopEngine {
 
     /// 准备一个调用并把已有结果写进它的槽位；返回它是否等待执行。
     ///
-    /// 工具运行时整体不可用时返回 `None`。
+    /// 服务调用本身出错时返回 `None`：调用方的宿主上下文已经失效，或者工具运行时服务
+    /// 已经被撤下。
     async fn prepare_slot(
         &self,
         ctx: &LoopContext,
@@ -124,7 +127,8 @@ impl LoopEngine {
             }
             let slot = match self.prepare_slot(ctx, slots, index, call).await {
                 Some(slot) => slot,
-                // 工具运行时不可用：这个调用和它后面的调用都无法取得结果。
+                // 服务调用出错：宿主上下文已失效或服务已撤下，这个调用和它后面的调用
+                // 都无法再取得结果，不再尝试准备它们。
                 None => {
                     fill_from(slots, index, unavailable_result());
                     return;
@@ -221,7 +225,8 @@ fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
         .collect()
 }
 
-/// 工具运行时不可用时一个调用的结果；这个调用没有办法再取得结果。
+/// 服务调用出错时一个调用的结果；宿主上下文已失效或服务已撤下，这个调用没有办法再
+/// 取得结果。
 fn unavailable_result() -> ToolResult {
     ToolResult::Failed("tool runtime is unavailable".into())
 }
@@ -235,8 +240,15 @@ fn fill_from(slots: &mut ResultSlots<ToolResult>, from: usize, result: ToolResul
 
 /// 按调用顺序取出全部结果。
 ///
-/// 到这里时每个槽位都已经填上结果：已有结果的调用在准备时写入，其余调用在执行、取消
-/// 或运行时不可用时写入。
+/// 到这里时每个槽位都必须有结果：准备、执行、取消和运行时不可用这几种经过，各自都会为
+/// 每个调用写入一个结果。如果还有槽位是空的，说明实现有缺陷；这时不能悄悄用空列表
+/// 代替，否则会话和下一次模型请求里不会有任何工具结果，而调用计数仍按调用数量记账。
 fn collected(slots: ResultSlots<ToolResult>) -> Vec<ToolResult> {
-    slots.collect_in_call_order().unwrap_or_default()
+    slots.collect_in_call_order().unwrap_or_else(|| {
+        unreachable!("every tool call writes a result, so no slot can be left empty")
+    })
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/loop_runtime/tool_execution_invoke.rs"]
+mod tests;

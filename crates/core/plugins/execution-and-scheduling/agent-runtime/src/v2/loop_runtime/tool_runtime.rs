@@ -28,8 +28,12 @@ struct ToolRuntimeAccess {
 impl LoopEngine {
     /// 准备一次模型发起的工具调用：校验名称和策略，然后交给工具运行时。
     ///
-    /// 返回待执行的调用，或者一个已经确定的结果。工具运行时整体不可用时返回 `None`：
-    /// 这时该调用没有办法再取得结果，本批其余的调用也无法准备。
+    /// 返回待执行的调用，或者一个已经确定的结果。服务调用本身出错时返回 `None`：这只在
+    /// 调用方的宿主上下文已经失效，或者工具运行时服务已经被撤下时发生。这时本轮后面的
+    /// 调用也无法再通过这个服务取得结果，所以从这一个调用起，剩余的调用都记为不可用。
+    ///
+    /// 运行时后端对这一次调用返回不可用是另一种情况：运行时正常回答了，只是这次调用
+    /// 没有得到执行。它只影响这一个调用，结果与其他准备错误一样转换，后面的调用照常准备。
     pub(super) async fn prepare_tool(
         &self,
         ctx: &LoopContext,
@@ -80,9 +84,11 @@ impl LoopEngine {
             .await
         {
             Ok(Ok(preparation)) => preparation,
-            // 运行时拒绝了这次准备：取消、超时、执行失败和其他拒绝各自结算。
+            // 运行时拒绝了这次准备：取消、超时、执行失败、不可用和其他拒绝各自结算，
+            // 只影响这一个调用。
             Ok(Err(error)) => return Some(PreparedSlot::Settled(runtime_error_result(error))),
-            // 服务调用出错表示运行时不可用，不是单个调用的问题。
+            // 服务调用本身出错：调用方的宿主上下文已经失效，或者服务已经被撤下。
+            // 这不是单个调用的问题，本轮后面的调用也无法再通过这个服务取得结果。
             Err(_) => return None,
         };
         Some(match prepared {
@@ -109,6 +115,10 @@ impl LoopEngine {
     }
 
     /// 执行一个已准备的调用，返回下一次请求里交给模型的结果。
+    ///
+    /// 能走到这里，说明准备这个调用时已经拿到过工具运行时服务和权限域。所以下面查不到
+    /// 服务的情况，只在准备之后、执行之前权限域被移除，或者服务已经无法查找时才会出现；
+    /// 这时这个调用没有办法再取得结果。
     pub(super) async fn invoke_tool(&self, prepared: ToolPreparedCall) -> ToolResult {
         let Some(access) = self.tool_runtime() else {
             return ToolResult::Failed("tool runtime is unavailable".into());
