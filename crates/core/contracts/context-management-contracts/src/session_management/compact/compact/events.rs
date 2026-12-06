@@ -22,26 +22,11 @@ pub struct PreCompactPayload {
     pub query_source: QuerySource,
 }
 
-/// 压缩 hook 可选择的引擎执行范围。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompactHookStrategy {
-    Full,
-    Partial,
-}
-
-/// 这些消息保留在压缩后的视图中。消息 ID 在本次压缩的输入修订中解析。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CompactKeepConfig {
-    pub message_ids: Vec<MessageId>,
-}
-
 /// `pre/compact` 的决策。
 #[derive(Clone, Debug)]
 pub struct PreCompactDecision {
     pub action: DecisionAction,
     pub custom_instructions_override: Option<String>,
-    pub strategy_override: Option<CompactHookStrategy>,
-    pub additional_keep_config: Option<CompactKeepConfig>,
 }
 
 /// `post/compact` 的载荷。引擎返回候选后、校验及提交前，经 `waterfall` 分发。
@@ -60,8 +45,6 @@ pub struct PostCompactPayload {
 pub struct PostCompactDecision {
     pub action: DecisionAction,
     pub custom_instructions_override: Option<String>,
-    pub strategy_override: Option<CompactHookStrategy>,
-    pub additional_keep_config: Option<CompactKeepConfig>,
 }
 
 /// 压缩终态通知里的清理原因。

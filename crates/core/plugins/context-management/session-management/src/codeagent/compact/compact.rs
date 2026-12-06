@@ -139,8 +139,6 @@ impl Compact {
                     Ok::<_, CallbackError>(PreCompactDecision {
                         action: DecisionAction::Final,
                         custom_instructions_override: payload.custom_instructions,
-                        strategy_override: None,
-                        additional_keep_config: None,
                     })
                 },
             )
@@ -195,8 +193,6 @@ impl Compact {
                     Ok::<_, CallbackError>(PostCompactDecision {
                         action: DecisionAction::Final,
                         custom_instructions_override: None,
-                        strategy_override: None,
-                        additional_keep_config: None,
                     })
                 },
             )
@@ -224,15 +220,6 @@ impl Compact {
                 )
                 .await?;
             check_request(deadline, &cancellation)?;
-        }
-        if post_decision.strategy_override.is_some()
-            || post_decision.additional_keep_config.is_some()
-        {
-            tracing::warn!(
-                target: LOG_TARGET,
-                session_id = %session_id,
-                "compact_hook_overrides_ignored"
-            );
         }
         let messages = vec![
             boundary_message(operation_id),
