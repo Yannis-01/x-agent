@@ -3,13 +3,14 @@
 //!
 //! 测试挂一个探针插件取得存储服务、`SessionService`、`SessionMetaService`、事件总线和 Cordis
 //! 上下文，用它们触发真实的会话操作或直接发布领域事件，再像客户端一样从 `GET /api/v1/event`
-//! 读取帧。每一帧去掉事件流附加的两个路由字段（`directory`、`ownerID`）后，都必须能解码成
+//! 读取帧。每一帧去掉事件流附加的路由字段（`directory`）后，都必须能解码成
 //! `core-wire` 为这类事件定义的结构。
 //! 会话由会话插件建立（`POST /api/v1/session` 走的同一条路径）：只有建立会话才产生对外的
 //! `session.created`，恢复已有会话不产生，但会话之后的事件照常到达事件流。
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
+use agent_runtime_events::{MessagePartDeltaEvent, MessagePartUpdatedEvent};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionMetaTitleService, SessionService,
@@ -31,7 +32,10 @@ use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
     AssistantMessageFinish, EventMessageCreatedProperties, EventMessageCreatedPropertiesInfo,
-    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo,
+    EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
+    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType,
+    EventMessageRemovedProperties, EventMessageRemovedPropertiesInfo, Part, TextPart, TextPartTime,
+    TextPartType,
 };
 use core_wire::events::message::{EventMessageCreated, EventMessageRemoved};
 use core_wire::events::session::{
@@ -68,10 +72,12 @@ const MESSAGES: &str = "00000000-0000-4000-8000-000000000004";
 const MISSING: &str = "00000000-0000-4000-8000-000000000005";
 /// `POST /api/v1/session` 建立的会话。
 const LOCAL: &str = "00000000-0000-4000-8000-000000000006";
+/// 发出内容块事件的会话。
+const PARTS: &str = "00000000-0000-4000-8000-000000000007";
 
-/// 事件流在每条带会话的通知上附加的两个路由字段。它们是流按所有者和目录过滤事件的依据，
+/// 事件流在每条带会话的通知上附加的路由字段。它是流按目录过滤事件的依据，
 /// 不在 `core-wire` 的定义里。
-const ROUTING_FIELDS: [&str; 2] = ["directory", "ownerID"];
+const ROUTING_FIELDS: [&str; 1] = ["directory"];
 
 /// 哨兵会话的 ID。转录后端只接受 UUID 形状的会话 ID。
 fn sentinel_id(index: usize) -> String {
@@ -135,6 +141,18 @@ fn message_created(frame: &Value) -> EventMessageCreatedProperties {
 fn message_removed(frame: &Value) -> EventMessageRemovedProperties {
     assert_eq!(frame["type"], "message.removed");
     let event: EventMessageRemoved = wire(frame);
+    event.properties
+}
+
+fn message_part_updated(frame: &Value) -> EventMessagePartUpdatedProperties {
+    assert_eq!(frame["type"], "message.part.updated");
+    let event: EventMessagePartUpdated = wire(frame);
+    event.properties
+}
+
+fn message_part_delta(frame: &Value) -> EventMessagePartDeltaProperties {
+    assert_eq!(frame["type"], "message.part.delta");
+    let event: EventMessagePartDelta = wire(frame);
     event.properties
 }
 
@@ -463,6 +481,103 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     running.stop().await;
 }
 
+/// Agent 运行时发布的模型回复内容块事件经组合根映射为 SSE 通知：`message.part.updated` 带
+/// 内容块的完整快照，`message.part.delta` 带文本增量。两者随广播分发，到达未声明目录过滤的
+/// 实例级事件流；帧去掉路由字段（`directory`）后必须能解码成 `core-wire` 为这两类事件定义
+/// 的结构。
+#[tokio::test]
+async fn message_part_events_reach_the_event_stream() {
+    let mut running = start().await;
+    running.register(PARTS, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    running
+        .probe
+        .emit::<MessagePartUpdatedEvent>(EventMessagePartUpdated {
+            id: "evt_part_1".into(),
+            field_type: EventMessagePartUpdatedType::MessagePartUpdated,
+            properties: EventMessagePartUpdatedProperties {
+                session_id: PARTS.into(),
+                part: Part::TextPart(TextPart {
+                    id: "prt_0".into(),
+                    session_id: PARTS.into(),
+                    message_id: "m1".into(),
+                    field_type: TextPartType::Text,
+                    text: "hello".into(),
+                    synthetic: None,
+                    ignored: None,
+                    time: Some(TextPartTime {
+                        start: 1.0,
+                        end: Some(2.0),
+                    }),
+                    metadata: None,
+                }),
+                time: 2.0,
+                task_id: None,
+                agent_id: None,
+                background_query: None,
+            },
+        });
+    let frame = next_event(&mut running.stream, "message.part.updated").await;
+    let properties = message_part_updated(&frame);
+    assert_eq!(properties.session_id, PARTS);
+    let Part::TextPart(part) = properties.part else {
+        panic!("the frame carries a core-wire text part");
+    };
+    assert_eq!(part.id, "prt_0");
+    assert_eq!(part.message_id, "m1");
+    assert_eq!(part.text, "hello");
+    assert_eq!(
+        part.time.map(|time| (time.start, time.end)),
+        Some((1.0, Some(2.0)))
+    );
+
+    running
+        .probe
+        .emit::<MessagePartDeltaEvent>(EventMessagePartDelta {
+            id: "evt_part_2".into(),
+            field_type: EventMessagePartDeltaType::MessagePartDelta,
+            properties: EventMessagePartDeltaProperties {
+                session_id: PARTS.into(),
+                message_id: "m1".into(),
+                part_id: "prt_0".into(),
+                field: "text".into(),
+                delta: "hello".into(),
+                display_delta: None,
+                agent_id: None,
+                background_query: None,
+            },
+        });
+    let frame = next_event(&mut running.stream, "message.part.delta").await;
+    let properties = message_part_delta(&frame);
+    assert_eq!(properties.session_id, PARTS);
+    assert_eq!(properties.message_id, "m1");
+    assert_eq!(properties.part_id, "prt_0");
+    assert_eq!(properties.field, "text");
+    assert_eq!(properties.delta, "hello");
+
+    // 增量按序累积：第二条增量到达同一条流，内容与顺序都保持原样。
+    running
+        .probe
+        .emit::<MessagePartDeltaEvent>(EventMessagePartDelta {
+            id: "evt_part_3".into(),
+            field_type: EventMessagePartDeltaType::MessagePartDelta,
+            properties: EventMessagePartDeltaProperties {
+                session_id: PARTS.into(),
+                message_id: "m1".into(),
+                part_id: "prt_0".into(),
+                field: "text".into(),
+                delta: "!".into(),
+                display_delta: None,
+                agent_id: None,
+                background_query: None,
+            },
+        });
+    let frame = next_event(&mut running.stream, "message.part.delta").await;
+    assert_eq!(message_part_delta(&frame).delta, "!");
+    running.stop().await;
+}
+
 /// 短时间内的多次标题变更各产生一条 `session.updated`，每条都带变更后的会话标题：第一次变更
 /// 立即推送，最后一次在合并窗口结束时推送，中间的被合并掉。每条通知都是 `core-wire` 定义的
 /// `session.updated` 事件。
@@ -656,8 +771,8 @@ async fn message_and_close_events_follow_the_core_wire_definitions() {
 }
 
 /// `POST /api/v1/session` 建立的会话，它的会话与消息事件到达事件流：建立时是一次
-/// `session.created`，之后标题变更、追加消息和关闭各有对应的事件。事件带会话的工作目录和
-/// 本机使用者这个所有者，事件流按这两个字段过滤。
+/// `session.created`，之后标题变更、追加消息和关闭各有对应的事件。事件带会话的工作目录，
+/// 事件流按目录过滤。
 #[tokio::test]
 async fn events_reach_the_stream_for_sessions_registered_by_the_session_service() {
     let mut running = start().await;
@@ -673,7 +788,6 @@ async fn events_reach_the_stream_for_sessions_registered_by_the_session_service(
     assert_eq!(created.directory, running.cwd().to_string_lossy().as_ref());
     assert_eq!(created.title, "(session)");
     assert!(created.time.created > 0.0);
-    assert_eq!(frame["properties"]["ownerID"], "local-user");
 
     // 标题变更产生 `session.updated`，带变更后的标题和同一个工作目录。建立后标题插件可能
     // 补写初始元数据，读到本次写入的标题为止。

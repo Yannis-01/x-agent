@@ -1,8 +1,8 @@
 //! 通知广播保序、token 定向通道路由与上下文规则。
 
-use super::{EventBus, EventBusOptions};
-use core_contracts::sse_event::{EventAppendError, EventAppendInput};
 use super::super::service::SseEventBusBackend;
+use super::EventBus;
+use core_contracts::sse_event::EventAppendInput;
 
 #[test]
 fn broadcast_is_strictly_ordered_by_sequence() {
@@ -28,39 +28,41 @@ fn broadcast_is_strictly_ordered_by_sequence() {
 }
 
 #[test]
-fn streaming_events_route_to_session_channel_only() {
+fn streaming_events_broadcast_with_notifications() {
+    // /event 契约从来没有 sessionId 定向通道：分片流与通知同走全局广播，
+    // 由实例级流按 directory 过滤、客户端按 sessionID 软分流。
     let bus = EventBus::new(Default::default()).expect("bus");
     let mut broadcast_rx = bus.subscribe();
     let mut streaming_rx = bus.subscribe_streaming("s1");
     bus.append(EventAppendInput::new(
         "message.part.delta",
         Some("s1".to_owned()),
-        serde_json::json!({ "text": "a" }),
+        serde_json::json!({ "text": "a", "directory": "/repo" }),
     ))
     .expect("append");
-    let event = streaming_rx.blocking_recv().expect("streaming event");
+    let event = broadcast_rx.blocking_recv().expect("broadcast event");
     assert_eq!(event.event_type, "message.part.delta");
-    assert!(broadcast_rx.try_recv().is_err(), "流式增量不得进入全局广播");
+    assert!(streaming_rx.try_recv().is_err(), "定向通道不再承载分片流");
 }
 
 #[test]
-fn require_source_context_rejects_session_events_without_routing() {
-    let bus = EventBus::new(EventBusOptions {
-        require_source_context: true,
-    })
-    .expect("bus");
-    let missing = bus.append(EventAppendInput::new(
-        "session.event",
-        Some("s1".to_owned()),
-        serde_json::json!({ "n": 1 }),
-    ));
-    assert!(matches!(missing, Err(EventAppendError::InvalidContext)));
-    let routed = bus.append(EventAppendInput::new(
-        "session.event",
-        Some("s1".to_owned()),
-        serde_json::json!({ "n": 1, "directory": "/repo", "ownerID": "owner-1" }),
-    ));
-    assert!(routed.is_ok());
+fn events_without_directory_broadcast_too() {
+    let bus = EventBus::new(Default::default()).expect("bus");
+    let mut global = bus.subscribe();
+    let mut session = bus.subscribe_streaming("s1");
+    for event_type in ["session.event", "message.part.delta"] {
+        bus.append(EventAppendInput::new(
+            event_type,
+            Some("s1".to_owned()),
+            serde_json::json!({ "n": 1 }),
+        ))
+        .expect("directory is optional");
+        assert_eq!(
+            global.blocking_recv().expect("global event").event_type,
+            event_type
+        );
+    }
+    assert!(session.try_recv().is_err());
 }
 
 #[test]

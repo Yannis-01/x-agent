@@ -1,4 +1,4 @@
-//! `session-controller` 的 Cordis 适配入口：解析依赖并注册会话的 HTTP 路由——会话的增删查读，
+//! `session-controller` 的 Cordis 适配入口：解析依赖并注册会话的 HTTP 路由——会话的创建与更新，
 //! 以及转交给 Agent Runtime 的 `prompt_async` 与 `abort`。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
@@ -6,6 +6,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, io, sync::Arc};
 
 mod factory;
@@ -34,6 +35,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
             .require::<SessionService>()
+            // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
+            .optional::<SessionPermissionModeSwitchService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
@@ -48,7 +51,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .service_snapshot::<HttpServerService>()
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
-        api::session::register(&ctx, &registrar, sessions)?;
+        api::session::register(&ctx, &registrar, Arc::clone(&sessions))?;
+        api::session_update::register(&ctx, &registrar, sessions, ctx.context().clone())?;
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,

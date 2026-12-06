@@ -1,6 +1,5 @@
 //! 使用本机 Provider 验证 Profile、生效时限和停机边界。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use crate::{ServerState, router};
 use axum::body::Body;
@@ -9,6 +8,7 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
     ModelReply, ModelUsage, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_session_management::storage::SqliteStore;
 use core_contracts::{ApprovalId, CallContext, CancellationToken, ErrorCategory, TurnState};
 use http::{Request, StatusCode};

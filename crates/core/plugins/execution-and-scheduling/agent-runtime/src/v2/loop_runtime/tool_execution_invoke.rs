@@ -1,5 +1,7 @@
 use super::{
     LoopContext, LoopEngine,
+    part_events_invoke::{ToolPartLocation, emit_part_updated},
+    part_snapshot::{PartIdentity, now_ms, tool_completed, tool_failed},
     session_append_invoke::{append_tool_results, session_service},
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
@@ -39,6 +41,52 @@ impl LoopEngine {
         )
         .await
         .map_err(|error| (LoopErrorReason::HandlerFailed, error))
+    }
+
+    /// 一个工具调用有了结果时更新它的内容块：客户端在模型输出工具调用时只收到运行中
+    /// 的状态，没有终态时会把这次调用显示为已取消。找不到对应的内容块时没有可更新的
+    /// 目标，什么也不发。
+    ///
+    /// 逐个执行的调用在各自返回时发布；同时执行的调用在整批都返回后按调用顺序发布。
+    fn publish_tool_state(
+        &self,
+        ctx: &LoopContext,
+        id: &str,
+        name: &str,
+        input: &serde_json::Value,
+        result: &ToolResult,
+    ) {
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let Some(location) = ctx.tool_parts.get(id).cloned() else {
+            return;
+        };
+        let ToolPartLocation {
+            session_id,
+            message_id,
+            part_id,
+            started_at_ms,
+        } = location;
+        let identity = PartIdentity {
+            session_id,
+            message_id,
+            part_id,
+        };
+        let ended_at_ms = now_ms();
+        let part = match result {
+            ToolResult::Completed(output) => {
+                tool_completed(&identity, id, name, input, output, started_at_ms, ended_at_ms)
+            }
+            ToolResult::Cancelled => {
+                tool_failed(&identity, id, name, input, "operation was cancelled", started_at_ms, ended_at_ms)
+            }
+            ToolResult::Failed(error) | ToolResult::Rejected(error) => {
+                tool_failed(&identity, id, name, input, error, started_at_ms, ended_at_ms)
+            }
+            ToolResult::Skipped | ToolResult::OutcomeUnknown => return,
+        };
+        let _ = emit_part_updated(plugin_ctx, &identity.session_id, part);
     }
 }
 
@@ -117,13 +165,30 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     ) -> Preparation {
         let slot = self.runtime.prepare(self.ctx, call).await;
         let Some(slot) = slot else {
-            fill_from(slots, index, unavailable_result());
+            self.fill_from(slots, index, unavailable_result());
             return Preparation::Unavailable;
         };
         if let PreparedSlot::Settled(result) = &slot {
-            slots.put(index, result.clone());
+            self.record(slots, index, result.clone());
         }
         Preparation::Ready(slot)
+    }
+
+    /// 把一个调用的结果写进它的槽位，并发布这次调用的终态。
+    ///
+    /// 每个调用得到结果都经过这里：准备时就已经确定的、执行出来的、运行取消后不再
+    /// 执行的、运行时不可用的。终态紧跟结果发布，客户端才不会把一次已经结束的调用
+    /// 一直显示为运行中，或者在运行结束时显示为已取消。
+    fn record(&self, slots: &mut ResultSlots<ToolResult>, index: usize, result: ToolResult) {
+        self.runtime.settle(self.ctx, index, &result);
+        slots.put(index, result);
+    }
+
+    /// 把从 `from` 起的每个调用记为同一个结果：这些调用不再准备或执行，各有一个结果。
+    fn fill_from(&self, slots: &mut ResultSlots<ToolResult>, from: usize, result: ToolResult) {
+        for index in from..slots.len() {
+            self.record(slots, index, result.clone());
+        }
     }
 
     /// 逐个执行本轮的调用：轮到每个调用时才准备它，准备后立即执行。
@@ -142,7 +207,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
             let index = offset + 1;
             // 还没有准备的调用在运行取消后不再准备，直接记为已取消。
             if self.ctx.is_cancelled() {
-                fill_from(slots, index, ToolResult::Cancelled);
+                self.fill_from(slots, index, ToolResult::Cancelled);
                 return;
             }
             let Preparation::Ready(slot) = self.prepare_slot(slots, index, call).await else {
@@ -183,7 +248,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
             return;
         };
         let result = self.runtime.invoke(call.clone()).await;
-        slots.put(index, result);
+        self.record(slots, index, result);
     }
 
     /// 同时执行一批已经准备好的调用，等它们全部返回。
@@ -210,7 +275,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         )
         .await;
         for (index, result) in executed {
-            slots.put(index, result);
+            self.record(slots, index, result);
         }
     }
 }
@@ -255,6 +320,12 @@ trait BatchRuntime {
         &'a self,
         call: ToolPreparedCall,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>>;
+
+    /// 一个调用得到了结果。默认什么都不做，所以不连接宿主的替身运行时不需要处理它；
+    /// 真实的工具运行时在这里发布这次调用的终态。
+    ///
+    /// `index` 是这次调用在本轮里的下标，调用本身按这个下标从 `ctx` 里取。
+    fn settle(&self, _ctx: &LoopContext, _index: usize, _result: &ToolResult) {}
 }
 
 impl BatchRuntime for LoopEngine {
@@ -271,6 +342,23 @@ impl BatchRuntime for LoopEngine {
         call: ToolPreparedCall,
     ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
         Box::pin(self.invoke_tool(call))
+    }
+
+    fn settle(&self, ctx: &LoopContext, index: usize, result: &ToolResult) {
+        let Some(call) = tool_call_at(ctx, index) else {
+            return;
+        };
+        self.publish_tool_state(ctx, call.id, call.name, call.input, result);
+    }
+}
+
+/// 取出本轮里下标为 `index` 的工具调用；下标超出本轮的调用数量时返回 `None`。
+fn tool_call_at(ctx: &LoopContext, index: usize) -> Option<ToolCallRef<'_>> {
+    match ctx.current_turn.tool_calls.get(index)? {
+        ContentBlock::ToolUse {
+            id, name, input, ..
+        } => Some(ToolCallRef { id, name, input }),
+        _ => unreachable!("tool calls only contain ToolUse blocks"),
     }
 }
 
@@ -292,13 +380,6 @@ fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
 /// 取得结果。
 fn unavailable_result() -> ToolResult {
     ToolResult::Failed("tool runtime is unavailable".into())
-}
-
-/// 把从 `from` 起的每个槽位填上同一个结果。
-fn fill_from(slots: &mut ResultSlots<ToolResult>, from: usize, result: ToolResult) {
-    for index in from..slots.len() {
-        slots.put(index, result.clone());
-    }
 }
 
 /// 按调用顺序取出全部结果。

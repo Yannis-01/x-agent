@@ -6,6 +6,9 @@
 //!
 //! 只实现了工具调用路径（准备、查询执行模式和执行）；其余操作一旦被调用就直接 panic。
 
+// 每个测试目标各自引入这个文件，一个目标只会用到其中一部分能力。
+#![allow(dead_code)]
+
 use cordis_plugin_sdk::{
     InjectSpec, PluginRunContext, Runtime, ServicePublication, sdk::FunctionPlugin,
 };

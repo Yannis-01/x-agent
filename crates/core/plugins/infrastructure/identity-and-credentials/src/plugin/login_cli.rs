@@ -32,7 +32,7 @@ mod tests;
 
 /// Usage for the product's top-level help.
 pub const USAGE: &str =
-    "codeagent-core auth <login|status|logout> [--data-dir <path>] [--profile <yaml>]";
+    "codeagent auth <login|status|logout> [--data-dir <path>] [--profile <yaml>]";
 
 /// Filesystem and provider requirements for one command invocation.
 pub struct LoginMountOptions {

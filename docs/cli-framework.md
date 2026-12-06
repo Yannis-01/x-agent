@@ -1,6 +1,6 @@
 # 产品 CLI 框架
 
-`codeagent-core` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组、无头运行的数据端口、无头命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
+`codeagent` 把命令参数交给 bootstrap。Bootstrap 使用 Core 现有的 `BuiltinRuntime`，依次挂载宿主、CLI 编排器、服务启动端口、Serve 命令组、插件管理服务、插件命令的数据端口、Plugin 命令组、无头运行的数据端口、无头命令组及 Flag 命令组。命令组各自独占一个 crate，Service 类型、命令声明与事件由 `cmdline-contracts` 提供。
 
 | 插件 | crate | 职责 |
 |---|---|---|
@@ -23,7 +23,7 @@ cargo dev --help
 cargo dev --output-format json --version
 ```
 
-版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent-core --help` 查看帮助。无参数调用沿用服务入口的用法检查。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
+版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent --help` 查看帮助。无参数调用启动本地 Core 和产品 TUI。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
 ## TUI 启动
 
 `codeagent` 优先处理已注册的 CLI 命令，例如 `--version` 和 `serve --help`。无参数、初始提示词和会话恢复参数交给 TUI 命令组。它启动独立 TUI 子进程，传递原始操作系统参数，并继承当前终端。用 `codeagent -- "--version"` 可以将看起来像命令选项的文字作为初始提示词。 [本地构建与启动](local-development.md#终端界面)
@@ -31,7 +31,7 @@ cargo dev --output-format json --version
 ## serve 命令
 
 ```powershell
-codeagent-core serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]
+codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]
 ```
 
 `serve` 在当前进程启动本机服务，供 SDK 启动器作为子进程拉起，与 `codeagent-server serve` 的启动行为一致。`--config-dir` 必填；`--host` 只接受回环地址或 `localhost`；`--port` 省略或为 0 时选择空闲端口；`--settings` 指定 YAML profile；`--skip-safe-check` 为启动器兼容参数，Rust 侧的安全检查始终执行。`--token` 指定 HTTP API 使用的 Bearer 令牌，省略时由服务生成；令牌会出现在进程参数中，仅适合在可信的本机环境使用。
@@ -47,7 +47,7 @@ codeagent-core serve [--config-dir <path>] [--host <loopback>] [--port <port>] [
 ## plugin 命令
 
 ```powershell
-codeagent-core plugin validate <package>
+codeagent plugin validate <package>
 ```
 
 校验一个已签名的插件包，不安装它。命令组也可以写成 `plugins`，例如 `plugins validate <package>`。命令名区分大小写，必须按小写书写。
@@ -57,8 +57,8 @@ codeagent-core plugin validate <package>
 ## 无头模式
 
 ```powershell
-codeagent-core -p <prompt> [--model <provider>/<model>] [--agent <name>] [--permission-mode <mode>] [--system-prompt <text> | --system-prompt-file <path>] [--tools <names> | --allowed-tools <names>] [--disallowed-tools <names>] [--replay-user-messages]
-codeagent-core --print <prompt> [...]
+codeagent -p <prompt> [--model <provider>/<model>] [--agent <name>] [--permission-mode <mode>] [--system-prompt <text> | --system-prompt-file <path>] [--tools <names> | --allowed-tools <names>] [--disallowed-tools <names>] [--replay-user-messages]
+codeagent --print <prompt> [...]
 ```
 
 在当前进程内按服务端的方式启动一次服务，提交一条提示词，等待运行结束后把模型回复写到标准输出，随后停止服务并退出。每次运行使用新的会话。数据目录默认是当前用户的常驻目录，服务端正在使用同一目录时无法运行。
@@ -85,4 +85,4 @@ Flag 组的帮助和版本在参数校验后直接分发。其余由 `CliPlugin`
 
 检查通过时，监听器通过 `next.run(args)` 将同一次调用交给后续监听器。没有监听器终止执行时，CLI 默认继续。监听器可以返回 `BeforeExecuteDecision::abort("用户取消操作")`，原因必须含有非空白字符。CLI 随后输出原因、跳过命令分发，并通过 `AppExit` 请求以状态码 1 退出。JSON 错误码为 `cli.execution_aborted`。
 
-`codeagent-core` 的服务启动参数（`--data-dir` 等）和已有运维子命令仍走现有流程。`codeagent-server` 保留原服务入口、原 `serve` 入口和帮助。Windows 开发命令及工作区验证方法见 [本地开发](local-development.md)。
+`codeagent` 的服务启动参数（`--data-dir` 等）和已有运维子命令仍走现有流程。`codeagent-server` 保留原服务入口、原 `serve` 入口和帮助。Windows 开发命令及工作区验证方法见 [本地开发](local-development.md)。

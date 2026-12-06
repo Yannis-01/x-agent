@@ -29,7 +29,9 @@ use codeagent_plugin_cli_serve_commands::{
     PLUGIN_ID as SERVE_PLUGIN_ID, ServeCommandGroupPlugin, ServerLaunch, ServerLaunchBackend,
     ServerLaunchPlugin, ServerLaunchService, ServerRun,
 };
-use codeagent_plugin_cli_tui_commands::{PLUGIN_ID as TUI_PLUGIN_ID, TuiCommandGroupPlugin};
+use codeagent_plugin_cli_tui_commands::{
+    LocalTuiHost, PLUGIN_ID as TUI_PLUGIN_ID, TerminalClient, TuiCommandGroupPlugin,
+};
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
@@ -130,10 +132,18 @@ async fn assemble(
                 .with_before_execute_exemptions(PUBLIC_COMMAND_IDS),
         )
         .await?;
+    let launcher = Arc::new(Launcher {
+        draining,
+        extension: extension.clone(),
+    });
     if with_tui {
         let tui = PluginId::from(TUI_PLUGIN_ID);
         runtime
-            .mount(tui.clone(), TuiCommandGroupPlugin, ())
+            .mount(
+                tui.clone(),
+                TuiCommandGroupPlugin,
+                Some(launcher.clone() as Arc<dyn LocalTuiHost>),
+            )
             .await?;
         if runtime.settled_state(&tui).await? != Some(FiberState::Active) {
             return Err(io::Error::other("CLI TUI command group did not activate"));
@@ -142,10 +152,7 @@ async fn assemble(
     runtime
         .mount_service::<_, ServerLaunchService>(
             ServerLaunchPlugin,
-            Arc::new(Launcher {
-                draining,
-                extension: extension.clone(),
-            }) as Arc<dyn ServerLaunchBackend>,
+            launcher as Arc<dyn ServerLaunchBackend>,
         )
         .await?;
     let serve = PluginId::from(SERVE_PLUGIN_ID);
@@ -219,11 +226,67 @@ impl ServerLaunchBackend for Launcher {
             // 命令框架入口不装配特性开关提供者，与 main_with_commands 的行为一致。
             let served = with_extension(
                 extension,
-                super::run_service(options, true, false, None, None),
+                super::run_service(options, Some(sdk_serve::Ready::Stdout), false, None, None),
             )
             .await;
             draining.store(false, Ordering::SeqCst);
             served
+        })
+    }
+}
+
+impl LocalTuiHost for Launcher {
+    fn run(
+        &self,
+        mut terminal: TerminalClient,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = io::Result<()>> + Send + '_>> {
+        Box::pin(async move {
+            let configured =
+                std::env::var_os("CODEAGENT3_CONFIG_DIR").map(std::path::PathBuf::from);
+            let directory = configured
+                .or_else(|| std::env::home_dir().map(|home| home.join(".cac")))
+                .filter(|p| p.is_absolute())
+                .ok_or_else(|| {
+                    io::Error::other("a local Core requires an absolute config directory")
+                })?;
+            crate::service::create_data_dir(&directory)?;
+            let launch = ServerLaunch::new(
+                Some(directory.canonicalize()?),
+                Some("127.0.0.1"),
+                Some("0"),
+                None,
+                None,
+            )
+            .map_err(|error| io::Error::other(error.to_string()))?;
+            let options = sdk_serve::launch_options(launch)?;
+            let (ready, listening) = tokio::sync::oneshot::channel();
+            let (terminal_lifetime, closed) = tokio::sync::oneshot::channel();
+            let (stopping, stopped) = tokio::sync::oneshot::channel();
+            let sdk = Some(sdk_serve::Ready::Terminal {
+                ready,
+                closed,
+                stopping,
+            });
+            self.draining.store(true, Ordering::SeqCst);
+            let server = with_extension(
+                self.extension.clone(),
+                super::run_service(options, sdk, false, None, None),
+            );
+            let client = async {
+                let _lifetime = terminal_lifetime;
+                let Ok((address, token)) = listening.await else {
+                    return Ok(());
+                };
+                terminal.connect(address, &token)?;
+                terminal
+                    .run(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+            };
+            let (served, displayed) = tokio::join!(server, client);
+            self.draining.store(false, Ordering::SeqCst);
+            served.and(displayed)
         })
     }
 }
@@ -261,13 +324,14 @@ impl HeadlessBackend for HeadlessRunner {
     fn run(&self, request: HeadlessRequest) -> HeadlessRun {
         Box::pin(async move {
             let data_dir = super::resident_data_dir::default_data_dir()?;
-            let launch = ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
-                .map_err(|error| io::Error::other(error.to_string()))?;
+            let launch =
+                ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
+                    .map_err(|error| io::Error::other(error.to_string()))?;
             let options = sdk_serve::launch_options(launch)?;
             let (done, finished) = tokio::sync::oneshot::channel();
             super::run_service(
                 options,
-                false,
+                None,
                 false,
                 None,
                 Some(super::headless::Hook { request, done }),

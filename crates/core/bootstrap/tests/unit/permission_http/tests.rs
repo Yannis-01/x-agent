@@ -152,3 +152,93 @@ async fn request_failed_body_matches_http_status() {
         assert_eq!(json["retryable"], json!(retryable));
     }
 }
+
+/// 生成解释的服务替身：只有请求 `known` 能得到解释。
+struct FakeExplainer;
+impl codeagent_plugin_permission_approval::contracts::permission_approval::ExplainPermission
+    for FakeExplainer
+{
+    fn explain_permission<'a>(
+        &'a self,
+        request_id: &'a str,
+    ) -> codeagent_plugin_permission::contracts::permission::PermissionFuture<
+        'a,
+        Option<PermissionExplanation>,
+    > {
+        Box::pin(async move {
+            Ok((request_id == "known").then(|| PermissionExplanation {
+                text: "runs git status".into(),
+                risk: PermissionRisk::Medium,
+                risk_desc: "reads the repository state".into(),
+            }))
+        })
+    }
+}
+
+/// SDV for the explain response shape.
+/// # Brief
+/// A generated explanation is returned as a success with the SDK field names; a missing explanation
+/// is returned as a failure carrying an error and no explanation.
+#[test]
+fn explain_response_follows_sdk_shape() {
+    let ok = explain_response(Some(PermissionExplanation {
+        text: "runs git status".into(),
+        risk: PermissionRisk::Medium,
+        risk_desc: "reads the repository state".into(),
+    }));
+    assert_eq!(
+        serde_json::to_value(&ok.0).unwrap(),
+        json!({
+            "success": true,
+            "explanation": {
+                "text": "runs git status",
+                "risk": "MEDIUM",
+                "riskDesc": "reads the repository state",
+            },
+        })
+    );
+    let failed = serde_json::to_value(explain_response(None).0).unwrap();
+    assert_eq!(failed["success"], false, "{failed}");
+    assert!(failed.get("explanation").is_none(), "{failed}");
+    assert_eq!(failed["error"], EXPLAIN_FAILED, "{failed}");
+}
+
+/// SDV for the explain handler.
+/// # Brief
+/// The handler returns the explanation for a known request, a failure result for an unknown one, and
+/// 503 when the approval plugin published no explainer service.
+#[tokio::test]
+async fn explain_handler_answers_for_every_service_state() {
+    async fn call(state: ServerState, id: &str) -> Response {
+        explain_permission(
+            State(state),
+            Ok(Path(PermissionExplainPath {
+                request_id: id.to_owned(),
+            })),
+        )
+        .await
+    }
+    async fn body(response: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
+    }
+    let mut state = ServerState::default();
+    state.bind_permission_explainer(Some(std::sync::Arc::new(Explainer::new(
+        std::sync::Arc::new(FakeExplainer),
+    ))));
+    let known = call(state.clone(), "known").await;
+    assert_eq!(known.status(), StatusCode::OK);
+    let known = body(known).await;
+    assert_eq!(known["success"], true, "{known}");
+    assert_eq!(known["explanation"]["risk"], "MEDIUM", "{known}");
+    let unknown = call(state, "missing").await;
+    assert_eq!(unknown.status(), StatusCode::OK);
+    let unknown = body(unknown).await;
+    assert_eq!(unknown["success"], false, "{unknown}");
+    assert_eq!(unknown["error"], EXPLAIN_FAILED, "{unknown}");
+
+    let absent = call(ServerState::default(), "known").await;
+    assert_eq!(absent.status(), StatusCode::SERVICE_UNAVAILABLE);
+}

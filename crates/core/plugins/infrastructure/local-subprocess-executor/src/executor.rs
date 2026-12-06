@@ -341,7 +341,7 @@ impl LocalSubprocessExecutor {
                 command.stdin(std::process::Stdio::null());
                 None
             }
-            SubprocessStdin::Bytes(_) => {
+            SubprocessStdin::Bytes(_) | SubprocessStdin::BytesIgnoringClosedInput(_) => {
                 let (child, parent) = pipe::input().map_err(|error| SubprocessError::Spawn {
                     detail: format!("stdin pipe: {error}"),
                 })?;
@@ -437,13 +437,27 @@ impl LocalSubprocessExecutor {
         let stderr_task = stderr_reader.map(|(reader, limit)| {
             OwnedTask::new(runtime.spawn(read_stream(reader, limit, state.io_stop.clone())))
         });
-        let stdin_task = match (stdin, parent_stdin) {
-            (SubprocessStdin::Bytes(bytes), Some(pipe)) => {
+        let (stdin_bytes, tolerate_closed_input) = match stdin {
+            SubprocessStdin::Bytes(bytes) => (Some(bytes), false),
+            SubprocessStdin::BytesIgnoringClosedInput(bytes) => (Some(bytes), true),
+            SubprocessStdin::Ignore => (None, false),
+        };
+        let stdin_task = match (stdin_bytes, parent_stdin) {
+            (Some(bytes), Some(pipe)) => {
+                // A range that exits before reading all of its input only closes the pipe; that is
+                // the caller's documented `BytesIgnoringClosedInput` case, not a wait failure.
                 let stop = state.io_stop.clone();
                 let closed = WriterCloser(pipe.clone());
                 Some(OwnedTask::new(runtime.spawn(async move {
-                    let _closed=closed;
-                    tokio::select!{ biased; _=stop.cancelled()=>Err("stdin stopped before completion".into()), result=pipe.write_all(&bytes)=>result.map_err(|error|format!("stdin write failed: {error}")) }
+                    let _closed = closed;
+                    tokio::select! { biased;
+                        _ = stop.cancelled() => Err("stdin stopped before completion".into()),
+                        result = pipe.write_all(&bytes) => match result {
+                            Ok(()) => Ok(()),
+                            Err(error) if tolerate_closed_input && closed_input(&error) => Ok(()),
+                            Err(error) => Err(format!("stdin write failed: {error}")),
+                        },
+                    }
                 })))
             }
             _ => None,
@@ -1167,6 +1181,15 @@ async fn join_capture(task: &mut Option<CaptureTask>) -> Result<CapturedStream, 
         }
     }
 }
+/// A closed input pipe means the range stopped reading; it is only tolerated when the caller
+/// explicitly accepts that outcome.
+fn closed_input(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::ConnectionReset
+    )
+}
+
 async fn join_stdin(task: &mut Option<StdinTask>) -> Result<(), String> {
     match task.take() {
         None => Ok(()),

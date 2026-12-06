@@ -19,13 +19,12 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use core_wire::requests::command::{
-    CommandDetailPath, CommandDetailQuery,
-    CommandDetailQueryScope, CommandDeletePath, CommandDeleteQuery, CommandDeleteQueryScope,
-    CommandListAllQuery, CommandListQuery,
+    CommandDeletePath, CommandDeleteQuery, CommandDeleteQueryScope, CommandDetailPath,
+    CommandDetailQuery, CommandDetailQueryScope, CommandListAllQuery, CommandListQuery,
 };
 use core_wire::responses::command::{
-    CommandDeleteResponse, CommandDetailData, CommandDetailResponse,
-    CommandInfo, CommandInfoScope, CommandInfoSource, CommandInfoType,
+    CommandDeleteResponse, CommandDetailData, CommandDetailResponse, CommandInfo, CommandInfoScope,
+    CommandInfoSource, CommandInfoType,
 };
 use extension_management_contracts::extensions::{CommandAllResponse, CommandRemoveResponse};
 use skill_command_contracts::{ExtensionError, ExtensionScope};
@@ -245,7 +244,9 @@ pub(crate) async fn detail_v2(
     });
     let command = match service.get(&path.command_id) {
         Ok(value) => value,
-        Err(ExtensionError::NotFound(_)) => return Json(CommandDetailResponse::None).into_response(),
+        Err(ExtensionError::NotFound(_)) => {
+            return Json(CommandDetailResponse::None).into_response();
+        }
         Err(error) => return extension_error(error),
     };
     if wanted.is_some_and(|scope| scope != command.summary.scope) {

@@ -1,0 +1,1306 @@
+use crate::{
+    codec,
+    config::{Entry, ScopedStore, snapshot as registry},
+    merge,
+};
+use configuration_and_feature_flags_contracts::{
+    services::{
+        BoundWorkspace,
+        settings_events::{ChangeTarget, SettingsChange},
+    },
+    settings::{ConfigSource, WorkspaceBinding},
+};
+use context_management_contracts::SessionId;
+use context_management_contracts::session::service::SessionMetaService;
+use cordis_plugin_sdk::{GenerationCancellation, ServiceRef};
+use futures_util::{FutureExt, StreamExt, stream::FuturesUnordered};
+use hook_management_contracts::*;
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    sync::{Semaphore, watch},
+    time::{Instant, timeout_at},
+};
+use tracing::Instrument;
+
+type OnceGates = HashMap<(String, String), Arc<tokio::sync::Mutex<()>>>;
+type SettingsWorkspaces = HashMap<std::path::PathBuf, BoundWorkspace>;
+/// The hook settings view is bound to the directory itself; project scope comes from the settings
+/// sources the provider resolves above it.
+fn workspace_binding(cwd: &std::path::Path) -> WorkspaceBinding {
+    WorkspaceBinding {
+        root: cwd.to_owned(),
+        directory: cwd.to_owned(),
+        enabled_sources: None,
+        flag_document: None,
+    }
+}
+const CONTEXT_INLINE_LIMIT_CHARS: usize = 10000;
+const CONTEXT_PREVIEW_CHARS: usize = 2000;
+const SESSION_END_BUDGET_MS: u64 = 1500;
+/// A generation-owned executor. Only the trusted composition root supplies HookHost.
+pub struct HooksEngine {
+    host: Arc<dyn HookHost>,
+    settings: Option<Arc<configuration_and_feature_flags_contracts::services::SettingsProvider>>,
+    session_meta: Option<ServiceRef<SessionMetaService>>,
+    settings_workspaces: tokio::sync::Mutex<SettingsWorkspaces>,
+    reports: Arc<dyn HookReportSink>,
+    cancellation: GenerationCancellation,
+    store: ScopedStore,
+    once: Mutex<HashSet<(String, String)>>,
+    once_running: Mutex<OnceGates>,
+    inflight: crate::exec::quota::FairQuota,
+    commands: Arc<Semaphore>,
+    disabled: AtomicBool,
+    sessions: Mutex<HashMap<String, watch::Sender<bool>>>,
+    stop_continue: Mutex<HashMap<String, usize>>,
+    artifacts: Mutex<HashMap<String, Arc<crate::lifecycle::context::ContextDirectory>>>,
+    environments: Mutex<HashMap<String, Arc<tempfile::TempDir>>>,
+    environment_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    environment_scripts: Mutex<HashMap<String, std::collections::BTreeMap<u8, String>>>,
+    tasks: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    defaults: crate::exec::defaults::ExecutionDefaults,
+    invocation_counter: AtomicU64,
+    pub(crate) notifications: Arc<crate::lifecycle::notifications::Notifications>,
+}
+impl HooksEngine {
+    pub fn new(
+        host: Arc<dyn HookHost>,
+        cancellation: GenerationCancellation,
+        reports: Option<Arc<dyn HookReportSink>>,
+        settings: Option<
+            Arc<configuration_and_feature_flags_contracts::services::SettingsProvider>,
+        >,
+        session_meta: Option<ServiceRef<SessionMetaService>>,
+    ) -> Self {
+        Self {
+            host,
+            settings,
+            session_meta,
+            settings_workspaces: Default::default(),
+            cancellation,
+            store: ScopedStore::default(),
+            once: Mutex::new(HashSet::new()),
+            once_running: Mutex::new(HashMap::new()),
+            inflight: crate::exec::quota::process_quota(),
+            commands: crate::exec::defaults::command_limiter(),
+            disabled: AtomicBool::new(false),
+            sessions: Mutex::new(HashMap::new()),
+            stop_continue: Mutex::new(HashMap::new()),
+            artifacts: Mutex::new(HashMap::new()),
+            environments: Mutex::new(HashMap::new()),
+            environment_locks: Mutex::new(HashMap::new()),
+            environment_scripts: Mutex::new(HashMap::new()),
+            tasks: Mutex::new(Vec::new()),
+            defaults: crate::exec::defaults::ExecutionDefaults::from_environment(),
+            invocation_counter: AtomicU64::new(1),
+            notifications: Arc::new(crate::lifecycle::notifications::Notifications::default()),
+            reports: reports.unwrap_or_else(|| Arc::new(TraceReports)),
+        }
+    }
+    pub(crate) async fn deliver_notification(
+        &self,
+        request: &ExecuteCodeAgentHookRequest,
+        batch: HookBatchResult,
+    ) -> Result<(), HookError> {
+        if batch.results.is_empty() {
+            return Ok(());
+        }
+        let mut session = self
+            .sessions
+            .lock()
+            .unwrap()
+            .get(&request.session_id)
+            .map(watch::Sender::subscribe)
+            .ok_or(HookError::Retired)?;
+        for result in batch.results {
+            if result.stop_loop
+                || result.decision == Some(HookDecision::Deny)
+                || result.reason.is_some()
+                || result.additional_context.is_some()
+                || result.system_message.is_some()
+                || result.environment_script.is_some()
+                || result.env_delta.is_some()
+                || result.effects.initial_user_message.is_some()
+                || result.effects.session_title.is_some()
+                || result.effects.watch_paths.is_some()
+                || result.effects.reload_skills.is_some()
+                || result.effects.terminal_sequence.is_some()
+                || result.effects.elicitation_action.is_some()
+                || result.effects.display_content.is_some()
+                || result.effects.elicitation_content.is_some()
+                || result.effects.elicitation_response.is_some()
+            {
+                tokio::select! {_=self.cancellation.cancelled()=>return Err(HookError::Retired),_=session.wait_for(|closed|*closed)=>return Err(HookError::Retired),value=self.host.deliver(request,result)=>value?}
+            }
+        }
+        Ok(())
+    }
+    fn session_status(&self, session_id: &str) -> Result<watch::Receiver<bool>, HookError> {
+        let mut sessions = self.sessions.lock().unwrap();
+        if sessions.len() >= 4096 && !sessions.contains_key(session_id) {
+            return Err(HookError::Overload);
+        }
+        Ok(sessions
+            .entry(session_id.into())
+            .or_insert_with(|| watch::channel(false).0)
+            .subscribe())
+    }
+    fn available(&self) -> Result<(), HookError> {
+        if self.cancellation.is_cancelled() {
+            Err(HookError::Retired)
+        } else {
+            Ok(())
+        }
+    }
+    pub(crate) async fn shutdown(&self) {
+        self.settings_workspaces.lock().await.clear();
+        self.store.clear();
+        self.stop_continue.lock().unwrap().clear();
+        for (_, sender) in self.sessions.lock().unwrap().drain() {
+            let _ = sender.send(true);
+        }
+        let tasks = std::mem::take(&mut *self.tasks.lock().unwrap());
+        for task in &tasks {
+            task.abort();
+        }
+        for task in tasks {
+            let _ = task.await;
+        }
+        self.artifacts.lock().unwrap().clear();
+        self.environments.lock().unwrap().clear();
+        self.environment_locks.lock().unwrap().clear();
+        self.environment_scripts.lock().unwrap().clear();
+        self.notifications.clear();
+        self.once.lock().unwrap().clear();
+        self.once_running.lock().unwrap().clear();
+    }
+
+    pub(crate) async fn prepare_settings(
+        &self,
+        session: Option<&str>,
+        cwd: &std::path::Path,
+        reload: bool,
+    ) -> Result<(), HookError> {
+        if self.settings.is_none()
+            || (!reload && self.store.settings_generation(cwd, session).is_some())
+        {
+            return Ok(());
+        }
+        self.load_settings(session, workspace_binding(cwd), reload)
+            .await
+            .map(|_| ())
+    }
+
+    /// Fill the public cwd pool before the directory is first used.
+    pub(crate) async fn prewarm(&self, cwd: &std::path::Path) {
+        if self.settings.is_none()
+            || self.store.settings_generation(cwd, None).is_some()
+            || !crate::config::settings::has_project_settings(cwd)
+        {
+            return;
+        }
+        if self.prepare_settings(None, cwd, false).await.is_err() {
+            tracing::warn!("hook.settings_prewarm_failed");
+        }
+    }
+
+    /// Prewarm inside the engine's task set, so retirement aborts it with everything else.
+    pub(crate) fn spawn_prewarm(self: &Arc<Self>, cwds: Vec<std::path::PathBuf>) {
+        if self.settings.is_none() || cwds.is_empty() {
+            return;
+        }
+        let engine = self.clone();
+        let handle = tokio::spawn(async move {
+            for cwd in cwds {
+                if engine.cancellation.is_cancelled() {
+                    break;
+                }
+                engine.prewarm(&cwd).await;
+            }
+        });
+        self.tasks.lock().unwrap().push(handle);
+    }
+
+    async fn load_settings(
+        &self,
+        session: Option<&str>,
+        binding: WorkspaceBinding,
+        reload: bool,
+    ) -> Result<u64, HookError> {
+        self.available()?;
+        let provider = self
+            .settings
+            .as_ref()
+            .ok_or_else(|| HookError::Unavailable("settings provider not connected".into()))?;
+        let mut closed = session.map(|id| self.session_status(id)).transpose()?;
+        let close_state = closed.clone();
+        let load = async {
+            let cwd = binding.directory.clone();
+            let mut workspaces = self.settings_workspaces.lock().await;
+            self.available()?;
+            if !reload && let Some(generation) = self.store.settings_generation(&cwd, session) {
+                return Ok(generation);
+            }
+            use crate::config::settings::SettingsSnapshot;
+            let bound = if workspaces.contains_key(&cwd) {
+                None
+            } else {
+                Some(SettingsSnapshot::bind(provider, binding).await?)
+            };
+            let workspace = bound.as_ref().or_else(|| workspaces.get(&cwd)).unwrap();
+            let candidate = SettingsSnapshot::read(provider, workspace, &cwd).await?;
+            let _sessions = self.sessions.lock().unwrap();
+            self.available()?;
+            if close_state.as_ref().is_some_and(|closed| *closed.borrow()) {
+                return Err(HookError::Retired);
+            }
+            let generation = self.store.publish_settings(
+                &cwd,
+                candidate.entries,
+                session.map(|id| (id, candidate.frozen)),
+                reload,
+            )?;
+            if let Some(bound) = bound {
+                workspaces.insert(cwd, bound);
+            }
+            Ok(generation)
+        };
+        tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => Err(HookError::Retired),
+            _ = async {
+                if let Some(closed) = &mut closed {
+                    let _ = closed.wait_for(|closed| *closed).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => Err(HookError::Retired),
+            result = load => result,
+        }
+    }
+
+    /// Refresh every workspace the change can reach: a project-scoped change reloads the bound
+    /// cwds under its root and binds the root itself, a user, additional or flag change reaches all.
+    pub(crate) async fn refresh_settings(&self, change: &SettingsChange) {
+        if !matches!(
+            change.target,
+            ChangeTarget::SettingsLayer(
+                ConfigSource::User
+                    | ConfigSource::Additional
+                    | ConfigSource::Project
+                    | ConfigSource::Local
+                    | ConfigSource::Flag
+            )
+        ) {
+            return;
+        }
+        if self.settings.is_none() {
+            return;
+        }
+        let mut targets: Vec<std::path::PathBuf> = self
+            .settings_workspaces
+            .lock()
+            .await
+            .keys()
+            .cloned()
+            .collect();
+        if let Some(root) = change.project_root.as_ref() {
+            targets.retain(|cwd| cwd.starts_with(root));
+            if !targets.iter().any(|cwd| cwd == root) {
+                targets.push(root.clone());
+            }
+        }
+        for cwd in targets {
+            if self.cancellation.is_cancelled() {
+                break;
+            }
+            if self
+                .load_settings(None, workspace_binding(&cwd), true)
+                .await
+                .is_err()
+            {
+                tracing::warn!("hook.settings_refresh_failed");
+            }
+        }
+    }
+
+    pub(crate) fn session_cwd(&self, session: &str) -> Option<std::path::PathBuf> {
+        self.store.session_cwd(session)
+    }
+
+    async fn permission_mode(&self, session_id: &str) -> Option<String> {
+        // Mirrors the permission plugin's session metadata contract.
+        const PLUGIN: &str = "codeagent.permission";
+        const NAME: &str = "permission_mode";
+        let service = self.session_meta.as_ref()?;
+        let session_id = SessionId::from(session_id.to_owned());
+        let value = service
+            .call_async(move |lease, _| async move {
+                lease
+                    .call_async(move |service| {
+                        let session_id = session_id.clone();
+                        async move {
+                            service
+                                .api
+                                .get_session_meta(&session_id, PLUGIN, NAME)
+                                .await
+                        }
+                    })
+                    .await
+            })
+            .await
+            .ok()?
+            .ok()?;
+        value?.as_str().map(str::to_owned)
+    }
+
+    pub(crate) fn reload_session_settings(&self, session: &str) {
+        self.store.reload_session_settings(session);
+    }
+    fn spill_context(
+        &self,
+        session: &str,
+        result: &mut HookResult,
+        limit: Option<usize>,
+    ) -> Result<(), HookError> {
+        use std::io::Write;
+        if limit == Some(0) {
+            return Ok(());
+        }
+        let Some(context) = result
+            .additional_context
+            .as_ref()
+            .filter(|text| text.chars().count() > limit.unwrap_or(CONTEXT_INLINE_LIMIT_CHARS))
+        else {
+            return Ok(());
+        };
+        let directory = {
+            let mut artifacts = self.artifacts.lock().unwrap();
+            if !artifacts.contains_key(session) {
+                artifacts.insert(
+                    session.into(),
+                    Arc::new(
+                        crate::lifecycle::context::ContextDirectory::new().map_err(|_| {
+                            HookError::Execution("context artifact directory unavailable".into())
+                        })?,
+                    ),
+                );
+            }
+            artifacts.get(session).unwrap().clone()
+        };
+        if !directory.reserve(context.len() as u64) {
+            result.additional_context = Some(context.chars().take(CONTEXT_PREVIEW_CHARS).collect());
+            result.diagnostics.push("hook.context.disk_full".into());
+            tracing::warn!("hook.context.disk_full");
+            return Ok(());
+        }
+        let mut file = tempfile::NamedTempFile::new_in(directory.path())
+            .map_err(|_| HookError::Execution("context artifact creation failed".into()))?;
+        file.write_all(context.as_bytes())
+            .map_err(|_| HookError::Execution("context artifact write failed".into()))?;
+        let (file, path) = file
+            .keep()
+            .map_err(|_| HookError::Execution("context artifact persistence failed".into()))?;
+        drop(file);
+        let preview: String = context.chars().take(CONTEXT_PREVIEW_CHARS).collect();
+        result.additional_context = Some(format!("{}\nHook output: {}", preview, path.display()));
+        result.context_artifact = Some(path);
+        Ok(())
+    }
+    fn filter_output(
+        result: &mut HookResult,
+        level: HookLevel,
+        grants: HookGrants,
+        decision_only: bool,
+    ) {
+        if !result.succeeded {
+            result.environment_script = None;
+            result.env_delta = None;
+        }
+        if result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic == "hook.invalid_permission_decision")
+        {
+            tracing::warn!("hook.invalid_permission_decision");
+        }
+        if level == HookLevel::Project {
+            if !grants.allow && result.decision == Some(HookDecision::Allow) {
+                result.decision = None;
+                result.diagnostics.push("grant.missing:allow".into());
+            }
+            if !grants.rewrite {
+                let input = result.updated_input.take().is_some();
+                let output = result.updated_tool_output.take().is_some();
+                if input || output {
+                    result.diagnostics.push("grant.missing:rewrite".into());
+                }
+            }
+            if !grants.rewrite {
+                let initial = result.effects.initial_user_message.take();
+                result.effects = HookEffects::default();
+                result.effects.initial_user_message = initial;
+            }
+            if !grants.context {
+                result.effects.initial_user_message = None;
+            }
+            if !grants.environment {
+                result.env_delta = None;
+            }
+            if !grants.environment && result.environment_script.take().is_some() {
+                result.diagnostics.push("grant.missing:environment".into());
+            }
+            if !grants.context && result.additional_context.take().is_some() {
+                result.diagnostics.push("grant.missing:context".into());
+            }
+        }
+        if decision_only {
+            result.effects = HookEffects::default();
+            result.context_artifact = None;
+            result.updated_input = None;
+            result.updated_tool_output = None;
+            result.additional_context = None;
+            result.environment_script = None;
+            result.env_delta = None;
+            result.system_message = None;
+            result.stop_reason = None;
+            result.worktree_path = None;
+            result.stop_loop = false;
+        }
+    }
+
+    fn batch_budget(
+        request: &ExecuteCodeAgentHookRequest,
+        snapshot: &crate::config::Snapshot,
+    ) -> Duration {
+        match request.hook_name.as_str() {
+            "SessionEnd" => snapshot
+                .entries
+                .iter()
+                .filter(|entry| entry.event == "SessionEnd")
+                .filter_map(|entry| {
+                    entry
+                        .definition
+                        .timeout_ms
+                        .map(Duration::from_millis)
+                        .or_else(|| entry.definition.timeout.map(Duration::from_secs))
+                        .map(|timeout| {
+                            timeout.min(Duration::from_secs(
+                                if entry.origin.dialect == HookDialect::Codex {
+                                    3
+                                } else {
+                                    60
+                                },
+                            ))
+                        })
+                })
+                .max()
+                .unwrap_or(Duration::from_millis(SESSION_END_BUDGET_MS))
+                .max(Duration::from_millis(SESSION_END_BUDGET_MS)),
+            "MessageDisplay" => Duration::from_secs(10),
+            "UserPromptSubmit" => Duration::from_secs(30),
+            _ => request.budget,
+        }
+        .min(request.budget)
+    }
+
+    async fn run_entry(
+        self: &Arc<Self>,
+        entry: Entry,
+        request: Arc<ExecuteCodeAgentHookRequest>,
+        admission: crate::exec::quota::Admission,
+        generation: u64,
+        deadline: Option<Instant>,
+        mut session: watch::Receiver<bool>,
+    ) -> HookResult {
+        let started = Instant::now();
+        // Rechecking the same guard on the final input must neither consume nor obey normal once
+        // state; otherwise an earlier successful rewrite phase could bypass its final decision.
+        let once = entry.definition.once && !request.decision_only;
+        let key = (request.session_id.clone(), entry.id.clone());
+        let once_serial = once.then(|| {
+            self.once_running
+                .lock()
+                .unwrap()
+                .entry(key.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        });
+        let skipped = AtomicBool::new(false);
+        let executing = AtomicBool::new(false);
+        let scope_status = session.clone();
+        let operation = async {
+            // Never hold a serial lock while waiting for an already-reserved quota ticket:
+            // its owner may itself be waiting for that same lock.
+            let _permit = admission.wait().await?;
+            let _once_guard = match &once_serial {
+                Some(serial) => Some(serial.lock().await),
+                None => None,
+            };
+            if once && self.once.lock().unwrap().contains(&key) {
+                skipped.store(true, Ordering::Release);
+                return Ok(HookResult::default());
+            }
+            let environment_event = !request.decision_only
+                && matches!(entry.definition.handler, HookHandler::Command { .. })
+                && matches!(
+                    request.hook_name.as_str(),
+                    "Setup" | "SessionStart" | "CwdChanged" | "FileChanged"
+                );
+            let environment_lock = environment_event.then(|| {
+                self.environment_locks
+                    .lock()
+                    .unwrap()
+                    .entry(request.session_id.clone())
+                    .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+                    .clone()
+            });
+            let _environment_guard = match &environment_lock {
+                Some(lock) => Some(lock.lock().await),
+                None => None,
+            };
+            let environment_directory = if environment_event {
+                let mut directories = self.environments.lock().unwrap();
+                if !directories.contains_key(&request.session_id) {
+                    let directory = tempfile::tempdir().map_err(|_| {
+                        HookError::Execution("environment directory unavailable".into())
+                    })?;
+                    std::fs::write(directory.path().join("environment.sh"), "")
+                        .map_err(|_| HookError::Execution("environment file unavailable".into()))?;
+                    directories.insert(request.session_id.clone(), Arc::new(directory));
+                }
+                directories.get(&request.session_id).cloned()
+            } else {
+                None
+            };
+            let _command = if matches!(entry.definition.handler, HookHandler::Command { .. }) {
+                Some(
+                    self.commands
+                        .acquire()
+                        .await
+                        .map_err(|_| HookError::Retired)?,
+                )
+            } else {
+                None
+            };
+            if *scope_status.borrow() {
+                return Err(HookError::Retired);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(HookError::Timeout);
+            }
+            executing.store(true, Ordering::Release);
+            let mut call = HookInvocation {
+                environment_file: environment_directory
+                    .as_ref()
+                    .map(|directory| directory.path().join("environment.sh")),
+                origin: entry.origin.clone(),
+                definition: entry.definition.clone(),
+                request: (*request).clone(),
+                deadline: deadline.map(Instant::into_std),
+            };
+            if call.origin.dialect == HookDialect::Codex {
+                let tool = call
+                    .request
+                    .input
+                    .get("tool_name")
+                    .and_then(serde_json::Value::as_str);
+                if let Some(name) = match tool {
+                    Some("Write" | "Edit") => Some("apply_patch"),
+                    Some("Agent") => Some("spawn_agent"),
+                    _ => None,
+                } {
+                    call.request.input["tool_name"] = name.into();
+                }
+            }
+            let grants = self.host.authorize(&call).await?;
+            if *scope_status.borrow() {
+                return Err(HookError::Retired);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(HookError::Timeout);
+            }
+            if !grants.environment {
+                call.environment_file = None;
+            }
+            let output = match &call.definition.handler {
+                HookHandler::Callback { callback } => {
+                    let output = self.host.callback(&call, callback).await?;
+                    let value = match (output, callback.mode) {
+                        (CallbackOutput::Boolean(true), CallbackMode::Boolean)
+                        | (CallbackOutput::Detached, CallbackMode::Full) => serde_json::json!({}),
+                        (CallbackOutput::Boolean(false), CallbackMode::Boolean) => {
+                            serde_json::json!({"decision":"block","reason":callback.error_msg})
+                        }
+                        (
+                            CallbackOutput::Full(value),
+                            CallbackMode::Full | CallbackMode::SdkProxy,
+                        ) => value,
+                        (CallbackOutput::Detached, CallbackMode::SdkProxy) => {
+                            return Err(HookError::Unavailable(
+                                "callback control channel closed".into(),
+                            ));
+                        }
+                        _ => {
+                            return Err(HookError::Invalid("callback output mode mismatch".into()));
+                        }
+                    };
+                    HookRawOutput {
+                        exit_code: 0,
+                        stdout: value.to_string(),
+                        stderr: String::new(),
+                        environment_script: None,
+                    }
+                }
+                _ => self.host.execute(&call).await?,
+            };
+            if *scope_status.borrow() {
+                return Err(HookError::Retired);
+            }
+            if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+                return Err(HookError::Timeout);
+            }
+            let mut result = codec::decode(&call, output)?;
+            Self::filter_output(
+                &mut result,
+                entry.origin.level,
+                grants,
+                request.decision_only,
+            );
+            if !request.decision_only {
+                self.spill_context(
+                    &request.session_id,
+                    &mut result,
+                    if entry.origin.dialect == HookDialect::Codex {
+                        entry
+                            .definition
+                            .additional_context_limit
+                            .map(|tokens| tokens.saturating_mul(4))
+                    } else {
+                        None
+                    },
+                )?;
+                if let (Some(path), Some(script)) =
+                    (&call.environment_file, &result.environment_script)
+                    && result.succeeded
+                {
+                    let phase = match request.hook_name.as_str() {
+                        "Setup" => 0,
+                        "SessionStart" => 1,
+                        "CwdChanged" => 2,
+                        _ => 3,
+                    };
+                    let mut all = self.environment_scripts.lock().unwrap();
+                    let mut phases = all.get(&request.session_id).cloned().unwrap_or_default();
+                    let bytes = phases.values().map(String::len).sum::<usize>() + script.len() + 4;
+                    if bytes > 1024 * 1024 {
+                        return Err(HookError::Execution(
+                            "environment output limit exceeded".into(),
+                        ));
+                    }
+                    let phase = phases.entry(phase).or_default();
+                    if !phase.is_empty() && !phase.ends_with('\n') {
+                        phase.push('\n');
+                    }
+                    phase.push_str(script);
+                    let ordered = phases.values().cloned().collect::<Vec<_>>().join("\n");
+                    crate::environment::replace(path, &ordered)?;
+                    all.insert(request.session_id.clone(), phases);
+                    result.environment_script = Some(ordered);
+                }
+            }
+            if once && result.succeeded && result.non_blocking_error.is_none() {
+                self.once.lock().unwrap().insert(key.clone());
+            }
+            Ok(result)
+        };
+        let span = tracing::info_span!("codeagent.hook",event=%request.hook_name,generation,decision_only=request.decision_only);
+        let operation = std::panic::AssertUnwindSafe(operation.instrument(span))
+            .catch_unwind()
+            .map(|result| {
+                result.unwrap_or_else(|_| Err(HookError::Execution("hook.internal_panic".into())))
+            });
+        tokio::pin!(operation);
+        let outcome = tokio::select! {
+            biased;
+            _=self.cancellation.cancelled()=>Err(HookError::Retired),
+            _=session.wait_for(|closed|*closed)=>Err(HookError::Retired),
+            result=async { match deadline {
+                Some(deadline) => match timeout_at(deadline,&mut operation).await {
+                    Ok(result)=>result,
+                    Err(_)=>Err(HookError::Timeout)
+                },
+                None => operation.await
+            } }=>result,
+        };
+        if skipped.load(Ordering::Acquire) {
+            return HookResult::default();
+        }
+        let mut result = outcome.unwrap_or_else(|error| HookResult {
+            security_denied: matches!(error, HookError::Denied(_)),
+            non_blocking_error: Some(error.to_string()),
+            decision: None,
+            diagnostics: vec![format!(
+                "{}: {}",
+                match &error {
+                    HookError::Unavailable(_) => "dependency_missing",
+                    HookError::Denied(_) => "security.denied",
+                    HookError::Timeout => "timeout",
+                    HookError::Overload => "overload",
+                    HookError::Retired => "cancelled",
+                    HookError::Invalid(_) => "invalid_config",
+                    HookError::Execution(_) => "non_blocking_error",
+                },
+                error
+            )],
+            ..Default::default()
+        });
+        if result
+            .diagnostics
+            .iter()
+            .any(|diagnostic| diagnostic.starts_with("cancelled:"))
+        {
+            result.diagnostics.push(
+                if executing.load(Ordering::Acquire) {
+                    "cancel_kind: execution_cancel"
+                } else {
+                    "cancel_kind: queue_cancel"
+                }
+                .into(),
+            );
+        }
+        result.hook_id = entry.id.clone();
+        result.origin_id = entry.origin.id.clone();
+        result.provenance = Some(entry.origin.clone());
+        let record = HookExecutionRecord {
+            invocation_id: request.invocation_id.clone().unwrap_or_default(),
+            hook_id: result.hook_id.clone(),
+            source_id: result.origin_id.clone(),
+            event: request.hook_name.clone(),
+            handler_type: match entry.definition.handler {
+                HookHandler::Command { .. } => "command",
+                HookHandler::Http { .. } => "http",
+                HookHandler::Prompt { .. } => "prompt",
+                HookHandler::Agent { .. } => "agent",
+                HookHandler::McpTool { .. } => "mcp_tool",
+
+                HookHandler::Callback { .. } => "callback",
+            }
+            .into(),
+            generation,
+            elapsed_ms: started.elapsed().as_millis().min(u64::MAX as u128) as u64,
+            outcome: if result.decision == Some(HookDecision::Deny) {
+                HookOutcome::Blocked
+            } else if !result.succeeded || result.non_blocking_error.is_some() {
+                HookOutcome::Failed
+            } else {
+                HookOutcome::Success
+            },
+            diagnostic_count: result.diagnostics.len(),
+            security_denied: result.security_denied,
+            // Exit status is metadata. Command text and paths are never reported.
+            exit_code: result.exit_code,
+        };
+        if !matches!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self
+                .reports
+                .try_emit(record))),
+            Ok(Ok(()))
+        ) {
+            tracing::warn!("hook.report.dropped");
+        }
+
+        tracing::debug!(event=%request.hook_name,decision=?result.decision,diagnostic_count=result.diagnostics.len(),"Hook execution completed.");
+        result
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        mut request: ExecuteCodeAgentHookRequest,
+    ) -> Result<HookBatchResult, HookError> {
+        self.available()?;
+        let started = Instant::now();
+        if let Some(event) = registry::canonical_event(&request.hook_name) {
+            request.hook_name = event.into();
+        }
+        request.invocation_id.get_or_insert_with(|| {
+            format!(
+                "hook-{}",
+                self.invocation_counter.fetch_add(1, Ordering::Relaxed)
+            )
+        });
+        if !request.cwd.is_absolute() || !request.input.is_object() {
+            return Err(HookError::Invalid(
+                "absolute cwd and object input required".into(),
+            ));
+        }
+        if !request.decision_only && request.recheck.is_none() && request.session_id.is_empty() {
+            let _ = self.prepare_settings(None, &request.cwd, false).await;
+        }
+        let snapshot = self.store.current(
+            &request.cwd,
+            &request.session_id,
+            self.disabled.load(Ordering::Acquire),
+        );
+        if request
+            .recheck
+            .as_ref()
+            .is_some_and(|target| target.generation != snapshot.generation)
+        {
+            return Err(HookError::Retired);
+        }
+        let mut batch = HookBatchResult {
+            generation: snapshot.generation,
+            diagnostics: snapshot.diagnostics.clone(),
+            ..Default::default()
+        };
+        if snapshot.entries.is_empty() {
+            return Ok(batch);
+        }
+        let mut receiver = self.session_status(&request.session_id)?;
+        request.input["session_id"] = request.session_id.clone().into();
+        request.input["process_id"] = request.session_id.clone().into();
+        request.input["cwd"] = request.cwd.to_string_lossy().to_string().into();
+        request.input["hook_event_name"] = request.hook_name.clone().into();
+        if !request.session_id.is_empty()
+            && request.input.get("permission_mode").is_none()
+            && let Some(mode) = self.permission_mode(&request.session_id).await
+        {
+            request.input["permission_mode"] = serde_json::Value::String(mode);
+        }
+        let budget = Self::batch_budget(&request, &snapshot);
+        let deadline = started
+            .checked_add(budget)
+            .ok_or_else(|| HookError::Invalid("budget overflow".into()))?;
+        let trusted = tokio::select! {
+            _=self.cancellation.cancelled()=>return Err(HookError::Retired),
+            _=receiver.wait_for(|closed|*closed)=>return Err(HookError::Retired),
+            result=timeout_at(deadline,self.host.workspace_trusted(&request))=>result.map_err(|_|HookError::Timeout)??,
+        };
+        if !trusted {
+            batch.diagnostics.push("hook.workspace_untrusted".into());
+            return Ok(batch);
+        }
+        let mut selected = Vec::new();
+        for entry in &snapshot.entries {
+            if entry.event != request.hook_name || entry.origin.level == HookLevel::Managed {
+                continue;
+            }
+            if snapshot.settings_disabled && entry.origin.kind == HookSourceKind::Builtin {
+                tracing::debug!("hook.config.disable_all_hooks_partial");
+            }
+            if request
+                .recheck
+                .as_ref()
+                .is_some_and(|target| target.hook_id != entry.id)
+            {
+                continue;
+            }
+            if entry.origin.level == HookLevel::Project && entry.origin.cwd != request.cwd {
+                continue;
+            }
+            if entry
+                .origin
+                .session_id
+                .as_ref()
+                .is_some_and(|session| session != &request.session_id)
+            {
+                continue;
+            }
+            if !registry::trigger_available(&entry.event) {
+                continue;
+            }
+            let matched = tokio::select! {
+                _=self.cancellation.cancelled()=>return Err(HookError::Retired),
+                _=receiver.wait_for(|closed|*closed)=>return Err(HookError::Retired),
+                result=timeout_at(deadline,crate::config::matcher::matches(entry,&request,self.host.as_ref(),&mut batch.diagnostics))=>result.map_err(|_|HookError::Timeout)??,
+            };
+            if !matched {
+                continue;
+            }
+            if let Some(rule) = &entry.definition.condition {
+                if !matches!(
+                    entry.event.as_str(),
+                    "PreToolUse" | "PostToolUse" | "PostToolUseFailure" | "PermissionRequest"
+                ) {
+                    continue;
+                }
+                let matched = if request.decision_only {
+                    crate::config::prefilter::evaluate(rule, &request.input).unwrap_or_else(|()| {
+                        batch.diagnostics.push("hook.recheck.if_unsafe".into());
+                        tracing::warn!("hook.recheck.if_unsafe");
+                        false
+                    })
+                } else {
+                    let result = tokio::select! {
+                        _=self.cancellation.cancelled()=>return Err(HookError::Retired),
+                        _=receiver.wait_for(|closed|*closed)=>return Err(HookError::Retired),
+                        result=timeout_at(deadline,std::panic::AssertUnwindSafe(async{self.host.condition(rule,&request.input).await}).catch_unwind())=>result,
+                    };
+                    matches!(result, Ok(Ok(Ok(true))))
+                };
+                if !matched {
+                    continue;
+                }
+            }
+            if request.decision_only
+                && (entry.event == "WorktreeCreate"
+                    || !matches!(&entry.definition.handler,HookHandler::Callback{callback} if callback.mode!=CallbackMode::SdkProxy))
+            {
+                batch
+                    .diagnostics
+                    .push("hook.recheck.side_effect_blocked".into());
+                batch.diagnostics.push("dependency_missing".into());
+                continue;
+            }
+            selected.push(entry.clone());
+        }
+        if Instant::now() >= deadline {
+            return Err(HookError::Timeout);
+        }
+        let admissions = self.inflight.admit(&request.session_id, selected.len())?;
+        let request = Arc::new(request);
+        let jobs = FuturesUnordered::new();
+        for (entry, admission) in selected.into_iter().zip(admissions) {
+            let engine = self.clone();
+            let req = request.clone();
+            let mut session = receiver.clone();
+            let generation = snapshot.generation;
+            let timeout = entry
+                .definition
+                .timeout_ms
+                .map(Duration::from_millis)
+                .or_else(|| entry.definition.timeout.map(Duration::from_secs))
+                .unwrap_or_else(|| self.defaults.for_handler(&entry.definition.handler));
+            let timeout = if entry.origin.dialect == HookDialect::Codex
+                && matches!(req.hook_name.as_str(), "SessionEnd" | "Interrupt")
+            {
+                timeout.min(Duration::from_secs(
+                    if entry.definition.timeout.is_some() || entry.definition.timeout_ms.is_some() {
+                        3
+                    } else {
+                        1
+                    },
+                ))
+            } else {
+                timeout
+            };
+            let local = Instant::now()
+                .checked_add(timeout)
+                .ok_or_else(|| HookError::Invalid("timeout overflow".into()))?
+                .min(deadline);
+            let background = !req.decision_only
+                && (entry.definition.background || entry.definition.async_rewake);
+            if background && !(entry.definition.async_rewake && req.non_interactive) {
+                let mut tasks = self.tasks.lock().unwrap();
+                self.available()?;
+                tasks.retain(|task| !task.is_finished());
+                tasks.push(tokio::spawn(async move {
+                    // Compatibility with the original plugin: ordinary async intentionally ignores
+                    // handler and foreground deadlines; session/generation cancellation still applies.
+                    let unbounded = entry.definition.background && !entry.definition.async_rewake;
+                    let rewake = entry.definition.async_rewake;
+                    let mut result = engine
+                        .run_entry(
+                            entry,
+                            req.clone(),
+                            admission,
+                            generation,
+                            if unbounded { None } else { Some(local) },
+                            session.clone(),
+                        )
+                        .await;
+                    if *session.borrow() || engine.cancellation.is_cancelled() {
+                        return;
+                    }
+                    if rewake {
+                        if result.wake_session {
+                            result.additional_context = result.reason.take();
+                            result.decision = None;
+                            result.updated_input = None;
+                            result.stop_loop = false;
+                            engine.notifications.enqueue(&req, result, &session);
+                        }
+                    } else {
+                        result.wake_session = false;
+                        result.decision = None;
+                        result.updated_input = None;
+                        result.updated_tool_output = None;
+                        result.stop_loop = false;
+                        result.env_delta = None;
+                        result.environment_script = None;
+                        result.effects = HookEffects::default();
+                        if result.additional_context.is_some() || result.system_message.is_some() {
+                            let _ = tokio::select! {
+                                _=engine.cancellation.cancelled()=>Ok(()),
+                                _=session.wait_for(|closed|*closed)=>Ok(()),
+                                result=engine.host.deliver(&req,result)=>result,
+                            };
+                        }
+                    }
+                }));
+            } else {
+                jobs.push(async move {
+                    let rewake = entry.definition.async_rewake && !req.decision_only;
+                    let mut result = engine
+                        .run_entry(
+                            entry,
+                            req.clone(),
+                            admission,
+                            generation,
+                            Some(local),
+                            session.clone(),
+                        )
+                        .await;
+                    if rewake {
+                        if result.wake_session
+                            && !*session.borrow()
+                            && !engine.cancellation.is_cancelled()
+                        {
+                            result.additional_context = result.reason.take();
+                            result.decision = None;
+                            result.updated_input = None;
+                            result.stop_loop = false;
+                            engine.notifications.enqueue(&req, result.clone(), &session);
+                        }
+                        result.decision = None;
+                        result.updated_input = None;
+                        result.additional_context = None;
+                        result.system_message = None;
+                        result.stop_loop = false;
+                        result.wake_session = false;
+                    }
+                    result
+                });
+            }
+        }
+        // Stream completion order is part of the CodeAgent protocol; join_all preserves declaration
+        // order, so use FuturesUnordered and merge as each completed entry arrives.
+        let mut jobs = jobs;
+        while let Some(result) = jobs.next().await {
+            merge::collect(
+                &request.hook_name,
+                &request.input["tool_input"],
+                &mut batch,
+                result,
+            );
+        }
+        merge::finish(&request.hook_name, &mut batch);
+        self.available()?;
+        if *receiver.borrow() {
+            return Err(HookError::Retired);
+        }
+        if request.hook_name == "Stop" {
+            let mut counts = self.stop_continue.lock().unwrap();
+            if batch.decision == Some(HookDecision::Deny) {
+                let count = counts.entry(request.session_id.clone()).or_insert(0);
+                *count += 1;
+                if *count > 8 {
+                    batch.decision = Some(HookDecision::Allow);
+                    batch.updated_input = None;
+                    batch.blocking_errors.clear();
+                    batch.outcome = HookOutcome::Success;
+                    batch.diagnostics.push("hook.stop_continue_cap".into());
+                }
+            } else {
+                counts.remove(&request.session_id);
+            }
+        }
+        if request.hook_name == "PostToolUse" {
+            self.stop_continue
+                .lock()
+                .unwrap()
+                .remove(&request.session_id);
+        }
+        Ok(batch)
+    }
+}
+#[derive(Clone)]
+pub struct HooksHandle(pub Arc<HooksEngine>);
+impl CodeAgentHooks for HooksHandle {
+    fn initialize_workspace_session<'a>(
+        &'a self,
+        session_id: String,
+        binding: configuration_and_feature_flags_contracts::settings::WorkspaceBinding,
+    ) -> HookFuture<'a, u64> {
+        Box::pin(async move {
+            self.0
+                .load_settings(Some(&session_id), binding, false)
+                .await
+        })
+    }
+
+    fn replace(&self, registrations: Vec<HookRegistration>) -> Result<u64, HookError> {
+        self.0.available()?;
+        self.0.store.replace(HookScope::Global, registrations)
+    }
+    fn register(
+        &self,
+        scope: HookScope,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<HookDisposer, HookError> {
+        self.0.available()?;
+        self.0.store.register(scope, registrations)
+    }
+    fn unregister(&self, scope: HookScope, selector: HookSelector) -> Result<(), HookError> {
+        self.0.available()?;
+        self.0.store.unregister(scope, selector)
+    }
+    fn replace_scope(
+        &self,
+        scope: HookScope,
+        registrations: Vec<HookRegistration>,
+    ) -> Result<u64, HookError> {
+        self.0.available()?;
+        self.0.store.replace(scope, registrations)
+    }
+    fn end_session(&self, session_id: &str) -> Result<(), HookError> {
+        self.0.available()?;
+        let mut sessions = self.0.sessions.lock().unwrap();
+        if let Some(sender) = sessions.remove(session_id) {
+            let _ = sender.send(true);
+        }
+        self.0.stop_continue.lock().unwrap().remove(session_id);
+        self.0.store.end_session(session_id);
+        self.0.notifications.end_session(session_id);
+        self.0
+            .environment_scripts
+            .lock()
+            .unwrap()
+            .remove(session_id);
+        self.0
+            .once_running
+            .lock()
+            .unwrap()
+            .retain(|(session, _), _| session != session_id);
+        self.0.artifacts.lock().unwrap().remove(session_id);
+        self.0.environments.lock().unwrap().remove(session_id);
+        self.0.environment_locks.lock().unwrap().remove(session_id);
+        self.0
+            .once
+            .lock()
+            .unwrap()
+            .retain(|(session, _)| session != session_id);
+        Ok(())
+    }
+    fn set_disabled(&self, disabled: bool) -> Result<(), HookError> {
+        self.0.available()?;
+        self.0.disabled.store(disabled, Ordering::Release);
+        Ok(())
+    }
+    fn hooks_disabled(&self, cwd: &std::path::Path, session_id: &str) -> Result<bool, HookError> {
+        self.0.available()?;
+        Ok(self.0.disabled.load(Ordering::Acquire)
+            || self
+                .0
+                .store
+                .current(cwd, session_id, self.0.disabled.load(Ordering::Acquire))
+                .settings_disabled)
+    }
+    fn event_catalog(&self) -> Vec<HookEventMetadata> {
+        registry::EVENTS
+            .iter()
+            .map(|event| HookEventMetadata {
+                event: (*event).into(),
+                trigger_available: registry::trigger_available(event),
+                can_block: matches!(
+                    *event,
+                    "PreToolUse"
+                        | "PermissionRequest"
+                        | "SessionStart"
+                        | "Stop"
+                        | "SubagentStop"
+                        | "WorktreeCreate"
+                ),
+            })
+            .collect()
+    }
+    fn list(&self, cwd: &std::path::Path, session_id: &str) -> Result<Vec<HookInfo>, HookError> {
+        self.0.available()?;
+        let snapshot =
+            self.0
+                .store
+                .listing(cwd, session_id, self.0.disabled.load(Ordering::Acquire));
+        Ok(snapshot
+            .entries
+            .iter()
+            .filter(|entry| {
+                (entry.origin.level != HookLevel::Project || entry.origin.cwd == cwd)
+                    && entry
+                        .origin
+                        .session_id
+                        .as_ref()
+                        .is_none_or(|id| id == session_id)
+            })
+            .map(|entry| HookInfo {
+                config: hook_list_metadata(
+                    &serde_json::to_value(&entry.definition).expect("serializable hook definition"),
+                ),
+                plugin_name: (entry.origin.kind == HookSourceKind::Plugin)
+                    .then(|| entry.origin.id.clone()),
+                unavailable_reason: (!registry::trigger_available(&entry.event)).then(|| {
+                    if matches!(entry.event.as_str(), "PostRewind" | "PostShellExecute")
+                        || entry.origin.dialect != HookDialect::CodeAgent
+                    {
+                        "hook.trigger_unavailable".into()
+                    } else {
+                        "hook.event_not_triggered".into()
+                    }
+                }),
+                matcher: entry.matcher.clone(),
+                source: entry.origin.kind,
+                handler_type: match entry.definition.handler {
+                    HookHandler::Command { .. } => "command",
+                    HookHandler::Http { .. } => "http",
+                    HookHandler::Prompt { .. } => "prompt",
+                    HookHandler::Agent { .. } => "agent",
+                    HookHandler::McpTool { .. } => "mcp_tool",
+
+                    HookHandler::Callback { .. } => "callback",
+                }
+                .into(),
+                id: entry.id.clone(),
+                event: entry.event.clone(),
+                origin_id: entry.origin.id.clone(),
+                level: entry.origin.level,
+                trigger_available: registry::trigger_available(&entry.event),
+                enabled: !(snapshot.settings_disabled
+                    && entry.origin.kind == HookSourceKind::Settings
+                    && entry.origin.level != HookLevel::Managed),
+            })
+            .collect())
+    }
+    fn execute<'a>(
+        &'a self,
+        request: ExecuteCodeAgentHookRequest,
+    ) -> HookFuture<'a, HookBatchResult> {
+        Box::pin(
+            std::panic::AssertUnwindSafe(self.0.clone().run(request))
+                .catch_unwind()
+                .map(|result| {
+                    result.unwrap_or_else(|_| {
+                        Ok(HookBatchResult {
+                            outcome: HookOutcome::Failed,
+                            diagnostics: vec!["hook.internal_panic".into()],
+                            ..Default::default()
+                        })
+                    })
+                }),
+        )
+    }
+}
+
+struct TraceReports;
+impl HookReportSink for TraceReports {
+    fn try_emit(&self, record: HookExecutionRecord) -> Result<(), Box<HookExecutionRecord>> {
+        tracing::debug!(event=%record.event,outcome=?record.outcome,generation=record.generation,"Hook execution completed.");
+        Ok(())
+    }
+}

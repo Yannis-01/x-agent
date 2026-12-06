@@ -22,13 +22,21 @@
 | transient | `message.part.delta`、`message.part.updated` | 不持久化、不回放 | 清除预览，以最终消息补齐 |
 | transport | `server.connected`、`server.heartbeat`、`server.replay_truncated` | 由连接现场产生 | 重连或重新取快照 |
 
-实例流还推送运行时的会话生命周期事件：`session.state_changed`、`session.status`、`session.idle`、`session.completed` 与 `session.error`。它们属于会话范围，载荷只带会话 ID，`directory` 与 `ownerID` 由组合根按会话登记补齐后注入 `properties`；未登记路由的会话丢弃该条通知。这些类型只在实例流上发布：不进入全局流的 `GLOBAL_EVENT_TYPES` 白名单，也不写回放表（`LiveOnly`）。一次 Run 的终态以 `session.completed` 的 `reason` 为准（`completed`/`failed`/`aborted`）；`session.error` 与之并列发出，被取消的 Run 同样带一条 `cancelled` 错误，客户端不应把它当作失败终态。新实例创建完成时对外状态已经是 `busy`，状态机没有 `idle → busy` 迁移，因此首次 Run 只补发一条 `session.status(busy)`，不产生 `session.state_changed`。
+实例流还推送运行时的会话生命周期事件：`session.state_changed`、`session.status`、`session.idle`、`session.completed` 与 `session.error`。它们属于会话范围，载荷只带会话 ID，`directory` 由组合根按会话登记（存储层登记优先，缺省回退会话服务登记）补齐后注入 `properties`；两处都没有登记的会话丢弃该条通知。这些类型只在实例流上发布：不进入全局流的 `GLOBAL_EVENT_TYPES` 白名单，也不写回放表（`LiveOnly`）。一次 Run 的终态以 `session.completed` 的 `reason` 为准（`completed`/`failed`/`aborted`）；`session.error` 与之并列发出，被取消的 Run 同样带一条 `cancelled` 错误，客户端不应把它当作失败终态。新实例创建完成时对外状态已经是 `busy`，状态机没有 `idle → busy` 迁移，因此首次 Run 只补发一条 `session.status(busy)`，不产生 `session.state_changed`。
 
 事件 ID 为 `evt_<sequence>`，兼容旧协议。sequence 在当前总线实例内单调递增，上限为 `i64::MAX`；初始参考 ID 为 `evt_0`，第一条事件为 `evt_1`。总线重建后序号重新开始，ID 不保证跨实例唯一，也不是持久投递确认。epoch 作为独立的实例身份保留，不再拼入 ID；它使用系统随机源生成 128 位身份，编码为 32 位小写十六进制，随机源失败则启动失败。不依赖 epoch 文件。
 
 durable 另有稳定 `sourceID`、单调 `sourceSequence`。来源序号在 JSON 传输中使用十进制字符串，避免 JavaScript 大整数失真。它与业务会话序号、传输序号分别使用，不能相互代替。
 
-生产发布必须带 session、`directory`、`ownerID`；durable 还必须带 source ID 和 source sequence。上下文不足时拒绝发布。组件测试可显式使用宽松配置和内存存储。
+业务事件不再使用 `SessionRoutingContext` 或 `ownerID`。`core_contracts::sse_event::SessionEventArgs<T>` 包含 `session_id: String`、`directory: Option<String>` 和 `properties: T`。映射层将 directory 放进事件 payload；有目录时按目录分发，没有目录（包括 null、空字符串或空白）时进入全局 SSE，不受事件类型白名单限制。这个规则也适用于分片事件；有目录的既有分片仍走会话定向通道。HTTP 访问授权与快照权限校验独立保留。
+
+```rust,ignore
+SessionEventArgs {
+    session_id: session_id.clone(),
+    directory: Some(directory.clone()), // None 表示全局事件
+    properties: MessageCompactDeltaProperties { text: "hello".into() },
+}
+```
 
 ## 3. 发布、确认与顺序
 

@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
-const HOST: &str = env!("CARGO_BIN_EXE_codeagent-core");
+const HOST: &str = env!("CARGO_BIN_EXE_codeagent");
 fn options(dir: &Path) -> ResidentOptions {
     ResidentOptions::new(HOST.into(), dir.into())
 }
@@ -61,7 +61,7 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         .join(format!("client{}", std::env::consts::EXE_SUFFIX));
     let host_binary = tmp
         .path()
-        .join(format!("codeagent-core{}", std::env::consts::EXE_SUFFIX));
+        .join(format!("codeagent{}", std::env::consts::EXE_SUFFIX));
     std::fs::copy(std::env::current_exe().unwrap(), &app_binary).unwrap();
     std::fs::copy(HOST, host_binary).unwrap();
     let user_dirs = [

@@ -5,4 +5,4 @@ mod descriptor;
 mod plugin;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use plugin::{COMMAND_ID, Factory, TuiCommandGroupPlugin};
+pub use plugin::{COMMAND_ID, Factory, LocalTuiHost, TerminalClient, TuiCommandGroupPlugin};

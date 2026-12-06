@@ -151,6 +151,19 @@ fn session_params(request: &HeadlessRequest) -> CreateSessionParams {
             .as_ref()
             .map(|(provider, model)| format!("{provider}/{model}")),
         permission_mode: request.permission_mode.map(permission_mode),
+        // 创建会话的请求参数会随 session/created 转交给各插件；权限模块从中读取初始权限模式。
+        params: request
+            .permission_mode
+            .map(|mode| {
+                [(
+                    "permissionMode".to_owned(),
+                    serde_json::to_value(permission_mode(mode))
+                        .expect("permission mode is a plain string"),
+                )]
+                .into_iter()
+                .collect()
+            })
+            .unwrap_or_default(),
         ..Default::default()
     }
 }

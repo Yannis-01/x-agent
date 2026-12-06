@@ -85,7 +85,7 @@ sessionId（实际键是 subject + workspace + session）
 
 | 方法 | 作用 |
 |---|---|
-| `get_session_permission_mode(scope)` | 有记录原样返回；没有记录时读取已保存的或默认的模式并建立记录 |
+| `get_session_permission_mode(scope)` | 有记录原样返回；没有记录时读取已保存的模式，还没有则使用创建会话时指定的模式，都没有才用默认模式，并建立记录 |
 | `set_session_permission_mode(ModeSelection::new(scope, mode))` | 有记录就切换，没有记录就以目标模式建立 |
 | `set_session_permission_mode(ModeSelection::guarded(scope, mode, revision, command_key))` | 带版本检查的切换：记录必须存在且版本一致，同一命令重复提交返回第一次的结果；用于“始终允许”切换模式 |
 | `restore_session_permission_mode(scope)` | 退出 plan 并恢复进入前的模式；没有记录时用 default |
@@ -147,7 +147,7 @@ evaluate_permission
 | permission.rules.list 查询规则 | 权限 | `EditPermissionRulesService::list_permission_rules` | 已实现 |
 | permission.rules.add 新增规则 | 权限 | `EditPermissionRulesService::add_permission_rule` | 已实现 |
 | permission.rules.delete 删除规则 | 权限 | `EditPermissionRulesService::delete_permission_rule` | 已实现 |
-| permission.explain 审批风险解释 | 审批 | `ExplainPermission` | 未实现，依赖模型服务的调用方式 |
+| permission.explain 审批风险解释（仅 v2） | 审批 | `ExplainPermissionService::explain_permission` | 已实现 |
 
 几条需要知道的行为：
 
@@ -156,6 +156,8 @@ evaluate_permission
 - **切换会话模式**：只传会话 ID；门控不通过时返回原来的模式，不返回错误。
 - **规则增删查**：`directory` 和 `workspace` 都是可选项；只读来源返回 400，规则不存在返回 404。配置模块没有提供写附加配置（`additionalSettings`）的入口，往它写规则时按不可写来源返回 400。
 - **工作目录的确定**：规格要求 `directory` 为空时取当前会话的工作目录，或用 `workspace` 反查。按工作空间 ID 反查目录目前没有来源，所以只传 `workspace`、不传 `directory` 的请求会返回 400，不会退回到别的目录。`directory` 和 `workspace` 都不传时使用默认工作目录；按当前会话取工作目录还没有来源，代码里标有 TODO。
+
+- **审批风险解释**：接口是 `GET /api/v2/permission/{requestID}/explain`，由配置项 `permissionExplainerEnabled` 控制是否启用。模型服务在生成解释时才查找，服务端在审批插件启动后才挂载模型也可以使用。请求不存在、功能关闭或模型调用失败时都返回 200 和 `success=false`，`error` 里是固定的说明；审批插件没有发布解释服务（不能读取配置）时返回 503。
 
 ### 错误与 HTTP 状态码
 
@@ -194,7 +196,7 @@ evaluate_permission
 
 | 配置项 | 用途 | 读取时机 |
 |---|---|---|
-| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default` | 每次为新会话建立记录时 |
+| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default`。写 `bypass` 与写 `bypassPermissions` 等价（TUI 的配置检查只接受 `bypass`）；其他名称必须与模式 ID 完全一致，无法识别时退回 `default` | 每次为新会话建立记录时 |
 | `permissions.allow` / `deny` / `ask` | 权限规则，保留配置分层对应的来源 | 插件启动时加载，配置变更时自动重新加载 |
 | `permissions.additionalDirectories` | 额外工作目录 | 每次权限判断 |
 | `permissions.disableBypassPermissionsMode` | 禁用 bypass 模式 | 插件启动时读取，配置变更时更新 |
@@ -279,6 +281,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 - 前三个事件由审批插件在提交状态事实的同一个发布点发出（`publish_permission_events.rs` 负责转换）。
 - `permission.mode_changed` 由权限插件在会话模式变化后发出；首次建立会话记录不算切换。
+- 创建会话时的权限模式随 `session/created` 的请求参数（`permissionMode`）转交，权限插件监听这个事件并把它记为该会话的初始模式。`-p --permission-mode` 和 HTTP `session.create` 的 `permissionMode` 走同一条路径；已经保存过的模式不会被它覆盖。
 - `permission.rules_updated` 由规则存储在提交变更后发出；内置规则不在分组里单独区分，按来源 `builtin` 分组。
 - 五个事件都会推送给客户端事件流。推送时 SDK 要求的字段一定存在，内部事件的附加字段（例如 `timestamp`）一并带上；`permission.timeout` 同时带 SDK 的 `requestId` 和内部的 `requestID`。
 - `permission.rules_updated` 只在规则属于某个会话时带 `sessionID`。通过接口按目录增删规则属于工作区级变更，不带 `sessionID`，只能从全局事件流收到。

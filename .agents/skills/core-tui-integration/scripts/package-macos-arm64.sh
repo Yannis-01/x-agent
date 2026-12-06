@@ -12,8 +12,8 @@ parent=$(cd "$3" && pwd -P)
 stage=$(mktemp -d "$parent/core-tui.XXXXXXXX")
 # Only clean the directory allocated by this invocation.
 trap 'rc=$?; if (( rc != 0 )); then rm -rf -- "$stage"; fi' EXIT
-files=(bin/codeagent bin/codeagent-core bin/tui/codeagent-tui)
-sources=("$core/codeagent" "$core/codeagent-core" "$tui/codeagent-tui")
+files=(bin/codeagent bin/tui/codeagent-tui)
+sources=("$core/codeagent" "$tui/codeagent-tui")
 bundle=macos-arm64
 archive=codeagent-v2-tui-macos-arm64.zip
 mkdir -p "$stage/$bundle/bin/tui"
@@ -34,6 +34,7 @@ done
 unzip -qo "$stage/$archive" -d "$stage/unpacked"
 (
     cd "$stage/unpacked"
+    [[ -f bin/codeagent && ! -L bin/codeagent ]]
     shasum -a 256 -c "$stage/binaries.sha256" >&2
     for name in "${files[@]}"; do test -x "$name"; done
 )

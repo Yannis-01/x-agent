@@ -97,6 +97,9 @@ pub struct ServerState {
     // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
     permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
     rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
+    permission_explainer: Option<Arc<crate::permission_http::Explainer>>,
+    // 权限服务所在的 Cordis 上下文：设置后权限接口每次请求都解析当前代次的服务。
+    permission_context: Option<cordis_rs::Context>,
     notification_inbox: Option<Arc<crate::notifications::NotificationService>>,
     effect_ledger: Option<Arc<crate::side_effects::EffectLedgerService>>,
     session_deletion: Option<Arc<crate::session_deletion::SessionDeletionService>>,
@@ -166,7 +169,9 @@ impl ServerState {
             turn_lifecycle: None,
             runtime_approval: None,
             permission_approval: None,
+            permission_context: None,
             rule_editor: None,
+            permission_explainer: None,
             notification_inbox: None,
             effect_ledger: None,
             session_deletion: None,
@@ -411,6 +416,28 @@ impl ServerState {
 
     pub(crate) fn rule_editor(&self) -> Option<&Arc<crate::permission_http::RuleEditor>> {
         self.rule_editor.as_ref()
+    }
+
+    pub(crate) fn permission_explainer(&self) -> Option<&Arc<crate::permission_http::Explainer>> {
+        self.permission_explainer.as_ref()
+    }
+
+    /// 登记权限服务所在的 Cordis 上下文。权限插件会在依赖变化后重启并重新发布服务，挂载时
+    /// 取得的实例随即退役；权限接口改为每次请求解析当前实例，才看得到重启之后登记的审批请求。
+    pub(crate) fn bind_permission_context(&mut self, context: cordis_rs::Context) {
+        self.permission_context = Some(context);
+    }
+
+    pub(crate) fn permission_context(&self) -> Option<&cordis_rs::Context> {
+        self.permission_context.as_ref()
+    }
+
+    /// 登记审批插件发布的风险解释服务；插件没有发布时权限解释接口返回服务不可用。
+    pub(crate) fn bind_permission_explainer(
+        &mut self,
+        explainer: Option<Arc<crate::permission_http::Explainer>>,
+    ) {
+        self.permission_explainer = explainer;
     }
 
     pub(crate) fn bind_permission_services(
