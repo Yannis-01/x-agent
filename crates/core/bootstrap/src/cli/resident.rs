@@ -5,7 +5,8 @@ use super::{launcher_credentials::LauncherCredentials, service_manager};
 use crate::LocalService;
 use record::{Cipher, Grant, Record};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -129,7 +130,12 @@ pub(super) fn publish(
     ))
 }
 
-pub(super) fn reply(dir: &Path, managed: bool, stop: bool) -> io::Result<bool> {
+pub(super) fn reply_to(
+    dir: &Path,
+    managed: bool,
+    stop: bool,
+    output: &mut dyn Write,
+) -> io::Result<bool> {
     let Some(record) = cipher(dir, managed, false)?.read(dir)? else {
         return Ok(false);
     };
@@ -149,7 +155,7 @@ pub(super) fn reply(dir: &Path, managed: bool, stop: bool) -> io::Result<bool> {
             grant: &'a Grant,
         }
         serde_json::to_writer(
-            io::stdout().lock(),
+            output,
             &Reply {
                 protocol: 1,
                 // The stop nonce is unique to this run and stable across grant renewals.

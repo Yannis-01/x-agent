@@ -6,6 +6,9 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "support/resident.rs"]
+mod resident_support;
+
 fn invoke(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .args(args)
@@ -31,7 +34,7 @@ fn sdv_product_cli_process() {
     let output = invoke(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for flag in ["--version", "--help", "--output-format"] {
+    for flag in ["--version", "--help", "--output-format", "--standalone"] {
         assert!(help.contains(flag));
     }
     assert!(!help.contains("sessions"));
@@ -185,11 +188,10 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
     let argv = config.path().join("argv.bin");
     let listener = config.path().join("tui-listener");
     let data_dir = config.path().join(".cac");
+    let resident = resident_support::ResidentCleanup::new(&data_dir);
     let invoke_product = |args: &[&str]| {
         let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
-        if args.is_empty() {
-            command.env("CODEAGENT_TEST_TUI_LISTENER", &listener);
-        }
+        command.env("CODEAGENT_TEST_TUI_LISTENER", &listener);
         command
             .current_dir(config.path())
             .args(args)
@@ -245,8 +247,25 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
     }
     let address: std::net::SocketAddr = fs::read_to_string(&listener).unwrap().parse().unwrap();
     assert!(
+        std::net::TcpStream::connect(address).is_ok(),
+        "shared listener stopped with the TUI"
+    );
+    resident.stop();
+    let output = invoke_product(&["--standalone"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fs::read(&argv).unwrap().is_empty(),
+        "launcher flag reached external TUI"
+    );
+    fs::remove_file(&argv).unwrap();
+    let address: std::net::SocketAddr = fs::read_to_string(&listener).unwrap().parse().unwrap();
+    assert!(
         std::net::TcpStream::connect(address).is_err(),
-        "listener survived the TUI"
+        "standalone listener survived its TUI"
     );
 
     for (args, succeeds) in [
@@ -290,6 +309,8 @@ async fn terminate_tui(signal_handler: &str) -> bool {
     };
 
     let config = tempfile::tempdir().unwrap();
+    fs::set_permissions(config.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let _resident = resident_support::ResidentCleanup::new(config.path());
     let executable = config.path().join("tui-wait");
     let pid_file = config.path().join("tui.pid");
     let restored = config.path().join("tui-restored");
@@ -346,6 +367,17 @@ async fn terminate_tui(signal_handler: &str) -> bool {
         "TUI still exists"
     );
     assert_eq!(status.code(), Some(2));
+    let grant = std::process::Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        .args(["resident-refresh", "--data-dir"])
+        .arg(config.path())
+        .output()
+        .unwrap();
+    assert!(
+        grant.status.success(),
+        "shared Core stopped with its launcher"
+    );
+    let connection: serde_json::Value = serde_json::from_slice(&grant.stdout).unwrap();
+    assert!(std::net::TcpStream::connect(connection["address"].as_str().unwrap()).is_ok());
     restored.exists()
 }
 

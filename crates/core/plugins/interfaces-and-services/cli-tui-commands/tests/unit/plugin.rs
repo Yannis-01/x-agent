@@ -1,6 +1,24 @@
 use std::{env, fs, io, path::Path};
 
-use super::tui_executable;
+use super::{LocalCoreMode, local_mode, tui_executable};
+
+#[test]
+fn standalone_is_a_launcher_option_and_the_literal_separator_preserves_prompts() {
+    let args = ["--standalone", "-c", "--", "--standalone"].map(std::ffi::OsString::from);
+    let (mode, forwarded) = local_mode(&args);
+    assert_eq!(mode, LocalCoreMode::Standalone);
+    assert_eq!(
+        forwarded,
+        ["-c", "--", "--standalone"].map(std::ffi::OsString::from)
+    );
+    let (mode, forwarded) = local_mode(&args[2..]);
+    assert_eq!(mode, LocalCoreMode::Shared);
+    assert_eq!(forwarded, args[2..]);
+    let args = ["--agent", "--standalone"].map(std::ffi::OsString::from);
+    let (mode, forwarded) = local_mode(&args);
+    assert_eq!(mode, LocalCoreMode::Shared);
+    assert_eq!(forwarded, args);
+}
 
 #[test]
 fn configured_and_default_paths_reject_a_hard_link_to_the_launcher() {

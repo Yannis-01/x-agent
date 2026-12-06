@@ -255,6 +255,20 @@ pub async fn connect_or_start_resident_with_options(
     opts: ResidentOptions,
 ) -> Result<v2::Client, ResidentError> {
     tokio::time::timeout(opts.startup_timeout, async {
+        let options = resident_client_options(opts).await?;
+        Ok(v2::create_code_agent_client(options).await?)
+    })
+    .await
+    .map_err(|_| ResidentError::Timeout)?
+}
+
+/// Resolve a shared host and return options with credential renewal attached.
+/// Callers can add interceptors/transformers or select the Data client factory.
+/// Dropping the options or any resulting client leaves the host running.
+pub async fn resident_client_options(
+    opts: ResidentOptions,
+) -> Result<ClientOptions, ResidentError> {
+    tokio::time::timeout(opts.startup_timeout, async {
         let (base, http) = ready_transport(&opts).await?;
         let creds = opts.credentials.unwrap_or_else(|| ClientCredentials {
             app_id: crate::sdk_app_id(),
@@ -264,7 +278,7 @@ pub async fn connect_or_start_resident_with_options(
         options.fetch = Some(Arc::new(http));
         options.directory = opts.directory;
         options.timeout = opts.request_timeout;
-        Ok(v2::create_code_agent_client(options).await?)
+        Ok(options)
     })
     .await
     .map_err(|_| ResidentError::Timeout)?

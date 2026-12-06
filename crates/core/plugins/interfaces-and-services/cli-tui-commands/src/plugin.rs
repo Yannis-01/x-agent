@@ -65,7 +65,10 @@ impl Plugin for TuiCommandGroupPlugin {
         let scope = ctx
             .new_resource_group("tui-command")
             .map_err(io::Error::other)?;
-        let command = CommandSpec::fallback(COMMAND_ID, "Open the terminal UI");
+        let command = CommandSpec::fallback(
+            COMMAND_ID,
+            "Open the terminal UI (--standalone uses a private Core)",
+        );
         ctx.get::<CommandRegistry>()
             .map_err(io::Error::other)?
             .call(|registry, _| registry.register_group(&scope, vec![command], realm))
@@ -74,12 +77,22 @@ impl Plugin for TuiCommandGroupPlugin {
     }
 }
 
-/// Runs the local SDK service in the current Core process for the terminal client.
+/// Selects how an interactive command obtains its local Core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalCoreMode {
+    /// Start or reuse the independently running, per-user host.
+    Shared,
+    /// Start a private service whose lifetime follows the terminal.
+    Standalone,
+}
+
+/// Connects the terminal to a shared or private local service.
 pub trait LocalTuiHost: Send + Sync {
-    /// Start the terminal after service readiness and drain the service when the terminal closes.
+    /// Start the terminal after the selected service becomes ready.
     fn run(
         &self,
         terminal: TerminalClient,
+        mode: LocalCoreMode,
     ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
 }
 
@@ -91,9 +104,17 @@ pub struct TerminalClient {
 
 struct TuiCommand(GenerationCancellation, Option<Arc<dyn LocalTuiHost>>);
 
+fn local_mode(args: &[OsString]) -> (LocalCoreMode, Vec<OsString>) {
+    // Only consume the leading launcher option; the TUI owns every remaining value.
+    if args.first().is_some_and(|arg| arg == "--standalone") {
+        (LocalCoreMode::Standalone, args[1..].to_vec())
+    } else {
+        (LocalCoreMode::Shared, args.to_vec())
+    }
+}
+
 fn skips_local_service(args: &[OsString]) -> bool {
     env::var_os("CODEAGENT_SERVER_URL").is_some()
-        || env::var_os("CODEAGENT_BINARY_PATH").is_some()
         || args
             .iter()
             .take_while(|arg| *arg != "--")
@@ -127,14 +148,21 @@ impl CommandGroupBackend for TuiCommand {
             })?;
             let executable = tui_executable(&current, env::var_os("CODEAGENT_TUI_EXECUTABLE"))
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
+            let (mode, args) = local_mode(&intent.raw_args);
+            let external = skips_local_service(&args);
+            if mode == LocalCoreMode::Standalone && external {
+                return Err(CommandError(
+                    "--standalone cannot be combined with an external Core connection".into(),
+                ));
+            }
             let mut command = Command::new(executable);
-            command.args(intent.raw_args.iter()).kill_on_drop(true);
+            command.args(&args).kill_on_drop(true);
             let terminal = TerminalClient {
                 command,
                 cancellation: self.0.clone(),
             };
             let result = match &self.1 {
-                Some(host) if !skips_local_service(&intent.raw_args) => host.run(terminal).await,
+                Some(host) if !external => host.run(terminal, mode).await,
                 _ => terminal.run(std::future::pending()).await,
             };
             result.map_err(|error| CommandError(error.to_string()))?;
@@ -147,12 +175,29 @@ impl TerminalClient {
     /// Pass the authenticated listener to this child alone. The token never enters argv.
     pub fn connect(&mut self, address: std::net::SocketAddr, token: &str) -> io::Result<()> {
         self.command
+            .env_remove("CODEAGENT_RESIDENT_DATA_DIR")
+            .env_remove("CODEAGENT_RESIDENT_BINARY_PATH")
             .env("CODEAGENT_SERVER_URL", format!("http://{address}"))
             .env("CODEAGENT_AUTH_TOKEN", token);
         if env::var_os("CODEAGENT_SERVER_WORKSPACE").is_none() {
             self.command
                 .env("CODEAGENT_SERVER_WORKSPACE", env::current_dir()?);
         }
+        Ok(())
+    }
+
+    /// Give a local client enough trusted context to refresh its own device grant.
+    pub fn connect_resident(
+        &mut self,
+        address: std::net::SocketAddr,
+        token: &str,
+        data_dir: &Path,
+        binary: &Path,
+    ) -> io::Result<()> {
+        self.connect(address, token)?;
+        self.command
+            .env("CODEAGENT_RESIDENT_DATA_DIR", data_dir)
+            .env("CODEAGENT_RESIDENT_BINARY_PATH", binary);
         Ok(())
     }
 

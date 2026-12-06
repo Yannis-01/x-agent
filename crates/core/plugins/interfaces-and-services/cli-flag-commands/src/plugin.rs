@@ -151,7 +151,7 @@ fn route_label(spec: &CommandSpec) -> String {
     match &spec.route {
         CommandRoute::Flag(flags) => flags.join(", "),
         CommandRoute::Subcommand { path, .. } => path.join(" "),
-        CommandRoute::Fallback => String::new(),
+        CommandRoute::Fallback => "[ARGS]".into(),
     }
 }
 

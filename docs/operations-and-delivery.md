@@ -537,7 +537,9 @@ Jenkins 将 `codeagent`、Core 仓的调试客户端 `codeagent-tui`、`codeagen
 python -B scripts/release.py build --tui-workspace ../CodeAgentTUI --plugin-public-keys ../release-keys/plugin-public-keys.json --output ../release-dist/codeagent-tui.zip
 ```
 
-解压时保留两个二进制的执行权限，将安装目录的 `bin` 加入 PATH 后，在任意工作区运行 `codeagent`。本地交互模式由当前 Core 进程监听随机回环端口，SDK 服务就绪后才拉起 TUI。Core 将地址、凭据和工作区传给子进程，TUI 退出后 Core 关闭监听并退出。指定 `--server-url` 或 `CODEAGENT_SERVER_URL` 可直接连接已有服务。`codeagent serve` 独立提供服务，`codeagent -p "1+1"` 运行一次并输出回答。
+解压时保留两个二进制的执行权限，将安装目录的 `bin` 加入 PATH 后，在任意工作区运行 `codeagent`。默认入口发现或启动独立的常驻 Core，并在认证连接就绪后拉起 TUI。后续窗口复用相同用户和数据目录的宿主，TUI 退出不停止 Core。`codeagent --standalone` 使用随 TUI 退出的私有服务。指定 `--server-url` 或 `CODEAGENT_SERVER_URL` 可直接连接已有服务。`codeagent serve` 独立提供服务，`codeagent -p "1+1"` 运行一次并输出回答。数据目录、客户端边界与责任见[共享宿主说明](local-development.md#共享宿主与-standalone)。
+
+桌面包需使用支持 resident 交接与自动续签的 TUI 版本。发布验收同时验证两个窗口复用同一实例、窗口全部退出后 SDK 或 Web 仍能连接、凭据轮换后业务调用继续成功，以及 standalone 停机。显式停止共享宿主前应通知所有客户端并走排空流程。
 
 #### 相邻版本发布门禁
 
