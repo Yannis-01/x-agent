@@ -234,43 +234,6 @@ async fn engine_with_tools(
     (host, engine, fake, sessions, fiber)
 }
 
-/// 装配一个带工具权限的 Loop 引擎，并返回发布工具运行时服务的插件句柄。
-///
-/// 用于需要在使用过程中撤下工具运行时服务的测试：撤下返回的句柄之后，经服务句柄发起
-/// 的调用返回外层的 `Err`。
-///
-/// 返回宿主、Loop 引擎、工具运行时替身、会话替身、运行上下文的 Fiber 句柄和工具运行时
-/// 服务的插件句柄。宿主和两个句柄必须由调用方持有到测试结束。
-async fn engine_with_withdrawable_tools(
-    fake: FakeToolRuntime,
-    model: impl LlmRuntimeApi + 'static,
-) -> (
-    Runtime,
-    LoopEngine,
-    FakeToolRuntime,
-    loop_services::RecordingSessions,
-    cordis_plugin_sdk::FiberHandle,
-    cordis_plugin_sdk::FiberHandle,
-) {
-    let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_model(&host, model).await;
-    let sessions = publish_sessions(&host).await;
-    let tools = tool_services::publish_tools_with_handle(&host, &fake).await;
-    // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
-    let (plugin_ctx, fiber) = loop_services::loop_context(
-        &host,
-        InjectSpec::none()
-            .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
-            .optional::<tool_execution_contracts::ToolRuntimeService>(),
-    )
-    .await;
-    let engine = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .with_tool_authority(Arc::new(tool_execution_contracts::ToolAuthority::new()));
-    (host, engine, fake, sessions, fiber, tools)
-}
-
 /// 记录每一轮归集到的工具结果，按轮次先后排列。
 ///
 /// 工具结果写在 `LoopPayload.turn.tool_results` 里，运行报告不携带它；结算钩子在轮次
@@ -1340,59 +1303,6 @@ async fn sdv_a_rejected_first_call_does_not_hide_an_exclusive_call_later_in_the_
             ToolResult::Completed("fast:b".into()),
             ToolResult::Completed("solo:c".into())
         ]
-    );
-}
-
-/// SDV for `LoopEngine::tool_execution`
-///
-/// # Brief
-/// 1. 模型返回三个可并行工具的调用；第一个调用的准备已经收到、尚未返回时，撤下工具运行时服务。
-/// 2. 放行第一个调用的准备，确认之后经服务句柄发起的调用都出错。
-/// 3. 确认三个调用都记为工具运行时不可用，第二、第三个调用没有被准备。
-// 待裁决：映射表这一行的两个前置条件目前无法同时构造。
-// (1) 服务被撤下时，如果它上面还有进行中的调用，撤下会一直等到那个调用返回；
-//     所以“第一个调用的准备尚未返回时撤下”会让撤下等待，测试挂起。
-// (2) 等第一个调用的准备返回之后再撤下，并行批次已经把第二、第三个调用也准备好了，
-//     与期望“没有记录到第二个和第三个调用的准备”相反。
-// 裁决后按新的前置条件改写，并去掉本标记。
-#[ignore = "pending ruling: the mapping row's preconditions cannot be constructed together"]
-#[tokio::test]
-async fn sdv_a_failed_service_call_answers_the_remaining_calls_as_unavailable() {
-    let seen = SeenResults::default();
-    let fake = FakeToolRuntime::new();
-    // 第一个调用的准备停在返回之前，服务因此可以在“第一个调用准备之后”被撤下。
-    fake.hold_preparation("a");
-    let (_host, engine, fake, _sessions, _fiber, tools) = engine_with_withdrawable_tools(
-        fake,
-        tool_then_answer(
-            vec![("a", "fast"), ("b", "fast"), ("c", "fast")],
-            seen.clone(),
-        ),
-    )
-    .await;
-    let (_handle, running) = start(engine);
-
-    wait_for(|| !fake.prepared_ids().is_empty()).await;
-    tools.dispose().await.unwrap();
-    fake.resume_preparation("a");
-
-    let results = running.results();
-    let report = running.report().await;
-    let unavailable = || ToolResult::Failed("tool runtime is unavailable".into());
-    assert_eq!(
-        results.turns()[0],
-        [unavailable(), unavailable(), unavailable()],
-        "from the call that failed onward, every remaining call is answered as unavailable"
-    );
-    assert_eq!(
-        report.outcome,
-        LoopOutcome::Completed,
-        "an unavailable tool runtime answers each call, it does not fail the run"
-    );
-    assert_eq!(
-        fake.prepared_ids(),
-        ["a"],
-        "the calls after the one that failed are not prepared"
     );
 }
 

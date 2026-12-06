@@ -6,7 +6,7 @@
 //!
 //! 只实现了工具调用路径（准备、查询执行模式和执行）；其余操作一旦被调用就直接 panic。
 
-use cordis_plugin_sdk::{FiberHandle, InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
+use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -118,8 +118,8 @@ struct State {
     rejected: Mutex<BTreeMap<String, String>>,
     /// 为真时后端对每次 `prepare` 都返回“运行时不可用”的错误。
     ///
-    /// 这是运行时后端对这一次调用返回不可用，不是服务调用本身出错；后者只能通过撤下
-    /// 已发布的服务来模拟（见 [`publish_tools_with_handle`]）。
+    /// 这是运行时后端对这一次调用返回不可用。它与“服务调用本身出错”不是同一种情况；
+    /// 后者是宿主框架产生的，替身作为后端无法模拟。
     unavailable: AtomicBool,
     /// 替身收到 `prepare` 的次数；后端返回不可用时准备请求同样会被计数。
     preparations: std::sync::atomic::AtomicUsize,
@@ -380,14 +380,6 @@ pub fn tool_runtime_service(fake: &FakeToolRuntime) -> ToolRuntimeService {
 
 /// 把替身作为工具运行时服务发布到宿主。
 pub async fn publish_tools(runtime: &Runtime, fake: &FakeToolRuntime) {
-    publish_tools_with_handle(runtime, fake).await;
-}
-
-/// 把替身作为工具运行时服务发布到宿主；之后撤下返回的插件句柄，就撤下了这个服务。
-///
-/// 服务被撤下之后，经服务句柄发起的调用返回外层的 `Err`。这与让后端对某一次调用
-/// 返回不可用是两种不同的情况。
-pub async fn publish_tools_with_handle(runtime: &Runtime, fake: &FakeToolRuntime) -> FiberHandle {
     runtime
         .context()
         .plugin(
@@ -402,7 +394,7 @@ pub async fn publish_tools_with_handle(runtime: &Runtime, fake: &FakeToolRuntime
             tool_runtime_service(fake),
         )
         .await
-        .unwrap()
+        .unwrap();
 }
 
 /// 解析一个调用的执行模式：`mixed` 工具按调用参数决定，其余工具使用注册时声明的模式。
