@@ -10,7 +10,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeService, LoopFactory, LoopHandle,
 };
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
-use codeagent_plugin_agent_runtime::v2::loop_runtime::LoopEngine;
+use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Runtime, ServiceLease};
 use core_contracts::CancellationToken;
 use futures_util::StreamExt;
@@ -26,9 +26,6 @@ use tool_services::FakeToolRuntime;
 
 /// 等待工具运行时的最长时间；超过它说明被测行为没有发生，测试失败而不是挂住。
 const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
-
-/// 一个已取消的工具调用写入会话的文字；`ToolResult::Cancelled` 不带说明，使用固定文字。
-const CANCELLED: &str = "tool call cancelled";
 
 /// 直接运行 Loop 引擎时使用的一次运行输入。
 ///
@@ -237,22 +234,67 @@ async fn engine_with_tools(
     (host, engine, fake, sessions, fiber)
 }
 
-/// 会话里的工具结果文字，按写入顺序。
+/// 记录每一轮归集到的工具结果，按轮次先后排列。
 ///
-/// 每个工具结果写入一条工具消息，所以这里的顺序就是 Loop 归集结果的顺序。运行被中断
-/// 时没有下一次模型请求，工具结果仍然写入会话。
-fn session_tool_results(sessions: &loop_services::RecordingSessions) -> Vec<String> {
-    sessions
-        .appended()
-        .iter()
-        .filter(|message| message.role == context_management_contracts::session::MessageRole::Tool)
-        .filter_map(|message| match message.content.as_slice() {
-            [context_management_contracts::session::MessageBlock::ToolResult { content, .. }] => {
-                content.as_str().map(str::to_owned)
-            }
-            _ => None,
+/// 工具结果写在 `LoopPayload.turn.tool_results` 里，运行报告不携带它；结算钩子在轮次
+/// 结算之前运行，可以从那里读到本轮的结果。
+#[derive(Clone, Default)]
+struct TurnResults(Arc<Mutex<Vec<Vec<ToolResult>>>>);
+
+impl TurnResults {
+    /// 按轮次先后返回每一轮的工具结果。
+    fn turns(&self) -> Vec<Vec<ToolResult>> {
+        self.0.lock().unwrap().clone()
+    }
+}
+
+impl LoopExtension for TurnResults {
+    fn finalize<'a>(&'a self, ctx: &'a mut LoopContext) -> HookFuture<'a, ()> {
+        Box::pin(async move {
+            self.0
+                .lock()
+                .unwrap()
+                .push(ctx.payload.turn.tool_results.clone());
+            Ok(())
         })
-        .collect()
+    }
+}
+
+/// 一次直接运行的 Loop 引擎：在独立任务里运行，供测试在运行期间观察和放行。
+struct RunningLoop {
+    /// 运行中的任务的句柄；等待它得到运行报告。
+    task: tokio::task::JoinHandle<LoopReport>,
+    /// 记录每一轮工具结果的扩展。
+    results: TurnResults,
+}
+
+impl RunningLoop {
+    /// 返回记录每一轮工具结果的扩展。
+    fn results(&self) -> TurnResults {
+        self.results.clone()
+    }
+
+    /// 等待运行结束，返回运行报告。
+    async fn report(self) -> LoopReport {
+        self.task.await.unwrap()
+    }
+}
+
+/// 用 Loop 引擎创建句柄并在独立任务里开始运行。
+///
+/// 运行的输入是 [`input`]。引擎会注册一个记录每轮工具结果的扩展，测试通过返回值的
+/// `results` 读取它们。
+fn start(engine: LoopEngine) -> (Arc<DefaultLoopHandle>, RunningLoop) {
+    let results = TurnResults::default();
+    let handle = Arc::new(
+        engine
+            .with_extension(Arc::new(results.clone()))
+            .create(input())
+            .unwrap(),
+    );
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
+    (handle, RunningLoop { task, results })
 }
 
 /// 等到条件成立；超过 [`WAIT`] 让测试失败，避免测试挂住。
@@ -311,11 +353,6 @@ async fn run_report(
     }
 }
 
-/// 请求中断会话当前的活动运行。
-async fn abort(runtime: &ServiceLease<AgentRuntimeService>) {
-    runtime.api.abort(&"s".into()).await.unwrap();
-}
-
 /// SDV for `LoopEngine::tool_execution`
 ///
 /// # Brief
@@ -325,12 +362,12 @@ async fn abort(runtime: &ServiceLease<AgentRuntimeService>) {
 #[tokio::test]
 async fn sdv_parallel_batch_starts_the_second_call_before_the_first_returns() {
     let seen = SeenResults::default();
-    let (_host, runtime, fake, _sessions) = runtime_with_tools(tool_then_answer(
-        vec![("a", "fast"), ("b", "fast")],
-        seen.clone(),
-    ))
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
+    )
     .await;
-    let submission = submit(&runtime).await;
+    let (_handle, running) = start(engine);
 
     wait_started(&fake, 2).await;
     assert_eq!(
@@ -346,12 +383,15 @@ async fn sdv_parallel_batch_starts_the_second_call_before_the_first_returns() {
 
     fake.release("a");
     fake.release("b");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(
-        seen.requests()[1],
-        ["fast:a", "fast:b"],
-        "results reach the next request in call order"
+        results.turns()[0],
+        [
+            ToolResult::Completed("fast:a".into()),
+            ToolResult::Completed("fast:b".into())
+        ]
     );
 }
 
@@ -513,12 +553,12 @@ fn mixed_block(id: &str, exclusive: bool) -> ContentBlock {
 #[tokio::test]
 async fn sdv_parallel_results_are_collected_in_call_order() {
     let seen = SeenResults::default();
-    let (_host, runtime, fake, _sessions) = runtime_with_tools(tool_then_answer(
-        vec![("a", "fast"), ("b", "fast")],
-        seen.clone(),
-    ))
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
+    )
     .await;
-    let submission = submit(&runtime).await;
+    let (_handle, running) = start(engine);
 
     wait_started(&fake, 2).await;
     fake.release("b");
@@ -531,11 +571,15 @@ async fn sdv_parallel_results_are_collected_in_call_order() {
     );
 
     fake.release("a");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(
-        seen.requests()[1],
-        ["fast:a", "fast:b"],
+        results.turns()[0],
+        [
+            ToolResult::Completed("fast:a".into()),
+            ToolResult::Completed("fast:b".into())
+        ],
         "results follow call order even though the second call returned first"
     );
 }
@@ -544,22 +588,27 @@ async fn sdv_parallel_results_are_collected_in_call_order() {
 ///
 /// # Brief
 /// 1. 模型返回一个调用，第二次请求返回最终答复。
-/// 2. 确认运行完成，结果正确，工具调用用量为 1。
+/// 2. 确认运行完成，第一轮的工具结果是这个调用的结果，工具调用用量为 1。
 #[tokio::test]
 async fn sdv_single_call_runs_and_returns_its_result() {
     let seen = SeenResults::default();
-    let (_host, runtime, fake, _sessions) =
-        runtime_with_tools(tool_then_answer(vec![("a", "fast")], seen.clone())).await;
-    let submission = submit(&runtime).await;
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "fast")], seen.clone()),
+    )
+    .await;
+    let (_handle, running) = start(engine);
 
     wait_started(&fake, 1).await;
     fake.release("a");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(seen.requests()[1], ["fast:a"]);
+    assert_eq!(results.turns()[0], [ToolResult::Completed("fast:a".into())]);
     assert_eq!(report.usage.tool_calls, 1);
     assert_eq!(
-        report.turn_count, 2,
+        report.turns.len(),
+        2,
         "the run continues with a second request"
     );
 }
@@ -572,32 +621,36 @@ async fn sdv_single_call_runs_and_returns_its_result() {
 #[tokio::test]
 async fn sdv_a_failed_call_does_not_affect_the_others() {
     let seen = SeenResults::default();
-    let (_host, runtime, fake, _sessions) = runtime_with_tools(tool_then_answer(
-        vec![("a", "fast"), ("b", "fast")],
-        seen.clone(),
-    ))
-    .await;
+    let fake = FakeToolRuntime::new();
     fake.fail_call("a", "boom");
-    let submission = submit(&runtime).await;
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        fake,
+        tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen),
+    )
+    .await;
+    let (_handle, running) = start(engine);
 
     wait_started(&fake, 2).await;
     fake.release("a");
     fake.release("b");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        results.turns()[0],
+        [
+            ToolResult::Failed("tool execution failed: boom".into()),
+            ToolResult::Completed("fast:b".into())
+        ]
+    );
     assert!(
-        report.errors.is_empty(),
-        "a failed tool call is a tool result, not a run error"
+        report.turns[0].errors.is_empty(),
+        "a failed tool call is a tool result, not a turn error"
     );
     assert_eq!(
-        report.turn_count, 2,
+        report.turns.len(),
+        2,
         "the run continues after a failed call"
-    );
-    // 失败说明是工具运行时错误的完整文字：契约里 `Execution` 错误的说明带固定前缀，
-    // Loop 原样保留它，与改动前相同。
-    assert_eq!(
-        seen.requests()[1],
-        ["tool execution failed: boom", "fast:b"]
     );
 }
 
@@ -609,13 +662,14 @@ async fn sdv_a_failed_call_does_not_affect_the_others() {
 #[tokio::test]
 async fn sdv_a_call_rejected_during_preparation_keeps_its_slot() {
     let seen = SeenResults::default();
-    let (_host, runtime, fake, _sessions) = runtime_with_tools(tool_then_answer(
-        vec![("a", "fast"), ("b", "fast")],
-        seen.clone(),
-    ))
-    .await;
+    let fake = FakeToolRuntime::new();
     fake.reject_during_preparation("a", "denied by the test");
-    let submission = submit(&runtime).await;
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        fake,
+        tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen),
+    )
+    .await;
+    let (_handle, running) = start(engine);
 
     wait_started(&fake, 1).await;
     assert_eq!(
@@ -624,13 +678,20 @@ async fn sdv_a_call_rejected_during_preparation_keeps_its_slot() {
         "a call rejected during preparation never runs"
     );
     fake.release("b");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert!(
-        report.errors.is_empty(),
-        "a rejected tool call is a tool result, not a run error"
+    assert_eq!(
+        results.turns()[0],
+        [
+            ToolResult::Rejected("denied by the test".into()),
+            ToolResult::Completed("fast:b".into())
+        ]
     );
-    assert_eq!(seen.requests()[1], ["denied by the test", "fast:b"]);
+    assert!(
+        report.turns[0].errors.is_empty(),
+        "a rejected tool call is a tool result, not a turn error"
+    );
 }
 
 /// SDV for `LoopEngine::tool_execution`
@@ -642,12 +703,15 @@ async fn sdv_a_call_rejected_during_preparation_keeps_its_slot() {
 #[tokio::test]
 async fn sdv_abort_during_a_parallel_batch_answers_every_call() {
     let seen = SeenResults::default();
-    let (_host, runtime, fake, sessions) = runtime_with_tools(tool_then_answer(
-        vec![("a", "fast"), ("b", "fast"), ("c", "fast")],
-        seen.clone(),
-    ))
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(
+            vec![("a", "fast"), ("b", "fast"), ("c", "fast")],
+            seen.clone(),
+        ),
+    )
     .await;
-    let submission = submit(&runtime).await;
+    let (handle, running) = start(engine);
 
     wait_started(&fake, 3).await;
     fake.release("b");
@@ -658,15 +722,19 @@ async fn sdv_abort_during_a_parallel_batch_answers_every_call() {
         "the second call has returned on its own"
     );
 
-    abort(&runtime).await;
+    handle.abort();
     fake.release("a");
     fake.release("c");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
-    // 被中断的运行没有下一次模型请求，结果从会话里读取。
     assert_eq!(
-        session_tool_results(&sessions),
-        [CANCELLED, "fast:b", CANCELLED],
+        results.turns()[0],
+        [
+            ToolResult::Cancelled,
+            ToolResult::Completed("fast:b".into()),
+            ToolResult::Cancelled,
+        ],
         "the returned call keeps its result and the others are cancelled, in call order"
     );
 }
@@ -675,21 +743,25 @@ async fn sdv_abort_during_a_parallel_batch_answers_every_call() {
 ///
 /// # Brief
 /// 1. 模型返回三个必须独占执行的调用；第一个调用执行期间中断运行，再放行它。
-/// 2. 确认运行结果为已中断，三个调用都是已取消，只有第一个调用开始过。
+/// 2. 确认运行结果为已中断，三个调用都是已取消，只有第一个调用开始过、准备过。
 #[tokio::test]
 async fn sdv_abort_during_a_sequential_batch_answers_every_call() {
     let seen = SeenResults::default();
-    let (_host, runtime, fake, sessions) = runtime_with_tools(tool_then_answer(
-        vec![("a", "solo"), ("b", "solo"), ("c", "solo")],
-        seen.clone(),
-    ))
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(
+            vec![("a", "solo"), ("b", "solo"), ("c", "solo")],
+            seen.clone(),
+        ),
+    )
     .await;
-    let submission = submit(&runtime).await;
+    let (handle, running) = start(engine);
 
     wait_started(&fake, 1).await;
-    abort(&runtime).await;
+    handle.abort();
     fake.release("a");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(
         fake.started_ids(),
@@ -702,8 +774,12 @@ async fn sdv_abort_during_a_sequential_batch_answers_every_call() {
         "a call that was not prepared yet is not prepared after the run is cancelled"
     );
     assert_eq!(
-        session_tool_results(&sessions),
-        [CANCELLED, CANCELLED, CANCELLED],
+        results.turns()[0],
+        [
+            ToolResult::Cancelled,
+            ToolResult::Cancelled,
+            ToolResult::Cancelled
+        ],
         "every call of the batch has a result"
     );
 }
@@ -720,12 +796,12 @@ async fn sdv_abort_after_preparation_cancels_prepared_calls_without_running_them
     // 第二个调用的准备停在返回之前，整批因此停在“两个调用都已准备好”。
     let fake = FakeToolRuntime::new();
     fake.hold_preparation("b");
-    let (_host, runtime, fake, sessions) = runtime_with(
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
         fake,
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
-    let submission = submit(&runtime).await;
+    let (handle, running) = start(engine);
 
     wait_for(|| fake.prepared_ids().len() >= 2).await;
     assert_eq!(
@@ -733,10 +809,11 @@ async fn sdv_abort_after_preparation_cancels_prepared_calls_without_running_them
         Vec::<String>::new(),
         "no call body runs while the batch is still being prepared"
     );
-    abort(&runtime).await;
+    handle.abort();
     fake.resume_preparation("b");
 
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(
         fake.started_ids(),
@@ -744,8 +821,8 @@ async fn sdv_abort_after_preparation_cancels_prepared_calls_without_running_them
         "prepared calls do not run their bodies once the run is cancelled"
     );
     assert_eq!(
-        session_tool_results(&sessions),
-        [CANCELLED, CANCELLED],
+        results.turns()[0],
+        [ToolResult::Cancelled, ToolResult::Cancelled],
         "every prepared call is cancelled"
     );
 }
@@ -937,29 +1014,36 @@ async fn sdv_tool_call_counts_follow_the_number_of_calls() {
 async fn sdv_without_tool_authority_every_call_is_rejected() {
     let seen = SeenResults::default();
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
     publish_model(
         &host,
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
-    let context = host.context();
-    context.plugin(AgentRuntimePlugin, None).await.unwrap();
-    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let (plugin_ctx, _fiber) = loop_services::loop_context(
+        &host,
+        InjectSpec::none().require::<model_access_contracts::services::LlmRuntimeService>(),
+    )
+    .await;
+    // 不绑定工具权限域：Loop 不访问工具运行时，每个调用都按不支持的工具拒绝。
+    let engine = LoopEngine::new().with_plugin_ctx(plugin_ctx);
+    let (_handle, running) = start(engine);
 
-    let submission = submit(&runtime).await;
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert!(
-        report.errors.is_empty(),
-        "a rejected call is a tool result, not a run error"
-    );
-    assert_eq!(report.usage.tool_calls, 2);
     assert_eq!(
-        seen.requests()[1],
-        ["unsupported tool", "unsupported tool"],
+        results.turns()[0],
+        [
+            ToolResult::Rejected("unsupported tool".into()),
+            ToolResult::Rejected("unsupported tool".into())
+        ],
         "every call is rejected in call order"
     );
+    assert!(
+        report.turns[0].errors.is_empty(),
+        "a rejected call is a tool result, not a turn error"
+    );
+    assert_eq!(report.usage.tool_calls, 2);
 }
 
 /// SDV for `LoopEngine::tool_execution`
@@ -972,22 +1056,27 @@ async fn sdv_an_unavailable_runtime_answers_every_call_as_unavailable() {
     let seen = SeenResults::default();
     let fake = FakeToolRuntime::new();
     fake.fail_preparation();
-    let (_host, runtime, _fake, _sessions) = runtime_with(
+    let (_host, engine, _fake, _sessions, _fiber) = engine_with_tools(
         fake,
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
-    let submission = submit(&runtime).await;
+    let (_handle, running) = start(engine);
 
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert!(
-        report.errors.is_empty(),
-        "an unavailable tool runtime answers each call, it does not fail the run"
-    );
     assert_eq!(
-        seen.requests()[1],
-        ["tool runtime is unavailable", "tool runtime is unavailable"]
+        results.turns()[0],
+        [
+            ToolResult::Failed("tool runtime is unavailable".into()),
+            ToolResult::Failed("tool runtime is unavailable".into())
+        ],
+        "every call is answered as unavailable, in call order"
+    );
+    assert!(
+        report.turns[0].errors.is_empty(),
+        "an unavailable tool runtime answers each call, it does not fail the run"
     );
 }
 
@@ -1001,12 +1090,12 @@ async fn sdv_a_failed_mode_query_keeps_the_batch_sequential_and_still_runs_the_c
     let seen = SeenResults::default();
     let fake = FakeToolRuntime::new();
     fake.fail_mode_query();
-    let (_host, runtime, fake, _sessions) = runtime_with(
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
         fake,
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
-    let submission = submit(&runtime).await;
+    let (_handle, running) = start(engine);
 
     wait_started(&fake, 1).await;
     assert_eq!(
@@ -1017,11 +1106,15 @@ async fn sdv_a_failed_mode_query_keeps_the_batch_sequential_and_still_runs_the_c
     fake.release("a");
     wait_started(&fake, 2).await;
     fake.release("b");
-    let report = run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(
-        seen.requests()[1],
-        ["fast:a", "fast:b"],
+        results.turns()[0],
+        [
+            ToolResult::Completed("fast:a".into()),
+            ToolResult::Completed("fast:b".into())
+        ],
         "the call keeps its own preparation and returns its own result"
     );
 }
@@ -1039,26 +1132,28 @@ async fn sdv_a_call_cancelled_before_it_starts_is_reported_as_cancelled() {
     // 第二个调用的准备停在返回之前；整批因此停在“第一个已准备好，第二个准备中”。
     let fake = FakeToolRuntime::new();
     fake.hold_preparation("b");
-    let (_host, runtime, fake, sessions) = runtime_with(
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
         fake,
         tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
     )
     .await;
-    let submission = submit(&runtime).await;
+    let (handle, running) = start(engine);
 
     wait_for(|| fake.prepared_ids().len() >= 2).await;
-    abort(&runtime).await;
+    handle.abort();
     fake.resume_preparation("b");
-    run_report(&runtime, submission).await;
+    let results = running.results();
+    let report = running.report().await;
 
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(
         fake.started_ids(),
         Vec::<String>::new(),
         "no call body runs once the run is cancelled"
     );
     assert_eq!(
-        session_tool_results(&sessions),
-        [CANCELLED, CANCELLED],
+        results.turns()[0],
+        [ToolResult::Cancelled, ToolResult::Cancelled],
         "a call that the tool runtime reports as cancelled before it started is cancelled, not rejected"
     );
 }
