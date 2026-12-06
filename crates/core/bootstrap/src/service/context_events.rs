@@ -57,11 +57,40 @@ pub(crate) fn session_info(session_id: &str, facts: &SessionFacts, title: &str) 
     })
 }
 
-/// `message.created` 与 `message.removed` 的 `info`：消息角色与消息本体。
+/// `message.created` 与 `message.removed` 的 `info`。
 ///
-/// 结构是 `{ type, message }`：`type` 是角色，`message` 是进入视图的那条消息，`content` 按块
-/// 展开成带类型标签的数组。system 角色没有对应的线上结构，返回 `None`。
-pub(crate) fn message_info(message: &Message) -> Option<Value> {
+/// 结构与 SDK 契约里的 `UserMessage` / `AssistantMessage` 一致：`id`、`sessionID`、`role` 直接放在
+/// `info` 里。助手消息的 `parentID` 是它所回复的用户消息，客户端据此把回复归到对应的一轮；拿不到
+/// 父消息时为 `null`。system 角色没有对应的线上结构，返回 `None`。
+pub(crate) fn message_info(
+    message: &Message,
+    session_id: &str,
+    parent_id: Option<&str>,
+) -> Option<Value> {
+    let role = match message.role {
+        MessageRole::System => return None,
+        MessageRole::User => "user",
+        // 工具结果是模型下一轮回复的输入：SDK 契约把它作为用户消息，客户端据它的 ID 认定后续回复的归属。
+        MessageRole::Tool => "user",
+        MessageRole::Assistant => "assistant",
+    };
+    Some(json!({
+        "id": message.id.0,
+        "sessionID": session_id,
+        "role": role,
+        "time": { "created": now_ms() },
+        "parentID": parent_id,
+        "modelID": "",
+        "providerID": "",
+        "agent": "",
+    }))
+}
+
+/// `message.updated` 的 `info`：结构是 `{ type, message }`，`message` 带上这条消息的完整内容。
+///
+/// 客户端先靠 `message.created` 认定回复属于哪一轮，再从这条事件里取到回复正文。system 角色没有
+/// 对应的线上结构，返回 `None`。
+pub(crate) fn message_body_info(message: &Message) -> Option<Value> {
     let role = match message.role {
         MessageRole::System => return None,
         MessageRole::User => "user",
@@ -103,8 +132,6 @@ pub(crate) fn message_info(message: &Message) -> Option<Value> {
             "type": "message",
             "role": role,
             "content": content,
-            "model": message.model_response_id,
-            "stop_reason": message.stop_reason,
         },
     }))
 }
