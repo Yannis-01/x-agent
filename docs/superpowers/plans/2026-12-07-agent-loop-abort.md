@@ -842,7 +842,7 @@ async fn an_abort_during_model_generation_writes_only_the_interruption_notice() 
             .create(input())
             .unwrap(),
     );
-    let running: Arc<dyn LoopHandle> = Arc::clone(&handle);
+    let running = Arc::clone(&handle);
     let task = tokio::spawn(async move { running.run().await });
     started.notified().await;
     assert_eq!(handle.abort(), AbortResult::Accepted);
@@ -1141,7 +1141,7 @@ async fn an_interruption_notice_that_exceeds_the_time_limit_is_reported() {
             .create(input())
             .unwrap(),
     );
-    let running: Arc<dyn LoopHandle> = Arc::clone(&handle);
+    let running = Arc::clone(&handle);
     let task = tokio::spawn(async move { running.run().await });
     started.notified().await;
     sessions.delay_appends(std::time::Duration::from_secs(10));
