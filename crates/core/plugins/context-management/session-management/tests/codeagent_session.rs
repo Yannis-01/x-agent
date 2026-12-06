@@ -925,6 +925,49 @@ async fn rewind_removes_the_anchor_and_everything_after() {
     assert_eq!(reach.last().unwrap()["parent_uuid"], reach[0]["uuid"]);
 }
 
+/// 一次模型回复的每个内容块各写一行、共用同一个消息标识：按标识删除这一条消息时，它的每一行
+/// 都要一起删掉，不能只删第一行。
+#[tokio::test]
+async fn deleting_a_message_removes_every_row_that_shares_its_id() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "a").await;
+    // 同一条回复的两块：同一个消息标识，各占一行。
+    for content in [
+        vec![MessageBlock::Thinking("想".into())],
+        vec![MessageBlock::Text("答".into())],
+    ] {
+        h.session
+            .append_message(
+                &sid,
+                Message {
+                    id: MessageId("reply".into()),
+                    role: MessageRole::Assistant,
+                    content,
+                    ..user_message("", "")
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    append(&h, &sid, "b").await;
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "reply", "reply", "b"]
+    );
+
+    h.session
+        .delete_message(&sid, single("reply"), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "b"]
+    );
+}
+
 #[tokio::test]
 async fn concurrent_appends_with_expected_revision_serialize_per_session() {
     let h = harness();

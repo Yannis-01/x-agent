@@ -59,6 +59,14 @@ impl MessageLog {
         self.view.iter().position(|message| &message.id == id)
     }
 
+    /// 消息在当前视图里最后一次出现的下标；视图里没有该消息时为 `None`。
+    ///
+    /// 一次模型回复的每个内容块各写入一条消息、共用同一个消息标识，所以同一条消息在视图里
+    /// 可能是连续的多行。按标识定位一整条消息时，起点取 [`Self::position`]、终点取这里。
+    pub fn last_position(&self, id: &MessageId) -> Option<usize> {
+        self.view.iter().rposition(|message| &message.id == id)
+    }
+
     /// 应用一次操作并返回新修订号。调用方须先用 [`Self::position`] 校验下标。
     ///
     /// # Panics
