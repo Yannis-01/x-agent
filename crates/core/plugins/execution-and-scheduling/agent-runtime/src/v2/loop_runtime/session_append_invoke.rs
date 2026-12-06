@@ -72,9 +72,7 @@ impl LoopEngine {
             return;
         };
         ctx.interruption_notice_written = true;
-        if let Err(error) =
-            append_message(&sessions, &ctx.input.session_id, interruption_message()).await
-        {
+        if let Err(error) = append_settling(ctx, &sessions, interruption_message()).await {
             let message = format!("the interruption notice was not written: {error}");
             ctx.record_error(
                 ErrorPhase::Finalize,
@@ -82,6 +80,32 @@ impl LoopEngine {
                 message,
             );
         }
+    }
+}
+
+/// 结算写入超过时限时的错误说明；调用方在前面加上是哪一条写入没有写成。
+const SETTLEMENT_TIMEOUT_ERROR: &str = "the settlement writes exceeded their time limit of 3s";
+
+/// 把一条消息写入会话；运行被取消后只允许用到结算时限的剩余时间。
+///
+/// 没有被取消的运行不受时限约束。被取消后，超过剩余时间的写入按失败返回：
+/// 这条写入不会完成，调用方按写入失败处理。
+async fn append_settling(
+    ctx: &mut LoopContext,
+    sessions: &ServiceRef<SessionService>,
+    message: Message,
+) -> Result<(), String> {
+    let Some(left) = ctx.settle_budget() else {
+        return append_message(sessions, &ctx.input.session_id, message).await;
+    };
+    match tokio::time::timeout(
+        left,
+        append_message(sessions, &ctx.input.session_id, message),
+    )
+    .await
+    {
+        Ok(result) => result,
+        Err(_) => Err(SETTLEMENT_TIMEOUT_ERROR.to_owned()),
     }
 }
 
@@ -149,11 +173,12 @@ pub(super) async fn append_completed_block(
 
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
 ///
-/// 没有会话服务时什么也不做。写入失败立即返回，已经写入的结果不回滚；
+/// 没有会话服务时什么也不做。运行被取消后，写入受结算时限约束（见 [`append_settling`]）；
+/// 时限用完时后面的结果不再写入。写入失败立即返回，已经写入的结果不回滚；
 /// 返回的错误说明里带上出错的工具调用 ID。
 pub(super) async fn append_tool_results(
+    ctx: &mut LoopContext,
     sessions: Option<&ServiceRef<SessionService>>,
-    session_id: &SessionId,
     calls: &[ContentBlock],
     results: &[ToolResult],
 ) -> Result<(), String> {
@@ -164,7 +189,7 @@ pub(super) async fn append_tool_results(
         let ContentBlock::ToolUse { id, .. } = call else {
             unreachable!("tool calls only contain ToolUse blocks");
         };
-        append_message(sessions, session_id, tool_result_message(id, result))
+        append_settling(ctx, sessions, tool_result_message(id, result))
             .await
             .map_err(|error| format!("tool result {id} was not written: {error}"))?;
     }

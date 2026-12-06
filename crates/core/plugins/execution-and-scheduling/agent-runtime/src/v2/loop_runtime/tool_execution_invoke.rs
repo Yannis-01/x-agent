@@ -33,14 +33,11 @@ impl LoopEngine {
             return Ok(());
         };
         let sessions = session_service(plugin_ctx)?;
-        append_tool_results(
-            sessions.as_ref(),
-            &ctx.input.session_id,
-            &ctx.current_turn.tool_calls,
-            &ctx.payload.turn.tool_results,
-        )
-        .await
-        .map_err(|error| (LoopErrorReason::HandlerFailed, error))
+        let calls = ctx.current_turn.tool_calls.clone();
+        let results = ctx.payload.turn.tool_results.clone();
+        append_tool_results(ctx, sessions.as_ref(), &calls, &results)
+            .await
+            .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
 
     /// 一个工具调用有了结果时更新它的内容块：客户端在模型输出工具调用时只收到运行中

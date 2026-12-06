@@ -787,3 +787,37 @@ fn tool_then_wait(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi + 'st
         }))
     })
 }
+
+/// 终止说明的写入超过结算时限：记一条结算阶段的错误，运行仍然以被中断结束。
+#[tokio::test]
+async fn an_interruption_notice_that_exceeds_the_time_limit_is_reported() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (plugin_ctx, sessions) = loop_with_sessions(waiting_model(started.clone())).await;
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap(),
+    );
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
+    started.notified().await;
+    sessions.delay_appends(std::time::Duration::from_secs(10));
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    let report = tokio::time::timeout(std::time::Duration::from_secs(8), task)
+        .await
+        .expect("the loop did not give up on the interruption notice")
+        .unwrap();
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    // 模型生成期间被中止：被取消的模型请求本身记一条错误，终止说明的写入另记一条。
+    assert_eq!(report.errors.len(), 2);
+    assert_eq!(report.errors[0].phase, ErrorPhase::ModelRequest);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::Cancelled);
+    assert_eq!(report.errors[1].phase, ErrorPhase::Finalize);
+    assert_eq!(report.errors[1].reason, LoopErrorReason::HandlerFailed);
+    assert!(report.errors[1].message.contains("interruption notice"));
+    assert!(report.errors[1].message.contains("time limit"));
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(outline, ["User:text"], "only the user input was written");
+}

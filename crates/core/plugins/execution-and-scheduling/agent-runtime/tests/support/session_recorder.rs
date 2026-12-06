@@ -28,6 +28,8 @@ struct RecordingState {
     written: AtomicUsize,
     /// 写满这么多条之后拒绝追加。
     limit: AtomicUsize,
+    /// 每次追加之前先等待这么久；为零时不等待。
+    delay: std::sync::Mutex<std::time::Duration>,
 }
 
 impl Default for RecordingSessions {
@@ -38,6 +40,7 @@ impl Default for RecordingSessions {
                 refusing: AtomicBool::new(false),
                 written: AtomicUsize::new(0),
                 limit: AtomicUsize::new(NO_LIMIT),
+                delay: std::sync::Mutex::new(std::time::Duration::ZERO),
             }),
         }
     }
@@ -58,6 +61,11 @@ impl RecordingSessions {
     pub fn refuse_appends_after(&self, written: usize) {
         self.state.limit.store(written, Ordering::SeqCst);
     }
+
+    /// 让之后的每次追加先等待 `delay`，用于检验写入超过时限时的结算。
+    pub fn delay_appends(&self, delay: std::time::Duration) {
+        *self.state.delay.lock().unwrap() = delay;
+    }
 }
 
 /// 替身拒绝追加时返回的错误说明。
@@ -71,6 +79,10 @@ impl SessionApi for RecordingSessions {
         _: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, AppendMessageError>> {
         Box::pin(async move {
+            let delay = *self.state.delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let written = self.state.written.load(Ordering::SeqCst);
             let over_limit = written >= self.state.limit.load(Ordering::SeqCst);
             if self.state.refusing.load(Ordering::SeqCst) || over_limit {

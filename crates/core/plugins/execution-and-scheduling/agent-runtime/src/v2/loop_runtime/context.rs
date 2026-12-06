@@ -9,6 +9,9 @@ use std::sync::{Arc, Mutex};
 
 use super::part_events_invoke::ToolPartLocation;
 
+/// 中止之后结算写入（补写的工具结果和终止说明）的总时限，从第一次结算写入开始计时。
+pub(super) const SETTLEMENT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// 本轮摘要及阶段之间传递的内部数据。
 #[derive(Default)]
 pub(super) struct CurrentTurn {
@@ -45,6 +48,8 @@ pub struct LoopContext {
     pub(super) tool_parts: BTreeMap<String, ToolPartLocation>,
     /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
     pub payload: LoopPayload,
+    /// 中止后结算写入的截止时刻；第一次结算写入时确定，之后的写入共用它。
+    settle_deadline: Option<std::time::Instant>,
 }
 impl LoopContext {
     /// 为一次运行创建上下文；停止状态由句柄提供，句柄和引擎共享同一个对象。
@@ -71,6 +76,7 @@ impl LoopContext {
             model_history: Vec::new(),
             tool_parts: BTreeMap::new(),
             payload,
+            settle_deadline: None,
             current_turn: CurrentTurn::default(),
             stop,
             usage_unknown: false,
@@ -152,6 +158,18 @@ impl LoopContext {
     /// 向停止状态登记一个停止原因；已有停止原因时保留先登记的那个。
     pub(super) fn stop(&mut self, reason: StopReason) {
         self.stop.lock().unwrap().stop(reason);
+    }
+    /// 返回结算写入剩余的时间；运行没有被取消时返回 `None`，写入不受时限约束。
+    ///
+    /// 时限从第一次结算写入开始计时，之后的写入共用同一个截止时刻；超过之后返回零。
+    pub(super) fn settle_budget(&mut self) -> Option<std::time::Duration> {
+        if !self.is_cancelled() {
+            return None;
+        }
+        let deadline = *self
+            .settle_deadline
+            .get_or_insert_with(|| std::time::Instant::now() + SETTLEMENT_TIMEOUT);
+        Some(deadline.saturating_duration_since(std::time::Instant::now()))
     }
     /// 检查是否允许开启下一轮；达到轮数或续推次数上限时登记对应的停止原因。
     pub(super) fn allow_turn(&mut self) -> bool {
@@ -272,3 +290,7 @@ impl LoopContext {
         });
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/loop_runtime/context.rs"]
+mod context_tests;

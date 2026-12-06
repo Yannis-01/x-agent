@@ -1,5 +1,7 @@
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopInput, LoopLimits, Prompt, ToolResult,
+};
 use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 
 /// 写入会话时带上的消息标识，与内容块事件里的 `messageID` 相同。
@@ -170,8 +172,21 @@ fn results_without_text_use_a_fixed_description() {
 async fn tool_results_are_not_written_without_a_session_service() {
     let calls = [tool_use("call_1")];
     let results = [ToolResult::Completed("first".into())];
+    let mut ctx = LoopContext::for_test(
+        LoopInput {
+            runtime_id: "runtime".into(),
+            session_id: "session".into(),
+            agent_instance_id: "instance".into(),
+            submission_id: "submission".into(),
+            run_id: "run".into(),
+            prompt: Prompt::text("test"),
+            agent_context: Default::default(),
+            cancellation: Default::default(),
+        },
+        LoopLimits::default(),
+    );
 
-    append_tool_results(None, &SessionId::new("s"), &calls, &results)
+    append_tool_results(&mut ctx, None, &calls, &results)
         .await
         .expect("没有会话服务时不写入，也不算失败");
 }

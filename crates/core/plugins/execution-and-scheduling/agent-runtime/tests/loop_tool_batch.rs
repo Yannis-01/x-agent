@@ -1555,3 +1555,59 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
         Some(&serde_json::json!("user"))
     );
 }
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回一个独占调用；它开始执行后让会话的每次写入都等待 10 秒，再中止运行。
+/// 2. 确认补写的工具结果和终止说明都在 3 秒的结算时限处放弃，各记一条错误，运行仍然以被中断结束。
+#[tokio::test]
+async fn sdv_settlement_writes_that_exceed_the_time_limit_are_reported() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "solo")], seen),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    // 此后的每次写入都要等 10 秒，超过结算写入的 3 秒时限。
+    sessions.delay_appends(std::time::Duration::from_secs(10));
+    handle.abort();
+    let started = std::time::Instant::now();
+    let report = tokio::time::timeout(WAIT, running.report())
+        .await
+        .expect("the loop did not give up on the settlement writes");
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the settlement writes are bounded by one time limit: {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert_eq!(
+        report.errors.len(),
+        2,
+        "one error per settlement write that was given up"
+    );
+    assert_eq!(report.errors[0].phase, ErrorPhase::ToolExecution);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
+    assert!(
+        report.errors[0]
+            .message
+            .contains("tool result a was not written")
+    );
+    assert!(report.errors[0].message.contains("time limit"));
+    assert_eq!(report.errors[1].phase, ErrorPhase::Finalize);
+    assert_eq!(report.errors[1].reason, LoopErrorReason::HandlerFailed);
+    assert!(report.errors[1].message.contains("interruption notice"));
+    assert!(report.errors[1].message.contains("time limit"));
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        ["User:text", "Assistant:use:a"],
+        "neither the tool result nor the notice was written"
+    );
+}
