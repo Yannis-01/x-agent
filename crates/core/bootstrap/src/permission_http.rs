@@ -1,4 +1,4 @@
-//! SDK 权限接口的 HTTP 入口：待审批列表、回复审批，以及权限规则的查询、新增和删除。
+//! SDK 权限接口的 HTTP 入口：待审批列表、回复审批、审批风险解释，以及权限规则的查询、新增和删除。
 //! 请求和响应都使用 SDK 契约库定义的类型；业务由权限插件和审批插件完成。
 use crate::{ErrorResponse, ServerState, validation_response};
 use axum::{
@@ -16,24 +16,30 @@ use codeagent_plugin_permission::contracts::permission_rules::{
 };
 use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
 use codeagent_plugin_permission_approval::contracts::permission_approval::{
-    ListPendingPermissionsQuery, ManagePermissionApproval, PendingPermission, ReplyChoice,
-    ReplyPermission,
+    ExplainPermission, ListPendingPermissionsQuery, ManagePermissionApproval, PendingPermission,
+    PermissionExplanation, PermissionRisk, ReplyChoice, ReplyPermission,
 };
-use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
+    ExplainPermissionService, PermissionApprovalService,
+};
 use core_wire::requests::permission::{
-    PermissionListQuery, PermissionReplyPath, PermissionReplyRequest, PermissionReplyRequestReply,
-    PermissionRuleAddRequest, PermissionRuleAddRequestRuleBehavior, PermissionRuleAddRequestSource,
-    PermissionRuleDeleteRequest, PermissionRuleDeleteRequestRuleBehavior,
-    PermissionRuleDeleteRequestSource, PermissionRulesListQuery, PermissionRulesListQueryBehavior,
+    PermissionExplainPath, PermissionListQuery, PermissionReplyPath, PermissionReplyRequest,
+    PermissionReplyRequestReply, PermissionRuleAddRequest, PermissionRuleAddRequestRuleBehavior,
+    PermissionRuleAddRequestSource, PermissionRuleDeleteRequest,
+    PermissionRuleDeleteRequestRuleBehavior, PermissionRuleDeleteRequestSource,
+    PermissionRulesListQuery, PermissionRulesListQueryBehavior,
 };
 use core_wire::responses::permission::{
-    PermissionRequest, PermissionRuleAddResponse, PermissionRuleItem, PermissionRulesListResponse,
+    PermissionExplainData, PermissionExplainDataRisk, PermissionExplainResponse, PermissionRequest,
+    PermissionRuleAddResponse, PermissionRuleItem, PermissionRulesListResponse,
 };
 
 /// 审批插件对外发布的服务。
 pub(crate) type ApprovalService = PermissionApprovalService;
 /// 权限插件对外发布的规则编辑服务。
 pub(crate) type RuleEditor = EditPermissionRulesService;
+/// 审批插件对外发布的审批风险解释服务。
+pub(crate) type Explainer = ExplainPermissionService;
 
 #[cfg(test)]
 #[path = "../tests/unit/permission_http/tests.rs"]
@@ -48,6 +54,10 @@ pub(crate) const REPLY_PATHS: [&str; 2] = [
 ];
 /// 规则的查询、新增和删除：`permission.rules.*`，只在 v2 清单里。
 pub(crate) const RULES_PATH: &str = "/api/v2/permission/rules";
+/// 审批风险解释：`permission.explain`，只在 v2 清单里。
+pub(crate) const EXPLAIN_PATH: &str = "/api/v2/permission/{requestID}/explain";
+/// 解释没有生成时返回的原因。请求不存在、功能关闭和模型调用失败在插件里都表现为没有结果。
+pub(crate) const EXPLAIN_FAILED: &str = "permission explanation was not generated: the request does not exist, the feature is disabled, or the model call failed";
 
 /// 列出全部待审批请求。
 pub(crate) async fn list_permissions(
@@ -192,6 +202,51 @@ pub(crate) async fn delete_rule(
     }
 }
 
+/// 解释一条审批请求的风险；没有生成解释时按 SDK 的定义返回失败结果，而不是 HTTP 错误。
+pub(crate) async fn explain_permission(
+    State(state): State<ServerState>,
+    path: Result<Path<PermissionExplainPath>, PathRejection>,
+) -> Response {
+    let Ok(Path(path)) = path else {
+        return validation_response("invalid permission request id", None);
+    };
+    let Some(service) = state.permission_explainer() else {
+        return unavailable();
+    };
+    // 插件把请求不存在、功能关闭和模型调用失败都作为没有生成解释返回；返回错误时同样按未生成处理。
+    let explanation = service
+        .explain_permission(&path.request_id)
+        .await
+        .unwrap_or(None);
+    explain_response(explanation).into_response()
+}
+
+/// 把插件的解释结果转成 SDK 定义的响应。
+pub(crate) fn explain_response(
+    explanation: Option<PermissionExplanation>,
+) -> Json<PermissionExplainResponse> {
+    let Some(explanation) = explanation else {
+        return Json(PermissionExplainResponse {
+            success: false,
+            explanation: None,
+            error: Some(EXPLAIN_FAILED.to_owned()),
+        });
+    };
+    let risk = match explanation.risk {
+        PermissionRisk::Low => PermissionExplainDataRisk::Low,
+        PermissionRisk::Medium => PermissionExplainDataRisk::Medium,
+        PermissionRisk::High => PermissionExplainDataRisk::High,
+    };
+    Json(PermissionExplainResponse {
+        success: true,
+        explanation: Some(PermissionExplainData {
+            text: explanation.text,
+            risk,
+            risk_desc: explanation.risk_desc,
+        }),
+        error: None,
+    })
+}
 // 插件的出参和 SDK 的类型字段相同，转换时经过 JSON，保证返回的内容符合 SDK 的定义。
 fn pending_requests(
     pending: &[PendingPermission],

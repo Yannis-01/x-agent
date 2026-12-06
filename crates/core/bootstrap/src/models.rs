@@ -97,6 +97,7 @@ pub struct ServerState {
     // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
     permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
     rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
+    permission_explainer: Option<Arc<crate::permission_http::Explainer>>,
     notification_inbox: Option<Arc<crate::notifications::NotificationService>>,
     effect_ledger: Option<Arc<crate::side_effects::EffectLedgerService>>,
     session_deletion: Option<Arc<crate::session_deletion::SessionDeletionService>>,
@@ -167,6 +168,7 @@ impl ServerState {
             runtime_approval: None,
             permission_approval: None,
             rule_editor: None,
+            permission_explainer: None,
             notification_inbox: None,
             effect_ledger: None,
             session_deletion: None,
@@ -411,6 +413,18 @@ impl ServerState {
 
     pub(crate) fn rule_editor(&self) -> Option<&Arc<crate::permission_http::RuleEditor>> {
         self.rule_editor.as_ref()
+    }
+
+    pub(crate) fn permission_explainer(&self) -> Option<&Arc<crate::permission_http::Explainer>> {
+        self.permission_explainer.as_ref()
+    }
+
+    /// 登记审批插件发布的风险解释服务；插件没有发布时权限解释接口返回服务不可用。
+    pub(crate) fn bind_permission_explainer(
+        &mut self,
+        explainer: Option<Arc<crate::permission_http::Explainer>>,
+    ) {
+        self.permission_explainer = explainer;
     }
 
     pub(crate) fn bind_permission_services(

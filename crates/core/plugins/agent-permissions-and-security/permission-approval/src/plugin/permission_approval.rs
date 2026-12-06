@@ -280,14 +280,9 @@ impl Plugin for PermissionApprovalPlugin {
         )))
         .map_err(std::io::Error::other)?;
         // 审批风险解释：模型模块已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
-        if (ctx
-            .service_snapshot::<model_access_contracts::LlmRuntimeService>()
-            .is_ok()
-            || ctx
-                .service_snapshot::<model_access_contracts::services::ModelProviderService>()
-                .is_ok())
-            && let Some(settings) = config.settings_reader.clone()
-        {
+        // 模型服务在生成解释时才查找：服务端可能在审批插件启动后才挂载模型（例如 SDK 的 serve 模式），
+        // 这里不要求启动时已经存在；调用时找不到模型按生成失败处理。
+        if let Some(settings) = config.settings_reader.clone() {
             let context = ctx.context().clone();
             let completion = codeagent_plugin_permission::permission_evaluate::complete_model_text::share(
                 codeagent_plugin_permission::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(

@@ -147,7 +147,7 @@ evaluate_permission
 | permission.rules.list 查询规则 | 权限 | `EditPermissionRulesService::list_permission_rules` | 已实现 |
 | permission.rules.add 新增规则 | 权限 | `EditPermissionRulesService::add_permission_rule` | 已实现 |
 | permission.rules.delete 删除规则 | 权限 | `EditPermissionRulesService::delete_permission_rule` | 已实现 |
-| permission.explain 审批风险解释 | 审批 | `ExplainPermission` | 未实现，依赖模型服务的调用方式 |
+| permission.explain 审批风险解释（仅 v2） | 审批 | `ExplainPermissionService::explain_permission` | 已实现 |
 
 几条需要知道的行为：
 
@@ -156,6 +156,8 @@ evaluate_permission
 - **切换会话模式**：只传会话 ID；门控不通过时返回原来的模式，不返回错误。
 - **规则增删查**：`directory` 和 `workspace` 都是可选项；只读来源返回 400，规则不存在返回 404。配置模块没有提供写附加配置（`additionalSettings`）的入口，往它写规则时按不可写来源返回 400。
 - **工作目录的确定**：规格要求 `directory` 为空时取当前会话的工作目录，或用 `workspace` 反查。按工作空间 ID 反查目录目前没有来源，所以只传 `workspace`、不传 `directory` 的请求会返回 400，不会退回到别的目录。`directory` 和 `workspace` 都不传时使用默认工作目录；按当前会话取工作目录还没有来源，代码里标有 TODO。
+
+- **审批风险解释**：接口是 `GET /api/v2/permission/{requestID}/explain`，由配置项 `permissionExplainerEnabled` 控制是否启用。模型服务在生成解释时才查找，服务端在审批插件启动后才挂载模型也可以使用。请求不存在、功能关闭或模型调用失败时都返回 200 和 `success=false`，`error` 里是固定的说明；审批插件没有发布解释服务（不能读取配置）时返回 503。
 
 ### 错误与 HTTP 状态码
 
