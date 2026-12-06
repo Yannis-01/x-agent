@@ -505,6 +505,27 @@ trait ToolExecutionHandler: Send + Sync {
 
 没有 ToolCall 时仍执行 Tool Execution Phase，默认返回空结果。
 
+**调度方式。** 一个工具调用分两步：`prepare` 校验调用并交给 Tool Runtime，得到待执行的调用或已经确定的结果；`invoke` 执行一个待执行的调用。执行方式由 Tool Runtime 对每个调用给出的执行模式决定，Loop 只读取，不推断，也不提供按运行覆盖的配置。
+
+一轮里的多个调用作为一个批次判定如何执行：
+
+- 判定规则：已准备的调用里只要有一个必须独占执行，整批按模型给出的调用顺序逐个执行；全部都可以与其他调用同时执行时，整批同时执行。
+- 判定过程：先准备第一个调用。它必须独占执行时整批逐个执行，后面的调用轮到时才准备，前一个调用返回之后才开始准备下一个。否则把其余调用也准备出来再判定一次，后面出现的独占调用同样让整批改为逐个执行。
+- 串行批次不提前准备后面的调用：`prepare` 返回待执行的调用时，该调用已经在等待放行，等待时间计入它自己的 deadline。提前准备会让靠后的调用在轮到之前消耗时限。
+- 准备阶段就已经有结果的调用（工具不存在、被策略拒绝、准备时运行已取消）没有执行模式，不参与判定，它们的结果直接进入归集。
+- 查询执行模式出错时，该调用按必须独占执行处理，并沿用已有的准备凭据照常执行；Loop 不为它另外构造拒绝结果。
+
+**归集顺序。** 批次里每个调用按它在模型回复里的位置有一个结果槽位，结果都写进自己的槽位：准备阶段已有结果的调用写入该结果，待执行的调用写入 `invoke` 的结果。全部槽位都有结果之后，按槽位顺序取出。不论这一批如何执行、各调用以何种顺序完成，`tool_results` 的第 n 项都对应本轮第 n 个工具调用。
+
+**取消结算。** 运行在工具执行期间被取消时，本轮的每个调用都有结果，不遗漏：
+
+- 已经返回的调用保留它原来的结果。
+- 已经准备的调用仍然交给 Tool Runtime 执行，结果取自它的返回；Tool Runtime 在放行之前读取运行的取消令牌，已取消时工具体不会执行。丢弃一个已准备的调用等于请求取消，Loop 拿不到它的终态。
+- 逐个执行的批次里，取消之后还没有准备的调用不再准备，各记为 `Cancelled`。
+- 同时执行的批次在取消后继续等待尚未返回的调用，不提前放弃。
+
+工具调用计数在阶段结束时按模型给出的调用数量一次性累计，与执行方式、完成顺序和单个调用的结果无关。
+
 工具结果归集完成后，Loop 把本轮的每个工具结果写入会话：一个结果一条消息，角色为 `Tool`，内容是一个 `ToolResult` 块，`tool_use_id` 取对应 ToolCall 的 ID，写入顺序与调用顺序一致。写入规则见 [6.5 会话写入](#65-会话写入)。
 
 ### 6.5 会话写入
@@ -604,7 +625,7 @@ Waterfall 扩展链在实现上分为扩展本身和分发入口两部分：
 
 - `Context Assembly` 读取历史 Turn、Session 数据和扩展事实，生成本轮 `ModelContext`。
 - `Model Request` 构建 `ModelRequest`，调用 LLM 的全量或流式接口，保存模型响应和请求提交事实，并生成统一的 `ModelTurnResult`。
-- `Tool Execution` 接收已解析的 `ToolCall`，按策略串行或并发执行工具，再按原调用顺序归集 `ToolBatchResult`。
+- `Tool Execution` 接收已解析的 `ToolCall`，按 [6.4 Tool Execution](#64-tool-execution) 的判定规则决定这一批同时执行还是逐个执行，再按原调用顺序归集 `ToolBatchResult`。
 
 Handler 使用 `&mut LoopContext` 写入阶段产出。并发工具任务使用独立的 `ToolContext` 或局部结果，完成后由 Handler 在主 Loop 任务中归并。Handler 返回错误时，PhaseExecutor 记录错误，保留已经提交的事实，并继续执行后置扩展。
 
@@ -897,14 +918,16 @@ async fn run_turn(&self, ctx: &mut LoopContext) -> TurnReport {
 
 ## 12. 工具并发边界
 
-ToolExecutor 属于外部工具模块，Loop 只负责调用 ToolExecutionHandler。工具结果按原始 ToolCall 顺序归集，并区分 Completed、Failed、Rejected、Cancelled、Skipped 和 OutcomeUnknown。
+ToolExecutor 属于外部工具模块，Loop 只负责调用 ToolExecutionHandler。一个批次是同时执行还是逐个执行由 Tool Runtime 对每个调用给出的执行模式决定，判定规则见 [6.4 Tool Execution](#64-tool-execution)：有一个调用必须独占执行时整批逐个执行。工具结果按原始 ToolCall 顺序归集，并区分 Completed、Failed、Rejected、Cancelled、Skipped 和 OutcomeUnknown。
+
+Loop 不限制同时执行的工具调用数量；各个工具自己负责自己的资源限制。
 
 工具等待用户反馈时：
 
 - 不改变 Loop 状态
 - 不占用线程
 - ActionService 负责 Ask/Reply
-- 其他兼容工具可以继续执行
+- 必须独占执行的工具在执行期间没有其他工具运行；可以与其他调用同时执行的工具按它自己的执行模式处理
 - Abort 由 Runtime 取消信号传递给工具服务
 - 无法确认外部副作用时记录 OutcomeUnknown
 
@@ -921,7 +944,7 @@ struct LoopLimits {
 }
 ~~~
 
-`max_turns` 统计已经开启的 Turn，`max_continuations` 统计已经实际开启的续推 Turn。`max_tool_calls` 按原始 ToolCall 数量累计，包含并发批次中的每个调用。`max_tokens` 按 Finalize 已知的输入和输出 Token 累计，Usage 未知时默认禁止下一次模型请求。
+`max_turns` 统计已经开启的 Turn，`max_continuations` 统计已经实际开启的续推 Turn。`max_tool_calls` 按原始 ToolCall 数量累计，包含并发批次中的每个调用：计数在工具执行阶段结束时按模型给出的调用数量一次性累计，不因并发改为逐调用递增，也不因单个调用失败、被拒绝或被取消而减少。`max_tokens` 按 Finalize 已知的输入和输出 Token 累计，Usage 未知时默认禁止下一次模型请求。
 
 上下文超限后的续推开启新 Turn，计入 `max_turns` 和 `max_continuations`。重新提交模型请求时仍需检查模型请求预算。
 
@@ -1143,7 +1166,10 @@ Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_
 | Phase Waterfall 分发入口 | 默认占位实现在三个普通 Phase 的前后各被调用一次，每次都拿到当前 Run 的 `LoopContext` |
 | Phase Waterfall Before 失败 | Handler 不执行，阶段记录为未执行和对应错误；After 仍被调用并看到“未执行”结果，写入的数据留在同一份 `LoopContext` 中 |
 | 工具等待反馈 | Loop 保持 Running，Action 由外部服务管理 |
-| 工具并发失败 | 所有结果槽位归集，按原始顺序返回 |
+| 工具并发执行 | 一轮里的调用全部可以与其他调用同时执行时整批同时执行：第一个调用尚未返回时第二个调用的工具体已经开始执行。结果仍按调用顺序归集，先完成的调用排在后面时位置不变 |
+| 工具串行执行 | 一轮里有一个调用必须独占执行时整批按调用顺序逐个执行，不论它排在前面还是后面：每个调用开始时前一个调用已经结束。同一个工具的不同调用按各自的调用参数判定 |
+| 工具并发失败 | 一个调用执行失败、被拒绝或在准备阶段被拒绝，不影响同批其他调用的执行和结果；所有结果槽位归集，按原始顺序返回，本轮不记为出错 |
+| 工具执行期间取消 | 运行结果为 Interrupted，本轮每个调用都有结果：已经返回的保留原结果，尚未准备的调用记为已取消，同时执行的批次里已经准备的调用其工具体不执行 |
 | 工具结果写入会话 | Tool Execution 归集结果后，每个工具结果按调用顺序各写入一条 `Tool` 消息，紧跟在对应的工具调用之后 |
 | 工具结果写入失败 | 会话服务拒绝写入时，本轮在 Tool Execution 阶段记为出错，运行结果为 Failed；已写入的消息保留 |
 | 没有会话服务 | 用户输入、模型回复和工具结果都不写入，运行照常完成 |
