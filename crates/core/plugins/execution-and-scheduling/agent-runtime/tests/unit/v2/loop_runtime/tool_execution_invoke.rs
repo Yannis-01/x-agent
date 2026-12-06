@@ -1,9 +1,10 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, AgentId, LoopInput, LoopLimits, Prompt,
+    AgentContext, AgentId, LoopInput, LoopLimits, Prompt, StopReason,
 };
 use core_contracts::{
-    AgentId as RuntimeAgentId, CallContext, RequestId, SessionId, SubjectId, ToolCallId, TraceId,
+    AgentId as RuntimeAgentId, CallContext, CancellationToken, RequestId, SessionId, SubjectId,
+    ToolCallId, TraceId,
 };
 use std::sync::{Arc, Mutex};
 use tool_execution_contracts::{
@@ -58,6 +59,14 @@ struct ScriptedRuntime {
     fails_at: String,
     /// 必须独占执行的调用；没有列出的调用都可以与其他调用同时执行。
     exclusive: Vec<String>,
+    /// 执行一直不返回的调用；循环只能靠取消结束对它们的等待。
+    hanging: Vec<String>,
+    /// 执行在返回之前被释放的调用，按释放的先后。
+    dropped: Mutex<Vec<String>>,
+    /// 执行一开始就取消本次运行的调用；用来把取消安放在一次执行的结果就绪之前。
+    cancels: Vec<String>,
+    /// 执行 `cancels` 里的调用时要取消的令牌；没有设置时不取消任何运行。
+    cancellation: Mutex<Option<CancellationToken>>,
 }
 
 impl ScriptedRuntime {
@@ -70,6 +79,10 @@ impl ScriptedRuntime {
             invoked: Mutex::new(Vec::new()),
             fails_at: fails_at.to_owned(),
             exclusive: Vec::new(),
+            hanging: Vec::new(),
+            dropped: Mutex::new(Vec::new()),
+            cancels: Vec::new(),
+            cancellation: Mutex::new(None),
         }
     }
 
@@ -77,6 +90,24 @@ impl ScriptedRuntime {
     fn with_exclusive(mut self, ids: &[&str]) -> Self {
         self.exclusive = ids.iter().map(|id| (*id).to_owned()).collect();
         self
+    }
+
+    /// 让 `ids` 里的调用执行时一直不返回。
+    fn with_hanging(mut self, ids: &[&str]) -> Self {
+        self.hanging = ids.iter().map(|id| (*id).to_owned()).collect();
+        self
+    }
+
+    /// 让 `ids` 里的调用在开始执行时取消 `ctx` 的本次运行。
+    fn cancelling(mut self, ctx: &LoopContext, ids: &[&str]) -> Self {
+        self.cancels = ids.iter().map(|id| (*id).to_owned()).collect();
+        self.cancellation = Mutex::new(Some(ctx.input.cancellation.clone()));
+        self
+    }
+
+    /// 返回在返回之前被释放的调用标识，按释放的先后。
+    fn dropped(&self) -> Vec<String> {
+        self.dropped.lock().unwrap().clone()
     }
 
     /// 返回收到准备请求的调用标识，按收到的顺序。
@@ -87,6 +118,25 @@ impl ScriptedRuntime {
     /// 返回收到执行请求的调用标识，按收到的顺序。
     fn invoked(&self) -> Vec<String> {
         self.invoked.lock().unwrap().clone()
+    }
+}
+
+/// 一次执行被释放时把调用记为“已丢弃”。正常返回前把 `armed` 置为假，所以只有
+/// 在返回之前被释放的执行才会留下记录。
+struct DropFlag<'a> {
+    /// 被丢弃的调用标识。
+    id: String,
+    /// 记录丢弃的列表。
+    dropped: &'a Mutex<Vec<String>>,
+    /// 为真时释放会留下记录。
+    armed: bool,
+}
+
+impl Drop for DropFlag<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            self.dropped.lock().unwrap().push(self.id.clone());
+        }
     }
 }
 
@@ -120,6 +170,25 @@ impl BatchRuntime for ScriptedRuntime {
         Box::pin(async move {
             let id = call.data().call().call_id.to_string();
             self.invoked.lock().unwrap().push(id.clone());
+            // 正常返回前解除；只有在返回之前被释放的执行才会留下记录。
+            let mut guard = DropFlag {
+                id: id.clone(),
+                dropped: &self.dropped,
+                armed: true,
+            };
+            let token = self
+                .cancels
+                .iter()
+                .any(|cancels| cancels == &id)
+                .then(|| self.cancellation.lock().unwrap().clone())
+                .flatten();
+            if let Some(token) = token {
+                token.cancel();
+            }
+            if self.hanging.iter().any(|hanging| hanging == &id) {
+                std::future::pending::<()>().await;
+            }
+            guard.armed = false;
             ToolResult::Completed(format!("done:{id}"))
         })
     }
@@ -287,6 +356,111 @@ async fn ut_a_failed_service_call_in_a_sequential_batch_keeps_earlier_results() 
             ToolResult::Completed("done:a".into()),
             ToolResult::Completed("done:b".into()),
             unavailable
+        ]
+    );
+}
+
+/// 等到替身收到第一次执行后取消本次运行。
+async fn cancel_after_first_invoke(runtime: &ScriptedRuntime, ctx: &LoopContext) {
+    while runtime.invoked().is_empty() {
+        tokio::task::yield_now().await;
+    }
+    ctx.input.cancellation.cancel();
+}
+
+/// UT for `BatchRunner::run_batch`
+///
+/// # Brief
+/// 1. 三个可并行调用，第一个的执行一直不返回；它开始执行时取消本次运行，取消落在
+///    后两个调用开始之前。
+/// 2. 确认循环不再等待第一个调用：它的执行被丢弃，三个调用都记为已取消，后两个没有被调用。
+#[tokio::test]
+async fn ut_cancellation_stops_waiting_for_a_running_parallel_call() {
+    let ctx = context_with_three_calls();
+    let runtime = ScriptedRuntime::new("")
+        .with_hanging(&["a"])
+        .cancelling(&ctx, &["a"]);
+
+    let results = run_batch(&runtime, &ctx).await;
+
+    assert_eq!(
+        runtime.invoked(),
+        ["a"],
+        "no call is invoked after the cancel"
+    );
+    assert_eq!(runtime.dropped(), ["a"], "the running call is dropped");
+    assert_eq!(results, vec![ToolResult::Cancelled; 3]);
+}
+
+/// UT for `BatchRunner::run_batch`
+///
+/// # Brief
+/// 1. 三个必须独占的调用，第一个的执行一直不返回；它开始执行后取消本次运行。
+/// 2. 确认循环不再等待第一个调用，后两个调用没有被准备，三个调用都记为已取消。
+#[tokio::test]
+async fn ut_cancellation_stops_waiting_for_a_running_sequential_call() {
+    let runtime = ScriptedRuntime::new("")
+        .with_exclusive(&["a"])
+        .with_hanging(&["a"]);
+    let ctx = context_with_three_calls();
+
+    let (results, ()) = tokio::join!(
+        run_batch(&runtime, &ctx),
+        cancel_after_first_invoke(&runtime, &ctx)
+    );
+
+    assert_eq!(runtime.prepared(), ["a"]);
+    assert_eq!(runtime.invoked(), ["a"]);
+    assert_eq!(runtime.dropped(), ["a"]);
+    assert_eq!(results, vec![ToolResult::Cancelled; 3]);
+}
+
+/// UT for `BatchRunner::run_batch`
+///
+/// # Brief
+/// 1. 三个可并行调用；第一个调用开始执行时取消本次运行并立即返回成功，所以它的结果和
+///    取消同时就绪。
+/// 2. 确认第一个调用保留工具的真实结果，后两个调用记为已取消，没有任何执行被丢弃。
+#[tokio::test]
+async fn ut_a_result_ready_together_with_the_cancel_keeps_the_real_result() {
+    let ctx = context_with_three_calls();
+    let runtime = ScriptedRuntime::new("").cancelling(&ctx, &["a"]);
+
+    let results = run_batch(&runtime, &ctx).await;
+
+    assert_eq!(runtime.invoked(), ["a"]);
+    assert_eq!(runtime.dropped(), Vec::<String>::new());
+    assert_eq!(
+        results,
+        [
+            ToolResult::Completed("done:a".into()),
+            ToolResult::Cancelled,
+            ToolResult::Cancelled
+        ]
+    );
+}
+
+/// UT for `BatchRunner::run_batch`
+///
+/// # Brief
+/// 1. 三个可并行调用；执行之前扩展要求停止本次运行（没有触发取消令牌）。
+/// 2. 确认停止不会让循环放弃工具：三个调用都运行到结束并保留真实结果。
+#[tokio::test]
+async fn ut_an_extension_stop_does_not_abandon_the_running_calls() {
+    let runtime = ScriptedRuntime::new("");
+    let mut ctx = context_with_three_calls();
+    ctx.stop(StopReason::Requested("extension".into()));
+
+    let results = run_batch(&runtime, &ctx).await;
+
+    assert_eq!(runtime.invoked(), ["a", "b", "c"]);
+    assert_eq!(runtime.dropped(), Vec::<String>::new());
+    assert_eq!(
+        results,
+        [
+            ToolResult::Completed("done:a".into()),
+            ToolResult::Completed("done:b".into()),
+            ToolResult::Completed("done:c".into())
         ]
     );
 }

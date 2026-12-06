@@ -1445,3 +1445,44 @@ fn position(events: &[(String, CallEvent)], id: &str, event: CallEvent) -> usize
         .position(|(seen, kind)| seen == id && *kind == event)
         .unwrap_or_else(|| panic!("no {event:?} event for call {id} in {events:?}"))
 }
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。
+/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为已取消。
+#[tokio::test]
+async fn sdv_abort_does_not_wait_for_a_running_call() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "solo")], seen.clone()),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    handle.abort();
+    // 不放行 a：循环只能靠取消结束对它的等待。
+    let results = running.results();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(1), running.report())
+        .await
+        .expect("the loop waited for the running call after the abort");
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert_eq!(
+        results.turns()[0],
+        [ToolResult::Cancelled],
+        "the abandoned call is answered as cancelled"
+    );
+    // 循环不等这次调用；替身运行时自己按取消结算它，没有等到放行。
+    assert_eq!(
+        fake.events_of("a"),
+        [
+            CallEvent::Prepared,
+            CallEvent::Invoked,
+            CallEvent::Started,
+            CallEvent::Ended
+        ]
+    );
+}
