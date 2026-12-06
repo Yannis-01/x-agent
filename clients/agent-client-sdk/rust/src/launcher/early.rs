@@ -105,6 +105,7 @@ fn compatible(left: &ServerOptions, right: &ServerOptions) -> bool {
         && left.config_dir == right.config_dir
         && left.binary_path == right.binary_path
         && left.binary_args == right.binary_args
+        && left.forward_stderr == right.forward_stderr
         && left.skip_safe_check == right.skip_safe_check
         && left.settings_path == right.settings_path
 }

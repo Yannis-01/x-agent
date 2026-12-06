@@ -289,7 +289,12 @@ pub(super) async fn start_until(
         .ok_or_else(|| io::Error::other("Missing child stderr"))?;
     let tail = Arc::new(Mutex::new(VecDeque::new()));
     let ready_flag = Arc::new(AtomicBool::new(false));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, tail.clone(), ready_flag.clone()));
+    let stderr_task = tokio::spawn(drain_stderr(
+        stderr,
+        tail.clone(),
+        ready_flag.clone(),
+        options.forward_stderr,
+    ));
     let mut running = Running {
         child: Arc::new(tokio::sync::Mutex::new(managed)),
         monitor: None,
@@ -574,8 +579,13 @@ fn absolute_binary(path: PathBuf) -> Result<PathBuf, LaunchError> {
     absolute.map_err(|_| LaunchError::InvalidBinary(path))
 }
 
-async fn drain_stderr(mut stderr: ChildStderr, tail: StderrTail, ready: Arc<AtomicBool>) {
-    let mut output = tokio::io::stderr();
+async fn drain_stderr(
+    mut stderr: ChildStderr,
+    tail: StderrTail,
+    ready: Arc<AtomicBool>,
+    forward_stderr: bool,
+) {
+    let mut output = forward_stderr.then(tokio::io::stderr);
     let mut buffer = [0; 4096];
     let mut line = Vec::new();
     while let Ok(size @ 1..) = stderr.read(&mut buffer).await {
@@ -585,6 +595,9 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: StderrTail, ready: Arc<Atom
             tail.drain(..overflow);
             tail.extend(data);
         }
+        let Some(output) = output.as_mut() else {
+            continue;
+        };
         if ready.load(Ordering::Acquire) {
             if let Some(notification) = line.strip_prefix(KERNEL_PREFIX) {
                 let _ = output.write_all(notification).await;
@@ -603,7 +616,8 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: StderrTail, ready: Arc<Atom
             }
         }
     }
-    if let Some(notification) = line.strip_prefix(KERNEL_PREFIX) {
+    if let (Some(output), Some(notification)) = (output.as_mut(), line.strip_prefix(KERNEL_PREFIX))
+    {
         let _ = output.write_all(notification).await;
     }
 }

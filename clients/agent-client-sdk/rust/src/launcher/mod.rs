@@ -65,6 +65,9 @@ pub struct ServerOptions {
     pub timeout_ms: Option<u64>,
     pub skip_safe_check: bool,
     pub process_monitoring_enabled: bool,
+    /// Mirror child stderr to the parent terminal. Defaults to false.
+    /// When enabled, only kernel notifications are forwarded before readiness.
+    pub forward_stderr: bool,
     pub on_log: Option<Logger>,
     pub settings_path: Option<PathBuf>,
     pub directory: Option<Directory>,
@@ -98,6 +101,7 @@ impl ServerOptions {
             timeout_ms: None,
             skip_safe_check: false,
             process_monitoring_enabled: true,
+            forward_stderr: false,
             on_log: None,
             settings_path: None,
             directory: None,

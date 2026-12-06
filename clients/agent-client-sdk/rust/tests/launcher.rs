@@ -473,3 +473,57 @@ async fn ready_accepts_legacy_and_unknown_auth_schemes() {
         }
     }
 }
+
+#[tokio::test]
+async fn child_stderr_is_drained_and_forwarded_only_on_request() {
+    const FIXTURE_MODE: &str = "CODEAGENT_TEST_CHILD_STDERR_MODE";
+    if let Ok(mode) = std::env::var(FIXTURE_MODE) {
+        let directory = tempfile::tempdir().unwrap();
+        let mut options = shell_options(
+            r#"
+            printf '\036KERNEL\036kernel-notice\n' >&2
+            echo '{"type":"codeagent.server.ready","base_url":"http://127.0.0.1:1","auth":{"token":"fixture"}}'
+            while [ ! -f "$MARKERS/go" ]; do sleep 0.01; done
+            printf 'child-log-after-ready\n' >&2
+            dd if=/dev/zero bs=4096 count=128 >&2 2>/dev/null
+            touch "$MARKERS/done"
+            exec /bin/sleep 20
+        "#,
+        );
+        options
+            .env
+            .insert("MARKERS".into(), directory.path().into());
+        if mode == "forward" {
+            options.forward_stderr = true;
+        }
+        let server = create_code_agent_server(options).await.unwrap();
+        std::fs::write(directory.path().join("go"), []).unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !directory.path().join("done").exists() {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        server.close().await.unwrap();
+        return;
+    }
+    for mode in ["default", "forward"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "child_stderr_is_drained_and_forwarded_only_on_request",
+            ])
+            .env(FIXTURE_MODE, mode)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{mode}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(stderr.contains("child-log-after-ready"), mode == "forward");
+        assert_eq!(stderr.contains("kernel-notice"), mode == "forward");
+    }
+}
