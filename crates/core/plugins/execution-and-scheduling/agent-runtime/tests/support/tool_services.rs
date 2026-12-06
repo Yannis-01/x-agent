@@ -6,7 +6,9 @@
 //!
 //! 只实现了工具调用路径（准备、查询执行模式和执行）；其余操作一旦被调用就直接 panic。
 
-use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
+use cordis_plugin_sdk::{
+    InjectSpec, PluginRunContext, Runtime, ServicePublication, sdk::FunctionPlugin,
+};
 use std::{
     collections::BTreeMap,
     convert::Infallible,
@@ -118,8 +120,9 @@ struct State {
     rejected: Mutex<BTreeMap<String, String>>,
     /// 为真时后端对每次 `prepare` 都返回“运行时不可用”的错误。
     ///
-    /// 这是运行时后端对这一次调用返回不可用。它与“服务调用本身出错”不是同一种情况；
-    /// 后者是宿主框架产生的，替身作为后端无法模拟。
+    /// 这是运行时后端对这一次调用返回不可用，只影响这一个调用。它与“服务被撤下”不是
+    /// 同一种情况：服务被撤下后 Loop 查找服务就失败，根本不会发起调用（见
+    /// [`PublishedTools::withdraw`]）。
     unavailable: AtomicBool,
     /// 替身收到 `prepare` 的次数；后端返回不可用时准备请求同样会被计数。
     preparations: std::sync::atomic::AtomicUsize,
@@ -378,16 +381,53 @@ pub fn tool_runtime_service(fake: &FakeToolRuntime) -> ToolRuntimeService {
     ToolRuntimeService::new(Arc::new(fake.clone()))
 }
 
+/// 已发布的工具运行时服务；测试可以通过它撤下这个服务。
+#[derive(Clone)]
+pub struct PublishedTools {
+    /// 发布句柄；清空服务的值需要可变引用，而测试要在运行期间调用它，所以放在锁里。
+    publication: Arc<Mutex<Option<ServicePublication<ToolRuntimeService>>>>,
+}
+
+impl PublishedTools {
+    /// 撤下已经发布的工具运行时服务。
+    ///
+    /// 做法是保留发布句柄并清空它的值。撤下之后 Loop 查找服务失败，不会再发起服务调用：
+    /// 这与让后端对某一次调用返回不可用是两种不同的情况。这里不等待正在进行的调用，
+    /// 所以可以在批次进行中使用。
+    pub fn withdraw(&self) {
+        let mut publication = self.publication.lock().unwrap();
+        let taken = publication.take();
+        taken.unwrap().set(None).unwrap();
+    }
+}
+
 /// 把替身作为工具运行时服务发布到宿主。
 pub async fn publish_tools(runtime: &Runtime, fake: &FakeToolRuntime) {
+    publish_withdrawable_tools(runtime, fake).await;
+}
+
+/// 把替身作为工具运行时服务发布到宿主，并返回可以撤下它的句柄。
+pub async fn publish_withdrawable_tools(
+    runtime: &Runtime,
+    fake: &FakeToolRuntime,
+) -> PublishedTools {
+    let (send, receive) = tokio::sync::oneshot::channel();
+    let send = Mutex::new(Some(send));
     runtime
         .context()
         .plugin(
             FunctionPlugin::new(
                 "test.tool-runtime-provider",
-                |ctx: PluginRunContext, service: Arc<ToolRuntimeService>| async move {
-                    ctx.provide(service).unwrap();
-                    Ok::<_, Infallible>(())
+                move |ctx: PluginRunContext, service: Arc<ToolRuntimeService>| {
+                    let publication = ctx.provide(service).unwrap();
+                    send.lock()
+                        .unwrap()
+                        .take()
+                        .unwrap()
+                        .send(publication)
+                        .ok()
+                        .unwrap();
+                    async { Ok::<_, Infallible>(()) }
                 },
             )
             .inject(InjectSpec::none()),
@@ -395,6 +435,10 @@ pub async fn publish_tools(runtime: &Runtime, fake: &FakeToolRuntime) {
         )
         .await
         .unwrap();
+    let publication = receive.await.unwrap();
+    PublishedTools {
+        publication: Arc::new(Mutex::new(Some(publication))),
+    }
 }
 
 /// 解析一个调用的执行模式：`mixed` 工具按调用参数决定，其余工具使用注册时声明的模式。

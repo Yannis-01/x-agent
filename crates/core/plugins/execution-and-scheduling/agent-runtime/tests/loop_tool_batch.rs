@@ -234,6 +234,42 @@ async fn engine_with_tools(
     (host, engine, fake, sessions, fiber)
 }
 
+/// 装配一个带工具权限的 Loop 引擎，并返回可以撤下工具运行时服务的句柄。
+///
+/// 用于需要在使用过程中撤下工具运行时服务的测试。
+///
+/// 返回宿主、Loop 引擎、工具运行时替身、会话替身、运行上下文的 Fiber 句柄和已发布的
+/// 工具运行时服务。宿主和 Fiber 句柄必须由调用方持有到测试结束。
+async fn engine_with_withdrawable_tools(
+    fake: FakeToolRuntime,
+    model: impl LlmRuntimeApi + 'static,
+) -> (
+    Runtime,
+    LoopEngine,
+    FakeToolRuntime,
+    loop_services::RecordingSessions,
+    cordis_plugin_sdk::FiberHandle,
+    tool_services::PublishedTools,
+) {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_model(&host, model).await;
+    let sessions = publish_sessions(&host).await;
+    let tools = tool_services::publish_withdrawable_tools(&host, &fake).await;
+    // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
+    let (plugin_ctx, fiber) = loop_services::loop_context(
+        &host,
+        InjectSpec::none()
+            .require::<model_access_contracts::services::LlmRuntimeService>()
+            .optional::<context_management_contracts::session::service::SessionService>()
+            .optional::<tool_execution_contracts::ToolRuntimeService>(),
+    )
+    .await;
+    let engine = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_tool_authority(Arc::new(tool_execution_contracts::ToolAuthority::new()));
+    (host, engine, fake, sessions, fiber, tools)
+}
+
 /// 记录每一轮归集到的工具结果，按轮次先后排列。
 ///
 /// 工具结果写在 `LoopPayload.turn.tool_results` 里，运行报告不携带它；结算钩子在轮次
@@ -1303,6 +1339,102 @@ async fn sdv_a_rejected_first_call_does_not_hide_an_exclusive_call_later_in_the_
             ToolResult::Completed("fast:b".into()),
             ToolResult::Completed("solo:c".into())
         ]
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回三个可并行工具的调用；把最后一个调用的准备停在返回之前，让前两个调用
+///    已经准备好。
+/// 2. 等到三个调用的准备都已收到，撤下工具运行时服务，再放行最后一个调用的准备。
+/// 3. 确认三个调用都没有被执行，都按执行失败结算，运行不因阶段出错而失败。
+///
+/// # 构造方式
+///
+/// 这里停住的是调用的准备，不是执行。调用一旦收到执行，执行就不再经过服务查找，撤下
+/// 服务管不到它；只有“已经准备好、还没有收到执行”的调用，才会在执行之前查找服务失败。
+#[tokio::test]
+async fn sdv_a_prepared_call_is_not_executed_after_the_service_is_withdrawn() {
+    let seen = SeenResults::default();
+    let fake = FakeToolRuntime::new();
+    // 只停住最后一个调用的准备：编排按顺序准备调用，前两个的准备此时已经返回。
+    fake.hold_preparation("c");
+    let (_host, engine, fake, _sessions, _fiber, tools) = engine_with_withdrawable_tools(
+        fake,
+        tool_then_answer(
+            vec![("a", "fast"), ("b", "fast"), ("c", "fast")],
+            seen.clone(),
+        ),
+    )
+    .await;
+    let (_handle, running) = start(engine);
+
+    // 认定时点的方式：三个调用的准备都已收到，并且还没有任何调用收到执行。
+    wait_for(|| fake.prepared_ids().len() >= 3).await;
+    assert_eq!(
+        fake.invoked_ids(),
+        Vec::<String>::new(),
+        "no call has been handed over for execution when the service is withdrawn"
+    );
+    tools.withdraw();
+    fake.resume_preparation("c");
+
+    let results = running.results();
+    let report = running.report().await;
+    let unavailable = || ToolResult::Failed("tool runtime is unavailable".into());
+    assert_eq!(
+        fake.started_ids(),
+        Vec::<String>::new(),
+        "no call body runs once the service is withdrawn"
+    );
+    assert_eq!(
+        results.turns()[0],
+        [unavailable(), unavailable(), unavailable()],
+        "a call that was prepared but not executed is settled as a failed execution"
+    );
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert!(
+        report.turns[0].errors.is_empty(),
+        "a withdrawn service answers each call, it does not fail the turn"
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 在运行开始之前撤下工具运行时服务；模型返回两个可并行工具的调用。
+/// 2. 确认两个调用都按不支持的工具拒绝，替身没有收到任何准备，运行不因阶段出错而失败。
+#[tokio::test]
+async fn sdv_a_withdrawn_service_rejects_every_call_as_unsupported() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, _sessions, _fiber, tools) = engine_with_withdrawable_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "fast"), ("b", "fast")], seen.clone()),
+    )
+    .await;
+    tools.withdraw();
+    let (_handle, running) = start(engine);
+
+    let results = running.results();
+    let report = running.report().await;
+    assert_eq!(
+        fake.prepared_ids(),
+        Vec::<String>::new(),
+        "no call reaches the tool runtime once its service is withdrawn"
+    );
+    assert_eq!(
+        results.turns()[0],
+        [
+            ToolResult::Rejected("unsupported tool".into()),
+            ToolResult::Rejected("unsupported tool".into())
+        ],
+        "a call prepared after the service was withdrawn is rejected as an unsupported tool"
+    );
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert!(
+        report.turns[0].errors.is_empty(),
+        "a withdrawn service answers each call, it does not fail the turn"
     );
 }
 
