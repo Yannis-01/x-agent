@@ -3,7 +3,7 @@ name = "permission-contracts"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "Contracts of the permission plugin: session permission mode switch port and Service slot"
+description = "Contracts of the permission plugin: session permission mode switch and query ports and Service slots"
 
 [dependencies]
 cordis-plugin-sdk = { workspace = true }

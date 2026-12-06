@@ -28,7 +28,7 @@ use cordis_plugin_sdk::{Context, PreparedPlugin, ServiceRef};
 use serde_json::json;
 use std::{future::Future, pin::Pin, sync::Arc};
 use support::permission_approval::{TestManager, request as ask_request};
-use support::permission_evaluate::{evaluate_request, request, runtime, scope};
+use support::permission_evaluate::{evaluate_request, request, runtime, session};
 
 fn write_settings(name: &str, body: &str) -> (Arc<SettingsEngine>, std::path::PathBuf) {
     let root_dir = std::env::temp_dir().join(format!(
@@ -103,7 +103,7 @@ async fn sdv_settings_from_configuration_plugin() {
         .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
         .unwrap();
     let snapshot = mode_service
-        .call_async(|s, _| async move { s.get_session_permission_mode(scope()).await })
+        .call_async(|s, _| async move { s.get_session_permission_mode(session()).await })
         .await
         .unwrap()
         .unwrap();
@@ -158,7 +158,7 @@ async fn sdv_settings_from_configuration_plugin() {
     // 禁用 bypass 来自配置文件：此时不能切换到 bypass 模式。
     let result = mode_service
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(ModeSelection::new(scope(), "bypassPermissions"))
+            s.set_session_permission_mode(ModeSelection::new(session(), "bypassPermissions"))
                 .await
         })
         .await
@@ -786,7 +786,7 @@ async fn sdv_default_mode_accepts_the_short_bypass_name() {
             .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
             .unwrap();
         let snapshot = mode_service
-            .call_async(|s, _| async move { s.get_session_permission_mode(scope()).await })
+            .call_async(|s, _| async move { s.get_session_permission_mode(session()).await })
             .await
             .unwrap()
             .unwrap();

@@ -75,7 +75,7 @@ fn evaluation(tool: &str, input: Value, mode: &str) -> Evaluation {
         rule_outcome: DecisionVote::Abstain,
         paths: Arc::new(codeagent_plugin_permission::permission_evaluate::check_path_in_working_directory::WorkingDirectories::default()),
         session: SessionSnapshot {
-            scope,
+            session_id: scope.session,
             revision: 0,
             binding: ModeBinding { mode_id: mode.into(), state_schema: "v1".into() },
             state: Value::Null,

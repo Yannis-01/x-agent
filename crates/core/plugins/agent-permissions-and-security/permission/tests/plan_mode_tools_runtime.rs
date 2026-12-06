@@ -19,7 +19,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use support::permission_evaluate::{mount_permission_with, open, scope};
+use support::permission_evaluate::{mount_permission_with, open, session};
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
     ToolPreparation, ToolRuntimeService,
@@ -129,7 +129,7 @@ async fn mode(root: &cordis_plugin_sdk::Context) -> String {
     use codeagent_plugin_permission::contracts::permission::ManageSessionPermissionMode;
     root.get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
         .unwrap()
-        .call_async(|s, _| async move { s.get_session_permission_mode(scope()).await })
+        .call_async(|s, _| async move { s.get_session_permission_mode(session()).await })
         .await
         .unwrap()
         .unwrap()

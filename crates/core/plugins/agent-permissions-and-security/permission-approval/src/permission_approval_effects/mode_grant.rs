@@ -68,7 +68,10 @@ impl ApprovalEffectHandler for SessionModeGrantEffect {
                 .call_async(|service, _| async move {
                     service
                         .set_session_permission_mode(ModeSelection::guarded(
-                            scope, mode, revision, id,
+                            scope.session,
+                            mode,
+                            revision,
+                            id,
                         ))
                         .await
                 })
