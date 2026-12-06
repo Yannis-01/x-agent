@@ -467,9 +467,13 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["reason"], "auto");
     assert!(frame["properties"]["timestamp"].is_number());
     let sdk_started: codeagent_sdk::types::events::session::EventSessionNextCompactionStarted =
-        wire(&frame);
+        serde_json::from_value(frame.clone()).expect("the SDK decodes the full started frame");
     assert_eq!(sdk_started.properties.session_id, MESSAGES);
     assert_eq!(sdk_started.properties.message_id, "compact-summary-op-1");
+    assert_eq!(
+        sdk_started.properties.directory.as_deref(),
+        Some(running.cwd().to_string_lossy().as_ref())
+    );
 
     let context = running
         .probe
@@ -495,9 +499,13 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(delta["properties"]["messageID"], "compact-summary-op-1");
     assert_eq!(delta["properties"]["text"], "summary chunk");
     let sdk_delta: codeagent_sdk::types::events::session::EventSessionNextCompactionDelta =
-        wire(&delta);
+        serde_json::from_value(delta.clone()).expect("the SDK decodes the full delta frame");
     assert_eq!(sdk_delta.properties.session_id, MESSAGES);
     assert_eq!(sdk_delta.properties.text, "summary chunk");
+    assert_eq!(
+        sdk_delta.properties.directory.as_deref(),
+        Some(running.cwd().to_string_lossy().as_ref())
+    );
 
     context
         .waterfall::<CompactionEndedEvent, _, _>(
@@ -525,10 +533,14 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["postTokens"], 20.0_f64);
     assert_eq!(frame["properties"]["summaryText"], "summary");
     let sdk_ended: codeagent_sdk::types::events::session::EventSessionNextCompactionEnded =
-        wire(&frame);
+        serde_json::from_value(frame.clone()).expect("the SDK decodes the full ended frame");
     assert_eq!(sdk_ended.properties.session_id, MESSAGES);
     assert_eq!(sdk_ended.properties.message_id, "compact-summary-op-1");
     assert_eq!(sdk_ended.properties.text, "summary");
+    assert_eq!(
+        sdk_ended.properties.directory.as_deref(),
+        Some(running.cwd().to_string_lossy().as_ref())
+    );
 
     let before = running.probe.bus().observation().notifications;
     let rejected = context

@@ -7,7 +7,6 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
@@ -28,9 +27,8 @@ use cordis_plugin_sdk::{CallbackError, PluginRunContext, ServiceRef};
 use core_contracts::{
     CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, TraceId, TurnId,
 };
-use model_access_contracts::inference::ModelTargetOptions;
-use model_access_contracts::{LlmRuntimeService, ModelSelectionBackend};
-use model_selection_contracts::services::ModelSelector;
+use core_runtime_services::llm::SessionModelFallback;
+use model_access_contracts::LlmRuntimeService;
 use uuid::Uuid;
 
 use super::config::{
@@ -47,6 +45,7 @@ struct AutoTurnStart {
     session_id: SessionId,
     turn_id: TurnId,
     model: ModelRef,
+    model_window: Option<u64>,
     cancellation: CancellationToken,
     messages: Vec<Message>,
     query_source: QuerySource,
@@ -71,8 +70,7 @@ impl CompactAuto {
 
     /// 轮次开始处理器：先更新告警，再按阈值与熔断决定是否触发压缩。
     async fn on_turn_start(&self, payload: AutoTurnStart) {
-        let model_window = self.query_model_context_window(&payload).await;
-        let Some((tokens, window)) = self.measure(&payload, model_window) else {
+        let Some((tokens, window)) = self.measure(&payload, payload.model_window) else {
             return;
         };
         let thresholds = self.config.thresholds(window);
@@ -134,28 +132,8 @@ impl CompactAuto {
             );
             return;
         };
-        let Some(selector) = self.run.get::<ModelSelector>().ok() else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                "compact_auto_model_selector_unavailable"
-            );
-            return;
-        };
-        let model = selector
-            .call(|selector, _| {
-                selector.current(payload.session_id.as_str(), TurnAdmissionScope::Launcher)
-            })
-            .ok()
-            .and_then(Result::ok)
-            .map(|choice| choice.model)
-            .or_else(|| {
-                selector
-                    .call(|selector, _| selector.initial_model(TurnAdmissionScope::Launcher))
-                    .ok()
-                    .and_then(Result::ok)
-            });
-        let Some(model) = model else {
+        let Some((model, model_window)) = self.query_resolved_model(&payload.session_id).await
+        else {
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %payload.session_id,
@@ -167,6 +145,7 @@ impl CompactAuto {
             session_id: payload.session_id,
             turn_id,
             model,
+            model_window,
             // TODO(compact-auto): LoopStageNotification 暂不带本轮取消令牌；
             // 先使用独立令牌，接入 Run 取消后再改为随 Turn 中止。
             cancellation: CancellationToken::new(),
@@ -287,62 +266,117 @@ impl CompactAuto {
     ) -> Option<(u64, u64)> {
         // TODO(design): LoopStage 轮次起点当前不带工具清单；工具定义 token 由 meter 侧兜底。
         let tools = ToolsContext::default();
-        meter
-            .call(|service, _| {
-                let tokens = service
-                    .api
-                    .get_token(
-                        &payload.session_id,
-                        &payload.messages,
-                        &tools,
-                        &payload.model,
-                        true,
-                    )
-                    .map_err(|error| {
-                        tracing::debug!(
-                            target: LOG_TARGET,
-                            session_id = %payload.session_id,
-                            error = ?error,
-                            "compact_auto_token_estimate_failed"
-                        );
-                    })
-                    .ok()?;
-                let context_window = match model_window {
-                    Some(window) => window,
-                    None => {
-                        service
-                            .api
-                            .get_effective_context_window_size(&payload.session_id, &payload.model)
-                            .map_err(|error| {
-                                tracing::debug!(
-                                    target: LOG_TARGET,
-                                    session_id = %payload.session_id,
-                                    error = ?error,
-                                    "compact_auto_window_unavailable"
-                                );
-                            })
-                            .ok()?
-                            .context_window
-                    }
-                };
-                Some((tokens, context_window))
-            })
-            .ok()
-            .flatten()
+        let measured = meter.call(|service, _| {
+            let tokens = service
+                .api
+                .get_token(
+                    &payload.session_id,
+                    &payload.messages,
+                    &tools,
+                    &payload.model,
+                    true,
+                )
+                .map_err(|error| {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = %payload.session_id,
+                        error = ?error,
+                        "compact_auto_token_estimate_failed"
+                    );
+                })
+                .ok()?;
+            let context_window = match model_window {
+                Some(window) => window,
+                None => {
+                    service
+                        .api
+                        .get_effective_context_window_size(&payload.session_id, &payload.model)
+                        .map_err(|error| {
+                            tracing::debug!(
+                                target: LOG_TARGET,
+                                session_id = %payload.session_id,
+                                error = ?error,
+                                "compact_auto_window_unavailable"
+                            );
+                        })
+                        .ok()?
+                        .context_window
+                }
+            };
+            Some((tokens, context_window))
+        });
+        match measured {
+            Ok(Some(measured)) => Some(measured),
+            Ok(None) => None,
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %payload.session_id,
+                    error = ?error,
+                    "compact_auto_meter_call_failed"
+                );
+                None
+            }
+        }
     }
 
-    /// 以模型运行时声明的窗口为准；服务缺失或查询失败时由 meter 的保守窗口兜底。
-    async fn query_model_context_window(&self, payload: &AutoTurnStart) -> Option<u64> {
-        let service = self.run.get::<LlmRuntimeService>().ok()?;
-        let context = model_call_context(&payload.session_id);
-        let target = model_target(&payload.model);
+    /// 通过模型运行时的会话作用域解析本轮模型；窗口未知时返回 `None`，由 meter 兜底。
+    async fn query_resolved_model(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(ModelRef, Option<u64>)> {
+        let service = match self.run.get::<LlmRuntimeService>() {
+            Ok(service) => service,
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "compact_auto_llm_runtime_unavailable"
+                );
+                return None;
+            }
+        };
+        let context = model_call_context(session_id);
+        let scope_context = context.clone();
+        let session_id = session_id.clone();
         service
             .call_async(|service, _| async move {
-                let api = service.bind(context, None).ok()?;
-                api.model_context_window(Some(target))
-                    .await
-                    .ok()
-                    .map(|window| u64::from(window.context_window))
+                let api = match service.bind(context, None) {
+                    Ok(api) => api,
+                    Err(error) => {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            session_id = %session_id,
+                            error = ?error,
+                            "compact_auto_llm_bind_failed"
+                        );
+                        return None;
+                    }
+                };
+                let window = SessionModelFallback::Initial
+                    .scope(&scope_context, api.model_context_window(None))
+                    .await;
+                match window {
+                    Ok(window) => Some((window.model, Some(u64::from(window.context_window)))),
+                    Err(_) => {
+                        match SessionModelFallback::Initial
+                            .scope(&scope_context, api.prepare_call(None, None))
+                            .await
+                        {
+                            Ok(prepared) => {
+                                let model = prepared.model_info.model.clone();
+                                let window = prepared
+                                    .model_info
+                                    .capabilities
+                                    .context_window
+                                    .filter(|window| *window > 0);
+                                Some((model, window.map(u64::from)))
+                            }
+                            Err(_) => None,
+                        }
+                    }
+                }
             })
             .await
             .ok()
@@ -514,13 +548,6 @@ fn model_call_context(session_id: &SessionId) -> CallContext {
     );
     context.session_id = Some(session_id.clone());
     context
-}
-
-fn model_target(model: &ModelRef) -> ModelTargetOptions {
-    ModelTargetOptions {
-        route: (!model.provider_id.is_empty()).then(|| model.provider_id.clone()),
-        model_id: Some(model.model_id.clone()),
-    }
 }
 
 #[cfg(test)]

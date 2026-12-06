@@ -5,7 +5,6 @@ mod support;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageEvent, LoopStageNotification,
@@ -39,14 +38,12 @@ use context_management_contracts::session_management::service::compact::{
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, ModelRef, ModelRole, ModelRouteScope, SessionId, TurnId};
+use core_contracts::{CancellationToken, ModelRef, ModelRouteScope, SessionId, TurnId};
 use model_access_contracts::inference::{
     CodecHandle, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions, PrepareCallOptions,
     PreparedCall, ProtocolCodec, ProtocolProfile, RuntimeFuture,
 };
 use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
-use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
-use model_selection_contracts::services::ModelSelector;
 
 #[derive(Clone)]
 struct FakeMeter {
@@ -142,90 +139,6 @@ impl ContextTokenMeterApi for FakeMeter {
         _tools: Option<&ToolsContext>,
     ) -> Result<u64, CountTokensError> {
         Err(CountTokensError::ApiUnavailable)
-    }
-}
-
-#[derive(Clone, Copy)]
-struct FakeSelector {
-    current_unavailable: bool,
-}
-
-impl ModelSelectionBackend for FakeSelector {
-    fn current(
-        &self,
-        _session_id: &str,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<SessionModelChoice, ModelSelectionError> {
-        if self.current_unavailable {
-            return Err(ModelSelectionError::ModelUnavailable);
-        }
-        Ok(SessionModelChoice {
-            model: ModelRef {
-                provider_id: "test".to_owned(),
-                model_id: "model-a".to_owned(),
-            },
-            stored: None,
-            revision: None,
-        })
-    }
-
-    fn select_for_session(
-        &self,
-        _session_id: &str,
-        _scope: TurnAdmissionScope<'_>,
-        _model: &ModelRef,
-    ) -> Result<(), ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn restore_default(
-        &self,
-        _session_id: &str,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn resolve_role(
-        &self,
-        _role: ModelRole,
-        _session_id: Option<&str>,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn default_preference(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<Option<ModelRef>, ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn set_default(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-        _model: Option<&ModelRef>,
-    ) -> Result<(), ModelSelectionError> {
-        unimplemented!()
-    }
-
-    fn initial_model(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        Ok(ModelRef {
-            provider_id: "test".to_owned(),
-            model_id: "model-a".to_owned(),
-        })
-    }
-
-    fn initial_model_for(
-        &self,
-        _scope: TurnAdmissionScope<'_>,
-        _routes: &ModelRouteScope,
-    ) -> Result<ModelRef, ModelSelectionError> {
-        unimplemented!()
     }
 }
 
@@ -431,27 +344,21 @@ async fn harness(
     window: u64,
     result: FakeResult,
 ) -> Harness {
-    harness_with_selector(config, tokens, window, result, false).await
+    harness_with_model_window(config, tokens, window, result, 200_000).await
 }
 
-async fn harness_with_selector(
+async fn harness_with_model_window(
     config: AutoCompactConfig,
     tokens: u64,
     window: u64,
     result: FakeResult,
-    current_unavailable: bool,
+    model_window: u32,
 ) -> Harness {
     let (runtime, root) = support::runtime();
     mount_meter(&root, tokens, window).await;
     let compact = mount_compact(&root, result).await;
     mount_session(&root, "s").await;
-    mount_selector(
-        &root,
-        FakeSelector {
-            current_unavailable,
-        },
-    )
-    .await;
+    mount_window_model(&root, model_window).await;
     let warnings = mount_warning_listener(&root).await;
     let started = mount_started_listener(&root).await;
     let deltas = mount_delta_listener(&root).await;
@@ -475,21 +382,6 @@ async fn mount_session(root: &cordis_plugin_sdk::Context, session_id: &str) {
     root.plugin(support::FakeSessionPlugin, Arc::new(session))
         .await
         .unwrap();
-}
-
-async fn mount_selector(root: &cordis_plugin_sdk::Context, selector: FakeSelector) {
-    root.plugin(
-        FunctionPlugin::new(
-            "test.model-selector",
-            move |run: PluginRunContext, selector: Arc<ModelSelector>| async move {
-                run.provide(selector)?;
-                Ok::<_, ResourceError>(())
-            },
-        ),
-        ModelSelector::new(selector),
-    )
-    .await
-    .unwrap();
 }
 
 async fn mount_meter(root: &cordis_plugin_sdk::Context, tokens: u64, window: u64) {
@@ -685,33 +577,6 @@ async fn loop_stage_turn_start_requests_compaction() {
 }
 
 #[tokio::test]
-async fn loop_stage_turn_start_falls_back_to_the_initial_model() {
-    let harness =
-        harness_with_selector(config(), 190_000, 200_000, FakeResult::Success, true).await;
-    let session = SessionId::from("s");
-
-    harness
-        .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-
-    assert_eq!(
-        harness.compact.requests(),
-        vec![RequestRecord {
-            trigger: CompactTrigger::Auto,
-            model: "model-a".to_owned(),
-            instructions: None,
-        }]
-    );
-}
-
-#[tokio::test]
 async fn below_the_threshold_only_publishes_the_warning_state() {
     let harness = harness(config(), 100_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
@@ -781,8 +646,8 @@ async fn successful_compaction_publishes_correlated_started_and_ended_events() {
 
 #[tokio::test]
 async fn model_declared_context_window_prevents_auto_compaction() {
-    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
-    mount_window_model(&harness.root, 1_000_000).await;
+    let harness =
+        harness_with_model_window(config(), 190_000, 200_000, FakeResult::Success, 1_000_000).await;
     let session = SessionId::from("s");
 
     emit(
@@ -802,8 +667,8 @@ async fn model_declared_context_window_prevents_auto_compaction() {
 
 #[tokio::test]
 async fn lowering_model_declared_window_triggers_auto_compaction() {
-    let harness = harness(config(), 90_000, 200_000, FakeResult::Success).await;
-    mount_window_model(&harness.root, 80_000).await;
+    let harness =
+        harness_with_model_window(config(), 90_000, 200_000, FakeResult::Success, 80_000).await;
     let session = SessionId::from("s");
 
     emit(
