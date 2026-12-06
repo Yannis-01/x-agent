@@ -534,7 +534,7 @@ impl LocalService {
                     platform_login: None,
                     runtime,
                     subprocess_host,
-                    sdk_ready: false,
+                    sdk_ready: None,
                     resident_sdk: false,
                     transport,
                     bucket,

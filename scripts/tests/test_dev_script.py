@@ -62,7 +62,7 @@ class DevScriptTests(unittest.TestCase):
         fixture = tools / "cargo_fixture.py"
         fixture.write_text(
             "import json, os\n"
-            "print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'codeagent-core'},"
+            "print(json.dumps({'reason': 'compiler-artifact', 'target': {'name': 'codeagent'},"
             " 'executable': os.environ['DEV_TEST_ARTIFACT']}, ensure_ascii=False))\n",
             encoding="ascii",
         )

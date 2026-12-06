@@ -88,14 +88,30 @@ async fn windows_child_can_finish_cleanup_during_the_shutdown_grace() {
 
     const MARKER_ENV: &str = "CODEAGENT_TEST_TUI_CLEANUP_MARKER";
     if let Some(marker) = env::var_os(MARKER_ENV) {
-        std::thread::sleep(Duration::from_millis(100));
+        let mut stop = tokio::signal::windows::ctrl_break().unwrap();
+        fs::write(Path::new(&marker).with_extension("ready"), "ready").unwrap();
+        tokio::time::timeout(Duration::from_secs(15), stop.recv())
+            .await
+            .unwrap()
+            .unwrap();
         fs::write(marker, "restored").unwrap();
         return;
     }
 
     let directory = tempfile::tempdir().unwrap();
     let marker = directory.path().join("restored");
-    let mut child = tokio::process::Command::new(env::current_exe().unwrap())
+    // A noninteractive Windows runner may start without a console. Give the
+    // parent and child a console to share so the real targeted event is exercised.
+    let mut pids = [0];
+    unsafe {
+        use windows_sys::Win32::System::Console::{AllocConsole, GetConsoleProcessList};
+        if GetConsoleProcessList(pids.as_mut_ptr(), 1) == 0 {
+            assert_ne!(AllocConsole(), 0, "{}", io::Error::last_os_error());
+        }
+    }
+    let mut command = tokio::process::Command::new(env::current_exe().unwrap());
+    super::windows_console::prepare(&mut command);
+    let mut child = command
         .args([
             "--exact",
             "plugin::tests::windows_child_can_finish_cleanup_during_the_shutdown_grace",
@@ -104,6 +120,14 @@ async fn windows_child_can_finish_cleanup_during_the_shutdown_grace() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !marker.with_extension("ready").is_file() {
+            assert!(child.try_wait().unwrap().is_none());
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
     super::stop_child(&mut child).await.unwrap();
     assert!(child.wait().await.unwrap().success());
     assert_eq!(fs::read_to_string(marker).unwrap(), "restored");

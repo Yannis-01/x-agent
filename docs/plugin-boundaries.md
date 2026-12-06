@@ -192,7 +192,7 @@ python -B scripts/generate_core_plugin_catalog.py --check
 python -B scripts/check_plugin_boundaries.py
 python -B scripts/check_test_layout.py
 cargo test --workspace --all-targets --locked
-cargo run -p codeagent-core --bin codeagent-core -- --help
+cargo run -p codeagent-core --bin codeagent -- --help
 ```
 
 CI 在构建前强制执行目录、描述符、依赖和测试布局门禁；bot-gate 同时登记这些检查。门禁检查 Cargo 实际成员、元数据、依赖别名、平台依赖、re-export 和自定义目标入口，阻止目录回退及插件越界。

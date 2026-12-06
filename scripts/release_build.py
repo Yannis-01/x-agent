@@ -187,7 +187,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
             assets = {**source_assets(allow_dirty), **binaries,
                       "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
         else:
-            launcher = compile_binaries(ROOT, target, {"codeagent": "codeagent-core"}, offline,
+            core = compile_binaries(ROOT, target, {"codeagent": "codeagent-core"}, offline,
                                         release_environment(roots, revision, build_time, version),
                                         target_root / "cargo", toolchain="stable")
             tui_environment = dict(os.environ)
@@ -195,7 +195,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
             tui = compile_binaries(tui_workspace, target, {"codeagent-tui": "codeagent-tui"}, offline,
                                    tui_environment, target_root / "tui-cargo")
             entry, body = tui_executable_names(target)
-            assets = {entry: launcher["codeagent"], body: tui["codeagent-tui"]}
+            assets = {entry: core["codeagent"], body: tui["codeagent-tui"]}
         current_revision, current_status = source_state()
         if current_revision != revision or (current_status and not allow_dirty):
             raise ReleaseError("Git status changed during native compilation")

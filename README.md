@@ -1,6 +1,6 @@
 # CodeAgent
 
-CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent 内核进程 `codeagent-core`、平台插件、Core SDK，以及用于开发调试的最小终端客户端和网页客户端。
+CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent 内核进程 `codeagent`（Cargo 包名 `codeagent-core`）、平台插件、Core SDK，以及用于开发调试的最小终端客户端和网页客户端。
 
 系统架构、系统规格和跨模块契约的设计文档在 [CodeAgentDesign](https://atomgit.com/rit-cac/CodeAgentDesign) 维护。本仓的文档面向运行、开发和维护，入口见[文档索引](#文档索引)。
 
@@ -8,7 +8,7 @@ CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent �
 
 ## Core 概览
 
-`codeagent-core` 是一个本机常驻的 Agent 后端，由 `core-bootstrap` 完成启动和插件装配。它提供以下能力：
+`codeagent` 运行本机 Agent 后端，默认交互模式启动 TUI，`serve` 支持独立运行，由 `core-bootstrap` 完成启动和插件装配。它提供以下能力：
 
 - **会话与 Turn**：创建会话、提交输入、取消和恢复运行。状态保存在数据目录中，重启后可以恢复。
 - **模型与工具执行**：访问 OpenAI-compatible 模型端点；工具经工具运行时登记，通过权限与安全检查后执行。
@@ -36,7 +36,7 @@ CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent �
 CodeAgent/
 ├── apps/
 │   ├── dev/                    # 开发启动器 codeagent-dev-launcher，供 cargo dev 使用
-│   └── server/                 # Core 进程入口，产出 codeagent-core（兼容名 codeagent-server）
+│   └── server/                 # Core 进程入口，产出 codeagent（历史服务入口 codeagent-server）
 ├── clients/
 │   ├── agent-client-sdk/rust/  # 供 Rust 应用使用的 codeagent-sdk
 │   ├── tui/                    # 开发调试用的最小终端客户端 agent-client-tui
@@ -122,7 +122,7 @@ cargo run --locked -p codeagent-plugin-tutorial --example hello
 
 ```powershell
 $env:CODEAGENT_BEARER_TOKEN = [Guid]::NewGuid().ToString('N')
-cargo run --locked -p codeagent-core --bin codeagent-core -- `
+cargo run --locked -p codeagent-core --bin codeagent -- `
   --data-dir ./tmp/dev-instance `
   --bind 127.0.0.1:18765
 ```
