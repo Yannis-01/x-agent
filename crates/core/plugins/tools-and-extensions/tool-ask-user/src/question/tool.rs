@@ -1,13 +1,15 @@
 //! `AskUserQuestion` 的执行体：解析参数、校验、登记挂起、按用户答复收口。
 //!
-//! 执行体不直接写会话存储，也不直接发事件：前者由调用方的检查点机制负责，后者通过
-//! [`QuestionPublisher`] 端口交给集成层。这样问答工具只承担“合法的表单 + 一次性的
-//! 决策”这一件事。
+//! 执行体不直接发事件：状态变化通过 [`QuestionEvents`] 端口交给集成层，由它决定
+//! 如何通知客户端。这样问答工具只承担“合法的表单 + 一次性的决策”这一件事。
 
 use super::model::{
     ASK_USER_QUESTION_DESCRIPTION, ASK_USER_QUESTION_TOOL_NAME, AskUserQuestionInput,
     AskUserQuestionOutput, PendingQuestion, PendingQuestionAgent, PendingQuestionTool,
     QuestionAnswer,
+};
+use super::events::{
+    QuestionAskedProperties, QuestionRejectedProperties, QuestionRepliedProperties,
 };
 use super::store::{PendingQuestionStore, QuestionDecision, QuestionStoreError};
 use super::validate::{self, QuestionValidationError};
@@ -28,6 +30,14 @@ pub const TIMEOUT_REASON: &str = "Timed out waiting for the user's answers.";
 
 /// 提问被取消时给模型的原因。
 pub const CANCELLED_REASON: &str = "The question was cancelled.";
+
+/// 事件时间戳：从 Unix 纪元起经过的微秒数，与权限事件使用同一口径。
+fn event_timestamp() -> super::events::EventTimestamp {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_micros() as u64)
+        .unwrap_or(0)
+}
 
 /// 发起一次提问所需的上下文。
 #[derive(Clone, Debug)]
@@ -65,51 +75,26 @@ pub enum AskUserQuestionOutcome {
     },
 }
 
-/// 问答事实的记录端口。
+/// 问答的对外通知出口。
 ///
-/// 这个端口记录的是问答的生命周期事实：提出、答复、拒绝。它与内存中的挂起表共同
-/// 构成一次提问的完整状态，因此**记录失败必须让调用方知道**：答复在落库成功之前
-/// 不会被确认，否则用户提交的答案会在一次写入失败后静默丢失，且无法重试。
-pub trait QuestionPublisher: Send + Sync {
-    /// 记录一次提问。失败时这次提问不会进入等待。
-    fn asked(&self, pending: &PendingQuestion) -> Result<(), QuestionStoreError>;
-    /// 记录一次答复。`answers` 按题目顺序排列，是 `question.replied` 事件负载的来源。
-    fn replied(
-        &self,
-        pending: &PendingQuestion,
-        answers: &[Vec<String>],
-        metadata: &super::model::QuestionResultMetadata,
-    ) -> Result<(), QuestionStoreError>;
-    /// 记录一次拒绝、超时或中止。
-    fn rejected(
-        &self,
-        pending: &PendingQuestion,
-        reason: Option<&str>,
-    ) -> Result<(), QuestionStoreError>;
+/// 与权限审批一致：待答复状态只存在于进程内的挂起表，事件直接交给宿主的事件总线，
+/// 不依赖会话存储，也不参与任何事务。
+pub trait QuestionEvents: Send + Sync {
+    /// 一次提问开始等待用户。
+    fn asked(&self, event: QuestionAskedProperties);
+    /// 用户提交了答案。
+    fn replied(&self, event: QuestionRepliedProperties);
+    /// 用户拒绝回答，或系统以拒绝收口。
+    fn rejected(&self, event: QuestionRejectedProperties);
 }
 
-/// 不记录任何事实的实现，用于没有接入会话存储的场景。
-pub struct NoopQuestionPublisher;
+/// 不发出任何通知的实现，用于没有接入事件总线的宿主与测试。
+pub struct NoopQuestionEvents;
 
-impl QuestionPublisher for NoopQuestionPublisher {
-    fn asked(&self, _pending: &PendingQuestion) -> Result<(), QuestionStoreError> {
-        Ok(())
-    }
-    fn replied(
-        &self,
-        _pending: &PendingQuestion,
-        _answers: &[Vec<String>],
-        _metadata: &super::model::QuestionResultMetadata,
-    ) -> Result<(), QuestionStoreError> {
-        Ok(())
-    }
-    fn rejected(
-        &self,
-        _pending: &PendingQuestion,
-        _reason: Option<&str>,
-    ) -> Result<(), QuestionStoreError> {
-        Ok(())
-    }
+impl QuestionEvents for NoopQuestionEvents {
+    fn asked(&self, _event: QuestionAskedProperties) {}
+    fn replied(&self, _event: QuestionRepliedProperties) {}
+    fn rejected(&self, _event: QuestionRejectedProperties) {}
 }
 
 /// 一次提问的归属：工作目录与资源所有者。
@@ -141,20 +126,20 @@ impl QuestionOrigin {
 /// 面向模型的工具声明与执行入口。
 pub struct AskUserQuestionTool {
     store: PendingQuestionStore,
-    publisher: Arc<dyn QuestionPublisher>,
+    events: Arc<dyn QuestionEvents>,
     origin: QuestionOrigin,
 }
 
 impl AskUserQuestionTool {
-    /// 用挂起表、事实记录端口与提问归属装配一个执行体。
+    /// 用挂起表、事件出口与提问归属装配一个执行体。
     pub fn new(
         store: PendingQuestionStore,
-        publisher: Arc<dyn QuestionPublisher>,
+        events: Arc<dyn QuestionEvents>,
         origin: QuestionOrigin,
     ) -> Self {
         Self {
             store,
-            publisher,
+            events,
             origin,
         }
     }
@@ -283,24 +268,17 @@ impl AskUserQuestionTool {
                 });
             }
         };
-        // 先把提问标记为“等待用户”，再写入提问事实。提问事件与事实在同一个事务
-        // 里提交，客户端收到事件时这条提问一定已经可以答复；如果把标记放在写入
-        // 之后，事件先于标记到达的答复会被误判为“找不到”。
-        // 写入失败时撤回登记：这次提问不进入等待，本轮的交互名额随之释放。
+        // 先把提问标记为“等待用户”，再通知客户端：事件到达时这条提问一定已经
+        // 可以答复；如果先发事件，抢在标记之前到达的答复会被误判为“找不到”。
         // 登记已经不在了（插件退役或所属会话在登记期间被删除）就直接收尾，
-        // 不再写入没人等待的提问事实。
+        // 不为没人等待的提问发出通知。
         if !self.store.mark_recorded(&registered.question.id) {
             return Err(ToolRuntimeError::Cancelled);
         }
-        if let Err(error) = self.publisher.asked(&registered.question) {
-            let _ = self.store.settle(
-                &registered.question.id,
-                QuestionDecision::rejected(CANCELLED_REASON),
-            );
-            return Err(ToolRuntimeError::Execution {
-                detail: error.to_string(),
-            });
-        }
+        self.events.asked(super::events::asked(
+            &registered.question,
+            event_timestamp(),
+        ));
 
         // 等待用户在 question.reply / question.reject 上收口。
         match registered.decision.await {
@@ -385,9 +363,8 @@ impl AskUserQuestionTool {
             turn_id: request.turn_id,
         };
 
-        // 先登记到挂起表以占用本轮名额，标记为“等待用户”后再写入提问事实：提问
-        // 事件与事实同事务提交，客户端收到事件时这条提问一定可以答复。写入失败时
-        // 立即撤回登记，这次提问不进入等待。
+        // 先登记到挂起表以占用本轮名额，标记为“等待用户”后再通知客户端：
+        // 事件到达时这条提问一定可以答复。
         let registered = self
             .store
             .register(pending)
@@ -396,13 +373,10 @@ impl AskUserQuestionTool {
         if !self.store.mark_recorded(&registered.question.id) {
             return Err(QuestionToolError::Store(QuestionStoreError::SessionClosed));
         }
-        if let Err(error) = self.publisher.asked(&registered.question) {
-            let _ = self.store.settle(
-                &registered.question.id,
-                QuestionDecision::rejected(CANCELLED_REASON),
-            );
-            return Err(QuestionToolError::Store(error));
-        }
+        self.events.asked(super::events::asked(
+            &registered.question,
+            event_timestamp(),
+        ));
         Ok(AskUserQuestionOutcome::Waiting {
             request_id: registered.question.id,
             decision: registered.decision,
@@ -478,9 +452,6 @@ impl AskUserQuestionTool {
         let result = super::model::QuestionToolResult::assemble(&pending.questions, &answers);
         // 事件负载按契约是逐题的字符串数组：多选为多个元素，自由文本作为其中一个元素。
         let wire_answers: Vec<Vec<String>> = answers.iter().map(QuestionAnswer::wire).collect();
-        self.publisher
-            .replied(pending, &wire_answers, &result.metadata)
-            .map_err(QuestionToolError::Store)?;
         self.store
             .settle(
                 request_id,
@@ -489,6 +460,11 @@ impl AskUserQuestionTool {
                 },
             )
             .map_err(QuestionToolError::Store)?;
+        self.events.replied(super::events::replied(
+            pending,
+            &wire_answers,
+            event_timestamp(),
+        ));
         Ok(result)
     }
 
@@ -499,16 +475,13 @@ impl AskUserQuestionTool {
             .store
             .begin_settle(request_id)
             .map_err(QuestionToolError::Store)?;
-        if let Err(error) = self.publisher.rejected(&pending, reason) {
-            self.recover_failed_settle(request_id, &QuestionToolError::Store(error.clone()));
-            return Err(QuestionToolError::Store(error));
-        }
         self.store
             .settle(
                 request_id,
                 QuestionDecision::rejected(reason.unwrap_or(DECLINED_REASON)),
             )
             .map_err(QuestionToolError::Store)?;
+        self.events.rejected(super::events::rejected(&pending, reason, event_timestamp()));
         Ok(())
     }
 
@@ -518,7 +491,8 @@ impl AskUserQuestionTool {
     /// 不让一次写入失败把整个会话的中止卡住。
     pub fn reject_session(&self, session_id: &str, reason: &str) {
         for pending in self.store.reject_session(session_id, reason) {
-            let _ = self.publisher.rejected(&pending, Some(reason));
+            self.events
+                .rejected(super::events::rejected(&pending, Some(reason), event_timestamp()));
         }
     }
 
