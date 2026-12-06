@@ -11,6 +11,8 @@ use tool_execution_contracts::{
     ToolName, ToolRegistrationOwner,
 };
 
+use super::super::tool_batch::CallEffect;
+
 /// 三个槽位，依次放入“第一个、第二个、第三个”的结果。
 fn filled_slots() -> ResultSlots<ToolResult> {
     let mut slots = ResultSlots::new(3);
@@ -54,16 +56,27 @@ struct ScriptedRuntime {
     invoked: Mutex<Vec<String>>,
     /// 准备这个调用时服务调用本身出错；它之后的调用不会再被准备。
     fails_at: String,
+    /// 必须独占执行的调用；没有列出的调用都可以与其他调用同时执行。
+    exclusive: Vec<String>,
 }
 
 impl ScriptedRuntime {
     /// 创建一个替身：准备 `fails_at` 这个调用时服务调用本身出错，其余调用准备成功。
+    ///
+    /// 所有调用都可以与其他调用同时执行；需要独占调用的测试用 [`Self::with_exclusive`]。
     fn new(fails_at: &str) -> Self {
         Self {
             prepared: Mutex::new(Vec::new()),
             invoked: Mutex::new(Vec::new()),
             fails_at: fails_at.to_owned(),
+            exclusive: Vec::new(),
         }
+    }
+
+    /// 让 `ids` 里的调用必须独占执行；返回修改后的替身，便于链式调用。
+    fn with_exclusive(mut self, ids: &[&str]) -> Self {
+        self.exclusive = ids.iter().map(|id| (*id).to_owned()).collect();
+        self
     }
 
     /// 返回收到准备请求的调用标识，按收到的顺序。
@@ -88,8 +101,13 @@ impl BatchRuntime for ScriptedRuntime {
             if call.id == self.fails_at {
                 return None;
             }
+            let effect = if self.exclusive.iter().any(|id| id == call.id) {
+                CallEffect::Exclusive
+            } else {
+                CallEffect::Parallel
+            };
             Some(PreparedSlot::Runnable {
-                effect: super::super::tool_batch::CallEffect::Parallel,
+                effect,
                 call: prepared_call(call.id),
             })
         })
@@ -241,6 +259,33 @@ async fn ut_a_failed_service_call_answers_the_remaining_calls_as_unavailable() {
         [
             ToolResult::Completed("done:a".into()),
             unavailable.clone(),
+            unavailable
+        ]
+    );
+}
+
+/// UT for `BatchRunner::run_batch`
+///
+/// # Brief
+/// 1. 三个调用，第一个必须独占执行，所以整批逐个执行；准备第三个调用时服务调用出错。
+/// 2. 确认第一个和第二个调用已经依次执行完，结果保留；第三个记为不可用，取出结果时
+///    不终止运行。
+#[tokio::test]
+async fn ut_a_failed_service_call_in_a_sequential_batch_keeps_earlier_results() {
+    let runtime = ScriptedRuntime::new("c").with_exclusive(&["a"]);
+    let ctx = context_with_three_calls();
+
+    let results = run_batch(&runtime, &ctx).await;
+
+    // 逐个执行：轮到第三个调用时才准备它，这时前两个调用都已经执行完。
+    assert_eq!(runtime.prepared(), ["a", "b", "c"]);
+    assert_eq!(runtime.invoked(), ["a", "b"]);
+    let unavailable = ToolResult::Failed("tool runtime is unavailable".into());
+    assert_eq!(
+        results,
+        [
+            ToolResult::Completed("done:a".into()),
+            ToolResult::Completed("done:b".into()),
             unavailable
         ]
     );
