@@ -203,6 +203,9 @@ fn seek(lines: &[Line<'_>], pattern: &[String], start: usize, eof: bool) -> Opti
         return Some(start);
     }
     let last = lines.len().checked_sub(pattern.len())?;
+    if start > last {
+        return None;
+    }
     let first = if eof { last } else { start };
     for pass in 0..4 {
         if let Some(index) = (first..=last).find(|&i| {
@@ -359,20 +362,13 @@ pub(super) fn patch(raw: &str, hunks: &[FsPatchHunk], limit: usize) -> Result<St
         lines.splice(index..end, replacement);
     }
     let mut out = String::new();
-    for (index, line) in lines.iter().enumerate() {
+    let mut ending = "\n";
+    for line in &lines {
         append(&mut out, line.text, limit)?;
-        if index + 1 < lines.len() || !line.text.is_empty() {
-            let ending = if line.ending.is_empty() {
-                lines
-                    .get(index.wrapping_sub(1))
-                    .map(|l| l.ending)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or("\n")
-            } else {
-                line.ending
-            };
-            append(&mut out, ending, limit)?;
+        if !line.ending.is_empty() {
+            ending = line.ending;
         }
+        append(&mut out, ending, limit)?;
     }
     Ok(out)
 }

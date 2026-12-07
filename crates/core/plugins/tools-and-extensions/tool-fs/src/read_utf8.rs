@@ -226,8 +226,20 @@ async fn execute(
         return Ok(denied());
     }
     let page = async {
+        let before = fs
+            .stat(&target, control.signal())
+            .await?
+            .ok_or_else(|| FsError::new(FsErrorCode::NotFound, "file does not exist"))?;
         let stream = fs.stream_text(&target, control.signal()).await?;
-        line_view(stream, offset, limit).await
+        let output = line_view(stream, offset, limit).await?;
+        let after = fs.stat(&target, control.signal()).await?;
+        if after.is_none_or(|stat| stat.version != before.version) {
+            return Err(FsError::new(
+                FsErrorCode::StaleVersion,
+                "file changed while being read",
+            ));
+        }
+        Ok(output)
     };
     let output = match control.run(page).await? {
         Ok(output) => output,

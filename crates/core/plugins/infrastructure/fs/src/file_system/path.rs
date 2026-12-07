@@ -38,6 +38,12 @@ pub(crate) fn resolve(path: &Path, cwd: &Path) -> Result<FsTarget, FsError> {
     Ok(FsTarget::new(FsTargetKey::new(physical), display))
 }
 
+pub(super) fn resolve_dir_entry(path: &Path) -> io::Result<(FsTargetKey, FsStat)> {
+    let physical = fs::canonicalize(path)?;
+    let stat = stat_path(&physical)?;
+    Ok((FsTargetKey::new(physical), stat))
+}
+
 pub(super) fn display_path(path: &Path, cwd: &Path) -> Result<PathBuf, FsError> {
     if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
         return Err(FsError::new(

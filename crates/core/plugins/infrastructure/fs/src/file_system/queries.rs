@@ -100,14 +100,12 @@ pub(crate) fn list_dir(
             .map_err(|error| io_error("list directory", display, error))?
             .file_name();
         let listed_path = target.key().as_path().join(&name);
-        // Resolution uses an absolute filename so a child literally named "~" stays literal.
-        let key = match path::resolve(&listed_path, Path::new("")) {
-            Ok(child) => child.key().clone(),
-            Err(error) if error.code == FsErrorCode::NotFound => FsTargetKey::new(listed_path),
-            Err(error) => return Err(error),
+        let child_display = display.join(&name);
+        let (key, info) = match path::resolve_dir_entry(&listed_path) {
+            Ok((key, stat)) => (key, Some(stat)),
+            Err(error) if unresolved_entry(&error) => (FsTargetKey::new(listed_path), None),
+            Err(error) => return Err(io_error("resolve directory entry", &child_display, error)),
         };
-        let child = FsTarget::new(key, display.join(&name));
-        let info = path::stat(&child)?;
         result.push(FsDirEntry {
             name,
             kind: info.as_ref().map_or(FsEntryType::Other, |stat| stat.kind),
@@ -116,12 +114,23 @@ pub(crate) fn list_dir(
                 .filter(|stat| stat.kind == FsEntryType::File)
                 .map(|stat| stat.size),
             version: info.map(|stat| stat.version),
-            target: child,
+            target: FsTarget::new(key, child_display),
         });
     }
     result.sort_unstable_by(|a, b| a.name.cmp(&b.name));
     check_cancelled(signal)?;
     Ok(result)
+}
+
+fn unresolved_entry(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    let loop_error = rustix::io::Errno::LOOP.raw_os_error();
+    #[cfg(windows)]
+    let loop_error = windows_sys::Win32::Foundation::ERROR_CANT_RESOLVE_FILENAME as i32;
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+    ) || error.raw_os_error() == Some(loop_error)
 }
 
 pub(crate) fn read_byte_range(

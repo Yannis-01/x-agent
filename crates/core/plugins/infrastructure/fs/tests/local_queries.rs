@@ -358,3 +358,99 @@ async fn preserves_native_drive_and_unc_path_rules() {
     );
     activation.deactivate().await.unwrap();
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn lists_a_looping_link_alongside_versioned_regular_files() {
+    use std::os::unix::fs::symlink;
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("note"), b"ok").unwrap();
+    symlink("loop", dir.path().join("loop")).unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (activation, service) = service(&runtime, dir.path()).await;
+    let signal = CancellationToken::new();
+    let root = service
+        .resolve(Path::new("."), None, &signal)
+        .await
+        .unwrap();
+
+    let entries = service.list_dir(&root, &signal).await.unwrap();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].name, "loop");
+    assert_eq!(entries[0].kind, FsEntryType::Other);
+    assert!(entries[0].size.is_none() && entries[0].version.is_none());
+    assert_eq!(
+        entries[0].target.display_path(),
+        root.display_path().join("loop")
+    );
+    assert_eq!(entries[1].name, "note");
+    assert_eq!(entries[1].kind, FsEntryType::File);
+    let stat = service
+        .stat(&entries[1].target, &signal)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(entries[1].version.as_ref(), Some(&stat.version));
+    activation.deactivate().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_watch_callback_can_request_close_without_waiting_for_itself() {
+    use fs_contracts::FsWatchHandle;
+    use std::sync::OnceLock;
+
+    let dir = tempfile::tempdir().unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (activation, service) = service(&runtime, dir.path()).await;
+    let signal = CancellationToken::new();
+    let target = service
+        .resolve(Path::new("note"), None, &signal)
+        .await
+        .unwrap();
+    let slot = Arc::new(OnceLock::<FsWatchHandle>::new());
+    let subscription = Arc::downgrade(&slot);
+    let executor = tokio::runtime::Handle::current();
+    let (release, wait) = std::sync::mpsc::channel();
+    let wait = std::sync::Mutex::new(wait);
+    let (send, mut receive) = mpsc::unbounded_channel();
+    let watcher = service
+        .watch(
+            &target,
+            Arc::new(move |_| {
+                let slot = subscription.upgrade().unwrap();
+                if let Some(handle) = slot.get() {
+                    let closed = executor
+                        .block_on(async { timeout(Duration::from_secs(2), handle.close()).await });
+                    let _ = send.send(closed);
+                    wait.lock()
+                        .unwrap()
+                        .recv_timeout(Duration::from_secs(8))
+                        .unwrap();
+                }
+            }),
+            &signal,
+        )
+        .await
+        .unwrap();
+    slot.set(watcher).unwrap();
+    fs::write(dir.path().join("note"), b"change").unwrap();
+    let result = timeout(Duration::from_secs(8), receive.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let error = result
+        .expect("callback must not wait for itself")
+        .unwrap_err();
+    assert_eq!(error.code, FsErrorCode::IoError);
+    let mut external_close = std::pin::pin!(slot.get().unwrap().close());
+    assert!(futures_util::poll!(&mut external_close).is_pending());
+    release.send(()).unwrap();
+    timeout(Duration::from_secs(4), external_close)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(4), activation.deactivate())
+        .await
+        .unwrap()
+        .unwrap();
+}

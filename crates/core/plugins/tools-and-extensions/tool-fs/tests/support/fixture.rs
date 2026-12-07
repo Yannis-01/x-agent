@@ -56,6 +56,7 @@ pub struct MemoryFs {
     pub resolves: AtomicUsize,
     pub reads: AtomicUsize,
     pub stream_chunk_bytes: AtomicUsize,
+    pub next_text_stream: Mutex<Option<FsTextStream>>,
     pub writes: AtomicUsize,
     pub fail_read_with: Mutex<Option<FsErrorCode>>,
     /// Test hook: mutate the stored version right before a ReplaceIfVersion
@@ -251,6 +252,9 @@ impl FileStore for MemoryFs {
             }
             if signal.is_cancelled() {
                 return Err(FsError::new(FsErrorCode::Aborted, "cancelled"));
+            }
+            if let Some(stream) = self.next_text_stream.lock().unwrap().take() {
+                return Ok(stream);
             }
             let text = self
                 .files

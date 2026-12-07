@@ -13,6 +13,10 @@ use std::{
 };
 use tokio::sync::{Notify, watch};
 
+tokio::task_local! {
+    static ACTIVE_CALLBACK: watch::Receiver<bool>;
+}
+
 struct Subscription {
     closing: CancellationToken,
     done: watch::Receiver<bool>,
@@ -27,6 +31,15 @@ impl FsWatchSubscription for Subscription {
         self.request_close();
         let mut done = self.done.clone();
         Box::pin(async move {
+            if ACTIVE_CALLBACK
+                .try_with(|active| active.same_channel(&done))
+                .unwrap_or(false)
+            {
+                return Err(FsError::new(
+                    FsErrorCode::IoError,
+                    "watch callback cannot wait for its own completion",
+                ));
+            }
             done.wait_for(|done| *done)
                 .await
                 .map_err(|_| FsError::new(FsErrorCode::IoError, "watch worker stopped"))?;
@@ -107,6 +120,7 @@ pub(crate) fn open(
     let closing = CancellationToken::new();
     let stop = closing.clone();
     let (finished, done) = watch::channel(false);
+    let subscription = done.clone();
     tokio::spawn(async move {
         let _permit = permit;
         loop {
@@ -123,9 +137,12 @@ pub(crate) fn open(
                 .take()
                 .map_or(Ok(()), |error| Err(watch_error(error, &watched)));
             let callback = changed.clone();
-            if tokio::task::spawn_blocking(move || callback(result))
-                .await
-                .is_err()
+            let active = subscription.clone();
+            if tokio::task::spawn_blocking(move || {
+                ACTIVE_CALLBACK.sync_scope(active, || callback(result))
+            })
+            .await
+            .is_err()
             {
                 break;
             }
