@@ -4,6 +4,7 @@ use crate::SlashCommandRegistry;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use std::{convert::Infallible, sync::Arc};
 
+/// 斜杠命令插件：创建注册表并把它发布为服务。
 pub struct SlashCommandPlugin;
 
 impl Plugin for SlashCommandPlugin {

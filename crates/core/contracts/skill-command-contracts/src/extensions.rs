@@ -12,12 +12,16 @@ pub use codeagent_extension_assets::{CommandFields, Policy, RunContext, Shell, S
 /// 高于 Claude，Claude 高于 agents。
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum CompatSource {
+    /// 按工具的通用约定放置的目录（`agents`）。
     Agents,
+    /// Claude Code 的目录。
     Claude,
+    /// OpenCode 的目录。
     OpenCode,
 }
 
 impl CompatSource {
+    /// 目录的名称，也是接口和日志中标识这个来源的写法。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Agents => "agents",
@@ -30,8 +34,11 @@ impl CompatSource {
 /// 插件被安装在哪一层。
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub enum PluginScope {
+    /// 安装在项目本地目录 `<项目>/.cac/local` 的插件。
     Local,
+    /// 安装在项目目录的插件。
     Project,
+    /// 安装在用户目录的插件。
     User,
 }
 
@@ -57,6 +64,7 @@ pub enum ExtensionScope {
 }
 
 impl ExtensionScope {
+    /// 来源的标识，与接口返回的 `scope` 字段一致。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Compat(CompatSource::Agents) => "agents",
@@ -120,6 +128,7 @@ pub enum SkillState {
 }
 
 impl SkillState {
+    /// 状态的标识：`on`、`name-only`、`user-only` 或 `off`。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::On => "on",
@@ -129,6 +138,7 @@ impl SkillState {
         }
     }
 
+    /// 由标识得到状态。不是上述四种写法时返回 `None`。
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "on" => Some(Self::On),
@@ -180,6 +190,7 @@ pub enum Caller {
 }
 
 impl Caller {
+    /// 调用方的标识：`user` 或 `model`，用在错误信息中。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::User => "user",
@@ -188,16 +199,23 @@ impl Caller {
     }
 }
 
+/// 一个技能的概要：清单、详情接口和模型看到的清单都用它。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SkillSummary {
+    /// 技能的名称，用户和模型都用它调用。
     pub name: String,
+    /// 文件头中的描述。
     pub description: String,
     /// 来自 `when_to_use` / `when-to-use` 的可选路由提示。
     pub when_to_use: Option<String>,
     /// 来自 frontmatter 的可选版本号。
     pub version: Option<String>,
+    /// 技能来自哪一层。
     pub scope: ExtensionScope,
+    /// 当前的可见性状态。
     pub state: SkillState,
+    /// 给人看的文件位置。其中的目录分隔符已统一成正斜杠，不能当作路径
+    /// 使用；需要真实路径时用 [`SkillDefinition::directory`]。
     pub path: String,
     /// 技能是否为目录形式（`<name>/SKILL.md`）。删除时据此决定移除整个
     /// 目录还是只移除 `path` 这一个文件。不能从文件名推断：根目录下直接
@@ -236,20 +254,29 @@ impl SkillSummary {
     }
 }
 
+/// 一个技能的完整内容：概要加上正文。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SkillDefinition {
+    /// 技能的概要。
     pub summary: SkillSummary,
+    /// 正文的原文。
     pub content: String,
     /// 技能文件所在目录的真实路径，供 `${CODEAGENT3_SKILL_DIR}` 使用。它与
     /// `summary.path` 不同：后者是给人看的展示字符串，不能当作路径使用。
     pub directory: std::path::PathBuf,
 }
 
+/// 一个命令的概要：清单、详情接口和模型看到的清单都用它。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandSummary {
+    /// 命令的名称，用户和模型都用它调用。
     pub name: String,
+    /// 文件头中的描述。
     pub description: String,
+    /// 命令来自哪一层。
     pub scope: ExtensionScope,
+    /// 给人看的文件位置。其中的目录分隔符已统一成正斜杠，不能当作路径
+    /// 使用；需要真实路径时用 [`CommandDefinition::directory`]。
     pub path: String,
     /// 文件头中的调用策略字段。
     pub fields: CommandFields,
@@ -275,9 +302,12 @@ impl CommandSummary {
     }
 }
 
+/// 一个命令的完整内容：概要加上正文。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct CommandDefinition {
+    /// 命令的概要。
     pub summary: CommandSummary,
+    /// 正文的原文。
     pub content: String,
     /// 命令文件所在目录的真实路径，供 `${CODEAGENT3_SKILL_DIR}` 使用。
     pub directory: std::path::PathBuf,
@@ -293,8 +323,12 @@ pub struct CommandDefinition {
 /// 来源用它确定去哪里扫描。`None` 表示进程的当前工作目录。它们都有默认
 /// 实现，转调不带目录的方法，不区分目录的来源无需改动。
 pub trait SkillProvider: Send + Sync + 'static {
+    /// 列出这个来源提供的全部技能。
     fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError>;
+    /// 按名称取出一个技能的完整内容；没有这个技能时返回
+    /// [`ExtensionError::NotFound`]。
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError>;
+    /// 同 `list`，但到 `directory` 这个工作目录里查找项目级的技能。
     fn list_at(
         &self,
         directory: Option<&std::path::Path>,
@@ -302,6 +336,7 @@ pub trait SkillProvider: Send + Sync + 'static {
         let _ = directory;
         self.list()
     }
+    /// 同 `get`，但到 `directory` 这个工作目录里查找项目级的技能。
     fn get_at(
         &self,
         name: &str,
@@ -322,6 +357,7 @@ pub trait SkillProvider: Send + Sync + 'static {
             "this skill source cannot remove assets".to_owned(),
         ))
     }
+    /// 同 `remove`，但要删除的技能到 `directory` 这个工作目录里查找。
     fn remove_at(
         &self,
         name: &str,
@@ -330,6 +366,7 @@ pub trait SkillProvider: Send + Sync + 'static {
         let _ = directory;
         self.remove(name)
     }
+    /// 这个来源所在的层；默认是用户级 [`ExtensionScope::User`]。
     fn scope(&self) -> ExtensionScope {
         ExtensionScope::User
     }
@@ -342,8 +379,12 @@ pub trait SkillProvider: Send + Sync + 'static {
 /// 提示词命令候选的一个来源。`scope()` 和 `priority()` 的用法见
 /// [`SkillProvider`]，带工作目录的方法见那里以 `_at` 结尾的方法。
 pub trait CommandProvider: Send + Sync + 'static {
+    /// 列出这个来源提供的全部命令。
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError>;
+    /// 按名称取出一个命令的完整内容；没有这个命令时返回
+    /// [`ExtensionError::NotFound`]。
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
+    /// 同 `list`，但到 `directory` 这个工作目录里查找项目级的命令。
     fn list_at(
         &self,
         directory: Option<&std::path::Path>,
@@ -351,6 +392,7 @@ pub trait CommandProvider: Send + Sync + 'static {
         let _ = directory;
         self.list()
     }
+    /// 同 `get`，但到 `directory` 这个工作目录里查找项目级的命令。
     fn get_at(
         &self,
         name: &str,
@@ -370,6 +412,7 @@ pub trait CommandProvider: Send + Sync + 'static {
             "this command source cannot remove assets".to_owned(),
         ))
     }
+    /// 同 `remove`，但要删除的命令到 `directory` 这个工作目录里查找。
     fn remove_at(
         &self,
         name: &str,
@@ -378,29 +421,36 @@ pub trait CommandProvider: Send + Sync + 'static {
         let _ = directory;
         self.remove(name)
     }
+    /// 这个来源所在的层；默认是用户级 [`ExtensionScope::User`]。
     fn scope(&self) -> ExtensionScope {
         ExtensionScope::User
     }
+    /// 同一 scope 内的次级排序键。默认为 `0`。
     fn priority(&self) -> u32 {
         0
     }
 }
 
+/// 技能与命令的操作失败的种类。
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum ExtensionError {
+    /// 没有这个名字的技能或命令。
     #[error("extension {0} was not found")]
     NotFound(String),
+    /// 技能或命令已被禁用。
     #[error("extension {0} is disabled")]
     Disabled(String),
     /// 调用方不能调用这个资产：`UserOnly` 的技能被模型调用，或者文件头关闭了
     /// 这一方的调用。
     #[error("extension {0} is not available to the {1}")]
     NotInvocable(String, &'static str),
+    /// 文件的内容不合法。
     #[error("extension {0} is invalid: {1}")]
     Invalid(String, String),
     /// 资产被锁定（插件来源），不能更改其状态。
     #[error("extension {0} is locked by its provider")]
     Locked(String),
+    /// 存放技能或命令的文件暂时无法访问。
     #[error("extension storage is unavailable: {0}")]
     Unavailable(String),
     /// 这个来源不提供该操作（例如由插件或 MCP 提供的资产不能被删除）。

@@ -260,7 +260,7 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     let config = TempDir::new().unwrap();
-    for index in 0..35 {
+    for index in 0_i32..35_i32 {
         skill(
             &user.path().join("skills"),
             &format!("s{index:02}"),
@@ -282,7 +282,7 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
     }
     // Two extensions have been used, yesterday: `s34` three times and
     // `hot-command` once.
-    let yesterday = 1_000 * 86_400;
+    let yesterday = 1_000_u64 * 86_400;
     std::fs::write(
         config.path().join(".cac.json"),
         format!(
@@ -299,7 +299,7 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
     assert!(listed.contains(&"s34".to_owned()), "{listed:?}");
     assert!(listed.contains(&"hot-command".to_owned()), "{listed:?}");
     // The ones at the end of the alphabet give way.
-    for index in 29..34 {
+    for index in 29_i32..34_i32 {
         assert!(!listed.contains(&format!("s{index:02}")), "{listed:?}");
     }
     // A used skill outranks skills that were never used.

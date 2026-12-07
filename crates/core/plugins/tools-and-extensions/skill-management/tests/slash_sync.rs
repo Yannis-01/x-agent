@@ -193,7 +193,7 @@ async fn one_sync_reads_the_catalogue_once_regardless_of_how_many_skills_exist()
     // with the square of the skill count.
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
-    for index in 0..12 {
+    for index in 0_i32..12_i32 {
         write_skill(user.path(), &format!("skill-{index:02}"), "Body.");
     }
 

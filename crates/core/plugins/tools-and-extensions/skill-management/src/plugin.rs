@@ -11,6 +11,7 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 /// 斜杠命令同步器重新读取目录的间隔。
 const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
+/// 技能管理插件：创建技能目录并发布服务，再把技能同步到斜杠命令注册表。
 pub struct SkillPlugin;
 
 impl Plugin for SkillPlugin {

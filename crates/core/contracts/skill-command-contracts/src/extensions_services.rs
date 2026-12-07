@@ -29,6 +29,7 @@ pub struct SkillProviderRegistration {
 }
 
 impl SkillProviderRegistration {
+    /// 登记编号。
     pub fn id(&self) -> ExtensionProviderId {
         self.id
     }
@@ -40,12 +41,14 @@ impl Drop for SkillProviderRegistration {
     }
 }
 
+/// 登记一个命令来源后得到的凭据，用它注销这个来源。
 pub struct CommandProviderRegistration {
     backend: Arc<dyn CommandCatalogBackend>,
     id: ExtensionProviderId,
 }
 
 impl CommandProviderRegistration {
+    /// 登记编号。
     pub fn id(&self) -> ExtensionProviderId {
         self.id
     }
@@ -128,9 +131,12 @@ fn check_command(summary: &CommandSummary, caller: Caller) -> Result<(), Extensi
     Ok(())
 }
 
+/// 技能目录的后端：合并各个来源、保存可见性状态，并选出常驻上下文的技能。
+/// [`SkillCatalogService`] 把它发布为一个服务。
 pub trait SkillCatalogBackend: Send + Sync + 'static {
     /// 列出进程当前工作目录下可见的全部技能。
     fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError>;
+    /// 按名称取出一个技能的完整内容。
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError>;
     /// 按名称和来源作用域查找，不做同名裁决。
     ///
@@ -219,6 +225,7 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
     /// 接入另一个技能来源。调用方负责 Provider 的生命周期，应在自身的代次
     /// 清理中注销它。
     fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> ExtensionProviderId;
+    /// 注销之前登记的技能来源。
     fn unregister_provider(&self, id: ExtensionProviderId);
     /// 从 `candidates`（模型可见的全部技能和命令的名称）中选出常驻上下文的
     /// 那些：配置中始终常驻的，加上按使用记录评分最高的至多 30 项。只在技能
@@ -248,9 +255,11 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
 }
 
 #[derive(Clone)]
+/// 发布到服务总线上的技能目录，其他插件通过它使用技能。
 pub struct SkillCatalogService(Arc<dyn SkillCatalogBackend>);
 
 impl SkillCatalogService {
+    /// 用给定的后端创建服务。
     pub fn new(backend: impl SkillCatalogBackend) -> Self {
         Self(Arc::new(backend))
     }
@@ -265,10 +274,12 @@ impl SkillCatalogService {
         &self.0
     }
 
+    /// 列出进程当前工作目录下可见的全部技能。
     pub fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
         self.0.list()
     }
 
+    /// 按名称取出一个技能的完整内容。
     pub fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
         self.0.get(name)
     }
@@ -293,6 +304,7 @@ impl SkillCatalogService {
         self.0.remove_in_scope(name, scope)
     }
 
+    /// 返回供实际使用的技能正文。
     pub fn load(&self, name: &str) -> Result<String, ExtensionError> {
         self.0.load(name)
     }
@@ -341,6 +353,7 @@ impl SkillCatalogService {
         self.0.remove_in_scope_at(name, scope, directory)
     }
 
+    /// 启用或禁用一个技能，返回更新后的概要。
     pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError> {
         self.0.set_enabled(name, enabled)
     }
@@ -360,6 +373,7 @@ impl SkillCatalogService {
         self.0.set_state_at(name, state, directory)
     }
 
+    /// 登记另一个技能来源，返回可用于注销它的凭据。
     pub fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> SkillProviderRegistration {
         let id = self.0.register_provider(provider);
         SkillProviderRegistration {
@@ -368,6 +382,7 @@ impl SkillCatalogService {
         }
     }
 
+    /// 注销之前登记的技能来源。
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
         self.0.unregister_provider(id);
     }
@@ -395,9 +410,12 @@ impl Service for SkillCatalogService {
     const NAME: &'static str = "codeagent.skill.catalog";
 }
 
+/// 命令目录的后端：合并各个来源并提供命令的内容。
+/// [`CommandCatalogService`] 把它发布为一个服务。
 pub trait CommandCatalogBackend: Send + Sync + 'static {
     /// 列出进程当前工作目录下的全部命令。
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError>;
+    /// 按名称取出一个命令的完整内容。
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
     /// 返回供实际使用的正文。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
@@ -444,6 +462,7 @@ pub trait CommandCatalogBackend: Send + Sync + 'static {
     }
     /// 接入另一个命令来源。注册顺序即优先级。
     fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId;
+    /// 注销之前登记的命令来源。
     fn unregister_provider(&self, id: ExtensionProviderId);
     /// 退役这份目录：之后它不再删除文件。
     ///
@@ -454,9 +473,11 @@ pub trait CommandCatalogBackend: Send + Sync + 'static {
 }
 
 #[derive(Clone)]
+/// 发布到服务总线上的命令目录，其他插件通过它使用命令。
 pub struct CommandCatalogService(Arc<dyn CommandCatalogBackend>);
 
 impl CommandCatalogService {
+    /// 用给定的后端创建服务。
     pub fn new(backend: impl CommandCatalogBackend) -> Self {
         Self(Arc::new(backend))
     }
@@ -466,14 +487,17 @@ impl CommandCatalogService {
         self.0.retire();
     }
 
+    /// 列出进程当前工作目录下的全部命令。
     pub fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError> {
         self.0.list()
     }
 
+    /// 按名称取出一个命令的完整内容。
     pub fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError> {
         self.0.get(name)
     }
 
+    /// 返回供实际使用的命令正文。
     pub fn load(&self, name: &str) -> Result<String, ExtensionError> {
         self.0.load(name)
     }
@@ -517,6 +541,7 @@ impl CommandCatalogService {
         self.0.load_for(name, caller, directory)
     }
 
+    /// 登记另一个命令来源，返回可用于注销它的凭据。
     pub fn register_provider(
         &self,
         provider: Arc<dyn CommandProvider>,
@@ -528,6 +553,7 @@ impl CommandCatalogService {
         }
     }
 
+    /// 注销之前登记的命令来源。
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
         self.0.unregister_provider(id);
     }

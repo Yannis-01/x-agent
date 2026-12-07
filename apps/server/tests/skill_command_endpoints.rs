@@ -158,10 +158,8 @@ impl ProjectDir {
     fn enter() -> Self {
         let previous = std::env::current_dir().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        // SAFETY: 当前目录同样是进程级状态；调用方持有 `SERIAL`。
-        unsafe {
-            std::env::set_current_dir(directory.path()).unwrap();
-        }
+        // 当前目录同样是进程级状态；调用方持有 `SERIAL`，期间没有别的测试运行。
+        std::env::set_current_dir(directory.path()).unwrap();
         Self {
             previous,
             _directory: directory,
@@ -175,10 +173,8 @@ impl ProjectDir {
 
 impl Drop for ProjectDir {
     fn drop(&mut self) {
-        // SAFETY: 同上。
-        unsafe {
-            let _ = std::env::set_current_dir(&self.previous);
-        }
+        // 同上。
+        let _ = std::env::set_current_dir(&self.previous);
     }
 }
 
@@ -209,7 +205,7 @@ async fn start_with(
     let attachments = service.context_attachments();
     let serve = tokio::spawn(service.serve_until(pending()));
     // 等监听器开始接受连接后再发第一个请求。
-    for _ in 0..50 {
+    for _ in 0_u32..50 {
         if TcpStream::connect(address).await.is_ok() {
             break;
         }
@@ -485,7 +481,7 @@ async fn the_server_registers_the_skill_tool_at_startup() {
 #[tokio::test]
 async fn the_server_puts_the_available_assets_into_every_request() {
     use context_management_contracts::context::context_attachments::{
-        AttachmentContext, AttachmentType, CollectType, ContextAttachmentsApi,
+        AttachmentContext, AttachmentType, CollectType,
     };
     use core_contracts::SessionId;
 
@@ -689,7 +685,7 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
     ) -> u16 {
         match result {
             Ok(_) => 200,
-            Err(core_sdk::ClientError::Api(problem)) => u16::from(problem.status),
+            Err(core_sdk::ClientError::Api(problem)) => problem.status,
             Err(error) => panic!("an unexpected SDK error: {error:?}"),
         }
     }
@@ -1700,14 +1696,14 @@ async fn validation_reports_the_field_the_line_and_a_suggestion() {
     };
     // The file starts with `---` on line 1, so `context` is on line 4.
     let context = by("context");
-    assert_eq!(context["line"].as_f64(), Some(4.0), "{context}");
+    assert_eq!(context["line"].as_f64(), Some(4.0_f64), "{context}");
     assert_eq!(
         context["message"], "unknown context \"sideways\"",
         "{context}"
     );
     assert_eq!(context["suggestion"], "use `fork` or `inline`", "{context}");
     let shell = by("shell");
-    assert_eq!(shell["line"].as_f64(), Some(5.0), "{shell}");
+    assert_eq!(shell["line"].as_f64(), Some(5.0_f64), "{shell}");
     assert!(shell["suggestion"].is_string(), "{shell}");
 
     // A sound file passes.
@@ -1794,7 +1790,7 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     .await;
     assert_eq!(status, 200, "{session}");
     let session_id = session["id"].as_str().unwrap().to_owned();
-    let mut send = || async {
+    let send = || async {
         let (status, accepted) = request(
             server.address,
             "POST",
@@ -1818,14 +1814,14 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     // Only the number of uses and the time of the last one are stored, under
     // the name of the command.
     let first = release_record(&state_file);
-    assert_eq!(first["usageCount"], 1, "{first}");
+    assert_eq!(first["usageCount"], 1_i32, "{first}");
     assert!(first["lastUseAt"].is_u64(), "{first}");
     assert_eq!(first.as_object().unwrap().len(), 2, "{first}");
 
     // Using it again at once does not count: repeated uses within a minute are
     // one use.
     send().await;
-    assert_eq!(release_record(&state_file)["usageCount"], 1);
+    assert_eq!(release_record(&state_file)["usageCount"], 1_i32);
     server.serve.abort();
 }
 

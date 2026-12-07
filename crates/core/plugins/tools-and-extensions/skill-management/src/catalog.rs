@@ -34,6 +34,7 @@ pub const ADDITIONAL_ASSETS_DIR: &str = "CODEAGENT3_ADDITIONAL_ASSETS_DIR";
 /// 组合根交给插件的配置。
 #[derive(Clone, Debug)]
 pub struct SkillConfig {
+    /// 用户级技能目录，例如 `~/.cac/skills`。
     pub user_root: PathBuf,
     /// 没有给出工作目录时使用的项目级技能目录。
     pub project_root: PathBuf,
@@ -41,6 +42,7 @@ pub struct SkillConfig {
     pub additional_root: Option<PathBuf>,
     /// 可选的 JSON 状态文件，记录每个技能的可见性状态。
     pub state_path: Option<PathBuf>,
+    /// 单个技能文件允许的最大字节数；超过的文件被忽略。
     pub max_file_bytes: usize,
 }
 
@@ -58,6 +60,7 @@ impl SkillConfig {
         }
     }
 
+    /// 用用户级和项目级的技能目录创建配置，其余各项取默认值。
     pub fn new(user_root: impl Into<PathBuf>, project_root: impl Into<PathBuf>) -> Self {
         Self {
             user_root: user_root.into(),
@@ -121,6 +124,8 @@ struct LoadedSkill {
 }
 
 impl FileSystemSkillProvider {
+    /// 创建一个读取 `root` 目录的技能来源；`scope` 决定它在同名裁决中
+    /// 的优先级。
     pub fn new(root: impl Into<PathBuf>, scope: ExtensionScope, max_file_bytes: usize) -> Self {
         Self {
             root: root.into(),
@@ -282,9 +287,6 @@ impl StateStore {
     }
 }
 
-/// 合并、可见性和状态的所有者。重名按 scope 裁决（取值大的 scope 胜出，
-/// 见 [`ExtensionScope`]），再按 Provider 的 `priority()`，最后按注册顺序。
-/// Provider 列表按该键排序，因此第一个认识某名称的 Provider 即为胜出者。
 /// 来自配置模块的设置。与可见性覆盖有关的部分保存在 [`StateStore`] 中。
 struct SettingsState {
     /// 配置中始终常驻上下文的技能和命令（`alwaysResidentSkills`）。
@@ -314,6 +316,9 @@ type ResidentNames = std::collections::BTreeSet<String>;
 /// 常驻名单重新计算的有效期。使用记录只在使用时追加，不需要每次请求都重新统计。
 const RESIDENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// 合并、可见性和状态的所有者。重名按 scope 裁决（取值大的 scope 胜出，
+/// 见 [`ExtensionScope`]），再按 Provider 的 `priority()`，最后按注册顺序。
+/// Provider 列表按该键排序，因此第一个认识某名称的 Provider 即为胜出者。
 pub struct SkillCatalog {
     providers: Mutex<Vec<RegisteredSkillProvider>>,
     states: Mutex<StateStore>,
@@ -391,6 +396,8 @@ impl SkillCatalog {
         Ok(catalog)
     }
 
+    /// 登记一个技能来源，返回它的登记编号；用 [`Self::unregister_provider`]
+    /// 和这个编号可以注销它。
     pub fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> ExtensionProviderId {
         let id = self.next_provider_id.fetch_add(1, Ordering::Relaxed);
         let scope = provider.scope();
@@ -415,6 +422,7 @@ impl SkillCatalog {
         id
     }
 
+    /// 注销之前登记的技能来源。
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
         // 在锁内只摘除注册项；摘下来的项要等锁释放后才销毁。注册项可能持有
         // Provider 的最后一个 `Arc`，而 Provider 的析构可能释放它在同一个目录里

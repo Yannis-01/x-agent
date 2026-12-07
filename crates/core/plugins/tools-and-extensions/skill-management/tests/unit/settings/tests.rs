@@ -4,7 +4,7 @@ use skill_command_contracts::SkillState;
 #[test]
 fn settings_are_read_from_the_effective_document() {
     let effective = serde_json::json!({
-        "skillOverrides": { "alpha": "name-only", "beta": "user-only", "gamma": "off", "bad": "sideways", "number": 2 },
+        "skillOverrides": { "alpha": "name-only", "beta": "user-only", "gamma": "off", "bad": "sideways", "number": 2_i32 },
         "skills": { "paths": [" /extra/skills ", "", "/more/skills"] },
         "skillSearchEnabled": false,
         "alwaysResidentSkills": [" deploy ", "", "review"],

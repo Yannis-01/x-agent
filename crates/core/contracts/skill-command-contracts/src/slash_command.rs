@@ -30,6 +30,7 @@ pub fn valid_command_name(name: &str) -> bool {
 /// 使用装箱 Future 使该 trait 支持 dyn，注册表才能持有多个插件贡献的
 /// `Arc<dyn SlashCommandHandler>`。
 pub trait SlashCommandHandler: Send + Sync + 'static {
+    /// 执行一次调用。`raw_args` 是名称之后的原始参数文本。
     fn execute<'a>(
         &'a self,
         raw_args: &'a str,
@@ -39,14 +40,17 @@ pub trait SlashCommandHandler: Send + Sync + 'static {
 
 /// 一次调用的身份信息和取消令牌。handler 不得在调用结束后继续持有该上下文。
 pub struct SlashCommandContext<'a> {
+    /// 发起调用的会话；不是由会话发起时为 `None`。
     pub session_id: Option<&'a str>,
     /// 这次调用对应的工作目录。项目级的技能和命令随它变化；`None` 表示
     /// 进程的当前工作目录。
     pub directory: Option<&'a std::path::Path>,
+    /// 取消令牌：调用方取消或服务停止时触发。
     pub cancellation: core_contracts::CancellationToken,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
+/// 一次斜杠命令调用的结果：直接展示给用户的文本，或者要提交给模型的内容。
 pub enum SlashCommandResult {
     /// 直接展示给用户的文本；不会发送给模型。
     Text(String),
@@ -55,18 +59,26 @@ pub enum SlashCommandResult {
     Submit(String),
 }
 
+/// 执行或登记斜杠命令失败的种类。
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 pub enum SlashCommandError {
+    /// 没有登记过这个命令。
     #[error("command /{0} is not registered")]
     Unknown(String),
+    /// 命令的名称不合法。
     #[error("command name {0:?} is invalid")]
     InvalidName(String),
+    /// 同一个名称已经登记过。
     #[error("command /{0} is already registered")]
     Conflict(String),
+    /// 命令存在，但调用方不能调用它：对用户关闭的技能或命令，或者模型
+    /// 不能加载的技能。
     #[error("command /{0} is not available to the caller")]
     NotInvocable(String),
+    /// 调用时给出的参数不合法。
     #[error("command /{0} produced an invalid argument: {1}")]
     InvalidArgument(String, String),
+    /// 命令在执行过程中失败。
     #[error("command /{0} failed: {1}")]
     Failed(String, String),
 }

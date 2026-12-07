@@ -81,6 +81,7 @@ pub struct CommandSlashSync {
 }
 
 impl CommandSlashSync {
+    /// 创建一个还没有启动同步任务的同步器。
     pub fn new() -> Self {
         Self::default()
     }

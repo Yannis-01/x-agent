@@ -43,7 +43,9 @@ pub fn input_schema() -> Value {
 /// each optional.
 #[derive(Clone, Default)]
 pub struct Sources {
+    /// The skill catalog; `None` when the server has none.
     pub skills: Option<SkillCatalogService>,
+    /// The command catalog; `None` when the server has none.
     pub commands: Option<CommandCatalogService>,
     /// Same-name arbitration shared with the context listing. When present it
     /// decides whether a shared name loads the skill or the command.
@@ -51,6 +53,7 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// Whether neither catalog is present.
     pub fn is_empty(&self) -> bool {
         self.skills.is_none() && self.commands.is_none()
     }
@@ -210,6 +213,7 @@ pub struct SkillTool {
 }
 
 impl SkillTool {
+    /// Creates the tool over the given skill and command sources.
     pub fn new(sources: Sources) -> Self {
         Self { sources }
     }
@@ -267,6 +271,8 @@ pub struct SkillSearchTool {
 }
 
 impl SkillSearchTool {
+    /// 用给定的技能和命令来源创建搜索工具。搜索时从这些来源读取当前
+    /// 可供模型调用的项目。
     pub fn new(sources: Sources) -> Self {
         Self { sources }
     }

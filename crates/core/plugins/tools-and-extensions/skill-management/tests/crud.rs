@@ -296,7 +296,7 @@ async fn the_state_file_is_replaced_in_place_and_never_disappears() {
         );
         let parsed: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
-        assert_eq!(parsed["version"], 2);
+        assert_eq!(parsed["version"], 2_i32);
         assert!(
             !f.state.path().join("skills.json.tmp").exists(),
             "temporary file left behind"

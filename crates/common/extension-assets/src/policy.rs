@@ -43,11 +43,14 @@ pub enum RunContext {
 /// 文件中内联 shell 命令块使用的 shell。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Shell {
+    /// Bash，也就是 POSIX shell 的写法。
     Bash,
+    /// PowerShell。
     PowerShell,
 }
 
 impl Shell {
+    /// 文件头中的写法：`bash` 或 `powershell`。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bash => "bash",
@@ -112,6 +115,7 @@ impl Default for Policy {
 /// 技能文件的全部策略字段。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct SkillFields {
+    /// 技能和命令共用的调用策略字段。
     pub policy: Policy,
     /// `paths`：只有用户读写的文件匹配其中任一模式时，技能才会自动激活。
     pub paths: Vec<String>,
@@ -120,6 +124,7 @@ pub struct SkillFields {
 /// 命令文件的全部策略字段。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CommandFields {
+    /// 技能和命令共用的调用策略字段。
     pub policy: Policy,
     /// `name`：只用于显示，不影响触发名。
     pub display_name: Option<String>,
@@ -135,20 +140,25 @@ pub struct CommandFields {
 /// 一个字段的问题：字段名、在文件中的行号、说明和修改建议。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct FieldIssue {
+    /// 出问题的字段名，使用短横线的写法，例如 `disable-model-invocation`。
     pub field: String,
     /// 从 1 开始的文件行号。找不到对应的行时为 `None`。
     pub line: Option<u64>,
+    /// 问题的说明。
     pub message: String,
+    /// 修改建议；没有固定的建议时为 `None`。
     pub suggestion: Option<&'static str>,
 }
 
 /// 一次解析或校验得到的全部问题。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct FieldReport {
+    /// 发现的全部问题；为空表示各个字段都合法。
     pub issues: Vec<FieldIssue>,
 }
 
 impl FieldReport {
+    /// 没有发现任何问题时为 `true`。
     pub fn is_valid(&self) -> bool {
         self.issues.is_empty()
     }

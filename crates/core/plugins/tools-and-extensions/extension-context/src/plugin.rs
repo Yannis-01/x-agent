@@ -60,6 +60,7 @@ const ELLIPSIS: &str = "…";
 /// 一条目录记录在附件中的一行。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
+    /// 技能或命令的名称。
     pub name: String,
     /// 已经合并了使用时机、并截到单条上限的描述。只列名称的记录为空串。
     pub description: String,
@@ -98,7 +99,7 @@ pub fn describe(description: &str, when_to_use: Option<&str>) -> String {
 }
 
 /// 清单中全部描述的总长度上限（字符数）。环境变量
-/// [`CHAR_BUDGET_VARIABLE`] 设置了绝对值时，以它为准。
+/// `SLASH_COMMAND_TOOL_CHAR_BUDGET` 设置了绝对值时，以它为准。
 pub fn listing_budget() -> usize {
     std::env::var_os(CHAR_BUDGET_VARIABLE)
         .and_then(|value| value.into_string().ok())
@@ -322,6 +323,8 @@ impl AttachmentSerializeService for SkillListingSerializer {
     }
 }
 
+/// 扩展上下文插件：把当前可用的技能和命令的清单登记为每次请求的
+/// 静态上下文，模型据此发现可以调用哪些技能和命令。
 pub struct ExtensionContextPlugin;
 
 impl Plugin for ExtensionContextPlugin {

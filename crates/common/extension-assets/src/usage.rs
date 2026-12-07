@@ -100,7 +100,7 @@ impl UsageStat {
             }
             // 时钟回拨时当作刚刚使用。
             Some(_) => WEIGHT_RECENCY,
-            None => 0.0,
+            None => 0.0_f64,
         };
         frequency + recency
     }
@@ -328,7 +328,9 @@ pub fn resident_names(
     let mut ranked: Vec<(f64, &String)> = candidates
         .iter()
         .map(|name| {
-            let score = stats.get(name).map_or(0.0, |stat| stat.resident_score(now));
+            let score = stats
+                .get(name)
+                .map_or(0.0_f64, |stat| stat.resident_score(now));
             (score, name)
         })
         .collect();

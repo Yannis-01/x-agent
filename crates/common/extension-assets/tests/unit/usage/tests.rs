@@ -47,18 +47,18 @@ fn other_fields(file: &Path) -> serde_json::Value {
 #[test]
 fn the_resident_score_follows_use_and_recency() {
     // Never used: no points at all.
-    assert_eq!(UsageStat::default().resident_score(NOW), 0.0);
+    assert_eq!(UsageStat::default().resident_score(NOW), 0.0_f64);
 
     // Used once just now: 0.6 x log2(2) + 0.4 x 1 = 1.0.
-    assert!((used(1, NOW).resident_score(NOW) - 1.0).abs() < 1e-9);
+    assert!((used(1, NOW).resident_score(NOW) - 1.0).abs() < 1e-9_f64);
 
     // A week later the recency part has halved: 0.6 + 0.2.
-    assert!((used(1, NOW).resident_score(NOW + 7 * DAY) - 0.8).abs() < 1e-9);
+    assert!((used(1, NOW).resident_score(NOW + 7 * DAY) - 0.8).abs() < 1e-9_f64);
     // Two weeks later it has halved again.
-    assert!((used(1, NOW).resident_score(NOW + 14 * DAY) - 0.7).abs() < 1e-9);
+    assert!((used(1, NOW).resident_score(NOW + 14 * DAY) - 0.7).abs() < 1e-9_f64);
 
     // Used three times: 0.6 x log2(4) = 1.2 from frequency alone.
-    assert!((used(3, NOW).resident_score(NOW) - 1.6).abs() < 1e-9);
+    assert!((used(3, NOW).resident_score(NOW) - 1.6).abs() < 1e-9_f64);
 
     // A skill used today outranks one used twice four weeks ago: recent use
     // counts for more than one extra use long ago.
@@ -76,11 +76,11 @@ fn a_use_stores_the_count_and_the_time_under_the_skill_name() {
     let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         stored[USAGE_KEY]["deploy"],
-        serde_json::json!({ "usageCount": 1, "lastUseAt": NOW })
+        serde_json::json!({ "usageCount": 1_u64, "lastUseAt": NOW })
     );
     assert_eq!(stored[USAGE_KEY]["deploy"].as_object().unwrap().len(), 2);
     // The fields of other features are still there, with their values.
-    assert_eq!(other_fields(&file)["numStartups"], 12);
+    assert_eq!(other_fields(&file)["numStartups"], 12_i32);
     assert_eq!(other_fields(&file)["hasCompletedOnboarding"], true);
     // The file stays readable: indented, one entry per line.
     assert!(
@@ -114,7 +114,7 @@ fn a_missing_state_file_is_created_for_the_first_use() {
     record_usage_in(&file, "deploy", NOW).unwrap();
     let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
     assert_eq!(stored.as_object().unwrap().len(), 1, "{stored}");
-    assert_eq!(stored[USAGE_KEY]["deploy"]["usageCount"], 1);
+    assert_eq!(stored[USAGE_KEY]["deploy"]["usageCount"], 1_i32);
 }
 
 #[test]

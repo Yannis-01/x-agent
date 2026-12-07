@@ -36,26 +36,38 @@ pub const DEFAULT_TOP_K: usize = 5;
 /// 一条可以被发现的项目：一个技能，或者一个命令。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Document {
+    /// 技能或命令的名称，模型用它调用。
     pub name: String,
+    /// 文件头中的描述。
     pub description: String,
+    /// 文件头中的 `when-to-use` 路由提示，没有写时为 `None`。
     pub when_to_use: Option<String>,
 }
 
 /// 一条命中：名称、描述和评分。描述原样返回，评分只用于排序。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Hit {
+    /// 技能或命令的名称。
     pub name: String,
+    /// 文件头中的描述，原样返回。
     pub description: String,
+    /// 得分，只用于排序。用 `select:` 直接选定名称时固定为 100，否则是
+    /// BM25 得分（含子串加分）向下取整。
     pub score: u64,
 }
 
 /// 一次搜索的结果，对应设计的输出结构。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Outcome {
+    /// 搜索是否正常完成。输入不合法等情况下为 `false`，此时看 `error`。
     pub success: bool,
+    /// 是否找到了至少一项。
     pub found: bool,
+    /// 命中的项目，按得分从高到低排列，至多 `top_k` 项。
     pub skills: Vec<Hit>,
+    /// 给模型的补充提示，例如没有找到时建议换一组关键词。
     pub hint: Option<String>,
+    /// 没有正常完成的原因；正常完成时为 `None`。
     pub error: Option<String>,
 }
 
@@ -266,11 +278,11 @@ impl Index {
     /// 一个文档的 BM25 得分：三个字段各自的得分乘以字段权重后相加。
     fn score(&self, document: usize, tokens: &[String], needle: &str) -> f64 {
         let documents = self.documents.len();
-        let mut score = 0.0;
+        let mut score = 0.0_f64;
         let mut matched = false;
         for (field, weight) in self.fields.iter().zip(FIELD_WEIGHTS) {
             let average = if field.total_length == 0 {
-                0.0
+                0.0_f64
             } else {
                 field.total_length as f64 / documents as f64
             };
@@ -282,8 +294,8 @@ impl Index {
                 }
                 matched = true;
                 let idf = field.idf(token, documents);
-                let normalizer = 1.0 - B + B * (length / average.max(1.0));
-                score += weight * idf * (frequency as f64 * (K1 + 1.0))
+                let normalizer = 1.0_f64 - B + B * (length / average.max(1.0_f64));
+                score += weight * idf * (frequency as f64 * (K1 + 1.0_f64))
                     / (frequency as f64 + K1 * normalizer);
             }
         }

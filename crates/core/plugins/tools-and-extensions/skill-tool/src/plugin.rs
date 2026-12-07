@@ -31,7 +31,9 @@ const SEARCH_TOOL_SOURCE: &str = "skill-search";
 /// `owner` 是注册归属。两者都不能由插件自行伪造。
 #[derive(Clone)]
 pub struct SkillToolConfig {
+    /// 工具登记所在的作用域。
     pub scope: ScopeKey,
+    /// 工具的登记者，决定谁可以更新或撤销这项登记。
     pub owner: ToolRegistrationOwner,
 }
 
@@ -45,6 +47,8 @@ impl SkillToolConfig {
     }
 }
 
+/// Skill 工具插件：把 Skill 工具，以及开启技能搜索时的 `skill_search`
+/// 工具，登记到工具运行时。
 pub struct SkillToolPlugin;
 
 impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
@@ -174,6 +178,7 @@ pub fn output_descriptor() -> ToolOutputDescriptor {
     })
 }
 
+/// 由名称、描述和参数格式拼出一个工具的定义。
 pub fn build_definition(
     name: String,
     description: String,

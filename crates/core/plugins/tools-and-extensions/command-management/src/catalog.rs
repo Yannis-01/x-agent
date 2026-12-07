@@ -27,6 +27,7 @@ use std::{
 pub const ADDITIONAL_ASSETS_DIR: &str = "CODEAGENT3_ADDITIONAL_ASSETS_DIR";
 
 #[derive(Clone, Debug)]
+/// 命令目录的配置：到哪里找命令文件，以及单个文件的大小上限。
 pub struct CommandConfig {
     /// 用户级命令目录，例如 `~/.cac/commands`。
     pub user_root: PathBuf,
@@ -36,10 +37,12 @@ pub struct CommandConfig {
     pub local_root: PathBuf,
     /// 扩展配置目录下的命令目录；没有配置时为 `None`。
     pub additional_root: Option<PathBuf>,
+    /// 单个命令文件允许的最大字节数；超过的文件被忽略。
     pub max_file_bytes: usize,
 }
 
 impl CommandConfig {
+    /// 按进程的工作目录得到默认配置，用户级目录取自用户主目录。
     pub fn for_cwd(cwd: &Path) -> Self {
         Self {
             user_root: home_dir().join(".cac").join("commands"),
@@ -117,6 +120,8 @@ pub struct FileSystemCommandProvider {
 }
 
 impl FileSystemCommandProvider {
+    /// 创建一个读取 `root` 目录的命令来源；`scope` 决定它在同名裁决中
+    /// 的优先级。
     pub fn new(root: impl Into<PathBuf>, scope: ExtensionScope, max_file_bytes: usize) -> Self {
         Self {
             root: root.into(),
@@ -127,6 +132,7 @@ impl FileSystemCommandProvider {
         }
     }
 
+    /// 创建读取用户级目录的命令来源。
     pub fn user(root: impl Into<PathBuf>) -> Self {
         Self::new(root, ExtensionScope::User, DEFAULT_MAX_FILE_BYTES)
     }
@@ -294,6 +300,7 @@ pub struct CommandCatalog {
 }
 
 impl CommandCatalog {
+    /// 创建一个还没有登记任何来源的空目录。
     pub fn new() -> Self {
         Self {
             providers: Mutex::new(Vec::new()),
@@ -322,6 +329,8 @@ impl CommandCatalog {
         Ok(catalog)
     }
 
+    /// 登记一个命令来源，返回它的登记编号；用 [`Self::unregister_provider`]
+    /// 和这个编号可以注销它。
     pub fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId {
         let id = self.next_provider_id.fetch_add(1, Ordering::Relaxed);
         let scope = provider.scope();
@@ -345,6 +354,7 @@ impl CommandCatalog {
         id
     }
 
+    /// 注销之前登记的命令来源。
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
         // 在锁内只摘除注册项；摘下来的项要等锁释放后才销毁。注册项可能持有
         // Provider 的最后一个 `Arc`，而 Provider 的析构可能释放它在同一个目录里
