@@ -9,6 +9,44 @@ struct Attempts {
 }
 
 impl ModelAdapter for Attempts {
+    fn stream_structured(
+        &self,
+        _: AdapterCall,
+        context: CallContext,
+        _: u64,
+    ) -> Result<ChunkStream, ErrorCategory> {
+        use core_contracts::structured_model::{BlockHeader, ReasoningDelta};
+
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
+        let mut chunks = vec![Chunk::BlockStart(BlockHeader {
+            attempt_id: attempt as u32,
+            message_id: None,
+            model_request_id: None,
+            generation: None,
+            resolved_model_id: "fixture".into(),
+            resolved_model_name: None,
+            logical_model_id: None,
+            logical_model_name: None,
+        })];
+        if self.visible_failure {
+            chunks.push(Chunk::ReasoningDelta {
+                block_index: 1,
+                delta: ReasoningDelta::Thinking {
+                    text: "visible".into(),
+                    signature: None,
+                },
+            });
+        }
+        context.report_model_retry_after(Duration::ZERO);
+        let error = if attempt == 0 {
+            ErrorCategory::RateLimited
+        } else {
+            ErrorCategory::Validation
+        };
+        chunks.push(Chunk::Finish(Err(error.into())));
+        Ok(Box::pin(stream::iter(chunks)))
+    }
+
     fn stream<'a>(
         &'a self,
         _request: KernelModelRequest<'a>,
@@ -108,5 +146,45 @@ async fn probe_caller_budget_visible_output_and_retirement_prevent_retry() {
         assert!(
             matches!(chunks.last(), Some(ModelChunk::Finish(Err(failure))) if failure.category == ErrorCategory::RateLimited)
         );
+    }
+}
+
+#[tokio::test]
+async fn structured_retry_stops_after_reasoning_is_visible() {
+    use core_contracts::structured_model::CallPurpose;
+
+    for visible in [false, true] {
+        let upstream = Arc::new(Attempts {
+            calls: AtomicUsize::new(0),
+            visible_failure: visible,
+        });
+        let adapter = RetryAdapter::wrap(upstream.clone(), 1);
+        let context = context();
+        let call = AdapterCall {
+            messages: Vec::new(),
+            system: Vec::new(),
+            tools: Vec::new(),
+            metadata: Default::default(),
+            purpose: CallPurpose::Primary,
+            budget: None,
+            task_budget: None,
+            signal: context.cancellation_token.clone(),
+        };
+        let chunks: Vec<_> = adapter
+            .stream_structured(call, context, 20)
+            .unwrap()
+            .collect()
+            .await;
+        if visible {
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
+            assert!(matches!(&chunks[..], [
+                Chunk::BlockStart(header), Chunk::ReasoningDelta { .. }, Chunk::Finish(Err(error)),
+            ] if header.attempt_id == 0 && error.category == ErrorCategory::RateLimited));
+        } else {
+            assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
+            assert!(matches!(&chunks[..], [
+                Chunk::BlockStart(header), Chunk::Finish(Err(error)),
+            ] if header.attempt_id == 1 && error.category == ErrorCategory::Validation));
+        }
     }
 }

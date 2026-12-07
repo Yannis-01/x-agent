@@ -1318,49 +1318,129 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
 }
 
 #[tokio::test]
-async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
-    use axum::{Json, Router, routing::post};
+async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
+    use axum::{
+        Json, Router,
+        response::{
+            IntoResponse,
+            sse::{Event, Sse},
+        },
+        routing::post,
+    };
     use core_contracts::{ModelProviderInfo, ModelRef};
     use model_access_contracts::inference::{
-        AdapterCall, AdapterMessage, CallControls, CallMetadata, CallPurpose,
-        ContentBlock, LlmRuntimeApi, MessageContent, PrepareCallOptions, Role, ToolSchema,
+        AdapterCall, AdapterMessage, CallControls, CallMetadata, CallPurpose, ContentBlock,
+        LlmRuntimeApi, MessageContent, PrepareCallOptions, Role, ToolSchema, TransportPreference,
     };
     use std::collections::BTreeMap;
     use tokio::net::TcpListener;
 
+    let builtin_tool = tool_execution_contracts::services::text_tool_name(
+        core_contracts::TextOperation::Uppercase,
+    );
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let release_terminal = Arc::new(tokio::sync::Notify::new());
+    let upstream_gate = release_terminal.clone();
     let router = Router::new().route(
         "/v1/chat/completions",
-        post(|Json(request): Json<Value>| async move {
-            assert_eq!(request["stream"], false);
-            assert_eq!(request["stop"], json!(["<END>"]));
-            assert_eq!(request["tools"][0]["function"]["name"], "echo");
-            let messages = request["messages"].as_array().unwrap();
-            let (message, finish) = match messages.as_slice() {
-                [user] => {
-                    assert_eq!(user["content"], "run echo");
-                    (
-                        json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function",
-                    "function":{"name":"echo","arguments":"{\"command\":\"echo hello\"}"}}]}),
-                        "tool_calls",
-                    )
+        post(move |Json(request): Json<Value>| {
+            let upstream_gate = upstream_gate.clone();
+            async move {
+                let messages = request["messages"].as_array().unwrap();
+                let failure = match messages[0]["content"].as_str() {
+                    Some("length without usage") => Some(("length", true)),
+                    Some("filter without usage") => Some(("content_filter", true)),
+                    Some("disconnect after usage" | "conflicting usage") => Some(("stop", false)),
+                    _ => None,
+                };
+                if let Some((reason, done)) = failure {
+                    assert_eq!(request["stream"], true);
+                    let mut frames = vec![Ok::<_, std::convert::Infallible>(
+                        Event::default().data(json!({
+                            "choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":reason}]
+                        }).to_string())
+                    )];
+                    if done {
+                        frames.push(Ok(Event::default().data("[DONE]")));
+                    } else {
+                        frames.push(Ok(Event::default().data(json!({
+                            "choices": [],
+                            "usage": {"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
+                        }).to_string())));
+                    }
+                    if messages[0]["content"] == "conflicting usage" {
+                        frames.push(Ok(Event::default().data(json!({
+                            "choices": [],
+                            "usage": {"prompt_tokens":16,"completion_tokens":3,"total_tokens":19}
+                        }).to_string())));
+                        frames.push(Ok(Event::default().data("[DONE]")));
+                    }
+                    return Sse::new(futures_util::stream::iter(frames)).into_response();
                 }
-                [user, assistant, result] => {
-                    assert_eq!(user["content"], "run echo");
-                    assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
-                    assert_eq!(
-                        result,
-                        &json!({"role":"tool","tool_call_id":"call-1","content":"hello"})
-                    );
-                    (json!({"role":"assistant","content":"done"}), "stop")
+                if messages[0]["content"] == "plain JSON" {
+                    assert_eq!(request["stream"], false);
+                    assert!(request.get("tools").is_none());
+                    return Json(json!({
+                        "choices":[{"message":{"role":"assistant","content":"done",
+                            "reasoning_content":"resolved"},"finish_reason":"stop"}],
+                        "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
+                    })).into_response();
                 }
-                _ => panic!("unexpected chat message count"),
-            };
-            Json(
-                json!({"choices":[{"message":message,"finish_reason":finish}],
-            "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}}),
-            )
+                assert_eq!(request["stream"], true);
+                assert_eq!(request["stop"], json!(["<END>"]));
+                let partial_tool = messages.len() == 1 && messages[0]["content"] == "run echo";
+                let (message, finish) = match messages.as_slice() {
+                    [user] if user["content"] == "plain stream" => {
+                        assert!(request.get("tools").is_none());
+                        (json!({"role":"assistant","content":"working","reasoning":{"kind":"metadata"},"reasoning_content":"check input"}), "stop")
+                    }
+                    [user] if user["content"] == "run built-in" => {
+                        assert_eq!(request["tools"][0]["function"]["name"], builtin_tool);
+                        (json!({"role":"assistant","tool_calls":[{
+                            "index":0,"id":"call-2","type":"function",
+                            "function":{"name":builtin_tool,"arguments":r#"{"text":"hello"}"#}
+                        }]}), "tool_calls")
+                    }
+                    [user] => {
+                        assert_eq!(user["content"], "run echo");
+                        assert_eq!(request["tools"][0]["function"]["name"], "echo");
+                        (
+                            json!({"role":"assistant","content":"working","reasoning_content":"check input","tool_calls":[{"index":0,"id":"call-1","type":"function",
+                        "function":{"name":"echo","arguments":"{\"command\":\""}}]}),
+                            "tool_calls",
+                        )
+                    }
+                    [user, assistant, result] => {
+                        assert_eq!(user["content"], "run echo");
+                        assert_eq!(assistant["tool_calls"][0]["id"], "call-1");
+                        assert_eq!(
+                            result,
+                            &json!({"role":"tool","tool_call_id":"call-1","content":"hello"})
+                        );
+                        (json!({"role":"assistant","content":"done"}), "stop")
+                    }
+                    _ => panic!("unexpected chat message count"),
+                };
+                Sse::new(async_stream::stream! {
+                    yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                        json!({"choices":[{"index":0,"delta":message}]}).to_string()
+                    ));
+                    if partial_tool {
+                        yield Ok(Event::default().data(json!({
+                            "choices":[{"index":0,"delta":{"content":" now","tool_calls":[
+                                {"index":0,"function":{"arguments":"echo hello\"}"}}
+                            ]}}]
+                        }).to_string()));
+                        upstream_gate.notified().await;
+                    }
+                    yield Ok(Event::default().data(json!({
+                        "choices":[{"index":0,"delta":{},"finish_reason":finish}],
+                        "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
+                    }).to_string()));
+                    yield Ok(Event::default().data("[DONE]"));
+                }).into_response()
+            }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -1433,12 +1513,34 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
     };
     let mut controls = CallControls::default();
     controls.stop = Some(vec!["<END>".into()]);
+    controls.transport = Some(TransportPreference::Stream);
     let options = Some(PrepareCallOptions {
         target: None,
-        controls: Some(controls),
+        controls: Some(controls.clone()),
     });
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
+    assert!(matches!(stream.next().await.unwrap(), Chunk::BlockStart(_)));
+    assert!(
+        matches!(stream.next().await.unwrap(), Chunk::TextDelta { text, .. } if text == "working")
+    );
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::ReasoningDelta { .. }
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::ToolCallDelta { block_index: 2, delta } if delta.partial_json == r#"{"command":""#
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::TextDelta { block_index: 0, text } if text == " now"
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::ToolCallDelta { block_index: 2, delta } if delta.partial_json == r#"echo hello"}"#
+    ));
+    release_terminal.notify_one();
     let mut completed_tool = false;
     let reply = loop {
         match stream.next().await.unwrap() {
@@ -1476,12 +1578,88 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
         },
     ]);
     let reply = runtime
-        .prepare_call(options, None)
+        .prepare_call(options.clone(), None)
         .await
         .unwrap()
-        .complete(call)
+        .complete(call.clone())
         .await
         .unwrap();
     assert!(matches!(&reply.content[..], [ContentBlock::Text { text, .. }] if text == "done"));
+    call.messages.truncate(1);
+    call.messages[0].content = MessageContent::Text("run built-in".into());
+    call.tools[0].name = builtin_tool.into();
+    call.tools[0].input_schema =
+        json!({"type":"object","properties":{"text":{"type":"string"}},"required":["text"]});
+    let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
+    let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
+    assert!(matches!(&chunks[..], [
+        Chunk::BlockStart(_),
+        Chunk::ToolCallDelta { delta, .. },
+        Chunk::BlockCompleted { block: ContentBlock::ToolUse { name, input, .. }, .. },
+        Chunk::Usage(_),
+        Chunk::Finish(Ok(_)),
+    ] if delta.name.as_deref() == Some(builtin_tool)
+        && name == builtin_tool && *input == json!({"text":"hello"})));
+
+    call.tools.clear();
+    call.messages[0].content = MessageContent::Text("plain stream".into());
+    let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
+    let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
+    assert!(matches!(&chunks[..], [
+        Chunk::BlockStart(_),
+        Chunk::TextDelta { text, .. },
+        Chunk::ReasoningDelta { .. },
+        Chunk::BlockCompleted { .. },
+        Chunk::BlockCompleted { .. },
+        Chunk::Usage(_),
+        Chunk::Finish(Ok(_)),
+    ] if text == "working"));
+
+    for (prompt, category, input_tokens) in [
+        (
+            "length without usage",
+            ErrorCategory::ResourceExhausted,
+            None,
+        ),
+        (
+            "filter without usage",
+            ErrorCategory::PermissionDenied,
+            None,
+        ),
+        (
+            "disconnect after usage",
+            ErrorCategory::Unavailable,
+            Some(15),
+        ),
+        ("conflicting usage", ErrorCategory::Validation, None),
+    ] {
+        call.messages[0].content = MessageContent::Text(prompt.into());
+        let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
+        let failure = prepared.complete(call.clone()).await.unwrap_err();
+        assert_eq!(failure.category, category, "{prompt}");
+        assert_eq!(
+            failure.usage.map(|usage| usage.input_tokens),
+            input_tokens,
+            "{prompt}"
+        );
+    }
+
+    call.messages[0].content = MessageContent::Text("plain JSON".into());
+    controls.transport = Some(TransportPreference::NonStream);
+    let prepared = runtime
+        .prepare_call(
+            Some(PrepareCallOptions {
+                target: None,
+                controls: Some(controls),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
+    let reply = prepared.complete(call).await.unwrap();
+    assert!(matches!(&reply.content[..], [
+        ContentBlock::Text { text, .. },
+        ContentBlock::Thinking { thinking, .. },
+    ] if text == "done" && thinking == "resolved"));
     server.abort();
 }

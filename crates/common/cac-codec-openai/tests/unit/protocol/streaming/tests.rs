@@ -32,7 +32,7 @@ async fn yields_visible_deltas_then_one_terminal_reply_with_usage() {
     let body = Bytes::from_static(
         concat!(
             "data: {\"id\":\"chat-391\",\"model\":\"upstream-target\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_content\":\"hidden\"}}]}\n\n",
-            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"one\"}}]}\n\n",
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"one\",\"reasoning\":{\"kind\":\"metadata\"},\"reasoning_content\":[]}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" two\"}}]}\n\n",
             "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"\"},\"finish_reason\":\"stop\"}],",
             "\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":3,\"total_tokens\":10}}\n\n",
