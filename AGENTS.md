@@ -2,8 +2,9 @@
 
 ## 提交与 Pull Request
 
+- 提交标题使用 `[类型] 一句话描述` 格式。类型只能是 `Bug`、`Feature`、`Doc` 或 `Other`，区分大小写，右方括号后留一个空格。例如 `[Bug] 修复配置文件重建后的重载问题`。
 - 创建 PR 时，使用目标仓库默认分支上的 [PR 描述模板](.gitcode/PULL_REQUEST_TEMPLATE.md)，保留小节和字段，并根据实际改动填写验证结果。通过 GitCode API 创建 PR 时，将填写后的模板作为 `body` 提交。
-- 提交信息按 [commit message 模板](.gitmessage) 填写。「自测与验证」中的六个字段（含「验证截图」）各占一行，字段名前保留字面星号 `*`。本地 `commit-msg` 使用与上游 GitCode 一致的格式规则。在仓库根目录运行以下命令启用钩子和模板，已有自定义钩子目录时可在现有的 `commit-msg` 中调用 `scripts/check_commit_message.py`。
+- 提交信息按 [commit message 模板](.gitmessage) 填写。「自测与验证」中的六个字段（含「验证截图」）各占一行，字段名和冒号用一对字面星号包裹，例如 `*类型：*`。本地 `commit-msg` 检查提交标题、双侧星号和「关联信息」中的 `*Refs / Closes：*` 字段。`Refs / Closes` 的值可以留空。在仓库根目录运行以下命令启用钩子和模板，已有自定义钩子目录时可在现有的 `commit-msg` 中调用 `scripts/check_commit_message.py`。
 
   ```sh
   git config --local core.hooksPath .githooks

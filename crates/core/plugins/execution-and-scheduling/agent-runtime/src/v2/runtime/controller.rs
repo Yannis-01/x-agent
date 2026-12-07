@@ -79,6 +79,11 @@ where
         self.get_instance(session_id)
     }
 
+    /// 实例目录句柄；插队输入的收集监听器按会话定位实例。
+    pub(super) fn directory(&self) -> AgentRegistryHandle<F::Handle> {
+        Arc::clone(&self.instance_directory)
+    }
+
     /// 读取指定会话已发布代次的快照。
     pub fn status(&self, session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
         Ok(self.get(session_id).ok_or(AgentError::NotFound)?.status())
@@ -233,7 +238,9 @@ where
             }
         };
         admission?;
-        let receipt = agent_instance.accept_input(request.prompt)?;
+        // 未声明插队语义时按插队受理。
+        let steer = request.steer.unwrap_or(true);
+        let receipt = agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer))?;
         Ok((
             receipt,
             AgentHandle::new(agent_instance, &self.instance_directory),
@@ -252,6 +259,8 @@ where
         let session_id = request.session_id.clone();
         let agent_options = request.agent_options.clone();
         let prompt = request.prompt.clone();
+        // 未声明插队语义时按插队受理。
+        let steer = request.steer.unwrap_or(true);
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
         let generation = tokens.generation;
@@ -297,10 +306,11 @@ where
                     runtime_config: runtime_config.clone(),
                     loop_factory,
                 });
-                let receipt = match agent_instance.accept_input(prompt) {
-                    Ok(receipt) => receipt,
-                    Err(error) => return Err(fail(error)),
-                };
+                let receipt =
+                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer)) {
+                        Ok(receipt) => receipt,
+                        Err(error) => return Err(fail(error)),
+                    };
                 let published = {
                     let mut registry = registry_handle.lock().unwrap();
                     if registry.lifecycle != RuntimeLifecycle::Open {
