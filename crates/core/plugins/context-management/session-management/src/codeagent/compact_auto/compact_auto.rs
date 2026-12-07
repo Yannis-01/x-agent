@@ -32,8 +32,8 @@ use model_access_contracts::LlmRuntimeService;
 use uuid::Uuid;
 
 use super::config::{
-    AUTOCOMPACT_BUFFER_TOKENS, AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact,
-    token_warning_state,
+    AUTOCOMPACT_BUFFER_TOKENS, AutoCompactConfig, MAX_CONSECUTIVE_FAILURES, Thresholds,
+    recursion_guard, should_auto_compact, token_warning_state,
 };
 use super::state::AutoCompactTrackingState;
 
@@ -518,15 +518,37 @@ impl CompactAuto {
     }
 
     fn apply_tracking(&self, session_id: &SessionId, record: Option<bool>) {
-        let mut sessions = self.sessions();
-        // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
-        if let Some(state) = sessions.get_mut(session_id) {
+        // 只在计数恰好跨过阈值的那一次记熔断打开，避免熔断打开后每轮都记一条。
+        let opened = {
+            let mut sessions = self.sessions();
+            // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
+            let Some(state) = sessions.get_mut(session_id) else {
+                return;
+            };
             state.end_compaction();
             match record {
-                Some(true) => state.record_success(),
-                Some(false) => state.record_failure(),
-                None => {}
+                Some(true) => {
+                    state.record_success();
+                    None
+                }
+                Some(false) => {
+                    let before = state.consecutive_failures;
+                    state.record_failure();
+                    (before < MAX_CONSECUTIVE_FAILURES
+                        && state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES)
+                        .then_some((state.consecutive_failures, MAX_CONSECUTIVE_FAILURES))
+                }
+                None => None,
             }
+        };
+        if let Some((consecutive_failures, max_failures)) = opened {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                consecutive_failures,
+                max_failures,
+                "compact_auto_breaker_opened"
+            );
         }
     }
 

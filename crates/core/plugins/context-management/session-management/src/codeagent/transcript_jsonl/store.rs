@@ -432,7 +432,9 @@ impl TranscriptStoreBackend for JsonlStore {
                 .map_err(|error| io_error(session_id, error))?;
             // 创建期间被并发删除：不登记，尽力移除刚建的文件，按栅栏拒绝。
             if self.is_deleted(session_id) {
-                let _ = fs::remove_file(&file);
+                if let Err(error) = fs::remove_file(&file) {
+                    log_cleanup_failure(session_id, &file, &error);
+                }
                 return Err(delete_fenced(session_id));
             }
             if registered.is_none() {
@@ -610,8 +612,8 @@ async fn adopt_found_session(
             .map_err(|error| io_error(session_id, error))?;
     }
     if store.is_deleted(session_id) {
-        if created {
-            let _ = fs::remove_file(&file);
+        if created && let Err(error) = fs::remove_file(&file) {
+            log_cleanup_failure(session_id, &file, &error);
         }
         return Err(delete_fenced(session_id));
     }
@@ -641,15 +643,43 @@ fn session_dir_of(file: &Path, session_id: &SessionId) -> PathBuf {
 /// 删除栅栏命中时丢弃本次调用刚建出来的子代理文件（`file` = `{dir}/subagents/agent-{id}.jsonl`），
 /// 连带清掉它所在的空目录：`subagents/` 与会话目录。只删得动**空**目录——里面还有别的子代理文件
 /// 时 `remove_dir` 失败、原样保留。每一步都尽力而为：删除方可能已经把其中一部分清掉了。
-fn discard_created_agent_file(file: &Path) {
-    let _ = fs::remove_file(file);
+fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
+    if let Err(error) = fs::remove_file(file) {
+        log_cleanup_failure(session_id, file, &error);
+    }
     let Some(subagents) = file.parent() else {
         return;
     };
     if fs::remove_dir(subagents).is_ok()
         && let Some(session_dir) = subagents.parent()
+        && let Err(error) = fs::remove_dir(session_dir)
     {
-        let _ = fs::remove_dir(session_dir);
+        log_cleanup_failure(session_id, session_dir, &error);
+    }
+}
+
+/// 删除栅栏命中后"尽力删除"失败：只记文件名与稳定的错误类别，不记全路径与错误原文。
+fn log_cleanup_failure(session_id: &SessionId, path: &Path, error: &std::io::Error) {
+    tracing::warn!(
+        target: LOG_TARGET,
+        session_id = session_id.as_str(),
+        file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default(),
+        error.type = io_error_type(error),
+        "created_transcript_file_cleanup_failed"
+    );
+}
+
+/// `io::ErrorKind` 的稳定字符串分类：日志里只出现类别，不出现错误原文。
+fn io_error_type(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "not_found",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::AlreadyExists => "already_exists",
+        std::io::ErrorKind::DirectoryNotEmpty => "directory_not_empty",
+        _ => "other",
     }
 }
 

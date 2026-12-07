@@ -108,6 +108,17 @@ impl SessionMeta {
                     stored == 0,
                 )
             }
+            Err(_) => {
+                // 投影表读失败会被当成"没有基线"，回退成从修订 1 全量重放。这里在会话写锁内，
+                // 只记已算好的稳定分类，不格式化错误。
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error.type = "read_failed",
+                    "session_meta_projection_baseline_read_failed"
+                );
+                (MetaSnapshot::new(), MetaCheckpoint::default(), 1, true)
+            }
             _ => (MetaSnapshot::new(), MetaCheckpoint::default(), 1, true),
         }
     }
@@ -263,14 +274,24 @@ impl SessionMeta {
 
     /// 从存储读取一个会话持久化的投影水位；空投影也有水位，读取失败时视为未知（`None`）。
     pub(super) async fn persisted_checkpoint(&self, session_id: &SessionId) -> Option<u64> {
-        run_blocking_positional({
+        let stored = run_blocking_positional({
             let store = Arc::clone(&self.inner.store);
             let session = session_id.clone();
             move || store.checkpoint(&session)
         })
-        .await
-        .ok()
-        .flatten()
+        .await;
+        match stored {
+            Ok(checkpoint) => checkpoint,
+            Err(_) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error.type = "checkpoint_unavailable",
+                    "session_meta_projection_baseline_read_failed"
+                );
+                None
+            }
+        }
     }
 }
 

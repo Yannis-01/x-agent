@@ -7,6 +7,9 @@ use model_access_contracts::inference::{
     AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
 };
 
+/// 静态附件服务缺席只记一次：每个模型请求都会走静态附件组装，逐次记录只会刷屏。
+static STATIC_ATTACHMENTS_ABSENT_LOGGED: AtomicBool = AtomicBool::new(false);
+
 impl Inner {
     pub(super) async fn request_context(
         &self,
@@ -189,6 +192,15 @@ impl Inner {
             return Vec::new();
         }
         let Ok(service) = self.run.service_snapshot::<ContextAttachmentsService>() else {
+            if !STATIC_ATTACHMENTS_ABSENT_LOGGED.swap(true, Ordering::Relaxed) {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    model_id = %model.model_id,
+                    error.type = "service_unavailable",
+                    "static_attachment_sections_dropped"
+                );
+            }
             return Vec::new();
         };
         let context_window = self

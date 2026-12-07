@@ -241,6 +241,11 @@ impl SessionMeta {
         if !written.applied {
             // operation_id 重放，或并发中更晚的提交已经越过本次修订：事实已提交，但不再重复
             // 通知。订阅方按 transcript 修订读事实。
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_notification_skipped_not_applied"
+            );
             return Ok(receipt_of(
                 session_id,
                 fact.receipt.revision,
@@ -340,6 +345,15 @@ impl SessionMeta {
         if self.inner.gate.generation(session_id) != Some(permit.generation()) {
             // 会话已被关闭或重开（代次变了）：不写缓存也不落表，避免已清理的投影回生。
             // 事件本身已耐久提交（事实不受影响），订阅方以 transcript 修订读事实。
+            // 先放掉锁守卫再记，不持锁做格式化。
+            drop(_guard);
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                generation = permit.generation(),
+                error.type = "generation_mismatch",
+                "session_meta_notification_skipped_after_generation_change"
+            );
             return self.read_only_write(session_id);
         }
         if let Some(bootstrapped) = self

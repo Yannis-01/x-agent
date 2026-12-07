@@ -262,6 +262,32 @@ fn message_meta(entry: &Value) -> BTreeMap<String, Value> {
     meta
 }
 
+/// 恢复统计用：该条目是否因 `message.role` 不认识而被 [`project`] 丢弃。
+///
+/// 只做与 [`project`] 一致的判定，供恢复循环聚合计数；`project` 本身不改签名或行为。
+pub fn drops_unknown_role(entry: &EntryValue) -> bool {
+    if !is_message_entry(entry) {
+        return false;
+    }
+    let Some(message) = entry.get("message").and_then(Value::as_object) else {
+        return false;
+    };
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| parse_role(role).is_none())
+}
+
+/// 恢复统计用：该条目 `message.kind` 有值但不认识（[`project`] 会退化成 `Conversation`）。
+pub fn unknown_message_kind(entry: &EntryValue) -> Option<&str> {
+    if !is_message_entry(entry) {
+        return None;
+    }
+    let message = entry.get("message")?.as_object()?;
+    let kind = message.get("kind")?.as_str()?;
+    parse_kind(kind).is_none().then_some(kind)
+}
+
 /// 权限模式在转录中的名称。
 pub fn permission_mode_name(mode: PermissionMode) -> &'static str {
     context_management_contracts::permission_mode_name(mode)
