@@ -241,7 +241,7 @@ async fn a_changed_file_never_returns_a_page_even_at_an_early_limit() {
     .await;
     let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
     for (limit, second) in [
-        (10, "new tail".to_owned()),
+        (10_u32, "new tail".to_owned()),
         (1, "new line".to_owned()),
         (10, "x".repeat(READ_BYTE_LIMIT)),
     ] {
@@ -267,7 +267,7 @@ async fn a_changed_file_never_returns_a_page_even_at_an_early_limit() {
         let output = result(&invocation);
         assert!(output.is_error);
         assert_eq!(output.content, "File changed while being read; retry Read");
-        assert_eq!(output.structured.as_ref().unwrap()["lines_read"], 0);
+        assert_eq!(output.structured.as_ref().unwrap()["lines_read"], 0_u32);
     }
     f.close().await;
 }
