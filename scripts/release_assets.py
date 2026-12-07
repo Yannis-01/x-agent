@@ -107,11 +107,18 @@ def public_roots(raw):
     return canonical(sorted(values, key=lambda field: field["key_id"]))
 
 
-def executable_names(target, with_update_tools=False):
+def executable_names(target, with_update_tools=False, *, format_version=1):
     if not isinstance(target, str) or not re.fullmatch(r"(?:x86_64|aarch64)-(?:pc-windows-msvc|apple-darwin|unknown-linux-gnu)", target):
         raise ReleaseError("release expects a supported native Rust target")
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
-    binaries = BINARIES + UPDATE_TOOLS if with_update_tools else BINARIES
+    if format_version == 1:
+        binaries = BINARIES
+    elif format_version == 2:
+        binaries = ("codeagent",)
+    else:
+        raise ReleaseError("unsupported release manifest")
+    if with_update_tools:
+        binaries += UPDATE_TOOLS
     return {f"bin/{name}{suffix}" for name in binaries}
 
 
@@ -132,13 +139,13 @@ def resource_name(name):
             or name.startswith("schemas/codeagent/v1/") and name.endswith(".schema.json"))
 
 
-def validate_layout(names, target, *, tui=False):
+def validate_layout(names, target, *, tui=False, format_version=1):
     if tui:
-        if sorted(names) != sorted(tui_executable_names(target)):
+        if format_version != 1 or sorted(names) != sorted(tui_executable_names(target)):
             raise ReleaseError("TUI archives require exactly the product entry and the independent TUI")
         return
-    binaries = executable_names(target)
-    tools = executable_names(target, with_update_tools=True) - binaries
+    binaries = executable_names(target, format_version=format_version)
+    tools = executable_names(target, with_update_tools=True, format_version=format_version) - binaries
     expected = REQUIRED | binaries
     files = set(names)
     if files & tools:
@@ -256,9 +263,10 @@ def require_release_validity(manifest, *, require_expiry=False):
         raise ReleaseError("release archive has expired")
 
 
-def package(output, assets, meta, *, build_time=None, expires_at=None):
+def package(output, assets, meta, *, build_time=None, expires_at=None, format_version=1):
     validate_metadata(meta)
-    validate_layout(list(assets), meta["target"], tui=TUI_REVISION in meta)
+    validate_layout(list(assets), meta["target"], tui=TUI_REVISION in meta, format_version=format_version)
+    meta = {**meta, "format_version": format_version}
     built = release_timestamp(build_time, "build time") if build_time is not None else None
     if expires_at is not None:
         validate_expiration(expires_at, built)
@@ -477,7 +485,7 @@ def inspect_archive(path):
             manifest = parse_json(archive.read(MANIFEST))
             if (not isinstance(manifest, dict)
                     or set(manifest) - {"expires_at", TUI_REVISION} != VERSION_FIELDS | {"format_version", "files"}
-                    or type(manifest["format_version"]) is not int or manifest["format_version"] != 1):
+                    or type(manifest["format_version"]) is not int or manifest["format_version"] not in {1, 2}):
                 raise ReleaseError("unsupported release manifest")
             validate_metadata({key: manifest[key] for key in VERSION_FIELDS | {TUI_REVISION} if key in manifest})
             build_time = None
@@ -492,7 +500,7 @@ def inspect_archive(path):
             files = manifest["files"]
             names.remove(MANIFEST)
             is_tui = TUI_REVISION in manifest
-            validate_layout(names, manifest["target"], tui=is_tui)
+            validate_layout(names, manifest["target"], tui=is_tui, format_version=manifest["format_version"])
             if not isinstance(files, dict) or sorted(files) != sorted(names):
                 raise ReleaseError("release manifest does not cover the exact archive contents")
             for name in names:

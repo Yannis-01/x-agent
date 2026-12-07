@@ -1,8 +1,10 @@
-"""用发行包内的服务端和 CLI 验证诊断包的生成、保存及摘要。"""
+"""验证发行服务的诊断包生成、下载及摘要。"""
 
 import http.client
 import io
+import json
 import os
+import re
 import secrets
 import subprocess
 import zipfile
@@ -82,6 +84,43 @@ def diagnostic_environment():
             and not key.upper().startswith(("CODEAGENT_", "CODEAGENT3_", "ENTERPRISE_ENDPOINT_PACKAGE_"))}
 
 
+def diagnostic_request(port, bearer, method, path, status, body=None, limit=DIAGNOSTIC_LIMIT):
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=15)
+    try:
+        headers = {"Authorization": f"Bearer {bearer}"}
+        if body is not None:
+            headers["Content-Type"] = "application/json"
+            body = json.dumps(body).encode()
+        connection.request(method, path, body=body, headers=headers)
+        with connection.getresponse() as response:
+            if response.status != status:
+                raise ReleaseError(f"diagnostic smoke request returned HTTP {response.status}")
+            return response.read(limit + 1)
+    finally:
+        connection.close()
+
+
+def export_diagnostics(port, bearer):
+    endpoint = "/api/v1/diagnostics/export"
+    command = {"request_id": secrets.token_hex(12), "idempotency_key": secrets.token_hex(12)}
+    confirmation = parse_json(diagnostic_request(port, bearer, "POST", endpoint, 202, command))
+    if not isinstance(confirmation, dict) or confirmation.get("state") != "confirmation_required":
+        raise ReleaseError("diagnostic smoke did not receive a confirmation")
+    token = confirmation.get("confirmation_token")
+    if not isinstance(token, str) or re.fullmatch(r"[0-9a-f]{64}", token) is None:
+        raise ReleaseError("diagnostic smoke received an invalid confirmation")
+    receipt = parse_json(diagnostic_request(port, bearer, "POST", endpoint, 202,
+                                            {**command, "confirmation_token": token}))
+    if not isinstance(receipt, dict) or not isinstance(receipt.get("export_id"), str):
+        raise ReleaseError("diagnostic smoke did not receive an export receipt")
+    if re.fullmatch(r"[A-Za-z0-9_-]+", receipt["export_id"]) is None:
+        raise ReleaseError("diagnostic smoke received an invalid export identifier")
+    path = f"/api/v1/diagnostics/exports/{receipt['export_id']}"
+    if receipt.get("download_path") != path:
+        raise ReleaseError("diagnostic smoke received an invalid download path")
+    return diagnostic_request(port, bearer, "GET", path, 200), receipt
+
+
 def smoke_diagnostics(server, client, root, expected_version):
     # 只启动本次解包的进程。隔离用户现有的服务、配置和凭据。
     environment = diagnostic_environment()
@@ -93,14 +132,18 @@ def smoke_diagnostics(server, client, root, expected_version):
                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8") as process:
         try:
             port = bound_port(process.stdout)
-            export = subprocess.run([client, "diagnostics", "export", "--output", archive],
-                                    env={**environment, "CODEAGENT_ADDRESS": f"127.0.0.1:{port}"},
-                                    input="yes\n", capture_output=True, encoding="utf-8", timeout=15)
-            if export.returncode:
-                raise ReleaseError("release command could not export a diagnostic archive")
-            with archive.open("rb") as source:
-                verify_diagnostics(source.read(DIAGNOSTIC_LIMIT + 1), parse_json(export.stdout.encode()),
-                                   expected_version)
+            if client is None:
+                raw, receipt = export_diagnostics(port, bearer)
+                verify_diagnostics(raw, receipt, expected_version)
+            else:
+                export = subprocess.run([client, "diagnostics", "export", "--output", archive],
+                                        env={**environment, "CODEAGENT_ADDRESS": f"127.0.0.1:{port}"},
+                                        input="yes\n", capture_output=True, encoding="utf-8", timeout=15)
+                if export.returncode:
+                    raise ReleaseError("release command could not export a diagnostic archive")
+                with archive.open("rb") as source:
+                    verify_diagnostics(source.read(DIAGNOSTIC_LIMIT + 1), parse_json(export.stdout.encode()),
+                                       expected_version)
             stop_service(port, bearer)
             if process.wait(timeout=15) != 0:
                 raise ReleaseError("diagnostic smoke server did not stop cleanly")

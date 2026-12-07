@@ -108,7 +108,8 @@ def native_smoke(snapshot, manifest, plugin_package=None):
         return
     with tempfile.TemporaryDirectory(prefix="codeagent-release-") as directory, release_bundle(snapshot) as bundle:
         root = Path(directory).resolve()
-        binaries = executable_names(target, with_update_tools=True) & manifest["files"].keys()
+        version = manifest["format_version"]
+        binaries = executable_names(target, with_update_tools=True, format_version=version) & manifest["files"].keys()
         for name in sorted(binaries):
             binary = root / Path(name).name
             with bundle.open(name) as source, binary.open("xb") as output:
@@ -120,7 +121,7 @@ def native_smoke(snapshot, manifest, plugin_package=None):
             if binary.stem not in smoke_command(binary, "--help"):
                 raise ReleaseError(f"invalid help output from {binary.name}")
         suffix = ".exe" if target.endswith("-windows-msvc") else ""
-        server = root / f"codeagent-server{suffix}"
+        server = root / (f"codeagent{suffix}" if version == 2 else f"codeagent-server{suffix}")
         data = root / "fixture-data"
         # 只生成平台定义。冒烟阶段不注册、启动或停止宿主系统服务。
         definition = smoke_command(server, "service-definition", "--data-dir", data)
@@ -131,7 +132,8 @@ def native_smoke(snapshot, manifest, plugin_package=None):
             result = smoke_command(server, "install-plugin", "--data-dir", data, "--package", plugin_package.resolve())
             if json.loads(result).get("disposition") != "installed":
                 raise ReleaseError("signed plugin smoke did not install into the isolated data directory")
-        smoke_diagnostics(server, root / f"codeagent-client{suffix}", root, manifest["version"])
+        client = None if version == 2 else root / f"codeagent-client{suffix}"
+        smoke_diagnostics(server, client, root, manifest["version"])
 
 
 def smoke_tui(snapshot, manifest):

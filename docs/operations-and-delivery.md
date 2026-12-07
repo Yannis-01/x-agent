@@ -49,7 +49,7 @@ Windows 的 Ctrl-C 和向服务进程组定向发送的 Ctrl-Break 均进入服�
 cargo run --locked -p codeagent-core --bin codeagent -- --data-dir <用户专用目录> --bind 127.0.0.1:8765
 ```
 
-浏览器通过同源 `http://127.0.0.1:8765/ui` 连接，终端通过 `codeagent-client` 连接。服务端在用户目录维护 SQLite 文件、实例锁、状态文件和每日备份。
+客户端通过本机回环 HTTP API 连接服务端。服务端在用户目录维护 SQLite 文件、实例锁、状态文件和每日备份。
 
 要启用模型执行，追加 `--model-address <回环地址:端口> --model <模型标识>`，配置已启动的本机 OpenAI-compatible 文本模型。如果模型端也要求 Bearer，使用模型密钥轮换命令配置系统凭据。旧手动启动器仍可注入静态 `CODEAGENT_MODEL_TOKEN`。若本机端点支持带用量回执的 SSE，追加 `--model-streaming true`。主机只推送正文增量，并在核对终态、用量和流结束后提交完整回复。默认沿用非流式协议。
 
@@ -404,7 +404,7 @@ SQLite 基准使用真实临时文件库和业务写入入口。分别记录单 
 
 首版采用服务端安装包加 ZIP 格式签名插件包。ZIP 包包含 Manifest、插件内容、签名和校验摘要。安装包负责服务端二进制、内建插件和默认资源，插件包通过签名、来源、Host API、协议和权限校验后才允许安装或进入路由。
 
-发行按 Windows、Linux 和 macOS 的本机 Rust 目标分别构建。每份安装包包含 `codeagent-server`、`codeagent-client`、`codeagent-tui`，以及默认 Profile、嵌入构建的插件公钥清单、SQLite 迁移、协议源文件和描述符、JSON Schema。Web UI 随服务端二进制交付。`release.json` 记录发行版本、Git 提交、工具链、目标平台及每个文件的 SHA-256。构建脚本把同一 UTC 构建时间写到服务端和归档元数据，ZIP 使用注释，`tar.zst` 使用 `release.json` 成员的 USTAR 时间戳。两个格式都固定成员顺序和权限，发行签名覆盖完整归档。重现构建时可用 `SOURCE_DATE_EPOCH` 固定构建时间。
+发行按 Windows、Linux 和 macOS 的本机 Rust 目标分别构建。每份安装包包含 `codeagent-server`、`codeagent-client`、`codeagent-tui`，以及默认 Profile、嵌入构建的插件公钥清单、SQLite 迁移、协议源文件和描述符、JSON Schema。`release.json` 记录发行版本、Git 提交、工具链、目标平台及每个文件的 SHA-256。构建脚本把同一 UTC 构建时间写到服务端和归档元数据，ZIP 使用注释，`tar.zst` 使用 `release.json` 成员的 USTAR 时间戳。两个格式都固定成员顺序和权限，发行签名覆盖完整归档。重现构建时可用 `SOURCE_DATE_EPOCH` 固定构建时间。
 
 `build --product-version` 指定发行版本，支持 SemVer 和 `1.2605.04.01` 这类历史格式。省略选项时使用构建环境的 `CODEAGENT3_VERSION`，再回退到 Core 的 Cargo 包版本。构建器将同一个版本串嵌入 Core 和 `codeagent-client --version`，并写入 `release.json`。Core 使用编译期版本进行查新、版本准入与强制更新查询，并将其写入服务状态和诊断包。`verify --smoke` 和相邻版本门禁会核对实际运行的 Core 是否与签名清单一致。
 
@@ -426,6 +426,10 @@ Linux 和 macOS 也可以把 `build --output` 的文件名设为 `codeagent.tar.
 生产环境可把 `signature-request` 生成的签名请求交给外部签名器。签名载荷由 ASCII 域、一字节 `0x00` 和完整归档的 32 字节 SHA-256 原始摘要组成。ZIP 使用 `codeagent.release-zip.v1`，`tar.zst` 使用 `codeagent.release-tar-zst.v1`。输出为独立的 64 字节 Ed25519 签名。用户验签后可用包内更新器安装，再用 `codeagent-server service-install` 注册本机用户服务。`--smoke` 在目标平台检查发行二进制和原生服务定义，并用临时启动的回环服务、包内 CLI 和一次性凭据生成诊断 ZIP，核对回执及 ZIP 内部成员摘要后执行排空停机。发行工作流还使用公开测试签名验证插件的离线安装和产品首次安装。真实系统服务注册由目标机器的用户执行。
 
 待发布候选包在构建时用 `--expires-at` 指定截止时间，如 `2027-06-30T00:00:00Z`。截止时间必须晚于构建时间，以整秒 UTC 时间写入被签名的 `release.json`。兼容性门禁要求候选仍在有效期内。新工具可读取历史无截止时间的制品。候选在暂存期间过期时，启动器记录 `release_archive_expired` 并继续启动当前版本，已生效的版本和回滚指针仍可使用。已经安装旧版启动器的机器先停掉旧启动器，再用新版更新器执行下文的 `prepare --refresh-tools`，更新两项稳定工具并暂存候选。
+
+过渡发布仍使用旧服务包清单，并通过 `--with-update-tools` 交付可识别两种清单的工具。已安装用户先使用 `prepare --refresh-tools` 刷新启动器和更新器。新工具验收时，可追加 `build --core-only` 生成 v2 服务包。该布局只包含一个 Core 入口 `bin/codeagent`，并随包交付配置、迁移和协议制品。旧包仍可用于过渡及回滚。
+
+相邻版本门禁目前通过旧 CLI 创建会话并检查分支与游标。当前会话控制器通过 `POST /api/v1/session` 和 `POST /api/v2/session` 创建会话。旧 CLI 使用的 `POST /api/v1/sessions` 在当前服务返回 404。v2 包可先用 `verify --smoke` 验收，生产切换还需按约定的跨版本接口完成相邻包验收。
 
 #### 本机更新执行器
 
@@ -529,7 +533,7 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup-windows.signin
 
 桌面包包含 Core 原生程序 `bin/codeagent` 和独立 TUI `bin/tui/codeagent-tui`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的两个条目都是可执行普通文件。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。
 
-Jenkins 将 `codeagent`、Core 仓的调试客户端 `codeagent-tui`、`codeagent-plugin-pack`、`codeagent-updater` 和 `codeagent-launcher` 平铺在各平台的工件目录。专用服务发行包提供 `codeagent-server` 和 `codeagent-client`。桌面包使用下面的 `--tui-workspace` 命令单独构建。
+Jenkins 将 `codeagent`、`codeagent-plugin-pack`、`codeagent-updater` 和 `codeagent-launcher` 平铺在各平台的工件目录。专用服务发行包提供 `codeagent-server` 和 `codeagent-client`。桌面包使用下面的 `--tui-workspace` 命令单独构建。
 
 在 Windows、Linux 或 macOS 的原生构建机上检出两个仓库，在 Core 根目录构建归档。Core 使用 Rust stable，TUI 应用使用其检出目录声明的工具链。签名和验证使用前文的发行签名流程。`verify --smoke` 在临时目录解包，核对两个二进制的版本，并通过实际入口检查会话参数转交、`--session-id` 的 UUID 校验和 `--output-format` 的格式校验。正式验收需要选择具备这些参数的 TUI 提交。
 
@@ -771,4 +775,4 @@ Windows 使用当前交互会话的系统通知区域。Linux 使用本机 Unix 
 
 收件箱或投递记录暂时不可用时，服务记录状态变化，并在下轮轮询恢复读取。成功登记前不请求系统投递。若系统投递后无法更新结果，服务重新读取登记记录，将未完成的投递标记为中断，并保留原事件的去重记录。
 
-Web 工作台、`codeagent-client server status` 和托管服务命令 `codeagent-server service-status` 均可读取最近的桌面投递结果。桌面不可用、失败或投递中断时，可从收件箱查看仍待处理的通知。
+`codeagent-client server status` 和托管服务命令 `codeagent-server service-status` 均可读取最近的桌面投递结果。桌面不可用、失败或投递中断时，可从收件箱查看仍待处理的通知。

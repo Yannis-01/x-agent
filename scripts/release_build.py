@@ -79,8 +79,10 @@ def cargo_artifacts(messages, targets=TARGET_PACKAGES):
     return binaries
 
 
-def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None):
-    targets = TARGET_PACKAGES | UPDATE_TOOL_PACKAGES if with_update_tools else TARGET_PACKAGES
+def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None, core_only=False):
+    targets = {"codeagent": "codeagent-core"} if core_only else TARGET_PACKAGES
+    if with_update_tools:
+        targets = targets | UPDATE_TOOL_PACKAGES
     binaries = compile_binaries(ROOT, target, targets, offline, release_environment(roots, revision, build_time, version),
                                 target_root / "cargo" if target_root is not None else None, toolchain="stable")
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
@@ -153,7 +155,7 @@ def build_timestamp():
 
 
 def build(output, roots_path, offline=False, allow_dirty=False, with_update_tools=False, *,
-          product_version=None, expires_at=None, tui_workspace=None):
+          product_version=None, expires_at=None, tui_workspace=None, core_only=False):
     revision, status = source_state()
     version = product_version if product_version is not None else os.environ.get("CODEAGENT3_VERSION")
     if version is None:
@@ -183,7 +185,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
         target_root = Path(private.name)
         if tui_state is None:
             binaries = build_executables(target, roots, revision, build_time, offline, with_update_tools,
-                                         version=version, target_root=target_root)
+                                         version=version, target_root=target_root, core_only=core_only)
             assets = {**source_assets(allow_dirty), **binaries,
                       "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
         else:
@@ -207,6 +209,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
                 raise ReleaseError("CodeAgentTUI changed during native compilation")
             metadata[TUI_REVISION] = tui_state[0]
             metadata["source_dirty"] |= bool(tui_state[1] or current_tui_status)
-        package(output, assets, metadata, build_time=build_time, expires_at=expires_at)
+        package(output, assets, metadata, build_time=build_time, expires_at=expires_at,
+                format_version=2 if core_only else 1)
     finally:
         private.cleanup()

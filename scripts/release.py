@@ -26,6 +26,7 @@ def arguments(argv):
     build_parser.add_argument("--offline", action="store_true")
     build_parser.add_argument("--with-update-tools", action="store_true", help="include updater and launcher for first installation")
     build_parser.add_argument("--tui-workspace", type=Path, help="build a standalone TUI package from this CodeAgentTUI checkout")
+    build_parser.add_argument("--core-only", action="store_true", help="build a v2 service package for upgraded launchers")
     build_parser.add_argument("--allow-dirty", action="store_true", help="allow a local fixture build from a dirty worktree")
 
     request = commands.add_parser("signature-request", help="write the message for an offline Ed25519 signing tool")
@@ -55,6 +56,8 @@ def arguments(argv):
     options = parser.parse_args(argv)
     if options.command == "build" and options.tui_workspace is not None and options.with_update_tools:
         parser.error("--with-update-tools applies to the Core package")
+    if options.command == "build" and options.tui_workspace is not None and options.core_only:
+        parser.error("--core-only applies to the Core package")
     if options.command == "verify" and options.plugin_smoke_package is not None and not options.smoke:
         parser.error("--plugin-smoke-package requires --smoke")
     return options
@@ -66,7 +69,7 @@ def main(argv=None):
         if options.command == "build":
             build(options.output, options.plugin_public_keys, options.offline, options.allow_dirty,
                   options.with_update_tools, product_version=options.product_version, expires_at=options.expires_at,
-                  tui_workspace=options.tui_workspace)
+                  tui_workspace=options.tui_workspace, core_only=options.core_only)
         elif options.command == "signature-request":
             signature_request(options.archive, options.output)
         elif options.command == "installer-signature-request":
