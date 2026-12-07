@@ -986,7 +986,7 @@ sequenceDiagram
 
 ### 8.2.1 插队（Steering）
 
-插队输入表达“不要再排队了，这条消息现在就要看到”。它由请求上的 `steer`（缺省 `true`）选择队列，生命周期只有两段：
+插队输入表达“不要再排队了，这条消息现在就要看到”。它由请求上的 `steer`（`None` 按插队）选择队列，生命周期只有两段：
 
 ```mermaid
 sequenceDiagram

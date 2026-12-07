@@ -971,15 +971,11 @@ async fn leftover_steer_input_starts_the_next_run() {
     let control = calls.recv().await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
 
-    let steered = runtime
-        .run_agent(request("s", "steer").with_steer(true))
-        .await
-        .unwrap();
+    let steered = runtime.run_agent(request("s", "steer")).await.unwrap();
     assert_eq!(steered.disposition, RunDisposition::Queued { position: 1 });
-    let queued = runtime
-        .run_agent(request("s", "queued").with_steer(false))
-        .await
-        .unwrap();
+    let mut followup = request("s", "queued");
+    followup.steer = Some(false);
+    let queued = runtime.run_agent(followup).await.unwrap();
     assert_eq!(queued.disposition, RunDisposition::Queued { position: 1 });
 
     control.complete();
@@ -1023,10 +1019,9 @@ async fn steer_and_followup_queues_have_independent_capacity() {
         AgentError::QueueFull
     );
     // 插队队列已满不占用排队队列的容量。
-    let queued = runtime
-        .run_agent(request("s", "queued").with_steer(false))
-        .await
-        .unwrap();
+    let mut followup = request("s", "queued");
+    followup.steer = Some(false);
+    let queued = runtime.run_agent(followup).await.unwrap();
     assert_eq!(queued.disposition, RunDisposition::Queued { position: 1 });
 
     control.complete();
@@ -1108,7 +1103,7 @@ async fn steer_input_is_injected_into_the_next_turn() {
     // 第一轮模型请求进行中：插队输入不排队等待 Run 结束。
     let steered = runtime
         .api
-        .run_agent(request("steer-session", "steer now").with_steer(true))
+        .run_agent(request("steer-session", "steer now"))
         .await
         .unwrap();
     assert_eq!(steered.disposition, RunDisposition::Queued { position: 1 });

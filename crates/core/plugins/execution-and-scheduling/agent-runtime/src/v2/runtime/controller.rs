@@ -238,8 +238,9 @@ where
             }
         };
         admission?;
-        let receipt =
-            agent_instance.accept_input(request.prompt, QueueKind::from_steer(request.steer))?;
+        // 未声明插队语义时按插队受理。
+        let steer = request.steer.unwrap_or(true);
+        let receipt = agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer))?;
         Ok((
             receipt,
             AgentHandle::new(agent_instance, &self.instance_directory),
@@ -258,7 +259,8 @@ where
         let session_id = request.session_id.clone();
         let agent_options = request.agent_options.clone();
         let prompt = request.prompt.clone();
-        let steer = request.steer;
+        // 未声明插队语义时按插队受理。
+        let steer = request.steer.unwrap_or(true);
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
         let generation = tokens.generation;
