@@ -8,8 +8,8 @@
 //! 会话由会话插件建立（`POST /api/v1/session` 走的同一条路径）：只有建立会话才产生对外的
 //! `session.created`，恢复已有会话不产生，但会话之后的事件照常到达事件流。
 use agent_runtime_events::{
-    AssistantMessageStarted, AssistantMessageStartedEvent, MessagePartDeltaEvent,
-    MessagePartUpdatedEvent,
+    AssistantMessageFailed, AssistantMessageFailedEvent, AssistantMessageStarted,
+    AssistantMessageStartedEvent, MessagePartDeltaEvent, MessagePartUpdatedEvent,
 };
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
@@ -34,9 +34,11 @@ use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service
 use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
+    AssistantMessageRole, EventMessageCreated, EventMessageCreatedPropertiesInfo,
     EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
-    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType, Part,
-    TextPart, TextPartTime, TextPartType,
+    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType,
+    EventMessageUpdated, EventMessageUpdatedPropertiesInfo, Part, TextPart, TextPartTime,
+    TextPartType,
 };
 use core_wire::events::session::{
     EventSessionCreated, EventSessionCreatedProperties, EventSessionUpdated,
@@ -132,7 +134,8 @@ fn session_updated(frame: &Value) -> EventSessionUpdatedProperties {
 }
 
 /// Agent 运行时在模型回复开始时发布的事件经组合根映射为 `message.created`：助手消息的头，
-/// `finish` 为 `started`，父消息是该会话最近一条用户消息。
+/// 父消息是该会话最近一条用户消息。整条帧必须能按 `core-wire` 的 `EventMessageCreated` 严格解码，
+/// 契约里没有的字段（例如参考实现使用的 `finish: started`）不能出现。
 #[tokio::test]
 async fn assistant_message_start_reaches_the_stream_as_message_created() {
     let mut running = start().await;
@@ -168,7 +171,6 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
         info.as_object().map(|info| info.keys().cloned().collect::<Vec<_>>()),
         Some(
             [
-                "finish",
                 "id",
                 "mode",
                 "modelID",
@@ -190,8 +192,50 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     assert_eq!(info["providerID"], "first");
     assert_eq!(info["modelID"], "model-a");
     assert_eq!(info["mode"], "plan");
-    assert_eq!(info["finish"], "started");
     assert!(info["time"]["created"].as_f64().is_some_and(|created| created > 0.0));
+    let EventMessageCreatedPropertiesInfo::AssistantMessage(assistant) =
+        wire::<EventMessageCreated>(&frame).properties.info
+    else {
+        panic!("the frame decodes as an assistant message");
+    };
+    assert_eq!(assistant.id, "a1");
+    assert_eq!(assistant.role, AssistantMessageRole::Assistant);
+    assert_eq!(assistant.parent_id.as_deref(), Some("u1"));
+    assert_eq!(assistant.model_id.as_deref(), Some("model-a"));
+    assert!(assistant.finish.is_none());
+
+    // 没有完成的尝试按认定它的消息标识发 `message.updated`，`finish` 为 `failed` 并带失败原因；
+    // 帧同样必须能按 `core-wire` 严格解码。
+    running
+        .probe
+        .emit::<AssistantMessageFailedEvent>(AssistantMessageFailed {
+            session_id: STARTED.into(),
+            message_id: "a2".into(),
+            provider_id: String::new(),
+            model_id: String::new(),
+            mode: String::new(),
+            created_at_ms: 1_700_000_000_000,
+            error: "model stream ended without a result".into(),
+        });
+    let frame = next_event(&mut running.stream, "message.updated").await;
+    assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
+    let EventMessageUpdatedPropertiesInfo::AssistantMessage(failed) =
+        wire::<EventMessageUpdated>(&frame).properties.info
+    else {
+        panic!("the frame decodes as an assistant message");
+    };
+    assert_eq!(failed.id, "a2");
+    assert_eq!(failed.time.created, 1_700_000_000_000.0);
+    assert!(failed.time.completed.is_some());
+    assert_eq!(
+        failed.finish,
+        Some(core_wire::events::message::AssistantMessageFinish::Failed)
+    );
+    assert_eq!(
+        failed.error.map(|error| error.message),
+        Some("model stream ended without a result".into())
+    );
+    assert_eq!(failed.parent_id.as_deref(), Some("u1"));
 
     // 运行时没有给出模式时使用默认模式。
     running

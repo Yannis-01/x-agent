@@ -176,13 +176,19 @@ async fn request_model(
             Chunk::Finish(Ok(reply)) => {
                 ctx.tool_parts = parts.take_tool_parts();
                 complete_model_reply(ctx, reply, tools);
+                parts.settle();
                 return Ok(());
             }
-            Chunk::Finish(Err(error)) => return Err(finish_error(ctx, error, usage)),
+            Chunk::Finish(Err(error)) => {
+                let failure = finish_error(ctx, error, usage);
+                parts.fail(&failure.1);
+                return Err(failure);
+            }
             _ => {}
         }
     }
     ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
+    parts.fail("model stream ended without a result");
     Err((
         LoopErrorReason::HandlerFailed,
         "model stream ended without a result".into(),

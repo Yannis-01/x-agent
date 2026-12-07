@@ -1,7 +1,8 @@
 //! Agent 生命周期与会话事件：状态机迁移完成后通过 Cordis `ctx.emit` 发布。
 //!
 //! `agent/*`、`loop/*` 是运行时内部生命周期事件；`session.*` 是客户端会话语义事件，
-//! `message.part.*` 是模型回复内容块的事件；`message.created` 是模型回复开始、助手消息被认定的事件；
+//! `message.part.*` 是模型回复内容块的事件；`message.created` 是模型回复开始、助手消息被认定的事件，
+//! 没有完成的尝试由 `message.updated` 标记为失败；
 //! 会话事件和内容块事件的载荷直接复用 `core-wire` 的 wire DTO。
 //! 订阅方通过 `ctx.on::<...>()` 按类型订阅。
 
@@ -139,6 +140,36 @@ pub struct AssistantMessageStarted {
     pub model_id: String,
     /// 本次运行的模式；未指定时为空，由发布对外通知的一方补成默认模式。
     pub mode: String,
+}
+
+/// 一次没有完成的尝试：它对外认定过，现在以失败结束。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct AssistantMessageFailed {
+    /// 这次尝试所属会话的标识。
+    pub session_id: String,
+    /// 结束的助手消息的标识，与认定它时使用的标识相同。
+    pub message_id: String,
+    /// 本次运行指定的模型提供方；未指定时为空。
+    pub provider_id: String,
+    /// 本次运行指定的模型；未指定时取模型服务实际解析到的模型，都拿不到时为空。
+    pub model_id: String,
+    /// 本次运行的模式；未指定时为空，由发布对外通知的一方补成默认模式。
+    pub mode: String,
+    /// 这条助手消息认定的时间（Unix 纪元起的毫秒数），与开始事件使用的相同。
+    pub created_at_ms: u64,
+    /// 这次尝试没有完成的原因，写给客户端看。
+    pub error: String,
+}
+
+/// `message.updated`（助手消息以失败结束）：一次对外认定过、却没有等到成功结束的尝试结束时发布。
+///
+/// 尝试被重试取代、模型流出错或运行被中止都会发布；成功结束的尝试不发布。
+pub struct AssistantMessageFailedEvent;
+
+impl Event for AssistantMessageFailedEvent {
+    const NAME: &'static str = "agent-runtime/assistant-message-failed";
+    type Args = AssistantMessageFailed;
+    type Output = ();
 }
 
 /// `message.created`（助手消息开始）：模型响应开始、这次回复的消息标识确定时发布。

@@ -2,7 +2,9 @@
 //! 事件并发布。
 //!
 //! 响应开始时先发布一次助手消息开始事件（`message.created`），客户端据此认定这一轮的助手消息；
-//! 之后同一次回复的内容块事件都归到这条消息上。
+//! 之后同一次回复的内容块事件都归到这条消息上。一次已经认定、却没有等到成功结束的尝试在
+//! 结束时以失败收尾（`message.updated`，`finish` 为 `failed`）：被重试取代、模型流出错和运行被
+//! 中止都走这条路径。
 //!
 //! 模型流只在响应开始时给出一个开始标记，没有逐块的开始标记，所以每个内容块按下面的
 //! 顺序产生事件：
@@ -18,8 +20,8 @@ use super::part_snapshot::{
     text_started, tool_ready,
 };
 use agent_runtime_events::{
-    AssistantMessageStarted, AssistantMessageStartedEvent, MessagePartDeltaEvent,
-    MessagePartUpdatedEvent,
+    AssistantMessageFailed, AssistantMessageFailedEvent, AssistantMessageStarted,
+    AssistantMessageStartedEvent, MessagePartDeltaEvent, MessagePartUpdatedEvent,
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_wire::events::message::{
@@ -58,6 +60,13 @@ pub(super) struct PartEventEmitter<'a> {
     started_blocks: BTreeMap<u32, u64>,
     /// 当前这条助手消息是否已经发布过开始事件。
     announced: bool,
+    /// 当前这次尝试是否已经成功结束；成功结束的尝试不再收尾。
+    settled: bool,
+    /// 当前这次尝试没有完成的原因；没有更具体的原因时由收尾处给出默认说明。
+    failure: Option<String>,
+    /// 认定当前这条助手消息时使用的模型和时刻，收尾时原样带出。
+    announced_model_id: String,
+    announced_at_ms: u64,
     /// 本次运行选定的模型和模式。
     model: ReplyModel,
     /// 本轮每个工具调用所在的内容块：客户端之后收到的工具终态要更新到同一个内容块上。
@@ -89,8 +98,22 @@ impl<'a> PartEventEmitter<'a> {
             started_blocks: BTreeMap::new(),
             tool_parts: BTreeMap::new(),
             announced: false,
+            settled: false,
+            failure: None,
+            announced_model_id: String::new(),
+            announced_at_ms: 0,
             model,
         }
+    }
+
+    /// 本次模型回复成功结束：这条助手消息不再需要收尾。
+    pub(super) fn settle(&mut self) {
+        self.settled = true;
+    }
+
+    /// 记录当前这次尝试没有完成的原因，收尾时写给客户端。
+    pub(super) fn fail(&mut self, error: &str) {
+        self.failure = Some(error.to_owned());
     }
 
     /// 取走本轮记录的工具调用位置，供工具执行阶段发布终态。
@@ -139,9 +162,12 @@ impl<'a> PartEventEmitter<'a> {
         if self.attempt == Some(header.attempt_id) {
             return;
         }
+        // 上一次尝试到此为止：它没有等到成功结束，按它认定过的助手消息收尾。
+        self.abandon("model attempt was replaced by a retry");
         self.attempt = Some(header.attempt_id);
         self.message_id = header.message_id.clone().unwrap_or_default();
-        self.announced = false;
+        self.settled = false;
+        self.failure = None;
         self.started_blocks.clear();
         // 响应开始就认定这条助手消息：此时还没有任何正文。
         self.announce_started(header.resolved_model_id.as_str());
@@ -157,12 +183,14 @@ impl<'a> PartEventEmitter<'a> {
             return;
         }
         self.announced = true;
+        self.announced_at_ms = now_ms();
         let configured = self.model.model_id.as_str();
-        let model_id = if configured.is_empty() {
-            fallback_model_id
+        self.announced_model_id = if configured.is_empty() {
+            fallback_model_id.to_owned()
         } else {
-            configured
+            configured.to_owned()
         };
+        let model_id = self.announced_model_id.as_str();
         let emitted =
             self.plugin_ctx
                 .emit::<AssistantMessageStartedEvent>(AssistantMessageStarted {
@@ -173,6 +201,33 @@ impl<'a> PartEventEmitter<'a> {
                     mode: self.model.mode.clone(),
                 });
         self.report_failure("message.created", emitted);
+    }
+
+    /// 结束当前这次尝试：它对外认定过、却没有成功结束，发布这条助手消息的失败通知。
+    ///
+    /// `default_error` 在没有记录到更具体的原因时使用。发布器被释放时也会走到这里，所以模型流
+    /// 出错、运行被中止和提前返回都不会漏掉。
+    fn abandon(&mut self, default_error: &str) {
+        let announced = std::mem::take(&mut self.announced);
+        if !announced || self.settled {
+            return;
+        }
+        let error = self
+            .failure
+            .clone()
+            .unwrap_or_else(|| default_error.to_owned());
+        let emitted = self
+            .plugin_ctx
+            .emit::<AssistantMessageFailedEvent>(AssistantMessageFailed {
+                session_id: self.session_id.clone(),
+                message_id: self.message_id.clone(),
+                provider_id: self.model.provider_id.clone(),
+                model_id: self.announced_model_id.clone(),
+                mode: self.model.mode.clone(),
+                created_at_ms: self.announced_at_ms,
+                error,
+            });
+        self.report_failure("message.updated", emitted);
     }
 
     /// 保证这次回复有消息标识：没有时补一个，同一次尝试的所有内容块共用。
@@ -285,6 +340,12 @@ pub(super) fn emit_part_updated(
                 background_query: None,
             },
         })
+}
+
+impl Drop for PartEventEmitter<'_> {
+    fn drop(&mut self) {
+        self.abandon("model attempt ended before the reply completed");
+    }
 }
 
 impl PartEventEmitter<'_> {

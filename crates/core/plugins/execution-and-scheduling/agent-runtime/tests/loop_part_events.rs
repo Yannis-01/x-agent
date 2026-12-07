@@ -1,5 +1,5 @@
-//! 验证 Loop 在读取模型流时发布的事件：响应开始时认定助手消息，以及内容块事件的
-//! 块开始快照、增量和块完成快照。
+//! 验证 Loop 在读取模型流时发布的事件：响应开始时认定助手消息，没有完成的尝试以失败收尾，
+//! 以及内容块事件的块开始快照、增量和块完成快照。
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
@@ -7,11 +7,12 @@ mod loop_services;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use agent_runtime_events::{
-    AssistantMessageStarted, AssistantMessageStartedEvent, MessagePartDeltaEvent,
-    MessagePartUpdatedEvent,
+    AssistantMessageFailed, AssistantMessageFailedEvent, AssistantMessageStarted,
+    AssistantMessageStartedEvent, MessagePartDeltaEvent, MessagePartUpdatedEvent,
 };
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
+use core_contracts::ErrorCategory;
 use core_wire::events::message::Part;
 use futures_util::StreamExt;
 use loop_services::{TestModel, loop_context, prepared, publish_model, tool_block};
@@ -129,9 +130,20 @@ fn tool_status(part: core_wire::events::message::ToolPart) -> &'static str {
     }
 }
 
-/// 订阅助手消息开始事件和内容块快照事件，按发布顺序各写成一行简写。
+/// 订阅助手消息的开始、撤销事件和内容块快照事件，按发布顺序各写成一行简写。
 fn listen_created_and_updated(ctx: &cordis_plugin_sdk::PluginRunContext) -> Seen {
     let seen = Seen::default();
+    let failed = seen.clone();
+    ctx.on::<AssistantMessageFailedEvent>(Listener::sync(
+        move |_, event: AssistantMessageFailed| {
+            failed
+                .lock()
+                .unwrap()
+                .push(format!("failed {} {}", event.message_id, event.error));
+            Ok(())
+        },
+    ))
+    .unwrap();
     let started = seen.clone();
     ctx.on::<AssistantMessageStartedEvent>(Listener::sync(
         move |_, event: AssistantMessageStarted| {
@@ -199,7 +211,8 @@ async fn assistant_message_start_carries_the_configured_model_and_mode() {
     assert_eq!(seen[0], format!("created {MESSAGE_ID} first/model-a plan"));
 }
 
-/// 自动重试的每次尝试是一条新的助手消息：各认定一次，内容块归到各自的消息标识上。
+/// 自动重试的每次尝试是一条新的助手消息：各认定一次，被取代的那次以失败收尾，内容块归到
+/// 各自的消息标识上。
 #[tokio::test]
 async fn each_retry_attempt_announces_its_own_assistant_message() {
     fn retried_stream() -> Vec<Chunk> {
@@ -240,9 +253,103 @@ async fn each_retry_attempt_announces_its_own_assistant_message() {
         [
             "created attempt-1 /model ",
             "updated attempt-1",
+            "failed attempt-1 model attempt was replaced by a retry",
             "created attempt-2 /model ",
             "updated attempt-2",
         ]
+    );
+}
+
+/// 一个只有增量、没有完整内容块的尝试被重试取代时，先给它认定过的助手消息收尾，再认定新尝试的。
+#[tokio::test]
+async fn a_retried_attempt_ends_with_a_failure_notification() {
+    fn partial_then_retried_stream() -> Vec<Chunk> {
+        vec![
+            start_as(1, "attempt-1"),
+            Chunk::TextDelta {
+                block_index: 0,
+                text: "partial".into(),
+            },
+            start_as(2, "attempt-2"),
+            Chunk::BlockCompleted {
+                block_index: 0,
+                block: ContentBlock::Text {
+                    text: "done".into(),
+                    citations: None,
+                    cache_control: None,
+                },
+            },
+            loop_services::reply(
+                vec![ContentBlock::Text {
+                    text: "done".into(),
+                    citations: None,
+                    cache_control: None,
+                }],
+                1,
+            ),
+        ]
+    }
+    let (seen, report) =
+        run_with_listeners(partial_then_retried_stream, listen_created_and_updated).await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+
+    assert_eq!(
+        seen,
+        [
+            "created attempt-1 /model ",
+            "updated attempt-1",
+            "failed attempt-1 model attempt was replaced by a retry",
+            "created attempt-2 /model ",
+            "updated attempt-2",
+        ]
+    );
+}
+
+/// 模型流出错时这次运行以失败结束，认定过的助手消息以失败收尾，原因取模型失败的公开代码；
+/// 已经有完整内容块的尝试同样收尾；成功结束的回复不产生失败通知。
+#[tokio::test]
+async fn a_failed_attempt_ends_with_a_failure_notification() {
+    fn failed_stream() -> Vec<Chunk> {
+        vec![
+            start(1),
+            Chunk::TextDelta {
+                block_index: 0,
+                text: "partial".into(),
+            },
+            Chunk::Finish(Err(ErrorCategory::Internal.into())),
+        ]
+    }
+    let (seen, report) = run_with_listeners(failed_stream, listen_created_and_updated).await;
+    assert_ne!(report.outcome, LoopOutcome::Completed);
+
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert_eq!(seen[0], format!("created {MESSAGE_ID} /model "));
+    assert_eq!(seen[1], format!("updated {MESSAGE_ID}"));
+    assert!(
+        seen[2].starts_with(&format!("failed {MESSAGE_ID} ")),
+        "{seen:?}"
+    );
+
+    // 已有完整内容块的尝试同样以失败收尾。
+    fn failed_after_a_block() -> Vec<Chunk> {
+        vec![
+            start(1),
+            Chunk::BlockCompleted {
+                block_index: 0,
+                block: ContentBlock::Text {
+                    text: "partial".into(),
+                    citations: None,
+                    cache_control: None,
+                },
+            },
+            Chunk::Finish(Err(ErrorCategory::Internal.into())),
+        ]
+    }
+    let (seen, _) = run_with_listeners(failed_after_a_block, listen_created_and_updated).await;
+    assert_eq!(seen.len(), 3, "{seen:?}");
+    assert!(
+        seen[2].starts_with(&format!("failed {MESSAGE_ID} ")),
+        "{seen:?}"
     );
 }
 
