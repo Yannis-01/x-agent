@@ -8,7 +8,9 @@ use agent_runtime_contracts::execution_and_scheduling::{
     AbortResult, CleanupReport, ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopOutcome,
     LoopReport, LoopSnapshot, LoopStatus, RunId,
 };
-use agent_runtime_contracts::services::execution_and_scheduling::LoopHandle;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopHandle, LoopStatusEvent, LoopStatusNotification,
+};
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::llm::SessionModelFallback;
 use std::sync::{Arc, Mutex};
@@ -93,6 +95,7 @@ impl LoopHandle for DefaultLoopHandle {
             }
             control.status = LoopStatus::Running;
         }
+        self.emit_status(LoopStatus::Idle, LoopStatus::Running);
         let mut ctx = LoopContext::new(
             self.input.clone(),
             self.engine.limits.clone(),
@@ -127,20 +130,27 @@ impl LoopHandle for DefaultLoopHandle {
         }
     }
     fn abort(&self) -> AbortResult {
-        let mut c = self.control.lock().unwrap();
-        match c.status {
-            LoopStatus::Interrupting => AbortResult::AlreadyStopping,
-            LoopStatus::Idle if !c.sealed => AbortResult::Rejected,
-            LoopStatus::Running if !c.sealed => {
-                c.status = LoopStatus::Interrupting;
-                // 中断是停止状态的一个来源，与其他停止原因一样登记在 StopState 里；
-                // 取消令牌同时通知正在等待的模型请求和工具调用。
-                self.stop.lock().unwrap().interrupt();
-                self.input.cancellation.cancel();
-                AbortResult::Accepted
+        // 返回值是 (中止结果, 本次调用是否把状态改为 Interrupting)。
+        let (result, interrupted) = {
+            let mut c = self.control.lock().unwrap();
+            match c.status {
+                LoopStatus::Interrupting => (AbortResult::AlreadyStopping, false),
+                LoopStatus::Idle if !c.sealed => (AbortResult::Rejected, false),
+                LoopStatus::Running if !c.sealed => {
+                    c.status = LoopStatus::Interrupting;
+                    // 中断是停止状态的一个来源，与其他停止原因一样登记在 StopState 里；
+                    // 取消令牌同时通知正在等待的模型请求和工具调用。
+                    self.stop.lock().unwrap().interrupt();
+                    self.input.cancellation.cancel();
+                    (AbortResult::Accepted, true)
+                }
+                _ => (AbortResult::AlreadyCompleted, false),
             }
-            _ => AbortResult::AlreadyCompleted,
+        };
+        if interrupted {
+            self.emit_status(LoopStatus::Running, LoopStatus::Interrupting);
         }
+        result
     }
 }
 
@@ -152,7 +162,7 @@ impl DefaultLoopHandle {
             .await;
         // 两轮之间被受理的中止没有轮次结算，在这里补写终止说明；已写过时不会重复。
         self.engine.append_interruption_notice(ctx).await;
-        self.finish_report(ctx);
+        let running = self.finish_report(ctx);
         self.engine.emit_stage(
             ctx,
             LoopStage::LoopEnd {
@@ -161,10 +171,27 @@ impl DefaultLoopHandle {
                 turn_count: ctx.report.turns.len(),
             },
         );
+        // 句柄在结算时已回到 Idle；通知放在 LoopEnd 之后，是本次运行的最后一个循环事件。
+        self.emit_status(running, LoopStatus::Idle);
+    }
+
+    /// 发出一次状态变化通知。调用方保证状态已经改变；没有宿主运行上下文时不发出，
+    /// 与阶段事件一致。
+    fn emit_status(&self, previous: LoopStatus, current: LoopStatus) {
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let _ = plugin_ctx.emit::<LoopStatusEvent>(LoopStatusNotification {
+            session_id: self.input.session_id.clone(),
+            run_id: self.input.run_id.clone(),
+            previous,
+            current,
+        });
     }
 
     /// 结算运行报告：运行结果和停止原因都取自停止状态，然后封口句柄。
-    fn finish_report(&self, ctx: &mut LoopContext) {
+    /// 返回回到 Idle 之前的状态，供调用方在 LoopEnd 之后发出通知。
+    fn finish_report(&self, ctx: &mut LoopContext) -> LoopStatus {
         // 取消请求和 Run 结算共用控制锁。
         let mut control = self.control.lock().unwrap();
         control.sealed = true;
@@ -179,7 +206,9 @@ impl DefaultLoopHandle {
                 .filter(|reply| !reply.is_empty())
                 .cloned();
         }
+        let previous = control.status;
         control.status = LoopStatus::Idle;
+        previous
     }
 }
 
