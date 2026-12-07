@@ -1,6 +1,6 @@
 ## Context
 
-Core 主线基线为 `816d2de6`，Contracts 为 `7d066837`。本阶段从契约 `cac84050` 和 Core `23cb17f2` 开始复核。修复后 Core `b2a2dbf5` 的锁文件指向 Contracts `75726433`。此次 RustBot 单阶段覆盖两仓共用的服务和消费方。真实工作目录来自临时目录，生产 Profile 与 Cordis 装配路径贯穿系统测试。
+Core 主线基线为 `816d2de6`，Contracts 为 `7d066837`。本阶段从契约 `cac84050` 和 Core `23cb17f2` 开始复核。首轮验收的 Core `b2a2dbf5` 锁定 Contracts `75726433`。本次评审后的契约锁更新至 `b5b5db3d`，配置契约的改动仅涉及 `FileSystemProfile` 的差异材料预算。此次 RustBot 单阶段覆盖两仓共用的服务和消费方。真实工作目录来自临时目录，生产 Profile 与 Cordis 装配路径贯穿系统测试。
 
 ### 横切约定
 
