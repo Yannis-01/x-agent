@@ -15,6 +15,17 @@ use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
+/// 技能使用记录写到用户配置目录。测试把它指向一个临时目录，不改动真实的
+/// 使用记录。
+fn isolate_usage_dir() {
+    static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
+    // SAFETY: these tests all set the same value.
+    unsafe {
+        std::env::set_var("CODEAGENT3_CONFIG_DIR", directory.path());
+    }
+}
+
 fn write_skill(root: &Path, name: &str, body: &str) {
     let directory = root.join(name);
     fs::create_dir_all(&directory).unwrap();
@@ -45,6 +56,7 @@ fn skill_config(user: &Path, project: &Path, state: Option<&Path>) -> SkillConfi
 
 #[tokio::test]
 async fn skill_catalog_lists_loads_and_persists_enable_state() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     let state = TempDir::new().unwrap();
@@ -151,6 +163,7 @@ impl SkillProvider for StaticSkillProvider {
 
 #[test]
 fn registry_accepts_and_removes_an_external_provider() {
+    isolate_usage_dir();
     let service = SkillCatalogService::new(SkillCatalog::new(None));
     let registration = service.register_provider(Arc::new(StaticSkillProvider));
     assert_eq!(service.list().unwrap()[0].name, "virtual");
@@ -164,6 +177,7 @@ fn registry_accepts_and_removes_an_external_provider() {
 
 #[tokio::test]
 async fn project_skill_shadows_a_user_skill_with_the_same_name() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_skill(user.path(), "shared", "user body");
@@ -191,6 +205,7 @@ async fn project_skill_shadows_a_user_skill_with_the_same_name() {
 
 #[tokio::test]
 async fn skill_plugin_without_the_slash_registry_still_works() {
+    isolate_usage_dir();
     // 注册表是可选的；只挂载 skill 插件不能
     // 被阻塞或失败，也不会贡献任何斜杠命令。
     let user = TempDir::new().unwrap();
@@ -270,6 +285,7 @@ fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
 
 #[tokio::test]
 async fn each_skill_is_registered_as_a_slash_command_that_submits_its_body() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     let state = TempDir::new().unwrap();

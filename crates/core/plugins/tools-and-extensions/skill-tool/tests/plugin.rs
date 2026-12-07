@@ -18,6 +18,17 @@ use tool_execution_contracts::{
     ToolRuntimeFuture, ToolRuntimeService, ToolSchemaQuery, ToolSchemaSnapshot,
 };
 
+/// 技能使用记录写到用户配置目录。测试把它指向一个临时目录，不改动真实的
+/// 使用记录。
+fn isolate_usage_dir() {
+    static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
+    // SAFETY: these tests all set the same value.
+    unsafe {
+        std::env::set_var("CODEAGENT3_CONFIG_DIR", directory.path());
+    }
+}
+
 /// 记录注册调用的最小后端。
 #[derive(Default)]
 struct RecordingBackend {
@@ -201,6 +212,7 @@ fn runtime() -> (ToolRuntimeService, Arc<RecordingBackend>, ToolAuthority) {
 
 #[test]
 fn registers_a_read_only_skill_tool_named_skill() {
+    isolate_usage_dir();
     let (runtime, backend, authority) = runtime();
     let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
     codeagent_plugin_skill_tool::register(&runtime, &config, Sources::default()).unwrap();
@@ -230,6 +242,7 @@ fn registers_a_read_only_skill_tool_named_skill() {
 
 #[test]
 fn the_description_does_not_depend_on_the_catalogues() {
+    isolate_usage_dir();
     // Registered with full catalogues, the description is the same fixed text
     // as with none: nothing in it can go stale when the catalogues change.
     let (runtime, backend, authority) = runtime();
@@ -272,6 +285,7 @@ fn the_description_does_not_depend_on_the_catalogues() {
 
 #[test]
 fn the_output_descriptor_turns_raw_output_into_a_text_result() {
+    isolate_usage_dir();
     let tool = Arc::new(SkillTool::new(Sources::default()));
     let (_, description, schema) = tool.schema();
     let definition = codeagent_plugin_skill_tool::build_definition(
