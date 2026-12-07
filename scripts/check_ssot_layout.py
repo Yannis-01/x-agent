@@ -19,6 +19,8 @@ SESSION_CONTROLLER_DESIGN_ADDITIONS={"session_controller"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.
 # The subagent definition design adds its own L2 crate beside them.
 EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","extension_context","local_subprocess_executor","subagent_management"}
+# The MCP resource design adds one L2 crate for the three resource tools.
+MCP_RESOURCES_DESIGN_ADDITIONS={"tool_mcp_resources"}
 # The Hooks sub-module design adds one independent L2 crate in tools-and-extensions.
 HOOKS_DESIGN_ADDITIONS={"hook_management"}
 # The plugin management design adds one L2 crate for directory-based Agent plugins.
@@ -34,7 +36,7 @@ WORKSPACE_DESIGN_ADDITIONS={"workspace_management"}
 # Every design addition in one place; the expected count below derives from it.
 # The web access design adds a provider-neutral seam and swappable provider plugins.
 WEB_DESIGN_ADDITIONS={"tool_web", "web_fetch_http"}
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS|TASK_LIST_DESIGN_ADDITIONS
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS|TASK_LIST_DESIGN_ADDITIONS|MCP_RESOURCES_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]

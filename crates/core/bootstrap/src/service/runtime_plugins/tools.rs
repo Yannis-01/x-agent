@@ -13,6 +13,7 @@ use codeagent_plugin_tool_fs::{
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
+use codeagent_plugin_tool_mcp_resources::{McpResourcesConfig, McpResourcesPlugin};
 use codeagent_plugin_tool_runtime::{ToolCatalogProviderInput, ToolCatalogProviderPlugin};
 use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
@@ -81,6 +82,7 @@ pub(super) async fn mount(
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     data_dir: &Path,
+    storage: Option<Arc<storage_contracts::services::StorageService>>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -268,6 +270,21 @@ pub(super) async fn mount(
     .await?;
     // 目录提供方在具体工具之后挂载：它的清单查询在每次请求时发生，
     // 不缓存注册结果，但退役顺序与工具一致，先于运行时消失。
+    // MCP 资源工具只通过 McpResourceService 读取连接；没有 MCP 接入层时
+    // 插件保持静默，不影响其余工具装配。二进制资源落到数据目录。
+    let mut mcp_config =
+        McpResourcesConfig::new(scope.clone(), registration("codeagent/tool/mcp-resources"));
+    if let Some(storage) = storage {
+        mcp_config = mcp_config.with_blob_directory(storage, data_dir.join("mcp-resources"));
+    }
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.mcp.resources",
+        McpResourcesPlugin,
+        mcp_config,
+    )
+    .await?;
     mount_one(
         runtime,
         &mut mounted,
