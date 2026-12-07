@@ -18,12 +18,13 @@
 //! `key_values` 以及除 `keep_dead_branches` 外的全部 `opts` 开关；子代理转录与
 //! 会话主转录共用同一份条目。
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::future::ready;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
+use codeagent_plugin_session_management::codeagent::transcript_jsonl::{ReplayOptions, replay};
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId, ReadDirection,
@@ -406,11 +407,10 @@ impl TranscriptStoreBackend for InMemoryBackend {
     }
 }
 
-/// 把契约层交来的条目补齐链字段后追加到链尾。
+/// 把契约层交来的条目补齐标识字段后追加到文件尾。
 ///
-/// HEAD 写入形态的 `chain` 子对象被抬平到顶层；`uuid` 缺失时生成 v4；`parent_uuid` 取追加时的
-/// 链尾，回退边界改为取 `anchor.Uuid`（`anchor` 为 `null` 或无法识别时无父，开启新链）；
-/// `logical_parent_uuid` 同 `parent_uuid`，`None` 写为 JSON `null`。
+/// HEAD 写入形态的 `chain` 子对象被抬平到顶层；`uuid` 缺失时生成 v4；v2 起不再有父链字段，
+/// 顺序由文件顺序与操作条目决定。
 fn append(
     state: &mut State,
     session_id: &SessionId,
@@ -462,29 +462,13 @@ fn append(
         .sessions
         .get_mut(session_id)
         .ok_or_else(|| unavailable(session_id))?;
-    let chain_tail = transcript
-        .entries
-        .last()
-        .and_then(|stored| stored.value["uuid"].as_str())
-        .map(str::to_owned);
-    let parent = if is_revert_boundary(&entry) {
-        entry["anchor"]["Uuid"]
-            .as_str()
-            .filter(|uuid| !uuid.is_empty())
-            .map(str::to_owned)
-    } else {
-        chain_tail
-    };
     let uuid = lift_chain(&mut entry).unwrap_or_else(|| Uuid::new_v4().to_string());
     if let Some(object) = entry.as_object_mut() {
-        let parent = parent.map(EntryValue::String).unwrap_or(EntryValue::Null);
         object.insert("uuid".to_owned(), EntryValue::String(uuid.clone()));
         object.insert(
             "session_id".to_owned(),
             EntryValue::String(session_id.as_str().to_owned()),
         );
-        object.insert("parent_uuid".to_owned(), parent.clone());
-        object.insert("logical_parent_uuid".to_owned(), parent);
     }
 
     transcript.record_first_write();
@@ -521,10 +505,6 @@ fn lift_chain(entry: &mut EntryValue) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn is_revert_boundary(entry: &EntryValue) -> bool {
-    entry["type"] == "system" && entry["subtype"] == REVERT_BOUNDARY_SUBTYPE
-}
-
 /// 条目的可断言类型描述：`type` 或 `type/subtype`。
 fn describe_entry(entry: &EntryValue) -> String {
     let disk_type = entry["type"].as_str().unwrap_or_default();
@@ -556,37 +536,32 @@ fn io_error(session_id: &SessionId, reason: &str) -> TranscriptError {
 
 /// 按读取参数筛选条目，结果恒按修订升序。
 ///
-/// 依次应用 `range` 闭区间、`select` 类型过滤、可达性裁剪，最后按 `limit` 截取：
+/// 先按 v2 规则重放（内容条目 + 操作条目）得到当前视图，再依次应用 `range` 闭区间、
+/// `select` 类型过滤，最后按 `limit` 截取：
 /// `Forward` 保留区间的前若干条，`Backward` 保留后若干条。`ReadParams::limit` 与
 /// `ReadRange::limit` 同时给出时取较小者。
 fn select_records(transcript: &SessionTranscript, params: &ReadParams) -> Vec<EntryRecord> {
     let total = transcript.entries.len() as Revision;
     let from = params.range.from;
     let to = params.range.to.unwrap_or(total).min(total);
-    let reachable = reachable_flags(&transcript.entries);
-    let mut records: Vec<EntryRecord> = transcript
-        .entries
-        .iter()
-        .enumerate()
-        .filter(|(index, _)| {
-            let revision = *index as Revision + 1;
-            (from..=to).contains(&revision)
-        })
-        .filter(|(_, stored)| {
+    let options = ReplayOptions {
+        keep_dead_branches: params.opts.keep_dead_branches,
+        keep_all_leaves: params.opts.keep_all_leaves,
+        post_compact_only: params.opts.post_compact_only,
+        keep_pre_compact: params.opts.keep_pre_compact,
+    };
+    let replayed = replay(&records_of(transcript), &options)
+        .map(|replayed| replayed.records)
+        .unwrap_or_default();
+    let mut records: Vec<EntryRecord> = replayed
+        .into_iter()
+        .filter(|record| (from..=to).contains(&record.revision))
+        .filter(|record| {
             params.select.as_ref().is_none_or(|select| {
                 select
                     .iter()
-                    .any(|entry_type| matches_entry_type(&stored.value, entry_type))
+                    .any(|entry_type| matches_entry_type(&record.entry, entry_type))
             })
-        })
-        .filter(|(index, _)| params.opts.keep_dead_branches || reachable[*index])
-        .map(|(index, stored)| EntryRecord {
-            revision: index as Revision + 1,
-            entry: stored.value.clone(),
-            operation_id: stored.operation_id.clone(),
-            // 与本文件顶部 `SessionTranscript::created_at` 的口径一致：首条条目落盘时快照一
-            // 次写入时刻，之后的写入与 `touch` 都不再改动；真实后端同样记录每条条目的写入时刻。
-            created_at: transcript.created_at.unwrap_or_default(),
         })
         .collect();
     let limit = match (params.limit, params.range.limit) {
@@ -607,54 +582,38 @@ fn select_records(transcript: &SessionTranscript, params: &ReadParams) -> Vec<En
     records
 }
 
-/// 默认读视图的可达集。
-///
-/// 从最新的非侧链叶子（没有条目以它为父）沿 `parent_uuid` 回溯到根，途经的条目可达；
-/// 没有父级且无人引用的条目（例如 [`InMemoryBackend::seed`] 写入的外部条目）各自成链，
-/// 同样保持可达；找不到非侧链叶子时不剔除任何条目。
-fn reachable_flags(entries: &[StoredEntry]) -> Vec<bool> {
-    // 父级按 uuid 查找时取首次出现的条目。
-    let mut index_by_uuid: HashMap<&str, usize> = HashMap::new();
-    for (index, stored) in entries.iter().enumerate() {
-        if let Some(uuid) = stored.value["uuid"].as_str() {
-            index_by_uuid.entry(uuid).or_insert(index);
-        }
+/// 内存条目 → 读侧记录。文件里没有 v2 版本头时（测试通过 `seed` 直接布置的外部条目）
+/// 补一条修订 0 的版本头：重放会丢弃它，不影响输出。
+fn records_of(transcript: &SessionTranscript) -> Vec<EntryRecord> {
+    let created_at = transcript.created_at.unwrap_or_default();
+    let mut records = Vec::with_capacity(transcript.entries.len() + 1);
+    let has_header = transcript
+        .entries
+        .first()
+        .is_some_and(|stored| stored.value["type"] == "format");
+    if !has_header {
+        records.push(EntryRecord {
+            revision: 0,
+            entry: serde_json::json!({"type": "format", "version": 2_i64}),
+            operation_id: None,
+            created_at,
+        });
     }
-    let parents: HashSet<&str> = entries
-        .iter()
-        .filter_map(|stored| stored.value["parent_uuid"].as_str())
-        .collect();
-    let is_sidechain = |stored: &StoredEntry| stored.value["is_sidechain"] == true;
-    let is_parent = |stored: &StoredEntry| {
-        stored.value["uuid"]
-            .as_str()
-            .is_some_and(|uuid| parents.contains(uuid))
-    };
-    let mut reachable = vec![false; entries.len()];
-    let Some(mut current) = entries
-        .iter()
-        .rposition(|stored| !is_sidechain(stored) && !is_parent(stored))
-    else {
-        reachable.fill(true);
-        return reachable;
-    };
-    loop {
-        reachable[current] = true;
-        match entries[current].value["parent_uuid"]
-            .as_str()
-            .and_then(|uuid| index_by_uuid.get(uuid))
-            .copied()
-        {
-            Some(parent) if !reachable[parent] => current = parent,
-            Some(_) | None => break,
-        }
-    }
-    for (index, stored) in entries.iter().enumerate() {
-        if stored.value["parent_uuid"].as_str().is_none() && !is_parent(stored) {
-            reachable[index] = true;
-        }
-    }
-    reachable
+    records.extend(
+        transcript
+            .entries
+            .iter()
+            .enumerate()
+            .map(|(index, stored)| EntryRecord {
+                revision: index as Revision + 1,
+                entry: stored.value.clone(),
+                operation_id: stored.operation_id.clone(),
+                // 与本文件顶部 `SessionTranscript::created_at` 的口径一致：首条条目落盘时快照
+                // 一次写入时刻；真实后端同样记录每条条目的写入时刻。
+                created_at,
+            }),
+    );
+    records
 }
 
 /// 条目是否符合 `select` 的某个类型。
@@ -735,7 +694,6 @@ fn summaries(state: &State, limit: Option<u32>) -> Vec<TranscriptSummary> {
 /// `created_at` 是首条条目写入那一刻的 `updated_at` 快照（写入前没有 `touch` 则为 0），
 /// 之后的写入与 `touch` 不改动它。
 fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> TranscriptSummary {
-    let reachable = reachable_flags(&transcript.entries);
     let file_size = transcript
         .entries
         .iter()
@@ -745,13 +703,16 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
                 .unwrap_or(0)
         })
         .sum();
-    let live: Vec<&EntryValue> = transcript
-        .entries
-        .iter()
-        .zip(&reachable)
-        .filter(|(_, reachable)| **reachable)
-        .map(|(stored, _)| &stored.value)
-        .collect();
+    // 当前视图（v2 重放结果）；`file_size` 仍按全文件计。
+    let live: Vec<EntryValue> = replay(&records_of(transcript), &ReplayOptions::default())
+        .map(|replayed| {
+            replayed
+                .records
+                .into_iter()
+                .map(|record| record.entry)
+                .collect()
+        })
+        .unwrap_or_default();
     let message_count = live
         .iter()
         .filter(|entry| {

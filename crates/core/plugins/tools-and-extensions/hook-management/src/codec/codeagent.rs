@@ -249,6 +249,13 @@ fn decode_event_effects(
     if event == "SessionStart" {
         result.effects.initial_user_message = string_field(output, "initialUserMessage")?;
     }
+    if event == "PostToolUse" {
+        // 3.x/Claude: PostToolUse 的输出项替换工具结果并进模型。
+        result.updated_tool_output = output
+            .get("updatedToolOutput")
+            .or_else(|| output.get("updatedMCPToolOutput"))
+            .cloned();
+    }
     if event == "WorktreeCreate" {
         result.worktree_path = string_field(output, "worktreePath")?;
     }

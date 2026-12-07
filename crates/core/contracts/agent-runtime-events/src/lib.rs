@@ -46,6 +46,14 @@ lifecycle_event!(
     AgentStartedEvent => "agent/started"
 );
 lifecycle_event!(
+    /// `agent/asked`：权限请求已发出，实例进入等待用户回复的 `pending`。
+    AgentAskedEvent => "agent/asked"
+);
+lifecycle_event!(
+    /// `agent/replied`：会话内待审批请求已全部回复，实例恢复运行。
+    AgentRepliedEvent => "agent/replied"
+);
+lifecycle_event!(
     /// `agent/aborted`：Abort 已受理。
     AgentAbortedEvent => "agent/aborted"
 );

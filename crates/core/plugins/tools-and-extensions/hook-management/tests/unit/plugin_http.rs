@@ -1,5 +1,5 @@
 use super::*;
-use hook_management_contracts::{HookInfo, HookLevel, HookSourceKind};
+use hook_management_contracts::{HookEventMetadata, HookInfo, HookLevel, HookSourceKind};
 use serde_json::json;
 
 fn info() -> HookInfo {
@@ -51,4 +51,34 @@ fn ut_entry_json_keeps_present_optionals() {
     assert_eq!(object["matcher"], "Read");
     assert_eq!(object["pluginName"], "demo");
     assert_eq!(object["unavailableReason"], "hook.event_not_triggered");
+}
+
+/// UT for the hooks.list event catalogue projection.
+///
+/// # Brief
+/// - Events with a matcher field expose it; events without omit the key.
+/// - Display text stays empty so client catalogues are not overwritten.
+#[test]
+fn ut_event_metadata_json_exposes_matcher_field_and_empty_display_text() {
+    let catalog = vec![
+        HookEventMetadata {
+            event: "PreToolUse".into(),
+            trigger_available: true,
+            can_block: true,
+        },
+        HookEventMetadata {
+            event: "Stop".into(),
+            trigger_available: true,
+            can_block: false,
+        },
+    ];
+    let metadata = event_metadata_json(&catalog);
+    let pre = metadata[0].as_object().unwrap();
+    assert_eq!(pre["event"], "PreToolUse");
+    assert_eq!(pre["matcherField"], "tool_name");
+    assert_eq!(pre["summary"], "");
+    assert_eq!(pre["description"], "");
+    let stop = metadata[1].as_object().unwrap();
+    assert_eq!(stop["event"], "Stop");
+    assert!(!stop.contains_key("matcherField"));
 }

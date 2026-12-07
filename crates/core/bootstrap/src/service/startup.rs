@@ -470,6 +470,8 @@ impl LocalService {
                 runtime
                     .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
                     .await?;
+                state.global_settings = Some(runtime.context().get().map_err(io::Error::other)?);
+                state.desktop_install_bin = crate::model_http::desktop_install_bin();
                 let telemetry = runtime
                     .mount_service::<_, ToolTelemetryService>(
                         ToolTelemetryPlugin,
@@ -571,7 +573,6 @@ impl LocalService {
                     runtime,
                     subprocess_host,
                     sdk_ready: None,
-                    resident_sdk: false,
                     transport,
                     bucket,
                     status_file,
@@ -1412,8 +1413,8 @@ fn context_event_mappings(
     };
     use context_management_contracts::session::session_meta::MetaChangedEntry;
     use context_management_contracts::session_management::compact::{
-        CompactBoundary, CompactTrigger, CompactionDelta, CompactionEndReason, CompactionEnded,
-        CompactionStarted, SessionCompacted,
+        CompactBoundary, CompactTrigger, CompactionDelta, CompactionEnded, CompactionStarted,
+        SessionCompacted,
     };
     use context_management_contracts::session_management::service::compact::{
         CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
@@ -1936,12 +1937,14 @@ fn context_event_mappings(
                     "timestamp": now_ms(),
                     "sessionID": payload.session_id.as_str(),
                     "messageID": format!("compact-summary-{}", payload.operation_id),
-                    "reason": match payload.reason {
-                        CompactionEndReason::Auto => "auto",
-                        CompactionEndReason::Aborted => "manual",
+                    // wire 的 reason 只有 auto / manual，按触发来源区分；
+                    // 失败与中止的明细走可选的 `error`。
+                    "reason": match payload.trigger {
+                        CompactTrigger::Manual => "manual",
+                        CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
                     },
                     "text": payload.summary_text.as_deref().unwrap_or_default(),
-                    "recent": "",
+                    "recent": payload.recent.as_deref().unwrap_or_default(),
                 });
                 if let Some(pre_tokens) = payload.pre_tokens {
                     properties["preTokens"] = serde_json::json!(pre_tokens as f64);
@@ -1983,9 +1986,13 @@ fn context_event_mappings(
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
-                        "sessionId": payload.session_id.as_str(),
-                        "operationId": payload.operation_id,
-                        "revision": payload.revision.revision_id,
+                        // core-wire 的 `session.compacted` 只认这些字段（deny_unknown_fields）；
+                        // 其余统计项都是可选的，没有就不写。
+                        "sessionID": payload.session_id.as_str(),
+                        "trigger": match payload.trigger {
+                            CompactTrigger::Manual => "manual",
+                            CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
+                        },
                     }),
                 })
             },
@@ -2007,8 +2014,16 @@ fn context_event_mappings(
                     },
                     parent_session_id: None,
                     payload: serde_json::json!({
-                        "sessionId": payload.session_id.as_str(),
-                        "operationId": payload.operation_id,
+                        // `compact_boundary` 不在 core-wire 契约里，按固定格式发：
+                        // {sessionID, trigger, preTokens, messageSummarized, preservedSegment}
+                        "sessionID": payload.session_id.as_str(),
+                        "trigger": match payload.trigger {
+                            CompactTrigger::Manual => "manual",
+                            CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
+                        },
+                        "preTokens": payload.pre_tokens,
+                        "messageSummarized": payload.messages_summarized,
+                        "preservedSegment": payload.preserved_segment,
                     }),
                 })
             },
@@ -2065,13 +2080,6 @@ fn requested_title(
     }
 }
 
-fn env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
-    std::env::var(name)
-        .ok()
-        .and_then(|value| value.parse::<u64>().ok())
-        .map(|value| value.clamp(min, max))
-        .unwrap_or(default)
-}
 #[cfg(test)]
 #[path = "../../tests/unit/service/startup/tests.rs"]
 mod tests;

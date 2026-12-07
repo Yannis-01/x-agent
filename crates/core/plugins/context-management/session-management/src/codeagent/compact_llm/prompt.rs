@@ -93,6 +93,51 @@ fn with_instructions(mut prompt: String, instructions: Option<&str>) -> String {
     prompt
 }
 
+const TRACE_SECTIONS: &str = "\
+Write ONLY the final section of a conversation summary:
+
+12. Recent Interaction Trace: what the last few user queries asked for and what the assistant
+actually did in response — tool calls, files touched, commands run, outcomes and anything left
+open. Use short bullet lines, keep it factual, and write it in the user's language.
+
+";
+
+/// pass 2 提示词：只产摘要的第 12 节（近期交互轨迹），由引擎拼到 pass 1 的 1-11 节之后。
+pub fn trace_prompt(instructions: Option<&str>) -> String {
+    let prompt = format!(
+        "{NO_TOOLS_PREAMBLE}CRITICAL: Output the section heading and its bullet lines only. \
+         No <analysis> block, no <summary> block, no preamble.\n\n{TRACE_SECTIONS}"
+    );
+    with_instructions(prompt, instructions)
+}
+
+/// pass 2 的模型输入：最近若干轮对话的转录，按单条请求上限截断。
+pub fn build_trace_transcript(messages: &[AdapterMessage]) -> String {
+    let mut transcript = String::new();
+    for message in messages {
+        transcript.push_str(&message_text(message));
+        transcript.push('\n');
+    }
+    truncate_transcript(transcript)
+}
+
+/// 把 pass 2 的第 12 节并到 pass 1 的摘要正文之后；轨迹为空时原样返回摘要。
+pub fn merge_trace(summary: &str, trace: &str) -> String {
+    let trace = trace.trim();
+    if trace.is_empty() {
+        return summary.to_owned();
+    }
+    let mut merged = summary.trim_end().to_owned();
+    if !merged.is_empty() && !merged.ends_with('\n') {
+        merged.push('\n');
+    }
+    if !(trace.starts_with("12.") || trace.starts_with("12 ")) {
+        merged.push_str("12. Recent Interaction Trace:\n");
+    }
+    merged.push_str(trace);
+    merged
+}
+
 /// 全量压缩提示词：禁工具前导 + 语言规则 + 分析指令 + 11 分节要求 + 可选自定义指令。
 pub fn full_compact_prompt(instructions: Option<&str>) -> String {
     let prompt = format!(

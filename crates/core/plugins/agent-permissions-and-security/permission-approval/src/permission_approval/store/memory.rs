@@ -624,6 +624,21 @@ impl ApprovalStore for MemoryApprovalStore {
             })
         })
     }
+    fn count_pending_permission_asks(
+        &self,
+        session_id: String,
+    ) -> ApprovalFuture<'_, StoreOutcome<usize>> {
+        Box::pin(async move {
+            self.run(|data, _, _, _| {
+                Ok(data
+                    .pending
+                    .iter()
+                    .filter(|(scope, _)| scope.session.as_deref() == Some(session_id.as_str()))
+                    .map(|(_, ids)| ids.len())
+                    .sum())
+            })
+        })
+    }
     fn list_all_pending(
         &self,
         limit: usize,

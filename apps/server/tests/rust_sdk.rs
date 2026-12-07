@@ -204,9 +204,7 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
         panic!("expected JSON from the raw SSE client");
     };
     assert_eq!(raw_event["payload"]["type"], "sdk.message");
-    let error = v2.global_config_get().await.unwrap().error.unwrap();
-    assert!(matches!(error, SdkError::Api { status, envelope }
-        if status == 404 && envelope.error.error_code.as_deref() == Some("server.route_not_found")));
+    assert!(v2.global_config_get().await.unwrap().data.is_some());
     agent.server.close().await.unwrap();
 }
 

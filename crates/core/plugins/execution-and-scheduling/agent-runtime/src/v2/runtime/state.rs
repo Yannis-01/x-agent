@@ -5,10 +5,9 @@
 //! 派生计算。对外 `status`（idle / busy / requires_action）不单独迁移，由 `refresh`
 //! 按实例事实现算。
 //!
-//! `Pending` 是**预留状态**：唯一预期入口是 `ask` 事件（等待 `reply`）。提问工具已经
-//! 存在，但 Runtime 尚未把提问/回复映射为状态迁移，因此运行时不产出。接入时需补
-//! `ask` / `reply` 动作与 `agent/asked` / `agent/replied` 事件，并让 session status
-//! 把 `Pending` 投影为 `requires_action`（而不是 `busy`）。
+//! `Pending` 的入口是 `ask` 动作（`permission.asked`，等待用户回复），出口是
+//! `reply` 动作（该会话的待审批请求全部回复后回到运行）。Runtime 不聚合审批事实，
+//! 只监听权限通知事件并维护等待态。
 
 use super::*;
 
@@ -21,6 +20,10 @@ mod tests;
 pub enum AgentAction {
     Create,
     Run,
+    /// 权限请求已发出，进入等待用户回复的 `Pending`。
+    Ask,
+    /// 会话内待审批请求已全部回复，回到运行。
+    Reply,
     Abort,
     Dispose,
 }
@@ -47,6 +50,10 @@ pub enum AgentEvent {
     Created,
     /// `agent/started`
     Started,
+    /// `agent/asked`
+    Asked,
+    /// `agent/replied`
+    Replied,
     /// `agent/aborted`
     Aborted,
     /// `agent/disposing`
@@ -67,6 +74,8 @@ impl AgentEvent {
         match self {
             Self::Created => "agent/created",
             Self::Started => "agent/started",
+            Self::Asked => "agent/asked",
+            Self::Replied => "agent/replied",
             Self::Aborted => "agent/aborted",
             Self::Disposing => "agent/disposing",
             Self::Disposed => "agent/disposed",
@@ -125,15 +134,15 @@ pub fn refresh(state: &mut AgentState, facts: InstanceFacts) -> VisibilityStatus
 ///
 /// Agent 级迁移表：
 ///
-/// | 当前 | Create | Run | Abort | Dispose |
-/// |---|---|---|---|---|
-/// | Creating | Creating | Running | Aborting | Disposing |
-/// | Running | — | — | Aborting | Disposing |
-/// | Pending | — | Running | Aborting | Disposing |
-/// | Aborting | — | — | — | Disposing |
-/// | Idle | — | Running | — | Disposing |
-/// | Disposing | — | Running（仅 Graceful 排空） | — | — |
-/// | Disposed | — | — | — | — |
+/// | 当前 | Create | Run | Ask | Reply | Abort | Dispose |
+/// |---|---|---|---|---|---|---|
+/// | Creating | Creating | Running | — | — | Aborting | Disposing |
+/// | Running | — | — | Pending | — | Aborting | Disposing |
+/// | Pending | — | Running | — | Running | Aborting | Disposing |
+/// | Aborting | — | — | — | — | — | Disposing |
+/// | Idle | — | Running | — | — | — | Disposing |
+/// | Disposing | — | Running（仅 Graceful 排空） | — | — | — | — |
+/// | Disposed | — | — | — | — | — | — |
 ///
 /// Loop 级迁移表：
 ///
@@ -145,7 +154,7 @@ pub fn refresh(state: &mut AgentState, facts: InstanceFacts) -> VisibilityStatus
 /// | Disposing | loop Running/Interrupting | — | loop Interrupting | loop Idle，Agent 保持 Disposing |
 ///
 /// `has_pending` 只影响 Loop Finish 的 Agent 目标：有排队工作 → `Running`
-/// （直接衔接下一次执行；`Pending` 为预留状态，当前运行时不产出），否则 → `Idle`。
+/// （直接衔接下一次执行），否则 → `Idle`。
 pub fn authorize(
     state: &AgentState,
     action: Action,
@@ -180,6 +189,12 @@ pub fn authorize(
             )),
             _ => Err(reject(state, action)),
         },
+        Action::Agent(AgentAction::Ask) => (state.agent_status == AgentStatus::Running)
+            .then(|| step(AgentStatus::Pending, state.loop_status, AgentEvent::Asked))
+            .ok_or_else(|| reject(state, action)),
+        Action::Agent(AgentAction::Reply) => (state.agent_status == AgentStatus::Pending)
+            .then(|| step(AgentStatus::Running, state.loop_status, AgentEvent::Replied))
+            .ok_or_else(|| reject(state, action)),
         Action::Agent(AgentAction::Abort) => match state.agent_status {
             AgentStatus::Creating | AgentStatus::Running | AgentStatus::Pending => Ok(step(
                 AgentStatus::Aborting,
@@ -352,6 +367,12 @@ pub const AGENT_TRANSITIONS: &[(AgentStatus, AgentAction, AgentStatus)] = &[
         AgentStatus::Creating,
         AgentAction::Dispose,
         AgentStatus::Disposing,
+    ),
+    (AgentStatus::Running, AgentAction::Ask, AgentStatus::Pending),
+    (
+        AgentStatus::Pending,
+        AgentAction::Reply,
+        AgentStatus::Running,
     ),
     (
         AgentStatus::Running,

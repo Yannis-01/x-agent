@@ -8,6 +8,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use agent_runtime_contracts::services::execution_and_scheduling::LoopStageEvent;
+use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::service::SessionService;
@@ -76,6 +77,18 @@ impl Plugin for CompactAutoPlugin {
             move |_, payload| {
                 auto.on_session_closed(&payload.session_id);
                 async { Ok(()) }
+            }
+        })
+        .options(ListenerOptions::global()))?;
+        // `/context` 返回前的 waterfall：补齐本插件负责的自动压缩阈值。
+        context.on(Listener::<ContextQueryResultEvent>::around({
+            let auto = auto.clone();
+            move |_, body: serde_json::Value, next| {
+                let auto = auto.clone();
+                Box::pin(async move {
+                    let body = auto.on_context_query(body).await;
+                    next.run(body).await
+                })
             }
         })
         .options(ListenerOptions::global()))?;

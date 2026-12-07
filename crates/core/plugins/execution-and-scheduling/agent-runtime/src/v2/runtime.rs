@@ -8,6 +8,7 @@ mod controller;
 mod events;
 mod handle;
 mod instance;
+mod permission_wait;
 mod registry;
 pub mod state;
 mod worker;

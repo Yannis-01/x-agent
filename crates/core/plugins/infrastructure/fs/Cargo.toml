@@ -63,3 +63,9 @@
 
 [ "dependencies"."configuration-and-feature-flags-contracts" ]
 "workspace" = true
+
+[ "dependencies"."notify" ]
+"version" = "8"
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"

@@ -70,6 +70,8 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     pub state_updates: watch::Sender<AgentState>,
     /// 事件 id 的实例内单调序号。
     pub(super) event_seq: AtomicU64,
+    /// 本地 `permission.asked` 序号：回复时用它判断计数查询期间是否又出现新请求。
+    pub(super) permission_wait_epoch: AtomicU64,
     worker_wakeup: Arc<Notify>,
     worker_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
@@ -82,6 +84,8 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     pub session_id: SessionId,
     pub generation: u64,
     pub agent_options: AgentOptions,
+    /// 受理时解析出的交互式语义，写入实例上下文与对外快照。
+    pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     pub loop_factory: Arc<F>,
 }
@@ -97,6 +101,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             session_id,
             generation,
             agent_options,
+            interactive,
             runtime_config,
             loop_factory,
         } = assembly;
@@ -116,6 +121,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: (!agent_options.source.is_empty()).then(|| agent_options.source.clone()),
             tool_policy: agent_options.tool_policy.clone(),
+            interactive,
         });
         let worker_wakeup = Arc::new(Notify::new());
         // 构造即执行 create 动作：先经状态机校验、变更，再发布事件。
@@ -155,6 +161,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 }),
                 state_updates,
                 event_seq: AtomicU64::new(0),
+                permission_wait_epoch: AtomicU64::new(0),
                 worker_wakeup,
                 worker_task: AsyncMutex::new(Some(worker_task)),
             };
@@ -259,6 +266,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         AgentSnapshot {
             identity: self.agent_context.identity.clone(),
             agent_state: state.agent_state,
+            interactive: self.agent_context.interactive,
         }
     }
     /// 订阅状态机持久化的 `AgentState`；没有订阅者时更新直接丢弃。
@@ -378,6 +386,75 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             before,
             after: state.agent_state.status,
         })
+    }
+    /// `permission.asked`：记录一次等待中的权限请求，运行中的实例切到 `Pending`。
+    ///
+    /// 计数按会话聚合，同一会话可能连续收到多条 ask：只有第一条需要状态迁移，
+    /// 后续只推进本地序号，供回复时判断计数查询期间是否又出现了新请求。
+    /// 返回本次是否真的发生了 `Running → Pending`。
+    pub(super) fn note_permission_asked(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        self.permission_wait_epoch.fetch_add(1, Ordering::SeqCst);
+        if state.agent_state.agent_status != AgentStatus::Running {
+            return false;
+        }
+        let outcome = self.advance(
+            &mut state,
+            state::Action::Agent(state::AgentAction::Ask),
+            false,
+        );
+        let change = self.publish_state(&mut state);
+        drop(state);
+        self.publish_wait_transition(outcome, change);
+        true
+    }
+    /// 当前等待序号；回复处理在计数查询前读取，查询后交给
+    /// [`Self::finish_permission_wait`] 复核。
+    pub(super) fn permission_wait_epoch(&self) -> u64 {
+        self.permission_wait_epoch.load(Ordering::SeqCst)
+    }
+    /// 当前是否正在等待用户回复权限请求。
+    pub(super) fn is_awaiting_permission(&self) -> bool {
+        self.state.lock().unwrap().agent_state.agent_status == AgentStatus::Pending
+    }
+    /// `permission.replied` 且会话待审批计数归零：`Pending → Running`。
+    ///
+    /// 计数查询与状态迁移之间可能又有新的 ask：序号不一致时保持等待，由新的
+    /// ask 继续维持 `Pending`。返回本次是否真的恢复了运行。
+    pub(super) fn finish_permission_wait(&self, observed_epoch: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if self.permission_wait_epoch.load(Ordering::SeqCst) != observed_epoch
+            || state.agent_state.agent_status != AgentStatus::Pending
+        {
+            return false;
+        }
+        let outcome = self.advance(
+            &mut state,
+            state::Action::Agent(state::AgentAction::Reply),
+            false,
+        );
+        let change = self.publish_state(&mut state);
+        drop(state);
+        self.publish_wait_transition(outcome, change);
+        true
+    }
+    /// 在锁外发布权限等待的迁移及其派生的对外状态变化。
+    fn publish_wait_transition(
+        &self,
+        outcome: Option<events::TransitionOutcome>,
+        change: Option<events::StatusChange>,
+    ) {
+        if let Some(outcome) = &outcome {
+            self.publish_transitions(std::slice::from_ref(outcome));
+        }
+        if let Some(change) = change {
+            events::emit(
+                &self.ctx,
+                &self.event_seq,
+                &self.agent_context.identity,
+                &events::project_status_change(&change),
+            );
+        }
     }
     /// 等待空闲时的结算事实：关闭与故障提前报错，活动 Run 表示尚未空闲。
     pub fn idle_state(&self) -> Result<bool, AgentError> {

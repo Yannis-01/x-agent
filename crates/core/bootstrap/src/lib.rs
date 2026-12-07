@@ -24,12 +24,14 @@ use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteSt
 use core_contracts::ErrorCategory;
 use std::time::SystemTime;
 
+mod agents;
 mod approval;
 mod browser_auth;
 mod browser_socket;
 pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
+mod global_config_http;
 mod memory_ranker;
 mod model_http;
 mod model_inference;
@@ -104,7 +106,13 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
-        .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(model_http::CATALOG_PATH, get(model_http::get_v2_catalog))
+        .route(
+            global_config_http::PATH,
+            get(global_config_http::get)
+                .patch(global_config_http::patch)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(model_probe::MODELS_PATH, get(model_http::get_catalog))
         .route(
             model_probe::PROBE_PATH,
@@ -200,6 +208,15 @@ fn router_with_transport(
         )
         .route("/api/v2/command/{commandId}", delete(commands::delete_v2))
         .route("/api/v2/skill/{name}", get(skills::detail_v2))
+        // Subagent definitions: the operations declared by the OpenAPI contract
+        // that manage local definition files. Dispatching a subagent is not part
+        // of these routes, and installing from the market is not provided.
+        .route("/api/v1/agent", get(agents::list))
+        .route("/api/v2/agent", get(agents::list))
+        .route("/api/v2/agent/{agentId}/detail", get(agents::detail_v2))
+        .route("/api/v2/agent/create", post(agents::create_v2))
+        .route("/api/v2/agent/update", post(agents::update_v2))
+        .route("/api/v2/agent/delete", post(agents::delete_v2))
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
         .route("/api/v1/commands", get(commands::list_all))

@@ -709,6 +709,7 @@ fn persisted_revision_holes_are_not_renumbered_by_the_loader() {
     let loaded = LoadedTranscript {
         records,
         read_failed: false,
+        format: Some(2),
     };
     assert_eq!(revisions(&loaded.records), [0, 2]);
     assert_eq!(

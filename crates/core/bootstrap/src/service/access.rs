@@ -701,7 +701,14 @@ async fn authorize_bearer(
     };
     let is_launcher =
         matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
-    if needs_providers_read && authenticated_scope != scope {
+    if needs_providers_read
+        && authenticated_scope != scope
+        && !(native_request
+            && matched_route(parts, crate::model_http::CATALOG_PATH)
+            && access
+                .state
+                .is_native_resident_client(&identity, &parts.headers))
+    {
         return Err(crate::model_http::missing_catalog_scope().into());
     }
     if needs_providers_write && authenticated_scope != scope {

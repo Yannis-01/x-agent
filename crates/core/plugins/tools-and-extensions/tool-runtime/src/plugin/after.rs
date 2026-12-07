@@ -18,9 +18,6 @@ pub struct ToolAfterPolicyConfig {
     pub scope: ScopeKey,
     pub priority: i64,
     pub handler: ToolAfterHandler,
-    /// Transport wrappers control continuation/acknowledgments. Materialization
-    /// and effectful governance belong in the single typed handler.
-    pub middleware: Vec<Listener<ToolAfterEvent>>,
 }
 pub struct ToolAfterPolicyPlugin;
 impl Plugin for ToolAfterPolicyPlugin {
@@ -52,21 +49,24 @@ async fn install(
     let runtime = context
         .service_snapshot::<ToolRuntimeService>()
         .map_err(|_| ToolRuntimeError::Unavailable)?;
-    context.on_listen::<ToolAfterEvent, _>(ListenerOptions::global(), move |registration| {
-        let layer = Arc::new(());
-        Ok(registration.wrap_async(move |call| {
-            let layer = layer.clone();
-            async move { Assessment::intercept(layer, call).await }
-        }))
-    })?;
-    for middleware in &config.middleware {
-        context.on(middleware.clone())?;
-    }
     let handler = config.handler.clone();
-    let resource = context.on(Listener::<ToolAfterEvent>::around(move |_, request, _| {
-        let handler = handler.clone();
-        Box::pin(async move { Assessment::produce(request, handler).await })
-    }))?;
+    let policy_id = config.id.clone();
+    let resource = context.on(Listener::<ToolAfterEvent>::around(
+        move |_, request, next| {
+            let handler = handler.clone();
+            let policy_id = policy_id.clone();
+            Box::pin(async move {
+                let downstream = next.run(request.clone()).await?;
+                Assessment::produce(
+                    request,
+                    policy_id,
+                    handler,
+                    Arc::new(downstream.value().clone()),
+                )
+                .await
+            })
+        },
+    ))?;
     let producer_owner = context
         .context()
         .fiber()

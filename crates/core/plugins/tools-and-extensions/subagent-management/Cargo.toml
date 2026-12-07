@@ -1,0 +1,24 @@
+[package]
+name = "codeagent-plugin-subagent-management"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "subagent_management"
+logical_plugins = ["subagent_management"]
+
+[dependencies]
+codeagent-extension-assets = { path = "../../../../common/extension-assets" }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+subagent-management-contracts = { workspace = true }
+serde_json = "1"
+serde_yaml = "0.9"
+tracing = "0.1"
+
+[dev-dependencies]
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt"] }

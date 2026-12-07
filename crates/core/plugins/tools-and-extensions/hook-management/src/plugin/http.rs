@@ -2,7 +2,7 @@
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Query};
 use hook_management_contracts::services::CodeAgentHooksService;
-use hook_management_contracts::{HookInfo, HookSourceKind};
+use hook_management_contracts::{HookEventMetadata, HookInfo, HookSourceKind};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::{io, path::PathBuf, sync::Arc};
@@ -63,16 +63,7 @@ async fn list(hooks: &CodeAgentHooksService, query: HooksQuery) -> Result<Json<V
             .expect("hook event group is an array")
             .push(entry_json(entry));
     }
-    let event_metadata: Vec<Value> = catalog
-        .iter()
-        .map(|metadata| {
-            let mut entry = Map::new();
-            entry.insert("event".into(), json!(metadata.event));
-            entry.insert("summary".into(), json!(metadata.event));
-            entry.insert("description".into(), json!(metadata.event));
-            Value::Object(entry)
-        })
-        .collect();
+    let event_metadata = event_metadata_json(&catalog);
     let hook_events: Vec<&str> = catalog
         .iter()
         .map(|metadata| metadata.event.as_str())
@@ -102,6 +93,26 @@ fn entry_json(entry: &HookInfo) -> Value {
         value.insert("unavailableReason".into(), json!(reason));
     }
     Value::Object(value)
+}
+
+/// Event catalogue for `hooks.list`. Display text stays empty on purpose:
+/// clients own the localized catalogue and only override non-empty remote
+/// text, while `matcherField` tells them which input field a matcher applies
+/// to. Events without a matcher field omit it instead of sending null.
+fn event_metadata_json(catalog: &[HookEventMetadata]) -> Vec<Value> {
+    catalog
+        .iter()
+        .map(|metadata| {
+            let mut entry = Map::new();
+            entry.insert("event".into(), json!(metadata.event));
+            entry.insert("summary".into(), Value::String(String::new()));
+            entry.insert("description".into(), Value::String(String::new()));
+            if let Some(field) = crate::config::snapshot::match_field(&metadata.event) {
+                entry.insert("matcherField".into(), json!(field));
+            }
+            Value::Object(entry)
+        })
+        .collect()
 }
 
 fn source_name(source: HookSourceKind) -> &'static str {

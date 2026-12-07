@@ -62,11 +62,12 @@ use context_management_contracts::transcript::transcript::{
 };
 use core_contracts::SessionId;
 
-use super::chain::{ChainState, chain_state_from_records, reachable_view};
-use super::format::entry_type;
+use super::format::{FORMAT_VERSION, entry_type};
+use super::identity::{IdentityState, identity_state_from_records};
 use super::layout::{Layout, validate_agent_id, validate_session_id};
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
+use super::replay::{ReplayError, ReplayOptions, replay};
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -84,25 +85,30 @@ use repair::ensure_transcript_file;
 
 // ---- 运行时状态 ----
 
-/// 一个写入目标（主链或某个子代理）的运行时：修订计数与链状态由同一把锁保护。
+/// 一个写入目标（主链或某个子代理）的运行时：修订计数与已落盘 uuid 由同一把锁保护。
 #[derive(Default)]
 struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
-    chain: ChainState,
+    identity: IdentityState,
     /// 是否已从盘上重建过。
     initialized: bool,
 }
 
 impl ChainRuntime {
     /// 首次访问时用 `loaded` 重建修订与链状态；已初始化则不动。
-    fn initialize(&mut self, loaded: &LoadedTranscript) {
+    /// 从盘上重建写侧状态；文件没有 v2 版本头时返回 `false`（拒绝升级旧格式）。
+    fn initialize(&mut self, loaded: &LoadedTranscript) -> bool {
         if self.initialized {
-            return;
+            return true;
+        }
+        if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
+            return false;
         }
         self.revision = loaded.revision();
-        self.chain = chain_state_from_records(&loaded.records);
+        self.identity = identity_state_from_records(&loaded.records);
         self.initialized = true;
+        true
     }
 }
 
@@ -110,14 +116,14 @@ fn is_initialized(runtime: &Mutex<ChainRuntime>) -> bool {
     runtime.lock().unwrap().initialized
 }
 
-fn initialize(runtime: &Mutex<ChainRuntime>, loaded: &LoadedTranscript) {
-    runtime.lock().unwrap().initialize(loaded);
+fn initialize(runtime: &Mutex<ChainRuntime>, loaded: &LoadedTranscript) -> bool {
+    runtime.lock().unwrap().initialize(loaded)
 }
 
 /// 写失败后的回滚：只撤销 `recorded` 里的 uuid（游标不回退）。
 fn forget_uuid(runtime: &Mutex<ChainRuntime>, uuid: Option<&str>) {
     if let Some(uuid) = uuid {
-        runtime.lock().unwrap().chain.recorded.remove(uuid);
+        runtime.lock().unwrap().identity.recorded.remove(uuid);
     }
 }
 
@@ -200,6 +206,7 @@ pub struct JsonlStore {
     /// 按 config_home 共享：插件代次重启后仍能返回同一进程内的原回执。
     receipts: Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>,
     /// 同一 operation_id 的并发追加串行化：后来者等待首个结果，而不是重复入队。
+    #[allow(clippy::type_complexity)]
     operation_locks: Mutex<HashMap<(SessionId, OperationId), Arc<tokio::sync::Mutex<()>>>>,
     /// 显式 uuid 的并发追加串行化：首个写入完成前，重复 uuid 不提前返回成功。
     uuid_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -499,11 +506,38 @@ impl TranscriptStoreBackend for JsonlStore {
                 self.cache.invalidate(&file);
             }
             let loaded = self.cache.load(&file).await;
-            // keep_dead_branches / keep_all_leaves 时它返回全量下标（仍受 post_compact_only 截断）。
-            let view = reachable_view(&loaded.records, &params.opts);
-            let selected: Vec<&EntryRecord> = view
+            let session_id = match target {
+                TranscriptTarget::Session(session_id) => session_id,
+                TranscriptTarget::Agent { session_id, .. } => session_id,
+            };
+            // 非空文件必须带 v2 版本头；空文件没有历史，按空视图返回。
+            if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
+                return Err(unsupported_format(session_id, loaded.format));
+            }
+            let options = ReplayOptions {
+                keep_dead_branches: params.opts.keep_dead_branches,
+                keep_all_leaves: params.opts.keep_all_leaves,
+                post_compact_only: params.opts.post_compact_only,
+                keep_pre_compact: params.opts.keep_pre_compact,
+            };
+            let replayed = replay(&loaded.records, &options).map_err(|error| match error {
+                ReplayError::UnsupportedFormat { found } => TranscriptError::BackendError {
+                    session_id: session_id.as_str().to_owned(),
+                    reason: format!("unsupported transcript format version: {found:?}"),
+                },
+            })?;
+            for diagnostic in &replayed.diagnostics {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    revision = diagnostic.revision,
+                    reason = %diagnostic.reason,
+                    "transcript replay diagnostic"
+                );
+            }
+            let selected: Vec<&EntryRecord> = replayed
+                .records
                 .iter()
-                .map(|&index| &loaded.records[index])
                 .filter(|record| passes_filters(record, params))
                 .collect();
             Ok(apply_limit(selected, params))
@@ -677,6 +711,14 @@ fn receipt_for(
 fn unavailable(session_id: &SessionId) -> TranscriptError {
     TranscriptError::BackendUnavailable {
         session_id: session_id.as_str().to_owned(),
+    }
+}
+
+/// 文件没有 v2 版本头（或是别的版本）：按损坏处理，拒绝读写。
+fn unsupported_format(session_id: &SessionId, found: Option<u64>) -> TranscriptError {
+    TranscriptError::BackendError {
+        session_id: session_id.as_str().to_owned(),
+        reason: format!("unsupported transcript format version: {found:?}"),
     }
 }
 

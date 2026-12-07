@@ -132,6 +132,35 @@ fn an_indented_dashes_line_with_trailing_whitespace_is_not_the_closing_marker() 
 }
 
 #[test]
+fn splitting_returns_the_original_text_and_reassembles_exactly() {
+    use crate::{FrontmatterText, split_frontmatter};
+    // 拆出的四段按顺序拼回去就是原文件，包括字节序标记和 CRLF 行尾。
+    let raw = "\u{feff}---\r\nname: x\r\ntools: [Read]\r\n--- \t\r\nBody.\r\n";
+    let text = split_frontmatter(raw).unwrap();
+    assert_eq!(
+        text,
+        FrontmatterText {
+            opening: "\u{feff}---\r\n",
+            yaml: "name: x\r\ntools: [Read]\r\n",
+            closing: "--- \t\r\n",
+            body: "Body.\r\n",
+        }
+    );
+    let reassembled = format!("{}{}{}{}", text.opening, text.yaml, text.closing, text.body);
+    assert_eq!(reassembled, raw);
+
+    // 结束标记位于文件末尾、后面没有换行符时，正文为空。
+    let text = split_frontmatter("---\nname: x\n---").unwrap();
+    assert_eq!(text.closing, "---");
+    assert_eq!(text.body, "");
+
+    assert!(matches!(
+        split_frontmatter("# no frontmatter"),
+        Err(AssetError::MissingFrontmatter)
+    ));
+}
+
+#[test]
 fn reading_a_file_stops_at_the_size_limit() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("big.md");

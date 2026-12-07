@@ -78,6 +78,7 @@ impl State {
     }
 }
 
+/// 斜杠命令的注册表：保存名称到处理程序的对应关系，并按名称分派调用。
 pub struct SlashCommandRegistry {
     state: Mutex<State>,
     /// 已被接纳、处理程序尚未结束的调用数量，见 `InFlight`。
@@ -93,6 +94,7 @@ impl Default for SlashCommandRegistry {
 }
 
 impl SlashCommandRegistry {
+    /// 创建一个还没有登记任何命令的空注册表。
     pub fn new() -> Self {
         Self {
             state: Mutex::new(State::default()),

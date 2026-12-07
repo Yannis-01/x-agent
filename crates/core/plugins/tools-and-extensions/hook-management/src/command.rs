@@ -147,6 +147,112 @@ fn environment_from(environment: &BTreeMap<String, String>) -> SubprocessEnviron
 ///
 /// `Ok((program, args))` carries a program name or an absolute path; resolution happens through
 /// the shared executor so that PATH handling stays in one place.
+/// Windows 上可用的 bash 路径；`None` 表示探测过且没有可用实例。
+#[cfg(windows)]
+fn windows_bash() -> Option<std::path::PathBuf> {
+    static BASH: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
+    BASH.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        bash_candidates(&path, &|candidate| candidate.is_file(), &|name| {
+            std::env::var_os(name)
+        })
+        .into_iter()
+        .find(|bash| usable_bash(bash))
+    })
+    .clone()
+}
+
+/// 文件系统判定可用性：文件存在且不是 WSL 的 `bash.exe` shim（WindowsApps/System32
+/// 下的 bash.exe 只是别名、无法执行）。边界检查禁止工具插件 spawn 进程，故不启动验证。
+#[cfg(windows)]
+fn usable_bash(bash: &std::path::Path) -> bool {
+    if !bash.is_file() {
+        return false;
+    }
+    !bash.components().any(|component| {
+        let name = component.as_os_str().to_string_lossy().to_ascii_lowercase();
+        name == "windowsapps" || name == "system32"
+    })
+}
+
+/// 探测顺序与 Bash 工具的查找保持一致：`git.exe` 相邻的 git-bash 在前，
+/// 常见安装目录次之，PATH 裸 bash 最后，这样 WSL shim 不能一票否决探测。
+#[cfg(windows)]
+fn bash_candidates(
+    path: &std::ffi::OsStr,
+    file_exists: &dyn Fn(&std::path::Path) -> bool,
+    env: &dyn Fn(&str) -> Option<std::ffi::OsString>,
+) -> Vec<std::path::PathBuf> {
+    let mut candidates: Vec<std::path::PathBuf> = Vec::new();
+    let mut push = |bash: std::path::PathBuf| {
+        if !candidates.contains(&bash) {
+            candidates.push(bash);
+        }
+    };
+    for directory in std::env::split_paths(path) {
+        if directory.is_absolute()
+            && file_exists(&directory.join("git.exe"))
+            && let Some(root) = directory.parent()
+        {
+            push(root.join("bin/bash.exe"));
+        }
+    }
+    for (variable, relative) in [
+        ("ProgramFiles", "Git/bin/bash.exe"),
+        ("ProgramFiles(x86)", "Git/bin/bash.exe"),
+    ] {
+        if let Some(root) = env(variable) {
+            push(std::path::PathBuf::from(root).join(relative));
+        }
+    }
+    for root in ["C:\\cygwin64", "C:\\cygwin"] {
+        push(std::path::PathBuf::from(root).join("bin/bash.exe"));
+    }
+    for directory in std::env::split_paths(path) {
+        if directory.is_absolute() {
+            push(directory.join("bash.exe"));
+        }
+    }
+    candidates
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[cfg(windows)]
+pub(crate) enum WindowsShellChoice {
+    Bash,
+    PowerShell,
+    Cmd,
+    Unavailable,
+}
+
+/// 3.x and Claude Code prefer `command` through a local bash; PowerShell is the
+/// fallback only when no usable bash exists or the declaration asks for it.
+#[cfg(windows)]
+pub(crate) fn select_windows_shell(
+    dialect: HookDialect,
+    shell_preference: Option<&str>,
+    has_command: bool,
+    bash_available: bool,
+    has_powershell: bool,
+) -> WindowsShellChoice {
+    match shell_preference {
+        Some("bash") => {
+            if bash_available && has_command {
+                WindowsShellChoice::Bash
+            } else {
+                WindowsShellChoice::Unavailable
+            }
+        }
+        Some("powershell") => WindowsShellChoice::PowerShell,
+        _ if dialect != HookDialect::Codex && bash_available && has_command => {
+            WindowsShellChoice::Bash
+        }
+        _ if shell_preference.is_none() && has_powershell => WindowsShellChoice::PowerShell,
+        _ if shell_preference.is_none() && dialect == HookDialect::Codex => WindowsShellChoice::Cmd,
+        _ => WindowsShellChoice::Unavailable,
+    }
+}
+
 fn command_line(
     call: &HookInvocation,
     environment: &BTreeMap<String, String>,
@@ -195,13 +301,23 @@ fn command_line(
             .as_ref()
             .map(|command| shell_command(command, environment, call.origin.kind, true))
             .transpose()?;
-        let use_powershell = call.definition.shell.as_deref() == Some("powershell")
-            || (call.definition.shell.is_none() && powershell.is_some());
-        let use_cmd = call.origin.dialect == HookDialect::Codex
-            && call.definition.shell.is_none()
-            && !use_powershell;
-        if !use_cmd && !use_powershell && !allow_windows_bash_fallback {
-            return Err(HookError::Execution("ShellSelection::Error: Windows bash disabled; configure commandPowershell or explicitly enable allowWindowsBashFallback".into()));
+        let shell_preference = call.definition.shell.as_deref();
+        let bash = windows_bash();
+        let has_command = !script.trim().is_empty();
+        let choice = select_windows_shell(
+            call.origin.dialect,
+            shell_preference,
+            has_command,
+            bash.is_some(),
+            powershell.is_some(),
+        );
+        let use_bash = choice == WindowsShellChoice::Bash;
+        let use_powershell = choice == WindowsShellChoice::PowerShell;
+        let use_cmd = choice == WindowsShellChoice::Cmd;
+        if choice == WindowsShellChoice::Unavailable && !allow_windows_bash_fallback {
+            return Err(HookError::Execution(
+                "ShellSelection::Error: no usable bash on Windows and no commandPowershell; configure commandPowershell or explicitly enable allowWindowsBashFallback".into(),
+            ));
         }
         if use_cmd || use_powershell {
             let executable = if use_cmd { "cmd.exe" } else { "powershell.exe" };
@@ -236,9 +352,21 @@ fn command_line(
             }));
             return Ok((program, args));
         }
+        if use_bash {
+            return Ok((
+                bash.as_deref()
+                    .unwrap_or_else(|| std::path::Path::new("bash.exe"))
+                    .as_os_str()
+                    .to_os_string(),
+                vec![OsString::from("-c"), OsString::from(script)],
+            ));
+        }
         tracing::warn!("hook.shell.fallback_bash_on_windows");
         Ok((
-            OsString::from("bash.exe"),
+            bash.as_deref()
+                .unwrap_or_else(|| std::path::Path::new("bash.exe"))
+                .as_os_str()
+                .to_os_string(),
             vec![OsString::from("-c"), OsString::from(script)],
         ))
     }
@@ -511,3 +639,7 @@ fn shell_command(
     }
     Ok(output)
 }
+
+#[cfg(all(test, windows))]
+#[path = "../tests/unit/command_shell.rs"]
+mod tests;

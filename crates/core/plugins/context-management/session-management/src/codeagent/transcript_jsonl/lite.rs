@@ -41,7 +41,8 @@ use serde_json::Value;
 use tokio::task::spawn_blocking;
 
 use super::format::{
-    IS_META, MESSAGE, TYPE, entry_timestamp_millis, entry_type, parse_record, split_lines,
+    IS_META, MESSAGE, RecordKind, TYPE, entry_timestamp_millis, entry_type, parse_record,
+    record_kind, split_lines,
 };
 use super::layout::{Layout, validate_session_id};
 
@@ -246,13 +247,24 @@ fn count_file(mut reader: impl BufRead) -> io::Result<FileStats> {
             continue;
         };
         stats.records += 1;
-        if entry_type(&record.entry) == Some(EntryType::TranscriptMessage) {
-            stats.messages += 1;
-        }
+        stats.messages += message_count(&record.entry);
         if let Some(millis) = entry_timestamp_millis(&record.entry) {
             stats.first_timestamp.get_or_insert(millis);
             stats.last_timestamp = Some(millis);
         }
+    }
+}
+
+/// 一条记录贡献的消息数：消息条目 1 条；操作条目按内联消息数计；其余 0。
+fn message_count(entry: &EntryValue) -> u64 {
+    match record_kind(entry) {
+        Some(RecordKind::Message) => 1,
+        Some(RecordKind::Op) => entry
+            .get("op")
+            .and_then(|op| op.get("with"))
+            .and_then(Value::as_array)
+            .map_or(0, |with| with.len() as u64),
+        Some(RecordKind::Format) | Some(RecordKind::Metadata) | None => 0,
     }
 }
 

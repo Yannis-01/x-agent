@@ -13,8 +13,11 @@ use std::{future::Future, pin::Pin, sync::Arc};
 /// 一条已注册命令的公开描述，用于帮助和补全。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SlashCommandDescriptor {
+    /// 命令的名称，用户输入 `/名称` 时使用。
     pub name: String,
+    /// 描述，显示在补全列表中。
     pub description: String,
+    /// 别名；它们与 `name` 指向同一个处理程序。
     pub aliases: Vec<String>,
     /// 这条注册由哪一类来源登记，见 [`SlashCommandOrigin`]。
     pub origin: SlashCommandOrigin,
@@ -38,6 +41,7 @@ pub enum SlashCommandOrigin {
 }
 
 impl SlashCommandOrigin {
+    /// 来源的标识，用在接口和日志中。
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Skill => "skill",
@@ -47,6 +51,8 @@ impl SlashCommandOrigin {
     }
 }
 
+/// 斜杠命令注册表的后端：登记命令，并按名称分派调用。
+/// [`SlashCommandRegistryService`] 把它发布为一个服务。
 pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
     /// 以 `name` 注册；别名解析到同一个 handler。返回用于陈旧安全移除的
     /// 代次令牌。来源按 [`SlashCommandOrigin::Other`] 登记。
@@ -98,7 +104,9 @@ pub trait SlashCommandRegistryBackend: Send + Sync + 'static {
     /// 没有任何处理程序仍在运行。它不会取消这些调用。
     /// 重复调用是安全的。
     fn retire(&self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>>;
+    /// 列出全部已登记的命令。
     fn list(&self) -> Vec<SlashCommandDescriptor>;
+    /// 按名称执行一次调用。
     fn dispatch<'a>(
         &'a self,
         name: &'a str,
@@ -118,6 +126,7 @@ pub struct SlashCommandRegistration {
 }
 
 impl SlashCommandRegistration {
+    /// 登记时使用的名称。
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -171,13 +180,16 @@ impl Drop for SlashCommandRegistration {
 }
 
 #[derive(Clone)]
+/// 发布到服务总线上的斜杠命令注册表，其他插件通过它登记和调用命令。
 pub struct SlashCommandRegistryService(Arc<dyn SlashCommandRegistryBackend>);
 
 impl SlashCommandRegistryService {
+    /// 用给定的后端创建服务。
     pub fn new(backend: impl SlashCommandRegistryBackend) -> Self {
         Self(Arc::new(backend))
     }
 
+    /// 以 `name` 登记一个命令；各个别名解析到同一个处理程序。
     pub fn register(
         &self,
         name: &str,
@@ -229,6 +241,7 @@ impl SlashCommandRegistryService {
         self.0.retire().await;
     }
 
+    /// 列出全部已登记的命令。
     pub fn list(&self) -> Vec<SlashCommandDescriptor> {
         self.0.list()
     }
@@ -245,6 +258,7 @@ impl SlashCommandRegistryService {
             .map(|command| command.origin)
     }
 
+    /// 按名称执行一次调用。
     pub async fn dispatch<'a>(
         &'a self,
         name: &'a str,

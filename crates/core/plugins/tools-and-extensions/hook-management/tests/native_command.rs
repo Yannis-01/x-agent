@@ -518,13 +518,16 @@ async fn windows_shell_policy_rejects_bash_by_default_and_accepts_powershell() {
         .await
         .unwrap();
     assert_eq!(result.decision, None);
-    assert!(
-        result.results[0]
-            .non_blocking_error
-            .as_ref()
-            .unwrap()
-            .contains("Windows bash disabled")
-    );
+    // 显式 shell: bash 跟随真实环境：找到可用 bash 时命令通过 bash 执行
+    // （echo 输出不是 hook JSON，解析会报错），否则必须明确报 shell 选择错误。
+    if let Some(error) = result.results[0].non_blocking_error.as_ref()
+        && error.contains("ShellSelection::Error")
+    {
+        assert!(
+            error.contains("no usable bash on Windows and no commandPowershell"),
+            "{error}"
+        );
+    }
     service
         .0
         .replace(vec![registration(

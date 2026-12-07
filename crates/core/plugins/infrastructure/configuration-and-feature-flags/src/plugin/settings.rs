@@ -112,6 +112,22 @@ impl Services {
         })
     }
 }
+
+/// Read the public user and global configuration without binding a workspace.
+pub struct UserGlobalSettings(Arc<Services>);
+
+impl Service for UserGlobalSettings {
+    const NAME: &'static str = "codeagent.settings.user-global";
+}
+
+impl UserGlobalSettings {
+    /// Returns the public view of user and deployment settings without a workspace binding.
+    pub fn read(&self) -> SettingsFuture<'_, Document> {
+        self.0
+            .run(|engine| async move { engine.read_user_global().await })
+    }
+}
+
 impl SettingsBackend for Services {
     fn bind_workspace(&self, binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
         self.run(move |engine| async move {
@@ -193,6 +209,7 @@ impl Plugin for SettingsPlugin {
         ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
+        ctx.provide(Arc::new(UserGlobalSettings(services.clone())))?;
         let mut notices = engine.subscribe();
         let watcher = engine.clone();
         let lease = engine.watch_lease();

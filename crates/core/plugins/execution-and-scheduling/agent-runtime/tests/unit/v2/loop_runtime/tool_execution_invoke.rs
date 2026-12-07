@@ -186,7 +186,7 @@ impl BatchRuntime for ScriptedRuntime {
     fn invoke<'a>(
         &'a self,
         call: ToolPreparedCall,
-    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = (ToolResult, Option<serde_json::Value>)> + Send + 'a>> {
         Box::pin(async move {
             let id = call.data().call().call_id.to_string();
             self.invoked.lock().unwrap().push(id.clone());
@@ -210,7 +210,7 @@ impl BatchRuntime for ScriptedRuntime {
                 released.notified().await;
             }
             guard.armed = false;
-            ToolResult::Completed(format!("done:{id}"))
+            (ToolResult::Completed(format!("done:{id}")), None)
         })
     }
 }

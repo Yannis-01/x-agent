@@ -119,18 +119,31 @@ impl LoopEngine {
     /// 能走到这里，说明准备这个调用时已经拿到过工具运行时服务和权限域。所以下面查不到
     /// 服务的情况，只在准备之后、执行之前权限域被移除，或者服务已经无法查找时才会出现；
     /// 这时这个调用没有办法再取得结果。
-    pub(super) async fn invoke_tool(&self, prepared: ToolPreparedCall) -> ToolResult {
+    /// 执行已准备的调用，返回结果与钩子改写后实际生效的输入（仅用于展示终态）。
+    pub(super) async fn invoke_tool(
+        &self,
+        prepared: ToolPreparedCall,
+    ) -> (ToolResult, Option<serde_json::Value>) {
         let Some(access) = self.tool_runtime() else {
-            return ToolResult::Failed("tool runtime is unavailable".into());
+            return (
+                ToolResult::Failed("tool runtime is unavailable".into()),
+                None,
+            );
         };
         match access
             .service
             .call_async(move |service, _| async move { service.invoke(prepared).await })
             .await
         {
-            Ok(Ok(result)) => tool_result(&result),
-            Ok(Err(error)) => runtime_error_result(error),
-            Err(_) => ToolResult::Failed("tool runtime is unavailable".into()),
+            Ok(Ok(result)) => {
+                let effective = result.effective_arguments().cloned();
+                (tool_result(&result), effective)
+            }
+            Ok(Err(error)) => (runtime_error_result(error), None),
+            Err(_) => (
+                ToolResult::Failed("tool runtime is unavailable".into()),
+                None,
+            ),
         }
     }
 
@@ -220,6 +233,10 @@ fn runtime_error_result(error: ToolRuntimeError) -> ToolResult {
 /// | 已经启动 | 其他错误 | `Failed`，文字是错误说明 |
 fn tool_result(result: &ToolInvocationResult) -> ToolResult {
     match result.outcome() {
+        // 失败经 after 出口表示为 Completed(is_error)，这里还原为 Failed 以驱动终态与模型错误文本。
+        Ok(ToolOutcome::Completed(tool)) if tool.is_error => {
+            ToolResult::Failed(tool.content.clone())
+        }
         Ok(ToolOutcome::Completed(tool)) => ToolResult::Completed(tool.content.clone()),
         Ok(ToolOutcome::Denied { reason, .. }) => ToolResult::Rejected(reason.clone()),
         Err(error) => match (result.execution(), error) {

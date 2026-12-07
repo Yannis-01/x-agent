@@ -36,9 +36,9 @@ impl FsMetrics {
         }
     }
 
-    pub(crate) fn lock_wait(&self, elapsed: Duration) {
+    pub(crate) fn lock_wait(&self, op: &'static str, elapsed: Duration) {
         self.lock_wait
-            .record(milliseconds(elapsed), &[KeyValue::new("op", "write_text")]);
+            .record(milliseconds(elapsed), &[KeyValue::new("op", op)]);
     }
 }
 
