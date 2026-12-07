@@ -8,12 +8,13 @@ use agent_runtime_contracts::execution_and_scheduling::SubmissionId;
 use std::collections::VecDeque;
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/queue/followup.rs"]
+#[path = "../../../../tests/unit/v2/queue/followup/tests.rs"]
 mod tests;
 
 /// 排队输入：当前 Run 结束后按受理顺序依次作为新的 Run 执行。
 #[derive(Default)]
 pub(in crate::v2) struct FollowupQueue {
+    /// 已受理、尚未开始的输入；队首最先执行。
     queue: VecDeque<AcceptedInput>,
 }
 

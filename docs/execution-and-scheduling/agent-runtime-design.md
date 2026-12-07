@@ -19,7 +19,7 @@ AgentRuntime 是插件中的 Agent 管理模块，Loop 是同一插件中的执�
 | 会话准备 | 先 `querySession` 定存在性：存在走 `resumeSession`，不存在走 `createSession`；两个动作不合并 |
 | 上下文 | `AgentContext` 在实例创建时构造一次，`Arc` 共享、跨 Run 稳定，显式传入 Loop |
 | 输入粒度 | 一次 `runAgent` 对应一条输入（SubmissionId）与一次 Run（RunId）；同实例的后续输入按受理顺序串行 |
-| 输入调度 | 两条队列：排队（followup）与插队（steer）。`RunAgentRequest.steer`（缺省 `true`）决定本次输入进入哪条队列；插队输入在当前 Run 的下一轮上下文装配时一次性注入 |
+| 输入调度 | 两条队列：排队（followup）与插队（steer）。`RunAgentRequest.steer`（`None` 按插队）决定本次输入进入哪条队列；插队输入在当前 Run 的下一轮上下文装配时一次性注入 |
 | 并发模型 | 不同 Session 的实例可并发；同一实例同一时刻最多一个 Run |
 | 单实例驱动 | 实例内有且只有一个 RunWorker 任务，串行消费输入并调用 `runLoop`；不引入命令总线 |
 | Loop 接缝 | 每个 Run 一个 `LoopHandle`：`create(LoopInput)` 只准备、`run()` 执行并返回 `LoopReport`、`abort()` 中断；Runtime 只消费 `LoopReport` |
@@ -160,8 +160,8 @@ pub struct RunAgentRequest {
     pub session_id: SessionId,
     pub prompt: Prompt,
     pub agent_options: AgentOptions,
-    /// 是否插队；缺省为 true。
-    pub steer: bool,
+    /// 是否插队；`Some(false)` 表示排队，`None` 按插队处理。
+    pub steer: Option<bool>,
 }
 
 pub struct Prompt {
@@ -176,7 +176,7 @@ pub struct Prompt {
 | `session_id` | 是 | 路由键。Runtime 用它在映射中找实例，会话插件用它在自己内存中找会话 |
 | `prompt` | 是 | 本次模型输入。`parts` 默认空，只做透传，不做解析与存储；非文本片段由 `parts` 承载，`text` 由 text part 合并 |
 | `agent_options` | 是 | 构造 `AgentContext` 的实例属性。实例已存在时必须与既有配置一致 |
-| `steer` | 否（缺省 `true`） | 调度语义：实例正在运行时，为真进入插队队列（注入当前 Run），为假进入排队队列（等当前 Run 结束）。实例空闲时两者都以新 Run 执行 |
+| `steer` | 否（`None` 按插队） | 调度语义：实例正在运行时，`Some(false)` 进入排队队列（等当前 Run 结束），其余进入插队队列（注入当前 Run）。实例空闲时两者都以新 Run 执行 |
 
 `runAgent` 只有这四个参数，没有第二层运行级参数结构。调用方幂等键与链路追踪都不进 Runtime：重复调用按新输入处理，观测标识由适配层在 Runtime 之外处理。
 
@@ -229,7 +229,7 @@ V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.mode
 | 必须 | `sessionId` | 请求 | 唯一路由键；同时是会话插件的查找键 |
 | 必须 | `prompt` | 请求 | 一次性输入。放进 Context 会让共享 `Arc` 随每次输入重建，破坏跨 Run 稳定性 |
 | 必须 | `agentOptions` | 请求 | 实例构造参数，实例存在时用于一致性校验 |
-| 补充 | `steer` | 请求 | 单次输入的调度语义，缺省 `true`（插队）。不进入 `AgentOptions`，否则会破坏实例复用的一致性比较 |
+| 补充 | `steer` | 请求 | 单次输入的调度语义，`None` 按插队处理。不进入 `AgentOptions`，否则会破坏实例复用的一致性比较 |
 | 补充 | `model` | Options → Context | 不同 Agent 可能用不同模型；属于实例配置，必须能被 Loop 的请求阶段读到 |
 | 补充 | `toolPolicy` | Options → Context | 同一插件内不同 Agent（尤其子 Agent）需要不同工具子集；只保留 allow / deny，不承载并发 |
 | 刻意不加 | 工作区 / 运行预算 / 实例队列容量 | — | 工作区属于会话配置，预算属于 Loop 模块，队列容量是 Runtime 全局配置；都不是 Agent 属性 |
@@ -785,7 +785,7 @@ struct AcceptedInput {
 }
 ```
 
-输入队列的插入、出队与转移规则拆在 `v2/queue/` 下：排队队列在 `v2/queue/followup.rs`（`FollowupQueue`），插队队列与收集监听器在 `v2/queue/steering/queue.rs`（`SteerQueue`）、`v2/queue/steering/listener.rs`，`Steer` 附件序列化在 `v2/queue/steering/serializer.rs`。实例只在受理、结算与 `wait` 查询时调用队列；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
+输入队列的插入、出队与转移规则拆在 `v2/queue/` 下：排队队列在 `v2/queue/followup/`（`FollowupQueue`），插队队列与收集监听器在 `v2/queue/steering/queue.rs`（`SteerQueue`）、`v2/queue/steering/listener.rs`，`Steer` 附件序列化在 `v2/queue/steering/serializer.rs`。实例只在受理、结算与 `wait` 查询时调用队列；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
 
 `Mutex<InstanceState>` 只保护状态迁移，不跨越任何 `await`：会阻塞的事情（会话准备、`create` + `run()`、join worker）都在锁外完成。`ActiveRun` 在预留时创建取消令牌，令牌与 RunId 绑定；旧令牌永远影响不到新 Run。`loop_handle` 只在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 一起回收——句柄不跨 Run 复用。`settled_reports` 保存有限条数的终态，`report_waiters` 保存尚未结算输入的 watch 发送端，供 `wait` / `wait_run` 命中；保留期由配置决定，过期返回 `ReportExpired`。
 
@@ -1857,7 +1857,7 @@ classDiagram
 | `session_id` | `SessionId` | 路由键：找实例、找会话 |
 | `prompt` | `Prompt` | 本次模型输入（一次性） |
 | `agent_options` | `AgentOptions` | 实例配置；实例已存在时用于一致性比对，冲突返回 `AgentOptionsConflict` |
-| `steer` | `bool` | 是否插队，缺省 `true`；只有实例正在运行时影响入哪条队列 |
+| `steer` | `Option<bool>` | 是否插队，`None` 按插队处理；只有实例正在运行时影响入哪条队列 |
 
 #### 15.3.3 `Prompt`（阶段 ④–⑤）
 

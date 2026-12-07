@@ -14,6 +14,7 @@ mod tests;
 /// 插队输入：当前 Run 的下一轮上下文装配时一次性出队注入。
 #[derive(Default)]
 pub(in crate::v2) struct SteerQueue {
+    /// 已受理、尚未注入的输入；队首负责触发下一轮 Run。
     queue: VecDeque<AcceptedInput>,
 }
 
