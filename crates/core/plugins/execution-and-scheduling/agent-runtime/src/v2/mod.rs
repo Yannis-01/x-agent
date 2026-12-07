@@ -6,3 +6,5 @@ pub mod loop_runtime;
 pub mod runtime;
 /// 取得或创建会话的上下文访问句柄，供 Runtime 与 Loop 共用。
 mod session_context;
+/// 插队输入的队列与收集监听器；Loop 只发布附件收集事件，不感知插队语义。
+mod steering;

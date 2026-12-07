@@ -134,10 +134,7 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
             }
             let submission_id = match &key {
                 ReportKey::Submission(id)
-                    if state
-                        .pending_inputs
-                        .iter()
-                        .any(|input| &input.submission_id == id)
+                    if state.queues.contains(id)
                         || state
                             .active_run
                             .as_ref()
