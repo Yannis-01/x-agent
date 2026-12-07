@@ -6,6 +6,7 @@
 //! 契约里的会话与消息类型是进程内结构，不是传输类型；这里按对外 API 的字段名投影为 JSON。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
+use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::SessionScope;
@@ -131,9 +132,7 @@ async fn get(
     sessions: &SessionService,
     session_id: String,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    if let Err(error) = check_session_id(&session_id) {
-        return Err(error);
-    }
+    check_session_id(&session_id)?;
     let response = sessions
         .api
         .get_session(&SessionId::from(session_id))
@@ -144,9 +143,7 @@ async fn get(
 
 /// 删除会话：关闭它，再删除它的元数据与转录文件。
 async fn delete(sessions: &SessionService, session_id: String) -> Result<Json<bool>, ApiError> {
-    if let Err(error) = check_session_id(&session_id) {
-        return Err(error);
-    }
+    check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
     sessions
         .api
@@ -378,6 +375,14 @@ fn created_millis(timestamp: &str) -> f64 {
 
 /// 内容块对应的 `core-wire` part：文本、推理与工具调用；其余块没有对应的线上结构（图片、
 /// 文档、附件缺 `mime`/`url` 来源，扩展块没有线上类型），不输出。
+/// 摘要消息：压缩把整段历史替换成一条带 `isCompactSummary` 标记的用户消息。
+fn is_compact_summary(message: &Message) -> bool {
+    message
+        .meta
+        .get("isCompactSummary")
+        .and_then(serde_json::Value::as_bool)
+        == Some(true)
+}
 fn part_json(
     session_id: &str,
     message_id: &str,
@@ -389,13 +394,21 @@ fn part_json(
     let id = format!("{message_id}-{index}");
     let created = created_millis(&message.timestamp);
     match block {
-        MessageBlock::Text(text) => Some(serde_json::json!({
-            "id": id,
-            "sessionID": session_id,
-            "messageID": message_id,
-            "type": "text",
-            "text": text,
-        })),
+        MessageBlock::Text(text) => {
+            // 压缩摘要在会话里带内部前缀；线上正文与 SSE/v2 响应保持逐字一致。
+            let text = if is_compact_summary(message) {
+                text.strip_prefix(COMPACT_SUMMARY_PREFIX).unwrap_or(text)
+            } else {
+                text.as_str()
+            };
+            Some(serde_json::json!({
+                "id": id,
+                "sessionID": session_id,
+                "messageID": message_id,
+                "type": "text",
+                "text": text,
+            }))
+        }
         MessageBlock::Thinking(text) => Some(serde_json::json!({
             "id": id,
             "sessionID": session_id,

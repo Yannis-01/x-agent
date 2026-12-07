@@ -72,10 +72,9 @@ fn request(messages: Vec<AdapterMessage>) -> RequestContext {
 #[derive(Default)]
 struct FakeClient {
     results: Mutex<VecDeque<Result<String, CompactError>>>,
-    prompts: Mutex<Vec<String>>,
+    calls: Mutex<Vec<(String, String)>>,
     models: Mutex<Vec<String>>,
-    systems: Mutex<Vec<String>>,
-    transcripts: Mutex<Vec<String>>,
+    trace: Mutex<Option<Result<String, CompactError>>>,
 }
 
 impl FakeClient {
@@ -102,7 +101,28 @@ impl FakeClient {
     }
 
     fn prompts(&self) -> Vec<String> {
-        self.prompts.lock().unwrap().clone()
+        self.calls_of(false)
+            .into_iter()
+            .map(|(system, transcript)| format!("{system}\n{transcript}"))
+            .collect()
+    }
+
+    /// pass 2 的调用（第 12 节轨迹），与 pass 1 分开断言。
+    fn traces(&self) -> Vec<String> {
+        self.calls_of(true)
+            .into_iter()
+            .map(|(_, transcript)| transcript)
+            .collect()
+    }
+
+    fn calls_of(&self, trace: bool) -> Vec<(String, String)> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(system, _)| is_trace_prompt(system) == trace)
+            .cloned()
+            .collect()
     }
 
     fn models(&self) -> Vec<String> {
@@ -110,12 +130,22 @@ impl FakeClient {
     }
 
     fn systems(&self) -> Vec<String> {
-        self.systems.lock().unwrap().clone()
+        self.calls_of(false)
+            .into_iter()
+            .map(|(system, _)| system)
+            .collect()
     }
 
     fn transcripts(&self) -> Vec<String> {
-        self.transcripts.lock().unwrap().clone()
+        self.calls_of(false)
+            .into_iter()
+            .map(|(_, transcript)| transcript)
+            .collect()
     }
+}
+
+fn is_trace_prompt(system: &str) -> bool {
+    system.contains("Write ONLY the final section")
 }
 
 impl SummaryClient for FakeClient {
@@ -126,12 +156,20 @@ impl SummaryClient for FakeClient {
         system_prompt: &'a str,
         transcript: &'a str,
     ) -> BoxFuture<'a, Result<String, CompactError>> {
-        self.prompts
+        self.calls
             .lock()
             .unwrap()
-            .push(format!("{system_prompt}\n{transcript}"));
-        self.systems.lock().unwrap().push(system_prompt.to_owned());
-        self.transcripts.lock().unwrap().push(transcript.to_owned());
+            .push((system_prompt.to_owned(), transcript.to_owned()));
+        if is_trace_prompt(system_prompt) {
+            let result = self
+                .trace
+                .lock()
+                .unwrap()
+                .clone()
+                // 默认让 pass 2 降级，既有用例只断言 pass 1 的摘要正文。
+                .unwrap_or_else(|| Err(CompactError::Engine("no trace in this test".to_owned())));
+            return Box::pin(async move { result });
+        }
         self.models.lock().unwrap().push(model.model_id.clone());
         let result = self
             .results
@@ -212,14 +250,74 @@ fn extract_raw_summary_returns_the_inner_summary_text() {
 }
 
 #[test]
-fn engine_rejects_fewer_than_two_messages() {
+fn engine_compacts_a_single_message_and_rejects_an_empty_range() {
+    // 只要摘要段里有消息就能压：部分压缩只剩 1 条时不该被判 NotEnoughMessages。
     let client = FakeClient::returning("summary");
-    let request = request(vec![message(Role::User, "only one")]);
-
+    let single = request(vec![message(Role::User, "only one")]);
     assert_eq!(
-        compact(&engine(client), &request, None, None, None).unwrap_err(),
+        compact(&engine(client), &single, None, None, None).unwrap(),
+        "summary"
+    );
+
+    let empty = request(Vec::new());
+    assert_eq!(
+        compact(
+            &engine(FakeClient::returning("summary")),
+            &empty,
+            None,
+            None,
+            None
+        )
+        .unwrap_err(),
         CompactError::NotEnoughMessages
     );
+}
+
+#[test]
+fn engine_appends_the_recent_interaction_trace_as_section_twelve() {
+    let client = FakeClient::sequence(vec![Ok("1. Primary Request: rework compaction".to_owned())]);
+    *client.trace.lock().unwrap() = Some(Ok("12. Recent Interaction Trace:\n- traced".to_owned()));
+    let transcript = request(conversation());
+
+    let summary = compact(&engine(client.clone()), &transcript, None, None, None).unwrap();
+
+    assert!(summary.contains("1. Primary Request: rework compaction"));
+    assert!(summary.contains("12. Recent Interaction Trace:"));
+    // pass 2 只吃最近 3 轮用户查询，且不含系统提示词。
+    let traces = client.traces();
+    assert_eq!(traces.len(), 1);
+    assert!(traces[0].contains("first request"));
+}
+
+#[test]
+fn engine_keeps_the_summary_when_the_trace_pass_fails() {
+    let client = FakeClient::sequence(vec![Ok("1. Primary Request: rework compaction".to_owned())]);
+    *client.trace.lock().unwrap() = Some(Err(CompactError::PromptTooLong));
+    let request = request(conversation());
+
+    let summary = compact(&engine(client), &request, None, None, None).unwrap();
+
+    assert_eq!(summary, "1. Primary Request: rework compaction");
+}
+
+#[test]
+fn recent_window_covers_the_last_three_user_queries_and_skips_tool_results() {
+    let messages = vec![
+        message(Role::User, "q1"),
+        message(Role::Assistant, "a1"),
+        tool_result("t1", "tool output"),
+        message(Role::User, "q2"),
+        message(Role::Assistant, "a2"),
+        message(Role::User, "q3"),
+        message(Role::Assistant, "a3"),
+        message(Role::User, "q4"),
+        message(Role::Assistant, "a4"),
+    ];
+
+    let window = recent_user_query_window(&messages, 3).unwrap();
+
+    assert_eq!(window.start, 3);
+    assert_eq!(window.end, messages.len());
 }
 
 #[test]

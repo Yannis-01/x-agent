@@ -63,10 +63,12 @@ const FIRST_LINE: usize = 1;
 /// 一次加载的结果：按修订序排列的记录。
 #[derive(Debug)]
 pub struct LoadedTranscript {
-    /// 已解析记录；每条的 `revision` 优先取行内持久化值。
+    /// 已解析记录；每条的 `revision` 优先取行内持久化值。版本头固定标为修订 0，不占号。
     pub records: Vec<EntryRecord>,
     /// 读取失败（区别于文件确实不存在/为空）；失败结果不得用于初始化写入修订与父链。
     pub(crate) read_failed: bool,
+    /// 版本头声明的格式版本；文件为空或没有版本头时为 `None`。
+    pub(crate) format: Option<u64>,
 }
 
 impl LoadedTranscript {
@@ -74,6 +76,9 @@ impl LoadedTranscript {
     pub fn revision(&self) -> Revision {
         self.records
             .iter()
+            .filter(|record| {
+                super::format::record_kind(&record.entry) != Some(super::format::RecordKind::Format)
+            })
             .map(|record| record.revision)
             .max()
             .map_or(0, |revision| revision.saturating_add(1))
@@ -84,6 +89,7 @@ impl LoadedTranscript {
         Arc::new(Self {
             records: Vec::new(),
             read_failed: false,
+            format: None,
         })
     }
 }
@@ -322,6 +328,7 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
             return Arc::new(LoadedTranscript {
                 records: Vec::new(),
                 read_failed: true,
+                format: None,
             });
         }
     };
@@ -330,13 +337,44 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     } else {
         read_whole_checked(path)
     };
+    let mut records = records;
+    let format = mark_version_header(&mut records);
     Arc::new(LoadedTranscript {
         records,
         read_failed,
+        format,
     })
 }
 
-/// 整读路径：`fs::read` 一次读入，交给 [`parse_complete_lines`]。
+/// 把首行的版本头标成修订 0，并把它之后的修订号整体前移一位。
+///
+/// 版本头（`{"type":"format","version":2}`）只在盘上标记格式，不占修订号：读侧记录因此与
+/// 「内容条目从 0 计修订」的语义一致。返回头里的 `version`；首行不是版本头时返回 `None`
+/// （空文件或没有版本头的旧文件）。
+fn mark_version_header(records: &mut [EntryRecord]) -> Option<u64> {
+    let is_header = records.first().is_some_and(|record| {
+        record.entry.get("type").and_then(serde_json::Value::as_str)
+            == Some(super::format::TYPE_FORMAT)
+    });
+    if !is_header {
+        return None;
+    }
+    let version = records[0]
+        .entry
+        .get("version")
+        .and_then(serde_json::Value::as_u64);
+    records[0].revision = 0;
+    // 有行内修订号的条目（本后端自己写的）已经是「版本头不占号」的口径；只有按物理位置
+    // 兜底编号的条目（手写夹具）才需要整体前移一位。
+    for (index, record) in records.iter_mut().enumerate().skip(1) {
+        if record.entry.get(super::format::INTERNAL_REVISION).is_none() {
+            record.revision = index.saturating_sub(1) as Revision;
+        }
+    }
+    Some(version.unwrap_or(0))
+}
+
+#[cfg(test)]
 fn read_whole(path: &Path) -> Vec<EntryRecord> {
     read_whole_checked(path).0
 }
@@ -364,8 +402,7 @@ fn read_whole_checked(path: &Path) -> (Vec<EntryRecord>, bool) {
     (records, false)
 }
 
-/// 流式路径：按 [`READ_CHUNK_BYTES`] 分块 `File::read`，carry 保存尚未以 `\n` 结尾的字节，
-/// 每凑齐完整行立即解析；EOF 时残留的 carry 即末尾半行，丢弃并记 debug。读失败返回已解析部分。
+#[cfg(test)]
 fn read_streaming(path: &Path) -> Vec<EntryRecord> {
     read_streaming_checked(path).0
 }

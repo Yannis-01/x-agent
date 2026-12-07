@@ -32,7 +32,8 @@ use model_access_contracts::LlmRuntimeService;
 use uuid::Uuid;
 
 use super::config::{
-    AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact, token_warning_state,
+    AUTOCOMPACT_BUFFER_TOKENS, AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact,
+    token_warning_state,
 };
 use super::state::AutoCompactTrackingState;
 
@@ -232,6 +233,64 @@ impl CompactAuto {
     /// `session.closed` 订阅处理器：清除会话级熔断与轮次状态。
     pub fn on_session_closed(&self, session_id: &SessionId) {
         self.sessions().remove(session_id);
+    }
+
+    /// `post/context/query` 订阅处理器：把本插件负责的自动压缩字段补进 `/context` 响应。
+    ///
+    /// 补齐四类信息：开关（`isAutoCompactEnabled`）、保留缓冲（`autoCompactBuffer`）、
+    /// 阈值（`autoCompactThreshold`）与压缩可用性（`compact.available` / `compact.reason`）。
+    /// 阈值依赖"会话当前模型 + 有效窗口"，解析不到时不写阈值，改在 `compact` 里说明原因。
+    pub async fn on_context_query(&self, mut body: serde_json::Value) -> serde_json::Value {
+        let enabled = self.config.auto_enabled && !self.config.disabled;
+        body["isAutoCompactEnabled"] = serde_json::Value::Bool(enabled);
+        body["autoCompactBuffer"] = serde_json::Value::from(AUTOCOMPACT_BUFFER_TOKENS);
+        let Some(session_id) = body
+            .get("session_id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+        else {
+            return body;
+        };
+        match self.auto_compact_threshold(&session_id).await {
+            Ok(auto_compact) => {
+                if enabled {
+                    body["autoCompactThreshold"] = serde_json::Value::from(auto_compact);
+                }
+                set_compact(&mut body, enabled, None);
+            }
+            Err(reason) => {
+                set_compact(&mut body, false, Some(reason));
+            }
+        }
+        body
+    }
+
+    /// 自动压缩阈值；失败时返回可对外的原因（写进 `/context` 的 `compact.reason`）。
+    async fn auto_compact_threshold(&self, session_id: &str) -> Result<u64, &'static str> {
+        if !self.config.auto_enabled || self.config.disabled {
+            return Err("auto compaction is disabled");
+        }
+        let id = SessionId::from(session_id.to_owned());
+        // 与会话触发同一条解析路径：模型运行时给出本轮模型与模型声明的窗口。
+        let (model, model_window) = self
+            .query_resolved_model(&id)
+            .await
+            .ok_or("no model is bound to this session")?;
+        let window = match model_window {
+            Some(window) if window > 0 => window,
+            _ => {
+                let meter = self
+                    .run
+                    .get::<ContextTokenMeterService>()
+                    .map_err(|_| "token meter is unavailable")?;
+                meter
+                    .call(|service, _| service.api.get_effective_context_window_size(&id, &model))
+                    .map_err(|_| "context window is unavailable")?
+                    .map_err(|_| "context window is unavailable")?
+                    .context_window
+            }
+        };
+        Ok(self.config.thresholds(window).auto_compact)
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, AutoCompactTrackingState>> {
@@ -502,6 +561,8 @@ impl CompactAuto {
             operation_id: operation_id.to_owned(),
             message_id: None,
             reason,
+            trigger: CompactTrigger::Auto,
+            recent: None,
             error,
             pre_tokens: Some(pre_tokens),
             post_tokens: None,
@@ -544,6 +605,20 @@ fn model_call_context(session_id: &SessionId) -> CallContext {
     );
     context.session_id = Some(session_id.clone());
     context
+}
+
+/// 写入 `compact` 对象：保留上下文端点已填的字段（例如 `last_compacted_at`）。
+fn set_compact(body: &mut serde_json::Value, available: bool, reason: Option<&str>) {
+    let mut compact = body
+        .get("compact")
+        .cloned()
+        .filter(serde_json::Value::is_object)
+        .unwrap_or_else(|| serde_json::json!({}));
+    compact["available"] = serde_json::Value::Bool(available);
+    if let Some(reason) = reason {
+        compact["reason"] = serde_json::Value::from(reason);
+    }
+    body["compact"] = compact;
 }
 
 #[cfg(test)]

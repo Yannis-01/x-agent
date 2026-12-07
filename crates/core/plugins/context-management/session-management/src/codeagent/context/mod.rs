@@ -34,7 +34,7 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
-use context_management_contracts::pending_deps::{ToolDefinition, ToolsContext};
+use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRevision,
@@ -90,6 +90,17 @@ impl Context {
         }
     }
 
+    /// `/context` 的按类型明细（`messageBreakdown.toolCallsByType` / `attachmentsByType`）：
+    /// HTTP 端点拿不到契约服务之外的口径，只能经本结构体取。
+    pub fn breakdown_by_type(
+        &self,
+        session_id: &SessionId,
+        model: &ModelRef,
+    ) -> Result<crate::codeagent::context_token_meter::BreakdownByType, ViewError> {
+        let view = self.inner.messages(session_id, None)?;
+        Ok(self.inner.breakdown_by_type(&view.messages, model))
+    }
+
     /// 补登记已存在的会话：插件重启后存活会话不会重走 `create_session_context`，
     /// 由会话创建/恢复事件通知本入口重建登记表。
     pub fn register_session(&self, session_id: &SessionId) {
@@ -142,6 +153,22 @@ impl Inner {
                 }
                 None
             }
+        }
+    }
+
+    /// `/context` 的按类型明细：工具按名拆分调用/结果，附件按类型拆分 token。
+    ///
+    /// 明细服务缺席（未挂计量插件）时返回空明细，不臆造数据。
+    fn breakdown_by_type(
+        &self,
+        messages: &[Message],
+        model: &ModelRef,
+    ) -> crate::codeagent::context_token_meter::BreakdownByType {
+        match service_snapshot::<crate::codeagent::context_token_meter::ContextTokenBreakdownService>(
+            &self.run,
+        ) {
+            Ok(service) => service.breakdown_by_type(model, messages),
+            Err(_) => Default::default(),
         }
     }
 

@@ -9,7 +9,9 @@
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use context_management_contracts::context::context::{ContextData, ViewError};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
-use context_management_contracts::context::service::ContextService;
+use context_management_contracts::context::service::{ContextQueryResultEvent, ContextService};
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{Message, MessageBlock, MessageKind};
 use context_management_contracts::validate_session_id;
 use core_contracts::{ModelRef, SessionId};
 use serde::Deserialize;
@@ -23,7 +25,10 @@ const CONTEXT_V2: &str = "/api/v2/session/{session_id}/context";
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ContextQuery {
+    // 上游会带这两个参数，本端点按会话 ID 计量，暂不消费。
+    #[allow(dead_code)]
     directory: Option<String>,
+    #[allow(dead_code)]
     workspace: Option<String>,
 }
 
@@ -32,20 +37,42 @@ pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     context: Arc<ContextService>,
+    breakdown: Arc<crate::codeagent::context::Context>,
+    root: cordis_plugin_sdk::Context,
+    session: Option<Arc<SessionService>>,
 ) -> io::Result<()> {
     for path in [CONTEXT_V1, CONTEXT_V2] {
         http.register(ctx, Method::GET, path, {
             let context = Arc::clone(&context);
+            let breakdown = Arc::clone(&breakdown);
+            let root = root.clone();
+            let session = session.clone();
             move |Path(session_id): Path<String>, Query(_): Query<ContextQuery>| {
                 let context = Arc::clone(&context);
-                async move { get(&context, session_id).await }
+                let breakdown = Arc::clone(&breakdown);
+                let root = root.clone();
+                let session = session.clone();
+                async move {
+                    // 窗口与用量必须按会话当前模型解析，否则会落到占位模型上。
+                    let model = crate::codeagent::model_service::session_model(&root, &session_id)
+                        .unwrap_or_else(default_model);
+                    get(
+                        &context,
+                        Some(&breakdown),
+                        &root,
+                        session.as_ref(),
+                        session_id,
+                        model,
+                    )
+                    .await
+                }
             }
         })?;
     }
     Ok(())
 }
 
-/// 计量需要一个模型来解析有效的上下文窗口；`/context` 不指定模型时使用这个占位模型。
+/// 计量需要一个模型来解析有效的上下文窗口；会话模型不可得时才用这个占位模型。
 fn default_model() -> ModelRef {
     ModelRef {
         provider_id: "context".to_owned(),
@@ -55,7 +82,11 @@ fn default_model() -> ModelRef {
 
 async fn get(
     context: &ContextService,
+    breakdown: Option<&crate::codeagent::context::Context>,
+    root: &cordis_plugin_sdk::Context,
+    session: Option<&Arc<SessionService>>,
     session_id: String,
+    model: ModelRef,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let id = SessionId::from(session_id.clone());
     // 与会话端点一致：格式不对的会话 ID 是参数错误，不是"会话不存在"。
@@ -63,10 +94,113 @@ async fn get(
         .map_err(|_| ApiError::invalid_request("session.invalid_request", "invalid session id"))?;
     let data = context
         .api
-        .analyze_context(&id, None, default_model())
+        .analyze_context(&id, None, model.clone())
         .await
         .map_err(view_error)?;
-    Ok(Json(response_json(&session_id, &data)))
+    // 按类型明细（工具名 / 附件类型）是本地扩展口径，取不到时给空数组。
+    let by_type = breakdown
+        .and_then(|breakdown| breakdown.breakdown_by_type(&id, &model).ok())
+        .unwrap_or_default();
+    let mut body = response_json(&session_id, &model, &data, &by_type);
+    // 会话层的两个字段：最后一段压缩摘要，以及落在转录里的附件清单。
+    if let Some(view) = session.and_then(|session| session.api.get_session_messages(&id, None).ok())
+    {
+        if let Some(summary) = last_compact_summary(&view.messages) {
+            body["summary"] = serde_json::Value::from(summary);
+        }
+        if let Some(compacted_at) = last_compacted_at(&view.messages) {
+            let mut compact = body
+                .get("compact")
+                .cloned()
+                .filter(serde_json::Value::is_object)
+                .unwrap_or_else(|| serde_json::json!({}));
+            compact["last_compacted_at"] = serde_json::Value::from(compacted_at);
+            body["compact"] = compact;
+        }
+        // 附件是数组型字段：没有附件时给空数组，保持键一直在。
+        body["attachments"] = serde_json::Value::Array(attachment_entries(&view.messages));
+    }
+    Ok(Json(dispatch_query_waterfall(root, body).await))
+}
+
+/// 最近一次压缩的时间：压缩边界消息自带写入时间（RFC 3339）。
+fn last_compacted_at(messages: &[Message]) -> Option<String> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| {
+            message.kind == MessageKind::CompactBoundary && !message.timestamp.is_empty()
+        })
+        .map(|message| message.timestamp.clone())
+}
+
+/// 最后一段压缩摘要的正文：摘要消息是 `isCompactSummary` 标记的用户消息。
+fn last_compact_summary(messages: &[Message]) -> Option<String> {
+    let summary = messages.iter().rev().find(|message| {
+        message.kind != MessageKind::CompactBoundary
+            && message
+                .meta
+                .get("isCompactSummary")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+    })?;
+    let text: String = summary
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            MessageBlock::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (!text.trim().is_empty()).then_some(text)
+}
+
+/// 转录中的附件消息 → 契约里的 `{type, path?, uri?}` 清单。
+fn attachment_entries(messages: &[Message]) -> Vec<serde_json::Value> {
+    messages
+        .iter()
+        .filter(|message| message.kind == MessageKind::Attachment)
+        .flat_map(|message| message.content.iter())
+        .filter_map(|block| match block {
+            MessageBlock::Attachment(value) => {
+                let r#type = value.get("type").and_then(serde_json::Value::as_str)?;
+                let mut entry = serde_json::Map::new();
+                entry.insert("type".to_owned(), serde_json::Value::from(r#type));
+                for key in ["path", "uri"] {
+                    if let Some(field) = value.get(key).and_then(serde_json::Value::as_str) {
+                        entry.insert(key.to_owned(), serde_json::Value::from(field));
+                    }
+                }
+                Some(serde_json::Value::Object(entry))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// 派发 `post/context/query` waterfall：订阅方（如 compact-auto）补齐自己负责的字段。
+///
+/// 没有订阅方时原样返回；分发失败只留痕，不影响这次查询的结果。
+async fn dispatch_query_waterfall(
+    root: &cordis_plugin_sdk::Context,
+    body: serde_json::Value,
+) -> serde_json::Value {
+    let terminal_body = body.clone();
+    match root
+        .waterfall::<ContextQueryResultEvent, _, _>(body, move |body| async move { Ok(body) })
+        .await
+    {
+        Ok(body) => body,
+        Err(error) => {
+            tracing::warn!(
+                target: "codeagent_context",
+                error = ?error,
+                "context_query_waterfall_failed"
+            );
+            terminal_body
+        }
+    }
 }
 
 fn view_error(error: ViewError) -> ApiError {
@@ -87,10 +221,15 @@ fn view_error(error: ViewError) -> ApiError {
 /// 字段名按契约：`session_id`、`token_budget` 与 `apiUsage` 内部字段是 snake_case，其余是
 /// camelCase——契约本身就是这样混排的，客户端按契约解码。
 ///
-/// 没有数据来源的字段不输出，契约里它们都是可选：`compact`、`attachments`、`summary`（会话层
-/// 的状态，context 插件拿不到）、`isAutoCompactEnabled`、`autoCompactBuffer`（`ContextData`
-/// 没有对应值）。
-fn response_json(session_id: &str, data: &ContextData) -> serde_json::Value {
+/// 会话层的字段由调用方补齐：`summary`、`attachments` 由 `get` 从会话视图补，
+/// `autoCompactThreshold`/`autoCompactBuffer`/`isAutoCompactEnabled`/`compact` 由
+/// compact-auto 经 `post/context/query` waterfall 补。
+fn response_json(
+    session_id: &str,
+    model: &ModelRef,
+    data: &ContextData,
+    by_type: &crate::codeagent::context_token_meter::BreakdownByType,
+) -> serde_json::Value {
     let usage: NormalizedTokenUsage = data.api_usage;
     let skill_tokens: u64 = data.skill_info.iter().map(|skill| skill.tokens).sum();
     serde_json::json!({
@@ -105,8 +244,7 @@ fn response_json(session_id: &str, data: &ContextData) -> serde_json::Value {
         // 上下文窗口没有单独的原始值来源，按契约填同一个上限。
         "rawMaxTokens": data.max_tokens,
         "percentage": data.percentage,
-        // 会话模型要从会话层取；该端点用计量占位模型解析窗口，响应里报占位名。
-        "model": default_model().model_id,
+        "model": model.model_id,
         "categories": data.categories.iter().map(|item| serde_json::json!({
             "name": item.name,
             "tokens": item.tokens,
@@ -135,6 +273,16 @@ fn response_json(session_id: &str, data: &ContextData) -> serde_json::Value {
             "attachmentTokens": data.message_breakdown.attachment_tokens,
             "assistantMessageTokens": data.message_breakdown.assistant_message_tokens,
             "userMessageTokens": data.message_breakdown.user_message_tokens,
+            // 与上面五个汇总值同源：按工具名 / 附件类型拆开的明细。
+            "toolCallsByType": by_type.tool_calls.iter().map(|item| serde_json::json!({
+                "name": item.name,
+                "callTokens": item.call_tokens,
+                "resultTokens": item.result_tokens,
+            })).collect::<Vec<_>>(),
+            "attachmentsByType": by_type.attachments.iter().map(|item| serde_json::json!({
+                "name": item.name,
+                "tokens": item.tokens,
+            })).collect::<Vec<_>>(),
         },
         "apiUsage": {
             "input_tokens": usage.input_tokens,

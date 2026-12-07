@@ -114,6 +114,40 @@ pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
     entry
 }
 
+/// v2 操作条目：`type=system`、`subtype=v2op`，载荷放在顶层 `op` 字段。
+///
+/// 契约的 `EntryType::from_disk` 会把 `system` 归为消息条目；读侧在分类前先识别 `subtype=v2op`
+/// 并当作操作条目处理（见 `transcript_jsonl::format::record_kind`），因此不需要契约新增类别。
+pub(super) fn op_entry(op: Value, cwd: &Path, timestamp: &str) -> EntryInput {
+    let chain = chain_input(None, timestamp, cwd);
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "subtype".to_owned(),
+        json!(crate::codeagent::transcript_jsonl::OP_SUBTYPE),
+    );
+    meta.insert("op".to_owned(), op);
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
+        chain,
+        meta,
+        r#type: MessageType::System,
+        is_meta: None,
+        is_auto_wake_up: None,
+        is_compact_summary: None,
+        tool_use_result: None,
+        is_visible_in_transcript_only: None,
+        attachment: None,
+        message: None,
+        entrypoint: None,
+        team_name: None,
+        agent_name: None,
+        prompt_id: None,
+        git_branch: None,
+        slug: None,
+        agent_id: None,
+        source_tool_assistant_uuid: None,
+    }))
+}
+
 /// 角色对应的盘上 `type`：`Tool` 角色落盘为 `user`，真实角色由信封 `role` 保留。
 pub fn disk_type(role: MessageRole) -> MessageType {
     match role {

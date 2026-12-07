@@ -14,6 +14,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::codeagent::model_service;
 use context_management_contracts::context::{
     Attachment, AttachmentEstimator, AttachmentType, CategoryOpts, ContextTokenMeterApi,
     ContextWindowLimits, CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator,
@@ -21,8 +22,9 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::{Message, MessageBlock, MessageKind};
-use core_contracts::ModelRef;
+use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
+use core_contracts::{ModelCapabilities, ModelRef};
 use serde_json::Value;
 
 use super::LOG_TARGET;
@@ -62,6 +64,8 @@ pub struct ContextTokenMeter {
     attachments: Attachments,
     /// 本地 BPE tokenizer：`None` 表示只走采样加权粗估（对照/测试路径）。
     tokenizer: Option<Arc<LocalTokenizer>>,
+    /// 根访问视图：跨 apply 代次有效，窗口/上限与会话模型都在调用时经它解析。
+    root: Option<Context>,
 }
 
 impl Default for ContextTokenMeter {
@@ -111,6 +115,7 @@ impl ContextTokenMeter {
         Self {
             attachments: Attachments::default(),
             tokenizer: Some(Arc::new(LocalTokenizer::default())),
+            root: None,
         }
     }
 
@@ -119,12 +124,33 @@ impl ContextTokenMeter {
         Self {
             attachments: Attachments::default(),
             tokenizer: None,
+            root: None,
         }
+    }
+
+    /// 绑定根访问视图：窗口/上限与会话模型都在调用时经它解析。
+    pub fn with_root(mut self, root: Context) -> Self {
+        self.root = Some(root);
+        self
     }
 
     /// 本地 tokenizer 句柄（诊断用）。
     pub fn local_tokenizer(&self) -> Option<&LocalTokenizer> {
         self.tokenizer.as_deref()
+    }
+
+    /// 模型能力声明：先按入参模型查，查不到再按会话当前模型查（`/context` 等入口可能只带
+    /// 占位模型）；两者都不可得时返回 `None`，由调用方回退规则表。
+    fn declared_capabilities(
+        &self,
+        session_id: &SessionId,
+        model: &ModelRef,
+    ) -> Option<ModelCapabilities> {
+        let root = self.root.as_ref()?;
+        model_service::capabilities(root, model).or_else(|| {
+            model_service::session_model(root, session_id.as_str())
+                .and_then(|model| model_service::capabilities(root, &model))
+        })
     }
 
     /// 文本 token 计数：该模型的本地词表可用时精确计数，否则回退采样加权粗估。
@@ -332,26 +358,17 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         session_id: &SessionId,
         model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
-        // 本接口是同步的，模型窗口查询（`LlmRuntimeService::model_context_window`）是异步的；
-        // compact-auto 在轮次起点直接使用模型声明窗口，这里只保留其它同步调用点的保守兜底。
-        // 未知模型回退默认值，不虚构更大窗口。
-        let id = model.model_id.to_ascii_lowercase();
-        let context_window = WINDOW_RULES
-            .iter()
-            .find(|(family, _)| id.contains(family))
-            .map_or(DEFAULT_CONTEXT_WINDOW, |(_, window)| *window);
+        let declared = self.declared_capabilities(session_id, model);
+        let limits = resolve_window_limits(declared.as_ref(), model);
         tracing::debug!(
             target: LOG_TARGET,
             session_id = %session_id,
             model = %model.model_id,
-            context_window,
+            context_window = limits.context_window,
+            source = if declared.is_some() { "catalog" } else { "rules" },
             "context_window_resolved"
         );
-        Ok(ContextWindowLimits {
-            context_window,
-            max_input: context_window,
-            max_output: (context_window / MAX_OUTPUT_RATIO).min(MAX_OUTPUT_CAP),
-        })
+        Ok(limits)
     }
 
     fn register_attachment_estimate(
@@ -435,3 +452,43 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         Err(CountTokensError::ApiUnavailable)
     }
 }
+
+/// 窗口与输入/输出上限的解析顺序：模型能力声明 → 模型族规则表 → 默认保守窗口。
+///
+/// 声明里只给了窗口没给上限时，输入上限取窗口本身，输出上限按"窗口 1/4、绝对 32k"封顶，
+/// 避免把保留窗口吃满；模型族表只作为没有声明时的兜底。
+fn resolve_window_limits(
+    declared: Option<&ModelCapabilities>,
+    model: &ModelRef,
+) -> ContextWindowLimits {
+    let context_window = declared
+        .and_then(|capabilities| capabilities.context_window)
+        .filter(|size| *size > 0)
+        .map(u64::from)
+        .unwrap_or_else(|| {
+            let id = model.model_id.to_ascii_lowercase();
+            WINDOW_RULES
+                .iter()
+                .find(|(family, _)| id.contains(family))
+                .map_or(DEFAULT_CONTEXT_WINDOW, |(_, window)| *window)
+        });
+    let max_input = declared
+        .and_then(|capabilities| capabilities.max_input_tokens)
+        .filter(|size| *size > 0)
+        .map(u64::from)
+        .unwrap_or(context_window);
+    let max_output = declared
+        .and_then(|capabilities| capabilities.max_output_tokens)
+        .filter(|size| *size > 0)
+        .map(u64::from)
+        .unwrap_or_else(|| (context_window / MAX_OUTPUT_RATIO).min(MAX_OUTPUT_CAP));
+    ContextWindowLimits {
+        context_window,
+        max_input,
+        max_output,
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/context_token_meter/window_tests.rs"]
+mod window_tests;
