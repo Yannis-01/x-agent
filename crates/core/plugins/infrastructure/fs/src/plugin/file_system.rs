@@ -341,15 +341,16 @@ impl FileStore for ManagedFileSystem {
     ) -> FsFuture<'a, FsEditOutcome> {
         self.mutate("edit_text", target, None, signal, move || {
             let limit = self.config.max_text_bytes;
-            if edit.old_string.len() > limit || edit.new_string.len() > limit {
-                return Err(FsError::new(
+            let edit = if edit.old_string.len() > limit || edit.new_string.len() > limit {
+                Err(FsError::new(
                     FsErrorCode::TooLarge,
                     "edit text exceeds the configured limit",
-                ));
-            }
+                ))
+            } else {
+                Ok(edit.clone())
+            };
             let file = target.clone();
-            let edit = edit.clone();
-            Ok(move |signal| file_system::edit_text(&file, &edit, &guard, limit, &signal))
+            Ok(move |signal| file_system::edit_text(&file, edit, &guard, limit, &signal))
         })
     }
 
@@ -363,9 +364,8 @@ impl FileStore for ManagedFileSystem {
         self.mutate("patch_text", target, None, signal, move || {
             let file = target.clone();
             let limit = self.config.max_text_bytes;
-            validate_hunks(hunks, limit)?;
-            let hunks = hunks.to_owned();
-            Ok(move |signal| file_system::patch_text(&file, &hunks, &guard, limit, &signal))
+            let hunks = copy_hunks(hunks, limit);
+            Ok(move |signal| file_system::patch_text(&file, hunks, &guard, limit, &signal))
         })
     }
 
@@ -390,16 +390,27 @@ impl FileStore for ManagedFileSystem {
         signal: &'a CancellationToken,
     ) -> FsFuture<'a, FsMoveOutcome> {
         self.mutate("move_file", source, Some(destination), signal, move || {
-            let limit = self.config.max_text_bytes;
-            if let Some(hunks) = &options.hunks {
-                validate_hunks(hunks, limit)?;
+            if source.key() == destination.key() {
+                return Err(FsError::new(
+                    FsErrorCode::SameTarget,
+                    "source and destination refer to the same target",
+                ));
             }
+            let limit = self.config.max_text_bytes;
             let src = source.clone();
             let dst = destination.clone();
-            let options = options.clone();
+            let options = file_system::MoveRequest {
+                source_guard: options.source_guard.clone(),
+                destination_intent: options.destination_intent.clone(),
+                hunks: options
+                    .hunks
+                    .as_deref()
+                    .map(|hunks| copy_hunks(hunks, limit))
+                    .transpose(),
+            };
             let diff_limit = self.config.diff_basis_max_bytes;
             Ok(move |signal| {
-                file_system::move_file(&src, &dst, &options, limit, diff_limit, &signal)
+                file_system::move_file(&src, &dst, options, limit, diff_limit, &signal)
             })
         })
     }
@@ -452,7 +463,7 @@ impl ManagedFileSystem {
 }
 
 /// Bound both sides of the parsed patch before copying it into the blocking task.
-fn validate_hunks(hunks: &[FsPatchHunk], limit: usize) -> Result<(), FsError> {
+fn copy_hunks(hunks: &[FsPatchHunk], limit: usize) -> Result<Vec<FsPatchHunk>, FsError> {
     let too_large = || {
         FsError::new(
             FsErrorCode::TooLarge,
@@ -485,5 +496,5 @@ fn validate_hunks(hunks: &[FsPatchHunk], limit: usize) -> Result<(), FsError> {
             }
         }
     }
-    Ok(())
+    Ok(hunks.to_vec())
 }

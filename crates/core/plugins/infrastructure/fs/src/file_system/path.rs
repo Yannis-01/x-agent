@@ -121,7 +121,14 @@ fn resolve_physical(path: &Path) -> io::Result<PathBuf> {
 pub(crate) fn stat(target: &FsTarget) -> Result<Option<FsStat>, FsError> {
     match stat_path(target.key().as_path()) {
         Ok(info) => Ok(Some(info)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(io_error("stat", target.display_path(), error)),
     }
 }
@@ -132,6 +139,14 @@ pub(super) fn check_identity(target: &FsTarget) -> Result<(), FsError> {
         return Err(path_changed());
     }
     Ok(())
+}
+
+pub(super) fn stale_if_missing(error: FsError) -> FsError {
+    if error.code == FsErrorCode::NotFound {
+        path_changed()
+    } else {
+        error
+    }
 }
 
 fn path_changed() -> FsError {

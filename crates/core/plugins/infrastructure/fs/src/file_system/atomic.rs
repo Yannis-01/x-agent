@@ -20,10 +20,14 @@ pub(super) fn publish(
     validate: impl FnOnce(&path::ParentDir) -> Result<(), FsError>,
 ) -> Result<Option<FsVersion>, FsError> {
     check_cancelled(signal)?;
-    let parent = path::ParentDir::open(target)?;
+    let parent = if create_if_absent {
+        path::ParentDir::open(target)?
+    } else {
+        path::ParentDir::open_existing(target).map_err(path::stale_if_missing)?
+    };
     let mut staged = create_staged(&parent, target)?;
     let written = write_staged(staged.file(), target, content, permissions, signal)?;
-    path::check_identity(target)?;
+    path::check_identity(target).map_err(path::stale_if_missing)?;
     validate(&parent)?;
     check_cancelled(signal)?;
 

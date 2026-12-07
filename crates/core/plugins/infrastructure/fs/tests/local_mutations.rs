@@ -240,6 +240,83 @@ async fn patch_and_move_publish_only_the_complete_guarded_destination() {
     activation.deactivate().await.unwrap();
 }
 
+#[cfg(unix)]
+/// # Brief
+/// A move must return its published destination even if the host denies removal of the source.
+#[tokio::test]
+async fn move_receipt_reports_the_hosts_actual_source_cleanup() {
+    use std::{fs, io, os::unix::fs::PermissionsExt};
+
+    let workspace = tempfile::tempdir().unwrap();
+    let parent = workspace.path().join("locked");
+    let source_path = parent.join("source");
+    let probe = parent.join("probe");
+    let destination_path = workspace.path().join("result");
+    fs::create_dir(&parent).unwrap();
+    fs::write(&source_path, "data").unwrap();
+    fs::write(&probe, "").unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let ctx = runtime.context();
+    let activation = Factory
+        .activate(
+            &ctx,
+            FileSystemPlugin,
+            FileSystemConfig::new(workspace.path()),
+        )
+        .await
+        .unwrap();
+    ctx.get::<FileSystemService>()
+        .unwrap()
+        .call_async(|files, _| async move {
+            let signal = CancellationToken::new();
+            let source = files.resolve(&source_path, None, &signal).await.unwrap();
+            let destination = files
+                .resolve(&destination_path, None, &signal)
+                .await
+                .unwrap();
+            let version = files.stat(&source, &signal).await.unwrap().unwrap().version;
+            let options = FsMoveOptions {
+                source_guard: FsMutationGuard::IfVersion(version),
+                destination_intent: FsWriteIntent::CreateIfAbsent,
+                hunks: None,
+            };
+            let permissions = fs::metadata(&parent).unwrap().permissions();
+            fs::set_permissions(&parent, fs::Permissions::from_mode(0o555)).unwrap();
+            // Effective privileges can override the read-only mode, e.g. in a root CI container.
+            let probe_result = fs::remove_file(probe);
+            let moved = files
+                .move_file(&source, &destination, &options, &signal)
+                .await;
+            fs::set_permissions(&parent, permissions).unwrap();
+            let receipt = moved.unwrap();
+            assert_eq!(receipt.destination.operation, FsWriteOperation::Create);
+            assert_eq!(receipt.destination.after, "data");
+            let published = files.read_text(&destination, &signal).await.unwrap();
+            assert_eq!(receipt.destination.version, Some(published.version));
+            assert_eq!(fs::read(destination_path).unwrap(), b"data");
+            match probe_result {
+                Err(error) => {
+                    assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+                    assert!(matches!(
+                        receipt.source_status,
+                        FsMoveSourceStatus::RemovalFailed {
+                            code: FsErrorCode::PermissionDenied,
+                            ..
+                        }
+                    ));
+                    assert_eq!(fs::read(source_path).unwrap(), b"data");
+                }
+                Ok(()) => {
+                    assert_eq!(receipt.source_status, FsMoveSourceStatus::Deleted);
+                    assert!(!source_path.exists());
+                }
+            }
+        })
+        .await
+        .unwrap();
+    activation.deactivate().await.unwrap();
+}
+
 /// # Brief
 /// Concurrent opposite-direction moves share one lock order and complete without deadlock.
 #[tokio::test]

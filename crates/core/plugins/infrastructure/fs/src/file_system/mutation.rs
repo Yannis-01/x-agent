@@ -2,8 +2,8 @@ use super::{atomic, check_cancelled, io_error, path, stat, text};
 use core_contracts::CancellationToken;
 use fs_contracts::{
     FsDeleteOutcome, FsEditOutcome, FsEditRequest, FsEntryType, FsError, FsErrorCode,
-    FsMoveOptions, FsMoveOutcome, FsMoveSourceStatus, FsMutationGuard, FsPatchHunk, FsStat,
-    FsTarget, FsVersion, FsWriteIntent, FsWriteOperation, FsWriteOutcome,
+    FsMoveOutcome, FsMoveSourceStatus, FsMutationGuard, FsPatchHunk, FsStat, FsTarget, FsVersion,
+    FsWriteIntent, FsWriteOperation, FsWriteOutcome,
 };
 use std::{fs, io};
 
@@ -12,6 +12,13 @@ mod changes;
 struct Existing {
     info: FsStat,
     permissions: fs::Permissions,
+}
+
+pub(crate) struct MoveRequest {
+    pub(crate) source_guard: FsMutationGuard,
+    pub(crate) destination_intent: FsWriteIntent,
+    // Defer a budget error until both endpoints have passed their version checks.
+    pub(crate) hunks: Result<Option<Vec<FsPatchHunk>>, FsError>,
 }
 
 fn inspect(target: &FsTarget) -> Result<Option<Existing>, FsError> {
@@ -39,8 +46,24 @@ fn check_intent(intent: &FsWriteIntent, current: Option<&FsStat>) -> Result<(), 
     }
 }
 
+fn destination_file(
+    target: &FsTarget,
+    intent: &FsWriteIntent,
+) -> Result<Option<Existing>, FsError> {
+    let existing = match intent {
+        FsWriteIntent::ReplaceIfVersion { .. } => {
+            inspect(target).map_err(path::stale_if_missing)?
+        }
+        _ => inspect(target)?,
+    };
+    check_intent(intent, existing.as_ref().map(|file| &file.info))?;
+    Ok(existing)
+}
+
 fn require(target: &FsTarget, guard: &FsMutationGuard) -> Result<Existing, FsError> {
-    let file = inspect(target)?.ok_or_else(stale)?;
+    let file = inspect(target)
+        .map_err(path::stale_if_missing)?
+        .ok_or_else(stale)?;
     if let FsMutationGuard::IfVersion(expected) = guard
         && expected != &file.info.version
     {
@@ -55,7 +78,7 @@ fn regular_text(
     limit: usize,
     signal: &CancellationToken,
 ) -> Result<String, FsError> {
-    let read = text::read_text(target, limit, signal)?;
+    let read = text::read_text(target, limit, signal).map_err(path::stale_if_missing)?;
     if read.version != file.info.version {
         return Err(stale());
     }
@@ -114,8 +137,7 @@ pub(crate) fn write_text(
     signal: &CancellationToken,
 ) -> Result<FsWriteOutcome, FsError> {
     check_text(&content)?;
-    let existing = inspect(target)?;
-    check_intent(intent, existing.as_ref().map(|file| &file.info))?;
+    let existing = destination_file(target, intent)?;
     let before = if content.len() < diff_limit {
         basis(target, existing.as_ref(), diff_limit, signal)?
     } else {
@@ -143,38 +165,40 @@ pub(crate) fn write_text(
 
 pub(crate) fn edit_text(
     target: &FsTarget,
-    edit: &FsEditRequest,
+    edit: Result<FsEditRequest, FsError>,
     guard: &FsMutationGuard,
     limit: usize,
     signal: &CancellationToken,
 ) -> Result<FsEditOutcome, FsError> {
-    rewrite(target, guard, limit, signal, |raw| {
-        changes::edit(raw, edit, limit)
+    rewrite(target, guard, limit, signal, edit, |raw, edit| {
+        changes::edit(raw, &edit, limit)
     })
 }
 
 pub(crate) fn patch_text(
     target: &FsTarget,
-    hunks: &[FsPatchHunk],
+    hunks: Result<Vec<FsPatchHunk>, FsError>,
     guard: &FsMutationGuard,
     limit: usize,
     signal: &CancellationToken,
 ) -> Result<FsEditOutcome, FsError> {
-    rewrite(target, guard, limit, signal, |raw| {
-        Ok((changes::patch(raw, hunks, limit)?, hunks.len()))
+    rewrite(target, guard, limit, signal, hunks, |raw, hunks| {
+        Ok((changes::patch(raw, &hunks, limit)?, hunks.len()))
     })
 }
 
-fn rewrite(
+fn rewrite<T>(
     target: &FsTarget,
     guard: &FsMutationGuard,
     limit: usize,
     signal: &CancellationToken,
-    change: impl FnOnce(&str) -> Result<(String, usize), FsError>,
+    request: Result<T, FsError>,
+    change: impl FnOnce(&str, T) -> Result<(String, usize), FsError>,
 ) -> Result<FsEditOutcome, FsError> {
     let file = require(target, guard)?;
+    let request = request?;
     let raw = regular_text(target, &file, limit, signal)?;
-    let (updated, replacements) = change(&raw)?;
+    let (updated, replacements) = change(&raw, request)?;
     check_text(&updated)?;
     let before = changes::lf(&raw);
     let after = changes::lf(&updated);
@@ -199,8 +223,8 @@ fn remove_observed(
     version: &FsVersion,
     signal: Option<&CancellationToken>,
 ) -> Result<(), FsError> {
-    let parent = path::ParentDir::open_existing(target)?;
-    path::check_identity(target)?;
+    let parent = path::ParentDir::open_existing(target).map_err(path::stale_if_missing)?;
+    path::check_identity(target).map_err(path::stale_if_missing)?;
     if let Some(signal) = signal {
         check_cancelled(signal)?;
     }
@@ -222,26 +246,17 @@ pub(crate) fn delete_file(
 pub(crate) fn move_file(
     source: &FsTarget,
     destination: &FsTarget,
-    options: &FsMoveOptions,
+    options: MoveRequest,
     limit: usize,
     diff_limit: usize,
     signal: &CancellationToken,
 ) -> Result<FsMoveOutcome, FsError> {
-    if source.key() == destination.key() {
-        return Err(FsError::new(
-            FsErrorCode::SameTarget,
-            "source and destination refer to the same target",
-        ));
-    }
     let file = require(source, &options.source_guard)?;
-    let existing = inspect(destination)?;
-    check_intent(
-        &options.destination_intent,
-        existing.as_ref().map(|file| &file.info),
-    )?;
+    let existing = destination_file(destination, &options.destination_intent)?;
+    let hunks = options.hunks?;
     let raw = regular_text(source, &file, limit, signal)?;
     let source_before = (raw.len() < diff_limit).then(|| changes::lf(&raw));
-    let updated = match &options.hunks {
+    let updated = match &hunks {
         Some(hunks) => changes::patch(&raw, hunks, limit)?,
         None => raw,
     };
@@ -259,7 +274,7 @@ pub(crate) fn move_file(
         existing.is_none(),
         signal,
         |parent| {
-            path::check_identity(source)?;
+            path::check_identity(source).map_err(path::stale_if_missing)?;
             if stat(source)?.as_ref().map(|s| &s.version) != Some(&file.info.version) {
                 return Err(stale());
             }

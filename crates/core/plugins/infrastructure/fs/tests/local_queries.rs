@@ -24,6 +24,27 @@ async fn service(runtime: &Runtime, dir: &Path) -> (Activation, FileSystemServic
 }
 
 /// # Brief
+/// A previously resolved file disappears when its parent is replaced by a regular file.
+#[tokio::test]
+async fn stat_reports_absence_when_a_parent_stops_being_a_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("folder");
+    let file = parent.join("file");
+    fs::create_dir(&parent).unwrap();
+    fs::write(&file, "old").unwrap();
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let (activation, service) = service(&runtime, dir.path()).await;
+    let signal = CancellationToken::new();
+    let target = service.resolve(&file, None, &signal).await.unwrap();
+    assert!(service.stat(&target, &signal).await.unwrap().is_some());
+    fs::rename(&parent, dir.path().join("moved")).unwrap();
+    fs::write(&parent, "regular file").unwrap();
+    assert_eq!(service.stat(&target, &signal).await.unwrap(), None);
+    assert_eq!(service.lstat(&file, None, &signal).await.unwrap(), None);
+    activation.deactivate().await.unwrap();
+}
+
+/// # Brief
 /// Enumerate names without recursion or shell expansion and exercise byte windows.
 #[tokio::test]
 async fn lists_immediate_entries_and_seeks_bounded_byte_windows() {

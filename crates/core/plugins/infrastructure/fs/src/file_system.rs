@@ -10,7 +10,7 @@ pub(crate) mod watch;
 
 pub(crate) use locks::TargetLocks;
 pub(crate) use metrics::FsMetrics;
-pub(crate) use mutation::{delete_file, edit_text, move_file, patch_text, write_text};
+pub(crate) use mutation::{MoveRequest, delete_file, edit_text, move_file, patch_text, write_text};
 pub(crate) use path::{resolve, stat};
 pub(crate) use text::{read_bytes, read_text};
 
