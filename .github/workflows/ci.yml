@@ -62,20 +62,6 @@ jobs:
         run: ./crates/core/plugins/infrastructure/updates-and-operations/tests/support/verify_windows_installer.ps1
       - name: Run the Core Cordis tutorial checkpoint
         run: cargo +stable run --locked -p codeagent-plugin-tool-runtime --example codeagent_cordis_tutorial
-      - uses: actions/setup-node@v4
-        if: runner.os == 'Linux'
-        with:
-          node-version: '22'
-      - name: Verify the Web client with Chromium and the real local server
-        if: runner.os == 'Linux'
-        run: |
-          set -eu
-          cargo +stable build --locked -p codeagent-core
-          CODEAGENT_TEST_CHROME="$(command -v google-chrome)"
-          test -x "$CODEAGENT_TEST_CHROME"
-          export CODEAGENT_TEST_CHROME
-          export CODEAGENT_TEST_SERVER="$PWD/target/debug/codeagent-server"
-          node --test clients/web/tests/browser.test.mjs
 
   contracts:
     needs: format
@@ -85,14 +71,10 @@ jobs:
       - uses: ./.github/actions/setup-cordis-ssh
         with:
           ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22'
       - name: Install Protocol Buffers compiler
         run: sudo apt-get update && sudo apt-get install --yes protobuf-compiler
       - run: python3 -B -m unittest discover -s contracts/schemas/tests
       - run: python3 -B -m unittest discover -s contracts/proto/tests
-      - run: node --test clients/web/tests/*.test.mjs
 
   native-worker:
     needs: format

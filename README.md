@@ -1,10 +1,10 @@
 # CodeAgent
 
-CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent 内核进程 `codeagent`（Cargo 包名 `codeagent-core`）、平台插件、Core SDK，以及用于开发调试的最小终端客户端和网页客户端。
+CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent 内核进程 `codeagent`（Cargo 包名 `codeagent-core`）、平台插件、Core SDK，以及用于开发调试的最小终端客户端。
 
 系统架构、系统规格和跨模块契约的设计文档在 [CodeAgentDesign](https://atomgit.com/rit-cac/CodeAgentDesign) 维护。本仓的文档面向运行、开发和维护，入口见[文档索引](#文档索引)。
 
-`clients/tui` 和 `clients/web` 只用于在仓内联调 Core，不作为产品发布。
+`clients/tui` 用于在仓内联调 Core。
 
 ## Core 概览
 
@@ -13,7 +13,6 @@ CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent �
 - **会话与 Turn**：创建会话、提交输入、取消和恢复运行。状态保存在数据目录中，重启后可以恢复。
 - **模型与工具执行**：访问 OpenAI-compatible 模型端点；工具经工具运行时登记，通过权限与安全检查后执行。
 - **接入与事件**：本机回环 HTTP API（v1 与 v2 两个版本），事件经 WebSocket、SSE 或 HTTP 分页接收。客户端断线后先读取会话快照，再从游标处续读。
-- **网页工作台**：服务在 `/ui` 提供一个网页客户端。
 - **平台插件**：44 个逻辑插件中 37 个已交付，按 8 个业务域组织，见[插件清单](#插件清单)。
 - **动态插件**：签名插件包经宿主核验制品、兼容性和能力后才会被选用。
 - **常驻宿主**：Rust SDK 可以在应用首次连接时按需拉起后台宿主，同一数据目录的应用共享该实例。
@@ -39,8 +38,7 @@ CodeAgent/
 │   └── server/                 # Core 进程入口，产出 codeagent（历史服务入口 codeagent-server）
 ├── clients/
 │   ├── agent-client-sdk/rust/  # 供 Rust 应用使用的 codeagent-sdk
-│   ├── tui/                    # 开发调试用的最小终端客户端 agent-client-tui
-│   └── web/                    # 开发调试用的最小网页客户端，由静态页面与 ES 模块组成
+│   └── tui/                    # 开发调试用的最小终端客户端 agent-client-tui
 ├── crates/
 │   ├── core/
 │   │   ├── bootstrap/          # 运行支撑：启动、插件装配、HTTP 边界与进程关停
@@ -75,7 +73,6 @@ CodeAgent/
 
 - **Rust 工具链**：`rust-toolchain.toml` 指定 `stable` 通道，并要求安装 `clippy` 和 `rustfmt`。各 crate 使用 Rust 2024 Edition。
 - **Python 3.11 或更高版本**：检查脚本和代码生成脚本使用 Python。
-- **Node.js 22 或更高版本**：运行网页客户端的测试时需要。
 - **`protoc`**：编译协议时需要。
 - **依赖仓库的读权限**：构建需要读取 CodeAgent-Cordis（SSH 地址）和 CodeAgentContracts。如果本机只有 AtomGit 的 SSH 读权限，按[开发 SOP](docs/development-sop.md) 为契约仓的 HTTPS 地址配置 `insteadOf` 映射。
 - **本机构建工具**：需要与 Rust target 匹配的编译工具链。
@@ -105,14 +102,14 @@ cargo run --locked -p codeagent-plugin-tutorial --example hello
 
 ```text
 ./dev          # 离线增量构建，然后启动本机服务
-./dev token    # 显示网页和客户端使用的访问令牌
+./dev token    # 显示客户端使用的访问令牌
 ./dev build    # 只构建，不启动
 ./dev online   # 新增依赖后，允许联网下载并启动
 ```
 
 服务在终端前台运行，按 Ctrl+C 停止。修改 Rust 源码后，需要停止服务并重新执行 `./dev`，服务不会自动热更新。
 
-网页工作台的地址是 `http://127.0.0.1:8765/ui`。在另一个终端执行 `./dev token`，把输出的令牌填入页面的“本机访问令牌”。脚本使用 `%LOCALAPPDATA%/CodeAgentCore` 中已有的数据，访问令牌保存在 `.vscode/.local/server.env`，该目录已被 Git 忽略。
+在另一个终端执行 `./dev token`，用输出的令牌连接本机 API。脚本使用 `%LOCALAPPDATA%/CodeAgentCore` 中已有的数据，访问令牌保存在 `.vscode/.local/server.env`，该目录已被 Git 忽略。
 
 启动前先停止占用 8765 端口或使用同一数据目录的其他实例。
 
@@ -193,7 +190,7 @@ cargo test --workspace --all-targets --locked
 
 四个 Python 脚本依次检查：插件目录与清单一致、插件目录数据与清单同步、依赖方向没有越过边界、测试文件布局符合约定。
 
-修改网页客户端或公共契约时，还要运行对应的专项测试，命令见[开发指南第 5 节](docs/developer-guide.md#5-当前怎样验证)。Worker、WASI、容器和浏览器等专项需要各自的环境，不在普通工作区测试的覆盖范围内。
+修改公共契约时，还要运行对应的专项测试，命令见[开发指南第 5 节](docs/developer-guide.md#5-当前怎样验证)。Worker、WASI 和容器专项需要各自的环境，不在普通工作区测试的覆盖范围内。
 
 ### 测试布局
 
@@ -206,7 +203,6 @@ cargo test --workspace --all-targets --locked
 | `<crate>/tests/contract.rs` | 契约测试 |
 | `<crate>/tests/support/`、`tests/fixtures/` | 共享辅助模块与夹具 |
 | `apps/server/tests/` | 服务进程的集成测试 |
-| `clients/web/tests/` | 网页客户端测试 |
 | `contracts/schemas/tests/`、`contracts/proto/tests/` | JSON Schema 与 Protobuf 的契约测试 |
 
 `src/` 目录内不放置测试文件和内联测试用例。布局由 `scripts/check_test_layout.py` 检查，完整约定见[工程质量](docs/engineering-quality.md)。

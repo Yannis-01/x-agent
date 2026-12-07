@@ -90,7 +90,7 @@ Git Bash 终端使用 `./dev`，PowerShell 终端使用 `./dev.cmd`。
 
 ```bash
 ./dev          # 离线增量构建，然后启动本机服务
-./dev token    # 显示网页和客户端使用的访问令牌
+./dev token    # 显示客户端使用的访问令牌
 ./dev build    # 只构建，不启动
 ./dev online   # 新增依赖后，允许从 RsProxy 下载并启动
 ```
@@ -99,8 +99,7 @@ Git Bash 终端使用 `./dev`，PowerShell 终端使用 `./dev.cmd`。
 没有修改时复用构建结果，已有依赖从 Cargo 缓存读取。保留 `target/`，不要为了普通重启执行 `cargo clean`。
 
 首次执行会自动生成 `.vscode/.local/server.env`，以后重复使用同一个令牌。该目录已被 Git 忽略。
-网页地址为 http://127.0.0.1:8765/ui；在另一终端执行 `./dev token`，将输出填入“本机访问令牌”。
-其他客户端也应使用这个令牌。脚本使用 `%LOCALAPPDATA%/CodeAgentCore` 中原有的数据。
+在另一终端执行 `./dev token`，用输出的令牌连接本机 API。脚本使用 `%LOCALAPPDATA%/CodeAgentCore` 中原有的数据。
 运行调试实例前，先停止占用 8765 端口或同一数据目录的其他实例。
 
 ## 原启动参数的含义

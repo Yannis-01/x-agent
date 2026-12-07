@@ -176,7 +176,7 @@ cargo test --locked -p codeagent-plugin-tool-runtime --test plugin --no-run --me
 
 ### 4.3 运行完整服务
 
-这里启动的是 `codeagent` 本机 Agent 后端：它提供会话、Turn、模型与工具执行入口、HTTP API 和事件传输，同时在 `/ui` 提供 Web 工作台。Web、CLI 和 TUI 是连接同一后端的消费端，模型 Provider 则是后端调用的另一项服务。
+这里启动的是 `codeagent` 本机 Agent 后端：它提供会话、Turn、模型与工具执行入口、HTTP API 和事件传输。CLI 和 TUI 是连接同一后端的消费端，模型 Provider 则是后端调用的另一项服务。
 
 服务需要本地启动环境提供 `CODEAGENT_BEARER_TOKEN`。手动调试新实例时，可以在当前 PowerShell 会话中生成临时开发令牌；客户端使用相同令牌，真实凭据不写入代码和日志。
 
@@ -197,7 +197,7 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 | `--data-dir ./tmp/dev-instance` | 本次服务实例的数据目录，保存持久状态等本机数据；此相对路径基于启动命令所在的仓库根目录，与仓库代码目录、模型数据目录分别配置 |
 | `--bind 127.0.0.1:18765` | CodeAgent 后端监听的回环 IP 与端口；本例显式选择开发端口，客户端地址必须与之匹配 |
 
-Web 入口为 `http://127.0.0.1:18765/ui`，API 仍需认证。使用单独的数据目录和回环端口；不同并发调试实例分别配置目录和端口。同一实例的数据不要与正式运行目录混用。
+回环 API 地址为 `http://127.0.0.1:18765`，请求需认证。使用单独的数据目录和回环端口；不同并发调试实例分别配置目录和端口。同一实例的数据不要与正式运行目录混用。
 
 上述命令启动本机服务；模型执行还需要已启动的本机 OpenAI-compatible 端点。在启动参数中追加下列选项，并替换为实际地址和模型标识：
 
@@ -235,7 +235,7 @@ cargo run --locked -p agent-client-tui -- new workspace-local config-default '�
 
 | 参数或环境变量 | 含义 |
 |---|---|
-| `CODEAGENT_ADDRESS=127.0.0.1:18765` | CLI / TUI 连接的 CodeAgent 后端地址，对应上面的 `--bind`；填写 IP 和端口，不带 `http://`、`/ui`，也不填模型 Provider 地址 |
+| `CODEAGENT_ADDRESS=127.0.0.1:18765` | CLI / TUI 连接的 CodeAgent 后端地址，对应上面的 `--bind`；填写 IP 和端口，不带 `http://`，也不填模型 Provider 地址 |
 | `server status` | `codeagent-client` 的命令，查询目标后端状态并退出 |
 | `new` | TUI 子命令，向后端创建新会话，然后进入交互 |
 | `workspace-local` | 新会话的 `workspace_id` 示例，是业务工作区标识，不是本机目录路径 |
@@ -252,7 +252,6 @@ TUI 的位置参数顺序为 `new <工作区标识> <配置标识> <会话标题
 
 | 现象 | 原因与处理 |
 |---|---|
-| 修改 Web 文件后页面仍是旧内容 | [ui.rs](../crates/core/bootstrap/src/service/ui.rs) 用 `include_str!` 编译资源；重编译并重启服务端后刷新页面 |
 | `RUST_LOG=debug` 没有打开模块日志 | [observability.rs](../crates/core/bootstrap/src/observability.rs) 使用固定 target 过滤，没有通过 `EnvFilter` 读取该变量；先使用断点或测试内的诊断输出 |
 | 修改静态编入服务端的插件后实例未变化 | 重编译并重启服务端；独立教程宿主的源码热更新按[框架指南](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-plugin-guide.md)验证 |
 | 服务就绪，但无法完成模型 Turn | 检查 Provider 是否配置、端点协议、凭据、模型标识以及最终持久结果 |
@@ -269,7 +268,7 @@ Windows 宿主专项应在满足运行条件的宿主会话中执行本次 Cargo
 | 业务单元 | 算法、输入边界、错误和状态规则 | 各 crate 的 `tests/unit/` |
 | Cordis 生命周期 | 发布、依赖、失败清理、卸载和代次 | 能力 crate 的 `tests/plugin.rs` |
 | 应用集成 | 模型与工具接线、审批、存储和恢复 | [apps/server/tests](../apps/server/tests) 及相关 crate 集成测试 |
-| 客户端与协议 | 命令、事件、游标、断线恢复和版本 | [clients/web/tests](../clients/web/tests)、SDK 测试、`contracts/proto/tests` 和 `contracts/schemas/tests` |
+| 客户端与协议 | 命令、事件、游标、断线恢复和版本 | SDK 测试、`contracts/proto/tests` 和 `contracts/schemas/tests` |
 | 平台专项 | Worker 隔离、子进程回收、凭据和宿主差异 | Worker、浏览器、容器专项与对应平台 CI |
 | 用户路径 | 真实调用结果及最终持久状态 | 客户端连接实际服务的场景验收 |
 
@@ -291,19 +290,12 @@ cargo test --workspace --all-targets --locked
 
 升级 Cordis 依赖时，运行 `cargo update --workspace` 刷新 `Cargo.lock` 中解析到的上游提交，重跑受影响的插件生命周期、应用接线与恢复场景。框架接口或行为的修改、回归和 API 文档生成在[CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成。
 
-修改 Web 或公共契约时，按影响范围运行：
+修改公共契约时，按影响范围运行：
 
 ```powershell
-$codeAgentWebTests = @(Get-ChildItem -LiteralPath ./clients/web/tests -Filter '*.test.mjs' -File |
-    Sort-Object Name | ForEach-Object { $_.FullName })
-node --test @codeAgentWebTests
 python -B -m unittest discover -s contracts/schemas/tests
 python -B -m unittest discover -s contracts/proto/tests
 ```
-
-PowerShell 先枚举测试文件，再把实际路径逐项传给 Node.js，避免依赖测试运行器对通配符参数的支持。
-
-真实浏览器用例需要本次构建的服务端和浏览器，通过 `CODEAGENT_TEST_SERVER`、`CODEAGENT_TEST_CHROME` 配置。记录浏览器用例是否实际执行。普通 Node 测试通过、但浏览器场景被跳过时，只能报告前者通过。
 
 Worker、WASI、容器和恢复改动还应执行受影响的专项。普通工作区测试不会自动覆盖所有 `--ignored`、feature 或原生平台场景，具体环境和命令以对应 CI 为准。
 
