@@ -272,21 +272,22 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
         "hot-command",
         "description: Used often.\n",
     );
-    // SAFETY: this is the only test in this file that sets the variable.
+    // The usage records live in the global state file in the home directory.
+    // Point the home directory at a temporary one for this test.
+    // SAFETY: this is the only test in this file that changes these variables,
+    // and they are removed again before the test ends.
     unsafe {
-        std::env::set_var("CODEAGENT3_CONFIG_DIR", config.path());
+        std::env::set_var("USERPROFILE", config.path());
+        std::env::set_var("HOME", config.path());
     }
-    // The usage record file holds one JSON object per line; see the `usage`
-    // module of `extension-assets`. Two extensions have been used, yesterday.
+    // Two extensions have been used, yesterday: `s34` three times and
+    // `hot-command` once.
     let yesterday = 1_000 * 86_400;
-    let records = [
-        format!("{{\"skillName\":\"s34\",\"usageCount\":3,\"timestamp\":{yesterday}}}"),
-        format!("{{\"skillName\":\"hot-command\",\"usageCount\":1,\"timestamp\":{yesterday}}}"),
-    ]
-    .join("\n");
-    fs::write(
-        config.path().join("skill-usage.jsonl"),
-        format!("{records}\n"),
+    std::fs::write(
+        config.path().join(".cac.json"),
+        format!(
+            "{{\"numStartups\":7,\"skillUsage\":{{\"hot-command\":{{\"usageCount\":1,\"timestamp\":{yesterday}}},\"s34\":{{\"usageCount\":3,\"timestamp\":{yesterday}}}}}}}\n"
+        ),
     )
     .unwrap();
     let (skills, commands) = catalogues(user.path(), project.path());
@@ -317,7 +318,8 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
     assert!(listed.contains(&"s34".to_owned()), "{listed:?}");
     // SAFETY: as above.
     unsafe {
-        std::env::remove_var("CODEAGENT3_CONFIG_DIR");
+        std::env::remove_var("USERPROFILE");
+        std::env::remove_var("HOME");
     }
 }
 

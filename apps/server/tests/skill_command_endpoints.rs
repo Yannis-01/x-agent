@@ -1782,7 +1782,8 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
         "the listing must point the model at the search tool: {listing}"
     );
 
-    // Using a command through the session endpoint leaves a usage record.
+    // Using a command through the session endpoint leaves a usage record in
+    // the global state file in the home directory.
     let (status, session) = request(
         server.address,
         "POST",
@@ -1806,27 +1807,25 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     };
     send().await;
     let home = std::env::var_os("USERPROFILE").expect("the test runs with an isolated home");
-    let usage_file = std::path::Path::new(&home)
-        .join(".cac")
-        .join("skill-usage.jsonl");
-    let record = |usage_file: &std::path::Path| -> serde_json::Value {
-        let records =
-            std::fs::read_to_string(usage_file).expect("using a command writes a usage record");
-        let lines: Vec<&str> = records.lines().collect();
-        assert_eq!(lines.len(), 1, "one line per extension: {records}");
-        serde_json::from_str(lines[0]).unwrap()
+    let state_file = std::path::Path::new(&home).join(".cac.json");
+    let release_record = |state_file: &std::path::Path| -> serde_json::Value {
+        let text =
+            std::fs::read_to_string(state_file).expect("using a command writes a usage record");
+        let state: serde_json::Value =
+            serde_json::from_str(&text).expect("the state file stays valid JSON");
+        state["skillUsage"]["release"].clone()
     };
-    // Only the name, the number of uses and the time of the last one are stored.
-    let first = record(&usage_file);
-    assert_eq!(first["skillName"], "release", "{first}");
+    // Only the number of uses and the time of the last one are stored, under
+    // the name of the command.
+    let first = release_record(&state_file);
     assert_eq!(first["usageCount"], 1, "{first}");
     assert!(first["timestamp"].is_u64(), "{first}");
-    assert_eq!(first.as_object().unwrap().len(), 3, "{first}");
+    assert_eq!(first.as_object().unwrap().len(), 2, "{first}");
 
     // Using it again at once does not count: repeated uses within a minute are
     // one use.
     send().await;
-    assert_eq!(record(&usage_file)["usageCount"], 1);
+    assert_eq!(release_record(&state_file)["usageCount"], 1);
     server.serve.abort();
 }
 

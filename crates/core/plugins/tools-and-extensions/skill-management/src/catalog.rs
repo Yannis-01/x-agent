@@ -737,7 +737,7 @@ impl SkillCatalog {
         drop(current);
 
         use codeagent_extension_assets::usage;
-        let stats = usage::read_usage_stats(&usage::config_dir()).unwrap_or_default();
+        let stats = usage::read_usage_stats(&usage::state_file()).unwrap_or_default();
         let names = usage::resident_names(
             candidates,
             &stats,

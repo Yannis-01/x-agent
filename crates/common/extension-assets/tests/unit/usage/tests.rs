@@ -1,17 +1,17 @@
 use crate::usage::{
-    DEBOUNCE, RESIDENT_LIMIT, Recorded, USAGE_FILE, UsageStat, config_dir, read_usage_stats,
-    record_usage_in, resident_names,
+    DEBOUNCE, RESIDENT_LIMIT, Recorded, STATE_FILE, USAGE_KEY, UsageStat, read_usage_stats,
+    record_usage_in, resident_names, state_file,
 };
-use std::{collections::BTreeMap, fs};
+use std::{collections::BTreeMap, fs, path::Path};
 
 const DAY: u64 = 86_400;
 
 const NOW: u64 = 1_000 * DAY;
 
-/// Records a use and unwraps the result: these tests always write to a
-/// writable temporary directory.
-fn record_in(directory: &std::path::Path, name: &str, now: u64) -> Recorded {
-    record_usage_in(directory, name, now).expect("recording works on a writable directory")
+/// Records a use and unwraps the result: these tests always use a writable
+/// temporary directory.
+fn record_in(file: &Path, name: &str, now: u64) -> Recorded {
+    record_usage_in(file, name, now).expect("recording works on a writable file")
 }
 
 fn used(usage_count: u64, timestamp: u64) -> UsageStat {
@@ -19,6 +19,29 @@ fn used(usage_count: u64, timestamp: u64) -> UsageStat {
         usage_count,
         timestamp: Some(timestamp),
     }
+}
+
+/// A fresh global state file with the fields of other features in it, as a real
+/// one would have.
+fn state_file_with_other_fields(directory: &Path) -> std::path::PathBuf {
+    let file = directory.join(STATE_FILE);
+    fs::write(
+        &file,
+        "{\n  \"numStartups\": 12,\n  \"hasCompletedOnboarding\": true\n}",
+    )
+    .unwrap();
+    file
+}
+
+fn other_fields(file: &Path) -> serde_json::Value {
+    let value: serde_json::Value = serde_json::from_slice(&fs::read(file).unwrap()).unwrap();
+    value
+        .as_object()
+        .unwrap()
+        .iter()
+        .filter(|(key, _)| key.as_str() != USAGE_KEY)
+        .map(|(key, value)| (key.clone(), value.clone()))
+        .collect()
 }
 
 #[test]
@@ -43,53 +66,66 @@ fn the_resident_score_follows_use_and_recency() {
 }
 
 #[test]
-fn a_use_stores_the_name_the_count_and_the_time() {
+fn a_use_stores_the_count_and_the_time_under_the_skill_name() {
     let directory = tempfile::tempdir().unwrap();
-    assert!(read_usage_stats(directory.path()).unwrap().is_empty());
+    let file = state_file_with_other_fields(directory.path());
+    assert!(read_usage_stats(&file).unwrap().is_empty());
 
+    assert_eq!(record_in(&file, "deploy", NOW), Recorded::Counted);
+    let text = fs::read_to_string(&file).unwrap();
+    let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
-        record_in(directory.path(), "deploy", NOW),
-        Recorded::Counted
+        stored[USAGE_KEY]["deploy"],
+        serde_json::json!({ "usageCount": 1, "timestamp": NOW })
     );
-    let text = fs::read_to_string(directory.path().join(USAGE_FILE)).unwrap();
-    assert_eq!(
-        text,
-        "{\"skillName\":\"deploy\",\"usageCount\":1,\"timestamp\":86400000}\n"
+    assert_eq!(stored[USAGE_KEY]["deploy"].as_object().unwrap().len(), 2);
+    // The fields of other features are still there, with their values.
+    assert_eq!(other_fields(&file)["numStartups"], 12);
+    assert_eq!(other_fields(&file)["hasCompletedOnboarding"], true);
+    // The file stays readable: indented, one entry per line.
+    assert!(
+        text.starts_with("{\n  \"") && text.ends_with("}\n"),
+        "{text}"
     );
-    let stats = read_usage_stats(directory.path()).unwrap();
-    assert_eq!(stats["deploy"], used(1, NOW));
+    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(1, NOW));
+}
+
+#[test]
+fn a_missing_state_file_is_created_for_the_first_use() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join(STATE_FILE);
+    record_usage_in(&file, "deploy", NOW).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(stored.as_object().unwrap().len(), 1, "{stored}");
+    assert_eq!(stored[USAGE_KEY]["deploy"]["usageCount"], 1);
 }
 
 #[test]
 fn repeated_uses_within_a_minute_are_counted_once() {
     let directory = tempfile::tempdir().unwrap();
-    let path = directory.path().join(USAGE_FILE);
-    let record = |name: &str, now: u64| record_in(directory.path(), name, now);
+    let file = state_file_with_other_fields(directory.path());
+    let record = |name: &str, now: u64| record_in(&file, name, now);
 
     assert_eq!(record("deploy", NOW), Recorded::Counted);
     // Still inside the debounce window: not counted, and the stored time does
     // not move.
     assert_eq!(record("deploy", NOW + 1), Recorded::Ignored);
     assert_eq!(record("deploy", NOW + 59), Recorded::Ignored);
-    let stats = read_usage_stats(directory.path()).unwrap();
-    assert_eq!(stats["deploy"], used(1, NOW));
+    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(1, NOW));
 
     // Sixty seconds after the counted use the next one counts again.
     assert_eq!(record("deploy", NOW + 60), Recorded::Counted);
-    let stats = read_usage_stats(directory.path()).unwrap();
-    assert_eq!(stats["deploy"], used(2, NOW + 60));
+    assert_eq!(
+        read_usage_stats(&file).unwrap()["deploy"],
+        used(2, NOW + 60)
+    );
 
     // The debounce applies to each name separately, and a name that was never
     // used is counted at once.
     assert_eq!(record("review", NOW + 61), Recorded::Counted);
     assert_eq!(record("review", NOW + 62), Recorded::Ignored);
     assert_eq!(record("deploy", NOW + 61), Recorded::Ignored);
-
-    // One line per name, in order of the names.
-    let text = fs::read_to_string(&path).unwrap();
-    assert_eq!(text.lines().count(), 2, "{text}");
-    assert!(text.starts_with("{\"skillName\":\"deploy\""), "{text}");
-    assert!(text.contains("\n{\"skillName\":\"review\""), "{text}");
+    assert_eq!(read_usage_stats(&file).unwrap().len(), 2);
 }
 
 #[test]
@@ -98,59 +134,77 @@ fn the_debounce_window_is_sixty_seconds() {
 }
 
 #[test]
-fn records_of_the_earlier_format_are_still_read() {
+fn a_damaged_state_file_is_left_alone() {
     let directory = tempfile::tempdir().unwrap();
-    // Earlier every use was one line without a count.
+    let file = directory.path().join(STATE_FILE);
+    // Not JSON: nothing is written, so whatever else writes this file can
+    // repair it.
+    fs::write(&file, "{ not json").unwrap();
+    let before = fs::read(&file).unwrap();
+    assert!(record_usage_in(&file, "deploy", NOW).is_err());
+    assert_eq!(fs::read(&file).unwrap(), before);
+    assert!(read_usage_stats(&file).is_err());
+
+    // A JSON array is not a state file either.
+    fs::write(&file, "[]").unwrap();
+    assert!(record_usage_in(&file, "deploy", NOW).is_err());
+
+    // A single damaged record does not take the others down with it.
     fs::write(
-        directory.path().join(USAGE_FILE),
-        concat!(
-            "{\"skillName\":\"deploy\",\"timestamp\":100}\n",
-            "{\"skillName\":\"deploy\",\"timestamp\":120}\n",
-            "{\"skillName\":\"review\",\"usageCount\":3,\"timestamp\":110}\n",
-            "not json at all\n",
-            "{\"skillName\":\"no time\"}\n",
-        ),
+        &file,
+        format!("{{\"{USAGE_KEY}\":{{\"deploy\":{{\"usageCount\":2,\"timestamp\":{NOW}}},\"broken\":\"nope\"}}}}"),
     )
     .unwrap();
-    let stats = read_usage_stats(directory.path()).unwrap();
-    assert_eq!(stats["deploy"], used(2, 120));
-    assert_eq!(stats["review"], used(3, 110));
-    // A record without a time still counts as used.
-    assert_eq!(
-        stats["no time"],
-        UsageStat {
-            usage_count: 1,
-            timestamp: None
-        }
-    );
-    assert_eq!(stats.len(), 3, "{stats:?}");
-
-    // The next use rewrites the whole file in the current format.
-    assert_eq!(
-        record_in(directory.path(), "review", NOW),
-        Recorded::Counted
-    );
-    let text = fs::read_to_string(directory.path().join(USAGE_FILE)).unwrap();
-    assert_eq!(text.lines().count(), 3, "{text}");
-    assert!(
-        text.contains("{\"skillName\":\"review\",\"usageCount\":4,\"timestamp\":86400000}"),
-        "{text}"
-    );
+    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(2, NOW));
+    assert_eq!(read_usage_stats(&file).unwrap().len(), 1);
 }
 
 #[test]
-fn the_configuration_directory_can_be_moved_with_an_environment_variable() {
+fn records_of_the_earlier_separate_file_are_moved_over_at_the_next_use() {
     let directory = tempfile::tempdir().unwrap();
-    // SAFETY: this is the only test in this file that changes the variable,
-    // and it is removed again before the test ends.
+    let legacy = directory.path().join(".cac").join("skill-usage.jsonl");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::write(
+        &legacy,
+        concat!(
+            "{\"skillName\":\"deploy\",\"usageCount\":3,\"timestamp\":100}\n",
+            "{\"skillName\":\"review\",\"timestamp\":110}\n",
+            "not json at all\n",
+        ),
+    )
+    .unwrap();
+    let file = directory.path().join(STATE_FILE);
+
+    // Before any use the earlier records are already read.
+    let stats = read_usage_stats(&file).unwrap();
+    assert_eq!(stats["deploy"], used(3, 100));
+    assert_eq!(stats["review"], used(1, 110));
+    assert!(legacy.exists(), "reading does not move anything");
+
+    // The next use writes everything into the state file and removes the old
+    // file.
+    record_usage_in(&file, "review", NOW).unwrap();
+    let stats = read_usage_stats(&file).unwrap();
+    assert_eq!(stats["deploy"], used(3, 100));
+    assert_eq!(stats["review"], used(2, NOW));
+    assert!(!legacy.exists());
+}
+
+#[test]
+fn the_state_file_sits_in_the_home_directory() {
+    // SAFETY: the variable is restored before the test ends.
+    let previous = std::env::var_os("USERPROFILE");
     unsafe {
-        std::env::set_var("CODEAGENT3_CONFIG_DIR", directory.path());
+        std::env::set_var("USERPROFILE", "D:\\somewhere");
     }
-    assert_eq!(config_dir(), directory.path());
-    // SAFETY: as above.
+    let file = state_file();
     unsafe {
-        std::env::remove_var("CODEAGENT3_CONFIG_DIR");
+        match previous {
+            Some(value) => std::env::set_var("USERPROFILE", value),
+            None => std::env::remove_var("USERPROFILE"),
+        }
     }
+    assert_eq!(file, Path::new("D:\\somewhere").join(".cac.json"));
 }
 
 #[test]

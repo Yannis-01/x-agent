@@ -15,14 +15,15 @@ use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
-/// 技能使用记录写到用户配置目录。测试把它指向一个临时目录，不改动真实的
-/// 使用记录。
+/// 技能使用记录写进用户主目录下的全局状态文件。测试把主目录指向一个临时
+/// 目录，不改动真实的文件。
 fn isolate_usage_dir() {
     static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
     // SAFETY: these tests all set the same value.
     unsafe {
-        std::env::set_var("CODEAGENT3_CONFIG_DIR", directory.path());
+        std::env::set_var("USERPROFILE", directory.path());
+        std::env::set_var("HOME", directory.path());
     }
 }
 
