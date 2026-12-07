@@ -1,14 +1,11 @@
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths, WorkspaceBinding},
-};
+use codeagent_plugin_configuration_and_feature_flags::settings::{SettingsPaths, WorkspaceBinding};
 use configuration_and_feature_flags_contracts::services::settings_events::ReviewSettingsChange;
 use configuration_and_feature_flags_contracts::settings::*;
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, ResourceError,
     Runtime,
 };
-use std::{convert::Infallible, sync::Arc};
+use std::convert::Infallible;
 
 struct ReviewPlugin;
 impl Plugin for ReviewPlugin {
@@ -45,7 +42,9 @@ async fn real_cordis_responder_can_veto_and_its_absence_is_diagnosed_for_configu
     std::fs::create_dir(&paths.user_dir).unwrap();
     let file = paths.user_dir.join("settings.json");
     std::fs::write(&file, r#"{"model":"old","hooks":{"ConfigChange":[{}]}}"#).unwrap();
-    let engine = Arc::new(SettingsEngine::new(paths));
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let root = runtime.context();
+    let (fiber, engine) = super::settings_support::mount(&root, paths).await;
     engine
         .register_fields(Registration::new("model", [FieldSpec::string("model")]))
         .unwrap();
@@ -62,12 +61,6 @@ async fn real_cordis_responder_can_veto_and_its_absence_is_diagnosed_for_configu
             enabled_sources: Some(vec![ConfigSource::User]),
             flag_document: None,
         })
-        .unwrap();
-    let runtime = Runtime::new(tokio::runtime::Handle::current());
-    let root = runtime.context();
-    let fiber = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
-        .await
         .unwrap();
     let reviewer = root
         .spawn(PreparedPlugin::prepare(ReviewPlugin, ()).unwrap())
