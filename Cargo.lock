@@ -1604,6 +1604,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-subagent-management"
+version = "0.1.0"
+dependencies = [
+ "codeagent-extension-assets",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "serde_json",
+ "serde_yaml",
+ "subagent-management-contracts",
+ "tempfile",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-plugin-tool-ask-user"
 version = "0.1.0"
 dependencies = [
@@ -1975,6 +1991,7 @@ dependencies = [
  "codeagent-plugin-skill-tool",
  "codeagent-plugin-slash-command",
  "codeagent-plugin-storage",
+ "codeagent-plugin-subagent-management",
  "codeagent-plugin-tool-ask-user",
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-fs-search",
@@ -2019,6 +2036,7 @@ dependencies = [
  "shell-contracts",
  "skill-command-contracts",
  "storage-contracts",
+ "subagent-management-contracts",
  "subprocess-contracts",
  "subtle",
  "tempfile",
@@ -5372,6 +5390,15 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.119",
+]
+
+[[package]]
+name = "subagent-management-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]

@@ -376,6 +376,14 @@
       "package": "codeagent-plugin-extension-context",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "subagent_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/subagent-management",
+      "package": "codeagent-plugin-subagent-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [
