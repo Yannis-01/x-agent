@@ -15,14 +15,22 @@ use std::time::Duration;
 use std::{io, path::Path};
 
 pub(super) fn register(ctx: &PluginRunContext, engine: &HooksHandle) -> io::Result<()> {
-    // STUB(SessionStart needs an awaitable pre-model readiness barrier and a
-    // consumer for the returned context. The session-created event is a notification.)
+    // STUB(SessionStart additionalContext still has no consumer in request
+    // assembly; the hook itself fires once settings are prepared, so side
+    // effects and environment scripts run for every new session.)
     let created = engine.clone();
     ctx.on(
         Listener::<SessionCreatedEvent>::observer(move |_, payload| {
             let engine = created.clone();
             async move {
                 prepare(&engine, payload.session_id.as_str(), &payload.cwd).await;
+                emit_session_start(
+                    &engine,
+                    payload.session_id.as_str(),
+                    &payload.cwd,
+                    "startup",
+                )
+                .await;
                 Ok(())
             }
         })
@@ -41,6 +49,8 @@ pub(super) fn register(ctx: &PluginRunContext, engine: &HooksHandle) -> io::Resu
                         sessions.call(|service, _| service.api.get_cwd(&payload.session_id))
                     {
                         prepare(&engine, payload.session_id.as_str(), &cwd).await;
+                        emit_session_start(&engine, payload.session_id.as_str(), &cwd, "resume")
+                            .await;
                     }
                     Ok(())
                 }
@@ -77,9 +87,7 @@ pub(super) fn register(ctx: &PluginRunContext, engine: &HooksHandle) -> io::Resu
                 .project_root
                 .clone()
                 .or_else(|| std::env::current_dir().ok());
-            if let (Some(source), Some(cwd)) =
-                (config_change_source(&change.target), cwd)
-            {
+            if let (Some(source), Some(cwd)) = (config_change_source(&change.target), cwd) {
                 super::event_result(
                     &engine,
                     ExecuteCodeAgentHookRequest {
@@ -128,4 +136,26 @@ async fn prepare(engine: &HooksHandle, session_id: &str, cwd: &Path) {
     {
         tracing::warn!("hook.session_settings_preparation_failed");
     }
+}
+
+/// Fires the SessionStart hook for one session lifecycle start. `source`
+/// follows the 3.x vocabulary: `startup` for fresh sessions, `resume` for
+/// restored ones.
+async fn emit_session_start(engine: &HooksHandle, session_id: &str, cwd: &Path, source: &str) {
+    super::event_result(
+        engine,
+        ExecuteCodeAgentHookRequest {
+            invocation_id: None,
+            recheck: None,
+            hook_name: "SessionStart".into(),
+            cwd: cwd.to_path_buf(),
+            session_id: session_id.to_owned(),
+            input: json!({"source": source}),
+            managed: false,
+            decision_only: false,
+            budget: Duration::from_secs(10),
+            non_interactive: true,
+        },
+    )
+    .await;
 }
