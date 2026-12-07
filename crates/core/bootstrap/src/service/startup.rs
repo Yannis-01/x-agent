@@ -370,6 +370,7 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
+            super::builtin_runtime::initialize(&mut runtime, &service_data_dir).await?;
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
             runtime
                 .mount_handle(

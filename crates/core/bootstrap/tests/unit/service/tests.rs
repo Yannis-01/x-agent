@@ -159,3 +159,33 @@ async fn configured_tool_telemetry_receives_real_outcome_until_retirement() {
     assert_eq!(*samples.lock().unwrap(), ["permission_denied"]);
     service.runtime.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn native_loader_is_installed_before_core_builtins_and_shuts_down_with_the_host() {
+    use cordis_loader::PluginLoader;
+    use cordis_rs::loader::TreeLoader;
+    let directory = tempfile::tempdir().unwrap();
+    let mut service =
+        LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), "launcher")
+            .await
+            .unwrap();
+    let loader = service.native_plugin_loader().unwrap();
+    let tree = loader.configuration().unwrap();
+    let context = service.runtime.context();
+    assert!(directory.path().join("native-plugins").is_dir());
+    assert!(
+        tree.store(crate::service::PersistenceService::NAME)
+            .is_some()
+    );
+    assert!(
+        tree.live()
+            .get(crate::service::PersistenceService::NAME)
+            .is_some()
+    );
+    assert_eq!(loader.entries().len(), tree.live().entries().len());
+    assert!(!loader.entries().is_empty());
+    service.runtime.shutdown().await.unwrap();
+    assert!(context.get::<PluginLoader>().is_err());
+    assert!(context.get::<TreeLoader>().is_err());
+    assert!(context.get::<crate::service::PersistenceService>().is_err());
+}
