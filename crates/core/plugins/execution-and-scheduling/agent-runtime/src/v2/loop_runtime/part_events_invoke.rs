@@ -1,4 +1,8 @@
-//! 把模型流的分片转换成 `message.part.updated` 和 `message.part.delta` 事件并发布。
+//! 把模型流的分片转换成 `message.created`、`message.part.updated` 和 `message.part.delta`
+//! 事件并发布。
+//!
+//! 响应开始时先发布一次助手消息开始事件（`message.created`），客户端据此认定这一轮的助手消息；
+//! 之后同一次回复的内容块事件都归到这条消息上。
 //!
 //! 模型流只在响应开始时给出一个开始标记，没有逐块的开始标记，所以每个内容块按下面的
 //! 顺序产生事件：
@@ -13,7 +17,10 @@ use super::part_snapshot::{
     PartIdentity, PartTime, now_ms, reasoning_completed, reasoning_started, text_completed,
     text_started, tool_ready,
 };
-use agent_runtime_events::{MessagePartDeltaEvent, MessagePartUpdatedEvent};
+use agent_runtime_events::{
+    AssistantMessageStarted, AssistantMessageStartedEvent, MessagePartDeltaEvent,
+    MessagePartUpdatedEvent,
+};
 use cordis_plugin_sdk::PluginRunContext;
 use core_wire::events::message::{
     EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
@@ -29,7 +36,15 @@ const FIELD_THINKING: &str = "thinking";
 /// 工具输入增量的字段名。
 const FIELD_TOOL_INPUT: &str = "tool_input";
 
-/// 一次 Run 内的 part 事件发布器：跟踪当前这次模型回复，并按内容块发布事件。
+/// 本次运行选定的模型和模式，写进助手消息开始事件；没有指定时相应字段为空。
+#[derive(Clone, Default)]
+pub(super) struct ReplyModel {
+    pub provider_id: String,
+    pub model_id: String,
+    pub mode: String,
+}
+
+/// 一次 Run 内的 part 事件发布器：跟踪当前这次模型回复，认定助手消息，并按内容块发布事件。
 pub(super) struct PartEventEmitter<'a> {
     /// 发布事件使用的宿主运行上下文。
     plugin_ctx: &'a PluginRunContext,
@@ -41,6 +56,10 @@ pub(super) struct PartEventEmitter<'a> {
     attempt: Option<u32>,
     /// 当前这次模型回复里已经开始的内容块，以及各自的开始时间（Unix 纪元起的毫秒数）。
     started_blocks: BTreeMap<u32, u64>,
+    /// 当前这条助手消息是否已经发布过开始事件。
+    announced: bool,
+    /// 本次运行选定的模型和模式。
+    model: ReplyModel,
     /// 本轮每个工具调用所在的内容块：客户端之后收到的工具终态要更新到同一个内容块上。
     tool_parts: BTreeMap<String, ToolPartLocation>,
 }
@@ -56,7 +75,12 @@ pub(super) struct ToolPartLocation {
 
 impl<'a> PartEventEmitter<'a> {
     /// 为一次 Run 创建发布器；消息标识在第一次读到响应开始标记时得到。
-    pub(super) fn new(plugin_ctx: &'a PluginRunContext, session_id: &str) -> Self {
+    /// `model` 是本次运行选定的模型和模式，写进助手消息开始事件。
+    pub(super) fn new(
+        plugin_ctx: &'a PluginRunContext,
+        session_id: &str,
+        model: ReplyModel,
+    ) -> Self {
         Self {
             plugin_ctx,
             session_id: session_id.to_owned(),
@@ -64,6 +88,8 @@ impl<'a> PartEventEmitter<'a> {
             attempt: None,
             started_blocks: BTreeMap::new(),
             tool_parts: BTreeMap::new(),
+            announced: false,
+            model,
         }
     }
 
@@ -115,8 +141,38 @@ impl<'a> PartEventEmitter<'a> {
         }
         self.attempt = Some(header.attempt_id);
         self.message_id = header.message_id.clone().unwrap_or_default();
-        self.ensure_message_id();
+        self.announced = false;
         self.started_blocks.clear();
+        // 响应开始就认定这条助手消息：此时还没有任何正文。
+        self.announce_started(header.resolved_model_id.as_str());
+    }
+
+    /// 认定这次回复的助手消息：保证有消息标识，并发布一次助手消息开始事件。
+    ///
+    /// 每条回复只发布一次。`fallback_model_id` 是模型服务实际解析到的模型，本次运行没有指定
+    /// 模型时用它。
+    fn announce_started(&mut self, fallback_model_id: &str) {
+        self.ensure_message_id();
+        if self.announced {
+            return;
+        }
+        self.announced = true;
+        let configured = self.model.model_id.as_str();
+        let model_id = if configured.is_empty() {
+            fallback_model_id
+        } else {
+            configured
+        };
+        let emitted =
+            self.plugin_ctx
+                .emit::<AssistantMessageStartedEvent>(AssistantMessageStarted {
+                    session_id: self.session_id.clone(),
+                    message_id: self.message_id.clone(),
+                    provider_id: self.model.provider_id.clone(),
+                    model_id: model_id.to_owned(),
+                    mode: self.model.mode.clone(),
+                });
+        self.report_failure("message.created", emitted);
     }
 
     /// 保证这次回复有消息标识：没有时补一个，同一次尝试的所有内容块共用。
@@ -130,7 +186,8 @@ impl<'a> PartEventEmitter<'a> {
     ///
     /// 块第一次出现时把当前时间记为开始时间；之后沿用第一次记下的值。
     fn begin_block(&mut self, block_index: u32) -> (PartIdentity, u64, bool) {
-        self.ensure_message_id();
+        // 适配器没有给出响应开始标记时，这条消息在第一个内容块分片到达时才被认定。
+        self.announce_started("");
         let mut just_started = false;
         let started_at_ms = *self.started_blocks.entry(block_index).or_insert_with(|| {
             just_started = true;

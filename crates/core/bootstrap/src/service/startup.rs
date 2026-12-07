@@ -1399,8 +1399,9 @@ fn context_event_mappings(
 ) -> Vec<ErasedMapping> {
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use agent_runtime_events::{
-        MessagePartDeltaEvent, MessagePartUpdatedEvent, SessionCompletedEvent, SessionErrorEvent,
-        SessionIdleEvent, SessionStateChangedEvent, SessionStatusEvent,
+        AssistantMessageStartedEvent, MessagePartDeltaEvent, MessagePartUpdatedEvent,
+        SessionCompletedEvent, SessionErrorEvent, SessionIdleEvent, SessionStateChangedEvent,
+        SessionStatusEvent,
     };
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
@@ -1660,6 +1661,27 @@ fn context_event_mappings(
     };
     // 认定归属之后紧接着补一条带正文的 `message.updated`：运行时的内容块事件先于助手消息到达，
     // 客户端在认定回复之前收到的内容块不会显示。
+    // 模型回复开始（Agent 运行时发布）：`message.created` 先认定这一轮的助手消息，`finish` 为
+    // `started`；正文随后由内容块事件和会话写入产生的 `message.updated` 带出。自动重试的每次
+    // 尝试有自己的消息标识，各发一条。路由不到目录的事件照 [`runtime_notice`] 的约定丢弃。
+    let assistant_started = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<AssistantMessageStartedEvent>::new(
+            "assistant_message_started",
+            None,
+            move |payload| {
+                let session_id = payload.session_id.as_str();
+                let parent_id = sessions.parent_for_assistant(session_id);
+                let mut notification =
+                    identified(&store, &sessions, "message.created", session_id)?;
+                notification.payload["info"] =
+                    context_events::assistant_message_started_info(&payload, parent_id.as_deref());
+                Some(notification)
+            },
+        )
+        .into()
+    };
     let message_updated = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
@@ -1975,6 +1997,7 @@ fn context_event_mappings(
         restored,
         closed,
         deleted,
+        assistant_started,
         message_created,
         message_updated,
         message_removed,

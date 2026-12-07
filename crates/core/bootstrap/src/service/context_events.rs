@@ -7,6 +7,7 @@
 //!
 //! 时间一律是 Unix 毫秒，与会话查询接口一致。
 
+use agent_runtime_events::AssistantMessageStarted;
 use codeagent_plugin_permission::permission_evaluate::session_permission_adapters::PERMISSION_MODE_META_NAME;
 use codeagent_plugin_session_management::codeagent::session::codec;
 use codeagent_plugin_session_management::codeagent::session::queries::{
@@ -141,6 +142,28 @@ pub(crate) fn message_info(
         "providerID": "",
         "agent": "",
     }))
+}
+
+/// 模型回复开始时 `message.created` 的 `info`：助手消息的头，正文为空，`finish` 为 `started`。
+///
+/// 结构与 SDK 契约里的 `AssistantMessage` 一致，只带开始时刻已经确定的字段；`error`、`tokens`、
+/// `path` 等要等回复结束或 Core 没有来源的字段不带。`finish` 的 `started` 还不在 `core-wire` 的
+/// `AssistantMessageFinish` 里，所以这里按参考实现的形状直接组装，不经过它的类型。
+pub(crate) fn assistant_message_started_info(
+    started: &AssistantMessageStarted,
+    parent_id: Option<&str>,
+) -> Value {
+    json!({
+        "id": started.message_id,
+        "sessionID": started.session_id,
+        "role": "assistant",
+        "time": { "created": now_ms() },
+        "parentID": parent_id,
+        "providerID": started.provider_id,
+        "modelID": started.model_id,
+        "mode": if started.mode.is_empty() { "normal" } else { started.mode.as_str() },
+        "finish": "started",
+    })
 }
 
 /// `message.updated` 的 `info`：结构是 `{ type, message }`，`message` 带上这条消息的完整内容。
