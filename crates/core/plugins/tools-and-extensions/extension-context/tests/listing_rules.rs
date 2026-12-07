@@ -279,9 +279,11 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
     // The usage record file holds one JSON object per line; see the `usage`
     // module of `extension-assets`. Two extensions have been used, yesterday.
     let yesterday = 1_000 * 86_400;
-    let records = ["s34", "s34", "s34", "hot-command"]
-        .map(|name| format!("{{\"skillName\":\"{name}\",\"timestamp\":{yesterday}}}"))
-        .join("\n");
+    let records = [
+        format!("{{\"skillName\":\"s34\",\"usageCount\":3,\"timestamp\":{yesterday}}}"),
+        format!("{{\"skillName\":\"hot-command\",\"usageCount\":1,\"timestamp\":{yesterday}}}"),
+    ]
+    .join("\n");
     fs::write(
         config.path().join("skill-usage.jsonl"),
         format!("{records}\n"),

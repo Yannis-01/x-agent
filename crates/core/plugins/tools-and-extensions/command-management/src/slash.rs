@@ -43,15 +43,8 @@ impl SlashCommandHandler for CommandInvocation {
                         SlashCommandError::Failed(self.name.to_string(), error.to_string())
                     }
                 })?;
-            // 记下这次使用：用户显式调用了这个命令。
-            codeagent_extension_assets::usage::record_usage(
-                &codeagent_extension_assets::usage::UsageRecord::now(
-                    &self.name,
-                    &definition.directory,
-                    &std::env::current_dir().unwrap_or_default(),
-                    codeagent_extension_assets::usage::UsageKind::Active,
-                ),
-            );
+            // 记下这次使用：用户显式调用了这个命令。一分钟内重复调用只记一次。
+            codeagent_extension_assets::usage::record_usage(&self.name);
             // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
             // `disallowed-tools`、`model`、`effort`、`context`、`agent`、`hooks`、`shell`
             // 已经解析，但要让它们生效，需要权限、对话运行时、子代理、钩子和命令执行

@@ -1780,25 +1780,39 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     .await;
     assert_eq!(status, 200, "{session}");
     let session_id = session["id"].as_str().unwrap().to_owned();
-    let (status, accepted) = request(
-        server.address,
-        "POST",
-        &format!("/api/v2/session/{session_id}/command"),
-        Some(LAUNCHER),
-        Some(&serde_json::json!({ "command": "release" })),
-    )
-    .await;
-    assert_eq!(status, 202, "{accepted}");
+    let mut send = || async {
+        let (status, accepted) = request(
+            server.address,
+            "POST",
+            &format!("/api/v2/session/{session_id}/command"),
+            Some(LAUNCHER),
+            Some(&serde_json::json!({ "command": "release" })),
+        )
+        .await;
+        assert_eq!(status, 202, "{accepted}");
+    };
+    send().await;
     let home = std::env::var_os("USERPROFILE").expect("the test runs with an isolated home");
-    let records = std::fs::read_to_string(
-        std::path::Path::new(&home)
-            .join(".cac")
-            .join("skill-usage.jsonl"),
-    )
-    .expect("using a command writes a usage record");
-    let last: serde_json::Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
-    assert_eq!(last["skillName"], "release", "{records}");
-    assert_eq!(last["type"], "active", "{records}");
-    assert!(last["timestamp"].is_u64(), "{records}");
+    let usage_file = std::path::Path::new(&home)
+        .join(".cac")
+        .join("skill-usage.jsonl");
+    let record = |usage_file: &std::path::Path| -> serde_json::Value {
+        let records =
+            std::fs::read_to_string(usage_file).expect("using a command writes a usage record");
+        let lines: Vec<&str> = records.lines().collect();
+        assert_eq!(lines.len(), 1, "one line per extension: {records}");
+        serde_json::from_str(lines[0]).unwrap()
+    };
+    // Only the name, the number of uses and the time of the last one are stored.
+    let first = record(&usage_file);
+    assert_eq!(first["skillName"], "release", "{first}");
+    assert_eq!(first["usageCount"], 1, "{first}");
+    assert!(first["timestamp"].is_u64(), "{first}");
+    assert_eq!(first.as_object().unwrap().len(), 3, "{first}");
+
+    // Using it again at once does not count: repeated uses within a minute are
+    // one use.
+    send().await;
+    assert_eq!(record(&usage_file)["usageCount"], 1);
     server.serve.abort();
 }

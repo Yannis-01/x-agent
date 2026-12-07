@@ -134,7 +134,7 @@ fn owner_of(sources: &Sources, name: &str) -> Owner {
 ///
 /// The Skill tool is called from the model's turn and has no working directory of
 /// its own, so the catalogues look in the process working directory.
-fn resolve(sources: &Sources, name: &str) -> Result<(String, std::path::PathBuf), ExtensionError> {
+fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
     let not_found = || Err(ExtensionError::NotFound(name.to_owned()));
     match owner_of(sources, name) {
         // The name is a command's: only the command catalogue may answer, and
@@ -144,14 +144,14 @@ fn resolve(sources: &Sources, name: &str) -> Result<(String, std::path::PathBuf)
         Owner::Command => match &sources.commands {
             Some(commands) => commands
                 .load_for(name, Caller::Model, None)
-                .map(|definition| (definition.content, definition.directory)),
+                .map(|definition| definition.content),
             None => not_found(),
         },
         // The name is a skill's, for the same reason.
         Owner::Skill => match &sources.skills {
             Some(skills) => skills
                 .load_for(name, Caller::Model, None)
-                .map(|definition| (definition.content, definition.directory)),
+                .map(|definition| definition.content),
             None => not_found(),
         },
         // No side is known to own the name: the catalogues decide, with the
@@ -159,11 +159,11 @@ fn resolve(sources: &Sources, name: &str) -> Result<(String, std::path::PathBuf)
         // on an explicit "not found". Any other failure is returned as is.
         Owner::Unassigned => match &sources.commands {
             Some(commands) => match commands.load_for(name, Caller::Model, None) {
-                Ok(definition) => Ok((definition.content, definition.directory)),
+                Ok(definition) => Ok(definition.content),
                 Err(ExtensionError::NotFound(_)) => match &sources.skills {
                     Some(skills) => skills
                         .load_for(name, Caller::Model, None)
-                        .map(|definition| (definition.content, definition.directory)),
+                        .map(|definition| definition.content),
                     None => not_found(),
                 },
                 Err(error) => Err(error),
@@ -171,7 +171,7 @@ fn resolve(sources: &Sources, name: &str) -> Result<(String, std::path::PathBuf)
             None => match &sources.skills {
                 Some(skills) => skills
                     .load_for(name, Caller::Model, None)
-                    .map(|definition| (definition.content, definition.directory)),
+                    .map(|definition| definition.content),
                 None => not_found(),
             },
         },
@@ -241,16 +241,9 @@ impl SkillTool {
                 detail: "argument `name` must be a non-empty string".to_owned(),
             })?;
         match resolve(&self.sources, name) {
-            Ok((body, directory)) => {
-                // 记下这次使用：模型加载了这个技能或命令。
-                codeagent_extension_assets::usage::record_usage(
-                    &codeagent_extension_assets::usage::UsageRecord::now(
-                        name,
-                        &directory,
-                        &std::env::current_dir().unwrap_or_default(),
-                        codeagent_extension_assets::usage::UsageKind::Prompt,
-                    ),
-                );
+            Ok(body) => {
+                // 记下这次使用：模型加载了这个技能或命令。一分钟内重复加载只记一次。
+                codeagent_extension_assets::usage::record_usage(name);
                 // TODO(其他模块)：技能的 `allowed-tools`、`disallowed-tools`、`hooks` 等
                 // 字段在模型加载技能后应当生效，等权限和钩子模块提供作用域规则与临时
                 // 注册的能力后在这里应用。
