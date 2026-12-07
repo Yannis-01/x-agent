@@ -32,6 +32,14 @@ pub(crate) fn collect(
     if let Some(context) = &result.additional_context {
         batch.additional_contexts.push(context.clone());
     }
+    if let Some(patch) = &result.updated_tool_output {
+        if batch.updated_tool_output.is_some() {
+            batch.diagnostics.push("hook.output_race_condition".into());
+        }
+        batch
+            .updated_tool_output
+            .get_or_insert_with(|| patch.clone());
+    }
     batch.stop_loop |= result.stop_loop;
     if result.decision == Some(HookDecision::Deny) {
         batch.blocking_errors.push(

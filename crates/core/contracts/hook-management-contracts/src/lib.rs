@@ -172,6 +172,7 @@ pub struct HookResult {
     pub decision: Option<HookDecision>,
     pub reason: Option<String>,
     pub updated_input: Option<Value>,
+    /// PostToolUse 钩子替换后的工具输出（`updatedToolOutput` / `updatedMCPToolOutput`）。
     pub updated_tool_output: Option<Value>,
     pub additional_context: Option<String>,
     pub system_message: Option<String>,
@@ -226,6 +227,9 @@ pub struct HookBatchResult {
     pub decision: Option<HookDecision>,
     #[serde(rename = "updatedInput", alias = "updated_input")]
     pub updated_input: Option<Value>,
+    /// PostToolUse 聚合后的工具输出替换值（`updatedToolOutput` / `updatedMCPToolOutput`）。
+    #[serde(rename = "updatedToolOutput", alias = "updated_tool_output")]
+    pub updated_tool_output: Option<Value>,
     pub stop_loop: bool,
     pub results: Vec<HookResult>,
     pub diagnostics: Vec<String>,

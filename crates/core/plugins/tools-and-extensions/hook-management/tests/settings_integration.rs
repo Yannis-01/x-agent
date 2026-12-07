@@ -639,11 +639,11 @@ async fn native_tool_before_waterfall_receives_hook_deny_and_ask() {
 }
 
 #[tokio::test]
-async fn native_tool_result_delivers_post_hook_text_effects() {
+async fn native_tool_result_delivers_failure_hook_text_effects() {
     use cordis_plugin_sdk::{DispatchMode, EventRouting};
     use tool_execution_contracts::{
         ToolAuthority, ToolCall, ToolExecutionState, ToolInvocationReference, ToolInvocationResult,
-        ToolName, ToolOutcome, ToolResult, ToolResultEvent, ToolResultNotice, ToolRuntimeError,
+        ToolName, ToolResultEvent, ToolResultNotice, ToolRuntimeError,
     };
 
     let fixture = Fixture::new().await;
@@ -659,15 +659,10 @@ async fn native_tool_result_delivers_post_hook_text_effects() {
         ..Host::default()
     });
     let (fiber, service) = mount(&fixture.runtime, host.clone(), vec![]).await;
-    let mut flag = definition(
-        "PostToolUse",
-        json!({"id":"post","type":"callback","callback":{"mode":"Full","callbackId":"post"}}),
-    );
-    flag["hooks"]["PostToolUseFailure"] = definition(
+    let flag = definition(
         "PostToolUseFailure",
         json!({"id":"failure","type":"callback","callback":{"mode":"Full","callbackId":"failure"}}),
-    )["hooks"]["PostToolUseFailure"]
-        .take();
+    );
     service
         .0
         .initialize_workspace_session("session".into(), fixture.binding(flag))
@@ -683,11 +678,9 @@ async fn native_tool_result_delivers_post_hook_text_effects() {
         name: ToolName::new("fixture").unwrap(),
         arguments: json!({"command":"effective"}),
     });
+    // PostToolUse 在 tool.execute.after 出口同步执行（见 plugin/tool_runtime.rs）；
+    // observer 只负责失败与拒绝通知，Completed 结果不再触发它。
     for (outcome, state) in [
-        (
-            Ok(ToolOutcome::Completed(ToolResult::text("ok"))),
-            ToolExecutionState::Returned,
-        ),
         (Err(ToolRuntimeError::Timeout), ToolExecutionState::Unknown),
         (
             Err(ToolRuntimeError::Cancelled),
@@ -723,16 +716,10 @@ async fn native_tool_result_delivers_post_hook_text_effects() {
 
     {
         let effects = host.deliveries.lock().unwrap();
-        assert_eq!(effects.len(), 2);
-        assert_eq!(effects[0].hook_id, "post");
+        assert_eq!(effects.len(), 1);
+        assert_eq!(effects[0].hook_id, "failure");
         assert_eq!(
             effects[0].additional_context.as_deref(),
-            Some("hook context")
-        );
-        assert_eq!(effects[0].system_message.as_deref(), Some("hook status"));
-        assert_eq!(effects[1].hook_id, "failure");
-        assert_eq!(
-            effects[1].additional_context.as_deref(),
             Some("hook context")
         );
     }

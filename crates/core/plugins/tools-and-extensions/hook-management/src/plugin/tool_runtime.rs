@@ -1,7 +1,11 @@
 use super::event_result;
 use crate::hooks::HooksHandle;
-use codeagent_plugin_tool_runtime::{ToolInputRewriterConfig, ToolInputRewriterPlugin};
-use context_management_contracts::session::service::SessionService;
+use codeagent_plugin_tool_runtime::{
+    ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolInputRewriterConfig, ToolInputRewriterPlugin,
+};
+use context_management_contracts::session::{
+    Message, MessageBlock, MessageId, MessageKind, MessageRole, service::SessionService,
+};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ServiceRef};
 use hook_management_contracts::{ExecuteCodeAgentHookRequest, HookBatchResult, HookDecision};
 use serde_json::{Value, json};
@@ -12,9 +16,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tool_execution_contracts::{
-    AskResolution, PreToolDecision, ScopeKey, ToolAskEvent, ToolBeforeEvent, ToolCall,
-    ToolCallOrigin, ToolCallerReference, ToolExecutionState, ToolInputRewriteInput,
-    ToolInvocationResult, ToolOutcome, ToolResultEvent, ToolRuntimeError,
+    AskResolution, PreToolDecision, ScopeKey, ToolAfterInput, ToolAskEvent, ToolBeforeEvent,
+    ToolCall, ToolCallOrigin, ToolCallerReference, ToolExecutionState, ToolInputRewriteInput,
+    ToolInvocationResult, ToolOutcome, ToolOutputDraft, ToolPolicyId, ToolResult, ToolResultEvent,
+    ToolRuntimeError,
 };
 
 const RESULT_HOOK_BUDGET: Duration = Duration::from_secs(30);
@@ -29,7 +34,27 @@ struct PendingDecision {
 
 type PendingDecisions = Arc<Mutex<HashMap<CallKey, PendingDecision>>>;
 
-#[derive(Eq, Hash, PartialEq)]
+/// PreToolUse hook context that must reach the model with this tool's result.
+type PendingContexts = Arc<Mutex<HashMap<ContextKey, Vec<String>>>>;
+
+/// contexts 只需定位到“哪一次调用”，不需要 origin 的请求/trace/deadline，
+/// 以便 after 出口与结果 observer 都能用同一把键 drain。
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct ContextKey {
+    call_address: usize,
+    session: String,
+}
+
+impl ContextKey {
+    fn new(call: &ToolCall, caller: &ToolCallerReference) -> Self {
+        Self {
+            call_address: std::ptr::from_ref(call).addr(),
+            session: caller.session_id().as_str().into(),
+        }
+    }
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
 struct CallKey {
     call_address: usize,
     session: String,
@@ -58,6 +83,7 @@ pub(super) async fn register(
 ) -> io::Result<()> {
     let sessions = ctx.get::<SessionService>().ok();
     let pending = PendingDecisions::default();
+    let contexts = PendingContexts::default();
     let retiring = pending.clone();
     ctx.defer("hooks.tool-decisions", move || async move {
         retiring
@@ -67,19 +93,34 @@ pub(super) async fn register(
         Ok::<_, io::Error>(())
     })
     .map_err(io::Error::other)?;
+    let retiring_contexts = contexts.clone();
+    ctx.defer("hooks.tool-contexts", move || async move {
+        retiring_contexts
+            .lock()
+            .map_err(|_| io::Error::other("hook tool contexts poisoned"))?
+            .clear();
+        Ok::<_, io::Error>(())
+    })
+    .map_err(io::Error::other)?;
     if let Some(scope) = scope {
         let engine = engine.clone();
         let sessions = sessions.clone();
         let pending = pending.clone();
+        let rewrite_contexts = contexts.clone();
+        let after_engine = engine.clone();
+        let after_sessions = sessions.clone();
+        let after_contexts = contexts.clone();
         ToolInputRewriterPlugin::install_owned(
             ctx.clone(),
             &ToolInputRewriterConfig {
-                scope,
+                scope: scope.clone(),
                 priority: i64::MAX,
                 rewriter: Arc::new(move |input| {
                     let engine = engine.clone();
                     let sessions = sessions.clone();
                     let pending = pending.clone();
+                    let contexts = rewrite_contexts.clone();
+                    let contexts = contexts.clone();
                     Box::pin(async move {
                         let mut arguments = input.arguments().clone();
                         let hook = input
@@ -102,6 +143,14 @@ pub(super) async fn register(
                                 crate::merge::merge_input(&mut arguments, patch, &mut Vec::new());
                             }
                             let key = CallKey::new(input.call(), input.caller(), input.origin());
+                            if !batch.additional_contexts.is_empty() {
+                                let mut stored =
+                                    contexts.lock().map_err(|_| ToolRuntimeError::Unavailable)?;
+                                stored
+                                    .entry(ContextKey::new(input.call(), input.caller()))
+                                    .or_default()
+                                    .extend(batch.additional_contexts.iter().cloned());
+                            }
                             let mut entries =
                                 pending.lock().map_err(|_| ToolRuntimeError::Unavailable)?;
                             let now = Instant::now();
@@ -134,6 +183,25 @@ pub(super) async fn register(
                         Ok(arguments)
                     })
                 }),
+            },
+        )
+        .await
+        .map_err(io::Error::other)?;
+        ctx.plugin(
+            ToolAfterPolicyPlugin,
+            ToolAfterPolicyConfig {
+                id: ToolPolicyId::new(),
+                scope,
+                priority: i64::MAX,
+                handler: Arc::new(move |input: Arc<ToolAfterInput>| {
+                    let engine = after_engine.clone();
+                    let sessions = after_sessions.clone();
+                    let contexts = after_contexts.clone();
+                    Box::pin(async move {
+                        tool_after_handler(&engine, sessions.as_ref(), &contexts, input).await
+                    })
+                }),
+                middleware: Vec::new(),
             },
         )
         .await
@@ -197,11 +265,13 @@ pub(super) async fn register(
 
     register_permission_request(ctx, engine, sessions.clone())?;
     let after = engine.clone();
+    let result_contexts = contexts.clone();
     // The final notification also covers governance fallback and execution exceptions.
     ctx.on(Listener::<ToolResultEvent>::observer(move |_, notice| {
         let engine = after.clone();
         let sessions = sessions.clone();
         let pending = pending.clone();
+        let contexts = result_contexts.clone();
         async move {
             let call = std::ptr::from_ref(notice.result.call()).addr();
             let session = notice.result.caller().session_id().as_str();
@@ -209,6 +279,19 @@ pub(super) async fn register(
                 .lock()
                 .map_err(|_| cordis_plugin_sdk::CallbackError::new("hook tool decisions poisoned"))?
                 .retain(|key, _| key.call_address != call || key.session != session);
+            // 产出路径的 contexts 已被 after 出口消费；这里兜底拒绝/失败/未启动路径，
+            // 把 PreToolUse 提醒以 system-reminder 用户消息进会话，模型下一轮可见。
+            let reminders = contexts
+                .lock()
+                .map_err(|_| cordis_plugin_sdk::CallbackError::new("hook tool contexts poisoned"))?
+                .remove(&ContextKey {
+                    call_address: call,
+                    session: session.into(),
+                })
+                .unwrap_or_default();
+            if !reminders.is_empty() {
+                emit_context_reminder(sessions.as_ref(), session, &reminders).await;
+            }
             handle_result(&engine, sessions.as_ref(), &notice.result).await;
             Ok(())
         }
@@ -270,18 +353,11 @@ async fn handle_result(
         return;
     }
     let (event, field, value) = match result.outcome() {
-        Ok(ToolOutcome::Completed(output)) if output.is_error => {
-            ("PostToolUseFailure", "error", json!(output.content))
-        }
-        Ok(ToolOutcome::Completed(output)) => (
-            "PostToolUse",
-            "tool_response",
-            json!({"content": output.content, "structured": output.structured, "truncated": output.truncated}),
-        ),
+        // PostToolUse / PostToolUseFailure 均在 tool.execute.after 出口同步执行
+        // （见 tool_after_handler），observer 不再重复触发。
+        Ok(ToolOutcome::Completed(_)) => return,
         Err(error) => ("PostToolUseFailure", "error", json!(error.to_string())),
-        Ok(ToolOutcome::Denied { reason, .. }) => {
-            ("PermissionDenied", "reason", json!(reason))
-        }
+        Ok(ToolOutcome::Denied { reason, .. }) => ("PermissionDenied", "reason", json!(reason)),
     };
     let arguments = result
         .effective_arguments()
@@ -302,12 +378,15 @@ async fn handle_result(
     if event == "PostToolUseFailure" {
         request.input["is_interrupt"] = json!(interrupted);
     }
+    let session = request.session_id.as_str().to_owned();
     if event == "PermissionDenied" {
-        run_tool_hook(engine, request).await;
+        let batch = run_tool_hook(engine, request).await;
+        emit_context_reminder(sessions, &session, &batch.additional_contexts).await;
         return;
     }
     let delivered = tokio::time::timeout(RESULT_HOOK_BUDGET, async {
         let mut batch = run_tool_hook(engine, request.clone()).await;
+        let extra = batch.additional_contexts.clone();
         for effect in &mut batch.results {
             // STUB(Loop still needs a real tool outcome and an ordered context consumer.
             // The existing host delivery port receives the session-facing text effects.)
@@ -322,11 +401,15 @@ async fn handle_result(
                 ..Default::default()
             };
         }
-        engine.0.deliver_notification(&request, batch).await
+        let deliver = engine.0.deliver_notification(&request, batch).await;
+        (deliver, extra)
     })
     .await;
-    if !matches!(delivered, Ok(Ok(()))) {
-        tracing::warn!("hook.notification_delivery_failed");
+    match delivered {
+        Ok((Ok(()), extra)) => {
+            emit_context_reminder(sessions, &session, &extra).await;
+        }
+        _ => tracing::warn!("hook.notification_delivery_failed"),
     }
 }
 
@@ -403,6 +486,144 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
             reason: reason(decision, "Hook requires tool approval."),
         },
         _ => PreToolDecision::Allow,
+    }
+}
+
+/// `tool.execute.after` 出口：产出路径同步执行 PostToolUse（可应用 updatedToolOutput），
+/// 失败路径（previous.is_error）同步执行 PostToolUseFailure；两者的 additionalContext
+/// 与阻断理由以 system-reminder 并入结果文本，同轮进模型。
+async fn tool_after_handler(
+    engine: &HooksHandle,
+    sessions: Option<&ServiceRef<SessionService>>,
+    contexts: &PendingContexts,
+    input: Arc<ToolAfterInput>,
+) -> Result<ToolOutputDraft, ToolRuntimeError> {
+    let execution = input.execution();
+    let mut reminders = contexts
+        .lock()
+        .map_err(|_| ToolRuntimeError::Unavailable)?
+        .remove(&ContextKey::new(execution.call(), execution.caller()))
+        .unwrap_or_default();
+    let mut draft = ToolOutputDraft::new((*input.previous()).clone());
+    let failure = draft.result.is_error;
+    let budget = input
+        .governance_deadline()
+        .checked_duration_since(Instant::now())
+        .map(|remaining| remaining.min(RESULT_HOOK_BUDGET))
+        .unwrap_or(RESULT_HOOK_BUDGET);
+    let hook = hook_request(
+        engine,
+        sessions,
+        execution.call(),
+        execution.caller(),
+        execution.effective_arguments(),
+        if failure {
+            "PostToolUseFailure"
+        } else {
+            "PostToolUse"
+        },
+        budget,
+    );
+    if let Some(request) = hook {
+        let mut request = request;
+        if failure {
+            request.input["error"] = json!(draft.result.content);
+            request.input["is_interrupt"] = json!(false);
+        } else {
+            request.input["tool_response"] = json!({
+                "content": draft.result.content,
+                "structured": draft.result.structured,
+                "truncated": draft.result.truncated,
+            });
+        }
+        let batch = run_tool_hook(engine, request).await;
+        if !failure && let Some(patch) = &batch.updated_tool_output {
+            apply_tool_output_patch(&mut draft.result, patch);
+        }
+        reminders.extend(batch.additional_contexts.iter().cloned());
+        reminders.extend(batch.blocking_errors.iter().cloned());
+    }
+    if !reminders.is_empty() {
+        if !draft.result.content.is_empty() {
+            draft.result.content.push_str("\n\n");
+        }
+        // 与参考实现一致：hook 上下文以 <system-reminder> 包裹并入 tool_result 轮，
+        // 让模型按系统级提醒而非工具输出里的指令对待，避免被当作提示词注入拒绝。
+        draft.result.content.push_str(&format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            reminders.join("\n\n")
+        ));
+    }
+    Ok(draft)
+}
+
+/// 拒绝/失败/未启动路径没有 after 出口可改结果，把 PreToolUse 提醒作为
+/// system-reminder 用户消息写入会话（等价参考实现的附件→user 消息），模型下一轮可见。
+async fn emit_context_reminder(
+    sessions: Option<&ServiceRef<SessionService>>,
+    session: &str,
+    reminders: &[String],
+) {
+    if reminders.is_empty() {
+        return;
+    }
+    let Some(sessions) = sessions else {
+        return;
+    };
+    let message = Message {
+        id: MessageId(String::new()),
+        uuid: String::new(),
+        role: MessageRole::User,
+        kind: MessageKind::Conversation,
+        content: vec![MessageBlock::Text(format!(
+            "<system-reminder>\n{}\n</system-reminder>",
+            reminders.join("\n\n")
+        ))],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
+    };
+    let session_id = context_management_contracts::SessionId::from(session.to_owned());
+    let _ = sessions
+        .call_async(move |sessions, _| async move {
+            sessions
+                .api
+                .append_message(&session_id, message, None)
+                .await
+        })
+        .await;
+}
+
+/// `updatedToolOutput` 的宽松形状：字符串整体替换文本，对象按字段覆盖。
+fn apply_tool_output_patch(result: &mut ToolResult, patch: &Value) {
+    match patch {
+        Value::String(content) => {
+            result.content = content.clone();
+            result.truncated = false;
+        }
+        Value::Object(fields) => {
+            if let Some(Value::String(content)) = fields.get("content") {
+                result.content = content.clone();
+            }
+            if let Some(structured) = fields.get("structured") {
+                result.structured = (!structured.is_null()).then(|| structured.clone());
+            }
+            if let Some(Value::Bool(truncated)) = fields.get("truncated") {
+                result.truncated = *truncated;
+            }
+            if let Some(Value::Bool(is_error)) =
+                fields.get("isError").or_else(|| fields.get("is_error"))
+            {
+                result.is_error = *is_error;
+            }
+        }
+        _ => {}
     }
 }
 
