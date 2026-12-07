@@ -63,8 +63,12 @@ pub struct Policy {
     pub argument_hint: Option<String>,
     /// `arguments`：命名位置参数的名称，正文用 `$名称` 引用。
     pub arguments: Vec<String>,
-    /// `disable-model-invocation`：不出现在给模型的清单中。
+    /// `disable-model-invocation`：模型看不到它。它不出现在注入上下文的清单中，
+    /// 模型只能通过技能搜索发现它。
     pub disable_model_invocation: bool,
+    /// `disable-model-execution`：模型不能调用它。即使模型知道名称，Skill 工具
+    /// 也拒绝为模型加载它。
+    pub disable_model_execution: bool,
     /// `user-invocable`：能否通过 `/名称` 调用，默认可以。
     pub user_invocable: bool,
     /// `allowed-tools`：执行期间免确认使用的工具。
@@ -91,6 +95,7 @@ impl Default for Policy {
             argument_hint: None,
             arguments: Vec::new(),
             disable_model_invocation: false,
+            disable_model_execution: false,
             user_invocable: true,
             allowed_tools: Vec::new(),
             disallowed_tools: Vec::new(),
@@ -399,6 +404,8 @@ pub fn parse_policy(frontmatter: &Frontmatter) -> (Policy, FieldReport) {
             None => Vec::new(),
         },
         disable_model_invocation: bool_field(frontmatter, "disable-model-invocation", &mut report)
+            .unwrap_or(false),
+        disable_model_execution: bool_field(frontmatter, "disable-model-execution", &mut report)
             .unwrap_or(false),
         user_invocable: bool_field(frontmatter, "user-invocable", &mut report).unwrap_or(true),
         allowed_tools: list_field(frontmatter, "allowed-tools", &mut report),

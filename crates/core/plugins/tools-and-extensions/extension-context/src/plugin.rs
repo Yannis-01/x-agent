@@ -13,8 +13,16 @@
 //!
 //! 清单只列名称和描述：正文在某一项被使用时才通过 `Skill` 工具进入上下文，
 //! 每次请求不携带任何正文。只列出模型可以调用的扩展；每条描述最多
-//! 250 个字符，全部描述的总长度不超过上下文窗口的 1%，超出时先截短描述，
-//! 再退化为只列名称。
+//! 250 个字符。
+//!
+//! 注入哪些、注入多少由技能搜索的开关决定：
+//!
+//! - 开启时，只注入常驻的扩展——按使用记录评分最高的 30 项，以及配置中始终
+//!   常驻的。其余的由模型通过 `skill_search` 工具查找。
+//! - 关闭时，全部注入。
+//!
+//! 两种情况下，清单中全部描述的总长度都不超过 [`MAX_LISTING_CHARS`] 个字符。
+//! 超出时，超出的部分由每条描述平均分摊截断；截断到头的描述只剩名称。
 //!
 //! 附件服务和三个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
 //! 缺少某个来源时只是不列那一类。
@@ -39,15 +47,12 @@ pub const SECTION_NAME: &str = "available_extensions";
 /// 一条描述在清单中的最大长度（字符数）。超出时截断并加上省略标记。
 pub const MAX_LISTING_DESC_CHARS: usize = 250;
 
-/// 清单中全部描述的总预算占上下文窗口的默认比例。配置项
-/// `skillBudgetPercent` 可以调整它。
-pub const SKILL_BUDGET_CONTEXT_PERCENT: f64 = 0.01;
+/// 清单中全部描述的总长度上限（字符数）。
+pub const MAX_LISTING_CHARS: usize = 8000;
 
-/// 环境变量：清单总预算的绝对值（字符数）。设置时优先于按比例计算的预算。
+/// 环境变量：清单中全部描述总长度的上限（字符数）。设置时优先于
+/// [`MAX_LISTING_CHARS`]。
 pub const CHAR_BUDGET_VARIABLE: &str = "SLASH_COMMAND_TOOL_CHAR_BUDGET";
-
-/// 非内置扩展的描述平分预算后，少于这个长度时改为只列名称。
-pub const MIN_LISTING_DESC_CHARS: usize = 40;
 
 /// 截断描述时加在末尾的省略标记。
 const ELLIPSIS: &str = "…";
@@ -58,7 +63,7 @@ pub struct Entry {
     pub name: String,
     /// 已经合并了使用时机、并截到单条上限的描述。只列名称的记录为空串。
     pub description: String,
-    /// 内置扩展的描述保留全文，不参与预算的平分。
+    /// 来自内置来源。
     pub bundled: bool,
     /// 处于“只显示名称”的状态：清单中只有名称。
     pub name_only: bool,
@@ -92,47 +97,45 @@ pub fn describe(description: &str, when_to_use: Option<&str>) -> String {
     truncate(&combined, MAX_LISTING_DESC_CHARS)
 }
 
-/// 清单中全部描述的总预算（字符数）：上下文窗口乘以 `percent`。环境变量
+/// 清单中全部描述的总长度上限（字符数）。环境变量
 /// [`CHAR_BUDGET_VARIABLE`] 设置了绝对值时，以它为准。
-pub fn total_budget_chars(context_window: u64, percent: f64) -> usize {
-    if let Some(budget) = std::env::var_os(CHAR_BUDGET_VARIABLE)
+pub fn listing_budget() -> usize {
+    std::env::var_os(CHAR_BUDGET_VARIABLE)
         .and_then(|value| value.into_string().ok())
         .and_then(|value| value.trim().parse::<usize>().ok())
-    {
-        return budget;
-    }
-    let percent = if percent > 0.0 {
-        percent
-    } else {
-        SKILL_BUDGET_CONTEXT_PERCENT
-    };
-    ((context_window as f64) * percent).floor() as usize
+        .unwrap_or(MAX_LISTING_CHARS)
 }
 
-/// 把总预算分给各条描述。内置扩展的描述保留全文，剩下的预算由其他扩展
-/// 平分；平分后不足 [`MIN_LISTING_DESC_CHARS`] 时，这些扩展只列名称。
+/// 让全部描述的总长度不超过 `budget` 个字符。
+///
+/// 超出的部分由每条带描述的记录平均分摊：每条截去同样多的字符。描述比
+/// 分摊额短的截到只剩名称，它没能让出的部分由其余描述继续分摊，直到总长度
+/// 不超过上限。所以描述越长的截去得越多。只列名称的记录没有描述，不参与
+/// 分摊。
 pub fn apply_budget(entries: &mut [Entry], budget: usize) {
-    let bundled_chars: usize = entries
-        .iter()
-        .filter(|entry| entry.bundled)
-        .map(|entry| entry.description.chars().count())
-        .sum();
-    let shared = entries
-        .iter()
-        .filter(|entry| !entry.bundled && !entry.name_only)
-        .count();
-    if shared == 0 {
-        return;
-    }
-    let share = budget.saturating_sub(bundled_chars) / shared;
-    for entry in entries
-        .iter_mut()
-        .filter(|entry| !entry.bundled && !entry.name_only)
-    {
-        if share < MIN_LISTING_DESC_CHARS {
-            entry.description.clear();
-        } else {
-            entry.description = truncate(&entry.description, share);
+    loop {
+        let described: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.description.is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        let total: usize = described
+            .iter()
+            .map(|&index| entries[index].description.chars().count())
+            .sum();
+        if total <= budget || described.is_empty() {
+            return;
+        }
+        let cut = (total - budget).div_ceil(described.len());
+        for index in described {
+            let entry = &mut entries[index];
+            let keep = entry.description.chars().count().saturating_sub(cut);
+            entry.description = if keep == 0 {
+                String::new()
+            } else {
+                truncate(&entry.description, keep)
+            };
         }
     }
 }
@@ -163,17 +166,19 @@ pub fn render(entries: &[Entry]) -> String {
 /// 在这种情况下的规则一致。
 ///
 /// 清单只列出模型可以调用的扩展：`off` 和 `user-only` 状态的技能、文件头用
-/// `disable-model-invocation` 关闭了模型调用的扩展、从斜杠命令工具中隐藏的
-/// 命令，都不列出。`name-only` 状态的技能只列名称。
+/// `disable-model-invocation` 关闭了对模型可见性的扩展、从斜杠命令工具中隐藏
+/// 的命令，都不列出。`name-only` 状态的技能只列名称。
+///
+/// 技能搜索开启时，再只保留常驻的扩展，见模块说明。其他插件登记在斜杠注册表
+/// 中的命令（例如 `/info`）不在两个目录里，也不在搜索的范围里，始终列出。
 pub fn collect(
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
     registry: Option<&SlashCommandRegistryService>,
-    budget: usize,
 ) -> Vec<Entry> {
     let mut entries = Vec::new();
-    // 其他插件登记在斜杠注册表中的命令（例如 `/info`）不在两个目录里，以注册表
-    // 中的描述为准。它们先加入，同名时下面的去重保留它们。
+    // 其他插件登记在斜杠注册表中的命令，以注册表中的描述为准。它们先加入，
+    // 同名时下面的去重保留它们。
     if let Some(registry) = registry {
         for command in registry.list() {
             if command.origin == SlashCommandOrigin::Other {
@@ -186,6 +191,7 @@ pub fn collect(
             }
         }
     }
+    let outside_registry = entries.len();
     // 再收集命令：没有注册表时命令优先，下面的去重保留先出现的记录。
     if let Some(commands) = commands {
         for command in commands.list().unwrap_or_default() {
@@ -232,32 +238,49 @@ pub fn collect(
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries.dedup_by(|a, b| a.name == b.name);
-    apply_budget(&mut entries, budget);
+
+    // 技能搜索开启时只保留常驻的扩展。常驻名单由技能目录按使用记录评出。
+    if let Some(skills) = skills
+        && skills.skill_search_enabled()
+    {
+        let candidates: Vec<String> = entries[outside_registry..]
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        // 评不出名单（例如读不到目录）时按全部常驻处理，不影响模型使用扩展。
+        let resident = skills.resident_names(&candidates).unwrap_or_default();
+        let mut kept: Vec<Entry> = entries[..outside_registry].to_vec();
+        kept.extend(
+            entries[outside_registry..]
+                .iter()
+                .filter(|entry| resident.contains(&entry.name))
+                .cloned(),
+        );
+        entries = kept;
+    }
+    apply_budget(&mut entries, listing_budget());
     entries
 }
+
+/// 技能搜索开启时，在清单之后告诉模型怎样找到没有列出的扩展。
+const SEARCH_NOTE: &str = "这里只列出常用的扩展。需要其他技能或命令时，先用 skill_search 工具按关键词查找，\
+     再用 Skill 工具加载找到的那一项。\n";
 
 /// 当前模型可以调用的扩展，已渲染成附件文本。
 fn current_listing(
     registry: Option<&SlashCommandRegistryService>,
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
-    context_window: u64,
 ) -> String {
-    // 启用技能搜索工具时不注入清单：模型按需搜索，两种方式互斥，不存在
-    // “工具在场，同时注入清单”的中间状态。
-    if skills.is_some_and(|skills| skills.skill_search_enabled()) {
+    let entries = collect(skills, commands, registry);
+    if entries.is_empty() {
         return String::new();
     }
-    let percent = skills
-        .map(|skills| skills.listing_budget_percent())
-        .unwrap_or(SKILL_BUDGET_CONTEXT_PERCENT);
-    let entries = collect(
-        skills,
-        commands,
-        registry,
-        total_budget_chars(context_window, percent),
-    );
-    render(&entries)
+    let mut listing = render(&entries);
+    if skills.is_some_and(|skills| skills.skill_search_enabled()) {
+        listing.push_str(SEARCH_NOTE);
+    }
+    listing
 }
 
 /// 把 `SkillListing` 附件转换成一条用户侧的消息，正文就是清单文本。
@@ -357,13 +380,9 @@ impl Plugin for ExtensionContextPlugin {
             .api
             .register_static_section(
                 SECTION_NAME,
-                Arc::new(move |context: &AttachmentContext| {
-                    let listing = current_listing(
-                        registry.as_ref(),
-                        skills.as_ref(),
-                        commands.as_ref(),
-                        context.context_window,
-                    );
+                Arc::new(move |_context: &AttachmentContext| {
+                    let listing =
+                        current_listing(registry.as_ref(), skills.as_ref(), commands.as_ref());
                     // 没有可用扩展时不产出附件，避免往请求里塞一条空消息。
                     if listing.is_empty() {
                         return Vec::new();

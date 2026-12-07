@@ -219,7 +219,18 @@ impl SkillSummary {
         self.state.callable_by_user() && self.fields.policy.user_invocable
     }
 
-    /// 是否出现在给模型的清单中：状态允许，并且文件头没有关闭模型调用。
+    /// 模型能否通过 Skill 工具调用：状态允许（`user-only` 的技能不允许），并且
+    /// 文件头没有用 `disable-model-execution` 关闭模型的调用。
+    ///
+    /// 它与 [`SkillSummary::listed_for_model`] 是两个独立的开关：模型看不到的
+    /// 技能仍然可以调用，只是要先通过技能搜索找到它。
+    pub fn invocable_by_model(&self) -> bool {
+        self.state.callable_by_model() && !self.fields.policy.disable_model_execution
+    }
+
+    /// 是否出现在注入上下文的清单中：状态允许，并且文件头没有用
+    /// `disable-model-invocation` 让它对模型不可见。技能搜索开启时，清单还
+    /// 只包含常驻的技能，见 `extension-context`。
     pub fn listed_for_model(&self) -> bool {
         self.state.listed_for_model() && !self.fields.policy.disable_model_invocation
     }
@@ -251,7 +262,14 @@ impl CommandSummary {
         self.fields.policy.user_invocable && !self.fields.hide_from_slash_command_tool
     }
 
-    /// 是否出现在给模型的清单中。
+    /// 模型能否通过 Skill 工具调用：没有从斜杠命令工具中隐藏，也没有用
+    /// `disable-model-execution` 关闭模型的调用。见
+    /// [`SkillSummary::invocable_by_model`]。
+    pub fn invocable_by_model(&self) -> bool {
+        !self.fields.hide_from_slash_command_tool && !self.fields.policy.disable_model_execution
+    }
+
+    /// 是否出现在注入上下文的清单中。
     pub fn listed_for_model(&self) -> bool {
         !self.fields.policy.disable_model_invocation && !self.fields.hide_from_slash_command_tool
     }

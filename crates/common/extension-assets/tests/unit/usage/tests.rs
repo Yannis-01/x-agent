@@ -1,5 +1,11 @@
-use crate::usage::{USAGE_FILE, UsageKind, UsageRecord, config_dir, record_usage};
-use std::path::{Path, PathBuf};
+use crate::usage::{
+    RESIDENT_LIMIT, USAGE_FILE, UsageKind, UsageRecord, UsageStat, config_dir, read_usage_stats,
+    record_usage, resident_names,
+};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
 
 fn record(seconds: u64, kind: UsageKind) -> UsageRecord {
     UsageRecord {
@@ -82,4 +88,126 @@ fn records_are_appended_to_the_file_under_the_config_directory() {
     unsafe {
         std::env::remove_var("CODEAGENT3_CONFIG_DIR");
     }
+}
+
+const DAY: u64 = 86_400;
+
+#[test]
+fn the_resident_score_follows_use_and_recency() {
+    // Never used: no points at all.
+    assert_eq!(UsageStat::default().resident_score(1_000 * DAY), 0.0);
+
+    // Used once just now: 0.6 x log2(2) + 0.4 x 1 = 1.0.
+    let mut stat = UsageStat::default();
+    stat.record_used(1_000 * DAY);
+    assert!((stat.resident_score(1_000 * DAY) - 1.0).abs() < 1e-9);
+
+    // A week later the recency part has halved: 0.6 + 0.2.
+    assert!((stat.resident_score(1_007 * DAY) - 0.8).abs() < 1e-9);
+    // Two weeks later it has halved again.
+    assert!((stat.resident_score(1_014 * DAY) - 0.7).abs() < 1e-9);
+
+    // Used three times: 0.6 x log2(4) = 1.2 from frequency alone.
+    let mut often = UsageStat::default();
+    for day in 1_000..1_003 {
+        often.record_used(day * DAY);
+    }
+    assert_eq!(often.count, 3);
+    assert_eq!(often.last_used, Some(1_002 * DAY));
+    assert!((often.resident_score(1_002 * DAY) - 1.6).abs() < 1e-9);
+
+    // A record older than the latest one does not move the latest one back.
+    often.record_used(500 * DAY);
+    assert_eq!(often.last_used, Some(1_002 * DAY));
+}
+
+#[test]
+fn usage_is_counted_per_name_from_the_record_file() {
+    let directory = tempfile::tempdir().unwrap();
+    // No file yet: nothing has been used.
+    assert!(read_usage_stats(directory.path()).unwrap().is_empty());
+
+    let record = |name: &str, at: u64| {
+        let mut record = UsageRecord::now(
+            name,
+            Path::new("/skills"),
+            Path::new("/work"),
+            UsageKind::Prompt,
+        );
+        record.unix_seconds = at;
+        record.to_json_line()
+    };
+    let mut text = String::new();
+    for (name, at) in [("deploy", 10), ("deploy", 12), ("review", 11)] {
+        text.push_str(&format!("{}\n", record(name, at * DAY)));
+    }
+    text.push_str("not json at all\n");
+    text.push_str("{\"skillName\": \"no timestamp\"}\n");
+    fs::write(directory.path().join(USAGE_FILE), text).unwrap();
+
+    let stats = read_usage_stats(directory.path()).unwrap();
+    assert_eq!(
+        stats["deploy"],
+        UsageStat {
+            count: 2,
+            last_used: Some(12 * DAY)
+        }
+    );
+    assert_eq!(stats["review"].count, 1);
+    assert_eq!(stats.len(), 2, "{stats:?}");
+}
+
+#[test]
+fn the_most_used_names_stay_and_the_rest_give_way() {
+    let names = |range: std::ops::Range<u32>| -> Vec<String> {
+        range.map(|index| format!("s{index:02}")).collect()
+    };
+    let candidates = names(0..35);
+    let mut stats: std::collections::BTreeMap<String, UsageStat> =
+        std::collections::BTreeMap::new();
+    // `s34` was used yesterday; everything else was never used.
+    stats
+        .entry("s34".to_owned())
+        .or_default()
+        .record_used(999 * DAY);
+
+    let resident = resident_names(&candidates, &stats, &[], 1_000 * DAY, RESIDENT_LIMIT);
+    assert_eq!(resident.len(), RESIDENT_LIMIT);
+    // The used one is in; among the never-used ones the order of the names decides.
+    assert!(resident.contains("s34"));
+    assert!(resident.contains("s00"));
+    assert!(!resident.contains("s33"));
+    assert!(!resident.contains("s29"));
+
+    // Forced names stay whatever their use, and names that are not candidates
+    // are ignored.
+    let forced = ["s33".to_owned(), "gone".to_owned()];
+    let resident = resident_names(&candidates, &stats, &forced, 1_000 * DAY, RESIDENT_LIMIT);
+    assert!(resident.contains("s33"));
+    assert!(!resident.contains("gone"));
+    assert_eq!(resident.len(), RESIDENT_LIMIT + 1);
+
+    // With fewer candidates than the limit everything stays.
+    let few = names(0..3);
+    let resident = resident_names(&few, &stats, &[], 1_000 * DAY, RESIDENT_LIMIT);
+    assert_eq!(resident.len(), 3);
+
+    // A skill used today outranks one used twice four weeks ago: recent use
+    // counts for more than one extra use long ago.
+    let mut stats: std::collections::BTreeMap<String, UsageStat> =
+        std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        stats
+            .entry("old".to_owned())
+            .or_default()
+            .record_used(972 * DAY);
+    }
+    stats
+        .entry("new".to_owned())
+        .or_default()
+        .record_used(1_000 * DAY);
+    assert!(
+        stats["new"].resident_score(1_000 * DAY) > stats["old"].resident_score(1_000 * DAY),
+        "{stats:?}"
+    );
 }

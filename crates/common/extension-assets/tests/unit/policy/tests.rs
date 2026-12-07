@@ -36,6 +36,7 @@ fn policy_reads_every_field() {
         "argument-hint: \"[issue-number]\"\n\
          arguments: issue_number priority\n\
          disable-model-invocation: true\n\
+         disable-model-execution: true\n\
          user-invocable: false\n\
          allowed-tools: [Read, Grep, Bash(git status)]\n\
          disallowed-tools: Bash(rm -rf *)\n\
@@ -50,6 +51,7 @@ fn policy_reads_every_field() {
     assert_eq!(policy.argument_hint.as_deref(), Some("[issue-number]"));
     assert_eq!(policy.arguments, ["issue_number", "priority"]);
     assert!(policy.disable_model_invocation);
+    assert!(policy.disable_model_execution);
     assert!(!policy.user_invocable);
     assert_eq!(policy.allowed_tools, ["Read", "Grep", "Bash(git status)"]);
     assert_eq!(policy.disallowed_tools, ["Bash(rm -rf *)"]);

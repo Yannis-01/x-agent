@@ -364,6 +364,9 @@ pub fn search(documents: &[Document], query: &str, top_k: usize) -> Outcome {
 }
 
 /// 工具面向模型的参数：`query` 必填，`top_k` 可选。
+///
+/// 工具运行时只接受一部分 JSON Schema 的写法（类型、说明、必填项等），不接受
+/// `default` 一类的关键字，所以默认值写在说明里。
 pub fn input_schema() -> Value {
     json!({
         "type": "object",
@@ -374,8 +377,7 @@ pub fn input_schema() -> Value {
             },
             "top_k": {
                 "type": "number",
-                "description": "The maximum number of skills to return.",
-                "default": DEFAULT_TOP_K
+                "description": "The maximum number of skills to return. Defaults to 5."
             }
         },
         "required": ["query"],

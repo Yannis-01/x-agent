@@ -6,8 +6,8 @@ fn settings_are_read_from_the_effective_document() {
     let effective = serde_json::json!({
         "skillOverrides": { "alpha": "name-only", "beta": "user-only", "gamma": "off", "bad": "sideways", "number": 2 },
         "skills": { "paths": [" /extra/skills ", "", "/more/skills"] },
-        "skillBudgetPercent": 0.02,
-        "skillSearchEnabled": true,
+        "skillSearchEnabled": false,
+        "alwaysResidentSkills": [" deploy ", "", "review"],
         "unrelated": "value",
     });
     let settings = settings_from_effective(&effective);
@@ -22,20 +22,21 @@ fn settings_are_read_from_the_effective_document() {
         .collect()
     );
     assert_eq!(settings.skill_paths, ["/extra/skills", "/more/skills"]);
-    assert_eq!(settings.budget_percent, 0.02);
-    assert!(settings.search_enabled);
+    assert!(!settings.search_enabled);
+    assert_eq!(settings.always_resident, ["deploy", "review"]);
 }
 
 #[test]
 fn missing_or_invalid_values_fall_back_to_the_defaults() {
     let defaults = settings_from_effective(&serde_json::json!({}));
     assert_eq!(defaults, SkillSettings::default());
-    assert_eq!(defaults.budget_percent, 0.01);
+    // Skill search is on unless the configuration turns it off.
+    assert!(defaults.search_enabled);
 
     let invalid = settings_from_effective(&serde_json::json!({
         "skillOverrides": ["not", "an", "object"],
         "skills": "not-an-object",
-        "skillBudgetPercent": 2.5,
+        "alwaysResidentSkills": "not-a-list",
         "skillSearchEnabled": "yes",
     }));
     assert_eq!(invalid, SkillSettings::default());
@@ -54,8 +55,8 @@ fn every_registered_field_is_one_the_settings_read() {
         [
             "skillOverrides",
             "skills",
-            "skillBudgetPercent",
-            "skillSearchEnabled"
+            "skillSearchEnabled",
+            "alwaysResidentSkills",
         ]
     );
 }

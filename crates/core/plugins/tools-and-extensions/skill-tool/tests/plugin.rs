@@ -5,8 +5,8 @@
 //! invoke / reject）由 Tool Runtime 自己负责，这里不会被触及，因此留作
 //! `unimplemented!()`。
 
-use codeagent_plugin_skill_tool::{SKILL_TOOL_NAME, SkillTool, Sources};
-use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
+use codeagent_plugin_skill_tool::{SKILL_SEARCH_TOOL_NAME, SKILL_TOOL_NAME, SkillTool, Sources};
+use skill_command_contracts::{CommandCatalogService, SkillCatalogService, SkillSettings};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU64, Ordering},
@@ -29,10 +29,19 @@ fn isolate_usage_dir() {
     }
 }
 
+/// 一次被记录下来的注册。
+struct Recorded {
+    scope: ScopeKey,
+    /// 注册时给出的来源标签。
+    source: String,
+    name: String,
+    definition: ToolDefinition,
+}
+
 /// 记录注册调用的最小后端。
 #[derive(Default)]
 struct RecordingBackend {
-    registrations: Mutex<Vec<(ScopeKey, String, ToolDefinition)>>,
+    registrations: Mutex<Vec<Recorded>>,
     next_generation: AtomicU64,
 }
 
@@ -41,14 +50,16 @@ impl ToolCatalog for RecordingBackend {
         &self,
         scope: &ScopeKey,
         definition: ToolDefinition,
-        _options: ToolRegistrationOptions,
+        options: ToolRegistrationOptions,
     ) -> Result<ToolRegistration, ToolRuntimeError> {
         let generation = self.next_generation.fetch_add(1, Ordering::Relaxed) + 1;
         let name = definition.name.as_str().to_owned();
-        self.registrations
-            .lock()
-            .unwrap()
-            .push((scope.clone(), name, definition));
+        self.registrations.lock().unwrap().push(Recorded {
+            scope: scope.clone(),
+            source: options.source.as_str().to_owned(),
+            name,
+            definition,
+        });
         Ok(ToolRegistration::new(
             scope.clone(),
             ToolName::new(SKILL_TOOL_NAME).expect("SKILL_TOOL_NAME is a valid tool name"),
@@ -219,7 +230,7 @@ fn registers_a_read_only_skill_tool_named_skill() {
 
     let regs = backend.registrations.lock().unwrap();
     assert_eq!(regs.len(), 1);
-    let (scope, name, definition) = &regs[0];
+    let (scope, name, definition) = (&regs[0].scope, &regs[0].name, &regs[0].definition);
     // The tool is registered on the host-issued root scope, not one the plugin made up.
     assert_eq!(scope, &authority.root_scope());
     assert_eq!(name, SKILL_TOOL_NAME);
@@ -275,7 +286,11 @@ fn the_description_does_not_depend_on_the_catalogues() {
     )
     .unwrap();
     let regs = backend.registrations.lock().unwrap();
-    let description = &regs[0].2.description;
+    let skill = regs
+        .iter()
+        .find(|recorded| recorded.name == SKILL_TOOL_NAME)
+        .expect("the Skill tool is registered");
+    let description = &skill.definition.description;
     assert_eq!(*description, codeagent_plugin_skill_tool::describe());
     assert!(
         !description.contains("review") && !description.contains("Review a change"),
@@ -304,4 +319,54 @@ fn the_output_descriptor_turns_raw_output_into_a_text_result() {
     let result = descriptor(&raw).unwrap();
     assert_eq!(result.content, "hello");
     assert!(!result.is_error);
+}
+
+#[test]
+fn the_search_tool_is_registered_under_its_own_source_when_search_is_on() {
+    isolate_usage_dir();
+    let (first_runtime, backend, authority) = runtime();
+    // Skill search is on by default.
+    let skills =
+        SkillCatalogService::new(codeagent_plugin_skill_management::SkillCatalog::new(None));
+    let config = codeagent_plugin_skill_tool::SkillToolConfig::from_authority(&authority);
+    let sources = Sources {
+        skills: Some(skills.clone()),
+        commands: None,
+        registry: None,
+    };
+    codeagent_plugin_skill_tool::register(&first_runtime, &config, sources.clone()).unwrap();
+
+    let regs = backend.registrations.lock().unwrap();
+    let names: Vec<&str> = regs.iter().map(|recorded| recorded.name.as_str()).collect();
+    assert_eq!(names, [SKILL_TOOL_NAME, SKILL_SEARCH_TOOL_NAME]);
+    // The tool runtime refuses a second registration under the same source,
+    // so each tool has its own.
+    assert_ne!(regs[0].source, regs[1].source);
+    let search = &regs[1];
+    assert_eq!(
+        search.definition.effect(),
+        tool_execution_contracts::ToolEffect::ReadOnly
+    );
+    assert_eq!(
+        search.definition.input_schema["required"],
+        serde_json::json!(["query"])
+    );
+    drop(regs);
+
+    // With search turned off only the Skill tool is registered.
+    skills
+        .apply_settings(&SkillSettings {
+            search_enabled: false,
+            ..SkillSettings::default()
+        })
+        .unwrap();
+    let (second_runtime, second_backend, _authority) = runtime();
+    codeagent_plugin_skill_tool::register(&second_runtime, &config, sources).unwrap();
+    let regs = second_backend.registrations.lock().unwrap();
+    assert_eq!(
+        regs.iter()
+            .map(|recorded| recorded.name.as_str())
+            .collect::<Vec<_>>(),
+        [SKILL_TOOL_NAME]
+    );
 }

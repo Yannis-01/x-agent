@@ -1710,3 +1710,95 @@ async fn validation_reports_the_field_the_line_and_a_suggestion() {
     assert_eq!(report["valid"], true, "{report}");
     server.serve.abort();
 }
+
+/// 技能搜索默认开启：`skill_search` 工具已注册；清单列出常驻的扩展，并在末尾
+/// 告诉模型怎样找到其余的；用户调用命令后会留下使用记录。
+#[tokio::test]
+async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
+    use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolEffect, ToolSchemaQuery};
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let (runtime, authority) = server
+        .tool_runtime
+        .as_ref()
+        .expect("the server assembles a tool runtime");
+    let caller = authority
+        .caller("skill-command-smoke".into(), "session".into(), Vec::new())
+        .expect("the authority mints a caller");
+    let access = ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default())
+        .expect("the authority accepts the root scope");
+    let listed = runtime
+        .schemas(&ToolSchemaQuery::new(access))
+        .expect("the registered tools can be listed");
+    let names: Vec<String> = listed
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.as_str().to_owned())
+        .collect();
+    for expected in ["Skill", "skill_search"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} must be registered at startup; registered tools: {names:?}"
+        );
+    }
+
+    // The search tool is read-only and asks for the task keywords.
+    let search = listed
+        .infos()
+        .iter()
+        .find(|info| info.schema.name.as_str() == "skill_search")
+        .expect("the search tool is registered");
+    assert_eq!(search.effect, ToolEffect::ReadOnly);
+    assert_eq!(
+        search.schema.input_schema["required"],
+        serde_json::json!(["query"]),
+        "{}",
+        search.schema.input_schema
+    );
+
+    // With few extensions all of them stay in the context, and the listing
+    // tells the model how to find any other one.
+    let listing = listing_text(&server);
+    assert!(
+        listing.contains("`/deploy`: Ship the workspace"),
+        "{listing}"
+    );
+    assert!(listing.contains("`/release`: Cut a release"), "{listing}");
+    assert!(
+        listing.contains("skill_search"),
+        "the listing must point the model at the search tool: {listing}"
+    );
+
+    // Using a command through the session endpoint leaves a usage record.
+    let (status, session) = request(
+        server.address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().unwrap().to_owned();
+    let (status, accepted) = request(
+        server.address,
+        "POST",
+        &format!("/api/v2/session/{session_id}/command"),
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "command": "release" })),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    let home = std::env::var_os("USERPROFILE").expect("the test runs with an isolated home");
+    let records = std::fs::read_to_string(
+        std::path::Path::new(&home)
+            .join(".cac")
+            .join("skill-usage.jsonl"),
+    )
+    .expect("using a command writes a usage record");
+    let last: serde_json::Value = serde_json::from_str(records.lines().last().unwrap()).unwrap();
+    assert_eq!(last["skillName"], "release", "{records}");
+    assert_eq!(last["type"], "active", "{records}");
+    assert!(last["timestamp"].is_u64(), "{records}");
+    server.serve.abort();
+}

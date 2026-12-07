@@ -1,12 +1,15 @@
-//! 注入给模型的清单遵循的规则：只列模型可以调用的扩展、描述的长度、总预算。
+//! 注入给模型的清单遵循的规则：只列模型可以调用的扩展、描述的长度、总长度
+//! 上限，以及技能搜索开启时只列常驻的扩展。
 
 use codeagent_plugin_command_management::{CommandCatalog, CommandConfig};
 use codeagent_plugin_extension_context::{
-    Entry, MAX_LISTING_DESC_CHARS, MIN_LISTING_DESC_CHARS, apply_budget, collect, describe, render,
-    total_budget_chars,
+    Entry, MAX_LISTING_CHARS, MAX_LISTING_DESC_CHARS, apply_budget, collect, describe,
+    listing_budget, render,
 };
 use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig};
-use skill_command_contracts::{CommandCatalogService, SkillCatalogService, SkillState};
+use skill_command_contracts::{
+    CommandCatalogService, SkillCatalogService, SkillSettings, SkillState,
+};
 use std::{fs, path::Path};
 use tempfile::TempDir;
 
@@ -29,14 +32,17 @@ fn command(root: &Path, name: &str, frontmatter: &str) {
     .unwrap();
 }
 
-struct Catalogues {
-    _user: TempDir,
-    _project: TempDir,
-    skills: SkillCatalogService,
-    commands: CommandCatalogService,
+fn catalogues(user: &Path, project: &Path) -> (SkillCatalogService, CommandCatalogService) {
+    let skills = SkillCatalogService::new(
+        SkillCatalog::load(&SkillConfig::new(user.join("skills"), project)).unwrap(),
+    );
+    let commands = CommandCatalogService::new(
+        CommandCatalog::load(&CommandConfig::new(user.join("commands"), project)).unwrap(),
+    );
+    (skills, commands)
 }
 
-fn catalogues() -> Catalogues {
+fn sample() -> (TempDir, TempDir, SkillCatalogService, CommandCatalogService) {
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     skill(
@@ -57,7 +63,12 @@ fn catalogues() -> Catalogues {
     skill(
         &user.path().join("skills"),
         "manual",
-        "description: Called by hand.\ndisable-model-invocation: true\n",
+        "description: Hidden from the model.\ndisable-model-invocation: true\n",
+    );
+    skill(
+        &user.path().join("skills"),
+        "look-dont-touch",
+        "description: Listed, but the model may not call it.\ndisable-model-execution: true\n",
     );
     command(
         &user.path().join("commands"),
@@ -69,50 +80,42 @@ fn catalogues() -> Catalogues {
         "secret",
         "description: Not for the model.\nhide-from-slash-command-tool: true\n",
     );
-    let skills = SkillCatalogService::new(
-        SkillCatalog::load(&SkillConfig::new(
-            user.path().join("skills"),
-            project.path(),
-        ))
-        .unwrap(),
-    );
-    let commands = CommandCatalogService::new(
-        CommandCatalog::load(&CommandConfig::new(
-            user.path().join("commands"),
-            project.path(),
-        ))
-        .unwrap(),
-    );
+    let (skills, commands) = catalogues(user.path(), project.path());
     skills.set_state("brief", SkillState::NameOnly).unwrap();
     skills.set_state("mine", SkillState::UserOnly).unwrap();
-    Catalogues {
-        _user: user,
-        _project: project,
-        skills,
-        commands,
-    }
+    // 技能搜索关闭：这个样例检查的是“哪些可以列出”，与是否常驻无关。
+    skills
+        .apply_settings(&SkillSettings {
+            search_enabled: false,
+            ..SkillSettings::default()
+        })
+        .unwrap();
+    (user, project, skills, commands)
 }
-
-const PLENTY: usize = 100_000;
 
 fn names(entries: &[Entry]) -> Vec<String> {
     entries.iter().map(|entry| entry.name.clone()).collect()
 }
 
 #[test]
-fn only_what_the_model_may_call_is_listed() {
-    let catalogues = catalogues();
-    let entries = collect(
-        Some(&catalogues.skills),
-        Some(&catalogues.commands),
-        None,
-        PLENTY,
+fn only_what_the_model_may_see_is_listed() {
+    let (_user, _project, skills, commands) = sample();
+    let entries = collect(Some(&skills), Some(&commands), None);
+    assert_eq!(
+        names(&entries),
+        ["brief", "deploy", "look-dont-touch", "open"]
     );
-    assert_eq!(names(&entries), ["brief", "deploy", "open"]);
     // A skill in the `name-only` state appears with its name alone.
     let brief = entries.iter().find(|entry| entry.name == "brief").unwrap();
     assert!(brief.name_only);
     assert!(brief.description.is_empty());
+    // Turning off model execution does not hide a skill; it only stops the Skill
+    // tool from loading it for the model.
+    let listed = entries
+        .iter()
+        .find(|entry| entry.name == "look-dont-touch")
+        .unwrap();
+    assert_eq!(listed.description, "Listed, but the model may not call it.");
     let text = render(&entries);
     assert!(text.contains("- `/brief`\n"), "{text}");
     assert!(text.contains("- `/deploy`: Ship it.\n"), "{text}");
@@ -151,54 +154,71 @@ fn a_description_is_capped_and_carries_the_usage_hint() {
 }
 
 #[test]
-fn the_total_budget_is_a_share_of_the_context_window() {
-    assert_eq!(total_budget_chars(200_000, 0.01), 2_000);
-    assert_eq!(total_budget_chars(0, 0.01), 0);
-    // The configured share replaces the default one.
-    assert_eq!(total_budget_chars(200_000, 0.02), 4_000);
-    assert_eq!(total_budget_chars(200_000, 0.0), 2_000);
+fn the_listing_is_capped_at_8000_characters() {
+    assert_eq!(MAX_LISTING_CHARS, 8_000);
+    assert_eq!(listing_budget(), MAX_LISTING_CHARS);
 }
 
 #[test]
-fn descriptions_are_shortened_and_finally_reduced_to_names() {
-    let long = "y".repeat(60);
+fn every_description_gives_up_the_same_number_of_characters() {
     let entry = |description: &str| Entry {
         name: "a".into(),
         description: description.to_owned(),
         bundled: false,
         name_only: false,
     };
-    // Enough budget: descriptions stay as they are.
+    // Within the limit nothing changes.
     let mut entries = vec![entry("Twelve chars"), entry("Another twelve")];
     apply_budget(&mut entries, 100);
     assert_eq!(entries[0].description, "Twelve chars");
 
-    // A smaller budget is shared out and truncates every description: fifty
-    // characters each, forty-nine of the text and the ellipsis.
-    let mut tight = vec![entry(&long), entry(&long)];
-    apply_budget(&mut tight, 100);
-    assert_eq!(tight[0].description.chars().count(), 50);
-    assert!(tight[0].description.ends_with('…'));
-
-    // Less than the minimum per description: names only.
-    let mut starved = vec![entry(&long), entry(&long)];
-    apply_budget(&mut starved, MIN_LISTING_DESC_CHARS * 2 - 1);
-    assert!(starved.iter().all(|entry| entry.description.is_empty()));
-
-    // Bundled entries keep their full description and do not take a share.
-    let mut mixed = vec![
-        Entry {
-            bundled: true,
-            ..entry("A bundled description that is quite long indeed")
-        },
-        entry("Twelve chars"),
-    ];
-    apply_budget(&mut mixed, 200);
+    // Ten characters too many and two descriptions: each gives up five. The
+    // longer one keeps more than the shorter one.
+    let mut over = vec![entry(&"y".repeat(40)), entry(&"z".repeat(30))];
+    apply_budget(&mut over, 60);
+    assert_eq!(over[0].description.chars().count(), 35);
+    assert_eq!(over[1].description.chars().count(), 25);
     assert_eq!(
-        mixed[0].description,
-        "A bundled description that is quite long indeed"
+        over.iter()
+            .map(|e| e.description.chars().count())
+            .sum::<usize>(),
+        60
     );
-    assert_eq!(mixed[1].description, "Twelve chars");
+    assert!(over[0].description.ends_with('…'));
+
+    // An odd excess cannot be split evenly: the total ends up a little below
+    // the limit, never above it.
+    let mut odd = vec![entry(&"y".repeat(10)), entry(&"z".repeat(10))];
+    apply_budget(&mut odd, 15);
+    assert!(
+        odd.iter()
+            .map(|e| e.description.chars().count())
+            .sum::<usize>()
+            <= 15
+    );
+
+    // A description shorter than its share is reduced to the name alone; the
+    // rest of what it owed is shared out again among the others, so the total
+    // still ends within the limit.
+    let mut mixed = vec![
+        entry("Short"),
+        entry(&"y".repeat(40)),
+        entry(&"z".repeat(40)),
+    ];
+    apply_budget(&mut mixed, 60);
+    assert_eq!(mixed[0].description, "");
+    assert_eq!(mixed[1].description.chars().count(), 30);
+    assert_eq!(mixed[2].description.chars().count(), 30);
+
+    // In the extreme case every description is reduced to the name.
+    let mut extreme = vec![entry("Short"), entry(&"y".repeat(40))];
+    apply_budget(&mut extreme, 0);
+    assert!(extreme.iter().all(|entry| entry.description.is_empty()));
+
+    // Entries without a description do not take a share.
+    let mut names_only = vec![entry(""), entry(&"y".repeat(20))];
+    apply_budget(&mut names_only, 10);
+    assert_eq!(names_only[1].description.chars().count(), 10);
 }
 
 #[test]
@@ -215,51 +235,94 @@ fn without_a_registry_a_command_wins_a_name_shared_with_a_skill() {
         "deploy",
         "description: The command.\n",
     );
-    let skills = SkillCatalogService::new(
-        SkillCatalog::load(&SkillConfig::new(
-            user.path().join("skills"),
-            project.path(),
-        ))
-        .unwrap(),
-    );
-    let commands = CommandCatalogService::new(
-        CommandCatalog::load(&CommandConfig::new(
-            user.path().join("commands"),
-            project.path(),
-        ))
-        .unwrap(),
-    );
-    let entries = collect(Some(&skills), Some(&commands), None, PLENTY);
+    let (skills, commands) = catalogues(user.path(), project.path());
+    let entries = collect(Some(&skills), Some(&commands), None);
     assert_eq!(names(&entries), ["deploy"]);
     assert_eq!(entries[0].description, "The command.");
 }
 
 #[test]
-fn a_small_context_window_reduces_the_listing_to_names() {
-    let catalogues = catalogues();
-    let entries = collect(
-        Some(&catalogues.skills),
-        Some(&catalogues.commands),
-        None,
-        total_budget_chars(1_000, 0.01),
+fn with_few_extensions_everything_is_listed_whether_search_is_on_or_off() {
+    let (_user, _project, skills, commands) = sample();
+    let off = collect(Some(&skills), Some(&commands), None);
+    assert_eq!(names(&off), ["brief", "deploy", "look-dont-touch", "open"]);
+
+    // Skill search is on by default. With fewer candidates than the resident
+    // limit, they all stay in the context.
+    skills.apply_settings(&SkillSettings::default()).unwrap();
+    assert!(skills.skill_search_enabled());
+    let on = collect(Some(&skills), Some(&commands), None);
+    assert_eq!(names(&on), ["brief", "deploy", "look-dont-touch", "open"]);
+}
+
+#[test]
+fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
+    let user = TempDir::new().unwrap();
+    let project = TempDir::new().unwrap();
+    let config = TempDir::new().unwrap();
+    for index in 0..35 {
+        skill(
+            &user.path().join("skills"),
+            &format!("s{index:02}"),
+            "description: A skill.\n",
+        );
+    }
+    command(
+        &user.path().join("commands"),
+        "hot-command",
+        "description: Used often.\n",
     );
-    assert!(
-        entries.iter().all(|entry| entry.description.is_empty()),
-        "{entries:?}"
-    );
-    let text = render(&entries);
-    assert!(text.contains("- `/open`\n"), "{text}");
+    // SAFETY: this is the only test in this file that sets the variable.
+    unsafe {
+        std::env::set_var("CODEAGENT3_CONFIG_DIR", config.path());
+    }
+    // The usage record file holds one JSON object per line; see the `usage`
+    // module of `extension-assets`. Two extensions have been used, yesterday.
+    let yesterday = 1_000 * 86_400;
+    let records = ["s34", "s34", "s34", "hot-command"]
+        .map(|name| format!("{{\"skillName\":\"{name}\",\"timestamp\":{yesterday}}}"))
+        .join("\n");
+    fs::write(
+        config.path().join("skill-usage.jsonl"),
+        format!("{records}\n"),
+    )
+    .unwrap();
+    let (skills, commands) = catalogues(user.path(), project.path());
+    let entries = collect(Some(&skills), Some(&commands), None);
+    let listed = names(&entries);
+
+    // Thirty stay: the used ones, then the others by name.
+    assert_eq!(listed.len(), 30, "{listed:?}");
+    assert!(listed.contains(&"s34".to_owned()), "{listed:?}");
+    assert!(listed.contains(&"hot-command".to_owned()), "{listed:?}");
+    // The ones at the end of the alphabet give way.
+    for index in 29..34 {
+        assert!(!listed.contains(&format!("s{index:02}")), "{listed:?}");
+    }
+    // A used skill outranks skills that were never used.
+    assert!(listed.contains(&"s00".to_owned()));
+
+    // The configuration can keep an extension in the context whatever its use.
+    skills
+        .apply_settings(&SkillSettings {
+            always_resident: vec!["s33".to_owned()],
+            ..SkillSettings::default()
+        })
+        .unwrap();
+    let entries = collect(Some(&skills), Some(&commands), None);
+    let listed = names(&entries);
+    assert!(listed.contains(&"s33".to_owned()), "{listed:?}");
+    assert!(listed.contains(&"s34".to_owned()), "{listed:?}");
+    // SAFETY: as above.
+    unsafe {
+        std::env::remove_var("CODEAGENT3_CONFIG_DIR");
+    }
 }
 
 #[test]
 fn the_listing_ends_up_in_the_request_with_descriptions() {
-    let catalogues = catalogues();
-    let entries = collect(
-        Some(&catalogues.skills),
-        Some(&catalogues.commands),
-        None,
-        total_budget_chars(200_000, 0.01),
-    );
+    let (_user, _project, skills, commands) = sample();
+    let entries = collect(Some(&skills), Some(&commands), None);
     let text = render(&entries);
     assert!(text.contains("`/open`: Open to everyone."), "{text}");
     assert!(text.contains("`/deploy`: Ship it."), "{text}");

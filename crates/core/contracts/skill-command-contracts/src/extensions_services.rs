@@ -69,9 +69,10 @@ pub struct SkillSettings {
     pub overrides: BTreeMap<String, SkillState>,
     /// 额外的技能目录（`skills.paths`），作为扩展配置目录这一层来源。
     pub skill_paths: Vec<String>,
-    /// 清单中全部描述的总预算占上下文窗口的比例（`skillBudgetPercent`）。
-    pub budget_percent: f64,
-    /// 是否启用了技能搜索工具（`skillSearchEnabled`）。
+    /// 始终常驻上下文的技能和命令（`alwaysResidentSkills`），不参与评分。
+    pub always_resident: Vec<String>,
+    /// 是否启用了技能搜索工具（`skillSearchEnabled`）。启用后只有常用的技能和
+    /// 命令注入上下文，其余的由模型通过 `skill_search` 查找。默认启用。
     pub search_enabled: bool,
 }
 
@@ -80,8 +81,8 @@ impl Default for SkillSettings {
         Self {
             overrides: BTreeMap::new(),
             skill_paths: Vec::new(),
-            budget_percent: 0.01,
-            search_enabled: false,
+            always_resident: Vec::new(),
+            search_enabled: true,
         }
     }
 }
@@ -99,7 +100,9 @@ fn check_skill(summary: &SkillSummary, caller: Caller) -> Result<(), ExtensionEr
     }
     let allowed = match caller {
         Caller::User => summary.fields.policy.user_invocable,
-        Caller::Model => summary.state.callable_by_model(),
+        // 模型调用要同时满足两个条件：状态允许（`user-only` 的技能不允许），并且
+        // 文件头没有用 `disable-model-execution` 关闭模型的调用。
+        Caller::Model => summary.invocable_by_model(),
     };
     if !allowed {
         return Err(ExtensionError::NotInvocable(name.clone(), caller.as_str()));
@@ -112,8 +115,9 @@ fn check_command(summary: &CommandSummary, caller: Caller) -> Result<(), Extensi
     let allowed = match caller {
         Caller::User => summary.invocable_by_user(),
         // `disable-model-invocation` 只把命令从清单中隐藏；显式从斜杠命令工具中
-        // 隐藏的命令对模型也不可用。
-        Caller::Model => !summary.fields.hide_from_slash_command_tool,
+        // 隐藏的命令，以及用 `disable-model-execution` 关闭了模型调用的命令，
+        // 对模型不可用。
+        Caller::Model => summary.invocable_by_model(),
     };
     if !allowed {
         return Err(ExtensionError::NotInvocable(
@@ -216,12 +220,17 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
     /// 清理中注销它。
     fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
-    /// 清单中全部描述的总预算占上下文窗口的比例。默认 1%。
-    fn listing_budget_percent(&self) -> f64 {
-        0.01
+    /// 从 `candidates`（模型可见的全部技能和命令的名称）中选出常驻上下文的
+    /// 那些：配置中始终常驻的，加上按使用记录评分最高的至多 30 项。只在技能
+    /// 搜索启用时使用。默认实现把全部候选项都视为常驻。
+    fn resident_names(
+        &self,
+        candidates: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, ExtensionError> {
+        Ok(candidates.iter().cloned().collect())
     }
-    /// 是否启用了技能搜索工具。启用后不向模型注入技能清单，模型按需搜索。
-    /// 技能搜索工具由技能模块提供；没有提供时这里是 `false`。
+    /// 是否启用了技能搜索工具。启用后只有常驻的技能和命令注入上下文，其余的
+    /// 由模型按需搜索。
     fn skill_search_enabled(&self) -> bool {
         false
     }
@@ -363,12 +372,15 @@ impl SkillCatalogService {
         self.0.unregister_provider(id);
     }
 
-    /// 清单中全部描述的总预算占上下文窗口的比例。
-    pub fn listing_budget_percent(&self) -> f64 {
-        self.0.listing_budget_percent()
+    /// 常驻上下文的技能和命令的名称。见 [`SkillCatalogBackend::resident_names`]。
+    pub fn resident_names(
+        &self,
+        candidates: &[String],
+    ) -> Result<std::collections::BTreeSet<String>, ExtensionError> {
+        self.0.resident_names(candidates)
     }
 
-    /// 是否启用了技能搜索工具。
+    /// 是否启用了技能搜索工具。见 [`SkillCatalogBackend::skill_search_enabled`]。
     pub fn skill_search_enabled(&self) -> bool {
         self.0.skill_search_enabled()
     }

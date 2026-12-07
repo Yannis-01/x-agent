@@ -22,6 +22,9 @@ use tool_execution_contracts::{
 /// `Skill` 工具在注册表中的来源标签。
 const TOOL_SOURCE: &str = "skill-tool";
 
+/// `skill_search` 工具在注册表中的来源标签。
+const SEARCH_TOOL_SOURCE: &str = "skill-search";
+
 /// 注册所需的宿主侧输入。
 ///
 /// `scope` 是工具挂入的权限 scope，由持有 `ToolAuthority` 的组合根签发；
@@ -115,9 +118,15 @@ pub fn register(
     let tool = Arc::new(SkillTool::new(sources.clone()));
     let (name, description, schema) = tool.schema();
     let definition = build_definition(name, description, schema, tool).map_err(io::Error::other)?;
-    registrations.push(register_definition(runtime, config, definition)?);
-    // 技能搜索启用时再注册 `skill_search`。此时上下文里没有技能清单，
-    // 模型通过它按需发现技能和命令；两种方式互斥。
+    registrations.push(register_definition(
+        runtime,
+        config,
+        TOOL_SOURCE,
+        definition,
+    )?);
+    // 技能搜索启用时再注册 `skill_search`。上下文里只有常驻的扩展，模型通过
+    // 这个工具找到其余的。它有自己的来源标签：工具运行时不允许同一个来源
+    // 注册两个工具。
     if sources
         .skills
         .as_ref()
@@ -127,7 +136,12 @@ pub fn register(
         let (name, description, schema) = tool.schema();
         let definition =
             build_search_definition(name, description, schema, tool).map_err(io::Error::other)?;
-        registrations.push(register_definition(runtime, config, definition)?);
+        registrations.push(register_definition(
+            runtime,
+            config,
+            SEARCH_TOOL_SOURCE,
+            definition,
+        )?);
     }
     Ok(registrations)
 }
@@ -135,9 +149,10 @@ pub fn register(
 fn register_definition(
     runtime: &ToolRuntimeService,
     config: &SkillToolConfig,
+    source: &str,
     definition: ToolDefinition,
 ) -> Result<tool_execution_contracts::ToolRegistration, io::Error> {
-    let source = ToolSourceId::new(TOOL_SOURCE).map_err(io::Error::other)?;
+    let source = ToolSourceId::new(source).map_err(io::Error::other)?;
     let options = ToolRegistrationOptions::new(config.owner.clone(), source);
     runtime
         .register(&config.scope, definition, options)

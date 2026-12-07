@@ -45,12 +45,9 @@ impl Plugin for SkillPlugin {
         let catalog = Arc::new(skill_command_contracts::SkillCatalogService::new(
             SkillCatalog::load(config)?,
         ));
-        context
-            .provide(catalog.clone())
-            .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
         // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
-        // 额外的技能目录、清单的预算比例和技能搜索的开关。配置变化后重新读取。
+        // 额外的技能目录、始终常驻的名单和技能搜索的开关。配置变化后重新读取。
         if let Some(provider) = self.apply_settings(&context, &catalog).await {
             let listener_catalog = catalog.clone();
             context
@@ -67,6 +64,12 @@ impl Plugin for SkillPlugin {
                 )
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
         }
+
+        // 配置应用之后再发布目录：Skill 工具的插件在目录发布后立即读取技能
+        // 搜索的开关，决定是否注册 `skill_search` 工具，此时开关必须已经就绪。
+        context
+            .provide(catalog.clone())
+            .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
         // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。

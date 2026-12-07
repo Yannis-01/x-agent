@@ -70,7 +70,9 @@ pub fn describe() -> String {
     String::from(
         "Load a skill or prompt command by name and follow its instructions. \
          Pass the exact name as it appears in the list of available extensions \
-         in the conversation context.",
+         in the conversation context, or as returned by the skill_search tool. \
+         That list only holds the frequently used extensions; call skill_search \
+         to find any other skill or command by task keywords first.",
     )
 }
 
@@ -291,11 +293,15 @@ impl SkillSearchTool {
     }
 
     /// The documents the model can search right now.
+    ///
+    /// Every extension the model may call is searchable, whether or not it is
+    /// part of the context listing: the listing only holds the frequently used
+    /// ones, and the others are found through this search.
     fn documents(&self) -> Vec<Document> {
         let mut documents = Vec::new();
         if let Some(commands) = &self.sources.commands {
             for command in commands.list().unwrap_or_default() {
-                if !command.listed_for_model() {
+                if !command.invocable_by_model() {
                     continue;
                 }
                 let skill_wins = self.sources.registry.as_ref().is_some_and(|registry| {
@@ -312,7 +318,7 @@ impl SkillSearchTool {
         }
         if let Some(skills) = &self.sources.skills {
             for skill in skills.list().unwrap_or_default() {
-                if !skill.listed_for_model() {
+                if !skill.invocable_by_model() {
                     continue;
                 }
                 // Without a registry a command wins a shared name, so a skill that

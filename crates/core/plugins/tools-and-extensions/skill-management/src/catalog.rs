@@ -286,13 +286,33 @@ impl StateStore {
 /// 见 [`ExtensionScope`]），再按 Provider 的 `priority()`，最后按注册顺序。
 /// Provider 列表按该键排序，因此第一个认识某名称的 Provider 即为胜出者。
 /// 来自配置模块的设置。与可见性覆盖有关的部分保存在 [`StateStore`] 中。
-#[derive(Default)]
 struct SettingsState {
-    budget_percent: f64,
+    /// 配置中始终常驻上下文的技能和命令（`alwaysResidentSkills`）。
+    always_resident: Vec<String>,
+    /// 是否启用技能搜索。设计的默认值是启用。
     search_enabled: bool,
     /// 由配置项 `skills.paths` 登记的额外来源，重新应用配置时先注销它们。
     path_providers: Vec<ExtensionProviderId>,
+    /// 上一次算出的常驻名单和计算的时刻。
+    resident: Option<(std::time::Instant, ResidentNames)>,
 }
+
+impl Default for SettingsState {
+    fn default() -> Self {
+        Self {
+            always_resident: Vec::new(),
+            search_enabled: true,
+            path_providers: Vec::new(),
+            resident: None,
+        }
+    }
+}
+
+/// 常驻上下文的技能和命令的名称。
+type ResidentNames = std::collections::BTreeSet<String>;
+
+/// 常驻名单重新计算的有效期。使用记录只在使用时追加，不需要每次请求都重新统计。
+const RESIDENT_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
 
 pub struct SkillCatalog {
     providers: Mutex<Vec<RegisteredSkillProvider>>,
@@ -643,8 +663,8 @@ impl SkillCatalogBackend for SkillCatalog {
         SkillCatalog::apply_settings(self, settings)
     }
 
-    fn listing_budget_percent(&self) -> f64 {
-        SkillCatalog::listing_budget_percent(self)
+    fn resident_names(&self, candidates: &[String]) -> Result<ResidentNames, ExtensionError> {
+        SkillCatalog::resident_names(self, candidates)
     }
 
     fn skill_search_enabled(&self) -> bool {
@@ -658,7 +678,7 @@ impl SkillCatalog {
     /// - 可见性覆盖优先于状态文件中保存的状态；
     /// - `skills.paths` 中的每个目录成为一个扩展配置目录的来源，重新应用时
     ///   先注销上一轮登记的来源；
-    /// - 清单的预算比例和技能搜索的开关供上下文插件读取。
+    /// - 始终常驻的名单和技能搜索的开关供上下文插件读取。
     pub fn apply_settings(&self, settings: &SkillSettings) -> Result<(), ExtensionError> {
         let mut states = self
             .states
@@ -671,8 +691,9 @@ impl SkillCatalog {
             .settings
             .lock()
             .map_err(|_| ExtensionError::Unavailable("skill settings lock is poisoned".into()))?;
-        current.budget_percent = settings.budget_percent;
+        current.always_resident = settings.always_resident.clone();
         current.search_enabled = settings.search_enabled;
+        current.resident = None;
         for id in current.path_providers.drain(..) {
             SkillCatalog::unregister_provider(self, id);
         }
@@ -685,22 +706,52 @@ impl SkillCatalog {
         Ok(())
     }
 
-    /// 清单中描述的总预算占上下文窗口的比例。
-    pub fn listing_budget_percent(&self) -> f64 {
-        self.settings
-            .lock()
-            .map(|settings| settings.budget_percent)
-            .ok()
-            .filter(|percent| *percent > 0.0)
-            .unwrap_or(0.01)
-    }
-
     /// 是否启用了技能搜索工具。
     pub fn skill_search_enabled(&self) -> bool {
         self.settings
             .lock()
             .map(|settings| settings.search_enabled)
-            .unwrap_or(false)
+            .unwrap_or(true)
+    }
+
+    /// 从模型可见的全部技能和命令中选出常驻上下文的那些。
+    ///
+    /// 配置中始终常驻的名称一定在其中。其余的按使用记录评分：得分是
+    /// `0.6 × log2(使用次数 + 1) + 0.4 × 0.5^(距上次使用的天数 / 7)`，取得分
+    /// 最高的至多 30 项；得分相同按名称排序。
+    ///
+    /// 评分要读取使用记录文件。结果缓存一分钟，配置变化时立即失效。读取失败
+    /// 或没有记录文件时，按“从未使用”评分。
+    pub fn resident_names(&self, candidates: &[String]) -> Result<ResidentNames, ExtensionError> {
+        let current = self
+            .settings
+            .lock()
+            .map_err(|_| ExtensionError::Unavailable("skill settings lock is poisoned".into()))?;
+        if let Some((computed_at, names)) = &current.resident
+            && computed_at.elapsed() < RESIDENT_CACHE_TTL
+        {
+            return Ok(names.clone());
+        }
+        let always_resident = current.always_resident.clone();
+        // 读取文件在锁外进行，不阻塞其他读取设置的调用方。
+        drop(current);
+
+        use codeagent_extension_assets::usage;
+        let stats = usage::read_usage_stats(&usage::config_dir()).unwrap_or_default();
+        let names = usage::resident_names(
+            candidates,
+            &stats,
+            &always_resident,
+            usage::unix_now(),
+            usage::RESIDENT_LIMIT,
+        );
+
+        let mut current = self
+            .settings
+            .lock()
+            .map_err(|_| ExtensionError::Unavailable("skill settings lock is poisoned".into()))?;
+        current.resident = Some((std::time::Instant::now(), names.clone()));
+        Ok(names)
     }
 }
 

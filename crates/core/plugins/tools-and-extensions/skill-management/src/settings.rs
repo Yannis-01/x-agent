@@ -8,8 +8,11 @@
 //! - `skillOverrides`：每个技能的可见性状态，`技能名` 对应 `on`、`name-only`、
 //!   `user-only` 或 `off`。它优先于状态文件中保存的状态。
 //! - `skills.paths`：额外的技能目录，作用域是扩展配置目录。
-//! - `skillBudgetPercent`：清单中描述的总预算占上下文窗口的比例。
-//! - `skillSearchEnabled`：是否启用技能搜索工具。启用后不向模型注入技能清单。
+//! - `skillSearchEnabled`：是否启用技能搜索。启用后，只有按使用记录评分最高的
+//!   30 项（见 `extension-assets` 的 `usage` 模块）注入上下文，其余的由模型通过
+//!   `skill_search` 工具查找。关闭后全部注入，总长度超过上限时截断描述。
+//!   默认启用。
+//! - `alwaysResidentSkills`：始终注入上下文的技能和命令，不参与评分。
 //!
 //! TODO(配置模块)：配置按工作目录分层（用户级、项目级、本地级）。这里在
 //! 挂载时按进程的工作目录读取一次，配置变化时重新读取；按每个请求的工作
@@ -35,8 +38,8 @@ pub fn skill_field_registration() -> Registration {
             // 技能名到状态的映射，键不是固定的，所以是开放的对象。
             FieldSpec::object("skillOverrides").open(),
             FieldSpec::object("skills").properties([FieldSpec::array("paths")]),
-            FieldSpec::number("skillBudgetPercent"),
             FieldSpec::boolean("skillSearchEnabled"),
+            FieldSpec::array("alwaysResidentSkills"),
         ],
     )
 }
@@ -72,12 +75,17 @@ pub fn settings_from_effective(effective: &serde_json::Value) -> SkillSettings {
             .map(str::to_owned)
             .collect();
     }
-    if let Some(percent) = effective
-        .get("skillBudgetPercent")
-        .and_then(|value| value.as_f64())
-        && (0.0..=1.0).contains(&percent)
+    if let Some(names) = effective
+        .get("alwaysResidentSkills")
+        .and_then(|value| value.as_array())
     {
-        settings.budget_percent = percent;
+        settings.always_resident = names
+            .iter()
+            .filter_map(|name| name.as_str())
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned)
+            .collect();
     }
     settings.search_enabled = effective
         .get("skillSearchEnabled")

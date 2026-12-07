@@ -420,3 +420,95 @@ fn a_command_that_fails_to_load_is_never_replaced_by_a_same_named_skill() {
     write_skill(&skills_dir, "plain", "PLAIN", "another skill");
     assert_eq!(text(&call(&tool, "plain").unwrap()), "PLAIN");
 }
+
+/// Writes a skill whose frontmatter carries the given extra fields.
+fn write_skill_with(root: &Path, name: &str, fields: &str, body: &str, description: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n{fields}---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_two_model_switches_hide_and_stop_independently() {
+    isolate_usage_dir();
+    // `disable-model-execution` (A) stops the model from calling a skill;
+    // `disable-model-invocation` (B) keeps it out of the context listing.
+    let dir = TempDir::new().unwrap();
+    let skills_dir = dir.path().join("skills");
+    fs::create_dir_all(&skills_dir).unwrap();
+    write_skill_with(
+        &skills_dir,
+        "locked",
+        "disable-model-execution: true\n",
+        "Locked body.",
+        "d",
+    );
+    write_skill_with(
+        &skills_dir,
+        "hidden",
+        "disable-model-invocation: true\n",
+        "Hidden body.",
+        "d",
+    );
+    write_skill_with(&skills_dir, "plain", "", "Plain body.", "d");
+    let catalog = SkillCatalogService::new(SkillCatalog::new(None));
+    let _handle = catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
+    let sources = Sources {
+        skills: Some(catalog.clone()),
+        commands: None,
+        registry: None,
+    };
+    let summary = |name: &str| {
+        catalog
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .unwrap()
+    };
+
+    // A skill that is often used stays in the context; one that is not has
+    // B set for it by the system, and a `user-only` skill has both set.
+    assert!(summary("plain").listed_for_model());
+    assert!(summary("plain").invocable_by_model());
+    // A on, B off: listed, but the model cannot load it.
+    assert!(summary("locked").listed_for_model());
+    assert!(!summary("locked").invocable_by_model());
+    // A off, B on: not listed, but the model can load it once it knows the name.
+    assert!(!summary("hidden").listed_for_model());
+    assert!(summary("hidden").invocable_by_model());
+
+    let tool = SkillTool::new(sources.clone());
+    let err = call(&tool, "locked").unwrap_err();
+    assert!(
+        matches!(err, ToolRuntimeError::Execution { ref detail } if detail.contains("locked is not available to the model")),
+        "{err:?}"
+    );
+    assert_eq!(text(&call(&tool, "hidden").unwrap()), "Hidden body.");
+    assert_eq!(text(&call(&tool, "plain").unwrap()), "Plain body.");
+
+    // A `user-only` skill has both switches on.
+    catalog
+        .set_state("plain", skill_command_contracts::SkillState::UserOnly)
+        .unwrap();
+    assert!(!summary("plain").listed_for_model());
+    assert!(!summary("plain").invocable_by_model());
+    assert!(call(&tool, "plain").is_err());
+    // The user may still call it.
+    assert!(summary("plain").invocable_by_user());
+
+    // Search covers what the model may call, listed or not.
+    let search = SkillSearchTool::new(sources);
+    let hidden = search
+        .execute(&serde_json::json!({ "query": "select:hidden" }))
+        .unwrap();
+    assert!(hidden.contains("- hidden: d"), "{hidden}");
+    let locked = search
+        .execute(&serde_json::json!({ "query": "select:locked" }))
+        .unwrap();
+    assert_eq!(locked, "No matching skills found.");
+}
