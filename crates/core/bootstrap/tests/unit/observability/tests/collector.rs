@@ -131,7 +131,12 @@ async fn explicit_opt_in_exports_three_signals_to_loopback_collector() {
         .unwrap()
         .unwrap();
     tracing::subscriber::with_default(
-        subscriber(Some(&providers), std::io::sink, std::io::sink),
+        subscriber(
+            Some(&providers),
+            std::io::sink,
+            std::io::sink,
+            std::io::sink,
+        ),
         || {
             tracing::warn!(detail = "sensitive-marker", "untrusted_detail");
             tracing::error!(target: LOCAL_SECURITY_TARGET, severity = "P0", "fixture emergency");
