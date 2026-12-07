@@ -169,6 +169,7 @@ mod recovery_evidence;
 mod session_branch;
 pub use recovery_evidence::RecoveryEvidence;
 mod model_selection_port;
+pub use model_selection_storage::sqlite::ModelWorkspaceMatch;
 mod session_catalog;
 mod session_create;
 mod session_deletion;

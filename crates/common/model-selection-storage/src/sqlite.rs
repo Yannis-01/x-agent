@@ -22,32 +22,52 @@ pub fn model_session_scope(
     .optional()
 }
 
-/// Resolves a workspace scope and root path when the filters identify exactly one visible workspace.
+/// Result of resolving a workspace visible to the caller.
+pub enum ModelWorkspaceMatch {
+    /// No visible workspace matches the selector.
+    Missing,
+    /// A single workspace matched, with its model scope and registered root path.
+    Unique(ModelRouteScope, String),
+    /// Multiple visible workspaces matched at the highest priority.
+    Ambiguous,
+}
+
+/// Resolves the exact directory first, then its canonical path if needed.
+/// Multiple matches at the selected priority are ambiguous.
 pub fn model_workspace_scope(
     db: &Connection,
     scope: TurnAdmissionScope<'_>,
     workspace_id: Option<&str>,
     directory: Option<&str>,
-) -> rusqlite::Result<Option<(ModelRouteScope, String)>> {
+    canonical_directory: Option<&str>,
+) -> rusqlite::Result<ModelWorkspaceMatch> {
     if workspace_id.is_none() && directory.is_none() {
-        return Ok(None);
+        return Ok(ModelWorkspaceMatch::Missing);
     }
     let mut statement = db.prepare(
         "SELECT owner_id, workspace_id, root_path FROM workspaces
          WHERE (?1 IS NULL OR owner_id = ?1)
            AND (?2 IS NULL OR workspace_id = ?2)
-           AND (?3 IS NULL OR root_path = ?3)
+           AND (?3 IS NULL OR root_path = ?3 OR root_path = ?4)
+         ORDER BY (root_path = ?3) DESC
          LIMIT 2",
     )?;
     let mut matches = statement.query_map(
-        params![owner(scope), workspace_id, directory],
+        params![owner(scope), workspace_id, directory, canonical_directory],
         decode_model_scope,
     )?;
-    let first = matches.next().transpose()?;
-    if matches.next().transpose()?.is_some() {
-        return Ok(None);
-    }
-    Ok(first)
+    let Some((scope, root)) = matches.next().transpose()? else {
+        return Ok(ModelWorkspaceMatch::Missing);
+    };
+    let ambiguous = matches
+        .next()
+        .transpose()?
+        .is_some_and(|(_, other_root)| directory.is_none() || root == other_root);
+    Ok(if ambiguous {
+        ModelWorkspaceMatch::Ambiguous
+    } else {
+        ModelWorkspaceMatch::Unique(scope, root)
+    })
 }
 
 /// Checks whether the filters match a visible workspace. An unscoped request is visible.

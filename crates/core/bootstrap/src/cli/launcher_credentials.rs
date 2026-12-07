@@ -142,6 +142,10 @@ impl LauncherCredentials {
         Ok(())
     }
 
+    pub(super) fn device_id(&self) -> &str {
+        &self.device_id
+    }
+
     #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
     pub(super) fn publish_initial(&self) -> io::Result<()> {
         self.issue(|address, token, expiry| match self.purpose {

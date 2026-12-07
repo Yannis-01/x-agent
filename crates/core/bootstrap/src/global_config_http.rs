@@ -1,0 +1,139 @@
+//! Global settings projection for the local desktop client.
+
+use crate::{
+    ErrorResponse, RequestIdentity, ServerState,
+    device_credentials::TokenScope,
+    model_http::{ModelHttpError, identify_other_scope},
+    write_json::WriteJson,
+};
+use axum::{
+    Json,
+    extract::State,
+    http::{HeaderMap, StatusCode, header},
+    response::{IntoResponse, Response},
+};
+use core_contracts::ModelRef;
+use core_wire::responses::config::ConfigInfo;
+use model_access_contracts::ModelSelectionBackend;
+use serde::Deserialize;
+use serde_json::Value;
+
+pub(crate) const PATH: &str = "/api/v2/global/config";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ModelPatch {
+    model: String,
+}
+
+pub(crate) async fn get(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+    respond(state, &headers, TokenScope::Read, None).await
+}
+
+pub(crate) async fn patch(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    WriteJson(patch): WriteJson<ModelPatch>,
+) -> Response {
+    respond(state, &headers, TokenScope::Write, Some(patch)).await
+}
+
+async fn respond(
+    state: ServerState,
+    headers: &HeaderMap,
+    scope: TokenScope,
+    patch: Option<ModelPatch>,
+) -> Response {
+    let identity = state.identify(headers, scope).filter(|identity| {
+        (state.auth_token.is_some() && matches!(identity, RequestIdentity::Launcher))
+            || state.is_native_resident_client(identity, headers)
+    });
+    let Some(identity) = identity else {
+        if identify_other_scope(&state, headers).is_some()
+            && (state.devices.is_some() || state.auth_token.is_some())
+        {
+            return (
+                StatusCode::FORBIDDEN,
+                Json(
+                    ErrorResponse::new(
+                        "auth.scope_insufficient",
+                        "local launcher or resident authorization is required",
+                        false,
+                    )
+                    .with_status(StatusCode::FORBIDDEN),
+                ),
+            )
+                .into_response();
+        }
+        return ModelHttpError::Unauthorized.into_response();
+    };
+
+    match config(state, identity, patch).await {
+        Ok(config) => ([(header::CACHE_CONTROL, "no-store")], Json(config)).into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn config(
+    state: ServerState,
+    identity: RequestIdentity,
+    patch: Option<ModelPatch>,
+) -> Result<ConfigInfo, ModelHttpError> {
+    let write_receipt = patch.is_some();
+    let patch = patch.map(parse_patch).transpose()?;
+    let settings = state
+        .global_settings
+        .as_ref()
+        .ok_or(ModelHttpError::Unavailable)?;
+    let public = settings
+        .call_async(|service, _| async move { service.read().await })
+        .await
+        .map_err(|_| ModelHttpError::Unavailable)?
+        .map_err(|_| ModelHttpError::Unavailable)?;
+    let mut view = serde_json::to_value(public).map_err(|_| ModelHttpError::Unavailable)?;
+    // Only the model selector owns these values. Old settings files can still contain both keys.
+    if let Value::Object(fields) = &mut view {
+        fields.remove("model");
+        fields.remove("provider");
+    }
+    let mut view: ConfigInfo =
+        serde_json::from_value(view).map_err(|_| ModelHttpError::Unavailable)?;
+    let preference = tokio::task::spawn_blocking(move || match (patch, state.model_selector()) {
+        (Some(model), Some(selector)) => {
+            selector.set_default(identity.admission_scope(), model.as_ref())?;
+            Ok::<_, ModelHttpError>(model)
+        }
+        (Some(_), None) => Err(ModelHttpError::Unavailable),
+        (None, Some(selector)) => Ok(selector.default_preference(identity.admission_scope())?),
+        (None, None) => Ok(None),
+    })
+    .await
+    .map_err(|_| ModelHttpError::Unavailable)??;
+    if let Some(model) = preference {
+        // The desktop picker decodes the write receipt as provider/model. Its read path also
+        // accepts distinct fields, which carry the unmodified model ID.
+        if write_receipt {
+            view.model = Some(format!("{}/{}", model.provider_id, model.model_id));
+        } else {
+            view.provider = Some(model.provider_id);
+            view.model = Some(model.model_id);
+        }
+    }
+    Ok(view)
+}
+
+fn parse_patch(patch: ModelPatch) -> Result<Option<ModelRef>, ModelHttpError> {
+    if patch.model.is_empty() {
+        return Ok(None);
+    }
+    if let Some((provider, model)) = patch.model.split_once('/')
+        && !provider.is_empty()
+        && !model.is_empty()
+    {
+        return Ok(Some(ModelRef {
+            provider_id: provider.to_owned(),
+            model_id: model.to_owned(),
+        }));
+    }
+    Err(ModelHttpError::InvalidModelReference)
+}
