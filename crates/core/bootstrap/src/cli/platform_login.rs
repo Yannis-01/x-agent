@@ -60,6 +60,7 @@ pub(super) async fn register(
 ) -> io::Result<()> {
     let id = PluginId::from(PLATFORM_LOGIN_GROUP_ID);
     let host = PlatformLoginHost {
+        loader: runtime.plugin_host().await?,
         extension,
         active: interruption.active.clone(),
     };
@@ -80,6 +81,7 @@ pub(super) async fn register(
 }
 
 struct PlatformLoginHost {
+    loader: codeagent_plugin_plugin_framework::BuiltinPluginHost,
     extension: PlatformLoginExtension,
     active: Arc<AtomicBool>,
 }
@@ -133,6 +135,7 @@ impl LoginCommandHost for PlatformLoginHost {
         }
         let commands = PlatformLoginCommandBinding::default();
         let mount = mount_platform_login(
+            self.loader.clone(),
             root,
             &data_dir,
             lock,

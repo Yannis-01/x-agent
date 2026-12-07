@@ -119,7 +119,9 @@ struct StartupLogin<'a> {
 
 impl StartupLogin<'_> {
     async fn mount(self, service: &mut LocalService) -> io::Result<()> {
+        let loader = service.runtime.plugin_host().await?;
         let mount = mount_platform_login(
+            loader,
             &service.runtime.context(),
             &service.data_dir,
             service.instance_lock.clone(),

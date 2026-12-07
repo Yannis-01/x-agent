@@ -8,6 +8,7 @@ use std::{io, sync::Arc};
 
 mod loader;
 use loader::BuiltinLoader;
+pub use loader::BuiltinLoader as BuiltinPluginHost;
 
 pub struct BuiltinRuntime {
     runtime: Runtime,
@@ -64,6 +65,12 @@ impl BuiltinRuntime {
             self.loader = Some(BuiltinLoader::prelinked(&self.runtime.context()).await?);
         }
         Ok(())
+    }
+
+    /// Share the existing Loader with trusted adapters that own auxiliary entries.
+    pub async fn plugin_host(&mut self) -> io::Result<BuiltinPluginHost> {
+        self.ensure_loader().await?;
+        Ok(self.loader.as_ref().unwrap().clone())
     }
 
     pub fn bind_primitives(

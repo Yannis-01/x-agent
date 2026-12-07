@@ -211,15 +211,17 @@ async fn health_observer_tracks_pending_active_and_retired_fibers_by_mount() {
 async fn failed_initial_mount_is_reported_and_rolled_back_before_retry() {
     let mut runtime = BuiltinRuntime::new();
     let id = PluginId::from("counter");
+    let error = runtime
+        .mount(
+            id.clone(),
+            PublishCounter,
+            (Arc::new(Counter::new(0)), true),
+        )
+        .await
+        .unwrap_err();
     assert!(
-        runtime
-            .mount(
-                id.clone(),
-                PublishCounter,
-                (Arc::new(Counter::new(0)), true)
-            )
-            .await
-            .is_err()
+        error.to_string().contains("测试发布后 apply 失败"),
+        "{error}"
     );
     assert!(runtime.service::<Counter>().is_err());
     assert_eq!(runtime.settled_state(&id).await.unwrap(), None);
@@ -426,4 +428,85 @@ async fn retiring_a_builtin_releases_its_host_inputs_and_remount_uses_fresh_inpu
         .unwrap();
     assert_eq!(runtime.service::<Counter>().unwrap().value(), 9);
     runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn auxiliary_host_shares_the_tree_and_cannot_outlive_runtime_shutdown() {
+    use cordis_plugin_sdk::{PreparedPlugin, loader::TreeLoader};
+    let mut runtime = BuiltinRuntime::new();
+    let host = runtime.plugin_host().await.unwrap();
+    let inputs = Arc::new(Counter::new(5));
+    let weak = Arc::downgrade(&inputs);
+    host.install(
+        "auxiliary",
+        PreparedPlugin::prepare(PublishCounter, (inputs, false)).unwrap(),
+    )
+    .await
+    .unwrap();
+    let context = runtime.context();
+    let tree = context
+        .get::<TreeLoader>()
+        .unwrap()
+        .call(|tree, _| tree.clone())
+        .unwrap();
+    assert!(tree.store("auxiliary").is_some());
+    assert_eq!(runtime.service::<Counter>().unwrap().value(), 5);
+    runtime.shutdown().await.unwrap();
+    assert!(weak.upgrade().is_none());
+    assert!(context.get::<Counter>().is_err());
+    assert!(
+        host.install(
+            "late",
+            PreparedPlugin::prepare(PublishCounter, (Arc::new(Counter::new(6)), false),).unwrap()
+        )
+        .await
+        .is_err()
+    );
+    host.remove("auxiliary").await.unwrap();
+}
+
+struct PendingStartup;
+impl Plugin for PendingStartup {
+    type Config = Arc<tokio::sync::Notify>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = Infallible;
+    fn name(&self) -> &str {
+        "test.pending-startup"
+    }
+    fn prepare(&self, input: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(input)
+    }
+    async fn apply(&self, _: PluginRunContext, entered: &Self::Input) -> Result<(), Infallible> {
+        entered.notify_one();
+        std::future::pending().await
+    }
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_an_abandoned_auxiliary_install_before_waiting_for_the_lock() {
+    use cordis_plugin_sdk::PreparedPlugin;
+    let mut runtime = BuiltinRuntime::new();
+    let host = runtime.plugin_host().await.unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let weak = Arc::downgrade(&entered);
+    let installer = tokio::spawn({
+        let host = host.clone();
+        let prepared = PreparedPlugin::prepare(PendingStartup, entered.clone()).unwrap();
+        async move { host.install("pending", prepared).await }
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(2), entered.notified())
+        .await
+        .unwrap();
+    installer.abort();
+    assert!(installer.await.unwrap_err().is_cancelled());
+    drop(entered);
+    tokio::time::timeout(std::time::Duration::from_secs(2), runtime.shutdown())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "cancelled install inputs must not outlive the host"
+    );
 }
