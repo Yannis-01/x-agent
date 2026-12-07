@@ -1,4 +1,7 @@
-use crate::{ChatResponse, EmbeddedError, PATH, Usage};
+use crate::{
+    ChatResponse, EmbeddedError, PATH, Usage,
+    streaming::{Choice, Chunk as SseChunk},
+};
 use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
@@ -265,49 +268,6 @@ fn finish_reply(
     })
 }
 
-#[derive(Deserialize)]
-struct StreamFrame {
-    id: Option<String>,
-    model: Option<String>,
-    #[serde(default)]
-    choices: Vec<StreamChoice>,
-    usage: Option<Usage>,
-    error: Option<EmbeddedError>,
-}
-
-#[derive(Deserialize)]
-struct StreamChoice {
-    index: u32,
-    delta: StreamDelta,
-    finish_reason: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct StreamDelta {
-    role: Option<String>,
-    content: Option<String>,
-    #[serde(alias = "reasoning")]
-    reasoning_content: Option<String>,
-    #[serde(default)]
-    tool_calls: Option<Vec<StreamTool>>,
-    function_call: Option<serde::de::IgnoredAny>,
-}
-
-#[derive(Deserialize)]
-struct StreamTool {
-    index: u32,
-    id: Option<String>,
-    #[serde(rename = "type")]
-    kind: Option<String>,
-    function: Option<StreamFunction>,
-}
-
-#[derive(Default, Deserialize)]
-struct StreamFunction {
-    name: Option<String>,
-    arguments: Option<String>,
-}
-
 #[derive(Default)]
 struct ToolFragments {
     id: String,
@@ -355,7 +315,7 @@ fn decode_stream(frames: FrameStream, context: &DecodeContext) -> AdapterChunkSt
             if frame.data.as_slice() == b"[DONE]" {
                 break fragments.finish();
             }
-            let frame: StreamFrame = match serde_json::from_slice(&frame.data) {
+            let frame: SseChunk = match serde_json::from_slice(&frame.data) {
                 Ok(frame) => frame,
                 Err(_) => break Err(protocol_failure(ErrorCategory::Validation)),
             };
@@ -396,7 +356,7 @@ fn truncated() -> ModelFailure {
 impl ReplyFragments {
     fn accept(
         &mut self,
-        mut choices: Vec<StreamChoice>,
+        mut choices: Vec<Choice>,
         usage: Option<Usage>,
     ) -> Result<Vec<Chunk>, ErrorCategory> {
         if usage.is_some() {

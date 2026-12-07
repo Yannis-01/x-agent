@@ -16,43 +16,45 @@ const MAX_MODEL_TEXT_BYTES: usize = 1024 * 1024;
 const CONTENT_BLOCK_INDEX: u32 = 0;
 
 #[derive(Deserialize)]
-struct Chunk {
-    id: Option<String>,
-    model: Option<String>,
+pub(super) struct Chunk {
+    pub(super) id: Option<String>,
+    pub(super) model: Option<String>,
     #[serde(default)]
-    choices: Vec<Choice>,
-    usage: Option<Usage>,
-    error: Option<EmbeddedError>,
+    pub(super) choices: Vec<Choice>,
+    pub(super) usage: Option<Usage>,
+    pub(super) error: Option<EmbeddedError>,
 }
 
 #[derive(Deserialize)]
-struct Choice {
-    index: u32,
-    delta: Delta,
-    finish_reason: Option<String>,
+pub(super) struct Choice {
+    pub(super) index: u32,
+    pub(super) delta: Delta,
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Delta {
-    role: Option<String>,
-    content: Option<String>,
-    tool_calls: Option<Vec<ToolDelta>>,
-    function_call: Option<IgnoredAny>,
+pub(super) struct Delta {
+    pub(super) role: Option<String>,
+    pub(super) content: Option<String>,
+    #[serde(alias = "reasoning")]
+    pub(super) reasoning_content: Option<String>,
+    pub(super) tool_calls: Option<Vec<ToolDelta>>,
+    pub(super) function_call: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
-struct ToolDelta {
-    index: u32,
-    id: Option<String>,
+pub(super) struct ToolDelta {
+    pub(super) index: u32,
+    pub(super) id: Option<String>,
     #[serde(rename = "type")]
-    kind: Option<String>,
-    function: Option<FunctionDelta>,
+    pub(super) kind: Option<String>,
+    pub(super) function: Option<FunctionDelta>,
 }
 
-#[derive(Deserialize)]
-struct FunctionDelta {
-    name: Option<String>,
-    arguments: Option<String>,
+#[derive(Default, Deserialize)]
+pub(super) struct FunctionDelta {
+    pub(super) name: Option<String>,
+    pub(super) arguments: Option<String>,
 }
 
 #[derive(Default)]

@@ -1350,7 +1350,7 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
                     assert_eq!(user["content"], "run echo");
                     (
                         json!({"role":"assistant","content":"working","reasoning_content":"check input","tool_calls":[{"index":0,"id":"call-1","type":"function",
-                    "function":{"name":"echo","arguments":"{\"command\":\"echo hello\"}"}}]}),
+                    "function":{"name":"echo","arguments":"{\"command\":\""}}]}),
                         "tool_calls",
                     )
                 }
@@ -1370,6 +1370,11 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
                     json!({"choices":[{"index":0,"delta":message}]}).to_string()
                 ));
                 if finish == "tool_calls" {
+                    yield Ok(Event::default().data(json!({
+                        "choices":[{"index":0,"delta":{"content":" now","tool_calls":[
+                            {"index":0,"function":{"arguments":"echo hello\"}"}}
+                        ]}}]
+                    }).to_string()));
                     upstream_gate.notified().await;
                 }
                 yield Ok(Event::default().data(json!({
@@ -1467,7 +1472,15 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
-        Chunk::ToolCallDelta { .. }
+        Chunk::ToolCallDelta { block_index: 2, delta } if delta.partial_json == r#"{"command":""#
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::TextDelta { block_index: 0, text } if text == " now"
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::ToolCallDelta { block_index: 2, delta } if delta.partial_json == r#"echo hello"}"#
     ));
     release_terminal.notify_one();
     let mut completed_tool = false;
