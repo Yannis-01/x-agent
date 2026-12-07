@@ -163,6 +163,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 
 - 中止被拒绝、重复中止、运行已结束这三种情况状态不变，不发事件。
 - 事件在状态锁释放之后发出。没有宿主运行上下文时不发出，与现有阶段事件一致。
+- 状态迁移在控制锁内按发生顺序登记，锁外按登记顺序派发，同一时刻只有一个任务派发。因此通知顺序与状态更新顺序一致，与哪个任务调用 `abort`、运行何时开始或结束无关。
 - Idle → Running 在 `LoopStart` 之前发出。句柄在结算报告时回到 Idle，此时还不发通知；通知排在 `LoopEnd` 之后。
 - 现有的 `LoopStageEvent` 不变。
 
@@ -259,7 +260,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 ### 实现后补充的已知事项
 
 - 实例被销毁（`dispose`）和插件代次退役也走“中止当前运行”的同一条路径，所以这两种情况同样会在会话里写入终止说明，`agentInterrupted` 的值也是 `user`。运行结果记为“被中断”是原有行为，终止说明沿用同一个判定。需要区分来源时，应给中止带上来源（见后续设计）。
-- 中止被接受时的状态通知由调用 `abort` 的任务发出，回到 Idle 的通知由运行任务发出，两者都不在状态锁内。如果运行恰好在“状态改为 Interrupting”和“发出通知”之间结束，监听器可能先收到 Interrupting → Idle、后收到 Running → Interrupting。句柄状态本身仍然正确，只影响这两个通知的先后。循环如果在两者之间就结束，运行报告不会是“被中断”，但工具结果已按取消补写，终止说明也已写入。这是原有的竞态，本次新增的可见不一致只有终止说明这一处。
+- 状态通知按状态迁移的登记顺序派发：迁移在控制锁内入队，锁外由单个任务依次发出。中止被接受时的迁移由调用 `abort` 的任务登记，回到 Idle 的迁移由运行任务在 `LoopEnd` 之后登记，所以监听器总是依次收到 Running → Interrupting、Interrupting → Idle，不会停留在 Interrupting。循环如果在“状态改为 Interrupting”和运行结束之间就结束，运行报告不会是“被中断”，但工具结果已按取消补写，终止说明也已写入。这是原有的竞态，与状态通知无关。
 
 ## 9. 后续设计
 

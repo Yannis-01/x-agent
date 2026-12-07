@@ -13,6 +13,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use cordis_plugin_sdk::PluginRunContext;
 use core_runtime_services::llm::SessionModelFallback;
+use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
 
 #[cfg(test)]
@@ -27,6 +28,10 @@ struct Control {
     sealed: bool,
     /// 已开启的 Turn 数，供运行中的 snapshot 读取。
     turn_count: u32,
+    /// 已发生但尚未发出的状态迁移，按状态更新的先后排列。
+    pending: VecDeque<(LoopStatus, LoopStatus)>,
+    /// 是否有任务正在派发 `pending`；同一时刻只允许一个任务出队，保证通知顺序。
+    dispatching: bool,
 }
 /// 驱动单个 Run 的一次性句柄；收尾期间仍可从其他任务查询和取消。
 pub struct DefaultLoopHandle {
@@ -41,6 +46,9 @@ pub struct DefaultLoopHandle {
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
+    /// 测试钩子：状态迁移已登记、通知尚未发出时调用，用来固定并发交错的时机。
+    #[cfg(test)]
+    transition_gate: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl DefaultLoopHandle {
@@ -55,9 +63,20 @@ impl DefaultLoopHandle {
                 status: LoopStatus::Idle,
                 sealed: false,
                 turn_count: 0,
+                pending: VecDeque::new(),
+                dispatching: false,
             }),
             plugin_ctx,
+            #[cfg(test)]
+            transition_gate: None,
         }
+    }
+
+    /// 注入测试钩子，见字段 `transition_gate`。
+    #[cfg(test)]
+    fn with_transition_gate(mut self, gate: Arc<dyn Fn() + Send + Sync>) -> Self {
+        self.transition_gate = Some(gate);
+        self
     }
 
     /// 在取消操作使用的同一把锁下检查并开启新一轮。
@@ -94,8 +113,9 @@ impl LoopHandle for DefaultLoopHandle {
                 return r;
             }
             control.status = LoopStatus::Running;
+            Self::enqueue(&mut control, LoopStatus::Idle, LoopStatus::Running);
         }
-        self.emit_status(LoopStatus::Idle, LoopStatus::Running);
+        self.drain();
         let mut ctx = LoopContext::new(
             self.input.clone(),
             self.engine.limits.clone(),
@@ -130,8 +150,8 @@ impl LoopHandle for DefaultLoopHandle {
         }
     }
     fn abort(&self) -> AbortResult {
-        // 返回值是 (中止结果, 本次调用是否把状态改为 Interrupting)。
-        let (result, interrupted) = {
+        // 返回值是 (中止结果, 本次调用是否负责派发通知)。
+        let (result, dispatch) = {
             let mut c = self.control.lock().unwrap();
             match c.status {
                 LoopStatus::Interrupting => (AbortResult::AlreadyStopping, false),
@@ -142,13 +162,15 @@ impl LoopHandle for DefaultLoopHandle {
                     // 取消令牌同时通知正在等待的模型请求和工具调用。
                     self.stop.lock().unwrap().interrupt();
                     self.input.cancellation.cancel();
-                    (AbortResult::Accepted, true)
+                    let dispatch =
+                        Self::enqueue(&mut c, LoopStatus::Running, LoopStatus::Interrupting);
+                    (AbortResult::Accepted, dispatch)
                 }
                 _ => (AbortResult::AlreadyCompleted, false),
             }
         };
-        if interrupted {
-            self.emit_status(LoopStatus::Running, LoopStatus::Interrupting);
+        if dispatch {
+            self.drain();
         }
         result
     }
@@ -171,8 +193,41 @@ impl DefaultLoopHandle {
                 turn_count: ctx.report.turns.len(),
             },
         );
-        // 句柄在结算时已回到 Idle；通知放在 LoopEnd 之后，是本次运行的最后一个循环事件。
-        self.emit_status(running, LoopStatus::Idle);
+        // 句柄在结算时已回到 Idle。这条通知在 LoopEnd 之后才登记，所以排在所有已登记的
+        // 迁移之后，是本次运行的最后一个循环事件。
+        if Self::enqueue(&mut self.control.lock().unwrap(), running, LoopStatus::Idle) {
+            self.drain();
+        }
+    }
+
+    /// 登记一次状态迁移。调用方持有控制锁，并且已经更新了状态。
+    /// 已有任务在派发时由它继续取出；否则把调用方标记为派发方，返回 true。
+    fn enqueue(c: &mut Control, previous: LoopStatus, current: LoopStatus) -> bool {
+        c.pending.push_back((previous, current));
+        if c.dispatching {
+            false
+        } else {
+            c.dispatching = true;
+            true
+        }
+    }
+
+    /// 按登记顺序发出待发的状态通知，队列为空时交出派发权。
+    /// 监听器在控制锁之外执行；清空标记与出队共用这把锁，后来登记的迁移不会被遗漏。
+    fn drain(&self) {
+        loop {
+            let next = {
+                let mut c = self.control.lock().unwrap();
+                match c.pending.pop_front() {
+                    Some(next) => next,
+                    None => {
+                        c.dispatching = false;
+                        return;
+                    }
+                }
+            };
+            self.emit_status(next.0, next.1);
+        }
     }
 
     /// 发出一次状态变化通知。调用方保证状态已经改变；没有宿主运行上下文时不发出，
@@ -181,6 +236,10 @@ impl DefaultLoopHandle {
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
             return;
         };
+        #[cfg(test)]
+        if let Some(gate) = self.transition_gate.as_ref() {
+            gate();
+        }
         let _ = plugin_ctx.emit::<LoopStatusEvent>(LoopStatusNotification {
             session_id: self.input.session_id.clone(),
             run_id: self.input.run_id.clone(),
