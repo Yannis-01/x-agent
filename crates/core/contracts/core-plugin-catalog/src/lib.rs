@@ -402,6 +402,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_task_list",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-task-list",
+        crate_name: Some("codeagent_plugin_tool_task_list"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_context",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-context",

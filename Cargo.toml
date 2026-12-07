@@ -34,6 +34,8 @@ members = [
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
     "crates/core/contracts/web-contracts",
+
+    "crates/core/contracts/task-list-contracts",
     "crates/core/contracts/permission-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
@@ -84,6 +86,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/web-fetch-http",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/tool-task",
+    "crates/core/plugins/tools-and-extensions/tool-task-list",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
@@ -127,6 +130,7 @@ skill-command-contracts = { path = "crates/core/contracts/skill-command-contract
 subagent-management-contracts = { path = "crates/core/contracts/subagent-management-contracts" }
 plugin-management-contracts = { path = "crates/core/contracts/plugin-management-contracts" }
 agent-coordination-contracts = { path = "crates/core/contracts/agent-coordination-contracts" }
+task-list-contracts = { path = "crates/core/contracts/task-list-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
