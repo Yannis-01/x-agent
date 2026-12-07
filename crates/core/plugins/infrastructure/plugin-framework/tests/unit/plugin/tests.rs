@@ -208,11 +208,10 @@ async fn health_observer_tracks_pending_active_and_retired_fibers_by_mount() {
 }
 
 #[tokio::test]
-async fn failed_mount_stays_visible_to_health_without_publishing_and_can_be_replaced() {
+async fn failed_initial_mount_is_reported_and_rolled_back_before_retry() {
     let mut runtime = BuiltinRuntime::new();
     let id = PluginId::from("counter");
-
-    assert_eq!(
+    assert!(
         runtime
             .mount(
                 id.clone(),
@@ -220,17 +219,19 @@ async fn failed_mount_stays_visible_to_health_without_publishing_and_can_be_repl
                 (Arc::new(Counter::new(0)), true)
             )
             .await
-            .unwrap(),
-        FiberState::Failed
+            .is_err()
     );
-
     assert!(runtime.service::<Counter>().is_err());
-    assert_eq!(
-        runtime.settled_state(&id).await.unwrap(),
-        Some(FiberState::Failed)
-    );
-    assert_eq!(runtime.health_observer().snapshot().unavailable_fibers, 1);
-    assert!(runtime.unmount(&id).await.unwrap());
+    assert_eq!(runtime.settled_state(&id).await.unwrap(), None);
+    let tree = runtime
+        .context()
+        .get::<cordis_plugin_sdk::loader::TreeLoader>()
+        .unwrap()
+        .call(|tree, _| tree.clone())
+        .unwrap();
+    assert!(tree.store("counter").is_none());
+    assert!(tree.snapshot().last_error.is_some());
+    assert!(!runtime.unmount(&id).await.unwrap());
     assert_eq!(
         runtime
             .mount(id, PublishCounter, (Arc::new(Counter::new(1)), false))
@@ -318,4 +319,111 @@ async fn abandoning_product_assembly_retires_its_fibers_in_reverse_order() {
     .await
     .expect("try-open/boot cancellation must not leak product Fibers");
     assert_eq!(*cleanup.lock().unwrap(), ["consumer", "provider"]);
+}
+
+#[tokio::test]
+async fn all_builtins_are_owned_by_one_tree_and_can_be_replaced_without_a_new_runtime() {
+    use cordis_plugin_sdk::{
+        PreparedPlugin,
+        loader::{ConfigNode, PluginModule, PreparedModule, TreeLoader},
+    };
+    let mut runtime = BuiltinRuntime::new();
+    let first = Arc::new(Counter::new(1));
+    runtime
+        .mount(
+            PluginId::from("counter"),
+            PublishCounter,
+            (first.clone(), false),
+        )
+        .await
+        .unwrap();
+    let context = runtime.context();
+    let tree = context
+        .get::<TreeLoader>()
+        .unwrap()
+        .call(|tree, _| tree.clone())
+        .unwrap();
+    assert_eq!(tree.snapshot().tree.root().len(), 1);
+    assert!(tree.store("counter").unwrap().runtime.is_some());
+    let observer = runtime.health_observer();
+    let old = context.get::<Counter>().unwrap();
+    let replacement = Arc::new(Counter::new(2));
+    let next = replacement.clone();
+    let prepared = PreparedPlugin::prepare(PublishCounter, (next, false)).unwrap();
+    // The native provider uses the same PreparedModule boundary for a DLL.
+    let module = PluginModule::from_factory(move |_| {
+        let prepared = prepared.clone();
+        Ok(PreparedModule::new(move |live, location, id, enabled| {
+            Box::pin(async move { Ok(live.insert_at(location, id, prepared, enabled).await?) })
+        }))
+    });
+    let loader = runtime.loader.as_ref().unwrap();
+    loader.register_for_test("counter@2", module).unwrap();
+    tree.replace(
+        tree.snapshot().revision,
+        "counter".into(),
+        ConfigNode::Plugin {
+            id: "counter".into(),
+            module: "counter@2".into(),
+            config: serde_json::Value::Null,
+            disabled: false,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(old.call(|counter, _| counter.value()).is_err());
+    assert_eq!(
+        context
+            .get::<Counter>()
+            .unwrap()
+            .call(|counter, _| counter.value())
+            .unwrap(),
+        2
+    );
+    assert_eq!(observer.snapshot().active_fibers, 1);
+    assert_eq!(observer.snapshot().unavailable_fibers, 0);
+    assert!(
+        runtime
+            .mount(
+                PluginId::from("counter"),
+                PublishCounter,
+                (Arc::new(Counter::new(3)), false)
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        runtime.service::<Counter>().unwrap().value(),
+        2,
+        "a stale original handle must not permit duplicate mounting over the current version"
+    );
+    runtime.shutdown().await.unwrap();
+    assert!(context.get::<Counter>().is_err());
+    assert!(context.get::<TreeLoader>().is_err());
+}
+
+#[tokio::test]
+async fn retiring_a_builtin_releases_its_host_inputs_and_remount_uses_fresh_inputs() {
+    let mut runtime = BuiltinRuntime::new();
+    let old = Arc::new(Counter::new(1));
+    let weak = Arc::downgrade(&old);
+    runtime
+        .mount(PluginId::from("counter"), PublishCounter, (old, false))
+        .await
+        .unwrap();
+    runtime.unmount(&PluginId::from("counter")).await.unwrap();
+    assert!(
+        weak.upgrade().is_none(),
+        "module catalog must not pin retired host inputs"
+    );
+    runtime
+        .mount(
+            PluginId::from("counter"),
+            PublishCounter,
+            (Arc::new(Counter::new(9)), false),
+        )
+        .await
+        .unwrap();
+    assert_eq!(runtime.service::<Counter>().unwrap().value(), 9);
+    runtime.shutdown().await.unwrap();
 }
