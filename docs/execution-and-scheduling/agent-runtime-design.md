@@ -18,7 +18,8 @@ AgentRuntime 是插件中的 Agent 管理模块，Loop 是同一插件中的执�
 | 会话数据 | 只加载到会话插件内存；Runtime 不加载、不缓存、不复制会话历史 |
 | 会话准备 | 先 `querySession` 定存在性：存在走 `resumeSession`，不存在走 `createSession`；两个动作不合并 |
 | 上下文 | `AgentContext` 在实例创建时构造一次，`Arc` 共享、跨 Run 稳定，显式传入 Loop |
-| 输入粒度 | 一次 `runAgent` 对应一条输入（SubmissionId）与一次 Run（RunId）；同实例的后续输入按 FIFO 串行 |
+| 输入粒度 | 一次 `runAgent` 对应一条输入（SubmissionId）与一次 Run（RunId）；同实例的后续输入按受理顺序串行 |
+| 输入调度 | 两条队列：排队（followup）与插队（steer）。`RunAgentRequest.steer`（`None` 按插队）决定本次输入进入哪条队列；插队输入在当前 Run 的下一轮上下文装配时一次性注入 |
 | 并发模型 | 不同 Session 的实例可并发；同一实例同一时刻最多一个 Run |
 | 单实例驱动 | 实例内有且只有一个 RunWorker 任务，串行消费输入并调用 `runLoop`；不引入命令总线 |
 | Loop 接缝 | 每个 Run 一个 `LoopHandle`：`create(LoopInput)` 只准备、`run()` 执行并返回 `LoopReport`、`abort()` 中断；Runtime 只消费 `LoopReport` |
@@ -33,7 +34,7 @@ AgentRuntime 是插件中的 Agent 管理模块，Loop 是同一插件中的执�
 
 ### 1.1 非目标
 
-不设计 Turn、Phase、模型请求、工具调度、Steer 消费、续跑策略或 Loop 内部状态机。Runtime 不加载或保存会话历史，不做上下文装配，不构造 LoopContext，不聚合审批状态，不做 Runtime 级 Steer / Redirect，不做跨进程恢复与持久化。Runtime 也不提供第二套运行状态机：`AgentStatus` 永远是派生值。
+不设计 Turn、Phase、模型请求、工具调度、续跑策略或 Loop 内部状态机。Runtime 不加载或保存会话历史，不做上下文装配，不构造 LoopContext，不聚合审批状态，不做 Runtime 级 Redirect，不做跨进程恢复与持久化。插队（Steering）只在“哪条队列”这一层属于 Runtime：附件收集与写会话由上下文插件的 `context/attachments` 收集统一完成，Runtime 提供两条队列、出队监听器和 `Steer` 序列化，Loop 只发布 `LoopStageEvent` 并从会话装配请求。Runtime 也不提供第二套运行状态机：`AgentStatus` 永远是派生值。
 
 ### 1.2 为什么去掉 AgentScope、协调器与独立监督组件
 
@@ -99,7 +100,7 @@ V2 把"插件代次资源"与"业务接口"拆成两层，避免 Runtime 既是�
 |---|---|---|---|
 | `AgentRuntimeController` | 一次 Cordis 插件代次 | `ctx: PluginRunContext` + `Arc<AgentRuntimeService<F,S>>` | 通过 `ctx.provide` 注册为 Cordis 服务（`Service::NAME = agent_runtime`），实现 `AgentRuntimeApi` |
 | `AgentRuntimeService` | 随 Controller 代次 | `ctx`、运行时标识、限额、Loop 装配、会话准备、对话历史、实例注册表 | 仅被 Controller 调用；也可独立构造用于测试或自定义装配 |
-| `AgentInstance` | 每个 `sessionId` 一例 | `ctx`、实例上下文、状态锁、活动 Run、FIFO 队列、唯一 worker | `AgentHandle` / `AgentSnapshot` |
+| `AgentInstance` | 每个 `sessionId` 一例 | `ctx`、实例上下文、状态锁、活动 Run、两条输入队列（排队 / 插队）、唯一 worker | `AgentHandle` / `AgentSnapshot` |
 
 - **接口契约位置**：`AgentRuntimeApi` 声明在 `core-services/src/execution-and-scheduling/runtime.rs`，只引用 `core-contracts` 的数据结构。实例控制句柄 `AgentHandle` 是插件自身的具体类型，不进入契约；`get` 作为 Controller 的固有方法暴露。
 - **分层**：`AgentRuntimePlugin`（Cordis 入口）→ `AgentRuntimeController`（实现契约，只转发）→ `AgentRuntimeService`（内部调度函数，不实现契约）→ `AgentInstance`（单会话执行）。
@@ -159,6 +160,8 @@ pub struct RunAgentRequest {
     pub session_id: SessionId,
     pub prompt: Prompt,
     pub agent_options: AgentOptions,
+    /// 是否插队；`Some(false)` 表示排队，`None` 按插队处理。
+    pub steer: Option<bool>,
 }
 
 pub struct Prompt {
@@ -173,8 +176,9 @@ pub struct Prompt {
 | `session_id` | 是 | 路由键。Runtime 用它在映射中找实例，会话插件用它在自己内存中找会话 |
 | `prompt` | 是 | 本次模型输入。`parts` 默认空，只做透传，不做解析与存储；非文本片段由 `parts` 承载，`text` 由 text part 合并 |
 | `agent_options` | 是 | 构造 `AgentContext` 的实例属性。实例已存在时必须与既有配置一致 |
+| `steer` | 否（`None` 按插队） | 调度语义：实例正在运行时，`Some(false)` 进入排队队列（等当前 Run 结束），其余进入插队队列（注入当前 Run）。实例空闲时两者都以新 Run 执行 |
 
-`runAgent` 只有这三个参数，没有第二层运行级参数结构。调用方幂等键与链路追踪都不进 Runtime：重复调用按新输入处理，观测标识由适配层在 Runtime 之外处理。
+`runAgent` 只有这四个参数，没有第二层运行级参数结构。调用方幂等键与链路追踪都不进 Runtime：重复调用按新输入处理，观测标识由适配层在 Runtime 之外处理。
 
 ### 4.2 `AgentOptions` 字段
 
@@ -225,13 +229,14 @@ V2 的 `/prompt_async` 适配层把请求体的 `model.providerID` / `model.mode
 | 必须 | `sessionId` | 请求 | 唯一路由键；同时是会话插件的查找键 |
 | 必须 | `prompt` | 请求 | 一次性输入。放进 Context 会让共享 `Arc` 随每次输入重建，破坏跨 Run 稳定性 |
 | 必须 | `agentOptions` | 请求 | 实例构造参数，实例存在时用于一致性校验 |
+| 补充 | `steer` | 请求 | 单次输入的调度语义，`None` 按插队处理。不进入 `AgentOptions`，否则会破坏实例复用的一致性比较 |
 | 补充 | `model` | Options → Context | 不同 Agent 可能用不同模型；属于实例配置，必须能被 Loop 的请求阶段读到 |
 | 补充 | `toolPolicy` | Options → Context | 同一插件内不同 Agent（尤其子 Agent）需要不同工具子集；只保留 allow / deny，不承载并发 |
 | 刻意不加 | 工作区 / 运行预算 / 实例队列容量 | — | 工作区属于会话配置，预算属于 Loop 模块，队列容量是 Runtime 全局配置；都不是 Agent 属性 |
 | 刻意不加 | 会话历史、LoopContext、审批状态、Hook 注册表 | — | 分别属于会话插件、Loop 模块、交互模块；放进 Context 会形成第二所有权 |
 | 刻意不加 | 回调函数 / 事件处理器 | — | Context 是纯数据，不持有回调；依赖由组合根在构造 Handler 时注入，避免 `Arc` 环与跨 Run 泄漏 |
 | 刻意不加 | 幂等键 / 链路追踪标识 | — | 本版不做请求去重与链路透传；重复调用即两条独立输入，追踪由适配层在 Runtime 之外完成 |
-| 刻意不加 | 调度优先级 / 插队标记 | — | 同一实例严格 FIFO；需要立即转向时先 `abort` 再 `runAgent`，不引入第二套插队语义 |
+| 刻意不加 | 调度优先级 | — | 插队由 `steer` 布尔开关表达，不设数值优先级；同一队列内严格按受理顺序串行 |
 | 刻意不加 | 重试次数、熔断策略 | 请求之外 | 由调用方或编排层决定；Runtime 只保证"每次受理有确定终态" |
 
 ### 4.4 受理回执与实例句柄
@@ -600,7 +605,7 @@ sequenceDiagram
 
 `followup` 返回的 `Started` / `Queued` 只描述“输入被怎么排”，不代表结果；真正的执行全部发生在 `run_worker` 里。一个实例只有一个 worker，所以“同一时刻最多一个 Run”和 FIFO 是结构保证，不依赖调用方自觉。
 
-**注意排队发生在哪一层**：不论实例是否空闲，输入都会进入该实例的 `pending_inputs`；`Started` 与 `Queued` 的差别只是**是否已经为这条输入建好 `Pending` 状态的 `ActiveRun`**，不是“入不入队”。实例是否存在由第一步的 `InstanceAcquisition` 决定（`Live` / `Create` / `Join`），与 `followup` 无关。容量判断也只有一层：单实例 `pending_inputs` 上限 `RuntimeConfig.max_pending_inputs`，满了返回 `QueueFull`。
+**注意排队发生在哪一层**：不论实例是否空闲，输入都会进入该实例的队列——`steer` 为真且实例正在运行时进入插队队列，其余进入排队队列；`Started` 与 `Queued` 的差别只是**是否已经为这条输入建好 `Pending` 状态的 `ActiveRun`**，不是“入不入队”。实例是否存在由第一步的 `InstanceAcquisition` 决定（`Live` / `Create` / `Join`），与 `followup` 无关。容量判断也只有一层：两条队列各自以 `RuntimeConfig.max_pending_inputs` 为上限，满了返回 `QueueFull`。
 
 | 第四步的边界情况 | 行为 |
 |---|---|
@@ -744,7 +749,8 @@ struct InstanceState {
     lifecycle: InstanceLifecycle,                   // Active / Closing / Closed
     fault: Option<AgentError>,                      // run() 报告不可信等
     active_run: Option<ActiveRun>,                  // 同一时刻至多一个
-    pending_inputs: VecDeque<AcceptedInput>,        // 待执行输入队列（FIFO）
+    followup: FollowupQueue,                        // 排队输入（FIFO）
+    steer: SteerQueue,                              // 插队输入（下一轮上下文装配时注入）
     settled_reports: VecDeque<(Instant, SubmissionReport)>, // 有界终态记录
     report_waiters: HashMap<SubmissionId, watch::Sender<Option<SubmissionReport>>>,
     next_submission_seq: u64,
@@ -755,6 +761,11 @@ enum InstanceLifecycle { Active, Closing, Closed }
 
 enum RunStage { Pending, Running, Finishing }
 
+enum QueueKind { Steer, Followup }                  // 输入的调度语义
+
+struct FollowupQueue { queue: VecDeque<AcceptedInput> }   // 排队队列：push / pop / insert_ordered / take_all
+struct SteerQueue { queue: VecDeque<AcceptedInput> }      // 插队队列：push / take_first / take_all
+
 struct ActiveRun {
     run_id: RunId,
     submission_id: SubmissionId,
@@ -763,17 +774,22 @@ struct ActiveRun {
     pending_prompt: Option<Prompt>,                 // 由唯一 worker 取走后置空
     loop_handle: Option<Arc<H>>,                    // H: LoopHandle；create 成功后写入；run() 返回后随 ActiveRun 回收
     abort_requested: bool,                          // 已受理针对本次 Run 的 Abort（调度事实，不改写 Loop 结果）
+    consumed_steers: Vec<SubmissionId>,             // 本次 Run 上下文装配消费掉的插队输入，终态随本 Run 交付
 }
 
 struct AcceptedInput {
     submission_id: SubmissionId,
+    kind: QueueKind,                                // 当前调度语义；转入排队队列时改为 Followup
+    sequence: u64,                                  // 受理序号；两条队列合并时保持受理顺序
     prompt: Prompt,
 }
 ```
 
+输入队列的插入、出队与转移规则拆在 `v2/queue/` 下：排队队列在 `v2/queue/followup/`（`FollowupQueue`），插队队列与收集监听器在 `v2/queue/steering/queue.rs`（`SteerQueue`）、`v2/queue/steering/listener.rs`，`Steer` 附件序列化在 `v2/queue/steering/serializer.rs`。实例只在受理、结算与 `wait` 查询时调用队列；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
+
 `Mutex<InstanceState>` 只保护状态迁移，不跨越任何 `await`：会阻塞的事情（会话准备、`create` + `run()`、join worker）都在锁外完成。`ActiveRun` 在预留时创建取消令牌，令牌与 RunId 绑定；旧令牌永远影响不到新 Run。`loop_handle` 只在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 一起回收——句柄不跨 Run 复用。`settled_reports` 保存有限条数的终态，`report_waiters` 保存尚未结算输入的 watch 发送端，供 `wait` / `wait_run` 命中；保留期由配置决定，过期返回 `ReportExpired`。
 
-`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识与内容。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按 `pending_inputs.len()` 计算，只用于回执，不存进队列元素。
+`AcceptedInput` 只描述**已受理、未开始**的输入：受理标识、调度语义与内容。`kind` 记录当前调度语义（插队 / 排队），`sequence` 是受理序号，两条队列合并时按它保持受理顺序。空闲时受理入口已经创建了 `ActiveRun(Pending)`（含 RunId 与取消令牌）并放进 `active_run`，队列元素不需要再存一份 RunId；worker 取队首时只沿用它：`accept_input` 在空闲受理时预留下一个 Run，`settle_run` 在结算后立即为队首先行预留 `ActiveRun(Pending)`，worker 不自行新建。回执里的队列位置 `position` 在入队时按对应队列的 `len()` 计算，只用于回执，不存进队列元素。
 
 `RunStage` 是 Runtime 视角下**单次 Run 的进度**，与 Loop 的 `LoopStatus`、对外 `AgentStatus` 不是同一层：
 
@@ -963,16 +979,43 @@ sequenceDiagram
 
 - Followup 不引入新概念：它就是"同 `sessionId` 再调一次 `runAgent`"。实例命中即复用，`AgentContext` 不变，`RunId` 与 `SubmissionId` 各自新分配。
 - 名字澄清：V1.3 的 `followup()` 是实例的**接纳方法**（V2 落地为 `accept_input`）；首次输入与后续输入都走它。业务语义上的"Followup"特指同一实例的后续输入。同名但不同层，读的时候按上下文区分。
-- 严格 FIFO。不设优先级、不做插队；需要立即转向时先 `abort` 当前 Run，再 `runAgent`，语义清楚且不会形成两套队列规则。
-- 队列上限由 `RuntimeConfig.max_pending_inputs` 统一控制；满时拒绝**新**输入，不丢已有输入。
+- 同一队列内严格按受理顺序串行；插队不是第二套队列规则，而是“这条输入不等待当前 Run 结束”的调度语义（见 §8.2.1）。
+- 队列上限由 `RuntimeConfig.max_pending_inputs` 控制（排队队列与插队队列各自受限）；满时拒绝**新**输入，不丢已有输入。
 - 当前 Run 没有安全退出（`safe_exit == false`）或实例已 `Closing` 时，队列输入不再启动，统一按 `NotProcessed(...)` 结算并通知等待者；`CancelledBeforeStart` 只用于“已预建 Pending 但未进入 Loop”的那一条输入。
 - 同一实例的 Run 之间不合并上下文、不共享取消令牌、不共享 RunId；唯一共享的是 `AgentContext` 与 Runtime 注入的同一个 `LoopFactory`，每个 Run 的 `LoopHandle` 各自独立。
 
+### 8.2.1 插队（Steering）
+
+插队输入表达“不要再排队了，这条消息现在就要看到”。它由请求上的 `steer`（`None` 按插队）选择队列，生命周期只有两段：
+
+```mermaid
+sequenceDiagram
+    participant H as Host
+    participant I as AgentInstance
+    participant L as Loop
+    participant C as ContextAttachments
+    H->>I: runAgent(steer = true)，Run 1 运行中
+    I->>I: 入插队队列，回执 Queued
+    L->>C: 每轮发布 LoopStageEvent（TurnStart）
+    C->>I: 发布 context/attachments waterfall
+    I-->>C: 一次性出队，转成 Steer 附件
+    C->>C: 序列化并写入会话
+    L->>L: 从会话重新装配本轮请求
+    Note over I: Run 1 结束仍有残留插队输入
+    I->>I: 第一条转入排队队列，触发 Run 2
+    L->>L: Run 2 装配时注入剩余插队输入
+```
+
+- **出队时机**：Loop 每轮发布 `LoopStageEvent` 的阶段通知；上下文插件后续改为订阅该事件（`TurnStart` 阶段）后发布 `context/attachments` waterfall。Runtime 注册的监听器按 `session_id` 找到实例，把插队队列一次性取出并转成 `AttachmentType::Steer` 附件；附件的序列化与会话写入由上下文插件的注入入口统一完成，Loop 完全不参与，也不认识插队语义。
+- **请求可见性**：有会话服务时，Loop 每轮以会话为准重新装配请求（会话是对话的唯一来源），所以上下文插件写入的插队消息在本 Run 的下一轮立即可见；没有会话服务时退回「首轮快照 + 本 Run 产生的消息」。
+- **残留处理**：`run()` 返回结算时，插队队列的第一条转入排队队列（按受理序号插入），负责触发下一轮 Run；其余留在这条 Run 的装配阶段注入。只有第一条转移，是因为只有它需要作为下一轮的 `prompt`。
+- **回执身份**：每条插队输入仍有独立 `SubmissionId`。被消费的输入没有自己的 Run，终态借用消费它的那次 Run 的报告（`consumed_steers` 记录），因此 `wait(submission_id)` 不会挂住。
+
 | 前一 Run 的退出结果 | 队列处理 |
 |---|---|
-| `Completed` | 继续 FIFO |
-| `Stopped(StopReason)` | 继续 FIFO。预算是按 Run 计的，停止只结束本次 Run，不禁止后续输入 |
-| `Interrupted` 或已受理 Abort | 继续 FIFO。Abort 只结束当前 Run，队首输入以新的 Run 继续执行 |
+| `Completed` | 继续按受理顺序；残留插队输入的第一条转入排队队列触发下一轮 |
+| `Stopped(StopReason)` | 继续按受理顺序。预算是按 Run 计的，停止只结束本次 Run，不禁止后续输入 |
+| `Interrupted` 或已受理 Abort | 继续按受理顺序。Abort 只结束当前 Run，队首输入以新的 Run 继续执行 |
 | `Failed` | 不继续；队列输入按 `NotProcessed(Failed { run_id, errors })` 结算，并保留失败原因 |
 | `safe_exit == false` | 不继续；实例置 `fault`，队列输入按 `NotProcessed(Faulted)` 结算 |
 | 实例 `Closing` | 不继续；队列输入按 `NotProcessed(Closing)` 结算 |
@@ -1027,7 +1070,7 @@ flowchart TD
     B -->|否| Z["NotFound / StaleInstance"]
     B -->|是| C["lifecycle = Closing，拒绝新输入"]
     C --> D["结算当前 Run：Pending 直接取消，Running 发协作取消"]
-    D --> E["取消并结算 pending_inputs 中的排队输入"]
+    D --> E["取消并结算两条队列中的输入"]
     E --> F{"worker 已 join 且 LoopReport 已折算?"}
     F -->|否，超时| K["保持 Closing，返回 CleanupTimeout"]
     F -->|是| G["按代次比对后移除映射（compare-and-remove）"]
@@ -1137,7 +1180,7 @@ pub fn compute_status(
 |---|---|---|
 | `AgentState` | Runtime 状态机 | 各动作的 `apply`（校验通过才写） |
 | `InstanceLifecycle` | Runtime | RunWorker / dispose 流程（只做门禁） |
-| `pending_inputs`、`active_run`、`abort_requested` | Runtime | RunWorker / abort 流程 |
+| `followup`、`steer`、`active_run`、`abort_requested` | Runtime | RunWorker / abort 流程 |
 | `LoopStatus` | Loop 模块 | `LoopHandle::status()`（V2；V1.3 概念名 `LoopControl`） |
 | `loop_status`（契约快照采样） | Loop 模块 | Runtime 只在读取契约快照时只读采样，不存储、不合成、不回写、不发布 |
 
@@ -1299,7 +1342,7 @@ crates/core/plugins/execution-and-scheduling/agent-runtime/src/
 10. Dispose 必须完成"停止接收 → 取消 → join → 移出映射"；执行侧即使仍持有 `AgentContext` 的 `Arc`，也不代表实例仍可运行。
 11. 不持注册表锁、也不持跨越 `await` 的状态锁，去调用会话插件或 Loop。
 12. `LoopStatus::Idle`、调用方断开、超时都不能作为"Run 已安全退出"的证明。
-13. 若 `active_run` 为 `Pending`，它对应的输入必定是 `pending_inputs` 的队首；两者在同一状态锁内推进。
+13. 若 `active_run` 为 `Pending`，它对应的输入必定是排队队列的队首；两者在同一状态锁内推进。
 14. 一个 `RunId` 只对应一个 `LoopHandle`、一次 `run()`；句柄不跨 Run 复用，`create` 不执行任何业务。
 15. `RunReport` 只能由 `LoopReport` 折算产生；Runtime 不合成 `LoopOutcome`，也不解析错误文本。
 16. 迟到结果与控制一律按 `(runtime_id, session_id, agent_instance_id, submission_id, run_id)` 校验，不匹配即丢弃。
@@ -1426,7 +1469,7 @@ V1.3 初稿的 Loop 接入契约按 V1.2 的门面写法（`LoopEngine::run_loop
 | ① | 实例构建/复用 | `runAgent` 第一步 `acquire_instance` | 抢占位、构造或复用 `AgentInstance` 与 `AgentContext` |
 | ② | 会话准备 | 第二步 | `querySession` → `resumeSession` / `createSession` |
 | ③ | 映射发布 | 第三步（V2 在创建 future 正文内完成） | `creating` 项移除、`entries` 插入，实例对外可见 |
-| ④ | 输入接纳 | 第四步 `accept_input`（V1.3 名 `followup`） | 分配 `SubmissionId`，入 `pending_inputs`，必要时预建 `ActiveRun(Pending)` |
+| ④ | 输入接纳 | 第四步 `accept_input`（V1.3 名 `followup`） | 分配 `SubmissionId`，入排队队列，必要时预建 `ActiveRun(Pending)` |
 | ⑤ | Run 执行 | worker 取队首后 | `ActiveRun(Pending → Running)`，`create` → `run()` → 折算 |
 | ⑥ | Run 结算 | `RunReport` 返回后 | 写 `settled_reports`、生成 `SubmissionReport`、回收 `ActiveRun` |
 | ⑦ | 控制与观测 | `abort` / `dispose` / `status` / `wait`，贯穿 | `AbortReceipt`、`AgentSnapshot`、`AgentError` |
@@ -1588,7 +1631,7 @@ classDiagram
     class InstanceState {
       +InstanceLifecycle lifecycle
       +Option~AgentError~ fault
-      +VecDeque~AcceptedInput~ pending_inputs
+      +VecDeque~AcceptedInput~ followup
       +Option~ActiveRun~ active_run
       +VecDeque settled_reports
       +HashMap report_waiters
@@ -1647,7 +1690,8 @@ classDiagram
       Unsafe
     }
     AgentInstance *-- InstanceState
-    InstanceState *-- AcceptedInput : pending_inputs
+    InstanceState *-- FollowupQueue : followup
+    InstanceState *-- SteerQueue : steer
     InstanceState o-- ActiveRun : active_run
     InstanceState --> InstanceLifecycle
     ActiveRun --> RunStage
@@ -1661,7 +1705,7 @@ classDiagram
 读图要点：
 
 - `AgentInstance` 只有一个 `InstanceState`；所有调度事实都在后者内部，加锁的对象也是它。
-- `pending_inputs` 可以有 N 条 `AcceptedInput`；`active_run` 至多 1 条 `ActiveRun`，这是“同一实例最多一个 Run”的结构表达。
+- 排队队列可以有 N 条 `AcceptedInput`；`active_run` 至多 1 条 `ActiveRun`，这是“同一实例最多一个 Run”的结构表达。
 - `ActiveRun` 与 `RunReport` 是**同一次 Run 的两端**：前者记录调度事实，后者记录执行结果；两者都按 `RunId` 关联。`loop_handle` 在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 回收，不跨 Run 复用。
 - `RunInput` 不是存储结构，只在 `create` 前组装为 `LoopInput`，包含本次输入与取消令牌。
 
@@ -1813,6 +1857,7 @@ classDiagram
 | `session_id` | `SessionId` | 路由键：找实例、找会话 |
 | `prompt` | `Prompt` | 本次模型输入（一次性） |
 | `agent_options` | `AgentOptions` | 实例配置；实例已存在时用于一致性比对，冲突返回 `AgentOptionsConflict` |
+| `steer` | `Option<bool>` | 是否插队，`None` 按插队处理；只有实例正在运行时影响入哪条队列 |
 
 #### 15.3.3 `Prompt`（阶段 ④–⑤）
 
@@ -1943,7 +1988,8 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 |---|---|---|
 | `lifecycle` | `InstanceLifecycle` | 实例生命周期 |
 | `fault` | `Option<AgentError>` | 故障标记（`run()` panic、报告身份不匹配等） |
-| `pending_inputs` | `VecDeque<AcceptedInput>` | 待执行输入队列（FIFO） |
+| `followup` | `FollowupQueue` | 排队输入（FIFO）：`push` / `pop` / `insert_ordered` / `take_all` |
+| `steer` | `SteerQueue` | 插队输入：`push` / `take_first` / `take_all`（下一轮上下文装配时一次性出队） |
 | `active_run` | `Option<ActiveRun<H>>` | 当前 Run；空表示未占用 |
 | `settled_reports` | `VecDeque<(Instant, SubmissionReport)>` | 有界完成记录，按写入顺序淘汰过期项 |
 | `report_waiters` | `HashMap<SubmissionId, watch::Sender<Option<SubmissionReport>>>` | 未结算输入的等待者 |
@@ -2053,7 +2099,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | | `active_run` | 当前 RunId |
 | | `loop_status` | 读取时的只读采样，不存储、不发布；`watch` 快照中恒为 `None` |
 | | `abort_requested` | 当前 Run 是否受理过 Abort |
-| | `queued_inputs` | `pending_inputs` 长度 |
+| | `queued_inputs` | 排队队列长度 |
 | | `version` | 快照版本 |
 | `AgentStatus` | `Idle` / `Running` | 只发布这两个；`Interrupting / Faulted / Disposing / Disposed` 仅为契约兼容保留，Runtime 不再发布 |
 
@@ -2146,7 +2192,7 @@ sequenceDiagram
     end
 Note over R,G: 阶段③ 发布：creating 移除、entries 插入（map SessionId → AgentInstance）
 R->>G: 锁内 remove(creating) + insert(entries)
-    Note over R,W: 阶段④ 接纳：SubmissionId + AcceptedInput → pending_inputs；空闲时 ActiveRun(Pending)
+    Note over R,W: 阶段④ 接纳：SubmissionId + AcceptedInput → 排队队列；空闲时 ActiveRun(Pending)
     R->>I: accept_input(prompt)
     I-->>R: RunAgentReceipt（Started / Queued）
     R-->>H: RunAgentReceipt
@@ -2241,9 +2287,10 @@ R->>G: 锁内 remove(creating) + insert(entries)
 | `Acquired<H>` | `InstanceAcquisition<H>` | `Live` / `Join` / `Create` |
 | `acquire` | `acquire_instance` | 注册表入口 |
 | `Instance<H>` | `AgentInstance<H>` | 字段 `agent_context`、`session_id`、`agent_options`、`runtime_config`、`snapshot_updates`、`worker_wakeup`、`worker_task` |
-| `State<H>` | `InstanceState<H>` | 字段 `lifecycle`、`fault`、`active_run`、`pending_inputs`、`settled_reports`、`report_waiters`、`next_submission_seq`、`next_run_seq`、`snapshot_version` |
-| `Active<H>` | `ActiveRun<H>` | 字段 `run_id`、`submission_id`、`stage`、`cancellation_token`、`pending_prompt`、`loop_handle`、`abort_requested` |
-| `Accepted` | `AcceptedInput` | 字段 `submission_id`、`prompt` |
+| `State<H>` | `InstanceState<H>` | 字段 `lifecycle`、`fault`、`active_run`、`followup`、`steer`、`settled_reports`、`report_waiters`、`next_submission_seq`、`next_run_seq`、`snapshot_version` |
+| `Active<H>` | `ActiveRun<H>` | 字段 `run_id`、`submission_id`、`stage`、`cancellation_token`、`pending_prompt`、`loop_handle`、`abort_requested`、`consumed_steers` |
+| `Accepted` | `AcceptedInput` | 字段 `submission_id`、`kind`、`sequence`、`prompt` |
+| `InputKind` | `QueueKind` | `Steer` / `Followup` |
 | `submit` | `accept_input` | 实例/运行时受理 |
 | `start` | `begin_run` | 分配 RunId 并预建活动槽 |
 | `publish` | `publish_snapshot` | 实例快照发布 |

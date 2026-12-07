@@ -2,10 +2,7 @@
 //! invocation runs the child process and returns its parsed result to the caller.
 #[path = "support/service_snapshot.rs"]
 mod service_snapshot;
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
-};
+use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
@@ -152,15 +149,15 @@ async fn command_hook_from_settings_file_runs_and_returns_its_result() {
     )
     .unwrap();
 
-    let engine = Arc::new(SettingsEngine::new(SettingsPaths {
+    let paths = SettingsPaths {
         home_dir: temp.path().into(),
-        user_dir: user.clone(),
+        user_dir: user,
         additional_dir: Some(additional),
-    }));
+    };
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let settings = runtime
         .context()
-        .plugin(SettingsPlugin, engine.clone())
+        .plugin(SettingsPlugin, Some(paths))
         .await
         .unwrap();
     // Command handlers borrow the provider-owned executor; the host owns its resource pool.

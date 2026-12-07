@@ -5,7 +5,8 @@ pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
 use crate::AgentRuntime;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::{
-    context::service::ContextService, session::service::SessionService,
+    context::service::{ContextService, context_attachments::ContextAttachmentsService},
+    session::service::SessionService,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use model_access_contracts::LlmRuntimeService;
@@ -35,6 +36,7 @@ impl Plugin for AgentRuntimePlugin {
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
             .optional::<SessionService>()
+            .optional::<ContextAttachmentsService>()
             .optional::<ToolRuntimeService>()
     }
 

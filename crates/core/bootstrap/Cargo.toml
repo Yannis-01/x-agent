@@ -88,6 +88,9 @@
 [ "dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
 
+[ "dependencies"."cordis-loader" ]
+"workspace" = true
+
 [ "dependencies"."cordis-rs" ]
 "workspace" = true
 

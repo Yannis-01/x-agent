@@ -34,7 +34,7 @@
 | 内容块事件发布失败 | 监听器返回错误时模型请求继续读取后续分片，本轮结果与没有该监听器时相同 |
 | 旧 Run 迟到结果 | 被 Runtime Supervisor 丢弃或记录为过期 |
 | Runtime Follow-up | 新建 RunId 和新的 Loop |
-| Steering 输入 | 由独立模块处理，Loop 不出现 Steering API |
+| Steering 输入 | 由 Runtime 的插队队列与上下文插件的附件收集处理，Loop 只发布通用的 `LoopStageEvent` 阶段通知，不出现 Steering API |
 | 阶段诊断日志 | 每个普通 Phase 在开始和结束各记录一条 `debug` 事件，携带阶段名、轮次标识和阶段结果；模型未请求工具时，Tool Execution 仍然记录这两条事件，结果为未执行 |
 | Loop 诊断输出 | 模型分片、模型服务查找失败和 Run 结束以 target `codeagent_agent_runtime` 通过 `tracing` 发出，级别分别为 `debug`、`warn`、`debug`；标准输出和标准错误没有 Loop 输出 |
 
@@ -54,4 +54,4 @@ Finalize
 Turn Continuation
 ~~~
 
-Context 超限时，当前 Turn 先由 Finalize 结算，Continuation Waterfall 消费该事实并返回 `ContinuationResult`。LoopEngine 根据 `is_continue` 决定是否启动下一 Turn，并记录 `continue_reason` 与 `source` 日志。Runtime 负责更高层的 AgentInstance、Follow-up、Abort 和 Session 关系管理。Steering 独立成模块，不进入 Loop 的上下文、队列、Phase 或生命周期协议。
+Context 超限时，当前 Turn 先由 Finalize 结算，Continuation Waterfall 消费该事实并返回 `ContinuationResult`。LoopEngine 根据 `is_continue` 决定是否启动下一 Turn，并记录 `continue_reason` 与 `source` 日志。Runtime 负责更高层的 AgentInstance、Follow-up、Abort 和 Session 关系管理。Steering 的队列、出队与附件序列化属于 Runtime：Loop 每轮只发布 `LoopStageEvent` 阶段通知，由上下文插件订阅该事件后收集附件并写入会话，Loop 再从会话装配请求；它不持有队列，也不增加 Steering API、Phase 或生命周期协议。
