@@ -1,7 +1,4 @@
-use crate::{
-    ChatOptions, encode_with_schemas,
-    streaming::{UsageMode, decode_frames},
-};
+use crate::streaming::{UsageMode, decode_frames};
 use core_contracts::{ErrorCategory, ModelChunk, ProtocolFeatures};
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
@@ -9,10 +6,9 @@ use model_access_contracts::inference::{
     EncodedRequest, Frame, FrameStream, ProtocolCodec, ProtocolProfile, RawUpstreamError,
 };
 use model_inference_support::{
-    WireCallInput, completed_block, json_post, missing_body, project_chunks, transport_failure,
-    wire_frames,
+    completed_block, missing_body, project_chunks, transport_failure, wire_frames,
 };
-use tool_execution_contracts::services::{TEXT_OPERATIONS, TextToolCatalog};
+use tool_execution_contracts::services::TEXT_OPERATIONS;
 
 pub const PATH: &str = "chat/completions";
 
@@ -50,23 +46,7 @@ impl ProtocolCodec for OpenAiChatCodec {
         call: &AdapterCall,
         context: &EncodeContext,
     ) -> Result<EncodedRequest, CallFailure> {
-        if super::structured::has_custom_tools(call) {
-            return super::structured::encode(call, context);
-        }
-        let input = WireCallInput::from_call(call, context)?;
-        let body = encode_with_schemas(
-            &input.request(),
-            ChatOptions {
-                model: &context.model,
-                tools: &input.tools,
-                streaming: input.streaming,
-                tool_catalog: &TextToolCatalog::default(),
-                controls: input.controls.clone(),
-            },
-            Some(&call.tools),
-            context.controls.stop.as_deref(),
-        )?;
-        Ok(json_post(PATH, body, input.streaming))
+        super::structured::encode(call, context)
     }
 
     fn decode(&self, frames: FrameStream, context: &DecodeContext) -> AdapterChunkStream {
@@ -113,7 +93,7 @@ impl ProtocolCodec for OpenAiChatCodec {
         frames: FrameStream,
         context: &DecodeContext,
     ) -> AdapterChunkStream {
-        super::structured::decode(frames, context)
+        super::structured::decode(frames, context, self.mode)
     }
 
     fn normalize_error(&self, raw: RawUpstreamError) -> AttemptFailure {
