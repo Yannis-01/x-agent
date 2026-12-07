@@ -1,7 +1,9 @@
-//! 工具调用终态事件的集成测试：每个工具调用得到结果后，客户端都会收到它的终态。
+//! 工具调用开始和结束事件的集成测试：每个工具调用即将执行时发布开始事件，得到结果时发布
+//! 结束事件。
 //!
-//! 客户端在模型输出工具调用时只收到运行中的状态；没有终态时，它会把这次调用显示为
-//! 已取消。这里确认批次执行的每条经过都会为每个调用发布终态。
+//! 客户端在模型输出工具调用时只收到这次调用的内容块；没有结束事件时，它会把这次调用显示为
+//! 已取消。这里确认批次执行的每条经过都会为每个调用发布结束事件，没有开始执行的调用只有
+//! 结束事件。
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
@@ -9,18 +11,19 @@ mod loop_services;
 mod tool_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    ToolCallCompleted, ToolCallCompletedEvent, ToolCallStarted, ToolCallStartedEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
-use agent_runtime_events::MessagePartUpdatedEvent;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
 use core_contracts::CancellationToken;
-use core_wire::events::message::{EventMessagePartUpdated, Part, ToolState};
 use futures_util::StreamExt;
-use loop_services::{TestModel, loop_context, prepared, publish_model, publish_sessions, reply};
+use loop_services::{loop_context, prepared, publish_model, publish_sessions, reply, TestModel};
 use model_access_contracts::inference::{BlockHeader, Chunk, ContentBlock, LlmRuntimeApi};
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
+    Arc, Mutex,
 };
 use tool_services::FakeToolRuntime;
 
@@ -118,12 +121,69 @@ fn calls_then_answer(calls: Vec<(&'static str, &'static str)>) -> impl LlmRuntim
     })
 }
 
-/// 监听器记录的工具内容块状态，一行一个 `工具名:状态`，按发出的顺序排列。
-type SeenToolStates = Arc<Mutex<Vec<String>>>;
+/// 按发布顺序记录工具调用的开始和结束。
+#[derive(Default, Clone)]
+struct SeenToolCalls {
+    started: Vec<String>,
+    completed: Vec<(String, &'static str)>,
+}
+
+/// 一个工具结果的名字。
+fn result_name(result: &ToolResult) -> &'static str {
+    match result {
+        ToolResult::Completed(_) => "Completed",
+        ToolResult::Failed(_) => "Failed",
+        ToolResult::Rejected(_) => "Rejected",
+        ToolResult::Cancelled => "Cancelled",
+        ToolResult::Skipped => "Skipped",
+        ToolResult::OutcomeUnknown => "OutcomeUnknown",
+    }
+}
+
+/// 订阅工具调用的开始和结束事件，记下每个事件的调用标识和结果。
+fn listen_tool_states(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<SeenToolCalls>> {
+    let seen = Arc::new(Mutex::new(SeenToolCalls::default()));
+    {
+        let sink = Arc::clone(&seen);
+        ctx.on::<ToolCallStartedEvent>(Listener::sync(move |_, payload: ToolCallStarted| {
+            sink.lock().unwrap().started.push(payload.call_id);
+            Ok(())
+        }))
+        .unwrap();
+    }
+    {
+        let sink = Arc::clone(&seen);
+        ctx.on::<ToolCallCompletedEvent>(Listener::sync(move |_, payload: ToolCallCompleted| {
+            sink.lock()
+                .unwrap()
+                .completed
+                .push((payload.call_id, result_name(&payload.result)));
+            Ok(())
+        }))
+        .unwrap();
+    }
+    seen
+}
+
+/// 读取目前已经记录的工具调用事件。
+fn tool_calls_seen(seen: &SeenToolCalls) -> SeenToolCalls {
+    seen.clone()
+}
+
+/// 等到条件成立；超过 [`WAIT`] 让测试失败，避免测试挂住。
+async fn wait_for(condition: impl Fn() -> bool) {
+    let waited = tokio::time::timeout(WAIT, async {
+        while !condition() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    assert!(waited.is_ok(), "timed out waiting for the tool runtime");
+}
 
 /// 装配一个带工具权限的 Loop 引擎，并监听工具内容块的状态。
 ///
-/// 返回宿主、Loop 引擎、工具运行时替身、运行上下文的 Fiber 句柄和监听器记录的状态。
+/// 返回宿主、Loop 引擎、工具运行时替身、运行上下文的 Fiber 句柄和监听器记录的事件。
 /// 宿主和 Fiber 句柄必须由调用方持有到测试结束，否则运行上下文会提前关闭。
 async fn engine_with_tool_states(
     fake: FakeToolRuntime,
@@ -133,7 +193,7 @@ async fn engine_with_tool_states(
     LoopEngine,
     FakeToolRuntime,
     cordis_plugin_sdk::FiberHandle,
-    SeenToolStates,
+    Arc<Mutex<SeenToolCalls>>,
 ) {
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
@@ -155,66 +215,57 @@ async fn engine_with_tool_states(
     (host, engine, fake, fiber, states)
 }
 
-/// 订阅内容块事件，把每个工具内容块的状态写成一行。
-fn listen_tool_states(ctx: &cordis_plugin_sdk::PluginRunContext) -> SeenToolStates {
-    let states = SeenToolStates::default();
-    let sink = Arc::clone(&states);
-    ctx.on::<MessagePartUpdatedEvent>(Listener::sync(move |_, event: EventMessagePartUpdated| {
-        if let Part::ToolPart(part) = &event.properties.part {
-            sink.lock()
-                .unwrap()
-                .push(format!("{}:{}", part.tool, status_name(&part.state)));
-        }
-        Ok(())
-    }))
-    .unwrap();
-    states
-}
+/// 用给定的两个调用跑完一次运行：等到两个调用都开始执行后放行它们。
+///
+/// 返回监听器记录的工具调用事件和运行报告。
+async fn engine_with_two_calls(
+    calls: &[(&'static str, &'static str)],
+) -> (SeenToolCalls, LoopReport) {
+    let (_host, engine, fake, _fiber, seen) =
+        engine_with_tool_states(FakeToolRuntime::new(), calls_then_answer(calls.to_vec())).await;
+    let handle = Arc::new(engine.create(input()).unwrap());
+    let running = Arc::clone(&handle);
+    let task = tokio::spawn(async move { running.run().await });
 
-/// 工具内容块当前状态的名字。
-fn status_name(state: &ToolState) -> &'static str {
-    match state {
-        ToolState::Pending(_) => "pending",
-        ToolState::Running(_) => "running",
-        ToolState::Stalled(_) => "stalled",
-        ToolState::Completed(_) => "completed",
-        ToolState::Error(_) => "error",
+    let expected = calls.len();
+    wait_for(|| fake.started_ids().len() == expected).await;
+    for (id, _) in calls {
+        fake.release(id);
     }
+    // 运行结束后再读取记录：读取期间不能持有锁，否则运行里的监听器写不进来。
+    let report = task.await.unwrap();
+    (tool_calls_seen(&seen.lock().unwrap()), report)
 }
 
-/// 返回目前已经记录的、处于 `status` 状态的工具内容块数量。
-fn count_tool_states(states: &SeenToolStates, status: &str) -> usize {
-    tool_states(states)
-        .iter()
-        .filter(|state| state.ends_with(&format!(":{status}")))
-        .count()
+/// SDV for `LoopEngine::notify_tool_started`
+///
+/// # Brief
+/// 1. 模型在同一轮里返回两个可并行工具的调用。
+/// 2. 确认每个调用各有一条开始事件和一条结束事件，都带模型给出的调用标识。
+#[tokio::test]
+async fn sdv_each_call_has_its_own_start_and_completion() {
+    let (seen, report) = engine_with_two_calls(&[("call-a", "fast"), ("call-b", "fast")]).await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(seen.started, ["call-a", "call-b"]);
+    assert_eq!(
+        seen.completed,
+        [
+            ("call-a".to_owned(), "Completed"),
+            ("call-b".to_owned(), "Completed")
+        ]
+    );
 }
 
-/// 读取目前已经记录的工具内容块状态。
-fn tool_states(states: &SeenToolStates) -> Vec<String> {
-    states.lock().unwrap().clone()
-}
-
-/// 等到条件成立；超过 [`WAIT`] 让测试失败，避免测试挂住。
-async fn wait_for(condition: impl Fn() -> bool) {
-    let waited = tokio::time::timeout(WAIT, async {
-        while !condition() {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await;
-    assert!(waited.is_ok(), "timed out waiting for the tool runtime");
-}
-
-/// SDV for `LoopEngine::publish_tool_state`
+/// SDV for `LoopEngine::notify_tool_completed`
 ///
 /// # Brief
 /// 1. 模型在同一轮里返回三个可并行工具的调用，三个调用都不放行。
-/// 2. 确认此时没有终态：每个调用只有运行中的状态。
-/// 3. 放行后确认每个调用都发布了已完成终态，数量与调用数一致。
+/// 2. 确认此时三个调用都有开始事件、没有结束事件。
+/// 3. 放行后确认每个调用都发布了已完成结束事件，数量与调用数一致。
 #[tokio::test]
-async fn sdv_calls_that_finish_publish_a_completed_state() {
-    let (_host, engine, fake, _fiber, states) = engine_with_tool_states(
+async fn sdv_calls_that_finish_publish_start_and_completed() {
+    let (_host, engine, fake, _fiber, seen) = engine_with_tool_states(
         FakeToolRuntime::new(),
         calls_then_answer(vec![("a", "fast"), ("b", "fast"), ("c", "fast")]),
     )
@@ -224,11 +275,12 @@ async fn sdv_calls_that_finish_publish_a_completed_state() {
     let task = tokio::spawn(async move { running.run().await });
 
     wait_for(|| fake.started_ids().len() == 3).await;
-    assert_eq!(
-        count_tool_states(&states, "completed"),
-        0,
-        "before the batch returns a call has no final state: {:?}",
-        tool_states(&states)
+    let before = tool_calls_seen(&seen.lock().unwrap());
+    assert_eq!(before.started, ["a", "b", "c"]);
+    assert!(
+        before.completed.is_empty(),
+        "a call that has not returned has no completion event: {:?}",
+        before.completed
     );
 
     fake.release("a");
@@ -236,44 +288,53 @@ async fn sdv_calls_that_finish_publish_a_completed_state() {
     fake.release("c");
     let report = task.await.unwrap();
     assert_eq!(report.outcome, LoopOutcome::Completed);
+    let after = tool_calls_seen(&seen.lock().unwrap());
     assert_eq!(
-        count_tool_states(&states, "completed"),
-        3,
-        "every call publishes a completed final state: {:?}",
-        tool_states(&states)
+        after.completed,
+        [
+            ("a".to_owned(), "Completed"),
+            ("b".to_owned(), "Completed"),
+            ("c".to_owned(), "Completed")
+        ],
+        "every call publishes a completed event when it returns"
     );
 }
 
-/// SDV for `LoopEngine::publish_tool_state`
+/// SDV for `LoopEngine::notify_tool_completed`
 ///
 /// # Brief
 /// 1. 模型返回两个替身不提供的工具的调用，两个调用在准备时就被拒绝。
-/// 2. 确认运行正常完成，每个调用都发布了出错终态。
+/// 2. 确认运行正常完成：没有调用发布开始事件，每个调用都发布了结果为被拒绝的结束事件。
 #[tokio::test]
-async fn sdv_calls_rejected_during_preparation_publish_an_error_state() {
-    let (_host, engine, _fake, _fiber, states) = engine_with_tool_states(
+async fn sdv_calls_rejected_during_preparation_publish_completed_only() {
+    let (_host, engine, _fake, _fiber, seen) = engine_with_tool_states(
         FakeToolRuntime::new(),
         calls_then_answer(vec![("a", "missing"), ("b", "missing")]),
     )
     .await;
     let report = engine.create(input()).unwrap().run().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
+    let seen = tool_calls_seen(&seen.lock().unwrap());
+    assert!(
+        seen.started.is_empty(),
+        "a call rejected before it runs has no start event: {:?}",
+        seen.started
+    );
     assert_eq!(
-        count_tool_states(&states, "error"),
-        2,
-        "a call rejected before it runs publishes an error final state: {:?}",
-        tool_states(&states)
+        seen.completed,
+        [("a".to_owned(), "Rejected"), ("b".to_owned(), "Rejected")]
     );
 }
 
-/// SDV for `LoopEngine::publish_tool_state`
+/// SDV for `LoopEngine::notify_tool_completed`
 ///
 /// # Brief
 /// 1. 模型返回三个必须独占执行的调用；第一个调用执行期间中断运行，再放行它。
-/// 2. 确认运行结果为已中断，三个调用都发布了终态，包括没有执行的两个。
+/// 2. 确认运行结果为已中断，只有第一个调用发布了开始事件，三个调用都发布了结束事件，
+///    包括没有执行的两个。
 #[tokio::test]
-async fn sdv_calls_cancelled_before_they_run_publish_an_error_state() {
-    let (_host, engine, fake, _fiber, states) = engine_with_tool_states(
+async fn sdv_calls_cancelled_before_they_run_publish_completed_only() {
+    let (_host, engine, fake, _fiber, seen) = engine_with_tool_states(
         FakeToolRuntime::new(),
         calls_then_answer(vec![("a", "solo"), ("b", "solo"), ("c", "solo")]),
     )
@@ -292,10 +353,15 @@ async fn sdv_calls_cancelled_before_they_run_publish_an_error_state() {
         ["a"],
         "no call after the interrupted one starts running"
     );
+    let seen = tool_calls_seen(&seen.lock().unwrap());
+    assert_eq!(seen.started, ["a"]);
     assert_eq!(
-        count_tool_states(&states, "error"),
-        3,
-        "every call publishes a final state, including the two that never ran: {:?}",
-        tool_states(&states)
+        seen.completed,
+        [
+            ("a".to_owned(), "Cancelled"),
+            ("b".to_owned(), "Cancelled"),
+            ("c".to_owned(), "Cancelled")
+        ],
+        "every call publishes a completion event, including the two that never ran"
     );
 }

@@ -63,6 +63,23 @@ impl LoopEngine {
     }
 }
 
+impl LoopEngine {
+    /// 通知事件发布失败只记一条调试日志；事件发布失败不影响运行。
+    pub(super) fn report_emit_failure(
+        event: &'static str,
+        emitted: Result<(), cordis_plugin_sdk::DispatchError>,
+    ) {
+        if let Err(error) = emitted {
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                event,
+                error = ?error,
+                "runtime_event_emit_failed"
+            );
+        }
+    }
+}
+
 impl LoopFactory for LoopEngine {
     type Handle = DefaultLoopHandle;
 

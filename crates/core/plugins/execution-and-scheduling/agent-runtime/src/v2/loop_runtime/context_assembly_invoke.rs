@@ -54,21 +54,7 @@ impl LoopEngine {
         result.map(|_| ())
     }
 
-    /// 通知事件发布失败只记一条调试日志。
-    fn report_emit_failure(
-        event: &'static str,
-        emitted: Result<(), cordis_plugin_sdk::DispatchError>,
-    ) {
-        if let Err(error) = emitted {
-            tracing::debug!(
-                target: super::LOG_TARGET,
-                event,
-                error = ?error,
-                "runtime_event_emit_failed"
-            );
-        }
-    }
-
+    /// 组装本轮的模型请求，返回组装出的消息数量；这个方法本身不发布事件。
     async fn assemble_context(
         &self,
         ctx: &mut LoopContext,
