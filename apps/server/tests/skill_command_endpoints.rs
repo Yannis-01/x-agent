@@ -167,6 +167,10 @@ impl ProjectDir {
             _directory: directory,
         }
     }
+
+    fn path(&self) -> &std::path::Path {
+        self._directory.path()
+    }
 }
 
 impl Drop for ProjectDir {
@@ -180,9 +184,18 @@ impl Drop for ProjectDir {
 
 /// 调用方先取 `SERIAL`，再把它传入：守卫随 `Running` 一起存活到测试结束，
 /// 所以环境变量和当前目录在整个服务运行期间都只属于这一个测试。
-async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
+async fn start(serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
+    start_with(serial, |_| {}).await
+}
+
+/// 启动服务，并在启动之前让 `setup` 向项目目录里放好文件，例如项目级的配置。
+async fn start_with(
+    serial: tokio::sync::MutexGuard<'static, ()>,
+    setup: impl FnOnce(&std::path::Path),
+) -> Running {
     let home = IsolatedHome::new();
     let project = ProjectDir::enter();
+    setup(project.path());
     let data = tempfile::tempdir().unwrap();
     let service = LocalService::open(data.path(), "127.0.0.1:0".parse().unwrap(), LAUNCHER)
         .await
@@ -207,7 +220,7 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
         data,
         _home: home,
         _project: project,
-        _serial,
+        _serial: serial,
         serve,
         tool_runtime,
         attachments,
@@ -1814,5 +1827,53 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     // one use.
     send().await;
     assert_eq!(record(&usage_file)["usageCount"], 1);
+    server.serve.abort();
+}
+
+/// 技能搜索的开关是配置项 `skillSearchEnabled`，默认开启。把它写进项目级的
+/// 配置文件并设为 `false` 后：`skill_search` 工具不再注册，全部扩展注入上下文，
+/// 清单里也不再提示模型去搜索。
+#[tokio::test]
+async fn the_search_switch_is_read_from_the_settings_file() {
+    use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolSchemaQuery};
+    let server = start_with(SERIAL.lock().await, |project| {
+        let settings = project.join(".cac").join("settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{\"skillSearchEnabled\": false}").unwrap();
+    })
+    .await;
+    install_assets(&server).await;
+    let (runtime, authority) = server
+        .tool_runtime
+        .as_ref()
+        .expect("the server assembles a tool runtime");
+    let caller = authority
+        .caller("skill-command-smoke".into(), "session".into(), Vec::new())
+        .expect("the authority mints a caller");
+    let access = ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default())
+        .expect("the authority accepts the root scope");
+    let listed = runtime
+        .schemas(&ToolSchemaQuery::new(access))
+        .expect("the registered tools can be listed");
+    let names: Vec<String> = listed
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.as_str().to_owned())
+        .collect();
+    assert!(names.iter().any(|name| name == "Skill"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name == "skill_search"),
+        "the search tool is not registered while the switch is off: {names:?}"
+    );
+
+    // Every extension is injected, and the listing no longer points at the
+    // search tool.
+    let listing = listing_text(&server);
+    assert!(
+        listing.contains("`/deploy`: Ship the workspace"),
+        "{listing}"
+    );
+    assert!(listing.contains("`/release`: Cut a release"), "{listing}");
+    assert!(!listing.contains("skill_search"), "{listing}");
     server.serve.abort();
 }
