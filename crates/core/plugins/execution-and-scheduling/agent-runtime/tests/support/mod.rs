@@ -5,16 +5,16 @@
 
 #[path = "loop_services.rs"]
 pub mod loop_services;
+#[path = "pending_asks.rs"]
+pub mod pending_asks;
 
 use context_management_contracts::context::ContextApi;
 use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime};
 use loop_services::ContextService;
 use std::sync::{Arc, OnceLock};
 
-/// 创建宿主、发布给定的上下文服务，并捕获一个能看到该服务的插件代次运行上下文。
-async fn host_with_context(context: impl ContextApi + 'static) -> (PluginRunContext, Runtime) {
-    let host = Runtime::new(tokio::runtime::Handle::current());
-    loop_services::publish_context(&host, context).await;
+/// 捕获一个能看到上下文服务的插件代次运行上下文。
+async fn capture_context(host: &Runtime) -> PluginRunContext {
     let captured = Arc::new(OnceLock::new());
     let cell = Arc::clone(&captured);
     host.context()
@@ -31,7 +31,14 @@ async fn host_with_context(context: impl ContextApi + 'static) -> (PluginRunCont
         )
         .await
         .expect("detached context must activate");
-    let ctx = captured.get().expect("context captured").clone();
+    captured.get().expect("context captured").clone()
+}
+
+/// 创建宿主、发布给定的上下文服务，并捕获一个能看到该服务的插件代次运行上下文。
+async fn host_with_context(context: impl ContextApi + 'static) -> (PluginRunContext, Runtime) {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    loop_services::publish_context(&host, context).await;
+    let ctx = capture_context(&host).await;
     (ctx, host)
 }
 
@@ -50,17 +57,13 @@ pub struct ContextTestContext {
     pub ctx: PluginRunContext,
     /// 上下文替身记录的调用序列，用于核对获取与创建的先后。
     pub context: loop_services::TestContext,
-    /// 持有代次的宿主；字段只为生命周期，不直接使用。
-    _host: Runtime,
+    /// 持有代次的宿主；可在运行上下文创建后继续发布其他服务。
+    pub host: Runtime,
 }
 
 /// 创建一个发布了上下文服务替身的 Cordis 代次并捕获其运行上下文。
 pub async fn context_test_context() -> ContextTestContext {
     let context = loop_services::TestContext::default();
     let (ctx, host) = host_with_context(context.clone()).await;
-    ContextTestContext {
-        ctx,
-        context,
-        _host: host,
-    }
+    ContextTestContext { ctx, context, host }
 }

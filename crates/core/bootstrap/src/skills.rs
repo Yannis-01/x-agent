@@ -1,26 +1,30 @@
 //! 技能的 HTTP 边界，与 `core-openapi/src/v1/skill` 和 `v2/skill` 中的 OpenAPI
 //! 契约对齐；两个版本声明的是同一组操作，这里由同一批处理函数提供服务：
 //!
-//! GET    /api/v{1,2}/skill              列表（query: directory, workspace, include_bundled）
+//! GET    /api/v{1,2}/skill              列表（query: directory, workspace, includeBundled）
 //! GET    /api/v{1,2}/skill/exists?id=   是否存在（isProject 指定只查项目级或用户级）
 //! POST   /api/v{1,2}/skill/enable       body { id, state? }
 //! POST   /api/v{1,2}/skill/disable      body { id }
-//! DELETE /api/v{1,2}/skill              body { id }
-//! POST   /api/v{1,2}/skill/validate     body { file_path }
+//! DELETE /api/v{1,2}/skill              body { id, scope? }
+//! POST   /api/v{1,2}/skill/validate     body { filePath }
 //! GET    /api/v1/skill/detail?id=       详情（正文超过 80 行 / 5000 字符时截断）
 //! GET    /api/v2/skill/{name}           详情，形状按 v2 契约的 `SkillDetailResponse`
 //!
 //! 资产通过 query 或 body 中的 `id` 定位；v2 的详情是例外，名称在路径里。
+//!
+//! 项目级的技能随工作目录变化。处理函数从请求的 `directory` 参数或请求头
+//! 取得工作目录（见 `RequestDirectory`），并把它交给技能目录；没有给出时
+//! 使用进程的当前工作目录。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState};
+use agent_plugin_http::RequestDirectory;
 use axum::{
     Json,
     extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
 };
-use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
-use core_wire::requests::skill::{SkillGetPath, SkillGetQuery};
+use core_wire::requests::skill::{SkillGetPath, SkillGetQuery, SkillGetQueryScope};
 use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
 use extension_management_contracts::extensions::SkillDetail;
 use extension_management_contracts::requests::skill::{
@@ -31,7 +35,8 @@ use extension_management_contracts::responses::skill::{
     SkillExistsResponse, SkillExistsResponseData, SkillInfo, SkillInfoSkillState, SkillInfoSource,
     SkillValidateResponse, SkillValidationError,
 };
-use skill_command_contracts::{ExtensionError, ExtensionScope, SkillSummary};
+use skill_command_contracts::{ExtensionScope, SkillState};
+use std::path::PathBuf;
 
 /// 设计规定的详情截断阈值。
 const DETAIL_LINE_LIMIT: usize = 80;
@@ -66,14 +71,17 @@ fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdent
     state.identify(headers, crate::device_credentials::TokenScope::Read)
 }
 
-fn extension_error(error: ExtensionError) -> Response {
+fn extension_error(error: skill_command_contracts::ExtensionError) -> Response {
+    use skill_command_contracts::ExtensionError;
     let (status, code) = match &error {
         ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-        ExtensionError::Disabled(_) => (StatusCode::FORBIDDEN, "permission_denied"),
+        ExtensionError::Disabled(_) | ExtensionError::NotInvocable(_, _) => {
+            (StatusCode::FORBIDDEN, "permission_denied")
+        }
         ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
         ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
         ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        // 这个来源不提供该操作（例如插件或 MCP 提供的资产不能被删除）。
+        // 这个来源不提供该操作（例如插件提供的资产不能被删除）。
         ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
     };
     (
@@ -90,34 +98,47 @@ fn receipt(success: bool, message: impl Into<String>) -> Response {
     (StatusCode::OK, Json(body)).into_response()
 }
 
-fn skill_state(enabled: bool) -> SkillInfoSkillState {
-    if enabled {
-        SkillInfoSkillState::On
-    } else {
-        SkillInfoSkillState::Off
+/// 这次请求对应的工作目录：请求体或查询参数中的 `directory` 优先，其次是
+/// 中间件从请求头或查询参数中解析出的目录。
+fn directory(explicit: Option<&str>, request: &RequestDirectory) -> PathBuf {
+    match explicit.map(str::trim) {
+        Some(directory) if !directory.is_empty() => PathBuf::from(directory),
+        _ => request.as_path().to_path_buf(),
+    }
+}
+
+fn state_of(state: SkillState) -> SkillInfoSkillState {
+    match state {
+        SkillState::On => SkillInfoSkillState::On,
+        SkillState::NameOnly => SkillInfoSkillState::NameOnly,
+        SkillState::UserOnly => SkillInfoSkillState::UserOnly,
+        SkillState::Off => SkillInfoSkillState::Off,
     }
 }
 
 fn source_of(scope: ExtensionScope) -> SkillInfoSource {
+    use skill_command_contracts::CompatSource;
     match scope {
-        // 用户根或项目根下的文件型技能即为原生技能。
-        ExtensionScope::User | ExtensionScope::Project => SkillInfoSource::Skill,
+        ExtensionScope::Compat(CompatSource::Claude) => SkillInfoSource::Claude,
+        ExtensionScope::Compat(CompatSource::Agents) => SkillInfoSource::Agents,
+        // 规范没有为 OpenCode、插件和内置来源定义单独的取值，它们都作为技能返回。
+        _ => SkillInfoSource::Skill,
     }
 }
 
 /// 把目录摘要投影为线协议形状。`content` 只在详情视图中填充；
 /// 列表视图中省略。
-fn info(summary: &SkillSummary, content: Option<String>) -> SkillInfo {
+fn info(summary: &skill_command_contracts::SkillSummary, content: Option<String>) -> SkillInfo {
     SkillInfo {
         name: summary.name.clone(),
         description: Some(summary.description.clone()),
         location: summary.path.clone(),
         content: content.unwrap_or_default(),
-        user_invocable: Some(true),
+        user_invocable: Some(summary.fields.policy.user_invocable),
         source: Some(source_of(summary.scope)),
-        scope: Some(summary.scope.to_string()),
-        enabled: Some(summary.enabled),
-        skill_state: Some(skill_state(summary.enabled)),
+        scope: Some(summary.scope.as_str().to_owned()),
+        enabled: Some(summary.enabled()),
+        skill_state: Some(state_of(summary.state)),
         plugin_name: None,
     }
 }
@@ -125,7 +146,8 @@ fn info(summary: &SkillSummary, content: Option<String>) -> SkillInfo {
 pub(crate) async fn list(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Query(_query): Query<SkillListQuery>,
+    request: RequestDirectory,
+    Query(query): Query<SkillListQuery>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
@@ -133,17 +155,25 @@ pub(crate) async fn list(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
-    let skills = match service.list() {
+    let directory = directory(query.directory.as_deref(), &request);
+    let skills = match service.list_at(Some(&directory)) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
-    let items: Vec<SkillInfo> = skills.iter().map(|s| info(s, None)).collect();
+    // 内置技能默认不列出；调用方用 `includeBundled` 明确要求时才包含。
+    let include_bundled = query.include_bundled.unwrap_or(false);
+    let items: Vec<SkillInfo> = skills
+        .iter()
+        .filter(|skill| include_bundled || skill.scope != ExtensionScope::Builtin)
+        .map(|skill| info(skill, None))
+        .collect();
     Json(items).into_response()
 }
 
 pub(crate) async fn exists(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Query(query): Query<SkillExistsQueryParams>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
@@ -152,20 +182,22 @@ pub(crate) async fn exists(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
+    let directory = directory(query.directory.as_deref(), &request);
     // 调用方指明作用域时只查该作用域：项目级和用户级可以各有一份同名技能，
     // “用户级有没有”不能用它“项目级有没有”来回答。
     let is_exist = match query.is_project {
         Some(project) => service
-            .get_in_scope(
+            .get_in_scope_at(
                 &query.id,
                 if project {
                     ExtensionScope::Project
                 } else {
                     ExtensionScope::User
                 },
+                Some(&directory),
             )
             .is_ok(),
-        None => service.get(&query.id).is_ok(),
+        None => service.get_at(&query.id, Some(&directory)).is_ok(),
     };
     Json(SkillExistsResponse {
         success: true,
@@ -182,15 +214,50 @@ pub(crate) struct SkillExistsQueryParams {
     /// 只检查项目级（`true`）或用户级（`false`）；缺省时两个作用域都算。
     #[serde(default, rename = "isProject")]
     pub is_project: Option<bool>,
+    #[serde(default)]
+    pub directory: Option<String>,
+}
+
+fn scope_from_wire(scope: SkillGetQueryScope) -> ExtensionScope {
+    use skill_command_contracts::PluginScope;
+    match scope {
+        SkillGetQueryScope::User => ExtensionScope::User,
+        SkillGetQueryScope::Additional => ExtensionScope::Additional,
+        SkillGetQueryScope::Project => ExtensionScope::Project,
+        SkillGetQueryScope::UserPlugin => ExtensionScope::Plugin(PluginScope::User),
+        SkillGetQueryScope::ProjectPlugin => ExtensionScope::Plugin(PluginScope::Project),
+        SkillGetQueryScope::LocalPlugin => ExtensionScope::Plugin(PluginScope::Local),
+    }
+}
+
+fn scope_to_wire(scope: ExtensionScope) -> SkillDetailDataScope {
+    use skill_command_contracts::{CompatSource, PluginScope};
+    match scope {
+        ExtensionScope::Additional => SkillDetailDataScope::Additional,
+        ExtensionScope::Project => SkillDetailDataScope::Project,
+        ExtensionScope::Plugin(PluginScope::User) => SkillDetailDataScope::UserPlugin,
+        ExtensionScope::Plugin(PluginScope::Project) => SkillDetailDataScope::ProjectPlugin,
+        ExtensionScope::Plugin(PluginScope::Local) | ExtensionScope::Local => {
+            SkillDetailDataScope::LocalPlugin
+        }
+        // 规范没有为内置来源和 OpenCode 兼容来源定义取值，按用户级返回。
+        ExtensionScope::User
+        | ExtensionScope::Builtin
+        | ExtensionScope::Compat(CompatSource::OpenCode)
+        | ExtensionScope::Compat(CompatSource::Claude)
+        | ExtensionScope::Compat(CompatSource::Agents) => SkillDetailDataScope::User,
+    }
 }
 
 /// `GET /api/v2/skill/{name}`：v2 的详情。与 v1 的详情读取同一份数据，
 /// 回执的形状按 v2 契约：`{ success, message, data }`。技能不存在时返回 404。
+/// 给出 `scope` 时只在该作用域中查找，不做同名裁决。
 pub(crate) async fn detail_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Path(path): Path<SkillGetPath>,
-    Query(_query): Query<SkillGetQuery>,
+    Query(query): Query<SkillGetQuery>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
@@ -198,22 +265,40 @@ pub(crate) async fn detail_v2(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
-    let skill = match service.get(&path.name) {
+    let directory = directory(None, &request);
+    let skill = match query.scope {
+        Some(scope) => {
+            service.get_in_scope_at(&path.name, scope_from_wire(scope), Some(&directory))
+        }
+        None => service.get_at(&path.name, Some(&directory)),
+    };
+    let skill = match skill {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
+    // `pluginName` 和 `location` 用来在插件技能之间精确定位；文件型技能没有
+    // 插件名，给出插件名时不会匹配。
+    if query
+        .plugin_name
+        .as_deref()
+        .is_some_and(|plugin| !plugin.is_empty())
+    {
+        return extension_error(skill_command_contracts::ExtensionError::NotFound(path.name));
+    }
+    if let Some(location) = query.location.as_deref()
+        && !location.is_empty()
+        && location != skill.summary.path
+    {
+        return extension_error(skill_command_contracts::ExtensionError::NotFound(path.name));
+    }
     let (content, truncated) = truncate(&skill.content);
-    let scope = match skill.summary.scope {
-        ExtensionScope::User => SkillDetailDataScope::User,
-        ExtensionScope::Project => SkillDetailDataScope::Project,
-    };
     Json(SkillDetailResponse {
         success: true,
         message: format!("skill {} detail", path.name),
         data: SkillDetailData {
             id: skill.summary.name.clone(),
             description: skill.summary.description.clone(),
-            scope,
+            scope: scope_to_wire(skill.summary.scope),
             // 文件型技能不属于任何插件。
             plugin_name: String::new(),
             location: skill.summary.path.clone(),
@@ -229,6 +314,7 @@ pub(crate) async fn detail_v2(
 pub(crate) async fn detail(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Query(query): Query<SkillDetailQueryParams>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
@@ -237,7 +323,8 @@ pub(crate) async fn detail(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
-    let skill = match service.get(&query.id) {
+    let directory = directory(query.directory.as_deref(), &request);
+    let skill = match service.get_at(&query.id, Some(&directory)) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
@@ -258,6 +345,8 @@ pub(crate) async fn detail(
 pub(crate) struct SkillDetailQueryParams {
     #[serde(default)]
     pub id: String,
+    #[serde(default)]
+    pub directory: Option<String>,
 }
 
 /// 按设计先按行、再按字符截断，并报告是否发生了截断。
@@ -297,6 +386,7 @@ fn truncate(content: &str) -> (String, bool) {
 pub(crate) async fn enable(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     body: Option<Json<SkillEnableRequest>>,
 ) -> Response {
     // 启用和禁用会修改持久化状态，与删除一样属于写操作：要求 write 作用域的 token。
@@ -309,32 +399,20 @@ pub(crate) async fn enable(
     let Some(Json(request)) = body else {
         return receipt(false, "id is required");
     };
-    // 本次交付只建模开/关两种状态。规范里定义的受限状态（`name-only`、
-    // `user-only`）尚未实现：收到这类请求必须明确拒绝。把它们当作完全启用并
-    // 回执成功，会让调用方以为限制已经生效，而技能实际上被完整启用了。
-    if let Some(state) = &request.state {
-        let (name, hint) = match state {
-            SkillEnableRequestState::NameOnly => ("name-only", "the skill will be fully enabled"),
-            SkillEnableRequestState::UserOnly => ("user-only", "project-level skills stay enabled"),
-        };
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(ErrorResponse::new(
-                "validation",
-                format!(
-                    "skill state \"{name}\" is not supported yet; omit \"state\" to enable ({hint})"
-                ),
-                false,
-            )),
-        )
-            .into_response();
-    }
-    set_enabled(state, request.id, true).await
+    // `state` 省略时恢复为完全启用；给出时使用设计的中间状态。
+    let skill_state = match request.state {
+        None => SkillState::On,
+        Some(SkillEnableRequestState::NameOnly) => SkillState::NameOnly,
+        Some(SkillEnableRequestState::UserOnly) => SkillState::UserOnly,
+    };
+    let directory = directory(request.directory.as_deref(), &request_dir);
+    set_state(state, &request.id, skill_state, &directory).await
 }
 
 pub(crate) async fn disable(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     body: Option<Json<SkillDisableRequest>>,
 ) -> Response {
     // 同上：禁用也是写操作。
@@ -347,21 +425,28 @@ pub(crate) async fn disable(
     let Some(Json(request)) = body else {
         return receipt(false, "id is required");
     };
-    set_enabled(state, request.id, false).await
+    let directory = directory(request.directory.as_deref(), &request_dir);
+    set_state(state, &request.id, SkillState::Off, &directory).await
 }
 
-async fn set_enabled(state: ServerState, id: String, enabled: bool) -> Response {
-    let Some(service) = state.managed_skills.clone() else {
+async fn set_state(
+    server: ServerState,
+    id: &str,
+    state: SkillState,
+    directory: &std::path::Path,
+) -> Response {
+    let Some(service) = server.managed_skills.clone() else {
         return unavailable();
     };
-    match service.set_enabled(&id, enabled) {
-        Ok(_) => receipt(
-            true,
-            format!(
-                "skill {id} {}",
-                if enabled { "enabled" } else { "disabled" }
-            ),
-        ),
+    match service.set_state_at(id, state, Some(directory)) {
+        Ok(_) => {
+            let message = if state == SkillState::Off {
+                format!("skill {id} disabled")
+            } else {
+                format!("skill {} set to {}", id, state.as_str())
+            };
+            receipt(true, message)
+        }
         Err(error) => extension_error(error),
     }
 }
@@ -369,6 +454,7 @@ async fn set_enabled(state: ServerState, id: String, enabled: bool) -> Response 
 pub(crate) async fn delete(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     body: Option<Json<SkillRemoveRequest>>,
 ) -> Response {
     // 删除属于写操作：要求 write 作用域的 token。
@@ -384,6 +470,7 @@ pub(crate) async fn delete(
     let Some(service) = state.managed_skills.clone() else {
         return unavailable();
     };
+    let directory = directory(request.directory.as_deref(), &request_dir);
     // 请求指定了作用域时，必须删除该作用域里的那一份。按名称查询得到的是
     // 同名裁决后的胜出者（项目级覆盖用户级），用它来删除会让“删除用户级技能”
     // 实际删掉项目级的副本。该作用域里没有同名资产时拒绝删除，不回退到别的作用域。
@@ -391,35 +478,28 @@ pub(crate) async fn delete(
     // 删除交给目录完成：由它使用资产在磁盘上的原生路径。这里不再把摘要里的
     // `path` 当作文件路径，它是展示字符串，分隔符已被统一成正斜杠，在 Unix 上
     // 拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
-    let removed = match request.scope {
-        Some(SkillRemoveRequestScope::User) => {
-            service.remove_in_scope(&request.id, ExtensionScope::User)
-        }
-        Some(SkillRemoveRequestScope::Project) => {
-            service.remove_in_scope(&request.id, ExtensionScope::Project)
-        }
-        // 额外目录的作用域不在本次交付范围内；明确拒绝，不猜测删除目标。
-        Some(SkillRemoveRequestScope::Additional) => {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(ErrorResponse::new(
-                    "validation",
-                    "scope \"additional\" is not supported; use \"user\" or \"project\"",
-                    false,
-                )),
-            )
-                .into_response();
-        }
+    let scope = match request.scope {
+        Some(SkillRemoveRequestScope::User) => Some(ExtensionScope::User),
+        Some(SkillRemoveRequestScope::Project) => Some(ExtensionScope::Project),
+        Some(SkillRemoveRequestScope::Additional) => Some(ExtensionScope::Additional),
+        None => None,
+    };
+    let removed = match scope {
+        Some(scope) => service.remove_in_scope_at(&request.id, scope, Some(&directory)),
         // 未指定作用域：删除同名裁决后的胜出者，所以要先确定它在哪个作用域。
-        None => match service.get(&request.id) {
-            Ok(skill) => service.remove_in_scope(&request.id, skill.summary.scope),
+        None => match service.get_at(&request.id, Some(&directory)) {
+            Ok(skill) => {
+                service.remove_in_scope_at(&request.id, skill.summary.scope, Some(&directory))
+            }
             Err(error) => Err(error),
         },
     };
     match removed {
         Ok(true) => receipt(true, format!("skill {} removed", request.id)),
         // 目录里已经没有这个技能：如实报告未删除，不回执成功。
-        Ok(false) => extension_error(ExtensionError::NotFound(request.id)),
+        Ok(false) => extension_error(skill_command_contracts::ExtensionError::NotFound(
+            request.id,
+        )),
         Err(error) => extension_error(error),
     }
 }
@@ -433,18 +513,17 @@ pub(crate) async fn validate(
         return unauthorized();
     }
     let Some(Json(request)) = body else {
-        return receipt(false, "file_path is required");
+        return receipt(false, "filePath is required");
     };
-    // 读取和解析放到阻塞线程池：`file_path` 指向的是用户选择的任意文件，
-    // 同步读会占住处理请求的执行线程。读取本身由 `read_frontmatter_file`
-    // 限制在 64 KiB 以内，所以不会按文件大小分配内存。
+    // 读取和解析放到阻塞线程池：`filePath` 指向的是用户选择的任意文件，
+    // 同步读会占住处理请求的执行线程。读取本身由校验器限制在 64 KiB 以内，
+    // 所以不会按文件大小分配内存。
     let file_path = request.file_path;
     let loaded = tokio::task::spawn_blocking(move || {
-        read_frontmatter_file(std::path::Path::new(&file_path), DEFAULT_MAX_FILE_BYTES)
+        codeagent_extension_assets::validate_skill_file(std::path::Path::new(&file_path))
     })
     .await;
-    let mut errors = Vec::new();
-    let frontmatter = match loaded {
+    let errors = match loaded {
         // 阻塞任务 panic 或被取消：按内部错误处理，不把请求挂死。
         Err(error) => {
             return (
@@ -453,53 +532,23 @@ pub(crate) async fn validate(
             )
                 .into_response();
         }
-        Ok(Err(error)) => {
-            errors.push(SkillValidationError {
-                field: "path".into(),
-                line: None,
-                message: format!("cannot read skill file: {error}"),
-                suggestion: Some(error.reason().to_owned()),
-            });
-            return Json(SkillValidateResponse {
-                valid: false,
-                errors,
+        Ok(Err(error)) => vec![SkillValidationError {
+            field: "path".into(),
+            line: None,
+            message: format!("cannot read skill file: {error}"),
+            suggestion: Some(error.reason().to_owned()),
+        }],
+        Ok(Ok(report)) => report
+            .issues
+            .into_iter()
+            .map(|issue| SkillValidationError {
+                field: issue.field,
+                line: issue.line.map(|line| line as f64),
+                message: issue.message,
+                suggestion: issue.suggestion.map(str::to_owned),
             })
-            .into_response();
-        }
-        Ok(Ok(frontmatter)) => frontmatter,
+            .collect(),
     };
-    match frontmatter.text("name") {
-        None => errors.push(SkillValidationError {
-            field: "name".into(),
-            line: None,
-            message: "frontmatter is missing a name".into(),
-            suggestion: Some("add `name: <kebab-case-id>`".into()),
-        }),
-        // 校验接口必须使用与技能目录相同的名称规则。只检查字段是否存在，
-        // 会把含空格、斜杠或控制字符的名称报告为有效，而目录在加载时会拒绝
-        // 这些名称，用户拿到的结论与实际能否使用不一致。
-        Some(name) => {
-            if let Err(error) = codeagent_extension_assets::validate_skill_name(name) {
-                errors.push(SkillValidationError {
-                    field: "name".into(),
-                    line: None,
-                    message: format!("skill name {name:?} is not a valid asset name: {error}"),
-                    suggestion: Some(format!(
-                        "use 1 to 128 ASCII letters, digits, `-`, `_` or `:` ({})",
-                        error.reason()
-                    )),
-                });
-            }
-        }
-    }
-    if frontmatter.body.trim().is_empty() {
-        errors.push(SkillValidationError {
-            field: "body".into(),
-            line: None,
-            message: "skill body is empty".into(),
-            suggestion: Some("add the instructions below the frontmatter".into()),
-        });
-    }
     Json(SkillValidateResponse {
         valid: errors.is_empty(),
         errors,

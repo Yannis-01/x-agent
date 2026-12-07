@@ -1,0 +1,529 @@
+use super::*;
+use serde_json::json;
+
+// ---------- 辅助 ----------
+
+fn record(revision: Revision, entry: EntryValue) -> EntryRecord {
+    let created_at = entry_timestamp_millis(&entry).unwrap_or(0);
+    EntryRecord {
+        revision,
+        entry,
+        operation_id: None,
+        created_at,
+    }
+}
+
+fn header() -> EntryRecord {
+    record(
+        0,
+        json!({"type": "format", "version": 2, "timestamp": "2026-01-01T00:00:00Z"}),
+    )
+}
+
+fn message(uuid: &str, id: &str, role: &str) -> EntryValue {
+    json!({
+        "type": role,
+        "uuid": uuid,
+        "timestamp": "2026-01-01T00:00:01Z",
+        "message": {"id": id, "role": role, "content": [{"type": "text", "text": id}]},
+    })
+}
+
+fn content(revision: Revision, uuid: &str, id: &str, role: &str) -> EntryRecord {
+    record(revision, message(uuid, id, role))
+}
+
+fn op(revision: Revision, kind: &str, extra: serde_json::Value) -> EntryRecord {
+    let mut payload = json!({"kind": kind});
+    if let (Some(map), Some(extra)) = (payload.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra {
+            map.insert(key.clone(), value.clone());
+        }
+    }
+    record(
+        revision,
+        json!({
+            "type": "op",
+            "uuid": format!("op-{revision}"),
+            "timestamp": "2026-01-01T00:00:02Z",
+            "op": payload,
+        }),
+    )
+}
+
+fn ids(replayed: &Replayed) -> Vec<String> {
+    replayed
+        .records
+        .iter()
+        .map(|record| {
+            record.entry["message"]["id"]
+                .as_str()
+                .unwrap_or("<none>")
+                .to_owned()
+        })
+        .collect()
+}
+
+fn plain() -> Vec<EntryRecord> {
+    vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+    ]
+}
+
+// ---------- 版本头 ----------
+
+#[test]
+fn empty_transcript_replays_to_nothing() {
+    let replayed = replay(&[], &ReplayOptions::default()).expect("empty is valid");
+    assert!(replayed.records.is_empty());
+}
+
+#[test]
+fn missing_header_is_unsupported() {
+    let records = vec![content(1, "u1", "msg-1", "user")];
+    assert!(matches!(
+        replay(&records, &ReplayOptions::default()),
+        Err(ReplayError::UnsupportedFormat { found: None })
+    ));
+}
+
+#[test]
+fn wrong_version_is_unsupported() {
+    let records = vec![record(0, json!({"type": "format", "version": 1}))];
+    assert!(matches!(
+        replay(&records, &ReplayOptions::default()),
+        Err(ReplayError::UnsupportedFormat { found: Some(1) })
+    ));
+}
+
+// ---------- 追加 ----------
+
+#[test]
+fn content_entries_append_in_file_order() {
+    let replayed = replay(&plain(), &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-2", "msg-3"]);
+}
+
+#[test]
+fn metadata_is_kept_out_of_the_view_but_returned_after_messages() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        record(2, json!({"type": "tag", "tag": "x"})),
+        content(3, "a1", "msg-2", "assistant"),
+        record(4, json!({"type": "mode", "mode": "normal"})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let kinds: Vec<&str> = replayed
+        .records
+        .iter()
+        .map(|record| record.entry["type"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, ["user", "assistant", "tag", "mode"]);
+}
+
+#[test]
+fn duplicate_uuid_on_content_is_diagnosed_and_dropped() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "u1", "msg-2", "assistant"),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1"]);
+    assert_eq!(replayed.diagnostics.len(), 1);
+}
+
+// ---------- insert ----------
+
+#[test]
+fn insert_before_anchor_places_message_at_that_position() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        op(
+            3,
+            "insert",
+            json!({"anchor": "a1", "with": [message("x1", "msg-x", "user")]}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-x", "msg-2"]);
+}
+
+#[test]
+fn insert_without_anchor_appends_at_the_end() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        op(
+            2,
+            "insert",
+            json!({"with": [message("x1", "msg-x", "user")]}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-x"]);
+}
+
+#[test]
+fn insert_with_missing_anchor_is_skipped() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        op(
+            2,
+            "insert",
+            json!({"anchor": "nope", "with": [message("x1", "msg-x", "user")]}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1"]);
+    assert_eq!(replayed.diagnostics.len(), 1);
+}
+
+// ---------- delete ----------
+
+#[test]
+fn delete_single_message() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+        op(4, "delete", json!({"from": "a1", "to": "a1"})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-3"]);
+}
+
+#[test]
+fn delete_range_removes_everything_between() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+        content(4, "a2", "msg-4", "assistant"),
+        op(5, "delete", json!({"from": "a1", "to": "u2"})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-4"]);
+}
+
+#[test]
+fn delete_first_of_many_keeps_the_rest_untouched() {
+    let mut records = vec![header()];
+    for index in 1..=10 {
+        records.push(content(
+            index as u64,
+            &format!("m{index}"),
+            &format!("msg-{index}"),
+            "user",
+        ));
+    }
+    records.push(op(11, "delete", json!({"from": "m1", "to": "m1"})));
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let expected: Vec<String> = (2..=10).map(|index| format!("msg-{index}")).collect();
+    assert_eq!(ids(&replayed), expected);
+    // 被删除消息的 uuid 全部重新对齐：视图里不应出现 m1
+    assert!(
+        !replayed
+            .records
+            .iter()
+            .any(|record| record.entry["uuid"] == "m1")
+    );
+}
+
+#[test]
+fn delete_with_unknown_endpoint_is_skipped() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        op(3, "delete", json!({"from": "u1", "to": "gone"})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-2"]);
+    assert_eq!(replayed.diagnostics.len(), 1);
+}
+
+// ---------- replace ----------
+
+#[test]
+fn replace_swaps_the_range_for_inline_entries() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+        op(
+            4,
+            "replace",
+            json!({"from": "a1", "to": "a1", "with": [message("n1", "msg-new", "assistant")]}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-new", "msg-3"]);
+}
+
+#[test]
+fn replace_with_empty_payload_deletes_the_range() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        op(3, "replace", json!({"from": "a1", "to": "a1", "with": []})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1"]);
+}
+
+// ---------- rewind ----------
+
+#[test]
+fn rewind_removes_anchor_and_everything_after() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "a1", "msg-2", "assistant"),
+        content(3, "u2", "msg-3", "user"),
+        op(4, "rewind", json!({"anchor": "a1"})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1"]);
+}
+
+#[test]
+fn rewind_without_anchor_clears_the_view() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        op(2, "rewind", json!({})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert!(ids(&replayed).is_empty());
+}
+
+/// init 条目固定排在输出最前，且不会被 rewind 清掉：`load_init` 依赖第一条就是它。
+#[test]
+fn init_entry_is_pinned_ahead_of_the_view_and_survives_rewind() {
+    let init = record(
+        1,
+        json!({
+            "type": "system",
+            "uuid": "init",
+            "isMeta": true,
+            "timestamp": "2026-01-01T00:00:00Z",
+            "message": {"role": "system", "subtype": "init", "cwd": "/tmp"},
+        }),
+    );
+    let records = vec![
+        header(),
+        init,
+        content(2, "u1", "msg-1", "user"),
+        op(3, "rewind", json!({})),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    let ids: Vec<Option<&str>> = replayed
+        .records
+        .iter()
+        .map(|record| record.entry["message"]["id"].as_str())
+        .collect();
+    assert_eq!(replayed.records.len(), 1);
+    assert_eq!(ids, [None]);
+    assert_eq!(replayed.records[0].entry["uuid"], "init");
+}
+
+// ---------- compact ----------
+
+fn compact_fixture() -> Vec<EntryRecord> {
+    let mut records = vec![header()];
+    records.push(content(1, "u1", "msg-1", "user"));
+    records.push(content(2, "a1", "msg-2", "assistant"));
+    records.push(op(
+        3,
+        "compact",
+        json!({
+            "from": "u1",
+            "to": "a1",
+            "with": [
+                message("b1", "compact-boundary-op-3", "system"),
+                {"type": "user", "uuid": "s1", "timestamp": "2026-01-01T00:00:03Z",
+                 "isCompactSummary": true,
+                 "message": {"id": "compact-summary-op-3", "role": "user",
+                             "content": [{"type": "text", "text": "summary"}]}},
+            ],
+        }),
+    ));
+    records
+}
+
+#[test]
+fn compact_replaces_the_whole_range_with_boundary_and_summary() {
+    let replayed = replay(&compact_fixture(), &ReplayOptions::default()).unwrap();
+    assert_eq!(
+        ids(&replayed),
+        ["compact-boundary-op-3", "compact-summary-op-3"]
+    );
+    assert_eq!(
+        replayed.records[1].entry["isCompactSummary"],
+        serde_json::Value::Bool(true)
+    );
+}
+
+#[test]
+fn compact_keeps_the_tail_outside_the_range() {
+    let mut records = compact_fixture();
+    records.push(content(4, "u2", "msg-3", "user"));
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(
+        ids(&replayed),
+        ["compact-boundary-op-3", "compact-summary-op-3", "msg-3"]
+    );
+}
+
+#[test]
+fn post_compact_only_starts_at_the_last_compact_op() {
+    let mut records = compact_fixture();
+    records.push(content(4, "u2", "msg-3", "user"));
+    let replayed = replay(
+        &records,
+        &ReplayOptions {
+            post_compact_only: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ids(&replayed),
+        ["compact-boundary-op-3", "compact-summary-op-3", "msg-3"]
+    );
+}
+
+#[test]
+fn keep_pre_compact_keeps_old_messages_and_appends_the_summary() {
+    let replayed = replay(
+        &compact_fixture(),
+        &ReplayOptions {
+            keep_pre_compact: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        ids(&replayed),
+        [
+            "msg-1",
+            "msg-2",
+            "compact-boundary-op-3",
+            "compact-summary-op-3"
+        ]
+    );
+}
+
+#[test]
+fn second_compact_applies_to_the_current_view() {
+    let mut records = compact_fixture();
+    records.push(content(4, "u2", "msg-3", "user"));
+    records.push(op(
+        5,
+        "compact",
+        json!({
+            "from": "s1",
+            "to": "u2",
+            "with": [message("s2", "compact-summary-op-5", "user")],
+        }),
+    ));
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(
+        ids(&replayed),
+        ["compact-boundary-op-3", "compact-summary-op-5"]
+    );
+    assert_eq!(last_compact_index(&records), Some(5));
+}
+
+// ---------- 历史视图 ----------
+
+#[test]
+fn history_view_returns_all_content_and_inline_entries() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        op(2, "delete", json!({"from": "u1", "to": "u1"})),
+        op(
+            3,
+            "insert",
+            json!({"with": [message("x1", "msg-x", "user")]}),
+        ),
+    ];
+    let replayed = replay(
+        &records,
+        &ReplayOptions {
+            keep_dead_branches: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-x"]);
+}
+
+#[test]
+fn keep_all_leaves_behaves_like_history_view() {
+    let replayed = replay(
+        &plain(),
+        &ReplayOptions {
+            keep_all_leaves: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-2", "msg-3"]);
+}
+
+// ---------- 内联条目错误 ----------
+
+#[test]
+fn invalid_inline_entry_is_dropped_and_op_still_applies() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        op(
+            2,
+            "insert",
+            json!({"with": [
+                {"type": "user", "message": {"id": "msg-x"}},
+                message("ok1", "msg-ok", "user")
+            ]}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1", "msg-ok"]);
+    assert_eq!(replayed.diagnostics.len(), 1);
+}
+
+#[test]
+fn inline_entries_share_the_op_revision() {
+    let replayed = replay(&compact_fixture(), &ReplayOptions::default()).unwrap();
+    assert!(replayed.records.iter().all(|record| record.revision == 3));
+}
+
+#[test]
+fn unparsable_op_is_skipped_with_a_diagnostic() {
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        record(
+            2,
+            json!({"type": "op", "uuid": "op-2", "timestamp": "2026-01-01T00:00:02Z",
+                   "op": {"kind": "unknown"}}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert_eq!(ids(&replayed), ["msg-1"]);
+    assert_eq!(replayed.diagnostics.len(), 1);
+}

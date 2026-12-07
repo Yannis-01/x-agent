@@ -1,15 +1,17 @@
 //! 文件型技能目录插件。
 //!
-//! 本次交付覆盖发现、列表/详情、启用/禁用和
-//! 提示词渲染。搜索、文件监控、市场安装和模型工具
-//! 刻意留作后续独立工作。
+//! 覆盖发现、列表/详情、四种可见性状态、按工作目录扫描、与配置模块的对接
+//! 和斜杠命令的注册。技能搜索工具见 `skill-search` 插件。文件监控、市场安装
+//! 留作后续独立工作。
 
 mod catalog;
 mod plugin;
+mod settings;
 mod slash;
 
 pub use catalog::{FileSystemSkillProvider, SkillCatalog, SkillConfig};
 pub use plugin::SkillPlugin;
+pub use settings::settings_from_effective;
 pub use slash::SkillSlashSync;
 
 mod descriptor;

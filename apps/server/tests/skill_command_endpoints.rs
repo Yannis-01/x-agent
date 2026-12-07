@@ -158,31 +158,40 @@ impl ProjectDir {
     fn enter() -> Self {
         let previous = std::env::current_dir().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        // SAFETY: 当前目录同样是进程级状态；调用方持有 `SERIAL`。
-        unsafe {
-            std::env::set_current_dir(directory.path()).unwrap();
-        }
+        // 当前目录同样是进程级状态；调用方持有 `SERIAL`，期间没有别的测试运行。
+        std::env::set_current_dir(directory.path()).unwrap();
         Self {
             previous,
             _directory: directory,
         }
     }
+
+    fn path(&self) -> &std::path::Path {
+        self._directory.path()
+    }
 }
 
 impl Drop for ProjectDir {
     fn drop(&mut self) {
-        // SAFETY: 同上。
-        unsafe {
-            let _ = std::env::set_current_dir(&self.previous);
-        }
+        // 同上。
+        let _ = std::env::set_current_dir(&self.previous);
     }
 }
 
 /// 调用方先取 `SERIAL`，再把它传入：守卫随 `Running` 一起存活到测试结束，
 /// 所以环境变量和当前目录在整个服务运行期间都只属于这一个测试。
-async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
+async fn start(serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
+    start_with(serial, |_| {}).await
+}
+
+/// 启动服务，并在启动之前让 `setup` 向项目目录里放好文件，例如项目级的配置。
+async fn start_with(
+    serial: tokio::sync::MutexGuard<'static, ()>,
+    setup: impl FnOnce(&std::path::Path),
+) -> Running {
     let home = IsolatedHome::new();
     let project = ProjectDir::enter();
+    setup(project.path());
     let data = tempfile::tempdir().unwrap();
     let service = LocalService::open(data.path(), "127.0.0.1:0".parse().unwrap(), LAUNCHER)
         .await
@@ -196,7 +205,7 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
     let attachments = service.context_attachments();
     let serve = tokio::spawn(service.serve_until(pending()));
     // 等监听器开始接受连接后再发第一个请求。
-    for _ in 0..50 {
+    for _ in 0_u32..50 {
         if TcpStream::connect(address).await.is_ok() {
             break;
         }
@@ -207,7 +216,7 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
         data,
         _home: home,
         _project: project,
-        _serial,
+        _serial: serial,
         serve,
         tool_runtime,
         attachments,
@@ -472,7 +481,7 @@ async fn the_server_registers_the_skill_tool_at_startup() {
 #[tokio::test]
 async fn the_server_puts_the_available_assets_into_every_request() {
     use context_management_contracts::context::context_attachments::{
-        AttachmentContext, AttachmentType, CollectType, ContextAttachmentsApi,
+        AttachmentContext, AttachmentType, CollectType,
     };
     use core_contracts::SessionId;
 
@@ -498,7 +507,8 @@ async fn the_server_puts_the_available_assets_into_every_request() {
         session_id: SessionId::from("skill-command-smoke"),
         collect_type: CollectType::TurnStart,
         messages: Vec::new(),
-        context_window: 0,
+        // 与真实模型相当的上下文窗口：清单中描述的总预算是它的 1%。
+        context_window: 200_000,
         model: core_contracts::ModelRef {
             provider_id: "test-provider".into(),
             model_id: "test-model".into(),
@@ -1202,5 +1212,709 @@ async fn the_remaining_v2_paths_of_skills_commands_and_slash_commands_work() {
     assert_eq!(status, 200, "{executed}");
     assert_eq!(executed["type"], "submit", "{executed}");
     assert_eq!(executed["content"], "Ship a release.", "{executed}");
+    server.serve.abort();
+}
+
+/// 当前注入给模型的技能清单文本。
+fn listing_text(server: &Running) -> String {
+    use context_management_contracts::context::context_attachments::{
+        AttachmentContext, AttachmentType, CollectType,
+    };
+    let attachments = server
+        .attachments
+        .as_ref()
+        .expect("the server assembles the context attachments service");
+    let request = AttachmentContext {
+        session_id: core_contracts::SessionId::from("skill-command-smoke"),
+        collect_type: CollectType::TurnStart,
+        messages: Vec::new(),
+        context_window: 200_000,
+        model: core_contracts::ModelRef {
+            provider_id: "test-provider".into(),
+            model_id: "test-model".into(),
+        },
+    };
+    attachments
+        .api
+        .static_attachments(&request)
+        .into_iter()
+        .filter(|attachment| attachment.r#type == AttachmentType::SkillListing)
+        .map(|attachment| {
+            attachment
+                .content
+                .downcast_ref::<String>()
+                .cloned()
+                .expect("the skill listing carries text")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn names_of(items: &serde_json::Value) -> Vec<String> {
+    items
+        .as_array()
+        .expect("an array")
+        .iter()
+        .filter_map(|item| item["name"].as_str().map(str::to_owned))
+        .collect()
+}
+
+async fn set_skill_state(
+    address: std::net::SocketAddr,
+    id: &str,
+    state: Option<&str>,
+) -> serde_json::Value {
+    let body = match state {
+        Some(state) => serde_json::json!({ "id": id, "state": state }),
+        None => serde_json::json!({ "id": id }),
+    };
+    let (status, answer) = request(
+        address,
+        "POST",
+        "/api/v2/skill/enable",
+        Some(LAUNCHER),
+        Some(&body),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    answer
+}
+
+async fn skill_state_of(address: std::net::SocketAddr, id: &str) -> serde_json::Value {
+    let (status, skills) = request(address, "GET", "/api/v2/skill", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{skills}");
+    skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == id)
+        .cloned()
+        .unwrap_or_else(|| panic!("{id} is listed: {skills}"))
+}
+
+/// 四种可见性状态通过接口设置，并决定技能出现在哪里、谁能调用它。
+#[tokio::test]
+async fn the_four_visibility_states_are_served_and_enforced() {
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let address = server.address;
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().unwrap().to_owned();
+
+    // `name-only`: listed for the model with its name alone, callable by the user.
+    let answer = set_skill_state(address, "deploy", Some("name-only")).await;
+    assert_eq!(answer["success"], true, "{answer}");
+    assert_eq!(answer["message"], "skill deploy set to name-only");
+    let skill = skill_state_of(address, "deploy").await;
+    assert_eq!(skill["skillState"], "name-only", "{skill}");
+    assert_eq!(skill["enabled"], true, "{skill}");
+    let listing = listing_text(&server);
+    assert!(listing.contains("- `/deploy`\n"), "{listing}");
+    assert!(
+        !listing.contains("`/deploy`: Ship the workspace"),
+        "{listing}"
+    );
+    let (status, answer) = command_status(
+        address,
+        &session_id,
+        serde_json::json!({ "command": "deploy" }),
+    )
+    .await;
+    assert_eq!(
+        status, 202,
+        "a name-only skill can still be called by the user: {answer}"
+    );
+
+    // `user-only`: hidden from the model, refused when the model's tool loads it.
+    set_skill_state(address, "deploy", Some("user-only")).await;
+    assert!(!listing_text(&server).contains("`/deploy`"));
+    let (status, answer) = command_status(
+        address,
+        &session_id,
+        serde_json::json!({ "command": "deploy" }),
+    )
+    .await;
+    assert_eq!(
+        status, 202,
+        "a user-only skill can be called by the user: {answer}"
+    );
+
+    // `off`: refused for everyone.
+    let (status, answer) = request(
+        address,
+        "POST",
+        "/api/v2/skill/disable",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "id": "deploy" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{answer}");
+    let skill = skill_state_of(address, "deploy").await;
+    assert_eq!(skill["skillState"], "off", "{skill}");
+    assert_eq!(skill["enabled"], false, "{skill}");
+    let (status, answer) = command_status(
+        address,
+        &session_id,
+        serde_json::json!({ "command": "deploy" }),
+    )
+    .await;
+    assert_eq!(status, 403, "{answer}");
+    assert_eq!(answer["code"], "command_not_invocable", "{answer}");
+
+    // Without `state` the skill is fully enabled again.
+    set_skill_state(address, "deploy", None).await;
+    assert_eq!(skill_state_of(address, "deploy").await["skillState"], "on");
+    assert!(listing_text(&server).contains("`/deploy`: Ship the workspace"));
+    server.serve.abort();
+}
+
+/// 发送会话命令，返回状态码和返回内容。
+async fn command_status(
+    address: std::net::SocketAddr,
+    session_id: &str,
+    body: serde_json::Value,
+) -> (u16, serde_json::Value) {
+    request(
+        address,
+        "POST",
+        &format!("/api/v2/session/{session_id}/command"),
+        Some(LAUNCHER),
+        Some(&body),
+    )
+    .await
+}
+
+/// 文件头中的调用控制字段决定用户和模型各自能否调用。
+#[tokio::test]
+async fn the_calling_switches_in_the_frontmatter_are_enforced() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    std::fs::create_dir_all(server.user_skills_dir().join("hidden")).unwrap();
+    std::fs::write(
+        server.user_skills_dir().join("hidden").join("SKILL.md"),
+        "---\nname: hidden\ndescription: Only for the model\nuser-invocable: false\n---\nBody.\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(server.user_commands_dir()).unwrap();
+    std::fs::write(
+        server.user_commands_dir().join("secret.md"),
+        "---\ndescription: Not offered to anyone\nhide-from-slash-command-tool: true\n---\nBody.\n",
+    )
+    .unwrap();
+    // The slash registry is synchronised once a second.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().unwrap().to_owned();
+
+    let (_, listed) = request(
+        address,
+        "GET",
+        "/api/v1/slash-command",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    let names = names_of(&listed);
+    assert!(!names.contains(&"hidden".to_owned()), "{names:?}");
+    assert!(!names.contains(&"secret".to_owned()), "{names:?}");
+
+    // The skill is still reported by the catalogue, with its switch.
+    let (_, skills) = request(address, "GET", "/api/v2/skill", Some(LAUNCHER), None).await;
+    let hidden = skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|skill| skill["name"] == "hidden")
+        .expect("the skill is listed");
+    assert_eq!(hidden["userInvocable"], false, "{hidden}");
+
+    // Calling it as a slash command is refused.
+    let (status, answer) = command_status(
+        address,
+        &session_id,
+        serde_json::json!({ "command": "hidden" }),
+    )
+    .await;
+    assert_eq!(status, 403, "{answer}");
+    let (status, answer) = command_status(
+        address,
+        &session_id,
+        serde_json::json!({ "command": "secret" }),
+    )
+    .await;
+    assert_eq!(status, 403, "{answer}");
+    server.serve.abort();
+}
+
+/// 请求中的 `directory` 决定去哪里找项目级的技能和命令。
+#[tokio::test]
+async fn the_directory_of_the_request_selects_the_project_assets() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(first.path().join(".git")).unwrap();
+    write_project_skill(first.path(), "only-first", "First.");
+    write_project_skill(second.path(), "only-second", "Second.");
+    write_project_command(
+        &first.path().join(".cac").join("commands"),
+        "in-first",
+        "First command.",
+    );
+    write_project_command(
+        &second.path().join(".cac").join("commands"),
+        "in-second",
+        "Second command.",
+    );
+    // A command in a directory below the repository root is found from there.
+    write_project_command(
+        &first
+            .path()
+            .join("packages")
+            .join("one")
+            .join(".cac")
+            .join("commands"),
+        "nested",
+        "Nested command.",
+    );
+    // A command local to the working directory is not shared through the repository.
+    write_project_command(
+        &first.path().join(".cac").join("local").join("commands"),
+        "mine",
+        "Local command.",
+    );
+
+    async fn list(address: std::net::SocketAddr, path: String, query: String) -> serde_json::Value {
+        let (status, items) = request(
+            address,
+            "GET",
+            &format!("{path}?directory={query}"),
+            Some(LAUNCHER),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{items}");
+        items
+    }
+    let first_dir = first.path().to_string_lossy().replace('\\', "/");
+    let second_dir = second.path().to_string_lossy().replace('\\', "/");
+    let nested_dir = first
+        .path()
+        .join("packages")
+        .join("one")
+        .to_string_lossy()
+        .replace('\\', "/");
+
+    let list = |path: &str, directory: &str| list(address, path.to_owned(), directory.to_owned());
+    let skills = list("/api/v2/skill", &first_dir).await;
+    assert!(
+        names_of(&skills).contains(&"only-first".to_owned()),
+        "{skills}"
+    );
+    assert!(
+        !names_of(&skills).contains(&"only-second".to_owned()),
+        "{skills}"
+    );
+    let skills = list("/api/v2/skill", &second_dir).await;
+    assert!(
+        names_of(&skills).contains(&"only-second".to_owned()),
+        "{skills}"
+    );
+
+    let commands = list("/api/v2/command/all", &nested_dir).await;
+    let names = names_of(&commands);
+    assert!(names.contains(&"nested".to_owned()), "{names:?}");
+    assert!(
+        names.contains(&"in-first".to_owned()),
+        "commands of the repository root are found from a subdirectory: {names:?}"
+    );
+    assert!(!names.contains(&"in-second".to_owned()), "{names:?}");
+    assert!(
+        !names.contains(&"mine".to_owned()),
+        "a local command belongs to its own directory: {names:?}"
+    );
+    let mine = list("/api/v2/command/all", &first_dir).await;
+    assert!(names_of(&mine).contains(&"mine".to_owned()), "{mine}");
+    let mine = mine
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|command| command["name"] == "mine")
+        .unwrap();
+    assert_eq!(mine["scope"], "global", "{mine}");
+    server.serve.abort();
+}
+
+fn write_project_skill(root: &std::path::Path, name: &str, body: &str) {
+    let file = root.join(".cac").join("skills").join(name).join("SKILL.md");
+    std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+    std::fs::write(
+        file,
+        format!("---\nname: {name}\ndescription: A project skill\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+fn write_project_command(root: &std::path::Path, name: &str, body: &str) {
+    std::fs::create_dir_all(root).unwrap();
+    std::fs::write(
+        root.join(format!("{name}.md")),
+        format!("---\ndescription: A project command\n---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+/// 命令的接口返回文件头中的策略字段，并推导自动补全用的参数提示。
+#[tokio::test]
+async fn commands_carry_their_policy_fields_and_argument_hints() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    let commands = server.user_commands_dir();
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(
+        commands.join("review.md"),
+        "---\ndescription: Review a change\nname: Code review\nargument-hint: \"[branch]\"\n\
+         arguments: branch severity\nmodel: default\neffort: high\ncontext: fork\nagent: reviewer\n\
+         allowed-tools: Read, Grep\nversion: \"1.2.0\"\n---\nReview $branch.\n",
+    )
+    .unwrap();
+    std::fs::write(
+        commands.join("fix.md"),
+        "---\ndescription: Fix an issue\n---\nFix $1 then $ARGUMENTS.\n",
+    )
+    .unwrap();
+    let (status, listed) = request(address, "GET", "/api/v2/command", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{listed}");
+    let by = |name: &str| {
+        listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|command| command["name"] == name)
+            .cloned()
+            .unwrap_or_else(|| panic!("{name} is listed: {listed}"))
+    };
+    let review = by("review");
+    assert_eq!(review["model"], "default", "{review}");
+    assert_eq!(review["agent"], "reviewer", "{review}");
+    assert_eq!(review["subtask"], true, "{review}");
+    assert_eq!(review["version"], "1.2.0", "{review}");
+    assert_eq!(review["hints"], serde_json::json!(["[branch]"]), "{review}");
+    assert_eq!(review["scope"], "global", "{review}");
+    assert_eq!(review["source"], "command", "{review}");
+    assert_eq!(review["type"], "prompt", "{review}");
+    let fix = by("fix");
+    assert_eq!(
+        fix["hints"],
+        serde_json::json!(["$1", "$ARGUMENTS"]),
+        "{fix}"
+    );
+    assert_eq!(fix["subtask"], false, "{fix}");
+
+    // The detail carries the version too.
+    let (status, detail) = request(
+        address,
+        "GET",
+        "/api/v2/command/review/detail",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{detail}");
+    assert_eq!(detail["version"], "1.2.0", "{detail}");
+    server.serve.abort();
+}
+
+/// 用户在 `/名称` 之后输入的参数，按设计的几种写法替换进正文。
+#[tokio::test]
+async fn the_body_is_rendered_with_the_arguments_and_the_built_in_variables() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    let commands = server.user_commands_dir();
+    std::fs::create_dir_all(&commands).unwrap();
+    std::fs::write(
+        commands.join("fix.md"),
+        "---\ndescription: Fix an issue\narguments: issue priority\n---\n\
+         Fix $issue with $priority. Again: $0 and $1. All: $*. Directory: ${CODEAGENT3_SKILL_DIR}. \
+         Session: ${CODEAGENT3_SESSION_ID}. Unknown: ${NOT_A_VARIABLE}. Broken: $ARGUMENTS[x].\n",
+    )
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let (status, session) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().unwrap().to_owned();
+    for path in [
+        "/api/v1/slash-command/execute",
+        "/api/v2/slash-command/execute",
+    ] {
+        let (status, executed) = request(
+            address,
+            "POST",
+            path,
+            Some(LAUNCHER),
+            Some(&serde_json::json!({ "line": "/fix 42 high", "session_id": session_id })),
+        )
+        .await;
+        assert_eq!(status, 200, "{executed}");
+        let content = executed["content"].as_str().unwrap();
+        assert!(content.contains("Fix 42 with high."), "{content}");
+        assert!(content.contains("Again: 42 and high."), "{content}");
+        assert!(content.contains("All: 42 high."), "{content}");
+        // The directory of the command uses forward slashes.
+        let directory = commands.to_string_lossy().replace('\\', "/");
+        assert!(
+            content.contains(&format!("Directory: {directory}.")),
+            "{content}"
+        );
+        assert!(
+            content.contains(&format!("Session: {session_id}.")),
+            "{content}"
+        );
+        // Unknown variables and malformed placeholders stay as written.
+        assert!(content.contains("Unknown: ${NOT_A_VARIABLE}."), "{content}");
+        assert!(content.contains("Broken: $ARGUMENTS[x]."), "{content}");
+    }
+    // The session command used by the TUI goes through the same rendering.
+    let (status, accepted) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session/{session_id}/command"),
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "command": "fix", "arguments": "7 low" })),
+    )
+    .await;
+    assert_eq!(status, 202, "{accepted}");
+    server.serve.abort();
+}
+
+/// 校验接口返回每个问题的字段、行号、说明和建议。
+#[tokio::test]
+async fn validation_reports_the_field_the_line_and_a_suggestion() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    let skill = server.user_skills_dir().join("broken").join("SKILL.md");
+    std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+    std::fs::write(
+        &skill,
+        "---\nname: broken\ndescription: A broken skill\ncontext: sideways\nshell: zsh\n---\nBody.\n",
+    )
+    .unwrap();
+    let (status, report) = request(
+        address,
+        "POST",
+        "/api/v2/skill/validate",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "filePath": skill.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(status, 200, "{report}");
+    assert_eq!(report["valid"], false, "{report}");
+    let errors = report["errors"].as_array().unwrap();
+    let by = |field: &str| {
+        errors
+            .iter()
+            .find(|error| error["field"] == field)
+            .cloned()
+            .unwrap_or_else(|| panic!("{field} is reported: {errors:?}"))
+    };
+    // The file starts with `---` on line 1, so `context` is on line 4.
+    let context = by("context");
+    assert_eq!(context["line"].as_f64(), Some(4.0_f64), "{context}");
+    assert_eq!(
+        context["message"], "unknown context \"sideways\"",
+        "{context}"
+    );
+    assert_eq!(context["suggestion"], "use `fork` or `inline`", "{context}");
+    let shell = by("shell");
+    assert_eq!(shell["line"].as_f64(), Some(5.0_f64), "{shell}");
+    assert!(shell["suggestion"].is_string(), "{shell}");
+
+    // A sound file passes.
+    std::fs::write(&skill, "---\nname: broken\ndescription: Fine\n---\nBody.\n").unwrap();
+    let (_, report) = request(
+        address,
+        "POST",
+        "/api/v2/skill/validate",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({ "filePath": skill.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(report["valid"], true, "{report}");
+    server.serve.abort();
+}
+
+/// 技能搜索默认开启：`skill_search` 工具已注册；清单列出常驻的扩展，并在末尾
+/// 告诉模型怎样找到其余的；用户调用命令后会留下使用记录。
+#[tokio::test]
+async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
+    use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolEffect, ToolSchemaQuery};
+    let server = start(SERIAL.lock().await).await;
+    install_assets(&server).await;
+    let (runtime, authority) = server
+        .tool_runtime
+        .as_ref()
+        .expect("the server assembles a tool runtime");
+    let caller = authority
+        .caller("skill-command-smoke".into(), "session".into(), Vec::new())
+        .expect("the authority mints a caller");
+    let access = ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default())
+        .expect("the authority accepts the root scope");
+    let listed = runtime
+        .schemas(&ToolSchemaQuery::new(access))
+        .expect("the registered tools can be listed");
+    let names: Vec<String> = listed
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.as_str().to_owned())
+        .collect();
+    for expected in ["Skill", "skill_search"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} must be registered at startup; registered tools: {names:?}"
+        );
+    }
+
+    // The search tool is read-only and asks for the task keywords.
+    let search = listed
+        .infos()
+        .iter()
+        .find(|info| info.schema.name.as_str() == "skill_search")
+        .expect("the search tool is registered");
+    assert_eq!(search.effect, ToolEffect::ReadOnly);
+    assert_eq!(
+        search.schema.input_schema["required"],
+        serde_json::json!(["query"]),
+        "{}",
+        search.schema.input_schema
+    );
+
+    // With few extensions all of them stay in the context, and the listing
+    // tells the model how to find any other one.
+    let listing = listing_text(&server);
+    assert!(
+        listing.contains("`/deploy`: Ship the workspace"),
+        "{listing}"
+    );
+    assert!(listing.contains("`/release`: Cut a release"), "{listing}");
+    assert!(
+        listing.contains("skill_search"),
+        "the listing must point the model at the search tool: {listing}"
+    );
+
+    // Using a command through the session endpoint leaves a usage record in
+    // the global state file in the home directory.
+    let (status, session) = request(
+        server.address,
+        "POST",
+        "/api/v1/session",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().unwrap().to_owned();
+    let send = || async {
+        let (status, accepted) = request(
+            server.address,
+            "POST",
+            &format!("/api/v2/session/{session_id}/command"),
+            Some(LAUNCHER),
+            Some(&serde_json::json!({ "command": "release" })),
+        )
+        .await;
+        assert_eq!(status, 202, "{accepted}");
+    };
+    send().await;
+    let home = std::env::var_os("USERPROFILE").expect("the test runs with an isolated home");
+    let state_file = std::path::Path::new(&home).join(".cac.json");
+    let release_record = |state_file: &std::path::Path| -> serde_json::Value {
+        let text =
+            std::fs::read_to_string(state_file).expect("using a command writes a usage record");
+        let state: serde_json::Value =
+            serde_json::from_str(&text).expect("the state file stays valid JSON");
+        state["skillUsage"]["release"].clone()
+    };
+    // Only the number of uses and the time of the last one are stored, under
+    // the name of the command.
+    let first = release_record(&state_file);
+    assert_eq!(first["usageCount"], 1_i32, "{first}");
+    assert!(first["lastUseAt"].is_u64(), "{first}");
+    assert_eq!(first.as_object().unwrap().len(), 2, "{first}");
+
+    // Using it again at once does not count: repeated uses within a minute are
+    // one use.
+    send().await;
+    assert_eq!(release_record(&state_file)["usageCount"], 1_i32);
+    server.serve.abort();
+}
+
+/// 技能搜索的开关是配置项 `skillSearchEnabled`，默认开启。把它写进项目级的
+/// 配置文件并设为 `false` 后：`skill_search` 工具不再注册，全部扩展注入上下文，
+/// 清单里也不再提示模型去搜索。
+#[tokio::test]
+async fn the_search_switch_is_read_from_the_settings_file() {
+    use tool_execution_contracts::{ToolAccessPolicy, ToolCatalog, ToolSchemaQuery};
+    let server = start_with(SERIAL.lock().await, |project| {
+        let settings = project.join(".cac").join("settings.json");
+        std::fs::create_dir_all(settings.parent().unwrap()).unwrap();
+        std::fs::write(&settings, "{\"skillSearchEnabled\": false}").unwrap();
+    })
+    .await;
+    install_assets(&server).await;
+    let (runtime, authority) = server
+        .tool_runtime
+        .as_ref()
+        .expect("the server assembles a tool runtime");
+    let caller = authority
+        .caller("skill-command-smoke".into(), "session".into(), Vec::new())
+        .expect("the authority mints a caller");
+    let access = ToolAccessPolicy::new(caller, authority.root_scope(), None, Default::default())
+        .expect("the authority accepts the root scope");
+    let listed = runtime
+        .schemas(&ToolSchemaQuery::new(access))
+        .expect("the registered tools can be listed");
+    let names: Vec<String> = listed
+        .infos()
+        .iter()
+        .map(|info| info.schema.name.as_str().to_owned())
+        .collect();
+    assert!(names.iter().any(|name| name == "Skill"), "{names:?}");
+    assert!(
+        !names.iter().any(|name| name == "skill_search"),
+        "the search tool is not registered while the switch is off: {names:?}"
+    );
+
+    // Every extension is injected, and the listing no longer points at the
+    // search tool.
+    let listing = listing_text(&server);
+    assert!(
+        listing.contains("`/deploy`: Ship the workspace"),
+        "{listing}"
+    );
+    assert!(listing.contains("`/release`: Cut a release"), "{listing}");
+    assert!(!listing.contains("skill_search"), "{listing}");
     server.serve.abort();
 }

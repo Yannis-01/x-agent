@@ -38,6 +38,9 @@ impl Plugin for Capture {
         Ok(())
     }
 }
+fn policy_id() -> ToolPolicyId {
+    ToolPolicyId::new()
+}
 async fn mount(
     f: &Fixture,
     id: ToolPolicyId,
@@ -54,7 +57,6 @@ async fn mount(
                     scope: f.authority.root_scope(),
                     priority: 0,
                     handler,
-                    middleware: vec![],
                 },
                 receipt: receipt.clone(),
             },
@@ -65,7 +67,16 @@ async fn mount(
     (owner, registration)
 }
 fn text(value: &'static str) -> ToolAfterHandler {
-    Arc::new(move |_| Box::pin(async move { Ok(ToolOutputDraft::new(ToolResult::text(value))) }))
+    Arc::new(move |_, _| Box::pin(async move { Ok(ToolOutputDraft::new(ToolResult::text(value))) }))
+}
+fn append(suffix: &'static str) -> ToolAfterHandler {
+    Arc::new(move |_, downstream| {
+        Box::pin(async move {
+            let mut draft = downstream;
+            draft.result = ToolResult::text(format!("{}{suffix}", draft.result.content.clone()));
+            Ok(draft)
+        })
+    })
 }
 #[tokio::test]
 async fn unregister_orders_admission_and_old_or_forged_receipts_do_not_remove_replacements() {
@@ -160,7 +171,7 @@ async fn wait_drop_and_runtime_remount_keep_actual_after_owner_and_old_service_c
     let (owner, _receipt) = mount(
         &f,
         id.clone(),
-        Arc::new(move |_| {
+        Arc::new(move |_, _| {
             let (e, r, d) = (e.clone(), r.clone(), d.clone());
             let first = invocation.fetch_add(1, Ordering::SeqCst) == 0;
             Box::pin(async move {
@@ -234,4 +245,116 @@ async fn wait_drop_and_runtime_remount_keep_actual_after_owner_and_old_service_c
     assert_eq!(handler_calls.load(Ordering::SeqCst), 2);
     let _ = owner.dispose().await.unwrap();
     assert!(next.dispose().await.unwrap().cleanup_failures.is_empty());
+}
+
+#[tokio::test]
+async fn after_policies_compose_downstream_first_and_outermost_last() {
+    let f = Fixture::new(1).await;
+    f.register(tool("after.compose", echo()).with_required_after(vec![]));
+    let (outer, _) = mount(&f, ToolPolicyId::new(), append("-outer")).await;
+    let (inner, _) = mount(&f, ToolPolicyId::new(), append("-inner")).await;
+    let result = f
+        .invoke(call("after.compose", json!({})), f.call_context())
+        .await;
+    let outcome = result.outcome();
+    assert!(
+        matches!(&outcome, Ok(ToolOutcome::Completed(r)) if r.content=="{}-inner-outer"),
+        "unexpected outcome: {outcome:?}"
+    );
+    inner.dispose().await.unwrap();
+    outer.dispose().await.unwrap();
+    f.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn after_policy_pass_through_keeps_the_downstream_value() {
+    let f = Fixture::new(1).await;
+    f.register(tool("after.pass", echo()).with_required_after(vec![]));
+    let (passthrough, _) = mount(
+        &f,
+        ToolPolicyId::new(),
+        Arc::new(|_, downstream| Box::pin(async move { Ok(downstream) })),
+    )
+    .await;
+    let (inner, _) = mount(&f, ToolPolicyId::new(), text("inner")).await;
+    let result = f
+        .invoke(call("after.pass", json!({})), f.call_context())
+        .await;
+    assert!(matches!(result.outcome(),Ok(ToolOutcome::Completed(r)) if r.content=="inner"));
+    passthrough.dispose().await.unwrap();
+    inner.dispose().await.unwrap();
+    f.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn optional_failure_reverts_every_rewrite_when_other_policies_are_required() {
+    let f = Fixture::new(1).await;
+    let required = ToolPolicyId::new();
+    f.register(tool("after.revert", echo()).with_required_after(vec![required.clone()]));
+    let (inner, _) = mount(&f, required, append("-inner")).await;
+    let (_outer, _) = mount(
+        &f,
+        policy_id(),
+        Arc::new(|_, _| {
+            Box::pin(async { Err::<ToolOutputDraft, _>(ToolRuntimeError::Unavailable) })
+        }),
+    )
+    .await;
+    let result = f
+        .invoke(call("after.revert", json!({})), f.call_context())
+        .await;
+    assert!(
+        matches!(result.outcome(), Ok(ToolOutcome::Completed(r)) if r.content == "{}"),
+        "an optional failure must revert to the original result"
+    );
+    inner.dispose().await.unwrap();
+    f.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn required_failure_fails_the_call_even_when_other_policies_succeed() {
+    let f = Fixture::new(1).await;
+    let required = ToolPolicyId::new();
+    f.register(tool("after.required-fail", echo()).with_required_after(vec![required.clone()]));
+    let (_outer, _) = mount(&f, policy_id(), append("-outer")).await;
+    let (failing, _) = mount(
+        &f,
+        required,
+        Arc::new(|_, _| {
+            Box::pin(async { Err::<ToolOutputDraft, _>(ToolRuntimeError::Unavailable) })
+        }),
+    )
+    .await;
+    let result = f
+        .invoke(call("after.required-fail", json!({})), f.call_context())
+        .await;
+    assert!(
+        matches!(result.outcome(), Err(ToolRuntimeError::Execution { .. })),
+        "a required policy failure must fail the call: {:?}",
+        result.outcome()
+    );
+    failing.dispose().await.unwrap();
+    f.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn optional_after_policy_failure_falls_back_to_the_original_result() {
+    let f = Fixture::new(1).await;
+    f.register(tool("after.optional", echo()).with_required_after(vec![]));
+    let (passthrough, _) = mount(&f, ToolPolicyId::new(), append("-kept")).await;
+    let (failing, _) = mount(
+        &f,
+        policy_id(),
+        Arc::new(|_, _| {
+            Box::pin(async { Err::<ToolOutputDraft, _>(ToolRuntimeError::Unavailable) })
+        }),
+    )
+    .await;
+    let result = f
+        .invoke(call("after.optional", json!({})), f.call_context())
+        .await;
+    assert!(matches!(result.outcome(),Ok(ToolOutcome::Completed(r)) if r.content=="{}"));
+    failing.dispose().await.unwrap();
+    passthrough.dispose().await.unwrap();
+    f.fiber.dispose().await.unwrap();
 }

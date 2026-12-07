@@ -12,6 +12,18 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
+/// 技能使用记录写进用户主目录下的全局状态文件。测试把主目录指向一个临时
+/// 目录，不改动真实的文件。
+fn isolate_usage_dir() {
+    static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
+    // SAFETY: these tests all set the same value.
+    unsafe {
+        std::env::set_var("USERPROFILE", directory.path());
+        std::env::set_var("HOME", directory.path());
+    }
+}
+
 fn write_skill(root: &Path, name: &str, body: &str) {
     let directory = root.join(name);
     fs::create_dir_all(&directory).unwrap();
@@ -42,6 +54,7 @@ async fn run_sync(
 
 #[tokio::test]
 async fn sync_registers_new_and_unregisters_removed_skills() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_skill(user.path(), "first", "First body.");
@@ -77,6 +90,7 @@ async fn sync_registers_new_and_unregisters_removed_skills() {
         .dispatch_line(
             "/second",
             &SlashCommandContext {
+                directory: None,
                 session_id: None,
                 cancellation: CancellationToken::default(),
             },
@@ -92,6 +106,7 @@ async fn sync_registers_new_and_unregisters_removed_skills() {
 
 #[tokio::test]
 async fn mounted_plugin_runs_the_sync_task() {
+    isolate_usage_dir();
     // 插件启动了轮询任务；在真实时间下，首次同步已经在
     // `apply` 中完成，因此命令在第一个周期之前就已存在。
     let user = TempDir::new().unwrap();
@@ -131,6 +146,7 @@ async fn mounted_plugin_runs_the_sync_task() {
 
 #[tokio::test]
 async fn a_disabled_skill_is_not_a_slash_command_until_it_is_enabled_again() {
+    isolate_usage_dir();
     // A disabled skill must not stay advertised as an invocable slash command:
     // the registry listing is what clients show as callable, while the
     // execution path refuses to load a disabled skill.
@@ -169,6 +185,7 @@ async fn a_disabled_skill_is_not_a_slash_command_until_it_is_enabled_again() {
 
 #[tokio::test]
 async fn one_sync_reads_the_catalogue_once_regardless_of_how_many_skills_exist() {
+    isolate_usage_dir();
     // A file-backed provider rescans and re-parses its whole root on every
     // `get()`. The synchroniser must take one `list()` snapshot and use the
     // descriptions it already carries instead of calling `get()` per name,
@@ -176,7 +193,7 @@ async fn one_sync_reads_the_catalogue_once_regardless_of_how_many_skills_exist()
     // with the square of the skill count.
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
-    for index in 0..12 {
+    for index in 0_i32..12_i32 {
         write_skill(user.path(), &format!("skill-{index:02}"), "Body.");
     }
 

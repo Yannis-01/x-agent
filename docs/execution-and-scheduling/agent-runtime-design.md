@@ -726,7 +726,7 @@ V2 的规范化在 `registry::acquire_instance` 之前完成（`service.rs::norm
 - **不含 `prompt`。** 输入是一次性的，Context 跨 Run 复用。
 - **不含 LoopContext。** 它是 Loop 模块的私有运行数据，Runtime 既不构造也不读取。
 - **不含工具并发上限。** 工具是否并发由 Loop 按工具运行时对每个调用给出的执行模式判定，不是 Agent 属性，也不按运行配置；判定规则见 [Agent Loop 设计 6.4 Tool Execution](agent-loop-design.md#64-tool-execution)。
-- **不含审批 / 用户反馈状态。** 那是交互与权限模块的事实，Runtime 不做聚合。若对外需要 `requiresAction`，由适配层叠加观察结果，不改变 Runtime 的派生状态。
+- **不含审批 / 用户反馈状态。** 审批记录与用户决定是交互与权限模块的事实，Runtime 不做聚合，也不读取审批存储；只监听权限通知事件，在实例状态机里维护“是否存在等待中的权限请求”（`pending` / `requires_action`）。
 - **不含服务端口、回调或 Hook 注册表。** Context 是纯数据，不持有会话端口、`LoopFactory` / `LoopHandle` 或其他服务入口；这些依赖由组合根在构造 Loop Handler 时注入。这样即使外部仍持有 Context 的 `Arc`，也拿不到任何可产生副作用的入口，同时避免 `Arc` 环。
 
 ### 6.4 AgentInstance 结构
@@ -1124,15 +1124,15 @@ pub struct AgentState {
 
 **Agent 级迁移表**
 
-| 当前 \ 动作 | create | run | abort | dispose |
-|---|---|---|---|---|
-| creating | creating | running | aborting | disposing |
-| running | — | — | aborting | disposing |
-| pending | — | running | aborting | disposing |
-| aborting | — | — | — | disposing |
-| idle | — | running | — | disposing |
-| disposing | — | running（仅 Graceful 排空） | — | — |
-| disposed | — | — | — | — |
+| 当前 \ 动作 | create | run | ask | reply | abort | dispose |
+|---|---|---|---|---|---|---|
+| creating | creating | running | — | — | aborting | disposing |
+| running | — | — | pending | — | aborting | disposing |
+| pending | — | running | — | running | aborting | disposing |
+| aborting | — | — | — | — | — | disposing |
+| idle | — | running | — | — | — | disposing |
+| disposing | — | running（仅 Graceful 排空） | — | — | — | — |
+| disposed | — | — | — | — | — | — |
 
 **Loop 级迁移表**
 
@@ -1145,10 +1145,10 @@ pub struct AgentState {
 
 - `loop finish` 的 Agent 目标取决于队列：有排队工作 → `running`（直接衔接下一次执行），否则 → `idle`；`disposing` 保持。
 - 创建失败或启动前取消没有可结束的 Loop，走内部 `complete_run`：非 `disposing/disposed` 落到 `idle` / `running`。
-- `pending` 是**预留状态**：唯一预期入口是 `ask` 事件（等待 `reply`）。提问工具已经存在，但 Runtime 尚未把提问/回复映射为状态迁移，因此运行时不产出；`VisibilityStatus::RequiresAction` 已就位，接入后由 session status 直接投影为 `requires_action`。
+- `ask` / `reply` 是权限等待的专属动作：`permission.asked` 通知到达时 `running → pending`（对外 `requires_action`）；`permission.replied` 到达后查询该会话剩余的待审批数量，归零才 `pending → running`。计数查询与状态迁移之间可能又出现新的 ask，实例用本地等待序号复核，序号前移就保持等待。计数查询失败时保持 `pending`，由下一次回复重试。
 - `dispose` 动作只到 `disposing`；worker 退出后由 `complete_dispose` 完成 `disposing → disposed`。
 
-事件名（变更后发出）：`agent/created`、`agent/started`、`agent/aborted`、`agent/disposing`、`agent/disposed`、`loop/started`、`loop/aborted`、`loop/finished`。
+事件名（变更后发出）：`agent/created`、`agent/started`、`agent/asked`、`agent/replied`、`agent/aborted`、`agent/disposing`、`agent/disposed`、`loop/started`、`loop/aborted`、`loop/finished`。
 
 **对外状态计算**
 
@@ -1160,7 +1160,8 @@ pub fn compute_status(
 ) -> VisibilityStatus {
     match agent_status {
         AgentStatus::Disposed => VisibilityStatus::Idle,
-        AgentStatus::Creating | Running | Pending | Aborting | Disposing => VisibilityStatus::Busy,
+        AgentStatus::Pending => VisibilityStatus::RequiresAction,
+        AgentStatus::Creating | Running | Aborting | Disposing => VisibilityStatus::Busy,
         AgentStatus::Idle => {
             if facts.active_run || loop_status != LoopStatus::Idle {
                 VisibilityStatus::Busy
@@ -1172,7 +1173,7 @@ pub fn compute_status(
 }
 ```
 
-- `pending` 表示 `ask` 已发出、`reply` 未到达，归为 **requires_action**。
+- `pending` 表示权限请求已发出、该会话的待审批计数尚未归零，归为 **requires_action**。
 - `disposed` 恒为 idle，不受残留事实影响；`idle` 但仍有活动 Run 或 Loop 运行 → busy。
 - 契约 `AgentSnapshot` 已收敛为 `{ identity, agent_state }`；`AgentState` 同时承载 `status`（idle/busy/requires_action）、`loop_status` 与 `agent_status`（creating/running/pending/aborting/idle/disposing/disposed）。
 
@@ -1194,6 +1195,8 @@ pub fn compute_status(
 |---|---|---|
 | `agent/created` | 实例构造完成 | 身份 + `AgentState(Creating)` |
 | `agent/started` | worker 为一次 Run 执行 `run` 迁移 | 身份 + 状态 + `RunId` |
+| `agent/asked` | `permission.asked` 到达，实例 `running → pending` | 身份 + 状态 + `RunId` |
+| `agent/replied` | 会话待审批计数归零，实例 `pending → running` | 同上 |
 | `agent/aborted` | `request_abort` 受理成功 | 同上 |
 | `agent/disposing` | `begin_shutdown` 的 `dispose` 迁移 | 同上 |
 | `agent/disposed` | `complete_dispose` 收尾 | 同上 |
@@ -2326,4 +2329,4 @@ R->>G: 锁内 remove(creating) + insert(entries)
 - **Controller / Service / Instance 三层。** `AgentRuntimeController` 是唯一注册的 Cordis 服务并实现 `AgentRuntimeApi`；`AgentRuntimeService` 只提供内部调度函数（不实现契约）；`AgentInstance` 持有 `ctx` 执行单会话 Run。接口契约位于 `core-services/src/execution-and-scheduling/runtime.rs`（`AgentRuntimeApi`）；实例句柄留在插件内部。
 - **Cordis 上下文沿链路下传。** `PluginRunContext` 由 Controller 传给 Service，再随实例交给 worker；契约 `AgentContext` 保持纯数据与可序列化，不携带框架对象。
 - **模型是可选的 Cordis 服务。** 宿主可在挂载 Controller 前以 `codeagent.agent-runtime.llm` 发布 `LlmRuntimeService`。Loop 在请求阶段查找服务，缺席时以零次模型调用完成。
-- **宿主接入边界。** bootstrap 的 HTTP Turn 执行直接调用 V1 内核；V2 Runtime 在宿主中服务 `/api/v2/session/{id}/prompt_async`、`/api/v2/session/{id}/abort` 与只读的 `GET /api/v2/session/status`。状态接口只读 `AgentSnapshot.agent_state.status`：`idle` / `busy` / `requires_action` 由 Runtime 状态机按实例事实与 Run/Loop 算出，本层不做二次判定；`requires_action` 对应 `ask` 已发出、`reply` 未到达（`ask`/`reply` 尚未接入，暂不产出）。V2 只保留进程内 `run_agent` 一条运行入口，不提供宿主持久 Turn 的接入接口。
+- **宿主接入边界。** bootstrap 的 HTTP Turn 执行直接调用 V1 内核；V2 Runtime 在宿主中服务 `/api/v2/session/{id}/prompt_async`、`/api/v2/session/{id}/abort` 与只读的 `GET /api/v2/session/status`。状态接口只读 `AgentSnapshot.agent_state.status`：`idle` / `busy` / `requires_action` 由 Runtime 状态机按实例事实与 Run/Loop 算出，本层不做二次判定；`requires_action` 对应 `permission.asked` 已到达、该会话的待审批计数尚未归零。V2 只保留进程内 `run_agent` 一条运行入口，不提供宿主持久 Turn 的接入接口。

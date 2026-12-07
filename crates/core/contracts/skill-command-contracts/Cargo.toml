@@ -7,5 +7,7 @@ description = "Ports, Service slots and transport DTOs of the skill, command and
 
 [dependencies]
 cordis-rs = { workspace = true }
+codeagent-extension-assets = { path = "../../../common/extension-assets" }
 core-contracts = { workspace = true }
+serde = { version = "1", features = ["derive"] }
 thiserror = "2"

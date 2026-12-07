@@ -5,7 +5,7 @@ use super::{
     registry::AfterSnapshot,
     schema::within_depth,
 };
-use cordis_plugin_sdk::{CallbackError, DispatchMode, EventRouting, ListenerCall, ListenerResult};
+use cordis_plugin_sdk::{CallbackError, DispatchMode, EventRouting};
 use core_contracts::*;
 use futures_util::FutureExt;
 use observability_service_contracts::{
@@ -21,8 +21,8 @@ use std::{
 use tokio::sync::{Notify, oneshot};
 use tool_execution_contracts::{ToolAfterEvent, ToolAfterReceipt, ToolAfterRequest};
 use tool_execution_contracts::{
-    ToolAfterHandler, ToolAfterInput, ToolCancellationView, ToolOutputDraft, ToolPolicyInput,
-    ToolRawOutput, ToolResult, ToolRuntimeError,
+    ToolAfterHandler, ToolAfterInput, ToolCancellationView, ToolOutputDraft, ToolPolicyId,
+    ToolPolicyInput, ToolRawOutput, ToolResult, ToolRuntimeError,
 };
 
 struct EffectOwner(Option<ExecutionPermit>);
@@ -39,6 +39,7 @@ pub(crate) struct Assessment {
     call_owner: Arc<()>,
     effects: Weak<EffectOwner>,
     stop: CancellationToken,
+    required: Vec<ToolPolicyId>,
     state: Mutex<State>,
     changed: Notify,
 }
@@ -46,11 +47,17 @@ pub(crate) struct Assessment {
 struct State {
     closing: bool,
     failed: bool,
-    claimed: bool,
-    completed: bool,
+    required_failed: bool,
     active: usize,
-    layers: Vec<Arc<()>>,
     candidate: Option<Arc<ToolOutputDraft>>,
+}
+impl State {
+    fn new(candidate: Arc<ToolOutputDraft>) -> Self {
+        Self {
+            candidate: Some(candidate),
+            ..Default::default()
+        }
+    }
 }
 struct Receipt {
     assessment: Weak<Assessment>,
@@ -68,45 +75,23 @@ impl Assessment {
         }
         Ok(())
     }
+    fn required_failed(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.required_failed)
+    }
+    fn mark_required_failure(&self, policy_id: &ToolPolicyId) {
+        if self.required.iter().any(|id| id == policy_id)
+            && let Ok(mut state) = self.state.lock()
+        {
+            state.required_failed = true;
+        }
+    }
     fn fail(&self) {
         if let Ok(mut state) = self.state.lock() {
             state.failed = true;
             state.closing = true;
-            state.candidate = None;
         }
         self.stop.cancel();
         self.changed.notify_waiters();
-    }
-    fn begin(
-        self: &Arc<Self>,
-        request: &ToolAfterRequest,
-        layer: &Arc<()>,
-    ) -> Result<Layer, CallbackError> {
-        self.check(request)?;
-        let actor = self
-            .effects
-            .upgrade()
-            .ok_or_else(|| CallbackError::new("output governance owner completed"))?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| CallbackError::new("output governance unavailable"))?;
-        if state.closing || state.failed || state.layers.iter().any(|old| Arc::ptr_eq(old, layer)) {
-            drop(state);
-            self.fail();
-            return Err(CallbackError::new(
-                "output governance layer closed or repeated",
-            ));
-        }
-        state.active = state
-            .active
-            .checked_add(1)
-            .ok_or_else(|| CallbackError::new("output governance capacity exhausted"))?;
-        state.layers.push(layer.clone());
-        Ok(Layer {
-            assessment: self.clone(),
-            _owner: actor,
-        })
     }
     /// The returned receiver is only a control wait. The actual future, captures
     /// and finite permit survive dropping it, owner retirement and timeout.
@@ -177,7 +162,9 @@ impl Assessment {
     }
     pub(crate) async fn produce(
         request: ToolAfterRequest,
+        policy_id: ToolPolicyId,
         handler: ToolAfterHandler,
+        downstream: Arc<ToolOutputDraft>,
     ) -> Result<ToolAfterReceipt, CallbackError> {
         let a = request
             .binding::<Arc<Self>>()
@@ -185,32 +172,25 @@ impl Assessment {
             .clone();
         a.check(&request)?;
         {
-            let mut state = a
+            let state = a
                 .state
                 .lock()
                 .map_err(|_| CallbackError::new("output governance unavailable"))?;
-            if state.closing || state.failed || state.claimed {
+            if state.closing || state.failed {
                 drop(state);
                 a.fail();
-                return Err(CallbackError::new(
-                    "output governance producer closed or claimed",
-                ));
+                return Err(CallbackError::new("output governance producer closed"));
             }
-            state.claimed = true;
         }
-        let completed = Producer {
-            assessment: a.clone(),
-            _owner: a
-                .effects
-                .upgrade()
-                .ok_or_else(|| CallbackError::new("output governance owner completed"))?,
-        };
         let running = a.clone();
         a.owned(async move {
-            let _completed = completed;
-            let draft = handler(running.input.clone())
-                .await
-                .map_err(|_| CallbackError::new("output governance producer failed"))?;
+            let draft = match handler(running.input.clone(), downstream.as_ref().clone()).await {
+                Ok(draft) => draft,
+                Err(_) => {
+                    running.mark_required_failure(&policy_id);
+                    return Err(CallbackError::new("output governance producer failed"));
+                }
+            };
             if !valid_draft(&draft, &running.host) {
                 return Err(CallbackError::new(
                     "output governance candidate exceeds the configured JSON depth",
@@ -238,38 +218,7 @@ impl Assessment {
         })
         .await
     }
-    pub(crate) async fn intercept(
-        layer: Arc<()>,
-        call: ListenerCall,
-    ) -> Result<ListenerResult, CallbackError> {
-        let request = call
-            .args::<ToolAfterRequest>()
-            .ok_or_else(|| CallbackError::new("missing output governance request"))?;
-        let a = request
-            .binding::<Arc<Self>>()
-            .ok_or_else(|| CallbackError::new("missing output governance assessment"))?
-            .clone();
-        let active = a.begin(request, &layer)?;
-        let _active = active;
-        // Native call frames are task-local in e618. Transport wrappers stay
-        // on that frame; only the typed governance producer may perform effects
-        // and owns those independently below. Control-frame cancellation drops
-        // no actual typed governance future.
-        let returned = AssertUnwindSafe(async { call.run()?.resolve::<ToolAfterReceipt>().await })
-            .catch_unwind()
-            .await;
-        match returned {
-            Ok(Ok(receipt)) if a.valid(&receipt) => Ok(ListenerResult::value(receipt)),
-            _ => {
-                a.fail();
-                Err(CallbackError::new(
-                    "output governance transport failed or returned a foreign receipt",
-                ))
-            }
-        }
-    }
-
-    async fn seal(&self) -> Result<Arc<ToolOutputDraft>, ToolRuntimeError> {
+    async fn seal(&self) -> Result<Sealed, ToolRuntimeError> {
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
@@ -283,37 +232,20 @@ impl Assessment {
                 if state.failed {
                     return Err(ToolRuntimeError::Unavailable);
                 }
-                if state.active == 0 && (!state.claimed || state.completed) {
-                    return state.candidate.clone().ok_or(ToolRuntimeError::Unavailable);
+                if state.active == 0 {
+                    return Ok(Sealed {
+                        candidate: state.candidate.clone(),
+                        required_failed: state.required_failed,
+                    });
                 }
             }
             tokio::select! { biased; ()=self.interrupted()=>{self.fail();return Err(ToolRuntimeError::Unavailable);}, _=changed=>{} }
         }
     }
 }
-struct Layer {
-    assessment: Arc<Assessment>,
-    _owner: Arc<EffectOwner>,
-}
-impl Drop for Layer {
-    fn drop(&mut self) {
-        if let Ok(mut s) = self.assessment.state.lock() {
-            s.active = s.active.saturating_sub(1);
-        }
-        self.assessment.changed.notify_waiters();
-    }
-}
-struct Producer {
-    assessment: Arc<Assessment>,
-    _owner: Arc<EffectOwner>,
-}
-impl Drop for Producer {
-    fn drop(&mut self) {
-        if let Ok(mut s) = self.assessment.state.lock() {
-            s.completed = true;
-        }
-        self.assessment.changed.notify_waiters();
-    }
+struct Sealed {
+    candidate: Option<Arc<ToolOutputDraft>>,
+    required_failed: bool,
 }
 fn valid_draft(draft: &ToolOutputDraft, host: &HostInner) -> bool {
     // Size is not bounded here: the concrete tool owns its result ceiling.
@@ -331,7 +263,8 @@ async fn evaluate(
     execution: Arc<ToolPolicyInput>,
     raw: ToolRawOutput,
     previous: Arc<ToolResult>,
-) -> Result<Arc<ToolOutputDraft>, ToolRuntimeError> {
+    required: &[ToolPolicyId],
+) -> Result<Sealed, ToolRuntimeError> {
     let deadline = engine
         .host
         .limits
@@ -339,6 +272,7 @@ async fn evaluate(
         .and_then(|timeout| Instant::now().checked_add(timeout))
         .unwrap_or_else(|| Instant::now() + Duration::from_secs(86400 * 365));
     let stop = CancellationToken::new();
+    let original = Arc::new(ToolOutputDraft::new(previous.as_ref().clone()));
     let input = Arc::new(ToolAfterInput::new(
         execution,
         raw,
@@ -358,7 +292,8 @@ async fn evaluate(
         call_owner: call.owner.clone(),
         effects: Arc::downgrade(&effects),
         stop,
-        state: Mutex::new(State::default()),
+        required: required.to_vec(),
+        state: Mutex::new(State::new(original.clone())),
         changed: Notify::new(),
     });
     let request = ToolAfterRequest::new(input, a.clone());
@@ -368,8 +303,25 @@ async fn evaluate(
         .events()
         .dispatch::<ToolAfterEvent>(DispatchMode::Waterfall, request)
         .map_err(|_| ToolRuntimeError::Unavailable)?;
-    let dispatched = selected
-        .waterfall(|_| async { Err(CallbackError::new("registered governance producer absent")) });
+    let terminal = a.clone();
+    let dispatched = selected.waterfall(move |_| {
+        let terminal = terminal.clone();
+        async move {
+            let candidate = terminal
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| s.candidate.clone())
+                .ok_or_else(|| CallbackError::new("output governance unavailable"))?;
+            Ok(ToolAfterReceipt::new(
+                candidate.clone(),
+                Receipt {
+                    assessment: Arc::downgrade(&terminal),
+                    candidate,
+                },
+            ))
+        }
+    });
     tokio::pin!(dispatched);
     let returned = tokio::select! {
         biased;
@@ -379,13 +331,14 @@ async fn evaluate(
     if !matches!(returned, Some(Ok(ref receipt)) if a.valid(receipt)) {
         a.fail();
     }
-    let result = a.seal().await;
+    let mut sealed = a.seal().await.unwrap_or(Sealed {
+        candidate: None,
+        required_failed: false,
+    });
     // Prevent any later reflected claim or candidate after this step settles.
-    if result.is_err() {
-        a.fail();
-    }
+    sealed.required_failed |= a.required_failed();
     drop(effects);
-    result
+    Ok(sealed)
 }
 pub(super) async fn govern(
     engine: &RuntimeEngine,
@@ -397,29 +350,44 @@ pub(super) async fn govern(
 ) -> Result<ToolResult, ToolRuntimeError> {
     let observation = call.diagnostics.child(RuntimeOperationStage::After);
     let original = Arc::new(result);
-    let outcome = evaluate(engine, call, input, raw, original.clone()).await;
+    let outcome = evaluate(
+        engine,
+        call,
+        input,
+        raw,
+        original.clone(),
+        &snapshot.required,
+    )
+    .await;
     let failed_outcome = outcome
         .as_ref()
         .err()
         .map(super::diagnostics::error_outcome)
         .unwrap_or(OperationOutcome::Error(OperationErrorClass::Execution));
     match outcome {
-        Ok(draft) if call.context_data.append(draft.context.clone()).is_ok() => {
-            observation.fact(OperationFact::After(RecordedAfterOutcome::Applied));
-            observation.outcome(OperationOutcome::Success);
-            Ok(draft.result.clone())
-        }
-        _ if !snapshot.required.is_empty() => {
+        Ok(sealed) if sealed.required_failed => {
             observation.fact(OperationFact::After(RecordedAfterOutcome::RequiredFailed));
             observation.outcome(failed_outcome);
             Err(ToolRuntimeError::Execution {
                 detail: "required output governance did not complete".into(),
             })
         }
-        _ => {
-            observation.fact(OperationFact::After(RecordedAfterOutcome::OptionalFallback));
+        Ok(sealed) => match sealed.candidate {
+            Some(draft) if call.context_data.append(draft.context.clone()).is_ok() => {
+                observation.fact(OperationFact::After(RecordedAfterOutcome::Applied));
+                observation.outcome(OperationOutcome::Success);
+                Ok(draft.result.clone())
+            }
+            _ => {
+                observation.fact(OperationFact::After(RecordedAfterOutcome::OptionalFallback));
+                observation.outcome(failed_outcome);
+                Ok(original.as_ref().clone())
+            }
+        },
+        Err(error) => {
+            observation.fact(OperationFact::After(RecordedAfterOutcome::RequiredFailed));
             observation.outcome(failed_outcome);
-            Ok(original.as_ref().clone())
+            Err(error)
         }
     }
 }

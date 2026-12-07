@@ -146,6 +146,8 @@ fn emit_agent(
     match event {
         state::AgentEvent::Created => ctx.emit::<AgentCreatedEvent>(payload),
         state::AgentEvent::Started => ctx.emit::<AgentStartedEvent>(payload),
+        state::AgentEvent::Asked => ctx.emit::<AgentAskedEvent>(payload),
+        state::AgentEvent::Replied => ctx.emit::<AgentRepliedEvent>(payload),
         state::AgentEvent::Aborted => ctx.emit::<AgentAbortedEvent>(payload),
         state::AgentEvent::Disposing => ctx.emit::<AgentDisposingEvent>(payload),
         state::AgentEvent::Disposed => ctx.emit::<AgentDisposedEvent>(payload),
