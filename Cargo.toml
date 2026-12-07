@@ -87,6 +87,8 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/tool-task",
     "crates/core/plugins/tools-and-extensions/tool-task-list",
+    "crates/core/plugins/tools-and-extensions/tool-notebook",
+    "crates/core/plugins/tools-and-extensions/tool-lsp",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
