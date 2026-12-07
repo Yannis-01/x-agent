@@ -36,8 +36,8 @@ pub(super) struct Choice {
 pub(super) struct Delta {
     pub(super) role: Option<String>,
     pub(super) content: Option<String>,
-    #[serde(alias = "reasoning")]
-    pub(super) reasoning_content: Option<String>,
+    pub(super) reasoning_content: Option<serde_json::Value>,
+    pub(super) reasoning: Option<serde_json::Value>,
     pub(super) tool_calls: Option<Vec<ToolDelta>>,
     pub(super) function_call: Option<IgnoredAny>,
 }

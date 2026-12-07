@@ -1348,6 +1348,29 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             let upstream_gate = upstream_gate.clone();
             async move {
                 let messages = request["messages"].as_array().unwrap();
+                let failure = match messages[0]["content"].as_str() {
+                    Some("length without usage") => Some(("length", true)),
+                    Some("filter without usage") => Some(("content_filter", true)),
+                    Some("disconnect after usage") => Some(("stop", false)),
+                    _ => None,
+                };
+                if let Some((reason, done)) = failure {
+                    assert_eq!(request["stream"], true);
+                    let mut frames = vec![Ok::<_, std::convert::Infallible>(
+                        Event::default().data(json!({
+                            "choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":reason}]
+                        }).to_string())
+                    )];
+                    if done {
+                        frames.push(Ok(Event::default().data("[DONE]")));
+                    } else {
+                        frames.push(Ok(Event::default().data(json!({
+                            "choices": [],
+                            "usage": {"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
+                        }).to_string())));
+                    }
+                    return Sse::new(futures_util::stream::iter(frames)).into_response();
+                }
                 if messages[0]["content"] == "plain JSON" {
                     assert_eq!(request["stream"], false);
                     assert!(request.get("tools").is_none());
@@ -1363,7 +1386,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 let (message, finish) = match messages.as_slice() {
                     [user] if user["content"] == "plain stream" => {
                         assert!(request.get("tools").is_none());
-                        (json!({"role":"assistant","content":"working","reasoning_content":"check input"}), "stop")
+                        (json!({"role":"assistant","content":"working","reasoning":{"kind":"metadata"},"reasoning_content":"check input"}), "stop")
                     }
                     [user] if user["content"] == "run built-in" => {
                         assert_eq!(request["tools"][0]["function"]["name"], builtin_tool);
@@ -1584,6 +1607,34 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         Chunk::Usage(_),
         Chunk::Finish(Ok(_)),
     ] if text == "working"));
+
+    for (prompt, category, input_tokens) in [
+        (
+            "length without usage",
+            ErrorCategory::ResourceExhausted,
+            None,
+        ),
+        (
+            "filter without usage",
+            ErrorCategory::PermissionDenied,
+            None,
+        ),
+        (
+            "disconnect after usage",
+            ErrorCategory::Unavailable,
+            Some(15),
+        ),
+    ] {
+        call.messages[0].content = MessageContent::Text(prompt.into());
+        let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
+        let failure = prepared.complete(call.clone()).await.unwrap_err();
+        assert_eq!(failure.category, category, "{prompt}");
+        assert_eq!(
+            failure.usage.map(|usage| usage.input_tokens),
+            input_tokens,
+            "{prompt}"
+        );
+    }
 
     call.messages[0].content = MessageContent::Text("plain JSON".into());
     let mut options = options.unwrap();

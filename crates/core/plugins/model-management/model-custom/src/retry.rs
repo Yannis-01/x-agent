@@ -151,6 +151,7 @@ impl RetryAdapter {
                 };
                 let may_retry = retryable && !visible
                     && retries < max_retries && context.model_route_still_current();
+                drop(source);
                 if !may_retry {
                     if let Some(header) = header {
                         yield header;
@@ -158,7 +159,6 @@ impl RetryAdapter {
                     yield terminal;
                     return;
                 }
-                drop(source);
                 let wait = retry_after.get().copied().unwrap_or_else(|| backoff(retries));
                 let Some(next) = Instant::now().checked_add(wait).filter(|next| *next < context.deadline) else {
                     yield terminal;

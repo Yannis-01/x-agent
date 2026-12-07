@@ -1,5 +1,5 @@
 use crate::{
-    ChatResponse, PATH, Usage, parse_reply,
+    ChatResponse, PATH, Usage, parse_reply, reasoning_text,
     streaming::{Choice, UsageMode, parse_frame, record_usage},
 };
 use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
@@ -51,7 +51,9 @@ pub(super) fn encode(
                 for block in blocks {
                     match block {
                         ContentBlock::Text { text: value, .. } => {
-                            text.get_or_insert_with(String::new).push_str(value);
+                            if !value.is_empty() {
+                                text.get_or_insert_with(String::new).push_str(value);
+                            }
                         }
                         ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
                         ContentBlock::ToolUse {
@@ -83,9 +85,14 @@ pub(super) fn encode(
                 }
             }
         }
-        if !pending.is_empty() && (text.is_some() || !tools.is_empty() || results.is_empty()) {
+        if !pending.is_empty()
+            && (text.as_ref().is_some_and(|text| !text.is_empty())
+                || !tools.is_empty()
+                || results.is_empty())
+        {
             return Err(ErrorCategory::Validation.into());
         }
+        let has_results = !results.is_empty();
         messages.extend(results);
         if !tools.is_empty() {
             let mut calls = Vec::with_capacity(tools.len());
@@ -96,7 +103,7 @@ pub(super) fn encode(
                 calls.push(tool);
             }
             messages.push(json!({"role": role, "content": text, "tool_calls": calls}));
-        } else if let Some(text) = text {
+        } else if let Some(text) = text.filter(|text| !has_results || !text.is_empty()) {
             messages.push(json!({"role": role, "content": text}));
         }
     }
@@ -203,20 +210,28 @@ fn decode_reply(body: &[u8]) -> Result<ModelReply, core_contracts::ModelFailure>
         choices: [choice],
         usage,
     } = parse_reply(body)?;
-    finish_reply(choice.message, choice.finish_reason, usage)
+    let message = choice.message;
+    finish_reply(
+        message.content,
+        reasoning_text(message.reasoning_content, message.reasoning),
+        message.tool_calls.unwrap_or_default(),
+        &choice.finish_reason,
+        Some(usage),
+    )
 }
 
 /// Validate the final tool arguments and assemble the reply for either HTTP format.
 fn finish_reply(
-    message: crate::ReplyMessage,
-    finish_reason: String,
-    usage: Usage,
+    text: Option<String>,
+    reasoning: Option<String>,
+    calls: Vec<WireCall>,
+    finish_reason: &str,
+    usage: Option<Usage>,
 ) -> Result<ModelReply, ModelFailure> {
     let invalid = || protocol_failure(ErrorCategory::Validation);
-    let calls = message.tool_calls.unwrap_or_default();
     let mut content = Vec::new();
-    let finish = match finish_reason.as_str() {
-        "stop" if calls.is_empty() && message.content.is_some() => StopReason::EndTurn,
+    let finish = match finish_reason {
+        "stop" if calls.is_empty() && text.is_some() => StopReason::EndTurn,
         "tool_calls" if !calls.is_empty() => StopReason::ToolUse,
         reason @ ("length" | "content_filter") => {
             let category = if reason == "length" {
@@ -224,20 +239,23 @@ fn finish_reply(
             } else {
                 ErrorCategory::PermissionDenied
             };
-            return Err(
-                core_contracts::ModelFailure::from(category).with_usage(usage.receipt().ok())
-            );
+            return Err(ModelFailure::from(category)
+                .with_usage(usage.as_ref().and_then(|usage| usage.receipt().ok())));
         }
         _ => return Err(invalid()),
     };
-    if let Some(text) = message.content {
+    let usage = usage
+        .ok_or_else(truncated)?
+        .receipt()
+        .map_err(protocol_failure)?;
+    if let Some(text) = text {
         content.push(ContentBlock::Text {
             text,
             citations: None,
             cache_control: None,
         });
     }
-    if let Some(thinking) = message.reasoning_content.filter(|text| !text.is_empty()) {
+    if let Some(thinking) = reasoning {
         content.push(ContentBlock::Thinking {
             thinking,
             signature: None,
@@ -260,7 +278,7 @@ fn finish_reply(
     Ok(ModelReply {
         message_id: None,
         content,
-        usage: usage.receipt().map_err(protocol_failure)?,
+        usage,
         finish,
     })
 }
@@ -307,8 +325,8 @@ fn decode_stream(
             let item = source.next().await;
             let frame = match item {
                 Some(Ok(frame)) => frame,
-                Some(Err(error)) => break Err(error),
-                None => break Err(truncated()),
+                Some(Err(error)) => break Err(fragments.preserve_usage(error)),
+                None => break Err(fragments.preserve_usage(truncated())),
             };
             bytes = bytes.saturating_add(frame.data.len());
             if bytes > MAX_STREAM_BYTES {
@@ -317,7 +335,7 @@ fn decode_stream(
             let frame = match parse_frame(frame) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break fragments.finish(),
-                Err(error) => break Err(error),
+                Err(error) => break Err(fragments.preserve_usage(error)),
             };
             if !started {
                 started = true;
@@ -333,7 +351,7 @@ fn decode_stream(
                         yield Ok(chunk);
                     }
                 }
-                Err(error) => break Err(protocol_failure(error)),
+                Err(error) => break Err(fragments.preserve_usage(protocol_failure(error))),
             }
         };
         if let Ok((reply, indices)) = &result {
@@ -351,6 +369,14 @@ fn truncated() -> ModelFailure {
 }
 
 impl ReplyFragments {
+    fn preserve_usage(&self, error: ModelFailure) -> ModelFailure {
+        if error.usage.is_some() {
+            error
+        } else {
+            error.with_usage(self.usage.as_ref().and_then(|usage| usage.receipt().ok()))
+        }
+    }
+
     /// Accumulate response state while returning only deltas from this frame.
     fn accept(
         &mut self,
@@ -408,7 +434,7 @@ impl ReplyFragments {
                 });
             }
         }
-        if let Some(text) = delta.reasoning_content.filter(|text| !text.is_empty()) {
+        if let Some(text) = reasoning_text(delta.reasoning_content, delta.reasoning) {
             self.reasoning.push_str(&text);
             chunks.push(Chunk::ReasoningDelta {
                 block_index: REASONING_INDEX,
@@ -468,15 +494,11 @@ impl ReplyFragments {
             })
             .collect();
         let reply = finish_reply(
-            crate::ReplyMessage {
-                role: "assistant".into(),
-                content: self.text,
-                reasoning_content: Some(self.reasoning),
-                tool_calls: Some(calls),
-                function_call: None,
-            },
-            self.finish_reason.ok_or_else(truncated)?,
-            self.usage.ok_or_else(truncated)?,
+            self.text,
+            Some(self.reasoning).filter(|text| !text.is_empty()),
+            calls,
+            self.finish_reason.as_deref().ok_or_else(truncated)?,
+            self.usage,
         )?;
         Ok((reply, indices))
     }

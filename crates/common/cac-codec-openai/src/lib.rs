@@ -189,8 +189,8 @@ struct Choice {
 struct ReplyMessage {
     role: String,
     content: Option<String>,
-    #[serde(alias = "reasoning")]
-    reasoning_content: Option<String>,
+    reasoning_content: Option<serde_json::Value>,
+    reasoning: Option<serde_json::Value>,
     #[serde(default)]
     tool_calls: Option<Vec<WireCall>>,
     function_call: Option<IgnoredAny>,
@@ -207,6 +207,20 @@ struct Usage {
 #[derive(Deserialize)]
 struct PromptTokens {
     cached_tokens: Option<u64>,
+}
+
+/// Providers may attach structured reasoning metadata alongside the text field.
+fn reasoning_text(
+    content: Option<serde_json::Value>,
+    alternative: Option<serde_json::Value>,
+) -> Option<String> {
+    [content, alternative]
+        .into_iter()
+        .flatten()
+        .find_map(|value| match value {
+            serde_json::Value::String(text) if !text.is_empty() => Some(text),
+            _ => None,
+        })
 }
 
 fn parse_reply(body: &[u8]) -> Result<ChatResponse, ModelFailure> {
