@@ -1,0 +1,165 @@
+//! MCP 的 Cordis Service 槽。
+//!
+//! 槽里是查询、配置写入、连接管理和工具调用。配置文件、子进程和工具运行时
+//! 的登记都留在 mcp 插件内部。
+
+use crate::config::{McpAddOutcome, McpAddRequest, McpRemovedServer, McpScope};
+use crate::error::McpError;
+use crate::status::{
+    ElicitationAction, McpElicitation, McpServerStatus, McpToolInfo, McpToolResult,
+};
+use cordis_rs::Service;
+use serde_json::Value;
+use std::{future::Future, pin::Pin, sync::Arc};
+
+/// Service 槽里异步操作返回的将来。
+pub type McpFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, McpError>> + Send + 'a>>;
+
+/// MCP 插件提供的能力。
+pub trait McpBackend: Send + Sync + 'static {
+    /// 重新读取配置，返回每台服务器当前的状态，按服务器名排序。
+    fn servers(&self) -> McpFuture<'_, Vec<McpServerStatus>>;
+    /// 添加一台服务器并连接它。
+    fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome>;
+    /// 从 `scope` 里移除名为 `name` 的服务器。`scope` 为空时移除生效的那一个。
+    fn remove(&self, name: &str, scope: Option<McpScope>) -> McpFuture<'_, McpRemovedServer>;
+    /// 连接或重新连接一台服务器，返回它的状态。
+    fn connect(&self, name: &str) -> McpFuture<'_, McpServerStatus>;
+    /// 断开一台服务器并把它记为停用，返回它的状态。
+    fn disconnect(&self, name: &str) -> McpFuture<'_, McpServerStatus>;
+    /// 断开全部已连接的服务器，不改动停用列表。返回成功断开的数量。
+    fn disconnect_all(&self) -> McpFuture<'_, usize>;
+    /// 已连接的服务器提供的工具，按服务器名和工具名排序。
+    fn tools(&self) -> McpFuture<'_, Vec<McpToolInfo>>;
+    /// 调用 `server` 上的工具 `tool`。
+    fn call_tool(&self, server: &str, tool: &str, arguments: Value)
+    -> McpFuture<'_, McpToolResult>;
+    /// 当前等待答复的问询。
+    fn elicitations(&self) -> McpFuture<'_, Vec<McpElicitation>>;
+    /// 答复 `server` 的一条问询。给出 `elicitation_id` 时按标识匹配，否则匹配这个
+    /// 服务器最早的一条。答复的内容随 `action` 为 [`ElicitationAction::Accept`] 时才有。
+    fn reply_elicitation(
+        &self,
+        server: &str,
+        elicitation_id: Option<&str>,
+        action: ElicitationAction,
+        content: Option<Value>,
+    ) -> McpFuture<'_, ()>;
+}
+
+/// MCP 的进程内入口。Service 名是 `codeagent.mcp`。
+#[derive(Clone)]
+pub struct McpService(Arc<dyn McpBackend>);
+
+impl McpService {
+    /// 用一个实现创建 Service。
+    pub fn new(backend: impl McpBackend) -> Self {
+        Self(Arc::new(backend))
+    }
+
+    /// 共享一个已有的实现创建 Service。
+    pub fn from_arc(backend: Arc<dyn McpBackend>) -> Self {
+        Self(backend)
+    }
+
+    /// 重新读取配置，返回每台服务器当前的状态，按服务器名排序。
+    ///
+    /// # Errors
+    ///
+    /// 配置无法读取时返回 [`McpError::Io`] 或 [`McpError::Unavailable`]。
+    pub async fn servers(&self) -> Result<Vec<McpServerStatus>, McpError> {
+        self.0.servers().await
+    }
+
+    /// 添加一台服务器并连接它。
+    ///
+    /// # Errors
+    ///
+    /// 配置不合法、已有同名服务器而不允许覆盖，或者配置文件无法写入时返回错误。
+    /// 连接失败不返回错误，而是体现在返回的状态里。
+    pub async fn add(&self, request: McpAddRequest) -> Result<McpAddOutcome, McpError> {
+        self.0.add(request).await
+    }
+
+    /// 从 `scope` 里移除名为 `name` 的服务器。`scope` 为空时移除生效的那一个。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个服务器，或者配置文件无法改写时返回错误。
+    pub async fn remove(
+        &self,
+        name: &str,
+        scope: Option<McpScope>,
+    ) -> Result<McpRemovedServer, McpError> {
+        self.0.remove(name, scope).await
+    }
+
+    /// 连接或重新连接一台服务器，返回它的状态。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个服务器，或者它被停用、等待审批时返回错误。连接失败不返回错误，
+    /// 而是体现在返回状态里。
+    pub async fn connect(&self, name: &str) -> Result<McpServerStatus, McpError> {
+        self.0.connect(name).await
+    }
+
+    /// 断开一台服务器并把它记为停用，返回它的状态。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个服务器，或者停用列表无法写入时返回错误。
+    pub async fn disconnect(&self, name: &str) -> Result<McpServerStatus, McpError> {
+        self.0.disconnect(name).await
+    }
+
+    /// 断开全部已连接的服务器，不改动停用列表。返回成功断开的数量。
+    pub async fn disconnect_all(&self) -> Result<usize, McpError> {
+        self.0.disconnect_all().await
+    }
+
+    /// 已连接的服务器提供的工具，按服务器名和工具名排序。
+    pub async fn tools(&self) -> Result<Vec<McpToolInfo>, McpError> {
+        self.0.tools().await
+    }
+
+    /// 调用 `server` 上的工具 `tool`。
+    ///
+    /// # Errors
+    ///
+    /// 服务器没有连接、没有这个工具，或者调用失败时返回错误。
+    pub async fn call_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<McpToolResult, McpError> {
+        self.0.call_tool(server, tool, arguments).await
+    }
+
+    /// 当前等待答复的问询。
+    pub async fn elicitations(&self) -> Result<Vec<McpElicitation>, McpError> {
+        self.0.elicitations().await
+    }
+
+    /// 答复 `server` 的一条问询。
+    ///
+    /// # Errors
+    ///
+    /// 这个服务器没有等待答复的问询，或者标识对不上时返回错误。
+    pub async fn reply_elicitation(
+        &self,
+        server: &str,
+        elicitation_id: Option<&str>,
+        action: ElicitationAction,
+        content: Option<Value>,
+    ) -> Result<(), McpError> {
+        self.0
+            .reply_elicitation(server, elicitation_id, action, content)
+            .await
+    }
+}
+
+impl Service for McpService {
+    const NAME: &'static str = "codeagent.mcp";
+}

@@ -1,0 +1,102 @@
+//! MCP 客户端的 Cordis 适配器。
+//!
+//! 插件激活时启动登记表并发布 `codeagent.mcp`。登记表作为插件代次里的任务
+//! 运行：插件退役时任务被取消，它持有的连接和工具登记随之回收。
+
+use crate::store::{LocalConfigStore, ProviderSettings};
+use crate::{McpConfig, registry};
+use configuration_and_feature_flags_contracts::services::{
+    ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
+};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
+use mcp_contracts::McpService;
+use std::{convert::Infallible, io, path::Path, sync::Arc};
+use tool_execution_contracts::ToolRuntimeService;
+
+pub struct McpPlugin;
+
+impl Plugin for McpPlugin {
+    type Config = McpConfig;
+    type Input = McpConfig;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        McpService::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+            .require::<ToolRuntimeService>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsProvider>()
+            .optional::<SettingsWriter>()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let settings = settings(&context, &config.directory)?;
+        // 工具运行时是硬依赖，`require` 保证这里一定能取得。
+        let runtime = context
+            .service_snapshot::<ToolRuntimeService>()
+            .map_err(io::Error::other)?;
+        let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
+        let (service, run) = registry::launch(registry::RegistryOptions {
+            store,
+            runtime,
+            scope: config.tool_scope.clone(),
+            directory: Arc::clone(&config.directory),
+            launcher: Arc::clone(&config.launcher),
+        });
+        if let Err(error) = context.spawn_task(run) {
+            // 框架不会显示插件返回的错误，这里先记录下来再返回。
+            tracing::error!(?error, "the MCP registry task cannot be started");
+            return Err(io::Error::other("the MCP registry task cannot be started"));
+        }
+        context
+            .provide(Arc::new(service))
+            .map(|_| ())
+            .map_err(|error| {
+                tracing::error!(%error, "the MCP service cannot be published");
+                io::Error::other("the MCP service cannot be published")
+            })
+    }
+}
+
+/// 配置插件的三个服务要么同时可用，要么同时缺席。可用时登记 MCP 的字段并返回
+/// 读写入口；缺席时 MCP 只读取项目文件和运行时登记。
+fn settings(context: &PluginRunContext, directory: &Path) -> io::Result<Option<ProviderSettings>> {
+    let missing = |error: &ServiceLookupError| matches!(error, ServiceLookupError::Missing { .. });
+    let registry = context.service_snapshot::<ConfigSchemaRegistry>();
+    let provider = context.service_snapshot::<SettingsProvider>();
+    let writer = context.service_snapshot::<SettingsWriter>();
+    match (registry, provider, writer) {
+        (Ok(registry), Ok(provider), Ok(writer)) => {
+            ProviderSettings::register(&registry).map_err(|error| {
+                tracing::error!(%error, "the MCP settings fields cannot be registered");
+                io::Error::other("the MCP settings fields cannot be registered")
+            })?;
+            Ok(Some(ProviderSettings::new(
+                (*provider).clone(),
+                (*writer).clone(),
+                directory,
+            )))
+        }
+        (Err(error), _, _) if missing(&error) => Ok(None),
+        (_, Err(error), _) if missing(&error) => Ok(None),
+        (_, _, Err(error)) if missing(&error) => Ok(None),
+        _ => Err(io::Error::other(
+            "the settings registry, provider and writer must be available together",
+        )),
+    }
+}
+
+mod factory;
+pub use factory::{Activation, Factory};

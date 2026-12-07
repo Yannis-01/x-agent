@@ -52,7 +52,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 业务插件归属下表中的一个 L1 业务域，目录为 `crates/core/plugins/<L1>/<L2>/`。协调多个业务域、直接面向宿主的编排插件不占业务域，直接放在 `crates/core/plugins/<L2>/`；这类位置由 `scripts/check_plugin_boundaries.py` 的 `ROOT_LEVEL_PLUGINS` 逐个登记，未登记的扁平目录仍被门禁拒绝。
 
-当前 Core 清单登记 52 个 L2 插件位置，其中 45 个有实现 crate，7 个预留 ID。技能、命令、斜杠命令、`Skill` 工具和扩展上下文由 `skill_management`、`command_management`、`slash_command`、`skill_tool` 和 `extension_context` 五个插件交付。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+当前 Core 清单登记 54 个 L2 插件位置，其中 47 个有实现 crate，7 个预留 ID。技能、命令、斜杠命令、`Skill` 工具和扩展上下文由 `skill_management`、`command_management`、`slash_command`、`skill_tool` 和 `extension_context` 五个插件交付，MCP 客户端由 `mcp` 插件交付。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `codeagent` 挂载 `cli_tui_commands` 作为交互入口。该插件转交原始交互参数，启动独立 CodeAgentTUI 进程并管理它的生命周期。
@@ -77,6 +77,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `slash_command` | `codeagent-plugin-slash-command` | MVP，斜杠命令注册表抽象层，不硬编码命令 |
 | `tools-and-extensions` | `skill_tool` | `codeagent-plugin-skill-tool` | MVP，向 Tool Runtime 注册共享的 `Skill` 工具（技能与命令按名加载）；command 与 skill 同名时 command 优先 |
 | `tools-and-extensions` | `extension_context` | `codeagent-plugin-extension-context` | MVP，把可用的技能与命令目录作为静态附件注入每次请求；请求级求值，不写会话 |
+| `tools-and-extensions` | `mcp` | `codeagent-plugin-mcp` | MVP，读取各作用域的 MCP 服务器配置，连接启用的服务器并把它们的工具登记到 Tool Runtime；发布 `codeagent.mcp`，提供连接管理与工具调用 |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
 | `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |

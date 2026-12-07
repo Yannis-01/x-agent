@@ -1,0 +1,194 @@
+//! 测试用的最小 MCP 服务器和启动它的启动器。
+//!
+//! 服务器就是测试程序本身：带上环境变量重新运行本程序里名为
+//! [`stdio_server_helper`] 的测试，它就读取标准输入上的 JSON-RPC 请求，把结果写到
+//! 标准输出。这样集成测试不需要额外的可执行文件。
+//!
+//! 本模块由多个测试程序共用，每个程序只用到其中一部分。
+
+// 共享的辅助模块：各个测试程序只使用其中一部分。
+#![allow(dead_code)]
+
+use mcp_contracts::{
+    McpStdioCommand, McpStdioLaunchError, McpStdioLaunchFuture, McpStdioLauncher, McpStdioPipes,
+    McpStdioProcess,
+};
+use serde_json::{Value, json};
+use std::future::Future;
+use std::io::{BufRead, Write};
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::Child;
+
+/// 带上这个环境变量时，测试程序充当服务器。
+pub const SERVER_ENV: &str = "CODEAGENT_MCP_TEST_SERVER";
+/// 充当服务器的测试在本测试程序里的名字。
+pub const SERVER_TEST: &str = "support::stdio_server::stdio_server_helper";
+
+/// 测试用的启动器：直接启动配置里给出的程序。生产环境由宿主提供启动器，并按
+/// 工具共用的规则解析命令；测试里的命令都是测试程序的绝对路径。
+pub struct TestLauncher;
+
+impl McpStdioLauncher for TestLauncher {
+    fn launch(&self, command: &McpStdioCommand) -> McpStdioLaunchFuture<'_> {
+        let program = command.command.clone();
+        let args = command.args.clone();
+        let env = command.env.clone();
+        let directory = command.directory.clone();
+        Box::pin(async move {
+            let mut process = tokio::process::Command::new(&program);
+            process
+                .args(&args)
+                .envs(&env)
+                .current_dir(&directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .kill_on_drop(true);
+            let child = process.spawn().map_err(|error| McpStdioLaunchError {
+                message: format!("the server process cannot be started ({:?})", error.kind()),
+            })?;
+            Ok(Box::new(TestProcess { child: Some(child) }) as Box<dyn McpStdioProcess>)
+        })
+    }
+}
+
+struct TestProcess {
+    child: Option<Child>,
+}
+
+impl McpStdioProcess for TestProcess {
+    fn take_pipes(&mut self) -> Option<McpStdioPipes> {
+        let child = self.child.as_mut()?;
+        Some(McpStdioPipes {
+            stdin: Box::pin(child.stdin.take()?),
+            stdout: Box::pin(child.stdout.take()?),
+            stderr: child.stderr.take().map(|stderr| Box::pin(stderr) as _),
+        })
+    }
+
+    fn shutdown(&mut self) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
+        let Some(mut child) = self.child.take() else {
+            return Box::pin(async {});
+        };
+        Box::pin(async move {
+            drop(child.stdin.take());
+            if tokio::time::timeout(Duration::from_secs(3), child.wait())
+                .await
+                .is_err()
+            {
+                let _unused = child.kill().await;
+            }
+        })
+    }
+}
+
+/// 服务器提供的工具。`fail` 和 `broken_schema` 的参数定义带有工具运行时不支持的
+/// 写法，用来确认登记前做了投影。
+#[must_use]
+pub fn tools() -> Value {
+    json!([
+        {
+            "name": "echo",
+            "description": "Repeat the text back",
+            "inputSchema": {
+                "type": "object",
+                "properties": { "text": { "type": "string", "default": "hello", "minLength": 1 } },
+                "required": ["text"]
+            },
+            "annotations": { "readOnlyHint": true }
+        },
+        {
+            "name": "fail",
+            "description": "Always reports an error",
+            "inputSchema": { "type": "object", "anyOf": [{ "minimum": 1 }] }
+        },
+        {
+            "name": "broken_schema",
+            "description": "Its definition uses keywords the runtime rejects",
+            "inputSchema": { "type": "object", "properties": { "n": { "type": "integer", "minimum": 1, "maximum": 5 } } }
+        }
+    ])
+}
+
+/// 启动这台服务器所需的命令和参数。
+///
+/// # Panics
+///
+/// 当前测试程序的位置无法取得时 panic，这只在测试环境损坏时发生。
+#[must_use]
+pub fn server_command() -> (String, Vec<String>) {
+    let executable: PathBuf = std::env::current_exe().expect("the test program has a location");
+    (
+        executable.to_string_lossy().into_owned(),
+        vec![
+            "--exact".to_owned(),
+            SERVER_TEST.to_owned(),
+            "--nocapture".to_owned(),
+        ],
+    )
+}
+
+/// 一台指向本服务器的 stdio 配置。
+///
+/// # Panics
+///
+/// 同 [`server_command`]。
+#[must_use]
+pub fn server_config() -> Value {
+    let (command, args) = server_command();
+    json!({ "type": "stdio", "command": command, "args": args, "env": { SERVER_ENV: "1" } })
+}
+
+/// 平时是一个空测试；带上环境变量时充当服务器，直到标准输入关闭。
+#[test]
+fn stdio_server_helper() {
+    if std::env::var_os(SERVER_ENV).is_some() {
+        serve();
+    }
+}
+
+fn serve() {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(request) = serde_json::from_str::<Value>(&line) else {
+            continue;
+        };
+        let Some(method) = request.get("method").and_then(Value::as_str) else {
+            continue;
+        };
+        let result = match method {
+            "initialize" => json!({
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": { "tools": {} },
+                "serverInfo": { "name": "test-server", "version": "0.0.0" }
+            }),
+            "tools/list" => json!({ "tools": tools() }),
+            "tools/call" => call(&request["params"]),
+            _ => continue,
+        };
+        let response = json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+        if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+            break;
+        }
+    }
+}
+
+fn call(params: &Value) -> Value {
+    match params["name"].as_str().unwrap_or_default() {
+        "echo" => json!({
+            "content": [{ "type": "text", "text": format!("echo: {}", params["arguments"]["text"].as_str().unwrap_or_default()) }]
+        }),
+        "fail" => {
+            json!({ "content": [{ "type": "text", "text": "the tool refuses to run" }], "isError": true })
+        }
+        other => json!({
+            "content": [{ "type": "text", "text": format!("unknown tool {other}") }],
+            "isError": true
+        }),
+    }
+}
