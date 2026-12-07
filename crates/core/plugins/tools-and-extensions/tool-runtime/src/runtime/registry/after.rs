@@ -15,7 +15,6 @@ impl LocalToolRegistry {
     pub(crate) fn register_after(
         &self,
         binding: ToolAfterBinding,
-        capacity: usize,
     ) -> Result<ToolAfterRegistration, ToolRuntimeError> {
         let observation =
             self.diagnostics
@@ -26,7 +25,6 @@ impl LocalToolRegistry {
             self.authority.validate_scope(binding.scope())?;
             let mut state = self.state()?;
             if !binding.is_active()
-                || state.after.len() >= capacity
                 || state
                     .after
                     .iter()

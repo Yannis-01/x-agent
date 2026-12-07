@@ -259,6 +259,7 @@ impl SessionMeta {
             hook_source,
             fact.receipt.revision,
             effective_projection,
+            &written.values,
         )
         .await;
         Ok(receipt_of(
@@ -270,7 +271,7 @@ impl SessionMeta {
         ))
     }
 
-    /// 面向订阅方的一次生效通知：内部 `change.post` + 对外 `session.updated`。
+    /// 面向订阅方的一次生效通知：内部 `change.post` + 对外 `session/updated`。
     async fn notify_applied(
         &self,
         session_id: &SessionId,
@@ -279,6 +280,7 @@ impl SessionMeta {
         hook_source: MetaChangeSource,
         transcript_revision: Revision,
         metadata_projection_revision: u64,
+        projection: &MetaSnapshot,
     ) {
         self.inner
             .events
@@ -299,8 +301,21 @@ impl SessionMeta {
                 metadata_projection_revision,
                 projection_version: META_PROJECTION_VERSION,
                 changed_entries: vec![changed.clone()],
+                title: Self::display_title(projection),
             })
             .await;
+    }
+
+    /// 会话的显示标题：按会话查询使用的回退链，从写后的元数据投影解析。
+    ///
+    /// 首条 prompt 也是标题插件写入的元数据项，所以这里不需要另外读取转录。
+    fn display_title(projection: &MetaSnapshot) -> String {
+        use crate::codeagent::session::queries::{META_FIRST_PROMPT, meta_text, resolve_title};
+        use crate::codeagent::session_meta::flatten_by_name;
+
+        let metas = flatten_by_name(projection.clone());
+        let first_prompt = meta_text(&metas, META_FIRST_PROMPT);
+        resolve_title(&metas, first_prompt)
     }
 
     /// 提交后刷新内存投影与 projection-cache。

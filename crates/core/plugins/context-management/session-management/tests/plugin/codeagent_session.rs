@@ -1,6 +1,6 @@
 //! `session` / `session-meta` 的 Cordis 适配器端到端测试：真实运行时挂载真实插件，
-//! 覆盖 `session.created` → `session.meta.create` 初值、`state_restored` → 逐条重放与
-//! `session.meta.resume`、活动事件驱动的租约计数，以及空闲扫描任务回收会话。
+//! 覆盖 `session/created` → `session-meta/create` 初值、`session/state-restored` → 逐条重放与
+//! `session-meta/resume`。
 
 use super::support;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
@@ -20,12 +20,8 @@ use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent, SessionMetaResumeEvent, SessionMetaService,
 };
-use context_management_contracts::session::service::{
-    SessionActivityStartedEvent, SessionActivityStoppedEvent, SessionClosedEvent, SessionService,
-};
-use context_management_contracts::session::session::{
-    CreateSessionParams, SessionActivityPayload, SessionActivityReason, SessionError,
-};
+use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
+use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::session::session_meta::{
     MetaChangePayload, MetaCreatePayload, MetaResumePayload, SetSessionMetaParams,
 };
@@ -41,7 +37,7 @@ use core_contracts::SessionId;
 use serde_json::json;
 use tokio::runtime::Handle;
 
-/// 业务领域插件：在 `session.meta.create` 里写初值，并记录 create / resume / closed。
+/// 业务领域插件：在 `session-meta/create` 里写初值，并记录 create / resume / closed。
 struct TitleSeeder {
     seen: Arc<Mutex<Vec<String>>>,
 }
@@ -73,8 +69,10 @@ impl Plugin for TitleSeeder {
             .service_snapshot::<SessionMetaService>()
             .map_err(std::io::Error::other)?;
         let created_seen = self.seen.clone();
-        ctx.on(Listener::<SessionMetaCreateEvent>::mapper(
-            move |_ctx, payload: MetaCreatePayload| {
+        // `session-meta/create` 是普通 emit 事件（`Output = ()`），不是 waterfall，用 `new`
+        // 注册；`mapper` 只用于有决策输出的事件。
+        ctx.on(
+            Listener::<SessionMetaCreateEvent>::new(move |_ctx, payload: MetaCreatePayload| {
                 let meta = meta.clone();
                 let seen = created_seen.clone();
                 async move {
@@ -91,12 +89,12 @@ impl Plugin for TitleSeeder {
                         })
                         .await;
                     seen.lock().unwrap().push("create".to_string());
-                    Ok(payload)
+                    Ok(())
                 }
-            },
+            })
+            .options(ListenerOptions::global()),
         )
-        .options(ListenerOptions::global()))
-            .map_err(std::io::Error::other)?;
+        .map_err(std::io::Error::other)?;
         let resume_seen = self.seen.clone();
         ctx.on(Listener::<SessionMetaResumeEvent>::new(
             move |_ctx, _payload: MetaResumePayload| {
@@ -123,7 +121,7 @@ impl Plugin for TitleSeeder {
     }
 }
 
-/// 业务领域插件：把 `ai_title` 在 `session.meta.change.pre` 上改写为 `modified`。
+/// 业务领域插件：把 `ai_title` 在 `pre/session-meta-change` 上改写为 `modified`。
 struct TitleModifier;
 
 impl Plugin for TitleModifier {
@@ -177,11 +175,9 @@ pub(super) async fn mount_all_with_http(
     let mut fibers = Vec::new();
     if let Some(routes) = http {
         fibers.push(
-            ctx.spawn(PreparedPlugin::prepare(
-                support::http::FakeHttpPlugin { routes },
-                (),
+            ctx.spawn(
+                PreparedPlugin::prepare(support::http::FakeHttpPlugin { routes }, ()).unwrap(),
             )
-            .unwrap())
             .await
             .unwrap(),
         );
@@ -363,67 +359,6 @@ async fn restored_sessions_trigger_the_resume_event_and_change_pre_can_modify() 
             .unwrap(),
         Some(json!("modified"))
     );
-    for fiber in fibers.into_iter().rev() {
-        fiber.dispose().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn activity_events_drive_leases_through_cordis() {
-    let dir = tempfile::tempdir().unwrap();
-    let (runtime, fibers, _) = mount_all(dir.path(), support::test_config(dir.path())).await;
-    let service = runtime
-        .context()
-        .service_snapshot::<SessionService>()
-        .unwrap();
-    let sid = service
-        .api
-        .create_session(CreateSessionParams::default())
-        .await
-        .unwrap()
-        .context
-        .session_id;
-    runtime
-        .context()
-        .emit::<SessionActivityStartedEvent>(SessionActivityPayload {
-            session_id: sid.clone(),
-            reason: SessionActivityReason::ToolExec,
-        })
-        .unwrap();
-    let report = service.api.close_session(&sid).await.unwrap();
-    assert!(!report.disposed);
-    runtime
-        .context()
-        .emit::<SessionActivityStoppedEvent>(SessionActivityPayload {
-            session_id: sid.clone(),
-            reason: SessionActivityReason::ToolExec,
-        })
-        .unwrap();
-    assert!(service.api.close_session(&sid).await.unwrap().disposed);
-    for fiber in fibers.into_iter().rev() {
-        fiber.dispose().await.unwrap();
-    }
-}
-
-#[tokio::test]
-async fn idle_sweeper_reclaims_idle_sessions() {
-    let dir = tempfile::tempdir().unwrap();
-    let mut config = support::test_config(dir.path());
-    config.idle_timeout = Duration::from_millis(500);
-    config.sweep_interval = Duration::from_millis(50);
-    let (runtime, fibers, _) = mount_all(dir.path(), config).await;
-    let service = runtime
-        .context()
-        .service_snapshot::<SessionService>()
-        .unwrap();
-    let sid = service
-        .api
-        .create_session(CreateSessionParams::default())
-        .await
-        .unwrap()
-        .context
-        .session_id;
-    wait_until(|| matches!(service.api.get_cwd(&sid), Err(SessionError::NotFound))).await;
     for fiber in fibers.into_iter().rev() {
         fiber.dispose().await.unwrap();
     }

@@ -11,7 +11,6 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
     instance: Weak<AgentInstance<F::Handle>>,
     worker_wakeup: Arc<Notify>,
     loop_factory: Arc<F>,
-    conversation_history: Option<ConversationHistory>,
 ) where
     F::Handle: 'static,
 {
@@ -50,16 +49,13 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     agent_context: agent_instance.agent_context.clone(),
                 }
             };
-            let dialogue = conversation_history
-                .as_ref()
-                .map(|history| (history, input.prompt.text.clone()));
             let task = tokio::spawn(execute_run(
                 agent_instance.clone(),
                 loop_factory.clone(),
                 input,
             ));
             let result = task.await.unwrap_or(Err(AgentError::WorkerFaulted));
-            settle_run(&agent_instance, result, dialogue);
+            settle_run(&agent_instance, result);
         }
     }
 }
@@ -131,7 +127,6 @@ where
 fn settle_run<H: LoopHandle + 'static>(
     agent_instance: &AgentInstance<H>,
     result: Result<Option<LoopReport>, AgentError>,
-    dialogue: Option<(&ConversationHistory, String)>,
 ) {
     let mut state = agent_instance.state.lock().unwrap();
     // 结算前先推进阶段：run() 已返回但终态尚未交付。
@@ -165,13 +160,6 @@ fn settle_run<H: LoopHandle + 'static>(
                 && report.cleanup.errors.is_empty();
             if !safe_exit {
                 state.fault = Some(AgentError::InstanceFaulted)
-            }
-            // 提交下一条输入前，公开对话的上下文必须已包含本次成功问答。
-            if safe_exit
-                && report.outcome == LoopOutcome::Completed
-                && let (Some((history, prompt)), Some(reply)) = (dialogue, &report.reply)
-            {
-                history.record(&identity.session_id, prompt, reply.clone());
             }
             SubmissionOutcome::Executed(RunReport {
                 run_id: report.run_id,
@@ -249,7 +237,7 @@ fn settle_run<H: LoopHandle + 'static>(
         outcome: loop_outcome,
         abort_requested,
         errors: report_errors,
-        agent_error: state.fault.clone(),
+        agent_error: state.fault,
         transition,
         status_change,
     };

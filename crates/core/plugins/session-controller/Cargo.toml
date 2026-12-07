@@ -24,7 +24,12 @@ workspace = true
 [dependencies.core-contracts]
 workspace = true
 
+[dependencies.permission-contracts]
+workspace = true
 [dependencies.core-wire]
+workspace = true
+
+[dependencies.context-management-contracts]
 workspace = true
 
 [dependencies.agent-runtime-events]

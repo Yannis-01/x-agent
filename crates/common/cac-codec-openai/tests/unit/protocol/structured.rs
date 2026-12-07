@@ -27,3 +27,62 @@ fn decodes_tool_call_with_provider_index() {
             if id == "call_1" && name == "echo" && *input == json!({"command": "echo hi"})
     )));
 }
+
+#[test]
+fn encodes_separate_tool_results_with_empty_text_blocks() {
+    use model_access_contracts::inference::{AdapterMessage, CallPurpose};
+
+    let text = ContentBlock::Text {
+        text: String::new(),
+        citations: None,
+        cache_control: None,
+    };
+    let tool_use = |id: &str| ContentBlock::ToolUse {
+        id: id.into(),
+        name: "echo".into(),
+        input: json!({"value": id}),
+        caller: None,
+        cache_control: None,
+    };
+    let tool_result = |id: &str| AdapterMessage {
+        role: Role::User,
+        content: MessageContent::Blocks(vec![
+            text.clone(),
+            ContentBlock::ToolResult {
+                tool_use_id: id.into(),
+                content: Some(MessageContent::Text(id.into())),
+                is_error: Some(false),
+                cache_control: None,
+            },
+        ]),
+    };
+    let call = AdapterCall {
+        messages: vec![
+            AdapterMessage {
+                role: Role::Assistant,
+                content: MessageContent::Blocks(vec![tool_use("first"), tool_use("second")]),
+            },
+            tool_result("first"),
+            tool_result("second"),
+        ],
+        system: Vec::new(),
+        tools: Vec::new(),
+        metadata: Default::default(),
+        purpose: CallPurpose::Primary,
+        budget: None,
+        task_budget: None,
+        signal: core_contracts::CancellationToken::new(),
+    };
+    let context = EncodeContext {
+        model: "fixture".into(),
+        capabilities: Default::default(),
+        controls: Default::default(),
+        max_output_tokens: None,
+    };
+    let encoded = encode(&call, &context).unwrap();
+    let request: Value = serde_json::from_slice(&encoded.body).unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    assert_eq!(messages.len(), 3);
+    assert_eq!(messages[1]["tool_call_id"], "first");
+    assert_eq!(messages[2]["tool_call_id"], "second");
+}

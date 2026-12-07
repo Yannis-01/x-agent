@@ -3,11 +3,10 @@
 use crate::{
     ErrorResponse, RequestIdentity, ServerState,
     device_credentials::TokenScope,
-    model_scope::{
-        ModelScopeError, admission_scope, authorize_model_catalog_scope, load_session_model_scope,
-    },
+    model_scope::{ModelScopeError, authorize_model_catalog_scope, load_session_model_scope},
     write_json::WriteJson,
 };
+use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
@@ -15,14 +14,15 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use codeagent_plugin_model_custom::provider_store::DeclaredCandidate;
-use core_contracts::{ModelRef, ModelRouteScope};
+use codeagent_plugin_model_selection::TranscriptModelError;
+use core_contracts::{ModelRef, ModelRouteScope, SessionId};
 use core_wire::{
     DefaultModelPreferenceResponse, ModelReference, ProviderConfigModel, ProviderConfigProvider,
     ProviderConfigProvidersResult, SelectSessionModelRequest, SessionModelSelection,
     SessionModelSelectionResponse, SetDefaultModelRequest,
 };
 use model_access_contracts::services::LlmRuntime;
-use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
@@ -182,50 +182,162 @@ fn provider_read_identity(
         })
 }
 
+pub(crate) async fn get_session_model(
+    State(state): State<ServerState>,
+    Path(session_id): Path<String>,
+    headers: HeaderMap,
+) -> Response {
+    session_model(state, session_id, headers, SessionModelRequest::Read).await
+}
+
 pub(crate) async fn select_model(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
     WriteJson(request): WriteJson<SelectSessionModelRequest>,
 ) -> Response {
-    let result = tokio::task::spawn_blocking(move || {
-        let identity = state
-            .identify(&headers, TokenScope::Write)
-            .ok_or(ModelHttpError::Unauthorized)?;
-        let scope = identity.admission_scope();
-        load_session_model_scope(&state, &session_id, scope)?;
-        let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-        let model = match request.selection {
-            SessionModelSelection::Fixed { model } => {
-                let model = model_ref(model);
-                selector.select_for_session(&session_id, scope, &model)?;
-                model
-            }
-            SessionModelSelection::Default => selector.restore_default(&session_id, scope)?,
-        };
-        Ok(Json(SessionModelSelectionResponse {
-            model_selection: model_reference(model),
-        })
-        .into_response())
-    })
-    .await;
-    model_result(result)
+    let command = match request.selection {
+        SessionModelSelection::Fixed { model } => SessionModelRequest::Set(model_ref(model)),
+        SessionModelSelection::Default => SessionModelRequest::RestoreDefault,
+    };
+    session_model(state, session_id, headers, command).await
 }
 
-pub(crate) fn session_selection(
+#[derive(Clone)]
+enum SessionModelRequest {
+    Read,
+    Set(ModelRef),
+    RestoreDefault,
+}
+
+async fn session_model(
+    state: ServerState,
+    session_id: String,
+    headers: HeaderMap,
+    request: SessionModelRequest,
+) -> Response {
+    let token_scope = match request {
+        SessionModelRequest::Read => TokenScope::Read,
+        _ => TokenScope::Write,
+    };
+    let Some(identity) = state.identify(&headers, token_scope) else {
+        return ModelHttpError::Unauthorized.into_response();
+    };
+    let launcher = matches!(identity, RequestIdentity::Launcher);
+    let primary_state = state.clone();
+    let primary_id = session_id.clone();
+    let primary_request = request.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let scope = identity.admission_scope();
+        load_session_model_scope(&primary_state, &primary_id, scope)?;
+        let selector = primary_state
+            .model_selector()
+            .ok_or(ModelHttpError::Unavailable)?;
+        match primary_request {
+            SessionModelRequest::Read => Ok(selector.current(&primary_id, scope)?.model),
+            SessionModelRequest::Set(model) => {
+                selector.select_for_session(&primary_id, scope, &model)?;
+                Ok(model)
+            }
+            SessionModelRequest::RestoreDefault => {
+                Ok(selector.restore_default(&primary_id, scope)?)
+            }
+        }
+    })
+    .await;
+    match result {
+        Ok(Err(ModelHttpError::SessionNotFound)) if launcher => {
+            model_response(transcript_session_model(&state, &session_id, request).await)
+        }
+        Ok(result) => model_response(result),
+        Err(_) => ModelHttpError::Unavailable.into_response(),
+    }
+}
+
+fn model_response(result: Result<ModelRef, ModelHttpError>) -> Response {
+    match result {
+        Ok(model) => (
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(SessionModelSelectionResponse {
+                model_selection: model_reference(model),
+            }),
+        )
+            .into_response(),
+        Err(error) => error.into_response(),
+    }
+}
+
+async fn transcript_session_model(
     state: &ServerState,
     session_id: &str,
-    owner: Option<&str>,
-) -> Result<Option<ModelReference>, ModelSelectionError> {
-    state
-        .model_selector()
-        .map(|selector| {
-            load_session_model_scope(state, session_id, admission_scope(owner))?;
-            selector
-                .current(session_id, admission_scope(owner))
-                .map(|choice| model_reference(choice.model))
-        })
-        .transpose()
+    request: SessionModelRequest,
+) -> Result<ModelRef, ModelHttpError> {
+    let Some(port) = state.transcript_session_models.as_ref() else {
+        return Err(ModelHttpError::SessionNotFound);
+    };
+    // 转录会话尚无设备归属映射，此路径只接受已通过认证的 Launcher。
+    let session_id = SessionId::from(session_id);
+    let state = state.clone();
+    let port = port.clone();
+    port.call_async(|store, _| async move {
+        let session = store
+            .session(&session_id)
+            .await
+            .map_err(transcript_session_error)?;
+        let initial_model = async |use_catalog_fallback: bool| {
+            let state = state.clone();
+            tokio::task::spawn_blocking(move || {
+                let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
+                let scope = TurnAdmissionScope::Launcher;
+                if use_catalog_fallback {
+                    let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
+                    Ok(codeagent_plugin_cac_llm::initial_transcript_model(
+                        catalog, selector, scope, None,
+                    )?)
+                } else {
+                    Ok(selector.initial_model(scope)?)
+                }
+            })
+            .await
+            .map_err(|_| ModelHttpError::Unavailable)?
+        };
+        let model = match request {
+            SessionModelRequest::Read => {
+                return match session.get().await.map_err(transcript_session_error)? {
+                    Some(model) => Ok(model),
+                    None => initial_model(true).await,
+                };
+            }
+            SessionModelRequest::Set(model) => {
+                let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
+                if !catalog.is_available(&model) {
+                    return Err(ModelHttpError::UnknownModel);
+                }
+                model
+            }
+            SessionModelRequest::RestoreDefault => initial_model(false).await?,
+        };
+        let model_name = match state.model_provider_management.as_ref() {
+            Some(management) => management
+                .model_display_name(&model)
+                .map_err(|_| ModelHttpError::Unavailable)?,
+            None => None,
+        };
+        session
+            .set(&model, model_name)
+            .await
+            .map_err(transcript_session_error)?;
+        Ok(model)
+    })
+    .await
+    .map_err(|_| ModelHttpError::Unavailable)?
+}
+
+fn transcript_session_error(error: TranscriptModelError) -> ModelHttpError {
+    match error {
+        TranscriptModelError::SessionNotFound => ModelHttpError::SessionNotFound,
+        TranscriptModelError::Unavailable => ModelHttpError::Unavailable,
+    }
 }
 
 pub(crate) async fn get_default_model(

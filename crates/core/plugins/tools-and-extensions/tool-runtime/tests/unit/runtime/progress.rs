@@ -55,9 +55,9 @@ fn counter_overflow_and_invalid_delta_leave_the_entire_channel_unchanged() {
 }
 
 #[test]
+#[test]
 fn independent_time_and_final_seal_keep_complete_values_and_clear_all_state() {
-    let mut config = limits(1);
-    config.max_progress_tail_entries = std::num::NonZeroUsize::new(2).unwrap();
+    let config = limits(1);
     let collector = ProgressCollector::new(&config);
     let now = Instant::now();
     assert!(
@@ -88,8 +88,12 @@ fn independent_time_and_final_seal_keep_complete_values_and_clear_all_state() {
         .unwrap();
     assert_eq!(a.reports, 3);
     assert_eq!(a.coalesced, 1);
-    assert_eq!(a.tail, vec![json!({"two":2}), json!({"three":3})]);
-    assert_eq!(a.tail_omitted, 1);
+    // No tail eviction: every reported value is retained.
+    assert_eq!(
+        a.tail,
+        vec![json!({"one":1}), json!({"two":2}), json!({"three":3})]
+    );
+    assert_eq!(a.tail_omitted, 0);
     assert!(
         collector
             .accept("b".into(), json!([4]), now)
@@ -105,20 +109,18 @@ fn independent_time_and_final_seal_keep_complete_values_and_clear_all_state() {
 }
 
 #[test]
-fn byte_tail_eviction_keeps_complete_unicode_json_values() {
-    let mut config = limits(1);
-    config.max_progress_delta_bytes = std::num::NonZeroUsize::new(7).unwrap();
-    config.max_progress_tail_bytes = std::num::NonZeroUsize::new(7).unwrap();
+fn progress_values_are_not_bounded_by_size() {
+    let config = limits(1);
     let collector = ProgressCollector::new(&config);
     let now = Instant::now();
-    collector
-        .accept("unicode".into(), json!("文"), now)
+    let large = "x".repeat(64 * 1024);
+    // The first report on a channel publishes immediately, so assert on the
+    // returned snapshot rather than on a later seal.
+    let (_, published) = collector
+        .accept("large".into(), json!(large), now)
+        .unwrap()
         .unwrap();
-    collector
-        .accept("unicode".into(), json!("字"), now)
-        .unwrap();
-    let pending = collector.seal();
-    assert_eq!(pending[0].1.tail, vec![json!("字")]);
-    assert_eq!(pending[0].1.serialized_bytes, 10);
-    assert_eq!(pending[0].1.tail_omitted, 1);
+    assert_eq!(published.channel, "large");
+    assert_eq!(published.tail.len(), 1);
+    assert_eq!(published.tail[0], json!(large));
 }

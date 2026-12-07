@@ -30,15 +30,25 @@ println!("{}", serde_json::json!({
 }));
 ```
 
-部署时将支持常驻协议的 `codeagent-core`（Windows 为 `codeagent-core.exe`）放在应用可执行文件旁边。SDK 也识别打包名 `codeagentcli`，并支持已配置的 `CODEAGENT_BINARY_PATH` 或 SDK 运行时目录。默认服务数据目录按当前用户选择：
+部署时将支持常驻协议的 `codeagent`（Windows 为 `codeagent.exe`）放在应用可执行文件旁边。SDK 也识别旧版 `codeagent-core` 和运行时包 `codeagentcli`，并支持已配置的 `CODEAGENT_BINARY_PATH` 或 SDK 运行时目录。默认服务数据目录按当前用户选择：
 
 - macOS：`~/Library/Application Support/codeagent/resident`
 - Linux：`$XDG_DATA_HOME/codeagent/resident`，未设置时使用 `~/.local/share/codeagent/resident`
 - Windows：`%LOCALAPPDATA%\codeagent\resident`
 
-多个项目默认共享服务。需要指定项目工作目录、使用隔离的数据目录或自定义宿主时，用 `connect_or_start_resident_with_options`，从 `ResidentOptions::default()` 开始只设置需要覆盖的字段。Unix 下已有的按需数据目录须属于当前用户，权限为 `0700`。Windows 下首次拉起需要调用进程所在的 Job 允许创建独立子进程。
+多个项目默认共享服务。`codeagent` 产品入口采用同一规则。显式 `ResidentOptions.data_dir` 优先于绝对路径 `CODEAGENT3_CONFIG_DIR`，未设置时使用上述平台目录；相对覆盖路径会被拒绝。项目工作目录通过 `ResidentOptions.directory` 传递，不改变宿主身份。需要隔离数据或自定义宿主时，从 `ResidentOptions::default()` 开始只设置需要覆盖的字段。Unix 下已有的按需数据目录须属于当前用户，权限为 `0700`。Windows 下首次拉起需要调用进程所在的 Job 允许创建独立子进程。
 
-应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent-core resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
+TUI、Desktop、ACP 适配器等需要选择 Data/Fetch 工厂或添加转换器时，使用 `resident_client_options` 获取带自动续签的 transport，再构造所需客户端。关闭客户端不会停止宿主。浏览器经一次性连接码获得浏览器凭据；Mobile 使用网关或显式远程接入，不读取本机发现文件。
+
+```rust
+let mut options = codeagent_sdk::resident_client_options(Default::default()).await?;
+options.directory = Some(codeagent_sdk::Directory::Fixed(workspace));
+let client = codeagent_sdk::v2::create_code_agent_client_data(options).await?;
+```
+
+应用退出时释放客户端即可。手动停止按需宿主使用 `codeagent resident-stop --data-dir <绝对路径>`。已通过 `service-install` 注册的目录继续由系统服务管理器启动和停止，保留其部署配置。宿主重启后再次调用 `connect_or_start_resident` 获取新客户端。
+
+Windows 进程级回归需在允许 breakaway 的终端执行编译后的测试程序，避免 Cargo 测试 Job 的限制，见[原生宿主验收](../../../docs/local-development.md#windows-共享宿主测试)。
 
 SDK 通过本机回环 HTTP 发送短期设备读写令牌。宿主加密保存发现记录，SDK 在令牌到期前按需刷新。普通业务客户端没有停机权限。
 

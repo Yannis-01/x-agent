@@ -1,5 +1,6 @@
-//! Per-invocation bounded progress. No per-channel task or domain stream policy.
-use super::{owner::ToolRuntimeLimits, schema::within_limits};
+//! Per-invocation progress with depth-only validation. No per-channel task or
+//! domain stream policy.
+use super::{owner::ToolRuntimeLimits, schema::within_depth};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -46,11 +47,6 @@ fn sequence(state: &mut State, reserved: u64) -> Result<u64, ToolRuntimeError> {
     Ok(next)
 }
 pub(super) struct ProgressCollector {
-    channels: usize,
-    channel_bytes: usize,
-    delta_bytes: usize,
-    tail_bytes: usize,
-    tail_entries: usize,
     depth: usize,
     interval: Duration,
     state: Mutex<State>,
@@ -58,11 +54,6 @@ pub(super) struct ProgressCollector {
 impl ProgressCollector {
     pub(super) fn new(limits: &ToolRuntimeLimits) -> Self {
         Self {
-            channels: limits.max_progress_channels.get(),
-            channel_bytes: limits.max_progress_channel_bytes.get(),
-            delta_bytes: limits.max_progress_delta_bytes.get(),
-            tail_bytes: limits.max_progress_tail_bytes.get(),
-            tail_entries: limits.max_progress_tail_entries.get(),
             depth: limits.max_json_depth.get(),
             interval: limits.progress_interval,
             state: Mutex::new(State {
@@ -78,10 +69,7 @@ impl ProgressCollector {
         delta: Value,
         now: Instant,
     ) -> Result<Option<(u64, ToolProgress)>, ToolRuntimeError> {
-        if name.is_empty()
-            || name.len() > self.channel_bytes
-            || !within_limits(&delta, self.delta_bytes, self.depth)
-        {
+        if name.is_empty() || !within_depth(&delta, self.depth) {
             return Err(ToolRuntimeError::Unavailable);
         }
         let bytes = serde_json::to_vec(&delta)
@@ -91,9 +79,7 @@ impl ProgressCollector {
             .state
             .lock()
             .map_err(|_| ToolRuntimeError::Unavailable)?;
-        if state.sealed
-            || (!state.channels.contains_key(&name) && state.channels.len() >= self.channels)
-        {
+        if state.sealed {
             return Err(ToolRuntimeError::Unavailable);
         }
         // Work on a complete private candidate; arithmetic/limits cannot leave
@@ -116,17 +102,6 @@ impl ProgressCollector {
             .checked_add(bytes)
             .ok_or(ToolRuntimeError::Unavailable)?;
         channel.tail.push_back((delta.clone(), bytes));
-        while channel.tail_bytes > self.tail_bytes || channel.tail.len() > self.tail_entries {
-            let (_, removed) = channel
-                .tail
-                .pop_front()
-                .expect("tail exceeds positive bound");
-            channel.tail_bytes -= removed;
-            channel.omitted = channel
-                .omitted
-                .checked_add(1)
-                .ok_or(ToolRuntimeError::Unavailable)?;
-        }
         channel.pending = Some(delta);
         let published = if channel
             .last_emit

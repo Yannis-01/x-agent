@@ -3,7 +3,6 @@
 //! 启动模块负责验证环境和装配依赖，服务模块负责接纳请求和排空。
 //! 监听地址与实例锁由 LocalService 持有，后台工作按需要共享对应的租约。
 
-use context_management_contracts::session::service::SessionService;
 use self::builtin_runtime::BuiltinRuntime;
 use crate::{InstalledPluginInventory, ServerState};
 use agent_runtime_contracts::services::AgentRuntimeService;
@@ -11,6 +10,7 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::CheckpointSealKey;
 use codeagent_plugin_configuration_and_feature_flags::{Runtime, Transport};
 use codeagent_plugin_session_management::storage::{SessionDeletionFence, SqliteStore};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
+use context_management_contracts::session::service::SessionService;
 use identity_and_credentials_contracts::services::AuthenticatedUserProfilePublisher;
 use std::{
     fs::{self, File, OpenOptions},
@@ -39,6 +39,7 @@ pub use builtin_persistence::{
 };
 pub(crate) mod backup_status;
 mod backup_timing;
+mod context_events;
 mod credential_jobs;
 mod credential_revocation;
 pub(crate) mod critical_kernel;
@@ -48,6 +49,7 @@ mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 mod file_maintenance;
+mod hook_host;
 mod hot_profile;
 pub(crate) mod maintenance_credentials;
 pub(crate) mod maintenance_notice;
@@ -80,8 +82,8 @@ pub(crate) use serving::prepare_settings_models;
 mod shutdown;
 mod snapshot_worker;
 mod startup;
-pub use startup::mount_sse_event_bus;
 pub use startup::FeatureFlagStartup;
+pub use startup::mount_sse_event_bus;
 pub(crate) use startup::{FeatureFlagStartupFactory, TrustedStartupPlugins};
 mod startup_resources;
 mod status_file;
@@ -120,7 +122,7 @@ pub struct LocalService {
     #[allow(dead_code)]
     subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
     pub(crate) resident_sdk: bool,
-    sdk_ready: bool,
+    sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -220,14 +222,22 @@ impl LocalService {
         {
             return None;
         }
-        Some(crate::model_inference::catalog_runtime(
-            self.state.model_catalog()?,
-            self.state
-                .model_selector()
-                .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
-            routes,
-            context,
-        ))
+        let defaults = self
+            .runtime
+            .context()
+            .get::<model_providers_contracts::model_defaults::ModelCallDefaults>()
+            .ok();
+        Some(
+            crate::model_inference::catalog_runtime(
+                self.state.model_catalog()?,
+                self.state
+                    .model_selector()
+                    .map(|selector| selector as &dyn model_access_contracts::ModelSelectionBackend),
+                routes,
+                context,
+            )
+            .with_call_defaults(defaults),
+        )
     }
 
     pub(super) fn published_profile(
@@ -285,8 +295,8 @@ impl LocalService {
         Ok(fiber)
     }
 
-    pub(crate) fn enable_sdk_ready(&mut self) {
-        self.sdk_ready = true;
+    pub(crate) fn enable_sdk_ready(&mut self, output: crate::cli::sdk_serve::ReadyOutput) {
+        self.sdk_ready = Some(output);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -375,7 +385,7 @@ fn report_status(status: &StatusFile, reason: ReasonCode) {
     }
 }
 
-pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
+pub(crate) fn create_data_dir(data_dir: &Path) -> io::Result<()> {
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -383,7 +393,11 @@ pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
         use std::os::unix::fs::DirBuilderExt;
         directory.mode(0o700);
     }
-    directory.create(data_dir)?;
+    directory.create(data_dir)
+}
+
+pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
+    create_data_dir(data_dir)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

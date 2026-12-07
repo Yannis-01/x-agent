@@ -2,8 +2,8 @@
 
 use codeagent_plugin_configuration_and_feature_flags::{ConfigManager, Profile, UpdatePolicy};
 use codeagent_plugin_session_management::storage::{
-    MessageTurnAdmission, ProfileSnapshotOperation, ProfileSnapshotWrite, SessionCreate,
-    SqliteStore, StorageError, TurnVersion,
+    MessageTurnAdmission, ProfileSnapshotOperation, ProfileSnapshotWrite, SqliteStore,
+    StorageError, TurnVersion,
 };
 use rusqlite::Connection;
 
@@ -47,15 +47,7 @@ fn session_retention_is_fixed_from_the_profile_committed_at_creation() {
     store
         .commit_profile_snapshot(initialize(&configured.snapshot.profile))
         .unwrap();
-    let request = || SessionCreate {
-        session_id: "configured",
-        request_id: "create-request",
-        idempotency_key: "create-idempotency",
-        workspace_id: "workspace-local",
-        title: "Profile retention",
-        config_profile: "default",
-    };
-    store.create_local_session(request()).unwrap();
+    store.create_legacy_local_session("configured").unwrap();
 
     let changed = manager
         .apply(
@@ -79,7 +71,6 @@ fn session_retention_is_fixed_from_the_profile_committed_at_creation() {
     drop(store);
 
     let store = SqliteStore::open(&path).unwrap();
-    store.create_local_session(request()).unwrap();
     store.create_legacy_local_session("rebased").unwrap();
     let db = Connection::open(&path).unwrap();
     for (id, expected_days) in [("default", 90), ("configured", 30), ("rebased", 12)] {

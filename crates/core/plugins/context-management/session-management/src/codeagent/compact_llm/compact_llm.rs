@@ -1,27 +1,414 @@
-use std::future::ready;
+//! compact-llm：CompactEngine 插槽实现。
+//!
+//! 引擎只经 compact 的 `CompactEngine` 插槽调度：读取同一修订的请求快照、按全量/部分
+//! 方向构建压缩提示词并调用模型生成摘要。提交压缩边界、校验与事件发布归
+//! compact 主流程，本模块不直接改写会话。
+//!
+//! TODO(compact-llm): 临时不走设计中的 fork 子 agent 摘要路径，改为直连
+//! `LlmRuntimeService` 的 `Compaction` 用途调用；subagent 落地后替换
+//! `RuntimeSummaryClient`，保留同一 `SummaryClient` 边界，使引擎主体与测试不受影响。
+//! TODO(design): 压缩后关键内容恢复、附件重声明与会话 start hooks 依赖 fs / 附件服务，
+//! 当前只保证摘要正文生成；compact 主流程提交边界后由后续插件补齐恢复链。
+//! TODO(design): pass 2 近期交互轨迹（第 12 节）尚未接入，当前只产 pass 1 的 1-11 节。
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::session::MessageId;
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactEngine, CompactError,
+    CompactDirection, CompactEngine, CompactError, CompactStrategy, CompactTrigger,
 };
-use core_contracts::SessionId;
+use cordis_plugin_sdk::PluginRunContext;
+use core_contracts::{
+    CallContext, CancellationToken, ErrorCategory, ModelRef, RequestId, SubjectId, TraceId,
+};
+use futures_util::StreamExt;
+use model_access_contracts::{
+    LlmRuntimeService,
+    inference::{
+        AdapterCall, AdapterMessage, CallBudget, CallControls, CallMetadata, CallPurpose, Chunk,
+        ContentBlock, MessageContent, ModelTargetOptions, PrepareCallOptions, Role, SystemBlock,
+    },
+};
+use uuid::Uuid;
 
-/// 摘要引擎空桩。
-pub struct CompactLlm;
+use super::prompt;
+use super::prompt::RecoveryPhase;
+#[cfg(test)]
+use super::timing::CompactTimingRecord;
+use super::timing::{CompactTiming, CompactTimingHandle};
+
+const LOG_TARGET: &str = "codeagent_compact_llm";
+/// 摘要请求的最大输出 token（设计 `ARGS_MAX_OUTPUT_TOKENS_FOR_SUMMARY` 默认 20000）。
+const SUMMARY_MAX_OUTPUT_TOKENS: u64 = 20_000;
+/// 单次摘要模型调用的最长等待时间。
+const SUMMARY_MODEL_TIMEOUT: Duration = Duration::from_secs(300);
+/// 模型把错误文案当作正文返回时的前缀（与 API 错误文案约定一致）。
+const API_ERROR_PREFIX: &str = "API Error";
+
+/// 摘要生成端口：生产实现走模型运行时，测试可注入确定性假件。
+pub(crate) trait SummaryClient: Send + Sync {
+    fn summarize<'a>(
+        &'a self,
+        session_id: &'a core_contracts::SessionId,
+        model: &'a ModelRef,
+        system_prompt: &'a str,
+        transcript: &'a str,
+    ) -> BoxFuture<'a, Result<String, CompactError>>;
+}
+
+/// 摘要引擎：持有模型客户端与进程级计时缓冲。
+pub struct CompactLlm {
+    client: Arc<dyn SummaryClient>,
+    timing: Arc<CompactTiming>,
+}
+
+impl CompactLlm {
+    /// 由当前 Cordis 代次构造引擎；模型运行时在调用时按需解析。
+    pub fn new(run: PluginRunContext) -> Self {
+        Self::with_parts(
+            Arc::new(RuntimeSummaryClient { run }),
+            Arc::new(CompactTiming::default()),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_client(client: Arc<dyn SummaryClient>) -> Self {
+        Self::with_parts(client, Arc::new(CompactTiming::default()))
+    }
+
+    fn with_parts(client: Arc<dyn SummaryClient>, timing: Arc<CompactTiming>) -> Self {
+        Self { client, timing }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recent_timing_records(&self) -> Vec<CompactTimingRecord> {
+        self.timing.recent_records()
+    }
+
+    async fn summarize_once(
+        &self,
+        session_id: &core_contracts::SessionId,
+        model: &ModelRef,
+        system_prompt: &str,
+        transcript: &str,
+    ) -> Result<String, CompactError> {
+        match self
+            .client
+            .summarize(session_id, model, system_prompt, transcript)
+            .await
+        {
+            Ok(raw) => validate_summary(&raw),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+/// 一次压缩所需的提示词快照；消息范围由 compact 主流程按请求上下文裁剪。
+struct PromptPlan {
+    messages: Vec<AdapterMessage>,
+    direction: Option<CompactDirection>,
+    instructions: Option<String>,
+    summary_instructions: String,
+    transcript: String,
+    strategy: CompactStrategy,
+}
+
+impl PromptPlan {
+    fn build(
+        request: &RequestContext,
+        instructions: Option<String>,
+        direction: Option<CompactDirection>,
+    ) -> Result<Self, CompactError> {
+        let messages = request.messages.clone();
+        if messages.len() < 2 {
+            return Err(CompactError::NotEnoughMessages);
+        }
+        // compact 主流程已按 direction 切好 RequestContext.messages；这里只消费切好的快照。
+        let (summary_instructions, transcript) = prompt::build_messages(
+            &request.system,
+            &messages,
+            instructions.as_deref(),
+            direction,
+        );
+        let strategy = if direction.is_some() {
+            CompactStrategy::Partial
+        } else {
+            CompactStrategy::Auto
+        };
+        Ok(Self {
+            messages,
+            direction,
+            instructions,
+            summary_instructions,
+            transcript,
+            strategy,
+        })
+    }
+}
+
+impl CompactLlm {
+    /// 执行一次摘要并按 PTL 两阶段恢复；返回最终结果和最后一次尝试的耗时。
+    async fn generate_with_recovery(
+        &self,
+        session_id: &core_contracts::SessionId,
+        model: &ModelRef,
+        system: &[SystemBlock],
+        plan: &PromptPlan,
+        handle: &mut CompactTimingHandle,
+    ) -> (Result<String, CompactError>, u64) {
+        let mut summary_instructions = plan.summary_instructions.clone();
+        let mut transcript = plan.transcript.clone();
+        let mut attempt_started = Instant::now();
+        let mut outcome = self
+            .summarize_once(session_id, model, &summary_instructions, &transcript)
+            .await;
+        for phase in [
+            RecoveryPhase::TrimToolResults,
+            RecoveryPhase::DropCurrentTurn,
+        ] {
+            if !matches!(outcome, Err(CompactError::PromptTooLong)) {
+                break;
+            }
+            let Some((next_instructions, next_transcript)) = prompt::build_recovery_messages(
+                system,
+                &plan.messages,
+                plan.instructions.as_deref(),
+                plan.direction,
+                phase,
+            ) else {
+                break;
+            };
+            self.timing.record_step(
+                handle,
+                recovery_step_name(phase),
+                attempt_started.elapsed().as_millis() as u64,
+                true,
+            );
+            summary_instructions = next_instructions;
+            transcript = next_transcript;
+            attempt_started = Instant::now();
+            outcome = self
+                .summarize_once(session_id, model, &summary_instructions, &transcript)
+                .await;
+        }
+        (outcome, attempt_started.elapsed().as_millis() as u64)
+    }
+}
 
 impl CompactEngine for CompactLlm {
     fn compact<'a>(
         &'a self,
-        _session_id: &'a SessionId,
-        _request: &'a RequestContext,
-        _instructions: Option<String>,
-        _direction: Option<CompactDirection>,
-        _message_id: Option<MessageId>,
+        session_id: &'a core_contracts::SessionId,
+        request: &'a RequestContext,
+        instructions: Option<String>,
+        direction: Option<CompactDirection>,
+        message_id: Option<MessageId>,
     ) -> BoxFuture<'a, Result<String, CompactError>> {
-        Box::pin(ready(Err(CompactError::Engine(
-            "compact-llm engine is not implemented".to_string(),
-        ))))
+        Box::pin(async move {
+            // 部分压缩的区间已由 compact 主流程切好，引擎不需要再解释消息 ID。
+            let _ = message_id;
+            let plan = PromptPlan::build(request, instructions, direction)?;
+            // 引擎不知道触发来源（契约只传方向）；计时维度按手动入口记录，仅作诊断。
+            let mut handle = self.timing.start(plan.strategy, CompactTrigger::Manual);
+            let (outcome, elapsed) = self
+                .generate_with_recovery(
+                    session_id,
+                    &request.model,
+                    &request.system,
+                    &plan,
+                    &mut handle,
+                )
+                .await;
+            self.timing
+                .record_step(&mut handle, "llm_summary", elapsed, outcome.is_ok());
+            self.timing.end(handle);
+            log_summary(session_id, &outcome);
+            outcome
+        })
     }
 }
+
+fn recovery_step_name(phase: RecoveryPhase) -> &'static str {
+    match phase {
+        RecoveryPhase::TrimToolResults => "ptl_recovery_trim_tool_results",
+        RecoveryPhase::DropCurrentTurn => "ptl_recovery_drop_current_turn",
+    }
+}
+
+fn log_summary(session_id: &core_contracts::SessionId, outcome: &Result<String, CompactError>) {
+    match outcome {
+        Ok(summary) => tracing::info!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            summary_chars = summary.chars().count(),
+            "compact_llm_summary_generated"
+        ),
+        Err(error) => tracing::warn!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            error = ?error,
+            "compact_llm_summary_failed"
+        ),
+    }
+}
+
+/// 摘要正文校验：空正文或模型把 API 错误文案当正文返回都按引擎失败处理。
+fn validate_summary(raw: &str) -> Result<String, CompactError> {
+    let summary = prompt::extract_raw_summary(raw);
+    let summary = summary.trim();
+    if summary.is_empty() {
+        return Err(CompactError::Engine(
+            "summary model returned no text; the model may have exhausted its output budget"
+                .to_owned(),
+        ));
+    }
+    if summary.starts_with(API_ERROR_PREFIX)
+        || summary.starts_with(&format!("Please run /login · {API_ERROR_PREFIX}"))
+    {
+        // 不把模型返回的错误文案带进日志/错误链，避免泄露模型响应正文。
+        return Err(CompactError::Engine(
+            "summary model returned an API error".to_owned(),
+        ));
+    }
+    Ok(summary.to_owned())
+}
+
+/// 模型运行时摘要客户端：解析会话模型路由并发出一次纯文本请求。
+struct RuntimeSummaryClient {
+    run: PluginRunContext,
+}
+
+impl SummaryClient for RuntimeSummaryClient {
+    fn summarize<'a>(
+        &'a self,
+        session_id: &'a core_contracts::SessionId,
+        model: &'a ModelRef,
+        system_prompt: &'a str,
+        transcript: &'a str,
+    ) -> BoxFuture<'a, Result<String, CompactError>> {
+        let run = self.run.clone();
+        let session_id = session_id.clone();
+        let model = model.clone();
+        let system_prompt = system_prompt.to_owned();
+        let transcript = transcript.to_owned();
+        Box::pin(async move {
+            let service = run.get::<LlmRuntimeService>().map_err(|error| {
+                CompactError::Engine(format!("model runtime unavailable: {error:?}"))
+            })?;
+            let signal = CancellationToken::new();
+            let mut context = call_context(&session_id);
+            context.cancellation_token = signal.clone();
+            let mut controls = CallControls::default();
+            controls.max_output_tokens_override = Some(SUMMARY_MAX_OUTPUT_TOKENS as u32);
+            let options = PrepareCallOptions {
+                target: Some(model_target(&model)),
+                controls: Some(controls),
+            };
+            let mut metadata = CallMetadata::default();
+            metadata.query_source = Some("compact".to_owned());
+            metadata.trace_id = Some(Uuid::new_v4().to_string());
+            let prepare_signal = signal.clone();
+            let call = AdapterCall {
+                messages: vec![AdapterMessage {
+                    role: Role::User,
+                    content: MessageContent::Text(transcript),
+                }],
+                system: vec![SystemBlock {
+                    text: system_prompt,
+                    cache_control: None,
+                }],
+                tools: Vec::new(),
+                metadata,
+                purpose: CallPurpose::Compaction,
+                budget: Some(CallBudget {
+                    max_attempts: NonZeroU32::new(1).expect("one attempt is non-zero"),
+                    deadline: Instant::now() + SUMMARY_MODEL_TIMEOUT,
+                }),
+                task_budget: None,
+                signal,
+            };
+            service
+                .call_async(|service, _| async move {
+                    let api = service.bind(context, None).map_err(|error| {
+                        CompactError::Engine(format!("model call unavailable: {error:?}"))
+                    })?;
+                    let prepared = api
+                        .prepare_call(Some(options), Some(prepare_signal))
+                        .await
+                        .map_err(|error| {
+                            CompactError::Engine(format!("model call unavailable: {error:?}"))
+                        })?;
+                    let mut chunks = prepared.stream(call);
+                    while let Some(chunk) = chunks.next().await {
+                        match chunk {
+                            Chunk::Finish(Ok(reply)) => {
+                                let mut text = String::new();
+                                for block in reply.content {
+                                    match block {
+                                        ContentBlock::Text { text: chunk, .. } => {
+                                            text.push_str(&chunk);
+                                        }
+                                        ContentBlock::ToolUse { name, .. } => {
+                                            return Err(CompactError::Engine(format!(
+                                                "summary model requested a tool instead of text: {name}"
+                                            )));
+                                        }
+                                        _ => {}
+                                    }
+                                }
+                                return Ok(text);
+                            }
+                            Chunk::Finish(Err(failure)) => {
+                                return Err(map_model_failure(failure.category));
+                            }
+                            _ => {}
+                        }
+                    }
+                    Err(CompactError::Engine(
+                        "summary model stream ended without a final reply".to_owned(),
+                    ))
+                })
+                .await
+                .map_err(|error| {
+                    CompactError::Engine(format!("summary model call failed: {error}"))
+                })?
+        })
+    }
+}
+
+/// 模型调用的上下文：以独立请求标识发起，带上会话和统一的调用截止时间。
+fn call_context(session_id: &core_contracts::SessionId) -> CallContext {
+    let request_id = Uuid::new_v4().to_string();
+    let mut context = CallContext::new(
+        RequestId::new(request_id.clone()),
+        TraceId::new(request_id),
+        Instant::now() + SUMMARY_MODEL_TIMEOUT,
+        SubjectId::new("compact-llm"),
+    );
+    context.session_id = Some(session_id.clone());
+    context
+}
+
+fn map_model_failure(category: ErrorCategory) -> CompactError {
+    match category {
+        // 契约没有独立的 prompt-too-long 类别：资源耗尽按 PTL 交给两阶段恢复。
+        ErrorCategory::ResourceExhausted => CompactError::PromptTooLong,
+        category => CompactError::Engine(format!("summary model call failed: {category:?}")),
+    }
+}
+
+/// 兼容 `provider/model` 形态：有 provider 前缀时限定路由，否则按模型 ID 在作用域内解析。
+fn model_target(model: &ModelRef) -> ModelTargetOptions {
+    ModelTargetOptions {
+        route: (!model.provider_id.is_empty()).then(|| model.provider_id.clone()),
+        model_id: Some(model.model_id.clone()),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/compact_llm/tests.rs"]
+mod tests;

@@ -31,10 +31,13 @@ use codeagent_plugin_model_custom::{
     CustomModelConfig, CustomModelPlugin, CustomModelPluginConfig, CustomModels, CustomSettings,
     GatewayRequestOptions, ModelProtocol, ProjectModelSnapshots,
 };
-use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
+use codeagent_plugin_model_selection::{
+    ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
+};
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use core_contracts::ModelRef;
 use core_runtime_services::llm::LlmRuntimeService;
-use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
 use model_selection_contracts::services::ModelSelector;
 use std::{
@@ -44,6 +47,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use storage_contracts::services::StorageService;
 use tokio::sync::watch;
 use zeroize::Zeroizing;
 
@@ -294,6 +298,7 @@ impl LocalService {
                 settings_model_credentials::decrypt,
                 settings_profile_available,
             ));
+            models.bind_project_snapshots(snapshots.clone());
             let loader = snapshots.clone();
             let source = management.clone();
             self.state.model_settings_loader = Some(Arc::new(move |scope, root| {
@@ -323,12 +328,66 @@ impl LocalService {
             self.abort_startup(ReasonCode::RuntimeUnavailable).await;
             return Err(io::Error::other("model selection requires session storage"));
         };
+        let context = self.runtime.context();
+        let transcript_models = async {
+            let storage = context.get::<StorageService>().map_err(io::Error::other)?;
+            let sessions = context.get::<SessionService>().map_err(io::Error::other)?;
+            let metadata = context
+                .get::<SessionMetaService>()
+                .map_err(io::Error::other)?;
+            let path = self.data_dir.join("db").join("codeagent.sqlite");
+            let database = storage
+                .call_async(|service, _| async move { service.open_database(path).await })
+                .await
+                .map_err(io::Error::other)?
+                .map_err(io::Error::other)?;
+            Ok::<_, io::Error>(TranscriptModelStore::new(database, sessions, metadata))
+        }
+        .await;
+        let transcript_models = match transcript_models {
+            Ok(store) => store,
+            Err(error) => {
+                self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+                return Err(error);
+            }
+        };
+        let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
+            .with_transcript_models(transcript_models);
+        if let Some(management) = self.state.model_provider_management.clone() {
+            let default_management = management.clone();
+            let default_store = store.clone();
+            selection_config = selection_config
+                .with_named_defaults(
+                    move |model| {
+                        default_management
+                            .model_display_name(model)
+                            .map_err(|_| ModelSelectionError::Unavailable)
+                    },
+                    move |scope, model, name| {
+                        default_store.write_default_with_name(scope, model, name)
+                    },
+                )
+                .with_named_switch_history(
+                    move |routes| {
+                        management
+                            .model_display_names(routes)
+                            .map_err(|_| ModelSelectionError::Unavailable)
+                    },
+                    move |session_id, scope, model, previous_default, source, names| {
+                        store.write_session_with_names(
+                            session_id,
+                            scope,
+                            model,
+                            previous_default,
+                            source,
+                            &|model| names.get(&model.provider_id)?.get(&model.model_id).cloned(),
+                        )
+                    },
+                );
+        }
         let selector = match self
             .runtime
-            .mount_service::<_, ModelSelector>(
-                ModelSelectionPlugin,
-                SelectionConfig::new(Arc::new(store), catalog.clone()),
-            )
+            .mount_service::<_, ModelSelector>(ModelSelectionPlugin, selection_config)
             .await
         {
             Ok(service) => service,
@@ -348,19 +407,23 @@ impl LocalService {
                 return Err(error);
             }
         };
+        super::runtime_plugins::mount_compact_llm(&mut self.runtime).await?;
         // 对话运行时依赖模型服务，必须在模型服务发布之后再挂载。
-let tool_runtime = self.tool_runtime();
+        let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
         )
-        .await?;        let gateway = self.bind_tool_gateway(gateway).await?;
+        .await?;
+        let gateway = self.bind_tool_gateway(gateway).await?;
         let settings = crate::scheduler::SchedulerSettings::from(&self.runtime_profile);
         let checkpoint_key = self.checkpoint_key.take();
         self.state.bind_model_catalog(catalog.clone());
         self.state.bind_model_selector(selector);
         self.state.bind_llm_runtime_service(llm_runtime_service);
+        self.state.transcript_session_models =
+            self.runtime.context().get::<TranscriptModelStore>().ok();
         self.serve(
             stop,
             Some(Box::new(move |state, signal| {
@@ -384,13 +447,14 @@ let tool_runtime = self.tool_runtime();
     ) -> io::Result<()> {
         self.require_no_wasi_routes()?;
         if !self.maintenance {
-let tool_runtime = self.tool_runtime();
-        super::runtime_plugins::mount_agent_runtime(
-            &mut self.runtime,
-            tool_runtime.as_deref(),
-            &mut self.state,
-        )
-        .await?;        }
+            let tool_runtime = self.tool_runtime();
+            super::runtime_plugins::mount_agent_runtime(
+                &mut self.runtime,
+                tool_runtime.as_deref(),
+                &mut self.state,
+            )
+            .await?;
+        }
         self.serve(stop, None).await
     }
 
@@ -451,13 +515,14 @@ let tool_runtime = self.tool_runtime();
         let checkpoint_key = self.checkpoint_key.take();
         let wasi_memory = self.wasi_memory.take();
         bind_static_provider_admission(&mut self.state, &provider, is_provider_active);
-let tool_runtime = self.tool_runtime();
+        let tool_runtime = self.tool_runtime();
         super::runtime_plugins::mount_agent_runtime(
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
         )
-        .await?;        self.serve(
+        .await?;
+        self.serve(
             stop,
             Some(Box::new(move |state, signal| {
                 Box::pin(async move {
@@ -721,6 +786,9 @@ let tool_runtime = self.tool_runtime();
         stop: impl Future<Output = ()> + Send + 'static,
         start_scheduler: Option<LaunchScheduler>,
     ) -> io::Result<()> {
+        // 权限插件和审批插件依赖模型服务。所有运行入口都在模型服务发布之后才走到这里，
+        // 在这里挂载它们各自只启动一次，挂载时取得的服务实例之后一直有效。
+        super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
         let snapshots = self.snapshot_capture()?;
@@ -834,7 +902,6 @@ let tool_runtime = self.tool_runtime();
         let access_for_drain = access.clone();
         let manual_backup =
             manual_backup::ManualBackup::new(self.backup.clone(), self.instance_lock.clone());
-        let session_exports = crate::session_export::SessionExports::new(self.data_dir.clone());
         let final_backup = self.backup.clone();
         self.backup_status.retention_days = self
             .backup
@@ -945,11 +1012,12 @@ let tool_runtime = self.tool_runtime();
                 )
                 .await?;
         }
-        let sdk_ready_token = self.sdk_ready.then(|| {
+        let sdk_ready = self.sdk_ready.is_some();
+        let sdk_ready_token = self.sdk_ready.map(|output| {
             self.state
                 .auth_token
                 .clone()
-                .map(zeroize::Zeroizing::new)
+                .map(|token| (output, zeroize::Zeroizing::new(token)))
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
         let mut app = build_router(
@@ -957,7 +1025,7 @@ let tool_runtime = self.tool_runtime();
                 state: self.state,
                 transport: self.transport,
                 release_routes,
-                sdk_ready: self.sdk_ready,
+                sdk_ready,
                 resident: self.resident_sdk,
                 plugin_http: self.http.clone(),
                 edge: self
@@ -974,7 +1042,6 @@ let tool_runtime = self.tool_runtime();
                 signal: signal.clone(),
                 shutdown: shutdown.clone(),
                 manual_backup,
-                session_exports,
                 diagnostics,
                 startup_directory,
                 access,
@@ -1122,7 +1189,6 @@ struct RouterContext {
     signal: watch::Receiver<bool>,
     shutdown: watch::Sender<bool>,
     manual_backup: manual_backup::ManualBackup,
-    session_exports: crate::session_export::SessionExports,
     diagnostics: diagnostics::Context,
     startup_directory: Option<Arc<std::path::Path>>,
     access: access::LocalAccess,
@@ -1157,7 +1223,6 @@ fn build_router(
         signal,
         shutdown,
         manual_backup,
-        session_exports,
         diagnostics,
         startup_directory,
         access,
@@ -1231,13 +1296,9 @@ fn build_router(
         ))
         .layer(Extension(health_check))
         .layer(Extension(ShutdownSignal(signal.clone())))
-        .layer(Extension(crate::session_deletion::ManagedData(
-            data_dir.clone(),
-        )))
         .layer(Extension(stop_control::StopControl(shutdown.clone())))
         .layer(Extension(deletion_fence))
         .layer(Extension(manual_backup))
-        .layer(Extension(session_exports))
         .layer(Extension(diagnostics));
     let mut app = codeagent_plugin_http_server::middleware::apply(
         app,
@@ -1510,7 +1571,12 @@ struct ListenerStartup {
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
-    sdk_ready_token: Option<io::Result<zeroize::Zeroizing<String>>>,
+    sdk_ready_token: Option<
+        io::Result<(
+            crate::cli::sdk_serve::ReadyOutput,
+            zeroize::Zeroizing<String>,
+        )>,
+    >,
     reattachment: io::Result<bool>,
     listener_lease: Option<Arc<std::net::TcpListener>>,
     launcher_renewal_started: Instant,
@@ -1564,7 +1630,8 @@ async fn listen(
         let stop_primary_on_shutdown = stop_primary.clone();
         async {
             if let Some(token) = sdk_ready_token {
-                crate::cli::sdk_serve::write_ready(address, &token?)?;
+                let (output, token) = token?;
+                output.publish(address, token)?;
             }
             http.0
                 .serve(

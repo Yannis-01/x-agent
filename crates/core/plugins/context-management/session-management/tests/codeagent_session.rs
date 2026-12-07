@@ -3,7 +3,7 @@
 //!
 //! 时钟与随机源经 `Session::with_clock` / `with_random` 注入：时钟是每次调用 +1 的毫秒计数器
 //! （首值 `1_735_670_000_000`，ISO 时间由毫秒换算），随机源是首值 `0xaa` 的递增计数器，因此默认
-//! 分配的会话 ID 恒为 `session-1735670000000-000000`，而补全出的消息 uuid 互不相同。
+//! 分配的会话 ID 恒为 `00000000-0000-4000-8000-0000000000aa`，而补全出的消息 uuid 互不相同。
 
 #[path = "support/mod.rs"]
 mod support;
@@ -12,7 +12,7 @@ use support::*;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::session::codec::{init_entry, message_entry};
 use codeagent_plugin_session_management::codeagent::session::config::sanitize_path;
@@ -26,14 +26,13 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::MessageRole;
 use context_management_contracts::session::session::{
-    CreateSessionParams, SessionActivityReason, SessionApi, SessionError, SessionHandle,
-    SessionRestoreSource,
+    CreateSessionParams, SessionApi, SessionError, SessionHandle, SessionRestoreSource,
 };
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CrossProjectResumeResult, DeleteMessageError,
-    InsertMessageError, ListSessionsParams, Message, MessageId, MessageRange, MessageRevision,
-    MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
-    SessionLogEntry, SessionResponse, SessionScope,
+    InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId, MessageRange,
+    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
+    RewindMessageError, SessionLogEntry, SessionResponse, SessionScope,
 };
 use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::CancellationToken;
@@ -77,8 +76,9 @@ fn harness() -> Harness {
     }
 }
 
-/// 每次调用 +1 的随机源计数器，首值 `0xaa`：默认会话 ID 的随机后缀恒为 `000000`（后缀取
-/// 16 位十六进制表示的前 6 位，计数器的任何小值都落在后 10 位），而补全出的消息 uuid 互不相同。
+/// 每次调用 +1 的随机源计数器，首值 `0xaa`：默认会话 ID 恒为
+/// `00000000-0000-4000-8000-0000000000aa`（版本位与变体位由生成函数固定），而补全出的
+/// 消息 uuid 互不相同。
 fn counting_random() -> Random {
     let counter = Mutex::new(0xaa_u128);
     Arc::new(move || {
@@ -224,7 +224,7 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
     let handle = create(&h, None).await;
     assert_eq!(
         handle.context.session_id.as_str(),
-        "session-1735670000000-000000"
+        "00000000-0000-4000-8000-0000000000aa"
     );
     assert_eq!(handle.context.cwd, std::env::current_dir().unwrap());
     assert!(handle.generation > 0);
@@ -923,6 +923,49 @@ async fn rewind_removes_the_anchor_and_everything_after() {
     let reach = h.backend.reachable(&sid);
     assert_eq!(reach[0]["message"]["subtype"], "init");
     assert_eq!(reach.last().unwrap()["parent_uuid"], reach[0]["uuid"]);
+}
+
+/// 一次模型回复的每个内容块各写一行、共用同一个消息标识：按标识删除这一条消息时，它的每一行
+/// 都要一起删掉，不能只删第一行。
+#[tokio::test]
+async fn deleting_a_message_removes_every_row_that_shares_its_id() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "a").await;
+    // 同一条回复的两块：同一个消息标识，各占一行。
+    for content in [
+        vec![MessageBlock::Thinking("想".into())],
+        vec![MessageBlock::Text("答".into())],
+    ] {
+        h.session
+            .append_message(
+                &sid,
+                Message {
+                    id: MessageId("reply".into()),
+                    role: MessageRole::Assistant,
+                    content,
+                    ..user_message("", "")
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    append(&h, &sid, "b").await;
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "reply", "reply", "b"]
+    );
+
+    h.session
+        .delete_message(&sid, single("reply"), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "b"]
+    );
 }
 
 #[tokio::test]
@@ -1656,9 +1699,15 @@ async fn close_session_waits_for_a_write_already_past_its_relookup() {
     assert_eq!(h.backend.flushed(), std::slice::from_ref(&sid));
     assert_eq!(h.backend.entries(&sid).len(), 3);
     assert_eq!(h.session.active_session_count(), 0);
+    // 追加的两条消息各发布一次 message/created，随后才是 closed。
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
-        [_, RecordedEvent::Closed(p)] if p.session_id == sid
+        [
+            _,
+            RecordedEvent::MessageCreated(_),
+            RecordedEvent::MessageCreated(_),
+            RecordedEvent::Closed(p)
+        ] if p.session_id == sid
     ));
 }
 
@@ -2947,276 +2996,7 @@ async fn agentic_search_with_the_no_ranker_fails_soft_to_an_empty_list() {
     );
 }
 
-// ---- Task 10：心跳保活与空闲回收 ----
-
-/// 空闲阈值可调的测试台：其余部分与 [`harness`] 相同。
-fn idle_harness_with(idle_timeout: Duration) -> Harness {
-    let dir = tempfile::tempdir().unwrap();
-    let backend = InMemoryBackend::new();
-    let transcript = transcript_service(&backend);
-    let (meta_service, meta) = meta_service();
-    let sink = RecordingEventSink {
-        events: Arc::default(),
-        fail: Arc::default(),
-    };
-    let mut config = test_config(dir.path());
-    config.idle_timeout = idle_timeout;
-    let session = Session::new(transcript, meta_service, Arc::new(sink.clone()), config)
-        .with_clock(counting_clock())
-        .with_random(counting_random());
-    Harness {
-        _dir: dir,
-        backend,
-        session,
-        sink,
-        meta,
-    }
-}
-
-/// 空闲阈值 1s 的测试台：500ms 还不算空闲，2s 已超过阈值。
-fn idle_harness() -> Harness {
-    idle_harness_with(Duration::from_secs(1))
-}
-
-#[test]
-fn activity_events_use_the_design_names() {
-    use context_management_contracts::session::service::{
-        SessionActivityStartedEvent, SessionActivityStoppedEvent,
-    };
-    use cordis_plugin_sdk::Event;
-    assert_eq!(
-        SessionActivityStartedEvent::NAME,
-        "session.activity_started"
-    );
-    assert_eq!(
-        SessionActivityStoppedEvent::NAME,
-        "session.activity_stopped"
-    );
-}
-
-#[tokio::test]
-async fn activity_events_count_leases_per_reason() {
-    let h = harness();
-    let sid = create(&h, Some("s")).await.context.session_id;
-    h.session
-        .activity_started(&sid, SessionActivityReason::ToolExec);
-    h.session
-        .activity_started(&sid, SessionActivityReason::ToolExec);
-    h.session
-        .activity_started(&sid, SessionActivityReason::ApiCall);
-    assert_eq!(h.session.lease_count(&sid), Some(3));
-    h.session
-        .activity_stopped(&sid, SessionActivityReason::ToolExec);
-    assert_eq!(h.session.lease_count(&sid), Some(2));
-    // 重复释放不会把计数降到 0 以下。
-    h.session
-        .activity_stopped(&sid, SessionActivityReason::ToolExec);
-    h.session
-        .activity_stopped(&sid, SessionActivityReason::ToolExec);
-    assert_eq!(h.session.lease_count(&sid), Some(1));
-    // 未登记的会话：忽略，不 panic、不凭空造出条目。
-    h.session
-        .activity_started(&SessionId::from("ghost"), SessionActivityReason::ApiCall);
-    assert_eq!(h.session.lease_count(&SessionId::from("ghost")), None);
-    assert_eq!(h.session.active_session_count(), 1);
-}
-
-#[tokio::test]
-async fn close_session_with_leases_does_not_dispose() {
-    let h = harness();
-    let sid = create(&h, Some("s")).await.context.session_id;
-    h.session
-        .activity_started(&sid, SessionActivityReason::ApiCall);
-    let report = h.session.close_session(&sid).await.unwrap();
-    assert!(!report.disposed);
-    assert_eq!(h.session.active_session_count(), 1);
-    assert!(
-        !h.sink
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, RecordedEvent::Closed(_)))
-    );
-    h.session
-        .activity_stopped(&sid, SessionActivityReason::ApiCall);
-    assert!(h.session.close_session(&sid).await.unwrap().disposed);
-}
-
-#[tokio::test]
-async fn sweep_idle_reclaims_only_idle_unleased_sessions() {
-    let h = idle_harness();
-    let idle = create(&h, Some("idle")).await.context.session_id;
-    let busy = create(&h, Some("busy")).await.context.session_id;
-    h.session
-        .activity_started(&busy, SessionActivityReason::ToolExec);
-    let start = Instant::now();
-    assert!(
-        h.session
-            .sweep_idle(start + Duration::from_millis(500))
-            .await
-            .is_empty()
-    );
-    assert_eq!(
-        h.session
-            .sweep_idle(start + Duration::from_millis(2_000))
-            .await
-            .as_slice(),
-        std::slice::from_ref(&idle)
-    );
-    assert_eq!(h.session.active_session_count(), 1);
-    assert!(matches!(
-        h.session.get_cwd(&idle),
-        Err(SessionError::NotFound)
-    ));
-    assert_eq!(h.backend.flushed().as_slice(), std::slice::from_ref(&idle));
-    assert!(
-        h.sink
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| matches!(e, RecordedEvent::Closed(p) if p.session_id == idle))
-    );
-}
-
-#[tokio::test]
-async fn sweep_does_not_reclaim_a_session_whose_lease_was_released_recently() {
-    // 阈值 2s：释放租约即刷新空闲计时，1.5s 时还不算空闲，3s 才回收。
-    let h = idle_harness_with(Duration::from_secs(2));
-    let sid = create(&h, Some("s")).await.context.session_id;
-    let start = Instant::now();
-    h.session
-        .activity_started(&sid, SessionActivityReason::ApiCall);
-    h.session
-        .activity_stopped(&sid, SessionActivityReason::ApiCall);
-    assert!(
-        h.session
-            .sweep_idle(start + Duration::from_millis(1_500))
-            .await
-            .is_empty()
-    );
-    assert_eq!(
-        h.session
-            .sweep_idle(start + Duration::from_millis(3_000))
-            .await
-            .as_slice(),
-        std::slice::from_ref(&sid)
-    );
-}
-
-#[tokio::test]
-async fn sweep_waits_for_a_write_already_past_its_relookup() {
-    let h = idle_harness();
-    let sid = create(&h, Some("s")).await.context.session_id;
-    append(&h, &sid, "a").await;
-    // 第二条消息的写入停在持久化里（条目已落盘、尚未返回），它持有会话写锁。
-    let land = Arc::new(tokio::sync::Notify::new());
-    h.backend.hold_append(land.clone());
-    let writing = tokio::spawn({
-        let session = h.session.clone();
-        let sid = sid.clone();
-        async move {
-            session
-                .append_message(&sid, user_message("b", "b"), None)
-                .await
-        }
-    });
-    tokio::task::yield_now().await;
-    assert_eq!(h.backend.entries(&sid).len(), 3); // init, a, b
-
-    // 空闲扫描推进到阈值之外：它必须等这条写入放行，不能抢先移除条目。
-    let start = Instant::now();
-    let sweeping = tokio::spawn({
-        let session = h.session.clone();
-        async move {
-            session
-                .sweep_idle(start + Duration::from_millis(2_000))
-                .await
-        }
-    });
-    tokio::task::yield_now().await;
-    // 扫描停在会话写锁上：既没有落盘，也没有移除会话或发 closed。
-    assert!(h.backend.flushed().is_empty());
-    assert!(h.session.get_cwd(&sid).is_ok());
-    assert!(
-        h.sink
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|event| !matches!(event, RecordedEvent::Closed(_)))
-    );
-
-    // 放行写入：它照常完成（不报 SessionNotFound），随后扫描才收尾。
-    land.notify_one();
-    let receipt = writing.await.unwrap().unwrap();
-    assert_eq!(receipt.revision, 2);
-    assert_eq!(
-        sweeping.await.unwrap().as_slice(),
-        std::slice::from_ref(&sid)
-    );
-    assert_eq!(h.backend.flushed().as_slice(), std::slice::from_ref(&sid));
-    assert_eq!(h.session.active_session_count(), 0);
-    assert!(
-        h.sink
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|event| matches!(event, RecordedEvent::Closed(p) if p.session_id == sid))
-    );
-}
-
-#[tokio::test]
-async fn sweep_rechecks_leases_after_it_acquires_the_session_lock() {
-    let h = idle_harness();
-    let sid = create(&h, Some("s")).await.context.session_id;
-    append(&h, &sid, "a").await;
-    // 写入停在持久化里并持有会话写锁，扫描随之阻塞在锁上。
-    let land = Arc::new(tokio::sync::Notify::new());
-    h.backend.hold_append(land.clone());
-    let writing = tokio::spawn({
-        let session = h.session.clone();
-        let sid = sid.clone();
-        async move {
-            session
-                .append_message(&sid, user_message("b", "b"), None)
-                .await
-        }
-    });
-    tokio::task::yield_now().await;
-    let start = Instant::now();
-    let sweeping = tokio::spawn({
-        let session = h.session.clone();
-        async move {
-            session
-                .sweep_idle(start + Duration::from_millis(2_000))
-                .await
-        }
-    });
-    tokio::task::yield_now().await;
-
-    // 扫描排队等锁期间租约被取走：它必须复核并跳过，而不是拿着过期候选列表直接回收。
-    h.session
-        .activity_started(&sid, SessionActivityReason::ApiCall);
-    land.notify_one();
-    assert_eq!(writing.await.unwrap().unwrap().revision, 2);
-    assert!(sweeping.await.unwrap().is_empty());
-    assert!(h.backend.flushed().is_empty());
-    assert_eq!(h.session.active_session_count(), 1);
-    assert_eq!(h.session.lease_count(&sid), Some(1));
-    assert!(
-        h.sink
-            .events
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|event| !matches!(event, RecordedEvent::Closed(_)))
-    );
-}
-
-// ---- 恢复的创建时间与租约围栏 ----
+// ---- 恢复的创建时间 ----
 
 /// 恢复会话不得把恢复时刻当成创建时刻：created 仍等于首次创建时间，updated 继续按摘要逻辑。
 #[tokio::test]
@@ -3254,48 +3034,404 @@ async fn restoring_a_legacy_transcript_reports_an_unknown_creation_time() {
     assert_eq!(info.time.updated, Some(42));
 }
 
-/// dispose 已经标记之后开始的活动不得再加租约：否则 close 的"租约为零"检查会被绕过。
+// ---- 消息事件：message/created 与 message/removed ----
+
+/// 记录下来的 `message/created` 事件：消息 ID 与事件里的 uuid，按发布顺序。
+fn created_events(h: &Harness) -> Vec<(String, String)> {
+    h.sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::MessageCreated(p) => Some((p.message_id.0.clone(), p.uuid.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 记录下来的 `message/removed` 事件：消息 ID 与被移除消息的 uuid，按发布顺序。
+fn removed_events(h: &Harness) -> Vec<(String, Option<String>)> {
+    h.sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::MessageRemoved(p) => Some((
+                p.message_id.0.clone(),
+                p.info.as_ref().map(|info| info.uuid.clone()),
+            )),
+            _ => None,
+        })
+        .collect()
+}
+
+/// 当前消息视图里各消息的 uuid，按视图顺序。
+fn view_uuids(h: &Harness, sid: &SessionId) -> Vec<String> {
+    h.session
+        .get_session_messages(sid, None)
+        .unwrap()
+        .messages
+        .into_iter()
+        .map(|message| message.uuid)
+        .collect()
+}
+
 #[tokio::test]
-async fn leases_started_after_dispose_starts_are_refused() {
+async fn append_publishes_one_created_event_per_message() {
     let h = harness();
     let sid = create(&h, Some("s")).await.context.session_id;
-    let (closing, release) = close_in_flight(&h, &sid).await;
-    // 销毁流程已标记 disposed、停在 flush 上（正是检查通过之后的窗口）。
-    h.session
-        .activity_started(&sid, SessionActivityReason::ToolExec);
-    assert_eq!(h.session.lease_count(&sid), Some(0));
-    release.notify_one();
-    assert!(closing.await.unwrap().unwrap().disposed);
-    assert_eq!(h.session.lease_count(&sid), None);
-    assert_eq!(
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    let created = created_events(&h);
+    let ids: Vec<&str> = created.iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(ids, ["m1", "m2"]);
+    // 事件里的 uuid 就是进入消息视图的消息 uuid。
+    let uuids = view_uuids(&h, &sid);
+    assert_eq!(created[0].1, uuids[0]);
+    assert_eq!(created[1].1, uuids[1]);
+    assert!(
         h.sink
             .events
             .lock()
             .unwrap()
             .iter()
-            .filter(|event| matches!(event, RecordedEvent::Closed(_)))
-            .count(),
-        1
+            .all(|event| match event {
+                RecordedEvent::MessageCreated(p) => p.session_id == sid,
+                _ => true,
+            })
+    );
+    assert!(removed_events(&h).is_empty());
+}
+
+/// 消息里唯一文本块的内容；不是单文本块时 panic。
+fn text_of(message: &Message) -> &str {
+    match message.content.as_slice() {
+        [MessageBlock::Text(text)] => text,
+        other => panic!("expected one text block, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn message_events_carry_the_message_itself() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    let created = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::MessageCreated(payload) => Some(payload.clone()),
+            _ => None,
+        })
+        .expect("append publishes message/created");
+    let stored = h
+        .session
+        .get_session_messages(&sid, None)
+        .unwrap()
+        .messages
+        .remove(0);
+    // 事件自带进入视图的那条消息：标识与内容都和会话里的一致。
+    assert_eq!(created.message_id, created.message.id);
+    assert_eq!(created.uuid, created.message.uuid);
+    assert_eq!(created.message.id.0, "m1");
+    assert_eq!(text_of(&created.message), "m1");
+    assert_eq!(created.message.uuid, stored.uuid);
+    assert_eq!(text_of(&created.message), text_of(&stored));
+
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: MessageId("m1".into()),
+                end: MessageId("m1".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let removed = h
+        .sink
+        .events
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|event| match event {
+            RecordedEvent::MessageRemoved(payload) => Some(payload.info.clone()),
+            _ => None,
+        })
+        .expect("delete publishes message/removed")
+        .expect("the session plugin knows the removed message");
+    assert_eq!(removed.message.id.0, "m1");
+    assert_eq!(removed.uuid, stored.uuid);
+    assert_eq!(text_of(&removed.message), text_of(&stored));
+}
+
+#[tokio::test]
+async fn insert_and_replace_do_not_publish_message_events() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    h.session
+        .replace_message(
+            &sid,
+            MessageRange {
+                start: MessageId("m2".into()),
+                end: MessageId("m2".into()),
+            },
+            vec![user_message("m3", "three")],
+            None,
+        )
+        .await
+        .unwrap();
+    // 插到末尾、插到锚点之前都不算追加。
+    h.session
+        .insert_message(&sid, None, vec![user_message("m4", "four")], None)
+        .await
+        .unwrap();
+    h.session
+        .insert_message(
+            &sid,
+            Some(MessageId("m1".into())),
+            vec![user_message("m0", "zero")],
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(created_events(&h).len(), 2);
+    assert!(removed_events(&h).is_empty());
+}
+
+#[tokio::test]
+async fn delete_publishes_one_removed_event_per_message() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    append(&h, &sid, "m3").await;
+    let uuids = view_uuids(&h, &sid);
+    h.session
+        .delete_message(
+            &sid,
+            MessageRange {
+                start: MessageId("m1".into()),
+                end: MessageId("m2".into()),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        removed_events(&h),
+        [
+            ("m1".to_owned(), Some(uuids[0].clone())),
+            ("m2".to_owned(), Some(uuids[1].clone())),
+        ]
+    );
+    // 删除不产生 created。
+    assert_eq!(created_events(&h).len(), 3);
+    assert!(
+        h.sink
+            .events
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|event| match event {
+                RecordedEvent::MessageRemoved(p) => p.session_id == sid,
+                _ => true,
+            })
     );
 }
 
-/// 切换会话仍然强制销毁旧会话（即使旧会话还有租约）：这是有意的非强制语义例外。
 #[tokio::test]
-async fn switching_sessions_force_disposes_a_leased_session() {
+async fn rewind_publishes_one_removed_event_per_removed_message() {
     let h = harness();
-    let previous = create(&h, Some("old")).await.context.session_id;
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    append(&h, &sid, "m2").await;
+    append(&h, &sid, "m3").await;
+    let uuids = view_uuids(&h, &sid);
     h.session
-        .activity_started(&previous, SessionActivityReason::ApiCall);
-    let next = h
-        .session
-        .create_session(CreateSessionParams {
-            session_id: Some("new".into()),
-            dispose_session_id: Some(previous.clone()),
-            ..Default::default()
-        })
+        .rewind_message(&sid, MessageId("m2".into()), None)
         .await
         .unwrap();
-    assert_eq!(next.context.session_id, SessionId::from("new"));
-    assert_eq!(h.session.lease_count(&previous), None);
-    assert_eq!(h.session.active_session_count(), 1);
+    // 锚点消息及其后的消息各发布一次，按视图顺序。
+    assert_eq!(
+        removed_events(&h),
+        [
+            ("m2".to_owned(), Some(uuids[1].clone())),
+            ("m3".to_owned(), Some(uuids[2].clone())),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_writes_publish_no_message_events() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "m1").await;
+    let before = h.sink.events.lock().unwrap().len();
+    assert!(
+        h.session
+            .append_message(
+                &sid,
+                user_message("m2", "two"),
+                Some(MessageRevision {
+                    revision_id: "stale".into(),
+                }),
+            )
+            .await
+            .is_err()
+    );
+    assert!(
+        h.session
+            .delete_message(
+                &sid,
+                MessageRange {
+                    start: MessageId("missing".into()),
+                    end: MessageId("missing".into()),
+                },
+                None,
+            )
+            .await
+            .is_err()
+    );
+    assert_eq!(h.sink.events.lock().unwrap().len(), before);
+}
+
+/// 持久化中途失败：回退边界已落盘、重写的后缀失败。写入以错误结束，内存视图对齐磁盘，
+/// 但这次写入没有成功，不发布任何消息事件。
+#[tokio::test]
+async fn failed_edit_publishes_no_message_events() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    for id in ["a", "b", "c", "d"] {
+        append(&h, &sid, id).await;
+    }
+    let before = h.sink.events.lock().unwrap().len();
+    h.backend.fail_append_after(2);
+    assert!(matches!(
+        h.session
+            .delete_message(
+                &sid,
+                MessageRange {
+                    start: MessageId("b".into()),
+                    end: MessageId("c".into()),
+                },
+                None,
+            )
+            .await,
+        Err(DeleteMessageError::Write(MessageWriteError::Transcript(_)))
+    ));
+    // 视图已对齐磁盘：编辑点之后被截断。即便如此也没有任何消息事件。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
+    assert_eq!(h.sink.events.lock().unwrap().len(), before);
+}
+
+#[tokio::test]
+async fn a_non_persistent_message_stays_out_of_the_transcript() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut transient = user_message("b", "ephemeral");
+    transient.is_persist = false;
+    h.session
+        .append_message(&sid, transient, None)
+        .await
+        .unwrap();
+    // 内存视图里两条都在，修订照常推进。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b"]);
+    // 转录里只有 a：init 与 a 两条。
+    let entries = h.backend.entries(&sid);
+    assert_eq!(entries.len(), 2);
+    assert!(
+        entries
+            .iter()
+            .all(|entry| !entry.to_string().contains("ephemeral"))
+    );
+    // 重新打开后，不持久化的消息不再出现。
+    h.session.close_session(&sid).await.unwrap();
+    h.session.open_session(&sid, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
+}
+
+#[tokio::test]
+async fn a_muted_message_does_not_emit_message_created() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut muted = user_message("b", "quiet");
+    muted.is_mute = true;
+    h.session.append_message(&sid, muted, None).await.unwrap();
+    // 静音消息仍进入视图，只是没有 `message/created`。
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "b"]);
+    let events = h.sink.events.lock().unwrap();
+    let announced: Vec<&str> = events
+        .iter()
+        .filter_map(|event| match event {
+            RecordedEvent::MessageCreated(payload) => Some(payload.message_id.0.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(announced, ["a"]);
+}
+
+#[tokio::test]
+async fn removing_a_muted_message_does_not_emit_message_removed() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let mut muted = user_message("b", "quiet");
+    muted.is_mute = true;
+    h.session.append_message(&sid, muted, None).await.unwrap();
+    h.session
+        .delete_message(&sid, single("b"), None)
+        .await
+        .unwrap();
+    let events = h.sink.events.lock().unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|event| matches!(event, RecordedEvent::MessageRemoved(_)))
+    );
+}
+
+#[tokio::test]
+async fn edits_anchor_on_the_last_persisted_message() {
+    let h = harness();
+    let created = create(&h, Some("s")).await;
+    let sid = created.context.session_id;
+    append(&h, &sid, "a").await;
+    let anchor = h.session.get_session_messages(&sid, None).unwrap().messages[0]
+        .uuid
+        .clone();
+    let mut transient = user_message("b", "ephemeral");
+    transient.is_persist = false;
+    h.session
+        .append_message(&sid, transient, None)
+        .await
+        .unwrap();
+    h.session
+        .delete_message(&sid, single("b"), None)
+        .await
+        .unwrap();
+    // 边界不能锚在从未落盘的 b 上，改为锚在 a。
+    let reach = h.backend.reachable(&sid);
+    let last = reach.last().unwrap();
+    assert_eq!(last["subtype"], "revert_boundary");
+    assert_eq!(last["parent_uuid"], anchor);
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a"]);
 }

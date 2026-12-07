@@ -34,17 +34,20 @@ impl PlanModeTools {
     }
 
     /// 把一个会话切换到 plan 模式，返回实际生效的模式。
-    pub async fn enter(&self, scope: EvaluationScope) -> Result<String, PermissionError> {
+    pub async fn enter(&self, session_id: impl Into<String>) -> Result<String, PermissionError> {
         let snapshot = self
             .sessions
-            .set_session_permission_mode(ModeSelection::new(scope, PLAN_MODE_ID))
+            .set_session_permission_mode(ModeSelection::new(session_id, PLAN_MODE_ID))
             .await?;
         Ok(snapshot.binding.mode_id)
     }
 
     /// 让一个会话退出 plan 模式，恢复进入前的模式，返回实际生效的模式。
-    pub async fn exit(&self, scope: EvaluationScope) -> Result<String, PermissionError> {
-        let snapshot = self.sessions.restore_session_permission_mode(scope).await?;
+    pub async fn exit(&self, session_id: String) -> Result<String, PermissionError> {
+        let snapshot = self
+            .sessions
+            .restore_session_permission_mode(session_id)
+            .await?;
         Ok(snapshot.binding.mode_id)
     }
 
@@ -75,15 +78,15 @@ impl PlanModeTools {
             let sessions = sessions.clone();
             let switched: ToolRuntimeFuture<'static, ToolBodyOutput> = Box::pin(async move {
                 // 会话取自工具运行时的调用上下文；没有会话的调用无法切换模式。
-                let Some(scope) = tool_scope(execution.prepared().context()) else {
+                let Some(session_id) = tool_session_id(execution.prepared().context()) else {
                     return Err(ToolRuntimeError::Unavailable);
                 };
                 let switched = if enter {
                     sessions
-                        .set_session_permission_mode(ModeSelection::new(scope, PLAN_MODE_ID))
+                        .set_session_permission_mode(ModeSelection::new(session_id, PLAN_MODE_ID))
                         .await
                 } else {
-                    sessions.restore_session_permission_mode(scope).await
+                    sessions.restore_session_permission_mode(session_id).await
                 };
                 Ok(match switched {
                     Ok(snapshot) => ToolBodyOutput::Produced(ToolRawOutput::new(json!({
@@ -149,16 +152,11 @@ pub fn register(
     Ok(())
 }
 
-/// 调用方所在会话的作用域，和工具执行前事件里权限判断使用的作用域相同。
-fn tool_scope(context: &ToolCallContext) -> Option<EvaluationScope> {
-    let request = context.request();
+/// 调用方所在的会话 ID，和工具执行前事件里权限判断使用的会话相同。
+fn tool_session_id(context: &ToolCallContext) -> Option<String> {
     let session = context.access().caller().session_id().to_string();
     if session.is_empty() {
         return None;
     }
-    Some(EvaluationScope {
-        subject: request.subject_id.to_string(),
-        workspace: request.workspace_id.as_ref().map(|id| id.to_string()),
-        session,
-    })
+    Some(session)
 }

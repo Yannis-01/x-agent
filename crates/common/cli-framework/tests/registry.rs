@@ -11,6 +11,22 @@ use cmdline_contracts::{
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceGroup, Runtime, Service};
 use support::{Echo, GroupPlugin, inspect, parse, register_with_scope, registry, root_help};
 
+#[test]
+fn root_help_keeps_default_command_documentation_without_parsing_its_arguments() {
+    let fallback = CommandSpec::fallback("terminal", "Open UI (--standalone uses a private host)");
+    let specs = [root_help(), fallback.clone()];
+    let help = InvocationParser::parse(&["--help".into()], &specs, OutputFormat::Text)
+        .unwrap()
+        .intent
+        .help
+        .unwrap();
+    assert!(help.commands.contains(&fallback));
+    let args = ["--standalone", "--unknown-client-option", "prompt"].map(Into::into);
+    let parsed = InvocationParser::parse(&args, &specs, OutputFormat::Text).unwrap();
+    assert_eq!(parsed.intent.id, "terminal");
+    assert_eq!(&*parsed.intent.raw_args, &args);
+}
+
 #[tokio::test]
 async fn sdv_dynamic_help_and_parse() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());

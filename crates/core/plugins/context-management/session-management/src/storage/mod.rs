@@ -15,8 +15,6 @@ pub use policy_audit::{AutomaticPolicyDecision, PolicyEvaluationAudit};
 mod plugin_install_audit;
 pub use plugin_install_audit::PluginInstallationAudit;
 
-mod tool_recording;
-
 mod runtime_health;
 pub use runtime_health::RuntimeStorageFault;
 mod write_observation;
@@ -170,13 +168,13 @@ mod recovery;
 mod recovery_evidence;
 mod session_branch;
 pub use recovery_evidence::RecoveryEvidence;
+mod model_selection_port;
 mod session_catalog;
 mod session_create;
 mod session_deletion;
 mod session_deletion_fence;
 mod session_export;
 mod session_lifecycle;
-mod session_model_selection;
 mod session_recovery;
 mod snapshots;
 mod status_observation;
@@ -245,7 +243,6 @@ pub use provider_observation::{
     StoredProviderConfigBinding,
 };
 pub use session_catalog::SessionCatalogEntry;
-pub use session_create::SessionCreate;
 pub use session_deletion::{
     SessionArtifact, SessionDeletion, SessionDeletionPreview, SessionDeletionReceipt,
     SqliteSessionDeletionStore,

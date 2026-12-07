@@ -62,8 +62,8 @@ impl TransientHub {
     ) -> Option<TurnSignals> {
         let route = if let Some(bus) = bus {
             let session = call.session_id.as_ref()?.as_str().to_owned();
-            let routing = bus.routing_async(session).await.ok().flatten();
-            routing.map(|routing| (bus, routing.directory))
+            let directory = bus.directory_async(session).await.ok().flatten();
+            directory.map(|directory| (bus, directory))
         } else {
             None
         };
@@ -112,7 +112,6 @@ impl TransientHub {
                 if let Some((bus, directory)) = &route {
                     let mut properties = serde_json::to_value(&payload).unwrap_or_default();
                     properties["directory"] = serde_json::json!(directory);
-                    properties["ownerID"] = serde_json::json!(scope.owner);
                     properties["turnID"] = serde_json::json!(&*turn);
                     properties["turnStateVersion"] = serde_json::json!(turn_version);
                     properties["attemptID"] = serde_json::json!(attempt_id);

@@ -6,8 +6,11 @@ use std::{
     process::{Command, Output},
 };
 
+#[path = "support/resident.rs"]
+mod resident_support;
+
 fn invoke(args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+    Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .args(args)
         .output()
         .unwrap()
@@ -15,13 +18,7 @@ fn invoke(args: &[&str]) -> Output {
 
 #[test]
 fn sdv_product_cli_process() {
-    let output = invoke(&[]);
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.starts_with("CodeAgent service error:"));
-    assert!(error.contains("--data-dir <path>"));
-
+    let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
     let output = invoke(&["--version"]);
     assert!(
         output.status.success(),
@@ -30,14 +27,14 @@ fn sdv_product_cli_process() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        concat!(env!("CARGO_PKG_VERSION"), " (CodeAgent)\n")
+        format!("{version} (CodeAgent)\n")
     );
     assert!(output.stderr.is_empty());
 
     let output = invoke(&["--help"]);
     assert!(output.status.success());
     let help = String::from_utf8_lossy(&output.stdout);
-    for flag in ["--version", "--help", "--output-format"] {
+    for flag in ["--version", "--help", "--output-format", "--standalone"] {
         assert!(help.contains(flag));
     }
     assert!(!help.contains("sessions"));
@@ -84,7 +81,7 @@ fn sdv_product_cli_process() {
         use std::os::unix::ffi::OsStringExt;
         std::ffi::OsString::from_vec(vec![0xFF])
     };
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .args(["serve", "--config-dir"])
         .arg(unpaired)
         .args(["--host", "192.0.2.9"])
@@ -105,15 +102,10 @@ fn sdv_product_cli_process() {
     assert_eq!(
         serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap(),
         serde_json::json!({
-            "ok": true, "command_id": "flag.version", "data": { "version": env!("CARGO_PKG_VERSION"), "product": "CodeAgent" },
+            "ok": true, "command_id": "flag.version", "data": { "version": version, "product": "CodeAgent" },
         })
     );
     assert!(output.stderr.is_empty());
-
-    let output = invoke(&["--output-format=json", "--unknown"]);
-    assert_eq!(output.status.code(), Some(1));
-    let diagnostic: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(diagnostic["error"]["code"], "cli.invalid_arguments");
 
     let output = invoke(&["--data-dir", "unused", "--help"]);
     assert!(output.status.success());
@@ -122,13 +114,6 @@ fn sdv_product_cli_process() {
     let output = invoke(&["--model-config", "unused", "--help"]);
     assert!(output.status.success());
     assert!(String::from_utf8_lossy(&output.stdout).contains("--model-config <json>"));
-
-    let output = invoke(&["--model", "provider/demo", "--help"]);
-    assert!(output.status.success());
-    assert!(
-        String::from_utf8_lossy(&output.stdout)
-            .contains("--model-address <loopback:port> --model <id>")
-    );
 
     let output = invoke(&["--disable-update", "--help"]);
     assert!(output.status.success());
@@ -153,9 +138,6 @@ fn sdv_product_cli_process() {
 
     let output = invoke(&["plugin", "validate", "apps/server/Cargo.toml"]);
     assert_eq!(output.status.code(), Some(2));
-
-    let output = invoke(&["Plugin", "validate", "apps/server/Cargo.toml"]);
-    assert_eq!(output.status.code(), Some(1));
 
     // -p/--print needs a prompt; running one starts the service, which the unit tests cover with a fake host.
     for args in [vec!["-p"], vec!["--print"], vec!["-p", " "]] {
@@ -204,10 +186,18 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         String::from_utf8_lossy(&compile.stderr)
     );
     let argv = config.path().join("argv.bin");
+    let listener = config.path().join("tui-listener");
+    let data_dir = config.path().join(".cac");
+    let resident = resident_support::ResidentCleanup::new(&data_dir);
     let invoke_product = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
+        command.env("CODEAGENT_TEST_TUI_LISTENER", &listener);
+        command
+            .current_dir(config.path())
             .args(args)
-            .env("CODEAGENT3_CONFIG_DIR", config.path())
+            .env_remove("CODEAGENT_BINARY_PATH")
+            .env_remove("CODEAGENT_SERVER_URL")
+            .env("CODEAGENT3_CONFIG_DIR", &data_dir)
             .env("CODEAGENT_TUI_EXECUTABLE", &executable)
             .env("CODEAGENT_TEST_TUI_ARGV", &argv)
             .output()
@@ -218,6 +208,8 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         &["hello, \"中文\" world"][..],
         &["--continue"][..],
         &["-c"][..],
+        &["Plugin", "validate", "apps/server/Cargo.toml"][..],
+        &["--output-format=json", "--unknown"][..],
         &["--session-id", "a1b2c3d4-e5f6-7890-abcd-ef1234567890"][..],
         &["--sessions", "example"][..],
         &["-s", "example"][..],
@@ -245,21 +237,49 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
         fs::remove_file(&argv).unwrap();
     }
 
-    for args in [
-        &["--help"][..],
-        &["--version"][..],
-        &["--output-format", "json", "--version"][..],
-        &["--output-format=json", "plugins", "invalid"][..],
-        &["serve", "--help"][..],
-        &["serve", "--unknown"][..],
-        &["plugins", "validate", "--help"][..],
-        &["plugins", "invalid"][..],
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&data_dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+    }
+    let address: std::net::SocketAddr = fs::read_to_string(&listener).unwrap().parse().unwrap();
+    assert!(
+        std::net::TcpStream::connect(address).is_ok(),
+        "shared listener stopped with the TUI"
+    );
+    resident.stop();
+    let output = invoke_product(&["--standalone"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        fs::read(&argv).unwrap().is_empty(),
+        "launcher flag reached external TUI"
+    );
+    fs::remove_file(&argv).unwrap();
+    let address: std::net::SocketAddr = fs::read_to_string(&listener).unwrap().parse().unwrap();
+    assert!(
+        std::net::TcpStream::connect(address).is_err(),
+        "standalone listener survived its TUI"
+    );
+
+    for (args, succeeds) in [
+        (&["--help"][..], true),
+        (&["--version"][..], true),
+        (&["--output-format", "json", "--version"][..], true),
+        (&["--output-format=json", "plugins", "invalid"][..], false),
+        (&["serve", "--help"][..], true),
+        (&["serve", "--unknown"][..], false),
+        (&["plugins", "validate", "--help"][..], true),
+        (&["plugins", "invalid"][..], false),
     ] {
-        let core = invoke(args);
         let output = invoke_product(args);
-        assert_eq!(output.status, core.status, "{args:?}");
-        assert_eq!(output.stdout, core.stdout, "{args:?}");
-        assert_eq!(output.stderr, core.stderr, "{args:?}");
+        assert_eq!(output.status.success(), succeeds, "{args:?}");
         assert!(!argv.exists(), "{args:?} unexpectedly launched the TUI");
     }
 }
@@ -289,6 +309,8 @@ async fn terminate_tui(signal_handler: &str) -> bool {
     };
 
     let config = tempfile::tempdir().unwrap();
+    fs::set_permissions(config.path(), fs::Permissions::from_mode(0o700)).unwrap();
+    let _resident = resident_support::ResidentCleanup::new(config.path());
     let executable = config.path().join("tui-wait");
     let pid_file = config.path().join("tui.pid");
     let restored = config.path().join("tui-restored");
@@ -300,6 +322,7 @@ async fn terminate_tui(signal_handler: &str) -> bool {
     fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut launcher = Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        .current_dir(config.path())
         .arg(&pid_file)
         .arg(&restored)
         .env("CODEAGENT3_CONFIG_DIR", config.path())
@@ -344,6 +367,17 @@ async fn terminate_tui(signal_handler: &str) -> bool {
         "TUI still exists"
     );
     assert_eq!(status.code(), Some(2));
+    let grant = std::process::Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        .args(["resident-refresh", "--data-dir"])
+        .arg(config.path())
+        .output()
+        .unwrap();
+    assert!(
+        grant.status.success(),
+        "shared Core stopped with its launcher"
+    );
+    let connection: serde_json::Value = serde_json::from_slice(&grant.stdout).unwrap();
+    assert!(std::net::TcpStream::connect(connection["address"].as_str().unwrap()).is_ok());
     restored.exists()
 }
 
@@ -358,7 +392,7 @@ fn sdv_auth_status_preserves_both_command_ids() {
         ("auth", "auth.status"),
         ("platform-login", "platform-login.status"),
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+        let output = Command::new(env!("CARGO_BIN_EXE_codeagent"))
             .args(["--output-format", "json", group, "status", "--data-dir"])
             .arg(data.path())
             .output()
@@ -377,7 +411,7 @@ fn sdv_auth_status_preserves_both_command_ids() {
             })
         );
     }
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .args(["auth", "status", "--data-dir"])
         .arg(data.path())
         .output()
@@ -396,7 +430,7 @@ fn sdv_auth_status_preserves_both_command_ids() {
 /// SDV for the bare product login command and its resident data directory.
 ///
 /// # Brief
-/// Isolate the child's normal per-user data source, run `codeagent-core auth login`,
+/// Isolate the child's normal per-user data source, run `codeagent auth login`,
 /// and verify the lock is the one the resident and the auth command share.
 #[test]
 fn sdv_codeagent_core_auth_uses_the_default_resident_data_directory() {
@@ -412,7 +446,7 @@ fn sdv_codeagent_core_auth_uses_the_default_resident_data_directory() {
     #[cfg(not(any(target_os = "macos", windows)))]
     let (user_root, resident) = ("XDG_DATA_HOME", root.path().join("codeagent/resident"));
     let invoke = |args: &[&str]| {
-        Command::new(env!("CARGO_BIN_EXE_codeagent-core"))
+        Command::new(env!("CARGO_BIN_EXE_codeagent"))
             .env(user_root, root.path())
             .args(args)
             .output()

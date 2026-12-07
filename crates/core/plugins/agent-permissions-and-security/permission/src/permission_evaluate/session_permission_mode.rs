@@ -17,10 +17,12 @@ pub const PLAN_MODE_ID: &str = "plan";
 
 #[derive(Default)]
 struct SessionData {
-    // 权限模块自己的状态表：键包含 subject、workspace、session，值保存该会话的权限状态。
-    sessions: BTreeMap<EvaluationScope, SessionSnapshot>,
+    // 权限模块自己的状态表：键是 sessionId，值保存该会话的权限状态。
+    sessions: BTreeMap<String, SessionSnapshot>,
     // 带版本的切换命令及其第一次切换后的状态，供重复提交时返回。
-    receipts: BTreeMap<(EvaluationScope, String), (u64, String, SessionSnapshot)>,
+    receipts: BTreeMap<(String, String), (u64, String, SessionSnapshot)>,
+    // 创建会话时指定的权限模式：键是会话 ID，建立该会话的权限记录时作为初始模式。
+    initial_modes: BTreeMap<String, String>,
 }
 
 /// ManageSessionPermissionMode 的具体实现，负责管理本权限插件内的会话权限状态。
@@ -41,12 +43,7 @@ pub struct SessionPermissionMode {
 impl SessionPermissionMode {
     /// 按会话 ID 找到这个会话的权限记录，不会建立新记录。
     pub fn find_session_permission_mode(&self, session_id: &str) -> Option<SessionSnapshot> {
-        self.lock()
-            .ok()?
-            .sessions
-            .values()
-            .find(|snapshot| snapshot.scope.session == session_id)
-            .cloned()
+        self.lock().ok()?.sessions.get(session_id).cloned()
     }
 
     /// 使用模式查询接口和两个可选的读取入口创建实例。
@@ -72,6 +69,18 @@ impl SessionPermissionMode {
         }
     }
 
+    /// 记录创建会话时指定的权限模式；模式为空时不记录。
+    pub fn set_initial_mode(&self, session_id: &str, mode: &str) {
+        let mode = mode.trim();
+        if mode.is_empty() {
+            return;
+        }
+        if let Ok(mut data) = self.lock() {
+            data.initial_modes
+                .insert(session_id.to_owned(), mode.to_owned());
+        }
+    }
+
     /// 设置模式变化后的通知入口。
     pub fn with_mode_listener(mut self, listener: ModeListener) -> Self {
         self.mode_listener = Some(listener);
@@ -91,10 +100,10 @@ impl SessionPermissionMode {
             .map_err(|_| PermissionError::StoreFailure("session state poisoned".into()))
     }
 
-    fn validate_scope(scope: &EvaluationScope) -> Result<(), PermissionError> {
-        if scope.subject.trim().is_empty() || scope.session.trim().is_empty() {
+    fn validate_session_id(session_id: &str) -> Result<(), PermissionError> {
+        if session_id.trim().is_empty() {
             return Err(PermissionError::InvalidRequest(
-                "empty session scope".into(),
+                "empty session id".into(),
             ));
         }
         Ok(())
@@ -126,11 +135,11 @@ impl SessionPermissionMode {
     }
 
     // 向会话模块查询会话的工作目录并缓存；查不到时使用默认目录。
-    async fn read_session_paths(&self, scope: &EvaluationScope) -> SessionPaths {
+    async fn read_session_paths(&self, session_id: &str) -> SessionPaths {
         let directory = match &self.directory {
             // 查询失败时使用默认目录。
             Some(reader) => reader
-                .read_session_directory(&scope.session)
+                .read_session_directory(session_id)
                 .await
                 .unwrap_or(None),
             None => None,
@@ -149,7 +158,7 @@ impl SessionPermissionMode {
             return Ok(());
         };
         store
-            .save_permission_mode(&snapshot.scope.session, &snapshot.binding.mode_id)
+            .save_permission_mode(&snapshot.session_id, &snapshot.binding.mode_id)
             .await
             .map_err(|error| PermissionError::StoreFailure(error.to_string()))
     }
@@ -171,7 +180,7 @@ impl SessionPermissionMode {
     // 只计算新状态，不修改内存；任何一步失败都不会影响已有记录。
     async fn prepare(
         &self,
-        scope: &EvaluationScope,
+        session_id: &str,
         previous: Option<&SessionSnapshot>,
         target: &str,
     ) -> Result<SessionSnapshot, PermissionError> {
@@ -191,7 +200,7 @@ impl SessionPermissionMode {
             None => None,
         };
         let transition = ModeTransition {
-            scope: scope.clone(),
+            session_id: session_id.to_owned(),
             previous_mode: previous.map(|s| s.binding.mode_id.clone()),
             previous_available: old_mode.is_some(),
             target_mode: target.to_owned(),
@@ -202,7 +211,7 @@ impl SessionPermissionMode {
         }
         let state = mode.on_enter(&transition, Value::Null).await?;
         let next = SessionSnapshot {
-            scope: scope.clone(),
+            session_id: session_id.to_owned(),
             revision: previous.map(|s| s.revision).unwrap_or(0),
             binding: ModeBinding {
                 mode_id: target.to_owned(),
@@ -212,7 +221,7 @@ impl SessionPermissionMode {
             pre_plan_mode: Self::next_pre_plan(previous, target),
             session_paths: match previous {
                 Some(old) => old.session_paths.clone(),
-                None => self.read_session_paths(scope).await,
+                None => self.read_session_paths(session_id).await,
             },
         };
         // 准备期间模式可能已被替换，提交前再确认一次格式和可用性。
@@ -237,9 +246,9 @@ impl SessionPermissionMode {
         expected: Option<u64>,
     ) -> Result<SessionSnapshot, PermissionError> {
         let mut data = self.lock()?;
-        let scope = next.scope.clone();
+        let session_id = next.session_id.clone();
         if let Some(expected) = expected
-            && data.sessions.get(&scope).map(|s| s.revision) != Some(expected)
+            && data.sessions.get(&session_id).map(|s| s.revision) != Some(expected)
         {
             return Err(PermissionError::StateConflict);
         }
@@ -248,7 +257,7 @@ impl SessionPermissionMode {
                 PermissionError::StoreFailure("session revision exhausted".into())
             })?;
         }
-        data.sessions.insert(scope, next.clone());
+        data.sessions.insert(session_id, next.clone());
         drop(data);
         // 只有带版本检查的提交才是模式变化；首次建立记录不算切换。
         if expected.is_some() {
@@ -258,10 +267,10 @@ impl SessionPermissionMode {
     }
 
     // 内存里没有记录时建立会话记录。explicit 为 None 时先从会话元数据读取已保存的模式；
-    // 读取不到才视为新会话，使用配置默认模式并把结果保存回去。
+    // 读取不到时使用创建会话时指定的模式；都没有才使用配置默认模式，并把结果保存回去。
     async fn initialize(
         &self,
-        scope: &EvaluationScope,
+        session_id: &str,
         explicit: Option<String>,
     ) -> Result<SessionSnapshot, PermissionError> {
         // 明确指定初始模式时同样要写入会话元数据，保证内存和保存的值一致。
@@ -270,12 +279,20 @@ impl SessionPermissionMode {
             Some(target) => target.clone(),
             None => {
                 let stored = match &self.store {
-                    Some(store) => store.load_permission_mode(&scope.session).await?,
+                    Some(store) => store.load_permission_mode(session_id).await?,
                     None => None,
                 };
-                match stored {
+                let initial = match stored {
+                    Some(mode) => Some(mode),
+                    // 元数据里也没有记录：使用创建会话时指定的模式，并保存。
+                    None => {
+                        save_needed = true;
+                        self.lock()?.initial_modes.get(session_id).cloned()
+                    }
+                };
+                match initial {
                     Some(mode) => mode,
-                    // 元数据里也没有记录：按新会话处理，使用默认模式并保存。
+                    // 都没有指定：按新会话处理，使用默认模式并保存。
                     None => {
                         save_needed = true;
                         self.read_default_mode().await
@@ -283,13 +300,13 @@ impl SessionPermissionMode {
                 }
             }
         };
-        let prepared = self.prepare(scope, None, &target).await;
+        let prepared = self.prepare(session_id, None, &target).await;
         let next = match prepared {
             Ok(next) => next,
             Err(_) if explicit.is_none() && target != DEFAULT_MODE_ID => {
                 // 保存的模式当前不可用：回退 default，并把回退结果保存。
                 save_needed = true;
-                self.prepare(scope, None, DEFAULT_MODE_ID).await?
+                self.prepare(session_id, None, DEFAULT_MODE_ID).await?
             }
             Err(error) => return Err(error),
         };
@@ -303,14 +320,14 @@ impl SessionPermissionMode {
     // 把已有记录切换到目标模式。目标与当前模式相同时原样返回，不改变版本。
     async fn switch(
         &self,
-        scope: &EvaluationScope,
+        session_id: &str,
         old: &SessionSnapshot,
         target: &str,
     ) -> Result<SessionSnapshot, PermissionError> {
         if old.binding.mode_id == target {
             return Ok(old.clone());
         }
-        let next = self.prepare(scope, Some(old), target).await?;
+        let next = self.prepare(session_id, Some(old), target).await?;
         // 先保存，保存失败时内存里的模式不变。
         self.persist_mode(&next).await?;
         self.commit(next, Some(old.revision))
@@ -319,7 +336,7 @@ impl SessionPermissionMode {
     // 带版本检查和命令回执的切换：相同命令重复提交返回第一次的结果，不同内容返回冲突。
     async fn select(
         &self,
-        scope: &EvaluationScope,
+        session_id: &str,
         expected: u64,
         target: &str,
         command: &str,
@@ -328,13 +345,14 @@ impl SessionPermissionMode {
         let old = {
             let data = self.lock()?;
             if let Some((revision, mode, applied)) =
-                data.receipts.get(&(scope.clone(), command.to_owned()))
+                data.receipts
+                    .get(&(session_id.to_owned(), command.to_owned()))
             {
                 return Self::replay(revision, mode, applied, expected, target);
             }
             let old = data
                 .sessions
-                .get(scope)
+                .get(session_id)
                 .cloned()
                 .ok_or(PermissionError::SessionNotFound)?;
             if old.revision != expected {
@@ -345,7 +363,7 @@ impl SessionPermissionMode {
         let next = if old.binding.mode_id == target {
             old.clone()
         } else {
-            let mut next = self.prepare(scope, Some(&old), target).await?;
+            let mut next = self.prepare(session_id, Some(&old), target).await?;
             next.revision = old.revision.checked_add(1).ok_or_else(|| {
                 PermissionError::StoreFailure("session revision exhausted".into())
             })?;
@@ -355,11 +373,12 @@ impl SessionPermissionMode {
         {
             let data = self.lock()?;
             if let Some((revision, mode, applied)) =
-                data.receipts.get(&(scope.clone(), command.to_owned()))
+                data.receipts
+                    .get(&(session_id.to_owned(), command.to_owned()))
             {
                 return Self::replay(revision, mode, applied, expected, target);
             }
-            if data.sessions.get(scope).map(|s| s.revision) != Some(expected) {
+            if data.sessions.get(session_id).map(|s| s.revision) != Some(expected) {
                 return Err(PermissionError::StateConflict);
             }
         }
@@ -368,12 +387,12 @@ impl SessionPermissionMode {
         {
             let mut data = self.lock()?;
             // 保存期间版本可能被其他操作改掉，提交前再检查一次。
-            if data.sessions.get(scope).map(|s| s.revision) != Some(expected) {
+            if data.sessions.get(session_id).map(|s| s.revision) != Some(expected) {
                 return Err(PermissionError::StateConflict);
             }
-            data.sessions.insert(scope.clone(), next.clone());
+            data.sessions.insert(session_id.to_owned(), next.clone());
             data.receipts.insert(
-                (scope.clone(), command.to_owned()),
+                (session_id.to_owned(), command.to_owned()),
                 (expected, target.to_owned(), next.clone()),
             );
         }
@@ -403,7 +422,7 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
         command: ModeSelection,
     ) -> PermissionFuture<'_, SessionSnapshot> {
         Box::pin(async move {
-            Self::validate_scope(&command.scope)?;
+            Self::validate_session_id(&command.session_id)?;
             let target = Self::validate_target(command.mode)?;
             if let Some(guard) = command.guard {
                 if guard.command_key.trim().is_empty() {
@@ -414,7 +433,7 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
                 // 带版本检查的切换在写入锁内读取并提交记录。
                 return self
                     .select(
-                        &command.scope,
+                        &command.session_id,
                         guard.expected_revision,
                         &target,
                         guard.command_key.trim(),
@@ -422,40 +441,40 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
                     .await;
             }
             let _write = self.write.lock().await;
-            let current = self.lock()?.sessions.get(&command.scope).cloned();
+            let current = self.lock()?.sessions.get(&command.session_id).cloned();
             match current {
-                Some(old) => self.switch(&command.scope, &old, &target).await,
-                None => self.initialize(&command.scope, Some(target)).await,
+                Some(old) => self.switch(&command.session_id, &old, &target).await,
+                None => self.initialize(&command.session_id, Some(target)).await,
             }
         })
     }
 
     fn get_session_permission_mode(
         &self,
-        scope: EvaluationScope,
+        session_id: String,
     ) -> PermissionFuture<'_, SessionSnapshot> {
         // 首次建立记录时向会话模块查询工作目录，查询不到时使用默认工作目录。
         Box::pin(async move {
-            Self::validate_scope(&scope)?;
+            Self::validate_session_id(&session_id)?;
             let _write = self.write.lock().await;
-            if let Some(old) = self.lock()?.sessions.get(&scope).cloned() {
+            if let Some(old) = self.lock()?.sessions.get(&session_id).cloned() {
                 return Ok(old);
             }
-            self.initialize(&scope, None).await
+            self.initialize(&session_id, None).await
         })
     }
 
     fn restore_session_permission_mode(
         &self,
-        scope: EvaluationScope,
+        session_id: String,
     ) -> PermissionFuture<'_, SessionSnapshot> {
         Box::pin(async move {
-            Self::validate_scope(&scope)?;
+            Self::validate_session_id(&session_id)?;
             let _write = self.write.lock().await;
-            let existing = self.lock()?.sessions.get(&scope).cloned();
+            let existing = self.lock()?.sessions.get(&session_id).cloned();
             let current = match existing {
                 Some(old) => old,
-                None => self.initialize(&scope, None).await?,
+                None => self.initialize(&session_id, None).await?,
             };
             if current.binding.mode_id != PLAN_MODE_ID {
                 return Ok(current);
@@ -465,7 +484,7 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
                 .as_ref()
                 .map(|binding| binding.mode_id.clone())
                 .unwrap_or_else(|| DEFAULT_MODE_ID.to_owned());
-            self.switch(&scope, &current, &target).await
+            self.switch(&session_id, &current, &target).await
         })
     }
 
@@ -473,9 +492,10 @@ impl ManageSessionPermissionMode for SessionPermissionMode {
         Box::pin(async move {
             let _write = self.write.lock().await;
             let mut data = self.lock()?;
-            data.sessions.retain(|scope, _| scope.session != session_id);
+            data.sessions.remove(&session_id);
             data.receipts
-                .retain(|(scope, _), _| scope.session != session_id);
+                .retain(|(owner, _), _| owner.as_str() != session_id.as_str());
+            data.initial_modes.remove(&session_id);
             Ok(())
         })
     }

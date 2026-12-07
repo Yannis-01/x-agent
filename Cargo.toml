@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-# 直接执行 "cargo build" 时只构建产品入口，产物位于 target/<profile>/codeagent-core.exe。
+# 直接执行 "cargo build" 时只构建产品入口，原生入口位于 target/<profile>/codeagent（Windows 为 codeagent.exe）。
 # 需要全工作区时显式加 "--workspace"。
 default-members = ["apps/server"]
 members = [
@@ -14,6 +14,7 @@ members = [
     "crates/common/cli-framework",
     "crates/common/cmdline-host",
     "crates/common/local-credentials",
+    "crates/common/model-selection-storage",
     "crates/common/plugin-http",
     "crates/common/plugin-package",
     "crates/common/runtime-activity",
@@ -22,6 +23,7 @@ members = [
     "crates/core/contracts/cmdline-contracts",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/extension-management-contracts",
+    "crates/core/contracts/hook-management-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/skill-command-contracts",
@@ -29,6 +31,7 @@ members = [
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
+    "crates/core/contracts/permission-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-sdk",
@@ -67,6 +70,7 @@ members = [
     "crates/core/plugins/model-management/model-providers",
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
+    "crates/core/plugins/tools-and-extensions/hook-management",
     "crates/core/plugins/tools-and-extensions/tool-runtime",
     "crates/core/plugins/tools-and-extensions/tool-fs",
     "crates/core/plugins/tools-and-extensions/tool-fs-search",
@@ -87,12 +91,14 @@ members = [
 # each resolves to, so --locked is reproducible on every machine with read
 # access to those repositories.
 [workspace.dependencies]
+hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
+permission-contracts = { path = "crates/core/contracts/permission-contracts" }
 agent-runtime-events = { path = "crates/core/contracts/agent-runtime-events" }
 agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

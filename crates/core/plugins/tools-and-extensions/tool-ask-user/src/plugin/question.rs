@@ -5,10 +5,13 @@
 //! 两条路径都不会回退成“空答案”——那会让模型把未经用户确认的结果当成真实答复。
 
 use crate::question::{
-    AskUserQuestionTool, NoopQuestionPublisher, PendingQuestionStore, QuestionOrigin,
-    QuestionPublisher,
+    AskUserQuestionTool, NoopQuestionEvents, PendingQuestionStore, QuestionAsked,
+    QuestionAskedProperties, QuestionEvents, QuestionOrigin, QuestionRejected,
+    QuestionRejectedProperties, QuestionReplied, QuestionRepliedProperties,
 };
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use cordis_plugin_sdk::{
+    Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, Service,
+};
 use std::sync::Arc;
 use tool_execution_contracts::{ScopeKey, ToolCatalog, ToolRegistrationOptions};
 
@@ -34,6 +37,11 @@ impl AskUserQuestionService {
     /// 工具的共享句柄。向工具运行时登记时需要它来取得工具定义。
     pub fn shared_tool(&self) -> Arc<AskUserQuestionTool> {
         Arc::clone(&self.0)
+    }
+
+    /// 把问答状态变化直接发给宿主事件总线，与权限审批的通知方式一致。
+    pub fn cordis_events(context: Context) -> Arc<dyn QuestionEvents> {
+        Arc::new(CordisQuestionEvents(context))
     }
 
     /// 登记到工具运行时；宿主停止时自动注销。
@@ -68,12 +76,36 @@ impl AskUserQuestionService {
     }
 }
 
-/// 工具的宿主配置：挂起表、事件发布端口，以及登记到工具运行时所用的授权范围。
+/// 通过 Cordis 上下文发布问答通知事件的出口。
+struct CordisQuestionEvents(Context);
+
+impl QuestionEvents for CordisQuestionEvents {
+    fn asked(&self, event: QuestionAskedProperties) {
+        emit::<QuestionAsked, _>(&self.0, event);
+    }
+    fn replied(&self, event: QuestionRepliedProperties) {
+        emit::<QuestionReplied, _>(&self.0, event);
+    }
+    fn rejected(&self, event: QuestionRejectedProperties) {
+        emit::<QuestionRejected, _>(&self.0, event);
+    }
+}
+
+/// 发布一条问答通知事件；没有监听者时不做任何事。
+fn emit<E: Event<Args = T, Output = ()>, T: Clone>(context: &Context, payload: T) {
+    if let Ok(dispatch) =
+        context.dispatch::<E>(EventRouting::Broadcast, payload, DispatchMode::Emit)
+    {
+        let _ = dispatch.emit_contained(|_| {});
+    }
+}
+
+/// 工具的宿主配置：挂起表、事件出口，以及登记到工具运行时所用的授权范围。
 pub struct AskUserQuestionConfig {
     /// 进程内的挂起表；HTTP 侧与执行体共用同一份。
     pub store: PendingQuestionStore,
-    /// 提问与答复事实的发布端口，负责落库和事件。
-    pub publisher: Arc<dyn QuestionPublisher>,
+    /// 是否把提问、答复与拒绝发给宿主事件总线。关闭时只有 HTTP 轮询可见。
+    pub emit_events: bool,
     /// 提问的归属（工作目录与资源所有者），由装配方给出。
     ///
     /// 与文件、Shell 工具的工作目录一样来自装配而不是调用上下文：事件按目录过滤，
@@ -93,7 +125,7 @@ impl Default for AskUserQuestionConfig {
     fn default() -> Self {
         Self {
             store: PendingQuestionStore::new(),
-            publisher: Arc::new(NoopQuestionPublisher),
+            emit_events: true,
             origin: QuestionOrigin {
                 directory: String::new(),
                 owner_id: String::new(),
@@ -110,14 +142,20 @@ pub struct AskUserQuestionToolPlugin;
 impl Plugin for AskUserQuestionToolPlugin {
     type Config = AskUserQuestionConfig;
     type Input = AskUserQuestionConfig;
-    type PrepareError = std::convert::Infallible;
+    type PrepareError = std::io::Error;
     type ApplyError = std::io::Error;
 
     fn name(&self) -> &str {
         AskUserQuestionService::NAME
     }
 
+    /// 归属不完整时拒绝挂载：否则工具照样登记，却会把提问记到一个谁也查不到的
+    /// 所有者下，用户看不到卡片，等待方也等不到答复。
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        config
+            .origin
+            .validate()
+            .map_err(|detail| std::io::Error::new(std::io::ErrorKind::InvalidInput, detail))?;
         Ok(config)
     }
 
@@ -131,9 +169,14 @@ impl Plugin for AskUserQuestionToolPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), std::io::Error> {
+        let events: Arc<dyn QuestionEvents> = if config.emit_events {
+            AskUserQuestionService::cordis_events(context.context().clone())
+        } else {
+            Arc::new(NoopQuestionEvents)
+        };
         let service = Arc::new(AskUserQuestionService::new(AskUserQuestionTool::new(
             config.store.clone(),
-            config.publisher.clone(),
+            events,
             config.origin.clone(),
         )));
         context

@@ -440,7 +440,7 @@ async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
         !updates.has_changed().unwrap(),
         "a loop-side observation must not publish to the watch"
     );
-    let published = updates.borrow().clone();
+    let published = *updates.borrow();
     assert_eq!(published.agent_status, AgentStatus::Running);
     assert_eq!(
         published.loop_status,
@@ -481,7 +481,7 @@ async fn status_reads_sample_the_loop_without_publishing() {
     );
     assert_eq!(observed.agent_state.loop_status, LoopStatus::Interrupting);
     // 已发布快照不承载 Loop 观测。
-    let published = updates.borrow().clone();
+    let published = *updates.borrow();
     assert_eq!(published.loop_status, LoopStatus::Running);
 
     driver.complete();
@@ -848,7 +848,7 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     .expect("loop must be bound");
 
     let mut cursor = 0;
-    let mut take = |cursor: &mut usize| {
+    let take = |cursor: &mut usize| {
         let all = seen.lock().unwrap();
         let names: Vec<&str> = all[*cursor..].iter().map(|(name, _)| *name).collect();
         *cursor = all.len();
@@ -880,10 +880,12 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
 
     handle.dispose().await.unwrap();
     assert_eq!(take(&mut cursor), ["agent/disposing", "agent/disposed"]);
-    let all = seen.lock().unwrap();
-    let (_, disposed) = all.last().unwrap();
-    assert_eq!(disposed.agent_state.agent_status, AgentStatus::Disposed);
-    assert_eq!(disposed.identity.session_id.as_str(), "s");
+    {
+        let all = seen.lock().unwrap();
+        let (_, disposed) = all.last().unwrap();
+        assert_eq!(disposed.agent_state.agent_status, AgentStatus::Disposed);
+        assert_eq!(disposed.identity.session_id.as_str(), "s");
+    }
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

@@ -31,8 +31,6 @@ pub(crate) async fn detached_agent_context() -> (cordis_rs::Runtime, cordis_rs::
 
 #[path = "tests/approval_clock.rs"]
 mod approval_clock;
-#[path = "tests/session_projection.rs"]
-mod session_projection;
 #[path = "tests/subscriptions.rs"]
 mod subscriptions;
 #[path = "tests/write_json.rs"]

@@ -16,128 +16,54 @@ use tool_execution_contracts::{
     ToolRegistration, ToolRuntimeError,
 };
 
-/// Generic mechanism limits. No product modes or tool-specific thresholds.
+/// Runtime mechanism parameters. Following the reference implementation, the
+/// runtime imposes no capacity ceilings on registration, policy counts,
+/// concurrent calls, input/schema size or notification ownership: those
+/// concerns belong to the concrete tool and its provider. What remains is what
+/// the mechanism needs to make progress and stay memory-safe.
 #[derive(Clone, Debug)]
 pub struct ToolRuntimeLimits {
-    pub max_active: NonZeroUsize,
-    /// Each notification phase is independently bounded by N: at most N
-    /// synchronous prefixes and N retained asynchronous tails. A prefix owns its
-    /// real callback before polling and transfers its permit atomically to a
-    /// tail; full tails never consume the synchronous terminal-attempt budget.
-    pub max_notification_tasks: NonZeroUsize,
-    pub max_registrations: NonZeroUsize,
-    pub max_before_policies: NonZeroUsize,
-    /// Independently attached guards; definition callbacks remain part of the
-    /// immutable target definition and do not occupy this registration table.
-    pub max_guards: NonZeroUsize,
-    pub max_ask_handlers: NonZeroUsize,
-    pub max_execution_extensions: NonZeroUsize,
-    /// One slot per real around/delegate effect or owned after step. An after
-    /// step holds actors for native read-only frames and its one typed producer;
-    /// retained presentation requests do not retain this slot.
-    pub max_execution_tasks: NonZeroUsize,
-    pub max_input_rewriters: NonZeroUsize,
-    pub max_after_policies: NonZeroUsize,
-    pub max_after_value_bytes: NonZeroUsize,
-    pub max_context_entries: NonZeroUsize,
-    pub max_context_bytes: NonZeroUsize,
-    pub governance_timeout: Duration,
-    /// Maximum independently throttled channels per actual invocation.
-    pub max_progress_channels: NonZeroUsize,
-    /// UTF-8 bytes of an opaque, uninterpreted channel identifier.
-    pub max_progress_channel_bytes: NonZeroUsize,
-    /// Serialized JSON bytes per complete progress delta.
-    pub max_progress_delta_bytes: NonZeroUsize,
-    /// Complete tail values are evicted rather than splitting JSON bytes.
-    pub max_progress_tail_bytes: NonZeroUsize,
-    pub max_progress_tail_entries: NonZeroUsize,
-    /// Each channel emits its first report, then coalesces independently.
-    pub progress_interval: Duration,
-    pub max_error_bytes: NonZeroUsize,
-    pub max_schema_bytes: NonZeroUsize,
-    pub max_schema_cache_entries: NonZeroUsize,
-    pub max_schema_cache_bytes: NonZeroUsize,
-    pub max_input_bytes: NonZeroUsize,
+    /// Recursive JSON validation depth bound. An unbounded recursive walk would
+    /// overflow the stack on hostile input before serde_json's own limit applies.
     pub max_json_depth: NonZeroUsize,
+    /// Cancellation polling interval for owned callbacks and notification tails.
     pub cancellation_poll: Duration,
-    pub retirement_timeout: Duration,
-    pub notification_timeout: Duration,
+    /// Per-channel progress coalescing interval.
+    pub progress_interval: Duration,
+    /// Optional deadline for after-governance producers. `None` (the default)
+    /// waits indefinitely, matching the reference implementations; a deployment
+    /// running untrusted after policies can set a bound.
+    pub governance_timeout: Option<Duration>,
 }
-/// Production baseline: the regression fixture values with process-grade
-/// governance, retirement and notification deadlines.
+/// Production baseline. No product ceilings, matching the reference
+/// implementations: tool arguments, schema size, registration counts and
+/// governance deadlines are unbounded, and each tool owns its own limits.
 impl Default for ToolRuntimeLimits {
     fn default() -> Self {
         let n = |v| NonZeroUsize::new(v).expect("nonzero limit");
         Self {
-            max_active: n(64),
-            max_notification_tasks: n(4),
-            max_registrations: n(64),
-            max_before_policies: n(32),
-            max_guards: n(32),
-            max_ask_handlers: n(32),
-            max_execution_extensions: n(32),
-            max_execution_tasks: n(64),
-            max_input_rewriters: n(32),
-            max_after_policies: n(32),
-            max_after_value_bytes: n(4 * 1024 * 1024),
-            max_context_entries: n(16),
-            max_context_bytes: n(4096),
-            governance_timeout: Duration::from_secs(30),
-            max_progress_channels: n(8),
-            max_progress_channel_bytes: n(64),
-            max_progress_delta_bytes: n(1024),
-            max_progress_tail_bytes: n(4096),
-            max_progress_tail_entries: n(8),
-            progress_interval: Duration::from_millis(20),
-            max_error_bytes: n(128),
-            max_schema_bytes: n(4096),
-            max_schema_cache_entries: n(32),
-            max_schema_cache_bytes: n(262_144),
-            max_input_bytes: n(4096),
-            max_json_depth: n(32),
+            max_json_depth: n(128),
             cancellation_poll: Duration::from_millis(50),
-            retirement_timeout: Duration::from_secs(10),
-            notification_timeout: Duration::from_secs(5),
+            progress_interval: Duration::from_millis(20),
+            governance_timeout: None,
         }
     }
 }
 impl ToolRuntimeLimits {
     pub fn validate(&self) -> Result<(), ToolRuntimeError> {
-        if self.max_notification_tasks.get().checked_mul(2).is_none()
-            || self.max_progress_delta_bytes > self.max_progress_tail_bytes
-            || self
-                .max_progress_channels
-                .get()
-                .checked_mul(self.max_progress_channel_bytes.get())
-                .is_none()
-            || self
-                .max_progress_channels
-                .get()
-                .checked_mul(self.max_progress_tail_bytes.get())
-                .is_none()
-            || self
-                .max_progress_channels
-                .get()
-                .checked_mul(self.max_progress_tail_entries.get())
-                .is_none()
-            || self.max_after_policies.get() > u32::MAX as usize
-            || self
-                .governance_timeout
-                .checked_mul(self.max_after_policies.get() as u32)
-                .and_then(|d| Instant::now().checked_add(d))
-                .is_none()
-            || self.max_json_depth.get() > 128
-            || [
-                self.cancellation_poll,
-                self.retirement_timeout,
-                self.notification_timeout,
-                self.governance_timeout,
-                self.progress_interval,
-            ]
-            .iter()
-            .any(|duration| duration.is_zero() || Instant::now().checked_add(*duration).is_none())
+        if self.max_json_depth.get() > 128
+            || [self.cancellation_poll, self.progress_interval]
+                .iter()
+                .any(|duration| {
+                    duration.is_zero() || Instant::now().checked_add(*duration).is_none()
+                })
+            || self.governance_timeout.is_some_and(|duration| {
+                duration.is_zero() || Instant::now().checked_add(duration).is_none()
+            })
         {
-            return Err(ToolRuntimeError::InvalidDefinition { detail: "runtime limits require bounded notification ownership and progress, supported JSON depth (1..=128), and finite positive durations".into() });
+            return Err(ToolRuntimeError::InvalidDefinition {
+                detail: "runtime limits require supported JSON depth (1..=128) and finite positive durations".into(),
+            });
         }
         Ok(())
     }
@@ -239,7 +165,7 @@ pub(crate) struct HostInner {
     changed: Notify,
 }
 
-/// Explicit process-local owner for bounded Runtime work. Reuse this same host
+/// Explicit process-local owner for Runtime work. Reuse this same host
 /// across remounts: timed-out retiring callbacks retain their actual slots.
 /// Dropping the host requests cooperative cancellation; it never claims that
 /// dropping or aborting an arbitrary callback future proves external cleanup.
@@ -253,11 +179,6 @@ impl ToolRuntimeHost {
         mut self,
         required: Vec<ToolPolicyId>,
     ) -> Result<Self, ToolRuntimeError> {
-        if required.len() > self.inner.limits.max_before_policies.get() {
-            return Err(ToolRuntimeError::InvalidDefinition {
-                detail: "too many required before policies".into(),
-            });
-        }
         Arc::get_mut(&mut self.inner)
             .ok_or(ToolRuntimeError::Unavailable)?
             .required_before = required;
@@ -268,11 +189,6 @@ impl ToolRuntimeHost {
         mut self,
         required: Vec<ToolPolicyId>,
     ) -> Result<Self, ToolRuntimeError> {
-        if required.len() > self.inner.limits.max_after_policies.get() {
-            return Err(ToolRuntimeError::InvalidDefinition {
-                detail: "too many required after policies".into(),
-            });
-        }
         Arc::get_mut(&mut self.inner)
             .ok_or(ToolRuntimeError::Unavailable)?
             .required_after = required;
@@ -306,29 +222,22 @@ impl ToolRuntimeHost {
             .state
             .lock()
             .map(|state| state.active.len())
-            .unwrap_or(self.inner.limits.max_active.get())
+            .unwrap_or(usize::MAX)
     }
     /// Actual prefixes and tails, including work whose retirement timed out.
-    /// The total is bounded by twice `max_notification_tasks`.
     pub fn active_notifications(&self) -> usize {
         self.inner
             .state
             .lock()
             .map(|state| state.notifications.len())
-            .unwrap_or_else(|_| {
-                self.inner
-                    .limits
-                    .max_notification_tasks
-                    .get()
-                    .saturating_mul(2)
-            })
+            .unwrap_or(usize::MAX)
     }
     pub fn active_execution_tasks(&self) -> usize {
         self.inner
             .state
             .lock()
             .map(|state| state.execution_tasks.len())
-            .unwrap_or(self.inner.limits.max_execution_tasks.get())
+            .unwrap_or(usize::MAX)
     }
 }
 impl Drop for ToolRuntimeHost {
@@ -398,16 +307,8 @@ impl HostInner {
                 .lock()
                 .map_err(|_| RecordedNotificationRejection::Unavailable)?;
             let closed = !terminal && (state.closed || sealed.load(Ordering::Acquire));
-            let occupied = state
-                .notifications
-                .values()
-                .filter(|owner| owner.phase == phase)
-                .count();
             if closed {
                 return Err(RecordedNotificationRejection::Closed);
-            }
-            if occupied >= self.limits.max_notification_tasks.get() {
-                return Err(RecordedNotificationRejection::Capacity);
             }
             let id = state
                 .next
@@ -445,7 +346,7 @@ impl HostInner {
                 .state
                 .lock()
                 .map_err(|_| ToolRuntimeError::Unavailable)?;
-            if state.closed || state.active.len() >= self.limits.max_active.get() {
+            if state.closed {
                 return Err(ToolRuntimeError::Unavailable);
             }
             let id = state
@@ -523,15 +424,13 @@ impl HostInner {
                     changed.await;
                 }
             };
-            tokio::time::timeout(self.limits.retirement_timeout, wait)
-                .await
-                .map_err(|_| ToolRuntimeError::Timeout)?
+            wait.await
         }
         .await;
         self.snapshot_into(&observation);
         observation.result(result)
     }
-    /// A public around/delegate callback reserves capacity by identity only.
+    /// A public around/delegate callback is admitted by identity only.
     pub(super) fn reserve_callback(
         self: &Arc<Self>,
         generation: Arc<()>,
@@ -555,7 +454,6 @@ impl HostInner {
                 .lock()
                 .map_err(|_| ToolRuntimeError::Unavailable)?;
             if state.closed
-                || state.execution_tasks.len() >= self.limits.max_execution_tasks.get()
                 || !state.active.values().any(|active| {
                     Arc::ptr_eq(&active.owner, &owner)
                         && !active.worker_completed
@@ -633,9 +531,7 @@ impl HostInner {
                     changed.await;
                 }
             };
-            tokio::time::timeout(self.limits.retirement_timeout, wait)
-                .await
-                .map_err(|_| ToolRuntimeError::Timeout)?
+            wait.await
         }
         .await;
         self.snapshot_into(&observation);
@@ -691,9 +587,7 @@ impl HostInner {
                     changed.await;
                 }
             };
-            tokio::time::timeout(self.limits.retirement_timeout, wait)
-                .await
-                .map_err(|_| ToolRuntimeError::Timeout)?
+            wait.await
         }
         .await;
         self.snapshot_into(&observation);
@@ -723,15 +617,6 @@ impl NotificationPermit {
                 .is_none_or(|owner| owner.phase != NotificationPhase::Prefix)
             {
                 return Err(RecordedNotificationRejection::Unavailable);
-            }
-            if state
-                .notifications
-                .values()
-                .filter(|owner| owner.phase == NotificationPhase::Tail)
-                .count()
-                >= self.host.limits.max_notification_tasks.get()
-            {
-                return Err(RecordedNotificationRejection::Capacity);
             }
             state
                 .notifications

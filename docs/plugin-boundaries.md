@@ -52,7 +52,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 业务插件归属下表中的一个 L1 业务域，目录为 `crates/core/plugins/<L1>/<L2>/`。协调多个业务域、直接面向宿主的编排插件不占业务域，直接放在 `crates/core/plugins/<L2>/`；这类位置由 `scripts/check_plugin_boundaries.py` 的 `ROOT_LEVEL_PLUGINS` 逐个登记，未登记的扁平目录仍被门禁拒绝。
 
-当前 Core 清单登记 53 个 L2 插件位置，其中 46 个有实现 crate，7 个预留 ID。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+当前 Core 清单登记 54 个 L2 插件位置，其中 47 个有实现 crate，7 个预留 ID。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `codeagent` 挂载 `cli_tui_commands` 作为交互入口。该插件转交原始交互参数，启动独立 CodeAgentTUI 进程并管理它的生命周期。
@@ -193,7 +193,7 @@ python -B scripts/generate_core_plugin_catalog.py --check
 python -B scripts/check_plugin_boundaries.py
 python -B scripts/check_test_layout.py
 cargo test --workspace --all-targets --locked
-cargo run -p codeagent-core --bin codeagent-core -- --help
+cargo run -p codeagent-core --bin codeagent -- --help
 ```
 
 CI 在构建前强制执行目录、描述符、依赖和测试布局门禁；bot-gate 同时登记这些检查。门禁检查 Cargo 实际成员、元数据、依赖别名、平台依赖、re-export 和自定义目标入口，阻止目录回退及插件越界。

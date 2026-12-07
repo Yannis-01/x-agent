@@ -28,7 +28,7 @@ use cordis_plugin_sdk::{Context, PreparedPlugin, ServiceRef};
 use serde_json::json;
 use std::{future::Future, pin::Pin, sync::Arc};
 use support::permission_approval::{TestManager, request as ask_request};
-use support::permission_evaluate::{evaluate_request, request, runtime, scope};
+use support::permission_evaluate::{evaluate_request, request, runtime, session};
 
 fn write_settings(name: &str, body: &str) -> (Arc<SettingsEngine>, std::path::PathBuf) {
     let root_dir = std::env::temp_dir().join(format!(
@@ -103,7 +103,7 @@ async fn sdv_settings_from_configuration_plugin() {
         .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
         .unwrap();
     let snapshot = mode_service
-        .call_async(|s, _| async move { s.get_session_permission_mode(scope()).await })
+        .call_async(|s, _| async move { s.get_session_permission_mode(session()).await })
         .await
         .unwrap()
         .unwrap();
@@ -158,7 +158,7 @@ async fn sdv_settings_from_configuration_plugin() {
     // 禁用 bypass 来自配置文件：此时不能切换到 bypass 模式。
     let result = mode_service
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(ModeSelection::new(scope(), "bypassPermissions"))
+            s.set_session_permission_mode(ModeSelection::new(session(), "bypassPermissions"))
                 .await
         })
         .await
@@ -750,4 +750,63 @@ async fn sdv_rule_request_with_workspace_only_is_rejected() {
     permission.dispose().await.unwrap();
     settings.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&root_dir);
+}
+
+/// SDV for the default mode names accepted in the settings file.
+/// # Brief
+/// `bypass`, the name TUI clients write, selects bypassPermissions for new sessions so an operation without an allow rule is allowed without asking; `bypassPermissions` keeps working; an unknown name still falls back to default, which asks.
+#[tokio::test]
+async fn sdv_default_mode_accepts_the_short_bypass_name() {
+    use codeagent_plugin_permission::contracts::permission::PermissionDecision;
+    for (name, expected, allowed) in [
+        ("bypass", "bypassPermissions", true),
+        ("bypassPermissions", "bypassPermissions", true),
+        ("not-a-mode", "default", false),
+    ] {
+        let (engine, _root_dir) = write_settings(
+            name,
+            &format!(r#"{{"permissions":{{"defaultMode":"{name}"}}}}"#),
+        );
+        let runtime = runtime();
+        let root = runtime.context();
+        let settings = root
+            .spawn(PreparedPlugin::prepare(SettingsPlugin, engine.clone()).unwrap())
+            .await
+            .unwrap();
+        let permission = root
+            .spawn(
+                PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+
+        // 新会话没有保存过模式时，默认模式来自配置文件。
+        let mode_service = root
+            .get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
+            .unwrap();
+        let snapshot = mode_service
+            .call_async(|s, _| async move { s.get_session_permission_mode(session()).await })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(snapshot.binding.mode_id, expected, "{name}");
+
+        // 没有允许规则的操作：bypass 模式放行，default 模式询问。
+        let decision = evaluate_request(
+            &root,
+            PermissionConfig::default(),
+            request("ask-tool", json!({"isReadOnly": true})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            matches!(decision, PermissionDecision::Allow { .. }),
+            allowed,
+            "{name}: {decision:?}"
+        );
+
+        permission.dispose().await.unwrap();
+        settings.dispose().await.unwrap();
+    }
 }

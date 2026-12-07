@@ -210,11 +210,7 @@ fn parse_intent(args: &[OsString], specs: &[CommandSpec]) -> Result<CommandInten
             } else {
                 HelpScope::Command(path.iter().map(|name| (*name).to_owned()).collect())
             },
-            commands: specs
-                .iter()
-                .filter(|spec| spec.route != CommandRoute::Fallback)
-                .cloned()
-                .collect(),
+            commands: specs.to_vec().into(),
             output_formats: &OutputFormat::NAMES,
         });
     } else if let Some(value) = valued_flag(selected) {

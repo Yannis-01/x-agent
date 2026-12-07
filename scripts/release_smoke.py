@@ -149,6 +149,7 @@ def smoke_tui(snapshot, manifest):
         environment = {name: value for name, value in os.environ.items()
                        if name.upper() != "CODEAGENT_TUI_EXECUTABLE"}
         environment["CODEAGENT3_TUI_LOG_ENABLED"] = "0"
+        environment["CODEAGENT3_CONFIG_DIR"] = str(root / "config")
         version = smoke_command(root / entry, "--version", cwd=root, env=environment)
         if version.strip() != f'{manifest["version"]} (CodeAgent)':
             raise ReleaseError("invalid version from the packaged codeagent command")

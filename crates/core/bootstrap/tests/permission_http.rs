@@ -214,3 +214,41 @@ async fn sdv_sdk_permission_rejections_share_the_error_envelope() {
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
+
+/// SDV for the SDK explain route.
+/// # Brief
+/// `GET /api/v2/permission/{requestID}/explain` is routed and answers with the SDK result when the
+/// approval plugin published an explainer; the v1 prefix has no such route.
+#[tokio::test]
+async fn sdv_sdk_permission_explain_is_routed() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+
+    // 测试环境没有发起过审批请求：解释服务返回未生成，接口按 SDK 定义返回 200 和失败结果。
+    let (status, body) = request(
+        address,
+        None,
+        "GET",
+        "/api/v2/permission/missing/explain",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], false, "{body}");
+    assert!(body.get("explanation").is_none(), "{body}");
+    assert!(body["error"].is_string(), "{body}");
+
+    // SDK 只在 v2 定义了这个接口。
+    let (status, body) = request(
+        address,
+        None,
+        "GET",
+        "/api/v1/permission/missing/explain",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "{body}");
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}

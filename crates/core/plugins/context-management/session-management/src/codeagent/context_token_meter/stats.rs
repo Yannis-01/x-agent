@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 
 use context_management_contracts::context::{DuplicateFileRead, TokenStats};
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
+use core_contracts::ModelRef;
 use serde_json::Value;
 
 use super::context_token_meter::ContextTokenMeter;

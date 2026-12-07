@@ -6,10 +6,11 @@ use tool_execution_contracts::*;
 fn registry(authority: &ToolAuthority, entries: usize, bytes: usize) -> LocalToolRegistry {
     LocalToolRegistry::new(
         authority.verifier(),
-        NonZeroUsize::new(16).unwrap(),
-        NonZeroUsize::new(entries).unwrap(),
-        NonZeroUsize::new(bytes).unwrap(),
         crate::runtime_unit_support::test_recorder(),
+    )
+    .with_schema_cache(
+        std::num::NonZeroUsize::new(entries).unwrap(),
+        std::num::NonZeroUsize::new(bytes).unwrap(),
     )
 }
 fn definition(value: &str) -> ToolDefinition {

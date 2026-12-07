@@ -5,7 +5,6 @@ use super::{
     LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopLimits,
     LoopStage, LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
 };
-use crate::v2::conversation_history::ConversationHistory;
 use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, ErrorPhase, LoopCreateError, LoopErrorReason, LoopInput, LoopOutcome, StopReason,
 };
@@ -21,7 +20,6 @@ pub struct LoopEngine {
     pub(super) limits: LoopLimits,
     /// Loop 所处 Cordis 宿主的运行上下文；创建句柄时按值复制，未注入时为 `None`。
     pub(super) plugin_ctx: Option<PluginRunContext>,
-    pub(super) conversation_history: Option<ConversationHistory>,
     /// 宿主签发的工具权限域；工具目录查询与调用按它的根作用域发起。
     /// 未注入时不访问 Tool Runtime，只保留内置工具。
     pub(super) tool_authority: Option<Arc<ToolAuthority>>,
@@ -37,7 +35,6 @@ impl LoopEngine {
             extensions: Vec::new(),
             limits: LoopLimits::default(),
             plugin_ctx: None,
-            conversation_history: None,
             tool_authority: None,
         }
     }
@@ -52,12 +49,10 @@ impl LoopEngine {
         self.extensions.sort_by_key(|e| e.priority());
         self
     }
-    pub(crate) fn with_conversation_history(mut self, history: ConversationHistory) -> Self {
-        self.conversation_history = Some(history);
-        self
-    }
     /// 绑定宿主签发的工具权限域；工具目录查询与调用都按它发起。
-    pub(crate) fn with_tool_authority(mut self, authority: Arc<ToolAuthority>) -> Self {
+    ///
+    /// 未注入时不访问 Tool Runtime，模型发起的每个工具调用都按不支持的工具拒绝。
+    pub fn with_tool_authority(mut self, authority: Arc<ToolAuthority>) -> Self {
         self.tool_authority = Some(authority);
         self
     }
@@ -299,6 +294,9 @@ impl LoopEngine {
                 complete = false;
             }
         }
+        // 放在扩展钩子之后：在钩子里才被受理的中止（见 tests/loop.rs 的
+        // `late_abort_in_finalize_returns_interrupted`）同样要留下终止说明。
+        self.append_interruption_notice(ctx).await;
         ctx.current_turn.summary.finalize_complete = complete;
         ctx.check_final_budget();
         self.record_turn_outcome(ctx);

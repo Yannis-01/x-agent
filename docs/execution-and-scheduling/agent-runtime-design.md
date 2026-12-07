@@ -720,7 +720,7 @@ V2 的规范化在 `registry::acquire_instance` 之前完成（`service.rs::norm
 - **不含会话历史或上下文装配结果。** 会话数据在会话插件内存里，Loop 的 Context Assembly 阶段按 `sessionId` 现取；把历史放进来等于在 Runtime 里造第二份真相。
 - **不含 `prompt`。** 输入是一次性的，Context 跨 Run 复用。
 - **不含 LoopContext。** 它是 Loop 模块的私有运行数据，Runtime 既不构造也不读取。
-- **不含工具并发上限。** 并发是 Loop 的工具执行配置（按运行可配），不随 Agent 身份走。
+- **不含工具并发上限。** 工具是否并发由 Loop 按工具运行时对每个调用给出的执行模式判定，不是 Agent 属性，也不按运行配置；判定规则见 [Agent Loop 设计 6.4 Tool Execution](agent-loop-design.md#64-tool-execution)。
 - **不含审批 / 用户反馈状态。** 那是交互与权限模块的事实，Runtime 不做聚合。若对外需要 `requiresAction`，由适配层叠加观察结果，不改变 Runtime 的派生状态。
 - **不含服务端口、回调或 Hook 注册表。** Context 是纯数据，不持有会话端口、`LoopFactory` / `LoopHandle` 或其他服务入口；这些依赖由组合根在构造 Loop Handler 时注入。这样即使外部仍持有 Context 的 `Arc`，也拿不到任何可产生副作用的入口，同时避免 `Arc` 环。
 

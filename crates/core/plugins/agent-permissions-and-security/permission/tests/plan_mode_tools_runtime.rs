@@ -19,44 +19,19 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use support::permission_evaluate::{mount_permission_with, open, scope};
+use support::permission_evaluate::{mount_permission_with, open, session};
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
     ToolPreparation, ToolRuntimeService,
 };
 
 fn limits() -> ToolRuntimeLimits {
-    let n = |v: usize| NonZeroUsize::new(v).unwrap();
+    let n = |v| NonZeroUsize::new(v).unwrap();
     ToolRuntimeLimits {
-        max_active: n(8),
-        max_notification_tasks: n(4),
-        max_registrations: n(64),
-        max_before_policies: n(32),
-        max_guards: n(32),
-        max_ask_handlers: n(32),
-        max_execution_extensions: n(32),
-        max_execution_tasks: n(64),
-        max_input_rewriters: n(32),
-        max_after_policies: n(32),
-        max_after_value_bytes: n(4194304),
-        max_context_entries: n(16),
-        max_context_bytes: n(4096),
-        governance_timeout: Duration::from_secs(2),
-        max_progress_channels: n(8),
-        max_progress_channel_bytes: n(64),
-        max_progress_delta_bytes: n(1024),
-        max_progress_tail_bytes: n(4096),
-        max_progress_tail_entries: n(8),
-        progress_interval: Duration::from_millis(20),
-        max_error_bytes: n(128),
-        max_schema_bytes: n(4096),
-        max_schema_cache_entries: n(32),
-        max_schema_cache_bytes: n(262_144),
-        max_input_bytes: n(4096),
         max_json_depth: n(32),
         cancellation_poll: Duration::from_millis(2),
-        retirement_timeout: Duration::from_millis(100),
-        notification_timeout: Duration::from_millis(30),
+        progress_interval: Duration::from_millis(20),
+        governance_timeout: Some(Duration::from_secs(2)),
     }
 }
 
@@ -154,7 +129,7 @@ async fn mode(root: &cordis_plugin_sdk::Context) -> String {
     use codeagent_plugin_permission::contracts::permission::ManageSessionPermissionMode;
     root.get::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
         .unwrap()
-        .call_async(|s, _| async move { s.get_session_permission_mode(scope()).await })
+        .call_async(|s, _| async move { s.get_session_permission_mode(session()).await })
         .await
         .unwrap()
         .unwrap()

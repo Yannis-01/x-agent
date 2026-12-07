@@ -16,13 +16,13 @@
             "cwd": "${workspaceFolder}"
         },
         {
-            "name": "Debug executable 'codeagent-core'",
+            "name": "Debug executable 'codeagent'",
             "type": "lldb",
             "request": "launch",
             "cargo": {
                 "args": [
                     "run",
-                    "--bin=codeagent-core",
+                    "--bin=codeagent",
                     "--package=codeagent-core"
                 ]
             },

@@ -1,0 +1,72 @@
+use super::Entry;
+use futures_util::FutureExt;
+use hook_management_contracts::*;
+pub(crate) async fn matches(
+    entry: &Entry,
+    req: &ExecuteCodeAgentHookRequest,
+    host: &dyn HookHost,
+    diagnostics: &mut Vec<String>,
+) -> Result<bool, HookError> {
+    let Some(pattern) = &entry.matcher else {
+        return Ok(true);
+    };
+    let Some(field) = super::snapshot::match_field(&entry.event) else {
+        return Ok(true);
+    };
+    let value = req
+        .input
+        .get(field)
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
+    if pattern.is_empty() || pattern == "*" {
+        return Ok(true);
+    }
+    let literal = pattern.chars().all(|ch| {
+        ch.is_ascii_alphanumeric()
+            || ch == '_'
+            || ch == '|'
+            || (entry.origin.dialect == HookDialect::Claude && matches!(ch, '-' | ' ' | ','))
+    });
+    if literal {
+        let names = if entry.origin.dialect == HookDialect::Codex {
+            match value {
+                "Write" | "Edit" => vec![value, "apply_patch"],
+                "Agent" => vec![value, "spawn_agent"],
+                "apply_patch" => vec![value, "Write", "Edit"],
+                "spawn_agent" => vec![value, "Agent"],
+                _ => vec![value],
+            }
+        } else {
+            vec![value]
+        };
+        return Ok(pattern
+            .split(['|', ','])
+            .any(|candidate| names.contains(&candidate)));
+    }
+    if entry.origin.dialect == HookDialect::Claude {
+        let result = std::panic::AssertUnwindSafe(async { host.matches(pattern, value).await })
+            .catch_unwind()
+            .await;
+        let (matched, available) = match result {
+            Ok(Ok(matched)) => (matched, true),
+            Ok(Err(HookError::Unavailable(_))) => {
+                diagnostics.push("hook.matcher.js_regex_runtime_missing".into());
+                (false, false)
+            }
+            _ => {
+                diagnostics.push("hook.matcher.execution_failed".into());
+                (false, true)
+            }
+        };
+        assert!(
+            entry.origin.dialect != HookDialect::Claude || available || !matched,
+            "Claude matcher must not fallback to regex-lite"
+        );
+        // No regex-lite fallback is present on this branch.
+        return Ok(matched);
+    }
+    Ok(entry
+        .compiled_matcher
+        .as_ref()
+        .is_some_and(|regex| regex.is_match(value)))
+}

@@ -60,3 +60,7 @@ fn sdv_mode_changed_payload_has_sdk_fields_and_keeps_timestamp() {
     assert_eq!(sdk.mode, "plan");
     assert_eq!(sdk.available, Some(false));
 }
+
+#[path = "event_attribution.rs"]
+mod event_attribution;
+

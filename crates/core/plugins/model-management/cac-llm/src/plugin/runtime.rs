@@ -1,5 +1,7 @@
 use crate::{CodecRegistry, ScopedModelRuntime};
-use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
+use cordis_plugin_sdk::{
+    GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service, ServiceRef,
+};
 use core_contracts::{CallContext, ModelRouteScope};
 use core_runtime_services::llm::{LlmRuntimeBinder, LlmRuntimeService};
 use model_access_contracts::{
@@ -7,6 +9,8 @@ use model_access_contracts::{
     inference::{CoreError, LlmRuntimeApi},
     services::LlmRuntime,
 };
+use model_providers_contracts::model_defaults::ModelCallDefaults;
+use model_selection_contracts::TranscriptModelSelection;
 use model_selection_contracts::services::ModelSelector;
 use std::{convert::Infallible, io, sync::Arc};
 
@@ -31,15 +35,21 @@ impl Plugin for LlmRuntimePlugin {
         InjectSpec::none()
             .require::<LlmRuntime>()
             .optional::<ModelSelector>()
+            .optional::<TranscriptModelSelection>()
+            .optional::<ModelCallDefaults>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
         let catalog = context.service_snapshot().map_err(io::Error::other)?;
         let selector = context.service_snapshot().ok();
+        let session_models = context.get::<TranscriptModelSelection>().ok();
+        let call_defaults = context.get::<ModelCallDefaults>().ok();
         context
             .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
                 catalog,
                 selector,
+                session_models,
+                call_defaults,
                 generation: context.cancellation(),
             })))
             .map_err(io::Error::other)?;
@@ -50,6 +60,8 @@ impl Plugin for LlmRuntimePlugin {
 struct CatalogBinder {
     catalog: Arc<LlmRuntime>,
     selector: Option<Arc<ModelSelector>>,
+    session_models: Option<ServiceRef<TranscriptModelSelection>>,
+    call_defaults: Option<ServiceRef<ModelCallDefaults>>,
     generation: GenerationCancellation,
 }
 
@@ -73,14 +85,18 @@ impl LlmRuntimeBinder for CatalogBinder {
                 code: "MODEL_UNAVAILABLE",
             });
         }
-        Ok(Box::new(ScopedModelRuntime::for_catalog(
-            &self.catalog,
-            self.selector
-                .as_deref()
-                .map(|selector| selector as &dyn ModelSelectionBackend),
-            routes,
-            context,
-            CodecRegistry::https_builtins(),
-        )))
+        Ok(Box::new(
+            ScopedModelRuntime::for_catalog_with_session_models(
+                &self.catalog,
+                self.selector
+                    .as_deref()
+                    .map(|selector| selector as &dyn ModelSelectionBackend),
+                routes,
+                context,
+                CodecRegistry::https_builtins(),
+                self.session_models.as_ref(),
+            )
+            .with_call_defaults(self.call_defaults.clone()),
+        ))
     }
 }

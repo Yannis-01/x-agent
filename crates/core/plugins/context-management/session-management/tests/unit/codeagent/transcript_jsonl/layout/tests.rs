@@ -55,7 +55,6 @@ fn validate_session_id_accepts_uuid_shape_case_insensitive() {
         "3f2b8c1e-9A4d-4e6F-8a7B-1c2d3e4f5A6b",
         // 只校验形状：版本位与变体位不限于 v4。
         "ffffffff-ffff-1fff-bfff-ffffffffffff",
-        "session-1764672000000-a1b2c3",
     ] {
         assert!(
             validate_session_id(&SessionId::from(session_id)).is_ok(),
@@ -76,6 +75,8 @@ fn validate_session_id_rejects_non_uuid_and_traversal() {
         "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6bb", // 多一位
         "3f2b8c1e_9a4d-4e6f-8a7b-1c2d3e4f5a6b",  // 分隔符位置错误
         "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6g",  // 非十六进制字符
+        // 旧版生成器产出的 `session-<毫秒>-<后缀>` 不再是合法会话 ID。
+        "session-1764672000000-a1b2c3",
     ] {
         assert_unavailable(
             validate_session_id(&SessionId::from(session_id)),

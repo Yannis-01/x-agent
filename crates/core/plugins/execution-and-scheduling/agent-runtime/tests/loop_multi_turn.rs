@@ -214,12 +214,13 @@ async fn tool_policy_filters_the_tools_provided_by_the_context() {
             .require::<LlmRuntimeService>(),
     )
     .await;
-    let mut agent_context =
-        agent_runtime_contracts::execution_and_scheduling::AgentContext::default();
-    agent_context.tool_policy = Some(ToolPolicy {
-        allow: None,
-        deny: vec!["Glob".into()],
-    });
+    let agent_context = agent_runtime_contracts::execution_and_scheduling::AgentContext {
+        tool_policy: Some(ToolPolicy {
+            allow: None,
+            deny: vec!["Glob".into()],
+        }),
+        ..Default::default()
+    };
     let report = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .create(LoopInput {

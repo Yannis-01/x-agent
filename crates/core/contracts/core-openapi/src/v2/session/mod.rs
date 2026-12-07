@@ -1,7 +1,7 @@
-mod session_list;
-pub use session_list::SESSION_LIST;
 mod session_create;
 pub use session_create::SESSION_CREATE;
+mod session_list;
+pub use session_list::SESSION_LIST;
 mod session_status;
 pub use session_status::SESSION_STATUS;
 mod session_get;
@@ -71,8 +71,8 @@ pub use session_ultraplan::SESSION_ULTRAPLAN;
 mod session_statusline;
 pub use session_statusline::SESSION_STATUSLINE;
 pub const CONTRACTS: &[&crate::Contract] = &[
-    &SESSION_LIST,
     &SESSION_CREATE,
+    &SESSION_LIST,
     &SESSION_STATUS,
     &SESSION_GET,
     &SESSION_UPDATE,

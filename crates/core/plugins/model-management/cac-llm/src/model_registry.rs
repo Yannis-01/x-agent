@@ -1040,9 +1040,17 @@ impl BoundRouteBackend for PinnedRoute {
             return Err(ErrorCategory::Conflict);
         }
         self.route.check_start(&context)?;
+        let can_fall_back = call.tools.is_empty();
         let bound = self.route.clone();
         context.set_model_route_check(move || bound.is_active());
-        self.route.adapter.stream_structured(call, context, remaining_tokens)
+        let result = self
+            .route
+            .adapter
+            .stream_structured(call, context, remaining_tokens);
+        // Legacy adapters decline structured dispatch before opening a stream.
+        // Keep the same prepared route available for a tool-free compatibility call.
+        self.dispatched = !(can_fall_back && matches!(&result, Err(ErrorCategory::Validation)));
+        result
     }
 
     fn dispatch_chunks<'a>(

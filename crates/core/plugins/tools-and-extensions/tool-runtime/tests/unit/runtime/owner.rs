@@ -58,13 +58,11 @@ async fn the_host_gate_orders_seal_against_a_waiting_prefix_and_preserves_termin
 }
 
 #[tokio::test]
-async fn prefix_to_tail_transfer_retains_one_owner_and_does_not_release_on_saturation() {
+async fn prefix_to_tail_transfer_retains_one_owner_without_a_capacity_ceiling() {
     let authority = ToolAuthority::new();
-    let mut config = limits(1);
-    config.max_notification_tasks = NonZeroUsize::new(1).unwrap();
     let host = ToolRuntimeHost::new(
         authority.verifier(),
-        config,
+        limits(1),
         Handle::current(),
         crate::runtime_unit_support::test_recorder(),
     )
@@ -80,37 +78,27 @@ async fn prefix_to_tail_transfer_retains_one_owner_and_does_not_release_on_satur
         .reserve_notification_prefix(generation.clone(), &sealed)
         .unwrap();
     assert_eq!(host.active_notifications(), 2);
-    assert_eq!(
-        prefix.retain_tail(),
-        Err(RecordedNotificationRejection::Capacity)
-    );
-    assert_eq!(host.active_notifications(), 2);
-    assert!(
-        host.inner
-            .reserve_notification_prefix(generation.clone(), &sealed)
-            .is_err()
-    );
-    drop(tail);
+    // Notification ownership is no longer capacity bounded, so a prefix
+    // always transfers to its tail instead of reporting saturation.
     assert!(prefix.retain_tail().is_ok());
-    assert_eq!(host.active_notifications(), 1);
+    assert_eq!(host.active_notifications(), 2);
     let prefix_again = host
         .inner
         .reserve_notification_prefix(generation.clone(), &sealed)
         .unwrap();
-    assert_eq!(host.active_notifications(), 2);
+    assert_eq!(host.active_notifications(), 3);
     drop(prefix_again);
     drop(prefix);
+    drop(tail);
     host.inner.drain_generation(&generation).await.unwrap();
 }
 
 #[tokio::test]
 async fn actual_notification_claim_branches_preserve_distinct_rejection_causes() {
     let authority = ToolAuthority::new();
-    let mut config = limits(1);
-    config.max_notification_tasks = NonZeroUsize::new(1).unwrap();
     let host = ToolRuntimeHost::new(
         authority.verifier(),
-        config,
+        limits(1),
         Handle::current(),
         crate::runtime_unit_support::test_recorder(),
     )
@@ -127,11 +115,6 @@ async fn actual_notification_claim_branches_preserve_distinct_rejection_causes()
         .inner
         .reserve_notification_prefix(generation.clone(), &sealed)
         .unwrap();
-    assert!(matches!(
-        host.inner
-            .reserve_notification_prefix(generation.clone(), &sealed),
-        Err(RecordedNotificationRejection::Capacity)
-    ));
     drop(permit);
     host.inner.state.lock().unwrap().next = u64::MAX;
     assert!(matches!(

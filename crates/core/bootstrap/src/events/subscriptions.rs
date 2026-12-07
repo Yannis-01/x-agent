@@ -136,11 +136,11 @@ pub(crate) async fn stream_events_browser_websocket(
             })
             .into_response(),
         Err(error) if error.is_cursor_error() => {
-            let Some(owner) = lease.authorized_owner().await else {
+            let Some(owner): Option<String> = lease.authorized_owner().await else {
                 return invalid_ticket();
             };
             error
-                .response_for_owner(&state, &session_id, Some(&owner), None)
+                .response_for_owner(&state, &session_id, Some(owner.as_str()), None)
                 .await
         }
         Err(error) => error.into_response(),

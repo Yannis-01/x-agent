@@ -14,7 +14,6 @@ use tool_execution_contracts::ToolAuthority;
 use tool_execution_contracts::ToolRuntimeService;
 
 /// 宿主发布给 V2 Loop 的模型调用接口。
-
 impl Plugin for AgentRuntimePlugin {
     // 模型是宿主发布的服务依赖，不再作为插件配置传入；工具权限签发者由宿主交给 Runtime。
     type Config = Option<Arc<ToolAuthority>>;

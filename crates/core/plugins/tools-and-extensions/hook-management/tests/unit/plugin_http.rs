@@ -1,0 +1,54 @@
+use super::*;
+use hook_management_contracts::{HookInfo, HookLevel, HookSourceKind};
+use serde_json::json;
+
+fn info() -> HookInfo {
+    HookInfo {
+        config: json!({"type": "command"}),
+        plugin_name: None,
+        unavailable_reason: None,
+        matcher: None,
+        handler_type: "command".into(),
+        source: HookSourceKind::Settings,
+        id: "hook-1".into(),
+        event: "PreToolUse".into(),
+        origin_id: "settings".into(),
+        level: HookLevel::User,
+        trigger_available: true,
+        enabled: true,
+    }
+}
+
+/// UT for the hooks.list entry projection.
+///
+/// # Brief
+/// - Build an entry with all optional fields unset.
+/// - The wire entry must omit the optional keys instead of emitting null.
+#[test]
+fn ut_entry_json_omits_null_optionals() {
+    let value = entry_json(&info());
+    let object = value.as_object().unwrap();
+    assert!(!object.contains_key("matcher"));
+    assert!(!object.contains_key("pluginName"));
+    assert!(!object.contains_key("unavailableReason"));
+    assert_eq!(object["event"], "PreToolUse");
+    assert_eq!(object["source"], "userSettings");
+}
+
+/// UT for the hooks.list entry projection with present optionals.
+///
+/// # Brief
+/// - Set matcher, plugin name and unavailable reason.
+/// - The wire entry keeps all three fields.
+#[test]
+fn ut_entry_json_keeps_present_optionals() {
+    let mut entry = info();
+    entry.matcher = Some("Read".into());
+    entry.plugin_name = Some("demo".into());
+    entry.unavailable_reason = Some("hook.event_not_triggered".into());
+    let value = entry_json(&entry);
+    let object = value.as_object().unwrap();
+    assert_eq!(object["matcher"], "Read");
+    assert_eq!(object["pluginName"], "demo");
+    assert_eq!(object["unavailableReason"], "hook.event_not_triggered");
+}

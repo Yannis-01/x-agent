@@ -12,47 +12,16 @@ use std::path::{Path, PathBuf};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
-/// 是否为 UUID 形状：长 36，第 8/13/18/23 位为 `-`，其余 32 位均为 ASCII 十六进制（大小写不敏感）。
-/// 只校验形状，不校验版本位与变体位。
-fn is_uuid_shape(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    bytes.len() == 36
-        && bytes.iter().enumerate().all(|(index, byte)| {
-            if matches!(index, 8 | 13 | 18 | 23) {
-                *byte == b'-'
-            } else {
-                byte.is_ascii_hexdigit()
-            }
-        })
-}
-
-/// 会话服务默认 ID：`session-<毫秒>-<6 位十六进制>`。只接受这一形状，避免把任意文本拼进路径。
-fn is_generated_session_id(value: &str) -> bool {
-    let Some(rest) = value.strip_prefix("session-") else {
-        return false;
-    };
-    let Some((millis, suffix)) = rest.rsplit_once('-') else {
-        return false;
-    };
-    !millis.is_empty()
-        && millis.bytes().all(|byte| byte.is_ascii_digit())
-        && suffix.len() == 6
-        && suffix.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
 /// 校验会话 ID 为 UUID 形状（8-4-4-4-12 十六进制，大小写不敏感）。
 ///
 /// 非法 ID 返回 [`TranscriptError::BackendUnavailable`]；必须在把 ID 拼进路径之前调用，
 /// 以拦住 `../x` 之类的目录穿越输入。
 pub fn validate_session_id(session_id: &SessionId) -> Result<(), TranscriptError> {
-    if is_uuid_shape(session_id.as_str()) || is_generated_session_id(session_id.as_str()) {
-        Ok(())
-    } else {
+    let result = context_management_contracts::validate_session_id(session_id);
+    if result.is_err() {
         tracing::debug!(target: LOG_TARGET, %session_id, "invalid session id");
-        Err(TranscriptError::BackendUnavailable {
-            session_id: session_id.as_str().to_string(),
-        })
     }
+    result
 }
 
 /// 校验子代理 ID 非空且每个字符都在 `[0-9a-fA-F-]` 内。

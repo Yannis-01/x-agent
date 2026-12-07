@@ -40,7 +40,7 @@ impl Fixture {
     }
     pub async fn configured(adjust: impl FnOnce(&mut GlobOptions)) -> Self {
         let root = directory::ShellTestDirectory::create();
-        let runtime = runtime_support::Fixture::new(8).await;
+        let runtime = runtime_support::Fixture::new().await;
         let native = LocalSubprocessHost::new(LocalSubprocessHostConfig {
             capacity: NonZeroUsize::new(8).unwrap(),
             retirement_observation_timeout: Duration::from_secs(5),

@@ -8,13 +8,17 @@ use crate::{
     service::{critical_kernel::KernelService, critical_policy::PolicyService},
     turn_runner::{TurnRunner, TurnRunnerError},
 };
-use agent_runtime_contracts::{EffectLedger, TurnAdmissionScope, TurnContextStore};
+use agent_runtime_contracts::{
+    EffectLedger, TurnAdmissionError, TurnAdmissionPlan, TurnAdmissionScope, TurnAdmissionWrite,
+    TurnContextStore,
+};
 use authorization_and_approval_contracts::RuntimeApprovalStore;
 use axum::http::HeaderMap;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
+use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
 use core_runtime_services::llm::LlmRuntimeService;
 use model_selection_contracts::services::ModelSelector;
@@ -26,7 +30,6 @@ use std::{
 use subtle::ConstantTimeEq;
 
 mod http;
-mod session_ports;
 
 pub use http::*;
 
@@ -81,7 +84,7 @@ pub struct ServerState {
     /// V2 对话运行时。会话命令入口通过它把技能或命令的正文作为提示词提交到
     /// 调用方指定的会话。
     agent_runtime: Option<Arc<agent_runtime_contracts::services::AgentRuntimeService>>,
-    turn_admission: Option<Arc<crate::turns::TurnAdmissionService>>,
+    turn_admission: Option<Arc<SqliteTurnAdmissionService>>,
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
     pub(crate) devices: Option<DeviceCredentials>,
@@ -93,14 +96,11 @@ pub struct ServerState {
     // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
     permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
     rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
+    permission_explainer: Option<Arc<crate::permission_http::Explainer>>,
+    // 权限服务所在的 Cordis 上下文：设置后权限接口每次请求都解析当前代次的服务。
+    permission_context: Option<cordis_rs::Context>,
     notification_inbox: Option<Arc<crate::notifications::NotificationService>>,
     effect_ledger: Option<Arc<crate::side_effects::EffectLedgerService>>,
-    session_deletion: Option<Arc<crate::session_deletion::SessionDeletionService>>,
-    session_lifecycle: Option<Arc<crate::session_lifecycle::SessionLifecycleService>>,
-    session_branch: Option<Arc<crate::session_branches::SessionBranchService>>,
-    session_messages: Option<Arc<crate::session_messages::SessionMessageService>>,
-    session_projection: Option<Arc<crate::session_projection::SessionProjectionService>>,
-    session_artifacts: Option<Arc<crate::session_artifacts::SessionArtifactService>>,
     pub(crate) file_system: Option<fs_contracts::services::FileSystemService>,
     pub(crate) storage_service: Option<std::sync::Arc<storage_contracts::services::StorageService>>,
     pub(crate) tool_runtime: Option<Arc<crate::service::ToolRuntimeHandle>>,
@@ -109,7 +109,6 @@ pub struct ServerState {
     pub(crate) skill_command_assembly: Option<crate::service::SkillCommandAssembly>,
     pub(crate) subprocess_host:
         Option<std::sync::Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    session_export: Option<Arc<crate::session_export::SessionExportService>>,
     recovery_evidence:
         Option<Arc<codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>>,
     tool_telemetry: Option<Arc<crate::observability::tool_metrics::ToolTelemetryService>>,
@@ -144,6 +143,9 @@ pub struct ServerState {
     /// `AskUserQuestion` 的装配结果；缺省表示本次启动没有启用问答工具。
     pub(crate) ask_user_question:
         Option<Arc<codeagent_plugin_tool_ask_user::AskUserQuestionService>>,
+    pub(crate) transcript_session_models:
+        Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
+    session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
@@ -163,22 +165,17 @@ impl ServerState {
             turn_lifecycle: None,
             runtime_approval: None,
             permission_approval: None,
+            permission_context: None,
             rule_editor: None,
+            permission_explainer: None,
             notification_inbox: None,
             effect_ledger: None,
-            session_deletion: None,
-            session_lifecycle: None,
-            session_branch: None,
-            session_messages: None,
-            session_projection: None,
-            session_artifacts: None,
             file_system: None,
             storage_service: None,
             tool_runtime: None,
             tool_assembly: None,
             skill_command_assembly: None,
             subprocess_host: None,
-            session_export: None,
             recovery_evidence: None,
             tool_telemetry: None,
             capability_gateway: Arc::new(Mutex::new(CapabilityGateway::default())),
@@ -203,6 +200,8 @@ impl ServerState {
             model_provider_management: None,
             model_selector: None,
             ask_user_question: None,
+            transcript_session_models: None,
+            session_service: None,
             maintenance_dispatch: None,
         }
     }
@@ -269,8 +268,36 @@ impl ServerState {
         self.context_attachments = Some(service);
     }
 
-    pub(crate) fn bind_turn_admission(&mut self, service: Arc<crate::turns::TurnAdmissionService>) {
+    pub(crate) fn bind_session_service(
+        &mut self,
+        service: Arc<context_management_contracts::session::service::SessionService>,
+    ) {
+        self.session_service = Some(service);
+    }
+
+    pub(crate) fn session_service(
+        &self,
+    ) -> Option<&Arc<context_management_contracts::session::service::SessionService>> {
+        self.session_service.as_ref()
+    }
+
+    pub(crate) fn bind_turn_admission(&mut self, service: Arc<SqliteTurnAdmissionService>) {
         self.turn_admission = Some(service);
+    }
+
+    pub(crate) fn commit_turn_admission(
+        &self,
+        plan: TurnAdmissionPlan<'_>,
+        model_name: Option<&str>,
+    ) -> Result<TurnAdmissionWrite, TurnAdmissionError> {
+        match &self.turn_admission {
+            Some(service) => service.commit_admission_with_model_name(plan, model_name),
+            None => self
+                .storage
+                .as_ref()
+                .ok_or(TurnAdmissionError::Unavailable(None))?
+                .commit_admission_with_model_name(plan, model_name),
+        }
     }
 
     pub(crate) fn bind_model_catalog(
@@ -400,6 +427,28 @@ impl ServerState {
 
     pub(crate) fn rule_editor(&self) -> Option<&Arc<crate::permission_http::RuleEditor>> {
         self.rule_editor.as_ref()
+    }
+
+    pub(crate) fn permission_explainer(&self) -> Option<&Arc<crate::permission_http::Explainer>> {
+        self.permission_explainer.as_ref()
+    }
+
+    /// 登记权限服务所在的 Cordis 上下文。权限插件会在依赖变化后重启并重新发布服务，挂载时
+    /// 取得的实例随即退役；权限接口改为每次请求解析当前实例，才看得到重启之后登记的审批请求。
+    pub(crate) fn bind_permission_context(&mut self, context: cordis_rs::Context) {
+        self.permission_context = Some(context);
+    }
+
+    pub(crate) fn permission_context(&self) -> Option<&cordis_rs::Context> {
+        self.permission_context.as_ref()
+    }
+
+    /// 登记审批插件发布的风险解释服务；插件没有发布时权限解释接口返回服务不可用。
+    pub(crate) fn bind_permission_explainer(
+        &mut self,
+        explainer: Option<Arc<crate::permission_http::Explainer>>,
+    ) {
+        self.permission_explainer = explainer;
     }
 
     pub(crate) fn bind_permission_services(

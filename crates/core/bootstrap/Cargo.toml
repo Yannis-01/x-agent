@@ -12,8 +12,17 @@
 [ "dependencies"."async-stream" ]
 "version" = "0.3"
 
+[ "dependencies"."codeagent-plugin-hook-management" ]
+"path" = "../plugins/tools-and-extensions/hook-management"
+
+[ "dependencies"."hook-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
+
+[ "dependencies"."agent-runtime-events" ]
+"workspace" = true
 
 [ "dependencies"."cli-framework" ]
 "path" = "../../common/cli-framework"
@@ -305,6 +314,9 @@ version = "0.17"
 
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"
+
+[ "dev-dependencies"."codeagent-sdk" ]
+path = "../../../clients/agent-client-sdk/rust"
 
 [ "dev-dependencies"."opentelemetry-proto" ]
 "version" = "0.31"

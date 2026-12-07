@@ -46,7 +46,7 @@ Windows 的 Ctrl-C 和向服务进程组定向发送的 Ctrl-Break 均进入服�
 在可信启动器已将访问令牌注入 `CODEAGENT_BEARER_TOKEN` 的环境中，使用以下命令启动本机服务。
 
 ```powershell
-cargo run --locked -p codeagent-core --bin codeagent-core -- --data-dir <用户专用目录> --bind 127.0.0.1:8765
+cargo run --locked -p codeagent-core --bin codeagent -- --data-dir <用户专用目录> --bind 127.0.0.1:8765
 ```
 
 浏览器通过同源 `http://127.0.0.1:8765/ui` 连接，终端通过 `codeagent-client` 连接。服务端在用户目录维护 SQLite 文件、实例锁、状态文件和每日备份。
@@ -75,7 +75,7 @@ cargo run --locked -p codeagent-core --bin codeagent-core -- --data-dir <用户�
 启动环境提供 `CODEAGENT_BEARER_TOKEN` 和 `VOLCANO_API_KEY`。网关 API Key 由 Core 用于目录和推理请求。
 
 ```powershell
-cargo run --locked -p codeagent-core --bin codeagent-core -- `
+cargo run --locked -p codeagent-core --bin codeagent -- `
   --data-dir "$env:TEMP/codeagent-model-l0" --bind 127.0.0.1:18765 --model-config model-config.json
 ```
 
@@ -466,7 +466,7 @@ codeagent-launcher --root <安装目录> -- --data-dir <服务数据目录>
 
 可读取旧版指针的短 Git 提交和旧状态文件的代次、失败次数。版本目录始终从本机安装根推导。缺少执行器记录的旧版暂存文件保留，候选需要从签名包重新准备。
 
-启动器可直接从有完整版本指针的旧安装 `bin/` 启动。无原生发行清单的历史版本可使用 `codeagent-core`，Windows 使用对应的 `.exe`。普通启动先查当前、上一版本，再查安装根的 `bin/` 和进程的 PATH。任一版本目录都须通过 `install.complete` 检查。签名候选及托管服务使用版本目录中的 `codeagent-server`。原生发布门禁会用真实二进制验收旧版启动和未完成版本的回退。
+启动器可直接从有完整版本指针的旧安装 `bin/` 启动。无原生发行清单的历史版本可使用 `codeagent-core`，Windows 使用对应的 `.exe`。普通启动先查当前、上一版本，再查安装根的 `bin/` 和进程的 PATH。普通启动从安装根 `bin/` 或 PATH 也可找到改名后的 `codeagent`。任一版本目录都须通过 `install.complete` 检查。签名候选及托管服务使用版本目录中的 `codeagent-server`。原生发布门禁会用真实二进制验收旧版启动和未完成版本的回退。
 
 新安装的更新事务原子创建 `updates/update.lock`，其中记录 PID、进程名、时间戳和执行器版本。准备进程取得锁后才消费一次性任务，事务结束时释放记录。持有操作系统锁的事务继续独占执行。没有操作系统锁的历史 JSON 租约在达到 600 秒、持有进程退出或 PID 已对应其他程序时可接管。内容损坏或来源不明的空文件保留供排查。已识别的旧 Rust 安装沿用原有的空锁文件，让新旧二进制继续在同一个文件上互斥。新版保留自身写入的检查点代次，以识别回退后旧执行器留下的空锁。
 
@@ -527,15 +527,19 @@ openssl pkeyutl -sign -rawin -inkey release-private.pem -in setup-windows.signin
 
 ### 独立 TUI 安装包
 
-TUI 包安装公开命令 `bin/codeagent` 和独立 CodeAgentTUI 的可执行文件 `bin/tui/codeagent-tui`。Windows 文件名带 `.exe`。启动器由 Core 编译，TUI 应用由 CodeAgentTUI 编译。签名清单的 `revision` 和 `tui_revision` 记录两个源码提交。Core 更新包中的 `bin/codeagent-tui` 用于调试。
+桌面包包含 Core 原生程序 `bin/codeagent` 和独立 TUI `bin/tui/codeagent-tui`，Windows 使用对应的 `.exe`。ZIP 与 TAR 的两个条目都是可执行普通文件。两个二进制的源码提交分别记录在签名清单的 `revision` 和 `tui_revision` 中。
 
-在 Windows、Linux 或 macOS 的原生构建机上检出两个仓库，在 Core 根目录构建归档。启动器使用 Rust stable，TUI 应用使用其检出目录声明的工具链。签名和验证使用前文的发行签名流程。`verify --smoke` 在临时目录解包，验证版本输出并检查 `codeagent` 是否向安装目录中的 TUI 转交会话参数。
+Jenkins 将 `codeagent`、Core 仓的调试客户端 `codeagent-tui`、`codeagent-plugin-pack`、`codeagent-updater` 和 `codeagent-launcher` 平铺在各平台的工件目录。专用服务发行包提供 `codeagent-server` 和 `codeagent-client`。桌面包使用下面的 `--tui-workspace` 命令单独构建。
+
+在 Windows、Linux 或 macOS 的原生构建机上检出两个仓库，在 Core 根目录构建归档。Core 使用 Rust stable，TUI 应用使用其检出目录声明的工具链。签名和验证使用前文的发行签名流程。`verify --smoke` 在临时目录解包，核对两个二进制的版本，并通过实际入口检查会话参数转交、`--session-id` 的 UUID 校验和 `--output-format` 的格式校验。正式验收需要选择具备这些参数的 TUI 提交。
 
 ```sh
 python -B scripts/release.py build --tui-workspace ../CodeAgentTUI --plugin-public-keys ../release-keys/plugin-public-keys.json --output ../release-dist/codeagent-tui.zip
 ```
 
-把已验证的归档解压到独立安装目录，在交互终端运行其中的 `bin/codeagent`。无服务连接配置时打开离线界面。连接本机或远程 Core 时，TUI 根据连接配置加载会话。
+解压时保留两个二进制的执行权限，将安装目录的 `bin` 加入 PATH 后，在任意工作区运行 `codeagent`。默认入口发现或启动独立的常驻 Core，并在认证连接就绪后拉起 TUI。后续窗口复用相同用户和数据目录的宿主，TUI 退出不停止 Core。`codeagent --standalone` 使用随 TUI 退出的私有服务。指定 `--server-url` 或 `CODEAGENT_SERVER_URL` 可直接连接已有服务。`codeagent serve` 独立提供服务，`codeagent -p "1+1"` 运行一次并输出回答。数据目录、客户端边界与责任见[共享宿主说明](local-development.md#共享宿主与-standalone)。
+
+桌面包需使用支持 resident 交接与自动续签的 TUI 版本。发布验收同时验证两个窗口复用同一实例、窗口全部退出后 SDK 或 Web 仍能连接、凭据轮换后业务调用继续成功，以及 standalone 停机。显式停止共享宿主前应通知所有客户端并走排空流程。
 
 #### 相邻版本发布门禁
 

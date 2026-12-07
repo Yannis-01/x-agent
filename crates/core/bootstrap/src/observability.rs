@@ -8,7 +8,12 @@ use opentelemetry::{
 };
 use std::{env, sync::OnceLock, time::Duration};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    Layer,
+    filter::{LevelFilter, filter_fn},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
 pub(crate) mod component;
 mod config;
@@ -37,12 +42,34 @@ pub struct Observability(Option<Providers>);
 impl Observability {
     /// 在 Tokio 运行时内初始化一次，默认只写本机 JSON 日志。
     pub fn initialize() -> Self {
+        Self::with_local_writer(std::io::stderr)
+    }
+
+    /// Keep local server diagnostics off the terminal inherited by the UI.
+    pub fn for_terminal(data_dir: &std::path::Path) -> std::io::Result<Self> {
+        let logs = data_dir.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let log = options.open(logs.join("core-stderr.log"))?;
+        Ok(Self::with_local_writer(std::sync::Mutex::new(log)))
+    }
+
+    fn with_local_writer<L>(local: L) -> Self
+    where
+        L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    {
         let (providers, rejected) = match config::configure(|key| env::var(key), Providers::new) {
             Ok(Some(Some(providers))) => (Some(providers), false),
             Ok(None) => (None, false),
             Ok(Some(None)) | Err(_) => (None, true),
         };
-        let initialized = subscriber(providers.as_ref(), std::io::stderr, runtime_log_writer())
+        let initialized = subscriber(providers.as_ref(), local, runtime_log_writer())
             .try_init()
             .is_ok();
         if !initialized {
@@ -94,6 +121,7 @@ where
             tracing_subscriber::fmt::layer()
                 .json()
                 .with_writer(local_writer)
+                .with_filter(local_diagnostic_level())
                 .with_filter(filter_fn(is_local_diagnostic)),
         )
         .with(
@@ -114,6 +142,20 @@ where
             opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&providers.logs)
                 .with_filter(filter_fn(|metadata| metadata.target() == TARGET))
         }))
+}
+
+/// 本机诊断写入标准错误的最低级别。
+///
+/// SDK 启动器拉起的服务，标准错误会被客户端原样转发到客户端自己的终端。启动器没有要求调试输出时，
+/// 这里只输出警告及以上级别，避免模型请求之类的常规日志刷进客户端界面；其他启动方式保持信息级别。
+fn local_diagnostic_level() -> LevelFilter {
+    let launched_by_sdk = env::var_os("CODEAGENT3_LAUNCHER_PID").is_some();
+    let debug_requested = env::var_os("CODEAGENT3_DEFAULT_DEBUG").is_some();
+    if launched_by_sdk && !debug_requested {
+        LevelFilter::WARN
+    } else {
+        LevelFilter::INFO
+    }
 }
 
 /// 判断事件是否属于本机诊断：宿主自有诊断，以及已在白名单内的插件诊断。

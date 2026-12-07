@@ -1,9 +1,9 @@
 //! compact 的数据结构与错误类型。
 
 use crate::CancellationToken;
-use core_contracts::ModelRef;
 use crate::session_management::session::{Message, MessageId, MessageRevision};
 use crate::session_management::transcript::OperationId;
+use core_contracts::ModelRef;
 use std::time::Instant;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub struct CompactionResult {
 pub struct CompactionCommitted {
     pub revision: MessageRevision,
     pub operation_id: OperationId,
+    /// 本次压缩生成的摘要正文，供结束事件与 SSE 一次性增量使用。
+    pub summary_text: String,
 }
 
 /// 压缩请求未能提交的终态，均携带操作 ID 供关联开始与增量事件。
@@ -70,6 +72,8 @@ pub enum CompactError {
 }
 
 pub struct CompactRequest {
+    /// 调用方生成的压缩操作 ID；开始/增量/结束事件与写入的边界、摘要共用它。
+    pub operation_id: OperationId,
     pub trigger: CompactTrigger,
     pub custom_instructions: Option<String>,
     pub message_id: Option<MessageId>,

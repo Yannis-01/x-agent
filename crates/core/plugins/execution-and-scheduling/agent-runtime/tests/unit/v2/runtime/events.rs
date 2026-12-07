@@ -13,14 +13,6 @@ fn agent_state(status: VisibilityStatus) -> AgentState {
     state
 }
 
-fn identity() -> AgentIdentity {
-    AgentIdentity {
-        runtime_id: "runtime-1".into(),
-        session_id: "session-1".into(),
-        agent_instance_id: "instance-1".into(),
-    }
-}
-
 fn run() -> RunId {
     RunId::new("instance-1-r1".to_owned())
 }

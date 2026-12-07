@@ -537,8 +537,8 @@ fn assemble(
     }
 }
 
-/// 元数据里的字符串值；字段不存在或值不是字符串时为 `None`。
-fn meta_text<'a>(metas: &'a HashMap<String, MetaValue>, name: &str) -> Option<&'a str> {
+/// 元数据里名为 `name` 的字符串值；缺失或不是字符串时为 `None`。
+pub(crate) fn meta_text<'a>(metas: &'a HashMap<String, MetaValue>, name: &str) -> Option<&'a str> {
     metas.get(name).and_then(Value::as_str)
 }
 

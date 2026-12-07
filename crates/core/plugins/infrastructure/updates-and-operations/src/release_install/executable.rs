@@ -10,6 +10,7 @@ use std::{
 
 const SERVER: &str = "codeagent-server";
 const LEGACY_CORE: &str = "codeagent-core";
+const PRODUCT: &str = "codeagent";
 
 #[derive(Clone, Copy)]
 enum ExecutableLayout {
@@ -46,7 +47,7 @@ impl ReleaseInstall {
         }
         let bin = self.root.join("bin");
         if local_directory(&bin)?
-            && let Some(binary) = local_executable(&bin, &[SERVER, LEGACY_CORE])?
+            && let Some(binary) = local_executable(&bin, &[SERVER, LEGACY_CORE, PRODUCT])?
         {
             return Ok(binary);
         }
@@ -167,23 +168,23 @@ fn is_executable(_: &Metadata) -> bool {
 
 fn executable_on_path() -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    let names = [executable_name(SERVER), executable_name(LEGACY_CORE)];
-    for directory in env::split_paths(&path) {
-        let directory = if directory.as_os_str().is_empty() {
-            env::current_dir().ok()
-        } else {
-            std::path::absolute(directory).ok()
-        };
-        if let Some(directory) = directory {
-            for name in &names {
-                let candidate = directory.join(name);
-                if fs::metadata(&candidate)
-                    .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
-                {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+    // An older interactive launcher may also be named codeagent. Exhaust legacy
+    // runtime names in PATH order before considering that ambiguous name.
+    let find = |names: &[&str]| {
+        env::split_paths(&path).find_map(|directory| {
+            let directory = if directory.as_os_str().is_empty() {
+                env::current_dir().ok()?
+            } else {
+                std::path::absolute(directory).ok()?
+            };
+            names
+                .iter()
+                .map(|name| directory.join(executable_name(name)))
+                .find(|candidate| {
+                    fs::metadata(candidate)
+                        .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
+                })
+        })
+    };
+    find(&[SERVER, LEGACY_CORE]).or_else(|| find(&[PRODUCT]))
 }

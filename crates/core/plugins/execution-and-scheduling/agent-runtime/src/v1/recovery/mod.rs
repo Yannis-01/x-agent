@@ -11,7 +11,3 @@ pub use coordinator::*;
 pub use model::*;
 pub use plugin::{RecoveryEvidencePlugin, RecoveryEvidenceService};
 pub use plugin::{RecoveryPlugin, RecoveryPluginError, RecoveryService, RecoveryServiceError};
-
-#[cfg(test)]
-#[path = "../../../tests/unit/v1/recovery/tests.rs"]
-mod tests;

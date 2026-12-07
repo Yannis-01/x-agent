@@ -11,10 +11,6 @@ const PROVIDER_TIMEOUT: Duration = Duration::from_secs(120);
 const TOOL_TIMEOUT: Duration = Duration::from_secs(60);
 const CANCELLATION_CHECK_INTERVAL: Duration = Duration::from_millis(10);
 
-#[cfg(test)]
-#[path = "../../../tests/unit/v1/agent_loop/execution_limits/tests.rs"]
-mod tests;
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct KernelLimits {

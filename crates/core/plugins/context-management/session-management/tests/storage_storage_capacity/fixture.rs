@@ -1,8 +1,6 @@
 //! 使用公开存储接口准备可重现的本地文件、会话和应用写入命令。
 
-use codeagent_plugin_session_management::storage::{
-    MessageTurnAdmission, SessionCreate, SqliteStore,
-};
+use codeagent_plugin_session_management::storage::{MessageTurnAdmission, SqliteStore};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -39,17 +37,7 @@ impl Fixture {
     }
 
     pub(super) fn session(&self, id: String) -> Session {
-        let request_id = format!("create:{id}");
-        self.store
-            .create_local_session(SessionCreate {
-                session_id: &id,
-                request_id: &request_id,
-                idempotency_key: &request_id,
-                workspace_id: "workspace-local",
-                title: "容量基准夹具",
-                config_profile: "default",
-            })
-            .unwrap();
+        self.store.create_legacy_local_session(&id).unwrap();
         Session {
             branch: format!("branch-{id}"),
             id,

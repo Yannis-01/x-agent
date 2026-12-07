@@ -60,7 +60,7 @@ fn evaluation(tool: &str, input: Value) -> Evaluation {
         rule_outcome: DecisionVote::Abstain,
         paths: Arc::new(WorkingDirectories::default()),
         session: SessionSnapshot {
-            scope,
+            session_id: scope.session,
             revision: 0,
             binding: ModeBinding {
                 mode_id: "default".into(),

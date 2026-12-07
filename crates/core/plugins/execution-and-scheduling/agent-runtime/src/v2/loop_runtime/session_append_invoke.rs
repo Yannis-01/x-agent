@@ -1,8 +1,8 @@
 //! 把运行中产生的对话写回会话：轮次循环开始前写入用户输入，模型回复里每个内容块完成时各写入一条消息，
 //! 工具调用结束后把每个工具结果各写入一条消息。
 
-use super::{LoopContext, LoopEngine};
 use super::llm_request_invoke::result_text;
+use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, ToolResult};
 use context_management_contracts::{
     SessionId,
@@ -41,6 +41,93 @@ impl LoopEngine {
             ctx.user_input_persisted = true;
         }
     }
+
+    /// 运行被用户中止时把终止说明写进会话：轮次结算开始处写一次，运行结束前再补写一次。
+    ///
+    /// 停止状态已登记中断，或者运行令牌已取消，都按“被用户中止”处理：令牌只在受理中止时被取消，
+    /// Pending 阶段被取消的运行不会进入轮次结算。
+    /// 同一次运行最多写一条。没有会话服务时什么也不做；写入失败记为结算阶段的错误，运行照常结束。
+    pub(super) async fn append_interruption_notice(&self, ctx: &mut LoopContext) {
+        if ctx.interruption_notice_written {
+            return;
+        }
+        let interrupted =
+            ctx.stop.lock().unwrap().interrupted() || ctx.input.cancellation.is_cancelled();
+        if !interrupted {
+            return;
+        }
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let sessions = match session_service(plugin_ctx) {
+            Ok(sessions) => sessions,
+            Err((reason, error)) => {
+                let message = format!("the interruption notice was not written: {error}");
+                ctx.interruption_notice_written = true;
+                ctx.record_error(ErrorPhase::Finalize, reason, message);
+                return;
+            }
+        };
+        let Some(sessions) = sessions else {
+            return;
+        };
+        ctx.interruption_notice_written = true;
+        if let Err(error) = append_settling(ctx, &sessions, interruption_message()).await {
+            let message = format!("the interruption notice was not written: {error}");
+            ctx.record_error(
+                ErrorPhase::Finalize,
+                LoopErrorReason::HandlerFailed,
+                message,
+            );
+        }
+    }
+}
+
+/// 结算写入超过时限时的错误说明；调用方在前面加上是哪一条写入没有写成。
+///
+/// 文字里的时长必须与 [`SETTLEMENT_TIMEOUT`](super::SETTLEMENT_TIMEOUT) 保持一致。
+const SETTLEMENT_TIMEOUT_ERROR: &str = "the settlement writes exceeded their time limit of 3s";
+
+/// 一次结算写入没有写成的原因。
+enum SettlementWriteError {
+    /// 写入超过了结算时限的剩余时间，循环不再等它。
+    TimedOut,
+    /// 会话服务拒绝了这次写入，或者服务调用本身出错。
+    Failed(String),
+}
+
+impl std::fmt::Display for SettlementWriteError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TimedOut => f.write_str(SETTLEMENT_TIMEOUT_ERROR),
+            Self::Failed(error) => f.write_str(error),
+        }
+    }
+}
+
+/// 把一条消息写入会话；运行被取消后只允许用到结算时限的剩余时间。
+///
+/// 没有被取消的运行不受时限约束。被取消后，超过剩余时间的写入按超时返回：
+/// 循环不再等这次写入，它是否落盘由会话服务决定。
+async fn append_settling(
+    ctx: &mut LoopContext,
+    sessions: &ServiceRef<SessionService>,
+    message: Message,
+) -> Result<(), SettlementWriteError> {
+    let Some(left) = ctx.settle_budget() else {
+        return append_message(sessions, &ctx.input.session_id, message)
+            .await
+            .map_err(SettlementWriteError::Failed);
+    };
+    match tokio::time::timeout(
+        left,
+        append_message(sessions, &ctx.input.session_id, message),
+    )
+    .await
+    {
+        Ok(result) => result.map_err(SettlementWriteError::Failed),
+        Err(_) => Err(SettlementWriteError::TimedOut),
+    }
 }
 
 /// 取会话写入服务。服务未发布或未声明时视为不需要写入，返回 `None`。
@@ -71,8 +158,9 @@ pub(super) async fn append_message(
 }
 
 /// 模型回复里一个已完成的内容块对应的助手消息，一个内容块一条消息。
+/// `message_id` 是这次模型回复的标识，与内容块事件里的 `messageID` 相同；
 /// 只有思考、正文和工具调用会写入会话，其他内容块返回 `None`。
-pub(super) fn block_message(block: &ContentBlock) -> Option<Message> {
+pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Message> {
     let block = match block {
         ContentBlock::Text { text, .. } => MessageBlock::Text(text.clone()),
         ContentBlock::Thinking { thinking, .. } => MessageBlock::Thinking(thinking.clone()),
@@ -85,17 +173,20 @@ pub(super) fn block_message(block: &ContentBlock) -> Option<Message> {
         },
         _ => return None,
     };
-    Some(conversation_message(MessageRole::Assistant, vec![block]))
+    let mut message = conversation_message(MessageRole::Assistant, vec![block]);
+    message.id = MessageId(message_id.to_owned());
+    Some(message)
 }
 
-/// 把模型回复里一个已完成的内容块写入会话。
+/// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`。
 /// 没有会话服务，或该内容块不需要写入时，什么也不做。
 pub(super) async fn append_completed_block(
     sessions: Option<&ServiceRef<SessionService>>,
     session_id: &SessionId,
+    message_id: &str,
     block: &ContentBlock,
 ) -> Result<(), String> {
-    let (Some(sessions), Some(message)) = (sessions, block_message(block)) else {
+    let (Some(sessions), Some(message)) = (sessions, block_message(block, message_id)) else {
         return Ok(());
     };
     append_message(sessions, session_id, message).await
@@ -103,11 +194,15 @@ pub(super) async fn append_completed_block(
 
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
 ///
-/// 没有会话服务时什么也不做。写入失败立即返回，已经写入的结果不回滚；
+/// 没有会话服务时什么也不做。运行被取消后，写入受结算时限约束（见 [`append_settling`]）；
+/// 时限用完时后面的结果不再写入，每个没有写成的结果各记一条工具执行阶段的错误，
+/// 循环继续处理下一个结果并正常返回：超时只会发生在被中止的运行里，这一轮本来就不会成功。
+///
+/// 会话服务拒绝写入或服务调用出错时立即返回错误，已经写入的结果不回滚；
 /// 返回的错误说明里带上出错的工具调用 ID。
 pub(super) async fn append_tool_results(
+    ctx: &mut LoopContext,
     sessions: Option<&ServiceRef<SessionService>>,
-    session_id: &SessionId,
     calls: &[ContentBlock],
     results: &[ToolResult],
 ) -> Result<(), String> {
@@ -118,9 +213,19 @@ pub(super) async fn append_tool_results(
         let ContentBlock::ToolUse { id, .. } = call else {
             unreachable!("tool calls only contain ToolUse blocks");
         };
-        append_message(sessions, session_id, tool_result_message(id, result))
-            .await
-            .map_err(|error| format!("tool result {id} was not written: {error}"))?;
+        if let Err(error) = append_settling(ctx, sessions, tool_result_message(id, result)).await {
+            let message = format!("tool result {id} was not written: {error}");
+            match error {
+                SettlementWriteError::TimedOut => {
+                    ctx.record_error(
+                        ErrorPhase::ToolExecution,
+                        LoopErrorReason::HandlerFailed,
+                        message,
+                    );
+                }
+                SettlementWriteError::Failed(_) => return Err(message),
+            }
+        }
     }
     Ok(())
 }
@@ -142,6 +247,8 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
 }
 
 /// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。
+///
+/// 例外是模型回复块对应的助手消息：它们的 ID 由 Loop 指定（见 [`block_message`]），其余字段仍留空。
 fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
     Message {
         id: MessageId(String::new()),
@@ -155,12 +262,32 @@ fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Messag
         synthesized: false,
         is_api_error: false,
         stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
     }
 }
 
 /// 用户输入对应的用户消息，只包含输入正文。
 fn user_message(text: &str) -> Message {
     conversation_message(MessageRole::User, vec![MessageBlock::Text(text.to_owned())])
+}
+
+/// 用户中止一次运行后写进会话的终止说明。
+pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
+
+/// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
+///
+/// 角色是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
+/// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
+pub(super) fn interruption_message() -> Message {
+    let mut message = user_message(INTERRUPTION_NOTICE);
+    message.synthesized = true;
+    message.meta.insert(
+        "agentInterrupted".to_owned(),
+        Value::String("user".to_owned()),
+    );
+    message
 }
 
 #[cfg(test)]

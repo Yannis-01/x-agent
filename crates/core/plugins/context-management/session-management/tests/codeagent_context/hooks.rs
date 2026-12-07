@@ -146,7 +146,9 @@ async fn post_context_abort_is_ignored() {
         Listener::<ContextPostContextEvent>::sync(|_, _| {
             Ok(PostContextDecision {
                 action: DecisionAction::Abort,
-                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block("dropped")])],
+                system_message_edits: vec![SystemMessageEdit::Override(vec![system_block(
+                    "dropped",
+                )])],
                 additional_attachments: vec![attachment("dropped.txt")],
                 tools_override: Some(vec![tool_schema()]),
             })
@@ -290,7 +292,12 @@ async fn pre_context_payload_carries_messages_tools_model_and_query_source() {
 
     let source = QuerySource("subagent".into());
     handle
-        .get_request_context(&s, None, crate::support::model_ref("model-x"), source.clone())
+        .get_request_context(
+            &s,
+            None,
+            crate::support::model_ref("model-x"),
+            source.clone(),
+        )
         .await
         .unwrap();
 

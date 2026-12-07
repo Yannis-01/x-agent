@@ -1,8 +1,5 @@
 use super::super::LocalToolRegistry;
-use std::{
-    num::NonZeroUsize,
-    sync::{Arc, Weak, mpsc},
-};
+use std::sync::{Arc, Weak, mpsc};
 use tool_execution_contracts::*;
 
 struct Captured {
@@ -21,9 +18,6 @@ fn revision_overflow_releases_the_uncommitted_aliased_candidate_outside_the_regi
     let authority = ToolAuthority::new();
     let registry = Arc::new(LocalToolRegistry::new(
         authority.verifier(),
-        NonZeroUsize::new(4).unwrap(),
-        NonZeroUsize::new(16).unwrap(),
-        NonZeroUsize::new(65_536).unwrap(),
         crate::runtime_unit_support::test_recorder(),
     ));
     registry.state.lock().unwrap().version = u64::MAX;

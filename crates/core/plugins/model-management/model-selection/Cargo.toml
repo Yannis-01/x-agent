@@ -40,5 +40,11 @@
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
-[ "dev-dependencies"."context-management-contracts" ]
+[ "dependencies"."context-management-contracts" ]
 "workspace" = true
+
+[ "dependencies"."storage-contracts" ]
+"workspace" = true
+
+[ "dependencies"."serde_json" ]
+"version" = "1"

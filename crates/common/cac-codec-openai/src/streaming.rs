@@ -16,43 +16,45 @@ const MAX_MODEL_TEXT_BYTES: usize = 1024 * 1024;
 const CONTENT_BLOCK_INDEX: u32 = 0;
 
 #[derive(Deserialize)]
-struct Chunk {
-    id: Option<String>,
-    model: Option<String>,
+pub(super) struct Chunk {
+    pub(super) id: Option<String>,
+    pub(super) model: Option<String>,
     #[serde(default)]
-    choices: Vec<Choice>,
-    usage: Option<Usage>,
-    error: Option<EmbeddedError>,
+    pub(super) choices: Vec<Choice>,
+    pub(super) usage: Option<Usage>,
+    pub(super) error: Option<EmbeddedError>,
 }
 
 #[derive(Deserialize)]
-struct Choice {
-    index: u32,
-    delta: Delta,
-    finish_reason: Option<String>,
+pub(super) struct Choice {
+    pub(super) index: u32,
+    pub(super) delta: Delta,
+    pub(super) finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
-struct Delta {
-    role: Option<String>,
-    content: Option<String>,
-    tool_calls: Option<Vec<ToolDelta>>,
-    function_call: Option<IgnoredAny>,
+pub(super) struct Delta {
+    pub(super) role: Option<String>,
+    pub(super) content: Option<String>,
+    pub(super) reasoning_content: Option<serde_json::Value>,
+    pub(super) reasoning: Option<serde_json::Value>,
+    pub(super) tool_calls: Option<Vec<ToolDelta>>,
+    pub(super) function_call: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
-struct ToolDelta {
-    index: u32,
-    id: Option<String>,
+pub(super) struct ToolDelta {
+    pub(super) index: u32,
+    pub(super) id: Option<String>,
     #[serde(rename = "type")]
-    kind: Option<String>,
-    function: Option<FunctionDelta>,
+    pub(super) kind: Option<String>,
+    pub(super) function: Option<FunctionDelta>,
 }
 
-#[derive(Deserialize)]
-struct FunctionDelta {
-    name: Option<String>,
-    arguments: Option<String>,
+#[derive(Default, Deserialize)]
+pub(super) struct FunctionDelta {
+    pub(super) name: Option<String>,
+    pub(super) arguments: Option<String>,
 }
 
 #[derive(Default)]
@@ -135,6 +137,47 @@ fn text_delta(text: String) -> ModelChunk {
     }
 }
 
+/// Decode the shared Chat SSE envelope. Only the protocol terminator maps to None.
+pub(super) fn parse_frame(
+    frame: model_access_contracts::inference::Frame,
+) -> Result<Option<Chunk>, ModelFailure> {
+    if frame.event.as_deref() == Some("error") {
+        let error = serde_json::from_slice::<serde_json::Value>(&frame.data).ok();
+        return Err(embedded_failure(error.as_ref().and_then(error_code)));
+    }
+    if frame.data.as_slice() == b"[DONE]" {
+        return Ok(None);
+    }
+    let chunk: Chunk = serde_json::from_slice(&frame.data)
+        .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
+    if let Some(error) = &chunk.error {
+        return Err(embedded_failure(error.code.as_deref()));
+    }
+    Ok(Some(chunk))
+}
+
+/// Accept usage only after a finish reason. Some gateways repeat the final receipt.
+pub(super) fn record_usage(
+    slot: &mut Option<Usage>,
+    usage: Option<Usage>,
+    has_finish_reason: bool,
+    mode: UsageMode,
+) -> Result<(), ErrorCategory> {
+    if let Some(usage) = usage {
+        if !has_finish_reason {
+            return Err(ErrorCategory::Validation);
+        }
+        if let Some(previous) = slot {
+            if matches!(mode, UsageMode::Strict) || previous.receipt()? != usage.receipt()? {
+                return Err(ErrorCategory::Validation);
+            }
+        } else {
+            *slot = Some(usage);
+        }
+    }
+    Ok(())
+}
+
 impl StreamingCompletion<'_> {
     async fn advance(&mut self) -> Result<Progress, ModelFailure> {
         (self.check_active)()?;
@@ -142,20 +185,9 @@ impl StreamingCompletion<'_> {
             return Ok(Progress::Text(text));
         }
         while let Some(frame) = self.frames.next().await {
-            let frame = frame?;
-            let value = &frame.data;
-            if frame.event.as_deref() == Some("error") {
-                let error = serde_json::from_slice::<serde_json::Value>(value).ok();
-                return Err(embedded_failure(error.as_ref().and_then(error_code)));
-            }
-            if value == b"[DONE]" {
+            let Some(chunk) = parse_frame(frame?)? else {
                 return Ok(Progress::Done);
-            }
-            let chunk: Chunk = serde_json::from_slice(value)
-                .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
-            if let Some(error) = &chunk.error {
-                return Err(embedded_failure(error.code.as_deref()));
-            }
+            };
             if let Some(progress) = self
                 .completion
                 .accept(chunk, self.usage_mode)
@@ -208,21 +240,12 @@ impl Completion {
             }
             _ => return Err(ErrorCategory::Validation),
         };
-        if let Some(usage) = chunk.usage {
-            if self.finish_reason.is_none() {
-                return Err(ErrorCategory::Validation);
-            }
-            if let Some(previous) = &self.usage {
-                // 网关会在独立帧重复终态用量。核对规范化计数，保留一笔回执。
-                if matches!(usage_mode, UsageMode::Strict)
-                    || previous.receipt()? != usage.receipt()?
-                {
-                    return Err(ErrorCategory::Validation);
-                }
-            } else {
-                self.usage = Some(usage);
-            }
-        }
+        record_usage(
+            &mut self.usage,
+            chunk.usage,
+            self.finish_reason.is_some(),
+            usage_mode,
+        )?;
         let value = if std::mem::replace(&mut self.started, true) {
             text.map(Progress::Text)
         } else {

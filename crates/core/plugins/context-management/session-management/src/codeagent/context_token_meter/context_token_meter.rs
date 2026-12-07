@@ -19,9 +19,9 @@ use context_management_contracts::context::{
     ContextWindowLimits, CountTokensError, MeterError, NormalizedTokenUsage, TextEstimator,
     TokenCategory, TokenDetails, TokenEstimate,
 };
-use core_contracts::ModelRef;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::{Message, MessageBlock, MessageKind};
+use core_contracts::ModelRef;
 use core_contracts::SessionId;
 use serde_json::Value;
 
@@ -268,7 +268,7 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         model: &ModelRef,
         input_only: bool,
     ) -> Result<u64, MeterError> {
-        // TODO(design): `context.pre_usage` / `context.post_usage` 的 waterfall 分发尚未接线——
+        // TODO(design): `pre/context-usage` / `post/context-usage` 的 waterfall 分发尚未接线——
         // 本入口在契约层是同步方法，而 Cordis 同步查询只接受同步订阅方；待契约改为异步后接入。
         Ok(self
             .estimate_breakdown(session_id, messages, tools, model, input_only)?
@@ -332,8 +332,9 @@ impl ContextTokenMeterApi for ContextTokenMeter {
         session_id: &SessionId,
         model: &ModelRef,
     ) -> Result<ContextWindowLimits, MeterError> {
-        // TODO(design): 模型上下文窗口的权威来源（模型配置 / providers 元数据）尚未实现，
-        // 当前按模型族给保守窗口；未知模型回退默认值，不虚构更大窗口。
+        // 本接口是同步的，模型窗口查询（`LlmRuntimeService::model_context_window`）是异步的；
+        // compact-auto 在轮次起点直接使用模型声明窗口，这里只保留其它同步调用点的保守兜底。
+        // 未知模型回退默认值，不虚构更大窗口。
         let id = model.model_id.to_ascii_lowercase();
         let context_window = WINDOW_RULES
             .iter()
