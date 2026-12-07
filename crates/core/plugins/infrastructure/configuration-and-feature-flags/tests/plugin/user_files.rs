@@ -46,7 +46,9 @@ async fn external_change(events: &mut mpsc::UnboundedReceiver<SettingsChange>, p
 
 #[tokio::test]
 async fn restart_reviews_a_missing_user_file_before_changing_the_accepted_settings() {
-    for (decision, expected) in [(0, "default"), (2, "accepted")] {
+    const ACCEPT_CHANGE: i32 = 0;
+    const VETO_CHANGE: i32 = 2;
+    for (decision, expected) in [(ACCEPT_CHANGE, "default"), (VETO_CHANGE, "accepted")] {
         let temp = tempfile::tempdir().unwrap();
         let paths = settings_paths(temp.path());
         fs::create_dir(&paths.user_dir).unwrap();
@@ -105,7 +107,7 @@ async fn restart_reviews_a_missing_user_file_before_changing_the_accepted_settin
             "re-applying Settings must leave deletion to the watcher"
         );
         external_change(&mut reviews, &physical).await;
-        if decision == 0 {
+        if decision == ACCEPT_CHANGE {
             external_change(&mut changes, &physical).await;
         } else {
             // Wait for any in-flight review before checking the vetoed snapshot.

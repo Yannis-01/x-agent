@@ -743,7 +743,7 @@ async fn sdv_approval_timeout_follows_configuration_changes() {
         &root_dir,
         WritableSource::User,
         "permissionWaitTimeoutMs",
-        json!(60),
+        json!(60_i64),
     )
     .await;
 
