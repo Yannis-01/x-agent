@@ -6,6 +6,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+COMMIT_TITLE_PATTERN = re.compile(r"\[[^\[\]\s]+\] \S.*")
+
 # Keep in sync with rit-cac/CodeAgentCore's GitCode commit message rule.
 COMMIT_MESSAGE_PATTERN = re.compile(
     r"^(.+\n\n?)?# 自测与验证\n"
@@ -31,6 +33,11 @@ def main() -> int:
         ).stdout.decode("utf-8")
     except (OSError, subprocess.CalledProcessError, UnicodeError) as error:
         print(f"无法读取或清理提交信息：{error}", file=sys.stderr)
+        return 1
+
+    title = message.partition("\n")[0]
+    if not COMMIT_TITLE_PATTERN.fullmatch(title):
+        print("提交标题格式不符。请使用 [类型] 一句话描述。", file=sys.stderr)
         return 1
 
     if COMMIT_MESSAGE_PATTERN.fullmatch(message):
