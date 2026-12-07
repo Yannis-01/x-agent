@@ -251,8 +251,7 @@ impl HttpsModelProvider {
                 if provider.codec.builtin != Some(super::HttpsModelProtocol::OpenAiChat) {
                     return Err(ErrorCategory::Validation.into());
                 }
-                let mut encoding = provider.encode_context(remaining_tokens, ResponseFormat::Json)?;
-                encoding.controls.transport = Some(TransportPreference::NonStream);
+                let encoding = provider.encode_context(remaining_tokens, ResponseFormat::EventStream)?;
                 let codec = provider.codec.codec.as_ref();
                 let encoded = codec.encode(&call, &encoding).map_err(CallFailure::into_kernel_failure)?;
                 provider.open_frames(codec, encoded, context).await

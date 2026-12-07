@@ -1319,21 +1319,29 @@ async fn model_defaults_follow_each_wire_protocol_and_yield_to_call_overrides() 
 
 #[tokio::test]
 async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
-    use axum::{Json, Router, routing::post};
+    use axum::{
+        Json, Router,
+        response::sse::{Event, Sse},
+        routing::post,
+    };
     use core_contracts::{ModelProviderInfo, ModelRef};
     use model_access_contracts::inference::{
-        AdapterCall, AdapterMessage, CallControls, CallMetadata, CallPurpose,
-        ContentBlock, LlmRuntimeApi, MessageContent, PrepareCallOptions, Role, ToolSchema,
+        AdapterCall, AdapterMessage, CallControls, CallMetadata, CallPurpose, ContentBlock,
+        LlmRuntimeApi, MessageContent, PrepareCallOptions, Role, ToolSchema,
     };
     use std::collections::BTreeMap;
     use tokio::net::TcpListener;
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
+    let release_terminal = Arc::new(tokio::sync::Notify::new());
+    let upstream_gate = release_terminal.clone();
     let router = Router::new().route(
         "/v1/chat/completions",
-        post(|Json(request): Json<Value>| async move {
-            assert_eq!(request["stream"], false);
+        post(move |Json(request): Json<Value>| {
+            let upstream_gate = upstream_gate.clone();
+            async move {
+            assert_eq!(request["stream"], true);
             assert_eq!(request["stop"], json!(["<END>"]));
             assert_eq!(request["tools"][0]["function"]["name"], "echo");
             let messages = request["messages"].as_array().unwrap();
@@ -1341,7 +1349,7 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
                 [user] => {
                     assert_eq!(user["content"], "run echo");
                     (
-                        json!({"role":"assistant","tool_calls":[{"id":"call-1","type":"function",
+                        json!({"role":"assistant","content":"working","reasoning_content":"check input","tool_calls":[{"index":0,"id":"call-1","type":"function",
                     "function":{"name":"echo","arguments":"{\"command\":\"echo hello\"}"}}]}),
                         "tool_calls",
                     )
@@ -1357,10 +1365,20 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
                 }
                 _ => panic!("unexpected chat message count"),
             };
-            Json(
-                json!({"choices":[{"message":message,"finish_reason":finish}],
-            "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}}),
-            )
+            Sse::new(async_stream::stream! {
+                yield Ok::<_, std::convert::Infallible>(Event::default().data(
+                    json!({"choices":[{"index":0,"delta":message}]}).to_string()
+                ));
+                if finish == "tool_calls" {
+                    upstream_gate.notified().await;
+                }
+                yield Ok(Event::default().data(json!({
+                    "choices":[{"index":0,"delta":{},"finish_reason":finish}],
+                    "usage":{"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
+                }).to_string()));
+                yield Ok(Event::default().data("[DONE]"));
+            })
+            }
         }),
     );
     let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
@@ -1439,6 +1457,19 @@ async fn prepared_chat_sends_tool_definition_and_matching_result_over_http() {
     });
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
+    assert!(matches!(stream.next().await.unwrap(), Chunk::BlockStart(_)));
+    assert!(
+        matches!(stream.next().await.unwrap(), Chunk::TextDelta { text, .. } if text == "working")
+    );
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::ReasoningDelta { .. }
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::ToolCallDelta { .. }
+    ));
+    release_terminal.notify_one();
     let mut completed_tool = false;
     let reply = loop {
         match stream.next().await.unwrap() {
