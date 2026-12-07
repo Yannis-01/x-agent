@@ -40,6 +40,7 @@ pub use builtin_persistence::{
 pub(crate) mod backup_status;
 mod backup_timing;
 mod context_events;
+ mod runtime_events;
 mod credential_jobs;
 mod credential_revocation;
 pub(crate) mod critical_kernel;
