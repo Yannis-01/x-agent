@@ -3,7 +3,7 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use agent_runtime_events::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntimeController};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use permission_contracts::PendingAsksError;
@@ -182,23 +182,23 @@ async fn asked_waits_until_every_pending_request_is_answered() {
     let _asked = record!(
         test_context.ctx,
         seen,
-        AgentAskedEvent,
-        "agent/asked",
+        ev::AgentAskedEvent,
+        "agent-runtime/agent.asked",
         |payload| format!("{:?}", payload.agent_state.status)
     );
     let _replied = record!(
         test_context.ctx,
         seen,
-        AgentRepliedEvent,
-        "agent/replied",
+        ev::AgentRepliedEvent,
+        "agent-runtime/agent.replied",
         |payload| format!("{:?}", payload.agent_state.status)
     );
     let _changed = record!(
         test_context.ctx,
         seen,
-        SessionStateChangedEvent,
-        "session.state_changed",
-        |payload| format!("{:?}", payload.properties.state)
+        ev::AgentStatusChangedEvent,
+        "agent-runtime/agent.status_changed",
+        |payload| format!("{:?}", payload.status)
     );
     let (runtime, mut drivers) = controlled(test_context.ctx.clone());
     // 先挂载 Runtime，再发布计数服务：审批插件可能晚于 Agent Runtime 挂载。
@@ -226,8 +226,8 @@ async fn asked_waits_until_every_pending_request_is_answered() {
     assert_eq!(
         recorded(&seen),
         vec![
-            ("agent/asked", "RequiresAction".to_owned()),
-            ("session.state_changed", "RequiresAction".to_owned()),
+            ("agent-runtime/agent.asked", "RequiresAction".to_owned()),
+            ("agent-runtime/agent.status_changed", "RequiresAction".to_owned()),
         ]
     );
 
@@ -260,10 +260,10 @@ async fn asked_waits_until_every_pending_request_is_answered() {
     assert_eq!(
         recorded(&seen),
         vec![
-            ("agent/asked", "RequiresAction".to_owned()),
-            ("session.state_changed", "RequiresAction".to_owned()),
-            ("agent/replied", "Busy".to_owned()),
-            ("session.state_changed", "Running".to_owned()),
+            ("agent-runtime/agent.asked", "RequiresAction".to_owned()),
+            ("agent-runtime/agent.status_changed", "RequiresAction".to_owned()),
+            ("agent-runtime/agent.replied", "Busy".to_owned()),
+            ("agent-runtime/agent.status_changed", "Busy".to_owned()),
         ],
         "each transition publishes one agent event and one state change"
     );
