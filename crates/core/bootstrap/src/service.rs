@@ -176,6 +176,16 @@ impl LocalService {
         self
     }
 
+    /// Trusted host control for native modules. This does not expose a client installation API.
+    pub fn native_plugin_loader(&self) -> io::Result<cordis_loader::PluginLoader> {
+        self.runtime
+            .context()
+            .get::<cordis_loader::PluginLoader>()
+            .map_err(io::Error::other)?
+            .call(|loader, _| loader.clone())
+            .map_err(io::Error::other)
+    }
+
     /// Obtain the filesystem service for trusted, already authorized callers.
     pub fn file_system(&self) -> Option<fs_contracts::services::FileSystemService> {
         self.state.file_system.clone()

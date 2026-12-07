@@ -1,0 +1,48 @@
+"""Check the proposed commit message against the GitCode repository rule."""
+
+import argparse
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+# Keep in sync with rit-cac/CodeAgentCore's GitCode commit message rule.
+COMMIT_MESSAGE_PATTERN = re.compile(
+    r"^(.+\n\n?)?# 自测与验证\n"
+    r"- \*类型：.*\n"
+    r"- \*验证方式：.*\n"
+    r"- \*覆盖场景：.*\n"
+    r"- \*异常/边界检查：.*\n"
+    r"- \*潜在影响与风险：.*\n"
+    r"- \*验证截图：.*(\n.*)*$"
+)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("message_file", type=Path)
+    args = parser.parse_args()
+    try:
+        message = subprocess.run(
+            ["git", "stripspace", "--strip-comments"],
+            input=args.message_file.read_bytes(),
+            stdout=subprocess.PIPE,
+            check=True,
+        ).stdout.decode("utf-8")
+    except (OSError, subprocess.CalledProcessError, UnicodeError) as error:
+        print(f"无法读取或清理提交信息：{error}", file=sys.stderr)
+        return 1
+
+    if COMMIT_MESSAGE_PATTERN.fullmatch(message):
+        return 0
+    print(
+        "提交信息格式不符。请按 .gitmessage 保留「自测与验证」"
+        "和带星号的六个字段（含「验证截图」），"
+        "并用 git config --local core.commentChar ';' 保留 Markdown 标题。",
+        file=sys.stderr,
+    )
+    return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

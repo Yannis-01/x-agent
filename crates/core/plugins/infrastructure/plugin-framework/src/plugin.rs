@@ -6,8 +6,12 @@ use cordis_plugin_sdk::{
 use core_contracts::PluginId;
 use std::{io, sync::Arc};
 
+mod loader;
+use loader::BuiltinLoader;
+
 pub struct BuiltinRuntime {
     runtime: Runtime,
+    loader: Option<BuiltinLoader>,
     executor: tokio::runtime::Handle,
     instance_lock: Option<Arc<std::fs::File>>,
     mounted: Vec<(PluginId, Arc<FiberHandle>)>,
@@ -25,11 +29,41 @@ impl BuiltinRuntime {
         let executor = tokio::runtime::Handle::current();
         Self {
             runtime: Runtime::new(executor.clone()),
+            loader: None,
             executor,
             instance_lock: None,
             mounted: Vec::new(),
             primitives: None,
         }
+    }
+
+    /// Attach the host's native Loader before the first business plugin starts.
+    pub fn attach_loader(
+        &mut self,
+        owner: FiberHandle,
+        tree: cordis_plugin_sdk::loader::TreeLoader,
+        register: impl Fn(&str, cordis_plugin_sdk::loader::PluginModule) -> io::Result<()>
+        + Send
+        + Sync
+        + 'static,
+    ) -> io::Result<()> {
+        if self.loader.is_some() || !self.mounted.is_empty() {
+            self.executor.spawn(async move {
+                let _ = owner.dispose().await;
+            });
+            return Err(io::Error::other(
+                "attach Loader before mounting built-in plugins",
+            ));
+        }
+        self.loader = Some(BuiltinLoader::new(owner, tree, register));
+        Ok(())
+    }
+
+    async fn ensure_loader(&mut self) -> io::Result<()> {
+        if self.loader.is_none() {
+            self.loader = Some(BuiltinLoader::prelinked(&self.runtime.context()).await?);
+        }
+        Ok(())
     }
 
     pub fn bind_primitives(
@@ -60,8 +94,16 @@ impl BuiltinRuntime {
         plugin: P,
         config: P::Config,
     ) -> io::Result<Arc<FiberHandle>> {
-        self.mounted
-            .retain(|(_, handle)| handle.state().state != FiberState::Disposed);
+        let live = self.loader.as_ref().map(|loader| loader.live());
+        self.mounted.retain(|(id, saved)| {
+            let current = live.as_ref().and_then(|live| live.get(id.as_str()));
+            match current {
+                Some(entry) => entry
+                    .fiber
+                    .is_none_or(|fiber| fiber.state != FiberState::Disposed),
+                None => saved.state().state != FiberState::Disposed,
+            }
+        });
         if id.as_str().trim().is_empty() || self.mounted.iter().any(|(key, _)| key == &id) {
             return Err(io::Error::other(format!(
                 "invalid or duplicate built-in plugin {}",
@@ -78,12 +120,13 @@ impl BuiltinRuntime {
             })
             .transpose()?;
         let prepared = PreparedPlugin::prepare(plugin, config).map_err(io::Error::other)?;
+        self.ensure_loader().await?;
         let handle = self
-            .runtime
-            .context()
-            .spawn(prepared)
-            .await
-            .map_err(io::Error::other)?;
+            .loader
+            .as_mut()
+            .unwrap()
+            .install(id.as_str(), prepared)
+            .await?;
         let handle = Arc::new(handle);
         self.mounted.push((id, handle.clone()));
         Ok(handle)
@@ -93,6 +136,11 @@ impl BuiltinRuntime {
         let Some((_, handle)) = self.mounted.iter().find(|(key, _)| key == id) else {
             return Ok(None);
         };
+        let current = self
+            .loader
+            .as_ref()
+            .and_then(|loader| loader.fiber(id.as_str()));
+        let handle = current.as_ref().unwrap_or(handle.as_ref());
         handle
             .settle()
             .await
@@ -126,27 +174,18 @@ impl BuiltinRuntime {
     }
 
     pub fn health_observer(&self) -> BuiltinRuntimeObserver {
-        BuiltinRuntimeObserver(
-            self.mounted
-                .iter()
-                .map(|(_, fiber)| fiber.clone())
-                .collect(),
-        )
+        BuiltinRuntimeObserver {
+            mounted: self.mounted.clone().into(),
+            live: self.loader.as_ref().map(|loader| loader.live()),
+        }
     }
 
     pub async fn unmount(&mut self, id: &PluginId) -> io::Result<bool> {
         let Some(index) = self.mounted.iter().position(|(key, _)| key == id) else {
             return Ok(false);
         };
-        let report = self.mounted[index]
-            .1
-            .dispose()
-            .await
-            .map_err(io::Error::other)?;
+        self.loader.as_mut().unwrap().remove(id.as_str()).await?;
         self.mounted.remove(index);
-        if let Some(error) = report.cleanup_failures.first() {
-            return Err(io::Error::other(format!("{}: {error}", id.as_str())));
-        }
         Ok(true)
     }
 
@@ -162,22 +201,31 @@ impl BuiltinRuntime {
                 first_error.get_or_insert(error);
             }
         }
+        if let Some(loader) = self.loader.take() {
+            loader.close().await?;
+        }
         first_error.map_or(Ok(()), Err)
     }
 }
 
 impl Drop for BuiltinRuntime {
     fn drop(&mut self) {
-        if self.mounted.is_empty() {
+        if self.mounted.is_empty() && self.loader.is_none() {
             return;
         }
         // 调用方在启动或装配期间取消时，产品仍负责显式收回自己挂载的 Fiber。
         // 实例锁跟随清理任务，旧宿主完全退出前不能由另一服务接管数据目录。
         let mounted = std::mem::take(&mut self.mounted);
+        let loader = self.loader.take();
         let instance_lock = self.instance_lock.take();
         self.executor.spawn(async move {
             let _guard = instance_lock;
-            for (id, handle) in mounted.into_iter().rev() {
+            for (id, saved) in mounted.into_iter().rev() {
+                let handle = loader
+                    .as_ref()
+                    .and_then(|loader| loader.fiber(id.as_str()))
+                    .map(Arc::new)
+                    .unwrap_or(saved);
                 match handle.dispose().await {
                     Ok(report) if !report.cleanup_failures.is_empty() => {
                         tracing::warn!(
@@ -192,12 +240,20 @@ impl Drop for BuiltinRuntime {
                     Ok(_) => {}
                 }
             }
+            if let Some(loader) = loader {
+                if let Err(error) = loader.close().await {
+                    tracing::warn!(%error, "plugin Loader cleanup incomplete");
+                }
+            }
         });
     }
 }
 
 #[derive(Clone)]
-pub struct BuiltinRuntimeObserver(Arc<[Arc<FiberHandle>]>);
+pub struct BuiltinRuntimeObserver {
+    mounted: Arc<[(PluginId, Arc<FiberHandle>)]>,
+    live: Option<cordis_plugin_sdk::loader::LiveLoader>,
+}
 
 pub use core_contracts::runtime_diagnostics::CoreFiberHealth as BuiltinRuntimeHealth;
 
@@ -208,7 +264,9 @@ mod tests;
 impl BuiltinRuntimeObserver {
     pub fn snapshot(&self) -> BuiltinRuntimeHealth {
         let mut health = BuiltinRuntimeHealth::default();
-        for handle in self.0.iter() {
+        for (id, saved) in self.mounted.iter() {
+            let current = self.live.as_ref().and_then(|live| live.fiber(id.as_str()));
+            let handle = current.as_ref().unwrap_or(saved.as_ref());
             match handle.state().state {
                 FiberState::Active => health.active_fibers += 1,
                 FiberState::Pending => health.pending_fibers += 1,

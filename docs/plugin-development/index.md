@@ -34,6 +34,7 @@ cargo test --locked -p codeagent-plugin-tutorial -p codeagent-tutorial-greet-too
 | [09 · 打包与发布](09-publish.md) | 生成待签数据、校验签名包并离线安装 |
 | [10 · 参考与排查](10-reference.md) | 按问题定位源码和测试 |
 | [附录 · Cordis 教程第七章：接入工具目录](cordis-tutorial-tools.md) | 把 Cordis 的服务调用方式接到本仓的 `ToolCatalog`，并验证卸载 |
+| [附录 · Core 原生插件装配](native-loader.md) | 理解内置插件的 Loader 管理、可信 DLL 入口与更新边界 |
 | [附录 · 第三方 Worker／Wasm](external-plugins.md) | 从外部运行时的宿主契约开始开发 |
 
 ## 示例模块

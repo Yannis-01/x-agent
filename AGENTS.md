@@ -1,5 +1,16 @@
 # CodeAgent 代码规则
 
+## 提交与 Pull Request
+
+- 创建 PR 时，使用目标仓库默认分支上的 [PR 描述模板](.gitcode/PULL_REQUEST_TEMPLATE.md)，保留小节和字段，并根据实际改动填写验证结果。通过 GitCode API 创建 PR 时，将填写后的模板作为 `body` 提交。
+- 提交信息按 [commit message 模板](.gitmessage) 填写。「自测与验证」中的六个字段（含「验证截图」）各占一行，字段名前保留字面星号 `*`。本地 `commit-msg` 使用与上游 GitCode 一致的格式规则。在仓库根目录运行以下命令启用钩子和模板，已有自定义钩子目录时可在现有的 `commit-msg` 中调用 `scripts/check_commit_message.py`。
+
+  ```sh
+  git config --local core.hooksPath .githooks
+  git config --local core.commentChar ";"
+  git config --local commit.template .gitmessage
+  ```
+
 ## 任务收尾与持久化内容清理
 
 - 每项任务完成前都必须审查本任务及其涉及范围内的持久化内容是否仍需保留，包括仅修改规则或文档的任务。审查对象包括过期或重复的测试与夹具、临时脚本、测试输出、快照、报告、缓存、备份及被替代的文档。

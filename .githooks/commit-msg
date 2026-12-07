@@ -1,0 +1,12 @@
+#!/bin/sh
+set -eu
+
+if python3 --version >/dev/null 2>&1; then
+    exec python3 -B scripts/check_commit_message.py "$1"
+fi
+if python --version >/dev/null 2>&1; then
+    exec python -B scripts/check_commit_message.py "$1"
+fi
+
+echo "Python 3 is required for the commit-msg hook." >&2
+exit 1

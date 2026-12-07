@@ -3,7 +3,6 @@
 //! 审批插件的询问处理，最后回到工具执行；这里不替换链路上的任何一环。
 use super::permission_evaluate::scope;
 use codeagent_plugin_configuration_and_feature_flags::SettingsPlugin;
-use codeagent_plugin_configuration_and_feature_flags::settings::{SettingsEngine, SettingsPaths};
 use codeagent_plugin_fs::{FileSystemConfig, FileSystemPlugin};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
@@ -557,15 +556,8 @@ impl Chain {
         };
 
         // 真实的配置插件：“始终允许”写入的规则落在这里的配置文件里。
-        let user_dir = settings_root.join("user");
-        std::fs::create_dir_all(&user_dir).unwrap();
-        std::fs::write(user_dir.join("settings.json"), r#"{"permissions":{}}"#).unwrap();
-        let engine = Arc::new(SettingsEngine::new(SettingsPaths {
-            home_dir: settings_root.clone(),
-            user_dir,
-            additional_dir: None,
-        }));
-        root.spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        let paths = super::settings::write_user_settings(&settings_root, r#"{"permissions":{}}"#);
+        root.spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
             .await
             .unwrap();
 

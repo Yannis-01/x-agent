@@ -49,6 +49,14 @@ impl FileTarget {
     pub fn path(&self) -> &Path {
         &self.physical
     }
+    /// A generated sibling must never replace another file through a symlink.
+    pub(in crate::settings) fn generated(root: &Path, name: &str) -> Result<Self, SettingsError> {
+        let target = Self::resolve(root, Path::new(name))?;
+        if target.path() != canonical_if_missing(root)?.join(name) {
+            return Err(invalid("generated settings file points to another path"));
+        }
+        Ok(target)
+    }
     pub(super) fn name(&self) -> &OsStr {
         self.physical.file_name().expect("validated filename")
     }

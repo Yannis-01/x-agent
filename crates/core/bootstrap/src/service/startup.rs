@@ -20,10 +20,7 @@ use crate::{
         },
     },
 };
-use codeagent_plugin_configuration_and_feature_flags::{
-    Profile, SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
-};
+use codeagent_plugin_configuration_and_feature_flags::{Profile, SettingsPlugin};
 use codeagent_plugin_extension_management::TrustedKeyRing;
 use codeagent_plugin_hook_management::{CodeAgentHooksConfig, CodeAgentHooksPlugin};
 use codeagent_plugin_sdk_integration::plugin::sdk_http_adapter::{
@@ -373,6 +370,7 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
+            super::builtin_runtime::initialize(&mut runtime, &service_data_dir).await?;
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
             runtime
                 .mount_handle(
@@ -469,12 +467,8 @@ impl LocalService {
                 runtime_plugins::retire(&mut runtime, &mut state).await?;
                 state.disable_policy();
             } else {
-                let paths = SettingsPaths::from_env().map_err(io::Error::other)?;
                 runtime
-                    .mount_service::<_, SettingsProvider>(
-                        SettingsPlugin,
-                        Arc::new(SettingsEngine::new(paths)),
-                    )
+                    .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
                     .await?;
                 let telemetry = runtime
                     .mount_service::<_, ToolTelemetryService>(

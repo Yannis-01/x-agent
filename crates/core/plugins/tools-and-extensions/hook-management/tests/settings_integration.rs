@@ -1,8 +1,5 @@
 mod support;
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
-};
+use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use configuration_and_feature_flags_contracts::{
     services::SettingsProvider,
     services::settings_events::{ChangeOrigin, ChangeTarget, ConfigChanged, SettingsChange},
@@ -52,15 +49,15 @@ impl Fixture {
         ] {
             std::fs::write(file, hooks(id).to_string()).unwrap();
         }
-        let engine = Arc::new(SettingsEngine::new(SettingsPaths {
+        let paths = SettingsPaths {
             home_dir: temp.path().into(),
             user_dir: user.clone(),
             additional_dir: Some(additional),
-        }));
+        };
         let runtime = Runtime::new(tokio::runtime::Handle::current());
         let settings = runtime
             .context()
-            .plugin(SettingsPlugin, engine)
+            .plugin(SettingsPlugin, Some(paths))
             .await
             .unwrap();
         Self {
