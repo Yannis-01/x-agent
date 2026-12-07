@@ -257,11 +257,16 @@ impl Fixture {
 }
 
 fn request_context() -> AttachmentContext {
+    attachment_context(200_000)
+}
+
+/// 一个与真实模型相当的上下文窗口。
+fn attachment_context(context_window: u64) -> AttachmentContext {
     AttachmentContext {
         session_id: SessionId::from("extension-context-test"),
         collect_type: CollectType::TurnStart,
         messages: Vec::new(),
-        context_window: 0,
+        context_window,
         model: ModelRef {
             provider_id: "test".into(),
             model_id: "test-model".into(),

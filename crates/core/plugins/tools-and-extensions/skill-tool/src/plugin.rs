@@ -10,7 +10,7 @@
 //! 句柄随之 drop，工具即被注销——与 skill-management 持有斜杠命令注册的
 //! 方式相同。
 
-use crate::{SkillTool, Sources};
+use crate::{SkillSearchTool, SkillTool, Sources};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::{
@@ -91,14 +91,14 @@ impl cordis_plugin_sdk::Plugin for SkillToolPlugin {
                 .map(|arc| (*arc).clone()),
         };
 
-        let registration = register(&runtime, config, sources)?;
+        let registrations = register(&runtime, config, sources)?;
 
         // 句柄归与 fiber 同寿命的任务所有；取消时 drop 即注销。
         let cancellation = context.cancellation();
         context
             .spawn_task(async move {
                 cancellation.cancelled().await;
-                drop(registration);
+                drop(registrations);
             })
             .map_err(io::Error::other)?;
         Ok(())
@@ -110,10 +110,33 @@ pub fn register(
     runtime: &ToolRuntimeService,
     config: &SkillToolConfig,
     sources: Sources,
-) -> Result<tool_execution_contracts::ToolRegistration, io::Error> {
-    let tool = Arc::new(SkillTool::new(sources));
+) -> Result<Vec<tool_execution_contracts::ToolRegistration>, io::Error> {
+    let mut registrations = Vec::new();
+    let tool = Arc::new(SkillTool::new(sources.clone()));
     let (name, description, schema) = tool.schema();
     let definition = build_definition(name, description, schema, tool).map_err(io::Error::other)?;
+    registrations.push(register_definition(runtime, config, definition)?);
+    // 技能搜索启用时再注册 `skill_search`。此时上下文里没有技能清单，
+    // 模型通过它按需发现技能和命令；两种方式互斥。
+    if sources
+        .skills
+        .as_ref()
+        .is_some_and(|skills| skills.skill_search_enabled())
+    {
+        let tool = Arc::new(SkillSearchTool::new(sources));
+        let (name, description, schema) = tool.schema();
+        let definition =
+            build_search_definition(name, description, schema, tool).map_err(io::Error::other)?;
+        registrations.push(register_definition(runtime, config, definition)?);
+    }
+    Ok(registrations)
+}
+
+fn register_definition(
+    runtime: &ToolRuntimeService,
+    config: &SkillToolConfig,
+    definition: ToolDefinition,
+) -> Result<tool_execution_contracts::ToolRegistration, io::Error> {
     let source = ToolSourceId::new(TOOL_SOURCE).map_err(io::Error::other)?;
     let options = ToolRegistrationOptions::new(config.owner.clone(), source);
     runtime
@@ -142,11 +165,10 @@ pub fn build_definition(
     schema: serde_json::Value,
     tool: Arc<SkillTool>,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
-    let captured = tool.clone();
     // 执行器只产出原始输出；如何变成最终结果由同属一次注册的描述符决定。
     let executor: tool_execution_contracts::ToolExecutor =
         Arc::new(move |execution: ToolExecution| {
-            let tool = captured.clone();
+            let tool = tool.clone();
             Box::pin(async move {
                 let arguments = execution.prepared().effective_arguments();
                 match tool.execute(arguments) {
@@ -157,6 +179,39 @@ pub fn build_definition(
                 }
             })
         });
+    finish_definition(name, description, schema, executor)
+}
+
+/// 为 `skill_search` 构造工具定义，与 `Skill` 走同样的输出和执行方式。
+pub fn build_search_definition(
+    name: String,
+    description: String,
+    schema: serde_json::Value,
+    tool: Arc<SkillSearchTool>,
+) -> Result<ToolDefinition, ToolRuntimeError> {
+    let executor: tool_execution_contracts::ToolExecutor =
+        Arc::new(move |execution: ToolExecution| {
+            let tool = tool.clone();
+            Box::pin(async move {
+                let arguments = execution.prepared().effective_arguments();
+                match tool.execute(arguments) {
+                    Ok(body) => Ok(ToolBodyOutput::Produced(ToolRawOutput::new(
+                        serde_json::json!({ "content": body }),
+                    ))),
+                    Err(error) => Err(error),
+                }
+            })
+        });
+    finish_definition(name, description, schema, executor)
+}
+
+/// 把执行器、输出描述符和“只读”的副作用声明组装成工具定义。
+fn finish_definition(
+    name: String,
+    description: String,
+    schema: serde_json::Value,
+    executor: tool_execution_contracts::ToolExecutor,
+) -> Result<ToolDefinition, ToolRuntimeError> {
     let definition = ToolDefinition::new(
         ToolName::new(name)?,
         description,

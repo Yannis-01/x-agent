@@ -6,8 +6,9 @@
 mod plugin;
 
 pub use plugin::{
-    Activation, Entry, ExtensionContextPlugin, Factory, SECTION_NAME, collect, collect_registered,
-    render,
+    Activation, Entry, ExtensionContextPlugin, Factory, MAX_LISTING_DESC_CHARS,
+    MIN_LISTING_DESC_CHARS, SECTION_NAME, SKILL_BUDGET_CONTEXT_PERCENT, apply_budget, collect,
+    describe, render, total_budget_chars,
 };
 
 mod descriptor;

@@ -1,7 +1,10 @@
 //! 文件型技能目录的 Cordis 适配器。
 
 use crate::{SkillCatalog, SkillConfig};
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use configuration_and_feature_flags_contracts::services::{ConfigChanged, SettingsChange};
+use cordis_plugin_sdk::{
+    CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
+};
 use skill_command_contracts::ExtensionError;
 use std::{convert::Infallible, sync::Arc, time::Duration};
 
@@ -25,10 +28,13 @@ impl Plugin for SkillPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 斜杠命令注册表是可选依赖：挂载时本插件
-        // 贡献 `/<skillname>` 命令；未挂载时目录仍然
-        // 正常工作，不会被阻塞。
-        InjectSpec::none().optional::<skill_command_contracts::SlashCommandRegistryService>()
+        // 斜杠命令注册表和配置模块都是可选依赖：注册表挂载时本插件贡献
+        // `/<skillname>` 命令；配置模块挂载时从中读取技能的配置项。未挂载时
+        // 目录仍然正常工作，不会被阻塞。
+        InjectSpec::none()
+            .optional::<skill_command_contracts::SlashCommandRegistryService>()
+            .optional::<configuration_and_feature_flags_contracts::services::ConfigSchemaRegistry>()
+            .optional::<configuration_and_feature_flags_contracts::services::SettingsProvider>()
     }
 
     async fn apply(
@@ -42,6 +48,25 @@ impl Plugin for SkillPlugin {
         context
             .provide(catalog.clone())
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+
+        // 配置模块挂载时，登记技能模块使用的配置项并读取它们：可见性覆盖、
+        // 额外的技能目录、清单的预算比例和技能搜索的开关。配置变化后重新读取。
+        if let Some(provider) = self.apply_settings(&context, &catalog).await {
+            let listener_catalog = catalog.clone();
+            context
+                .on::<ConfigChanged>(
+                    Listener::observer(move |_, _change: SettingsChange| {
+                        let provider = provider.clone();
+                        let catalog = listener_catalog.clone();
+                        async move {
+                            refresh_settings(&provider, &catalog).await;
+                            Ok::<(), CallbackError>(())
+                        }
+                    })
+                    .options(ListenerOptions::global()),
+                )
+                .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+        }
 
         // 先为“退役目录”的任务留一份目录句柄：下面的轮询任务会取得 `catalog`
         // 的所有权，之后就不能再从这里复制了。
@@ -77,8 +102,8 @@ impl Plugin for SkillPlugin {
                 })
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
         }
-        // 退役目录：撤销它改写启停状态的资格。目录的句柄可能仍被调用方持有，
-        // 它的内存里是一份旧的禁用集合，仍允许写入的话会覆盖新一代目录已经
+        // 退役目录：撤销它改写状态的资格。目录的句柄可能仍被调用方持有，
+        // 它的内存里是一份旧的状态，仍允许写入的话会覆盖新一代目录已经
         // 写入状态文件的状态。这一步不依赖斜杠注册表是否存在。
         let cancellation = context.cancellation();
         context
@@ -88,6 +113,56 @@ impl Plugin for SkillPlugin {
             })
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
         Ok(())
+    }
+}
+
+impl SkillPlugin {
+    /// 读取配置并应用到目录。配置模块没有挂载，或者读取失败时，目录按默认
+    /// 设置工作；读取失败会记录一条日志。返回配置读取服务，供调用方监听
+    /// 配置变化。
+    async fn apply_settings(
+        &self,
+        context: &PluginRunContext,
+        catalog: &Arc<skill_command_contracts::SkillCatalogService>,
+    ) -> Option<configuration_and_feature_flags_contracts::services::SettingsProvider> {
+        use configuration_and_feature_flags_contracts::services::{
+            ConfigSchemaRegistry, SettingsProvider,
+        };
+        if let Ok(registry) = context.service_snapshot::<ConfigSchemaRegistry>() {
+            crate::settings::register_fields(&registry);
+        }
+        let provider = context
+            .service_snapshot::<SettingsProvider>()
+            .ok()
+            .map(|provider| (*provider).clone())?;
+        match crate::settings::read_skill_settings(&provider, None).await {
+            Ok(settings) => {
+                if let Err(error) = catalog.apply_settings(&settings) {
+                    tracing::warn!(error = %error, "skill settings could not be applied");
+                }
+            }
+            Err(error) => {
+                tracing::warn!(error = %error, "skill settings could not be read");
+            }
+        }
+        Some(provider)
+    }
+}
+
+/// 配置变化后重新读取技能的设置并应用到目录。
+async fn refresh_settings(
+    provider: &configuration_and_feature_flags_contracts::services::SettingsProvider,
+    catalog: &Arc<skill_command_contracts::SkillCatalogService>,
+) {
+    match crate::settings::read_skill_settings(provider, None).await {
+        Ok(settings) => {
+            if let Err(error) = catalog.apply_settings(&settings) {
+                tracing::warn!(error = %error, "skill settings could not be applied");
+            }
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "skill settings could not be read");
+        }
     }
 }
 

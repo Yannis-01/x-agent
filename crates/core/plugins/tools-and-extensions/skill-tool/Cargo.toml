@@ -11,6 +11,7 @@ plugin_id = "skill_tool"
 logical_plugins = ["skill_tool"]
 
 [dependencies]
+codeagent-extension-assets = { path = "../../../../common/extension-assets" }
 core-contracts = { workspace = true }
 skill-command-contracts = { workspace = true }
 tool-execution-contracts = { workspace = true }

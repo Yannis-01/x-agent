@@ -55,6 +55,7 @@ async fn mount() -> Fixture {
                 SkillConfig {
                     user_root: user.path().to_owned(),
                     project_root: project.path().to_owned(),
+                    additional_root: None,
                     state_path: Some(state.path().join("skills.json")),
                     max_file_bytes: 64 * 1024,
                 },
@@ -138,7 +139,7 @@ async fn list_finds_bundles_and_flat_files_in_both_roots_sorted_by_name() {
     assert_eq!(by("quick-note").description, "flat quick-note");
     assert!(by("safe-edit").path.ends_with("safe-edit/SKILL.md"));
     assert!(by("quick-note").path.ends_with("quick-note.md"));
-    assert!(by("safe-edit").enabled);
+    assert!(by("safe-edit").enabled());
 }
 
 #[tokio::test]
@@ -231,7 +232,7 @@ async fn disable_and_enable_round_trip_persists_to_disk() {
     write_bundle(f.user.path(), "toggle", "Body.", "");
 
     let disabled = f.catalog.set_enabled("toggle", false).unwrap();
-    assert!(!disabled.enabled);
+    assert!(!disabled.enabled());
     assert!(!names_enabled(&f.catalog)[0].1);
     assert!(matches!(
         f.catalog.load("toggle"),
@@ -239,15 +240,15 @@ async fn disable_and_enable_round_trip_persists_to_disk() {
     ));
     assert_eq!(
         fs::read_to_string(f.state.path().join("skills.json")).unwrap(),
-        "{\"version\":1,\"disabled\":[\"toggle\"]}"
+        "{\"version\":2,\"states\":{\"toggle\":\"off\"}}"
     );
 
     let enabled = f.catalog.set_enabled("toggle", true).unwrap();
-    assert!(enabled.enabled);
+    assert!(enabled.enabled());
     assert_eq!(f.catalog.load("toggle").unwrap(), "Body.");
     assert_eq!(
         fs::read_to_string(f.state.path().join("skills.json")).unwrap(),
-        "{\"version\":1,\"disabled\":[]}"
+        "{\"version\":2,\"states\":{}}"
     );
 }
 
@@ -256,7 +257,10 @@ fn names_enabled(catalog: &SkillCatalogService) -> Vec<(String, bool)> {
         .list()
         .unwrap()
         .into_iter()
-        .map(|s| (s.name, s.enabled))
+        .map(|s| {
+            let enabled = s.enabled();
+            (s.name, enabled)
+        })
         .collect()
 }
 
@@ -292,7 +296,7 @@ async fn the_state_file_is_replaced_in_place_and_never_disappears() {
         );
         let parsed: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(&state).unwrap()).unwrap();
-        assert_eq!(parsed["version"], 1);
+        assert_eq!(parsed["version"], 2);
         assert!(
             !f.state.path().join("skills.json.tmp").exists(),
             "temporary file left behind"
@@ -305,6 +309,7 @@ async fn the_state_file_is_replaced_in_place_and_never_disappears() {
         SkillCatalog::load(&SkillConfig {
             user_root: f.user.path().to_owned(),
             project_root: f.project.path().to_owned(),
+            additional_root: None,
             state_path: Some(state.clone()),
             max_file_bytes: 64 * 1024,
         })
@@ -314,7 +319,7 @@ async fn the_state_file_is_replaced_in_place_and_never_disappears() {
         .list()
         .unwrap()
         .into_iter()
-        .map(|s| s.enabled)
+        .map(|s| s.enabled())
         .collect();
     assert_eq!(enabled, vec![false, false, false]);
 
@@ -323,7 +328,7 @@ async fn the_state_file_is_replaced_in_place_and_never_disappears() {
     assert!(state.is_file());
     assert_eq!(
         fs::read_to_string(&state).unwrap(),
-        "{\"version\":1,\"disabled\":[\"a\",\"c\"]}"
+        "{\"version\":2,\"states\":{\"a\":\"off\",\"c\":\"off\"}}"
     );
 }
 
@@ -442,6 +447,6 @@ async fn catalog_can_be_constructed_without_a_state_file() {
     );
     assert_eq!(catalog.list().unwrap()[0].name, "a");
     // 没有状态文件时，切换仅在内存中生效，但仍会成功。
-    assert!(!catalog.set_enabled("a", false).unwrap().enabled);
-    assert!(!catalog.list().unwrap()[0].enabled);
+    assert!(!catalog.set_enabled("a", false).unwrap().enabled());
+    assert!(!catalog.list().unwrap()[0].enabled());
 }

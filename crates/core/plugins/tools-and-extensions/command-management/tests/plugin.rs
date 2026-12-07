@@ -29,6 +29,7 @@ fn write_command(root: &Path, relative: &str, body: &str) {
 
 fn slash_context() -> SlashCommandContext<'static> {
     SlashCommandContext {
+        directory: None,
         session_id: Some("session-1"),
         cancellation: CancellationToken::default(),
     }
@@ -138,6 +139,7 @@ impl CommandProvider for StaticCommandProvider {
             description: "from another provider".into(),
             scope: ExtensionScope::User,
             path: "virtual".into(),
+            fields: Default::default(),
         }])
     }
 
@@ -148,6 +150,7 @@ impl CommandProvider for StaticCommandProvider {
         Ok(CommandDefinition {
             summary: self.list()?.remove(0),
             content: "Virtual body".into(),
+            directory: Default::default(),
         })
     }
 }

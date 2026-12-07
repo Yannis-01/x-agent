@@ -77,6 +77,7 @@ async fn sync_registers_new_and_unregisters_removed_skills() {
         .dispatch_line(
             "/second",
             &SlashCommandContext {
+                directory: None,
                 session_id: None,
                 cancellation: CancellationToken::default(),
             },

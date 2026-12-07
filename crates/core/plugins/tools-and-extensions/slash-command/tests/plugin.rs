@@ -25,6 +25,7 @@ impl SlashCommandHandler for Echo {
 
 fn context() -> SlashCommandContext<'static> {
     SlashCommandContext {
+        directory: None,
         session_id: Some("session-1"),
         cancellation: CancellationToken::default(),
     }

@@ -1,15 +1,16 @@
 //! 每个技能的 `/` 调用，与目录保持同步。
 //!
-//! 每个发现的技能都在共享的斜杠注册表中注册为 `/<skillname>`。
-//! 调用它会将技能正文作为用户 Turn 提交。基于轮询的
-//! 同步器注册新技能、注销被删除的技能，使命令面
+//! 每个用户可以调用的已启用技能都在共享的斜杠注册表中注册为 `/<skillname>`。
+//! 调用它会将技能正文渲染后作为用户 Turn 提交：正文中的参数占位符和内置
+//! 变量在这里替换。基于轮询的同步器注册新技能、注销被删除的技能，使命令面
 //! 无需重启即可跟随文件变化。
 
 use skill_command_contracts::{
-    SkillCatalogService, SlashCommandRegistration, SlashCommandRegistryService,
+    Caller, SkillCatalogService, SlashCommandRegistration, SlashCommandRegistryService,
 };
 use skill_command_contracts::{
-    SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult, command_input,
+    Rendering, SESSION_ID_VARIABLE, SKILL_DIR_VARIABLE, SlashCommandContext, SlashCommandError,
+    SlashCommandHandler, SlashCommandResult, render, split_arguments,
 };
 use std::{
     future::Future,
@@ -26,15 +27,55 @@ impl SlashCommandHandler for SkillInvocation {
     fn execute<'a>(
         &'a self,
         raw_args: &'a str,
-        _context: &'a SlashCommandContext<'a>,
+        context: &'a SlashCommandContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let body = self.catalog.load(&self.name).map_err(|error| {
-                SlashCommandError::Failed(self.name.to_string(), error.to_string())
-            })?;
-            // 用户在 `/名称` 之后输入的内容是这次调用的参数，要随正文一起提交。
-            Ok(SlashCommandResult::Submit(command_input(&body, raw_args)))
+            // 用户调用：状态为 `off` 的技能，以及文件头关闭了用户调用的技能，
+            // 都在这里被拒绝。
+            let definition = self
+                .catalog
+                .load_for(&self.name, Caller::User, context.directory)
+                .map_err(|error| {
+                    if error.is_not_invocable() {
+                        SlashCommandError::NotInvocable(self.name.to_string())
+                    } else {
+                        SlashCommandError::Failed(self.name.to_string(), error.to_string())
+                    }
+                })?;
+            // 记下这次使用：用户显式调用了这个技能。
+            codeagent_extension_assets::usage::record_usage(
+                &codeagent_extension_assets::usage::UsageRecord::now(
+                    &self.name,
+                    &definition.directory,
+                    &std::env::current_dir().unwrap_or_default(),
+                    codeagent_extension_assets::usage::UsageKind::Active,
+                ),
+            );
+            // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
+            // `disallowed-tools`、`model`、`effort`、`context`、`agent`、`hooks`、`shell`
+            // 已经解析，但要让它们生效，需要权限、对话运行时、子代理、钩子和命令执行
+            // 模块提供对应的能力。清单见 `codeagent_extension_assets::policy` 的说明。
+            // 等它们提供后，在提交之前应用这些字段：临时放宽或收紧工具规则，覆盖本轮
+            // 的模型，或者在分叉的子代理中运行。
+            let arguments = split_arguments(raw_args);
+            let skill_directory = definition.directory.to_string_lossy().replace('\\', "/");
+            let mut variables = vec![(SKILL_DIR_VARIABLE, skill_directory.as_str())];
+            if let Some(session_id) = context.session_id {
+                variables.push((SESSION_ID_VARIABLE, session_id));
+            }
+            // 用户在 `/名称` 之后输入的内容是这次调用的参数：正文用占位符
+            // 引用它们；正文没有任何占位符时，它们被附在正文之后。
+            let content = render(
+                &definition.content,
+                &Rendering {
+                    declared: &definition.summary.fields.policy.arguments,
+                    arguments: &arguments,
+                    raw_arguments: raw_args,
+                    variables: &variables,
+                },
+            );
+            Ok(SlashCommandResult::Submit(content))
         })
     }
 }
@@ -57,8 +98,9 @@ impl SkillSlashSync {
     /// 单独调用 `get()`（文件型 Provider 的 `get()` 每次都会重新扫描并解析整个
     /// 根目录）。快照由调用方在阻塞线程池上取得，见 [`Self::snapshot`]。
     ///
-    /// 只登记**已启用**的技能：禁用的技能从注册表移除，重新启用时再登记。
-    /// 否则注册表会继续把禁用的技能列为可调用项，而执行路径会拒绝它。
+    /// 只登记**用户可以调用**的技能：状态不允许用户调用（`off`）的技能，以及
+    /// 文件头用 `user-invocable: false` 关闭了用户调用的技能，都不登记。
+    /// 否则注册表会把它们列为可调用项，而执行路径会拒绝。
     pub fn sync(
         &self,
         registry: &SlashCommandRegistryService,
@@ -67,17 +109,17 @@ impl SkillSlashSync {
     ) {
         let mut skills: Vec<_> = skills
             .into_iter()
-            .filter(|skill| skill.enabled)
+            .filter(|skill| skill.invocable_by_user())
             .map(|skill| (skill.name, skill.description))
             .collect();
         skills.sort_by(|left, right| left.0.cmp(&right.0));
         let Ok(mut registered) = self.registered.lock() else {
             return;
         };
-        // 注销已消失或已禁用的技能对应的命令。
+        // 注销已消失或已不能调用的技能对应的命令。
         registered
             .retain(|registration| skills.iter().any(|(name, _)| name == registration.name()));
-        // 为新启用的技能注册命令；描述已经变化的技能原地更新描述。
+        // 为新出现的技能注册命令；描述已经变化的技能原地更新描述。
         for (name, description) in &skills {
             // 描述随资产变化（编辑了 frontmatter，或项目级同名技能覆盖了
             // 用户级的）。只按名称去重会让注册表一直保留第一次注册时的

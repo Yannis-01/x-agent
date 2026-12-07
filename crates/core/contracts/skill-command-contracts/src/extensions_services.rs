@@ -1,13 +1,19 @@
 //! 文件型技能与提示词命令的 Cordis Service 槽。
 //!
-//! 这些槽只暴露目录/查找操作。文件系统发现、启用/禁用状态和解析
-//! 都留在拥有它们的扩展插件内部。
+//! 这些槽暴露目录、查找、状态和加载操作。文件系统发现和解析都留在拥有
+//! 它们的扩展插件内部。
+//!
+//! 带工作目录的方法以 `_at` 结尾，或者带有 `directory` 参数。项目级的资产
+//! 随工作目录变化，调用方把请求对应的工作目录传进来；`None` 表示进程的
+//! 当前工作目录。
 
 use crate::extensions::{
-    CommandDefinition, CommandProvider, CommandSummary, ExtensionError, ExtensionScope,
-    SkillDefinition, SkillProvider, SkillSummary,
+    Caller, CommandDefinition, CommandProvider, CommandSummary, ExtensionError, ExtensionScope,
+    SkillDefinition, SkillProvider, SkillState, SkillSummary,
 };
 use cordis_rs::Service;
+use std::collections::BTreeMap;
+use std::path::Path;
 use std::sync::Arc;
 
 /// Provider 注册后返回的稳定句柄。注册表从不复用 id，
@@ -51,14 +57,82 @@ impl Drop for CommandProviderRegistration {
     }
 }
 
+/// 插件携带的资产的名称：`插件名:资产名`。
+pub fn namespaced(namespace: &str, name: &str) -> String {
+    format!("{namespace}:{name}")
+}
+
+/// 与技能有关的配置项的取值，由配置模块读出后交给技能目录应用。
+#[derive(Clone, Debug, PartialEq)]
+pub struct SkillSettings {
+    /// 每个技能的可见性状态（`skillOverrides`），优先于状态文件中保存的状态。
+    pub overrides: BTreeMap<String, SkillState>,
+    /// 额外的技能目录（`skills.paths`），作为扩展配置目录这一层来源。
+    pub skill_paths: Vec<String>,
+    /// 清单中全部描述的总预算占上下文窗口的比例（`skillBudgetPercent`）。
+    pub budget_percent: f64,
+    /// 是否启用了技能搜索工具（`skillSearchEnabled`）。
+    pub search_enabled: bool,
+}
+
+impl Default for SkillSettings {
+    fn default() -> Self {
+        Self {
+            overrides: BTreeMap::new(),
+            skill_paths: Vec::new(),
+            budget_percent: 0.01,
+            search_enabled: false,
+        }
+    }
+}
+
+/// 检查调用方能否使用一个技能。状态和文件头的调用控制字段都在这里判断。
+pub fn check_invocable(summary: &SkillSummary, caller: Caller) -> Result<(), ExtensionError> {
+    check_skill(summary, caller)
+}
+
+/// 检查调用方能否使用一个技能。状态和文件头的调用控制字段都在这里判断。
+fn check_skill(summary: &SkillSummary, caller: Caller) -> Result<(), ExtensionError> {
+    let name = &summary.name;
+    if summary.state == SkillState::Off {
+        return Err(ExtensionError::Disabled(name.clone()));
+    }
+    let allowed = match caller {
+        Caller::User => summary.fields.policy.user_invocable,
+        Caller::Model => summary.state.callable_by_model(),
+    };
+    if !allowed {
+        return Err(ExtensionError::NotInvocable(name.clone(), caller.as_str()));
+    }
+    Ok(())
+}
+
+/// 检查调用方能否使用一个命令。
+fn check_command(summary: &CommandSummary, caller: Caller) -> Result<(), ExtensionError> {
+    let allowed = match caller {
+        Caller::User => summary.invocable_by_user(),
+        // `disable-model-invocation` 只把命令从清单中隐藏；显式从斜杠命令工具中
+        // 隐藏的命令对模型也不可用。
+        Caller::Model => !summary.fields.hide_from_slash_command_tool,
+    };
+    if !allowed {
+        return Err(ExtensionError::NotInvocable(
+            summary.name.clone(),
+            caller.as_str(),
+        ));
+    }
+    Ok(())
+}
+
 pub trait SkillCatalogBackend: Send + Sync + 'static {
+    /// 列出进程当前工作目录下可见的全部技能。
     fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError>;
     /// 按名称和来源作用域查找，不做同名裁决。
     ///
-    /// [`Self::get`] 返回的是同名裁决后的胜出者（`Project` 覆盖 `User`），
-    /// 所以无法用它定位被覆盖的那一个。需要精确指向某个作用域里的资产时
-    /// （例如删除）必须使用这个方法；该作用域里没有同名资产时返回 `NotFound`。
+    /// [`Self::get`] 返回的是同名裁决后的胜出者，所以无法用它定位被覆盖的
+    /// 那一个。需要精确指向某个作用域里的资产时（例如删除）必须使用这个
+    /// 方法；该作用域里没有同名资产时返回 `NotFound`。
     fn get_in_scope(
         &self,
         name: &str,
@@ -66,24 +140,101 @@ pub trait SkillCatalogBackend: Send + Sync + 'static {
     ) -> Result<SkillDefinition, ExtensionError>;
     /// 在指定的来源作用域里删除名为 `name` 的技能，返回是否真的删掉了东西。
     ///
-    /// 删除交给持有该资产的来源完成，由它使用磁盘上的原生路径。HTTP 层手里
-    /// 只有展示用的 `SkillSummary::path`，其中的分隔符已被统一成正斜杠，
-    /// 在 Unix 上拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
-    /// 与 [`Self::get_in_scope`] 一样不做同名裁决：该作用域里没有同名资产时
+    /// 删除交给持有该资产的来源完成，由它使用磁盘上的原生路径。与
+    /// [`Self::get_in_scope`] 一样不做同名裁决：该作用域里没有同名资产时
     /// 返回 `NotFound`，不会退而删除另一个作用域里的副本。
     fn remove_in_scope(&self, name: &str, scope: ExtensionScope) -> Result<bool, ExtensionError>;
     /// 返回供实际使用的正文；禁用的技能会被拒绝。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
+    /// 启用或禁用技能，等价于把状态设为 `On` 或 `Off`。
     fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError>;
+
+    /// 列出在给定工作目录下可见的全部技能。默认实现忽略目录。
+    fn list_at(&self, directory: Option<&Path>) -> Result<Vec<SkillSummary>, ExtensionError> {
+        let _ = directory;
+        self.list()
+    }
+    /// 在给定工作目录下查找技能。
+    fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        let _ = directory;
+        self.get(name)
+    }
+    /// 在给定工作目录下按名称和来源作用域查找。
+    fn get_in_scope_at(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+        directory: Option<&Path>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        let _ = directory;
+        self.get_in_scope(name, scope)
+    }
+    /// 在给定工作目录下按作用域删除。
+    fn remove_in_scope_at(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+        directory: Option<&Path>,
+    ) -> Result<bool, ExtensionError> {
+        let _ = directory;
+        self.remove_in_scope(name, scope)
+    }
+    /// 为调用方加载一个技能：先检查状态和文件头的调用控制字段，再返回定义。
+    /// 没有权限的调用方得到 [`ExtensionError::Disabled`] 或
+    /// [`ExtensionError::NotInvocable`]。
+    fn load_for(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        let definition = self.get_at(name, directory)?;
+        check_skill(&definition.summary, caller)?;
+        Ok(definition)
+    }
+    /// 设置技能的可见性状态。默认实现只区分 `Off` 和其他状态。
+    fn set_state(&self, name: &str, state: SkillState) -> Result<SkillSummary, ExtensionError> {
+        let mut summary = self.set_enabled(name, state != SkillState::Off)?;
+        summary.state = state;
+        Ok(summary)
+    }
+    /// 在给定工作目录下设置技能的可见性状态。默认实现忽略目录。
+    fn set_state_at(
+        &self,
+        name: &str,
+        state: SkillState,
+        directory: Option<&Path>,
+    ) -> Result<SkillSummary, ExtensionError> {
+        let _ = directory;
+        self.set_state(name, state)
+    }
     /// 接入另一个技能来源。调用方负责 Provider 的生命周期，应在自身的代次
     /// 清理中注销它。
     fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
-    /// 退役这份目录：之后它不再允许改写启停状态。
+    /// 清单中全部描述的总预算占上下文窗口的比例。默认 1%。
+    fn listing_budget_percent(&self) -> f64 {
+        0.01
+    }
+    /// 是否启用了技能搜索工具。启用后不向模型注入技能清单，模型按需搜索。
+    /// 技能搜索工具由技能模块提供；没有提供时这里是 `false`。
+    fn skill_search_enabled(&self) -> bool {
+        false
+    }
+    /// 应用与技能有关的配置。默认实现不做任何事情。
+    fn apply_settings(&self, settings: &SkillSettings) -> Result<(), ExtensionError> {
+        let _ = settings;
+        Ok(())
+    }
+    /// 退役这份目录：之后它不再允许改写状态。
     ///
     /// 发布目录的插件在退役时要调用它。目录的句柄可能仍被调用方持有，而它的
-    /// 内存里保留着一份旧的禁用集合；如果仍然允许它写入，就会把新一代目录
-    /// 已经写入状态文件的状态整份覆盖。读取不受影响。重复调用是安全的。
+    /// 内存里保留着一份旧的状态；如果仍然允许它写入，就会把新一代目录已经
+    /// 写入状态文件的状态整份覆盖。读取不受影响。重复调用是安全的。
     fn retire(&self);
 }
 
@@ -98,6 +249,11 @@ impl SkillCatalogService {
     /// 退役这份目录。见 [`SkillCatalogBackend::retire`]。
     pub fn retire(&self) {
         self.0.retire();
+    }
+
+    /// 这份服务背后的目录，供需要调用目录特有方法的所有者使用。
+    pub fn backend(&self) -> &Arc<dyn SkillCatalogBackend> {
+        &self.0
     }
 
     pub fn list(&self) -> Result<Vec<SkillSummary>, ExtensionError> {
@@ -132,8 +288,67 @@ impl SkillCatalogService {
         self.0.load(name)
     }
 
+    /// 为调用方加载一个技能。见 [`SkillCatalogBackend::load_for`]。
+    pub fn load_for(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        self.0.load_for(name, caller, directory)
+    }
+
+    /// 在给定工作目录下列出全部技能。
+    pub fn list_at(&self, directory: Option<&Path>) -> Result<Vec<SkillSummary>, ExtensionError> {
+        self.0.list_at(directory)
+    }
+
+    /// 在给定工作目录下查找技能。
+    pub fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        self.0.get_at(name, directory)
+    }
+
+    /// 在给定工作目录下按作用域查找技能。
+    pub fn get_in_scope_at(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+        directory: Option<&Path>,
+    ) -> Result<SkillDefinition, ExtensionError> {
+        self.0.get_in_scope_at(name, scope, directory)
+    }
+
+    /// 在给定工作目录下按作用域删除技能。
+    pub fn remove_in_scope_at(
+        &self,
+        name: &str,
+        scope: ExtensionScope,
+        directory: Option<&Path>,
+    ) -> Result<bool, ExtensionError> {
+        self.0.remove_in_scope_at(name, scope, directory)
+    }
+
     pub fn set_enabled(&self, name: &str, enabled: bool) -> Result<SkillSummary, ExtensionError> {
         self.0.set_enabled(name, enabled)
+    }
+
+    /// 设置技能的可见性状态。
+    pub fn set_state(&self, name: &str, state: SkillState) -> Result<SkillSummary, ExtensionError> {
+        self.0.set_state(name, state)
+    }
+
+    /// 在给定工作目录下设置技能的可见性状态。
+    pub fn set_state_at(
+        &self,
+        name: &str,
+        state: SkillState,
+        directory: Option<&Path>,
+    ) -> Result<SkillSummary, ExtensionError> {
+        self.0.set_state_at(name, state, directory)
     }
 
     pub fn register_provider(&self, provider: Arc<dyn SkillProvider>) -> SkillProviderRegistration {
@@ -147,6 +362,21 @@ impl SkillCatalogService {
     pub fn unregister_provider(&self, id: ExtensionProviderId) {
         self.0.unregister_provider(id);
     }
+
+    /// 清单中全部描述的总预算占上下文窗口的比例。
+    pub fn listing_budget_percent(&self) -> f64 {
+        self.0.listing_budget_percent()
+    }
+
+    /// 是否启用了技能搜索工具。
+    pub fn skill_search_enabled(&self) -> bool {
+        self.0.skill_search_enabled()
+    }
+
+    /// 应用与技能有关的配置。见 [`SkillCatalogBackend::apply_settings`]。
+    pub fn apply_settings(&self, settings: &SkillSettings) -> Result<(), ExtensionError> {
+        self.0.apply_settings(settings)
+    }
 }
 
 impl Service for SkillCatalogService {
@@ -154,17 +384,52 @@ impl Service for SkillCatalogService {
 }
 
 pub trait CommandCatalogBackend: Send + Sync + 'static {
+    /// 列出进程当前工作目录下的全部命令。
     fn list(&self) -> Result<Vec<CommandSummary>, ExtensionError>;
     fn get(&self, name: &str) -> Result<CommandDefinition, ExtensionError>;
     /// 返回供实际使用的正文。
     fn load(&self, name: &str) -> Result<String, ExtensionError>;
     /// 删除名为 `name` 的命令，返回是否真的删掉了东西。
     ///
-    /// 删除交给持有该资产的来源完成，由它使用磁盘上的原生路径。HTTP 层手里
-    /// 只有展示用的 `CommandSummary::path`，其中的分隔符已被统一成正斜杠，
-    /// 在 Unix 上拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
-    /// 没有同名资产时返回 `NotFound`。
+    /// 删除交给持有该资产的来源完成，由它使用磁盘上的原生路径。没有同名
+    /// 资产时返回 `NotFound`。
     fn remove(&self, name: &str) -> Result<bool, ExtensionError>;
+
+    /// 列出在给定工作目录下可见的全部命令。默认实现忽略目录。
+    fn list_at(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
+        let _ = directory;
+        self.list()
+    }
+    /// 在给定工作目录下查找命令。
+    fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        let _ = directory;
+        self.get(name)
+    }
+    /// 在给定工作目录下删除命令；给出作用域时只在该作用域里查找。
+    fn remove_at(
+        &self,
+        name: &str,
+        scope: Option<ExtensionScope>,
+        directory: Option<&Path>,
+    ) -> Result<bool, ExtensionError> {
+        let _ = (scope, directory);
+        self.remove(name)
+    }
+    /// 为调用方加载一个命令：先检查文件头的调用控制字段，再返回定义。
+    fn load_for(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        let definition = self.get_at(name, directory)?;
+        check_command(&definition.summary, caller)?;
+        Ok(definition)
+    }
     /// 接入另一个命令来源。注册顺序即优先级。
     fn register_provider(&self, provider: Arc<dyn CommandProvider>) -> ExtensionProviderId;
     fn unregister_provider(&self, id: ExtensionProviderId);
@@ -204,6 +469,40 @@ impl CommandCatalogService {
     /// 删除命令，返回是否真的删掉了东西。见 [`CommandCatalogBackend::remove`]。
     pub fn remove(&self, name: &str) -> Result<bool, ExtensionError> {
         self.0.remove(name)
+    }
+
+    /// 在给定工作目录下列出全部命令。
+    pub fn list_at(&self, directory: Option<&Path>) -> Result<Vec<CommandSummary>, ExtensionError> {
+        self.0.list_at(directory)
+    }
+
+    /// 在给定工作目录下查找命令。
+    pub fn get_at(
+        &self,
+        name: &str,
+        directory: Option<&Path>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        self.0.get_at(name, directory)
+    }
+
+    /// 在给定工作目录下删除命令；给出作用域时只在该作用域里查找。
+    pub fn remove_at(
+        &self,
+        name: &str,
+        scope: Option<ExtensionScope>,
+        directory: Option<&Path>,
+    ) -> Result<bool, ExtensionError> {
+        self.0.remove_at(name, scope, directory)
+    }
+
+    /// 为调用方加载一个命令。见 [`CommandCatalogBackend::load_for`]。
+    pub fn load_for(
+        &self,
+        name: &str,
+        caller: Caller,
+        directory: Option<&Path>,
+    ) -> Result<CommandDefinition, ExtensionError> {
+        self.0.load_for(name, caller, directory)
     }
 
     pub fn register_provider(

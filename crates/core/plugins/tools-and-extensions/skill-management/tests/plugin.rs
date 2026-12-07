@@ -7,8 +7,8 @@ use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
 
 use core_contracts::CancellationToken;
 use skill_command_contracts::{
-    ExtensionError, ExtensionScope, SkillDefinition, SkillProvider, SkillSummary,
-    SlashCommandContext, SlashCommandError, SlashCommandResult,
+    ExtensionError, ExtensionScope, SkillDefinition, SkillFields, SkillProvider, SkillState,
+    SkillSummary, SlashCommandContext, SlashCommandError, SlashCommandResult,
 };
 use skill_command_contracts::{SkillCatalogService, SlashCommandRegistryService};
 use std::{fs, path::Path, sync::Arc};
@@ -27,6 +27,7 @@ fn write_skill(root: &Path, name: &str, body: &str) {
 
 fn slash_context() -> SlashCommandContext<'static> {
     SlashCommandContext {
+        directory: None,
         session_id: Some("session-1"),
         cancellation: CancellationToken::default(),
     }
@@ -36,6 +37,7 @@ fn skill_config(user: &Path, project: &Path, state: Option<&Path>) -> SkillConfi
     SkillConfig {
         user_root: user.to_owned(),
         project_root: project.to_owned(),
+        additional_root: None,
         state_path: state.map(|dir| dir.join("skills.json")),
         max_file_bytes: 64 * 1024,
     }
@@ -77,7 +79,7 @@ async fn skill_catalog_lists_loads_and_persists_enable_state() {
     assert_eq!(detail.content.trim(), "Edit with care.");
 
     let disabled = catalog.set_enabled("safe-edit", false).unwrap();
-    assert!(!disabled.enabled);
+    assert!(!disabled.enabled());
     assert!(matches!(
         catalog.load("safe-edit"),
         Err(ExtensionError::Disabled(_))
@@ -113,7 +115,7 @@ async fn skill_catalog_lists_loads_and_persists_enable_state() {
             .iter()
             .find(|skill| skill.name == "safe-edit")
             .unwrap()
-            .enabled
+            .enabled()
     );
     reloaded.dispose().await.unwrap();
 }
@@ -128,9 +130,10 @@ impl SkillProvider for StaticSkillProvider {
             when_to_use: None,
             version: None,
             scope: ExtensionScope::User,
-            enabled: true,
+            state: SkillState::On,
             path: "virtual".into(),
             is_bundle: false,
+            fields: SkillFields::default(),
         }])
     }
 
@@ -141,6 +144,7 @@ impl SkillProvider for StaticSkillProvider {
         Ok(SkillDefinition {
             summary: self.list()?.remove(0),
             content: "Virtual skill body".into(),
+            directory: Default::default(),
         })
     }
 }
@@ -283,11 +287,12 @@ async fn each_skill_is_registered_as_a_slash_command_that_submits_its_body() {
         .unwrap();
     assert_eq!(result, SlashCommandResult::Submit("Edit with care.".into()));
 
-    // 被禁用的技能不能再通过其命令调用。
+    // 被禁用的技能不能再通过其命令调用：在下一次同步注销它的命令之前，
+    // 处理函数本身也会拒绝。
     mounted.catalog.set_enabled("review", false).unwrap();
     assert!(matches!(
         mounted.registry.dispatch_line("/review", &slash_context()).await,
-        Err(SlashCommandError::Failed(name, _)) if name == "review"
+        Err(SlashCommandError::NotInvocable(name)) if name == "review"
     ));
 
     // 释放 skill 插件会注销所有技能命令。
