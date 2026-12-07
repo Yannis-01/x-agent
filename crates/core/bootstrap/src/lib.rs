@@ -73,6 +73,7 @@ pub mod scheduler;
 mod side_effects;
 mod skills;
 mod slash_commands;
+mod task_http;
 pub use side_effects::ArtifactGateway;
 mod status_observation;
 pub use status_observation::{
@@ -258,6 +259,7 @@ fn router_with_transport(
         .route(question_http::REPLY_PATHS[1], post(question_http::reply))
         .route(question_http::REJECT_PATHS[0], post(question_http::reject))
         .route(question_http::REJECT_PATHS[1], post(question_http::reject))
+        .merge(task_http::routes())
         .route(notifications::LIST_PATH, get(notifications::list))
         .route(
             notifications::ACKNOWLEDGE_PATH,

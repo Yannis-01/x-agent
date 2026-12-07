@@ -952,6 +952,7 @@ pub async fn mount_sse_event_bus(
         Arc::clone(&sessions),
     ));
     mappings.extend(question_event_mappings(Arc::new(store.clone())));
+    mappings.extend(task_event_mappings(Arc::new(store.clone())));
     mappings.extend(context_event_mappings(Arc::new(store.clone()), sessions));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
@@ -1190,6 +1191,94 @@ fn permission_event_mappings(
         .into()
     };
     vec![asked, replied, timeout, mode_changed, rules_updated]
+}
+
+/// 任务通知映射：`task.started` / `task.progress` / `task.notification` /
+/// `task.subagent_idle` 按会话路由。
+///
+/// 任务状态只存在于进程内的注册表，事件直接来自后台任务插件，不经过会话存储；
+/// 这里只用会话目录决定通知范围。
+fn task_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+    use codeagent_plugin_task_jobs::plugin::jobs::{
+        TaskNotification, TaskProgress, TaskStarted, TaskSubagentIdle,
+    };
+    fn notification<E>(
+        event_type: &'static str,
+        store: &SqliteStore,
+        session_id: String,
+        parent_session_id: Option<String>,
+        payload: serde_json::Value,
+    ) -> Option<Notification>
+    where
+        E: cordis_rs::Event<Output = ()>,
+    {
+        let scope = match store.session_directory(&session_id) {
+            Ok(Some(directory)) => NotificationScope::Session {
+                session_id,
+                directory: Some(directory),
+            },
+            _ => NotificationScope::Global,
+        };
+        Some(Notification {
+            event_type,
+            scope,
+            parent_session_id,
+            payload,
+        })
+    }
+    let started = {
+        let store = store.clone();
+        EventMapping::<TaskStarted>::new("task_started", None, move |properties| {
+            notification::<TaskStarted>(
+                "task.started",
+                &store,
+                properties.session_id.clone(),
+                None,
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let progress = {
+        let store = store.clone();
+        EventMapping::<TaskProgress>::new("task_progress", None, move |properties| {
+            notification::<TaskProgress>(
+                "task.progress",
+                &store,
+                properties.session_id.clone(),
+                None,
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let completed = {
+        let store = store.clone();
+        EventMapping::<TaskNotification>::new("task_notification", None, move |properties| {
+            notification::<TaskNotification>(
+                "task.notification",
+                &store,
+                properties.session_id.clone(),
+                None,
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let idle = {
+        let store = store.clone();
+        EventMapping::<TaskSubagentIdle>::new("task_subagent_idle", None, move |properties| {
+            notification::<TaskSubagentIdle>(
+                "task.subagent_idle",
+                &store,
+                properties.session_id.clone(),
+                properties.parent_session_id.clone(),
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    vec![started, progress, completed, idle]
 }
 
 /// 问答通知映射：`question.asked` / `question.replied` / `question.rejected` 按

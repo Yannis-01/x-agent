@@ -1671,6 +1671,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-task-jobs"
+version = "0.1.0"
+dependencies = [
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "futures-util",
+ "getrandom 0.4.3",
+ "hex",
+ "serde",
+ "serde_json",
+ "task-jobs-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "codeagent-plugin-tool-ask-user"
 version = "0.1.0"
 dependencies = [
@@ -2064,6 +2084,7 @@ dependencies = [
  "codeagent-plugin-slash-command",
  "codeagent-plugin-storage",
  "codeagent-plugin-subagent-management",
+ "codeagent-plugin-task-jobs",
  "codeagent-plugin-tool-ask-user",
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-fs-search",
@@ -2114,6 +2135,7 @@ dependencies = [
  "subagent-management-contracts",
  "subprocess-contracts",
  "subtle",
+ "task-jobs-contracts",
  "tempfile",
  "testcontainers",
  "thiserror",
@@ -5756,6 +5778,19 @@ name = "target-lexicon"
 version = "0.13.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da"
+
+[[package]]
+name = "task-jobs-contracts"
+version = "0.1.0"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#4ba4b23e97eedccfdcd9c29505777b73f8a9d2b3"
+dependencies = [
+ "core-contracts",
+ "futures-util",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
 
 [[package]]
 name = "tempfile"

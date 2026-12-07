@@ -339,6 +339,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "task_jobs",
+        domain: "task-jobs",
+        directory: "crates/core/plugins/task-jobs",
+        crate_name: Some("codeagent_plugin_task_jobs"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "skill_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/skill-management",

@@ -153,6 +153,8 @@ pub struct ServerState {
         Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
     session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
+    /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
+    pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
 }
 
 impl ServerState {
@@ -212,6 +214,7 @@ impl ServerState {
             transcript_session_models: None,
             session_service: None,
             maintenance_dispatch: None,
+            task_jobs: None,
         }
     }
 
@@ -288,6 +291,23 @@ impl ServerState {
         &self,
     ) -> Option<&Arc<context_management_contracts::session::service::SessionService>> {
         self.session_service.as_ref()
+    }
+
+    pub(crate) fn bind_task_jobs(
+        &mut self,
+        service: Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>,
+    ) {
+        self.task_jobs = Some(service);
+    }
+
+    /// 任务注册表。只读恢复下插件已退役，统一返回不可用。
+    pub(crate) fn task_jobs(
+        &self,
+    ) -> Option<&Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>> {
+        if matches!(self.policy, PolicyBinding::Unavailable) {
+            return None;
+        }
+        self.task_jobs.as_ref()
     }
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<SqliteTurnAdmissionService>) {

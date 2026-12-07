@@ -49,6 +49,11 @@ use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
+use codeagent_plugin_task_jobs::plugin::jobs::{
+    TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService, TaskNotification,
+    TaskNotificationProperties, TaskProgress, TaskProgressProperties, TaskStarted,
+    TaskStartedProperties, TaskSubagentIdle, TaskSubagentIdleProperties, TaskTools,
+};
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
@@ -68,8 +73,9 @@ use core_contracts::PluginId;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
-use std::{io, path::Path, sync::Arc};
+use std::{io, path::Path, sync::Arc, time::Duration};
 use subagent_management_contracts::SubagentCatalogService;
+use task_jobs_contracts::{JobEvent, JobEventType};
 
 mod file_system;
 mod storage;
@@ -255,6 +261,27 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_ask_user_question(question);
+    let jobs_context = runtime.context();
+    let task_jobs = runtime
+        .mount_service::<_, TaskJobsService>(
+            TaskJobsPlugin,
+            TaskJobsPluginConfig {
+                max_running_per_session: 10,
+                output_limit: 5 * 1024 * 1024 * 1024,
+                termination_grace: Duration::from_secs(5),
+                output_root: data_dir.join("task-outputs"),
+                archive_root: data_dir.join("task-archive"),
+                recovery_grace_period: Duration::from_secs(24 * 60 * 60),
+                events: Arc::new(move |event: JobEvent| {
+                    emit_task_event(&jobs_context, &event);
+                }),
+            },
+        )
+        .await?;
+    state.bind_task_jobs(task_jobs.clone());
+    if let Some(tools) = state.tool_runtime.as_ref() {
+        register_task_tools(runtime, tools, &task_jobs).await?;
+    }
     let ledger = runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
@@ -532,6 +559,7 @@ pub(super) async fn retire(
         RuntimeApprovalService::NAME,
         // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
         AskUserQuestionService::NAME,
+        TaskJobsService::NAME,
         TurnLifecycleService::NAME,
         NotificationService::NAME,
         FeatureFlagSdk::NAME,
@@ -543,5 +571,128 @@ pub(super) async fn retire(
     ] {
         runtime.unmount(&PluginId::from(name)).await?;
     }
+    Ok(())
+}
+
+/// 把注册表事件投影为 `task.*` 领域事件并发布到 Cordis 事件总线。
+fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
+    let payload = &event.properties;
+    let session_id = event.session_id.as_str().to_owned();
+    let parent = event
+        .parent_session_id
+        .as_ref()
+        .map(|id| id.as_str().to_owned());
+    let str_field = |name: &str| {
+        payload
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let result = match event.event_type {
+        JobEventType::Started => context.emit::<TaskStarted>(TaskStartedProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            task_type: str_field("task_type"),
+            workflow_name: str_field("workflow_name"),
+            prompt: str_field("prompt"),
+            run_id: str_field("run_id"),
+            turn_id: str_field("turn_id"),
+            parent_agent_id: None,
+        }),
+        JobEventType::Progress => context.emit::<TaskProgress>(TaskProgressProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            usage: payload.get("usage").cloned(),
+            last_tool_name: str_field("last_tool_name"),
+            summary: str_field("summary"),
+        }),
+        JobEventType::Notification if event.task_id.as_str().is_empty() => context
+            .emit::<TaskSubagentIdle>(TaskSubagentIdleProperties {
+                session_id,
+                parent_session_id: parent,
+                running_subagents: 0.0,
+            }),
+        JobEventType::Notification => {
+            context.emit::<TaskNotification>(TaskNotificationProperties {
+                session_id,
+                task_id: event.task_id.as_str().to_owned(),
+                agent_type: str_field("agent_type"),
+                tool_use_id: str_field("tool_use_id"),
+                status: str_field("status").unwrap_or_default(),
+                output_file: str_field("output_file").unwrap_or_default(),
+                summary: str_field("summary").unwrap_or_default(),
+                usage: payload.get("usage").cloned(),
+                foreground: payload
+                    .get("foreground")
+                    .and_then(serde_json::Value::as_bool),
+                cancelled: payload
+                    .get("cancelled")
+                    .and_then(serde_json::Value::as_bool),
+            })
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+    }
+}
+
+/// 向工具运行时登记 `TaskOutput` 与 `TaskStop`。
+async fn register_task_tools(
+    runtime: &mut BuiltinRuntime,
+    tools: &ToolRuntimeHandle,
+    jobs: &Arc<TaskJobsService>,
+) -> io::Result<()> {
+    use tool_execution_contracts::ToolCatalog;
+
+    let task_tools = Arc::new(TaskTools::new(jobs.clone()));
+    let output = task_tools.output_definition().map_err(io::Error::other)?;
+    let stop = task_tools.stop_definition().map_err(io::Error::other)?;
+    let scope = tools.authority.root_scope();
+    let options = || {
+        tool_execution_contracts::ToolRegistrationOptions::new(
+            tool_execution_contracts::ToolRegistrationOwner::new(),
+            tool_execution_contracts::ToolSourceId::new(codeagent_plugin_task_jobs::PLUGIN_ID)
+                .expect("valid tool source"),
+        )
+    };
+    let output_registration = tools
+        .service
+        .register(&scope, output, options())
+        .map_err(io::Error::other)?;
+    let stop_registration = tools
+        .service
+        .register(&scope, stop, options())
+        .map_err(io::Error::other)?;
+    let service = tools.service.clone();
+    runtime
+        .context()
+        .inject(
+            "codeagent.execution.task-tools",
+            cordis_rs::InjectSpec::none(),
+            move |context: cordis_rs::PluginRunContext| {
+                let service = service.clone();
+                let output = output_registration.clone();
+                let stop = stop_registration.clone();
+                async move {
+                    context
+                        .defer("task-tools", move || async move {
+                            use tool_execution_contracts::ToolCatalog;
+                            let _ = service.unregister(&output);
+                            let _ = service.unregister(&stop);
+                            Ok::<(), std::convert::Infallible>(())
+                        })
+                        .map_err(cordis_rs::ResourceError::from)?;
+                    Ok::<(), cordis_rs::ResourceError>(())
+                }
+            },
+        )
+        .await
+        .map_err(io::Error::other)?;
     Ok(())
 }

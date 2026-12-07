@@ -346,6 +346,13 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "task_jobs",
+      "domain": "task-jobs",
+      "directory": "crates/core/plugins/task-jobs",
+      "package": "codeagent-plugin-task-jobs",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "skill_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/skill-management",

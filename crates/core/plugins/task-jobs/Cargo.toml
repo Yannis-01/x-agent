@@ -1,0 +1,30 @@
+[package]
+name = "codeagent-plugin-task-jobs"
+version = "0.1.0"
+edition = "2024"
+
+[package.metadata.codeagent]
+domain = "task-jobs"
+plugin_id = "task_jobs"
+logical_plugins = ["task_jobs"]
+
+[dependencies]
+task-jobs-contracts = { workspace = true }
+context-management-contracts = { workspace = true }
+core-contracts = { workspace = true }
+cordis-plugin-sdk = { workspace = true }
+futures-util = "0.3"
+tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tool-execution-contracts = { workspace = true }
+getrandom = "0.4"
+hex = "0.4"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "test-util"] }
+tempfile = "3"
+
+[dependencies.core-plugin-catalog]
+path = "../../contracts/core-plugin-catalog"

@@ -13,7 +13,7 @@ PLUGIN_DOMAINS = {
 }
 # Host-facing composition plugins that coordinate several domains sit directly under
 # plugins/ instead of claiming one business domain. Their domain label is the directory name.
-ROOT_LEVEL_PLUGINS = {"session-controller"}
+ROOT_LEVEL_PLUGINS = {"session-controller", "task-jobs"}
 WIRE_DEPENDENCIES = {"serde", "serde_json", "schemars"}
 NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
@@ -181,6 +181,7 @@ CONTRACTS_PACKAGES = {
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",
     "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
     "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
+    "task-jobs-contracts",
 }
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
 FLAGHUB_REPOSITORY = re.compile(
