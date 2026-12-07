@@ -113,6 +113,37 @@ for (const [version, sdk] of [
   );
 }
 
+test("SSE releases the HTTP body while the source is still cancelling", { timeout: 3000 }, async () => {
+  for (const sdk of [v1, v2]) {
+    for (const status of [200, 503]) {
+      const cancel = Promise.withResolvers();
+      let calls = 0;
+      const body = new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("data: hello\n\n"));
+        },
+        cancel() { calls++; return cancel.promise; },
+      });
+      const api = await sdk.createCodeAgentClient({
+        baseUrl: "http://localhost", ...credentials,
+        fetch: async (req) => req.url.endsWith("/auth/validate")
+          ? Response.json({ success: true })
+          : new Response(body, { status, headers: sseHeaders }),
+      });
+      const { stream } = await api.event.subscribe({}, { sseMaxRetryAttempts: 1 });
+      if (status === 200) {
+        assert.equal((await stream.next()).value, "hello");
+        await stream.return();
+      } else {
+        assert.equal((await stream.next()).done, true);
+      }
+      assert.equal(calls, 1);
+      assert.equal(body.locked, false);
+      cancel.reject(new Error("late cancellation failure"));
+    }
+  }
+});
+
 test("breaking out of a subscription closes its HTTP response", async () => {
   const disconnected = Promise.withResolvers();
   const http = createServer((req, res) => {

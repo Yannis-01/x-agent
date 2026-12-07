@@ -283,6 +283,19 @@ async function specializeEventStream(directory) {
     String.raw`if (!line.includes('\0')) lastEventId = line.replace(/^id: ?/, '');`,
   );
   replace(
+    `const reader = response.body
+          .pipeThrough(new TextDecoderStream())
+          .getReader();`,
+    "const reader = response.body.getReader();\n        const decoder = new TextDecoder();",
+  );
+  replace(
+    `const { done, value } = await reader.read();
+            if (done) break;`,
+    `const { done, value: bytes } = await reader.read();
+            if (done) break;
+            const value = decoder.decode(bytes, { stream: true });`,
+  );
+  replace(
     "let buffer = '';",
     "let buffer = '';\n        let endedWithCR = false;",
   );
@@ -305,7 +318,7 @@ async function specializeEventStream(directory) {
   );
   replace(
     "reader.releaseLock();",
-    "try { await reader.cancel(); } finally { reader.releaseLock(); }",
+    "void reader.cancel().catch(() => {});\n          reader.releaseLock();",
   );
   replace(
     `  const sleep =
@@ -342,7 +355,7 @@ async function specializeEventStream(directory) {
     "throw new Error(\n            `SSE failed: ${response.status} ${response.statusText}`,\n          );";
   replace(
     "if (!response.ok)\n          " + statusError,
-    "if (!response.ok) {\n          await response.body?.cancel().catch(() => {});\n          " +
+    "if (!response.ok) {\n          void response.body?.cancel().catch(() => {});\n          " +
       statusError +
       "\n        }",
   );

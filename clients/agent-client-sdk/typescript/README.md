@@ -43,7 +43,7 @@ TypeScript 无法追踪通过其他引用替换工厂后的结果类型。如果
 
 非抛错模式下遇到断网或取消时，错误信封的 `response` 为 `undefined`，请用 `result.response?.status` 读取状态。创建裸客户端时设置的 `responseStyle`、`throwOnError` 和 `parseAs` 会体现在请求返回类型上。`setConfig` 可以更新这些策略，允许的值由客户端的类型决定。例如，需要在两种响应形态之间切换时，用 `createCodeAgentFetchClient<"fields" | "data">(options)` 声明这两种可能值。此时不指定响应形态的调用需处理两种结果；逐请求显式传入 `responseStyle` 可得到对应的返回类型。
 
-项目事件订阅可显式传入 `client.event.subscribe({ directory })`。预启动仅比较 `cwd`、`configDir`、`binaryPath`、`binaryArgs`、`skipSafeCheck` 和 `settingsPath`；命中时沿用已启动进程的环境及监听端口。
+项目事件订阅可显式传入 `client.event.subscribe({ directory })`。预启动仅比较 `cwd`、`configDir`、`binaryPath`、`binaryArgs`、`skipSafeCheck`、`settingsPath`、`appId` 和 `env.SDK_APP_ID`；命中时沿用已启动进程的环境及监听端口。
 
 服务句柄也可用相同凭据创建裸客户端（`server.fetchClient()`）。v2 支持通过 `directory: () => currentProject` 在请求时选择目录。事件流在服务端关闭连接后会自动重连，调用方可用 AbortSignal 取消订阅。启动诊断保留 stderr 最后 4000 个字符；需要展示内核启动进度时传入 `onKernelNotification`。默认将启动期带内核标记的行去标记后写到 fd 2，ready 后将子进程 stderr 转发到 `process.stderr`。终端应用可设置 `forwardStderr: false` 关闭转发。
 
@@ -57,4 +57,4 @@ TypeScript 无法追踪通过其他引用替换工厂后的结果类型。如果
 
 Windows 下优先使用当前用户的 DPAPI 加密，失败后尝试文件加密。如果两者均失败，兼容逻辑会返回输入原文；调用方不能把这个返回值直接当作加密成功的凭据保存。Windows 上对非空 ID 调用 `clean()` 会直接完成。
 
-`close()` 先尝试 HTTP shutdown（最多 2 秒），随后对仍在运行的子进程调用 `kill()` 并等待退出。在 Unix 上这会发送 `SIGTERM`；若自定义宿主一直忽略它，关闭也会一直等待。
+`close()` 先尝试 HTTP shutdown（最多 2 秒），收到成功响应时再给 Core 最多 5 秒自行退出。随后对仍在运行的子进程调用 `kill()` 并等待退出。在 Unix 上这会发送 `SIGTERM`；若自定义宿主一直忽略它，关闭也会一直等待。

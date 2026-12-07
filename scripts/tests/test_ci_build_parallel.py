@@ -145,6 +145,15 @@ class CiBuildParallel(unittest.TestCase):
         self.assert_release_artifacts(("windows-x86_64",))
         self.assertFalse(any(self.root.glob("linux-*.pid")))
 
+    def test_typescript_failure_still_publishes_core_and_reports_gate(self):
+        (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 37\n")
+        self.release("windows-x86_64")
+        self.release("gate")
+        self.start(CI_EVENT="merge_request")
+        self.assertEqual(self.job.wait(timeout=10), 37, self.log.read_text())
+        self.assert_release_artifacts(("windows-x86_64",))
+        self.assertIn("CI_REPORT_V2", (self.root / "report").read_text())
+
     def test_mr_windows_failure_stops_gate(self):
         (self.root / "windows-x86_64.fail").touch()
         self.start(CI_EVENT="merge_request")

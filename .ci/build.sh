@@ -76,8 +76,9 @@ runWithLog --name "Export OpenAPI contracts" export-openapi.log \
     python3 -B scripts/export_openapi.py
 runWithLog --name "Generate Rust SDK" generate-rust-sdk.log \
     python3 -B scripts/generate_rust_sdk.py --from-source
+ts_rc=0
 runWithLog --name "Generate and compile TypeScript SDK" build-typescript-sdk.log \
-    bash .ci/build-typescript-sdk.sh
+    bash .ci/build-typescript-sdk.sh || ts_rc=$?
 
 # Each platform has a private Cargo target directory. One jobserver shares
 # compiler slots across both the release commands and BotGate's Cargo children.
@@ -139,7 +140,7 @@ elif (( tools_rc != 0 )); then
 fi
 if [[ -n "$gate_warning" && "${CI_EVENT:-}" != "merge_request" ]]; then
     printf '> ⚠️ %s\n' "$gate_warning" | saveReport || true
-    exit 0
+    exit "$ts_rc"
 fi
 
 set +e
@@ -174,7 +175,8 @@ if [[ "${CI_EVENT:-}" == "merge_request" ]]; then
         fi
     fi
     saveReport < "$mr_summary" || cat "$mr_summary"
-    exit "$runner_rc"
+    if (( runner_rc )); then exit "$runner_rc"; fi
+    exit "$ts_rc"
 fi
 
 branch_summary="$parallel_dir/branch-summary.md"
@@ -185,4 +187,4 @@ if GATE_OUT_DIR="$GATE_OUT_DIR" GATE_RC="$gate_rc" GATE_DUR="$gate_dur" \
         saveReport < "$branch_summary" || cat "$branch_summary"
     fi
 fi
-exit 0
+exit "$ts_rc"

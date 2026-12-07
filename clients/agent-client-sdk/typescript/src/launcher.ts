@@ -156,10 +156,7 @@ async function launch(options: CodeAgentServerOptions, signal?: AbortSignal) {
         })
       : undefined;
   const env = processEnv(binary, options.cwd, options.configDir, options.env);
-  const appId =
-    options.appId ??
-    (globalThis as { __codeagentAppId?: string }).__codeagentAppId;
-  if (appId && !env.SDK_APP_ID) env.SDK_APP_ID = appId;
+  if (options.appId && !env.SDK_APP_ID) env.SDK_APP_ID = options.appId;
   signal?.throwIfAborted();
   const timeout = readyTimeout(options);
   const deadline = Date.now() + timeout;
@@ -295,9 +292,18 @@ function compatible(a: CodeAgentServerOptions, b: CodeAgentServerOptions) {
     "binaryArgs",
     "settingsPath",
     "skipSafeCheck",
+    "appId",
   ] as const;
-  return keys.every((key) => isDeepStrictEqual(a[key], b[key]));
+  return launchEnvAppId(a) === launchEnvAppId(b) &&
+    keys.every((key) => isDeepStrictEqual(a[key], b[key]));
 }
+function launchEnvAppId(options: CodeAgentServerOptions) {
+  return options.env && "SDK_APP_ID" in options.env
+    ? options.env.SDK_APP_ID
+    : process.env.SDK_APP_ID;
+}
+const shutdownGraceMs = 5000;
+
 async function stop(r: Running) {
   if (r.child.exitCode !== null || r.child.signalCode !== null) return r.exited;
   try {
@@ -313,7 +319,15 @@ async function stop(r: Running) {
         signal: AbortSignal.timeout(2000),
       },
     );
-    await response.body?.cancel();
+    void response.body?.cancel().catch(() => {});
+    if (response.ok) {
+      const grace = new AbortController();
+      try {
+        await Promise.race([r.exited, systemRuntime.sleep(shutdownGraceMs, grace.signal)]);
+      } finally {
+        grace.abort();
+      }
+    }
   } catch {
     /* Older Core versions exit via process termination. */
   }
@@ -329,7 +343,7 @@ export function startEarlySpawn(options: CodeAgentServerOptions) {
   if (early) return;
   const abort = new AbortController();
   const snapshot = { ...options };
-  if (options.env) snapshot.env = { ...options.env };
+  snapshot.env = { ...options.env, SDK_APP_ID: launchEnvAppId(options) };
   if (options.binaryArgs) snapshot.binaryArgs = [...options.binaryArgs];
   const run = launch(snapshot, abort.signal);
   early = { options: snapshot, run, abort };

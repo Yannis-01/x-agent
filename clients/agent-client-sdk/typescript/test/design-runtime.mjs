@@ -3,7 +3,7 @@ import Module from "node:module";
 import { createServer } from "node:http";
 import { spawn } from "node:child_process";
 import { test } from "node:test";
-import { mkdtemp, rm, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import * as sdk from "@codeagent3/sdk/v2";
@@ -491,7 +491,7 @@ test(
     try {
       server = await sdk.createCodeAgentServer({
         ...fixture(dir, program),
-        runtime: { fetch: async () => new Response(null) },
+        runtime: { fetch: async () => new Response(null, { status: 404 }) },
       });
       await writeFile(join(dir, "restart"), "");
       const restarting = server.restart();
@@ -585,7 +585,7 @@ test(
     try {
       server = await sdk.createCodeAgentServer({
         ...fixture(dir, ready + "setInterval(()=>{},1000)"),
-        runtime: { fetch: async () => new Response(null) },
+        runtime: { fetch: async () => new Response(null, { status: 404 }) },
         async onLog(_, message) {
           if (server && message === "CodeAgent server ready") {
             pid = server.pid;
@@ -623,6 +623,81 @@ test("default stderr forwarding filters startup lines, flushes the tail and forw
   );
   assert.equal(child.status, 0, child.stderr);
   assert.equal(child.stderr, "first\r\ntailruntime stderr\n");
+});
+
+test("close lets a Core that accepted shutdown finish draining", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sdk-drain-"));
+  const program = `
+    const http = require("node:http").createServer((req, res) => {
+      if (req.method !== "POST" || req.url !== "/api/v1/server/shutdown") {
+        res.writeHead(404).end(); return;
+      }
+      res.writeHead(202).end();
+      setTimeout(() => {
+        require("node:fs").writeFileSync("drained", "done");
+        process.exit(0);
+      }, 150);
+    });
+    http.listen(0, "127.0.0.1", () => console.log(JSON.stringify({
+      type: "codeagent.server.ready", auth: {token: "fixture"},
+      base_url: "http://127.0.0.1:" + http.address().port
+    })));
+  `;
+  let server;
+  try {
+    server = await sdk.createCodeAgentServer(fixture(dir, program));
+    await server.close();
+    assert.equal(await readFile(join(dir, "drained"), "utf8"), "done");
+    assert.throws(() => process.kill(server.pid, 0), { code: "ESRCH" });
+  } finally {
+    await server?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("an accepted shutdown that never exits is eventually terminated", { timeout: 12000 }, async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sdk-stalled-drain-"));
+  let server;
+  try {
+    server = await sdk.createCodeAgentServer({
+      ...fixture(dir, ready + "setInterval(()=>{},1000)"),
+      runtime: { fetch: async () => new Response(null, { status: 202 }) },
+    });
+    await server.close();
+    assert.throws(() => process.kill(server.pid, 0), { code: "ESRCH" });
+  } finally {
+    await server?.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("a client app ID stays local to that client", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "sdk-app-id-"));
+  const program = ready.replace("token:'fixture'", "token:process.env.SDK_APP_ID || 'unset'") +
+    "setInterval(()=>{},1000)";
+  try {
+    let observedId;
+    await sdk.createCodeAgentFetchClient({
+      baseUrl: "http://localhost", ...credentials,
+      fetch: async (req) => {
+        observedId = req.headers.get("x-app-id");
+        return Response.json({ success: true });
+      },
+    });
+    assert.equal(observedId, credentials.appId);
+    for (const [appId, envId, expected] of [
+      [undefined, "", "unset"], ["instance", "", "instance"], ["instance", "env", "env"],
+    ]) {
+      const server = await sdk.createCodeAgentServer({
+        ...fixture(dir, program), appId, env: { SDK_APP_ID: envId },
+        runtime: { fetch: async () => new Response(null, { status: 404 }) },
+      });
+      try { assert.equal(server.token, expected); }
+      finally { await server.close(); }
+    }
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });
 
 test(

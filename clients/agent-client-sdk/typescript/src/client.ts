@@ -74,8 +74,6 @@ export function transport(
   base.pathname = base.pathname.replace(/\/+$/, "");
   if (!base.pathname.endsWith("/api/" + version))
     base.pathname = base.pathname.replace(/\/$/, "") + "/api/" + version;
-  if (appId)
-    (globalThis as { __codeagentAppId?: string }).__codeagentAppId = appId;
   const client = createClient({
     ...config,
     baseUrl: base.href,
