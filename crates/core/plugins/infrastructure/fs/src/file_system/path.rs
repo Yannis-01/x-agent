@@ -26,12 +26,10 @@ mod unix_stage;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(unix)]
-pub(super) use unix_stage::StagedFile;
-#[cfg(windows)]
-pub(super) use windows::{StagedFile, stat_file, stat_with_permissions};
 #[cfg(windows)]
 use windows::{open_chain, stat_path};
+#[cfg(windows)]
+pub(super) use windows::{stat_file, stat_with_permissions};
 
 pub(crate) fn resolve(path: &Path, cwd: &Path) -> Result<FsTarget, FsError> {
     let display = display_path(path, cwd)?;
@@ -196,22 +194,6 @@ impl ParentDir {
 
 #[cfg(unix)]
 impl ParentDir {
-    pub(super) fn remove_if_version(
-        &self,
-        target: &FsTarget,
-        expected: &FsVersion,
-    ) -> Result<(), FsError> {
-        if self.stat(target)?.as_ref().map(|info| &info.version) != Some(expected) {
-            return Err(path_changed());
-        }
-        let name = unix_cstring(&self.name)
-            .map_err(|error| io_error("delete", target.display_path(), error))?;
-        rustix::fs::unlinkat(&self.dir, name, AtFlags::empty()).map_err(|error| match error {
-            Errno::NOENT => path_changed(),
-            error => io_error("delete", target.display_path(), error.into()),
-        })
-    }
-
     fn stat_child(&self) -> io::Result<Option<FsStat>> {
         match rustix::fs::statat(
             &self.dir,

@@ -71,6 +71,7 @@ impl ParentDir {
         &self,
         target: &FsTarget,
         expected: &FsVersion,
+        validate: impl FnOnce() -> Result<(), FsError>,
     ) -> Result<(), FsError> {
         let map_error = |error: io::Error| {
             if error.kind() == io::ErrorKind::NotFound {
@@ -92,6 +93,7 @@ impl ParentDir {
         if actual.kind != FsEntryType::File || actual.version != *expected {
             return Err(path_changed());
         }
+        validate()?;
         mark_deleted(&file).map_err(map_error)
     }
 

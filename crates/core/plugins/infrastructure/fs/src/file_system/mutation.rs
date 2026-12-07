@@ -224,11 +224,10 @@ fn remove_observed(
     signal: Option<&CancellationToken>,
 ) -> Result<(), FsError> {
     let parent = path::ParentDir::open_existing(target).map_err(path::stale_if_missing)?;
-    path::check_identity(target).map_err(path::stale_if_missing)?;
-    if let Some(signal) = signal {
-        check_cancelled(signal)?;
-    }
-    parent.remove_if_version(target, version)
+    parent.remove_if_version(target, version, || {
+        path::check_identity(target).map_err(path::stale_if_missing)?;
+        signal.map_or(Ok(()), check_cancelled)
+    })
 }
 
 pub(crate) fn delete_file(

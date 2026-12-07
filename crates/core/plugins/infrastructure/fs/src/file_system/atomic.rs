@@ -3,7 +3,7 @@ use core_contracts::CancellationToken;
 use fs_contracts::{FsError, FsErrorCode, FsTarget, FsVersion};
 use std::{
     collections::hash_map::RandomState,
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fs::{self, File},
     hash::{BuildHasher, Hash, Hasher},
     io::{self, Write},
@@ -25,7 +25,8 @@ pub(super) fn publish(
     } else {
         path::ParentDir::open_existing(target).map_err(path::stale_if_missing)?
     };
-    let mut staged = create_staged(&parent, target)?;
+    let mut staged = with_staging_name(|name| parent.stage(name))
+        .map_err(|error| io_error("write", target.display_path(), error))?;
     let written = write_staged(staged.file(), target, content, permissions, signal)?;
     path::check_identity(target).map_err(path::stale_if_missing)?;
     validate(&parent)?;
@@ -60,24 +61,18 @@ fn published_version(
     .then_some(current.version)
 }
 
-fn create_staged<'a>(
-    parent: &'a path::ParentDir,
-    target: &FsTarget,
-) -> Result<path::StagedFile<'a>, FsError> {
+pub(super) fn with_staging_name<T>(
+    mut create: impl FnMut(&OsStr) -> io::Result<T>,
+) -> io::Result<T> {
     for _ in 0..8_usize {
-        match parent.stage(&staging_name()) {
-            Ok(staged) => return Ok(staged),
+        match create(&staging_name()) {
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(io_error("write", target.display_path(), error)),
+            result => return result,
         }
     }
-    Err(io_error(
-        "write",
-        target.display_path(),
-        io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "could not create a staging entry",
-        ),
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create a staging entry",
     ))
 }
 

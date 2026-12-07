@@ -7,6 +7,28 @@ use std::{ffi::OsStr, io::Write};
 
 #[cfg(unix)]
 #[test]
+fn a_save_at_the_conditional_delete_boundary_preserves_the_new_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("note");
+    fs::write(&path, "old").unwrap();
+    let target = resolve(&path, dir.path()).unwrap();
+    let parent = ParentDir::open_existing(&target).unwrap();
+    let version = parent.stat(&target).unwrap().unwrap().version;
+    let save = dir.path().join("editor-save");
+    fs::write(&save, "new").unwrap();
+
+    let result = parent.remove_if_version(&target, &version, || {
+        fs::rename(save, &path).unwrap();
+        Ok(())
+    });
+
+    assert_eq!(result.unwrap_err().code, FsErrorCode::StaleVersion);
+    assert_eq!(fs::read_to_string(&path).unwrap(), "new");
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+}
+
+#[cfg(unix)]
+#[test]
 fn a_linked_component_is_refused_and_nothing_is_created_behind_it() {
     let temp = tempfile::tempdir().unwrap();
     let real = temp.path().join("real");
