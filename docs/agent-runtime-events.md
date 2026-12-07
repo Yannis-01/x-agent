@@ -376,7 +376,7 @@ pub struct BlockLocation {
 | 字段             | 说明                                |
 | -------------- | --------------------------------- |
 | `call_id`      | 模型给出的工具调用标识；同一次回复里的每个调用各不相同       |
-| `tool`、`input` | 被调用的工具名和模型给出的入参                   |
+| `tool`、`input` | 被调用的工具名和模型给出的入参；工具运行时报告了 hook 改写后的有效入参时，`input` 取改写后的值 |
 | `block`        | 这次调用在模型回复里对应的内容块，映射层用它定位对外事件里的内容块 |
 | `result`       | 工具结果：完成并带输出、失败、被拒绝、被取消、被跳过、结果未知   |
 | `ended_at_ms`  | 这次调用结束的时间，Unix 纪元起的毫秒数            |
@@ -489,12 +489,14 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 - **工具内容块的状态来自工具调用事件。** 模型输出完一次工具调用时，`llm_block_received` 把这个内容块发布为运行中；调用结束后，映射层按 `tool_call_completed` 里的 `block` 定位同一个内容块，用 `result` 生成完成或出错状态。
 - **转换逻辑是纯函数。** 领域载荷到 wire 结构的转换写成不依赖总线状态的函数，放在独立模块里；`startup.rs` 只负责注册映射。
 
+有错误的运行里，SSE 上的顺序是 `session.completed` → `session.error` → `session.state_changed` → `session.idle`。改造前 `session.error` 排在最后；现在错误信息随 `agent.completed` 一起产生，所以紧跟在 `session.completed` 之后。一次运行的终态仍以 `session.completed` 的原因为准，`session.error` 只是补充说明。
+
 `session.status` 不在映射表中。它由 session-controller 监听 `agent.created` 和 `agent.status_changed` 后发布，是 session-controller 的事件。改造后它读取领域载荷，对外输出不变。
 
 其余内部事件不映射到 SSE：
 
 - `agent.created`、`agent.started`、`agent.aborting`、`agent.disposing`、`agent.disposed`、`loop.started`、`loop.aborting`、`loop.stage` 和三个 waterfall。其中 `agent.created` 只被 session-controller 用来补发首次运行时的 `session.status`。
-- `loop.context_assembly_started`、`loop.context_assembly_completed`、`loop.tool_call_started`。它们目前没有对应的 SSE 事件。
+- `agent.asked`、`agent.replied`、`loop.context_assembly_started`、`loop.context_assembly_completed`、`loop.tool_call_started`。它们目前没有对应的 SSE 事件，其中 `agent.asked` 和 `agent.replied` 也暂无仓内消费方。
 
 ## 8. 依赖方向
 
@@ -538,7 +540,7 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 4. **SSE 输出不变。** 映射层的单元测试对每个内部事件断言转换出的 SSE 事件名和载荷，与改造前的输出逐字段一致。
 5. **依赖边界。** `python -B scripts/check_plugin_boundaries.py` 通过，并确认 agent-runtime 的依赖里没有 `core-wire`。
 6. **整体编译。** `cargo check --workspace --all-targets --locked` 通过。
-7. **端到端。** `apps/server` 的流式信号集成测试通过，确认 SSE 流上的事件序列不变。
+7. **端到端。** `apps/server` 的流式信号集成测试通过，确认 SSE 流上的事件名、载荷和各场景的事件集合不变；事件顺序以第 7 节为准。
 
 ## 11. 待定项与已知的不统一
 

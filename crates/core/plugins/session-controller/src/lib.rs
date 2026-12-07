@@ -1,7 +1,7 @@
 //! Session input, abort and status endpoints served by a Cordis plugin on top of the Agent Runtime.
 mod api;
 mod descriptor;
-pub mod event;
+mod event;
 mod plugin;
 
 pub use api::MAX_PROMPT_BYTES;
