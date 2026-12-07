@@ -8,7 +8,7 @@
 //! {
 //!   "numStartups": 12,
 //!   "skillUsage": {
-//!     "deploy": { "usageCount": 3, "timestamp": 1796628804 }
+//!     "deploy": { "usageCount": 3, "lastUseAt": 1796628804 }
 //!   }
 //! }
 //! ```
@@ -16,9 +16,9 @@
 //! 这个文件里还有其他功能的字段（启动次数、引导状态等），它们由各自的功能
 //! 写入。写入使用记录时，文件里原有的其他内容原样保留。
 //!
-//! 每使用一次，`usageCount` 加一，`timestamp` 更新为这次使用的时间（Unix 秒数）。
-//! 同一个技能或命令在 [`DEBOUNCE`] 内再次使用不记录：连续调用（例如重试）不会
-//! 把使用次数刷高。
+//! 每使用一次，`usageCount` 加一，`lastUseAt` 更新为这次使用的时间（Unix
+//! 秒数）。同一个技能或命令在 [`DEBOUNCE`] 内再次使用不记录：连续调用（例如
+//! 重试）不会把使用次数刷高。
 //!
 //! 早期版本把记录放在单独的文件 `~/.cac/skill-usage.jsonl` 中。它仍然能读取，
 //! 并在下一次写入使用记录时迁入 `~/.cac.json`，旧文件随即删除。
@@ -74,7 +74,10 @@ pub struct UsageStat {
     #[serde(rename = "usageCount", default)]
     pub usage_count: u64,
     /// 最近一次被记录的使用时间（Unix 秒数）；从未使用时为 `None`。
-    #[serde(default)]
+    ///
+    /// 文件中的字段名是 `lastUseAt`。早期版本写成 `timestamp`，读取时也认这个
+    /// 名字，写入时一律用 `lastUseAt`。
+    #[serde(rename = "lastUseAt", alias = "timestamp", default)]
     pub timestamp: Option<u64>,
 }
 

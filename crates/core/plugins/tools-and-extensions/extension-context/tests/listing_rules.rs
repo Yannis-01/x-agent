@@ -286,7 +286,7 @@ fn with_many_extensions_only_the_most_used_ones_stay_in_the_context() {
     std::fs::write(
         config.path().join(".cac.json"),
         format!(
-            "{{\"numStartups\":7,\"skillUsage\":{{\"hot-command\":{{\"usageCount\":1,\"timestamp\":{yesterday}}},\"s34\":{{\"usageCount\":3,\"timestamp\":{yesterday}}}}}}}\n"
+            "{{\"numStartups\":7,\"skillUsage\":{{\"hot-command\":{{\"usageCount\":1,\"lastUseAt\":{yesterday}}},\"s34\":{{\"usageCount\":3,\"lastUseAt\":{yesterday}}}}}}}\n"
         ),
     )
     .unwrap();

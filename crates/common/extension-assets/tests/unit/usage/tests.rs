@@ -76,7 +76,7 @@ fn a_use_stores_the_count_and_the_time_under_the_skill_name() {
     let stored: serde_json::Value = serde_json::from_str(&text).unwrap();
     assert_eq!(
         stored[USAGE_KEY]["deploy"],
-        serde_json::json!({ "usageCount": 1, "timestamp": NOW })
+        serde_json::json!({ "usageCount": 1, "lastUseAt": NOW })
     );
     assert_eq!(stored[USAGE_KEY]["deploy"].as_object().unwrap().len(), 2);
     // The fields of other features are still there, with their values.
@@ -88,6 +88,23 @@ fn a_use_stores_the_count_and_the_time_under_the_skill_name() {
         "{text}"
     );
     assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(1, NOW));
+}
+
+#[test]
+fn a_record_stored_under_the_earlier_field_name_is_still_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join(STATE_FILE);
+    std::fs::write(
+        &file,
+        format!("{{\"{USAGE_KEY}\":{{\"deploy\":{{\"usageCount\":2,\"timestamp\":{NOW}}}}}}}"),
+    )
+    .unwrap();
+    // It is read, and the next write stores it under the current name.
+    assert_eq!(read_usage_stats(&file).unwrap()["deploy"], used(2, NOW));
+    record_usage_in(&file, "review", NOW).unwrap();
+    let stored: serde_json::Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(stored[USAGE_KEY]["deploy"]["lastUseAt"], NOW);
+    assert!(stored[USAGE_KEY]["deploy"].get("timestamp").is_none());
 }
 
 #[test]

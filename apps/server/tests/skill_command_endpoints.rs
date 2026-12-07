@@ -1819,7 +1819,7 @@ async fn skill_search_is_registered_by_default_and_the_listing_points_to_it() {
     // the name of the command.
     let first = release_record(&state_file);
     assert_eq!(first["usageCount"], 1, "{first}");
-    assert!(first["timestamp"].is_u64(), "{first}");
+    assert!(first["lastUseAt"].is_u64(), "{first}");
     assert_eq!(first.as_object().unwrap().len(), 2, "{first}");
 
     // Using it again at once does not count: repeated uses within a minute are
