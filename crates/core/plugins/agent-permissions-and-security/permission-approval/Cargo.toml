@@ -54,6 +54,9 @@ features = ["rt", "sync", "time", "macros"]
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
+[ "dependencies"."permission-contracts" ]
+"workspace" = true
+
 [dev-dependencies]
 
 [ "dev-dependencies"."codeagent-plugin-tool-runtime" ]

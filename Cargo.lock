@@ -839,6 +839,7 @@ dependencies = [
  "hex",
  "model-access-contracts",
  "observability-service-contracts",
+ "permission-contracts",
  "serde",
  "serde_json",
  "sha2",
@@ -1389,6 +1390,7 @@ dependencies = [
  "getrandom 0.3.4",
  "model-access-contracts",
  "observability-service-contracts",
+ "permission-contracts",
  "serde",
  "serde_json",
  "shell-contracts",
@@ -4419,6 +4421,8 @@ name = "permission-contracts"
 version = "0.1.0"
 dependencies = [
  "cordis-plugin-sdk",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

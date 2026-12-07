@@ -21,21 +21,20 @@ TODO(权限审批衔接)：Ask 的独立服务可用；真实工具/权限事件
 
 通过 Cordis 的 PermissionApprovalService 调用这些方法。插件不做身份认证和访问控制，谁能调用这些方法由 SDK 或 server 统一处理。每个请求带有自己的范围（subject、workspace、session），用于确定它属于哪个会话。
 
-其他插件可通过以下方式查询会话的待审批数量（需引入 `ManagePermissionApproval` trait）：
+其他插件查询会话的待审批数量时，通过共享契约 `permission-contracts` 的 `PendingPermissionAsksService`（服务名 `codeagent.approval.pending_asks`）调用，不依赖审批插件的实现：
 
 ```rust,ignore
-use codeagent_plugin_permission_approval::contracts::{
-    permission_approval::ManagePermissionApproval,
-    services::permission_approval::PermissionApprovalService,
-};
+use permission_contracts::{CountPendingPermissionAsks, PendingPermissionAsksService};
 
 let count = context
-    .get::<PermissionApprovalService>()?
+    .get::<PendingPermissionAsksService>()?
     .call_async(|service, _| async move {
         service.count_pending_permission_asks(session_id).await
     })
     .await??;
 ```
+
+Agent Runtime 在收到 `permission.replied` 后按调用时刻从根目录查找这个服务：审批插件可能晚于 Runtime 挂载，不能用挂载时固定的依赖绑定。计数归零表示该会话的等待结束，Runtime 才会把实例从 `pending` 切回运行。
 
 计数是查询时的快照，汇总 session ID 完全相同的所有主体和工作区；未指定 session 的请求不计入。查询会先处理到期状态，仅统计 `AskState::Pending`，不包含已批准但仍在处理 Always 授权效果的请求。没有待办或会话未知时返回 `0`，空 session ID 返回 `ApprovalError::InvalidRequest`；服务或存储不可用时返回错误。调用权限与其他审批方法一样由宿主控制。
 

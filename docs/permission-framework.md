@@ -148,6 +148,9 @@ evaluate_permission
 | permission.rules.add 新增规则 | 权限 | `EditPermissionRulesService::add_permission_rule` | 已实现 |
 | permission.rules.delete 删除规则 | 权限 | `EditPermissionRulesService::delete_permission_rule` | 已实现 |
 | permission.explain 审批风险解释（仅 v2） | 审批 | `ExplainPermissionService::explain_permission` | 已实现 |
+| 按会话统计待审批数量（内部） | 审批 | `PendingPermissionAsksService::count_pending_permission_asks` | 已实现 |
+
+Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked` 到达时把该会话实例切到 `pending`（对外 `requires_action`）；`permission.replied` 到达时通过上面这个内部服务查询会话剩余的待审批数量，归零才恢复运行。计数按会话聚合，同一会话的多条请求不会提前结束等待。
 
 几条需要知道的行为：
 
@@ -269,7 +272,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 ## 对外通知事件
 
-权限模块按事件清单发出五个通知事件，定义在插件的 `src/contracts/services/permission/events.rs`。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
+权限模块按事件清单发出五个通知事件，定义在共享契约 `crates/core/contracts/permission-contracts/src/events.rs`，权限、审批和 Agent Runtime 监听同一个 Rust 类型。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
 
 | 事件 | 何时发出 | 主要内容 |
 |---|---|---|
@@ -287,6 +290,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 - `permission.rules_updated` 只在规则属于某个会话时带 `sessionID`。通过接口按目录增删规则属于工作区级变更，不带 `sessionID`，只能从全局事件流收到。
 - SDK 里另有 `permission.requested`，按约定不实现。
 - 被取消的请求（会话中止、级联拒绝）按 `reject` 通知。
+- Agent Runtime 监听 `permission.asked` / `permission.replied`：前者发布 `agent/asked` 与 `session.state_changed(requires_action)`，后者在计数归零时发布 `agent/replied` 与 `session.state_changed(running)`；`permission.timeout` 之后紧跟的 `permission.replied(reject)` 同样参与计数。
 - Agent 信息由发起方在请求的展示资料里提供（`details.agent`，含 `id`、`name`、`color`），没有提供时 `permission.asked` 不带这三个字段。
 - 原来的 `approval.asked` 等内部事件已经删除，测试改为监听 `permission.*` 事件。
 - 服务端的外层信封另有 `occurred_at`（服务端推送时刻的日期时间字符串），和事件里的 `timestamp` 不是同一个字段。
@@ -383,7 +387,9 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 |---|---|
 | [lib.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/mod.rs) | 导出权限、规则、Ask 的领域模块和 Cordis 服务 |
 | [permission/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/mod.rs) | 权限 Service 入口 |
-| [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs) | 本地候选 PermissionCheck 事件；当前没有监听注册，等待真实上游契约后替换或调整。 |
+| [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs) | 原路径转发：通知事件已移到共享契约 `permission-contracts`，权限、审批和 Agent Runtime 监听同一个 Rust 类型。 |
+| [permission-contracts/events.rs](../crates/core/contracts/permission-contracts/src/events.rs) | 五个权限通知事件的属性、事件类型和微秒时间戳。 |
+| [permission-contracts/pending_asks.rs](../crates/core/contracts/permission-contracts/src/pending_asks.rs) | `CountPendingPermissionAsks` 端口与 `PendingPermissionAsksService` 服务槽；审批插件实现并发布，Agent Runtime 查询。 |
 | [permission/extensions.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/extensions.rs) | 模式/策略服务声明与 Cordis 接入 |
 | [permission/get_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_mode.rs) | 通过 Cordis 查找可用权限模式，并把模式调用交给 Cordis 的服务引用处理。 |
 | [permission/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_check_rules.rs) | 通过 Cordis 查询当前已接入的可选检查项；不读取某个会话的具体规则数据。 |
