@@ -122,7 +122,7 @@ impl CompactEngine for FakeEngine {
         let count = request.messages.len();
         Box::pin(async move {
             self.seen_message_counts.lock().unwrap().push(count);
-            Ok("summary text".to_owned())
+            Ok("<analysis>model draft</analysis>\n<summary>summary text</summary>".to_owned())
         })
     }
 }

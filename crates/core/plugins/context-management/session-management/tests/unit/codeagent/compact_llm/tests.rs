@@ -228,20 +228,6 @@ fn partial_prompts_select_the_documented_direction_semantics() {
 }
 
 #[test]
-fn format_compact_summary_strips_analysis_and_turns_summary_tags_into_a_title() {
-    let raw =
-        "<analysis>private draft</analysis>\n<summary>\n1. Primary Request: ship it\n</summary>";
-
-    let formatted = prompt::format_compact_summary(raw);
-
-    assert!(!formatted.contains("private draft"));
-    assert!(!formatted.contains("<analysis>"));
-    assert!(!formatted.contains("<summary>"));
-    assert!(formatted.contains("Compact summary"));
-    assert!(formatted.contains("1. Primary Request: ship it"));
-}
-
-#[test]
 fn extract_raw_summary_returns_the_inner_summary_text() {
     let raw = "<analysis>draft</analysis><summary>hello world</summary>";
 

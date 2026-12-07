@@ -346,7 +346,7 @@ async fn write_rate_limit_uses_profile_and_returns_retry_after() {
 }
 
 #[tokio::test]
-async fn web_shell_is_same_origin_and_api_still_requires_a_credential() {
+async fn retired_web_shell_is_absent_and_api_requires_a_credential() {
     let directory = tempfile::tempdir().unwrap();
     let service = LocalService::open(directory.path(), loopback(), TOKEN)
         .await
@@ -356,21 +356,13 @@ async fn web_shell_is_same_origin_and_api_still_requires_a_credential() {
     let serve = tokio::spawn(service.serve_until(async {
         let _ = stopped.await;
     }));
-    let page = get(addr, "/ui", "").await;
-    assert!(page.starts_with("HTTP/1.1 200"));
-    assert!(page.contains("content-security-policy:"));
-    assert!(page.contains("CodeAgent"));
-    let script = get(addr, "/ui/main.mjs", "").await;
-    assert!(script.starts_with("HTTP/1.1 200"));
-    assert!(script.contains("content-type: text/javascript"));
-    let commands = get(addr, "/ui/commands.mjs", "").await;
-    assert!(commands.starts_with("HTTP/1.1 200"));
-    assert!(commands.contains("content-type: text/javascript"));
-    let prompt_activity = get(addr, "/ui/prompt-activity.mjs", "").await;
-    assert!(prompt_activity.starts_with("HTTP/1.1 200"));
-    assert!(prompt_activity.contains("content-type: text/javascript"));
     assert!(
-        get(addr, "/ui/api.mjs", "Origin: http://example.invalid\r\n")
+        get(addr, "/ui", &format!("Authorization: Bearer {TOKEN}\r\n"))
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
+    assert!(
+        get(addr, "/api/v1/status", "Origin: http://example.invalid\r\n")
             .await
             .starts_with("HTTP/1.1 403")
     );
@@ -625,7 +617,7 @@ fn invalid_profile_publishes_a_sanitized_startup_result() {
     let directory = tempfile::tempdir().unwrap();
     let invalid = directory.path().join("profile.yaml");
     std::fs::write(&invalid, "unmodeled_secret: config-sensitive-text\n").unwrap();
-    let failed = std::process::Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
+    let failed = std::process::Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .args([
             "--data-dir",
             directory.path().to_str().unwrap(),

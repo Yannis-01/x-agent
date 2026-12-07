@@ -490,7 +490,7 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
 }
 
 /// `tool.execute.after` 出口：产出路径同步执行 PostToolUse（可应用 updatedToolOutput），
-/// 失败路径（previous.is_error）同步执行 PostToolUseFailure；两者的 additionalContext
+/// 失败结果同步执行 PostToolUseFailure；两者的 additionalContext
 /// 与阻断理由以 system-reminder 并入结果文本，同轮进模型。
 async fn tool_after_handler(
     engine: &HooksHandle,

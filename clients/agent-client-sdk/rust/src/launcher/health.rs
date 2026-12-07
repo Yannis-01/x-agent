@@ -19,18 +19,11 @@ const NEXT_RETRY: Duration = Duration::from_secs(90);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(140);
 const UNREACHABLE: Duration = Duration::from_secs(600);
 
-#[allow(dead_code)]
-pub(super) enum Scenario {
-    Local,
-    Remote,
-}
-
 pub(super) async fn monitor(
     child: Arc<Mutex<ManagedChild>>,
     ready: ReadyServer,
     config_dir: PathBuf,
     logger: Option<Logger>,
-    scenario: Scenario,
 ) {
     let process_exit = async {
         let mut child = child.lock().await;
@@ -62,12 +55,7 @@ pub(super) async fn monitor(
         LogLevel::Error,
         &format!("CodeAgent health DEAD: {}", payload.detail),
     );
-    emit(match scenario {
-        Scenario::Local => LifecycleEvent::Kill(payload),
-        Scenario::Remote => LifecycleEvent::Lost {
-            base_url: ready.base_url,
-        },
-    });
+    emit(LifecycleEvent::Kill(payload));
 }
 
 async fn probe(ready: &ReadyServer, logger: Option<&Logger>) -> &'static str {

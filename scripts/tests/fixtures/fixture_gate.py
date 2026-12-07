@@ -16,6 +16,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 from test_release_assets import PUBLIC, fixture_keys  # noqa: E402
 from release_assets import crypto, release_bundle  # noqa: E402
 from release_build import ROOT, native_identity  # noqa: E402
+from release_compatibility import ReleaseInput, release_artifact  # noqa: E402
+from release_compatibility_runtime import exercise_runtime  # noqa: E402
 from release_tls import fixture_release_tls  # noqa: E402
 
 FIXTURE_VERSION = "1.2605.04.01"
@@ -110,7 +112,7 @@ def fixture_first_install(root, archive, signature, expected_version):
     if json.loads(lookup)["current"] != current:
         raise RuntimeError("the installer-provided root does not select the installed release")
     server = (release_root / "versions" / current["version"] / current["commitId"]
-              / "bin" / f"codeagent-server{suffix}")
+              / "bin" / f"codeagent{suffix}")
     fixture_legacy_launcher(root, installed / f"codeagent-launcher{suffix}", server, current, environment)
     fixture_release_tls(root / "private catalog TLS", server, environment, expected_version)
     data = (root / "retained service data").resolve()
@@ -187,6 +189,10 @@ def main():
             "--smoke", "--plugin-smoke-package", package)
         if not options.allow_dirty:
             fixture_first_install(root, archive, signature, FIXTURE_VERSION)
+            runtime = root / "runtime"
+            runtime.mkdir()
+            with release_artifact(ReleaseInput(archive, signature, public_key), delivery=True) as release:
+                print("Runtime checks:", ", ".join(exercise_runtime(runtime, release, None)))
 
 
 if __name__ == "__main__":

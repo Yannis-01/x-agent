@@ -91,7 +91,6 @@ pub(crate) mod stop_control;
 pub(crate) mod worker_health;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};
-mod ui;
 pub(crate) mod wasi_memory;
 pub(crate) mod wasi_online;
 mod wasi_tool;

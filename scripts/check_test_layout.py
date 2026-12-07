@@ -8,7 +8,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 RUST_TEST = re.compile(r"^[ \t]*#\[(?:[A-Za-z_][A-Za-z0-9_]*::)*test\s*(?:\(|\])", re.MULTILINE)
 PYTHON_TEST = re.compile(r"test_[a-z0-9_]+\.py")
-WEB_TEST = re.compile(r"[a-z0-9]+(?:-[a-z0-9]+)*\.test\.mjs")
 RUST_SUITE = re.compile(r"[a-z][a-z0-9_]*\.rs")
 SUPPORT_DIRECTORIES = {"fixtures", "support"}
 RUST_TEST_SUBDIRECTORIES = SUPPORT_DIRECTORIES | {"unit"}
@@ -49,18 +48,6 @@ def check_layout(root):
                     problem(path, "standalone Rust fixture programs belong in tests/fixtures/")
             for path in (member / "test_support").rglob("*.rs"):
                 problem(path, "shared Rust test helpers belong in tests/support/")
-
-    web = root / "clients" / "web"
-    for path in web.rglob("*.mjs"):
-        parts = path.relative_to(web).parts
-        if parts[0] == "tests":
-            if (len(parts) > 2 and parts[1] in SUPPORT_DIRECTORIES
-                    and not path.name.endswith(".test.mjs")):
-                continue
-            if len(parts) != 2 or not WEB_TEST.fullmatch(path.name):
-                problem(path, "Node test entries use clients/web/tests/<kebab-case>.test.mjs")
-        elif path.name.endswith(".test.mjs"):
-            problem(path, "Node test entries belong in clients/web/tests/")
 
     for package in ("scripts", "contracts/proto", "contracts/schemas"):
         directory = root / package

@@ -12,7 +12,6 @@ on:
       - 'app/**'
       - 'plugins/**'
       - 'kernel/**'
-      - 'crates/core/contracts/core-sdk/**'
       - 'commons/**'
       - 'migrations/**'
       - 'scripts/**'
