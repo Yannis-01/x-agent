@@ -1,5 +1,7 @@
 //! Publication from a staging directory restricted to the Core process identity.
 
+mod removal;
+
 use super::{DIRECTORY_FLAGS, ParentDir, unix_cstring};
 use rustix::{
     fs::{self, AtFlags, Mode, OFlags},

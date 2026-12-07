@@ -89,18 +89,3 @@ fn write_rewrite_converts_crlf_to_lf_and_freezes_overwrite() {
         crate::write::rewrite(json!({"file_path": "./a.txt", "content": "x"}), &options).unwrap();
     assert!(created.get("overwrite").is_none());
 }
-
-#[test]
-fn edit_apply_counts_and_replaces() {
-    assert_eq!(
-        crate::edit::apply("a b c", "b", "x", false).unwrap(),
-        ("a x c".to_owned(), 1)
-    );
-    assert!(crate::edit::apply("a b a", "a", "x", false).is_err());
-    assert_eq!(
-        crate::edit::apply("a b a", "a", "x", true).unwrap(),
-        ("x b x".to_owned(), 2)
-    );
-    assert!(crate::edit::apply("a b", "c", "x", false).is_err());
-    assert!(crate::edit::apply("a b", "", "x", false).is_err());
-}

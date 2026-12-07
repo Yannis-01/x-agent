@@ -1,6 +1,6 @@
 //! W1: the final Write definition implements atomic creation and explicit
 //! version-checked overwrite. No model read-state, editing proof, history or
-//! direct OS I/O. Overwrite re-reads within this call; the model never supplies
+//! direct OS I/O. Overwrite observes the version within this call; the model never supplies
 //! a version token.
 use crate::file_workflow::{FileControl, WriteOptions, expand, normalize, unc};
 use crate::kia_files::{KIA_FILE_DENY_MESSAGE, KiaFileInterceptor};
@@ -113,7 +113,7 @@ pub(crate) fn definition(
     let (guard_options, guard_kia, guard_owner) = (options.clone(), kia.clone(), owner.clone());
     Ok(ToolDefinition::new(
         ToolName::new(WRITE_TOOL_NAME)?,
-        "Write a UTF-8 file from file_path and content. Relative paths use the trusted working directory; new text uses LF. By default this assembly atomically creates absent targets and rejects existing files. With overwrite=true it re-reads the existing file and replaces it only if the version is unchanged at publication; a concurrent change is rejected. The result is a bounded diff and grants no editing baseline.",
+        "Write a UTF-8 file from file_path and content. Relative paths use the trusted working directory; new text uses LF. By default this assembly atomically creates absent targets and rejects existing files. With overwrite=true it observes the existing file version and replaces the file only if the version is unchanged at publication; a concurrent change is rejected. The result is a bounded diff and grants no editing baseline.",
         json!({"type":"object","additionalProperties":false,"required":["file_path","content"],"properties":{
             "file_path":{"type":"string","minLength":1},"content":{"type":"string"},
             "overwrite":{"type":"boolean"}}}),
@@ -150,7 +150,7 @@ pub(crate) fn definition(
 #[serde(deny_unknown_fields)]
 struct Diff {
     path: String,
-    before: String,
+    before: Option<String>,
     after: String,
     create: bool,
 }
@@ -215,29 +215,24 @@ async fn execute(
         Ok(target) => target,
         Err(error) => return fs_error(error),
     };
-    let physical = normalize(target.key().as_path()).map_err(|_| ToolRuntimeError::Unavailable)?;
+    let physical =
+        normalize(&fs.process_path(&target)).map_err(|_| ToolRuntimeError::Unavailable)?;
     if !control.kia(kia, &options.main_cwd, &physical).await?
         || !options.grants.allows(&physical)
         || (unc(&physical) && !unc(path))
     {
         return Ok(denied());
     }
-    // Overwrite reads the current text and version within this same call and
-    // publishes with ReplaceIfVersion. The provider re-checks under its own
-    // lock; an intervening change is StaleVersion, never a silent merge.
-    let previous = if input.overwrite {
-        match control.run(fs.read_text(&target, control.signal())).await? {
-            Ok(read) => Some(read),
+    let intent = if input.overwrite {
+        match control.run(fs.stat(&target, control.signal())).await? {
+            Ok(Some(stat)) => FsWriteIntent::ReplaceIfVersion {
+                version: stat.version,
+            },
+            Ok(None) => return known("File does not exist; overwrite requires an existing file"),
             Err(error) => return fs_error(error),
         }
     } else {
-        None
-    };
-    let intent = match &previous {
-        Some(read) => FsWriteIntent::ReplaceIfVersion {
-            version: read.version.clone(),
-        },
-        None => FsWriteIntent::CreateIfAbsent,
+        FsWriteIntent::CreateIfAbsent
     };
     let outcome = match control
         .settle_write(fs.write_text(&target, &input.content, intent, control.signal()))
@@ -263,11 +258,14 @@ async fn execute(
         }
         (s[..end].to_owned(), end < s.len())
     };
-    let (before, before_truncated) = match &previous {
-        Some(read) => cut(&read.text),
-        None => (String::new(), false),
+    let (before, before_truncated) = match outcome.before.as_deref() {
+        Some(text) => {
+            let (prefix, truncated) = cut(text);
+            (Some(prefix), truncated)
+        }
+        None => (None, input.overwrite),
     };
-    let (after, after_truncated) = cut(&input.content);
+    let (after, after_truncated) = cut(&outcome.after);
     raw(Output {
         diff: Some(Diff {
             path: input.file_path,
@@ -292,14 +290,19 @@ fn fs_error(error: FsError) -> Result<ToolBodyOutput, ToolRuntimeError> {
         FsErrorCode::AlreadyExists => known(
             "File already exists; set overwrite=true to replace it after an in-call version check",
         ),
-        FsErrorCode::NotRegularFile => known("Write requires an absent regular-file target"),
+        FsErrorCode::NotRegularFile => known("Write requires a regular-file target"),
         FsErrorCode::NotFound => known("The write target could not be resolved"),
         FsErrorCode::NotText => known("Write requires supported UTF-8 text"),
-        FsErrorCode::TooLarge => known("Write content exceeds the provider text limit"),
+        FsErrorCode::TooLarge => known("File is too large to process"),
+        FsErrorCode::NotDirectory => known("A path component is not a directory"),
+        FsErrorCode::EditNotFound
+        | FsErrorCode::AmbiguousEdit
+        | FsErrorCode::PatchMismatch
+        | FsErrorCode::SameTarget => Err(ToolRuntimeError::Execution {
+            detail: "Filesystem returned an unexpected error for a write".into(),
+        }),
         FsErrorCode::PermissionDenied => known("Host permissions denied the write"),
-        FsErrorCode::StaleVersion => {
-            known("Write target identity changed; the creation was refused")
-        }
+        FsErrorCode::StaleVersion => known("Write target identity changed; the write was refused"),
     }
 }
 fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
@@ -309,7 +312,12 @@ fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
         })?;
     let content = match (&output.error, &output.diff) {
         (Some(error), _) => error.clone(),
-        (None, Some(diff)) => format!("Created {}\n{}", diff.path, diff.after),
+        (None, Some(diff)) => format!(
+            "{} {}\n{}",
+            if diff.create { "Created" } else { "Updated" },
+            diff.path,
+            diff.after
+        ),
         _ => {
             return Err(ToolRuntimeError::Execution {
                 detail: "Write descriptor received no result".into(),

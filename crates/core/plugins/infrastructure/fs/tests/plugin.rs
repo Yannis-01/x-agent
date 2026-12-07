@@ -126,6 +126,7 @@ async fn local_reads_offer_bounded_bytes_and_utf8() {
         FileSystemConfig {
             cwd: workspace.path().to_owned(),
             max_text_bytes: 4,
+            diff_basis_max_bytes: 1024,
         },
     )
     .await;

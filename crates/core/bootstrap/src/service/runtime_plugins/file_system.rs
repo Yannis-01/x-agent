@@ -21,6 +21,7 @@ pub(super) async fn mount(
             FileSystemConfig {
                 cwd,
                 max_text_bytes: fs.max_text_bytes,
+                diff_basis_max_bytes: fs.diff_basis_max_bytes,
             },
         )
         .await?;
