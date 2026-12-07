@@ -30,6 +30,9 @@ impl ManagePermissionApproval for PermissionApprovalService {
     ) -> ApprovalFuture<'_, PendingAskPage> {
         self.0.get_pending_permission_asks(q)
     }
+    fn count_pending_permission_asks(&self, session_id: String) -> ApprovalFuture<'_, usize> {
+        self.0.count_pending_permission_asks(session_id)
+    }
     /// 列出全部待审批请求，转发给业务实现。
     fn list_pending_permissions(
         &self,

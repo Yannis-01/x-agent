@@ -5,6 +5,129 @@ use std::{sync::Arc, time::Duration};
 use support::permission_approval::*;
 use support::permission_evaluate::runtime;
 
+/// Session counts span subjects and workspaces without a page-size cap.
+#[tokio::test]
+async fn pending_ask_count_by_session_is_not_paginated() {
+    let runtime = runtime();
+    let (owner, m) = mount(
+        &runtime.context(),
+        Arc::new(TestClock::default()),
+        ApprovalLimits::default(),
+    )
+    .await;
+    assert_eq!(
+        m.count_pending_permission_asks("s".into()).await.unwrap(),
+        0
+    );
+    for index in 0..105 {
+        let mut r = request(&format!("pending-{index}"));
+        r.scope.subject = format!("subject-{}", index % 2);
+        r.scope.workspace = Some(format!("workspace-{}", index % 3));
+        m.create_permission_ask(r).await.unwrap();
+    }
+    let mut other = request("other-session");
+    other.scope.session = Some("other".into());
+    m.create_permission_ask(other).await.unwrap();
+    let mut unscoped = request("no-session");
+    unscoped.scope.session = None;
+    m.create_permission_ask(unscoped).await.unwrap();
+
+    assert_eq!(
+        m.count_pending_permission_asks("s".into()).await.unwrap(),
+        105
+    );
+    assert_eq!(
+        m.count_pending_permission_asks("other".into())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        m.count_pending_permission_asks("missing".into())
+            .await
+            .unwrap(),
+        0
+    );
+    assert!(matches!(
+        m.count_pending_permission_asks(String::new()).await,
+        Err(ApprovalError::InvalidRequest(_))
+    ));
+    owner.dispose().await.unwrap();
+}
+
+/// Queries reflect replies, cancellation and expiry at the exact deadline.
+#[tokio::test]
+async fn pending_ask_count_excludes_terminal_requests() {
+    let runtime = runtime();
+    let clock = Arc::new(TestClock::default());
+    let (owner, m) = mount(&runtime.context(), clock.clone(), ApprovalLimits::default()).await;
+    for (index, choice) in [ReplyChoice::Once, ReplyChoice::Reject]
+        .into_iter()
+        .enumerate()
+    {
+        let id = m
+            .create_permission_ask(request(&format!("reply-{index}")))
+            .await
+            .unwrap()
+            .request
+            .id;
+        assert_eq!(
+            m.count_pending_permission_asks("s".into()).await.unwrap(),
+            1
+        );
+        m.reply_permission_approval(reply(&id, "reply", choice))
+            .await
+            .unwrap();
+        assert_eq!(
+            m.count_pending_permission_asks("s".into()).await.unwrap(),
+            0
+        );
+    }
+    let id = m
+        .create_permission_ask(request("cancel"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    m.cancel_permission_ask(CancelAsk {
+        request_id: id,
+        command_id: "cancel".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        m.count_pending_permission_asks("s".into()).await.unwrap(),
+        0
+    );
+
+    let mut expiring = request("expire");
+    expiring.timeout = Some(Duration::from_millis(10));
+    let expired_id = m.create_permission_ask(expiring).await.unwrap().request.id;
+    m.create_permission_ask(request("no-timeout"))
+        .await
+        .unwrap();
+    clock.advance(9);
+    assert_eq!(
+        m.count_pending_permission_asks("s".into()).await.unwrap(),
+        2
+    );
+    clock.advance(1);
+    assert_eq!(
+        m.count_pending_permission_asks("s".into()).await.unwrap(),
+        1
+    );
+    assert_eq!(
+        m.get_permission_ask(expired_id).await.unwrap().state,
+        AskState::Expired
+    );
+    m.cancel_scope_permission_asks(scope()).await.unwrap();
+    assert_eq!(
+        m.count_pending_permission_asks("s".into()).await.unwrap(),
+        0
+    );
+    owner.dispose().await.unwrap();
+}
+
 /// SDV for retained semantic creation.
 /// # Brief
 /// Retries return one random ID even when new-request capacity is full.
