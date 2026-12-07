@@ -1,3 +1,4 @@
+use super::session_append_invoke::session_service;
 use super::{LoopContext, LoopEngine};
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
@@ -9,8 +10,7 @@ use context_management_contracts::{
 use cordis_plugin_sdk::ServiceLookupError;
 use core_contracts::ModelRef;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role,
-    SystemBlock,
+    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role, SystemBlock,
 };
 
 impl LoopEngine {
@@ -45,6 +45,7 @@ impl LoopEngine {
                 session_id, model, QuerySource(query_source.into()),
             ) => result?,
         };
+        let has_snapshot = snapshot.is_some();
         let (mut messages, system, mut tools) = if let Some(snapshot) = snapshot {
             (snapshot.messages, snapshot.system, snapshot.tools)
         } else {
@@ -68,27 +69,52 @@ impl LoopEngine {
                         .is_none_or(|allow| allow.iter().any(|allowed| allowed == &tool.name))
             })
         });
-        let messages = ctx.request_messages.get_or_insert_with(|| {
-            let prompt = &ctx.input.prompt.text;
-            let has_input = ctx.user_input_persisted && messages.last().is_some_and(|message| {
-                message.role == Role::User
-                    && match &message.content {
-                        MessageContent::Text(text) => text == prompt,
-                        MessageContent::Blocks(blocks) => matches!(
-                            blocks.as_slice(), [ContentBlock::Text { text, .. }] if text == prompt
-                        ),
-                    }
-            });
-            if !has_input {
+        let sessions = match self.plugin_ctx.as_ref() {
+            Some(plugin_ctx) => session_service(plugin_ctx)?,
+            None => None,
+        };
+        // 会话是对话的唯一来源：上下文插件把插队输入、静态段等写成会话消息，每轮重新
+        // 装配即可立即生效。没有会话服务时退回「首轮快照 + 本 Run 产生的消息」。
+        let messages = if has_snapshot && sessions.is_some() {
+            if !ctx.user_input_persisted {
                 messages.push(AdapterMessage {
                     role: Role::User,
-                    content: MessageContent::Text(prompt.clone()),
+                    content: MessageContent::Text(ctx.input.prompt.text.clone()),
                 });
             }
             remove_incomplete_tools(&mut messages);
             messages
-        });
-        let messages = messages.iter().chain(&ctx.model_history).cloned().collect();
+        } else {
+            ctx.request_messages.get_or_insert_with(|| {
+                let prompt = &ctx.input.prompt.text;
+                let has_input = ctx.user_input_persisted
+                    && messages.last().is_some_and(|message| {
+                        message.role == Role::User
+                            && match &message.content {
+                                MessageContent::Text(text) => text == prompt,
+                                MessageContent::Blocks(blocks) => matches!(
+                                    blocks.as_slice(),
+                                    [ContentBlock::Text { text, .. }] if text == prompt
+                                ),
+                            }
+                    });
+                if !has_input {
+                    messages.push(AdapterMessage {
+                        role: Role::User,
+                        content: MessageContent::Text(prompt.clone()),
+                    });
+                }
+                remove_incomplete_tools(&mut messages);
+                messages
+            });
+            ctx.request_messages
+                .as_ref()
+                .expect("request messages were assembled above")
+                .iter()
+                .chain(&ctx.model_history)
+                .cloned()
+                .collect()
+        };
         let mut metadata = model_access_contracts::inference::CallMetadata::default();
         metadata.query_source = Some(query_source.into());
         ctx.current_turn.request = Some(AdapterCall {

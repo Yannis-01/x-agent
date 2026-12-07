@@ -14,7 +14,10 @@ mod worker;
 
 use crate::{
     DefaultLoopFactory,
-    v2::session_context::session_context,
+    v2::{
+        queue::{QueueKind, steering},
+        session_context::session_context,
+    },
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
@@ -80,6 +83,20 @@ where
             retiring.shutdown(ShutdownMode::AbortActive).await
         })
         .map_err(|_| AgentError::RuntimeClosed)?;
+        // 插队输入经附件收集 waterfall 注入：监听器属于本代次的 Cordis 上下文，
+        // 随代次撤销一起释放。出队留在 Runtime 侧——按会话找到实例并取走插队输入；
+        // 附件的序列化与会话写入由上下文插件的注入入口统一完成。
+        let directory = controller.directory();
+        steering::listener::register(ctx.clone(), move |session_id| {
+            let instance = {
+                let registry = directory.lock().unwrap();
+                registry.entries.get(session_id).cloned()
+            };
+            instance
+                .map(|instance| instance.take_steer_inputs())
+                .unwrap_or_default()
+        })?;
+        steering::serializer::register(&ctx)?;
         Ok(Self { ctx, controller })
     }
 
