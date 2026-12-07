@@ -2,6 +2,7 @@ use super::session_append_invoke::session_service;
 use super::{LoopContext, LoopEngine};
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use context_management_contracts::{
     SessionId,
     context::{ContextApi, RequestContext, ViewError, service::ContextService},
@@ -14,10 +15,64 @@ use model_access_contracts::inference::{
 };
 
 impl LoopEngine {
+    /// 上下文组装的业务调用：前后各发布一条通知，结束通知带组装结果或失败原因。
     pub(super) async fn context_assembly(
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return self.assemble_context(ctx).await.map(|_| ());
+        };
+        let started = ev::ContextAssemblyStarted {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.input.run_id.clone(),
+            turn_id: ctx.current_turn.summary.turn_id.clone(),
+        };
+        let session_id = started.session_id.clone();
+        let run_id = started.run_id.clone();
+        let turn_id = started.turn_id.clone();
+        let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(started);
+        Self::report_emit_failure("loop.context_assembly_started", emitted);
+        let result = self.assemble_context(ctx).await;
+        let outcome = match &result {
+            Ok(message_count) => ev::ContextAssemblyOutcome::Completed {
+                message_count: *message_count,
+            },
+            Err((reason, message)) => ev::ContextAssemblyOutcome::Failed {
+                reason: *reason,
+                message: message.clone(),
+            },
+        };
+        let emitted =
+            plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(ev::ContextAssemblyCompleted {
+                session_id,
+                run_id,
+                turn_id,
+                outcome,
+            });
+        Self::report_emit_failure("loop.context_assembly_completed", emitted);
+        result.map(|_| ())
+    }
+
+    /// 通知事件发布失败只记一条调试日志。
+    fn report_emit_failure(
+        event: &'static str,
+        emitted: Result<(), cordis_plugin_sdk::DispatchError>,
+    ) {
+        if let Err(error) = emitted {
+            tracing::debug!(
+                target: super::LOG_TARGET,
+                event,
+                error = ?error,
+                "runtime_event_emit_failed"
+            );
+        }
+    }
+
+    async fn assemble_context(
+        &self,
+        ctx: &mut LoopContext,
+    ) -> Result<usize, (LoopErrorReason, String)> {
         let session_id = &ctx.input.session_id;
         let agent = &ctx.input.agent_context;
         let signal = ctx.input.cancellation.clone();
@@ -127,7 +182,12 @@ impl LoopEngine {
             budget: None,
             task_budget: None,
         });
-        Ok(())
+        let message_count = ctx
+            .current_turn
+            .request
+            .as_ref()
+            .map_or(0, |request| request.messages.len());
+        Ok(message_count)
     }
 
     async fn lookup_request_context(

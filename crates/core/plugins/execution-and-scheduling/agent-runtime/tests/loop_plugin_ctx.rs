@@ -2,6 +2,7 @@
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    ContextAssemblyCompletedEvent, ContextAssemblyOutcome, ContextAssemblyStartedEvent,
     LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
@@ -10,14 +11,15 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use codeagent_plugin_agent_runtime::DefaultLoopFactory;
 use context_management_contracts::context::service::ContextService;
-use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
+use cordis_plugin_sdk::{CallbackError, Event, InjectSpec, Listener, PluginRunContext, Runtime};
 use core_contracts::CancellationToken;
 use std::sync::{Arc, Mutex};
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
 use loop_services::{
-    TestContext, loop_context, model_context, publish_context, tool_then_final_model,
+    TestContext, final_answer_model, loop_context, model_context, publish_context,
+    tool_then_final_model,
 };
 
 fn input() -> LoopInput {
@@ -375,5 +377,66 @@ async fn sdv_loop_handle_without_plugin_ctx_completes_normally() {
     assert!(handle.plugin_ctx().is_none());
 
     let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+}
+
+/// 上下文组装的业务调用有开始和结束事件，结束事件带组装出的消息条数。
+#[tokio::test]
+async fn context_assembly_publishes_started_and_completed() {
+    let (_runtime, plugin_ctx) = loop_services::model_context(final_answer_model()).await;
+    let seen = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+    {
+        let sink = seen.clone();
+        plugin_ctx
+            .on(Listener::<ContextAssemblyStartedEvent>::sync(
+                move |_, payload| {
+                    sink.lock().unwrap().push((
+                        ContextAssemblyStartedEvent::NAME,
+                        payload.turn_id.to_string(),
+                    ));
+                    Ok(())
+                },
+            ))
+            .unwrap();
+    }
+    {
+        let sink = seen.clone();
+        plugin_ctx
+            .on(Listener::<ContextAssemblyCompletedEvent>::sync(
+                move |_, payload| {
+                    let detail = match payload.outcome {
+                        ContextAssemblyOutcome::Completed { message_count } => {
+                            format!("{}:{}", payload.turn_id, message_count)
+                        }
+                        ContextAssemblyOutcome::Failed { reason, .. } => {
+                            format!("{}:{:?}", payload.turn_id, reason)
+                        }
+                    };
+                    sink.lock()
+                        .unwrap()
+                        .push((ContextAssemblyCompletedEvent::NAME, detail));
+                    Ok(())
+                },
+            ))
+            .unwrap();
+    }
+    let report = DefaultLoopFactory::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    let seen = seen.lock().unwrap().clone();
+    let names: Vec<&str> = seen.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [
+            "agent-runtime/loop.context_assembly_started",
+            "agent-runtime/loop.context_assembly_completed",
+        ]
+    );
+    assert_eq!(seen[0].1, seen[1].1.split(':').next().unwrap());
+    assert!(seen[1].1.ends_with(":1"), "one user message is assembled");
     assert_eq!(report.outcome, LoopOutcome::Completed);
 }
