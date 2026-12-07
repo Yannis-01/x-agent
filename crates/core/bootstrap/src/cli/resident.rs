@@ -104,6 +104,7 @@ pub(super) fn publish(
     let stop = service_manager::launch::bearer()?;
     let signal = StopFile(stop_path(dir, &stop));
     let dir = dir.to_owned();
+    let resident_device_id = issuer.device_id().to_owned();
     let lifetime = Mutex::new(None);
     let publish = move || {
         issuer.issue(|address, token, expiry| {
@@ -123,7 +124,7 @@ pub(super) fn publish(
         })
     };
     publish()?;
-    service.resident_sdk = true;
+    service.bind_resident_sdk_device(resident_device_id);
     Ok((
         service.with_launcher_credential_renewal(publish),
         (!managed).then_some(signal),

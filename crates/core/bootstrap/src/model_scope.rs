@@ -2,6 +2,7 @@
 
 use crate::ServerState;
 use agent_runtime_contracts::TurnAdmissionScope;
+use codeagent_plugin_session_management::storage::ModelWorkspaceMatch;
 use core_contracts::ModelRouteScope;
 use model_access_contracts::ModelSelectionError;
 
@@ -31,6 +32,36 @@ pub(crate) fn resolve_model_workspace(
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<(ModelRouteScope, String)>, ModelScopeError> {
+    resolve_workspace(state, owner, workspace, directory, None)
+}
+
+pub(crate) fn authorize_desktop_catalog_scope(
+    state: &ServerState,
+    owner: Option<&str>,
+    directory: &str,
+    desktop_directory: &str,
+) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    let resolved = resolve_workspace(state, owner, None, Some(directory), Some(desktop_directory))?;
+    if let Some((scope, root)) = resolved {
+        load_workspace_settings(state, &scope, &root).map_err(|_| ModelScopeError::Unavailable)?;
+        return Ok(Some(scope));
+    }
+    // The desktop fallback applies only when the directory is unregistered for every owner.
+    if owner.is_some()
+        && resolve_workspace(state, None, None, Some(directory), Some(desktop_directory))?.is_some()
+    {
+        return Err(ModelScopeError::WorkspaceNotFound);
+    }
+    Ok(owner.map(|owner| ModelRouteScope::new(owner, None)))
+}
+
+fn resolve_workspace(
+    state: &ServerState,
+    owner: Option<&str>,
+    workspace: Option<&str>,
+    directory: Option<&str>,
+    desktop_directory: Option<&str>,
+) -> Result<Option<(ModelRouteScope, String)>, ModelScopeError> {
     if workspace.is_none() && directory.is_none() {
         return Ok(None);
     }
@@ -42,11 +73,21 @@ pub(crate) fn resolve_model_workspace(
         return Err(ModelScopeError::InvalidSelector);
     }
     let store = state.storage.as_ref().ok_or(ModelScopeError::Unavailable)?;
-    let scope = store
-        .model_workspace_scope(admission_scope(owner), workspace, directory)
+    match store
+        .model_workspace_scope(
+            admission_scope(owner),
+            workspace,
+            directory,
+            desktop_directory,
+        )
         .map_err(|_| ModelScopeError::Unavailable)?
-        .ok_or(ModelScopeError::WorkspaceNotFound)?;
-    Ok(Some(scope))
+    {
+        ModelWorkspaceMatch::Unique(scope, root) => Ok(Some((scope, root))),
+        ModelWorkspaceMatch::Missing if desktop_directory.is_some() => Ok(None),
+        ModelWorkspaceMatch::Missing | ModelWorkspaceMatch::Ambiguous => {
+            Err(ModelScopeError::WorkspaceNotFound)
+        }
+    }
 }
 
 pub(crate) fn load_session_model_scope(

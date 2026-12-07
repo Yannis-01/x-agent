@@ -470,6 +470,8 @@ impl LocalService {
                 runtime
                     .mount_service::<_, SettingsProvider>(SettingsPlugin, None)
                     .await?;
+                state.global_settings = Some(runtime.context().get().map_err(io::Error::other)?);
+                state.desktop_install_bin = crate::model_http::desktop_install_bin();
                 let telemetry = runtime
                     .mount_service::<_, ToolTelemetryService>(
                         ToolTelemetryPlugin,
@@ -571,7 +573,6 @@ impl LocalService {
                     runtime,
                     subprocess_host,
                     sdk_ready: None,
-                    resident_sdk: false,
                     transport,
                     bucket,
                     status_file,

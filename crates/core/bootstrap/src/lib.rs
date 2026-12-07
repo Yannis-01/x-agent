@@ -30,6 +30,7 @@ mod browser_socket;
 pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
+mod global_config_http;
 mod memory_ranker;
 mod model_http;
 mod model_inference;
@@ -104,7 +105,13 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
-        .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(model_http::CATALOG_PATH, get(model_http::get_v2_catalog))
+        .route(
+            global_config_http::PATH,
+            get(global_config_http::get)
+                .patch(global_config_http::patch)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(model_probe::MODELS_PATH, get(model_http::get_catalog))
         .route(
             model_probe::PROBE_PATH,

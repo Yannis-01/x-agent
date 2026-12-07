@@ -149,6 +149,10 @@ impl SettingsEngine {
         workspace: &WorkspaceHandle,
     ) -> Result<Document, SettingsError> {
         self.workspace(workspace)?;
+        self.read_user_global().await
+    }
+
+    pub(crate) async fn read_user_global(&self) -> Result<Document, SettingsError> {
         let global = self.global_target()?;
         let user = self.global_user()?;
         self.ensure_loaded(&user).await?;

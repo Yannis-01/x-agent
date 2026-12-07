@@ -1022,11 +1022,11 @@ impl LocalService {
         });
         let mut app = build_router(
             RouterContext {
+                resident: self.state.resident_device_id.is_some(),
                 state: self.state,
                 transport: self.transport,
                 release_routes,
                 sdk_ready,
-                resident: self.resident_sdk,
                 plugin_http: self.http.clone(),
                 edge: self
                     .runtime

@@ -121,7 +121,6 @@ pub struct LocalService {
     // holds a Weak reference, so the owner must outlive the tool plugins.
     #[allow(dead_code)]
     subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    pub(crate) resident_sdk: bool,
     sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
@@ -159,6 +158,10 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
+        self.state.resident_device_id = Some(Arc::from(device_id));
+    }
+
     pub fn with_release_query(
         mut self,
         config: codeagent_plugin_updates_and_operations::ReleaseQueryConfig,

@@ -3,10 +3,12 @@
 use crate::{
     ErrorResponse, RequestIdentity, ServerState,
     device_credentials::TokenScope,
-    model_scope::{ModelScopeError, authorize_model_catalog_scope, load_session_model_scope},
+    model_scope::{
+        ModelScopeError, authorize_desktop_catalog_scope, authorize_model_catalog_scope,
+        load_session_model_scope,
+    },
     write_json::WriteJson,
 };
-use agent_runtime_contracts::TurnAdmissionScope;
 use axum::{
     Json,
     extract::{Path, Query, State, rejection::QueryRejection},
@@ -24,7 +26,10 @@ use core_wire::{
 use model_access_contracts::services::LlmRuntime;
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError};
 use serde::Deserialize;
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    path::{Path as FsPath, PathBuf},
+};
 
 #[cfg(test)]
 #[path = "../tests/unit/model_http/tests.rs"]
@@ -49,21 +54,85 @@ pub(crate) async fn get_catalog(
     headers: HeaderMap,
     query: Result<Query<CatalogQuery>, QueryRejection>,
 ) -> Response {
+    catalog_response(state, headers, query, false).await
+}
+
+pub(crate) async fn get_v2_catalog(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    query: Result<Query<CatalogQuery>, QueryRejection>,
+) -> Response {
+    catalog_response(state, headers, query, true).await
+}
+
+async fn catalog_response(
+    state: ServerState,
+    headers: HeaderMap,
+    query: Result<Query<CatalogQuery>, QueryRejection>,
+    allow_desktop: bool,
+) -> Response {
     let authorization_state = state.clone();
     let authorized = tokio::task::spawn_blocking(move || {
-        let identity = provider_read_identity(&authorization_state, &headers)?;
-        let Query(query) = query.map_err(|_| ModelHttpError::InvalidSelector)?;
+        let (catalog_identity, desktop_identity) =
+            match provider_read_identity(&authorization_state, &headers) {
+                Ok(identity) => {
+                    let desktop = allow_desktop
+                        && ((authorization_state.auth_token.is_some()
+                            && matches!(identity, RequestIdentity::Launcher))
+                            || authorization_state.is_native_resident_client(&identity, &headers));
+                    let desktop_identity = desktop.then(|| identity.clone());
+                    (Ok(identity), desktop_identity)
+                }
+                Err(ModelHttpError::MissingCatalogScope) if allow_desktop => {
+                    let identity = authorization_state
+                        .identify(&headers, TokenScope::Read)
+                        .filter(|identity| {
+                            authorization_state.is_native_resident_client(identity, &headers)
+                        })
+                        .ok_or(ModelHttpError::MissingCatalogScope)?;
+                    (Err(ModelHttpError::MissingCatalogScope), Some(identity))
+                }
+                Err(error) => return Err(error),
+            };
+        let query = match query {
+            Ok(Query(query)) => query,
+            Err(_) => {
+                return Err(catalog_identity
+                    .err()
+                    .unwrap_or(ModelHttpError::InvalidSelector));
+            }
+        };
+        if let Some(identity) = desktop_identity
+            && query.workspace.is_none()
+            && let Some(directory) = query.directory.as_deref()
+            && let Some(bin) = authorization_state.desktop_install_bin.as_deref()
+            && let Some(canonical) = bin.to_str()
+            && FsPath::new(directory).is_absolute()
+            && FsPath::new(directory)
+                .canonicalize()
+                .is_ok_and(|path| path == bin)
+        {
+            let scope = authorize_desktop_catalog_scope(
+                &authorization_state,
+                identity.session_owner(),
+                directory,
+                canonical,
+            )?;
+            return Ok((scope, Some(identity)));
+        }
+        let identity = catalog_identity?;
         authorize_model_catalog_scope(
             &authorization_state,
             identity.session_owner(),
             query.workspace.as_deref(),
             query.directory.as_deref(),
         )
+        .map(|scope| (scope, None))
         .map_err(ModelHttpError::from)
     })
     .await;
-    let scope = match authorized {
-        Ok(Ok(scope)) => scope,
+    let (scope, desktop) = match authorized {
+        Ok(Ok(projection)) => projection,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return ModelHttpError::Unavailable.into_response(),
     };
@@ -79,12 +148,34 @@ pub(crate) async fn get_catalog(
     let result = tokio::task::spawn_blocking(move || {
         let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
         let project = |declared| project_catalog(catalog, scope.as_ref(), declared);
-        match &state.model_provider_management {
+        let mut response = match &state.model_provider_management {
             Some(management) => management
                 .with_catalog_declarations(scope.as_ref(), project)
                 .map_err(|_| ModelHttpError::Unavailable),
             None => Ok(project(BTreeMap::new())),
+        }?;
+        // The old TUI interprets this extra map entry as a pointer to the effective model.
+        if let Some(identity) = desktop
+            && !response.default.contains_key("default")
+        {
+            let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
+            match codeagent_plugin_cac_llm::initial_transcript_model(
+                catalog,
+                selector,
+                identity.admission_scope(),
+                scope.as_ref(),
+            ) {
+                Ok(model) => {
+                    response
+                        .default
+                        .insert("default".into(), model.provider_id.clone());
+                    response.default.insert(model.provider_id, model.model_id);
+                }
+                Err(ModelSelectionError::ModelUnavailable) => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        Ok::<_, ModelHttpError>(response)
     })
     .await;
     match result {
@@ -92,6 +183,30 @@ pub(crate) async fn get_catalog(
         Ok(Err(error)) => error.into_response(),
         Err(_) => ModelHttpError::Unavailable.into_response(),
     }
+}
+
+/// Resolves the bundled TUI location from the executable layout or the host's launch override.
+pub(crate) fn desktop_install_bin() -> Option<PathBuf> {
+    let name = format!("codeagent-tui{}", std::env::consts::EXE_SUFFIX);
+    let executable =
+        match std::env::var_os("CODEAGENT_TUI_EXECUTABLE").filter(|path| !path.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => std::env::current_exe()
+                .ok()?
+                .with_file_name("tui")
+                .join(&name),
+        };
+    let executable = executable.canonicalize().ok()?;
+    let tui_dir = executable.parent()?;
+    let bin = tui_dir.parent()?;
+    (executable.is_file()
+        && executable
+            .file_name()?
+            .to_str()?
+            .eq_ignore_ascii_case(&name)
+        && tui_dir.file_name()?.to_str()?.eq_ignore_ascii_case("tui")
+        && bin.file_name()?.to_str()?.eq_ignore_ascii_case("bin"))
+    .then(|| bin.to_path_buf())
 }
 
 fn project_catalog(
@@ -223,7 +338,9 @@ async fn session_model(
     let Some(identity) = state.identify(&headers, token_scope) else {
         return ModelHttpError::Unauthorized.into_response();
     };
-    let launcher = matches!(identity, RequestIdentity::Launcher);
+    let transcript_identity = (matches!(identity, RequestIdentity::Launcher)
+        || state.is_native_resident_client(&identity, &headers))
+    .then(|| identity.clone());
     let primary_state = state.clone();
     let primary_id = session_id.clone();
     let primary_request = request.clone();
@@ -245,12 +362,12 @@ async fn session_model(
         }
     })
     .await;
-    match result {
-        Ok(Err(ModelHttpError::SessionNotFound)) if launcher => {
-            model_response(transcript_session_model(&state, &session_id, request).await)
+    match (result, transcript_identity) {
+        (Ok(Err(ModelHttpError::SessionNotFound)), Some(identity)) => {
+            model_response(transcript_session_model(&state, &session_id, identity, request).await)
         }
-        Ok(result) => model_response(result),
-        Err(_) => ModelHttpError::Unavailable.into_response(),
+        (Ok(result), _) => model_response(result),
+        (Err(_), _) => ModelHttpError::Unavailable.into_response(),
     }
 }
 
@@ -270,12 +387,13 @@ fn model_response(result: Result<ModelRef, ModelHttpError>) -> Response {
 async fn transcript_session_model(
     state: &ServerState,
     session_id: &str,
+    identity: RequestIdentity,
     request: SessionModelRequest,
 ) -> Result<ModelRef, ModelHttpError> {
     let Some(port) = state.transcript_session_models.as_ref() else {
         return Err(ModelHttpError::SessionNotFound);
     };
-    // 转录会话尚无设备归属映射，此路径只接受已通过认证的 Launcher。
+    // 转录会话由本机 SessionService 核验。入口只接纳 Launcher 或宿主登记的本机常驻设备。
     let session_id = SessionId::from(session_id);
     let state = state.clone();
     let port = port.clone();
@@ -284,16 +402,26 @@ async fn transcript_session_model(
             .session(&session_id)
             .await
             .map_err(transcript_session_error)?;
+        let routes = identity
+            .session_owner()
+            .map(|owner| ModelRouteScope::new(owner, None));
         let initial_model = async |use_catalog_fallback: bool| {
             let state = state.clone();
+            let identity = identity.clone();
+            let routes = routes.clone();
             tokio::task::spawn_blocking(move || {
                 let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-                let scope = TurnAdmissionScope::Launcher;
+                let scope = identity.admission_scope();
                 if use_catalog_fallback {
                     let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
                     Ok(codeagent_plugin_cac_llm::initial_transcript_model(
-                        catalog, selector, scope, None,
+                        catalog,
+                        selector,
+                        scope,
+                        routes.as_ref(),
                     )?)
+                } else if let Some(routes) = routes.as_ref() {
+                    Ok(selector.initial_model_for(scope, routes)?)
                 } else {
                     Ok(selector.initial_model(scope)?)
                 }
@@ -310,7 +438,10 @@ async fn transcript_session_model(
             }
             SessionModelRequest::Set(model) => {
                 let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                if !catalog.is_available(&model) {
+                if !routes.as_ref().map_or_else(
+                    || catalog.is_available(&model),
+                    |scope| catalog.is_available_for(scope, &model),
+                ) {
                     return Err(ModelHttpError::UnknownModel);
                 }
                 model
@@ -418,6 +549,7 @@ pub(crate) enum ModelHttpError {
     Unauthorized,
     MissingCatalogScope,
     InvalidSelector,
+    InvalidModelReference,
     WorkspaceNotFound,
     SessionNotFound,
     UnknownModel,
@@ -466,6 +598,11 @@ impl IntoResponse for ModelHttpError {
                 Status::BAD_REQUEST,
                 "config.invalid_request",
                 "invalid provider catalog query",
+            ),
+            Self::InvalidModelReference => (
+                Status::BAD_REQUEST,
+                "validation",
+                "model must be a provider/model reference",
             ),
             Self::WorkspaceNotFound => (Status::NOT_FOUND, "not_found", "workspace not found"),
             Self::SessionNotFound => (Status::NOT_FOUND, "not_found", "session not found"),

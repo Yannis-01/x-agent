@@ -47,6 +47,7 @@ pub(crate) type ModelSettingsRefresh = dyn Fn(ModelRouteScope) -> std::pin::Pin<
     + Sync;
 
 /// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
+#[derive(Clone)]
 pub(crate) enum RequestIdentity {
     Launcher,
     Device { owner_id: String, device_id: String },
@@ -88,6 +89,7 @@ pub struct ServerState {
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
     pub(crate) devices: Option<DeviceCredentials>,
+    pub(crate) resident_device_id: Option<Arc<str>>,
     /// 配置后，Session 和 Turn 接纳会同步写入 SQLite。
     pub storage: Option<SqliteStore>,
     verified_events: Option<Arc<crate::events::EventReadService>>,
@@ -134,6 +136,10 @@ pub struct ServerState {
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) model_settings_refresh: Option<Arc<ModelSettingsRefresh>>,
+    pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
+    pub(crate) global_settings: Option<
+        cordis_rs::ServiceRef<codeagent_plugin_configuration_and_feature_flags::UserGlobalSettings>,
+    >,
     pub(crate) model_provider_management:
         Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
@@ -157,6 +163,7 @@ impl ServerState {
             turn_context: None,
             auth_token: None,
             devices: None,
+            resident_device_id: None,
             storage: None,
             verified_events: None,
             turn_lifecycle: None,
@@ -193,6 +200,8 @@ impl ServerState {
             active_custom_models: None,
             model_settings_loader: None,
             model_settings_refresh: None,
+            desktop_install_bin: None,
+            global_settings: None,
             model_provider_management: None,
             model_selector: None,
             ask_user_question: None,
@@ -774,6 +783,21 @@ impl ServerState {
             owner_id: principal.owner_id,
             device_id: principal.device_id,
         })
+    }
+
+    pub(crate) fn is_native_resident_client(
+        &self,
+        identity: &RequestIdentity,
+        headers: &HeaderMap,
+    ) -> bool {
+        matches!(
+            identity,
+            RequestIdentity::Device { device_id, .. }
+                if self.resident_device_id.as_deref() == Some(device_id.as_str())
+        ) && !headers.contains_key(axum::http::header::ORIGIN)
+            && !headers
+                .keys()
+                .any(|name| name.as_str().starts_with("sec-fetch-"))
     }
 }
 
