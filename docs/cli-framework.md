@@ -34,7 +34,7 @@ cargo dev --output-format json --version
 codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]
 ```
 
-`serve` 在当前进程启动本机服务，供 SDK 启动器作为子进程拉起，与 `codeagent-server serve` 的启动行为一致。`--config-dir` 必填；`--host` 只接受回环地址或 `localhost`；`--port` 省略或为 0 时选择空闲端口；`--settings` 指定 YAML profile；`--skip-safe-check` 为启动器兼容参数，Rust 侧的安全检查始终执行。`--token` 指定 HTTP API 使用的 Bearer 令牌，省略时由服务生成；令牌会出现在进程参数中，仅适合在可信的本机环境使用。
+`serve` 在当前进程启动本机服务，供 SDK 启动器作为子进程拉起。`--config-dir` 必填；`--host` 只接受回环地址或 `localhost`；`--port` 省略或为 0 时选择空闲端口；`--settings` 指定 YAML profile；`--skip-safe-check` 为启动器兼容参数，Rust 侧的安全检查始终执行。`--token` 指定 HTTP API 使用的 Bearer 令牌，省略时由服务生成；令牌会出现在进程参数中，仅适合在可信的本机环境使用。
 
 服务开始监听后向 stdout 写出一行就绪信息，调用方按 `type` 过滤这一行：
 
@@ -87,4 +87,4 @@ Flag 组的帮助和版本在参数校验后直接分发。其余由 `CliPlugin`
 
 检查通过时，监听器通过 `next.run(args)` 将同一次调用交给后续监听器。没有监听器终止执行时，CLI 默认继续。监听器可以返回 `BeforeExecuteDecision::abort("用户取消操作")`，原因必须含有非空白字符。CLI 随后输出原因、跳过命令分发，并通过 `AppExit` 请求以状态码 1 退出。JSON 错误码为 `cli.execution_aborted`。
 
-`codeagent` 的服务启动参数（`--data-dir` 等）和已有运维子命令仍走现有流程。`codeagent-server` 保留原服务入口、原 `serve` 入口和帮助。Windows 开发命令及工作区验证方法见 [本地开发](local-development.md)。
+`codeagent` 的服务启动参数（`--data-dir` 等）和已有运维子命令仍走现有流程。可通过 `codeagent serve --help` 查看 SDK 启动参数。Windows 开发命令及工作区验证方法见 [本地开发](local-development.md)。

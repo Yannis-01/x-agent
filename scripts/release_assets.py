@@ -23,7 +23,7 @@ class ReleaseError(Exception):
 
 MANIFEST = "release.json"
 BUILD_TIME_COMMENT = b"CodeAgent-Build-Time: "
-BINARIES = ("codeagent-server", "codeagent-client", "codeagent-tui")
+LEGACY_BINARIES = ("codeagent-server", "codeagent-client", "codeagent-tui")
 UPDATE_TOOLS = ("codeagent-launcher", "codeagent-updater")
 TRUST_ROOTS = "config/plugin-trust-roots.json"
 DESCRIPTOR = "proto/codeagent/v1/descriptor.pb"
@@ -112,7 +112,7 @@ def executable_names(target, with_update_tools=False, *, format_version=1):
         raise ReleaseError("release expects a supported native Rust target")
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
     if format_version == 1:
-        binaries = BINARIES
+        binaries = LEGACY_BINARIES
     elif format_version == 2:
         binaries = ("codeagent",)
     else:
@@ -120,6 +120,14 @@ def executable_names(target, with_update_tools=False, *, format_version=1):
     if with_update_tools:
         binaries += UPDATE_TOOLS
     return {f"bin/{name}{suffix}" for name in binaries}
+
+
+def core_executable_name(manifest):
+    version = manifest["format_version"]
+    names = executable_names(manifest["target"], format_version=version)
+    if version == 2:
+        return next(iter(names))
+    return next(name for name in names if Path(name).stem == "codeagent-server")
 
 
 def tui_executable_names(target):
@@ -149,7 +157,7 @@ def validate_layout(names, target, *, tui=False, format_version=1):
     expected = REQUIRED | binaries
     files = set(names)
     if files & tools:
-        # Bootstrapping requires both tools. Existing three-binary updates remain valid.
+        # Bootstrapping requires both tools. Updates may omit the stable tools.
         expected |= tools
     if (len(files) != len(names) or len({name.casefold() for name in files}) != len(files)
             or len(files) > MAX_ENTRIES or not expected <= files

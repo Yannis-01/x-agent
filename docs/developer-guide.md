@@ -55,7 +55,7 @@
 
 | 开发分区 | 开发内容 | 当前目录或入口 | 职责 |
 |---|---|---|---|
-| `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、SDK、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-sdk](../crates/core/contracts/core-sdk)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽、公开协议客户端与逻辑插件清单 |
+| `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽与逻辑插件清单 |
 | CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 通过默认分支的 git 依赖引入 |
 | `crates/core/plugins/execution-and-scheduling/` | Agent 执行与后台任务 | [agent-runtime](../crates/core/plugins/execution-and-scheduling/agent-runtime/src)、[background-jobs](../crates/core/plugins/execution-and-scheduling/background-jobs/src) | Agent 循环、应用协调、恢复与任务调度 |
 | `crates/core/plugins/context-management/` | 会话、存储与记忆 | [session-management](../crates/core/plugins/context-management/session-management/src)、[memory-management](../crates/core/plugins/context-management/memory-management/src) | 会话状态、SQLite 持久化及检索 |
@@ -67,7 +67,7 @@
 | `crates/core/plugins/observability/` | 可观测性 | [observability-service](../crates/core/plugins/observability/observability-service/src) | 工具与存储遥测服务 |
 | `crates/core/bootstrap/` | 启动装配与宿主接线 | [bootstrap/src](../crates/core/bootstrap/src) | 实现选择、路由、运行版本、关停及尚未迁出的协调逻辑 |
 | `apps/server/` | 进程入口与应用集成测试 | [main.rs](../apps/server/src/main.rs)、[tests](../apps/server/tests) | 调用 bootstrap 并验证完整服务 |
-| `clients/` 与 `core-sdk` | Web、TUI 和客户端通信 | [clients](../clients)、[core-sdk](../crates/core/contracts/core-sdk) | 展示、交互和公开协议消费 |
+| `clients/agent-client-sdk/rust/` | Rust SDK | [codeagent-sdk](../clients/agent-client-sdk/rust) | 公开协议消费 |
 | `docs/` 与 `examples/plugins/` | 设计与开发示例 | [开发 SOP](development-sop.md)、[插件示例](../examples/plugins) | 职责、决策、可运行例子和交付流程 |
 
 跨语言 Proto 与 Schema 位于根目录 [contracts/proto](../contracts/proto) 和 [contracts/schemas](../contracts/schemas)，Worker 协议的 Rust 编译入口位于 [external-wire](../crates/compatibility/external-wire)。数据库迁移随会话存储实现维护，通用资源接纳、健康及包校验机制位于 `crates/common/`。插件之间通过公共端口和 Service 协作，生产依赖不得引用其他 L2 的具体实现；bootstrap 作为组合根选择具体构造器。
@@ -225,26 +225,7 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 
 需要模型执行时，仍在此命令中追加前述模型地址、模型标识及必要的流式参数；`--windows-client-credentials` 只配置本机客户端设备凭据。
 
-然后在同一 Windows 登录会话的第二个终端运行以下客户端命令；未设置 `CODEAGENT_BEARER_TOKEN` 时，CLI 或 TUI 会读取与地址匹配的设备令牌。下面两条 Cargo 命令分别查询服务状态、创建会话并进入终端交互，不会启动另一个服务端：
-
-```powershell
-$env:CODEAGENT_ADDRESS = '127.0.0.1:18765'
-cargo run --locked -p core-sdk --bin codeagent-client -- server status
-cargo run --locked -p agent-client-tui -- new workspace-local config-default '开发会话'
-```
-
-| 参数或环境变量 | 含义 |
-|---|---|
-| `CODEAGENT_ADDRESS=127.0.0.1:18765` | CLI / TUI 连接的 CodeAgent 后端地址，对应上面的 `--bind`；填写 IP 和端口，不带 `http://`，也不填模型 Provider 地址 |
-| `server status` | `codeagent-client` 的命令，查询目标后端状态并退出 |
-| `new` | TUI 子命令，向后端创建新会话，然后进入交互 |
-| `workspace-local` | 新会话的 `workspace_id` 示例，是业务工作区标识，不是本机目录路径 |
-| `config-default` | 新会话的 `config_profile` 示例，是配置标识，不是 YAML 文件路径；与工作区标识一起按当前服务配置和授权范围选择 |
-| `'开发会话'` | 新会话标题，作为一个位置参数传入；标题含空格时保留引号 |
-
-TUI 的位置参数顺序为 `new <工作区标识> <配置标识> <会话标题>`，解析入口见 [command.rs](../clients/tui/src/command.rs)。要打开已有会话，使用 `open <会话ID>`。
-
-其他启动环境由可信启动器向客户端传入匹配的令牌。客户端命令见 [SDK 说明](../crates/core/contracts/core-sdk/README.md)和 [TUI 说明](../clients/tui/README.md)。
+在另一个终端使用 [HTTP 状态查询](../README.md#使用客户端) 检查监听端口。Rust 客户端见 [codeagent-sdk](../clients/agent-client-sdk/rust/README.md)。需要终端交互时，使用[独立桌面包](operations-and-delivery.md#独立-tui-安装包)连接同一个服务。托管服务的普通设备凭据由客户端从当前登录会话的系统凭据库取得。
 
 按 Ctrl-C 走正常排空流程。服务状态记录在数据目录的 `service-status.json`；页面关闭不会停止服务。恢复审批检查点的重启验证还需要稳定的检查点签名密钥，配置方式见[本机运行](operations-and-delivery.md#本机运行)。
 

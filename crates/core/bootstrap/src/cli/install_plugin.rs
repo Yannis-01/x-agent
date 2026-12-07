@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) const USAGE: &str =
-    "codeagent-server install-plugin --data-dir <path> --package <signed.zip>";
+    "codeagent install-plugin --data-dir <path> --package <signed.zip>";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut data_dir = None;

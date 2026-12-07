@@ -16,11 +16,7 @@ from release_assets import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET_PACKAGES = {
-    "codeagent-server": "codeagent-core",
-    "codeagent-client": "core-sdk",
-    "codeagent-tui": "agent-client-tui",
-}
+TARGET_PACKAGES = {"codeagent": "codeagent-core"}
 
 UPDATE_TOOL_PACKAGES = {
     name: "codeagent-plugin-updates-and-operations"
@@ -79,8 +75,8 @@ def cargo_artifacts(messages, targets=TARGET_PACKAGES):
     return binaries
 
 
-def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None, core_only=False):
-    targets = {"codeagent": "codeagent-core"} if core_only else TARGET_PACKAGES
+def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None):
+    targets = TARGET_PACKAGES
     if with_update_tools:
         targets = targets | UPDATE_TOOL_PACKAGES
     binaries = compile_binaries(ROOT, target, targets, offline, release_environment(roots, revision, build_time, version),
@@ -155,7 +151,7 @@ def build_timestamp():
 
 
 def build(output, roots_path, offline=False, allow_dirty=False, with_update_tools=False, *,
-          product_version=None, expires_at=None, tui_workspace=None, core_only=False):
+          product_version=None, expires_at=None, tui_workspace=None):
     revision, status = source_state()
     version = product_version if product_version is not None else os.environ.get("CODEAGENT3_VERSION")
     if version is None:
@@ -185,11 +181,11 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
         target_root = Path(private.name)
         if tui_state is None:
             binaries = build_executables(target, roots, revision, build_time, offline, with_update_tools,
-                                         version=version, target_root=target_root, core_only=core_only)
+                                         version=version, target_root=target_root)
             assets = {**source_assets(allow_dirty), **binaries,
                       "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
         else:
-            core = compile_binaries(ROOT, target, {"codeagent": "codeagent-core"}, offline,
+            core = compile_binaries(ROOT, target, TARGET_PACKAGES, offline,
                                         release_environment(roots, revision, build_time, version),
                                         target_root / "cargo", toolchain="stable")
             tui_environment = dict(os.environ)
@@ -210,6 +206,6 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
             metadata[TUI_REVISION] = tui_state[0]
             metadata["source_dirty"] |= bool(tui_state[1] or current_tui_status)
         package(output, assets, metadata, build_time=build_time, expires_at=expires_at,
-                format_version=2 if core_only else 1)
+                format_version=1 if tui_state is not None else 2)
     finally:
         private.cleanup()

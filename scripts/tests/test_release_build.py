@@ -64,11 +64,7 @@ class ReleaseBuild(unittest.TestCase):
         self.assertIn("contracts/schemas/codeagent/v1", listing.call_args.args)
 
     def test_cargo_outputs_come_from_binary_artifacts_for_expected_packages(self):
-        targets = {
-            'codeagent-core': 'codeagent-server',
-            'core-sdk': 'codeagent-client',
-            'agent-client-tui': 'codeagent-tui',
-        }
+        targets = {'codeagent-core': 'codeagent'}
         root = Path.cwd()
         paths = {name: root / 'other-target-directory' / f'{name}.exe' for name in targets.values()}
         messages = [{
@@ -76,7 +72,6 @@ class ReleaseBuild(unittest.TestCase):
             'package_id': f'path+file:///repo/{package}#0.1.0',
             'executable': str(paths[name]),
         } for package, name in targets.items()]
-        messages[2]['package_id'] = 'path+file:///repo/clients/tui#agent-client-tui@0.1.0'
         messages.append({'reason': 'build-finished', 'success': True})
         self.assertEqual(cargo_artifacts(io.StringIO('\n'.join(map(json.dumps, messages)))), paths)
         messages[0]['package_id'] = 'path+file:///repo/unrelated#0.1.0'
@@ -90,16 +85,6 @@ class ReleaseBuild(unittest.TestCase):
             rust_identity('rustc 1.100.0\nhost: wasm32-wasip1\n')
 
     def test_release_packages_match_the_real_workspace_binary_owners(self):
-        owners = {}
-        for relative in ("apps/server", "crates/core/contracts/core-sdk", "clients/tui"):
-            crate = ROOT / relative
-            manifest = tomllib.loads((crate / "Cargo.toml").read_text(encoding="utf-8"))
-            package = manifest["package"]["name"]
-            for binary in manifest.get("bin", []):
-                owners[binary["name"]] = package
-            if (crate / "src/main.rs").exists() and not manifest.get("bin"):
-                owners[package] = package
-            for source in (crate / "src/bin").glob("*.rs"):
-                owners[source.stem] = package
-        for binary, package in TARGET_PACKAGES.items():
-            self.assertEqual(package, owners[binary])
+        manifest = tomllib.loads((ROOT / "apps/server/Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(TARGET_PACKAGES, {binary["name"]: manifest["package"]["name"]
+                                           for binary in manifest["bin"]})

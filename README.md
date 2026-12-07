@@ -1,10 +1,8 @@
 # CodeAgent
 
-CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent 内核进程 `codeagent`（Cargo 包名 `codeagent-core`）、平台插件、Core SDK，以及用于开发调试的最小终端客户端。
+CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent 内核进程 `codeagent`（Cargo 包名 `codeagent-core`）、平台插件和 Rust SDK。终端客户端在独立的 CodeAgentTUI 仓维护。
 
 系统架构、系统规格和跨模块契约的设计文档在 [CodeAgentDesign](https://atomgit.com/rit-cac/CodeAgentDesign) 维护。本仓的文档面向运行、开发和维护，入口见[文档索引](#文档索引)。
-
-`clients/tui` 用于在仓内联调 Core。
 
 ## Core 概览
 
@@ -35,14 +33,13 @@ CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent �
 CodeAgent/
 ├── apps/
 │   ├── dev/                    # 开发启动器 codeagent-dev-launcher，供 cargo dev 使用
-│   └── server/                 # Core 进程入口，产出 codeagent（历史服务入口 codeagent-server）
+│   └── server/                 # Core 进程入口，产出 codeagent
 ├── clients/
-│   ├── agent-client-sdk/rust/  # 供 Rust 应用使用的 codeagent-sdk
-│   └── tui/                    # 开发调试用的最小终端客户端 agent-client-tui
+│   └── agent-client-sdk/rust/  # 供 Rust 应用使用的 codeagent-sdk
 ├── crates/
 │   ├── core/
 │   │   ├── bootstrap/          # 运行支撑：启动、插件装配、HTTP 边界与进程关停
-│   │   ├── contracts/          # Core 专有契约：core-sdk、core-runtime-services、cmdline-contracts 与业务插件的契约子 crate
+│   │   ├── contracts/          # Core 专有契约：core-runtime-services、cmdline-contracts 与业务插件的契约子 crate
 │   │   └── plugins/            # 平台插件，按 8 个业务域分目录
 │   ├── common/                 # 跨插件共享的实现包，以及 CLI 的两个通用插件 cli-framework、cmdline-host
 │   └── compatibility/          # 内核扩展子系统；当前工作区成员只有 external-wire
@@ -142,24 +139,14 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 
 ### 使用客户端
 
-先启动服务，再在另一个终端运行客户端。下面的命令连接上一节手动启动的服务，地址与服务的 `--bind` 一致：
+在另一个终端中，用已从可信启动环境取得的 Bearer 令牌查询前面启动的服务。
 
 ```powershell
-$env:CODEAGENT_ADDRESS = '127.0.0.1:18765'
-cargo run --locked -p core-sdk --bin codeagent-client -- server status
-cargo run --locked -p agent-client-tui -- new workspace-local config-default '开发会话'
+Invoke-RestMethod -Uri 'http://127.0.0.1:18765/api/v1/status' `
+  -Headers @{ Authorization = "Bearer $env:CODEAGENT_BEARER_TOKEN" }
 ```
 
-| 命令 | 作用 |
-|---|---|
-| `server status` | 查询服务状态后退出 |
-| `new <工作区标识> <配置标识> <会话标题>` | 创建会话并进入终端交互 |
-| `open <会话ID>` | 打开已有会话 |
-| `cargo dev --version` | 构建并运行产品命令行，查看版本 |
-
-启动服务时没有追加 `--windows-client-credentials` 的，在运行客户端的终端里设置与服务相同的 `CODEAGENT_BEARER_TOKEN`。
-
-终端客户端的完整命令见 [TUI 说明](clients/tui/README.md)，供 Rust 应用嵌入的 SDK 见 [codeagent-sdk 说明](clients/agent-client-sdk/rust/README.md)。
+Rust 应用可以使用 [codeagent-sdk](clients/agent-client-sdk/rust/README.md)。终端交互使用[独立桌面包](docs/operations-and-delivery.md#独立-tui-安装包)，用 `--server-url http://127.0.0.1:18765` 连接已有服务。
 
 ## 开发与验证
 

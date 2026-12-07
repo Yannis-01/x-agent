@@ -145,5 +145,5 @@ jobs:
           name: rust-sdk-generated
           path: clients/agent-client-sdk/rust/src/gen
       - run: rustup update stable --no-self-update
-      - run: cargo +stable build --release --locked -p codeagent-core -p core-sdk -p codeagent-sdk
+      - run: cargo +stable build --release --locked -p codeagent-core -p codeagent-sdk
       - run: cargo +stable package --locked --allow-dirty -p codeagent-sdk

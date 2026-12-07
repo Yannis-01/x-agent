@@ -13,8 +13,8 @@ use std::{
 
 #[test]
 fn main_help_advertises_the_builtin_persistence_commands() {
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
-        .arg("--help")
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent"))
+        .args(["--data-dir", "unused", "--help"])
         .output()
         .unwrap();
     assert!(output.status.success());

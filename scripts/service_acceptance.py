@@ -65,9 +65,9 @@ def require_closed_port(port):
 
 
 class Fixture:
-    def __init__(self, server, client, root, port, release_root=None):
+    def __init__(self, server, probe, root, port, release_root=None):
         self.server = server
-        self.client = client
+        self.probe = probe
         self.data = root / "data"
         self.port = port
         self.bind = f"{HOST}:{port}"
@@ -93,9 +93,9 @@ class Fixture:
         return self.run(self.server, [action, "--data-dir", self.data, *args], self.environment,
                         action)
 
-    def client_command(self, *args):
-        environment = {**self.environment, "CODEAGENT_ADDRESS": self.bind}
-        return self.run(self.client, args, environment, " ".join(args[:2]))
+    def probe_api(self, *args):
+        return self.run(self.probe, [self.bind, self.data.parent, *args], self.environment,
+                        " ".join(args[:2]))
 
     def install(self):
         self.service("service-install", *self.release_options, "--bind", self.bind)
@@ -124,13 +124,25 @@ class Fixture:
         require_closed_port(self.port)
 
     def assert_managed_auth(self):
-        status = json_object(self.client_command("server", "status"), "server status")
+        status = json_object(self.probe_api("server", "status"), "server status")
         if status.get("status") != "ready" or status.get("can_stop") is not False:
             raise ReleaseError("fixture did not authenticate as an ordinary managed device")
 
+    def assert_session(self, session, title, *, settling=False):
+        deadline = time.monotonic() + (5 if settling else 0)
+        while True:
+            snapshot = json_object(self.probe_api("session", "get", session), "session get")
+            if snapshot.get("id") != session:
+                raise ReleaseError("fixture session could not be read")
+            if snapshot.get("title") == title:
+                return
+            if time.monotonic() >= deadline:
+                raise ReleaseError("fixture session title was not persisted")
+            time.sleep(0.1)
+
     def revoke_test_device(self):
         if self.pending_device_logout:
-            self.client_command("credential", "logout")
+            self.probe_api("credential", "logout")
             self.pending_device_logout = False
 
     def cleanup(self):
@@ -156,10 +168,10 @@ def json_object(raw, operation):
     return value
 
 
-def verify_service(server, client, *, platform, release_root=None):
+def verify_service(server, probe, *, platform, release_root=None):
     port = available_port()
     root = Path(tempfile.mkdtemp(prefix="codeagent-native-service-")).resolve()
-    fixture = Fixture(server, client, root, port, release_root)
+    fixture = Fixture(server, probe, root, port, release_root)
     try:
         fixture.install()
         if platform == "darwin":
@@ -170,19 +182,17 @@ def verify_service(server, client, *, platform, release_root=None):
         fixture.service("service-start")
         fixture.await_state("Ready", held=True, seconds=60)
         fixture.assert_managed_auth()
-        created = json_object(fixture.client_command("session", "create", "native-service-acceptance",
-                              "native-service-acceptance", "workspace-local", "Native service acceptance",
-                              "config-default"), "session create")
-        session = created.get("session_id")
+        title = "Native service acceptance"
+        created = json_object(fixture.probe_api("session", "create", title), "session create")
+        session = created.get("id")
         if not isinstance(session, str) or not session.strip():
             raise ReleaseError("fixture session receipt has no session identity")
+        fixture.assert_session(session, title, settling=True)
         fixture.stop()
         fixture.service("service-start")
         fixture.await_state("Ready", held=True, seconds=60)
         fixture.assert_managed_auth()
-        snapshot = json_object(fixture.client_command("session", "snapshot", session), "session snapshot")
-        if snapshot.get("session_id") != session or snapshot.get("state") not in ("Active", "Idle"):
-            raise ReleaseError("fixture session could not be verified after restart")
+        fixture.assert_session(session, title)
         fixture.stop()
     finally:
         try:
@@ -199,19 +209,19 @@ def verify_service(server, client, *, platform, release_root=None):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--execute", action="store_true", help="allow real registration in the current user session")
-    parser.add_argument("--server", type=Path, required=True, help="trusted codeagent-server executable")
-    parser.add_argument("--client", type=Path, required=True, help="trusted codeagent-client executable")
+    parser.add_argument("--server", type=Path, required=True, help="trusted codeagent executable")
+    parser.add_argument("--probe", type=Path, required=True, help="native-service-probe fixture executable")
     parser.add_argument("--release-root", type=Path, help="dedicated signed first-install root for launcher registration")
     options = parser.parse_args(argv)
     if not options.execute:
         parser.error("--execute is required to register a native fixture")
     try:
-        server, client = (path.resolve(strict=True) for path in (options.server, options.client))
-        if not server.is_file() or not client.is_file():
-            raise ReleaseError("the service and client executables must be existing files")
+        server, probe = (path.resolve(strict=True) for path in (options.server, options.probe))
+        if not server.is_file() or not probe.is_file():
+            raise ReleaseError("the service and probe executables must be existing files")
         native_user_session(sys.platform)
         release_root = options.release_root.resolve(strict=True) if options.release_root else None
-        report = verify_service(server, client, platform=sys.platform, release_root=release_root)
+        report = verify_service(server, probe, platform=sys.platform, release_root=release_root)
     except (ReleaseError, OSError) as error:
         parser.exit(1, f"{error}\n")
     print(json.dumps(report))

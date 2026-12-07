@@ -7,7 +7,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) const USAGE: &str = "codeagent-server confirm-session-recovery --data-dir <path> --session-id <id> --expected-revision <revision>";
+pub(super) const USAGE: &str = "codeagent confirm-session-recovery --data-dir <path> --session-id <id> --expected-revision <revision>";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let (mut data_dir, mut session_id, mut expected_revision) = (None, None, None);

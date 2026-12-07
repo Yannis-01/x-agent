@@ -145,27 +145,11 @@ fn sdv_product_cli_process() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
-
     let output = invoke(&["--output-format", "json", "platform-login", "status"]);
     assert_eq!(output.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(error["error"]["code"], "cli.invalid_arguments");
     assert_eq!(error["error"]["message"], "--data-dir requires a path");
-
-    // The legacy service entry leaves product commands to the product binary.
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
-        .args(["--output-format=json", "auth", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("CodeAgent service error:"));
 }
 
 #[test]
