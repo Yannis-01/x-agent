@@ -31,6 +31,9 @@ jobs:
         if: exists('crates/core/contracts/core-openapi/Cargo.toml')
         run: python3 -B scripts/generate_rust_sdk.py --from-source
         log: generate-rust-sdk.log
+      - name: Compile TypeScript SDK when Node.js 22+ is available
+        run: bash .ci/build-typescript-sdk.sh
+        log: build-typescript-sdk.log
       - name: 创建本次报告目录
         run: mkdir -p tmp/ci/reports
 

@@ -1,0 +1,56 @@
+{
+  "name": "@codeagent3/sdk",
+  "version": "0.1.0",
+  "type": "module",
+  "engines": {
+    "node": ">=18"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    },
+    "./v1": {
+      "types": "./dist/v1/index.d.ts",
+      "import": "./dist/v1/index.js"
+    },
+    "./v2": {
+      "types": "./dist/v2/index.d.ts",
+      "import": "./dist/v2/index.js"
+    },
+    "./v1/client": {
+      "types": "./dist/v1/index.d.ts",
+      "import": "./dist/v1/index.js"
+    },
+    "./v1/server": {
+      "types": "./dist/v1/index.d.ts",
+      "import": "./dist/v1/index.js"
+    },
+    "./v2/client": {
+      "types": "./dist/v2/index.d.ts",
+      "import": "./dist/v2/index.js"
+    },
+    "./v2/server": {
+      "types": "./dist/v2/index.d.ts",
+      "import": "./dist/v2/index.js"
+    },
+    "./package.json": "./package.json",
+    "./openapi.json": "./dist/openapi.json"
+  },
+  "scripts": {
+    "build": "node scripts/generate.mjs && tsc",
+    "prepack": "npm run build",
+    "test": "npm run build && tsc --noEmit --strict --target es2022 --module nodenext test/consumer.ts && node --test test/*.mjs"
+  },
+  "devDependencies": {
+    "@hey-api/openapi-ts": "0.90.10",
+    "typescript": "5.9.3"
+  },
+  "dependencies": {
+    "@types/node": "22.15.30",
+    "koffi": "3.4.1"
+  }
+}
