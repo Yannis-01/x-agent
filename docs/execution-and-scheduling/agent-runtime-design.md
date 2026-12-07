@@ -1148,7 +1148,7 @@ pub struct AgentState {
 - `ask` / `reply` 是权限等待的专属动作：`permission.asked` 通知到达时 `running → pending`（对外 `requires_action`）；`permission.replied` 到达后查询该会话剩余的待审批数量，归零才 `pending → running`。计数查询与状态迁移之间可能又出现新的 ask，实例用本地等待序号复核，序号前移就保持等待。计数查询失败时保持 `pending`，由下一次回复重试。
 - `dispose` 动作只到 `disposing`；worker 退出后由 `complete_dispose` 完成 `disposing → disposed`。
 
-事件名（变更后发出）：`agent/created`、`agent/started`、`agent/asked`、`agent/replied`、`agent/aborted`、`agent/disposing`、`agent/disposed`、`loop/started`、`loop/aborted`、`loop/finished`。
+事件名（变更后发出）：`agent-runtime/agent.created`、`agent-runtime/agent.started`、`agent-runtime/agent.asked`、`agent-runtime/agent.replied`、`agent-runtime/agent.aborting`、`agent-runtime/agent.disposing`、`agent-runtime/agent.disposed`、`agent-runtime/loop.started`、`agent-runtime/loop.aborting`、`agent-runtime/agent.completed`。
 
 **对外状态计算**
 
@@ -1193,25 +1193,25 @@ pub fn compute_status(
 
 | 事件 | 触发场景 | 负载 |
 |---|---|---|
-| `agent/created` | 实例构造完成 | 身份 + `AgentState(Creating)` |
-| `agent/started` | worker 为一次 Run 执行 `run` 迁移 | 身份 + 状态 + `RunId` |
-| `agent/asked` | `permission.asked` 到达，实例 `running → pending` | 身份 + 状态 + `RunId` |
-| `agent/replied` | 会话待审批计数归零，实例 `pending → running` | 同上 |
-| `agent/aborted` | `request_abort` 受理成功 | 同上 |
-| `agent/disposing` | `begin_shutdown` 的 `dispose` 迁移 | 同上 |
-| `agent/disposed` | `complete_dispose` 收尾 | 同上 |
-| `loop/started` | `loop run` 迁移 | 同上 |
-| `loop/aborted` | `loop abort` 迁移 | 同上 |
-| `loop/finished` | `loop finish` 迁移 | 同上 |
-| `session.state_changed` | 派生 `status` 真的变化 | `sessionID` + `state`（idle/running/requires_action） |
+| `agent-runtime/agent.created` | 实例构造完成 | 身份 + `AgentState(Creating)` |
+| `agent-runtime/agent.started` | worker 为一次 Run 执行 `run` 迁移 | 身份 + 状态 + `RunId` |
+| `agent-runtime/agent.asked` | `permission.asked` 到达，实例 `running → pending` | 身份 + 状态 + `RunId` |
+| `agent-runtime/agent.replied` | 会话待审批计数归零，实例 `pending → running` | 同上 |
+| `agent-runtime/agent.aborting` | `request_abort` 受理成功 | 同上 |
+| `agent-runtime/agent.disposing` | `begin_shutdown` 的 `dispose` 迁移 | 同上 |
+| `agent-runtime/agent.disposed` | `complete_dispose` 收尾 | 同上 |
+| `agent-runtime/loop.started` | `loop run` 迁移 | 同上 |
+| `agent-runtime/loop.aborting` | `loop abort` 迁移 | 同上 |
+| `agent-runtime/agent.completed` | `loop finish` 迁移 | 同上 |
+| `agent-runtime/agent.status_changed` | 派生 `status` 真的变化 | `sessionID` + `state`（idle/running/requires_action） |
 | `session.idle` | 状态变化后新值为 idle | `sessionID` |
 | `session.completed` | 每个 Run 结算一次 | `sessionID`、`promptID = RunId`、`reason`（completed/aborted/failed） |
 | `session.error` | 结算有错误信息（`report.errors` 非空或实例故障） | `sessionID`、`error: UnknownError`、`result: error` |
 
-- 顺序：`session.completed` → `agent/*`/`loop/*` → `session.state_changed` → `session.idle` → `session.error`（error 固定最后，且与 completed/aborted 并列，不互斥）。
+- 顺序：`session.completed` → `agent-runtime/agent.*`/`agent-runtime/loop.*` → `agent-runtime/agent.status_changed` → `session.idle` → `session.error`（error 固定最后，且与 completed/aborted 并列，不互斥）。
 - `reason`：`Completed`/`Stopped` → `completed`；`Interrupted`/abort → `aborted`；`Failed` → `failed`。
 - 事件 id：`evt_{sessionID}_{seq}`，实例内自增；全部在释放实例状态锁后发布。
-- `Disposed` 终态只发 `agent/disposed`，不补 `session.state_changed/idle`。
+- `Disposed` 终态只发 `agent-runtime/agent.disposed`，不补 `session.state_changed/idle`。
 
 日志建议字段：`runtime_id`、`session_id`、`agent_instance_id`、`run_id`、`submission_id`、`queue_depth`、`status`、`outcome`、`error_code`、`duration`；默认不记录完整输入与敏感上下文。
 

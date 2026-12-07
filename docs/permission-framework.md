@@ -290,7 +290,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 - `permission.rules_updated` 只在规则属于某个会话时带 `sessionID`。通过接口按目录增删规则属于工作区级变更，不带 `sessionID`，只能从全局事件流收到。
 - SDK 里另有 `permission.requested`，按约定不实现。
 - 被取消的请求（会话中止、级联拒绝）按 `reject` 通知。
-- Agent Runtime 监听 `permission.asked` / `permission.replied`：前者发布 `agent/asked` 与 `session.state_changed(requires_action)`，后者在计数归零时发布 `agent/replied` 与 `session.state_changed(running)`；`permission.timeout` 之后紧跟的 `permission.replied(reject)` 同样参与计数。
+- Agent Runtime 监听 `permission.asked` / `permission.replied`：前者发布 `agent-runtime/agent.asked` 与 `agent-runtime/agent.status_changed(requires_action)`，后者在计数归零时发布 `agent-runtime/agent.replied` 与 `agent-runtime/agent.status_changed(running)`；`permission.timeout` 之后紧跟的 `permission.replied(reject)` 同样参与计数。
 - Agent 信息由发起方在请求的展示资料里提供（`details.agent`，含 `id`、`name`、`color`），没有提供时 `permission.asked` 不带这三个字段。
 - 原来的 `approval.asked` 等内部事件已经删除，测试改为监听 `permission.*` 事件。
 - 服务端的外层信封另有 `occurred_at`（服务端推送时刻的日期时间字符串），和事件里的 `timestamp` 不是同一个字段。

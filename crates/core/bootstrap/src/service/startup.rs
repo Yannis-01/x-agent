@@ -1809,8 +1809,9 @@ fn context_event_mappings(
         .into()
     };
     // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，
-    // 路由字段由 `routing` 补齐。`session.status` 是会话控制器对 `session.state_changed`
-    // 的对外投影，两者都发，客户端按需消费其一即可。
+    // 路由字段由 `routing` 补齐。`session.status` 是会话控制器对 `agent-runtime/agent.status_changed`
+    // 和 `agent-runtime/agent.created` 的对外投影；它与 `session.state_changed` 两者都发，
+    // 客户端按需消费其一即可。
     let state_changed = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
