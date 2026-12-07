@@ -59,7 +59,7 @@ pub(crate) fn execute_submit(
     }
     let default_branch = format!("branch-{session_id}");
     let branch_id = input.branch_id.as_deref().unwrap_or(&default_branch);
-    if input.branch_id.is_some() && !crate::session_branches::valid_branch_id(branch_id) {
+    if input.branch_id.as_deref().is_some_and(str::is_empty) {
         return validation_response("invalid branch_id", Some(&request_id));
     }
     let scope = identity.admission_scope();

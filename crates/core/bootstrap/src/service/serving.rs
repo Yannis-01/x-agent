@@ -902,7 +902,6 @@ impl LocalService {
         let access_for_drain = access.clone();
         let manual_backup =
             manual_backup::ManualBackup::new(self.backup.clone(), self.instance_lock.clone());
-        let session_exports = crate::session_export::SessionExports::new(self.data_dir.clone());
         let final_backup = self.backup.clone();
         self.backup_status.retention_days = self
             .backup
@@ -1043,7 +1042,6 @@ impl LocalService {
                 signal: signal.clone(),
                 shutdown: shutdown.clone(),
                 manual_backup,
-                session_exports,
                 diagnostics,
                 startup_directory,
                 access,
@@ -1191,7 +1189,6 @@ struct RouterContext {
     signal: watch::Receiver<bool>,
     shutdown: watch::Sender<bool>,
     manual_backup: manual_backup::ManualBackup,
-    session_exports: crate::session_export::SessionExports,
     diagnostics: diagnostics::Context,
     startup_directory: Option<Arc<std::path::Path>>,
     access: access::LocalAccess,
@@ -1226,7 +1223,6 @@ fn build_router(
         signal,
         shutdown,
         manual_backup,
-        session_exports,
         diagnostics,
         startup_directory,
         access,
@@ -1300,13 +1296,9 @@ fn build_router(
         ))
         .layer(Extension(health_check))
         .layer(Extension(ShutdownSignal(signal.clone())))
-        .layer(Extension(crate::session_deletion::ManagedData(
-            data_dir.clone(),
-        )))
         .layer(Extension(stop_control::StopControl(shutdown.clone())))
         .layer(Extension(deletion_fence))
         .layer(Extension(manual_backup))
-        .layer(Extension(session_exports))
         .layer(Extension(diagnostics));
     let mut app = codeagent_plugin_http_server::middleware::apply(
         app,

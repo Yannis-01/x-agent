@@ -332,7 +332,9 @@ fn envelope(message: &Message) -> Value {
     })
 }
 
-fn block_value(block: &MessageBlock) -> Value {
+/// 内容块对外的 JSON 形状。转录与对外通知共用，避免两处各自拼装出现字段漂移
+/// （思考块的内容字段是 `thinking`，正文是 `text`）。
+pub fn block_value(block: &MessageBlock) -> Value {
     match block {
         MessageBlock::Text(text) => json!({"type": "text", "text": text}),
         MessageBlock::Thinking(thinking) => json!({"type": "thinking", "thinking": thinking}),

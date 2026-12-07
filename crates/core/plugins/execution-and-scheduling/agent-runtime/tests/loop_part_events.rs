@@ -320,3 +320,62 @@ async fn reasoning_and_tool_blocks_publish_their_own_events() {
         assert_eq!(turn, REASONING_AND_TOOL_TURN);
     }
 }
+
+/// 适配器不发响应开始标记的流：两个正文块的增量直接到达，没有 `BlockStart`。
+fn stream_without_block_start() -> Vec<Chunk> {
+    let first = ContentBlock::Text {
+        text: "甲".into(),
+        citations: None,
+        cache_control: None,
+    };
+    let second = ContentBlock::Text {
+        text: "乙".into(),
+        citations: None,
+        cache_control: None,
+    };
+    vec![
+        Chunk::TextDelta {
+            block_index: 0,
+            text: "甲".into(),
+        },
+        Chunk::TextDelta {
+            block_index: 1,
+            text: "乙".into(),
+        },
+        Chunk::BlockCompleted {
+            block_index: 0,
+            block: first.clone(),
+        },
+        Chunk::BlockCompleted {
+            block_index: 1,
+            block: second.clone(),
+        },
+        loop_services::reply(vec![first, second], 1),
+    ]
+}
+
+/// 没有响应开始标记时也要有一个非空的消息标识，且同一次回复的所有内容块共用：空标识会让
+/// 写回会话的每个内容块各自被编号成一条消息，客户端按回复归属时就只剩第一块。
+#[tokio::test]
+async fn blocks_without_a_start_marker_share_one_message_id() {
+    let (ids, report) = run_with_listeners(stream_without_block_start, |ctx| {
+        let ids = Seen::default();
+        let sink = ids.clone();
+        ctx.on::<MessagePartDeltaEvent>(Listener::sync(
+            move |_, event: core_wire::events::message::EventMessagePartDelta| {
+                sink.lock()
+                    .unwrap()
+                    .push(event.properties.message_id.clone());
+                Ok(())
+            },
+        ))
+        .unwrap();
+        ids
+    })
+    .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert!(ids.len() >= 2, "{ids:?}");
+    assert!(ids.iter().all(|id| !id.is_empty()), "{ids:?}");
+    assert!(ids.windows(2).all(|pair| pair[0] == pair[1]), "{ids:?}");
+}

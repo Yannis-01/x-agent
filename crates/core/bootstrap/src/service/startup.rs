@@ -424,24 +424,6 @@ impl LocalService {
             // 业务插件退役不影响事件流的汇聚与分发。
             let event_bus =
                 mount_sse_event_bus(&mut runtime, &store).await?;
-            let messages = runtime
-                .mount_service::<_, crate::session_messages::SessionMessageService>(
-                    crate::session_messages::SessionMessagePlugin,
-                    persistence.clone(),
-                )
-                .await?;
-            let projection = runtime
-                .mount_service::<_, crate::session_projection::SessionProjectionService>(
-                    crate::session_projection::SessionProjectionPlugin,
-                    persistence.clone(),
-                )
-                .await?;
-            let export = runtime
-                .mount_service::<_, crate::session_export::SessionExportService>(
-                    crate::session_export::SessionExportPlugin,
-                    persistence,
-                )
-                .await?;
             let recovery_evidence = runtime
                 .mount_service::<_, codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidenceService>(
                     codeagent_plugin_agent_runtime::v1::recovery::RecoveryEvidencePlugin,
@@ -451,9 +433,6 @@ impl LocalService {
             let mut state = ServerState::with_storage(store.clone());
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
-            state.bind_session_messages(messages);
-            state.bind_session_projection(projection);
-            state.bind_session_export(export);
             state.bind_recovery_evidence(recovery_evidence);
             let recovery = if recovered {
                 None
@@ -1118,8 +1097,7 @@ fn permission_event_mappings(
                 sessions
                     .get(&session_id)
                     .map(|session| session.cwd.to_string_lossy().into_owned())
-            })
-        {
+            }) {
             Some(directory) => NotificationScope::Session {
                 session_id,
                 directory: Some(directory),
@@ -1140,7 +1118,13 @@ fn permission_event_mappings(
             let session_id = properties.session_id.clone();
             let mut payload = serde_json::to_value(properties).ok()?;
             complete_tool_message_id(&sessions, &session_id, &mut payload);
-            notification::<PermissionAsked>("permission.asked", &store, &sessions, session_id, payload)
+            notification::<PermissionAsked>(
+                "permission.asked",
+                &store,
+                &sessions,
+                session_id,
+                payload,
+            )
         })
         .into()
     };
@@ -1183,7 +1167,7 @@ fn permission_event_mappings(
                 notification::<PermissionModeChanged>(
                     "permission.mode_changed",
                     &store,
-                &sessions,
+                    &sessions,
                     properties.session_id.clone(),
                     permission_mode_changed_payload(properties)?,
                 )
@@ -1202,7 +1186,7 @@ fn permission_event_mappings(
                 notification::<PermissionRulesUpdated>(
                     "permission.rules_updated",
                     &store,
-                &sessions,
+                    &sessions,
                     properties.session_id.clone(),
                     serde_json::to_value(properties).ok()?,
                 )
@@ -1281,12 +1265,6 @@ fn question_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     };
     vec![asked, replied, rejected]
 }
-
-/// `session.updated` 的最小发射间隔：窗口内只保留最后一次通知。
-///
-/// 通知带的是变更后的完整会话信息，合并不会丢掉变更内容；客户端把它当作“重新读取会话”的
-/// 信号，不依赖它传递增量。
-const SESSION_UPDATED_INTERVAL: Duration = Duration::from_millis(300);
 
 /// 运行态通知（`session.state_changed`/`session.status`）的最小发射间隔。
 ///
@@ -1436,13 +1414,15 @@ fn context_event_mappings(
         MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
         SessionStateRestoredEvent,
     };
+    use context_management_contracts::session::session_meta::MetaChangedEntry;
     use context_management_contracts::session_management::compact::{
-        CompactBoundary, SessionCompacted,
+        CompactBoundary, CompactTrigger, CompactionDelta, CompactionEndReason, CompactionEnded,
+        CompactionStarted, SessionCompacted,
     };
     use context_management_contracts::session_management::service::compact::{
-        CompactBoundaryEvent, SessionCompactedEvent,
+        CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
+        SessionCompactedEvent,
     };
-
 
     /// 事件的目录。存储层登记的会话用登记的目录；其余会话属于本机使用者，目录取自会话插件
     /// 在它创建或恢复会话时发布的事件。两处都没有记录时返回 `None`，这一条事件被丢弃
@@ -1488,20 +1468,21 @@ fn context_event_mappings(
     }
 
     /// 带会话信息的会话通知：`session.created` 与 `session.updated`。`title` 是事件的发布方
-    /// 解析好的显示标题。
+    /// 解析好的显示标题；`changed` 是本次提交的元数据变更（`session.created` 传空切片）。
     fn with_session_info(
         store: &SqliteStore,
         sessions: &ServiceSessions,
         event_type: &'static str,
         session_id: &str,
         title: &str,
+        changed: &[MetaChangedEntry],
     ) -> Option<Notification> {
         let notification = identified(store, sessions, event_type, session_id)?;
         let facts = facts(sessions, session_id)?;
         Some(Notification {
             payload: serde_json::json!({
                 "sessionID": session_id,
-                "info": context_events::session_info(session_id, &facts, title),
+                "info": context_events::session_info(session_id, &facts, title, changed),
             }),
             ..notification
         })
@@ -1535,7 +1516,13 @@ fn context_event_mappings(
         let notification = identified(store, sessions, event_type, session_id)?;
         let mut payload = serde_json::json!({ "sessionID": session_id });
         if let Some(message) = message {
-            payload["info"] = context_events::message_info(message, session_id, parent_id)?;
+            // system/tool 没有可表达的消息头；删除通知仍应保留 sessionID/messageID，
+            // 不能因为可选的 info 转换失败而丢掉整条通知。
+            if let Some(info) = context_events::message_info(message, session_id, parent_id) {
+                payload["info"] = info;
+            } else if event_type == "message.created" {
+                return None;
+            }
         }
         Some(Notification {
             payload,
@@ -1585,6 +1572,7 @@ fn context_event_mappings(
                 "session.created",
                 payload.session_id.as_str(),
                 title.as_deref().unwrap_or(DEFAULT_TITLE),
+                &[],
             )
         })
         .into()
@@ -1715,7 +1703,8 @@ fn context_event_mappings(
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<SessionMetaUpdatedEvent>::new(
             "session_meta_updated",
-            Some(SESSION_UPDATED_INTERVAL),
+            // 每次写入各发一条：通知带的是本次变更，合并会丢掉中间那次写入的键。
+            None,
             move |payload| {
                 with_session_info(
                     &store,
@@ -1723,6 +1712,7 @@ fn context_event_mappings(
                     "session.updated",
                     payload.session_id.as_str(),
                     &payload.title,
+                    &payload.changed_entries,
                 )
             },
         )
@@ -1843,6 +1833,102 @@ fn context_event_mappings(
         )
         .into()
     };
+    let compaction_started = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<CompactionStartedEvent>::new(
+            "compaction_started",
+            None,
+            move |payload: &CompactionStarted| {
+                Some(Notification {
+                    event_type: "session.next.compaction.started",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(directory(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "timestamp": now_ms(),
+                        "sessionID": payload.session_id.as_str(),
+                        "messageID": format!("compact-summary-{}", payload.operation_id),
+                        "reason": match payload.trigger {
+                            CompactTrigger::Manual => "manual",
+                            CompactTrigger::Auto | CompactTrigger::Reactive => "auto",
+                        },
+                    }),
+                })
+            },
+        )
+        .into()
+    };
+    let compaction_delta = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<CompactionDeltaEvent>::new(
+            "compaction_delta",
+            None,
+            move |payload: &CompactionDelta| {
+                Some(Notification {
+                    event_type: "session.next.compaction.delta",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(directory(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "timestamp": now_ms(),
+                        "sessionID": payload.session_id.as_str(),
+                        "messageID": format!("compact-summary-{}", payload.operation_id),
+                        "text": payload.text,
+                    }),
+                })
+            },
+        )
+        .into()
+    };
+    let compaction_ended = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<CompactionEndedEvent>::new(
+            "compaction_ended",
+            None,
+            move |payload: &CompactionEnded| {
+                let mut properties = serde_json::json!({
+                    "timestamp": now_ms(),
+                    "sessionID": payload.session_id.as_str(),
+                    "messageID": format!("compact-summary-{}", payload.operation_id),
+                    "reason": match payload.reason {
+                        CompactionEndReason::Auto => "auto",
+                        CompactionEndReason::Aborted => "manual",
+                    },
+                    "text": payload.summary_text.as_deref().unwrap_or_default(),
+                    "recent": "",
+                });
+                if let Some(pre_tokens) = payload.pre_tokens {
+                    properties["preTokens"] = serde_json::json!(pre_tokens as f64);
+                }
+                if let Some(post_tokens) = payload.post_tokens {
+                    properties["postTokens"] = serde_json::json!(post_tokens as f64);
+                }
+                if let Some(summary_text) = &payload.summary_text {
+                    properties["summaryText"] = serde_json::json!(summary_text);
+                }
+                if let Some(error) = &payload.error {
+                    properties["error"] = serde_json::json!(error);
+                }
+                Some(Notification {
+                    event_type: "session.next.compaction.ended",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(directory(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: properties,
+                })
+            },
+        )
+        .into()
+    };
     let session_compacted = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
@@ -1906,6 +1992,9 @@ fn context_event_mappings(
         completed,
         failed,
         status,
+        compaction_started,
+        compaction_delta,
+        compaction_ended,
         session_compacted,
         compact_boundary,
     ]

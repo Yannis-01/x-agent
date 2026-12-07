@@ -701,9 +701,12 @@ pub(super) fn init_anchor(init_uuid: Option<&str>) -> Option<RevertAnchor> {
 }
 
 /// 定位闭区间 `[range.start, range.end]`：两端都要在当前视图里，且起点不晚于终点。
+///
+/// 同一条消息可能占连续多行（一次模型回复的每个内容块各一行、共用消息标识），所以终点取它
+/// 最后一次出现的位置：按标识删掉一条消息时，它的每一行都要一起删掉。
 fn locate_range(log: &MessageLog, range: &MessageRange) -> Option<(usize, usize)> {
     let start = log.position(&range.start)?;
-    let end = log.position(&range.end)?;
+    let end = log.last_position(&range.end)?;
     (start <= end).then_some((start, end))
 }
 

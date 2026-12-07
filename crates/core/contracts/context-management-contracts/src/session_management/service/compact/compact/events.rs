@@ -60,22 +60,22 @@ impl Event for CompactionStartedEvent {
     type Output = ();
 }
 
-/// 摘要增量事件 `compaction/delta`，通过 `waterfall` 分发，输入与输出均为同一类型。
+/// 摘要增量事件 `compaction/delta`，通过 `emit` 分发：只是通知，不参与决策。
 pub struct CompactionDeltaEvent;
 
 impl Event for CompactionDeltaEvent {
     const NAME: &'static str = "compaction/delta";
     type Args = CompactionDelta;
-    type Output = CompactionDelta;
+    type Output = ();
 }
 
-/// 压缩终态事件 `compaction/ended`，通过 `waterfall` 分发，输入与输出均为同一类型。
+/// 压缩终态事件 `compaction/ended`，通过 `emit` 分发：只是通知，不参与决策。
 pub struct CompactionEndedEvent;
 
 impl Event for CompactionEndedEvent {
     const NAME: &'static str = "compaction/ended";
     type Args = CompactionEnded;
-    type Output = CompactionEnded;
+    type Output = ();
 }
 
 /// 提交完成后通过 `emit` 发布的 Cordis 事件 `session/compacted`，携带 SSE `session.compacted` 的载荷。

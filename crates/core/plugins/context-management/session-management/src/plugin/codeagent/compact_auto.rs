@@ -17,7 +17,7 @@ use context_management_contracts::session_management::service::compact::{
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };
-use model_selection_contracts::services::ModelSelector;
+use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_auto::{AutoCompactConfig, CompactAuto};
 
@@ -51,7 +51,7 @@ impl Plugin for CompactAutoPlugin {
             .require::<ContextTokenMeterService>()
             .require::<CompactService>()
             .optional::<SessionService>()
-            .optional::<ModelSelector>()
+            .optional::<LlmRuntimeService>()
     }
 
     async fn apply(

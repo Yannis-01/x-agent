@@ -68,12 +68,6 @@ mod persistence;
 mod question_http;
 mod recovery_report;
 pub mod scheduler;
-mod session_branches;
-mod session_deletion;
-mod session_export;
-mod session_lifecycle;
-mod session_messages;
-mod session_projection;
 mod side_effects;
 mod skills;
 mod slash_commands;
@@ -82,7 +76,6 @@ mod status_observation;
 pub use status_observation::{
     ActivityObservation, CordisObservation, RuntimeObservations, SqliteObservation,
 };
-mod session_artifacts;
 mod text_tool_wire;
 pub mod turn_runner;
 mod turns;
@@ -95,7 +88,6 @@ pub use worker_provider::VerifiedWorkerProvider;
 pub use worker_text_tool::{VerifiedWorkerTextTool, WorkerTextGateway};
 mod write_json;
 pub use models::*;
-use persistence::SNAPSHOT_SCHEMA_VERSION;
 pub use persistence::TurnPersistenceError;
 
 pub fn router(state: ServerState) -> Router {
@@ -167,30 +159,8 @@ fn router_with_transport(
             post(browser_auth::issue).layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
-            session_branches::PATH,
-            post(session_branches::create_branch),
-        )
-        .route(
-            session_lifecycle::ARCHIVE_PATH,
-            post(session_lifecycle::archive),
-        )
-        .route(
-            session_lifecycle::RESTORE_PATH,
-            post(session_lifecycle::restore),
-        )
-        .route(
-            session_deletion::PATH,
-            post(session_deletion::delete).layer(axum::extract::DefaultBodyLimit::max(2048)),
-        )
-        .route(
-            session_export::PATH,
-            post(session_export::export).layer(axum::extract::DefaultBodyLimit::max(2048)),
-        )
-        .route(session_export::DOWNLOAD_PATH, get(session_export::download))
-        .route(session_artifacts::LIST_PATH, get(session_artifacts::list))
-        .route(
-            session_artifacts::CONTENT_PATH,
-            get(session_artifacts::content),
+            "/api/v1/sessions/{session_id}/events",
+            get(events::get_events),
         )
         .route(
             "/api/v1/sessions/{session_id}/turns",
@@ -198,15 +168,6 @@ fn router_with_transport(
         )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
-        .route(
-            "/api/v1/sessions/{session_id}/events",
-            get(events::get_events),
-        )
-        .route(
-            session_projection::SNAPSHOT_PATH,
-            get(session_projection::get_snapshot),
-        )
-        .route(session_messages::PATH, get(session_messages::get_message))
         .route("/api/v1/capabilities", get(get_capabilities))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
         // Skills, prompt commands and the slash-command registry. Paths follow the
@@ -404,11 +365,6 @@ async fn get_capabilities(
     }
     if transport.websocket && access.is_some() && state.devices.is_some() {
         features.push("browser_websocket_events");
-    }
-    if state.session_artifact_reader().is_some()
-        && access.is_some_and(|Extension(access)| session_artifacts::available(&access))
-    {
-        features.push("session_artifacts");
     }
     Json(CapabilitiesResponse {
         protocol_version: "codeagent.v1",

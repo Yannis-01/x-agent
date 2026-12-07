@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use context_management_contracts::BoxFuture;
+use context_management_contracts::DecisionAction;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::context::{
@@ -19,10 +20,15 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger,
+    CompactionResult, PostCompactDecision, PreCompactDecision,
 };
-use context_management_contracts::session_management::service::compact::CompactService;
+use context_management_contracts::session_management::service::compact::{
+    CompactPostCompactEvent, CompactPreCompactEvent, CompactService,
+};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
-use cordis_plugin_sdk::{PluginRunContext, ResourceError};
+use cordis_plugin_sdk::{
+    CallbackError, Listener, ListenerOptions, PluginRunContext, ResourceError,
+};
 use core_contracts::{CancellationToken, ModelRef, SessionId};
 
 struct FakeContext;
@@ -175,6 +181,7 @@ async fn request_compaction_writes_boundary_and_summary() {
         .unwrap()
         .unwrap();
     let request = CompactRequest {
+        operation_id: "op".to_owned(),
         trigger: CompactTrigger::Manual,
         custom_instructions: None,
         message_id: None,
@@ -195,6 +202,9 @@ async fn request_compaction_writes_boundary_and_summary() {
     assert_eq!(messages.len(), 2);
     assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
     assert_eq!(messages[1].kind, MessageKind::Conversation);
+    assert_eq!(messages[0].id.0, "compact-boundary-op");
+    assert_eq!(messages[1].id.0, "compact-summary-op");
+    assert_eq!(committed.operation_id, "op");
     let MessageBlock::Text(text) = &messages[1].content[0] else {
         panic!("summary message must be text");
     };
@@ -253,6 +263,7 @@ async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<Messa
                 .request_compaction(
                     &session_id,
                     CompactRequest {
+                        operation_id: "op".to_owned(),
                         trigger: CompactTrigger::Manual,
                         custom_instructions: None,
                         message_id: Some(MessageId("m2".to_owned())),
@@ -295,4 +306,306 @@ async fn from_summarizes_only_messages_from_the_pivot() {
     assert_eq!(kinds[0], MessageKind::Conversation);
     assert_eq!(kinds[1], MessageKind::CompactBoundary);
     assert_eq!(kinds[2], MessageKind::Conversation);
+}
+
+/// 挂一个 `pre/compact` 决策监听，返回固定的决策。
+async fn mount_pre_decision(root: &cordis_plugin_sdk::Context, decision: PreCompactDecision) {
+    let decision = Arc::new(decision);
+    root.plugin(
+        FunctionPlugin::new(
+            "test.pre-compact",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let decision = Arc::clone(&decision);
+                async move {
+                    run.on(
+                        Listener::<CompactPreCompactEvent>::around(move |_, _args, _next| {
+                            let decision = Arc::clone(&decision);
+                            Box::pin(async move { Ok::<_, CallbackError>((*decision).clone()) })
+                        })
+                        .options(ListenerOptions::global()),
+                    )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+}
+
+/// 挂一个 `post/compact` 决策监听，返回固定的决策。
+async fn mount_post_decision(root: &cordis_plugin_sdk::Context, decision: PostCompactDecision) {
+    let decision = Arc::new(decision);
+    root.plugin(
+        FunctionPlugin::new(
+            "test.post-compact",
+            move |run: PluginRunContext, _: Arc<()>| {
+                let decision = Arc::clone(&decision);
+                async move {
+                    run.on(
+                        Listener::<CompactPostCompactEvent>::around(move |_, _args, _next| {
+                            let decision = Arc::clone(&decision);
+                            Box::pin(async move { Ok::<_, CallbackError>((*decision).clone()) })
+                        })
+                        .options(ListenerOptions::global()),
+                    )?;
+                    Ok::<_, ResourceError>(())
+                }
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+}
+
+fn provided_result(boundary: &str, summary: &str, text: &str) -> CompactionResult {
+    CompactionResult {
+        boundary_marker: support::message(
+            boundary,
+            MessageRole::System,
+            MessageKind::CompactBoundary,
+            Vec::new(),
+        ),
+        summary_messages: vec![support::message(
+            summary,
+            MessageRole::System,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text(text.to_owned())],
+        )],
+        attachments: Vec::new(),
+        hook_results: Vec::new(),
+        messages_to_keep: None,
+        pre_compact_token_count: 0,
+        post_compact_token_count: 0,
+        true_post_compact_token_count: 0,
+        trigger: CompactTrigger::Manual,
+        messages_summarized: 2,
+        direction: None,
+        raw_summary: text.to_owned(),
+    }
+}
+
+#[tokio::test]
+async fn pre_compact_provided_result_skips_the_engine() {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            MessageRole::User,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hello".to_owned())],
+        ),
+        support::message(
+            "m2",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hi".to_owned())],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
+    service
+        .call(|service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: Arc::clone(&seen_message_counts),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    mount_pre_decision(
+        &root,
+        PreCompactDecision {
+            action: DecisionAction::Final,
+            custom_instructions_override: None,
+            provided_result: Some(provided_result(
+                "provided-boundary",
+                "provided-summary",
+                "provided summary",
+            )),
+        },
+    )
+    .await;
+
+    let sid = session_id.clone();
+    let committed = service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(&sid, compact_request())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert!(
+        seen_message_counts.lock().unwrap().is_empty(),
+        "pre/compact 直接给出结果时不应再调用压缩引擎"
+    );
+    assert_eq!(committed.summary_text, "provided summary");
+    let messages = session.messages_snapshot();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].id.0, "provided-boundary");
+    assert_eq!(messages[1].id.0, "provided-summary");
+}
+
+#[tokio::test]
+async fn pre_compact_abort_stops_before_the_engine() {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            MessageRole::User,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hello".to_owned())],
+        ),
+        support::message(
+            "m2",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hi".to_owned())],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
+    service
+        .call(|service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: Arc::clone(&seen_message_counts),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    mount_pre_decision(
+        &root,
+        PreCompactDecision {
+            action: DecisionAction::Abort,
+            custom_instructions_override: None,
+            provided_result: None,
+        },
+    )
+    .await;
+
+    let sid = session_id.clone();
+    let failed = service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(&sid, compact_request())
+                .await
+        })
+        .await
+        .unwrap();
+
+    assert!(failed.is_err(), "pre/compact Abort 应当中止本次压缩");
+    assert!(seen_message_counts.lock().unwrap().is_empty());
+    let messages = session.messages_snapshot();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].id.0, "m1");
+}
+
+#[tokio::test]
+async fn post_compact_result_override_replaces_the_committed_result() {
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            MessageRole::User,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hello".to_owned())],
+        ),
+        support::message(
+            "m2",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hi".to_owned())],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session.clone())
+        .await
+        .unwrap();
+    mount_context(&root).await;
+    root.plugin(CompactPlugin, ()).await.unwrap();
+
+    let service = root.get::<CompactService>().unwrap();
+    let seen_message_counts = Arc::new(Mutex::new(Vec::new()));
+    service
+        .call(|service, _| {
+            service.api.register_engine(Box::new(FakeEngine {
+                seen_message_counts: Arc::clone(&seen_message_counts),
+            }))
+        })
+        .unwrap()
+        .unwrap();
+    mount_post_decision(
+        &root,
+        PostCompactDecision {
+            action: DecisionAction::Final,
+            result_override: Some(provided_result(
+                "hook-boundary",
+                "hook-summary",
+                "hooked summary",
+            )),
+        },
+    )
+    .await;
+
+    let sid = session_id.clone();
+    let committed = service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .request_compaction(&sid, compact_request())
+                .await
+        })
+        .await
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        seen_message_counts.lock().unwrap().len(),
+        1,
+        "post/compact 只是替换结果，引擎仍应跑一次"
+    );
+    assert_eq!(committed.summary_text, "hooked summary");
+    let messages = session.messages_snapshot();
+    assert_eq!(messages.len(), 2);
+    assert_eq!(messages[0].id.0, "hook-boundary");
+    assert_eq!(messages[1].id.0, "hook-summary");
+}
+
+fn compact_request() -> CompactRequest {
+    CompactRequest {
+        operation_id: "op".to_owned(),
+        trigger: CompactTrigger::Manual,
+        custom_instructions: None,
+        message_id: None,
+        direction: None,
+        model: support::model_ref("model-a"),
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancellation: CancellationToken::new(),
+    }
 }

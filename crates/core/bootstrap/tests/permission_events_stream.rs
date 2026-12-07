@@ -16,9 +16,9 @@ use tokio::{
     time::timeout,
 };
 use tool_execution_contracts::{
-    ToolAccessPolicy, ToolBodyOutput, ToolCall, ToolCallContext, ToolCatalog,
-    ToolDefinition, ToolExecutor, ToolGateway, ToolName, ToolOutcome, ToolPreparation,
-    ToolRawOutput, ToolRegistrationOptions, ToolRegistrationOwner, ToolResult, ToolSourceId,
+    ToolAccessPolicy, ToolBodyOutput, ToolCall, ToolCallContext, ToolCatalog, ToolDefinition,
+    ToolExecutor, ToolGateway, ToolName, ToolOutcome, ToolPreparation, ToolRawOutput,
+    ToolRegistrationOptions, ToolRegistrationOwner, ToolResult, ToolSourceId,
 };
 
 const AUTH: &str = "local-permission-events-test";
@@ -36,7 +36,9 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
         .await
         .unwrap();
     let address = service.local_addr().unwrap();
-    let runtime = service.tool_runtime().expect("the server mounts the tool runtime");
+    let runtime = service
+        .tool_runtime()
+        .expect("the server mounts the tool runtime");
     let scope = runtime.authority.root_scope();
     let access = ToolAccessPolicy::new(
         runtime
@@ -100,7 +102,6 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
         })
     };
 
-
     let asked = next_event(&mut stream, "permission.asked").await;
     let properties = &asked["properties"];
     assert_eq!(properties["sessionID"], SESSION);
@@ -126,11 +127,7 @@ async fn sdv_permission_notifications_reach_the_event_stream() {
         result.outcome()
     );
     stop.send(()).unwrap();
-    timeout(DEADLINE, server)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
 
 /// 一个没有允许规则的工具，执行前会被转为询问。
