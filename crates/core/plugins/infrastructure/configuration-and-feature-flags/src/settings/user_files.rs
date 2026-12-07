@@ -2,7 +2,7 @@ use super::{
     Disk, Record, SettingsEngine, blocking,
     catalog::SchemaKind,
     io::{LOCK_TIMEOUT, read_disk},
-    storage::FileTarget,
+    storage::{FileTarget, SchemaExport},
 };
 use configuration_and_feature_flags_contracts::settings::{
     Document, SettingsError, WritableSource,
@@ -25,14 +25,13 @@ impl SettingsEngine {
         let engine = self.clone();
         blocking(move || {
             let _permit = permit;
+            // A missing file on re-apply is an external change to the accepted layer.
+            if engine.state().records.contains_key(user.target.path()) {
+                return Ok(());
+            }
             let disk = read_disk(&user);
             let missing = disk == Disk::Missing;
-            {
-                let mut state = engine.state();
-                if !state.records.contains_key(user.target.path()) {
-                    state.publish_layer(&user, Record::layer_baseline(disk, None), None);
-                }
-            }
+            engine.publish(&user, Record::layer_baseline(disk, None), None);
             if missing {
                 let mut file = user.target.lock(WritableSource::User, LOCK_TIMEOUT)?;
                 if file.document().is_none() {
@@ -59,7 +58,7 @@ impl SettingsEngine {
         self.inner.catalog_changed.subscribe()
     }
 
-    pub(crate) async fn export_user_schema(&self) -> Result<(), SettingsError> {
+    pub(crate) async fn export_user_schema(&self) -> Result<SchemaExport, SettingsError> {
         let engine = self.clone();
         blocking(move || {
             let root = &engine.inner.paths.user_dir;
@@ -75,11 +74,7 @@ impl SettingsEngine {
                     "schema aliases a configuration file".into(),
                 ));
             }
-            let schema = engine.schema(SchemaKind::Layer);
-            let mut bytes = serde_json::to_vec_pretty(&schema)
-                .map_err(|e| SettingsError::Storage(e.to_string()))?;
-            bytes.push(b'\n');
-            target.write_generated(&bytes)
+            target.write_generated_schema(engine.schema(SchemaKind::Layer))
         })
         .await
     }

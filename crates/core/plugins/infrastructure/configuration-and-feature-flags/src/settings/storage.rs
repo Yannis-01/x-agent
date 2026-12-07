@@ -11,6 +11,7 @@ mod platform;
 mod platform;
 mod publish;
 
+pub(crate) use generated::SchemaExport;
 pub use gitignore::ensure_gitignore;
 pub(super) use gitignore::ensure_local_gitignored;
 pub use path::FileTarget;

@@ -1,4 +1,6 @@
-use crate::settings::{ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths};
+use crate::settings::{
+    ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, storage::SchemaExport,
+};
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use configuration_and_feature_flags_contracts::services::{
     BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
@@ -44,12 +46,21 @@ struct Services {
     activity: DetachedWrites,
 }
 
-async fn export_schema(engine: &SettingsEngine, retrying: bool) -> bool {
-    let failed = engine.export_user_schema().await.is_err();
-    if failed && !retrying {
-        tracing::warn!("User settings schema export failed and will be retried");
+async fn export_schema(
+    engine: &SettingsEngine,
+    previous: Option<SchemaExport>,
+) -> Option<SchemaExport> {
+    let status = engine.export_user_schema().await.ok();
+    if status != previous {
+        match status {
+            Some(SchemaExport::Occupied) => tracing::warn!(
+                "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved"
+            ),
+            None => tracing::warn!("User settings schema export failed and will be retried"),
+            Some(SchemaExport::Current) => {}
+        }
     }
-    failed
+    status
 }
 
 async fn watch_schema(
@@ -58,16 +69,16 @@ async fn watch_schema(
 ) -> tokio::task::JoinHandle<()> {
     // Subscribe before taking the snapshot so a registration during export is retained.
     let mut catalog = engine.catalog_changes();
-    let mut retry = export_schema(&engine, false).await;
+    let mut status = export_schema(&engine, Some(SchemaExport::Current)).await;
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => break,
                 change = catalog.changed() => if change.is_err() { break },
-                _ = tokio::time::sleep(Duration::from_secs(5)), if retry => {}
+                _ = tokio::time::sleep(Duration::from_secs(5)), if status != Some(SchemaExport::Current) => {}
             }
-            retry = export_schema(&engine, retry).await;
+            status = export_schema(&engine, status).await;
         }
     })
 }
