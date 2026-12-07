@@ -6,7 +6,7 @@ CodeAgent 是 AI Coding Agent。本仓是它的 Core 代码仓，包含 Agent �
 
 ## Core 概览
 
-`codeagent` 运行本机 Agent 后端，默认交互模式启动 TUI，`serve` 支持独立运行，由 `core-bootstrap` 完成启动和插件装配。它提供以下能力：
+`codeagent` 运行本机 Agent 后端，桌面包默认启动独立 TUI，Core 服务包无参数时显示帮助并支持用 `serve` 启动服务，由 `core-bootstrap` 完成启动和插件装配。它提供以下能力：
 
 - **会话与 Turn**：创建会话、提交输入、取消和恢复运行。状态保存在数据目录中，重启后可以恢复。
 - **模型与工具执行**：访问 OpenAI-compatible 模型端点；工具经工具运行时登记，通过权限与安全检查后执行。

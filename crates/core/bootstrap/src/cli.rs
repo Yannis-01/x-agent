@@ -828,9 +828,13 @@ pub fn main_with_commands(version: &str) -> ExitCode {
     run_main(env::args_os().skip(1), Some(version), None, false)
 }
 
-/// Dispatch product commands and pass other invocations to the TUI.
+/// Dispatch product commands and pass interactive invocations to the bundled terminal.
 pub fn main_with_tui(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version), None, true)
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
+        return run_main(std::iter::once("--help".into()), Some(version), None, true);
+    }
+    run_main(args, Some(version), None, true)
 }
 
 /// Start a product with a trusted feature-flag provider.

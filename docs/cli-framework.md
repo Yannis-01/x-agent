@@ -23,10 +23,10 @@ cargo dev --help
 cargo dev --output-format json --version
 ```
 
-版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent --help` 查看帮助。无参数调用启动本地 Core 和产品 TUI。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
+版本别名为 `-v` 和 `-V`，帮助别名为 `-h`。通过 `codeagent --help` 查看帮助。单独部署 Core 时，无参数调用显示命令帮助。默认文本格式将结果写到 stdout、诊断写到 stderr。选择 JSON 时，stdout 包含一个结构化结果或命令错误，启动与写入故障通过 stderr 报告。退出码 0 表示成功，1 表示参数错误或执行前终止，2 表示运行故障。
 ## TUI 启动
 
-`codeagent` 优先处理已注册的 CLI 命令，例如 `--version` 和 `serve --help`。无参数、初始提示词和会话恢复参数交给 TUI 命令组。默认发现或启动常驻 Core，就绪后启动独立 TUI 子进程，传递原始操作系统参数，并继承当前终端。入口只消费位于 TUI 参数之前的 `--standalone`，选择随窗口退出的私有 Core。用 `codeagent -- "--version"` 可以将看起来像命令选项的文字作为初始提示词。 [数据目录与客户端生命周期](local-development.md#共享宿主与-standalone)
+`codeagent` 优先处理已注册的 CLI 命令，例如 `--version` 和 `serve --help`。桌面包把无参数调用、初始提示词和会话恢复参数交给 TUI 命令组。默认发现或启动常驻 Core，就绪后启动独立 TUI 子进程，传递原始操作系统参数，并继承当前终端。入口只消费位于 TUI 参数之前的 `--standalone`，选择随窗口退出的私有 Core。用 `codeagent -- "--version"` 可以将看起来像命令选项的文字作为初始提示词。 [数据目录与客户端生命周期](local-development.md#共享宿主与-standalone)
 
 ## serve 命令
 

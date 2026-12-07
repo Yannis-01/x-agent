@@ -16,14 +16,15 @@ from release_assets import (
     tui_executable_names,
 )
 from release_build import native_identity
-from release_diagnostics import smoke_diagnostics
+from release_diagnostics import diagnostic_environment, smoke_diagnostics
 
 
 def smoke_command(executable, *arguments, cwd=None, env=None):
     result = subprocess.run([executable, *arguments], cwd=cwd, env=env, capture_output=True,
                             check=False, encoding="utf-8", timeout=30)
     if result.returncode:
-        raise ReleaseError(f"native release smoke failed for {executable.name} {arguments[0]}: {result.stderr.strip()}")
+        action = arguments[0] if arguments else "(no arguments)"
+        raise ReleaseError(f"native release smoke failed for {executable.name} {action}: {result.stderr.strip()}")
     return result.stdout
 
 
@@ -113,6 +114,7 @@ def native_smoke(snapshot, manifest, plugin_package=None):
         tools = (executable_names(target, with_update_tools=True, format_version=version)
                  - executable_names(target, format_version=version))
         binaries = {core} | (tools & manifest["files"].keys())
+        environment = diagnostic_environment()
         for name in sorted(binaries):
             binary = root / Path(name).name
             with bundle.open(name) as source, binary.open("xb") as output:
@@ -121,8 +123,11 @@ def native_smoke(snapshot, manifest, plugin_package=None):
                 if hash_stream(source, MAX_ASSET) != manifest["files"][name]:
                     raise ReleaseError("native smoke executable checksum mismatch")
             binary.chmod(0o700)
-            if binary.stem not in smoke_command(binary, "--help"):
+            help_text = smoke_command(binary, "--help", env=environment)
+            if binary.stem not in help_text:
                 raise ReleaseError(f"invalid help output from {binary.name}")
+            if version == 2 and name == core and smoke_command(binary, env=environment) != help_text:
+                raise ReleaseError("bare Core launch did not display the command help")
         suffix = ".exe" if target.endswith("-windows-msvc") else ""
         server = root / Path(core).name
         data = root / "fixture-data"
