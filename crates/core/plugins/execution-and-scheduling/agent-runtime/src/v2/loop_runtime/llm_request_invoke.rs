@@ -135,91 +135,7 @@ async fn request_model(
     while let Some(chunk) = chunks.next().await {
         if print_chunks {
             chunk_sequence += 1i32;
-            match &chunk {
-                Chunk::BlockStart(header) => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "block_start",
-                    attempt_id = header.attempt_id,
-                    "model_chunk"
-                ),
-                Chunk::TextDelta { block_index, text } => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "text_delta",
-                    block_index,
-                    text_chars = text.chars().count(),
-                    "model_chunk"
-                ),
-                Chunk::ReasoningDelta { block_index, delta } => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "reasoning_delta",
-                    block_index,
-                    reasoning_chars = match delta {
-                        ReasoningDelta::Thinking { text, .. } => text.chars().count(),
-                    },
-                    "model_chunk"
-                ),
-                Chunk::ToolCallDelta { block_index, delta } => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "tool_call_delta",
-                    block_index,
-                    partial_json_chars = delta.partial_json.chars().count(),
-                    "model_chunk"
-                ),
-                Chunk::BlockCompleted { block_index, .. } => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "block_completed",
-                    block_index,
-                    "model_chunk"
-                ),
-                Chunk::Usage(usage) => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "usage",
-                    input_tokens = usage.input_tokens,
-                    output_tokens = usage.output_tokens,
-                    cached_input_tokens = usage.cached_input_tokens,
-                    "model_chunk"
-                ),
-                Chunk::Finish(Ok(reply)) => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "finish",
-                    status = "ok",
-                    content_blocks = reply.content.len(),
-                    input_tokens = reply.usage.input_tokens,
-                    output_tokens = reply.usage.output_tokens,
-                    "model_chunk"
-                ),
-                Chunk::Finish(Err(failure)) => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "finish",
-                    status = "error",
-                    category = ?failure.category,
-                    "model_chunk"
-                ),
-                Chunk::Extension {
-                    block_index, kind, ..
-                } => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "extension",
-                    block_index = ?block_index,
-                    kind_chars = kind.chars().count(),
-                    "model_chunk"
-                ),
-                _ => tracing::debug!(
-                    target: super::LOG_TARGET,
-                    sequence = chunk_sequence,
-                    chunk_type = "unknown",
-                    "model_chunk"
-                ),
-            }
+            log_model_chunk(chunk_sequence, &chunk);
         }
         parts.on_chunk(&chunk);
         match chunk {
@@ -251,6 +167,95 @@ async fn request_model(
         LoopErrorReason::HandlerFailed,
         "model stream ended without a result".into(),
     ))
+}
+
+/// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。
+fn log_model_chunk(sequence: i32, chunk: &Chunk) {
+    match chunk {
+        Chunk::BlockStart(header) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "block_start",
+            attempt_id = header.attempt_id,
+            "model_chunk"
+        ),
+        Chunk::TextDelta { block_index, text } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "text_delta",
+            block_index,
+            text_chars = text.chars().count(),
+            "model_chunk"
+        ),
+        Chunk::ReasoningDelta { block_index, delta } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "reasoning_delta",
+            block_index,
+            reasoning_chars = match delta {
+                ReasoningDelta::Thinking { text, .. } => text.chars().count(),
+            },
+            "model_chunk"
+        ),
+        Chunk::ToolCallDelta { block_index, delta } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "tool_call_delta",
+            block_index,
+            partial_json_chars = delta.partial_json.chars().count(),
+            "model_chunk"
+        ),
+        Chunk::BlockCompleted { block_index, .. } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "block_completed",
+            block_index,
+            "model_chunk"
+        ),
+        Chunk::Usage(usage) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "usage",
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens,
+            cached_input_tokens = usage.cached_input_tokens,
+            "model_chunk"
+        ),
+        Chunk::Finish(Ok(reply)) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "finish",
+            status = "ok",
+            content_blocks = reply.content.len(),
+            input_tokens = reply.usage.input_tokens,
+            output_tokens = reply.usage.output_tokens,
+            "model_chunk"
+        ),
+        Chunk::Finish(Err(failure)) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "finish",
+            status = "error",
+            category = ?failure.category,
+            "model_chunk"
+        ),
+        Chunk::Extension {
+            block_index, kind, ..
+        } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "extension",
+            block_index = ?block_index,
+            kind_chars = kind.chars().count(),
+            "model_chunk"
+        ),
+        _ => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "unknown",
+            "model_chunk"
+        ),
+    }
 }
 
 fn complete_model_reply(
