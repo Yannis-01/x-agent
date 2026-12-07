@@ -1,6 +1,6 @@
 use crate::{
-    ChatResponse, EmbeddedError, PATH, Usage,
-    streaming::{Choice, Chunk as SseChunk},
+    ChatResponse, PATH, Usage, parse_reply,
+    streaming::{Choice, UsageMode, parse_frame, record_usage},
 };
 use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::StreamExt;
@@ -10,10 +10,8 @@ use model_access_contracts::inference::{
     StopReason, ToolCallDelta, TransportPreference,
 };
 use model_inference_support::{
-    MAX_REQUEST_BYTES, embedded_failure, json_post, missing_body, protocol_failure,
-    tools::WireCall, wire_frames,
+    MAX_REQUEST_BYTES, json_post, missing_body, protocol_failure, tools::WireCall, wire_frames,
 };
-use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashSet};
 
@@ -21,20 +19,17 @@ use std::collections::{BTreeMap, HashSet};
 #[path = "../tests/unit/protocol/structured.rs"]
 mod tests;
 
-pub(super) fn has_custom_tools(call: &AdapterCall) -> bool {
-    call.tools.iter().any(|tool| {
-        !tool_execution_contracts::services::TEXT_OPERATIONS
-            .iter()
-            .any(|operation| {
-                tool_execution_contracts::services::text_tool_name(*operation) == tool.name
-            })
-    })
-}
-
 pub(super) fn encode(
     call: &AdapterCall,
     context: &EncodeContext,
 ) -> Result<EncodedRequest, CallFailure> {
+    if context
+        .max_output_tokens
+        .or(context.controls.max_output_tokens_override)
+        == Some(0)
+    {
+        return Err(ErrorCategory::ResourceExhausted.into());
+    }
     let mut messages: Vec<Value> = call
         .system
         .iter()
@@ -47,15 +42,17 @@ pub(super) fn encode(
             Role::Assistant => "assistant",
             _ => return Err(ErrorCategory::Validation.into()),
         };
-        let mut text = String::new();
+        let mut text = None;
         let mut tools = Vec::new();
         let mut results = Vec::new();
         match &message.content {
-            MessageContent::Text(value) => text.push_str(value),
+            MessageContent::Text(value) => text = Some(value.clone()),
             MessageContent::Blocks(blocks) => {
                 for block in blocks {
                     match block {
-                        ContentBlock::Text { text: value, .. } => text.push_str(value),
+                        ContentBlock::Text { text: value, .. } => {
+                            text.get_or_insert_with(String::new).push_str(value);
+                        }
                         ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. } => {}
                         ContentBlock::ToolUse {
                             id, name, input, ..
@@ -86,7 +83,7 @@ pub(super) fn encode(
                 }
             }
         }
-        if !pending.is_empty() && (!text.is_empty() || !tools.is_empty() || results.is_empty()) {
+        if !pending.is_empty() && (text.is_some() || !tools.is_empty() || results.is_empty()) {
             return Err(ErrorCategory::Validation.into());
         }
         messages.extend(results);
@@ -99,7 +96,7 @@ pub(super) fn encode(
                 calls.push(tool);
             }
             messages.push(json!({"role": role, "content": text, "tool_calls": calls}));
-        } else if !text.is_empty() {
+        } else if let Some(text) = text {
             messages.push(json!({"role": role, "content": text}));
         }
     }
@@ -124,8 +121,10 @@ pub(super) fn encode(
         context.controls.transport,
         Some(TransportPreference::NonStream)
     );
-    let mut body =
-        json!({"model": context.model, "messages": messages, "tools": tools, "stream": streaming});
+    let mut body = json!({"model": context.model, "messages": messages, "stream": streaming});
+    if !tools.is_empty() {
+        body["tools"] = json!(tools);
+    }
     if streaming {
         body["stream_options"] = json!({"include_usage": true});
     }
@@ -173,9 +172,13 @@ pub(super) fn encode(
     Ok(json_post(PATH, bytes.into(), streaming))
 }
 
-pub(super) fn decode(frames: FrameStream, context: &DecodeContext) -> AdapterChunkStream {
+pub(super) fn decode(
+    frames: FrameStream,
+    context: &DecodeContext,
+    usage_mode: UsageMode,
+) -> AdapterChunkStream {
     if context.streaming {
-        return decode_stream(frames, context);
+        return decode_stream(frames, context, usage_mode);
     }
     let header = context.header.clone();
     Box::pin(async_stream::stream! {
@@ -196,32 +199,20 @@ pub(super) fn decode(frames: FrameStream, context: &DecodeContext) -> AdapterChu
 }
 
 fn decode_reply(body: &[u8]) -> Result<ModelReply, core_contracts::ModelFailure> {
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum Outcome {
-        Failure { error: EmbeddedError },
-        Success(ChatResponse),
-    }
-    let invalid = || protocol_failure(ErrorCategory::Validation);
     let ChatResponse {
         choices: [choice],
         usage,
-    } = match serde_json::from_slice(body).map_err(|_| invalid())? {
-        Outcome::Failure { error } => return Err(embedded_failure(error.code.as_deref())),
-        Outcome::Success(response) => response,
-    };
+    } = parse_reply(body)?;
     finish_reply(choice.message, choice.finish_reason, usage)
 }
 
+/// Validate the final tool arguments and assemble the reply for either HTTP format.
 fn finish_reply(
     message: crate::ReplyMessage,
     finish_reason: String,
     usage: Usage,
 ) -> Result<ModelReply, ModelFailure> {
     let invalid = || protocol_failure(ErrorCategory::Validation);
-    if message.role != "assistant" || message.function_call.is_some() {
-        return Err(invalid());
-    }
     let calls = message.tool_calls.unwrap_or_default();
     let mut content = Vec::new();
     let finish = match finish_reason.as_str() {
@@ -244,6 +235,12 @@ fn finish_reply(
             text,
             citations: None,
             cache_control: None,
+        });
+    }
+    if let Some(thinking) = message.reasoning_content.filter(|text| !text.is_empty()) {
+        content.push(ContentBlock::Thinking {
+            thinking,
+            signature: None,
         });
     }
     let mut ids = HashSet::new();
@@ -290,7 +287,12 @@ const REASONING_INDEX: u32 = 1;
 const FIRST_TOOL_INDEX: u32 = 2;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
-fn decode_stream(frames: FrameStream, context: &DecodeContext) -> AdapterChunkStream {
+/// Forward the current frame's deltas and wait for DONE before publishing completed blocks.
+fn decode_stream(
+    frames: FrameStream,
+    context: &DecodeContext,
+    usage_mode: UsageMode,
+) -> AdapterChunkStream {
     let mut header = context.header.clone();
     let signal = context.signal.clone();
     Box::pin(async_stream::stream! {
@@ -312,16 +314,11 @@ fn decode_stream(frames: FrameStream, context: &DecodeContext) -> AdapterChunkSt
             if bytes > MAX_STREAM_BYTES {
                 break Err(ErrorCategory::ResourceExhausted.into());
             }
-            if frame.data.as_slice() == b"[DONE]" {
-                break fragments.finish();
-            }
-            let frame: SseChunk = match serde_json::from_slice(&frame.data) {
-                Ok(frame) => frame,
-                Err(_) => break Err(protocol_failure(ErrorCategory::Validation)),
+            let frame = match parse_frame(frame) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => break fragments.finish(),
+                Err(error) => break Err(error),
             };
-            if let Some(error) = frame.error {
-                break Err(embedded_failure(error.code.as_deref()));
-            }
             if !started {
                 started = true;
                 header.model_request_id = frame.id;
@@ -330,7 +327,7 @@ fn decode_stream(frames: FrameStream, context: &DecodeContext) -> AdapterChunkSt
                 }
                 yield Ok(Chunk::BlockStart(header.clone()));
             }
-            match fragments.accept(frame.choices, frame.usage) {
+            match fragments.accept(frame.choices, frame.usage, usage_mode) {
                 Ok(chunks) => {
                     for chunk in chunks {
                         yield Ok(chunk);
@@ -354,16 +351,21 @@ fn truncated() -> ModelFailure {
 }
 
 impl ReplyFragments {
+    /// Accumulate response state while returning only deltas from this frame.
     fn accept(
         &mut self,
         mut choices: Vec<Choice>,
         usage: Option<Usage>,
+        usage_mode: UsageMode,
     ) -> Result<Vec<Chunk>, ErrorCategory> {
-        if usage.is_some() {
-            self.usage = usage;
-        }
         let mut chunks = Vec::new();
         if choices.is_empty() {
+            record_usage(
+                &mut self.usage,
+                usage,
+                self.finish_reason.is_some(),
+                usage_mode,
+            )?;
             return Ok(chunks);
         }
         if choices.len() != 1 || choices[0].index != 0 || self.finish_reason.is_some() {
@@ -379,7 +381,24 @@ impl ReplyFragments {
         {
             return Err(ErrorCategory::Validation);
         }
+        if choice.finish_reason.as_deref().is_some_and(|reason| {
+            !matches!(reason, "stop" | "tool_calls" | "length" | "content_filter")
+        }) {
+            return Err(ErrorCategory::Validation);
+        }
         self.finish_reason = choice.finish_reason;
+        record_usage(
+            &mut self.usage,
+            usage,
+            self.finish_reason.is_some(),
+            usage_mode,
+        )?;
+        if matches!(
+            self.finish_reason.as_deref(),
+            Some("length" | "content_filter")
+        ) {
+            return Ok(chunks);
+        }
         if let Some(text) = delta.content {
             self.text.get_or_insert_with(String::new).push_str(&text);
             if !text.is_empty() {
@@ -437,7 +456,6 @@ impl ReplyFragments {
         if self.text.is_some() {
             indices.push(TEXT_INDEX);
         }
-        let reasoning_index = indices.len();
         if !self.reasoning.is_empty() {
             indices.push(REASONING_INDEX);
         }
@@ -449,25 +467,17 @@ impl ReplyFragments {
                 WireCall::from_fragments(tool.id, tool.kind, tool.name, tool.arguments)
             })
             .collect();
-        let mut reply = finish_reply(
+        let reply = finish_reply(
             crate::ReplyMessage {
                 role: "assistant".into(),
                 content: self.text,
+                reasoning_content: Some(self.reasoning),
                 tool_calls: Some(calls),
                 function_call: None,
             },
             self.finish_reason.ok_or_else(truncated)?,
             self.usage.ok_or_else(truncated)?,
         )?;
-        if !self.reasoning.is_empty() {
-            reply.content.insert(
-                reasoning_index,
-                ContentBlock::Thinking {
-                    thinking: self.reasoning,
-                    signature: None,
-                },
-            );
-        }
         Ok((reply, indices))
     }
 }

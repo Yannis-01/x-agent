@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize, de::IgnoredAny};
 use tool_execution_contracts::services::TextToolCatalog;
 
 mod codec;
-mod structured;
 pub mod streaming;
+mod structured;
 pub use codec::{OpenAiChatCodec, PATH};
 pub use model_inference_support::WireModelControls as ModelControls;
 
@@ -30,8 +30,6 @@ struct ChatRequest<'a> {
     temperature: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     top_p: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    stop: Option<&'a [String]>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<String>,
     stream: bool,
@@ -76,15 +74,6 @@ pub struct ChatOptions<'a> {
 pub fn encode(
     request: &KernelModelRequest<'_>,
     options: ChatOptions<'_>,
-) -> Result<Bytes, ErrorCategory> {
-    encode_with_schemas(request, options, None, None)
-}
-
-fn encode_with_schemas(
-    request: &KernelModelRequest<'_>,
-    options: ChatOptions<'_>,
-    schemas: Option<&[model_access_contracts::inference::ToolSchema]>,
-    stop: Option<&[String]>,
 ) -> Result<Bytes, ErrorCategory> {
     let ChatOptions {
         model,
@@ -163,37 +152,16 @@ fn encode_with_schemas(
         max_completion_tokens: output_tokens.filter(|_| controls.modern_chat_budget),
         temperature: controls.temperature,
         top_p: controls.top_p,
-        stop,
         reasoning_effort: controls.reasoning_effort,
         stream: streaming,
         stream_options: streaming.then_some(StreamOptions {
             include_usage: true,
         }),
-        tools: schemas.map_or_else(
-            || {
-                enabled_tools
-                    .iter()
-                    .copied()
-                    .map(|op| tools::schema(tool_catalog, op))
-                    .collect()
-            },
-            |schemas| {
-                schemas
-                    .iter()
-                    .map(|tool| {
-                        serde_json::json!({
-                            "type": "function",
-                            "function": {
-                                "name": tool.name,
-                                "description": tool.description,
-                                "parameters": tool.input_schema,
-                                "strict": tool.strict.unwrap_or(true),
-                            },
-                        })
-                    })
-                    .collect()
-            },
-        ),
+        tools: enabled_tools
+            .iter()
+            .copied()
+            .map(|op| tools::schema(tool_catalog, op))
+            .collect(),
         thinking: controls.enable_thinking.map(|enabled| Thinking {
             kind: if enabled { "enabled" } else { "disabled" },
         }),
@@ -221,6 +189,8 @@ struct Choice {
 struct ReplyMessage {
     role: String,
     content: Option<String>,
+    #[serde(alias = "reasoning")]
+    reasoning_content: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<WireCall>>,
     function_call: Option<IgnoredAny>,
@@ -239,31 +209,36 @@ struct PromptTokens {
     cached_tokens: Option<u64>,
 }
 
-pub fn decode(body: &[u8], enabled_tools: &[TextOperation]) -> Result<ModelReply, ModelFailure> {
+fn parse_reply(body: &[u8]) -> Result<ChatResponse, ModelFailure> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Outcome {
         Failure { error: EmbeddedError },
         Success(ChatResponse),
     }
-    let ChatResponse {
-        choices: [choice],
-        usage,
-    } = match serde_json::from_slice(body)
+    let response = match serde_json::from_slice(body)
         .map_err(|_| protocol_failure(ErrorCategory::Validation))?
     {
         Outcome::Failure { error } => return Err(embedded_failure(error.code.as_deref())),
         Outcome::Success(response) => response,
     };
-    let ReplyMessage {
-        role,
-        content,
-        tool_calls,
-        function_call,
-    } = choice.message;
-    if role != "assistant" || function_call.is_some() {
+    let message = &response.choices[0].message;
+    if message.role != "assistant" || message.function_call.is_some() {
         return Err(protocol_failure(ErrorCategory::Validation));
     }
+    Ok(response)
+}
+
+pub fn decode(body: &[u8], enabled_tools: &[TextOperation]) -> Result<ModelReply, ModelFailure> {
+    let ChatResponse {
+        choices: [choice],
+        usage,
+    } = parse_reply(body)?;
+    let ReplyMessage {
+        content,
+        tool_calls,
+        ..
+    } = choice.message;
     finalize(
         &choice.finish_reason,
         content,

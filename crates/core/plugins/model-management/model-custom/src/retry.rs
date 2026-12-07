@@ -1,13 +1,15 @@
 use crate::settings::ModelSettingsCapabilities;
+use core_contracts::structured_model::{AdapterCall, Chunk, ChunkStream};
 use core_contracts::{
     CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity,
-    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelRole,
+    ModelCapabilities, ModelChunk, ModelChunkStream, ModelRole,
 };
-use futures_util::StreamExt;
+use futures_util::{Stream, StreamExt};
 use sha2::{Digest, Sha256};
 use std::{
     hash::RandomState,
     num::NonZeroU32,
+    pin::Pin,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -15,6 +17,14 @@ use std::{
 #[cfg(test)]
 #[path = "../tests/unit/retry.rs"]
 mod tests;
+
+type AttemptStream<'a, T> = Pin<Box<dyn Stream<Item = T> + Send + 'a>>;
+
+enum AttemptItem {
+    Header,
+    Visible,
+    Terminal(bool),
+}
 
 pub(super) struct RetryAdapter {
     inner: Arc<dyn ModelAdapter>,
@@ -73,67 +83,85 @@ impl RetryAdapter {
         context: CallContext,
     ) -> ModelChunkStream<'a> {
         let request = self.limit(&request);
+        Self::retry_stream(
+            context,
+            self.max_retries,
+            move |context| {
+                Ok(self.inner.stream(
+                    KernelModelRequest {
+                        messages: request.messages,
+                        remaining_tokens: request.remaining_tokens,
+                        remaining_cost_micros: request.remaining_cost_micros,
+                    },
+                    context,
+                ))
+            },
+            |chunk| match chunk {
+                ModelChunk::BlockStart(_) => AttemptItem::Header,
+                ModelChunk::Finish(result) => AttemptItem::Terminal(
+                    result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| retryable(error.category, error.usage.is_some())),
+                ),
+                _ => AttemptItem::Visible,
+            },
+            |error| ModelChunk::Finish(Err(error.into())),
+        )
+        .expect("legacy stream construction is infallible")
+    }
+
+    /// Retry before publishing content. Hold the header until the attempt becomes visible.
+    fn retry_stream<'a, T: Send + 'a>(
+        context: CallContext,
+        max_retries: u32,
+        open: impl Fn(CallContext) -> Result<AttemptStream<'a, T>, ErrorCategory> + Send + 'a,
+        classify: impl Fn(&T) -> AttemptItem + Send + 'a,
+        terminal_error: impl Fn(ErrorCategory) -> T + Send + 'a,
+    ) -> Result<AttemptStream<'a, T>, ErrorCategory> {
         let max_retries = context
             .model_max_attempts()
-            .map_or(self.max_retries, |limit| {
-                self.max_retries.min(limit.get() - 1)
-            });
+            .map_or(max_retries, |limit| max_retries.min(limit.get() - 1));
         if max_retries == 0 || context.model_single_shot() {
-            return self.inner.stream(request, context);
+            return open(context);
         }
-        Box::pin(async_stream::stream! {
-            let mut retries = 0u32;
+        let mut attempt_context = context.clone();
+        let mut retry_after = attempt_context.capture_model_retry_after();
+        let mut source = open(attempt_context)?;
+        Ok(Box::pin(async_stream::stream! {
+            let mut retries = 0;
             loop {
-                let mut attempt_context = context.clone();
-                let retry_after = attempt_context.capture_model_retry_after();
-                let request = KernelModelRequest {
-                    messages: request.messages,
-                    remaining_tokens: request.remaining_tokens,
-                    remaining_cost_micros: request.remaining_cost_micros,
-                };
-                let (failure, header, visible) = {
-                    let mut stream = self.inner.stream(request, attempt_context);
-                    let mut header = None;
-                    let mut visible = false;
-                    let failure = loop {
-                        match stream.next().await {
-                            Some(ModelChunk::Finish(Err(failure))) => break failure,
-                            Some(ModelChunk::Finish(Ok(reply))) => {
-                                if let Some(header) = header.take() {
-                                    yield header;
-                                }
-                                yield ModelChunk::Finish(Ok(reply));
-                                return;
-                            }
-                            Some(chunk @ ModelChunk::BlockStart(_)) if !visible && header.is_none() => {
-                                header = Some(chunk);
-                            }
-                            Some(chunk) => {
+                let mut header = None;
+                let mut visible = false;
+                let (terminal, retryable) = loop {
+                    match source.next().await {
+                        Some(chunk) => match classify(&chunk) {
+                            AttemptItem::Header if !visible && header.is_none() => header = Some(chunk),
+                            AttemptItem::Terminal(retryable) => break (chunk, retryable),
+                            _ => {
                                 if let Some(header) = header.take() {
                                     yield header;
                                 }
                                 visible = true;
                                 yield chunk;
                             }
-                            None => break ErrorCategory::Validation.into(),
-                        }
-                    };
-                    (failure, header, visible)
+                        },
+                        None => break (terminal_error(ErrorCategory::Validation), false),
+                    }
                 };
-                let may_retry = !visible
-                    && retries < max_retries
-                    && context.model_route_still_current()
-                    && retryable(&failure);
+                let may_retry = retryable && !visible
+                    && retries < max_retries && context.model_route_still_current();
                 if !may_retry {
                     if let Some(header) = header {
                         yield header;
                     }
-                    yield ModelChunk::Finish(Err(failure));
+                    yield terminal;
                     return;
                 }
+                drop(source);
                 let wait = retry_after.get().copied().unwrap_or_else(|| backoff(retries));
                 let Some(next) = Instant::now().checked_add(wait).filter(|next| *next < context.deadline) else {
-                    yield ModelChunk::Finish(Err(failure));
+                    yield terminal;
                     return;
                 };
                 while Instant::now() < next && !context.is_cancelled() && context.model_route_still_current() {
@@ -151,12 +179,21 @@ impl RetryAdapter {
                     None
                 };
                 if let Some(reason) = stopped {
-                    yield ModelChunk::Finish(Err(reason.into()));
+                    yield terminal_error(reason);
                     return;
                 }
                 retries += 1;
+                let mut attempt_context = context.clone();
+                retry_after = attempt_context.capture_model_retry_after();
+                source = match open(attempt_context) {
+                    Ok(source) => source,
+                    Err(error) => {
+                        yield terminal_error(error);
+                        return;
+                    }
+                };
             }
-        })
+        }))
     }
 }
 
@@ -218,16 +255,34 @@ impl ModelAdapter for RetryAdapter {
 
     fn stream_structured(
         &self,
-        call: core_contracts::structured_model::AdapterCall,
+        call: AdapterCall,
         context: CallContext,
         remaining_tokens: u64,
-    ) -> Result<core_contracts::structured_model::ChunkStream, ErrorCategory> {
-        let limit = self.limit(&KernelModelRequest {
-            messages: &[],
-            remaining_tokens,
-            remaining_cost_micros: 0,
-        }).remaining_tokens;
-        self.inner.stream_structured(call, context, limit)
+    ) -> Result<ChunkStream, ErrorCategory> {
+        let limit = self
+            .limit(&KernelModelRequest {
+                messages: &[],
+                remaining_tokens,
+                remaining_cost_micros: 0,
+            })
+            .remaining_tokens;
+        let inner = self.inner.clone();
+        Self::retry_stream(
+            context,
+            self.max_retries,
+            move |context| inner.stream_structured(call.clone(), context, limit),
+            |chunk| match chunk {
+                Chunk::BlockStart(_) => AttemptItem::Header,
+                Chunk::Finish(result) => AttemptItem::Terminal(
+                    result
+                        .as_ref()
+                        .err()
+                        .is_some_and(|error| retryable(error.category, error.usage.is_some())),
+                ),
+                _ => AttemptItem::Visible,
+            },
+            |error| Chunk::Finish(Err(error.into())),
+        )
     }
 
     fn stream<'a>(
@@ -239,10 +294,10 @@ impl ModelAdapter for RetryAdapter {
     }
 }
 
-fn retryable(failure: &ModelFailure) -> bool {
-    failure.usage.is_none()
+fn retryable(category: ErrorCategory, has_usage: bool) -> bool {
+    !has_usage
         && matches!(
-            failure.category,
+            category,
             ErrorCategory::RateLimited | ErrorCategory::Unavailable | ErrorCategory::Timeout
         )
 }
