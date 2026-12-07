@@ -749,7 +749,8 @@ struct InstanceState {
     lifecycle: InstanceLifecycle,                   // Active / Closing / Closed
     fault: Option<AgentError>,                      // run() 报告不可信等
     active_run: Option<ActiveRun>,                  // 同一时刻至多一个
-    queues: InputQueues,                            // 排队 + 插队两条输入队列
+    followup: FollowupQueue,                        // 排队输入（FIFO）
+    steer: SteerQueue,                              // 插队输入（下一轮上下文装配时注入）
     settled_reports: VecDeque<(Instant, SubmissionReport)>, // 有界终态记录
     report_waiters: HashMap<SubmissionId, watch::Sender<Option<SubmissionReport>>>,
     next_submission_seq: u64,
@@ -762,10 +763,8 @@ enum RunStage { Pending, Running, Finishing }
 
 enum QueueKind { Steer, Followup }                  // 输入的调度语义
 
-struct InputQueues {
-    followup: VecDeque<AcceptedInput>,               // 排队输入（FIFO）
-    steer: VecDeque<AcceptedInput>,                 // 插队输入（下一轮上下文装配时注入）
-}
+struct FollowupQueue { queue: VecDeque<AcceptedInput> }   // 排队队列：push / pop / insert_ordered / take_all
+struct SteerQueue { queue: VecDeque<AcceptedInput> }      // 插队队列：push / take_first / take_all
 
 struct ActiveRun {
     run_id: RunId,
@@ -786,7 +785,7 @@ struct AcceptedInput {
 }
 ```
 
-输入队列的插入、出队与转移规则在 `v2/steering/queue.rs`（`InputQueues`），实例只在受理、结算与 `wait` 查询时调用它；插队输入的监听器与 `Steer` 序列化在 `v2/steering/listener.rs`、`v2/steering/serializer.rs`；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
+输入队列的插入、出队与转移规则拆在 `v2/queue/` 下：排队队列在 `v2/queue/followup.rs`（`FollowupQueue`），插队队列与收集监听器在 `v2/queue/steering/queue.rs`（`SteerQueue`）、`v2/queue/steering/listener.rs`，`Steer` 附件序列化在 `v2/queue/steering/serializer.rs`。实例只在受理、结算与 `wait` 查询时调用队列；Loop 只发布 `LoopStageEvent` 阶段通知，并从会话重新装配请求，不认识插队语义。
 
 `Mutex<InstanceState>` 只保护状态迁移，不跨越任何 `await`：会阻塞的事情（会话准备、`create` + `run()`、join worker）都在锁外完成。`ActiveRun` 在预留时创建取消令牌，令牌与 RunId 绑定；旧令牌永远影响不到新 Run。`loop_handle` 只在 `create` 成功后写入，`run()` 返回后随 `ActiveRun` 一起回收——句柄不跨 Run 复用。`settled_reports` 保存有限条数的终态，`report_waiters` 保存尚未结算输入的 watch 发送端，供 `wait` / `wait_run` 命中；保留期由配置决定，过期返回 `ReportExpired`。
 
@@ -1181,7 +1180,7 @@ pub fn compute_status(
 |---|---|---|
 | `AgentState` | Runtime 状态机 | 各动作的 `apply`（校验通过才写） |
 | `InstanceLifecycle` | Runtime | RunWorker / dispose 流程（只做门禁） |
-| `queues`、`active_run`、`abort_requested` | Runtime | RunWorker / abort 流程 |
+| `followup`、`steer`、`active_run`、`abort_requested` | Runtime | RunWorker / abort 流程 |
 | `LoopStatus` | Loop 模块 | `LoopHandle::status()`（V2；V1.3 概念名 `LoopControl`） |
 | `loop_status`（契约快照采样） | Loop 模块 | Runtime 只在读取契约快照时只读采样，不存储、不合成、不回写、不发布 |
 
@@ -1691,7 +1690,8 @@ classDiagram
       Unsafe
     }
     AgentInstance *-- InstanceState
-    InstanceState *-- InputQueues : queues
+    InstanceState *-- FollowupQueue : followup
+    InstanceState *-- SteerQueue : steer
     InstanceState o-- ActiveRun : active_run
     InstanceState --> InstanceLifecycle
     ActiveRun --> RunStage
@@ -1988,7 +1988,8 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 |---|---|---|
 | `lifecycle` | `InstanceLifecycle` | 实例生命周期 |
 | `fault` | `Option<AgentError>` | 故障标记（`run()` panic、报告身份不匹配等） |
-| `queues` | `InputQueues` | 输入队列：`followup` 排队（FIFO）、`steer` 插队（下一轮上下文装配时一次性出队） |
+| `followup` | `FollowupQueue` | 排队输入（FIFO）：`push` / `pop` / `insert_ordered` / `take_all` |
+| `steer` | `SteerQueue` | 插队输入：`push` / `take_first` / `take_all`（下一轮上下文装配时一次性出队） |
 | `active_run` | `Option<ActiveRun<H>>` | 当前 Run；空表示未占用 |
 | `settled_reports` | `VecDeque<(Instant, SubmissionReport)>` | 有界完成记录，按写入顺序淘汰过期项 |
 | `report_waiters` | `HashMap<SubmissionId, watch::Sender<Option<SubmissionReport>>>` | 未结算输入的等待者 |
@@ -2286,7 +2287,7 @@ R->>G: 锁内 remove(creating) + insert(entries)
 | `Acquired<H>` | `InstanceAcquisition<H>` | `Live` / `Join` / `Create` |
 | `acquire` | `acquire_instance` | 注册表入口 |
 | `Instance<H>` | `AgentInstance<H>` | 字段 `agent_context`、`session_id`、`agent_options`、`runtime_config`、`snapshot_updates`、`worker_wakeup`、`worker_task` |
-| `State<H>` | `InstanceState<H>` | 字段 `lifecycle`、`fault`、`active_run`、`queues`、`settled_reports`、`report_waiters`、`next_submission_seq`、`next_run_seq`、`snapshot_version` |
+| `State<H>` | `InstanceState<H>` | 字段 `lifecycle`、`fault`、`active_run`、`followup`、`steer`、`settled_reports`、`report_waiters`、`next_submission_seq`、`next_run_seq`、`snapshot_version` |
 | `Active<H>` | `ActiveRun<H>` | 字段 `run_id`、`submission_id`、`stage`、`cancellation_token`、`pending_prompt`、`loop_handle`、`abort_requested`、`consumed_steers` |
 | `Accepted` | `AcceptedInput` | 字段 `submission_id`、`kind`、`sequence`、`prompt` |
 | `InputKind` | `QueueKind` | `Steer` / `Followup` |

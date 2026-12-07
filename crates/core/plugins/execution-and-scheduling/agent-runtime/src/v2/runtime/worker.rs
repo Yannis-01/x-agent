@@ -228,15 +228,17 @@ fn settle_run<H: LoopHandle + 'static>(
     );
     // 本轮结束后残留的插队输入：第一条转入排队队列，负责触发下一轮 Run；
     // 其余留在 steer 队列，由下一轮上下文装配阶段的附件收集 waterfall 注入。
-    state.queues.requeue_first_steer();
+    if let Some(input) = state.steer.take_first() {
+        state.followup.insert_ordered(input);
+    }
     if state.fault.is_some() {
         agent_instance.settle_pending_inputs(&mut state, NotProcessedReason::Faulted);
     } else if let Some(reason) = failed {
         agent_instance.settle_pending_inputs(&mut state, reason);
-    } else if let Some(next_input) = state.queues.pop_followup() {
+    } else if let Some(next_input) = state.followup.pop() {
         agent_instance.begin_run(&mut state, next_input);
     }
-    let has_pending = state.active_run.is_some() || !state.queues.followup_is_empty();
+    let has_pending = state.active_run.is_some() || !state.followup.is_empty();
     let facts = state::InstanceFacts {
         active_run: state.active_run.is_some(),
     };

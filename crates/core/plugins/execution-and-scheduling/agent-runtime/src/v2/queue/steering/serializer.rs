@@ -13,7 +13,7 @@ use context_management_contracts::{
 use cordis_plugin_sdk::PluginRunContext;
 
 #[cfg(test)]
-#[path = "../../../tests/unit/v2/steering/serializer.rs"]
+#[path = "../../../../tests/unit/v2/queue/steering/serializer.rs"]
 mod tests;
 
 /// 为 `Steer` 登记序列化服务；没有附件服务时什么也不做。

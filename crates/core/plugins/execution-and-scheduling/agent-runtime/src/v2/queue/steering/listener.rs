@@ -4,7 +4,7 @@
 //! 附件的序列化与会话写入由上下文插件的注入入口统一完成；这里只负责出队与类型标注，
 //! Loop 完全不感知插队语义。
 
-use super::queue::AcceptedInput;
+use crate::v2::queue::AcceptedInput;
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::{
     SessionId,

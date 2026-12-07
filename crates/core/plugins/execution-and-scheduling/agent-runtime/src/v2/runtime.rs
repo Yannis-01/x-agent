@@ -14,7 +14,10 @@ mod worker;
 
 use crate::{
     DefaultLoopFactory,
-    v2::{session_context::session_context, steering, steering::queue::QueueKind},
+    v2::{
+        queue::{QueueKind, steering},
+        session_context::session_context,
+    },
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;

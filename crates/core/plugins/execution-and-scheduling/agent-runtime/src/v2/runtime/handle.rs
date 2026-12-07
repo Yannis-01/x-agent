@@ -134,7 +134,8 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
             }
             let submission_id = match &key {
                 ReportKey::Submission(id)
-                    if state.queues.contains(id)
+                    if state.followup.contains(id)
+                        || state.steer.contains(id)
                         || state
                             .active_run
                             .as_ref()

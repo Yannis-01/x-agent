@@ -1,7 +1,10 @@
 //! 实例锁同时保护活动 Run、输入队列和结果索引，业务执行和 join_worker 在锁外进行。
 
 use super::*;
-use crate::v2::steering::queue::{AcceptedInput, InputQueues, QueueKind};
+use crate::v2::queue::{
+    AcceptedInput, QueueKind, followup::FollowupQueue, merge_in_acceptance_order,
+    steering::queue::SteerQueue,
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Weak,
@@ -45,8 +48,10 @@ pub(super) struct InstanceState<H> {
     pub lifecycle: InstanceLifecycle,
     pub fault: Option<AgentError>,
     pub active_run: Option<ActiveRun<H>>,
-    /// 输入队列：排队输入按 FIFO 执行，插队输入在下一轮上下文装配时注入。
-    pub queues: InputQueues,
+    /// 排队（followup）输入：当前 Run 结束后按 FIFO 依次作为新的 Run 执行。
+    pub followup: FollowupQueue,
+    /// 插队（steer）输入：当前 Run 的下一轮上下文装配时一次性出队注入。
+    pub steer: SteerQueue,
     pub settled_reports: VecDeque<(Instant, SubmissionReport)>,
     pub report_waiters: HashMap<SubmissionId, watch::Sender<Option<SubmissionReport>>>,
     pub next_submission_seq: u64,
@@ -141,7 +146,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     lifecycle: InstanceLifecycle::Active,
                     fault: None,
                     active_run: None,
-                    queues: InputQueues::default(),
+                    followup: FollowupQueue::default(),
+                    steer: SteerQueue::default(),
                     settled_reports: VecDeque::new(),
                     report_waiters: HashMap::new(),
                     next_submission_seq: 0,
@@ -284,9 +290,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
-        if state.active_run.is_some()
-            && state.queues.len(kind) >= self.runtime_config.max_pending_inputs
-        {
+        let queued = match kind {
+            QueueKind::Steer => state.steer.len(),
+            QueueKind::Followup => state.followup.len(),
+        };
+        if state.active_run.is_some() && queued >= self.runtime_config.max_pending_inputs {
             return Err(AgentError::QueueFull);
         }
         state.next_submission_seq += 1;
@@ -305,7 +313,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             }
         } else {
             RunDisposition::Queued {
-                position: state.queues.push(input),
+                position: match kind {
+                    QueueKind::Steer => state.steer.push(input),
+                    QueueKind::Followup => state.followup.push(input),
+                },
             }
         };
         let change = self.publish_state(&mut state);
@@ -409,7 +420,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ///
     /// 两条队列都按受理顺序结算，每条输入各自得到一个终态。
     pub fn settle_pending_inputs(&self, state: &mut InstanceState<H>, reason: NotProcessedReason) {
-        for input in state.queues.drain_all() {
+        let inputs = merge_in_acceptance_order(state.followup.take_all(), state.steer.take_all());
+        for input in inputs {
             self.record_settlement(
                 state,
                 SubmissionReport {
@@ -602,7 +614,7 @@ impl<H> InstanceState<H> {
     /// 上下文装配阶段由插队监听器调用：这些输入不再属于任何队列，由监听器转成附件
     /// 注入当前 Run。被消费的输入登记到活动 Run 上，终态随这次 Run 的报告一起交付。
     pub(super) fn take_steer_inputs(&mut self) -> Vec<AcceptedInput> {
-        let taken = self.queues.take_steer();
+        let taken = self.steer.take_all();
         if let Some(run) = self.active_run.as_mut() {
             run.consumed_steers
                 .extend(taken.iter().map(|input| input.submission_id.clone()));
