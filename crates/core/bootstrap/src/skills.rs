@@ -22,7 +22,7 @@ use axum::{
 use codeagent_extension_assets::{DEFAULT_MAX_FILE_BYTES, read_frontmatter_file};
 use core_wire::requests::skill::{SkillGetPath, SkillGetQuery};
 use core_wire::responses::skill::{SkillDetailData, SkillDetailDataScope, SkillDetailResponse};
-use extension_management_contracts::extensions::{SkillDetail, SkillDetailResponse200};
+use extension_management_contracts::extensions::SkillDetail;
 use extension_management_contracts::requests::skill::{
     SkillDisableRequest, SkillEnableRequest, SkillEnableRequestState, SkillListQuery,
     SkillRemoveRequest, SkillRemoveRequestScope, SkillValidateRequest,
@@ -506,6 +506,3 @@ pub(crate) async fn validate(
     })
     .into_response()
 }
-
-#[allow(dead_code)]
-fn _assert_response_alias(_: SkillDetailResponse200) {}

@@ -1,8 +1,8 @@
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadParams, ReadRange, Revision, StoreError, TranscriptApi, TranscriptError,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptStoreBackend,
+    TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use std::collections::HashMap;
@@ -416,6 +416,3 @@ fn tagged_kind<T: serde::Serialize>(kind: EntryType, payload: &T) -> EntryValue 
     }
     value
 }
-
-#[allow(dead_code)]
-fn _range_marker(_: &ReadRange) {}

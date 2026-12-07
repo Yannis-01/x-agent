@@ -129,17 +129,6 @@ pub fn partial_compact_prompt(direction: CompactDirection, instructions: Option<
     with_instructions(prompt, instructions)
 }
 
-/// 去掉模型草稿区并把 `<summary>` 标签转为可读标题。
-#[allow(dead_code, reason = "compact 主流程组装摘要消息时使用")]
-pub fn format_compact_summary(raw: &str) -> String {
-    let without_analysis = strip_analysis(raw);
-    if let Some(inner) = summary_inner(&without_analysis) {
-        format!("Compact summary\n{}", inner.trim())
-    } else {
-        format!("Compact summary\n{}", without_analysis.trim())
-    }
-}
-
 /// 提取纯模型摘要正文：去掉 analysis 草稿，优先返回 `<summary>` 内的文本。
 pub fn extract_raw_summary(raw: &str) -> String {
     let without_analysis = strip_analysis(raw);
