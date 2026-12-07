@@ -25,6 +25,7 @@ impl SlashCommandHandler for Echo {
 
 fn context() -> SlashCommandContext<'static> {
     SlashCommandContext {
+        directory: None,
         session_id: Some("session-1"),
         cancellation: CancellationToken::default(),
     }
@@ -502,7 +503,7 @@ async fn every_retiring_waiter_is_released_when_the_last_call_ends() {
     let first = service.retire();
     let second = service.retire();
     tokio::pin!(first, second);
-    for _ in 0..4 {
+    for _ in 0_u32..4 {
         tokio::task::yield_now().await;
         // Poll both waiters so they reach the point where they are waiting.
         tokio::select! {

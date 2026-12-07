@@ -11,11 +11,30 @@ use std::{collections::BTreeMap, fs, io::Read, path::Path};
 pub struct Frontmatter {
     /// frontmatter 中字符串键对应的原始 YAML 值，按名称排序。
     pub values: BTreeMap<String, serde_yaml::Value>,
+    /// 两个 `---` 标记之间的原始 YAML 文本。校验器用它定位字段所在的行号。
+    pub yaml: String,
     /// 结束标记 `---` 之后的内容。
     pub body: String,
 }
 
 impl Frontmatter {
+    /// 文件头中某个键所在的文件行号，从 1 开始；文件头从第 1 行的 `---`
+    /// 开始。只认顶格书写的键，找不到时返回 `None`。
+    pub fn line_of(&self, key: &str) -> Option<u64> {
+        self.yaml
+            .lines()
+            .position(|line| {
+                let Some((head, _)) = line.split_once(':') else {
+                    return false;
+                };
+                let head = head
+                    .trim()
+                    .trim_matches(|quote| quote == '"' || quote == '\'');
+                head == key
+            })
+            .map(|index| index as u64 + 2)
+    }
+
     /// 把某个键的值作为非空字符串借用返回；其它类型的值视为不存在。
     pub fn text(&self, key: &str) -> Option<&str> {
         self.values.get(key).and_then(|value| match value {
@@ -119,6 +138,7 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
     };
     Ok(Frontmatter {
         values,
+        yaml: text.yaml.to_owned(),
         body: text.body.to_owned(),
     })
 }

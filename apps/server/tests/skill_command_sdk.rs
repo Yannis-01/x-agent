@@ -124,7 +124,7 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
     let address = service.local_addr().unwrap();
     let serve = tokio::spawn(service.serve_until(std::future::pending()));
     // 等监听器开始接受连接后再发第一个请求。
-    for _ in 0..50 {
+    for _ in 0_u32..50 {
         if TcpStream::connect(address).await.is_ok() {
             break;
         }
@@ -434,8 +434,8 @@ async fn every_skill_command_and_slash_command_operation_through_the_generated_s
     // 得到“路由不存在”。
     let add = typed::<SkillAddRequest>(json!({ "id": "probe", "scope": "user" }));
     // v1 没有这个路径，v2 的路径不允许这种请求方法。
-    refused!(sdk.v1.skill_add(&add), 404);
-    refused!(sdk.v2.skill_add(&add), 405);
+    refused!(sdk.v1.skill_add(&add), 404_u16);
+    refused!(sdk.v2.skill_add(&add), 405_u16);
     assert!(
         !server.skills_dir().join("probe").exists(),
         "no file is created"
@@ -469,7 +469,7 @@ async fn every_skill_command_and_slash_command_operation_through_the_generated_s
     let detail = json_of(&sdk.v1.command_detail("release").await.unwrap());
     assert_eq!(detail["name"], "release", "{detail}");
     assert_eq!(detail["description"], "Cut a release", "{detail}");
-    refused!(sdk.v1.command_detail("not-registered"), 404);
+    refused!(sdk.v1.command_detail("not-registered"), 404_u16);
 
     // v2 的内部操作，用底层请求调用。
     let path = CommandDetailPath {
@@ -499,7 +499,7 @@ async fn every_skill_command_and_slash_command_operation_through_the_generated_s
     let removed = json_of(&sdk.v1.command_remove("scratch").await.unwrap());
     assert_eq!(removed["success"], json!(true), "{removed}");
     assert!(!scratch.exists());
-    refused!(sdk.v1.command_remove("scratch"), 404);
+    refused!(sdk.v1.command_remove("scratch"), 404_u16);
 
     let scratch = write_command(&server.commands_dir(), "scratch", "Scratch", "Body.");
     settle().await;
@@ -637,7 +637,7 @@ async fn the_conversation_operations_through_the_generated_sdk() {
     // 读取消息：会话命令提交的正文和提示词都会写入会话。消息在任务开始执行时
     // 才写入，所以等待它们出现。
     let mut messages = Value::Null;
-    for _ in 0..40 {
+    for _ in 0_u32..40 {
         messages = sdk.messages(&session).await;
         let user_texts = message_texts(&messages, "user");
         let has_body = user_texts
@@ -699,8 +699,8 @@ async fn the_skill_tool_answers_through_the_generated_sdk() {
         .unwrap();
 
     // 模型调用 Skill 工具需要审批：每轮检查待审批的请求并允许一次，直到模型回复。
-    let mut approvals = 0;
-    let mut ticks = 0;
+    let mut approvals = 0_u32;
+    let mut ticks = 0_u32;
     let reply = loop {
         let pending = json_of(
             &sdk.v2
@@ -740,7 +740,7 @@ async fn the_skill_tool_answers_through_the_generated_sdk() {
         .await;
     assert_eq!(status, 202, "{answer}");
     assert!(is_accepted(&accepted), "{accepted}");
-    let mut ticks = 0;
+    let mut ticks = 0_u32;
     loop {
         let messages = sdk.messages(&session).await;
         if message_texts(&messages, "assistant")

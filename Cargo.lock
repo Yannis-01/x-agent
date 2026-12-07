@@ -815,9 +815,12 @@ version = "0.1.0"
 name = "codeagent-extension-assets"
 version = "0.1.0"
 dependencies = [
+ "serde",
+ "serde_json",
  "serde_yaml",
  "tempfile",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -1589,6 +1592,7 @@ dependencies = [
  "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-slash-command",
+ "configuration-and-feature-flags-contracts",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
@@ -1605,6 +1609,7 @@ dependencies = [
 name = "codeagent-plugin-skill-tool"
 version = "0.1.0"
 dependencies = [
+ "codeagent-extension-assets",
  "codeagent-plugin-command-management",
  "codeagent-plugin-skill-management",
  "codeagent-plugin-slash-command",
@@ -5492,8 +5497,10 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 name = "skill-command-contracts"
 version = "0.1.0"
 dependencies = [
+ "codeagent-extension-assets",
  "cordis-rs",
  "core-contracts",
+ "serde",
  "thiserror",
 ]
 

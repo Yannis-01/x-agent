@@ -1,7 +1,7 @@
 //! 提示词命令资产的 HTTP 边界，与 `core-openapi/src/v1/command` 和 `v2/command`
 //! 中的 OpenAPI 契约对齐：
 //!
-//! GET    /api/v{1,2}/command                  列出已安装命令
+//! GET    /api/v{1,2}/command                  列出已安装的本地命令（listAll=true 时列出全部）
 //! GET    /api/v1/commands                     已安装 + 市场（市场暂为空）
 //! GET    /api/v1/command/{name}               单个命令的元数据
 //! DELETE /api/v1/command/{name}               删除底层文件
@@ -10,8 +10,13 @@
 //! DELETE /api/v2/command/{commandId}          v2 的删除，回执带文件位置
 //!
 //! 嵌套资产的 `name` 可以使用 `namespace:command` 形式。
+//!
+//! 项目级的命令随工作目录变化。处理函数从请求的 `directory` 参数或请求头
+//! 取得工作目录（见 `RequestDirectory`），并把它交给命令目录；没有给出时
+//! 使用进程的当前工作目录。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState};
+use agent_plugin_http::RequestDirectory;
 use axum::{
     Json,
     extract::{Path, Query, State},
@@ -27,7 +32,10 @@ use core_wire::responses::command::{
     CommandInfoSource, CommandInfoType,
 };
 use extension_management_contracts::extensions::{CommandAllResponse, CommandRemoveResponse};
-use skill_command_contracts::{ExtensionError, ExtensionScope};
+use skill_command_contracts::{
+    CommandSummary, CompatSource, ExtensionError, ExtensionScope, PluginScope, RunContext,
+};
+use std::path::PathBuf;
 
 fn unavailable() -> Response {
     (
@@ -61,11 +69,13 @@ fn require_read(state: &ServerState, headers: &HeaderMap) -> Option<RequestIdent
 fn extension_error(error: ExtensionError) -> Response {
     let (status, code) = match &error {
         ExtensionError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found"),
-        ExtensionError::Disabled(_) => (StatusCode::FORBIDDEN, "permission_denied"),
+        ExtensionError::Disabled(_) | ExtensionError::NotInvocable(_, _) => {
+            (StatusCode::FORBIDDEN, "permission_denied")
+        }
         ExtensionError::Locked(_) => (StatusCode::CONFLICT, "conflict"),
         ExtensionError::Invalid(_, _) => (StatusCode::BAD_REQUEST, "validation"),
         ExtensionError::Unavailable(_) => (StatusCode::SERVICE_UNAVAILABLE, "unavailable"),
-        // 这个来源不提供该操作（例如插件或 MCP 提供的资产不能被删除）。
+        // 这个来源不提供该操作（例如插件提供的资产不能被删除）。
         ExtensionError::Unsupported(_) => (StatusCode::METHOD_NOT_ALLOWED, "unsupported"),
     };
     (
@@ -75,36 +85,95 @@ fn extension_error(error: ExtensionError) -> Response {
         .into_response()
 }
 
-fn scope_of(scope: ExtensionScope) -> CommandInfoScope {
-    match scope {
-        ExtensionScope::User => CommandInfoScope::Global,
-        ExtensionScope::Project => CommandInfoScope::Project,
+/// 这次请求对应的工作目录：查询参数中的 `directory` 优先，其次是中间件从
+/// 请求头或查询参数中解析出的目录。
+fn directory(explicit: Option<&str>, request: &RequestDirectory) -> PathBuf {
+    match explicit.map(str::trim) {
+        Some(directory) if !directory.is_empty() => PathBuf::from(directory),
+        _ => request.as_path().to_path_buf(),
     }
 }
 
-/// 文件型 `.md` 资产即为提示词命令。
-fn info(name: &str, description: &str, scope: ExtensionScope, path: &str) -> CommandInfo {
+fn scope_of(scope: ExtensionScope) -> CommandInfoScope {
+    match scope {
+        ExtensionScope::Project => CommandInfoScope::Project,
+        ExtensionScope::Plugin(PluginScope::User) => CommandInfoScope::UserPlugin,
+        ExtensionScope::Plugin(PluginScope::Project) => CommandInfoScope::ProjectPlugin,
+        ExtensionScope::Plugin(PluginScope::Local) => CommandInfoScope::LocalPlugin,
+        // 规范没有为扩展配置目录和项目本地目录定义取值，它们与用户级一样
+        // 不属于某一个项目。
+        ExtensionScope::User
+        | ExtensionScope::Additional
+        | ExtensionScope::Local
+        | ExtensionScope::Builtin
+        | ExtensionScope::Compat(_) => CommandInfoScope::Global,
+    }
+}
+
+fn source_of(scope: ExtensionScope) -> CommandInfoSource {
+    match scope {
+        ExtensionScope::Plugin(_) => CommandInfoSource::Plugin,
+        ExtensionScope::Builtin => CommandInfoSource::Bundled,
+        ExtensionScope::Compat(CompatSource::Claude) => CommandInfoSource::Claude,
+        ExtensionScope::Compat(CompatSource::Agents) => CommandInfoSource::Agents,
+        // 规范没有为 OpenCode 兼容来源定义取值。
+        ExtensionScope::User
+        | ExtensionScope::Project
+        | ExtensionScope::Additional
+        | ExtensionScope::Local
+        | ExtensionScope::Compat(CompatSource::OpenCode) => CommandInfoSource::Command,
+    }
+}
+
+/// 把目录摘要投影为线协议形状。文件型的 `.md` 资产是提示词类命令。
+fn info(summary: &CommandSummary) -> CommandInfo {
+    let policy = &summary.fields.policy;
     CommandInfo {
-        name: name.to_owned(),
-        id: Some(name.to_owned()),
-        description: Some(description.to_owned()),
-        agent: None,
-        model: None,
-        source: Some(CommandInfoSource::Command),
+        name: summary.name.clone(),
+        id: Some(summary.name.clone()),
+        description: Some(summary.description.clone()),
+        agent: policy.agent.clone(),
+        model: policy.model.clone(),
+        source: Some(source_of(summary.scope)),
         field_type: Some(CommandInfoType::Prompt),
         template: None,
-        scope: Some(scope_of(scope)),
-        subtask: None,
-        location: Some(path.to_owned()),
-        version: None,
-        hints: Vec::new(),
+        scope: Some(scope_of(summary.scope)),
+        // 在分叉的子代理中执行的命令就是作为子任务执行的命令。
+        subtask: Some(policy.context == RunContext::Fork),
+        location: Some(summary.path.clone()),
+        version: summary.fields.version.clone(),
+        hints: summary.fields.hints.clone(),
     }
+}
+
+/// 只列出本地的命令：来自用户目录、项目目录、扩展配置目录和项目本地目录。
+fn is_local(scope: ExtensionScope) -> bool {
+    matches!(
+        scope,
+        ExtensionScope::User
+            | ExtensionScope::Project
+            | ExtensionScope::Additional
+            | ExtensionScope::Local
+    )
+}
+
+/// 在阻塞线程池上读取工作目录下的命令列表：目录扫描是文件系统操作。
+async fn list_at(
+    service: &skill_command_contracts::CommandCatalogService,
+    directory: &std::path::Path,
+) -> Result<Vec<CommandSummary>, ExtensionError> {
+    let service = service.clone();
+    let directory = directory.to_path_buf();
+    tokio::task::spawn_blocking(move || service.list_at(Some(&directory)))
+        .await
+        .unwrap_or_else(|error| Err(ExtensionError::Unavailable(error.to_string())))
 }
 
 pub(crate) async fn list(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Query(_query): Query<CommandListQuery>,
+    request: RequestDirectory,
+    Query(query): Query<CommandListQuery>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
@@ -112,31 +181,43 @@ pub(crate) async fn list(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
-    let commands = match service.list() {
+    let directory = directory(query.directory.as_deref(), &request);
+    let commands = match list_at(&service, &directory).await {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
+    // 默认只列本地的命令；`listAll=true` 时包含插件、内置和兼容来源的命令。
+    let list_all = query.list_all.unwrap_or(false);
     let items: Vec<CommandInfo> = commands
         .iter()
-        .map(|c| info(&c.name, &c.description, c.scope, &c.path))
+        .filter(|command| list_all || is_local(command.scope))
+        .map(info)
         .collect();
     Json(items).into_response()
 }
 
-pub(crate) async fn list_all(State(state): State<ServerState>, headers: HeaderMap) -> Response {
+pub(crate) async fn list_all(
+    State(state): State<ServerState>,
+    headers: HeaderMap,
+    request: RequestDirectory,
+) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
     }
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
-    let commands = match service.list() {
+    // v1 的“全部命令”指已安装的本地命令和市场上的命令；市场功能交付之前
+    // 市场列表为空。
+    let directory = request.as_path().to_path_buf();
+    let commands = match list_at(&service, &directory).await {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
     let items: Vec<CommandInfo> = commands
         .iter()
-        .map(|c| info(&c.name, &c.description, c.scope, &c.path))
+        .filter(|command| is_local(command.scope))
+        .map(info)
         .collect();
     Json(CommandAllResponse {
         commands: items,
@@ -148,6 +229,7 @@ pub(crate) async fn list_all(State(state): State<ServerState>, headers: HeaderMa
 pub(crate) async fn detail(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Path(name): Path<String>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
@@ -157,22 +239,18 @@ pub(crate) async fn detail(
         return unavailable();
     };
     // 设计只返回元数据；正文在命令运行时才加载。
-    let command = match service.get(&name) {
+    let directory = request.as_path().to_path_buf();
+    let command = match service.get_at(&name, Some(&directory)) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
-    Json(info(
-        &command.summary.name,
-        &command.summary.description,
-        command.summary.scope,
-        &command.summary.path,
-    ))
-    .into_response()
+    Json(info(&command.summary)).into_response()
 }
 
 pub(crate) async fn delete(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Path(name): Path<String>,
 ) -> Response {
     // 删除属于写操作：要求 write 作用域的 token。
@@ -185,10 +263,11 @@ pub(crate) async fn delete(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
+    let directory = request.as_path();
     // 删除交给目录完成：由它使用资产在磁盘上的原生路径。这里不再把摘要里的
     // `path` 当作文件路径，它是展示字符串，分隔符已被统一成正斜杠，在 Unix 上
     // 拿它当路径用可能指向别处，出现“报告删除成功、原文件仍在”。
-    match service.remove(&name) {
+    match service.remove_at(&name, None, Some(directory)) {
         Ok(true) => Json(CommandRemoveResponse {
             success: true,
             message: format!("command {name} removed"),
@@ -200,12 +279,14 @@ pub(crate) async fn delete(
     }
 }
 
-/// `GET /api/v2/command/all`：v2 的全部命令。契约的回执是数组本身，没有
-/// v1 那层 `{ commands, market_commands }` 包装。
+/// `GET /api/v2/command/all`：v2 的全部命令，包含本地、插件和兼容来源的
+/// 命令。契约的回执是数组本身，没有 v1 那层 `{ commands, market_commands }`
+/// 包装。
 pub(crate) async fn list_all_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
-    Query(_query): Query<CommandListAllQuery>,
+    request: RequestDirectory,
+    Query(query): Query<CommandListAllQuery>,
 ) -> Response {
     if require_read(&state, &headers).is_none() {
         return unauthorized();
@@ -213,14 +294,12 @@ pub(crate) async fn list_all_v2(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
-    let commands = match service.list() {
+    let directory = directory(query.directory.as_deref(), &request);
+    let commands = match list_at(&service, &directory).await {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
-    let items: Vec<CommandInfo> = commands
-        .iter()
-        .map(|c| info(&c.name, &c.description, c.scope, &c.path))
-        .collect();
+    let items: Vec<CommandInfo> = commands.iter().map(info).collect();
     Json(items).into_response()
 }
 
@@ -229,6 +308,7 @@ pub(crate) async fn list_all_v2(
 pub(crate) async fn detail_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Path(path): Path<CommandDetailPath>,
     Query(query): Query<CommandDetailQuery>,
 ) -> Response {
@@ -238,11 +318,12 @@ pub(crate) async fn detail_v2(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
+    let directory = directory(query.directory.as_deref(), &request);
     let wanted = query.scope.map(|scope| match scope {
         CommandDetailQueryScope::User => ExtensionScope::User,
         CommandDetailQueryScope::Project => ExtensionScope::Project,
     });
-    let command = match service.get(&path.command_id) {
+    let command = match service.get_at(&path.command_id, Some(&directory)) {
         Ok(value) => value,
         Err(ExtensionError::NotFound(_)) => {
             return Json(CommandDetailResponse::None).into_response();
@@ -256,7 +337,7 @@ pub(crate) async fn detail_v2(
         command_id: command.summary.name.clone(),
         location: command.summary.path.clone(),
         description: Some(command.summary.description.clone()),
-        version: None,
+        version: command.summary.fields.version.clone(),
     }))
     .into_response()
 }
@@ -266,6 +347,7 @@ pub(crate) async fn detail_v2(
 pub(crate) async fn delete_v2(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request: RequestDirectory,
     Path(path): Path<CommandDeletePath>,
     Query(query): Query<CommandDeleteQuery>,
 ) -> Response {
@@ -279,18 +361,24 @@ pub(crate) async fn delete_v2(
     let Some(service) = state.managed_commands.clone() else {
         return unavailable();
     };
+    let directory = directory(query.directory.as_deref(), &request);
     let wanted = query.scope.map(|scope| match scope {
         CommandDeleteQueryScope::User => ExtensionScope::User,
         CommandDeleteQueryScope::Project => ExtensionScope::Project,
     });
-    let command = match service.get(&path.command_id) {
+    let command = match service.get_at(&path.command_id, Some(&directory)) {
         Ok(value) => value,
         Err(error) => return extension_error(error),
     };
     if wanted.is_some_and(|scope| scope != command.summary.scope) {
         return extension_error(ExtensionError::NotFound(path.command_id));
     }
-    match service.remove(&path.command_id) {
+    // 给出作用域时只删除该作用域里的那一份，不回退到另一个作用域的副本。
+    match service.remove_at(
+        &path.command_id,
+        wanted.or(Some(command.summary.scope)),
+        Some(&directory),
+    ) {
         Ok(true) => Json(CommandDeleteResponse {
             path: command.summary.path.clone(),
         })

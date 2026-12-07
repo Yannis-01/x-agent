@@ -8,6 +8,7 @@ use std::{convert::Infallible, sync::Arc, time::Duration};
 /// 斜杠命令同步器重新读取目录的间隔。
 const SLASH_SYNC_INTERVAL: Duration = Duration::from_secs(1);
 
+/// 命令管理插件：创建命令目录并发布服务，再把命令同步到斜杠命令注册表。
 pub struct CommandPlugin;
 
 impl Plugin for CommandPlugin {
