@@ -1,9 +1,4 @@
-//! R1 Edit: exact-string replacement on a version verified within this call.
-//! The model never supplies a version token. This call reads the current text
-//! and version, verifies the match against that text, then publishes with
-//! ReplaceIfVersion so the canonical provider rejects any intervening change.
-//! This is not a session-level "model has seen" baseline: a caller editing from
-//! stale context must still provide an old_string that matches the real file.
+//! Version-guarded literal replacement. The provider matches and commits under its target lock.
 use crate::file_workflow::{FileControl, WriteOptions, expand, normalize, unc};
 use crate::kia_files::{KIA_FILE_DENY_MESSAGE, KiaFileInterceptor};
 use cordis_plugin_sdk::GenerationCancellation;
@@ -224,46 +219,33 @@ async fn execute(
         Ok(target) => target,
         Err(error) => return fs_error(error),
     };
-    let physical = normalize(target.key().as_path()).map_err(|_| ToolRuntimeError::Unavailable)?;
+    let physical =
+        normalize(&fs.process_path(&target)).map_err(|_| ToolRuntimeError::Unavailable)?;
     if !control.kia(kia, &options.main_cwd, &physical).await?
         || !options.grants.allows(&physical)
         || (unc(&physical) && !unc(path))
     {
         return Ok(denied());
     }
-    let read = match control.run(fs.read_text(&target, control.signal())).await? {
-        Ok(read) => read,
+    let guard = match control.run(fs.stat(&target, control.signal())).await? {
+        Ok(Some(stat)) => FsMutationGuard::IfVersion(stat.version),
+        Ok(None) => return known("File does not exist; Edit requires an existing file"),
         Err(error) => return fs_error(error),
     };
-    let (updated, replacements) = match apply(
-        &read.text,
-        &input.old_string,
-        &input.new_string,
-        input.replace_all,
-    ) {
-        Ok(result) => result,
-        Err(message) => return known(message),
+    let edit = FsEditRequest {
+        old_string: input.old_string,
+        new_string: input.new_string,
+        replace_all: input.replace_all,
     };
     let outcome = match control
-        .settle_write(fs.write_text(
-            &target,
-            &updated,
-            FsWriteIntent::ReplaceIfVersion {
-                version: read.version,
-            },
-            control.signal(),
-        ))
+        .settle_write(fs.edit_text(&target, &edit, guard, control.signal()))
         .await?
     {
         Ok(outcome) => outcome,
         Err(error) => return fs_error(error),
     };
-    if outcome.operation != FsWriteOperation::Update {
-        return Err(ToolRuntimeError::Execution {
-            detail: "filesystem returned an unexpected edit receipt".into(),
-        });
-    }
-    let (before, after, truncated) = preview(&read.text, &updated, options.max_preview_bytes);
+    let (before, after, truncated) =
+        preview(&outcome.before, &outcome.after, options.max_preview_bytes);
     raw(Output {
         diff: Some(Diff {
             path: input.file_path,
@@ -272,40 +254,11 @@ async fn execute(
             create: false,
         }),
         committed: true,
-        replacements,
+        replacements: outcome.replacements,
         version_known: outcome.version.is_some(),
         truncated,
         error: None,
     })
-}
-pub(crate) fn apply(
-    text: &str,
-    old: &str,
-    new: &str,
-    replace_all: bool,
-) -> Result<(String, usize), &'static str> {
-    let count = text.matches(old).count();
-    if count == 0 {
-        return Err("old_string was not found in the current file");
-    }
-    if count > 1 && !replace_all {
-        return Err(
-            "old_string matches more than once; provide a longer unique string or set replace_all",
-        );
-    }
-    if !replace_all && count == 1 {
-        return Ok((text.replacen(old, new, 1), 1));
-    }
-    let mut result = String::with_capacity(text.len() + new.len() * count);
-    let mut rest = text;
-    for _ in 0..count {
-        let index = rest.find(old).expect("counted match");
-        result.push_str(&rest[..index]);
-        result.push_str(new);
-        rest = &rest[index + old.len()..];
-    }
-    result.push_str(rest);
-    Ok((result, count))
 }
 fn preview(before: &str, after: &str, limit: usize) -> (String, String, bool) {
     let cut = |s: &str| {
@@ -336,6 +289,14 @@ fn fs_error(error: FsError) -> Result<ToolBodyOutput, ToolRuntimeError> {
         FsErrorCode::StaleVersion => {
             known("File changed after it was read; the edit was refused, re-read and retry")
         }
+        FsErrorCode::EditNotFound => known("old_string was not found in the current file"),
+        FsErrorCode::AmbiguousEdit => known(
+            "old_string matches more than once; provide a longer unique string or set replace_all",
+        ),
+        FsErrorCode::NotDirectory => known("A path component is not a directory"),
+        FsErrorCode::PatchMismatch | FsErrorCode::SameTarget => Err(ToolRuntimeError::Execution {
+            detail: "Filesystem returned an unexpected error for a literal edit".into(),
+        }),
         FsErrorCode::AlreadyExists => {
             known("Edit target changed unexpectedly; nothing was written")
         }

@@ -6,8 +6,8 @@ use std::{
     io::{self, Read},
 };
 
-const BINARY_SAMPLE_BYTES: usize = 8192;
-const CHUNK_BYTES: usize = 64 * 1024;
+pub(super) const BINARY_SAMPLE_BYTES: usize = 8192;
+pub(super) const CHUNK_BYTES: usize = 64 * 1024;
 
 pub(crate) fn read_text(
     target: &FsTarget,
@@ -47,7 +47,7 @@ pub(crate) fn read_bytes(
     read_bounded(&mut file, &info, target, max_bytes as usize, signal)
 }
 
-fn open_regular(target: &FsTarget) -> Result<(File, FsStat), FsError> {
+pub(super) fn open_regular(target: &FsTarget) -> Result<(File, FsStat), FsError> {
     let path = target.key().as_path();
     let info = fs::symlink_metadata(path)
         .map_err(|error| io_error("open", target.display_path(), error))?;
@@ -113,7 +113,7 @@ pub(super) fn not_regular(target: &FsTarget) -> FsError {
     )
 }
 
-fn not_text(target: &FsTarget) -> FsError {
+pub(super) fn not_text(target: &FsTarget) -> FsError {
     FsError::new(
         FsErrorCode::NotText,
         format!("{} is not UTF-8 text", target.display_path().display()),

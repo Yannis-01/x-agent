@@ -2,7 +2,7 @@ use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use configuration_and_feature_flags_contracts::Profile;
 use core_bootstrap::LocalService;
 use core_contracts::CancellationToken;
-use fs_contracts::{FsErrorCode, FsWriteIntent, FsWriteOperation};
+use fs_contracts::{FsErrorCode, FsMutationGuard, FsWriteIntent, FsWriteOperation};
 use std::{future::ready, path::Path};
 
 /// SDV for Core startup, the mounted Cordis service, and shutdown.
@@ -15,7 +15,7 @@ async fn startup_profile_mounts_local_file_service_until_shutdown() {
     let root = serde_json::to_string(workspace.path()).unwrap();
     let profile = Profile::from_yaml(
         "filesystem profile",
-        &format!("fs:\n  cwd: {root}\n  max_text_bytes: 6\n"),
+        &format!("fs:\n  cwd: {root}\n  max_text_bytes: 6\n  diff_basis_max_bytes: 6\n"),
     )
     .unwrap();
     let service = LocalService::open_with_profile(
@@ -49,6 +49,8 @@ async fn startup_profile_mounts_local_file_service_until_shutdown() {
         .await
         .unwrap();
     assert_eq!(updated.operation, FsWriteOperation::Update);
+    assert_eq!(updated.before, None); // The old file is exactly at the exclusive diff limit.
+    assert_eq!(updated.after, "after");
     assert_eq!(
         files
             .write_text(&target, "stale", intent, &signal)
@@ -65,6 +67,20 @@ async fn startup_profile_mounts_local_file_service_until_shutdown() {
         std::fs::read_to_string(workspace.path().join(path)).unwrap(),
         "after"
     );
+
+    let root = files.resolve(Path::new("."), None, &signal).await.unwrap();
+    let items = files.list_dir(&root, &signal).await.unwrap();
+    assert_eq!(items.len(), 1);
+    let child = &items[0];
+    assert_eq!(child.name, path.as_os_str());
+    assert_eq!(child.target.key(), target.key());
+    let guard = FsMutationGuard::IfVersion(child.version.clone().unwrap());
+    let removed = files
+        .delete_file(&child.target, guard, &signal)
+        .await
+        .unwrap();
+    assert_eq!(removed.before.as_deref(), Some("after"));
+    assert!(!workspace.path().join(path).exists());
 
     service.serve_until(ready(())).await.unwrap();
     assert_eq!(

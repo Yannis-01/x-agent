@@ -110,9 +110,36 @@ async fn write_overwrite_replaces_when_version_is_unchanged() {
     let structured = out.structured.as_ref().unwrap();
     assert_eq!(structured["committed"], true);
     assert_eq!(structured["created"], false);
+    assert!(out.content.starts_with("Updated "));
     assert_eq!(structured["diff"]["before"], "original");
     assert_eq!(structured["diff"]["after"], "replacement");
     assert_eq!(text_of(&f, "text.txt"), "replacement");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn overwrite_reports_an_unavailable_before_image_without_claiming_an_empty_file() {
+    let f = Fixture::new().await;
+    let path = f.main.join("existing");
+    f.fs.insert(&path, "binary\0payload");
+    let _owner = f
+        .context
+        .plugin(WritePlugin, mount_write(&f, options(&f)).await)
+        .await
+        .unwrap();
+    let invocation = f
+        .invoke(call(
+            WRITE_TOOL_NAME,
+            json!({"file_path":path, "content":"new", "overwrite":true}),
+        ))
+        .await;
+    let out = result(&invocation);
+    let structured = out.structured.as_ref().unwrap();
+    assert!(!out.is_error);
+    assert!(out.truncated);
+    assert_eq!(structured["committed"], true);
+    assert_eq!(structured["diff"]["before"], serde_json::Value::Null);
+    assert_eq!(structured["diff"]["after"], "new");
     f.close().await;
 }
 

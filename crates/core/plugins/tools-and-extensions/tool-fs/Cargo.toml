@@ -33,3 +33,6 @@ tempfile.version = "3"
 [target."cfg(windows)".dependencies]
 windows-sys.version = "0.61"
 windows-sys.features = ["Win32_Globalization"]
+
+[ "dependencies"."futures-util" ]
+"version" = "0.3"

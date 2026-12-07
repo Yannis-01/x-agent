@@ -42,6 +42,8 @@ async fn read_normalizes_and_returns_numbered_lines() {
     let f = Fixture::new().await;
     let path = f.main.join("text.txt");
     f.fs.insert(&path, "\u{feff}one\r\n二\r\nlast");
+    f.fs.stream_chunk_bytes
+        .store(3, std::sync::atomic::Ordering::SeqCst);
     let config = mount_read(
         &f,
         ReadUtf8Options::new(
