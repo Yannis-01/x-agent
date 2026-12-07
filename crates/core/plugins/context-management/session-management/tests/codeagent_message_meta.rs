@@ -53,7 +53,6 @@ fn unknown_transcript_fields_are_collected_into_message_meta() {
         "message": {
             "id": "compact-summary-op",
             "role": "user",
-            "kind": "conversation",
             "content": [{ "type": "text", "text": "summary" }]
         }
     });
