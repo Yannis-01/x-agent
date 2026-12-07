@@ -359,7 +359,7 @@ fn decode_stream(
             for (block_index, block) in indices.iter().zip(&reply.content) {
                 yield Ok(Chunk::BlockCompleted { block_index: *block_index, block: block.clone() });
             }
-            yield Ok(Chunk::Usage(reply.usage.clone()));
+            yield Ok(Chunk::Usage(reply.usage));
         }
         yield Ok(Chunk::Finish(result.map(|(reply, _)| reply).map_err(CallFailure::from)));
     })

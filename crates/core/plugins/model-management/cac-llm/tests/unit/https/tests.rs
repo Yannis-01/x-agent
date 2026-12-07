@@ -1516,7 +1516,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     controls.transport = Some(TransportPreference::Stream);
     let options = Some(PrepareCallOptions {
         target: None,
-        controls: Some(controls),
+        controls: Some(controls.clone()),
     });
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
@@ -1645,9 +1645,17 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     }
 
     call.messages[0].content = MessageContent::Text("plain JSON".into());
-    let mut options = options.unwrap();
-    options.controls.as_mut().unwrap().transport = Some(TransportPreference::NonStream);
-    let prepared = runtime.prepare_call(Some(options), None).await.unwrap();
+    controls.transport = Some(TransportPreference::NonStream);
+    let prepared = runtime
+        .prepare_call(
+            Some(PrepareCallOptions {
+                target: None,
+                controls: Some(controls),
+            }),
+            None,
+        )
+        .await
+        .unwrap();
     let reply = prepared.complete(call).await.unwrap();
     assert!(matches!(&reply.content[..], [
         ContentBlock::Text { text, .. },
