@@ -1,0 +1,31 @@
+[package]
+name = "codeagent-plugin-tool-web"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Model-facing WebFetch and WebSearch tools over the web access seam"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "tool_web"
+logical_plugins = ["tool_web"]
+source_components = ["agent-plugins-tool"]
+
+[dependencies]
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+htmd = "0.7"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tool-execution-contracts = { workspace = true }
+url = "2"
+web-contracts = { workspace = true }
+
+[dev-dependencies]
+codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
+codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
+codeagent-plugin-web-fetch-http = { path = "../web-fetch-http" }
+observability-service-contracts = { workspace = true }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

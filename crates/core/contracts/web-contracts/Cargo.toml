@@ -1,0 +1,13 @@
+[package]
+name = "web-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Provider-neutral web search and fetch port and its Service slot"
+
+[dependencies]
+cordis-rs = { workspace = true }
+thiserror = "2"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt"] }
