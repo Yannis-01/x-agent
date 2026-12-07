@@ -8,6 +8,7 @@
 pub mod env_lock;
 pub mod fake_model;
 pub mod http;
+pub mod mount;
 mod session_helpers;
 #[allow(unused_imports)]
 pub use session_helpers::*;
