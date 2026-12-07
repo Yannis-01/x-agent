@@ -2,10 +2,10 @@ use crate::{
     ChatResponse, PATH, Usage, parse_reply, reasoning_text,
     streaming::{Choice, UsageMode, parse_frame, record_usage},
 };
-use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
+use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterChunkStream, CallFailure, Chunk, ContentBlock, DecodeContext,
+    AdapterCall, AdapterChunkStream, BlockHeader, CallFailure, Chunk, ContentBlock, DecodeContext,
     EncodeContext, EncodedRequest, FrameStream, MessageContent, ModelReply, ReasoningDelta, Role,
     StopReason, ToolCallDelta, TransportPreference,
 };
@@ -185,7 +185,12 @@ pub(super) fn decode(
     usage_mode: UsageMode,
 ) -> AdapterChunkStream {
     if context.streaming {
-        return decode_stream(frames, context, usage_mode);
+        return decode_stream(
+            frames,
+            context.header.clone(),
+            context.signal.clone(),
+            usage_mode,
+        );
     }
     let header = context.header.clone();
     Box::pin(async_stream::stream! {
@@ -296,23 +301,23 @@ struct ReplyFragments {
     text: Option<String>,
     reasoning: String,
     tools: BTreeMap<u32, ToolFragments>,
+    text_index: Option<u32>,
+    reasoning_index: Option<u32>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
 }
 
-const TEXT_INDEX: u32 = 0;
-const REASONING_INDEX: u32 = 1;
+// Reserve the first two indices for text and reasoning.
 const FIRST_TOOL_INDEX: u32 = 2;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// Forward the current frame's deltas and wait for DONE before publishing completed blocks.
 fn decode_stream(
     frames: FrameStream,
-    context: &DecodeContext,
+    mut header: BlockHeader,
+    signal: CancellationToken,
     usage_mode: UsageMode,
 ) -> AdapterChunkStream {
-    let mut header = context.header.clone();
-    let signal = context.signal.clone();
     Box::pin(async_stream::stream! {
         let mut source = wire_frames(frames);
         let mut fragments = ReplyFragments::default();
@@ -356,8 +361,8 @@ fn decode_stream(
             }
         };
         if let Ok((reply, indices)) = &result {
-            for (block_index, block) in indices.iter().zip(&reply.content) {
-                yield Ok(Chunk::BlockCompleted { block_index: *block_index, block: block.clone() });
+            for (&block_index, block) in indices.iter().zip(&reply.content) {
+                yield Ok(Chunk::BlockCompleted { block_index, block: block.clone() });
             }
             yield Ok(Chunk::Usage(reply.usage));
         }
@@ -426,31 +431,36 @@ impl ReplyFragments {
         ) {
             return Ok(chunks);
         }
-        if let Some(text) = delta.content {
-            self.text.get_or_insert_with(String::new).push_str(&text);
-            if !text.is_empty() {
-                chunks.push(Chunk::TextDelta {
-                    block_index: TEXT_INDEX,
-                    text,
-                });
-            }
-        }
+        // Process reasoning first when both fields occur in the same frame.
         if let Some(text) = reasoning_text(delta.reasoning_content, delta.reasoning) {
             self.reasoning.push_str(&text);
             chunks.push(Chunk::ReasoningDelta {
-                block_index: REASONING_INDEX,
+                block_index: *self
+                    .reasoning_index
+                    .get_or_insert(u32::from(self.text_index.is_some())),
                 delta: ReasoningDelta::Thinking {
                     text,
                     signature: None,
                 },
             });
         }
+        if let Some(text) = delta.content {
+            self.text.get_or_insert_with(String::new).push_str(&text);
+            if !text.is_empty() {
+                chunks.push(Chunk::TextDelta {
+                    block_index: *self
+                        .text_index
+                        .get_or_insert(u32::from(self.reasoning_index.is_some())),
+                    text,
+                });
+            }
+        }
         for tool in delta.tool_calls.into_iter().flatten() {
             let block_index = tool
                 .index
                 .checked_add(FIRST_TOOL_INDEX)
                 .ok_or(ErrorCategory::Validation)?;
-            let state = self.tools.entry(tool.index).or_default();
+            let state = self.tools.entry(block_index).or_default();
             if let Some(kind) = tool.kind {
                 if kind != "function" {
                     return Err(ErrorCategory::Validation);
@@ -479,28 +489,35 @@ impl ReplyFragments {
     }
 
     fn finish(self) -> Result<(ModelReply, Vec<u32>), ModelFailure> {
-        let mut indices = Vec::new();
-        if self.text.is_some() {
-            indices.push(TEXT_INDEX);
-        }
-        if !self.reasoning.is_empty() {
-            indices.push(REASONING_INDEX);
-        }
+        let text_index = self.text.as_ref().map(|_| {
+            self.text_index
+                .unwrap_or(u32::from(self.reasoning_index.is_some()))
+        });
+        let mut indices: Vec<_> = [text_index, self.reasoning_index]
+            .into_iter()
+            .flatten()
+            .collect();
         let calls = self
             .tools
             .into_iter()
             .map(|(index, tool)| {
-                indices.push(index + FIRST_TOOL_INDEX);
+                indices.push(index);
                 WireCall::from_fragments(tool.id, tool.kind, tool.name, tool.arguments)
             })
             .collect();
-        let reply = finish_reply(
+        let mut reply = finish_reply(
             self.text,
             Some(self.reasoning).filter(|text| !text.is_empty()),
             calls,
             self.finish_reason.as_deref().ok_or_else(truncated)?,
             self.usage,
         )?;
+        // The shared assembler emits text before reasoning, then tools in provider order.
+        if matches!((text_index, self.reasoning_index), (Some(text), Some(reasoning)) if reasoning < text)
+        {
+            indices.swap(0, 1);
+            reply.content.swap(0, 1);
+        }
         Ok((reply, indices))
     }
 }
