@@ -9,7 +9,6 @@ mod events;
 mod output;
 mod record;
 mod registry;
-mod tools;
 
 pub use events::{
     TaskJobsPlugin, TaskJobsPluginConfig, TaskNotification, TaskNotificationProperties,
@@ -18,4 +17,3 @@ pub use events::{
 };
 pub use record::TaskJobsService;
 pub use registry::TaskJobsRegistry;
-pub use tools::{TASK_OUTPUT_TOOL_NAME, TASK_STOP_TOOL_NAME, TaskTools};

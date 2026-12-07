@@ -1,9 +1,8 @@
-//! 模型面任务工具：`TaskOutput` 读取后台任务输出，`TaskStop` 停止任务。
+//! `TaskOutput` 读取后台任务输出，`TaskStop` 停止任务。
 //!
-//! 工具只依赖注册表端口，不接触传输层。会话与轮次取自工具运行时验证过的
-//! 调用上下文，模型无法通过参数读取别的会话的任务。
+//! 两个工具只依赖 `task_jobs_contracts::TaskJobs` 端口，不接触注册表实现和传输层。
+//! 会话归属取自工具运行时验证过的调用上下文，模型无法通过参数读取别的会话的任务。
 
-use crate::plugin::jobs::TaskJobsService;
 use core_contracts::SessionId;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,7 +24,7 @@ const OUTPUT_LIMIT_BYTES: usize = 32 * 1024;
 
 const TASK_OUTPUT_DESCRIPTION: &str = "Read the output of a background task. Blocks by default \
 until the task reaches a terminal state or the timeout elapses; pass block=false for a \
-non-blocking read.";
+non-blocking read. timeout is in milliseconds and is capped at 600000.";
 const TASK_STOP_DESCRIPTION: &str = "Stop a background task. Stopping an already terminal task \
 is a no-op.";
 
@@ -51,11 +50,11 @@ struct TaskStopInput {
 
 /// 注册表在工具侧的入口。
 pub struct TaskTools {
-    jobs: Arc<TaskJobsService>,
+    jobs: Arc<dyn TaskJobs>,
 }
 
 impl TaskTools {
-    pub fn new(jobs: Arc<TaskJobsService>) -> Self {
+    pub fn new(jobs: Arc<dyn TaskJobs>) -> Self {
         Self { jobs }
     }
 
@@ -97,8 +96,8 @@ impl TaskTools {
                 "required": ["task_id"],
                 "properties": {
                     "task_id": {"type": "string"},
-                    "block": {"type": "boolean", "default": true},
-                    "timeout": {"type": "integer", "minimum": 0, "maximum": 600000},
+                    "block": {"type": "boolean"},
+                    "timeout": {"type": "integer"},
                 },
             }),
             Vec::new(),

@@ -1687,7 +1687,6 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tokio",
- "tool-execution-contracts",
 ]
 
 [[package]]
@@ -1787,6 +1786,25 @@ dependencies = [
  "shlex",
  "subprocess-contracts",
  "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-task"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-task-jobs",
+ "codeagent-plugin-tool-runtime",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "task-jobs-contracts",
+ "tempfile",
  "tokio",
  "tool-execution-contracts",
 ]
@@ -2090,6 +2108,7 @@ dependencies = [
  "codeagent-plugin-tool-fs-search",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
+ "codeagent-plugin-tool-task",
  "codeagent-plugin-updates-and-operations",
  "codeagent-sdk",
  "configuration-and-feature-flags-contracts",

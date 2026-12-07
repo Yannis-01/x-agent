@@ -52,11 +52,12 @@ use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlu
 use codeagent_plugin_task_jobs::plugin::jobs::{
     TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService, TaskNotification,
     TaskNotificationProperties, TaskProgress, TaskProgressProperties, TaskStarted,
-    TaskStartedProperties, TaskSubagentIdle, TaskSubagentIdleProperties, TaskTools,
+    TaskStartedProperties, TaskSubagentIdle, TaskSubagentIdleProperties,
 };
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
+use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
@@ -279,9 +280,19 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_task_jobs(task_jobs.clone());
-    if let Some(tools) = state.tool_runtime.as_ref() {
-        register_task_tools(runtime, tools, &task_jobs).await?;
-    }
+    // 任务工具是独立的 L2：只依赖注册表端口，由它自己向工具运行时登记。
+    runtime
+        .mount_service::<_, TaskToolService>(
+            TaskToolPlugin,
+            TaskToolConfig {
+                jobs: task_jobs.registry().clone(),
+                tool_scope: state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            },
+        )
+        .await?;
     let ledger = runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
@@ -560,6 +571,7 @@ pub(super) async fn retire(
         // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
         AskUserQuestionService::NAME,
         TaskJobsService::NAME,
+        TaskToolService::NAME,
         TurnLifecycleService::NAME,
         NotificationService::NAME,
         FeatureFlagSdk::NAME,
@@ -640,59 +652,4 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
     if let Err(error) = result {
         tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
     }
-}
-
-/// 向工具运行时登记 `TaskOutput` 与 `TaskStop`。
-async fn register_task_tools(
-    runtime: &mut BuiltinRuntime,
-    tools: &ToolRuntimeHandle,
-    jobs: &Arc<TaskJobsService>,
-) -> io::Result<()> {
-    use tool_execution_contracts::ToolCatalog;
-
-    let task_tools = Arc::new(TaskTools::new(jobs.clone()));
-    let output = task_tools.output_definition().map_err(io::Error::other)?;
-    let stop = task_tools.stop_definition().map_err(io::Error::other)?;
-    let scope = tools.authority.root_scope();
-    let options = || {
-        tool_execution_contracts::ToolRegistrationOptions::new(
-            tool_execution_contracts::ToolRegistrationOwner::new(),
-            tool_execution_contracts::ToolSourceId::new(codeagent_plugin_task_jobs::PLUGIN_ID)
-                .expect("valid tool source"),
-        )
-    };
-    let output_registration = tools
-        .service
-        .register(&scope, output, options())
-        .map_err(io::Error::other)?;
-    let stop_registration = tools
-        .service
-        .register(&scope, stop, options())
-        .map_err(io::Error::other)?;
-    let service = tools.service.clone();
-    runtime
-        .context()
-        .inject(
-            "codeagent.execution.task-tools",
-            cordis_rs::InjectSpec::none(),
-            move |context: cordis_rs::PluginRunContext| {
-                let service = service.clone();
-                let output = output_registration.clone();
-                let stop = stop_registration.clone();
-                async move {
-                    context
-                        .defer("task-tools", move || async move {
-                            use tool_execution_contracts::ToolCatalog;
-                            let _ = service.unregister(&output);
-                            let _ = service.unregister(&stop);
-                            Ok::<(), std::convert::Infallible>(())
-                        })
-                        .map_err(cordis_rs::ResourceError::from)?;
-                    Ok::<(), cordis_rs::ResourceError>(())
-                }
-            },
-        )
-        .await
-        .map_err(io::Error::other)?;
-    Ok(())
 }

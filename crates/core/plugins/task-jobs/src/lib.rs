@@ -1,4 +1,4 @@
-//! One L2 crate: the task registry service and the model-facing task tools.
+//! One L2 crate: the task registry service.
 extern crate self as codeagent_plugin_task_jobs;
 
 mod descriptor;

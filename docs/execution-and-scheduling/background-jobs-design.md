@@ -1,6 +1,6 @@
 # 后台任务插件详细设计
 
-> Rust 风格架构设计 · 独立 L2 `task_jobs`（任务注册表 + 模型面任务工具）· 进程内运行 · 评审稿
+> Rust 风格架构设计 · 独立 L2 `task_jobs`（任务注册表）+ 工具域 L2 `tool_task`（模型面任务工具）· 进程内运行 · 评审稿
 >
 > 规格正本：`CodeAgentDesign/system_spec/内核/执行与调度/Task/系统设计-内核-执行与调度-Task子模块设计.md`（生命周期与接口语义）、`…/工具与扩展-Tool/执行编排-判活与后台化.md`（判活、后台化、终止）、`…/内置工具-任务与后台.md`（TaskOutput/TaskStop）。接口出入参以规格为准；`deepseek-harness` 的 `jobs` 领域与 `codex-rs` 的 `unified_exec` 只作为架构与实现参考，两者与规格冲突时不采纳。
 
@@ -17,7 +17,7 @@
 | 事项 | 规格中的说法 | 裁决 | 影响 |
 |---|---|---|---|
 | 注册表归属 | 工具域详设：独立 crate `agent-plugins-tool-jobs`；Agent 协同总览：ToolExecutor 内部子模块；逻辑视图：`execution_and_scheduling.background_jobs` | **独立 L2 `task_jobs`**（`crates/core/plugins/task-jobs/`），不占业务域；契约 `task-jobs-contracts` 进契约仓 | `background_jobs` 只保留进程内协作任务宿主与 Turn 调度器；注册表与会话同生命周期，按 DSH 的约定、实现、消费者分层独立演进 |
-| 模型面工具归属 | 工具契约与装配：TaskOutput/TaskStop 恒注册常开，归 3.6 任务与后台 | **工具域任务工具组**注册，闭包内消费 `BackgroundJobs` 服务 | 工具的 schema 与权限走工具运行时统一管线；注册表不持有工具知识 |
+| 模型面工具归属 | 工具契约与装配：TaskOutput/TaskStop 恒注册常开，归 3.6 任务与后台 | **独立 L2 `tool_task`**（`crates/core/plugins/tools-and-extensions/tool-task/`），归工具域；只依赖 `task-jobs-contracts` 的 `TaskJobs` 端口，自行向工具运行时登记 | 与 dsh 的 `dsh-tool-jobs` 同构：注册表实现不依赖工具契约，工具不依赖注册表实现；工具的 schema 与权限走工具运行时统一管线 |
 | 输出存储 | 规格单任务输出文件，5GB 上限；DSH 为有界内存环 | **输出文件为唯一事实源**，注册表只持路径与偏移，不搬运字节 | 5GB 输出不能进内存；观察者与模型读同一文件 |
 | 停止中间态 | 规格状态集无 `stopping`；DSH 有 `stopping` | **不新增对外状态**；终止请求到进程实际退出之间记为内部 `Stopping`，对外仍投影 `running`，`read` 的 `status` 同样返回 `running` | TUI 状态词汇不变；内部态只用于幂等与并发计数 |
 | 前台占用 | UC-TK-01：前台超阈值提示可后台化，同一进程只对应一个任务编号 | **注册表增加 `Foreground` 登记**：命令启动时即登记，编号在后台化时沿用 | 支持 Ctrl+B 原地转后台不重建进程；对模型不可见，`TaskOutput` 对前台任务返回 `not_ready` |
@@ -42,13 +42,13 @@ flowchart LR
         MCP["MCP 工具<br/>后台化衔接"]
         MEM["归纳任务<br/>context-management"]
     end
-    subgraph BJ["task_jobs 插件"]
+    subgraph BJ["task_jobs 插件（根级）"]
         REG["JobRegistry<br/>登记表 · 状态机 · 门控"]
         OBS["观察哨<br/>判活 · 疑似等待输入 · 容量"]
         OUT["输出文件<br/>按会话隔离 · 5GB"]
         ARCH["运行归档<br/>恢复候选"]
     end
-    subgraph Tools["模型面任务工具"]
+    subgraph Tools["tool_task 插件（工具域）"]
         TO["TaskOutput"]
         TS["TaskStop"]
     end
@@ -73,15 +73,19 @@ flowchart LR
 ### 2.2 模块划分
 
 ```text
-crates/core/plugins/task-jobs/
-  src/plugin/jobs/            # 任务注册表（新增）
-    mod.rs                    # BackgroundJobsService 装配、准入、代次关停
+crates/core/plugins/task-jobs/            # 根级 L2：任务注册表
+  src/plugin/jobs/
+    mod.rs                    # 模块组织与重导出
     registry.rs               # 登记表、状态迁移、结算
     output.rs                 # 输出文件创建、追加、分页读取、容量守卫
     archive.rs                # 运行归档、恢复候选
-    events.rs                 # task.* 事件发布与字段映射
-    tools.rs                  # TaskOutput / TaskStop
-  src/plugin.rs               # 既有：服务发布与代次控制（增加 jobs 的发布）
+    events.rs                 # task.* 事件类型与插件入口
+    record.rs                 # TaskJobsService 与任务记录
+  src/plugin.rs               # 服务发布与代次控制
+
+crates/core/plugins/tools-and-extensions/tool-task/   # 工具域 L2：模型面任务工具
+  src/tools.rs                # TaskOutput / TaskStop 的定义与执行体
+  src/plugin.rs               # TaskToolService 发布与工具运行时登记
 ```
 
 契约 `task-jobs-contracts` 在契约仓 CodeAgentContracts：根模块放领域端口（`TaskJobs` trait 与载荷类型）。它与既有 `background-jobs-contracts`（`JobSpawner`、`SchedulerService` 等协作任务与调度器槽）并存，互不合并。
@@ -532,7 +536,7 @@ flowchart TD
 | C | `task.cancel` 分流 | 只处理运行时任务编号；会话请求编号中止会话的分支未接入 | TUI 对"正在执行的对话轮次"调 `task.cancel` 会得到 404，需要它继续走原有的会话中止接口 |
 | D | `task.list` / `task.get` 合并 | 只投影注册表任务，未合并会话请求任务 | TUI 的任务列表看不到"当前轮次"这一项，与设计稿的展示不一致 |
 | E | 恢复接口 | 已实现：任务登记时写运行归档，结算时撤销；崩溃后遗留的归档按 `process_crashed` 列为候选，`session.resumeSubagent` 复用原编号重建可读记录。会话转录这一路候选（`agent-*.jsonl`）尚未接入 | 崩溃重启后可以找回断掉的任务；转录来源要等 Agent 循环订阅 `task.notification` 落地后补 |
-| F | 模型面工具归属 | `TaskOutput` / `TaskStop` 随本插件注册到工具运行时，未拆独立工具 crate | 功能可用；只是与规格的工具域划分不一致，后续若要求按域独立演进需迁移 |
+| F | 模型面工具归属 | 已决策并实现：`TaskOutput` / `TaskStop` 拆为工具域独立 L2 `tool_task`，只依赖 `task-jobs-contracts`；注册表 crate 不再依赖工具契约 | 已关闭 |
 | G | HTTP 鉴权 scope | 契约声明 `tasks:read` / `tasks:write`，宿主当前按 HTTP 方法区分读写 | 设备令牌无法被单独授予"只能取消任务"或"只能读任务"的权限；读与写仍是全有或全无 |
 | # | 事项 | 去向 |
 |---|---|---|

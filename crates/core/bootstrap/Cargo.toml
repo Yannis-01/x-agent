@@ -63,6 +63,9 @@
 [ "dependencies"."codeagent-plugin-task-jobs" ]
 "path" = "../plugins/task-jobs"
 
+[ "dependencies"."codeagent-plugin-tool-task" ]
+"path" = "../plugins/tools-and-extensions/tool-task"
+
 [ "dependencies"."task-jobs-contracts" ]
 "workspace" = true
 

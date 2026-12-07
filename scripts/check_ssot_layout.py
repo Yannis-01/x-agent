@@ -9,7 +9,7 @@ MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
 # The tool L2 split adds four new crates beside tool_execution.
-TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user"}
+TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user","tool_task"}
 # Each CLI command group adds its own L2 crate.
 CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_plugin_commands","cli_headless_commands","cli_tui_commands"}
 # The permission and approval plugin design adds these two L2 crates.
