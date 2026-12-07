@@ -469,6 +469,7 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
             loop_status: LoopStatus::Idle,
             agent_status: AgentStatus::Idle,
         },
+        interactive: true,
     }
 }
 

@@ -120,6 +120,60 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
+/// 未声明交互式语义时按交互式受理；显式声明后随实例快照冻结，`status` 与 `list` 都读到它。
+#[tokio::test]
+async fn interactive_is_frozen_into_the_instance_snapshot() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+
+    // 未声明按交互式处理，并随实例快照发布。
+    let defaulted = runtime
+        .run_agent(request("defaulted", "hello"))
+        .await
+        .unwrap();
+    let default_control = calls.recv().await.unwrap();
+    assert!(default_control.input.agent_context.interactive);
+    assert!(runtime.status(&"defaulted".into()).unwrap().interactive);
+    default_control.complete();
+    runtime
+        .get(&"defaulted".into())
+        .unwrap()
+        .wait(defaulted.submission_id)
+        .await
+        .unwrap();
+
+    // 声明为非交互后，`status` 与 `list` 读到同一个决定。
+    let mut declared = request("headless", "hello");
+    declared.interactive = Some(false);
+    let declared_receipt = runtime.run_agent(declared).await.unwrap();
+    let declared_control = calls.recv().await.unwrap();
+    assert!(!declared_control.input.agent_context.interactive);
+    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
+    let declared_snapshots = runtime
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|snapshot| snapshot.identity.session_id.as_str() == "headless")
+        .collect::<Vec<_>>();
+    assert_eq!(declared_snapshots.len(), 1);
+    assert!(!declared_snapshots[0].interactive);
+    declared_control.complete();
+
+    // 同一会话的后续输入沿用创建时的决定，声明差异不重建实例。
+    let handle = runtime.get(&"headless".into()).unwrap();
+    handle.wait(declared_receipt.submission_id).await.unwrap();
+    let mut revisit = request("headless", "again");
+    revisit.interactive = Some(true);
+    let revisit_receipt = runtime.run_agent(revisit).await.unwrap();
+    let revisit_control = calls.recv().await.unwrap();
+    assert!(!revisit_control.input.agent_context.interactive);
+    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
+    revisit_control.complete();
+    handle.wait(revisit_receipt.submission_id).await.unwrap();
+
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 未指定模型时不提交模型目标；显式指定时按规范化后的快照提交。
 #[tokio::test]
 async fn model_target_and_output_limit_are_sent_for_a_specified_model() {

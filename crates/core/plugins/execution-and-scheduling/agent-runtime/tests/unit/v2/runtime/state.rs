@@ -308,10 +308,12 @@ fn snapshot_wraps_identity_and_agent_state() {
     let snapshot = AgentSnapshot {
         identity: identity(),
         agent_state: machine(AgentStatus::Running, LoopStatus::Running),
+        interactive: true,
     };
     assert_eq!(snapshot.identity.session_id.as_str(), "session-1");
     assert_eq!(snapshot.agent_state.agent_status, AgentStatus::Running);
     assert_eq!(snapshot.agent_state.loop_status, LoopStatus::Running);
+    assert!(snapshot.interactive);
 }
 
 /// 常量迁移表必须与 authorize 的 match 完全一致。

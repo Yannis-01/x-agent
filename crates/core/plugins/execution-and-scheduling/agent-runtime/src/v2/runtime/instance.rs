@@ -82,6 +82,8 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     pub session_id: SessionId,
     pub generation: u64,
     pub agent_options: AgentOptions,
+    /// 受理时解析出的交互式语义，写入实例上下文与对外快照。
+    pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     pub loop_factory: Arc<F>,
 }
@@ -97,6 +99,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             session_id,
             generation,
             agent_options,
+            interactive,
             runtime_config,
             loop_factory,
         } = assembly;
@@ -116,6 +119,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: (!agent_options.source.is_empty()).then(|| agent_options.source.clone()),
             tool_policy: agent_options.tool_policy.clone(),
+            interactive,
         });
         let worker_wakeup = Arc::new(Notify::new());
         // 构造即执行 create 动作：先经状态机校验、变更，再发布事件。
@@ -259,6 +263,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         AgentSnapshot {
             identity: self.agent_context.identity.clone(),
             agent_state: state.agent_state,
+            interactive: self.agent_context.interactive,
         }
     }
     /// 订阅状态机持久化的 `AgentState`；没有订阅者时更新直接丢弃。
