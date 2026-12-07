@@ -1,4 +1,4 @@
-//! 两个扩展加载器共用的名称与显示路径检查。
+//! 技能、命令和子代理加载器共用的名称与显示路径检查。
 
 use crate::AssetError;
 use std::path::Path;
@@ -18,6 +18,27 @@ pub fn validate_skill_name(name: &str) -> Result<(), AssetError> {
 /// 校验命令名称，规则与 [`validate_skill_name`] 相同。
 pub fn validate_command_name(name: &str) -> Result<(), AssetError> {
     validate(name)
+}
+
+/// 校验子代理名称。
+///
+/// 子代理由模型按名称选择，名称也可能出现在命令行参数里，因此只接受小写字母、
+/// 数字和连字符，并以字母或数字开头和结尾。允许大小写混用会在不区分大小写的
+/// 文件系统上让两个名称指向同一个文件。
+pub fn validate_agent_name(name: &str) -> Result<(), AssetError> {
+    let is_word_character =
+        |character: char| character.is_ascii_lowercase() || character.is_ascii_digit();
+    if name.is_empty()
+        || name.len() > 64
+        || !name.starts_with(is_word_character)
+        || !name.ends_with(is_word_character)
+        || !name
+            .chars()
+            .all(|character| is_word_character(character) || character == '-')
+    {
+        return Err(AssetError::InvalidName);
+    }
+    Ok(())
 }
 
 fn validate(name: &str) -> Result<(), AssetError> {

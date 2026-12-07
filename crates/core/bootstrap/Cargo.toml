@@ -423,3 +423,9 @@ path = "../plugins/tools-and-extensions/skill-tool"
 
 [ "dependencies"."codeagent-plugin-extension-context" ]
 path = "../plugins/tools-and-extensions/extension-context"
+
+[ "dependencies"."codeagent-plugin-subagent-management" ]
+path = "../plugins/tools-and-extensions/subagent-management"
+
+[ "dependencies"."subagent-management-contracts" ]
+workspace = true
