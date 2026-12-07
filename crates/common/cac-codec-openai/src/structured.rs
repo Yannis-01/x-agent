@@ -335,7 +335,7 @@ fn decode_stream(
             let frame = match parse_frame(frame) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => break fragments.finish(),
-                Err(error) => break Err(fragments.preserve_usage(error)),
+                Err(error) => break Err(error),
             };
             if !started {
                 started = true;
@@ -351,7 +351,8 @@ fn decode_stream(
                         yield Ok(chunk);
                     }
                 }
-                Err(error) => break Err(fragments.preserve_usage(protocol_failure(error))),
+                // Protocol validation may have rejected a conflicting usage receipt.
+                Err(error) => break Err(protocol_failure(error)),
             }
         };
         if let Ok((reply, indices)) = &result {

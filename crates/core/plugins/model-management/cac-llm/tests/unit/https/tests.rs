@@ -1351,7 +1351,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 let failure = match messages[0]["content"].as_str() {
                     Some("length without usage") => Some(("length", true)),
                     Some("filter without usage") => Some(("content_filter", true)),
-                    Some("disconnect after usage") => Some(("stop", false)),
+                    Some("disconnect after usage" | "conflicting usage") => Some(("stop", false)),
                     _ => None,
                 };
                 if let Some((reason, done)) = failure {
@@ -1368,6 +1368,13 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                             "choices": [],
                             "usage": {"prompt_tokens":15,"completion_tokens":3,"total_tokens":18}
                         }).to_string())));
+                    }
+                    if messages[0]["content"] == "conflicting usage" {
+                        frames.push(Ok(Event::default().data(json!({
+                            "choices": [],
+                            "usage": {"prompt_tokens":16,"completion_tokens":3,"total_tokens":19}
+                        }).to_string())));
+                        frames.push(Ok(Event::default().data("[DONE]")));
                     }
                     return Sse::new(futures_util::stream::iter(frames)).into_response();
                 }
@@ -1624,6 +1631,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             ErrorCategory::Unavailable,
             Some(15),
         ),
+        ("conflicting usage", ErrorCategory::Validation, None),
     ] {
         call.messages[0].content = MessageContent::Text(prompt.into());
         let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
