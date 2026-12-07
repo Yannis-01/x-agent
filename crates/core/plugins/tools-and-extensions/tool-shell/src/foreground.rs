@@ -341,17 +341,19 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
             is_error: false,
         });
     }
-    let no_matches = kind == ShellKind::Bash
+    // 命令自身的退出码语义：这些命令的 exit 1 表示“无匹配 / 条件为假 / 有差异 /
+    // 部分成功”，不是执行失败。对齐 cli 仓的 commandSemantics 规则。
+    let exit_one_is_not_error = kind == ShellKind::Bash
         && !output.timed_out
         && !output.cancelled
         && output.signal.is_none()
         && matches!(
             output.command_name.as_deref(),
-            Some("grep" | "rg" | "findstr")
+            Some("grep" | "rg" | "findstr" | "find" | "diff" | "test" | "[")
         )
         && output.exit_code == Some(1);
     let success = output.exit_code == Some(0)
-        || no_matches
+        || exit_one_is_not_error
         || kind == ShellKind::Bash
             && output.command_name.as_deref() == Some("robocopy")
             && output.exit_code.is_some_and(|code| (0..8).contains(&code));
@@ -365,8 +367,13 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
         content.push_str(&output.stderr);
     }
     if content.is_empty() {
-        content = if no_matches {
-            "No matches found"
+        content = if exit_one_is_not_error {
+            match output.command_name.as_deref() {
+                Some("find") => "Some directories were inaccessible",
+                Some("diff") => "Files differ",
+                Some("test" | "[") => "Condition is false",
+                _ => "No matches found",
+            }
         } else {
             "No output"
         }
