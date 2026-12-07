@@ -1,6 +1,6 @@
 # Agent Loop 中止（Abort）重设计
 
-> 状态：已实现（2026-12-07，状态事件 4.7 小节除外，本仓暂不实现；契约类型已在契约仓的 `feat/loop-status-event` 分支上，未合入）。实现计划见 [Agent Loop 中止重设计 Implementation Plan](../plans/2026-12-07-agent-loop-abort.md)。本文定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）在用户中止一次运行时的行为，重点是工具执行中的中止。停止状态沿用 [Agent Loop 停止逻辑重设计](2026-12-04-loop-stop-logic-design.md) 定义的 `StopState`，本文不新增停止状态。
+> 状态：已实现（2026-12-07，状态事件 4.7 小节除外，本仓暂不实现；契约类型已在契约仓的 `feat/loop-status-event` 分支上，未合入）。本文是 [Agent Loop 设计](../agent-loop-design.md)的一部分，定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）在用户中止一次运行时的行为，重点是工具执行中的中止。停止状态沿用 [停止逻辑重设计](10-stop-logic-design.md) 定义的 `StopState`，本文不新增停止状态。
 
 ## 1. 背景
 
