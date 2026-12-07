@@ -321,6 +321,16 @@ impl ManagePermissionApproval for PermissionApproval {
             self.project(self.store.get_pending_permission_asks(query).await?)
         })
     }
+    fn count_pending_permission_asks(&self, session_id: String) -> ApprovalFuture<'_, usize> {
+        Box::pin(async move {
+            if session_id.is_empty() {
+                return Err(ApprovalError::InvalidRequest("session ID is empty".into()));
+            }
+            self.maintenance().await?;
+            let _commit = self.committing();
+            self.project(self.store.count_pending_permission_asks(session_id).await?)
+        })
+    }
     fn list_pending_permissions(
         &self,
         _: ListPendingPermissionsQuery,

@@ -13,12 +13,31 @@ TODO(权限审批衔接)：Ask 的独立服务可用；真实工具/权限事件
 | create_permission_ask | 创建请求或返回保留窗口内的同一语义请求 |
 | get_permission_ask | 查询当前状态与长期效果 |
 | get_pending_permission_asks | 分页查询指定 scope 的待办 |
+| count_pending_permission_asks | 只传 session ID，统计该会话全部 scope 下仍等待用户决定的 ask 数量，不受分页限制 |
 | reply_permission_approval | 提交 Once / Always / Reject |
 | wait_permission_approval | 等待决定与任何长期效果实际完成 |
 | cancel_permission_ask | 取消一个 Pending 请求 |
 | cancel_scope_permission_asks | 取消同一 scope 内的 Pending 请求 |
 
 通过 Cordis 的 PermissionApprovalService 调用这些方法。插件不做身份认证和访问控制，谁能调用这些方法由 SDK 或 server 统一处理。每个请求带有自己的范围（subject、workspace、session），用于确定它属于哪个会话。
+
+其他插件可通过以下方式查询会话的待审批数量（需引入 `ManagePermissionApproval` trait）：
+
+```rust,ignore
+use codeagent_plugin_permission_approval::contracts::{
+    permission_approval::ManagePermissionApproval,
+    services::permission_approval::PermissionApprovalService,
+};
+
+let count = context
+    .get::<PermissionApprovalService>()?
+    .call_async(|service, _| async move {
+        service.count_pending_permission_asks(session_id).await
+    })
+    .await??;
+```
+
+计数是查询时的快照，汇总 session ID 完全相同的所有主体和工作区；未指定 session 的请求不计入。查询会先处理到期状态，仅统计 `AskState::Pending`，不包含已批准但仍在处理 Always 授权效果的请求。没有待办或会话未知时返回 `0`，空 session ID 返回 `ApprovalError::InvalidRequest`；服务或存储不可用时返回错误。调用权限与其他审批方法一样由宿主控制。
 
 ## 创建、回复与状态
 
