@@ -487,6 +487,11 @@ impl Plugin for PendingStartup {
 async fn shutdown_interrupts_an_abandoned_auxiliary_install_before_waiting_for_the_lock() {
     use cordis_plugin_sdk::PreparedPlugin;
     let mut runtime = BuiltinRuntime::new();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    runtime
+        .mount("ordinary".into(), CleanupProbe, (log.clone(), "ordinary"))
+        .await
+        .unwrap();
     let host = runtime.plugin_host().await.unwrap();
     let entered = Arc::new(tokio::sync::Notify::new());
     let weak = Arc::downgrade(&entered);
@@ -505,8 +510,41 @@ async fn shutdown_interrupts_an_abandoned_auxiliary_install_before_waiting_for_t
         .await
         .unwrap()
         .unwrap();
+    assert_eq!(*log.lock().unwrap(), ["ordinary"]);
     assert!(
         weak.upgrade().is_none(),
         "cancelled install inputs must not outlive the host"
     );
+}
+
+#[tokio::test]
+async fn retiring_an_old_fiber_preserves_a_same_id_replacement() {
+    use cordis_plugin_sdk::PreparedPlugin;
+    let mut runtime = BuiltinRuntime::new();
+    let host = runtime.plugin_host().await.unwrap();
+    let old = host
+        .install(
+            "counter",
+            PreparedPlugin::prepare(PublishCounter, (Arc::new(Counter::new(1)), false)).unwrap(),
+        )
+        .await
+        .unwrap();
+    old.dispose().await.unwrap();
+
+    // On the current-thread executor, install acquires the mutation lock and
+    // submits its task before retire captures the still-current old Fiber.
+    let (new, retired) = tokio::join!(
+        biased;
+        host.install(
+            "counter",
+            PreparedPlugin::prepare(PublishCounter, (Arc::new(Counter::new(2)), false)).unwrap(),
+        ),
+        host.retire("counter"),
+    );
+    let new = new.unwrap();
+    retired.unwrap();
+    assert_ne!(old.id(), new.id());
+    assert_eq!(host.fiber("counter").unwrap().id(), new.id());
+    assert_eq!(runtime.service::<Counter>().unwrap().value(), 2);
+    runtime.shutdown().await.unwrap();
 }

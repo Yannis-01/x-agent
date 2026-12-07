@@ -197,19 +197,28 @@ impl BuiltinRuntime {
     }
 
     pub async fn shutdown(&mut self) -> io::Result<()> {
+        let Some(loader) = self.loader.as_ref() else {
+            return Ok(());
+        };
+        loader.stop_installing();
         let mut first_error = None;
-        while let Some((id, _)) = self.mounted.last() {
-            let id = id.clone();
-            let count = self.mounted.len();
-            if let Err(error) = self.unmount(&id).await {
-                if self.mounted.len() == count {
-                    return Err(io::Error::other(format!("{}: {error}", id.as_str())));
-                }
-                first_error.get_or_insert(error);
+        // Dispose in reverse mount order without waiting for the Loader worker,
+        // which may still be inside an auxiliary plugin's apply.
+        while let Some((id, saved)) = self.mounted.last() {
+            let current = loader.fiber(id.as_str());
+            let result = current.as_ref().unwrap_or(saved).dispose().await;
+            let error = match result {
+                Ok(report) => report.cleanup_failures.first().map(ToString::to_string),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = error {
+                first_error
+                    .get_or_insert_with(|| io::Error::other(format!("{}: {error}", id.as_str())));
             }
+            self.mounted.pop();
         }
-        if let Some(loader) = self.loader.take() {
-            loader.close().await?;
+        if let Err(error) = self.loader.take().unwrap().close().await {
+            first_error.get_or_insert(error);
         }
         first_error.map_or(Ok(()), Err)
     }

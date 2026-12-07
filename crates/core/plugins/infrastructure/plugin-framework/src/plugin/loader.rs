@@ -210,12 +210,23 @@ impl BuiltinLoader {
     }
 
     pub async fn remove(&self, id: &str) -> io::Result<()> {
+        self.remove_if(id, |_, _| true).await
+    }
+
+    async fn remove_if(
+        &self,
+        id: &str,
+        matches: impl FnOnce(&Self, &str) -> bool + Send + 'static,
+    ) -> io::Result<()> {
         let mutation = self.inner.mutations.clone().lock_owned().await;
         let host = self.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
             let _mutation = mutation;
-            host.remove_locked(&id).await
+            if matches(&host, &id) {
+                host.remove_locked(&id).await?;
+            }
+            Ok(())
         })
         .await
         .map_err(io::Error::other)?
@@ -239,21 +250,40 @@ impl BuiltinLoader {
     /// Drain existing leases before removing an auxiliary entry. No mutation lock
     /// is held while an outgoing request finishes or a plugin cleans up.
     pub async fn retire(&self, id: &str) -> io::Result<()> {
-        let report = match self.fiber(id) {
-            Some(fiber) => Some(fiber.retire().await.map_err(io::Error::other)?),
-            None => None,
+        let Some(fiber) = self.fiber(id) else {
+            let Some(entry) = self.live().get(id).filter(|entry| entry.fiber.is_none()) else {
+                return Ok(());
+            };
+            return self
+                .remove_if(id, move |host, id| {
+                    host.live().get(id).is_some_and(|current| {
+                        current.revision == entry.revision && current.fiber.is_none()
+                    })
+                })
+                .await;
         };
-        let removed = self.remove(id).await;
-        if let Some(error) = report.and_then(|report| report.cleanup_failures.first().cloned()) {
+        let identity = fiber.id();
+        let report = fiber.retire().await.map_err(io::Error::other)?;
+        let removed = self
+            .remove_if(id, move |host, id| {
+                host.fiber(id)
+                    .is_some_and(|current| current.id() == identity)
+            })
+            .await;
+        if let Some(error) = report.cleanup_failures.first().cloned() {
             return Err(io::Error::other(error));
         }
         removed
     }
 
-    pub(super) async fn close(self) -> io::Result<()> {
+    pub(super) fn stop_installing(&self) {
         self.inner
             .closed
             .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub(super) async fn close(self) -> io::Result<()> {
+        self.stop_installing();
         // Interrupt an unfinished apply before waiting for its mutation lock.
         self.inner.owner.request_dispose();
         tokio::spawn(async move {
