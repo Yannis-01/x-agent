@@ -1,5 +1,7 @@
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopInput, LoopLimits, Prompt, ToolResult,
+};
 use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 
 /// 写入会话时带上的消息标识，与内容块事件里的 `messageID` 相同。
@@ -147,7 +149,10 @@ fn unsuccessful_tool_results_are_marked_as_error() {
 #[test]
 fn results_without_text_use_a_fixed_description() {
     let expected = [
-        (ToolResult::Cancelled, "tool call cancelled"),
+        (
+            ToolResult::Cancelled,
+            "The tool call was cancelled by the user before it completed. Any partial effects are unknown.",
+        ),
         (ToolResult::Skipped, "tool call skipped"),
         (ToolResult::OutcomeUnknown, "tool outcome unknown"),
     ];
@@ -167,10 +172,50 @@ fn results_without_text_use_a_fixed_description() {
 async fn tool_results_are_not_written_without_a_session_service() {
     let calls = [tool_use("call_1")];
     let results = [ToolResult::Completed("first".into())];
+    let mut ctx = LoopContext::for_test(
+        LoopInput {
+            runtime_id: "runtime".into(),
+            session_id: "session".into(),
+            agent_instance_id: "instance".into(),
+            submission_id: "submission".into(),
+            run_id: "run".into(),
+            prompt: Prompt::text("test"),
+            agent_context: Default::default(),
+            cancellation: Default::default(),
+        },
+        LoopLimits::default(),
+    );
 
-    append_tool_results(None, &SessionId::new("s"), &calls, &results)
+    append_tool_results(&mut ctx, None, &calls, &results)
         .await
         .expect("没有会话服务时不写入，也不算失败");
+}
+
+/// 终止说明是一条合成的用户消息：会落盘、客户端能收到，并带有 `agentInterrupted` 标记。
+#[test]
+fn interruption_notice_is_a_synthesized_user_message_marked_for_clients() {
+    let message = interruption_message();
+
+    assert!(matches!(message.role, MessageRole::User));
+    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert_eq!(describe(&message), ["text:[Request interrupted by user]"]);
+    assert!(
+        message.synthesized,
+        "it is written by the loop, not typed by the user"
+    );
+    assert!(
+        message.is_persist,
+        "the next request after a restart still sees it"
+    );
+    assert!(!message.is_mute, "the client receives it");
+    assert_eq!(
+        message.meta.get("agentInterrupted"),
+        Some(&serde_json::json!("user"))
+    );
+    assert!(
+        message.id.0.is_empty(),
+        "the session service assigns the ID"
+    );
 }
 
 /// 把工具结果消息的各块转成简写，便于核对内容和种类。

@@ -11,6 +11,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
+use context_management_contracts::session::{MessageBlock, MessageRole};
 use cordis_plugin_sdk::{InjectSpec, Runtime, ServiceLease};
 use core_contracts::CancellationToken;
 use futures_util::StreamExt;
@@ -946,7 +947,6 @@ async fn sdv_next_request_receives_tool_results_in_call_order() {
 
 /// 每条会话消息一行简写：角色加上各内容块的种类，便于核对写入顺序。
 fn outline(message: &context_management_contracts::session::Message) -> String {
-    use context_management_contracts::session::MessageBlock;
     let blocks = message
         .content
         .iter()
@@ -1444,4 +1444,252 @@ fn position(events: &[(String, CallEvent)], id: &str, event: CallEvent) -> usize
         .iter()
         .position(|(seen, kind)| seen == id && *kind == event)
         .unwrap_or_else(|| panic!("no {event:?} event for call {id} in {events:?}"))
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。这个调用不响应
+///    取消令牌，工具运行时自己不会按取消结算它。
+/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为已取消，工具
+///    运行里它没有结束。
+#[tokio::test]
+async fn sdv_abort_does_not_wait_for_a_running_call() {
+    let seen = SeenResults::default();
+    let fake = FakeToolRuntime::new();
+    fake.ignore_cancellation("a");
+    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
+        fake,
+        tool_then_answer(vec![("a", "solo")], seen.clone()),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    handle.abort();
+    // 不放行 a：循环只能靠取消结束对它的等待。
+    let results = running.results();
+    let report = tokio::time::timeout(std::time::Duration::from_secs(1), running.report())
+        .await
+        .expect("the loop waited for the running call after the abort");
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert_eq!(
+        results.turns()[0],
+        [ToolResult::Cancelled],
+        "the abandoned call is answered as cancelled"
+    );
+    // 循环放弃了等待：替身没有返回，所以没有记录“已结束”。
+    assert_eq!(
+        fake.events_of("a"),
+        [
+            CallEvent::Prepared,
+            CallEvent::Invoked,
+            CallEvent::Started
+        ]
+    );
+}
+
+/// SDV for `LoopEngine::finalize`
+///
+/// # Brief
+/// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。
+/// 2. 确认会话里先写被取消的工具结果，再写终止说明；该轮记为未成功，运行结果为被中断。
+#[tokio::test]
+async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "solo")], seen),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    handle.abort();
+    let report = tokio::time::timeout(WAIT, running.report())
+        .await
+        .expect("the loop waited for the running call after the abort");
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert!(
+        !report.turns[0].succeeded,
+        "an interrupted turn did not succeed"
+    );
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Tool:result:a:true",
+            "User:text",
+        ],
+        "the cancelled result is written first and the notice last"
+    );
+
+    let messages = sessions.appended();
+    let MessageBlock::ToolResult {
+        content, is_error, ..
+    } = &messages[2].content[0]
+    else {
+        panic!("the third message is the tool result of call a");
+    };
+    assert_eq!(is_error, &true);
+    assert_eq!(
+        content,
+        &serde_json::json!(
+            "The tool call was cancelled by the user before it completed. Any partial effects are unknown."
+        )
+    );
+
+    let notice = messages.last().expect("the interruption notice is written");
+    assert!(matches!(notice.role, MessageRole::User));
+    let [MessageBlock::Text(text)] = notice.content.as_slice() else {
+        panic!("the notice is one text block");
+    };
+    assert_eq!(text, "[Request interrupted by user]");
+    assert!(notice.synthesized && notice.is_persist && !notice.is_mute);
+    assert_eq!(
+        notice.meta.get("agentInterrupted"),
+        Some(&serde_json::json!("user"))
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回一个独占调用；它开始执行后让会话的每次写入都等待 10 秒，再中止运行。
+/// 2. 确认补写的工具结果和终止说明都在 3 秒的结算时限处放弃，各记一条错误，运行仍然以被中断结束。
+#[tokio::test]
+async fn sdv_settlement_writes_that_exceed_the_time_limit_are_reported() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "solo")], seen),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 1).await;
+    // 此后的每次写入都要等 10 秒，超过结算写入的 3 秒时限。
+    sessions.delay_appends(std::time::Duration::from_secs(10));
+    handle.abort();
+    let started = std::time::Instant::now();
+    let report = tokio::time::timeout(WAIT, running.report())
+        .await
+        .expect("the loop did not give up on the settlement writes");
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the settlement writes are bounded by one time limit: {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert_eq!(
+        report.errors.len(),
+        2,
+        "one error per settlement write that was given up"
+    );
+    assert_eq!(report.errors[0].phase, ErrorPhase::ToolExecution);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
+    assert!(
+        report.errors[0]
+            .message
+            .contains("tool result a was not written")
+    );
+    assert!(report.errors[0].message.contains("time limit"));
+    assert_eq!(report.errors[1].phase, ErrorPhase::Finalize);
+    assert_eq!(report.errors[1].reason, LoopErrorReason::HandlerFailed);
+    assert!(report.errors[1].message.contains("interruption notice"));
+    assert!(report.errors[1].message.contains("time limit"));
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        ["User:text", "Assistant:use:a"],
+        "neither the tool result nor the notice was written"
+    );
+}
+
+/// SDV for `LoopEngine::tool_execution`
+///
+/// # Brief
+/// 1. 模型返回三个可并行的调用；它们开始执行后让会话的每次写入都等待 10 秒，再中止运行。
+/// 2. 确认三个工具结果在同一个结算时限处各自放弃、各记一条错误，终止说明再记一条；
+///    循环只等了一次时限，运行仍然以被中断结束。
+#[tokio::test]
+async fn sdv_every_settlement_write_that_runs_out_of_time_is_reported() {
+    let seen = SeenResults::default();
+    let (_host, engine, fake, sessions, _fiber) = engine_with_tools(
+        FakeToolRuntime::new(),
+        tool_then_answer(vec![("a", "fast"), ("b", "fast"), ("c", "fast")], seen),
+    )
+    .await;
+    let (handle, running) = start(engine);
+
+    wait_started(&fake, 3).await;
+    // 此后的每次写入都要等 10 秒，超过结算写入的 3 秒时限。
+    sessions.delay_appends(std::time::Duration::from_secs(10));
+    handle.abort();
+    let started = std::time::Instant::now();
+    let report = tokio::time::timeout(WAIT, running.report())
+        .await
+        .expect("the loop did not give up on the settlement writes");
+
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(4),
+        "the settlement writes are bounded by one time limit: {:?}",
+        started.elapsed()
+    );
+
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    let errors: Vec<(&ErrorPhase, &str)> = report
+        .errors
+        .iter()
+        .map(|error| (&error.phase, error.message.as_str()))
+        .collect();
+    let tool_errors: Vec<&str> = errors
+        .iter()
+        .filter(|(phase, _)| **phase == ErrorPhase::ToolExecution)
+        .map(|(_, message)| *message)
+        .collect();
+    assert_eq!(
+        tool_errors.len(),
+        3,
+        "one error per tool result that was given up: {errors:?}"
+    );
+    for (message, id) in tool_errors.iter().zip(["a", "b", "c"]) {
+        assert!(
+            message.contains(&format!("tool result {id} was not written"))
+                && message.contains("time limit"),
+            "the error names the call and the time limit: {message}"
+        );
+    }
+    let notice_errors: Vec<&str> = errors
+        .iter()
+        .filter(|(phase, _)| **phase == ErrorPhase::Finalize)
+        .map(|(_, message)| *message)
+        .collect();
+    assert_eq!(notice_errors.len(), 1, "{errors:?}");
+    assert!(
+        notice_errors[0].contains("interruption notice") && notice_errors[0].contains("time limit"),
+        "the notice error names the notice and the time limit: {}",
+        notice_errors[0]
+    );
+    assert_eq!(report.errors.len(), 4, "{errors:?}");
+    for error in &report.errors {
+        assert_eq!(error.reason, LoopErrorReason::HandlerFailed);
+    }
+    let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        outline,
+        [
+            "User:text",
+            "Assistant:use:a",
+            "Assistant:use:b",
+            "Assistant:use:c"
+        ],
+        "no tool result and no notice was written"
+    );
 }

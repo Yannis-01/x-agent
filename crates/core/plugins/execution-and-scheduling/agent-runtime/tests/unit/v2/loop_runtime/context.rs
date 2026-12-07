@@ -1,0 +1,59 @@
+use super::*;
+use core_contracts::CancellationToken;
+
+/// 创建一个使用给定取消令牌的上下文。
+fn context(cancellation: &CancellationToken) -> LoopContext {
+    LoopContext::for_test(
+        LoopInput {
+            runtime_id: "runtime".into(),
+            session_id: "session".into(),
+            agent_instance_id: "instance".into(),
+            submission_id: "submission".into(),
+            run_id: "run".into(),
+            prompt: Prompt::text("test"),
+            agent_context: Default::default(),
+            cancellation: cancellation.clone(),
+        },
+        LoopLimits::default(),
+    )
+}
+
+/// 没有被取消的运行，结算写入不受时限约束。
+#[test]
+fn settlement_writes_are_not_limited_until_the_run_is_cancelled() {
+    let mut ctx = context(&CancellationToken::new());
+
+    assert_eq!(ctx.settle_budget(), None);
+}
+
+/// 取消之后的结算写入共用一个时限，它从第一次写入开始计时，之后的写入不会重新计时。
+#[test]
+fn settlement_writes_share_one_time_limit_started_at_the_first_write() {
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let mut ctx = context(&cancellation);
+
+    let first = ctx
+        .settle_budget()
+        .expect("a cancelled run settles under a time limit");
+    assert!(
+        first <= SETTLEMENT_TIMEOUT
+            && first > SETTLEMENT_TIMEOUT - std::time::Duration::from_secs(1),
+        "the first write gets nearly the whole time limit: {first:?}"
+    );
+    assert!(
+        ctx.settle_budget().unwrap() <= first,
+        "a later write must not start a new time limit"
+    );
+}
+
+/// 时限用完之后，后面的写入不再分到时间。
+#[test]
+fn settlement_writes_get_no_time_once_the_time_limit_has_passed() {
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let mut ctx = context(&cancellation);
+    ctx.settle_deadline = Some(std::time::Instant::now() - std::time::Duration::from_secs(1));
+
+    assert_eq!(ctx.settle_budget(), Some(std::time::Duration::ZERO));
+}

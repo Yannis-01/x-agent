@@ -15,7 +15,8 @@ impl LoopEngine {
     ///
     /// 先准备第一个调用并按它的执行方式决定这一批如何执行；全部调用结束后，把每个
     /// 工具结果按调用顺序写入会话。写入失败记为工具阶段的错误：工具本身已经执行完，
-    /// 但会话里缺少结果，所以本轮按失败结算。
+    /// 但会话里缺少结果，所以本轮按失败结算。运行被中止后，写入超过结算时限的结果
+    /// 各记一条同样的错误，阶段本身按完成处理，因为这一轮必然是被中断的。
     pub(super) async fn tool_execution(
         &self,
         ctx: &mut LoopContext,
@@ -33,14 +34,11 @@ impl LoopEngine {
             return Ok(());
         };
         let sessions = session_service(plugin_ctx)?;
-        append_tool_results(
-            sessions.as_ref(),
-            &ctx.input.session_id,
-            &ctx.current_turn.tool_calls,
-            &ctx.payload.turn.tool_results,
-        )
-        .await
-        .map_err(|error| (LoopErrorReason::HandlerFailed, error))
+        let calls = ctx.current_turn.tool_calls.clone();
+        let results = ctx.payload.turn.tool_results.clone();
+        append_tool_results(ctx, sessions.as_ref(), &calls, &results)
+            .await
+            .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
 
     /// 一个工具调用有了结果时更新它的内容块：客户端在模型输出工具调用时只收到运行中
@@ -219,9 +217,9 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
 
     /// 按顺序执行一批已经准备好的调用，一个返回之后才开始下一个。
     ///
-    /// `first_index` 是这批调用里第一个调用的下标。已经准备好的调用全部照常执行：运行
-    /// 已取消时也调用工具运行时，由它按取消结算。丢弃一个已准备的调用等于请求取消，
-    /// 但 Loop 拿不到它的终态。
+    /// `first_index` 是这批调用里第一个调用的下标。已经准备好的调用逐个经
+    /// [`Self::run_one`] 执行：运行被取消后，还没有开始的调用不再调用工具运行时，
+    /// 正在执行的调用不再等待，各记为已取消。
     async fn run_prepared_in_order(
         &self,
         slots: &mut ResultSlots<ToolResult>,
@@ -235,9 +233,8 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
 
     /// 执行一个准备结果，把结果写进下标为 `index` 的槽位。
     ///
-    /// 已有结果的调用在准备时就已经写入了结果，这里什么也不做。待执行的调用在运行
-    /// 已取消时仍然执行：结果取自工具运行时的返回，运行时在放行之前会读取取消令牌并
-    /// 按取消结算，工具体不会执行。
+    /// 已有结果的调用在准备时就已经写入了结果，这里什么也不做。待执行的调用经
+    /// [`Self::invoke_or_cancel`] 执行：运行被取消时不再等待它，结果记为已取消。
     async fn run_one(
         &self,
         slots: &mut ResultSlots<ToolResult>,
@@ -247,14 +244,36 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         let PreparedSlot::Runnable { call, .. } = slot else {
             return;
         };
-        let result = self.runtime.invoke(call.clone()).await;
+        let result = self.invoke_or_cancel(call.clone()).await;
         self.record(slots, index, result);
+    }
+
+    /// 执行一个调用，返回它的结果；本次运行被取消时不再等待它。
+    ///
+    /// 进入之前令牌已经取消时，不调用工具运行时，这个调用按“没有开始”记为已取消。
+    /// 执行期间令牌取消时，释放工具调用的 future 并记为已取消：工具体之后的收尾由
+    /// 工具运行时和工具自己负责，循环不等它。两个分支同时就绪时保留工具的真实结果，
+    /// 所以先轮询工具调用，再等待取消。
+    ///
+    /// 只有用户中止会取消令牌。扩展要求停止或预算用尽只登记停止原因，这里的等待
+    /// 不受影响，工具仍然运行到结束。
+    async fn invoke_or_cancel(&self, call: ToolPreparedCall) -> ToolResult {
+        if self.ctx.is_cancelled() {
+            return ToolResult::Cancelled;
+        }
+        let mut invoke = self.runtime.invoke(call);
+        tokio::select! {
+            biased;
+            result = &mut invoke => result,
+            () = self.ctx.cancelled() => ToolResult::Cancelled,
+        }
     }
 
     /// 同时执行一批已经准备好的调用，等它们全部返回。
     ///
     /// 待执行的调用一起放行；已有结果的调用不需要执行。每个调用的结果带着它在批次里的
-    /// 位置返回，全部返回之后才写进各自的槽位，等待期间不持有任何锁。
+    /// 位置返回，全部返回之后才写进各自的槽位，等待期间不持有任何锁。运行被取消时
+    /// 每个还在执行的调用都按 [`Self::invoke_or_cancel`] 记为已取消，整批随即返回。
     async fn run_parallel(
         &self,
         slots: &mut ResultSlots<ToolResult>,
@@ -271,7 +290,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         let executed: Vec<(usize, ToolResult)> = futures_util::future::join_all(
             running
                 .into_iter()
-                .map(|(index, call)| async move { (index, self.runtime.invoke(call).await) }),
+                .map(|(index, call)| async move { (index, self.invoke_or_cancel(call).await) }),
         )
         .await;
         for (index, result) in executed {
