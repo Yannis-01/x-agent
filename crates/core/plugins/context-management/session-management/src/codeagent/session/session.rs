@@ -22,10 +22,10 @@ use context_management_contracts::session::session::SessionApi;
 use context_management_contracts::session::session::SessionClosedPayload;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
-    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
-    MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
-    ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
+    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
+    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError,
+    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{AppendReceipt, TranscriptError};
@@ -398,6 +398,21 @@ impl SessionApi for Session {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
         Box::pin(async move { self.reset_messages(session_id).await })
+    }
+
+    fn fork_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        options: ForkOptions,
+    ) -> BoxFuture<'a, Result<ForkOutcome, ForkError>> {
+        Box::pin(async move { self.fork_session_inner(session_id, options).await })
+    }
+
+    fn list_children<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SessionResponse>, ForkError>> {
+        Box::pin(async move { self.list_children_inner(session_id).await })
     }
 
     fn get_session_messages(

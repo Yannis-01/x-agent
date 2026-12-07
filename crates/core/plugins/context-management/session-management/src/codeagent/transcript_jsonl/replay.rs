@@ -167,7 +167,7 @@ fn history_view(records: &[EntryRecord], start: usize) -> Replayed {
             Some(RecordKind::Message) | Some(RecordKind::Metadata) => {
                 out.records.push(record.clone());
             }
-            Some(RecordKind::Format) => {}
+            Some(RecordKind::Format | RecordKind::Branch) => {}
             Some(RecordKind::Op) => {
                 let Some(spec) = parse_op(&record.entry) else {
                     out.diagnostics
@@ -208,7 +208,8 @@ fn replay_from(
 
     for (position, record) in records.iter().enumerate().skip(start) {
         match record_kind(&record.entry) {
-            Some(RecordKind::Format) => {}
+            // 版本头与分支基线指针只用于定位文件，不进入视图。
+            Some(RecordKind::Format | RecordKind::Branch) => {}
             Some(RecordKind::Metadata) => {
                 // 旧格式的 revert 边界在这里翻译成等价的回退：截断到锚点（保留锚点本身），
                 // 再把边界条目当作消息放进视图（它是视图里的那条边界消息）。
@@ -519,6 +520,31 @@ pub fn last_compact_index(records: &[EntryRecord]) -> Option<usize> {
                 == Some(SUBTYPE_COMPACT_BOUNDARY);
             (is_compact_op || is_legacy_boundary).then_some(index)
         })
+}
+
+/// fork 复制用的「从压缩边界开始」片段：边界条目原样保留，边界之后的记录也原样保留。
+///
+/// 压缩边界是一条 `compact` op：它的 `with` 内联了边界消息与摘要。新转录以这条 op 开头，
+/// 重放走「文件首条 op 只追加」的分支，把 `with` 落进视图——新会话的视图因此从压缩边界开始，
+/// 摘要还在。不要把 `with` 拆成独立的内容条目：`compact_boundary` 在读取侧按条目 `subtype`
+/// 归类为边界条目而不是消息条目，拆开会让边界与摘要排到视图末尾。
+///
+/// 没有压缩边界时原样返回（复制全部记录由调用方决定）。
+pub(crate) fn fork_tail_from_compact(records: &[EntryRecord]) -> Vec<EntryRecord> {
+    let Some(index) = last_compact_index(records) else {
+        return records.to_vec();
+    };
+    let mut tail = records[index..].to_vec();
+    // 区间端点指向源会话里被压缩掉的记录，新文件没有对应条目：一并清掉，
+    // 既避免把压缩前的 uuid 带进新转录，也让后续写入不会再引用源会话的锚点。
+    if let Some(head) = tail.first_mut()
+        && let Value::Object(fields) = &mut head.entry
+        && let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut)
+    {
+        op.remove(FIELD_FROM);
+        op.remove(FIELD_TO);
+    }
+    tail
 }
 
 #[cfg(test)]

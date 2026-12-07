@@ -23,7 +23,6 @@ pub mod file_backup;
 pub mod model_service;
 pub mod session;
 pub mod session_archive;
-pub mod session_fork;
 pub(crate) mod session_gate;
 pub mod session_history;
 pub mod session_meta;
