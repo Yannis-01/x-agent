@@ -291,18 +291,23 @@ struct ToolFragments {
     kind: String,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum StreamBlock {
+    Text,
+    Reasoning,
+    Tool(u32),
+}
+
 #[derive(Default)]
 struct ReplyFragments {
     text: Option<String>,
     reasoning: String,
     tools: BTreeMap<u32, ToolFragments>,
+    block_indices: BTreeMap<StreamBlock, u32>,
     finish_reason: Option<String>,
     usage: Option<Usage>,
 }
 
-const TEXT_INDEX: u32 = 0;
-const REASONING_INDEX: u32 = 1;
-const FIRST_TOOL_INDEX: u32 = 2;
 const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
 
 /// Forward the current frame's deltas and wait for DONE before publishing completed blocks.
@@ -355,13 +360,13 @@ fn decode_stream(
                 Err(error) => break Err(protocol_failure(error)),
             }
         };
-        if let Ok((reply, indices)) = &result {
-            for (block_index, block) in indices.iter().zip(&reply.content) {
-                yield Ok(Chunk::BlockCompleted { block_index: *block_index, block: block.clone() });
+        if let Ok(reply) = &result {
+            for (index, block) in reply.content.iter().enumerate() {
+                yield Ok(Chunk::BlockCompleted { block_index: index as u32, block: block.clone() });
             }
             yield Ok(Chunk::Usage(reply.usage));
         }
-        yield Ok(Chunk::Finish(result.map(|(reply, _)| reply).map_err(CallFailure::from)));
+        yield Ok(Chunk::Finish(result.map_err(CallFailure::from)));
     })
 }
 
@@ -370,6 +375,11 @@ fn truncated() -> ModelFailure {
 }
 
 impl ReplyFragments {
+    fn block_index(&mut self, block: StreamBlock) -> u32 {
+        let next = self.block_indices.len() as u32;
+        *self.block_indices.entry(block).or_insert(next)
+    }
+
     fn preserve_usage(&self, error: ModelFailure) -> ModelFailure {
         if error.usage.is_some() {
             error
@@ -426,30 +436,28 @@ impl ReplyFragments {
         ) {
             return Ok(chunks);
         }
-        if let Some(text) = delta.content {
-            self.text.get_or_insert_with(String::new).push_str(&text);
-            if !text.is_empty() {
-                chunks.push(Chunk::TextDelta {
-                    block_index: TEXT_INDEX,
-                    text,
-                });
-            }
-        }
+        // Process reasoning first when both fields occur in the same frame.
         if let Some(text) = reasoning_text(delta.reasoning_content, delta.reasoning) {
             self.reasoning.push_str(&text);
             chunks.push(Chunk::ReasoningDelta {
-                block_index: REASONING_INDEX,
+                block_index: self.block_index(StreamBlock::Reasoning),
                 delta: ReasoningDelta::Thinking {
                     text,
                     signature: None,
                 },
             });
         }
+        if let Some(text) = delta.content {
+            self.text.get_or_insert_with(String::new).push_str(&text);
+            if !text.is_empty() {
+                chunks.push(Chunk::TextDelta {
+                    block_index: self.block_index(StreamBlock::Text),
+                    text,
+                });
+            }
+        }
         for tool in delta.tool_calls.into_iter().flatten() {
-            let block_index = tool
-                .index
-                .checked_add(FIRST_TOOL_INDEX)
-                .ok_or(ErrorCategory::Validation)?;
+            let block_index = self.block_index(StreamBlock::Tool(tool.index));
             let state = self.tools.entry(tool.index).or_default();
             if let Some(kind) = tool.kind {
                 if kind != "function" {
@@ -478,29 +486,33 @@ impl ReplyFragments {
         Ok(chunks)
     }
 
-    fn finish(self) -> Result<(ModelReply, Vec<u32>), ModelFailure> {
+    fn finish(mut self) -> Result<ModelReply, ModelFailure> {
         let mut indices = Vec::new();
         if self.text.is_some() {
-            indices.push(TEXT_INDEX);
+            indices.push(self.block_index(StreamBlock::Text));
         }
         if !self.reasoning.is_empty() {
-            indices.push(REASONING_INDEX);
+            indices.push(self.block_indices[&StreamBlock::Reasoning]);
         }
         let calls = self
             .tools
             .into_iter()
             .map(|(index, tool)| {
-                indices.push(index + FIRST_TOOL_INDEX);
+                indices.push(self.block_indices[&StreamBlock::Tool(index)]);
                 WireCall::from_fragments(tool.id, tool.kind, tool.name, tool.arguments)
             })
             .collect();
-        let reply = finish_reply(
+        let mut reply = finish_reply(
             self.text,
             Some(self.reasoning).filter(|text| !text.is_empty()),
             calls,
             self.finish_reason.as_deref().ok_or_else(truncated)?,
             self.usage,
         )?;
-        Ok((reply, indices))
+        // finish_reply assembles blocks by kind. Restore their streaming order.
+        let mut blocks: Vec<_> = indices.into_iter().zip(reply.content).collect();
+        blocks.sort_unstable_by_key(|(index, _)| *index);
+        reply.content = blocks.into_iter().map(|(_, block)| block).collect();
+        Ok(reply)
     }
 }

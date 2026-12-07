@@ -86,3 +86,44 @@ fn encodes_separate_tool_results_with_empty_text_blocks() {
     assert_eq!(messages[1]["tool_call_id"], "first");
     assert_eq!(messages[2]["tool_call_id"], "second");
 }
+
+#[test]
+fn preserves_first_seen_block_order_in_deltas_and_reply() {
+    let mut fragments = ReplyFragments::default();
+    let mut accept = |delta: Value| {
+        let choice = serde_json::from_value(json!({"index": 0, "delta": delta})).unwrap();
+        fragments
+            .accept(vec![choice], None, UsageMode::Strict)
+            .unwrap()
+    };
+    assert!(matches!(accept(json!({"content": ""})).as_slice(), []));
+    assert!(matches!(
+        accept(json!({"reasoning_content": "think"})).as_slice(),
+        [Chunk::ReasoningDelta { block_index: 0, .. }]
+    ));
+    assert!(matches!(
+        accept(json!({"content": "answer"})).as_slice(),
+        [Chunk::TextDelta { block_index: 1, .. }]
+    ));
+    assert!(matches!(
+        accept(json!({"reasoning_content": " more"})).as_slice(),
+        [Chunk::ReasoningDelta { block_index: 0, .. }]
+    ));
+    let choice = serde_json::from_value(json!({
+        "index": 0, "delta": {}, "finish_reason": "stop"
+    }))
+    .unwrap();
+    let usage = serde_json::from_value(json!({
+        "prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10
+    }))
+    .unwrap();
+    fragments
+        .accept(vec![choice], Some(usage), UsageMode::Strict)
+        .unwrap();
+
+    assert!(matches!(
+        fragments.finish().unwrap().content.as_slice(),
+        [ContentBlock::Thinking { thinking, .. }, ContentBlock::Text { text, .. }]
+            if thinking == "think more" && text == "answer"
+    ));
+}
