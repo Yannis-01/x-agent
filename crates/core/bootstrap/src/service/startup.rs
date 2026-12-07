@@ -1401,8 +1401,7 @@ fn context_event_mappings(
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use super::runtime_events;
     use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
-    // `session.status` 仍由会话控制器按旧事件发布；它改读领域事件是后续任务的范围。
-    use agent_runtime_events::SessionStatusEvent;
+    use codeagent_plugin_session_controller::SessionStatusEvent;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
