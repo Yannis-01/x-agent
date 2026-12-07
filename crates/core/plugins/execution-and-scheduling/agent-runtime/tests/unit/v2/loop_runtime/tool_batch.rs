@@ -1,9 +1,9 @@
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use agent_runtime_contracts::execution_and_scheduling::{ToolResult, ToolResultData};
 
 /// 一个已经确定结果的准备项，不含待执行的调用。
 fn settled(text: &str) -> PreparedSlot<String> {
-    PreparedSlot::Settled(ToolResult::Completed(text.to_owned()))
+    PreparedSlot::Settled(ToolResult::Completed(ToolResultData::from(text.to_owned())))
 }
 
 /// 一个可以执行的准备项，带给定的执行方式。

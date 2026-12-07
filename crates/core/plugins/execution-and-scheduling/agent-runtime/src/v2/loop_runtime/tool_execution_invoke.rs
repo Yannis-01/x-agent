@@ -5,7 +5,9 @@ use super::{
     session_append_invoke::{append_tool_results, session_service},
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
-use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolResult};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopErrorReason, ToolFailureKind, ToolResult,
+};
 use model_access_contracts::inference::ContentBlock;
 use std::{future::Future, pin::Pin};
 use tool_execution_contracts::ToolPreparedCall;
@@ -73,12 +75,21 @@ impl LoopEngine {
         };
         let ended_at_ms = now_ms();
         let part = match result {
+            ToolResult::Completed(output) if output.is_error => tool_failed(
+                &identity,
+                id,
+                name,
+                input,
+                &output.content,
+                started_at_ms,
+                ended_at_ms,
+            ),
             ToolResult::Completed(output) => tool_completed(
                 &identity,
                 id,
                 name,
                 input,
-                output,
+                &output.content,
                 started_at_ms,
                 ended_at_ms,
             ),
@@ -91,15 +102,17 @@ impl LoopEngine {
                 started_at_ms,
                 ended_at_ms,
             ),
-            ToolResult::Failed(error) | ToolResult::Rejected(error) => tool_failed(
-                &identity,
-                id,
-                name,
-                input,
-                error,
-                started_at_ms,
-                ended_at_ms,
-            ),
+            ToolResult::Failed { detail, .. } | ToolResult::Rejected { reason: detail, .. } => {
+                tool_failed(
+                    &identity,
+                    id,
+                    name,
+                    input,
+                    detail,
+                    started_at_ms,
+                    ended_at_ms,
+                )
+            }
             ToolResult::Skipped | ToolResult::OutcomeUnknown => return,
         };
         let _ = emit_part_updated(plugin_ctx, &identity.session_id, part);
@@ -446,7 +459,10 @@ fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
 /// 服务调用出错时一个调用的结果；宿主上下文已失效或服务已撤下，这个调用没有办法再
 /// 取得结果。
 fn unavailable_result() -> ToolResult {
-    ToolResult::Failed("tool runtime is unavailable".into())
+    ToolResult::Failed {
+        kind: ToolFailureKind::Unavailable,
+        detail: "tool runtime is unavailable".into(),
+    }
 }
 
 /// 按调用顺序取出全部结果。

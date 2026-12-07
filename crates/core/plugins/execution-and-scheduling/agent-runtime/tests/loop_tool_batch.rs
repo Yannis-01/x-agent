@@ -679,7 +679,10 @@ async fn sdv_a_failed_call_does_not_affect_the_others() {
     assert_eq!(
         results.turns()[0],
         [
-            ToolResult::Failed("tool execution failed: boom".into()),
+            ToolResult::Failed {
+                kind: ToolFailureKind::Execution,
+                detail: "tool execution failed: boom".into()
+            },
             ToolResult::Completed("fast:b".into())
         ]
     );
@@ -724,7 +727,10 @@ async fn sdv_a_call_rejected_during_preparation_keeps_its_slot() {
     assert_eq!(
         results.turns()[0],
         [
-            ToolResult::Rejected("denied by the test".into()),
+            ToolResult::Rejected {
+                reason: "denied by the test".into(),
+                code: None
+            },
             ToolResult::Completed("fast:b".into())
         ]
     );
@@ -1079,8 +1085,14 @@ async fn sdv_without_tool_authority_every_call_is_rejected() {
     assert_eq!(
         results.turns()[0],
         [
-            ToolResult::Rejected("unsupported tool".into()),
-            ToolResult::Rejected("unsupported tool".into())
+            ToolResult::Rejected {
+                reason: "unsupported tool".into(),
+                code: Some("runtime_unavailable".into()),
+            },
+            ToolResult::Rejected {
+                reason: "unsupported tool".into(),
+                code: Some("runtime_unavailable".into()),
+            }
         ],
         "every call is rejected in call order"
     );
@@ -1114,8 +1126,14 @@ async fn sdv_an_unavailable_runtime_answers_every_call_as_unavailable() {
     assert_eq!(
         results.turns()[0],
         [
-            ToolResult::Failed("tool runtime is unavailable".into()),
-            ToolResult::Failed("tool runtime is unavailable".into())
+            ToolResult::Failed {
+                kind: ToolFailureKind::Unavailable,
+                detail: "tool runtime is unavailable".into(),
+            },
+            ToolResult::Failed {
+                kind: ToolFailureKind::Unavailable,
+                detail: "tool runtime is unavailable".into(),
+            }
         ],
         "every call is answered as unavailable, in call order"
     );
@@ -1338,7 +1356,10 @@ async fn sdv_a_rejected_first_call_does_not_hide_an_exclusive_call_later_in_the_
     assert_eq!(
         results.turns()[0],
         [
-            ToolResult::Rejected("denied by the test".into()),
+            ToolResult::Rejected {
+                reason: "denied by the test".into(),
+                code: None
+            },
             ToolResult::Completed("fast:b".into()),
             ToolResult::Completed("solo:c".into())
         ]
@@ -1385,7 +1406,10 @@ async fn sdv_a_prepared_call_is_not_executed_after_the_service_is_withdrawn() {
 
     let results = running.results();
     let report = running.report().await;
-    let unavailable = || ToolResult::Failed("tool runtime is unavailable".into());
+    let unavailable = || ToolResult::Failed {
+        kind: ToolFailureKind::Unavailable,
+        detail: "tool runtime is unavailable".into(),
+    };
     assert_eq!(
         fake.started_ids(),
         Vec::<String>::new(),
@@ -1429,8 +1453,14 @@ async fn sdv_a_withdrawn_service_rejects_every_call_as_unsupported() {
     assert_eq!(
         results.turns()[0],
         [
-            ToolResult::Rejected("unsupported tool".into()),
-            ToolResult::Rejected("unsupported tool".into())
+            ToolResult::Rejected {
+                reason: "unsupported tool".into(),
+                code: Some("runtime_unavailable".into()),
+            },
+            ToolResult::Rejected {
+                reason: "unsupported tool".into(),
+                code: Some("runtime_unavailable".into()),
+            }
         ],
         "a call prepared after the service was withdrawn is rejected as an unsupported tool"
     );
@@ -1461,11 +1491,8 @@ async fn sdv_abort_does_not_wait_for_a_running_call() {
     let seen = SeenResults::default();
     let fake = FakeToolRuntime::new();
     fake.ignore_cancellation("a");
-    let (_host, engine, fake, _sessions, _fiber) = engine_with_tools(
-        fake,
-        tool_then_answer(vec![("a", "solo")], seen.clone()),
-    )
-    .await;
+    let (_host, engine, fake, _sessions, _fiber) =
+        engine_with_tools(fake, tool_then_answer(vec![("a", "solo")], seen.clone())).await;
     let (handle, running) = start(engine);
 
     wait_started(&fake, 1).await;
@@ -1485,11 +1512,7 @@ async fn sdv_abort_does_not_wait_for_a_running_call() {
     // 循环放弃了等待：替身没有返回，所以没有记录“已结束”。
     assert_eq!(
         fake.events_of("a"),
-        [
-            CallEvent::Prepared,
-            CallEvent::Invoked,
-            CallEvent::Started
-        ]
+        [CallEvent::Prepared, CallEvent::Invoked, CallEvent::Started]
     );
 }
 

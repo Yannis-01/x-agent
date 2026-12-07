@@ -1,6 +1,7 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentContext, AgentId, LoopInput, LoopLimits, Prompt, StopReason,
+    AgentContext, AgentId, LoopInput, LoopLimits, Prompt, StopReason, ToolFailureKind,
+    ToolResultData,
 };
 use core_contracts::{
     AgentId as RuntimeAgentId, CallContext, CancellationToken, RequestId, SessionId, SubjectId,
@@ -20,7 +21,13 @@ fn filled_slots() -> ResultSlots<ToolResult> {
     let mut slots = ResultSlots::new(3);
     slots.put(0, ToolResult::Completed("first".into()));
     slots.put(1, ToolResult::Cancelled);
-    slots.put(2, ToolResult::Failed("third".into()));
+    slots.put(
+        2,
+        ToolResult::Failed {
+            kind: ToolFailureKind::Unavailable,
+            detail: "third".into(),
+        },
+    );
     slots
 }
 
@@ -32,7 +39,10 @@ fn ut_every_slot_filled_returns_results_in_call_order() {
         [
             ToolResult::Completed("first".into()),
             ToolResult::Cancelled,
-            ToolResult::Failed("third".into())
+            ToolResult::Failed {
+                kind: ToolFailureKind::Unavailable,
+                detail: "third".into()
+            }
         ]
     );
 }
@@ -43,7 +53,13 @@ fn ut_a_slot_without_a_result_is_never_replaced_by_an_empty_list() {
     // 中间一个调用没有结果：取出时必须暴露出来，不能悄悄变成“本轮没有结果”。
     let mut slots = ResultSlots::new(3);
     slots.put(0, ToolResult::Completed("first".into()));
-    slots.put(2, ToolResult::Failed("third".into()));
+    slots.put(
+        2,
+        ToolResult::Failed {
+            kind: ToolFailureKind::Unavailable,
+            detail: "third".into(),
+        },
+    );
     let _ = collected(slots);
 }
 
@@ -210,7 +226,10 @@ impl BatchRuntime for ScriptedRuntime {
                 released.notified().await;
             }
             guard.armed = false;
-            (ToolResult::Completed(format!("done:{id}")), None)
+            (
+                ToolResult::Completed(ToolResultData::from(format!("done:{id}"))),
+                None,
+            )
         })
     }
 }
@@ -318,7 +337,10 @@ async fn ut_a_failed_service_call_keeps_the_calls_prepared_before_it() {
     let results = run_batch(&runtime, &ctx).await;
 
     assert_eq!(runtime.invoked(), ["a", "b"]);
-    let unavailable = ToolResult::Failed("tool runtime is unavailable".into());
+    let unavailable = ToolResult::Failed {
+        kind: ToolFailureKind::Unavailable,
+        detail: "tool runtime is unavailable".into(),
+    };
     assert_eq!(
         results,
         [
@@ -343,7 +365,10 @@ async fn ut_a_failed_service_call_answers_the_remaining_calls_as_unavailable() {
 
     assert_eq!(runtime.prepared(), ["a", "b"]);
     assert_eq!(runtime.invoked(), ["a"]);
-    let unavailable = ToolResult::Failed("tool runtime is unavailable".into());
+    let unavailable = ToolResult::Failed {
+        kind: ToolFailureKind::Unavailable,
+        detail: "tool runtime is unavailable".into(),
+    };
     assert_eq!(
         results,
         [
@@ -370,7 +395,10 @@ async fn ut_a_failed_service_call_in_a_sequential_batch_keeps_earlier_results() 
     // 逐个执行：轮到第三个调用时才准备它，这时前两个调用都已经执行完。
     assert_eq!(runtime.prepared(), ["a", "b", "c"]);
     assert_eq!(runtime.invoked(), ["a", "b"]);
-    let unavailable = ToolResult::Failed("tool runtime is unavailable".into());
+    let unavailable = ToolResult::Failed {
+        kind: ToolFailureKind::Unavailable,
+        detail: "tool runtime is unavailable".into(),
+    };
     assert_eq!(
         results,
         [

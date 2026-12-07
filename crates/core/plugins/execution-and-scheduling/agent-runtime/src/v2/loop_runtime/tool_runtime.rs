@@ -7,7 +7,9 @@ use super::{
     LoopContext, LoopEngine,
     tool_batch::{CallEffect, PreparedSlot},
 };
-use agent_runtime_contracts::execution_and_scheduling::ToolResult;
+use agent_runtime_contracts::execution_and_scheduling::{
+    ToolFailureKind, ToolResult, ToolResultData,
+};
 use core_contracts::{AgentId, CallContext, RequestId, SubjectId, ToolCallId, TraceId};
 use std::{collections::BTreeSet, sync::Arc, time::Duration};
 use tool_execution_contracts::{
@@ -42,34 +44,39 @@ impl LoopEngine {
         input: &serde_json::Value,
     ) -> Option<PreparedSlot<ToolPreparedCall>> {
         let Some(access) = self.tool_runtime() else {
-            return Some(PreparedSlot::Settled(ToolResult::Rejected(
-                "unsupported tool".into(),
+            return Some(PreparedSlot::Settled(rejected(
+                "unsupported tool",
+                Some("runtime_unavailable"),
             )));
         };
         let tool_name = match ToolName::new(name) {
             Ok(tool_name) => tool_name,
             Err(_) => {
-                return Some(PreparedSlot::Settled(ToolResult::Rejected(
-                    "invalid tool name".into(),
+                return Some(PreparedSlot::Settled(rejected(
+                    "invalid tool name",
+                    Some("invalid_tool_name"),
                 )));
             }
         };
         let Some(policy) = self.tool_access(ctx, &access.authority) else {
-            return Some(PreparedSlot::Settled(ToolResult::Rejected(
-                "tool caller identity is invalid".into(),
+            return Some(PreparedSlot::Settled(rejected(
+                "tool caller identity is invalid",
+                Some("invalid_caller"),
             )));
         };
         if !policy.permits_name(&tool_name) {
-            return Some(PreparedSlot::Settled(ToolResult::Rejected(
-                "tool is disabled by the tool policy".into(),
+            return Some(PreparedSlot::Settled(rejected(
+                "tool is disabled by the tool policy",
+                Some("policy_denied"),
             )));
         }
         let request = self.tool_request_context(ctx);
         let call_context = match ToolCallContext::new(request, policy) {
             Ok(call_context) => call_context,
             Err(error) => {
-                return Some(PreparedSlot::Settled(ToolResult::Rejected(
-                    error.to_string(),
+                return Some(PreparedSlot::Settled(rejected(
+                    &error.to_string(),
+                    Some("invalid_call_context"),
                 )));
             }
         };
@@ -126,7 +133,7 @@ impl LoopEngine {
     ) -> (ToolResult, Option<serde_json::Value>) {
         let Some(access) = self.tool_runtime() else {
             return (
-                ToolResult::Failed("tool runtime is unavailable".into()),
+                failed("tool runtime is unavailable", ToolFailureKind::Unavailable),
                 None,
             );
         };
@@ -141,7 +148,7 @@ impl LoopEngine {
             }
             Ok(Err(error)) => (runtime_error_result(error), None),
             Err(_) => (
-                ToolResult::Failed("tool runtime is unavailable".into()),
+                failed("tool runtime is unavailable", ToolFailureKind::Unavailable),
                 None,
             ),
         }
@@ -214,10 +221,38 @@ impl LoopEngine {
 fn runtime_error_result(error: ToolRuntimeError) -> ToolResult {
     match error {
         ToolRuntimeError::Cancelled => ToolResult::Cancelled,
-        ToolRuntimeError::Timeout
-        | ToolRuntimeError::Execution { .. }
-        | ToolRuntimeError::Unavailable => ToolResult::Failed(error.to_string()),
-        other => ToolResult::Rejected(other.to_string()),
+        ToolRuntimeError::Timeout => failed(&error.to_string(), ToolFailureKind::Timeout),
+        ToolRuntimeError::Execution { .. } => {
+            failed(&error.to_string(), ToolFailureKind::Execution)
+        }
+        ToolRuntimeError::Unavailable => failed(&error.to_string(), ToolFailureKind::Unavailable),
+        other => rejected(&other.to_string(), None),
+    }
+}
+
+/// 运行时未能受理或完成调用时的结果；工具体可能已经启动。
+fn failed(detail: &str, kind: ToolFailureKind) -> ToolResult {
+    ToolResult::Failed {
+        kind,
+        detail: detail.to_owned(),
+    }
+}
+
+/// 调用被拒绝、工具体没有启动时的结果。`code` 是拒绝方给出的稳定标识。
+fn rejected(reason: &str, code: Option<&str>) -> ToolResult {
+    ToolResult::Rejected {
+        reason: reason.to_owned(),
+        code: code.map(str::to_owned),
+    }
+}
+
+/// 运行时错误对应的类别；调用方按工具体是否启动决定它算拒绝还是失败。
+fn failure_kind(error: &ToolRuntimeError) -> ToolFailureKind {
+    match error {
+        ToolRuntimeError::Timeout => ToolFailureKind::Timeout,
+        ToolRuntimeError::Execution { .. } => ToolFailureKind::Execution,
+        ToolRuntimeError::Unavailable => ToolFailureKind::Unavailable,
+        _ => ToolFailureKind::Rejected,
     }
 }
 
@@ -233,16 +268,20 @@ fn runtime_error_result(error: ToolRuntimeError) -> ToolResult {
 /// | 已经启动 | 其他错误 | `Failed`，文字是错误说明 |
 fn tool_result(result: &ToolInvocationResult) -> ToolResult {
     match result.outcome() {
-        // 失败经 after 出口表示为 Completed(is_error)，这里还原为 Failed 以驱动终态与模型错误文本。
-        Ok(ToolOutcome::Completed(tool)) if tool.is_error => {
-            ToolResult::Failed(tool.content.clone())
-        }
-        Ok(ToolOutcome::Completed(tool)) => ToolResult::Completed(tool.content.clone()),
-        Ok(ToolOutcome::Denied { reason, .. }) => ToolResult::Rejected(reason.clone()),
+        Ok(ToolOutcome::Completed(tool)) => ToolResult::Completed(ToolResultData {
+            content: tool.content.clone(),
+            structured: tool.structured.clone(),
+            truncated: tool.truncated,
+            is_error: tool.is_error,
+        }),
+        Ok(ToolOutcome::Denied { reason, code }) => ToolResult::Rejected {
+            reason: reason.clone(),
+            code: code.clone(),
+        },
         Err(error) => match (result.execution(), error) {
             (_, ToolRuntimeError::Cancelled) => ToolResult::Cancelled,
-            (ToolExecutionState::NotStarted, error) => ToolResult::Rejected(error.to_string()),
-            (_, error) => ToolResult::Failed(error.to_string()),
+            (ToolExecutionState::NotStarted, error) => rejected(&error.to_string(), None),
+            (_, error) => failed(&error.to_string(), failure_kind(error)),
         },
     }
 }
