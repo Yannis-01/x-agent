@@ -193,15 +193,25 @@ fn open(
     let applied: String = db
         .pragma_update_and_check(None, "journal_mode", journal, |row| row.get(0))
         .map_err(|error| db_error(StorageStage::Open, error))?;
-    db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF;")
-        .map_err(|error| db_error(StorageStage::Open, error))?;
+    db.execute_batch(&format!(
+        "PRAGMA foreign_keys=ON; PRAGMA synchronous=FULL; PRAGMA trusted_schema=OFF; PRAGMA cache_size=-{};",
+        config.sqlite_cache_size_kib
+    ))
+    .map_err(|error| db_error(StorageStage::Open, error))?;
     let keys: bool = db
         .pragma_query_value(None, "foreign_keys", |row| row.get(0))
         .map_err(|error| db_error(StorageStage::Open, error))?;
     let sync: u8 = db
         .pragma_query_value(None, "synchronous", |row| row.get(0))
         .map_err(|error| db_error(StorageStage::Open, error))?;
-    if !applied.eq_ignore_ascii_case(journal) || !keys || sync != 2 {
+    let cache: i64 = db
+        .pragma_query_value(None, "cache_size", |row| row.get(0))
+        .map_err(|error| db_error(StorageStage::Open, error))?;
+    if !applied.eq_ignore_ascii_case(journal)
+        || !keys
+        || sync != 2
+        || cache != -i64::from(config.sqlite_cache_size_kib)
+    {
         return Err(invalid(
             "SQLite did not apply the required durability configuration",
         ));

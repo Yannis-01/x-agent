@@ -8,6 +8,5 @@ rustflags = [
 ]
 
 [build]
-incremental = true
 ## 8并发
 jobs = 8
