@@ -1,4 +1,4 @@
-//! `compact-auto` 的 Cordis 适配入口：订阅 `agent-runtime/loop-stage` 的 `TurnStart`，
+//! `compact-auto` 的 Cordis 适配入口：订阅 `agent-runtime/loop.stage` 的 `TurnStart`，
 //! 并订阅 `session.closed` 自清；
 //! 并发布 `CompactAutoService`。
 //!
@@ -7,7 +7,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use agent_runtime_contracts::services::execution_and_scheduling::LoopStageEvent;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionClosedEvent;

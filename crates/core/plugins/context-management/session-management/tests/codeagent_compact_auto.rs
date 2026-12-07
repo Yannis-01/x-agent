@@ -1,4 +1,4 @@
-//! compact-auto 的 Cordis 适配：订阅 loop-stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
+//! compact-auto 的 Cordis 适配：订阅 `agent-runtime/loop.stage` 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
 
 mod support;
 
@@ -6,8 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;

@@ -1,9 +1,12 @@
 //! 用可控的阶段服务与扩展验证轮次执行顺序、预算结算和取消竞争。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LoopContinuationWaterfall, LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
-use cordis_plugin_sdk::{CallbackError, Listener, PluginRunContext};
+use cordis_plugin_sdk::{CallbackError, Event, Listener, PluginRunContext};
 use core_contracts::{CancellationToken, ErrorCategory, ModelFailure, ModelFailureDetail, TurnId};
 use model_access_contracts::inference::{self, Chunk, CoreError, LlmRuntimeApi};
 use std::sync::{
@@ -29,11 +32,16 @@ fn input() -> LoopInput {
         cancellation: CancellationToken::new(),
     }
 }
-fn observe_stages(ctx: &PluginRunContext) -> Arc<Mutex<Vec<LoopStageNotification>>> {
+fn observe_stages(
+    ctx: &PluginRunContext,
+) -> Arc<Mutex<Vec<(&'static str, LoopStageNotification)>>> {
     let notifications = Arc::new(Mutex::new(Vec::new()));
     let observed = notifications.clone();
     ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice| {
-        observed.lock().unwrap().push(notice);
+        observed
+            .lock()
+            .unwrap()
+            .push((LoopStageEvent::NAME, notice));
         Ok(())
     }))
     .unwrap();
@@ -61,28 +69,34 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
     let notices = notifications.lock().unwrap();
     let tool_phase_starts: Vec<_> = notices
         .iter()
-        .filter(|notice| notice.stage == LoopStage::Before(Phase::ToolExecution))
-        .map(|notice| notice.turn_id.clone().unwrap())
+        .filter(|notice| notice.1.stage == LoopStage::Before(Phase::ToolExecution))
+        .map(|notice| notice.1.turn_id.clone().unwrap())
         .collect();
     assert_eq!(tool_phase_starts, [report.turns[0].turn_id.clone()]);
     assert!(report.turns[1].phases.iter().any(|phase| {
         phase.phase == Phase::ToolExecution && phase.result == PhaseResult::NotExecuted
     }));
-    assert_eq!(notices.first().unwrap().stage, LoopStage::LoopStart);
+    assert_eq!(notices.first().unwrap().1.stage, LoopStage::LoopStart);
     assert_eq!(
-        notices.last().unwrap().stage,
+        notices.last().unwrap().1.stage,
         LoopStage::LoopEnd {
             outcome: LoopOutcome::Completed,
             stop_reason: None,
             turn_count: 2,
         }
     );
-    assert_eq!(notices.first().unwrap().turn_id, None);
-    assert_eq!(notices.last().unwrap().turn_id, None);
+    assert_eq!(notices.first().unwrap().1.turn_id, None);
+    assert_eq!(notices.last().unwrap().1.turn_id, None);
+    // 每条阶段通知都来自带 agent-runtime 前缀的阶段事件。
+    assert!(
+        notices
+            .iter()
+            .all(|notice| notice.0 == LoopStageEvent::NAME)
+    );
     let turn_ids: Vec<_> = notices
         .iter()
-        .filter(|notice| notice.stage == LoopStage::TurnEnd)
-        .map(|notice| notice.turn_id.clone().unwrap())
+        .filter(|notice| notice.1.stage == LoopStage::TurnEnd)
+        .map(|notice| notice.1.turn_id.clone().unwrap())
         .collect();
     assert_eq!(
         turn_ids,
@@ -94,7 +108,15 @@ async fn turns_finalize_once_and_continue_after_turn_end() {
     assert!(
         notices
             .iter()
-            .all(|notice| notice.session_id == report.session_id && notice.run_id == report.run_id)
+            .all(|notice| notice.1.session_id == report.session_id
+                && notice.1.run_id == report.run_id)
+    );
+    assert_eq!(LoopStageEvent::NAME, "agent-runtime/loop.stage");
+    assert_eq!(LoopLifecycleWaterfall::NAME, "agent-runtime/loop.lifecycle");
+    assert_eq!(LoopPhaseWaterfall::NAME, "agent-runtime/loop.phase");
+    assert_eq!(
+        LoopContinuationWaterfall::NAME,
+        "agent-runtime/loop.continuation"
     );
 }
 
@@ -141,7 +163,7 @@ async fn failed_model_runs_after_finalize_and_turn_end() {
     assert!(r.turns[0].model_submitted && r.turns[0].finalize_complete);
     let notices = notifications.lock().unwrap();
     assert!(notices.iter().any(|notice| matches!(
-        notice.stage,
+        notice.1.stage,
         LoopStage::After {
             phase: Phase::ModelRequest,
             result: PhaseResult::Failed,
@@ -152,10 +174,10 @@ async fn failed_model_runs_after_finalize_and_turn_end() {
     assert!(
         notices
             .iter()
-            .any(|notice| notice.stage == LoopStage::TurnEnd)
+            .any(|notice| notice.1.stage == LoopStage::TurnEnd)
     );
     assert!(notices.iter().any(|notice| matches!(
-        notice.stage,
+        notice.1.stage,
         LoopStage::After {
             phase: Phase::ToolExecution,
             result: PhaseResult::NotExecuted,
@@ -166,7 +188,7 @@ async fn failed_model_runs_after_finalize_and_turn_end() {
     assert!(
         !notices
             .iter()
-            .any(|notice| notice.stage == LoopStage::Before(Phase::ToolExecution))
+            .any(|notice| notice.1.stage == LoopStage::Before(Phase::ToolExecution))
     );
 }
 fn waiting_model(started: Arc<tokio::sync::Notify>) -> impl LlmRuntimeApi {
@@ -219,18 +241,7 @@ async fn abort_finalizes_the_turn_and_seals_the_handle() {
     );
 }
 
-fn observe_status(ctx: &PluginRunContext) -> Arc<Mutex<Vec<LoopStatusNotification>>> {
-    let notifications = Arc::new(Mutex::new(Vec::new()));
-    let observed = notifications.clone();
-    ctx.on::<LoopStatusEvent>(Listener::sync(move |_, notice| {
-        observed.lock().unwrap().push(notice);
-        Ok(())
-    }))
-    .unwrap();
-    notifications
-}
-
-/// 把阶段事件和状态事件按发出顺序记到同一个列表，用来比较两类事件的先后。
+/// 把阶段事件按发出顺序记到同一个列表，用来比较阶段事件的先后。
 fn observe_loop_events(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let events = Arc::new(Mutex::new(Vec::new()));
     let stages = events.clone();
@@ -244,20 +255,13 @@ fn observe_loop_events(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
         Ok(())
     }))
     .unwrap();
-    let statuses = events.clone();
-    ctx.on::<LoopStatusEvent>(Listener::sync(move |_, _: LoopStatusNotification| {
-        statuses.lock().unwrap().push("loop status".to_owned());
-        Ok(())
-    }))
-    .unwrap();
     events
 }
 
-/// 正常运行发出 Idle → Running 和 Running → Idle；状态不变时不发事件。
+/// 正常运行前后句柄状态都是 Idle；运行前和结束后的中止、结束后的重复运行都被拒绝。
 #[tokio::test]
-async fn completed_run_emits_running_then_idle_status_events() {
+async fn completed_run_starts_and_ends_idle() {
     let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
-    let statuses = observe_status(&plugin_ctx);
     let events = observe_loop_events(&plugin_ctx);
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
@@ -265,50 +269,30 @@ async fn completed_run_emits_running_then_idle_status_events() {
         .unwrap();
     // 还没有运行时中止被拒绝，状态不变。
     assert_eq!(handle.abort(), AbortResult::Rejected);
-    assert!(statuses.lock().unwrap().is_empty());
+    assert_eq!(handle.status(), LoopStatus::Idle);
 
     let report = handle.run().await;
     assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(
-        *statuses.lock().unwrap(),
-        [
-            LoopStatusNotification {
-                session_id: "s".into(),
-                run_id: "r".into(),
-                previous: LoopStatus::Idle,
-                current: LoopStatus::Running,
-            },
-            LoopStatusNotification {
-                session_id: "s".into(),
-                run_id: "r".into(),
-                previous: LoopStatus::Running,
-                current: LoopStatus::Idle,
-            },
-        ]
-    );
-    // 状态事件在 LoopEnd 之后发出，是本次运行的最后一个循环事件。
+    assert_eq!(handle.status(), LoopStatus::Idle);
+    // LoopStart 是第一个阶段事件，LoopEnd 是最后一个。
     {
         let events = events.lock().unwrap();
-        // Idle → Running 在 run 受理后立即发出，早于 LoopStart。
-        assert_eq!(events[0], "loop status");
-        assert_eq!(events[1], "loop start");
-        assert_eq!(events[events.len() - 2], "loop end");
-        assert_eq!(events[events.len() - 1], "loop status");
+        assert_eq!(events.first().unwrap(), "loop start");
+        assert_eq!(events.last().unwrap(), "loop end");
     }
 
-    // 运行结束后重复运行、重复中止都被拒绝，状态不变，不再发事件。
+    // 运行结束后重复运行、重复中止都被拒绝，状态不变。
     let repeated = handle.run().await;
     assert_eq!(repeated.outcome, LoopOutcome::Failed);
     assert_eq!(handle.abort(), AbortResult::AlreadyCompleted);
-    assert_eq!(statuses.lock().unwrap().len(), 2);
+    assert_eq!(handle.status(), LoopStatus::Idle);
 }
 
-/// 中止被接受后发出 Running → Interrupting，结束后发出 Interrupting → Idle；重复中止不多发。
+/// 中止被接受后句柄状态为 Interrupting，结束后回到 Idle；重复中止返回 AlreadyStopping。
 #[tokio::test]
-async fn aborted_run_emits_interrupting_then_idle_status_events() {
+async fn aborted_run_records_interrupting_then_idle() {
     let started = Arc::new(tokio::sync::Notify::new());
     let (_runtime, plugin_ctx) = model_context(waiting_model(started.clone())).await;
-    let statuses = observe_status(&plugin_ctx);
     let events = observe_loop_events(&plugin_ctx);
     let handle = Arc::new(
         LoopEngine::new()
@@ -320,17 +304,10 @@ async fn aborted_run_emits_interrupting_then_idle_status_events() {
     let task = tokio::spawn(async move { running.run().await });
     started.notified().await;
     assert_eq!(handle.abort(), AbortResult::Accepted);
-    // 中止返回之前已发出状态事件，此时状态已是 Interrupting。
+    // 中止返回之前状态已改为 Interrupting；再次中止不改变它。
     assert_eq!(handle.status(), LoopStatus::Interrupting);
-    assert!(statuses.lock().unwrap().contains(&LoopStatusNotification {
-        session_id: "s".into(),
-        run_id: "r".into(),
-        previous: LoopStatus::Running,
-        current: LoopStatus::Interrupting,
-    }));
-    let before = statuses.lock().unwrap().len();
     assert_eq!(handle.abort(), AbortResult::AlreadyStopping);
-    assert_eq!(statuses.lock().unwrap().len(), before);
+    assert_eq!(handle.status(), LoopStatus::Interrupting);
 
     let report = tokio::time::timeout(std::time::Duration::from_secs(3), task)
         .await
@@ -338,23 +315,8 @@ async fn aborted_run_emits_interrupting_then_idle_status_events() {
         .unwrap();
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(handle.status(), LoopStatus::Idle);
-    let transitions: Vec<_> = statuses
-        .lock()
-        .unwrap()
-        .iter()
-        .map(|notice| (notice.previous, notice.current))
-        .collect();
-    assert_eq!(
-        transitions,
-        [
-            (LoopStatus::Idle, LoopStatus::Running),
-            (LoopStatus::Running, LoopStatus::Interrupting),
-            (LoopStatus::Interrupting, LoopStatus::Idle),
-        ]
-    );
-    let events = events.lock().unwrap();
-    assert_eq!(events[events.len() - 2], "loop end");
-    assert_eq!(events[events.len() - 1], "loop status");
+    // LoopEnd 仍是最后一个阶段事件。
+    assert_eq!(events.lock().unwrap().last().unwrap(), "loop end");
 }
 
 fn measured_model() -> impl LlmRuntimeApi {
@@ -897,7 +859,7 @@ async fn turn_end_notification_failure_does_not_fail_the_run() {
     assert!(report.errors.is_empty());
     let notices = notifications.lock().unwrap();
     assert!(notices.iter().any(|notice| matches!(
-        notice.stage,
+        notice.1.stage,
         LoopStage::Finalized {
             finalize_complete: true,
             succeeded: true,

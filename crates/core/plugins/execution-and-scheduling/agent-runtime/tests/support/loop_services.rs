@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 pub use context_management_contracts::context::service::ContextService;
 use context_management_contracts::{

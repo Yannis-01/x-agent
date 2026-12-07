@@ -1,9 +1,12 @@
 //! 验证 Loop 通过 Cordis 查找服务、发送通知和执行 Waterfall。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopFactory, LoopHandle, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall,
-    LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopFactory, LoopHandle, LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook, LoopStage,
+    LoopStageNotification,
 };
 use codeagent_plugin_agent_runtime::DefaultLoopFactory;
 use context_management_contracts::context::service::ContextService;
