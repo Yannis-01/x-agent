@@ -76,6 +76,18 @@ fn sdv_zero_fs_text_limit_is_rejected() {
 }
 
 #[test]
+fn invalid_diff_basis_budget_names_the_profile_field() {
+    let result = Profile::from_yaml("fs", "fs:\n  diff_basis_max_bytes: 0\n");
+    assert!(matches!(
+        result,
+        Err(ConfigError::InvalidField {
+            field: "fs.diff_basis_max_bytes",
+            ..
+        })
+    ));
+}
+
+#[test]
 fn defaults_follow_the_detailed_design() {
     let profile = Profile::from_yaml("default.yaml", "{}").unwrap();
     assert_eq!(profile.transport.bind.len(), 2);

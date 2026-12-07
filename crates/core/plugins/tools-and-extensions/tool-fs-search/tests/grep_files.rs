@@ -2,19 +2,15 @@
 #[path = "support/directory.rs"]
 #[allow(dead_code)]
 mod directory;
-#[path = "support/grep_files.rs"]
-mod file_support;
 #[path = "support/runtime.rs"]
 mod runtime_support;
 #[path = "support/grep_engine.rs"]
 mod support;
 
 use codeagent_plugin_tool_fs_search::*;
-use file_support::*;
-use fs_contracts::{FileSystemService, FsErrorCode};
+use fs_contracts::FsErrorCode;
 use std::{
     path::Path,
-    sync::Arc,
     time::{Duration, UNIX_EPOCH},
 };
 use support::*;
@@ -214,21 +210,12 @@ async fn deletion_and_explicit_metadata_fault_seams_keep_paths_at_epoch_after_ob
     let no_time = f.file("main/c-unknown-time.txt", "hit\n");
     let normal = f.file("main/z-normal.txt", "hit\n");
     set_modified(&normal, 100);
-    let (files, observations) = MetadataSeam::new(
-        f.files.clone(),
-        [
-            (deleted.clone(), Fault::Delete),
-            (denied.clone(), Fault::Error(FsErrorCode::PermissionDenied)),
-            (no_time.clone(), Fault::NoTime),
-        ],
-    );
-    let engine = GrepEngine::new(
-        f.options.clone(),
-        f.subprocess.clone(),
-        f.kia.clone(),
-        Arc::new(FileSystemService::new(files)),
-    )
-    .unwrap();
+    f.fs.inject_metadata_faults([
+        (deleted.clone(), Fault::Delete),
+        (denied.clone(), Fault::Error(FsErrorCode::PermissionDenied)),
+        (no_time.clone(), Fault::NoTime),
+    ]);
+    let engine = &f.engine;
     let output = paths(
         engine
             .execute(
@@ -245,7 +232,7 @@ async fn deletion_and_explicit_metadata_fault_seams_keep_paths_at_epoch_after_ob
             .await
             .unwrap(),
     );
-    let observed = observations.lock().unwrap().clone();
+    let observed = f.fs.observed_paths();
     let root = f.main.clone();
     let deletion_is_real = !deleted.exists();
     f.close().await;
@@ -276,14 +263,8 @@ async fn metadata_control_errors_are_never_downgraded_to_files_success() {
     ] {
         let f = Fixture::new().await;
         let file = f.file("main/hit.txt", "hit\n");
-        let (files, _) = MetadataSeam::new(f.files.clone(), [(file, Fault::Error(code))]);
-        let engine = GrepEngine::new(
-            f.options.clone(),
-            f.subprocess.clone(),
-            f.kia.clone(),
-            Arc::new(FileSystemService::new(files)),
-        )
-        .unwrap();
+        f.fs.inject_metadata_faults([(file, Fault::Error(code))]);
+        let engine = &f.engine;
         let result = engine
             .execute(
                 f.query(

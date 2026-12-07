@@ -1,14 +1,17 @@
-//! 文件型 Agent 扩展（技能与命令）共用的解析逻辑。
+//! 文件型 Agent 扩展（技能、命令与子代理定义）共用的解析逻辑。
 //!
 //! 本次交付只识别名称、描述和 Markdown 正文。参数替换、调用策略和
-//! 其他 frontmatter 字段都留到后续；两个插件都使用这个 crate，
+//! 其他 frontmatter 字段都留到后续；几个扩展插件都使用这个 crate，
 //! 这样它们在磁盘格式上的基本行为就不会出现差异。
 
 pub mod frontmatter;
 pub mod paths;
 
-pub use frontmatter::{Frontmatter, parse_frontmatter, read_frontmatter_file};
-pub use paths::{display_path, validate_command_name, validate_skill_name};
+pub use frontmatter::{
+    Frontmatter, FrontmatterText, parse_frontmatter, read_frontmatter_file, read_text_file,
+    split_frontmatter,
+};
+pub use paths::{display_path, validate_agent_name, validate_command_name, validate_skill_name};
 
 /// Maximum accepted size of one extension file before parsing is skipped.
 pub const DEFAULT_MAX_FILE_BYTES: usize = 64 * 1024;

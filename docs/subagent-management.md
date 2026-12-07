@@ -1,0 +1,252 @@
+# 子代理定义管理：接口与实现说明
+
+> 提供给 agent-loop 侧的对接说明。对应分支 `feat/subagent-extension`，提交 `2875d432`。
+> 实现代码在 `crates/core/plugins/tools-and-extensions/subagent-management`，契约在
+> `crates/core/contracts/subagent-management-contracts`。
+
+## 1. 职责边界
+
+子代理相关的能力分成两部分。本文描述的部分只管理**定义**；如何运行一个子代理由 agent-loop 侧负责。
+
+| 子代理定义管理（本文） | agent-loop 侧 |
+|---|---|
+| 发现、解析和校验本地的定义文件 | 派发与执行子代理（同步、后台、继承型） |
+| 提供内置子代理 | 按定义裁剪工具，应用权限模式和模型覆盖 |
+| 同名定义的裁决 | 嵌套深度与并发控制 |
+| 创建、修改、删除本地定义文件 | 任务状态、通知、终止与恢复 |
+| 提供查询接口（进程内 Service 和 HTTP） | 把子代理清单提供给模型 |
+
+定义里的行为字段（`tools`、`permissionMode`、`model` 等）由定义管理一侧**解析、校验并原样提供**，它们的含义由 agent-loop 侧解释和执行。
+
+依赖方向是单向的：定义管理不依赖 agent 运行时，不注册工具，也不访问会话。
+
+## 2. 进程内接口
+
+这是 agent-loop 侧对接的主要方式。
+
+### 2.1 依赖与装配
+
+- 依赖的 crate：`subagent-management-contracts`（在根 `Cargo.toml` 里声明为 workspace 依赖，写 `workspace = true`）。
+- Service 名：`codeagent.subagent.catalog`，类型是 `SubagentCatalogService`。
+- 服务由 `subagent_management` 插件在 bootstrap 启动时挂载并发布。
+
+在插件的 `inject` 里声明依赖，在 `apply` 里取得服务：
+
+```rust
+use cordis_plugin_sdk::{InjectSpec, PluginRunContext};
+use subagent_management_contracts::SubagentCatalogService;
+
+fn inject(&self, _: &()) -> InjectSpec {
+    InjectSpec::none().require::<SubagentCatalogService>()
+}
+
+async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::Error> {
+    let catalog = context
+        .service_snapshot::<SubagentCatalogService>()
+        .map_err(|error| std::io::Error::other(error))?
+        .map(|arc| (*arc).clone());
+    // ...
+    Ok(())
+}
+```
+
+对话运行时可能在模型服务上线之后重新挂载。如果要保存这个句柄，每次挂载时都要重新获取。
+
+### 2.2 数据类型
+
+**`AgentDefinition`**：一份子代理定义。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `name` | `String` | 唯一标识 |
+| `description` | `String` | 用途说明，模型据此判断何时委托任务 |
+| `source` | `AgentSource` | 来源：`Builtin`、`Plugin`、`Project`、`User` |
+| `path` | `String` | 定义文件的位置，仅供展示，分隔符已统一成正斜杠，不能当文件路径使用。内置定义是空字符串 |
+| `system_prompt` | `String` | 系统提示 |
+| `config` | `AgentConfig` | 见下表 |
+
+**`AgentConfig`**：定义里声明的行为字段。字段的取值已经过格式校验；定义里写了无效取值的字段按未声明处理。
+
+| 字段 | 类型 | 未声明时 | 说明 |
+|---|---|---|---|
+| `mode` | `AgentMode` | `Subagent` | `Subagent`、`Primary`、`All` |
+| `tools` | `Option<Vec<String>>` | `None`，继承全部工具 | 可用工具的白名单，条目原样保留，例如 `Bash(git *)` |
+| `disallowed_tools` | `Vec<String>` | 空 | 从继承或声明的工具中排除的工具 |
+| `model` | `Option<String>` | `None` | 模型标识，`inherit` 表示继承父级 |
+| `effort` | `Option<AgentEffort>` | `None` | `Low`、`Medium`、`High`、`Max`、`Xhigh` 或 `Level(u32)` |
+| `max_turns` | `Option<u32>` | `None`，不限制 | 停止前的最大轮数 |
+| `memory` | `Option<AgentMemory>` | `None` | `User`、`Project`、`Local` |
+| `permission_mode` | `Option<AgentPermissionMode>` | `None`，继承父级 | `Default`、`Plan`、`AcceptEdits`、`DontAsk`、`BypassPermissions`、`Auto` |
+| `skills` | `Vec<String>` | 空 | 启动时预加载的技能名称 |
+| `mcp_servers` | `Vec<AgentMcpServer>` | 空 | `Named(String)` 按名称引用，`Inline(Map)` 是内联定义 |
+| `hooks` | `BTreeMap<String, Value>` | 空 | 键是事件名，值保持定义里的原样 |
+| `background` | `bool` | `false` | 是否始终作为后台任务运行 |
+| `isolation` | `Option<AgentIsolation>` | `None` | 目前只有 `Worktree` |
+| `color` | `Option<String>` | `None` | 显示颜色 |
+| `initial_prompt` | `Option<String>` | `None` | 作为主会话代理运行时的初始提示 |
+
+### 2.3 方法
+
+| 方法 | 说明 |
+|---|---|
+| `list()` | 返回同名裁决后的全部定义，按名称排序 |
+| `get(name)` | 按名称查找定义，返回同名裁决后的胜出者 |
+| `create(source, name, fields)` | 在指定来源的目录里新建定义 |
+| `update(source, name, fields)` | 修改指定来源目录里的定义，只改写 `fields` 里给出的字段 |
+| `remove(source, name)` | 删除指定来源目录里的定义文件 |
+| `register_provider(provider)` | 接入另一个定义来源，返回的句柄被丢弃时自动注销 |
+
+这些方法都是同步的，其中 `list` 和 `get` 每次都会扫描定义文件。不要在异步执行线程上直接调用它们，放在阻塞线程池里执行。
+
+**`AgentFields`** 用于 `create` 和 `update`。`None` 表示不写入这个字段；工具、模型和颜色用空值表示清空。
+
+| 字段 | 说明 |
+|---|---|
+| `description` | 用途说明，新建时必须给出 |
+| `system_prompt` | 系统提示，新建时必须给出 |
+| `tools` | 工具白名单。空列表和只含 `*` 的列表都表示不限制工具 |
+| `model` | 模型标识 |
+| `color` | 显示颜色 |
+
+写接口只能写入这五个字段。定义文件里的其他行为字段目前只能通过直接编辑文件设置。
+
+### 2.4 错误
+
+方法通过 `AgentCatalogError` 返回错误，错误信息不包含文件内容。
+
+| 变体 | 含义 |
+|---|---|
+| `NotFound` | 没有这个名称的定义 |
+| `Invalid` | 名称或字段不合法，例如名称含大写字母、系统提示为空 |
+| `Conflict` | 新建时，该目录里已有同名定义或同名文件，或者名称与内置定义相同 |
+| `Unsupported` | 这个来源不支持该操作，例如修改内置定义，或者请求了没有对应目录的来源 |
+| `Unavailable` | 存储不可用，例如目录无法写入 |
+
+### 2.5 行为保证
+
+- **同名裁决。** 来源的优先级是内置 > 插件 > 项目级 > 用户级。与内置定义同名的文件永远不会生效。
+- **实时反映文件变化。** 每次查询都重新扫描目录，文件的新增、修改和删除不需要重启服务。
+- **损坏的文件被跳过。** 无法解析的文件不会出现在结果里，也不影响其他定义。
+- **内置定义只读。** 对内置来源的写操作返回 `Unsupported`。
+- **写操作不做同名裁决。** 修改或删除用户级的定义，不会碰到项目级的同名定义。
+- **创建不覆盖已有的内容。**
+- **修改保留文件里其余的内容。** 只替换被修改的字段，注释、键的顺序和其他字段都原样保留。
+
+## 3. HTTP 接口
+
+服务端通过下列接口暴露同样的能力，供 TUI 或其他客户端使用。写接口要求 write 作用域的 token。
+
+| 方法与路径 | 说明 | 失败时的状态码 |
+|---|---|---|
+| `GET /api/v1/agent`、`GET /api/v2/agent` | 列表 | 401 |
+| `GET /api/v2/agent/{agentId}/detail` | 详情 | 401、404 |
+| `POST /api/v2/agent/create` | 新建定义 | 400、409 |
+| `POST /api/v2/agent/update` | 修改定义 | 400、404 |
+| `POST /api/v2/agent/delete` | 删除定义 | 400、404 |
+
+列表返回数组，每一项的主要字段：
+
+```json
+{
+  "name": "code-reviewer",
+  "description": "审查代码变更",
+  "mode": "subagent",
+  "source": "projectSettings",
+  "tools": ["Read", "Grep"],
+  "model": { "providerID": "provider-a", "modelID": "model-x" },
+  "steps": 30,
+  "permissionMode": "plan",
+  "color": "blue"
+}
+```
+
+- `source` 的取值是 `built-in`、`plugin`、`projectSettings`、`userSettings`。
+- `model` 由定义里的字符串拆出：`provider/model` 形式拆成两个字段，其余情况整个字符串作为 `modelID`，`providerID` 为空。
+- `steps` 对应定义里的 `maxTurns`。
+- 没有声明的字段在响应里省略。
+
+详情在上述字段之外还返回 `systemPrompt`、`filePath`、`baseDir`、`hooks`、`disallowedTools`、`effort`、`isolation`、`initialPrompt`、`mcpServers` 和 `resolvedTools`。
+
+写接口的请求体：
+
+| 接口 | 请求体字段 |
+|---|---|
+| 创建 | `agentType`、`description`、`systemPrompt` 必填；`tools`、`model`、`color`、`scope`、`directory`、`workspace` 可选，`scope` 省略时为 `user` |
+| 修改 | `agentType`、`source` 必填；`description`、`systemPrompt`、`tools`、`model`、`color`、`directory`、`workspace` 可选 |
+| 删除 | `agentType`、`source` 必填；查询参数 `directory`、`workspace` 可选 |
+
+三个写接口都返回 `{ success, agentType, filePath }`。删除接口另外返回 `fileDeleted`、`scope` 等字段。
+
+写接口只支持用户级和项目级两个作用域。项目级目录取自服务的工作目录，请求里的 `directory` 必须与它一致。
+
+## 4. 定义文件
+
+每个子代理是一个 Markdown 文件，frontmatter 声明名称和行为字段，后面的正文是系统提示。
+
+```markdown
+---
+name: code-reviewer
+description: 审查代码变更并输出分级问题清单
+tools: [Read, Grep]
+disallowedTools: [Edit, Write]
+model: inherit
+effort: high
+maxTurns: 30
+permissionMode: plan
+---
+你是一名代码审查代理。先确认变更范围，只报告有证据的问题。
+```
+
+定义文件放在两个位置：
+
+| 位置 | 来源 | 说明 |
+|---|---|---|
+| `~/.cac/agents/<名称>.md` | 用户级 | 所有项目可用 |
+| `<工作目录>/.cac/agents/<名称>.md` | 项目级 | 可以提交到版本库 |
+
+### 4.1 字段与解析规则
+
+| 字段 | 接受的写法 | 无效取值的处理 |
+|---|---|---|
+| `name` | 必填。1 到 64 个字符，只能包含小写字母、数字和连字符 | 类型不对时整份定义无效；缺少 `name` 的文件不是定义，会被忽略 |
+| `description` | 字符串 | 缺失或为空时使用 `name`；类型不对时整份定义无效 |
+| 系统提示 | frontmatter 之后的正文 | 为空时整份定义无效 |
+| `mode` | `subagent`、`primary`、`all` | 按未声明处理，即 `subagent` |
+| `tools` | 字符串（逗号分隔）、字符串列表，或“工具名到开关”的映射 | 按未声明处理。映射里取值为 `false` 的工具转入 `disallowedTools` |
+| `disallowedTools` | 字符串或字符串列表 | 按未声明处理 |
+| `model`、`color`、`initialPrompt` | 字符串 | 按未声明处理 |
+| `effort` | `low`、`medium`、`high`、`max`、`xhigh` 或正整数 | 按未声明处理 |
+| `maxTurns` | 正整数 | 按未声明处理 |
+| `memory` | `user`、`project`、`local` | 按未声明处理 |
+| `permissionMode` | `default`、`plan`、`acceptEdits`、`dontAsk`、`bypassPermissions`、`auto` | 按未声明处理。`bubble` 是内部模式，不能在定义里声明 |
+| `skills` | 字符串或字符串列表 | 按未声明处理 |
+| `mcpServers` | 字符串或映射组成的列表，也可以是“名称到配置”的映射 | 类型不对的条目被丢弃 |
+| `hooks` | 映射，键是事件名 | 按未声明处理 |
+| `background` | `true` 或 `false` | 按未声明处理，即 `false` |
+| `isolation` | `worktree` | 按未声明处理 |
+
+每个文件最大 64 KiB。只读取目录下直接的 `.md` 文件，子目录、其他扩展名的文件和符号链接不会被读取。
+
+## 5. 内置子代理
+
+内置子代理是进程内的常量定义，来源为 `Builtin`，只读。
+
+| 名称 | 工具范围 | 其他设置 |
+|---|---|---|
+| `general-purpose` | 不限制 | 无 |
+| `Explore` | 禁用 `Agent`、`Edit`、`Write`、`NotebookEdit`、`ExitPlanMode` | 无 |
+| `Plan` | 与 `Explore` 相同 | 无 |
+| `statusline-setup` | 只允许 `Read`、`Edit` | 无 |
+| `codeagent-guide` | 只允许 `VEDA_KNOWLEDGE_SEARCH`、`FILE_READ`、`GREP`、`GLOB`、`BASH` | 权限模式 `dontAsk` |
+| `verification` | 禁用 `Agent`、`Edit`、`Write`、`NotebookEdit` | 默认后台运行，颜色 `red`，模型 `inherit` |
+
+`general-purpose`、`Explore`、`Plan` 始终提供；`statusline-setup` 和 `codeagent-guide` 只在非 SDK 入口提供；`verification` 由配置打开，默认不提供。
+
+## 6. 当前的限制和需要对齐的事项
+
+- **内置子代理的工具名来自设计文档。** 其中 `NotebookEdit`、`VEDA_KNOWLEDGE_SEARCH`、`FILE_READ`、`GREP`、`GLOB`、`BASH` 在当前运行时并不存在。是否改成运行时实际的工具名，需要 agent-loop 侧确认。
+- **定义里声明的工具没有与运行时的工具目录比对。** 详情接口的 `resolvedTools` 只列出声明的工具，`invalidTools` 始终为空。某个工具对子代理是否可用，取决于执行时的权限和工具范围。
+- **权限模式的继承规则由 agent-loop 侧执行。** 例如父级是 `bypassPermissions` 时子代理声明的权限模式不生效，这类规则没有在定义管理里实现。
+- **内置子代理的别名没有提供。** 设计文档里的 `general`、`explore`、`plan` 等别名，需要调用方自己映射。
+- **没有把子代理清单注入模型的上下文。** 清单需要由 agent-loop 侧通过 `list()` 取得后自行提供。
+- **还没有实现的来源和作用域：** 插件来源、兼容目录（如 `.claude/agents`）、JSON 格式的定义、`local` 和 `additional` 作用域，以及市场安装 `agent.add`。

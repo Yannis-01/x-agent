@@ -9,6 +9,7 @@ use cordis_plugin_sdk::*;
 use core_contracts::*;
 use fs_contracts::*;
 use std::{
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -68,8 +69,22 @@ impl KiaFileInterceptor for Kia {
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum Fault {
+    Delete,
+    Error(FsErrorCode),
+    NoTime,
+}
+
+#[derive(Default)]
+struct MetadataFaults {
+    by_path: HashMap<PathBuf, Fault>,
+    observed: Vec<PathBuf>,
+}
+
 /// On-disk read-only FileStore: resolve, stat and read; no writes.
 pub struct DiskFs {
+    metadata_faults: Mutex<Option<MetadataFaults>>,
     pub stats: AtomicUsize,
     pub retired: AtomicBool,
     pub gate: Mutex<Option<Arc<tokio::sync::Notify>>>,
@@ -77,55 +92,117 @@ pub struct DiskFs {
 impl DiskFs {
     pub fn new() -> Self {
         Self {
+            metadata_faults: Mutex::new(None),
             stats: AtomicUsize::new(0),
             retired: AtomicBool::new(false),
             gate: Mutex::new(None),
         }
     }
-}
-struct SharedDiskFs(Arc<DiskFs>);
-impl FileStore for SharedDiskFs {
-    fn resolve<'a>(
-        &'a self,
-        path: &'a Path,
-        cwd: Option<&'a Path>,
-        signal: &'a CancellationToken,
-    ) -> FsFuture<'a, FsTarget> {
-        self.0.resolve(path, cwd, signal)
+    pub fn inject_metadata_faults(&self, faults: impl IntoIterator<Item = (PathBuf, Fault)>) {
+        *self.metadata_faults.lock().unwrap() = Some(MetadataFaults {
+            by_path: faults.into_iter().collect(),
+            observed: Vec::new(),
+        });
     }
-    fn stat<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        signal: &'a CancellationToken,
-    ) -> FsFuture<'a, Option<FsStat>> {
-        self.0.stat(target, signal)
-    }
-    fn read_text<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        signal: &'a CancellationToken,
-    ) -> FsFuture<'a, FsTextRead> {
-        self.0.read_text(target, signal)
-    }
-    fn read_bytes<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        max_bytes: u64,
-        signal: &'a CancellationToken,
-    ) -> FsFuture<'a, Vec<u8>> {
-        self.0.read_bytes(target, max_bytes, signal)
-    }
-    fn write_text<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        content: &'a str,
-        intent: FsWriteIntent,
-        signal: &'a CancellationToken,
-    ) -> FsFuture<'a, FsWriteOutcome> {
-        self.0.write_text(target, content, intent, signal)
+    pub fn observed_paths(&self) -> Vec<PathBuf> {
+        self.metadata_faults
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .observed
+            .clone()
     }
 }
 impl FileStore for DiskFs {
+    fn process_path(&self, target: &FsTarget) -> PathBuf {
+        target.key().as_path().to_owned()
+    }
+    fn process_path_from_host_path(&self, path: &Path) -> Option<PathBuf> {
+        path.is_absolute().then(|| path.to_owned())
+    }
+    fn file_url(&self, target: &FsTarget) -> Result<Url, FsError> {
+        Url::from_file_path(self.process_path(target))
+            .map_err(|_| FsError::new(FsErrorCode::IoError, "invalid file URL"))
+    }
+    fn contains(&self, parent: &FsTarget, child: &FsTarget) -> bool {
+        child.key().as_path().starts_with(parent.key().as_path())
+    }
+    fn lstat<'a>(
+        &'a self,
+        _path: &'a Path,
+        _cwd: Option<&'a Path>,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, Option<FsPathStat>> {
+        panic!("unexpected lstat call in DiskFs fixture")
+    }
+    fn list_dir<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, Vec<FsDirEntry>> {
+        panic!("unexpected list_dir call in DiskFs fixture")
+    }
+    fn read_byte_range<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _offset: u64,
+        _length: u64,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, Vec<u8>> {
+        panic!("unexpected read_byte_range call in DiskFs fixture")
+    }
+    fn stream_text<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsTextStream> {
+        panic!("unexpected stream_text call in DiskFs fixture")
+    }
+    fn edit_text<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _edit: &'a FsEditRequest,
+        _guard: FsMutationGuard,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsEditOutcome> {
+        panic!("unexpected edit_text call in DiskFs fixture")
+    }
+    fn patch_text<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _hunks: &'a [FsPatchHunk],
+        _guard: FsMutationGuard,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsEditOutcome> {
+        panic!("unexpected patch_text call in DiskFs fixture")
+    }
+    fn delete_file<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _guard: FsMutationGuard,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsDeleteOutcome> {
+        panic!("unexpected delete_file call in DiskFs fixture")
+    }
+    fn move_file<'a>(
+        &'a self,
+        _src: &'a FsTarget,
+        _dst: &'a FsTarget,
+        _options: &'a FsMoveOptions,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsMoveOutcome> {
+        panic!("unexpected move_file call in DiskFs fixture")
+    }
+    fn watch<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _changed: FsWatchCallback,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsWatchHandle> {
+        panic!("unexpected watch call in DiskFs fixture")
+    }
+
     fn resolve<'a>(
         &'a self,
         path: &'a Path,
@@ -159,6 +236,22 @@ impl FileStore for DiskFs {
             if signal.is_cancelled() {
                 return Err(FsError::new(FsErrorCode::Aborted, "cancelled"));
             }
+            let fault = self
+                .metadata_faults
+                .lock()
+                .unwrap()
+                .as_mut()
+                .and_then(|state| {
+                    state.observed.push(target.display_path().to_owned());
+                    state.by_path.get(target.display_path()).copied()
+                });
+            match fault {
+                Some(Fault::Delete) => std::fs::remove_file(target.display_path()).unwrap(),
+                Some(Fault::Error(code)) => {
+                    return Err(FsError::new(code, "injected metadata error"));
+                }
+                _ => {}
+            }
             let metadata = match std::fs::metadata(target.display_path()) {
                 Ok(metadata) => metadata,
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -174,7 +267,11 @@ impl FileStore for DiskFs {
                     FsEntryType::File
                 },
                 size: metadata.len(),
-                modified: metadata.modified().ok(),
+                modified: if matches!(fault, Some(Fault::NoTime)) {
+                    None
+                } else {
+                    metadata.modified().ok()
+                },
             }))
         })
     }
@@ -281,9 +378,7 @@ impl Plugin for ProvideFs {
         context: PluginRunContext,
         input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        context.provide(Arc::new(FileSystemService::new(SharedDiskFs(
-            input.clone(),
-        ))))?;
+        context.provide(Arc::new(FileSystemService::from_shared(input.clone())))?;
         Ok(())
     }
 }

@@ -49,6 +49,7 @@ use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionServic
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
+use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
@@ -70,6 +71,7 @@ use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
 use std::{io, path::Path, sync::Arc};
+use subagent_management_contracts::SubagentCatalogService;
 
 mod file_system;
 mod storage;
@@ -195,6 +197,22 @@ pub(super) async fn mount(
         .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
         .await?;
     state.bind_commands(commands);
+    // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
+    // 当前工作目录；解析不出时只停用项目级来源。
+    let subagent_config = match std::env::current_dir() {
+        Ok(cwd) => SubagentConfig::for_cwd(&cwd),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "current directory unavailable; project-level subagent definitions are disabled"
+            );
+            SubagentConfig::without_project_root()
+        }
+    };
+    let subagents = runtime
+        .mount_service::<_, SubagentCatalogService>(SubagentManagementPlugin, subagent_config)
+        .await?;
+    state.bind_subagents(subagents);
     // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
     // `Skill` 工具和上下文注入。
     let assembly =
@@ -518,6 +536,7 @@ pub(super) async fn retire(
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
         // 目录手里的 RAII 句柄就无处注销。
+        SubagentCatalogService::NAME,
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,

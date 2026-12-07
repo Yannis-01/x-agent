@@ -42,6 +42,8 @@ async fn read_normalizes_and_returns_numbered_lines() {
     let f = Fixture::new().await;
     let path = f.main.join("text.txt");
     f.fs.insert(&path, "\u{feff}one\r\n二\r\nlast");
+    f.fs.stream_chunk_bytes
+        .store(3, std::sync::atomic::Ordering::SeqCst);
     let config = mount_read(
         &f,
         ReadUtf8Options::new(
@@ -221,5 +223,51 @@ async fn a_same_name_shadow_cannot_borrow_the_read_policy() {
     assert_eq!(out.content, "shadow");
     assert_eq!(f.kia.calls.load(Ordering::SeqCst), 0);
     f.service.unregister(&shadow).unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_changed_file_never_returns_a_page_even_at_an_early_limit() {
+    use futures_util::{StreamExt, stream};
+    let f = Fixture::new().await;
+    let path = f.main.join("changing.txt");
+    let config = mount_read(
+        &f,
+        ReadUtf8Options::new(
+            f.main.clone(),
+            ReadPathGrants::new(vec![f.main.clone()], vec![]).unwrap(),
+        ),
+    )
+    .await;
+    let _owner = f.context.plugin(ReadUtf8Plugin, config).await.unwrap();
+    for (limit, second) in [
+        (10_u32, "new tail".to_owned()),
+        (1, "new line".to_owned()),
+        (10, "x".repeat(READ_BYTE_LIMIT)),
+    ] {
+        f.fs.insert(&path, "old\nold tail");
+        let writer = f.fs.clone();
+        let modified = path.clone();
+        let chunks =
+            stream::iter(["old\n".to_owned(), second])
+                .enumerate()
+                .map(move |(i, chunk)| {
+                    if i == 1 {
+                        writer.insert(&modified, "new\nnew tail");
+                    }
+                    Ok(chunk)
+                });
+        *f.fs.next_text_stream.lock().unwrap() = Some(Box::pin(chunks));
+        let invocation = f
+            .invoke(call(
+                READ_TOOL_NAME,
+                json!({"file_path":path,"limit":limit}),
+            ))
+            .await;
+        let output = result(&invocation);
+        assert!(output.is_error);
+        assert_eq!(output.content, "File changed while being read; retry Read");
+        assert_eq!(output.structured.as_ref().unwrap()["lines_read"], 0_u32);
+    }
     f.close().await;
 }

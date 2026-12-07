@@ -374,6 +374,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "subagent_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/subagent-management",
+        crate_name: Some("codeagent_plugin_subagent_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "mcp",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/mcp",
