@@ -367,6 +367,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_deferred_discovery",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
+        crate_name: Some("codeagent_plugin_tool_deferred_discovery"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "tool_task",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/tool-task",

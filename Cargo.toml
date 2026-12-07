@@ -42,6 +42,7 @@ members = [
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
     "crates/core/plugins/task-jobs",
+    "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
