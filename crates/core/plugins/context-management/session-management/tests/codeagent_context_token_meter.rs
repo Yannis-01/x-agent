@@ -652,6 +652,66 @@ fn analyze_context_attributes_blocks_to_their_owner() {
 // —— 模型窗口 ——
 
 #[test]
+fn breakdown_by_type_splits_tools_and_attachment_types() {
+    let mut call = text_message("call", MessageRole::Assistant, "");
+    call.content = vec![MessageBlock::ToolUse {
+        id: ToolUseId("tool-1".into()),
+        name: "Read".into(),
+        input: serde_json::json!({"file_path": "a.txt"}),
+    }];
+    let mut other_call = text_message("call-2", MessageRole::Assistant, "");
+    other_call.content = vec![MessageBlock::ToolUse {
+        id: ToolUseId("tool-2".into()),
+        name: "Bash".into(),
+        input: serde_json::json!({"command": "ls"}),
+    }];
+    let mut result = text_message("result", MessageRole::Tool, "");
+    result.content = vec![MessageBlock::ToolResult {
+        tool_use_id: ToolUseId("tool-1".into()),
+        content: serde_json::json!("r".repeat(400)),
+        is_error: false,
+    }];
+    let mut file_attachment = text_message("attachment-1", MessageRole::User, "");
+    file_attachment.kind = MessageKind::Attachment;
+    file_attachment.content = vec![MessageBlock::Attachment(serde_json::json!({
+        "type": "file",
+        "content": "a".repeat(400),
+    }))];
+    let mut image_attachment = text_message("attachment-2", MessageRole::User, "");
+    image_attachment.kind = MessageKind::Attachment;
+    image_attachment.content = vec![MessageBlock::Attachment(serde_json::json!({
+        "type": "image",
+        "content": "b".repeat(400),
+    }))];
+    let messages = [call, other_call, result, file_attachment, image_attachment];
+
+    let breakdown = fallback_meter().breakdown_by_type(&glm(), &messages);
+    // 工具按名拆分：调用与结果各自累计，未出现结果的工具结果为 0。
+    let names: Vec<&str> = breakdown
+        .tool_calls
+        .iter()
+        .map(|item| item.name.as_str())
+        .collect();
+    assert_eq!(names, ["Bash", "Read"]);
+    let read = &breakdown.tool_calls[1];
+    assert_eq!(read.name, "Read");
+    assert!(read.call_tokens > 0);
+    assert_eq!(read.result_tokens, 100);
+    let bash = &breakdown.tool_calls[0];
+    assert!(bash.call_tokens > 0);
+    assert_eq!(bash.result_tokens, 0);
+    // 附件按类型拆 token：文本类附件按内容计，图片走保守常量。
+    let attachments: Vec<(&str, u64)> = breakdown
+        .attachments
+        .iter()
+        .map(|item| (item.name.as_str(), item.tokens))
+        .collect();
+    assert_eq!(attachments[0], ("file", 100));
+    assert_eq!(attachments[1].0, "image");
+    assert!(attachments[1].1 > 0);
+}
+
+#[test]
 fn context_window_is_model_aware() {
     let meter = fallback_meter();
     let session = session();

@@ -1554,6 +1554,7 @@ dependencies = [
  "http-body-util",
  "identity-and-credentials-contracts",
  "model-access-contracts",
+ "model-selection-contracts",
  "model-selection-storage",
  "rusqlite",
  "rustc-hash",

@@ -22,11 +22,11 @@ use context_management_contracts::transcript::{
     EntryInput, EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::codec::{InitInfo, Projected, init_entry, project};
+use super::codec::{InitInfo, Projected, init_entry, op_entry, project};
 use super::ids::{APP_VERSION, generate_session_id};
-use super::message_api::{boundary_entry, init_anchor, live_entry, lock_target};
+use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
 use super::registry::SessionEntry;
 use super::session::{Session, map_session_error};
@@ -461,6 +461,7 @@ impl Session {
     /// 3. 持久化一条回退边界，锚在 init 条目上（没有 init 时无锚、开启新链）；禁用持久化时跳过，
     ///    失败 → `Write(..)`，视图不变；
     /// 4. 清空视图，修订 +1，返回会话信息。
+    ///
     /// Delete a session: close it, delete its metadata, then delete its transcript.
     /// A missing session is `NotFound`.
     ///
@@ -510,11 +511,10 @@ impl Session {
             .map_err(ResetMessagesError)?;
         // 2 等写锁后重新查表。
         let _serialized = write_lock.lock().await;
-        let (init_uuid, created_at_ms, directory, parent_id) = self
+        let (created_at_ms, directory, parent_id) = self
             .read_entry(session_id, |entry| {
                 let entry = live_entry(entry, &write_lock)?;
                 Ok((
-                    entry.init_uuid.clone(),
                     entry.created_at_ms,
                     entry.context.cwd.clone(),
                     entry.context.parent_session_id.clone(),
@@ -522,10 +522,10 @@ impl Session {
             })
             .map_err(ResetMessagesError)?
             .map_err(ResetMessagesError)?;
-        // 3 `updated` 与边界的写入戳出自同一次时钟读数。
+        // 3 `updated` 与清空操作的写入戳出自同一次时钟读数。
         let (updated_at_ms, now) = self.now();
-        let boundary = boundary_entry(&directory, init_anchor(init_uuid.as_deref()), &now);
-        self.persist(session_id, vec![boundary], disable_persistence)
+        let clear = op_entry(json!({"kind": "rewind"}), &directory, &now);
+        self.persist(session_id, vec![clear], disable_persistence)
             .await
             .map_err(|failure| ResetMessagesError(failure.error))?;
         // 4
