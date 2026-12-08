@@ -264,7 +264,7 @@ fn message_count(entry: &EntryValue) -> u64 {
             .and_then(|op| op.get("with"))
             .and_then(Value::as_array)
             .map_or(0, |with| with.len() as u64),
-        Some(RecordKind::Format) | Some(RecordKind::Metadata) | None => 0,
+        Some(RecordKind::Format | RecordKind::Branch | RecordKind::Metadata) | None => 0,
     }
 }
 

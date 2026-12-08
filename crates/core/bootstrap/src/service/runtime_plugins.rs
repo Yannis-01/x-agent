@@ -41,7 +41,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_llm::Compact
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session::{
+    SessionDirectoryLookup, SessionPlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
@@ -366,6 +368,7 @@ pub(super) async fn mount_permissions(
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+    use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
         ExplainPermissionService, PermissionApprovalService,
     };
@@ -392,7 +395,10 @@ pub(super) async fn mount_permissions(
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
         )
         .await?;
-    // 审批插件只有在能读取配置时才发布风险解释服务。
+    // 解释组件自己声明审批、配置和模型依赖；它的重建不影响审批请求。
+    runtime
+        .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
+        .await?;
     let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
     state.bind_permission_explainer(explainer);
@@ -444,6 +450,12 @@ pub(super) async fn mount_context(
         )
         .await?;
     state.bind_session_service(session_service);
+    state.session_directories = Some(
+        runtime
+            .context()
+            .get::<SessionDirectoryLookup>()
+            .map_err(io::Error::other)?,
+    );
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())

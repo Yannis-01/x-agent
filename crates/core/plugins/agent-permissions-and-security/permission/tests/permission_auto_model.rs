@@ -1,18 +1,23 @@
 //! auto 模式通过真实的模型服务插件判断操作是否安全：
 //! 权限插件挂载时探测模型服务，判断时经 Cordis 服务槽调用模型。
 pub mod support;
+use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_cac_llm::{LlmRuntimePlugin, model_catalog};
 use codeagent_plugin_model_access::ModelProviderPlugin;
 use codeagent_plugin_permission::PermissionEvaluatePlugin;
 use codeagent_plugin_permission::contracts::permission::{
     FrozenToolCall, PermissionDecision, PermissionError,
 };
-use cordis_plugin_sdk::{Context, FiberHandle, FiberState, PreparedPlugin};
+use cordis_plugin_sdk::{
+    Context, FiberHandle, FiberState, PluginRunContext, PreparedPlugin, sdk::FunctionPlugin,
+};
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
     ModelAction, ModelAdapter, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo,
-    ModelRef, ModelReply, ModelUsage,
+    ModelRef, ModelReply, ModelRole, ModelRouteScope, ModelUsage,
 };
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
+use model_selection_contracts::services::ModelSelector;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 use support::permission_evaluate::{evaluate_request, request, runtime, set_mode};
@@ -159,6 +164,113 @@ async fn mount_permission(root: &Context) -> FiberHandle {
         .unwrap()
 }
 
+/// 记录角色查询并返回指定模型的模型选择服务替身。
+#[derive(Clone)]
+struct FakeSelection {
+    model: ModelRef,
+    queries: Arc<Mutex<Vec<(ModelRole, Option<String>)>>>,
+}
+
+impl ModelSelectionBackend for FakeSelection {
+    fn current(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<SessionModelChoice, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn select_for_session(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+        _: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn restore_default(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn resolve_role(
+        &self,
+        role: ModelRole,
+        session_id: Option<&str>,
+        _: Option<TurnAdmissionScope<'_>>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        self.queries
+            .lock()
+            .unwrap()
+            .push((role, session_id.map(str::to_owned)));
+        Ok(self.model.clone())
+    }
+
+    fn default_preference(
+        &self,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn set_default(
+        &self,
+        _: TurnAdmissionScope<'_>,
+        _: Option<&ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn initial_model(&self, _: TurnAdmissionScope<'_>) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn initial_model_for(
+        &self,
+        _: TurnAdmissionScope<'_>,
+        _: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+}
+
+/// 发布模型选择服务的测试插件，返回它记录的角色查询。
+async fn mount_selection(
+    root: &Context,
+    provider_id: &str,
+    model_id: &str,
+) -> Arc<Mutex<Vec<(ModelRole, Option<String>)>>> {
+    let selection = FakeSelection {
+        model: ModelRef {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+        },
+        queries: Arc::new(Mutex::new(Vec::new())),
+    };
+    let queries = selection.queries.clone();
+    root.spawn(
+        PreparedPlugin::prepare(
+            FunctionPlugin::new(
+                "test-model-selection",
+                move |ctx: PluginRunContext, selection: Arc<FakeSelection>| async move {
+                    ctx.provide(Arc::new(ModelSelector::new((*selection).clone())))
+                        .map_err(std::io::Error::other)
+                        .map(|_| ())
+                },
+            ),
+            selection,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    queries
+}
+
 /// 模型服务出现或消失后 Cordis 会重启依赖它的权限插件；等它重新变为 Active。
 async fn settle(permission: &FiberHandle) {
     for _ in 0..100 {
@@ -181,6 +293,7 @@ async fn auto_mode_decides_by_the_mounted_model_service() {
         root.get::<model_access_contracts::services::LlmRuntime>()
             .is_err()
     );
+    mount_selection(&root, "scripted", "classifier").await;
     mount_permission(&root).await;
 
     assert_eq!(code(&decide(&root).await), "allow");
@@ -227,6 +340,7 @@ async fn auto_mode_reports_model_failures() {
         Ok("完全看不懂"),
     ]);
     mount_model(&root, provider.clone()).await;
+    mount_selection(&root, "scripted", "classifier").await;
     mount_permission(&root).await;
 
     assert_eq!(code(&decide(&root).await), "error");
@@ -288,6 +402,7 @@ async fn auto_mode_without_llm_runtime_denies_writes() {
 async fn auto_mode_uses_a_model_service_mounted_later() {
     let runtime = runtime();
     let root = runtime.context();
+    mount_selection(&root, "scripted", "classifier").await;
     let permission = mount_permission(&root).await;
     let provider = ScriptedProvider::new(&[ALLOW]);
     mount_model(&root, provider.clone()).await;
@@ -304,6 +419,7 @@ async fn auto_mode_follows_model_service_replacements() {
     let root = runtime.context();
     let first = ScriptedProvider::new(&[ALLOW]);
     let model = mount_model(&root, first.clone()).await;
+    mount_selection(&root, "scripted", "classifier").await;
     let permission = mount_permission(&root).await;
     assert_eq!(code(&decide(&root).await), "allow");
 
@@ -406,7 +522,7 @@ async fn fake_model_server(reply: &'static str) -> (std::net::SocketAddr, Arc<Mu
 async fn mount_catalog_models(root: &Context, upstream: std::net::SocketAddr) {
     use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
     use codeagent_plugin_model_providers::LoopbackModelProvider;
-    let route = LoopbackModelProvider::new(upstream, "model-a", None).unwrap();
+    let route = codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-a", None).unwrap();
     let config = CatalogConfig {
         default: core_contracts::ModelRef {
             provider_id: "first".into(),
@@ -425,6 +541,7 @@ async fn mount_catalog_models(root: &Context, upstream: std::net::SocketAddr) {
     root.spawn(PreparedPlugin::prepare(LlmRuntimePlugin, ()).unwrap())
         .await
         .unwrap();
+    mount_selection(root, "first", "model-a").await;
     mount_permission(root).await;
 }
 
@@ -453,4 +570,57 @@ async fn auto_mode_uses_the_default_model_of_the_model_catalog() {
         );
         assert!(requests[0].contains("cargo build"), "{}", requests[0]);
     }
+}
+
+/// SDV for the small model used by the auto classifier.
+/// # Brief
+/// The auto classifier asks the selection service for the Small role with the session of the
+/// evaluated call and sends the returned model to the model runtime instead of the default model.
+#[tokio::test]
+async fn sdv_auto_classifier_uses_the_resolved_small_model() {
+    let (upstream, requests) = fake_model_server(r#""{\"decision\":\"allow\"}""#).await;
+    let runtime = runtime();
+    let root = runtime.context();
+    let route = codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-small", None).unwrap();
+    let default_route = codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-a", None).unwrap();
+    let config = codeagent_plugin_cac_llm::CatalogConfig {
+        default: ModelRef {
+            provider_id: "first".into(),
+            model_id: "model-a".into(),
+        },
+        providers: [codeagent_plugin_cac_llm::ProviderRegistration {
+            id: "first".into(),
+            name: "first".into(),
+            models: [
+                ("model-a".into(), default_route),
+                ("model-small".into(), route),
+            ]
+            .into(),
+        }]
+        .into(),
+    };
+    root.spawn(
+        PreparedPlugin::prepare(codeagent_plugin_cac_llm::CatalogPlugin::default(), config)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+    root.spawn(PreparedPlugin::prepare(LlmRuntimePlugin, ()).unwrap())
+        .await
+        .unwrap();
+    let queries = mount_selection(&root, "first", "model-small").await;
+    mount_permission(&root).await;
+
+    let decision = decide(&root).await;
+    assert_eq!(code(&decision), "allow");
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert!(
+        requests[0].contains(r#""model":"model-small""#),
+        "{requests:?}"
+    );
+    assert_eq!(
+        queries.lock().unwrap().as_slice(),
+        [(ModelRole::Small, Some(crate::support::permission_evaluate::scope().session))]
+    );
 }

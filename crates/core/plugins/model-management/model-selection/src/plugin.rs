@@ -307,9 +307,10 @@ impl ModelSelectionBackend for Selection {
         &self,
         role: ModelRole,
         session_id: Option<&str>,
-        scope: TurnAdmissionScope<'_>,
+        scope: Option<TurnAdmissionScope<'_>>,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.require_active()?;
+        let scope = scope.unwrap_or(TurnAdmissionScope::Launcher);
         let (routes, stored) = match (session_id, scope) {
             (Some(session), _) => (
                 Some(self.config.store.session_scope(session, scope)?),

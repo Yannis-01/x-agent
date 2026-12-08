@@ -1502,6 +1502,7 @@ fn context_event_mappings(
         SessionCompletedEvent, SessionErrorEvent, SessionIdleEvent, SessionStateChangedEvent,
         SessionStatusEvent,
     };
+    use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
@@ -1970,6 +1971,41 @@ fn context_event_mappings(
         )
         .into()
     };
+    // 上下文用量：`context/usage` 只在轮次结束时发布，不设节流；按 core-wire 的
+    // `session.updated` 通知发出，`info` 只带会话 ID 与 `tokens`。
+    let context_usage = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<ContextUsageEvent>::new(
+            "context_usage",
+            None,
+            move |payload: &ContextUsage| {
+                // `SessionTokens` 没有独立的估算字段：缓存合并值放在 `read`，估算总量放在
+                // `contextWindow`。
+                Some(Notification {
+                    event_type: "session.updated",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(directory(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionID": payload.session_id.as_str(),
+                        "info": {
+                            "id": payload.session_id.as_str(),
+                            "tokens": {
+                                "input": payload.input_usage as f64,
+                                "output": payload.output_usage as f64,
+                                "cache": { "read": payload.cache_usage as f64 },
+                                "contextWindow": payload.estimate_total_usage as f64,
+                            },
+                        },
+                    }),
+                })
+            },
+        )
+        .into()
+    };
     let compaction_started = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
@@ -2145,6 +2181,7 @@ fn context_event_mappings(
         completed,
         failed,
         status,
+        context_usage,
         compaction_started,
         compaction_delta,
         compaction_ended,

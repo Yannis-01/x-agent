@@ -66,11 +66,12 @@ fn discovered_model_settings_apply_and_change_the_publication_snapshot() {
         .to_string();
         CustomSettings::parse(Some(settings.as_bytes()), None)
             .unwrap()
-            .prepare_models(
-                |_, url, key| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+            .prepare_models_with_request_options(
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
                 |_| unreachable!("fixture uses a plaintext key"),
                 false,
                 true,
+                |profile| profile == "openai-chat",
             )
             .unwrap()
             .unwrap()
@@ -405,11 +406,12 @@ async fn project_catalogs_isolate_defaults_for_the_same_provider_and_credential(
         .to_string();
         CustomSettings::parse(Some(settings.as_bytes()), None)
             .unwrap()
-            .prepare_models(
-                |_, url, key| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+            .prepare_models_with_request_options(
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
                 |_| unreachable!("fixture uses a plaintext credential"),
                 false,
                 true,
+                |profile| profile == "openai-chat",
             )
             .unwrap()
             .unwrap()

@@ -162,21 +162,7 @@ pub struct DeclaredCandidates {
     pub legacy_provider_ids: BTreeSet<String>,
 }
 
-/// Build an address- and credential-free projection of one Settings layer.
-pub fn declared_candidates(
-    document: &Document,
-    valid_base_url: impl Fn(&str) -> bool,
-    has_environment_credential: impl Fn(&str) -> bool,
-) -> Result<DeclaredCandidates, StoreError> {
-    declared_candidates_with_profiles(
-        document,
-        valid_base_url,
-        has_environment_credential,
-        |profile| matches!(profile, "openai-chat" | "openai-responses"),
-    )
-}
-
-/// Build the projection using the host's codec registry for profile availability.
+/// Build an address- and credential-free projection using the host's codec registry.
 pub fn declared_candidates_with_profiles(
     document: &Document,
     valid_base_url: impl Fn(&str) -> bool,

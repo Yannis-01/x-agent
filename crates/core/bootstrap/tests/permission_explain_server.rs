@@ -1,5 +1,8 @@
-//! 完整启动服务端验证审批风险解释接口：解释功能在配置里打开、模型在审批插件启动后才挂载时，接口由解释服务应答。
-use axum::{Json, Router, extract::State, http::HeaderMap, routing::post};
+//! 完整启动服务端验证审批风险解释接口：功能开关、鉴权、版本和不存在的审批请求。
+//!
+//! 真实审批请求上的解释成功与组件生命周期在审批插件的 `tests/plugin/permission_explanation.rs`
+//! 中验证：那里用真实的审批服务创建请求，再通过真实解释组件调用模型。
+use axum::{Router, routing::post};
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use core_bootstrap::LocalService;
@@ -18,51 +21,41 @@ use tokio::{
 };
 
 const AUTH: &str = "local-permission-explain-server-test";
-const SESSION: &str = "2b3c4d5e-6f7a-8b9c-0d1e-2f3a4b5c6d7e";
 const DEADLINE: Duration = Duration::from_secs(20);
+const EXPLAIN: &str = "/api/v2/permission/missing/explain";
 
-/// 本机的假模型服务：记下每个请求，回复一句话。解释接口对存在的请求会调用它。
-#[derive(Clone, Default)]
-struct Upstream {
-    requests: Arc<Mutex<Vec<String>>>,
-}
+/// 配置目录通过进程环境变量传入，同一测试二进制内的用例串行执行。
+static SERIAL: Mutex<()> = Mutex::new(());
 
-async fn complete(
-    State(upstream): State<Upstream>,
-    _: HeaderMap,
-    Json(request): Json<Value>,
-) -> Json<Value> {
-    upstream.requests.lock().unwrap().push(request.to_string());
-    Json(json!({
-        "choices": [{"message": {"role": "assistant", "content": "ack"}, "finish_reason": "stop"}],
-        "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
-    }))
-}
-
-async fn start_upstream() -> (SocketAddr, Upstream) {
+/// 本机的模型服务：只记录请求，本文件的用例都不应该请求到它。
+async fn start_upstream() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let upstream = Upstream::default();
-    let router = Router::new()
-        .route("/v1/chat/completions", post(complete))
-        .with_state(upstream.clone());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recorded = requests.clone();
+    let router = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let recorded = recorded.clone();
+            async move {
+                recorded.lock().unwrap().push("model request".to_owned());
+                "unexpected model request"
+            }
+        }),
+    );
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
-    (address, upstream)
+    (address, requests)
 }
 
-/// 发送一次请求；`body` 为 `None` 时不带请求体。返回状态码和 JSON 正文。
-async fn request(
-    address: SocketAddr,
-    method: &str,
-    path: &str,
-    body: Option<&str>,
-) -> (u16, Value) {
+/// 发送一次请求；`auth` 为 `None` 时不带凭据。
+async fn request(address: SocketAddr, path: &str, auth: Option<&str>) -> (u16, Value) {
     timeout(DEADLINE, async {
         let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
+        let authorization = auth.map_or_else(String::new, |token| {
+            format!("Authorization: Bearer {token}\r\n")
+        });
         let message = format!(
-            "{method} {path} HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {AUTH}\r\nContent-Type: application/json\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}",
-            body.map_or(0, str::len),
-            body.unwrap_or_default()
+            "GET {path} HTTP/1.1\r\nHost: {address}\r\n{authorization}Connection: close\r\n\r\n"
         );
         stream.write_all(message.as_bytes()).await.unwrap();
         let mut response = Vec::new();
@@ -77,22 +70,6 @@ async fn request(
     .unwrap()
 }
 
-/// 通过 SDK 接口建立会话；服务尚未就绪时重试。
-async fn create_session(address: SocketAddr) {
-    timeout(DEADLINE, async {
-        loop {
-            let body = json!({"sessionId": SESSION}).to_string();
-            let (status, _) = request(address, "POST", "/api/v1/session", Some(&body)).await;
-            if status == 200 {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await
-    .expect("the server did not accept a session");
-}
-
 /// 已启动的服务端。
 struct Running {
     address: SocketAddr,
@@ -100,16 +77,12 @@ struct Running {
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
-/// 启动服务端：解释功能在配置文件里打开，模型通过启动参数配置。
-async fn start(directory: &std::path::Path, upstream: SocketAddr) -> Running {
+/// 启动服务端：`settings` 是配置文件的完整内容，模型指向可控的本机地址。
+async fn start(directory: &std::path::Path, upstream: SocketAddr, settings: &str) -> Running {
     let config_dir = directory.join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
-    std::fs::write(
-        config_dir.join("settings.json"),
-        r#"{"permissions":{"permissionExplainerEnabled":true}}"#,
-    )
-    .unwrap();
-    // SAFETY: 本测试文件独占一个进程，在启动服务端之前设置配置目录。
+    std::fs::write(config_dir.join("settings.json"), settings).unwrap();
+    // SAFETY: 本测试文件独占一个进程，且用例串行执行；在启动服务端之前设置配置目录。
     unsafe { std::env::set_var("CODEAGENT3_CONFIG_DIR", &config_dir) };
 
     let service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
@@ -156,34 +129,64 @@ async fn stop(running: Running) {
 
 /// SDV for the explain route on a fully started server.
 /// # Brief
-/// With the feature enabled in the settings file and the model mounted after the approval plugin
-/// started, `GET /api/v2/permission/{requestID}/explain` is answered by the explainer: an unknown
-/// request yields the SDK failure result without calling the model, and the v1 prefix has no such
-/// route.
+/// With the feature enabled in the top level of the settings file, an unknown request reports the
+/// fixed request_not_found reason without calling the model. The v2 route requires the bearer
+/// token and the v1 prefix has no such route.
 #[tokio::test]
-async fn sdv_explain_route_answers_on_a_started_server() {
+async fn sdv_server_explain_auth_and_version() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let directory = tempfile::tempdir().unwrap();
-    let (upstream_address, upstream) = start_upstream().await;
-    let running = start(directory.path(), upstream_address).await;
-    create_session(running.address).await;
+    let (upstream_address, requests) = start_upstream().await;
+    let running = start(
+        directory.path(),
+        upstream_address,
+        r#"{"permissionExplainerEnabled":true}"#,
+    )
+    .await;
     let address = running.address;
 
-    // 模型在审批插件启动之后才挂载，解释服务仍然可用：接口返回 SDK 的结果，而不是服务不可用。
-    let (status, body) = request(address, "GET", "/api/v2/permission/missing/explain", None).await;
+    let (status, body) = request(address, EXPLAIN, Some(AUTH)).await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body["success"], false, "{body}");
-    assert!(body.get("explanation").is_none(), "{body}");
-    assert!(body["error"].is_string(), "{body}");
-
-    // 请求不存在时不会调用模型。
-    assert!(
-        upstream.requests.lock().unwrap().is_empty(),
-        "the model was called for an unknown request"
+    assert_eq!(
+        body,
+        json!({"success": false, "error": "permission.explain.request_not_found"}),
+        "{body}"
     );
-
-    // SDK 只在 v2 定义了这个接口。
-    let (status, body) = request(address, "GET", "/api/v1/permission/missing/explain", None).await;
-    assert_eq!(status, 404, "{body}");
-
+    let (status, _) = request(address, EXPLAIN, None).await;
+    assert_eq!(status, 401);
+    let (status, _) = request(address, "/api/v1/permission/missing/explain", Some(AUTH)).await;
+    assert_eq!(status, 404);
+    assert!(requests.lock().unwrap().is_empty());
     stop(running).await;
+}
+
+/// SDV for the feature switch on a started server.
+/// # Brief
+/// A missing switch, a false switch, and a switch nested under permissions all leave the feature
+/// off: the route reports the fixed disabled reason and never calls the model.
+#[tokio::test]
+async fn sdv_server_explain_disabled_never_calls_model() {
+    let _serial = SERIAL
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    for settings in [
+        "{}",
+        r#"{"permissionExplainerEnabled":false}"#,
+        r#"{"permissions":{"permissionExplainerEnabled":true}}"#,
+    ] {
+        let directory = tempfile::tempdir().unwrap();
+        let (upstream_address, requests) = start_upstream().await;
+        let running = start(directory.path(), upstream_address, settings).await;
+        let (status, body) = request(running.address, EXPLAIN, Some(AUTH)).await;
+        assert_eq!(status, 200, "{body}");
+        assert_eq!(
+            body,
+            json!({"success": false, "error": "permission.explain.disabled"}),
+            "settings: {settings}"
+        );
+        assert!(requests.lock().unwrap().is_empty(), "settings: {settings}");
+        stop(running).await;
+    }
 }

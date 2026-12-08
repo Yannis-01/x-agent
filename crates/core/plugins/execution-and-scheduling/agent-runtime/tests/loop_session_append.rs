@@ -821,3 +821,40 @@ async fn an_interruption_notice_that_exceeds_the_time_limit_is_reported() {
     let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
     assert_eq!(outline, ["User:text"], "only the user input was written");
 }
+
+/// Waterfall 监听器改写的 prompt 取代本 Run 的用户输入：会话里写入的是改写后的文本。
+#[tokio::test]
+async fn a_waterfall_listener_can_override_the_prompt() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    plugin_ctx
+        .on::<LoopLifecycleWaterfall>(Listener::around(|_, mut args: LoopLifecycleHook, next| {
+            Box::pin(async move {
+                if args.stage == LoopLifecycleStage::BeforeLoopStart {
+                    args.payload.prompt = Some(Prompt::text("rewritten by the listener"));
+                }
+                next.run(args).await
+            })
+        }))
+        .unwrap();
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let user_input = sessions
+        .appended()
+        .into_iter()
+        .find(|message| message.role == MessageRole::User)
+        .expect("the run writes its user input to the session");
+    assert!(
+        user_input.content.iter().any(
+            |block| matches!(block, MessageBlock::Text(text) if text == "rewritten by the listener")
+        ),
+        "the session must keep the rewritten prompt, got {:?}",
+        user_input.content
+    );
+}

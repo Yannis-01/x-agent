@@ -17,7 +17,8 @@ use codeagent_plugin_permission::contracts::permission_rules::{
 use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
 use codeagent_plugin_permission_approval::contracts::permission_approval::{
     ExplainPermission, ListPendingPermissionsQuery, ManagePermissionApproval, PendingPermission,
-    PermissionExplanation, PermissionRisk, ReplyChoice, ReplyPermission,
+    PermissionExplainFailure, PermissionExplainOutcome, PermissionRisk, ReplyChoice,
+    ReplyPermission,
 };
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
     ExplainPermissionService, PermissionApprovalService,
@@ -56,8 +57,6 @@ pub(crate) const REPLY_PATHS: [&str; 2] = [
 pub(crate) const RULES_PATH: &str = "/api/v2/permission/rules";
 /// 审批风险解释：`permission.explain`，只在 v2 清单里。
 pub(crate) const EXPLAIN_PATH: &str = "/api/v2/permission/{requestID}/explain";
-/// 解释没有生成时返回的原因。请求不存在、功能关闭和模型调用失败在插件里都表现为没有结果。
-pub(crate) const EXPLAIN_FAILED: &str = "permission explanation was not generated: the request does not exist, the feature is disabled, or the model call failed";
 
 /// 经当前代次的服务调用权限接口。登记了 Cordis 上下文时每次都解析当前实例：权限插件会在依赖
 /// 变化后重启，挂载时取得的实例随即退役，新的审批请求登记在新的实例里。没有登记上下文时（测试）
@@ -66,7 +65,10 @@ macro_rules! permission_call {
     ($state:expr, $fallback:expr, $service:ty, |$current:ident| $body:expr) => {
         match $state.permission_context() {
             Some(context) => match context.get::<$service>() {
-                Ok(current) => match current.call_async(move |$current, _| async move { $body }).await {
+                Ok(current) => match current
+                    .call_async(move |$current, _| async move { $body })
+                    .await
+                {
                     Ok(result) => result,
                     Err(_) => return unavailable(),
                 },
@@ -244,26 +246,31 @@ pub(crate) async fn explain_permission(
     let Some(service) = state.permission_explainer() else {
         return unavailable();
     };
-    // 插件把请求不存在、功能关闭和模型调用失败都作为没有生成解释返回；返回错误时同样按未生成处理。
-    let explanation = permission_call!(state, service, Explainer, |explainer| {
+    // 解释服务给出没有生成的原因；服务调用本身失败时按内部错误返回，不丢失失败阶段。
+    let outcome = permission_call!(state, service, Explainer, |explainer| {
         explainer.explain_permission(&path.request_id).await
     })
-    .unwrap_or(None);
-    explain_response(explanation).into_response()
+    .unwrap_or(PermissionExplainOutcome::Unavailable(
+        PermissionExplainFailure::Internal,
+    ));
+    explain_response(outcome).into_response()
 }
 
-/// 把插件的解释结果转成 SDK 定义的响应。
+/// 把插件的解释结果转成 SDK 定义的响应；没有生成解释时 error 是固定的原因字符串。
 pub(crate) fn explain_response(
-    explanation: Option<PermissionExplanation>,
+    outcome: PermissionExplainOutcome,
 ) -> Json<PermissionExplainResponse> {
-    let Some(explanation) = explanation else {
-        return Json(PermissionExplainResponse {
-            success: false,
-            explanation: None,
-            error: Some(EXPLAIN_FAILED.to_owned()),
-        });
+    let outcome = match outcome {
+        PermissionExplainOutcome::Generated(explanation) => explanation,
+        PermissionExplainOutcome::Unavailable(failure) => {
+            return Json(PermissionExplainResponse {
+                success: false,
+                explanation: None,
+                error: Some(failure.code().to_owned()),
+            });
+        }
     };
-    let risk = match explanation.risk {
+    let risk = match outcome.risk {
         PermissionRisk::Low => PermissionExplainDataRisk::Low,
         PermissionRisk::Medium => PermissionExplainDataRisk::Medium,
         PermissionRisk::High => PermissionExplainDataRisk::High,
@@ -271,9 +278,9 @@ pub(crate) fn explain_response(
     Json(PermissionExplainResponse {
         success: true,
         explanation: Some(PermissionExplainData {
-            text: explanation.text,
+            text: outcome.text,
             risk,
-            risk_desc: explanation.risk_desc,
+            risk_desc: outcome.risk_desc,
         }),
         error: None,
     })

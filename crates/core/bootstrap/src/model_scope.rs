@@ -22,7 +22,26 @@ pub(crate) fn authorize_model_catalog_scope(
     let Some((scope, root)) = resolve_model_workspace(state, owner, workspace, directory)? else {
         return Ok(owner.map(|owner| ModelRouteScope::new(owner, None)));
     };
-    load_workspace_settings(state, &scope, &root).map_err(|_| ModelScopeError::Unavailable)?;
+    load_catalog_workspace(state, scope, &root)
+}
+
+pub(crate) fn authorize_launcher_session_catalog_scope(
+    state: &ServerState,
+    directory: &str,
+) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    if let Some((scope, root)) = resolve_workspace(state, None, None, Some(directory), None)? {
+        return load_catalog_workspace(state, scope, &root);
+    }
+    require_open_session_directory(state, directory)?;
+    Ok(None)
+}
+
+fn load_catalog_workspace(
+    state: &ServerState,
+    scope: ModelRouteScope,
+    root: &str,
+) -> Result<Option<ModelRouteScope>, ModelScopeError> {
+    load_workspace_settings(state, &scope, root).map_err(|_| ModelScopeError::Unavailable)?;
     Ok(Some(scope))
 }
 
@@ -32,7 +51,38 @@ pub(crate) fn resolve_model_workspace(
     workspace: Option<&str>,
     directory: Option<&str>,
 ) -> Result<Option<(ModelRouteScope, String)>, ModelScopeError> {
-    resolve_workspace(state, owner, workspace, directory, None)
+    let resolved = resolve_workspace(state, owner, workspace, directory, None)?;
+    if resolved.is_none() && (workspace.is_some() || directory.is_some()) {
+        return Err(ModelScopeError::WorkspaceNotFound);
+    }
+    Ok(resolved)
+}
+
+fn require_open_session_directory(
+    state: &ServerState,
+    directory: &str,
+) -> Result<(), ModelScopeError> {
+    let path = std::path::Path::new(directory);
+    if !path.is_absolute() {
+        return Err(ModelScopeError::WorkspaceNotFound);
+    }
+    let canonical_directory = path
+        .canonicalize()
+        .ok()
+        .filter(|path| path.is_dir())
+        .ok_or(ModelScopeError::WorkspaceNotFound)?;
+    let sessions = state
+        .session_directories
+        .as_ref()
+        .ok_or(ModelScopeError::WorkspaceNotFound)?;
+    let matches = sessions
+        .call(|sessions, _| sessions.contains(&canonical_directory))
+        .map_err(|_| ModelScopeError::Unavailable)?
+        .map_err(|_| ModelScopeError::Unavailable)?;
+    if !matches {
+        return Err(ModelScopeError::WorkspaceNotFound);
+    }
+    Ok(())
 }
 
 pub(crate) fn authorize_desktop_catalog_scope(
@@ -43,8 +93,7 @@ pub(crate) fn authorize_desktop_catalog_scope(
 ) -> Result<Option<ModelRouteScope>, ModelScopeError> {
     let resolved = resolve_workspace(state, owner, None, Some(directory), Some(desktop_directory))?;
     if let Some((scope, root)) = resolved {
-        load_workspace_settings(state, &scope, &root).map_err(|_| ModelScopeError::Unavailable)?;
-        return Ok(Some(scope));
+        return load_catalog_workspace(state, scope, &root);
     }
     // The desktop fallback applies only when the directory is unregistered for every owner.
     if owner.is_some()
@@ -83,10 +132,8 @@ fn resolve_workspace(
         .map_err(|_| ModelScopeError::Unavailable)?
     {
         ModelWorkspaceMatch::Unique(scope, root) => Ok(Some((scope, root))),
-        ModelWorkspaceMatch::Missing if desktop_directory.is_some() => Ok(None),
-        ModelWorkspaceMatch::Missing | ModelWorkspaceMatch::Ambiguous => {
-            Err(ModelScopeError::WorkspaceNotFound)
-        }
+        ModelWorkspaceMatch::Missing => Ok(None),
+        ModelWorkspaceMatch::Ambiguous => Err(ModelScopeError::WorkspaceNotFound),
     }
 }
 

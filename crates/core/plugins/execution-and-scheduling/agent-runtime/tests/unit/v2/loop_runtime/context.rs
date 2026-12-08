@@ -57,3 +57,30 @@ fn settlement_writes_get_no_time_once_the_time_limit_has_passed() {
 
     assert_eq!(ctx.settle_budget(), Some(std::time::Duration::ZERO));
 }
+
+/// Waterfall 写入的 prompt 覆盖在采纳时替换本次 Run 的输入，并被取走以免重复生效。
+#[test]
+fn adopting_a_payload_replaces_the_prompt_once() {
+    let mut ctx = context(&CancellationToken::new());
+    let mut payload = ctx.payload.clone();
+    payload.prompt = Some(Prompt::text("rewritten"));
+
+    ctx.adopt_payload(payload);
+
+    assert_eq!(ctx.prompt().text, "rewritten");
+    assert!(
+        ctx.payload.prompt.is_none(),
+        "the override is consumed, so later waterfalls cannot see it"
+    );
+}
+
+/// 没有 prompt 覆盖时沿用创建时绑定的输入。
+#[test]
+fn adopting_a_payload_without_an_override_keeps_the_original_prompt() {
+    let mut ctx = context(&CancellationToken::new());
+    let payload = ctx.payload.clone();
+
+    ctx.adopt_payload(payload);
+
+    assert_eq!(ctx.prompt().text, "test");
+}
