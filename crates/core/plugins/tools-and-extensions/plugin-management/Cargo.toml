@@ -1,0 +1,37 @@
+[package]
+name = "codeagent-plugin-plugin-management"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "plugin_management"
+logical_plugins = ["plugin_management"]
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+codeagent-extension-assets = { path = "../../../../common/extension-assets" }
+configuration-and-feature-flags-contracts = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+plugin-management-contracts = { workspace = true }
+regex-lite = "0.1"
+semver = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+skill-command-contracts = { workspace = true }
+subagent-management-contracts = { workspace = true }
+tempfile = "3"
+thiserror = "2"
+tokio = { version = "1", features = ["sync"] }
+tracing = "0.1"
+
+[dev-dependencies]
+codeagent-plugin-command-management = { path = "../command-management" }
+codeagent-plugin-configuration-and-feature-flags = { path = "../../infrastructure/configuration-and-feature-flags" }
+codeagent-plugin-skill-management = { path = "../skill-management" }
+codeagent-plugin-subagent-management = { path = "../subagent-management" }
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

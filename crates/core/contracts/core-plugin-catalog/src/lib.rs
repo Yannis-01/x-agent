@@ -380,6 +380,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_subagent_management"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "plugin_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/plugin-management",
+        crate_name: Some("codeagent_plugin_plugin_management"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[

@@ -1438,6 +1438,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-plugin-management"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "codeagent-extension-assets",
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-skill-management",
+ "codeagent-plugin-subagent-management",
+ "configuration-and-feature-flags-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "plugin-management-contracts",
+ "regex-lite",
+ "semver",
+ "serde",
+ "serde_json",
+ "skill-command-contracts",
+ "subagent-management-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-plugin-runtime-diagnostics"
 version = "0.1.0"
 dependencies = [
@@ -2076,6 +2103,7 @@ dependencies = [
  "codeagent-plugin-permission",
  "codeagent-plugin-permission-approval",
  "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-plugin-management",
  "codeagent-plugin-runtime-diagnostics",
  "codeagent-plugin-sandbox-isolation",
  "codeagent-plugin-sdk-integration",
@@ -2123,6 +2151,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "plugin-management-contracts",
  "prost",
  "ring",
  "rusqlite",
@@ -4474,6 +4503,16 @@ version = "0.1.0"
 source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#4ba4b23e97eedccfdcd9c29505777b73f8a9d2b3"
 dependencies = [
  "serde",
+ "thiserror",
+]
+
+[[package]]
+name = "plugin-management-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "serde",
+ "serde_json",
  "thiserror",
 ]
 

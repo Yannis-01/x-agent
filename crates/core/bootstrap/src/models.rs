@@ -130,6 +130,9 @@ pub struct ServerState {
     /// 子代理定义目录。只用于回答“有哪些子代理及其定义”；派发与执行不经过它。
     pub(crate) managed_subagents:
         Option<Arc<subagent_management_contracts::SubagentCatalogService>>,
+    /// 目录型 Agent 插件的管理服务：安装记录、市场、启停，以及插件携带的
+    /// 技能、命令和子代理的来源登记。
+    pub(crate) managed_plugins: Option<Arc<plugin_management_contracts::PluginManagementService>>,
     /// 上下文附件服务。上下文注入把可用资产清单登记为它的静态附件段。
     pub(crate) context_attachments:
         Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>,
@@ -202,6 +205,7 @@ impl ServerState {
             managed_skills: None,
             managed_commands: None,
             managed_subagents: None,
+            managed_plugins: None,
             context_attachments: None,
             reapprovals: Default::default(),
             transients: Default::default(),
@@ -278,6 +282,13 @@ impl ServerState {
         service: Arc<subagent_management_contracts::SubagentCatalogService>,
     ) {
         self.managed_subagents = Some(service);
+    }
+
+    pub(crate) fn bind_plugins(
+        &mut self,
+        service: Arc<plugin_management_contracts::PluginManagementService>,
+    ) {
+        self.managed_plugins = Some(service);
     }
 
     pub(crate) fn bind_context_attachments(
