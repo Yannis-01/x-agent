@@ -155,6 +155,20 @@ fn attachment(text: &str) -> Attachment {
     }
 }
 
+/// 只含一个指定块的会话消息。
+fn block_message(id: &str, role: MessageRole, block: MessageBlock) -> Message {
+    let mut message = msg(id, role);
+    message.content = vec![block];
+    message
+}
+
+/// 会话里的附件消息：用户侧的附件类别消息，只含一个附件块（与附件服务写会话时的形态一致）。
+fn attachment_block_message(id: &str, block: serde_json::Value) -> Message {
+    let mut message = block_message(id, MessageRole::User, MessageBlock::Attachment(block));
+    message.kind = MessageKind::Attachment;
+    message
+}
+
 /// 指定文本的消息：用于计量与分项分解的确定性断言。
 fn msg_with_text(id: &str, role: MessageRole, text: &str) -> Message {
     let mut message = msg(id, role);
@@ -197,30 +211,9 @@ fn system_block(text: &str) -> SystemBlock {
     }
 }
 
-/// `RequestContext.messages` 中的附件消息：用户角色，单个 `context.attachment` 扩展块。
+/// `RequestContext.messages` 中的附件消息：用户角色，附件正文作为文本带给模型。
 fn assert_adapter_attachment_message(message: &AdapterMessage, text: &str) {
-    assert_eq!(message.role, Role::User);
-    let payload = attachment_payload(message);
-    assert_eq!(payload["type"], "changed_files");
-    assert_eq!(payload["content"], text);
-}
-
-/// 取出适配器消息中的附件负载：要求恰好一个 `context.attachment` 扩展块。
-fn attachment_payload(message: &AdapterMessage) -> &serde_json::Value {
-    let MessageContent::Blocks(blocks) = &message.content else {
-        panic!("expected block content, got {:?}", message.content);
-    };
-    let [
-        ContentBlock::Extension {
-            block_type,
-            payload,
-        },
-    ] = &blocks[..]
-    else {
-        panic!("expected one extension block, got {blocks:?}");
-    };
-    assert_eq!(block_type, "context.attachment");
-    payload
+    assert_adapter_text_message(message, MessageRole::User, text);
 }
 
 /// 会话消息在 `RequestContext.messages` 中的形态：角色保留，文本块原样带出。
@@ -557,8 +550,27 @@ impl Plugin for FakeMeterPlugin {
     }
 }
 
+/// 与附件服务对未登记类型的字符串兜底一致：用户侧附件消息，
+/// 单个带 `type` 与 `content` 的附件块；非字符串负载回报无法序列化。
+fn string_attachment(attachment: &Attachment) -> Result<Message, SessionWriteError> {
+    let Some(text) = attachment.content.downcast_ref::<String>() else {
+        return Err(SessionWriteError::SerializationFailed {
+            attachment_type: attachment.r#type,
+        });
+    };
+    let kind = serde_json::to_value(attachment.r#type).unwrap_or_default();
+    let block = serde_json::json!({
+        "type": kind,
+        "content": text,
+    });
+    Ok(attachment_block_message(
+        &uuid::Uuid::new_v4().to_string(),
+        block,
+    ))
+}
+
 /// 假序列化注册表：只认非字符串负载（如 `u32`），字符串负载回报"无序列化实现"，
-/// 用来验证 context 的委派路径与字符串兜底路径。
+/// 用来验证 context 的委派路径，以及无法序列化的附件被丢弃的路径。
 struct NonStringSerializer;
 
 impl ContextAttachmentsApi for NonStringSerializer {
@@ -658,7 +670,7 @@ impl Plugin for FakeAttachmentsPlugin {
     }
 }
 
-/// 只提供请求级静态段的附件服务：静态段为一条文本附件，序列化走字符串兜底。
+/// 只提供请求级静态段的附件服务：静态段为一条文本附件，按字符串附件的形态序列化。
 struct StaticAttachments;
 
 impl ContextAttachmentsApi for StaticAttachments {
@@ -676,10 +688,8 @@ impl ContextAttachmentsApi for StaticAttachments {
         }]
     }
 
-    fn attachment_message(&self, _attachment: &Attachment) -> Result<Message, SessionWriteError> {
-        Err(SessionWriteError::SerializationFailed {
-            attachment_type: AttachmentType::File,
-        })
+    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
+        string_attachment(attachment)
     }
 
     fn register_attachment_serialize_service(
@@ -775,10 +785,8 @@ impl ContextAttachmentsApi for StaticAndAssembledAttachments {
         vec![Self::file("static")]
     }
 
-    fn attachment_message(&self, _attachment: &Attachment) -> Result<Message, SessionWriteError> {
-        Err(SessionWriteError::SerializationFailed {
-            attachment_type: AttachmentType::ChangedFiles,
-        })
+    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
+        string_attachment(attachment)
     }
 
     fn register_attachment_serialize_service(
