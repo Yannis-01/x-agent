@@ -260,6 +260,27 @@ impl TaskJobsRegistry {
             .ok_or_else(|| JobsError::NotFound(id.clone()))
     }
 
+    /// 发起进程树终止；发起失败时撤销停止请求，后续 stop 可以重试。
+    fn terminate_process(
+        shared: Arc<Shared>,
+        record: &Arc<JobRecord>,
+        handle: Arc<dyn task_jobs_contracts::ProcessRange>,
+        cause: StopCause,
+    ) {
+        let stopping = record.clone();
+        let grace = shared.config.termination_grace;
+        tokio::spawn(async move {
+            if handle.terminate().await.is_err() {
+                // 终止没有发起成功：撤销停止请求，后续 stop 可以重试。
+                stopping.abort_stop();
+                return;
+            }
+            let _ = tokio::time::timeout(grace, await_settled(&stopping)).await;
+            if !stopping.status().is_terminal() {
+                shared.settle(&stopping, JobStatus::Terminated, None, Some(cause));
+            }
+        });
+    }
     fn view(record: &JobRecord) -> JobView {
         let output = record
             .output
@@ -371,6 +392,18 @@ impl Shared {
     ) -> bool {
         if !record.settle(status, summary) {
             return false;
+        }
+        // 会话已清理的记录不再有读取方，结算后回收输出文件。
+        if record.take_output_release() {
+            let path = record
+                .output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(|file| file.path().to_path_buf());
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
         }
         // 正常到达的终态不再是恢复候选，直接撤销归档；只有可重试错误才保留归档供恢复入口扫描。
         match status {
@@ -491,13 +524,23 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             done_tx,
         ));
         let registration = {
+            let shared = self.shared();
             let record = record.clone();
             ProcessRegistration::new(move |handle| {
                 let _ = record
                     .process
                     .lock()
                     .unwrap_or_else(|error| error.into_inner())
-                    .insert(handle);
+                    .insert(handle.clone());
+                // 取消可能先于句柄登记到达：那时没有句柄可以终止，停止请求被保留到现在。
+                if record.is_stopping() {
+                    Self::terminate_process(
+                        Arc::clone(&shared),
+                        &record,
+                        handle,
+                        record.stop_cause(),
+                    );
+                }
             })
         };
         // 归档先于发布：取消若在 launch 之后立即到达，settle 才能撤销这份归档，
@@ -574,7 +617,7 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                         status
                     },
                     None,
-                    None,
+                    stopping.then(|| supervised.stop_cause()),
                 );
             });
         }
@@ -703,6 +746,7 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         if !record.request_stop() {
             return Ok(StopResult::AlreadyStopping);
         }
+        record.set_stop_cause(cause);
         match record.spec().termination {
             Termination::CancelClosure => {
                 if let Some(cancel) = record.spec().cancel.clone() {
@@ -718,24 +762,10 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                     .unwrap_or_else(|error| error.into_inner())
                     .clone();
                 if let Some(handle) = handle {
-                    let shared = self.shared();
-                    let stopping = record.clone();
-                    let grace = self.state.config.termination_grace;
-                    tokio::spawn(async move {
-                        if handle.terminate().await.is_err() {
-                            // 终止没有发起成功：撤销停止请求，后续 stop 可以重试。
-                            stopping.abort_stop();
-                            return;
-                        }
-                        let _ = tokio::time::timeout(grace, await_settled(&stopping)).await;
-                        if !stopping.status().is_terminal() {
-                            shared.settle(&stopping, JobStatus::Terminated, None, Some(cause));
-                        }
-                    });
-                } else {
-                    self.state
-                        .settle(&record, JobStatus::Terminated, None, Some(cause));
+                    Self::terminate_process(self.shared(), &record, handle, cause);
                 }
+                // 句柄尚未登记：保留停止请求，登记回调会立即终止进程；
+                // 启动失败则由启动路径结算，不会留下无主的运行中记录。
             }
             Termination::Unsupported => {}
         }
@@ -816,20 +846,21 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 removed.push(record);
             }
         }
-        // 会话结束后不再有读取方：回收已结算任务的输出文件，避免跨会话累积占用磁盘。
-        // 刚被请求停止的任务由其结算路径收尾；这里的删除只针对已经到达终态的记录。
+        // 会话结束后不再有读取方：已结算的记录直接回收输出文件；
+        // 仍在异步停止的记录先打标记，由结算路径在到达终态后回收。
         for record in removed {
-            if !record.status().is_terminal() {
-                continue;
-            }
-            let path = record
-                .output
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .as_ref()
-                .map(|file| file.path().to_path_buf());
-            if let Some(path) = path {
-                let _ = std::fs::remove_file(path);
+            if record.status().is_terminal() {
+                let path = record
+                    .output
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|file| file.path().to_path_buf());
+                if let Some(path) = path {
+                    let _ = std::fs::remove_file(path);
+                }
+            } else {
+                record.mark_output_release();
             }
         }
     }

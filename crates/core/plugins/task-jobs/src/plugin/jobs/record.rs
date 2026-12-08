@@ -26,6 +26,10 @@ pub struct JobRecord {
     pub(super) settled: AtomicBool,
     /// 用户取消或系统清理已受理；之后的自然完成按终止结算，不再发完成通知。
     pub(super) stop_requested: AtomicBool,
+    /// 所属会话已被清理；记录结算后由结算路径回收输出文件。
+    release_output: AtomicBool,
+    /// 首个停止请求的原因；进程在句柄登记后才被终止时据此结算。
+    stop_cause: Mutex<Option<StopCause>>,
     pub(super) started_at: i64,
     pub(super) finished_at: AtomicI64,
     pub(super) summary: Mutex<Option<String>>,
@@ -139,6 +143,8 @@ impl JobRecord {
             output: Mutex::new(output),
             settled: AtomicBool::new(false),
             stop_requested: AtomicBool::new(false),
+            release_output: AtomicBool::new(false),
+            stop_cause: Mutex::new(None),
             started_at: now_ms(),
             finished_at: AtomicI64::new(0),
             summary: Mutex::new(None),
@@ -213,6 +219,23 @@ impl JobRecord {
         !self.stop_requested.swap(true, Ordering::AcqRel)
     }
 
+    /// 记录首个停止请求的原因。
+    pub(super) fn set_stop_cause(&self, cause: StopCause) {
+        let mut stored = self
+            .stop_cause
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        stored.get_or_insert(cause);
+    }
+
+    /// 首个停止请求的原因；仅在有停止请求时有意义。
+    pub(super) fn stop_cause(&self) -> StopCause {
+        self.stop_cause
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .unwrap_or(StopCause::System)
+    }
+
     /// 终止未能发起（例如进程句柄已失效）：撤销停止请求，让后续调用可以重试。
     /// 已结算的记录不回退。
     pub(super) fn abort_stop(&self) {
@@ -220,6 +243,16 @@ impl JobRecord {
             return;
         }
         self.stop_requested.store(false, Ordering::Release);
+    }
+
+    /// 会话已结束：记录到达终态时回收输出文件。
+    pub(super) fn mark_output_release(&self) {
+        self.release_output.store(true, Ordering::Release);
+    }
+
+    /// 结算路径是否应回收输出文件；只在到达终态后调用。
+    pub(super) fn take_output_release(&self) -> bool {
+        self.release_output.swap(false, Ordering::AcqRel)
     }
 
     /// 是否已请求停止但尚未结算。

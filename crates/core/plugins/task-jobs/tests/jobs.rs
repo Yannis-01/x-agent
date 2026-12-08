@@ -2,7 +2,10 @@
 
 use codeagent_plugin_task_jobs::plugin::jobs::TaskJobsRegistry;
 use core_contracts::SessionId;
-use std::sync::{Arc, Mutex};
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
 use task_jobs_contracts::{
     JobEvent, JobEventType, JobId, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, OutputMode,
     RecoveryErrorType, StopCause, StopResult, TaskJobs, Terminal, Termination,
@@ -50,6 +53,38 @@ fn noop_launch() -> JobLaunch<'static> {
     Box::new(|_| Ok(()))
 }
 
+/// 可控的假进程：终止被调用时记录标记，并让等待方立即返回。
+struct FakeProcess {
+    terminated: Arc<AtomicBool>,
+    exited: Arc<tokio::sync::Notify>,
+}
+
+impl FakeProcess {
+    fn new() -> (Arc<Self>, Arc<AtomicBool>) {
+        let terminated = Arc::new(AtomicBool::new(false));
+        (
+            Arc::new(Self {
+                terminated: Arc::clone(&terminated),
+                exited: Arc::new(tokio::sync::Notify::new()),
+            }),
+            terminated,
+        )
+    }
+}
+
+impl task_jobs_contracts::ProcessRange for FakeProcess {
+    fn wait(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<Option<i32>>> {
+        Box::pin(async {
+            self.exited.notified().await;
+            Ok(Some(0))
+        })
+    }
+    fn terminate(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<()>> {
+        self.terminated.store(true, Ordering::Release);
+        self.exited.notify_waiters();
+        Box::pin(async { Ok(()) })
+    }
+}
 #[tokio::test]
 async fn start_registers_running_job_and_emits_started() {
     let dir = tempfile::tempdir().unwrap();
@@ -403,4 +438,68 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
     assert!(service.get(&owned).is_none());
     assert!(service.get(&other).is_some());
     fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn cancel_before_the_process_handle_is_registered_still_terminates_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let (process, terminated) = FakeProcess::new();
+    let registration = Arc::new(std::sync::Mutex::new(None));
+    let sink_slot = Arc::clone(&registration);
+    let id = registry
+        .start(
+            spec("session-1", Termination::ProcessTree),
+            Box::new(move |context| {
+                *sink_slot.lock().unwrap() = Some(context.process);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    // 句柄尚未登记时取消：任务保持未结算，等待句柄登记后终止。
+    registry.stop(&id, StopCause::User).unwrap();
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Running);
+    let registration = registration.lock().unwrap().take().unwrap();
+    registration.register(process);
+    tokio::task::yield_now().await;
+    assert!(terminated.load(Ordering::Acquire));
+    let view = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            let view = registry.get(&id).unwrap();
+            if view.status.is_terminal() {
+                break view;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(view.status, JobStatus::Terminated);
+}
+
+#[tokio::test]
+async fn cleanup_session_releases_the_output_of_a_job_still_being_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let (process, _terminated) = FakeProcess::new();
+    let id = registry
+        .start(
+            spec("session-1", Termination::ProcessTree),
+            Box::new(move |context| {
+                context.process.register(process);
+                Ok(())
+            }),
+        )
+        .unwrap();
+    registry.append(&id, b"hello").unwrap();
+    let output_file = registry.get(&id).unwrap().output_file.unwrap();
+    registry.cleanup_session(&SessionId::new("session-1"));
+    tokio::task::yield_now().await;
+    assert!(registry.get(&id).is_none());
+    assert!(
+        !output_file.is_file(),
+        "output of a stopped job must be released after it settles"
+    );
 }
