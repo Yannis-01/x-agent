@@ -1,9 +1,7 @@
 //! 调用模型服务得到一段文本，供 auto 模式的分类器和审批风险解释共用。
 use crate::contracts::permission::{PermissionError, PermissionFuture};
 use cordis_plugin_sdk::Context;
-use core_contracts::{
-    CallContext, KernelMessage, KernelModelProvider, KernelModelRequest, ModelAction,
-};
+use core_contracts::CallContext;
 use futures_util::StreamExt;
 use model_access_contracts::{
     LlmRuntimeService,
@@ -11,7 +9,6 @@ use model_access_contracts::{
         AdapterCall, AdapterMessage, CallPurpose, Chunk, ContentBlock, MessageContent, Role,
         SystemBlock,
     },
-    services::ModelProviderService,
 };
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -24,9 +21,7 @@ pub trait CompleteModelText: Send + Sync {
 
 /// 通过模型模块生成文本。
 ///
-/// 优先使用对话运行时服务 `LlmRuntimeService`：按配置文件装配模型时模型模块发布的是它，
-/// 不指定模型时它使用配置里的默认模型。没有它时（例如以 Worker Provider 方式启动）
-/// 再使用模型服务槽 `ModelProviderService`。
+/// 通过 `LlmRuntimeService` 调用配置中的默认模型。
 pub struct ModelServiceTextCompletion {
     context: Context,
     // 单次调用的最长等待时间。
@@ -127,66 +122,26 @@ async fn complete_with_runtime(
     Ok(text)
 }
 
-/// 通过模型服务槽生成文本。
-async fn complete_with_provider(
-    provider: &ModelProviderService,
-    call: CallContext,
-    system: &str,
-    user: &str,
-) -> Result<String, PermissionError> {
-    let messages = [
-        KernelMessage::System(system.to_owned()),
-        KernelMessage::User(user.to_owned()),
-    ];
-    let reply = provider
-        .complete(
-            KernelModelRequest {
-                messages: &messages,
-                remaining_tokens: 2_000,
-                remaining_cost_micros: 1_000_000,
-            },
-            call,
-        )
-        .await
-        .map_err(model_error)?;
-    match reply.action {
-        ModelAction::Final(text) => Ok(text),
-        _ => Err(PermissionError::StoreFailure(
-            "model returned no text".into(),
-        )),
-    }
-}
-
 impl CompleteModelText for ModelServiceTextCompletion {
     fn complete_text<'a>(&'a self, system: &'a str, user: &'a str) -> PermissionFuture<'a, String> {
         Box::pin(async move {
-            let timeout = self.timeout;
+            let runtime = self
+                .context
+                .get::<LlmRuntimeService>()
+                .map_err(|_| unavailable())?;
             let call = self.call_context();
             let (system, user) = (system.to_owned(), user.to_owned());
-            if let Ok(runtime) = self.context.get::<LlmRuntimeService>() {
-                let text = tokio::time::timeout(
-                    timeout,
-                    runtime.call_async(move |runtime, _| async move {
-                        complete_with_runtime(&runtime, call, &system, &user).await
-                    }),
-                )
-                .await
-                .map_err(|_| {
-                    PermissionError::StoreFailure("model service did not reply in time".into())
-                })?
-                .map_err(|_| unavailable())??;
-                return Ok(text);
-            }
-            let provider = self
-                .context
-                .get::<ModelProviderService>()
-                .map_err(|_| unavailable())?;
-            provider
-                .call_async(move |provider, _| async move {
-                    complete_with_provider(&provider, call, &system, &user).await
-                })
-                .await
-                .map_err(|_| unavailable())?
+            tokio::time::timeout(
+                self.timeout,
+                runtime.call_async(move |runtime, _| async move {
+                    complete_with_runtime(&runtime, call, &system, &user).await
+                }),
+            )
+            .await
+            .map_err(|_| {
+                PermissionError::StoreFailure("model service did not reply in time".into())
+            })?
+            .map_err(|_| unavailable())?
         })
     }
 }

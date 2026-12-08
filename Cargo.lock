@@ -1313,6 +1313,7 @@ dependencies = [
 name = "codeagent-plugin-model-providers"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "axum",
  "bytes",
  "cac-codec-openai",

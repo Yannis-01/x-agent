@@ -865,33 +865,11 @@ impl Registration {
         let routes = adapters
             .into_iter()
             .map(|(model, adapter)| {
-                let identity = adapter.identity();
-                let revision = adapter.publication_revision();
-                let roles = adapter.model_roles().to_vec();
-                let capabilities = adapter.model_capabilities();
-                let retry_max_attempts = adapter.retry_max_attempts();
-                let protocol_profile = adapter.protocol_profile().map(str::to_owned);
                 let model_ref = ModelRef {
                     provider_id: provider.id.clone(),
                     model_id: model.clone(),
                 };
-                (
-                    model,
-                    AdapterRoute {
-                        adapter,
-                        identity,
-                        revision,
-                        roles,
-                        capabilities,
-                        retry_max_attempts,
-                        protocol_profile,
-                        model_ref,
-                        lease: lease.clone(),
-                        listed: Arc::new(AtomicBool::new(true)),
-                        legacy_projection: None,
-                        scope_pin: None,
-                    },
-                )
+                (model, AdapterRoute::new(model_ref, adapter, lease.clone()))
             })
             .collect();
         Self {
@@ -935,6 +913,16 @@ struct AdapterRoute {
     scope_pin: Option<ScopePin>,
 }
 
+/// Wrap the exact adapter selected by a host Turn in the same model route as
+/// catalog-backed calls. Its readiness remains owned by the adapter.
+pub fn provider_for_turn(model: ModelRef, adapter: Arc<dyn ModelAdapter>) -> ModelProviderService {
+    ModelProviderService::new(AdapterRoute::new(
+        model,
+        adapter,
+        Arc::new(AtomicBool::new(true)),
+    ))
+}
+
 #[derive(Clone)]
 struct ScopePin {
     registry: Weak<ProviderRegistry>,
@@ -955,6 +943,23 @@ impl ScopePin {
 }
 
 impl AdapterRoute {
+    fn new(model_ref: ModelRef, adapter: Arc<dyn ModelAdapter>, lease: Arc<AtomicBool>) -> Self {
+        Self {
+            identity: adapter.identity(),
+            revision: adapter.publication_revision(),
+            roles: adapter.model_roles().to_vec(),
+            capabilities: adapter.model_capabilities(),
+            retry_max_attempts: adapter.retry_max_attempts(),
+            protocol_profile: adapter.protocol_profile().map(str::to_owned),
+            adapter,
+            model_ref,
+            lease,
+            listed: Arc::new(AtomicBool::new(true)),
+            legacy_projection: None,
+            scope_pin: None,
+        }
+    }
+
     fn accepts_new_calls(&self) -> bool {
         self.lease.load(Ordering::Acquire) && self.listed.load(Ordering::Acquire)
     }

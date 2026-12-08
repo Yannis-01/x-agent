@@ -13,6 +13,7 @@
 "source_components" = ["agent-plugins-model"]
 
 [ "dependencies" ]
+async-stream = "0.3"
 
 [ "dependencies"."core-contracts" ]
 "workspace" = true
@@ -45,7 +46,7 @@
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["macros", "net", "time"]
+"features" = ["macros", "net", "sync", "time"]
 
 [ "dependencies"."cordis-plugin-sdk" ]
 "workspace" = true

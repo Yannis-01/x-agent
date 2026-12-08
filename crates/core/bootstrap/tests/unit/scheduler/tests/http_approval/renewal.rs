@@ -89,6 +89,7 @@ async fn expired_approval_renewal_durably_replaces_one_checkpoint_without_replay
             checkpoint_key: Some(&key),
             memory_retrieval_enabled: false,
             memory_ranker: None,
+            model_runtime: None,
         };
         let (_stop, shutdown) = watch::channel(false);
         let ((unavailable, problem), ()) = tokio::join!(
@@ -163,6 +164,7 @@ async fn expired_approval_renewal_durably_replaces_one_checkpoint_without_replay
         checkpoint_key: Some(&key),
         memory_retrieval_enabled: false,
         memory_ranker: None,
+        model_runtime: None,
     };
     let (replay, (left, right)) = tokio::join!(
         renew(&retired, suspended_version, "trusted-approval"),

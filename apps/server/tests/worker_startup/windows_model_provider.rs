@@ -1,5 +1,6 @@
 use super::http::http;
 use super::*;
+use codeagent_plugin_session_management::storage::SqliteStore;
 use tokio::sync::oneshot;
 
 #[path = "windows_runtime_provider.rs"]
@@ -7,6 +8,7 @@ mod runtime_provider;
 
 #[tokio::test]
 async fn signed_native_provider_completes_http_turn_and_persists_exact_identity() {
+    const SESSION_ID: &str = "model";
     let data = tempfile::tempdir().unwrap();
     let (zip, trust) = signed_fixture_version_with_policy(
         data.path(),
@@ -26,6 +28,12 @@ async fn signed_native_provider_completes_http_turn_and_persists_exact_identity(
     let candidate_package = data.path().join("provider-v2.zip");
     std::fs::write(&candidate_package, &candidate_zip).unwrap();
     install_local_plugin(data.path(), &candidate_package, &trust).unwrap();
+    let database = data.path().join("db");
+    std::fs::create_dir_all(&database).unwrap();
+    SqliteStore::open(database.join("codeagent.sqlite"))
+        .unwrap()
+        .create_legacy_local_session(SESSION_ID)
+        .unwrap();
     let binding = WorkerBinding::parse_provider(&format!("fixture.worker@1.0.0#{digest}")).unwrap();
     let profile = Profile::default();
     let service = LocalService::open_with_runtime(
@@ -48,9 +56,20 @@ async fn signed_native_provider_completes_http_turn_and_persists_exact_identity(
     let provider = service.verified_worker_provider().unwrap();
     let gateway = service.artifact_gateway();
     let (stop, stopped) = oneshot::channel();
-    let runner = tokio::spawn(service.serve_with_model(provider, gateway, async {
+    let mut runner = tokio::spawn(service.serve_with_worker_model(provider, gateway, async {
         let _ = stopped.await;
     }));
+    tokio::select! {
+        result = &mut runner => panic!("fixed Worker service stopped during startup: {result:?}"),
+        ready = tokio::time::timeout(Duration::from_secs(8), async {
+            loop {
+                if http(local, "GET", "/health", "").await.contains(r#""status":"ready""#) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }) => ready.expect("fixed Worker service did not become ready"),
+    }
     let manage = serde_json::json!({
         "request_id": "unsupported-provider-upgrade",
         "idempotency_key": "unsupported-provider-upgrade",
@@ -72,29 +91,23 @@ async fn signed_native_provider_completes_http_turn_and_persists_exact_identity(
             .any(|code| rejection.starts_with(code)),
         "{rejection}"
     );
-    assert!(
-        http(
-            local,
-            "POST",
-            "/api/v1/sessions",
-            r#"{"session_id":"model"}"#
-        )
-        .await
-        .starts_with("HTTP/1.1 201")
-    );
-    assert!(
-        http(
-            local,
-            "POST",
-            "/api/v1/sessions/model/turns",
-            r#"{"request_id":"r","idempotency_key":"k","input":"hello","client_capabilities":[]}"#
-        )
-        .await
-        .starts_with("HTTP/1.1 202")
-    );
+    let submitted = http(
+        local,
+        "POST",
+        &format!("/api/v1/sessions/{SESSION_ID}/turns"),
+        r#"{"request_id":"r","idempotency_key":"k","input":"hello","client_capabilities":[]}"#,
+    )
+    .await;
+    assert!(submitted.starts_with("HTTP/1.1 202"), "{submitted}");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let response = http(local, "GET", "/api/v1/sessions/model/events", "").await;
+            let response = http(
+                local,
+                "GET",
+                &format!("/api/v1/sessions/{SESSION_ID}/events"),
+                "",
+            )
+            .await;
             assert!(!response.contains("TurnFailed"), "{response}");
             if response.contains("TurnCompleted") {
                 break;
