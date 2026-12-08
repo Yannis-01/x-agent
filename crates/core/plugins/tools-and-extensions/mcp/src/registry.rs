@@ -1,0 +1,1004 @@
+//! MCP 登记表。
+//!
+//! 全部可变状态集中在一个任务里：每台服务器处在未连接、连接中、已连接还是失败，
+//! 以及它登记在工具运行时里的工具。调用方通过消息提出请求；连接的建立在独立的
+//! 任务里进行，完成后以事件回到这里，所以一条慢连接不会挡住其他请求。
+//!
+//! 登记表被整体丢弃时，连接和工具登记随各自的守卫一起回收。
+
+use crate::config;
+use crate::connection::{self, ConnectFailure, Link, Linked};
+use crate::decision::{self, Verdict};
+use crate::elicitation::ElicitationRegistry;
+use crate::store::{ConfigStore, ListKey, WritableScope};
+use crate::tools::{self, ToolSet};
+use mcp_contracts::{
+    ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpContent,
+    McpElicitation, McpError, McpFuture, McpRemovedServer, McpScope, McpServerEntry,
+    McpServerState, McpServerStatus, McpServerSummary, McpService, McpStdioLauncher, McpToolInfo,
+    McpToolResult,
+};
+use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
+use rmcp::service::ServiceError;
+use std::collections::{BTreeMap, BTreeSet};
+use std::future::Future;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
+
+/// 没有配置 `timeout` 时，一次工具调用允许的毫秒数，与设计规定的五分钟一致。
+const DEFAULT_CALL_TIMEOUT_MS: u64 = 300_000;
+/// 服务器名的长度上限。
+const NAME_MAX_CHARS: usize = 64;
+
+type Reply<T> = oneshot::Sender<Result<T, McpError>>;
+
+/// 连接任务和监视任务需要告诉登记表的事情。
+pub(crate) enum ServerEvent {
+    /// 服务器报告工具清单发生了变化。
+    ToolsChanged { server: String },
+    /// 服务循环结束，连接已经不在了。`generation` 用来区分同一个服务器的多次连接。
+    Closed { server: String, generation: u64 },
+    /// 一次连接尝试有了结果。`reply` 是等待这个结果的调用方。
+    Established {
+        server: String,
+        generation: u64,
+        result: Result<Arc<Connected>, ConnectFailure>,
+        reply: Option<Reply<McpServerStatus>>,
+    },
+    /// 重新取得了工具清单。
+    ToolsUpdated {
+        server: String,
+        generation: u64,
+        tools: Result<Vec<McpToolInfo>, String>,
+    },
+}
+
+enum Command {
+    Servers(Reply<Vec<McpServerStatus>>),
+    /// 写入配置。回复说明写入之前是否已有同名服务器。
+    Add(McpAddRequest, Reply<bool>),
+    Remove(String, Option<McpScope>, Reply<McpRemovedServer>),
+    Connect(String, Reply<McpServerStatus>),
+    Disconnect(String, Reply<McpServerStatus>),
+    DisconnectAll(Reply<usize>),
+    Tools(Reply<Vec<McpToolInfo>>),
+    CallTool {
+        server: String,
+        tool: String,
+        reply: Reply<Arc<Connected>>,
+    },
+    Elicitations(Reply<Vec<McpElicitation>>),
+}
+
+/// 工具运行时里的登记和它对应的工具清单。
+struct Registered {
+    tool_set: Option<ToolSet>,
+    tools: Vec<McpToolInfo>,
+}
+
+/// 已完成握手的服务器。
+pub(crate) struct Connected {
+    /// 建立这条连接所用的配置。
+    entry: McpServerEntry,
+    /// 连接和最近一次取得的工具清单。
+    linked: Linked,
+    /// 工具运行时里的登记；刷新工具清单时整体替换。
+    registered: Mutex<Registered>,
+}
+
+impl Connected {
+    /// 登记工具。登记失败时连接随之作废，所以不留下没有工具的连接。
+    fn link(
+        linked: Linked,
+        entry: McpServerEntry,
+        runtime: Arc<ToolRuntimeService>,
+        scope: &ScopeKey,
+        service: McpService,
+    ) -> Result<Arc<Self>, String> {
+        let tools = linked.tools.clone();
+        let tool_set = tools::register(runtime, scope, &entry.name, &tools, service)
+            .map_err(|error| format!("the tools cannot be registered: {error}"))?;
+        Ok(Arc::new(Self {
+            entry,
+            linked,
+            registered: Mutex::new(Registered {
+                tool_set: Some(tool_set),
+                tools,
+            }),
+        }))
+    }
+
+    fn generation(&self) -> u64 {
+        self.linked.generation()
+    }
+
+    /// 这台服务器当前提供的工具。
+    fn tools(&self) -> Vec<McpToolInfo> {
+        self.registered
+            .lock()
+            .map(|registered| registered.tools.clone())
+            .unwrap_or_default()
+    }
+
+    fn has_tool(&self, tool: &str) -> bool {
+        self.tools().iter().any(|item| item.name == tool)
+    }
+
+    /// 注销工具并断开连接。之后在途的调用会以连接已关闭结束。
+    fn retire(&self) {
+        if let Ok(mut registered) = self.registered.lock() {
+            registered.tool_set = None;
+        }
+        self.linked.connection.close();
+    }
+}
+
+enum Slot {
+    Connecting(u64),
+    Connected(Arc<Connected>),
+    Failed(String),
+}
+
+/// 启动登记表所需的依赖。
+pub(crate) struct RegistryOptions {
+    /// 配置的读取与写入。
+    pub store: Arc<dyn ConfigStore>,
+    /// MCP 工具登记到的工具运行时。
+    pub runtime: Arc<ToolRuntimeService>,
+    /// 工具登记所在的作用域，由宿主签发。
+    pub scope: ScopeKey,
+    /// 子进程的工作目录。
+    pub directory: Arc<Path>,
+    /// 启动 stdio 服务器的端口，由宿主提供。
+    pub launcher: Arc<dyn McpStdioLauncher>,
+}
+
+/// 进程内的入口。请求经消息交给登记任务。
+pub(crate) struct Registry {
+    tx: mpsc::Sender<Command>,
+    elicitations: Arc<ElicitationRegistry>,
+    /// 已连接的服务器和各自的工具数，供同步读取。
+    overview: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
+}
+
+struct Actor {
+    store: Arc<dyn ConfigStore>,
+    runtime: Arc<ToolRuntimeService>,
+    scope: ScopeKey,
+    directory: Arc<Path>,
+    launcher: Arc<dyn McpStdioLauncher>,
+    events: mpsc::UnboundedSender<ServerEvent>,
+    elicitations: Arc<ElicitationRegistry>,
+    service: McpService,
+    slots: BTreeMap<String, Slot>,
+    generation: u64,
+    overview: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
+}
+
+/// 启动登记表，返回对外服务和登记任务的将来。
+pub(crate) fn launch(
+    options: RegistryOptions,
+) -> (McpService, impl Future<Output = ()> + Send + 'static) {
+    let (tx, commands) = mpsc::channel::<Command>(64);
+    let (events, notifications) = mpsc::unbounded_channel::<ServerEvent>();
+    let elicitations = ElicitationRegistry::new();
+    let overview = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
+    let registry = Arc::new(Registry {
+        tx,
+        elicitations: Arc::clone(&elicitations),
+        overview: Arc::clone(&overview),
+    });
+    let service = McpService::from_arc(Arc::clone(&registry) as Arc<dyn McpBackend>);
+    let actor = Actor {
+        store: options.store,
+        runtime: options.runtime,
+        scope: options.scope,
+        directory: options.directory,
+        launcher: options.launcher,
+        events,
+        elicitations,
+        service: service.clone(),
+        slots: BTreeMap::new(),
+        generation: 0,
+        overview,
+    };
+    (service, actor.run(commands, notifications))
+}
+
+impl Actor {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut notifications: mpsc::UnboundedReceiver<ServerEvent>,
+    ) {
+        self.connect_enabled().await;
+        loop {
+            tokio::select! {
+                command = commands.recv() => match command {
+                    Some(command) => {
+                        self.handle(command).await;
+                        self.publish_overview();
+                    }
+                    None => break,
+                },
+                event = notifications.recv() => match event {
+                    Some(event) => {
+                        self.on_event(event).await;
+                        self.publish_overview();
+                    }
+                    None => break,
+                },
+            }
+        }
+        let names: Vec<String> = self.slots.keys().cloned().collect();
+        for name in names {
+            self.tear_down(&name);
+        }
+        self.publish_overview();
+    }
+
+    /// 按当前的连接状态刷新供同步读取的摘要。连接和工具清单变化后都会经过这里。
+    fn publish_overview(&self) {
+        let overview: BTreeMap<String, usize> = self
+            .slots
+            .iter()
+            .filter_map(|(name, slot)| match slot {
+                Slot::Connected(connected) => Some((name.clone(), connected.tools().len())),
+                _ => None,
+            })
+            .collect();
+        if let Ok(mut current) = self.overview.write() {
+            *current = overview;
+        }
+    }
+
+    /// 启动时连接所有决策链放行的服务器。
+    async fn connect_enabled(&mut self) {
+        let loaded = match self.store.load().await {
+            Ok(loaded) => loaded,
+            Err(error) => {
+                tracing::warn!(error = %error, "MCP configuration cannot be read at startup");
+                return;
+            }
+        };
+        let merged = config::merge(&loaded.sources);
+        for entry in merged.servers.into_values() {
+            if matches!(decision::decide(&entry, &loaded.policy), Verdict::Connect) {
+                self.start_connect(entry, None);
+            }
+        }
+    }
+
+    async fn handle(&mut self, command: Command) {
+        match command {
+            Command::Servers(reply) => deliver(reply, self.statuses().await),
+            Command::Add(request, reply) => deliver(reply, self.add(request).await),
+            Command::Remove(name, scope, reply) => deliver(reply, self.remove(&name, scope).await),
+            Command::Connect(name, reply) => self.request_connect(name, reply).await,
+            Command::Disconnect(name, reply) => deliver(reply, self.disconnect(&name).await),
+            Command::DisconnectAll(reply) => {
+                let names: Vec<String> = self
+                    .slots
+                    .iter()
+                    .filter(|(_, slot)| matches!(slot, Slot::Connected(_)))
+                    .map(|(name, _)| name.clone())
+                    .collect();
+                for name in &names {
+                    self.tear_down(name);
+                }
+                deliver(reply, Ok(names.len()));
+            }
+            Command::Tools(reply) => {
+                let mut tools: Vec<McpToolInfo> = self
+                    .slots
+                    .values()
+                    .filter_map(|slot| match slot {
+                        Slot::Connected(connected) => Some(connected.tools()),
+                        _ => None,
+                    })
+                    .flatten()
+                    .collect();
+                tools.sort_by(|left, right| {
+                    (&left.server, &left.name).cmp(&(&right.server, &right.name))
+                });
+                deliver(reply, Ok(tools));
+            }
+            Command::CallTool {
+                server,
+                tool,
+                reply,
+            } => {
+                let result = match self.slots.get(&server) {
+                    Some(Slot::Connected(connected)) if connected.has_tool(&tool) => {
+                        Ok(Arc::clone(connected))
+                    }
+                    Some(Slot::Connected(_)) => Err(McpError::ToolNotFound {
+                        server: server.clone(),
+                        tool,
+                    }),
+                    _ => Err(McpError::NotConnected {
+                        server: server.clone(),
+                    }),
+                };
+                deliver(reply, result);
+            }
+            Command::Elicitations(reply) => deliver(reply, Ok(self.elicitations.list())),
+        }
+    }
+
+    async fn on_event(&mut self, event: ServerEvent) {
+        match event {
+            ServerEvent::Established {
+                server,
+                generation,
+                result,
+                reply,
+            } => {
+                // 连接期间又发生了断开或重新连接时，这次结果已经过期；连接随句柄释放而回收。
+                if !self.is_current(&server, generation) {
+                    return;
+                }
+                match result {
+                    Ok(connected) => {
+                        self.slots
+                            .insert(server.clone(), Slot::Connected(connected));
+                    }
+                    Err(failure) => {
+                        // 原因里可能带有服务器标准错误的片段，只保存在状态里，不写进日志。
+                        tracing::warn!(server = %server, "an MCP server could not be connected");
+                        self.slots
+                            .insert(server.clone(), Slot::Failed(failure.to_string()));
+                    }
+                }
+                if let Some(reply) = reply {
+                    deliver(reply, self.status_of(&server).await);
+                }
+            }
+            ServerEvent::Closed { server, generation } => {
+                if !self.is_current(&server, generation) {
+                    return;
+                }
+                self.elicitations.cancel_server(&server);
+                self.slots.remove(&server);
+                self.slots
+                    .insert(server, Slot::Failed("the connection was closed".to_owned()));
+            }
+            ServerEvent::ToolsChanged { server } => {
+                let Some(Slot::Connected(connected)) = self.slots.get(&server) else {
+                    return;
+                };
+                let peer = connected.linked.connection.peer.clone();
+                let entry = connected.entry.clone();
+                let generation = connected.generation();
+                let events = self.events.clone();
+                tokio::spawn(async move {
+                    let tools = connection::list_tools(&peer, &entry).await;
+                    if events
+                        .send(ServerEvent::ToolsUpdated {
+                            server,
+                            generation,
+                            tools,
+                        })
+                        .is_err()
+                    {
+                        tracing::debug!("the MCP registry is no longer listening");
+                    }
+                });
+            }
+            ServerEvent::ToolsUpdated {
+                server,
+                generation,
+                tools,
+            } => {
+                let Some(Slot::Connected(connected)) = self.slots.get(&server) else {
+                    return;
+                };
+                if connected.generation() != generation {
+                    return;
+                }
+                let tools = match tools {
+                    Ok(tools) => tools,
+                    Err(error) => {
+                        tracing::warn!(server = %server, error = %error, "the MCP tool list cannot be refreshed");
+                        return;
+                    }
+                };
+                let registered = tools::register(
+                    Arc::clone(&self.runtime),
+                    &self.scope,
+                    &server,
+                    &tools,
+                    self.service.clone(),
+                );
+                match registered {
+                    Ok(tool_set) => {
+                        if let Ok(mut current) = connected.registered.lock() {
+                            // 先放上新登记再撤下旧登记，模型一侧不会看到工具消失的空档。
+                            current.tool_set = Some(tool_set);
+                            current.tools = tools;
+                        }
+                    }
+                    Err(error) => {
+                        tracing::warn!(server = %server, error = %error, "the refreshed MCP tools cannot be registered");
+                    }
+                }
+            }
+        }
+    }
+
+    /// 登记表里记着的连接是否正是事件所说的那一条。
+    fn is_current(&self, server: &str, generation: u64) -> bool {
+        match self.slots.get(server) {
+            Some(Slot::Connecting(current)) => *current == generation,
+            Some(Slot::Connected(connected)) => connected.generation() == generation,
+            _ => false,
+        }
+    }
+
+    async fn statuses(&self) -> Result<Vec<McpServerStatus>, McpError> {
+        let loaded = self.store.load().await?;
+        let merged = config::merge(&loaded.sources);
+        let mut statuses: Vec<McpServerStatus> = merged
+            .servers
+            .values()
+            .map(|entry| self.status(entry, decision::decide(entry, &loaded.policy)))
+            .collect();
+        statuses.extend(
+            merged
+                .invalid
+                .iter()
+                .map(|(name, invalid)| McpServerStatus {
+                    name: name.clone(),
+                    state: McpServerState::Failed,
+                    error: Some(format!("invalid configuration: {}", invalid.reason)),
+                    scope: invalid.scope,
+                    transport: None,
+                    config_path: invalid.config_path.clone(),
+                    tools: Vec::new(),
+                    authenticated: None,
+                }),
+        );
+        statuses.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(statuses)
+    }
+
+    async fn status_of(&self, name: &str) -> Result<McpServerStatus, McpError> {
+        let loaded = self.store.load().await?;
+        let merged = config::merge(&loaded.sources);
+        let Some(entry) = merged.servers.get(name) else {
+            return Err(McpError::NotFound(name.to_owned()));
+        };
+        Ok(self.status(entry, decision::decide(entry, &loaded.policy)))
+    }
+
+    fn status(&self, entry: &McpServerEntry, verdict: Verdict) -> McpServerStatus {
+        let (state, error, tools) = match verdict {
+            Verdict::Connect => match self.slots.get(&entry.name) {
+                Some(Slot::Connected(connected)) => {
+                    (McpServerState::Connected, None, connected.tools())
+                }
+                Some(Slot::Failed(error)) => {
+                    (McpServerState::Failed, Some(error.clone()), Vec::new())
+                }
+                // 尚未连接或正在连接：对外都表现为没有启用。
+                _ => (McpServerState::Disabled, None, Vec::new()),
+            },
+            Verdict::Disabled(reason) => (McpServerState::Disabled, Some(reason), Vec::new()),
+            Verdict::Pending => (McpServerState::Pending, None, Vec::new()),
+            Verdict::Denied(reason) => (McpServerState::Disabled, Some(reason), Vec::new()),
+        };
+        let (state, error) = if entry.needs_auth && state != McpServerState::Connected {
+            (
+                McpServerState::NeedsAuth,
+                Some("the server requires authentication that is not configured".to_owned()),
+            )
+        } else {
+            (state, error)
+        };
+        McpServerStatus {
+            name: entry.name.clone(),
+            state,
+            error,
+            scope: entry.scope,
+            transport: Some(entry.transport.transport()),
+            config_path: entry.config_path.clone(),
+            tools,
+            authenticated: authenticated(entry),
+        }
+    }
+
+    /// 启用一台服务器并开始连接它。连接完成后由调用方收到它的状态。
+    async fn request_connect(&mut self, name: String, reply: Reply<McpServerStatus>) {
+        if let Err(error) = self.enable(&name).await {
+            deliver(reply, Err(error));
+            return;
+        }
+        let entry = match self.entry(&name).await {
+            Ok(entry) => entry,
+            Err(error) => {
+                deliver(reply, Err(error));
+                return;
+            }
+        };
+        if entry.needs_auth {
+            deliver(reply, self.status_of(&name).await);
+            return;
+        }
+        self.start_connect(entry, Some(reply));
+    }
+
+    /// 用户显式连接一台服务器意味着启用它：停用的从停用列表里移除，等待审批的
+    /// 记为已批准。策略拒绝的服务器不能通过这一步启用。
+    async fn enable(&mut self, name: &str) -> Result<(), McpError> {
+        let loaded = self.store.load().await?;
+        let merged = config::merge(&loaded.sources);
+        let Some(entry) = merged.servers.get(name) else {
+            return Err(McpError::NotFound(name.to_owned()));
+        };
+        let mut lists: Vec<(ListKey, BTreeSet<String>)> = Vec::new();
+        match decision::decide(entry, &loaded.policy) {
+            Verdict::Connect => return Ok(()),
+            Verdict::Denied(reason) => return Err(McpError::PermissionDenied(reason)),
+            Verdict::Pending => {
+                let mut approved = loaded.policy.approved_project.clone();
+                approved.insert(name.to_owned());
+                lists.push((ListKey::ApprovedProject, approved));
+            }
+            Verdict::Disabled(_) if entry.declared_enabled == Some(false) => {
+                let mut enabled = loaded.policy.enabled.clone();
+                enabled.insert(name.to_owned());
+                lists.push((ListKey::Enabled, enabled));
+            }
+            Verdict::Disabled(_) => {
+                let mut disabled = loaded.policy.disabled.clone();
+                disabled.remove(name);
+                lists.push((ListKey::Disabled, disabled));
+            }
+        }
+        for (key, values) in lists {
+            let values: Vec<String> = values.into_iter().collect();
+            self.store
+                .set_list(WritableScope::Local, key, &values)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn entry(&self, name: &str) -> Result<McpServerEntry, McpError> {
+        let loaded = self.store.load().await?;
+        let merged = config::merge(&loaded.sources);
+        merged
+            .servers
+            .get(name)
+            .cloned()
+            .ok_or_else(|| McpError::NotFound(name.to_owned()))
+    }
+
+    fn start_connect(&mut self, entry: McpServerEntry, reply: Option<Reply<McpServerStatus>>) {
+        let name = entry.name.clone();
+        self.tear_down(&name);
+        self.generation += 1;
+        let generation = self.generation;
+        self.slots
+            .insert(name.clone(), Slot::Connecting(generation));
+        let link = Link {
+            server: name.clone(),
+            generation,
+            events: self.events.clone(),
+            elicitations: Arc::clone(&self.elicitations),
+            directory: Arc::clone(&self.directory),
+            launcher: Arc::clone(&self.launcher),
+        };
+        let runtime = Arc::clone(&self.runtime);
+        let scope = self.scope.clone();
+        let service = self.service.clone();
+        let events = self.events.clone();
+        tokio::spawn(async move {
+            let result =
+                match connection::connect(&entry, &link).await {
+                    Ok(linked) => Connected::link(linked, entry, runtime, &scope, service).map_err(
+                        |message| ConnectFailure {
+                            message,
+                            stderr_tail: String::new(),
+                        },
+                    ),
+                    Err(failure) => Err(failure),
+                };
+            if events
+                .send(ServerEvent::Established {
+                    server: name,
+                    generation,
+                    result,
+                    reply,
+                })
+                .is_err()
+            {
+                tracing::debug!("the MCP registry is no longer listening");
+            }
+        });
+    }
+
+    /// 停止使用一台服务器的连接：注销它的工具并断开连接。
+    fn tear_down(&mut self, name: &str) {
+        if let Some(slot) = self.slots.remove(name)
+            && let Slot::Connected(connected) = slot
+        {
+            connected.retire();
+        }
+    }
+
+    /// 写入一台服务器的配置，回复写入之前是否已有同名服务器。连接由调用方在
+    /// 收到回复后另行发起：登记任务不能在这里等待自己的连接结果。
+    async fn add(&mut self, request: McpAddRequest) -> Result<bool, McpError> {
+        let name = request.name.clone();
+        check_name(&name)?;
+        let raw = match request.source {
+            McpAddSource::Market { .. } => {
+                return Err(McpError::Unsupported(
+                    "installing from the market is not available; pass the full configuration with source \"config\""
+                        .to_owned(),
+                ));
+            }
+            McpAddSource::Config {
+                transport,
+                tool_overrides,
+            } => {
+                let mut raw = serde_json::to_value(&transport)
+                    .map_err(|error| McpError::Invalid(error.to_string()))?;
+                if !tool_overrides.is_empty() {
+                    let overrides = serde_json::to_value(&tool_overrides)
+                        .map_err(|error| McpError::Invalid(error.to_string()))?;
+                    if let Some(fields) = raw.as_object_mut() {
+                        fields.insert("tools".to_owned(), overrides);
+                    }
+                }
+                raw
+            }
+        };
+        if !request.persist {
+            self.store.add_dynamic(&name, raw);
+            return Ok(false);
+        }
+        let scope = request.scope.unwrap_or(McpScope::Project);
+        let writable = WritableScope::try_from(scope)?;
+        let loaded = self.store.load().await?;
+        let existed = loaded
+            .sources
+            .iter()
+            .any(|source| source.scope == scope && source.servers.contains_key(&name));
+        if existed && !request.overwrite {
+            return Err(McpError::Conflict(format!(
+                "MCP server {name} already exists in scope \"{}\"",
+                scope.as_str()
+            )));
+        }
+        self.store.set_server(writable, &name, Some(&raw)).await?;
+        Ok(existed)
+    }
+
+    async fn remove(
+        &mut self,
+        name: &str,
+        scope: Option<McpScope>,
+    ) -> Result<McpRemovedServer, McpError> {
+        let loaded = self.store.load().await?;
+        let merged = config::merge(&loaded.sources);
+        // 指定了作用域时只看那个来源；没有指定时移除生效的那一个。
+        let removed = match scope {
+            Some(scope) => loaded
+                .sources
+                .iter()
+                .find(|source| source.scope == scope)
+                .and_then(|source| {
+                    source.servers.contains_key(name).then(|| McpRemovedServer {
+                        name: name.to_owned(),
+                        scope,
+                        config_path: source.config_path.clone(),
+                    })
+                }),
+            None => merged
+                .servers
+                .get(name)
+                .map(|entry| McpRemovedServer {
+                    name: entry.name.clone(),
+                    scope: entry.scope,
+                    config_path: entry.config_path.clone(),
+                })
+                .or_else(|| {
+                    merged.invalid.get(name).map(|invalid| McpRemovedServer {
+                        name: name.to_owned(),
+                        scope: invalid.scope,
+                        config_path: invalid.config_path.clone(),
+                    })
+                }),
+        }
+        .ok_or_else(|| McpError::NotFound(name.to_owned()))?;
+        match removed.scope {
+            McpScope::Dynamic => self.store.remove_dynamic(name),
+            McpScope::Enterprise | McpScope::Additional => {
+                return Err(McpError::Unsupported(format!(
+                    "MCP servers in scope \"{}\" cannot be removed here",
+                    removed.scope.as_str()
+                )));
+            }
+            _ => {
+                let writable = WritableScope::try_from(removed.scope)?;
+                self.store.set_server(writable, name, None).await?;
+            }
+        }
+        self.tear_down(name);
+        Ok(removed)
+    }
+
+    /// 断开同时表示停用：下次启动时不再自动连接。等待审批的项目级服务器记为
+    /// 已拒绝，其余记入停用列表。
+    async fn disconnect(&mut self, name: &str) -> Result<McpServerStatus, McpError> {
+        let loaded = self.store.load().await?;
+        let merged = config::merge(&loaded.sources);
+        let entry = merged
+            .servers
+            .get(name)
+            .ok_or_else(|| McpError::NotFound(name.to_owned()))?;
+        let verdict = decision::decide(entry, &loaded.policy);
+        self.tear_down(name);
+        let list = match verdict {
+            Verdict::Pending => {
+                let mut rejected = loaded.policy.rejected_project.clone();
+                rejected.insert(name.to_owned());
+                Some((ListKey::RejectedProject, rejected))
+            }
+            Verdict::Connect => {
+                let mut disabled = loaded.policy.disabled.clone();
+                disabled.insert(name.to_owned());
+                Some((ListKey::Disabled, disabled))
+            }
+            Verdict::Disabled(_) | Verdict::Denied(_) => None,
+        };
+        if let Some((key, values)) = list {
+            let values: Vec<String> = values.into_iter().collect();
+            if let Err(error) = self
+                .store
+                .set_list(WritableScope::Local, key, &values)
+                .await
+            {
+                tracing::warn!(error = %error, "the disabled list cannot be updated");
+            }
+        }
+        self.status_of(name).await
+    }
+}
+
+/// 远端服务器是否带有凭据；本地子进程没有这个概念。
+fn authenticated(entry: &McpServerEntry) -> Option<bool> {
+    match &entry.transport {
+        mcp_contracts::McpTransportConfig::Stdio { .. } => None,
+        mcp_contracts::McpTransportConfig::Http { headers, .. }
+        | mcp_contracts::McpTransportConfig::Sse { headers, .. } => Some(
+            headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("authorization")),
+        ),
+    }
+}
+
+fn check_name(name: &str) -> Result<(), McpError> {
+    let valid = !name.is_empty()
+        && name.len() <= NAME_MAX_CHARS
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(McpError::Invalid(
+            "the server name must be 1 to 64 letters, digits, '-' or '_'".to_owned(),
+        ))
+    }
+}
+
+fn deliver<T>(reply: Reply<T>, value: Result<T, McpError>) {
+    if reply.send(value).is_err() {
+        tracing::debug!("the caller of an MCP operation is no longer waiting");
+    }
+}
+
+/// 把传输层或服务器的错误转成给调用方看的一句话。
+fn describe(error: ServiceError) -> String {
+    match error {
+        ServiceError::TransportClosed => "the connection to the server was closed".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+impl McpBackend for Registry {
+    fn connected_servers(&self) -> Vec<McpServerSummary> {
+        let overview = self.overview.read().map(|overview| overview.clone());
+        match overview {
+            Ok(overview) => overview
+                .into_iter()
+                .map(|(name, tool_count)| McpServerSummary { name, tool_count })
+                .collect(),
+            // 锁被破坏时按没有服务器处理；下一次状态变化会重新写入。
+            Err(poisoned) => {
+                drop(poisoned);
+                Vec::new()
+            }
+        }
+    }
+
+    fn servers(&self) -> McpFuture<'_, Vec<McpServerStatus>> {
+        Box::pin(self.request(Command::Servers))
+    }
+
+    fn add(&self, request: McpAddRequest) -> McpFuture<'_, McpAddOutcome> {
+        let name = request.name.clone();
+        Box::pin(async move {
+            let existed = self.request(|reply| Command::Add(request, reply)).await?;
+            let status = self.connect(&name).await?;
+            Ok(McpAddOutcome { status, existed })
+        })
+    }
+
+    fn remove(&self, name: &str, scope: Option<McpScope>) -> McpFuture<'_, McpRemovedServer> {
+        // 借用的参数先转成拥有所有权的值，返回的将来只借用登记表本身。
+        let name = name.to_owned();
+        Box::pin(self.request(move |reply| Command::Remove(name, scope, reply)))
+    }
+
+    fn connect(&self, name: &str) -> McpFuture<'_, McpServerStatus> {
+        let name = name.to_owned();
+        Box::pin(self.request(move |reply| Command::Connect(name, reply)))
+    }
+
+    fn disconnect(&self, name: &str) -> McpFuture<'_, McpServerStatus> {
+        let name = name.to_owned();
+        Box::pin(self.request(move |reply| Command::Disconnect(name, reply)))
+    }
+
+    fn disconnect_all(&self) -> McpFuture<'_, usize> {
+        Box::pin(self.request(Command::DisconnectAll))
+    }
+
+    fn tools(&self) -> McpFuture<'_, Vec<McpToolInfo>> {
+        Box::pin(self.request(Command::Tools))
+    }
+
+    fn call_tool(
+        &self,
+        server: &str,
+        tool: &str,
+        arguments: serde_json::Value,
+    ) -> McpFuture<'_, McpToolResult> {
+        let server = server.to_owned();
+        let tool = tool.to_owned();
+        Box::pin(async move {
+            let connected = self
+                .request(|reply| Command::CallTool {
+                    server: server.clone(),
+                    tool: tool.clone(),
+                    reply,
+                })
+                .await?;
+            let Some(arguments) = arguments.as_object().cloned() else {
+                return Err(McpError::Invalid(
+                    "tool arguments must be an object".to_owned(),
+                ));
+            };
+            let params = {
+                let mut params = CallToolRequestParams::default();
+                params.name = tool.clone().into();
+                params.arguments = Some(arguments);
+                params
+            };
+            let limit = Duration::from_millis(
+                connected
+                    .entry
+                    .call_timeout_ms
+                    .unwrap_or(DEFAULT_CALL_TIMEOUT_MS),
+            );
+            let outcome =
+                tokio::time::timeout(limit, connected.linked.connection.peer.call_tool(params))
+                    .await;
+            match outcome {
+                Err(_elapsed) => Err(McpError::Timeout),
+                Ok(Err(error)) => Err(McpError::ToolCall {
+                    server,
+                    tool,
+                    message: describe(error),
+                }),
+                Ok(Ok(result)) => Ok(convert(result)),
+            }
+        })
+    }
+
+    fn elicitations(&self) -> McpFuture<'_, Vec<McpElicitation>> {
+        Box::pin(self.request(Command::Elicitations))
+    }
+
+    fn reply_elicitation(
+        &self,
+        server: &str,
+        elicitation_id: Option<&str>,
+        action: ElicitationAction,
+        content: Option<serde_json::Value>,
+    ) -> McpFuture<'_, ()> {
+        let server = server.to_owned();
+        let elicitation_id = elicitation_id.map(str::to_owned);
+        Box::pin(async move {
+            self.elicitations
+                .reply(&server, elicitation_id.as_deref(), action, content)
+        })
+    }
+}
+
+impl Registry {
+    async fn request<T>(&self, make: impl FnOnce(Reply<T>) -> Command) -> Result<T, McpError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(make(tx))
+            .await
+            .map_err(|_| McpError::Unavailable("the MCP registry is not running".to_owned()))?;
+        rx.await.map_err(|_| {
+            McpError::Unavailable("the MCP registry stopped handling the request".to_owned())
+        })?
+    }
+}
+
+/// 把 `rmcp` 的结果转成契约里的类型。
+fn convert(result: CallToolResult) -> McpToolResult {
+    let content = result
+        .content
+        .into_iter()
+        .map(|block| match block {
+            ContentBlock::Text(text) => McpContent::Text { text: text.text },
+            ContentBlock::Image(image) => McpContent::Image {
+                data: image.data,
+                mime_type: image.mime_type,
+            },
+            ContentBlock::Audio(audio) => McpContent::Audio {
+                data: audio.data,
+                mime_type: audio.mime_type,
+            },
+            ContentBlock::Resource(embedded) => match embedded.resource {
+                ResourceContents::TextResourceContents {
+                    uri,
+                    mime_type,
+                    text,
+                    ..
+                } => McpContent::Resource {
+                    uri,
+                    mime_type,
+                    text: Some(text),
+                    blob: None,
+                },
+                ResourceContents::BlobResourceContents {
+                    uri,
+                    mime_type,
+                    blob,
+                    ..
+                } => McpContent::Resource {
+                    uri,
+                    mime_type,
+                    text: None,
+                    blob: Some(blob),
+                },
+                // `ResourceContents` 可能增加新的种类；无法识别的内容以占位表示。
+                _ => McpContent::Other(serde_json::Value::String(
+                    "an unsupported resource".to_owned(),
+                )),
+            },
+            // `ContentBlock` 可能增加新的种类；无法识别的内容块以占位表示，不丢失其余内容。
+            _ => McpContent::Other(serde_json::Value::String(
+                "an unsupported content block".to_owned(),
+            )),
+        })
+        .collect();
+    McpToolResult {
+        content,
+        structured: result.structured_content,
+        is_error: result.is_error.unwrap_or(false),
+    }
+}

@@ -25,6 +25,7 @@ use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
+use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -73,6 +74,7 @@ use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
+use mcp_contracts::McpService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
@@ -171,6 +173,30 @@ pub(super) async fn mount(
     .await?;
     state.tool_assembly = Some(assembly);
     state.subprocess_host = Some(subprocess_host);
+    // MCP 客户端把服务器的工具登记到工具运行时，所以放在运行时之后挂载。项目级
+    // 配置和子进程的工作目录与其他工具的工作目录一致。stdio 服务器由装配层启动：
+    // 工具与扩展域的插件不直接创建进程，可执行文件交给子进程执行器解析。
+    // 它还要先于扩展上下文插件上线：上下文里的 MCP 服务器清单在激活时取得
+    // MCP 服务的句柄。
+    let subprocess = runtime
+        .service::<subprocess_contracts::SubprocessExecutorService>()
+        .map_err(io::Error::other)?;
+    let mcp_config = McpConfig::new(
+        &tool_cwd,
+        Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
+    )
+    .with_tool_scope(
+        state
+            .tool_runtime
+            .as_ref()
+            .expect("tool runtime")
+            .authority
+            .root_scope(),
+    );
+    let mcp = runtime
+        .mount_service::<_, McpService>(McpPlugin, mcp_config)
+        .await?;
+    state.bind_mcp(mcp);
     let mut config = config_from_process(crate::PRODUCT_VERSION);
     config.provider = feature_flags.provider;
     config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
@@ -576,6 +602,8 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
+    runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
     // 必须先于它们卸载。
     if let Some(assembly) = state.skill_command_assembly.take() {

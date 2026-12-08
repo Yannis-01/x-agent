@@ -123,6 +123,8 @@ pub struct ServerState {
         Option<Arc<skill_command_contracts::SlashCommandRegistryService>>,
     pub(crate) managed_skills: Option<Arc<skill_command_contracts::SkillCatalogService>>,
     pub(crate) managed_commands: Option<Arc<skill_command_contracts::CommandCatalogService>>,
+    /// MCP 服务。未装配时 MCP 接口统一返回不可用。
+    managed_mcp: Option<Arc<mcp_contracts::McpService>>,
     /// 子代理定义目录。只用于回答“有哪些子代理及其定义”；派发与执行不经过它。
     pub(crate) managed_subagents:
         Option<Arc<subagent_management_contracts::SubagentCatalogService>>,
@@ -194,6 +196,7 @@ impl ServerState {
             managed_slash_commands: None,
             managed_skills: None,
             managed_commands: None,
+            managed_mcp: None,
             managed_subagents: None,
             context_attachments: None,
             reapprovals: Default::default(),
@@ -264,6 +267,15 @@ impl ServerState {
         service: Arc<skill_command_contracts::CommandCatalogService>,
     ) {
         self.managed_commands = Some(service);
+    }
+
+    pub(crate) fn bind_mcp(&mut self, service: Arc<mcp_contracts::McpService>) {
+        self.managed_mcp = Some(service);
+    }
+
+    /// MCP 服务；没有装配时返回 `None`。
+    pub(crate) fn managed_mcp(&self) -> Option<&Arc<mcp_contracts::McpService>> {
+        self.managed_mcp.as_ref()
     }
 
     pub(crate) fn bind_subagents(
