@@ -11,9 +11,9 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
-use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext, Service};
+use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service};
 use core_bootstrap::LocalService;
-use core_contracts::{PluginId, SessionId};
+use core_contracts::{AgentId, PluginId, SessionId, ToolCallId};
 use core_wire::responses::session::MessageWithPartsArrayWithCursor;
 use core_wire::responses::session::MessageWithPartsInfo;
 use serde_json::{Value, json};
@@ -21,6 +21,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
+use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
+use tool_execution_contracts::{
+    ToolAuthority, ToolCall, ToolExecutionState, ToolInvocationReference, ToolInvocationResult,
+    ToolName, ToolOutcome, ToolResult,
+};
 
 const AUTH: &str = "revert-context-token";
 const DEADLINE: Duration = Duration::from_secs(10);
@@ -71,6 +76,19 @@ impl Probe {
             .service_snapshot::<SessionService>()
             .map_err(io::Error::other)
             .expect("session service is published")
+    }
+
+    /// 在真实服务的 Cordis 上下文上发布事件。
+    fn emit<E: Event>(&self, payload: E::Args) {
+        let context = self
+            .0
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("the probe plugin is active")
+            .context()
+            .clone();
+        context.emit::<E>(payload).expect("event is dispatched");
     }
 }
 
@@ -183,6 +201,61 @@ fn message_id(info: &MessageWithPartsInfo) -> &str {
     }
 }
 
+fn edit_arguments(file: &std::path::Path) -> Value {
+    json!({
+        "file_path": file.to_string_lossy(),
+        "old_string": "before\n",
+        "new_string": "after\n",
+    })
+}
+
+/// 构造一条 `tool.execute.result` 通知：模拟 `Edit` 已成功落盘。
+fn tool_result_notice(
+    session: &SessionId,
+    file: &std::path::Path,
+    tool_use_id: &str,
+) -> ToolResultNotice {
+    let caller = ToolAuthority::default()
+        .caller(AgentId::new("agent-test"), session.clone(), Vec::new())
+        .expect("trusted caller");
+    let call = Arc::new(ToolCall {
+        call_id: ToolCallId::new(tool_use_id),
+        name: ToolName::new("Edit").expect("tool name"),
+        arguments: Value::Null,
+    });
+    let result = ToolInvocationResult::new(
+        call,
+        caller.reference(),
+        Some(Arc::new(edit_arguments(file))),
+        None,
+        Ok(ToolOutcome::Completed(ToolResult::text("Edited note.txt"))),
+        ToolExecutionState::Returned,
+    );
+    ToolResultNotice {
+        invocation: ToolInvocationReference::new(),
+        sequence: 1,
+        result: Arc::new(result),
+    }
+}
+
+async fn wait_for_turn_diffs(address: SocketAddr, session_id: &str) -> Value {
+    for _ in 0_u32..100_u32 {
+        let (status, value) = request(
+            address,
+            "GET",
+            &format!("/api/v1/session/{session_id}/turn-diffs"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{value}");
+        if value.as_array().is_some_and(|items| !items.is_empty()) {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("turn diff was not recorded before timeout");
+}
+
 #[tokio::test]
 async fn revert_keeps_context_before_the_target_and_allows_new_messages() {
     let directory = tempfile::tempdir().unwrap();
@@ -281,6 +354,149 @@ async fn revert_keeps_context_before_the_target_and_allows_new_messages() {
         vec!["u1".to_string(), "a1".to_string(), "u3".to_string()],
         "{messages}"
     );
+
+    stop_server(stop, server).await;
+}
+
+#[tokio::test]
+async fn file_edit_is_visible_as_turn_diff_and_restored_by_revert() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("note.txt");
+    let (address, stop, server, probe) = start(directory.path()).await;
+
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+
+    // 用户消息 + 带 ToolUse 的助手消息：file-backup 用 tool_use_id 把文件变更挂到该消息上。
+    let session_id = SessionId::from(SESSION_ID);
+    append(&probe, &session_id, "u1", MessageRole::User, "edit note").await;
+    let edit_message = Message {
+        id: MessageId("a1".to_string()),
+        uuid: "uuid-a1".to_string(),
+        role: MessageRole::Assistant,
+        kind: MessageKind::Conversation,
+        content: vec![MessageBlock::ToolUse {
+            id: context_management_contracts::pending_deps::ToolUseId("toolu-1".to_string()),
+            name: "Edit".to_string(),
+            input: edit_arguments(&file),
+        }],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
+    };
+    probe
+        .sessions()
+        .api
+        .append_message(&session_id, edit_message, None)
+        .await
+        .expect("append edit message");
+
+    // 工具已落盘：磁盘上是编辑后的内容；file-backup 从参数还原编辑前内容并备份。
+    std::fs::write(&file, "after\n").unwrap();
+    probe.emit::<ToolResultEvent>(tool_result_notice(&session_id, &file, "toolu-1"));
+
+    // 1. 轮次 diff 正确记录文件、增删行与 hunk。
+    let turn_diffs = wait_for_turn_diffs(address, SESSION_ID).await;
+    let turn = &turn_diffs[0];
+    assert_eq!(turn["userPromptPreview"], "edit note", "{turn_diffs}");
+    let files = turn["files"].as_array().expect("turn files");
+    assert_eq!(
+        files[0]["filePath"],
+        file.to_string_lossy().as_ref(),
+        "{turn_diffs}"
+    );
+    assert!(
+        files[0]["linesAdded"].as_u64().unwrap_or_default() > 0
+            || files[0]["linesRemoved"].as_u64().unwrap_or_default() > 0,
+        "turn diff records line changes: {turn_diffs}"
+    );
+    assert!(
+        files[0]["hunks"]
+            .as_array()
+            .is_some_and(|hunks| !hunks.is_empty()),
+        "turn diff records hunks: {turn_diffs}"
+    );
+
+    // 2. 文件列表可查询到该文件。
+    let (status, files_response) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/files"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{files_response}");
+    assert!(
+        files_response["files"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["filePath"] == file.to_string_lossy().as_ref())
+        }),
+        "session files include the edited file: {files_response}"
+    );
+
+    // 3. 工具之后文件又被改动；回退应恢复 PostToolUse 时的编辑前内容。
+    std::fs::write(&file, "changed\n").unwrap();
+    let (status, reverted) = request(
+        address,
+        "POST",
+        &format!("/api/v1/session/{SESSION_ID}/revert"),
+        Some(json!({ "messageID": "a1", "operation": "both" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{reverted}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "before\n",
+        "回退恢复编辑前文件内容: {reverted}"
+    );
+    assert_eq!(
+        reverted["revert"]["removedMessageIDs"],
+        json!(["a1"]),
+        "{reverted}"
+    );
+
+    // 4. 已回退的变更不再出现在 turn diff；会话视图也只剩 u1。
+    let (status, turn_diffs) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/turn-diffs"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{turn_diffs}");
+    assert!(
+        turn_diffs.as_array().is_some_and(|items| items.is_empty()),
+        "reverted changes disappear from turn diff: {turn_diffs}"
+    );
+    let (status, messages) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/message"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{messages}");
+    let decoded: MessageWithPartsArrayWithCursor =
+        serde_json::from_value(messages.clone()).expect("message view decodes");
+    let ids: Vec<String> = decoded
+        .data
+        .iter()
+        .map(|item| message_id(&item.info).to_string())
+        .collect();
+    assert_eq!(ids, vec!["u1".to_string()], "{messages}");
 
     stop_server(stop, server).await;
 }
