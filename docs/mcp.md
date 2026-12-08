@@ -244,6 +244,12 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
   文档列出的 `ws`、`sse-ide`、`ws-ide`、`sdk`、`in-process` 没有提供。
 - **配置字段**：设计文档里的 `authErrorPattern` 和 `headersHelper` 没有实现。需要认证的
   远端服务器目前通过 `oauth` 字段识别。
+- **工具按需加载**：设计文档要求工具定义不在会话启动时全部交给模型，由模型通过
+  `skill_search` 按需发现（工具元数据里的 `searchHint` 进入搜索索引），只有元数据里
+  `alwaysLoad` 为真的工具预先加载。目前没有按这个方式实现：已连接服务器的全部工具都
+  直接登记为普通工具，模型在每次请求里都能看到它们。要做到按需加载，需要工具运行时
+  和模型接入层支持“已登记、暂不下发”的工具；模型接入层的契约里有 `defer_loading`
+  字段，但目前没有任何模块使用它。
 - **市场**：`mcp.add` 的 `source="market"` 需要安装市场，目前返回 400。
 - **会话级服务器**：`mcp.add` 的 `persist=false` 只把配置登记在内存里，连接是整个进程
   共用的，`sessionId` 不隔离不同会话登记的服务器。
