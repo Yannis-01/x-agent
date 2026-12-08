@@ -27,6 +27,8 @@ const KIND_COMPACT: &str = "compact";
 const FIELD_UUID: &str = "uuid";
 const FIELD_TYPE: &str = "type";
 const FIELD_MESSAGE: &str = "message";
+/// 附件条目的载荷字段：`type=attachment` 的条目不带 `message` 信封。
+const FIELD_ATTACHMENT: &str = "attachment";
 const FIELD_OP: &str = "op";
 const FIELD_KIND: &str = "kind";
 const FIELD_FROM: &str = "from";
@@ -386,7 +388,8 @@ fn materialize(
     out
 }
 
-/// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带 `message`。
+/// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带载荷字段
+/// （普通消息带 `message` 信封，附件条目带顶层 `attachment`）。
 fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, String> {
     let Some(fields) = entry.as_object() else {
         return Err("inline entry is not an object".to_owned());
@@ -395,8 +398,14 @@ fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, 
     if !matches!(kind, Some("user" | "assistant" | "system" | "attachment")) {
         return Err(format!("inline entry type {kind:?} is not a message type"));
     }
-    if fields.get(FIELD_MESSAGE).is_none() {
-        return Err("inline entry has no message".to_owned());
+    // 内联条目来自序列化的写入形态，未经过顶层 null 剥离：判「带载荷」要看值本身。
+    let payload = if kind == Some("attachment") {
+        FIELD_ATTACHMENT
+    } else {
+        FIELD_MESSAGE
+    };
+    if fields.get(payload).is_none_or(Value::is_null) {
+        return Err(format!("inline entry has no {payload}"));
     }
     if fields
         .get(FIELD_UUID)
