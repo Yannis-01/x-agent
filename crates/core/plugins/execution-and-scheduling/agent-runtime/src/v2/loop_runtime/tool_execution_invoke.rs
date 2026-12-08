@@ -64,6 +64,7 @@ impl LoopEngine {
         };
         let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(ev::envelope(
             ev::ToolCallStartedEvent::NAME,
+            ctx.input.session_id.to_string(),
             ev::ToolCallStarted {
                 session_id: ctx.input.session_id.clone(),
                 run_id: ctx.input.run_id.clone(),
@@ -96,6 +97,7 @@ impl LoopEngine {
         let input = effective.unwrap_or(call.input);
         let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(ev::envelope(
             ev::ToolCallCompletedEvent::NAME,
+            ctx.input.session_id.to_string(),
             ev::ToolCallCompleted {
                 session_id: ctx.input.session_id.clone(),
                 run_id: ctx.input.run_id.clone(),

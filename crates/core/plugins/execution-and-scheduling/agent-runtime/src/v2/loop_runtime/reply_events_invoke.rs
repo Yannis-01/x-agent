@@ -183,6 +183,7 @@ impl<'a> ReplyEventEmitter<'a> {
             .plugin_ctx
             .emit::<ev::LlmReplyStartedEvent>(ev::envelope(
                 ev::LlmReplyStartedEvent::NAME,
+                self.session_id.to_string(),
                 ev::LlmReplyStarted {
                     session_id: self.session_id.clone(),
                     run_id: self.run_id.clone(),
@@ -215,6 +216,7 @@ impl<'a> ReplyEventEmitter<'a> {
             .plugin_ctx
             .emit::<ev::LlmReplyCompletedEvent>(ev::envelope(
                 ev::LlmReplyCompletedEvent::NAME,
+                self.session_id.to_string(),
                 ev::LlmReplyCompleted {
                     session_id: self.session_id.clone(),
                     run_id: self.run_id.clone(),
@@ -291,6 +293,7 @@ impl<'a> ReplyEventEmitter<'a> {
             .plugin_ctx
             .emit::<ev::LlmBlockReceivedEvent>(ev::envelope(
                 ev::LlmBlockReceivedEvent::NAME,
+                self.session_id.to_string(),
                 ev::LlmBlockReceived {
                     session_id: self.session_id.clone(),
                     run_id: self.run_id.clone(),
@@ -313,6 +316,7 @@ impl<'a> ReplyEventEmitter<'a> {
             .plugin_ctx
             .emit::<ev::LlmChunkReceivedEvent>(ev::envelope(
                 ev::LlmChunkReceivedEvent::NAME,
+                self.session_id.to_string(),
                 ev::LlmChunkReceived {
                     session_id: self.session_id.clone(),
                     run_id: self.run_id.clone(),

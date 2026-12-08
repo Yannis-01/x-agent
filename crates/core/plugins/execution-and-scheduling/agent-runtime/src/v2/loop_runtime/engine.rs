@@ -100,6 +100,7 @@ impl LoopEngine {
         };
         let _ = plugin_ctx.emit::<LoopStageEvent>(ev::envelope(
             LoopStageEvent::NAME,
+            ctx.input.session_id.to_string(),
             LoopStageNotification {
                 session_id: ctx.input.session_id.clone(),
                 run_id: ctx.run_id().clone(),

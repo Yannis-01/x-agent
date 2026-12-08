@@ -386,6 +386,12 @@ macro_rules! assert_envelope {
         assert!(!$payload.uuid.is_empty(), "uuid is filled");
         assert_eq!($payload.r#type, $name);
         assert_eq!($payload.source.as_deref(), Some("agent-runtime"));
+        let session = $payload.properties.session_id.to_string();
+        assert_eq!(
+            $payload.session_id.as_deref(),
+            Some(session.as_str()),
+            "envelope names the session"
+        );
         assert_eq!($payload.version, "v1");
         assert_eq!($payload.timestamp.len(), 24, "RFC 3339 with milliseconds");
         assert!(($payload.timestamp).ends_with('Z'), "timestamp is UTC");

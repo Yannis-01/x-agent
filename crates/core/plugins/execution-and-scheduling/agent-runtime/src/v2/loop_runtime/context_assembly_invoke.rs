@@ -33,6 +33,7 @@ impl LoopEngine {
         let turn_id = started.turn_id.clone();
         let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(ev::envelope(
             ev::ContextAssemblyStartedEvent::NAME,
+            ctx.input.session_id.to_string(),
             started,
         ));
         Self::report_emit_failure("loop.context_assembly_started", emitted);
@@ -48,6 +49,7 @@ impl LoopEngine {
         };
         let emitted = plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(ev::envelope(
             ev::ContextAssemblyCompletedEvent::NAME,
+            session_id.to_string(),
             ev::ContextAssemblyCompleted {
                 session_id,
                 run_id,

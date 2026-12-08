@@ -75,15 +75,20 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
             RuntimeEvent::StatusChanged(status) => {
                 ctx.emit::<ev::AgentStatusChangedEvent>(ev::envelope(
                     ev::AgentStatusChangedEvent::NAME,
+                    identity.session_id.to_string(),
                     ev::AgentStatusChanged {
                         identity: identity.clone(),
                         status: *status,
                     },
                 ))
             }
-            RuntimeEvent::AgentCompleted(payload) => ctx.emit::<ev::AgentCompletedEvent>(
-                ev::envelope(ev::AgentCompletedEvent::NAME, payload.clone()),
-            ),
+            RuntimeEvent::AgentCompleted(payload) => {
+                ctx.emit::<ev::AgentCompletedEvent>(ev::envelope(
+                    ev::AgentCompletedEvent::NAME,
+                    identity.session_id.to_string(),
+                    payload.clone(),
+                ))
+            }
         };
     }
 }
@@ -97,7 +102,11 @@ fn emit_lifecycle(
     // 生命周期事件的载荷类型相同，只是事件类型不同；统一在这里套上外层。
     macro_rules! emit_lifecycle_event {
         ($event:ty) => {
-            ctx.emit::<$event>(ev::envelope(<$event>::NAME, payload))
+            ctx.emit::<$event>(ev::envelope(
+                <$event>::NAME,
+                payload.identity.session_id.to_string(),
+                payload,
+            ))
         };
     }
     match event {

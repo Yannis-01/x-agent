@@ -556,6 +556,7 @@ async fn mount_delta_listener(
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
     root.emit::<LoopStageEvent>(events::envelope(
         LoopStageEvent::NAME,
+        turn.session_id.to_string(),
         LoopStageNotification {
             session_id: turn.session_id,
             run_id: RunId::new("r"),
@@ -576,6 +577,7 @@ async fn loop_stage_turn_start_requests_compaction() {
         .root
         .emit::<LoopStageEvent>(events::envelope(
             LoopStageEvent::NAME,
+            session.to_string(),
             LoopStageNotification {
                 session_id: session,
                 run_id: RunId::new("r"),
@@ -607,6 +609,7 @@ async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
         .root
         .emit::<LoopStageEvent>(events::envelope(
             LoopStageEvent::NAME,
+            session.to_string(),
             LoopStageNotification {
                 session_id: session,
                 run_id: RunId::new("r"),

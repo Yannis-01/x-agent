@@ -156,6 +156,7 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
 
     running.probe.emit::<ev::LlmReplyStartedEvent>(ev::envelope(
         ev::LlmReplyStartedEvent::NAME,
+        STARTED,
         ev::LlmReplyStarted {
             session_id: STARTED.into(),
             run_id: RunId::new("run-1"),
@@ -214,6 +215,7 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
         .probe
         .emit::<ev::LlmReplyCompletedEvent>(ev::envelope(
             ev::LlmReplyCompletedEvent::NAME,
+            STARTED,
             ev::LlmReplyCompleted {
                 session_id: STARTED.into(),
                 run_id: RunId::new("run-1"),
@@ -251,6 +253,7 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     // 运行时没有给出模式时使用默认模式。
     running.probe.emit::<ev::LlmReplyStartedEvent>(ev::envelope(
         ev::LlmReplyStartedEvent::NAME,
+        STARTED,
         ev::LlmReplyStarted {
             session_id: STARTED.into(),
             run_id: RunId::new("run-1"),
@@ -796,6 +799,7 @@ async fn message_part_events_reach_the_event_stream() {
         .probe
         .emit::<ev::LlmBlockReceivedEvent>(ev::envelope(
             ev::LlmBlockReceivedEvent::NAME,
+            PARTS,
             ev::LlmBlockReceived {
                 session_id: PARTS.into(),
                 run_id: RunId::new("run-1"),
@@ -834,6 +838,7 @@ async fn message_part_events_reach_the_event_stream() {
         .probe
         .emit::<ev::LlmChunkReceivedEvent>(ev::envelope(
             ev::LlmChunkReceivedEvent::NAME,
+            PARTS,
             ev::LlmChunkReceived {
                 session_id: PARTS.into(),
                 run_id: RunId::new("run-1"),
@@ -857,6 +862,7 @@ async fn message_part_events_reach_the_event_stream() {
         .probe
         .emit::<ev::LlmChunkReceivedEvent>(ev::envelope(
             ev::LlmChunkReceivedEvent::NAME,
+            PARTS,
             ev::LlmChunkReceived {
                 session_id: PARTS.into(),
                 run_id: RunId::new("run-1"),

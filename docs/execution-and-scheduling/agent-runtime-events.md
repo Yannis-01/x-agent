@@ -72,6 +72,7 @@
   "type": "agent-runtime/loop.tool_call_completed",
   "timestamp": "2026-12-08T02:48:00.407Z",
   "source": "agent-runtime",
+  "session_id": "s",
   "properties": {
     "session_id": "s",
     "run_id": "runtime-1-i1-r1",
@@ -94,6 +95,8 @@
 | `type` | 是 | 事件类型，即第 4 节里的事件名 |
 | `timestamp` | 是 | 事件产生的时间，RFC 3339 格式的 UTC 时间，精确到毫秒，由发布方填写 |
 | `source` | 否 | 发布事件的插件。agent-runtime 发布的事件统一填 `agent-runtime` |
+| `session_id` | 二选一 | 事件所属的会话。agent-runtime 的事件都属于一个会话，统一填写 |
+| `workspace` | 二选一 | 事件所属的目录。agent-runtime 的事件不填，用不到时不输出 |
 | `properties` | 是 | 业务载荷，即第 5 节定义的内容；标识、结果、文本等都放在这里 |
 | `meta` | 否 | 元信息，不和业务字段混放。目前只有 `tags`（字符串键值对）；没有标签时整个 `meta` 不输出 |
 | `version` | 是 | 外层结构和载荷的版本，目前为 `v1` |
@@ -101,11 +104,12 @@
 约定：
 
 - `uuid` 和 `timestamp` 由发布方在发布时生成；同一次发布里先生成外层，再交给事件总线。
+- `session_id` 和 `workspace` 至少填一个；外层提供 `validate` 检查这条约束。
 - 外层字段名固定，不随事件变化；不同事件的差别只体现在 `type` 和 `properties`。
 - waterfall 不使用这个外层：它的入参是钩子数据，返回值参与运行，不是通知。
 - 对外 SSE 事件的标识仍由事件总线分配，映射层只读取外层的 `properties`（需要时间时读取 `timestamp`），见第 7 节。
 
-外层结构是所有插件共用的约束，定义在契约仓的 `core-domain-events` crate（`src/envelope.rs`）：泛型结构 `EventEnvelope<P>`，`P` 是该事件的业务载荷类型，标识、时间、版本和序列化规则都由它规定。agent-runtime 的每个通知事件的 `Args` 就是对应的 `EventEnvelope<P>`，发布时通过该 crate 提供的 `envelope(事件名, 业务载荷)` 生成外层并填入来源。
+外层结构是所有插件共用的约束，定义在契约仓的 `core-domain-events` crate（`src/envelope.rs`）：泛型结构 `EventEnvelope<P>`，`P` 是该事件的业务载荷类型，标识、时间、版本和序列化规则都由它规定。agent-runtime 的每个通知事件的 `Args` 就是对应的 `EventEnvelope<P>`，发布时通过 `envelope(事件名, 会话标识, 业务载荷)` 生成外层并填入来源和会话。业务载荷里的 `session_id` 字段暂时保留，订阅方两种写法都能取到会话。
 
 ## 4. 事件清单
 
