@@ -26,10 +26,13 @@
 //! 映射表与级别口径见 [`super`] 的模块文档。日志只记长度、档位、耗时、reason 与 model id，
 //! 绝不记提示词原文、模型回复原文或文件内容（`AGENTS.md` 的日志规则）。
 //!
-//! # 未接线
+//! # 提示词格式
 //!
-//! - `TODO(design)`：改写提示词原文（[`OPTIMIZE_SYSTEM_PROMPT`]）设计稿只给语义、未给原文，
-//!   当前按语义自拟，待设计稿补齐后替换。
+//! 送进小模型的是一段自包含的用户消息（[`OPTIMIZE_PROMPT_TEMPLATE`]）：`<user_input>` 放待改写
+//! 文本，`<context_policy>` 约束"只用本消息上下文、不足时不编造"，`<available_context>` 给工作
+//! 目录、`<recent_conversation>` 给最近一小段对话（缺席时两段都填 `unavailable`，按策略不会被
+//! 引用），`<output_constraints>` 给同语言输出、不解释、无 markdown fence 与本次字符上限。
+//! 模板由设计侧给出，替代了此前按语义自拟的 system prompt（原 `TODO(design)` 已解除）。
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -67,21 +70,38 @@ const MEDIUM_INPUT_MAX_CHARS: usize = 500_usize;
 /// 占位符关键字，语义对齐设计稿正则的 `(?:Pasted text|Image|\.\.\.Truncated text)`。
 const PLACEHOLDER_KEYWORDS: [&str; 3] = ["Pasted text", "Image", "...Truncated text"];
 
-/// 用户提示词里「对话上下文」段的标题。
-const CONTEXT_HEADER: &str = "Conversation context:";
+/// 上下文不可用时填入的占位：`<context_policy>` 要求不要引用标记为 unavailable 的上下文。
+const UNAVAILABLE_CONTEXT: &str = "unavailable";
 
-/// 用户提示词里「待优化提示词」段的标题。
-const PROMPT_HEADER: &str = "Prompt to optimize:";
-
-/// 改写提示词的系统提示词。
+/// 送进小模型的提示词模板（设计侧给定，自包含，不再单独发 system prompt）。
 ///
-// TODO(design): 设计稿只给出语义（改写更清晰、保留原意与语言、引用原样保留、不解释），
-// 未给出提示词原文；以下常量按该语义自拟，待设计稿补齐原文后替换。
-const OPTIMIZE_SYSTEM_PROMPT: &str = "You rewrite a user's draft prompt so that it is clearer and \
-    more actionable. Keep the user's intent, meaning and language unchanged, and never answer the \
-    prompt yourself. Every reference in the draft must appear verbatim in the rewrite: bracketed \
-    placeholders such as [Pasted text #1] or [Image #2], and @-mentions including their quoting. \
-    Reply with the rewritten prompt only, without explanations, preambles or quotes.";
+/// 占位：`{user_input}` 待改写文本、`{cwd}` 工作目录、`{recent_conversation}` 最近一小段对话、
+/// `{max_output_chars}` 本次字符上限。设计稿原文用 `</xxx>`、`</>` 表示块闭合，这里按各块开口
+/// 标签补成对应闭合标签（`</available_context>` / `</recent_conversation>` /
+/// `</output_constraints>`）；若设计侧要求字面保留那三类写法，只改这一处常量即可。
+const OPTIMIZE_PROMPT_TEMPLATE: &str = "<user_input>\n\
+{user_input}\n\
+</user_input>\n\
+\n\
+<context_policy>\n\
+- 你只能使用本消息中提供的上下文。\n\
+- 如果上下文不足，不要编造 ；可以把不确定性写成“请先检查”而不是写成确定事实\n\
+- 如果某个上下文标记为 disabled 或 unavailable，不要引用它。\n\
+</context_policy>\n\
+\n\
+<available_context>\n\
+{cwd}\n\
+</available_context>\n\
+<recent_conversation>\n\
+{recent_conversation}\n\
+</recent_conversation>\n\
+\n\
+<output_constraints>\n\
+- 检测用户输入的主要语言，输出同语言\n\
+- 不要解释。\n\
+- 不要 markdown fence。\n\
+- 长度限制：{max_output_chars} characters。\n\
+</output_constraints>";
 
 /// 输入开头的斜杠命令前缀（AR-PO-03）。
 #[derive(Debug)]
@@ -109,6 +129,8 @@ pub struct ContextPromptOptimize {
     settings: Option<Arc<dyn OptimizeSettings>>,
     /// 静态配置：只在没有配置服务读取器时生效。
     config: PromptOptimizerConfig,
+    /// 模板 `<available_context>` 的工作目录；`None` 时取进程当前目录，取不到填 unavailable。
+    working_directory: Option<String>,
 }
 
 impl ContextPromptOptimize {
@@ -118,6 +140,7 @@ impl ContextPromptOptimize {
             catalog: Some(catalog),
             settings: None,
             config: PromptOptimizerConfig::default(),
+            working_directory: None,
         }
     }
 
@@ -127,6 +150,7 @@ impl ContextPromptOptimize {
             catalog: None,
             settings: None,
             config: PromptOptimizerConfig::default(),
+            working_directory: None,
         }
     }
 
@@ -134,6 +158,21 @@ impl ContextPromptOptimize {
     pub fn with_config(mut self, config: PromptOptimizerConfig) -> Self {
         self.config = config;
         self
+    }
+
+    /// 指定模板里的工作目录；测试用它固定 `<available_context>`，生产用进程当前目录。
+    pub fn with_working_directory(mut self, directory: Option<String>) -> Self {
+        self.working_directory = directory;
+        self
+    }
+
+    /// 模板里的工作目录：优先注入值，其次进程当前目录；都取不到时返回 `None`（模板填 unavailable）。
+    fn resolved_working_directory(&self) -> Option<String> {
+        self.working_directory.clone().or_else(|| {
+            std::env::current_dir()
+                .ok()
+                .map(|path| path.to_string_lossy().into_owned())
+        })
     }
 
     /// 接入配置服务读取器：每次优化按当前工作区配置取值（AR-PO-06 的 `enabled` 同样读入）。
@@ -194,8 +233,13 @@ impl ContextPromptOptimize {
         let max_output_length = get_max_output_length(input_chars, HARD_CAP_CHARS);
         // ⑤ 引用提取（AR-PO-02）：占位符与 @ 引用。只扫交给模型的那段文本，前缀不参与改写。
         let references = extract_refs(body);
-        // ⑥ 组装请求：对话上下文非空时作为前置。
-        let user_prompt = build_user_prompt(conversation_context, body);
+        // ⑥ 按设计侧给的模板组装自包含用户消息：待改写文本 + 工作目录 + 最近对话 + 字符上限。
+        let user_prompt = build_user_prompt(
+            body,
+            self.resolved_working_directory(),
+            conversation_context,
+            max_output_length,
+        );
         // 分档结果同时作为本次调用的输出预算：小模型按 token 计价，字符上限取作上界
         // （中日韩文本约一字符一 token，ASCII 文本更宽松）。
         let remaining_tokens = max_output_length as u64;
@@ -276,10 +320,8 @@ impl ContextPromptOptimize {
             return Err(ModelQueryFailure::ModelUnavailable);
         };
         let request = KernelModelRequest {
-            messages: &[
-                KernelMessage::System(OPTIMIZE_SYSTEM_PROMPT.to_owned()),
-                KernelMessage::User(user_prompt.to_owned()),
-            ],
+            // 模板自包含：只发一条用户消息，不再单发 system prompt。
+            messages: &[KernelMessage::User(user_prompt.to_owned())],
             remaining_tokens,
             remaining_cost_micros: 0,
         };
@@ -619,17 +661,30 @@ fn push_unique<'a>(references: &mut Vec<&'a str>, reference: &'a str) {
     }
 }
 
-/// 组装送进模型的用户提示词：有对话上下文时前置，待优化文本在后。
-fn build_user_prompt(conversation_context: Option<&str>, prompt_to_optimize: &str) -> String {
-    match conversation_context
+/// 按模板组装送进模型的用户提示词。
+///
+/// 工作目录与最近对话为空（或缺席）时填 `unavailable`：`<context_policy>` 要求不引用这类上下文，
+/// 因此宁可在模板里显式标注不可用，也不留下会被模型当成"空内容"继续推断的空段。
+fn build_user_prompt(
+    prompt_to_optimize: &str,
+    working_directory: Option<String>,
+    recent_conversation: Option<&str>,
+    max_output_length: usize,
+) -> String {
+    let available = working_directory
+        .as_deref()
+        .map(str::trim)
+        .filter(|directory| !directory.is_empty())
+        .unwrap_or(UNAVAILABLE_CONTEXT);
+    let recent = recent_conversation
         .map(str::trim)
         .filter(|context| !context.is_empty())
-    {
-        Some(context) => {
-            format!("{CONTEXT_HEADER}\n{context}\n\n{PROMPT_HEADER}\n{prompt_to_optimize}")
-        }
-        None => format!("{PROMPT_HEADER}\n{prompt_to_optimize}"),
-    }
+        .unwrap_or(UNAVAILABLE_CONTEXT);
+    OPTIMIZE_PROMPT_TEMPLATE
+        .replace("{user_input}", prompt_to_optimize)
+        .replace("{cwd}", available)
+        .replace("{recent_conversation}", recent)
+        .replace("{max_output_chars}", &max_output_length.to_string())
 }
 
 /// 把优化结果里缺失的引用追加到尾部（AR-PO-02）：`{optimized}\n\n{missing refs}`。

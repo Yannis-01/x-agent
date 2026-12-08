@@ -28,14 +28,26 @@ use crate::codeagent::context_prompt_optimize::config::{
     SETTINGS_OWNER, WorkspaceSettings, config_from_view, register_fields,
 };
 use crate::support::fake_model::{
-    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
-    user_text,
+    FakeModel, ModelCallLog, RecordedModelCall, Reply, empty_catalog, fake_catalog, fake_model,
+    recorded_calls,
 };
 use crate::support::model_ref;
+
+/// 测试固定的工作目录，写进模板的 `<available_context>`。
+const WORKDIR: &str = "/work/project";
 
 /// 接入了给定假模型目录的优化器。
 fn optimizer(models: Vec<FakeModel>) -> ContextPromptOptimize {
     ContextPromptOptimize::new(Arc::new(fake_catalog(&models)))
+        .with_working_directory(Some(WORKDIR.to_owned()))
+}
+
+/// 模板整段落在唯一一条用户消息里（模板自包含，不再单发 system prompt）。
+fn prompt_of(call: &RecordedModelCall) -> &str {
+    match call.messages.as_slice() {
+        [KernelMessage::User(text)] => text,
+        other => panic!("模板应是唯一一条用户消息，实际：{other:?}"),
+    }
 }
 
 /// 单个小角色假模型的优化器：返回优化器与调用记录。
@@ -90,8 +102,8 @@ async fn the_slash_prefix_is_kept_verbatim_in_the_final_text() {
         panic!("优化应恰好调用模型一次：{calls:?}");
     };
     assert_eq!(
-        user_text(call),
-        build_user_prompt(None, "why does login fail"),
+        prompt_of(call),
+        build_user_prompt("why does login fail", Some(WORKDIR.to_owned()), None, 800),
         "交给模型的是前缀之后的文本"
     );
 }
@@ -358,11 +370,13 @@ async fn the_request_goes_to_the_small_model_with_a_single_shot_context() {
     assert_eq!(call.model, "small", "优化走小角色模型");
     assert_eq!(
         call.messages,
-        [
-            KernelMessage::System(OPTIMIZE_SYSTEM_PROMPT.to_owned()),
-            KernelMessage::User(build_user_prompt(Some("assistant: which login?"), prompt)),
-        ],
-        "系统提示加上一段用户提示（对话上下文前置）"
+        [KernelMessage::User(build_user_prompt(
+            prompt,
+            Some(WORKDIR.to_owned()),
+            Some("assistant: which login?"),
+            800,
+        ))],
+        "模板自包含：只有一条用户消息，对话上下文进 <recent_conversation>"
     );
     // 输入 29 个字符（< 80）→ 800，作为本次调用的输出预算。
     assert_eq!(call.remaining_tokens, 800);
@@ -388,9 +402,84 @@ async fn a_blank_conversation_context_is_not_sent() {
         .unwrap();
     let calls = recorded_calls(&log);
     assert_eq!(
-        user_text(&calls[0]),
-        build_user_prompt(None, "make it clearer"),
-        "空白上下文不前置"
+        prompt_of(&calls[0]),
+        build_user_prompt("make it clearer", Some(WORKDIR.to_owned()), None, 800),
+        "空白上下文按 unavailable 标注，不进对话段"
+    );
+}
+
+// ─── 模板结构（设计侧给定格式） ──────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_template_is_self_contained_with_policy_context_and_constraints() {
+    let (api, log) = small_model(Reply::Text("Clearer rewrite."));
+    api.optimize_prompt("trim the noisy log", Some("user: logs are too long"))
+        .await
+        .unwrap();
+    let calls = recorded_calls(&log);
+    let prompt = prompt_of(&calls[0]);
+    // 顺序即模板顺序：三块都必须出现，且每块都闭合。
+    let positions = [
+        "<user_input>",
+        "</user_input>",
+        "<context_policy>",
+        "</context_policy>",
+        "<available_context>",
+        "</available_context>",
+        "<recent_conversation>",
+        "</recent_conversation>",
+        "<output_constraints>",
+        "</output_constraints>",
+    ]
+    .map(|tag| {
+        prompt
+            .find(tag)
+            .unwrap_or_else(|| panic!("模板缺少 {tag}：{prompt}"))
+    });
+    assert!(
+        positions.windows(2).all(|pair| pair[0] < pair[1]),
+        "模板块顺序不对：{prompt}"
+    );
+    // 三处填充：待改写文本、工作目录、最近对话、字符上限。
+    assert!(
+        prompt.contains("trim the noisy log"),
+        "待改写文本进 user_input"
+    );
+    assert!(prompt.contains(WORKDIR), "工作目录进 available_context");
+    assert!(
+        prompt.contains("user: logs are too long"),
+        "对话上下文进 recent_conversation"
+    );
+    assert!(
+        prompt.contains("长度限制：800 characters。"),
+        "输出约束里带上本次分档上限：{prompt}"
+    );
+    // 自包含：不再单发 system prompt。
+    assert_eq!(calls[0].messages.len(), 1, "只发一条用户消息");
+}
+
+#[tokio::test]
+async fn absent_context_blocks_are_marked_unavailable() {
+    let log = ModelCallLog::default();
+    let api = optimizer(vec![fake_model(
+        "small",
+        ModelRole::Small,
+        Reply::Text("Clearer rewrite."),
+        &log,
+    )])
+    .with_working_directory(Some("   ".to_owned()));
+    api.optimize_prompt("trim the noisy log", None)
+        .await
+        .unwrap();
+    let calls = recorded_calls(&log);
+    let prompt = prompt_of(&calls[0]);
+    assert!(
+        prompt.contains("<available_context>\nunavailable\n</available_context>"),
+        "工作目录空白按 unavailable 标注：{prompt}"
+    );
+    assert!(
+        prompt.contains("<recent_conversation>\nunavailable\n</recent_conversation>"),
+        "无对话上下文按 unavailable 标注：{prompt}"
     );
 }
 
