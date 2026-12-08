@@ -153,8 +153,8 @@ pub struct McpServerEntry {
     /// 配置里显式声明的 `enabled`。为 `Some(false)` 时按白名单处理：只有出现在
     /// 启用列表里才会连接。
     pub declared_enabled: Option<bool>,
-    /// 配置里声明的握手超时，单位毫秒；没有声明时使用插件的缺省值。
-    pub connect_timeout_ms: Option<u64>,
+    /// 配置里声明的单次工具调用超时，单位毫秒；没有声明时使用插件的缺省值。
+    pub call_timeout_ms: Option<u64>,
     /// 配置要求 OAuth 认证，却没有给出可以随请求发送的凭据。这样的服务器无法连接。
     pub needs_auth: bool,
     /// 配置文件的展示路径，分隔符统一成正斜杠；运行时登记的服务器没有。

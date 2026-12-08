@@ -14,7 +14,7 @@ fn entry(name: &str, scope: McpScope, declared_enabled: Option<bool>) -> McpServ
         },
         tool_overrides: Vec::new(),
         declared_enabled,
-        connect_timeout_ms: None,
+        call_timeout_ms: None,
         needs_auth: false,
         config_path: None,
     }

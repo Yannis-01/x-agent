@@ -233,6 +233,33 @@ async fn tools_can_be_called_through_the_service() {
     harness.fiber.dispose().await.unwrap();
 }
 
+/// 配置里的 `timeout` 是单次工具调用允许的毫秒数，这是设计文档里的定义。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_timeout_in_the_config_bounds_one_tool_call() {
+    let mut config = stdio_server::server_config();
+    config["timeout"] = json!(100_u64);
+    let harness = mount(json!({ "test": config })).await;
+
+    let error = harness
+        .mcp
+        .call_tool("test", "echo", json!({ "text": "sleep:600" }))
+        .await
+        .expect_err("the call must be cut off");
+    assert!(matches!(error, McpError::Timeout), "{error:?}");
+
+    // 超时只结束这一次调用，连接仍然可用。测试用的服务器逐个处理请求，先等它
+    // 做完上一次调用。
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    let result = harness
+        .mcp
+        .call_tool("test", "echo", json!({ "text": "hello" }))
+        .await
+        .unwrap();
+    assert_eq!(result.text(), "echo: hello");
+
+    harness.fiber.dispose().await.unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn calls_that_cannot_be_served_are_rejected_with_a_reason() {
     let harness = mount(json!({ "test": stdio_server::server_config() })).await;

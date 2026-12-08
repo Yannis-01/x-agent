@@ -34,7 +34,7 @@ fn parses_a_stdio_server_with_optional_fields() {
         }
     );
     assert_eq!(parsed.declared_enabled, Some(false));
-    assert_eq!(parsed.timeout_ms, Some(5000));
+    assert_eq!(parsed.call_timeout_ms, Some(5000));
     assert!(!parsed.needs_auth);
     assert_eq!(
         parsed.tool_overrides,

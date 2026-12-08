@@ -179,10 +179,20 @@ fn serve() {
 }
 
 fn call(params: &Value) -> Value {
+    let text = params["arguments"]["text"].as_str().unwrap_or_default();
     match params["name"].as_str().unwrap_or_default() {
-        "echo" => json!({
-            "content": [{ "type": "text", "text": format!("echo: {}", params["arguments"]["text"].as_str().unwrap_or_default()) }]
-        }),
+        "echo" => {
+            // 文本以 "sleep:" 开头时，先等待指定的毫秒数再回应，用来验证调用超时。
+            if let Some(millis) = text
+                .strip_prefix("sleep:")
+                .and_then(|rest| rest.parse().ok())
+            {
+                std::thread::sleep(std::time::Duration::from_millis(millis));
+            }
+            json!({
+                "content": [{ "type": "text", "text": format!("echo: {text}") }]
+            })
+        }
         "fail" => {
             json!({ "content": [{ "type": "text", "text": "the tool refuses to run" }], "isError": true })
         }

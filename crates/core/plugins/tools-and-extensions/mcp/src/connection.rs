@@ -33,8 +33,9 @@ use tokio_util::sync::CancellationToken;
 /// 留作失败原因的子进程标准错误的上限。
 const STDERR_TAIL_BYTES: usize = 8 * 1024;
 
-/// 没有配置 `timeout` 时，握手允许的毫秒数。
-const DEFAULT_CONNECT_TIMEOUT_MS: u64 = 30_000;
+/// 握手允许的时间。用 `npx` 这类命令启动的服务器第一次运行时要先下载程序包，
+/// 所以留出比较宽裕的时间。
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 
 pub(crate) struct Linked {
     /// 连接。
@@ -207,11 +208,8 @@ pub(crate) async fn connect(entry: &McpServerEntry, link: &Link) -> Result<Linke
         events: link.events.clone(),
         elicitations: Arc::clone(&link.elicitations),
     };
-    let timeout = Duration::from_millis(
-        entry
-            .connect_timeout_ms
-            .unwrap_or(DEFAULT_CONNECT_TIMEOUT_MS),
-    );
+    // 配置里的 `timeout` 是单次工具调用的上限，不用在握手上。
+    let timeout = CONNECT_TIMEOUT;
     // 三种传输的类型不同，这里统一成一个将来再等待。
     let established: Pin<Box<dyn Future<Output = Result<Connection, ConnectFailure>> + Send>> =
         match &entry.transport {

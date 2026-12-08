@@ -184,7 +184,7 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 | `type` | 全部 | 必填，`stdio`、`http` 或 `sse` |
 | `command`、`args`、`env` | `stdio` | 启动命令必填；子进程的工作目录是服务的工作目录 |
 | `url`、`headers` | `http`、`sse` | 地址必填 |
-| `timeout` | 全部 | 握手允许的毫秒数，缺省为 30000 |
+| `timeout` | 全部 | 单次工具调用允许的毫秒数，缺省为 300000。建立连接的握手最多等待 60 秒，不随这个字段变化 |
 | `enabled` | 全部 | 写成 `false` 的条目只有出现在 `enabledMcpServers` 里才会连接 |
 | `tools` | 全部 | 对单个工具的覆盖：`enabled: false` 不把该工具提供给模型，`description` 替换说明 |
 | `oauth` | `http`、`sse` | 声明之后，在没有请求头凭据的情况下服务器显示为“需要认证”，不会尝试连接 |
@@ -227,15 +227,18 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 - **参数定义**：服务器给出的定义先投影到工具运行时支持的写法。不能表达的约束
   （例如 `minimum`、`default`、`pattern`）不带入，由服务器自己校验。
 - **只读**：服务器的 `readOnlyHint` 为真时，工具登记为只读，可以与其他工具并行执行。
-- **调用**：调用经插件转回服务器，单次最多等待五分钟。服务器报告的错误作为结果
-  返回；没有到达服务器的调用是执行错误。
+- **调用**：调用经插件转回服务器，单次最多等待配置里的 `timeout`，缺省五分钟。服务器
+  报告的错误作为结果返回；没有到达服务器的调用是执行错误。
 - **内容**：返回给模型的是文本。图片、音频等非文本内容不进入模型的上下文，结果里
   以一行说明代替。
 
 ## 6. 当前的限制和需要对齐的事项
 
 - **传输**：`stdio` 和 `http`（Streamable HTTP）可用。`sse` 的条目会被接受，但连接时
-  报告失败，因为当前的协议库不再提供这种传输；是否自行实现需要与负责人确认。
+  报告失败，因为当前的协议库不再提供这种传输；是否自行实现需要与负责人确认。设计
+  文档列出的 `ws`、`sse-ide`、`ws-ide`、`sdk`、`in-process` 没有提供。
+- **配置字段**：设计文档里的 `authErrorPattern` 和 `headersHelper` 没有实现。需要认证的
+  远端服务器目前通过 `oauth` 字段识别。
 - **市场**：`mcp.add` 的 `source="market"` 需要安装市场，目前返回 400。
 - **会话级服务器**：`mcp.add` 的 `persist=false` 只把配置登记在内存里，连接是整个进程
   共用的，`sessionId` 不隔离不同会话登记的服务器。

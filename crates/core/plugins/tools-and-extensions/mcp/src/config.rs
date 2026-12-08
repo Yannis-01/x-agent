@@ -27,8 +27,8 @@ pub(crate) struct ParsedServer {
     pub tool_overrides: Vec<McpToolOverride>,
     /// 配置里显式声明的 `enabled`。
     pub declared_enabled: Option<bool>,
-    /// 连接超时，单位毫秒。
-    pub timeout_ms: Option<u64>,
+    /// 单次工具调用允许的时间，单位毫秒。
+    pub call_timeout_ms: Option<u64>,
     /// 配置要求 OAuth 认证，却没有给出可以随请求发送的凭据。
     pub needs_auth: bool,
 }
@@ -91,7 +91,7 @@ pub(crate) fn parse_server(value: &Value) -> Result<ParsedServer, String> {
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return Err("\"enabled\" must be a boolean".to_owned()),
     };
-    let timeout_ms =
+    let call_timeout_ms =
         match fields.get("timeout") {
             None => None,
             Some(value) => Some(value.as_u64().filter(|millis| *millis > 0).ok_or_else(|| {
@@ -105,7 +105,7 @@ pub(crate) fn parse_server(value: &Value) -> Result<ParsedServer, String> {
         transport,
         tool_overrides,
         declared_enabled,
-        timeout_ms,
+        call_timeout_ms,
         needs_auth,
     })
 }
@@ -229,7 +229,7 @@ pub(crate) fn merge(sources: &[SourceServers]) -> MergedConfig {
                             transport: parsed.transport,
                             tool_overrides: parsed.tool_overrides,
                             declared_enabled: parsed.declared_enabled,
-                            connect_timeout_ms: parsed.timeout_ms,
+                            call_timeout_ms: parsed.call_timeout_ms,
                             needs_auth: parsed.needs_auth,
                             config_path: source.config_path.clone(),
                         },

@@ -27,8 +27,8 @@ use std::time::Duration;
 use tokio::sync::{mpsc, oneshot};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
 
-/// 一次工具调用允许的时间，与设计规定的五分钟一致。
-const TOOL_CALL_TIMEOUT: Duration = Duration::from_secs(300);
+/// 没有配置 `timeout` 时，一次工具调用允许的毫秒数，与设计规定的五分钟一致。
+const DEFAULT_CALL_TIMEOUT_MS: u64 = 300_000;
 /// 服务器名的长度上限。
 const NAME_MAX_CHARS: usize = 64;
 
@@ -843,14 +843,21 @@ impl McpBackend for Registry {
                     "tool arguments must be an object".to_owned(),
                 ));
             };
-            let mut params = CallToolRequestParams::default();
-            params.name = tool.clone().into();
-            params.arguments = Some(arguments);
-            let outcome = tokio::time::timeout(
-                TOOL_CALL_TIMEOUT,
-                connected.linked.connection.peer.call_tool(params),
-            )
-            .await;
+            let params = {
+                let mut params = CallToolRequestParams::default();
+                params.name = tool.clone().into();
+                params.arguments = Some(arguments);
+                params
+            };
+            let limit = Duration::from_millis(
+                connected
+                    .entry
+                    .call_timeout_ms
+                    .unwrap_or(DEFAULT_CALL_TIMEOUT_MS),
+            );
+            let outcome =
+                tokio::time::timeout(limit, connected.linked.connection.peer.call_tool(params))
+                    .await;
             match outcome {
                 Err(_elapsed) => Err(McpError::Timeout),
                 Ok(Err(error)) => Err(McpError::ToolCall {
