@@ -80,10 +80,6 @@ runWithLog --name "Generate Rust SDK" generate-rust-sdk.log \
 sdk_rc=0
 runWithLog --name "Generate and compile TypeScript SDK" build-typescript-sdk.log \
     bash .ci/build-typescript-sdk.sh || sdk_rc=$?
-python_rc=0
-runWithLog --name "Generate Python SDK bindings and build wheel" build-python-sdk.log \
-    bash .ci/build-python-sdk.sh || python_rc=$?
-if (( sdk_rc == 0 )); then sdk_rc=$python_rc; fi
 
 # Each platform has a private Cargo target directory. One jobserver shares
 # compiler slots across both the release commands and BotGate's Cargo children.
@@ -100,6 +96,23 @@ cleanup_parallel() {
     rm -rf -- "$parallel_dir"
 }
 trap cleanup_parallel EXIT
+
+python_rc=0
+wheel_dir="$parallel_dir/python-sdk"
+if runWithLog --name "Generate Python SDK bindings and build wheel" build-python-sdk.log \
+        bash .ci/build-python-sdk.sh "$wheel_dir"; then
+    wheels=("$wheel_dir"/*.whl)
+    if [[ -f "${wheels[0]}" ]]; then
+        saveDist "${wheels[@]}" || python_rc=$?
+    else
+        echo "Python SDK build produced no wheel" >&2
+        python_rc=1
+    fi
+else
+    python_rc=$?
+fi
+if (( sdk_rc == 0 )); then sdk_rc=$python_rc; fi
+
 cancelled=0
 trap 'cancelled=129' HUP
 trap 'cancelled=130' INT
