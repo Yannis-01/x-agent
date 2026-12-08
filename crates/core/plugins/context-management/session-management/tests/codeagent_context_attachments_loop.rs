@@ -25,7 +25,7 @@ use context_management_contracts::context::service::context_attachments::Attachm
 use context_management_contracts::session::{Message, MessageBlock};
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Context, FiberHandle, Listener, ListenerOptions, PluginRunContext};
-use model_access_contracts::inference::{AdapterCall, ContentBlock, MessageContent};
+use model_access_contracts::inference::{AdapterCall, MessageContent, Role};
 use support::FakeSession;
 use support::loop_model::{AdapterCallLog, mount_recording_model};
 use support::prompt::{FakePrompt, FakePromptPlugin};
@@ -86,24 +86,13 @@ async fn mount_collector(root: &Context, seen: Arc<Mutex<Seen>>) -> FiberHandle 
     .unwrap()
 }
 
-/// 模型请求里出现的附件文本，按消息与块的顺序。
-fn request_attachment_texts(call: &AdapterCall) -> Vec<String> {
+/// 模型请求里出现的用户侧文本，按消息顺序；附件以用户侧文本消息进入请求。
+fn request_user_texts(call: &AdapterCall) -> Vec<String> {
     call.messages
         .iter()
-        .flat_map(|message| match &message.content {
-            MessageContent::Blocks(blocks) => blocks
-                .iter()
-                .filter_map(|block| match block {
-                    ContentBlock::Extension {
-                        block_type,
-                        payload,
-                    } if block_type == "context.attachment" => {
-                        payload["content"].as_str().map(ToString::to_string)
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>(),
-            MessageContent::Text(_) => Vec::new(),
+        .filter_map(|message| match (&message.role, &message.content) {
+            (Role::User, MessageContent::Text(text)) => Some(text.clone()),
+            _ => None,
         })
         .collect()
 }
@@ -200,7 +189,7 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
     let calls = calls.lock().unwrap();
     let call = calls.first().expect("一次 Run 至少发出一次模型请求");
     assert_eq!(
-        collected(request_attachment_texts(call)),
+        collected(request_user_texts(call)),
         vec![
             "attachment:context_assembly",
             "attachment:user_prompt_submit",
@@ -210,7 +199,7 @@ async fn a_real_run_collects_every_hook_point_and_injects_them_into_the_request(
     );
     // 自留项只在主线程发布：本次 Run 的来源是 main，日期附件恰好出现一次。
     assert_eq!(
-        request_attachment_texts(call)
+        request_user_texts(call)
             .iter()
             .filter(|text| text.starts_with("Today's date is now "))
             .count(),

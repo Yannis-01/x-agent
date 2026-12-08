@@ -194,7 +194,88 @@ async fn cancelled_run_skips_dynamic_collection() {
 }
 
 #[tokio::test]
-async fn date_change_and_token_usage_are_self_retained() {
+async fn usage_attachments_are_injected_once_per_turn_at_turn_start() {
+    // `token_usage` 默认关闭这一行为读进程级环境变量，断言前统一持锁串行。
+    let _env = support::env_lock::env_lock();
+    let usage = NormalizedTokenUsage {
+        output_tokens: 7_u64,
+        ..NormalizedTokenUsage::default()
+    };
+    let harness = harness_with_meter(
+        false,
+        FakeMeter {
+            per_message_tokens: 10_u64,
+            window: Some(1_000_u64),
+            last_usage: Some(usage),
+        },
+    )
+    .await;
+    // 跨日通知状态挂在进程上，本用例用专属会话，避免与其他用例共享同一份日期状态。
+    let session = SessionId::from("date-self-retained");
+    harness.fake.register(&session);
+
+    // 一轮的三个时机各收集一次。
+    for request in [
+        user_prompt_request(&session),
+        turn_start_request(&session),
+        turn_end_request(&session),
+    ] {
+        harness
+            .attachments
+            .on_collect_request(request)
+            .await
+            .unwrap();
+    }
+
+    let messages = harness.fake.messages_snapshot();
+    assert_eq!(
+        attachment_count(&messages, "date_change"),
+        1,
+        "跨日通知只注入一次"
+    );
+    assert_eq!(
+        attachment_count(&messages, "output_token_usage"),
+        1,
+        "输出用量只在轮次开始注入一次"
+    );
+    assert_eq!(
+        attachment_count(&messages, "token_usage"),
+        0,
+        "token_usage 默认关闭"
+    );
+}
+
+/// 用例期间打开 `token_usage` 附件的开关；结束时（含 panic）恢复，避免影响其他用例。
+struct EnableTokenUsage;
+
+impl Drop for EnableTokenUsage {
+    fn drop(&mut self) {
+        unsafe { std::env::remove_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT") }
+    }
+}
+
+/// 会话里指定类型的附件消息条数。
+fn attachment_count(messages: &[Message], kind: &str) -> usize {
+    messages
+        .iter()
+        .map(|message| {
+            message
+                .content
+                .iter()
+                .filter(|block| {
+                    matches!(block, MessageBlock::Attachment(value) if value["type"] == kind)
+                })
+                .count()
+        })
+        .sum()
+}
+
+#[tokio::test]
+async fn token_usage_is_injected_once_per_turn_only_when_enabled() {
+    let _env = support::env_lock::env_lock();
+    let _switch = EnableTokenUsage;
+    // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
+    unsafe { std::env::set_var("CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT", "1") };
     let usage = NormalizedTokenUsage {
         output_tokens: 7,
         ..NormalizedTokenUsage::default()
@@ -208,23 +289,29 @@ async fn date_change_and_token_usage_are_self_retained() {
         },
     )
     .await;
-    // 跨日通知状态挂在进程上，本用例用专属会话，避免与其他用例共享同一份日期状态。
-    let session = SessionId::from("date-self-retained");
+    let session = SessionId::from("token-usage-switch");
     harness.fake.register(&session);
 
-    harness
-        .attachments
-        .on_collect_request(turn_end_request(&session))
-        .await
-        .unwrap();
+    // 两轮，每轮依次经过用户输入提交 / 轮次开始 / 轮次结束。
+    for _ in 0..2 {
+        for request in [
+            user_prompt_request(&session),
+            turn_start_request(&session),
+            turn_end_request(&session),
+        ] {
+            harness
+                .attachments
+                .on_collect_request(request)
+                .await
+                .unwrap();
+        }
+    }
 
-    let messages = harness.fake.messages_snapshot();
-    assert!(messages.iter().any(|message| message.content.iter().any(
-        |block| matches!(block, MessageBlock::Attachment(value) if value["type"] == "date_change")
-    )));
-    assert!(messages.iter().any(|message| message.content.iter().any(
-        |block| matches!(block, MessageBlock::Attachment(value) if value["type"] == "token_usage")
-    )));
+    // 只在轮次开始注入：两轮共两条，用户输入提交与轮次结束不再重复注入。
+    assert_eq!(
+        attachment_count(&harness.fake.messages_snapshot(), "token_usage"),
+        2
+    );
 }
 
 #[tokio::test]

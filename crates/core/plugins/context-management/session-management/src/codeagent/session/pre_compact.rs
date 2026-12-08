@@ -15,6 +15,10 @@ use configuration_and_feature_flags_contracts::settings::{
 };
 use context_management_contracts::session::{Message, MessageKind};
 
+use crate::codeagent::compact_auto::config::{
+    FIELD_AUTO_COMPACT_ENABLED, FIELD_AUTO_COMPACT_THRESHOLD,
+};
+
 /// 设置项：是否展示 compact 前的消息。
 pub const FIELD_SHOW_PRE_COMPACT_MESSAGES: &str = "showPreCompactMessages";
 
@@ -31,11 +35,19 @@ pub fn env_disables_skip() -> bool {
     env_flag(ENV_DISABLE_PRECOMPACT_SKIP)
 }
 
-/// 把本插件拥有的设置项登记进配置目录；`showPreCompactMessages` 的默认值是 `true`。
+/// 把本逻辑插件（session_management）拥有的设置项登记进配置目录。
+///
+/// 配置目录按插件 ID 只接受一组字段：同一插件的各个组件（会话、自动压缩）都登记这同一份
+/// 完整清单，重复登记同一份是空操作。`showPreCompactMessages` 与 `autoCompactEnabled`
+/// 默认为 `true`；未配置 `autoCompactThrd` 时阈值回退到构建期比例。
 pub fn register_fields(registry: &ConfigSchemaRegistry) -> Result<(), SettingsError> {
     registry.register_fields(Registration::new(
         crate::PLUGIN_ID,
-        [FieldSpec::boolean(FIELD_SHOW_PRE_COMPACT_MESSAGES).default_value(true)],
+        [
+            FieldSpec::boolean(FIELD_SHOW_PRE_COMPACT_MESSAGES).default_value(true),
+            FieldSpec::boolean(FIELD_AUTO_COMPACT_ENABLED).default_value(true),
+            FieldSpec::number(FIELD_AUTO_COMPACT_THRESHOLD).range(0.0_f64, 1.0_f64),
+        ],
     ))
 }
 
