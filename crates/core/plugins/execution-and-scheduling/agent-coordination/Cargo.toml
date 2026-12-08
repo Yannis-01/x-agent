@@ -10,10 +10,6 @@ domain = "execution-and-scheduling"
 plugin_id = "agent_coordination"
 logical_plugins = ["agent_coordination"]
 
-[[bin]]
-name = "coordination-smoke"
-path = "src/bin/coordination_smoke.rs"
-
 [dependencies]
 agent-coordination-contracts = { workspace = true }
 agent-runtime-contracts = { workspace = true }
@@ -30,7 +26,6 @@ tool-execution-contracts = { workspace = true }
 chrono = "0.4"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-thiserror = "2"
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }

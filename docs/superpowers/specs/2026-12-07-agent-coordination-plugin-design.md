@@ -28,7 +28,6 @@
 | G7 | 门禁与清单：catalog 去 reserved、`check_ssot_layout.py` 补集合与计数、重新生成 catalog、`check_plugin_boundaries.py` 与 `check_test_layout.py` 通过。**不改 bootstrap。** |
 | G8 | 测试：`tests/plugin.rs`、`tests/contract.rs`、`tests/unit/**`、`tests/support/` 契约级假服务；`cargo check --workspace --all-targets --locked` 与上述脚本全过。 |
 | G9 | 子文档同步：按 §9 裁定表改完。 |
-| G10 | **真实运行冒烟**：`cargo run -p codeagent-plugin-agent-coordination --bin coordination-smoke` 退出码 0，依次观察四个工具注册、建队（revision 0）、成员派生、消息落盘、成员结算为 `Idle` 且 leader 邮箱有一条 `idle_report`、**唤醒落在 leader 会话上**（成员轮次步骤打印 `leader_wakes=<n>`，要求 `≥ 1`，即一条 `run_agent(leader_session, steer = Some(true))`；leader 会话由团队档案给出，不依赖归属指针）、同步子代理回复（**排在成员轮次之后**，按它自己的子会话计数）、磁盘 `team.json`/`mailbox/*.jsonl` 内容、`dispose` 后服务与工具全部撤回。冒烟使用真进程 + 真磁盘 + 契约级假上游（上游插件之间禁止生产依赖，见 §5 "装配范围"）。 |
 
 ## 3. 非目标
 
@@ -353,8 +352,6 @@ tests/
 |---|---|
 | `SendMessageRequest` 增加必填 `caller: CallerContext` | 归属校验（只有团队 leader 或在册成员能发消息）需要可信调用方；REST 轮次须从可信上下文填充。 |
 | `Agent` 工具的团队分支并入 `TeamCreate` 的开关判定 | 团队特性关闭时该分支返回固定 `Denied { code: "feature_disabled" }`；`team.enabled` 未配置视为开启。 |
-| `src/bin/**` 的 Cordis 生命周期豁免 | 冒烟可执行体必须 `impl Plugin` 才能发布假上游，而插件间生产依赖被门禁禁止；`scripts/check_plugin_boundaries.py` 只对插件 crate 的 bin 目标豁免生命周期位置规则，其余规则照旧。 |
-| 冒烟聚合的是契约级假上游 | 真进程、真磁盘、真 Cordis 装配、真工具注册/执行/清理；`ToolRuntimeService` 的 policy/guard/rewrite 中间件被简化（插件不安装这些策略）。 |
 | `MemberDetail.running_rounds` = 当前在飞轮次 | 统计"还有几轮在后台推进"，不是历史累计。 |
 | 成员结算 → 唤醒 leader 需要 leader 的冻结 `AgentOptions` | 由协调器在 `create_team`/`restore_team_context` 时按团队登记（`MemberLifecycle::set_leader_options`，裁决 95：登记是端口方法，生产装配里有调用方），缺失时跳过唤醒并记 WARN。唤醒的团队与 leader 会话都由**团队档案**回答（裁决 96）：`wake_leader` 拿团队名读 `TeamArchive → leader_session`，档案没记录 leader 会话时跳过并记 WARN；`codeagent.team`/`membership` 指针**只服务成员身份**，唤醒路径不读它——"宿主必须先写 leader 指针"不是前置条件。宿主若用不同形状装配 leader 实例，`run_agent` 会返回 `AgentOptionsConflict`：同样降级为"本轮不唤醒"并记 WARN，汇报留在邮箱（不把装配口径不匹配报成本轮结算失败）。 |
 

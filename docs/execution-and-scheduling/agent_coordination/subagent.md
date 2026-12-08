@@ -11,7 +11,7 @@
 ## 实现状态（2026-12-08）
 
 > **已交付**：契约 crate 落在本仓 `crates/core/contracts/agent-coordination-contracts`（`subagent/{type,api}.rs`），
-> 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`；catalog/SSOT/边界/测试布局/workspace 门禁全绿，`coordination-smoke` 退出码 0。
+> 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`；catalog/SSOT/边界/测试布局/workspace 门禁全绿。
 > **未落地**项（REST/SSE/Task 集成/fork 真实执行/分屏/工作副本隔离/附件瀑布 Mapper/模型角色别名/跨重启续命）见实现设计 `docs/superpowers/specs/2026-12-07-agent-coordination-plugin-design.md` §3 非目标清单；本文其余章节保留设计原文，逐项状态以 §3.1.6.12 为准。
 
 ---
@@ -749,7 +749,6 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   └── recovery.rs             # 续命与恢复（open_session/run_agent；候选来自进程内派发台账）
 ├── src/team/                   # 团队六层与编排（archive/mailbox/identity/location/lifecycle/approval、
 │                               # members/membership 指针/liveness/shutdown/recovery/attachments）；详见团队文档
-├── src/bin/coordination_smoke.rs  # 冒烟工具（装配真实插件 + 内存替身上游，退出码 0 即通过）
 └── tests/                      # 集成 tests/plugin.rs、tests/contract.rs 等；单元 tests/unit/；夹具 tests/support|fixtures/
 ```
 
@@ -2731,7 +2730,7 @@ pub struct AgentSnapshot {
 
 > 本表是文档与实现之间的"欠账清单"，按**实际交付**分三档：✅ 已落地 / 🟡 已降级（路径在、能力缺）/
 > ⛔ 未落地。降级项只接端口、不做能力；替换 provider 或补映射即可启用，不改变上层业务代码。
-> 门禁现状：catalog/SSOT/边界/测试布局/workspace 全绿，`coordination-smoke` 退出码 0（8 步）。
+> 门禁现状：catalog/SSOT/边界/测试布局/workspace 全绿。
 
 | 能力 | 当前状态 | 依赖/前置 | 接线点 | 验收 |
 |---|---|---|---|---|

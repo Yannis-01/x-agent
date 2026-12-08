@@ -16,10 +16,10 @@
 
 > **已交付**：契约 crate 在本仓 `crates/core/contracts/agent-coordination-contracts`（`team/{type,api}.rs`），
 > 插件 crate 在 `crates/core/plugins/execution-and-scheduling/agent-coordination`（`src/team/` 覆盖 archive/mailbox/identity/location/lifecycle/members/liveness/shutdown/approval/recovery/attachments）；
-> catalog/SSOT/边界/测试布局/workspace 门禁全绿，`coordination-smoke` 退出码 0，其成员轮次步骤打印 `leader_wakes=<n>`（`≥ 1`）。
+> catalog/SSOT/边界/测试布局/workspace 门禁全绿。
 > **成员形态**：成员是**非阻塞后台轮次 + `MemberLedger` 台账**——`run_agent` 受理后由插件持有的监控任务 `wait_submission`，结算时写档案 `idle`、写邮箱、按需唤醒 leader；leader 不阻塞在成员第一轮上。
 > **唤醒链路已在生产装配里接通**：协调器在 `create_team` 与 `restore_team_context` 之后按团队登记 leader 的冻结 `AgentOptions`（`MemberLifecycle::set_leader_options`，裁决 95），结算因此能真的走到 `run_agent(leader_session, steer = Some(true))`；登记缺失时只记 WARN 并跳过唤醒，汇报留在邮箱里等下一轮。
-> 唤醒的**团队与 leader 会话都由档案回答**（裁决 96）：`wake_leader` 拿团队名读 `TeamArchive → leader_session`，档案没记录 leader 会话时跳过并记一条 WARN。`codeagent.team`/`membership` 指针**只服务成员身份**（成员会话反查、投递归属与审批绑定），唤醒路径不读它——leader 是主会话本身，宿主不需要先写一条本不必要的身份事实，集成用例与冒烟都只依赖档案。
+> 唤醒的**团队与 leader 会话都由档案回答**（裁决 96）：`wake_leader` 拿团队名读 `TeamArchive → leader_session`，档案没记录 leader 会话时跳过并记一条 WARN。`codeagent.team`/`membership` 指针**只服务成员身份**（成员会话反查、投递归属与审批绑定），唤醒路径不读它——leader 是主会话本身，宿主不需要先写一条本不必要的身份事实，集成用例只依赖档案。
 > **未落地**（保留原文设计，只加状态标注）：5 个团队 REST、13 类 `team.*` 事件与 SSE 映射、真实 `TaskService` 集成、继承型 fork、tmux/iTerm2 分屏、工作副本隔离、附件瀑布 Mapper；逐项见 §3.1.6.10「8. 待落地清单」与实现设计 `docs/superpowers/specs/2026-12-07-agent-coordination-plugin-design.md` §3。
 
 ---
@@ -986,9 +986,9 @@ sequenceDiagram
 
 ### 5. 核心时序图——成员空闲汇报与 leader 唤醒
 
-**实现状态**：✅ Team 侧已落地——成员 run settle 后由 `MemberLifecycle` 写档案 `Idle`、写邮箱 `idle_report`、按需唤醒 leader（后台轮次由 `MemberLedger` 记账；leader 的冻结选项由协调器在建队/恢复上下文时登记，因此唤醒是**生产装配里真的会发生的调用**，不是只在单元用例里可达）；Task 侧未落地（`TaskRuntimePort` + `DisabledTaskRuntime`）。`session.idle` 事件 ✅ 已落地。唤醒的断言落在 leader 会话上：`tests/plugin.rs` 的 `settling_a_member_round_wakes_the_idle_leader` 与 `coordination-smoke` 的 `leader_wakes` 都要求一条 `run_agent(leader_session, steer = Some(true))`。
+**实现状态**：✅ Team 侧已落地——成员 run settle 后由 `MemberLifecycle` 写档案 `Idle`、写邮箱 `idle_report`、按需唤醒 leader（后台轮次由 `MemberLedger` 记账；leader 的冻结选项由协调器在建队/恢复上下文时登记，因此唤醒是**生产装配里真的会发生的调用**，不是只在单元用例里可达）；Task 侧未落地（`TaskRuntimePort` + `DisabledTaskRuntime`）。`session.idle` 事件 ✅ 已落地。唤醒的断言落在 leader 会话上：`tests/plugin.rs` 的 `settling_a_member_round_wakes_the_idle_leader` 要求一条 `run_agent(leader_session, steer = Some(true))`。
 
-**团队与 leader 会话的来路（裁决 96）**：唤醒以团队名为入参，leader 会话由 `TeamArchive::load(team_name) → leader_session` 给出；档案没记录 leader 会话（旧档案/建队未完成）时跳过唤醒并记一条 WARN。`codeagent.team`/`membership` 指针**只服务成员身份**（成员会话反查团队、投递归属校验、审批绑定），**唤醒路径不读它**——leader 是主会话本身，把唤醒建在指针上等于要求宿主先写一条本不必要的身份事实。因此"宿主必须先写 leader 指针"这条前置条件**不存在**：集成用例与冒烟都只用档案，唤醒仍然可达。
+**团队与 leader 会话的来路（裁决 96）**：唤醒以团队名为入参，leader 会话由 `TeamArchive::load(team_name) → leader_session` 给出；档案没记录 leader 会话（旧档案/建队未完成）时跳过唤醒并记一条 WARN。`codeagent.team`/`membership` 指针**只服务成员身份**（成员会话反查团队、投递归属校验、审批绑定），**唤醒路径不读它**——leader 是主会话本身，把唤醒建在指针上等于要求宿主先写一条本不必要的身份事实。因此"宿主必须先写 leader 指针"这条前置条件**不存在**：集成用例只用档案，唤醒仍然可达。
 
 **业务骨架（原样保留）**：成员一轮工作结束 → 转 idle → 把结构化 `idle_report` 写进 leader 邮箱 → leader 新轮排空邮箱时看到它，据此决定"给新指令 / 不发指令 / 请求关闭"。
 
@@ -1441,7 +1441,6 @@ crates/core/plugins/execution-and-scheduling/agent-coordination/
 │   ├── agent_tool.rs           # Agent：普通派发 + 团队派生（团队开关关闭时该分支固定 feature_disabled）
 │   ├── team_tools.rs           # TeamCreate（Explicit Exclusive）/ TeamDelete
 │   └── message_tool.rs         # SendMessage
-├── src/bin/coordination_smoke.rs  # 冒烟工具（装配真实插件 + 内存替身上游，退出码 0 即通过）
 ├── src/team/
 │   ├── mod.rs                  # TeamCoordinator（聚合）+ TeamPorts + TeamSessionState；13 个端口方法的实现
 │   ├── types.rs                # TeamPaths（三处 ensure_* + remove_team_dir）/ TeamSessionState 等内部类型

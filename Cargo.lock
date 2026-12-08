@@ -837,7 +837,6 @@ dependencies = [
  "storage-contracts",
  "subagent-management-contracts",
  "tempfile",
- "thiserror",
  "tokio",
  "tool-execution-contracts",
  "tracing",
