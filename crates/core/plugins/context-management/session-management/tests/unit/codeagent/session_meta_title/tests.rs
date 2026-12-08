@@ -468,6 +468,35 @@ async fn generate_title_persists_the_model_reply_as_ai_title() {
 }
 
 #[tokio::test]
+async fn a_placeholder_model_reply_is_not_persisted_as_ai_title() {
+    let log = ModelCallLog::default();
+    let (title, fake, _) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
+        Reply::Text("New session"),
+        &log,
+    )]);
+    let session = sid("s");
+    assert_eq!(
+        title
+            .generate_title(
+                &session,
+                &conversation(&["why does login fail"]),
+                &running()
+            )
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        stored(&fake, AI_TITLE).await,
+        None,
+        "占位标题不得写成 ai_title，否则会掩盖后续生成"
+    );
+    assert_eq!(title.title(&session).await.unwrap(), None);
+}
+
+#[tokio::test]
 async fn generate_title_sends_the_title_prompt_with_a_bounded_budget() {
     let log = ModelCallLog::default();
     let (title, _, calls) = generating(vec![fake_model(

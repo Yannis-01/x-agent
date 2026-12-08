@@ -313,7 +313,8 @@ impl SessionMetaTitle {
     /// 固化小模型给出的 AI 标题候选。
     ///
     /// 门控①②③在生成前判断，门控④在写入前做终点复查：小模型调用期间用户可能已经重命名。
-    /// 返回 `Ok(false)` 表示候选被跳过、没有落盘。
+    /// 返回 `Ok(false)` 表示候选被跳过、没有落盘：空白与占位标题（如 "New session"）不固化，
+    /// 否则会话查询会优先显示占位值，后续轮次又会被 `AiTitlePresent` 门控跳过。
     ///
     /// 若写入仍被 `pre/session-meta-change` 拦下（并发 rename 恰好落在复查与其后），按跳过处理，
     /// 不固化偶发竞争结果。
@@ -324,6 +325,16 @@ impl SessionMetaTitle {
     ) -> Result<bool, MetaError> {
         let candidate = candidate.trim();
         if candidate.is_empty() {
+            return Ok(false);
+        }
+        // 占位标题（如 "New session"、"untitled:"）不能成为 AI 标题：会话查询会优先显示它，
+        // 后续轮次又会被 AiTitlePresent 门控跳过，等于把占位值固化下来。
+        if is_placeholder_title(candidate) {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_candidate_placeholder"
+            );
             return Ok(false);
         }
         if self
@@ -462,6 +473,15 @@ impl SessionMetaTitle {
             candidate,
         } = self.ask_model(session_id, &description, signal).await;
         let title = match candidate {
+            // 模型回复到达后再复查一次取消：调用期间轮次可能已经取消，此时不固化候选。
+            Some(_) if signal.is_cancelled() => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    "session_meta_title_generation_cancelled"
+                );
+                None
+            }
             Some(candidate) => self.persist(session_id, candidate).await?,
             None => None,
         };

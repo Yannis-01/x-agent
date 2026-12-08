@@ -218,8 +218,9 @@ fn start_generation(
     };
     let generation = {
         let session_id = session_id.clone();
-        // TODO(session-meta-title): `LoopStageNotification` 暂不带本轮取消令牌；先使用独立
-        // 令牌，接入 Run 取消后再改为随轮次中止。
+        // `LoopStageNotification` 不带本轮取消令牌，这里用独立令牌：标题是会话级的，本轮之后
+        // 被取消不影响已经落盘的对话内容，生成完成仍有意义；调用期间收到取消时中止模型调用，
+        // 回复到达后再复查一次取消状态，避免在取消后固化候选。
         let signal = CancellationToken::new();
         async move {
             title

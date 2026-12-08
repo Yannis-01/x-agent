@@ -8,6 +8,10 @@
 //!
 //! 其余契约字段尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的成功响应。
 //! 凭据校验由宿主统一完成，这里不判断调用者身份。
+//!
+//! 同时带 `permission_mode` 与 `title` 时，先确认两个服务都可用、再按权限模式 → 标题的顺序
+//! 提交：权限字段失败时标题还没写，不会返回"请求失败但标题已生效"的响应。反向（标题已写、
+//! 权限写入随后失败）仍可能留下已生效的标题，此时响应是错误，客户端按失败重试即可。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::service::SessionMetaTitleService;
@@ -72,14 +76,30 @@ async fn update(
     let id = SessionId::from(session_id.to_owned());
     // 不存在的会话不能改名或切换权限模式。
     sessions.api.get_session(&id).await.map_err(session_error)?;
+    // 两个有写入路径的字段都在写入前解析：服务缺席或取值非法直接失败，不留下半更新的响应。
+    if request.title.is_some() {
+        context
+            .get::<SessionMetaTitleService>()
+            .map_err(|_| ApiError::internal("title service is unavailable"))?;
+    }
+    if let Some(mode) = &request.permission_mode {
+        permission_mode_text(mode)?;
+        context
+            .get::<SessionPermissionModeSwitchService>()
+            .map_err(|_| ApiError::internal("permission service is unavailable"))?;
+    }
+    // 权限模式先提交：它失败时标题还没写。
+    let mode = match request.permission_mode {
+        Some(mode) => Some(switch_permission_mode(context, &id, &mode).await?),
+        None => None,
+    };
     if let Some(title) = request.title.as_deref() {
         rename_title(context, &id, title).await?;
     }
-    // 改名之后重新读取会话：响应里的标题必须是写入后的实际显示值（占位标题按无操作处理）。
+    // 写入之后重新读取会话：响应里的标题必须是写入后的实际显示值（占位标题按无操作处理）。
     let session = sessions.api.get_session(&id).await.map_err(session_error)?;
     let mut response = super::session::session_json(&session);
-    if let Some(mode) = request.permission_mode {
-        let mode = switch_permission_mode(context, &id, &mode).await?;
+    if let Some(mode) = mode {
         response["permission_mode"] = serde_json::Value::String(mode);
     }
     Ok(response)
@@ -128,10 +148,7 @@ async fn switch_permission_mode(
     session_id: &SessionId,
     mode: &PermissionModeInput,
 ) -> Result<String, ApiError> {
-    let mode = serde_json::to_value(mode)
-        .ok()
-        .and_then(|value| value.as_str().map(str::to_owned))
-        .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))?;
+    let mode = permission_mode_text(mode)?;
     let service = context
         .get::<SessionPermissionModeSwitchService>()
         .map_err(|_| ApiError::internal("permission service is unavailable"))?;
@@ -146,6 +163,14 @@ async fn switch_permission_mode(
         .await
         .map_err(|_| ApiError::internal("permission service is unavailable"))?
         .map_err(|_| invalid_request("permission_mode was not applied"))
+}
+
+/// 权限模式的权威文本：无法识别的取值按无效请求拒绝。
+fn permission_mode_text(mode: &PermissionModeInput) -> Result<String, ApiError> {
+    serde_json::to_value(mode)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+        .ok_or_else(|| invalid_request("permission_mode is not a known permission mode"))
 }
 
 fn invalid_request(message: &str) -> ApiError {
