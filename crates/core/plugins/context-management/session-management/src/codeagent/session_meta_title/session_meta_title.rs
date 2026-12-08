@@ -30,7 +30,6 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_runtime_contracts::TurnAdmissionScope;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta::{
@@ -44,8 +43,8 @@ use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
     ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
+use model_access_contracts::ModelSelectionError;
 use model_access_contracts::services::LlmRuntime;
-use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use model_selection_contracts::services::ModelSelector;
 use tracing::Level;
 
@@ -542,14 +541,10 @@ impl SessionMetaTitle {
         };
         // 小模型经选模服务解析：用户为该会话固定的模型、部署的小模型角色都从这里生效。
         // 会话还没有任何选模记录时（新会话、尚未显式选择）退回部署默认，与轮次准入一致。
-        let scoped = selector.resolve_role(
-            ModelRole::Small,
-            Some(session_id.as_str()),
-            TurnAdmissionScope::Launcher,
-        );
+        let scoped = selector.resolve_role(ModelRole::Small, Some(session_id.as_str()));
         let model = match scoped.or_else(|error| match error {
             ModelSelectionError::SessionNotFound | ModelSelectionError::ModelUnavailable => {
-                selector.resolve_role(ModelRole::Small, None, TurnAdmissionScope::Launcher)
+                selector.resolve_role(ModelRole::Small, None)
             }
             other => Err(other),
         }) {
