@@ -1,0 +1,268 @@
+# MCP 客户端：接口与实现说明
+
+> 对应分支 `feat/mcp-extension`。实现代码在 `crates/core/plugins/tools-and-extensions/mcp`，
+> 契约在 `crates/core/contracts/mcp-contracts`，HTTP 边界在 `crates/core/bootstrap/src/mcp.rs`。
+> 设计依据是设计仓的《详细设计-内核-工具与扩展-Agent通用扩展-MCP》。
+
+## 1. 职责边界
+
+本插件让模型可以使用 MCP 服务器提供的工具，并回答“有哪些 MCP 服务器、它们连接了没有、
+提供了哪些工具”。
+
+| 本插件负责 | 不属于本插件 |
+|---|---|
+| 读取各个作用域里的服务器配置并合并 | 决定哪些工具进入模型的上下文、按需加载与搜索 |
+| 按决策链判断一台服务器是否应当连接 | MCP 服务器的安装市场 |
+| 建立连接、取得工具清单、转发调用 | 在本进程里充当 MCP 服务器（`codeagent mcp serve`） |
+| 把工具登记到工具运行时，调用时转回服务器 | 工具调用的审批与权限判定 |
+| 添加、移除、连接、断开的管理入口 | 子代理或单个会话专用的 MCP 服务器 |
+| 登记服务器的问询并转交答复 | 问询的界面呈现，以及问询前后的 hook |
+
+依赖方向是单向的：本插件不依赖对话运行时或会话，只依赖工具运行时和配置插件。
+stdio 服务器的进程由宿主启动（见 4.4 节），插件只使用它的输入输出流。
+
+## 2. 进程内接口
+
+### 2.1 依赖与装配
+
+- 依赖的 crate：`mcp-contracts`（根 `Cargo.toml` 里已声明为 workspace 依赖，写 `workspace = true`）。
+- Service 名：`codeagent.mcp`，类型是 `McpService`。
+- 服务由 `mcp` 插件在 bootstrap 启动时挂载并发布。插件把工具运行时声明为硬依赖，
+  工具运行时发布之前，插件不发布自己的服务。
+
+在插件的 `inject` 里声明依赖，在 `apply` 里取得服务：
+
+```rust
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use mcp_contracts::McpService;
+
+fn inject(&self, _: &()) -> InjectSpec {
+    InjectSpec::none().require::<McpService>()
+}
+
+async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::Error> {
+    let mcp = context
+        .service_snapshot::<McpService>()
+        .map_err(std::io::Error::other)?
+        .map(|arc| (*arc).clone());
+    // ...
+    Ok(())
+}
+```
+
+`McpService` 是可以克隆的句柄，请求经消息交给插件里的一个任务处理；插件退役后，
+句柄上的调用返回 `McpError::Unavailable`。
+
+### 2.2 数据类型
+
+**`McpServerStatus`**：一台服务器当前的情况。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `name` | `String` | 服务器名 |
+| `state` | `McpServerState` | `Connected`、`Disabled`、`Failed`、`NeedsAuth`、`Pending` |
+| `error` | `Option<String>` | 没有连接上的原因；已连接时为空 |
+| `scope` | `McpScope` | 生效配置所在的作用域 |
+| `transport` | `Option<McpTransport>` | `Stdio`、`Http`、`Sse`；配置无法解析时为空 |
+| `config_path` | `Option<String>` | 配置文件的展示路径，分隔符已统一成正斜杠；运行时登记的服务器为空 |
+| `tools` | `Vec<McpToolInfo>` | 连接后取得的工具，按工具名排序 |
+| `authenticated` | `Option<bool>` | 远端服务器是否带有凭据；本地子进程为空 |
+
+`Disabled` 表示没有连接且没有出错：被用户停用、等待项目审批、被策略拒绝、尚未连接，
+或者正在连接。界面需要区分这些情况时看 `error`。
+
+**`McpToolInfo`**：服务器提供的一个工具。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `server` | `String` | 提供这个工具的服务器 |
+| `name` | `String` | 服务器给出的工具名 |
+| `description` | `String` | 说明；服务器没有给出时为空字符串 |
+| `input_schema` | `serde_json::Value` | 参数定义，是服务器给出的原始定义 |
+| `read_only` | `bool` | 服务器的 `readOnlyHint` 为真 |
+
+**`McpToolResult`**：一次调用的结果。`content` 是返回的内容，`structured` 是服务器按输出
+结构给出的结果，`is_error` 表示服务器把这次调用报告为失败。
+
+### 2.3 方法
+
+| 方法 | 说明 |
+|---|---|
+| `servers()` | 重新读取配置，返回每台服务器的状态，按名称排序 |
+| `add(request)` | 写入一台服务器的配置并连接它 |
+| `remove(name, scope)` | 移除配置并断开连接；`scope` 为空时移除生效的那一个 |
+| `connect(name)` | 启用并连接（或重新连接）一台服务器 |
+| `disconnect(name)` | 断开连接并把它记为停用 |
+| `disconnect_all()` | 断开全部已连接的服务器，不改动停用列表 |
+| `tools()` | 已连接的服务器提供的全部工具 |
+| `call_tool(server, tool, arguments)` | 调用工具，`arguments` 必须是 JSON 对象 |
+| `elicitations()` | 当前等待答复的问询 |
+| `reply_elicitation(server, id, action, content)` | 答复一条问询 |
+
+连接失败不作为错误返回，而是体现在返回状态的 `state` 和 `error` 里。
+
+### 2.4 错误
+
+| 变体 | 含义 | HTTP 状态码 |
+|---|---|---|
+| `NotFound` | 没有这个服务器 | 404 |
+| `Invalid` | 名称或请求不合法 | 400 |
+| `Unsupported` | 没有提供的能力，例如市场安装 | 400 |
+| `Conflict` | 已有同名服务器而不允许覆盖，或者服务器没有连接 | 409 |
+| `PermissionDenied` | 策略拒绝连接这台服务器 | 403 |
+| `Unavailable` | 登记任务没有在运行 | 503 |
+| `Io` | 配置文件无法读写 | 500 |
+| `ToolNotFound` | 服务器没有提供这个工具 | 404 |
+| `ToolCall` | 调用没有到达服务器，或者传输中断 | 500 |
+| `Timeout` | 调用超过了允许的时间 | 504 |
+| `Cancelled` | 操作被取消 | 499 |
+
+错误信息里只有服务器名、工具名和失败原因，不包含配置内容。
+
+## 3. HTTP 接口
+
+路径沿用 `core-openapi` 里的契约。所有接口都要求 Bearer token。
+
+| 操作 | 方法与路径 | 版本 | 说明 |
+|---|---|---|---|
+| `mcp.status` | `GET /api/v1/mcp`、`GET /api/v2/mcp` | v1、v2 | 状态，返回“服务器名到详情”的对象 |
+| `mcp.add` | `POST /api/v1/mcp`、`POST /api/v2/mcp` | v1、v2 | 添加并连接 |
+| `mcp.remove` | `DELETE /api/v1/mcp/{name}`、`DELETE /api/v2/mcp/{name}` | v1、v2 | 移除 |
+| `mcp.connect` | `POST /api/v1/mcp/{name}/connect`、`POST /api/v2/mcp/{name}/connect` | v1、v2 | 连接；v1 返回布尔值，v2 返回完整状态 |
+| `mcp.disconnect` | `POST /api/v1/mcp/{name}/disconnect`、`POST /api/v2/mcp/{name}/disconnect` | v1、v2 | 断开；v1 返回布尔值，v2 返回完整状态 |
+| `mcp.kill` | `POST /api/v2/mcp/kill` | 仅 v2 | 断开全部，返回 `{ success, killed }` |
+| `mcp.elicitation.reply` | `POST /api/v2/mcp/{name}/elicitation/reply` | 仅 v2 | 答复问询 |
+
+- **v1 的布尔值**：连接时，已连接为 `true`；断开时，没有出错为 `true`。
+- **问询不存在**：`mcp.elicitation.reply` 找不到匹配的问询时返回 200 和
+  `{ "success": false, "message": "…" }`，这不是请求错误。
+- **目录参数**：服务器配置取自服务的工作目录，与请求里的 `directory` 无关。TUI 调用这些
+  接口时会自动带上它自己的目录，所以 `directory` 可以是任何目录；`workspace` 无法解析
+  成目录，带了就返回 400。
+- **响应里的配置**：`mcp.add` 的响应会带回配置，其中环境变量和请求头的值一律写成
+  `***`，不返回原值。
+- **静态路径段优先**：名为 `kill` 的服务器无法通过 v2 的移除路径访问，需要使用 v1 路径。
+
+## 4. 配置
+
+### 4.1 来源与优先级
+
+| 来源 | 位置 | 作用域 |
+|---|---|---|
+| 用户级 | `~/.cac.json` 顶层的 `mcpServers` | `user` |
+| 本地级 | `<工作目录>/.cac/settings.local.json` 的 `mcpServers` | `local` |
+| 项目级 | `<工作目录>/.mcp.json` 的 `mcpServers` | `project` |
+| 运行时登记 | 内存，不写文件 | `dynamic` |
+
+同名的服务器只保留一个，优先级从高到低是：运行时登记、本地级、项目级、用户级。
+
+用户级放在 `~/.cac.json` 里，是为了与重构前的产品兼容，已有的配置可以直接使用。
+这个文件里还有其他功能的字段，写入时只替换 `mcpServers`，其余内容保留（格式会按
+统一的样式重新排版）。启停和策略列表不在全局状态文件里，仍在第 4.3 节所说的设置
+文件中。
+某个来源里的条目无法解析时，它不会遮蔽其他来源里同名的有效条目；只有确实没有可用的
+条目时，这台服务器才以“配置有误”的状态出现。
+
+### 4.2 条目的字段
+
+```json
+{
+  "mcpServers": {
+    "filesystem": {
+      "type": "stdio",
+      "command": "npx",
+      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "env": { "ROOT": "." },
+      "timeout": 30000,
+      "tools": [{ "name": "write_file", "enabled": false }]
+    },
+    "remote": {
+      "type": "http",
+      "url": "https://example.com/mcp",
+      "headers": { "Authorization": "Bearer …" }
+    }
+  }
+}
+```
+
+| 字段 | 适用传输 | 说明 |
+|---|---|---|
+| `type` | 全部 | 必填，`stdio`、`http` 或 `sse` |
+| `command`、`args`、`env` | `stdio` | 启动命令必填；子进程的工作目录是服务的工作目录 |
+| `url`、`headers` | `http`、`sse` | 地址必填 |
+| `timeout` | 全部 | 单次工具调用允许的毫秒数，缺省为 300000。建立连接的握手最多等待 60 秒，不随这个字段变化 |
+| `enabled` | 全部 | 写成 `false` 的条目只有出现在 `enabledMcpServers` 里才会连接 |
+| `tools` | 全部 | 对单个工具的覆盖：`enabled: false` 不把该工具提供给模型，`description` 替换说明 |
+| `oauth` | `http`、`sse` | 声明之后，在没有请求头凭据的情况下服务器显示为“需要认证”，不会尝试连接 |
+
+### 4.3 是否连接
+
+一台服务器要连接，需要依次通过以下检查：
+
+1. **策略**：出现在 `deniedMcpServers` 里的一律不连接；`allowedMcpServers` 非空时，
+   只有名单内的服务器可以连接。名单里可以写服务器名、启动命令或端点地址。
+2. **项目审批**：项目级的服务器默认批准。`enableAllProjectMcpServers` 为 `false` 时，
+   只有出现在 `enabledMcpjsonServers` 里的才连接，其余显示为“等待审批”；
+   出现在 `disabledMcpjsonServers` 里的视为已拒绝。
+3. **启停状态**：出现在 `disabledMcpServers` 里的不连接。
+
+这些列表都写在设置文件里。用户显式连接一台服务器（`mcp.connect`）表示启用它：停用的
+从停用列表里移除，等待审批的记为已批准。被策略拒绝的服务器不能通过这一步启用。
+
+断开一台服务器（`mcp.disconnect`）同时表示停用，下次启动时不再自动连接；
+`mcp.kill` 只回收连接，不改动停用列表。
+
+### 4.4 stdio 服务器的进程
+
+工具与扩展域的插件不直接创建进程（由 `scripts/check_plugin_boundaries.py` 检查），
+而子进程执行器只支持一次性的批处理，没有保持打开的双向管道。所以进程由装配层
+启动：`mcp-contracts` 定义端口 `McpStdioLauncher`，bootstrap 提供实现并经插件的启动
+参数交给插件。可执行文件由子进程执行器解析，与其他工具使用同一条规则（Windows
+上会找到 `npx.cmd` 这类脚本）。子进程运行时提供流式接口后，只需替换 bootstrap 里的
+实现。
+
+连接结束时，插件关闭服务器的标准输入并等待它退出，三秒内没有退出就结束进程。
+插件退役时没有机会走这一步，由进程随连接一起结束。进程树里的其他进程
+（例如 `npx` 再启动的 `node`）目前不会被一并结束。
+
+## 5. 工具
+
+已连接服务器的每个工具都登记到工具运行时，模型看到的名字是 `mcp__<服务器>__<工具>`。
+名字超过 64 个字符时截断并附上稳定的后缀；与其他工具重名时改用带后缀的名字。
+
+- **参数定义**：服务器给出的定义先投影到工具运行时支持的写法。不能表达的约束
+  （例如 `minimum`、`default`、`pattern`）不带入，由服务器自己校验。
+- **只读**：服务器的 `readOnlyHint` 为真时，工具登记为只读，可以与其他工具并行执行。
+- **调用**：调用经插件转回服务器，单次最多等待配置里的 `timeout`，缺省五分钟。服务器
+  报告的错误作为结果返回；没有到达服务器的调用是执行错误。
+- **内容**：返回给模型的是文本。图片、音频等非文本内容不进入模型的上下文，结果里
+  以一行说明代替。
+- **上下文中的服务器清单**：每次请求的上下文里，在技能与命令清单之后列出已连接的
+  MCP 服务器和各自的工具数，并说明它们的工具以 `mcp__<服务器>__` 开头。清单随连接
+  状态变化，由扩展上下文插件生成；它只列出服务器的名称和工具数，工具的名称、说明和
+  参数定义通过工具列表到达模型。宿主需要先挂载 MCP 插件，再挂载扩展上下文插件。
+
+## 6. 当前的限制和需要对齐的事项
+
+- **传输**：`stdio` 和 `http`（Streamable HTTP）可用。`sse` 的条目会被接受，但连接时
+  报告失败，因为当前的协议库不再提供这种传输；是否自行实现需要与负责人确认。设计
+  文档列出的 `ws`、`sse-ide`、`ws-ide`、`sdk`、`in-process` 没有提供。
+- **配置字段**：设计文档里的 `authErrorPattern` 和 `headersHelper` 没有实现。需要认证的
+  远端服务器目前通过 `oauth` 字段识别。
+- **工具按需加载**：设计文档要求工具定义不在会话启动时全部交给模型，由模型通过
+  `skill_search` 按需发现（工具元数据里的 `searchHint` 进入搜索索引），只有元数据里
+  `alwaysLoad` 为真的工具预先加载。目前没有按这个方式实现：已连接服务器的全部工具都
+  直接登记为普通工具，模型在每次请求里都能看到它们，并通过上下文中的服务器清单
+  得知有哪些服务器。要做到按需加载，需要工具运行时
+  和模型接入层支持“已登记、暂不下发”的工具；模型接入层的契约里有 `defer_loading`
+  字段，但目前没有任何模块使用它。
+- **市场**：`mcp.add` 的 `source="market"` 需要安装市场，目前返回 400。
+- **会话级服务器**：`mcp.add` 的 `persist=false` 只把配置登记在内存里，连接是整个进程
+  共用的，`sessionId` 不隔离不同会话登记的服务器。
+- **未读取的来源**：企业级和额外目录两个作用域没有接入。
+- **状态里的配置**：`mcp.status` 的 `config` 和 `source` 两个字段暂不返回，`configPath`
+  给出配置文件的位置。
+- **未实现的机制**：启动时锁定服务器、工作区信任门、熔断与自动重连、认证透传、
+  动态请求头、大输出落盘，以及 `codeagent mcp serve`。
+- **问询**：服务器发起的问询会登记并等待答复，十分钟内没有答复按取消处理。
+  问询前后的 hook 尚未接入。

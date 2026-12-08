@@ -23,6 +23,7 @@ members = [
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/extension-management-contracts",
     "crates/core/contracts/hook-management-contracts",
+    "crates/core/contracts/mcp-contracts",
     "crates/core/contracts/model-providers-contracts",
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/skill-command-contracts",
@@ -71,6 +72,7 @@ members = [
     "crates/core/plugins/observability/observability-service",
     "crates/core/plugins/tools-and-extensions/extension-management",
     "crates/core/plugins/tools-and-extensions/hook-management",
+    "crates/core/plugins/tools-and-extensions/mcp",
     "crates/core/plugins/tools-and-extensions/tool-runtime",
     "crates/core/plugins/tools-and-extensions/tool-fs",
     "crates/core/plugins/tools-and-extensions/tool-fs-search",
@@ -121,6 +123,14 @@ updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-o
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
 model-providers-contracts = { path = "crates/core/contracts/model-providers-contracts" }
 debug-sessions-contracts = { path = "crates/core/contracts/debug-sessions-contracts" }
+# The official Rust SDK of the Model Context Protocol. Only the client side and the
+# transports the mcp plugin uses are enabled.
+rmcp = { version = "3.12.1", default-features = false, features = [
+    "client",
+    "transport-async-rw",
+    "transport-streamable-http-client-reqwest",
+] }
+mcp-contracts = { path = "crates/core/contracts/mcp-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
