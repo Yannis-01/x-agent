@@ -6,7 +6,7 @@ use core_contracts::{
     ModelUsage, TextOperation, TextToolFeedback,
 };
 use model_inference_support::{
-    MAX_REQUEST_BYTES, WireModelControls, embedded_failure, protocol_failure,
+    WireModelControls, embedded_failure, protocol_failure,
     tools::{self, WireCall},
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -89,15 +89,9 @@ pub fn encode(
         return Err(ErrorCategory::Validation);
     }
 
-    // 先限制明文和消息数，再校验 JSON 转义后的字节数。
-    let mut size = model.len();
     let mut messages = Vec::new();
     let mut expected_feedback = None;
     for message in request.messages {
-        size = size.saturating_add(message.text_size());
-        if size > MAX_REQUEST_BYTES {
-            return Err(ErrorCategory::ResourceExhausted);
-        }
         if let Some(expected) = expected_feedback
             && !matches!(message, KernelMessage::ToolResult { call_id, .. } if call_id == expected)
         {
@@ -167,9 +161,6 @@ pub fn encode(
         }),
     })
     .map_err(|_| ErrorCategory::Internal)?;
-    if encoded.len() > MAX_REQUEST_BYTES {
-        return Err(ErrorCategory::ResourceExhausted);
-    }
     Ok(encoded.into())
 }
 

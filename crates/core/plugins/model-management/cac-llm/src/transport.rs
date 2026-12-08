@@ -16,7 +16,7 @@ use model_access_contracts::inference::{
     RawUpstreamError, RetryAdvice, SendFailure, TimerSet, Transport, TransportFuture,
 };
 use model_inference_support::{
-    MAX_REQUEST_BYTES, protocol_failure,
+    protocol_failure,
     sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
 };
 use std::{
@@ -269,9 +269,6 @@ pub(crate) fn model_request(
         })
     {
         return Err(ErrorCategory::Validation);
-    }
-    if encoded.body.len() > MAX_REQUEST_BYTES {
-        return Err(ErrorCategory::ResourceExhausted);
     }
     let mut suffix = format!("/{path}");
     if let Some(query) = &encoded.endpoint.query {
