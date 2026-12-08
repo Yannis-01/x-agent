@@ -828,9 +828,6 @@ impl LocalService {
         // 权限插件和审批插件依赖模型服务。所有运行入口都在模型服务发布之后才走到这里，
         // 在这里挂载它们各自只启动一次，挂载时取得的服务实例之后一直有效。
         super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
-        // 三个 context 侧 LLM 服务要在模型运行时与权限插件都发布之后挂载：它们把模型目录和
-        // 权限模式查询声明为可选依赖，只在本代次 `apply` 时解析一次。
-        super::runtime_plugins::mount_context_llm_services(&mut self.runtime).await?;
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
         let snapshots = self.snapshot_capture()?;
@@ -1045,6 +1042,11 @@ impl LocalService {
             self.builtin_reattachment.as_ref(),
         )
         .await?;
+        // 三个 context 侧 LLM 服务在模型运行时、权限插件和 HTTP 服务都发布之后挂载：
+        // 模型目录与权限模式查询是可选依赖、HTTP 服务用于注册端点，三者都只在 `apply` 时解析
+        // 一次；`HttpServerService` 由上面的 `prepare_http_services` 发布，早于它的挂载点会让
+        // 端点永远注册不进路由表。
+        super::runtime_plugins::mount_context_llm_services(&mut self.runtime).await?;
         if self.transport.sse {
             self.runtime
                 .mount(
