@@ -1,0 +1,832 @@
+//! `context-prompt-optimize` 的单元测试：分档限长、斜杠前缀分离、占位符与 @ 引用提取/恢复、
+//! 长度终判、失败分支，以及 `settings.promptOptimizer` 的分层读取与回退。
+//!
+//! 模型调用用真实 `LlmRuntime` 目录加假模型适配器（`support::fake_model`）：假适配器录下收到的
+//! 请求与调用上下文，选模、输出预算、单次调用与纯旁路口径都从这份记录断言。
+//! 配置读取经 `OptimizeSettings` 注入假实现或假 `SettingsBackend`，不依赖真实配置插件。
+
+use std::num::NonZeroU32;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use configuration_and_feature_flags_contracts::services::{
+    BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
+};
+use configuration_and_feature_flags_contracts::settings::{
+    ConfigLayer, ConfigRead, ConfigSource, Document, EffectiveHash, LayerStatus, Registration,
+    SettingsError, WorkspaceBinding, WorkspaceConfigView, WorkspaceHandle, WriteFields,
+    WriteResult,
+};
+use context_management_contracts::BoxFuture;
+use context_management_contracts::context::context_prompt_optimize::OptimizeError;
+use core_contracts::{KernelMessage, ModelRole};
+use serde_json::json;
+
+use super::*;
+use crate::codeagent::context_prompt_optimize::config::{
+    DEFAULT_MAX_OUTPUT_CHARS, OptimizeSettings, PromptOptimizerConfig, SETTINGS_KEY,
+    SETTINGS_OWNER, WorkspaceSettings, config_from_view, register_fields,
+};
+use crate::support::fake_model::{
+    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
+    user_text,
+};
+use crate::support::model_ref;
+
+/// 接入了给定假模型目录的优化器。
+fn optimizer(models: Vec<FakeModel>) -> ContextPromptOptimize {
+    ContextPromptOptimize::new(Arc::new(fake_catalog(&models)))
+}
+
+/// 单个小角色假模型的优化器：返回优化器与调用记录。
+fn small_model(reply: Reply) -> (ContextPromptOptimize, ModelCallLog) {
+    let log = ModelCallLog::default();
+    let api = optimizer(vec![fake_model("small", ModelRole::Small, reply, &log)]);
+    (api, log)
+}
+
+// ─── 空输入（AR-PO-05 的调用方参数错误） ────────────────────────────────────────
+
+#[tokio::test]
+async fn blank_inputs_are_parameter_errors_without_a_model_call() {
+    let (api, log) = small_model(Reply::Text("unused"));
+    for prompt in ["", "   ", "\n\t "] {
+        assert_eq!(
+            api.optimize_prompt(prompt, None).await,
+            Err(OptimizeError::Api { message: None }),
+            "空输入不带错误说明：{prompt:?}"
+        );
+    }
+    assert!(recorded_calls(&log).is_empty(), "空输入不得调用模型");
+}
+
+// ─── 斜杠前缀分离（AR-PO-03） ─────────────────────────────────────────────────
+
+#[tokio::test]
+async fn pure_slash_commands_are_returned_verbatim_without_a_model_call() {
+    let (api, log) = small_model(Reply::Text("unused"));
+    // 两个独立判定分支：斜杠后无实际内容、整体只有 `/命令`。
+    for prompt in ["/compact", "/compact   ", "/"] {
+        assert_eq!(
+            api.optimize_prompt(prompt, None).await,
+            Ok(prompt.to_owned()),
+            "纯斜杠命令原样返回：{prompt:?}"
+        );
+    }
+    assert!(recorded_calls(&log).is_empty(), "纯斜杠命令不得交给模型");
+}
+
+#[tokio::test]
+async fn the_slash_prefix_is_kept_verbatim_in_the_final_text() {
+    let (api, log) = small_model(Reply::Text("Fix the login flow."));
+    let prompt = "/fix   why does login fail";
+    assert_eq!(
+        api.optimize_prompt(prompt, None).await.unwrap(),
+        "/fix   Fix the login flow.",
+        "命令词与分隔空白都原样回拼"
+    );
+    let calls = recorded_calls(&log);
+    let [call] = calls.as_slice() else {
+        panic!("优化应恰好调用模型一次：{calls:?}");
+    };
+    assert_eq!(
+        user_text(call),
+        build_user_prompt(None, "why does login fail"),
+        "交给模型的是前缀之后的文本"
+    );
+}
+
+// ─── 分档限长（AR-PO-01 / AR-PO-04） ─────────────────────────────────────────
+
+#[test]
+fn output_length_is_tiered_and_capped() {
+    // `< 80` → 800。
+    assert_eq!(get_max_output_length(0, HARD_CAP_CHARS), 800);
+    assert_eq!(get_max_output_length(79, HARD_CAP_CHARS), 800);
+    // `80..=500` → floor(2.5 × len)。
+    assert_eq!(get_max_output_length(80, HARD_CAP_CHARS), 200);
+    assert_eq!(get_max_output_length(200, HARD_CAP_CHARS), 500);
+    assert_eq!(get_max_output_length(500, HARD_CAP_CHARS), 1_250);
+    // `> 500` → floor(1.5 × len)。
+    assert_eq!(get_max_output_length(501, HARD_CAP_CHARS), 751);
+    assert_eq!(get_max_output_length(2_000, HARD_CAP_CHARS), 3_000);
+    // 各档都 `min(hardCap)`。
+    assert_eq!(get_max_output_length(2_001, HARD_CAP_CHARS), HARD_CAP_CHARS);
+    assert_eq!(
+        get_max_output_length(100_000, HARD_CAP_CHARS),
+        HARD_CAP_CHARS
+    );
+}
+
+#[tokio::test]
+async fn the_tier_is_computed_from_the_text_after_the_slash_prefix() {
+    let (api, log) = small_model(Reply::Text("Rewrite it."));
+    // 去掉 `/rotate` 与一个空格后剩 19 个字符：短输入档 800，而不是整条输入的 27 个字符。
+    api.optimize_prompt("/rotate why does login fail", None)
+        .await
+        .unwrap();
+    let calls = recorded_calls(&log);
+    assert_eq!(calls[0].remaining_tokens, 800);
+}
+
+// ─── 引用提取与恢复（AR-PO-02） ──────────────────────────────────────────────
+
+#[test]
+fn placeholders_and_at_mentions_are_extracted_in_order() {
+    let text = "check [Pasted text #1 +12 lines] and [Image #2] then @src/main.rs \
+                and @\"docs/a b.md\" and mail@example.com";
+    assert_eq!(
+        extract_refs(text),
+        [
+            "[Pasted text #1 +12 lines]",
+            "[Image #2]",
+            "@src/main.rs",
+            "@\"docs/a b.md\"",
+        ],
+        "先占位符、后 @ 引用；`说明@example.com` 里的 @ 不算引用"
+    );
+    // 设计稿正则 `@[^\s]+` 连同尾随标点一并捕获，恢复时按整体比对。
+    assert_eq!(extract_refs("open @src/main.rs, please"), ["@src/main.rs,"]);
+}
+
+#[test]
+fn references_must_match_the_designed_shape() {
+    // 关键字后缺空白、缺 `#`、缺数字、或没有收尾 `]` 都不算占位符；关键字必须精确。
+    for text in [
+        "[Pasted text#1]",
+        "[Pasted text #abc]",
+        "[Image #3",
+        "[Truncated text #1]",
+        "[Pasted  text #1]",
+    ] {
+        assert!(extract_refs(text).is_empty(), "不应识别为引用：{text:?}");
+    }
+    // `@` 前必须是串首或空白，且 `@` 后要有非空白字符。
+    assert!(extract_refs("user@host").is_empty());
+    assert_eq!(extract_refs("hi @user"), ["@user"]);
+    assert!(extract_refs("@ ").is_empty());
+}
+
+#[tokio::test]
+async fn missing_references_are_appended_to_the_optimized_text() {
+    let (api, _) = small_model(Reply::Text("Explain the pasted text."));
+    let prompt = "explain [Pasted text #1 +3 lines] from @src/main.rs";
+    assert_eq!(
+        api.optimize_prompt(prompt, None).await.unwrap(),
+        "Explain the pasted text.\n\n[Pasted text #1 +3 lines] @src/main.rs",
+        "缺失引用以追加方式拼回尾部"
+    );
+}
+
+#[tokio::test]
+async fn references_kept_by_the_model_are_not_appended_again() {
+    let kept = "Explain [Pasted text #1 +3 lines] from @src/main.rs.";
+    let (api, _) = small_model(Reply::Text(kept));
+    assert_eq!(
+        api.optimize_prompt("explain [Pasted text #1 +3 lines] from @src/main.rs", None)
+            .await
+            .unwrap(),
+        kept,
+        "优化结果已有的引用不重复追加"
+    );
+}
+
+#[test]
+fn restore_refs_appends_only_the_missing_ones() {
+    let (text, restored) = restore_refs("Rewrite with [Image #1]", &["[Image #1]", "@a.rs"]);
+    assert_eq!(text, "Rewrite with [Image #1]\n\n@a.rs");
+    assert_eq!(restored, 1);
+
+    let (text, restored) = restore_refs("all there @a.rs", &["@a.rs"]);
+    assert_eq!(text, "all there @a.rs");
+    assert_eq!(restored, 0);
+}
+
+#[test]
+fn references_are_deduplicated_across_both_kinds() {
+    assert_eq!(
+        extract_refs("[Image #2] then @a.rs and again [Image #2]"),
+        ["[Image #2]", "@a.rs"]
+    );
+}
+
+// ─── 长度终判（AR-PO-04） ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn overlong_results_are_rejected_with_the_original_prompt() {
+    // 默认 `maxOutputChars` 为 3000：3001 字符的改写结果超限，不截断。
+    let long: &'static str = Box::leak("x".repeat(DEFAULT_MAX_OUTPUT_CHARS + 1).into_boxed_str());
+    let (api, _) = small_model(Reply::Text(long));
+    let prompt = "/fix make it shorter";
+    assert_eq!(
+        api.optimize_prompt(prompt, None).await,
+        Err(OptimizeError::OutputTooLong {
+            original: prompt.to_owned()
+        }),
+        "超限只报错，`original` 是原输入"
+    );
+}
+
+#[tokio::test]
+async fn the_configured_cap_applies_to_the_final_text() {
+    let (api, _) = small_model(Reply::Text("abcdefghij"));
+    let api = api.with_config(PromptOptimizerConfig {
+        max_output_chars: 12,
+        ..PromptOptimizerConfig::default()
+    });
+    // 只算改写文本时 10 字符未超限。
+    assert_eq!(
+        api.optimize_prompt("xxxxxxxxxx", None).await.unwrap(),
+        "abcdefghij"
+    );
+    // 含斜杠前缀的最终文本才是计长对象：`/abc ` + 10 字符 = 15 > 12。
+    assert_eq!(
+        api.optimize_prompt("/abc xxxxxxxxxx", None).await,
+        Err(OptimizeError::OutputTooLong {
+            original: "/abc xxxxxxxxxx".to_owned()
+        })
+    );
+}
+
+// ─── 失败分支 ────────────────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn model_failures_become_api_errors() {
+    let (api, log) = small_model(Reply::Fail);
+    let error = api
+        .optimize_prompt("make this clearer", None)
+        .await
+        .unwrap_err();
+    let OptimizeError::Api {
+        message: Some(message),
+    } = error
+    else {
+        panic!("模型失败应映射成带说明的 Api 错误");
+    };
+    assert!(
+        message.starts_with("model call failed"),
+        "错误文案不应泄漏堆栈：{message}"
+    );
+    assert_eq!(recorded_calls(&log).len(), 1, "失败不重试");
+}
+
+#[tokio::test]
+async fn a_model_that_never_answers_times_out() {
+    let (api, _) = small_model(Reply::Hang);
+    let api = api.with_config(PromptOptimizerConfig {
+        timeout_ms: 30,
+        ..PromptOptimizerConfig::default()
+    });
+    let started = Instant::now();
+    assert_eq!(
+        api.optimize_prompt("make this clearer", None).await,
+        Err(OptimizeError::Api {
+            message: Some("model call timed out".to_owned())
+        })
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "超时应按配置的 timeoutMs 结束，而不是挂住"
+    );
+}
+
+#[tokio::test]
+async fn empty_model_replies_become_api_errors() {
+    for reply in ["", "  \n\t "] {
+        let (api, _) = small_model(Reply::Text(reply));
+        assert_eq!(
+            api.optimize_prompt("make this clearer", None).await,
+            Err(OptimizeError::Api {
+                message: Some("Empty response from model".to_owned())
+            }),
+            "空响应：{reply:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_missing_catalog_is_reported_without_panicking() {
+    let api = ContextPromptOptimize::without_catalog();
+    assert_eq!(
+        api.optimize_prompt("make this clearer", None).await,
+        Err(OptimizeError::Api {
+            message: Some("model catalog unavailable".to_owned())
+        })
+    );
+}
+
+#[tokio::test]
+async fn an_empty_catalog_is_reported_as_an_unavailable_model() {
+    let api = ContextPromptOptimize::new(Arc::new(empty_catalog(model_ref("missing"))));
+    assert_eq!(
+        api.optimize_prompt("make this clearer", None).await,
+        Err(OptimizeError::Api {
+            message: Some("small model unavailable".to_owned())
+        })
+    );
+}
+
+// ─── 请求内容与调用上下文 ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn the_request_goes_to_the_small_model_with_a_single_shot_context() {
+    let log = ModelCallLog::default();
+    let api = optimizer(vec![
+        fake_model("main", ModelRole::Main, Reply::Text("main rewrite"), &log),
+        fake_model(
+            "small",
+            ModelRole::Small,
+            Reply::Text("Rewrite the failing login check."),
+            &log,
+        ),
+    ])
+    .with_config(PromptOptimizerConfig {
+        timeout_ms: 5_000,
+        ..PromptOptimizerConfig::default()
+    });
+    let prompt = "why does the login check fail";
+    assert_eq!(
+        api.optimize_prompt(prompt, Some("assistant: which login? "))
+            .await
+            .unwrap(),
+        "Rewrite the failing login check."
+    );
+    let calls = recorded_calls(&log);
+    let [call] = calls.as_slice() else {
+        panic!("优化应恰好调用模型一次：{calls:?}");
+    };
+    assert_eq!(call.model, "small", "优化走小角色模型");
+    assert_eq!(
+        call.messages,
+        [
+            KernelMessage::System(OPTIMIZE_SYSTEM_PROMPT.to_owned()),
+            KernelMessage::User(build_user_prompt(Some("assistant: which login?"), prompt)),
+        ],
+        "系统提示加上一段用户提示（对话上下文前置）"
+    );
+    // 输入 29 个字符（< 80）→ 800，作为本次调用的输出预算。
+    assert_eq!(call.remaining_tokens, 800);
+    // 纯旁路：不属于任何会话与轮次。
+    assert_eq!(call.session_id, None);
+    assert_eq!(call.turn_id, None);
+    // 单次调用：禁重试且只尝试一次。
+    assert!(call.single_shot, "禁重试");
+    assert_eq!(call.max_attempts, Some(NonZeroU32::MIN), "只尝试一次");
+    // 截止时间落在配置的时限内。
+    assert!(call.deadline > call.received_at, "截止时间在调用之后");
+    assert!(
+        call.deadline <= call.received_at + Duration::from_millis(5_000),
+        "截止时间不得超过 timeoutMs"
+    );
+}
+
+#[tokio::test]
+async fn a_blank_conversation_context_is_not_sent() {
+    let (api, log) = small_model(Reply::Text("Clearer rewrite."));
+    api.optimize_prompt("make it clearer", Some("   "))
+        .await
+        .unwrap();
+    let calls = recorded_calls(&log);
+    assert_eq!(
+        user_text(&calls[0]),
+        build_user_prompt(None, "make it clearer"),
+        "空白上下文不前置"
+    );
+}
+
+// ─── 配置（AR-PO-06、字段缺失回退） ─────────────────────────────────────────
+
+#[test]
+fn config_fields_fall_back_to_defaults() {
+    assert_eq!(
+        PromptOptimizerConfig::from_settings(None),
+        PromptOptimizerConfig::default()
+    );
+    assert_eq!(
+        PromptOptimizerConfig::from_settings(Some(&json!({}))),
+        PromptOptimizerConfig::default(),
+        "整键存在但字段全缺时同样回退默认值"
+    );
+    assert_eq!(
+        PromptOptimizerConfig::from_settings(Some(&json!({"maxOutputChars": 7}))),
+        PromptOptimizerConfig {
+            max_output_chars: 7,
+            ..PromptOptimizerConfig::default()
+        },
+        "只给的字段生效，其余回退"
+    );
+    assert_eq!(
+        PromptOptimizerConfig::from_settings(Some(&json!({
+            "enabled": false,
+            "timeoutMs": 1_000,
+            "maxOutputChars": 50,
+        }))),
+        PromptOptimizerConfig {
+            enabled: false,
+            timeout_ms: 1_000,
+            max_output_chars: 50,
+        }
+    );
+    assert_eq!(
+        PromptOptimizerConfig::default().timeout(),
+        Duration::from_millis(30_000)
+    );
+}
+
+#[tokio::test]
+async fn the_enabled_flag_is_read_but_never_checked() {
+    // AR-PO-06：`enabled` 只读取、不检查其值，关掉开关当前不生效（#3248 的死代码处置）。
+    let (api, _) = small_model(Reply::Text("Clearer rewrite."));
+    let api = api.with_config(PromptOptimizerConfig {
+        enabled: false,
+        ..PromptOptimizerConfig::default()
+    });
+    assert_eq!(
+        api.optimize_prompt("make it clearer", None).await.unwrap(),
+        "Clearer rewrite."
+    );
+}
+
+// ─── 配置分层读取（settings.promptOptimizer） ────────────────────────────────
+
+/// 一层已生效的配置：`values` 是 JSON 对象，本组件只读其中的 `promptOptimizer`。
+fn layer(source: ConfigSource, values: serde_json::Value) -> ConfigLayer {
+    ConfigLayer {
+        source,
+        status: LayerStatus::Included,
+        values: Some(
+            serde_json::from_str(&values.to_string()).expect("settings document is a JSON object"),
+        ),
+        hash: None,
+    }
+}
+
+/// 工作区配置视图：`effective` 与哈希不参与本组件的取值，只按层读取。
+fn view(layers: Vec<ConfigLayer>) -> WorkspaceConfigView {
+    WorkspaceConfigView {
+        effective: Document::new(),
+        effective_hash: EffectiveHash::from_bytes([0; 32]),
+        layers,
+        diagnostics: Vec::new(),
+    }
+}
+
+#[test]
+fn missing_keys_and_wrong_types_fall_back_to_defaults() {
+    // 没有任何层。
+    assert_eq!(
+        config_from_view(&view(Vec::new())),
+        PromptOptimizerConfig::default()
+    );
+    // 层里只有无关的键。
+    assert_eq!(
+        config_from_view(&view(vec![layer(
+            ConfigSource::User,
+            json!({"theme": "dark"})
+        )])),
+        PromptOptimizerConfig::default()
+    );
+    // 整键存在但字段全缺。
+    assert_eq!(
+        config_from_view(&view(vec![layer(
+            ConfigSource::User,
+            json!({"promptOptimizer": {}})
+        )])),
+        PromptOptimizerConfig::default()
+    );
+    // 类型不符的三个字段都回退默认值。
+    assert_eq!(
+        config_from_view(&view(vec![layer(
+            ConfigSource::Project,
+            json!({"promptOptimizer": {
+                "enabled": "yes",
+                "timeoutMs": 1.5,
+                "maxOutputChars": "3000",
+            }})
+        )])),
+        PromptOptimizerConfig::default()
+    );
+    // 整键不是对象。
+    assert_eq!(
+        config_from_view(&view(vec![layer(
+            ConfigSource::Local,
+            json!({"promptOptimizer": 42})
+        )])),
+        PromptOptimizerConfig::default()
+    );
+    // 值缺失或不可读的层被跳过，不影响其余层。
+    let mut missing = layer(ConfigSource::Flag, json!({}));
+    missing.values = None;
+    assert_eq!(
+        config_from_view(&view(vec![
+            layer(
+                ConfigSource::User,
+                json!({"promptOptimizer": {"timeoutMs": 1_000}})
+            ),
+            missing,
+        ]))
+        .timeout_ms,
+        1_000
+    );
+}
+
+#[test]
+fn later_layers_override_earlier_ones_field_by_field() {
+    let layers = vec![
+        layer(
+            ConfigSource::User,
+            json!({"promptOptimizer": {"enabled": false, "timeoutMs": 1_000, "maxOutputChars": 100}}),
+        ),
+        // 只给一个字段：其余字段仍取低层。
+        layer(
+            ConfigSource::Additional,
+            json!({"promptOptimizer": {"timeoutMs": 2_000}}),
+        ),
+        layer(
+            ConfigSource::Project,
+            json!({"promptOptimizer": {"maxOutputChars": 200}}),
+        ),
+        // 最高层只覆盖 `enabled`（只读取、不检查其值）。
+        layer(
+            ConfigSource::Flag,
+            json!({"promptOptimizer": {"enabled": true}}),
+        ),
+    ];
+    assert_eq!(
+        config_from_view(&view(layers)),
+        PromptOptimizerConfig {
+            enabled: true,
+            timeout_ms: 2_000,
+            max_output_chars: 200,
+        },
+        "层序 User → Additional → Project → Local → Flag，后者逐字段覆盖"
+    );
+
+    // `Local` 在 `Project` 之后：同名字段以 `Local` 为准。
+    let layers = vec![
+        layer(
+            ConfigSource::Project,
+            json!({"promptOptimizer": {"timeoutMs": 5_000}}),
+        ),
+        layer(
+            ConfigSource::Local,
+            json!({"promptOptimizer": {"timeoutMs": 6_000}}),
+        ),
+    ];
+    assert_eq!(config_from_view(&view(layers)).timeout_ms, 6_000);
+}
+
+#[test]
+fn invalid_and_disabled_layers_are_skipped() {
+    let mut invalid = layer(
+        ConfigSource::Local,
+        json!({"promptOptimizer": {"timeoutMs": 9_000}}),
+    );
+    invalid.status = LayerStatus::Invalid;
+    let mut disabled = layer(
+        ConfigSource::Flag,
+        json!({"promptOptimizer": {"timeoutMs": 9_500}}),
+    );
+    disabled.status = LayerStatus::Disabled;
+    let layers = vec![
+        layer(
+            ConfigSource::Project,
+            json!({"promptOptimizer": {"timeoutMs": 2_000}}),
+        ),
+        invalid,
+        disabled,
+    ];
+    assert_eq!(
+        config_from_view(&view(layers)).timeout_ms,
+        2_000,
+        "无效层与停用层都不改变有效值"
+    );
+}
+
+/// 字段注册：owner 是本插件标识，`promptOptimizer` 下三个字段带设计稿默认值。
+#[test]
+fn settings_fields_are_registered_under_the_plugin_owner() {
+    let backend = Arc::new(FakeSettingsBackend::default());
+    let registry = ConfigSchemaRegistry::new(Arc::clone(&backend) as Arc<dyn SettingsBackend>);
+    register_fields(&registry).expect("fields should register");
+    let registrations = backend.registrations();
+    let [registration] = registrations.as_slice() else {
+        panic!("应恰好注册一次，实际：{registrations:?}");
+    };
+    assert_eq!(registration.owner, SETTINGS_OWNER);
+    let [object] = registration.fields.as_slice() else {
+        panic!("应只注册一个顶层对象");
+    };
+    assert_eq!(object.path, SETTINGS_KEY);
+    let paths: Vec<&str> = object
+        .properties
+        .iter()
+        .map(|field| field.path.as_str())
+        .collect();
+    assert_eq!(paths, ["enabled", "timeoutMs", "maxOutputChars"]);
+    let defaults: Vec<_> = object
+        .properties
+        .iter()
+        .map(|field| field.default.as_ref())
+        .collect();
+    assert_eq!(defaults[0].and_then(|value| value.as_bool()), Some(true));
+    assert_eq!(
+        defaults[1].map(ToString::to_string).as_deref(),
+        Some("30000")
+    );
+    assert_eq!(
+        defaults[2].map(ToString::to_string).as_deref(),
+        Some("3000")
+    );
+}
+
+#[tokio::test]
+async fn workspace_settings_read_layers_and_fall_back_when_the_service_fails() {
+    let backend = Arc::new(FakeSettingsBackend::with_layers(vec![layer(
+        ConfigSource::Project,
+        json!({"promptOptimizer": {"timeoutMs": 4_000, "maxOutputChars": 40}}),
+    )]));
+    let provider = Arc::new(SettingsProvider::new(
+        Arc::clone(&backend) as Arc<dyn SettingsBackend>
+    ));
+    let settings = WorkspaceSettings::bind(Arc::clone(&provider), std::env::temp_dir())
+        .await
+        .expect("workspace binding should succeed");
+    assert_eq!(
+        settings.load().await,
+        PromptOptimizerConfig {
+            enabled: true,
+            timeout_ms: 4_000,
+            max_output_chars: 40,
+        }
+    );
+    assert!(backend.bound().await, "绑定应先打开工作区再读取");
+
+    // 读取失败：回退默认值，不向上抛错。
+    let failing = Arc::new(FakeSettingsBackend {
+        read_failure: true,
+        ..FakeSettingsBackend::default()
+    });
+    let settings = WorkspaceSettings::bind(
+        Arc::new(SettingsProvider::new(
+            Arc::clone(&failing) as Arc<dyn SettingsBackend>
+        )),
+        std::env::temp_dir(),
+    )
+    .await
+    .expect("workspace binding should succeed");
+    assert_eq!(settings.load().await, PromptOptimizerConfig::default());
+}
+
+/// 假配置服务：记录字段注册与工作区绑定，按脚本返回层视图或读取失败。
+#[derive(Default)]
+struct FakeSettingsBackend {
+    /// 已注册的字段声明。
+    registrations: std::sync::Mutex<Vec<Registration>>,
+    /// 读取时返回的层视图。
+    layers: Vec<ConfigLayer>,
+    /// 为真时 `read_config` 一律返回错误。
+    read_failure: bool,
+    /// 是否已绑定过工作区。
+    bound: std::sync::atomic::AtomicBool,
+}
+
+impl FakeSettingsBackend {
+    fn with_layers(layers: Vec<ConfigLayer>) -> Self {
+        Self {
+            layers,
+            ..Self::default()
+        }
+    }
+
+    fn registrations(&self) -> Vec<Registration> {
+        self.registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    async fn bound(&self) -> bool {
+        self.bound.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl SettingsBackend for FakeSettingsBackend {
+    fn register_fields(&self, registration: Registration) -> Result<(), SettingsError> {
+        self.registrations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(registration);
+        Ok(())
+    }
+
+    fn bind_workspace(&self, _binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
+        Box::pin(async {
+            self.bound.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok(BoundWorkspace::new(
+                WorkspaceHandle::new("fake-workspace"),
+                |_: &WorkspaceHandle| {},
+            ))
+        })
+    }
+
+    fn read_config<'a>(
+        &'a self,
+        _workspace: &'a WorkspaceHandle,
+        _source: Option<ConfigSource>,
+    ) -> SettingsFuture<'a, ConfigRead> {
+        Box::pin(async move {
+            if self.read_failure {
+                return Err(SettingsError::Unavailable(
+                    "settings backend unavailable".into(),
+                ));
+            }
+            Ok(ConfigRead::Workspace(view(self.layers.clone())))
+        })
+    }
+
+    fn write_fields<'a>(
+        &'a self,
+        _workspace: &'a WorkspaceHandle,
+        _change: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        unimplemented!("the fake settings service does not write")
+    }
+
+    fn write_fields_as<'a>(
+        &'a self,
+        _owner: &'a str,
+        _workspace: &'a WorkspaceHandle,
+        _change: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        unimplemented!("the fake settings service does not write")
+    }
+}
+
+// ─── 生成时读取配置（优化器按当前配置取值） ───────────────────────────────────
+
+/// 固定返回给定配置的假配置读取器。
+struct FixedSettings(PromptOptimizerConfig);
+
+impl OptimizeSettings for FixedSettings {
+    fn load(&self) -> BoxFuture<'_, PromptOptimizerConfig> {
+        Box::pin(async move { self.0.clone() })
+    }
+}
+
+#[tokio::test]
+async fn the_settings_reader_supplies_the_limits_used_by_the_optimization() {
+    // 改写结果 10 个字符：静态默认上限 3000 会通过，读取到的上限 5 才算超限。
+    let (api, _) = small_model(Reply::Text("abcdefghij"));
+    let api = api.with_settings(Arc::new(FixedSettings(PromptOptimizerConfig {
+        max_output_chars: 5,
+        ..PromptOptimizerConfig::default()
+    })));
+    assert_eq!(
+        api.optimize_prompt("make it clearer", None).await,
+        Err(OptimizeError::OutputTooLong {
+            original: "make it clearer".to_owned()
+        }),
+        "超限判定用的是配置服务读到的 maxOutputChars"
+    );
+}
+
+#[tokio::test]
+async fn the_settings_reader_supplies_the_model_timeout() {
+    let (api, _) = small_model(Reply::Hang);
+    // 静态配置给足够长的时限；读取到的 30ms 才是生效值。
+    let api = api
+        .with_config(PromptOptimizerConfig {
+            timeout_ms: 60_000,
+            ..PromptOptimizerConfig::default()
+        })
+        .with_settings(Arc::new(FixedSettings(PromptOptimizerConfig {
+            timeout_ms: 30,
+            ..PromptOptimizerConfig::default()
+        })));
+    let started = Instant::now();
+    assert_eq!(
+        api.optimize_prompt("make this clearer", None).await,
+        Err(OptimizeError::Api {
+            message: Some("model call timed out".to_owned())
+        })
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "超时应按配置服务读到的 timeoutMs 结束"
+    );
+}
+
+#[tokio::test]
+async fn the_enabled_flag_from_the_settings_service_is_read_but_never_checked() {
+    // AR-PO-06：读入 `enabled=false` 不改变行为（无 `if (!enabled)` 分支）。
+    let (api, _) = small_model(Reply::Text("Clearer rewrite."));
+    let api = api.with_settings(Arc::new(FixedSettings(PromptOptimizerConfig {
+        enabled: false,
+        ..PromptOptimizerConfig::default()
+    })));
+    assert_eq!(
+        api.optimize_prompt("make it clearer", None).await.unwrap(),
+        "Clearer rewrite."
+    );
+}

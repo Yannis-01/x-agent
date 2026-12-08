@@ -1613,6 +1613,7 @@ dependencies = [
  "model-access-contracts",
  "model-selection-contracts",
  "model-selection-storage",
+ "permission-contracts",
  "rusqlite",
  "rustc-hash",
  "rustix",

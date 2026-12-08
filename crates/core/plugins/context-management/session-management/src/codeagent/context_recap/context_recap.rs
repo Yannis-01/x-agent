@@ -1,24 +1,1243 @@
-use context_management_contracts::context::context_recap::ContextRecapApi;
-use context_management_contracts::context::context_recap::{Language, RecapError, RecapTrigger};
-use context_management_contracts::transcript::OperationId;
-use core_contracts::{CancellationToken, SessionId};
+//! `context-recap` 的核心：手动会话回顾（`/recap`）与自动离场摘要。
+//!
+//! 两条链路共用同一套门控、消息窗口与模型调用：
+//! - [`ContextRecapApi::generate_recap`]（手动回顾，AR-RECAP-01..05）：内存消息非空时走快路径，
+//!   内存消息缺失或为空时走磁盘回退加载转录；两条路径的语言都只切换提示词文案，输出恒为中文。
+//! - [`ContextRecap::on_session_stop`]（自动离场摘要，AR-AWAY-01..03）：窗口走同一份
+//!   [`build_recap_messages`]，前置 Session memory 块，生成 1-2 句、≤60 字、无 markdown 的回顾。
+//!
+//! # 提示词
+//!
+//! 提示词是 4 个硬编码常量（快路径/磁盘 × ZH/EN，[`RECAP_PROMPT_ZH`] 等），都以外层
+//! [`NO_TOOLS_PREAMBLE`] 开头、[`NO_TOOLS_TRAILER`] 结尾：目标是单轮、无工具、纯文本回复。
+//! 单元测试校验 4 个常量的首尾包裹，防止两处常量漂移。
+//!
+//! # 开关（`autoRecapEnabled`）
+//!
+//! 自动离场摘要的开关经 [`AutoRecapGate`] 端口读取（实现见 `super::config`）：配置服务在场时按
+//! 会话 cwd 绑定工作区、逐层读 `autoRecapEnabled`；服务缺席、读取失败或类型不符回退默认（启用）
+//! 并记 debug。`false` 时**只**跳过生成：事件照收，直接返回 `None` 并记 `recap.skipped`
+//! （reason `auto_recap_disabled`）。手动回顾不受该开关影响。
+//!
+//! # 按会话单飞
+//!
+//! 设计稿 DOF 要求「同会话同时仅一个回顾在途」。凭证由 [`ContextRecap::try_begin_recap`] 领取，
+//! 生成结束、失败或任务被丢弃时由 Drop 释放；HTTP 端点拿不到凭证时返回 409，自动路径拿不到时
+//! 记 debug 并跳过本次触发。手动与自动共用同一份在途集合，因此两条链路也不会重叠。
+//!
+//! # token 计量降级链
+//!
+//! 窗口扩轮计数按固定顺序取第一个可用来源：
+//!
+//! 1. 注入的 `context-token-meter`（`ContextTokenMeterApi::estimate_messages`，模型取模型目录的
+//!    有效默认模型：`effective_default()`，缺失时 `default_model()`）；
+//! 2. meter 缺席、模型无法解析或计量失败 → 回退「字符数 / 4」粗估（[`estimate_tokens`]），
+//!    并记 debug `recap_meter_fallback`。
+//!
+//! 降级只影响扩轮边界，不改变窗口的语义（仍是完整轮次向前截取 + `slice(-30)` 异常兜底）。
+//!
+//! # 附件噪声集合
+//!
+//! 窗口剔除「提醒/计量/团队状态」类附件（AR-RECAP-02 的「剔 system-reminder」）：按
+//! `MessageKind::Attachment` 载荷里的 `type`（`AttachmentType` 的 snake_case 值）判定，命中
+//! [`NOISE_ATTACHMENT_TYPES`] 即剔除；[`CONTENT_ATTACHMENT_TYPES`] 里的会话内容附件保留。
+//! 未知类型的兜底是旧口径：载荷文本里含 `system-reminder` 标记时也剔除。
+//!
+//! # 埋点（AR-RECAP-05）
+//!
+//! 设计稿事件经 observability 端口发布；本组件当前以 `tracing` 结构化事件落地，事件名与设计名
+//! 一一对应（`.` → `_`）：
+//!
+//! | 设计事件名 | tracing 事件名 |
+//! | --- | --- |
+//! | `recap.generation_started` | `recap_generation_started` |
+//! | `recap.generation_finished` | `recap_generation_finished` |
+//! | `recap.skipped` | `recap_skipped` |
+//!
+//! 属性只记 `session_id` / `operation_id` / `trigger` / `reason` / `result` / `elapsed_ms` /
+//! `text_chars`：不记回顾文本，也不记消息内容。
+//!
+//! # 已知差距（实现范围之外）
+//!
+//! - `TODO(subagent)`：设计稿要求快路径经 subagent 插件 `runForkedAgent`（`maxTurns=1`、
+//!   `skipTranscript`/`skipCacheWrite`、`canUseTool` deny-all、deny reason `"away_summary"`）
+//!   复用主线程 prompt cache，磁盘回退经 subagent 的 `queryModelWithoutStreaming`。本仓当前
+//!   **没有 subagent 插件**，因此直连 `LlmRuntime`（`codeagent.model.catalog`）：窗口作为一次
+//!   系统提示 + 一条用户消息发出，命中不了主线程前缀缓存。
+//! - `TODO(config-language)`：全局 language 在仓内没有配置契约字段（见 `super::config` 文档），
+//!   语言只能由调用方经 `language_override` 给出，缺省中文。
+//! - `TODO(decision: memory 前置块来源，用户暂缓决定)`：离场摘要的 Session memory 前置块依赖
+//!   memory 提供方。仓内 memory 域只有检索端口（`MemoryService`，`codeagent.memory.retrieval`）
+//!   与文档读写端口（`MemoryStoreService`），没有「按会话取记忆内容」的端口；**待用户决定**：
+//!   用检索结果充当 broader context，还是等记忆域新增会话记忆端口。
+//! - 降级说明（非缺口）：转录服务是可选依赖，缺席时磁盘回退不可用，按「转录文件缺失」返回
+//!   磁盘版 no-turn——这是设计稿三分支之一的正常语义。
 
-/// 空实现桩：尚未接入的实现返回明确的不可用错误，不 panic。
-#[derive(Debug, Default, Clone, Copy)]
-pub struct ContextRecap;
+use std::collections::BTreeSet;
+use std::num::NonZeroU32;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use context_management_contracts::BoxFuture;
+use context_management_contracts::context::context_recap::{
+    ContextRecapApi, Language, RecapError, RecapTrigger,
+};
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::transcript::service::TranscriptService;
+use context_management_contracts::transcript::{
+    OperationId, ReadParams, TranscriptError, TranscriptTarget,
+};
+use core_contracts::{
+    CallContext, CancellationToken, KernelMessage, KernelModelProvider, KernelModelRequest,
+    ModelAction, ModelRef, PluginId, RequestId, SessionId, SubjectId, TraceId,
+};
+use model_access_contracts::services::LlmRuntime;
+use serde_json::Value;
+
+use crate::codeagent::session::codec::{Projected, project};
+
+use super::config::{AutoRecapGate, FixedAutoRecap};
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_context_recap";
+
+/// 模型调用上下文里的调用主体插件名。
+pub const PLUGIN_NAME: &str = "context-recap";
+
+/// `/recap` 的最少 LLM 轮次门控（AR-RECAP-01，硬编码不可配）。
+pub const MIN_LLM_TURNS_FOR_RECAP: usize = 5_usize;
+
+/// 消息窗口的 token 扩轮阈值（AR-RECAP-02，硬编码不可配）。
+pub const MIN_TOKENS_FOR_RECAP: usize = 10_000_usize;
+
+/// 窗口构建异常时的降级窗口长度，即设计稿的 `slice(-30)`。
+const RECAP_FALLBACK_MESSAGES: usize = 30_usize;
+
+/// 提醒/计量/团队状态类附件的 `type`（`AttachmentType` 的 snake_case 值）。
+///
+/// 这些附件是主循环的状态噪声：既不是用户说的话，也不承载任务内容，进窗口只会稀释回顾。
+pub const NOISE_ATTACHMENT_TYPES: [&str; 9] = [
+    "plan_mode",
+    "todo_reminder",
+    "verify_plan_reminder",
+    "token_usage",
+    "output_token_usage",
+    "budget_used",
+    "date_change",
+    "teammate_heartbeat_status",
+    "deferred_tools_delta",
+];
+
+/// 承载会话内容的附件 `type`（`AttachmentType` 的 snake_case 值）：命中即保留。
+///
+/// 清单按 `AttachmentType` 现有变体逐项对齐；契约是 `#[non_exhaustive]`，新增类型不在本表里时
+/// 走 `system-reminder` 文本标记兜底（见 [`is_system_reminder`]），不会误删。
+const CONTENT_ATTACHMENT_TYPES: [&str; 22] = [
+    "file",
+    "pdf_reference",
+    "already_read_file",
+    "mcp_resource",
+    "agent_mention",
+    "ultrathink_effort",
+    "changed_files",
+    "nested_memory",
+    "relevant_memories",
+    "relevant_experiences",
+    "dynamic_skill",
+    "skill_listing",
+    "teammate_mailbox",
+    "team_context",
+    "selected_lines_in_ide",
+    "opened_file_in_ide",
+    "output_style",
+    "diagnostics",
+    "image",
+    "document",
+    "queued_command",
+    "steer",
+];
+
+/// 单条工具结果在窗口里保留的前缀长度（AR-RECAP-02 的「截 tool_result」）。
+const TOOL_RESULT_PREVIEW_CHARS: usize = 200_usize;
+
+/// 回顾生成的输出 token 上限：1-2 句、≤60 字。
+const RECAP_OUTPUT_MAX_TOKENS: u64 = 256_u64;
+
+/// 单次回顾生成的时限。
+const RECAP_CALL_TIMEOUT: Duration = Duration::from_secs(30_u64);
+
+/// token 粗估的字符除数，与 `context-token-meter` 的 `bytes_per_token` 默认值同口径。
+const CHARS_PER_TOKEN: usize = 4_usize;
+
+/// 轮次不足时的提示文案（设计稿原文，AR-RECAP-01）。
+pub const NO_ENOUGH_MESSAGE: &str = "No enough message to recap — send more message.";
+
+/// 磁盘回退路径没有可回顾内容时的提示文案（设计稿原文）。
+pub const NOTHING_TO_RECAP: &str = "Nothing to recap yet — send a message first.";
+
+/// 设计稿的 `no_session_id_disk`：磁盘回退路径没有会话 ID。
+const SKIP_NO_SESSION_ID_DISK: &str = "no_session_id_disk";
+/// 设计稿的 `session_file_not_found`：转录文件缺失或转录服务未接入。
+const SKIP_SESSION_FILE_NOT_FOUND: &str = "session_file_not_found";
+/// 设计稿的 `empty_transcript_disk`：转录存在但没有消息。
+const SKIP_EMPTY_TRANSCRIPT_DISK: &str = "empty_transcript_disk";
+/// 设计稿的 `insufficient_llm_turns`：快路径轮次不足。
+const SKIP_INSUFFICIENT_LLM_TURNS: &str = "insufficient_llm_turns";
+/// 离场摘要的空消息跳过。
+const SKIP_EMPTY_MESSAGES: &str = "empty_messages";
+/// 配置门控（`autoRecapEnabled=false`）的跳过原因。
+const SKIP_AUTO_RECAP_DISABLED: &str = "auto_recap_disabled";
+/// 模型目录或模型不可用：没有发起调用。
+const SKIP_MODEL_UNAVAILABLE: &str = "model_unavailable";
+
+/// 防工具调用提示词的开头（AR-RECAP-03 原文，含结尾换行）。
+pub const NO_TOOLS_PREAMBLE: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
+- You already have all the context you need in the conversation above.\n\
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
+- Your entire response must be plain text: 1-2 sentences, no markdown.\n";
+
+/// 防工具调用提示词的结尾（AR-RECAP-03 原文）。
+pub const NO_TOOLS_TRAILER: &str = "\n\nREMINDER: Do NOT call any tools. Respond with plain text \
+    only — 1-2 sentences. Tool calls will be rejected and you will fail the task.";
+
+/// 快路径中文提示词：核心句照设计稿原文。
+pub const RECAP_PROMPT_ZH: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
+- You already have all the context you need in the conversation above.\n\
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
+- Your entire response must be plain text: 1-2 sentences, no markdown.\n\
+用户离开后回来了。用中文写 1-2 句话，不超过 60 字，无 markdown。先说明高层目标和当前任务，再说明下一步操作。跳过根因分析和次要待办。不要写状态报告或提交总结。\n\
+\n\
+REMINDER: Do NOT call any tools. Respond with plain text only — 1-2 sentences. Tool calls will be rejected and you will fail the task.";
+
+/// 快路径英文提示词：文案是英文，输出同样要求中文。
+pub const RECAP_PROMPT_EN: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
+- You already have all the context you need in the conversation above.\n\
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
+- Your entire response must be plain text: 1-2 sentences, no markdown.\n\
+The user left and came back. Write 1-2 sentences in Chinese, no more than 60 characters, without \
+markdown. State the high-level goal and the current task first, then the next step. Skip root-cause \
+analysis and minor todos. Do not write status reports or commit summaries.\n\
+\n\
+REMINDER: Do NOT call any tools. Respond with plain text only — 1-2 sentences. Tool calls will be rejected and you will fail the task.";
+
+/// 磁盘回退中文提示词：在快路径核心句后追加分叉句。
+pub const RECAP_PROMPT_DISK_ZH: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
+- You already have all the context you need in the conversation above.\n\
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
+- Your entire response must be plain text: 1-2 sentences, no markdown.\n\
+用户离开后回来了。用中文写 1-2 句话，不超过 60 字，无 markdown。先说明高层目标和当前任务，再说明下一步操作。跳过根因分析和次要待办。不要写状态报告或提交总结。以上是用户最近几轮的会话内容，如果内容不足以推断用户的任务与目标，解释之前的任务没有清晰的任务与目录，而不是盲目臆想。\n\
+\n\
+REMINDER: Do NOT call any tools. Respond with plain text only — 1-2 sentences. Tool calls will be rejected and you will fail the task.";
+
+/// 磁盘回退英文提示词：在快路径英文句后追加分叉句。
+pub const RECAP_PROMPT_DISK_EN: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
+- You already have all the context you need in the conversation above.\n\
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
+- Your entire response must be plain text: 1-2 sentences, no markdown.\n\
+The user left and came back. Write 1-2 sentences in Chinese, no more than 60 characters, without \
+markdown. State the high-level goal and the current task first, then the next step. Skip root-cause \
+analysis and minor todos. Do not write status reports or commit summaries. The conversation above \
+is the user's most recent turns: if it is not enough to infer the user's task and goals, explain \
+that the earlier task had no clear task or directory instead of guessing.\n\
+\n\
+REMINDER: Do NOT call any tools. Respond with plain text only — 1-2 sentences. Tool calls will be rejected and you will fail the task.";
+
+/// 离场摘要中文提示词（AR-AWAY-02：1-2 句、≤60 字、无 markdown）。
+pub const AWAY_PROMPT_ZH: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
+- You already have all the context you need in the conversation above.\n\
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
+- Your entire response must be plain text: 1-2 sentences, no markdown.\n\
+用户离开后回来了。用中文写 1-2 句话，不超过 60 字，无 markdown。先说明高层目标和当前任务，再说明下一步操作。\n\
+\n\
+REMINDER: Do NOT call any tools. Respond with plain text only — 1-2 sentences. Tool calls will be rejected and you will fail the task.";
+
+/// 离场摘要英文提示词：文案是英文，输出同样要求中文。
+pub const AWAY_PROMPT_EN: &str = "CRITICAL: Respond with TEXT ONLY. Do NOT call any tools.\n\
+- Do NOT use Read, Bash, Grep, Glob, Edit, Write, or ANY other tool.\n\
+- You already have all the context you need in the conversation above.\n\
+- Tool calls will be REJECTED and will waste your only turn — you will fail the task.\n\
+- Your entire response must be plain text: 1-2 sentences, no markdown.\n\
+The user left and came back. Write 1-2 sentences in Chinese, no more than 60 characters, without \
+markdown. State the high-level goal and the current task first, then the next step.\n\
+\n\
+REMINDER: Do NOT call any tools. Respond with plain text only — 1-2 sentences. Tool calls will be rejected and you will fail the task.";
+
+/// 提示词语言：只切换文案语言，输出恒为中文。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PromptLanguage {
+    /// 中文文案，要求中文输出。
+    Chinese,
+    /// 英文文案，仍然要求中文输出。
+    English,
+}
+
+/// 提示词所属的生成路径：快路径与磁盘回退的语言文案不同。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum PromptPath {
+    /// 主循环跑过 ≥1 轮、内存消息可用。
+    Fast,
+    /// 内存消息缺失，从转录加载。
+    Disk,
+}
+
+impl PromptLanguage {
+    /// 语言判定（AR-AWAY-01）：`zh` / `zh-cn` / `chinese` / 未设置 → 中文，其余英文；
+    /// 空串按未设置处理。解析异常兜底中文——Rust 侧没有抛错分支，缺省分支就是中文。
+    ///
+    /// 语言覆写来自调用方（HTTP body 的 `language`）；`None` 走缺省中文。
+    ///
+    /// `TODO(config-language)`：全局语言在仓内没有配置契约字段，因此没有「已解析的全局语言」
+    /// 可回退，`None` 就是缺省中文（见模块文档）。
+    pub fn resolve(override_language: Option<&Language>) -> Self {
+        let Some(raw) = override_language else {
+            return Self::Chinese;
+        };
+        match raw.0.trim().to_lowercase().as_str() {
+            "" | "zh" | "zh-cn" | "chinese" => Self::Chinese,
+            _ => Self::English,
+        }
+    }
+
+    /// 回顾生成的提示词（AR-RECAP-03 的 4 个硬编码常量）。
+    fn recap_prompt(self, path: PromptPath) -> &'static str {
+        match (self, path) {
+            (Self::Chinese, PromptPath::Fast) => RECAP_PROMPT_ZH,
+            (Self::English, PromptPath::Fast) => RECAP_PROMPT_EN,
+            (Self::Chinese, PromptPath::Disk) => RECAP_PROMPT_DISK_ZH,
+            (Self::English, PromptPath::Disk) => RECAP_PROMPT_DISK_EN,
+        }
+    }
+
+    /// 离场摘要的提示词（AR-AWAY-01 的 `PROMPT_ZH` / `PROMPT_EN`）。
+    fn away_prompt(self) -> &'static str {
+        match self {
+            Self::Chinese => AWAY_PROMPT_ZH,
+            Self::English => AWAY_PROMPT_EN,
+        }
+    }
+}
+
+/// `context-recap` 的业务实现：会话回顾与离场摘要。
+///
+/// 持有的都是服务句柄：会话消息视图必选，转录与模型目录可选——缺席时对应路径返回
+/// [`RecapError::NoTurn`] / [`RecapError::Failed`]，插件照常激活。
+#[derive(Clone)]
+pub struct ContextRecap {
+    /// 会话消息视图（`codeagent.context.session`）。
+    session: Arc<SessionService>,
+    /// 转录服务（`codeagent.transcript`）；缺席时磁盘回退不可用。
+    transcripts: Option<Arc<TranscriptService>>,
+    /// 模型目录（`codeagent.model.catalog`）；缺席时不生成回顾。
+    catalog: Option<Arc<LlmRuntime>>,
+    /// token 计量服务（`codeagent.context.token-meter`）；缺席时回退字符粗估。
+    meter: Option<Arc<ContextTokenMeterService>>,
+    /// 离场摘要开关（`autoRecapEnabled`）的读取端口。
+    auto_recap: Arc<dyn AutoRecapGate>,
+    /// 正在生成回顾的会话：同一会话同时只有一次回顾在途。
+    in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+    /// 单次模型调用的时限。
+    call_timeout: Duration,
+}
+
+/// 一次回顾生成的独占凭证：drop 时把会话从在途集合里移除。
+///
+/// 凭证与生成同生命周期，因此成功、失败、取消与任务被丢弃都会释放它，不会留下卡住的会话。
+pub struct RecapGuard {
+    session_id: SessionId,
+    in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+}
+
+impl Drop for RecapGuard {
+    fn drop(&mut self) {
+        lock_in_flight(&self.in_flight).remove(&self.session_id);
+    }
+}
+
+/// 在途集合的互斥锁：中毒时取回内部数据，避免一次 panic 永久挡住后续回顾。
+fn lock_in_flight(
+    in_flight: &Mutex<BTreeSet<SessionId>>,
+) -> std::sync::MutexGuard<'_, BTreeSet<SessionId>> {
+    in_flight
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+impl ContextRecap {
+    /// 用会话、可选转录与可选模型目录构造；离场摘要缺省启用。
+    pub fn new(
+        session: Arc<SessionService>,
+        transcripts: Option<Arc<TranscriptService>>,
+        catalog: Option<Arc<LlmRuntime>>,
+    ) -> Self {
+        Self {
+            session,
+            transcripts,
+            catalog,
+            meter: None,
+            auto_recap: Arc::new(FixedAutoRecap::new(true)),
+            in_flight: Arc::default(),
+            call_timeout: RECAP_CALL_TIMEOUT,
+        }
+    }
+
+    /// 只接入会话服务、不接入模型目录：回顾生成以 `Failed` 结束（没有可用模型）。
+    pub fn without_catalog(
+        session: Arc<SessionService>,
+        transcripts: Option<Arc<TranscriptService>>,
+    ) -> Self {
+        Self::new(session, transcripts, None)
+    }
+
+    /// 不接入转录服务：内存消息为空时磁盘回退返回磁盘版 no-turn。
+    pub fn without_transcripts(
+        session: Arc<SessionService>,
+        catalog: Option<Arc<LlmRuntime>>,
+    ) -> Self {
+        Self::new(session, None, catalog)
+    }
+
+    /// 设定离场摘要开关（`autoRecapEnabled`）；`false` 时 [`Self::on_session_stop`] 直接返回
+    /// `None`，既不读消息也不调用模型。
+    pub fn with_auto_recap(mut self, enabled: bool) -> Self {
+        self.auto_recap = Arc::new(FixedAutoRecap::new(enabled));
+        self
+    }
+
+    /// 换上一个开关读取端口（配置服务、测试替身）；缺省是固定启用。
+    pub fn with_auto_recap_gate(mut self, gate: Arc<dyn AutoRecapGate>) -> Self {
+        self.auto_recap = gate;
+        self
+    }
+
+    /// 接入 token 计量服务：窗口扩轮计数优先用它，缺席或失败时回退字符粗估。
+    pub fn with_meter(mut self, meter: Option<Arc<ContextTokenMeterService>>) -> Self {
+        self.meter = meter;
+        self
+    }
+
+    /// 领取一次回顾生成的独占凭证；同一会话已有回顾在途时返回 `None`。
+    ///
+    /// 调用方在生成之前领取，凭证随生成一起存活；HTTP 端点拿不到凭证时返回 409，自动路径拿不到
+    /// 时跳过本次触发。
+    pub fn try_begin_recap(&self, session_id: &SessionId) -> Option<RecapGuard> {
+        let mut in_flight = lock_in_flight(&self.in_flight);
+        if !in_flight.insert(session_id.clone()) {
+            return None;
+        }
+        Some(RecapGuard {
+            session_id: session_id.clone(),
+            in_flight: Arc::clone(&self.in_flight),
+        })
+    }
+
+    /// 回顾生成的完整流程（AR-RECAP-01/02/04）：先判定内存消息，非空走快路径、缺失或为空走
+    /// 磁盘回退。
+    async fn generate(
+        &self,
+        session_id: &SessionId,
+        trigger: Option<RecapTrigger>,
+        signal: CancellationToken,
+        op_id: OperationId,
+        language_override: Option<Language>,
+    ) -> Result<String, RecapError> {
+        let trigger = trigger.unwrap_or(RecapTrigger::Manual);
+        let language = PromptLanguage::resolve(language_override.as_ref());
+        let messages = self.session_messages(session_id);
+        if messages.is_empty() {
+            // 内存消息缺失：转磁盘回退（AR-RECAP-04）。这是关键分支，单独留痕。
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                trigger = trigger_name(trigger),
+                "recap_disk_fallback"
+            );
+            return self
+                .generate_from_disk(session_id, trigger, &op_id, language, &signal)
+                .await;
+        }
+        let turns = count_llm_turns(&messages);
+        if turns < MIN_LLM_TURNS_FOR_RECAP {
+            log_skipped(session_id, trigger, SKIP_INSUFFICIENT_LLM_TURNS);
+            return Err(RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()));
+        }
+        let window = self.window(session_id, &messages, trigger);
+        let prompt = language.recap_prompt(PromptPath::Fast);
+        self.run_generation(session_id, trigger, &op_id, prompt, &window, &signal)
+            .await
+    }
+
+    /// 磁盘回退路径（AR-RECAP-04）：三个独立跳过分支 + 转录投影后生成。
+    async fn generate_from_disk(
+        &self,
+        session_id: &SessionId,
+        trigger: RecapTrigger,
+        op_id: &str,
+        language: PromptLanguage,
+        signal: &CancellationToken,
+    ) -> Result<String, RecapError> {
+        let Some(transcripts) = self.transcripts.as_ref() else {
+            // 转录服务是可选依赖：缺席时磁盘回退不可用，按「转录文件缺失」返回磁盘版 no-turn
+            // （设计稿三分支之一的正常语义）；装配完整时这条分支只出现在畸形装配里。
+            log_skipped(session_id, trigger, SKIP_SESSION_FILE_NOT_FOUND);
+            return Err(RecapError::NoTurn(NOTHING_TO_RECAP.to_owned()));
+        };
+        if session_id.as_str().trim().is_empty() {
+            log_skipped(session_id, trigger, SKIP_NO_SESSION_ID_DISK);
+            return Err(RecapError::NoTurn(NOTHING_TO_RECAP.to_owned()));
+        }
+        let target = TranscriptTarget::Session(session_id.clone());
+        let params = ReadParams::default();
+        let records = match transcripts.api.read_events(&target, &params).await {
+            Ok(records) => records,
+            Err(TranscriptError::BackendUnavailable { .. }) => {
+                log_skipped(session_id, trigger, SKIP_SESSION_FILE_NOT_FOUND);
+                return Err(RecapError::NoTurn(NOTHING_TO_RECAP.to_owned()));
+            }
+            Err(error) => {
+                // 设计稿：磁盘回退加载 IO 异常映射 `Failed`。
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error = ?error,
+                    "recap_transcript_read_failed"
+                );
+                return Err(RecapError::Failed);
+            }
+        };
+        let messages = records
+            .iter()
+            .filter_map(|record| match project(&record.entry) {
+                Projected::Message(message) => Some(message),
+                Projected::Init(_) | Projected::Other => None,
+            })
+            .collect::<Vec<_>>();
+        if messages.is_empty() {
+            log_skipped(session_id, trigger, SKIP_EMPTY_TRANSCRIPT_DISK);
+            return Err(RecapError::NoTurn(NOTHING_TO_RECAP.to_owned()));
+        }
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            transcript_messages = messages.len(),
+            "recap_disk_transcript_loaded"
+        );
+        let window = self.window(session_id, &messages, trigger);
+        let prompt = language.recap_prompt(PromptPath::Disk);
+        self.run_generation(session_id, trigger, op_id, prompt, &window, signal)
+            .await
+    }
+
+    /// 构建窗口：异常时降级 `slice(-30)`（AR-RECAP-02 的 fallback）；窗口为空按 `Failed` 处理。
+    fn window(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        trigger: RecapTrigger,
+    ) -> Vec<Message> {
+        let meter = self.meter_and_model();
+        let window = build_window(
+            messages,
+            meter.as_ref().map(|(service, model)| (*service, model)),
+        );
+        if window.is_empty() {
+            log_skipped(session_id, trigger, SKIP_EMPTY_MESSAGES);
+        }
+        window
+    }
+
+    /// 窗口计量的来源：计量服务与模型都在场时返回两者，否则 `None`（回退字符粗估）。
+    ///
+    /// 模型取模型目录的有效默认模型（`effective_default()`，缺失时 `default_model()`），与
+    /// [`Self::ask_model`] 选择的是同一个——计量和生成必须看同一个模型族。
+    fn meter_and_model(&self) -> Option<(&ContextTokenMeterService, ModelRef)> {
+        let meter = self.meter.as_deref()?;
+        let catalog = self.catalog.as_deref()?;
+        let model = catalog
+            .effective_default()
+            .unwrap_or_else(|| catalog.default_model().clone());
+        Some((meter, model))
+    }
+
+    /// 一次生成的可观测闭合：开始埋点、模型调用、结果埋点。
+    async fn run_generation(
+        &self,
+        session_id: &SessionId,
+        trigger: RecapTrigger,
+        op_id: &str,
+        prompt: &str,
+        window: &[Message],
+        signal: &CancellationToken,
+    ) -> Result<String, RecapError> {
+        log_started(session_id, trigger, op_id);
+        let started = Instant::now();
+        let result = if window.is_empty() {
+            Err(RecapError::Failed)
+        } else {
+            self.ask_model(session_id, trigger, prompt, window, signal)
+                .await
+        };
+        log_outcome(session_id, op_id, started.elapsed(), &result);
+        result
+    }
+
+    /// 单轮模型调用（AR-RECAP-03/04 的生成步骤）。
+    ///
+    /// `TODO(subagent)`：设计稿经 subagent 插件 `runForkedAgent` /
+    /// `queryModelWithoutStreaming` 单轮执行且不写转录与缓存；本仓没有 subagent 插件，这里直连
+    /// 模型目录取主循环模型（`effective_default()`，缺失时 `default_model()`）并单次调用。
+    async fn ask_model(
+        &self,
+        session_id: &SessionId,
+        trigger: RecapTrigger,
+        prompt: &str,
+        window: &[Message],
+        signal: &CancellationToken,
+    ) -> Result<String, RecapError> {
+        let Some(catalog) = self.catalog.as_ref() else {
+            log_skipped(session_id, trigger, SKIP_MODEL_UNAVAILABLE);
+            return Err(RecapError::Failed);
+        };
+        let model = catalog
+            .effective_default()
+            .unwrap_or_else(|| catalog.default_model().clone());
+        let Some(provider) = catalog.resolve(&model) else {
+            log_skipped(session_id, trigger, SKIP_MODEL_UNAVAILABLE);
+            return Err(RecapError::Failed);
+        };
+        let request = KernelModelRequest {
+            messages: &[
+                KernelMessage::System(prompt.to_owned()),
+                KernelMessage::User(render_window(window)),
+            ],
+            remaining_tokens: RECAP_OUTPUT_MAX_TOKENS,
+            remaining_cost_micros: 0,
+        };
+        // 取消优先于模型回复：已取消时不再发起或立即中止调用。
+        let reply = tokio::select! {
+            biased;
+            _ = signal.cancelled() => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    "recap_generation_cancelled"
+                );
+                return Err(RecapError::Aborted);
+            }
+            reply = tokio::time::timeout(
+                self.call_timeout,
+                provider.complete(request, self.call_context(session_id, signal)),
+            ) => reply,
+        };
+        let action = match reply {
+            Ok(Ok(reply)) => reply.action,
+            Ok(Err(failure)) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    model = %model.model_id,
+                    category = ?failure.category,
+                    "recap_model_failed"
+                );
+                return Err(RecapError::Api(format!(
+                    "recap generation failed: {:?}",
+                    failure.category
+                )));
+            }
+            Err(_) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    model = %model.model_id,
+                    "recap_model_timed_out"
+                );
+                return Err(RecapError::Api("recap generation timed out".to_owned()));
+            }
+        };
+        reply_text(action).inspect_err(|_| {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                model = %model.model_id,
+                "recap_reply_unusable"
+            );
+        })
+    }
+
+    /// 回顾调用的上下文：以本插件为调用主体，不属于任何轮次，只尝试一次，并带上会话标识与
+    /// 本轮取消令牌。
+    fn call_context(&self, session_id: &SessionId, signal: &CancellationToken) -> CallContext {
+        let id = uuid::Uuid::new_v4().to_string();
+        let mut context = CallContext::new(
+            RequestId::new(id.clone()),
+            TraceId::new(id),
+            Instant::now() + self.call_timeout,
+            SubjectId::from(PLUGIN_NAME),
+        );
+        context.session_id = Some(session_id.clone());
+        context.plugin_id = Some(PluginId::from(PLUGIN_NAME));
+        context.cancellation_token = signal.clone();
+        context.enforce_model_single_shot();
+        context.set_model_max_attempts(NonZeroU32::MIN);
+        context
+    }
+
+    /// 会话消息视图；读取失败按「内存消息缺失」处理，交给磁盘回退（AR-RECAP-04）。
+    fn session_messages(&self, session_id: &SessionId) -> Vec<Message> {
+        match self.session.api.get_session_messages(session_id, None) {
+            Ok(view) => view.messages,
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error = ?error,
+                    "recap_session_messages_unavailable"
+                );
+                Vec::new()
+            }
+        }
+    }
+
+    /// 自动离场摘要（AR-AWAY-01/02/03）：与手动回顾共用窗口构建，前置 Session memory 块。
+    ///
+    /// 空消息、配置关闭、模型 API 失败、中止与任何异常一律返回 `None`（设计稿异常表：一律
+    /// `null` + `recap.skipped`），不向事件发布方外溢错误。
+    ///
+    /// 订阅侧（`plugin::codeagent::context_recap`）在 `session/next/closed` 上无条件注册，
+    /// **门控留在这里**：`autoRecapEnabled=false` 时事件照收、直接返回 `None` 并记
+    /// `recap.skipped`（reason `auto_recap_disabled`）。这样配置热更新不需要重挂订阅。
+    pub async fn on_session_stop(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        trigger: Option<RecapTrigger>,
+    ) -> Option<String> {
+        let trigger = trigger.unwrap_or(RecapTrigger::Auto);
+        if !self.auto_recap.enabled(session_id).await {
+            log_skipped(session_id, trigger, SKIP_AUTO_RECAP_DISABLED);
+            return None;
+        }
+        if messages.is_empty() {
+            log_skipped(session_id, trigger, SKIP_EMPTY_MESSAGES);
+            return None;
+        }
+        let window = self.window(session_id, messages, trigger);
+        if window.is_empty() {
+            return None;
+        }
+        // `TODO(config-language)`：全局语言没有配置契约字段，缺省中文（见模块文档）。
+        let language = PromptLanguage::resolve(None);
+        let prompt = away_prompt_with_memory(language.away_prompt(), session_memory());
+        let op_id = format!("recap-away-{}", uuid::Uuid::new_v4());
+        let signal = CancellationToken::new();
+        // 单飞：自动路径拿不到凭证说明同会话已有回顾在途，本次跳过即可（不重试、不排队）。
+        let Some(_guard) = self.try_begin_recap(session_id) else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "recap_generation_in_flight"
+            );
+            return None;
+        };
+        log_started(session_id, trigger, &op_id);
+        let started = Instant::now();
+        let result = self
+            .ask_model(session_id, trigger, &prompt, &window, &signal)
+            .await;
+        log_outcome(session_id, &op_id, started.elapsed(), &result);
+        result.ok()
+    }
+}
 
 impl ContextRecapApi for ContextRecap {
-    fn generate_recap(
-        &self,
-        _session_id: &SessionId,
-        _trigger: Option<RecapTrigger>,
-        _signal: Option<CancellationToken>,
-        _op_id: OperationId,
-        _language_override: Option<Language>,
-        _directory: Option<String>,
-    ) -> Result<String, RecapError> {
-        Err(RecapError::Api(
-            "recap generation is not implemented".to_string(),
+    fn generate_recap<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        trigger: Option<RecapTrigger>,
+        signal: Option<CancellationToken>,
+        op_id: OperationId,
+        language_override: Option<Language>,
+        directory: Option<String>,
+    ) -> BoxFuture<'a, Result<String, RecapError>> {
+        // HTTP 端点是 `plugin::codeagent::context_recap_http`（v2 唯一）。`directory` 是工作目录
+        // 覆写：设计稿的 fork 生成用它定位主线程 prompt cache 快照，直连模型路径不需要它，因此
+        // 这里只保留形参、不改变生成行为。
+        let _ = directory;
+        Box::pin(self.generate(
+            session_id,
+            trigger,
+            signal.unwrap_or_default(),
+            op_id,
+            language_override,
         ))
     }
 }
+
+/// LLM 轮次计数（AR-RECAP-01）：按 `message.id`（API response ID）去重、排除 `is_api_error`，
+/// 只算 assistant 消息。
+///
+/// 空 `id` 的 assistant 消息会各自去重为同一轮——正常写入路径不会出现这种消息，与源码
+/// `countLlmTurns` 的口径一致。
+pub fn count_llm_turns(messages: &[Message]) -> usize {
+    let mut seen = BTreeSet::new();
+    messages
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant && !message.is_api_error)
+        .filter(|message| seen.insert(&message.id))
+        .count()
+}
+
+/// 构建回顾的消息窗口（AR-RECAP-02）。
+///
+/// 步骤：
+/// 1. 剔除 system-reminder 类附件与结构边界（压缩/回退边界不是会话内容）；
+/// 2. 截断工具结果，只保留前缀；
+/// 3. 按完整轮次从尾部向前扩轮，累计 token 达到 `MIN_TOKENS_FOR_RECAP` 后停在轮次边界上。
+///
+/// 轮次配对断裂（没有用户轮次起点）等异常按设计稿降级为 `slice(-30)`，不阻断生成。
+pub fn build_recap_messages(messages: &[Message]) -> Vec<Message> {
+    build_window(messages, None)
+}
+
+/// 带计量来源的窗口构建：`meter` 为 `Some` 时扩轮计数经 `context-token-meter`，否则字符粗估。
+///
+/// 计量降级链（meter 缺席 → 模型无法解析 → 计量失败 → 粗估）见模块文档；降级只影响扩轮边界。
+pub fn build_window(
+    messages: &[Message],
+    meter: Option<(&ContextTokenMeterService, &ModelRef)>,
+) -> Vec<Message> {
+    match try_build_recap_messages(messages, meter) {
+        Some(window) => window,
+        None => {
+            tracing::debug!(
+                target: LOG_TARGET,
+                input_messages = messages.len(),
+                fallback_messages = RECAP_FALLBACK_MESSAGES,
+                "recap_window_fallback"
+            );
+            fallback_window(messages)
+        }
+    }
+}
+
+/// 窗口构建的主体；轮次配对断裂时返回 `None`，由 [`build_recap_messages`] 降级。
+fn try_build_recap_messages(
+    messages: &[Message],
+    meter: Option<(&ContextTokenMeterService, &ModelRef)>,
+) -> Option<Vec<Message>> {
+    let candidates = messages
+        .iter()
+        .filter(|message| is_window_message(message))
+        .map(sanitize_message)
+        .collect::<Vec<_>>();
+    let starts = candidates
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| is_turn_start(message))
+        .map(|(index, _)| index)
+        .collect::<Vec<_>>();
+    let tail = *starts.last()?;
+    let mut begin = tail;
+    let mut tokens = 0;
+    for (position, start) in starts.iter().enumerate().rev() {
+        let end = starts
+            .get(position + 1)
+            .copied()
+            .unwrap_or(candidates.len());
+        tokens += measured_tokens(meter, &candidates[*start..end]);
+        begin = *start;
+        if tokens >= MIN_TOKENS_FOR_RECAP {
+            break;
+        }
+    }
+    Some(candidates[begin..].to_vec())
+}
+
+/// 异常降级窗口：清洗后取最后 [`RECAP_FALLBACK_MESSAGES`] 条，即 `slice(-30)`。
+fn fallback_window(messages: &[Message]) -> Vec<Message> {
+    let mut window = messages
+        .iter()
+        .filter(|message| is_window_message(message))
+        .map(sanitize_message)
+        .collect::<Vec<_>>();
+    let keep = window.len().saturating_sub(RECAP_FALLBACK_MESSAGES);
+    window.drain(..keep);
+    window
+}
+
+/// 消息是否进入窗口：剔除 system-reminder 类附件与结构边界。
+fn is_window_message(message: &Message) -> bool {
+    if is_system_reminder(message) {
+        return false;
+    }
+    !matches!(
+        message.kind,
+        MessageKind::CompactBoundary | MessageKind::RevertBoundary
+    )
+}
+
+/// 附件按窗口语义的分类。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AttachmentClass {
+    /// 提醒/计量/团队状态：状态噪声，剔除。
+    Noise,
+    /// 会话内容：保留。
+    Content,
+    /// 契约里没有的未知类型：交给文本标记兜底。
+    Unknown,
+}
+
+/// system-reminder 类附件（AR-RECAP-02「剔 system-reminder」）。
+///
+/// 判定顺序：
+/// 1. 任一附件块的 `type` 命中 [`NOISE_ATTACHMENT_TYPES`] → 剔除；
+/// 2. 所有附件块都是 [`CONTENT_ATTACHMENT_TYPES`] 里的会话内容 → 保留；
+/// 3. 其余（未知类型、没有 `type` 的载荷、纯文本块）走兜底：载荷文本里含 `system-reminder`
+///    标记时仍然剔除。兜底保留旧口径的原因：`AttachmentType` 是 `#[non_exhaustive]`，新增类型
+///    可能没有专属文案；旧口径按标记识别，宁可少收上下文也不要让状态噪声进窗口。
+fn is_system_reminder(message: &Message) -> bool {
+    if message.kind != MessageKind::Attachment {
+        return false;
+    }
+    let classes = message
+        .content
+        .iter()
+        .filter_map(block_attachment_type)
+        .map(classify_attachment_type)
+        .collect::<Vec<_>>();
+    if classes.contains(&AttachmentClass::Noise) {
+        return true;
+    }
+    if !classes.is_empty()
+        && classes
+            .iter()
+            .all(|class| *class == AttachmentClass::Content)
+    {
+        return false;
+    }
+    message
+        .content
+        .iter()
+        .any(|block| block_marker_text(block).contains("system-reminder"))
+}
+
+/// 按附件载荷的 `type`（`AttachmentType` 的 snake_case 值）分类。
+fn classify_attachment_type(attachment_type: &str) -> AttachmentClass {
+    if NOISE_ATTACHMENT_TYPES.contains(&attachment_type) {
+        AttachmentClass::Noise
+    } else if CONTENT_ATTACHMENT_TYPES.contains(&attachment_type) {
+        AttachmentClass::Content
+    } else {
+        AttachmentClass::Unknown
+    }
+}
+
+/// 附件载荷里的 `type` 字段；载荷不是带 `type` 的对象时返回 `None`（走兜底）。
+fn block_attachment_type(block: &MessageBlock) -> Option<&str> {
+    let value = match block {
+        MessageBlock::Attachment(value) | MessageBlock::Extension(value) => value,
+        _ => return None,
+    };
+    value.get("type").and_then(Value::as_str)
+}
+
+/// 内容块里可用于识别 system-reminder 的文本：正文与附件载荷都看，工具结果不看。
+fn block_marker_text(block: &MessageBlock) -> String {
+    match block {
+        MessageBlock::Text(text) => text.clone(),
+        MessageBlock::Attachment(value) | MessageBlock::Extension(value) => content_text(value),
+        _ => String::new(),
+    }
+}
+
+/// 一个轮次的起点：用户发起的对话或命令消息。
+fn is_turn_start(message: &Message) -> bool {
+    message.role == MessageRole::User
+        && matches!(
+            message.kind,
+            MessageKind::Conversation | MessageKind::Command
+        )
+}
+
+/// 清洗一条消息：工具结果只保留前缀。
+///
+/// 设计稿的单条工具结果截断失败容错（`catch` 跳过）在 Rust 没有对应的失败点：截断是纯函数，
+/// 不会抛错。
+fn sanitize_message(message: &Message) -> Message {
+    Message {
+        content: message.content.iter().map(sanitize_block).collect(),
+        ..message.clone()
+    }
+}
+
+/// 截断工具结果块；其余块原样保留。
+fn sanitize_block(block: &MessageBlock) -> MessageBlock {
+    match block {
+        MessageBlock::ToolResult {
+            tool_use_id,
+            content,
+            is_error,
+        } => MessageBlock::ToolResult {
+            tool_use_id: tool_use_id.clone(),
+            content: Value::String(truncate_chars(
+                &content_text(content),
+                TOOL_RESULT_PREVIEW_CHARS,
+            )),
+            is_error: *is_error,
+        },
+        other => other.clone(),
+    }
+}
+
+/// 内容块对外的文本表示：字符串原样，其他 JSON 值序列化。
+fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
+}
+
+/// 取前 `max` 个字符；超出时追加省略号，从长度就能看出被截断。
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut chars = text.chars();
+    let prefix = chars.by_ref().take(max).collect::<String>();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
+/// 窗口扩轮计量的降级链入口：meter 与模型在场时经 `estimate_messages` 计量，否则粗估。
+///
+/// 顺序固定（见模块文档）：`context-token-meter` → 「字符数 / 4」；计量失败只降级、不外溢——窗口
+/// 构建是纯函数，不能因计量服务不可用而让回顾失败。
+fn measured_tokens(
+    meter: Option<(&ContextTokenMeterService, &ModelRef)>,
+    messages: &[Message],
+) -> usize {
+    let Some((meter, model)) = meter else {
+        return estimate_tokens(messages);
+    };
+    match meter.api.estimate_messages(messages, model) {
+        Ok(tokens) => usize::try_from(tokens).unwrap_or(usize::MAX),
+        Err(error) => {
+            tracing::debug!(
+                target: LOG_TARGET,
+                messages = messages.len(),
+                error = ?error,
+                "recap_meter_fallback"
+            );
+            estimate_tokens(messages)
+        }
+    }
+}
+
+/// 窗口的 token 粗估：字符数 / 4，向上取整。
+///
+/// 计量服务缺席或计量失败时的兜底口径，与 `context-token-meter` 的 `bytes_per_token` 默认值同源。
+pub fn estimate_tokens(messages: &[Message]) -> usize {
+    let chars = messages
+        .iter()
+        .map(|message| message.content.iter().map(block_chars).sum::<usize>())
+        .sum::<usize>();
+    chars.div_ceil(CHARS_PER_TOKEN)
+}
+
+/// 一个内容块的字符数：与渲染进提示词的形态一致。
+fn block_chars(block: &MessageBlock) -> usize {
+    match block {
+        MessageBlock::Text(text) | MessageBlock::Thinking(text) => text.chars().count(),
+        MessageBlock::ToolUse { name, input, .. } => {
+            name.chars().count() + input.to_string().chars().count()
+        }
+        MessageBlock::ToolResult { content, .. } => content_text(content).chars().count(),
+        MessageBlock::Image(value)
+        | MessageBlock::Document(value)
+        | MessageBlock::Attachment(value)
+        | MessageBlock::Extension(value) => value.to_string().chars().count(),
+    }
+}
+
+/// 把窗口渲染成送给模型的一段文本：每条消息一行角色前缀，思考块不参与。
+fn render_window(window: &[Message]) -> String {
+    window
+        .iter()
+        .filter_map(render_message)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// 一条消息的渲染；没有任何可读内容时不出现在提示词里。
+fn render_message(message: &Message) -> Option<String> {
+    let body = message
+        .content
+        .iter()
+        .filter_map(render_block)
+        .collect::<Vec<_>>()
+        .join("\n");
+    let body = body.trim();
+    (!body.is_empty()).then(|| format!("{}: {body}", role_label(message.role)))
+}
+
+/// 一个内容块的渲染；思考块与未知扩展块不参与。
+fn render_block(block: &MessageBlock) -> Option<String> {
+    match block {
+        MessageBlock::Text(text) => {
+            let text = text.trim();
+            (!text.is_empty()).then(|| text.to_owned())
+        }
+        MessageBlock::Thinking(_) => None,
+        MessageBlock::ToolUse { name, .. } => Some(format!("→ {name}")),
+        MessageBlock::ToolResult {
+            content, is_error, ..
+        } => Some(format!(
+            "← {}{}",
+            content_text(content),
+            if *is_error { " (error)" } else { "" }
+        )),
+        MessageBlock::Image(_) => Some("[image]".to_owned()),
+        MessageBlock::Document(_) => Some("[document]".to_owned()),
+        MessageBlock::Attachment(_) => Some("[attachment]".to_owned()),
+        MessageBlock::Extension(_) => None,
+    }
+}
+
+/// 消息角色的显示名。
+fn role_label(role: MessageRole) -> &'static str {
+    match role {
+        MessageRole::System => "system",
+        MessageRole::User => "user",
+        MessageRole::Assistant => "assistant",
+        MessageRole::Tool => "tool",
+    }
+}
+
+/// 从回复里取首个文本块：模型可能先给出非文本块（工具调用），或给出空白文本。
+fn reply_text(action: ModelAction) -> Result<String, RecapError> {
+    let ModelAction::Final(text) = action else {
+        return Err(RecapError::Failed);
+    };
+    let text = text.trim();
+    if text.is_empty() {
+        return Err(RecapError::Failed);
+    }
+    Ok(text.to_owned())
+}
+
+/// Session memory 前置块的内容（AR-AWAY-01）。
+///
+/// `TODO(decision: memory 前置块来源，用户暂缓决定)`：记忆由 memory 提供方维护，本插件尚未接入
+/// 服务句柄，因此当前恒为空、前置块不拼接。仓内没有「按会话取记忆内容」的契约，只有
+/// `MemoryService`（检索）与 `MemoryStoreService`（文档读写）；接入方式待用户决定。
+fn session_memory() -> Option<String> {
+    None
+}
+
+/// 把非空的 Session memory 块拼在提示词之前：
+/// `Session memory (broader context):\n{memory}\n\n{prompt}`（AR-AWAY-01 原文）。
+fn away_prompt_with_memory(prompt: &str, memory: Option<String>) -> String {
+    match memory
+        .map(|memory| memory.trim().to_owned())
+        .filter(|memory| !memory.is_empty())
+    {
+        Some(memory) => format!("Session memory (broader context):\n{memory}\n\n{prompt}"),
+        None => prompt.to_owned(),
+    }
+}
+
+/// 触发来源的名称，用于遥测属性。
+fn trigger_name(trigger: RecapTrigger) -> &'static str {
+    match trigger {
+        RecapTrigger::Manual => "manual",
+        RecapTrigger::Auto => "auto",
+    }
+}
+
+/// 设计事件 `recap.generation_started` → tracing 事件 `recap_generation_started`（AR-RECAP-05）。
+///
+/// 埋点实现是 tracing 结构化事件（见模块文档的映射表），只记会话、触发来源与操作 ID，不记
+/// 回顾内容。
+fn log_started(session_id: &SessionId, trigger: RecapTrigger, operation_id: &str) {
+    tracing::info!(
+        target: LOG_TARGET,
+        session_id = session_id.as_str(),
+        trigger = trigger_name(trigger),
+        operation_id,
+        "recap_generation_started"
+    );
+}
+
+/// 设计事件 `recap.skipped` → tracing 事件 `recap_skipped`（AR-RECAP-05）：只记原因码。
+///
+/// 配置门控跳过（`auto_recap_disabled`）、轮次不足、磁盘路径的三个跳过分支与空消息都走这里。
+fn log_skipped(session_id: &SessionId, trigger: RecapTrigger, reason: &str) {
+    tracing::info!(
+        target: LOG_TARGET,
+        session_id = session_id.as_str(),
+        trigger = trigger_name(trigger),
+        reason,
+        "recap_skipped"
+    );
+}
+
+/// 设计事件 `recap.generation_finished` → tracing 事件 `recap_generation_finished`（AR-RECAP-05）：
+/// 只记结果、耗时与文本长度，不记回顾文本。
+fn log_outcome(
+    session_id: &SessionId,
+    operation_id: &str,
+    elapsed: Duration,
+    result: &Result<String, RecapError>,
+) {
+    let session_id = session_id.as_str();
+    let elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX);
+    match result {
+        Ok(text) => tracing::info!(
+            target: LOG_TARGET,
+            session_id,
+            operation_id,
+            elapsed_ms,
+            text_chars = text.chars().count(),
+            result = "ok",
+            "recap_generation_finished"
+        ),
+        // 中止不计失败，按设计稿发 skipped。
+        Err(RecapError::Aborted) => tracing::info!(
+            target: LOG_TARGET,
+            session_id,
+            operation_id,
+            elapsed_ms,
+            reason = "aborted",
+            "recap_skipped"
+        ),
+        Err(error) => tracing::warn!(
+            target: LOG_TARGET,
+            session_id,
+            operation_id,
+            elapsed_ms,
+            result = error_result(error),
+            "recap_generation_finished"
+        ),
+    }
+}
+
+/// 失败结果的名称，用于遥测属性。
+fn error_result(error: &RecapError) -> &'static str {
+    match error {
+        RecapError::Api(_) => "api-error",
+        RecapError::NoTurn(_) => "no-turn",
+        RecapError::Aborted => "aborted",
+        RecapError::Failed => "failed",
+    }
+}
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/context_recap/tests.rs"]
+mod tests;

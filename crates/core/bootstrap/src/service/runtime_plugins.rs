@@ -41,6 +41,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_llm::Compact
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_recap::ContextRecapPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session::{
     SessionDirectoryLookup, SessionPlugin,
 };
@@ -65,7 +68,8 @@ use codeagent_plugin_tool_ask_user::{
 use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
+    ContextAttachmentsService, ContextPromptOptimizeService, ContextPromptService,
+    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     SessionMetaService, SessionMetaTitleService, SessionService,
@@ -511,6 +515,27 @@ pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Resul
     Ok(())
 }
 
+/// 挂载依赖模型的 context 侧 LLM 服务：提示词优化、下一步建议、会话回顾。
+///
+/// 三者都要求 `SessionService`、把 `LlmRuntime` 与 HTTP 服务声明为可选依赖：Cordis 只在
+/// `apply` 时解析一次可选依赖，因此必须在模型运行时、权限插件与会话服务都已发布之后挂载，
+/// 否则它们会以"没有模型目录"的代次常驻。`mount_permissions` 之后是满足这一点的最早位置。
+///
+/// HTTP 服务在场时三个插件各自注册端点（`/api/v2/global/optimize-prompt`、
+/// `/api/v2/session/{id}/suggestion`、`/api/v2/session/{id}/recap`）；缺席时只发布服务。
+pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_service::<_, ContextPromptOptimizeService>(ContextPromptOptimizePlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextPromptSuggestionService>(ContextPromptSuggestionPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
+        .await?;
+    Ok(())
+}
+
 /// 挂载可写服务使用的对话运行时：先发布宿主模型服务，再发布 Runtime 服务。
 /// 未配置模型时 Loop 跳过模型请求；退役时由 Cordis 按代次撤销。
 pub(super) async fn mount_v2(
@@ -642,6 +667,10 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        // 三个 context LLM 服务依赖会话服务与模型目录，先于它们卸载。
+        ContextRecapService::NAME,
+        ContextPromptSuggestionService::NAME,
+        ContextPromptOptimizeService::NAME,
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
         // 目录手里的 RAII 句柄就无处注销。

@@ -49,6 +49,9 @@
 [ "dependencies"."model-selection-contracts" ]
 "workspace" = true
 
+[ "dependencies"."permission-contracts" ]
+"workspace" = true
+
 [ "dependencies"."futures-core" ]
 "version" = "0.3"
 
