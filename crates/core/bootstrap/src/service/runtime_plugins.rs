@@ -68,6 +68,7 @@ use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
 use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
+use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptOptimizeService, ContextPromptService,
@@ -234,6 +235,27 @@ pub(super) async fn mount(
         .mount_service::<_, FeatureFlagSdk>(FeatureFlagsPlugin, config)
         .await?;
     mount_context(runtime, state, data_dir).await?;
+    // Workspace 登记是可有可无的能力：挂载失败只记录，不阻断其余服务启动。
+    if let Err(error) = runtime
+        .mount_service::<_, WorkspaceService>(
+            WorkspacePlugin,
+            WorkspaceConfig {
+                database_path: data_dir.join("workspace_management.db"),
+                session_directory_source: None,
+            },
+        )
+        .await
+    {
+        // 存储层的错误文本可能带出本机路径，这里只记录错误类别。
+        tracing::warn!(
+            target: "codeagent_workspace_management",
+            error_kind = ?error.kind(),
+            "workspace_management_unavailable"
+        );
+        runtime
+            .unmount(&PluginId::from(WorkspaceService::NAME))
+            .await?;
+    }
     let storage = runtime
         .service::<codeagent_plugin_session_management::storage::SqliteStore>()
         .map_err(io::Error::other)?;
@@ -696,6 +718,10 @@ pub(super) async fn retire(
         tools::retire(runtime, assembly).await?;
     }
     tool_runtime::retire(runtime).await?;
+    // Workspace 登记库经基础存储访问，先于存储服务退役。
+    runtime
+        .unmount(&PluginId::from(WorkspaceService::NAME))
+        .await?;
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [

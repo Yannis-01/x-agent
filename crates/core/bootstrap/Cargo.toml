@@ -280,6 +280,9 @@ version = "0.17"
 [ "dependencies"."codeagent-plugin-storage" ]
 "path" = "../plugins/infrastructure/storage"
 
+[ "dependencies"."codeagent-plugin-workspace-management" ]
+"path" = "../plugins/infrastructure/workspace-management"
+
 [ "dependencies"."storage-contracts" ]
 "workspace" = true
 

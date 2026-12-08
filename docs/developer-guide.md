@@ -70,7 +70,7 @@
 | `clients/agent-client-sdk/rust/` | Rust SDK | [codeagent-sdk](../clients/agent-client-sdk/rust) | 公开协议消费 |
 | `docs/` 与 `examples/plugins/` | 设计与开发示例 | [开发 SOP](development-sop.md)、[插件示例](../examples/plugins) | 职责、决策、可运行例子和交付流程 |
 
-跨语言 Proto 与 Schema 位于根目录 [contracts/proto](../contracts/proto) 和 [contracts/schemas](../contracts/schemas)，Worker 协议的 Rust 编译入口位于 [external-wire](../crates/compatibility/external-wire)。数据库迁移随会话存储实现维护，通用资源接纳、健康及包校验机制位于 `crates/common/`。插件之间通过公共端口和 Service 协作，生产依赖不得引用其他 L2 的具体实现；bootstrap 作为组合根选择具体构造器。
+跨语言 Proto 与 Schema 位于根目录 [contracts/proto](../contracts/proto) 和 [contracts/schemas](../contracts/schemas)，Worker 协议的 Rust 编译入口位于 [external-wire](../crates/compatibility/external-wire)。数据库迁移随会话存储实现维护，通用资源接纳、健康及包校验机制位于 `crates/common/`。插件之间通过公共端口和 Service 协作，生产依赖不得引用其他 L2 的具体实现，`scripts/check_plugin_boundaries.py` 中逐个登记的例外除外（例如为调用 `WorkspaceService` 而依赖 `workspace_management`）；bootstrap 作为组合根选择具体构造器。
 
 修改工具或模型业务时，优先在对应能力模块完成；涉及审批、持久化或实际执行的行为，还需要沿当前生产调用链修改。修改客户端时，通过公开协议连接服务端。
 
