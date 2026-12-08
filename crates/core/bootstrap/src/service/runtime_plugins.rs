@@ -302,6 +302,7 @@ pub(super) async fn mount_permissions(
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+    use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
         ExplainPermissionService, PermissionApprovalService,
     };
@@ -328,7 +329,10 @@ pub(super) async fn mount_permissions(
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
         )
         .await?;
-    // 审批插件只有在能读取配置时才发布风险解释服务。
+    // 解释组件自己声明审批、配置和模型依赖；它的重建不影响审批请求。
+    runtime
+        .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
+        .await?;
     let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
     state.bind_permission_explainer(explainer);

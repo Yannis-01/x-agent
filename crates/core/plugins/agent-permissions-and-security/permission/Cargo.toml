@@ -85,4 +85,4 @@ path = "../../model-management/model-providers"
 
 [ "dev-dependencies"."tokio" ]
 "version" = "1"
-features = ["rt", "macros", "time", "net", "io-util"]
+features = ["rt", "macros", "time", "net", "io-util", "test-util"]

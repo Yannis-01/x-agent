@@ -163,25 +163,31 @@ impl codeagent_plugin_permission_approval::contracts::permission_approval::Expla
         request_id: &'a str,
     ) -> codeagent_plugin_permission::contracts::permission::PermissionFuture<
         'a,
-        Option<PermissionExplanation>,
+        PermissionExplainOutcome,
     > {
+        use PermissionExplainFailure::{Internal, RequestNotFound};
         Box::pin(async move {
-            Ok((request_id == "known").then(|| PermissionExplanation {
-                text: "runs git status".into(),
-                risk: PermissionRisk::Medium,
-                risk_desc: "reads the repository state".into(),
-            }))
+            let outcome = match request_id {
+                "known" => PermissionExplainOutcome::Generated(codeagent_plugin_permission_approval::contracts::permission_approval::PermissionExplanation {
+                    text: "runs git status".into(),
+                    risk: PermissionRisk::Medium,
+                    risk_desc: "reads the repository state".into(),
+                }),
+                "missing" => PermissionExplainOutcome::Unavailable(RequestNotFound),
+                _ => PermissionExplainOutcome::Unavailable(Internal),
+            };
+            Ok(outcome)
         })
     }
 }
 
-/// SDV for the explain response shape.
+/// UT for the explain response shape.
 /// # Brief
-/// A generated explanation is returned as a success with the SDK field names; a missing explanation
-/// is returned as a failure carrying an error and no explanation.
+/// A generated explanation keeps the SDK field names; every failure reason has one fixed error
+/// string and never carries an explanation.
 #[test]
 fn explain_response_follows_sdk_shape() {
-    let ok = explain_response(Some(PermissionExplanation {
+    let ok = explain_response(PermissionExplainOutcome::Generated(codeagent_plugin_permission_approval::contracts::permission_approval::PermissionExplanation {
         text: "runs git status".into(),
         risk: PermissionRisk::Medium,
         risk_desc: "reads the repository state".into(),
@@ -197,13 +203,57 @@ fn explain_response_follows_sdk_shape() {
             },
         })
     );
-    let failed = serde_json::to_value(explain_response(None).0).unwrap();
-    assert_eq!(failed["success"], false, "{failed}");
-    assert!(failed.get("explanation").is_none(), "{failed}");
-    assert_eq!(failed["error"], EXPLAIN_FAILED, "{failed}");
+    for (failure, error) in [
+        (
+            PermissionExplainFailure::Disabled,
+            "permission.explain.disabled",
+        ),
+        (
+            PermissionExplainFailure::SettingsUnavailable,
+            "permission.explain.settings_unavailable",
+        ),
+        (
+            PermissionExplainFailure::RequestNotFound,
+            "permission.explain.request_not_found",
+        ),
+        (
+            PermissionExplainFailure::ApprovalUnavailable,
+            "permission.explain.approval_unavailable",
+        ),
+        (
+            PermissionExplainFailure::ModelUnavailable,
+            "permission.explain.model_unavailable",
+        ),
+        (
+            PermissionExplainFailure::ModelFailed,
+            "permission.explain.model_failed",
+        ),
+        (
+            PermissionExplainFailure::Timeout,
+            "permission.explain.timeout",
+        ),
+        (
+            PermissionExplainFailure::InvalidResponse,
+            "permission.explain.invalid_response",
+        ),
+        (
+            PermissionExplainFailure::Internal,
+            "permission.explain.internal_error",
+        ),
+    ] {
+        let failed = serde_json::to_value(
+            explain_response(PermissionExplainOutcome::Unavailable(failure)).0,
+        )
+        .unwrap();
+        assert_eq!(
+            failed,
+            json!({"success": false, "error": error}),
+            "{failure:?}"
+        );
+    }
 }
 
-/// SDV for the explain handler.
+/// UT for the explain handler.
 /// # Brief
 /// The handler returns the explanation for a known request, a failure result for an unknown one, and
 /// 503 when the approval plugin published no explainer service.
@@ -233,11 +283,20 @@ async fn explain_handler_answers_for_every_service_state() {
     let known = body(known).await;
     assert_eq!(known["success"], true, "{known}");
     assert_eq!(known["explanation"]["risk"], "MEDIUM", "{known}");
-    let unknown = call(state, "missing").await;
+    let unknown = call(state.clone(), "missing").await;
     assert_eq!(unknown.status(), StatusCode::OK);
     let unknown = body(unknown).await;
     assert_eq!(unknown["success"], false, "{unknown}");
-    assert_eq!(unknown["error"], EXPLAIN_FAILED, "{unknown}");
+    assert_eq!(
+        unknown["error"], "permission.explain.request_not_found",
+        "{unknown}"
+    );
+    let internal = body(call(state, "other").await).await;
+    assert_eq!(internal["success"], false, "{internal}");
+    assert_eq!(
+        internal["error"], "permission.explain.internal_error",
+        "{internal}"
+    );
 
     let absent = call(ServerState::default(), "known").await;
     assert_eq!(absent.status(), StatusCode::SERVICE_UNAVAILABLE);
