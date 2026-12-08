@@ -36,7 +36,6 @@ pub(super) struct ActiveRun<H> {
     pub stage: RunStage,
     pub cancellation_token: CancellationToken,
     pub pending_prompt: Option<Prompt>,
-    pub model: Option<ModelRef>,
     pub loop_handle: Option<Arc<H>>,
     pub abort_requested: bool,
     /// 本 Run 的上下文装配消费掉的插队输入；它们的终态跟随本 Run 的报告。
@@ -275,13 +274,9 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         self.state_updates.subscribe()
     }
     /// 拒绝正在关闭、故障或配置与本代次不符的请求。
-    pub fn check_acceptance(
-        &self,
-        options: &AgentOptions,
-        has_run_model: bool,
-    ) -> Result<(), AgentError> {
+    pub fn check_acceptance(&self, options: &AgentOptions) -> Result<(), AgentError> {
         self.state.lock().unwrap().ensure_accepting()?;
-        if !registry::same_agent_options(&self.agent_options, options, has_run_model) {
+        if options != &self.agent_options {
             return Err(AgentError::AgentOptionsConflict);
         }
         Ok(())
@@ -300,7 +295,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         &self,
         prompt: Prompt,
         kind: QueueKind,
-        model: Option<ModelRef>,
     ) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
@@ -320,7 +314,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             kind,
             sequence: state.next_submission_seq,
             prompt,
-            model,
         };
         let disposition = if state.active_run.is_none() {
             RunDisposition::Started {
@@ -370,7 +363,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             stage: RunStage::Pending,
             cancellation_token: CancellationToken::new(),
             pending_prompt: Some(input.prompt),
-            model: input.model,
             loop_handle: None,
             abort_requested: false,
             consumed_steers: Vec::new(),

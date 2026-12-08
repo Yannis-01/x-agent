@@ -10,7 +10,6 @@
 //! 返回前等待订阅方完成。
 
 use std::convert::Infallible;
-use std::path::Path;
 use std::sync::Arc;
 
 use crate::codeagent::session::Session;
@@ -18,7 +17,6 @@ use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
     MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
@@ -57,20 +55,6 @@ pub enum SessionPluginError {
 
 /// `session` 插件的 Cordis 入口。
 pub struct SessionPlugin;
-
-/// 同一个会话运行代次提供的当前目录查询，用于只收到目录的客户端。
-pub struct SessionDirectoryLookup(Session);
-
-impl Service for SessionDirectoryLookup {
-    const NAME: &'static str = "session-directory-lookup";
-}
-
-impl SessionDirectoryLookup {
-    /// 查询是否有已打开会话的当前目录与给定的规范化路径一致。
-    pub fn contains(&self, canonical_directory: &Path) -> Result<bool, SessionError> {
-        self.0.has_current_directory(canonical_directory)
-    }
-}
 
 impl Plugin for SessionPlugin {
     type Config = SessionConfig;
@@ -140,7 +124,6 @@ impl Plugin for SessionPlugin {
             session = session.with_settings(settings);
         }
 
-        ctx.provide(Arc::new(SessionDirectoryLookup(session.clone())))?;
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
         });

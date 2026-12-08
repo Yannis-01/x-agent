@@ -66,7 +66,6 @@ pub(crate) mod releases;
 pub use plugin_state_init::initialize_local_worker_state;
 pub(crate) mod plugin_admin_runtime;
 mod plugin_supervision;
-mod prompt_model;
 mod rate_limit;
 mod runtime_maintenance;
 mod runtime_plugins;

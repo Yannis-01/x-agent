@@ -70,7 +70,6 @@ pub(super) fn acquire_instance<H, F>(
     registry_handle: &AgentRegistryHandle<H>,
     session_id: &SessionId,
     request: &RunAgentRequest,
-    has_run_model: bool,
     max_instances: usize,
     make_future: F,
 ) -> Result<InstanceAcquisition<H>, AgentError>
@@ -83,13 +82,11 @@ where
         return Err(AgentError::RuntimeClosed);
     }
     if let Some(agent_instance) = registry.entries.get(session_id) {
-        agent_instance.check_acceptance(&request.agent_options, has_run_model)?;
+        agent_instance.check_acceptance(&request.agent_options)?;
         return Ok(InstanceAcquisition::Live(agent_instance.clone()));
     }
     match registry.creating.get(session_id) {
-        Some(slot)
-            if same_agent_options(&slot.agent_options, &request.agent_options, has_run_model) =>
-        {
+        Some(slot) if slot.agent_options == request.agent_options => {
             return Ok(InstanceAcquisition::Join(slot.clone()));
         }
         Some(_) => return Err(AgentError::AgentOptionsConflict),
@@ -119,22 +116,6 @@ where
     });
     registry.creating.insert(session_id.clone(), slot.clone());
     Ok(InstanceAcquisition::Create(slot))
-}
-
-/// A run-bound model supersedes the instance model for this input alone.
-pub(super) fn same_agent_options(
-    existing: &AgentOptions,
-    requested: &AgentOptions,
-    has_run_model: bool,
-) -> bool {
-    if has_run_model && existing.model != requested.model {
-        AgentOptions {
-            model: requested.model.clone(),
-            ..existing.clone()
-        } == *requested
-    } else {
-        existing == requested
-    }
 }
 
 /// 创建 future 结束前撤回自己仍持有的注册表项；代次不符时说明已被接管。

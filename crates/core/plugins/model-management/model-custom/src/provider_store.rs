@@ -154,30 +154,7 @@ impl CandidateUnavailable {
 pub struct DeclaredCandidate {
     pub model_ids: Vec<String>,
     pub unavailable_reason: CandidateUnavailable,
-    /// Provider metadata exposed in the model catalog.
-    pub catalog: DeclaredProviderInfo,
     pub(super) model_names: BTreeMap<String, String>,
-}
-
-/// Public settings-derived catalog data. Credential values and custom headers stay private.
-#[derive(Clone)]
-pub struct DeclaredProviderInfo {
-    /// Configured gateway base URL after validation.
-    pub base_url: Option<String>,
-    /// Protocol profile used to encode model requests.
-    pub protocol: String,
-    /// Provider-wide temperature default, when configured.
-    pub temperature: Option<f64>,
-    /// Provider-wide nucleus sampling default, when configured.
-    pub top_p: Option<f64>,
-    /// Settings field that identifies the credential source.
-    pub credential_key: Option<&'static str>,
-    /// Configured credential environment variable name, when valid.
-    pub credential_env: Option<String>,
-    /// Whether the declaration comes from workspace settings.
-    pub project: bool,
-    /// Whether provider management disallows editing this declaration.
-    pub read_only: bool,
 }
 
 pub struct DeclaredCandidates {
@@ -185,7 +162,7 @@ pub struct DeclaredCandidates {
     pub legacy_provider_ids: BTreeSet<String>,
 }
 
-/// Build a public projection of one Settings layer.
+/// Build an address- and credential-free projection of one Settings layer.
 pub fn declared_candidates(
     document: &Document,
     valid_base_url: impl Fn(&str) -> bool,
@@ -229,41 +206,11 @@ pub fn declared_candidates_with_profiles(
                 &profile_available,
             );
             let model_names = configured_model_names(entry, "modelCapabilities");
-            let credential_env = nonblank(entry, "apiKeyEnv")
-                .filter(|name| {
-                    name.bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
-                })
-                .map(str::to_owned);
-            let credential_key = ["encryptedApiKey", "apiKey"]
-                .into_iter()
-                .find(|key| nonblank(entry, key).is_some())
-                .or(credential_env.as_ref().map(|_| "apiKeyEnv"));
-            let number = |key| {
-                entry
-                    .get(key)
-                    .and_then(SettingsValue::as_number)?
-                    .as_str()
-                    .parse()
-                    .ok()
-            };
             Ok((
                 id.clone(),
                 DeclaredCandidate {
                     model_ids,
                     unavailable_reason,
-                    catalog: DeclaredProviderInfo {
-                        base_url: nonblank(entry, "apiBaseUrl")
-                            .filter(|url| valid_base_url(url))
-                            .map(str::to_owned),
-                        protocol: protocol(field(entry, "protocol")).to_owned(),
-                        temperature: number("temperature"),
-                        top_p: number("topP"),
-                        credential_key,
-                        credential_env,
-                        project: false,
-                        read_only: id.eq_ignore_ascii_case("w3"),
-                    },
                     model_names,
                 },
             ))
