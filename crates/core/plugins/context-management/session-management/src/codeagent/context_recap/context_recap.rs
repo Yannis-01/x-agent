@@ -91,9 +91,10 @@ use context_management_contracts::transcript::{
 };
 use core_contracts::{
     CallContext, CancellationToken, KernelMessage, KernelModelProvider, KernelModelRequest,
-    ModelAction, ModelRef, PluginId, RequestId, SessionId, SubjectId, TraceId,
+    ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::services::ModelSelector;
 use serde_json::Value;
 
 use crate::codeagent::session::codec::{Projected, project};
@@ -339,6 +340,8 @@ pub struct ContextRecap {
     catalog: Option<Arc<LlmRuntime>>,
     /// token 计量服务（`codeagent.context.token-meter`）；缺席时回退字符粗估。
     meter: Option<Arc<ContextTokenMeterService>>,
+    /// 选模服务（`codeagent.model.selection`）：按会话解析主循环模型。
+    selector: Option<Arc<ModelSelector>>,
     /// 离场摘要开关（`autoRecapEnabled`）的读取端口。
     auto_recap: Arc<dyn AutoRecapGate>,
     /// 正在生成回顾的会话：同一会话同时只有一次回顾在途。
@@ -382,6 +385,7 @@ impl ContextRecap {
             transcripts,
             catalog,
             meter: None,
+            selector: None,
             auto_recap: Arc::new(FixedAutoRecap::new(true)),
             in_flight: Arc::default(),
             call_timeout: RECAP_CALL_TIMEOUT,
@@ -415,6 +419,35 @@ impl ContextRecap {
     pub fn with_auto_recap_gate(mut self, gate: Arc<dyn AutoRecapGate>) -> Self {
         self.auto_recap = gate;
         self
+    }
+
+    /// 注入选模服务：回顾生成按会话当前主循环模型解析（设计稿的 `getMainLoopModel`），
+    /// 而不是固定的部署默认模型。
+    pub fn with_model_selector(mut self, selector: Arc<ModelSelector>) -> Self {
+        self.selector = Some(selector);
+        self
+    }
+
+    /// 一次生成用的模型：优先按会话解析主循环模型，选模服务缺席或失败时回退目录默认模型。
+    ///
+    /// 选模失败属于可降级的运维失败，记 debug 后继续用默认模型，不中断回顾生成。
+    fn resolve_model(&self, session_id: &SessionId, catalog: &LlmRuntime) -> ModelRef {
+        if let Some(selector) = self.selector.as_ref() {
+            match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Main) {
+                Ok(model) => return model,
+                Err(error) => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        error = ?error,
+                        "recap_session_model_unavailable"
+                    );
+                }
+            }
+        }
+        catalog
+            .effective_default()
+            .unwrap_or_else(|| catalog.default_model().clone())
     }
 
     /// 接入 token 计量服务：窗口扩轮计数优先用它，缺席或失败时回退字符粗估。
@@ -542,7 +575,7 @@ impl ContextRecap {
         messages: &[Message],
         trigger: RecapTrigger,
     ) -> Vec<Message> {
-        let meter = self.meter_and_model();
+        let meter = self.meter_and_model(session_id);
         let window = build_window(
             messages,
             meter.as_ref().map(|(service, model)| (*service, model)),
@@ -557,12 +590,13 @@ impl ContextRecap {
     ///
     /// 模型取模型目录的有效默认模型（`effective_default()`，缺失时 `default_model()`），与
     /// [`Self::ask_model`] 选择的是同一个——计量和生成必须看同一个模型族。
-    fn meter_and_model(&self) -> Option<(&ContextTokenMeterService, ModelRef)> {
+    fn meter_and_model(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(&ContextTokenMeterService, ModelRef)> {
         let meter = self.meter.as_deref()?;
         let catalog = self.catalog.as_deref()?;
-        let model = catalog
-            .effective_default()
-            .unwrap_or_else(|| catalog.default_model().clone());
+        let model = self.resolve_model(session_id, catalog);
         Some((meter, model))
     }
 
@@ -605,9 +639,7 @@ impl ContextRecap {
             log_skipped(session_id, trigger, SKIP_MODEL_UNAVAILABLE);
             return Err(RecapError::Failed);
         };
-        let model = catalog
-            .effective_default()
-            .unwrap_or_else(|| catalog.default_model().clone());
+        let model = self.resolve_model(session_id, catalog);
         let Some(provider) = catalog.resolve(&model) else {
             log_skipped(session_id, trigger, SKIP_MODEL_UNAVAILABLE);
             return Err(RecapError::Failed);

@@ -101,11 +101,13 @@ use context_management_contracts::context::context_prompt_suggestion::{
 };
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use core_contracts::ModelRole;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
-    ModelAction, PluginId, RequestId, SessionId, SubjectId, TraceId,
+    ModelAction, ModelRef, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::services::ModelSelector;
 use permission_contracts::{QuerySessionPermissionMode, SessionPermissionModeQueryService};
 use tracing::Level;
 
@@ -243,6 +245,8 @@ pub struct ContextPromptSuggestion {
     settings: Option<Arc<dyn PromptSuggestionSettingsSource>>,
     /// 权限模式查询服务（`codeagent.permission.session_mode.query`）。
     permission_mode: Option<Arc<SessionPermissionModeQueryService>>,
+    /// 选模服务（`codeagent.model.selection`）：按会话解析主循环模型。
+    selector: Option<Arc<ModelSelector>>,
     /// 单次模型调用的时限。
     call_timeout: Duration,
 }
@@ -256,6 +260,7 @@ impl ContextPromptSuggestion {
             config: SuggestionConfig::from_env(),
             settings: None,
             permission_mode: None,
+            selector: None,
             call_timeout: SUGGESTION_CALL_TIMEOUT,
         }
     }
@@ -268,6 +273,7 @@ impl ContextPromptSuggestion {
             config: SuggestionConfig::from_env(),
             settings: None,
             permission_mode: None,
+            selector: None,
             call_timeout: SUGGESTION_CALL_TIMEOUT,
         }
     }
@@ -284,6 +290,12 @@ impl ContextPromptSuggestion {
         self
     }
 
+    /// 注入选模服务：建议生成按会话当前主循环模型解析（复用会话，而不是部署默认）。
+    pub fn with_model_selector(mut self, selector: Arc<ModelSelector>) -> Self {
+        self.selector = Some(selector);
+        self
+    }
+
     /// 注入权限模式查询服务，用于计划模式门控。
     pub fn with_permission_mode_query(
         mut self,
@@ -291,6 +303,30 @@ impl ContextPromptSuggestion {
     ) -> Self {
         self.permission_mode = Some(query);
         self
+    }
+
+    /// 生成用的模型：优先按会话当前主循环模型解析（设计稿的「复用主线程模型」），
+    /// 选模服务缺席或解析失败时回退模型目录的有效默认模型。
+    ///
+    /// 只有部署默认会让"用户给该会话切过模型"的请求用错模型，因此这里先走会话选模；
+    /// 选模失败属于可降级的运维失败，记 debug 后继续用默认模型，不中断建议生成。
+    fn resolve_model(&self, session_id: &SessionId, catalog: &LlmRuntime) -> ModelRef {
+        if let Some(selector) = self.selector.as_ref() {
+            match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Main) {
+                Ok(model) => return model,
+                Err(error) => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        error = ?error,
+                        "suggestion_session_model_unavailable"
+                    );
+                }
+            }
+        }
+        catalog
+            .effective_default()
+            .unwrap_or_else(|| catalog.default_model().clone())
     }
 
     /// 生成建议的完整流程（见模块文档）。
@@ -360,9 +396,7 @@ impl ContextPromptSuggestion {
         let Some(catalog) = self.catalog.as_ref() else {
             return Err(self.suppressed(session_id, REASON_MODEL_UNAVAILABLE));
         };
-        let model = catalog
-            .effective_default()
-            .unwrap_or_else(|| catalog.default_model().clone());
+        let model = self.resolve_model(session_id, catalog);
         let Some(provider) = catalog.resolve(&model) else {
             return Err(self.suppressed(session_id, REASON_MODEL_UNAVAILABLE));
         };

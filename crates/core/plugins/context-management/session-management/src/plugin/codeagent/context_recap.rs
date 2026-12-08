@@ -69,6 +69,7 @@ use cordis_plugin_sdk::{
 use core_contracts::SessionId;
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::context_recap::config::{self, FixedAutoRecap, WorkspaceAutoRecap};
 use crate::codeagent::context_recap::{ContextRecap, PLUGIN_NAME};
@@ -113,6 +114,7 @@ impl Plugin for ContextRecapPlugin {
         InjectSpec::none()
             .require::<SessionService>()
             .optional::<TranscriptService>()
+            .optional::<ModelSelector>()
             .optional::<LlmRuntime>()
             .optional::<ContextTokenMeterService>()
             .optional::<ConfigSchemaRegistry>()
@@ -133,6 +135,10 @@ impl Plugin for ContextRecapPlugin {
         register_config_fields(registry.as_deref());
         let sessions = Arc::clone(&session);
         let mut recap = ContextRecap::new(session, transcripts, catalog).with_meter(meter);
+        // 选模服务在场时按会话解析主循环模型；缺席时回退模型目录的部署默认模型。
+        if let Ok(selector) = ctx.service_snapshot::<ModelSelector>() {
+            recap = recap.with_model_selector(selector);
+        }
         match ctx.service_snapshot::<SettingsProvider>() {
             // 配置服务在场：开关按会话 cwd 绑定工作区读取。
             Ok(provider) => {

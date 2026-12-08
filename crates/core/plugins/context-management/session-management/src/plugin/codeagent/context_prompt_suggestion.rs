@@ -32,6 +32,7 @@ use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::services::ModelSelector;
 use permission_contracts::SessionPermissionModeQueryService;
 
 use crate::codeagent::context_prompt_suggestion::ContextPromptSuggestion;
@@ -78,6 +79,7 @@ impl Plugin for ContextPromptSuggestionPlugin {
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<SessionPermissionModeQueryService>()
+            .optional::<ModelSelector>()
             .optional::<HttpServerService>()
     }
 
@@ -104,6 +106,11 @@ impl Plugin for ContextPromptSuggestionPlugin {
         // 权限模式查询服务缺席时插件照常激活，只是没有计划模式门控。
         let suggestion = match context.service_snapshot::<SessionPermissionModeQueryService>() {
             Ok(query) => suggestion.with_permission_mode_query(query),
+            Err(_) => suggestion,
+        };
+        // 选模服务缺席时回退模型目录的部署默认模型。
+        let suggestion = match context.service_snapshot::<ModelSelector>() {
+            Ok(selector) => suggestion.with_model_selector(selector),
             Err(_) => suggestion,
         };
         let suggestion = Arc::new(ContextPromptSuggestionService {
