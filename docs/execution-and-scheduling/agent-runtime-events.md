@@ -1,6 +1,6 @@
 # Agent Runtime 事件设计
 
-> 状态：已实现，对应分支 `feat/agent-runtime-events`；事件外层结构为后续补充，随同一分支交付。更新：2026-12-08。
+> 状态：已实现，对应分支 `feat/agent-runtime-events`；事件外层结构（3.1）为后续补充，契约仓对应分支 `feat/agent-runtime-event-envelope`。更新：2026-12-08。
 > 
 > 本文定义 agent-runtime 模块发布的全部进程内事件：事件分类、命名、载荷、发布约定，以及这些事件到 SSE 事件的映射方式。实现完成后，[Turn 和 Phase 的 6.3.1 节](agent-loop/03-turn-and-phases.md#631-助手消息开始事件与内容块事件)中的事件表以本文为准。
 
@@ -105,7 +105,7 @@
 - waterfall 不使用这个外层：它的入参是钩子数据，返回值参与运行，不是通知。
 - 对外 SSE 事件的标识仍由事件总线分配，映射层只读取外层的 `properties`（需要时间时读取 `timestamp`），见第 7 节。
 
-Rust 里外层是泛型结构 `EventEnvelope<P>`，`P` 是该事件的业务载荷类型；每个通知事件的 `Args` 就是对应的 `EventEnvelope<P>`。
+外层结构是所有插件共用的约束，定义在契约仓的 `core-domain-events` crate（`src/envelope.rs`）：泛型结构 `EventEnvelope<P>`，`P` 是该事件的业务载荷类型，标识、时间、版本和序列化规则都由它规定。agent-runtime 的每个通知事件的 `Args` 就是对应的 `EventEnvelope<P>`，发布时通过该 crate 提供的 `envelope(事件名, 业务载荷)` 生成外层并填入来源。
 
 ## 4. 事件清单
 
