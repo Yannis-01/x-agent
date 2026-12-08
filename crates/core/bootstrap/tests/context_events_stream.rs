@@ -15,6 +15,7 @@ use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionMetaTitleService, SessionService,
 };
@@ -1123,6 +1124,48 @@ async fn message_created_carries_the_nested_message_the_tui_decodes() {
     // SDK 形状：`message.created` 只带消息头，正文由 `message.updated` 带出。
     assert_eq!(info["role"], "assistant");
     assert_eq!(info["id"], "reply-1");
+    running.stop().await;
+}
+
+/// 上下文用量经 core-wire 的 `session.updated` 通知发出：`info` 只带会话 ID 与 `tokens`，
+/// 路由字段与其它会话通知一致。
+#[tokio::test]
+async fn context_usage_reaches_the_stream_as_session_updated() {
+    let mut running = start().await;
+    let session_id = running.register(LOCAL, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    running.probe.emit::<ContextUsageEvent>(ContextUsage {
+        session_id,
+        input_usage: 12,
+        output_usage: 3,
+        cache_usage: 9,
+        estimate_total_usage: 21,
+    });
+
+    // 建立会话后标题插件可能先发 `session.updated`；读到带 tokens 的那一条为止。
+    loop {
+        let frame = next_event(&mut running.stream, "session.updated").await;
+        let properties = &frame["properties"];
+        let Some(tokens) = properties["info"]["tokens"].as_object() else {
+            continue;
+        };
+        assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
+        assert_eq!(properties["sessionID"], LOCAL);
+        assert_eq!(
+            properties["directory"],
+            running.cwd().to_string_lossy().as_ref()
+        );
+        assert_eq!(properties["info"]["id"], LOCAL);
+        let info = properties["info"].as_object().expect("info is an object");
+        let keys: Vec<&str> = info.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["id", "tokens"]);
+        assert_eq!(tokens["input"], 12.0_f64);
+        assert_eq!(tokens["output"], 3.0_f64);
+        assert_eq!(tokens["cache"]["read"], 9.0_f64);
+        assert_eq!(tokens["contextWindow"], 21.0_f64);
+        break;
+    }
     running.stop().await;
 }
 

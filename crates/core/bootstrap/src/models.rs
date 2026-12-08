@@ -154,6 +154,11 @@ pub struct ServerState {
     pub(crate) transcript_session_models:
         Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
     session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
+    pub(crate) session_directories: Option<
+        cordis_rs::ServiceRef<
+            codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup,
+        >,
+    >,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
     /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
     pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
@@ -216,6 +221,7 @@ impl ServerState {
             ask_user_question: None,
             transcript_session_models: None,
             session_service: None,
+            session_directories: None,
             maintenance_dispatch: None,
             task_jobs: None,
         }
