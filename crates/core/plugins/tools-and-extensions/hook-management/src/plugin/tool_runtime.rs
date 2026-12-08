@@ -193,15 +193,23 @@ pub(super) async fn register(
                 id: ToolPolicyId::new(),
                 scope,
                 priority: i64::MAX,
-                handler: Arc::new(move |input: Arc<ToolAfterInput>| {
-                    let engine = after_engine.clone();
-                    let sessions = after_sessions.clone();
-                    let contexts = after_contexts.clone();
-                    Box::pin(async move {
-                        tool_after_handler(&engine, sessions.as_ref(), &contexts, input).await
-                    })
-                }),
-                middleware: Vec::new(),
+                handler: Arc::new(
+                    move |input: Arc<ToolAfterInput>, downstream: ToolOutputDraft| {
+                        let engine = after_engine.clone();
+                        let sessions = after_sessions.clone();
+                        let contexts = after_contexts.clone();
+                        Box::pin(async move {
+                            tool_after_handler(
+                                &engine,
+                                sessions.as_ref(),
+                                &contexts,
+                                input,
+                                downstream,
+                            )
+                            .await
+                        })
+                    },
+                ),
             },
         )
         .await
@@ -492,11 +500,15 @@ fn before_decision(batch: &HookBatchResult) -> PreToolDecision {
 /// `tool.execute.after` 出口：产出路径同步执行 PostToolUse（可应用 updatedToolOutput），
 /// 失败路径（previous.is_error）同步执行 PostToolUseFailure；两者的 additionalContext
 /// 与阻断理由以 system-reminder 并入结果文本，同轮进模型。
+///
+/// 这是输出治理瀑布中的一环：`downstream` 是下游策略产出的草稿，本环节在它的基础上改写，
+/// 不覆盖下游已经加入的结果和上下文；钩子类型按工具的原始结果判定。
 async fn tool_after_handler(
     engine: &HooksHandle,
     sessions: Option<&ServiceRef<SessionService>>,
     contexts: &PendingContexts,
     input: Arc<ToolAfterInput>,
+    downstream: ToolOutputDraft,
 ) -> Result<ToolOutputDraft, ToolRuntimeError> {
     let execution = input.execution();
     let mut reminders = contexts
@@ -504,8 +516,8 @@ async fn tool_after_handler(
         .map_err(|_| ToolRuntimeError::Unavailable)?
         .remove(&ContextKey::new(execution.call(), execution.caller()))
         .unwrap_or_default();
-    let mut draft = ToolOutputDraft::new((*input.previous()).clone());
-    let failure = draft.result.is_error;
+    let mut draft = downstream;
+    let failure = input.previous().is_error;
     let budget = input
         .governance_deadline()
         .checked_duration_since(Instant::now())
