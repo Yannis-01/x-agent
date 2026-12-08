@@ -1,9 +1,10 @@
 //! 审批风险解释组件的生命周期：模型服务晚于组件出现、被撤回或重新发布时，审批请求不受影响。
 use crate::support::{
-    permission_approval::{TestClock, TestManager, mount, request},
+    permission_approval::{TestClock, TestManager, mount, request, scope},
     permission_evaluate::runtime,
     settings::write_user_settings,
 };
+use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_cac_llm::{
     CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
 };
@@ -16,15 +17,10 @@ use codeagent_plugin_permission_approval::contracts::permission_approval::{
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::ExplainPermissionService;
 use codeagent_plugin_permission_approval::{ApprovalLimits, PermissionExplanationPlugin};
 use cordis_plugin_sdk::{Context, FiberHandle, FiberState, PreparedPlugin};
-use core_contracts::ModelRef;
-use std::{
-    net::SocketAddr,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
+use model_selection_contracts::services::ModelSelector;
+use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// 解释成功时的固定结果。
@@ -36,11 +32,16 @@ fn generated() -> PermissionExplainOutcome {
     })
 }
 
+use std::sync::Mutex;
+
 const UNAVAILABLE: PermissionExplainOutcome =
     PermissionExplainOutcome::Unavailable(PermissionExplainFailure::ModelUnavailable);
 
 /// 按配置文件装配的方式挂载对话运行时；撤回返回的句柄相当于模型服务消失。
-async fn mount_model(root: &Context, upstream: SocketAddr) -> FiberHandle {
+async fn mount_model(
+    root: &Context,
+    upstream: SocketAddr,
+) -> (FiberHandle, Arc<Mutex<Vec<(ModelRole, Option<String>)>>>) {
     let config = CatalogConfig {
         default: ModelRef {
             provider_id: "first".into(),
@@ -49,10 +50,16 @@ async fn mount_model(root: &Context, upstream: SocketAddr) -> FiberHandle {
         providers: [ProviderRegistration {
             id: "first".into(),
             name: "first".into(),
-            models: [(
-                "model-a".into(),
-                LoopbackModelProvider::new(upstream, "model-a", None).unwrap(),
-            )]
+            models: [
+                (
+                    "model-a".into(),
+                    LoopbackModelProvider::new(upstream, "model-a", None).unwrap(),
+                ),
+                (
+                    "model-small".into(),
+                    LoopbackModelProvider::new(upstream, "model-small", None).unwrap(),
+                ),
+            ]
             .into(),
         }]
         .into(),
@@ -60,26 +67,140 @@ async fn mount_model(root: &Context, upstream: SocketAddr) -> FiberHandle {
     root.spawn(PreparedPlugin::prepare(CatalogPlugin::default(), config).unwrap())
         .await
         .unwrap();
-    root.spawn(PreparedPlugin::prepare(LlmRuntimePlugin, ()).unwrap())
+    let handle = root
+        .spawn(PreparedPlugin::prepare(LlmRuntimePlugin, ()).unwrap())
         .await
-        .unwrap()
+        .unwrap();
+    let queries = mount_selection(root, "first", "model-small").await;
+    (handle, queries)
 }
 
 /// 模型上游回复的解释 JSON 文本。
 const EXPLANATION: &str = r#"{"explanation":"仅输出联调标记，不修改文件","reasoning":"检查工具权限解释链路","risk":"LOW"}"#;
 
+/// 返回固定模型并记录角色查询的模型选择服务替身。
+#[derive(Clone)]
+struct FakeSelection {
+    model: ModelRef,
+    queries: Arc<Mutex<Vec<(ModelRole, Option<String>)>>>,
+}
+
+impl ModelSelectionBackend for FakeSelection {
+    fn current(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<SessionModelChoice, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn select_for_session(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+        _: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn restore_default(
+        &self,
+        _: &str,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn resolve_role(
+        &self,
+        role: ModelRole,
+        session_id: Option<&str>,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        self.queries
+            .lock()
+            .unwrap()
+            .push((role, session_id.map(str::to_owned)));
+        Ok(self.model.clone())
+    }
+
+    fn default_preference(
+        &self,
+        _: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn set_default(
+        &self,
+        _: TurnAdmissionScope<'_>,
+        _: Option<&ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        Err(ModelSelectionError::Unavailable)
+    }
+
+    fn initial_model(&self, _: TurnAdmissionScope<'_>) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn initial_model_for(
+        &self,
+        _: TurnAdmissionScope<'_>,
+        _: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+}
+
+/// 发布模型选择服务的测试插件，返回它记录的角色查询。
+async fn mount_selection(
+    root: &Context,
+    provider_id: &str,
+    model_id: &str,
+) -> Arc<Mutex<Vec<(ModelRole, Option<String>)>>> {
+    let selection = FakeSelection {
+        model: ModelRef {
+            provider_id: provider_id.into(),
+            model_id: model_id.into(),
+        },
+        queries: Arc::new(Mutex::new(Vec::new())),
+    };
+    let queries = selection.queries.clone();
+    root
+        .spawn(
+            PreparedPlugin::prepare(
+                cordis_plugin_sdk::sdk::FunctionPlugin::new(
+                    "test-model-selection",
+                    move |ctx: cordis_plugin_sdk::PluginRunContext,
+                          selection: Arc<FakeSelection>| {
+                        async move {
+                            ctx.provide(Arc::new(ModelSelector::new((*selection).clone())))
+                                .map_err(std::io::Error::other)
+                                .map(|_| ())
+                        }
+                    },
+                ),
+                selection,
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    queries
+}
+
 /// 可控的模型上游：每次请求都返回固定的解释，并记录请求次数。
-async fn fake_model_server() -> (SocketAddr, Arc<AtomicUsize>) {
+async fn fake_model_server() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
-    let calls = Arc::new(AtomicUsize::new(0));
-    let counter = calls.clone();
+    let bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded = bodies.clone();
     tokio::spawn(async move {
         loop {
             let Ok((mut stream, _)) = listener.accept().await else {
                 return;
             };
-            let calls = counter.clone();
+            let bodies = recorded.clone();
             tokio::spawn(async move {
                 let mut raw = Vec::new();
                 let mut buffer = [0u8; 4096];
@@ -104,7 +225,10 @@ async fn fake_model_server() -> (SocketAddr, Arc<AtomicUsize>) {
                         }
                     }
                 }
-                calls.fetch_add(1, Ordering::SeqCst);
+                bodies
+                    .lock()
+                    .unwrap()
+                    .push(String::from_utf8_lossy(&raw).into_owned());
                 let body = serde_json::json!({
                     "choices": [{"message": {"role": "assistant", "content": EXPLANATION}, "finish_reason": "stop"}],
                     "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
@@ -120,7 +244,7 @@ async fn fake_model_server() -> (SocketAddr, Arc<AtomicUsize>) {
             });
         }
     });
-    (address, calls)
+    (address, bodies)
 }
 
 /// 挂载真实的配置、审批和解释组件，返回审批管理入口。
@@ -209,13 +333,13 @@ async fn sdv_explainer_late_model_keeps_pending_request() {
     let (upstream, calls) = fake_model_server().await;
 
     assert_eq!(explain(&root, &id).await, UNAVAILABLE);
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.lock().unwrap().len(), 0);
     assert_pending(&manager, &id).await;
 
-    mount_model(&root, upstream).await;
+    let _ = mount_model(&root, upstream).await;
     settle(&explainer).await;
     assert_eq!(wait_for_state(&root, &id, generated()).await, generated());
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(calls.lock().unwrap().len(), 1);
     assert_pending(&manager, &id).await;
 }
 
@@ -231,7 +355,7 @@ async fn sdv_explainer_restart_does_not_resolve_approval() {
     let root = runtime.context();
     let (manager, explainer) = mount_explanation(&root, temp.path()).await;
     let (upstream, calls) = fake_model_server().await;
-    let model = mount_model(&root, upstream).await;
+    let (model, _) = mount_model(&root, upstream).await;
     settle(&explainer).await;
     let id = manager
         .create_permission_ask(request("restart-model"))
@@ -245,15 +369,25 @@ async fn sdv_explainer_restart_does_not_resolve_approval() {
     model.dispose().await.unwrap();
     assert_eq!(wait_for_state(&root, &id, UNAVAILABLE).await, UNAVAILABLE);
     assert_eq!(
-        calls.load(Ordering::SeqCst),
+        calls.lock().unwrap().len(),
         1,
         "the retired model was called"
     );
     assert_pending(&manager, &id).await;
 
-    mount_model(&root, upstream).await;
+    let _ = mount_model(&root, upstream).await;
     assert_eq!(wait_for_state(&root, &id, generated()).await, generated());
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(calls.lock().unwrap().len(), 2);
+    // 每次解释都发给模型选择服务返回的小模型，而不是默认模型。
+    assert!(
+        calls
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|body| body.contains(r#""model":"model-small""#)),
+        "{:?}",
+        calls.lock().unwrap()
+    );
     assert_pending(&manager, &id).await;
 }
 /// 等待解释结果等于目标值；组件重建期间服务可能短暂不可用，因此重试到出现目标结果。
@@ -273,4 +407,47 @@ async fn wait_for_state(
     })
     .await
     .unwrap_or(UNAVAILABLE)
+}
+
+/// SDV for the session the explanation passes to role resolution.
+/// # Brief
+/// The explanation asks the selection service for the Small role with the session of the approval
+/// request. An approval without a session is resolved without a session.
+#[tokio::test]
+async fn sdv_explanation_passes_the_approval_session_to_role_resolution() {
+    let temp = tempfile::tempdir().unwrap();
+    let runtime = runtime();
+    let root = runtime.context();
+    let (manager, explainer) = mount_explanation(&root, temp.path()).await;
+    let (upstream, _) = fake_model_server().await;
+    let (_, queries) = mount_model(&root, upstream).await;
+    settle(&explainer).await;
+    let with_session = manager
+        .create_permission_ask(request("role-with-session"))
+        .await
+        .unwrap()
+        .request
+        .id;
+    let mut without = request("role-without-session");
+    without.scope.session = None;
+    let without_session = manager
+        .create_permission_ask(without)
+        .await
+        .unwrap()
+        .request
+        .id;
+
+    // 模型选择服务晚于解释组件挂载，组件会重建一次；等到重建完成后再比较。
+    assert_eq!(
+        wait_for_state(&root, &with_session, generated()).await,
+        generated()
+    );
+    assert_eq!(
+        wait_for_state(&root, &without_session, generated()).await,
+        generated()
+    );
+    let queries = queries.lock().unwrap().clone();
+    assert_eq!(queries.len(), 2, "{queries:?}");
+    assert_eq!(queries[0], (ModelRole::Small, scope().session));
+    assert_eq!(queries[1], (ModelRole::Small, None));
 }

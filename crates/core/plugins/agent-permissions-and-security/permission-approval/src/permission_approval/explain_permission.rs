@@ -77,7 +77,10 @@ impl ModelPermissionExplainer {
     }
 
     /// 查询待审批请求，区分请求不存在和审批服务暂时不可用。
-    async fn request(&self, request_id: String) -> Result<Value, PermissionExplainFailure> {
+    async fn request(
+        &self,
+        request_id: String,
+    ) -> Result<(Value, Option<String>), PermissionExplainFailure> {
         let service = self
             .approval
             .get::<PermissionApprovalService>()
@@ -89,7 +92,7 @@ impl ModelPermissionExplainer {
             .await
             .map_err(|_| PermissionExplainFailure::ApprovalUnavailable)?;
         match view {
-            Ok(view) => Ok(view.presentation.details),
+            Ok(view) => Ok((view.presentation.details, view.scope.session)),
             Err(crate::contracts::permission_approval::ApprovalError::NotFound) => {
                 Err(PermissionExplainFailure::RequestNotFound)
             }
@@ -120,8 +123,8 @@ impl ExplainPermission for ModelPermissionExplainer {
                 Ok(false) => return unavailable(PermissionExplainFailure::Disabled),
                 Err(failure) => return unavailable(failure),
             }
-            let details = match self.request(request_id.to_owned()).await {
-                Ok(details) => details,
+            let (details, session) = match self.request(request_id.to_owned()).await {
+                Ok(found) => found,
                 Err(failure) => return unavailable(failure),
             };
             let tool = details
@@ -134,7 +137,10 @@ impl ExplainPermission for ModelPermissionExplainer {
                 details.get("arguments").cloned().unwrap_or(Value::Null)
             );
             let user: String = user.chars().take(4_000).collect();
-            let reply = match self.completion.complete_text(SYSTEM_PROMPT, &user).await {
+            let reply = match self.completion
+                    .complete_text(session.as_deref(), SYSTEM_PROMPT, &user)
+                    .await
+                {
                 Ok(reply) => reply,
                 Err(error) => {
                     return unavailable(Self::completion_failure(error));

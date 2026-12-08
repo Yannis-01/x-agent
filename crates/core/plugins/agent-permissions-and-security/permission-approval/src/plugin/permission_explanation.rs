@@ -39,6 +39,7 @@ impl Plugin for PermissionExplanationPlugin {
             .require::<crate::contracts::services::permission_approval::PermissionApprovalService>()
             .require::<SettingsProvider>()
             .optional::<LlmRuntimeService>()
+            .optional::<model_selection_contracts::services::ModelSelector>()
     }
 
     async fn apply(&self, ctx: PluginRunContext, (): &()) -> io::Result<()> {
@@ -51,6 +52,7 @@ impl Plugin for PermissionExplanationPlugin {
         > = Arc::new(SettingsPermissionReader::new((*provider).clone()));
         let completion: Arc<dyn CompleteModelText> = share(
             ModelServiceTextCompletion::new(context.clone())
+                .with_role(core_contracts::ModelRole::Small)
                 .with_purpose(CallPurpose::Auxiliary)
                 .with_timeout(EXPLAIN_TIMEOUT),
         );

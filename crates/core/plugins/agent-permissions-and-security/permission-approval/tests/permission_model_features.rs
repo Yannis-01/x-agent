@@ -35,7 +35,12 @@ use support::permission_evaluate::{request as tool_call, runtime, scope};
 /// 固定返回一段文本的模型入口。
 struct FixedCompletion(&'static str);
 impl CompleteModelText for FixedCompletion {
-    fn complete_text<'a>(&'a self, _: &'a str, _: &'a str) -> ModelTextFuture<'a> {
+    fn complete_text<'a>(
+        &'a self,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: &'a str,
+    ) -> ModelTextFuture<'a> {
         Box::pin(async move { Ok(self.0.to_owned()) })
     }
 }
@@ -43,7 +48,12 @@ impl CompleteModelText for FixedCompletion {
 /// 按给定类别失败并记录调用次数的模型入口；错误原文带有不应外泄的标记。
 struct FailingCompletion(ModelTextError, Arc<AtomicUsize>);
 impl CompleteModelText for FailingCompletion {
-    fn complete_text<'a>(&'a self, _: &'a str, _: &'a str) -> ModelTextFuture<'a> {
+    fn complete_text<'a>(
+        &'a self,
+        _: Option<&'a str>,
+        _: &'a str,
+        _: &'a str,
+    ) -> ModelTextFuture<'a> {
         let error = self.0.clone();
         let calls = self.1.clone();
         Box::pin(async move {

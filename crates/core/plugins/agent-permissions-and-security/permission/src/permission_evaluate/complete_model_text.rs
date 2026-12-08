@@ -1,13 +1,14 @@
 //! 调用模型服务得到一段文本，供 auto 模式的分类器和审批风险解释共用。
 use crate::contracts::permission::PermissionError;
+use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::Context;
-use core_contracts::CallContext;
+use core_contracts::{CallContext, ModelRef, ModelRole};
 use futures_util::StreamExt;
 use model_access_contracts::{
-    LlmRuntimeService,
+    LlmRuntimeService, ModelSelectionBackend, ModelSelectionError,
     inference::{
-        AdapterCall, AdapterMessage, CallPurpose, Chunk, ContentBlock, MessageContent, Role,
-        SystemBlock,
+        AdapterCall, AdapterMessage, CallPurpose, Chunk, ContentBlock, MessageContent,
+        ModelTargetOptions, PrepareCallOptions, Role, SystemBlock,
     },
 };
 use std::sync::Arc;
@@ -27,6 +28,8 @@ pub enum ModelTextStage {
     Bind,
     /// 请求准备失败。
     Prepare,
+    /// 模型角色查询失败。
+    Role,
 }
 
 /// 生成文本失败的原因类别；不包含提示词、入参、响应或路径。
@@ -57,8 +60,13 @@ impl From<ModelTextError> for PermissionError {
 
 /// 传入一段系统提示和一段用户内容，返回模型生成的文本。
 pub trait CompleteModelText: Send + Sync {
-    /// 生成一段文本；模型不可用、调用失败、超时或返回的内容不是文本时返回错误。
-    fn complete_text<'a>(&'a self, system: &'a str, user: &'a str) -> ModelTextFuture<'a>;
+    /// 生成一段文本；`session` 用来确定模型角色查询的范围。模型不可用、调用失败、超时或返回的内容不是文本时返回错误。
+    fn complete_text<'a>(
+        &'a self,
+        session: Option<&'a str>,
+        system: &'a str,
+        user: &'a str,
+    ) -> ModelTextFuture<'a>;
 }
 
 /// 通过模型模块生成文本。
@@ -71,6 +79,8 @@ pub struct ModelServiceTextCompletion {
     timeout: Duration,
     // 调用用途：模型运行时据此选择截止时间策略。
     purpose: CallPurpose,
+    // 按这个角色向模型选择服务查询本次调用的模型；为空时使用作用域的默认模型。
+    role: Option<ModelRole>,
 }
 
 impl ModelServiceTextCompletion {
@@ -80,6 +90,7 @@ impl ModelServiceTextCompletion {
             context,
             timeout: Duration::from_secs(60),
             purpose: CallPurpose::AutoClassifier,
+            role: None,
         }
     }
 
@@ -92,6 +103,12 @@ impl ModelServiceTextCompletion {
     /// 设置调用用途；风险解释使用辅助调用，避免沿用分类器的短截止时间。
     pub fn with_purpose(mut self, purpose: CallPurpose) -> Self {
         self.purpose = purpose;
+        self
+    }
+
+    /// 每次调用前按角色向模型选择服务查询模型；回退由模型选择服务负责。
+    pub fn with_role(mut self, role: ModelRole) -> Self {
+        self.role = Some(role);
         self
     }
 
@@ -115,6 +132,7 @@ async fn complete_with_runtime(
     user: &str,
     purpose: CallPurpose,
     signal: core_contracts::CancellationToken,
+    target: Option<ModelTargetOptions>,
 ) -> Result<String, ModelTextError> {
     let api = runtime
         .bind(call, None)
@@ -122,7 +140,13 @@ async fn complete_with_runtime(
             stage: ModelTextStage::Bind,
         })?;
     let prepared = api
-        .prepare_call(None, None)
+        .prepare_call(
+            Some(PrepareCallOptions {
+                target,
+                controls: None,
+            }),
+            None,
+        )
         .await
         .map_err(|_| ModelTextError::Unavailable {
             stage: ModelTextStage::Prepare,
@@ -185,13 +209,57 @@ fn call_failure(category: core_contracts::ErrorCategory) -> ModelTextError {
 }
 
 impl CompleteModelText for ModelServiceTextCompletion {
-    fn complete_text<'a>(&'a self, system: &'a str, user: &'a str) -> ModelTextFuture<'a> {
+    fn complete_text<'a>(
+        &'a self,
+        session: Option<&'a str>,
+        system: &'a str,
+        user: &'a str,
+    ) -> ModelTextFuture<'a> {
         Box::pin(async move {
             let runtime = self.context.get::<LlmRuntimeService>().map_err(|_| {
                 ModelTextError::Unavailable {
                     stage: ModelTextStage::Lookup,
                 }
             })?;
+            let role_unavailable = || ModelTextError::Unavailable {
+                stage: ModelTextStage::Role,
+            };
+            // 按角色查询本次要用的模型；查询结果原样使用，调用方不做回退。
+            let target = match self.role {
+                None => None,
+                Some(role) => {
+                    let selector = self
+                        .context
+                        .get::<model_selection_contracts::services::ModelSelector>()
+                        .map_err(|_| role_unavailable())?;
+                    let session = session.map(str::to_owned);
+                    let resolve = |session: Option<String>| {
+                        selector.call_async(move |selector, _| async move {
+                            selector
+                                .resolve_role(
+                                    role,
+                                    session.as_deref(),
+                                    TurnAdmissionScope::Launcher,
+                                )
+                                .map_err(|error| error)
+                        })
+                    };
+                    let resolved = resolve(session.clone()).await;
+                    // 会话不被模型侧识别时，这个会话只是无法用来优先接入方；不带会话再查询一次，
+                    // 用哪个模型仍由模型侧决定。
+                    let resolved = match resolved {
+                        Ok(Err(ModelSelectionError::SessionNotFound)) => resolve(None).await,
+                        other => other,
+                    };
+                    let model: ModelRef = resolved
+                        .map_err(|_| role_unavailable())?
+                        .map_err(|_| role_unavailable())?;
+                    Some(ModelTargetOptions {
+                        route: Some(model.provider_id),
+                        model_id: Some(model.model_id),
+                    })
+                }
+            };
             let call = self.call_context();
             let (system, user) = (system.to_owned(), user.to_owned());
             let signal = core_contracts::CancellationToken::new();
@@ -201,7 +269,8 @@ impl CompleteModelText for ModelServiceTextCompletion {
             match tokio::time::timeout(
                 self.timeout,
                 runtime.call_async(move |runtime, _| async move {
-                    complete_with_runtime(&runtime, call, &system, &user, purpose, signal).await
+                    complete_with_runtime(&runtime, call, &system, &user, purpose, signal, target)
+                        .await
                 }),
             )
             .await

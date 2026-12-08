@@ -60,6 +60,12 @@ workspace = true
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
 [dev-dependencies]
 
 [ "dependencies"."futures-util" ]

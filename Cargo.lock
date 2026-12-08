@@ -1369,6 +1369,7 @@ dependencies = [
 name = "codeagent-plugin-permission"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-model-access",
  "codeagent-plugin-model-providers",
@@ -1381,6 +1382,7 @@ dependencies = [
  "core-plugin-catalog",
  "futures-util",
  "model-access-contracts",
+ "model-selection-contracts",
  "observability-service-contracts",
  "permission-contracts",
  "serde",
@@ -1397,6 +1399,7 @@ dependencies = [
 name = "codeagent-plugin-permission-approval"
 version = "0.1.0"
 dependencies = [
+ "agent-runtime-contracts",
  "codeagent-plugin-cac-llm",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-fs",
@@ -1415,6 +1418,7 @@ dependencies = [
  "futures-util",
  "getrandom 0.3.4",
  "model-access-contracts",
+ "model-selection-contracts",
  "observability-service-contracts",
  "permission-contracts",
  "serde",
