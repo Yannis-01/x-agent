@@ -4,7 +4,6 @@ mod catalog;
 mod descriptor;
 mod https;
 mod inference;
-mod legacy_stream_projection;
 mod model_registry;
 mod plugin;
 mod prepared_call;
