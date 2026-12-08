@@ -59,10 +59,12 @@ impl Inner {
             .get_system_prompt(session_id, self.prompt_opts(session_id, model, tools))
             .await
             .map_err(|error| ViewError::Internal(format!("{error:?}")))?;
-        // 静态附件段是请求级内容：每次组装都重新求值并前置，不写会话/transcript。
-        // 会话消息与附件消息在此统一转换为模型适配器格式，内部各步骤只处理会话消息。
-        let mut session_messages =
-            self.static_attachment_messages(session_id, model, &view.messages);
+        // 请求级附件（静态段 + 组装期收集）是请求级内容：每次组装都重新求值并前置，
+        // 不写会话/transcript。会话消息与附件消息在此统一转换为模型适配器格式，
+        // 内部各步骤只处理会话消息。
+        let mut session_messages = self
+            .request_attachment_messages(session_id, model, &view.messages, &query_source)
+            .await;
         session_messages.extend(view.messages);
         Ok(RequestContext {
             session_id: session_id.clone(),
@@ -180,13 +182,14 @@ impl Inner {
             .collect()
     }
 
-    /// 组装本次请求的静态附件消息：由 context-attachments 求值静态段，再委托同一序列化注册表。
-    /// 静态段只存在于请求上下文，不进入 session 消息序列。
-    fn static_attachment_messages(
+    /// 组装本次请求的请求级附件消息：先求值静态段，再跑组装期收集（`ContextAssembly` 阶段），
+    /// 两者都只存在于请求上下文，不进入 session 消息序列。
+    async fn request_attachment_messages(
         &self,
         session_id: &SessionId,
         model: &ModelRef,
         messages: &[Message],
+        query_source: &QuerySource,
     ) -> Vec<Message> {
         if crate::codeagent::context_attachments::attachments_disabled() {
             return Vec::new();
@@ -203,15 +206,12 @@ impl Inner {
             }
             return Vec::new();
         };
-        let context_window = self
-            .meter()
-            .and_then(|meter| {
-                meter
-                    .api
-                    .get_effective_context_window_size(session_id, model)
-                    .ok()
-            })
-            .map_or(0, |limits| limits.context_window);
+        let limits = self.window_limits(session_id, model).await;
+        let (context_window, max_input, max_output) =
+            (limits.context_window, limits.max_input, limits.max_output);
+        // 静态段的旧字段 `collect_type` 仍按本轮请求填写，供尚未迁移的提供方使用；
+        // 新代码区分主/子线程请用收集载荷里的 `query_source`。
+        #[allow(deprecated)]
         let context = AttachmentContext {
             session_id: session_id.clone(),
             collect_type: CollectType::TurnStart,
@@ -219,8 +219,37 @@ impl Inner {
             context_window,
             model: model.clone(),
         };
-        let attachments = service.api.static_attachments(&context);
-        self.attachment_messages(&attachments)
+        // 组装期收集由 context 主动发起，且先于静态段求值：收集结果与静态段都在会话消息之前进入请求。
+        let collected = service
+            .api
+            .collect_attachments(AttachmentCollectPayload {
+                session_id: session_id.clone(),
+                query_source: query_source.clone(),
+                model: model.clone(),
+                messages: context.messages.clone(),
+                cancellation: CancellationToken::new(),
+                phase: AttachmentCollectPhase::ContextAssembly {
+                    context_window,
+                    max_input,
+                    max_output,
+                },
+                attachments: Vec::new(),
+            })
+            .await;
+        let mut request_messages = self.attachment_messages(&collected);
+        request_messages
+            .extend(self.attachment_messages(&service.api.static_attachments(&context)));
+        request_messages
+    }
+
+    /// 本次请求的窗口上限：由模型服务给出，模型服务不可用时回退计量服务；
+    /// 两者都不可用时按 0 上报（不做任何按窗口的截断）。
+    async fn window_limits(
+        &self,
+        session_id: &SessionId,
+        model: &ModelRef,
+    ) -> context_management_contracts::context::context_token_meter::ContextWindowLimits {
+        crate::codeagent::model_service::window_limits(&self.run, session_id, model).await
     }
 }
 
@@ -284,28 +313,28 @@ fn adapter_message(message: Message) -> Option<AdapterMessage> {
     let blocks: Vec<ContentBlock> = message
         .content
         .into_iter()
-        .filter_map(|block| match block {
-            MessageBlock::Text(text) => Some(ContentBlock::Text {
+        .map(|block| match block {
+            MessageBlock::Text(text) => ContentBlock::Text {
                 text,
                 citations: None,
                 cache_control: None,
-            }),
-            MessageBlock::Thinking(thinking) => Some(ContentBlock::Thinking {
+            },
+            MessageBlock::Thinking(thinking) => ContentBlock::Thinking {
                 thinking,
                 signature: None,
-            }),
-            MessageBlock::ToolUse { id, name, input } => Some(ContentBlock::ToolUse {
+            },
+            MessageBlock::ToolUse { id, name, input } => ContentBlock::ToolUse {
                 id: id.0,
                 name,
                 input,
                 caller: None,
                 cache_control: None,
-            }),
+            },
             MessageBlock::ToolResult {
                 tool_use_id,
                 content,
                 is_error,
-            } => Some(ContentBlock::ToolResult {
+            } => ContentBlock::ToolResult {
                 tool_use_id: tool_use_id.0,
                 content: Some(MessageContent::Text(match content {
                     serde_json::Value::String(text) => text,
@@ -313,23 +342,23 @@ fn adapter_message(message: Message) -> Option<AdapterMessage> {
                 })),
                 is_error: Some(is_error),
                 cache_control: None,
-            }),
-            MessageBlock::Image(payload) => Some(ContentBlock::Extension {
+            },
+            MessageBlock::Image(payload) => ContentBlock::Extension {
                 block_type: "context.image".into(),
                 payload,
-            }),
-            MessageBlock::Document(payload) => Some(ContentBlock::Extension {
+            },
+            MessageBlock::Document(payload) => ContentBlock::Extension {
                 block_type: "context.document".into(),
                 payload,
-            }),
-            MessageBlock::Attachment(payload) => Some(ContentBlock::Extension {
+            },
+            MessageBlock::Attachment(payload) => ContentBlock::Extension {
                 block_type: "context.attachment".into(),
                 payload,
-            }),
-            MessageBlock::Extension(payload) => Some(ContentBlock::Extension {
+            },
+            MessageBlock::Extension(payload) => ContentBlock::Extension {
                 block_type: "context.extension".into(),
                 payload,
-            }),
+            },
         })
         .collect();
     let content = match blocks.as_slice() {
