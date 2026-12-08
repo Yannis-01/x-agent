@@ -1,6 +1,6 @@
 # Agent Runtime 事件设计
 
-> 状态：已实现，对应分支 `feat/agent-runtime-events`。更新：2026-12-08。
+> 状态：已实现，对应分支 `feat/agent-runtime-events`；事件外层结构为后续补充，随同一分支交付。更新：2026-12-08。
 > 
 > 本文定义 agent-runtime 模块发布的全部进程内事件：事件分类、命名、载荷、发布约定，以及这些事件到 SSE 事件的映射方式。实现完成后，[Turn 和 Phase 的 6.3.1 节](agent-loop/03-turn-and-phases.md#631-助手消息开始事件与内容块事件)中的事件表以本文为准。
 
@@ -13,6 +13,7 @@
 3. 事件载荷只使用运行时的领域类型，agent-runtime 不依赖 `core-wire`。
 4. 同一件事实只由一个发布方通知。
 5. 一轮里的三个业务阶段都有开始和结束事件，工具调用事件按调用标识区分。
+6. 每个事件用统一的外层结构包装：标识、类型、时间、来源、业务载荷和元信息各占固定字段。
 
 不在本文范围内：
 
@@ -25,7 +26,7 @@
 
 1. **事件表达业务事实。** 事件名说明运行时里发生了什么，不照搬对外协议的叫法。对外协议需要什么，由映射层决定。
 2. **状态的拥有者负责通知。** Agent 和 Loop 的状态由实例状态机持有，状态变化只由实例发布。句柄和引擎不重复通知同一变化。
-3. **载荷不依赖传输层。** 事件载荷与事件类型定义在一起，只引用领域类型。运行时不在事件里放 wire 结构，也不为事件分配 ID。
+3. **载荷不依赖传输层。** 业务载荷与事件类型定义在一起，只引用领域类型，放在事件外层的 `properties` 里。运行时不在事件里放 wire 结构。
 4. **通知与拦截分开。** 通知只告知事实，监听器的返回值不影响运行。拦截的返回值是运行的一部分。
 5. **不为 SSE 增设内部事件。** SSE 需要而运行时没有单独产生的事实，由映射层从已有事件推导。
 
@@ -60,6 +61,51 @@
 - `agent.*` 的事件带实例身份 `identity`，与 Run 相关时另带 `run_id`。
 - `loop.*` 的事件带 `session_id` 和 `run_id`，发生在某一轮内的事件另带 `turn_id`。例外是 `loop.started` 和 `loop.aborting`：它们由实例状态机发布，载荷与 `agent.*` 的生命周期事件相同。
 - 工具调用事件另带 `call_id`，它是模型给出的工具调用标识。
+
+### 3.1 事件外层结构
+
+每个通知事件都由同一个外层结构包装，业务数据只出现在 `properties` 里：
+
+```json
+{
+  "uuid": "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+  "type": "agent-runtime/loop.tool_call_completed",
+  "timestamp": "2026-12-08T02:48:00.407Z",
+  "source": "agent-runtime",
+  "properties": {
+    "session_id": "s",
+    "run_id": "runtime-1-i1-r1",
+    "turn_id": "t1",
+    "call_id": "call-1",
+    "tool": "read",
+    "input": {},
+    "block": { "message_id": "msg-1", "part_id": "prt_0", "started_at_ms": 1796695670000 },
+    "result": { "Completed": "ok" },
+    "ended_at_ms": 1796695680407
+  },
+  "meta": { "tags": { "channel": "primary" } },
+  "version": "v1"
+}
+```
+
+| 字段 | 必选 | 说明 |
+|---|---|---|
+| `uuid` | 是 | 事件的唯一标识，由发布方在发布时生成，采用按时间有序的 UUIDv7 |
+| `type` | 是 | 事件类型，即第 4 节里的事件名 |
+| `timestamp` | 是 | 事件产生的时间，RFC 3339 格式的 UTC 时间，精确到毫秒，由发布方填写 |
+| `source` | 否 | 发布事件的插件。agent-runtime 发布的事件统一填 `agent-runtime` |
+| `properties` | 是 | 业务载荷，即第 5 节定义的内容；标识、结果、文本等都放在这里 |
+| `meta` | 否 | 元信息，不和业务字段混放。目前只有 `tags`（字符串键值对）；没有标签时整个 `meta` 不输出 |
+| `version` | 是 | 外层结构和载荷的版本，目前为 `v1` |
+
+约定：
+
+- `uuid` 和 `timestamp` 由发布方在发布时生成；同一次发布里先生成外层，再交给事件总线。
+- 外层字段名固定，不随事件变化；不同事件的差别只体现在 `type` 和 `properties`。
+- waterfall 不使用这个外层：它的入参是钩子数据，返回值参与运行，不是通知。
+- 对外 SSE 事件的标识仍由事件总线分配，映射层只读取外层的 `properties`（需要时间时读取 `timestamp`），见第 7 节。
+
+Rust 里外层是泛型结构 `EventEnvelope<P>`，`P` 是该事件的业务载荷类型；每个通知事件的 `Args` 就是对应的 `EventEnvelope<P>`。
 
 ## 4. 事件清单
 
@@ -171,9 +217,9 @@ waterfall 的名称是名词，表示一个挂载点；通知的名称是动词�
 
 保留的重叠：`loop.stage` 的 `Before` / `After` 与各业务的开始、结束事件在时间上相邻。`loop.stage` 是统一的执行轨迹，和 `TurnStart`、`TurnEnd`、`Finalized` 成组，覆盖包括跳过在内的所有情况；业务事件只在业务调用实际发生时发布，并带业务结果。两者用途不同，都保留。
 
-## 5. 载荷
+## 5. 业务载荷（`properties`）
 
-载荷与事件类型定义在同一处，只引用领域类型：`AgentIdentity`、`AgentState`、`RunId`、`SessionId`、`TurnId`、`VisibilityStatus`、`LoopOutcome`、`StopReason`、`LoopErrorReason`、`LoopError`、`AgentError`、`ToolResult`。下面是各载荷的字段，类型名在设计期内可调整。
+业务载荷放在事件外层的 `properties` 里，与事件类型定义在同一处，只引用领域类型：`AgentIdentity`、`AgentState`、`RunId`、`SessionId`、`TurnId`、`VisibilityStatus`、`LoopOutcome`、`StopReason`、`LoopErrorReason`、`LoopError`、`AgentError`、`ToolResult`。下面是各载荷的字段，类型名在设计期内可调整。
 
 ### 5.1 Agent 生命周期
 
@@ -392,11 +438,12 @@ pub struct BlockLocation {
 ### 6.1 规则
 
 1. **锁外发布。** 状态机迁移在状态锁内完成并暂存结果，释放锁之后按固定顺序发布。监听器不会在持有实例状态锁时执行。
-2. **顺序固定。** 同一场景下的事件顺序见 6.3 和 6.4。一次 Run 内的事件按发生顺序发布。
-3. **通知失败不影响运行。** 发布通知失败只记一条 debug 日志，不改变执行结果。
-4. **拦截失败计入运行。** waterfall 返回错误时，运行时把它记为这次运行的错误。
-5. **没有宿主上下文时不发布。** Loop 引擎或句柄在没有 Cordis 宿主上下文的情况下单独装配时（多见于测试），不产生任何事件，也不调用 waterfall。
-6. **有开始就有结束。** 业务调用开始前发布开始事件，返回后发布结束事件；阶段被跳过时两者都不发布。
+2. **发布时包装。** 每次发布都生成一个新的外层：`uuid`、`timestamp` 取发布时刻，`source` 填 `agent-runtime`，`version` 填 `v1`；同一个业务载荷不重复使用同一个外层。
+3. **顺序固定。** 同一场景下的事件顺序见 6.3 和 6.4。一次 Run 内的事件按发生顺序发布。
+4. **通知失败不影响运行。** 发布通知失败只记一条 debug 日志，不改变执行结果。
+5. **拦截失败计入运行。** waterfall 返回错误时，运行时把它记为这次运行的错误。
+6. **没有宿主上下文时不发布。** Loop 引擎或句柄在没有 Cordis 宿主上下文的情况下单独装配时（多见于测试），不产生任何事件，也不调用 waterfall。
+7. **有开始就有结束。** 业务调用开始前发布开始事件，返回后发布结束事件；阶段被跳过时两者都不发布。
 
 ### 6.2 阶段顺序
 
@@ -488,6 +535,7 @@ SSE 事件的名称和载荷保持现状。转换全部放在组合根的映射�
 - **错误信息的取法不变。** `session.error` 优先取错误列表里的最后一条 Loop 错误，没有时取实例级故障。
 - **工具内容块的状态来自工具调用事件。** 模型输出完一次工具调用时，`llm_block_received` 把这个内容块发布为运行中；调用结束后，映射层按 `tool_call_completed` 里的 `block` 定位同一个内容块，用 `result` 生成完成或出错状态。
 - **转换逻辑是纯函数。** 领域载荷到 wire 结构的转换写成不依赖总线状态的函数，放在独立模块里；`startup.rs` 只负责注册映射。
+- **只读取外层的业务载荷。** 内部事件带有统一的外层（见 3.1），映射层从 `properties` 取业务数据；外层的 `uuid` 不对外使用，对外事件的标识仍由总线分配。
 
 有错误的运行里，SSE 上的顺序是 `session.completed` → `session.error` → `session.state_changed` → `session.idle`。改造前 `session.error` 排在最后；现在错误信息随 `agent.completed` 一起产生，所以紧跟在 `session.completed` 之后。一次运行的终态仍以 `session.completed` 的原因为准，`session.error` 只是补充说明。
 
