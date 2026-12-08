@@ -26,6 +26,8 @@ pub struct StorageConfig {
     pub sqlite_journal_mode: SqliteJournalMode,
     /// SQLite 等待事务锁的超时时间，单位为毫秒。
     pub sqlite_busy_timeout_ms: u64,
+    /// SQLite 每连接页缓存上限，单位为 KiB。
+    pub sqlite_cache_size_kib: u32,
     /// 等待 JSONL 写入器租约的超时时间，单位为毫秒。
     pub jsonl_lock_timeout_ms: u64,
     /// JSONL 合批等待的最长时间，单位为毫秒。
@@ -59,6 +61,7 @@ impl Default for StorageConfig {
         Self {
             sqlite_journal_mode: SqliteJournalMode::Wal,
             sqlite_busy_timeout_ms: 5000,
+            sqlite_cache_size_kib: 512,
             jsonl_lock_timeout_ms: 5000,
             jsonl_flush_interval_ms: 100,
             max_open_databases: 8,
@@ -97,6 +100,11 @@ impl StorageConfig {
         if i32::try_from(self.sqlite_busy_timeout_ms).is_err() {
             return Err(StorageError::InvalidQuery(
                 "SQLite busy timeout exceeds i32 milliseconds".into(),
+            ));
+        }
+        if !(64..=1_048_576).contains(&self.sqlite_cache_size_kib) {
+            return Err(StorageError::InvalidQuery(
+                "sqlite_cache_size_kib is outside the supported cache range".into(),
             ));
         }
         for (name, limit) in [

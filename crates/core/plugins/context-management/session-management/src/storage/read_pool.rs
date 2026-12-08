@@ -143,6 +143,7 @@ impl ReadPool {
         // 只读打开保护数据库文件。query_only 同时禁止查询入口在临时库中写入。
         connection.pragma_update(None, "query_only", true)?;
         connection.pragma_update(None, "foreign_keys", true)?;
+        connection.pragma_update(None, "cache_size", -super::core::PAGE_CACHE_KIB)?;
         Ok(connection)
     }
 
