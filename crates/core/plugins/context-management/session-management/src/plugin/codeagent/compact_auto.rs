@@ -3,6 +3,9 @@
 //! 并发布 `CompactAutoService`。
 //!
 //! 触发方不持有任何实现方：达到阈值后只调 compact 的 `request_compaction(trigger=Auto)`。
+// 临时：契约仓 !48 已将 Loop* 事件标记弃用、改由 events 模块承载，
+// 这里沿用旧类型待 agent-runtime 事件迁移统一替换。
+#![allow(deprecated)]
 
 use std::convert::Infallible;
 use std::sync::Arc;

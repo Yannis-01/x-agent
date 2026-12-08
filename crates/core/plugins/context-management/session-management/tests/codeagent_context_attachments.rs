@@ -9,26 +9,24 @@ use std::time::Duration;
 
 use codeagent_plugin_session_management::codeagent::context_attachments::ContextAttachments;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
+// 静态段的快照仍用旧的 `collect_type` 字段构造，只有测试夹具需要这个弃用枚举。
+#[allow(deprecated)]
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectScope, AttachmentContext, AttachmentSerializeService,
-    AttachmentType, AttachmentsCollectPayload, CollectType, ContextAttachmentsApi,
-    SessionCreateEvent, SessionRestoreEvent, SessionWriteError, StaticAttachmentProvider,
+    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest,
+    AttachmentContext, AttachmentSerializeService, AttachmentType, CollectType,
+    ContextAttachmentsApi, SessionWriteError, StaticAttachmentProvider,
 };
 use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits, CountTokensError,
     MeterError, NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
-use context_management_contracts::context::service::context_attachments::AttachmentsCollectEvent;
-use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextTokenMeterService,
-};
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
+use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolsContext;
-use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
-use context_management_contracts::pending_deps::{TurnEndEvent, TurnEndPayload, TurnStartPayload};
-use context_management_contracts::session::service::{SessionService, SessionStateRestoredEvent};
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole, MessageWriteError, SessionError,
-    SessionRestoreSource, SessionStateRestoredPayload,
 };
 use cordis_plugin_sdk::{
     CallbackError, Context, Event, FiberHandle, InjectSpec, Listener, ListenerOptions, Plugin,
@@ -226,35 +224,81 @@ fn user_message(text: &str) -> Message {
     }
 }
 
-fn tool_ctx(agent: Option<&str>) -> ToolUseContext {
-    ToolUseContext {
-        cancellation: CancellationToken::new(),
-        agent_id: agent.map(Into::into),
+/// 收集触发请求的载荷：执行侧在生命周期节点上发出，携带时机、输入、来源与取消信号。
+fn collect_request(
+    session_id: &SessionId,
+    phase: AttachmentCollectPhase,
+    query_source: &str,
+    cancellation: CancellationToken,
+) -> AttachmentCollectRequest {
+    AttachmentCollectRequest {
+        session_id: session_id.clone(),
+        query_source: QuerySource(query_source.to_string()),
+        model: support::model_ref("test-model"),
+        cancellation,
+        phase,
     }
 }
 
-fn turn_start(session_id: &SessionId, input: &str, messages: Vec<Message>) -> TurnStartPayload {
-    TurnStartPayload {
-        session_id: session_id.clone(),
-        turn_id: TurnId::new("turn-test"),
-        model: support::model_ref("test-model"),
-        input: input.to_string(),
-        tool_use_context: tool_ctx(None),
-        ide_selection: None,
-        queued_commands: Vec::new(),
-        messages,
-        query_source: QuerySource("test".to_string()),
-    }
+/// 主线程来源的轮次开始触发：自留项按主线程注入。
+fn turn_start_request(session_id: &SessionId) -> AttachmentCollectRequest {
+    collect_request(
+        session_id,
+        AttachmentCollectPhase::TurnStart {
+            turn_id: TurnId::new("turn-test"),
+        },
+        "main",
+        CancellationToken::new(),
+    )
 }
 
-fn turn_end(session_id: &SessionId, agent: Option<&str>) -> TurnEndPayload {
-    TurnEndPayload {
+/// 主线程来源的轮次结束触发。
+fn turn_end_request(session_id: &SessionId) -> AttachmentCollectRequest {
+    collect_request(
+        session_id,
+        AttachmentCollectPhase::TurnEnd {
+            turn_id: TurnId::new("turn-test"),
+        },
+        "main",
+        CancellationToken::new(),
+    )
+}
+
+/// 主线程来源的用户输入提交触发。
+fn user_prompt_request(session_id: &SessionId) -> AttachmentCollectRequest {
+    collect_request(
+        session_id,
+        AttachmentCollectPhase::UserPromptSubmit {
+            prompt: agent_runtime_contracts::execution_and_scheduling::Prompt::text("hi"),
+        },
+        "main",
+        CancellationToken::new(),
+    )
+}
+
+/// 组装期收集的载荷：由 context 组装请求时构造。
+fn assembly_payload(session_id: &SessionId) -> AttachmentCollectPayload {
+    AttachmentCollectPayload {
         session_id: session_id.clone(),
-        turn_id: TurnId::new("turn-test"),
+        query_source: QuerySource("main".to_string()),
         model: support::model_ref("test-model"),
-        tool_use_context: tool_ctx(agent),
         messages: Vec::new(),
-        query_source: QuerySource("test".to_string()),
+        cancellation: CancellationToken::new(),
+        phase: AttachmentCollectPhase::ContextAssembly {
+            context_window: 0,
+            max_input: 0,
+            max_output: 0,
+        },
+        attachments: Vec::new(),
+    }
+}
+/// 阶段标签：断言订阅方看到的时机。
+fn phase_label(phase: &AttachmentCollectPhase) -> &'static str {
+    match phase {
+        AttachmentCollectPhase::UserPromptSubmit { .. } => "user_prompt_submit",
+        AttachmentCollectPhase::TurnStart { .. } => "turn_start",
+        AttachmentCollectPhase::TurnEnd { .. } => "turn_end",
+        AttachmentCollectPhase::ContextAssembly { .. } => "context_assembly",
     }
 }
 
@@ -279,12 +323,12 @@ async fn listen<E: Event>(
 async fn collector(
     root: &Context,
     name: &'static str,
-    f: impl Fn(&AttachmentsCollectPayload) -> Vec<Attachment> + Send + Sync + 'static,
+    f: impl Fn(&AttachmentCollectPayload) -> Vec<Attachment> + Send + Sync + 'static,
 ) -> FiberHandle {
     listen(
         root,
         name,
-        Listener::<AttachmentsCollectEvent>::mapper(move |_, mut payload| {
+        Listener::<AttachmentCollectEvent>::mapper(move |_, mut payload| {
             let extra = f(&payload);
             payload.attachments.extend(extra);
             async move { Ok(payload) }

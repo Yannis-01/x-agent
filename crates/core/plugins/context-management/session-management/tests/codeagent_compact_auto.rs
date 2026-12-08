@@ -1,4 +1,7 @@
 //! compact-auto 的 Cordis 适配：订阅 loop-stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
+// 临时：契约仓 !48 已将 Loop* 事件标记弃用、改由 events 模块承载，
+// 这里沿用旧类型待 agent-runtime 事件迁移统一替换。
+#![allow(deprecated)]
 
 mod support;
 
@@ -39,12 +42,8 @@ use context_management_contracts::session_management::service::compact::{
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, ModelRef, ModelRouteScope, SessionId, TurnId};
-use model_access_contracts::inference::{
-    CodecHandle, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions, PrepareCallOptions,
-    PreparedCall, ProtocolCodec, ProtocolProfile, RuntimeFuture,
-};
-use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
+use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
+use support::window_model::mount_window_model;
 
 #[derive(Clone)]
 struct FakeMeter {
@@ -231,70 +230,6 @@ fn config() -> AutoCompactConfig {
         window_override: None,
         blocking_limit_override: None,
     }
-}
-
-/// 只声明上下文窗口的模型替身；推理与编解码注册不应被自动压缩触达。
-#[derive(Clone)]
-struct WindowModel(u32);
-
-impl LlmRuntimeBinder for WindowModel {
-    fn bind<'a>(
-        &'a self,
-        _: core_contracts::CallContext,
-        _: Option<&'a ModelRouteScope>,
-    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, model_access_contracts::inference::CoreError> {
-        Ok(Box::new(self.clone()))
-    }
-}
-
-impl LlmRuntimeApi for WindowModel {
-    fn prepare_call(
-        &self,
-        _: Option<PrepareCallOptions>,
-        _: Option<CancellationToken>,
-    ) -> RuntimeFuture<'_, PreparedCall> {
-        Box::pin(async { unreachable!("auto compaction only queries the context window") })
-    }
-
-    fn model_context_window(
-        &self,
-        _: Option<ModelTargetOptions>,
-    ) -> RuntimeFuture<'_, ModelContextWindow> {
-        Box::pin(async move {
-            Ok(ModelContextWindow {
-                model: ModelRef {
-                    provider_id: "test".to_owned(),
-                    model_id: "model-a".to_owned(),
-                },
-                context_window: self.0,
-                max_input_tokens: None,
-                max_output_tokens: None,
-            })
-        })
-    }
-
-    fn register_codec(
-        &self,
-        _: ProtocolProfile,
-        _: Arc<dyn ProtocolCodec>,
-    ) -> Result<CodecHandle, model_access_contracts::inference::CoreError> {
-        unreachable!("auto compaction does not register codecs")
-    }
-}
-
-async fn mount_window_model(root: &cordis_plugin_sdk::Context, window: u32) {
-    root.plugin(
-        FunctionPlugin::new(
-            "test.window-model",
-            move |run: PluginRunContext, service: Arc<LlmRuntimeService>| async move {
-                run.provide(service)?;
-                Ok::<_, ResourceError>(())
-            },
-        ),
-        LlmRuntimeService::new(WindowModel(window)),
-    )
-    .await
-    .unwrap();
 }
 
 fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload {
