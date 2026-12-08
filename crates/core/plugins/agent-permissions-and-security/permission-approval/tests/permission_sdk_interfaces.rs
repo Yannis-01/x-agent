@@ -491,6 +491,7 @@ async fn sdv_sdk_rule_editing_error_codes() {
             },
             directory: None,
             workspace: None,
+            session_id: None,
         }
     };
     assert_eq!(

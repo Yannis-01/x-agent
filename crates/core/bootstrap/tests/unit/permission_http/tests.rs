@@ -91,6 +91,16 @@ fn rule_sources_map_one_to_one() {
     );
 }
 
+/// SDK HTTP 接口的规则来源里没有会话：外部请求无法表达会话规则，会话规则只供插件之间调用。
+#[test]
+fn sdk_rule_requests_cannot_express_the_session_source() {
+    assert!(serde_json::from_value::<PermissionRuleAddRequestSource>(json!("session")).is_err());
+    assert!(serde_json::from_value::<PermissionRuleDeleteRequestSource>(json!("session")).is_err());
+    assert!(
+        serde_json::from_value::<PermissionRuleAddRequestSource>(json!("userSettings")).is_ok()
+    );
+}
+
 /// 插件生成的待审批请求符合 SDK 定义的字段。
 #[test]
 fn pending_request_conforms_to_sdk_schema() {
