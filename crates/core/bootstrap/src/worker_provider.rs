@@ -11,7 +11,10 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
 use codeagent_plugin_sandbox_isolation::worker_host::remote::{
     MAX_MODEL_FRAME_BYTES, MAX_MODEL_INPUT_BYTES, MeasuredText,
 };
-use core_contracts::{CallContext, ErrorCategory};
+use core_contracts::{
+    CallContext, ErrorCategory, ModelAdapter, ModelAdapterIdentity, ModelChunk, ModelChunkStream,
+    ModelRef,
+};
 use external_wire::worker::InvokeRequest;
 use prost::Message;
 use serde::Serialize;
@@ -38,6 +41,13 @@ impl VerifiedWorkerProvider {
         self.route.has_leases()
     }
 
+    pub(crate) fn model_ref(&self) -> ModelRef {
+        ModelRef {
+            provider_id: self.route.identity.plugin_id.to_string(),
+            model_id: self.capability.clone(),
+        }
+    }
+
     fn invocation(
         &self,
         request: &KernelModelRequest<'_>,
@@ -54,6 +64,49 @@ impl VerifiedWorkerProvider {
             return Err(ErrorCategory::ResourceExhausted);
         }
         Ok(payload)
+    }
+
+    async fn invoke(
+        &self,
+        request: KernelModelRequest<'_>,
+        context: CallContext,
+    ) -> Result<ModelReply, core_contracts::ModelFailure> {
+        let request = self.invocation(&request, &context)?;
+        let reply = self
+            .route
+            .remote
+            .invoke_measured(
+                request,
+                Instant::from_std(context.deadline),
+                cancelled(&context),
+            )
+            .await
+            .map_err(category)?;
+        result(reply).map_err(Into::into)
+    }
+}
+
+impl ModelAdapter for VerifiedWorkerProvider {
+    fn identity(&self) -> ModelAdapterIdentity {
+        ModelAdapterIdentity {
+            text: self.text_provider_identity(),
+            approval: self.approval_provider_identity(),
+            pins_dispatch_configuration: self.pins_dispatch_configuration(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        self.is_ready()
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        Box::pin(futures_util::stream::once(async move {
+            ModelChunk::Finish(self.invoke(request, context).await)
+        }))
     }
 }
 
@@ -79,18 +132,7 @@ impl KernelModelProvider for VerifiedWorkerProvider {
         request: KernelModelRequest<'_>,
         context: CallContext,
     ) -> Result<ModelReply, core_contracts::ModelFailure> {
-        let request = self.invocation(&request, &context)?;
-        let reply = self
-            .route
-            .remote
-            .invoke_measured(
-                request,
-                Instant::from_std(context.deadline),
-                cancelled(&context),
-            )
-            .await
-            .map_err(category)?;
-        result(reply).map_err(Into::into)
+        self.invoke(request, context).await
     }
 }
 

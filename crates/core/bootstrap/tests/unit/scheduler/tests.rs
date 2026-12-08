@@ -52,39 +52,30 @@ async fn setup_in_store(
     inputs: &[&str],
     workspace: Option<&str>,
 ) -> ServerState {
-    let session = if let Some(workspace) = workspace {
+    if let Some(workspace) = workspace {
+        let now = "2026-11-22T00:00:00Z";
         store
-            .create_workspace(
-                workspace,
-                "local-user",
-                "other-project",
-                "policy",
-                "2026-11-22T00:00:00Z",
+            .create_workspace(workspace, "local-user", "other-project", "policy", now)
+            .unwrap();
+        store
+            .create_session("scheduled", workspace, "config-default", "2099-01-01", now)
+            .unwrap();
+        store
+            .create_branch(
+                "branch-scheduled",
+                "scheduled",
+                None,
+                "genesis",
+                "config-default",
+                "{}",
+                now,
             )
             .unwrap();
-        serde_json::json!({
-            "request_id":"create-workspace-session",
-            "idempotency_key":"create-workspace-session-key",
-            "workspace_id":workspace,
-            "session_id":"scheduled",
-            "title":"Workspace test",
-            "config_profile":"default"
-        })
     } else {
-        serde_json::json!({"session_id":"scheduled"})
-    };
+        store.create_legacy_local_session("scheduled").unwrap();
+    }
     let state = ServerState::try_with_storage(store).unwrap();
     let app = router(state.clone());
-    let create = Request::builder()
-        .method("POST")
-        .uri("/api/v1/sessions")
-        .header("content-type", "application/json")
-        .body(Body::from(session.to_string()))
-        .unwrap();
-    assert_eq!(
-        app.clone().oneshot(create).await.unwrap().status(),
-        StatusCode::CREATED
-    );
     for (index, input) in inputs.iter().enumerate() {
         let submit = Request::builder()
             .method("POST")

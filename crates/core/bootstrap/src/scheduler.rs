@@ -4,6 +4,7 @@ use crate::{
     ServerState, TurnPersistenceError,
     approval::renewal::QueuedRenewal,
     memory_ranker::MemoryRanker,
+    model_inference::BoundTurnRuntime,
     observability::{self, component::ObservedProvider},
     turn_runner::{PendingApproval, TurnRunOutcome, TurnRunnerError},
 };
@@ -75,6 +76,7 @@ pub struct TurnScheduler<P, G> {
     gateway: G,
     checkpoint_key: Option<CheckpointSealKey>,
     memory_ranker: Option<Arc<crate::wasi_memory::WasiMemory>>,
+    model_route: Option<model_access_contracts::services::ModelProviderService>,
 }
 
 impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
@@ -85,6 +87,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
             gateway,
             checkpoint_key: None,
             memory_ranker: None,
+            model_route: None,
         }
     }
 
@@ -96,6 +99,14 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
 
     pub(crate) fn with_provider_readiness(mut self, is_active: fn(&P) -> bool) -> Self {
         self.provider_ready = Some(is_active);
+        self
+    }
+
+    pub(crate) fn with_model_route(
+        mut self,
+        model_route: Option<model_access_contracts::services::ModelProviderService>,
+    ) -> Self {
+        self.model_route = model_route;
         self
     }
 
@@ -125,6 +136,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
             .text_provider_identity()
             .map(|identity| model_observation::TextObservation::new(store.clone(), identity));
         let provider = ObservedProvider(&self.provider);
+        let model_runtime = self.model_route.as_ref().map(BoundTurnRuntime);
         let ready = || {
             self.provider_ready
                 .is_none_or(|is_active| is_active(&self.provider))
@@ -137,6 +149,7 @@ impl<P: KernelModelProvider, G: KernelTextGateway> TurnScheduler<P, G> {
             checkpoint_key: self.checkpoint_key.as_ref(),
             memory_retrieval_enabled: settings.memory_retrieval_enabled,
             memory_ranker: self.memory_ranker.clone().map(MemoryRanker::Wasi),
+            model_runtime: model_runtime.as_ref(),
         };
         supervise(
             state,
