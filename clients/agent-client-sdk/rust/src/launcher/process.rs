@@ -107,7 +107,6 @@ impl Running {
             ready,
             config_dir,
             logger,
-            health::Scenario::Local,
         )));
     }
 

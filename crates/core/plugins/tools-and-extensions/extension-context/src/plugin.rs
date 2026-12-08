@@ -24,6 +24,11 @@
 //! 两种情况下，清单中全部描述的总长度都不超过 [`MAX_LISTING_CHARS`] 个字符。
 //! 超出时，超出的部分由每条描述平均分摊截断；截断到头的描述只剩名称。
 //!
+//! 清单之后列出已连接的 MCP 服务器和各自的工具数。MCP 工具本身已经登记为普通
+//! 工具，这一段只告诉模型有哪些服务器、它们的工具以 `mcp__<服务器名>__` 开头。
+//! MCP 服务是可选依赖，与其他来源一样在激活时取得句柄，所以宿主要先挂载 MCP
+//! 插件，再挂载本插件。
+//!
 //! 附件服务和三个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
 //! 缺少某个来源时只是不列那一类。
 
@@ -35,6 +40,7 @@ use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use mcp_contracts::{McpServerSummary, McpService};
 use skill_command_contracts::{
     CommandCatalogService, ExtensionScope, SkillCatalogService, SlashCommandOrigin,
     SlashCommandRegistryService,
@@ -267,19 +273,54 @@ pub fn collect(
 const SEARCH_NOTE: &str = "这里只列出常用的扩展。需要其他技能或命令时，先用 skill_search 工具按关键词查找，\
      再用 Skill 工具加载找到的那一项。\n";
 
-/// 当前模型可以调用的扩展，已渲染成附件文本。
+/// MCP 服务器清单开头的说明：告诉模型这些服务器的工具在哪里。
+const MCP_HEADER: &str = "已连接的 MCP 服务器。它们的工具已经在可用工具里，\
+     名称以 `mcp__<服务器名>__` 开头：\n";
+
+/// 把已连接的 MCP 服务器渲染成清单：名称和各自的工具数。没有服务器时返回空串。
+pub fn render_mcp(servers: &[McpServerSummary]) -> String {
+    if servers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(MCP_HEADER);
+    for server in servers {
+        if server.tool_count == 0 {
+            out.push_str("- `");
+            out.push_str(&server.name);
+            out.push_str("`：没有提供工具\n");
+        } else {
+            out.push_str(&format!(
+                "- `{}`：{} 个工具\n",
+                server.name, server.tool_count
+            ));
+        }
+    }
+    out
+}
+
+/// 当前模型可以调用的扩展和已连接的 MCP 服务器，已渲染成附件文本。
 fn current_listing(
     registry: Option<&SlashCommandRegistryService>,
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
+    mcp: Option<&McpService>,
 ) -> String {
+    let mut listing = String::new();
     let entries = collect(skills, commands, registry);
-    if entries.is_empty() {
-        return String::new();
+    if !entries.is_empty() {
+        listing.push_str(&render(&entries));
+        if skills.is_some_and(|skills| skills.skill_search_enabled()) {
+            listing.push_str(SEARCH_NOTE);
+        }
     }
-    let mut listing = render(&entries);
-    if skills.is_some_and(|skills| skills.skill_search_enabled()) {
-        listing.push_str(SEARCH_NOTE);
+    if let Some(mcp) = mcp {
+        let servers = mcp.connected_servers();
+        if !servers.is_empty() {
+            if !listing.is_empty() {
+                listing.push('\n');
+            }
+            listing.push_str(&render_mcp(&servers));
+        }
     }
     listing
 }
@@ -347,6 +388,7 @@ impl Plugin for ExtensionContextPlugin {
             .optional::<SlashCommandRegistryService>()
             .optional::<SkillCatalogService>()
             .optional::<CommandCatalogService>()
+            .optional::<McpService>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &Self::Input) -> Result<(), io::Error> {
@@ -366,6 +408,11 @@ impl Plugin for ExtensionContextPlugin {
             .service_snapshot::<CommandCatalogService>()
             .ok()
             .map(|arc| (*arc).clone());
+        // 已连接的 MCP 服务器随连接变化，句柄在每次求值时给出当前的摘要。
+        let mcp = context
+            .service_snapshot::<McpService>()
+            .ok()
+            .map(|arc| (*arc).clone());
 
         // 第一步：登记序列化服务。同一类型只允许登记一次；已经登记过说明
         // 本进程里另有一个实例在负责技能列表，此时不重复登记，也不视为错误。
@@ -378,14 +425,18 @@ impl Plugin for ExtensionContextPlugin {
             Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         }
 
-        // 第二步：登记静态附件段。每次请求重新求值，目录变化自动生效。
+        // 第二步：登记静态附件段。每次请求重新求值，目录和连接变化自动生效。
         let handle = attachments
             .api
             .register_static_section(
                 SECTION_NAME,
                 Arc::new(move |_context: &AttachmentContext| {
-                    let listing =
-                        current_listing(registry.as_ref(), skills.as_ref(), commands.as_ref());
+                    let listing = current_listing(
+                        registry.as_ref(),
+                        skills.as_ref(),
+                        commands.as_ref(),
+                        mcp.as_ref(),
+                    );
                     // 没有可用扩展时不产出附件，避免往请求里塞一条空消息。
                     if listing.is_empty() {
                         return Vec::new();

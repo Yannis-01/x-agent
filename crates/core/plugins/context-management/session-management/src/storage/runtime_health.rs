@@ -4,7 +4,7 @@ use crate::storage::{SqliteStore, StorageError, StorageResult};
 use rusqlite::{Connection, Error, ErrorCode};
 use std::sync::{
     Arc, OnceLock,
-    atomic::{AtomicI64, Ordering},
+    atomic::{AtomicI64, AtomicU8, Ordering},
 };
 
 #[cfg(test)]
@@ -13,8 +13,34 @@ mod tests;
 
 pub use agent_runtime_contracts::recovery::RuntimeStorageFault;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
+/// 故障的稳定分类，避免把错误原文带进日志。
+fn fault_category(fault: RuntimeStorageFault) -> &'static str {
+    match fault {
+        RuntimeStorageFault::Corrupt => "database_corrupt",
+        RuntimeStorageFault::DiskFull => "disk_full",
+        RuntimeStorageFault::CriticalSchemaMissing => "critical_schema_missing",
+    }
+}
+
+/// 故障类别在锁存单元里的编码；`NO_FAULT` 表示还没有记过"未锁存"提示。
+const NO_FAULT: u8 = u8::MAX;
+
+fn fault_code(fault: RuntimeStorageFault) -> u8 {
+    match fault {
+        RuntimeStorageFault::Corrupt => 0,
+        RuntimeStorageFault::DiskFull => 1,
+        RuntimeStorageFault::CriticalSchemaMissing => 2,
+    }
+}
+
 pub(super) struct RuntimeHealth {
     fault: OnceLock<RuntimeStorageFault>,
+    /// 已提示过"未能锁存"的故障类别。首个故障锁存后，同一未锁存类别会在每次
+    /// 读写失败时重复出现，只提示一次。
+    logged_fault: AtomicU8,
     schema_version: AtomicI64,
 }
 
@@ -40,6 +66,7 @@ impl SqliteStore {
         if self.runtime_health.is_none() {
             self.runtime_health = Some(Arc::new(RuntimeHealth {
                 fault: OnceLock::new(),
+                logged_fault: AtomicU8::new(NO_FAULT),
                 schema_version: AtomicI64::new(i64::MIN),
             }));
         }
@@ -60,6 +87,22 @@ impl SqliteStore {
             && let Some(fault) = error.runtime_fault_kind()
         {
             let _ = health.fault.set(fault);
+            // 每次读写失败都会走到这里：只有"新类别与已锁存类别不同"且该类别尚未提示过时
+            // 才记一条，持续存在的同类故障不重复记录。
+            if let Some(latched) = health.fault.get()
+                && *latched != fault
+                && health
+                    .logged_fault
+                    .swap(fault_code(fault), Ordering::Relaxed)
+                    != fault_code(fault)
+            {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    latched_fault = fault_category(*latched),
+                    error.type = fault_category(fault),
+                    "additional_runtime_storage_fault_not_latched"
+                );
+            }
         }
         result
     }

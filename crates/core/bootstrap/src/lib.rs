@@ -74,6 +74,8 @@ mod side_effects;
 mod skills;
 mod slash_commands;
 pub use side_effects::ArtifactGateway;
+mod mcp;
+mod mcp_stdio;
 mod status_observation;
 pub use status_observation::{
     ActivityObservation, CordisObservation, RuntimeObservations, SqliteObservation,
@@ -243,6 +245,26 @@ fn router_with_transport(
             post(slash_commands::session_command),
         )
         .merge(plugin_admin::routes())
+        // MCP. Paths follow the OpenAPI contracts in core-openapi. `mcp.kill` and
+        // `mcp.elicitation.reply` exist under v2 only; v1 returns a boolean for
+        // connect and disconnect. The static `kill` segment is matched before the
+        // `{name}` capture, so a server literally named `kill` is removed through
+        // its v1 path.
+        .route("/api/v1/mcp", get(mcp::status))
+        .route("/api/v2/mcp", get(mcp::status))
+        .route("/api/v1/mcp", post(mcp::add))
+        .route("/api/v2/mcp", post(mcp::add))
+        .route("/api/v1/mcp/{name}", delete(mcp::remove))
+        .route("/api/v2/mcp/{name}", delete(mcp::remove))
+        .route("/api/v1/mcp/{name}/connect", post(mcp::connect_v1))
+        .route("/api/v2/mcp/{name}/connect", post(mcp::connect_v2))
+        .route("/api/v1/mcp/{name}/disconnect", post(mcp::disconnect_v1))
+        .route("/api/v2/mcp/{name}/disconnect", post(mcp::disconnect_v2))
+        .route("/api/v2/mcp/kill", post(mcp::kill))
+        .route(
+            "/api/v2/mcp/{name}/elicitation/reply",
+            post(mcp::elicitation_reply),
+        )
         .route(
             "/api/v1/capabilities/evaluate",
             post(approval::evaluate_capability),

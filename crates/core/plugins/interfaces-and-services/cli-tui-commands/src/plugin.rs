@@ -274,6 +274,16 @@ fn request_child_stop(child: &Child) {
     }
 }
 
+/// Reports that bare startup has no bundled terminal and no explicit terminal override.
+pub fn implicit_tui_is_missing() -> bool {
+    if env::var_os("CODEAGENT_TUI_EXECUTABLE").is_some_and(|path| !path.is_empty()) {
+        return false;
+    }
+    env::current_exe().is_ok_and(|current| {
+        tui_executable(&current, None).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
+}
+
 fn tui_executable(current: &Path, configured: Option<OsString>) -> io::Result<PathBuf> {
     let executable = match configured.filter(|path| !path.is_empty()) {
         Some(path) => std::path::absolute(path)?,

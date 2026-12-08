@@ -4,7 +4,6 @@ use super::maintenance_credentials::{MaintenanceCredentials, MaintenanceOperator
 use super::rate_limit::{AdmitError, Exhaustion, TokenBucket};
 use super::scoped_operator_token::ScopedOperatorToken;
 use super::stop_control::{self, TrustedLauncher};
-use super::ui;
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, browser_auth, device_credentials::TokenScope,
 };
@@ -473,7 +472,7 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
             .is_some_and(|credentials| credentials.authorizes(&parts.method, path, headers))
     {
         parts.extensions.insert(MaintenanceOperator);
-    } else if route.is_write || (!public_health && !ui::is_public_asset(path)) {
+    } else if route.is_write || !public_health {
         audit_actor = match authorize_bearer(&access, &mut parts, route).await {
             Ok(identity) => Some(identity),
             Err(response) => return *response,

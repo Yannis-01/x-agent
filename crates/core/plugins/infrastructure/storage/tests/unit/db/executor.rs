@@ -35,13 +35,35 @@ fn ut_database_applies_all_durability_pragmas() {
         let busy: u32 = db
             .pragma_query_value(None, "busy_timeout", |row| row.get(0))
             .unwrap();
+        let cache: i64 = db
+            .pragma_query_value(None, "cache_size", |row| row.get(0))
+            .unwrap();
         assert_eq!(journal, expected);
         assert_eq!(sync, 2);
         assert!(keys);
         assert!(!trusted);
         assert_eq!(busy, 1234);
+        assert_eq!(cache, -256);
         db.close().unwrap();
     }
+}
+
+/// 单元测试：页缓存上限按配置生效于受管理连接。
+#[test]
+fn ut_database_applies_configured_page_cache_cap() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("cache.sqlite");
+    let target = BoundTarget::open(path.clone()).unwrap();
+    let config = StorageConfig {
+        sqlite_cache_size_kib: 256,
+        ..StorageConfig::default()
+    };
+    let db = open(&target, path, &config).unwrap();
+    let cache: i64 = db
+        .pragma_query_value(None, "cache_size", |row| row.get(0))
+        .unwrap();
+    assert_eq!(cache, -256);
+    db.close().unwrap();
 }
 
 /// 单元测试：原生 SQLite 提交失败后，全部受管理借用均进入故障隔离。

@@ -34,6 +34,13 @@ jobs:
       - name: 创建本次报告目录
         run: mkdir -p tmp/ci/reports
 
+  typescript-sdk:
+    needs: [prepare]
+    steps:
+      - name: Compile TypeScript SDK when Node.js 22+ is available
+        run: bash .ci/build-typescript-sdk.sh
+        log: build-typescript-sdk.log
+
   release:
     needs: [prepare]
     steps:

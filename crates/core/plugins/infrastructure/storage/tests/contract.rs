@@ -30,6 +30,7 @@ fn sdv_storage_config_validation() {
     assert_eq!(defaults.sqlite_busy_timeout_ms, 5000);
     assert_eq!(defaults.jsonl_flush_interval_ms, 100);
     assert_eq!(defaults.sqlite_journal_mode, SqliteJournalMode::Wal);
+    assert_eq!(defaults.sqlite_cache_size_kib, 256);
     for (serialized, sqlite_journal_mode) in [
         ("wal", SqliteJournalMode::Wal),
         ("delete", SqliteJournalMode::Delete),
@@ -47,6 +48,15 @@ fn sdv_storage_config_validation() {
             serde_json::from_value::<StorageConfig>(json!({"sqlite_journal_mode": unsupported}))
                 .is_err()
         );
+    }
+    let tuned: StorageConfig =
+        serde_json::from_value(json!({"sqlite_cache_size_kib": 1024})).unwrap();
+    assert_eq!(tuned.sqlite_cache_size_kib, 1024);
+    tuned.validate().unwrap();
+    for unsupported in [0, 63, 1_048_577] {
+        let config: StorageConfig =
+            serde_json::from_value(json!({"sqlite_cache_size_kib": unsupported})).unwrap();
+        assert!(config.validate().is_err());
     }
     assert_eq!(
         serde_json::from_value::<OrderDirection>(json!("asc")).unwrap(),

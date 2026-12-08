@@ -174,7 +174,7 @@ fn valid_path(platform: Platform, path: &str) -> bool {
             .all(|part| !part.is_empty() && part != "." && part != "..")
 }
 
-pub(super) const USAGE: &str = "codeagent-server service-definition --data-dir <absolute-path> [--bind <loopback:port>] [--release-root <absolute-path>]";
+pub(super) const USAGE: &str = "codeagent service-definition --data-dir <absolute-path> [--bind <loopback:port>] [--release-root <absolute-path>]";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut data_dir = None;

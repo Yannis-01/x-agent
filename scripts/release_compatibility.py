@@ -14,7 +14,7 @@ from typing import BinaryIO
 
 from release_assets import (
     DIGEST, MAX_ARCHIVE, MAX_METADATA, MAX_VERIFY_ARCHIVE, ReleaseError, archive_snapshot, canonical,
-    executable_names, inspect_archive, parse_json, publish, reader, require_release_validity,
+    core_executable_name, executable_names, inspect_archive, parse_json, publish, reader, require_release_validity,
     stable_version_key, verify_message,
 )
 from release_build import native_identity
@@ -92,10 +92,8 @@ def validate_lineage(statement, signature, trust_key, candidate, previous):
     if (old_version is None or new_version is None or old_version >= new_version
             or old["revision"] == new["revision"] or old["target"] != new["target"]):
         raise ReleaseError("predecessor must be an older stable release built for the same platform")
-    binaries = executable_names(new["target"])
-    core = [name for name in binaries if Path(name).stem in {"codeagent-server", "codeagent-client"}]
-    if all(old["files"][name] == new["files"][name] for name in core):
-        raise ReleaseError("predecessor reuses both candidate binaries")
+    if old["files"][core_executable_name(old)] == new["files"][core_executable_name(new)]:
+        raise ReleaseError("predecessor reuses the candidate Core executable")
     return "adjacent"
 
 
@@ -138,6 +136,8 @@ def verify(candidate_source, previous_source, lineage, lineage_signature, output
     previous_context = release_artifact(previous_source) if previous_source else nullcontext(None)
     with release_artifact(candidate_source, delivery=True) as candidate, previous_context as previous:
         require_release_validity(candidate.manifest, require_expiry=True)
+        if candidate.manifest["format_version"] != 2:
+            raise ReleaseError("compatibility gate requires a v2 candidate Core package")
         mode = validate_lineage(lineage, lineage_signature, candidate.signing_key.path, candidate, previous)
         anchor_evidence = verify_previous_anchor(previous, expected_previous_sha256)
         root_evidence = verify_signing_root(candidate, previous, transition, first_release_sha256)

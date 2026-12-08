@@ -55,7 +55,7 @@
 
 | 开发分区 | 开发内容 | 当前目录或入口 | 职责 |
 |---|---|---|---|
-| `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、SDK、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-sdk](../crates/core/contracts/core-sdk)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽、公开协议客户端与逻辑插件清单 |
+| `crates/core/contracts/` | Core 专有契约：依赖 Core 自身 crate 或传输运行时的 Service 槽、CLI 契约、插件清单与 OpenAPI 导出 | [core-runtime-services](../crates/core/contracts/core-runtime-services/src)、[core-plugin-catalog](../crates/core/contracts/core-plugin-catalog/src) | Service 槽与逻辑插件清单 |
 | CodeAgentContracts（独立仓） | Agent 核心插件与公共能力的声明 | [core-contracts](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-contracts/src)、[core-domain-events](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-domain-events/src)、[core-wire](https://atomgit.com/rit-cac/CodeAgentContracts/blob/master/crates/core-wire/src) | 领域端口、持久事件语义与公共传输 DTO；Core 通过默认分支的 git 依赖引入 |
 | `crates/core/plugins/execution-and-scheduling/` | Agent 执行与后台任务 | [agent-runtime](../crates/core/plugins/execution-and-scheduling/agent-runtime/src)、[background-jobs](../crates/core/plugins/execution-and-scheduling/background-jobs/src) | Agent 循环、应用协调、恢复与任务调度 |
 | `crates/core/plugins/context-management/` | 会话、存储与记忆 | [session-management](../crates/core/plugins/context-management/session-management/src)、[memory-management](../crates/core/plugins/context-management/memory-management/src) | 会话状态、SQLite 持久化及检索 |
@@ -67,7 +67,7 @@
 | `crates/core/plugins/observability/` | 可观测性 | [observability-service](../crates/core/plugins/observability/observability-service/src) | 工具与存储遥测服务 |
 | `crates/core/bootstrap/` | 启动装配与宿主接线 | [bootstrap/src](../crates/core/bootstrap/src) | 实现选择、路由、运行版本、关停及尚未迁出的协调逻辑 |
 | `apps/server/` | 进程入口与应用集成测试 | [main.rs](../apps/server/src/main.rs)、[tests](../apps/server/tests) | 调用 bootstrap 并验证完整服务 |
-| `clients/` 与 `core-sdk` | Web、TUI 和客户端通信 | [clients](../clients)、[core-sdk](../crates/core/contracts/core-sdk) | 展示、交互和公开协议消费 |
+| `clients/agent-client-sdk/rust/` | Rust SDK | [codeagent-sdk](../clients/agent-client-sdk/rust) | 公开协议消费 |
 | `docs/` 与 `examples/plugins/` | 设计与开发示例 | [开发 SOP](development-sop.md)、[插件示例](../examples/plugins) | 职责、决策、可运行例子和交付流程 |
 
 跨语言 Proto 与 Schema 位于根目录 [contracts/proto](../contracts/proto) 和 [contracts/schemas](../contracts/schemas)，Worker 协议的 Rust 编译入口位于 [external-wire](../crates/compatibility/external-wire)。数据库迁移随会话存储实现维护，通用资源接纳、健康及包校验机制位于 `crates/common/`。插件之间通过公共端口和 Service 协作，生产依赖不得引用其他 L2 的具体实现；bootstrap 作为组合根选择具体构造器。
@@ -176,7 +176,7 @@ cargo test --locked -p codeagent-plugin-tool-runtime --test plugin --no-run --me
 
 ### 4.3 运行完整服务
 
-这里启动的是 `codeagent` 本机 Agent 后端：它提供会话、Turn、模型与工具执行入口、HTTP API 和事件传输，同时在 `/ui` 提供 Web 工作台。Web、CLI 和 TUI 是连接同一后端的消费端，模型 Provider 则是后端调用的另一项服务。
+这里启动的是 `codeagent` 本机 Agent 后端：它提供会话、Turn、模型与工具执行入口、HTTP API 和事件传输。CLI 和 TUI 是连接同一后端的消费端，模型 Provider 则是后端调用的另一项服务。
 
 服务需要本地启动环境提供 `CODEAGENT_BEARER_TOKEN`。手动调试新实例时，可以在当前 PowerShell 会话中生成临时开发令牌；客户端使用相同令牌，真实凭据不写入代码和日志。
 
@@ -197,7 +197,7 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 | `--data-dir ./tmp/dev-instance` | 本次服务实例的数据目录，保存持久状态等本机数据；此相对路径基于启动命令所在的仓库根目录，与仓库代码目录、模型数据目录分别配置 |
 | `--bind 127.0.0.1:18765` | CodeAgent 后端监听的回环 IP 与端口；本例显式选择开发端口，客户端地址必须与之匹配 |
 
-Web 入口为 `http://127.0.0.1:18765/ui`，API 仍需认证。使用单独的数据目录和回环端口；不同并发调试实例分别配置目录和端口。同一实例的数据不要与正式运行目录混用。
+回环 API 地址为 `http://127.0.0.1:18765`，请求需认证。使用单独的数据目录和回环端口；不同并发调试实例分别配置目录和端口。同一实例的数据不要与正式运行目录混用。
 
 上述命令启动本机服务；模型执行还需要已启动的本机 OpenAI-compatible 端点。在启动参数中追加下列选项，并替换为实际地址和模型标识：
 
@@ -225,26 +225,7 @@ cargo run --locked -p codeagent-core --bin codeagent -- `
 
 需要模型执行时，仍在此命令中追加前述模型地址、模型标识及必要的流式参数；`--windows-client-credentials` 只配置本机客户端设备凭据。
 
-然后在同一 Windows 登录会话的第二个终端运行以下客户端命令；未设置 `CODEAGENT_BEARER_TOKEN` 时，CLI 或 TUI 会读取与地址匹配的设备令牌。下面两条 Cargo 命令分别查询服务状态、创建会话并进入终端交互，不会启动另一个服务端：
-
-```powershell
-$env:CODEAGENT_ADDRESS = '127.0.0.1:18765'
-cargo run --locked -p core-sdk --bin codeagent-client -- server status
-cargo run --locked -p agent-client-tui -- new workspace-local config-default '开发会话'
-```
-
-| 参数或环境变量 | 含义 |
-|---|---|
-| `CODEAGENT_ADDRESS=127.0.0.1:18765` | CLI / TUI 连接的 CodeAgent 后端地址，对应上面的 `--bind`；填写 IP 和端口，不带 `http://`、`/ui`，也不填模型 Provider 地址 |
-| `server status` | `codeagent-client` 的命令，查询目标后端状态并退出 |
-| `new` | TUI 子命令，向后端创建新会话，然后进入交互 |
-| `workspace-local` | 新会话的 `workspace_id` 示例，是业务工作区标识，不是本机目录路径 |
-| `config-default` | 新会话的 `config_profile` 示例，是配置标识，不是 YAML 文件路径；与工作区标识一起按当前服务配置和授权范围选择 |
-| `'开发会话'` | 新会话标题，作为一个位置参数传入；标题含空格时保留引号 |
-
-TUI 的位置参数顺序为 `new <工作区标识> <配置标识> <会话标题>`，解析入口见 [command.rs](../clients/tui/src/command.rs)。要打开已有会话，使用 `open <会话ID>`。
-
-其他启动环境由可信启动器向客户端传入匹配的令牌。客户端命令见 [SDK 说明](../crates/core/contracts/core-sdk/README.md)和 [TUI 说明](../clients/tui/README.md)。
+在另一个终端使用 [HTTP 状态查询](../README.md#使用客户端) 检查监听端口。Rust 客户端见 [codeagent-sdk](../clients/agent-client-sdk/rust/README.md)。需要终端交互时，使用[独立桌面包](operations-and-delivery.md#独立-tui-安装包)连接同一个服务。托管服务的普通设备凭据由客户端从当前登录会话的系统凭据库取得。
 
 按 Ctrl-C 走正常排空流程。服务状态记录在数据目录的 `service-status.json`；页面关闭不会停止服务。恢复审批检查点的重启验证还需要稳定的检查点签名密钥，配置方式见[本机运行](operations-and-delivery.md#本机运行)。
 
@@ -252,7 +233,6 @@ TUI 的位置参数顺序为 `new <工作区标识> <配置标识> <会话标题
 
 | 现象 | 原因与处理 |
 |---|---|
-| 修改 Web 文件后页面仍是旧内容 | [ui.rs](../crates/core/bootstrap/src/service/ui.rs) 用 `include_str!` 编译资源；重编译并重启服务端后刷新页面 |
 | `RUST_LOG=debug` 没有打开模块日志 | [observability.rs](../crates/core/bootstrap/src/observability.rs) 使用固定 target 过滤，没有通过 `EnvFilter` 读取该变量；先使用断点或测试内的诊断输出 |
 | 修改静态编入服务端的插件后实例未变化 | 重编译并重启服务端；独立教程宿主的源码热更新按[框架指南](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/docs/cordis-plugin-guide.md)验证 |
 | 服务就绪，但无法完成模型 Turn | 检查 Provider 是否配置、端点协议、凭据、模型标识以及最终持久结果 |
@@ -269,7 +249,7 @@ Windows 宿主专项应在满足运行条件的宿主会话中执行本次 Cargo
 | 业务单元 | 算法、输入边界、错误和状态规则 | 各 crate 的 `tests/unit/` |
 | Cordis 生命周期 | 发布、依赖、失败清理、卸载和代次 | 能力 crate 的 `tests/plugin.rs` |
 | 应用集成 | 模型与工具接线、审批、存储和恢复 | [apps/server/tests](../apps/server/tests) 及相关 crate 集成测试 |
-| 客户端与协议 | 命令、事件、游标、断线恢复和版本 | [clients/web/tests](../clients/web/tests)、SDK 测试、`contracts/proto/tests` 和 `contracts/schemas/tests` |
+| 客户端与协议 | 命令、事件、游标、断线恢复和版本 | SDK 测试、`contracts/proto/tests` 和 `contracts/schemas/tests` |
 | 平台专项 | Worker 隔离、子进程回收、凭据和宿主差异 | Worker、浏览器、容器专项与对应平台 CI |
 | 用户路径 | 真实调用结果及最终持久状态 | 客户端连接实际服务的场景验收 |
 
@@ -291,19 +271,12 @@ cargo test --workspace --all-targets --locked
 
 升级 Cordis 依赖时，运行 `cargo update --workspace` 刷新 `Cargo.lock` 中解析到的上游提交，重跑受影响的插件生命周期、应用接线与恢复场景。框架接口或行为的修改、回归和 API 文档生成在[CodeAgent-Cordis](https://atomgit.com/rit-cac/CodeAgent-Cordis/blob/master/AGENTS.md#rust-cordis-api-文档)完成。
 
-修改 Web 或公共契约时，按影响范围运行：
+修改公共契约时，按影响范围运行：
 
 ```powershell
-$codeAgentWebTests = @(Get-ChildItem -LiteralPath ./clients/web/tests -Filter '*.test.mjs' -File |
-    Sort-Object Name | ForEach-Object { $_.FullName })
-node --test @codeAgentWebTests
 python -B -m unittest discover -s contracts/schemas/tests
 python -B -m unittest discover -s contracts/proto/tests
 ```
-
-PowerShell 先枚举测试文件，再把实际路径逐项传给 Node.js，避免依赖测试运行器对通配符参数的支持。
-
-真实浏览器用例需要本次构建的服务端和浏览器，通过 `CODEAGENT_TEST_SERVER`、`CODEAGENT_TEST_CHROME` 配置。记录浏览器用例是否实际执行。普通 Node 测试通过、但浏览器场景被跳过时，只能报告前者通过。
 
 Worker、WASI、容器和恢复改动还应执行受影响的专项。普通工作区测试不会自动覆盖所有 `--ignored`、feature 或原生平台场景，具体环境和命令以对应 CI 为准。
 

@@ -1,6 +1,7 @@
 //! auto 模式通过真实的模型服务插件判断操作是否安全：
 //! 权限插件挂载时探测模型服务，判断时经 Cordis 服务槽调用模型。
 pub mod support;
+use codeagent_plugin_cac_llm::{LlmRuntimePlugin, model_catalog};
 use codeagent_plugin_model_access::ModelProviderPlugin;
 use codeagent_plugin_permission::PermissionEvaluatePlugin;
 use codeagent_plugin_permission::contracts::permission::{
@@ -9,7 +10,8 @@ use codeagent_plugin_permission::contracts::permission::{
 use cordis_plugin_sdk::{Context, FiberHandle, FiberState, PreparedPlugin};
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
-    ModelAction, ModelFailure, ModelReply, ModelUsage, TextProviderIdentity,
+    ModelAction, ModelAdapter, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo,
+    ModelRef, ModelReply, ModelUsage,
 };
 use serde_json::json;
 use std::sync::{Arc, Mutex};
@@ -39,22 +41,8 @@ impl ScriptedProvider {
     fn calls(&self) -> Vec<(String, String, String)> {
         self.calls.lock().unwrap().clone()
     }
-}
 
-impl KernelModelProvider for ScriptedProvider {
-    fn preflight(&self, _: &KernelModelRequest<'_>, _: &CallContext) -> Result<(), ErrorCategory> {
-        Ok(())
-    }
-    fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
-        None
-    }
-    fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
-        None
-    }
-    fn pins_dispatch_configuration(&self) -> bool {
-        false
-    }
-    async fn complete(
+    fn reply(
         &self,
         request: KernelModelRequest<'_>,
         context: CallContext,
@@ -87,6 +75,30 @@ impl KernelModelProvider for ScriptedProvider {
                 cost_micros: 0,
             },
         })
+    }
+}
+
+impl ModelAdapter for ScriptedProvider {
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        Box::pin(futures_util::stream::once(async move {
+            ModelChunk::Finish(self.reply(request, context))
+        }))
+    }
+}
+
+struct LegacyProviderProbe;
+
+impl KernelModelProvider for LegacyProviderProbe {
+    async fn complete(
+        &self,
+        _: KernelModelRequest<'_>,
+        _: CallContext,
+    ) -> Result<ModelReply, ModelFailure> {
+        panic!("permission evaluation dispatched to the retired provider entry point");
     }
 }
 
@@ -124,7 +136,19 @@ async fn decide(root: &Context) -> Result<PermissionDecision, PermissionError> {
 }
 
 async fn mount_model(root: &Context, provider: ScriptedProvider) -> FiberHandle {
-    root.spawn(PreparedPlugin::prepare(ModelProviderPlugin::new(), provider).unwrap())
+    let model = ModelRef {
+        provider_id: "scripted".into(),
+        model_id: "classifier".into(),
+    };
+    let info = ModelProviderInfo {
+        id: model.provider_id.clone(),
+        name: "Scripted".into(),
+        models: vec![model.model_id.clone()],
+        default_model: model.model_id.clone(),
+    };
+    let adapter: Arc<dyn ModelAdapter> = Arc::new(provider);
+    let catalog = model_catalog(model.clone(), vec![info], [(model, adapter)].into());
+    root.spawn(PreparedPlugin::prepare(LlmRuntimePlugin::for_fixed_catalog(catalog), ()).unwrap())
         .await
         .unwrap()
 }
@@ -153,6 +177,10 @@ async fn auto_mode_decides_by_the_mounted_model_service() {
     let root = runtime.context();
     let provider = ScriptedProvider::new(&[ALLOW, DENY, ASK, DENY, DENY, DENY]);
     mount_model(&root, provider.clone()).await;
+    assert!(
+        root.get::<model_access_contracts::services::LlmRuntime>()
+            .is_err()
+    );
     mount_permission(&root).await;
 
     assert_eq!(code(&decide(&root).await), "allow");
@@ -227,11 +255,14 @@ async fn auto_mode_does_not_call_the_model_for_operations_denied_by_rules() {
     assert!(provider.calls().is_empty(), "{:?}", provider.calls());
 }
 
-/// 没有模型服务时 auto 模式退化为：只读放行，写操作拒绝，不会调用任何模型。
+/// 旧模型服务存在时，auto 模式也只接受对话运行时。
 #[tokio::test]
-async fn auto_mode_without_model_service_denies_writes() {
+async fn auto_mode_without_llm_runtime_denies_writes() {
     let runtime = runtime();
     let root = runtime.context();
+    root.spawn(PreparedPlugin::prepare(ModelProviderPlugin::new(), LegacyProviderProbe).unwrap())
+        .await
+        .unwrap();
     mount_permission(&root).await;
 
     let written = decide(&root).await;
@@ -373,9 +404,7 @@ async fn fake_model_server(reply: &'static str) -> (std::net::SocketAddr, Arc<Mu
 
 /// 按配置文件装配的方式挂载模型模块（模型目录和对话运行时），再挂载权限插件。
 async fn mount_catalog_models(root: &Context, upstream: std::net::SocketAddr) {
-    use codeagent_plugin_cac_llm::{
-        CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
-    };
+    use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
     use codeagent_plugin_model_providers::LoopbackModelProvider;
     let route = LoopbackModelProvider::new(upstream, "model-a", None).unwrap();
     let config = CatalogConfig {

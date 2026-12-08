@@ -1,0 +1,43 @@
+[package]
+name = "codeagent-plugin-mcp"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "tools-and-extensions"
+plugin_id = "mcp"
+logical_plugins = ["mcp"]
+
+[dependencies]
+configuration-and-feature-flags-contracts = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+http = "1"
+mcp-contracts = { workspace = true }
+rmcp = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["io-util", "process", "sync", "time"] }
+tokio-util = { version = "0.7", features = ["rt"] }
+tool-execution-contracts = { workspace = true }
+tracing = "0.1"
+
+[dev-dependencies]
+codeagent-plugin-observability-service = { path = "../../observability/observability-service" }
+codeagent-plugin-tool-runtime = { path = "../tool-runtime" }
+core-contracts = { workspace = true }
+observability-service-contracts = { workspace = true }
+tempfile = "3"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "process",
+    "rt",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }

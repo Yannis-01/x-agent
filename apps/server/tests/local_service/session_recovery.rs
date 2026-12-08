@@ -382,7 +382,7 @@ async fn session_recovery_operator_requires_instance_lock_and_verifies_before_re
 }
 
 fn confirm(data: &Path, revision: i64) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
+    Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .arg("confirm-session-recovery")
         .arg("--data-dir")
         .arg(data)

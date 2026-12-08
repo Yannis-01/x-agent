@@ -1,13 +1,15 @@
 //! Host wiring for catalog-based and already admitted model calls.
 
 use codeagent_plugin_agent_runtime::v1::agent_loop::TurnModelRuntime;
-use codeagent_plugin_cac_llm::{CodecRegistry, ScopedModelRuntime};
+use codeagent_plugin_cac_llm::{CodecRegistry, ScopedModelRuntime, provider_for_turn};
+use codeagent_plugin_model_providers::LoopbackModelService;
 use core_contracts::{CallContext, KernelModelRequest, ModelRouteScope};
 use model_access_contracts::{
     ModelSelectionBackend,
     inference::LlmRuntimeApi,
     services::{LlmRuntime, ModelProviderService},
 };
+use std::sync::Arc;
 
 pub(crate) fn catalog_runtime<'a>(
     catalog: &'a LlmRuntime,
@@ -25,6 +27,10 @@ pub(crate) fn catalog_runtime<'a>(
 }
 
 pub(crate) struct BoundTurnRuntime<'a>(pub &'a ModelProviderService);
+
+pub(crate) fn bound_loopback_provider(provider: &LoopbackModelService) -> ModelProviderService {
+    provider_for_turn(provider.model_ref(), Arc::new(provider.clone()))
+}
 
 impl TurnModelRuntime for BoundTurnRuntime<'_> {
     fn bind(

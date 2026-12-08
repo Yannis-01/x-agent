@@ -9,8 +9,8 @@ use context_management_contracts::{
     context::{
         ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
         NormalizedTokenUsage, RequestContext, ViewError,
-        context_attachments::{AttachmentCollectScope, AttachmentsCollectPayload, CollectType},
-        service::context_attachments::AttachmentsCollectEvent,
+        context_attachments::{AttachmentCollectPayload, AttachmentCollectPhase},
+        service::context_attachments::AttachmentCollectEvent,
     },
     pending_deps::QuerySource,
     session::{
@@ -171,20 +171,23 @@ async fn collect_and_persist(
     ctx: &PluginRunContext,
     payload: LoopStageNotification,
 ) -> Result<(), cordis_plugin_sdk::CallbackError> {
-    let collected = AttachmentsCollectPayload {
+    let collected = AttachmentCollectPayload {
         session_id: payload.session_id,
-        scope: AttachmentCollectScope::UserInput,
-        collect_type: CollectType::TurnStart,
+        query_source: context_management_contracts::pending_deps::QuerySource("main".into()),
+        model: core_contracts::ModelRef {
+            provider_id: "test".into(),
+            model_id: "test-model".into(),
+        },
         messages: Vec::new(),
-        query_source: None,
-        tool_use_context: None,
-        input: None,
-        ide_selection: None,
+        cancellation: core_contracts::CancellationToken::new(),
+        phase: AttachmentCollectPhase::TurnStart {
+            turn_id: payload.turn_id.clone().unwrap_or_default(),
+        },
         attachments: Vec::new(),
     };
     let session_id = collected.session_id.clone();
     let attachments = ctx
-        .waterfall::<AttachmentsCollectEvent, _, _>(collected, |collected| async move {
+        .waterfall::<AttachmentCollectEvent, _, _>(collected, |collected| async move {
             Ok::<_, cordis_plugin_sdk::CallbackError>(collected.attachments)
         })
         .await

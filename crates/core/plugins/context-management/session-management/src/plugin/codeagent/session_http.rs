@@ -7,11 +7,14 @@
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
+use crate::codeagent::session::pre_compact;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::{
-    ListSessionsParams, Message, MessageBlock, MessageRole, SessionError, SessionResponse,
+    ListSessionsParams, Message, MessageBlock, MessageKind, MessageRole, SessionError,
+    SessionResponse,
 };
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::validate_session_id;
@@ -58,6 +61,7 @@ pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
+    settings: Option<SettingsProvider>,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let collection = format!("{prefix}/session");
@@ -86,9 +90,11 @@ pub(crate) fn register(
         })?;
         http.register(ctx, Method::GET, &message_path, {
             let sessions = Arc::clone(&sessions);
+            let settings = settings.clone();
             move |Path(session_id): Path<String>| {
                 let sessions = Arc::clone(&sessions);
-                async move { messages(&sessions, session_id).await }
+                let settings = settings.clone();
+                async move { messages(&sessions, settings.as_ref(), session_id).await }
             }
         })?;
     }
@@ -155,13 +161,17 @@ async fn delete(sessions: &SessionService, session_id: String) -> Result<Json<bo
 
 /// 读取会话消息。会话未登记（例如进程重启后尚未加载，或已被关闭）时先从转录恢复：
 /// 它仍出现在会话列表与详情里，消息不应因此读不到。没有可恢复的转录时仍是 404。
+///
+/// `showPreCompactMessages`（默认 `true`）决定展示范围：关闭时丢弃最后一个压缩边界之前的消息，
+/// 只留下压缩摘要与之后的消息；环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时强制保留。
 async fn messages(
     sessions: &SessionService,
+    settings: Option<&SettingsProvider>,
     session_id: String,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
-    let view = match sessions.api.get_session_messages(&session_id, None) {
+    let mut view = match sessions.api.get_session_messages(&session_id, None) {
         Ok(view) => view,
         Err(SessionError::NotFound) => {
             sessions
@@ -176,6 +186,16 @@ async fn messages(
         }
         Err(error) => return Err(session_error(error)),
     };
+    // 没有压缩边界的会话不必读设置：两个分支的结果完全相同。
+    let has_boundary = view
+        .messages
+        .iter()
+        .any(|message| message.kind == MessageKind::CompactBoundary);
+    let directory = sessions.api.get_cwd(&session_id).ok();
+    if has_boundary && !pre_compact::show_pre_compact_messages(settings, directory.as_deref()).await
+    {
+        pre_compact::drop_pre_compact_messages(&mut view.messages);
+    }
     // 工具结果在后续消息里，先按调用 ID 建索引，供工具 part 合并成完成或失败状态。
     let mut results: std::collections::HashMap<&str, (&Message, &MessageBlock)> =
         std::collections::HashMap::new();

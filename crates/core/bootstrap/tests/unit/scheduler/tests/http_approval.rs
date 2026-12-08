@@ -150,6 +150,7 @@ async fn closed_kernel_does_not_consume_a_durable_approved_checkpoint() {
         checkpoint_key: Some(&key),
         memory_retrieval_enabled: false,
         memory_ranker: None,
+        model_runtime: None,
     };
     let store = state.storage.as_ref().unwrap();
     let before = store.load_turn(FIRST).unwrap().unwrap();
@@ -450,6 +451,7 @@ async fn approved_http_checkpoint_rejects_a_different_provider_configuration() {
         checkpoint_key: Some(&key),
         memory_retrieval_enabled: false,
         memory_ranker: None,
+        model_runtime: None,
     };
     let (_stop, shutdown) = watch::channel(false);
     let completion = execute_turn(

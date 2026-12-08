@@ -30,7 +30,7 @@ async fn provider_failure_is_caught_at_the_provider_boundary() {
     let _recovering = listen(
         &harness.root,
         "test.recovering",
-        Listener::<AttachmentsCollectEvent>::mapper(|_, payload| async move {
+        Listener::<AttachmentCollectEvent>::mapper(|_, payload| async move {
             // 提供者在自己的边界吞掉可恢复错误，返回原累加器继续后续收集。
             Ok(payload)
         }),
@@ -43,7 +43,7 @@ async fn provider_failure_is_caught_at_the_provider_boundary() {
 
     harness
         .attachments
-        .on_turn_end(turn_end(&session, None))
+        .on_collect_request(turn_end_request(&session))
         .await
         .unwrap();
 
@@ -67,7 +67,7 @@ async fn disabled_env_short_circuit_writes_nothing() {
 
     let written = harness
         .attachments
-        .on_turn_end(turn_end(&session, None))
+        .on_collect_request(turn_end_request(&session))
         .await
         .unwrap();
 

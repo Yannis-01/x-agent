@@ -109,8 +109,8 @@
       "plugin_id": "agent_coordination",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-coordination",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-agent-coordination",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "agent_runtime",
@@ -392,13 +392,20 @@
       "package": "codeagent-plugin-subagent-management",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "mcp",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/mcp",
+      "package": "codeagent-plugin-mcp",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [
     "apps/server",
     "crates/core/bootstrap",
     "crates/core/contracts/core-runtime-services",
-    "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/extension-management-contracts",

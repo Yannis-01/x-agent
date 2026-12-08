@@ -1,5 +1,7 @@
+// `AttachmentContext.collect_type` 是契约保留的兼容字段，测试沿用旧字段构造快照。
+#![allow(deprecated)]
+
 use super::*;
-use codeagent_plugin_session_management::ContextServiceSnapshot;
 
 #[tokio::test]
 async fn register_static_section_rejects_blank_and_duplicate_names() {
@@ -61,7 +63,7 @@ async fn static_sections_are_request_scoped_while_dynamic_is_persisted() {
 
     let written = harness
         .attachments
-        .on_turn_start(turn_start(&session, "hi", Vec::new()))
+        .on_collect_request(turn_start_request(&session))
         .await
         .unwrap();
 
@@ -145,72 +147,6 @@ async fn static_sections_are_not_truncated_when_window_is_unknown() {
 }
 
 #[tokio::test]
-async fn session_created_and_restored_do_not_persist_static_sections() {
-    let harness = harness(false).await;
-    let session = SessionId::from("s");
-    harness.fake.register(&session);
-    harness
-        .attachments
-        .register_static_section("files", static_section("static"))
-        .unwrap();
-    let _collector = collector(&harness.root, "test.collector", |_| {
-        vec![text_attachment(AttachmentType::File, "dynamic")]
-    })
-    .await;
-
-    let written = harness
-        .attachments
-        .on_session_create(SessionCreateEvent {
-            session_id: session.clone(),
-            messages: Vec::new(),
-            collect_type: CollectType::SessionCreate,
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(written, 0);
-    assert!(harness.fake.messages_snapshot().is_empty());
-    assert_eq!(harness.fake.append_attempts(), 0);
-    // 静态段仍可经请求级接口取到。
-    let context = AttachmentContext {
-        session_id: session,
-        collect_type: CollectType::SessionCreate,
-        messages: Vec::new(),
-        context_window: 0,
-        model: crate::support::model_ref("test-model"),
-    };
-    assert_eq!(
-        raw_attachment_texts(&harness.attachments.static_attachments(&context)),
-        vec!["static"]
-    );
-}
-
-#[tokio::test]
-async fn restored_session_does_not_insert_static_sections_into_history() {
-    let harness = harness(false).await;
-    let session = SessionId::from("s");
-    harness.fake.register(&session);
-    harness
-        .attachments
-        .register_static_section("files", static_section("static"))
-        .unwrap();
-
-    let written = harness
-        .attachments
-        .on_session_restore(SessionRestoreEvent {
-            session_id: session.clone(),
-            messages: vec![user_message("old")],
-            collect_type: CollectType::SessionRestore,
-        })
-        .await
-        .unwrap();
-
-    assert_eq!(written, 0);
-    assert!(harness.fake.messages_snapshot().is_empty());
-    assert_eq!(harness.fake.append_attempts(), 0);
-}
-
-#[tokio::test]
 async fn session_closed_does_not_affect_request_static_sections() {
     let harness = harness(false).await;
     let session = SessionId::from("s");
@@ -222,7 +158,7 @@ async fn session_closed_does_not_affect_request_static_sections() {
     harness.attachments.on_session_closed(&session);
     let context = AttachmentContext {
         session_id: session,
-        collect_type: CollectType::SessionCreate,
+        collect_type: CollectType::TurnStart,
         messages: Vec::new(),
         context_window: 0,
         model: crate::support::model_ref("test-model"),
@@ -231,37 +167,4 @@ async fn session_closed_does_not_affect_request_static_sections() {
         raw_attachment_texts(&harness.attachments.static_attachments(&context)),
         vec!["static"]
     );
-}
-
-#[tokio::test]
-async fn session_restored_event_does_not_write_static_sections() {
-    let (runtime, root) = support::runtime();
-    let fake = Arc::new(FakeSession::new());
-    let session = SessionId::from("s");
-    fake.register(&session);
-    root.plugin(support::FakeSessionPlugin, fake.clone())
-        .await
-        .unwrap();
-    root.plugin(ContextAttachmentsPlugin, ()).await.unwrap();
-    let service = root
-        .service_snapshot::<ContextAttachmentsService>()
-        .unwrap();
-    service
-        .api
-        .register_static_section("files", static_section("static"))
-        .unwrap();
-
-    let before = fake.messages_snapshot().len();
-    root.parallel::<SessionStateRestoredEvent>(SessionStateRestoredPayload {
-        session_id: session.clone(),
-        source: SessionRestoreSource::Open,
-        cwd: Default::default(),
-        created_at: None,
-    })
-    .await
-    .unwrap();
-
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(fake.messages_snapshot().len(), before);
-    drop(runtime);
 }

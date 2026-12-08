@@ -1,7 +1,7 @@
 //! `session` 插件的代理式会话检索（AR-SE-16~18）：候选预过滤、转录摘录与可插拔的语义排序。
 //!
 //! `SessionApi` 的实现块只有一处（`session.rs`），那里把 `agentic_session_search` 转发到本模块的
-//! 固有方法 [`Session::agentic_session_search`]。检索分两步：先按标题、tag、首条 prompt 与转录摘录
+//! 固有方法 `Session::agentic_session_search`。检索分两步：先按标题、tag、首条 prompt 与转录摘录
 //! 做大小写不敏感的包含匹配（[`prefilter`]：命中项在前，未命中项补位至
 //! [`MAX_SESSIONS_TO_SEARCH`]），再交给注入的 [`SearchRanker`]（小模型适配器）按语义相关性排序。
 //! 排序器经 [`Session::with_ranker`] 注入；没有注入时检索降级（D10）：返回空列表并记 warn，
@@ -9,7 +9,9 @@
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::{MessageBlock, SessionError, SessionLogEntry};
-use context_management_contracts::transcript::{EntryValue, ReadParams, TranscriptTarget};
+use context_management_contracts::transcript::{
+    EntryValue, ReadOptions, ReadParams, TranscriptTarget,
+};
 use core_contracts::{CancellationToken, SessionId};
 use serde_json::Value;
 
@@ -19,8 +21,6 @@ use super::session::Session;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
-
-/// 日志里检索词摘要的字符上限（敏感字段只记摘要）。
 
 /// 一次检索交给排序器的候选上限：命中项不足时用未命中项补位到此数。
 pub const MAX_SESSIONS_TO_SEARCH: usize = 100;
@@ -204,15 +204,22 @@ impl Session {
     }
 
     /// 会话的转录摘录（当前链上可达的条目）；读取失败（含会话没有转录）视为空摘录并记 warn。
+    ///
+    /// 摘录是检索用的历史证据，固定沿压缩边界回溯：`showPreCompactMessages` 管的是消息展示与
+    /// 恢复视图，不应让检索看不见压缩前的内容。
     async fn transcript_excerpt(&self, session_id: &SessionId) -> String {
+        let params = ReadParams {
+            opts: ReadOptions {
+                keep_pre_compact: true,
+                ..ReadOptions::default()
+            },
+            ..ReadParams::default()
+        };
         match self
             .inner
             .transcript
             .api
-            .read_events(
-                &TranscriptTarget::Session(session_id.clone()),
-                &ReadParams::default(),
-            )
+            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
             .await
         {
             Ok(records) => {

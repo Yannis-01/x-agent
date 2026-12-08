@@ -19,8 +19,12 @@ use cordis_plugin_sdk::{
     ServiceLookupError,
 };
 use core_runtime_services::http_server::HttpServerService;
+use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::context::Context;
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_context";
 
 #[path = "context_http.rs"]
 mod context_http;
@@ -62,6 +66,8 @@ impl Plugin for ContextPlugin {
             .optional::<crate::codeagent::context_token_meter::ContextTokenBreakdownService>()
             .optional::<ToolCatalogService>()
             .optional::<ContextAttachmentsService>()
+            // 窗口上限以模型服务为准：缺席时回退计量服务。
+            .optional::<LlmRuntimeService>()
     }
 
     async fn apply(
@@ -89,6 +95,14 @@ impl Plugin for ContextPlugin {
                 context.context().root(),
                 Some(Arc::clone(&session)),
             )?;
+        } else {
+            // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            tracing::info!(
+                target: LOG_TARGET,
+                plugin_name = ContextService::NAME,
+                error.type = "service_unavailable",
+                "session_http_endpoints_not_registered"
+            );
         }
         context.provide(service)?;
         Ok(())

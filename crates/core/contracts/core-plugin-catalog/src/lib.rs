@@ -104,8 +104,8 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         plugin_id: "agent_coordination",
         domain: "execution-and-scheduling",
         directory: "crates/core/plugins/execution-and-scheduling/agent-coordination",
-        crate_name: None,
-        delivered: false,
+        crate_name: Some("codeagent_plugin_agent_coordination"),
+        delivered: true,
     },
     LogicalPluginDescriptor {
         plugin_id: "agent_runtime",
@@ -380,6 +380,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         crate_name: Some("codeagent_plugin_subagent_management"),
         delivered: true,
     },
+    LogicalPluginDescriptor {
+        plugin_id: "mcp",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/mcp",
+        crate_name: Some("codeagent_plugin_mcp"),
+        delivered: true,
+    },
 ];
 /// Reserved identities only: no provider is mounted and no request schema is advertised as stable.
 pub const RESERVED_PORTS: &[ReservedPortContract] = &[
@@ -401,11 +408,6 @@ pub const RESERVED_PORTS: &[ReservedPortContract] = &[
     ReservedPortContract {
         plugin_id: "execution_plans",
         service_name: "codeagent.execution.plans.v0",
-        draft_version: 0,
-    },
-    ReservedPortContract {
-        plugin_id: "agent_coordination",
-        service_name: "codeagent.agent.coordination.v0",
         draft_version: 0,
     },
     ReservedPortContract {

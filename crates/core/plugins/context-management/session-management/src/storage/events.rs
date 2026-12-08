@@ -8,6 +8,9 @@ use rusqlite::{OptionalExtension, params};
 mod backup_position;
 pub use backup_position::{BackupEventPosition, UncoveredEventTimes};
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
 /// 一次观测最多读取的会话提交头数量。
 pub const MAX_EVENT_HEAD_BATCH: usize = 128;
 
@@ -47,6 +50,7 @@ impl FactDelivery {
         if !committed || facts.is_empty() {
             return;
         }
+        let dropped = facts.len();
         let emitter = self
             .0
             .read()
@@ -56,6 +60,13 @@ impl FactDelivery {
             for fact in facts {
                 emitter(&fact);
             }
+        } else {
+            // 事实已从队列取出；未绑定发射器时只能丢弃，这里只记已有条数。
+            tracing::debug!(
+                target: LOG_TARGET,
+                facts = dropped,
+                "session_facts_dropped_without_emitter"
+            );
         }
     }
 }

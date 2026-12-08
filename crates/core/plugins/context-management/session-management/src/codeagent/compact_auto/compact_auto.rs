@@ -32,8 +32,8 @@ use model_access_contracts::LlmRuntimeService;
 use uuid::Uuid;
 
 use super::config::{
-    AUTOCOMPACT_BUFFER_TOKENS, AutoCompactConfig, Thresholds, recursion_guard, should_auto_compact,
-    token_warning_state,
+    AUTOCOMPACT_BUFFER_TOKENS, AutoCompactConfig, MAX_CONSECUTIVE_FAILURES, Thresholds,
+    recursion_guard, should_auto_compact, token_warning_state,
 };
 use super::state::AutoCompactTrackingState;
 
@@ -241,7 +241,8 @@ impl CompactAuto {
     /// 阈值（`autoCompactThreshold`）与压缩可用性（`compact.available` / `compact.reason`）。
     /// 阈值依赖"会话当前模型 + 有效窗口"，解析不到时不写阈值，改在 `compact` 里说明原因。
     pub async fn on_context_query(&self, mut body: serde_json::Value) -> serde_json::Value {
-        let enabled = self.config.auto_enabled && !self.config.disabled;
+        let config = self.query_config();
+        let enabled = config.auto_enabled && !config.disabled;
         body["isAutoCompactEnabled"] = serde_json::Value::Bool(enabled);
         body["autoCompactBuffer"] = serde_json::Value::from(AUTOCOMPACT_BUFFER_TOKENS);
         let Some(session_id) = body
@@ -251,7 +252,7 @@ impl CompactAuto {
         else {
             return body;
         };
-        match self.auto_compact_threshold(&session_id).await {
+        match self.auto_compact_threshold(&session_id, &body).await {
             Ok(auto_compact) => {
                 if enabled {
                     body["autoCompactThreshold"] = serde_json::Value::from(auto_compact);
@@ -265,10 +266,38 @@ impl CompactAuto {
         body
     }
 
+    /// 查询时的阈值配置：开关沿用插件配置，环境覆写在查询时重读。
+    ///
+    /// 插件挂载时的快照只反映启动环境；`CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE` 之类在启动后写入时，
+    /// 查询要能看到新的覆写（触发侧仍按挂载时的配置）。
+    fn query_config(&self) -> AutoCompactConfig {
+        AutoCompactConfig {
+            auto_enabled: self.config.auto_enabled,
+            disabled: self.config.disabled,
+            ..AutoCompactConfig::from_env()
+        }
+    }
+
     /// 自动压缩阈值；失败时返回可对外的原因（写进 `/context` 的 `compact.reason`）。
-    async fn auto_compact_threshold(&self, session_id: &str) -> Result<u64, &'static str> {
-        if !self.config.auto_enabled || self.config.disabled {
+    ///
+    /// 窗口优先取响应里的 `maxTokens`：上下文端点已按会话当前模型解析出有效窗口，`model` 与
+    /// `maxTokens` 同源；再经模型运行时解析会落到别的模型上（例如默认模型），阈值就与同一份
+    /// 响应里的窗口对不上。没有该字段（直接发 waterfall 的调用方）时才走运行时/计量兜底。
+    async fn auto_compact_threshold(
+        &self,
+        session_id: &str,
+        body: &serde_json::Value,
+    ) -> Result<u64, &'static str> {
+        let config = self.query_config();
+        if !config.auto_enabled || config.disabled {
             return Err("auto compaction is disabled");
+        }
+        if let Some(window) = body
+            .get("maxTokens")
+            .and_then(serde_json::Value::as_u64)
+            .filter(|window| *window > 0)
+        {
+            return Ok(config.thresholds(window).auto_compact);
         }
         let id = SessionId::from(session_id.to_owned());
         // 与会话触发同一条解析路径：模型运行时给出本轮模型与模型声明的窗口。
@@ -290,7 +319,7 @@ impl CompactAuto {
                     .context_window
             }
         };
-        Ok(self.config.thresholds(window).auto_compact)
+        Ok(config.thresholds(window).auto_compact)
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, AutoCompactTrackingState>> {
@@ -518,15 +547,37 @@ impl CompactAuto {
     }
 
     fn apply_tracking(&self, session_id: &SessionId, record: Option<bool>) {
-        let mut sessions = self.sessions();
-        // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
-        if let Some(state) = sessions.get_mut(session_id) {
+        // 只在计数恰好跨过阈值的那一次记熔断打开，避免熔断打开后每轮都记一条。
+        let opened = {
+            let mut sessions = self.sessions();
+            // 会话已关闭时不再重建状态，避免在途压缩把已清理的会话复活。
+            let Some(state) = sessions.get_mut(session_id) else {
+                return;
+            };
             state.end_compaction();
             match record {
-                Some(true) => state.record_success(),
-                Some(false) => state.record_failure(),
-                None => {}
+                Some(true) => {
+                    state.record_success();
+                    None
+                }
+                Some(false) => {
+                    let before = state.consecutive_failures;
+                    state.record_failure();
+                    (before < MAX_CONSECUTIVE_FAILURES
+                        && state.consecutive_failures >= MAX_CONSECUTIVE_FAILURES)
+                        .then_some((state.consecutive_failures, MAX_CONSECUTIVE_FAILURES))
+                }
+                None => None,
             }
+        };
+        if let Some((consecutive_failures, max_failures)) = opened {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                consecutive_failures,
+                max_failures,
+                "compact_auto_breaker_opened"
+            );
         }
     }
 

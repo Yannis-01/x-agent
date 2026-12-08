@@ -2,37 +2,41 @@ mod injection;
 mod self_retained;
 mod static_sections;
 
-use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Debug;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopLifecycleHook, LoopLifecycleStage,
+};
+use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectScope, AttachmentContext, AttachmentSectionHandle,
-    AttachmentSerializeService, AttachmentType, AttachmentsCollectPayload, CollectType,
-    ContextAttachmentsApi, SessionCreateEvent, SessionRestoreEvent, SessionWriteError,
-    StaticAttachmentProvider,
+    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentCollectRequest,
+    AttachmentContext, AttachmentSectionHandle, AttachmentSerializeService, AttachmentType,
+    ContextAttachmentsApi, SessionWriteError, StaticAttachmentProvider,
 };
 use context_management_contracts::context::context_token_meter::MeterError;
 use context_management_contracts::context::service::ContextTokenMeterService;
-use context_management_contracts::context::service::context_attachments::AttachmentsCollectEvent;
+use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
+use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolsContext;
-use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
-use context_management_contracts::pending_deps::{TurnEndPayload, TurnStartPayload};
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     AppendMessageError, Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
 };
 use cordis_plugin_sdk::PluginRunContext;
-use core_contracts::ModelRef;
-use core_contracts::SessionId;
+use core_contracts::{CancellationToken, ModelRef, SessionId};
 use serde_json::json;
 
-const LOG_TARGET: &str = "codeagent_context_attachments";
+/// 附件收集的诊断日志目标；宿主按它把收集时机的留痕放进本机诊断输出。
+pub const LOG_TARGET: &str = "codeagent_context_attachments";
 /// 单个收集阶段的预算：到期后该阶段未完成结果丢弃，其他阶段独立完成并照常写入。
 const COLLECT_BUDGET: Duration = Duration::from_millis(1000);
+
+/// 主线程来源标签：自留项只注入主线程。
+const MAIN_QUERY_SOURCE: &str = "main";
 
 /// 附件注入预算：上下文窗口的 20%，且不低于 50000 token。
 const ATTACHMENT_BUDGET_PERCENT: u64 = 20;
@@ -48,8 +52,6 @@ enum DropReason {
 /// 静态段 token 上限的保底值。
 const STATIC_SECTION_FLOOR_TOKENS: u64 = 50_000;
 
-/// 轮次开始的用户输入：输入文本与可选的 IDE 选区。
-type UserInput = (String, Option<Arc<dyn Any + Send + Sync>>);
 /// 静态附件段：段名与本次收集产出的附件，按注册顺序排列。
 type StaticSections = Vec<(String, Vec<Attachment>)>;
 /// 附件类型 → 已登记的序列化服务。
@@ -57,24 +59,90 @@ type Serializers = Arc<Mutex<Vec<(AttachmentType, Arc<dyn AttachmentSerializeSer
 /// 静态段登记表：句柄 ID、段名与附件生成函数。
 type Sections = Arc<Mutex<Vec<(u64, String, Arc<StaticAttachmentProvider>)>>>;
 /// 自留项的会话状态：最近一次已发布的本地日期（`date_change` 只在跨日时发布一次）。
-type LastDates = Arc<Mutex<HashMap<SessionId, chrono::NaiveDate>>>;
+/// 跨日通知的进程级状态：插件按代次重建，实例内状态随旧代次一起失效，
+/// 而跨日判定必须在同一会话的所有代次之间保持一致，因此状态挂在进程上。
+static DATE_STATE: OnceLock<Mutex<HashMap<SessionId, chrono::NaiveDate>>> = OnceLock::new();
 
-/// 一次附件收集的输入：各 `on_*` 入口把不同来源的事件归一化成它。
+/// 跨日通知状态句柄。
+fn date_state() -> &'static Mutex<HashMap<SessionId, chrono::NaiveDate>> {
+    DATE_STATE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 一次附件收集的公共输入：各 `on_*` 入口把 loop 生命周期数据归一化成它。
 struct CollectInput<'a> {
     session_id: &'a SessionId,
     /// 本轮请求模型：注入决策按它解析上下文窗口。
     model: ModelRef,
-    collect_type: CollectType,
-    messages: Vec<Message>,
+    /// 请求来源；自留项按它判断是否属于主线程。
     query_source: QuerySource,
-    /// `None` 表示没有工具调用上下文（会话创建/恢复），按主线程处理。
-    tool_use_context: Option<ToolUseContext>,
-    /// 仅轮次开始有用户输入，存在即先跑用户输入阶段。
-    user_input: Option<UserInput>,
+    /// 本次收集所属的取消信号。
+    cancellation: CancellationToken,
+    /// 本次收集发生的时机。
+    phase: AttachmentCollectPhase,
+}
+
+/// agent loop 生命周期上的一次收集：从 `LoopLifecycleHook` 归一化而来。
+///
+/// 只对应三个有收集意义的阶段；`BeforeLoopEnd` 没有收集时机，`of` 返回 `None`。
+pub struct LifecycleCollect {
+    session_id: SessionId,
+    model: ModelRef,
+    query_source: QuerySource,
+    cancellation: CancellationToken,
+    phase: AttachmentCollectPhase,
+}
+
+impl LifecycleCollect {
+    /// `BeforeLoopStart` / `BeforeTurnStart` / `AfterTurnEnd` 分别对应用户输入提交 / 轮次开始 /
+    /// 轮次结束；`BeforeLoopEnd` 不收集。
+    pub fn of(hook: &LoopLifecycleHook) -> Option<Self> {
+        let phase = match hook.stage {
+            LoopLifecycleStage::BeforeLoopStart => {
+                // TODO: 生命周期载荷不带用户输入，`prompt` 待确认来源后补上，暂以默认值占位。
+                AttachmentCollectPhase::UserPromptSubmit {
+                    prompt: Default::default(),
+                }
+            }
+            LoopLifecycleStage::BeforeTurnStart => AttachmentCollectPhase::TurnStart {
+                turn_id: hook.turn_id.clone()?,
+            },
+            LoopLifecycleStage::AfterTurnEnd => AttachmentCollectPhase::TurnEnd {
+                turn_id: hook.turn_id.clone()?,
+            },
+            LoopLifecycleStage::BeforeLoopEnd => return None,
+        };
+        // 来源标签与模型请求 `CallMetadata` 的取值一致：有父代理即子代理。
+        let query_source = if hook.payload.agent_context.parent_agent_id.is_some() {
+            "subagent"
+        } else {
+            "main"
+        };
+        Some(Self {
+            session_id: hook.session_id.clone(),
+            model: hook
+                .payload
+                .agent_context
+                .model
+                .as_ref()
+                .map(|model| ModelRef {
+                    provider_id: model.provider.clone(),
+                    model_id: model.model.clone(),
+                })
+                .unwrap_or_else(|| ModelRef {
+                    provider_id: String::new(),
+                    model_id: String::new(),
+                }),
+            query_source: QuerySource(query_source.to_string()),
+            // TODO: 生命周期载荷不带取消信号，`cancellation` 待确认来源后补上，暂用未取消的令牌。
+            cancellation: CancellationToken::new(),
+            phase,
+        })
+    }
 }
 
 /// 附件服务：按类型保存序列化服务，按句柄保存静态附件段；
-/// 在会话与轮次事件上编排附件收集，并把收集结果写入会话。
+/// 在 agentloop 生命周期事件上编排附件收集（用户输入提交 / 轮次开始 / 轮次结束）并写入会话，
+/// 并在请求组装时提供组装期收集与静态附件段。
 #[derive(Clone)]
 pub struct ContextAttachments {
     serializers: Serializers,
@@ -82,8 +150,6 @@ pub struct ContextAttachments {
     next_id: Arc<AtomicU64>,
     session: Arc<SessionService>,
     run: PluginRunContext,
-    /// 按会话记录的自留项状态（最近一次已发布的本地日期）。
-    last_dates: LastDates,
 }
 
 /// 会话写入失败保留可判定的业务终态：`AppendMessageError::Write`  unwrap 后按
@@ -118,7 +184,6 @@ impl ContextAttachments {
             next_id: Arc::default(),
             session,
             run,
-            last_dates: Arc::default(),
         }
     }
 
@@ -128,87 +193,45 @@ impl ContextAttachments {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 轮次开始：收集用户提到/全线程/主线程附件。静态段不在这里写入，由请求组装时前置。
-    pub async fn on_turn_start(
+    /// 按触发请求里的时机收集附件并写入会话。
+    ///
+    /// 用户输入提交 / 轮次开始 / 轮次结束三个时机共用这一入口，时机差异只体现在 `phase`；
+    /// 静态段不在这里写入，由请求组装时前置。
+    pub async fn on_collect_request(
         &self,
-        payload: TurnStartPayload,
+        request: AttachmentCollectRequest,
     ) -> Result<usize, SessionWriteError> {
-        let TurnStartPayload {
-            session_id,
-            turn_id: _,
-            model,
-            input,
-            tool_use_context,
-            ide_selection,
-            messages,
-            query_source,
-            ..
-        } = payload;
-        // 收集事件的载荷仍以不透明 `Any` 承载 IDE 选区，这里把契约层的选区块装箱传入。
-        let ide_selection =
-            ide_selection.map(|selection| Arc::new(selection) as Arc<dyn Any + Send + Sync>);
-        let written = self
-            .run_collection(CollectInput {
-                session_id: &session_id,
-                model,
-                collect_type: CollectType::TurnStart,
-                messages,
-                query_source,
-                tool_use_context: Some(tool_use_context),
-                user_input: Some((input, ide_selection)),
-            })
-            .await?;
-        Ok(written)
-    }
-
-    /// 轮次结束：并发收集全线程与主线程附件。
-    pub async fn on_turn_end(&self, payload: TurnEndPayload) -> Result<usize, SessionWriteError> {
-        let TurnEndPayload {
-            session_id,
-            turn_id: _,
-            model,
-            tool_use_context,
-            messages,
-            query_source,
-        } = payload;
-        self.run_collection(CollectInput {
+        let session_id = request.session_id.clone();
+        let model = request.model.clone();
+        let input = CollectInput {
             session_id: &session_id,
-            model,
-            collect_type: CollectType::TurnEnd,
-            messages,
-            query_source,
-            tool_use_context: Some(tool_use_context),
-            user_input: None,
-        })
-        .await
+            model: model.clone(),
+            query_source: request.query_source.clone(),
+            cancellation: request.cancellation.clone(),
+            phase: request.phase.clone(),
+        };
+        let attachments = self.collect(&input).await?;
+        self.write_attachment_messages(&session_id, &model, &attachments)
+            .await
     }
 
-    /// 会话创建：静态段是请求级内容，不写入会话；这里只保留订阅入口，避免把静态段持久化。
-    pub async fn on_session_create(
+    /// 生命周期上发起的收集：与 `on_collect_request` 共用同一套收集与写入，只是入口不同。
+    pub async fn on_lifecycle(
         &self,
-        event: SessionCreateEvent,
+        collect: LifecycleCollect,
     ) -> Result<usize, SessionWriteError> {
-        let SessionCreateEvent { session_id, .. } = event;
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            "static_attachments_deferred_to_request"
-        );
-        Ok(0)
-    }
-
-    /// 会话恢复：静态段是请求级内容，不插入恢复出来的历史；这里只保留订阅入口。
-    pub async fn on_session_restore(
-        &self,
-        event: SessionRestoreEvent,
-    ) -> Result<usize, SessionWriteError> {
-        let SessionRestoreEvent { session_id, .. } = event;
-        tracing::debug!(
-            target: LOG_TARGET,
-            session_id = %session_id,
-            "static_attachments_deferred_to_request"
-        );
-        Ok(0)
+        let session_id = collect.session_id;
+        let model = collect.model;
+        let input = CollectInput {
+            session_id: &session_id,
+            model: model.clone(),
+            query_source: collect.query_source,
+            cancellation: collect.cancellation,
+            phase: collect.phase,
+        };
+        let attachments = self.collect(&input).await?;
+        self.write_attachment_messages(&session_id, &model, &attachments)
+            .await
     }
 
     /// 逐条把附件写入会话，返回写入条数。这是设计规定的公开注入入口（设计 §2903），
@@ -225,6 +248,33 @@ impl ContextAttachments {
         self.write_messages(session_id, messages, dates).await
     }
 
+    /// 抢占「今天已发布」的预留位：成功返回 true，今天已发布过返回 false。
+    /// 只在真正要写这条跨日通知时调用，避免预留成功但没写入。
+    fn reserve_date(session_id: &SessionId, today: chrono::NaiveDate) -> bool {
+        let mut state = Self::locked(date_state());
+        if state
+            .get(session_id)
+            .copied()
+            .is_some_and(|previous| previous == today)
+        {
+            return false;
+        }
+        state.insert(session_id.clone(), today);
+        true
+    }
+
+    /// 释放预留：只有当前记录仍是本次预占的日期时才撤销，避免抹掉更晚的预留。
+    fn release_date(session_id: &SessionId, today: chrono::NaiveDate) {
+        let mut state = Self::locked(date_state());
+        if state
+            .get(session_id)
+            .copied()
+            .is_some_and(|held| held == today)
+        {
+            state.remove(session_id);
+        }
+    }
+
     /// 逐条把已序列化的附件消息写入会话，返回写入条数；写入失败立即向上传播。
     async fn write_messages(
         &self,
@@ -234,20 +284,24 @@ impl ContextAttachments {
     ) -> Result<usize, SessionWriteError> {
         let mut written = 0;
         for (message, date) in messages.into_iter().zip(dates) {
+            // 跨日通知在写入前抢占当天预留位：并发时机里只有抢到的那一份会落盘，
+            // 序列化失败或本次写入失败都不留状态，后续时机仍可补发。
+            let reserved = match date {
+                Some(today) if Self::reserve_date(session_id, today) => Some(today),
+                Some(_) => continue,
+                None => None,
+            };
             match self
                 .session
                 .api
                 .append_message(session_id, message, None)
                 .await
             {
-                Ok(_) => {
-                    written += 1;
-                    // 日期确认绑定到实际追加成功的那条消息，旧批次不会提交新批次的日期。
-                    if let Some(date) = date {
-                        Self::locked(&self.last_dates).insert(session_id.clone(), date);
-                    }
-                }
+                Ok(_) => written += 1,
                 Err(error) => {
+                    if let Some(today) = reserved {
+                        Self::release_date(session_id, today);
+                    }
                     let error = map_append_error(error);
                     tracing::error!(
                         target: LOG_TARGET,
@@ -263,207 +317,107 @@ impl ContextAttachments {
         Ok(written)
     }
 
-    /// 收集并把结果写入会话，返回写入条数。注入决策在写入入口内执行一次。
-    async fn run_collection(&self, input: CollectInput<'_>) -> Result<usize, SessionWriteError> {
-        let session_id = input.session_id.clone();
-        let model = input.model.clone();
-        let attachments = self.collect(input).await?;
-        self.write_attachment_messages(&session_id, &model, &attachments)
-            .await
-    }
-
-    /// 动态附件收集：环境开关 → 取消检查 → 动态收集（累加式 waterfall）→ 自留项。
-    /// 静态段由请求组装时经 `static_attachments` 单独前置，不掺入本列表。
-    async fn collect(&self, input: CollectInput<'_>) -> Result<Vec<Attachment>, SessionWriteError> {
-        let session_id = input.session_id;
-        let model = input.model.clone();
+    /// 动态附件收集：总开关 → 取消检查 → 累加式 waterfall → 主线程自留项。
+    /// 静态段由请求组装时由 `static_attachments` 单独前置，不掺入本列表。
+    async fn collect(
+        &self,
+        input: &CollectInput<'_>,
+    ) -> Result<Vec<Attachment>, SessionWriteError> {
         if attachments_disabled() {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %session_id,
-                collect_type = ?input.collect_type,
+                session_id = %input.session_id,
+                phase = ?input.phase,
                 "attachment_collection_disabled"
             );
             return Ok(Vec::new());
         }
-        if input
-            .tool_use_context
-            .as_ref()
-            .is_some_and(|context| context.cancellation.is_cancelled())
-        {
+        if input.cancellation.is_cancelled() {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %session_id,
-                collect_type = ?input.collect_type,
+                session_id = %input.session_id,
+                phase = ?input.phase,
                 "attachment_collection_cancelled"
             );
             return Ok(Vec::new());
         }
+        let messages = self.session_messages(input.session_id);
+        let mut collected = self
+            .collect_phase(self.payload_of(input, &messages))
+            .await?;
         // 自留项属于主线程附件组（设计 §1688）：子代理轮次不注入主线程专属附件。
-        let main_thread = input
-            .tool_use_context
-            .as_ref()
-            .is_none_or(|context| context.agent_id.is_none());
-        let messages = input.messages.clone();
-        let mut collected = self.gather_dynamic(input).await?;
-        if main_thread {
-            collected.extend(self.self_retained(session_id, &model, &messages));
+        if input.query_source.0 == MAIN_QUERY_SOURCE {
+            collected.extend(self.self_retained(input.session_id, &input.model, &messages));
         }
         Ok(collected)
     }
 
-    /// 动态附件收集：用户输入阶段先跑，随后并发跑全线程与主线程阶段；
-    /// 每阶段通过累加式 waterfall 分发，终端返回最终累加列表。
-    async fn gather_dynamic(
-        &self,
-        input: CollectInput<'_>,
-    ) -> Result<Vec<Attachment>, SessionWriteError> {
-        let CollectInput {
-            session_id,
-            collect_type,
-            messages,
-            query_source,
-            tool_use_context,
-            user_input,
-            ..
-        } = input;
-        let main_thread = tool_use_context
-            .as_ref()
-            .is_none_or(|context| context.agent_id.is_none());
-        let mut collected = self
-            .collect_user_input_phase(session_id, collect_type, &messages, user_input)
-            .await?;
-        let all_thread =
-            self.collect_all_thread_phase(session_id, collect_type, &messages, query_source);
-        let main_thread_collect = async {
-            if !main_thread {
-                return Ok(Vec::new());
+    /// 取当前会话消息：收集本身 fail-open，读取失败按空列表继续并留痕。
+    fn session_messages(&self, session_id: &SessionId) -> Vec<Message> {
+        match self.session.api.get_session_messages(session_id, None) {
+            Ok(view) => view.messages,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "attachment_messages_unavailable"
+                );
+                Vec::new()
             }
-            self.collect_main_thread_phase(
-                session_id,
-                collect_type,
-                &messages,
-                tool_use_context.as_ref(),
-            )
-            .await
-        };
-        let (all_thread, main_thread) = tokio::join!(all_thread, main_thread_collect);
-        collected.extend(all_thread?);
-        collected.extend(main_thread?);
-        Ok(collected)
+        }
     }
 
-    async fn collect_user_input_phase(
+    /// 构造一次收集的载荷：公共字段集中在这里，各时机只补自己的 `phase`。
+    fn payload_of(
         &self,
-        session_id: &SessionId,
-        collect_type: CollectType,
+        input: &CollectInput<'_>,
         messages: &[Message],
-        user_input: Option<UserInput>,
-    ) -> Result<Vec<Attachment>, SessionWriteError> {
-        let Some((input, ide_selection)) = user_input else {
-            return Ok(Vec::new());
-        };
-        self.collect_phase(Self::phase_payload(
-            session_id,
-            AttachmentCollectScope::UserInput,
-            collect_type,
-            messages,
-            None,
-            None,
-            Some((input, ide_selection)),
-        ))
-        .await
-    }
-
-    async fn collect_all_thread_phase(
-        &self,
-        session_id: &SessionId,
-        collect_type: CollectType,
-        messages: &[Message],
-        query_source: QuerySource,
-    ) -> Result<Vec<Attachment>, SessionWriteError> {
-        self.collect_phase(Self::phase_payload(
-            session_id,
-            AttachmentCollectScope::AllThread,
-            collect_type,
-            messages,
-            Some(query_source),
-            None,
-            None,
-        ))
-        .await
-    }
-
-    async fn collect_main_thread_phase(
-        &self,
-        session_id: &SessionId,
-        collect_type: CollectType,
-        messages: &[Message],
-        tool_use_context: Option<&ToolUseContext>,
-    ) -> Result<Vec<Attachment>, SessionWriteError> {
-        self.collect_phase(Self::phase_payload(
-            session_id,
-            AttachmentCollectScope::MainThread,
-            collect_type,
-            messages,
-            None,
-            tool_use_context,
-            None,
-        ))
-        .await
-    }
-
-    /// 构造一个阶段载荷：共同字段集中在这里，新增 scope 时只需补阶段 helper。
-    fn phase_payload(
-        session_id: &SessionId,
-        scope: AttachmentCollectScope,
-        collect_type: CollectType,
-        messages: &[Message],
-        query_source: Option<QuerySource>,
-        tool_use_context: Option<&ToolUseContext>,
-        user_input: Option<UserInput>,
-    ) -> AttachmentsCollectPayload {
-        let (input, ide_selection) = match user_input {
-            Some((input, ide_selection)) => (Some(input), ide_selection),
-            None => (None, None),
-        };
-        AttachmentsCollectPayload {
-            session_id: session_id.clone(),
-            scope,
-            collect_type,
+    ) -> AttachmentCollectPayload {
+        AttachmentCollectPayload {
+            session_id: input.session_id.clone(),
+            query_source: input.query_source.clone(),
+            model: input.model.clone(),
             messages: messages.to_vec(),
-            query_source,
-            tool_use_context: tool_use_context.cloned(),
-            input,
-            ide_selection,
+            cancellation: input.cancellation.clone(),
+            phase: input.phase.clone(),
             attachments: Vec::new(),
         }
     }
 
-    /// 发布一个阶段的附件收集 waterfall：订阅方以 Mapper 追加附件，终端返回累加结果。
-    /// 分发/终端错误向上传播；只有预算超时按本阶段无结果处理并留痕。
+    /// 发布一次附件收集 waterfall：订阅方以 Mapper 追加附件，终端返回累加结果。
+    /// 分发/终端错误向上传播；只有预算超时按本次无结果处理并留痕。
     async fn collect_phase(
         &self,
-        payload: AttachmentsCollectPayload,
+        payload: AttachmentCollectPayload,
     ) -> Result<Vec<Attachment>, SessionWriteError> {
         let session_id = payload.session_id.clone();
-        let scope = payload.scope;
+        let phase = payload.phase.clone();
         let collected = tokio::time::timeout(
             COLLECT_BUDGET,
             self.run
                 .context()
-                .waterfall::<AttachmentsCollectEvent, _, _>(payload, |payload| async move {
+                .waterfall::<AttachmentCollectEvent, _, _>(payload, |payload| async move {
                     Ok::<Vec<Attachment>, cordis_plugin_sdk::CallbackError>(payload.attachments)
                 }),
         )
         .await;
         match collected {
-            Ok(Ok(attachments)) => Ok(attachments),
+            Ok(Ok(attachments)) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    phase = ?phase,
+                    collected = attachments.len(),
+                    "attachment_collected"
+                );
+                Ok(attachments)
+            }
             Ok(Err(error)) => {
                 tracing::error!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    scope = ?scope,
+                    phase = ?phase,
                     error = ?error,
                     "attachment_collect_dispatch_failed"
                 );
@@ -475,7 +429,7 @@ impl ContextAttachments {
                 tracing::warn!(
                     target: LOG_TARGET,
                     session_id = %session_id,
-                    scope = ?scope,
+                    phase = ?phase,
                     budget_ms = COLLECT_BUDGET.as_millis() as u64,
                     "attachment_collection_timeout"
                 );
@@ -486,7 +440,7 @@ impl ContextAttachments {
 
     /// `session/next/closed` 订阅入口：丢弃该会话的自留项日期状态。
     pub fn on_session_closed(&self, session_id: &SessionId) {
-        Self::locked(&self.last_dates).remove(session_id);
+        Self::locked(date_state()).remove(session_id);
     }
 
     /// token 服务缺席或计量失败：静态段限流跳过，本次收集的静态段全部保留。
@@ -570,7 +524,7 @@ impl ContextAttachments {
             .map(|(_, serializer)| Arc::clone(serializer))
     }
 
-    /// 逐条序列化附件，每条附件产出一条消息；序列化失败的附件记 warn 后跳过，
+    /// 逐条序列化附件，每条附件产出一条消息；序列化失败的附件告警后跳过，
     /// 不影响其余附件。
     fn messages_of(&self, attachments: &[Attachment]) -> Vec<Message> {
         self.messages_of_with_date(attachments).0
@@ -620,6 +574,28 @@ impl AttachmentSerializeService for ContextAttachments {
 }
 
 impl ContextAttachmentsApi for ContextAttachments {
+    /// 按 `phase` 分发一次收集，返回注入决策后的附件：只供请求组装前置，不写会话。
+    /// 分发失败或超时按无结果处理（fail-open），请求照常组装。
+    fn collect_attachments<'a>(
+        &'a self,
+        payload: AttachmentCollectPayload,
+    ) -> BoxFuture<'a, Vec<Attachment>> {
+        Box::pin(async move {
+            let session_id = payload.session_id.clone();
+            let model = payload.model.clone();
+            let attachments = self.collect_phase(payload).await.unwrap_or_else(|error| {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "attachment_collect_fallback"
+                );
+                Vec::new()
+            });
+            self.decide_injection(&session_id, &model, attachments)
+        })
+    }
+
     /// 每条附件产出一条附件消息（对应 `createAttachmentMessage`）：优先用按类型登记的序列化服务；
     /// 未登记类型且负载是字符串时走兜底构造（自留项等文本附件依赖此路径），其余情况报
     /// `SerializationFailed`。

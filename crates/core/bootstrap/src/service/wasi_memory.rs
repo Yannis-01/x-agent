@@ -224,8 +224,15 @@ impl LocalService {
                 )
                 .await;
         }
-        self.serve_with_model_inner(provider, LoopbackModelService::is_active, gateway, stop)
-            .await
+        let model_route = crate::model_inference::bound_loopback_provider(&provider);
+        self.serve_with_model_inner(
+            provider,
+            LoopbackModelService::is_active,
+            Some(model_route),
+            gateway,
+            stop,
+        )
+        .await
     }
 }
 

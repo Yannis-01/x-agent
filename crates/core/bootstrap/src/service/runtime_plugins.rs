@@ -12,6 +12,7 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
+use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
@@ -24,6 +25,7 @@ use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
+use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -65,6 +67,8 @@ use context_management_contracts::session_management::service::compact::{
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use fs_contracts::services::FileSystemService;
+use mcp_contracts::McpService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
@@ -162,6 +166,30 @@ pub(super) async fn mount(
     .await?;
     state.tool_assembly = Some(assembly);
     state.subprocess_host = Some(subprocess_host);
+    // MCP 客户端把服务器的工具登记到工具运行时，所以放在运行时之后挂载。项目级
+    // 配置和子进程的工作目录与其他工具的工作目录一致。stdio 服务器由装配层启动：
+    // 工具与扩展域的插件不直接创建进程，可执行文件交给子进程执行器解析。
+    // 它还要先于扩展上下文插件上线：上下文里的 MCP 服务器清单在激活时取得
+    // MCP 服务的句柄。
+    let subprocess = runtime
+        .service::<subprocess_contracts::SubprocessExecutorService>()
+        .map_err(io::Error::other)?;
+    let mcp_config = McpConfig::new(
+        &tool_cwd,
+        Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
+    )
+    .with_tool_scope(
+        state
+            .tool_runtime
+            .as_ref()
+            .expect("tool runtime")
+            .authority
+            .root_scope(),
+    );
+    let mcp = runtime
+        .mount_service::<_, McpService>(McpPlugin, mcp_config)
+        .await?;
+    state.bind_mcp(mcp);
     let mut config = config_from_process(crate::PRODUCT_VERSION);
     config.provider = feature_flags.provider;
     config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
@@ -443,10 +471,48 @@ pub(super) async fn mount_agent_runtime(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
     state: &mut ServerState,
+    data_dir: &Path,
 ) -> io::Result<()> {
     let service = mount_v2(runtime, tool_runtime).await?;
     state.bind_agent_runtime(service);
-    mount_session_controller(runtime).await
+    mount_session_controller(runtime).await?;
+    mount_agent_coordination(runtime, tool_runtime, data_dir).await
+}
+
+/// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
+/// 真实会话里的工具阶段才能派发子代理与派生团队成员。
+///
+/// 依赖工具运行时、对话运行时、会话与会话元数据、子代理定义目录、文件与存储服务：这些都是
+/// `mount`/`mount_context`/`mount_v2` 已发布的服务槽。没有工作区绑定（`FileSystemService` 缺席）
+/// 或工具运行时缺席时只记一条 WARN 并跳过——团队档案要落盘，缺文件服务时插件本就不该挂载。
+/// 已在册时直接返回：对话运行时因模型服务重新发布而再次挂载时，依赖它的本插件已按代次重启。
+async fn mount_agent_coordination(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let Some(tools) = tool_runtime else {
+        tracing::warn!("tool runtime is absent; agent coordination is not mounted");
+        return Ok(());
+    };
+    if runtime.context().get::<AgentCoordinationService>().is_ok() {
+        return Ok(());
+    }
+    if runtime.service::<FileSystemService>().is_err() {
+        tracing::warn!("the file system service is absent; agent coordination is not mounted");
+        return Ok(());
+    }
+    runtime
+        .mount_service::<_, AgentCoordinationService>(
+            codeagent_plugin_agent_coordination::AgentCoordinationPlugin,
+            codeagent_plugin_agent_coordination::AgentCoordinationConfig {
+                tool_authority: tools.authority.clone(),
+                teams_root: data_dir.join(".cac").join("teams"),
+                gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {
@@ -498,6 +564,8 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
+    runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
     // 必须先于它们卸载。
     if let Some(assembly) = state.skill_command_assembly.take() {

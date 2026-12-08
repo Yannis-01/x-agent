@@ -2,8 +2,8 @@
 
 use super::{DispatchRuntime, Renewal, TurnRunOutcome, TurnRunner, TurnRunnerError};
 use crate::{
-    ServerState, memory_ranker::MemoryRanker, scheduler::model_observation::TextObservation,
-    turn_runner::selected_store,
+    ServerState, memory_ranker::MemoryRanker, model_inference::BoundTurnRuntime,
+    scheduler::model_observation::TextObservation, turn_runner::selected_store,
 };
 use codeagent_plugin_agent_runtime::v1::agent_loop::{
     CheckpointSealKey, KernelContext, KernelLimits, KernelModelProvider, KernelTextGateway,
@@ -20,6 +20,7 @@ pub(in crate::scheduler) struct StaticDispatch<'a, P, G> {
     pub(in crate::scheduler) checkpoint_key: Option<&'a CheckpointSealKey>,
     pub(in crate::scheduler) memory_retrieval_enabled: bool,
     pub(in crate::scheduler) memory_ranker: Option<MemoryRanker>,
+    pub(in crate::scheduler) model_runtime: Option<&'a BoundTurnRuntime<'a>>,
 }
 
 impl<P: KernelModelProvider, G: KernelTextGateway> StaticDispatch<'_, P, G> {
@@ -35,6 +36,9 @@ impl<P: KernelModelProvider, G: KernelTextGateway> StaticDispatch<'_, P, G> {
         let mut runner = state.turn_runner(self.provider, self.gateway)?;
         if let Some(observer) = self.observer {
             runner = runner.with_model_observer(observer);
+        }
+        if let Some(runtime) = self.model_runtime {
+            runner = runner.with_model_runtime(runtime);
         }
         if let Some(key) = self.checkpoint_key {
             runner = runner.with_checkpoint_key(key);
