@@ -62,12 +62,10 @@ async fn start_registers_running_job_and_emits_started() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].status, JobStatus::Running);
     assert_eq!(jobs[0].id, id);
-    assert!(
-        jobs[0]
-            .output_file
-            .as_ref()
-            .is_some_and(|path| path.is_file())
-    );
+    assert!(jobs[0]
+        .output_file
+        .as_ref()
+        .is_some_and(|path| path.is_file()));
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, JobEventType::Started);
@@ -151,12 +149,10 @@ async fn append_writes_output_and_enforces_limit() {
             },
         )
         .unwrap();
-    assert!(
-        result
-            .output
-            .windows(TRUNCATION_NOTICE.len())
-            .any(|window| window == TRUNCATION_NOTICE)
-    );
+    assert!(result
+        .output
+        .windows(TRUNCATION_NOTICE.len())
+        .any(|window| window == TRUNCATION_NOTICE));
 }
 
 #[tokio::test]
@@ -185,6 +181,112 @@ async fn cancel_closure_stops_and_marks_cancelled() {
     assert_eq!(notification.properties["cancelled"], true);
     let again = registry.stop(&id, StopCause::User).unwrap();
     assert!(matches!(again, StopResult::AlreadyTerminal(_)));
+}
+
+#[tokio::test]
+async fn start_is_rejected_after_shutdown() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    registry.shutdown();
+    let error = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap_err();
+    assert!(matches!(error, JobsError::Unavailable));
+    assert!(registry.list(&SessionId::new("session-1")).is_empty());
+    assert!(registry
+        .list_recovery_candidates(&SessionId::new("session-1"))
+        .is_empty());
+}
+
+#[tokio::test]
+async fn failed_launch_withdraws_the_record_and_the_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let error = registry
+        .start(
+            spec("session-1", Termination::Unsupported),
+            Box::new(|_| Err(JobsError::OutputUnavailable)),
+        )
+        .unwrap_err();
+    assert!(matches!(error, JobsError::OutputUnavailable));
+    assert!(registry.list(&SessionId::new("session-1")).is_empty());
+    assert!(registry
+        .list_recovery_candidates(&SessionId::new("session-1"))
+        .is_empty());
+}
+
+#[tokio::test]
+async fn cancel_immediately_after_start_does_not_leave_a_crash_archive() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut job = spec("session-1", Termination::CancelClosure);
+    job.cancel = Some(Arc::new(|_| {}));
+    let id = registry.start(job, noop_launch()).unwrap();
+    // 运行中的任务不是恢复候选；取消后归档同样撤销，不会留下进程崩溃记录。
+    assert!(registry
+        .list_recovery_candidates(&SessionId::new("session-1"))
+        .is_empty());
+    registry.stop(&id, StopCause::User).unwrap();
+    assert!(registry
+        .list_recovery_candidates(&SessionId::new("session-1"))
+        .is_empty());
+}
+
+#[tokio::test]
+async fn running_job_is_not_a_recovery_candidate_and_recovery_keeps_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let id = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap();
+    assert!(registry
+        .list_recovery_candidates(&SessionId::new("session-1"))
+        .is_empty());
+    let report = registry
+        .execute_recovery(&SessionId::new("session-1"), vec![id.clone()])
+        .unwrap();
+    assert!(report.attempts.is_empty());
+    assert_eq!(report.rejected, vec![id.as_str().to_owned()]);
+    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Running);
+}
+
+#[tokio::test]
+async fn cleanup_session_removes_the_output_file_of_a_terminal_job() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let id = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap();
+    let output_file = registry.get(&id).unwrap().output_file.unwrap();
+    registry.append(&id, b"hello").unwrap();
+    registry.finish(&id, Terminal::Completed, None);
+    registry.cleanup_session(&SessionId::new("session-1"));
+    assert!(registry.get(&id).is_none());
+    assert!(!output_file.is_file());
+}
+
+#[tokio::test]
+async fn subagent_idle_notification_carries_an_empty_task_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut job = spec("session-1", Termination::CancelClosure);
+    job.counts_as_subagent = true;
+    job.cancel = Some(Arc::new(|_| {}));
+    let id = registry.start(job, noop_launch()).unwrap();
+    registry.finish(&id, Terminal::Completed, None);
+    let events = events.lock().unwrap();
+    let idle = events
+        .iter()
+        .filter(|event| event.event_type == JobEventType::Notification)
+        .find(|event| event.properties["kind"] == "subagent_idle")
+        .unwrap();
+    assert_eq!(idle.task_id.as_str(), "");
 }
 
 #[tokio::test]
@@ -232,11 +334,9 @@ async fn recovery_lists_archives_left_by_a_crash_and_rebuilds_them_on_demand() {
     let restored = registry.get(&id).unwrap();
     assert_eq!(restored.status, JobStatus::Failed);
     // 重建后归档撤销，同一候选不会被列出第二次。
-    assert!(
-        registry
-            .list_recovery_candidates(&SessionId::new("session-1"))
-            .is_empty()
-    );
+    assert!(registry
+        .list_recovery_candidates(&SessionId::new("session-1"))
+        .is_empty());
 }
 
 #[tokio::test]

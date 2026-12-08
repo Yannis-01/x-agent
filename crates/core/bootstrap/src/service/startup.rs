@@ -952,7 +952,10 @@ pub async fn mount_sse_event_bus(
         Arc::clone(&sessions),
     ));
     mappings.extend(question_event_mappings(Arc::new(store.clone())));
-    mappings.extend(task_event_mappings(Arc::new(store.clone())));
+    mappings.extend(task_event_mappings(
+        Arc::new(store.clone()),
+        Arc::clone(&sessions),
+    ));
     mappings.extend(context_event_mappings(Arc::new(store.clone()), sessions));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
@@ -1197,14 +1200,19 @@ fn permission_event_mappings(
 /// `task.subagent_idle` 按会话路由。
 ///
 /// 任务状态只存在于进程内的注册表，事件直接来自后台任务插件，不经过会话存储；
-/// 这里只用会话目录决定通知范围。
-fn task_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
+/// 这里只用会话目录决定通知范围。目录先查会话存储，再查仅在会话服务中登记的会话，
+/// 两者都没有时才进入全局流。
+fn task_event_mappings(
+    store: Arc<SqliteStore>,
+    sessions: Arc<ServiceSessions>,
+) -> Vec<ErasedMapping> {
     use codeagent_plugin_task_jobs::plugin::jobs::{
         TaskNotification, TaskProgress, TaskStarted, TaskSubagentIdle,
     };
     fn notification<E>(
         event_type: &'static str,
         store: &SqliteStore,
+        sessions: &ServiceSessions,
         session_id: String,
         parent_session_id: Option<String>,
         payload: serde_json::Value,
@@ -1212,12 +1220,20 @@ fn task_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     where
         E: cordis_rs::Event<Output = ()>,
     {
-        let scope = match store.session_directory(&session_id) {
-            Ok(Some(directory)) => NotificationScope::Session {
+        let scope = match store
+            .session_directory(&session_id)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                sessions
+                    .get(&session_id)
+                    .map(|session| session.cwd.to_string_lossy().into_owned())
+            }) {
+            Some(directory) => NotificationScope::Session {
                 session_id,
                 directory: Some(directory),
             },
-            _ => NotificationScope::Global,
+            None => NotificationScope::Global,
         };
         Some(Notification {
             event_type,
@@ -1228,10 +1244,12 @@ fn task_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     }
     let started = {
         let store = store.clone();
+        let sessions = Arc::clone(&sessions);
         EventMapping::<TaskStarted>::new("task_started", None, move |properties| {
             notification::<TaskStarted>(
                 "task.started",
                 &store,
+                &sessions,
                 properties.session_id.clone(),
                 None,
                 serde_json::to_value(properties).ok()?,
@@ -1241,10 +1259,12 @@ fn task_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     };
     let progress = {
         let store = store.clone();
+        let sessions = Arc::clone(&sessions);
         EventMapping::<TaskProgress>::new("task_progress", None, move |properties| {
             notification::<TaskProgress>(
                 "task.progress",
                 &store,
+                &sessions,
                 properties.session_id.clone(),
                 None,
                 serde_json::to_value(properties).ok()?,
@@ -1254,10 +1274,12 @@ fn task_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     };
     let completed = {
         let store = store.clone();
+        let sessions = Arc::clone(&sessions);
         EventMapping::<TaskNotification>::new("task_notification", None, move |properties| {
             notification::<TaskNotification>(
                 "task.notification",
                 &store,
+                &sessions,
                 properties.session_id.clone(),
                 None,
                 serde_json::to_value(properties).ok()?,
@@ -1267,10 +1289,12 @@ fn task_event_mappings(store: Arc<SqliteStore>) -> Vec<ErasedMapping> {
     };
     let idle = {
         let store = store.clone();
+        let sessions = Arc::clone(&sessions);
         EventMapping::<TaskSubagentIdle>::new("task_subagent_idle", None, move |properties| {
             notification::<TaskSubagentIdle>(
                 "task.subagent_idle",
                 &store,
+                &sessions,
                 properties.session_id.clone(),
                 properties.parent_session_id.clone(),
                 serde_json::to_value(properties).ok()?,

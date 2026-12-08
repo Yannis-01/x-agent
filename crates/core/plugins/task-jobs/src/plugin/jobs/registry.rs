@@ -9,7 +9,10 @@ use super::{
 use core_contracts::{CancellationToken, SessionId};
 use std::{
     collections::HashMap,
-    sync::{Arc, Mutex, atomic::Ordering},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use task_jobs_contracts::TaskJobs as _;
@@ -33,6 +36,8 @@ pub(super) struct Shared {
     events: task_jobs_contracts::JobEvents,
     subagent_counts: Mutex<HashMap<SessionId, usize>>,
     archive: Archive,
+    /// 退役后关闭准入：旧服务副本不能再启动任务。
+    accepting: AtomicBool,
 }
 
 #[derive(Default)]
@@ -42,16 +47,15 @@ struct Jobs {
 }
 
 impl Jobs {
-    fn remove(&mut self, id: &JobId) {
-        let Some(record) = self.by_id.remove(id) else {
-            return;
-        };
+    fn remove(&mut self, id: &JobId) -> Option<Arc<JobRecord>> {
+        let record = self.by_id.remove(id)?;
         if let Some(ids) = self.by_owner.get_mut(&record.spec().owner) {
             ids.retain(|candidate| candidate != id);
             if ids.is_empty() {
                 self.by_owner.remove(&record.spec().owner);
             }
         }
+        Some(record)
     }
 }
 
@@ -68,6 +72,7 @@ impl TaskJobsRegistry {
                 events,
                 subagent_counts: Mutex::new(HashMap::new()),
                 archive: Archive::new(archive_root),
+                accepting: AtomicBool::new(true),
             }),
         }
     }
@@ -79,16 +84,22 @@ impl TaskJobsRegistry {
 
     /// 插件退役或宿主关停时终止全部任务并清空登记。
     pub fn shutdown(&self) {
+        // 准入与快照在同一临界区内完成：之后到达的 start 被拒绝，不会落入未被停止的区间。
         let ids: Vec<JobId> = {
-            let jobs = self
+            let mut jobs = self
                 .state
                 .jobs
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
-            jobs.by_id
-                .values()
-                .filter(|record| !record.status().is_terminal())
-                .map(|record| record.id().clone())
+            self.state.accepting.store(false, Ordering::Release);
+            std::mem::take(&mut jobs.by_owner)
+                .into_values()
+                .flatten()
+                .filter(|id| {
+                    jobs.by_id
+                        .get(id)
+                        .is_some_and(|record| !record.status().is_terminal())
+                })
                 .collect()
         };
         for id in ids {
@@ -146,8 +157,19 @@ impl TaskJobsRegistry {
             .unwrap_or(0);
         let grace = self.state.config.recovery_grace_period.as_millis() as i64;
         let mut candidates = Vec::new();
+        // 仍在运行的任务不是恢复候选：它们的归档只是登记时写入的运行记录。
+        let active: std::collections::HashSet<JobId> = self
+            .state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .by_id
+            .values()
+            .filter(|record| !record.status().is_terminal())
+            .map(|record| record.id().clone())
+            .collect();
         for entry in self.state.archive.load_all() {
-            if entry.owner != owner.as_str() {
+            if entry.owner != owner.as_str() || active.contains(&entry.id) {
                 continue;
             }
             if now.saturating_sub(entry.started_at) > grace {
@@ -325,12 +347,13 @@ impl Shared {
         true
     }
 
+    /// 发布子代理空闲通知。宿主以空任务编号识别空闲事件，与 settle 里的普通通知区分。
     fn notify_idle(&self, record: &JobRecord) {
         (self.events)(JobEvent {
             event_type: JobEventType::Notification,
             session_id: record.spec().owner.clone(),
             parent_session_id: record.spec().parent_session_id.clone(),
-            task_id: record.id().clone(),
+            task_id: JobId::new(""),
             properties: serde_json::json!({
                 "kind": "subagent_idle",
                 "runningSubagents": 0,
@@ -451,6 +474,9 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             .jobs
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        if !self.state.accepting.load(Ordering::Acquire) {
+            return Err(JobsError::Unavailable);
+        }
         if Self::live_count(&jobs, &spec.owner) >= self.state.config.max_running_per_session {
             return Err(JobsError::QuotaExceeded);
         }
@@ -474,8 +500,17 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                     .insert(handle);
             })
         };
+        // 归档先于发布：取消若在 launch 之后立即到达，settle 才能撤销这份归档，
+        // 不会把已取消的任务留作进程崩溃候选。
+        self.state.archive.write(&archive_entry(&record, None));
+        jobs.by_id.insert(id.clone(), record.clone());
+        jobs.by_owner
+            .entry(record.spec().owner.clone())
+            .or_default()
+            .push(id.clone());
+        drop(jobs);
         let cancellation = CancellationToken::new();
-        launch(LaunchContext {
+        if let Err(error) = launch(LaunchContext {
             output_path: record
                 .output
                 .lock()
@@ -484,14 +519,19 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .map(|file| file.path().to_path_buf()),
             cancellation: cancellation.clone(),
             process: registration,
-        })?;
-        jobs.by_id.insert(id.clone(), record.clone());
-        jobs.by_owner
-            .entry(record.spec().owner.clone())
-            .or_default()
-            .push(id.clone());
-        drop(jobs);
-        self.state.archive.write(&archive_entry(&record, None));
+        }) {
+            // 启动失败：撤销发布，释放等待方；记录不再对外可见。
+            let mut jobs = self
+                .state
+                .jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            jobs.remove(&id);
+            drop(jobs);
+            record.settle(JobStatus::Terminated, None);
+            self.state.archive.remove(&id);
+            return Err(error);
+        }
         if record.spec().counts_as_subagent {
             *self
                 .state
@@ -683,6 +723,8 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                     let grace = self.state.config.termination_grace;
                     tokio::spawn(async move {
                         if handle.terminate().await.is_err() {
+                            // 终止没有发起成功：撤销停止请求，后续 stop 可以重试。
+                            stopping.abort_stop();
                             return;
                         }
                         let _ = tokio::time::timeout(grace, await_settled(&stopping)).await;
@@ -762,12 +804,33 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             .unwrap_or_else(|error| error.into_inner())
             .by_owner
             .remove(owner);
+        let mut removed = Vec::with_capacity(ids.len());
         for id in ids {
-            self.state
+            if let Some(record) = self
+                .state
                 .jobs
                 .lock()
                 .unwrap_or_else(|error| error.into_inner())
-                .remove(&id);
+                .remove(&id)
+            {
+                removed.push(record);
+            }
+        }
+        // 会话结束后不再有读取方：回收已结算任务的输出文件，避免跨会话累积占用磁盘。
+        // 刚被请求停止的任务由其结算路径收尾；这里的删除只针对已经到达终态的记录。
+        for record in removed {
+            if !record.status().is_terminal() {
+                continue;
+            }
+            let path = record
+                .output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(|file| file.path().to_path_buf());
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
 
@@ -829,6 +892,16 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .jobs
                 .lock()
                 .unwrap_or_else(|error| error.into_inner());
+            // 扫描与提交之间任务可能已被重新登记；活动记录优先，不用失败记录覆盖它。
+            if jobs
+                .by_id
+                .get(&id)
+                .is_some_and(|record| !record.status().is_terminal())
+            {
+                drop(jobs);
+                report.rejected.push(id.as_str().to_owned());
+                continue;
+            }
             jobs.by_id.insert(id.clone(), record.clone());
             jobs.by_owner
                 .entry(owner.clone())

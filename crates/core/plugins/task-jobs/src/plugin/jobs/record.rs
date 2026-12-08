@@ -3,8 +3,8 @@
 use core_contracts::SessionId;
 use std::{
     sync::{
-        Arc, Mutex,
         atomic::{AtomicBool, AtomicI64, Ordering},
+        Arc, Mutex,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
@@ -211,6 +211,15 @@ impl JobRecord {
     /// 请求停止：返回 true 表示本次调用负责发起终止。
     pub(super) fn request_stop(&self) -> bool {
         !self.stop_requested.swap(true, Ordering::AcqRel)
+    }
+
+    /// 终止未能发起（例如进程句柄已失效）：撤销停止请求，让后续调用可以重试。
+    /// 已结算的记录不回退。
+    pub(super) fn abort_stop(&self) {
+        if self.settled.load(Ordering::Acquire) {
+            return;
+        }
+        self.stop_requested.store(false, Ordering::Release);
     }
 
     /// 是否已请求停止但尚未结算。
