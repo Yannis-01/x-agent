@@ -270,6 +270,7 @@ async fn execute(
         env: options.env.clone(),
         timeout: Some(Duration::from_millis(timeout)),
         output_limit_bytes: options.output_limit_bytes.get(),
+        output_file: None,
         cancellation: stop.clone(),
     });
     tokio::pin!(result);

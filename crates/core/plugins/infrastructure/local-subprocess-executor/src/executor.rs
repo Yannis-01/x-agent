@@ -369,6 +369,17 @@ impl LocalSubprocessExecutor {
             }
             command.stdout(writer).stderr(stderr_writer);
             stdout_reader = Some((reader, limit));
+        } else if let Some(path) = file_output(&stdout) {
+            // Direct-to-file output: the child owns the write end, so no
+            // parent reader or capture task exists for this stream.
+            let file = open_output_file(path)?;
+            let clone = file.try_clone().map_err(|error| SubprocessError::Spawn {
+                detail: format!("output file clone: {error}"),
+            })?;
+            command.stdout(file);
+            if merge_output {
+                command.stderr(clone);
+            }
         } else {
             if let Some(limit) = stdout_limit {
                 let (reader, writer) = pipe::output().map_err(|error| SubprocessError::Spawn {
@@ -515,9 +526,40 @@ impl LocalSubprocessExecutor {
 
 fn capture_limit(mode: &SubprocessOutputMode) -> Option<usize> {
     match mode {
-        SubprocessOutputMode::Inherit => None,
+        SubprocessOutputMode::Inherit | SubprocessOutputMode::File { .. } => None,
         SubprocessOutputMode::Capture { max_bytes } => Some(*max_bytes),
     }
+}
+
+/// The file both streams share when the request asks for direct-to-file output.
+///
+/// Validation already guarantees the only supported shapes: stdout is a file,
+/// and stderr is either merged into it or captured/inherited on its own.
+fn file_output(stdout: &SubprocessOutputMode) -> Option<&std::path::Path> {
+    match stdout {
+        SubprocessOutputMode::File { path } => Some(path.as_path()),
+        _ => None,
+    }
+}
+
+fn open_output_file(path: &std::path::Path) -> Result<std::fs::File, SubprocessError> {
+    // Open for ordinary writes and position at the end, rather than using
+    // `append(true)`: on Windows that maps to FILE_APPEND_DATA, which some
+    // child runtimes (notably MSYS-based shells) reject as a standard handle.
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .map_err(|error| SubprocessError::Spawn {
+            detail: format!("output file {}: {error}", path.display()),
+        })?;
+    use std::io::Seek;
+    file.seek(std::io::SeekFrom::End(0))
+        .map_err(|error| SubprocessError::Spawn {
+            detail: format!("output file {}: {error}", path.display()),
+        })?;
+    Ok(file)
 }
 
 fn remove_environment_key(environment: &mut SubprocessEnvironment, key: &OsStr) {

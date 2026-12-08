@@ -25,7 +25,16 @@ pub enum SubprocessStdin {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SubprocessOutputMode {
     Inherit,
-    Capture { max_bytes: usize },
+    /// Retain the tail in memory, bounded by `max_bytes`.
+    Capture {
+        max_bytes: usize,
+    },
+    /// Append the stream straight to a file on disk. Bytes never pass through
+    /// the parent, so an unbounded producer cannot grow host memory; the
+    /// resulting `CapturedStream` is empty and reports no byte total.
+    File {
+        path: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug)]
@@ -68,11 +77,29 @@ impl SubprocessSpec {
             return Err(SubprocessError::Cancelled);
         }
         for mode in [&self.stdout, &self.stderr] {
-            if matches!(mode, SubprocessOutputMode::Capture { max_bytes: 0 }) {
-                return Err(SubprocessError::InvalidSpec {
-                    detail: "capture limits must be positive".into(),
-                });
+            match mode {
+                SubprocessOutputMode::Capture { max_bytes: 0 } => {
+                    return Err(SubprocessError::InvalidSpec {
+                        detail: "capture limits must be positive".into(),
+                    });
+                }
+                SubprocessOutputMode::File { path } if !path.is_absolute() => {
+                    return Err(SubprocessError::InvalidSpec {
+                        detail: "output file paths must be absolute".into(),
+                    });
+                }
+                _ => {}
             }
+        }
+        // A file on stderr alone has no supported wiring: stderr is either
+        // merged into the stdout file or captured/inherited on its own.
+        if matches!(self.stderr, SubprocessOutputMode::File { .. })
+            && (!self.merge_output || !matches!(self.stdout, SubprocessOutputMode::File { .. }))
+        {
+            return Err(SubprocessError::InvalidSpec {
+                detail: "a stderr output file requires stdout to be a file with merged output"
+                    .into(),
+            });
         }
         Ok(())
     }
