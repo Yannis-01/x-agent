@@ -81,7 +81,7 @@ struct VolatileCache {
 struct SessionCache {
     normal: Option<NormalCache>,
     volatile: Option<VolatileCache>,
-    /// 轮次代次：`turn.start` 递增，易失段在下一个代次重算。
+    /// 轮次代次：`loop-stage` 的 `TurnStart` 递增，易失段在下一个代次重算。
     generation: u64,
 }
 
@@ -301,7 +301,8 @@ impl ContextPrompt {
         self.reset_session(session_id);
     }
 
-    /// `turn.start` 订阅入口：推进轮次代次，易失段在下次组装时重算（AR-PS-09）。
+    /// `loop-stage` 的 `TurnStart` 订阅入口：推进轮次代次，易失段在下次组装时重算
+    /// （AR-PS-09）。
     pub fn on_turn_start(&self, session_id: &SessionId) {
         let mut sessions = Self::locked(&self.sessions);
         sessions.entry(session_id.clone()).or_default().generation += 1;

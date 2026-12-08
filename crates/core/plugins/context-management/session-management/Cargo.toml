@@ -46,6 +46,9 @@
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
 
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
+
 [ "dependencies"."futures-core" ]
 "version" = "0.3"
 
@@ -174,9 +177,6 @@
 "workspace" = true
 
 [ "dependencies"."model-access-contracts" ]
-"workspace" = true
-
-[ "dependencies"."model-selection-contracts" ]
 "workspace" = true
 
 [ "dependencies"."model-selection-storage" ]
