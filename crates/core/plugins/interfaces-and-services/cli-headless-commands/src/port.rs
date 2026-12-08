@@ -3,8 +3,18 @@ use cordis_plugin_sdk::Service;
 use std::{future::Future, io, pin::Pin, sync::Arc};
 
 /// One headless run, after its options were checked.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HeadlessRequest {
+    /// Execution ownership; independent execution is the default.
+    #[serde(default)]
+    pub execution_mode: ExecutionMode,
+    /// Explicit loopback service URL; it implies shared execution.
+    #[serde(default)]
+    pub sdk_url: Option<String>,
+    /// Caller workspace; it never changes the host process's current directory.
+    #[serde(default)]
+    pub cwd: Option<std::path::PathBuf>,
     /// The text sent to the model.
     pub prompt: String,
     /// Provider and model to use; the runtime's default is used when omitted.
@@ -24,7 +34,7 @@ pub struct HeadlessRequest {
 }
 
 /// Permission modes accepted by session creation.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum PermissionMode {
     /// Automatically accept edit operations.
     AcceptEdits,
@@ -40,8 +50,28 @@ pub enum PermissionMode {
     Auto,
 }
 
+/// Selects execution ownership independently of a command's lack of UI.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutionMode {
+    /// This command owns a private runtime and private state.
+    #[default]
+    Standalone,
+    /// A shared host owns the task beyond the connection lifetime.
+    Shared,
+}
+
+/// A shared submission can be awaited without keeping a write request open.
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+pub struct HeadlessAccepted {
+    /// Session created by the authoritative session service.
+    pub session_id: String,
+    /// Submission created by the authoritative execution service.
+    pub submission_id: String,
+}
+
 /// How one headless run ended.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct HeadlessOutcome {
     /// The final model reply, when the run produced one.
     pub reply: Option<String>,
@@ -54,7 +84,7 @@ pub type HeadlessRun = Pin<Box<dyn Future<Output = io::Result<HeadlessOutcome>> 
 
 /// Runs one prompt on the host's assembled agent runtime.
 pub trait HeadlessBackend: Send + Sync + 'static {
-    /// Submit the request, wait for it to finish and stop the host afterwards.
+    /// Submit to the selected host and wait; only standalone owns host shutdown.
     fn run(&self, request: HeadlessRequest) -> HeadlessRun;
 }
 

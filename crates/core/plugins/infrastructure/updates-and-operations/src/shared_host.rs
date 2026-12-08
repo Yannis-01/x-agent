@@ -1,0 +1,231 @@
+//! Durable intent and short-lived coordination for one local shared host.
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    net::SocketAddr,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+
+const CONTROL: &str = "host-control.json";
+const LAUNCH_LOCK: &str = "service-lifecycle.lock";
+const OWNER_LOCK: &str = "service.lock";
+
+/// User intent survives process exit and is independent of connection lifetime.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostControl {
+    /// Format version, checked before any automatic launch.
+    pub format_version: u32,
+    /// Monotonic revision of the control record.
+    pub revision: u64,
+    /// False after an explicit stop, until an explicit start.
+    pub desired_running: bool,
+    /// Stable loopback endpoint, allocated on the first launch.
+    pub endpoint: Option<SocketAddr>,
+}
+
+impl Default for HostControl {
+    fn default() -> Self {
+        Self {
+            format_version: 1,
+            revision: 0,
+            desired_running: true,
+            endpoint: None,
+        }
+    }
+}
+
+/// Non-secret status; inspecting a missing directory creates no files.
+#[derive(Clone, Debug, Serialize)]
+pub struct HostStatus {
+    /// Whether the state backend currently has a live owner.
+    pub running: bool,
+    /// Last durable management intent.
+    #[serde(flatten)]
+    pub control: HostControl,
+}
+
+/// Serializes launch, explicit intent changes and endpoint allocation.
+pub struct HostOperation {
+    root: PathBuf,
+    _lock: File,
+    control: HostControl,
+}
+
+impl HostOperation {
+    /// Acquire the stable operation lock with a bounded wait.
+    pub fn acquire(root: &Path, timeout: Duration) -> io::Result<Self> {
+        let root = root.canonicalize()?;
+        let lock = regular_lock(&root.join(LAUNCH_LOCK), true)?;
+        let started = Instant::now();
+        loop {
+            match lock.try_lock() {
+                Ok(()) => break,
+                Err(fs::TryLockError::WouldBlock) if started.elapsed() < timeout => {
+                    std::thread::sleep(
+                        Duration::from_millis(20).min(timeout.saturating_sub(started.elapsed())),
+                    );
+                }
+                Err(fs::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "shared host lifecycle operation timed out",
+                    ));
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        let control = read_control(&root)?;
+        Ok(Self {
+            root,
+            _lock: lock,
+            control,
+        })
+    }
+
+    /// Current intent while holding the operation lock.
+    pub fn control(&self) -> &HostControl {
+        &self.control
+    }
+
+    /// Automatic reconnect is never allowed to undo an explicit stop.
+    pub fn require_running(&self) -> io::Result<()> {
+        if self.control.desired_running {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared host explicitly stopped; use host start",
+            ))
+        }
+    }
+
+    /// Change explicit user intent, optionally checking the previously observed revision.
+    pub fn set_running(&mut self, desired: bool, expected: Option<u64>) -> io::Result<()> {
+        if expected.is_some_and(|revision| revision != self.control.revision) {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "shared host lifecycle revision conflict",
+            ));
+        }
+        if self.control.desired_running != desired {
+            let mut next = self.control.clone();
+            next.desired_running = desired;
+            self.commit(next)?;
+        }
+        Ok(())
+    }
+
+    /// Record the first selected endpoint; subsequent launches must reuse it.
+    pub fn bind_endpoint(&mut self, address: SocketAddr) -> io::Result<()> {
+        if !address.ip().is_loopback() || address.port() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "shared host requires a concrete loopback endpoint",
+            ));
+        }
+        if let Some(current) = self.control.endpoint {
+            if current != address {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    "shared host endpoint conflict",
+                ));
+            }
+            return Ok(());
+        }
+        let mut next = self.control.clone();
+        next.endpoint = Some(address);
+        self.commit(next)
+    }
+
+    fn commit(&mut self, mut next: HostControl) -> io::Result<()> {
+        next.revision = next
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| io::Error::other("shared host revision exhausted"))?;
+        let mut file = tempfile::NamedTempFile::new_in(&self.root)?;
+        serde_json::to_writer(file.as_file_mut(), &next)?;
+        file.write_all(b"\n")?;
+        file.as_file().sync_all()?;
+        file.persist(self.root.join(CONTROL))
+            .map_err(|error| error.error)?;
+        #[cfg(unix)]
+        File::open(&self.root)?.sync_all()?;
+        self.control = next;
+        Ok(())
+    }
+}
+
+/// Read status without creating a data directory or starting a host.
+pub fn status(root: &Path) -> io::Result<HostStatus> {
+    let control = read_control(root)?;
+    let running = match regular_lock(&root.join(OWNER_LOCK), false) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(error) => return Err(error),
+        Ok(lock) => match lock.try_lock() {
+            Ok(()) => false,
+            Err(fs::TryLockError::WouldBlock) => true,
+            Err(error) => return Err(error.into()),
+        },
+    };
+    Ok(HostStatus { running, control })
+}
+
+fn read_control(root: &Path) -> io::Result<HostControl> {
+    let path = root.join(CONTROL);
+    match fs::symlink_metadata(&path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(HostControl::default()),
+        Err(error) => return Err(error),
+        Ok(meta) if !meta.is_file() || meta.len() > 8192 => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid shared host control record",
+            ));
+        }
+        _ => {}
+    }
+    let mut bytes = Vec::new();
+    File::open(path)?.take(8193).read_to_end(&mut bytes)?;
+    if bytes.len() > 8192 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "shared host control record is too large",
+        ));
+    }
+    let control: HostControl = serde_json::from_slice(&bytes).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "invalid shared host control record",
+        )
+    })?;
+    if control.format_version != 1
+        || control
+            .endpoint
+            .is_some_and(|address| !address.ip().is_loopback() || address.port() == 0)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "unsupported shared host control record",
+        ));
+    }
+    Ok(control)
+}
+
+fn regular_lock(path: &Path, create: bool) -> io::Result<File> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if !meta.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared host lock must be a regular file",
+            ));
+        }
+    }
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(create)
+        .truncate(false)
+        .open(path)
+}

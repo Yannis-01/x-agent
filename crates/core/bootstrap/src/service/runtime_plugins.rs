@@ -518,6 +518,13 @@ async fn mount_agent_coordination(
 pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     runtime
         .mount_handle(
+            PluginId::from("shared_host.headless"),
+            codeagent_plugin_cli_headless_commands::SharedHeadlessPlugin,
+            (),
+        )
+        .await?;
+    runtime
+        .mount_handle(
             PluginId::from(codeagent_plugin_session_controller::PLUGIN_ID),
             codeagent_plugin_session_controller::SessionControllerPlugin,
             (),
@@ -586,6 +593,7 @@ pub(super) async fn retire(
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
         crate::device_credentials::DeviceCredentials::NAME,
+        "shared_host.headless",
         codeagent_plugin_session_controller::PLUGIN_ID,
         AgentRuntimeService::NAME,
         MemoryService::NAME,

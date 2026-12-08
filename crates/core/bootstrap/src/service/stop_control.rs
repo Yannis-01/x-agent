@@ -18,7 +18,10 @@ pub(super) const SDK_PATH: &str = "/api/v1/server/shutdown";
 pub(crate) struct TrustedLauncher;
 
 #[derive(Clone)]
-pub(super) struct StopControl(pub(super) watch::Sender<bool>);
+pub(super) struct StopControl {
+    pub(super) signal: watch::Sender<bool>,
+    pub(super) data_dir: std::path::PathBuf,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -37,19 +40,31 @@ pub(super) async fn request(
     if !input.confirm {
         return validation_response("stopping the service requires confirmation", None);
     }
-    accept(stop)
+    accept(stop).await
 }
 
 pub(super) async fn sdk_shutdown(
     Extension(_launcher): Extension<TrustedLauncher>,
     Extension(stop): Extension<StopControl>,
 ) -> Response {
-    accept(stop)
+    accept(stop).await
 }
 
-fn accept(stop: StopControl) -> Response {
+async fn accept(stop: StopControl) -> Response {
+    let accepted = tokio::task::spawn_blocking(move || {
+        use codeagent_plugin_updates_and_operations::shared_host::HostOperation;
+        let mut operation =
+            HostOperation::acquire(&stop.data_dir, std::time::Duration::from_secs(30))?;
+        operation.set_running(false, None)?;
+        // Keep persistence and signaling in one owned operation if the caller disconnects.
+        stop.signal.send_replace(true);
+        Ok::<_, std::io::Error>(())
+    })
+    .await;
+    if !matches!(accepted, Ok(Ok(()))) {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
     // 和系统退出信号共用排空开关。202 只确认请求已接受，随后才完成最终持久化。
-    stop.0.send_replace(true);
     StatusCode::ACCEPTED.into_response()
 }
 

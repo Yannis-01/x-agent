@@ -165,6 +165,21 @@ async fn concurrent_apps_start_share_detach_and_restart() {
         .envs(user_dirs.iter().cloned());
     assert!(default_stop.status().unwrap().success());
     assert!(!read_grant(&dir).status.success());
+    assert!(
+        connect_or_start_resident_with_options(options(&dir))
+            .await
+            .is_err()
+    );
+    let started = Command::new(HOST)
+        .args(["host", "start", "--data-dir"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(
+        started.status.success(),
+        "{}",
+        String::from_utf8_lossy(&started.stderr)
+    );
     let new = connect_or_start_resident_with_options(options(&dir))
         .await
         .unwrap();
@@ -260,11 +275,20 @@ fn read_grant(data: &Path) -> std::process::Output {
 
 fn start_resident_at(data: &Path, address: &str) -> (std::process::Child, serde_json::Value) {
     use std::time::{Duration, Instant};
+    // This fixture explicitly starts an owner; automatic discovery cannot clear UserStop.
+    codeagent_plugin_updates_and_operations::shared_host::HostOperation::acquire(
+        data,
+        Duration::from_secs(5),
+    )
+    .unwrap()
+    .set_running(true, None)
+    .unwrap();
     let mut host = Command::new(HOST)
         .arg("resident-run")
         .arg("--data-dir")
         .arg(data.canonicalize().unwrap())
         .args(["--bind", address])
+        .current_dir(data)
         .stdout(Stdio::null())
         .spawn()
         .unwrap();

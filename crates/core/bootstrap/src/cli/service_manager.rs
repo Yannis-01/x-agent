@@ -120,16 +120,12 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
     let id = identity(&directory);
     let manager = Manager::native(&id)?;
     // 同一目录的安装、启动与卸载请求串行处理。锁文件不参与运行时存储。
-    let _lifecycle_lock = (action != Action::Status)
+    let mut lifecycle = (action != Action::Status)
         .then(|| {
-            let file = fs::OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(Path::new(&directory).join("service-lifecycle.lock"))?;
-            file.try_lock()?;
-            Ok::<_, io::Error>(file)
+            codeagent_plugin_updates_and_operations::shared_host::HostOperation::acquire(
+                Path::new(&directory),
+                std::time::Duration::from_secs(30),
+            )
         })
         .transpose()?;
     if action == Action::Install {
@@ -140,12 +136,33 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
                 "stop the running instance before registering this data directory",
             ));
         }
+        let operation = lifecycle
+            .as_mut()
+            .expect("installation holds the lifecycle lock");
+        let mut endpoint = match (operation.control().endpoint, bind) {
+            (Some(expected), Some(requested)) if expected != requested => {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "shared host endpoint conflicts with durable control",
+                ));
+            }
+            (Some(expected), _) => expected,
+            (None, requested) => requested
+                .unwrap_or_else(|| super::DEFAULT_BIND.parse().expect("valid default address")),
+        };
+        if !endpoint.ip().is_loopback() {
+            return Err(invalid());
+        }
+        if endpoint.port() == 0 {
+            endpoint = std::net::TcpListener::bind(endpoint)?.local_addr()?;
+        }
+        operation.bind_endpoint(endpoint)?;
         return install(
             &manager,
             &directory,
             &id,
             release_root.as_deref(),
-            bind,
+            Some(endpoint),
             deployment,
         );
     }
@@ -177,6 +194,14 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
         },
     };
     let changing = matches!(action, Action::Stop | Action::Uninstall);
+    if let Some(operation) = &mut lifecycle {
+        if action == Action::Start {
+            operation.set_running(true, None)?;
+        }
+        if changing {
+            operation.set_running(false, None)?;
+        }
+    }
     let binding = release
         .as_ref()
         .filter(|_| action != Action::Status)

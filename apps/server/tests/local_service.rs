@@ -46,6 +46,8 @@ mod profile_operator;
 mod session_recovery;
 #[path = "local_service/session_retention.rs"]
 mod session_retention;
+#[path = "local_service/shared_headless.rs"]
+mod shared_headless;
 #[path = "local_service/wasi_tool.rs"]
 mod wasi_tool;
 

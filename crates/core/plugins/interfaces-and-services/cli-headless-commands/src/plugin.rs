@@ -8,10 +8,12 @@ use cmdline_contracts::{
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, Service};
 use serde_json::json;
 
-use crate::{HeadlessBackend, HeadlessRequest, HeadlessService, PermissionMode};
+use crate::{ExecutionMode, HeadlessBackend, HeadlessRequest, HeadlessService, PermissionMode};
 
 mod factory;
+mod shared_host;
 pub use factory::{Activation, Factory};
+pub use shared_host::SharedHeadlessPlugin;
 
 const PRINT: &str = "headless.print";
 const PROMPT: &str = "prompt";
@@ -90,6 +92,14 @@ impl Plugin for HeadlessCommandGroupPlugin {
         )
         .with_positional(PROMPT, "The prompt to send", true);
         command.options = vec![
+            value(
+                "execution-mode",
+                "Execution ownership: standalone (default) or shared",
+            ),
+            value(
+                "sdk-url",
+                "Explicit shared service URL; never fall back to another service",
+            ),
             value(
                 MODEL,
                 "Model written as <provider>/<model>; the default model is used when omitted",
@@ -197,6 +207,16 @@ fn names(value: Option<&str>) -> Option<Vec<String>> {
 }
 
 fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
+    let sdk_url = text(intent, "sdk-url")?.map(str::to_owned);
+    let execution_mode = match text(intent, "execution-mode")? {
+        None if sdk_url.is_some() => ExecutionMode::Shared,
+        None | Some("standalone") if sdk_url.is_none() => ExecutionMode::Standalone,
+        Some("shared") => ExecutionMode::Shared,
+        _ => return Err(ArgumentError(
+            "--execution-mode must be standalone or shared; standalone conflicts with --sdk-url"
+                .into(),
+        )),
+    };
     let prompt = intent
         .positionals
         .get(PROMPT)
@@ -251,6 +271,12 @@ fn request(intent: &CommandIntent) -> Result<HeadlessRequest, ArgumentError> {
         (allowed, tools) => allowed.or(tools),
     };
     Ok(HeadlessRequest {
+        execution_mode,
+        sdk_url,
+        cwd: Some(
+            std::env::current_dir()
+                .map_err(|_| ArgumentError("current directory is unavailable".into()))?,
+        ),
         prompt: prompt.to_owned(),
         model,
         agent,

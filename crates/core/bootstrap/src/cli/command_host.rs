@@ -332,7 +332,19 @@ struct HeadlessRunner;
 impl HeadlessBackend for HeadlessRunner {
     fn run(&self, request: HeadlessRequest) -> HeadlessRun {
         Box::pin(async move {
-            let data_dir = super::resident_data_dir::default_data_dir()?;
+            if request.execution_mode
+                == codeagent_plugin_cli_headless_commands::ExecutionMode::Shared
+            {
+                return super::shared_headless::run(request).await;
+            }
+            let root = super::resident_data_dir::default_data_dir()?;
+            let runs = root.join("runs");
+            crate::service::create_data_dir(&runs)?;
+            // Private state never opens the shared main database or publishes discovery.
+            let data_dir = tempfile::Builder::new()
+                .prefix("headless-")
+                .tempdir_in(runs)?
+                .keep();
             let launch =
                 ServerLaunch::new(Some(data_dir), Some("127.0.0.1"), Some("0"), None, None)
                     .map_err(|error| io::Error::other(error.to_string()))?;

@@ -441,3 +441,14 @@ path = "../plugins/execution-and-scheduling/agent-coordination"
 
 [ "dependencies"."agent-coordination-contracts" ]
 workspace = true
+
+[dependencies.hyper]
+version = "1"
+features = ["client", "http1"]
+
+[dependencies.hyper-util]
+version = "0.1"
+features = ["client-legacy", "http1", "tokio"]
+
+[dependencies.http-body-util]
+version = "0.1"

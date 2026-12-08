@@ -20,7 +20,9 @@ mod checkpoint_key;
 #[path = "cli/command_host.rs"]
 mod command_host;
 #[path = "cli/headless.rs"]
-mod headless;
+pub(crate) mod headless;
+#[path = "cli/host_command.rs"]
+mod host_command;
 #[path = "cli/install_plugin.rs"]
 mod install_plugin;
 #[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
@@ -50,6 +52,8 @@ mod service_definition;
 mod service_manager;
 #[path = "cli/session_recovery.rs"]
 mod session_recovery;
+#[path = "cli/shared_headless.rs"]
+mod shared_headless;
 #[cfg(test)]
 #[path = "../tests/unit/cli/tests/wasi_cli.rs"]
 mod wasi_cli_tests;
@@ -460,6 +464,26 @@ async fn run_service(
         token,
     } = options;
     let sdk_mode = sdk.is_some();
+    let mut bind = bind;
+    if resident_mode || managed_service {
+        let status = codeagent_plugin_updates_and_operations::shared_host::status(&data_dir)?;
+        if !status.control.desired_running {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared host explicitly stopped; use host start",
+            ));
+        }
+        if let Some(expected) = status.control.endpoint {
+            if bind.port() == 0 {
+                bind = expected;
+            } else if bind != expected {
+                return Err(io::Error::new(
+                    io::ErrorKind::AddrNotAvailable,
+                    "shared host endpoint conflicts with durable control",
+                ));
+            }
+        }
+    }
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
     }
@@ -858,6 +882,9 @@ fn run_main(
     with_tui: bool,
 ) -> ExitCode {
     let args: Vec<_> = args.collect();
+    if args.first().is_some_and(|arg| arg == "host") {
+        return command_exit_code(host_command::run(&args[1..]));
+    }
     if let Some(code) = prepare_update_task(&args) {
         return ExitCode::from(code);
     }
@@ -891,6 +918,9 @@ pub(crate) async fn dispatch(
     version: &str,
 ) -> io::Result<u8> {
     let args: Vec<_> = args.into_iter().collect();
+    if args.first().is_some_and(|arg| arg == "host") {
+        return host_command::run(&args[1..]);
+    }
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);
     }

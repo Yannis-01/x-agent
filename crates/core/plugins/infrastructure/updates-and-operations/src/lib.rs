@@ -11,4 +11,5 @@ pub use plugin::{Activation, Factory};
 
 pub mod release_install;
 mod release_version;
+pub mod shared_host;
 pub use release_version::valid_release_version;

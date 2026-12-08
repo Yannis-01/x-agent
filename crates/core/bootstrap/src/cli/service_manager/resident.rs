@@ -1,5 +1,6 @@
 use super::{Action, Manager, instance_lock_held, native_command, native_query, receipt::Receipt};
 use crate::cli::{resident, resident_data_dir};
+use codeagent_plugin_updates_and_operations::shared_host::HostOperation;
 #[cfg(not(windows))]
 use std::process::{Child, Command, Stdio};
 use std::{
@@ -67,8 +68,41 @@ impl Drop for Connection {
 
 fn run_to(
     command: &OsStr,
+    args: impl Iterator<Item = OsString>,
+    output: &mut dyn Write,
+) -> io::Result<()> {
+    run_to_with_intent(command, args, output, None)
+}
+
+pub(in super::super) fn manage(dir: &Path, start: bool, expected: Option<u64>) -> io::Result<()> {
+    let mut reply = zeroize::Zeroizing::new(Vec::new());
+    run_to_with_intent(
+        OsStr::new(if start {
+            "resident-connect"
+        } else {
+            "resident-stop"
+        }),
+        [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
+        &mut *reply,
+        Some((start, expected)),
+    )?;
+    if start {
+        let response: serde_json::Value = serde_json::from_slice(&reply)?;
+        if response.get("protocol").and_then(|value| value.as_u64()) != Some(1) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "shared host did not become ready",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn run_to_with_intent(
+    command: &OsStr,
     mut args: impl Iterator<Item = OsString>,
     output: &mut dyn Write,
+    intent: Option<(bool, Option<u64>)>,
 ) -> io::Result<()> {
     let stopping = command == "resident-stop";
     let dir = match args.next() {
@@ -115,25 +149,29 @@ fn run_to(
     if Receipt::new(&dir).load()?.is_none() {
         resident::validate_private_directory(&dir)?;
     }
-    let lock = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join("service-lifecycle.lock"))?;
-    if ensure {
-        loop {
-            if started.elapsed() >= startup_timeout {
-                return timeout_reply(output);
-            }
-            match lock.try_lock() {
-                Ok(()) => break,
-                Err(fs::TryLockError::WouldBlock) => wait_for_retry(started, startup_timeout),
-                Err(error) => return Err(error.into()),
-            }
+    let mut operation = match HostOperation::acquire(&dir, startup_timeout) {
+        Err(error) if ensure && error.kind() == io::ErrorKind::TimedOut => {
+            return timeout_reply(output);
         }
-    } else {
-        lock.lock()?;
+        result => result?,
+    };
+    let resuming = intent.is_some_and(|(start, _)| start) && !operation.control().desired_running;
+    if let Some((desired, expected)) = intent {
+        operation.set_running(desired, expected)?;
+    }
+    if resuming {
+        while instance_lock_held(&dir)? {
+            if started.elapsed() >= startup_timeout {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "the previous host is still draining",
+                ));
+            }
+            wait_for_retry(started, startup_timeout);
+        }
+    }
+    if ensure {
+        operation.require_running()?;
     }
     let registered = Receipt::new(&dir).load()?;
     let managed = registered.is_some();
@@ -144,10 +182,32 @@ fn run_to(
     } else {
         None
     };
-    if stopping && managed {
+    if stopping && managed && intent.is_none() {
         return Err(io::Error::other(
             "use service-stop for a registered service",
         ));
+    }
+    if stopping {
+        operation.set_running(false, None)?;
+    }
+    if stopping && managed {
+        manager.expect("registered manager").apply(
+            Action::Stop,
+            None,
+            &native_command,
+            &native_query,
+        )?;
+        let deadline = Instant::now() + Duration::from_secs(90);
+        while instance_lock_held(&dir)? {
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "shared host is still draining",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Ok(());
     }
     let mut child = None;
     if (ensure || stopping) && !instance_lock_held(&dir)? {
@@ -161,7 +221,16 @@ fn run_to(
             manager.apply(Action::Start, None, &native_command, &native_query)?;
         } else {
             resident::provision(&dir)?;
-            child = Some(spawn(&dir)?);
+            let address = match operation.control().endpoint {
+                Some(address) => address,
+                None => {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
+                    let address = listener.local_addr()?;
+                    operation.bind_endpoint(address)?;
+                    address
+                }
+            };
+            child = Some(spawn(&dir, address)?);
         }
     } else if let Some(manager) = manager {
         manager.apply(Action::Status, None, &native_command, &native_query)?;
@@ -212,13 +281,13 @@ fn wait_for_retry(started: Instant, timeout: Duration) {
 }
 
 #[cfg(not(windows))]
-fn spawn(dir: &std::path::Path) -> io::Result<Child> {
+fn spawn(dir: &std::path::Path, address: std::net::SocketAddr) -> io::Result<Child> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("resident-run")
         .arg("--data-dir")
         .arg(dir)
         .arg("--bind")
-        .arg("127.0.0.1:0")
+        .arg(address.to_string())
         .current_dir(dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

@@ -39,11 +39,11 @@ impl Child {
     }
 }
 
-pub(super) fn spawn(directory: &Path) -> io::Result<Child> {
+pub(super) fn spawn(directory: &Path, address: std::net::SocketAddr) -> io::Result<Child> {
     let executable = std::env::current_exe()?;
     let application = terminated(executable.as_os_str())?;
     let current_directory = terminated(directory.as_os_str())?;
-    let mut command = command_line(executable.as_os_str(), directory.as_os_str())?;
+    let mut command = command_line_for(executable.as_os_str(), directory.as_os_str(), address)?;
     let mut startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
         ..unsafe { std::mem::zeroed() }
@@ -113,11 +113,24 @@ fn quoted(value: &OsStr) -> io::Result<Vec<u16>> {
     Ok(result)
 }
 
+#[cfg(test)]
 fn command_line(executable: &OsStr, directory: &OsStr) -> io::Result<Vec<u16>> {
+    command_line_for(
+        executable,
+        directory,
+        "127.0.0.1:0".parse().expect("loopback address"),
+    )
+}
+
+fn command_line_for(
+    executable: &OsStr,
+    directory: &OsStr,
+    address: std::net::SocketAddr,
+) -> io::Result<Vec<u16>> {
     let mut command = quoted(executable)?;
     command.extend(" resident-run --data-dir ".encode_utf16());
     command.extend(quoted(directory)?);
-    command.extend(" --bind 127.0.0.1:0".encode_utf16());
+    command.extend(format!(" --bind {address}").encode_utf16());
     command.push(0);
     Ok(command)
 }

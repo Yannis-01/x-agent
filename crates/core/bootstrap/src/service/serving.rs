@@ -1334,7 +1334,10 @@ fn build_router(
         ))
         .layer(Extension(health_check))
         .layer(Extension(ShutdownSignal(signal.clone())))
-        .layer(Extension(stop_control::StopControl(shutdown.clone())))
+        .layer(Extension(stop_control::StopControl {
+            signal: shutdown.clone(),
+            data_dir: data_dir.clone(),
+        }))
         .layer(Extension(deletion_fence))
         .layer(Extension(manual_backup))
         .layer(Extension(diagnostics));

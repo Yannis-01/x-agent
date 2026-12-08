@@ -1,0 +1,201 @@
+//! A disconnected waiter must not cancel or resubmit the host-owned task.
+use super::*;
+use axum::{Json, Router, routing::post};
+use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
+use codeagent_plugin_model_providers::LoopbackModelProvider;
+use serde_json::{Value, json};
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
+use tokio::{
+    io::{AsyncBufReadExt, BufReader},
+    net::TcpListener,
+    sync::{Notify, mpsc},
+};
+
+const PATH: &str = "/api/v2/host/headless";
+
+#[tokio::test]
+async fn shared_submission_survives_waiter_disconnect_and_remains_queryable() {
+    let directory = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind(loopback()).await.unwrap();
+    let provider =
+        LoopbackModelProvider::new(listener.local_addr().unwrap(), "fixture", None).unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let resume = Arc::new(Notify::new());
+    let (called, mut observed) = mpsc::unbounded_channel();
+    let model = tokio::spawn({
+        let calls = calls.clone();
+        let resume = resume.clone();
+        async move {
+            let router = Router::new().route("/v1/chat/completions", post(move || {
+                let calls = calls.clone();
+                let resume = resume.clone();
+                let called = called.clone();
+                async move {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    let _ = called.send(());
+                    resume.notified().await;
+                    Json(json!({"choices":[{"message":{"role":"assistant","content":"shared reply"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}))
+                }
+            }));
+            axum::serve(listener, router).await.unwrap();
+        }
+    });
+    let service = LocalService::open(directory.path(), loopback(), TOKEN)
+        .await
+        .unwrap();
+    let address = service.local_addr().unwrap();
+    let gateway = service.artifact_gateway();
+    let (stop, stopped) = oneshot::channel::<()>();
+    let config = CatalogConfig {
+        default: core_contracts::ModelRef {
+            provider_id: "fixture-provider".into(),
+            model_id: "fixture".into(),
+        },
+        providers: vec![ProviderRegistration {
+            id: "fixture-provider".into(),
+            name: "fixture".into(),
+            models: [("fixture".into(), provider)].into(),
+        }],
+    };
+    let running = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
+        let _ = stopped.await;
+    }));
+    let headers = format!("Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let ready = get(address, &format!("{PATH}/absent/absent"), &headers).await;
+        if ready.starts_with("HTTP/1.1 409") {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "headless route unavailable: {ready}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let first_events = subscribe(address).await;
+    let mut second_events = subscribe(address).await;
+    let body = json!({"execution_mode":"shared","prompt":"Say shared reply", "cwd":workspace.path(), "model":["fixture-provider","fixture"], "allowed_tools":[],"disallowed_tools":[],"replay_user_messages":false}).to_string();
+    assert!(
+        request(
+            address,
+            "POST",
+            PATH,
+            "Content-Type: application/json\r\n",
+            &body
+        )
+        .await
+        .starts_with("HTTP/1.1 401")
+    );
+    let accepted = request(address, "POST", PATH, &headers, &body).await;
+    assert!(accepted.starts_with("HTTP/1.1 202"), "{accepted}");
+    let receipt: Value = serde_json::from_str(accepted.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let path = format!(
+        "{PATH}/{}/{}",
+        receipt["session_id"].as_str().unwrap(),
+        receipt["submission_id"].as_str().unwrap()
+    );
+    let waiter = tokio::spawn({
+        let path = path.clone();
+        let headers = headers.clone();
+        async move { get(address, &path, &headers).await }
+    });
+    if timeout(Duration::from_secs(15), observed.recv())
+        .await
+        .is_err()
+    {
+        panic!(
+            "model was not called: {}",
+            get(address, &path, &headers).await
+        );
+    }
+    waiter.abort();
+    assert!(waiter.await.unwrap_err().is_cancelled());
+    drop(first_events);
+    resume.notify_one();
+    let result = get(address, &path, &headers).await;
+    assert!(result.starts_with("HTTP/1.1 200"), "{result}");
+    let outcome: Value = serde_json::from_str(result.split_once("\r\n\r\n").unwrap().1).unwrap();
+    assert_eq!(outcome["reply"], "shared reply");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    let session_id = receipt["session_id"].as_str().unwrap();
+    let mut received = Vec::new();
+    let events = timeout(Duration::from_secs(5), async {
+        let mut types = std::collections::BTreeSet::new();
+        let mut input = false;
+        let mut reply = false;
+        while !(input && reply && types.contains("session.status")) {
+            let mut line = String::new();
+            assert!(second_events.read_line(&mut line).await.unwrap() > 0);
+            let Some(data) = line.strip_prefix("data:").map(str::trim) else {
+                continue;
+            };
+            let Ok(event) = serde_json::from_str::<Value>(data) else {
+                continue;
+            };
+            if !data.contains(session_id) {
+                continue;
+            }
+            received.push(event.clone());
+            types.insert(event["type"].as_str().unwrap_or_default().to_owned());
+            input |= data.contains("Say shared reply");
+            reply |= data.contains("shared reply") && event["type"] == "message.part.updated";
+        }
+        types
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!("the second client must observe input, progress and reply: {received:?}")
+    });
+    assert!(events.contains("message.updated"));
+    drop(second_events);
+    assert!(
+        get(address, "/health", "")
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let stopping = request(
+        address,
+        "POST",
+        "/api/v1/status/stop",
+        &headers,
+        r#"{"confirm":true}"#,
+    )
+    .await;
+    assert!(stopping.starts_with("HTTP/1.1 202"), "{stopping}");
+    let control: Value =
+        serde_json::from_slice(&std::fs::read(directory.path().join("host-control.json")).unwrap())
+            .unwrap();
+    assert_eq!(control["desired_running"], false);
+    drop(stop);
+    timeout(Duration::from_secs(15), running)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    model.abort();
+}
+
+async fn subscribe(address: std::net::SocketAddr) -> BufReader<TcpStream> {
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    socket.write_all(format!("GET /api/v2/event HTTP/1.1\r\nHost: {address}\r\nAuthorization: Bearer {TOKEN}\r\n\r\n").as_bytes()).await.unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut status = String::new();
+    timeout(Duration::from_secs(5), reader.read_line(&mut status))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.starts_with("HTTP/1.1 200"), "{status}");
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).await.unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+    }
+    reader
+}

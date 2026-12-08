@@ -130,6 +130,11 @@ async fn sdv_print_accepts_both_spellings_and_prints_the_reply() {
         let asked = asked.lock().unwrap();
         assert_eq!(asked.len(), 1, "{spelling}");
         assert_eq!(asked[0].prompt, "hello there", "{spelling}");
+        assert_eq!(
+            asked[0].execution_mode,
+            codeagent_plugin_cli_headless_commands::ExecutionMode::Standalone
+        );
+        assert!(asked[0].cwd.as_ref().unwrap().is_absolute());
         assert_eq!(asked[0].model, None);
         assert_eq!(asked[0].agent, None);
         assert_eq!(asked[0].permission_mode, None);
@@ -210,6 +215,15 @@ async fn sdv_print_reads_the_system_prompt_from_a_file_and_accepts_the_tools_spe
 async fn sdv_print_rejects_invalid_option_combinations() {
     let fx = fixture(&[], true).await;
     for invalid in [
+        vec!["-p", "hi", "--execution-mode", "unknown"],
+        vec![
+            "-p",
+            "hi",
+            "--execution-mode",
+            "standalone",
+            "--sdk-url",
+            "http://127.0.0.1:8765",
+        ],
         vec!["-p", "hi", "--model", "llm-x"],
         vec!["-p", "hi", "--model", "acme/"],
         vec!["-p", "hi", "--agent", "   "],
@@ -226,6 +240,22 @@ async fn sdv_print_rejects_invalid_option_combinations() {
         vec!["-p", "hi", "--system-prompt"],
     ] {
         assert!(validate(&fx, &invalid).is_err(), "{invalid:?}");
+    }
+}
+
+#[tokio::test]
+async fn shared_execution_is_explicit_or_implied_by_an_endpoint() {
+    for args in [
+        vec!["-p", "hi", "--execution-mode", "shared"],
+        vec!["-p", "hi", "--sdk-url", "http://127.0.0.1:8765"],
+    ] {
+        let fx = fixture(&text_args(&args), true).await;
+        let asked = fx.asked.clone();
+        assert_eq!(run(fx).await.0, 0);
+        assert_eq!(
+            asked.lock().unwrap()[0].execution_mode,
+            codeagent_plugin_cli_headless_commands::ExecutionMode::Shared
+        );
     }
 }
 
