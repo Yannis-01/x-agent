@@ -5,7 +5,7 @@
 //! 调用方只依赖 `core-services` 即可按 `SessionService::NAME` 解析，不需要依赖本插件。
 //!
 //! 事件接线：`session/created` / `session/state-restored` / `session/next/closed` /
-//! `message/created` / `message/removed` 由 [`CordisEventSink`] 经 `ctx.emit` 发布，`session-meta`
+//! `message/created` / `message/removed` 由 `CordisEventSink` 经 `ctx.emit` 发布，`session-meta`
 //! 等订阅方按需回填；`session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在删除
 //! 返回前等待订阅方完成。
 

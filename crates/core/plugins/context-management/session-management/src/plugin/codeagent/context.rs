@@ -19,6 +19,7 @@ use cordis_plugin_sdk::{
     ServiceLookupError,
 };
 use core_runtime_services::http_server::HttpServerService;
+use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::context::Context;
 
@@ -65,6 +66,8 @@ impl Plugin for ContextPlugin {
             .optional::<crate::codeagent::context_token_meter::ContextTokenBreakdownService>()
             .optional::<ToolCatalogService>()
             .optional::<ContextAttachmentsService>()
+            // 窗口上限以模型服务为准：缺席时回退计量服务。
+            .optional::<LlmRuntimeService>()
     }
 
     async fn apply(
