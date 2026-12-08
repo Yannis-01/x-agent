@@ -608,6 +608,9 @@ async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
 
 #[tokio::test]
 async fn below_the_threshold_only_publishes_the_warning_state() {
+    // 阈值口径读进程级环境变量：同一进程里有用例临时改写比例覆写，断言不触发压缩的
+    // 用例须持锁串行，否则 100k 恰好落在被改写后的阈值上。
+    let _env = support::env_lock::env_lock();
     let harness = harness(config(), 100_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
 
