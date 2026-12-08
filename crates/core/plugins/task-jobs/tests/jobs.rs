@@ -62,10 +62,12 @@ async fn start_registers_running_job_and_emits_started() {
     assert_eq!(jobs.len(), 1);
     assert_eq!(jobs[0].status, JobStatus::Running);
     assert_eq!(jobs[0].id, id);
-    assert!(jobs[0]
-        .output_file
-        .as_ref()
-        .is_some_and(|path| path.is_file()));
+    assert!(
+        jobs[0]
+            .output_file
+            .as_ref()
+            .is_some_and(|path| path.is_file())
+    );
     let events = events.lock().unwrap();
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].event_type, JobEventType::Started);
@@ -149,10 +151,12 @@ async fn append_writes_output_and_enforces_limit() {
             },
         )
         .unwrap();
-    assert!(result
-        .output
-        .windows(TRUNCATION_NOTICE.len())
-        .any(|window| window == TRUNCATION_NOTICE));
+    assert!(
+        result
+            .output
+            .windows(TRUNCATION_NOTICE.len())
+            .any(|window| window == TRUNCATION_NOTICE)
+    );
 }
 
 #[tokio::test]
@@ -194,9 +198,11 @@ async fn start_is_rejected_after_shutdown() {
         .unwrap_err();
     assert!(matches!(error, JobsError::Unavailable));
     assert!(registry.list(&SessionId::new("session-1")).is_empty());
-    assert!(registry
-        .list_recovery_candidates(&SessionId::new("session-1"))
-        .is_empty());
+    assert!(
+        registry
+            .list_recovery_candidates(&SessionId::new("session-1"))
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -212,9 +218,11 @@ async fn failed_launch_withdraws_the_record_and_the_archive() {
         .unwrap_err();
     assert!(matches!(error, JobsError::OutputUnavailable));
     assert!(registry.list(&SessionId::new("session-1")).is_empty());
-    assert!(registry
-        .list_recovery_candidates(&SessionId::new("session-1"))
-        .is_empty());
+    assert!(
+        registry
+            .list_recovery_candidates(&SessionId::new("session-1"))
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -226,13 +234,17 @@ async fn cancel_immediately_after_start_does_not_leave_a_crash_archive() {
     job.cancel = Some(Arc::new(|_| {}));
     let id = registry.start(job, noop_launch()).unwrap();
     // 运行中的任务不是恢复候选；取消后归档同样撤销，不会留下进程崩溃记录。
-    assert!(registry
-        .list_recovery_candidates(&SessionId::new("session-1"))
-        .is_empty());
+    assert!(
+        registry
+            .list_recovery_candidates(&SessionId::new("session-1"))
+            .is_empty()
+    );
     registry.stop(&id, StopCause::User).unwrap();
-    assert!(registry
-        .list_recovery_candidates(&SessionId::new("session-1"))
-        .is_empty());
+    assert!(
+        registry
+            .list_recovery_candidates(&SessionId::new("session-1"))
+            .is_empty()
+    );
 }
 
 #[tokio::test]
@@ -243,9 +255,11 @@ async fn running_job_is_not_a_recovery_candidate_and_recovery_keeps_it() {
     let id = registry
         .start(spec("session-1", Termination::Unsupported), noop_launch())
         .unwrap();
-    assert!(registry
-        .list_recovery_candidates(&SessionId::new("session-1"))
-        .is_empty());
+    assert!(
+        registry
+            .list_recovery_candidates(&SessionId::new("session-1"))
+            .is_empty()
+    );
     let report = registry
         .execute_recovery(&SessionId::new("session-1"), vec![id.clone()])
         .unwrap();
@@ -334,9 +348,11 @@ async fn recovery_lists_archives_left_by_a_crash_and_rebuilds_them_on_demand() {
     let restored = registry.get(&id).unwrap();
     assert_eq!(restored.status, JobStatus::Failed);
     // 重建后归档撤销，同一候选不会被列出第二次。
-    assert!(registry
-        .list_recovery_candidates(&SessionId::new("session-1"))
-        .is_empty());
+    assert!(
+        registry
+            .list_recovery_candidates(&SessionId::new("session-1"))
+            .is_empty()
+    );
 }
 
 #[tokio::test]
