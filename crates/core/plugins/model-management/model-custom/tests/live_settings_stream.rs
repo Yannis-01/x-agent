@@ -55,11 +55,18 @@ async fn settings_model_streams_through_published_service() {
     .unwrap();
     let settings = CustomSettings::parse(Some(&fs::read(path).unwrap()), None).unwrap();
     let (model, registrations) = settings
-        .prepare_chat(|url, key| {
-            assert_eq!(url, "https://fixture.invalid/v1");
-            assert_eq!(key, "fixture-key");
-            Ok(Arc::new(FixtureAdapter::default()))
-        })
+        .prepare_models_with_request_options(
+            |protocol, url, key, _| {
+                assert_eq!(protocol.profile(), "openai-chat");
+                assert_eq!(url, "https://fixture.invalid/v1");
+                assert_eq!(key, "fixture-key");
+                Ok(Arc::new(FixtureAdapter::default()))
+            },
+            |_| panic!("the fixture uses a plaintext credential"),
+            false,
+            false,
+            |profile| profile == "openai-chat",
+        )
         .unwrap()
         .unwrap();
     assert_eq!(model.provider_id, "fixture");
@@ -124,11 +131,12 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
         None,
     ).unwrap();
     let (model, registrations) = settings
-        .prepare_models(
-            |_, _, _| Ok(Arc::new(adapter.clone())),
+        .prepare_models_with_request_options(
+            |_, _, _, _| Ok(Arc::new(adapter.clone())),
             |_| unreachable!("fixture uses a plaintext credential"),
             false,
             true,
+            |profile| profile == "openai-chat",
         )
         .unwrap()
         .unwrap();

@@ -96,8 +96,8 @@ pub(super) enum SseEvent {
     Done(ReplyFragments),
 }
 
-/// Compatibility projection for fixed text tools. The SSE reader and accumulator
-/// are shared with structured Chat calls.
+/// 为内核固定文本工具路径投影 Chat 帧。共享解码器组装响应，这层只交付正文增量、
+/// 完整内容块和终态，并在交付完成结果前释放上游帧流。
 pub fn decode_frames<'a>(
     frames: WireFrames<'a>,
     enabled_tools: &'a [TextOperation],
@@ -107,31 +107,32 @@ pub fn decode_frames<'a>(
     let mut events = read_sse(frames, usage_mode, true, check_active);
     Box::pin(async_stream::stream! {
         while let Some(event) = events.next().await {
-            match event {
-                Ok(SseEvent::Start(header)) => yield ModelChunk::BlockStart(header),
+            let result = match event {
+                Ok(SseEvent::Start(header)) => {
+                    yield ModelChunk::BlockStart(header);
+                    continue;
+                }
                 Ok(SseEvent::Delta(OutputChunk::TextDelta { block_index, text })) => {
                     yield ModelChunk::TextDelta { block_index, text };
+                    continue;
                 }
-                Ok(SseEvent::Delta(_)) => {}
-                Ok(SseEvent::Done(reply)) => {
-                    let result = reply.finish_text(enabled_tools);
-                    if let Ok(reply) = &result {
-                        yield completed_block(reply);
-                    }
-                    yield ModelChunk::Finish(result);
-                    return;
-                }
-                Err(error) => {
-                    yield ModelChunk::Finish(Err(error));
-                    return;
-                }
+                Ok(SseEvent::Delta(_)) => continue,
+                Ok(SseEvent::Done(reply)) => reply.finish_text(enabled_tools),
+                Err(error) => Err(error),
+            };
+            // The caller may retain the output stream after the final batch.
+            drop(events);
+            if let Ok(reply) = &result {
+                yield completed_block(reply);
             }
+            yield ModelChunk::Finish(result);
+            return;
         }
     })
 }
 
-/// Drive the Chat SSE protocol once. Only caller-specific output and final tool
-/// validation remain in the structured and fixed-tool projections.
+/// 逐帧解析 Chat SSE，累积回复及用量并立即发出本帧增量。
+/// 收到 `[DONE]` 后把累积结果交给调用方完成工具参数校验和终态组装。
 pub(super) fn read_sse<'a>(
     mut frames: WireFrames<'a>,
     usage_mode: UsageMode,
@@ -243,6 +244,7 @@ pub fn has_model_content(frame: &model_access_contracts::inference::Frame) -> bo
 }
 
 impl ReplyFragments {
+    /// 将已通过校验的用量带到断流等失败结果中，供宿主按实际用量结算。
     fn preserve_usage(&self, error: ModelFailure) -> ModelFailure {
         if error.usage.is_some() {
             error
@@ -396,6 +398,7 @@ impl ReplyFragments {
         Ok(chunks)
     }
 
+    /// 校验完整工具参数和结束原因，生成内核一次调用的动作和用量。
     fn finish_text(
         self,
         enabled_tools: &[TextOperation],

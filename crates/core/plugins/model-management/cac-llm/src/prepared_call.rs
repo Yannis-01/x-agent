@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 type Dispatch = Box<dyn FnOnce(AdapterCall) -> ChunkStream + Send>;
 
+/// 把已绑定模型的元数据和一次性分发闭包装入准备句柄，并准备缺失流头时的模型标识。
 pub(super) fn prepare_dispatch(
     info: ModelInfo,
     retry: RetryHint,
@@ -36,7 +37,7 @@ pub(super) fn prepare_dispatch(
     )
 }
 
-/// Assign identity after adapter retries so hidden attempts never become replies.
+/// 在适配器重试后给每个可见尝试分配回复 ID，让对应的流头和成功终态使用同一个 ID。
 fn identify_replies(mut source: ChunkStream, mut fallback: BlockHeader) -> ChunkStream {
     Box::pin(async_stream::stream! {
         let mut current: Option<(u32, String)> = None;
@@ -79,6 +80,7 @@ fn identify_replies(mut source: ChunkStream, mut fallback: BlockHeader) -> Chunk
 struct SingleDispatch(Mutex<Option<Dispatch>>);
 
 impl PreparedCallBackend for SingleDispatch {
+    /// 取走唯一一次分发机会，首轮轮询时才执行出站。源流提前结束时补发截断终态。
     fn stream(&self, input: AdapterCall) -> ChunkStream {
         let Some(dispatch) = self
             .0
@@ -107,6 +109,7 @@ impl PreparedCallBackend for SingleDispatch {
         )
     }
 
+    /// 消费同一套分片，只把终态返回给调用方。上游传输方式由准备阶段的控制项决定。
     fn complete(&self, input: AdapterCall) -> PreparedCompletion<'_> {
         Box::pin(async move {
             let mut stream = self.stream(input);

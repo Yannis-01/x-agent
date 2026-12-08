@@ -6,7 +6,7 @@
 - 设计基线为 CodeAgentDesign 的 `c21f43b` 加当前本地详设。采用 00、01、02、05 和 09 的社区条款，包含 01 的进程内 v4 契约和 02 的工作区覆盖规则。00/01 在执行前将公开错误改为稳定字符串 `code`、实际收到的上游 `status` 与脱敏 `message`。执行采用的版本指纹（SHA-256 前 12 位）为 00 `E0ED0F29454F`、01 `28633562D5DF`、02 `2783270F5F23`、05 `89631BE6FC56`、09 `4C80A31DACD5`。
 - 03 企业目录与内置接入、04 Credit、06 Auto、07 闲时切换、08 企业 guard，以及 09 企业重试、续发与恢复策略留在企业范围。社区仍要验证宿主鉴权、工作区隔离、工具授权、用量预算、图片占位和无企业服务时的行为。
 
-此前真实网关已通过 Settings → HTTPS Chat → 服务端 Turn → 持久化回复 `Hello`，独立 Rust 测试也验证过正文增量、成功终态和用量。现有回归还覆盖路由代次、会话选模、个人默认、Chat 流解析与旧 SDK 投影。这些是迁移基线，覆盖范围以各测试实际入口为准。
+此前真实网关已通过 Settings → HTTPS Chat → 服务端 Turn → 持久化回复 `Hello`，独立 Rust 测试也验证过正文增量、成功终态和用量。现有回归还覆盖路由代次、会话选模、个人默认与 Chat 流解析。旧 SDK 的进程内流投影已下线，客户端事件由 AgentLoop 与宿主投影。
 
 ## 差距与现有资产
 
@@ -19,7 +19,7 @@
 | 输入与计量，01 §3.1.6.6.7–8 | 能力以 codec 基线、接入和模型约束收窄。社区图片剥离占位。按尝试核验互斥的普通输入、缓存读写及输出，宿主和 SDK 共用结果 | 已有 Token 用量、部分缓存用量、宿主预算和 checkpoint 恢复限制。现有 Chat 用量把缓存输入表示为总输入的子集，需在将推理终态映射到内核时防止重复扣量。模型域还缺能力协商、图片投影和完整 CostTracker。现有 Chat 编码 256 KiB 上限与详设文本 7 MB 不同，需核对宿主和传输限制后统一。见 [Chat 编解码](../crates/core/plugins/model-management/model-providers/src/protocol.rs)、[宿主预算](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v1/agent_loop/execution.rs)。 |
 | 自定义接入，02 | 来源可见、凭据加密优先和环境回退、旧格式可调用但只读且不进候选。停用保留候选，选中本地拒绝 | 当前仅装配完整、启用、明文凭据的 HTTPS Chat 接入。旧格式仅解析，停用和未支持协议被跳过，配置错误的完整接入可能中止整次启动。Volcano 显式入口已有 24h SQLite 发现缓存、旧缓存导入、单飞和故障降级，Settings 静态接入没有复用。见 [Settings](../crates/core/plugins/model-management/model-custom/src/settings.rs)、[发现](../crates/core/plugins/model-management/model-custom/src/discovery.rs)。 |
 | 选择与接纳，05 | 单次覆盖、逻辑与物理目标及来源、保存选择的版本复核、显式恢复默认、角色和别名、真实切换的事务事件 | 已有固定选模、个人默认、新会话初始化、旧 Turn 稳定绑定和重启恢复。原 Turn 接纳能在路由解析前回放幂等回执，目前请求与持久绑定缺可选 model 覆盖和版本化选择证据。现有会话选择只支持 fixed，没有详设的 default 语义和事务内 ModelSwitched。见 [选择插件](../crates/core/plugins/model-management/model-selection/src/plugin.rs)、[接纳事务](../crates/core/plugins/context-management/session-management/src/storage/admission/contract.rs)、[宿主回归](../crates/core/bootstrap/tests/model_catalog.rs)。 |
-| 社区重试，09 | 默认 SingleShot，显式带界策略。内部尝试使用同一绑定，重放查看可见输出、工具副作用及父预算 | 当前没有 PreparedCall 内模型尝试重试。宿主 checkpoint 文本恢复预算已有独立实现，继续复用其绝对时限与保守扣量语义。旧 SDK 投影用例已有，当前投影可能在内部 BlockStart 发布 message_start，重试前需对齐首个可交付内容批次。现有 Token 信号也需补逻辑请求与物理尝试标识。见 [旧 SDK 投影](../crates/core/plugins/model-management/cac-llm/src/legacy_stream_projection.rs)、[Token 信号](../crates/core/bootstrap/src/events/transient.rs)、[宿主恢复预算](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v1/agent_loop/execution/retry_budget.rs)。 |
+| 社区重试，09 | 默认 SingleShot，显式带界策略。内部尝试使用同一绑定，重放查看可见输出、工具副作用及父预算 | 自定义接入可在首个可见输出前按接入策略进行有界重试。宿主 checkpoint 文本恢复预算已有独立实现，复用其绝对时限与保守扣量语义。见 [自定义接入重试](../crates/core/plugins/model-management/model-custom/src/retry.rs)、[Token 信号](../crates/core/bootstrap/src/events/transient.rs)、[宿主恢复预算](../crates/core/plugins/execution-and-scheduling/agent-runtime/src/v1/agent_loop/execution/retry_budget.rs)。 |
 | 管理与 SDK 入口，01/02/05 | `GET /api/v1/models` 与 `/api/v1/model-providers` 管理及 Probe，保持既有 v2 目录兼容 | 活动目录入口是 `GET /api/v2/config/providers`。已有回环凭据运维探测属于另一入口。需要接通按作用域读取和管理的宿主路由，以实际注册和请求通过为验收依据。见 [路由注册](../crates/core/bootstrap/src/lib.rs)、[凭据运维](../crates/core/bootstrap/src/service/model_credentials.rs)。 |
 
 ## 开发顺序与验收
