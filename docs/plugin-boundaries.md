@@ -71,6 +71,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `tool_fs_search` | `codeagent-plugin-tool-fs-search` | MVP，Glob/Grep |
 | `tools-and-extensions` | `tool_shell` | `codeagent-plugin-tool-shell` | MVP，Bash/PowerShell 前台 |
 | `tools-and-extensions` | `tool_ask_user` | `codeagent-plugin-tool-ask-user` | MVP，AskUserQuestion |
+| `tools-and-extensions` | `tool_task` | `codeagent-plugin-tool-task` | MVP，模型侧任务工具 `TaskOutput` / `TaskStop`；只依赖 `task-jobs-contracts` |
 | `tools-and-extensions` | `skill_management` | `codeagent-plugin-skill-management` | MVP，发现 `~/.cac/skills` 与 `<cwd>/.cac/skills` 下的技能并持久化启停状态，每个技能注册为 `/<name>` |
 | `tools-and-extensions` | `command_management` | `codeagent-plugin-command-management` | MVP，发现 `.md` 命令资产，子目录映射为 `:` 命名空间并注册 `/<name>` |
 | `tools-and-extensions` | `slash_command` | `codeagent-plugin-slash-command` | MVP，斜杠命令注册表抽象层，不硬编码命令 |
@@ -84,7 +85,8 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `execution-and-scheduling` | `execution_plans` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `agent_coordination` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `agent_runtime` | `codeagent-plugin-agent-runtime` | 会话调度、对话执行、Turn 检查点与恢复 |
-| `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP |
+| `execution-and-scheduling` | `background_jobs` | `codeagent-plugin-background-jobs` | MVP，进程内协作任务宿主与 Turn 调度器 |
+| `task-jobs`（根级） | `task_jobs` | `codeagent-plugin-task-jobs` | MVP，模型侧后台任务的注册表；不占业务域 |
 | `interfaces-and-services` | `http_server` | `codeagent-plugin-http-server` | MVP |
 | `interfaces-and-services` | `sdk_integration` | `codeagent-plugin-sdk-integration` | MVP |
 | `interfaces-and-services` | `acp_integration` | `—` | 仅预留契约 |
