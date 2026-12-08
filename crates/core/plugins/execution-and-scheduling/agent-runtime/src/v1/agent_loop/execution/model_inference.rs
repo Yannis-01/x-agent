@@ -5,8 +5,8 @@ use core_contracts::{
     ModelReply, TextToolCall, TextToolFeedback,
 };
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallMetadata, CallPurpose, ContentBlock, CoreError,
-    MessageContent, ModelReply as InferenceReply, Role, SystemBlock,
+    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, CoreError, MessageContent,
+    ModelReply as InferenceReply, Role, SystemBlock,
 };
 use tool_execution_contracts::services::{TEXT_OPERATIONS, text_tool_name};
 
@@ -83,13 +83,11 @@ pub(super) fn turn_input(request: &KernelModelRequest<'_>, context: &CallContext
         };
         messages.push(AdapterMessage { role, content });
     }
-    let mut metadata = CallMetadata::default();
-    metadata.legacy_event_sink = context.model_call_metadata().legacy_event_sink.clone();
     AdapterCall {
         messages,
         system,
         tools: Vec::new(),
-        metadata,
+        metadata: Default::default(),
         purpose: CallPurpose::Primary,
         budget: None,
         task_budget: None,

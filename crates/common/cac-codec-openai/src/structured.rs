@@ -179,6 +179,7 @@ pub(super) fn encode(
     Ok(json_post(PATH, bytes.into(), streaming))
 }
 
+/// 根据实际传输方式消费 SSE 或完整 JSON，并输出统一的内容块与终态。
 pub(super) fn decode(
     frames: FrameStream,
     context: &DecodeContext,
@@ -288,7 +289,7 @@ fn finish_reply(
     })
 }
 
-/// Map shared Chat SSE events to the model-access contract.
+/// 随帧转发共享解码器产生的三类增量。终止时释放帧流，再交付完整块、用量和终态。
 fn decode_stream(
     frames: FrameStream,
     mut header: BlockHeader,
@@ -320,6 +321,7 @@ fn decode_stream(
                 Ok(SseEvent::Done(fragments)) => finish_stream(fragments),
                 Err(error) => Err(error),
             };
+            drop(events);
             if let Ok((reply, indices)) = &result {
                 for (&block_index, block) in indices.iter().zip(&reply.content) {
                     yield Ok(Chunk::BlockCompleted { block_index, block: block.clone() });
@@ -332,6 +334,7 @@ fn decode_stream(
     })
 }
 
+/// 校验累积的内容和用量，并恢复分片使用的块索引顺序，供完成块和聚合回复使用。
 fn finish_stream(fragments: ReplyFragments) -> Result<(ModelReply, Vec<u32>), ModelFailure> {
     let text_index = fragments.text.as_ref().map(|_| {
         fragments

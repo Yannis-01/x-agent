@@ -23,6 +23,7 @@ use std::{
 use tool_execution_contracts::services::text_tool_name as tool_name;
 
 impl HttpsModelProvider {
+    /// 将内核消息和本轮允许的固定工具转换成编解码器可消费的请求。
     pub(super) fn encode_call(
         &self,
         codec: &dyn ProtocolCodec,
@@ -106,6 +107,7 @@ impl HttpsModelProvider {
         )
     }
 
+    /// 合并模型控制项与本轮输出预算，确定上游返回 SSE 或 JSON。
     fn encode_context(
         &self,
         budget: u64,
@@ -150,6 +152,7 @@ impl HttpsModelProvider {
         })
     }
 
+    /// 预先校验编码和 HTTP 请求构造，校验阶段不发送请求。
     pub(super) fn preflight_call(
         &self,
         codec: &dyn ProtocolCodec,
@@ -170,6 +173,7 @@ impl HttpsModelProvider {
         .map(|_| ())
     }
 
+    /// 在首次消费时执行内核请求，并按顺序交付兼容分片和调用终态。
     pub(super) fn stream_call<'a>(
         &'a self,
         codec: Arc<dyn ProtocolCodec>,
@@ -191,6 +195,7 @@ impl HttpsModelProvider {
         )
     }
 
+    /// 打开已编码的请求，把编解码器的结果映射为内核分片，并保留失败前已知用量。
     async fn open_stream(
         &self,
         codec: Arc<dyn ProtocolCodec>,
@@ -250,6 +255,7 @@ impl HttpsModelProvider {
             },
         )))
     }
+    /// 发送结构化 Chat 请求并交付正文、思考及工具参数增量。无工具声明时拒绝上游工具调用。
     pub(super) fn structured_stream(
         &self,
         call: AdapterCall,
@@ -299,6 +305,7 @@ impl HttpsModelProvider {
         })
     }
 
+    /// 为本次 HTTP 出站绑定凭据、计时和取消令牌，返回上游帧及解码上下文。
     async fn open_frames(
         &self,
         codec: &dyn ProtocolCodec,
