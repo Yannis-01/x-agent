@@ -216,8 +216,8 @@ OS 强制超时不是安全切换成功。不能确认旧工具停稳时保留�
 |---|---|
 | `updates-and-operations::shared_host` | HostControl、HostOperation、HostStatus；持久期望、CAS、短锁与稳定端点 |
 | `bootstrap::cli` | 模式选择、本机管理命令、进程创建及凭据适配；业务执行通过端口调用 |
-| CLI headless 命令插件 | 参数验证、执行位置、工作目录与 headless 请求 |
-| bootstrap 共享 headless 接入 | 授权边界、提交/等待分离，调用同一 SessionService 与 AgentRuntimeService |
+| CLI headless 命令插件 | 参数验证、执行位置、工作目录与 headless 请求；执行适配调用同一 SessionService 与 AgentRuntimeService |
+| headless 插件的共享接入 | 认证 HTTP 路由、提交/等待分离和插件退役取消；bootstrap 只装配插件 |
 | 既有会话、SSE、工作区与发行模块 | 各自业务规则及持久化，宿主不复制实现 |
 
 `codeagent host status/start/stop [--data-dir <绝对路径>]` 是用户管理入口；start/stop 可携带 expected-revision 检查观察到的控制修订。status 的输出只含非秘密状态。共享发现中的短期业务凭据通过受保护、认证的本机通道交付，不输出到普通终端、日志或管理 JSON。
