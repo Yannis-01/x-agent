@@ -3,7 +3,7 @@ use crate::support;
 
 fn disk_entry(message: &Message, input: &TranscriptMessageInput) -> EntryValue {
     let json = serde_json::to_value(input).unwrap();
-    serde_json::to_value(TranscriptMessage {
+    let mut entry = serde_json::to_value(TranscriptMessage {
         chain: ChainEntryBase {
             base: EntryBase {
                 session_id: "s".into(),
@@ -33,7 +33,12 @@ fn disk_entry(message: &Message, input: &TranscriptMessageInput) -> EntryValue {
         slug: None,
         agent_id: None,
     })
-    .unwrap()
+    .unwrap();
+    // `subtype` 是摊平到条目顶层的字段（消息种类），不在 `TranscriptMessage` 的结构里。
+    if let Some(subtype) = json.get("subtype") {
+        entry["subtype"] = subtype.clone();
+    }
+    entry
 }
 
 #[test]
@@ -190,7 +195,6 @@ fn envelope_pins_d12_keys_and_every_block_encoding() {
                 {"type": "extension", "value": {"x": 1}},
             ],
             "id": "msg-1",
-            "kind": "conversation",
             "modelResponseId": "resp_1",
             "usage": {"inputTokens": 1, "outputTokens": 2, "cacheCreationInputTokens": 3, "cacheReadInputTokens": 4},
             "synthesized": true,
@@ -212,7 +216,6 @@ fn envelope_writes_null_for_absent_optional_fields() {
             "role": "user",
             "content": [{"type": "text", "text": "hi"}],
             "id": "msg-2",
-            "kind": "conversation",
             "modelResponseId": null,
             "usage": null,
             "synthesized": false,
@@ -292,7 +295,7 @@ fn init_projection_restores_parent_version_and_permission_mode() {
 }
 
 #[test]
-fn role_and_kind_names_round_trip_through_the_envelope() {
+fn role_names_round_trip_through_the_envelope() {
     let roles = [
         (MessageRole::System, "system", "system"),
         (MessageRole::User, "user", "user"),
@@ -315,25 +318,36 @@ fn role_and_kind_names_round_trip_through_the_envelope() {
         };
         assert_eq!(back.role, role);
     }
+}
+
+#[test]
+fn message_kind_round_trips_through_the_disk_subtype() {
     let kinds = [
-        (MessageKind::Conversation, "conversation"),
-        (MessageKind::Attachment, "attachment"),
-        (MessageKind::HookResult, "hook_result"),
-        (MessageKind::Command, "command"),
-        (MessageKind::CompactBoundary, "compact_boundary"),
-        (MessageKind::RevertBoundary, "revert_boundary"),
+        (MessageKind::Conversation, None),
+        (MessageKind::Attachment, Some("attachment")),
+        (MessageKind::HookResult, Some("hook_result")),
+        (MessageKind::Command, Some("command")),
+        (MessageKind::CompactBoundary, Some("compact_boundary")),
+        (MessageKind::RevertBoundary, Some("revert_boundary")),
     ];
-    for (kind, name) in kinds {
+    for (kind, subtype) in kinds {
         let message = Message {
             kind,
             ..support::user_message("k", "x")
         };
-        let json = serde_json::to_value(message_entry(&message, Path::new("/w"))).unwrap();
-        assert_eq!(json["message"]["kind"], name);
-        let Projected::Message(back) = project(&disk_entry(
-            &message,
-            &message_entry(&message, Path::new("/w")),
-        )) else {
+        let input = message_entry(&message, Path::new("/w"));
+        let json = serde_json::to_value(&input).unwrap();
+        // 消息种类走条目顶层的 `subtype`；信封里不再出现 `kind` 字段。
+        assert!(
+            json["message"].get("kind").is_none(),
+            "envelope must not carry `kind`: {json}"
+        );
+        assert_eq!(
+            json.get("subtype").and_then(serde_json::Value::as_str),
+            subtype,
+            "{json}"
+        );
+        let Projected::Message(back) = project(&disk_entry(&message, &input)) else {
             panic!("must project")
         };
         assert_eq!(back.kind, kind);
@@ -465,9 +479,22 @@ fn project_treats_null_subtype_as_absent_and_non_init_meta_as_message() {
 }
 
 #[test]
-fn project_treats_a_non_null_subtype_as_a_boundary_even_with_a_message() {
-    let entry = serde_json::json!({"type":"system","subtype":"compact_boundary","uuid":"b","timestamp":"t","message":{"role":"system","content":[{"type":"text","text":"summary"}]}});
-    assert!(matches!(project(&entry), Projected::Other));
+fn project_reads_the_message_kind_from_the_disk_subtype() {
+    // 本仓写入形态：边界条目同时带信封，视图里保留边界消息（id、时间戳等）。
+    let own = serde_json::json!({"type":"system","subtype":"compact_boundary","uuid":"b","timestamp":"t","message":{"role":"system","content":[]}});
+    let Projected::Message(message) = project(&own) else {
+        panic!("a boundary written with an envelope stays a message")
+    };
+    assert_eq!(message.kind, MessageKind::CompactBoundary);
+    // 外部写入的边界条目没有信封：不进入消息视图。
+    let external = serde_json::json!({"type":"system","subtype":"compact_boundary","uuid":"b","timestamp":"t"});
+    assert!(matches!(project(&external), Projected::Other));
+    // 未识别的 subtype 不改变种类：默认仍是对话消息。
+    let unknown = serde_json::json!({"type":"user","subtype":"weird","uuid":"u","timestamp":"t","message":{"role":"user","content":[]}});
+    let Projected::Message(message) = project(&unknown) else {
+        panic!("must project")
+    };
+    assert_eq!(message.kind, MessageKind::Conversation);
 }
 
 #[test]
