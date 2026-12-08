@@ -34,6 +34,21 @@ jobs:
           path: clients/agent-client-sdk/rust/src/gen/
           if-no-files-found: error
 
+  typescript-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Export OpenAPI contracts
+        run: python3 -B scripts/export_openapi.py
+      - name: Compile TypeScript SDK when Node.js 22+ is available
+        run: bash .ci/build-typescript-sdk.sh
+
   workspace:
     needs: format
     strategy:
