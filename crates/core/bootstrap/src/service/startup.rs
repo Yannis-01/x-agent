@@ -1205,9 +1205,7 @@ fn task_event_mappings(
     store: Arc<SqliteStore>,
     sessions: Arc<ServiceSessions>,
 ) -> Vec<ErasedMapping> {
-    use codeagent_plugin_task_jobs::plugin::jobs::{
-        TaskNotification, TaskProgress, TaskStarted,
-    };
+    use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskProgress, TaskStarted};
     fn notification<E>(
         event_type: &'static str,
         store: &SqliteStore,

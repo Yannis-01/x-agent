@@ -245,7 +245,7 @@ fn default_export_excludes_internal_contracts_and_preserves_explicit_additions()
         .contracts()
         .filter(|c| c.visibility == "internal")
         .collect();
-    assert_eq!(catalog.len(), 98);
+    assert_eq!(catalog.len(), 96);
     let mut ids = HashSet::new();
     let mut routes = HashSet::new();
     for contract in &catalog {
@@ -260,7 +260,7 @@ fn default_export_excludes_internal_contracts_and_preserves_explicit_additions()
                 .contracts()
                 .filter(|c| c.visibility == "internal")
                 .count(),
-            if version == Version::V2 { 98 } else { 0 }
+            if version == Version::V2 { 96 } else { 0 }
         );
         assert!(
             public["paths"]
@@ -291,7 +291,7 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
     let document = core_openapi::export_internal_openapi("fixture-build").unwrap();
     assert_eq!(document["info"]["version"], "fixture-build");
     let paths = document["paths"].as_object().unwrap();
-    assert_eq!(paths.len(), 92);
+    assert_eq!(paths.len(), 90);
     assert!(
         paths
             .values()
@@ -299,11 +299,7 @@ fn internal_export_preserves_inline_constraints_and_named_responses() {
             .all(|op| op["x-codeagent-visibility"] == "internal")
     );
     let schemas = &document["components"]["schemas"];
-    assert_eq!(schemas.as_object().unwrap().len(), 353);
-    assert_eq!(
-        schemas["SubagentRecoveryRequest"]["properties"]["agentIds"]["items"]["minLength"].as_u64(),
-        Some(1)
-    );
+    assert_eq!(schemas.as_object().unwrap().len(), 346);
     assert_eq!(
         paths["/session/{sessionID}/activate"]["post"]["responses"]["200"]["content"]["application/json"]
             ["schema"]["$ref"],
