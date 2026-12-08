@@ -20,6 +20,9 @@ impl ContextAttachments {
         let mut dropped: Vec<(Attachment, DropReason)> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
         let mut used = 0_u64;
+        // 估算失败的附件数（连同首个类型）：逐附件不记，随汇总日志记一条。
+        let mut unmetered = 0_u64;
+        let mut unmetered_type: Option<AttachmentType> = None;
         for attachment in attachments {
             // 可见性：空串内容注入后不可见，直接丢弃。
             // TODO(design): visibility limit is empty content only——设计要求的可见内容判定
@@ -37,10 +40,20 @@ impl ContextAttachments {
                 continue;
             }
             // 计量归 context-token-meter：本插件只消费估算结果。
-            let estimate = meter
-                .as_ref()
-                .and_then(|meter| meter.api.estimate_attachment(&attachment, model).ok())
-                .map(|estimate| estimate.tokens);
+            let estimate = match meter.as_ref() {
+                Some(meter) => match meter.api.estimate_attachment(&attachment, model) {
+                    Ok(estimate) => Some(estimate.tokens),
+                    Err(_) => {
+                        // 估算失败时该附件绕过预算直接放行，这里只累计，循环结束后汇总。
+                        unmetered += 1;
+                        if unmetered_type.is_none() {
+                            unmetered_type = Some(attachment.r#type);
+                        }
+                        None
+                    }
+                },
+                None => None,
+            };
             if let (Some(budget), Some(estimate)) = (budget, estimate) {
                 if used.saturating_add(estimate) > budget {
                     // 预算按单条判定：装不下的这一条丢弃，其后仍能装下的附件照常注入。
@@ -52,6 +65,7 @@ impl ContextAttachments {
             accepted.push(attachment);
         }
         Self::log_injection_drops(session_id, &dropped, budget, used, accepted.len());
+        Self::log_unmetered_estimate(session_id, unmetered, unmetered_type);
         accepted
     }
 
@@ -87,6 +101,25 @@ impl ContextAttachments {
             used_tokens = used,
             accepted,
             "attachment_injection_dropped"
+        );
+    }
+
+    /// 估算失败而绕过预算的附件数量：每次注入决策汇总一条，不逐附件记录。
+    fn log_unmetered_estimate(
+        session_id: &SessionId,
+        unmetered: u64,
+        attachment_type: Option<AttachmentType>,
+    ) {
+        let Some(attachment_type) = attachment_type.filter(|_| unmetered > 0) else {
+            return;
+        };
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = %session_id,
+            attachment_type = ?attachment_type,
+            count = unmetered,
+            error.type = "estimate_failed",
+            "attachment_estimate_unavailable"
         );
     }
 }

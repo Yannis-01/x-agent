@@ -99,6 +99,14 @@ impl Plugin for SessionPlugin {
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
             session_http::register(&ctx, &registrar, Arc::clone(&sessions))?;
+        } else {
+            // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            tracing::info!(
+                target: LOG_TARGET,
+                plugin_name = SessionService::NAME,
+                error.type = "service_unavailable",
+                "session_http_endpoints_not_registered"
+            );
         }
         ctx.provide(sessions)?;
         Ok(())

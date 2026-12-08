@@ -187,7 +187,7 @@ impl JsonlStore {
             self.sessions.lock().unwrap().remove(session_id);
             self.path_cache.lock().unwrap().remove(session_id);
             if agent_file_created {
-                super::discard_created_agent_file(file);
+                super::discard_created_agent_file(session_id, file);
             }
             return Err(delete_fenced(session_id));
         }

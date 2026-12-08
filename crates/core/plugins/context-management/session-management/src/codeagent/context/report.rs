@@ -187,12 +187,19 @@ impl Inner {
             });
         // 本地估算分支只计消息与工具；API 用量锚点才包含系统提示词。无锚点时补上提示词，
         // 避免总量与窗口占用漏计。
-        let anchored = meter
-            .api
-            .get_last_api_usage(session_id, messages)
-            .ok()
-            .flatten()
-            .is_some();
+        let anchored = match meter.api.get_last_api_usage(session_id, messages) {
+            Ok(usage) => usage.is_some(),
+            Err(_) => {
+                // 查询失败按"无锚点"处理，与返回 `None` 的语义一致；错误只记稳定分类。
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error.type = "usage_query_failed",
+                    "context_api_usage_anchor_unavailable"
+                );
+                false
+            }
+        };
         if !anchored {
             total = total.saturating_add(self.system_prompt_tokens(
                 session_id,
