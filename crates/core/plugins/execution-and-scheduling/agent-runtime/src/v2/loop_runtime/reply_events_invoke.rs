@@ -101,6 +101,13 @@ impl<'a> ReplyEventEmitter<'a> {
         std::mem::take(&mut self.tool_blocks)
     }
 
+    /// 当前这次模型回复的消息标识，写入会话时使用。
+    ///
+    /// 内容块完成分片到达时消息标识一定已经得到，因为发布器先于会话写入处理同一个分片。
+    pub(super) fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
     /// 处理一个流分片并发布对应的事件；不产生事件的分片在这里被忽略。
     pub(super) fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {

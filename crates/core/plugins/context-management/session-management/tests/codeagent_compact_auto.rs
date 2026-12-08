@@ -1,7 +1,4 @@
-//! compact-auto 的 Cordis 适配：订阅 loop-stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
-// 临时：契约仓 !48 已将 Loop* 事件标记弃用、改由 events 模块承载，
-// 这里沿用旧类型待 agent-runtime 事件迁移统一替换。
-#![allow(deprecated)]
+//! compact-auto 的 Cordis 适配：订阅 loop.stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
 
 mod support;
 
@@ -9,8 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    self as ev, EventEnvelope, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
@@ -40,6 +40,7 @@ use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactService, CompactionDeltaEvent, CompactionEndedEvent,
     CompactionStartedEvent,
 };
+use cordis_plugin_sdk::Event;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
 use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
@@ -548,14 +549,26 @@ async fn mount_delta_listener(
 }
 
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
-    root.emit::<LoopStageEvent>(LoopStageNotification {
-        session_id: turn.session_id,
-        run_id: RunId::new("r"),
-        turn_id: Some(turn.turn_id),
-        stage: LoopStage::TurnStart,
-    })
+    root.emit::<LoopStageEvent>(turn_start_event(turn.session_id, turn.turn_id))
     .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+/// 构造一条轮次开始事件；外层与 agent-runtime 发布的一致，业务载荷在 `properties` 里。
+fn turn_start_event(session_id: SessionId, turn_id: TurnId) -> EventEnvelope<LoopStageNotification> {
+    EventEnvelope::new(
+        "evt_compact_auto_test",
+        LoopStageEvent::NAME,
+        "2026-12-08T00:00:00.000Z",
+        LoopStageNotification {
+            session_id: session_id.clone(),
+            run_id: RunId::new("r"),
+            turn_id: Some(turn_id),
+            stage: LoopStage::TurnStart,
+        },
+    )
+    .with_source(ev::SOURCE)
+    .with_session_id(session_id.to_string())
 }
 
 #[tokio::test]
@@ -565,12 +578,7 @@ async fn loop_stage_turn_start_requests_compaction() {
 
     harness
         .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(turn_start_event(session, TurnId::new("r/1")))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -593,12 +601,7 @@ async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
 
     harness
         .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(turn_start_event(session, TurnId::new("r/1")))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 

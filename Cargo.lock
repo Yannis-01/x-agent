@@ -138,16 +138,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "agent-runtime-events"
-version = "0.1.0"
-dependencies = [
- "agent-runtime-contracts",
- "cordis-rs",
- "core-wire",
- "serde",
-]
-
-[[package]]
 name = "agent-runtime-health"
 version = "0.1.0"
 dependencies = [
@@ -858,14 +848,12 @@ name = "codeagent-plugin-agent-runtime"
 version = "0.1.0"
 dependencies = [
  "agent-runtime-contracts",
- "agent-runtime-events",
  "authorization-and-approval-contracts",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",
- "core-wire",
  "ed25519-dalek",
  "futures-util",
  "getrandom 0.4.3",
@@ -1579,7 +1567,6 @@ version = "0.1.0"
 dependencies = [
  "agent-plugin-http",
  "agent-runtime-contracts",
- "agent-runtime-events",
  "axum",
  "codeagent-plugin-http-server",
  "codeagent-plugin-plugin-framework",
@@ -2121,7 +2108,6 @@ dependencies = [
  "agent-plugin-http",
  "agent-runtime-activity",
  "agent-runtime-contracts",
- "agent-runtime-events",
  "async-stream",
  "async-trait",
  "authorization-and-approval-contracts",

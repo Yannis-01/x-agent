@@ -1,5 +1,5 @@
-//! 新旧事件并行发布：同一次运行里，新事件（`agent-runtime/` 前缀、带统一外层）与旧事件
-//! 同时发出。过渡期旧事件照常发布，对外 SSE 不变；新事件目前没有订阅方。
+//! 运行时事件：同一次运行里按顺序发出带统一外层的 `agent-runtime/` 事件，外层字段
+//! 符合约定。
 
 #[path = "support/mod.rs"]
 mod support;
@@ -11,7 +11,6 @@ use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
 };
-use agent_runtime_events::SessionCompletedEvent;
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use context_management_contracts::context::service::ContextService;
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Runtime, ServiceLease};
@@ -70,7 +69,6 @@ async fn runtime_with_listeners(
     model: impl LlmRuntimeApi + 'static,
     session_id: &str,
     seen: Seen,
-    old_completed: Arc<Mutex<usize>>,
 ) -> (Runtime, ServiceLease<AgentRuntimeService>) {
     let host = Runtime::new(tokio::runtime::Handle::current());
     let context_api = TestContext::default();
@@ -121,16 +119,6 @@ async fn runtime_with_listeners(
                     ev::AgentCompletedEvent,
                     ev::AgentStatusChangedEvent,
                 );
-                // 旧事件：同样的运行里照常发布。
-                ctx.on(Listener::<SessionCompletedEvent>::sync({
-                    let old_completed = old_completed.clone();
-                    move |_, _| {
-                        *old_completed.lock().unwrap() += 1;
-                        Ok(())
-                    }
-                })
-                .options(ListenerOptions::global()))
-                    .unwrap();
                 async { Ok::<(), std::io::Error>(()) }
             },
         )
@@ -146,18 +134,11 @@ async fn runtime_with_listeners(
     (host, runtime)
 }
 
-/// 新事件与旧事件在同一次运行里同时发布，新事件的外层字段符合约定。
+/// 同一次运行里运行时事件按顺序发布，外层字段符合约定。
 #[tokio::test]
-async fn new_events_are_published_next_to_old_events() {
+async fn runtime_events_are_published_in_order_with_the_envelope() {
     let seen = Seen::default();
-    let old_completed = Arc::new(Mutex::new(0));
-    let (host, runtime) = runtime_with_listeners(
-        text_answer_model(),
-        "s",
-        seen.clone(),
-        old_completed.clone(),
-    )
-    .await;
+    let (host, runtime) = runtime_with_listeners(text_answer_model(), "s", seen.clone()).await;
     let receipt = runtime
         .api
         .run_agent(RunAgentRequest::new(
@@ -207,10 +188,6 @@ async fn new_events_are_published_next_to_old_events() {
             .any(|name| name == "agent-runtime/loop.llm_block_received"
                 || name == "agent-runtime/loop.llm_chunk_received"),
         "the reply must publish at least one block or chunk event"
-    );
-    assert!(
-        *old_completed.lock().unwrap() >= 1,
-        "the old session.completed event must still be published"
     );
 }
 /// 监听全部新事件，按发布顺序记录“事件类型名|细节”。细节只对少数事件有意义：

@@ -68,8 +68,6 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     pub state: Mutex<InstanceState<H>>,
     /// 状态机持久化状态的订阅通道；快照只在查询时组装，不由通道承载。
     pub state_updates: watch::Sender<AgentState>,
-    /// 事件 id 的实例内单调序号。
-    pub(super) event_seq: AtomicU64,
     /// 本地 `permission.asked` 序号：回复时用它判断计数查询期间是否又出现新请求。
     pub(super) permission_wait_epoch: AtomicU64,
     worker_wakeup: Arc<Notify>,
@@ -160,28 +158,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     next_run_seq: 0,
                 }),
                 state_updates,
-                event_seq: AtomicU64::new(0),
                 permission_wait_epoch: AtomicU64::new(0),
                 worker_wakeup,
                 worker_task: AsyncMutex::new(Some(worker_task)),
             };
             // 构造完成即发布 create 事件；此刻还没有订阅者，事件属通知性质。
-            //后续删除start
             events::emit(
                 &instance.ctx,
-                &instance.event_seq,
                 &instance.agent_context.identity,
-                &[events::RuntimeEvent::Agent {
-                    event: created.event,
-                    agent_state: created_state,
-                    run_id: None,
-                }],
-            );
-            //后续删除end
-            new_events::emit(
-                &instance.ctx,
-                &instance.agent_context.identity,
-                &[new_events::RuntimeEvent::Lifecycle {
+                &[events::RuntimeEvent::Lifecycle {
                     event: created.event,
                     agent_state: created_state,
                     run_id: None,
@@ -223,44 +208,23 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     }
     /// 发布一组迁移事件；调用方必须已释放状态锁。
     pub(super) fn publish_transitions(&self, outcomes: &[events::TransitionOutcome]) {
-        //后续删除start
         let mut runtime_events = Vec::new();
         for outcome in outcomes {
             runtime_events.extend(events::project_transition(outcome));
         }
         events::emit(
             &self.ctx,
-            &self.event_seq,
             &self.agent_context.identity,
             &runtime_events,
-        );
-        //后续删除end
-        let new_runtime_events = outcomes
-            .iter()
-            .flat_map(new_events::project_transition)
-            .collect::<Vec<_>>();
-        new_events::emit(
-            &self.ctx,
-            &self.agent_context.identity,
-            &new_runtime_events,
         );
     }
     /// 发布一次 Run 的结算事件；调用方必须已释放状态锁。
     pub(super) fn publish_settlement(&self, settlement: &events::RunSettlement) {
-        //后续删除start
         let runtime_events = events::project_settlement(settlement);
         events::emit(
             &self.ctx,
-            &self.event_seq,
             &self.agent_context.identity,
             &runtime_events,
-        );
-        //后续删除end
-        let new_runtime_events = new_events::project_settlement(settlement);
-        new_events::emit(
-            &self.ctx,
-            &self.agent_context.identity,
-            &new_runtime_events,
         );
     }
     /// 对外查询包装：身份 + 查询时刻的 `AgentState`。
@@ -361,18 +325,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         self.worker_wakeup.notify_one();
         drop(state);
         if let Some(change) = change {
-            //后续删除start
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
-            );
-            //后续删除end
-            new_events::emit(
-                &self.ctx,
-                &self.agent_context.identity,
-                &new_events::project_status_change(&change),
             );
         }
         Ok(RunAgentReceipt {
@@ -485,18 +441,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             self.publish_transitions(std::slice::from_ref(outcome));
         }
         if let Some(change) = change {
-            //后续删除start
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
-            );
-            //后续删除end
-            new_events::emit(
-                &self.ctx,
-                &self.agent_context.identity,
-                &new_events::project_status_change(&change),
             );
         }
     }
@@ -610,18 +558,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         drop(state);
         self.publish_transitions(&outcomes);
         if let Some(change) = change {
-            //后续删除start
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
-            );
-            //后续删除end
-            new_events::emit(
-                &self.ctx,
-                &self.agent_context.identity,
-                &new_events::project_status_change(&change),
             );
         }
         if let Some(loop_handle) = loop_handle {
@@ -674,18 +614,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         drop(state);
         self.publish_transitions(&outcomes);
         if let Some(change) = change {
-            //后续删除start
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
-            );
-            //后续删除end
-            new_events::emit(
-                &self.ctx,
-                &self.agent_context.identity,
-                &new_events::project_status_change(&change),
             );
         }
         if let Some(loop_handle) = loop_handle {
@@ -722,18 +654,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             drop(state);
             self.publish_transitions(&outcomes);
             if let Some(change) = change {
-                //后续删除start
                 events::emit(
                     &self.ctx,
-                    &self.event_seq,
                     &self.agent_context.identity,
                     &events::project_status_change(&change),
-                );
-                //后续删除end
-                new_events::emit(
-                    &self.ctx,
-                    &self.agent_context.identity,
-                    &new_events::project_status_change(&change),
                 );
             }
             Ok(())

@@ -1,6 +1,6 @@
 # Agent Runtime 事件设计
 
-> 状态：已实现为并行发布，旧事件过渡期保留；对应分支 `feat/agent-runtime-events`；事件外层结构（3.1）为后续补充，事件外层结构（3.1）的契约改动已合入契约仓 master。更新：2026-12-08。
+> 状态：已实现，过渡期结束；对应分支 `feat/agent-runtime-events`；事件外层结构（3.1）的契约改动已合入契约仓 master。更新：2026-12-08。
 > 
 > 本文定义 agent-runtime 模块发布的全部进程内事件：事件分类、命名、载荷、发布约定，以及这些事件到 SSE 事件的映射方式。实现完成后，[Turn 和 Phase 的 6.3.1 节](agent-loop/03-turn-and-phases.md#631-助手消息开始事件与内容块事件)中的事件表以本文为准。
 
@@ -180,18 +180,6 @@
 
 waterfall 的名称是名词，表示一个挂载点；通知的名称是动词短语，表示发生的事实。
 
-### 4.3 过渡期：新旧事件并行发布
-
-过渡期 agent-runtime 在每个发布点同时发布旧事件和新事件，两套事件描述同一批事实：
-
-- 旧事件继续发布，订阅方（bootstrap 的 SSE 映射、session-controller、session-management 的 compact-auto）仍使用旧事件，对外 SSE 不变。
-- 新事件（4.1、4.2）同时发布，目前没有订阅方；第 7 节的 SSE 映射在过渡期尚未启用。
-- 旧事件相关的代码用 `//后续删除start` 和 `//后续删除end` 包起来，过渡期结束时连同订阅方一起删除。
-- waterfall 过渡期只走旧的，不补发新的：补发会让钩子执行两次。
-- 工具调用的结束事件（`loop.tool_call_completed`）按 6.4 的约定在各自返回时发布，旧的工具内容块终态事件仍按原来的时机发布。
-
-过渡期结束后，订阅方改用新事件，旧事件及其发布代码按 4.4 的对照删除。
-
 ### 4.4 迁移对照
 
 | 现有事件                                        | 变更          | 新事件                                                               |
@@ -205,12 +193,12 @@ waterfall 的名称是名词，表示一个挂载点；通知的名称是动词�
 | `agent/disposed`                            | 改名          | `agent.disposed`                                                  |
 | `loop/started`                              | 改名          | `loop.started`                                                    |
 | `loop/aborted`                              | 改名          | `loop.aborting`                                                   |
-| `loop/finished`                             | 过渡期保留，后续删除，事实并入     | `agent.completed`                                                 |
+| `loop/finished`                             | 已删除，事实并入     | `agent.completed`                                                 |
 | `session.state_changed`                     | 改名，载荷改为领域类型 | `agent.status_changed`                                            |
-| `session.completed`                         | 过渡期保留，后续删除，合并为      | `agent.completed`                                                 |
-| `session.error`                             | 过渡期保留，后续删除，合并为      | `agent.completed`                                                 |
-| `session.idle`                              | 过渡期保留，后续删除，由映射层推导   | 无                                                                 |
-| `agent-runtime/loop-status`                 | 过渡期保留，后续删除          | 无                                                                 |
+| `session.completed`                         | 已删除，合并为      | `agent.completed`                                                 |
+| `session.error`                             | 已删除，合并为      | `agent.completed`                                                 |
+| `session.idle`                              | 已删除，由映射层推导   | 无                                                                 |
+| `agent-runtime/loop-status`                 | 已删除          | 无                                                                 |
 | `agent-runtime/loop-stage`                  | 改名          | `loop.stage`                                                      |
 | `agent-runtime/assistant-message-started`   | 改名          | `loop.llm_reply_started`                                          |
 | `agent-runtime/assistant-message-failed`    | 改名，成功结束时也发布 | `loop.llm_reply_completed`                                        |
@@ -585,16 +573,16 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 | `agent-runtime/src/v2/loop_runtime/handle.rs`                                                        | 删除 Loop 状态通知，句柄不再发事件                                                                                         |
 | `agent-runtime/src/v2/loop_runtime/engine.rs`、`phases.rs`                                            | 阶段事件改名；waterfall 改名                                                                                          |
 | `agent-runtime/src/v2/loop_runtime/context_assembly_invoke.rs`                                       | 发布上下文组装的开始和结束事件                                                                                              |
-| `agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs`、`part_events_invoke.rs`、`part_snapshot.rs` | 事件改名，载荷改为 5.5、5.6 的领域类型，补上 `run_id` 和 `turn_id`；成功结束时也发布回复结束事件                                               |
-| `agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs`                                         | 发布工具调用的开始和结束事件，同时执行的调用在各自返回时发布结束事件，不等整批返回；旧的工具内容块终态事件保留并标记为后续删除 |
+| `agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs`、`reply_events_invoke.rs` | 事件改名，载荷改为 5.5、5.6 的领域类型，补上 `run_id` 和 `turn_id`；成功结束时也发布回复结束事件                                               |
+| `agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs`                                         | 发布工具调用的开始和结束事件，同时执行的调用在各自返回时发布结束事件，不等整批返回 |
 | `agent-runtime/Cargo.toml`                                                                           | 去掉对 `core-wire` 的依赖                                                                                          |
 | `bootstrap/src/service/startup.rs`                                                                   | 按 7 重新注册映射，转换逻辑抽到独立模块                                                                                        |
 | `session-controller/src/event.rs`                                                                    | 改为读取 `AgentLifecycle`、`AgentStatusChanged` 的领域载荷                                                               |
-| `session-management` 的 compact-auto                                                                  | 订阅按类型进行，事件名变化不需要改代码；只需更新注释里的旧事件名                                                                             |
+| `session-management` 的 compact-auto                                                                  | 改为订阅 `LoopStageEvent`，业务载荷在外层的 `properties` 里；事件名变化不需要改代码                                                             |
 | `docs/execution-and-scheduling/agent-loop/03-turn-and-phases.md`                                     | 6.3.1 的事件表改为指向本文                                                                                             |
 | 测试                                                                                                   | agent-runtime 的事件与顺序测试、bootstrap 的映射测试按新事件更新                                                                 |
 
-内部事件没有对外兼容要求；过渡期新旧事件并行发布（见 4.3），过渡期结束后删除旧事件及其订阅方。
+内部事件没有对外兼容要求。新旧事件并行发布的过渡期已经结束：旧事件、它们的发布代码和本仓原来的 `agent-runtime-events` crate 均已删除，订阅方全部改用新事件。
 
 ## 10. 验证
 
@@ -610,7 +598,7 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 
 ### 11.1 事件类型所在的 crate
 
-事件类型和载荷定义在契约仓 CodeAgentContracts 的 `agent-runtime-contracts` crate，模块路径是 `services::execution_and_scheduling::events`。`loop_events` 里的旧事件类型保留并标记为 deprecated；本仓原来的 `agent-runtime-events` crate 过渡期保留，标记为后续删除。
+事件类型和载荷定义在契约仓 CodeAgentContracts 的 `agent-runtime-contracts` crate，模块路径是 `services::execution_and_scheduling::events`。`loop_events` 里的旧事件类型保留并标记为 deprecated；本仓原来的 `agent-runtime-events` crate 已删除。
 
 ### 11.2 标识字段的形式
 

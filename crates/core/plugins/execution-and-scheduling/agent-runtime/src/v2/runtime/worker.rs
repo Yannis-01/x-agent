@@ -113,18 +113,10 @@ where
     };
     agent_instance.publish_transitions(&outcomes);
     if let Some(change) = change {
-        //后续删除start
         events::emit(
             &agent_instance.ctx,
-            &agent_instance.event_seq,
             &agent_instance.agent_context.identity,
             &events::project_status_change(&change),
-        );
-        //后续删除end
-        new_events::emit(
-            &agent_instance.ctx,
-            &agent_instance.agent_context.identity,
-            &new_events::project_status_change(&change),
         );
     }
     Ok(Some(loop_handle.run().await))

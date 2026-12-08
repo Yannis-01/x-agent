@@ -1,7 +1,5 @@
 use super::{
     LoopContext, LoopEngine,
-    part_events_invoke::{ToolPartLocation, emit_part_updated},
-    part_snapshot::{PartIdentity, now_ms, tool_completed, tool_failed},
     session_append_invoke::{append_tool_results, session_service},
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
@@ -49,72 +47,6 @@ impl LoopEngine {
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
-
-    /// 一个工具调用有了结果时更新它的内容块：客户端在模型输出工具调用时只收到运行中
-    /// 的状态，没有终态时会把这次调用显示为已取消。找不到对应的内容块时没有可更新的
-    /// 目标，什么也不发。
-    ///
-    /// 逐个执行的调用在各自返回时发布；同时执行的调用在整批都返回后按调用顺序发布。
-    //后续删除start
-    fn publish_tool_state(
-        &self,
-        ctx: &LoopContext,
-        id: &str,
-        name: &str,
-        input: &serde_json::Value,
-        result: &ToolResult,
-    ) {
-        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
-            return;
-        };
-        let Some(location) = ctx.tool_parts.get(id).cloned() else {
-            return;
-        };
-        let ToolPartLocation {
-            session_id,
-            message_id,
-            part_id,
-            started_at_ms,
-        } = location;
-        let identity = PartIdentity {
-            session_id,
-            message_id,
-            part_id,
-        };
-        let ended_at_ms = now_ms();
-        let part = match result {
-            ToolResult::Completed(output) => tool_completed(
-                &identity,
-                id,
-                name,
-                input,
-                output,
-                started_at_ms,
-                ended_at_ms,
-            ),
-            ToolResult::Cancelled => tool_failed(
-                &identity,
-                id,
-                name,
-                input,
-                "operation was cancelled",
-                started_at_ms,
-                ended_at_ms,
-            ),
-            ToolResult::Failed(error) | ToolResult::Rejected(error) => tool_failed(
-                &identity,
-                id,
-                name,
-                input,
-                error,
-                started_at_ms,
-                ended_at_ms,
-            ),
-            ToolResult::Skipped | ToolResult::OutcomeUnknown => return,
-        };
-        let _ = emit_part_updated(plugin_ctx, &identity.session_id, part);
-    }
-    //后续删除end
 
     /// 这次调用和它在模型回复里对应的内容块的位置；模型输出这次调用时记录。
     ///
@@ -289,8 +221,6 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         effective: Option<serde_json::Value>,
     ) {
         self.notify_completed(index, &result, effective.as_ref());
-        self.runtime
-            .settle(self.ctx, index, &result, effective.as_ref());
         slots.put(index, result);
     }
 
@@ -491,18 +421,6 @@ trait BatchRuntime {
     ) {
     }
 
-    /// 一个调用得到了结果。默认什么都不做，所以不连接宿主的替身运行时不需要处理它；
-    /// 真实的工具运行时在这里发布这次调用的终态。
-    ///
-    /// `index` 是这次调用在本轮里的下标，调用本身按这个下标从 `ctx` 里取。
-    fn settle(
-        &self,
-        _ctx: &LoopContext,
-        _index: usize,
-        _result: &ToolResult,
-        _effective: Option<&serde_json::Value>,
-    ) {
-    }
 }
 
 impl BatchRuntime for LoopEngine {
@@ -533,28 +451,6 @@ impl BatchRuntime for LoopEngine {
         effective: Option<&serde_json::Value>,
     ) {
         self.notify_tool_completed(ctx, index, effective, result);
-    }
-
-    fn settle(
-        &self,
-        ctx: &LoopContext,
-        index: usize,
-        result: &ToolResult,
-        effective: Option<&serde_json::Value>,
-    ) {
-        let Some(call) = tool_call_at(ctx, index) else {
-            return;
-        };
-        // 展示用实际生效的输入；模型历史与会话仍保留模型原始输入。
-        //后续删除start
-        self.publish_tool_state(
-            ctx,
-            call.id,
-            call.name,
-            effective.unwrap_or(call.input),
-            result,
-        );
-        //后续删除end
     }
 }
 

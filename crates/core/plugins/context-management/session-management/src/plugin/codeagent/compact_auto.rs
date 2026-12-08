@@ -1,16 +1,12 @@
-//! `compact-auto` 的 Cordis 适配入口：订阅 `agent-runtime/loop-stage` 的 `TurnStart`，
+//! `compact-auto` 的 Cordis 适配入口：订阅 `agent-runtime/loop.stage` 的 `TurnStart`，
 //! 并订阅 `session.closed` 自清；
 //! 并发布 `CompactAutoService`。
 //!
 //! 触发方不持有任何实现方：达到阈值后只调 compact 的 `request_compaction(trigger=Auto)`。
-// 临时：契约仓 !48 已将 Loop* 事件标记弃用、改由 events 模块承载，
-// 这里沿用旧类型待 agent-runtime 事件迁移统一替换。
-#![allow(deprecated)]
-
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use agent_runtime_contracts::services::execution_and_scheduling::LoopStageEvent;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
@@ -91,19 +87,17 @@ impl Plugin for CompactAutoPlugin {
             _ => return Err(CompactAutoPluginError::SettingsIncomplete),
         };
         let auto = CompactAuto::new(context.clone(), config.clone(), settings);
-        //后续删除start
         context.on(Listener::<LoopStageEvent>::observer({
             let auto = auto.clone();
             move |_, payload| {
                 let auto = auto.clone();
                 async move {
-                    auto.on_loop_stage(payload).await;
+                    auto.on_loop_stage(payload.properties).await;
                     Ok(())
                 }
             }
         })
         .options(ListenerOptions::global()))?;
-        //后续删除end
         context.on(Listener::<SessionClosedEvent>::observer({
             let auto = auto.clone();
             move |_, payload| {
