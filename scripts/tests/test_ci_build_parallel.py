@@ -60,6 +60,11 @@ class CiBuildParallel(unittest.TestCase):
         for name in ("check_ssot_layout", "generate_core_plugin_catalog", "check_plugin_boundaries",
                      "check_test_layout", "export_openapi", "generate_rust_sdk"):
             (scripts / f"{name}.py").touch()
+        (scripts / "package_rust_sdks.py").write_text(
+            "import subprocess, sys\nfrom pathlib import Path\nout = Path(sys.argv[-1])\nout.mkdir()\n"
+            "for name in ('codeagent-sdk', 'codeagent-sdk-full'):\n    (out / (name + '-0.1.0.crate')).touch()\n"
+            "if '--save-dist' in sys.argv: sys.exit(subprocess.call(['saveDist', *sorted(out.glob('*.crate'))]))\n"
+        )
         self.bin = self.root / "bin"
         self.bin.mkdir()
         formatter = self.bin / "rustfmt"
