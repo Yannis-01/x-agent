@@ -3,7 +3,9 @@
 /// Thread budget for the product runtime. Async workers multiplex I/O and do
 /// not need one thread per core; the blocking pool is capped so bursty
 /// `spawn_blocking` work cannot reserve unbounded thread stacks. Load tests
-/// can override both through the environment.
+/// can override both through the environment. Worker count keeps Tokio's
+/// native TOKIO_WORKER_THREADS semantics when the product variable is unset,
+/// so existing deployments do not silently change on upgrade.
 pub(crate) struct RuntimeThreads {
     pub worker_threads: usize,
     pub max_blocking_threads: usize,
@@ -15,11 +17,10 @@ impl RuntimeThreads {
             .map(|count| count.get())
             .unwrap_or(4);
         Self {
-            worker_threads: resolve(
+            worker_threads: workers_from(
                 std::env::var("CODEAGENT_TOKIO_WORKER_THREADS").ok().as_deref(),
-                default_workers(parallelism),
-                1,
-                64,
+                std::env::var("TOKIO_WORKER_THREADS").ok().as_deref(),
+                parallelism,
             ),
             max_blocking_threads: resolve(
                 std::env::var("CODEAGENT_TOKIO_MAX_BLOCKING_THREADS")
@@ -31,6 +32,22 @@ impl RuntimeThreads {
             ),
         }
     }
+}
+
+/// 产品变量优先（钳制 1..=64）；未设置时沿用 Tokio 原生 TOKIO_WORKER_THREADS
+/// 的有效正整数值（不设产品上限，保持升级前语义）；两者皆无/无效时取
+/// min(核数, 8) 默认。
+fn workers_from(product: Option<&str>, legacy: Option<&str>, parallelism: usize) -> usize {
+    if let Some(value) = product.and_then(|v| v.parse::<usize>().ok()) {
+        return value.clamp(1, 64);
+    }
+    if let Some(value) = legacy
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+    {
+        return value;
+    }
+    default_workers(parallelism)
 }
 
 fn default_workers(parallelism: usize) -> usize {

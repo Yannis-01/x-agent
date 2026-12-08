@@ -1,4 +1,4 @@
-use super::{default_workers, resolve};
+use super::{default_workers, resolve, workers_from};
 
 #[test]
 fn worker_default_caps_at_eight_and_floors_at_one() {
@@ -21,4 +21,37 @@ fn resolve_clamps_into_the_supported_range() {
     assert_eq!(resolve(Some("0"), 8, 1, 64), 1);
     assert_eq!(resolve(Some("2"), 8, 1, 64), 2);
     assert_eq!(resolve(Some("999"), 8, 1, 64), 64);
+}
+
+#[test]
+fn product_variable_overrides_legacy() {
+    assert_eq!(workers_from(Some("4"), Some("16"), 20), 4);
+}
+
+#[test]
+fn product_variable_clamps_to_supported_range() {
+    assert_eq!(workers_from(Some("0"), None, 20), 1);
+    assert_eq!(workers_from(Some("999"), None, 20), 64);
+}
+
+#[test]
+fn valid_legacy_value_honored_when_product_unset() {
+    assert_eq!(workers_from(None, Some("16"), 20), 16);
+    // 高于产品上限的有效旧值按原样沿用，保持升级前语义
+    assert_eq!(workers_from(None, Some("128"), 20), 128);
+}
+
+#[test]
+fn invalid_or_missing_legacy_falls_back_to_default() {
+    assert_eq!(workers_from(None, Some("0"), 20), 8);
+    assert_eq!(workers_from(None, Some("abc"), 20), 8);
+    assert_eq!(workers_from(None, Some("-2"), 20), 8);
+    assert_eq!(workers_from(None, None, 20), 8);
+    assert_eq!(workers_from(None, None, 2), 2);
+}
+
+#[test]
+fn invalid_product_falls_through_to_legacy() {
+    assert_eq!(workers_from(Some("abc"), Some("16"), 20), 16);
+    assert_eq!(workers_from(Some(""), Some("16"), 20), 16);
 }
