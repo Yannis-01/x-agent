@@ -5,6 +5,7 @@ use super::{
     LoopExtension, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopLimits,
     LoopStage, LoopStageEvent, LoopStageNotification, TurnCheck, TurnDecision,
 };
+use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, ErrorPhase, LoopCreateError, LoopErrorReason, LoopInput, LoopOutcome, StopReason,
 };
@@ -107,7 +108,7 @@ impl LoopEngine {
         //后续删除start
         let _ = plugin_ctx.emit::<LoopStageEvent>(notification.clone());
         //后续删除end
-        let _ = plugin_ctx.emit::<ev::LoopStageEvent>(ev::envelope(
+        let _ = plugin_ctx.emit::<ev::LoopStageEvent>(envelope(
             ev::LoopStageEvent::NAME,
             ctx.input.session_id.to_string(),
             notification,

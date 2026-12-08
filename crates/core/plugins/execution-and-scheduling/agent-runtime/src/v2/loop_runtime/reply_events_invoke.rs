@@ -15,6 +15,7 @@
 //! 事件属于通知，发布失败只记录日志，不打断模型请求。
 
 use super::LoopEngine;
+use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -181,7 +182,7 @@ impl<'a> ReplyEventEmitter<'a> {
         };
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmReplyStartedEvent>(ev::envelope(
+            .emit::<ev::LlmReplyStartedEvent>(envelope(
                 ev::LlmReplyStartedEvent::NAME,
                 self.session_id.to_string(),
                 ev::LlmReplyStarted {
@@ -214,7 +215,7 @@ impl<'a> ReplyEventEmitter<'a> {
         };
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmReplyCompletedEvent>(ev::envelope(
+            .emit::<ev::LlmReplyCompletedEvent>(envelope(
                 ev::LlmReplyCompletedEvent::NAME,
                 self.session_id.to_string(),
                 ev::LlmReplyCompleted {
@@ -291,7 +292,7 @@ impl<'a> ReplyEventEmitter<'a> {
     ) {
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmBlockReceivedEvent>(ev::envelope(
+            .emit::<ev::LlmBlockReceivedEvent>(envelope(
                 ev::LlmBlockReceivedEvent::NAME,
                 self.session_id.to_string(),
                 ev::LlmBlockReceived {
@@ -314,7 +315,7 @@ impl<'a> ReplyEventEmitter<'a> {
     fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmChunkReceivedEvent>(ev::envelope(
+            .emit::<ev::LlmChunkReceivedEvent>(envelope(
                 ev::LlmChunkReceivedEvent::NAME,
                 self.session_id.to_string(),
                 ev::LlmChunkReceived {

@@ -5,6 +5,7 @@ use super::{
     session_append_invoke::{append_tool_results, session_service},
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
+use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolResult};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -130,7 +131,7 @@ impl LoopEngine {
         let Some((call, block)) = self.tool_call_site(ctx, index) else {
             return;
         };
-        let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(ev::envelope(
+        let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(envelope(
             ev::ToolCallStartedEvent::NAME,
             ctx.input.session_id.to_string(),
             ev::ToolCallStarted {
@@ -164,7 +165,7 @@ impl LoopEngine {
             return;
         };
         let input = effective.unwrap_or(call.input);
-        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(ev::envelope(
+        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(envelope(
             ev::ToolCallCompletedEvent::NAME,
             ctx.input.session_id.to_string(),
             ev::ToolCallCompleted {

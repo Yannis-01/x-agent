@@ -1,4 +1,5 @@
 use super::session_append_invoke::session_service;
+use crate::v2::envelope::envelope;
 use super::{LoopContext, LoopEngine};
 use crate::v2::session_context::session_context;
 use agent_runtime_contracts::execution_and_scheduling::LoopErrorReason;
@@ -31,7 +32,7 @@ impl LoopEngine {
         let session_id = started.session_id.clone();
         let run_id = started.run_id.clone();
         let turn_id = started.turn_id.clone();
-        let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(ev::envelope(
+        let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(envelope(
             ev::ContextAssemblyStartedEvent::NAME,
             ctx.input.session_id.to_string(),
             started,
@@ -47,7 +48,7 @@ impl LoopEngine {
                 message: message.clone(),
             },
         };
-        let emitted = plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(ev::envelope(
+        let emitted = plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(envelope(
             ev::ContextAssemblyCompletedEvent::NAME,
             session_id.to_string(),
             ev::ContextAssemblyCompleted {

@@ -6,6 +6,7 @@
 //! 调用方必须已释放实例状态锁；`emit` 会同步分发到其他插件。
 
 use super::events::{RunSettlement, StatusChange, TransitionOutcome};
+use crate::v2::envelope::envelope;
 use super::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
@@ -42,7 +43,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                 *event,
             ),
             RuntimeEvent::StatusChanged(status) => {
-                ctx.emit::<ev::AgentStatusChangedEvent>(ev::envelope(
+                ctx.emit::<ev::AgentStatusChangedEvent>(envelope(
                     ev::AgentStatusChangedEvent::NAME,
                     identity.session_id.to_string(),
                     ev::AgentStatusChanged {
@@ -51,7 +52,7 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                     },
                 ))
             }
-            RuntimeEvent::AgentCompleted(payload) => ctx.emit::<ev::AgentCompletedEvent>(ev::envelope(
+            RuntimeEvent::AgentCompleted(payload) => ctx.emit::<ev::AgentCompletedEvent>(envelope(
                 ev::AgentCompletedEvent::NAME,
                 identity.session_id.to_string(),
                 payload.clone(),
@@ -71,7 +72,7 @@ fn emit_lifecycle(
     // 生命周期事件的载荷类型相同，只是事件类型不同；统一在这里套上外层。
     macro_rules! emit_lifecycle_event {
         ($event:ty) => {
-            ctx.emit::<$event>(ev::envelope(<$event>::NAME, session_id.clone(), payload))
+            ctx.emit::<$event>(envelope(<$event>::NAME, session_id.clone(), payload))
         };
     }
     match event {
