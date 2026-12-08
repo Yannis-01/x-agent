@@ -1,8 +1,12 @@
 //! session-revert 的 Cordis 服务声明。
 
+use crate::session::session_revert::SessionRevertApi;
 use cordis_rs::Service;
 
-pub struct SessionRevertService;
+/// session-revert 的 Cordis 服务句柄。
+pub struct SessionRevertService {
+    pub api: Box<dyn SessionRevertApi>,
+}
 
 impl Service for SessionRevertService {
     const NAME: &'static str = "codeagent.context.session-revert";

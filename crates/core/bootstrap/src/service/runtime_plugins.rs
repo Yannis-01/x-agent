@@ -32,6 +32,7 @@ use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorServi
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
 use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHostService};
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
+use codeagent_plugin_session_management::codeagent::file_backup::FileBackupConfig;
 use codeagent_plugin_session_management::codeagent::session::config::SessionConfig;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
@@ -50,8 +51,11 @@ use codeagent_plugin_session_management::plugin::codeagent::session::{
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBackupPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
@@ -74,7 +78,8 @@ use context_management_contracts::context::service::{
     ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    SessionMetaService, SessionMetaTitleService, SessionService,
+    FileBackupService, SessionHistoryService, SessionMetaService, SessionMetaTitleService,
+    SessionRevertService, SessionService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactService,
@@ -491,6 +496,24 @@ pub(super) async fn mount_context(
             .get::<SessionDirectoryLookup>()
             .map_err(io::Error::other)?,
     );
+    // 可逆行为历史 → 文件备份 → 会话回退：三者按依赖顺序挂载。
+    // session-history 只在内存登记 effects、回退时合并各服务的 SQLite 查询；file-backup 注册
+    // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 只依赖会话与
+    // session-history（文件回退经其编排）。
+    runtime
+        .mount_service::<_, SessionHistoryService>(SessionHistoryPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, FileBackupService>(
+            FileBackupPlugin,
+            FileBackupConfig {
+                db_path: Some(data_dir.join("file_history.db")),
+            },
+        )
+        .await?;
+    runtime
+        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
+        .await?;
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())

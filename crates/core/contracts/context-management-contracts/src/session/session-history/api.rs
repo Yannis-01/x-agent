@@ -14,6 +14,26 @@ pub trait BackupService: Send + Sync {
     /// 静态服务键，file-backup 为 `FILE_BACKUP_SERVICE_KEY`（`"file"`）。
     fn service_key(&self) -> &'static str;
 
+    /// 从本服务自己的持久化记录中查询回退范围内的可逆变更。
+    ///
+    /// `revert_effects` / `get_effects` 会把内存注册表与各服务返回的记录合并（按
+    /// `message_id` + `service_key` + `payload` 去重）。文件类服务以 SQLite 为准，进程重启后
+    /// 回退时仍能查到变更；无需持久化的服务返回空列表即可。
+    /// # 参数
+    /// - `session_id`：目标会话 ID。
+    /// - `from`：回退起点消息 ID（含）。
+    /// - `to`：回退终点消息 ID（含）；`None` 表示到最新。
+    /// # 返回值
+    /// 范围内的可逆变更；服务不可用或记录不可读时返回 `HistoryError`，调用方按 warn 降级。
+    fn effects_in_range(
+        &self,
+        _session_id: &SessionId,
+        _from: &MessageId,
+        _to: Option<&MessageId>,
+    ) -> Result<Vec<ReversibleEffect>, HistoryError> {
+        Ok(Vec::new())
+    }
+
     /// 回退一条已登记的可逆变更，由 `revert_effects` 逐条分发调用；单条失败不中止其余分发。
     /// # 参数
     /// - `session_id`：变更所属的会话 ID。

@@ -1636,6 +1636,7 @@ dependencies = [
  "futures-core",
  "futures-executor",
  "futures-util",
+ "hook-management-contracts",
  "http-body-util",
  "identity-and-credentials-contracts",
  "model-access-contracts",

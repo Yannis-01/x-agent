@@ -30,7 +30,7 @@ use context_management_contracts::session::{
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
     RewindMessageError, SessionApi, SessionContext, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use core_contracts::CancellationToken;
@@ -247,9 +247,28 @@ impl SessionApi for FakeSession {
 
     fn get_session<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
-        Box::pin(async { Err(SessionError::NotFound) })
+        let state = self.locked();
+        if !state.sessions.contains(session_id) {
+            return Box::pin(async { Err(SessionError::NotFound) });
+        }
+        let response = SessionResponse {
+            info: SessionInfo {
+                id: session_id.clone(),
+                directory: state.cwd.clone(),
+                project_id: "test".to_string(),
+                version: None,
+                time: SessionTime::default(),
+                parent_id: None,
+            },
+            title: None,
+            tag: None,
+            metadata: Default::default(),
+            file_size: None,
+            message_count: Some(state.messages.len() as u64),
+        };
+        Box::pin(async move { Ok(response) })
     }
 
     fn agentic_session_search<'a>(
@@ -420,15 +439,44 @@ impl SessionApi for FakeSession {
 
     fn rewind_message<'a>(
         &'a self,
-        _session_id: &'a SessionId,
-        _message_id: context_management_contracts::session::MessageId,
-        _expected_revision: Option<MessageRevision>,
+        session_id: &'a SessionId,
+        message_id: context_management_contracts::session::MessageId,
+        expected_revision: Option<MessageRevision>,
     ) -> BoxFuture<'a, Result<AppendReceipt, RewindMessageError>> {
-        Box::pin(async {
-            Err(RewindMessageError::Write(write_unsupported(
-                "rewind_message",
-            )))
-        })
+        let mut state = self.locked();
+        if !state.sessions.contains(session_id) {
+            return Box::pin(async {
+                Err(RewindMessageError::Write(
+                    MessageWriteError::SessionNotFound,
+                ))
+            });
+        }
+        if let Some(expected) = &expected_revision {
+            let current = revision_of(&state);
+            if expected.revision_id != current.revision_id {
+                let stale = MessageWriteError::StaleRevision {
+                    expected: (*expected).clone(),
+                    actual: current,
+                };
+                return Box::pin(async move { Err(RewindMessageError::Write(stale)) });
+            }
+        }
+        let Some(index) = state
+            .messages
+            .iter()
+            .position(|message| message.id == message_id)
+        else {
+            return Box::pin(async move { Err(RewindMessageError::AnchorNotFound(message_id)) });
+        };
+        state.revision += 1;
+        state.messages.truncate(index);
+        let receipt = AppendReceipt {
+            entry_seq: state.messages.len() as u64,
+            revision: state.revision,
+            receipt_id: format!("{session_id}:{}", state.revision),
+            uuid: uuid::Uuid::new_v4().to_string(),
+        };
+        Box::pin(async move { Ok(receipt) })
     }
 
     fn reset_messages<'a>(

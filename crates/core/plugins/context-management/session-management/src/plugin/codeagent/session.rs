@@ -35,11 +35,11 @@ use cordis_plugin_sdk::{
 };
 use core_runtime_services::http_server::HttpServerService;
 
-/// 日志 target。
-const LOG_TARGET: &str = "codeagent_session";
-
 #[path = "session_http.rs"]
 mod session_http;
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_session";
 
 /// `session` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
@@ -149,6 +149,7 @@ impl Plugin for SessionPlugin {
         // HTTP 服务可选：没有它时插件只提供会话服务。
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
+            // `session_http` 由上级模块 `plugin::codeagent` 统一声明（会话回退也要复用它的会话投影）。
             session_http::register(&ctx, &registrar, Arc::clone(&sessions), settings)?;
         } else {
             // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。

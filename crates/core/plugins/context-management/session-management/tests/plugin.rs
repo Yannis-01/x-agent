@@ -11,6 +11,8 @@ mod context_recovery;
 mod http;
 #[path = "plugin/session_export.rs"]
 mod session_export;
+#[path = "plugin/session_history.rs"]
+mod session_history;
 #[path = "plugin/storage.rs"]
 mod storage;
 #[path = "plugin/transcript_jsonl.rs"]

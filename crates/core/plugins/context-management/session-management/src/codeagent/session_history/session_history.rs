@@ -1,3 +1,21 @@
+//! `session-history` 业务实现：可逆变更的内存登记、按回退范围的合并查询、变更服务分发与检查点分发。
+//!
+//! 持久化归属：可逆变更的持久化由各变更服务自己持有（file-backup 把每条文件变更写入 SQLite，
+//! 并经 `BackupService::effects_in_range` 提供范围查询），session-history 不再把 effects 写进
+//! JSONL 转录，也不再在会话恢复时重建注册表：
+//! - [`SessionHistoryApi::record_effect`] 只做进程内登记（同一 `message_id` 追加、不覆盖）；
+//! - [`SessionHistoryApi::get_effects`] / [`SessionHistoryApi::revert_effects`] 把内存注册表与全部
+//!   已注册服务的 `effects_in_range` 合并（按 `message_id` + `service_key` + `payload` 去重），
+//!   因此进程重启后仍能回退服务侧持久化过的变更；
+//! - 恢复会话不重建 effects 注册表，只在回退时查询。
+//!
+//! 全部失败路径都是 fail-soft：服务查询失败只记 warn 并跳过该服务；回退时单个服务失败只计入
+//! `skipped`，不中断其余分发。
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::MessageId;
 use context_management_contracts::session::file_backup::DiffStats;
@@ -6,32 +24,68 @@ use context_management_contracts::session::session_history::{
     ReversibleEffect, SessionHistoryApi,
 };
 use core_contracts::SessionId;
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
 
 const LOG_TARGET: &str = "codeagent_session_history";
-const PERSISTENCE_UNAVAILABLE: &str =
-    "session-history persistence is not implemented; the effect is kept in memory only";
 
-/// 可逆变更登记表：进程内保存各会话的变更、备份服务与检查点。转录落盘尚未接入。
-///
-/// 变更按登记顺序存放，`EffectRange` 的起止按该顺序中首尾命中 `from`、`to` 的变更截取。
+/// 可逆变更登记项：登记序号用于区分同一会话内的多次登记，也用于回退后按条移除。
 #[derive(Clone)]
 struct RegisteredEffect {
     id: u64,
     effect: ReversibleEffect,
 }
 
-#[derive(Default, Clone)]
+/// 合并查询的候选变更：内存登记项带登记序号，服务侧记录没有内存序号。
+struct SelectedEffect {
+    id: Option<u64>,
+    effect: ReversibleEffect,
+}
+
+/// 合并去重键：同一变更可能同时出现在内存注册表与所属服务的持久化记录里。
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct EffectIdentity {
+    message_id: MessageId,
+    service_key: String,
+    payload: String,
+}
+
+impl EffectIdentity {
+    fn of(effect: &ReversibleEffect) -> Self {
+        Self {
+            message_id: effect.message_id.clone(),
+            service_key: effect.service_key.clone(),
+            // `Value` 的 `Display` 就是紧凑 JSON 序列化，且不会失败；只用作去重键，不参与日志。
+            payload: effect.payload.to_string(),
+        }
+    }
+}
+
+/// 可逆变更登记表：进程内保存各会话的变更、备份服务与检查点；变更的持久化归各变更服务。
+///
+/// 内存变更按登记顺序存放，[`EffectRange`] 的起止按该顺序中首尾命中 `from`、`to` 的变更截取；
+/// 服务侧记录按服务键排序后补充，合并结果因此可复现。
+#[derive(Default)]
 pub struct SessionHistory {
+    /// 进程级变更服务注册表：`service_key` 去重，后注册者覆盖先注册者。
     services: Arc<Mutex<HashMap<String, Arc<dyn BackupService>>>>,
+    /// 会话级 effects 注册表，按登记顺序保存。
     effects: Arc<Mutex<HashMap<SessionId, Vec<RegisteredEffect>>>>,
+    /// 单调递增的登记序号，用于回退后按条移除内存登记。
     next_effect_id: Arc<AtomicU64>,
+    /// 会话级检查点历史；回退报告的 checkpoint 元信息取自最近一次登记。
     checkpoints: Arc<Mutex<HashMap<SessionId, Vec<CheckpointCtx>>>>,
 }
 
 impl SessionHistory {
+    /// 构造空注册表：不依赖转录端口，持久化由各变更服务自行负责。
+    pub fn new() -> Self {
+        Self {
+            services: Arc::new(Mutex::new(HashMap::new())),
+            effects: Arc::new(Mutex::new(HashMap::new())),
+            next_effect_id: Arc::new(AtomicU64::new(0)),
+            checkpoints: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
     fn locked<T>(mutex: &Mutex<T>) -> Result<std::sync::MutexGuard<'_, T>, HistoryError> {
         mutex
             .lock()
@@ -56,7 +110,8 @@ impl SessionHistory {
         (start <= end).then_some((start, end))
     }
 
-    fn copy_range(
+    /// 内存注册表中 `[from, to]` 区间内的登记项，保持登记顺序。
+    fn memory_range(
         &self,
         session_id: &SessionId,
         from: &MessageId,
@@ -70,24 +125,81 @@ impl SessionHistory {
             })
             .unwrap_or_default())
     }
+
+    /// 已注册服务的稳定快照：按服务键排序，保证合并结果里服务补充项的先后可复现。
+    fn service_snapshot(&self) -> Result<Vec<(String, Arc<dyn BackupService>)>, HistoryError> {
+        let services = Self::locked(&self.services)?;
+        let mut snapshot: Vec<(String, Arc<dyn BackupService>)> = services
+            .iter()
+            .map(|(key, service)| (key.clone(), Arc::clone(service)))
+            .collect();
+        snapshot.sort_by(|left, right| left.0.cmp(&right.0));
+        Ok(snapshot)
+    }
+
+    /// 合并内存注册表与各已注册服务的持久化记录（`message_id` + `service_key` + `payload` 去重）。
+    ///
+    /// 内存在前（保持登记顺序），服务按服务键顺序补充内存里没有的项；单服务查询失败只记 warn
+    /// 并跳过该服务，不影响其余来源。
+    fn collect_effects(
+        &self,
+        session_id: &SessionId,
+        from: &MessageId,
+        to: Option<&MessageId>,
+    ) -> Result<Vec<SelectedEffect>, HistoryError> {
+        let registered = self.memory_range(session_id, from, to)?;
+        let mut seen: HashSet<EffectIdentity> = HashSet::with_capacity(registered.len());
+        let mut selected: Vec<SelectedEffect> = Vec::with_capacity(registered.len());
+        for entry in registered {
+            seen.insert(EffectIdentity::of(&entry.effect));
+            selected.push(SelectedEffect {
+                id: Some(entry.id),
+                effect: entry.effect,
+            });
+        }
+
+        for (service_key, service) in self.service_snapshot()? {
+            let effects = match service.effects_in_range(session_id, from, to) {
+                Ok(effects) => effects,
+                Err(error) => {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        service_key = %service_key,
+                        error = ?error,
+                        "session_history_service_effects_query_failed"
+                    );
+                    continue;
+                }
+            };
+            for effect in effects {
+                if seen.insert(EffectIdentity::of(&effect)) {
+                    selected.push(SelectedEffect { id: None, effect });
+                }
+            }
+        }
+        Ok(selected)
+    }
 }
 
 impl SessionHistoryApi for SessionHistory {
     fn record_effect<'a>(
         &'a self,
         session_id: &'a SessionId,
-        _message_id: MessageId,
+        message_id: MessageId,
         effect: ReversibleEffect,
     ) -> BoxFuture<'a, Result<(), HistoryError>> {
         Box::pin(async move {
+            // 一条变更只有一个锚点：以 `record_effect` 的 `message_id` 参数为准，避免 effect 内部
+            // 字段与锚点不一致时范围查询互相矛盾。只做内存登记，持久化归 effect 所属服务。
+            let mut effect = effect;
+            effect.message_id = message_id;
             let id = self.next_effect_id.fetch_add(1, Ordering::Relaxed);
             Self::locked(&self.effects)?
                 .entry(session_id.clone())
                 .or_default()
                 .push(RegisteredEffect { id, effect });
-            // 内存登记已完成；转录落盘未接入，按契约以 Io 报告持久化失败而不阻塞编辑。
-            tracing::warn!(target: LOG_TARGET, "session_history_effect_not_persisted");
-            Err(HistoryError::Io(PERSISTENCE_UNAVAILABLE.to_string()))
+            Ok(())
         })
     }
 
@@ -109,9 +221,9 @@ impl SessionHistoryApi for SessionHistory {
         range: EffectRange,
     ) -> Result<Vec<ReversibleEffect>, HistoryError> {
         Ok(self
-            .copy_range(session_id, &range.from, range.to.as_ref())?
+            .collect_effects(session_id, &range.from, range.to.as_ref())?
             .into_iter()
-            .map(|registered| registered.effect)
+            .map(|selected| selected.effect)
             .collect())
     }
 
@@ -122,39 +234,50 @@ impl SessionHistoryApi for SessionHistory {
         to: Option<MessageId>,
     ) -> BoxFuture<'a, Result<EffectRollbackReport, HistoryError>> {
         Box::pin(async move {
-            let selected = self.copy_range(session_id, &from, to.as_ref())?;
-            let services: Vec<Arc<dyn BackupService>> =
-                Self::locked(&self.services)?.values().cloned().collect();
+            let selected = self.collect_effects(session_id, &from, to.as_ref())?;
+            let services: HashMap<String, Arc<dyn BackupService>> =
+                Self::locked(&self.services)?.clone();
             let mut report = EffectRollbackReport::default();
             let mut reverted: Vec<u64> = Vec::new();
             // 后登记的变更先回退；单条失败只告警并计入 skipped，不中断其余回退。
-            for registered in selected.iter().rev() {
-                let effect = &registered.effect;
-                let Some(service) = services
-                    .iter()
-                    .find(|service| service.service_key() == effect.service_key)
-                else {
-                    tracing::warn!(target: LOG_TARGET, service_key = %effect.service_key, "session_history_service_unknown");
+            for selected in selected.iter().rev() {
+                let effect = &selected.effect;
+                let Some(service) = services.get(&effect.service_key) else {
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        service_key = %effect.service_key,
+                        "session_history_service_unknown"
+                    );
                     report.skipped += 1;
                     continue;
                 };
+                let service = Arc::clone(service);
                 match service.rollback(session_id, effect) {
                     Ok(result) => {
                         report.rolled_back += result.rolled_back;
                         report.skipped += result.skipped;
                         report.diff_stats =
                             merge_diff_stats(report.diff_stats.take(), result.diff_stats);
-                        if result.rolled_back > 0 && result.skipped == 0 {
-                            reverted.push(registered.id);
+                        let fully_reverted = result.rolled_back > 0 && result.skipped == 0;
+                        if let (true, Some(id)) = (fully_reverted, selected.id) {
+                            reverted.push(id);
                         }
                     }
                     Err(error) => {
-                        tracing::warn!(target: LOG_TARGET, service_key = %effect.service_key, error = ?error, "session_history_rollback_failed");
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            session_id = session_id.as_str(),
+                            service_key = %effect.service_key,
+                            error = ?error,
+                            "session_history_rollback_failed"
+                        );
                         report.skipped += 1;
                     }
                 }
             }
-            // 只移除本次确认回退成功的记录；失败、跳过或执行期间新登记的记录保留。
+            // 只移除本次确认回退成功的内存登记；失败、跳过或执行期间新登记的记录保留。
+            // 服务侧记录由服务自己在 `rollback` 里标记 reverted，session-history 不再重复维护。
             if !reverted.is_empty() {
                 let mut effects = Self::locked(&self.effects)?;
                 if let Some(list) = effects.get_mut(session_id) {
@@ -193,12 +316,16 @@ impl SessionHistoryApi for SessionHistory {
                 .entry(session_id.clone())
                 .or_default()
                 .push(ctx.clone());
-            // 单个备份服务的检查点失败只告警，不中断本次登记。
-            let services: Vec<Arc<dyn BackupService>> =
-                Self::locked(&self.services)?.values().cloned().collect();
-            for service in services {
+            // 单个备份服务的检查点失败只告警，不中断本次登记，也不吞掉其余服务的分发。
+            for (service_key, service) in self.service_snapshot()? {
                 if let Err(error) = service.checkpoint(session_id, &ctx) {
-                    tracing::warn!(target: LOG_TARGET, service_key = %service.service_key(), error = ?error, "session_history_checkpoint_failed");
+                    tracing::warn!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        service_key = %service_key,
+                        error = ?error,
+                        "session_history_checkpoint_failed"
+                    );
                 }
             }
             Ok(())

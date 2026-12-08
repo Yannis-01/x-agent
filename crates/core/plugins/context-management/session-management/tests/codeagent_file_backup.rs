@@ -1,0 +1,1078 @@
+//! `file-backup` 的集成测试：`PostToolUse` 跟踪、SQLite 文件历史、`{hash}@v{n}` 备份、回退与查询。
+//!
+//! 全部用例直接用业务实例（[`FileBackup`]）加测试内的假 `SessionHistoryApi`，不依赖 session-history
+//! 的业务实现；会话视图用 `tests/support` 的内存 `FakeSession`，备份目录与数据库用 `tempfile`
+//! 隔离。读取进程级环境变量的用例必须持有 `env_lock` 串行执行。
+
+#[path = "support/mod.rs"]
+mod support;
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use codeagent_plugin_session_management::codeagent::file_backup::{
+    FileBackup, FileBackupConfig, FileHistoryStore, NoopFileBackupEvents, content_hash,
+    file_history_enabled, parse_changes,
+};
+use context_management_contracts::BoxFuture;
+use context_management_contracts::pending_deps::ToolUseId;
+use context_management_contracts::session::file_backup::{
+    FILE_BACKUP_SERVICE_KEY, FileBackupApi, FileEffectPayload, FileHistoryError,
+};
+use context_management_contracts::session::service::{SessionHistoryService, SessionService};
+use context_management_contracts::session::session_history::{
+    BackupService, CheckpointCtx, EffectRange, EffectRollbackReport, HistoryError,
+    ReversibleEffect, SessionHistoryApi,
+};
+use context_management_contracts::session::{Message, MessageBlock, MessageId, MessageRole};
+use core_contracts::SessionId;
+use hook_management_contracts::ExecuteCodeAgentHookRequest;
+
+/// 测试用会话 ID（UUID 形状：备份目录与 HTTP 端点都按它定位）。
+const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+/// 第一条工具调用所在 assistant 消息的 uuid。
+const TOOL_MESSAGE_UUID: &str = "11111111-1111-4111-8111-111111111111";
+
+/// 记录 `record_effect` / `register_backup_service` 调用的假 session-history 注册表。
+#[derive(Clone, Default)]
+struct FakeSessionHistory {
+    recorded: Arc<Mutex<Vec<(SessionId, ReversibleEffect)>>>,
+    registered: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeSessionHistory {
+    /// 已登记的变更（会话 ID + 载荷），按登记顺序。
+    fn effects(&self) -> Vec<(SessionId, ReversibleEffect)> {
+        self.recorded
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl SessionHistoryApi for FakeSessionHistory {
+    fn record_effect<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        _message_id: MessageId,
+        effect: ReversibleEffect,
+    ) -> BoxFuture<'a, Result<(), HistoryError>> {
+        Box::pin(async move {
+            self.recorded
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push((session_id.clone(), effect));
+            Ok(())
+        })
+    }
+
+    fn register_backup_service(&self, service: Box<dyn BackupService>) -> Result<(), HistoryError> {
+        self.registered
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(service.service_key().to_string());
+        Ok(())
+    }
+
+    fn get_effects(
+        &self,
+        _session_id: &SessionId,
+        _range: EffectRange,
+    ) -> Result<Vec<ReversibleEffect>, HistoryError> {
+        Ok(self
+            .effects()
+            .into_iter()
+            .map(|(_, effect)| effect)
+            .collect())
+    }
+
+    fn revert_effects<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _from: MessageId,
+        _to: Option<MessageId>,
+    ) -> BoxFuture<'a, Result<EffectRollbackReport, HistoryError>> {
+        Box::pin(async { Ok(EffectRollbackReport::default()) })
+    }
+
+    fn record_checkpoint<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _message_id: MessageId,
+        _reason: &'a str,
+        _label: Option<&'a str>,
+        _cut_message_id: Option<MessageId>,
+        _step_id: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), HistoryError>> {
+        Box::pin(async { Ok(()) })
+    }
+}
+
+/// 测试夹具：临时目录 + SQLite + 假会话视图 + 假 session-history + 业务实例。
+struct Fixture {
+    backup: FileBackup,
+    store: FileHistoryStore,
+    history: FakeSessionHistory,
+    root: PathBuf,
+    session: SessionId,
+    _temp: tempfile::TempDir,
+}
+
+impl Fixture {
+    /// 用给定的会话消息视图装配业务实例（会话已登记到假会话服务）。
+    fn new(messages: Vec<Message>) -> Self {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let store =
+            FileHistoryStore::open(&temp.path().join("file-history.db")).expect("open store");
+        let fake = Arc::new(support::FakeSession::new());
+        let session = SessionId::from(SESSION);
+        fake.register(&session);
+        fake.set_messages(messages);
+        let session_service = Arc::new(SessionService {
+            api: Box::new((*fake).clone()),
+        });
+        let history = FakeSessionHistory::default();
+        let history_service = Arc::new(SessionHistoryService {
+            api: Box::new(history.clone()),
+        });
+        let root = temp.path().join("file-history");
+        let backup = FileBackup::new(
+            store.clone(),
+            session_service,
+            history_service,
+            Arc::new(NoopFileBackupEvents),
+        )
+        .with_backup_root(root.clone());
+        Self {
+            backup,
+            store,
+            history,
+            root,
+            session,
+            _temp: temp,
+        }
+    }
+
+    /// 会话备份目录。
+    fn session_dir(&self) -> PathBuf {
+        self.root.join(self.session.as_str())
+    }
+
+    /// 目录里的文件列表（升序），用于断言备份落盘。
+    fn backup_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(self.session_dir())
+            .map(|entries| {
+                entries
+                    .filter_map(|entry| entry.ok())
+                    .filter_map(|entry| entry.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    /// 已登记变更的载荷（按登记顺序）。
+    fn payloads(&self) -> Vec<FileEffectPayload> {
+        self.history
+            .effects()
+            .iter()
+            .map(|(_, effect)| {
+                serde_json::from_value(effect.payload.clone())
+                    .expect("file effect payload must deserialize")
+            })
+            .collect()
+    }
+
+    /// 当前会话的未回退记录。
+    fn rows(
+        &self,
+    ) -> Vec<codeagent_plugin_session_management::codeagent::file_backup::StoredChange> {
+        self.store
+            .changes_for_session(self.session.as_str())
+            .expect("read changes")
+    }
+}
+
+/// 写入文件内容。
+fn write(path: &Path, content: &str) {
+    std::fs::write(path, content).expect("write test file");
+}
+
+/// 读取文件内容（UTF-8）。
+fn read(path: &Path) -> String {
+    std::fs::read_to_string(path).expect("read test file")
+}
+
+/// 处于「启用」状态的判定链前置：清掉可能影响判定的开关。
+fn clear_switches() {
+    // SAFETY: 调用方持有 env_lock，环境变量的读写在本进程内串行。
+    unsafe {
+        std::env::remove_var("CODEAGENT3_DISABLE_FILE_CHECKPOINTING");
+        std::env::remove_var("CODEAGENT3_ENABLE_SDK_FILE_CHECKPOINTING");
+        std::env::remove_var("ACP_PERMISSION_MODE");
+    }
+}
+
+/// 恢复开关的守卫：用例结束时清掉本用例设置的文件检查点开关。
+struct SwitchGuard;
+
+impl Drop for SwitchGuard {
+    fn drop(&mut self) {
+        // SAFETY: 用例结束前一直持有 env_lock。
+        unsafe {
+            std::env::remove_var("CODEAGENT3_DISABLE_FILE_CHECKPOINTING");
+        }
+    }
+}
+
+/// 数据库路径环境变量的恢复守卫。
+struct DbEnvGuard;
+
+impl Drop for DbEnvGuard {
+    fn drop(&mut self) {
+        // SAFETY: 用例结束前一直持有 env_lock。
+        unsafe {
+            std::env::remove_var("CODEAGENT3_FILE_HISTORY_DB");
+        }
+    }
+}
+
+/// 含一条工具调用的 assistant 消息；`uuid` 与 `timestamp` 固定，便于断言落库字段。
+fn tool_message(id: &str, tool_use_id: &str, tool_name: &str) -> Message {
+    let mut message = support::assistant_message(id, "working");
+    message.uuid = TOOL_MESSAGE_UUID.to_string();
+    message.timestamp = "2026-12-01T00:00:01.000Z".to_string();
+    message.content = vec![MessageBlock::ToolUse {
+        id: ToolUseId(tool_use_id.to_string()),
+        name: tool_name.to_string(),
+        input: serde_json::json!({"file_path": "note.txt"}),
+    }];
+    message
+}
+
+/// 含一条 user 提示的消息（时间戳固定，供轮次摘要断言）。
+fn user_message(id: &str, text: &str, timestamp: &str) -> Message {
+    let mut message = support::user_message(id, text);
+    message.timestamp = timestamp.to_string();
+    message
+}
+
+/// 一轮会话：user 提示 + 含工具调用的 assistant 消息。
+fn single_turn_messages(tool_use_id: &str) -> Vec<Message> {
+    vec![
+        user_message(
+            "m1",
+            "please edit the note file 你好",
+            "2026-12-01T00:00:00.000Z",
+        ),
+        tool_message("m2", tool_use_id, "Edit"),
+    ]
+}
+
+/// 两轮会话：两轮各一条工具调用。
+fn two_turn_messages() -> Vec<Message> {
+    vec![
+        user_message("m1", "first turn", "2026-12-01T00:00:00.000Z"),
+        tool_message("m2", "toolu_1", "Edit"),
+        user_message("m3", "second turn", "2026-12-01T00:01:00.000Z"),
+        tool_message("m4", "toolu_2", "Edit"),
+    ]
+}
+
+/// 构造一条 `PostToolUse` 请求。
+fn post_tool_use(
+    session: &SessionId,
+    tool_name: &str,
+    tool_use_id: &str,
+    tool_input: serde_json::Value,
+) -> ExecuteCodeAgentHookRequest {
+    ExecuteCodeAgentHookRequest {
+        invocation_id: None,
+        recheck: None,
+        hook_name: "PostToolUse".to_string(),
+        cwd: PathBuf::from("."),
+        session_id: session.as_str().to_string(),
+        input: serde_json::json!({
+            "tool_name": tool_name,
+            "tool_use_id": tool_use_id,
+            "tool_input": tool_input,
+            "agent_id": "agent-test",
+        }),
+        managed: false,
+        decision_only: false,
+        budget: Duration::from_secs(5),
+        non_interactive: false,
+    }
+}
+
+/// `Edit` 的反向替换参数：编辑前 `old_string` 被替换成 `new_string`。
+fn edit_input(file: &Path, old_string: &str, new_string: &str) -> serde_json::Value {
+    serde_json::json!({
+        "file_path": file.to_string_lossy(),
+        "old_string": old_string,
+        "new_string": new_string,
+        "replace_all": false,
+    })
+}
+
+/// `Write` 的工具参数（只有新内容）。
+fn write_input(file: &Path, content: &str) -> serde_json::Value {
+    serde_json::json!({
+        "file_path": file.to_string_lossy(),
+        "content": content,
+        "overwrite": true,
+    })
+}
+
+/// 构造一个检查点上下文。
+fn checkpoint_ctx(message_id: &str) -> CheckpointCtx {
+    CheckpointCtx {
+        message_id: MessageId(message_id.to_string()),
+        reason: "user_message".to_string(),
+        label: None,
+        cut_message_id: None,
+        step_id: Some("step-1".to_string()),
+    }
+}
+
+/// `Edit` 的 PostToolUse：写一行记录、备份内容＝编辑前内容、`changes` 有增删、effect 带 record_id。
+#[test]
+fn edit_post_tool_use_records_change_with_backup_and_effect() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    // 编辑后内容：`beta` 已被替换成 `gamma`。
+    write(&file, "alpha\ngamma\n");
+
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("post tool use");
+
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1, "每次编辑写一行记录");
+    let row = &rows[0];
+    assert_eq!(row.session_id, SESSION);
+    assert_eq!(row.message_id, "m2", "定位到含该工具调用的消息");
+    assert_eq!(row.uuid, TOOL_MESSAGE_UUID);
+    assert_eq!(row.message_index, 1, "消息下标用于分轮");
+    assert_eq!(row.version, 1, "首次记录版本为 1");
+    assert!(!row.reverted);
+    assert_eq!(
+        row.backup_file_name,
+        format!("{}@v1", content_hash(b"alpha\nbeta\n")),
+        "备份名＝编辑前内容 hash + 版本"
+    );
+    assert_eq!(
+        read(&fixture.session_dir().join(&row.backup_file_name)),
+        "alpha\nbeta\n",
+        "备份内容＝编辑前内容"
+    );
+    assert_eq!(fixture.backup_names(), vec![row.backup_file_name.clone()]);
+
+    let changes = parse_changes(&row.changes);
+    assert_eq!(
+        (changes.insertions, changes.deletions),
+        (1, 1),
+        "beta→gamma 一增一删"
+    );
+    assert_eq!(changes.hunks.len(), 1);
+    assert_eq!(changes.hunks[0].lines, vec![" alpha", "-beta", "+gamma"]);
+
+    let effects = fixture.history.effects();
+    assert_eq!(effects.len(), 1, "每次编辑登记一条可逆变更");
+    let (effect_session, effect) = &effects[0];
+    assert_eq!(effect_session, &fixture.session);
+    assert_eq!(effect.service_key, FILE_BACKUP_SERVICE_KEY);
+    assert_eq!(effect.description, "回滚文件");
+    assert_eq!(effect.message_id, MessageId("m2".to_string()));
+    assert!(!effect.recorded_at.is_empty());
+    let payload = &fixture.payloads()[0];
+    assert_eq!(payload.file_path, file);
+    assert_eq!(payload.backup_file_name, row.backup_file_name);
+    assert_eq!(payload.record_id, Some(row.id), "载荷带 SQLite 主键");
+
+    let files = fixture
+        .store
+        .files_for_session(SESSION)
+        .expect("read history rows");
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].file_path, file);
+    assert!(files[0].last_read_at > 0, "写入刷新读取时刻");
+}
+
+/// `Write` 的 PostToolUse：旧内容取该文件最近一次备份；没有历史时退化为当前内容。
+#[test]
+fn write_post_tool_use_reuses_previous_backup_as_old_content() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("edit post tool use");
+
+    // Write 整体覆盖：旧内容只能取上一条记录的备份（alpha\nbeta\n）。
+    write(&file, "delta\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Write",
+        "toolu_2",
+        write_input(&file, "delta\n"),
+    )))
+    .expect("write post tool use");
+
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 2);
+    let second = &rows[1];
+    assert_eq!(second.version, 2, "同一文件逐次升版");
+    assert_eq!(
+        second.backup_file_name,
+        format!("{}@v2", content_hash(b"alpha\nbeta\n")),
+        "Write 的旧内容取上一条备份"
+    );
+    assert_eq!(
+        read(&fixture.session_dir().join(&second.backup_file_name)),
+        "alpha\nbeta\n"
+    );
+    let changes = parse_changes(&second.changes);
+    assert_eq!(
+        (changes.insertions, changes.deletions),
+        (1, 2),
+        "alpha\nbeta\n → delta\n：一增两删"
+    );
+    assert_eq!(fixture.payloads().len(), 2);
+}
+
+/// 同一工具调用重复到达（两条事件来源先后触发）：只写一行、只登记一条变更、不升版。
+#[test]
+fn duplicate_tool_use_is_recorded_once() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+
+    for _ in 0..2 {
+        futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+            &fixture.session,
+            "Edit",
+            "toolu_1",
+            edit_input(&file, "beta", "gamma"),
+        )))
+        .expect("post tool use");
+    }
+
+    assert_eq!(fixture.rows().len(), 1, "同一 (session, tool_use) 只落一行");
+    assert_eq!(fixture.rows()[0].version, 1, "重复事件不升版");
+    assert_eq!(fixture.history.effects().len(), 1, "重复事件不重复登记变更");
+    assert_eq!(fixture.backup_names().len(), 1, "重复事件不写额外备份");
+
+    // 同一会话的另一次工具调用仍然照常记录。
+    write(&file, "alpha\ndelta\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_2",
+        edit_input(&file, "gamma", "delta"),
+    )))
+    .expect("second tool call");
+    assert_eq!(fixture.rows().len(), 2);
+    assert_eq!(fixture.rows()[1].version, 2, "新工具调用照常升版");
+}
+
+/// `Write` 首次编辑（无历史备份）：旧内容退化为当前内容，`changes` 为空结构。
+#[test]
+fn write_without_prior_backup_falls_back_to_current_content() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "fresh\n");
+
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Write",
+        "toolu_1",
+        write_input(&file, "fresh\n"),
+    )))
+    .expect("write post tool use");
+
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].version, 1);
+    let changes = parse_changes(&rows[0].changes);
+    assert_eq!((changes.insertions, changes.deletions), (0, 0));
+    assert!(changes.hunks.is_empty(), "无变化也写空 hunks");
+}
+
+/// 非 `Edit`/`Write` 工具与非 `PostToolUse` 事件都不建立记录。
+#[test]
+fn other_tools_and_events_are_ignored() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\n");
+
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Bash",
+        "toolu_1",
+        serde_json::json!({"command": "ls"}),
+    )))
+    .expect("bash is ignored");
+    let mut request = post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "a", "b"),
+    );
+    request.hook_name = "PreToolUse".to_string();
+    futures_executor::block_on(fixture.backup.on_post_tool_use(request)).expect("other event");
+
+    assert!(fixture.rows().is_empty(), "不建立记录");
+    assert!(fixture.history.effects().is_empty(), "不登记变更");
+    assert!(fixture.backup_names().is_empty(), "不写备份");
+}
+
+/// 回退：直接全量写回备份内容；文件被改或被删都成功，写回后记录标记为已回退。
+#[test]
+fn rollback_restores_full_content_and_marks_reverted() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("edit post tool use");
+    let record_id = fixture.rows()[0].id;
+
+    let effects = fixture
+        .backup
+        .effects_in_range(&fixture.session, &MessageId("m2".to_string()), None)
+        .expect("effects in range");
+    assert_eq!(effects.len(), 1);
+    let effect = &effects[0];
+
+    // 场景一：文件已被外部改动（含工具之外的内容）。
+    write(&file, "tampered\n");
+    let report = fixture
+        .backup
+        .rollback(&fixture.session, effect)
+        .expect("rollback rewrites the backup content");
+    assert_eq!(report.rolled_back, 1);
+    assert_eq!(report.skipped, 0);
+    assert_eq!(read(&file), "alpha\nbeta\n", "全量写回备份内容");
+    let stats = report.diff_stats.expect("diff stats");
+    assert_eq!(stats.files_changed, vec![file.clone()]);
+    assert_eq!(
+        (stats.insertions, stats.deletions),
+        (1, 1),
+        "diff 从 changes 列解析"
+    );
+    assert!(
+        fixture
+            .store
+            .record(record_id)
+            .expect("read record")
+            .expect("record exists")
+            .reverted,
+        "写回后标记 reverted"
+    );
+    assert!(
+        fixture.rows().is_empty(),
+        "已回退记录不再出现在未回退查询里"
+    );
+
+    // 场景二：文件已被删除，回退仍成功（父目录存在）。
+    std::fs::remove_file(&file).expect("remove file");
+    let report = fixture
+        .backup
+        .rollback(&fixture.session, effect)
+        .expect("rollback recreates a missing file");
+    assert_eq!(report.rolled_back, 1);
+    assert_eq!(read(&file), "alpha\nbeta\n");
+}
+
+/// 回退：目标父目录不存在时先创建；备份文件缺失才返回 I/O 错误。
+#[test]
+fn rollback_creates_missing_parent_and_reports_missing_backup() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let directory = fixture._temp.path().join("nested").join("deeper");
+    std::fs::create_dir_all(&directory).expect("create directory");
+    let file = directory.join("note.txt");
+    write(&file, "alpha\ngamma\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("edit post tool use");
+    let effects = fixture
+        .backup
+        .effects_in_range(&fixture.session, &MessageId("m2".to_string()), None)
+        .expect("effects in range");
+    let effect = effects.into_iter().next().expect("one effect");
+
+    // 父目录整段删掉后回退：create_dir_all 重建目录。
+    std::fs::remove_dir_all(fixture._temp.path().join("nested")).expect("remove directory");
+    fixture
+        .backup
+        .rollback(&fixture.session, &effect)
+        .expect("rollback recreates the parent directory");
+    assert_eq!(read(&file), "alpha\nbeta\n");
+
+    // 备份文件被删掉：只有这一种情况按 I/O 失败上报。
+    let backup_path = fixture
+        .session_dir()
+        .join(&fixture.payloads()[0].backup_file_name);
+    std::fs::remove_file(&backup_path).expect("remove backup");
+    let error = fixture
+        .backup
+        .rollback(&fixture.session, &effect)
+        .expect_err("missing backup file");
+    assert!(matches!(error, HistoryError::Io(_)));
+}
+
+/// `effects_in_range`：按消息区间（含两端）返回未回退记录，会话或消息缺失时返回空列表。
+#[test]
+fn effects_in_range_maps_message_range() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(two_turn_messages());
+    let first = fixture._temp.path().join("first.txt");
+    let second = fixture._temp.path().join("second.txt");
+    write(&first, "one\nTWO\n");
+    write(&second, "three\nFOUR\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&first, "two", "TWO"),
+    )))
+    .expect("first edit");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_2",
+        edit_input(&second, "four", "FOUR"),
+    )))
+    .expect("second edit");
+
+    let paths = |effects: Vec<ReversibleEffect>| -> Vec<PathBuf> {
+        effects
+            .into_iter()
+            .map(|effect| {
+                serde_json::from_value::<FileEffectPayload>(effect.payload)
+                    .expect("payload")
+                    .file_path
+            })
+            .collect()
+    };
+    assert_eq!(
+        paths(
+            fixture
+                .backup
+                .effects_in_range(
+                    &fixture.session,
+                    &MessageId("m1".to_string()),
+                    Some(&MessageId("m2".to_string())),
+                )
+                .expect("first range")
+        ),
+        vec![first.clone()],
+        "第一轮只含第一条记录"
+    );
+    assert_eq!(
+        paths(
+            fixture
+                .backup
+                .effects_in_range(&fixture.session, &MessageId("m3".to_string()), None)
+                .expect("second range")
+        ),
+        vec![second.clone()],
+        "第二轮只含第二条记录"
+    );
+    assert_eq!(
+        paths(
+            fixture
+                .backup
+                .effects_in_range(&fixture.session, &MessageId("m1".to_string()), None)
+                .expect("whole session")
+        ),
+        vec![first, second],
+        "整段返回两条且按消息顺序"
+    );
+    assert!(
+        fixture
+            .backup
+            .effects_in_range(
+                &SessionId::from("ffffffff-ffff-4fff-8fff-ffffffffffff"),
+                &MessageId("m1".to_string()),
+                None,
+            )
+            .expect("unknown session")
+            .is_empty(),
+        "会话缺失返回空列表"
+    );
+    assert!(
+        fixture
+            .backup
+            .effects_in_range(&fixture.session, &MessageId("missing".to_string()), None)
+            .expect("unknown message")
+            .is_empty(),
+        "消息缺失返回空列表"
+    );
+}
+
+/// 文件列表查询：按最近读取时间降序、路径升序，大小取当前文件 metadata（缺失记 0）。
+#[test]
+fn get_session_files_orders_by_last_read() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let first = fixture._temp.path().join("first.txt");
+    let second = fixture._temp.path().join("second.txt");
+    write(&first, "first\n");
+    write(&second, "second input\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&first, "one", "first"),
+    )))
+    .expect("first edit");
+    // 读取时刻为毫秒，等一个 tick 保证两次读取时间不同。
+    std::thread::sleep(Duration::from_millis(3));
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_2",
+        edit_input(&second, "two", "second"),
+    )))
+    .expect("second edit");
+
+    let files = fixture
+        .backup
+        .get_session_files(&fixture.session)
+        .expect("session files");
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].file_path, second, "最近读取的排在前面");
+    assert_eq!(files[1].file_path, first);
+    assert_eq!(files[0].size, "second input\n".len() as u64);
+    assert!(files[0].last_read_at >= files[1].last_read_at);
+
+    std::fs::remove_file(&second).expect("remove tracked file");
+    let files = fixture
+        .backup
+        .get_session_files(&fixture.session)
+        .expect("session files");
+    assert_eq!(files[0].size, 0, "文件缺失时大小记 0");
+}
+
+/// 轮次 diff：按 user 消息分轮，只统计落在该轮消息区间内的记录。
+#[test]
+fn get_turn_diffs_groups_by_user_message() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(two_turn_messages());
+    let first = fixture._temp.path().join("first.txt");
+    let second = fixture._temp.path().join("second.txt");
+    write(&first, "one\nTWO\n");
+    write(&second, "three\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&first, "two", "TWO"),
+    )))
+    .expect("first edit");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Write",
+        "toolu_2",
+        write_input(&second, "three\n"),
+    )))
+    .expect("second write");
+
+    let turns = fixture
+        .backup
+        .get_turn_diffs(&fixture.session)
+        .expect("turn diffs");
+    assert_eq!(turns.len(), 2, "两条 user 消息分两轮");
+    let first_turn = &turns[0];
+    assert_eq!(first_turn.summary.turn_index, 0);
+    assert_eq!(first_turn.summary.message_id, MessageId("m1".to_string()));
+    assert_eq!(first_turn.summary.user_prompt_preview, "first turn");
+    assert_eq!(first_turn.summary.timestamp, "2026-12-01T00:00:00.000Z");
+    assert_eq!(first_turn.summary.stats.files_changed, vec![first.clone()]);
+    assert_eq!(
+        (
+            first_turn.summary.stats.insertions,
+            first_turn.summary.stats.deletions
+        ),
+        (1, 1)
+    );
+    assert_eq!(first_turn.files.len(), 1);
+    let file = &first_turn.files[0];
+    assert_eq!(file.file_path, first);
+    assert_eq!((file.insertions, file.deletions), (1, 1));
+    assert_eq!(file.hunks.len(), 1, "hunks 从 changes 列反序列化");
+    assert_eq!(file.hunks[0].lines, vec![" one", "-two", "+TWO"]);
+
+    let second_turn = &turns[1];
+    assert_eq!(second_turn.summary.turn_index, 1);
+    assert_eq!(second_turn.summary.message_id, MessageId("m3".to_string()));
+    assert_eq!(second_turn.files.len(), 1);
+    assert_eq!(second_turn.files[0].file_path, second);
+    assert!(second_turn.files[0].is_new_file, "首次纳入跟踪且无删除行");
+}
+
+/// 查询软失败：会话不存在返回 `SessionNotFound`，会话存在但没有记录时返回空列表。
+#[test]
+fn queries_return_contract_shapes_for_unknown_session() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let unknown = SessionId::from("ffffffff-ffff-4fff-8fff-ffffffffffff");
+    assert!(matches!(
+        fixture.backup.get_session_files(&unknown),
+        Err(FileHistoryError::SessionNotFound)
+    ));
+    assert!(matches!(
+        fixture.backup.get_turn_diffs(&unknown),
+        Err(FileHistoryError::SessionNotFound)
+    ));
+    assert!(
+        fixture
+            .backup
+            .get_session_files(&fixture.session)
+            .expect("known session")
+            .is_empty()
+    );
+    assert!(
+        fixture
+            .backup
+            .get_turn_diffs(&fixture.session)
+            .expect("known session")
+            .is_empty()
+    );
+}
+
+/// 检查点与恢复：checkpoint 不改状态（成功返回），restore 空操作且保留备份与记录。
+#[test]
+fn checkpoint_and_restore_are_noops() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("edit post tool use");
+
+    fixture
+        .backup
+        .checkpoint(&fixture.session, &checkpoint_ctx("m2"))
+        .expect("checkpoint succeeds");
+    fixture
+        .backup
+        .restore(&fixture.session)
+        .expect("restore succeeds");
+
+    assert_eq!(fixture.rows().len(), 1, "checkpoint/restore 不动文件历史");
+    assert_eq!(fixture.backup_names().len(), 1, "备份文件保留");
+}
+
+/// 总开关关闭：不建备份、不写记录、不登记 effect，服务侧查询空返回。
+#[test]
+fn tracking_is_noop_when_checkpointing_disabled() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let _guard = SwitchGuard;
+    // SAFETY: 用例持有 env_lock。
+    unsafe {
+        std::env::set_var("CODEAGENT3_DISABLE_FILE_CHECKPOINTING", "true");
+    }
+    assert!(!file_history_enabled(), "关闭开关优先于其他判定");
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("disabled post tool use");
+
+    assert!(fixture.rows().is_empty(), "关闭时不写记录");
+    assert!(fixture.history.effects().is_empty(), "关闭时不登记变更");
+    assert!(fixture.backup_names().is_empty(), "关闭时不写备份");
+    assert!(
+        fixture
+            .backup
+            .get_session_files(&fixture.session)
+            .expect("disabled query")
+            .is_empty(),
+        "关闭时服务侧查询空返回"
+    );
+    assert!(
+        fixture
+            .backup
+            .get_turn_diffs(&fixture.session)
+            .expect("disabled query")
+            .is_empty(),
+        "关闭时轮次 diff 空返回"
+    );
+}
+
+/// 配置：显式 `db_path` 优先，其次环境变量，否则系统临时目录下的固定文件名。
+#[test]
+fn config_resolves_db_path_in_documented_order() {
+    let _env = support::env_lock::env_lock();
+    let _guard = DbEnvGuard;
+    // SAFETY: 用例持有 env_lock。
+    unsafe {
+        std::env::set_var("CODEAGENT3_FILE_HISTORY_DB", "from-env.db");
+    }
+    let default_config = FileBackupConfig::default();
+    assert_eq!(
+        default_config.resolve_db_path(),
+        PathBuf::from("from-env.db"),
+        "环境变量优先于缺省值"
+    );
+    let explicit = FileBackupConfig {
+        db_path: Some(PathBuf::from("explicit.db")),
+    };
+    assert_eq!(
+        explicit.resolve_db_path(),
+        PathBuf::from("explicit.db"),
+        "显式配置优先于环境变量"
+    );
+    // SAFETY: 用例持有 env_lock。
+    unsafe {
+        std::env::remove_var("CODEAGENT3_FILE_HISTORY_DB");
+    }
+    assert_eq!(
+        default_config.resolve_db_path(),
+        std::env::temp_dir().join("codeagent-file-history.db"),
+        "缺省落在系统临时目录"
+    );
+}
+
+/// 会话迁移后（会话服务不再认识该会话）查询按 `SessionNotFound` 上报，不影响其它会话的记录。
+#[test]
+fn unknown_session_does_not_see_other_session_records() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    let fixture = Fixture::new(single_turn_messages("toolu_1"));
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_1",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("edit post tool use");
+
+    assert!(
+        fixture
+            .store
+            .changes_for_session("ffffffff-ffff-4fff-8fff-ffffffffffff")
+            .expect("other session rows")
+            .is_empty(),
+        "按会话隔离"
+    );
+    assert_eq!(
+        fixture
+            .store
+            .latest_version(SESSION, &file)
+            .expect("version"),
+        Some(1)
+    );
+}
+
+/// 会话视图里没有 `ToolUse` 块时：退化为最后一条 assistant 消息并仍写记录（不丢数据）。
+#[test]
+fn missing_tool_use_message_falls_back_to_last_assistant() {
+    let _env = support::env_lock::env_lock();
+    clear_switches();
+    // 工具调用 ID 不在会话视图里（模拟消息尚未落盘）。
+    let fixture = Fixture::new(vec![
+        user_message("m1", "please edit", "2026-12-01T00:00:00.000Z"),
+        tool_message("m2", "toolu_known", "Edit"),
+    ]);
+    let file = fixture._temp.path().join("note.txt");
+    write(&file, "alpha\ngamma\n");
+    futures_executor::block_on(fixture.backup.on_post_tool_use(post_tool_use(
+        &fixture.session,
+        "Edit",
+        "toolu_unknown",
+        edit_input(&file, "beta", "gamma"),
+    )))
+    .expect("post tool use");
+
+    let rows = fixture.rows();
+    assert_eq!(rows.len(), 1, "定位失败也写记录");
+    assert_eq!(rows[0].message_id, "m2", "退化为最后一条 assistant 消息");
+    let effects = fixture.history.effects();
+    assert_eq!(effects.len(), 1, "照常登记可逆变更");
+    assert_eq!(effects[0].1.message_id, MessageId("m2".to_string()));
+}
+
+/// `diff_stats` 与 `changes_for` 的逐行统计：精确统计增删行数。
+#[test]
+fn diff_stats_counts_insertions_and_deletions() {
+    use codeagent_plugin_session_management::codeagent::file_backup::{changes_for, diff_stats};
+
+    let path = PathBuf::from("note.txt");
+    let stats = diff_stats(&path, b"a\nb\nc\n", b"a\nB\nc\nd\n");
+    assert_eq!(stats.files_changed, vec![path.clone()]);
+    assert_eq!(stats.insertions, 2, "B 替换 b 记 1 增 1 删，d 追加记 1 增");
+    assert_eq!(stats.deletions, 1);
+    assert_eq!(diff_stats(&path, b"", b"only\n").insertions, 1);
+    assert_eq!(diff_stats(&path, b"only\n", b"").deletions, 1);
+
+    let changes = changes_for(
+        "l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\n",
+        "l1\nl2\nL3\nl4\nl5\nl6\nl7\nl8\n",
+    );
+    assert_eq!(changes.hunks.len(), 1);
+    assert_eq!(changes.hunks[0].old_start, 1, "带 3 行上下文");
+    assert_eq!(changes.hunks[0].lines[0], " l1");
+    assert!(changes_for("same\n", "same\n").hunks.is_empty());
+}
+
+/// 消息角色参考值：确认按 user 消息分轮的判定字段。
+#[test]
+fn user_message_role_is_user() {
+    let message = support::user_message("m1", "hi");
+    assert_eq!(message.role, MessageRole::User);
+}
