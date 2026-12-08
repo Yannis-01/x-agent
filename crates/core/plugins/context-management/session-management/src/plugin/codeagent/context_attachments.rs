@@ -14,7 +14,9 @@ use std::sync::Arc;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleWaterfall,
 };
-use context_management_contracts::context::service::ContextAttachmentsService;
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextTokenMeterService,
+};
 use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
@@ -50,7 +52,12 @@ impl Plugin for ContextAttachmentsPlugin {
 
     fn inject(&self, (): &Self::Input) -> InjectSpec {
         // 附件消息经 SessionService 写入：会话服务就绪后本插件才启动。
-        InjectSpec::none().require::<SessionService>()
+        // 预算裁剪与静态段限流按 context-token-meter 的计量结果执行：声明为可选依赖，
+        // 宿主未提供计量服务时插件照常激活，本次收集的附件全部保留。
+        // 计量服务须先于本插件发布：晚发布会让框架重启本插件，旧实例上登记的静态段随之失效。
+        InjectSpec::none()
+            .require::<SessionService>()
+            .optional::<ContextTokenMeterService>()
     }
 
     async fn apply(
