@@ -12,7 +12,7 @@ mod tool_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    ToolCallCompleted, ToolCallCompletedEvent, ToolCallStarted, ToolCallStartedEvent,
+    ToolCallCompletedEvent, ToolCallStartedEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
@@ -145,19 +145,22 @@ fn listen_tool_states(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Se
     let seen = Arc::new(Mutex::new(SeenToolCalls::default()));
     {
         let sink = Arc::clone(&seen);
-        ctx.on::<ToolCallStartedEvent>(Listener::sync(move |_, payload: ToolCallStarted| {
-            sink.lock().unwrap().started.push(payload.call_id);
+        ctx.on(Listener::<ToolCallStartedEvent>::sync(move |_, payload| {
+            sink.lock().unwrap().started.push(payload.properties.call_id);
             Ok(())
         }))
         .unwrap();
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on::<ToolCallCompletedEvent>(Listener::sync(move |_, payload: ToolCallCompleted| {
+        ctx.on(Listener::<ToolCallCompletedEvent>::sync(move |_, payload| {
             sink.lock()
                 .unwrap()
                 .completed
-                .push((payload.call_id, result_name(&payload.result)));
+                .push((
+                    payload.properties.call_id,
+                    result_name(&payload.properties.result),
+                ));
             Ok(())
         }))
         .unwrap();

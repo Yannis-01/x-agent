@@ -9,7 +9,8 @@ use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, ErrorPhase, LoopCreateError, LoopErrorReason, LoopInput, LoopOutcome, StopReason,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
-use cordis_plugin_sdk::PluginRunContext;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::{Event as _, PluginRunContext};
 use std::sync::Arc;
 use tool_execution_contracts::ToolAuthority;
 
@@ -97,12 +98,15 @@ impl LoopEngine {
             LoopStage::LoopStart | LoopStage::LoopEnd { .. } => None,
             _ => Some(ctx.current_turn.summary.turn_id.clone()),
         };
-        let _ = plugin_ctx.emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: ctx.input.session_id.clone(),
-            run_id: ctx.run_id().clone(),
-            turn_id,
-            stage,
-        });
+        let _ = plugin_ctx.emit::<LoopStageEvent>(ev::envelope(
+            LoopStageEvent::NAME,
+            LoopStageNotification {
+                session_id: ctx.input.session_id.clone(),
+                run_id: ctx.run_id().clone(),
+                turn_id,
+                stage,
+            },
+        ));
     }
 
     /// 执行一个生命周期 waterfall；返回后读取停止信号，出错时只记录错误。

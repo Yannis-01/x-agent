@@ -37,11 +37,11 @@ fn observe_stages(
 ) -> Arc<Mutex<Vec<(&'static str, LoopStageNotification)>>> {
     let notifications = Arc::new(Mutex::new(Vec::new()));
     let observed = notifications.clone();
-    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice| {
+    ctx.on(Listener::<LoopStageEvent>::sync(move |_, notice| {
         observed
             .lock()
             .unwrap()
-            .push((LoopStageEvent::NAME, notice));
+            .push((LoopStageEvent::NAME, notice.properties));
         Ok(())
     }))
     .unwrap();
@@ -245,8 +245,8 @@ async fn abort_finalizes_the_turn_and_seals_the_handle() {
 fn observe_loop_events(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let events = Arc::new(Mutex::new(Vec::new()));
     let stages = events.clone();
-    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
-        let label = match notice.stage {
+    ctx.on(Listener::<LoopStageEvent>::sync(move |_, notice| {
+        let label = match notice.properties.stage {
             LoopStage::LoopStart => "loop start",
             LoopStage::LoopEnd { .. } => "loop end",
             _ => "other stage",
@@ -840,8 +840,8 @@ impl LoopExtension for ObserveSettled {
 async fn turn_end_notification_failure_does_not_fail_the_run() {
     let (_runtime, ctx) = model_context(loop_services::final_answer_model()).await;
     let notifications = observe_stages(&ctx);
-    ctx.on::<LoopStageEvent>(Listener::sync(|_, notice: LoopStageNotification| {
-        if notice.stage == LoopStage::TurnEnd {
+    ctx.on(Listener::<LoopStageEvent>::sync(|_, notice| {
+        if notice.properties.stage == LoopStage::TurnEnd {
             return Err(CallbackError::new("observer failed"));
         }
         Ok(())

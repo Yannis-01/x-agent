@@ -44,7 +44,7 @@ pub(crate) fn mount(ctx: &PluginRunContext) -> io::Result<()> {
             let emitter = emitter.clone();
             let status_seq = Arc::clone(&status_seq);
             move |_, payload| {
-                let status = match payload.status {
+                let status = match payload.properties.status {
                     VisibilityStatus::Idle => SessionStatus::Idle(SessionStatusIdle {
                         field_type: SessionStatusIdleType::Idle,
                         running_subagents: None,
@@ -66,7 +66,7 @@ pub(crate) fn mount(ctx: &PluginRunContext) -> io::Result<()> {
                 emit_status(
                     &emitter,
                     &status_seq,
-                    payload.identity.session_id.to_string(),
+                    payload.properties.identity.session_id.to_string(),
                     status,
                 );
                 Ok(())
@@ -82,7 +82,7 @@ pub(crate) fn mount(ctx: &PluginRunContext) -> io::Result<()> {
                 emit_status(
                     &emitter,
                     &status_seq,
-                    payload.identity.session_id.to_string(),
+                    payload.properties.identity.session_id.to_string(),
                     busy_status(),
                 );
                 Ok(())

@@ -145,13 +145,13 @@ pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
                 |ctx: PluginRunContext, _: Arc<()>| async move {
                     let listener_ctx = ctx.clone();
                     let listener = Listener::<LoopStageEvent>::observer(
-                        move |_, payload: LoopStageNotification| {
+                        move |_, payload| {
                             let listener_ctx = listener_ctx.clone();
                             async move {
-                                if payload.stage != LoopStage::TurnStart {
+                                if payload.properties.stage != LoopStage::TurnStart {
                                     return Ok(());
                                 }
-                                collect_and_persist(&listener_ctx, payload).await
+                                collect_and_persist(&listener_ctx, payload.properties).await
                             }
                         },
                     )

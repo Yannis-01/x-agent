@@ -867,7 +867,8 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
             guards.push(
                 test_context
                     .ctx
-                    .on(Listener::<$event>::sync(move |_, payload: ev::AgentLifecycle| {
+                    .on(Listener::<$event>::sync(move |_, payload| {
+                        let payload = &payload.properties;
                         sink.lock().unwrap().push((
                             $name,
                             format!(
@@ -896,7 +897,8 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
             test_context
                 .ctx
                 .on(Listener::<ev::AgentCompletedEvent>::sync(
-                    move |_, payload: ev::AgentCompleted| {
+                    move |_, payload| {
+                        let payload = &payload.properties;
                         *abort_requested.lock().unwrap() = Some(payload.abort_requested);
                         sink.lock().unwrap().push((
                             "agent-runtime/agent.completed",
@@ -1003,6 +1005,7 @@ async fn run_completion_and_status_are_emitted_through_ctx() {
                 test_context
                     .ctx
                     .on(Listener::<$event>::sync(move |_, $payload| {
+                        let $payload = &$payload.properties;
                         sink.lock().unwrap().push(($name, $session, $detail));
                         Ok(())
                     }))

@@ -8,7 +8,7 @@ use context_management_contracts::{
     context::{ContextApi, RequestContext, ViewError, service::ContextService},
     pending_deps::QuerySource,
 };
-use cordis_plugin_sdk::ServiceLookupError;
+use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::ModelRef;
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role, SystemBlock,
@@ -31,7 +31,10 @@ impl LoopEngine {
         let session_id = started.session_id.clone();
         let run_id = started.run_id.clone();
         let turn_id = started.turn_id.clone();
-        let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(started);
+        let emitted = plugin_ctx.emit::<ev::ContextAssemblyStartedEvent>(ev::envelope(
+            ev::ContextAssemblyStartedEvent::NAME,
+            started,
+        ));
         Self::report_emit_failure("loop.context_assembly_started", emitted);
         let result = self.assemble_context(ctx).await;
         let outcome = match &result {
@@ -43,13 +46,15 @@ impl LoopEngine {
                 message: message.clone(),
             },
         };
-        let emitted =
-            plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(ev::ContextAssemblyCompleted {
+        let emitted = plugin_ctx.emit::<ev::ContextAssemblyCompletedEvent>(ev::envelope(
+            ev::ContextAssemblyCompletedEvent::NAME,
+            ev::ContextAssemblyCompleted {
                 session_id,
                 run_id,
                 turn_id,
                 outcome,
-            });
+            },
+        ));
         Self::report_emit_failure("loop.context_assembly_completed", emitted);
         result.map(|_| ())
     }

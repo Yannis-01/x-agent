@@ -133,6 +133,7 @@ macro_rules! record {
     ($ctx:expr, $sink:expr, $event:ty, $name:literal, |$payload:ident| $detail:expr) => {{
         let sink = Arc::clone(&$sink);
         $ctx.on(Listener::<$event>::sync(move |_, $payload| {
+            let $payload = &$payload.properties;
             sink.lock().unwrap().push(($name, $detail));
             Ok(())
         }))

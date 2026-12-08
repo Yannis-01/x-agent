@@ -66,7 +66,7 @@ impl Plugin for CompactAutoPlugin {
             move |_, payload| {
                 let auto = auto.clone();
                 async move {
-                    auto.on_loop_stage(payload).await;
+                    auto.on_loop_stage(payload.properties).await;
                     Ok(())
                 }
             }

@@ -5,6 +5,7 @@
 
 use super::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::Event as _;
 
 #[cfg(test)]
 #[path = "../../../tests/unit/v2/runtime/events.rs"]
@@ -72,14 +73,17 @@ pub(crate) fn emit(ctx: &PluginRunContext, identity: &AgentIdentity, events: &[R
                 *event,
             ),
             RuntimeEvent::StatusChanged(status) => {
-                ctx.emit::<ev::AgentStatusChangedEvent>(ev::AgentStatusChanged {
-                    identity: identity.clone(),
-                    status: *status,
-                })
+                ctx.emit::<ev::AgentStatusChangedEvent>(ev::envelope(
+                    ev::AgentStatusChangedEvent::NAME,
+                    ev::AgentStatusChanged {
+                        identity: identity.clone(),
+                        status: *status,
+                    },
+                ))
             }
-            RuntimeEvent::AgentCompleted(payload) => {
-                ctx.emit::<ev::AgentCompletedEvent>(payload.clone())
-            }
+            RuntimeEvent::AgentCompleted(payload) => ctx.emit::<ev::AgentCompletedEvent>(
+                ev::envelope(ev::AgentCompletedEvent::NAME, payload.clone()),
+            ),
         };
     }
 }
@@ -90,16 +94,22 @@ fn emit_lifecycle(
     event: state::AgentEvent,
 ) -> Result<(), cordis_plugin_sdk::DispatchError> {
     use state::AgentEvent;
+    // 生命周期事件的载荷类型相同，只是事件类型不同；统一在这里套上外层。
+    macro_rules! emit_lifecycle_event {
+        ($event:ty) => {
+            ctx.emit::<$event>(ev::envelope(<$event>::NAME, payload))
+        };
+    }
     match event {
-        AgentEvent::Created => ctx.emit::<ev::AgentCreatedEvent>(payload),
-        AgentEvent::Started => ctx.emit::<ev::AgentStartedEvent>(payload),
-        AgentEvent::Asked => ctx.emit::<ev::AgentAskedEvent>(payload),
-        AgentEvent::Replied => ctx.emit::<ev::AgentRepliedEvent>(payload),
-        AgentEvent::Aborted => ctx.emit::<ev::AgentAbortingEvent>(payload),
-        AgentEvent::Disposing => ctx.emit::<ev::AgentDisposingEvent>(payload),
-        AgentEvent::Disposed => ctx.emit::<ev::AgentDisposedEvent>(payload),
-        AgentEvent::LoopStarted => ctx.emit::<ev::LoopStartedEvent>(payload),
-        AgentEvent::LoopAborted => ctx.emit::<ev::LoopAbortingEvent>(payload),
+        AgentEvent::Created => emit_lifecycle_event!(ev::AgentCreatedEvent),
+        AgentEvent::Started => emit_lifecycle_event!(ev::AgentStartedEvent),
+        AgentEvent::Asked => emit_lifecycle_event!(ev::AgentAskedEvent),
+        AgentEvent::Replied => emit_lifecycle_event!(ev::AgentRepliedEvent),
+        AgentEvent::Aborted => emit_lifecycle_event!(ev::AgentAbortingEvent),
+        AgentEvent::Disposing => emit_lifecycle_event!(ev::AgentDisposingEvent),
+        AgentEvent::Disposed => emit_lifecycle_event!(ev::AgentDisposedEvent),
+        AgentEvent::LoopStarted => emit_lifecycle_event!(ev::LoopStartedEvent),
+        AgentEvent::LoopAborted => emit_lifecycle_event!(ev::LoopAbortingEvent),
         // Loop 结束没有独立事件：这次运行的结束由 agent.completed 报告，并带上结算后的状态。
         AgentEvent::LoopFinished => Ok(()),
     }

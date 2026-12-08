@@ -1665,6 +1665,7 @@ fn context_event_mappings(
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<ev::LlmReplyStartedEvent>::new("llm_reply_started", None, move |payload| {
+            let payload = &payload.properties;
             let session_id = payload.session_id.to_string();
             let parent_id = sessions.parent_for_assistant(session_id.as_str());
             let mut notification =
@@ -1686,6 +1687,7 @@ fn context_event_mappings(
             "llm_reply_completed",
             None,
             move |payload| {
+                let payload = &payload.properties;
                 let session_id = payload.session_id.to_string();
                 let parent_id = sessions.parent_for_assistant(session_id.as_str());
                 let info = runtime_events::reply_failed_info(&payload, parent_id.as_deref())?;
@@ -1760,6 +1762,7 @@ fn context_event_mappings(
             "llm_block_received",
             None,
             move |payload| {
+                let payload = &payload.properties;
                 runtime_notice(
                     &store,
                     &sessions,
@@ -1778,6 +1781,7 @@ fn context_event_mappings(
             "llm_chunk_received",
             None,
             move |payload| {
+                let payload = &payload.properties;
                 runtime_notice(
                     &store,
                     &sessions,
@@ -1797,6 +1801,7 @@ fn context_event_mappings(
             "tool_call_completed",
             None,
             move |payload| {
+                let payload = &payload.properties;
                 runtime_notice(
                     &store,
                     &sessions,
@@ -1819,6 +1824,7 @@ fn context_event_mappings(
             "agent_status_changed",
             Some(SESSION_STATUS_INTERVAL),
             move |payload| {
+                let payload = &payload.properties;
                 runtime_notice(
                     &store,
                     &sessions,
@@ -1835,6 +1841,7 @@ fn context_event_mappings(
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<ev::AgentStatusChangedEvent>::new("agent_status_idle", None, move |payload| {
+                let payload = &payload.properties;
             let properties = runtime_events::session_idle(&payload)?;
             let session_id = properties.session_id.clone();
             runtime_notice(
@@ -1851,6 +1858,7 @@ fn context_event_mappings(
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<ev::AgentCompletedEvent>::new("agent_completed", None, move |payload| {
+            let payload = &payload.properties;
             let session_id = payload.identity.session_id.to_string();
             runtime_notice(
                 &store,
@@ -1867,6 +1875,7 @@ fn context_event_mappings(
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<ev::AgentCompletedEvent>::new("agent_completed_error", None, move |payload| {
+                let payload = &payload.properties;
             let properties = runtime_events::session_error(&payload)?;
             let session_id = properties.session_id.clone()?;
             runtime_notice(

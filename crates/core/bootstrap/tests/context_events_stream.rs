@@ -154,9 +154,9 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     next_event(&mut running.stream, "message.created").await;
     next_event(&mut running.stream, "message.updated").await;
 
-    running
-        .probe
-        .emit::<ev::LlmReplyStartedEvent>(ev::LlmReplyStarted {
+    running.probe.emit::<ev::LlmReplyStartedEvent>(ev::envelope(
+        ev::LlmReplyStartedEvent::NAME,
+        ev::LlmReplyStarted {
             session_id: STARTED.into(),
             run_id: RunId::new("run-1"),
             turn_id: TurnId::from("turn-1"),
@@ -164,7 +164,8 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
             provider_id: "first".into(),
             model_id: "model-a".into(),
             mode: "plan".into(),
-        });
+        },
+    ));
     let frame = next_event(&mut running.stream, "message.created").await;
     assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
     let properties = message_created(&frame);
@@ -211,19 +212,22 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     // 帧同样必须能按 `core-wire` 严格解码。
     running
         .probe
-        .emit::<ev::LlmReplyCompletedEvent>(ev::LlmReplyCompleted {
-            session_id: STARTED.into(),
-            run_id: RunId::new("run-1"),
-            turn_id: TurnId::from("turn-1"),
-            message_id: "a2".into(),
-            provider_id: String::new(),
-            model_id: String::new(),
-            mode: String::new(),
-            created_at_ms: 1_700_000_000_000,
-            outcome: ev::LlmReplyOutcome::Failed {
-                error: "model stream ended without a result".into(),
+        .emit::<ev::LlmReplyCompletedEvent>(ev::envelope(
+            ev::LlmReplyCompletedEvent::NAME,
+            ev::LlmReplyCompleted {
+                session_id: STARTED.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                message_id: "a2".into(),
+                provider_id: String::new(),
+                model_id: String::new(),
+                mode: String::new(),
+                created_at_ms: 1_700_000_000_000,
+                outcome: ev::LlmReplyOutcome::Failed {
+                    error: "model stream ended without a result".into(),
+                },
             },
-        });
+        ));
     let frame = next_event(&mut running.stream, "message.updated").await;
     assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
     let EventMessageUpdatedPropertiesInfo::AssistantMessage(failed) =
@@ -245,9 +249,9 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     assert_eq!(failed.parent_id.as_deref(), Some("u1"));
 
     // 运行时没有给出模式时使用默认模式。
-    running
-        .probe
-        .emit::<ev::LlmReplyStartedEvent>(ev::LlmReplyStarted {
+    running.probe.emit::<ev::LlmReplyStartedEvent>(ev::envelope(
+        ev::LlmReplyStartedEvent::NAME,
+        ev::LlmReplyStarted {
             session_id: STARTED.into(),
             run_id: RunId::new("run-1"),
             turn_id: TurnId::from("turn-1"),
@@ -255,7 +259,8 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
             provider_id: String::new(),
             model_id: String::new(),
             mode: String::new(),
-        });
+        },
+    ));
     let frame = next_event(&mut running.stream, "message.created").await;
     let info = &message_created(&frame)["info"];
     assert_eq!(info["mode"], "normal");
@@ -789,25 +794,28 @@ async fn message_part_events_reach_the_event_stream() {
 
     running
         .probe
-        .emit::<ev::LlmBlockReceivedEvent>(ev::LlmBlockReceived {
-            session_id: PARTS.into(),
-            run_id: RunId::new("run-1"),
-            turn_id: TurnId::from("turn-1"),
-            block: domain_block(&Part::TextPart(TextPart {
-                id: "prt_0".into(),
+        .emit::<ev::LlmBlockReceivedEvent>(ev::envelope(
+            ev::LlmBlockReceivedEvent::NAME,
+            ev::LlmBlockReceived {
                 session_id: PARTS.into(),
-                message_id: "m1".into(),
-                field_type: TextPartType::Text,
-                text: "hello".into(),
-                synthetic: None,
-                ignored: None,
-                time: Some(TextPartTime {
-                    start: 1.0,
-                    end: Some(2.0),
-                }),
-                metadata: None,
-            })),
-        });
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                block: domain_block(&Part::TextPart(TextPart {
+                    id: "prt_0".into(),
+                    session_id: PARTS.into(),
+                    message_id: "m1".into(),
+                    field_type: TextPartType::Text,
+                    text: "hello".into(),
+                    synthetic: None,
+                    ignored: None,
+                    time: Some(TextPartTime {
+                        start: 1.0,
+                        end: Some(2.0),
+                    }),
+                    metadata: None,
+                })),
+            },
+        ));
     let frame = next_event(&mut running.stream, "message.part.updated").await;
     let properties = message_part_updated(&frame);
     assert_eq!(properties.session_id, PARTS);
@@ -824,15 +832,18 @@ async fn message_part_events_reach_the_event_stream() {
 
     running
         .probe
-        .emit::<ev::LlmChunkReceivedEvent>(ev::LlmChunkReceived {
-            session_id: PARTS.into(),
-            run_id: RunId::new("run-1"),
-            turn_id: TurnId::from("turn-1"),
-            message_id: "m1".into(),
-            part_id: "prt_0".into(),
-            field: ev::LlmChunkField::Text,
-            chunk: "hello".into(),
-        });
+        .emit::<ev::LlmChunkReceivedEvent>(ev::envelope(
+            ev::LlmChunkReceivedEvent::NAME,
+            ev::LlmChunkReceived {
+                session_id: PARTS.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                message_id: "m1".into(),
+                part_id: "prt_0".into(),
+                field: ev::LlmChunkField::Text,
+                chunk: "hello".into(),
+            },
+        ));
     let frame = next_event(&mut running.stream, "message.part.delta").await;
     let properties = message_part_delta(&frame);
     assert_eq!(properties.session_id, PARTS);
@@ -844,15 +855,18 @@ async fn message_part_events_reach_the_event_stream() {
     // 增量按序累积：第二条增量到达同一条流，内容与顺序都保持原样。
     running
         .probe
-        .emit::<ev::LlmChunkReceivedEvent>(ev::LlmChunkReceived {
-            session_id: PARTS.into(),
-            run_id: RunId::new("run-1"),
-            turn_id: TurnId::from("turn-1"),
-            message_id: "m1".into(),
-            part_id: "prt_0".into(),
-            field: ev::LlmChunkField::Text,
-            chunk: "!".into(),
-        });
+        .emit::<ev::LlmChunkReceivedEvent>(ev::envelope(
+            ev::LlmChunkReceivedEvent::NAME,
+            ev::LlmChunkReceived {
+                session_id: PARTS.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                message_id: "m1".into(),
+                part_id: "prt_0".into(),
+                field: ev::LlmChunkField::Text,
+                chunk: "!".into(),
+            },
+        ));
     let frame = next_event(&mut running.stream, "message.part.delta").await;
     assert_eq!(message_part_delta(&frame).delta, "!");
     running.stop().await;

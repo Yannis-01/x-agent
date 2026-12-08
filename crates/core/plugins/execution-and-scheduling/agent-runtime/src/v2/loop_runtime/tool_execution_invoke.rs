@@ -5,6 +5,7 @@ use super::{
 };
 use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolResult};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::Event as _;
 use model_access_contracts::inference::ContentBlock;
 use std::{future::Future, pin::Pin};
 use tool_execution_contracts::ToolPreparedCall;
@@ -61,15 +62,18 @@ impl LoopEngine {
         let Some((call, block)) = self.tool_call_site(ctx, index) else {
             return;
         };
-        let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(ev::ToolCallStarted {
-            session_id: ctx.input.session_id.clone(),
-            run_id: ctx.input.run_id.clone(),
-            turn_id: ctx.current_turn.summary.turn_id.clone(),
-            call_id: call.id.to_owned(),
-            tool: call.name.to_owned(),
-            input: call.input.clone(),
-            block,
-        });
+        let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(ev::envelope(
+            ev::ToolCallStartedEvent::NAME,
+            ev::ToolCallStarted {
+                session_id: ctx.input.session_id.clone(),
+                run_id: ctx.input.run_id.clone(),
+                turn_id: ctx.current_turn.summary.turn_id.clone(),
+                call_id: call.id.to_owned(),
+                tool: call.name.to_owned(),
+                input: call.input.clone(),
+                block,
+            },
+        ));
         Self::report_emit_failure("loop.tool_call_started", emitted);
     }
 
@@ -90,17 +94,20 @@ impl LoopEngine {
             return;
         };
         let input = effective.unwrap_or(call.input);
-        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(ev::ToolCallCompleted {
-            session_id: ctx.input.session_id.clone(),
-            run_id: ctx.input.run_id.clone(),
-            turn_id: ctx.current_turn.summary.turn_id.clone(),
-            call_id: call.id.to_owned(),
-            tool: call.name.to_owned(),
-            input: input.clone(),
-            block,
-            result: result.clone(),
-            ended_at_ms: super::reply_events_invoke::now_ms(),
-        });
+        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(ev::envelope(
+            ev::ToolCallCompletedEvent::NAME,
+            ev::ToolCallCompleted {
+                session_id: ctx.input.session_id.clone(),
+                run_id: ctx.input.run_id.clone(),
+                turn_id: ctx.current_turn.summary.turn_id.clone(),
+                call_id: call.id.to_owned(),
+                tool: call.name.to_owned(),
+                input: input.clone(),
+                block,
+                result: result.clone(),
+                ended_at_ms: super::reply_events_invoke::now_ms(),
+            },
+        ));
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }

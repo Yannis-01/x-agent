@@ -4,9 +4,7 @@
 mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LlmBlockReceived, LlmBlockReceivedEvent,
-};
+use agent_runtime_contracts::services::execution_and_scheduling::events::LlmBlockReceivedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
@@ -88,8 +86,8 @@ fn reasoning_and_text_model() -> impl LlmRuntimeApi + 'static {
 fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let message_ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let recorded = message_ids.clone();
-    ctx.on::<LlmBlockReceivedEvent>(Listener::sync(move |_, event: LlmBlockReceived| {
-        recorded.lock().unwrap().push(event.block.message_id);
+    ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, event| {
+        recorded.lock().unwrap().push(event.properties.block.message_id);
         Ok(())
     }))
     .unwrap();

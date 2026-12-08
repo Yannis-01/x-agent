@@ -17,6 +17,7 @@
 use super::LoopEngine;
 use agent_runtime_contracts::execution_and_scheduling::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::Event as _;
 use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{SessionId, TurnId};
 use model_access_contracts::inference::{BlockHeader, Chunk, ContentBlock, ReasoningDelta};
@@ -180,15 +181,18 @@ impl<'a> ReplyEventEmitter<'a> {
         };
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmReplyStartedEvent>(ev::LlmReplyStarted {
-                session_id: self.session_id.clone(),
-                run_id: self.run_id.clone(),
-                turn_id: self.turn_id.clone(),
-                message_id: self.message_id.clone(),
-                provider_id: self.model.provider_id.clone(),
-                model_id: self.announced_model_id.clone(),
-                mode: self.model.mode.clone(),
-            });
+            .emit::<ev::LlmReplyStartedEvent>(ev::envelope(
+                ev::LlmReplyStartedEvent::NAME,
+                ev::LlmReplyStarted {
+                    session_id: self.session_id.clone(),
+                    run_id: self.run_id.clone(),
+                    turn_id: self.turn_id.clone(),
+                    message_id: self.message_id.clone(),
+                    provider_id: self.model.provider_id.clone(),
+                    model_id: self.announced_model_id.clone(),
+                    mode: self.model.mode.clone(),
+                },
+            ));
         LoopEngine::report_emit_failure("loop.llm_reply_started", emitted);
     }
 
@@ -209,17 +213,20 @@ impl<'a> ReplyEventEmitter<'a> {
         };
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmReplyCompletedEvent>(ev::LlmReplyCompleted {
-                session_id: self.session_id.clone(),
-                run_id: self.run_id.clone(),
-                turn_id: self.turn_id.clone(),
-                message_id: self.message_id.clone(),
-                provider_id: self.model.provider_id.clone(),
-                model_id: self.announced_model_id.clone(),
-                mode: self.model.mode.clone(),
-                created_at_ms: self.announced_at_ms,
-                outcome,
-            });
+            .emit::<ev::LlmReplyCompletedEvent>(ev::envelope(
+                ev::LlmReplyCompletedEvent::NAME,
+                ev::LlmReplyCompleted {
+                    session_id: self.session_id.clone(),
+                    run_id: self.run_id.clone(),
+                    turn_id: self.turn_id.clone(),
+                    message_id: self.message_id.clone(),
+                    provider_id: self.model.provider_id.clone(),
+                    model_id: self.announced_model_id.clone(),
+                    mode: self.model.mode.clone(),
+                    created_at_ms: self.announced_at_ms,
+                    outcome,
+                },
+            ));
         LoopEngine::report_emit_failure("loop.llm_reply_completed", emitted);
     }
 
@@ -282,18 +289,21 @@ impl<'a> ReplyEventEmitter<'a> {
     ) {
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmBlockReceivedEvent>(ev::LlmBlockReceived {
-                session_id: self.session_id.clone(),
-                run_id: self.run_id.clone(),
-                turn_id: self.turn_id.clone(),
-                block: ev::LlmBlock {
-                    message_id: self.message_id.clone(),
-                    part_id: part_id(block_index),
-                    started_at_ms,
-                    ended_at_ms,
-                    content,
+            .emit::<ev::LlmBlockReceivedEvent>(ev::envelope(
+                ev::LlmBlockReceivedEvent::NAME,
+                ev::LlmBlockReceived {
+                    session_id: self.session_id.clone(),
+                    run_id: self.run_id.clone(),
+                    turn_id: self.turn_id.clone(),
+                    block: ev::LlmBlock {
+                        message_id: self.message_id.clone(),
+                        part_id: part_id(block_index),
+                        started_at_ms,
+                        ended_at_ms,
+                        content,
+                    },
                 },
-            });
+            ));
         LoopEngine::report_emit_failure("loop.llm_block_received", emitted);
     }
 
@@ -301,15 +311,18 @@ impl<'a> ReplyEventEmitter<'a> {
     fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
         let emitted = self
             .plugin_ctx
-            .emit::<ev::LlmChunkReceivedEvent>(ev::LlmChunkReceived {
-                session_id: self.session_id.clone(),
-                run_id: self.run_id.clone(),
-                turn_id: self.turn_id.clone(),
-                message_id: self.message_id.clone(),
-                part_id: part_id(block_index),
-                field,
-                chunk: chunk.to_owned(),
-            });
+            .emit::<ev::LlmChunkReceivedEvent>(ev::envelope(
+                ev::LlmChunkReceivedEvent::NAME,
+                ev::LlmChunkReceived {
+                    session_id: self.session_id.clone(),
+                    run_id: self.run_id.clone(),
+                    turn_id: self.turn_id.clone(),
+                    message_id: self.message_id.clone(),
+                    part_id: part_id(block_index),
+                    field,
+                    chunk: chunk.to_owned(),
+                },
+            ));
         LoopEngine::report_emit_failure("loop.llm_chunk_received", emitted);
     }
 }

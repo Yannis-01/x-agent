@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{self, LoopStageEvent};
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
@@ -39,7 +39,9 @@ use context_management_contracts::session_management::service::compact::{
     CompactionStartedEvent,
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
-use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
+use cordis_plugin_sdk::{
+    Event as _, Listener, ListenerOptions, PluginRunContext, ResourceError, Service,
+};
 use core_contracts::{CancellationToken, ModelRef, ModelRouteScope, SessionId, TurnId};
 use model_access_contracts::inference::{
     CodecHandle, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions, PrepareCallOptions,
@@ -552,12 +554,15 @@ async fn mount_delta_listener(
 }
 
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
-    root.emit::<LoopStageEvent>(LoopStageNotification {
-        session_id: turn.session_id,
-        run_id: RunId::new("r"),
-        turn_id: Some(turn.turn_id),
-        stage: LoopStage::TurnStart,
-    })
+    root.emit::<LoopStageEvent>(events::envelope(
+        LoopStageEvent::NAME,
+        LoopStageNotification {
+            session_id: turn.session_id,
+            run_id: RunId::new("r"),
+            turn_id: Some(turn.turn_id),
+            stage: LoopStage::TurnStart,
+        },
+    ))
     .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 }
@@ -569,12 +574,15 @@ async fn loop_stage_turn_start_requests_compaction() {
 
     harness
         .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(events::envelope(
+            LoopStageEvent::NAME,
+            LoopStageNotification {
+                session_id: session,
+                run_id: RunId::new("r"),
+                turn_id: Some(TurnId::new("r/1")),
+                stage: LoopStage::TurnStart,
+            },
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -597,12 +605,15 @@ async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
 
     harness
         .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(events::envelope(
+            LoopStageEvent::NAME,
+            LoopStageNotification {
+                session_id: session,
+                run_id: RunId::new("r"),
+                turn_id: Some(TurnId::new("r/1")),
+                stage: LoopStage::TurnStart,
+            },
+        ))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 

@@ -7,7 +7,6 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopFactory, LoopHandle, LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook, LoopStage,
-    LoopStageNotification,
 };
 use codeagent_plugin_agent_runtime::DefaultLoopFactory;
 use context_management_contracts::context::service::ContextService;
@@ -75,8 +74,8 @@ async fn lifecycle_waterfalls_run_at_the_requested_boundaries() {
     ))
     .unwrap();
     let event_calls = calls.clone();
-    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
-        let label = match notice.stage {
+    ctx.on(Listener::<LoopStageEvent>::sync(move |_, notice| {
+        let label = match notice.properties.stage {
             LoopStage::LoopStart => "loop start",
             LoopStage::TurnStart => "turn start",
             LoopStage::TurnEnd => "turn end",
@@ -218,8 +217,8 @@ async fn cordis_waterfall_precedes_notifications_for_executed_phases() {
     }))
     .unwrap();
     let event_calls = calls.clone();
-    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
-        let (phase, result) = match notice.stage {
+    ctx.on(Listener::<LoopStageEvent>::sync(move |_, notice| {
+        let (phase, result) = match notice.properties.stage {
             LoopStage::Before(phase) => (phase, None),
             LoopStage::After { phase, result, .. } => (phase, Some(result)),
             _ => return Ok(()),
@@ -381,6 +380,18 @@ async fn sdv_loop_handle_without_plugin_ctx_completes_normally() {
 }
 
 /// 上下文组装的业务调用有开始和结束事件，结束事件带组装出的消息条数。
+/// 运行时发布的通知都带统一的外层：标识、类型、时间、来源和版本由外层固定。
+macro_rules! assert_envelope {
+    ($payload:expr, $name:expr) => {{
+        assert!(!$payload.uuid.is_empty(), "uuid is filled");
+        assert_eq!($payload.r#type, $name);
+        assert_eq!($payload.source.as_deref(), Some("agent-runtime"));
+        assert_eq!($payload.version, "v1");
+        assert_eq!($payload.timestamp.len(), 24, "RFC 3339 with milliseconds");
+        assert!(($payload.timestamp).ends_with('Z'), "timestamp is UTC");
+    }};
+}
+
 #[tokio::test]
 async fn context_assembly_publishes_started_and_completed() {
     let (_runtime, plugin_ctx) = loop_services::model_context(final_answer_model()).await;
@@ -392,8 +403,9 @@ async fn context_assembly_publishes_started_and_completed() {
                 move |_, payload| {
                     sink.lock().unwrap().push((
                         ContextAssemblyStartedEvent::NAME,
-                        payload.turn_id.to_string(),
+                        payload.properties.turn_id.to_string(),
                     ));
+                    assert_envelope!(payload, ContextAssemblyStartedEvent::NAME);
                     Ok(())
                 },
             ))
@@ -404,12 +416,13 @@ async fn context_assembly_publishes_started_and_completed() {
         plugin_ctx
             .on(Listener::<ContextAssemblyCompletedEvent>::sync(
                 move |_, payload| {
-                    let detail = match payload.outcome {
+                    assert_envelope!(payload, ContextAssemblyCompletedEvent::NAME);
+                    let detail = match payload.properties.outcome {
                         ContextAssemblyOutcome::Completed { message_count } => {
-                            format!("{}:{}", payload.turn_id, message_count)
+                            format!("{}:{}", payload.properties.turn_id, message_count)
                         }
                         ContextAssemblyOutcome::Failed { reason, .. } => {
-                            format!("{}:{:?}", payload.turn_id, reason)
+                            format!("{}:{:?}", payload.properties.turn_id, reason)
                         }
                     };
                     sink.lock()
