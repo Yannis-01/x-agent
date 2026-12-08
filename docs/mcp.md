@@ -16,7 +16,7 @@
 | 建立连接、取得工具清单、转发调用 | 在本进程里充当 MCP 服务器（`codeagent mcp serve`） |
 | 把工具登记到工具运行时，调用时转回服务器 | 工具调用的审批与权限判定 |
 | 添加、移除、连接、断开的管理入口 | 子代理或单个会话专用的 MCP 服务器 |
-| 登记服务器的问询并转交答复 | 问询的界面呈现，以及问询前后的 hook |
+| 登记服务器的问询并转交答复，提供问询前后的两个挂点和 `mcp_tool` 型 Hook 的执行入口 | 问询的界面呈现；在挂点上执行声明式 Hook |
 
 依赖方向是单向的：本插件不依赖对话运行时或会话，只依赖工具运行时和配置插件。
 stdio 服务器的进程由宿主启动（见 4.4 节），插件只使用它的输入输出流。
@@ -98,6 +98,7 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 | `call_tool(server, tool, arguments)` | 调用工具，`arguments` 必须是 JSON 对象 |
 | `elicitations()` | 当前等待答复的问询 |
 | `reply_elicitation(server, id, action, content)` | 答复一条问询 |
+| `connected_servers()` | 已连接的服务器和各自的工具数，同步返回，随连接状态更新；供组装请求的上下文时使用 |
 
 连接失败不作为错误返回，而是体现在返回状态的 `state` 和 `error` 里。
 
@@ -118,6 +119,24 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 | `Cancelled` | 操作被取消 | 499 |
 
 错误信息里只有服务器名、工具名和失败原因，不包含配置内容。
+
+### 2.5 供声明式 Hook 使用的接入点
+
+类型都定义在 `mcp-contracts` 的 `hooks` 模块。MCP 客户端只提供挂点；解析 Hook 的配置、
+匹配条件和执行方式属于 hook 模块，它为这些事件注册监听方。
+
+| 接入点 | 说明 |
+|---|---|
+| `ElicitationWaterfall`（事件名 `mcp.elicitation`） | 服务器向用户发起问询之后、交给用户之前触发，入参是 `ElicitationArgs`。监听方返回决定（`ElicitationDecision`，含答复方式和填写的内容）时，MCP 客户端直接用它答复服务器，不再交给用户；返回值为空表示没有 Hook 作出决定，问询照常交给用户 |
+| `ElicitationResultWaterfall`（事件名 `mcp.elicitation_result`） | 用户答复之后、答复送回服务器之前触发，入参是 `ElicitationResultArgs`。waterfall 的结果就是最终送回服务器的答复；决定里没有填写内容时，沿用用户填写的内容 |
+| `McpToolHookExecutor`（Service 名 `codeagent.mcp.hooks`） | `mcp_tool` 型 Hook 通过 `execute(request)` 在服务器已有的连接上调用工具，不新建连接。服务器没有连接时立即返回 `ServerNotConnected`；配置里禁用的工具返回 `Denied`；服务器不提供的工具返回 `ToolNotFound`；超过 `deadline` 或被 `cancellation` 取消时分别返回 `Timeout` 和 `Cancelled` |
+
+没有监听方时，问询的行为与不接 Hook 时相同。挂点本身无法运行（事件分发失败）时同样
+如此，并记录一条警告。
+
+`ElicitationArgs` 和 `ElicitationResultArgs` 里的 `session_id` 是尽力给出的：连接是整个
+进程共用的，服务器发起问询时不带会话，MCP 客户端取这台服务器上正在执行的工具调用所属
+的会话；同一时刻有多个会话在调用时取最近开始的那一个，没有调用在进行时为空。
 
 ## 3. HTTP 接口
 
@@ -264,5 +283,8 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
   给出配置文件的位置。
 - **未实现的机制**：启动时锁定服务器、工作区信任门、熔断与自动重连、认证透传、
   动态请求头、大输出落盘，以及 `codeagent mcp serve`。
-- **问询**：服务器发起的问询会登记并等待答复，十分钟内没有答复按取消处理。
-  问询前后的 hook 尚未接入。
+- **问询**：服务器发起的问询会登记并等待答复，十分钟内没有答复按取消处理。问询
+  前后的两个挂点已经提供（见 2.5 节），把挂点映射到声明式 Hook 由 hook 模块完成。
+- **Hook 执行入口的权限**：`McpToolHookExecutor` 只检查服务器已经连接、工具没有被配置
+  禁用。调用方（智能体）层面的工具允许和拒绝列表由工具运行时在模型的工具调用上检查，
+  这个入口不经过工具运行时，所以不做这项检查。

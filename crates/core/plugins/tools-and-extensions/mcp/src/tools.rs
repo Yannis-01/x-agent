@@ -4,6 +4,7 @@
 //! 执行器把调用转回 MCP 服务。服务器的参数定义先投影到工具运行时支持的
 //! JSON Schema 子集，不能表达的约束不带入，由服务器自己校验。
 
+use crate::elicitation::InFlightSessions;
 use mcp_contracts::{McpService, McpToolInfo};
 use serde_json::{Map, Value};
 use std::collections::BTreeSet;
@@ -236,12 +237,13 @@ pub(crate) fn register(
     server: &str,
     tools: &[McpToolInfo],
     service: McpService,
+    sessions: Arc<InFlightSessions>,
 ) -> Result<ToolSet, ToolRuntimeError> {
     let owner = ToolRegistrationOwner::new();
     let mut registrations = Vec::new();
     let mut failed = None;
     for tool in tools {
-        let definition = build_definition(server, tool, &service)?;
+        let definition = build_definition(server, tool, &service, &sessions)?;
         let source = ToolSourceId::new(format!("mcp/{server}/{}", tool.name))?;
         // 登记选项随每次登记一起交给运行时，所以按需重新构造。
         let options = || ToolRegistrationOptions::new(owner.clone(), source.clone());
@@ -249,7 +251,7 @@ pub(crate) fn register(
             Ok(registration) => registrations.push(registration),
             Err(ToolRuntimeError::Duplicate { .. }) => {
                 // 同名工具来自另一台服务器或内置工具：改用带稳定后缀的名字再试一次。
-                let definition = build_hashed_definition(server, tool, &service)?;
+                let definition = build_hashed_definition(server, tool, &service, &sessions)?;
                 match runtime.register(scope, definition, options()) {
                     Ok(registration) => registrations.push(registration),
                     Err(ToolRuntimeError::Duplicate { name }) => {
@@ -281,17 +283,25 @@ fn build_definition(
     server: &str,
     tool: &McpToolInfo,
     service: &McpService,
+    sessions: &Arc<InFlightSessions>,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
-    define(&model_tool_name(server, &tool.name), tool, server, service)
+    define(
+        &model_tool_name(server, &tool.name),
+        tool,
+        server,
+        service,
+        sessions,
+    )
 }
 
 fn build_hashed_definition(
     server: &str,
     tool: &McpToolInfo,
     service: &McpService,
+    sessions: &Arc<InFlightSessions>,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     let name = hashed_tool_name(server, &tool.name);
-    define(&name, tool, server, service)
+    define(&name, tool, server, service, sessions)
 }
 
 fn define(
@@ -299,17 +309,29 @@ fn define(
     tool: &McpToolInfo,
     server: &str,
     service: &McpService,
+    sessions: &Arc<InFlightSessions>,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     let description = truncate(&tool.description, DESCRIPTION_MAX_CHARS);
     let captured = service.clone();
     let tool_name = tool.name.clone();
     let server = server.to_owned();
+    let sessions = Arc::clone(sessions);
     let executor: tool_execution_contracts::ToolExecutor =
         Arc::new(move |execution: ToolExecution| {
             let service = captured.clone();
             let tool_name = tool_name.clone();
             let server = server.clone();
+            let sessions = Arc::clone(&sessions);
             Box::pin(async move {
+                // 调用期间这台服务器发起的问询，归属于发起这次调用的会话。
+                let session = execution
+                    .prepared()
+                    .context()
+                    .access()
+                    .caller()
+                    .session_id()
+                    .clone();
+                let _session = sessions.enter(&server, session);
                 let arguments = execution.prepared().effective_arguments().clone();
                 let output = match service.call_tool(&server, &tool_name, arguments).await {
                     Ok(result) => serde_json::json!({
