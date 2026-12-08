@@ -1,7 +1,7 @@
 use super::{
     LoopContext, LoopEngine,
-    part_events_invoke::{PartEventEmitter, ReplyModel},
-    reply_events_invoke::ReplyEventEmitter,
+    part_events_invoke::PartEventEmitter,
+    reply_events_invoke::{ReplyEventEmitter, ReplyModel},
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -58,19 +58,17 @@ impl LoopEngine {
                 let api = service
                     .bind(call_context(&ctx.input), None)
                     .map_err(prepare_error)?;
+                let model = reply_model(&ctx.input);
                 //后续删除start
-                let mut parts = PartEventEmitter::new(
-                    plugin_ctx,
-                    ctx.input.session_id.as_str(),
-                    reply_model(&ctx.input).clone(),
-                );
+                let mut parts =
+                    PartEventEmitter::new(plugin_ctx, ctx.input.session_id.as_str(), model.clone());
                 //后续删除end
                 let mut replies = ReplyEventEmitter::new(
                     plugin_ctx,
                     ctx.input.session_id.clone(),
                     ctx.input.run_id.clone(),
                     ctx.current_turn.summary.turn_id.clone(),
-                    reply_model(&ctx.input),
+                    model,
                 );
                 request_model(ctx, api.as_ref(), sessions, &mut parts, &mut replies).await
             })
