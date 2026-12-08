@@ -19,7 +19,7 @@ mod store;
 mod tools;
 
 use mcp_contracts::McpStdioLauncher;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tool_execution_contracts::{ScopeKey, ToolAuthority};
 
@@ -32,6 +32,8 @@ pub struct McpConfig {
     pub launcher: Arc<dyn McpStdioLauncher>,
     /// 工具登记所在的权限作用域，由宿主签发。
     pub tool_scope: ScopeKey,
+    /// 用户级服务器所在的全局状态文件；为空时是用户主目录下的 `.cac.json`。
+    state_file: Option<PathBuf>,
 }
 
 impl McpConfig {
@@ -42,6 +44,7 @@ impl McpConfig {
             directory: Arc::from(directory.as_ref()),
             launcher,
             tool_scope: ToolAuthority::new().root_scope(),
+            state_file: None,
         }
     }
 
@@ -49,6 +52,14 @@ impl McpConfig {
     #[must_use]
     pub fn with_tool_scope(mut self, scope: ScopeKey) -> Self {
         self.tool_scope = scope;
+        self
+    }
+
+    /// 改用另一个文件存放用户级的服务器。正常运行的宿主不需要调用它；测试用它
+    /// 避免读写真实主目录下的全局状态文件。
+    #[must_use]
+    pub fn with_state_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.state_file = Some(path.as_ref().to_path_buf());
         self
     }
 }

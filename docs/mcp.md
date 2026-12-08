@@ -148,12 +148,17 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 
 | 来源 | 位置 | 作用域 |
 |---|---|---|
-| 用户级 | `~/.cac/settings.json` 的 `mcpServers` | `user` |
+| 用户级 | `~/.cac.json` 顶层的 `mcpServers` | `user` |
 | 本地级 | `<工作目录>/.cac/settings.local.json` 的 `mcpServers` | `local` |
 | 项目级 | `<工作目录>/.mcp.json` 的 `mcpServers` | `project` |
 | 运行时登记 | 内存，不写文件 | `dynamic` |
 
 同名的服务器只保留一个，优先级从高到低是：运行时登记、本地级、项目级、用户级。
+
+用户级放在 `~/.cac.json` 里，是为了与重构前的产品兼容，已有的配置可以直接使用。
+这个文件里还有其他功能的字段，写入时只替换 `mcpServers`，其余内容保留（格式会按
+统一的样式重新排版）。启停和策略列表不在全局状态文件里，仍在第 4.3 节所说的设置
+文件中。
 某个来源里的条目无法解析时，它不会遮蔽其他来源里同名的有效条目；只有确实没有可用的
 条目时，这台服务器才以“配置有误”的状态出现。
 

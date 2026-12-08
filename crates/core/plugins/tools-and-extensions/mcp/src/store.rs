@@ -1,8 +1,10 @@
 //! MCP 配置的存取。
 //!
-//! 用户级和本地级的条目保存在设置文件里，由配置插件负责读取、校验和原子写入；
-//! 项目级的条目保存在工作目录的 `.mcp.json`；运行时登记的条目只在内存里。
-//! 决策使用的启停列表和策略列表与服务器条目来自同一份设置。
+//! 用户级的服务器条目保存在用户主目录下的全局状态文件 `~/.cac.json` 的
+//! `mcpServers` 字段里，与重构前的产品放在同一个位置，原有的配置可以直接使用。
+//! 这个文件里还有其他功能的字段，写入时只替换 `mcpServers`。本地级的条目和各个
+//! 启停、策略列表保存在设置文件里，由配置插件负责读取、校验和原子写入；项目级的
+//! 条目保存在工作目录的 `.mcp.json`；运行时登记的条目只在内存里。
 
 use crate::config::SourceServers;
 use crate::decision::Policy;
@@ -22,11 +24,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 /// 区分同一进程内并发写入的临时文件。
 static TEMPORARY_FILES: AtomicU64 = AtomicU64::new(1);
+/// 全局状态文件的读和写之间只允许一个调用方，避免两次修改互相覆盖。
+static STATE_WRITE_LOCK: Mutex<()> = Mutex::new(());
 
 /// MCP 的字段在配置注册表里的所有者。
 pub(crate) const SETTINGS_OWNER: &str = "mcp";
-/// 设置文件里服务器条目所在的键。
+/// 服务器条目所在的键，在设置文件和全局状态文件里同名。
 const SERVERS_KEY: &str = "mcpServers";
+/// 全局状态文件的名称，位于用户主目录下。
+const STATE_FILE: &str = ".cac.json";
 
 /// 登记在内存里的服务器，不写配置文件。
 #[derive(Clone, Debug)]
@@ -47,9 +53,9 @@ pub(crate) struct LoadedConfig {
 /// 可以增删服务器的三个位置。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum WritableScope {
-    /// 用户级设置。
+    /// 用户级：主目录下全局状态文件里的 `mcpServers`。
     User,
-    /// 本地设置。
+    /// 本地设置：工作目录下的 `.cac/settings.local.json`。
     Local,
     /// 项目根目录的 `.mcp.json`。
     Project,
@@ -156,11 +162,14 @@ impl ProviderSettings {
     ///
     /// 字段路径与其他所有者冲突，或者注册表不可用时返回错误。
     pub fn register(registry: &ConfigSchemaRegistry) -> Result<(), SettingsError> {
+        // 服务器条目只有本地级写在设置文件里；用户级的条目在全局状态文件中。
         let writable = [WritableSource::User, WritableSource::Local];
         registry.register_fields(Registration::new(
             SETTINGS_OWNER,
             [
-                FieldSpec::object(SERVERS_KEY).open().writable_in(writable),
+                FieldSpec::object(SERVERS_KEY)
+                    .open()
+                    .writable_in([WritableSource::Local]),
                 FieldSpec::array(ListKey::Disabled.name()).writable_in(writable),
                 FieldSpec::array(ListKey::Enabled.name()).writable_in(writable),
                 FieldSpec::array("enabledMcpjsonServers").writable_in(writable),
@@ -184,7 +193,9 @@ impl ProviderSettings {
             .map_err(settings_error)
     }
 
-    /// 读取用户级、额外目录和本地级三个来源里的 MCP 字段，按优先级从低到高排列。
+    /// 读取用户级、额外目录和本地级三个来源里的设置字段，按优先级从低到高排列。
+    /// 用户级的服务器条目不在这里：它们在全局状态文件里，由 [`LocalConfigStore`]
+    /// 另行读取。这里保留用户级的其余字段，决策使用的启停和策略列表仍在其中。
     ///
     /// # Errors
     ///
@@ -219,26 +230,31 @@ impl ProviderSettings {
             let document = serde_json::to_value(values).map_err(|error| {
                 McpError::Unavailable(format!("settings cannot be read: {error}"))
             })?;
-            let servers = document
-                .get(SERVERS_KEY)
-                .and_then(Value::as_object)
-                .map(|servers| {
-                    servers
-                        .iter()
-                        .map(|(name, value)| (name.clone(), value.clone()))
-                        .collect()
-                })
-                .unwrap_or_default();
+            let servers = if source == ConfigSource::User {
+                BTreeMap::new()
+            } else {
+                document
+                    .get(SERVERS_KEY)
+                    .and_then(Value::as_object)
+                    .map(|servers| {
+                        servers
+                            .iter()
+                            .map(|(name, value)| (name.clone(), value.clone()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
             layers.push(SettingsLayer {
                 scope: match source {
                     ConfigSource::User => McpScope::User,
                     ConfigSource::Additional => McpScope::Additional,
                     _ => McpScope::Local,
                 },
-                config_path: Some(match source {
-                    ConfigSource::User => display_path(&user_settings_dir().join("settings.json")),
-                    _ => display_path(&self.local_settings_file()),
-                }),
+                config_path: if source == ConfigSource::User {
+                    None
+                } else {
+                    Some(display_path(&self.local_settings_file()))
+                },
                 servers,
                 document,
             });
@@ -295,17 +311,12 @@ impl ProviderSettings {
             .map_err(settings_error)
     }
 
-    /// 新增、覆盖或移除用户级或本地级设置里的一台服务器。`raw` 为空时移除。
+    /// 新增、覆盖或移除本地级设置里的一台服务器。`raw` 为空时移除。
     ///
     /// # Errors
     ///
     /// 配置插件无法写入，或者文件在读取之后被改动时返回错误。
-    pub async fn set_server(
-        &self,
-        scope: WritableScope,
-        name: &str,
-        raw: Option<&Value>,
-    ) -> Result<(), McpError> {
+    pub async fn set_local_server(&self, name: &str, raw: Option<&Value>) -> Result<(), McpError> {
         let path = format!("{SERVERS_KEY}.{name}");
         let edit = match raw {
             Some(raw) => SettingsEdit::Set {
@@ -314,7 +325,7 @@ impl ProviderSettings {
             },
             None => SettingsEdit::Remove { path },
         };
-        self.commit_edit(scope, edit).await
+        self.commit_edit(WritableScope::Local, edit).await
     }
 
     /// 把一个启停列表整体写入用户级或本地级设置。
@@ -356,22 +367,121 @@ impl ProviderSettings {
     }
 }
 
-/// 使用配置插件、项目文件和内存登记的存取实现。
+/// 使用配置插件、全局状态文件、项目文件和内存登记的存取实现。
 pub(crate) struct LocalConfigStore {
     directory: PathBuf,
+    /// 用户级的全局状态文件，正常情况下是主目录下的 `.cac.json`。
+    state_file: PathBuf,
     settings: Option<ProviderSettings>,
     dynamic: Mutex<BTreeMap<String, DynamicEntry>>,
 }
 
 impl LocalConfigStore {
-    /// `directory` 是服务工作目录；`settings` 为空时只读取项目文件和运行时登记。
+    /// `directory` 是服务工作目录；`settings` 为空时只读取全局状态文件、项目文件和
+    /// 运行时登记。
     pub fn new(directory: impl AsRef<Path>, settings: Option<ProviderSettings>) -> Self {
         Self {
             directory: directory.as_ref().to_path_buf(),
+            state_file: state_file(),
             settings,
             dynamic: Mutex::new(BTreeMap::new()),
         }
     }
+
+    /// 改用另一个全局状态文件。测试用它把主目录隔离到临时目录里。
+    #[must_use]
+    pub fn with_state_file(mut self, path: impl AsRef<Path>) -> Self {
+        self.state_file = path.as_ref().to_path_buf();
+        self
+    }
+}
+
+/// 全局状态文件的路径：用户主目录下的 `.cac.json`。与配置模块和技能使用记录定位
+/// 这个文件的方式一致。
+pub(crate) fn state_file() -> PathBuf {
+    std::env::home_dir()
+        .or_else(|| {
+            std::env::var_os("USERPROFILE")
+                .or_else(|| std::env::var_os("HOME"))
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(STATE_FILE)
+}
+
+/// 读出全局状态文件里的服务器条目。文件不存在，或者其中还没有 `mcpServers` 时返回
+/// 空集合。文件不是 JSON 对象，或者 `mcpServers` 不是对象时返回错误并指明文件。
+fn read_state_servers(path: &Path) -> Result<BTreeMap<String, Value>, McpError> {
+    let document = load_state_document(path)?;
+    let Some(servers) = document.get(SERVERS_KEY) else {
+        return Ok(BTreeMap::new());
+    };
+    let Some(servers) = servers.as_object() else {
+        return Err(invalid_state_file(
+            path,
+            format!("`{SERVERS_KEY}` is not an object"),
+        ));
+    };
+    Ok(servers
+        .iter()
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect())
+}
+
+/// 在全局状态文件里新增、覆盖或移除一台服务器，其余字段原样保留。`raw` 为空时移除；
+/// 移除最后一台服务器时保留空的 `mcpServers` 对象。
+fn write_state_server(path: &Path, name: &str, raw: Option<&Value>) -> Result<(), McpError> {
+    let _guard = STATE_WRITE_LOCK
+        .lock()
+        .map_err(|_| McpError::Unavailable("the state file lock is poisoned".to_owned()))?;
+    let mut document = load_state_document(path)?;
+    let servers = document
+        .as_object_mut()
+        .expect("checked by load_state_document")
+        .entry(SERVERS_KEY.to_owned())
+        .or_insert_with(|| Value::Object(Default::default()));
+    let Some(servers) = servers.as_object_mut() else {
+        return Err(invalid_state_file(
+            path,
+            format!("`{SERVERS_KEY}` is not an object"),
+        ));
+    };
+    match raw {
+        Some(raw) => {
+            servers.insert(name.to_owned(), raw.clone());
+        }
+        None => {
+            servers.remove(name);
+        }
+    }
+    let mut text = serde_json::to_string_pretty(&document).map_err(|error| {
+        McpError::Unavailable(format!("the state file cannot be written: {error}"))
+    })?;
+    text.push('\n');
+    write_atomically(path, text.as_bytes())
+}
+
+fn load_state_document(path: &Path) -> Result<Value, McpError> {
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(Value::Object(Default::default()));
+        }
+        Err(error) => return Err(McpError::Io(error)),
+    };
+    if bytes.iter().all(|byte| byte.is_ascii_whitespace()) {
+        return Ok(Value::Object(Default::default()));
+    }
+    let document: Value = serde_json::from_slice(&bytes)
+        .map_err(|error| invalid_state_file(path, format!("not valid JSON: {error}")))?;
+    if !document.is_object() {
+        return Err(invalid_state_file(path, "not a JSON object".to_owned()));
+    }
+    Ok(document)
+}
+
+fn invalid_state_file(path: &Path, reason: impl std::fmt::Display) -> McpError {
+    McpError::Invalid(format!("{}: {reason}", display_path(path)))
 }
 
 fn read_project_file(directory: PathBuf) -> Result<SourceServers, McpError> {
@@ -422,10 +532,29 @@ fn blocking<T: Send + 'static>(
 impl ConfigStore for LocalConfigStore {
     fn load(&self) -> McpFuture<'_, LoadedConfig> {
         Box::pin(async move {
-            let layers = match &self.settings {
+            let mut layers = match &self.settings {
                 Some(settings) => settings.layers().await?,
                 None => Vec::new(),
             };
+            // 用户级的服务器条目来自全局状态文件；这一层的其余字段仍取自用户级设置。
+            let state_file = self.state_file.clone();
+            let user_servers = blocking(move || read_state_servers(&state_file)).await?;
+            let config_path = Some(display_path(&self.state_file));
+            match layers
+                .iter_mut()
+                .find(|layer| layer.scope == McpScope::User)
+            {
+                Some(layer) => {
+                    layer.servers = user_servers;
+                    layer.config_path = config_path;
+                }
+                None => layers.push(SettingsLayer {
+                    scope: McpScope::User,
+                    config_path,
+                    servers: user_servers,
+                    document: Value::Object(Default::default()),
+                }),
+            }
             let directory = self.directory.clone();
             let project = blocking(move || read_project_file(directory)).await?;
             let mut policy = Policy::default();
@@ -476,6 +605,7 @@ impl ConfigStore for LocalConfigStore {
     ) -> McpFuture<'_, ()> {
         // 借用的参数先转成拥有所有权的值，返回的将来只借用存取实现本身。
         let directory = self.directory.clone();
+        let state_file = self.state_file.clone();
         let name = name.to_owned();
         let raw = raw.cloned();
         Box::pin(async move {
@@ -483,13 +613,16 @@ impl ConfigStore for LocalConfigStore {
                 WritableScope::Project => {
                     blocking(move || write_project_file(directory, name, raw)).await
                 }
-                WritableScope::User | WritableScope::Local => {
+                WritableScope::User => {
+                    blocking(move || write_state_server(&state_file, &name, raw.as_ref())).await
+                }
+                WritableScope::Local => {
                     self.settings
                         .as_ref()
                         .ok_or_else(|| {
                             McpError::Unsupported("settings storage is not available".to_owned())
                         })?
-                        .set_server(scope, &name, raw.as_ref())
+                        .set_local_server(&name, raw.as_ref())
                         .await
                 }
             }
@@ -561,18 +694,6 @@ fn settings_error(error: SettingsError) -> McpError {
         }
         other => McpError::Unavailable(other.to_string()),
     }
-}
-
-/// 用户级设置目录：`CODEAGENT3_CONFIG_DIR`，否则是主目录下的 `.cac`。
-fn user_settings_dir() -> PathBuf {
-    if let Some(directory) = std::env::var_os("CODEAGENT3_CONFIG_DIR") {
-        return PathBuf::from(directory);
-    }
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join(".cac")
 }
 
 /// 路径的展示形式：分隔符统一成正斜杠。

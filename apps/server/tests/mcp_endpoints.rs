@@ -434,13 +434,9 @@ async fn a_server_that_cannot_start_is_added_but_reported_as_failed() {
     .await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["success"], true);
-    // 用户级配置写在用户目录的设置文件里。
-    assert!(
-        body["writeLocation"]
-            .as_str()
-            .unwrap()
-            .ends_with(".cac/settings.json")
-    );
+    // 用户级配置写在主目录的全局状态文件里，与重构前的产品一致。
+    let location = body["writeLocation"].as_str().unwrap().replace('\\', "/");
+    assert!(location.ends_with("/.cac.json"), "{location}");
 
     let (status, body) = request(address, "GET", "/api/v1/mcp", Some(LAUNCHER), None).await;
     assert_eq!(status, 200, "{body}");
@@ -562,6 +558,60 @@ async fn a_command_without_an_extension_is_started_through_its_cmd_shim() {
 
     let (status, body) = request(address, "DELETE", "/api/v2/mcp/shim", Some(LAUNCHER), None).await;
     assert_eq!(status, 200, "{body}");
+    serve.abort();
+}
+
+/// 用户级的服务器写在主目录的全局状态文件 `.cac.json` 里，与重构前的产品一致；
+/// 文件里其他功能的字段保持不变。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_user_scope_server_is_written_to_the_global_state_file() {
+    let fixture = Fixture::enter().await;
+    let state_file = fixture._home.path().join(".cac.json");
+    std::fs::write(&state_file, r#"{"numStartups": 3}"#).unwrap();
+    let (address, serve) = start(&fixture).await;
+
+    let config = json!({
+        "source": "config",
+        "name": "user-smoke",
+        "scope": "user",
+        "config": { "type": "stdio", "command": "missing-mcp-program" }
+    });
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/mcp",
+        Some(LAUNCHER),
+        Some(&config),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+    let location = body["writeLocation"].as_str().unwrap().replace('\\', "/");
+    assert!(location.ends_with("/.cac.json"), "{location}");
+
+    let entry = wait_for(address, "user-smoke", |state| state == "failed").await;
+    assert_eq!(entry["scope"], "user");
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert_eq!(
+        value["mcpServers"]["user-smoke"]["command"],
+        "missing-mcp-program"
+    );
+
+    let (status, body) = request(
+        address,
+        "DELETE",
+        "/api/v2/mcp/user-smoke",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert_eq!(value["mcpServers"], json!({}));
     serve.abort();
 }
 

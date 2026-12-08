@@ -112,6 +112,7 @@ async fn mount(servers: Value) -> Harness {
         directory.path(),
         Arc::new(support::stdio_server::TestLauncher),
     )
+    .with_state_file(directory.path().join(".cac.json"))
     .with_tool_scope(authority.root_scope());
     let fiber = context
         .spawn(PreparedPlugin::prepare(McpPlugin, config).unwrap())
@@ -424,6 +425,43 @@ async fn an_added_server_is_connected_and_a_missing_program_is_reported() {
     assert!(outcome.existed);
     assert_eq!(outcome.status.state, McpServerState::Connected);
     assert_eq!(outcome.status.tools.len(), 3);
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+/// 用户级的服务器保存在全局状态文件里，与重构前的产品兼容；文件里的其他字段不变。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn user_scope_servers_are_kept_in_the_global_state_file() {
+    let harness = mount(json!({})).await;
+    let state_file = harness._directory.path().join(".cac.json");
+    std::fs::write(&state_file, r#"{"numStartups": 3}"#).unwrap();
+    let shown = state_file.to_string_lossy().replace('\\', "/");
+
+    let mut added = request(
+        "user",
+        McpTransportConfig::Stdio {
+            command: "missing-program".to_owned(),
+            args: Vec::new(),
+            env: Default::default(),
+        },
+        true,
+    );
+    added.scope = Some(McpScope::User);
+    harness.mcp.add(added).await.unwrap();
+
+    let status = status(&harness, "user").await;
+    assert_eq!(status.scope, McpScope::User);
+    assert_eq!(status.config_path.as_deref(), Some(shown.as_str()));
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert!(value["mcpServers"]["user"].is_object());
+
+    harness.mcp.remove("user", None).await.unwrap();
+    let value: Value =
+        serde_json::from_str(&std::fs::read_to_string(&state_file).unwrap()).unwrap();
+    assert_eq!(value["numStartups"], 3_i64);
+    assert_eq!(value["mcpServers"], json!({}));
 
     harness.fiber.dispose().await.unwrap();
 }

@@ -48,7 +48,11 @@ impl Plugin for McpPlugin {
         let runtime = context
             .service_snapshot::<ToolRuntimeService>()
             .map_err(io::Error::other)?;
-        let store = Arc::new(LocalConfigStore::new(config.directory.as_ref(), settings));
+        let mut store = LocalConfigStore::new(config.directory.as_ref(), settings);
+        if let Some(state_file) = &config.state_file {
+            store = store.with_state_file(state_file);
+        }
+        let store = Arc::new(store);
         let (service, run) = registry::launch(registry::RegistryOptions {
             store,
             runtime,
