@@ -4,6 +4,12 @@
 
 [CodeAgentDesign 设计规格](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/system_spec/%E4%B8%93%E9%A1%B9%E8%AE%BE%E8%AE%A1/e2e%E6%B5%8B%E8%AF%95%E6%96%B9%E6%A1%88%E8%AE%BE%E8%AE%A1.md) · [迁移前版本](https://atomgit.com/rit-cac/CodeAgentCore/blob/717d0a294cf757ef6a6044cc0afd429ab90cdf31/docs/detailed-design-index.md)
 
+## 共享进程专题
+
+共享宿主、独立 headless、双锁与跨模块验收见 [AgentDesign 共享进程详设](https://gitcode.com/rit-cac/AgentDesign/blob/d320c1743940ab4a0a258e749c6c811713b2bc14/function_spec/%E5%86%85%E6%A0%B8/%E5%85%AC%E5%85%B1%E8%AE%BE%E8%AE%A1/shared_process.md)；无法收敛的设计约束单独维护在 [未收敛问题报告](https://gitcode.com/rit-cac/AgentDesign/blob/d320c1743940ab4a0a258e749c6c811713b2bc14/function_spec/%E5%86%85%E6%A0%B8/%E5%85%AC%E5%85%B1%E8%AE%BE%E8%AE%A1/shared_process_design_conflicts.md)。
+
+[设计 MR AgentDesign !145](https://gitcode.com/rit-cac/AgentDesign/merge_requests/145) · [实现 MR AgentCore !223](https://gitcode.com/rit-cac/AgentCore/merge_requests/223)
+
 ## 设计内容对照
 
 原文以 CodeAgentCore 717d0a2 为基线。按主题核对架构决策、行为约束和失效场景。重复语义对应设计仓已有正文，可沿用的遗漏约束补入同一主题。发生冲突时，现行架构、系统规格或契约是设计依据，旧实现值与历史决策仍可从原文追溯。
