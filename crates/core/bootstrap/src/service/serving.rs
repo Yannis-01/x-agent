@@ -414,6 +414,7 @@ impl LocalService {
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
+            &self.data_dir,
         )
         .await?;
         let gateway = self.bind_tool_gateway(gateway).await?;
@@ -452,6 +453,7 @@ impl LocalService {
                 &mut self.runtime,
                 tool_runtime.as_deref(),
                 &mut self.state,
+                &self.data_dir,
             )
             .await?;
         }
@@ -520,6 +522,7 @@ impl LocalService {
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
+            &self.data_dir,
         )
         .await?;
         self.serve(

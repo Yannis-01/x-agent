@@ -109,8 +109,8 @@
       "plugin_id": "agent_coordination",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-coordination",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-agent-coordination",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "agent_runtime",

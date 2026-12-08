@@ -1,0 +1,656 @@
+//! 结果层：把派发计划登记成台账、收敛终态通知、查询与批量等待。
+//!
+//! 本层是**派发台账的唯一写入口**：执行层只负责跑，结果由这里沉淀——谁派的、跑到哪一步、
+//! 摘要多长、失败类型是什么。终止、续命与协调器的查询都读同一份记录，不各自维护影子副本
+//! （见 [`crate::subagent::types`] 的模块文档）。
+//!
+//! # 名字为什么是 `SubagentResults`
+//!
+//! 契约里已经有一个数据类 [`SubagentResult`] 表示“单个子代理的查询视图”，trait 再叫
+//! `SubagentResult` 会在 `use` 处撞名（裁决 41）。trait 用复数表示它管的是**一族**结果，
+//! 单个视图仍叫 [`SubagentResult`]。
+//!
+//! # 首终态生效
+//!
+//! 一个子代理的一次运行只会有一个终态。重复的终态通知（重试、上层收敛、双写）不改台账，
+//! 只记一条固定 WARN：把后到的通知当成新事实会让摘要与终态时间来回跳，查询方看到的历史就
+//! 不是历史了。判断与写入在同一个写锁内完成（`DispatchGate::update_record`），因此“先到
+//! 者胜”在并发下也成立。
+//!
+//! “已收场”看两件事：状态是终态，**或**已经写过 `terminal_at`。只看时间戳会漏掉“由
+//! [`DispatchGate::upsert_record`] 直接写入 `Completed` 却没有时间戳”的记录，那种记录随后
+//! 会被后到的通知改写。
+//!
+//! # 续命写台账的入口
+//!
+//! 续命是同一子代理身份上的**新一次运行**，因此它不走 [`SubagentResults::register`]，也不
+//! 能直接 [`SubagentResults::notify_terminal`]：旧终态会让“首终态生效”把新运行的终态当成
+//! 重复通知丢掉。恢复层用两个内部入口完成这件事：
+//!
+//! 1. `ResultLayer::begin_resume`：在同一个写锁内要求记录已收场，然后把它重新打开为
+//!    `Running`（清终态时间与摘要、保留失败分类）。这一步同时是**占位**：并发到达的第二次
+//!    续命会看到非终态而失败，不会在同一身份上开出两条运行。
+//! 2. `ResultLayer::classify`：新运行收场后写入或清掉失败分类，让“这次运行失败了吗、为什么”
+//!    成为台账的当前事实，而不是沿用它失败之前的旧分类。
+//!
+//! # 协调器的四个额外入口
+//!
+//! 协调器只按 trait 持有本层（`Arc<dyn SubagentResults>`），但它需要的四件事不在“登记、通知、
+//! 查询”的常规写路径上，因此本层额外暴露四个入口：
+//!
+//! 1. [`SubagentResults::record`]：读整条记录。终止的归属校验（记录的计划里是不是这个调用方）、
+//!    幂等判断（是否已经收场）与任务编号都需要计划与时间戳，结果投影给不全。
+//! 2. [`SubagentResults::classify_failure`]：派发失败时按稳定错误码写分类，与
+//!    [`SubagentResults::notify_terminal`] 配合完成一次失败结算。
+//! 3. [`SubagentResults::attach_task`]：后台/继承型受理后把任务编号写回台账，供随后终止时请求
+//!    `stop`；同步形态从不登记任务，也就不写。
+//! 4. [`SubagentResults::attach_submission`]：三种执行形态在 `run_agent` 返回后把提交标识写回
+//!    台账，供列表/查询与续命对齐运行时里的提交。
+//!
+//! 四者都是本层写锁的普通使用者，不引入绕开台账的第二条写路径。
+//!
+//! # 摘要截断
+//!
+//! 摘要按**字符**截断并保留尾部（[`truncate_tail`]）：结果总是最后才说明结论，丢头比丢尾
+//! 有用；省略号只在真的截断时出现，长度包含省略号本身，因此不会超过 [`RESULT_MAX_CHARS`]。
+//!
+//! # 没有输出位置
+//!
+//! [`SubagentResult::output_path`] 恒为 `None`：输出文件由任务运行时创建并登记在任务台账里，
+//! 进程内派发记录不持有它。本层不为此去查任务运行时——那会让一次纯内存查询依赖上游可用性，
+//! 而输出位置属于任务台账的读取路径；需要它的调用方按 `task_id` 查任务运行时。
+//! [`SubagentResult::usage`] 同理：用量来自执行时拿到的运行报告，台账不存它。
+//!
+//! # 批量等待
+//!
+//! [`SubagentResults::wait_many`] 每 50ms 轮询一次台账，全部终态就返回；超时返回**当前
+//! 快照**而不是错误——调用方常常只想要“现在到哪一步了”，把超时报成失败会让它丢掉已经完成
+//! 的那部分结果。`timeout` 为 `None` 表示一直等下去。
+
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::TaskId;
+use agent_coordination_contracts::subagent::{
+    BoxFuture, SubagentResult, SubagentStatus, SubagentTask,
+};
+use chrono::Utc;
+use core_contracts::{AgentId, SessionId};
+
+use crate::subagent::gating::DispatchGate;
+use crate::subagent::types::{DispatchPlan, DispatchRecord};
+
+/// 单次结果通知的字符上限（设计 §3.1.6.5 的 8000 字符预算）。
+///
+/// 超出部分按尾部保留；这是**本层**的上限，通知预算里的条数与总字符数由协调器在发送侧
+/// 另行计算，两者不要混用。
+pub const RESULT_MAX_CHARS: usize = 8_000;
+
+/// 唤醒摘要的字符上限。
+///
+/// 唤醒摘要（“子代理已完成”之类的一句话）在通知路径上单独受限，比完整结果短得多：它要进入
+/// 提示词，长摘要会把父级的上下文挤掉。由协调器发送通知时使用，本层只提供常量。
+pub const WAKEUP_SUMMARY_MAX_CHARS: usize = 120;
+
+/// 批量等待的轮询间隔。
+///
+/// 50ms 是“人眼察觉不到、又不会把台账读成忙等”的经验值：同步子代理常在几十毫秒内结束，
+/// 更长的间隔会让父级明显多等一截。
+const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 结果层端口：登记、终态通知、单条查询、批量等待与列表。
+///
+/// 对象安全（返回 [`BoxFuture`]）；实现是 [`ResultLayer`]。本 trait 不执行、不恢复，也不
+/// 触发通知的发送——它只管台账里的状态。
+pub trait SubagentResults: Send + Sync {
+    /// 登记一条派发计划，返回它的任务投影。
+    ///
+    /// 新记录的 `created_at` 与 `updated_at` 取同一时刻、状态为 [`SubagentStatus::Pending`]。
+    /// 同一子代理重复登记会替换旧记录（重新派发），不合并。
+    fn register<'a>(
+        &'a self,
+        plan: DispatchPlan,
+    ) -> BoxFuture<'a, Result<SubagentTask, AgentCoordinationError>>;
+
+    /// 收敛一次终态通知。
+    ///
+    /// 首个终态生效，之后的重复通知是 no-op（只记 WARN），`summary` 按
+    /// [`RESULT_MAX_CHARS`] 截断。`status` 必须是终态
+    /// （[`SubagentStatus::Completed`]、[`SubagentStatus::Failed`]、
+    /// [`SubagentStatus::Terminated`]）：参数错误先于台账状态校验，否则一次写错状态的调用会
+    /// 被“首终态生效”静默吞掉。
+    ///
+    /// 失败约定：台账里没有这个子代理 → [`AgentCoordinationError::AgentNotFound`]；状态不是
+    /// 终态 → [`AgentCoordinationError::Internal`]。
+    fn notify_terminal<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        status: SubagentStatus,
+        summary: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+
+    /// 查询单个子代理的结果视图。
+    ///
+    /// 非终态的后台/继承型记录是**正常事实**，不是卡死（裁决 50）：装配完成之前，这两类子代理
+    /// 的任何一次运行都不会走到终态——收场由任务服务结算，而任务服务还没有接线。因此 `Pending`/
+    /// `Running` 的后台记录只说明“任务仍在任务侧推进”，调用方不该据此重试、终止或报告异常。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    fn get_result<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
+
+    /// 等待一批子代理全部进入终态，或等到 `timeout` 用尽。
+    ///
+    /// 返回顺序与 `agent_ids` 一致；超时返回当时的快照（不是错误）。`timeout` 为 `None`
+    /// 表示一直等下去；过大的超时会饱和到一个足够远的截止时刻，而不会退化成“永远等待”。
+    ///
+    /// 失败约定：任一标识没有记录 → [`AgentCoordinationError::AgentNotFound`]；空切片立即
+    /// 返回空结果，不轮询。
+    fn wait_many<'a>(
+        &'a self,
+        agent_ids: &'a [AgentId],
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;
+
+    /// 列出一个父会话名下的全部记录，按创建时间排序。
+    ///
+    /// 没有记录的会话返回空列表，不是错误：父会话可能只是还没派发过。
+    fn list<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SubagentTask>, AgentCoordinationError>>;
+
+    /// 读一条完整的派发记录。
+    ///
+    /// 协调器用它做三件事：终止前的归属校验（记录的 `plan.caller.agent_id` 与调用方是否同一个）、
+    /// “是否已经收场”的幂等判断（[`SubagentStatus`] 与 `terminal_at`），以及取后台任务编号去
+    /// 请求终止。这些判断需要计划与时间戳，不是 [`SubagentResults::get_result`] 的结果投影能给全的。
+    ///
+    /// 返回值是记录副本：调用方拿到的是快照，后续写入要再走本层的方法，不会绕过台账的写锁。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    fn record<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>>;
+
+    /// 写入或清掉一条记录的失败分类。
+    ///
+    /// 协调器在一次派发失败时按 [`AgentCoordinationError::code`] 写入稳定分类，成功时不写。
+    /// 分类与终态分两步落库（终态走 [`SubagentResults::notify_terminal`]）：分类只用于恢复候选
+    /// 识别、不参与任何一致性判断，因此不值得为它把终态写入拆成两份实现。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    fn classify_failure<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        error_type: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+
+    /// 记录后台/继承型派发登记出来的任务编号，并把记录推进到 [`SubagentStatus::Running`]。
+    ///
+    /// 异步形态在受理后就把任务编号交给任务运行时，而台账要等终态通知才知道这次尝试收场；
+    /// 中间这段时间里，终止链路只能靠这里写下的编号去请求 `stop`。同时把状态从 `Pending` 推到
+    /// `Running` 并刷新 `updated_at`（裁决 51）：列表与查询因此不会把一个正在跑的后台子代理报成
+    /// “还没开始”。记录若已经收场（正常路径不会发生），只补编号、不改状态。
+    ///
+    /// 同步形态从不登记任务，也就从不调用本方法。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    fn attach_task<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        task_id: TaskId,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+
+    /// 记录这次运行受理时拿到的 submission 标识。
+    ///
+    /// 三种执行形态在 `run_agent` 返回之后各调用一次：提交标识是"这次尝试"的凭据，
+    /// [`SubagentTask::submission_id`](crate::subagent::SubagentTask) 与续命/查询据此对齐运行时里
+    /// 的提交。**不改状态**：记录仍停在 `Pending`，直到 `attach_task`（异步形态受理）或终态通知
+    /// 推进它——同步形态没有任务编号，它的状态迁移只发生在收场时。
+    ///
+    /// 与 [`SubagentResults::attach_task`] 走同一条写锁路径（分两次取锁会让"补编号"与"写终态"
+    /// 互相覆盖）。记录已经收场时仍然补写：晚到的提交标识比丢失好，它属于这次尝试而不是终态。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。调用方（执行层）只记一条
+    /// WARN，不把派发改成失败——运行已经受理，台账写不进去是另一件事。
+    fn attach_submission<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        submission_id: String,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+}
+
+/// 结果层的实现：只有一份台账句柄，内部无可变状态。
+///
+/// 门控以 `Arc` 共享：派发层用它算并发与深度，本层用它读写记录，两边看到的是同一份台账。
+pub struct ResultLayer {
+    /// 派发台账：记录按父会话分组，本层是它唯一的写入口。
+    gate: Arc<DispatchGate>,
+}
+
+impl ResultLayer {
+    /// 用台账句柄构造结果层。
+    ///
+    /// 装配方把同一个 [`DispatchGate`] 的 `Arc` 交给派发层与本层；测试按同样的形状构造。
+    pub fn new(gate: Arc<DispatchGate>) -> Self {
+        Self { gate }
+    }
+
+    /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。
+    ///
+    /// 续命复用同一子代理身份，产生的是新的一次运行。这一步必须在提交运行之前完成，理由有
+    /// 两条：
+    ///
+    /// 1. **占位**：判断“已收场”与置为 `Running` 在同一个写锁内完成，因此并发的第二次续命
+    ///    （或批量恢复里的重复标识）会看到 `Running` 而当场失败，不会在同一身份上开出两条运行。
+    /// 2. **让位**：记录离开旧终态之后，新运行的终态才不会被“首终态生效”当成重复通知丢掉。
+    ///
+    /// 清掉 `terminal_at` 与 `summary`（它们属于已经收场的那次运行），保留 `error_type`：续命
+    /// 本身还没失败或成功，分类要等新运行收场由 `classify` 覆盖；保留它让“续命途中”的诊断仍能
+    /// 看到上一次失败的原因。
+    ///
+    /// 只在恢复层内部使用：它不是结果层对外契约的一部分——trait 上的写读入口是登记、终态通知、
+    /// 单条查询、批量等待、列表，以及协调器需要的记录读取、失败分类与任务编号（共八个方法）；
+    /// “续命占位”只属于恢复层的一次运行，不该成为通用入口。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]；记录未收场（`Running`、
+    /// `Pending` 或 `Completed` 之外的活状态）→ [`AgentCoordinationError::Internal`]，`detail`
+    /// 固定为 `"the subagent is already running"`。
+    pub(crate) fn begin_resume(&self, agent_id: &AgentId) -> Result<(), AgentCoordinationError> {
+        let now = Utc::now();
+        let claimed = self.gate.update_record(agent_id, |record| {
+            if !record_is_terminal(record) {
+                return Err(AgentCoordinationError::Internal {
+                    detail: ALREADY_RUNNING_DETAIL.to_owned(),
+                });
+            }
+            record.status = SubagentStatus::Running;
+            record.terminal_at = None;
+            record.summary = None;
+            record.updated_at = now;
+            Ok(())
+        });
+        match claimed {
+            Some(result) => result,
+            None => Err(AgentCoordinationError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }),
+        }
+    }
+
+    /// 写入或清掉一条记录的失败分类。
+    ///
+    /// 续命的新运行收场之后调用：`Some(code)` 表示这次运行以失败收场、`code` 是它的稳定分类，
+    /// `None` 表示这次运行成功、旧分类必须消失（“一次成功的运行不该带着失败类型”）。
+    ///
+    /// 分类与终态分两步落库（终态走 [`SubagentResults::notify_terminal`]）：两次写之间记录可能
+    /// 短暂带着旧分类，而分类只用于恢复候选识别、不参与任何一致性判断，因此不值得为它把终态
+    /// 写入拆成两份实现。
+    ///
+    /// 恢复层用这个同步入口写分类；协调器走 [`SubagentResults::classify_failure`]（它按 trait
+    /// 持有本层，只能走对象安全的那条路）。两者写的是同一条记录、同一把锁，语义完全一致。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    pub(crate) fn classify(
+        &self,
+        agent_id: &AgentId,
+        error_type: Option<&str>,
+    ) -> Result<(), AgentCoordinationError> {
+        let error_type = error_type.map(str::to_owned);
+        let classified = self
+            .gate
+            .update_record(agent_id, |record| record.error_type = error_type);
+        match classified {
+            Some(()) => Ok(()),
+            None => Err(AgentCoordinationError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }),
+        }
+    }
+
+    /// 写入一条记录的 submission 标识（续命路径与执行层共用的同步入口）。
+    ///
+    /// 与 [`SubagentResults::attach_submission`] 是同一件事的两条入口：执行层按 trait 持有本层，
+    /// 只能走对象安全的那条；恢复层持有具体类型，直接调这里。两者写的是同一条记录、同一把锁。
+    ///
+    /// 只写 `submission_id`，**不改状态**：状态由 [`SubagentResults::attach_task`]（异步受理）与
+    /// [`SubagentResults::notify_terminal`]（收场）推进，提交标识本身不说明"跑到哪一步"。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    pub(crate) fn attach_submission(
+        &self,
+        agent_id: &AgentId,
+        submission_id: &str,
+    ) -> Result<(), AgentCoordinationError> {
+        let submission_id = submission_id.to_owned();
+        let attached = self.gate.update_record(agent_id, |record| {
+            record.submission_id = Some(submission_id)
+        });
+        match attached {
+            Some(()) => Ok(()),
+            None => Err(AgentCoordinationError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            }),
+        }
+    }
+}
+
+impl SubagentResults for ResultLayer {
+    /// 见 [`SubagentResults::register`]。
+    fn register<'a>(
+        &'a self,
+        plan: DispatchPlan,
+    ) -> BoxFuture<'a, Result<SubagentTask, AgentCoordinationError>> {
+        Box::pin(async move {
+            let now = Utc::now();
+            let record = DispatchRecord {
+                plan,
+                status: SubagentStatus::Pending,
+                submission_id: None,
+                task_id: None,
+                summary: None,
+                error_type: None,
+                created_at: now,
+                updated_at: now,
+                terminal_at: None,
+            };
+            let task = task_projection(&record);
+            let parent_session = record.plan.parent_session_id.clone();
+            self.gate.upsert_record(&parent_session, record);
+            Ok(task)
+        })
+    }
+
+    /// 见 [`SubagentResults::notify_terminal`]。
+    fn notify_terminal<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        status: SubagentStatus,
+        summary: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move {
+            // 先校验参数：写错状态是调用方的 bug，不该被“首终态生效”当成重复通知咽下去。
+            if !is_terminal(status) {
+                return Err(AgentCoordinationError::Internal {
+                    detail: format!("the status {status:?} of agent {agent_id} is not terminal"),
+                });
+            }
+            let now = Utc::now();
+            let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
+            let stored = self.gate.update_record(agent_id, |record| {
+                if record_is_terminal(record) {
+                    return Err(());
+                }
+                record.status = status;
+                record.summary = summary;
+                record.updated_at = now;
+                record.terminal_at = Some(now);
+                Ok(())
+            });
+            match stored {
+                // 记录不在台账里：调用方问的是一个本进程从未派发过的子代理。
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+                // 已经收过终态：后到的通知只留一条固定诊断，不改台账。
+                Some(Err(())) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        "a terminal notification arrived for an agent that had already reached a terminal state"
+                    );
+                    Ok(())
+                }
+                Some(Ok(())) => Ok(()),
+            }
+        })
+    }
+
+    /// 见 [`SubagentResults::get_result`]。
+    fn get_result<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
+        Box::pin(async move {
+            self.gate
+                .with_record(agent_id, result_projection)
+                .ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                })
+        })
+    }
+
+    /// 见 [`SubagentResults::wait_many`]。
+    fn wait_many<'a>(
+        &'a self,
+        agent_ids: &'a [AgentId],
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
+        Box::pin(async move {
+            if agent_ids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let deadline = deadline_of(timeout);
+            loop {
+                // 未知标识在第一次快照里就报出来：台账只增不删，先校验一遍再轮询并不比
+                // 边取边校验更安全，反而多扫一遍台账。
+                let snapshots = self.snapshots(agent_ids)?;
+                let all_terminal = snapshots.iter().all(result_is_terminal);
+                let expired = deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                if all_terminal || expired {
+                    return Ok(snapshots);
+                }
+                tokio::time::sleep(POLL_INTERVAL).await;
+            }
+        })
+    }
+
+    /// 见 [`SubagentResults::list`]。
+    fn list<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SubagentTask>, AgentCoordinationError>> {
+        Box::pin(async move {
+            let mut tasks: Vec<SubagentTask> = self
+                .gate
+                .session_state(parent_session)
+                .records()
+                .values()
+                .map(task_projection)
+                .collect();
+            // 台账按标识索引，列表要按创建时间：时间相同（同一纳秒）时再按标识定序，
+            // 让返回顺序在任何时钟精度下都稳定。
+            tasks.sort_by(|left, right| {
+                left.created_at
+                    .cmp(&right.created_at)
+                    .then_with(|| left.agent_id.cmp(&right.agent_id))
+            });
+            Ok(tasks)
+        })
+    }
+
+    /// 见 [`SubagentResults::record`]。
+    fn record<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>> {
+        Box::pin(async move {
+            self.gate
+                .record(agent_id)
+                .ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                })
+        })
+    }
+
+    /// 见 [`SubagentResults::classify_failure`]。
+    fn classify_failure<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        error_type: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move { self.classify(agent_id, error_type) })
+    }
+
+    /// 见 [`SubagentResults::attach_task`]。
+    ///
+    /// 状态推进只在记录还没收场时发生：已经写下终态时间的记录不该被“受理”改回 `Running`。
+    /// 记录收场之后仍然补写任务编号——编号是这次尝试的凭据，晚到也比丢失好。
+    fn attach_task<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        task_id: TaskId,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move {
+            let now = Utc::now();
+            let attached = self.gate.update_record(agent_id, |record| {
+                record.task_id = Some(task_id);
+                if !record_is_terminal(record) {
+                    record.status = SubagentStatus::Running;
+                    record.updated_at = now;
+                }
+            });
+            match attached {
+                Some(()) => Ok(()),
+                None => Err(AgentCoordinationError::AgentNotFound {
+                    agent_id: agent_id.to_string(),
+                }),
+            }
+        })
+    }
+
+    /// 见 [`SubagentResults::attach_submission`]：写提交标识，不改状态。
+    fn attach_submission<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        submission_id: String,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move { ResultLayer::attach_submission(self, agent_id, &submission_id) })
+    }
+}
+
+impl ResultLayer {
+    /// 按给定顺序取一批结果快照。
+    ///
+    /// 未知标识在第一次取快照时就以 [`AgentCoordinationError::AgentNotFound`] 报出；这里把
+    /// `None` 当错误而不是 `unwrap`——台账是进程内状态，用 `expect` 会把“记录被并发替换掉”
+    /// 变成 panic。
+    fn snapshots(
+        &self,
+        agent_ids: &[AgentId],
+    ) -> Result<Vec<SubagentResult>, AgentCoordinationError> {
+        agent_ids
+            .iter()
+            .map(|agent_id| {
+                self.gate
+                    .with_record(agent_id, result_projection)
+                    .ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                        agent_id: agent_id.to_string(),
+                    })
+            })
+            .collect()
+    }
+}
+
+/// 状态是否是终态：只有这三个会写 `terminal_at`。
+fn is_terminal(status: SubagentStatus) -> bool {
+    matches!(
+        status,
+        SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Terminated
+    )
+}
+
+/// 记录是否已经收场：状态是终态，**或**已经写过终态时间。
+///
+/// 两个条件都要看：台账允许调用方用 [`DispatchGate::upsert_record`] 直接写入 `Completed`
+/// 而不带时间戳，只看 `terminal_at` 会让这种记录被后到的通知改写。
+///
+/// 协调器做终止的幂等判断时用同一个口径：收场之后既没有可中断的 Run，也没有可结算的排队输入。
+pub(crate) fn record_is_terminal(record: &DispatchRecord) -> bool {
+    is_terminal(record.status) || record.terminal_at.is_some()
+}
+
+/// 结果快照是否已经收场；口径与 [`record_is_terminal`] 一致。
+fn result_is_terminal(result: &SubagentResult) -> bool {
+    is_terminal(result.status) || result.terminal_at.is_some()
+}
+
+/// 把超时换算成截止时刻；`None` 表示一直等下去。
+///
+/// 过大的超时会被饱和到一个足够远的截止时刻（[`FAR_FUTURE`]），而不是让 `Instant` 溢出后
+/// 悄悄退化成“永远等待”：调用方明确给了上限，就必须有一个上限。极端情况下连饱和后的值都
+/// 加不上（`Instant` 表示范围极小），此时才退化为没有截止时间——仍然不 panic。
+fn deadline_of(timeout: Option<Duration>) -> Option<Instant> {
+    let timeout = timeout?;
+    let now = Instant::now();
+    now.checked_add(timeout.min(FAR_FUTURE))
+        .or_else(|| now.checked_add(FAR_FUTURE))
+}
+
+/// 超时饱和用的“足够远”的时刻：一百年。批量等待的实际上限是会话寿命，远小于它。
+const FAR_FUTURE: Duration = Duration::from_secs(60 * 60 * 24 * 365 * 100);
+
+/// 续命占位失败时的固定 `detail`，与判定条件一起构成契约。
+///
+/// 并发到达的续命无论在哪一步被拒（结果层占位，还是恢复层的前置校验），拿到的都是这一句：
+/// 调用方据此知道“不是这次续命写错了什么，而是同一个子代理已经在跑”。
+pub(crate) const ALREADY_RUNNING_DETAIL: &str = "the subagent is already running";
+
+/// 记录 → 任务投影（列表与登记共用同一份字段翻译）。
+fn task_projection(record: &DispatchRecord) -> SubagentTask {
+    SubagentTask {
+        submission_id: record.submission_id.clone(),
+        agent_id: record.plan.agent_id.clone(),
+        parent_agent_id: record.plan.parent_agent_id.clone(),
+        parent_session_id: record.plan.parent_session_id.clone(),
+        agent_type: record.plan.input.agent_type.clone(),
+        description: record.plan.input.description.clone(),
+        form: record.plan.form,
+        status: record.status,
+        created_at: record.created_at,
+        updated_at: record.updated_at,
+        terminal_at: record.terminal_at,
+    }
+}
+
+/// 记录 → 结果投影。
+///
+/// `output_path` 与 `usage` 恒为 `None`，理由见模块文档“没有输出位置”。
+fn result_projection(record: &DispatchRecord) -> SubagentResult {
+    SubagentResult {
+        agent_id: record.plan.agent_id.clone(),
+        task_id: record.task_id.clone(),
+        status: record.status,
+        summary: record.summary.clone(),
+        output_path: None,
+        terminal_at: record.terminal_at,
+        usage: None,
+        error_type: record.error_type.clone(),
+    }
+}
+
+/// 按字符保留尾部，截断时在前面补一个省略号。
+///
+/// 长度按 `char` 而不是字节算：按字节截会把多字节字符切成无效的 UTF-8。返回值满足
+/// `chars().count() <= limit`——省略号计入上限，因此截断后正好是 `limit` 个字符；
+/// 未截断时原样返回，连省略号都不加，调用方据此判断“有没有被截过”。`limit` 为 0 时
+/// 只能返回空串：连省略号都放不下。
+pub fn truncate_tail(text: &str, limit: usize) -> String {
+    let length = text.chars().count();
+    if length <= limit {
+        return text.to_owned();
+    }
+    if limit == 0 {
+        return String::new();
+    }
+    let tail: String = text.chars().skip(length - (limit - 1)).collect();
+    format!("…{tail}")
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/subagent/result/tests.rs"]
+mod tests;
