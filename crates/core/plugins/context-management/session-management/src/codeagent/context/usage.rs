@@ -1,0 +1,111 @@
+//! 轮尾用量：本轮出现新的 API usage 时，把它与包含新消息的上下文估算发布成 `context/usage`。
+
+use agent_runtime_contracts::TurnAdmissionScope;
+use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
+use context_management_contracts::session::{Message, MessageId, MessageKind};
+use model_access_contracts::ModelSelectionBackend;
+use model_selection_contracts::services::ModelSelector;
+
+use super::*;
+use crate::codeagent::context_token_meter::ContextTokenMeter;
+
+impl Context {
+    /// 当前上下文里最新的 usage 锚点，口径与计量服务的回溯一致：压缩边界之前的历史不属于
+    /// 当前上下文，回溯到边界即停止。会话消息不可读时没有锚点。
+    pub fn usage_anchor(&self, session_id: &SessionId) -> Option<MessageId> {
+        let view = self.inner.messages(session_id, None).ok()?;
+        latest_usage_anchor(&view.messages)
+    }
+
+    /// 轮次结束处理器：读取会话消息、最近一次 API usage 与上下文估算后发布 `context/usage`。
+    ///
+    /// `anchor_at_start` 是本轮开始时的用量锚点（开始时没有锚点就是 `None`）。只发布本轮新
+    /// 出现的锚点：最新锚点与开始时相同，说明本轮没有新的模型用量，不把上一轮的用量再发
+    /// 一次。计量服务缺席或压缩之后还没有 API usage 时不发布：没有真实用量就没有可对外
+    /// 表达的数值，不发全零通知。模型解析失败时 `estimate_total_usage` 退回最近一次 API
+    /// usage 的合计，不伪造新增消息的估算。
+    pub fn publish_usage(&self, session_id: &SessionId, anchor_at_start: Option<MessageId>) {
+        let inner = &self.inner;
+        let Some(meter) = inner.meter() else {
+            return;
+        };
+        let view = match inner.messages(session_id, None) {
+            Ok(view) => view,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    error = ?error,
+                    "context_usage_messages_unavailable"
+                );
+                return;
+            }
+        };
+        if latest_usage_anchor(&view.messages) == anchor_at_start {
+            return;
+        }
+        let usage = match meter.api.get_last_api_usage(session_id, &view.messages) {
+            Ok(Some(usage)) => usage,
+            Ok(None) => return,
+            Err(error) => {
+                log_meter_error("context_usage_unavailable", session_id, error);
+                return;
+            }
+        };
+        let model = inner.run.get::<ModelSelector>().ok().and_then(|selector| {
+            selector
+                .call(|selector, _| {
+                    selector.current(session_id.as_str(), TurnAdmissionScope::Launcher)
+                })
+                .ok()
+                .and_then(Result::ok)
+                .map(|choice| choice.model)
+        });
+        // 真实用量合计：没有可用模型时无法估算新增消息，取最近一次 API usage 的总和作为兜底。
+        let total_usage = usage
+            .input_tokens
+            .saturating_add(usage.output_tokens)
+            .saturating_add(usage.cache_creation_input_tokens)
+            .saturating_add(usage.cache_read_input_tokens);
+        let estimate_total_usage = model
+            .as_ref()
+            .and_then(|model| {
+                let tools = inner.tools(session_id);
+                meter
+                    .api
+                    .get_token(session_id, &view.messages, &tools, model, false)
+                    .ok()
+            })
+            .unwrap_or(total_usage);
+        let payload = ContextUsage {
+            session_id: session_id.clone(),
+            input_usage: usage.input_tokens,
+            output_usage: usage.output_tokens,
+            cache_usage: usage
+                .cache_creation_input_tokens
+                .saturating_add(usage.cache_read_input_tokens),
+            estimate_total_usage,
+        };
+        if let Err(error) = inner.run.context().emit::<ContextUsageEvent>(payload) {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = %session_id,
+                error = ?error,
+                "context_usage_publish_failed"
+            );
+        }
+    }
+}
+
+/// 最新的 usage 锚点。
+fn latest_usage_anchor(messages: &[Message]) -> Option<MessageId> {
+    for message in messages.iter().rev() {
+        if message.kind == MessageKind::CompactBoundary {
+            return None;
+        }
+        if ContextTokenMeter::is_usage_anchor(message) {
+            return Some(message.id.clone());
+        }
+    }
+    None
+}

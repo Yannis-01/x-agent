@@ -14,6 +14,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_runtime_contracts::TurnAdmissionScope;
+use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+// 被测插件订阅的是运行时仍在发布的旧事件名，见 `plugin/codeagent/context.rs` 的说明。
+#[allow(deprecated)]
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageEvent, LoopStageNotification,
+};
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
@@ -26,6 +33,7 @@ use context_management_contracts::context::context_token_meter::{
     CountTokensError, McpToolTokenDetail, MemoryFileTokenDetail, MeterError, SkillTokenDetail,
     TokenCategory, TokenDetails, TokenEstimate,
 };
+use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent, ContextService,
     ContextTokenMeterService,
@@ -58,10 +66,15 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::CancellationToken;
 use core_contracts::ModelRef;
+use core_contracts::ModelRole;
+use core_contracts::ModelRouteScope;
 use core_contracts::SessionId;
+use core_contracts::TurnId;
 use model_access_contracts::inference::{
     AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
 };
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError, SessionModelChoice};
+use model_selection_contracts::services::ModelSelector;
 
 /// 依次挂载 `FakeSessionPlugin` → `FakePromptPlugin`（"SYS"）→ `ContextPlugin`。
 async fn mounted(fake: Arc<support::FakeSession>) -> (Runtime, Context, Arc<ContextService>) {
@@ -555,6 +568,278 @@ impl Plugin for FakeMeterPlugin {
         }))?;
         Ok(())
     }
+}
+
+/// 任意会话都解析到给定模型的选模假件。
+struct FixedSelection {
+    model: ModelRef,
+}
+
+impl ModelSelectionBackend for FixedSelection {
+    fn current(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<SessionModelChoice, ModelSelectionError> {
+        Ok(SessionModelChoice {
+            model: self.model.clone(),
+            stored: None,
+            revision: None,
+        })
+    }
+
+    fn select_for_session(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+        _model: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        Ok(())
+    }
+
+    fn restore_default(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn resolve_role(
+        &self,
+        _role: ModelRole,
+        _session_id: Option<&str>,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn default_preference(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        Ok(Some(self.model.clone()))
+    }
+
+    fn set_default(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _model: Option<&ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        Ok(())
+    }
+
+    fn initial_model(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn initial_model_for(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _routes: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+}
+
+/// 把固定选模服务发布为当前代次的 `ModelSelector`。
+struct FixedSelectorPlugin;
+
+impl Plugin for FixedSelectorPlugin {
+    type Config = Arc<ModelSelector>;
+    type Input = Arc<ModelSelector>;
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        ModelSelector::NAME
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        selector: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context.provide(Arc::clone(selector))?;
+        Ok(())
+    }
+}
+
+/// 用量用例共用的 API usage：输入 12、输出 3、缓存写入 5、缓存命中 4。
+fn api_usage() -> NormalizedTokenUsage {
+    NormalizedTokenUsage {
+        input_tokens: 12,
+        output_tokens: 3,
+        cache_creation_input_tokens: 5,
+        cache_read_input_tokens: 4,
+    }
+}
+
+/// 带 API usage 的助手消息：`context/usage` 以它判定本轮是否有新的模型用量。
+fn usage_message(id: &str, usage: NormalizedTokenUsage) -> Message {
+    let mut message = msg(id, MessageRole::Assistant);
+    message.usage = Some(usage);
+    message
+}
+
+/// 同一次运行里的轮次阶段通知。
+fn loop_stage(session: &SessionId, stage: LoopStage) -> LoopStageNotification {
+    LoopStageNotification {
+        session_id: session.clone(),
+        run_id: RunId::new("r"),
+        turn_id: Some(TurnId::new("r/1")),
+        stage,
+    }
+}
+
+/// 像运行时一样发布一次轮次阶段通知。
+#[allow(deprecated)]
+fn emit_stage(root: &Context, notification: LoopStageNotification) {
+    root.emit::<LoopStageEvent>(notification).unwrap();
+}
+
+/// 挂上计量假件与固定选模服务后启动 `ContextPlugin`，并订阅 `context/usage`。
+/// 返回已收到的用量事件；订阅句柄须存活到断言结束。
+async fn mounted_for_usage(
+    fake: Arc<support::FakeSession>,
+    meter: Arc<FakeMeter>,
+) -> (
+    (Runtime, Context, Arc<ContextService>),
+    Arc<Mutex<Vec<ContextUsage>>>,
+    FiberHandle,
+) {
+    let mounted = mounted_with_setup(
+        Arc::clone(&fake),
+        FakePrompt::new("SYS"),
+        |root| async move {
+            root.plugin(FakeMeterPlugin, meter).await.unwrap();
+            root.plugin(
+                FixedSelectorPlugin,
+                Arc::new(ModelSelector::new(FixedSelection {
+                    model: support::model_ref("model-a"),
+                })),
+            )
+            .await
+            .unwrap();
+        },
+    )
+    .await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let hook = subscribe(
+        &mounted.1,
+        Listener::<ContextUsageEvent>::sync({
+            let seen = Arc::clone(&seen);
+            move |_, usage| {
+                seen.lock().unwrap().push(usage);
+                Ok(())
+            }
+        }),
+    )
+    .await;
+    (mounted, seen, hook)
+}
+
+/// 轮次结束发布 `context/usage`：输入/输出/缓存取自本轮新落库的 API usage，缓存用量是缓存
+/// 写入与命中之和；估算总量走 token meter 的上下文总量口径，按整份消息序列估算（假件按
+/// 每条 7 个 token 计，本轮新增的回复也在其中）。
+#[tokio::test]
+async fn turn_end_publishes_context_usage() {
+    let fake = Arc::new(support::FakeSession::new());
+    let session = SessionId::from("s");
+    fake.register(&session);
+    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    let meter = Arc::new(FakeMeter::working(7, 0, 0, 200_000).with_last_usage(api_usage()));
+    let ((runtime, root, _service), seen, _hook) =
+        mounted_for_usage(Arc::clone(&fake), meter).await;
+
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnStart));
+    // 本轮的模型回复在轮次结束前落库。
+    fake.set_messages(vec![
+        msg("m1", MessageRole::User),
+        usage_message("m2", api_usage()),
+    ]);
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnEnd));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].session_id, session);
+    assert_eq!(seen[0].input_usage, 12);
+    assert_eq!(seen[0].output_usage, 3);
+    assert_eq!(seen[0].cache_usage, 9);
+    assert_eq!(seen[0].estimate_total_usage, 14);
+    drop(seen);
+    drop(runtime);
+}
+
+/// 本轮没有新的 API usage 时不发布：上一轮的用量仍在消息里，但不能当作本轮的再发一次。
+#[tokio::test]
+async fn turn_end_without_new_api_usage_does_not_publish() {
+    let fake = Arc::new(support::FakeSession::new());
+    let session = SessionId::from("s");
+    fake.register(&session);
+    let previous = vec![usage_message("m1", api_usage())];
+    fake.set_messages(previous.clone());
+    let meter = Arc::new(FakeMeter::working(7, 0, 0, 200_000).with_last_usage(api_usage()));
+    let ((runtime, root, _service), seen, _hook) =
+        mounted_for_usage(Arc::clone(&fake), meter).await;
+
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnStart));
+    // 本轮没有模型回复：消息序列与开始时相同。
+    fake.set_messages(previous);
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnEnd));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    assert!(seen.lock().unwrap().is_empty());
+    drop(runtime);
+}
+
+/// 还没有 API usage 时不发布：全零通知只会让客户端误以为用量已知。
+#[tokio::test]
+async fn turn_end_without_api_usage_does_not_publish() {
+    let fake = Arc::new(support::FakeSession::new());
+    let session = SessionId::from("s");
+    fake.register(&session);
+    fake.set_messages(vec![msg("m1", MessageRole::Assistant)]);
+    let meter = Arc::new(FakeMeter::working(7, 0, 0, 200_000));
+    let ((runtime, root, _service), seen, _hook) =
+        mounted_for_usage(Arc::clone(&fake), meter).await;
+
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnStart));
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnEnd));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    assert!(seen.lock().unwrap().is_empty());
+    drop(runtime);
+}
+
+/// 没有看到本轮开始时不发布：缺少开始时的锚点，无法判定用量是否属于本轮。
+#[tokio::test]
+async fn turn_end_without_turn_start_does_not_publish() {
+    let fake = Arc::new(support::FakeSession::new());
+    let session = SessionId::from("s");
+    fake.register(&session);
+    fake.set_messages(vec![usage_message("m1", api_usage())]);
+    let meter = Arc::new(FakeMeter::working(7, 0, 0, 200_000).with_last_usage(api_usage()));
+    let ((runtime, root, _service), seen, _hook) =
+        mounted_for_usage(Arc::clone(&fake), meter).await;
+
+    emit_stage(&root, loop_stage(&session, LoopStage::TurnEnd));
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    assert!(seen.lock().unwrap().is_empty());
+    drop(runtime);
 }
 
 /// 假序列化注册表：只认非字符串负载（如 `u32`），字符串负载回报"无序列化实现"，
