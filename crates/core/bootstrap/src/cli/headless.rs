@@ -10,6 +10,7 @@ use codeagent_plugin_cli_headless_commands::{
 use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
+use core_contracts::SessionId;
 use std::{io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, sync::oneshot};
 
@@ -97,13 +98,7 @@ async fn run_prompt(
             io::Error::other(format!("the session could not be created: {error:?}"))
         })?;
     let session = created.context.session_id;
-    // 选项只做转交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
-    let options = agent_options(request, session.as_str());
-    let submission = RunAgentRequest::new(
-        session.clone(),
-        Prompt::text(request.prompt.clone()),
-        options,
-    );
+    let submission = submission(request, session.clone());
     let receipt = runtime
         .call_async(|service, _| async move { service.api.run_agent(submission).await })
         .await
@@ -151,6 +146,19 @@ fn session_params(request: &HeadlessRequest) -> CreateSessionParams {
             .as_ref()
             .map(|(provider, model)| format!("{provider}/{model}")),
         permission_mode: request.permission_mode.map(permission_mode),
+        // 创建会话的请求参数会随 session/created 转交给各插件；权限模块从中读取初始权限模式。
+        params: request
+            .permission_mode
+            .map(|mode| {
+                [(
+                    "permissionMode".to_owned(),
+                    serde_json::to_value(permission_mode(mode))
+                        .expect("permission mode is a plain string"),
+                )]
+                .into_iter()
+                .collect()
+            })
+            .unwrap_or_default(),
         ..Default::default()
     }
 }
@@ -164,6 +172,17 @@ fn permission_mode(mode: HeadlessPermissionMode) -> PermissionMode {
         HeadlessPermissionMode::Plan => PermissionMode::Plan,
         HeadlessPermissionMode::Auto => PermissionMode::Auto,
     }
+}
+
+/// 组装一次提交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
+///
+/// 一次性的 CLI 运行没有可实时答复的用户，因此按非交互式声明。
+fn submission(request: &HeadlessRequest, session: SessionId) -> RunAgentRequest {
+    let options = agent_options(request, session.as_str());
+    let mut submission =
+        RunAgentRequest::new(session, Prompt::text(request.prompt.clone()), options);
+    submission.interactive = Some(false);
+    submission
 }
 
 fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {

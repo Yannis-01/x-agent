@@ -22,11 +22,13 @@ use context_management_contracts::transcript::{
     EntryInput, EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::codec::{InitInfo, Projected, init_entry, project};
+use super::codec::{
+    InitInfo, Projected, drops_unknown_role, init_entry, op_entry, project, unknown_message_kind,
+};
 use super::ids::{APP_VERSION, generate_session_id};
-use super::message_api::{boundary_entry, init_anchor, live_entry, lock_target};
+use super::message_api::{live_entry, lock_target};
 use super::message_log::{MessageLog, Op};
 use super::registry::SessionEntry;
 use super::session::{Session, map_session_error};
@@ -267,11 +269,18 @@ impl Session {
         }
         // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
         // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
-        let created_at = self
-            .get_session(session_id)
-            .await
-            .ok()
-            .and_then(|session| session.info.time.created);
+        let created_at = match self.get_session(session_id).await {
+            Ok(session) => session.info.time.created,
+            Err(_) => {
+                tracing::debug!(
+                    target: super::session::LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error.type = "session_lookup_failed",
+                    "session_restore_created_at_unavailable"
+                );
+                None
+            }
+        };
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
         // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
@@ -326,6 +335,9 @@ impl Session {
         // 按记录逐条重放：消息记录追加一条消息，init/其他记录用空 Append 占一个修订，
         // 使恢复后的修订号与转录修订一致，旧修订号不会指向另一份快照。
         let mut message_index = 0;
+        let mut dropped_unknown_role = 0_u64;
+        let mut unknown_kinds = 0_u64;
+        let mut first_unknown_kind: Option<&str> = None;
         for record in records {
             match project(&record.entry) {
                 Projected::Message(mut message) => {
@@ -335,12 +347,39 @@ impl Session {
                     } else {
                         message_index += 1;
                     }
+                    if let Some(kind) = unknown_message_kind(&record.entry) {
+                        unknown_kinds += 1;
+                        first_unknown_kind.get_or_insert(kind);
+                    }
                     log.apply(Op::Append(vec![message]));
                 }
                 // init 与边界条目不属于消息日志的修订序列：实时写入只为消息操作分配修订，
                 // 恢复时若替它们占号，同一数字重开前后会指向不同快照。
-                Projected::Init(_) | Projected::Other => {}
+                Projected::Init(_) | Projected::Other => {
+                    if drops_unknown_role(&record.entry) {
+                        dropped_unknown_role += 1;
+                    }
+                }
             }
+        }
+        // 逐条聚合后各记一条：恢复循环会遍历整份转录，逐条记录只会在高频读路径上刷屏。
+        if dropped_unknown_role > 0 {
+            tracing::debug!(
+                target: super::session::LOG_TARGET,
+                session_id = session_id.as_str(),
+                count = dropped_unknown_role,
+                kind = "unknown_role",
+                "transcript_entry_dropped_on_restore"
+            );
+        }
+        if let Some(kind) = first_unknown_kind {
+            tracing::debug!(
+                target: super::session::LOG_TARGET,
+                session_id = session_id.as_str(),
+                kind,
+                count = unknown_kinds,
+                "transcript_message_kind_unknown"
+            );
         }
         let context = self.restored_context(session_id, &init, entry_cwd, cwd)?;
         // 创建时刻取转录里记录的首个写入时间，不能用本次恢复的时钟：否则每次恢复都会把
@@ -461,6 +500,7 @@ impl Session {
     /// 3. 持久化一条回退边界，锚在 init 条目上（没有 init 时无锚、开启新链）；禁用持久化时跳过，
     ///    失败 → `Write(..)`，视图不变；
     /// 4. 清空视图，修订 +1，返回会话信息。
+    ///
     /// Delete a session: close it, delete its metadata, then delete its transcript.
     /// A missing session is `NotFound`.
     ///
@@ -510,11 +550,10 @@ impl Session {
             .map_err(ResetMessagesError)?;
         // 2 等写锁后重新查表。
         let _serialized = write_lock.lock().await;
-        let (init_uuid, created_at_ms, directory, parent_id) = self
+        let (created_at_ms, directory, parent_id) = self
             .read_entry(session_id, |entry| {
                 let entry = live_entry(entry, &write_lock)?;
                 Ok((
-                    entry.init_uuid.clone(),
                     entry.created_at_ms,
                     entry.context.cwd.clone(),
                     entry.context.parent_session_id.clone(),
@@ -522,10 +561,10 @@ impl Session {
             })
             .map_err(ResetMessagesError)?
             .map_err(ResetMessagesError)?;
-        // 3 `updated` 与边界的写入戳出自同一次时钟读数。
+        // 3 `updated` 与清空操作的写入戳出自同一次时钟读数。
         let (updated_at_ms, now) = self.now();
-        let boundary = boundary_entry(&directory, init_anchor(init_uuid.as_deref()), &now);
-        self.persist(session_id, vec![boundary], disable_persistence)
+        let clear = op_entry(json!({"kind": "rewind"}), &directory, &now);
+        self.persist(session_id, vec![clear], disable_persistence)
             .await
             .map_err(|failure| ResetMessagesError(failure.error))?;
         // 4

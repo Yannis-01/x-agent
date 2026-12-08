@@ -13,10 +13,10 @@ use tokio::sync::oneshot;
 use super::{
     ChainRuntime, JsonlStore, Target, delete_fenced, initialize, io_error, is_initialized,
 };
-use crate::codeagent::transcript_jsonl::chain::{ChainOutcome, assign_chain};
 use crate::codeagent::transcript_jsonl::format::{
     AGENT_ID, INTERNAL_REVISION, IS_SIDECHAIN, UUID, encode_line, normalize_entry,
 };
+use crate::codeagent::transcript_jsonl::identity::{IdentityOutcome, assign_identity};
 use crate::codeagent::transcript_jsonl::time;
 
 /// 占号成功后，重复 uuid 可直接返回；新条目要等写队列回执。
@@ -164,7 +164,9 @@ impl JsonlStore {
                     "transcript read failed; refusing to initialize write state",
                 ));
             }
-            initialize(runtime, &loaded);
+            if !initialize(runtime, &loaded) {
+                return Err(super::unsupported_format(session_id, loaded.format));
+            }
         }
         Ok((target, agent_file_created))
     }
@@ -185,7 +187,7 @@ impl JsonlStore {
             self.sessions.lock().unwrap().remove(session_id);
             self.path_cache.lock().unwrap().remove(session_id);
             if agent_file_created {
-                super::discard_created_agent_file(file);
+                super::discard_created_agent_file(session_id, file);
             }
             return Err(delete_fenced(session_id));
         }
@@ -198,7 +200,7 @@ impl JsonlStore {
         self.enqueue_entry(session_id, &mut rt, file, entry)
     }
 
-    /// 为条目赋链字段、分配修订，并在持锁期间入队，保持日志序与修订序一致。
+    /// 为条目补全 `uuid` / `timestamp`、分配修订，并在持锁期间入队，保持日志序与修订序一致。
     fn enqueue_entry(
         &self,
         session_id: &SessionId,
@@ -208,8 +210,8 @@ impl JsonlStore {
     ) -> Result<Reservation, TranscriptError> {
         let entry_uuid = entry.get(UUID).and_then(Value::as_str).map(str::to_owned);
         let generated_uuid = super::new_uuid();
-        let outcome = assign_chain(
-            &mut rt.chain,
+        let outcome = assign_identity(
+            &mut rt.identity,
             entry,
             generated_uuid.clone(),
             &time::now_iso8601(),
@@ -222,19 +224,19 @@ impl JsonlStore {
             error => error,
         })?;
         let value = match outcome {
-            ChainOutcome::Duplicate(revision) => {
+            IdentityOutcome::Duplicate(revision) => {
                 return Ok(Reservation::Duplicate(super::receipt_for(
                     session_id,
                     revision,
                     entry_uuid.unwrap_or(generated_uuid),
                 )));
             }
-            ChainOutcome::Write(value) => value,
+            IdentityOutcome::Write(value) => value,
         };
         let revision = rt.revision;
         let uuid = value.get(UUID).and_then(Value::as_str).map(str::to_owned);
         if let Some(uuid) = &uuid {
-            rt.chain.recorded.insert(uuid.clone(), revision);
+            rt.identity.recorded.insert(uuid.clone(), revision);
         }
         let mut value = normalize_entry(value);
         if let Value::Object(fields) = &mut value {

@@ -16,7 +16,9 @@ async fn startup_registers_the_plan_mode_tools() {
     )
     .await
     .unwrap();
-    let runtime = service.tool_runtime().expect("the server mounts the tool runtime");
+    let runtime = service
+        .tool_runtime()
+        .expect("the server mounts the tool runtime");
     let access = ToolAccessPolicy::new(
         runtime
             .authority

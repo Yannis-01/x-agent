@@ -1,5 +1,6 @@
 //! Lock and publish a whole physical settings file. The guard intentionally remains alive
 //! after commit so the caller can publish the corresponding in-memory record under the lock.
+mod generated;
 mod gitignore;
 mod path;
 #[cfg(unix)]
@@ -10,6 +11,7 @@ mod platform;
 mod platform;
 mod publish;
 
+pub(crate) use generated::SchemaExport;
 pub use gitignore::ensure_gitignore;
 pub(super) use gitignore::ensure_local_gitignored;
 pub use path::FileTarget;

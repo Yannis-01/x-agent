@@ -9,6 +9,9 @@ use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+/// 每连接页缓存上限（KiB），约束空闲与负载期的 SQLite 缓存堆占用。
+pub(super) const PAGE_CACHE_KIB: i64 = 512;
+
 #[cfg(test)]
 #[path = "../../tests/unit/storage/core/tests/write_contention.rs"]
 mod write_contention_tests;
@@ -259,6 +262,7 @@ impl SqliteStore {
             connection.pragma_update(None, "busy_timeout", 5_000_i64)?;
             connection.pragma_update(None, "journal_mode", "WAL")?;
             connection.pragma_update(None, "synchronous", "NORMAL")?;
+            connection.pragma_update(None, "cache_size", -PAGE_CACHE_KIB)?;
             Ok(())
         })
     }

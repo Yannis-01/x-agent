@@ -1,0 +1,11 @@
+[package]
+name = "permission-contracts"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Contracts of the permission and approval plugins: permission events, session permission mode ports and pending ask count"
+
+[dependencies]
+cordis-plugin-sdk = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1" }

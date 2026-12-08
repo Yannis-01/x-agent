@@ -373,6 +373,7 @@ impl RuntimeEngine {
                             input,
                             &self.context,
                             rewriter.binding.namespace(),
+                            rewriter.binding.routing().clone(),
                             limits.cancellation_poll,
                             limits.max_json_depth.get(),
                         ),
@@ -695,7 +696,24 @@ impl RuntimeEngine {
         {
             call.failure(self, error).await;
         }
-        let output = output?;
+        let output = match output {
+            Ok(output) => output,
+            // 取消保持 Err 语义；其余执行失败走 after 出口，让 PostToolUseFailure 的
+            // additionalContext 能同轮并入失败结果（对齐参考实现同轮可见）。
+            Err(error) if matches!(error, ToolRuntimeError::Cancelled) => return Err(error),
+            Err(error) => {
+                let failure = ToolResult {
+                    content: error.to_string(),
+                    structured: None,
+                    truncated: false,
+                    is_error: true,
+                };
+                let raw = ToolRawOutput::new(serde_json::json!({ "error": error.to_string() }));
+                let governed =
+                    super::after::govern(self, call, &after, input, raw, failure).await?;
+                return Ok(ToolOutcome::Completed(governed));
+            }
+        };
         match output {
             ToolBodyOutput::Produced(raw) => {
                 let result =

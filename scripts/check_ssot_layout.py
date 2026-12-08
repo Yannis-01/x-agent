@@ -17,9 +17,12 @@ PERMISSION_DESIGN_ADDITIONS={"permission","permission_approval"}
 # The session-controller design adds one host-facing plugin directly under plugins/.
 SESSION_CONTROLLER_DESIGN_ADDITIONS={"session_controller"}
 # The agent-extension design adds the skill, command and slash-command L2 crates.
-EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","extension_context","local_subprocess_executor"}
+# The subagent definition design adds its own L2 crate beside them.
+EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_command","skill_tool","extension_context","local_subprocess_executor","subagent_management"}
+# The Hooks sub-module design adds one independent L2 crate in tools-and-extensions.
+HOOKS_DESIGN_ADDITIONS={"hook_management"}
 # Every design addition in one place; the expected count below derives from it.
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]

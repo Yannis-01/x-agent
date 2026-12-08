@@ -49,6 +49,7 @@ mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
 mod file_maintenance;
+mod hook_host;
 mod hot_profile;
 pub(crate) mod maintenance_credentials;
 pub(crate) mod maintenance_notice;
@@ -90,7 +91,6 @@ pub(crate) mod stop_control;
 pub(crate) mod worker_health;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};
-mod ui;
 pub(crate) mod wasi_memory;
 pub(crate) mod wasi_online;
 mod wasi_tool;
@@ -120,8 +120,7 @@ pub struct LocalService {
     // holds a Weak reference, so the owner must outlive the tool plugins.
     #[allow(dead_code)]
     subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    pub(crate) resident_sdk: bool,
-    sdk_ready: bool,
+    sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
     status_file: StatusFile,
@@ -158,6 +157,10 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
+        self.state.resident_device_id = Some(Arc::from(device_id));
+    }
+
     pub fn with_release_query(
         mut self,
         config: codeagent_plugin_updates_and_operations::ReleaseQueryConfig,
@@ -173,6 +176,16 @@ impl LocalService {
     ) -> Self {
         self.authenticated_user_profile = Some(profile);
         self
+    }
+
+    /// Trusted host control for native modules. This does not expose a client installation API.
+    pub fn native_plugin_loader(&self) -> io::Result<cordis_loader::PluginLoader> {
+        self.runtime
+            .context()
+            .get::<cordis_loader::PluginLoader>()
+            .map_err(io::Error::other)?
+            .call(|loader, _| loader.clone())
+            .map_err(io::Error::other)
     }
 
     /// Obtain the filesystem service for trusted, already authorized callers.
@@ -294,8 +307,8 @@ impl LocalService {
         Ok(fiber)
     }
 
-    pub(crate) fn enable_sdk_ready(&mut self) {
-        self.sdk_ready = true;
+    pub(crate) fn enable_sdk_ready(&mut self, output: crate::cli::sdk_serve::ReadyOutput) {
+        self.sdk_ready = Some(output);
     }
 
     pub fn local_addr(&self) -> io::Result<SocketAddr> {
@@ -384,7 +397,7 @@ fn report_status(status: &StatusFile, reason: ReasonCode) {
     }
 }
 
-pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
+pub(crate) fn create_data_dir(data_dir: &Path) -> io::Result<()> {
     let mut directory = fs::DirBuilder::new();
     directory.recursive(true);
     #[cfg(unix)]
@@ -392,7 +405,11 @@ pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
         use std::os::unix::fs::DirBuilderExt;
         directory.mode(0o700);
     }
-    directory.create(data_dir)?;
+    directory.create(data_dir)
+}
+
+pub(crate) fn lock_data_dir(data_dir: &Path) -> io::Result<File> {
+    create_data_dir(data_dir)?;
     let file = OpenOptions::new()
         .create(true)
         .truncate(false)

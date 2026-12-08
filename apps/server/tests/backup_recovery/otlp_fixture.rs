@@ -45,7 +45,7 @@ impl MetricsFixture {
                 .add_service(MetricsServiceServer::new(Collector(send)))
                 .serve_with_incoming(TcpListenerStream::new(listener)),
         );
-        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-server"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
         command
             .arg("--data-dir")
             .arg(data)

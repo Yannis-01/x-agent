@@ -12,6 +12,12 @@
 [ "dependencies"."async-stream" ]
 "version" = "0.3"
 
+[ "dependencies"."codeagent-plugin-hook-management" ]
+"path" = "../plugins/tools-and-extensions/hook-management"
+
+[ "dependencies"."hook-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
 
@@ -81,6 +87,9 @@
 
 [ "dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
+
+[ "dependencies"."cordis-loader" ]
+"workspace" = true
 
 [ "dependencies"."cordis-rs" ]
 "workspace" = true
@@ -309,6 +318,9 @@ version = "0.17"
 [ "dev-dependencies"."ed25519-dalek" ]
 "version" = "2.2"
 
+[ "dev-dependencies"."codeagent-sdk" ]
+path = "../../../clients/agent-client-sdk/rust"
+
 [ "dev-dependencies"."opentelemetry-proto" ]
 "version" = "0.31"
 "default-features" = false
@@ -411,3 +423,9 @@ path = "../plugins/tools-and-extensions/skill-tool"
 
 [ "dependencies"."codeagent-plugin-extension-context" ]
 path = "../plugins/tools-and-extensions/extension-context"
+
+[ "dependencies"."codeagent-plugin-subagent-management" ]
+path = "../plugins/tools-and-extensions/subagent-management"
+
+[ "dependencies"."subagent-management-contracts" ]
+workspace = true

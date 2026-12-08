@@ -118,7 +118,7 @@ async fn powershell_missing_required_policy_is_unavailable() {
 async fn powershell_without_pwsh_is_unavailable_and_with_pwsh_it_runs() {
     if !shell_environment::programs()
         .into_iter()
-        .any(|(kind, _)| *kind == ShellKind::PowerShell)
+        .any(|(kind, _)| kind == ShellKind::PowerShell)
     {
         let f = Fixture::configured(
             ShellKind::PowerShell,

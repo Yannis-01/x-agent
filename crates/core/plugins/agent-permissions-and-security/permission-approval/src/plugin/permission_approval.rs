@@ -118,6 +118,8 @@ impl Plugin for PermissionApprovalPlugin {
     /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
     /// 权限插件的会话权限服务和规则编辑服务也是可选依赖：声明后，插件启动时它们如果已挂载就一定能取到，
     /// “始终允许”的两种授权处理器依赖这两个服务。
+    /// 模型服务不声明为依赖：审批插件启动时不使用它，风险解释在调用时才查找；声明会让插件在模型服务
+    /// 发布后无故重启，内存里的待审批请求随之丢失。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         use configuration_and_feature_flags_contracts::services::{
             ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
@@ -126,8 +128,6 @@ impl Plugin for PermissionApprovalPlugin {
             .optional::<SettingsProvider>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsWriter>()
-            .optional::<model_access_contracts::services::ModelProviderService>()
-            .optional::<model_access_contracts::LlmRuntimeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService>()
             .optional::<codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService>()
     }
@@ -275,19 +275,21 @@ impl Plugin for PermissionApprovalPlugin {
         })
         .map_err(std::io::Error::other)?;
         // 5. 发布公开服务：create_permission_ask / reply / wait_permission_approval 等从这里进入。
-        ctx.provide(Arc::new(PermissionApprovalService::new(
-            permission_approval.clone(),
-        )))
+        let approval_service =
+            Arc::new(PermissionApprovalService::new(permission_approval.clone()));
+        ctx.provide(approval_service.clone())
+            .map_err(std::io::Error::other)?;
+        // 同一后端再发布一个只读的待审批计数入口，供运行时判断等待是否全部结束。
+        let pending_asks: Arc<dyn permission_contracts::CountPendingPermissionAsks> =
+            approval_service;
+        ctx.provide(Arc::new(
+            permission_contracts::PendingPermissionAsksService::new(pending_asks),
+        ))
         .map_err(std::io::Error::other)?;
         // 审批风险解释：模型模块已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
-        if (ctx
-            .service_snapshot::<model_access_contracts::LlmRuntimeService>()
-            .is_ok()
-            || ctx
-                .service_snapshot::<model_access_contracts::services::ModelProviderService>()
-                .is_ok())
-            && let Some(settings) = config.settings_reader.clone()
-        {
+        // 模型服务在生成解释时才查找：服务端可能在审批插件启动后才挂载模型（例如 SDK 的 serve 模式），
+        // 这里不要求启动时已经存在；调用时找不到模型按生成失败处理。
+        if let Some(settings) = config.settings_reader.clone() {
             let context = ctx.context().clone();
             let completion = codeagent_plugin_permission::permission_evaluate::complete_model_text::share(
                 codeagent_plugin_permission::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(

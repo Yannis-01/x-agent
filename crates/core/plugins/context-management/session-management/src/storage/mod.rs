@@ -15,8 +15,6 @@ pub use policy_audit::{AutomaticPolicyDecision, PolicyEvaluationAudit};
 mod plugin_install_audit;
 pub use plugin_install_audit::PluginInstallationAudit;
 
-mod tool_recording;
-
 mod runtime_health;
 pub use runtime_health::RuntimeStorageFault;
 mod write_observation;
@@ -171,6 +169,7 @@ mod recovery_evidence;
 mod session_branch;
 pub use recovery_evidence::RecoveryEvidence;
 mod model_selection_port;
+pub use model_selection_storage::sqlite::ModelWorkspaceMatch;
 mod session_catalog;
 mod session_create;
 mod session_deletion;

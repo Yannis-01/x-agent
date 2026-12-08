@@ -13,6 +13,7 @@ mod part_snapshot;
 mod phases;
 mod session_append_invoke;
 mod stop_state;
+mod tool_batch;
 mod tool_execution_invoke;
 mod tool_runtime;
 
@@ -22,7 +23,7 @@ pub use agent_runtime_contracts::execution_and_scheduling::{
 pub use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopContinuationInput, LoopContinuationWaterfall, LoopLifecycleHook, LoopLifecycleStage,
     LoopLifecycleWaterfall, LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent,
-    LoopStageNotification,
+    LoopStageNotification, LoopStatusEvent, LoopStatusNotification,
 };
 pub use context::LoopContext;
 use decision::{TurnCheck, TurnDecision};

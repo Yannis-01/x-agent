@@ -20,8 +20,6 @@ where
     runtime_config: Arc<RuntimeConfig>,
     /// 为每个 Run 创建独立句柄的装配；实例持有其共享引用。
     loop_factory: Arc<F>,
-    /// 启用上下文装配时记录的公开对话，供同一实例的后续输入复用。
-    conversation_history: Option<ConversationHistory>,
     /// `SessionId → 实例` 目录与进行中的共享创建；发布与摘除都在同一把锁内完成。
     instance_directory: AgentRegistryHandle<F::Handle>,
 }
@@ -32,14 +30,11 @@ impl AgentRuntimeController<DefaultLoopFactory> {
         ctx: PluginRunContext,
         tool_authority: Option<Arc<ToolAuthority>>,
     ) -> Result<Self, AgentError> {
-        let history = ConversationHistory::default();
-        let mut loop_factory = DefaultLoopFactory::new()
-            .with_plugin_ctx(ctx.clone())
-            .with_conversation_history(history.clone());
+        let mut loop_factory = DefaultLoopFactory::new().with_plugin_ctx(ctx.clone());
         if let Some(authority) = tool_authority {
             loop_factory = loop_factory.with_tool_authority(authority);
         }
-        Self::assemble(ctx, RuntimeConfig::default(), loop_factory, Some(history))
+        Self::assemble(ctx, RuntimeConfig::default(), loop_factory)
     }
 }
 
@@ -54,7 +49,7 @@ where
         runtime_config: RuntimeConfig,
         loop_factory: F,
     ) -> Result<Self, AgentError> {
-        Self::assemble(ctx, runtime_config, loop_factory, None)
+        Self::assemble(ctx, runtime_config, loop_factory)
     }
 
     /// 校验限额与默认模型，然后建立本次代次的实例注册表。
@@ -62,17 +57,21 @@ where
         ctx: PluginRunContext,
         runtime_config: RuntimeConfig,
         loop_factory: F,
-        conversation_history: Option<ConversationHistory>,
     ) -> Result<Self, AgentError> {
         validate_runtime_config(&runtime_config)?;
-        Ok(Self {
+        let controller = Self {
             ctx,
             runtime_id: format!("runtime-{}", NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)).into(),
             runtime_config: Arc::new(runtime_config),
             loop_factory: Arc::new(loop_factory),
-            conversation_history,
             instance_directory: Arc::new(Mutex::new(AgentRegistry::default())),
-        })
+        };
+        // 权限等待监听属于本代次的 Cordis 上下文：随代次撤销释放，不跨代次残留。
+        permission_wait::register::<F>(
+            controller.ctx.clone(),
+            Arc::clone(&controller.instance_directory),
+        )?;
+        Ok(controller)
     }
 
     /// 受理一条输入；返回回执后由该实例的 worker 执行。
@@ -83,6 +82,11 @@ where
     /// 只返回已发布实例的控制句柄；创建中的占位不可见。
     pub fn get(&self, session_id: &SessionId) -> Option<AgentHandle<F::Handle>> {
         self.get_instance(session_id)
+    }
+
+    /// 实例目录句柄；插队输入的收集监听器按会话定位实例。
+    pub(super) fn directory(&self) -> AgentRegistryHandle<F::Handle> {
+        Arc::clone(&self.instance_directory)
     }
 
     /// 读取指定会话已发布代次的快照。
@@ -239,7 +243,9 @@ where
             }
         };
         admission?;
-        let receipt = agent_instance.accept_input(request.prompt)?;
+        // 未声明插队语义时按插队受理。
+        let steer = request.steer.unwrap_or(true);
+        let receipt = agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer))?;
         Ok((
             receipt,
             AgentHandle::new(agent_instance, &self.instance_directory),
@@ -258,9 +264,12 @@ where
         let session_id = request.session_id.clone();
         let agent_options = request.agent_options.clone();
         let prompt = request.prompt.clone();
+        // 未声明插队语义时按插队受理。
+        let steer = request.steer.unwrap_or(true);
+        // 未声明交互式语义时按交互式受理；决定随实例上下文冻结，后续输入不再改变。
+        let interactive = request.interactive.unwrap_or(true);
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
-        let conversation_history = self.conversation_history.clone();
         let generation = tokens.generation;
         let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
             Box::pin(async move {
@@ -301,14 +310,15 @@ where
                     session_id: session_id.clone(),
                     generation,
                     agent_options,
+                    interactive,
                     runtime_config: runtime_config.clone(),
                     loop_factory,
-                    conversation_history,
                 });
-                let receipt = match agent_instance.accept_input(prompt) {
-                    Ok(receipt) => receipt,
-                    Err(error) => return Err(fail(error)),
-                };
+                let receipt =
+                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer)) {
+                        Ok(receipt) => receipt,
+                        Err(error) => return Err(fail(error)),
+                    };
                 let published = {
                     let mut registry = registry_handle.lock().unwrap();
                     if registry.lifecycle != RuntimeLifecycle::Open {

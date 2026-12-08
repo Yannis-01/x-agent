@@ -108,9 +108,17 @@ fn agent_file(home: &Path, working_directory: &Path, session_id: &str, agent_id:
 /// 文件里的全部行，逐行解析为 JSON。
 fn lines(path: &Path) -> Vec<Value> {
     let text = String::from_utf8(fs::read(path).unwrap()).unwrap();
-    text.lines()
+    let mut values: Vec<Value> = text
+        .lines()
         .map(|line| serde_json::from_str(line).unwrap())
-        .collect()
+        .collect();
+    if values
+        .first()
+        .is_some_and(|value| value["type"] == "format")
+    {
+        values.remove(0);
+    }
+    values
 }
 
 fn uuids(records: &[EntryRecord]) -> Vec<&str> {
@@ -131,6 +139,11 @@ fn revisions(records: &[EntryRecord]) -> Vec<u64> {
     records.iter().map(|record| record.revision).collect()
 }
 
+/// 版本头行（v2 的格式标记），直接写盘时放在文件最前。
+fn version_header() -> &'static str {
+    "{\"type\":\"format\",\"version\":2}"
+}
+
 /// 文件里 `\n` 的个数 = 以换行结尾的行数。
 fn newline_count(path: &Path) -> usize {
     fs::read(path)
@@ -140,19 +153,16 @@ fn newline_count(path: &Path) -> usize {
         .count()
 }
 
-/// 一条合法的磁盘 user 行（测试直接写盘用）；`parent` 为 `None` 时不带 `parentUuid` 键。
-fn disk_line(uuid: &str, parent: Option<&str>) -> String {
-    let mut line = json!({
+/// 一条合法的磁盘 user 行（测试直接写盘用）。v2 不再写父链字段，`_parent` 仅为兼容旧调用点。
+fn disk_line(uuid: &str, _parent: Option<&str>) -> String {
+    json!({
         "type": "user",
         "uuid": uuid,
         "timestamp": "2026-12-01T12:00:00.000Z",
         "cwd": "/w",
         "message": { "role": "user", "content": uuid },
-    });
-    if let Some(parent) = parent {
-        line["parentUuid"] = parent.into();
-    }
-    line.to_string()
+    })
+    .to_string()
 }
 
 /// 直接在盘上放置「两条完整行 + 末尾半行」的会话文件，模拟崩溃留下的半行；返回文件路径。
@@ -162,7 +172,8 @@ fn write_session_with_partial_tail(home: &Path, session: &SessionId) -> PathBuf 
     fs::write(
         &file,
         format!(
-            "{}\n{}\n{{\"type\":\"use",
+            "{}\n{}\n{}\n{{\"type\":\"use",
+            version_header(),
             disk_line("u-1", None),
             disk_line("u-2", Some("u-1"))
         ),
@@ -178,8 +189,8 @@ fn assert_lines(path: &Path, expected: [&str; 3]) {
     assert!(text.ends_with('\n'), "file must end with a newline");
     assert_eq!(
         newline_count(path),
-        3,
-        "exactly three newline-terminated lines"
+        4,
+        "version header plus exactly three newline-terminated lines"
     );
     assert_eq!(uuids_of_lines(&lines(path)), expected);
 }
@@ -518,7 +529,11 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
         .await
         .unwrap();
     let file = session_file(home.path(), working_dir(), session.as_str());
-    assert_eq!(fs::metadata(&file).unwrap().len(), 0, "create 落一个空文件");
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("{}\n", version_header()),
+        "create 只落 v2 版本头"
+    );
 
     let receipt = store
         .append_entry(
@@ -538,10 +553,10 @@ async fn create_then_append_writes_flat_camel_case_line_and_returns_receipt() {
     assert!(bytes.ends_with(b"\n"), "行以换行结尾");
     assert_eq!(
         bytes.iter().filter(|&&byte| byte == b'\n').count(),
-        1,
-        "恰好一行"
+        2,
+        "版本头 + 恰好一条内容行"
     );
-    let line: Value = serde_json::from_slice(&bytes).unwrap();
+    let line = lines(&file).pop().unwrap();
     assert_eq!(line["type"], "user");
     assert_eq!(line["uuid"], "u-1");
     assert!(
@@ -592,6 +607,8 @@ async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
     let text =
         fs::read_to_string(session_file(home.path(), working_dir(), session.as_str())).unwrap();
     let mut raw = text.lines();
+    // 首行是 v2 版本头。
+    assert_eq!(raw.next().unwrap(), version_header(), "{text}");
     // 没有 subtype 的条目：type → uuid → timestamp；其余键按键名排序，内部修订号排第一。
     assert!(
         raw.next().unwrap().starts_with(concat!(
@@ -615,13 +632,13 @@ async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
         )),
         "{text}"
     );
-    // 新键序不影响读回：压缩边界及其逻辑父链照常解析。
+    // 读回：内容条目按文件序，元数据（压缩边界）接在消息之后。
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
-    assert_eq!(uuids(&records), ["cb", "u-2"]);
+    assert_eq!(uuids(&records), ["u-1", "u-2", "cb"]);
 }
 
 #[tokio::test]
-async fn append_chains_parent_uuid_to_cursor_and_increments_revision() {
+async fn append_assigns_sequential_revisions_and_generates_uuids() {
     let home = tempdir();
     let store = store(home.path());
     let cwd = entry_cwd(home.path());
@@ -671,9 +688,11 @@ async fn append_chains_parent_uuid_to_cursor_and_increments_revision() {
 
     let on_disk = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(on_disk.len(), 3);
-    assert!(on_disk[0].get("parentUuid").is_none());
-    assert_eq!(on_disk[1]["parentUuid"], "u-1");
-    assert_eq!(on_disk[2]["parentUuid"], "u-2");
+    // v2 不写父链字段：条目顺序即文件顺序。
+    for line in &on_disk {
+        assert!(line.get("parentUuid").is_none());
+        assert!(line.get("logicalParentUuid").is_none());
+    }
     assert_eq!(on_disk[2]["uuid"], third.uuid);
     // 时间戳缺省由后端补。
     assert!(
@@ -1011,7 +1030,11 @@ async fn non_object_entry_is_rejected_with_backend_error() {
         );
     }
     let file = session_file(home.path(), working_dir(), session.as_str());
-    assert_eq!(fs::metadata(&file).unwrap().len(), 0);
+    assert_eq!(
+        fs::read_to_string(&file).unwrap(),
+        format!("{}\n", version_header()),
+        "被拒条目不留内容"
+    );
 
     // 被拒条目不占号。
     let next = store
@@ -1063,7 +1086,7 @@ async fn create_transcripts_is_idempotent_and_preserves_the_revision_counter() {
     assert_eq!(second.revision, 1);
     let on_disk = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(uuids_of_lines(&on_disk), ["u-1", "u-2"]);
-    assert_eq!(on_disk[1]["parentUuid"], "u-1", "链尾游标同样保留");
+    assert!(on_disk[1].get("parentUuid").is_none(), "v2 不再写父链字段");
 }
 
 /// R36 / AR-J1-09b：`create_transcripts` 复用既有转录，哪怕它落在**另一个项目目录**里。同一个 cwd 的
@@ -1132,11 +1155,6 @@ async fn create_transcripts_reuses_a_transcript_found_under_another_project_dir(
         uuids_of_lines(&lines(&original)),
         ["u-1", "u-2", "u-3", "u-4"]
     );
-    assert_eq!(
-        lines(&original)[3]["parentUuid"],
-        "u-3",
-        "链尾游标由既有记录重建"
-    );
     // 整个 projects 下只有一份 {sid}.jsonl，列表里也只有这一个会话。
     let copies = collect_paths(&home.path().join("projects"))
         .into_iter()
@@ -1178,6 +1196,7 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
         ),
         (assistant_input(&cwd, Some("u-2"), 1, "a1"), 1),
         (
+            // 旧格式的回退边界：v2 不再产出它，但旧文件里带着 `parentUuid` 锚点，读取要认。
             revert_input(&cwd, Some("u-3"), 2, Some(RevertAnchor::Uuid("u-1".into()))),
             2,
         ),
@@ -1196,19 +1215,14 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     let on_disk = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(on_disk[2]["type"], "system");
     assert_eq!(on_disk[2]["subtype"], "revert_boundary");
-    assert_eq!(
-        on_disk[2]["parentUuid"], "u-1",
-        "回退边界的 parentUuid 取锚点"
-    );
-    assert!(on_disk[2].get("anchor").is_none(), "anchor 换算后不落盘");
 
     let target = session_target(&session);
     let reachable = read(&store, &target, &ReadParams::default()).await;
-    assert_eq!(uuids(&reachable), ["u-1", "u-3", "u-4"]);
-    assert_eq!(revisions(&reachable), [0, 2, 3]);
-    assert_eq!(reachable[0].created_at, epoch_ms(0));
-    assert_eq!(reachable[1].created_at, epoch_ms(2));
-    assert_eq!(reachable[2].created_at, epoch_ms(3));
+    // v2 不写锚点：没有锚点的回退边界等价于清空前缀，边界条目自己留在视图里。
+    assert_eq!(uuids(&reachable), ["u-3", "u-4"]);
+    assert_eq!(revisions(&reachable), [2, 3]);
+    assert_eq!(reachable[0].created_at, epoch_ms(2));
+    assert_eq!(reachable[1].created_at, epoch_ms(3));
     assert!(reachable.iter().all(|record| record.operation_id.is_none()));
 
     let all = read(
@@ -1224,6 +1238,38 @@ async fn read_events_returns_reachable_view_and_skips_reverted() {
     )
     .await;
     assert_eq!(uuids(&all), ["u-1", "u-2", "u-3", "u-4"]);
+}
+
+/// 旧文件里的回退边界带 `parentUuid` 锚点：读取时按锚点回退并保留锚点消息。
+#[tokio::test]
+async fn legacy_revert_boundary_with_parent_uuid_rewinds() {
+    let home = tempdir();
+    let store = store(home.path());
+    let session = sid();
+    let file = session_file(home.path(), working_dir(), session.as_str());
+    fs::create_dir_all(file.parent().unwrap()).unwrap();
+    let boundary = json!({
+        "type": "system",
+        "subtype": "revert_boundary",
+        "uuid": "u-3",
+        "timestamp": "2026-12-01T12:00:02.000Z",
+        "parentUuid": "u-1",
+    });
+    fs::write(
+        &file,
+        format!(
+            "{}\n{}\n{}\n{boundary}\n{}\n",
+            version_header(),
+            disk_line("u-1", None),
+            disk_line("u-2", Some("u-1")),
+            disk_line("u-4", Some("u-3")),
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        uuids(&read(&store, &session_target(&session), &ReadParams::default()).await),
+        ["u-1", "u-3", "u-4"]
+    );
 }
 
 #[tokio::test]
@@ -1248,16 +1294,11 @@ async fn read_events_post_compact_only_truncates_even_with_dead_branches_kept() 
     }
     let on_disk = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(on_disk[1]["subtype"], "compact_boundary");
-    assert!(
-        on_disk[1].get("parentUuid").is_none(),
-        "压缩边界 parentUuid=null 被剥离"
-    );
-    assert_eq!(on_disk[1]["logicalParentUuid"], "u-1");
 
     let target = session_target(&session);
     // 默认：不沿 logicalParentUuid 回溯压缩前的链。
     let default = read(&store, &target, &ReadParams::default()).await;
-    assert_eq!(uuids(&default), ["cb", "u-2"]);
+    assert_eq!(uuids(&default), ["u-1", "u-2", "cb"]);
     let keep_dead = read(
         &store,
         &target,
@@ -1330,7 +1371,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
         };
     }
 
-    assert_revisions!(ReadParams::default(), [0, 1, 2, 3, 4]);
+    assert_revisions!(ReadParams::default(), [0, 2, 3, 4, 1]);
     assert_revisions!(
         ReadParams {
             select: Some(vec![EntryType::TranscriptMessage]),
@@ -1395,7 +1436,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             },
             ..ReadParams::default()
         },
-        [1, 2, 3],
+        [2, 3, 1],
     );
     assert_revisions!(
         ReadParams {
@@ -1436,7 +1477,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             limit: Some(2),
             ..ReadParams::default()
         },
-        [0, 1],
+        [0, 2],
     );
     // range.limit 作为兜底上限。
     assert_revisions!(
@@ -1448,7 +1489,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             },
             ..ReadParams::default()
         },
-        [0, 1],
+        [0, 2],
     );
     // params.limit 优先于 range.limit。
     assert_revisions!(
@@ -1470,7 +1511,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             direction: ReadDirection::Backward,
             ..ReadParams::default()
         },
-        [3, 4],
+        [4, 1],
     );
     assert_revisions!(
         ReadParams {
@@ -1478,7 +1519,7 @@ async fn read_events_filters_by_select_range_limit_and_direction() {
             direction: ReadDirection::Backward,
             ..ReadParams::default()
         },
-        [4],
+        [1],
     );
     assert_revisions!(
         ReadParams {
@@ -1551,7 +1592,7 @@ async fn read_events_honors_skip_file_history_snapshots_before_the_limit() {
     // 缺省 false：快照照常返回；true：只剩那条消息。
     assert_eq!(
         revisions_with(&store, &target, &ReadParams::default()).await,
-        [0, 1]
+        [1, 0]
     );
     let skipped = read(&store, &target, &skipping).await;
     assert_eq!(revisions(&skipped), [1], "the snapshot is dropped");
@@ -1764,7 +1805,7 @@ async fn invalid_ids_are_rejected_before_any_path_scan() {
     assert_eq!(uuids(&adopted), ["u-1", "u-2"]);
     assert_eq!(
         newline_count(&file),
-        2,
+        3,
         "随后的 read 仍走全新采纳并修复半行"
     );
 }
@@ -1926,7 +1967,10 @@ async fn delete_counts_queued_entries_as_unflushed_and_fences_their_appends() {
     };
     // 慢定时器下条目只入队不写出；等它入队完成。
     tokio::time::sleep(Duration::from_millis(300)).await;
-    assert_eq!(fs::metadata(&file).unwrap().len(), 0);
+    assert_eq!(
+        fs::metadata(&file).unwrap().len(),
+        version_header().len() as u64 + 1
+    );
 
     let report = store.delete_transcript(&session, true).await.unwrap();
     assert_eq!(
@@ -2239,7 +2283,6 @@ async fn sidechain_message_routes_to_agent_file_and_reads_via_agent_target() {
     assert_eq!(agent_lines[0]["isSidechain"], true);
     assert_eq!(agent_lines[0]["agentId"], "a1");
     assert!(agent_lines[0].get("parentUuid").is_none());
-    assert_eq!(agent_lines[1]["parentUuid"], "s-1");
 
     assert_eq!(
         uuids(&read(&store, &session_target(&session), &ReadParams::default()).await),
@@ -2354,7 +2397,6 @@ async fn sidechain_without_agent_id_goes_to_the_main_chain() {
 
     let on_disk = lines(&session_file(home.path(), working_dir(), session.as_str()));
     assert_eq!(uuids_of_lines(&on_disk), ["w-1", "w-2"]);
-    assert_eq!(on_disk[1]["parentUuid"], "w-1");
     assert!(
         !session_dir(home.path(), working_dir(), session.as_str()).exists(),
         "没有创建子代理目录"
@@ -2406,7 +2448,6 @@ async fn adopts_existing_session_file_and_continues_revision() {
     assert_eq!(receipt.receipt_id, format!("{}:3", session.as_str()));
     let on_disk = lines(&file);
     assert_eq!(on_disk.len(), 4);
-    assert_eq!(on_disk[3]["parentUuid"], "u-3", "链尾游标由盘上记录重建");
     assert_eq!(on_disk[3]["uuid"], receipt.uuid);
     store.flush(&session).await.unwrap();
     assert_eq!(
@@ -2536,11 +2577,6 @@ async fn adoption_repairs_a_trailing_partial_line() {
     appending.flush(&via_append).await.unwrap();
     assert_lines(&file, ["u-1", "u-2", "u-3"]);
     assert_eq!(
-        lines(&file)[2]["parentUuid"],
-        "u-2",
-        "链尾游标由修复后的记录重建"
-    );
-    assert_eq!(
         uuids(
             &read(
                 &appending,
@@ -2560,7 +2596,7 @@ async fn adoption_repairs_a_trailing_partial_line() {
         uuids(&read(&reading, &session_target(&via_read), &ReadParams::default()).await),
         ["u-1", "u-2"]
     );
-    assert_eq!(newline_count(&file), 2, "读路径的采纳同样修复半行");
+    assert_eq!(newline_count(&file), 3, "读路径的采纳同样修复半行");
     let receipt = reading
         .append_entry(
             &via_read,
@@ -2578,7 +2614,7 @@ async fn adoption_repairs_a_trailing_partial_line() {
     let file = write_session_with_partial_tail(home.path(), &via_flush);
     let flushing = store(home.path());
     flushing.flush(&via_flush).await.unwrap();
-    assert_eq!(newline_count(&file), 2, "flush 路径的采纳同样修复半行");
+    assert_eq!(newline_count(&file), 3, "flush 路径的采纳同样修复半行");
     let receipt = flushing
         .append_entry(
             &via_flush,
@@ -2607,7 +2643,11 @@ async fn sidechain_append_repairs_a_trailing_partial_line_in_the_agent_file() {
     fs::create_dir_all(agent.parent().unwrap()).unwrap();
     fs::write(
         &agent,
-        format!("{}\n{{\"type\":\"use", disk_line("s-1", None)),
+        format!(
+            "{}\n{}\n{{\"type\":\"use",
+            version_header(),
+            disk_line("s-1", None)
+        ),
     )
     .unwrap();
 
@@ -2621,8 +2661,7 @@ async fn sidechain_append_repairs_a_trailing_partial_line_in_the_agent_file() {
         .await
         .unwrap();
     assert_eq!(receipt.revision, 1, "子代理链从盘上那 1 条续接");
-    assert_eq!(newline_count(&agent), 2);
-    assert_eq!(lines(&agent)[1]["parentUuid"], "s-1");
+    assert_eq!(newline_count(&agent), 3);
     let records = read(
         &store,
         &agent_target(&session, "a1", None),
@@ -2657,10 +2696,10 @@ async fn flush_covers_the_sessions_sidechain_files() {
             bytes.iter().filter(|&&byte| byte == b'\n').count()
         })
     };
-    assert_eq!(written_lines(), 0, "慢定时器下条目只入队不写出");
+    assert_eq!(written_lines(), 1, "慢定时器下条目只入队不写出");
 
     store.flush(&session).await.unwrap();
-    assert_eq!(written_lines(), 1, "flush 排空了子代理文件的写队列");
+    assert_eq!(written_lines(), 2, "flush 排空了子代理文件的写队列");
     assert_eq!(uuids_of_lines(&lines(&agent)), ["s-1"]);
     let receipt = tokio::time::timeout(Duration::from_secs(5), pending)
         .await
@@ -2749,18 +2788,34 @@ async fn create_repairs_trailing_partial_line() {
     fs::create_dir_all(file_a.parent().unwrap()).unwrap();
     fs::write(
         &file_a,
-        format!("{}\n{{\"type\":\"use", complete("a-1", "one")),
+        format!(
+            "{}\n{}\n{{\"type\":\"use",
+            version_header(),
+            complete("a-1", "one")
+        ),
     )
     .unwrap();
     // (b) 以换行结尾 → 原样。
     let b = sid();
     let file_b = session_file(home.path(), dir, b.as_str());
-    let intact = format!("{}\n{}\n", complete("b-1", "one"), complete("b-2", "two"));
+    let intact = format!(
+        "{}\n{}\n{}\n",
+        version_header(),
+        complete("b-1", "one"),
+        complete("b-2", "two")
+    );
     fs::write(&file_b, &intact).unwrap();
     // (c) 全文件无换行且非空 → 清空。
     let c = sid();
     let file_c = session_file(home.path(), dir, c.as_str());
-    fs::write(&file_c, "{\"type\":\"user\",\"uuid\":\"c-1\"}").unwrap();
+    fs::write(
+        &file_c,
+        format!(
+            "{}\n{{\"type\":\"user\",\"uuid\":\"c-1\"}}",
+            version_header()
+        ),
+    )
+    .unwrap();
     // (d) 空文件 → 原样。
     let d = sid();
     let file_d = session_file(home.path(), dir, d.as_str());
@@ -2773,19 +2828,32 @@ async fn create_repairs_trailing_partial_line() {
         big.push_str(&complete(&format!("big-{index}"), &"x".repeat(200)));
         big.push('\n');
     }
-    fs::write(&file_e, format!("{big}{}", "x".repeat(100 * 1024))).unwrap();
+    fs::write(
+        &file_e,
+        format!("{}\n{big}{}", version_header(), "x".repeat(100 * 1024)),
+    )
+    .unwrap();
 
     for session in [&a, &b, &c, &d, &e] {
         store.create_transcripts(session, dir).await.unwrap();
     }
     assert_eq!(
         fs::read_to_string(&file_a).unwrap(),
-        format!("{}\n", complete("a-1", "one"))
+        format!("{}\n{}\n", version_header(), complete("a-1", "one"))
     );
     assert_eq!(fs::read_to_string(&file_b).unwrap(), intact);
-    assert_eq!(fs::metadata(&file_c).unwrap().len(), 0);
-    assert_eq!(fs::metadata(&file_d).unwrap().len(), 0);
-    assert_eq!(fs::read_to_string(&file_e).unwrap(), big);
+    assert_eq!(
+        &fs::read(&file_c).unwrap(),
+        format!("{}\n", version_header()).as_bytes()
+    );
+    assert_eq!(
+        &fs::read(&file_d).unwrap(),
+        format!("{}\n", version_header()).as_bytes()
+    );
+    assert_eq!(
+        fs::read_to_string(&file_e).unwrap(),
+        format!("{}\n{big}", version_header())
+    );
 
     // 修复后读取与追加都从实际条数续接。
     let everything = ReadParams {
@@ -2811,7 +2879,6 @@ async fn create_repairs_trailing_partial_line() {
     assert_eq!(receipt.revision, 1000);
     let after = lines(&file_e);
     assert_eq!(after.len(), 1001);
-    assert_eq!(after[1000]["parentUuid"], "big-999");
 
     // 会话文件路径被目录占位 / 项目目录被普通文件占位：IO 错误。
     let occupied = sid();
@@ -2972,7 +3039,7 @@ async fn flush_returns_io_error_when_target_directory_is_a_file() {
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert_eq!(
         fs::metadata(&file).unwrap().len(),
-        0,
+        version_header().len() as u64 + 1,
         "慢定时器下条目只入队不写出"
     );
 
@@ -3104,7 +3171,7 @@ async fn create_transcripts_waits_for_an_in_flight_drain_before_repairing_a_regi
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(
         fs::metadata(&file).unwrap().len(),
-        0,
+        version_header().len() as u64 + 1,
         "前提：全部条目都已入队、尚未写出"
     );
 
@@ -3119,7 +3186,9 @@ async fn create_transcripts_waits_for_an_in_flight_drain_before_repairing_a_regi
     // 让出到第一块落地为止（不睡眠：Windows 定时器粒度约 15 ms，一次 sleep 就可能错过整个窗口）：
     // 此刻 flush 正持着单写者锁，后面还有近百块要写。
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
-    while fs::metadata(&file).map_or(0, |metadata| metadata.len()) == 0 {
+    while fs::metadata(&file).map_or(0, |metadata| metadata.len())
+        <= version_header().len() as u64 + 1
+    {
         assert!(
             std::time::Instant::now() < deadline,
             "the flush never started writing"

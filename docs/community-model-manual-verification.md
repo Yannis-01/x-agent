@@ -4,7 +4,7 @@
 
 ## 1. 构建并使用隔离数据目录启动
 
-先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent-core`。SSH 凭据须能读取 AtomGit 契约仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
+先运行 `cargo build --locked --config net.git-fetch-with-cli=true -p codeagent-core --bin codeagent`。SSH 凭据须能读取 AtomGit 契约仓。验证已有 Settings 时沿用原来的配置目录，使用新的 `--data-dir` 隔离会话和实例状态。执行管理写入测试前，将 `CODEAGENT3_CONFIG_DIR` 指到专用配置目录，避免修改日常配置。
 
 ```powershell
 $testRoot = Join-Path (Resolve-Path target).Path ('manual-model-' + [guid]::NewGuid().ToString('N'))
@@ -52,7 +52,7 @@ $env:MODEL_SMOKE_KEY = Read-Host '输入验证网关的 API Key' -MaskInput
 替换示例地址和模型 ID，保留网关要求的 API 路径前缀。Responses 需要上游实现 `/responses`。要同时验证两个协议，用两个接入标识分别配置 `openai-chat` 与 `openai-responses`。项目级文件按可信工作区整条覆盖同名接入。服务进程环境里的凭据引用只支持用户级配置。
 
 ```powershell
-$coreExe = (Resolve-Path 'target/debug/codeagent-core.exe').Path
+$coreExe = (Resolve-Path 'target/debug/codeagent.exe').Path
 $server = Start-Process -FilePath $coreExe -PassThru -WindowStyle Hidden -ArgumentList @(
     '--data-dir', ('"{0}"' -f (Join-Path $testRoot 'data')),
     '--bind', "127.0.0.1:$port", '--disable-update'
@@ -142,7 +142,7 @@ cargo test --offline --locked -p codeagent-plugin-session-management --test stor
 cargo test --offline --locked -p codeagent-plugin-model-custom -p codeagent-plugin-model-providers -p codeagent-plugin-cac-llm
 cargo test --offline --locked -p core-bootstrap --lib --test model_catalog
 cargo test --offline --locked -p codeagent-core --test model_stream_signals -- --include-ignored
-cargo test --offline --locked -p core-sdk --test transport_contract --test loopback
+cargo test --offline --locked -p codeagent-core --test rust_sdk
 
 # 可选真实 Rust 流测试。文件须含可直读的 fixture 凭据。
 $env:CODEAGENT_TEST_MODEL_SETTINGS = "$env:USERPROFILE/.cac/settings.json"

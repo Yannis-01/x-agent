@@ -5,7 +5,8 @@ pub use crate::v1::plugin::{Activation, AgentRuntimePlugin};
 use crate::AgentRuntime;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::{
-    context::service::ContextService, session::service::SessionService,
+    context::service::{ContextService, context_attachments::ContextAttachmentsService},
+    session::service::SessionService,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
 use model_access_contracts::LlmRuntimeService;
@@ -14,7 +15,6 @@ use tool_execution_contracts::ToolAuthority;
 use tool_execution_contracts::ToolRuntimeService;
 
 /// 宿主发布给 V2 Loop 的模型调用接口。
-
 impl Plugin for AgentRuntimePlugin {
     // 模型是宿主发布的服务依赖，不再作为插件配置传入；工具权限签发者由宿主交给 Runtime。
     type Config = Option<Arc<ToolAuthority>>;
@@ -36,6 +36,7 @@ impl Plugin for AgentRuntimePlugin {
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
             .optional::<SessionService>()
+            .optional::<ContextAttachmentsService>()
             .optional::<ToolRuntimeService>()
     }
 

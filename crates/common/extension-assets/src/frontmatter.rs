@@ -1,4 +1,4 @@
-//! `---` frontmatter 的提取，以及两个插件共用的小型访问器。
+//! `---` frontmatter 的提取，以及扩展加载器共用的小型访问器。
 //!
 //! 本次交付只关心 `name` 和 `description`。未知字段会被解析为 YAML，
 //! 但不会使用，因此将来新增字段不会改变文件格式或加载器的入口。
@@ -11,11 +11,30 @@ use std::{collections::BTreeMap, fs, io::Read, path::Path};
 pub struct Frontmatter {
     /// frontmatter 中字符串键对应的原始 YAML 值，按名称排序。
     pub values: BTreeMap<String, serde_yaml::Value>,
+    /// 两个 `---` 标记之间的原始 YAML 文本。校验器用它定位字段所在的行号。
+    pub yaml: String,
     /// 结束标记 `---` 之后的内容。
     pub body: String,
 }
 
 impl Frontmatter {
+    /// 文件头中某个键所在的文件行号，从 1 开始；文件头从第 1 行的 `---`
+    /// 开始。只认顶格书写的键，找不到时返回 `None`。
+    pub fn line_of(&self, key: &str) -> Option<u64> {
+        self.yaml
+            .lines()
+            .position(|line| {
+                let Some((head, _)) = line.split_once(':') else {
+                    return false;
+                };
+                let head = head
+                    .trim()
+                    .trim_matches(|quote| quote == '"' || quote == '\'');
+                head == key
+            })
+            .map(|index| index as u64 + 2)
+    }
+
     /// 把某个键的值作为非空字符串借用返回；其它类型的值视为不存在。
     pub fn text(&self, key: &str) -> Option<&str> {
         self.values.get(key).and_then(|value| match value {
@@ -39,11 +58,28 @@ impl Frontmatter {
     }
 }
 
-/// 解析开头的 `---` 块。缺少该块属于正常、可恢复的跳过；
-/// YAML 格式错误会附带解析器的错误信息返回。
-pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
-    let raw = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-    let mut lines = raw.split_inclusive('\n');
+/// 一份文件按 frontmatter 规则拆成的原文片段，供只改写其中一段的写入方使用。
+///
+/// 把四段按顺序拼起来得到的就是原文件。写入方替换 `yaml` 或 `body` 之后，
+/// 其余部分可以原样保留。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct FrontmatterText<'a> {
+    /// 开头的 `---` 行，连同它前面的字节序标记和它自己的换行符。
+    pub opening: &'a str,
+    /// 两个标记之间的 YAML 原文。
+    pub yaml: &'a str,
+    /// 结束的 `---` 行，连同它的换行符；文件在这一行结束时没有换行符。
+    pub closing: &'a str,
+    /// 结束标记之后的内容。
+    pub body: &'a str,
+}
+
+/// 按与 [`parse_frontmatter`] 相同的规则把一份文件拆成四段。
+///
+/// 缺少 `---` 块属于正常、可恢复的跳过。
+pub fn split_frontmatter(raw: &str) -> Result<FrontmatterText<'_>, AssetError> {
+    let text = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let mut lines = text.split_inclusive('\n');
     let Some(first) = lines.next() else {
         return Err(AssetError::MissingFrontmatter);
     };
@@ -51,7 +87,7 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
         return Err(AssetError::MissingFrontmatter);
     }
 
-    let start = first.len();
+    let start = raw.len() - text.len() + first.len();
     let mut offset = start;
     let mut closing = None;
     for line in lines {
@@ -70,15 +106,25 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
     let Some(end) = closing else {
         return Err(AssetError::MissingFrontmatter);
     };
+    Ok(FrontmatterText {
+        opening: &raw[..start],
+        yaml: &raw[start..end],
+        closing: &raw[end..offset],
+        body: &raw[offset..],
+    })
+}
 
-    let yaml = &raw[start..end];
+/// 解析开头的 `---` 块。缺少该块属于正常、可恢复的跳过；
+/// YAML 格式错误会附带解析器的错误信息返回。
+pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
+    let text = split_frontmatter(raw)?;
     // 空块（`---\n---`）是一个没有元数据的合法文件；把它当作空映射，
     // 而不是解析失败。
-    let values = if yaml.trim().is_empty() {
+    let values = if text.yaml.trim().is_empty() {
         BTreeMap::new()
     } else {
         let parsed: serde_yaml::Value =
-            serde_yaml::from_str(yaml).map_err(AssetError::InvalidFrontmatter)?;
+            serde_yaml::from_str(text.yaml).map_err(AssetError::InvalidFrontmatter)?;
         let serde_yaml::Value::Mapping(mapping) = parsed else {
             return Err(AssetError::MissingFrontmatter);
         };
@@ -90,19 +136,24 @@ pub fn parse_frontmatter(raw: &str) -> Result<Frontmatter, AssetError> {
             })
             .collect()
     };
-    let body = raw[end..]
-        .split_once('\n')
-        .map(|(_, body)| body.to_owned())
-        .unwrap_or_default();
-    Ok(Frontmatter { values, body })
+    Ok(Frontmatter {
+        values,
+        yaml: text.yaml.to_owned(),
+        body: text.body.to_owned(),
+    })
 }
 
 /// 读取至多 `max_bytes` 字节并解析 frontmatter。
+pub fn read_frontmatter_file(path: &Path, max_bytes: usize) -> Result<Frontmatter, AssetError> {
+    parse_frontmatter(&read_text_file(path, max_bytes)?)
+}
+
+/// 把一个普通文件读作 UTF-8 文本，至多 `max_bytes` 字节。
 ///
 /// 文件只打开一次，并且实际读取的字节数被限制在 `max_bytes + 1`：多出的
 /// 一个字节只用来判断文件是否超限。这样即使文件在打开之后被替换或增大，
 /// 读入内存的数据量也不会超过上限。
-pub fn read_frontmatter_file(path: &Path, max_bytes: usize) -> Result<Frontmatter, AssetError> {
+pub fn read_text_file(path: &Path, max_bytes: usize) -> Result<String, AssetError> {
     let max_bytes = max_bytes.clamp(1, DEFAULT_MAX_FILE_BYTES);
     let mut file = fs::File::open(path).map_err(AssetError::Io)?;
     // 只读取普通文件。FIFO（命名管道）、设备等特殊文件不在这里处理：在 Unix
@@ -133,6 +184,5 @@ pub fn read_frontmatter_file(path: &Path, max_bytes: usize) -> Result<Frontmatte
     if bytes.len() > max_bytes {
         return Err(AssetError::TooLarge);
     }
-    let text = String::from_utf8(bytes).map_err(|_| AssetError::InvalidText)?;
-    parse_frontmatter(&text)
+    String::from_utf8(bytes).map_err(|_| AssetError::InvalidText)
 }

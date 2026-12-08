@@ -16,6 +16,7 @@ use crate::contracts::services::permission_rules::{
 use crate::permission_evaluate::EvaluatePermission;
 use crate::permission_evaluate::handle_tool_execute_before::handle_tool_execute_before;
 use crate::permission_evaluate::list_available_permission_modes::ListAvailablePermissionModesImpl;
+use crate::permission_evaluate::session_mode_switch::{SessionModeQuerier, SessionModeSwitcher};
 use crate::permission_evaluate::session_permission_adapters::{
     SessionMetaPermissionModeStore, SessionServiceDirectoryReader,
 };
@@ -36,10 +37,15 @@ use configuration_and_feature_flags_contracts::services::{
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::service::session::SessionService;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
+use context_management_contracts::session::service::session::events::SessionCreatedEvent;
 use context_management_contracts::session::session::events::SessionClosedPayload;
+use context_management_contracts::session::session::events::SessionCreatedPayload;
 use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
+};
+use permission_contracts::{
+    SessionPermissionModeQueryService, SessionPermissionModeSwitchService,
 };
 use std::{convert::Infallible, sync::Arc};
 use tool_execution_contracts::services::tool_runtime::{ToolBeforeEvent, ToolBeforeRequest};
@@ -170,7 +176,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .with_mode_listener(Arc::new(move |snapshot| {
                 let payload = PermissionModeChangedProperties {
                     timestamp: event_timestamp(),
-                    session_id: snapshot.scope.session.clone(),
+                    session_id: snapshot.session_id.clone(),
                     mode: snapshot.binding.mode_id.clone(),
                     available: true,
                     unavailable_reason: None,
@@ -186,6 +192,13 @@ impl Plugin for PermissionEvaluatePlugin {
         );
         let session_records = sessions.clone();
         let shared_sessions = sessions.clone();
+        // 其他插件经共享契约切换和查询会话权限模式：这里发布只依赖契约的服务槽。
+        let switcher = Arc::new(SessionModeSwitcher(Arc::clone(&sessions)));
+        ctx.provide(Arc::new(SessionPermissionModeSwitchService::new(switcher)))
+            .map_err(std::io::Error::other)?;
+        let querier = Arc::new(SessionModeQuerier(Arc::clone(&sessions)));
+        ctx.provide(Arc::new(SessionPermissionModeQueryService::new(querier)))
+            .map_err(std::io::Error::other)?;
         ctx.provide(Arc::new(SessionPermissionModeService::new(sessions)))
             .map_err(std::io::Error::other)?;
         // 2. 规则：作为一个可选检查项接入，启动时加载内置规则和配置里的规则。
@@ -292,6 +305,22 @@ impl Plugin for PermissionEvaluatePlugin {
             )
             .map_err(std::io::Error::other)?;
         }
+        // 创建会话时指定的权限模式随 session/created 的请求参数转交；记为该会话的初始模式，
+        // 权限模块建立该会话的记录时使用它。
+        let creation_records = session_records.clone();
+        ctx.on::<SessionCreatedEvent>(Listener::observer_sync(
+            move |_, payload: SessionCreatedPayload| {
+                if let Some(mode) = payload
+                    .params
+                    .get("permissionMode")
+                    .and_then(serde_json::Value::as_str)
+                {
+                    creation_records.set_initial_mode(&payload.session_id.to_string(), mode);
+                }
+                Ok(())
+            },
+        ))
+        .map_err(std::io::Error::other)?;
         // 会话销毁后删除该会话的权限记录。
         ctx.on::<SessionClosedEvent>(
             Listener::observer(move |_, payload: SessionClosedPayload| {

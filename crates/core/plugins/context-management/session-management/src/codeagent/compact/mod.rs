@@ -7,4 +7,5 @@
 mod compact;
 
 pub use crate::plugin::codeagent::compact::CompactPlugin;
+pub(crate) use compact::COMPACT_SUMMARY_PREFIX;
 pub use compact::Compact;

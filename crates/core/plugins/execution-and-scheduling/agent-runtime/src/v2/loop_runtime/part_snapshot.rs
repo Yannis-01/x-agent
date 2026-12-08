@@ -6,8 +6,9 @@
 
 use core_wire::events::message::{
     Part, ReasoningPart, ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime,
-    TextPartType, ToolPart, ToolPartType, ToolState, ToolStateRunning, ToolStateRunningStatus,
-    ToolStateRunningTime,
+    TextPartType, ToolPart, ToolPartType, ToolState, ToolStateCompleted, ToolStateCompletedStatus,
+    ToolStateCompletedTime, ToolStateError, ToolStateErrorStatus, ToolStateErrorTime, ToolStateRunning,
+    ToolStateRunningStatus, ToolStateRunningTime,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -127,6 +128,68 @@ pub(super) fn tool_ready(
             },
             elapsed_since_last_activity_ms: None,
         }),
+        metadata: None,
+    })
+}
+
+/// 工具执行成功的快照：状态为已完成，带上工具输出。
+pub(super) fn tool_completed(
+    identity: &PartIdentity,
+    call_id: &str,
+    tool: &str,
+    input: &Value,
+    output: &str,
+    started_at_ms: u64,
+    ended_at_ms: u64,
+) -> Part {
+    let state = ToolState::Completed(ToolStateCompleted {
+        status: ToolStateCompletedStatus::Completed,
+        input: tool_input(input),
+        output: output.to_owned(),
+        title: String::new(),
+        metadata: BTreeMap::new(),
+        time: ToolStateCompletedTime {
+            start: started_at_ms as f64,
+            end: ended_at_ms as f64,
+            compacted: None,
+        },
+        attachments: None,
+    });
+    tool_part(identity, call_id, tool, state)
+}
+
+/// 工具没有产生结果的快照：状态为出错，带上原因。
+pub(super) fn tool_failed(
+    identity: &PartIdentity,
+    call_id: &str,
+    tool: &str,
+    input: &Value,
+    error: &str,
+    started_at_ms: u64,
+    ended_at_ms: u64,
+) -> Part {
+    let state = ToolState::Error(ToolStateError {
+        status: ToolStateErrorStatus::Error,
+        input: tool_input(input),
+        error: error.to_owned(),
+        metadata: None,
+        time: ToolStateErrorTime {
+            start: started_at_ms as f64,
+            end: ended_at_ms as f64,
+        },
+    });
+    tool_part(identity, call_id, tool, state)
+}
+
+fn tool_part(identity: &PartIdentity, call_id: &str, tool: &str, state: ToolState) -> Part {
+    Part::ToolPart(ToolPart {
+        id: identity.part_id.clone(),
+        session_id: identity.session_id.clone(),
+        message_id: identity.message_id.clone(),
+        field_type: ToolPartType::Tool,
+        call_id: call_id.to_owned(),
+        tool: tool.to_owned(),
+        state,
         metadata: None,
     })
 }

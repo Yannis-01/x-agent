@@ -129,11 +129,11 @@ async fn create(
     Ok(Json(response))
 }
 
-fn invalid_request(message: &str) -> ApiError {
+pub(super) fn invalid_request(message: &str) -> ApiError {
     ApiError::invalid_request("session.invalid_request", message)
 }
 
-fn session_error(error: SessionError) -> ApiError {
+pub(super) fn session_error(error: SessionError) -> ApiError {
     match error {
         SessionError::InvalidInput(detail) => {
             ApiError::invalid_request("session.invalid_request", detail)
@@ -160,7 +160,7 @@ fn session_error(error: SessionError) -> ApiError {
     }
 }
 
-fn session_json(item: &SessionResponse) -> serde_json::Value {
+pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
     let time = &item.info.time;
     // 契约的 time 只有 created/updated/compacting/archived，且都是数字；内部 archived 是时间
     // 字符串，类型对不上，不输出。

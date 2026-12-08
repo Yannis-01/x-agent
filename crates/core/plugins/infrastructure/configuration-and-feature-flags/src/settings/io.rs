@@ -15,7 +15,7 @@ pub(super) const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const MIGRATION_RETRY_DELAY: Duration = Duration::from_secs(1);
 
 impl Record {
-    fn layer_baseline(disk: Disk, previous: Option<&Record>) -> Self {
+    pub(super) fn layer_baseline(disk: Disk, previous: Option<&Record>) -> Self {
         Self {
             disk,
             diagnostic: previous

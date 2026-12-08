@@ -10,10 +10,7 @@ use codeagent_plugin_tool_runtime::{
 };
 use cordis_plugin_sdk::*;
 use core_contracts::{CallContext, CancellationToken};
-use fs_contracts::{
-    FileStore, FileSystemService, FsEntryType, FsError, FsErrorCode, FsStat, FsTarget, FsTargetKey,
-    FsTextRead, FsVersion, FsWriteIntent, FsWriteOperation, FsWriteOutcome,
-};
+use fs_contracts::*;
 use observability_service_contracts::OperationRecorder;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -58,6 +55,8 @@ pub struct MemoryFs {
     pub max_text_bytes: usize,
     pub resolves: AtomicUsize,
     pub reads: AtomicUsize,
+    pub stream_chunk_bytes: AtomicUsize,
+    pub next_text_stream: Mutex<Option<FsTextStream>>,
     pub writes: AtomicUsize,
     pub fail_read_with: Mutex<Option<FsErrorCode>>,
     /// Test hook: mutate the stored version right before a ReplaceIfVersion
@@ -68,6 +67,7 @@ impl MemoryFs {
     pub fn new() -> Self {
         Self {
             max_text_bytes: 16 * 1024 * 1024,
+            stream_chunk_bytes: AtomicUsize::new(4096),
             ..Self::default()
         }
     }
@@ -89,11 +89,94 @@ impl MemoryFs {
             .unwrap()
             .insert(path.into(), (text.to_owned(), version));
     }
+    fn apply_external_change(
+        &self,
+        files: &mut BTreeMap<PathBuf, (String, FsVersion)>,
+        key: &Path,
+    ) {
+        if std::mem::take(&mut *self.bump_before_replace.lock().unwrap())
+            && let Some((_, version)) = files.get_mut(key)
+        {
+            *version = FsVersion::new(self.next_version.fetch_add(1, Ordering::SeqCst).to_string());
+        }
+    }
     fn key(&self, path: &Path) -> PathBuf {
         path.to_path_buf()
     }
 }
 impl FileStore for MemoryFs {
+    fn process_path(&self, target: &FsTarget) -> PathBuf {
+        target.key().as_path().to_owned()
+    }
+    fn process_path_from_host_path(&self, path: &Path) -> Option<PathBuf> {
+        path.is_absolute().then(|| path.to_owned())
+    }
+    fn file_url(&self, target: &FsTarget) -> Result<Url, FsError> {
+        Url::from_file_path(self.process_path(target))
+            .map_err(|_| FsError::new(FsErrorCode::IoError, "invalid file URL"))
+    }
+    fn contains(&self, parent: &FsTarget, child: &FsTarget) -> bool {
+        child.key().as_path().starts_with(parent.key().as_path())
+    }
+    fn lstat<'a>(
+        &'a self,
+        _path: &'a Path,
+        _cwd: Option<&'a Path>,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, Option<FsPathStat>> {
+        panic!("unexpected lstat call in MemoryFs fixture")
+    }
+    fn list_dir<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, Vec<FsDirEntry>> {
+        panic!("unexpected list_dir call in MemoryFs fixture")
+    }
+    fn read_byte_range<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _offset: u64,
+        _length: u64,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, Vec<u8>> {
+        panic!("unexpected read_byte_range call in MemoryFs fixture")
+    }
+    fn patch_text<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _hunks: &'a [FsPatchHunk],
+        _guard: FsMutationGuard,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsEditOutcome> {
+        panic!("unexpected patch_text call in MemoryFs fixture")
+    }
+    fn delete_file<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _guard: FsMutationGuard,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsDeleteOutcome> {
+        panic!("unexpected delete_file call in MemoryFs fixture")
+    }
+    fn move_file<'a>(
+        &'a self,
+        _src: &'a FsTarget,
+        _dst: &'a FsTarget,
+        _options: &'a FsMoveOptions,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsMoveOutcome> {
+        panic!("unexpected move_file call in MemoryFs fixture")
+    }
+    fn watch<'a>(
+        &'a self,
+        _target: &'a FsTarget,
+        _changed: FsWatchCallback,
+        _signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsWatchHandle> {
+        panic!("unexpected watch call in MemoryFs fixture")
+    }
+
     fn resolve<'a>(
         &'a self,
         path: &'a Path,
@@ -123,10 +206,10 @@ impl FileStore for MemoryFs {
                 .lock()
                 .unwrap()
                 .get(target.key().as_path())
-                .map(|(_, version)| FsStat {
+                .map(|(text, version)| FsStat {
                     version: version.clone(),
                     kind: FsEntryType::File,
-                    size: 0,
+                    size: text.len() as u64,
                     modified: None,
                 }))
         })
@@ -154,6 +237,103 @@ impl FileStore for MemoryFs {
             Ok(FsTextRead {
                 text: text.clone(),
                 version: version.clone(),
+            })
+        })
+    }
+    fn stream_text<'a>(
+        &'a self,
+        target: &'a FsTarget,
+        signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsTextStream> {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async move {
+            if let Some(code) = *self.fail_read_with.lock().unwrap() {
+                return Err(FsError::new(code, "injected"));
+            }
+            if signal.is_cancelled() {
+                return Err(FsError::new(FsErrorCode::Aborted, "cancelled"));
+            }
+            if let Some(stream) = self.next_text_stream.lock().unwrap().take() {
+                return Ok(stream);
+            }
+            let text = self
+                .files
+                .lock()
+                .unwrap()
+                .get(target.key().as_path())
+                .ok_or_else(|| FsError::new(FsErrorCode::NotFound, "missing"))?
+                .0
+                .clone();
+            let chunk_bytes = self.stream_chunk_bytes.load(Ordering::SeqCst).max(1);
+            let signal = signal.clone();
+            let chunks = futures_util::stream::unfold((text, 0usize), move |(text, offset)| {
+                let cancelled = signal.is_cancelled();
+                async move {
+                    if offset >= text.len() {
+                        return None;
+                    }
+                    if cancelled {
+                        let end = text.len();
+                        return Some((
+                            Err(FsError::new(FsErrorCode::Aborted, "cancelled")),
+                            (text, end),
+                        ));
+                    }
+                    let end =
+                        text.ceil_char_boundary(offset.saturating_add(chunk_bytes).min(text.len()));
+                    let chunk = text[offset..end].to_owned();
+                    Some((Ok(chunk), (text, end)))
+                }
+            });
+            Ok(Box::pin(chunks) as FsTextStream)
+        })
+    }
+    fn edit_text<'a>(
+        &'a self,
+        target: &'a FsTarget,
+        edit: &'a FsEditRequest,
+        guard: FsMutationGuard,
+        signal: &'a CancellationToken,
+    ) -> FsFuture<'a, FsEditOutcome> {
+        Box::pin(async move {
+            if signal.is_cancelled() {
+                return Err(FsError::new(FsErrorCode::Aborted, "cancelled"));
+            }
+            let mut files = self.files.lock().unwrap();
+            let key = target.key().as_path();
+            self.apply_external_change(&mut files, key);
+            let (text, version) = files
+                .get_mut(key)
+                .ok_or_else(|| FsError::new(FsErrorCode::StaleVersion, "missing"))?;
+            if matches!(guard, FsMutationGuard::IfVersion(ref v) if v != version) {
+                return Err(FsError::new(FsErrorCode::StaleVersion, "stale"));
+            }
+            if text.len() > self.max_text_bytes {
+                return Err(FsError::new(FsErrorCode::TooLarge, "limit"));
+            }
+            let before = text.replace("\r\n", "\n");
+            let old = edit.old_string.replace("\r\n", "\n");
+            let new = edit.new_string.replace("\r\n", "\n");
+            let replacements = before.matches(&old).count();
+            if old.is_empty() || replacements == 0 {
+                return Err(FsError::new(FsErrorCode::EditNotFound, "missing match"));
+            }
+            if !edit.replace_all && replacements != 1 {
+                return Err(FsError::new(FsErrorCode::AmbiguousEdit, "ambiguous"));
+            }
+            let after = before.replace(&old, &new);
+            *text = if text.contains("\r\n") {
+                after.replace('\n', "\r\n")
+            } else {
+                after.clone()
+            };
+            *version = FsVersion::new(self.next_version.fetch_add(1, Ordering::SeqCst).to_string());
+            self.writes.fetch_add(1, Ordering::SeqCst);
+            Ok(FsEditOutcome {
+                before,
+                after,
+                version: Some(version.clone()),
+                replacements,
             })
         })
     }
@@ -189,16 +369,12 @@ impl FileStore for MemoryFs {
             if signal.is_cancelled() {
                 return Err(FsError::new(FsErrorCode::Aborted, "cancelled"));
             }
+            if content.contains('\0') {
+                return Err(FsError::new(FsErrorCode::NotText, "invalid text"));
+            }
             let mut files = self.files.lock().unwrap();
             let key = self.key(target.key().as_path());
-            if *self.bump_before_replace.lock().unwrap() {
-                *self.bump_before_replace.lock().unwrap() = false;
-                if let Some((_, version)) = files.get_mut(&key) {
-                    *version = FsVersion::new(
-                        self.next_version.fetch_add(1, Ordering::SeqCst).to_string(),
-                    );
-                }
-            }
+            self.apply_external_change(&mut files, &key);
             let existing = files.get(&key).map(|(_, v)| v.clone());
             match (&intent, existing.clone()) {
                 (FsWriteIntent::CreateIfAbsent, Some(_)) => {
@@ -210,7 +386,7 @@ impl FileStore for MemoryFs {
                     return Err(FsError::new(FsErrorCode::StaleVersion, "stale"));
                 }
                 (FsWriteIntent::ReplaceIfVersion { .. }, None) => {
-                    return Err(FsError::new(FsErrorCode::NotFound, "missing"));
+                    return Err(FsError::new(FsErrorCode::StaleVersion, "missing"));
                 }
                 _ => {}
             }
@@ -220,10 +396,18 @@ impl FileStore for MemoryFs {
             } else {
                 FsWriteOperation::Create
             };
-            files.insert(key, (content.to_owned(), next.clone()));
+            let before = files
+                .insert(key, (content.to_owned(), next.clone()))
+                .and_then(|(old, _)| {
+                    let limit = 10 * 1024 * 1024;
+                    (content.len() < limit && old.len() < limit && !old.contains('\0'))
+                        .then(|| old.replace("\r\n", "\n"))
+                });
             Ok(FsWriteOutcome {
                 operation,
                 version: Some(next),
+                before,
+                after: content.replace("\r\n", "\n"),
             })
         })
     }
@@ -313,7 +497,7 @@ impl Fixture {
         let provided = fs.clone();
         let fs_owner = context
             .plugin(ProvideFs(std::marker::PhantomData), move || {
-                Arc::new(FileSystemService::new(ProvidedStore(provided.clone())))
+                Arc::new(FileSystemService::from_shared(provided.clone()))
             })
             .await
             .unwrap();
@@ -463,49 +647,6 @@ pub fn result(invocation: &ToolInvocationResult) -> &ToolResult {
 }
 pub fn denied_by_kia(invocation: &ToolInvocationResult) -> bool {
     matches!(invocation.outcome(), Ok(ToolOutcome::Denied { reason, .. }) if KIA_FILE_DENY_MESSAGE.starts_with(reason.as_str()))
-}
-
-struct ProvidedStore(Arc<MemoryFs>);
-impl FileStore for ProvidedStore {
-    fn resolve<'a>(
-        &'a self,
-        path: &'a Path,
-        cwd: Option<&'a Path>,
-        signal: &'a CancellationToken,
-    ) -> fs_contracts::FsFuture<'a, FsTarget> {
-        self.0.resolve(path, cwd, signal)
-    }
-    fn stat<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        signal: &'a CancellationToken,
-    ) -> fs_contracts::FsFuture<'a, Option<FsStat>> {
-        self.0.stat(target, signal)
-    }
-    fn read_text<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        signal: &'a CancellationToken,
-    ) -> fs_contracts::FsFuture<'a, FsTextRead> {
-        self.0.read_text(target, signal)
-    }
-    fn read_bytes<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        max: u64,
-        signal: &'a CancellationToken,
-    ) -> fs_contracts::FsFuture<'a, Vec<u8>> {
-        self.0.read_bytes(target, max, signal)
-    }
-    fn write_text<'a>(
-        &'a self,
-        target: &'a FsTarget,
-        content: &'a str,
-        intent: FsWriteIntent,
-        signal: &'a CancellationToken,
-    ) -> fs_contracts::FsFuture<'a, FsWriteOutcome> {
-        self.0.write_text(target, content, intent, signal)
-    }
 }
 
 struct ProvideFs<F>(std::marker::PhantomData<F>);

@@ -58,7 +58,7 @@ fn evaluation() -> Evaluation {
             json!({ "command": "rm -rf /tmp/cache", "isReadOnly": false }),
         ),
         session: SessionSnapshot {
-            scope: scope(),
+            session_id: scope().session,
             revision: 0,
             binding: ModeBinding {
                 mode_id: "auto".into(),

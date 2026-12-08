@@ -469,6 +469,7 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
             loop_status: LoopStatus::Idle,
             agent_status: AgentStatus::Idle,
         },
+        interactive: true,
     }
 }
 
@@ -601,6 +602,42 @@ async fn any_session_id_reaches_the_runtime_for_both_routes() {
         host.runtime.aborts.lock().expect("aborts lock").as_slice(),
         ["session-2"]
     );
+}
+
+/// `session_update` 在 v1 和 v2 都已注册：会话不存在时返回 404，而不是报告更新成功；
+/// 没有写入路径的字段在分发之前就被拒绝。凭据校验由宿主统一完成，不在这里重复。
+#[tokio::test]
+async fn session_update_is_served_on_both_versions() {
+    let host = start().await;
+    host.mount().await;
+
+    for path in [
+        format!("/api/v2/session/{SESSION}"),
+        format!("/api/v1/session/{SESSION}"),
+    ] {
+        let response = host
+            .send(
+                axum::http::Method::PATCH,
+                &path,
+                r#"{"permission_mode":"plan"}"#,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{path}");
+        assert_eq!(
+            body_json(response).await["error"]["error_code"],
+            "session.not_found",
+            "{path}"
+        );
+    }
+
+    let response = host
+        .send(
+            axum::http::Method::PATCH,
+            &format!("/api/v2/session/{SESSION}"),
+            r#"{"title":"renamed"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

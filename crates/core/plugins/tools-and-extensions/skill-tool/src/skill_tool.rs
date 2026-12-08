@@ -14,9 +14,12 @@
 
 use serde_json::{Value, json};
 use skill_command_contracts::{
-    CommandCatalogService, ExtensionError, SkillCatalogService, SlashCommandRegistryService,
+    Caller, CommandCatalogService, ExtensionError, SkillCatalogService, SlashCommandOrigin,
+    SlashCommandRegistryService,
 };
 use tool_execution_contracts::{ToolExecutionMode, ToolName, ToolRuntimeError};
+
+use crate::search::{Document, SKILL_SEARCH_TOOL_NAME};
 
 /// `SKILL_TOOL_NAME` from the design.
 pub const SKILL_TOOL_NAME: &str = "Skill";
@@ -40,7 +43,9 @@ pub fn input_schema() -> Value {
 /// each optional.
 #[derive(Clone, Default)]
 pub struct Sources {
+    /// The skill catalog; `None` when the server has none.
     pub skills: Option<SkillCatalogService>,
+    /// The command catalog; `None` when the server has none.
     pub commands: Option<CommandCatalogService>,
     /// Same-name arbitration shared with the context listing. When present it
     /// decides whether a shared name loads the skill or the command.
@@ -48,6 +53,7 @@ pub struct Sources {
 }
 
 impl Sources {
+    /// Whether neither catalog is present.
     pub fn is_empty(&self) -> bool {
         self.skills.is_none() && self.commands.is_none()
     }
@@ -67,7 +73,9 @@ pub fn describe() -> String {
     String::from(
         "Load a skill or prompt command by name and follow its instructions. \
          Pass the exact name as it appears in the list of available extensions \
-         in the conversation context.",
+         in the conversation context, or as returned by the skill_search tool. \
+         That list only holds the frequently used extensions; call skill_search \
+         to find any other skill or command by task keywords first.",
     )
 }
 
@@ -123,7 +131,12 @@ fn owner_of(sources: &Sources, name: &str) -> Owner {
     }
 }
 
-/// Resolve `name` to a body from the skill and command catalogues.
+/// Resolve `name` to a definition from the skill and command catalogues, for the
+/// model. The catalogues refuse what the model may not call: a skill in the
+/// `user-only` state, for example.
+///
+/// The Skill tool is called from the model's turn and has no working directory of
+/// its own, so the catalogues look in the process working directory.
 fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
     let not_found = || Err(ExtensionError::NotFound(name.to_owned()));
     match owner_of(sources, name) {
@@ -132,28 +145,36 @@ fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
         // catalogue here would hand back a same-named skill's body once the
         // command is deleted, while the listing still shows the command.
         Owner::Command => match &sources.commands {
-            Some(commands) => commands.load(name),
+            Some(commands) => commands
+                .load_for(name, Caller::Model, None)
+                .map(|definition| definition.content),
             None => not_found(),
         },
         // The name is a skill's, for the same reason.
         Owner::Skill => match &sources.skills {
-            Some(skills) => skills.load(name),
+            Some(skills) => skills
+                .load_for(name, Caller::Model, None)
+                .map(|definition| definition.content),
             None => not_found(),
         },
         // No side is known to own the name: the catalogues decide, with the
         // command catalogue first and a fallback to the skill catalogue only
         // on an explicit "not found". Any other failure is returned as is.
         Owner::Unassigned => match &sources.commands {
-            Some(commands) => match commands.load(name) {
-                Ok(body) => Ok(body),
+            Some(commands) => match commands.load_for(name, Caller::Model, None) {
+                Ok(definition) => Ok(definition.content),
                 Err(ExtensionError::NotFound(_)) => match &sources.skills {
-                    Some(skills) => skills.load(name),
+                    Some(skills) => skills
+                        .load_for(name, Caller::Model, None)
+                        .map(|definition| definition.content),
                     None => not_found(),
                 },
                 Err(error) => Err(error),
             },
             None => match &sources.skills {
-                Some(skills) => skills.load(name),
+                Some(skills) => skills
+                    .load_for(name, Caller::Model, None)
+                    .map(|definition| definition.content),
                 None => not_found(),
             },
         },
@@ -162,8 +183,9 @@ fn resolve(sources: &Sources, name: &str) -> Result<String, ExtensionError> {
 
 /// Map a catalogue error onto the tool-runtime error surface the kernel
 /// branches on. An unknown name is a model mistake (InvalidInput); a
-/// disabled asset is a policy refusal (Execution). `InvalidInput.name` is
-/// always the tool, never the asset, so the kernel can route on it.
+/// disabled asset or one the model may not call is a policy refusal
+/// (Execution). `InvalidInput.name` is always the tool, never the asset, so
+/// the kernel can route on it.
 fn to_runtime_error(error: ExtensionError) -> ToolRuntimeError {
     let tool = ToolName::new(SKILL_TOOL_NAME).expect("SKILL_TOOL_NAME is a valid tool name");
     match error {
@@ -174,6 +196,9 @@ fn to_runtime_error(error: ExtensionError) -> ToolRuntimeError {
         },
         ExtensionError::Disabled(asset) => ToolRuntimeError::Execution {
             detail: format!("{asset} is disabled"),
+        },
+        ExtensionError::NotInvocable(asset, _) => ToolRuntimeError::Execution {
+            detail: format!("{asset} is not available to the model"),
         },
         other => ToolRuntimeError::Execution {
             detail: other.to_string(),
@@ -188,6 +213,7 @@ pub struct SkillTool {
 }
 
 impl SkillTool {
+    /// Creates the tool over the given skill and command sources.
     pub fn new(sources: Sources) -> Self {
         Self { sources }
     }
@@ -219,9 +245,123 @@ impl SkillTool {
                 detail: "argument `name` must be a non-empty string".to_owned(),
             })?;
         match resolve(&self.sources, name) {
-            Ok(body) => Ok(body),
+            Ok(body) => {
+                // 记下这次使用：模型加载了这个技能或命令。一分钟内重复加载只记一次。
+                codeagent_extension_assets::usage::record_usage(name);
+                // TODO(其他模块)：技能的 `allowed-tools`、`disallowed-tools`、`hooks` 等
+                // 字段在模型加载技能后应当生效，等权限和钩子模块提供作用域规则与临时
+                // 注册的能力后在这里应用。
+                Ok(body)
+            }
             Err(error) => Err(to_runtime_error(error)),
         }
+    }
+}
+
+/// The `skill_search` tool: discovers skills and commands by task keywords.
+///
+/// It reads the catalogues on every call, so newly added skills are found
+/// without a reload. Only what the model may call is searchable, and a name
+/// shared by a skill and a command is settled the way [`Sources`] settles it
+/// for the `Skill` tool: by the registry when there is one, command first
+/// otherwise.
+#[derive(Clone)]
+pub struct SkillSearchTool {
+    sources: Sources,
+}
+
+impl SkillSearchTool {
+    /// 用给定的技能和命令来源创建搜索工具。搜索时从这些来源读取当前
+    /// 可供模型调用的项目。
+    pub fn new(sources: Sources) -> Self {
+        Self { sources }
+    }
+
+    /// `(name, description, input_schema)` for `ToolDefinition::new`.
+    pub fn schema(&self) -> (String, String, Value) {
+        (
+            SKILL_SEARCH_TOOL_NAME.to_owned(),
+            crate::search::describe_for_model(),
+            crate::search::input_schema(),
+        )
+    }
+
+    /// Searching is a read; it may run in parallel with other tools.
+    pub fn execution_mode(&self, _arguments: &Value) -> ToolExecutionMode {
+        ToolExecutionMode::Parallel
+    }
+
+    /// The documents the model can search right now.
+    ///
+    /// Every extension the model may call is searchable, whether or not it is
+    /// part of the context listing: the listing only holds the frequently used
+    /// ones, and the others are found through this search.
+    fn documents(&self) -> Vec<Document> {
+        let mut documents = Vec::new();
+        if let Some(commands) = &self.sources.commands {
+            for command in commands.list().unwrap_or_default() {
+                if !command.invocable_by_model() {
+                    continue;
+                }
+                let skill_wins = self.sources.registry.as_ref().is_some_and(|registry| {
+                    registry.origin_of(&command.name) == Some(SlashCommandOrigin::Skill)
+                });
+                if !skill_wins {
+                    documents.push(Document {
+                        name: command.name,
+                        description: command.description,
+                        when_to_use: None,
+                    });
+                }
+            }
+        }
+        if let Some(skills) = &self.sources.skills {
+            for skill in skills.list().unwrap_or_default() {
+                if !skill.invocable_by_model() {
+                    continue;
+                }
+                // Without a registry a command wins a shared name, so a skill that
+                // shares its name with a listed command is not searchable.
+                let command_wins = self.sources.registry.as_ref().is_some_and(|registry| {
+                    registry.origin_of(&skill.name) == Some(SlashCommandOrigin::Command)
+                }) || (self.sources.registry.as_ref().is_none()
+                    && documents.iter().any(|document| document.name == skill.name));
+                if !command_wins {
+                    documents.push(Document {
+                        name: skill.name,
+                        description: skill.description,
+                        when_to_use: skill.when_to_use,
+                    });
+                }
+            }
+        }
+        documents
+    }
+
+    /// Run one call and return the text the model reads.
+    pub fn execute(&self, arguments: &Value) -> Result<String, ToolRuntimeError> {
+        let tool = ToolName::new(SKILL_SEARCH_TOOL_NAME)?;
+        let query = arguments
+            .get("query")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .ok_or_else(|| ToolRuntimeError::InvalidInput {
+                name: tool.clone(),
+                detail: "argument `query` must be a non-empty string".to_owned(),
+            })?;
+        let top_k = match arguments.get("top_k") {
+            None => crate::search::DEFAULT_TOP_K,
+            Some(value) => value
+                .as_u64()
+                .filter(|top_k| *top_k > 0)
+                .map(|top_k| top_k as usize)
+                .ok_or_else(|| ToolRuntimeError::InvalidInput {
+                    name: tool,
+                    detail: "argument `top_k` must be a positive number".to_owned(),
+                })?,
+        };
+        Ok(crate::search::search(&self.documents(), query, top_k).render())
     }
 }
 

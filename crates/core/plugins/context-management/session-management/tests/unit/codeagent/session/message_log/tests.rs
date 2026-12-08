@@ -10,7 +10,9 @@ fn uuids(messages: &[Message]) -> Vec<&str> {
 }
 
 fn msg(id: &str) -> Message {
-    support::user_message(id, id)
+    let mut message = support::user_message(id, id);
+    message.uuid = id.to_owned();
+    message
 }
 
 #[test]
@@ -32,26 +34,19 @@ fn mid_view_edits_materialize_in_order() {
         start: 1,
         end: 2,
         with: vec![msg("x")],
-        rewritten: Vec::new(),
     });
     assert_eq!(ids(log.view()), ["a", "x", "d"]);
     log.apply(Op::Insert {
         at: 0,
         messages: vec![msg("z")],
-        rewritten: Vec::new(),
     });
     assert_eq!(ids(log.view()), ["z", "a", "x", "d"]);
     log.apply(Op::Insert {
         at: 4,
         messages: vec![msg("e")],
-        rewritten: Vec::new(),
     });
     assert_eq!(ids(log.view()), ["z", "a", "x", "d", "e"]);
-    log.apply(Op::Delete {
-        start: 0,
-        end: 1,
-        rewritten: Vec::new(),
-    });
+    log.apply(Op::Delete { start: 0, end: 1 });
     assert_eq!(ids(log.view()), ["x", "d", "e"]);
     log.apply(Op::Rewind { keep: 1 });
     assert_eq!(ids(log.view()), ["x"]);
@@ -59,38 +54,30 @@ fn mid_view_edits_materialize_in_order() {
 }
 
 #[test]
-fn editing_ops_reassign_the_tail_uuids_and_replay_them() {
+fn editing_ops_keep_message_uuids_stable() {
     let mut log = MessageLog::new();
     log.apply(Op::Append(vec![msg("a"), msg("b"), msg("c")]));
-    // 替换 [a, b]：留在视图末尾的 c 换新 uuid，其余字段不变。
+    // v2：编辑只改顺序与成员，不再重写后缀 uuid。
     log.apply(Op::Replace {
         start: 0,
         end: 1,
         with: vec![msg("x")],
-        rewritten: vec!["c-2".into()],
     });
     assert_eq!(ids(log.view()), ["x", "c"]);
-    assert_eq!(uuids(log.view()), ["", "c-2"]);
-    // 在下标 1 之前插入：插入点之后的 c 再次重写。
+    assert_eq!(uuids(log.view()), ["x", "c"]);
     log.apply(Op::Insert {
         at: 1,
         messages: vec![msg("y")],
-        rewritten: vec!["c-3".into()],
     });
-    assert_eq!(uuids(log.view()), ["", "", "c-3"]);
-    // 删除 [x, y]：后面没有消息，`rewritten` 为空。
-    log.apply(Op::Delete {
-        start: 0,
-        end: 1,
-        rewritten: Vec::new(),
-    });
+    assert_eq!(uuids(log.view()), ["x", "y", "c"]);
+    log.apply(Op::Delete { start: 0, end: 1 });
     assert_eq!(ids(log.view()), ["c"]);
-    assert_eq!(uuids(log.view()), ["c-3"]);
-    // 快照重放恢复各修订当时的 uuid。
-    assert_eq!(uuids(&log.view_at(1).unwrap()), ["", "", ""]);
-    assert_eq!(uuids(&log.view_at(2).unwrap()), ["", "c-2"]);
-    assert_eq!(uuids(&log.view_at(3).unwrap()), ["", "", "c-3"]);
-    assert_eq!(uuids(&log.view_at(4).unwrap()), ["c-3"]);
+    assert_eq!(uuids(log.view()), ["c"]);
+    // 快照重放恢复各修订当时的视图（uuid 不再变化）。
+    assert_eq!(uuids(&log.view_at(1).unwrap()), ["a", "b", "c"]);
+    assert_eq!(uuids(&log.view_at(2).unwrap()), ["x", "c"]);
+    assert_eq!(uuids(&log.view_at(3).unwrap()), ["x", "y", "c"]);
+    assert_eq!(uuids(&log.view_at(4).unwrap()), ["c"]);
 }
 
 #[test]
@@ -101,13 +88,8 @@ fn view_at_returns_exact_snapshots_for_past_revisions() {
         start: 1,
         end: 2,
         with: vec![msg("x")],
-        rewritten: Vec::new(),
     });
-    log.apply(Op::Delete {
-        start: 0,
-        end: 0,
-        rewritten: Vec::new(),
-    });
+    log.apply(Op::Delete { start: 0, end: 0 });
     assert!(ids(&log.view_at(0).unwrap()).is_empty());
     assert_eq!(ids(&log.view_at(1).unwrap()), ["a", "b", "c", "d"]);
     assert_eq!(ids(&log.view_at(2).unwrap()), ["a", "x", "d"]);

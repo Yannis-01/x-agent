@@ -24,12 +24,14 @@ use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteSt
 use core_contracts::ErrorCategory;
 use std::time::SystemTime;
 
+mod agents;
 mod approval;
 mod browser_auth;
 mod browser_socket;
 pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
+mod global_config_http;
 mod memory_ranker;
 mod model_http;
 mod model_inference;
@@ -66,15 +68,8 @@ pub use service::{mount_sse_event_bus, platform_login};
 mod commands;
 mod persistence;
 mod question_http;
-mod question_publisher;
 mod recovery_report;
 pub mod scheduler;
-mod session_branches;
-mod session_deletion;
-mod session_export;
-mod session_lifecycle;
-mod session_messages;
-mod session_projection;
 mod side_effects;
 mod skills;
 mod slash_commands;
@@ -83,7 +78,6 @@ mod status_observation;
 pub use status_observation::{
     ActivityObservation, CordisObservation, RuntimeObservations, SqliteObservation,
 };
-mod session_artifacts;
 mod text_tool_wire;
 pub mod turn_runner;
 mod turns;
@@ -96,7 +90,6 @@ pub use worker_provider::VerifiedWorkerProvider;
 pub use worker_text_tool::{VerifiedWorkerTextTool, WorkerTextGateway};
 mod write_json;
 pub use models::*;
-use persistence::SNAPSHOT_SCHEMA_VERSION;
 pub use persistence::TurnPersistenceError;
 
 pub fn router(state: ServerState) -> Router {
@@ -113,7 +106,13 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
-        .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(model_http::CATALOG_PATH, get(model_http::get_v2_catalog))
+        .route(
+            global_config_http::PATH,
+            get(global_config_http::get)
+                .patch(global_config_http::patch)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(model_probe::MODELS_PATH, get(model_http::get_catalog))
         .route(
             model_probe::PROBE_PATH,
@@ -150,6 +149,10 @@ fn router_with_transport(
             post(permission_http::reply_permission),
         )
         .route(
+            permission_http::EXPLAIN_PATH,
+            get(permission_http::explain_permission),
+        )
+        .route(
             permission_http::RULES_PATH,
             get(permission_http::list_rules)
                 .post(permission_http::add_rule)
@@ -164,30 +167,8 @@ fn router_with_transport(
             post(browser_auth::issue).layer(axum::extract::DefaultBodyLimit::max(128)),
         )
         .route(
-            session_branches::PATH,
-            post(session_branches::create_branch),
-        )
-        .route(
-            session_lifecycle::ARCHIVE_PATH,
-            post(session_lifecycle::archive),
-        )
-        .route(
-            session_lifecycle::RESTORE_PATH,
-            post(session_lifecycle::restore),
-        )
-        .route(
-            session_deletion::PATH,
-            post(session_deletion::delete).layer(axum::extract::DefaultBodyLimit::max(2048)),
-        )
-        .route(
-            session_export::PATH,
-            post(session_export::export).layer(axum::extract::DefaultBodyLimit::max(2048)),
-        )
-        .route(session_export::DOWNLOAD_PATH, get(session_export::download))
-        .route(session_artifacts::LIST_PATH, get(session_artifacts::list))
-        .route(
-            session_artifacts::CONTENT_PATH,
-            get(session_artifacts::content),
+            "/api/v1/sessions/{session_id}/events",
+            get(events::get_events),
         )
         .route(
             "/api/v1/sessions/{session_id}/turns",
@@ -195,15 +176,6 @@ fn router_with_transport(
         )
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
-        .route(
-            "/api/v1/sessions/{session_id}/events",
-            get(events::get_events),
-        )
-        .route(
-            session_projection::SNAPSHOT_PATH,
-            get(session_projection::get_snapshot),
-        )
-        .route(session_messages::PATH, get(session_messages::get_message))
         .route("/api/v1/capabilities", get(get_capabilities))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
         // Skills, prompt commands and the slash-command registry. Paths follow the
@@ -234,11 +206,17 @@ fn router_with_transport(
             "/api/v2/command/{commandId}/detail",
             get(commands::detail_v2),
         )
-        .route(
-            "/api/v2/command/{commandId}",
-            delete(commands::delete_v2),
-        )
+        .route("/api/v2/command/{commandId}", delete(commands::delete_v2))
         .route("/api/v2/skill/{name}", get(skills::detail_v2))
+        // Subagent definitions: the operations declared by the OpenAPI contract
+        // that manage local definition files. Dispatching a subagent is not part
+        // of these routes, and installing from the market is not provided.
+        .route("/api/v1/agent", get(agents::list))
+        .route("/api/v2/agent", get(agents::list))
+        .route("/api/v2/agent/{agentId}/detail", get(agents::detail_v2))
+        .route("/api/v2/agent/create", post(agents::create_v2))
+        .route("/api/v2/agent/update", post(agents::update_v2))
+        .route("/api/v2/agent/delete", post(agents::delete_v2))
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
         .route("/api/v1/commands", get(commands::list_all))
@@ -274,9 +252,12 @@ fn router_with_transport(
             post(approval::respond_approval),
         )
         .route(approval::owner::READ_PATH, get(approval::owner::pending))
-        .route(question_http::LIST_PATH, get(question_http::list))
-        .route(question_http::REPLY_PATH, post(question_http::reply))
-        .route(question_http::REJECT_PATH, post(question_http::reject))
+        .route(question_http::LIST_PATHS[0], get(question_http::list))
+        .route(question_http::LIST_PATHS[1], get(question_http::list))
+        .route(question_http::REPLY_PATHS[0], post(question_http::reply))
+        .route(question_http::REPLY_PATHS[1], post(question_http::reply))
+        .route(question_http::REJECT_PATHS[0], post(question_http::reject))
+        .route(question_http::REJECT_PATHS[1], post(question_http::reject))
         .route(notifications::LIST_PATH, get(notifications::list))
         .route(
             notifications::ACKNOWLEDGE_PATH,
@@ -401,11 +382,6 @@ async fn get_capabilities(
     }
     if transport.websocket && access.is_some() && state.devices.is_some() {
         features.push("browser_websocket_events");
-    }
-    if state.session_artifact_reader().is_some()
-        && access.is_some_and(|Extension(access)| session_artifacts::available(&access))
-    {
-        features.push("session_artifacts");
     }
     Json(CapabilitiesResponse {
         protocol_version: "codeagent.v1",

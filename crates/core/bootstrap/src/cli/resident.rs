@@ -5,7 +5,8 @@ use super::{launcher_credentials::LauncherCredentials, service_manager};
 use crate::LocalService;
 use record::{Cipher, Grant, Record};
 use std::{
-    fs, io,
+    fs,
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::Duration,
@@ -103,6 +104,7 @@ pub(super) fn publish(
     let stop = service_manager::launch::bearer()?;
     let signal = StopFile(stop_path(dir, &stop));
     let dir = dir.to_owned();
+    let resident_device_id = issuer.device_id().to_owned();
     let lifetime = Mutex::new(None);
     let publish = move || {
         issuer.issue(|address, token, expiry| {
@@ -122,14 +124,19 @@ pub(super) fn publish(
         })
     };
     publish()?;
-    service.resident_sdk = true;
+    service.bind_resident_sdk_device(resident_device_id);
     Ok((
         service.with_launcher_credential_renewal(publish),
         (!managed).then_some(signal),
     ))
 }
 
-pub(super) fn reply(dir: &Path, managed: bool, stop: bool) -> io::Result<bool> {
+pub(super) fn reply_to(
+    dir: &Path,
+    managed: bool,
+    stop: bool,
+    output: &mut dyn Write,
+) -> io::Result<bool> {
     let Some(record) = cipher(dir, managed, false)?.read(dir)? else {
         return Ok(false);
     };
@@ -149,7 +156,7 @@ pub(super) fn reply(dir: &Path, managed: bool, stop: bool) -> io::Result<bool> {
             grant: &'a Grant,
         }
         serde_json::to_writer(
-            io::stdout().lock(),
+            output,
             &Reply {
                 protocol: 1,
                 // The stop nonce is unique to this run and stable across grant renewals.

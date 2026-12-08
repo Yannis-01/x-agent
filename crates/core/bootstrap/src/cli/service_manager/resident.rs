@@ -1,16 +1,74 @@
 use super::{Action, Manager, instance_lock_held, native_command, native_query, receipt::Receipt};
 use crate::cli::{resident, resident_data_dir};
+#[cfg(not(windows))]
+use std::process::{Child, Command, Stdio};
 use std::{
     ffi::{OsStr, OsString},
-    fs, io,
-    path::PathBuf,
-    process::{Child, Command, Stdio},
+    fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
+#[cfg(windows)]
+#[path = "resident/windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows::spawn;
 
 pub(in super::super) fn run(
     command: &OsStr,
     mut args: impl Iterator<Item = OsString>,
+) -> io::Result<()> {
+    if command != "resident-stop" && !stdout_pipe()? {
+        return Err(io::Error::other(
+            "resident credentials require a private stdout pipe",
+        ));
+    }
+    run_to(command, &mut args, &mut io::stdout().lock())
+}
+
+/// Uses the same locking, ownership checks and discovery as the SDK helper.
+pub(in super::super) fn connect(dir: &Path) -> io::Result<Connection> {
+    let mut bytes = zeroize::Zeroizing::new(Vec::new());
+    run_to(
+        OsStr::new("resident-connect"),
+        [OsString::from("--data-dir"), dir.as_os_str().to_owned()].into_iter(),
+        &mut *bytes,
+    )?;
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Reply {
+        Ready(Connection),
+        Status(String),
+    }
+    match serde_json::from_slice(&bytes)? {
+        Reply::Ready(connection) if connection.protocol == 1 => Ok(connection),
+        Reply::Status(status) if status == "timeout" => Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "resident startup timed out",
+        )),
+        _ => Err(io::Error::other("incompatible resident discovery protocol")),
+    }
+}
+
+#[derive(serde::Deserialize)]
+pub(in super::super) struct Connection {
+    protocol: u8,
+    pub address: std::net::SocketAddr,
+    pub token: String,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        self.token.zeroize();
+    }
+}
+
+fn run_to(
+    command: &OsStr,
+    mut args: impl Iterator<Item = OsString>,
+    output: &mut dyn Write,
 ) -> io::Result<()> {
     let stopping = command == "resident-stop";
     let dir = match args.next() {
@@ -42,11 +100,6 @@ pub(in super::super) fn run(
     if !dir.is_absolute() || args.next().is_some() {
         return Err(super::invalid());
     }
-    if !stopping && !stdout_pipe()? {
-        return Err(io::Error::other(
-            "resident credentials require a private stdout pipe",
-        ));
-    }
     if ensure {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(true);
@@ -71,7 +124,7 @@ pub(in super::super) fn run(
     if ensure {
         loop {
             if started.elapsed() >= startup_timeout {
-                return timeout_reply();
+                return timeout_reply(output);
             }
             match lock.try_lock() {
                 Ok(()) => break,
@@ -102,7 +155,7 @@ pub(in super::super) fn run(
             return Ok(());
         }
         if started.elapsed() >= startup_timeout {
-            return timeout_reply();
+            return timeout_reply(output);
         }
         if let Some(manager) = manager {
             manager.apply(Action::Start, None, &native_command, &native_query)?;
@@ -115,7 +168,7 @@ pub(in super::super) fn run(
     }
     loop {
         if ensure && started.elapsed() >= startup_timeout {
-            return timeout_reply();
+            return timeout_reply(output);
         }
         if let Some(proc) = &mut child
             && let Some(status) = proc.try_wait()?
@@ -124,7 +177,7 @@ pub(in super::super) fn run(
                 "resident service exited during startup ({status})"
             )));
         }
-        if resident::reply(&dir, managed, stopping)? {
+        if resident::reply_to(&dir, managed, stopping, output)? {
             break;
         }
         if !ensure {
@@ -149,8 +202,8 @@ pub(in super::super) fn run(
     Ok(())
 }
 
-fn timeout_reply() -> io::Result<()> {
-    serde_json::to_writer(io::stdout().lock(), "timeout")?;
+fn timeout_reply(output: &mut dyn Write) -> io::Result<()> {
+    serde_json::to_writer(output, "timeout")?;
     Ok(())
 }
 
@@ -158,6 +211,7 @@ fn wait_for_retry(started: Instant, timeout: Duration) {
     std::thread::sleep(Duration::from_millis(50).min(timeout.saturating_sub(started.elapsed())));
 }
 
+#[cfg(not(windows))]
 fn spawn(dir: &std::path::Path) -> io::Result<Child> {
     let mut cmd = Command::new(std::env::current_exe()?);
     cmd.arg("resident-run")
@@ -180,16 +234,6 @@ fn spawn(dir: &std::path::Path) -> io::Result<Child> {
                     .map_err(io::Error::from)
             });
         }
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        use windows_sys::Win32::System::Threading::{
-            CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW,
-        };
-        // A job that forbids independent children must reject startup rather than
-        // silently terminate a shared host when the launching application exits.
-        cmd.creation_flags(CREATE_BREAKAWAY_FROM_JOB | CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW);
     }
     cmd.spawn()
 }

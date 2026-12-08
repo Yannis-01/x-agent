@@ -12,7 +12,6 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use context_management_contracts::SessionProjectionReader;
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -42,7 +41,7 @@ struct Ticket {
 struct LeaseState {
     session: String,
     device_digest: String,
-    projection: Arc<dyn SessionProjectionReader>,
+    sessions: Arc<context_management_contracts::session::service::SessionService>,
     devices: DeviceCredentials,
 }
 
@@ -65,10 +64,11 @@ impl BrowserLease {
             .browser_read_principal(&self.0.device_digest)
             .ok()??;
         self.0
-            .projection
-            .session_visible(&self.0.session, Some(&principal.owner_id))
-            .unwrap_or(false)
-            .then_some(principal.owner_id)
+            .sessions
+            .api
+            .get_cwd(&core_contracts::SessionId::from(self.0.session.clone()))
+            .ok()
+            .map(|_| principal.owner_id)
     }
 
     pub(crate) async fn wait_for_revocation(&self) {
@@ -125,7 +125,7 @@ impl BrowserTickets {
         let lease = BrowserLease(Arc::new(LeaseState {
             session: session.into(),
             device_digest,
-            projection: state.session_projection_reader()?,
+            sessions: state.session_service()?.clone(),
             devices: state.devices.clone()?,
         }));
         let owner = lease.authorized_owner().await?;
@@ -206,10 +206,12 @@ pub(crate) async fn issue(
                 "browser device required",
             ));
         };
-        let owns_session = state.session_projection_reader().is_some_and(|reader| {
-            reader
-                .session_visible(&session, Some(&owner_id))
-                .unwrap_or(false)
+        let owns_session = state.session_service().is_some_and(|sessions| {
+            sessions
+                .api
+                .get_cwd(&core_contracts::SessionId::from(session.clone()))
+                .is_ok()
+                && !owner_id.is_empty()
         });
         if !owns_session {
             return Err((StatusCode::NOT_FOUND, "not_found", "session not found"));

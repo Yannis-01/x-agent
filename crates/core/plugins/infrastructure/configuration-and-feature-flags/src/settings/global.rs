@@ -27,7 +27,7 @@ impl SettingsEngine {
         }
         Ok(self.inner.global_target.get_or_init(|| target).clone())
     }
-    fn global_user(&self) -> Result<FileLayer, SettingsError> {
+    pub(super) fn global_user(&self) -> Result<FileLayer, SettingsError> {
         let existing = self.state().global_user.clone();
         if let Some(file) = existing {
             self.sync_watches();
@@ -35,7 +35,12 @@ impl SettingsEngine {
         }
         let root = &self.inner.paths.user_dir;
         let target = FileTarget::resolve(root, &root.join("settings.json"))?;
-        if target.path() == self.global_target()?.path() {
+        if self
+            .inner
+            .global_target
+            .get()
+            .is_some_and(|g| g.path() == target.path())
+        {
             return Err(SettingsError::InvalidTarget(
                 "global preferences and user settings resolve to the same file".into(),
             ));
@@ -144,9 +149,13 @@ impl SettingsEngine {
         workspace: &WorkspaceHandle,
     ) -> Result<Document, SettingsError> {
         self.workspace(workspace)?;
+        self.read_user_global().await
+    }
+
+    pub(crate) async fn read_user_global(&self) -> Result<Document, SettingsError> {
+        let global = self.global_target()?;
         let user = self.global_user()?;
         self.ensure_loaded(&user).await?;
-        let global = self.global_target()?;
         self.global_record(&global).await?;
         let (user_doc, global_doc, catalog) = {
             let s = self.state();
@@ -181,8 +190,8 @@ impl SettingsEngine {
 
     async fn commit_global(&self, patch: Document) -> Result<Document, SettingsError> {
         let (g, u): (Document, Document) = patch.into_iter().partition(|(k, _)| global_key(k));
-        let user = self.global_user()?;
         let global = self.global_target()?;
+        let user = self.global_user()?;
         let grec = self.global_record(&global).await?;
         let catalog = self.state().catalog.clone();
         let plan = |patch: Document,

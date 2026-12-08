@@ -256,7 +256,8 @@ pub(crate) fn tool_request(
         workspace: origin.workspace_id().map(|id| id.to_string()),
         session: Some(execution.caller().session_id().to_string()),
         tool_name: call.name.as_str().to_owned(),
-        arguments: call.arguments.clone(),
+        // 审批与 TUI 展示使用 rewrite waterfall 之后的有效入参。
+        arguments: execution.effective_arguments().clone(),
         call_id: call.call_id.as_str().to_owned(),
         reasons: input.reasons().to_vec(),
         agent: None,

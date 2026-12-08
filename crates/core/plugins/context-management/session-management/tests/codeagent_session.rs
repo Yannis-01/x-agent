@@ -742,7 +742,7 @@ async fn append_rejects_stale_revisions_unknown_sessions_and_invalid_messages() 
 }
 
 #[tokio::test]
-async fn replace_rewinds_to_the_edit_point_and_rewrites_the_suffix() {
+async fn replace_writes_a_single_op_and_keeps_uuids_stable() {
     let h = harness();
     let sid = create(&h, Some("s")).await.context.session_id;
     for id in ["a", "b", "c", "d"] {
@@ -765,10 +765,16 @@ async fn replace_rewinds_to_the_edit_point_and_rewrites_the_suffix() {
         .unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);
-    assert_ne!(view.messages[2].uuid, d_uuid);
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.len(), 5); // init, a, boundary, x, d'
-    assert_eq!(reach[2]["subtype"], "revert_boundary");
+    // v2：后缀不重写，d 的 uuid 保持不变。
+    assert_eq!(view.messages[2].uuid, d_uuid);
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 6); // init, a, b, c, d, op
+    assert_eq!(disk[5]["op"]["kind"], "replace");
+    assert_eq!(disk[5]["op"]["from"], disk[2]["uuid"]);
+    assert_eq!(disk[5]["op"]["to"], disk[3]["uuid"]);
+    let with = disk[5]["op"]["with"].as_array().unwrap();
+    assert_eq!(with.len(), 1);
+    assert_eq!(with[0]["message"]["content"][0]["text"], "x");
 }
 
 #[tokio::test]
@@ -906,8 +912,11 @@ async fn rewind_removes_the_anchor_and_everything_after() {
         ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
         ["a", "b"]
     );
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.last().unwrap()["parent_uuid"], reach[2]["uuid"]); // boundary 挂在 b 上
+    // v2：回退只多一条 op 条目，盘上内容条目原样保留。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 5); // init, a, b, c, op
+    assert_eq!(disk[4]["op"]["kind"], "rewind");
+    assert_eq!(disk[4]["op"]["anchor"], disk[3]["uuid"]);
     h.session
         .rewind_message(&sid, MessageId("a".into()), None)
         .await
@@ -919,10 +928,55 @@ async fn rewind_removes_the_anchor_and_everything_after() {
             .messages
             .is_empty()
     );
-    // 回退首条消息：边界锚在 init 条目上，init 仍然可达。
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach[0]["message"]["subtype"], "init");
-    assert_eq!(reach.last().unwrap()["parent_uuid"], reach[0]["uuid"]);
+    // 回退首条消息：op 锚在该消息 uuid 上，init 条目保持原样。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk[0]["message"]["subtype"], "init");
+    assert_eq!(disk.len(), 6);
+    assert_eq!(disk[5]["op"]["kind"], "rewind");
+    assert_eq!(disk[5]["op"]["anchor"], disk[1]["uuid"]);
+}
+
+/// 一次模型回复的每个内容块各写一行、共用同一个消息标识：按标识删除这一条消息时，它的每一行
+/// 都要一起删掉，不能只删第一行。
+#[tokio::test]
+async fn deleting_a_message_removes_every_row_that_shares_its_id() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    append(&h, &sid, "a").await;
+    // 同一条回复的两块：同一个消息标识，各占一行。
+    for content in [
+        vec![MessageBlock::Thinking("想".into())],
+        vec![MessageBlock::Text("答".into())],
+    ] {
+        h.session
+            .append_message(
+                &sid,
+                Message {
+                    id: MessageId("reply".into()),
+                    role: MessageRole::Assistant,
+                    content,
+                    ..user_message("", "")
+                },
+                None,
+            )
+            .await
+            .unwrap();
+    }
+    append(&h, &sid, "b").await;
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "reply", "reply", "b"]
+    );
+
+    h.session
+        .delete_message(&sid, single("reply"), None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        ids_of(&h.session.get_session_messages(&sid, None).unwrap()),
+        ["a", "b"]
+    );
 }
 
 #[tokio::test]
@@ -1066,7 +1120,7 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     let b_timestamp = before.messages[1].timestamp.clone();
     let c_uuid = before.messages[2].uuid.clone();
 
-    // 替换首条 a：边界锚在 init 条目上；之后的 b、c 重写到链尾，保留 id 与 timestamp。
+    // 替换首条 a：视图变成 [x, b, c]，b/c 的 uuid 与 timestamp 不变，盘上只追加一条 replace op。
     let receipt = h
         .session
         .replace_message(&sid, single("a"), vec![user_message("x", "x")], None)
@@ -1074,21 +1128,21 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
         .unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["x", "b", "c"]);
-    assert_ne!(view.messages[1].uuid, b_uuid);
+    assert_eq!(view.messages[1].uuid, b_uuid);
     assert_eq!(view.messages[1].timestamp, b_timestamp);
-    assert_ne!(view.messages[2].uuid, c_uuid);
-    // 回执报告新的会话修订，uuid 是首条写入消息 x 的，而不是边界的。
+    assert_eq!(view.messages[2].uuid, c_uuid);
+    // 回执报告新的会话修订，uuid 是首条写入消息 x 的。
     assert_eq!(receipt.revision, 4);
     assert_eq!(receipt.entry_seq, 4);
     assert_eq!(receipt.receipt_id, "s:4");
     assert_eq!(receipt.uuid, view.messages[0].uuid);
-    // 可达的是 init、边界与重写后的三条：边界挂在 init 上，原来的 a、b、c 是死分支。
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.len(), 5); // init, boundary, x, b', c'
-    assert_eq!(reach[0]["message"]["subtype"], "init");
-    assert_eq!(reach[1]["subtype"], "revert_boundary");
-    assert_eq!(reach[1]["parent_uuid"], reach[0]["uuid"]);
-    assert_eq!(reach[4]["uuid"], view.messages[2].uuid);
+    // 盘上：init, a, b, c, op；op 的区间就是 a 自己。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 5);
+    assert_eq!(disk[4]["op"]["kind"], "replace");
+    assert_eq!(disk[4]["op"]["from"], disk[1]["uuid"]);
+    assert_eq!(disk[4]["op"]["to"], disk[1]["uuid"]);
+    assert_eq!(disk[4]["op"]["with"][0]["uuid"], receipt.uuid);
     // 指定当前修订读到的快照与最新视图一致；编辑前的修订 3 仍是重写前的样子。
     assert_eq!(
         uuids_of(
@@ -1105,7 +1159,7 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     assert_eq!(ids_of(&past), ["a", "b", "c"]);
     assert_eq!(past.messages[1].uuid, b_uuid);
 
-    // 删除首条 x：同样锚在 init 上并重写 b、c；回执取首条写入消息 b 的 uuid。
+    // 删除首条 x：只追加一条 delete op；没有新消息，回执取 op 条目的 uuid。
     let receipt = h
         .session
         .delete_message(&sid, single("x"), None)
@@ -1115,12 +1169,13 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     assert_eq!(ids_of(&view), ["b", "c"]);
     assert_eq!(receipt.revision, 5);
     assert_eq!(receipt.receipt_id, "s:5");
-    assert_eq!(receipt.uuid, view.messages[0].uuid);
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.len(), 4); // init, boundary, b', c'
-    assert_eq!(reach[1]["parent_uuid"], reach[0]["uuid"]);
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 6);
+    assert_eq!(disk[5]["op"]["kind"], "delete");
+    assert_eq!(disk[5]["op"]["from"], disk[4]["op"]["with"][0]["uuid"]);
+    assert_eq!(receipt.uuid, disk[5]["uuid"]);
 
-    // 在首条 b 之前插入 z：z 之后连同 b、c 一起重写。
+    // 在首条 b 之前插入 z：只追加一条 insert op，锚点是 b。
     let receipt = h
         .session
         .insert_message(
@@ -1135,9 +1190,12 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     assert_eq!(ids_of(&view), ["z", "b", "c"]);
     assert_eq!(receipt.revision, 6);
     assert_eq!(receipt.uuid, view.messages[0].uuid);
-    assert_eq!(h.backend.reachable(&sid).len(), 5); // init, boundary, z, b', c'
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 7);
+    assert_eq!(disk[6]["op"]["kind"], "insert");
+    assert_eq!(disk[6]["op"]["anchor"], b_uuid);
 
-    // 回退末条 c：只写一条边界，回执取边界的 uuid，边界挂在重写后的 b 上。
+    // 回退末条 c：只追加一条 rewind op，锚点是 c；回执取 op 条目的 uuid。
     let receipt = h
         .session
         .rewind_message(&sid, MessageId("c".into()), None)
@@ -1148,10 +1206,11 @@ async fn edits_at_the_first_message_anchor_on_the_init_entry_and_report_receipts
     assert_eq!(receipt.revision, 7);
     assert_eq!(receipt.entry_seq, 7);
     assert_eq!(receipt.receipt_id, "s:7");
-    let boundary = h.backend.reachable(&sid).pop().unwrap();
-    assert_eq!(boundary["subtype"], "revert_boundary");
-    assert_eq!(boundary["uuid"], receipt.uuid);
-    assert_eq!(boundary["parent_uuid"], view.messages[1].uuid);
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 8);
+    assert_eq!(disk[7]["op"]["kind"], "rewind");
+    assert_eq!(disk[7]["op"]["anchor"], c_uuid);
+    assert_eq!(disk[7]["uuid"], receipt.uuid);
 }
 
 #[tokio::test]
@@ -1174,7 +1233,7 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
     for id in ["a", "b"] {
         append(&h, &sid, id).await;
     }
-    // 改写首条再删掉改写结果：两条边界都挂在 init 上。
+    // 改写首条再删掉改写结果：两条 op 依次作用在当前视图上。
     h.session
         .replace_message(&sid, single("a"), vec![user_message("x", "x")], None)
         .await
@@ -1183,11 +1242,11 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
         .delete_message(&sid, single("x"), None)
         .await
         .unwrap();
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.len(), 3); // init, boundary, b'
-    assert_eq!(reach[0]["message"]["subtype"], "init");
-    assert_eq!(reach[1]["subtype"], "revert_boundary");
-    assert_eq!(reach[1]["parent_uuid"], reach[0]["uuid"]);
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 5); // init, a, b, replace, delete
+    assert_eq!(disk[0]["message"]["subtype"], "init");
+    assert_eq!(disk[3]["op"]["kind"], "replace");
+    assert_eq!(disk[4]["op"]["kind"], "delete");
     // 销毁后重新打开：init 仍可达，工作目录与父会话从 init 恢复，而不是退回条目级 cwd。
     h.session
         .create_session(CreateSessionParams {
@@ -1221,9 +1280,10 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
         .rewind_message(&sid, MessageId("b".into()), None)
         .await
         .unwrap();
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.len(), 2); // init, boundary
-    assert_eq!(reach[1]["parent_uuid"], reach[0]["uuid"]);
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 6); // + rewind
+    assert_eq!(disk[5]["op"]["kind"], "rewind");
+    assert_eq!(disk[5]["op"]["anchor"], disk[2]["uuid"]);
 }
 
 #[tokio::test]
@@ -1238,15 +1298,15 @@ async fn first_message_edits_without_an_init_entry_start_a_new_chain() {
         ],
     );
     h.session.open_session(&sid, None).await.unwrap();
-    // 没有 init 可锚：回退首条消息的边界没有前驱。（种子写入的无父条目按假后端的规则始终可达，
-    // 所以这里只看边界本身。）
+    // 没有 init 条目：回退首条消息仍然只追加一条 rewind op，锚在该消息 uuid 上。
     h.session
         .rewind_message(&sid, MessageId("msg-1".into()), None)
         .await
         .unwrap();
-    let boundary = h.backend.reachable(&sid).pop().unwrap();
-    assert_eq!(boundary["subtype"], "revert_boundary");
-    assert!(boundary["parent_uuid"].is_null());
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 3);
+    assert_eq!(disk[2]["op"]["kind"], "rewind");
+    assert_eq!(disk[2]["op"]["anchor"], "u1");
     assert!(
         h.session
             .get_session_messages(&sid, None)
@@ -1431,10 +1491,10 @@ async fn writes_are_refused_once_the_session_is_disposed() {
     assert_eq!(h.session.active_session_count(), 1);
 }
 
-// ---- 多条目写入中途失败 ----
+// ---- 单条目写入失败 ----
 
 #[tokio::test]
-async fn edits_failing_after_the_boundary_truncate_the_view_to_the_edit_point() {
+async fn failed_edits_leave_both_the_view_and_the_file_unchanged() {
     let h = harness();
     let sid = create(&h, Some("s")).await.context.session_id;
     for id in ["a", "b", "c", "d"] {
@@ -1445,8 +1505,8 @@ async fn edits_failing_after_the_boundary_truncate_the_view_to_the_edit_point() 
         end: MessageId("c".into()),
     };
 
-    // 边界本身没落盘：磁盘与内存都未改动。
-    h.backend.fail_append_after(1);
+    // v2 的编辑只写一条 op：它没落盘时磁盘与内存都未改动。
+    h.backend.fail_append(true);
     assert!(matches!(
         h.session
             .replace_message(&sid, range.clone(), vec![user_message("x", "x")], None)
@@ -1458,21 +1518,15 @@ async fn edits_failing_after_the_boundary_truncate_the_view_to_the_edit_point() 
     assert_eq!(view.revision, revision_id(4));
     assert_eq!(h.backend.entries(&sid).len(), 5); // init, a, b, c, d
 
-    // 边界落盘后新消息失败：磁盘上的活动链已在编辑点截断，内存对齐磁盘。
-    h.backend.fail_append_after(2);
-    assert!(matches!(
-        h.session
-            .replace_message(&sid, range, vec![user_message("x", "x")], None)
-            .await,
-        Err(ReplaceMessageError::Write(MessageWriteError::Transcript(_)))
-    ));
+    h.backend.fail_append(false);
+    h.session
+        .replace_message(&sid, range, vec![user_message("x", "x")], None)
+        .await
+        .unwrap();
     let view = h.session.get_session_messages(&sid, None).unwrap();
-    assert_eq!(ids_of(&view), ["a"]);
+    assert_eq!(ids_of(&view), ["a", "x", "d"]);
     assert_eq!(view.revision, revision_id(5));
-    assert_eq!(h.backend.entries(&sid).len(), 6); // init, a, b, c, d, boundary
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.len(), 3); // init, a, boundary
-    assert_eq!(reach[2]["subtype"], "revert_boundary");
+    assert_eq!(h.backend.entries(&sid).len(), 6);
     // 截断前的修订仍是完整快照。
     assert_eq!(
         ids_of(
@@ -1483,39 +1537,16 @@ async fn edits_failing_after_the_boundary_truncate_the_view_to_the_edit_point() 
         ["a", "b", "c", "d"]
     );
 
-    // 边界与新消息落盘、重写的后缀失败：保留已提交的新消息，丢弃未提交的旧后缀。
-    h.backend.fail_append_after(3);
+    // 删除失败同理：视图与文件都不变。
+    h.backend.fail_append(true);
     assert!(matches!(
-        h.session
-            .insert_message(
-                &sid,
-                Some(MessageId("a".into())),
-                vec![user_message("y", "y")],
-                None
-            )
-            .await,
-        Err(InsertMessageError::Write(MessageWriteError::Transcript(_)))
-    ));
-    let view = h.session.get_session_messages(&sid, None).unwrap();
-    assert_eq!(ids_of(&view), ["y"]);
-    assert_eq!(view.revision, revision_id(6));
-    assert_eq!(h.backend.reachable(&sid).len(), 3); // init, boundary, y
-
-    // 删除：边界落盘后重写的后缀失败。
-    h.backend.fail_append(false);
-    let other = create(&h, Some("t")).await.context.session_id;
-    for id in ["a", "b", "c"] {
-        append(&h, &other, id).await;
-    }
-    h.backend.fail_append_after(2);
-    assert!(matches!(
-        h.session.delete_message(&other, single("b"), None).await,
+        h.session.delete_message(&sid, single("x"), None).await,
         Err(DeleteMessageError::Write(MessageWriteError::Transcript(_)))
     ));
-    let view = h.session.get_session_messages(&other, None).unwrap();
-    assert_eq!(ids_of(&view), ["a"]);
-    assert_eq!(view.revision, revision_id(4));
-    assert_eq!(h.backend.reachable(&other).len(), 3); // init, a, boundary
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(ids_of(&view), ["a", "x", "d"]);
+    assert_eq!(view.revision, revision_id(5));
+    assert_eq!(h.backend.entries(&sid).len(), 6);
 }
 
 // ---- 关闭、工作目录与重置 ----
@@ -1730,19 +1761,15 @@ async fn open_session_after_close_restores_the_edited_view() {
         )
         .await
         .unwrap();
-    let d_rewritten = h.session.get_session_messages(&sid, None).unwrap().messages[2]
-        .uuid
-        .clone();
     h.session.close_session(&sid).await.unwrap();
 
-    // 重新打开：沿转录链回放得到的是编辑后的视图（d 是重写后的那条），旧的 b、c、d 是死分支。
+    // 重新打开：重放 op 得到编辑后的视图，d 的 uuid 与关闭前一致。
     let handle = h.session.open_session(&sid, None).await.unwrap();
     assert_eq!(handle.context.cwd, std::env::current_dir().unwrap());
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);
-    assert_eq!(view.messages[2].uuid, d_rewritten);
-    assert_ne!(view.messages[2].uuid, d_uuid);
-    assert_eq!(h.backend.reachable(&sid).len(), 5); // init, a, boundary, x, d'
+    assert_eq!(view.messages[2].uuid, d_uuid);
+    assert_eq!(h.backend.entries(&sid).len(), 6); // init, a, b, c, d, op
 
     // 回退 x 之后再次关闭、打开：视图停在 a。
     h.session
@@ -1759,14 +1786,10 @@ async fn open_session_after_close_restores_the_edited_view() {
 }
 
 #[tokio::test]
-async fn reset_messages_keeps_identity_and_anchors_the_boundary_on_the_init_entry() {
+async fn reset_messages_clears_the_view_and_keeps_identity() {
     let h = harness();
     let created = create(&h, Some("s")).await;
     let sid = created.context.session_id;
-    let init_uuid = h.backend.reachable(&sid)[0]["uuid"]
-        .as_str()
-        .unwrap()
-        .to_owned();
     for id in ["a", "b"] {
         append(&h, &sid, id).await;
     }
@@ -1780,12 +1803,11 @@ async fn reset_messages_keeps_identity_and_anchors_the_boundary_on_the_init_entr
             .messages
             .is_empty()
     );
-    // 边界锚在 init 条目上：可达的只剩 init 与边界，a、b 成为死分支。
-    let reach = h.backend.reachable(&sid);
-    assert_eq!(reach.len(), 2); // init, boundary
-    let last = reach.last().unwrap();
-    assert_eq!(last["subtype"], "revert_boundary");
-    assert_eq!(last["parent_uuid"], init_uuid);
+    // 只追加一条无锚点的 rewind op：init 与内容条目原样留在盘上。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 4); // init, a, b, op
+    assert_eq!(disk[3]["op"]["kind"], "rewind");
+    assert!(disk[3]["op"].get("anchor").is_none());
     assert_eq!(
         h.session.get_session_messages(&sid, None).unwrap().revision,
         revision_id(3)
@@ -1809,7 +1831,7 @@ async fn reset_messages_keeps_identity_and_anchors_the_boundary_on_the_init_entr
 }
 
 #[tokio::test]
-async fn reset_messages_without_an_init_entry_appends_an_unanchored_boundary() {
+async fn reset_messages_without_an_init_entry_still_clears_the_view() {
     let h = harness();
     let sid = SessionId::from("foreign");
     h.backend.seed(
@@ -1828,11 +1850,11 @@ async fn reset_messages_without_an_init_entry_appends_an_unanchored_boundary() {
             .messages
             .is_empty()
     );
-    // 没有 init 可锚：边界无前驱，开启新链。（种子写入的无父条目按假后端的规则始终可达，
-    // 所以这里只看边界本身。）
-    let boundary = h.backend.reachable(&sid).pop().unwrap();
-    assert_eq!(boundary["subtype"], "revert_boundary");
-    assert!(boundary["parent_uuid"].is_null());
+    // 只追加一条无锚点的 rewind op。
+    let disk = h.backend.entries(&sid);
+    assert_eq!(disk.len(), 3);
+    assert_eq!(disk[2]["op"]["kind"], "rewind");
+    assert!(disk[2]["op"].get("anchor").is_none());
 }
 
 #[tokio::test]
@@ -1863,10 +1885,11 @@ async fn reset_messages_reports_the_session_and_the_time_of_the_boundary() {
     let (created, updated) = (info.time.created.unwrap(), info.time.updated.unwrap());
     assert_eq!(created, 1_735_670_000_000);
     assert!(updated > created);
-    // updated 与边界的写入戳出自同一次时钟读数。
-    let reach = h.backend.reachable(&sid);
-    let boundary = reach.last().unwrap();
-    assert_eq!(boundary["timestamp"], iso_from_ms(updated));
+    // updated 与清空操作的写入戳出自同一次时钟读数。
+    let disk = h.backend.entries(&sid);
+    let clear = disk.last().unwrap();
+    assert_eq!(clear["op"]["kind"], "rewind");
+    assert_eq!(clear["timestamp"], iso_from_ms(updated));
 }
 
 #[tokio::test]
@@ -3271,7 +3294,7 @@ async fn failed_edit_publishes_no_message_events() {
         append(&h, &sid, id).await;
     }
     let before = h.sink.events.lock().unwrap().len();
-    h.backend.fail_append_after(2);
+    h.backend.fail_append(true);
     assert!(matches!(
         h.session
             .delete_message(
@@ -3285,9 +3308,11 @@ async fn failed_edit_publishes_no_message_events() {
             .await,
         Err(DeleteMessageError::Write(MessageWriteError::Transcript(_)))
     ));
-    // 视图已对齐磁盘：编辑点之后被截断。即便如此也没有任何消息事件。
+    // 唯一的 op 条目没有落盘：视图与文件都不变，也没有任何消息事件。
     let view = h.session.get_session_messages(&sid, None).unwrap();
-    assert_eq!(ids_of(&view), ["a"]);
+    assert_eq!(ids_of(&view), ["a", "b", "c", "d"]);
+    assert_eq!(view.revision, revision_id(4));
+    assert_eq!(h.backend.entries(&sid).len(), 5);
     assert_eq!(h.sink.events.lock().unwrap().len(), before);
 }
 
@@ -3366,14 +3391,11 @@ async fn removing_a_muted_message_does_not_emit_message_removed() {
 }
 
 #[tokio::test]
-async fn edits_anchor_on_the_last_persisted_message() {
+async fn edits_skipping_non_persistent_messages_do_not_write() {
     let h = harness();
     let created = create(&h, Some("s")).await;
     let sid = created.context.session_id;
     append(&h, &sid, "a").await;
-    let anchor = h.session.get_session_messages(&sid, None).unwrap().messages[0]
-        .uuid
-        .clone();
     let mut transient = user_message("b", "ephemeral");
     transient.is_persist = false;
     h.session
@@ -3384,11 +3406,9 @@ async fn edits_anchor_on_the_last_persisted_message() {
         .delete_message(&sid, single("b"), None)
         .await
         .unwrap();
-    // 边界不能锚在从未落盘的 b 上，改为锚在 a。
-    let reach = h.backend.reachable(&sid);
-    let last = reach.last().unwrap();
-    assert_eq!(last["subtype"], "revert_boundary");
-    assert_eq!(last["parent_uuid"], anchor);
+    // 区间里没有持久化条目：内存视图照常变化，盘上不写 op。
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a"]);
+    assert_eq!(view.revision, revision_id(3));
+    assert_eq!(h.backend.entries(&sid).len(), 2); // init, a
 }

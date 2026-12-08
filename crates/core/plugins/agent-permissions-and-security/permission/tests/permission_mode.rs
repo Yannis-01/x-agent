@@ -30,7 +30,7 @@ async fn sdv_register_mode_live() {
     let current = root
         .get::<SessionPermissionModeService>()
         .unwrap()
-        .call_async(|s, _| async move { s.get_session_permission_mode(scope()).await })
+        .call_async(|s, _| async move { s.get_session_permission_mode(session()).await })
         .await
         .unwrap()
         .unwrap();
@@ -54,7 +54,7 @@ async fn sdv_custom_mode_live() {
     root.get::<SessionPermissionModeService>()
         .unwrap()
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(ModeSelection::new(scope(), "customer-review"))
+            s.set_session_permission_mode(ModeSelection::new(session(), "customer-review"))
                 .await
         })
         .await
@@ -85,7 +85,7 @@ async fn sdv_remove_selected_mode() {
     root.get::<SessionPermissionModeService>()
         .unwrap()
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(ModeSelection::new(scope(), "b"))
+            s.set_session_permission_mode(ModeSelection::new(session(), "b"))
                 .await
         })
         .await
@@ -160,11 +160,11 @@ async fn sdv_session_selection_conflict() {
     open(&root, "a").await;
     let service = root.get::<SessionPermissionModeService>().unwrap();
     let x = service.call_async(|s, _| async move {
-        s.set_session_permission_mode(ModeSelection::guarded(scope(), "gated", 0, "x"))
+        s.set_session_permission_mode(ModeSelection::guarded(session(), "gated", 0, "x"))
             .await
     });
     let y = service.call_async(|s, _| async move {
-        s.set_session_permission_mode(ModeSelection::guarded(scope(), "gated", 0, "y"))
+        s.set_session_permission_mode(ModeSelection::guarded(session(), "gated", 0, "y"))
             .await
     });
     let (x, y) = tokio::join!(x, y);

@@ -132,11 +132,11 @@ async fn sdv_plan_mode_tools_switch_mode_without_approval() {
 
     // 进入 plan 模式后，退出时恢复进入前的模式。
     let tools = PlanModeTools::new(support::permission_evaluate::session_modes(&root));
-    let scope = support::permission_evaluate::scope();
-    assert_eq!(tools.enter(scope.clone()).await.unwrap(), "plan");
-    assert_eq!(tools.exit(scope.clone()).await.unwrap(), "acceptEdits");
+    let session = support::permission_evaluate::session();
+    assert_eq!(tools.enter(session.clone()).await.unwrap(), "plan");
+    assert_eq!(tools.exit(session.clone()).await.unwrap(), "acceptEdits");
     // 不在 plan 模式时退出，保持当前模式不变。
-    assert_eq!(tools.exit(scope.clone()).await.unwrap(), "acceptEdits");
+    assert_eq!(tools.exit(session.clone()).await.unwrap(), "acceptEdits");
 
     // 两个工具的定义可以生成，名字正确，并且没有入参。
     let definitions = tools.definitions().unwrap();

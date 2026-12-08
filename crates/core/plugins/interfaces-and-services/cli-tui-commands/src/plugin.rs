@@ -4,8 +4,10 @@ use std::{
     convert::Infallible,
     env,
     ffi::OsString,
+    future::Future,
     io,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::Arc,
 };
 
@@ -19,6 +21,8 @@ use tokio::process::{Child, Command};
 use tokio::signal::unix::{SignalKind, signal};
 
 mod factory;
+#[cfg(windows)]
+mod windows_console;
 pub use factory::Factory;
 
 #[cfg(test)]
@@ -32,8 +36,8 @@ pub const COMMAND_ID: &str = "tui";
 pub struct TuiCommandGroupPlugin;
 
 impl Plugin for TuiCommandGroupPlugin {
-    type Config = ();
-    type Input = ();
+    type Config = Option<Arc<dyn LocalTuiHost>>;
+    type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
 
@@ -41,26 +45,30 @@ impl Plugin for TuiCommandGroupPlugin {
         crate::PLUGIN_ID
     }
 
-    fn prepare(&self, _: ()) -> Result<(), Infallible> {
-        Ok(())
+    fn prepare(&self, host: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(host)
     }
 
-    fn inject(&self, _: &()) -> InjectSpec {
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none().require::<CommandRegistry>()
     }
 
-    async fn apply(&self, ctx: PluginRunContext, _: &()) -> io::Result<()> {
+    async fn apply(&self, ctx: PluginRunContext, host: &Self::Input) -> io::Result<()> {
         let realm = ctx.context().new_realm::<CommandGroupService>();
         ctx.with_realm::<CommandGroupService>(realm)
             .map_err(io::Error::other)?
             .provide(Arc::new(CommandGroupService::new(TuiCommand(
                 ctx.cancellation(),
+                host.clone(),
             ))))
             .map_err(io::Error::other)?;
         let scope = ctx
             .new_resource_group("tui-command")
             .map_err(io::Error::other)?;
-        let command = CommandSpec::fallback(COMMAND_ID, "Open the terminal UI");
+        let command = CommandSpec::fallback(
+            COMMAND_ID,
+            "Open the terminal UI (--standalone uses a private Core)",
+        );
         ctx.get::<CommandRegistry>()
             .map_err(io::Error::other)?
             .call(|registry, _| registry.register_group(&scope, vec![command], realm))
@@ -69,7 +77,61 @@ impl Plugin for TuiCommandGroupPlugin {
     }
 }
 
-struct TuiCommand(GenerationCancellation);
+/// Selects how an interactive command obtains its local Core.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LocalCoreMode {
+    /// Start or reuse the independently running, per-user host.
+    Shared,
+    /// Start a private service whose lifetime follows the terminal.
+    Standalone,
+}
+
+/// Connects the terminal to a shared or private local service.
+pub trait LocalTuiHost: Send + Sync {
+    /// Start the terminal after the selected service becomes ready.
+    fn run(
+        &self,
+        terminal: TerminalClient,
+        mode: LocalCoreMode,
+    ) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>>;
+}
+
+/// Prepared terminal child. Its terminal streams and arguments are inherited unchanged.
+pub struct TerminalClient {
+    command: Command,
+    cancellation: GenerationCancellation,
+}
+
+struct TuiCommand(GenerationCancellation, Option<Arc<dyn LocalTuiHost>>);
+
+fn local_mode(args: &[OsString]) -> (LocalCoreMode, Vec<OsString>) {
+    // Only consume the leading launcher option; the TUI owns every remaining value.
+    if args.first().is_some_and(|arg| arg == "--standalone") {
+        (LocalCoreMode::Standalone, args[1..].to_vec())
+    } else {
+        (LocalCoreMode::Shared, args.to_vec())
+    }
+}
+
+fn skips_local_service(args: &[OsString]) -> bool {
+    env::var_os("CODEAGENT_SERVER_URL").is_some()
+        || args
+            .iter()
+            .take_while(|arg| *arg != "--")
+            .filter_map(|arg| arg.to_str())
+            .any(|arg| {
+                let name = arg.split('=').next().unwrap_or(arg);
+                matches!(
+                    name,
+                    "--server-url"
+                        | "--server-token"
+                        | "--auth-token"
+                        | "--binary"
+                        | "--replay"
+                        | "--terminal-check"
+                )
+            })
+}
 
 impl CommandGroupBackend for TuiCommand {
     fn validate(&self, intent: &CommandIntent) -> Result<(), ArgumentError> {
@@ -86,54 +148,117 @@ impl CommandGroupBackend for TuiCommand {
             })?;
             let executable = tui_executable(&current, env::var_os("CODEAGENT_TUI_EXECUTABLE"))
                 .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
-            // Register before spawning so SIGTERM cannot bypass cleanup once the child exists.
-            #[cfg(unix)]
-            let mut sigterm = signal(SignalKind::terminate())
-                .map_err(|error| CommandError(format!("could not listen for SIGTERM: {error}")))?;
-            #[cfg(unix)]
-            let terminate = sigterm.recv();
-            #[cfg(not(unix))]
-            let terminate = std::future::pending::<Option<()>>();
-
-            // Inherit the terminal streams so the child owns input and rendering.
-            let mut child = Command::new(executable)
-                .args(intent.raw_args.iter())
-                .kill_on_drop(true)
-                .spawn()
-                .map_err(|error| CommandError(format!("could not start codeagent-tui: {error}")))?;
-            let status = tokio::select! {
-                status = child.wait() => Some(status),
-                () = self.0.cancelled() => None,
-                _ = terminate => None,
-            };
-            let Some(status) = status else {
-                stop_child(&mut child).await.map_err(|error| {
-                    CommandError(format!("could not stop codeagent-tui: {error}"))
-                })?;
-                return Err(CommandError("the terminal command was cancelled".into()));
-            };
-            let status = status.map_err(|error| {
-                CommandError(format!("could not wait for codeagent-tui: {error}"))
-            })?;
-            if !status.success() {
-                return Err(CommandError(format!("codeagent-tui exited with {status}")));
+            let (mode, args) = local_mode(&intent.raw_args);
+            let external = skips_local_service(&args);
+            if mode == LocalCoreMode::Standalone && external {
+                return Err(CommandError(
+                    "--standalone cannot be combined with an external Core connection".into(),
+                ));
             }
+            let mut command = Command::new(executable);
+            command.args(&args).kill_on_drop(true);
+            let terminal = TerminalClient {
+                command,
+                cancellation: self.0.clone(),
+            };
+            let result = match &self.1 {
+                Some(host) if !external => host.run(terminal, mode).await,
+                _ => terminal.run(std::future::pending()).await,
+            };
+            result.map_err(|error| CommandError(error.to_string()))?;
             Ok(CommandResult::new(serde_json::Value::Null, ""))
         })
     }
 }
 
-async fn stop_child(child: &mut Child) -> io::Result<()> {
+impl TerminalClient {
+    /// Pass the authenticated listener to this child alone. The token never enters argv.
+    pub fn connect(&mut self, address: std::net::SocketAddr, token: &str) -> io::Result<()> {
+        self.command
+            .env_remove("CODEAGENT_RESIDENT_DATA_DIR")
+            .env_remove("CODEAGENT_RESIDENT_BINARY_PATH")
+            .env("CODEAGENT_SERVER_URL", format!("http://{address}"))
+            .env("CODEAGENT_AUTH_TOKEN", token);
+        if env::var_os("CODEAGENT_SERVER_WORKSPACE").is_none() {
+            self.command
+                .env("CODEAGENT_SERVER_WORKSPACE", env::current_dir()?);
+        }
+        Ok(())
+    }
+
+    /// Give a local client enough trusted context to refresh its own device grant.
+    pub fn connect_resident(
+        &mut self,
+        address: std::net::SocketAddr,
+        token: &str,
+        data_dir: &Path,
+        binary: &Path,
+    ) -> io::Result<()> {
+        self.connect(address, token)?;
+        self.command
+            .env("CODEAGENT_RESIDENT_DATA_DIR", data_dir)
+            .env("CODEAGENT_RESIDENT_BINARY_PATH", binary);
+        Ok(())
+    }
+
+    /// Wait for the terminal, giving it time to restore the screen on cancellation.
+    pub async fn run(mut self, shutdown: impl Future<Output = ()> + Send) -> io::Result<()> {
+        // Register before spawning so SIGTERM cannot bypass cleanup once the child exists.
+        #[cfg(unix)]
+        let mut sigterm = signal(SignalKind::terminate())?;
+        #[cfg(unix)]
+        let terminate = sigterm.recv();
+        #[cfg(not(unix))]
+        let terminate = std::future::pending::<Option<()>>();
+
+        #[cfg(windows)]
+        let console = windows_console::prepare(&mut self.command);
+
+        let mut child = self
+            .command
+            .spawn()
+            .map_err(|error| io::Error::other(format!("could not start codeagent-tui: {error}")))?;
+        let status = tokio::select! {
+            status = child.wait() => Some(status?),
+            () = self.cancellation.cancelled() => None,
+            _ = terminate => None,
+            () = shutdown => None,
+        };
+        let cancelled = status.is_none();
+        let status = match status {
+            Some(status) => status,
+            None => stop_child(&mut child).await?,
+        };
+        #[cfg(windows)]
+        if !status.success() {
+            console.restore_after_interrupt();
+        }
+        if cancelled {
+            return Err(io::Error::other("the terminal command was cancelled"));
+        }
+        if !status.success() {
+            return Err(io::Error::other(format!(
+                "codeagent-tui exited with {status}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+async fn stop_child(child: &mut Child) -> io::Result<std::process::ExitStatus> {
     #[cfg(unix)]
     request_child_stop(child);
 
-    // Windows delivers Ctrl+C to the attached console processes, including the TUI.
+    #[cfg(windows)]
+    windows_console::request_stop(child);
+
     // Give the child time to restore the inherited terminal before escalating.
     const TERMINAL_RESTORE_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
     if let Ok(status) = tokio::time::timeout(TERMINAL_RESTORE_GRACE, child.wait()).await {
-        return status.map(|_| ());
+        return status;
     }
-    child.kill().await
+    child.start_kill()?;
+    child.wait().await
 }
 
 #[cfg(unix)]
@@ -147,6 +272,16 @@ fn request_child_stop(child: &Child) {
     {
         let _ = kill_process(pid, Signal::TERM);
     }
+}
+
+/// Reports that bare startup has no bundled terminal and no explicit terminal override.
+pub fn implicit_tui_is_missing() -> bool {
+    if env::var_os("CODEAGENT_TUI_EXECUTABLE").is_some_and(|path| !path.is_empty()) {
+        return false;
+    }
+    env::current_exe().is_ok_and(|current| {
+        tui_executable(&current, None).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    })
 }
 
 fn tui_executable(current: &Path, configured: Option<OsString>) -> io::Result<PathBuf> {

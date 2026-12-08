@@ -67,6 +67,10 @@ impl Plugin for ExamplePager {
 
 ## 打开工作区并读写配置
 
+首次启动时，配置插件在用户配置目录（可通过 `CODEAGENT3_CONFIG_DIR` 指定）补建缺失的 `settings.json`，初始内容仅包含指向 `./settings.schema.json` 的 `$schema`。如果插件已接纳用户层配置，同一 Core 进程重启 Settings 时发现文件缺失，会按外部删除处理，审查通过后发布 `ConfigChanged`。
+
+插件导出的 `settings.schema.json` 带有标识生成方的 `$comment`，字段注册变化时会更新。目录里已有其他同名文件时，插件保留原文件并记录警告。旧版本生成的无标记 schema 也会保留。确认其用途后可将它移走，插件会自动重试导出。
+
 登记的字段对同一 Core 的所有工作区生效。使用方在 `inject` 中声明 `SettingsProvider`，通过 `bind_workspace(WorkspaceBinding { root, directory, enabled_sources, flag_document }).await` 打开工作区。传入当前工作区的根目录和工作目录。两个可选参数分别用于选择文件来源和传入临时配置，均可传 `None`。在工作区存续期间保留返回的 `BoundWorkspace`，多次读写均传 `&workspace`。同一组输入共享快照，最后一个绑定释放时，配置插件回收对应快照和文件监听。
 
 `read_config(&workspace, None)` 返回最终配置、各层配置及哈希。`read_config(&workspace, Some(source))` 返回指定层和最终配置的哈希。不同工作区可以使用自己的项目配置，共用同一用户层。

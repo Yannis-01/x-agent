@@ -3,7 +3,7 @@
 "name" = "codeagent-core"
 "version" = "0.1.0"
 "edition" = "2024"
-"default-run" = "codeagent-core"
+"default-run" = "codeagent"
 
 [ "dependencies" ]
 
@@ -17,15 +17,11 @@
 
 [[ "bin" ]]
 "name" = "codeagent"
-"path" = "src/product_main.rs"
-
-[[ "bin" ]]
-"name" = "codeagent-core"
 "path" = "src/main.rs"
 
-[[ "bin" ]]
-"name" = "codeagent-server"
-"path" = "src/legacy_main.rs"
+[[ "example" ]]
+"name" = "native-service-probe"
+"path" = "tests/fixtures/native_service_probe.rs"
 
 [ "dev-dependencies" ]
 
@@ -37,9 +33,6 @@
 
 [ "dev-dependencies"."codeagent-plugin-http-server" ]
 "path" = "../../crates/core/plugins/interfaces-and-services/http-server"
-
-[ "dev-dependencies"."core-sdk" ]
-"path" = "../../crates/core/contracts/core-sdk"
 
 [ "dev-dependencies"."core-wire" ]
 "workspace" = true

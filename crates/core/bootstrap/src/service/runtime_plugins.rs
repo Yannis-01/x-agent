@@ -8,10 +8,6 @@ use crate::persistence::{TurnLifecyclePlugin, TurnLifecycleService};
 use crate::{
     ServerState,
     notifications::{NotificationPlugin, NotificationService},
-    session_artifacts::{SessionArtifactPlugin, SessionArtifactService},
-    session_branches::{SessionBranchPlugin, SessionBranchService},
-    session_deletion::{SessionDeletionPlugin, SessionDeletionService},
-    session_lifecycle::{SessionLifecyclePlugin, SessionLifecycleService},
     side_effects::{EffectLedgerPlugin, EffectLedgerService},
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
@@ -47,13 +43,12 @@ use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlug
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
-use codeagent_plugin_session_management::storage::{
-    SessionDeletionFence, SqliteSessionDeletionStore,
-};
+use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
+use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
@@ -74,6 +69,7 @@ use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
 use std::{io, path::Path, sync::Arc};
+use subagent_management_contracts::SubagentCatalogService;
 
 mod file_system;
 mod storage;
@@ -142,7 +138,7 @@ pub(super) async fn mount(
     state: &mut ServerState,
     profile: Option<PublishedProfile>,
     data_dir: &Path,
-    deletion_fence: SessionDeletionFence,
+    _deletion_fence: SessionDeletionFence,
     feature_flags: super::FeatureFlagStartup,
 ) -> io::Result<()> {
     let tool_cwd = profile
@@ -199,39 +195,31 @@ pub(super) async fn mount(
         .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
         .await?;
     state.bind_commands(commands);
+    // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
+    // 当前工作目录；解析不出时只停用项目级来源。
+    let subagent_config = match std::env::current_dir() {
+        Ok(cwd) => SubagentConfig::for_cwd(&cwd),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "current directory unavailable; project-level subagent definitions are disabled"
+            );
+            SubagentConfig::without_project_root()
+        }
+    };
+    let subagents = runtime
+        .mount_service::<_, SubagentCatalogService>(SubagentManagementPlugin, subagent_config)
+        .await?;
+    state.bind_subagents(subagents);
     // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
     // `Skill` 工具和上下文注入。
     let assembly =
         mount_skill_command(runtime, state.tool_runtime.as_ref().expect("tool runtime")).await?;
     state.skill_command_assembly = Some(assembly);
-    let artifacts = runtime
-        .mount_service::<_, SessionArtifactService>(SessionArtifactPlugin, storage.clone())
-        .await?;
-    state.bind_session_artifacts(artifacts);
-    let deletion = runtime
-        .mount_service::<_, SessionDeletionService>(
-            SessionDeletionPlugin,
-            Arc::new(SqliteSessionDeletionStore::new(
-                storage.clone(),
-                data_dir.to_owned(),
-                deletion_fence,
-                crate::side_effects::MAX_ARTIFACT_BYTES,
-            )),
-        )
-        .await?;
-    state.bind_session_deletion(deletion);
-    let session_lifecycle = runtime
-        .mount_service::<_, SessionLifecycleService>(SessionLifecyclePlugin, storage.clone())
-        .await?;
-    state.bind_session_lifecycle(session_lifecycle);
     let notifications = runtime
         .mount_service::<_, NotificationService>(NotificationPlugin, storage.clone())
         .await?;
     state.bind_notification_inbox(notifications);
-    let branches = runtime
-        .mount_service::<_, SessionBranchService>(SessionBranchPlugin, storage.clone())
-        .await?;
-    state.bind_session_branch(branches);
     let lifecycle = runtime
         .mount_service::<_, TurnLifecycleService>(TurnLifecyclePlugin, storage.clone())
         .await?;
@@ -240,19 +228,13 @@ pub(super) async fn mount(
         .mount_service::<_, RuntimeApprovalService>(RuntimeApprovalPlugin, storage.clone())
         .await?;
     state.bind_runtime_approval(approval);
-    // 问答工具与审批共用同一份存储：挂起表在进程内，事实与事件落在会话库。
-    // 重启后旧的“挂起”记录不能继续留在库里，否则 GET /question 会返回已经没人等待的卡片。
-    storage
-        .abandon_pending_questions()
-        .map_err(io::Error::other)?;
+    // 问答与审批一样只在进程内保存待答复状态：等待方随进程消失，重启后不存在
+    // 仍然可答复的卡片。提问、答复与拒绝经宿主事件总线通知客户端。
     let question = runtime
         .mount_service::<_, AskUserQuestionService>(
             AskUserQuestionToolPlugin,
             AskUserQuestionConfig {
                 store: PendingQuestionStore::new(),
-                publisher: Arc::new(crate::question_publisher::SqliteQuestionPublisher::new(
-                    storage.clone(),
-                )),
                 // 提问的归属由装配方给出，与文件、Shell 工具的工作目录一样不取自
                 // 调用上下文：客户端按目录收敛待答复卡片，按所有者校验归属。
                 // 所有者与本机启动者在 HTTP 侧的身份一致。
@@ -305,18 +287,24 @@ pub(super) async fn mount(
             .mount_service::<_, MemoryService>(SqliteMemoryPlugin, ())
             .await?,
     );
-    mount_permissions(runtime, state).await
+    Ok(())
 }
 
 /// 加载权限插件和审批插件：SDK 的权限接口、工具执行前的权限判断和"始终允许"都由它们提供。
 /// 权限插件先加载，审批插件启动时会使用它发布的服务。
-async fn mount_permissions(
+///
+/// 两个插件都把模型服务声明为依赖，模型服务发布后会重启并重新发布服务，连带依赖它们的审批插件
+/// 再次重启。服务入口在模型服务发布之后再调用这里，它们各自只启动一次；挂载时取得的服务实例
+/// 也就是之后一直有效的实例。
+pub(super) async fn mount_permissions(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
-    use codeagent_plugin_permission_approval::contracts::services::permission_approval::PermissionApprovalService;
+    use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
+        ExplainPermissionService, PermissionApprovalService,
+    };
 
     // 工具运行时已挂载时，把它的授权范围交给权限插件，权限插件据此登记 plan 模式的两个工具。
     let permission_config = codeagent_plugin_permission::PermissionConfig {
@@ -340,7 +328,12 @@ async fn mount_permissions(
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
         )
         .await?;
+    // 审批插件只有在能读取配置时才发布风险解释服务。
+    let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
+    state.bind_permission_explainer(explainer);
+    // 上面的实例只代表挂载时的代次；接口每次请求都通过上下文解析当前的服务。
+    state.bind_permission_context(runtime.context());
     Ok(())
 }
 
@@ -377,7 +370,7 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    runtime
+    let session_service = runtime
         .mount_service::<_, SessionService>(
             SessionPlugin,
             SessionConfig {
@@ -386,6 +379,7 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
+    state.bind_session_service(session_service);
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
@@ -519,6 +513,7 @@ pub(super) async fn retire(
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
         // 目录手里的 RAII 句柄就无处注销。
+        SubagentCatalogService::NAME,
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
@@ -538,11 +533,7 @@ pub(super) async fn retire(
         // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
         AskUserQuestionService::NAME,
         TurnLifecycleService::NAME,
-        SessionBranchService::NAME,
         NotificationService::NAME,
-        SessionLifecycleService::NAME,
-        SessionDeletionService::NAME,
-        SessionArtifactService::NAME,
         FeatureFlagSdk::NAME,
         ProfileService::NAME,
         RecoveryService::NAME,

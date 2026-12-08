@@ -37,6 +37,7 @@ async fn bash_runs_foreground_command_with_cwd_env_and_merged_output() {
         ToolPreparation::Finished(result) => result,
     };
     let output = result(&invocation);
+    // 对齐参考实现 commandSemantics：非零退出即失败。
     assert!(output.is_error);
     let structured = output.structured.as_ref().unwrap();
     assert_eq!(structured["exit_code"], 7);

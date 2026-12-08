@@ -24,13 +24,15 @@ workspace = true
 [dependencies.core-contracts]
 workspace = true
 
+[dependencies.permission-contracts]
+workspace = true
 [dependencies.core-wire]
 workspace = true
 
-[dependencies.agent-runtime-events]
+[dependencies.context-management-contracts]
 workspace = true
 
-[dependencies.context-management-contracts]
+[dependencies.agent-runtime-events]
 workspace = true
 
 [dependencies.cordis-plugin-sdk]

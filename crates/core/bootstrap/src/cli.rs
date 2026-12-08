@@ -61,7 +61,7 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
 struct Options {
     data_dir: PathBuf,
@@ -409,7 +409,14 @@ async fn run(
         print_usage(sdk_mode);
         return Ok(());
     };
-    run_service(options, sdk_mode, resident_mode, feature_flags, None).await
+    run_service(
+        options,
+        sdk_mode.then_some(sdk_serve::Ready::Stdout),
+        resident_mode,
+        feature_flags,
+        None,
+    )
+    .await
 }
 
 fn print_usage(sdk_mode: bool) {
@@ -427,12 +434,12 @@ fn print_usage(sdk_mode: bool) {
     println!("{}", session_recovery::USAGE);
     println!("{}", service_definition::USAGE);
     println!("{}", service_manager::USAGE);
-    println!("codeagent-core resident-stop [--data-dir <absolute-path>]");
+    println!("codeagent resident-stop [--data-dir <absolute-path>]");
 }
 
 async fn run_service(
     options: Options,
-    sdk_mode: bool,
+    sdk: Option<sdk_serve::Ready>,
     resident_mode: bool,
     feature_flags: Option<FeatureFlagStartupFactory>,
     headless: Option<headless::Hook>,
@@ -452,6 +459,7 @@ async fn run_service(
         disable_update,
         token,
     } = options;
+    let sdk_mode = sdk.is_some();
     if resident_mode && (!bind.ip().is_loopback() || managed_service || sdk_mode) {
         return Err(io::Error::other("invalid resident listener mode"));
     }
@@ -474,7 +482,11 @@ async fn run_service(
         }
         return Ok(());
     }
-    let observability = core_bootstrap::observability::Observability::initialize();
+    let observability = if matches!(sdk, Some(sdk_serve::Ready::Terminal { .. })) {
+        core_bootstrap::observability::Observability::for_terminal(&data_dir)?
+    } else {
+        core_bootstrap::observability::Observability::initialize()
+    };
     #[cfg(not(windows))]
     if windows_client_credentials {
         let _ = LocalService::record_failed_launch(&data_dir, ReasonCode::InvalidConfiguration);
@@ -755,21 +767,37 @@ async fn run_service(
         }
         None => None,
     };
+    let mut terminal_closed = None;
+    let mut notify_terminal = None;
     if halted.is_some() {
         // 无头模式不输出监听地址，标准输出只留给命令结果。
-    } else if sdk_mode {
-        service.enable_sdk_ready();
+    } else if let Some(sdk) = sdk {
+        let output = match sdk {
+            sdk_serve::Ready::Stdout => sdk_serve::ReadyOutput::Stdout,
+            sdk_serve::Ready::Terminal {
+                ready,
+                closed,
+                stopping,
+            } => {
+                terminal_closed = Some(closed);
+                notify_terminal = Some(stopping);
+                sdk_serve::ReadyOutput::Terminal(ready)
+            }
+        };
+        service.enable_sdk_ready(output);
     } else {
         println!("CodeAgent listening on http://{}", service.local_addr()?);
     }
     let stop = async move {
-        match halted {
+        match halted.or(terminal_closed) {
             Some(halted) => tokio::select! {
                 () = stop => {}
                 _ = halted => {}
             },
             None => stop.await,
         }
+        // Close the client SSE connection before waiting for HTTP graceful shutdown.
+        drop(notify_terminal);
     };
     observability.ready();
     let serve = async {
@@ -795,18 +823,18 @@ async fn run_service(
     serve.await
 }
 
-pub fn main() -> ExitCode {
-    run_main(env::args_os().skip(1), None, None, false)
-}
-
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
     run_main(env::args_os().skip(1), Some(version), None, false)
 }
 
-/// Dispatch product commands and pass other invocations to the TUI.
+/// Dispatch product commands and pass interactive invocations to the bundled terminal.
 pub fn main_with_tui(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version), None, true)
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
+        return run_main(std::iter::once("--help".into()), Some(version), None, true);
+    }
+    run_main(args, Some(version), None, true)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -887,7 +915,7 @@ fn command_version<'a>(
         return with_tui.then_some(version);
     };
     // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
-    if is_legacy_startup(first, with_tui)
+    if is_service_startup(first, with_tui)
         || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))
     {
         return None;
@@ -895,7 +923,7 @@ fn command_version<'a>(
     Some(version)
 }
 
-fn is_legacy_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
+fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
     use core_contracts::runtime_diagnostics::CoreCliCommand;
 
     // The product entry uses --model as an interactive option.

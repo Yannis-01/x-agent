@@ -2,6 +2,9 @@
 
 use super::{SAFE_ATTACHMENT, SqliteStore, StorageResult};
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
 #[derive(Debug, Default, Eq, PartialEq)]
 pub struct AttachmentGcRecoveryReport {
     pub requeued: usize,
@@ -11,7 +14,7 @@ pub struct AttachmentGcRecoveryReport {
 impl SqliteStore {
     /// 调用方持有数据目录实例锁，且当前进程无正在运行的回收批次。
     pub fn recover_attachment_gc_claims(&self) -> StorageResult<AttachmentGcRecoveryReport> {
-        self.with_transaction(|transaction| {
+        let report = self.with_transaction(|transaction| {
             let interrupted: usize = transaction.query_row(
                 "SELECT COUNT(*) FROM attachment_gc_jobs WHERE state = 'Claimed'",
                 [],
@@ -42,6 +45,16 @@ impl SqliteStore {
                 requeued,
                 inconsistent: interrupted - requeued,
             })
-        })
+        })?;
+        if report.inconsistent > 0 {
+            // 事务已结束，只记录已算出的标量。
+            tracing::warn!(
+                target: LOG_TARGET,
+                attachment_gc_interrupted = report.requeued + report.inconsistent,
+                attachment_gc_requeued = report.requeued,
+                "attachment_gc_claims_could_not_be_requeued"
+            );
+        }
+        Ok(report)
     }
 }

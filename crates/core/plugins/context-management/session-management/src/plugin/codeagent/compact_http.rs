@@ -24,6 +24,7 @@ use core_wire::responses::session::{
 const SUMMARIZE_V1_PATH: &str = "/api/v1/session/{session_id}/summarize";
 const SUMMARIZE_V2_PATH: &str = "/api/v2/session/{session_id}/summarize";
 const SUMMARY_TIMEOUT: Duration = Duration::from_secs(300);
+const LOG_TARGET: &str = "codeagent_compact_http";
 
 pub(super) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
@@ -33,15 +34,24 @@ pub(super) fn register(
 ) -> io::Result<()> {
     http.register(ctx, Method::POST, SUMMARIZE_V1_PATH, {
         let compact = compact.clone();
-        let sessions = sessions.clone();
         move |Path(session_id): Path<String>, Json(body): Json<SessionSummarizeBody>| {
             let compact = compact.clone();
-            let sessions = sessions.clone();
             async move {
-                summarize(compact, sessions, session_id, body)
-                    .await
-                    .map(|_| Json(true))
-                    .map_err(error_response)
+                // v1 只受理：压缩在后台跑，结果与失败都经 SSE（session.next.compaction.*）推送，
+                // 请求当场返回 true，不阻塞等模型。
+                let request = summarize_request(body);
+                let session_id = SessionId::from(session_id);
+                tokio::spawn(async move {
+                    if let Err(failure) = compact.api.request_compaction(&session_id, request).await
+                    {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            error = ?failure,
+                            "summarize_v1_failed"
+                        );
+                    }
+                });
+                Ok::<_, axum::response::Response>(Json(true))
             }
         }
     })?;
@@ -67,24 +77,9 @@ async fn summarize(
     session_id: String,
     body: SessionSummarizeBody,
 ) -> Result<SessionSummarizeResponse, Box<ErrorResponse>> {
-    let trigger = if body.auto == Some(true) {
-        CompactTrigger::Auto
-    } else {
-        CompactTrigger::Manual
-    };
-    let direction = body.direction.map(direction_from_request);
-    let request = CompactRequest {
-        trigger,
-        custom_instructions: body.custom_instructions,
-        message_id: body.message_id.map(MessageId),
-        direction,
-        model: ModelRef {
-            provider_id: body.provider_id,
-            model_id: body.model_id,
-        },
-        deadline: Instant::now() + SUMMARY_TIMEOUT,
-        cancellation: CancellationToken::new(),
-    };
+    let request = summarize_request(body);
+    let trigger = request.trigger;
+    let direction = request.direction;
     let session_id = SessionId::from(session_id);
     let committed = compact
         .api
@@ -144,6 +139,29 @@ async fn summarize(
         direction: direction.map(|value| Some(response_direction(value))),
         compression_count: None,
     })
+}
+
+/// 由请求体构造压缩请求；v1/v2 共用同一份参数解释。
+fn summarize_request(body: SessionSummarizeBody) -> CompactRequest {
+    let trigger = if body.auto == Some(true) {
+        CompactTrigger::Auto
+    } else {
+        CompactTrigger::Manual
+    };
+    let direction = body.direction.map(direction_from_request);
+    CompactRequest {
+        operation_id: uuid::Uuid::new_v4().to_string(),
+        trigger,
+        custom_instructions: body.custom_instructions,
+        message_id: body.message_id.map(MessageId),
+        direction,
+        model: ModelRef {
+            provider_id: body.provider_id,
+            model_id: body.model_id,
+        },
+        deadline: Instant::now() + SUMMARY_TIMEOUT,
+        cancellation: CancellationToken::new(),
+    }
 }
 
 fn direction_from_request(value: SessionSummarizeRequestDirection) -> CompactDirection {

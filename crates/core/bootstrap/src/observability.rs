@@ -8,7 +8,12 @@ use opentelemetry::{
 };
 use std::{env, sync::OnceLock, time::Duration};
 use tracing_opentelemetry::OpenTelemetrySpanExt;
-use tracing_subscriber::{Layer, filter::filter_fn, layer::SubscriberExt, util::SubscriberInitExt};
+use tracing_subscriber::{
+    Layer,
+    filter::{LevelFilter, filter_fn},
+    layer::SubscriberExt,
+    util::SubscriberInitExt,
+};
 
 pub(crate) mod component;
 mod config;
@@ -31,22 +36,58 @@ struct HttpMetrics {
     duration: Histogram<f64>,
 }
 
+/// 观测性初始化句柄：持有 OTLP provider 与本机日志层的 flush 守卫，析构时按序收尾。
 #[must_use]
-pub struct Observability(Option<Providers>);
+pub struct Observability {
+    providers: Option<Providers>,
+    /// context-management 异步日志层的 flush 守卫，必须活到进程退出，否则尾部日志丢失。
+    _log_guard: Option<tracing_appender::non_blocking::WorkerGuard>,
+}
 
 impl Observability {
     /// 在 Tokio 运行时内初始化一次，默认只写本机 JSON 日志。
     pub fn initialize() -> Self {
+        Self::with_local_writer(std::io::stderr)
+    }
+
+    /// Keep local server diagnostics off the terminal inherited by the UI.
+    pub fn for_terminal(data_dir: &std::path::Path) -> std::io::Result<Self> {
+        let logs = data_dir.join("logs");
+        std::fs::create_dir_all(&logs)?;
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let log = options.open(logs.join("core-stderr.log"))?;
+        Ok(Self::with_local_writer(std::sync::Mutex::new(log)))
+    }
+
+    fn with_local_writer<L>(local: L) -> Self
+    where
+        L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    {
         let (providers, rejected) = match config::configure(|key| env::var(key), Providers::new) {
             Ok(Some(Some(providers))) => (Some(providers), false),
             Ok(None) => (None, false),
             Ok(Some(None)) | Err(_) => (None, true),
         };
-        let initialized = subscriber(providers.as_ref(), std::io::stderr, runtime_log_writer())
-            .try_init()
-            .is_ok();
+        let (context_management_writer, log_guard) = context_management_log_writer();
+        let initialized = subscriber(
+            providers.as_ref(),
+            local,
+            runtime_log_writer(),
+            context_management_writer,
+        )
+        .try_init()
+        .is_ok();
         if !initialized {
-            return Self(providers);
+            return Self {
+                providers,
+                _log_guard: None,
+            };
         }
         if let Some(providers) = &providers {
             opentelemetry::global::set_meter_provider(providers.metrics.clone());
@@ -68,7 +109,10 @@ impl Observability {
             tracing::warn!(target: TARGET, "otlp_configuration_rejected");
         }
         tracing::info!(target: TARGET, export_enabled = providers.is_some(), "service_starting");
-        Self(providers)
+        Self {
+            providers,
+            _log_guard: Some(log_guard),
+        }
     }
 
     pub fn ready(&self) {
@@ -76,24 +120,28 @@ impl Observability {
     }
 }
 
-/// 组合进程的全局 subscriber：本机 JSON 日志层、Agent Runtime 文件日志层，以及可选的 OTLP 层。
+/// 组合进程的全局 subscriber：本机 JSON 日志层、Agent Runtime 文件日志层、
+/// context-management 文件日志层，以及可选的 OTLP 层。
 ///
-/// 两个 writer 都由调用方给出：生产入口传入标准错误和滚动文件，测试传入内存 writer，
+/// 三个 writer 都由调用方给出：生产入口传入标准错误和两个滚动文件，测试传入内存 writer，
 /// 使 subscriber 的组合逻辑可以在不触碰文件系统的情况下验证。
-fn subscriber<L, R>(
+fn subscriber<L, R, C>(
     providers: Option<&Providers>,
     local_writer: L,
     runtime_log_writer: R,
-) -> impl tracing::Subscriber + use<L, R>
+    context_management_writer: C,
+) -> impl tracing::Subscriber + use<L, R, C>
 where
     L: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
     R: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
+    C: for<'a> tracing_subscriber::fmt::MakeWriter<'a> + Send + Sync + 'static,
 {
     let subscriber = tracing_subscriber::registry()
         .with(
             tracing_subscriber::fmt::layer()
                 .json()
                 .with_writer(local_writer)
+                .with_filter(local_diagnostic_level())
                 .with_filter(filter_fn(is_local_diagnostic)),
         )
         .with(
@@ -101,6 +149,12 @@ where
                 .json()
                 .with_writer(runtime_log_writer)
                 .with_filter(filter_fn(is_agent_runtime_log)),
+        )
+        .with(
+            tracing_subscriber::fmt::layer()
+                .json()
+                .with_writer(context_management_writer)
+                .with_filter(filter_fn(is_context_management_log)),
         );
     subscriber
         .with(providers.map(|providers| {
@@ -114,6 +168,20 @@ where
             opentelemetry_appender_tracing::layer::OpenTelemetryTracingBridge::new(&providers.logs)
                 .with_filter(filter_fn(|metadata| metadata.target() == TARGET))
         }))
+}
+
+/// 本机诊断写入标准错误的最低级别。
+///
+/// SDK 启动器拉起的服务，标准错误会被客户端原样转发到客户端自己的终端。启动器没有要求调试输出时，
+/// 这里只输出警告及以上级别，避免模型请求之类的常规日志刷进客户端界面；其他启动方式保持信息级别。
+fn local_diagnostic_level() -> LevelFilter {
+    let launched_by_sdk = env::var_os("CODEAGENT3_LAUNCHER_PID").is_some();
+    let debug_requested = env::var_os("CODEAGENT3_DEFAULT_DEBUG").is_some();
+    if launched_by_sdk && !debug_requested {
+        LevelFilter::WARN
+    } else {
+        LevelFilter::INFO
+    }
 }
 
 /// 判断事件是否属于本机诊断：宿主自有诊断，以及已在白名单内的插件诊断。
@@ -140,10 +208,39 @@ fn runtime_log_writer() -> tracing_appender::rolling::RollingFileAppender {
     tracing_appender::rolling::daily("./logs", "agent-runtime.log")
 }
 
+/// 判断事件是否属于 context-management 域。
+///
+/// 该域的日志不进标准错误（SDK 启动器会把 stderr 原样转到客户端界面），
+/// 只写 `./logs/context-management.log`。
+fn is_context_management_log(metadata: &tracing::Metadata<'_>) -> bool {
+    const PREFIXES: [&str; 6] = [
+        "codeagent_memory",     // memory-management
+        "codeagent_session",    // session-management: session / session_meta / session_meta_title …
+        "codeagent_compact",    // session-management: compact / compact_auto / compact_llm
+        "codeagent_context", // session-management: context / context_prompt / context_token_meter / context_attachments
+        "codeagent_transcript", // session-management: transcript / transcript_jsonl
+        "codeagent_storage", // session-management: storage
+    ];
+    PREFIXES
+        .iter()
+        .any(|prefix| metadata.target().starts_with(prefix))
+}
+
+/// context-management 日志文件的写入器：工作目录下 `logs/context-management.log`，按天切分。
+///
+/// 返回的 `WorkerGuard` 由 `Observability` 持有到进程退出，保证尾部日志落盘。
+fn context_management_log_writer() -> (
+    tracing_appender::non_blocking::NonBlocking,
+    tracing_appender::non_blocking::WorkerGuard,
+) {
+    let appender = tracing_appender::rolling::daily("./logs", "context-management.log");
+    tracing_appender::non_blocking(appender)
+}
+
 impl Drop for Observability {
     fn drop(&mut self) {
         tracing::info!(target: TARGET, "service_stopped");
-        if let Some(providers) = self.0.take() {
+        if let Some(providers) = self.providers.take() {
             providers.shutdown();
         }
     }

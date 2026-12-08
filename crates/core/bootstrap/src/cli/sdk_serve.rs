@@ -6,9 +6,9 @@ use std::{
     net::SocketAddr,
 };
 
-pub(super) const USAGE: &str = "codeagent-core serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
+pub(super) const USAGE: &str = "codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
 
-/// Parses the arguments of the legacy `codeagent-server serve` entry.
+/// Parses the arguments of the raw `codeagent serve` entry.
 pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<super::Options>> {
     let mut args = args;
     let mut data_dir = None;
@@ -77,6 +77,37 @@ pub(super) fn launch_options(launch: ServerLaunch) -> io::Result<super::Options>
         .ok_or_else(|| io::Error::other("generated server options requested help"))?;
     options.token = launch.token.map(zeroize::Zeroizing::new);
     Ok(options)
+}
+
+type TerminalReady = tokio::sync::oneshot::Sender<(SocketAddr, zeroize::Zeroizing<String>)>;
+
+pub(super) enum Ready {
+    Stdout,
+    Terminal {
+        ready: TerminalReady,
+        closed: tokio::sync::oneshot::Receiver<()>,
+        stopping: tokio::sync::oneshot::Sender<()>,
+    },
+}
+
+pub(crate) enum ReadyOutput {
+    Stdout,
+    Terminal(TerminalReady),
+}
+
+impl ReadyOutput {
+    pub(crate) fn publish(
+        self,
+        address: SocketAddr,
+        token: zeroize::Zeroizing<String>,
+    ) -> io::Result<()> {
+        match self {
+            Self::Stdout => write_ready(address, &token),
+            Self::Terminal(channel) => channel
+                .send((address, token))
+                .map_err(|_| io::Error::other("terminal startup was cancelled")),
+        }
+    }
 }
 
 /// Writes the launcher handshake to the dedicated server stdout.

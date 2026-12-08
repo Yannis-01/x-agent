@@ -1,6 +1,6 @@
 //! Select the platform executable for installed releases and for a verified candidate.
 
-use super::{Build, MARKER, ReleaseInstall, invalid, strict_read};
+use super::{Build, MARKER, ReleaseInstall, archive::uses_product_entry, invalid, strict_read};
 use std::{
     env,
     fs::{self, Metadata},
@@ -10,6 +10,7 @@ use std::{
 
 const SERVER: &str = "codeagent-server";
 const LEGACY_CORE: &str = "codeagent-core";
+const PRODUCT: &str = "codeagent";
 
 #[derive(Clone, Copy)]
 enum ExecutableLayout {
@@ -46,7 +47,7 @@ impl ReleaseInstall {
         }
         let bin = self.root.join("bin");
         if local_directory(&bin)?
-            && let Some(binary) = local_executable(&bin, &[SERVER, LEGACY_CORE])?
+            && let Some(binary) = local_executable(&bin, &[SERVER, LEGACY_CORE, PRODUCT])?
         {
             return Ok(binary);
         }
@@ -89,18 +90,26 @@ impl ReleaseInstall {
         }
 
         let native = local_executable(&bin, &[SERVER])?;
-        if native.is_some() || matches!(layout, ExecutableLayout::Native) {
+        if native.is_some() {
             return Ok(native);
         }
-        // The native ZIP manifest names codeagent-server. The old installed layout has no
-        // such manifest and can legitimately have only codeagent-core.
-        match fs::symlink_metadata(target.join("release.json")) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                local_executable(&bin, &[LEGACY_CORE])
+
+        let manifest = target.join("release.json");
+        match local_metadata(&manifest)? {
+            Some(metadata) if metadata.is_file() => {
+                if let Some(product) = local_executable(&bin, &[PRODUCT])?
+                    && uses_product_entry(&manifest, build)?
+                {
+                    return Ok(Some(product));
+                }
             }
-            Err(error) => Err(error),
-            Ok(_) => Ok(None),
+            None if matches!(layout, ExecutableLayout::Installed) => {
+                // Installations predating release manifests used codeagent-core.
+                return local_executable(&bin, &[LEGACY_CORE]);
+            }
+            _ => {}
         }
+        Ok(None)
     }
 }
 
@@ -167,23 +176,23 @@ fn is_executable(_: &Metadata) -> bool {
 
 fn executable_on_path() -> Option<PathBuf> {
     let path = env::var_os("PATH")?;
-    let names = [executable_name(SERVER), executable_name(LEGACY_CORE)];
-    for directory in env::split_paths(&path) {
-        let directory = if directory.as_os_str().is_empty() {
-            env::current_dir().ok()
-        } else {
-            std::path::absolute(directory).ok()
-        };
-        if let Some(directory) = directory {
-            for name in &names {
-                let candidate = directory.join(name);
-                if fs::metadata(&candidate)
-                    .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
-                {
-                    return Some(candidate);
-                }
-            }
-        }
-    }
-    None
+    // An older interactive launcher may also be named codeagent. Exhaust legacy
+    // runtime names in PATH order before considering that ambiguous name.
+    let find = |names: &[&str]| {
+        env::split_paths(&path).find_map(|directory| {
+            let directory = if directory.as_os_str().is_empty() {
+                env::current_dir().ok()?
+            } else {
+                std::path::absolute(directory).ok()?
+            };
+            names
+                .iter()
+                .map(|name| directory.join(executable_name(name)))
+                .find(|candidate| {
+                    fs::metadata(candidate)
+                        .is_ok_and(|metadata| metadata.is_file() && is_executable(&metadata))
+                })
+        })
+    };
+    find(&[SERVER, LEGACY_CORE]).or_else(|| find(&[PRODUCT]))
 }

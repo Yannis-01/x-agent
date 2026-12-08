@@ -1,6 +1,6 @@
 # Core 实现导览
 
-本仓的进程入口为 `codeagent-core`，由 `core-bootstrap` 完成服务装配。Cordis 管理插件生命周期与代次资源，应用编排持有 Session 和 Turn 状态。调度器从持久化队列接纳 Turn，按已绑定的模型和能力代次执行。 [启动入口](../apps/server/src/main.rs) · [装配模块](../crates/core/bootstrap/src/lib.rs) · [插件清单](../contracts/core-plugins.json)
+`codeagent-core` 是 Cargo 包名，产出的原生进程入口是 `codeagent`。默认交互命令先发现或启动独立的常驻 Core，再拉起 `bin/tui/codeagent-tui`。同一用户和数据目录的客户端共享宿主；关闭 TUI 不停止 Core。`codeagent --standalone` 在当前进程装配私有 Core，并随 TUI 退出。Cordis 管理插件生命周期与代次资源，应用编排持有 Session 和 Turn 状态。调度器从持久化队列接纳 Turn，按已绑定的模型和能力代次执行。 [启动入口](../apps/server/src/main.rs) · [装配模块](../crates/core/bootstrap/src/lib.rs) · [插件清单](../contracts/core-plugins.json)
 
 [CodeAgentDesign 设计规格](https://atomgit.com/rit-cac/CodeAgentDesign/blob/main/arch_spec/CodeAgent%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E%E4%B9%A6.md) · [迁移前版本](https://atomgit.com/rit-cac/CodeAgentCore/blob/717d0a294cf757ef6a6044cc0afd429ab90cdf31/docs/codeagent-architecture.md)
 
@@ -10,7 +10,7 @@
 
 本机客户端通过回环 HTTP 操作会话，通过 WebSocket、SSE 或 HTTP 分页接收事件。重连先读取 Session 快照，再核对会话和序号后续读。持久事件按 Session 排序，实时预览使用连接内的独立序号。回执未确认的写命令沿用原幂等键，状态更新核对版本。浏览器设备使用一次性连接码建立会话，写请求校验 Origin 和 CSRF。
 
-[Web 客户端](../clients/web/) · [Core SDK](../crates/core/contracts/core-sdk/)
+[Rust SDK](../clients/agent-client-sdk/rust/)
 
 ## Core 契约与插件宿主
 

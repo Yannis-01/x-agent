@@ -6,14 +6,15 @@ dist_dir="$2/dist/$platform"
 # Each Release needs its own host-profile build lock, including cross targets.
 # Place every platform below the cache root managed by the Jenkins runner.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/$platform"
-# The workspace defaults to apps/server; the distribution also ships four companion packages.
-release_packages=(
+release_binaries=(codeagent codeagent-plugin-pack codeagent-updater codeagent-launcher)
+release_targets=(
     -p codeagent-core
-    -p core-sdk
-    -p agent-client-tui
     -p codeagent-plugin-extension-management
     -p codeagent-plugin-updates-and-operations
 )
+for name in "${release_binaries[@]}"; do
+    release_targets+=(--bin "$name")
+done
 suffix=
 case "$platform" in
     linux-x86_64)
@@ -24,20 +25,20 @@ case "$platform" in
             exit 1
         fi
         if [[ "$host" == "$target" ]]; then
-            cargo build --release --locked --bins "${release_packages[@]}"
+            cargo build --release --locked "${release_targets[@]}"
             out_dir="$CARGO_TARGET_DIR/release"
         else
-            cargo zigbuild --release --target "${LINUX_X86_64_ZIG_TARGET:-x86_64-unknown-linux-gnu.2.28}" --locked --bins "${release_packages[@]}"
+            cargo zigbuild --release --target "${LINUX_X86_64_ZIG_TARGET:-x86_64-unknown-linux-gnu.2.28}" --locked "${release_targets[@]}"
             out_dir="$CARGO_TARGET_DIR/$target/release"
         fi
         ;;
     linux-arm64)
-        cargo zigbuild --release --target "${LINUX_ARM64_ZIG_TARGET:-aarch64-unknown-linux-gnu.2.28}" --locked --bins "${release_packages[@]}"
+        cargo zigbuild --release --target "${LINUX_ARM64_ZIG_TARGET:-aarch64-unknown-linux-gnu.2.28}" --locked "${release_targets[@]}"
         out_dir="$CARGO_TARGET_DIR/${LINUX_ARM64_TARGET:-aarch64-unknown-linux-gnu}/release"
         ;;
     windows-x86_64)
         target="${WINDOWS_TARGET:-x86_64-pc-windows-msvc}"
-        XWIN_ARCH="${XWIN_ARCH:-x86_64}" cargo xwin build --release --target "$target" --locked --bins "${release_packages[@]}"
+        XWIN_ARCH="${XWIN_ARCH:-x86_64}" cargo xwin build --release --target "$target" --locked "${release_targets[@]}"
         out_dir="$CARGO_TARGET_DIR/$target/release"
         suffix=.exe
         ;;
@@ -47,12 +48,17 @@ case "$platform" in
         ;;
 esac
 
-mkdir -p "$dist_dir"
+# Publish one complete flat toolset, including when this output directory is reused.
+mkdir -p "$2/dist"
+staging=$(mktemp -d "$2/dist-$platform.XXXXXXXX")
+# If rollback itself fails, keep the previous release for recovery.
+trap '[[ -e "$staging/previous" ]] || rm -rf -- "$staging"' EXIT
+mkdir "$staging/product"
 missing=()
-for name in codeagent codeagent-core codeagent-server codeagent-client codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher; do
+for name in "${release_binaries[@]}"; do
     path="$out_dir/$name$suffix"
     if [[ -f "$path" ]] && { [[ -n "$suffix" && -s "$path" ]] || [[ -z "$suffix" && -x "$path" ]]; }; then
-        cp -- "$path" "$dist_dir/"
+        cp -- "$path" "$staging/product/"
     else
         missing+=("$path")
     fi
@@ -61,3 +67,5 @@ if (( ${#missing[@]} )); then
     printf 'Missing or invalid release artifact: %s\n' "${missing[@]}" >&2
     exit 1
 fi
+python3 "$(dirname "$0")/publish_release.py" "$staging" "$dist_dir"
+rm -rf -- "$staging/previous"

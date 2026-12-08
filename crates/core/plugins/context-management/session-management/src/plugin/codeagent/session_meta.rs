@@ -148,19 +148,31 @@ impl MetaEventPort for CordisMetaEvents {
     fn change_pre<'a>(&'a self, payload: MetaChangePayload) -> BoxFuture<'a, MetaChangeDecision> {
         Box::pin(async move {
             let original = payload.value.clone();
+            let session_id = payload.session_id.clone();
             // waterfall 的终值只能由 terminal 之外的回调改写；这里把 terminal 收到的最终载荷
             // 带出来，与原始值比较后决定 `Modify` 还是 `Allow`。
             let final_args = Arc::new(Mutex::new(None::<MetaChangePayload>));
             let slot = final_args.clone();
+            let terminal_session_id = session_id.clone();
             let result = self
                 .ctx
                 .waterfall::<SessionMetaChangePreEvent, _, _>(
                     payload,
                     move |args: MetaChangePayload| {
                         let slot = slot.clone();
+                        let session_id = terminal_session_id.clone();
                         async move {
-                            if let Ok(mut slot) = slot.lock() {
-                                *slot = Some(args);
+                            // 中毒时终值丢失，hook 的改写退化为 `Allow`；锁已放掉（未取到）后再记。
+                            match slot.lock() {
+                                Ok(mut slot) => *slot = Some(args),
+                                Err(_) => {
+                                    tracing::warn!(
+                                        target: LOG_TARGET,
+                                        session_id = %session_id,
+                                        error.type = "poisoned",
+                                        "session_meta_change_override_lost"
+                                    );
+                                }
                             }
                             Ok(MetaChangeDecision::Allow)
                         }
@@ -169,7 +181,19 @@ impl MetaEventPort for CordisMetaEvents {
                 .await;
             match result {
                 Ok(MetaChangeDecision::Allow) => {
-                    let final_payload = final_args.lock().ok().and_then(|mut slot| slot.take());
+                    let final_payload = match final_args.lock() {
+                        Ok(mut slot) => slot.take(),
+                        Err(_) => {
+                            // 同上：终值槽中毒后拿不到终值，本次改写按 `Allow` 处理。
+                            tracing::warn!(
+                                target: LOG_TARGET,
+                                session_id = %session_id,
+                                error.type = "poisoned",
+                                "session_meta_change_override_lost"
+                            );
+                            None
+                        }
+                    };
                     match final_payload {
                         Some(args) if args.value != original => {
                             MetaChangeDecision::Modify { value: args.value }

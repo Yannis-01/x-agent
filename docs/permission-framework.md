@@ -75,7 +75,7 @@ auto 模式的分类器通过 `AutoClassifier` 接入，目前还没有默认实
 `SessionPermissionMode` 是会话权限状态的实现，保存在插件内存里：
 
 ```text
-sessionId（实际键是 subject + workspace + session）
+sessionId（权限记录只按 sessionId 区分，一个会话一个权限模式；其他插件经 permission-contracts 的查询服务槽按 sessionId 读取）
   → 当前模式、模式状态、版本
   → 进入 plan 之前的模式
   → 会话路径缓存（工作目录、原始工作目录、依赖会话信息的白名单路径）
@@ -85,7 +85,7 @@ sessionId（实际键是 subject + workspace + session）
 
 | 方法 | 作用 |
 |---|---|
-| `get_session_permission_mode(scope)` | 有记录原样返回；没有记录时读取已保存的或默认的模式并建立记录 |
+| `get_session_permission_mode(scope)` | 有记录原样返回；没有记录时读取已保存的模式，还没有则使用创建会话时指定的模式，都没有才用默认模式，并建立记录 |
 | `set_session_permission_mode(ModeSelection::new(scope, mode))` | 有记录就切换，没有记录就以目标模式建立 |
 | `set_session_permission_mode(ModeSelection::guarded(scope, mode, revision, command_key))` | 带版本检查的切换：记录必须存在且版本一致，同一命令重复提交返回第一次的结果；用于“始终允许”切换模式 |
 | `restore_session_permission_mode(scope)` | 退出 plan 并恢复进入前的模式；没有记录时用 default |
@@ -147,7 +147,10 @@ evaluate_permission
 | permission.rules.list 查询规则 | 权限 | `EditPermissionRulesService::list_permission_rules` | 已实现 |
 | permission.rules.add 新增规则 | 权限 | `EditPermissionRulesService::add_permission_rule` | 已实现 |
 | permission.rules.delete 删除规则 | 权限 | `EditPermissionRulesService::delete_permission_rule` | 已实现 |
-| permission.explain 审批风险解释 | 审批 | `ExplainPermission` | 未实现，依赖模型服务的调用方式 |
+| permission.explain 审批风险解释（仅 v2） | 审批 | `ExplainPermissionService::explain_permission` | 已实现 |
+| 按会话统计待审批数量（内部） | 审批 | `PendingPermissionAsksService::count_pending_permission_asks` | 已实现 |
+
+Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked` 到达时把该会话实例切到 `pending`（对外 `requires_action`）；`permission.replied` 到达时通过上面这个内部服务查询会话剩余的待审批数量，归零才恢复运行。计数按会话聚合，同一会话的多条请求不会提前结束等待。
 
 几条需要知道的行为：
 
@@ -156,6 +159,8 @@ evaluate_permission
 - **切换会话模式**：只传会话 ID；门控不通过时返回原来的模式，不返回错误。
 - **规则增删查**：`directory` 和 `workspace` 都是可选项；只读来源返回 400，规则不存在返回 404。配置模块没有提供写附加配置（`additionalSettings`）的入口，往它写规则时按不可写来源返回 400。
 - **工作目录的确定**：规格要求 `directory` 为空时取当前会话的工作目录，或用 `workspace` 反查。按工作空间 ID 反查目录目前没有来源，所以只传 `workspace`、不传 `directory` 的请求会返回 400，不会退回到别的目录。`directory` 和 `workspace` 都不传时使用默认工作目录；按当前会话取工作目录还没有来源，代码里标有 TODO。
+
+- **审批风险解释**：接口是 `GET /api/v2/permission/{requestID}/explain`，由配置项 `permissionExplainerEnabled` 控制是否启用。模型服务在生成解释时才查找，服务端在审批插件启动后才挂载模型也可以使用。请求不存在、功能关闭或模型调用失败时都返回 200 和 `success=false`，`error` 里是固定的说明；审批插件没有发布解释服务（不能读取配置）时返回 503。
 
 ### 错误与 HTTP 状态码
 
@@ -194,7 +199,7 @@ evaluate_permission
 
 | 配置项 | 用途 | 读取时机 |
 |---|---|---|
-| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default` | 每次为新会话建立记录时 |
+| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default`。写 `bypass` 与写 `bypassPermissions` 等价（TUI 的配置检查只接受 `bypass`）；其他名称必须与模式 ID 完全一致，无法识别时退回 `default` | 每次为新会话建立记录时 |
 | `permissions.allow` / `deny` / `ask` | 权限规则，保留配置分层对应的来源 | 插件启动时加载，配置变更时自动重新加载 |
 | `permissions.additionalDirectories` | 额外工作目录 | 每次权限判断 |
 | `permissions.disableBypassPermissionsMode` | 禁用 bypass 模式 | 插件启动时读取，配置变更时更新 |
@@ -267,7 +272,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 ## 对外通知事件
 
-权限模块按事件清单发出五个通知事件，定义在插件的 `src/contracts/services/permission/events.rs`。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
+权限模块按事件清单发出五个通知事件，定义在共享契约 `crates/core/contracts/permission-contracts/src/events.rs`，权限、审批和 Agent Runtime 监听同一个 Rust 类型。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
 
 | 事件 | 何时发出 | 主要内容 |
 |---|---|---|
@@ -279,11 +284,13 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 - 前三个事件由审批插件在提交状态事实的同一个发布点发出（`publish_permission_events.rs` 负责转换）。
 - `permission.mode_changed` 由权限插件在会话模式变化后发出；首次建立会话记录不算切换。
+- 创建会话时的权限模式随 `session/created` 的请求参数（`permissionMode`）转交，权限插件监听这个事件并把它记为该会话的初始模式。`-p --permission-mode` 和 HTTP `session.create` 的 `permissionMode` 走同一条路径；已经保存过的模式不会被它覆盖。
 - `permission.rules_updated` 由规则存储在提交变更后发出；内置规则不在分组里单独区分，按来源 `builtin` 分组。
 - 五个事件都会推送给客户端事件流。推送时 SDK 要求的字段一定存在，内部事件的附加字段（例如 `timestamp`）一并带上；`permission.timeout` 同时带 SDK 的 `requestId` 和内部的 `requestID`。
 - `permission.rules_updated` 只在规则属于某个会话时带 `sessionID`。通过接口按目录增删规则属于工作区级变更，不带 `sessionID`，只能从全局事件流收到。
 - SDK 里另有 `permission.requested`，按约定不实现。
 - 被取消的请求（会话中止、级联拒绝）按 `reject` 通知。
+- Agent Runtime 监听 `permission.asked` / `permission.replied`：前者发布 `agent/asked` 与 `session.state_changed(requires_action)`，后者在计数归零时发布 `agent/replied` 与 `session.state_changed(running)`；`permission.timeout` 之后紧跟的 `permission.replied(reject)` 同样参与计数。
 - Agent 信息由发起方在请求的展示资料里提供（`details.agent`，含 `id`、`name`、`color`），没有提供时 `permission.asked` 不带这三个字段。
 - 原来的 `approval.asked` 等内部事件已经删除，测试改为监听 `permission.*` 事件。
 - 服务端的外层信封另有 `occurred_at`（服务端推送时刻的日期时间字符串），和事件里的 `timestamp` 不是同一个字段。
@@ -380,7 +387,9 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 |---|---|
 | [lib.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/mod.rs) | 导出权限、规则、Ask 的领域模块和 Cordis 服务 |
 | [permission/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/mod.rs) | 权限 Service 入口 |
-| [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs) | 本地候选 PermissionCheck 事件；当前没有监听注册，等待真实上游契约后替换或调整。 |
+| [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs) | 原路径转发：通知事件已移到共享契约 `permission-contracts`，权限、审批和 Agent Runtime 监听同一个 Rust 类型。 |
+| [permission-contracts/events.rs](../crates/core/contracts/permission-contracts/src/events.rs) | 五个权限通知事件的属性、事件类型和微秒时间戳。 |
+| [permission-contracts/pending_asks.rs](../crates/core/contracts/permission-contracts/src/pending_asks.rs) | `CountPendingPermissionAsks` 端口与 `PendingPermissionAsksService` 服务槽；审批插件实现并发布，Agent Runtime 查询。 |
 | [permission/extensions.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/extensions.rs) | 模式/策略服务声明与 Cordis 接入 |
 | [permission/get_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_mode.rs) | 通过 Cordis 查找可用权限模式，并把模式调用交给 Cordis 的服务引用处理。 |
 | [permission/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_check_rules.rs) | 通过 Cordis 查询当前已接入的可选检查项；不读取某个会话的具体规则数据。 |

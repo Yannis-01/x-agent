@@ -114,6 +114,40 @@ pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
     entry
 }
 
+/// v2 操作条目：`type=system`、`subtype=v2op`，载荷放在顶层 `op` 字段。
+///
+/// 契约的 `EntryType::from_disk` 会把 `system` 归为消息条目；读侧在分类前先识别 `subtype=v2op`
+/// 并当作操作条目处理（见 `transcript_jsonl::format::record_kind`），因此不需要契约新增类别。
+pub(super) fn op_entry(op: Value, cwd: &Path, timestamp: &str) -> EntryInput {
+    let chain = chain_input(None, timestamp, cwd);
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "subtype".to_owned(),
+        json!(crate::codeagent::transcript_jsonl::OP_SUBTYPE),
+    );
+    meta.insert("op".to_owned(), op);
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
+        chain,
+        meta,
+        r#type: MessageType::System,
+        is_meta: None,
+        is_auto_wake_up: None,
+        is_compact_summary: None,
+        tool_use_result: None,
+        is_visible_in_transcript_only: None,
+        attachment: None,
+        message: None,
+        entrypoint: None,
+        team_name: None,
+        agent_name: None,
+        prompt_id: None,
+        git_branch: None,
+        slug: None,
+        agent_id: None,
+        source_tool_assistant_uuid: None,
+    }))
+}
+
 /// 角色对应的盘上 `type`：`Tool` 角色落盘为 `user`，真实角色由信封 `role` 保留。
 pub fn disk_type(role: MessageRole) -> MessageType {
     match role {
@@ -228,6 +262,32 @@ fn message_meta(entry: &Value) -> BTreeMap<String, Value> {
     meta
 }
 
+/// 恢复统计用：该条目是否因 `message.role` 不认识而被 [`project`] 丢弃。
+///
+/// 只做与 [`project`] 一致的判定，供恢复循环聚合计数；`project` 本身不改签名或行为。
+pub fn drops_unknown_role(entry: &EntryValue) -> bool {
+    if !is_message_entry(entry) {
+        return false;
+    }
+    let Some(message) = entry.get("message").and_then(Value::as_object) else {
+        return false;
+    };
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| parse_role(role).is_none())
+}
+
+/// 恢复统计用：该条目 `message.kind` 有值但不认识（[`project`] 会退化成 `Conversation`）。
+pub fn unknown_message_kind(entry: &EntryValue) -> Option<&str> {
+    if !is_message_entry(entry) {
+        return None;
+    }
+    let message = entry.get("message")?.as_object()?;
+    let kind = message.get("kind")?.as_str()?;
+    parse_kind(kind).is_none().then_some(kind)
+}
+
 /// 权限模式在转录中的名称。
 pub fn permission_mode_name(mode: PermissionMode) -> &'static str {
     context_management_contracts::permission_mode_name(mode)
@@ -332,7 +392,9 @@ fn envelope(message: &Message) -> Value {
     })
 }
 
-fn block_value(block: &MessageBlock) -> Value {
+/// 内容块对外的 JSON 形状。转录与对外通知共用，避免两处各自拼装出现字段漂移
+/// （思考块的内容字段是 `thinking`，正文是 `text`）。
+pub fn block_value(block: &MessageBlock) -> Value {
     match block {
         MessageBlock::Text(text) => json!({"type": "text", "text": text}),
         MessageBlock::Thinking(thinking) => json!({"type": "thinking", "thinking": thinking}),

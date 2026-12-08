@@ -1,4 +1,6 @@
-use crate::settings::{ChangeFuture, ChangeHook, SettingsEngine};
+use crate::settings::{
+    ChangeFuture, ChangeHook, SettingsEngine, SettingsPaths, storage::SchemaExport,
+};
 use agent_runtime_activity::{DetachedWritePermit, DetachedWrites};
 use configuration_and_feature_flags_contracts::services::{
     BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
@@ -44,6 +46,43 @@ struct Services {
     activity: DetachedWrites,
 }
 
+async fn export_schema(
+    engine: &SettingsEngine,
+    previous: Option<SchemaExport>,
+) -> Option<SchemaExport> {
+    let status = engine.export_user_schema().await.ok();
+    if status != previous {
+        match status {
+            Some(SchemaExport::Occupied) => tracing::warn!(
+                "Existing settings.schema.json has no recognized CodeAgent generator marker and was preserved"
+            ),
+            None => tracing::warn!("User settings schema export failed and will be retried"),
+            Some(SchemaExport::Current) => {}
+        }
+    }
+    status
+}
+
+async fn watch_schema(
+    engine: Arc<SettingsEngine>,
+    stop: GenerationCancellation,
+) -> tokio::task::JoinHandle<()> {
+    // Subscribe before taking the snapshot so a registration during export is retained.
+    let mut catalog = engine.catalog_changes();
+    let mut status = export_schema(&engine, Some(SchemaExport::Current)).await;
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                biased;
+                _ = stop.cancelled() => break,
+                change = catalog.changed() => if change.is_err() { break },
+                _ = tokio::time::sleep(Duration::from_secs(5)), if status != Some(SchemaExport::Current) => {}
+            }
+            status = export_schema(&engine, status).await;
+        }
+    })
+}
+
 impl Services {
     fn admit(&self) -> Result<DetachedWritePermit, SettingsError> {
         if !self.active.is_cancelled()
@@ -73,6 +112,22 @@ impl Services {
         })
     }
 }
+
+/// Read the public user and global configuration without binding a workspace.
+pub struct UserGlobalSettings(Arc<Services>);
+
+impl Service for UserGlobalSettings {
+    const NAME: &'static str = "codeagent.settings.user-global";
+}
+
+impl UserGlobalSettings {
+    /// Returns the public view of user and deployment settings without a workspace binding.
+    pub fn read(&self) -> SettingsFuture<'_, Document> {
+        self.0
+            .run(|engine| async move { engine.read_user_global().await })
+    }
+}
+
 impl SettingsBackend for Services {
     fn bind_workspace(&self, binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
         self.run(move |engine| async move {
@@ -122,15 +177,21 @@ impl SettingsBackend for Services {
 #[derive(Default)]
 pub struct SettingsPlugin;
 impl Plugin for SettingsPlugin {
-    type Config = Arc<SettingsEngine>;
-    type Input = Self::Config;
-    type PrepareError = Infallible;
+    /// Explicit paths override the process environment for this plugin instance.
+    type Config = Option<SettingsPaths>;
+    /// Cordis keeps the field catalog and workspace bindings across restarts of this instance.
+    type Input = Arc<SettingsEngine>;
+    type PrepareError = SettingsError;
     type ApplyError = ResourceError;
     fn name(&self) -> &str {
         SettingsProvider::NAME
     }
-    fn prepare(&self, engine: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(engine)
+    fn prepare(&self, paths: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        let paths = match paths {
+            Some(paths) => paths,
+            None => SettingsPaths::from_env()?,
+        };
+        Ok(Arc::new(SettingsEngine::new(paths)))
     }
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         InjectSpec::none()
@@ -148,14 +209,19 @@ impl Plugin for SettingsPlugin {
         ctx.provide(Arc::new(ConfigSchemaRegistry::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsProvider::new(services.clone())))?;
         ctx.provide(Arc::new(SettingsWriter::new(services.clone())))?;
+        ctx.provide(Arc::new(UserGlobalSettings(services.clone())))?;
         let mut notices = engine.subscribe();
-        let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone(), Arc::downgrade(engine)));
-        engine.set_change_hook(Some(hook.clone()));
         let watcher = engine.clone();
         let lease = engine.watch_lease();
         let stop = ctx.cancellation();
+        if engine.initialize_user_settings().await.is_err() {
+            tracing::warn!("User settings file initialization failed");
+        }
         // Establish the baseline before the first external file change.
         let _ = engine.poll_global().await;
+        let schema_watch = watch_schema(engine.clone(), ctx.cancellation()).await;
+        let hook: Arc<dyn ChangeHook> = Arc::new(CordisHook(ctx.clone(), Arc::downgrade(engine)));
+        engine.set_change_hook(Some(hook.clone()));
         let preferences = engine.clone();
         let stop_preferences = ctx.cancellation();
         let global_watch = tokio::spawn(async move {
@@ -206,6 +272,7 @@ impl Plugin for SettingsPlugin {
                 services.activity.close_and_drain().await;
                 let _ = watch.await;
                 let _ = global_watch.await;
+                let _ = schema_watch.await;
                 notify.abort();
                 let _ = notify.await;
                 retiring_engine.remove_change_hook(&retiring_hook);

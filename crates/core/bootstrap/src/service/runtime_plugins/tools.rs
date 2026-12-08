@@ -112,7 +112,8 @@ pub(super) async fn mount(
                 shell: ShellExecutorConfig {
                     bash,
                     powershell,
-                    termination_grace: Duration::from_secs(5),
+                    // 收到结束信号后最多等 1 秒让进程树自己退出，然后强制结束。
+                    termination_grace: Duration::from_secs(1),
                 },
                 max_in_flight: nonzero(64),
                 retirement_observation_timeout: Duration::from_secs(10),

@@ -26,30 +26,71 @@ mod unix_stage;
 #[cfg(windows)]
 mod windows;
 
-#[cfg(unix)]
-pub(super) use unix_stage::StagedFile;
-#[cfg(windows)]
-pub(super) use windows::{StagedFile, stat_file};
 #[cfg(windows)]
 use windows::{open_chain, stat_path};
+#[cfg(windows)]
+pub(super) use windows::{stat_file, stat_with_permissions};
 
 pub(crate) fn resolve(path: &Path, cwd: &Path) -> Result<FsTarget, FsError> {
-    if path.as_os_str().is_empty() || path.to_str().is_some_and(|path| path.trim().is_empty()) {
+    let display = display_path(path, cwd)?;
+    let physical =
+        resolve_physical(&display).map_err(|error| io_error("resolve", &display, error))?;
+    Ok(FsTarget::new(FsTargetKey::new(physical), display))
+}
+
+pub(super) fn resolve_dir_entry(path: &Path) -> io::Result<(FsTargetKey, FsStat)> {
+    let physical = fs::canonicalize(path)?;
+    let stat = stat_path(&physical)?;
+    Ok((FsTargetKey::new(physical), stat))
+}
+
+pub(super) fn display_path(path: &Path, cwd: &Path) -> Result<PathBuf, FsError> {
+    if path.as_os_str().is_empty() || path.to_str().is_some_and(|s| s.trim().is_empty()) {
         return Err(FsError::new(
             FsErrorCode::NotFound,
             "file path must be nonempty",
         ));
     }
-    let display = cwd.join(path);
+    let display = if let Ok(rest) = path.strip_prefix("~") {
+        let home = std::env::home_dir()
+            .ok_or_else(|| FsError::new(FsErrorCode::NotFound, "home directory is unavailable"))?;
+        home.join(rest)
+    } else {
+        anchor(path, cwd)?
+    };
     if !display.is_absolute() {
         return Err(FsError::new(
             FsErrorCode::NotFound,
             "file path requires an absolute working directory",
         ));
     }
-    let physical =
-        resolve_physical(&display).map_err(|error| io_error("resolve", &display, error))?;
-    Ok(FsTarget::new(FsTargetKey::new(physical), display))
+    Ok(display)
+}
+
+#[cfg(not(windows))]
+fn anchor(path: &Path, cwd: &Path) -> Result<PathBuf, FsError> {
+    Ok(cwd.join(path))
+}
+
+#[cfg(windows)]
+fn anchor(path: &Path, cwd: &Path) -> Result<PathBuf, FsError> {
+    use std::path::{Component, Prefix};
+    // A drive-relative path uses the explicit working directory on that drive.
+    let disk = |p: &Path| match p.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            Prefix::Disk(drive) | Prefix::VerbatimDisk(drive) => Some(drive.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut parts = path.components();
+    let anchored = if !path.has_root() && disk(path).is_some() && disk(path) == disk(cwd) {
+        parts.next();
+        cwd.join(parts.as_path())
+    } else {
+        cwd.join(path)
+    };
+    std::path::absolute(&anchored).map_err(|error| io_error("resolve", &anchored, error))
 }
 
 /// Resolve through existing directories before appending a missing suffix.
@@ -84,7 +125,14 @@ fn resolve_physical(path: &Path) -> io::Result<PathBuf> {
 pub(crate) fn stat(target: &FsTarget) -> Result<Option<FsStat>, FsError> {
     match stat_path(target.key().as_path()) {
         Ok(info) => Ok(Some(info)),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            Ok(None)
+        }
         Err(error) => Err(io_error("stat", target.display_path(), error)),
     }
 }
@@ -95,6 +143,14 @@ pub(super) fn check_identity(target: &FsTarget) -> Result<(), FsError> {
         return Err(path_changed());
     }
     Ok(())
+}
+
+pub(super) fn stale_if_missing(error: FsError) -> FsError {
+    if error.code == FsErrorCode::NotFound {
+        path_changed()
+    } else {
+        error
+    }
 }
 
 fn path_changed() -> FsError {
@@ -114,13 +170,21 @@ pub(crate) struct ParentDir {
 
 impl ParentDir {
     pub(crate) fn open(target: &FsTarget) -> Result<Self, FsError> {
+        Self::open_parent(target, true)
+    }
+
+    pub(super) fn open_existing(target: &FsTarget) -> Result<Self, FsError> {
+        Self::open_parent(target, false)
+    }
+
+    fn open_parent(target: &FsTarget, create: bool) -> Result<Self, FsError> {
         let key = target.key().as_path();
         let name = key
             .file_name()
             .ok_or_else(|| text::not_regular(target))?
             .to_owned();
         let path = key.parent().ok_or_else(|| text::not_regular(target))?;
-        let dir = open_chain(path, target)?;
+        let dir = open_chain(path, target, create)?;
         Ok(Self { dir, name })
     }
 
@@ -156,14 +220,14 @@ const DIRECTORY_FLAGS: OFlags = OFlags::RDONLY
     .union(OFlags::CLOEXEC);
 
 #[cfg(unix)]
-fn open_chain(path: &Path, target: &FsTarget) -> Result<File, FsError> {
+fn open_chain(path: &Path, target: &FsTarget, create: bool) -> Result<File, FsError> {
     let root = rustix::fs::open("/", DIRECTORY_FLAGS, Mode::empty())
         .map_err(|error| directory_error(target, error))?;
     let mut dir = File::from(root);
     for component in path.components() {
         match component {
             Component::RootDir | Component::CurDir => {}
-            Component::Normal(name) => dir = open_component(&dir, name, target)?,
+            Component::Normal(name) => dir = open_component(&dir, name, target, create)?,
             Component::Prefix(_) | Component::ParentDir => {
                 return Err(FsError::new(
                     FsErrorCode::NotFound,
@@ -176,14 +240,19 @@ fn open_chain(path: &Path, target: &FsTarget) -> Result<File, FsError> {
 }
 
 #[cfg(unix)]
-fn open_component(dir: &File, name: &OsStr, target: &FsTarget) -> Result<File, FsError> {
+fn open_component(
+    dir: &File,
+    name: &OsStr,
+    target: &FsTarget,
+    create: bool,
+) -> Result<File, FsError> {
     let name =
         unix_cstring(name).map_err(|error| io_error("open", target.display_path(), error))?;
     let mut created = false;
     loop {
         match rustix::fs::openat(dir, &name, DIRECTORY_FLAGS, Mode::empty()) {
             Ok(fd) => return Ok(File::from(fd)),
-            Err(Errno::NOENT) if !created => {
+            Err(Errno::NOENT) if create && !created => {
                 // A missing level is created inside the verified parent only.
                 created = true;
                 match rustix::fs::mkdirat(
@@ -242,6 +311,12 @@ fn stat_raw(info: &rustix::fs::Stat) -> FsStat {
 }
 
 #[cfg(unix)]
+pub(super) fn stat_with_permissions(path: &Path) -> io::Result<(FsStat, fs::Permissions)> {
+    let metadata = fs::symlink_metadata(path)?;
+    Ok((stat_unix(&metadata), metadata.permissions()))
+}
+
+#[cfg(unix)]
 fn stat_path(path: &Path) -> io::Result<FsStat> {
     Ok(stat_unix(&fs::metadata(path)?))
 }
@@ -252,7 +327,7 @@ pub(super) fn stat_file(file: &fs::File) -> io::Result<FsStat> {
 }
 
 #[cfg(unix)]
-fn stat_unix(metadata: &fs::Metadata) -> FsStat {
+pub(super) fn stat_unix(metadata: &fs::Metadata) -> FsStat {
     use std::os::unix::fs::MetadataExt;
     let version = version(
         metadata.dev(),

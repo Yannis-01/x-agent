@@ -283,6 +283,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "hook_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/hook-management",
+        crate_name: Some("codeagent_plugin_hook_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "permission",
         domain: "agent-permissions-and-security",
         directory: "crates/core/plugins/agent-permissions-and-security/permission",
@@ -364,6 +371,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-context",
         crate_name: Some("codeagent_plugin_extension_context"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "subagent_management",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/subagent-management",
+        crate_name: Some("codeagent_plugin_subagent_management"),
         delivered: true,
     },
 ];

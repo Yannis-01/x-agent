@@ -13,14 +13,14 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub(super) const USAGE: &str = "codeagent-server builtin-persistence status --data-dir <path>
-codeagent-server builtin-persistence disable --data-dir <path> --request-id <id>
-codeagent-server builtin-persistence reattach --data-dir <path> --request-id <id>";
+pub(super) const USAGE: &str = "codeagent builtin-persistence status --data-dir <path>
+codeagent builtin-persistence disable --data-dir <path> --request-id <id>
+codeagent builtin-persistence reattach --data-dir <path> --request-id <id>";
 
 pub(super) const PLUGIN_USAGE: &str =
-    "codeagent-server builtin-plugin <policy|kernel> status --data-dir <path>
-codeagent-server builtin-plugin <policy|kernel> disable --data-dir <path> --request-id <id>
-codeagent-server builtin-plugin <policy|kernel> reattach --data-dir <path> --request-id <id>";
+    "codeagent builtin-plugin <policy|kernel> status --data-dir <path>
+codeagent builtin-plugin <policy|kernel> disable --data-dir <path> --request-id <id>
+codeagent builtin-plugin <policy|kernel> reattach --data-dir <path> --request-id <id>";
 
 pub(super) fn run(args: impl Iterator<Item = OsString>) -> io::Result<()> {
     run_target(BuiltinPluginTarget::Sqlite, USAGE, args)

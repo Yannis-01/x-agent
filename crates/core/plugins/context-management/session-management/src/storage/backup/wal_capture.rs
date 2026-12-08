@@ -20,6 +20,25 @@ const BASE_MANIFEST: &str = "manifest.json";
 const MAX_SEGMENTS: usize = 128;
 const MAX_MARKER_BYTES: u64 = 8 * 1024 * 1024;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
+/// io::Error 的稳定分类，避免把错误原文或路径带进日志。
+fn io_error_kind(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::NotFound => "not_found",
+        io::ErrorKind::PermissionDenied => "permission_denied",
+        io::ErrorKind::AlreadyExists => "already_exists",
+        io::ErrorKind::InvalidInput => "invalid_input",
+        io::ErrorKind::Interrupted => "interrupted",
+        io::ErrorKind::UnexpectedEof => "unexpected_eof",
+        io::ErrorKind::TimedOut => "timed_out",
+        io::ErrorKind::WouldBlock => "would_block",
+        io::ErrorKind::WriteZero => "write_zero",
+        _ => "io_failure",
+    }
+}
+
 #[cfg(test)]
 #[path = "../../../tests/unit/storage/backup/wal_capture/tests.rs"]
 mod tests;
@@ -311,8 +330,24 @@ impl WalGeneration {
         // 目录同步完成后再推进内存游标。同步失败时保留旧游标和旧片段，允许重试。
         self.tail = Some(tail);
         self.archive = record.archive.clone();
+        let mut removal_failure = None;
         if let Some(superseded) = superseded {
-            let _ = fs::remove_file(superseded);
+            // 只保留稳定分类和文件名摘要，路径与 io::Error 原文都不进日志。
+            let name = superseded
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned());
+            if let Err(error) = fs::remove_file(&superseded) {
+                removal_failure = Some((error.kind(), name));
+            }
+        }
+        if let Some((kind, name)) = removal_failure {
+            // 采集按周期运转，删除权限持续不可用时每次轮转都会失败：持续状态只记 DEBUG。
+            tracing::debug!(
+                target: LOG_TARGET,
+                wal_segment = name.as_deref().unwrap_or("unavailable"),
+                error.type = io_error_kind(kind),
+                "superseded_wal_segment_not_removed"
+            );
         }
         Ok(Some(record))
     }

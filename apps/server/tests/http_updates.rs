@@ -645,7 +645,7 @@ async fn startup_denial_stops_foreground_only_and_managed_startup_checks_local_s
     for (name, managed) in [("foreground", false), ("managed", true)] {
         // A missing data directory lets the managed command reach local setup without a vault.
         let data_dir = temp.path().join(name);
-        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_codeagent-core"));
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_codeagent"));
         command
             .args(["--data-dir"])
             .arg(&data_dir)

@@ -2,6 +2,9 @@
 //! 外部通过服务方法创建请求和提交回复，状态事件用于通知已发生的变化。
 use crate::contracts::permission_approval::*;
 use cordis_plugin_sdk::Service;
+use permission_contracts::{
+    BoxFuture as PendingAsksFuture, CountPendingPermissionAsks, PendingAsksError,
+};
 use std::sync::Arc;
 
 /// 我们定义的 Cordis 服务包装类型，内部持有实现 ManagePermissionApproval 的协调器。
@@ -30,6 +33,9 @@ impl ManagePermissionApproval for PermissionApprovalService {
     ) -> ApprovalFuture<'_, PendingAskPage> {
         self.0.get_pending_permission_asks(q)
     }
+    fn count_pending_permission_asks(&self, session_id: String) -> ApprovalFuture<'_, usize> {
+        self.0.count_pending_permission_asks(session_id)
+    }
     /// 列出全部待审批请求，转发给业务实现。
     fn list_pending_permissions(
         &self,
@@ -49,5 +55,18 @@ impl ManagePermissionApproval for PermissionApprovalService {
     }
     fn cancel_scope_permission_asks(&self, s: AskScope) -> ApprovalFuture<'_, CancelScopeReceipt> {
         self.0.cancel_scope_permission_asks(s)
+    }
+}
+/// 把审批后端的待审批计数转换成共享契约里的错误类型，供 Agent Runtime 查询等待是否结束。
+impl CountPendingPermissionAsks for PermissionApprovalService {
+    fn count_pending_permission_asks(
+        &self,
+        session_id: String,
+    ) -> PendingAsksFuture<'_, Result<usize, PendingAsksError>> {
+        Box::pin(async move {
+            ManagePermissionApproval::count_pending_permission_asks(&*self.0, session_id)
+                .await
+                .map_err(|error| PendingAsksError::Unavailable(error.to_string()))
+        })
     }
 }

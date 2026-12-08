@@ -7,7 +7,8 @@
 use codeagent_plugin_skill_management::{FileSystemSkillProvider, SkillCatalog};
 use skill_command_contracts::SkillCatalogService;
 use skill_command_contracts::{
-    ExtensionError, ExtensionScope, SkillDefinition, SkillProvider, SkillSummary,
+    ExtensionError, ExtensionScope, SkillDefinition, SkillFields, SkillProvider, SkillState,
+    SkillSummary,
 };
 use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
@@ -38,9 +39,10 @@ impl SkillProvider for Fixed {
             when_to_use: None,
             version: None,
             scope: self.scope,
-            enabled: true,
+            state: SkillState::On,
             path: format!("{}:{}", self.scope.as_str(), self.name),
             is_bundle: false,
+            fields: SkillFields::default(),
         }])
     }
     fn get(&self, name: &str) -> Result<SkillDefinition, ExtensionError> {
@@ -50,6 +52,7 @@ impl SkillProvider for Fixed {
         Ok(SkillDefinition {
             summary: self.list()?.remove(0),
             content: self.body.into(),
+            directory: Default::default(),
         })
     }
     fn scope(&self) -> ExtensionScope {
@@ -369,6 +372,7 @@ fn a_retired_catalogue_cannot_overwrite_the_state_a_newer_one_wrote() {
     let config = || codeagent_plugin_skill_management::SkillConfig {
         user_root: user.path().to_owned(),
         project_root: project.path().to_owned(),
+        additional_root: None,
         state_path: Some(state.clone()),
         max_file_bytes: 64 * 1024,
     };

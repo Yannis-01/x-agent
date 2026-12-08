@@ -1,11 +1,12 @@
 //! JSONL 文件的创建与崩溃半行修复。阻塞文件操作只在线程池内执行。
 
 use std::fs::{File, OpenOptions};
-use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
+use std::io::{self, ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use tokio::task::spawn_blocking;
 
+use super::super::format::{FORMAT_VERSION, TYPE, TYPE_FORMAT};
 use super::super::write_engine::create_private_dir_all;
 
 /// 修复末尾半行时反向扫描的读取块大小。
@@ -19,19 +20,32 @@ pub(super) async fn ensure_transcript_file(file: PathBuf) -> io::Result<bool> {
 }
 
 /// 创建或复用会话文件：确保项目目录存在（unix 0o700）；文件不存在则新建
-/// （unix 0o600，返回 `true`），已存在则修复末尾半行（返回 `false`）。
+/// （unix 0o600，写入 v2 版本头，返回 `true`），已存在则修复末尾半行（返回 `false`）。
+/// 已存在的空文件补写版本头，避免「无版本头的旧文件」被当成 v2 追加。
 fn create_transcript_file(file: &Path) -> io::Result<bool> {
     if let Some(project_dir) = file.parent() {
         create_private_dir_all(project_dir)?;
     }
     match open_session_file(file, true) {
-        Ok(_new_file) => Ok(true),
+        Ok(mut new_file) => {
+            new_file.write_all(&version_header())?;
+            Ok(true)
+        }
         Err(error) if error.kind() == ErrorKind::AlreadyExists => {
-            let file = open_session_file(file, false)?;
-            repair_trailing_partial_line(&file).map(|()| false)
+            let mut file = open_session_file(file, false)?;
+            repair_trailing_partial_line(&file)?;
+            if file.metadata()?.len() == 0 {
+                file.write_all(&version_header())?;
+            }
+            Ok(false)
         }
         Err(error) => Err(error),
     }
+}
+
+/// v2 版本头行：`{"type":"format","version":2}`，末尾换行。
+fn version_header() -> Vec<u8> {
+    format!("{{\"{TYPE}\":\"{TYPE_FORMAT}\",\"version\":{FORMAT_VERSION}}}\n").into_bytes()
 }
 
 /// 以读写方式打开会话文件；`create_new` 时新建（unix 下新文件 0o600）。

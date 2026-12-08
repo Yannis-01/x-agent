@@ -109,6 +109,9 @@ impl ProfileExt for Profile {
         if fs.cwd.as_ref().is_some_and(|path| !path.is_absolute()) {
             return Err(invalid("fs.cwd", "必须使用绝对路径"));
         }
+        if !(1..isize::MAX as usize).contains(&fs.diff_basis_max_bytes) {
+            return Err(invalid("fs.diff_basis_max_bytes", "差异正文上限无效"));
+        }
         if !(1..isize::MAX as usize).contains(&fs.max_text_bytes) {
             return Err(invalid("fs.max_text_bytes", "文本读取上限无效"));
         }

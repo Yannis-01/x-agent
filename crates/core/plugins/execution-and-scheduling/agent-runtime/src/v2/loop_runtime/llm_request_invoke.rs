@@ -1,6 +1,6 @@
 use super::{
     LoopContext, LoopEngine,
-    part_events_invoke::PartEventEmitter,
+    part_events_invoke::{PartEventEmitter, ReplyModel},
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -16,7 +16,7 @@ use model_access_contracts::{
     LlmRuntimeService,
     inference::{
         AdapterMessage, CallControls, CallFailure, Chunk, ContentBlock, CoreError, LlmRuntimeApi,
-        MessageContent, ModelTargetOptions, ModelUsage, PrepareCallOptions, Role,
+        MessageContent, ModelTargetOptions, ModelUsage, PrepareCallOptions, ReasoningDelta, Role,
     },
 };
 use std::{
@@ -57,7 +57,11 @@ impl LoopEngine {
                 let api = service
                     .bind(call_context(&ctx.input), None)
                     .map_err(prepare_error)?;
-                let mut parts = PartEventEmitter::new(plugin_ctx, ctx.input.session_id.as_str());
+                let mut parts = PartEventEmitter::new(
+                    plugin_ctx,
+                    ctx.input.session_id.as_str(),
+                    reply_model(&ctx.input),
+                );
                 request_model(ctx, api.as_ref(), sessions, &mut parts).await
             })
             .await
@@ -77,6 +81,22 @@ pub(super) fn call_context(input: &LoopInput) -> CallContext {
     context.session_id = Some(input.session_id.clone());
     context.cancellation_token = input.cancellation.clone();
     context
+}
+
+/// 本次运行指定的模型和模式，写进助手消息开始事件；没有指定时相应字段为空。
+fn reply_model(input: &LoopInput) -> ReplyModel {
+    let selected = configured_model(input);
+    ReplyModel {
+        provider_id: selected
+            .as_ref()
+            .map(|selected| selected.provider_id.clone())
+            .unwrap_or_default(),
+        model_id: selected
+            .as_ref()
+            .map(|selected| selected.model_id.clone())
+            .unwrap_or_default(),
+        mode: input.agent_context.mode.clone().unwrap_or_default(),
+    }
 }
 
 /// Convert a specified instance model into the catalog's model reference.
@@ -131,16 +151,11 @@ async fn request_model(
     let mut usage = None;
     let mut attempt = None;
     let print_chunks = super::log::model_chunk_logging_enabled();
-    let mut chunk_sequence = 0;
+    let mut chunk_sequence = 0i32;
     while let Some(chunk) = chunks.next().await {
         if print_chunks {
-            chunk_sequence += 1;
-            tracing::debug!(
-                target: super::LOG_TARGET,
-                sequence = chunk_sequence,
-                chunk = ?std::mem::discriminant(&chunk),
-                "model_chunk"
-            );
+            chunk_sequence += 1i32;
+            log_model_chunk(chunk_sequence, &chunk);
         }
         parts.on_chunk(&chunk);
         match chunk {
@@ -159,18 +174,114 @@ async fn request_model(
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
+                ctx.tool_parts = parts.take_tool_parts();
                 complete_model_reply(ctx, reply, tools);
+                parts.settle();
                 return Ok(());
             }
-            Chunk::Finish(Err(error)) => return Err(finish_error(ctx, error, usage)),
+            Chunk::Finish(Err(error)) => {
+                let failure = finish_error(ctx, error, usage);
+                parts.fail(&failure.1);
+                return Err(failure);
+            }
             _ => {}
         }
     }
     ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
+    parts.fail("model stream ended without a result");
     Err((
         LoopErrorReason::HandlerFailed,
         "model stream ended without a result".into(),
     ))
+}
+
+/// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。
+fn log_model_chunk(sequence: i32, chunk: &Chunk) {
+    match chunk {
+        Chunk::BlockStart(header) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "block_start",
+            attempt_id = header.attempt_id,
+            "model_chunk"
+        ),
+        Chunk::TextDelta { block_index, text } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "text_delta",
+            block_index,
+            text_chars = text.chars().count(),
+            "model_chunk"
+        ),
+        Chunk::ReasoningDelta { block_index, delta } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "reasoning_delta",
+            block_index,
+            reasoning_chars = match delta {
+                ReasoningDelta::Thinking { text, .. } => text.chars().count(),
+            },
+            "model_chunk"
+        ),
+        Chunk::ToolCallDelta { block_index, delta } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "tool_call_delta",
+            block_index,
+            partial_json_chars = delta.partial_json.chars().count(),
+            "model_chunk"
+        ),
+        Chunk::BlockCompleted { block_index, .. } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "block_completed",
+            block_index,
+            "model_chunk"
+        ),
+        Chunk::Usage(usage) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "usage",
+            input_tokens = usage.input_tokens,
+            output_tokens = usage.output_tokens,
+            cached_input_tokens = usage.cached_input_tokens,
+            "model_chunk"
+        ),
+        Chunk::Finish(Ok(reply)) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "finish",
+            status = "ok",
+            content_blocks = reply.content.len(),
+            input_tokens = reply.usage.input_tokens,
+            output_tokens = reply.usage.output_tokens,
+            "model_chunk"
+        ),
+        Chunk::Finish(Err(failure)) => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "finish",
+            status = "error",
+            category = ?failure.category,
+            "model_chunk"
+        ),
+        Chunk::Extension {
+            block_index, kind, ..
+        } => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "extension",
+            block_index = ?block_index,
+            kind_chars = kind.chars().count(),
+            "model_chunk"
+        ),
+        _ => tracing::debug!(
+            target: super::LOG_TARGET,
+            sequence,
+            chunk_type = "unknown",
+            "model_chunk"
+        ),
+    }
 }
 
 fn complete_model_reply(
@@ -247,12 +358,18 @@ impl LoopContext {
     }
 }
 
+/// 已取消的工具调用写入会话、交给模型的固定说明。
+///
+/// 后半句提示模型：工具可能已经做了一部分（例如文件写了一半），结果未知。
+pub(super) const CANCELLED_RESULT_TEXT: &str =
+    "The tool call was cancelled by the user before it completed. Any partial effects are unknown.";
+
 /// 把工具结果转成可以交给模型、也可以写入会话的文字。
-/// 结果带文字时原样返回；没有文字的取消、跳过和结果未知按固定说明返回。
+/// 结果带文字时原样返回；取消按 [`CANCELLED_RESULT_TEXT`] 返回，跳过和结果未知按固定说明返回。
 pub(super) fn result_text(result: &ToolResult) -> &str {
     match result {
         ToolResult::Completed(text) | ToolResult::Failed(text) | ToolResult::Rejected(text) => text,
-        ToolResult::Cancelled => "tool call cancelled",
+        ToolResult::Cancelled => CANCELLED_RESULT_TEXT,
         ToolResult::Skipped => "tool call skipped",
         ToolResult::OutcomeUnknown => "tool outcome unknown",
     }

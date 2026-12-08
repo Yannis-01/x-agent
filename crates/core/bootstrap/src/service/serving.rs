@@ -15,7 +15,7 @@ use super::{
     model_credentials, operator_maintenance, plugin_admin_runtime, plugin_emergency,
     plugin_supervision, report_status, runtime_maintenance,
     scheduler_plugin::{DrainError, LaunchScheduler, SchedulerPlugin, SchedulerService},
-    scoped_operator_token, shutdown, snapshot_worker, stop_control, ui, wait_for_shutdown,
+    scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
 use crate::model_provider_http::ProviderManagement;
@@ -786,6 +786,9 @@ impl LocalService {
         stop: impl Future<Output = ()> + Send + 'static,
         start_scheduler: Option<LaunchScheduler>,
     ) -> io::Result<()> {
+        // 权限插件和审批插件依赖模型服务。所有运行入口都在模型服务发布之后才走到这里，
+        // 在这里挂载它们各自只启动一次，挂载时取得的服务实例之后一直有效。
+        super::runtime_plugins::mount_permissions(&mut self.runtime, &mut self.state).await?;
         let startup_directory = std::env::current_dir().ok().map(Arc::from);
         let launcher_renewal_started = Instant::now();
         let snapshots = self.snapshot_capture()?;
@@ -899,7 +902,6 @@ impl LocalService {
         let access_for_drain = access.clone();
         let manual_backup =
             manual_backup::ManualBackup::new(self.backup.clone(), self.instance_lock.clone());
-        let session_exports = crate::session_export::SessionExports::new(self.data_dir.clone());
         let final_backup = self.backup.clone();
         self.backup_status.retention_days = self
             .backup
@@ -1010,20 +1012,21 @@ impl LocalService {
                 )
                 .await?;
         }
-        let sdk_ready_token = self.sdk_ready.then(|| {
+        let sdk_ready = self.sdk_ready.is_some();
+        let sdk_ready_token = self.sdk_ready.map(|output| {
             self.state
                 .auth_token
                 .clone()
-                .map(zeroize::Zeroizing::new)
+                .map(|token| (output, zeroize::Zeroizing::new(token)))
                 .ok_or_else(|| io::Error::other("SDK server requires a launcher credential"))
         });
         let mut app = build_router(
             RouterContext {
+                resident: self.state.resident_device_id.is_some(),
                 state: self.state,
                 transport: self.transport,
                 release_routes,
-                sdk_ready: self.sdk_ready,
-                resident: self.resident_sdk,
+                sdk_ready,
                 plugin_http: self.http.clone(),
                 edge: self
                     .runtime
@@ -1039,7 +1042,6 @@ impl LocalService {
                 signal: signal.clone(),
                 shutdown: shutdown.clone(),
                 manual_backup,
-                session_exports,
                 diagnostics,
                 startup_directory,
                 access,
@@ -1187,7 +1189,6 @@ struct RouterContext {
     signal: watch::Receiver<bool>,
     shutdown: watch::Sender<bool>,
     manual_backup: manual_backup::ManualBackup,
-    session_exports: crate::session_export::SessionExports,
     diagnostics: diagnostics::Context,
     startup_directory: Option<Arc<std::path::Path>>,
     access: access::LocalAccess,
@@ -1222,7 +1223,6 @@ fn build_router(
         signal,
         shutdown,
         manual_backup,
-        session_exports,
         diagnostics,
         startup_directory,
         access,
@@ -1283,7 +1283,6 @@ fn build_router(
         .merge(operator_maintenance::routes())
         .merge(credential_revocation_routes)
         .merge(plugin_emergency_routes)
-        .merge(ui::router())
         .merge(hot_profile::routes())
         .merge(model_credential_routes);
     let app = plugin_http
@@ -1296,13 +1295,9 @@ fn build_router(
         ))
         .layer(Extension(health_check))
         .layer(Extension(ShutdownSignal(signal.clone())))
-        .layer(Extension(crate::session_deletion::ManagedData(
-            data_dir.clone(),
-        )))
         .layer(Extension(stop_control::StopControl(shutdown.clone())))
         .layer(Extension(deletion_fence))
         .layer(Extension(manual_backup))
-        .layer(Extension(session_exports))
         .layer(Extension(diagnostics));
     let mut app = codeagent_plugin_http_server::middleware::apply(
         app,
@@ -1575,7 +1570,12 @@ struct ListenerStartup {
     http: Arc<core_runtime_services::http_server::HttpServerService>,
     app: axum::Router,
     address: std::net::SocketAddr,
-    sdk_ready_token: Option<io::Result<zeroize::Zeroizing<String>>>,
+    sdk_ready_token: Option<
+        io::Result<(
+            crate::cli::sdk_serve::ReadyOutput,
+            zeroize::Zeroizing<String>,
+        )>,
+    >,
     reattachment: io::Result<bool>,
     listener_lease: Option<Arc<std::net::TcpListener>>,
     launcher_renewal_started: Instant,
@@ -1629,7 +1629,8 @@ async fn listen(
         let stop_primary_on_shutdown = stop_primary.clone();
         async {
             if let Some(token) = sdk_ready_token {
-                crate::cli::sdk_serve::write_ready(address, &token?)?;
+                let (output, token) = token?;
+                output.publish(address, token)?;
             }
             http.0
                 .serve(

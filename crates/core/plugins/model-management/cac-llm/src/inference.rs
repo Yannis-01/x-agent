@@ -480,7 +480,7 @@ fn merge_controls(explicit: CallControls, mut defaults: CallControls) -> CallCon
 }
 
 fn stream_route(
-    route: BoundRoute,
+    mut route: BoundRoute,
     model: ModelRef,
     mut context: CallContext,
     signal: Option<CancellationToken>,
@@ -537,8 +537,9 @@ fn stream_route(
         } else {
             RequestOverrides { stop: controls.stop.clone(), ..RequestOverrides::default() }
         };
-        let structured = turn.is_none() && !call.tools.is_empty();
-        for control in unsupported_controls(&controls, supports_controls, structured) {
+        let has_tools = !call.tools.is_empty();
+        let openai_chat = route.protocol_profile() == Some("openai-chat");
+        for control in unsupported_controls(&controls, supports_controls) {
             yield Chunk::Extension {
                 block_index: None,
                 kind: "control.degraded".into(),
@@ -550,7 +551,10 @@ fn stream_route(
                 legacy_event_sink: call.metadata.legacy_event_sink.clone(),
             });
         }
-        if structured {
+        // Bound Turns and callers of the legacy sink still need the kernel projection.
+        let use_structured = turn.is_none()
+            && (has_tools || (openai_chat && context.model_call_metadata().legacy_event_sink.is_none()));
+        if use_structured {
             let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
                 .map_err(CallFailure::from)
                 .and_then(|()| validate_window(capabilities, call.metadata.input_token_count, checked_output).map_err(CallFailure::from));
@@ -564,36 +568,49 @@ fn stream_route(
             }
             let input_signal = call.signal.clone();
             let generation = route.publication_revision();
-            let mut route = route;
-            let mut source = match route.dispatch_structured(call, context.clone(), output_limit.map_or(u64::MAX, u64::from)) {
-                Ok(source) => source,
+            let source = match route.dispatch_structured(
+                call.clone(),
+                context.clone(),
+                output_limit.map_or(u64::MAX, u64::from),
+            ) {
+                Ok(source) => Some(source),
+                Err(ErrorCategory::Validation) if !has_tools => None,
                 Err(error) => {
                     yield Chunk::Finish(Err(error.into()));
                     return;
                 }
             };
-            let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(context.deadline));
-            tokio::pin!(deadline);
-            loop {
-                let mut chunk = tokio::select! {
-                    biased;
-                    _ = context.cancellation_token.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
-                    _ = cancelled(signal.as_ref()) => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
-                    _ = input_signal.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
-                    _ = &mut deadline => Chunk::Finish(Err(ErrorCategory::Timeout.into())),
-                    item = overrides.scope(source.next()) => item.unwrap_or_else(|| {
-                        Chunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated).into()))
-                    }),
-                };
-                if let Chunk::BlockStart(header) = &mut chunk {
-                    header.generation = generation;
+            if let Some(mut source) = source {
+                let deadline = tokio::time::sleep_until(tokio::time::Instant::from_std(context.deadline));
+                tokio::pin!(deadline);
+                loop {
+                    let mut chunk = tokio::select! {
+                        biased;
+                        _ = context.cancellation_token.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
+                        _ = cancelled(signal.as_ref()) => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
+                        _ = input_signal.cancelled() => Chunk::Finish(Err(ErrorCategory::Cancelled.into())),
+                        _ = &mut deadline => Chunk::Finish(Err(ErrorCategory::Timeout.into())),
+                        item = overrides.scope(source.next()) => item.unwrap_or_else(|| {
+                            Chunk::Finish(Err(ModelFailure::from_detail(ModelFailureDetail::Truncated).into()))
+                        }),
+                    };
+                    match &mut chunk {
+                        Chunk::BlockStart(header) => {
+                            header.generation = generation;
+                            if header.resolved_model_id != model.model_id {
+                                header.logical_model_id = Some(model.model_id.clone());
+                            }
+                        }
+                        Chunk::TextDelta { text, .. } if !has_tools => context.emit_token(text),
+                        _ => {}
+                    }
+                    let finished = matches!(chunk, Chunk::Finish(_));
+                    yield chunk;
+                    if finished { return; }
                 }
-                let finished = matches!(chunk, Chunk::Finish(_));
-                yield chunk;
-                if finished { return; }
             }
         }
-        let messages = match validate_call(&call, capabilities, checked_output, turn.is_some()) {
+        let messages = match validate_call(&call, route.model_capabilities(), checked_output, turn.is_some()) {
             Ok(messages) => messages,
             Err(failure) => {
                 yield Chunk::Finish(Err(failure));
@@ -867,7 +884,6 @@ fn require_text(capabilities: &ModelCapabilities, has_text: bool) -> Result<(), 
 fn unsupported_controls(
     controls: &CallControls,
     supports_controls: bool,
-    structured: bool,
 ) -> impl Iterator<Item = &'static str> {
     [
         (
@@ -887,8 +903,9 @@ fn unsupported_controls(
         (controls.output_format.is_some(), "output_format"),
         (
             match controls.transport {
-                Some(TransportPreference::Stream) => !supports_controls || structured,
-                Some(TransportPreference::NonStream) => !supports_controls,
+                Some(TransportPreference::Stream | TransportPreference::NonStream) => {
+                    !supports_controls
+                }
                 _ => false,
             },
             "transport",

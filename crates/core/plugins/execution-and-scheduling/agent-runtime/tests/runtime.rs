@@ -13,7 +13,8 @@ use model_access_contracts::inference::{ContentBlock, ModelTargetOptions, Prepar
 
 mod support;
 use support::loop_services::{
-    TestContext, TestModel, final_answer, prepared, publish_context, publish_model, reply,
+    TestContext, TestModel, final_answer, prepared, publish_context, publish_model,
+    publish_sessions, publish_turn_attachment_collection, reply, tool_call_answer,
 };
 
 fn request(session: &str, text: &str) -> RunAgentRequest {
@@ -116,6 +117,60 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
         .wait(receipt.submission_id)
         .await
         .unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 未声明交互式语义时按交互式受理；显式声明后随实例快照冻结，`status` 与 `list` 都读到它。
+#[tokio::test]
+async fn interactive_is_frozen_into_the_instance_snapshot() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+
+    // 未声明按交互式处理，并随实例快照发布。
+    let defaulted = runtime
+        .run_agent(request("defaulted", "hello"))
+        .await
+        .unwrap();
+    let default_control = calls.recv().await.unwrap();
+    assert!(default_control.input.agent_context.interactive);
+    assert!(runtime.status(&"defaulted".into()).unwrap().interactive);
+    default_control.complete();
+    runtime
+        .get(&"defaulted".into())
+        .unwrap()
+        .wait(defaulted.submission_id)
+        .await
+        .unwrap();
+
+    // 声明为非交互后，`status` 与 `list` 读到同一个决定。
+    let mut declared = request("headless", "hello");
+    declared.interactive = Some(false);
+    let declared_receipt = runtime.run_agent(declared).await.unwrap();
+    let declared_control = calls.recv().await.unwrap();
+    assert!(!declared_control.input.agent_context.interactive);
+    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
+    let declared_snapshots = runtime
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|snapshot| snapshot.identity.session_id.as_str() == "headless")
+        .collect::<Vec<_>>();
+    assert_eq!(declared_snapshots.len(), 1);
+    assert!(!declared_snapshots[0].interactive);
+    declared_control.complete();
+
+    // 同一会话的后续输入沿用创建时的决定，声明差异不重建实例。
+    let handle = runtime.get(&"headless".into()).unwrap();
+    handle.wait(declared_receipt.submission_id).await.unwrap();
+    let mut revisit = request("headless", "again");
+    revisit.interactive = Some(true);
+    let revisit_receipt = runtime.run_agent(revisit).await.unwrap();
+    let revisit_control = calls.recv().await.unwrap();
+    assert!(!revisit_control.input.agent_context.interactive);
+    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
+    revisit_control.complete();
+    handle.wait(revisit_receipt.submission_id).await.unwrap();
+
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
@@ -440,7 +495,7 @@ async fn loop_interrupting_is_a_read_time_observation_without_publishing() {
         !updates.has_changed().unwrap(),
         "a loop-side observation must not publish to the watch"
     );
-    let published = updates.borrow().clone();
+    let published = *updates.borrow();
     assert_eq!(published.agent_status, AgentStatus::Running);
     assert_eq!(
         published.loop_status,
@@ -481,7 +536,7 @@ async fn status_reads_sample_the_loop_without_publishing() {
     );
     assert_eq!(observed.agent_state.loop_status, LoopStatus::Interrupting);
     // 已发布快照不承载 Loop 观测。
-    let published = updates.borrow().clone();
+    let published = *updates.borrow();
     assert_eq!(published.loop_status, LoopStatus::Running);
 
     driver.complete();
@@ -848,7 +903,7 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     .expect("loop must be bound");
 
     let mut cursor = 0;
-    let mut take = |cursor: &mut usize| {
+    let take = |cursor: &mut usize| {
         let all = seen.lock().unwrap();
         let names: Vec<&str> = all[*cursor..].iter().map(|(name, _)| *name).collect();
         *cursor = all.len();
@@ -880,10 +935,12 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
 
     handle.dispose().await.unwrap();
     assert_eq!(take(&mut cursor), ["agent/disposing", "agent/disposed"]);
-    let all = seen.lock().unwrap();
-    let (_, disposed) = all.last().unwrap();
-    assert_eq!(disposed.agent_state.agent_status, AgentStatus::Disposed);
-    assert_eq!(disposed.identity.session_id.as_str(), "s");
+    {
+        let all = seen.lock().unwrap();
+        let (_, disposed) = all.last().unwrap();
+        assert_eq!(disposed.agent_state.agent_status, AgentStatus::Disposed);
+        assert_eq!(disposed.identity.session_id.as_str(), "s");
+    }
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
@@ -957,4 +1014,198 @@ async fn session_events_are_emitted_through_ctx() {
     assert_eq!(recorded[2].1.as_deref(), Some("s"));
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 插队输入在 Run 结束后：第一条转入排队队列触发下一轮 Run，其余留在 steer 队列。
+#[tokio::test]
+async fn leftover_steer_input_starts_the_next_run() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let first = runtime.run_agent(request("s", "first")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+
+    let steered = runtime.run_agent(request("s", "steer")).await.unwrap();
+    assert_eq!(steered.disposition, RunDisposition::Queued { position: 1 });
+    let mut followup = request("s", "queued");
+    followup.steer = Some(false);
+    let queued = runtime.run_agent(followup).await.unwrap();
+    assert_eq!(queued.disposition, RunDisposition::Queued { position: 1 });
+
+    control.complete();
+    handle.wait(first.submission_id).await.unwrap();
+
+    // 第一条插队输入按受理顺序排到已有排队输入之前，作为下一轮 Run 的输入。
+    let next = calls.recv().await.unwrap();
+    assert_eq!(next.input.prompt.text, "steer");
+    next.complete();
+    handle.wait(steered.submission_id).await.unwrap();
+
+    // 之后才是真正排队的输入；插队队列此时已经清空。
+    let tail = calls.recv().await.unwrap();
+    assert_eq!(tail.input.prompt.text, "queued");
+    tail.complete();
+    handle.wait(queued.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 两条队列容量各自独立：插队队列满不影响排队输入。
+#[tokio::test]
+async fn steer_and_followup_queues_have_independent_capacity() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(
+        &test_context,
+        RuntimeConfig {
+            max_pending_inputs: 1,
+            ..Default::default()
+        },
+    );
+    runtime.run_agent(request("s", "first")).await.unwrap();
+    let control = calls.recv().await.unwrap();
+
+    let steered = runtime.run_agent(request("s", "steer")).await.unwrap();
+    assert_eq!(steered.disposition, RunDisposition::Queued { position: 1 });
+    assert_eq!(
+        runtime
+            .run_agent(request("s", "steer again"))
+            .await
+            .unwrap_err(),
+        AgentError::QueueFull
+    );
+    // 插队队列已满不占用排队队列的容量。
+    let mut followup = request("s", "queued");
+    followup.steer = Some(false);
+    let queued = runtime.run_agent(followup).await.unwrap();
+    assert_eq!(queued.disposition, RunDisposition::Queued { position: 1 });
+
+    control.complete();
+    // 残留插队输入转入排队队列后，与已有排队输入按受理顺序执行。
+    let next = calls.recv().await.unwrap();
+    assert_eq!(next.input.prompt.text, "steer");
+    next.complete();
+    let tail = calls.recv().await.unwrap();
+    assert_eq!(tail.input.prompt.text, "queued");
+    tail.complete();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 第一轮模型流先停住，让插队输入在下一轮上下文装配之前入队。
+fn gated_tool_model(
+    entered: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    requests: Arc<Mutex<Vec<Vec<model_access_contracts::inference::AdapterMessage>>>>,
+) -> impl model_access_contracts::inference::LlmRuntimeApi {
+    TestModel(move |_| {
+        let entered = Arc::clone(&entered);
+        let release = Arc::clone(&release);
+        let requests = Arc::clone(&requests);
+        Ok(prepared(move |call| {
+            let index = {
+                let mut requests = requests.lock().unwrap();
+                requests.push(call.messages.clone());
+                requests.len()
+            };
+            if index > 1 {
+                return futures_util::stream::iter([final_answer()]).boxed();
+            }
+            futures_util::stream::once(async move {
+                entered.notify_one();
+                release.notified().await;
+                tool_call_answer()
+            })
+            .flat_map(futures_util::stream::iter)
+            .boxed()
+        }))
+    })
+}
+
+/// 上下文装配阶段通过附件收集 waterfall 一次性注入插队输入，并写入会话。
+#[tokio::test]
+async fn steer_input_is_injected_into_the_next_turn() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+    // 上下文插件的轮次开始收集：dispatch waterfall 并把插队输入写成会话消息。
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("steer-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("steer-session", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first model request must start");
+    // 第一轮模型请求进行中：插队输入不排队等待 Run 结束。
+    let steered = runtime
+        .api
+        .run_agent(request("steer-session", "steer now"))
+        .await
+        .unwrap();
+    assert_eq!(steered.disposition, RunDisposition::Queued { position: 1 });
+    release.notify_one();
+
+    let report = runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(run) = &report.outcome else {
+        panic!("expected an executed run: {report:?}");
+    };
+    assert_eq!(run.outcome, LoopOutcome::Completed);
+    assert_eq!(run.turn_count, 2, "the tool call opens a second turn");
+
+    // 第二轮请求把插队输入作为最新的用户消息。
+    {
+        let requests = requests.lock().unwrap();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            requests[1].last().unwrap().content,
+            model_access_contracts::inference::MessageContent::Text("steer now".into())
+        );
+    }
+    // 插队输入同时写入会话，transcript 保持完整。
+    let appended = sessions.appended();
+    assert!(
+        appended.iter().any(|message| {
+            message.role == context_management_contracts::session::MessageRole::User
+                && matches!(
+                    message.content.as_slice(),
+                    [context_management_contracts::session::MessageBlock::Text(text)]
+                        if text == "steer now"
+                )
+        }),
+        "the steer input must be persisted: {appended:?}"
+    );
+    // 插队输入没有独立的 Run，终态借用消费它的这次 Run 的报告。
+    let steer_report = runtime
+        .api
+        .wait_submission(&session, &steered.submission_id)
+        .await
+        .unwrap();
+    assert_eq!(steer_report.run_id.as_ref(), Some(&run.run_id));
+    assert!(matches!(
+        steer_report.outcome,
+        SubmissionOutcome::Executed(_)
+    ));
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

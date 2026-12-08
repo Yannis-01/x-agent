@@ -9,7 +9,7 @@ mod profile_changes;
 mod profile_plugins;
 mod publication;
 pub mod settings;
-pub use plugin::SettingsPlugin;
+pub use plugin::{SettingsPlugin, UserGlobalSettings};
 
 pub use configuration_and_feature_flags_contracts::config::*;
 pub use manager::{ConfigManager, ConfigProposal, resolve_platform_login_policy};

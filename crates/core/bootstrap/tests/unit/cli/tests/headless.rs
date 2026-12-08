@@ -20,6 +20,11 @@ fn headless_options_use_session_and_run_fields() {
     assert_eq!(session.agent.as_deref(), Some("reviewer"));
     assert_eq!(session.model.as_deref(), Some("acme/llm-x"));
     assert_eq!(session.permission_mode, Some(PermissionMode::Plan));
+    // 权限模式同时写进随 session/created 转交的请求参数，键名与 HTTP 请求体一致。
+    assert_eq!(
+        session.params.get("permissionMode"),
+        Some(&serde_json::json!("plan"))
+    );
 
     let options = agent_options(&request, "session");
     assert_eq!(options.agent_type, "reviewer");
@@ -31,4 +36,25 @@ fn headless_options_use_session_and_run_fields() {
     assert_eq!(policy.allow, Some(vec!["Read".into()]));
     assert_eq!(policy.deny, vec!["Bash".to_owned()]);
     assert!(options.extras.is_empty());
+}
+
+/// 一次性的 CLI 运行按非交互式声明，随运行请求交给运行时。
+#[test]
+fn headless_submission_is_declared_non_interactive() {
+    let submission = submission(&request(), "session".into());
+    assert_eq!(submission.interactive, Some(false));
+    assert_eq!(submission.session_id.as_str(), "session");
+    assert_eq!(submission.prompt.text, "hello");
+}
+
+/// SDV for a print request without a permission mode.
+/// # Brief
+/// No permissionMode is forwarded with the session creation parameters.
+#[test]
+fn headless_without_permission_mode_forwards_no_parameter() {
+    let session = session_params(&HeadlessRequest {
+        permission_mode: None,
+        ..request()
+    });
+    assert!(session.params.is_empty());
 }

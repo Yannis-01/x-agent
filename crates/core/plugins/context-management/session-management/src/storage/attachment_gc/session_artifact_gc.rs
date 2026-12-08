@@ -9,6 +9,9 @@ use sha2::{Digest, Sha256};
 
 const MAX_BATCH: usize = 32;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
 struct ArtifactClaim {
     id: String,
     digest: String,
@@ -18,13 +21,22 @@ struct ArtifactClaim {
 impl SqliteStore {
     /// 仅由持有实例锁且无活动清理批次的服务调用。
     pub fn recover_session_artifact_gc(&self) -> StorageResult<()> {
-        self.with_transaction(|tx| {
-            tx.execute(
+        let reset = self.with_transaction(|tx| {
+            let reset = tx.execute(
                 "UPDATE session_artifact_gc_jobs SET state='Pending' WHERE state='Claimed'",
                 [],
             )?;
-            Ok(())
-        })
+            Ok(reset)
+        })?;
+        if reset > 0 {
+            // 事务已结束，只记录受影响行数。
+            tracing::info!(
+                target: LOG_TARGET,
+                attachment_gc_jobs = reset,
+                "session_artifact_gc_claims_reset_from_interrupted_batch"
+            );
+        }
+        Ok(())
     }
 
     pub fn sweep_session_artifact_gc(

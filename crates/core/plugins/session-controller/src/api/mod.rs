@@ -1,9 +1,10 @@
-//! 入站接口：会话的增删查读（[`session`]），以及 `prompt_async`、`abort` 与 `status`；公共部分
+//! 入站接口：会话的创建（[`session`]）与更新（[`session_update`]），以及 `prompt_async`、`abort` 与 `status`；公共部分
 //! 是代次依赖与错误响应。
 
 pub mod abort;
 pub mod prompt_async;
 pub mod session;
+pub mod session_update;
 pub mod status;
 
 use agent_runtime_contracts::execution_and_scheduling::AgentError;

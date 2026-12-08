@@ -107,7 +107,6 @@ impl Running {
             ready,
             config_dir,
             logger,
-            health::Scenario::Local,
         )));
     }
 
@@ -289,7 +288,12 @@ pub(super) async fn start_until(
         .ok_or_else(|| io::Error::other("Missing child stderr"))?;
     let tail = Arc::new(Mutex::new(VecDeque::new()));
     let ready_flag = Arc::new(AtomicBool::new(false));
-    let stderr_task = tokio::spawn(drain_stderr(stderr, tail.clone(), ready_flag.clone()));
+    let stderr_task = tokio::spawn(drain_stderr(
+        stderr,
+        tail.clone(),
+        ready_flag.clone(),
+        options.forwards_stderr(),
+    ));
     let mut running = Running {
         child: Arc::new(tokio::sync::Mutex::new(managed)),
         monitor: None,
@@ -488,16 +492,50 @@ pub fn resolve_bundled_runtime(options: &ServerOptions) -> Result<PathBuf, Launc
     {
         return absolute_binary(path);
     }
-    let name = bundled_runtime_name();
-    for directory in configured_runtime_dirs().chain(std::iter::once(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("bin"),
-    )) {
-        let candidate = directory.join(name);
-        if candidate.is_file() {
+    let installed_bin = env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned));
+    for directory in configured_runtime_dirs()
+        .chain(installed_bin)
+        .chain(std::iter::once(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("bin"),
+        ))
+    {
+        if let Some(candidate) = installed_runtime(&directory) {
             return absolute_binary(candidate);
         }
     }
     Err(LaunchError::BinaryNotFound)
+}
+
+/// Old product bundles can have a separate launcher named codeagent next to the actual Core.
+pub(crate) fn installed_runtime(directory: &Path) -> Option<PathBuf> {
+    let suffix = env::consts::EXE_SUFFIX;
+    [
+        format!("codeagent-core{suffix}"),
+        bundled_runtime_name().to_owned(),
+        format!("codeagent{suffix}"),
+    ]
+    .into_iter()
+    .map(|name| directory.join(name))
+    .find(|candidate| {
+        if !candidate.is_file() {
+            return false;
+        }
+        #[cfg(unix)]
+        {
+            use std::{ffi::CString, os::unix::ffi::OsStrExt};
+            let Ok(path) = CString::new(candidate.as_os_str().as_bytes()) else {
+                return false;
+            };
+            // The path is NUL-terminated. Check access with the credentials used by spawn.
+            unsafe {
+                libc::faccessat(libc::AT_FDCWD, path.as_ptr(), libc::X_OK, libc::AT_EACCESS) == 0
+            }
+        }
+        #[cfg(not(unix))]
+        true
+    })
 }
 
 pub(crate) fn configured_runtime_dirs() -> impl Iterator<Item = PathBuf> {
@@ -574,8 +612,13 @@ fn absolute_binary(path: PathBuf) -> Result<PathBuf, LaunchError> {
     absolute.map_err(|_| LaunchError::InvalidBinary(path))
 }
 
-async fn drain_stderr(mut stderr: ChildStderr, tail: StderrTail, ready: Arc<AtomicBool>) {
-    let mut output = tokio::io::stderr();
+async fn drain_stderr(
+    mut stderr: ChildStderr,
+    tail: StderrTail,
+    ready: Arc<AtomicBool>,
+    forward_stderr: bool,
+) {
+    let mut output = forward_stderr.then(tokio::io::stderr);
     let mut buffer = [0; 4096];
     let mut line = Vec::new();
     while let Ok(size @ 1..) = stderr.read(&mut buffer).await {
@@ -585,6 +628,9 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: StderrTail, ready: Arc<Atom
             tail.drain(..overflow);
             tail.extend(data);
         }
+        let Some(output) = output.as_mut() else {
+            continue;
+        };
         if ready.load(Ordering::Acquire) {
             if let Some(notification) = line.strip_prefix(KERNEL_PREFIX) {
                 let _ = output.write_all(notification).await;
@@ -603,7 +649,8 @@ async fn drain_stderr(mut stderr: ChildStderr, tail: StderrTail, ready: Arc<Atom
             }
         }
     }
-    if let Some(notification) = line.strip_prefix(KERNEL_PREFIX) {
+    if let (Some(output), Some(notification)) = (output.as_mut(), line.strip_prefix(KERNEL_PREFIX))
+    {
         let _ = output.write_all(notification).await;
     }
 }
@@ -625,3 +672,7 @@ fn stderr_tail(tail: &StderrTail) -> String {
         .map_or(0, |(index, _)| index);
     text[first..].to_owned()
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/launcher/installed_runtime.rs"]
+mod installed_runtime_tests;

@@ -16,11 +16,7 @@ from release_assets import (
 )
 
 ROOT = Path(__file__).resolve().parents[1]
-TARGET_PACKAGES = {
-    "codeagent-server": "codeagent-core",
-    "codeagent-client": "core-sdk",
-    "codeagent-tui": "agent-client-tui",
-}
+TARGET_PACKAGES = {"codeagent": "codeagent-core"}
 
 UPDATE_TOOL_PACKAGES = {
     name: "codeagent-plugin-updates-and-operations"
@@ -80,7 +76,9 @@ def cargo_artifacts(messages, targets=TARGET_PACKAGES):
 
 
 def build_executables(target, roots, revision, build_time, offline, with_update_tools, *, version, target_root=None):
-    targets = TARGET_PACKAGES | UPDATE_TOOL_PACKAGES if with_update_tools else TARGET_PACKAGES
+    targets = TARGET_PACKAGES
+    if with_update_tools:
+        targets = targets | UPDATE_TOOL_PACKAGES
     binaries = compile_binaries(ROOT, target, targets, offline, release_environment(roots, revision, build_time, version),
                                 target_root / "cargo" if target_root is not None else None, toolchain="stable")
     suffix = ".exe" if target.endswith("-windows-msvc") else ""
@@ -187,7 +185,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
             assets = {**source_assets(allow_dirty), **binaries,
                       "config/plugin-trust-roots.json": roots, "config/default.yaml": b"{}\n"}
         else:
-            launcher = compile_binaries(ROOT, target, {"codeagent": "codeagent-core"}, offline,
+            core = compile_binaries(ROOT, target, TARGET_PACKAGES, offline,
                                         release_environment(roots, revision, build_time, version),
                                         target_root / "cargo", toolchain="stable")
             tui_environment = dict(os.environ)
@@ -195,7 +193,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
             tui = compile_binaries(tui_workspace, target, {"codeagent-tui": "codeagent-tui"}, offline,
                                    tui_environment, target_root / "tui-cargo")
             entry, body = tui_executable_names(target)
-            assets = {entry: launcher["codeagent"], body: tui["codeagent-tui"]}
+            assets = {entry: core["codeagent"], body: tui["codeagent-tui"]}
         current_revision, current_status = source_state()
         if current_revision != revision or (current_status and not allow_dirty):
             raise ReleaseError("Git status changed during native compilation")
@@ -207,6 +205,7 @@ def build(output, roots_path, offline=False, allow_dirty=False, with_update_tool
                 raise ReleaseError("CodeAgentTUI changed during native compilation")
             metadata[TUI_REVISION] = tui_state[0]
             metadata["source_dirty"] |= bool(tui_state[1] or current_tui_status)
-        package(output, assets, metadata, build_time=build_time, expires_at=expires_at)
+        package(output, assets, metadata, build_time=build_time, expires_at=expires_at,
+                format_version=1 if tui_state is not None else 2)
     finally:
         private.cleanup()

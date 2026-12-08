@@ -18,7 +18,7 @@ function Build-Core {
         [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
         & cargo @CargoArguments | ForEach-Object {
             $event = $_ | ConvertFrom-Json
-            if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq 'codeagent-core' -and $event.executable) {
+            if ($event.reason -eq 'compiler-artifact' -and $event.target.name -eq 'codeagent' -and $event.executable) {
                 $binary = $event.executable
             } elseif ($event.reason -eq 'compiler-message' -and $event.message.rendered) {
                 [Console]::Error.Write($event.message.rendered)
@@ -29,7 +29,7 @@ function Build-Core {
         [Console]::OutputEncoding = $previousEncoding
     }
     if ($buildExit -eq 0 -and -not $binary) {
-        throw 'Cargo did not report the codeagent-core executable.'
+        throw 'Cargo did not report the codeagent executable.'
     }
     return @{ ExitCode = $buildExit; Executable = $binary }
 }
@@ -38,7 +38,7 @@ try {
     if ($Mode -eq 'cli-build') {
         Push-Location $projectRoot
         try {
-            $cargoArguments = @('build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent-core', '--message-format=json')
+            $cargoArguments = @('build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent', '--message-format=json')
             if (-not $env:CARGO_TARGET_DIR) {
                 $cargoArguments += @('--target-dir', (Join-Path $projectRoot 'target/product-cli'))
             }
@@ -106,7 +106,7 @@ try {
         $cargoArguments = @(
             '--config', "source.crates-io.replace-with='rsproxy'",
             '--config', "source.rsproxy.registry='sparse+https://rsproxy.cn/index/'",
-            'build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent-core', '--message-format=json'
+            'build', '--locked', '-p', 'codeagent-core', '--bin', 'codeagent', '--message-format=json'
         )
         if ($Mode -ne 'online') {
             $cargoArguments += '--offline'
@@ -123,7 +123,6 @@ try {
         }
 
         Write-Host 'Starting local server. Stop with Ctrl+C.'
-        Write-Host 'Web UI: http://127.0.0.1:8765/ui'
         Write-Host 'Use ./dev token in another terminal to display the saved access token.'
         & $build.Executable `
             --data-dir (Join-Path $env:LOCALAPPDATA 'CodeAgentCore') `

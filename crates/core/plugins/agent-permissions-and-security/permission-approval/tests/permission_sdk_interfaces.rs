@@ -1,9 +1,6 @@
 //! 权限与审批两个插件对外接口的测试：入参、出参和错误码与 SDK HTTP 接口规格一致。
 pub mod support;
-use codeagent_plugin_configuration_and_feature_flags::{
-    SettingsPlugin,
-    settings::{SettingsEngine, SettingsPaths},
-};
+use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use codeagent_plugin_permission::contracts::permission::{
     ListAvailablePermissionModes, ManageSessionPermissionMode, PermissionError, PermissionFuture,
 };
@@ -15,15 +12,13 @@ use codeagent_plugin_permission::permission_evaluate::config::ReadSessionDirecto
 use codeagent_plugin_permission::{PermissionConfig, PermissionEvaluatePlugin};
 use codeagent_plugin_permission_approval::contracts::permission_approval::*;
 use codeagent_plugin_permission_approval::{ApprovalConfig, PermissionApprovalPlugin};
-use configuration_and_feature_flags_contracts::settings::{
-    ConfigRead, ConfigSource, SettingsEdit, SettingsValue, WorkspaceBinding, WritableSource,
-    WriteFields,
-};
+use configuration_and_feature_flags_contracts::settings::WritableSource;
 use cordis_plugin_sdk::{Context, FiberHandle, PreparedPlugin};
 use serde_json::json;
 use std::{path::PathBuf, sync::Arc};
 use support::permission_approval::{TestManager, request};
 use support::permission_evaluate::{evaluate_request, request as tool_call, runtime};
+use support::settings::{set_field, write_user_settings};
 
 /// 固定返回某个工作目录的会话目录查询，用来模拟不同会话在不同项目里。
 struct FixedSessionDirectories(Vec<(&'static str, PathBuf)>);
@@ -50,17 +45,6 @@ fn temp_dir(name: &str) -> PathBuf {
     ));
     let _ = std::fs::create_dir_all(&dir);
     dir
-}
-
-fn settings_engine(root: &std::path::Path, body: &str) -> Arc<SettingsEngine> {
-    let user_dir = root.join("user");
-    std::fs::create_dir_all(&user_dir).unwrap();
-    std::fs::write(user_dir.join("settings.json"), body).unwrap();
-    Arc::new(SettingsEngine::new(SettingsPaths {
-        home_dir: root.to_path_buf(),
-        user_dir,
-        additional_dir: None,
-    }))
 }
 
 /// 创建一条带工具信息的询问，字段与工具运行时发来的询问一致。
@@ -228,14 +212,14 @@ async fn sdv_sdk_reply_matches_spec() {
 }
 
 async fn mount_permission_with_sessions(
-    engine: Arc<SettingsEngine>,
+    paths: SettingsPaths,
     directories: Vec<(&'static str, PathBuf)>,
     default_directory: PathBuf,
 ) -> (cordis_plugin_sdk::Runtime, FiberHandle, FiberHandle) {
     let rt = runtime();
     let root = rt.context();
     let settings = root
-        .spawn(PreparedPlugin::prepare(SettingsPlugin, engine).unwrap())
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
         .await
         .unwrap();
     let config = PermissionConfig {
@@ -269,9 +253,9 @@ async fn sdv_global_and_project_settings_changes() {
     let project_b = root_dir.join("b");
     std::fs::create_dir_all(&project_a).unwrap();
     std::fs::create_dir_all(&project_b).unwrap();
-    let engine = settings_engine(&root_dir, r#"{"permissions":{}}"#);
+    let paths = write_user_settings(&root_dir, r#"{"permissions":{}}"#);
     let (rt, settings, permission) = mount_permission_with_sessions(
-        engine.clone(),
+        paths,
         vec![("a", project_a.clone()), ("b", project_b.clone())],
         project_a.clone(),
     )
@@ -298,8 +282,8 @@ async fn sdv_global_and_project_settings_changes() {
     assert!(!is_denied(decide("b", "global-tool").await));
 
     // 用户配置属于全局来源：两个项目的会话都要生效。
-    write_settings(
-        &engine,
+    set_field(
+        &root,
         &root_dir,
         WritableSource::User,
         "permissions.deny",
@@ -319,8 +303,8 @@ async fn sdv_global_and_project_settings_changes() {
     assert!(both, "user settings should apply to every project");
 
     // 项目配置只对该项目的会话生效。
-    write_settings(
-        &engine,
+    set_field(
+        &root,
         &project_b,
         WritableSource::Project,
         "permissions.deny",
@@ -342,46 +326,6 @@ async fn sdv_global_and_project_settings_changes() {
     permission.dispose().await.unwrap();
     settings.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&root_dir);
-}
-
-async fn write_settings(
-    engine: &SettingsEngine,
-    root: &std::path::Path,
-    source: WritableSource,
-    path: &str,
-    value: serde_json::Value,
-) {
-    let workspace = engine
-        .bind_workspace(WorkspaceBinding {
-            root: root.to_path_buf(),
-            directory: root.to_path_buf(),
-            enabled_sources: None,
-            flag_document: None,
-        })
-        .unwrap();
-    let layer = match source {
-        WritableSource::User => ConfigSource::User,
-        WritableSource::Project => ConfigSource::Project,
-        WritableSource::Local => ConfigSource::Local,
-        WritableSource::UserLocal => ConfigSource::UserLocal,
-    };
-    let ConfigRead::Layer(view) = engine.read_config(&workspace, Some(layer)).await.unwrap() else {
-        panic!("expected a settings layer");
-    };
-    engine
-        .write_fields(
-            &workspace,
-            WriteFields::edits(
-                source,
-                view.layer.hash.unwrap(),
-                vec![SettingsEdit::Set {
-                    path: path.to_owned(),
-                    value: SettingsValue::from(value),
-                }],
-            ),
-        )
-        .await
-        .unwrap();
 }
 
 async fn list_modes(
@@ -415,12 +359,12 @@ async fn list_modes(
 #[tokio::test]
 async fn sdv_sdk_modes_and_session_mode_by_session_id() {
     let root_dir = temp_dir("modes");
-    let engine = settings_engine(
+    let paths = write_user_settings(
         &root_dir,
         r#"{"permissions":{"disableBypassPermissionsMode":true}}"#,
     );
     let (rt, settings, permission) =
-        mount_permission_with_sessions(engine, vec![], root_dir.clone()).await;
+        mount_permission_with_sessions(paths, vec![], root_dir.clone()).await;
     let root = rt.context();
     // 三个参数都不传时只返回 default。
     assert_eq!(
@@ -439,16 +383,14 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
 
     // 查询可用模式不会为会话建立权限记录；查询会话权限模式会建立记录并返回默认模式。
     let service = root.get::<SessionPermissionModeService>().unwrap();
-    let session = codeagent_plugin_permission::contracts::permission::EvaluationScope {
-        subject: "*".to_owned(),
-        workspace: None,
-        session: "s".to_owned(),
-    };
-    let mode = |scope: codeagent_plugin_permission::contracts::permission::EvaluationScope| {
+    let session = "s".to_owned();
+    let mode = |session: String| {
         let service = service.clone();
         async move {
             service
-                .call_async(move |s, _| async move { s.get_session_permission_mode(scope).await })
+                .call_async(move |s, _| async move {
+                    s.get_session_permission_mode(session).await
+                })
                 .await
                 .map_err(|_| {
                     PermissionError::StoreFailure("session mode service is unavailable".into())
@@ -522,9 +464,9 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
 #[tokio::test]
 async fn sdv_sdk_rule_editing_error_codes() {
     let root_dir = temp_dir("codes");
-    let engine = settings_engine(&root_dir, r#"{"permissions":{}}"#);
+    let paths = write_user_settings(&root_dir, r#"{"permissions":{}}"#);
     let (rt, settings, permission) =
-        mount_permission_with_sessions(engine, vec![], root_dir.clone()).await;
+        mount_permission_with_sessions(paths, vec![], root_dir.clone()).await;
     let root = rt.context();
     let edit =
         |request: codeagent_plugin_permission::contracts::permission_rules::AddPermissionRuleRequest| {

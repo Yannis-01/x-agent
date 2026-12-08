@@ -3,3 +3,4 @@
 /.ci/mr-cargo-bin/cargo text eol=lf
 /dev text eol=lf
 *.toml text eol=lf
+/.githooks/commit-msg text eol=lf

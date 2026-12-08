@@ -5,9 +5,7 @@ use context_management_contracts::session::{Message, MessageId, MessageRevision}
 /// 一次消息视图编辑。`start`/`end` 是含首尾的下标区间；`Insert { at }` 表示插入到下标 `at`
 /// 之前，`at == len` 即追加。
 ///
-/// 编辑点之后的消息会被重写到转录链的新节点上，因此 `Replace`/`Insert`/`Delete` 以 `rewritten`
-/// 记录它们的新 uuid：编辑完成后视图的**最后 `rewritten.len()` 条**消息依次采用这些 uuid，
-/// 快照重放由此与转录链保持一致。
+/// 视图编辑只改变顺序与成员，不改消息自身的 `uuid`（v2 起消息 uuid 稳定）。
 #[derive(Clone)]
 pub(crate) enum Op {
     Append(Vec<Message>),
@@ -15,17 +13,14 @@ pub(crate) enum Op {
         start: usize,
         end: usize,
         with: Vec<Message>,
-        rewritten: Vec<String>,
     },
     Insert {
         at: usize,
         messages: Vec<Message>,
-        rewritten: Vec<String>,
     },
     Delete {
         start: usize,
         end: usize,
-        rewritten: Vec<String>,
     },
     Rewind {
         keep: usize,
@@ -59,6 +54,14 @@ impl MessageLog {
         self.view.iter().position(|message| &message.id == id)
     }
 
+    /// 消息在当前视图里最后一次出现的下标；视图里没有该消息时为 `None`。
+    ///
+    /// 一次模型回复的每个内容块各写入一条消息、共用同一个消息标识，所以同一条消息在视图里
+    /// 可能是连续的多行。按标识定位一整条消息时，起点取 [`Self::position`]、终点取这里。
+    pub fn last_position(&self, id: &MessageId) -> Option<usize> {
+        self.view.iter().rposition(|message| &message.id == id)
+    }
+
     /// 应用一次操作并返回新修订号。调用方须先用 [`Self::position`] 校验下标。
     ///
     /// # Panics
@@ -68,43 +71,20 @@ impl MessageLog {
     pub fn apply(&mut self, op: Op) -> u64 {
         match &op {
             Op::Append(messages) => self.view.extend(messages.iter().cloned()),
-            Op::Replace {
-                start,
-                end,
-                with,
-                rewritten,
-            } => {
+            Op::Replace { start, end, with } => {
                 self.view.splice(*start..=*end, with.iter().cloned());
-                self.rewrite_tail(rewritten);
             }
-            Op::Insert {
-                at,
-                messages,
-                rewritten,
-            } => {
+            Op::Insert { at, messages } => {
                 self.view.splice(*at..*at, messages.iter().cloned());
-                self.rewrite_tail(rewritten);
             }
-            Op::Delete {
-                start,
-                end,
-                rewritten,
-            } => {
+            Op::Delete { start, end } => {
                 self.view.drain(*start..=*end);
-                self.rewrite_tail(rewritten);
             }
             Op::Rewind { keep } => self.view.truncate(*keep),
         }
         self.revision += 1;
         self.ops.push((self.revision, op));
         self.revision
-    }
-
-    /// 把视图最后 `uuids.len()` 条消息的 uuid 换成 `uuids` 里的值（按顺序对应）。
-    fn rewrite_tail(&mut self, uuids: &[String]) {
-        for (message, uuid) in self.view.iter_mut().rev().zip(uuids.iter().rev()) {
-            message.uuid = uuid.clone();
-        }
     }
 
     /// 指定修订处的消息快照；`revision` 超过当前修订时为 `None`。

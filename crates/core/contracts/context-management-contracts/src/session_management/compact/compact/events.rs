@@ -22,26 +22,13 @@ pub struct PreCompactPayload {
     pub query_source: QuerySource,
 }
 
-/// 压缩 hook 可选择的引擎执行范围。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum CompactHookStrategy {
-    Full,
-    Partial,
-}
-
-/// 这些消息保留在压缩后的视图中。消息 ID 在本次压缩的输入修订中解析。
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct CompactKeepConfig {
-    pub message_ids: Vec<MessageId>,
-}
-
 /// `pre/compact` 的决策。
 #[derive(Clone, Debug)]
 pub struct PreCompactDecision {
     pub action: DecisionAction,
     pub custom_instructions_override: Option<String>,
-    pub strategy_override: Option<CompactHookStrategy>,
-    pub additional_keep_config: Option<CompactKeepConfig>,
+    /// 直接作为压缩结果使用的内容：给出后不再调用压缩引擎。
+    pub provided_result: Option<CompactionResult>,
 }
 
 /// `post/compact` 的载荷。引擎返回候选后、校验及提交前，经 `waterfall` 分发。
@@ -59,9 +46,8 @@ pub struct PostCompactPayload {
 #[derive(Clone, Debug)]
 pub struct PostCompactDecision {
     pub action: DecisionAction,
-    pub custom_instructions_override: Option<String>,
-    pub strategy_override: Option<CompactHookStrategy>,
-    pub additional_keep_config: Option<CompactKeepConfig>,
+    /// 替换候选结果：给出后用这份结果落库。
+    pub result_override: Option<CompactionResult>,
 }
 
 /// 压缩终态通知里的清理原因。
@@ -143,6 +129,11 @@ pub struct CompactionEnded {
     pub operation_id: OperationId,
     pub message_id: Option<MessageId>,
     pub reason: CompactionEndReason,
+    /// 触发来源：wire 的 `session.next.compaction.ended.reason` 只有 `auto` / `manual`，
+    /// 由它决定（`auto` 与 `reactive` 都归 `auto`）。
+    pub trigger: CompactTrigger,
+    /// 第 12 节近期交互轨迹正文：wire 的 `recent` 字段，没有轨迹时为空串。
+    pub recent: Option<String>,
     pub error: Option<String>,
     pub pre_tokens: Option<u64>,
     pub post_tokens: Option<u64>,
@@ -161,6 +152,8 @@ pub struct SessionCompacted {
     pub session_id: SessionId,
     pub operation_id: OperationId,
     pub revision: MessageRevision,
+    /// 触发来源：wire 的 `session.compacted.trigger`。
+    pub trigger: CompactTrigger,
 }
 
 /// `compact_boundary` 的 SSE 载荷，边界写入后使用 `emit`。
@@ -168,6 +161,14 @@ pub struct SessionCompacted {
 pub struct CompactBoundary {
     pub session_id: SessionId,
     pub operation_id: OperationId,
+    /// 触发来源（`auto` / `manual`）。
+    pub trigger: CompactTrigger,
+    /// 压缩前的上下文 token 数。
+    pub pre_tokens: u64,
+    /// 本次被压缩的消息条数。
+    pub messages_summarized: u32,
+    /// 压缩边界之后是否仍保留了未压缩的消息段。
+    pub preserved_segment: bool,
 }
 
 pub type OnPreCompact = fn(PreCompactPayload) -> PreCompactDecision;

@@ -17,6 +17,18 @@ use std::{fs, path::Path, sync::Arc, time::Duration};
 use tempfile::TempDir;
 use tokio::runtime::Handle;
 
+/// 技能使用记录写进用户主目录下的全局状态文件。测试把主目录指向一个临时
+/// 目录，不改动真实的文件。
+fn isolate_usage_dir() {
+    static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
+    // SAFETY: these tests all set the same value.
+    unsafe {
+        std::env::set_var("USERPROFILE", directory.path());
+        std::env::set_var("HOME", directory.path());
+    }
+}
+
 fn write_command(root: &Path, relative: &str, body: &str) {
     let path = root.join(relative);
     fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -29,6 +41,7 @@ fn write_command(root: &Path, relative: &str, body: &str) {
 
 fn slash_context() -> SlashCommandContext<'static> {
     SlashCommandContext {
+        directory: None,
         session_id: Some("session-1"),
         cancellation: CancellationToken::default(),
     }
@@ -42,6 +55,7 @@ fn sorted_names(registry: &SlashCommandRegistryService) -> Vec<String> {
 
 #[test]
 fn a_project_root_that_does_not_exist_disables_only_project_level_commands() {
+    isolate_usage_dir();
     // When the current directory cannot be resolved, bootstrap configures the
     // command catalogue without a project root. That must degrade to "no
     // project commands" rather than to an error, so user-level commands and
@@ -82,6 +96,7 @@ fn a_project_root_that_does_not_exist_disables_only_project_level_commands() {
 
 #[tokio::test]
 async fn command_catalog_lists_details_and_loads_namespaced_commands() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_command(user.path(), "review.md", "Review the change.");
@@ -138,6 +153,7 @@ impl CommandProvider for StaticCommandProvider {
             description: "from another provider".into(),
             scope: ExtensionScope::User,
             path: "virtual".into(),
+            fields: Default::default(),
         }])
     }
 
@@ -148,12 +164,14 @@ impl CommandProvider for StaticCommandProvider {
         Ok(CommandDefinition {
             summary: self.list()?.remove(0),
             content: "Virtual body".into(),
+            directory: Default::default(),
         })
     }
 }
 
 #[test]
 fn registry_accepts_and_removes_an_external_provider() {
+    isolate_usage_dir();
     let service = CommandCatalogService::new(CommandCatalog::new());
     let registration = service.register_provider(Arc::new(StaticCommandProvider));
     assert_eq!(service.list().unwrap()[0].name, "virtual");
@@ -167,6 +185,7 @@ fn registry_accepts_and_removes_an_external_provider() {
 
 #[tokio::test]
 async fn project_command_shadows_a_user_command_with_the_same_name() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_command(user.path(), "shared.md", "user body");
@@ -199,6 +218,7 @@ async fn project_command_shadows_a_user_command_with_the_same_name() {
 
 #[tokio::test]
 async fn command_plugin_without_the_slash_registry_still_works() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_command(user.path(), "review.md", "Review the change.");
@@ -265,6 +285,7 @@ async fn mount_with_registry(user: &Path, project: &Path) -> Mounted {
 
 #[tokio::test]
 async fn each_command_is_registered_as_a_slash_command_with_namespace() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_command(user.path(), "review.md", "Review the change.");
@@ -303,6 +324,7 @@ async fn each_command_is_registered_as_a_slash_command_with_namespace() {
 
 #[tokio::test]
 async fn sync_registers_new_and_unregisters_removed_commands() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_command(user.path(), "first.md", "First body.");
@@ -363,6 +385,7 @@ async fn sync_registers_new_and_unregisters_removed_commands() {
 
 #[tokio::test]
 async fn mounted_plugin_runs_the_sync_task() {
+    isolate_usage_dir();
     let user = TempDir::new().unwrap();
     let project = TempDir::new().unwrap();
     write_command(user.path(), "review.md", "Review the change.");

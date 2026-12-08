@@ -1,11 +1,13 @@
 """发行沿革、迁移前缀和跨版本运行协调测试。"""
 
+from io import BytesIO
 import sqlite3
 import sys
 import tempfile
 import unittest
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic
 from unittest.mock import patch
 
 from test_release_assets import PUBLIC, fixture_keys
@@ -17,18 +19,18 @@ from release_compatibility import (  # noqa: E402
 )
 from release_key_transition import KeyTransition, transition_message  # noqa: E402
 from release_compatibility_protocol import compare_contracts  # noqa: E402
-from release_compatibility_runtime import migration_plan, subscribes_to_branch, verify_database  # noqa: E402
+from release_compatibility_runtime import await_event, migration_plan, verify_database  # noqa: E402
 
 
 TARGET = "x86_64-pc-windows-msvc"
 
 
-def assets(label):
+def assets(label, layout=2):
     descriptor = b"fixture descriptor"
     roots = canonical([{"key_id": "fixture", "public_key_hex": PUBLIC}])
     return {
-        **{f"bin/codeagent-{name}.exe": f"{label}-{name}".encode()
-           for name in ("server", "client", "tui")},
+        **({"bin/codeagent.exe": label.encode()} if layout == 2 else
+           {f"bin/codeagent-{name}.exe": f"{label}-{name}".encode() for name in ("server", "client", "tui")}),
         "config/default.yaml": b"{}\n",
         "config/plugin-trust-roots.json": public_roots(roots),
         "migrations/001_base.sql": b"CREATE TABLE fixture (id INTEGER);",
@@ -42,12 +44,12 @@ def assets(label):
 
 
 def signed_archive(root, label, version, revision, private, public, *, dirty=False, bundle=None,
-                   expires_at="2099-12-31T23:59:59Z"):
+                   expires_at="2099-12-31T23:59:59Z", layout=2):
     archive, signature = root / f"{label}.zip", root / f"{label}.sig"
-    package(archive, bundle or assets(label), {
+    package(archive, bundle or assets(label, layout), {
         "target": TARGET, "version": version, "revision": revision, "source_dirty": dirty,
         "rustc": "rustc 1.100.0",
-    }, expires_at=expires_at)
+    }, expires_at=expires_at, format_version=layout)
     sign_archive(archive, private, public, signature)
     return ReleaseInput(archive, signature, public)
 
@@ -142,7 +144,7 @@ class ReleaseCompatibility(unittest.TestCase):
             root = Path(temporary)
             private, public = fixture_keys(root)
             skipped = signed_archive(root, "skipped", "1.1.0", "a" * 40, private, public)
-            official = signed_archive(root, "official", "1.2.0", "b" * 40, private, public, expires_at=None)
+            official = signed_archive(root, "official", "1.2.0", "b" * 40, private, public, expires_at=None, layout=1)
             current = signed_archive(root, "current", "1.3.0", "c" * 40, private, public)
             anchor = sha256(official.archive.read_bytes()).hexdigest()
             relation = {
@@ -387,18 +389,15 @@ class ReleaseCompatibility(unittest.TestCase):
             with self.subTest(incompatible=incompatible), self.assertRaises(ReleaseError):
                 compare_contracts(previous, {**previous, **incompatible}, 2)
 
-    def test_live_envelope_must_identify_the_new_committed_branch(self):
-        event = {
-            "event_type": "BranchCreated", "session_id": "session-a", "event_version": 1,
-            "sequence": 5, "cursor": "session-a:5", "durability": "durable",
-            "event_id": "ev", "payload": {"branch_id": "branch-b"},
-        }
-        self.assertTrue(subscribes_to_branch(event, "session-a", "branch-b", 4))
-        self.assertFalse(subscribes_to_branch(event, "session-a", "branch-b", 5))
-        for values in [{"event_type": "ToolCompleted"}, {"cursor": None}, {"session_id": "session-other"},
-                       {"payload": {"branch_id": "branch-other"}}, {"durability": "transient"}]:
-            with self.subTest(values=values):
-                self.assertFalse(subscribes_to_branch({**event, **values}, "session-a", "branch-b", 4))
+    def test_live_session_event_must_identify_the_created_session(self):
+        def event(session):
+            return b"event: session.created\ndata: " + canonical({
+                "type": "session.created", "properties": {"sessionID": session},
+            }) + b"\n\n"
+        with self.assertRaisesRegex(ReleaseError, "session.created"):
+            await_event(BytesIO(event("other")), monotonic() + 1, "session.created", "candidate")
+        stream = BytesIO(event("other") + event("candidate"))
+        await_event(stream, monotonic() + 1, "session.created", "candidate")
 
 
 if __name__ == "__main__":

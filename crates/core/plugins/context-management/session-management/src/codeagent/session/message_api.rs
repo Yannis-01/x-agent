@@ -46,14 +46,13 @@ use context_management_contracts::session::{
     MessageId, MessageKind, MessageRange, MessageRevision, MessageView, MessageWriteError,
     ReplaceMessageError, RewindMessageError, SessionError,
 };
-use context_management_contracts::transcript::transcript::{
-    AppendReceipt, EntryInput, RevertAnchor, RevertBoundaryInput,
-};
+use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::SessionId;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
-use super::codec::{chain_input, message_entry};
+use super::codec::{message_entry, op_entry};
 use super::message_log::{MessageLog, Op, revision_id, revision_number};
 use super::registry::SessionEntry;
 use super::session::{Session, map_write_error, registry_poisoned_write};
@@ -62,18 +61,17 @@ use super::session::{Session, map_write_error, registry_poisoned_write};
 const LOG_TARGET: &str = "codeagent_session";
 
 /// 一次消息写入算好的内容。
+///
+/// v2 起编辑（替换/插入/删除/回退）只写一条 `op` 条目，因此 `entries` 至多一条；
+/// 追加仍按消息逐条写入。
 struct WritePlan {
     /// 要持久化的条目，按写入顺序。
     entries: Vec<EntryInput>,
     /// 持久化成功后应用到消息日志的操作。
     op: Op,
-    /// 回执用的 uuid：首条写入消息的 uuid。本次不写入消息（回退，或删除到末尾）时为 `None`，
-    /// 回执改取回退边界的 uuid。
+    /// 回执用的 uuid：首条新消息的 uuid；纯编辑（无新消息）时为 `None`，回执取 op 条目的 uuid。
     receipt_uuid: Option<String>,
-    /// 以回退边界开头的写入（替换/插入/删除/回退）的编辑点下标；纯追加为 `None`。
-    edit_point: Option<usize>,
-    /// 本次会写入转录的消息，按写入顺序，不含回退边界。`is_persist == false` 的消息不在其中；
-    /// 失败时用它把已落盘的部分同步进内存视图。
+    /// 本次会写入转录的消息（追加=全部；编辑=op 内联的持久化新消息）；失败时用它对齐内存视图。
     persisted: Vec<Message>,
     /// 写入成功后要发布的 `message/created` 事件载荷，按消息顺序。
     created: Vec<MessageCreatedPayload>,
@@ -101,19 +99,13 @@ fn removed_payload(entry: &SessionEntry, message: &Message) -> MessageRemovedPay
     }
 }
 
-/// 从原写入计划中取出已确认落盘的消息（编辑类计划的首条是回退边界，它不进入消息视图）。
+/// 从原写入计划中取出已确认落盘的消息；v2 的编辑条目只有一条，部分落盘只可能发生在追加。
 fn committed_messages(op: &Op, landed: usize, persisted: &[Message]) -> Vec<Message> {
     match op {
         Op::Append(_) => persisted.iter().take(landed).cloned().collect(),
-        Op::Replace { .. } | Op::Insert { .. } | Op::Delete { .. } => {
-            // 边界占第一条，其后才是消息条目。
-            persisted
-                .iter()
-                .take(landed.saturating_sub(1))
-                .cloned()
-                .collect()
+        Op::Replace { .. } | Op::Insert { .. } | Op::Delete { .. } | Op::Rewind { .. } => {
+            Vec::new()
         }
-        Op::Rewind { .. } => Vec::new(),
     }
 }
 
@@ -221,7 +213,7 @@ impl Session {
             session_id,
             expected_revision,
             RewindMessageError::Write,
-            |entry| self.plan_rewind(entry, message_id),
+            |entry| self.plan_rewind(entry, Some(message_id)),
         )
         .await
     }
@@ -254,7 +246,6 @@ impl Session {
             entries,
             op,
             receipt_uuid,
-            edit_point,
             persisted,
             created,
             removed,
@@ -267,19 +258,7 @@ impl Session {
                 if failure.landed > 0 {
                     let committed = committed_messages(&op, failure.landed, &persisted);
                     let _ = self.update_locked_entry(session_id, &write_lock, |entry| {
-                        if let Some(edit_point) = edit_point {
-                            if matches!(op, Op::Rewind { .. }) {
-                                entry.log.apply(Op::Rewind { keep: edit_point })
-                            } else {
-                                let end = entry.log.view().len().saturating_sub(1);
-                                entry.log.apply(Op::Replace {
-                                    start: edit_point,
-                                    end,
-                                    with: committed,
-                                    rewritten: Vec::new(),
-                                })
-                            }
-                        } else if committed.is_empty() {
+                        if committed.is_empty() {
                             entry.log.revision()
                         } else {
                             entry.log.apply(Op::Append(committed))
@@ -288,7 +267,6 @@ impl Session {
                     tracing::warn!(
                         target: LOG_TARGET,
                         session_id = session_id.as_str(),
-                        edit_point = ?edit_point,
                         landed = failure.landed,
                         error = ?failure.error,
                         "session_edit_truncated_after_persist_failure"
@@ -395,14 +373,16 @@ impl Session {
             entries,
             op: Op::Append(messages),
             receipt_uuid,
-            edit_point: None,
             persisted,
             created,
             removed: Vec::new(),
         })
     }
 
-    /// 替换 `[start, end]` 的写入计划：边界锚在 `start` 的前一条上，新消息之后重写 `view[end+1..]`。
+    /// 替换 `[start, end]` 的写入计划：写一条 `op{replace}`，`with` 是持久化的新消息。
+    ///
+    /// 区间内没有持久化消息时，退化为「在区间之后第一条持久化消息之前插入」；两者都没有时
+    /// 只改内存视图，不写转录。
     fn plan_replace(
         &self,
         entry: &SessionEntry,
@@ -414,39 +394,57 @@ impl Session {
             locate_range(&entry.log, &range).ok_or(ReplaceMessageError::InvalidRange(range))?;
         validate(&messages).map_err(ReplaceMessageError::InvalidMessage)?;
         let (_, now) = self.now();
+        let cwd = entry.context.cwd.clone();
         self.complete(&mut messages, view, &now);
-        let rewritten = self.rewrite(&view[end + 1..]);
-        let (entries, persisted, receipt_uuid) = edit_entries(
-            &entry.context.cwd,
-            &now,
-            anchor_at(view, start, entry.init_uuid.as_deref()),
-            &messages,
-            &rewritten,
-        );
-        let rewritten_uuids = uuids_of(&rewritten);
+        let inline = inline_entries(&messages, &cwd);
+        // 压缩的写入序列固定是 [compact 边界, 摘要]：带 CompactBoundary 的替换记为 `compact` op，
+        // 供 `post_compact_only` / `keep_pre_compact` 使用；其余替换记为 `replace`。
+        let is_compact = messages
+            .iter()
+            .any(|message| message.kind == MessageKind::CompactBoundary);
+        let kind = if is_compact { "compact" } else { "replace" };
+        let entries = match persisted_bounds(view, start, end) {
+            Some((from, to)) => vec![op_entry(
+                json!({"kind": kind, "from": from, "to": to, "with": inline}),
+                &cwd,
+                &now,
+            )],
+            None if !inline.is_empty() => vec![op_entry(
+                json!({
+                    "kind": "insert",
+                    "anchor": next_persisted(view, end + 1),
+                    "with": inline,
+                }),
+                &cwd,
+                &now,
+            )],
+            None => Vec::new(),
+        };
+        let receipt_uuid = messages
+            .iter()
+            .find(|message| message.is_persist)
+            .map(|message| message.uuid.clone());
         Ok(WritePlan {
             entries,
             op: Op::Replace {
                 start,
                 end,
                 with: messages,
-                rewritten: rewritten_uuids,
             },
             receipt_uuid,
-            edit_point: Some(start),
-            persisted,
+            persisted: Vec::new(),
             created: Vec::new(),
             removed: Vec::new(),
         })
     }
 
-    /// 插入到锚点之前的写入计划：边界锚在锚点的前一条上，新消息之后重写 `view[at..]`；
-    /// 没有锚点或插入点是末尾时等同追加。
+    /// 插入到锚点之前的写入计划：写一条 `op{insert}`，`anchor` 是锚点处第一条持久化消息
+    /// （末尾为空，表示追加）；没有持久化新消息时只改内存视图。
     fn plan_insert(
         &self,
         entry: &SessionEntry,
         before_message_id: Option<MessageId>,
-        messages: Vec<Message>,
+        mut messages: Vec<Message>,
     ) -> Result<WritePlan, InsertMessageError> {
         let view = entry.log.view();
         let at = match before_message_id {
@@ -456,40 +454,39 @@ impl Session {
                 .position(&before)
                 .ok_or(InsertMessageError::AnchorNotFound(before))?,
         };
-        if at == view.len() {
-            return self
-                .plan_append(entry, messages, false)
-                .map_err(InsertMessageError::InvalidMessage);
-        }
         validate(&messages).map_err(InsertMessageError::InvalidMessage)?;
         let (_, now) = self.now();
-        let mut messages = messages;
+        let cwd = entry.context.cwd.clone();
         self.complete(&mut messages, view, &now);
-        let rewritten = self.rewrite(&view[at..]);
-        let (entries, persisted, receipt_uuid) = edit_entries(
-            &entry.context.cwd,
-            &now,
-            anchor_at(view, at, entry.init_uuid.as_deref()),
-            &messages,
-            &rewritten,
-        );
-        let rewritten_uuids = uuids_of(&rewritten);
+        let inline = inline_entries(&messages, &cwd);
+        let entries = if inline.is_empty() {
+            Vec::new()
+        } else {
+            vec![op_entry(
+                json!({
+                    "kind": "insert",
+                    "anchor": next_persisted(view, at),
+                    "with": inline,
+                }),
+                &cwd,
+                &now,
+            )]
+        };
+        let receipt_uuid = messages
+            .iter()
+            .find(|message| message.is_persist)
+            .map(|message| message.uuid.clone());
         Ok(WritePlan {
             entries,
-            op: Op::Insert {
-                at,
-                messages,
-                rewritten: rewritten_uuids,
-            },
+            op: Op::Insert { at, messages },
             receipt_uuid,
-            edit_point: Some(at),
-            persisted,
+            persisted: Vec::new(),
             created: Vec::new(),
             removed: Vec::new(),
         })
     }
 
-    /// 删除 `[start, end]` 的写入计划：边界锚在 `start` 的前一条上，之后重写 `view[end+1..]`。
+    /// 删除 `[start, end]` 的写入计划：写一条 `op{delete}`；区间内没有持久化消息时不写转录。
     fn plan_delete(
         &self,
         entry: &SessionEntry,
@@ -499,53 +496,59 @@ impl Session {
         let (start, end) =
             locate_range(&entry.log, &range).ok_or(DeleteMessageError::InvalidRange(range))?;
         let (_, now) = self.now();
-        let rewritten = self.rewrite(&view[end + 1..]);
-        let (entries, persisted, receipt_uuid) = edit_entries(
-            &entry.context.cwd,
-            &now,
-            anchor_at(view, start, entry.init_uuid.as_deref()),
-            &[],
-            &rewritten,
-        );
-        let rewritten_uuids = uuids_of(&rewritten);
+        let cwd = entry.context.cwd.clone();
+        let entries = match persisted_bounds(view, start, end) {
+            Some((from, to)) => {
+                vec![op_entry(
+                    json!({"kind": "delete", "from": from, "to": to}),
+                    &cwd,
+                    &now,
+                )]
+            }
+            None => Vec::new(),
+        };
         let removed = view[start..=end]
             .iter()
             .map(|message| removed_payload(entry, message))
             .collect();
         Ok(WritePlan {
             entries,
-            op: Op::Delete {
-                start,
-                end,
-                rewritten: rewritten_uuids,
-            },
-            receipt_uuid,
-            edit_point: Some(start),
-            persisted,
+            op: Op::Delete { start, end },
+            receipt_uuid: None,
+            persisted: Vec::new(),
             created: Vec::new(),
             removed,
         })
     }
 
-    /// 回退的写入计划：只写一条边界，锚在锚点消息的前一条上（锚点为首条时锚在 init 条目上，没有 init 时无锚）。
+    /// 回退的写入计划：写一条 `op{rewind}`，`anchor` 是锚点处第一条持久化消息；锚点及其之后
+    /// 没有持久化消息时不写转录。锚点为 `None` 表示清空视图（`reset_messages`）。
     fn plan_rewind(
         &self,
         entry: &SessionEntry,
-        message_id: MessageId,
+        message_id: Option<MessageId>,
     ) -> Result<WritePlan, RewindMessageError> {
         let view = entry.log.view();
-        let keep = entry
-            .log
-            .position(&message_id)
-            .ok_or(RewindMessageError::AnchorNotFound(message_id))?;
+        let keep = match &message_id {
+            None => 0,
+            Some(message_id) => entry
+                .log
+                .position(message_id)
+                .ok_or(RewindMessageError::AnchorNotFound(message_id.clone()))?,
+        };
         let (_, now) = self.now();
-        let (entries, persisted, receipt_uuid) = edit_entries(
-            &entry.context.cwd,
-            &now,
-            anchor_at(view, keep, entry.init_uuid.as_deref()),
-            &[],
-            &[],
-        );
+        let cwd = entry.context.cwd.clone();
+        let entries = match &message_id {
+            None => vec![op_entry(json!({"kind": "rewind"}), &cwd, &now)],
+            Some(_) => match next_persisted(view, keep) {
+                Some(anchor) => vec![op_entry(
+                    json!({"kind": "rewind", "anchor": anchor}),
+                    &cwd,
+                    &now,
+                )],
+                None => Vec::new(),
+            },
+        };
         let removed = view[keep..]
             .iter()
             .map(|message| removed_payload(entry, message))
@@ -553,9 +556,8 @@ impl Session {
         Ok(WritePlan {
             entries,
             op: Op::Rewind { keep },
-            receipt_uuid,
-            edit_point: Some(keep),
-            persisted,
+            receipt_uuid: None,
+            persisted: Vec::new(),
             created: Vec::new(),
             removed,
         })
@@ -585,18 +587,6 @@ impl Session {
                 message.timestamp = now.to_owned();
             }
         }
-    }
-
-    /// 把消息重写到转录链的新节点上：保留 `id`、`timestamp` 等其余字段，换新 uuid。
-    fn rewrite(&self, messages: &[Message]) -> Vec<Message> {
-        messages
-            .iter()
-            .cloned()
-            .map(|mut message| {
-                message.uuid = self.fresh_uuid();
-                message
-            })
-            .collect()
     }
 
     /// 新的随机 uuid，形如 UUID 的 128 位随机数。
@@ -644,66 +634,47 @@ impl Session {
     }
 }
 
-/// 构造回退边界条目（`type=system`、`subtype=revert_boundary`）：`anchor` 指向编辑点的前一条消息，
-/// 为 `None` 时边界开启新链；`uuid` 留空由转录层分配。
-pub(crate) fn boundary_entry(cwd: &Path, anchor: Option<RevertAnchor>, now: &str) -> EntryInput {
-    EntryInput::RevertBoundary(RevertBoundaryInput {
-        chain: chain_input(None, now, cwd),
-        anchor,
-    })
-}
-
-/// 编辑写入的条目序列：回退边界 → 新消息 → 重写的后缀。回执 uuid 取首条写入消息的 uuid，
-/// 没有写入消息时为 `None`。`is_persist == false` 的消息不写转录，但仍在内存视图里。
-fn edit_entries(
-    cwd: &Path,
-    now: &str,
-    anchor: Option<RevertAnchor>,
-    new: &[Message],
-    rewritten: &[Message],
-) -> (Vec<EntryInput>, Vec<Message>, Option<String>) {
-    let persisted: Vec<Message> = new
-        .iter()
-        .chain(rewritten)
-        .filter(|message| message.is_persist)
-        .cloned()
-        .collect();
-    let mut entries = Vec::with_capacity(1 + persisted.len());
-    entries.push(boundary_entry(cwd, anchor, now));
-    entries.extend(persisted.iter().map(|message| message_input(message, cwd)));
-    let receipt_uuid = new
-        .first()
-        .or(rewritten.first())
-        .map(|message| message.uuid.clone());
-    (entries, persisted, receipt_uuid)
-}
-
 /// 把 `Message` 编码为转录消息条目。
 fn message_input(message: &Message, cwd: &Path) -> EntryInput {
     EntryInput::TranscriptMessage(Box::new(message_entry(message, cwd)))
 }
 
-/// 编辑点 `at` 的前一条消息作为边界锚点；编辑点为首条时锚在 init 条目上，没有 init 可锚时
-/// 无锚（边界开启新链）。前一条消息不持久化时继续向前找：锚必须是转录里真实存在的条目。
-fn anchor_at(view: &[Message], at: usize, init_uuid: Option<&str>) -> Option<RevertAnchor> {
-    view[..at]
+/// op 载荷里的内联消息：只编码要落盘的新消息，`is_persist == false` 的不写。
+fn inline_entries(messages: &[Message], cwd: &Path) -> Vec<Value> {
+    messages
         .iter()
-        .rev()
-        .find(|message| message.is_persist)
-        .map(|message| RevertAnchor::Uuid(message.uuid.clone()))
-        .or_else(|| init_anchor(init_uuid))
+        .filter(|message| message.is_persist)
+        .map(|message| serde_json::to_value(message_entry(message, cwd)).unwrap_or(Value::Null))
+        .collect()
 }
 
-/// 锚在会话的 init 条目上：从首条消息起截断的边界（首条编辑、重置）都挂在它上面，init 因此
-/// 保持可达；没有 init 可锚（外部转录、禁用持久化）时为 `None`，边界开启新链。
-pub(super) fn init_anchor(init_uuid: Option<&str>) -> Option<RevertAnchor> {
-    init_uuid.map(|uuid| RevertAnchor::Uuid(uuid.to_owned()))
+/// 视图 `[start, end]` 内第一条与最后一条持久化消息的 uuid；区间里没有持久化消息时为 `None`。
+fn persisted_bounds(view: &[Message], start: usize, end: usize) -> Option<(String, String)> {
+    let from = view[start..=end]
+        .iter()
+        .find(|message| message.is_persist)?;
+    let to = view[start..=end]
+        .iter()
+        .rev()
+        .find(|message| message.is_persist)?;
+    Some((from.uuid.clone(), to.uuid.clone()))
+}
+
+/// `from` 起第一条持久化消息的 uuid；没有时为 `None`（盘上表示「追加到末尾」）。
+fn next_persisted(view: &[Message], from: usize) -> Option<String> {
+    view[from..]
+        .iter()
+        .find(|message| message.is_persist)
+        .map(|message| message.uuid.clone())
 }
 
 /// 定位闭区间 `[range.start, range.end]`：两端都要在当前视图里，且起点不晚于终点。
+///
+/// 同一条消息可能占连续多行（一次模型回复的每个内容块各一行、共用消息标识），所以终点取它
+/// 最后一次出现的位置：按标识删掉一条消息时，它的每一行都要一起删掉。
 fn locate_range(log: &MessageLog, range: &MessageRange) -> Option<(usize, usize)> {
     let start = log.position(&range.start)?;
-    let end = log.position(&range.end)?;
+    let end = log.last_position(&range.end)?;
     (start <= end).then_some((start, end))
 }
 
@@ -767,12 +738,4 @@ fn unknown_revision(revision: &MessageRevision) -> SessionError {
         "unknown message revision: {}",
         revision.revision_id
     ))
-}
-
-/// 各消息的 uuid，按顺序。
-fn uuids_of(messages: &[Message]) -> Vec<String> {
-    messages
-        .iter()
-        .map(|message| message.uuid.clone())
-        .collect()
 }

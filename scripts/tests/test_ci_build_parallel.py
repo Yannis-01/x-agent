@@ -14,6 +14,38 @@ TOOLS = Path(__file__).parent / "fixtures/ci_parallel_tools.sh"
 BRANCHES = ("linux-x86_64", "linux-arm64", "windows-x86_64", "gate")
 
 
+@unittest.skipUnless(os.name == "posix", "Jenkins publishes on Unix")
+class ReleasePublish(unittest.TestCase):
+    def test_concurrent_publish_and_failed_replacement_keep_a_complete_flat_release(self):
+        script = ROOT / ".ci/publish_release.py"
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            dest = root / "dist" / "linux-arm64"
+            dest.parent.mkdir()
+            names = ("codeagent", "codeagent-plugin-pack", "codeagent-launcher", "codeagent-updater")
+            writers = []
+            for version in range(12):
+                staging = root / str(version)
+                product = staging / "product"
+                product.mkdir(parents=True)
+                for name in names:
+                    (product / name).write_text(str(version))
+                writers.append(subprocess.Popen([sys.executable, script, staging, dest]))
+            self.assertEqual([p.wait(timeout=15) for p in writers], [0] * len(writers))
+            self.assertEqual({p.name for p in dest.iterdir()}, set(names))
+            versions = {(dest / name).read_text() for name in names}
+            self.assertEqual(len(versions), 1)
+            # Each displaced release was a whole directory in the next publisher's backup.
+            self.assertEqual(versions | {(p / names[0]).read_text() for p in root.glob("*/previous")},
+                             {str(v) for v in range(len(writers))})
+            failed = root / "failed"
+            failed.mkdir()
+            result = subprocess.run([sys.executable, script, failed, dest], capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((failed / "previous").exists())
+            self.assertEqual({(dest / name).read_text() for name in names}, versions)
+
+
 @unittest.skipUnless(sys.platform.startswith("linux"), "Jenkins builds run in a Linux sandbox")
 class CiBuildParallel(unittest.TestCase):
     def setUp(self):
@@ -87,8 +119,10 @@ class CiBuildParallel(unittest.TestCase):
             pass
 
     def assert_release_artifacts(self, platforms=BRANCHES[:-1]):
-        binaries = ("codeagent", "codeagent-core", "codeagent-server", "codeagent-client", "codeagent-tui",
-                    "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        binaries = ("codeagent", "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        for platform in platforms:
+            built = (self.root / f"{platform}.binaries").read_text().splitlines()
+            self.assertCountEqual(built, binaries)
         expected = [f"{platform}/{binary}{'.exe' if platform == 'windows-x86_64' else ''}"
                     for platform in platforms for binary in binaries]
         paths = [Path(line) for line in (self.root / "dist").read_text().splitlines()]

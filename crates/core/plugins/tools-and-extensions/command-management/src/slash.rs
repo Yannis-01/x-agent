@@ -1,15 +1,16 @@
 //! 每个命令资产的 `/` 调用，与目录保持同步。
 //!
-//! 每个发现的 `.md` 命令都注册为 `/<name>`（子目录构成 `:`
+//! 每个用户可以调用的 `.md` 命令都注册为 `/<name>`（子目录构成 `:`
 //! 命名空间，因此 `team/fix.md` 对应 `/team:fix`）。调用它会将提示词
-//! 正文作为用户 Turn 提交。基于轮询的同步器注册新命令、
+//! 正文渲染后作为用户 Turn 提交：正文中的参数占位符和内置变量在这里替换。基于轮询的同步器注册新命令、
 //! 注销被删除的命令，使命令面跟随文件变化。
 
 use skill_command_contracts::{
-    CommandCatalogService, SlashCommandRegistration, SlashCommandRegistryService,
+    Caller, Rendering, SESSION_ID_VARIABLE, SKILL_DIR_VARIABLE, SlashCommandContext,
+    SlashCommandError, SlashCommandHandler, SlashCommandResult, render, split_arguments,
 };
 use skill_command_contracts::{
-    SlashCommandContext, SlashCommandError, SlashCommandHandler, SlashCommandResult, command_input,
+    CommandCatalogService, SlashCommandRegistration, SlashCommandRegistryService,
 };
 use std::{
     future::Future,
@@ -26,15 +27,48 @@ impl SlashCommandHandler for CommandInvocation {
     fn execute<'a>(
         &'a self,
         raw_args: &'a str,
-        _context: &'a SlashCommandContext<'a>,
+        context: &'a SlashCommandContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<SlashCommandResult, SlashCommandError>> + Send + 'a>>
     {
         Box::pin(async move {
-            let body = self.catalog.load(&self.name).map_err(|error| {
-                SlashCommandError::Failed(self.name.to_string(), error.to_string())
-            })?;
-            // 用户在 `/名称` 之后输入的内容是这次调用的参数，要随正文一起提交。
-            Ok(SlashCommandResult::Submit(command_input(&body, raw_args)))
+            // 用户调用：文件头关闭了用户调用，或者把命令从斜杠命令中隐藏时，
+            // 在这里被拒绝。
+            let definition = self
+                .catalog
+                .load_for(&self.name, Caller::User, context.directory)
+                .map_err(|error| {
+                    if error.is_not_invocable() {
+                        SlashCommandError::NotInvocable(self.name.to_string())
+                    } else {
+                        SlashCommandError::Failed(self.name.to_string(), error.to_string())
+                    }
+                })?;
+            // 记下这次使用：用户显式调用了这个命令。一分钟内重复调用只记一次。
+            codeagent_extension_assets::usage::record_usage(&self.name);
+            // TODO(其他模块)：`definition.summary.fields.policy` 里的 `allowed-tools`、
+            // `disallowed-tools`、`model`、`effort`、`context`、`agent`、`hooks`、`shell`
+            // 已经解析，但要让它们生效，需要权限、对话运行时、子代理、钩子和命令执行
+            // 模块提供对应的能力。清单见 `codeagent_extension_assets::policy` 的说明。
+            // 等它们提供后，在提交之前应用这些字段：临时放宽或收紧工具规则，覆盖本轮
+            // 的模型，或者在分叉的子代理中运行。
+            let arguments = split_arguments(raw_args);
+            let command_directory = definition.directory.to_string_lossy().replace('\\', "/");
+            let mut variables = vec![(SKILL_DIR_VARIABLE, command_directory.as_str())];
+            if let Some(session_id) = context.session_id {
+                variables.push((SESSION_ID_VARIABLE, session_id));
+            }
+            // 用户在 `/名称` 之后输入的内容是这次调用的参数：正文用占位符
+            // 引用它们；正文没有任何占位符时，它们被附在正文之后。
+            let content = render(
+                &definition.content,
+                &Rendering {
+                    declared: &definition.summary.fields.policy.arguments,
+                    arguments: &arguments,
+                    raw_arguments: raw_args,
+                    variables: &variables,
+                },
+            );
+            Ok(SlashCommandResult::Submit(content))
         })
     }
 }
@@ -47,6 +81,7 @@ pub struct CommandSlashSync {
 }
 
 impl CommandSlashSync {
+    /// 创建一个还没有启动同步任务的同步器。
     pub fn new() -> Self {
         Self::default()
     }
@@ -64,8 +99,11 @@ impl CommandSlashSync {
         catalog: &Arc<CommandCatalogService>,
         commands: Vec<skill_command_contracts::CommandSummary>,
     ) {
+        // 只登记用户可以调用的命令：文件头关闭了用户调用，或者把命令从斜杠
+        // 命令中隐藏的，都不登记。
         let mut commands: Vec<_> = commands
             .into_iter()
+            .filter(|command| command.invocable_by_user())
             .map(|command| (command.name, command.description))
             .collect();
         commands.sort_by(|left, right| left.0.cmp(&right.0));

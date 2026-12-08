@@ -289,6 +289,14 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "hook_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/hook-management",
+      "package": "codeagent-plugin-hook-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
       "plugin_id": "permission",
       "domain": "agent-permissions-and-security",
       "directory": "crates/core/plugins/agent-permissions-and-security/permission",
@@ -376,13 +384,20 @@
       "package": "codeagent-plugin-extension-context",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "subagent_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/subagent-management",
+      "package": "codeagent-plugin-subagent-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [
     "apps/server",
     "crates/core/bootstrap",
     "crates/core/contracts/core-runtime-services",
-    "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/extension-management-contracts",

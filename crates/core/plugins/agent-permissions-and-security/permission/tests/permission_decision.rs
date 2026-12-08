@@ -14,6 +14,9 @@ use codeagent_plugin_permission::{
     permission_modes::{AutoClassifier, AutoClassify},
     permission_rules::workspace_rule_scope,
 };
+use context_management_contracts::SessionId;
+use context_management_contracts::session::service::session::events::SessionCreatedEvent;
+use context_management_contracts::session::session::events::SessionCreatedPayload;
 use serde_json::{Value, json};
 use std::sync::{Arc, Mutex};
 use support::permission_evaluate::*;
@@ -130,6 +133,29 @@ async fn sdv_mode_decision_matrix() {
     plugin.dispose().await.unwrap();
 }
 
+/// SDV for the permission mode given at session creation.
+/// # Brief
+/// Without any explicit selection, a `permissionMode` of plan in the session/created parameters makes
+/// the session decide like plan: read-only operations are allowed and writes are denied.
+#[tokio::test]
+async fn sdv_mode_from_session_creation_decides() {
+    let (runtime, plugin) = mounted(config()).await;
+    let root = runtime.context();
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("permissionMode".to_owned(), json!("plan"));
+    root.emit::<SessionCreatedEvent>(SessionCreatedPayload {
+        session_id: SessionId::from("s"),
+        cwd: WORKSPACE.into(),
+        params,
+    })
+    .unwrap();
+
+    let read_only = json!({ "isReadOnly": true });
+    let write = json!({ "isReadOnly": false });
+    assert_eq!(code(&decide(&root, "ask-tool", read_only).await), "allow");
+    assert_eq!(code(&decide(&root, "ask-tool", write).await), "deny");
+    plugin.dispose().await.unwrap();
+}
 /// SDV for the auto mode without a classifier.
 /// # Brief
 /// Without a classifier, read-only operations are allowed and writes are denied.
@@ -622,7 +648,7 @@ async fn sdv_settings_bypass_disabled() {
         .unwrap();
     let result = service
         .call_async(|s, _| async move {
-            s.set_session_permission_mode(ModeSelection::new(scope(), "bypassPermissions"))
+            s.set_session_permission_mode(ModeSelection::new(support::permission_evaluate::session(), "bypassPermissions"))
                 .await
         })
         .await
