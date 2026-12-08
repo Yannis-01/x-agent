@@ -146,7 +146,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 
 句柄的状态机不变：Idle → Running → Interrupting → Idle。
 
-**每次状态变化发出一个事件**，新增事件类型 `LoopStatusEvent`：
+**每次状态变化发出一个事件**，由实例状态机发布（`agent-runtime/loop.started`、`agent-runtime/loop.aborting`），句柄自己不发布事件；运行的结束由 `agent-runtime/agent.completed` 报告。下面的事件类型 `LoopStatusEvent` 是改造前的设计，已被上述事件取代：
 
 | 字段 | 说明 |
 |---|---|
@@ -167,7 +167,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 - Idle → Running 在 `LoopStart` 之前发出。句柄在结算报告时回到 Idle，此时还不发通知；通知排在 `LoopEnd` 之后。
 - 现有的 `LoopStageEvent` 不变。
 
-**契约。** 事件类型定义在外部契约仓 CodeAgentContracts 的 `agent-runtime-contracts` 中：`services/execution_and_scheduling/loop_events.rs` 的 `LoopStatusEvent`（通知类型 `LoopStatusNotification`）。本仓通过 `cargo update` 刷新依赖引入，并从 `v2::loop_runtime` 与其他循环事件类型一同导出。采用独立的事件类型而不是给 `LoopStage` 增加变体，现有监听阶段事件的代码不需要修改。
+**契约。** 事件类型定义在外部契约仓 CodeAgentContracts 的 `agent-runtime-contracts` 中，现由 `services::execution_and_scheduling::events` 里的 `LoopStartedEvent`、`LoopAbortingEvent` 和 `AgentCompletedEvent` 取代 `LoopStatusEvent`。本仓通过 `cargo update` 刷新依赖引入。现有监听阶段事件的代码不需要修改。
 
 ### 4.8 保持不变的行为
 
@@ -240,9 +240,9 @@ The tool call was cancelled by the user before it completed. Any partial effects
 | `agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs` | 已取消结果的文字 |
 | `agent-runtime/src/v2/loop_runtime/session_append_invoke.rs` | 终止说明的构造；结算写入的时限 |
 | `agent-runtime/src/v2/loop_runtime/engine.rs` | 轮次结算开始时写入终止说明 |
-| `agent-runtime/src/v2/loop_runtime/handle.rs` | 状态变化时发出事件 |
+| `agent-runtime/src/v2/loop_runtime/handle.rs` | 状态改写与中断登记；状态变化由实例状态机发出事件 |
 | `bootstrap/src/service/runtime_plugins/tools.rs` | 执行器宽限期改为 1 秒 |
-| CodeAgentContracts：`agent-runtime-contracts` | 新增 `LoopStatusEvent` 和通知类型（已合入） |
+| CodeAgentContracts：`agent-runtime-contracts` | 事件改为 `LoopStartedEvent`、`LoopAbortingEvent` 和 `AgentCompletedEvent`（已合入） |
 
 ## 8. 与概要设计 V1.1 的对应
 

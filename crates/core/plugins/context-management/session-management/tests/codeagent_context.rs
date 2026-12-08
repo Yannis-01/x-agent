@@ -6,6 +6,7 @@
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 mod support;
 
+use support::agent_runtime_events::stage_event;
 use support::env_lock::env_lock;
 use support::prompt::{FakePrompt, FakePromptPlugin};
 
@@ -16,10 +17,9 @@ use std::time::{Duration, Instant};
 
 use agent_runtime_contracts::TurnAdmissionScope;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
-// 被测插件订阅的是运行时仍在发布的旧事件名，见 `plugin/codeagent/context.rs` 的说明。
-#[allow(deprecated)]
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use context_management_contracts::BoxFuture;
@@ -716,9 +716,9 @@ fn loop_stage(session: &SessionId, stage: LoopStage) -> LoopStageNotification {
 }
 
 /// 像运行时一样发布一次轮次阶段通知。
-#[allow(deprecated)]
 fn emit_stage(root: &Context, notification: LoopStageNotification) {
-    root.emit::<LoopStageEvent>(notification).unwrap();
+    root.emit::<LoopStageEvent>(stage_event(notification))
+        .unwrap();
 }
 
 /// 挂上计量假件与固定选模服务后启动 `ContextPlugin`，并订阅 `context/usage`。

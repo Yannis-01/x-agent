@@ -1,6 +1,6 @@
 //! `session-meta-title` 的 Cordis 装配测试：真实运行时挂载 `transcript` / `session-meta` /
 //! `session-meta-title`，验证标题事实经 session-meta 提交、占位标题不落盘、用户命名优先，
-//! `pre/session-meta-change` 上的 AI 覆盖门控真的接进了 waterfall，以及 `loop-stage` 的
+//! `pre/session-meta-change` 上的 AI 覆盖门控真的接进了 waterfall，以及 `loop.stage` 的
 //! `TurnStart` 在后台触发标题生成（同一会话单飞）。消息视图由内存版 `SessionService` 提供。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
@@ -9,6 +9,7 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::support::agent_runtime_events::stage_event;
 use super::support::{FakeSession, FakeSessionPlugin, assistant_message, user_message};
 use super::support::{InMemoryBackend, ModelRef, SessionId};
 use crate::support::fake_model::{
@@ -16,8 +17,9 @@ use crate::support::fake_model::{
     recorded_calls, user_text,
 };
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::session::codec::init_entry;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
@@ -298,7 +300,9 @@ async fn title_within(mounted: &Mounted, expected: &str) -> Option<String> {
 /// 发布一次轮次开始并等全部监听器结束，返回耗时。
 async fn dispatch_turn_start(ctx: &Context, payload: LoopStageNotification) -> Duration {
     let started = Instant::now();
-    ctx.parallel::<LoopStageEvent>(payload).await.unwrap();
+    ctx.parallel::<LoopStageEvent>(stage_event(payload))
+        .await
+        .unwrap();
     started.elapsed()
 }
 
@@ -318,7 +322,7 @@ async fn turn_start_generates_the_ai_title() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
 
     assert_eq!(
@@ -354,7 +358,7 @@ async fn the_conversation_in_the_message_view_is_the_description() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
 
     assert_eq!(calls_settled_at(&calls, 1).await, 1, "应调用一次模型");
@@ -382,7 +386,7 @@ async fn slash_command_turns_take_the_command_name() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
 
     assert_eq!(
@@ -408,7 +412,7 @@ async fn turn_start_for_an_unregistered_session_is_ignored() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&SessionId::from("unknown")))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&SessionId::from("unknown"))))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -469,7 +473,7 @@ async fn an_ai_title_is_announced_as_session_updated() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     assert_eq!(
         title_within(&mounted, "Fix login").await,
@@ -554,7 +558,7 @@ async fn retiring_the_title_plugin_abandons_a_running_generation() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     assert_eq!(
         calls_settled_at(&calls, 1).await,
@@ -601,7 +605,7 @@ async fn a_user_named_session_is_not_renamed_on_turn_start() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -632,7 +636,7 @@ async fn later_turns_do_not_regenerate_an_existing_ai_title() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     assert_eq!(
         title_within(&mounted, "Fix login").await,
@@ -642,7 +646,7 @@ async fn later_turns_do_not_regenerate_an_existing_ai_title() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(300)).await;
 
@@ -676,7 +680,7 @@ async fn the_three_title_fields_are_stored_separately() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     assert_eq!(
         title_within(&mounted, "Fix login").await,
@@ -735,7 +739,7 @@ async fn a_second_turn_start_while_generating_does_not_start_another_generation(
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     assert_eq!(
         calls_settled_at(&calls, 1).await,
@@ -746,7 +750,7 @@ async fn a_second_turn_start_while_generating_does_not_start_another_generation(
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -763,7 +767,7 @@ async fn a_second_turn_start_while_generating_does_not_start_another_generation(
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(
@@ -793,14 +797,14 @@ async fn a_failed_generation_releases_the_in_flight_guard() {
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     assert_eq!(calls_settled_at(&calls, 1).await, 1, "首次触发应调用模型");
 
     mounted
         .runtime
         .context()
-        .emit::<LoopStageEvent>(turn_start(&mounted.session))
+        .emit::<LoopStageEvent>(stage_event(turn_start(&mounted.session)))
         .unwrap();
     assert_eq!(
         calls_settled_at(&calls, 2).await,

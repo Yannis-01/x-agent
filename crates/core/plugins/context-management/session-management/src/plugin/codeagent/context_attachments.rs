@@ -8,12 +8,8 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
-// 执行域目前发出的仍是 loop_events 里标记弃用的 LoopLifecycleWaterfall；cordis 按类型分发，
-// 订阅端必须引用同一个类型才能收到。执行域迁到 events 模块后，这里只需改导入路径。
-#[allow(deprecated)]
-use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopLifecycleHook, LoopLifecycleWaterfall,
-};
+use agent_runtime_contracts::services::execution_and_scheduling::LoopLifecycleHook;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextTokenMeterService,
 };

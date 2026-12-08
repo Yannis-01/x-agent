@@ -19,9 +19,9 @@
 | SessionStart | **待联调适配** | `codeagent-plugin-session-management` | Session Management `session.created`、`session.state_restored` | 现有会话事件已用于准备 Hook 配置快照。 | 需要会话就绪前的等待点，携带启动来源并允许应用初始上下文。 |
 |  |  | `codeagent-plugin-agent-runtime` | 同上（初始上下文消费） | — | 需在首次模型调用前等待 SessionStart 屏障完成，并消费返回的初始上下文。 |
 | SessionEnd | **待联调适配** | `codeagent-plugin-session-management` | Session Management `session.closed` | 现有会话关闭事件已用于清理 Hook 配置快照。 | 需要销毁前的有限时通知，携带 cwd 和结束原因。 |
-| Stop | **缺少业务挂点** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop-continuation-waterfall` | 新版 Agent Runtime 已提供 Loop 生命周期、阶段和续推 waterfall。 | `loop-continuation-waterfall` 当前只在报错后判断是否重试，不能表达正常 Stop。需要正常停止前的可否决挂点及 `continue`/`block` 原因消费。 |
-| StopFailure | **缺少业务载荷** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop-stage` 的终结通知 | — | 需提供 Stop 执行失败的停止原因、错误及其关联。 |
-| UserPromptSubmit | **缺少业务载荷** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop-phase-waterfall` | 已有 Context Assembly 阶段 waterfall，可作为模型请求前的候选边界。 | 实际用户输入和 AdapterCall 装配请求保存在 Loop 内部。需要携带本轮原始输入的提交挂点，以及上下文和系统消息消费。 |
+| Stop | **缺少业务挂点** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop.continuation` | 新版 Agent Runtime 已提供 Loop 生命周期、阶段和续推 waterfall。 | `agent-runtime/loop.continuation` 当前只在报错后判断是否重试，不能表达正常 Stop。需要正常停止前的可否决挂点及 `continue`/`block` 原因消费。 |
+| StopFailure | **缺少业务载荷** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop.stage` 的终结通知 | — | 需提供 Stop 执行失败的停止原因、错误及其关联。 |
+| UserPromptSubmit | **缺少业务载荷** | `codeagent-plugin-agent-runtime` | 已有 `agent-runtime/loop.phase` | 已有 Context Assembly 阶段 waterfall，可作为模型请求前的候选边界。 | 实际用户输入和 AdapterCall 装配请求保存在 Loop 内部。需要携带本轮原始输入的提交挂点，以及上下文和系统消息消费。 |
 | SubagentStart | **待联调适配** | `codeagent-plugin-agent-runtime` | Agent Runtime 子代理调度 | — | 需要启动前挂点、子代理身份及上下文注入接口。 |
 | SubagentStop | **待联调适配** | `codeagent-plugin-agent-runtime` | Agent Runtime 子代理调度 | — | 需要子代理结束挂点，携带父子会话关联与结果。 |
 | TaskCreated | **待联调适配** | 任务业务 crate（待确认） | 任务所有者 | — | 待确认统一任务拥有者与创建提交后的通知载荷。 |

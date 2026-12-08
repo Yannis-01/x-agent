@@ -32,9 +32,6 @@ workspace = true
 [dependencies.context-management-contracts]
 workspace = true
 
-[dependencies.agent-runtime-events]
-workspace = true
-
 [dependencies.cordis-plugin-sdk]
 workspace = true
 
