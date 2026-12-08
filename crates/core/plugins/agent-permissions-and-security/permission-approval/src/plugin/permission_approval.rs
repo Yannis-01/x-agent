@@ -118,8 +118,8 @@ impl Plugin for PermissionApprovalPlugin {
     /// 配置模块是可选依赖：挂载了就从它读取审批超时，没挂载就永不超时。
     /// 权限插件的会话权限服务和规则编辑服务也是可选依赖：声明后，插件启动时它们如果已挂载就一定能取到，
     /// “始终允许”的两种授权处理器依赖这两个服务。
-    /// 模型服务不声明为依赖：审批插件启动时不使用它，风险解释在调用时才查找；声明会让插件在模型服务
-    /// 发布后无故重启，内存里的待审批请求随之丢失。
+    /// 模型服务不声明为依赖：声明会让插件在模型服务发布后无故重启，内存里的待审批请求随之丢失。
+    /// 风险解释由独立的解释组件提供，它自己声明模型依赖。
     fn inject(&self, _: &Self::Input) -> InjectSpec {
         use configuration_and_feature_flags_contracts::services::{
             ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
@@ -286,25 +286,6 @@ impl Plugin for PermissionApprovalPlugin {
             permission_contracts::PendingPermissionAsksService::new(pending_asks),
         ))
         .map_err(std::io::Error::other)?;
-        // 审批风险解释：模型模块已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
-        // 模型服务在生成解释时才查找：服务端可能在审批插件启动后才挂载模型（例如 SDK 的 serve 模式），
-        // 这里不要求启动时已经存在；调用时找不到模型按生成失败处理。
-        if let Some(settings) = config.settings_reader.clone() {
-            let context = ctx.context().clone();
-            let completion = codeagent_plugin_permission::permission_evaluate::complete_model_text::share(
-                codeagent_plugin_permission::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(
-                    context.clone(),
-                ),
-            );
-            ctx.provide(Arc::new(
-                crate::contracts::services::permission_approval::ExplainPermissionService::new(
-                    Arc::new(crate::permission_approval::explain_permission::ModelPermissionExplainer::new(
-                        context, completion,
-                    ).with_settings(settings)),
-                ),
-            ))
-            .map_err(std::io::Error::other)?;
-        }
         // 6. 注册“始终允许”的两种授权处理器；切换模式需要会话权限服务，写入规则需要规则编辑服务。
         if config.register_builtin_effects {
             if let Ok(sessions) =
