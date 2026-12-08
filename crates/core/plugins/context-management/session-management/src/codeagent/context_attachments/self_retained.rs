@@ -7,17 +7,26 @@ impl ContextAttachments {
     ///
     /// 已落地的三项——跨日通知（`date_change`）、当前上下文用量（`token_usage`）、
     /// 最近响应的输出用量（`output_token_usage`）；其余三项的提供方未实现，只经统一漏斗留痕。
+    ///
+    /// 用量类附件（`token_usage` / `output_token_usage`）每轮只注入一次：轮次开始时随本次请求
+    /// 注入，用户输入提交与轮次结束不再重复注入。`token_usage` 默认关闭，只在
+    /// `CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT` 为真值时注入。
     pub(super) fn self_retained(
         &self,
         session_id: &SessionId,
         model: &ModelRef,
         messages: &[Message],
+        phase: &AttachmentCollectPhase,
     ) -> Vec<Attachment> {
-        let meter = self.meter(session_id);
         let mut attachments = Vec::new();
         attachments.extend(self.date_change(session_id, messages));
-        attachments.extend(self.token_usage(session_id, messages, model, meter.as_deref()));
-        attachments.extend(self.output_token_usage(session_id, messages, meter.as_deref()));
+        if let AttachmentCollectPhase::TurnStart { .. } = phase {
+            let meter = self.meter(session_id);
+            if token_usage_attachment_enabled() {
+                attachments.extend(self.token_usage(session_id, messages, model, meter.as_deref()));
+            }
+            attachments.extend(self.output_token_usage(session_id, messages, meter.as_deref()));
+        }
         self.log_unimplemented_self_retained(session_id, model);
         attachments
     }

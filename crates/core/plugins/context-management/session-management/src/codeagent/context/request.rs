@@ -1,6 +1,5 @@
 //! 请求上下文组装：会话消息、静态附件段、pre/post hook 的编排与附件消息序列化。
 
-use super::serialize::string_attachment_message;
 use super::*;
 use context_management_contracts::pending_deps::ToolsContext;
 use model_access_contracts::inference::{
@@ -139,46 +138,37 @@ impl Inner {
         Ok(request)
     }
 
-    /// 把附件转成会话消息：优先委托 context-attachments 的序列化注册表，序列化服务缺席
-    /// 或该类型未登记时退回字符串兜底，两条路径都留痕。
+    /// 把附件转成会话消息：委托 context-attachments 的序列化服务。序列化服务缺席，或服务
+    /// 回报该附件无法序列化（类型未登记序列化服务）时直接丢弃该附件，本地不做兜底。
     pub(super) fn attachment_messages(&self, attachments: &[Attachment]) -> Vec<Message> {
-        let registry = match self.run.service_snapshot::<ContextAttachmentsService>() {
-            Ok(service) => Some(service),
-            Err(error) => {
-                tracing::debug!(
-                    target: LOG_TARGET,
-                    error = ?error,
-                    "attachment_serializer_absent"
-                );
-                None
-            }
+        let Ok(service) = self.run.service_snapshot::<ContextAttachmentsService>() else {
+            tracing::debug!(target: LOG_TARGET, "attachment_serializer_absent");
+            return Vec::new();
         };
         attachments
             .iter()
-            .filter_map(|attachment| {
-                if let Some(service) = registry.as_ref() {
-                    match service.api.attachment_message(attachment) {
-                        Ok(message) => return Some(message),
-                        Err(SessionWriteError::SerializationFailed { attachment_type }) => {
-                            tracing::debug!(
-                                target: LOG_TARGET,
-                                attachment_type = ?attachment_type,
-                                "attachment_serialization_fallback"
-                            );
-                        }
-                        Err(error) => {
-                            tracing::warn!(
-                                target: LOG_TARGET,
-                                attachment_type = ?attachment.r#type,
-                                error = ?error,
-                                "attachment_serialization_failed"
-                            );
-                            return None;
-                        }
+            .filter_map(
+                |attachment| match service.api.attachment_message(attachment) {
+                    Ok(message) => Some(message),
+                    Err(SessionWriteError::SerializationFailed { attachment_type }) => {
+                        tracing::debug!(
+                            target: LOG_TARGET,
+                            attachment_type = ?attachment_type,
+                            "attachment_serialization_declined"
+                        );
+                        None
                     }
-                }
-                string_attachment_message(attachment.r#type, attachment)
-            })
+                    Err(error) => {
+                        tracing::warn!(
+                            target: LOG_TARGET,
+                            attachment_type = ?attachment.r#type,
+                            error = ?error,
+                            "attachment_serialization_failed"
+                        );
+                        None
+                    }
+                },
+            )
             .collect()
     }
 
@@ -310,31 +300,34 @@ fn adapter_message(message: Message) -> Option<AdapterMessage> {
         MessageRole::Assistant => Role::Assistant,
         MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,
     };
+    // 模型接入层只接受文本、工具调用与结果。附件块把正文作为文本带给模型；
+    // 没有文本的附件块，以及图片、文档与扩展块，直接丢弃：否则整次请求会在
+    // 发出前被模型接入层的参数校验拒绝。
     let blocks: Vec<ContentBlock> = message
         .content
         .into_iter()
-        .map(|block| match block {
-            MessageBlock::Text(text) => ContentBlock::Text {
+        .filter_map(|block| match block {
+            MessageBlock::Text(text) => Some(ContentBlock::Text {
                 text,
                 citations: None,
                 cache_control: None,
-            },
-            MessageBlock::Thinking(thinking) => ContentBlock::Thinking {
+            }),
+            MessageBlock::Thinking(thinking) => Some(ContentBlock::Thinking {
                 thinking,
                 signature: None,
-            },
-            MessageBlock::ToolUse { id, name, input } => ContentBlock::ToolUse {
+            }),
+            MessageBlock::ToolUse { id, name, input } => Some(ContentBlock::ToolUse {
                 id: id.0,
                 name,
                 input,
                 caller: None,
                 cache_control: None,
-            },
+            }),
             MessageBlock::ToolResult {
                 tool_use_id,
                 content,
                 is_error,
-            } => ContentBlock::ToolResult {
+            } => Some(ContentBlock::ToolResult {
                 tool_use_id: tool_use_id.0,
                 content: Some(MessageContent::Text(match content {
                     serde_json::Value::String(text) => text,
@@ -342,23 +335,15 @@ fn adapter_message(message: Message) -> Option<AdapterMessage> {
                 })),
                 is_error: Some(is_error),
                 cache_control: None,
-            },
-            MessageBlock::Image(payload) => ContentBlock::Extension {
-                block_type: "context.image".into(),
-                payload,
-            },
-            MessageBlock::Document(payload) => ContentBlock::Extension {
-                block_type: "context.document".into(),
-                payload,
-            },
-            MessageBlock::Attachment(payload) => ContentBlock::Extension {
-                block_type: "context.attachment".into(),
-                payload,
-            },
-            MessageBlock::Extension(payload) => ContentBlock::Extension {
-                block_type: "context.extension".into(),
-                payload,
-            },
+            }),
+            MessageBlock::Attachment(payload) => {
+                attachment_text(&payload).map(|text| ContentBlock::Text {
+                    text,
+                    citations: None,
+                    cache_control: None,
+                })
+            }
+            MessageBlock::Image(_) | MessageBlock::Document(_) | MessageBlock::Extension(_) => None,
         })
         .collect();
     let content = match blocks.as_slice() {
@@ -367,4 +352,13 @@ fn adapter_message(message: Message) -> Option<AdapterMessage> {
         _ => MessageContent::Blocks(blocks),
     };
     Some(AdapterMessage { role, content })
+}
+
+/// 附件块里可以发给模型的文本：字符串负载的 `content`。非文本负载，或正文为空，返回 `None`。
+fn attachment_text(payload: &serde_json::Value) -> Option<String> {
+    payload
+        .get("content")
+        .and_then(serde_json::Value::as_str)
+        .filter(|text| !text.is_empty())
+        .map(ToString::to_string)
 }

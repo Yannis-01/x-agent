@@ -1,8 +1,7 @@
 //! OpenAI Responses 的单次请求编码和流式/普通响应归一。
 
 use model_inference_support::{
-    MAX_REQUEST_BYTES, WireFrames, WireModelControls, embedded_failure, protocol_failure,
-    tools::WireCall,
+    WireFrames, WireModelControls, embedded_failure, protocol_failure, tools::WireCall,
 };
 mod codec;
 use bytes::Bytes;
@@ -34,13 +33,8 @@ fn encode(
     }
     let mut instructions = Vec::new();
     let mut input = Vec::new();
-    let mut size = model.len();
     let mut expected_feedback = None;
     for message in request.messages {
-        size = size.saturating_add(message.text_size());
-        if size > MAX_REQUEST_BYTES {
-            return Err(ErrorCategory::ResourceExhausted);
-        }
         if let Some(expected) = expected_feedback
             && !matches!(message, KernelMessage::ToolResult { call_id, .. } if call_id == expected)
         {
@@ -148,9 +142,6 @@ fn encode(
         payload["parallel_tool_calls"] = false.into();
     }
     let encoded = serde_json::to_vec(&payload).map_err(|_| ErrorCategory::Internal)?;
-    if encoded.len() > MAX_REQUEST_BYTES {
-        return Err(ErrorCategory::ResourceExhausted);
-    }
     Ok(encoded.into())
 }
 

@@ -377,6 +377,40 @@ async fn the_v2_paths_serve_the_same_session_endpoints() {
     stop_server(stop, server).await;
 }
 
+/// 服务重启后，之前建立的会话只存在于磁盘：`/context` 先恢复会话再统计，不能报会话不存在。
+#[tokio::test]
+async fn context_of_a_session_created_before_a_restart_is_reported() {
+    let directory = tempfile::tempdir().unwrap();
+
+    // 第一次运行：建立会话，然后正常停止服务。
+    let (address, stop, server) = start(directory.path()).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+        Some(AUTH),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    stop_server(stop, server).await;
+
+    // 重启后：会话只存在于磁盘，`/context` 先恢复它再统计，不能报会话不存在。
+    let (address, stop, server) = start(directory.path()).await;
+    let (status, context) = request(
+        address,
+        "GET",
+        &format!("/api/v2/session/{SESSION_ID}/context"),
+        None,
+        Some(AUTH),
+    )
+    .await;
+    assert_eq!(status, 200, "{context}");
+    assert_eq!(context["session_id"], SESSION_ID, "{context}");
+
+    stop_server(stop, server).await;
+}
+
 /// 服务重启后，之前建立的会话没有加载进当前进程：它仍在会话列表里，也必须能通过接口删除。
 #[tokio::test]
 async fn session_created_before_a_restart_can_be_deleted() {

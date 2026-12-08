@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ==============================================================================
+# =======================================================================
 # 【CI 流水线专用脚本 · 请勿在本地直接执行】
 #
 # 本脚本仅供 Jenkins CI 沙箱环境调用，强依赖平台注入的 CI SDK 命令
@@ -9,10 +9,11 @@ set -euo pipefail
 # MR 构建 Windows x86_64 Release，其他事件构建三端 Release。两者都运行 BotGate。
 #
 # 开发者本地日常构建与检查，请直接使用以下命令（无需运行本脚本）：
-#   首次检出后，以及 OpenAPI 契约变更后，先生成 Rust 和 TypeScript SDK：
+#   首次检出后，以及 OpenAPI 契约变更后，先生成 Rust、TypeScript 和 Python SDK：
 #        python3 -B scripts/export_openapi.py
 #        python3 -B scripts/generate_rust_sdk.py --from-source
 #        bash .ci/build-typescript-sdk.sh
+#        bash .ci/build-python-sdk.sh
 #   1. 本机常规构建：
 #        cargo build                          # Debug 构建
 #        cargo build --release --locked       # Release 构建
@@ -29,7 +30,7 @@ set -euo pipefail
 #      - Windows x86_64 .exe（原生 MSVC，需 rustup target add x86_64-pc-windows-msvc 与 clang / lld / cargo-xwin）：
 #          XWIN_ARCH=x86_64 cargo xwin build --release --target x86_64-pc-windows-msvc --locked
 #      - Windows 上编 Linux 产物：推荐在 WSL2 中执行上述 cargo zigbuild 命令，或在 Windows 安装 zig + cargo-zigbuild
-# ==============================================================================
+# =======================================================================
 
 export PATH="$HOME/.cargo/bin:$PATH"
 # Cargo 从上游默认分支解析 Git 依赖，使用系统 Git 的流水线认证配置。
@@ -95,6 +96,22 @@ cleanup_parallel() {
     rm -rf -- "$parallel_dir"
 }
 trap cleanup_parallel EXIT
+
+python_rc=0
+wheel_dir="$parallel_dir/python-sdk"
+if runWithLog --name "Generate Python SDK bindings and build wheel" build-python-sdk.log \
+        bash .ci/build-python-sdk.sh "$wheel_dir"; then
+    wheels=("$wheel_dir"/*.whl)
+    if [[ -f "${wheels[0]}" ]]; then
+        saveDist "${wheels[@]}" || python_rc=$?
+    else
+        echo "Python SDK build produced no wheel" >&2
+        python_rc=1
+    fi
+else
+    python_rc=$?
+fi
+if (( sdk_rc == 0 )); then sdk_rc=$python_rc; fi
 
 rust_sdk_rc=0
 runWithLog --name "Build and verify Rust SDK packages" package-rust-sdks.log \
