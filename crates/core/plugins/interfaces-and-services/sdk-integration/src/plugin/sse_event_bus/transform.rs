@@ -27,6 +27,9 @@ pub(crate) fn event_properties(event: &ServerEvent) -> Value {
             map
         }
     };
+    if event.event_type == "providers.refreshed" {
+        properties.remove("directory");
+    }
     if let Some(session_id) = &event.session_id {
         properties.insert("sessionID".into(), json!(session_id));
     }

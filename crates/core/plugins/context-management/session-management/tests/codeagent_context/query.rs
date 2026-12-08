@@ -3,8 +3,14 @@
 use super::*;
 use agent_plugin_http::Method;
 use axum::{body::Body, extract::Request};
+use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
+use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use context_management_contracts::context::service::ContextQueryResultEvent;
+use context_management_contracts::session_management::compact::{
+    CompactApi, CompactEngine, CompactError, CompactRequest, CompactionCommitted, CompactionFailure,
+};
+use context_management_contracts::session_management::service::compact::CompactService;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -201,4 +207,138 @@ async fn context_query_breaks_message_breakdown_down_by_type() {
         attachments[0]["tokens"].as_u64().unwrap_or_default() > 0,
         "{body}"
     );
+}
+
+/// 黑盒用例里不被触达的压缩服务：阈值只读窗口与计量，不发起压缩。
+#[derive(Clone, Copy)]
+struct UnusedCompact;
+
+impl CompactApi for UnusedCompact {
+    fn request_compaction<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _request: CompactRequest,
+    ) -> BoxFuture<'a, Result<CompactionCommitted, CompactionFailure>> {
+        Box::pin(async {
+            Err(CompactionFailure::Failed {
+                error: "a context query must not start a compaction".to_owned(),
+                operation_id: "op".to_owned(),
+            })
+        })
+    }
+
+    fn generate_summary<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _request: CompactRequest,
+    ) -> BoxFuture<'a, Result<String, CompactError>> {
+        Box::pin(async { Err(CompactError::Engine("not used".to_owned())) })
+    }
+
+    fn register_engine(&self, _engine: Box<dyn CompactEngine>) -> Result<(), CompactError> {
+        Ok(())
+    }
+}
+
+async fn mount_meter(root: &cordis_plugin_sdk::Context, meter: FakeMeter) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.black-box.meter",
+            move |run: PluginRunContext, meter: Arc<FakeMeter>| async move {
+                run.provide(Arc::new(ContextTokenMeterService {
+                    api: Box::new((*meter).clone()),
+                }))?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        meter,
+    )
+    .await
+    .unwrap();
+}
+
+async fn mount_compact(root: &cordis_plugin_sdk::Context) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.black-box.compact",
+            |run: PluginRunContext, _: Arc<()>| async move {
+                run.provide(Arc::new(CompactService {
+                    api: Box::new(UnusedCompact),
+                }))?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        (),
+    )
+    .await
+    .unwrap();
+}
+
+/// 黑盒挂载：真实 `ContextPlugin` 注册 `/context` 路由，真实 `CompactAutoPlugin` 在响应前补字段；
+/// 计量窗口由用例指定，模型运行时（声明窗口）刻意缺席，以断言阈值只取决于响应里的窗口。
+async fn mounted_context_endpoint(
+    fake: Arc<support::FakeSession>,
+    window: u64,
+) -> (cordis_plugin_sdk::Runtime, support::http::RecordedRoutes) {
+    let routes = support::http::RecordedRoutes::default();
+    let meter = FakeMeter::working(0, 0, 0, window);
+    let (runtime, _root, _context) = mounted_with_setup(fake, FakePrompt::new("SYS"), {
+        let routes = routes.clone();
+        move |root| async move {
+            root.plugin(
+                support::http::FakeHttpPlugin {
+                    routes: routes.clone(),
+                },
+                (),
+            )
+            .await
+            .unwrap();
+            mount_meter(&root, meter).await;
+            mount_compact(&root).await;
+            root.plugin(CompactAutoPlugin, AutoCompactConfig::default())
+                .await
+                .unwrap();
+        }
+    })
+    .await;
+    (runtime, routes)
+}
+
+/// `/context` 黑盒：阈值按响应里的窗口（会话当前模型）算，1M 窗口 ⇒ 987000。
+#[tokio::test]
+async fn context_endpoint_reports_the_threshold_of_the_response_window() {
+    let _env = super::env_lock();
+    let fake = Arc::new(support::FakeSession::new());
+    fake.register(&SessionId::from(SESSION_ID.to_owned()));
+    let (_runtime, routes) = mounted_context_endpoint(fake, 1_000_000).await;
+
+    let path = format!("/api/v1/session/{SESSION_ID}/context");
+    let (status, body) = call(&routes, &path).await;
+
+    assert_eq!(status, 200, "unexpected response: {body}");
+    assert_eq!(body["maxTokens"], 1_000_000_i64, "{body}");
+    assert_eq!(body["autoCompactThreshold"], 987_000_i64, "{body}");
+    assert_eq!(body["autoCompactBuffer"], 13_000_i64, "{body}");
+    assert_eq!(body["isAutoCompactEnabled"], true, "{body}");
+    assert_eq!(body["compact"]["available"], true, "{body}");
+}
+
+/// `/context` 黑盒：挂载后再设百分比覆写，端点返回的阈值随之变化。
+#[tokio::test]
+async fn context_endpoint_follows_the_pct_override_env() {
+    let _env = super::env_lock();
+    let fake = Arc::new(support::FakeSession::new());
+    fake.register(&SessionId::from(SESSION_ID.to_owned()));
+    let (_runtime, routes) = mounted_context_endpoint(fake, 1_000_000).await;
+
+    // SAFETY: 用例持有环境变量锁，串行改动进程级开关。
+    unsafe { std::env::set_var("CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE", "50") };
+    let path = format!("/api/v1/session/{SESSION_ID}/context");
+    let (status, body) = call(&routes, &path).await;
+    // SAFETY: 同上；在断言前恢复，避免影响后续用例。
+    unsafe { std::env::remove_var("CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE") };
+
+    assert_eq!(status, 200, "unexpected response: {body}");
+    assert_eq!(body["maxTokens"], 1_000_000_i64, "{body}");
+    assert_eq!(body["autoCompactThreshold"], 500_000_i64, "{body}");
 }

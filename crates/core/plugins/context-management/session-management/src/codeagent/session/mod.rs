@@ -30,6 +30,7 @@ pub mod ids;
 mod lifecycle;
 pub(crate) mod message_api;
 pub mod message_log;
+pub(crate) mod pre_compact;
 pub mod queries;
 pub mod registry;
 pub mod search;

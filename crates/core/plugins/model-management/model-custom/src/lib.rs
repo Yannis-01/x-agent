@@ -14,7 +14,7 @@ mod snapshot;
 
 pub use catalog_storage::CatalogDatabase;
 pub use config::{CustomModelConfig, ModelConnection, ProviderRegistration};
-pub use discovery::ActiveModelDiscovery;
+pub use discovery::{ActiveModelDiscovery, CatalogRefreshOutcome};
 pub use management::{
     LockedProviderSettings, ProviderManagement, ProviderManagementError, ProviderManagementPolicy,
 };

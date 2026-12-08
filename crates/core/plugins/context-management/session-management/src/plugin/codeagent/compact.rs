@@ -12,6 +12,9 @@ use core_runtime_services::http_server::HttpServerService;
 
 use crate::codeagent::compact::Compact;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_compact";
+
 /// 挂载压缩服务的 Cordis 插件。
 pub struct CompactPlugin;
 
@@ -54,6 +57,14 @@ impl Plugin for CompactPlugin {
             let registrar = http.registrar_for(&context)?;
             let sessions = context.get::<SessionService>().map_err(io::Error::other)?;
             super::compact_http::register(&context, &registrar, compact, sessions)?;
+        } else {
+            // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            tracing::info!(
+                target: LOG_TARGET,
+                plugin_name = CompactService::NAME,
+                error.type = "service_unavailable",
+                "session_http_endpoints_not_registered"
+            );
         }
         Ok(())
     }

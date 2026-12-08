@@ -9,7 +9,9 @@
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::{MessageBlock, SessionError, SessionLogEntry};
-use context_management_contracts::transcript::{EntryValue, ReadParams, TranscriptTarget};
+use context_management_contracts::transcript::{
+    EntryValue, ReadOptions, ReadParams, TranscriptTarget,
+};
 use core_contracts::{CancellationToken, SessionId};
 use serde_json::Value;
 
@@ -204,15 +206,22 @@ impl Session {
     }
 
     /// 会话的转录摘录（当前链上可达的条目）；读取失败（含会话没有转录）视为空摘录并记 warn。
+    ///
+    /// 摘录是检索用的历史证据，固定沿压缩边界回溯：`showPreCompactMessages` 管的是消息展示与
+    /// 恢复视图，不应让检索看不见压缩前的内容。
     async fn transcript_excerpt(&self, session_id: &SessionId) -> String {
+        let params = ReadParams {
+            opts: ReadOptions {
+                keep_pre_compact: true,
+                ..ReadOptions::default()
+            },
+            ..ReadParams::default()
+        };
         match self
             .inner
             .transcript
             .api
-            .read_events(
-                &TranscriptTarget::Session(session_id.clone()),
-                &ReadParams::default(),
-            )
+            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
             .await
         {
             Ok(records) => {

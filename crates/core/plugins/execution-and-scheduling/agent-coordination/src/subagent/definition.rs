@@ -1,0 +1,328 @@
+//! 定义层：把 `agent_type` 解析成一次派发可用的 [`ResolvedDefinition`]。
+//!
+//! 定义层只做两件事：选定义、翻译字段。定义的发现、解析与同名裁决全部由
+//! `subagent_management` 的目录负责（[`SubagentCatalogService`]）；派发层拿到的
+//! [`ResolvedDefinition`] 已经是运行时可用的形状——系统提示、工具策略、模型、权限模式、
+//! 隔离方式、轮次上限与后台标志，因此执行层不再回查目录。
+//!
+//! # 为什么持有目录的克隆副本，而不是 `ServiceRef`
+//!
+//! [`SubagentCatalogService`] 自身实现了 `Clone`（内部是 `Arc<dyn SubagentCatalogBackend>`），
+//! 克隆共享同一个后端，成本只是一次引用计数。持有克隆而不是 `ServiceRef` 有两个理由：
+//! 单元测试可以用一个真实的 `SubagentCatalogService` 套在假后端上直接构造定义层，不必先造
+//! 一个 Cordis 上下文；协调器只需在装配（`apply`）时经 `ServiceRef::call` 取一次克隆，之后
+//! 每次派发都直接调用，不必为一次定义查询再走一遍服务引用。
+//!
+//! # 兜底与失败
+//!
+//! `agent_type` 为 `None` 时用内置的 [`general_purpose`]：不查目录，因此同名文件覆盖不了它。
+//! 定义名为 `Some` 但目录里没有时**报错**（[`AgentCoordinationError::AgentTypeNotFound`]），
+//! 绝不静默换成通用代理——否则一次失败的派发在调用方看来是成功的。
+//!
+//! 目录错误按“这次查询能不能拿到定义”映射：`NotFound` 是“没有这个类型”，
+//! `Invalid`/`Unavailable` 是“目录读不出可用定义”，`Conflict`/`Unsupported` 同样归到
+//! [`AgentCoordinationError::CatalogueUnavailable`]——目录自己拒绝这次查询时，定义无法作为
+//! 子代理派发，对派发层而言与目录暂时读不出来是同一个结论：拿不到定义。`detail` 取变体自带
+//! 的说明，契约保证这些文本不含文件内容。
+//!
+//! # 字段翻译
+//!
+//! - 系统提示原样透传（允许为空字符串）；
+//! - 工具策略的深度裁剪见 [`tools_for`]（C-3 规则）；
+//! - 模型字符串见 [`resolve_model`]：角色别名显式失败，不静默丢弃配置；
+//! - 权限模式映射成会话侧使用的 `snake_case` 名称——定义文件里写的是 camelCase
+//!   （`acceptEdits`），会话参数要的是 `accept_edits`，两者有意不同，不能直接复用
+//!   `AgentPermissionMode::as_str`；
+//! - `max_turns`、`background`、`isolation` 直接透传。
+//!
+//! 目录查询是同步的（文件来源每次重新扫描），定义层不接管线程调度：一次解析只查一个目录，
+//! 成本有界，与其它目录消费方保持同一口径。
+
+use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::subagent::{BoxFuture, CallerContext, IsolationMode};
+use agent_runtime_contracts::runtime::{ModelRef, ToolPolicy};
+use subagent_management_contracts::{
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMode,
+    AgentPermissionMode, SubagentCatalogService,
+};
+
+/// 内置通用代理的定义名；`agent_type` 未给出时用它。
+const GENERAL_PURPOSE_NAME: &str = "general-purpose";
+
+/// 内置通用代理的系统提示：一句固定说明，不依赖目录内容。
+const GENERAL_PURPOSE_PROMPT: &str =
+    "You are a general-purpose subagent. Complete the task you were given and report the result.";
+
+/// 派发工具的注册名；C-3 规则按这个名字判断要不要补进白名单，也按它判断是否已被禁用。
+///
+/// 与 `crate::tools` 里 `Agent` 工具的注册名必须一致：改这里就要同步改工具模块的 `AGENT_TOOL`，
+/// 否则“给子代理补上派发工具”会补一个工具运行时里不存在的名字。
+const AGENT_TOOL: &str = "Agent";
+
+/// 一次派发所依据的定义，字段已翻译成运行时直接可用的形状。
+///
+/// 由定义层产出、派发层放进 [`crate::subagent::types::DispatchPlan`]，执行层不再回查目录。
+/// `None` 一律表示“不覆盖”：工具策略不施加限制、模型沿用宿主默认、权限模式回退会话默认
+/// 模式（由会话/宿主决定）、不用隔离、不额外限制轮次。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ResolvedDefinition {
+    /// 解析到的定义名；内置兜底时为 `"general-purpose"`。
+    pub definition_name: String,
+    /// 定义给出的系统提示；执行层原样使用，不再拼装。
+    pub system_prompt: String,
+    /// 工具策略；`None` 表示定义没有声明任何工具约束。
+    pub tool_policy: Option<ToolPolicy>,
+    /// 定义给出的模型；`None` 表示沿用宿主默认模型。
+    pub model: Option<ModelRef>,
+    /// 会话权限模式，取 `snake_case` 名称；`None` 表示回退会话默认模式，具体取哪个由
+    /// 会话/宿主决定。
+    pub permission_mode: Option<String>,
+    /// 请求的隔离方式；当前只支持临时 git worktree。
+    pub isolation: Option<IsolationMode>,
+    /// 本次运行的最大轮次；`None` 表示不额外限制。
+    pub max_turns: Option<u32>,
+    /// 是否始终作为后台任务运行。
+    pub background: bool,
+}
+
+/// 定义解析端口：把请求里的 `agent_type` 解析成派发可用的定义。
+///
+/// 对象安全（返回 [`BoxFuture`]），因此派发层与协调器可以只持有
+/// `Arc<dyn SubagentDefinition>`。本 crate 的实现是 [`DefinitionLayer`]；定义解析不缓存
+/// 结果，每次派发都按当前目录内容重新解析。
+pub trait SubagentDefinition: Send + Sync {
+    /// 解析派发所用的定义；`None` 走内置通用代理。
+    ///
+    /// 失败约定：类型不在目录里返回 [`AgentCoordinationError::AgentTypeNotFound`]；目录给出
+    /// 不可派发的定义（`Invalid`/`Unavailable`/`Conflict`/`Unsupported`）返回
+    /// [`AgentCoordinationError::CatalogueUnavailable`]；`mode` 为
+    /// [`AgentMode::Primary`] 的定义返回 [`AgentCoordinationError::AgentModeNotSubagent`]；
+    /// 模型别名解析不了返回 [`AgentCoordinationError::UnsupportedModelAlias`]。
+    ///
+    /// `caller` 目前不参与解析（目录只按名称查定义）；参数保留是为了让派发链路把同一份调用方
+    /// 身份一路带下去，将来需要按调用方限定可见定义时不必改这个契约。
+    fn resolve_definition<'a>(
+        &'a self,
+        agent_type: Option<&'a str>,
+        caller: &'a CallerContext,
+    ) -> BoxFuture<'a, Result<ResolvedDefinition, AgentCoordinationError>>;
+}
+
+/// 基于 `SubagentCatalogService` 的定义层。
+///
+/// 持有目录的克隆副本（共享后端），理由见模块文档；克隆定义层共享同一份目录。
+#[derive(Clone)]
+pub struct DefinitionLayer {
+    /// 上游定义目录的克隆副本。
+    catalog: SubagentCatalogService,
+}
+
+impl DefinitionLayer {
+    /// 用给定目录构造定义层。
+    pub fn new(catalog: SubagentCatalogService) -> Self {
+        Self { catalog }
+    }
+}
+
+impl SubagentDefinition for DefinitionLayer {
+    /// 见 [`SubagentDefinition::resolve_definition`]。
+    fn resolve_definition<'a>(
+        &'a self,
+        agent_type: Option<&'a str>,
+        _caller: &'a CallerContext,
+    ) -> BoxFuture<'a, Result<ResolvedDefinition, AgentCoordinationError>> {
+        Box::pin(async move {
+            let Some(agent_type) = agent_type else {
+                return Ok(general_purpose());
+            };
+            let definition = self.catalog.get(agent_type).map_err(|error| match error {
+                AgentCatalogError::NotFound(_) => AgentCoordinationError::AgentTypeNotFound {
+                    agent_type: agent_type.to_owned(),
+                },
+                other => AgentCoordinationError::CatalogueUnavailable {
+                    detail: catalogue_detail(&other),
+                },
+            })?;
+            if definition.config.mode == AgentMode::Primary {
+                return Err(AgentCoordinationError::AgentModeNotSubagent {
+                    agent_type: agent_type.to_owned(),
+                });
+            }
+            resolve_fields(definition)
+        })
+    }
+}
+
+/// 内置通用代理的兜底定义：`agent_type` 未给出时使用，不查目录。
+///
+/// 定义名固定为 `general-purpose`，系统提示固定为上面那份内置说明；工具、模型、权限模式、
+/// 隔离与轮次上限都不覆盖，后台标志为 `false`（同步派发）。
+pub fn general_purpose() -> ResolvedDefinition {
+    ResolvedDefinition {
+        definition_name: GENERAL_PURPOSE_NAME.to_owned(),
+        system_prompt: GENERAL_PURPOSE_PROMPT.to_owned(),
+        tool_policy: None,
+        model: None,
+        permission_mode: None,
+        isolation: None,
+        max_turns: None,
+        background: false,
+    }
+}
+
+/// 把定义里的 model 字符串映射成运行时可用的 [`ModelRef`]。
+///
+/// 规则按顺序：
+/// 1. `None` → `None`（未声明，沿用宿主默认）；
+/// 2. `"inherit"` → `None`（继承父级，等价于不提交模型目标）；
+/// 3. `"smallModel"`/`"mainModel"`/`"deepModel"` → [`AgentCoordinationError::UnsupportedModelAlias`]
+///    ——角色别名要靠模型选择服务解析，本层拿不到选择结果，因此显式失败而不是猜一个模型；
+/// 4. 含 `/` → 只切一次，两段都必须非空，否则
+///    [`AgentCoordinationError::MissingField`]（`field` 为 `"model"`）；
+/// 5. 其余（裸模型标识）→ provider 为空串，模型是原字符串；运行时的模型访问层支持只给模型标识。
+///
+/// `effort` 映射到 `reasoning_effort`：`Level(n)` 用十进制数字，其余用固定的级别名。
+pub fn resolve_model(
+    model: Option<&str>,
+    effort: Option<AgentEffort>,
+) -> Result<Option<ModelRef>, AgentCoordinationError> {
+    let Some(model) = model else {
+        return Ok(None);
+    };
+    if model == "inherit" {
+        return Ok(None);
+    }
+    if matches!(model, "smallModel" | "mainModel" | "deepModel") {
+        return Err(AgentCoordinationError::UnsupportedModelAlias {
+            alias: model.to_owned(),
+        });
+    }
+    let (provider, model_id) = match model.split_once('/') {
+        Some((provider, model_id)) => {
+            if provider.is_empty() || model_id.is_empty() {
+                return Err(AgentCoordinationError::MissingField {
+                    field: "model".to_owned(),
+                });
+            }
+            (provider.to_owned(), model_id.to_owned())
+        }
+        None => (String::new(), model.to_owned()),
+    };
+    Ok(Some(ModelRef {
+        provider,
+        model: model_id,
+        reasoning_effort: effort.map(reasoning_effort),
+        max_tokens: None,
+    }))
+}
+
+/// C-3：按深度与工具名单决定子代理能看到的工具集合。
+///
+/// 从 `policy` 的副本出发（`None` 视为空策略），以下任一条成立就原样返回、不改写：
+/// - `inherit_fork`：继承型子代理沿用父会话的上下文与工具面，不在这里裁剪；
+/// - `deny` 里已有 `"Agent"`：定义明确禁止派发，不能被白名单补回来；
+/// - `depth >= max_depth`：已经到嵌套上限，补上派发工具只会让子代理有机会撞门控拒绝。
+///
+/// 其余情况只处理白名单：`allow` 为 `Some` 时补 `"Agent"` 再排序去重；`allow` 为 `None` 时
+/// 不动——`None` 表示定义**没有声明**白名单，运行时默认的工具集本来就包含派发工具，凭空造
+/// 一份白名单反而会把默认工具裁掉。
+pub fn tools_for(
+    policy: Option<&ToolPolicy>,
+    depth: u32,
+    max_depth: u32,
+    inherit_fork: bool,
+) -> ToolPolicy {
+    let mut resolved = policy.cloned().unwrap_or_default();
+    if inherit_fork || resolved.deny.iter().any(|tool| tool == AGENT_TOOL) || depth >= max_depth {
+        return resolved;
+    }
+    if let Some(allow) = resolved.allow.as_mut() {
+        allow.push(AGENT_TOOL.to_owned());
+        allow.sort();
+        allow.dedup();
+    }
+    resolved
+}
+
+/// 把目录错误变体自带的说明取出来做 `detail`；`NotFound` 不走这里。
+///
+/// 每个分支只取上游给出的文本，不读定义文件，也不拼接本机路径。
+fn catalogue_detail(error: &AgentCatalogError) -> String {
+    match error {
+        AgentCatalogError::NotFound(name) => format!("subagent {name} was not found"),
+        AgentCatalogError::Invalid(_, reason) => reason.clone(),
+        AgentCatalogError::Conflict(name) => format!("subagent {name} already exists"),
+        AgentCatalogError::Unsupported(reason) => reason.clone(),
+        AgentCatalogError::Unavailable(reason) => reason.clone(),
+    }
+}
+
+/// 把一份目录定义翻译成 [`ResolvedDefinition`]，失败只来自模型解析。
+fn resolve_fields(
+    definition: AgentDefinition,
+) -> Result<ResolvedDefinition, AgentCoordinationError> {
+    let AgentDefinition {
+        name,
+        system_prompt,
+        config,
+        ..
+    } = definition;
+    let model = resolve_model(config.model.as_deref(), config.effort)?;
+    Ok(ResolvedDefinition {
+        definition_name: name,
+        system_prompt,
+        tool_policy: tool_policy(&config),
+        model,
+        permission_mode: config.permission_mode.map(permission_mode),
+        isolation: config.isolation.map(isolation_mode),
+        max_turns: config.max_turns,
+        background: config.background,
+    })
+}
+
+/// 只在定义声明了工具约束时生成策略：`tools` 是 `Some`（含显式空列表）或排除项非空。
+fn tool_policy(config: &AgentConfig) -> Option<ToolPolicy> {
+    if config.tools.is_none() && config.disallowed_tools.is_empty() {
+        return None;
+    }
+    Some(ToolPolicy {
+        allow: config.tools.clone(),
+        deny: config.disallowed_tools.clone(),
+    })
+}
+
+/// 会话权限模式的 `snake_case` 名称；定义文件里的 camelCase 拼写不能直接拿来用。
+fn permission_mode(mode: AgentPermissionMode) -> String {
+    match mode {
+        AgentPermissionMode::Default => "default",
+        AgentPermissionMode::Plan => "plan",
+        AgentPermissionMode::AcceptEdits => "accept_edits",
+        AgentPermissionMode::DontAsk => "dont_ask",
+        AgentPermissionMode::BypassPermissions => "bypass_permissions",
+        AgentPermissionMode::Auto => "auto",
+    }
+    .to_owned()
+}
+
+/// 定义侧隔离方式到派发侧隔离方式的映射；两边当前都只有 worktree 一种。
+fn isolation_mode(isolation: AgentIsolation) -> IsolationMode {
+    match isolation {
+        AgentIsolation::Worktree => IsolationMode::Worktree,
+    }
+}
+
+/// 推理强度的字符串取值：命名级别用小写名，数字级别用十进制。
+fn reasoning_effort(effort: AgentEffort) -> String {
+    match effort {
+        AgentEffort::Low => "low".to_owned(),
+        AgentEffort::Medium => "medium".to_owned(),
+        AgentEffort::High => "high".to_owned(),
+        AgentEffort::Max => "max".to_owned(),
+        AgentEffort::Xhigh => "xhigh".to_owned(),
+        AgentEffort::Level(level) => level.to_string(),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/subagent/definition/tests.rs"]
+mod tests;

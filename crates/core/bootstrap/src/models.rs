@@ -17,6 +17,7 @@ use axum::http::HeaderMap;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
 use codeagent_plugin_agent_runtime::v1::application::{AppAccessError, AppService, AppState};
 use codeagent_plugin_authorization_and_approval::gateway::CapabilityGateway;
+use codeagent_plugin_model_custom::CatalogRefreshOutcome;
 use codeagent_plugin_session_management::storage::{SqliteStore, StorageError};
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
 use core_contracts::{ModelRouteScope, TurnLifecycleStore, VerifiedEventReader};
@@ -42,7 +43,10 @@ type AdmissionProvider = dyn Fn() -> Option<codeagent_plugin_agent_runtime::v1::
     + Sync;
 pub(crate) type ModelSettingsLoader =
     dyn Fn(&ModelRouteScope, &std::path::Path) -> io::Result<()> + Send + Sync;
-pub(crate) type ModelSettingsRefresh = dyn Fn(ModelRouteScope) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+pub(crate) type ModelSettingsRefresh = dyn Fn(
+        ModelRouteScope,
+        Option<tokio::time::Instant>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = CatalogRefreshOutcome> + Send>>
     + Send
     + Sync;
 
@@ -154,6 +158,11 @@ pub struct ServerState {
     pub(crate) transcript_session_models:
         Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
     session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
+    pub(crate) session_directories: Option<
+        cordis_rs::ServiceRef<
+            codeagent_plugin_session_management::plugin::codeagent::session::SessionDirectoryLookup,
+        >,
+    >,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
 }
 
@@ -214,6 +223,7 @@ impl ServerState {
             ask_user_question: None,
             transcript_session_models: None,
             session_service: None,
+            session_directories: None,
             maintenance_dispatch: None,
         }
     }

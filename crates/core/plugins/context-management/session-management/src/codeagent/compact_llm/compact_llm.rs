@@ -209,6 +209,14 @@ impl CompactLlm {
                 plan.direction,
                 phase,
             ) else {
+                // 无可再裁内容：这一阶段既不进 CompactTiming 也不重试，留一条 debug 说明原因。
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    phase = recovery_phase_name(phase),
+                    error.type = "prompt_too_long",
+                    "compact_llm_prompt_too_long_recovery_unavailable"
+                );
                 break;
             };
             self.timing.record_step(
@@ -318,6 +326,14 @@ fn recovery_step_name(phase: RecoveryPhase) -> &'static str {
     match phase {
         RecoveryPhase::TrimToolResults => "ptl_recovery_trim_tool_results",
         RecoveryPhase::DropCurrentTurn => "ptl_recovery_drop_current_turn",
+    }
+}
+
+/// 恢复阶段名：日志里用不含前缀的稳定标识。
+fn recovery_phase_name(phase: RecoveryPhase) -> &'static str {
+    match phase {
+        RecoveryPhase::TrimToolResults => "trim_tool_results",
+        RecoveryPhase::DropCurrentTurn => "drop_current_turn",
     }
 }
 

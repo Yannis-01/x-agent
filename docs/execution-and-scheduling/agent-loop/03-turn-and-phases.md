@@ -112,22 +112,28 @@ enum ModelRequestError {
 }
 ~~~
 
-#### 6.3.1 内容块事件
+#### 6.3.1 助手消息开始事件与内容块事件
 
-Model Request 读取模型流时，把流分片转换成消息内容块事件，通过 Cordis 宿主上下文 `emit` 发布。事件载荷直接使用 `core-wire` 的 wire 结构，订阅方按事件类型订阅：
+Model Request 读取模型流时，把流分片转换成助手消息开始事件和消息内容块事件，通过 Cordis 宿主上下文 `emit` 发布，订阅方按事件类型订阅：
 
 | 事件类型 | 名称 | 载荷 |
 |---|---|---|
+| `AssistantMessageStartedEvent` | `agent-runtime/assistant-message-started` | `agent_runtime_events::AssistantMessageStarted` |
+| `AssistantMessageFailedEvent` | `agent-runtime/assistant-message-failed` | `agent_runtime_events::AssistantMessageFailed` |
 | `MessagePartUpdatedEvent` | `agent-runtime/message-part-updated` | `core_wire::events::message::EventMessagePartUpdated` |
 | `MessagePartDeltaEvent` | `agent-runtime/message-part-delta` | `core_wire::events::message::EventMessagePartDelta` |
 
-两个事件类型定义在 `agent-runtime-events` crate。没有宿主上下文时 Loop 不请求模型，因此不存在没有发布方的内容块事件。
+四个事件类型定义在 `agent-runtime-events` crate。内容块事件的载荷直接使用 `core-wire` 的 wire 结构。没有宿主上下文时 Loop 不请求模型，因此不存在没有发布方的事件。
+
+助手消息开始事件在响应开始、这次回复的消息标识确定时发布，每条回复一次：载荷带会话标识、消息标识，以及本次运行指定的模型提供方、模型和模式（没有指定模型时取模型服务实际解析到的模型，模式和提供方为空）。组合根把它映射为对外的 `message.created`，`info.role` 为 `assistant`，客户端据此先认定这一轮的助手消息，正文随后由内容块事件和会话写入产生的 `message.updated` 带出。`info` 只带 `core-wire` 的 `AssistantMessage` 已有的字段，整条通知可以按契约严格解码；参考实现在这里使用的 `finish: started` 还不在契约的 `AssistantMessageFinish` 里，所以不带。
+
+一次尝试没有等到成功结束（被重试取代、模型流出错或运行被中止），Loop 发布助手消息失败事件，带上它认定时的消息标识、模型和认定时刻，以及没有完成的原因。组合根把它映射为对外的 `message.updated`：`info` 是开始时的消息头，加上 `finish: failed`、`time.completed` 和 `error.message`。与参考实现一致，消息保留并标记为失败，不撤销；成功结束的回复不产生这条通知。
 
 发布规则：
 
 | 流分片 | 发布的事件 |
 |---|---|
-| `Chunk::BlockStart` | 不发布事件。它是本次模型回复的开始标记，不代表任何内容块开始；Loop 在此时采用模型调用给出的消息标识 |
+| `Chunk::BlockStart` | 一个助手消息开始事件。它是本次模型回复的开始标记，不代表任何内容块开始；Loop 在此时采用模型调用给出的消息标识。适配器没有给出这个标记时，改为在该回复第一个内容块分片到达时发布 |
 | 正文块或推理块的第一个增量分片 | 一个 `message.part.updated`：该块的快照，文字为空，`time` 只有 `start` |
 | `Chunk::TextDelta` | 一个 `message.part.delta`，`field` 为 `text` |
 | `Chunk::ReasoningDelta` | 一个 `message.part.delta`，`field` 为 `thinking` |

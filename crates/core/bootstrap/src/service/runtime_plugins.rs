@@ -12,6 +12,7 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
+use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
@@ -40,7 +41,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_llm::Compact
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session::{
+    SessionDirectoryLookup, SessionPlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
@@ -66,6 +69,7 @@ use context_management_contracts::session_management::service::compact::{
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use fs_contracts::services::FileSystemService;
 use mcp_contracts::McpService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
@@ -406,6 +410,12 @@ pub(super) async fn mount_context(
         )
         .await?;
     state.bind_session_service(session_service);
+    state.session_directories = Some(
+        runtime
+            .context()
+            .get::<SessionDirectoryLookup>()
+            .map_err(io::Error::other)?,
+    );
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
@@ -469,10 +479,48 @@ pub(super) async fn mount_agent_runtime(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
     state: &mut ServerState,
+    data_dir: &Path,
 ) -> io::Result<()> {
     let service = mount_v2(runtime, tool_runtime).await?;
     state.bind_agent_runtime(service);
-    mount_session_controller(runtime).await
+    mount_session_controller(runtime).await?;
+    mount_agent_coordination(runtime, tool_runtime, data_dir).await
+}
+
+/// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
+/// 真实会话里的工具阶段才能派发子代理与派生团队成员。
+///
+/// 依赖工具运行时、对话运行时、会话与会话元数据、子代理定义目录、文件与存储服务：这些都是
+/// `mount`/`mount_context`/`mount_v2` 已发布的服务槽。没有工作区绑定（`FileSystemService` 缺席）
+/// 或工具运行时缺席时只记一条 WARN 并跳过——团队档案要落盘，缺文件服务时插件本就不该挂载。
+/// 已在册时直接返回：对话运行时因模型服务重新发布而再次挂载时，依赖它的本插件已按代次重启。
+async fn mount_agent_coordination(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let Some(tools) = tool_runtime else {
+        tracing::warn!("tool runtime is absent; agent coordination is not mounted");
+        return Ok(());
+    };
+    if runtime.context().get::<AgentCoordinationService>().is_ok() {
+        return Ok(());
+    }
+    if runtime.service::<FileSystemService>().is_err() {
+        tracing::warn!("the file system service is absent; agent coordination is not mounted");
+        return Ok(());
+    }
+    runtime
+        .mount_service::<_, AgentCoordinationService>(
+            codeagent_plugin_agent_coordination::AgentCoordinationPlugin,
+            codeagent_plugin_agent_coordination::AgentCoordinationConfig {
+                tool_authority: tools.authority.clone(),
+                teams_root: data_dir.join(".cac").join("teams"),
+                gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {

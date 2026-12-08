@@ -15,6 +15,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::SessionApi;
@@ -60,6 +61,8 @@ pub(crate) struct SessionInner {
     pub(crate) events: Arc<dyn SessionEventSink>,
     /// 运行配置。
     pub(crate) config: SessionConfig,
+    /// 设置服务：缺席时 compact 前消息一律按默认值（展示）处理。
+    pub(crate) settings: Option<SettingsProvider>,
     /// 时钟。
     pub(crate) clock: Clock,
     /// 随机源。
@@ -98,12 +101,21 @@ impl Session {
                 meta,
                 events,
                 config,
+                settings: None,
                 clock: Arc::new(|| (ids::now_epoch_ms(), ids::now_iso8601())),
                 random: Arc::new(ids::new_random),
                 registry: RwLock::new(Registry::default()),
                 ranker: Arc::new(OnceLock::new()),
             }),
         }
+    }
+
+    /// 注入设置服务（适配器接线 / 测试接缝）；须在 `Session` 被克隆共享之前调用。
+    pub fn with_settings(mut self, settings: SettingsProvider) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("session seams are set before the session is shared")
+            .settings = Some(settings);
+        self
     }
 
     /// 替换时钟（测试接缝）；须在 `Session` 被克隆共享之前调用。
@@ -333,6 +345,28 @@ impl Session {
     /// 注册表的写锁。
     pub(super) fn write_registry(&self) -> Result<RwLockWriteGuard<'_, Registry>, SessionError> {
         self.inner.registry.write().map_err(|_| registry_poisoned())
+    }
+
+    pub(crate) fn has_current_directory(
+        &self,
+        canonical_directory: &Path,
+    ) -> Result<bool, SessionError> {
+        // Resolve paths after dropping the registry lock. A session may close after the snapshot.
+        let ids = self.read_registry()?.live_ids();
+        for id in ids {
+            let cwd = match self.get_cwd(&id) {
+                Ok(cwd) => cwd,
+                Err(SessionError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if cwd
+                .canonicalize()
+                .is_ok_and(|cwd| cwd == canonical_directory)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 

@@ -1,0 +1,479 @@
+//! `agent_coordination` 的 Cordis 适配器。
+//!
+//! 适配层只声明上游依赖与生命周期；子代理派发、门控、团队编排、工具注册都在业务模块里。
+//! Service 名不是插件身份：逻辑插件身份见 [`crate::DESCRIPTOR`]。
+//!
+//! # 装配顺序
+//!
+//! [`apply`](Plugin::apply) 固定按下列顺序执行，任何一步失败都不留下"半个装配"：
+//!
+//! 1. **取上游 `Arc`**：七个必需服务全部解析成功才开始（缺席即失败），可选服务缺席按能力降级。
+//! 2. **造一次代次取消令牌**：团队档案层、消息箱层、成员台账与关闭协调器共用它；代次退出时
+//!    `cancel` 它，在途成员轮次随之收场。
+//! 3. **发布服务槽**：`context.provide(AgentCoordinationService { subagent, team })`。
+//! 4. **注册四个工具**：`Agent` 恒注册；`TeamCreate`/`TeamDelete`/`SendMessage` 只在团队特性
+//!    开关打开时注册。开关的取值口径是"只有显式关闭才算关闭"：未配置（含开关服务缺席）按打开处理，
+//!    开关服务缺席时另记一条 WARN。团队特性关闭时 `Agent` 的团队分支固定拒绝
+//!    （`feature_disabled`），不会走到建队/派生。四个回执留着给清理用。
+//! 5. **注册静态段**：上下文附件服务在位时登记团队名册静态段与序列化器。
+//! 6. **登记一个有序 defer**：注销工具 → 排空注册 → 取消并 join 成员轮次 → 注销静态段 → 清缓存。
+//!
+//! # 为什么取 `Arc` 而不是 `ServiceRef`
+//!
+//! 这些句柄要交给**长期存活**的层（执行器、协调器、台账、以及代次退出时才会跑到的清理闭包），
+//! 它们的生命周期比一次调用长得多；`ServiceRef` 的租约按调用边界设计，装进层里会一直占着
+//! provider 的资源，直到整代退出。宿主在 `apply` 里取一次 `Arc`，等价于"这一代钉住这份服务
+//! 实例"，与本插件不支持 `apply` 后热重载的事实一致。
+//!
+//! # 不做的事
+//!
+//! - **不启动孤儿团队回收**：`apply` 里没有"当前会话"，`OrphanSweeper` 的判据（可解析、不属
+//!   当前会话、无活跃成员、超过保留期）只能由宿主在确认没有别的活跃会话时调用
+//!   `cleanup_orphan_teams`。装配只把回收器交给团队协调器。
+//! - **不接审批桥接与成员模式切换**：`PendingPermissionAsksService`、
+//!   `SessionPermissionModeSwitchService`、`SessionPermissionModeQueryService` 仍在
+//!   [`inject`](Plugin::inject) 里声明（装配期解析一次以暴露缺席事实），但本代次没有消费者；
+//!   审批桥接与成员模式切换随各自的工具/编排任务接线。
+
+use std::io;
+use std::sync::{Arc, Mutex};
+
+use agent_coordination_contracts::AgentCoordinationService;
+use agent_coordination_contracts::ports::TaskRuntimePort;
+use agent_coordination_contracts::subagent::Subagent;
+use agent_coordination_contracts::team::AgentTeam;
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use configuration_and_feature_flags_contracts::FeatureFlagSdk;
+use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
+use context_management_contracts::session::service::{
+    SessionForkService, SessionMetaService, SessionService,
+};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use fs_contracts::FileSystemService;
+use permission_contracts::{
+    PendingPermissionAsksService, SessionPermissionModeQueryService,
+    SessionPermissionModeSwitchService,
+};
+use storage_contracts::StorageService;
+use subagent_management_contracts::SubagentCatalogService;
+use tool_execution_contracts::{
+    ScopeKey, ToolCatalog, ToolDefinition, ToolRegistration, ToolRegistrationOptions,
+    ToolRegistrationOwner, ToolRuntimeService, ToolSourceId,
+};
+
+use crate::ports::DisabledTaskRuntime;
+use crate::subagent::definition::DefinitionLayer;
+use crate::subagent::gating::DispatchGate;
+use crate::subagent::{
+    BackgroundExecution, DispatchLayer, InheritedExecution, RecoveryLayer, ResultLayer,
+    SubagentCoordinator, SubagentPorts, SubagentResults, SyncExecution,
+};
+use crate::team::{
+    ArchiveLayer, CoordinatorTeamContext, IdentityLayer, InProcessLocation, LifecycleLayer,
+    Mailbox, MailboxLayer, MemberLedger, OrphanSweeper, ShutdownCoordinator, TeamArchive,
+    TeamContextCache, TeamContextSource, TeamCoordinator, TeamPaths, TeamPorts,
+};
+use crate::tools::{agent_tool, message_tool, team_tools, tool_source_id};
+
+/// 团队特性开关的键：`false` 时不注册三个团队工具（`Agent` 的团队分支随之不可达）。
+const TEAM_FEATURE: &str = "team.enabled";
+
+/// 孤儿团队保留期（天）；`0` 表示不看创建时间。
+///
+/// 装配契约（[`crate::AgentCoordinationConfig`]）当前没有这个字段，因此取一个保守的默认值：
+/// 回收只在宿主显式调用时发生，而"太新"的目录宁可留着。保留期的来历见
+/// [`OrphanSweeper::new`](crate::team::OrphanSweeper::new) 的文档。
+const ORPHAN_RETENTION_DAYS: u64 = 7;
+
+/// 代次清理的标签：每一代只登记这一个 defer。
+const DEFER_LABEL: &str = "agent-coordination";
+
+/// 协同插件本体。
+pub struct AgentCoordinationPlugin;
+
+impl Plugin for AgentCoordinationPlugin {
+    type Config = crate::AgentCoordinationConfig;
+    type Input = crate::AgentCoordinationConfig;
+    type PrepareError = io::Error;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        crate::PLUGIN_ID
+    }
+
+    /// 配置校验即准备：团队目录必须是绝对路径，门控阈值必须非零。
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// 上游依赖声明。
+    ///
+    /// 七个必需服务构成协同层的工作面：工具注册与执行、代理运行、会话与元数据、代理定义
+    /// 目录、文件与存储承载。其余是可选能力：会话分叉（继承型子代理）、附件（leader 注入与
+    /// 邮箱排空）、会话权限模式（成员模式切换与查询）、审批（高危操作）、特性开关（团队开关）。
+    /// 可选服务缺席时对应能力降级或关闭，不阻塞装配。
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+            .require::<ToolRuntimeService>()
+            .require::<AgentRuntimeService>()
+            .require::<SessionService>()
+            .require::<SessionMetaService>()
+            .require::<SubagentCatalogService>()
+            .require::<FileSystemService>()
+            .require::<StorageService>()
+            .optional::<SessionForkService>()
+            .optional::<ContextAttachmentsService>()
+            .optional::<SessionPermissionModeSwitchService>()
+            .optional::<SessionPermissionModeQueryService>()
+            .optional::<PendingPermissionAsksService>()
+            .optional::<FeatureFlagSdk>()
+    }
+
+    /// 装配：发布服务槽、注册四个工具与团队名册静态段，并登记一个有序 defer。
+    ///
+    /// 顺序与失败语义见模块文档。必需的七个服务缺席时返回 [`io::Error`] 且**不**发布任何东西；
+    /// 已经注册到工具运行时上的回执会在返回错误之前注销，避免外部注册表留下无主的工具。
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), io::Error> {
+        // 1. 必需服务：任何一个缺席都直接失败，不进入下面的半装配路径。
+        let tool_runtime = required::<ToolRuntimeService>(&context)?;
+        let agent_runtime = required::<AgentRuntimeService>(&context)?;
+        let session = required::<SessionService>(&context)?;
+        let session_meta = required::<SessionMetaService>(&context)?;
+        let catalog = required::<SubagentCatalogService>(&context)?;
+        let fs = required::<FileSystemService>(&context)?;
+        let storage = required::<StorageService>(&context)?;
+        // 可选服务：缺席即降级（继承型子代理、附件静态段、团队工具开关）。
+        let fork = optional::<SessionForkService>(&context);
+        let attachments = optional::<ContextAttachmentsService>(&context);
+        // 这三个服务本代次没有读取点（见模块文档"不做的事"），但仍然解析一次：装配期就能看出
+        // 宿主有没有提供它们，而不是等到第一次审批/模式切换才发现。
+        let _permission_switch = optional::<SessionPermissionModeSwitchService>(&context);
+        let _permission_query = optional::<SessionPermissionModeQueryService>(&context);
+        let _pending_asks = optional::<PendingPermissionAsksService>(&context);
+        let feature_flags = optional::<FeatureFlagSdk>(&context);
+
+        // 2. 一次代次的取消令牌：团队三层、成员台账与关闭协调器共用。
+        let signal = core_contracts::CancellationToken::new();
+
+        // 3. 子代理五层 + 三种执行形态 + 任务运行时端口。
+        //
+        // 任务运行时端口目前恒不可用（Task 插件未落地）：后台能力因此整体关闭，后台请求按同步
+        // 执行，成员推进只由成员台账承担。
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(DisabledTaskRuntime::new());
+        let gates = config.gates;
+        let gate = Arc::new(DispatchGate::new(gates));
+        let dispatch = DispatchLayer::new(gate.clone(), gates, task_runtime.is_available());
+        // 结果层一份：三种执行形态在 `run_agent` 返回后都要把 submission 标识写回同一份台账，
+        // 协调器与恢复层读的也是它。
+        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(gate.clone()));
+        let subagent: Arc<dyn Subagent> = Arc::new(SubagentCoordinator::new(SubagentPorts {
+            definition: Arc::new(DefinitionLayer::new(catalog.as_ref().clone())),
+            dispatch: Arc::new(dispatch),
+            sync: Arc::new(SyncExecution::new(
+                agent_runtime.clone(),
+                session.clone(),
+                results.clone(),
+            )),
+            background: Arc::new(BackgroundExecution::new(
+                agent_runtime.clone(),
+                session.clone(),
+                task_runtime.clone(),
+                results.clone(),
+            )),
+            inherited: Arc::new(InheritedExecution::new(
+                agent_runtime.clone(),
+                session.clone(),
+                fork,
+                task_runtime.clone(),
+                results.clone(),
+            )),
+            results,
+            recovery: Arc::new(RecoveryLayer::new(
+                gate,
+                agent_runtime.clone(),
+                session.clone(),
+            )),
+            task_runtime: task_runtime.clone(),
+            runtime: agent_runtime.clone(),
+        }));
+
+        // 4. 团队六层 + 协调器。台账只有一份：生命周期层派生轮次，关闭协调器取消轮次。
+        let paths = TeamPaths::new(config.teams_root.clone());
+        let archive: Arc<dyn TeamArchive> =
+            Arc::new(ArchiveLayer::new(fs.clone(), paths.clone(), signal.clone()));
+        let mailbox: Arc<dyn Mailbox> = Arc::new(MailboxLayer::new(
+            storage,
+            fs,
+            session_meta.clone(),
+            paths.clone(),
+            signal.clone(),
+        ));
+        let identity = Arc::new(IdentityLayer::new(session_meta, archive.clone()));
+        let ledger = Arc::new(Mutex::new(MemberLedger::new(signal.clone())));
+        let lifecycle = LifecycleLayer::new(
+            agent_runtime.clone(),
+            session.clone(),
+            archive.clone(),
+            mailbox.clone(),
+            identity.clone(),
+            ledger.clone(),
+        );
+        let shutdown = Arc::new(ShutdownCoordinator::new(
+            agent_runtime.clone(),
+            session,
+            archive.clone(),
+            mailbox.clone(),
+            identity.clone(),
+            ledger.clone(),
+            task_runtime,
+            signal.clone(),
+        ));
+        let sweeper = Arc::new(OrphanSweeper::new(
+            archive.clone(),
+            paths.clone(),
+            agent_runtime.clone(),
+            ORPHAN_RETENTION_DAYS,
+        ));
+        // 名册快照缓存：求值端口写、静态段读，两边必须是同一份。
+        let cache = Arc::new(TeamContextCache::new());
+        let team_context = Arc::new(CoordinatorTeamContext::new(
+            archive.clone(),
+            agent_runtime.clone(),
+            cache.clone(),
+        ));
+        let team = Arc::new(TeamCoordinator::with_cache(
+            TeamPorts {
+                archive,
+                mailbox,
+                identity,
+                location: Arc::new(InProcessLocation),
+                lifecycle: Arc::new(lifecycle.clone()),
+                shutdown,
+                sweeper,
+                attachments: attachments.clone(),
+                team_context: team_context.clone(),
+                runtime: agent_runtime,
+                paths,
+            },
+            cache.clone(),
+        ));
+        let team_port: Arc<dyn AgentTeam> = team;
+
+        // 5. 发布服务槽：此后本代次对外可见。
+        context
+            .provide(Arc::new(AgentCoordinationService {
+                subagent: subagent.clone(),
+                team: team_port.clone(),
+            }))
+            .map_err(|_| {
+                io::Error::other("the agent coordination service could not be published")
+            })?;
+
+        // 6. 注册四个工具。团队特性关闭时只注册 `Agent`，并且它的团队分支固定拒绝
+        //    `feature_disabled`（见 tools::agent_tool::definition 的 `team_enabled` 入参）。
+        let team_on = team_enabled(feature_flags.as_deref());
+        let scope = config.tool_authority.root_scope();
+        let source = tool_source_id()
+            .map_err(|_| io::Error::other("the coordination tool source is invalid"))?;
+        let mut registrations: Vec<ToolRegistration> = Vec::new();
+        let agent = agent_tool::definition(subagent.clone(), team_port.clone(), team_on)
+            .map_err(|_| io::Error::other("the Agent tool definition is invalid"))?;
+        register_tool(&tool_runtime, &scope, &source, agent, &mut registrations)?;
+        if team_on {
+            let team_tools = [
+                team_tools::create_definition(team_port.clone()),
+                team_tools::delete_definition(team_port.clone()),
+                message_tool::send_message_definition(team_port),
+            ];
+            for definition in team_tools {
+                let definition = match definition {
+                    Ok(definition) => definition,
+                    Err(_) => {
+                        retire_tools(&tool_runtime, &registrations).await;
+                        return Err(io::Error::other("a team tool definition is invalid"));
+                    }
+                };
+                if let Err(error) = register_tool(
+                    &tool_runtime,
+                    &scope,
+                    &source,
+                    definition,
+                    &mut registrations,
+                ) {
+                    retire_tools(&tool_runtime, &registrations).await;
+                    return Err(error);
+                }
+            }
+        }
+
+        // 7. 静态段：附件服务在位才注册；失败只降级（见模块文档），不让整代装配失败。
+        let section = match &attachments {
+            Some(service) => {
+                let source: Arc<dyn TeamContextSource> = team_context;
+                match crate::team::attachments::register(service, source) {
+                    Ok(handle) => Some(handle),
+                    Err(error) => {
+                        tracing::warn!(
+                            code = error.code(),
+                            "the team context attachment section could not be registered"
+                        );
+                        None
+                    }
+                }
+            }
+            None => None,
+        };
+
+        // 8. 一个有序 defer。各步彼此隔离：一步失败只记日志，后续步骤照常执行完。
+        let cleanup_runtime = tool_runtime.clone();
+        let cleanup_registrations = registrations.clone();
+        let cleanup_attachments = attachments.clone();
+        let cleanup_section = section.clone();
+        let cleanup_lifecycle = lifecycle;
+        let cleanup_ledger = ledger;
+        let cleanup_signal = signal;
+        let cleanup_cache = cache;
+        let deferred = context.defer(DEFER_LABEL, move || async move {
+            // (a) 注销四个工具：先撤注册面，新的调用不再被受理。
+            for registration in &cleanup_registrations {
+                if cleanup_runtime.unregister(registration).is_err() {
+                    tracing::warn!(
+                        "a coordination tool registration could not be withdrawn on dispose"
+                    );
+                }
+            }
+            // (b) 排空各自的在途调用：注销只撤注册面，不等待已经受理的调用。
+            for registration in &cleanup_registrations {
+                if cleanup_runtime
+                    .drain_registration(registration)
+                    .await
+                    .is_err()
+                {
+                    tracing::warn!(
+                        "a coordination tool registration could not be drained on dispose"
+                    );
+                }
+            }
+            // (c) 代次令牌 → 台账 → drain：取消在途成员轮次并 join 它们。
+            //
+            // 这里的 `drain_rounds` 是代次退出的唯一调用点（它关闭共享台账）；成员终止走的是
+            // `ShutdownCoordinator::terminate → cancel_member`，不经过这里。join **没有超时**：
+            // 已经受理的同步工具调用可能仍在跑，代次退出必须等它们真的结束。
+            cleanup_signal.cancel();
+            {
+                let ledger = crate::team::lock(&cleanup_ledger);
+                ledger.cancel_all();
+            }
+            cleanup_lifecycle.drain_rounds().await;
+            // (d) 注销静态段：此后不再有新请求求值本段。
+            if let (Some(service), Some(handle)) = (&cleanup_attachments, cleanup_section) {
+                crate::team::attachments::unregister(service, handle);
+            }
+            // (e) 清空名册快照：下一代不能读到上一代的名册。
+            cleanup_cache.clear_all();
+            // 各步都已自行吞掉失败并记日志；整段以 `Ok` 收场，避免框架把"部分清理失败"升级为
+            // 一次代次退出失败（那会掩盖已经完成的清理事实）。
+            Ok::<(), io::Error>(())
+        });
+        if deferred.is_err() {
+            retire_tools(&tool_runtime, &registrations).await;
+            if let (Some(service), Some(handle)) = (&attachments, section) {
+                crate::team::attachments::unregister(service, handle);
+            }
+            return Err(io::Error::other(
+                "the agent coordination cleanup could not be registered",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// 解析一个必需服务并钉住它的 `Arc`；缺席时的错误文案固定，只带服务名。
+fn required<S: Service>(context: &PluginRunContext) -> Result<Arc<S>, io::Error> {
+    context
+        .get::<S>()
+        .map(|reference| {
+            reference
+                .trace(context.context().clone())
+                .original()
+                .clone()
+        })
+        .map_err(|_| io::Error::other(format!("the required {} service is not published", S::NAME)))
+}
+
+/// 解析一个可选服务；缺席返回 `None`（对应的能力降级或关闭）。
+fn optional<S: Service>(context: &PluginRunContext) -> Option<Arc<S>> {
+    context.get::<S>().ok().map(|reference| {
+        reference
+            .trace(context.context().clone())
+            .original()
+            .clone()
+    })
+}
+
+/// 团队特性是否打开。
+///
+/// 取值口径是"**只有显式关闭才算关闭**"：用一个缺省为 `true` 的布尔读开关，而不是 `is_on`
+/// （`is_on` 把未知键读成 `false`）。两者的差别正是"宿主接了开关基础设施但没配这一项"：
+/// - 开关服务在位、键未配置 → 按打开处理（与缺省值一致，不会悄悄丢掉三个团队工具）；
+/// - 开关服务在位、显式 `false` → 关闭；
+/// - 开关服务**缺席** → 按打开处理并记一条 WARN（宿主没有接开关基础设施时，团队能力是设计上的
+///   默认能力；静默关闭会让"没配开关"变成"功能消失"）。
+fn team_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
+    match flags {
+        Some(flags) => flags.get_feature_value::<bool>(TEAM_FEATURE, true),
+        None => {
+            tracing::warn!(
+                feature = TEAM_FEATURE,
+                "the feature flag service is absent; the team tools are registered as if the feature were on"
+            );
+            true
+        }
+    }
+}
+
+/// 注册一个工具：每次注册用自己的 owner（回执互相独立）与同一个来源标识。
+fn register_tool(
+    runtime: &ToolRuntimeService,
+    scope: &ScopeKey,
+    source: &ToolSourceId,
+    definition: ToolDefinition,
+    registrations: &mut Vec<ToolRegistration>,
+) -> Result<(), io::Error> {
+    let options = ToolRegistrationOptions::new(ToolRegistrationOwner::new(), source.clone());
+    let registration = runtime
+        .register(scope, definition, options)
+        .map_err(|_| io::Error::other("a coordination tool could not be registered"))?;
+    registrations.push(registration);
+    Ok(())
+}
+
+/// 回滚已经注册的工具：先注销、再逐个排空，与代次清理的顺序一致（裁决 88）。
+///
+/// 装配失败时工具运行时是外部的注册表，框架不会替我们撤掉这些登记；只注销不排空会留下"注册面
+/// 已撤、在途调用还没结束"的窗口，因此这里按 defer 的同一顺序把两步都做完。失败只记固定告警：
+/// 回滚是尽力而为的收尾，原始错误才是调用方要看的东西。
+async fn retire_tools(runtime: &ToolRuntimeService, registrations: &[ToolRegistration]) {
+    for registration in registrations {
+        if runtime.unregister(registration).is_err() {
+            tracing::warn!(
+                "a coordination tool registration could not be withdrawn after a failed assembly"
+            );
+        }
+    }
+    for registration in registrations {
+        if runtime.drain_registration(registration).await.is_err() {
+            tracing::warn!(
+                "a coordination tool registration could not be drained after a failed assembly"
+            );
+        }
+    }
+}
+
+mod factory;
+pub use factory::{Activation, Factory};

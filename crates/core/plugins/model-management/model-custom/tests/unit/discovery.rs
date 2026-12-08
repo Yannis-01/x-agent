@@ -368,22 +368,40 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
         llm.call(|runtime, _| runtime.providers()[0].models.clone())
             .unwrap()
     };
-    tokio::join!(active.refresh_if_expired(publish), async {
+    let (failed, ()) = tokio::join!(active.refresh(None, publish), async {
         gateway.started.notified().await;
-        tokio::time::timeout(Wait::from_millis(200), active.refresh_if_expired(publish))
+        tokio::time::timeout(Wait::from_millis(200), active.refresh(None, publish))
             .await
             .expect("a second reader should not wait for the gateway");
         assert_eq!(model_ids(), [DEFAULT, MANUAL]);
         gateway.respond.notify_one();
     });
-    active.refresh_if_expired(publish).await;
+    assert!(failed.failed);
+    assert!(!failed.published);
+    active.refresh(None, publish).await;
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 1);
     assert_eq!(model_ids(), [DEFAULT, MANUAL]);
 
     active.current.lock().await.retry_at = Some(tokio::time::Instant::now());
-    active.refresh_if_expired(publish).await;
+    let success = active.refresh(None, publish).await;
+    assert!(success.published);
+    assert!(!success.failed);
+    let partial: CatalogRefreshOutcome = [success, failed].into_iter().collect();
+    assert!(partial.published && partial.failed);
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
     assert_eq!(model_ids(), [CACHED, DEFAULT, MANUAL]);
+    assert_eq!(
+        active.refresh(None, publish).await,
+        CatalogRefreshOutcome::default()
+    );
+    assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
+    let requested_at = tokio::time::Instant::now();
+    assert!(active.refresh(Some(requested_at), publish).await.published);
+    assert_eq!(
+        active.refresh(Some(requested_at), publish).await,
+        CatalogRefreshOutcome::default()
+    );
+    assert_eq!(gateway.calls.load(Ordering::Relaxed), 3);
     custom.dispose().await.unwrap();
     catalog.dispose().await.unwrap();
 }
