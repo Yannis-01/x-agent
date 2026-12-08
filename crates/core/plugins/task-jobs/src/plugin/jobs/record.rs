@@ -37,6 +37,8 @@ pub struct JobRecord {
     interrupted: Mutex<Option<RecoveryErrorType>>,
     /// 结算提交后关闭，供阻塞读取与等待方释放。
     pub(super) done: Mutex<Option<oneshot::Sender<()>>>,
+    /// 进程监督任务已启动；句柄登记与 start 返回两处都可能是首次触发。
+    pub(super) supervised: AtomicBool,
 }
 
 /// 注册表对外发布的 Cordis 服务。
@@ -150,6 +152,7 @@ impl JobRecord {
             summary: Mutex::new(None),
             interrupted: Mutex::new(None),
             done: Mutex::new(Some(done)),
+            supervised: AtomicBool::new(false),
         }
     }
 

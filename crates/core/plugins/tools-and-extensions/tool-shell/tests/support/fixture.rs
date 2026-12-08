@@ -93,12 +93,26 @@ pub struct Fixture {
     pub policy_id: ToolPolicyId,
     pub decision: Arc<Mutex<PreToolDecision>>,
     pub seen: Arc<Mutex<Vec<Arc<ToolPolicyInput>>>>,
+    /// The task registry port handed to the tool, when the test asked for one.
+    pub jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     producers: Mutex<Vec<FiberHandle>>,
 }
 
 impl Fixture {
     pub async fn new() -> Self {
         Self::configured(ShellKind::Bash, |_, _| {}, Some(PreToolDecision::Allow)).await
+    }
+
+    /// Mount the tool with a real task registry so `run_in_background` is accepted.
+    pub async fn with_jobs(kind: ShellKind, jobs: Arc<dyn task_jobs_contracts::TaskJobs>) -> Self {
+        Self::assemble_with_jobs(
+            kind,
+            |_, _| {},
+            Some(PreToolDecision::Allow),
+            true,
+            Some(jobs),
+        )
+        .await
     }
 
     /// Mount the tool so it requires a before policy that the host never installs.
@@ -133,6 +147,16 @@ impl Fixture {
         adjust: impl FnOnce(&mut ShellForegroundOptions, &mut ShellExecutorPluginConfig),
         policy: Option<PreToolDecision>,
         declare_policy: bool,
+    ) -> Self {
+        Self::assemble_with_jobs(kind, adjust, policy, declare_policy, None).await
+    }
+
+    async fn assemble_with_jobs(
+        kind: ShellKind,
+        adjust: impl FnOnce(&mut ShellForegroundOptions, &mut ShellExecutorPluginConfig),
+        policy: Option<PreToolDecision>,
+        declare_policy: bool,
+        jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     ) -> Self {
         let root = ShellTestDirectory::create();
         let policy_id = ToolPolicyId::new();
@@ -196,7 +220,8 @@ impl Fixture {
             .plugin(ShellExecutorPlugin, shell_config.clone())
             .await
             .unwrap();
-        let rewrite = install_rewriter(&context, authority.root_scope(), kind).await;
+        let rewrite =
+            install_rewriter(&context, authority.root_scope(), kind, jobs.is_some()).await;
         let seen = Arc::new(Mutex::new(Vec::new()));
         let decision = Arc::new(Mutex::new(policy.clone().unwrap_or(PreToolDecision::Allow)));
         if policy.is_some() {
@@ -225,6 +250,7 @@ impl Fixture {
                     registration: registration(),
                     required_capabilities: vec![capability.clone()],
                     options: options.clone(),
+                    jobs: jobs.clone(),
                     required_rewrite: rewrite,
                     required_before,
                 },
@@ -250,6 +276,7 @@ impl Fixture {
             policy_id,
             decision,
             seen,
+            jobs,
             producers: Mutex::new(Vec::new()),
         }
     }
@@ -335,10 +362,11 @@ async fn install_rewriter(
     context: &Context,
     scope: ScopeKey,
     kind: ShellKind,
+    jobs: bool,
 ) -> ToolInputRewriteRegistration {
     let rewriter = match kind {
-        ShellKind::Bash => codeagent_plugin_tool_shell::bash_rewriter(),
-        ShellKind::PowerShell => codeagent_plugin_tool_shell::powershell_rewriter(),
+        ShellKind::Bash => codeagent_plugin_tool_shell::bash_rewriter(jobs),
+        ShellKind::PowerShell => codeagent_plugin_tool_shell::powershell_rewriter(jobs),
     };
     let output = Arc::new(Mutex::new(None));
     context

@@ -419,8 +419,8 @@ async fn mount_shells(
     .unwrap();
     for kind in shells {
         let (tool, rewriter) = match kind {
-            ShellKind::Bash => ("bash", bash_rewriter()),
-            ShellKind::PowerShell => ("powershell", powershell_rewriter()),
+            ShellKind::Bash => ("bash", bash_rewriter(false)),
+            ShellKind::PowerShell => ("powershell", powershell_rewriter(false)),
         };
         let rewrite = install_rewriter(root, scope.clone(), rewriter).await;
         root.plugin(
@@ -435,6 +435,7 @@ async fn mount_shells(
                     env: Default::default(),
                     output_limit_bytes: NonZeroUsize::new(65_536).unwrap(),
                 },
+                jobs: None,
                 required_rewrite: rewrite,
                 required_before: vec![],
             },
@@ -695,9 +696,11 @@ impl Chain {
         self.root
             .get::<SessionPermissionModeService>()
             .unwrap()
-            .call_async(
-                |service, _| async move { service.get_session_permission_mode(super::permission_evaluate::session()).await },
-            )
+            .call_async(|service, _| async move {
+                service
+                    .get_session_permission_mode(super::permission_evaluate::session())
+                    .await
+            })
             .await
             .unwrap()
             .unwrap()

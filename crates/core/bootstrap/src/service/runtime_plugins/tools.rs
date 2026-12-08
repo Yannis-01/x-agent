@@ -74,6 +74,7 @@ pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
     tools: &ToolRuntimeHandle,
     cwd: &Path,
+    jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -97,10 +98,10 @@ pub(super) async fn mount(
     let powershell = find_powershell();
     let mut shells = Vec::new();
     if bash.is_some() {
-        shells.push(shell_tool(ShellKind::Bash, cwd));
+        shells.push(shell_tool(ShellKind::Bash, cwd, jobs.clone()));
     }
     if powershell.is_some() {
-        shells.push(shell_tool(ShellKind::PowerShell, cwd));
+        shells.push(shell_tool(ShellKind::PowerShell, cwd, None));
     }
     if !shells.is_empty() {
         mount_one(
@@ -218,7 +219,11 @@ pub(super) async fn mount(
     Ok((ToolAssembly { mounted }, Arc::new(native)))
 }
 
-fn shell_tool(kind: ShellKind, cwd: &Path) -> ShellToolConfig {
+fn shell_tool(
+    kind: ShellKind,
+    cwd: &Path,
+    jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
+) -> ShellToolConfig {
     ShellToolConfig {
         kind,
         registration: registration(&format!("codeagent/tool/{kind:?}")),
@@ -228,6 +233,7 @@ fn shell_tool(kind: ShellKind, cwd: &Path) -> ShellToolConfig {
             env: Default::default(),
             output_limit_bytes: nonzero(65_536),
         },
+        jobs,
         required_before: Vec::new(),
     }
 }

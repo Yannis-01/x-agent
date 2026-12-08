@@ -261,6 +261,54 @@ impl TaskJobsRegistry {
     }
 
     /// 发起进程树终止；发起失败时撤销停止请求，后续 stop 可以重试。
+    /// 启动进程监督：句柄登记与 start 返回两处都可能是首次触发，
+    /// `supervised` 保证只启动一次；没有句柄时留待登记时再启动。
+    fn supervise(shared: Arc<Shared>, record: &Arc<JobRecord>) {
+        if record
+            .process
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_none()
+        {
+            return;
+        }
+        if record
+            .supervised
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let supervised = record.clone();
+        tokio::spawn(async move {
+            let handle = supervised
+                .process
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let Some(handle) = handle else {
+                return;
+            };
+            let outcome = handle.wait().await;
+            let status = match outcome {
+                Ok(Some(code)) if code != 0 => JobStatus::Failed,
+                Ok(_) => JobStatus::Completed,
+                Err(_) => JobStatus::Failed,
+            };
+            let stopping = supervised.is_stopping();
+            shared.settle(
+                &supervised,
+                if stopping {
+                    JobStatus::Terminated
+                } else {
+                    status
+                },
+                None,
+                stopping.then(|| supervised.stop_cause()),
+            );
+        });
+    }
+
     fn terminate_process(
         shared: Arc<Shared>,
         record: &Arc<JobRecord>,
@@ -541,6 +589,7 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                         record.stop_cause(),
                     );
                 }
+                Self::supervise(Arc::clone(&shared), &record);
             })
         };
         // 归档先于发布：取消若在 launch 之后立即到达，settle 才能撤销这份归档，
@@ -585,42 +634,7 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .or_default() += 1;
         }
         self.state.emit_started(&record);
-        if record
-            .process
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .is_some()
-        {
-            let shared = self.shared();
-            let supervised = record.clone();
-            tokio::spawn(async move {
-                let handle = supervised
-                    .process
-                    .lock()
-                    .unwrap_or_else(|error| error.into_inner())
-                    .clone();
-                let Some(handle) = handle else {
-                    return;
-                };
-                let outcome = handle.wait().await;
-                let status = match outcome {
-                    Ok(Some(code)) if code != 0 => JobStatus::Failed,
-                    Ok(_) => JobStatus::Completed,
-                    Err(_) => JobStatus::Failed,
-                };
-                let stopping = supervised.is_stopping();
-                shared.settle(
-                    &supervised,
-                    if stopping {
-                        JobStatus::Terminated
-                    } else {
-                        status
-                    },
-                    None,
-                    stopping.then(|| supervised.stop_cause()),
-                );
-            });
-        }
+        Self::supervise(self.shared(), &record);
         let _done_rx = done_rx;
         Ok(id)
     }

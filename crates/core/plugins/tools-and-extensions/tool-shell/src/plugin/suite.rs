@@ -6,6 +6,7 @@ use codeagent_plugin_tool_runtime::{ToolInputRewriterConfig, ToolInputRewriterPl
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
 use shell_contracts::{ShellExecutorService, ShellKind};
 use std::sync::Arc;
+use task_jobs_contracts::TaskJobs;
 use tool_execution_contracts::{
     ScopeKey, ToolCapability, ToolCatalog, ToolInputRewriter, ToolPolicyId,
     ToolRegistrationOptions, ToolRuntimeError, ToolRuntimeService,
@@ -18,6 +19,8 @@ pub struct ShellToolConfig {
     pub registration: ToolRegistrationOptions,
     pub required_capabilities: Vec<ToolCapability>,
     pub options: ShellForegroundOptions,
+    /// The task registry used for `run_in_background`; `None` rejects that flag.
+    pub jobs: Option<Arc<dyn TaskJobs>>,
     /// Before policies owned by the host; every listed identity must be
     /// present and evaluated before dispatch.
     pub required_before: Vec<ToolPolicyId>,
@@ -81,8 +84,8 @@ impl Plugin for ToolShellPlugin {
         let shell = context.service_snapshot::<ShellExecutorService>()?;
         for tool in &config.shells {
             let rewriter = match tool.kind {
-                ShellKind::Bash => crate::bash_rewriter(),
-                ShellKind::PowerShell => crate::powershell_rewriter(),
+                ShellKind::Bash => crate::bash_rewriter(tool.jobs.is_some()),
+                ShellKind::PowerShell => crate::powershell_rewriter(tool.jobs.is_some()),
             };
             let receipt = install_rewriter(&context, &config.scope, rewriter).await?;
             let build = match tool.kind {
@@ -92,6 +95,7 @@ impl Plugin for ToolShellPlugin {
             let definition = build(
                 Arc::new(tool.options.clone()),
                 shell.clone(),
+                tool.jobs.clone(),
                 context.cancellation(),
                 tool.required_capabilities.clone(),
                 receipt,

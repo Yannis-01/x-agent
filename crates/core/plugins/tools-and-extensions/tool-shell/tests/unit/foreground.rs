@@ -6,6 +6,8 @@ fn powershell_raw_products_cannot_borrow_bash_native_exit_interpretation() {
         let raw = ToolRawOutput::new(
             serde_json::to_value(Output {
                 preflight_unavailable: false,
+                task_id: None,
+                background: false,
                 exit_code: Some(1),
                 signal: None,
                 stdout: String::new(),
@@ -50,6 +52,8 @@ fn output(command: &str, exit_code: i32) -> ToolRawOutput {
     ToolRawOutput::new(
         serde_json::to_value(Output {
             preflight_unavailable: false,
+            task_id: None,
+            background: false,
             exit_code: Some(exit_code),
             signal: None,
             stdout: String::new(),
