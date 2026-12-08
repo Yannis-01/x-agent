@@ -33,7 +33,9 @@ class Client:
     raise_on_unexpected_status: bool = False
     _directory: str | None = field(default=None, repr=False)
     _client: httpx.Client | None = field(default=None, init=False, repr=False)
-    _defer_sync_close: bool = field(default=False, init=False, repr=False)
+    _pending_sync_close: httpx.Client | None = field(
+        default=None, init=False, repr=False
+    )
     _owns_client: bool = field(default=False, init=False, repr=False)
     _async_scopes: int = field(default=0, init=False, repr=False)
     _sync_scopes: int = field(default=0, init=False, repr=False)
@@ -59,9 +61,11 @@ class Client:
     def set_httpx_client(self: _ClientT, client: httpx.Client) -> _ClientT:
         if self._client is client:
             return self
-        if self._client is not None and self._owns_client:
+        if self._client is not None and (
+            self._owns_client or self._pending_sync_close is self._client
+        ):
             self._client.close()
-        self._defer_sync_close = False
+        self._pending_sync_close = None
         self._owns_client = False
         self._client = client
         return self
@@ -145,7 +149,7 @@ class Client:
         self._sync_scopes -= 1
         if not self._sync_scopes:
             if self._async_scopes:
-                self._defer_sync_close = True
+                self._pending_sync_close = self._client
             else:
                 self.get_httpx_client().close()
 
@@ -163,9 +167,9 @@ class Client:
             if (
                 not self._sync_scopes
                 and self._client is not None
-                and (self._owns_client or self._defer_sync_close)
+                and (self._owns_client or self._pending_sync_close is self._client)
             ):
-                self._defer_sync_close = False
+                self._pending_sync_close = None
                 cleanup.callback(self._client.close)
             if (
                 self._owned_async_client is not None

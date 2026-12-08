@@ -18,6 +18,8 @@ from importlib import metadata
 from pathlib import Path
 from typing import Literal
 
+import httpx
+
 from .client import AuthenticatedClient
 from .factory import _sdk_version, create_client
 
@@ -129,6 +131,7 @@ class CodeAgentServer:
         *,
         app_id: str | None = None,
         api_key: str | None = None,
+        admission_timeout: float | httpx.Timeout | None = None,
     ) -> AuthenticatedClient:
         if version not in ("v1", "v2"):
             raise ValueError("version must be v1 or v2")
@@ -139,6 +142,7 @@ class CodeAgentServer:
             self.token,
             self._app_id if app_id is None else app_id,
             self._api_key if api_key is None else api_key,
+            admission_timeout=admission_timeout,
         )
 
     def close(self) -> None:
@@ -293,11 +297,18 @@ def create_code_agent_server(
 
 
 def create_code_agent(
-    *, version: ApiVersion = "v1", app_id: str = "", api_key: str = "", **options
+    *,
+    version: ApiVersion = "v1",
+    app_id: str = "",
+    api_key: str = "",
+    admission_timeout: float | httpx.Timeout | None = None,
+    **options,
 ) -> CodeAgentApp:
     server = create_code_agent_server(app_id=app_id, api_key=api_key, **options)
     try:
-        return CodeAgentApp(server.client(version), server)
+        return CodeAgentApp(
+            server.client(version, admission_timeout=admission_timeout), server
+        )
     except BaseException:
         server.close()
         raise

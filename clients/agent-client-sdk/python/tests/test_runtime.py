@@ -32,6 +32,37 @@ class ChunkedEvents(httpx.SyncByteStream, httpx.AsyncByteStream):
 
 
 class FactoryTests(unittest.TestCase):
+    def test_admission_timeout_at_public_entry_points(self):
+        from codeagent_sdk.server import CodeAgentServer
+
+        server = CodeAgentServer("http://core", "token", ".", None, "app", "key")
+        seen = []
+
+        def respond(pool, request, **kwargs):
+            seen.append(request.extensions["timeout"]["read"])
+            return httpx.Response(200, json={"success": True}, request=request)
+
+        with patch.object(httpx.Client, "send", respond):
+            for version, module in (("v1", sdk), ("v2", v2)):
+                with server.client(version) as client:
+                    self.assertIsNone(client.get_httpx_client().timeout.read)
+                with module.create_client(
+                    "http://core", "token", "app", "key", timeout=httpx.Timeout(8)
+                ):
+                    pass
+                with server.client(version, admission_timeout=3):
+                    pass
+                with patch(
+                    "codeagent_sdk.server.create_code_agent_server", return_value=server
+                ) as launch:
+                    app = sdk.create_code_agent(
+                        version=version, timeout=60, admission_timeout=2
+                    )
+                    with app.client:
+                        pass
+                    self.assertEqual(launch.call_args.kwargs["timeout"], 60)
+        self.assertEqual(seen, [5, 8, 3, 2] * 2)
+
     def test_admission_and_directory_for_both_versions(self):
         for module, version in [(sdk, "v1"), (v2, "v2")]:
             for success in [False, True]:
@@ -344,6 +375,52 @@ class AsyncTests(unittest.IsolatedAsyncioTestCase):
                 [(f.id, f.data) for f in frames], [("1", "first"), ("2", "replayed")]
             )
             self.assertEqual(seen, [None, "1", "checkpoint"])
+
+    async def test_sse_retries_proxy_failure(self):
+        from codeagent_sdk.client import Client
+
+        for asynchronous in (False, True):
+            attempts = []
+
+            def serve(request, attempts=attempts):
+                attempts.append(request)
+                if len(attempts) == 1:
+                    raise httpx.ProxyError("temporary proxy failure")
+                return httpx.Response(200, text="data: recovered\n\n")
+
+            client = Client(
+                base_url="http://core",
+                httpx_args={"transport": httpx.MockTransport(serve)},
+            )
+            if asynchronous:
+                async with client:
+                    with patch("codeagent_sdk._sse.asyncio.sleep"):
+                        frames = [
+                            f
+                            async for f in event_subscribe.async_stream(
+                                client=client, max_retries=1
+                            )
+                        ]
+            else:
+                with client, patch("codeagent_sdk._sse.time.sleep"):
+                    frames = list(event_subscribe.stream(client=client, max_retries=1))
+            self.assertEqual([frame.data for frame in frames], ["recovered"])
+            self.assertEqual(len(attempts), 2)
+
+    async def test_replacing_pool_with_pending_close(self):
+        from codeagent_sdk.client import Client
+
+        with httpx.Client() as replacement:
+            async with Client(base_url="http://core") as client:
+                pool = httpx.Client()
+                client.set_httpx_client(pool)
+                with client:
+                    pass
+                client.set_httpx_client(pool)
+                self.assertFalse(pool.is_closed)
+                client.set_httpx_client(replacement)
+                self.assertTrue(pool.is_closed)
+            self.assertFalse(replacement.is_closed)
 
     async def test_permanent_sse_errors_propagate_without_retry(self):
         from codeagent_sdk.client import Client

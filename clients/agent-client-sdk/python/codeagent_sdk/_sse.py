@@ -115,6 +115,7 @@ def streams(request_options):
                     raise
             except (
                 httpx.NetworkError,
+                httpx.ProxyError,
                 httpx.TimeoutException,
                 httpx.RemoteProtocolError,
             ):
@@ -147,6 +148,7 @@ def streams(request_options):
                     raise
             except (
                 httpx.NetworkError,
+                httpx.ProxyError,
                 httpx.TimeoutException,
                 httpx.RemoteProtocolError,
             ):

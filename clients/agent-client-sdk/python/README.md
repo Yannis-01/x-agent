@@ -18,7 +18,7 @@ finally:
     server.close()
 ```
 
-根入口是 v1；从 `codeagent_sdk.v2` 导入 `create_client` 可以连接已有服务。两个工厂都会请求认证准入接口。服务须在相应版本的 `POST /api/v{1,2}/auth/validate` 返回成功状态和 `{"success": true}`。凭据被拒绝或路由缺失（HTTP 404）时，客户端创建失败。准入请求沿用客户端的超时设置，默认不限时。可向 `create_client` 传入 `timeout=httpx.Timeout(5.0)` 设置 HTTPX 的各阶段超时。
+根入口是 v1；从 `codeagent_sdk.v2` 导入 `create_client` 可以连接已有服务。两个工厂都会请求认证准入接口。服务须在相应版本的 `POST /api/v{1,2}/auth/validate` 返回成功状态和 `{"success": true}`。凭据被拒绝或路由缺失（HTTP 404）时，客户端创建失败。准入请求默认使用 5 秒的 HTTPX 各阶段超时。直接调用 `create_client` 时，显式设置的客户端 `timeout` 也适用于准入请求。要单独覆盖准入超时，可向 `create_client`、`server.client()` 或 `create_code_agent()` 传入 `admission_timeout=10.0`。启动入口的 `timeout` 仍控制等待 Core 就绪的时间。
 
 二进制优先使用显式 `binary_path` 或 `CODEAGENT_BINARY_PATH`。Windows x64、Linux x64 和 Linux arm64 从同版本的平台 wheel 加载 `codeagent_sdk/bin/codeagentcli[.exe]`；发布主包前需先在同一索引提供对应平台 wheel。macOS 可指定原生 `codeagent` 的绝对路径。
 
