@@ -9,6 +9,7 @@ fn queued(sequence: u64, kind: QueueKind, text: &str) -> AcceptedInput {
         kind,
         sequence,
         prompt: Prompt::text(text),
+        model: None,
     }
 }
 

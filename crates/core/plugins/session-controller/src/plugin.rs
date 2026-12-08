@@ -6,6 +6,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use core_runtime_services::prompt_model::PromptModelCompatibility;
 use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, io, sync::Arc};
 
@@ -56,6 +57,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
+                  compatibility: Option<axum::extract::Extension<PromptModelCompatibility>>,
                   path: axum::extract::Path<String>,
                   query: axum::extract::Query<
                 core_wire::requests::prompt::SessionPromptAsyncQuery,
@@ -66,6 +68,7 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
                     api::prompt_async::prompt_async(
                         generation.active(),
                         principal,
+                        compatibility,
                         path,
                         query,
                         body,

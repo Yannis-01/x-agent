@@ -9,7 +9,7 @@ pub(in crate::v2) mod followup;
 /// 插队输入的队列、收集监听器与 `Steer` 附件序列化。
 pub(in crate::v2) mod steering;
 
-use agent_runtime_contracts::execution_and_scheduling::{Prompt, SubmissionId};
+use agent_runtime_contracts::execution_and_scheduling::{ModelRef, Prompt, SubmissionId};
 
 /// 输入被受理时的调度语义。
 ///
@@ -39,6 +39,7 @@ pub(in crate::v2) struct AcceptedInput {
     /// 受理序号；把两条队列合并成一条 FIFO 时按它保持受理顺序。
     pub sequence: u64,
     pub prompt: Prompt,
+    pub model: Option<ModelRef>,
 }
 
 /// 合并两条队列取出的输入，按受理序号排列。

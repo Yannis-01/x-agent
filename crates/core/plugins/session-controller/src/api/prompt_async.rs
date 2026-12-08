@@ -17,6 +17,7 @@ use axum::{
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use core_runtime_services::prompt_model::PromptModelCompatibility;
 use core_wire::requests::prompt::{
     PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
@@ -160,6 +161,7 @@ async fn submit_prompt(
     session_id: &str,
     request_query: SessionPromptAsyncQuery,
     prompt_request: PromptAsyncRequest,
+    compatibility: Option<PromptModelCompatibility>,
 ) -> ApiResult<AcceptedPromptResponse> {
     if !valid_session_id(session_id) {
         return Err(Box::new(problem("validation", "invalid session id", false)));
@@ -186,12 +188,13 @@ async fn submit_prompt(
     options.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
     options.tool_policy = tool_policy(tools, allowed_tools);
     let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
-    let receipt = generation
-        .runtime
-        .api
-        .run_agent(request)
-        .await
-        .map_err(agent_error)?;
+    let receipt = match compatibility {
+        Some(compatibility) if request_query.workspace.is_none() => {
+            compatibility.0.submit(request).await
+        }
+        _ => generation.runtime.api.run_agent(request).await,
+    }
+    .map_err(agent_error)?;
     Ok(accepted_prompt_response(
         session_id,
         request_query.workspace.as_deref(),
@@ -207,6 +210,7 @@ async fn submit_prompt(
 pub async fn prompt_async(
     generation: Option<Arc<Generation>>,
     principal: Option<Extension<RequestPrincipal>>,
+    compatibility: Option<Extension<PromptModelCompatibility>>,
     Path(session_id): Path<String>,
     Query(request_query): Query<SessionPromptAsyncQuery>,
     body: Body,
@@ -222,7 +226,15 @@ pub async fn prompt_async(
     let Some(generation) = generation else {
         return error_response(Box::new(runtime_unavailable()));
     };
-    match submit_prompt(&generation, &session_id, request_query, prompt_request).await {
+    match submit_prompt(
+        &generation,
+        &session_id,
+        request_query,
+        prompt_request,
+        compatibility.map(|Extension(compatibility)| compatibility),
+    )
+    .await
+    {
         Ok(receipt) => (StatusCode::ACCEPTED, Json(receipt)).into_response(),
         Err(error) => error_response(error),
     }

@@ -1,6 +1,7 @@
 //! 实际监听入口的来源和凭据校验。
 
 use super::maintenance_credentials::{MaintenanceCredentials, MaintenanceOperator};
+use super::prompt_model::PromptModels;
 use super::rate_limit::{AdmitError, Exhaustion, TokenBucket};
 use super::scoped_operator_token::ScopedOperatorToken;
 use super::stop_control::{self, TrustedLauncher};
@@ -15,6 +16,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use core_runtime_services::http_server::RequestPrincipal;
+use model_selection_contracts::TranscriptModelSelection;
 use std::{
     fs::File,
     net::SocketAddr,
@@ -87,6 +89,8 @@ pub(crate) struct LocalAccess {
     pub(crate) browser_tickets: crate::browser_socket::BrowserTickets,
     detached_writes: DetachedWrites,
     business_writes: DetachedWrites,
+    prompt_models: Option<PromptModels>,
+    transcript_model_reader: Option<cordis_rs::ServiceRef<TranscriptModelSelection>>,
     maintenance: bool,
     maintenance_credentials: Option<MaintenanceCredentials>,
     emergency_credentials: Option<ScopedOperatorToken>,
@@ -153,12 +157,27 @@ impl LocalAccess {
             writes: Arc::new(Mutex::new(bucket)),
             detached_writes: DetachedWrites::default(),
             business_writes: DetachedWrites::default(),
+            prompt_models: None,
+            transcript_model_reader: None,
             maintenance,
             maintenance_credentials: None,
             emergency_credentials: None,
             _instance_lock: instance_lock,
             shutdown,
         }
+    }
+
+    pub(super) fn with_prompt_models(mut self, prompt_models: Option<PromptModels>) -> Self {
+        self.prompt_models = prompt_models;
+        self
+    }
+
+    pub(super) fn with_transcript_model_reader(
+        mut self,
+        reader: Option<cordis_rs::ServiceRef<TranscriptModelSelection>>,
+    ) -> Self {
+        self.transcript_model_reader = reader;
+        self
     }
 
     pub(super) fn with_maintenance_credentials(
@@ -831,6 +850,39 @@ async fn authorize_bearer(
     }
     // 令牌与 CSRF 检查到此已全部通过，把鉴别结果交给需要按调用者限制范围的插件路由。
     parts.extensions.insert(RequestPrincipal::from(&identity));
+    // 与转录会话的选模接口一致，只向可信启动器或原生常驻设备提供已保存的选择。
+    if let Some(reader) = &access.transcript_model_reader
+        && parts.method == Method::GET
+        && parts
+            .uri
+            .path()
+            .strip_prefix("/api/v2/session/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        && (is_launcher
+            || access
+                .state
+                .is_native_resident_client(&identity, &parts.headers))
+    {
+        parts.extensions.insert(reader.clone());
+    }
+    if let Some(models) = &access.prompt_models
+        && parts.method == Method::POST
+        && parts
+            .uri
+            .path()
+            .strip_prefix("/api/v2/session/")
+            .and_then(|path| path.strip_suffix("/prompt_async"))
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+        && native_request
+        && (is_launcher
+            || access
+                .state
+                .is_native_resident_client(&identity, &parts.headers))
+    {
+        parts
+            .extensions
+            .insert(models.for_request(&access.state, identity.clone()));
+    }
     Ok(identity)
 }
 

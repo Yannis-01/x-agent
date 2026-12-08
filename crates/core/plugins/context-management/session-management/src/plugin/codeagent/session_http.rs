@@ -9,6 +9,7 @@
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::pre_compact;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
+use axum::Extension;
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::SessionScope;
@@ -18,7 +19,10 @@ use context_management_contracts::session::{
 };
 use context_management_contracts::transcript::TranscriptError;
 use context_management_contracts::validate_session_id;
+use cordis_plugin_sdk::ServiceRef;
 use core_contracts::SessionId;
+use core_wire::responses::session::SessionModel;
+use model_selection_contracts::{TranscriptModelError, TranscriptModelSelection};
 use serde::Deserialize;
 use std::{io, sync::Arc};
 
@@ -55,8 +59,7 @@ struct ListQuery {
     include_archived: Option<bool>,
 }
 
-/// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询、删除会话与读取消息，V1 与 V2
-/// 各注册一次，处理相同。
+/// 把会话端点注册到当前运行代次。V2 会话详情可附带宿主授权读取的模型选择。
 pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
@@ -76,9 +79,13 @@ pub(crate) fn register(
         })?;
         http.register(ctx, Method::GET, &by_id, {
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
+            move |Path(session_id): Path<String>,
+                  model_reader: Option<Extension<ServiceRef<TranscriptModelSelection>>>| {
                 let sessions = Arc::clone(&sessions);
-                async move { get(&sessions, session_id).await }
+                let model_reader = model_reader
+                    .filter(|_| prefix == "/api/v2")
+                    .map(|Extension(reader)| reader);
+                async move { get(&sessions, session_id, model_reader).await }
             }
         })?;
         http.register(ctx, Method::DELETE, &by_id, {
@@ -137,14 +144,35 @@ async fn list(
 async fn get(
     sessions: &SessionService,
     session_id: String,
+    model_reader: Option<ServiceRef<TranscriptModelSelection>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_session_id(&session_id)?;
+    let session_id = SessionId::from(session_id);
     let response = sessions
         .api
-        .get_session(&SessionId::from(session_id))
+        .get_session(&session_id)
         .await
         .map_err(session_error)?;
-    Ok(Json(session_json(&response)))
+    let mut value = session_json(&response);
+    if let Some(reader) = model_reader {
+        match reader
+            .call_async(|reader, _| async move { reader.0.get(&session_id).await })
+            .await
+        {
+            Ok(Ok(Some(model))) => {
+                value["model"] = serde_json::json!(SessionModel {
+                    provider_id: model.provider_id,
+                    id: model.model_id,
+                    variant: None,
+                });
+            }
+            Ok(Ok(None) | Err(TranscriptModelError::SessionNotFound)) => {}
+            Ok(Err(TranscriptModelError::Unavailable)) | Err(_) => {
+                tracing::warn!("session detail could not read the saved model");
+            }
+        }
+    }
+    Ok(Json(value))
 }
 
 /// 删除会话：关闭它，再删除它的元数据与转录文件。

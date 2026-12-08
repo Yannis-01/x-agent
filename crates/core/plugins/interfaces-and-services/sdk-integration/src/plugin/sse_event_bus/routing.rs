@@ -74,6 +74,8 @@ pub(crate) fn matches_instance(event: &ServerEvent, routing: &EventRouting) -> b
         return true;
     }
     match (&routing.directory, event.directory()) {
+        // A workspace catalog refresh is only relevant to that directory's streams.
+        (None, Some(_)) if event.event_type == "providers.refreshed" => false,
         // 临时：无目录事件放行所有实例流（含 `message.part.*` 等流式增量的广播路径）。
         (_, None) => true,
         (None, _) => true,

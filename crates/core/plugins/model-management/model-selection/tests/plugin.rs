@@ -2,7 +2,7 @@ use agent_runtime_contracts::TurnAdmissionScope;
 use codeagent_plugin_model_selection::{ModelSelectionPlugin, SelectionConfig};
 use codeagent_plugin_session_management::storage::SqliteStore;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility, sdk::PropertyContextExt};
-use core_contracts::ModelRef;
+use core_contracts::{ModelRef, ModelRole, ModelRouteScope};
 use model_access_contracts::{
     ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError,
 };
@@ -24,6 +24,24 @@ impl ModelSelectionCatalog for TestCatalog {
 
     fn is_available(&self, model: &ModelRef) -> bool {
         *model == self.default || self.alternatives.contains(model)
+    }
+
+    fn role_model(
+        &self,
+        _scope: Option<&ModelRouteScope>,
+        preferred_provider: Option<&str>,
+        role: ModelRole,
+    ) -> Option<ModelRef> {
+        if role == ModelRole::Classifier {
+            return None;
+        }
+        Some(
+            self.alternatives
+                .iter()
+                .find(|model| Some(model.provider_id.as_str()) == preferred_provider)
+                .unwrap_or(&self.default)
+                .clone(),
+        )
     }
 
     fn commit_if_available(
@@ -99,6 +117,42 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         .unwrap();
     selector
         .select_for_session("switched", OWNER, &alternative)
+        .unwrap();
+    context
+        .get::<ModelSelector>()
+        .unwrap()
+        .call(|selector, _| {
+            assert_eq!(
+                selector.resolve_role(ModelRole::Small, None),
+                Ok(default.clone())
+            );
+            assert_eq!(
+                selector.resolve_role(ModelRole::Small, Some("switched")),
+                Ok(alternative.clone())
+            );
+            assert_eq!(
+                selector.resolve_role(ModelRole::Small, Some("missing")),
+                Err(ModelSelectionError::SessionNotFound)
+            );
+            assert_eq!(
+                ModelSelectionBackend::resolve_role(
+                    selector,
+                    ModelRole::Small,
+                    Some("switched"),
+                    OWNER
+                ),
+                Ok(alternative.clone())
+            );
+            assert_eq!(
+                ModelSelectionBackend::resolve_role(
+                    selector,
+                    ModelRole::Small,
+                    Some("switched"),
+                    TurnAdmissionScope::Owner("different-owner"),
+                ),
+                Err(ModelSelectionError::SessionNotFound)
+            );
+        })
         .unwrap();
     let switched = store.read_events("switched", 0, 20).unwrap();
     let switches: Vec<_> = switched
