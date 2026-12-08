@@ -1,0 +1,30 @@
+version: 1
+ciJob: release
+
+sources:
+  core:
+    repo: self
+    defaultRef: refs/heads/master
+    select: [branch, tag]
+  tui:
+    repo: rit-cac/CodeAgentTUI
+    defaultRef: refs/heads/master
+    select: [branch, tag]
+
+build:
+  run: >-
+    python3 -B .ci/wiki_desktop.py
+    --core-sha "$RELEASE_CORE_SHA"
+    --tui "$RELEASE_TUI_DIR"
+    --tui-sha "$RELEASE_TUI_SHA"
+    --output tmp/wiki-desktop/dist
+
+artifacts:
+  directory: tmp/wiki-desktop/dist
+  packages:
+    - zip: "codeagent-*-windows-x64.zip"
+      contains: [bin/codeagent.exe, bin/tui/codeagent-tui.exe, release.json]
+    - zip: "codeagent-*-linux-x64.zip"
+      contains: [bin/codeagent, bin/tui/codeagent-tui, release.json]
+    - zip: "codeagent-*-linux-arm64.zip"
+      contains: [bin/codeagent, bin/tui/codeagent-tui, release.json]
