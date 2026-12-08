@@ -123,7 +123,6 @@ try {
         }
 
         Write-Host 'Starting local server. Stop with Ctrl+C.'
-        Write-Host 'Web UI: http://127.0.0.1:8765/ui'
         Write-Host 'Use ./dev token in another terminal to display the saved access token.'
         & $build.Executable `
             --data-dir (Join-Path $env:LOCALAPPDATA 'CodeAgentCore') `

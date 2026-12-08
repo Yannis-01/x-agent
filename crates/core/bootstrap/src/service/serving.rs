@@ -15,7 +15,7 @@ use super::{
     model_credentials, operator_maintenance, plugin_admin_runtime, plugin_emergency,
     plugin_supervision, report_status, runtime_maintenance,
     scheduler_plugin::{DrainError, LaunchScheduler, SchedulerPlugin, SchedulerService},
-    scoped_operator_token, shutdown, snapshot_worker, stop_control, ui, wait_for_shutdown,
+    scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
 use crate::model_provider_http::ProviderManagement;
@@ -1283,7 +1283,6 @@ fn build_router(
         .merge(operator_maintenance::routes())
         .merge(credential_revocation_routes)
         .merge(plugin_emergency_routes)
-        .merge(ui::router())
         .merge(hot_profile::routes())
         .merge(model_credential_routes);
     let app = plugin_http

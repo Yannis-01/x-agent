@@ -10,7 +10,7 @@
 
 本机客户端通过回环 HTTP 操作会话，通过 WebSocket、SSE 或 HTTP 分页接收事件。重连先读取 Session 快照，再核对会话和序号后续读。持久事件按 Session 排序，实时预览使用连接内的独立序号。回执未确认的写命令沿用原幂等键，状态更新核对版本。浏览器设备使用一次性连接码建立会话，写请求校验 Origin 和 CSRF。
 
-[Web 客户端](../clients/web/) · [Core SDK](../crates/core/contracts/core-sdk/)
+[Rust SDK](../clients/agent-client-sdk/rust/)
 
 ## Core 契约与插件宿主
 

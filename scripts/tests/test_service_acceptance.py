@@ -18,7 +18,7 @@ class NativeServiceAcceptance(unittest.TestCase):
     def test_real_registration_is_opt_in(self):
         with patch("service_acceptance.native_user_session") as preflight, redirect_stderr(StringIO()):
             with self.assertRaises(SystemExit) as raised:
-                main(["--server", "server", "--client", "client"])
+                main(["--server", "server", "--probe", "probe"])
             self.assertEqual(raised.exception.code, 2)
             preflight.assert_not_called()
 
@@ -59,8 +59,8 @@ class NativeServiceAcceptance(unittest.TestCase):
     def test_failed_acceptance_uninstalls_and_preserves_the_original_error(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve() / "failed-fixture"
-            shell = ServiceShell(self, root, fail={"session snapshot"})
-            with self.assertRaisesRegex(ReleaseError, "session snapshot"):
+            shell = ServiceShell(self, root, fail={"session get"})
+            with self.assertRaisesRegex(ReleaseError, "session get"):
                 self.accept(shell)
             self.assertEqual(shell.commands[-2:], ["credential logout", "service-uninstall"])
             self.assertFalse(shell.credential_active)
@@ -119,7 +119,7 @@ class NativeServiceAcceptance(unittest.TestCase):
             patch("service_acceptance.tempfile.gettempdir", return_value=shell.root.parent),
             patch.dict(os.environ, {"CODEAGENT_BEARER_TOKEN": "unrelated", "CodeAgent_PROFILE": "ignored"}),
         ):
-            return verify_service(Path("fixture-server"), Path("fixture-client"), platform=platform,
+            return verify_service(Path("fixture-server"), Path("fixture-probe"), platform=platform,
                                   release_root=shell.release_root)
 
 
@@ -142,7 +142,7 @@ class ServiceShell:
 
     def run(self, argv, *, env, **_):
         exe, *args = map(str, argv)
-        action = args[0] if exe == "fixture-server" else " ".join(args[:2])
+        action = args[0] if exe == "fixture-server" else " ".join(args[2:4])
         self.commands.append(action)
         if exe == "fixture-server":
             self.test.assertEqual(Path(args[args.index("--data-dir") + 1]), self.root / "data")
@@ -150,10 +150,9 @@ class ServiceShell:
             if self.release_root and action in {"service-install", "service-uninstall"}:
                 self.test.assertEqual(Path(args[args.index("--release-root") + 1]), self.release_root)
         else:
-            self.test.assertEqual(
-                {key: value for key, value in env.items() if key.upper().startswith("CODEAGENT_")},
-                {"CODEAGENT_ADDRESS": "127.0.0.1:49152"},
-            )
+            self.test.assertEqual(exe, "fixture-probe")
+            self.test.assertEqual(args[:2], ["127.0.0.1:49152", str(self.root)])
+            self.test.assertFalse(any(key.upper().startswith("CODEAGENT_") for key in env))
         if action in self.fail:
             return subprocess.CompletedProcess(argv, 1, "", "fixture failure")
         payload = None
@@ -187,11 +186,11 @@ class ServiceShell:
             payload = {"status": "ready", "can_stop": False}
         elif action == "session create":
             self.fixture_session = True
-            payload = {"session_id": "fixture-session"}
-        elif action == "session snapshot":
+            payload = {"id": "fixture-session"}
+        elif action == "session get":
             self.test.assertTrue(self.fixture_session)
-            self.test.assertEqual(args[2], "fixture-session")
-            payload = {"session_id": "fixture-session", "state": "Active"}
+            self.test.assertEqual(args[4], "fixture-session")
+            payload = {"id": "fixture-session", "title": "Native service acceptance"}
         elif action == "service-uninstall":
             self.registered = False
             self.state = "Stopped"

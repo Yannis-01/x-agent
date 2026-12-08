@@ -295,6 +295,60 @@ fn candidate_that_expires_while_staged_leaves_the_committed_build_unchanged() {
 
 #[cfg(unix)]
 #[test]
+fn registered_service_switches_from_legacy_layout_and_rolls_back_bad_product() {
+    let root = tempfile::tempdir().unwrap();
+    let install = ReleaseInstall::open(root.path()).unwrap();
+    let old = build("3.0.0", 'a');
+    let product = build("3.0.1", 'b');
+    let healthy = b"#!/bin/sh\nexit 0\n";
+    let unhealthy = b"#!/bin/sh\nexit 1\n";
+    let key = signing_key().verifying_key().to_bytes();
+
+    stage(&install, &old, healthy);
+    assert_eq!(
+        install.activate_pending().unwrap(),
+        ActivationOutcome::Committed
+    );
+    for (server, layout, expected) in [
+        (unhealthy.as_slice(), "mixed-layout", None),
+        (
+            unhealthy.as_slice(),
+            "product-layout",
+            Some(ActivationOutcome::RolledBack),
+        ),
+        (
+            healthy.as_slice(),
+            "product-layout",
+            Some(ActivationOutcome::Committed),
+        ),
+    ] {
+        let candidate = if server == healthy {
+            product.clone()
+        } else {
+            build("3.0.1", 'c')
+        };
+        let (archive, signature) = signed_archive(&candidate, server, Some(layout));
+        let result = install.prepare(archive.as_slice(), &signature, &key, None, Some(&candidate));
+        if let Some(expected) = expected {
+            assert_eq!(result.unwrap(), PrepareOutcome::Staged);
+            assert_eq!(install.activate_pending().unwrap(), expected);
+            assert_eq!(
+                install
+                    .launch_registered_service(&["--health-check"], || false)
+                    .unwrap(),
+                0
+            );
+        } else {
+            assert!(result.is_err());
+        }
+        let active = if server == healthy { &candidate } else { &old };
+        assert_eq!(install.current().unwrap().as_ref(), Some(active));
+    }
+    assert_eq!(install.previous().unwrap(), Some(old));
+}
+
+#[cfg(unix)]
+#[test]
 fn launcher_commits_healthy_release_and_rolls_back_unhealthy_release() {
     let root = tempfile::tempdir().unwrap();
     let install = ReleaseInstall::open(root.path()).unwrap();
@@ -1717,6 +1771,16 @@ fn signed_archive_with_metadata(
     build_time: Option<&str>,
     expires_at: Option<&str>,
 ) -> (Vec<u8>, [u8; 64]) {
+    let (format_version, binaries): (u32, &[&str]) = if invalid == Some("product-layout") {
+        (2, &["codeagent"])
+    } else if invalid == Some("mixed-layout") {
+        (2, &["codeagent", "codeagent-server"])
+    } else {
+        (
+            1,
+            &["codeagent-server", "codeagent-client", "codeagent-tui"],
+        )
+    };
     let metadata = [
         "Cargo.lock",
         "config/default.yaml",
@@ -1738,10 +1802,7 @@ fn signed_archive_with_metadata(
         zip.write_all(b"content").unwrap();
         files.insert(name.to_owned(), hex::encode(Sha256::digest(b"content")));
     }
-    for binary in ["codeagent-server", "codeagent-client", "codeagent-tui"]
-        .into_iter()
-        .chain(tools.iter().copied())
-    {
+    for binary in binaries.iter().chain(tools) {
         let name = format!("bin/{binary}{}", std::env::consts::EXE_SUFFIX);
         zip.start_file(&name, regular.unix_permissions(0o755))
             .unwrap();
@@ -1760,7 +1821,7 @@ fn signed_archive_with_metadata(
         native_target()
     };
     let mut manifest = json!({
-        "format_version": 1, "target": target, "version": build.version, "revision": build.commit_id,
+        "format_version": format_version, "target": target, "version": build.version, "revision": build.commit_id,
         "source_dirty": false, "rustc": "rustc test", "files": files
     });
     if let Some(expires_at) = expires_at {

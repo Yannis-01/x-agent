@@ -134,6 +134,21 @@ class ReleaseAssets(unittest.TestCase):
         return {"target": "x86_64-pc-windows-msvc", "version": "0.1.0", "revision": "c" * 40,
                 "source_dirty": False, "rustc": "rustc 1.100.0"}
 
+    def test_product_service_layout_is_distinct_from_legacy_and_desktop(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            archive = Path(temporary, "core.zip")
+            assets = {name: data for name, data in self.assets().items() if not name.startswith("bin/")}
+            assets["bin/codeagent.exe"] = b"product"
+            with self.assertRaises(ReleaseError):
+                package(archive, assets, self.metadata())
+            with self.assertRaises(ReleaseError):
+                package(archive, {**assets, "bin/codeagent-server.exe": b"old"},
+                        self.metadata(), format_version=2)
+            package(archive, assets, self.metadata(), format_version=2)
+            manifest = inspect_archive(archive)
+            self.assertEqual(manifest["format_version"], 2)
+            self.assertEqual(set(manifest["files"]), set(assets))
+
     def test_standalone_tui_package_binds_both_binaries_and_source_revisions(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

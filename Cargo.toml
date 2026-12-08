@@ -6,7 +6,6 @@ default-members = ["apps/server"]
 members = [
     "apps/dev",
     "apps/server",
-    "clients/tui",
     "clients/agent-client-sdk/rust",
     "examples/plugins",
     "examples/plugins/agent",
@@ -34,7 +33,6 @@ members = [
     "crates/core/contracts/permission-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
-    "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
     "crates/core/contracts/agent-runtime-events",
