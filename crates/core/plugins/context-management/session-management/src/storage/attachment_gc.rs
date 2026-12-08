@@ -27,6 +27,9 @@ pub use windows_files::{ArtifactDirectory, create_private_managed_directory};
 
 pub use tool_execution_contracts::artifact::ArtifactPublicationError;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
 // 常规认领、恢复和完成共用真实引用与路径边界。历史引用可包含平台特有的别名，
 // 缺少可信的目录解析时，只在全库引用均为规范格式后才允许回收。
 const SAFE_ATTACHMENT: &str = "
@@ -88,7 +91,8 @@ impl SqliteStore {
     /// 仅认领已到期、没有有效引用且路径与内容摘要一致的附件。
     pub fn claim_attachment_gc(&self, now: &str) -> StorageResult<Option<AttachmentGcClaim>> {
         // 预先持久化 Deleting 围栏，避免掉电后文件已删除但数据库仍允许添加引用。
-        self.with_durable_transaction(|transaction| {
+        let mut cancelled_jobs = 0usize;
+        let claim = self.with_durable_transaction(|transaction| {
             require_time(transaction, now)?;
             let next = transaction
                 .query_row(
@@ -130,13 +134,22 @@ impl SqliteStore {
                 params![claim.job_id, claim.attempt],
             )?;
             // 旧版本可能留下同一附件的多个待回收任务。后续重试只能排入本次认领的任务。
-            transaction.execute(
+            cancelled_jobs = transaction.execute(
                 "UPDATE attachment_gc_jobs SET state = 'Cancelled', last_error = NULL
                  WHERE attachment_id = ?1 AND state = 'Pending'",
                 [&claim.attachment_id],
             )?;
             Ok(Some(claim))
-        })
+        })?;
+        if cancelled_jobs > 0 {
+            // 事务已提交，只记录受影响行数。
+            tracing::debug!(
+                target: LOG_TARGET,
+                attachment_gc_jobs = cancelled_jobs,
+                "duplicate_pending_attachment_gc_jobs_cancelled"
+            );
+        }
+        Ok(claim)
     }
 
     /// 文件操作失败时记录本轮结果并持久安排下一轮。附件继续处于回收状态。

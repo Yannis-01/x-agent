@@ -70,7 +70,7 @@ routed_skills: [rust-async]
 | `crates/core/bootstrap/src/permission_http.rs` | 映射解释结果，不吞没错误阶段 | 同上 `:27-53` | 1 |
 | `crates/core/plugins/agent-permissions-and-security/permission-approval/tests/plugin/permission_approval.rs` | 真实插件依赖与状态隔离回归 | 同上 `:15-25` | 1 |
 | `crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_model_features.rs` | 错误分类、解析与原有分类器兼容回归 | 同上 `:27-53` | 1 |
-| `crates/core/plugins/agent-permissions-and-security/permission/tests/permission_model_completion.rs`（新增） | 真实 runtime 与 Provider 的用途及截止时间 | 同上 `:55-65` | 1 |
+| `crates/core/plugins/agent-permissions-and-security/permission/tests/permission_model_completion.rs`（新增） | 真实运行时入口的用途及等待上限 | 同上 `:55-65` | 1 |
 | `crates/core/bootstrap/tests/permission_explain_server.rs` | 完整 Server 成功、关闭与鉴权验证 | 同上 `:7-13`、`:71-81` | 1 |
 | `crates/core/bootstrap/tests/unit/permission_http/tests.rs` | 响应映射的字面量矩阵 | 同上 `:27-53` | 1 |
 | `docs/permission-framework.md` | 配置、失败结果、装配及 Server 调用说明 | 同上 `:7-81` | 1 |
@@ -82,7 +82,7 @@ routed_skills: [rust-async]
 在审批 L2 内新增 `PermissionExplanationPlugin`，名称 `codeagent.permission-explanation`。`inject` 声明：
 
 - 必需：`PermissionApprovalService`、`SettingsProvider`。
-- 可选：`LlmRuntimeService`、`ModelProviderService`。
+- 可选：`LlmRuntimeService`。
 
 `apply` 从当前组件上下文创建 `SettingsPermissionReader`、`ModelServiceTextCompletion` 和 `ModelPermissionExplainer`，发布现有 `ExplainPermissionService`。即使模型尚未出现，也发布可返回 `model_unavailable` 的解释服务。模型服务随后出现或代次变化时，由 Cordis 重建解释组件；重新查询当前依赖，不保留退役服务的原始 Arc。
 
@@ -96,9 +96,9 @@ routed_skills: [rust-async]
 
 `ModelServiceTextCompletion` 增加 `with_purpose(CallPurpose)`，缺省继续为 `AutoClassifier`，以保持现有 auto 调用不变；解释组件显式设置 `Auxiliary`。使用现有枚举值，不修改外部契约仓。
 
-解释调用默认 deadline 为 480 秒（8 分钟），由用户在本轮明确指定。解释组件显式调用 `with_timeout(Duration::from_secs(480))`；共享适配器的缺省超时不整体上调，避免改变 auto 分类调用。把 runtime 路径与 Provider 回退路径放进同一个受 `tokio::time::timeout` 控制的完成过程；Provider 路径目前缺少这一外层等待上限，也一并补齐。超时映射为 `Timeout`，退出等待并丢弃该调用 future；runtime 的专用 cancellation token 在超时时取消。Provider 使用既有 CallContext 的 deadline，不声称能强制终止不合作的外部实现。
+解释调用默认 deadline 为 480 秒（8 分钟），由用户在本轮明确指定。解释组件显式调用 `with_timeout(Duration::from_secs(480))`；共享适配器的缺省超时不整体上调，避免改变 auto 分类调用。按远端 `1e2992ef` 的改动，权限模块只通过对话运行时入口调用模型，模型服务槽的回退路径已删除；解释调用统一放在 `tokio::time::timeout` 控制的完成过程中。超时映射为 `Timeout`，退出等待并丢弃该调用 future；runtime 的专用 cancellation token 在超时时取消。
 
-优先 runtime，只有 runtime 服务确实不存在时尝试 Provider；runtime 已存在但准备/调用失败时不自动换 Provider，避免重复请求与绕过模型选择策略。每次解释是辅助的单次模型调用，不授权工具、不带工具定义，不修改会话模型选择。
+模型服务槽（`ModelProviderService`）不再作为解释或分类的回退入口。每次解释是辅助的单次模型调用，不授权工具、不带工具定义，不修改会话模型选择。
 
 ### D1-3. 保留阶段化失败，而不泄露底层内容
 
@@ -134,7 +134,7 @@ routed_skills: [rust-async]
 
 断言实际收到带工具名及参数的模型请求、HTTP 成功正文等于固定值、解释后审批仍 Pending、测试命令产生的目标输出/执行计数未发生。测试最后通过公开拒绝/会话停止路径结束等待并清理服务。禁止用 FakeExplainer 代替这条测试；FakeExplainer 只用于 HTTP 响应形状单元测试。
 
-插件级测试从其真实 `PluginRunContext` 访问模型；分别覆盖只有 runtime、只有 Provider、二者都没有及后挂载模型。不能只从 Runtime 根上下文构造解释器，因为根上下文恰好会掩盖本次缺陷。
+插件级测试从其真实 `PluginRunContext` 访问模型；分别覆盖模型运行时未挂载及后挂载模型。不能只从 Runtime 根上下文构造解释器，因为根上下文恰好会掩盖本次缺陷。
 
 ## Risks / Trade-offs
 
@@ -169,7 +169,7 @@ routed_skills: [rust-async]
 | 行为 | 前置 | Test Function | Type | 期望值 |
 |---|---|---|---|---|
 | 正常解释 | 已认证、顶层 true、真实 Bash Pending、上游分别给 LOW/MEDIUM/HIGH | `sdv_server_explains_pending_tool` | sdv | 200、success=true、正文为指定字面量、对应 risk、无 error；Pending/执行 0 `[spec:11-13]` |
-| 后挂载模型 | 真实解释组件先启动、同一个 Pending、随后发布 runtime 或 Provider | `sdv_explainer_late_model_keeps_pending_request` | sdv | 发布前 model_unavailable，发布后 success=true；同 ID `[spec:19-21]` |
+| 后挂载模型 | 真实解释组件先启动、同一个 Pending、随后挂载模型运行时 | `sdv_explainer_late_model_keeps_pending_request` | sdv | 发布前 model_unavailable，发布后 success=true；同 ID `[spec:19-21]` |
 | 解释组件重建 | Pending 后撤回/重发模型，真实组件依赖重建 | `sdv_explainer_restart_does_not_resolve_approval` | sdv | 审批 ID/Pending 不变，批准/拒绝/取消事件 0，执行 0 `[spec:23-25]` |
 | 缺省及关闭开关 | 顶层缺失、false；另含仅嵌套 permissions 的 true | `sdv_explainer_disabled_never_calls_model` | sdv | 三种均 disabled、模型出站 0 `[spec:31-33]` |
 | 配置读取失败 | 有服务、设置读取器返回错误 | `sdv_explainer_distinguishes_failure_stages` | sdv | settings_unavailable `[spec:35-37]` |
@@ -179,7 +179,7 @@ routed_skills: [rust-async]
 | 回复非法 | 空串、空白正文、非 JSON、缺 explanation 字段、risk=EXTREME、risk 空串、risk 缺失 | `sdv_explainer_rejects_invalid_model_reply` | sdv | 各项 invalid_response `[spec:51-53]` |
 | 解析风险边界 | LOW/MEDIUM/HIGH、对应小写；非法值同上一行 | `sdv_explanation_parsing` | sdv | 合法值对应枚举，非法值无解释 `[spec:11-13,51-53]` |
 | 超过分类器及旧解释上限 | runtime 上游在第 9、61、479 秒分别返回 JSON，解释 Auxiliary/480 秒 | `sdv_explanation_uses_auxiliary_deadline` | sdv | 各组 success=true；auto 保留 AutoClassifier 策略 `[spec:59-61]` |
-| 两入口都受限 | runtime/Provider 各自悬挂，暂停时钟推进到 479/480 秒；另测注入短 timeout | `sdv_completion_timeout_covers_both_backends` | sdv | 479 秒仍等待，480 秒两入口均 Timeout；无审批放行 `[spec:63-65]` |
+| 等待上限 | 模型运行时一直不回复，注入 2 秒上限 | `sdv_completion_honors_the_timeout` | sdv | 上限前仍在等待，到上限返回 Timeout；无审批放行 `[spec:63-65]` |
 | 鉴权与版本 | 缺 Bearer 的 v2、带 Bearer 的 v1 | `sdv_server_explain_auth_and_version` | sdv | 分别 401/404、模型出站 0 `[spec:71-73]` |
 | 完整成功装配 | 公开 create/prompt/list/explain、真实组件、本地上游 tool call | `sdv_server_explains_pending_tool` | sdv | 实际解释出站 ≥1、固定正文、Pending 不变 `[spec:79-81]` |
 | HTTP 形状及未知内部错误 | 注入每个 Outcome 与意外 Err | `explain_response_follows_sdk_shape` | ut（内部） | success/字段/各固定 error 按 D1-3 的字面量矩阵；Err 不变 None `[spec:27-29]` |
@@ -188,7 +188,6 @@ routed_skills: [rust-async]
 | Review Focus：关闭与嵌套误配置 | 缺省/false/嵌套 true，具有真实 Pending | `sdv_explainer_disabled_never_calls_model` | sdv | 不调用模型，不以模型不可用掩盖关闭 `[spec:31-33]` |
 | Review Focus：模型短暂撤回 | 解释组件模型依赖在 Pending 时变化 | `sdv_explainer_restart_does_not_resolve_approval` | sdv | 解释可失败或重建，工具不执行、审批不被本组件取消 `[spec:23-25]` |
 | Review Focus：敏感失败原文 | Finish Err 内含测试 key、工具参数、绝对路径 | `sdv_explainer_distinguishes_failure_stages` | sdv | 固定原因字符串，日志/响应无夹具原文 `[spec:47-49]` |
-| Review Focus：Provider 挂起 | 无 runtime、Provider future 不完成 | `sdv_completion_timeout_covers_both_backends` | sdv | 注入 deadline 后返回 Timeout `[spec:63-65]` |
 
 ## Review Focus
 
@@ -196,4 +195,4 @@ routed_skills: [rust-async]
 2. 只把开关写进 `permissions` 的旧夹具会悄悄关闭功能：`1.3/1.4` 覆盖缺省、false 和嵌套 true。
 3. 直接给状态插件追加可选模型依赖可能取消 Pending：`1.1/1.2` 验证解释组件自身重建不动审批；全审批 L2 重启仍按既有规则。
 4. 模型错误携带提示词/令牌/路径时不能进入错误展示：`1.3/1.4` 用含敏感标记的夹具验证固定映射。
-5. 只修 runtime 分支仍可能让 Provider 回退永久等待：`1.5/1.6` 对两入口分别强制超时。
+5. 模型一直不回复时调用方不能无限等待：`1.5/1.6` 用注入的短上限验证等待上限生效。

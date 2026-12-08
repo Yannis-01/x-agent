@@ -22,6 +22,9 @@ use core_runtime_services::http_server::HttpServerService;
 
 use crate::codeagent::context::Context;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_context";
+
 #[path = "context_http.rs"]
 mod context_http;
 
@@ -89,6 +92,14 @@ impl Plugin for ContextPlugin {
                 context.context().root(),
                 Some(Arc::clone(&session)),
             )?;
+        } else {
+            // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            tracing::info!(
+                target: LOG_TARGET,
+                plugin_name = ContextService::NAME,
+                error.type = "service_unavailable",
+                "session_http_endpoints_not_registered"
+            );
         }
         context.provide(service)?;
         Ok(())

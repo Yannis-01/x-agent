@@ -201,12 +201,19 @@ impl Facts {
 impl Session {
     /// 读取会话的 init 条目：自修订 0 正向取 1 条并投影。链头不是 init 条目（消息或其他条目）
     /// 时为 `None`；无后端可路由（会话没有转录）同样为 `None`，其余读取失败原样报告。
+    ///
+    /// init 条目是会话身份（目录、父会话、版本），压缩边界切断链之后仍要沿 `logicalParentUuid`
+    /// 回到链头，所以这里固定 `keep_pre_compact`，与「展示是否包含压缩前消息」的设置无关。
     pub(crate) async fn load_init(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<InitInfo>, SessionError> {
         let params = ReadParams {
             limit: Some(1),
+            opts: ReadOptions {
+                keep_pre_compact: true,
+                ..ReadOptions::default()
+            },
             ..ReadParams::default()
         };
         match self

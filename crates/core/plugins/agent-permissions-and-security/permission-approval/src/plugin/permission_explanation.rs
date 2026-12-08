@@ -17,6 +17,7 @@ pub const EXPLAIN_TIMEOUT: Duration = Duration::from_secs(480);
 ///
 /// 审批状态组件不声明模型依赖，避免模型变化时重建待审批请求；解释需要访问模型，
 /// 因此由本组件单独声明依赖并发布解释服务，它的重建不影响审批请求。
+/// 解释通过对话运行时服务调用配置里的默认模型。
 pub struct PermissionExplanationPlugin;
 
 impl Plugin for PermissionExplanationPlugin {
@@ -38,7 +39,6 @@ impl Plugin for PermissionExplanationPlugin {
             .require::<crate::contracts::services::permission_approval::PermissionApprovalService>()
             .require::<SettingsProvider>()
             .optional::<LlmRuntimeService>()
-            .optional::<model_access_contracts::services::ModelProviderService>()
     }
 
     async fn apply(&self, ctx: PluginRunContext, (): &()) -> io::Result<()> {

@@ -4,27 +4,28 @@ use crate::support::{
     permission_evaluate::runtime,
     settings::write_user_settings,
 };
+use codeagent_plugin_cac_llm::{
+    CatalogConfig, CatalogPlugin, LlmRuntimePlugin, ProviderRegistration,
+};
 use codeagent_plugin_configuration_and_feature_flags::SettingsPlugin;
+use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_permission_approval::contracts::permission_approval::{
     AskState, ExplainPermission, ManagePermissionApproval, PendingAskQuery,
     PermissionExplainFailure, PermissionExplainOutcome, PermissionExplanation, PermissionRisk,
 };
 use codeagent_plugin_permission_approval::contracts::services::permission_approval::ExplainPermissionService;
 use codeagent_plugin_permission_approval::{ApprovalLimits, PermissionExplanationPlugin};
-use cordis_plugin_sdk::{Context, FiberHandle, FiberState, PreparedPlugin, sdk::FunctionPlugin};
-use core_contracts::{
-    CallContext, ErrorCategory, KernelModelRequest, ModelAction, ModelChunkStream, ModelReply,
-    ModelUsage, TextProviderIdentity,
-};
-use model_access_contracts::services::ModelProviderService;
-use model_access_contracts::{ModelFuture, services::ModelBackend};
+use cordis_plugin_sdk::{Context, FiberHandle, FiberState, PreparedPlugin};
+use core_contracts::ModelRef;
 use std::{
+    net::SocketAddr,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// 解释成功时的固定结果。
 fn generated() -> PermissionExplainOutcome {
@@ -38,70 +39,88 @@ fn generated() -> PermissionExplainOutcome {
 const UNAVAILABLE: PermissionExplainOutcome =
     PermissionExplainOutcome::Unavailable(PermissionExplainFailure::ModelUnavailable);
 
-/// 记录调用次数并返回固定解释的模型后端。
-#[derive(Clone)]
-struct ScriptedBackend(Arc<AtomicUsize>);
-
-impl ModelBackend for ScriptedBackend {
-    fn is_active(&self) -> bool {
-        true
-    }
-    fn preflight(&self, _: &KernelModelRequest<'_>, _: &CallContext) -> Result<(), ErrorCategory> {
-        Ok(())
-    }
-    fn text_provider_identity(&self) -> Option<TextProviderIdentity> {
-        None
-    }
-    fn approval_provider_identity(&self) -> Option<TextProviderIdentity> {
-        None
-    }
-    fn pins_dispatch_configuration(&self) -> bool {
-        false
-    }
-    fn stream<'a>(&'a self, _: KernelModelRequest<'a>, _: CallContext) -> ModelChunkStream<'a> {
-        Box::pin(futures_util::stream::empty())
-    }
-    fn complete<'a>(&'a self, _: KernelModelRequest<'a>, _: CallContext) -> ModelFuture<'a> {
-        let calls = self.0.clone();
-        Box::pin(async move {
-            calls.fetch_add(1, Ordering::SeqCst);
-            let reply = r#"{"explanation":"仅输出联调标记，不修改文件","reasoning":"检查工具权限解释链路","risk":"LOW"}"#;
-            Ok(ModelReply {
-                action: ModelAction::Final(reply.to_owned()),
-                usage: ModelUsage {
-                    input_tokens: 0,
-                    output_tokens: 0,
-                    cached_input_tokens: 0,
-                    cost_micros: 0,
-                },
-            })
-        })
-    }
-}
-
-/// 发布模型服务槽的测试插件；撤回它相当于模型服务消失。
-async fn mount_model(root: &Context, calls: Arc<AtomicUsize>) -> FiberHandle {
-    let backend = ScriptedBackend(calls);
-    root
-        .spawn(
-            PreparedPlugin::prepare(
-                FunctionPlugin::new(
-                    "test-model-provider",
-                    move |ctx: cordis_plugin_sdk::PluginRunContext,
-                          backend: Arc<ScriptedBackend>| {
-                        async move {
-                            ctx.provide(Arc::new(ModelProviderService::new((*backend).clone())))
-                                .map_err(std::io::Error::other)
-                                .map(|_| ())
-                        }
-                    },
-                ),
-                backend,
-            )
-            .unwrap(),
-        )
+/// 按配置文件装配的方式挂载对话运行时；撤回返回的句柄相当于模型服务消失。
+async fn mount_model(root: &Context, upstream: SocketAddr) -> FiberHandle {
+    let config = CatalogConfig {
+        default: ModelRef {
+            provider_id: "first".into(),
+            model_id: "model-a".into(),
+        },
+        providers: [ProviderRegistration {
+            id: "first".into(),
+            name: "first".into(),
+            models: [(
+                "model-a".into(),
+                LoopbackModelProvider::new(upstream, "model-a", None).unwrap(),
+            )]
+            .into(),
+        }]
+        .into(),
+    };
+    root.spawn(PreparedPlugin::prepare(CatalogPlugin::default(), config).unwrap())
+        .await
+        .unwrap();
+    root.spawn(PreparedPlugin::prepare(LlmRuntimePlugin, ()).unwrap())
         .await
         .unwrap()
+}
+
+/// 模型上游回复的解释 JSON 文本。
+const EXPLANATION: &str = r#"{"explanation":"仅输出联调标记，不修改文件","reasoning":"检查工具权限解释链路","risk":"LOW"}"#;
+
+/// 可控的模型上游：每次请求都返回固定的解释，并记录请求次数。
+async fn fake_model_server() -> (SocketAddr, Arc<AtomicUsize>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let calls = counter.clone();
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let mut buffer = [0u8; 4096];
+                loop {
+                    let Ok(read) = stream.read(&mut buffer).await else {
+                        return;
+                    };
+                    if read == 0 {
+                        return;
+                    }
+                    raw.extend_from_slice(&buffer[..read]);
+                    if let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let headers =
+                            String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= header_end + 4 + length {
+                            break;
+                        }
+                    }
+                }
+                calls.fetch_add(1, Ordering::SeqCst);
+                let body = serde_json::json!({
+                    "choices": [{"message": {"role": "assistant", "content": EXPLANATION}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+                })
+                .to_string();
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+    (address, calls)
 }
 
 /// 挂载真实的配置、审批和解释组件，返回审批管理入口。
@@ -187,13 +206,13 @@ async fn sdv_explainer_late_model_keeps_pending_request() {
         .unwrap()
         .request
         .id;
-    let calls = Arc::new(AtomicUsize::new(0));
+    let (upstream, calls) = fake_model_server().await;
 
     assert_eq!(explain(&root, &id).await, UNAVAILABLE);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
     assert_pending(&manager, &id).await;
 
-    mount_model(&root, calls.clone()).await;
+    mount_model(&root, upstream).await;
     settle(&explainer).await;
     assert_eq!(wait_for_state(&root, &id, generated()).await, generated());
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -211,8 +230,8 @@ async fn sdv_explainer_restart_does_not_resolve_approval() {
     let runtime = runtime();
     let root = runtime.context();
     let (manager, explainer) = mount_explanation(&root, temp.path()).await;
-    let calls = Arc::new(AtomicUsize::new(0));
-    let model = mount_model(&root, calls.clone()).await;
+    let (upstream, calls) = fake_model_server().await;
+    let model = mount_model(&root, upstream).await;
     settle(&explainer).await;
     let id = manager
         .create_permission_ask(request("restart-model"))
@@ -232,7 +251,7 @@ async fn sdv_explainer_restart_does_not_resolve_approval() {
     );
     assert_pending(&manager, &id).await;
 
-    mount_model(&root, calls.clone()).await;
+    mount_model(&root, upstream).await;
     assert_eq!(wait_for_state(&root, &id, generated()).await, generated());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert_pending(&manager, &id).await;

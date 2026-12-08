@@ -1,6 +1,6 @@
 use super::{
     LoopContext, LoopEngine,
-    part_events_invoke::PartEventEmitter,
+    part_events_invoke::{PartEventEmitter, ReplyModel},
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -57,7 +57,11 @@ impl LoopEngine {
                 let api = service
                     .bind(call_context(&ctx.input), None)
                     .map_err(prepare_error)?;
-                let mut parts = PartEventEmitter::new(plugin_ctx, ctx.input.session_id.as_str());
+                let mut parts = PartEventEmitter::new(
+                    plugin_ctx,
+                    ctx.input.session_id.as_str(),
+                    reply_model(&ctx.input),
+                );
                 request_model(ctx, api.as_ref(), sessions, &mut parts).await
             })
             .await
@@ -77,6 +81,22 @@ pub(super) fn call_context(input: &LoopInput) -> CallContext {
     context.session_id = Some(input.session_id.clone());
     context.cancellation_token = input.cancellation.clone();
     context
+}
+
+/// 本次运行指定的模型和模式，写进助手消息开始事件；没有指定时相应字段为空。
+fn reply_model(input: &LoopInput) -> ReplyModel {
+    let selected = configured_model(input);
+    ReplyModel {
+        provider_id: selected
+            .as_ref()
+            .map(|selected| selected.provider_id.clone())
+            .unwrap_or_default(),
+        model_id: selected
+            .as_ref()
+            .map(|selected| selected.model_id.clone())
+            .unwrap_or_default(),
+        mode: input.agent_context.mode.clone().unwrap_or_default(),
+    }
 }
 
 /// Convert a specified instance model into the catalog's model reference.
@@ -156,13 +176,19 @@ async fn request_model(
             Chunk::Finish(Ok(reply)) => {
                 ctx.tool_parts = parts.take_tool_parts();
                 complete_model_reply(ctx, reply, tools);
+                parts.settle();
                 return Ok(());
             }
-            Chunk::Finish(Err(error)) => return Err(finish_error(ctx, error, usage)),
+            Chunk::Finish(Err(error)) => {
+                let failure = finish_error(ctx, error, usage);
+                parts.fail(&failure.1);
+                return Err(failure);
+            }
             _ => {}
         }
     }
     ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
+    parts.fail("model stream ended without a result");
     Err((
         LoopErrorReason::HandlerFailed,
         "model stream ended without a result".into(),

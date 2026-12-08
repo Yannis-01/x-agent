@@ -54,14 +54,14 @@
 
 ### Requirement: Use a bounded auxiliary call for explanation
 
-解释调用 SHALL 使用辅助调用策略，默认最长等待 480 秒；auto 分类器通过模型运行时调用时 SHALL 保留自身的 8 秒策略。运行时入口与 Provider 回退入口 SHALL 使用相同的解释截止时间，超时不得批准或执行工具。
+解释调用 SHALL 使用辅助调用策略，默认最长等待 480 秒；auto 分类器通过模型运行时调用时 SHALL 保留自身的 8 秒策略。解释 SHALL 通过对话运行时入口调用配置里的默认模型并受该截止时间约束，超时不得批准或执行工具。
 
 #### Scenario: Explanation takes longer than classifier timeout
 - **WHEN** 解释模型分别在第 9 秒、第 61 秒或第 479 秒返回有效结果，未触及解释的 480 秒截止时间
 - **THEN** 解释成功，不受 auto 分类器的 8 秒上限截断
 
 #### Scenario: Explanation exceeds its deadline
-- **WHEN** 任一模型入口在 480 秒截止时间内没有完成
+- **WHEN** 模型在 480 秒截止时间内没有完成
 - **THEN** 返回 `permission.explain.timeout`，结束或取消本次解释的等待，审批仍未被批准
 
 ### Requirement: Preserve the existing Server HTTP contract

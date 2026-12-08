@@ -53,6 +53,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-coordination-contracts"
+version = "0.1.0"
+dependencies = [
+ "agent-runtime-contracts",
+ "chrono",
+ "cordis-rs",
+ "core-contracts",
+ "serde",
+ "serde_json",
+ "thiserror",
+ "tokio",
+]
+
+[[package]]
 name = "agent-local-credentials"
 version = "0.1.0"
 dependencies = [
@@ -622,8 +636,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
 dependencies = [
  "iana-time-zone",
+ "js-sys",
  "num-traits",
  "serde",
+ "wasm-bindgen",
  "windows-link 0.2.1",
 ]
 
@@ -799,6 +815,32 @@ dependencies = [
  "tempfile",
  "thiserror",
  "tracing",
+]
+
+[[package]]
+name = "codeagent-plugin-agent-coordination"
+version = "0.1.0"
+dependencies = [
+ "agent-coordination-contracts",
+ "agent-runtime-contracts",
+ "chrono",
+ "configuration-and-feature-flags-contracts",
+ "context-management-contracts 0.1.0",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "fs-contracts",
+ "futures-util",
+ "permission-contracts",
+ "serde",
+ "serde_json",
+ "storage-contracts",
+ "subagent-management-contracts",
+ "tempfile",
+ "tokio",
+ "tool-execution-contracts",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -1271,6 +1313,7 @@ dependencies = [
 name = "codeagent-plugin-model-providers"
 version = "0.1.0"
 dependencies = [
+ "async-stream",
  "axum",
  "bytes",
  "cac-codec-openai",
@@ -1354,9 +1397,11 @@ dependencies = [
 name = "codeagent-plugin-permission-approval"
 version = "0.1.0"
 dependencies = [
+ "codeagent-plugin-cac-llm",
  "codeagent-plugin-configuration-and-feature-flags",
  "codeagent-plugin-fs",
  "codeagent-plugin-local-subprocess-executor",
+ "codeagent-plugin-model-providers",
  "codeagent-plugin-observability-service",
  "codeagent-plugin-permission",
  "codeagent-plugin-tool-fs",
@@ -1987,6 +2032,7 @@ dependencies = [
 name = "core-bootstrap"
 version = "0.1.0"
 dependencies = [
+ "agent-coordination-contracts",
  "agent-local-credentials",
  "agent-plugin-http",
  "agent-runtime-activity",
@@ -2001,6 +2047,7 @@ dependencies = [
  "cmdline-contracts",
  "cmdline-host",
  "codeagent-extension-assets",
+ "codeagent-plugin-agent-coordination",
  "codeagent-plugin-agent-runtime",
  "codeagent-plugin-authorization-and-approval",
  "codeagent-plugin-background-jobs",

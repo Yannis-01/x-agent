@@ -62,6 +62,12 @@ features = ["rt", "sync", "time", "macros"]
 [ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../../tools-and-extensions/tool-runtime"
 
+[ "dev-dependencies"."codeagent-plugin-cac-llm" ]
+"path" = "../../model-management/cac-llm"
+
+[ "dev-dependencies"."codeagent-plugin-model-providers" ]
+"path" = "../../model-management/model-providers"
+
 [ "dev-dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../../observability/observability-service"
 

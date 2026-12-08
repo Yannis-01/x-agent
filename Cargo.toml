@@ -27,6 +27,7 @@ members = [
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/subagent-management-contracts",
+    "crates/core/contracts/agent-coordination-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
@@ -40,6 +41,7 @@ members = [
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
     "crates/core/plugins/context-management/session-management",
+    "crates/core/plugins/execution-and-scheduling/agent-coordination",
     "crates/core/plugins/execution-and-scheduling/agent-runtime",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",
@@ -113,6 +115,7 @@ sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContra
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
 skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 subagent-management-contracts = { path = "crates/core/contracts/subagent-management-contracts" }
+agent-coordination-contracts = { path = "crates/core/contracts/agent-coordination-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }
 extension-management-contracts = { path = "crates/core/contracts/extension-management-contracts" }
@@ -123,3 +126,12 @@ shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", features = ["loader"] }
 cordis-loader = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
+
+# Optimized delivery profile: thin LTO + one codegen unit shrink the product
+# image (~5%) at the cost of longer link times. Everyday builds keep the fast
+# default release profile; packaging uses `cargo build --profile dist`.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

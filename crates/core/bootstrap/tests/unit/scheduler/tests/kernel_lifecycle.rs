@@ -19,6 +19,7 @@ async fn closed_kernel_prevents_static_and_online_dispatch_from_claiming_work() 
         checkpoint_key: None,
         memory_retrieval_enabled: false,
         memory_ranker: None,
+        model_runtime: None,
     };
     assert_not_claimed(&state, &regular).await;
     assert_eq!(provider.calls.load(Ordering::Acquire), 0);
@@ -52,6 +53,7 @@ async fn retired_static_model_neither_claims_work_nor_pins_an_unbound_turn() {
         checkpoint_key: None,
         memory_retrieval_enabled: false,
         memory_ranker: None,
+        model_runtime: None,
     };
     fiber.dispose().await.unwrap();
     assert_not_claimed(&state, &dispatch).await;

@@ -17,6 +17,43 @@ use std::{convert::Infallible, io, sync::Arc};
 /// Publishes the inference API over the catalog of the active model runtime.
 pub struct LlmRuntimePlugin;
 
+impl LlmRuntimePlugin {
+    /// Publish inference for a host-owned catalog without publishing the catalog itself.
+    pub fn for_fixed_catalog(catalog: LlmRuntime) -> impl Plugin<Config = ()> {
+        FixedCatalogRuntimePlugin(Arc::new(catalog))
+    }
+}
+
+struct FixedCatalogRuntimePlugin(Arc<LlmRuntime>);
+
+impl Plugin for FixedCatalogRuntimePlugin {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        LlmRuntimeService::NAME
+    }
+
+    fn prepare(&self, (): ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    async fn apply(&self, context: PluginRunContext, (): &()) -> io::Result<()> {
+        context
+            .provide(Arc::new(LlmRuntimeService::new(CatalogBinder {
+                catalog: self.0.clone(),
+                selector: None,
+                session_models: None,
+                call_defaults: None,
+                generation: context.cancellation(),
+            })))
+            .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
 impl Plugin for LlmRuntimePlugin {
     type Config = ();
     type Input = ();

@@ -1,0 +1,188 @@
+//! 子代理的领域端口。
+//!
+//! 端口只回答“协同层能对子代理做什么”：派发、终止、续命、恢复与查询。派发路由、
+//! 门控、执行、结果汇总和持久化都由实现方决定，不通过端口暴露。
+//!
+//! 端口是对象安全的：每个方法都返回 [`BoxFuture`]，`Self` 不出现在参数与返回类型里，
+//! 因此实现方可以放进 [`crate::AgentCoordinationService`] 的 `Arc<dyn Subagent>` 字段，
+//! 消费方经 Cordis 服务引用调用。端口自身不保存调用方身份，需要归属校验的方法由
+//! 调用方显式传入 [`CallerContext`]。
+
+use std::future::Future;
+use std::pin::Pin;
+
+use core_contracts::{AgentId, SessionId};
+
+use super::r#type::{
+    CallerContext, DispatchInput, DispatchResult, RecoveryCandidate, RecoveryPipelineResult,
+    ResumeResult, SubagentResult, SubagentTask, TerminateResult,
+};
+use crate::AgentCoordinationError;
+
+/// 端口方法的返回 Future。
+///
+/// 端口必须对象安全，因此不能用 `async fn`；实现方返回 `Box::pin(async move { .. })`，
+/// 生命周期 `'a` 同时覆盖 `&'a self` 和借用的入参。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 子代理端口：派发、终止、续命、恢复与查询。
+///
+/// 调用方是工具管线（派发、终止、续命工具）和内部恢复链路（恢复候选扫描与批量恢复）；
+/// 查询类方法不经工具管线，直接经端口调用。实现方是 agent_coordination 插件。
+///
+/// 端口不做隐式降级：能降级的只有“后台不可用时后台请求按同步执行”这一条，且降级
+/// 结果由 [`DispatchResult::Sync`] 的 `actual_form` 显式说明；其余情况一律返回
+/// [`AgentCoordinationError`] 的具体变体，由调用方决定是否提示用户。
+pub trait Subagent: Send + Sync {
+    /// 派发一个子代理，按实际执行形态返回结果。
+    ///
+    /// 职责：按 [`DispatchInput`] 与调用方身份完成定义解析、门控、派发并启动执行。
+    /// [`DispatchInput::run_mode`] 只是请求，实际形态由路由规则决定；同步形态在本方法
+    /// 内阻塞到子代理结束，后台与继承型在受理后立即返回。
+    ///
+    /// 调用方限定：调用方必须是一个已受理的父代理或主会话，身份取自
+    /// [`CallerContext`]；嵌套调用（父本身是子代理）只能同步派发。
+    ///
+    /// 失败约定：
+    /// - 必填字段缺失返回 [`AgentCoordinationError::MissingField`]；
+    /// - 定义类失败返回 [`AgentCoordinationError::AgentTypeNotFound`]、
+    ///   [`AgentCoordinationError::AgentModeNotSubagent`] 或
+    ///   [`AgentCoordinationError::CatalogueUnavailable`]；定义缺失不降级到通用代理；
+    /// - 门控类失败返回 [`AgentCoordinationError::NestedDepthExceeded`]、
+    ///   [`AgentCoordinationError::ConcurrencyExceeded`]、
+    ///   [`AgentCoordinationError::NestedAsyncSubagentNotAllowed`]（嵌套层请求后台或继承型，
+    ///   直接拒绝而不是静默降级）或 [`AgentCoordinationError::InheritForkNotInteractive`]；
+    /// - 宿主提供不了后台执行时，后台请求按同步执行并返回 [`DispatchResult::Sync`]；
+    ///   继承型请求在建立分叉之前就以 [`AgentCoordinationError::BackgroundUnavailable`] 拒绝
+    ///   （继承型强制后台）；
+    /// - 上游运行时、会话或分叉失败按原因映射为 [`AgentCoordinationError::Runtime`]、
+    ///   [`AgentCoordinationError::SessionNotFound`] 或 [`AgentCoordinationError::Internal`]。
+    ///
+    /// 状态影响：成功时子代理进入 `Pending` 或 `Running` 并占用父会话的并发额度；失败时
+    /// 不留下任务记录、不占用并发额度，也不产生子会话。
+    fn dispatch<'a>(
+        &'a self,
+        input: DispatchInput,
+        caller: CallerContext,
+    ) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>;
+
+    /// 终止一个子代理，中断它的执行并结算排队中的输入。
+    ///
+    /// 职责：先中断正在执行的 Run，再结算排队输入；子会话与转录保留，因此后续仍可经
+    /// [`Subagent::resume_stopped`] 继续。触发来源是用户或父级终止工具，以及父会话、
+    /// 父回合中止时的级联终止；运行时不自行终止子代理。
+    ///
+    /// 调用方限定：只能由该子代理的父级调用，归属以任务记录与父会话记录为准。
+    ///
+    /// 失败约定：调用方不是父级返回 [`AgentCoordinationError::NotOwner`]，子代理不受
+    /// 影响继续运行；标识不存在返回 [`AgentCoordinationError::AgentNotFound`]；进程重启后
+    /// 派发台账缺失返回 [`AgentCoordinationError::SessionRecordMissing`]；运行时中断失败
+    /// 返回 [`AgentCoordinationError::Runtime`]。
+    ///
+    /// 状态影响：成功返回后子代理处于终态 `Terminated`；`aborted` 说明是否中断了正在执行的
+    /// Run，`disposed` 说明是否结算了排队输入，没有可中断或可结算对象时两者为 `false`。
+    fn terminate<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>>;
+
+    /// 给一个已停止的子代理追加一条消息，让它在既有子会话上继续工作。
+    ///
+    /// 职责：按“运行中、已停止、仅有记录”的优先级路由到既有子会话，复用首次派发时的
+    /// 运行参数继续执行，返回新的 submission 标识。这是用户手动续命的唯一入口，不经过
+    /// 后台任务运行时的恢复接口。
+    ///
+    /// 前置条件：台账里的记录必须是 `Failed` 或 `Terminated`（已停止）。`Running` 的记录
+    /// 正在跑，`Pending` 的记录还没开始，两者都不能续命；续命是同一子代理身份上的**新一次
+    /// 运行**，不是“接着当前这次跑”。
+    ///
+    /// 失败约定：子代理不存在返回 [`AgentCoordinationError::AgentNotFound`]；进程重启后
+    /// 派发台账缺失返回 [`AgentCoordinationError::SessionRecordMissing`]；记录不是已停止
+    /// 状态返回 [`AgentCoordinationError::Internal`]（`Running` 的固定说明是
+    /// `the subagent is already running`）；运行时拒绝受理返回
+    /// [`AgentCoordinationError::Runtime`]；会话已无法打开时返回
+    /// [`AgentCoordinationError::SessionNotFound`]。
+    ///
+    /// 状态影响：成功受理后子代理重新进入 `Running`，随后由这次运行的终态结算成
+    /// `Completed`/`Failed`/`Terminated`，返回值里的 `status` 就是台账读回的终态。续命
+    /// **不预留**新的并发额度：门控的槽位属于派发链路，续命复用同一子代理身份，不占新名额。
+    ///
+    /// 失败后的状态：记录不会停在 `Running` 上——任何失败都会先把它结算成 `Failed` 并写一个
+    /// 稳定的失败分类（`start_failed`/`run_failed`/`closing`/`faulted`/`cancelled`），既有的
+    /// 转录不被改写。
+    fn resume_stopped<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
+
+    /// 查询一个父会话下可以恢复的子代理候选。
+    ///
+    /// 职责：从**进程内派发台账**（本次进程真正派发过的记录）里筛出 `Failed` 且失败分类
+    /// 属于已知上游分类的记录，给出失败类型、摘要与恢复推荐等级（推荐自动重试或只能手动
+    /// 重试）。不需要（也不读取）会话转录里的失败通知：候选只由台账现状决定。只读操作，
+    /// 不经工具管线，也不改变任何子代理的运行状态。
+    ///
+    /// 失败约定：没有候选（父会话没有记录、或记录都不满足条件）时返回空列表，不返回错误。
+    fn query_recovery_candidates<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<RecoveryCandidate>, AgentCoordinationError>>;
+
+    /// 批量恢复指定的子代理，逐个续跑并汇总每个的结果。
+    ///
+    /// 职责：对调用方选定的标识逐个走续命链路，把未被受理的标识与逐个执行结果分开报告，
+    /// 单个失败不影响其他候选。
+    ///
+    /// 失败约定：本方法本身不返回整体性错误——未被受理的标识留在
+    /// [`RecoveryPipelineResult::rejected_agent_ids`]，单个恢复失败记在对应
+    /// [`crate::subagent::RecoveryAttempt`] 的 `error` 上（值是稳定错误码）。
+    ///
+    /// 状态影响：被受理的子代理各自走一次 [`Subagent::resume_stopped`] 的状态迁移（重新
+    /// `Running`，随后由这次运行结算）；未被受理的不受影响。续命不预留新的并发额度。
+    fn batch_recover<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<RecoveryPipelineResult, AgentCoordinationError>>;
+
+    /// 查询单个子代理的结果视图。
+    ///
+    /// 职责：合成任务记录、运行时报告与子会话转录，给出状态、摘要、输出位置与用量。
+    /// 只读操作，不经工具管线，也不改变子代理的运行状态。
+    ///
+    /// 失败约定：标识不存在返回 [`AgentCoordinationError::AgentNotFound`]；记录或输出读取
+    /// 失败返回 [`AgentCoordinationError::Task`] 或 [`AgentCoordinationError::Runtime`]；
+    /// 超长输出按实现约定截断，不返回错误。
+    fn get_subagent_result<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
+
+    /// 等待多个子代理进入终态，超时返回它们当前的观察结果。
+    ///
+    /// 职责：批量等待，用于父级在一次调用里收集多个子代理的结果。只读操作，不改变
+    /// 子代理的运行状态，也不会因为等待超时而终止子代理。
+    ///
+    /// 失败约定：超时不是错误，返回当时的观察结果；空列表立即返回空结果；标识不存在
+    /// 返回 [`AgentCoordinationError::AgentNotFound`]；运行时查询失败返回
+    /// [`AgentCoordinationError::Runtime`]。
+    fn wait_subagents<'a>(
+        &'a self,
+        agent_ids: &'a [AgentId],
+        timeout: Option<std::time::Duration>,
+    ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;
+
+    /// 列出一个父会话下的全部子代理任务。
+    ///
+    /// 职责：按父会话查任务记录，供父级展示与后续选定要终止或恢复的子代理。只读操作，
+    /// 不改变子代理的运行状态。
+    ///
+    /// 失败约定：任务记录读取失败返回 [`AgentCoordinationError::Task`] 或
+    /// [`AgentCoordinationError::Meta`]；该父会话没有子代理时返回空列表，不返回错误。
+    fn list_subagents<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SubagentTask>, AgentCoordinationError>>;
+}

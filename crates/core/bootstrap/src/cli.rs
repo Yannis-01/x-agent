@@ -810,7 +810,7 @@ async fn run_service(
         }
         match (worker_provider, provider) {
             (Some(provider), None) => {
-                Box::pin(service.serve_with_model(provider, gateway, stop)).await
+                Box::pin(service.serve_with_worker_model(provider, gateway, stop)).await
             }
             (None, Some(provider)) => {
                 Box::pin(service.serve_with_loopback_model(provider, gateway, fingerprint, stop))

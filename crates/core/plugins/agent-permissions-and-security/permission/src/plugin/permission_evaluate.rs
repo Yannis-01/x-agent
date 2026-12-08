@@ -44,9 +44,8 @@ use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
 };
-use permission_contracts::{
-    SessionPermissionModeQueryService, SessionPermissionModeSwitchService,
-};
+use model_access_contracts::LlmRuntimeService;
+use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
 use std::{convert::Infallible, sync::Arc};
 use tool_execution_contracts::services::tool_runtime::{ToolBeforeEvent, ToolBeforeRequest};
 
@@ -74,8 +73,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<SettingsWriter>()
             .optional::<SessionService>()
             .optional::<SessionMetaService>()
-            .optional::<model_access_contracts::services::ModelProviderService>()
-            .optional::<model_access_contracts::LlmRuntimeService>()
+            .optional::<LlmRuntimeService>()
             // 工具运行时是可选依赖：挂载后登记 plan 模式的两个工具。
             .optional::<tool_execution_contracts::ToolRuntimeService>()
     }
@@ -141,16 +139,8 @@ impl Plugin for PermissionEvaluatePlugin {
             .default_working_directory
             .clone()
             .or_else(|| std::env::current_dir().ok());
-        // auto 模式的分类器：没有单独指定、并且模型模块已挂载时，默认用模型判断操作是否安全。
-        // 模型模块按配置文件装配时发布对话运行时服务，以 Worker Provider 方式启动时发布模型服务槽。
-        if config.auto_classifier.is_none()
-            && (ctx
-                .service_snapshot::<model_access_contracts::LlmRuntimeService>()
-                .is_ok()
-                || ctx
-                    .service_snapshot::<model_access_contracts::services::ModelProviderService>()
-                    .is_ok())
-        {
+        // 对话运行时可用时，为 auto 模式装配默认模型分类器。
+        if config.auto_classifier.is_none() && ctx.service_snapshot::<LlmRuntimeService>().is_ok() {
             config.auto_classifier = Some(Arc::new(crate::permission_modes::ModelAutoClassifier::new(
                 crate::permission_evaluate::complete_model_text::share(
                     crate::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(
