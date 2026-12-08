@@ -1,7 +1,6 @@
 //! 注册表主体：准入、登记、结算、停止与读取。
 
 use super::{
-    archive::{Archive, ArchiveEntry, StoredTerminal, ToolCall},
     events::{TaskNotificationProperties, TaskProgressProperties, TaskStartedProperties},
     output::OutputFile,
     record::JobRecord,
@@ -13,14 +12,12 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::{SystemTime, UNIX_EPOCH},
 };
 use task_jobs_contracts::TaskJobs as _;
 use task_jobs_contracts::{
     JobEvent, JobEventType, JobId, JobLaunch, JobSpec, JobStatus, JobView, JobsError,
-    LaunchContext, ProcessRegistration, ProgressReport, ReadOptions, ReadResult, RecoveryAttempt,
-    RecoveryCandidate, RecoveryErrorType, RecoveryReport, StopCause, StopResult, Terminal,
-    Termination,
+    LaunchContext, ProcessRegistration, ProgressReport, ReadOptions, ReadResult, StopCause,
+    StopResult, Terminal, Termination,
 };
 use tokio::sync::oneshot;
 
@@ -34,8 +31,6 @@ pub(super) struct Shared {
     jobs: Mutex<Jobs>,
     config: task_jobs_contracts::TaskJobsConfig,
     events: task_jobs_contracts::JobEvents,
-    subagent_counts: Mutex<HashMap<SessionId, usize>>,
-    archive: Archive,
     /// 退役后关闭准入：旧服务副本不能再启动任务。
     accepting: AtomicBool,
 }
@@ -64,14 +59,11 @@ impl TaskJobsRegistry {
         config: task_jobs_contracts::TaskJobsConfig,
         events: task_jobs_contracts::JobEvents,
     ) -> Self {
-        let archive_root = config.archive_root.clone();
         Self {
             state: Arc::new(Shared {
                 jobs: Mutex::new(Jobs::default()),
                 config,
                 events,
-                subagent_counts: Mutex::new(HashMap::new()),
-                archive: Archive::new(archive_root),
                 accepting: AtomicBool::new(true),
             }),
         }
@@ -113,75 +105,6 @@ impl TaskJobsRegistry {
         jobs.by_id.clear();
         jobs.by_owner.clear();
         jobs.by_owner.shrink_to_fit();
-    }
-
-    /// 把归档条目投影为候选：进程退出时未结算的按进程崩溃处理，已正常完成的不列入。
-    fn candidate(entry: &ArchiveEntry) -> Option<RecoveryCandidate> {
-        let (error_type, api_error, recommended, summary) = match entry.terminal {
-            None => (
-                RecoveryErrorType::ProcessCrashed,
-                false,
-                true,
-                "task was running when the process exited".to_owned(),
-            ),
-            Some(StoredTerminal::Interrupted(kind)) => (
-                kind,
-                matches!(
-                    kind,
-                    RecoveryErrorType::RateLimit | RecoveryErrorType::ApiError
-                ),
-                matches!(kind, RecoveryErrorType::RateLimit),
-                entry.summary.clone().unwrap_or_default(),
-            ),
-            Some(StoredTerminal::Completed | StoredTerminal::Failed) => return None,
-        };
-        let mut summary = summary;
-        if summary.trim().is_empty() {
-            summary = format!("{} was interrupted", entry.label);
-        }
-        Some(RecoveryCandidate {
-            agent_id: entry.id.as_str().to_owned(),
-            task_id: entry.id.clone(),
-            api_error,
-            error_type,
-            recommended,
-            summary,
-        })
-    }
-
-    /// 扫描运行归档，返回会话内仍在保留期内的候选；过期归档顺手撤销。
-    fn scan_candidates(&self, owner: &SessionId) -> Vec<RecoveryCandidate> {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|elapsed| elapsed.as_millis() as i64)
-            .unwrap_or(0);
-        let grace = self.state.config.recovery_grace_period.as_millis() as i64;
-        let mut candidates = Vec::new();
-        // 仍在运行的任务不是恢复候选：它们的归档只是登记时写入的运行记录。
-        let active: std::collections::HashSet<JobId> = self
-            .state
-            .jobs
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .by_id
-            .values()
-            .filter(|record| !record.status().is_terminal())
-            .map(|record| record.id().clone())
-            .collect();
-        for entry in self.state.archive.load_all() {
-            if entry.owner != owner.as_str() || active.contains(&entry.id) {
-                continue;
-            }
-            if now.saturating_sub(entry.started_at) > grace {
-                self.state.archive.remove(&entry.id);
-                continue;
-            }
-            if let Some(candidate) = Self::candidate(&entry) {
-                candidates.push(candidate);
-            }
-        }
-        candidates.sort_by(|a, b| a.task_id.as_str().cmp(b.task_id.as_str()));
-        candidates
     }
 
     fn validate(spec: &JobSpec) -> Result<(), JobsError> {
@@ -351,37 +274,6 @@ impl Shared {
         );
     }
 
-    /// 子代理计数递减；归零返回 true，由调用方补发 `task.subagent_idle`。
-    fn release_subagent(&self, owner: &SessionId) -> bool {
-        let mut counts = self
-            .subagent_counts
-            .lock()
-            .unwrap_or_else(|error| error.into_inner());
-        let Some(count) = counts.get_mut(owner) else {
-            return false;
-        };
-        *count = count.saturating_sub(1);
-        if *count > 0 {
-            return false;
-        }
-        counts.remove(owner);
-        true
-    }
-
-    /// 发布子代理空闲通知。宿主以空任务编号识别空闲事件，与 settle 里的普通通知区分。
-    fn notify_idle(&self, record: &JobRecord) {
-        (self.events)(JobEvent {
-            event_type: JobEventType::Notification,
-            session_id: record.spec().owner.clone(),
-            parent_session_id: record.spec().parent_session_id.clone(),
-            task_id: JobId::new(""),
-            properties: serde_json::json!({
-                "kind": "subagent_idle",
-                "runningSubagents": 0,
-            }),
-        });
-    }
-
     /// 结算首个终态；迟到结果丢弃。返回是否由本次调用提交终态。
     fn settle(
         &self,
@@ -404,20 +296,6 @@ impl Shared {
             if let Some(path) = path {
                 let _ = std::fs::remove_file(path);
             }
-        }
-        // 正常到达的终态不再是恢复候选，直接撤销归档；只有可重试错误才保留归档供恢复入口扫描。
-        match status {
-            JobStatus::Failed if record.interrupted_kind().is_some() => {
-                let kind = record.interrupted_kind().unwrap();
-                self.archive.write(&archive_entry(
-                    record,
-                    Some(StoredTerminal::Interrupted(kind)),
-                ));
-            }
-            _ => self.archive.remove(record.id()),
-        }
-        if record.spec().counts_as_subagent && self.release_subagent(&record.spec().owner) {
-            self.notify_idle(record);
         }
         let status_word = match status {
             JobStatus::Completed => "completed",
@@ -459,42 +337,6 @@ impl Shared {
             serde_json::to_value(&payload).unwrap_or_default(),
         );
         true
-    }
-}
-
-/// 由登记记录生成归档条目。
-fn archive_entry(record: &JobRecord, terminal: Option<StoredTerminal>) -> ArchiveEntry {
-    let output = record
-        .output
-        .lock()
-        .unwrap_or_else(|error| error.into_inner());
-    ArchiveEntry {
-        id: record.id().clone(),
-        kind: record.spec().kind.clone(),
-        label: record.spec().label.clone(),
-        owner: record.spec().owner.as_str().to_owned(),
-        parent_session_id: record
-            .spec()
-            .parent_session_id
-            .as_ref()
-            .map(|id| id.as_str().to_owned()),
-        tool_call: record.spec().tool_call.as_ref().map(|call| ToolCall {
-            tool_use_id: call.tool_use_id.clone(),
-            agent_type: call.agent_type.clone(),
-            task_type: call.task_type.clone(),
-            workflow_name: call.workflow_name.clone(),
-            prompt: call.prompt.clone(),
-            run_id: call.run_id.clone(),
-        }),
-        terminal,
-        summary: record
-            .summary
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-            .clone(),
-        output_file: output.as_ref().map(|file| file.path().to_path_buf()),
-        truncated: output.as_ref().is_some_and(|file| file.truncated()),
-        started_at: record.started_at,
     }
 }
 
@@ -543,9 +385,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 }
             })
         };
-        // 归档先于发布：取消若在 launch 之后立即到达，settle 才能撤销这份归档，
-        // 不会把已取消的任务留作进程崩溃候选。
-        self.state.archive.write(&archive_entry(&record, None));
         jobs.by_id.insert(id.clone(), record.clone());
         jobs.by_owner
             .entry(record.spec().owner.clone())
@@ -572,17 +411,7 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
             jobs.remove(&id);
             drop(jobs);
             record.settle(JobStatus::Terminated, None);
-            self.state.archive.remove(&id);
             return Err(error);
-        }
-        if record.spec().counts_as_subagent {
-            *self
-                .state
-                .subagent_counts
-                .lock()
-                .unwrap_or_else(|error| error.into_inner())
-                .entry(record.spec().owner.clone())
-                .or_default() += 1;
         }
         self.state.emit_started(&record);
         if record
@@ -696,12 +525,9 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         let Ok(record) = self.lookup(id) else {
             return;
         };
-        if let Terminal::Interrupted(kind) = status {
-            record.set_interrupted(kind);
-        }
         let status = match status {
             Terminal::Completed => JobStatus::Completed,
-            Terminal::Failed | Terminal::Interrupted(_) => JobStatus::Failed,
+            Terminal::Failed | Terminal::Interrupted => JobStatus::Failed,
         };
         if record.status() == JobStatus::Foreground {
             if record.settle(status, summary) {
@@ -820,11 +646,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
                 .unwrap_or_else(|error| error.into_inner());
             jobs.by_owner.get(owner).cloned().unwrap_or_default()
         };
-        for entry in self.state.archive.load_all() {
-            if entry.owner == owner.as_str() {
-                self.state.archive.remove(&entry.id);
-            }
-        }
         for id in &ids {
             let _ = self.stop(id, StopCause::System);
         }
@@ -865,134 +686,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         }
     }
 
-    fn list_recovery_candidates(&self, _owner: &SessionId) -> Vec<RecoveryCandidate> {
-        self.scan_candidates(_owner)
-    }
-
-    fn execute_recovery(
-        &self,
-        owner: &SessionId,
-        ids: Vec<JobId>,
-    ) -> Result<RecoveryReport, JobsError> {
-        let candidates = self.scan_candidates(owner);
-        let mut report = RecoveryReport::default();
-        for id in ids {
-            let Some(entry) = candidates
-                .iter()
-                .find(|candidate| candidate.task_id == id)
-                .cloned()
-            else {
-                report.rejected.push(id.as_str().to_owned());
-                continue;
-            };
-            let Some(archived) = self
-                .state
-                .archive
-                .load_all()
-                .into_iter()
-                .find(|archived| archived.id == id)
-            else {
-                report.rejected.push(id.as_str().to_owned());
-                continue;
-            };
-            // 复用原编号重建可读记录：崩溃时 Running 的按 Failed 入册，输出文件挂回。
-            let output = if archived
-                .output_file
-                .as_ref()
-                .is_some_and(|path| path.is_file())
-            {
-                super::output::OutputFile::attach(
-                    archived.output_file.clone().unwrap_or_default(),
-                    self.state.config.output_limit,
-                    archived.truncated,
-                )
-            } else {
-                None
-            };
-            let (done_tx, _done_rx) = tokio::sync::oneshot::channel::<()>();
-            let record = std::sync::Arc::new(JobRecord::new(
-                id.clone(),
-                restored_spec(&archived),
-                JobStatus::Failed,
-                output,
-                done_tx,
-            ));
-            record.settle(JobStatus::Failed, Some(entry.summary.clone()));
-            let mut jobs = self
-                .state
-                .jobs
-                .lock()
-                .unwrap_or_else(|error| error.into_inner());
-            // 扫描与提交之间任务可能已被重新登记；活动记录优先，不用失败记录覆盖它。
-            if jobs
-                .by_id
-                .get(&id)
-                .is_some_and(|record| !record.status().is_terminal())
-            {
-                drop(jobs);
-                report.rejected.push(id.as_str().to_owned());
-                continue;
-            }
-            jobs.by_id.insert(id.clone(), record.clone());
-            jobs.by_owner
-                .entry(owner.clone())
-                .or_default()
-                .push(id.clone());
-            drop(jobs);
-            self.state.emit_started(&record);
-            self.state.emit(
-                JobEventType::Notification,
-                &record,
-                serde_json::json!({
-                    "status": "failed",
-                    "summary": entry.summary,
-                    "output_file": archived.output_file.as_ref().map(|path| path.to_string_lossy().into_owned()).unwrap_or_default(),
-                    "recovered": true,
-                }),
-            );
-            self.state.archive.remove(&id);
-            report.attempts.push(RecoveryAttempt {
-                agent_id: entry.agent_id,
-                recovered: true,
-                task_id: id,
-                error_type: entry.error_type,
-                output_file: archived.output_file,
-                error: None,
-            });
-        }
-        Ok(report)
-    }
-}
-
-/// 由归档重建登记规格：不携带取消闭包，恢复后的记录只读、不可再次停止。
-fn restored_spec(entry: &ArchiveEntry) -> JobSpec {
-    JobSpec {
-        kind: entry.kind.clone(),
-        label: entry.label.clone(),
-        owner: SessionId::new(entry.owner.clone()),
-        parent_session_id: entry
-            .parent_session_id
-            .as_ref()
-            .map(|id| SessionId::new(id.clone())),
-        owning_turn: None,
-        tool_call: entry
-            .tool_call
-            .as_ref()
-            .map(|call| task_jobs_contracts::ToolCallRef {
-                tool_use_id: call.tool_use_id.clone(),
-                task_type: call.task_type.clone(),
-                agent_type: call.agent_type.clone(),
-                workflow_name: call.workflow_name.clone(),
-                prompt: call.prompt.clone(),
-                run_id: call.run_id.clone(),
-            }),
-        termination: Termination::Unsupported,
-        cancel: None,
-        output: task_jobs_contracts::OutputMode::None,
-        output_limit: None,
-        liveness: Default::default(),
-        counts_as_subagent: false,
-    }
 }
 
 async fn await_settled(record: &JobRecord) {

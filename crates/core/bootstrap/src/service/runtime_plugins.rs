@@ -54,7 +54,7 @@ use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlu
 use codeagent_plugin_task_jobs::plugin::jobs::{
     TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService, TaskNotification,
     TaskNotificationProperties, TaskProgress, TaskProgressProperties, TaskStarted,
-    TaskStartedProperties, TaskSubagentIdle, TaskSubagentIdleProperties,
+    TaskStartedProperties,
 };
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
@@ -299,8 +299,6 @@ pub(super) async fn mount(
                 output_limit: 5 * 1024 * 1024 * 1024,
                 termination_grace: Duration::from_secs(5),
                 output_root: data_dir.join("task-outputs"),
-                archive_root: data_dir.join("task-archive"),
-                recovery_grace_period: Duration::from_secs(24 * 60 * 60),
                 events: Arc::new(move |event: JobEvent| {
                     emit_task_event(&jobs_context, &event);
                 }),
@@ -692,12 +690,6 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
             last_tool_name: str_field("last_tool_name"),
             summary: str_field("summary"),
         }),
-        JobEventType::Notification if event.task_id.as_str().is_empty() => context
-            .emit::<TaskSubagentIdle>(TaskSubagentIdleProperties {
-                session_id,
-                parent_session_id: parent,
-                running_subagents: 0.0,
-            }),
         JobEventType::Notification => {
             context.emit::<TaskNotification>(TaskNotificationProperties {
                 session_id,

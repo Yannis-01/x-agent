@@ -4,7 +4,6 @@
 //! 生产方。它以 [`task_jobs_contracts::TaskJobs`] 端口对外，事件经装配方注入的出口发布，插件本身不接触
 //! 传输层。
 
-mod archive;
 mod events;
 mod output;
 mod record;
@@ -12,8 +11,7 @@ mod registry;
 
 pub use events::{
     TaskJobsPlugin, TaskJobsPluginConfig, TaskNotification, TaskNotificationProperties,
-    TaskProgress, TaskProgressProperties, TaskStarted, TaskStartedProperties, TaskSubagentIdle,
-    TaskSubagentIdleProperties,
+    TaskProgress, TaskProgressProperties, TaskStarted, TaskStartedProperties,
 };
 pub use record::TaskJobsService;
 pub use registry::TaskJobsRegistry;
