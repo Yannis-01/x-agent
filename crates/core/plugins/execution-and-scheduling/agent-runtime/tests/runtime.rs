@@ -1,8 +1,8 @@
 //! 通过可控制完成时机的 Loop 句柄验证调度、代次隔离和终态交付。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
     AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
 };
@@ -602,7 +602,9 @@ async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
         matches!(result.outcome,SubmissionOutcome::Executed(run) if run.outcome==LoopOutcome::Completed)
     );
     let second = calls.recv().await.unwrap();
-    assert!(Arc::ptr_eq(&context, &second.input.agent_context));
+    // 配置快照按 Run 现拼：同一实例的下一 Run 换一份 `AgentContext`，身份与代次不变。
+    assert_eq!(context.identity, second.input.agent_context.identity);
+    assert_eq!(context.generation, second.input.agent_context.generation);
     assert_ne!(first_run, second.input.run_id);
     assert!(!second.input.cancellation.is_cancelled());
     assert_eq!(second.input.submission_id, next.submission_id);
@@ -628,8 +630,24 @@ async fn pending_abort_and_creation_failure_release_the_next_input() {
         .await
         .unwrap();
     let next = runtime.run_agent(request("s", "next")).await.unwrap();
+    // 取消与启动之间没有同步点：worker 可能已经进入 Loop。把它放行，让这条输入仍有终态，
+    // 而不是让测试悬在 "启动前取消" 这一侧。
+    while let Ok(driver) = calls.try_recv() {
+        assert_eq!(
+            driver.input.submission_id, pending.submission_id,
+            "only the aborted run may reach the loop before the queue advances"
+        );
+        driver.complete();
+    }
     let result = handle.wait(pending.submission_id).await.unwrap();
-    assert_eq!(result.outcome, SubmissionOutcome::CancelledBeforeStart);
+    assert!(result.abort_requested);
+    match result.outcome {
+        SubmissionOutcome::CancelledBeforeStart => {}
+        SubmissionOutcome::Executed(run) => {
+            assert_eq!(run.outcome, LoopOutcome::Completed);
+        }
+        other => panic!("unexpected terminal outcome: {other:?}"),
+    }
     let failure = handle.wait(failed.submission_id).await.unwrap();
     assert_eq!(
         failure.outcome,
@@ -873,8 +891,7 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
                             $name,
                             format!(
                                 "{}|{:?}",
-                                payload.identity.session_id,
-                                payload.agent_state.agent_status
+                                payload.identity.session_id, payload.agent_state.agent_status
                             ),
                         ));
                         Ok(())
@@ -954,7 +971,10 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     handle.abort().await.unwrap();
     assert_eq!(
         take(&mut cursor),
-        ["agent-runtime/agent.aborting", "agent-runtime/loop.aborting"]
+        [
+            "agent-runtime/agent.aborting",
+            "agent-runtime/loop.aborting"
+        ]
     );
 
     control.complete();
@@ -979,7 +999,10 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     handle.dispose().await.unwrap();
     assert_eq!(
         take(&mut cursor),
-        ["agent-runtime/agent.disposing", "agent-runtime/agent.disposed"]
+        [
+            "agent-runtime/agent.disposing",
+            "agent-runtime/agent.disposed"
+        ]
     );
     {
         let all = seen.lock().unwrap();

@@ -1,0 +1,57 @@
+//! 准入监听的身份判断口径：只认本层实例，只比身份字段。
+
+use super::*;
+use agent_runtime_contracts::execution_and_scheduling::{AgentOptions, ModelRef};
+use serde_json::json;
+
+/// 一个团队成员的实例配置。
+fn team_options() -> AgentOptions {
+    let mut options = AgentOptions::new("explorer".into(), "explorer");
+    options.agent_type = "teammate".into();
+    options.source = crate::team::lifecycle::TEAM_SOURCE.into();
+    options
+        .extras
+        .insert(crate::team::lifecycle::EXTRA_TEAM.into(), json!("refactor"));
+    options
+}
+
+#[test]
+fn a_host_shaped_instance_is_not_owned() {
+    assert!(!owns(&AgentOptions::new("agent".into(), "main")));
+}
+
+#[test]
+fn a_plain_prompt_is_not_owned_even_with_an_agent_name() {
+    let mut options = AgentOptions::new("agent".into(), "main");
+    options.agent_type = "build".into();
+    assert!(!owns(&options));
+}
+
+#[test]
+fn team_and_subagent_instances_are_owned() {
+    assert!(owns(&team_options()));
+    let mut subagent = AgentOptions::new("worker".into(), "worker");
+    subagent.source = crate::subagent::execute_sync::SOURCE.into();
+    assert!(owns(&subagent));
+}
+
+#[test]
+fn a_different_identity_is_a_conflict() {
+    let mut requested = team_options();
+    requested.agent_name = "someone-else".into();
+    assert!(identity_conflict(&team_options(), &requested));
+    let mut reparented = team_options();
+    reparented.parent_agent_id = Some("other-parent".into());
+    assert!(identity_conflict(&team_options(), &reparented));
+}
+
+#[test]
+fn a_different_model_is_not_an_identity_conflict() {
+    let mut requested = team_options();
+    requested.model = Some(ModelRef::new("provider", "model-b"));
+    requested.system_prompt = "new instructions".into();
+    assert!(
+        !identity_conflict(&team_options(), &requested),
+        "runtime knobs are refreshed by the default merge rule, not guarded here"
+    );
+}

@@ -48,7 +48,10 @@ async fn followup_inputs_reuse_the_session_context_without_creating_it() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 配置冲突应在访问会话服务之前返回。
+/// 实例身份冲突应在访问会话服务之前返回。
+///
+/// 只有 `agent_id` / `parent_agent_id` 是硬冲突；模型、系统提示词等运行期旋钮由准入阶段刷新，
+/// 不再走到这条拒绝路径（见 `agent_options_refresh.rs`）。
 #[tokio::test]
 async fn conflicting_options_fail_before_a_session_query() {
     let test_context = support::context_test_context().await;
@@ -56,7 +59,7 @@ async fn conflicting_options_fail_before_a_session_query() {
     runtime.run_agent(request()).await.unwrap();
     let before = test_context.context.events();
     let mut changed = request();
-    changed.agent_options.system_prompt = "different instructions".into();
+    changed.agent_options.agent_id = "another-agent".into();
     assert_eq!(
         runtime.run_agent(changed).await.unwrap_err(),
         AgentError::AgentOptionsConflict

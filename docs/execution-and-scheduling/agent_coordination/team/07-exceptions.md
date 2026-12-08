@@ -59,7 +59,7 @@
 | 系统错误 | 实例容量不足（`InstanceLimit`） | 派生/唤醒返回 `AgentCoordinationError::Runtime`（上游 `AgentError::InstanceLimit`）；派生失败时成员不登记进名册，避免"名册有、实例无"；提示先终止空闲成员 |
 | 系统错误 | 排队输入已满（`QueueFull`） | `max_pending_inputs = 64`；唤醒时 `QueueFull` 降级为"本轮不唤醒"（消息仍在邮箱，等 leader 下次 `Idle`），派生时降级为报错 |
 | 系统错误 | 读取已过期的执行结果（`ReportExpired`） | 这是 agent-runtime 的 `SubmissionReport` 保留窗口（`outcome_retention = 3600s`、`outcome_capacity = 1024`），与 Task 的 `read_output` 无关；团队**不依赖**回读报告：空闲原因/完成状态/失败原因在 run settle 时立即写入邮箱 |
-| 业务逻辑错误 | 唤醒/派生时 `AgentOptions` 与首轮不一致（`AgentOptionsConflict`） | 团队持有 `AgentOptions` 冻结快照（含 `extras`、`source`、`agent_type`），逐字段复用；身份变更（成员名/颜色/角色/`tool_policy`）一律 `dispose` 后重建，禁止原地改 `extras` |
+| 业务逻辑错误 | 唤醒/派生时请求的身份字段与实例当前身份不一致（`AgentOptionsConflict`） | 团队持有 `AgentOptions` 冻结快照（含 `extras`、`source`、`agent_type`），身份字段逐项复用；身份变更（成员名/颜色/角色）一律 `dispose` 后重建，禁止原地改 `extras`。运行期旋钮（`model`/`system_prompt`/`tool_policy`）由 Runtime 的默认合并规则刷新 |
 | 系统错误 | 任务配额耗尽（`TaskError` 配额语义） | 会话派发配额默认 10、嵌套深度默认 5，按根会话原子预留（`QuotaReservation`）；派生失败返回 `AgentCoordinationError::ConcurrencyExceeded`（上游 `TaskError::QuotaExhausted` 的语义）并给出当前值与上限；唤醒不占新配额（复用同一成员实例） |
 | 系统错误 | 任务状态或版本冲突 | 档案用 `revision` CAS、任务用 `TaskId + attempt + revision` CAS；冲突重读后重试一次，仍冲突返回 `AgentCoordinationError::Task`（上游 `TaskError::Conflict`）；停止与完成竞争**返回胜出的终态**（幂等），晚到的完成回调不得把已 `Stopped` 的代次改为成功 |
 | 系统错误 | Task 服务运行时不可用（`TaskError` 不可用语义） | 返回 `AgentCoordinationError::Task`；降级规则：后台不可用 → 同步执行；仍不可用则**不登记任务、仅会话转录可查**（成员工作记录在 `{session_dir}/subagents/agent-{agent_id}.jsonl`） |
