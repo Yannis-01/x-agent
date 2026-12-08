@@ -7,7 +7,10 @@
 //! `core-wire` 为这类事件定义的结构。
 //! 会话由会话插件建立（`POST /api/v1/session` 走的同一条路径）：只有建立会话才产生对外的
 //! `session.created`，恢复已有会话不产生，但会话之后的事件照常到达事件流。
-use agent_runtime_events::{MessagePartDeltaEvent, MessagePartUpdatedEvent};
+use agent_runtime_events::{
+    AssistantMessageFailed, AssistantMessageFailedEvent, AssistantMessageStarted,
+    AssistantMessageStartedEvent, MessagePartDeltaEvent, MessagePartUpdatedEvent,
+};
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
@@ -32,9 +35,11 @@ use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service
 use core_bootstrap::LocalService;
 use core_contracts::{ModelRef, PluginId, SessionId};
 use core_wire::events::message::{
+    AssistantMessageRole, EventMessageCreated, EventMessageCreatedPropertiesInfo,
     EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
-    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType, Part,
-    TextPart, TextPartTime, TextPartType,
+    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType,
+    EventMessageUpdated, EventMessageUpdatedPropertiesInfo, Part, TextPart, TextPartTime,
+    TextPartType,
 };
 use core_wire::events::session::{
     EventSessionCompacted, EventSessionCreated, EventSessionCreatedProperties,
@@ -71,6 +76,8 @@ const MISSING: &str = "00000000-0000-4000-8000-000000000005";
 const LOCAL: &str = "00000000-0000-4000-8000-000000000006";
 /// 发出内容块事件的会话。
 const PARTS: &str = "00000000-0000-4000-8000-000000000007";
+/// 收到助手消息开始事件的会话。
+const STARTED: &str = "00000000-0000-4000-8000-000000000008";
 
 /// 事件流在每条带会话的通知上附加的路由字段。它是流按目录过滤事件的依据，
 /// 不在 `core-wire` 的定义里。
@@ -127,6 +134,129 @@ fn session_updated(frame: &Value) -> EventSessionUpdatedProperties {
     assert_eq!(frame["type"], "session.updated");
     let event: EventSessionUpdated = wire(frame);
     event.properties
+}
+
+/// Agent 运行时在模型回复开始时发布的事件经组合根映射为 `message.created`：助手消息的头，
+/// 父消息是该会话最近一条用户消息。整条帧必须能按 `core-wire` 的 `EventMessageCreated` 严格解码，
+/// 契约里没有的字段（例如参考实现使用的 `finish: started`）不能出现。
+#[tokio::test]
+async fn assistant_message_start_reaches_the_stream_as_message_created() {
+    let mut running = start().await;
+    let session_id = running.register(STARTED, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    // 用户输入先写入会话：它的 `message.created` 让之后的助手消息能认定父消息。
+    running
+        .probe
+        .sessions()
+        .api
+        .append_message(&session_id, text_message("u1", MessageRole::User), None)
+        .await
+        .unwrap();
+    next_event(&mut running.stream, "message.created").await;
+    next_event(&mut running.stream, "message.updated").await;
+
+    running
+        .probe
+        .emit::<AssistantMessageStartedEvent>(AssistantMessageStarted {
+            session_id: STARTED.into(),
+            message_id: "a1".into(),
+            provider_id: "first".into(),
+            model_id: "model-a".into(),
+            mode: "plan".into(),
+        });
+    let frame = next_event(&mut running.stream, "message.created").await;
+    assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
+    let properties = message_created(&frame);
+    assert_eq!(properties["sessionID"], STARTED);
+    let info = &properties["info"];
+    assert_eq!(
+        info.as_object().map(|info| info.keys().cloned().collect::<Vec<_>>()),
+        Some(
+            [
+                "id",
+                "mode",
+                "modelID",
+                "parentID",
+                "providerID",
+                "role",
+                "sessionID",
+                "time",
+            ]
+            .map(String::from)
+            .to_vec()
+        ),
+        "{info}"
+    );
+    assert_eq!(info["id"], "a1");
+    assert_eq!(info["sessionID"], STARTED);
+    assert_eq!(info["role"], "assistant");
+    assert_eq!(info["parentID"], "u1");
+    assert_eq!(info["providerID"], "first");
+    assert_eq!(info["modelID"], "model-a");
+    assert_eq!(info["mode"], "plan");
+    assert!(info["time"]["created"].as_f64().is_some_and(|created| created > 0.0));
+    let EventMessageCreatedPropertiesInfo::AssistantMessage(assistant) =
+        wire::<EventMessageCreated>(&frame).properties.info
+    else {
+        panic!("the frame decodes as an assistant message");
+    };
+    assert_eq!(assistant.id, "a1");
+    assert_eq!(assistant.role, AssistantMessageRole::Assistant);
+    assert_eq!(assistant.parent_id.as_deref(), Some("u1"));
+    assert_eq!(assistant.model_id.as_deref(), Some("model-a"));
+    assert!(assistant.finish.is_none());
+
+    // 没有完成的尝试按认定它的消息标识发 `message.updated`，`finish` 为 `failed` 并带失败原因；
+    // 帧同样必须能按 `core-wire` 严格解码。
+    running
+        .probe
+        .emit::<AssistantMessageFailedEvent>(AssistantMessageFailed {
+            session_id: STARTED.into(),
+            message_id: "a2".into(),
+            provider_id: String::new(),
+            model_id: String::new(),
+            mode: String::new(),
+            created_at_ms: 1_700_000_000_000,
+            error: "model stream ended without a result".into(),
+        });
+    let frame = next_event(&mut running.stream, "message.updated").await;
+    assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
+    let EventMessageUpdatedPropertiesInfo::AssistantMessage(failed) =
+        wire::<EventMessageUpdated>(&frame).properties.info
+    else {
+        panic!("the frame decodes as an assistant message");
+    };
+    assert_eq!(failed.id, "a2");
+    assert_eq!(failed.time.created, 1_700_000_000_000.0);
+    assert!(failed.time.completed.is_some());
+    assert_eq!(
+        failed.finish,
+        Some(core_wire::events::message::AssistantMessageFinish::Failed)
+    );
+    assert_eq!(
+        failed.error.map(|error| error.message),
+        Some("model stream ended without a result".into())
+    );
+    assert_eq!(failed.parent_id.as_deref(), Some("u1"));
+
+    // 运行时没有给出模式时使用默认模式。
+    running
+        .probe
+        .emit::<AssistantMessageStartedEvent>(AssistantMessageStarted {
+            session_id: STARTED.into(),
+            message_id: "a2".into(),
+            provider_id: String::new(),
+            model_id: String::new(),
+            mode: String::new(),
+        });
+    let frame = next_event(&mut running.stream, "message.created").await;
+    let info = &message_created(&frame)["info"];
+    assert_eq!(info["mode"], "normal");
+    assert_eq!(info["providerID"], "");
+    assert_eq!(info["modelID"], "");
+
+    running.stop().await;
 }
 
 /// `message.created` 的 `properties`。
