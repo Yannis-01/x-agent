@@ -1,12 +1,19 @@
 //! `PATCH /api/v{1,2}/session/{session_id}`（`session.update`）：识别请求里的更新字段，分发给
 //! 拥有该字段的领域服务，再把会话和各服务的实际结果组装成响应。
 //!
-//! 目前只有权限模式有写入路径：经共享契约交给权限插件按会话切换，响应带上它返回的实际生效
-//! 模式。其余契约字段尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的成功响应。
+//! 有写入路径的字段：
+//! - `title`（rename）：经 `session-meta-title` 写成用户命名（`TitleSource::User`），沿用它的
+//!   占位标题与门控规则，响应里的标题是写入后的实际显示值；
+//! - `permission_mode`：经共享契约交给权限插件按会话切换，响应带上它返回的实际生效模式。
+//!
+//! 其余契约字段尚无写入路径，带这些字段的请求按无效请求拒绝，不返回未生效的成功响应。
 //! 凭据校验由宿主统一完成，这里不判断调用者身份。
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
+use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::session_meta::MetaError;
+use context_management_contracts::session::session_meta_title::TitleSource;
 use core_contracts::SessionId;
 use core_wire::requests::prompt::PermissionModeInput;
 use core_wire::requests::session::SessionUpdateBody;
@@ -55,8 +62,7 @@ async fn update(
 ) -> Result<serde_json::Value, ApiError> {
     let request: SessionUpdateBody =
         serde_json::from_value(body).map_err(|_| invalid_request("invalid request body"))?;
-    if request.title.is_some()
-        || request.tag.is_some()
+    if request.tag.is_some()
         || request.metadata.is_some()
         || request.permission.is_some()
         || request.time.is_some()
@@ -64,7 +70,12 @@ async fn update(
         return Err(invalid_request("session update field is not supported"));
     }
     let id = SessionId::from(session_id.to_owned());
-    // 不存在的会话不能切换权限模式。
+    // 不存在的会话不能改名或切换权限模式。
+    sessions.api.get_session(&id).await.map_err(session_error)?;
+    if let Some(title) = request.title.as_deref() {
+        rename_title(context, &id, title).await?;
+    }
+    // 改名之后重新读取会话：响应里的标题必须是写入后的实际显示值（占位标题按无操作处理）。
     let session = sessions.api.get_session(&id).await.map_err(session_error)?;
     let mut response = super::session::session_json(&session);
     if let Some(mode) = request.permission_mode {
@@ -72,6 +83,41 @@ async fn update(
         response["permission_mode"] = serde_json::Value::String(mode);
     }
     Ok(response)
+}
+
+/// 经 `session-meta-title` 把标题写成用户命名。
+///
+/// 占位标题、空白标题沿用标题插件的规则（跳过落盘），此时显示标题保持不变——响应里的标题
+/// 由调用方重新读取会话得到。
+async fn rename_title(
+    context: &cordis_plugin_sdk::Context,
+    session_id: &SessionId,
+    title: &str,
+) -> Result<(), ApiError> {
+    let service = context
+        .get::<SessionMetaTitleService>()
+        .map_err(|_| ApiError::internal("title service is unavailable"))?;
+    let session_id = session_id.clone();
+    let title = title.to_owned();
+    service
+        .call_async(move |service, _| async move {
+            service
+                .api
+                .save_custom_title(&session_id, &title, TitleSource::User, None)
+                .await
+        })
+        .await
+        .map_err(|_| ApiError::internal("title service is unavailable"))?
+        .map_err(title_error)
+}
+
+/// 标题写入失败：门控拒绝属于请求问题，其余按服务不可用处理。
+fn title_error(error: MetaError) -> ApiError {
+    match error {
+        MetaError::Rejected { reason, .. } => invalid_request(&reason),
+        MetaError::NotActive { .. } => invalid_request("session is not active"),
+        _ => ApiError::internal("title was not applied"),
+    }
 }
 
 /// 让权限插件切换这个会话的权限模式，返回它给出的实际生效模式。

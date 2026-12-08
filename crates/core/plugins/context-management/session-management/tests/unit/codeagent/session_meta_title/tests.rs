@@ -29,8 +29,8 @@ use serde_json::{Value, json};
 
 use super::*;
 use crate::support::fake_model::{
-    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
-    user_text,
+    FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, fake_selector,
+    fixed_selector, recorded_calls, user_text,
 };
 use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};
 
@@ -423,8 +423,9 @@ async fn change_pre_rejects_ai_title_when_the_projection_is_unreadable() {
 fn generating(models: Vec<FakeModel>) -> (SessionMetaTitle, FakeMetaApi, ModelCallLog) {
     let (meta, fake) = meta_service();
     let runtime = Arc::new(fake_catalog(&models));
+    let selector = Arc::new(fake_selector(&models));
     let calls = models[0].calls();
-    let title = SessionMetaTitle::with_catalog(meta, runtime);
+    let title = SessionMetaTitle::with_catalog(meta, runtime).with_model_selector(selector);
     (title, fake, calls)
 }
 
@@ -822,7 +823,8 @@ async fn generation_needs_a_model_catalog() {
     let empty = empty_catalog(model_ref("missing"));
     for title in [
         without_catalog,
-        SessionMetaTitle::with_catalog(meta, Arc::new(empty)),
+        SessionMetaTitle::with_catalog(meta, Arc::new(empty))
+            .with_model_selector(Arc::new(fixed_selector(model_ref("missing")))),
     ] {
         assert_eq!(
             title
@@ -858,8 +860,11 @@ async fn a_session_without_conversation_text_generates_nothing() {
         )],
         vec![user_message("u1", "   ")],
     ] {
+        let claim = title
+            .try_begin_generation(&sid("s"))
+            .expect("每次生成结束后凭证都应已释放");
         title
-            .on_turn_started(&sid("s"), &view, None, &running())
+            .on_turn_started(&sid("s"), &view, &running(), claim)
             .await;
     }
     assert!(recorded_calls(&calls).is_empty());
@@ -928,8 +933,7 @@ fn conversation_text_keeps_user_and_assistant_text_only() {
         ),
     ];
 
-    let conversation =
-        ConversationText::from_messages(&messages, None).expect("消息视图里有对话文本");
+    let conversation = ConversationText::from_messages(&messages).expect("消息视图里有对话文本");
 
     assert_eq!(
         conversation.texts(),
@@ -938,50 +942,137 @@ fn conversation_text_keeps_user_and_assistant_text_only() {
     );
 }
 
-#[test]
-fn pending_input_joins_the_description_only_when_the_view_lacks_it() {
-    let view = [user_message("u1", "first")];
+// ─── 三个标题字段的存储 ───────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn first_prompt_is_stored_once_as_its_own_field() {
+    let (title, fake) = harness();
+    let session = sid("s");
+    let view = vec![user_message("u1", "why does login fail")];
+
+    let claim = title
+        .try_begin_generation(&session)
+        .expect("空闲会话应能领取凭证");
+    title
+        .on_turn_started(&session, &view, &running(), claim)
+        .await;
 
     assert_eq!(
-        ConversationText::from_messages(&view, Some("first"))
-            .unwrap()
-            .texts(),
-        ["first"],
-        "消息视图已含本轮输入时不重复"
+        stored(&fake, FIRST_PROMPT).await,
+        Some(json!("why does login fail")),
+        "首条用户提示单独存进 first_prompt"
     );
     assert_eq!(
-        ConversationText::from_messages(&view, Some("second"))
-            .unwrap()
-            .texts(),
-        ["first", "second"],
-        "消息视图还没有本轮输入时补在末尾"
+        stored(&fake, AI_TITLE).await,
+        None,
+        "没有模型目录时不写 ai_title"
     );
+    assert_eq!(stored(&fake, CUSTOM_TITLE).await, None, "不写 custom_title");
+
+    // 后续轮次不覆盖已经落盘的首条 prompt。
+    let later = vec![
+        user_message("u1", "why does login fail"),
+        user_message("u2", "and then what"),
+    ];
+    let claim = title
+        .try_begin_generation(&session)
+        .expect("上一次生成结束后应能再领取");
+    title
+        .on_turn_started(&session, &later, &running(), claim)
+        .await;
     assert_eq!(
-        ConversationText::from_messages(&view, Some("  "))
-            .unwrap()
-            .texts(),
-        ["first"],
-        "空白的输入不补"
+        stored(&fake, FIRST_PROMPT).await,
+        Some(json!("why does login fail")),
+        "first_prompt 只写一次"
     );
 }
 
 #[tokio::test]
-async fn the_turn_input_drives_generation_when_the_view_does_not_have_it_yet() {
+async fn ai_custom_and_first_prompt_keep_distinct_storage() {
     let log = ModelCallLog::default();
-    let (title, fake, calls) = generating(vec![fake_model(
-        "small",
-        ModelRole::Small,
+    let (title, fake, _) = generating(vec![fake_model(
+        "main",
+        ModelRole::Main,
         Reply::Text("Fix login"),
         &log,
     )]);
-
+    let session = sid("s");
+    let view = vec![user_message("u1", "why does login fail")];
+    let claim = title
+        .try_begin_generation(&session)
+        .expect("空闲会话应能领取凭证");
     title
-        .on_turn_started(&sid("s"), &[], Some("why does login fail"), &running())
+        .on_turn_started(&session, &view, &running(), claim)
         .await;
 
-    assert_eq!(recorded_calls(&calls).len(), 1, "应调用一次模型");
-    assert_eq!(user_text(&recorded_calls(&calls)[0]), "why does login fail");
+    assert_eq!(
+        stored(&fake, FIRST_PROMPT).await,
+        Some(json!("why does login fail"))
+    );
     assert_eq!(stored(&fake, AI_TITLE).await, Some(json!("Fix login")));
+
+    title
+        .save_custom_title(&session, "Renamed by user", TitleSource::User, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        stored(&fake, CUSTOM_TITLE).await,
+        Some(json!("Renamed by user"))
+    );
+    assert_eq!(
+        stored(&fake, AI_TITLE).await,
+        Some(json!("Fix login")),
+        "用户命名不覆盖 ai_title"
+    );
+    assert_eq!(
+        stored(&fake, FIRST_PROMPT).await,
+        Some(json!("why does login fail")),
+        "用户命名不覆盖 first_prompt"
+    );
+    assert_eq!(
+        title.title(&session).await.unwrap(),
+        Some("Renamed by user".into()),
+        "显示链优先取用户命名"
+    );
+}
+
+// ─── 生成单飞 ─────────────────────────────────────────────────────────────────
+
+#[test]
+fn a_session_runs_at_most_one_generation_at_a_time() {
+    let (title, _) = harness();
+    let session = sid("s");
+    let claim = title
+        .try_begin_generation(&session)
+        .expect("空闲会话应能领取凭证");
+    assert!(
+        title.try_begin_generation(&session).is_none(),
+        "已有生成在途时不得再领取"
+    );
+    assert!(
+        title.try_begin_generation(&sid("other")).is_some(),
+        "其他会话不受影响"
+    );
+
+    drop(claim);
+    assert!(
+        title.try_begin_generation(&session).is_some(),
+        "凭证释放后应能再次领取"
+    );
+}
+
+#[test]
+fn generations_are_deduplicated_across_clones_of_the_facade() {
+    let (title, _) = harness();
+    let clone = title.clone();
+    let claim = clone.try_begin_generation(&sid("s")).expect("首次领取");
+    assert!(
+        title.try_begin_generation(&sid("s")).is_none(),
+        "克隆之间共享同一份在途集合"
+    );
+    drop(claim);
+    assert!(title.try_begin_generation(&sid("s")).is_some());
 }
 
 /// 等到假模型被调用 `count` 次；超时返回目前已记录的调用数。

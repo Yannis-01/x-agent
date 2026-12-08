@@ -15,17 +15,22 @@
 //! （`Auto` 被拒 + `ai_title` 覆盖写在 `pre/session-meta-change` 上被拦截 + 写前终点复查），
 //! 以及轮次开始时经模型目录生成 AI 标题（[`SessionMetaTitle::on_turn_started`] /
 //! [`SessionMetaTitle::generate_title`]）：描述从会话消息视图抽取（[`ConversationText`]），
-//! 斜杠命令透传，轮次取消时中止模型调用，每次生成记一条结果日志。
+//! 斜杠命令透传，取消信号发出时中止模型调用，每次生成记一条结果日志。
+//!
+//! 生成按会话单飞：调用方在触发点用 [`SessionMetaTitle::try_begin_generation`] 领取
+//! [`GenerationGuard`]，同一会话已有生成在途时领取失败、直接跳过本次触发；凭证在生成结束时
+//! （含取消与失败）随 drop 释放。
 //!
 //! 删除会话不等待进行中的标题生成：与删除并发的那次生成写不进去，按会话不再活动处理。
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::num::NonZeroU32;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_runtime_contracts::TurnAdmissionScope;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::SessionMetaService;
 use context_management_contracts::session::session_meta::{
@@ -39,7 +44,9 @@ use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
     ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
-use model_access_contracts::{ModelSelectionCatalog, services::LlmRuntime};
+use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
+use model_selection_contracts::services::ModelSelector;
 use tracing::Level;
 
 use crate::codeagent::session_meta::projection::TITLE_PLUGIN_NAME;
@@ -152,6 +159,33 @@ pub struct SessionMetaTitle {
     catalog: Option<Arc<LlmRuntime>>,
     /// 单次模型调用的时限。
     call_timeout: Duration,
+    /// 正在生成标题的会话：同一会话同时只有一次生成。
+    in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+    /// 选模服务：小模型按用户/部署的模型选择解析（`ModelSelection`），与轮次共用同一套选择。
+    model_selector: Option<Arc<ModelSelector>>,
+}
+
+/// 一次 AI 标题生成的独占凭证：drop 时把会话从在途集合里移除。
+///
+/// 凭证与生成任务同生命周期，因此取消、失败与任务被丢弃都会释放它，不会留下卡住的会话。
+pub struct GenerationGuard {
+    session_id: SessionId,
+    in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+}
+
+impl Drop for GenerationGuard {
+    fn drop(&mut self) {
+        lock_in_flight(&self.in_flight).remove(&self.session_id);
+    }
+}
+
+/// 在途集合的互斥锁：中毒时取回内部数据，避免一次 panic 永久挡住后续生成。
+fn lock_in_flight(
+    in_flight: &Mutex<BTreeSet<SessionId>>,
+) -> std::sync::MutexGuard<'_, BTreeSet<SessionId>> {
+    in_flight
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 impl SessionMetaTitle {
@@ -161,6 +195,8 @@ impl SessionMetaTitle {
             meta,
             catalog: None,
             call_timeout: TITLE_CALL_TIMEOUT,
+            in_flight: Arc::default(),
+            model_selector: None,
         }
     }
 
@@ -170,6 +206,30 @@ impl SessionMetaTitle {
             catalog: Some(catalog),
             ..Self::new(meta)
         }
+    }
+
+    /// 接入选模服务：小模型经 `ModelSelection` 按用户/部署的模型选择解析。
+    ///
+    /// 选模服务缺席时标题生成只记调试日志、不发起调用；它与模型目录配合使用：选择器决定
+    /// 「用哪个模型」，目录负责把模型解析成可调用的 Provider。
+    pub fn with_model_selector(mut self, selector: Arc<ModelSelector>) -> Self {
+        self.model_selector = Some(selector);
+        self
+    }
+
+    /// 领取一次生成的独占凭证；同一会话已有生成在途时返回 `None`。
+    ///
+    /// 调用方在触发点领取（在起后台任务之前），凭证随生成一起移动到后台任务里，
+    /// 生成结束、被取消或任务被丢弃时由 [`GenerationGuard`] 释放。
+    pub fn try_begin_generation(&self, session_id: &SessionId) -> Option<GenerationGuard> {
+        let mut in_flight = lock_in_flight(&self.in_flight);
+        if !in_flight.insert(session_id.clone()) {
+            return None;
+        }
+        Some(GenerationGuard {
+            session_id: session_id.clone(),
+            in_flight: Arc::clone(&self.in_flight),
+        })
     }
 
     /// 标题显示链（AR-ST-06）：按 [`TitleField::DISPLAY_ORDER`] 取第一个有效值。
@@ -236,8 +296,8 @@ impl SessionMetaTitle {
 
     /// 记录首条用户提示，作为显示链的最后回退。
     ///
-    /// TODO(design): 设计稿把首条提示的提取原语放在 transcript 契约层、由 session-meta 域消费，
-    /// 落盘时机尚未确定；当前没有生产调用方。
+    /// 三个标题字段各自独立存储：本方法只写 `first_prompt`，与 `custom_title`、`ai_title`
+    /// 互不覆盖。落盘时机由 [`Self::on_turn_started`] 决定（首次轮次开始时写一次）。
     pub async fn save_first_prompt(
         &self,
         session_id: &SessionId,
@@ -293,9 +353,9 @@ impl SessionMetaTitle {
     /// 生成会话的 AI 标题并固化：先过门控①②③，固化时由 [`Self::save_ai_title`] 复查门控④。
     ///
     /// `conversation` 是从会话消息视图抽出的对话文本。它以 `/` 开头时是斜杠命令，直接取
-    /// 命令名作标题，不调用模型。其余描述截断到 [`TITLE_INPUT_MAX_CHARS`] 个字符后交给模型
-    /// 目录里的模型：优先取声明了 `ModelRole::Small` 的小模型，目录里没有声明时取目录给出的
-    /// 第一个可用模型。`signal` 发出取消时中止模型调用。
+    /// 命令名作标题，不调用模型。其余描述截断到 `TITLE_INPUT_MAX_CHARS` 个字符后交给响应
+    /// `ModelRole::Small` 的模型：经选模服务解析（会话没有选模记录时退回部署默认），再由模型
+    /// 目录把模型解析成可调用的 Provider。`signal` 发出取消时中止模型调用。
     ///
     /// 返回固化的标题。被门控跳过、轮次已取消、目录或模型不可用、模型失败、超时或回复不是
     /// 可用的标题时返回 `None`，这些情况都不落盘；只有 session-meta 读写失败才返回 `Err`。
@@ -311,17 +371,24 @@ impl SessionMetaTitle {
             .persisted_title())
     }
 
-    /// 轮次开始时生成标题：按会话消息视图 `messages` 抽取对话文本，`pending_input` 是尚未
-    /// 进入消息视图的本轮用户输入。生成结果与耗时记一条日志；session-meta 读写失败记一条
-    /// 告警后按没有标题处理，不影响发布事件的轮次。
+    /// 轮次开始时生成标题：按会话消息视图 `messages` 抽取对话文本。
+    ///
+    /// 先确保 `first_prompt` 已按首条用户消息落盘（三个标题字段各自独立存储），再走 AI 生成；
+    /// 已有 `ai_title` 或用户命名时由门控跳过生成。
+    ///
+    /// `generation` 是调用方在触发点经 [`Self::try_begin_generation`] 领取的独占凭证，
+    /// 这里一直持有到生成结束，保证同一会话不会并发生成两份标题。生成结果与耗时记一条日志；
+    /// session-meta 读写失败记一条告警后按没有标题处理，不影响发布事件的轮次。
     pub async fn on_turn_started(
         &self,
         session_id: &SessionId,
         messages: &[Message],
-        pending_input: Option<&str>,
         signal: &CancellationToken,
+        generation: GenerationGuard,
     ) {
-        let Some(conversation) = ConversationText::from_messages(messages, pending_input) else {
+        let _generation = generation;
+        self.remember_first_prompt(session_id, messages).await;
+        let Some(conversation) = ConversationText::from_messages(messages) else {
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
@@ -334,6 +401,39 @@ impl SessionMetaTitle {
             Ok(generation) => generation.record(session_id, started.elapsed()),
             Err(error) => self.log_generation_error(session_id, &error),
         }
+    }
+
+    /// 记录首条用户提示：只写 `first_prompt`，已有值时不再重复提交。
+    ///
+    /// 写入失败只记调试日志：显示链还有转录摘要里的首条 prompt 可用，不影响本轮。
+    async fn remember_first_prompt(&self, session_id: &SessionId, messages: &[Message]) {
+        if let Err(error) = self.store_first_prompt(session_id, messages).await {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                error = ?error,
+                "session_meta_title_first_prompt_failed"
+            );
+        }
+    }
+
+    /// `first_prompt` 的落盘：缺失时取消息视图里第一条用户文本，已有值时不覆盖。
+    async fn store_first_prompt(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+    ) -> Result<(), MetaError> {
+        if self
+            .read_field(session_id, TitleField::FirstPrompt)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
+        let Some(prompt) = first_user_text(messages) else {
+            return Ok(());
+        };
+        self.save_first_prompt(session_id, &prompt).await
     }
 
     /// 生成标题的完整流程：门控、斜杠透传、截断、模型调用，最后固化候选。
@@ -412,6 +512,38 @@ impl SessionMetaTitle {
         description: &str,
         signal: &CancellationToken,
     ) -> ModelAttempt {
+        let Some(selector) = self.model_selector.as_ref() else {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                "session_meta_title_selection_absent"
+            );
+            return ModelAttempt::unavailable();
+        };
+        // 小模型经选模服务解析：用户为该会话固定的模型、部署的小模型角色都从这里生效。
+        // 会话还没有任何选模记录时（新会话、尚未显式选择）退回部署默认，与轮次准入一致。
+        let scoped = selector.resolve_role(
+            ModelRole::Small,
+            Some(session_id.as_str()),
+            TurnAdmissionScope::Launcher,
+        );
+        let model = match scoped.or_else(|error| match error {
+            ModelSelectionError::SessionNotFound | ModelSelectionError::ModelUnavailable => {
+                selector.resolve_role(ModelRole::Small, None, TurnAdmissionScope::Launcher)
+            }
+            other => Err(other),
+        }) {
+            Ok(model) => model,
+            Err(error) => {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    error = ?error,
+                    "session_meta_title_model_unavailable"
+                );
+                return ModelAttempt::unavailable();
+            }
+        };
         let Some(catalog) = self.catalog.as_ref() else {
             tracing::debug!(
                 target: LOG_TARGET,
@@ -420,13 +552,11 @@ impl SessionMetaTitle {
             );
             return ModelAttempt::unavailable();
         };
-        let Some((model, provider)) = catalog
-            .role_model(None, None, ModelRole::Small)
-            .and_then(|model| catalog.resolve(&model).map(|provider| (model, provider)))
-        else {
-            tracing::debug!(
+        let Some(provider) = catalog.resolve(&model) else {
+            tracing::warn!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
+                model = %model.model_id,
                 "session_meta_title_model_unavailable"
             );
             return ModelAttempt::unavailable();
@@ -653,18 +783,12 @@ pub struct ConversationText {
 }
 
 impl ConversationText {
-    /// 从消息视图抽取描述。`pending_input` 是尚未进入消息视图的本轮用户输入：视图最后一条
-    /// 对话文本不是它时补在末尾，保证轮次开始时本轮输入一定参与描述。没有对话文本时返回
-    /// `None`。
-    pub fn from_messages(messages: &[Message], pending_input: Option<&str>) -> Option<Self> {
-        let mut texts = messages.iter().filter_map(message_text).collect::<Vec<_>>();
-        if let Some(input) = pending_input
-            .map(str::trim)
-            .filter(|input| !input.is_empty())
-            && texts.last().map(String::as_str) != Some(input)
-        {
-            texts.push(input.to_owned());
-        }
+    /// 从消息视图抽取描述：每条来自一条会话消息。没有对话文本时返回 `None`。
+    ///
+    /// 轮次开始时本轮用户输入已经通过 `append_user_input` 写进会话，所以描述直接取消息视图
+    /// 即可，不需要额外补本轮输入。
+    pub fn from_messages(messages: &[Message]) -> Option<Self> {
+        let texts = messages.iter().filter_map(message_text).collect::<Vec<_>>();
         (!texts.is_empty()).then_some(Self { texts })
     }
 
@@ -718,6 +842,17 @@ fn message_text(message: &Message) -> Option<String> {
         .join("\n");
     let text = text.trim();
     (!text.is_empty()).then(|| text.to_owned())
+}
+
+/// 标题存储里的 `first_prompt`：消息视图里第一条用户消息的对话文本。
+fn first_user_text(messages: &[Message]) -> Option<String> {
+    messages.iter().find_map(|message| {
+        if message.role == MessageRole::User {
+            message_text(message)
+        } else {
+            None
+        }
+    })
 }
 
 /// 一次模型调用的结果：实际使用的模型、调用是否失败（含超时），以及模型给出的候选。

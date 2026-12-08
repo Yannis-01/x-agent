@@ -90,6 +90,31 @@ fn resolve_title_skips_blank_and_non_string_values() {
 }
 
 #[test]
+fn stored_first_prompt_precedes_the_transcript_summary() {
+    // 标题插件落盘的 first_prompt 优先于转录摘要里的首条用户消息。
+    assert_eq!(
+        resolve_title(
+            &metas(&[("first_prompt", "stored prompt")]),
+            Some("summary prompt")
+        ),
+        "stored prompt"
+    );
+    // ai_title 仍然优先于 first_prompt。
+    assert_eq!(
+        resolve_title(
+            &metas(&[("ai_title", "AI"), ("first_prompt", "stored prompt")]),
+            None
+        ),
+        "AI"
+    );
+    // 存储值为空白时回退到摘要。
+    assert_eq!(
+        resolve_title(&metas(&[("first_prompt", "  ")]), Some("summary prompt")),
+        "summary prompt"
+    );
+}
+
+#[test]
 fn resume_command_switches_directory_then_runs_the_brand() {
     assert_eq!(
         resume_command("codeagent", Path::new("/proj"), &SessionId::from("s")),
