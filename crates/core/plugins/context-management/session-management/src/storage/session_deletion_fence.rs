@@ -26,6 +26,9 @@ pub struct DeletedSessionDigests(HashSet<[u8; 32]>);
 
 const APPLICATION_ID: i64 = 0x4341_4446;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
 impl SessionDeletionFence {
     /// 仅由持有服务实例锁的装配代码打开，现有文件损坏时禁止降级为空护栏。
     pub fn open(path: &Path) -> StorageResult<Self> {
@@ -115,11 +118,32 @@ impl SessionDeletionFence {
         retained: Option<&crate::storage::BackupManifest>,
         remove: impl FnOnce() -> T,
     ) -> Option<T> {
-        let state = self.0.lock().ok()?;
+        let state = match self.0.lock() {
+            Ok(state) => state,
+            Err(_) => {
+                // 中毒与正常拒绝不可区分时按保守拒绝返回；此处拿不到守卫，可直接记录。
+                tracing::error!(
+                    target: LOG_TARGET,
+                    { error.type = "poisoned" },
+                    "deletion_fence_lock_poisoned"
+                );
+                return None;
+            }
+        };
         let result = (state.digests.allows_manifest(active)
             && retained.is_none_or(|manifest| state.digests.allows_manifest(manifest)))
         .then(remove);
+        // 锁内只取标量，守卫释放后再格式化日志字段。
+        let fence_entries = state.digests.0.len();
         drop(state);
+        if result.is_none() {
+            // 保留按周期重跑；被同一份墓碑持续挡住时每轮都会走到这里，持续状态只记 DEBUG。
+            tracing::debug!(
+                target: LOG_TARGET,
+                fence_entries = fence_entries,
+                "retention_removal_skipped_by_deletion_fence"
+            );
+        }
         result
     }
 }

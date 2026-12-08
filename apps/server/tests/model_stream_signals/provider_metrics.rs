@@ -195,7 +195,7 @@ impl FixtureService {
         endpoint: &str,
         configure: impl FnOnce(&mut Command),
     ) -> Self {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-server"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
         command
             .arg("--data-dir")
             .arg(data)

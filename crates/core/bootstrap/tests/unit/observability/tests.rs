@@ -31,7 +31,7 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
     let captured = Captured::default();
     let writer = captured.clone();
     tracing::subscriber::with_default(
-        super::subscriber(None, move || writer.clone(), std::io::sink),
+        super::subscriber(None, move || writer.clone(), std::io::sink, std::io::sink),
         || {
             tracing::error!(target: "codeagent_security", severity = "P0", "fixture security event");
             tracing::warn!(
@@ -79,6 +79,7 @@ fn sdv_observability_routes_agent_runtime_events_only_to_the_runtime_log() {
             None,
             move || local_writer.clone(),
             move || runtime_writer.clone(),
+            std::io::sink,
         ),
         || {
             tracing::info!(
@@ -98,6 +99,64 @@ fn sdv_observability_routes_agent_runtime_events_only_to_the_runtime_log() {
         "fixture runtime event"
     );
     assert_eq!(runtime_lines[0]["level"], "INFO");
+
+    let local_lines = local.lines();
+    assert_eq!(local_lines.len(), 1);
+    assert_eq!(local_lines[0]["target"], super::TARGET);
+    assert_eq!(local_lines[0]["fields"]["message"], "fixture host event");
+}
+
+/// SDV for `subscriber` 中 context-management 文件层的路由
+///
+/// # Brief
+/// 1. 三个内存 writer 分别对应本机层、Agent Runtime 层和 context-management 文件层。
+/// 2. 发一条 session target、一条 storage target、一条无关 target。
+/// 3. 断言前两条只进 context-management 层（含 DEBUG 级别也要进），无关 target 三层都不进。
+#[test]
+fn sdv_observability_routes_context_management_events_only_to_its_own_file() {
+    let local = Captured::default();
+    let runtime_log = Captured::default();
+    let context_management = Captured::default();
+    let local_writer = local.clone();
+    let runtime_writer = runtime_log.clone();
+    let context_management_writer = context_management.clone();
+    tracing::subscriber::with_default(
+        super::subscriber(
+            None,
+            move || local_writer.clone(),
+            move || runtime_writer.clone(),
+            move || context_management_writer.clone(),
+        ),
+        || {
+            tracing::info!(target: "codeagent_session", "fixture session event");
+            tracing::debug!(target: "codeagent_session", "fixture debug event");
+            tracing::warn!(target: "codeagent_storage", "fixture storage event");
+            tracing::warn!(target: "external_dependency", "fixture external event");
+            tracing::info!(target: super::TARGET, "fixture host event");
+        },
+    );
+
+    let context_management_lines = context_management.lines();
+    assert_eq!(context_management_lines.len(), 3);
+    assert_eq!(context_management_lines[0]["target"], "codeagent_session");
+    assert_eq!(
+        context_management_lines[0]["fields"]["message"],
+        "fixture session event"
+    );
+    assert_eq!(context_management_lines[1]["target"], "codeagent_session");
+    assert_eq!(context_management_lines[1]["level"], "DEBUG");
+    assert_eq!(
+        context_management_lines[1]["fields"]["message"],
+        "fixture debug event"
+    );
+    assert_eq!(context_management_lines[2]["target"], "codeagent_storage");
+    assert_eq!(
+        context_management_lines[2]["fields"]["message"],
+        "fixture storage event"
+    );
+
+    let runtime_lines = runtime_log.lines();
+    assert!(runtime_lines.is_empty());
 
     let local_lines = local.lines();
     assert_eq!(local_lines.len(), 1);

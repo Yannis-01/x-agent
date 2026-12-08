@@ -1,0 +1,498 @@
+//! 恢复层：续命已停止的子代理、算出恢复候选、批量续跑。
+//!
+//! 恢复是“接着跑”而不是“重新派发”：子代理标识、子会话与首次派发的执行选项都不变，只追加
+//! 一条续接输入。因此本层**不建会话**——建会话会撞上同标识的既有会话（`AlreadyExists`），
+//! 而恢复的全部意义就是沿用那个会话；本层只 `open_session` 校验它还在。
+//!
+//! # 与结果层的分工
+//!
+//! 本层不自己维护状态副本：候选从台账（[`crate::subagent::result`] 写入的那份记录）里筛，
+//! 续命后的终态也写回同一份台账：
+//!
+//! 1. 打开子会话与提交运行**之前**先 `begin_resume` 占住记录（把已收场的记录重新打开为
+//!    `Running`）。判断与置位在同一个写锁内完成，并发到达的第二次续命因此会当场失败，同一
+//!    身份上不会出现两条运行；同时记录离开旧终态，新运行的终态才不会被“首终态生效”丢掉。
+//! 2. 提交受理后把**新的** submission 标识写回记录（`ResultLayer::attach_submission`）：旧标识属于
+//!    上一次尝试，续命必须换成这一次的；写台账失败只记一条 WARN，不让续命报错。
+//! 3. 运行收场后走 [`SubagentResults::notify_terminal`] 写终态、再由 `classify` 写失败分类。
+//! 4. 返回值里的状态是**从台账读回来的终态**，不是本地推断的“大致状态”：调用方看到的与随后
+//!    查询到的是同一个值。
+//!
+//! 提交或等待失败时，本层先把记录结算回一个终态（`Failed` + `start_failed`/`run_failed`）再
+//! 返回错误：留在 `Running` 上的记录会让这个子代理永远“看起来在跑”，后续查询与并发判断都会
+//! 跟着错。
+//!
+//! # 候选的失败类型映射
+//!
+//! 台账里的 `error_type` 由执行侧/协调器按上游错误码写入，本层只识别它。取值与设计
+//! §3.1.6.5 的 C8 映射一致：
+//!
+//! | `error_type` | 上游来源 |
+//! |---|---|
+//! | `rate_limit` | 模型侧限流（`ErrorCategory::RateLimited`） |
+//! | `api_error` | 其余模型侧错误（超时、不可用、校验失败等） |
+//! | `no_response_requested` | 未发生模型请求（`CancelledBeforeStart`、LoopStart 失败） |
+//!
+//! 不在表里的值**不构成候选**：恢复要重跑，认不出失败分类的子代理重跑只会再失败一次，
+//! 而“静默重试一个磁盘写满的子代理”比不重试更糟。
+//!
+//! # 续命自己写入的失败分类
+//!
+//! 续命的新运行收场时，本层按原因写一组**稳定分类**，它们描述的是“这次续命为什么没跑完”，
+//! 与上面的上游分类分属两个来源：
+//!
+//! | 分类 | 含义 |
+//! |---|---|
+//! | `closing` | 运行时正在关闭，输入没有被处理 |
+//! | `run_failed` | 这次运行执行了但以失败/中断收场，或前一 Run 失败导致输入未被处理 |
+//! | `start_failed` | 运行没有开始（LoopStart 失败，或提交/打开会话就失败） |
+//! | `faulted` | 代理实例故障，输入没有被处理 |
+//! | `cancelled` | 运行在开始之前被取消 |
+//!
+//! 这五个值**永远不构成恢复候选**（决策：续命已经试过一次，再自动重试同一条路径没有意义；
+//! 上游分类才表示“换个时间重跑可能就好了”）。续命成功后分类被清空——一次成功的运行不该
+//! 带着失败类型。
+//!
+//! # 自动治愈
+//!
+//! 同一父会话里，如果**在某个失败之后**已经有别的子代理成功完成，那这次失败已经被后续成功
+//! 覆盖（例如父级已经拿到结果并继续工作），候选状态降为
+//! [`RecoveryCandidateStatus::ManualRetry`]：自动重试会在用户不知情时重复一次可能已经有副作用
+//! 的运行，交给人决定。判定用 `terminal_at` 比较，不用 `created_at`——派发顺序与结束顺序
+//! 不是一回事。
+//!
+//! # 批量恢复
+//!
+//! [`SubagentRecovery::batch_recover`] 按入参顺序逐个续跑：不在候选里的标识进
+//! `rejected_agent_ids`（**不报错、不静默丢弃**，调用方据此知道哪些请求没被受理），受理的
+//! 每一个各占 `attempts` 的一项。单个失败只记在它自己的那项上，不影响其余候选——批量恢复的
+//! 价值就在于“能救几个是几个”。
+//!
+//! # 失败约定
+//!
+//! 台账没有记录 → [`AgentCoordinationError::SessionRecordMissing`]（原因为进程重启后记录
+//! 消失，而不是“代理不存在”）；记录不是 `Failed`/`Terminated` → [`AgentCoordinationError::Internal`]；
+//! 子会话打不开时 `SessionError::NotFound` → [`AgentCoordinationError::SessionRecordMissing`]，
+//! 其余上游错误按 `crate::error` 的唯一翻译点映射。
+
+use std::sync::Arc;
+
+use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::subagent::{
+    BoxFuture, RecoveryAttempt, RecoveryCandidate, RecoveryCandidateErrorType,
+    RecoveryCandidateStatus, RecoveryPipelineResult, ResumeResult, SubagentStatus,
+};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, SubmissionOutcome,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use chrono::{DateTime, Utc};
+use context_management_contracts::session::SessionError;
+use context_management_contracts::session::service::SessionService;
+use core_contracts::{AgentId, SessionId};
+
+use crate::subagent::execute_sync::agent_options;
+use crate::subagent::gating::DispatchGate;
+use crate::subagent::result::{
+    ALREADY_RUNNING_DETAIL, RESULT_MAX_CHARS, ResultLayer, SubagentResults, truncate_tail,
+};
+
+/// 批量恢复时代入的续接提示。
+///
+/// 批量恢复的入参只有标识（契约固定），没有调用方写的消息，因此用一个固定的续接提示：
+/// 它要说清“从断点继续”，但不假装知道断点在哪——上下文由子会话转录与运行时装配。
+const RESUME_PROMPT: &str = "Continue the interrupted task from where it stopped.";
+
+/// 没有摘要时的固定文案（设计里写“无输出”）。
+const NO_OUTPUT_SUMMARY: &str = "no output";
+
+/// 续命失败的分类：运行时正在关闭，输入没有被处理。
+const CLOSING: &str = "closing";
+
+/// 续命失败的分类：运行执行了但以失败收场，或前一 Run 失败导致输入未被处理。
+const RUN_FAILED: &str = "run_failed";
+
+/// 续命失败的分类：运行没有开始（LoopStart 失败，或提交/打开会话就失败）。
+const START_FAILED: &str = "start_failed";
+
+/// 续命失败的分类：代理实例故障，输入没有被处理。
+const FAULTED: &str = "faulted";
+
+/// 续命失败的分类：运行在开始之前被取消。
+const CANCELLED: &str = "cancelled";
+
+/// 恢复层端口：续命、候选查询与批量恢复。
+///
+/// 对象安全（返回 [`BoxFuture`]）；实现是 [`RecoveryLayer`]。本 trait 不派发新子代理，也不
+/// 终止：它只在既有子代理身份上续跑。
+pub trait SubagentRecovery: Send + Sync {
+    /// 续命一个已停止（`Failed`/`Terminated`）的子代理，追加一条输入并等待终态。
+    ///
+    /// 返回的 [`ResumeResult::status`] 是这次运行在台账里的终态：`Completed`（执行完成或被
+    /// 预算/主动停止）、`Terminated`（开始前被取消或运行时正在关闭）、`Failed`（执行失败或
+    /// 未开始）。它与随后查询到的台账状态是同一个值。
+    ///
+    /// 失败约定：台账没有记录 → [`AgentCoordinationError::SessionRecordMissing`]；记录不是
+    /// 已停止状态（含并发续命已占位的 `Running`）→ [`AgentCoordinationError::Internal`]；子会话
+    /// 打不开 → [`AgentCoordinationError::SessionRecordMissing`] 或上游映射；提交/等待失败按
+    /// `crate::error` 映射。任何失败发生后，台账都被结算回一个终态，不会停在 `Running`。
+    fn resume_stopped<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
+
+    /// 列出一个父会话下可以恢复的候选，按台账顺序（子代理标识）返回。
+    ///
+    /// 只取 `Failed` 且失败类型在已知集合内的记录；同父会话里更晚的成功终态会把推荐等级
+    /// 降为 [`RecoveryCandidateStatus::ManualRetry`]，见模块文档。续命自己写入的分类
+    /// （`closing`/`run_failed`/`start_failed`/`faulted`/`cancelled`）不构成候选。
+    fn candidates<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<RecoveryCandidate>, AgentCoordinationError>>;
+
+    /// 批量恢复一批子代理：不在候选里的进 `rejected_agent_ids`，其余逐个续跑。
+    ///
+    /// 单个失败不中止整批，也不会把已经成功的尝试回滚。
+    fn batch_recover<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<RecoveryPipelineResult, AgentCoordinationError>>;
+}
+
+/// 恢复层的实现：台账句柄与两个上游服务。
+///
+/// 上游服务以 `Arc` 共享（服务槽里的 `Box<dyn …Api>` 不是 `Clone`），与执行层的做法一致；
+/// 本结构内部无可变状态，可复用于任意多次续命。
+pub struct RecoveryLayer {
+    /// 派发台账：候选与续命前提都从这里读，续命后的终态也写回这里。
+    gate: Arc<DispatchGate>,
+    /// 代理运行时服务：受理续接输入并交付终态。
+    runtime: Arc<AgentRuntimeService>,
+    /// 会话服务：打开既有子会话（续命不新建会话）。
+    session: Arc<SessionService>,
+}
+
+impl RecoveryLayer {
+    /// 用台账句柄、代理运行时服务与会话服务构造恢复层。
+    ///
+    /// 装配方把与派发层/结果层**同一个** [`DispatchGate`] 的 `Arc` 交给这里；测试按同样的
+    /// 形状包装替身。
+    pub fn new(
+        gate: Arc<DispatchGate>,
+        runtime: Arc<AgentRuntimeService>,
+        session: Arc<SessionService>,
+    ) -> Self {
+        Self {
+            gate,
+            runtime,
+            session,
+        }
+    }
+
+    /// 结果层视图：续命的台账写入复用它的入口，而不是自己拼记录。
+    fn results(&self) -> ResultLayer {
+        ResultLayer::new(Arc::clone(&self.gate))
+    }
+
+    /// 把一次失败的续命结算回终态：状态 `Failed` + 稳定的失败分类。
+    ///
+    /// 记录已经被 `begin_resume` 占成 `Running`，所以这里必须写回一个终态——否则这个子代理
+    /// 会永远“看起来在跑”，后续查询、候选与并发判断全部跟着错。
+    ///
+    /// 结算本身失败只记一条固定告警：调用方要的是“这次续命为什么失败”，台账写不进去是另一件
+    /// 事，不该把它替换掉原错误。
+    async fn settle_failure(&self, agent_id: &AgentId, error_type: &str) {
+        let results = self.results();
+        if let Err(error) = results
+            .notify_terminal(agent_id, SubagentStatus::Failed, None)
+            .await
+        {
+            tracing::warn!(
+                agent_id = %agent_id,
+                code = error.code(),
+                "the failed resume could not be settled in the dispatch ledger"
+            );
+            return;
+        }
+        if let Err(error) = results.classify(agent_id, Some(error_type)) {
+            tracing::warn!(
+                agent_id = %agent_id,
+                code = error.code(),
+                "the failed resume could not be classified in the dispatch ledger"
+            );
+        }
+    }
+}
+
+impl SubagentRecovery for RecoveryLayer {
+    /// 见 [`SubagentRecovery::resume_stopped`]。
+    fn resume_stopped<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>> {
+        Box::pin(async move {
+            let record = self.gate.record(agent_id).ok_or_else(|| {
+                AgentCoordinationError::SessionRecordMissing {
+                    agent_id: agent_id.to_string(),
+                }
+            })?;
+            // 只有已停止的子代理能续命：运行中的应该走“收消息继续”，Pending 的还没开始。
+            // 这一层检查给出精确原因；随后的 `begin_resume` 再做一次，并顺手占位。
+            //
+            // 运行中与 `begin_resume` 报同一个固定 `detail`：并发的第二次续命无论在哪一步被拒，
+            // 调用方拿到的都是“已经在跑”，而不是两个含义相近却互不相认的句子。
+            if !is_stopped(record.status) {
+                return Err(if record.status == SubagentStatus::Running {
+                    AgentCoordinationError::Internal {
+                        detail: ALREADY_RUNNING_DETAIL.to_owned(),
+                    }
+                } else {
+                    AgentCoordinationError::Internal {
+                        detail: format!(
+                            "agent {agent_id} is {:?} and cannot be resumed",
+                            record.status
+                        ),
+                    }
+                });
+            }
+
+            let results = self.results();
+            // 占位：并发到达的第二次续命会在这里失败，而不是在同一身份上再开一条运行。
+            results.begin_resume(agent_id)?;
+
+            // 打开既有子会话：`session_id = agent_id` 是派发层的约定。
+            let session_id = SessionId::from(agent_id.as_str());
+            if let Err(error) = self.session.api.open_session(&session_id, None).await {
+                let error = match error {
+                    // 记录还在但子会话没了：对调用方而言同样是“记录不可用”，不是全新代理。
+                    SessionError::NotFound => AgentCoordinationError::SessionRecordMissing {
+                        agent_id: agent_id.to_string(),
+                    },
+                    other => crate::error::session_error(agent_id, other),
+                };
+                // 运行没有开始：结算成 `Failed` + `start_failed`，别把记录悬在 `Running` 上。
+                self.settle_failure(agent_id, START_FAILED).await;
+                return Err(error);
+            }
+
+            // 选项必须与首次派发逐字段一致：运行时对同一实例做整体比较，差一个字段就是
+            // `AgentOptionsConflict`，用户看到的是“续命失败”而不是配置漂移。
+            let receipt = match self
+                .runtime
+                .api
+                .run_agent(RunAgentRequest {
+                    session_id: session_id.clone(),
+                    prompt: Prompt::text(message),
+                    agent_options: agent_options(&record.plan),
+                    steer: None,
+                    interactive: None,
+                })
+                .await
+            {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    self.settle_failure(agent_id, START_FAILED).await;
+                    return Err(crate::error::agent_error(error));
+                }
+            };
+            // 受理之后立刻把新的提交标识写回台账：续命是同一身份上的新一次运行，旧的标识已经
+            // 属于上一次尝试，这里必须换成这一次的。写台账失败只记 WARN——运行已经受理，缺一个
+            // 编号不该让续命报错。
+            if let Err(error) = results.attach_submission(agent_id, receipt.submission_id.as_str())
+            {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    code = error.code(),
+                    "the resumed submission could not be recorded in the dispatch ledger"
+                );
+            }
+            let report = match self
+                .runtime
+                .api
+                .wait_submission(&session_id, &receipt.submission_id)
+                .await
+            {
+                Ok(report) => report,
+                Err(error) => {
+                    self.settle_failure(agent_id, RUN_FAILED).await;
+                    return Err(crate::error::agent_error(error));
+                }
+            };
+
+            // 终态与失败分类：状态走结果层的通知入口，分类单独写（见 `classify` 的文档）。
+            let (terminal, summary) = ledger_outcome(&report.outcome);
+            results
+                .notify_terminal(agent_id, terminal, summary.as_deref())
+                .await?;
+            results.classify(agent_id, failure_code(&report.outcome))?;
+
+            // 返回台账里的状态：调用方看到的与随后查到的必须是同一个值。
+            let status = results.get_result(agent_id).await?.status;
+            Ok(ResumeResult {
+                agent_id: agent_id.clone(),
+                submission_id: receipt.submission_id.as_str().to_owned(),
+                status,
+            })
+        })
+    }
+
+    /// 见 [`SubagentRecovery::candidates`]。
+    fn candidates<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<RecoveryCandidate>, AgentCoordinationError>> {
+        Box::pin(async move {
+            // 整个筛选在一次读锁内完成：只读需要的字段，不复制派发计划与定义快照。
+            let candidates = self
+                .gate
+                .with_session_records(parent_session, |records| {
+                    let completions: Vec<DateTime<Utc>> = records
+                        .values()
+                        .filter(|record| record.status == SubagentStatus::Completed)
+                        .filter_map(|record| record.terminal_at)
+                        .collect();
+                    let mut candidates = Vec::new();
+                    for record in records.values() {
+                        if record.status != SubagentStatus::Failed {
+                            continue;
+                        }
+                        let Some(error_type) = candidate_error_type(record.error_type.as_deref())
+                        else {
+                            continue;
+                        };
+                        // 自动治愈的判定：本记录终态之后是否有别的记录成功完成。若本记录没有
+                        // 终态时间（台账不一致），就没有可比较的时点，按推荐重试处理。
+                        let healed = record.terminal_at.is_some_and(|failed_at| {
+                            completions.iter().any(|done| *done > failed_at)
+                        });
+                        candidates.push(RecoveryCandidate {
+                            agent_id: record.plan.agent_id.clone(),
+                            error_type,
+                            status: if healed {
+                                RecoveryCandidateStatus::ManualRetry
+                            } else {
+                                RecoveryCandidateStatus::RecommendedRetry
+                            },
+                            summary: truncate_tail(
+                                record
+                                    .summary
+                                    .as_deref()
+                                    .filter(|text| !text.trim().is_empty())
+                                    .unwrap_or(NO_OUTPUT_SUMMARY),
+                                RESULT_MAX_CHARS,
+                            ),
+                        });
+                    }
+                    candidates
+                })
+                .unwrap_or_default();
+            Ok(candidates)
+        })
+    }
+
+    /// 见 [`SubagentRecovery::batch_recover`]。
+    fn batch_recover<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<RecoveryPipelineResult, AgentCoordinationError>> {
+        Box::pin(async move {
+            let candidates = self.candidates(parent_session).await?;
+            let mut attempts = Vec::with_capacity(agent_ids.len());
+            let mut rejected_agent_ids = Vec::new();
+
+            for agent_id in agent_ids {
+                if !candidates
+                    .iter()
+                    .any(|candidate| candidate.agent_id == *agent_id)
+                {
+                    // 未受理的标识原样回传：调用方据此区分“没救”和“救了但失败”。
+                    rejected_agent_ids.push(agent_id.clone());
+                    continue;
+                }
+                match self.resume_stopped(agent_id, RESUME_PROMPT).await {
+                    Ok(_) => attempts.push(RecoveryAttempt {
+                        agent_id: agent_id.clone(),
+                        success: true,
+                        error: None,
+                    }),
+                    // 单个失败只记在它自己那项上：错误码是稳定标识，不带上游自由文本。
+                    Err(error) => attempts.push(RecoveryAttempt {
+                        agent_id: agent_id.clone(),
+                        success: false,
+                        error: Some(error.code().to_owned()),
+                    }),
+                }
+            }
+
+            Ok(RecoveryPipelineResult {
+                attempts,
+                rejected_agent_ids,
+            })
+        })
+    }
+}
+
+/// 记录状态是否“已停止”，也就是可续命。
+fn is_stopped(status: SubagentStatus) -> bool {
+    matches!(status, SubagentStatus::Failed | SubagentStatus::Terminated)
+}
+
+/// 台账里的 `error_type` → 恢复候选的失败类型；不在映射表里的值不构成候选。
+fn candidate_error_type(error_type: Option<&str>) -> Option<RecoveryCandidateErrorType> {
+    match error_type? {
+        "rate_limit" => Some(RecoveryCandidateErrorType::RateLimit),
+        "api_error" => Some(RecoveryCandidateErrorType::ApiError),
+        "no_response_requested" => Some(RecoveryCandidateErrorType::NoResponseRequested),
+        _ => None,
+    }
+}
+
+/// 这次续命运行要写进台账的终态，以及可用的摘要。
+///
+/// 与 `execute_sync` 的投影口径一致：`Executed(Completed|Stopped)` 都算完成（`Stopped` 是在
+/// 预算或主动停止之前正常交付的结果），`Executed(Failed|Interrupted)` 是失败；摘要只取成功
+/// 路径的回复正文，空白按“无输出”处理为 `None`。
+fn ledger_outcome(outcome: &SubmissionOutcome) -> (SubagentStatus, Option<String>) {
+    match outcome {
+        SubmissionOutcome::Executed(report) => match report.outcome {
+            LoopOutcome::Completed | LoopOutcome::Stopped => (
+                SubagentStatus::Completed,
+                report.reply.clone().filter(|text| !text.trim().is_empty()),
+            ),
+            LoopOutcome::Failed | LoopOutcome::Interrupted => (SubagentStatus::Failed, None),
+        },
+        SubmissionOutcome::CancelledBeforeStart => (SubagentStatus::Terminated, None),
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Closing) => {
+            (SubagentStatus::Terminated, None)
+        }
+        SubmissionOutcome::NotProcessed(_) => (SubagentStatus::Failed, None),
+    }
+}
+
+/// 这次续命运行的稳定失败分类；成功返回 `None`（把旧分类清掉）。
+///
+/// 取值见模块文档的表格：它们是“这次续命为什么没跑完”，不是上游错误码，也永远不构成恢复
+/// 候选。`Executed(Failed|Interrupted)` 同样归到 [`RUN_FAILED`]——运行执行了但没跑成，与
+/// “前一 Run 失败导致本次输入未被处理”是同一类结论。
+fn failure_code(outcome: &SubmissionOutcome) -> Option<&'static str> {
+    match outcome {
+        SubmissionOutcome::Executed(report) => match report.outcome {
+            LoopOutcome::Completed | LoopOutcome::Stopped => None,
+            LoopOutcome::Failed | LoopOutcome::Interrupted => Some(RUN_FAILED),
+        },
+        SubmissionOutcome::CancelledBeforeStart => Some(CANCELLED),
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Closing) => Some(CLOSING),
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Failed { .. }) => Some(RUN_FAILED),
+        SubmissionOutcome::NotProcessed(NotProcessedReason::StartFailed) => Some(START_FAILED),
+        SubmissionOutcome::NotProcessed(NotProcessedReason::Faulted) => Some(FAULTED),
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/subagent/recovery/tests.rs"]
+mod tests;

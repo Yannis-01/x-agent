@@ -8,7 +8,7 @@ use std::{
 
 pub(super) const USAGE: &str = "codeagent serve [--config-dir <path>] [--host <loopback>] [--port <port>] [--settings <profile.yaml>] [--skip-safe-check] [--token <token>]";
 
-/// Parses the arguments of the legacy `codeagent-server serve` entry.
+/// Parses the arguments of the raw `codeagent serve` entry.
 pub(super) fn options(args: impl Iterator<Item = OsString>) -> io::Result<Option<super::Options>> {
     let mut args = args;
     let mut data_dir = None;

@@ -4,6 +4,32 @@ use super::*;
 use crate::storage::SqliteStore;
 
 #[test]
+fn writer_and_reader_connections_cap_the_page_cache() {
+    let temporary = tempfile::tempdir().unwrap();
+    let path = temporary.path().join("primary.sqlite");
+    let store = SqliteStore::open_with_read_connections(&path, 1).unwrap();
+    let writer_cache: i64 = store
+        .with_connection(|connection| {
+            Ok(connection.pragma_query_value(None, "cache_size", |row| row.get(0))?)
+        })
+        .unwrap();
+    assert_eq!(writer_cache, -crate::storage::core::PAGE_CACHE_KIB);
+    store.list_session_ids().unwrap();
+    let pool = store.readers.as_ref().unwrap();
+    let mut uninterruptible = None::<fn() -> bool>;
+    let lease = pool
+        .checkout(Instant::now() + READ_TIMEOUT, &mut uninterruptible)
+        .unwrap();
+    let reader_cache: i64 = lease
+        .connection
+        .as_ref()
+        .unwrap()
+        .pragma_query_value(None, "cache_size", |row| row.get(0))
+        .unwrap();
+    assert_eq!(reader_cache, -crate::storage::core::PAGE_CACHE_KIB);
+}
+
+#[test]
 fn a_checked_out_connection_enforces_capacity_until_returned() {
     let temporary = tempfile::tempdir().unwrap();
     let path = temporary.path().join("primary.sqlite");

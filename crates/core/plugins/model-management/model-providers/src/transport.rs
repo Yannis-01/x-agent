@@ -3,7 +3,7 @@
 use bytes::Bytes;
 use cac_codec_openai::streaming::{UsageMode, decode_frames, has_model_content};
 use core_contracts::{CallContext, ErrorCategory};
-use core_contracts::{ModelChunk, ModelFailure, ModelReply, TextOperation};
+use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::StreamExt;
 use http::{HeaderValue, header};
 use http_body_util::{Full, Limited};
@@ -24,34 +24,45 @@ pub(super) async fn complete(
     exchange(addr, bearer, payload, "application/json", read_bytes).await
 }
 
-pub(super) async fn stream(
+pub(super) fn stream<'a>(
     addr: SocketAddr,
-    bearer: Option<&HeaderValue>,
+    bearer: Option<&'a HeaderValue>,
     payload: Bytes,
-    enabled_tools: &[TextOperation],
-    context: &CallContext,
-) -> Result<Result<ModelReply, ModelFailure>, ErrorCategory> {
-    exchange(
-        addr,
-        bearer,
-        payload,
-        "text/event-stream",
-        |body| async move {
-            let frames = body_frames(body, context.clone(), SseTimers::start(), has_model_content);
-            let mut chunks = decode_frames(frames, enabled_tools, UsageMode::Strict, || {
-                check_active(context)
-            });
-            while let Some(chunk) = chunks.next().await {
-                match chunk {
-                    ModelChunk::TextDelta { text, .. } => context.emit_token(&text),
-                    ModelChunk::Finish(result) => return Ok(result),
-                    _ => {}
+    enabled_tools: &'a [TextOperation],
+    context: &'a CallContext,
+) -> ModelChunkStream<'a> {
+    Box::pin(async_stream::stream! {
+        // Keep the connection inside the stream. One buffered chunk provides backpressure
+        // while allowing HTTP/1 and the SSE consumer to advance in the same task.
+        let (send, mut output) = tokio::sync::mpsc::channel(1);
+        let exchange = within_call(context, exchange(
+            addr, bearer, payload, "text/event-stream", |body| async move {
+                let frames = body_frames(body, context.clone(), SseTimers::start(), has_model_content);
+                let mut chunks = decode_frames(frames, enabled_tools, UsageMode::Strict, || check_active(context));
+                while let Some(chunk) = chunks.next().await {
+                    if matches!(chunk, ModelChunk::Finish(_)) {
+                        return Ok(chunk);
+                    }
+                    send.send(chunk).await.map_err(|_| ErrorCategory::Cancelled)?;
+                }
+                Err(ErrorCategory::Unavailable)
+            },
+        ));
+        tokio::pin!(exchange);
+        loop {
+            tokio::select! {
+                biased;
+                Some(chunk) = output.recv() => yield chunk,
+                terminal = &mut exchange => {
+                    while let Ok(chunk) = output.try_recv() {
+                        yield chunk;
+                    }
+                    yield terminal.unwrap_or_else(|error| ModelChunk::Finish(Err(error.into())));
+                    return;
                 }
             }
-            Err(ErrorCategory::Unavailable)
-        },
-    )
-    .await
+        }
+    })
 }
 
 async fn exchange<T, F>(

@@ -540,29 +540,46 @@ async fn the_server_puts_the_available_assets_into_every_request() {
 async fn every_skill_and_command_call_of_the_sdk_works() {
     let server = start(SERIAL.lock().await).await;
     let skill_file = install_assets(&server).await;
-    let client = core_sdk::Client::connect(server.address, Some(LAUNCHER))
-        .await
-        .unwrap();
+    use codeagent_sdk::{ClientOptions, SdkError, types::responses::skill::SkillInfo, v1};
+    use serde_json::{Value, json};
+
+    fn dto<T: serde::de::DeserializeOwned>(value: Value) -> T {
+        serde_json::from_value(value).unwrap()
+    }
+
+    let mut options =
+        ClientOptions::new(format!("http://{}", server.address), "fixture", "fixture");
+    options.auth_token = Some(LAUNCHER.to_owned());
+    let client = v1::create_code_agent_client_data(options).await.unwrap();
 
     // Skills: list, exists, detail, disable, enable, validate.
-    let skill = |skills: &[core_sdk::SkillInfo]| {
+    let skill = |skills: &[SkillInfo]| {
         skills
             .iter()
             .find(|skill| skill.name == "deploy")
             .cloned()
             .expect("the installed skill is listed")
     };
-    let listed = client.list_skills().await.unwrap();
+    let listed = client.skill_list(None).await.unwrap();
     let deploy = skill(&listed);
     assert_eq!(deploy.description.as_deref(), Some("Ship the workspace"));
     assert_eq!(deploy.enabled, Some(true));
 
-    let exists = client.skill_exists("deploy").await.unwrap();
+    let exists = client
+        .skill_exists(&dto(json!({"id":"deploy"})))
+        .await
+        .unwrap();
     assert!(exists.success && exists.data.is_exist, "{exists:?}");
-    let missing = client.skill_exists("not-installed").await.unwrap();
+    let missing = client
+        .skill_exists(&dto(json!({"id":"not-installed"})))
+        .await
+        .unwrap();
     assert!(!missing.data.is_exist, "{missing:?}");
 
-    let detail = client.skill_detail("deploy").await.unwrap();
+    let detail = client
+        .skill_detail(&dto(json!({"id":"deploy"})))
+        .await
+        .unwrap();
     assert!(
         detail.content.trim().ends_with("Run the deploy."),
         "the detail carries the skill's body: {:?}",
@@ -570,19 +587,25 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
     );
     assert!(!detail.truncated, "{detail:?}");
 
-    client.disable_skill("deploy").await.unwrap();
+    client
+        .skill_disable(&dto(json!({"id":"deploy"})))
+        .await
+        .unwrap();
     assert_eq!(
-        skill(&client.list_skills().await.unwrap()).enabled,
+        skill(&client.skill_list(None).await.unwrap()).enabled,
         Some(false)
     );
-    client.enable_skill("deploy", None).await.unwrap();
+    client
+        .skill_enable(&dto(json!({"id":"deploy"})))
+        .await
+        .unwrap();
     assert_eq!(
-        skill(&client.list_skills().await.unwrap()).enabled,
+        skill(&client.skill_list(None).await.unwrap()).enabled,
         Some(true)
     );
 
     let report = client
-        .validate_skill(&skill_file.to_string_lossy())
+        .skill_validate(&dto(json!({"filePath":skill_file.to_string_lossy()})))
         .await
         .unwrap();
     assert!(
@@ -603,7 +626,7 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
             }
         }
     }
-    let commands = client.list_commands().await.unwrap();
+    let commands = client.command_list(None).await.unwrap();
     let release = commands
         .iter()
         .find(|command| as_json(command)["name"] == "release")
@@ -611,7 +634,7 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
     assert_eq!(as_json(release)["description"], "Cut a release");
     let detail = client.command_detail("release").await.unwrap();
     assert_eq!(as_json(&detail)["name"], "release");
-    let all = client.list_all_commands().await.unwrap();
+    let all = client.command_list_all().await.unwrap();
     assert!(
         all.commands
             .iter()
@@ -633,7 +656,10 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
         "---\ndescription: To be deleted\n---\nBody.\n",
     )
     .unwrap();
-    let removed = client.delete_skill("scratch").await.unwrap();
+    let removed = client
+        .skill_remove(&dto(json!({"id":"scratch"})))
+        .await
+        .unwrap();
     assert_eq!(as_json(&removed)["success"], true, "{removed:?}");
     assert!(
         !scratch_skill.parent().unwrap().exists(),
@@ -641,29 +667,34 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
     );
     assert!(
         client
-            .list_skills()
+            .skill_list(None)
             .await
             .unwrap()
             .iter()
             .all(|skill| skill.name != "scratch")
     );
-    let removed = client.delete_command("scratch").await.unwrap();
+    let removed = client.command_remove("scratch").await.unwrap();
     assert_eq!(as_json(&removed)["success"], true, "{removed:?}");
     assert!(!scratch_command.exists(), "the command's file is gone");
     assert!(
         client
-            .list_commands()
+            .command_list(None)
             .await
             .unwrap()
             .iter()
             .all(|command| as_json(command)["name"] != "scratch")
     );
-    assert!(client.delete_skill("not-installed").await.is_err());
-    assert!(client.delete_command("not-installed").await.is_err());
+    assert!(
+        client
+            .skill_remove(&dto(json!({"id":"not-installed"})))
+            .await
+            .is_err()
+    );
+    assert!(client.command_remove("not-installed").await.is_err());
 
     // Slash commands: the registry lists both assets, and executing a command
     // through the SDK submits its body as a Turn.
-    let slash = client.list_slash_commands().await.unwrap();
+    let slash = client.slash_command_list().await.unwrap();
     let registered: Vec<String> = slash
         .iter()
         .map(|info| info.name.trim_start_matches('/').to_owned())
@@ -681,18 +712,29 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
     // required: without one the call is a validation error, and a session that
     // does not exist is "not found". Nothing is accepted and silently dropped.
     fn status_of(
-        result: &Result<core_sdk::SlashCommandExecuteResponse, core_sdk::ClientError>,
+        result: &Result<
+            codeagent_sdk::types::responses::slash_command::SlashCommandExecuteResponse,
+            SdkError,
+        >,
     ) -> u16 {
         match result {
             Ok(_) => 200,
-            Err(core_sdk::ClientError::Api(problem)) => problem.status,
+            Err(
+                SdkError::Api { status, .. }
+                | SdkError::HttpResponse { status, .. }
+                | SdkError::HttpStatus(status),
+            ) => status.as_u16(),
             Err(error) => panic!("an unexpected SDK error: {error:?}"),
         }
     }
-    let no_session = client.execute_slash_command("/release", None, None).await;
+    let no_session = client
+        .slash_command_execute(&dto(json!({"line":"/release"})))
+        .await;
     assert_eq!(status_of(&no_session), 400, "{no_session:?}");
     let unknown_session = client
-        .execute_slash_command("/release", Some("skill-command-smoke-session"), None)
+        .slash_command_execute(&dto(
+            json!({"line":"/release","session_id":"skill-command-smoke-session"}),
+        ))
         .await;
     assert_eq!(status_of(&unknown_session), 404, "{unknown_session:?}");
 
@@ -712,19 +754,23 @@ async fn every_skill_and_command_call_of_the_sdk_works() {
     assert_eq!(status, 200, "{created}");
     let session_id = created["id"].as_str().expect("a session id");
     let executed = client
-        .execute_slash_command("/release", Some(session_id), None)
+        .slash_command_execute(&dto(json!({"line":"/release","session_id":session_id})))
         .await
         .expect("the body is submitted to the session");
-    assert_eq!(executed.kind, "submit", "{executed:?}");
+    assert_eq!(executed.field_type, "submit", "{executed:?}");
     assert!(
-        executed.turn_id.as_deref().is_some_and(|id| !id.is_empty()),
+        executed
+            .turn_id
+            .as_ref()
+            .and_then(|id| id.as_deref())
+            .is_some_and(|id| !id.is_empty()),
         "{executed:?}"
     );
     assert!(!executed.content.trim().is_empty(), "{executed:?}");
 
     // An unknown command is refused before any session is looked at.
     let unknown = client
-        .execute_slash_command("/definitely-not-registered", None, None)
+        .slash_command_execute(&dto(json!({"line":"/definitely-not-registered"})))
         .await;
     assert_eq!(status_of(&unknown), 404, "{unknown:?}");
     server.serve.abort();

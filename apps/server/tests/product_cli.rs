@@ -16,6 +16,48 @@ fn invoke(args: &[&str]) -> Output {
         .unwrap()
 }
 
+fn stage_core(directory: &Path) -> std::path::PathBuf {
+    let binary = directory.join(format!("codeagent{}", env::consts::EXE_SUFFIX));
+    let source = env!("CARGO_BIN_EXE_codeagent");
+    if fs::hard_link(source, &binary).is_err() {
+        fs::copy(source, &binary).unwrap();
+    }
+    binary
+}
+
+#[test]
+fn bare_core_package_prints_help() {
+    let directory = tempfile::tempdir().unwrap();
+    let binary = stage_core(directory.path());
+    let invoke = |args: &[&str]| {
+        Command::new(&binary)
+            .args(args)
+            .env_remove("CODEAGENT_TUI_EXECUTABLE")
+            .output()
+            .unwrap()
+    };
+    let expected = invoke(&["--help"]);
+    let actual = invoke(&[]);
+    assert!(expected.status.success());
+    assert!(
+        actual.status.success(),
+        "{}",
+        String::from_utf8_lossy(&actual.stderr)
+    );
+    assert_eq!(actual.stdout, expected.stdout);
+    assert!(actual.stderr.is_empty());
+    assert!(String::from_utf8_lossy(&actual.stdout).contains("serve"));
+
+    let missing_override = Command::new(&binary)
+        .env(
+            "CODEAGENT_TUI_EXECUTABLE",
+            directory.path().join("missing-tui"),
+        )
+        .output()
+        .unwrap();
+    assert_eq!(missing_override.status.code(), Some(2));
+}
+
 #[test]
 fn sdv_product_cli_process() {
     let version = option_env!("CODEAGENT3_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"));
@@ -145,35 +187,20 @@ fn sdv_product_cli_process() {
         assert_eq!(output.status.code(), Some(1), "{args:?}");
     }
 
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
-        .arg("--help")
-        .output()
-        .unwrap();
-    assert!(output.status.success());
-    assert!(String::from_utf8_lossy(&output.stdout).contains("--data-dir <path>"));
-
     let output = invoke(&["--output-format", "json", "platform-login", "status"]);
     assert_eq!(output.status.code(), Some(1));
     let error: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(error["error"]["code"], "cli.invalid_arguments");
     assert_eq!(error["error"]["message"], "--data-dir requires a path");
-
-    // The legacy service entry leaves product commands to the product binary.
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
-        .args(["--output-format=json", "auth", "status"])
-        .output()
-        .unwrap();
-    assert_eq!(output.status.code(), Some(1));
-    assert!(output.stdout.is_empty());
-    assert!(String::from_utf8_lossy(&output.stderr).starts_with("CodeAgent service error:"));
 }
 
 #[test]
 fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
     let config = tempfile::tempdir().unwrap();
-    let executable = config
-        .path()
-        .join(format!("tui-argv{}", env::consts::EXE_SUFFIX));
+    let binary = stage_core(config.path());
+    let tui_dir = config.path().join("tui");
+    fs::create_dir(&tui_dir).unwrap();
+    let executable = tui_dir.join(format!("codeagent-tui{}", env::consts::EXE_SUFFIX));
     let compile = Command::new(env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()))
         .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/tui_argv.rs"))
         .args(["--edition", "2024", "-o"])
@@ -190,7 +217,7 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
     let data_dir = config.path().join(".cac");
     let resident = resident_support::ResidentCleanup::new(&data_dir);
     let invoke_product = |args: &[&str]| {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
+        let mut command = Command::new(&binary);
         command.env("CODEAGENT_TEST_TUI_LISTENER", &listener);
         command
             .current_dir(config.path())
@@ -198,7 +225,7 @@ fn sdv_codeagent_forwards_interactive_argv_and_keeps_management_priority() {
             .env_remove("CODEAGENT_BINARY_PATH")
             .env_remove("CODEAGENT_SERVER_URL")
             .env("CODEAGENT3_CONFIG_DIR", &data_dir)
-            .env("CODEAGENT_TUI_EXECUTABLE", &executable)
+            .env_remove("CODEAGENT_TUI_EXECUTABLE")
             .env("CODEAGENT_TEST_TUI_ARGV", &argv)
             .output()
             .unwrap()

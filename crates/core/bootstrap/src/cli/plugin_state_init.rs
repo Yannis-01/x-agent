@@ -8,7 +8,7 @@ use std::{
     path::PathBuf,
 };
 
-const USAGE: &str = "codeagent-server plugin-state-init --data-dir <path> --worker <plugin@version#sha256> --state <state.json>";
+const USAGE: &str = "codeagent plugin-state-init --data-dir <path> --worker <plugin@version#sha256> --state <state.json>";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut data_dir = None;

@@ -223,6 +223,8 @@ impl Compact {
         let mut messages = Vec::with_capacity(1 + result.summary_messages.len());
         messages.push(result.boundary_marker.clone());
         messages.extend(result.summary_messages.iter().cloned());
+        // 修订冲突次数：每次压缩只汇总一条，不在每次 sleep 时逐次记录。
+        let mut conflicts = 0_u64;
         for attempt in 0..=COMMIT_RETRIES {
             // 正常回合可能在摘要生成期间继续追加消息；用最新修订重试替换已选定的区间。
             let current = self.session_messages(session_id).await?;
@@ -247,11 +249,16 @@ impl Compact {
             match replaced {
                 Ok(_) => break,
                 Err(CompactError::RevisionConflict) if attempt < COMMIT_RETRIES => {
+                    conflicts += 1;
                     tokio::time::sleep(COMMIT_RETRY_DELAY).await;
                 }
-                Err(error) => return Err(error),
+                Err(error) => {
+                    log_commit_retries(session_id, operation_id, conflicts);
+                    return Err(error);
+                }
             }
         }
+        log_commit_retries(session_id, operation_id, conflicts);
 
         let sid = session_id.clone();
         let committed = session
@@ -780,4 +787,19 @@ fn map_replace_error(error: ReplaceMessageError) -> CompactError {
             CompactError::Engine(format!("session write failed: {error:?}"))
         }
     }
+}
+
+/// 提交阶段遇到修订冲突并重试：重试成功或最终失败时各记一条，未发生冲突时不记。
+fn log_commit_retries(session_id: &SessionId, operation_id: &str, conflicts: u64) {
+    if conflicts == 0 {
+        return;
+    }
+    tracing::debug!(
+        target: LOG_TARGET,
+        session_id = %session_id,
+        operation_id,
+        attempts = conflicts.saturating_add(1),
+        kind = "revision_conflict",
+        "compaction_commit_retried"
+    );
 }

@@ -1,0 +1,582 @@
+//! `ResultLayer` 的行为：台账登记、终态通知去重、结果投影、批量等待、列表与摘要截断。
+//!
+//! 结果层只读写进程内台账（门控），不调用上游服务，因此这些用例全部通过
+//! `src/subagent/result.rs` 里的 `#[cfg(test)]` + `#[path]` 入口挂进 lib 测试目标，不需要替身。
+//!
+//! 截断用例钉住边界（恰好等于上限、上限加一、多字节字符、上限为零）：通知预算的边界一旦
+//! 差一个字符，调用方看到的摘要就会带上多余的省略号或被截掉一个字符。
+
+use std::time::Duration;
+
+use agent_coordination_contracts::subagent::{CallerContext, DispatchInput, SubagentForm};
+
+use super::*;
+use crate::config::GateSettings;
+
+/// 构造一个只有台账、没有上游依赖的结果层。
+fn layer() -> ResultLayer {
+    ResultLayer::new(Arc::new(DispatchGate::new(GateSettings::from_pairs(&[]))))
+}
+
+/// 构造一条最小可用的派发计划：标识与父会话由参数给出。
+fn plan(agent_id: &str, parent_session: &str) -> DispatchPlan {
+    DispatchPlan {
+        agent_id: AgentId::from(agent_id),
+        caller: CallerContext {
+            session_id: SessionId::from(parent_session),
+            agent_id: AgentId::from("lead"),
+            agent_type: None,
+        },
+        parent_session_id: SessionId::from(parent_session),
+        parent_agent_id: Some(AgentId::from("lead")),
+        depth: 1,
+        form: SubagentForm::Sync,
+        definition_name: "reviewer".to_owned(),
+        system_prompt: "You review changes.".to_owned(),
+        tool_policy: None,
+        model: None,
+        permission_mode: None,
+        isolation: None,
+        max_turns: None,
+        input: DispatchInput {
+            description: "review".to_owned(),
+            task_prompt: "review the diff".to_owned(),
+            ..DispatchInput::default()
+        },
+    }
+}
+
+#[test]
+fn a_text_at_the_limit_is_left_untouched() {
+    let text = "a".repeat(RESULT_MAX_CHARS);
+
+    // 恰好等于上限时既不截断也不加省略号：调用方据此区分“本来就这么长”和“被截过”。
+    let truncated = truncate_tail(&text, RESULT_MAX_CHARS);
+    assert_eq!(truncated, text);
+    assert!(!truncated.contains('…'));
+}
+
+#[test]
+fn a_text_one_over_the_limit_keeps_the_tail_with_a_marker() {
+    let text = format!("{}{}", "head".repeat(3_000), "TAIL");
+
+    let truncated = truncate_tail(&text, 100);
+    assert!(truncated.ends_with("TAIL"), "the tail is what survives");
+    assert!(truncated.starts_with('…'), "the marker says it was cut");
+    assert_eq!(truncated.chars().count(), 100, "the marker counts too");
+}
+
+#[test]
+fn truncation_counts_characters_not_bytes() {
+    // 每个字符三字节：按字节截会切出无效的 UTF-8，按字符截不会。
+    let text = "字".repeat(20);
+
+    let truncated = truncate_tail(&text, 5);
+    assert_eq!(truncated, "…字字字字");
+    assert_eq!(truncated.chars().count(), 5);
+}
+
+#[test]
+fn a_zero_limit_truncates_to_nothing() {
+    assert_eq!(truncate_tail("abcdef", 0), "");
+    assert_eq!(truncate_tail("", 0), "");
+}
+
+#[tokio::test]
+async fn registering_a_plan_inserts_a_pending_record() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+
+    let task = layer
+        .register(plan.clone())
+        .await
+        .expect("the ledger accepts a fresh plan");
+
+    // 计划里的字段原样投影：结果层不另外改写身份、形态或描述。
+    assert_eq!(task.agent_id, plan.agent_id);
+    assert_eq!(task.parent_session_id, plan.parent_session_id);
+    assert_eq!(task.parent_agent_id, plan.parent_agent_id);
+    assert_eq!(task.agent_type, plan.input.agent_type);
+    assert_eq!(task.description, plan.input.description);
+    assert_eq!(task.form, plan.form);
+    assert_eq!(task.status, SubagentStatus::Pending);
+    assert_eq!(task.created_at, task.updated_at);
+    assert!(task.submission_id.is_none());
+    assert!(task.terminal_at.is_none());
+
+    let result = layer.get_result(&plan.agent_id).await.expect("a result");
+    assert_eq!(result.status, SubagentStatus::Pending);
+    assert!(result.task_id.is_none(), "no task runtime was involved");
+    assert!(
+        result.output_path.is_none(),
+        "the result layer never learns the output location"
+    );
+    assert!(result.usage.is_none(), "the ledger stores no usage");
+    assert!(result.error_type.is_none());
+    assert!(result.terminal_at.is_none());
+}
+
+#[tokio::test]
+async fn notifying_a_missing_record_reports_agent_not_found() {
+    let layer = layer();
+
+    let error = layer
+        .notify_terminal(
+            &AgentId::from("ghost"),
+            SubagentStatus::Completed,
+            Some("ok"),
+        )
+        .await
+        .expect_err("an unregistered agent has no record to update");
+    assert_eq!(error.code(), "agent_not_found");
+}
+
+#[tokio::test]
+async fn asking_for_a_missing_result_reports_agent_not_found() {
+    let layer = layer();
+
+    let error = layer
+        .get_result(&AgentId::from("ghost"))
+        .await
+        .expect_err("an unregistered agent has no result");
+    assert_eq!(error.code(), "agent_not_found");
+}
+
+#[tokio::test]
+async fn a_non_terminal_status_is_refused_as_internal() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    for status in [SubagentStatus::Pending, SubagentStatus::Running] {
+        let error = layer
+            .notify_terminal(&plan.agent_id, status, None)
+            .await
+            .expect_err("only terminal statuses may be notified");
+        assert_eq!(error.code(), "internal");
+    }
+
+    // 被拒绝的调用不改台账：记录仍是 Pending，也没有终态时间。
+    let stored = layer.get_result(&plan.agent_id).await.expect("a result");
+    assert_eq!(stored.status, SubagentStatus::Pending);
+    assert!(stored.terminal_at.is_none());
+}
+
+#[tokio::test]
+async fn the_first_terminal_notification_wins() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Completed, Some("ok"))
+        .await
+        .expect("the first terminal notification is stored");
+    let first = layer.gate.record(&plan.agent_id).expect("a record");
+
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Failed, Some("boom"))
+        .await
+        .expect("a repeated notification is a no-op, not an error");
+    let second = layer.get_result(&plan.agent_id).await.expect("a result");
+    let after = layer.gate.record(&plan.agent_id).expect("a record");
+
+    assert_eq!(second.status, SubagentStatus::Completed);
+    assert_eq!(second.summary.as_deref(), Some("ok"));
+    assert_eq!(after.updated_at, first.updated_at);
+    assert_eq!(after.terminal_at, first.terminal_at);
+}
+
+#[tokio::test]
+async fn a_long_summary_is_stored_truncated_keeping_the_tail() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    let long = format!("{}{}", "x".repeat(RESULT_MAX_CHARS), "TAIL");
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Completed, Some(&long))
+        .await
+        .expect("a long summary is stored truncated");
+
+    let stored = layer
+        .get_result(&plan.agent_id)
+        .await
+        .expect("a result")
+        .summary
+        .expect("a summary");
+    assert!(stored.ends_with("TAIL"));
+    assert_eq!(stored.chars().count(), RESULT_MAX_CHARS);
+    assert!(stored.starts_with('…'));
+}
+
+#[tokio::test]
+async fn a_terminal_record_keeps_its_error_type() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    // 台账里的失败类型由协调器写入（executor/coordinator 从上游错误码翻译）；结果层只透传。
+    let mut record = layer.gate.record(&plan.agent_id).expect("a record");
+    record.error_type = Some("rate_limit".to_owned());
+    layer
+        .gate
+        .upsert_record(&record.plan.parent_session_id.clone(), record);
+
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Failed, None)
+        .await
+        .expect("a failure is stored");
+
+    let stored = layer.get_result(&plan.agent_id).await.expect("a result");
+    assert_eq!(stored.status, SubagentStatus::Failed);
+    assert_eq!(stored.error_type.as_deref(), Some("rate_limit"));
+    assert!(stored.summary.is_none());
+}
+
+#[tokio::test]
+async fn waiting_on_an_unknown_agent_is_agent_not_found() {
+    let layer = layer();
+
+    let error = layer
+        .wait_many(&[AgentId::from("ghost")], Some(Duration::ZERO))
+        .await
+        .expect_err("waiting on an unregistered agent is a caller bug");
+    assert_eq!(error.code(), "agent_not_found");
+}
+
+#[tokio::test]
+async fn waiting_on_no_agents_returns_immediately() {
+    let layer = layer();
+
+    let results = layer
+        .wait_many(&[], Some(Duration::from_secs(5)))
+        .await
+        .expect("an empty wait is a no-op");
+    assert!(results.is_empty());
+}
+
+#[tokio::test]
+async fn waiting_returns_early_when_every_record_is_terminal() {
+    let layer = layer();
+    let first = plan("agent-1", "parent");
+    let second = plan("agent-2", "parent");
+    for plan in [&first, &second] {
+        layer.register(plan.clone()).await.expect("a record");
+        layer
+            .notify_terminal(&plan.agent_id, SubagentStatus::Completed, Some("ok"))
+            .await
+            .expect("a terminal notification");
+    }
+
+    let started = Instant::now();
+    let results = layer
+        .wait_many(
+            &[first.agent_id.clone(), second.agent_id.clone()],
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("both are terminal");
+
+    assert_eq!(results.len(), 2);
+    // 早返回路径只取一次快照、不进入轮询；因此这里不断言精确耗时（那会随机器负载抖动），
+    // 只排除“已经睡过好几轮”的情况。
+    assert!(
+        started.elapsed() < Duration::from_millis(200),
+        "an already-terminal batch returns without several polls"
+    );
+}
+
+#[tokio::test]
+async fn waiting_returns_the_current_snapshots_on_timeout() {
+    let layer = layer();
+    let completed = plan("agent-1", "parent");
+    let pending = plan("agent-2", "parent");
+    for plan in [&completed, &pending] {
+        layer.register(plan.clone()).await.expect("a record");
+    }
+    layer
+        .notify_terminal(&completed.agent_id, SubagentStatus::Completed, Some("ok"))
+        .await
+        .expect("a terminal notification");
+
+    let started = Instant::now();
+    let results = layer
+        .wait_many(
+            &[completed.agent_id.clone(), pending.agent_id.clone()],
+            Some(Duration::from_millis(60)),
+        )
+        .await
+        .expect("a timeout is not an error");
+
+    // 超时返回当前快照：调用方自己决定继续等还是放弃，本层不把“还没好”报成失败。
+    assert_eq!(results.len(), 2);
+    assert_eq!(results[0].status, SubagentStatus::Completed);
+    assert_eq!(results[1].status, SubagentStatus::Pending);
+    assert!(results[1].terminal_at.is_none());
+    assert!(started.elapsed() >= Duration::from_millis(50));
+}
+
+#[tokio::test]
+async fn waiting_observes_a_terminal_that_arrives_while_polling() {
+    let layer = Arc::new(layer());
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    let notifier = Arc::clone(&layer);
+    let agent_id = plan.agent_id.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        notifier
+            .notify_terminal(&agent_id, SubagentStatus::Completed, Some("late"))
+            .await
+            .expect("a terminal notification");
+    });
+
+    let results = layer
+        .wait_many(
+            std::slice::from_ref(&plan.agent_id),
+            Some(Duration::from_secs(5)),
+        )
+        .await
+        .expect("the late terminal is observed");
+    assert_eq!(results.len(), 1);
+    assert_eq!(results[0].status, SubagentStatus::Completed);
+    assert_eq!(results[0].summary.as_deref(), Some("late"));
+}
+
+#[tokio::test]
+async fn listing_only_returns_the_asked_parent_session_in_creation_order() {
+    let layer = layer();
+    let first = plan("agent-a", "parent-a");
+    let other = plan("agent-z", "parent-b");
+    let second = plan("agent-b", "parent-a");
+    layer.register(first.clone()).await.expect("a record");
+    layer.register(other.clone()).await.expect("a record");
+    layer.register(second.clone()).await.expect("a record");
+
+    let listed = layer
+        .list(&SessionId::from("parent-a"))
+        .await
+        .expect("a list");
+
+    let ids: Vec<AgentId> = listed.iter().map(|task| task.agent_id.clone()).collect();
+    assert_eq!(
+        ids,
+        vec![first.agent_id.clone(), second.agent_id.clone()],
+        "only the asked parent's records, in creation order"
+    );
+    assert!(
+        listed
+            .windows(2)
+            .all(|pair| pair[0].created_at <= pair[1].created_at),
+        "records come back sorted by creation time"
+    );
+    assert!(
+        layer
+            .list(&SessionId::from("parent-unknown"))
+            .await
+            .expect("a list")
+            .is_empty(),
+        "a session with no records lists nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_terminal_status_without_a_timestamp_still_counts_as_terminal() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    // 直接写入 `Completed` 但不带终态时间（协调器或后续任务的写法）：只看时间戳会让这条记录
+    // 被后到的通知改写。
+    let mut record = layer.gate.record(&plan.agent_id).expect("a record");
+    record.status = SubagentStatus::Completed;
+    let parent_session = record.plan.parent_session_id.clone();
+    layer.gate.upsert_record(&parent_session, record);
+
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Failed, Some("boom"))
+        .await
+        .expect("a duplicate notification is a no-op");
+
+    let stored = layer.get_result(&plan.agent_id).await.expect("a result");
+    assert_eq!(stored.status, SubagentStatus::Completed);
+    assert!(stored.terminal_at.is_none());
+    assert!(stored.summary.is_none());
+}
+
+#[tokio::test]
+async fn waiting_returns_early_for_a_terminal_status_without_a_timestamp() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+    let mut record = layer.gate.record(&plan.agent_id).expect("a record");
+    record.status = SubagentStatus::Terminated;
+    let parent_session = record.plan.parent_session_id.clone();
+    layer.gate.upsert_record(&parent_session, record);
+
+    let waited = layer
+        .wait_many(
+            std::slice::from_ref(&plan.agent_id),
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect("a terminal status ends the wait");
+
+    assert_eq!(waited.len(), 1);
+    assert_eq!(waited[0].status, SubagentStatus::Terminated);
+}
+
+#[test]
+fn an_oversized_timeout_saturates_instead_of_waiting_forever() {
+    assert!(deadline_of(None).is_none(), "no timeout means no deadline");
+    assert!(
+        deadline_of(Some(Duration::from_secs(1))).is_some(),
+        "a normal timeout produces a deadline"
+    );
+    assert!(
+        deadline_of(Some(Duration::MAX)).is_some(),
+        "an overflowing timeout still produces a deadline"
+    );
+}
+
+#[tokio::test]
+async fn resuming_claims_a_terminal_record_until_it_is_terminal_again() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Failed, Some("boom"))
+        .await
+        .expect("a terminal notification");
+    let mut record = layer.gate.record(&plan.agent_id).expect("a record");
+    record.error_type = Some("rate_limit".to_owned());
+    let parent_session = record.plan.parent_session_id.clone();
+    layer.gate.upsert_record(&parent_session, record);
+
+    layer
+        .begin_resume(&plan.agent_id)
+        .expect("a terminal record can be claimed");
+    let claimed = layer.gate.record(&plan.agent_id).expect("a record");
+    assert_eq!(claimed.status, SubagentStatus::Running);
+    assert!(
+        claimed.terminal_at.is_none(),
+        "the old terminal time is gone"
+    );
+    assert!(claimed.summary.is_none(), "the old summary is gone");
+    assert_eq!(
+        claimed.error_type.as_deref(),
+        Some("rate_limit"),
+        "the failure classification survives the claim"
+    );
+
+    // 第二次续命在占位期间被拒绝：同一身份上不会开出两条运行。
+    let error = layer
+        .begin_resume(&plan.agent_id)
+        .expect_err("a running record cannot be claimed twice");
+    assert_eq!(error.code(), "internal");
+    assert!(
+        error
+            .to_string()
+            .contains("the subagent is already running")
+    );
+
+    // 收场之后可以再次续命。
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Completed, Some("ok"))
+        .await
+        .expect("the claimed run finishes");
+    layer
+        .begin_resume(&plan.agent_id)
+        .expect("a finished record can be claimed again");
+}
+
+#[tokio::test]
+async fn resuming_an_unknown_record_reports_agent_not_found() {
+    let layer = layer();
+
+    let error = layer
+        .begin_resume(&AgentId::from("ghost"))
+        .expect_err("an unregistered agent cannot be claimed");
+    assert_eq!(error.code(), "agent_not_found");
+}
+
+#[tokio::test]
+async fn classifying_clears_or_replaces_the_failure_type() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Failed, Some("boom"))
+        .await
+        .expect("a terminal notification");
+
+    layer
+        .classify(&plan.agent_id, Some("start_failed"))
+        .expect("a record can be classified");
+    let classified = layer.get_result(&plan.agent_id).await.expect("a result");
+    assert_eq!(classified.error_type.as_deref(), Some("start_failed"));
+
+    // 成功收场后必须清空：一次成功的运行不该带着失败类型。
+    layer
+        .classify(&plan.agent_id, None)
+        .expect("a record can be cleared");
+    let cleared = layer.get_result(&plan.agent_id).await.expect("a result");
+    assert!(cleared.error_type.is_none());
+}
+
+/// 协调器新增的三个入口沿用同一条失败约定：没有记录就是 `AgentNotFound`。
+#[tokio::test]
+async fn the_coordinator_entries_report_agent_not_found_for_an_unknown_agent() {
+    let layer = layer();
+    let ghost = AgentId::from("ghost");
+
+    let error = layer.record(&ghost).await.expect_err("no record");
+    assert_eq!(error.code(), "agent_not_found");
+
+    let error = layer
+        .attach_task(&ghost, TaskId::new("task-1"))
+        .await
+        .expect_err("no record");
+    assert_eq!(error.code(), "agent_not_found");
+
+    let error = layer
+        .classify_failure(&ghost, Some("runtime"))
+        .await
+        .expect_err("no record");
+    assert_eq!(error.code(), "agent_not_found");
+}
+
+/// 受理后台任务时记录从 `Pending` 推到 `Running`，并写下任务编号与新的更新时间（裁决 51）。
+#[tokio::test]
+async fn attaching_a_task_moves_a_pending_record_to_running() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+    let pending = layer.record(&plan.agent_id).await.expect("a record");
+    assert_eq!(pending.status, SubagentStatus::Pending);
+    assert!(pending.task_id.is_none());
+
+    layer
+        .attach_task(&plan.agent_id, TaskId::new("task-7"))
+        .await
+        .expect("the task is attached");
+
+    let running = layer.record(&plan.agent_id).await.expect("a record");
+    assert_eq!(
+        running.status,
+        SubagentStatus::Running,
+        "an accepted asynchronous run is running, not pending"
+    );
+    assert_eq!(running.task_id.as_ref().map(TaskId::as_str), Some("task-7"));
+    assert!(
+        running.updated_at >= pending.updated_at,
+        "attaching the task refreshes the update time"
+    );
+
+    // 结果视图与记录同源：查询不会把正在跑的后台子代理报成 `Pending`。
+    let result = layer.get_result(&plan.agent_id).await.expect("a result");
+    assert_eq!(result.status, SubagentStatus::Running);
+    assert_eq!(result.task_id.as_ref().map(TaskId::as_str), Some("task-7"));
+}

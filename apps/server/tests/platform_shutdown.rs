@@ -31,7 +31,7 @@ fn native_exit_signal_publishes_stopped_and_returns_success() {
 
     let directory = tempfile::tempdir().unwrap();
     let status_file = StatusFile::new(directory.path());
-    let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
     command
         .arg("--data-dir")
         .arg(directory.path())

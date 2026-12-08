@@ -22,7 +22,7 @@ class ReleasePublish(unittest.TestCase):
             root = Path(temp)
             dest = root / "dist" / "linux-arm64"
             dest.parent.mkdir()
-            names = ("codeagent", "codeagent-tui", "codeagent-plugin-pack", "codeagent-launcher", "codeagent-updater")
+            names = ("codeagent", "codeagent-plugin-pack", "codeagent-launcher", "codeagent-updater")
             writers = []
             for version in range(12):
                 staging = root / str(version)
@@ -53,6 +53,7 @@ class CiBuildParallel(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         shutil.copytree(ROOT / ".ci", self.root / ".ci")
+        (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 0\n")
         (self.root / "Cargo.toml").write_text('cordis-rs = { git = "https://example.invalid/cordis" }\n')
         scripts = self.root / "scripts"
         scripts.mkdir()
@@ -119,7 +120,7 @@ class CiBuildParallel(unittest.TestCase):
             pass
 
     def assert_release_artifacts(self, platforms=BRANCHES[:-1]):
-        binaries = ("codeagent", "codeagent-tui", "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        binaries = ("codeagent", "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
         for platform in platforms:
             built = (self.root / f"{platform}.binaries").read_text().splitlines()
             self.assertCountEqual(built, binaries)
@@ -144,6 +145,15 @@ class CiBuildParallel(unittest.TestCase):
         self.assertIn("17", (self.root / "report").read_text())
         self.assert_release_artifacts(("windows-x86_64",))
         self.assertFalse(any(self.root.glob("linux-*.pid")))
+
+    def test_typescript_failure_still_publishes_core_and_reports_gate(self):
+        (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 37\n")
+        self.release("windows-x86_64")
+        self.release("gate")
+        self.start(CI_EVENT="merge_request")
+        self.assertEqual(self.job.wait(timeout=10), 37, self.log.read_text())
+        self.assert_release_artifacts(("windows-x86_64",))
+        self.assertIn("CI_REPORT_V2", (self.root / "report").read_text())
 
     def test_mr_windows_failure_stops_gate(self):
         (self.root / "windows-x86_64.fail").touch()

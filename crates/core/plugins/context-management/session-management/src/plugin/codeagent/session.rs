@@ -15,6 +15,7 @@ use std::sync::Arc;
 use crate::codeagent::session::Session;
 use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
+use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
@@ -73,6 +74,8 @@ impl Plugin for SessionPlugin {
         InjectSpec::none()
             .require::<TranscriptService>()
             .require::<SessionMetaService>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsProvider>()
             .optional::<HttpServerService>()
     }
 
@@ -83,7 +86,33 @@ impl Plugin for SessionPlugin {
     ) -> Result<(), Self::ApplyError> {
         let transcript = ctx.service_snapshot::<TranscriptService>()?;
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
-        let session = Session::new(
+        // 设置服务可选：有它时登记本插件拥有的设置项（`showPreCompactMessages` 等），并按
+        // 设置决定 compact 前消息的可见性；缺席时沿用默认值。
+        let settings = match (
+            ctx.service_snapshot::<ConfigSchemaRegistry>(),
+            ctx.service_snapshot::<SettingsProvider>(),
+        ) {
+            (Ok(registry), Ok(provider)) => {
+                crate::codeagent::session::pre_compact::register_fields(&registry).map_err(
+                    |error| {
+                        SessionPluginError::Setup(format!(
+                            "settings schema registration failed: {error:?}"
+                        ))
+                    },
+                )?;
+                Some((*provider).clone())
+            }
+            (
+                Err(cordis_plugin_sdk::ServiceLookupError::Missing { .. }),
+                Err(cordis_plugin_sdk::ServiceLookupError::Missing { .. }),
+            ) => None,
+            _ => {
+                return Err(SessionPluginError::Setup(
+                    "settings registry/provider must be available together".into(),
+                ));
+            }
+        };
+        let mut session = Session::new(
             transcript,
             meta,
             Arc::new(CordisEventSink {
@@ -91,6 +120,9 @@ impl Plugin for SessionPlugin {
             }),
             config.clone(),
         );
+        if let Some(settings) = settings.clone() {
+            session = session.with_settings(settings);
+        }
 
         let sessions = Arc::new(SessionService {
             api: Box::new(session),
@@ -98,7 +130,15 @@ impl Plugin for SessionPlugin {
         // HTTP 服务可选：没有它时插件只提供会话服务。
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
-            session_http::register(&ctx, &registrar, Arc::clone(&sessions))?;
+            session_http::register(&ctx, &registrar, Arc::clone(&sessions), settings)?;
+        } else {
+            // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            tracing::info!(
+                target: LOG_TARGET,
+                plugin_name = SessionService::NAME,
+                error.type = "service_unavailable",
+                "session_http_endpoints_not_registered"
+            );
         }
         ctx.provide(sessions)?;
         Ok(())
