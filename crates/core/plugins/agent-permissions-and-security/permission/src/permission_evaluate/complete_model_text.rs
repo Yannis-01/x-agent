@@ -239,7 +239,7 @@ impl CompleteModelText for ModelServiceTextCompletion {
                                 .resolve_role(
                                     role,
                                     session.as_deref(),
-                                    TurnAdmissionScope::Launcher,
+                                    Some(TurnAdmissionScope::Launcher),
                                 )
                                 .map_err(|error| error)
                         })
