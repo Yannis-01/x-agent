@@ -10,7 +10,7 @@ use model_access_contracts::inference::{
     TransportPreference,
 };
 use model_inference_support::{
-    MAX_REQUEST_BYTES, json_post, missing_body, protocol_failure, tools::WireCall, wire_frames,
+    json_post, missing_body, protocol_failure, tools::WireCall, wire_frames,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -173,9 +173,6 @@ pub(super) fn encode(
         body["reasoning_effort"] = json!(effort.0);
     }
     let bytes = serde_json::to_vec(&body).map_err(|_| ErrorCategory::Internal)?;
-    if bytes.len() > MAX_REQUEST_BYTES {
-        return Err(ErrorCategory::ResourceExhausted.into());
-    }
     Ok(json_post(PATH, bytes.into(), streaming))
 }
 
