@@ -139,8 +139,6 @@ def generate(snapshots):
             # Generator templates rely on ruff to fix imports and format output.
             subprocess.run(
                 [
-                    sys.executable,
-                    "-m",
                     "ruff",
                     "check",
                     "--isolated",
@@ -152,7 +150,7 @@ def generate(snapshots):
                 check=True,
             )
             subprocess.run(
-                [sys.executable, "-m", "ruff", "format", "--isolated", str(output)],
+                ["ruff", "format", "--isolated", str(output)],
                 check=True,
             )
         for version in ("v1", "v2"):

@@ -1,5 +1,5 @@
 [build-system]
-requires = ["hatchling>=1.26,<2", "openapi-python-client==0.26.2"]
+requires = ["hatchling>=1.26,<2", "openapi-python-client==0.26.2", "ruff>=0.2,<0.14"]
 build-backend = "hatchling.build"
 
 [project]
