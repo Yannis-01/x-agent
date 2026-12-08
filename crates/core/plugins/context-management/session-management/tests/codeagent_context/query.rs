@@ -317,8 +317,8 @@ async fn context_endpoint_reports_the_threshold_of_the_response_window() {
 
     assert_eq!(status, 200, "unexpected response: {body}");
     assert_eq!(body["maxTokens"], 1_000_000_i64, "{body}");
-    assert_eq!(body["autoCompactThreshold"], 987_000_i64, "{body}");
-    assert_eq!(body["autoCompactBuffer"], 13_000_i64, "{body}");
+    assert_eq!(body["autoCompactThreshold"], 900_000_i64, "{body}");
+    assert_eq!(body["autoCompactBuffer"], 100_000_i64, "{body}");
     assert_eq!(body["isAutoCompactEnabled"], true, "{body}");
     assert_eq!(body["compact"]["available"], true, "{body}");
 }
@@ -341,4 +341,40 @@ async fn context_endpoint_follows_the_pct_override_env() {
     assert_eq!(status, 200, "unexpected response: {body}");
     assert_eq!(body["maxTokens"], 1_000_000_i64, "{body}");
     assert_eq!(body["autoCompactThreshold"], 500_000_i64, "{body}");
+}
+
+/// `/context` 黑盒：会话对模型选择器不可见时，端点按会话转录里的模型向模型服务查询窗口，
+/// 不落到占位模型和计量服务的兜底窗口上。
+#[tokio::test]
+async fn context_endpoint_reads_the_window_of_the_transcript_model() {
+    let _env = super::env_lock();
+    let routes = support::http::RecordedRoutes::default();
+    let fake = Arc::new(support::FakeSession::new());
+    fake.register(&SessionId::from(SESSION_ID.to_owned()));
+    let (_runtime, _root, _context) = mounted_with_setup(fake, FakePrompt::new("SYS"), {
+        let routes = routes.clone();
+        move |root| async move {
+            root.plugin(support::http::FakeHttpPlugin { routes }, ())
+                .await
+                .unwrap();
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(1, 1, 1, 200_000)),
+                )
+                .await
+                .unwrap();
+            support::window_model::mount_transcript_model(&root, support::window_model::model_a())
+                .await;
+            support::window_model::mount_window_model_by_target(&root, 1_000_000, 4_096).await;
+        }
+    })
+    .await;
+
+    let path = format!("/api/v1/session/{SESSION_ID}/context");
+    let (status, body) = call(&routes, &path).await;
+
+    assert_eq!(status, 200, "unexpected response: {body}");
+    assert_eq!(body["model"], "model-a", "{body}");
+    assert_eq!(body["maxTokens"], 1_000_000_i64, "{body}");
 }

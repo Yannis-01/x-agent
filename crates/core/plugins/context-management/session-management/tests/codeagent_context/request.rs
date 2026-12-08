@@ -97,6 +97,48 @@ async fn get_request_context_on_unknown_session_returns_session_not_found() {
 }
 
 #[tokio::test]
+async fn assembly_phase_limits_follow_the_session_model_when_the_caller_has_none() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    let seen = Arc::new(Mutex::new(None));
+    let setup_seen = Arc::clone(&seen);
+    let (_runtime, _root, context) = mounted_with_setup(
+        fake.clone(),
+        FakePrompt::new("SYS"),
+        move |root| async move {
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(1, 1, 1, 200_000)),
+                )
+                .await
+                .unwrap();
+            support::window_model::mount_transcript_model(&root, support::window_model::model_a())
+                .await;
+            support::window_model::mount_window_model_by_target(&root, 123_456, 4_096).await;
+            root.plugin(StaticAndAssembledPlugin, setup_seen)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    // 调用方还没有解析出模型（空的模型引用）：窗口按会话转录里的模型向模型服务查询。
+    let unnamed = ModelRef {
+        provider_id: String::new(),
+        model_id: String::new(),
+    };
+    handle
+        .get_request_context(&s, None, unnamed, query_source())
+        .await
+        .unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), Some((123_456, 123_456, 4_096)));
+}
+
+#[tokio::test]
 async fn get_request_context_assembles_prompt_messages_and_tools() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
@@ -167,6 +209,50 @@ async fn pre_context_final_appends_additional_attachments() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
     let session_messages = fake.messages_snapshot();
+    // 请求级附件由附件服务序列化：挂一个只提供静态段的附件服务。
+    let (_runtime, root, context) =
+        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
+            root.plugin(StaticAttachmentsPlugin, ()).await.unwrap();
+        })
+        .await;
+    let s = SessionId::from("s");
+    let _hook = subscribe(
+        &root,
+        Listener::<ContextPreContextEvent>::sync(|_, _| {
+            Ok(PreContextDecision {
+                action: DecisionAction::Final,
+                system_message_edits: vec![],
+                additional_attachments: vec![attachment("pre.txt")],
+                tools_override: None,
+            })
+        }),
+    )
+    .await;
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+
+    // 静态段排在最前，会话消息保持原样，hook 追加的附件以用户侧文本消息排在最后。
+    let session_len = session_messages.len();
+    assert_eq!(request.messages.len(), session_len + 2);
+    assert_adapter_attachment_message(&request.messages[0], "static");
+    for (message, original) in request.messages[1..=session_len]
+        .iter()
+        .zip(&session_messages)
+    {
+        assert_adapter_text_message(message, original.role, "t");
+    }
+    assert_adapter_attachment_message(&request.messages[session_len + 1], "pre.txt");
+}
+
+#[tokio::test]
+async fn pre_context_attachments_are_dropped_without_an_attachments_service() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    let original_len = fake.messages_snapshot().len();
     let (_runtime, root, context) = mounted(fake.clone()).await;
     let s = SessionId::from("s");
     let _hook = subscribe(
@@ -188,15 +274,9 @@ async fn pre_context_final_appends_additional_attachments() {
         .await
         .unwrap();
 
-    // 会话消息保持原样并排在前面，附件消息追加在其后。
-    assert_eq!(request.messages.len(), session_messages.len() + 1);
-    for (message, original) in request.messages[..session_messages.len()]
-        .iter()
-        .zip(&session_messages)
-    {
-        assert_adapter_text_message(message, original.role, "t");
-    }
-    assert_adapter_attachment_message(&request.messages[session_messages.len()], "pre.txt");
+    // 没有附件服务就没有序列化方：hook 追加的附件直接丢弃，会话消息不受影响。
+    assert_eq!(request.messages.len(), original_len);
+    assert_adapter_text_message(&request.messages[0], MessageRole::User, "t");
 }
 
 #[tokio::test]
@@ -286,7 +366,12 @@ async fn post_context_final_appends_attachment_message() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
     let original_len = fake.messages_snapshot().len();
-    let (_runtime, root, context) = mounted(fake.clone()).await;
+    // 请求级附件由附件服务序列化：挂一个只提供静态段的附件服务。
+    let (_runtime, root, context) =
+        mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
+            root.plugin(StaticAttachmentsPlugin, ()).await.unwrap();
+        })
+        .await;
     let s = SessionId::from("s");
     let _hook = subscribe(
         &root,
@@ -307,8 +392,11 @@ async fn post_context_final_appends_attachment_message() {
         .await
         .unwrap();
 
-    assert_eq!(request.messages.len(), original_len + 1);
-    assert_adapter_attachment_message(&request.messages[original_len], "a.txt");
+    // 静态段排在最前，会话消息保持原样，hook 追加的附件以用户侧文本消息排在最后。
+    assert_eq!(request.messages.len(), original_len + 2);
+    assert_adapter_attachment_message(&request.messages[0], "static");
+    assert_adapter_text_message(&request.messages[1], MessageRole::User, "t");
+    assert_adapter_attachment_message(&request.messages[original_len + 1], "a.txt");
 }
 
 #[tokio::test]
@@ -340,6 +428,7 @@ async fn attachment_with_non_string_content_is_skipped() {
         .await
         .unwrap();
 
+    // 没有附件服务就没有序列化方：非字符串附件直接丢弃。
     assert_eq!(request.messages.len(), original_len);
 }
 
@@ -424,7 +513,7 @@ async fn get_request_context_uses_tool_catalog() {
 }
 
 #[tokio::test]
-async fn attachment_with_non_string_content_is_serialized_by_registry() {
+async fn attachment_serialized_without_text_is_dropped() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
     let original_len = fake.messages_snapshot().len();
@@ -456,16 +545,12 @@ async fn attachment_with_non_string_content_is_serialized_by_registry() {
         .await
         .unwrap();
 
-    // 非字符串负载经注册表序列化，不再因为不是 String 被丢弃。
-    assert_eq!(request.messages.len(), original_len + 1);
-    assert_eq!(
-        attachment_payload(&request.messages[original_len])["serialized"],
-        42_u64
-    );
+    // 注册表把非字符串负载序列化成没有正文的附件块：没有可以发给模型的文本，不进入请求。
+    assert_eq!(request.messages.len(), original_len);
 }
 
 #[tokio::test]
-async fn string_attachment_falls_back_when_registry_declines() {
+async fn string_attachment_is_dropped_when_the_registry_declines() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
     let original_len = fake.messages_snapshot().len();
@@ -491,9 +576,8 @@ async fn string_attachment_falls_back_when_registry_declines() {
         .await
         .unwrap();
 
-    // 注册表回报 SerializationFailed 时退回字符串兜底。
-    assert_eq!(request.messages.len(), original_len + 1);
-    assert_adapter_attachment_message(&request.messages[original_len], "fallback.txt");
+    // 注册表回报无法序列化：直接丢弃该附件，本地不再退回字符串兜底。
+    assert_eq!(request.messages.len(), original_len);
 }
 
 #[tokio::test]
@@ -571,4 +655,116 @@ async fn request_context_reassembles_blocks_of_one_model_reply() {
     }
     assert!(matches!(later.role, Role::Assistant));
     assert_eq!(fake.messages_snapshot().len(), 8);
+}
+
+#[tokio::test]
+async fn session_attachment_blocks_reach_the_request_as_user_text() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        attachment_block_message(
+            "date",
+            serde_json::json!({
+                "type": "date_change",
+                "content": "Today's date is now 2026-12-08.",
+            }),
+        ),
+        msg_with_text("m1", MessageRole::User, "hello"),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+
+    // 附件正文作为用户侧文本进入请求；请求里没有模型接入层不接受的扩展块。
+    assert_eq!(request.messages.len(), 2);
+    assert_adapter_attachment_message(&request.messages[0], "Today's date is now 2026-12-08.");
+    assert_adapter_text_message(&request.messages[1], MessageRole::User, "hello");
+    assert!(request.messages.iter().all(|message| {
+        !matches!(
+            &message.content,
+            MessageContent::Blocks(blocks) if blocks
+                .iter()
+                .any(|block| matches!(block, ContentBlock::Extension { .. }))
+        )
+    }));
+}
+
+#[tokio::test]
+async fn session_attachment_block_without_text_is_dropped() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        attachment_block_message("file", serde_json::json!({"name": "a.bin"})),
+        msg_with_text("m1", MessageRole::User, "hello"),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+
+    // 附件块没有正文：该块丢弃，只剩这条附件块的消息随之整条丢弃。
+    assert_eq!(request.messages.len(), 1);
+    assert_adapter_text_message(&request.messages[0], MessageRole::User, "hello");
+}
+
+#[tokio::test]
+async fn session_attachment_block_with_empty_text_is_dropped() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![
+        attachment_block_message("empty", serde_json::json!({"content": ""})),
+        msg_with_text("m1", MessageRole::User, "hello"),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+
+    // 正文为空的附件对模型不可见，不生成空的文本消息。
+    assert_eq!(request.messages.len(), 1);
+    assert_adapter_text_message(&request.messages[0], MessageRole::User, "hello");
+}
+
+#[tokio::test]
+async fn image_document_and_extension_blocks_are_dropped() {
+    let fake = Arc::new(support::FakeSession::new());
+    let mut mixed = msg_with_text("m1", MessageRole::User, "hello");
+    mixed
+        .content
+        .push(MessageBlock::Image(serde_json::json!({"source": "a"})));
+    fake.set_messages(vec![
+        mixed,
+        block_message(
+            "doc",
+            MessageRole::User,
+            MessageBlock::Document(serde_json::json!({"title": "d"})),
+        ),
+        block_message(
+            "ext",
+            MessageRole::User,
+            MessageBlock::Extension(serde_json::json!({"x": 1})),
+        ),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+
+    // 图片、文档与扩展块没有可以发给模型的文本：只保留文本块，只含这些块的消息整条丢弃。
+    assert_eq!(request.messages.len(), 1);
+    assert_adapter_text_message(&request.messages[0], MessageRole::User, "hello");
 }

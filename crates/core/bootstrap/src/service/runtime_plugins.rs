@@ -409,7 +409,7 @@ pub(super) async fn mount_permissions(
     Ok(())
 }
 
-/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt/attachments/context。
+/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt -> token-meter -> attachments -> context。
 pub(super) async fn mount_context(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -465,15 +465,17 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
         .await?;
+    // 计量服务先于附件插件发布：附件插件把它声明为可选依赖，晚发布会让框架重启附件插件，
+    // 下面留给宿主的句柄随之指向不再服务的旧实例。
+    runtime
+        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
+        .await?;
     let attachments = runtime
         .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
         .await?;
     // 保留附件服务的句柄：上下文注入把可用资产清单登记为它的静态附件段，
     // 联调和测试需要通过它确认清单确实进入了每次请求。
     state.bind_context_attachments(attachments);
-    runtime
-        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
-        .await?;
     runtime
         .mount_service::<_, ContextService>(ContextPlugin, ())
         .await?;
@@ -733,3 +735,7 @@ fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
         tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/runtime_plugins/tests.rs"]
+mod tests;

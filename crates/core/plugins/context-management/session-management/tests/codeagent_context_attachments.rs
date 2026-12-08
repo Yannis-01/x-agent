@@ -491,5 +491,7 @@ mod collection;
 mod injection;
 #[path = "codeagent_context_attachments/lifecycle.rs"]
 mod lifecycle;
+#[path = "codeagent_context_attachments/plugin_wiring.rs"]
+mod plugin_wiring;
 #[path = "codeagent_context_attachments/static.rs"]
 mod static_cases;
