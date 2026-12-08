@@ -48,6 +48,16 @@ jobs:
         run: bash .ci/build-typescript-sdk.sh
         log: build-typescript-sdk.log
 
+  python-sdk:
+    needs: [prepare]
+    steps:
+      - name: Generate Python SDK bindings and build wheel
+        run: bash .ci/build-python-sdk.sh
+        log: build-python-sdk.log
+      - uses: saveDist
+        with:
+          paths: [clients/agent-client-sdk/python/dist/*.whl]
+
   release:
     needs: [prepare]
     steps:
