@@ -135,7 +135,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
                     selector,
                     ModelRole::Small,
                     Some("switched"),
-                    OWNER
+                    Some(OWNER)
                 ),
                 Ok(alternative.clone())
             );
@@ -144,7 +144,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
                     selector,
                     ModelRole::Small,
                     Some("switched"),
-                    TurnAdmissionScope::Owner("different-owner"),
+                    Some(TurnAdmissionScope::Owner("different-owner")),
                 ),
                 Err(ModelSelectionError::SessionNotFound)
             );

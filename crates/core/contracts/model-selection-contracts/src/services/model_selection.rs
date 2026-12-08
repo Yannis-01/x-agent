@@ -20,7 +20,7 @@ impl ModelSelector {
         role: ModelRole,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.0
-            .resolve_role(role, Some(session_id), TurnAdmissionScope::Launcher)
+            .resolve_role(role, Some(session_id), Some(TurnAdmissionScope::Launcher))
     }
 }
 
@@ -58,7 +58,7 @@ impl ModelSelectionBackend for ModelSelector {
         &self,
         role: ModelRole,
         session_id: Option<&str>,
-        scope: TurnAdmissionScope<'_>,
+        scope: Option<TurnAdmissionScope<'_>>,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.0.resolve_role(role, session_id, scope)
     }
