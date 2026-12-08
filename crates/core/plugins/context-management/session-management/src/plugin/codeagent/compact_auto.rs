@@ -11,6 +11,7 @@ use std::convert::Infallible;
 use std::sync::Arc;
 
 use agent_runtime_contracts::services::execution_and_scheduling::LoopStageEvent;
+use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::service::SessionClosedEvent;
@@ -24,12 +25,19 @@ use cordis_plugin_sdk::{
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_auto::{AutoCompactConfig, CompactAuto};
+use crate::codeagent::session::pre_compact::register_fields;
 
 /// 挂载失败原因：服务发布或事件订阅被拒。
 #[derive(Debug, thiserror::Error)]
 pub enum CompactAutoPluginError {
     #[error("cannot publish or subscribe")]
     Resource(#[from] ResourceError),
+    #[error("settings schema registration failed: {0:?}")]
+    SettingsRegistration(
+        #[from] configuration_and_feature_flags_contracts::settings::SettingsError,
+    ),
+    #[error("settings registry/provider must be available together")]
+    SettingsIncomplete,
 }
 
 /// 挂载自动压缩触发插件的 Cordis 插件。
@@ -50,12 +58,15 @@ impl Plugin for CompactAutoPlugin {
     }
 
     fn inject(&self, _config: &Self::Input) -> InjectSpec {
-        // 触发阈值需要计量服务，触发入口在 compact 服务上。
+        // 触发阈值需要计量服务，触发入口在 compact 服务上；用户设置（自动压缩开关与
+        // 阈值比例）每轮判定时读取，设置服务晚于本插件发布时框架会重启本插件。
         InjectSpec::none()
             .require::<ContextTokenMeterService>()
             .require::<CompactService>()
             .optional::<SessionService>()
             .optional::<LlmRuntimeService>()
+            .optional::<ConfigSchemaRegistry>()
+            .optional::<SettingsProvider>()
     }
 
     async fn apply(
@@ -63,7 +74,23 @@ impl Plugin for CompactAutoPlugin {
         context: PluginRunContext,
         config: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        let auto = CompactAuto::new(context.clone(), config.clone());
+        // 设置服务可选：有它时登记本插件拥有的设置项（`autoCompactEnabled` / `autoCompactThrd`）
+        // 并在每轮判定时读取；缺席时按进程级配置工作。
+        let settings = match (
+            context.service_snapshot::<ConfigSchemaRegistry>(),
+            context.service_snapshot::<SettingsProvider>(),
+        ) {
+            (Ok(registry), Ok(provider)) => {
+                register_fields(&registry)?;
+                Some((*provider).clone())
+            }
+            (
+                Err(cordis_plugin_sdk::ServiceLookupError::Missing { .. }),
+                Err(cordis_plugin_sdk::ServiceLookupError::Missing { .. }),
+            ) => None,
+            _ => return Err(CompactAutoPluginError::SettingsIncomplete),
+        };
+        let auto = CompactAuto::new(context.clone(), config.clone(), settings);
         context.on(Listener::<LoopStageEvent>::observer({
             let auto = auto.clone();
             move |_, payload| {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::codeagent::compact_auto::config::{
-    AutoCompactConfig, MAX_CONSECUTIVE_FAILURES, should_auto_compact, token_warning_state,
+    AutoCompactConfig, MAX_CONSECUTIVE_FAILURES, UserAutoCompactSettings, should_auto_compact,
+    token_warning_state,
 };
 use crate::codeagent::compact_auto::state::AutoCompactTrackingState;
 use context_management_contracts::pending_deps::QuerySource;
@@ -9,6 +10,7 @@ fn config() -> AutoCompactConfig {
     AutoCompactConfig {
         auto_enabled: true,
         disabled: false,
+        auto_compact_thrd: None,
         pct_override: None,
         window_override: None,
         blocking_limit_override: None,
@@ -16,12 +18,12 @@ fn config() -> AutoCompactConfig {
 }
 
 #[test]
-fn thresholds_subtract_the_documented_buffers_from_the_context_window() {
+fn thresholds_default_to_ninety_percent_of_the_context_window() {
     let thresholds = config().thresholds(200_000);
 
-    assert_eq!(thresholds.auto_compact, 187_000);
-    assert_eq!(thresholds.warning, 167_000);
-    assert_eq!(thresholds.error, 167_000);
+    assert_eq!(thresholds.auto_compact, 180_000);
+    assert_eq!(thresholds.warning, 160_000);
+    assert_eq!(thresholds.error, 160_000);
     assert_eq!(thresholds.blocking_limit, 197_000);
 }
 
@@ -45,7 +47,84 @@ fn percentage_override_can_only_lower_the_threshold() {
     assert_eq!(options.thresholds(200_000).auto_compact, 100_000);
 
     options.pct_override = Some(99);
-    assert_eq!(options.thresholds(200_000).auto_compact, 187_000);
+    assert_eq!(options.thresholds(200_000).auto_compact, 180_000);
+}
+
+#[test]
+fn percentage_override_is_clamped_to_the_documented_floor() {
+    let mut options = config();
+    options.pct_override = Some(10);
+
+    // 比例下限 50%：覆写得再低也只降到窗口的一半。
+    assert_eq!(options.thresholds(200_000).auto_compact, 100_000);
+}
+
+#[test]
+fn configured_threshold_ratio_takes_priority_and_is_clamped() {
+    let mut options = config();
+    options.auto_compact_thrd = Some(0.65);
+    assert_eq!(options.thresholds(200_000).auto_compact, 130_000);
+
+    // 超出 [0.5, 0.95] 的比例夹到边界。
+    options.auto_compact_thrd = Some(0.3);
+    assert_eq!(options.thresholds(200_000).auto_compact, 100_000);
+    options.auto_compact_thrd = Some(1.0);
+    assert_eq!(options.thresholds(200_000).auto_compact, 190_000);
+}
+
+#[test]
+fn user_settings_are_read_from_the_global_settings_document() {
+    let configured = UserAutoCompactSettings::from_value(&serde_json::json!({
+        "autoCompactEnabled": false,
+        "autoCompactThrd": 0.65,
+    }));
+    assert_eq!(configured.enabled, Some(false));
+    assert_eq!(configured.threshold_ratio, Some(0.65));
+
+    let missing = UserAutoCompactSettings::from_value(&serde_json::json!({ "theme": "dark" }));
+    assert_eq!(
+        missing,
+        UserAutoCompactSettings {
+            enabled: None,
+            threshold_ratio: None,
+        }
+    );
+
+    // 无效的比例（非数字、不在 (0, 1] 内）按未配置处理，落到构建期比例。
+    for invalid in [
+        serde_json::json!("0.65"),
+        serde_json::json!(0_i64),
+        serde_json::json!(1.5_f64),
+        serde_json::json!(null),
+    ] {
+        let view = serde_json::json!({ "autoCompactThrd": invalid });
+        assert_eq!(
+            UserAutoCompactSettings::from_value(&view).threshold_ratio,
+            None,
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn user_settings_take_priority_over_the_process_level_config() {
+    let mut options = config();
+    options.auto_compact_thrd = Some(0.8);
+
+    let overlaid = options.clone().with_user(UserAutoCompactSettings {
+        enabled: Some(true),
+        threshold_ratio: Some(0.65),
+    });
+    assert!(overlaid.auto_enabled);
+    assert_eq!(overlaid.thresholds(200_000).auto_compact, 130_000);
+
+    // 用户关闭自动压缩：不再按比例推导，阈值基准切为有效窗口。
+    let disabled = options.with_user(UserAutoCompactSettings {
+        enabled: Some(false),
+        threshold_ratio: None,
+    });
+    assert!(!disabled.auto_enabled);
+    assert_eq!(disabled.thresholds(200_000).auto_compact, 200_000);
 }
 
 #[test]
@@ -56,7 +135,7 @@ fn window_and_blocking_limit_overrides_replace_their_bases() {
 
     let thresholds = options.thresholds(200_000);
 
-    assert_eq!(thresholds.auto_compact, 87_000);
+    assert_eq!(thresholds.auto_compact, 90_000);
     assert_eq!(thresholds.blocking_limit, 50_000);
 }
 
@@ -83,13 +162,13 @@ fn warning_state_marks_each_level_independently() {
     assert_eq!(normal.percent_left, 50);
     assert!(!normal.is_above_warning_threshold);
 
-    let warning = token_warning_state(170_000, 200_000, true, thresholds);
-    assert_eq!(warning.percent_left, 15);
+    let warning = token_warning_state(165_000, 200_000, true, thresholds);
+    assert_eq!(warning.percent_left, 17);
     assert!(warning.is_above_warning_threshold);
     assert!(warning.is_above_error_threshold);
     assert!(!warning.is_above_auto_compact_threshold);
 
-    let auto = token_warning_state(190_000, 200_000, true, thresholds);
+    let auto = token_warning_state(185_000, 200_000, true, thresholds);
     assert!(auto.is_above_auto_compact_threshold);
     assert!(!auto.is_at_blocking_limit);
 
@@ -114,8 +193,8 @@ fn auto_compact_flag_is_required_for_the_auto_level() {
 fn trigger_requires_enabled_auto_compaction_and_the_threshold() {
     let thresholds = config().thresholds(200_000);
 
-    assert!(!should_auto_compact(186_999, true, thresholds));
-    assert!(should_auto_compact(187_000, true, thresholds));
+    assert!(!should_auto_compact(179_999, true, thresholds));
+    assert!(should_auto_compact(180_000, true, thresholds));
     assert!(!should_auto_compact(190_000, false, thresholds));
 }
 
