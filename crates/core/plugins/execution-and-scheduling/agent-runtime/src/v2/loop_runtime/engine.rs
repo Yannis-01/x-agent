@@ -142,7 +142,7 @@ impl LoopEngine {
                 )
                 .await
             {
-                Ok(payload) => ctx.payload = payload,
+                Ok(payload) => ctx.adopt_payload(payload),
                 Err(error) => self.record_hook_error(ctx, stage, error.to_string()),
             }
         }

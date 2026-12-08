@@ -310,7 +310,6 @@ impl ModelSelectionBackend for Selection {
         scope: Option<TurnAdmissionScope<'_>>,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.require_active()?;
-        // 省略授权范围只对可信的进程内调用者有意义，按启动器范围处理。
         let scope = scope.unwrap_or(TurnAdmissionScope::Launcher);
         let (routes, stored) = match (session_id, scope) {
             (Some(session), _) => (

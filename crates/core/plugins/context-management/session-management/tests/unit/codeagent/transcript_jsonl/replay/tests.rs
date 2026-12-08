@@ -527,3 +527,82 @@ fn unparsable_op_is_skipped_with_a_diagnostic() {
     assert_eq!(ids(&replayed), ["msg-1"]);
     assert_eq!(replayed.diagnostics.len(), 1);
 }
+
+// ---------- fork 片段：从压缩边界开始 ----------
+
+#[test]
+fn fork_tail_starts_at_the_compact_boundary_and_keeps_the_summary() {
+    // [u1 u2] 被压缩成 [边界, 摘要]；边界之后还有一条消息。
+    let boundary_and_summary = vec![
+        message("b1", "boundary-1", "system"),
+        message("s1", "summary-1", "user"),
+    ];
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        content(2, "u2", "msg-2", "user"),
+        op(
+            3,
+            "compact",
+            json!({
+                "from": "u1",
+                "to": "u2",
+                "with": boundary_and_summary,
+            }),
+        ),
+        content(4, "u3", "msg-3", "user"),
+    ];
+    let tail = fork_tail_from_compact(&records);
+    let uuids: Vec<&str> = tail
+        .iter()
+        .filter_map(|record| record.entry.get("uuid").and_then(Value::as_str))
+        .collect();
+    assert_eq!(
+        uuids,
+        ["op-3", "u3"],
+        "边界 op 原样保留（边界与摘要内联在 with 里），压缩前的记录被丢掉，边界之后的记录原样保留"
+    );
+    let head = &tail[0].entry;
+    let op = head.get("op").expect("首条记录是 compact op");
+    assert_eq!(
+        op.get("with").and_then(Value::as_array).map(Vec::as_slice),
+        Some(boundary_and_summary.as_slice()),
+        "边界与摘要仍内联在 op 里"
+    );
+    assert!(
+        op.get("from").is_none() && op.get("to").is_none(),
+        "源会话的区间端点不带进新转录"
+    );
+    assert_eq!(
+        tail.iter()
+            .map(|record| record.revision)
+            .collect::<Vec<_>>(),
+        [3, 4],
+        "边界 op 与边界之后的记录沿用源会话修订号"
+    );
+
+    // 复制出来的片段自洽：文件首条 op 按「只追加」重放，得到「边界 + 摘要 + 之后的消息」。
+    // 生产读取路径默认 `keep_pre_compact = true`（`showPreCompactMessages` 默认打开）。
+    let mut spliced = vec![header()];
+    spliced.extend(tail);
+    let replayed = replay(
+        &spliced,
+        &ReplayOptions {
+            keep_pre_compact: true,
+            ..ReplayOptions::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(ids(&replayed), ["boundary-1", "summary-1", "msg-3"]);
+    assert!(
+        replayed.diagnostics.is_empty(),
+        "不再有「区间端点不在视图里」的诊断"
+    );
+}
+
+#[test]
+fn fork_tail_without_a_compact_boundary_is_the_whole_transcript() {
+    let records = vec![header(), content(1, "u1", "msg-1", "user")];
+    let tail = fork_tail_from_compact(&records);
+    assert_eq!(tail.len(), records.len(), "没有压缩时原样返回");
+}

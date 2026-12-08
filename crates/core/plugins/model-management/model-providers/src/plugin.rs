@@ -11,6 +11,7 @@ use core_contracts::{
     KernelModelProvider, KernelModelRequest, ModelAdapter, ModelAdapterIdentity, ModelChunk,
     ModelChunkStream, ModelFailure, ModelRef, ModelReply, TextOperation, TextProviderIdentity,
 };
+use futures_util::{StreamExt, stream};
 use http::HeaderValue;
 use std::{convert::Infallible, sync::Arc};
 
@@ -110,12 +111,15 @@ impl ModelAdapter for LoopbackModelService {
         request: KernelModelRequest<'a>,
         context: CallContext,
     ) -> ModelChunkStream<'a> {
-        if let Err(error) = require_active(&self.generation) {
-            return Box::pin(futures_util::stream::once(async move {
-                ModelChunk::Finish(Err(error.into()))
-            }));
-        }
-        self.provider.stream_chunks(request, context)
+        let start = stream::once(async move {
+            // A direct adapter caller can retain the stream before polling it.
+            if let Err(error) = require_active(&self.generation) {
+                return Box::pin(stream::iter([ModelChunk::Finish(Err(error.into()))]))
+                    as ModelChunkStream<'a>;
+            }
+            self.provider.stream_chunks(request, context)
+        });
+        Box::pin(start.flatten())
     }
 }
 

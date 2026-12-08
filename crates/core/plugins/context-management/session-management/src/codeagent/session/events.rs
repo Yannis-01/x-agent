@@ -15,8 +15,10 @@ use context_management_contracts::session::session_revert::events::MessageRemove
 pub trait SessionEventSink: Send + Sync {
     /// 新会话登记完成后发布 `session/created`。
     ///
-    /// **仅新建**：恢复（open/resume/fork 回读）不发布本事件，恢复侧的订阅方由
+    /// **仅新建**：恢复（open/resume）不发布本事件，恢复侧的订阅方由
     /// [`Self::state_restored`] 驱动；否则元数据初值 hook 会在每次恢复时重跑。
+    ///
+    /// fork 分叉出的会话在注册表里也是新会话，因此同样发布一次（顺序是 `state-restored` 之后）。
     fn created(&self, payload: SessionCreatedPayload);
     /// 转录恢复后、SessionStart hook 之前发布 `session/state-restored`。
     fn state_restored(&self, payload: SessionStateRestoredPayload);

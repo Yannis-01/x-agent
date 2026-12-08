@@ -86,11 +86,12 @@ async fn probe_uses_real_prepared_route_but_sends_once_and_checks_authorization(
     )
     .unwrap();
     let (default, providers) = settings
-        .prepare_models(
-            |_, _, _| Ok(Arc::new(FakeUpstream(count.clone()))),
+        .prepare_models_with_request_options(
+            |_, _, _, _| Ok(Arc::new(FakeUpstream(count.clone()))),
             |_| panic!("probe fixture uses a plaintext credential"),
             false,
             false,
+            |profile| profile == "openai-chat",
         )
         .unwrap()
         .unwrap();

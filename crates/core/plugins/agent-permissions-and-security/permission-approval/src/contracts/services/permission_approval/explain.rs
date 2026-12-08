@@ -1,5 +1,5 @@
 //! 审批风险解释的 Cordis 服务。
-use crate::contracts::permission_approval::{ExplainPermission, PermissionExplanation};
+use crate::contracts::permission_approval::{ExplainPermission, PermissionExplainOutcome};
 use codeagent_plugin_permission::contracts::permission::PermissionFuture;
 use cordis_plugin_sdk::Service;
 use std::sync::Arc;
@@ -12,14 +12,16 @@ impl ExplainPermissionService {
         Self(backend)
     }
 }
+
 impl Service for ExplainPermissionService {
     const NAME: &'static str = "codeagent.permission.explain";
 }
+
 impl ExplainPermission for ExplainPermissionService {
     fn explain_permission<'a>(
         &'a self,
         request_id: &'a str,
-    ) -> PermissionFuture<'a, Option<PermissionExplanation>> {
+    ) -> PermissionFuture<'a, PermissionExplainOutcome> {
         self.0.explain_permission(request_id)
     }
 }

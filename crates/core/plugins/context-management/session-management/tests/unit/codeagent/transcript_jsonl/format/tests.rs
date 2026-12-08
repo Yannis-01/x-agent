@@ -390,3 +390,36 @@ fn encode_line_serializes_non_objects_as_is() {
         assert_eq!(encode_line(&value), expected);
     }
 }
+
+#[test]
+fn branch_pointer_line_is_a_first_class_record() {
+    // 分支基线指针是 v2 的合法行：分类、载荷解析与落盘编码各走一条路径。
+    let value = branch_entry("11111111-1111-4111-8111-111111111111", 7);
+    assert_eq!(record_kind(&value), Some(RecordKind::Branch));
+    assert_eq!(
+        branch_head(&value),
+        Some(BranchHead {
+            parent_session_id: "11111111-1111-4111-8111-111111111111".to_owned(),
+            parent_revision: 7,
+        })
+    );
+    assert_eq!(
+        String::from_utf8(encode_line(&value)).unwrap(),
+        "{\"type\":\"branch\",\"parentRevision\":7,\"parentSessionId\":\"11111111-1111-4111-8111-111111111111\"}\n"
+    );
+    // 普通条目不是指针；指针缺字段时解析为 None。
+    assert_eq!(branch_head(&json!({"type": "user", "uuid": "u1"})), None);
+    assert_eq!(
+        branch_head(&json!({"type": "branch", "parentSessionId": "x"})),
+        None
+    );
+    // 分类先于契约层：`branch` 不是 EntryType，若漏分类整行会被丢弃。
+    assert!(
+        parse_record(
+            br#"{"type":"branch","parentSessionId":"x","parentRevision":1}"#,
+            5
+        )
+        .is_some(),
+        "分支指针行必须能解析成记录"
+    );
+}

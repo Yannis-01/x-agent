@@ -203,6 +203,16 @@ impl LoopContext {
         }
         !self.blocked()
     }
+    /// 采纳 Waterfall 返回的 payload；其中携带的 prompt 覆盖立即替换本次 Run 的输入。
+    ///
+    /// 覆盖只影响之后的读取：已经写入会话的消息和已经装配的请求不会被改写。覆盖被取走后
+    /// 不再保留，后续 Waterfall 不会再次看到它。
+    pub(super) fn adopt_payload(&mut self, mut payload: LoopPayload) {
+        if let Some(prompt) = payload.prompt.take() {
+            self.input.prompt = prompt;
+        }
+        self.payload = payload;
+    }
     pub(super) fn open_turn(&mut self) {
         self.payload.turn = LoopTurn::default();
         self.current_turn = CurrentTurn {

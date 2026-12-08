@@ -41,7 +41,9 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_llm::Compact
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session::{
+    SessionDirectoryLookup, SessionPlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
@@ -51,9 +53,15 @@ use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
+use codeagent_plugin_task_jobs::plugin::jobs::{
+    TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService, TaskNotification,
+    TaskNotificationProperties, TaskProgress, TaskProgressProperties, TaskStarted,
+    TaskStartedProperties, TaskSubagentIdle, TaskSubagentIdleProperties,
+};
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
+use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
@@ -72,8 +80,9 @@ use mcp_contracts::McpService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
-use std::{io, path::Path, sync::Arc};
+use std::{io, path::Path, sync::Arc, time::Duration};
 use subagent_management_contracts::SubagentCatalogService;
+use task_jobs_contracts::{JobEvent, JobEventType};
 
 mod file_system;
 mod storage;
@@ -283,6 +292,37 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_ask_user_question(question);
+    let jobs_context = runtime.context();
+    let task_jobs = runtime
+        .mount_service::<_, TaskJobsService>(
+            TaskJobsPlugin,
+            TaskJobsPluginConfig {
+                max_running_per_session: 10,
+                output_limit: 5 * 1024 * 1024 * 1024,
+                termination_grace: Duration::from_secs(5),
+                output_root: data_dir.join("task-outputs"),
+                archive_root: data_dir.join("task-archive"),
+                recovery_grace_period: Duration::from_secs(24 * 60 * 60),
+                events: Arc::new(move |event: JobEvent| {
+                    emit_task_event(&jobs_context, &event);
+                }),
+            },
+        )
+        .await?;
+    state.bind_task_jobs(task_jobs.clone());
+    // 任务工具是独立的 L2：只依赖注册表端口，由它自己向工具运行时登记。
+    runtime
+        .mount_service::<_, TaskToolService>(
+            TaskToolPlugin,
+            TaskToolConfig {
+                jobs: task_jobs.registry().clone(),
+                tool_scope: state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            },
+        )
+        .await?;
     let ledger = runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
@@ -330,6 +370,7 @@ pub(super) async fn mount_permissions(
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+    use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
         ExplainPermissionService, PermissionApprovalService,
     };
@@ -356,7 +397,10 @@ pub(super) async fn mount_permissions(
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
         )
         .await?;
-    // 审批插件只有在能读取配置时才发布风险解释服务。
+    // 解释组件自己声明审批、配置和模型依赖；它的重建不影响审批请求。
+    runtime
+        .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
+        .await?;
     let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
     state.bind_permission_explainer(explainer);
@@ -408,6 +452,12 @@ pub(super) async fn mount_context(
         )
         .await?;
     state.bind_session_service(session_service);
+    state.session_directories = Some(
+        runtime
+            .context()
+            .get::<SessionDirectoryLookup>()
+            .map_err(io::Error::other)?,
+    );
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
@@ -600,6 +650,8 @@ pub(super) async fn retire(
         RuntimeApprovalService::NAME,
         // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
         AskUserQuestionService::NAME,
+        TaskJobsService::NAME,
+        TaskToolService::NAME,
         TurnLifecycleService::NAME,
         NotificationService::NAME,
         FeatureFlagSdk::NAME,
@@ -612,4 +664,72 @@ pub(super) async fn retire(
         runtime.unmount(&PluginId::from(name)).await?;
     }
     Ok(())
+}
+
+/// 把注册表事件投影为 `task.*` 领域事件并发布到 Cordis 事件总线。
+fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
+    let payload = &event.properties;
+    let session_id = event.session_id.as_str().to_owned();
+    let parent = event
+        .parent_session_id
+        .as_ref()
+        .map(|id| id.as_str().to_owned());
+    let str_field = |name: &str| {
+        payload
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let result = match event.event_type {
+        JobEventType::Started => context.emit::<TaskStarted>(TaskStartedProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            task_type: str_field("task_type"),
+            workflow_name: str_field("workflow_name"),
+            prompt: str_field("prompt"),
+            run_id: str_field("run_id"),
+            turn_id: str_field("turn_id"),
+            parent_agent_id: None,
+        }),
+        JobEventType::Progress => context.emit::<TaskProgress>(TaskProgressProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            usage: payload.get("usage").cloned(),
+            last_tool_name: str_field("last_tool_name"),
+            summary: str_field("summary"),
+        }),
+        JobEventType::Notification if event.task_id.as_str().is_empty() => context
+            .emit::<TaskSubagentIdle>(TaskSubagentIdleProperties {
+                session_id,
+                parent_session_id: parent,
+                running_subagents: 0.0,
+            }),
+        JobEventType::Notification => {
+            context.emit::<TaskNotification>(TaskNotificationProperties {
+                session_id,
+                task_id: event.task_id.as_str().to_owned(),
+                agent_type: str_field("agent_type"),
+                tool_use_id: str_field("tool_use_id"),
+                status: str_field("status").unwrap_or_default(),
+                output_file: str_field("output_file").unwrap_or_default(),
+                summary: str_field("summary").unwrap_or_default(),
+                usage: payload.get("usage").cloned(),
+                foreground: payload
+                    .get("foreground")
+                    .and_then(serde_json::Value::as_bool),
+                cancelled: payload
+                    .get("cancelled")
+                    .and_then(serde_json::Value::as_bool),
+            })
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+    }
 }

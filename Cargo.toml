@@ -38,6 +38,7 @@ members = [
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
     "crates/core/contracts/agent-runtime-events",
+    "crates/core/plugins/task-jobs",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
     "crates/core/plugins/context-management/memory-management",
@@ -78,6 +79,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-fs-search",
     "crates/core/plugins/tools-and-extensions/tool-shell",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
+    "crates/core/plugins/tools-and-extensions/tool-task",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
@@ -109,6 +111,7 @@ configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac
 identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+task-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

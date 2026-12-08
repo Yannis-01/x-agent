@@ -167,8 +167,7 @@ fn publish_runtime(
     context: &PluginRunContext,
     runtime: ModelRegistry,
 ) -> Result<(), ResourceError> {
-    let runtime =
-        Arc::new(runtime.with_legacy_stream_projector(crate::legacy_stream_projection::project));
+    let runtime = Arc::new(runtime);
     let retired = runtime.clone();
     context.defer_sync("retire model runtime", move || {
         retired.retire();

@@ -207,6 +207,76 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
 }
 
 #[tokio::test]
+async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let project = directory.path().join("unregistered-project");
+    std::fs::create_dir(&project).unwrap();
+    let project_path = project.to_str().unwrap();
+    let query: String = form_urlencoded::byte_serialize(project_path.as_bytes()).collect();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
+
+    let (address, stop, server) = start(directory.path(), upstream_address).await;
+    let (status, session) = request(
+        address,
+        "POST",
+        &format!("/api/v2/session?directory={query}"),
+        Some(json!({"title": "Catalog restore test"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{session}");
+    let session_id = session["id"].as_str().unwrap();
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    let (address, stop, server) = start(directory.path(), upstream_address).await;
+    let catalog_path = format!("/api/v2/config/providers?directory={query}");
+    let (status, before) = request(address, "GET", &catalog_path, None).await;
+    assert_eq!(status, 404, "{before}");
+    assert_eq!(before["detail"], "workspace not found");
+
+    let messages = format!("/api/v2/session/{session_id}/message");
+    let (status, history) = request(address, "GET", &messages, None).await;
+    assert_eq!(status, 200, "{history}");
+
+    let (status, unscoped) = request(address, "GET", "/api/v2/config/providers", None).await;
+    assert_eq!(status, 200, "{unscoped}");
+    let (status, restored) = request(address, "GET", &catalog_path, None).await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored, unscoped);
+
+    let other: String =
+        form_urlencoded::byte_serialize(directory.path().to_str().unwrap().as_bytes()).collect();
+    for path in [
+        format!("/api/v2/config/providers?directory={other}"),
+        format!("{catalog_path}&workspace=missing"),
+        format!("/api/v1/models?directory={query}"),
+    ] {
+        assert_eq!(request(address, "GET", &path, None).await.0, 404, "{path}");
+    }
+
+    let database = directory.path().join("db/codeagent.sqlite");
+    let db = rusqlite::Connection::open(database).unwrap();
+    let workspace_count: i64 = db
+        .query_row("SELECT count(*) FROM workspaces", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(workspace_count, 0);
+    for (id, owner) in [("project-one", "owner-one"), ("project-two", "owner-two")] {
+        db.execute(
+            "INSERT INTO workspaces (workspace_id, owner_id, root_path, policy_snapshot_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'policy', 'now', 'now')",
+            rusqlite::params![id, owner, project_path],
+        )
+        .unwrap();
+    }
+    assert_eq!(request(address, "GET", &catalog_path, None).await.0, 404);
+    drop(db);
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}
+
+#[tokio::test]
 async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
     let directory = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

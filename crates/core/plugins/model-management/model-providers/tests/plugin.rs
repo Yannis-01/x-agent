@@ -5,7 +5,10 @@ use codeagent_plugin_model_providers::{
 };
 use cordis_plugin_sdk::{PreparedPlugin, Runtime};
 use core_contracts::{CallContext, ErrorCategory};
-use core_contracts::{KernelMessage, KernelModelProvider, KernelModelRequest, TextOperation};
+use core_contracts::{
+    KernelMessage, KernelModelProvider, KernelModelRequest, ModelChunk, TextOperation,
+};
+use futures_util::StreamExt;
 use std::{
     io::ErrorKind,
     net::TcpListener,
@@ -47,9 +50,6 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
     assert!(snapshot.pins_dispatch_configuration());
     assert!(snapshot.is_active());
 
-    fiber.dispose().await.unwrap();
-    assert!(context.get::<LoopbackModelService>().is_err());
-    assert!(!snapshot.is_active());
     let messages = [KernelMessage::User("请求".into())];
     let request = || KernelModelRequest {
         messages: &messages,
@@ -62,6 +62,16 @@ async fn online_provider_and_probe_snapshots_reject_network_access_after_retirem
         Instant::now() + Duration::from_secs(5),
         "owner".into(),
     );
+    let mut stream = core_contracts::ModelAdapter::stream(&snapshot, request(), call.clone());
+    fiber.dispose().await.unwrap();
+    assert!(context.get::<LoopbackModelService>().is_err());
+    assert!(!snapshot.is_active());
+    let Some(ModelChunk::Finish(Err(failure))) = stream.next().await else {
+        panic!("expected the pending stream to reject the retired provider");
+    };
+    assert_eq!(failure.category, ErrorCategory::Unavailable);
+    assert!(stream.next().await.is_none());
+
     assert_eq!(
         snapshot.preflight(&request(), &call),
         Err(ErrorCategory::Unavailable)
