@@ -23,7 +23,7 @@ pub use agent_runtime_contracts::execution_and_scheduling::{
 pub use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopContinuationInput, LoopContinuationWaterfall, LoopLifecycleHook, LoopLifecycleStage,
     LoopLifecycleWaterfall, LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent,
-    LoopStageNotification,
+    LoopStageNotification, LoopStatusEvent, LoopStatusNotification,
 };
 pub use context::LoopContext;
 use decision::{TurnCheck, TurnDecision};

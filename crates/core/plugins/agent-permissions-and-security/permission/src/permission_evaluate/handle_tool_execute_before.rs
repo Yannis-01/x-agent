@@ -15,7 +15,12 @@ pub fn tool_call_from_policy(input: &ToolPolicyInput) -> FrozenToolCall {
     let origin = input.origin();
     let session = input.caller().session_id().to_string();
     // 是否只读和目标路径只能来自工具注册时的声明：先清掉模型输入里的同名字段，再填入声明的值。
-    let mut arguments = call.arguments.as_object().cloned().unwrap_or_default();
+    // 权限判断看到的是改写后的入参：PreToolUse 的 rewrite waterfall 先于 before 阶段结束。
+    let mut arguments = input
+        .effective_arguments()
+        .as_object()
+        .cloned()
+        .unwrap_or_default();
     arguments.insert("call_id".into(), json!(call.call_id.as_str()));
     arguments.insert("isReadOnly".into(), json!(input.is_read_only()));
     arguments.remove("resolvedFilePath");

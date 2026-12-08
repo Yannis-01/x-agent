@@ -13,6 +13,7 @@ use mcp_contracts::McpService;
 use std::{convert::Infallible, io, path::Path, sync::Arc};
 use tool_execution_contracts::ToolRuntimeService;
 
+/// MCP 客户端的 Cordis 组件：激活时启动登记表并发布 `codeagent.mcp`。
 pub struct McpPlugin;
 
 impl Plugin for McpPlugin {

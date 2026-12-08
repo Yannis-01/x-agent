@@ -240,7 +240,24 @@ fn tool_schemas(tools: &ToolsContext) -> Vec<ToolSchema> {
 }
 
 pub(crate) fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
-    messages.into_iter().filter_map(adapter_message).collect()
+    let mut messages = messages.into_iter().peekable();
+    let mut request = Vec::new();
+    while let Some(mut message) = messages.next() {
+        // Streamed assistant blocks are stored separately under a shared message ID.
+        // Replay them as one model message so a batch of tool calls stays together.
+        if message.role == MessageRole::Assistant
+            && message.kind == MessageKind::Conversation
+            && !message.id.0.is_empty()
+        {
+            while let Some(next) = messages.next_if(|next| {
+                next.role == message.role && next.kind == message.kind && next.id == message.id
+            }) {
+                message.content.extend(next.content);
+            }
+        }
+        request.extend(adapter_message(message));
+    }
+    request
 }
 
 fn adapter_message(message: Message) -> Option<AdapterMessage> {

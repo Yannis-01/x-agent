@@ -417,3 +417,80 @@ async fn string_attachment_falls_back_when_registry_declines() {
     assert_eq!(request.messages.len(), original_len + 1);
     assert_adapter_attachment_message(&request.messages[original_len], "fallback.txt");
 }
+
+#[tokio::test]
+async fn request_context_reassembles_blocks_of_one_model_reply() {
+    let fake = Arc::new(support::FakeSession::new());
+    let reply_block = |line, block| {
+        let mut message = msg(line, MessageRole::Assistant);
+        message.id = MessageId("model-reply".into());
+        message.content = vec![block];
+        message
+    };
+    let tool_call = |line, id: &str| {
+        reply_block(
+            line,
+            MessageBlock::ToolUse {
+                id: ToolUseId(id.into()),
+                name: "echo".into(),
+                input: serde_json::json!({}),
+            },
+        )
+    };
+    let tool_result = |line, id: &str| {
+        let mut message = msg(line, MessageRole::Tool);
+        message.content = vec![MessageBlock::ToolResult {
+            tool_use_id: ToolUseId(id.into()),
+            content: serde_json::json!("ok"),
+            is_error: false,
+        }];
+        message
+    };
+    fake.set_messages(vec![
+        msg("user", MessageRole::User),
+        reply_block("thinking-line", MessageBlock::Thinking("check".into())),
+        reply_block("text-line", MessageBlock::Text("checking".into())),
+        tool_call("tool-line-0", "call-0"),
+        tool_call("tool-line-1", "call-1"),
+        tool_result("result-line-0", "call-0"),
+        tool_result("result-line-1", "call-1"),
+        msg("later-assistant", MessageRole::Assistant),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let session = SessionId::from("s");
+    let handle = context.api.create_session_context(&session).await.unwrap();
+    let request = handle
+        .get_request_context(&session, None, model(), query_source())
+        .await
+        .unwrap();
+
+    let [user, reply, result_zero, result_one, later] = request.messages.as_slice() else {
+        panic!("expected one assembled reply and two tool results");
+    };
+    assert!(matches!(user.role, Role::User));
+    assert!(matches!(reply.role, Role::Assistant));
+    assert!(matches!(
+        &reply.content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [
+                ContentBlock::Thinking { .. },
+                ContentBlock::Text { .. },
+                ContentBlock::ToolUse { id: first, .. },
+                ContentBlock::ToolUse { id: second, .. },
+            ] if first == "call-0" && second == "call-1"
+        )
+    ));
+    for (result, expected) in [(result_zero, "call-0"), (result_one, "call-1")] {
+        assert!(matches!(result.role, Role::User));
+        assert!(matches!(
+            &result.content,
+            MessageContent::Blocks(blocks) if matches!(
+                blocks.as_slice(), [ContentBlock::ToolResult { tool_use_id, .. }]
+                    if tool_use_id == expected
+            )
+        ));
+    }
+    assert!(matches!(later.role, Role::Assistant));
+    assert_eq!(fake.messages_snapshot().len(), 8);
+}

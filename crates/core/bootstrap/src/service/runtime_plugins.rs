@@ -229,7 +229,12 @@ pub(super) async fn mount(
         Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
     )
     .with_tool_scope(
-        state.tool_runtime.as_ref().expect("tool runtime").authority.root_scope(),
+        state
+            .tool_runtime
+            .as_ref()
+            .expect("tool runtime")
+            .authority
+            .root_scope(),
     );
     let mcp = runtime
         .mount_service::<_, McpService>(McpPlugin, mcp_config)
@@ -518,9 +523,7 @@ pub(super) async fn retire(
     state: &mut ServerState,
 ) -> io::Result<()> {
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
-    runtime
-        .unmount(&PluginId::from(McpService::NAME))
-        .await?;
+    runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
     // 必须先于它们卸载。
     if let Some(assembly) = state.skill_command_assembly.take() {

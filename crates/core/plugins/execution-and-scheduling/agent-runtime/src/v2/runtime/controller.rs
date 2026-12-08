@@ -30,8 +30,7 @@ impl AgentRuntimeController<DefaultLoopFactory> {
         ctx: PluginRunContext,
         tool_authority: Option<Arc<ToolAuthority>>,
     ) -> Result<Self, AgentError> {
-        let mut loop_factory = DefaultLoopFactory::new()
-            .with_plugin_ctx(ctx.clone());
+        let mut loop_factory = DefaultLoopFactory::new().with_plugin_ctx(ctx.clone());
         if let Some(authority) = tool_authority {
             loop_factory = loop_factory.with_tool_authority(authority);
         }
@@ -60,13 +59,19 @@ where
         loop_factory: F,
     ) -> Result<Self, AgentError> {
         validate_runtime_config(&runtime_config)?;
-        Ok(Self {
+        let controller = Self {
             ctx,
             runtime_id: format!("runtime-{}", NEXT_RUNTIME.fetch_add(1, Ordering::Relaxed)).into(),
             runtime_config: Arc::new(runtime_config),
             loop_factory: Arc::new(loop_factory),
             instance_directory: Arc::new(Mutex::new(AgentRegistry::default())),
-        })
+        };
+        // 权限等待监听属于本代次的 Cordis 上下文：随代次撤销释放，不跨代次残留。
+        permission_wait::register::<F>(
+            controller.ctx.clone(),
+            Arc::clone(&controller.instance_directory),
+        )?;
+        Ok(controller)
     }
 
     /// 受理一条输入；返回回执后由该实例的 worker 执行。
@@ -261,6 +266,8 @@ where
         let prompt = request.prompt.clone();
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
+        // 未声明交互式语义时按交互式受理；决定随实例上下文冻结，后续输入不再改变。
+        let interactive = request.interactive.unwrap_or(true);
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
         let generation = tokens.generation;
@@ -303,6 +310,7 @@ where
                     session_id: session_id.clone(),
                     generation,
                     agent_options,
+                    interactive,
                     runtime_config: runtime_config.clone(),
                     loop_factory,
                 });

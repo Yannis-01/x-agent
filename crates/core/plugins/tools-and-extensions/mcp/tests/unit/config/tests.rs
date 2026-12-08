@@ -13,9 +13,9 @@ fn parses_a_stdio_server_with_optional_fields() {
         "type": "stdio",
         "command": "npx",
         "args": ["-y", "server"],
-        "env": { "TOKEN": "secret", "PORT": 8080, "DEBUG": true },
+        "env": { "TOKEN": "secret", "PORT": 8080_i32, "DEBUG": true },
         "enabled": false,
-        "timeout": 5000,
+        "timeout": 5000_i32,
         "tools": [{ "name": "write", "enabled": false, "description": "替代说明" }]
     }))
     .unwrap();
@@ -79,7 +79,7 @@ fn rejects_entries_that_cannot_be_used() {
         json!({ "type": "stdio", "command": "npx", "args": "server" }),
         json!({ "type": "stdio", "command": "npx", "env": { "A": ["list"] } }),
         json!({ "type": "stdio", "command": "npx", "enabled": "no" }),
-        json!({ "type": "stdio", "command": "npx", "timeout": 0 }),
+        json!({ "type": "stdio", "command": "npx", "timeout": 0_i32 }),
         json!({ "type": "stdio", "command": "npx", "tools": [{ "enabled": false }] }),
         json!("not an object"),
     ];

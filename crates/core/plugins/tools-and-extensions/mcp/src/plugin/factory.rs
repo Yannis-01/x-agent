@@ -2,11 +2,14 @@
 use cordis_plugin_sdk::{Context, DisposeReport, FiberHandle, Plugin};
 use std::io;
 
+/// 按逻辑插件装配组件的入口。
 pub struct Factory;
+/// 一次装配的结果，持有组件的句柄，用来在退役时释放它。
 pub struct Activation {
     handle: FiberHandle,
 }
 impl Factory {
+    /// 这个工厂装配的逻辑插件的描述符。
     pub fn descriptor(
         &self,
     ) -> &'static core_contracts::plugin_descriptor::LogicalPluginDescriptor {
@@ -37,9 +40,11 @@ impl Factory {
     }
 }
 impl Activation {
+    /// 已装配组件的句柄。
     pub fn fiber(&self) -> &FiberHandle {
         &self.handle
     }
+    /// 释放组件，返回释放过程的报告。
     pub async fn deactivate(self) -> io::Result<DisposeReport> {
         self.handle.dispose().await.map_err(io::Error::other)
     }

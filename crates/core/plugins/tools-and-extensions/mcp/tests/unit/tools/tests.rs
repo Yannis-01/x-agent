@@ -42,15 +42,15 @@ fn projection_keeps_what_the_runtime_accepts_and_drops_the_rest() {
         "description": "参数",
         "additionalProperties": false,
         "properties": {
-            "query": { "type": "string", "minLength": 1, "maxLength": 40, "pattern": "^a", "default": "a" },
-            "limit": { "type": "integer", "minimum": 1, "maximum": 10 },
-            "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 3 },
+            "query": { "type": "string", "minLength": 1_i32, "maxLength": 40_i32, "pattern": "^a", "default": "a" },
+            "limit": { "type": "integer", "minimum": 1_i32, "maximum": 10_i32 },
+            "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1_i32, "maxItems": 3_i32 },
             "mode": { "enum": ["fast", "slow", "fast"], "default": "fast" },
             "anything": { "type": ["string", "null"] },
-            "when": { "type": "string", "minLength": 10, "maxLength": 2 },
+            "when": { "type": "string", "minLength": 10_i32, "maxLength": 2_i32 },
             "flag": true
         },
-        "required": ["query", "query", 3, "limit"]
+        "required": ["query", "query", 3_i32, "limit"]
     });
     let projected = project_input_schema(&schema);
     assert_eq!(
@@ -61,9 +61,9 @@ fn projection_keeps_what_the_runtime_accepts_and_drops_the_rest() {
             "description": "参数",
             "additionalProperties": false,
             "properties": {
-                "query": { "type": "string", "minLength": 1, "maxLength": 40 },
+                "query": { "type": "string", "minLength": 1_i32, "maxLength": 40_i32 },
                 "limit": { "type": "integer" },
-                "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1, "maxItems": 3 },
+                "tags": { "type": "array", "items": { "type": "string" }, "minItems": 1_i32, "maxItems": 3_i32 },
                 "mode": { "enum": ["fast", "slow"] },
                 "anything": true,
                 "when": { "type": "string" },

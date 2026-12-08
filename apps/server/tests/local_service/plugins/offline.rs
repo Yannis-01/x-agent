@@ -142,7 +142,7 @@ async fn offline_signed_install_is_idempotent_and_visible_after_startup() {
 }
 
 fn install_command(data_dir: &Path, package: &Path) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-server"));
+    let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
     command
         .args(["install-plugin", "--data-dir"])
         .arg(data_dir)

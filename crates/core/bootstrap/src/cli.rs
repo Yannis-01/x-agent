@@ -61,7 +61,7 @@ mod worker_memory_cli_tests;
 mod worker_provider_cli_tests;
 
 const DEFAULT_BIND: &str = "127.0.0.1:8765";
-const USAGE: &str = "codeagent-server --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
+const USAGE: &str = "codeagent --data-dir <path> [--bind <loopback:port>] [--profile <yaml>] [--model-config <json> | --model-address <loopback:port> --model <id> [--model-streaming true]] [--wasm-memory <plugin@version>] [--wasm-text-tool <operation=plugin@version>] [--worker <plugin@version#sha256> | --worker-stateful <plugin@version#sha256> | --worker-stateful-text-tool <operation=plugin@version#sha256> | --worker-text-tool <operation=plugin@version#sha256> | --worker-stream-text-tool <operation=plugin@version#sha256> | --worker-provider <plugin@version#sha256> | --worker-memory <plugin@version#sha256> | --worker-executor <plugin@version#sha256>] [--windows-client-credentials] [--disable-update]";
 
 struct Options {
     data_dir: PathBuf,
@@ -823,18 +823,18 @@ async fn run_service(
     serve.await
 }
 
-pub fn main() -> ExitCode {
-    run_main(env::args_os().skip(1), None, None, false)
-}
-
 /// Start Core, with top-level commands supplied by the configured CLI plugins.
 pub fn main_with_commands(version: &str) -> ExitCode {
     run_main(env::args_os().skip(1), Some(version), None, false)
 }
 
-/// Dispatch product commands and pass other invocations to the TUI.
+/// Dispatch product commands and pass interactive invocations to the bundled terminal.
 pub fn main_with_tui(version: &str) -> ExitCode {
-    run_main(env::args_os().skip(1), Some(version), None, true)
+    let mut args = env::args_os().skip(1).peekable();
+    if args.peek().is_none() && codeagent_plugin_cli_tui_commands::implicit_tui_is_missing() {
+        return run_main(std::iter::once("--help".into()), Some(version), None, true);
+    }
+    run_main(args, Some(version), None, true)
 }
 
 /// Start a product with a trusted feature-flag provider.
@@ -915,7 +915,7 @@ fn command_version<'a>(
         return with_tui.then_some(version);
     };
     // The command framework parses text. Keep the raw serve entry for non-UTF-8 paths.
-    if is_legacy_startup(first, with_tui)
+    if is_service_startup(first, with_tui)
         || (first == "serve" && args.iter().any(|arg| arg.to_str().is_none()))
     {
         return None;
@@ -923,7 +923,7 @@ fn command_version<'a>(
     Some(version)
 }
 
-fn is_legacy_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
+fn is_service_startup(first: &std::ffi::OsStr, with_tui: bool) -> bool {
     use core_contracts::runtime_diagnostics::CoreCliCommand;
 
     // The product entry uses --model as an interactive option.

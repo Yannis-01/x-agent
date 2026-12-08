@@ -86,3 +86,131 @@ fn encodes_separate_tool_results_with_empty_text_blocks() {
     assert_eq!(messages[1]["tool_call_id"], "first");
     assert_eq!(messages[2]["tool_call_id"], "second");
 }
+
+#[test]
+fn preserves_first_seen_block_order_in_deltas_and_reply() {
+    let mut fragments = ReplyFragments::default();
+    let mut accept = |delta: Value| {
+        let choice = serde_json::from_value(json!({"index": 0, "delta": delta})).unwrap();
+        fragments
+            .accept(vec![choice], None, UsageMode::Strict)
+            .unwrap()
+    };
+    assert!(matches!(accept(json!({"content": ""})).as_slice(), []));
+    assert!(matches!(
+        accept(json!({"reasoning_content": "think"})).as_slice(),
+        [Chunk::ReasoningDelta { block_index: 0, .. }]
+    ));
+    assert!(matches!(
+        accept(json!({"content": "answer"})).as_slice(),
+        [Chunk::TextDelta { block_index: 1, .. }]
+    ));
+    assert!(matches!(
+        accept(json!({"reasoning_content": " more"})).as_slice(),
+        [Chunk::ReasoningDelta { block_index: 0, .. }]
+    ));
+    let choice = serde_json::from_value(json!({
+        "index": 0, "delta": {}, "finish_reason": "stop"
+    }))
+    .unwrap();
+    let usage = serde_json::from_value(json!({
+        "prompt_tokens": 7, "completion_tokens": 3, "total_tokens": 10
+    }))
+    .unwrap();
+    fragments
+        .accept(vec![choice], Some(usage), UsageMode::Strict)
+        .unwrap();
+
+    assert!(matches!(
+        fragments.finish().unwrap().0.content.as_slice(),
+        [ContentBlock::Thinking { thinking, .. }, ContentBlock::Text { text, .. }]
+            if thinking == "think more" && text == "answer"
+    ));
+}
+
+#[tokio::test]
+async fn keeps_provider_tool_order_when_fragments_arrive_out_of_order() {
+    use model_access_contracts::inference::Frame;
+
+    let data = [
+        r#"{"choices":[{"index":0,"delta":{"content":"answer"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"second","type":"function","function":{"name":"echo","arguments":"{\"value\":"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"reasoning_content":"think"}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"first","type":"function","function":{"name":"echo","arguments":"{}"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"function":{"arguments":"2}"}}]}}]}"#,
+        r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}"#,
+        "[DONE]",
+    ];
+    let frames = FrameStream {
+        status_code: Some(200),
+        frames: Box::pin(futures_util::stream::iter(data.map(|data| {
+            Ok(Frame {
+                event: None,
+                data: data.as_bytes().to_vec(),
+            })
+        }))),
+    };
+    let header = BlockHeader {
+        attempt_id: 0,
+        message_id: None,
+        model_request_id: None,
+        generation: None,
+        resolved_model_id: "fixture".into(),
+        resolved_model_name: None,
+        logical_model_id: None,
+        logical_model_name: None,
+    };
+
+    let mut output = decode_stream(frames, header, CancellationToken::new(), UsageMode::Strict);
+    assert!(matches!(
+        output.next().await.unwrap().unwrap(),
+        Chunk::BlockStart(_)
+    ));
+    assert!(matches!(
+        output.next().await.unwrap().unwrap(),
+        Chunk::TextDelta { block_index: 0, .. }
+    ));
+    assert!(matches!(
+        output.next().await.unwrap().unwrap(),
+        Chunk::ToolCallDelta { block_index: 3, .. }
+    ));
+    assert!(matches!(
+        output.next().await.unwrap().unwrap(),
+        Chunk::ReasoningDelta { block_index: 1, .. }
+    ));
+    for expected in [2, 3] {
+        assert!(matches!(
+            output.next().await.unwrap().unwrap(),
+            Chunk::ToolCallDelta { block_index, .. } if block_index == expected
+        ));
+    }
+
+    let mut completed = Vec::new();
+    for expected in 0..4 {
+        let Chunk::BlockCompleted { block_index, block } = output.next().await.unwrap().unwrap()
+        else {
+            panic!("expected completed block {expected}");
+        };
+        assert_eq!(block_index, expected);
+        completed.push(block);
+    }
+    assert!(matches!(
+        output.next().await.unwrap().unwrap(),
+        Chunk::Usage(_)
+    ));
+    let Chunk::Finish(Ok(reply)) = output.next().await.unwrap().unwrap() else {
+        panic!("expected successful final reply");
+    };
+    assert_eq!(reply.content, completed);
+    assert!(matches!(
+        reply.content.as_slice(),
+        [
+            ContentBlock::Text { text, .. },
+            ContentBlock::Thinking { thinking, .. },
+            ContentBlock::ToolUse { id: first, .. },
+            ContentBlock::ToolUse { id: second, input, .. },
+        ] if text == "answer" && thinking == "think" && first == "first"
+            && second == "second" && *input == json!({"value": 2})
+    ));
+    assert!(output.next().await.is_none());
+}

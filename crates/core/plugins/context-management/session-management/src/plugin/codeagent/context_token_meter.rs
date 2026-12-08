@@ -10,7 +10,11 @@ use std::sync::Arc;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 
-use crate::codeagent::context_token_meter::ContextTokenMeter;
+use crate::codeagent::context_token_meter::{ContextTokenBreakdownService, ContextTokenMeter};
+
+impl Service for ContextTokenBreakdownService {
+    const NAME: &'static str = "codeagent.context.token.breakdown";
+}
 
 impl Plugin for ContextTokenMeter {
     type Config = ();
@@ -35,10 +39,16 @@ impl Plugin for ContextTokenMeter {
     async fn apply(
         &self,
         context: PluginRunContext,
-        _input: &Self::Input,
+        (): &Self::Input,
     ) -> Result<(), Self::ApplyError> {
+        // 存根访问视图（`access == None`）而不是 apply 代次上下文：后者在 fiber 重启后
+        // 解析会返回 `InactiveContext`，前者可跨代次长期复用。
+        let root = context.context().root();
+        let meter = self.clone().with_root(root);
+        // 汇总口径走契约服务，按类型明细走本地服务：两者同一套估算。
+        context.provide(Arc::new(ContextTokenBreakdownService::new(meter.clone())))?;
         context.provide(Arc::new(ContextTokenMeterService {
-            api: Box::new(self.clone()),
+            api: Box::new(meter),
         }))?;
         Ok(())
     }

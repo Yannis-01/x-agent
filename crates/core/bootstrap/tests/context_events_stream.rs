@@ -22,10 +22,11 @@ use context_management_contracts::session::{
     MessageRevision, MessageRole, SessionClosedPayload,
 };
 use context_management_contracts::session_management::compact::{
-    CompactBoundary, SessionCompacted,
+    CompactBoundary, CompactTrigger, CompactionEndReason, CompactionEnded, CompactionStarted,
+    SessionCompacted,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactBoundaryEvent, SessionCompactedEvent,
+    CompactBoundaryEvent, CompactionEndedEvent, CompactionStartedEvent, SessionCompactedEvent,
 };
 use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service};
 use core_bootstrap::LocalService;
@@ -36,8 +37,10 @@ use core_wire::events::message::{
     TextPart, TextPartTime, TextPartType,
 };
 use core_wire::events::session::{
-    EventSessionCreated, EventSessionCreatedProperties, EventSessionUpdated,
-    EventSessionUpdatedProperties,
+    EventSessionCompacted, EventSessionCreated, EventSessionCreatedProperties,
+    EventSessionNextCompactionEnded, EventSessionNextCompactionEndedPropertiesReason,
+    EventSessionNextCompactionStarted, EventSessionNextCompactionStartedPropertiesReason,
+    EventSessionUpdated, EventSessionUpdatedProperties,
 };
 use core_wire::requests::prompt::PermissionModeInput;
 use serde_json::{Value, json};
@@ -462,19 +465,100 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
             revision: MessageRevision {
                 revision_id: "7".to_owned(),
             },
+            trigger: CompactTrigger::Manual,
         });
     let frame = next_event(&mut running.stream, "session.compacted").await;
-    assert_eq!(frame["properties"]["sessionId"], MESSAGES);
-    assert_eq!(frame["properties"]["operationId"], "op-1");
-    assert_eq!(frame["properties"]["revision"], "7");
+    // core-wire 的 `session.compacted` 只有 sessionID 与可选统计项（deny_unknown_fields）。
+    assert_eq!(frame["properties"]["sessionID"], MESSAGES);
+    assert_eq!(frame["properties"]["trigger"], "manual");
+    assert!(frame["properties"]["operationId"].is_null(), "{frame}");
 
     running.probe.emit::<CompactBoundaryEvent>(CompactBoundary {
         session_id: SessionId::from(MESSAGES),
         operation_id: "op-1".to_owned(),
+        trigger: CompactTrigger::Manual,
+        pre_tokens: 1200,
+        messages_summarized: 7,
+        preserved_segment: true,
     });
     let frame = next_event(&mut running.stream, "compact_boundary").await;
-    assert_eq!(frame["properties"]["sessionId"], MESSAGES);
-    assert_eq!(frame["properties"]["operationId"], "op-1");
+    // `compact_boundary` 不在 core-wire 里，按约定的固定格式发。
+    assert_eq!(frame["properties"]["sessionID"], MESSAGES);
+    assert_eq!(frame["properties"]["trigger"], "manual");
+    assert_eq!(frame["properties"]["preTokens"], 1200_i32);
+    assert_eq!(frame["properties"]["messageSummarized"], 7_i32);
+    assert_eq!(frame["properties"]["preservedSegment"], true);
+
+    running.stop().await;
+}
+
+/// 压缩三事件必须能按 core-wire 的结构解码（`deny_unknown_fields`），
+/// 也就是字段名、必填项与可选性都对齐契约。
+#[tokio::test]
+async fn compaction_events_decode_as_core_wire_payloads() {
+    let mut running = start().await;
+    running.register(MESSAGES, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    running
+        .probe
+        .emit::<CompactionStartedEvent>(CompactionStarted {
+            session_id: SessionId::from(MESSAGES),
+            operation_id: "op-1".to_owned(),
+            trigger: CompactTrigger::Manual,
+        });
+    let frame = next_event(&mut running.stream, "session.next.compaction.started").await;
+    let started: EventSessionNextCompactionStarted = wire(&frame);
+    assert_eq!(started.properties.session_id, MESSAGES);
+    assert_eq!(started.properties.message_id, "compact-summary-op-1");
+    assert_eq!(
+        started.properties.reason,
+        EventSessionNextCompactionStartedPropertiesReason::Manual
+    );
+
+    running.probe.emit::<CompactionEndedEvent>(CompactionEnded {
+        session_id: SessionId::from(MESSAGES),
+        operation_id: "op-1".to_owned(),
+        message_id: None,
+        reason: CompactionEndReason::Auto,
+        trigger: CompactTrigger::Manual,
+        recent: Some("- traced the last request".to_owned()),
+        error: None,
+        pre_tokens: Some(1000),
+        post_tokens: Some(200),
+        summary_text: Some(
+            "1. Primary Request\n12. Recent Interaction Trace:\n- traced".to_owned(),
+        ),
+    });
+    let frame = next_event(&mut running.stream, "session.next.compaction.ended").await;
+    let ended: EventSessionNextCompactionEnded = wire(&frame);
+    assert_eq!(
+        ended.properties.reason,
+        EventSessionNextCompactionEndedPropertiesReason::Manual,
+        "手动压缩的 reason 必须是 manual"
+    );
+    assert_eq!(ended.properties.recent, "- traced the last request");
+    assert_eq!(ended.properties.pre_tokens, Some(1000.0_f64));
+    assert_eq!(ended.properties.post_tokens, Some(200.0_f64));
+    assert_eq!(
+        ended.properties.summary_text.as_deref(),
+        Some("1. Primary Request\n12. Recent Interaction Trace:\n- traced")
+    );
+
+    running
+        .probe
+        .emit::<SessionCompactedEvent>(SessionCompacted {
+            session_id: SessionId::from(MESSAGES),
+            operation_id: "op-1".to_owned(),
+            revision: MessageRevision {
+                revision_id: "7".to_owned(),
+            },
+            trigger: CompactTrigger::Manual,
+        });
+    let frame = next_event(&mut running.stream, "session.compacted").await;
+    let compacted: EventSessionCompacted = wire(&frame);
+    assert_eq!(compacted.properties.session_id, MESSAGES);
+    assert_eq!(compacted.properties.trigger.as_deref(), Some("manual"));
 
     running.stop().await;
 }

@@ -53,7 +53,7 @@ async fn writes_the_project_file_without_touching_other_content() {
 
     let text = std::fs::read_to_string(&path).unwrap();
     let value: Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(value["other"], 1);
+    assert_eq!(value["other"], 1_i32);
     assert_eq!(value["mcpServers"].as_object().unwrap().len(), 1);
     assert!(value["mcpServers"].get("new").is_some());
     // 临时文件不留在目录里。

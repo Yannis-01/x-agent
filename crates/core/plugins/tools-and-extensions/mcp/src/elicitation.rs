@@ -147,10 +147,9 @@ impl ElicitationRegistry {
         for id in ids {
             if let Some(mut item) = pending.remove(&id)
                 && let Some(reply) = item.reply.take()
+                && reply.send(Reply::Cancel).is_err()
             {
-                if reply.send(Reply::Cancel).is_err() {
-                    tracing::debug!("the MCP elicitation waiter is no longer running");
-                }
+                tracing::debug!("the MCP elicitation waiter is no longer running");
             }
         }
     }

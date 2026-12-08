@@ -355,6 +355,7 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
         || kind == ShellKind::Bash
             && output.command_name.as_deref() == Some("robocopy")
             && output.exit_code.is_some_and(|code| (0..8).contains(&code));
+    // 对齐参考实现 commandSemantics：仅 exit 0 为成功，非零即失败（grep/robocopy 等命令级例外见 success）。
     let is_error = !output.cancelled && (output.timed_out || !success || output.signal.is_some());
     let mut content = output.stdout.clone();
     if !output.stderr.is_empty() {

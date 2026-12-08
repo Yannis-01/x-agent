@@ -406,7 +406,6 @@
     "apps/server",
     "crates/core/bootstrap",
     "crates/core/contracts/core-runtime-services",
-    "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/extension-management-contracts",

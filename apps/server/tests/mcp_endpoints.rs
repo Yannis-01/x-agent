@@ -101,8 +101,8 @@ impl Drop for Fixture {
         // SAFETY: 同上，仍在 `SERIAL` 的保护之内。
         unsafe {
             let _ = std::env::set_current_dir(&self.previous_directory);
-            let _ = std::env::remove_var("USERPROFILE");
-            let _ = std::env::remove_var("HOME");
+            std::env::remove_var("USERPROFILE");
+            std::env::remove_var("HOME");
         }
     }
 }
@@ -114,7 +114,7 @@ async fn start(fixture: &Fixture) -> (SocketAddr, tokio::task::JoinHandle<std::i
         .unwrap();
     let address = service.local_addr().unwrap();
     let serve = tokio::spawn(service.serve_until(pending()));
-    for _ in 0..50 {
+    for _ in 0_i32..50_i32 {
         if TcpStream::connect(address).await.is_ok() {
             break;
         }
@@ -241,7 +241,7 @@ async fn mcp_operations_follow_the_contract_over_tcp() {
     let entry = wait_for(address, "smoke", |state| state == "connected").await;
     assert_eq!(entry["scope"], "project");
     assert_eq!(entry["transport"], "stdio");
-    assert_eq!(entry["tool_count"].as_f64(), Some(3.0));
+    assert_eq!(entry["tool_count"].as_f64(), Some(3.0_f64));
     let tools: Vec<&str> = entry["tools"]
         .as_array()
         .unwrap()
@@ -330,7 +330,7 @@ async fn mcp_operations_follow_the_contract_over_tcp() {
     assert_eq!(body["name"], "smoke");
     assert_eq!(body["status"], "connected");
     assert_eq!(body["success"], true);
-    assert_eq!(body["tool_count"].as_f64(), Some(3.0));
+    assert_eq!(body["tool_count"].as_f64(), Some(3.0_f64));
 
     let (status, body) = request(
         address,
@@ -369,7 +369,7 @@ async fn mcp_operations_follow_the_contract_over_tcp() {
     let (status, body) = request(address, "POST", "/api/v2/mcp/kill", Some(LAUNCHER), None).await;
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["success"], true);
-    assert_eq!(body["killed"].as_f64(), Some(0.0));
+    assert_eq!(body["killed"].as_f64(), Some(0.0_f64));
     assert_eq!(body.as_object().unwrap().len(), 2);
     assert!(project_file.exists());
 
@@ -595,7 +595,7 @@ fn serve() {
                 { "name": "echo", "description": "Repeat the text", "inputSchema": { "type": "object" } },
                 { "name": "fail", "description": "Always fails", "inputSchema": { "type": "object" } },
                 { "name": "broken_schema", "description": "Uses unsupported keywords",
-                  "inputSchema": { "type": "object", "minimum": 1 } }
+                  "inputSchema": { "type": "object", "minimum": 1_i32 } }
             ] }),
             "tools/call" => json!({ "content": [{ "type": "text", "text": "ok" }] }),
             _ => continue,

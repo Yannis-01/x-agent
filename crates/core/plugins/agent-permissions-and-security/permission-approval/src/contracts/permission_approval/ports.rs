@@ -22,6 +22,10 @@ pub trait ManagePermissionApproval: Send + Sync {
         &self,
         query: PendingAskQuery,
     ) -> ApprovalFuture<'_, PendingAskPage>;
+    /// 按 session ID 统计所有主体和工作区下仍在等待用户决定的 ask 数量。
+    /// 不受分页限制；已回复、取消或到期的请求不计入，无待办时返回 0。
+    /// 空 session ID 返回 InvalidRequest。调用权限由宿主控制。
+    fn count_pending_permission_asks(&self, session_id: String) -> ApprovalFuture<'_, usize>;
     /// Submit or replay a user decision.
     fn reply_permission_approval(&self, command: ReplyAsk) -> ApprovalFuture<'_, ReplyReceipt>;
     /// SDK HTTP 接口 permission.list：返回全部待审批请求，字段与接口规格一致。
@@ -186,6 +190,11 @@ pub trait ApprovalStore: Send + Sync {
         &self,
         query: PendingAskQuery,
     ) -> ApprovalFuture<'_, StoreOutcome<PendingAskPage>>;
+    /// 在同一事务中处理到期请求并统计指定 session 的 Pending 数量，不受分页限制。
+    fn count_pending_permission_asks(
+        &self,
+        session_id: String,
+    ) -> ApprovalFuture<'_, StoreOutcome<usize>>;
     /// Deduplicate and atomically decide a request.
     fn transition(
         &self,

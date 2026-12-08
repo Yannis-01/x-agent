@@ -87,7 +87,7 @@ fn print_skills(catalog: &SkillCatalogService) {
                 println!(
                     "  {:<14} enabled={:<5} scope={:<7} when_to_use={}",
                     s.name,
-                    s.enabled,
+                    s.enabled(),
                     s.scope,
                     s.when_to_use.as_deref().unwrap_or("-")
                 );
@@ -174,6 +174,7 @@ async fn main() {
                 SkillConfig {
                     user_root: root.join("skills"),
                     project_root: root.join("project-skills"),
+                    additional_root: None,
                     state_path: Some(data_dir.join("extensions/skills.json")),
                     max_file_bytes: 64 * 1024,
                 },
@@ -253,7 +254,7 @@ async fn main() {
     let s = skills.set_enabled("safe-edit", false).unwrap();
     println!(
         "  set_enabled(\"safe-edit\", false) -> enabled={}",
-        s.enabled
+        s.enabled()
     );
     println!(
         "  skills.json on disk: {}",
@@ -274,7 +275,7 @@ async fn main() {
     let s = skills.set_enabled("safe-edit", true).unwrap();
     println!(
         "  set_enabled(\"safe-edit\", true)  -> enabled={}",
-        s.enabled
+        s.enabled()
     );
     println!(
         "  skills.json on disk: {}",

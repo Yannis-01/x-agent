@@ -275,9 +275,16 @@ impl Plugin for PermissionApprovalPlugin {
         })
         .map_err(std::io::Error::other)?;
         // 5. 发布公开服务：create_permission_ask / reply / wait_permission_approval 等从这里进入。
-        ctx.provide(Arc::new(PermissionApprovalService::new(
-            permission_approval.clone(),
-        )))
+        let approval_service =
+            Arc::new(PermissionApprovalService::new(permission_approval.clone()));
+        ctx.provide(approval_service.clone())
+            .map_err(std::io::Error::other)?;
+        // 同一后端再发布一个只读的待审批计数入口，供运行时判断等待是否全部结束。
+        let pending_asks: Arc<dyn permission_contracts::CountPendingPermissionAsks> =
+            approval_service;
+        ctx.provide(Arc::new(
+            permission_contracts::PendingPermissionAsksService::new(pending_asks),
+        ))
         .map_err(std::io::Error::other)?;
         // 审批风险解释：模型模块已挂载时提供，是否启用由配置项 permissionExplainerEnabled 决定。
         // 模型服务在生成解释时才查找：服务端可能在审批插件启动后才挂载模型（例如 SDK 的 serve 模式），

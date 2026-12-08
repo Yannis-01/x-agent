@@ -28,10 +28,10 @@ fn text_joins_text_blocks_with_newlines() {
 fn text_is_empty_without_text_blocks() {
     let result = McpToolResult {
         content: vec![McpContent::Other(json!({ "type": "new" }))],
-        structured: Some(json!({ "answer": 42 })),
+        structured: Some(json!({ "answer": 42_i32 })),
         is_error: true,
     };
     assert_eq!(result.text(), "");
-    assert_eq!(result.structured, Some(json!({ "answer": 42 })));
+    assert_eq!(result.structured, Some(json!({ "answer": 42_i32 })));
     assert!(result.is_error);
 }

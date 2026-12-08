@@ -17,6 +17,7 @@ use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
     NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
+use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
@@ -193,6 +194,10 @@ impl CompactApi for FakeCompact {
                     },
                     operation_id: "op".to_owned(),
                     summary_text: "summary".to_owned(),
+                    trigger: CompactTrigger::Auto,
+                    pre_tokens: 0,
+                    messages_summarized: 0,
+                    preserved_segment: false,
                 }),
                 FakeResult::Aborted => Err(CompactionFailure::Aborted {
                     operation_id: "op".to_owned(),
@@ -873,4 +878,67 @@ async fn a_second_turn_start_while_compaction_is_in_flight_does_not_request_agai
 #[test]
 fn plugin_name_is_the_contract_service_name() {
     assert_eq!(CompactAutoService::NAME, "codeagent.compact.auto");
+}
+
+/// `/context` 返回前的 waterfall：本插件把自动压缩阈值补进响应体。
+#[tokio::test]
+async fn context_query_response_carries_the_auto_compact_threshold() {
+    let harness = harness(config(), 0, 200_000, FakeResult::Failed).await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s" }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+    // 阈值口径与触发方一致：有效窗口 200k − 13k 保留缓冲。
+    assert_eq!(body["autoCompactThreshold"], 187_000_i64);
+    assert_eq!(body["autoCompactBuffer"], 13_000_i64);
+    assert_eq!(body["isAutoCompactEnabled"], true);
+    assert_eq!(body["compact"]["available"], true);
+}
+
+/// `compact` 对象里上下文端点先填好的字段（压缩时间）不能被订阅方覆盖掉。
+#[tokio::test]
+async fn context_query_keeps_the_compaction_timestamp_filled_by_the_endpoint() {
+    let harness = harness(config(), 0, 200_000, FakeResult::Failed).await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({
+                "session_id": "s",
+                "compact": { "last_compacted_at": "2026-12-06T12:00:00+00:00" },
+            }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(body["compact"]["available"], true);
+    assert_eq!(
+        body["compact"]["last_compacted_at"], "2026-12-06T12:00:00+00:00",
+        "{body}"
+    );
+}
+
+/// 自动压缩被关闭时不写入阈值：字段保持契约里的空值。
+#[tokio::test]
+async fn context_query_omits_the_threshold_when_auto_compact_is_disabled() {
+    let config = AutoCompactConfig {
+        auto_enabled: false,
+        ..config()
+    };
+    let harness = harness(config, 0, 200_000, FakeResult::Failed).await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s" }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+    assert!(body.get("autoCompactThreshold").is_none(), "{body}");
+    assert_eq!(body["isAutoCompactEnabled"], false);
+    assert_eq!(body["compact"]["available"], false);
+    assert!(body["compact"]["reason"].is_string(), "{body}");
 }

@@ -28,18 +28,101 @@ struct Accumulator {
     tool_names: HashMap<ToolUseId, String>,
     /// 文件路径 → (读取次数, 累计 token)。
     reads: HashMap<String, (u32, u64)>,
+    /// 附件类型 → 累计 token：契约的 `TokenStats.attachments` 只记个数，明细口径单独累计。
+    attachment_tokens: HashMap<String, u64>,
+}
+
+/// 按工具名汇总的调用 / 结果 token（`messageBreakdown.toolCallsByType` 一行）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ToolTokensByName {
+    /// 工具名。
+    pub name: String,
+    /// 该工具调用请求累计的 token。
+    pub call_tokens: u64,
+    /// 该工具结果累计的 token。
+    pub result_tokens: u64,
+}
+
+/// 按附件类型汇总的 token（`messageBreakdown.attachmentsByType` 一行）。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AttachmentTokensByName {
+    /// 附件类型。
+    pub name: String,
+    /// 该类型附件累计的 token。
+    pub tokens: u64,
+}
+
+/// `/context` 的按类型明细：与五个汇总值同源（同一批消息、同一套估算）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BreakdownByType {
+    /// 按工具名汇总的调用与结果 token。
+    pub tool_calls: Vec<ToolTokensByName>,
+    /// 按附件类型汇总的 token。
+    pub attachments: Vec<AttachmentTokensByName>,
 }
 
 impl ContextTokenMeter {
     /// 消息构成分解：工具请求/结果按工具名聚合，人类/助手消息只算对话块，
     /// 附件按类型计数，重复读取按 `floor(total/count) × (count-1)` 折算可省 token。
     pub fn analyze_context(&self, model: &ModelRef, messages: &[Message]) -> TokenStats {
+        self.accumulate(model, messages).stats
+    }
+
+    /// 按类型的明细：工具按名拆调用/结果，附件按类型拆 token。
+    ///
+    /// 与 [`Self::analyze_context`] 同一趟归类，只是把"按名字聚合的 token"这部分输出出来，
+    /// 对应 `/context` 的 `messageBreakdown.toolCallsByType` 与 `attachmentsByType`。
+    pub fn breakdown_by_type(&self, model: &ModelRef, messages: &[Message]) -> BreakdownByType {
+        let accumulator = self.accumulate(model, messages);
+        let mut names: Vec<&String> = accumulator
+            .stats
+            .tool_requests
+            .keys()
+            .chain(accumulator.stats.tool_results.keys())
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        let tool_calls = names
+            .into_iter()
+            .map(|name| ToolTokensByName {
+                name: name.clone(),
+                call_tokens: accumulator
+                    .stats
+                    .tool_requests
+                    .get(name)
+                    .copied()
+                    .unwrap_or_default(),
+                result_tokens: accumulator
+                    .stats
+                    .tool_results
+                    .get(name)
+                    .copied()
+                    .unwrap_or_default(),
+            })
+            .collect();
+        let mut attachments: Vec<AttachmentTokensByName> = accumulator
+            .attachment_tokens
+            .iter()
+            .map(|(name, tokens)| AttachmentTokensByName {
+                name: name.clone(),
+                tokens: *tokens,
+            })
+            .collect();
+        attachments.sort_by(|left, right| left.name.cmp(&right.name));
+        BreakdownByType {
+            tool_calls,
+            attachments,
+        }
+    }
+
+    /// 一趟遍历产出的归类结果：两个入口共用，避免口径分叉。
+    fn accumulate(&self, model: &ModelRef, messages: &[Message]) -> Accumulator {
         let mut accumulator = Accumulator::default();
         for message in messages {
             self.accumulate_message(model, message, &mut accumulator);
         }
         Self::apply_duplicate_reads(&mut accumulator);
-        accumulator.stats
+        accumulator
     }
 
     /// 单条消息的归属：先按块归类，再按角色累加对话、最后累加总计。
@@ -103,6 +186,10 @@ impl ContextTokenMeter {
                     .attachments
                     .entry(kind.to_owned())
                     .or_default() += 1;
+                *accumulator
+                    .attachment_tokens
+                    .entry(kind.to_owned())
+                    .or_default() += self.block_tokens(model, block);
             }
             _ => {}
         }

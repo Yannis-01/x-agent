@@ -92,6 +92,14 @@ impl ManagePermissionApproval for TestManager {
                 .map_err(|_| ApprovalError::Unavailable)?
         })
     }
+    fn count_pending_permission_asks(&self, session_id: String) -> ApprovalFuture<'_, usize> {
+        Box::pin(async move {
+            self.0
+                .call_async(|s, _| async move { s.count_pending_permission_asks(session_id).await })
+                .await
+                .map_err(|_| ApprovalError::Unavailable)?
+        })
+    }
     fn list_pending_permissions(
         &self,
         q: ListPendingPermissionsQuery,

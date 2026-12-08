@@ -101,22 +101,25 @@ fn validation(message: impl Into<String>) -> Response {
         .into_response()
 }
 
+/// 处理过程可能直接以 HTTP 响应结束。响应占用的空间较大，装箱后传递。
+type HttpResult<T> = Result<T, Box<Response>>;
+
 /// 按契约解析请求体。缺失、不是 JSON 或者形状不符时统一返回带错误码的 400。
-fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> Result<T, Response> {
+fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> HttpResult<T> {
     serde_json::from_slice(body).map_err(|error| {
-        validation(format!(
+        Box::new(validation(format!(
             "the request body does not match the contract: {error}"
-        ))
+        )))
     })
 }
 
 /// 项目级配置取自服务的工作目录；`directory` 只在指向它时接受。
-fn check_directory(directory: Option<&str>, workspace: Option<&str>) -> Result<(), Response> {
+fn check_directory(directory: Option<&str>, workspace: Option<&str>) -> HttpResult<()> {
     if workspace.is_some() {
-        return Err(validation(
+        return Err(Box::new(validation(
             "workspace cannot be resolved to a directory; pass the working directory of the \
              service in \"directory\", or omit both",
-        ));
+        )));
     }
     let Some(directory) = directory else {
         return Ok(());
@@ -125,9 +128,9 @@ fn check_directory(directory: Option<&str>, workspace: Option<&str>) -> Result<(
     let requested = std::fs::canonicalize(std::path::Path::new(directory));
     match (requested, service_directory) {
         (Ok(requested), Ok(service)) if requested == service => Ok(()),
-        _ => Err(validation(
+        _ => Err(Box::new(validation(
             "\"directory\" must be the working directory of the service",
-        )),
+        ))),
     }
 }
 
@@ -187,7 +190,7 @@ pub(crate) async fn status(
         return unauthorized();
     }
     if let Err(rejected) = check_directory(query.directory.as_deref(), query.workspace.as_deref()) {
-        return rejected;
+        return *rejected;
     }
     let Some(service) = state.managed_mcp() else {
         return unavailable();
@@ -333,11 +336,11 @@ pub(crate) async fn add(
         return unauthorized();
     }
     if let Err(rejected) = check_directory(query.directory.as_deref(), query.workspace.as_deref()) {
-        return rejected;
+        return *rejected;
     }
     let request = match parse_body::<McpAddBody>(&body) {
         Ok(request) => request,
-        Err(rejected) => return rejected,
+        Err(rejected) => return *rejected,
     };
     let Some(service) = state.managed_mcp() else {
         return unavailable();
@@ -392,7 +395,7 @@ pub(crate) async fn remove(
         return unauthorized();
     }
     if let Err(rejected) = check_directory(query.directory.as_deref(), query.workspace.as_deref()) {
-        return rejected;
+        return *rejected;
     }
     let Some(service) = state.managed_mcp() else {
         return unavailable();
@@ -411,11 +414,11 @@ pub(crate) async fn remove(
     }
 }
 
-fn check_connect_directory(query: &McpConnectQuery) -> Result<(), Response> {
+fn check_connect_directory(query: &McpConnectQuery) -> HttpResult<()> {
     check_directory(query.directory.as_deref(), query.workspace.as_deref())
 }
 
-fn check_disconnect_directory(query: &McpDisconnectQuery) -> Result<(), Response> {
+fn check_disconnect_directory(query: &McpDisconnectQuery) -> HttpResult<()> {
     check_directory(query.directory.as_deref(), query.workspace.as_deref())
 }
 
@@ -507,7 +510,7 @@ async fn connect(
         return Outcome::Response(unauthorized());
     }
     if let Err(rejected) = check_connect_directory(query) {
-        return Outcome::Response(rejected);
+        return Outcome::Response(*rejected);
     }
     let Some(service) = state.managed_mcp() else {
         return Outcome::Response(unavailable());
@@ -528,7 +531,7 @@ async fn disconnect(
         return Outcome::Response(unauthorized());
     }
     if let Err(rejected) = check_disconnect_directory(query) {
-        return Outcome::Response(rejected);
+        return Outcome::Response(*rejected);
     }
     let Some(service) = state.managed_mcp() else {
         return Outcome::Response(unavailable());
@@ -592,7 +595,7 @@ pub(crate) async fn elicitation_reply(
     }
     let request = match parse_body::<core_wire::requests::mcp::McpElicitationReplyBody>(&body) {
         Ok(request) => request,
-        Err(rejected) => return rejected,
+        Err(rejected) => return *rejected,
     };
     let Some(service) = state.managed_mcp() else {
         return unavailable();

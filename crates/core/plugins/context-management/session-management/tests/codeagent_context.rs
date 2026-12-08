@@ -385,12 +385,12 @@ fn assert_default_assembly(
     session_id: &SessionId,
 ) {
     assert_eq!(request.session_id, *session_id);
-    assert_eq!(system_texts(&request), ["SYS"]);
+    assert_eq!(system_texts(request), ["SYS"]);
     // 请求消息是模型适配器格式：条数、顺序与会话快照一致，角色与文本原样带出。
     let snapshot = fake.messages_snapshot();
     assert_eq!(request.messages.len(), snapshot.len());
     for (message, original) in request.messages.iter().zip(&snapshot) {
-        assert_adapter_text_message(message, original.role.clone(), "t");
+        assert_adapter_text_message(message, original.role, "t");
     }
     assert_eq!(request.revision.revision_id, fake.revision().to_string());
     assert_eq!(request.model, model());
@@ -398,6 +398,7 @@ fn assert_default_assembly(
 }
 
 /// 由附件生成的消息：用户侧附件消息，单个 `changed_files` 附件块。
+#[allow(dead_code)]
 fn assert_attachment_message(message: &Message, text: &str) {
     assert_eq!(message.role, MessageRole::User);
     assert_eq!(message.kind, MessageKind::Attachment);
@@ -1084,6 +1085,8 @@ async fn wait_unregistered(context: &Arc<ContextService>, session_id: &SessionId
 
 #[path = "codeagent_context/hooks.rs"]
 mod hooks;
+#[path = "codeagent_context/query.rs"]
+mod query;
 #[path = "codeagent_context/report.rs"]
 mod report;
 #[path = "codeagent_context/request.rs"]

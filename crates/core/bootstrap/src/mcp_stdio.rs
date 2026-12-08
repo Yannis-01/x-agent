@@ -133,7 +133,7 @@ fn environment_of(command: &McpStdioCommand) -> SubprocessEnvironment {
 /// 进程无法启动的原因。系统错误里可能带有路径，只保留错误的种类。
 fn spawn_error(error: &io::Error) -> String {
     // `ERROR_BAD_EXE_FORMAT`：选中的文件不是 Windows 能启动的程序。
-    if error.raw_os_error() == Some(193) {
+    if error.raw_os_error() == Some(193_i32) {
         return "the server command is not a program Windows can start".to_owned();
     }
     format!("the server process cannot be started ({:?})", error.kind())

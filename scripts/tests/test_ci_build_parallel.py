@@ -22,7 +22,7 @@ class ReleasePublish(unittest.TestCase):
             root = Path(temp)
             dest = root / "dist" / "linux-arm64"
             dest.parent.mkdir()
-            names = ("codeagent", "codeagent-tui", "codeagent-plugin-pack", "codeagent-launcher", "codeagent-updater")
+            names = ("codeagent", "codeagent-plugin-pack", "codeagent-launcher", "codeagent-updater")
             writers = []
             for version in range(12):
                 staging = root / str(version)
@@ -119,7 +119,7 @@ class CiBuildParallel(unittest.TestCase):
             pass
 
     def assert_release_artifacts(self, platforms=BRANCHES[:-1]):
-        binaries = ("codeagent", "codeagent-tui", "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
+        binaries = ("codeagent", "codeagent-plugin-pack", "codeagent-updater", "codeagent-launcher")
         for platform in platforms:
             built = (self.root / f"{platform}.binaries").read_text().splitlines()
             self.assertCountEqual(built, binaries)

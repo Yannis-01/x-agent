@@ -22,8 +22,34 @@ pub mod estimation;
 mod stats;
 mod tokenizer;
 
+use context_management_contracts::session::Message;
+use core_contracts::ModelRef;
+
 /// 本插件的日志 target：子模块共用同一 target，按 `codeagent_context_token_meter=debug` 过滤。
 pub(super) const LOG_TARGET: &str = "codeagent_context_token_meter";
 
 pub use context_token_meter::ContextTokenMeter;
+pub use stats::{AttachmentTokensByName, BreakdownByType, ToolTokensByName};
 pub use tokenizer::LocalTokenizer;
+
+/// 按类型明细的查询服务（本 crate 的扩展，不进外部契约）。
+///
+/// 契约的 `ContextTokenMeterApi` 只暴露汇总口径，而 `/context` 的
+/// `messageBreakdown.toolCallsByType` / `attachmentsByType` 需要按名字聚合的明细，
+/// 因此本 crate 在发布 `ContextTokenMeterService` 之外再发布这个服务。
+#[derive(Clone)]
+pub struct ContextTokenBreakdownService {
+    meter: ContextTokenMeter,
+}
+
+impl ContextTokenBreakdownService {
+    /// 用已发布的计量器构造明细服务，两者共享同一套估算。
+    pub fn new(meter: ContextTokenMeter) -> Self {
+        Self { meter }
+    }
+
+    /// 工具按名拆分调用/结果 token，附件按类型拆分 token。
+    pub fn breakdown_by_type(&self, model: &ModelRef, messages: &[Message]) -> BreakdownByType {
+        self.meter.breakdown_by_type(model, messages)
+    }
+}

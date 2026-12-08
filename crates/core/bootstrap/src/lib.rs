@@ -74,9 +74,9 @@ mod side_effects;
 mod skills;
 mod slash_commands;
 pub use side_effects::ArtifactGateway;
-mod status_observation;
 mod mcp;
 mod mcp_stdio;
+mod status_observation;
 pub use status_observation::{
     ActivityObservation, CordisObservation, RuntimeObservations, SqliteObservation,
 };

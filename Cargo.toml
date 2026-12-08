@@ -6,7 +6,6 @@ default-members = ["apps/server"]
 members = [
     "apps/dev",
     "apps/server",
-    "clients/tui",
     "clients/agent-client-sdk/rust",
     "examples/plugins",
     "examples/plugins/agent",
@@ -35,7 +34,6 @@ members = [
     "crates/core/contracts/permission-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
-    "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
     "crates/core/contracts/agent-runtime-events",
@@ -135,3 +133,12 @@ shell-contracts = { path = "crates/core/contracts/shell-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", features = ["loader"] }
 cordis-loader = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
+
+# Optimized delivery profile: thin LTO + one codegen unit shrink the product
+# image (~5%) at the cost of longer link times. Everyday builds keep the fast
+# default release profile; packaging uses `cargo build --profile dist`.
+[profile.dist]
+inherits = "release"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

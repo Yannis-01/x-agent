@@ -42,6 +42,14 @@ pub struct CompactionCommitted {
     pub operation_id: OperationId,
     /// 本次压缩生成的摘要正文，供结束事件与 SSE 一次性增量使用。
     pub summary_text: String,
+    /// 本次压缩的触发来源，供边界事件的 `trigger` 使用。
+    pub trigger: CompactTrigger,
+    /// 压缩前的上下文 token 数。
+    pub pre_tokens: u64,
+    /// 本次被压缩的消息条数。
+    pub messages_summarized: u32,
+    /// 压缩边界之后是否仍保留了未压缩的消息段。
+    pub preserved_segment: bool,
 }
 
 /// 压缩请求未能提交的终态，均携带操作 ID 供关联开始与增量事件。
