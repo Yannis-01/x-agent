@@ -8,7 +8,20 @@ export type ParseAs =
   | "stream";
 export type Style = "fields" | "data";
 
-type ValueOf<T> = T extends Record<string, unknown> ? T[keyof T] : T;
+type Digit = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9;
+type StatusCode = `${1 | 2 | 3 | 4 | 5}${Digit}${Digit}`;
+type IsStatusKey<K> = K extends number
+  ? number extends K ? true : IsStatusKey<`${K}`>
+  : K extends StatusCode ? true : false;
+
+// Only a nonempty map keyed by HTTP status codes represents alternate bodies.
+type ResponseBody<T> = T extends object
+  ? keyof T extends never
+    ? T
+    : IsStatusKey<keyof T> extends true
+      ? T[keyof T]
+      : T
+  : T;
 type Parsed<T, P> = P extends "text"
   ? string
   : P extends "blob"
@@ -19,7 +32,7 @@ type Parsed<T, P> = P extends "text"
         ? FormData
         : P extends "stream"
           ? ReadableStream<Uint8Array> | null
-          : ValueOf<T>;
+          : ResponseBody<T>;
 
 export type HttpResult<
   D,
@@ -41,7 +54,7 @@ export type HttpResult<
             ? never
             : {
                 data?: undefined;
-                error: ValueOf<E>;
+                error: ResponseBody<E>;
                 request: Request;
                 response: Response | undefined;
               })

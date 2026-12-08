@@ -190,6 +190,7 @@ test("crypto can read concurrent writes, remove one credential and classify miss
 
 test("health monitor reports HTTP errors and recovers on a successful probe", { timeout: 5000 }, async () => {
   const requests = [];
+  const intervals = [];
   const statuses = [302, 401, 403, 404, 503, 200];
   const transitions = [];
   const subscribed = Promise.withResolvers();
@@ -213,7 +214,7 @@ test("health monitor reports HTTP errors and recovers on a successful probe", { 
     server = await sdk.createCodeAgentServer({
       ...fixture(dir, program),
       processMonitoringEnabled: true,
-      runtime: { sleep: () => subscribed.promise },
+      runtime: { sleep: (ms) => { intervals.push(ms); return subscribed.promise; } },
       onLog: (_level, _message, probe) => {
         if (probe) probes.push(probe);
         if (probes.length === statuses.length) finished.resolve();
@@ -226,6 +227,7 @@ test("health monitor reports HTTP errors and recovers on a successful probe", { 
     assert.deepEqual(observed.map((p) => p.consecutiveFailures), [0, 1, 2, 3, 4, 0]);
     assert.deepEqual(observed.map((p) => p.errorType), [undefined, "http", "http", "http", "http", undefined]);
     assert.deepEqual(transitions, ["ACCELERATE", "NORMAL"]);
+    assert.deepEqual(intervals.slice(0, 7), [30000, 30000, 60000, 90000, 90000, 90000, 30000]);
     assert.ok(!requests.includes("/unavailable"));
   } finally {
     await server?.close();

@@ -171,6 +171,22 @@ export async function checkHttpInference(
     ...options,
     responseStyle: "data",
   });
+  type Direct = { healthy: boolean; version: string };
+  type Failure = { code: string; detail: string };
+  const direct: Direct = await raw.get<Direct>({
+    url: "/global/health", parseAs: "json", responseStyle: "data", throwOnError: true,
+  });
+  const reply = await raw.request<Direct, Failure>({
+    method: "GET", url: "/global/health", responseStyle: "fields", throwOnError: false,
+  });
+  const version: string | undefined = reply.data?.version;
+  const code: string | undefined = reply.error?.code;
+  const numericMap: Direct = await raw.get<Record<number, Direct>>({
+    url: "/global/health", responseStyle: "data", throwOnError: true,
+  });
+  const variants: Direct | null = await raw.get<{ 200: Direct; "204": null }>({
+    url: "/global/health", responseStyle: "data", throwOnError: true,
+  });
   const body = await raw.get<Health>({ url: "/global/health" });
   const ok: boolean | undefined = body?.healthy;
   // @ts-expect-error Data-only results do not have response metadata.

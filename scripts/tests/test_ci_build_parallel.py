@@ -53,6 +53,7 @@ class CiBuildParallel(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         shutil.copytree(ROOT / ".ci", self.root / ".ci")
+        (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 0\n")
         (self.root / "Cargo.toml").write_text('cordis-rs = { git = "https://example.invalid/cordis" }\n')
         scripts = self.root / "scripts"
         scripts.mkdir()
