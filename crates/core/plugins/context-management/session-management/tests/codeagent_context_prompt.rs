@@ -5,8 +5,9 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 mod support;
 
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::context_prompt::ContextPrompt;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
@@ -29,6 +30,7 @@ use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use support::agent_runtime_events::stage_event;
 
 /// `CODEAGENT3_SIMPLE` 是进程级环境变量，而本文件的测试默认并行运行：
 /// 串行化全部测试，避免极简模式测试的窗口期内其它测试拿到极简提示词。

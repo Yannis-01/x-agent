@@ -69,7 +69,7 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
 /// 2. 先后以 Agent Runtime 的 target、宿主自己的 target 和无关 target 各发一条事件。
 /// 3. 断言 Agent Runtime 的事件只进入文件层，宿主事件只进入本机层，无关 target 两处都不进入。
 #[test]
-fn sdv_observability_routes_agent_runtime_events_only_to_the_runtime_log() {
+fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log() {
     let local = Captured::default();
     let runtime_log = Captured::default();
     let local_writer = local.clone();

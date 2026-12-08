@@ -115,7 +115,6 @@ where
     if let Some(change) = change {
         events::emit(
             &agent_instance.ctx,
-            &agent_instance.event_seq,
             &agent_instance.agent_context.identity,
             &events::project_status_change(&change),
         );
@@ -142,6 +141,10 @@ fn settle_run<H: LoopHandle + 'static>(
     let submission_id = active_run.submission_id.clone();
     let abort_requested = active_run.abort_requested;
     let consumed_steers = active_run.consumed_steers;
+    let stop_reason = result
+        .as_ref()
+        .ok()
+        .and_then(|report| report.as_ref().and_then(|report| report.stop_reason.clone()));
     let mut loop_outcome = LoopOutcome::Interrupted;
     let mut report_errors = Vec::new();
     let mut errors = Vec::new();
@@ -259,14 +262,18 @@ fn settle_run<H: LoopHandle + 'static>(
         None
     };
     let status_change = agent_instance.publish_state(&mut state);
+    let agent_state_after = state.agent_state;
     let settlement = events::RunSettlement {
+        identity: agent_instance.agent_context.identity.clone(),
         run_id,
         outcome: loop_outcome,
+        stop_reason,
         abort_requested,
         errors: report_errors,
         agent_error: state.fault,
         transition,
         status_change,
+        agent_state_after,
     };
     drop(state);
     agent_instance.publish_settlement(&settlement);
