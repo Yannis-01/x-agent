@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
 """Build the three Wiki desktop ZIPs inside Jenkins' Core checkout."""
 import argparse
+from contextlib import contextmanager
+import fcntl
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import tomllib
 from datetime import UTC, datetime
 from pathlib import Path
@@ -19,6 +23,7 @@ from release_assets import (
     valid_release_version,
 )
 from release_build import TARGET_PACKAGES, cargo_artifacts, command_output, source_state
+from publish_release import publish
 
 TARGETS = {
     "windows-x64": ("x86_64-pc-windows-msvc", ("xwin", "build")),
@@ -53,7 +58,53 @@ def compile_product(workspace, toolchain, backend, target, packages, env, cache)
     return binaries
 
 
-def build(tui, core_sha, tui_sha, destination):
+@contextmanager
+def cargo_output(cache):
+    cache.mkdir(parents=True, exist_ok=True)
+    with (cache / ".release-lock").open("a+b") as lease:
+        try:
+            fcntl.flock(lease, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            # A simultaneous build needs its own writable Cargo outputs through ZIP creation.
+            with tempfile.TemporaryDirectory(prefix="concurrent-", dir=cache) as private:
+                yield Path(private)
+        else:
+            yield cache
+
+
+def check_output_directory(destination):
+    if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
+        raise ReleaseError(f"invalid desktop release directory: {destination}")
+    if not destination.exists():
+        return
+    for item in destination.iterdir():
+        known = item.name == "SHA256SUMS" or any(
+            item.name.startswith("codeagent-") and item.name.endswith(f"-{platform}.zip")
+            and valid_release_version(item.name[len("codeagent-"):-len(f"-{platform}.zip")])
+            for platform in TARGETS
+        )
+        if not known or item.is_symlink() or not item.is_file():
+            raise ReleaseError(f"unexpected existing desktop release file: {item.name}")
+
+
+@contextmanager
+def staged_output(destination):
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix=".wiki-release-", dir=destination.parent))
+    published = False
+    try:
+        product = staging / "product"
+        product.mkdir()
+        yield product
+        publish(staging, destination, check_existing=check_output_directory)
+        published = True
+    finally:
+        # Keep the old set if the filesystem also refused the rollback rename.
+        if published or not (staging / "previous").exists():
+            shutil.rmtree(staging)
+
+
+def build_packages(tui, core_sha, tui_sha, destination, cache):
     if CORE == tui:
         raise ReleaseError("Core and TUI require separate Git checkouts")
     check_source(CORE, core_sha)
@@ -70,8 +121,6 @@ def build(tui, core_sha, tui_sha, destination):
     instant = datetime.fromtimestamp(epoch, UTC).isoformat(timespec="seconds").replace("+00:00", "Z")
     core_env = {**os.environ, "CODEAGENT3_VERSION": version, "CODEAGENT_BUILD_COMMIT": core_sha,
                 "CODEAGENT_BUILD_TIME": instant}
-    cache = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "wiki-desktop"
-    destination.mkdir(parents=True, exist_ok=False)
     checksums = []
     for platform, (target, backend) in TARGETS.items():
         core_bin = compile_product(CORE, "stable", backend, target, TARGET_PACKAGES,
@@ -90,6 +139,12 @@ def build(tui, core_sha, tui_sha, destination):
     check_source(CORE, core_sha)
     check_source(tui, tui_sha)
     (destination / "SHA256SUMS").write_text("".join(checksums), encoding="ascii")
+
+
+def build(tui, core_sha, tui_sha, destination):
+    cache = Path(os.environ.get("CARGO_TARGET_DIR", "target")).resolve() / "wiki-desktop"
+    with staged_output(destination) as product, cargo_output(cache) as target:
+        build_packages(tui, core_sha, tui_sha, product, target)
 
 
 if __name__ == "__main__":
