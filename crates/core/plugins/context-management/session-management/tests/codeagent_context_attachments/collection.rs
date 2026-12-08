@@ -385,9 +385,7 @@ async fn loop_lifecycle_hook_collects_and_writes_attachments() {
     // 执行域只按既有约定发布 agent loop 生命周期；上下文插件订阅它完成收集、序列化与写入，
     // 执行域不需要认识任何附件事件。
     use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
-    // 与插件订阅的是同一个类型，见 plugin/codeagent/context_attachments.rs 的说明。
-    #[allow(deprecated)]
-    use agent_runtime_contracts::services::execution_and_scheduling::LoopLifecycleWaterfall;
+    use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
     use agent_runtime_contracts::services::execution_and_scheduling::{
         LoopLifecycleHook, LoopLifecycleStage,
     };

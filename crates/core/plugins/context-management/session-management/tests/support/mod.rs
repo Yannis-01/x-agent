@@ -5,6 +5,7 @@
 // 每个测试二进制只用到本模块的一部分，未用项不是缺陷。
 #![allow(dead_code)]
 
+pub mod agent_runtime_events;
 pub mod env_lock;
 pub mod fake_model;
 pub mod http;

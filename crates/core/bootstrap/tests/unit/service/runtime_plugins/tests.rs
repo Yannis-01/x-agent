@@ -4,8 +4,7 @@
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
-#[allow(deprecated)]
-use agent_runtime_contracts::services::execution_and_scheduling::LoopLifecycleWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
