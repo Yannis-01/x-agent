@@ -1,0 +1,457 @@
+# Agent协同 · 子代理设计：类或组件设计（结构树与核心 trait）
+
+> 本文是 [Agent协同 · 子代理（Subagent）设计](../subagent.md) 的一部分，包含原设计文档的第 3.1.6.4 节的「1. 子模块结构树」与「2. 核心 trait 设计」。各章内容原样保留，章节编号沿用拆分前的设计文档。
+
+## 3.1.6.4 类或组件设计
+
+> **cloudmodeling 类图说明**：Rust trait/struct 不适用 UML 类图，本节用文本结构树（模块结构树）+ Rust trait/struct 代码块替代 UML 类图。`SubagentCoordinator`/`SubagentPorts` 聚合结构 + 五层内部 trait + 上游 trait 关系见 §2.1「聚合结构（契约服务槽 + 插件侧协调器）」与 §2.2 `Subagent` trait 代码块。
+
+### 1. subagent 子模块结构树
+
+```text
+crates/core/contracts/agent-coordination-contracts/         # 本仓契约 crate（裁决 3：原稿写"外仓"，已修订）
+├── Cargo.toml                  # name = agent-coordination-contracts
+└── src/
+    ├── lib.rs                  # 模块声明与根级重导出
+    ├── services.rs             # AgentCoordinationService（Service::NAME = "codeagent.agent.coordination"）
+    ├── error.rs                # AgentCoordinationError：32 个变体 + 稳定 code()
+    ├── ports.rs                # TaskRuntimePort + 任务值类型（TaskId/TaskHandle/TaskRegistration/
+    │                           # TaskProgress/TaskTerminalResult/TaskSnapshot/TaskError/QuotaReservation/
+    │                           # CancelOrigin/OutputRef）
+    ├── approval.rs             # ApprovalReplyPort + ApprovalChoice/ApprovalReplyError/UnavailableApprovalReply
+    ├── subagent/
+    │   ├── mod.rs
+    │   ├── type.rs             # DispatchInput/DispatchResult/SyncResult/BackgroundResult/InheritedResult/
+    │   │                       # SubagentTask/SubagentResult/SubagentStatus/SubagentForm/RecoveryCandidate/
+    │   │                       # RecoveryAttempt/RecoveryPipelineResult 等
+    │   └── api.rs              # Subagent trait（8 个方法，全部 BoxFuture）
+    └── team/                   # 团队契约（见团队文档）
+        ├── mod.rs
+        ├── type.rs
+        └── api.rs
+
+crates/core/plugins/execution-and-scheduling/agent-coordination/
+├── Cargo.toml                  # package.metadata.codeagent：domain=execution-and-scheduling, plugin_id=agent_coordination
+├── src/plugin.rs               # Cordis 入口：inject 声明七个必需 + 可选服务；apply 顺序注册工具/发布服务槽/注册静态段，
+│                               # 并登记一个有序 defer（注销工具 → drain_registration → 成员台账 drain → 注销静态段）
+├── src/plugin/factory.rs       # Factory / Activation
+├── src/config.rs               # AgentCoordinationConfig（teams_root）+ GateSettings（门控阈值与环境变量）
+├── src/error.rs                # 上游错误 → AgentCoordinationError 的映射
+├── src/context.rs              # 可信调用方视图（CallerView）
+├── src/descriptor.rs           # PLUGIN_ID / DESCRIPTOR（catalog 反查）
+├── src/ports/
+│   ├── mod.rs
+│   └── task_runtime.rs         # DisabledTaskRuntime：Task 落地前的任务运行时桩（恒不可用）
+├── src/tools/                  # 四个工具定义与执行体
+│   ├── mod.rs
+│   ├── agent_tool.rs           # Agent：普通派发 + 团队派生（团队开关关闭时该分支固定 feature_disabled）
+│   ├── team_tools.rs           # TeamCreate（Exclusive 执行模式）/ TeamDelete
+│   └── message_tool.rs         # SendMessage
+├── src/subagent/
+│   ├── mod.rs                  # 五层内部 trait 组合 + SubagentCoordinator（持 SubagentPorts，按 plan.form 选执行实现）
+│   ├── types.rs                # 内部类型：DispatchPlan / SubagentPorts / 台账记录
+│   ├── definition.rs           # 定义层（catalog.get + mode/工具/深度/MCP 校验）
+│   ├── dispatch.rs             # 派发层（路由/模型/隔离/同步后台优先级 + 门控）
+│   ├── execute_sync.rs         # SubagentExecution 实现之一：同步（create_session → run_agent → wait_submission）
+│   ├── execute_background.rs   # SubagentExecution 实现之二：后台（create_session → TaskRuntimePort::register → run_agent，立即返回）
+│   ├── execute_inherited.rs    # SubagentExecution 实现之三：继承型 fork（fork_session → run_agent，强制后台）
+│   ├── gating.rs               # DispatchGate：每父会话并发台账 + 每子代理深度台账（裁决 8）
+│   ├── result.rs               # 结果台账（去重/归属路由/空值标记/截断/批量等待）
+│   └── recovery.rs             # 续命与恢复（open_session/run_agent；候选来自进程内派发台账）
+├── src/team/                   # 团队六层与编排（archive/mailbox/identity/location/lifecycle/approval、
+│                               # members/membership 指针/liveness/shutdown/recovery/attachments）；详见团队文档
+└── tests/                      # 集成 tests/plugin.rs、tests/contract.rs 等；单元 tests/unit/；夹具 tests/support|fixtures/
+```
+
+> **对标原稿的删改**：原稿 `subagent/api.rs` 的职责写作"2 个恢复接口路由 + 5 类 SSE 事件发布"——该文件
+> 在本仓契约 crate 里只有 `Subagent` trait，REST 路由与 SSE 发布**均未落地**（实现设计 N1/N2）；
+> 原稿列的"并行工具上限计数"不在本模块（见 §3.1.6.1 §2.3）。团队子模块的文件（`team/members.rs` 等）
+> 只在团队文档中列树。
+
+### 2. 核心 trait 设计
+
+#### 2.1 聚合结构（契约服务槽 + 插件侧协调器）
+
+```rust
+// —— 契约 crate：crates/core/contracts/agent-coordination-contracts/src/services.rs ——
+/// 协同层对外发布的服务；只持有两个领域端口，不解释端口行为。
+pub struct AgentCoordinationService {
+    /// 子代理端口。
+    pub subagent: Arc<dyn Subagent>,
+    /// 团队端口（见团队文档）。
+    pub team: Arc<dyn AgentTeam>,
+}
+
+impl cordis_rs::Service for AgentCoordinationService {
+    /// 服务槽名：不带预留期的 `.v0` 后缀。
+    const NAME: &'static str = "codeagent.agent.coordination";
+}
+
+// —— 插件 crate：src/subagent/mod.rs ——
+/// 协调器的上游依赖，全部按 trait 注入；三种执行形态**各自**一个 `Arc<dyn SubagentExecution>`。
+pub struct SubagentPorts {
+    pub definition: Arc<dyn SubagentDefinition>,
+    pub dispatch: Arc<dyn SubagentDispatch>,
+    pub sync: Arc<dyn SubagentExecution>,
+    pub background: Arc<dyn SubagentExecution>,
+    pub inherited: Arc<dyn SubagentExecution>,
+    pub results: Arc<dyn SubagentResults>,
+    pub recovery: Arc<dyn SubagentRecovery>,
+    pub task_runtime: Arc<dyn TaskRuntimePort>,
+    /// 不是端口而是服务句柄：同一进程只应有一个运行时实例。
+    pub runtime: Arc<AgentRuntimeService>,
+}
+
+/// 子代理协调器：自己不持可变状态（台账在门控里，运行状态在运行时里，任务状态在任务端口里）。
+pub struct SubagentCoordinator {
+    /// 全部注入的上游依赖；构造之后不再变化。
+    ports: SubagentPorts,
+}
+
+impl SubagentCoordinator {
+    /// 按执行形态取实现：三种实现各自注入，协调器只做选择（不再有对外三态方法）。
+    fn execution(&self, form: SubagentForm) -> &Arc<dyn SubagentExecution> {
+        match form {
+            SubagentForm::Sync => &self.ports.sync,
+            SubagentForm::Background => &self.ports.background,
+            SubagentForm::InheritFork => &self.ports.inherited,
+        }
+    }
+}
+
+// —— 插件 crate：src/subagent/gating.rs ——
+/// 门控：每父会话的运行计数与派发记录 + 每子代理的深度台账；槽位释放时计数递减。
+pub struct DispatchGate { /* 内部为 Arc<Counters>：sessions + depths + limits */ }
+
+// —— 插件 crate：src/subagent/types.rs ——
+/// 单个父会话的状态；记录在终态之后仍保留（结果、终止与恢复都要读它）。
+pub struct ParentSessionState {
+    /// 当前运行中的子代理数（= 已占用且未释放的门控槽位数）。
+    pub running: u32,
+    /// 该父会话名下所有子代理的派发记录，按子代理标识排序。
+    pub records: BTreeMap<AgentId, DispatchRecord>,
+}
+```
+
+> **与设计原稿的差异（裁决 8/13）**：原稿把"任务表 + 并发计数 + 恢复候选"写在聚合结构的
+> `sessions: RwLock<HashMap<SessionId, ParentSessionState>>` 上，且恢复候选来自父会话转录扫描。
+> 实际由 `DispatchGate` 自持**进程内派发台账**：`DispatchRecord` 是唯一事实源（含 `DispatchPlan`
+> 快照，续命按它原样重建 `AgentOptions`）；恢复候选只取**状态为 `Failed` 且 `error_type ∈ {rate_limit,
+> api_error, no_response_requested}`** 的记录——`Terminated` 记录可续命（`resume_stopped`）但**永远不是
+> 候选**，`Completed`/`Running` 同理。进程重启后台账消失，续命与恢复按 `SessionRecordMissing` 拒绝（实现设计 N10）。
+
+#### 2.2 Subagent trait（对外接口，8 个方法）
+
+```rust
+// crates/core/contracts/agent-coordination-contracts/src/subagent/api.rs
+/// 端口方法的返回 Future（对象安全；不是 `async fn in trait`，也不用 `#[async_trait]`）。
+/// 实现方返回 `Box::pin(async move { .. })`，生命周期 `'a` 同时覆盖 `&'a self` 与借用的入参。
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// 子代理端口：派发、终止、续命、恢复与查询。实现方是 agent_coordination 插件。
+pub trait Subagent: Send + Sync {
+    /// 派发：定义解析 → 门控 → 派生 agent_id → create_session/fork_session → run_agent；
+    /// 同步形态在本方法内阻塞到结束，后台与继承型受理后立即返回。
+    /// 返回 [`DispatchResult`]，按**实际**形态分四支（`Sync`/`Background`/`Inherited`）。
+    fn dispatch<'a>(
+        &'a self,
+        input: DispatchInput,
+        caller: CallerContext,
+    ) -> BoxFuture<'a, Result<DispatchResult, AgentCoordinationError>>;
+
+    /// 终止：先 `abort(子会话)` 中断活动 Run，再 `dispose(子会话)` 结算排队输入；
+    /// 只能由该子代理的父级调用（`NotOwner`）。
+    fn terminate<'a>(
+        &'a self,
+        caller: &'a CallerContext,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<TerminateResult, AgentCoordinationError>>;
+
+    /// 续命：给已停止或运行中的子代理追加消息，按「运行中 > 已停止 > 仅有记录」路由。
+    fn resume_stopped<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        message: &'a str,
+    ) -> BoxFuture<'a, Result<ResumeResult, AgentCoordinationError>>;
+
+    /// 恢复候选：从进程内派发台账里筛出**状态 `Failed` 且失败类型已知**的记录，给出失败类型与推荐等级。
+    /// （`Terminated` 记录可续命，但不是候选。）
+    fn query_recovery_candidates<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<RecoveryCandidate>, AgentCoordinationError>>;
+
+    /// 批量恢复：对选定的标识逐个走续命链路，单个失败不影响其余。
+    fn batch_recover<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+        agent_ids: &'a [AgentId],
+    ) -> BoxFuture<'a, Result<RecoveryPipelineResult, AgentCoordinationError>>;
+
+    /// 单个子代理的结果视图（台账 + 运行时报告 + 子会话转录合成）。
+    fn get_subagent_result<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>>;
+
+    /// 批量等待到终态；超时不是错误，返回当时的观察结果。
+    fn wait_subagents<'a>(
+        &'a self,
+        agent_ids: &'a [AgentId],
+        timeout: Option<std::time::Duration>,
+    ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>>;
+
+    /// 列出一个父会话下的全部子代理任务。
+    fn list_subagents<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SubagentTask>, AgentCoordinationError>>;
+}
+```
+
+> **与设计原稿的差异**：原稿把 `dispatch_sync`/`dispatch_background`/`dispatch_inherited` 当对外方法
+> （共 11 个），并且用 `#[async_trait]`。实际交付里**三态是执行层的三个 `SubagentExecution` 实现**
+> （`SyncExecution`/`BackgroundExecution`/`InheritedExecution`），由 `plan.form` 在协调器内部选择，
+> 对外只有 `dispatch` 一个入口；trait 用 `BoxFuture` 保证对象安全（裁决 6）。返回类型是
+> `AgentCoordinationError`（原稿写作 `AgentCollabError`；现名以契约 crate 为准），标识一律 `core_contracts::AgentId`/`SessionId`。
+
+#### 2.3 关键数据结构
+
+```rust
+/// 子代理任务状态（F-SA-08 任务状态）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SubagentStatus {
+    /// 已创建、尚未开始
+    Pending,
+    /// 正在执行
+    Running,
+    /// 正常完成（终态）
+    Completed,
+    /// 执行失败（终态）
+    Failed,
+    /// 被用户、父级或回合中止（终态）
+    Terminated,
+}
+
+/// 子代理执行形态（三态）
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentForm {
+    /// 同步子代理：跟随父回合，阻塞，不登记任务
+    Sync,
+    /// 后台子代理：独立任务，可跨回合，经 `TaskRuntimePort` 登记任务
+    Background,
+    /// 继承型 fork：继承父上下文，强制后台，临时工作区，经 `TaskRuntimePort` 登记任务
+    InheritFork,
+}
+
+/// 派发输入（F-SA-01 创建子代理任务）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DispatchInput {
+    /// 任务描述（用于列表展示和结果通知的简短说明，必填）
+    pub description: String,
+    /// 任务说明（目标、输入、边界和验收标准，必填）
+    pub task_prompt: String,
+    /// 代理类型（可选；未指定用通用代理）
+    pub agent_type: Option<String>,
+    /// 运行方式（可选；`None` 表示由派发层按默认规则决定）
+    pub run_mode: Option<RunMode>,
+    /// 是否显式请求继承父上下文（继承型 fork）；路由优先级最高的请求。
+    ///
+    /// `#[serde(default)]`：旧载荷没有这个字段时按"未请求"处理，不会被读成继承型。
+    pub inherit_context: bool,
+    /// 注册名（运行中续发消息的地址，可选）
+    pub register_name: Option<String>,
+    /// 隔离方式（可选；当前只支持临时工作区）
+    pub isolation: Option<IsolationMode>,
+}
+
+/// 父会话视角下的一条子代理任务记录（对外投影）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentTask {
+    /// 提交给运行时的 submission 标识；尚未受理时为 `None`
+    pub submission_id: Option<String>,
+    /// 子代理标识（= 子会话标识）
+    pub agent_id: AgentId,
+    /// 父代理标识：**总是**发起这次派发的调用方代理标识，主会话派发也不例外。
+    ///
+    /// 字段是 `Option` 为了兼容既有载荷与读不到调用方身份的恢复路径，**不要**理解成
+    /// "主会话派发时为 `None`"（派发层固定写 `Some(caller.agent_id)`）。
+    pub parent_agent_id: Option<AgentId>,
+    /// 父会话标识
+    pub parent_session_id: SessionId,
+    /// 请求的代理类型名；未指定时为 `None`
+    pub agent_type: Option<String>,
+    /// 任务描述
+    pub description: String,
+    /// 派发时确定的执行形态
+    pub form: SubagentForm,
+    /// 当前状态
+    pub status: SubagentStatus,
+    /// 任务创建时间 / 最后一次状态更新时间 / 进入终态的时间（未终态为 `None`）
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+    pub terminal_at: Option<DateTime<Utc>>,
+}
+
+/// 派发结果（三态分支返回）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "form")]
+pub enum DispatchResult {
+    /// 同步执行结果
+    Sync(SyncResult),
+    /// 后台执行结果
+    Background(BackgroundResult),
+    /// 继承型 fork 结果
+    Inherited(InheritedResult),
+}
+
+/// 同步执行结果（F-SA-06）
+/// 业务投影：content ← RunReport.reply，tool_calls/usage ← RunReport.usage，
+/// duration_ms 由执行层计时，agent_id 为子代理 ID（= 子会话 ID），actual_form 说明是否降级同步。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SyncResult {
+    /// 最终内容（结果为空时标记"无输出"）
+    pub content: Option<String>,
+    /// 工具次数
+    pub tool_calls: u32,
+    /// 时长（毫秒）
+    pub duration_ms: u64,
+    /// 用量
+    pub usage: UsageSummary,
+    /// 代理标识
+    pub agent_id: AgentId,
+    /// 是否实际后台（后台不可用时降级为同步，结果中说明）
+    pub actual_form: SubagentForm,
+}
+
+/// 后台执行结果（F-SA-07）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BackgroundResult {
+    /// 代理标识
+    pub agent_id: AgentId,
+    /// 任务描述
+    pub description: String,
+    /// 任务说明
+    pub task_prompt: String,
+    /// 输出位置
+    pub output_path: PathBuf,
+    /// 结果归属
+    pub result_owner: ResultOwner,
+    /// 关联的任务编号（`TaskRuntimePort::register` 分配）
+    pub task_id: TaskId,
+}
+
+/// 继承型 fork 结果（F-SA-12）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InheritedResult {
+    /// 代理标识
+    pub agent_id: AgentId,
+    /// 关联的任务编号（`TaskRuntimePort::register` 分配）
+    pub task_id: TaskId,
+    /// 临时工作区路径（有变更时保留，无变更时清理）
+    pub workspace_path: Option<PathBuf>,
+    /// 临时工作区分支信息
+    pub workspace_branch: Option<String>,
+}
+
+/// 定义层解析结果（内部类型，**不是**对外契约）：执行层只读它，不回查定义目录。
+pub struct ResolvedDefinition {
+    /// 定义名（展示与诊断用）
+    pub definition_name: String,
+    /// 定义给出的系统提示词；执行层原样使用
+    pub system_prompt: String,
+    /// 定义给出的工具策略；`None` 表示不施加白名单或禁用限制
+    pub tool_policy: Option<ToolPolicy>,
+    /// 定义给出的模型；`None` 表示沿用宿主默认
+    pub model: Option<ModelRef>,
+    /// 定义给出的会话权限模式（`snake_case` 名称）
+    pub permission_mode: Option<String>,
+    /// 定义给出的隔离方式；当前只支持临时 git worktree
+    pub isolation: Option<IsolationMode>,
+    /// 本次运行的最大轮次；`None` 表示不额外限制
+    pub max_turns: Option<u32>,
+    /// 定义是否要求后台执行（与请求的 `run_mode` 一起参与形态判定）
+    pub background: bool,
+}
+
+/// 恢复候选（**领域类型**，不再从 core-wire 重导出；字段为下划线命名）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryCandidate {
+    /// 子代理标识（= 子会话标识）
+    pub agent_id: AgentId,
+    /// 失败类型，决定恢复策略
+    pub error_type: RecoveryCandidateErrorType,
+    /// 推荐等级
+    pub status: RecoveryCandidateStatus,
+    /// 失败摘要（无内容时写“无输出”）
+    pub summary: String,
+}
+
+/// 恢复候选的失败类型（序列化 `snake_case`：`rate_limit`/`api_error`/`no_response_requested`）。
+///
+/// 注意：`api_error` 在这里是**失败类型取值**，不是候选上的布尔字段——原稿的 `api_error: bool`
+/// 已删除（可由 `error_type != NoResponseRequested` 推导，留着就是第二个事实源）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryCandidateErrorType {
+    RateLimit,
+    ApiError,
+    NoResponseRequested,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RecoveryCandidateStatus {
+    RecommendedRetry,
+    ManualRetry,
+}
+
+/// 单个子代理的恢复执行结果（领域类型）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryAttempt {
+    /// 被恢复的子代理标识
+    pub agent_id: AgentId,
+    /// 这次恢复是否成功
+    pub success: bool,
+    /// 失败原因；成功时为 `None`
+    pub error: Option<String>,
+}
+
+/// 恢复管线结果（领域类型）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecoveryPipelineResult {
+    /// 每个被受理子代理的恢复结果
+    pub attempts: Vec<RecoveryAttempt>,
+    /// 未被受理的子代理标识（不在候选中、会话已失效等）
+    pub rejected_agent_ids: Vec<AgentId>,
+}
+```
+
+> **与设计原稿的差异（裁决 1/13）**：原稿把 `RecoveryCandidate`/`RecoveryAttemptResult`/
+> `RecoveryStatusEntry`/`RecoveryPipelineResult` 当作 core-wire 的传输形状（camelCase、字段全是 JSON 名、
+> 双层可空 `Option<Option<..>>`、带 `statusPayload`）直接重导出。实际交付在契约 crate 里定义**领域类型**，
+> 传输形状由 REST 轮次再映射（N1 未落地）；`RecoveryStatusEntry`/`statusPayload` 这两层包装没有被采用。
+
+
+```rust
+/// 子代理结果查询（F-SA-08 任务状态 / 输出文件与查询入口提供分层读取）
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubagentResult {
+    /// 代理标识
+    pub agent_id: AgentId,
+    /// 任务编号；同步子代理没有任务运行时编号时为 `None`
+    pub task_id: Option<TaskId>,
+    /// 任务状态（Pending/Running/Completed/Failed/Terminated）
+    pub status: SubagentStatus,
+    /// 最终内容摘要（按 `RESULT_MAX_CHARS` 截断，保留尾部关键信息）
+    pub summary: Option<String>,
+    /// 输出位置（`TaskRuntimePort::output_ref` 给出的引用；没有输出文件时为 `None`）
+    pub output_path: Option<PathBuf>,
+    /// 终态时间戳（未终态时为 None）
+    pub terminal_at: Option<DateTime<Utc>>,
+    /// 用量
+    pub usage: Option<UsageSummary>,
+    /// 失败原因类型（失败时携带，用于恢复候选识别）
+    pub error_type: Option<String>,
+}
+```
+
