@@ -1,6 +1,8 @@
 # CodeAgent Python SDK
 
-从本仓构建 SDK 时，运行 `python -m build clients/agent-client-sdk/python`。构建从公共 OpenAPI 快照生成 v1/v2 的同步与异步接口和模型。仓内首次构建缺少快照时会调用 Rust 导出器，需要其锁定的依赖。发行的 sdist 已含生成层，可直接构建 wheel。
+CI 导出公共 OpenAPI 后运行 `bash .ci/build-python-sdk.sh`，将生成的 v1/v2 接口和模型打进 `clients/agent-client-sdk/python/dist/` 下的 wheel。本地可用 Python 3.10+ 和 pip 运行同一脚本。
+
+如需同时生成源码包和 wheel，运行 `python -m build clients/agent-client-sdk/python`。构建从公共 OpenAPI 快照生成 v1/v2 的同步与异步接口和模型。仓内首次构建缺少快照时会调用 Rust 导出器，需要其锁定的依赖。发行的 sdist 已含生成层，可直接构建 wheel。
 
 ```python
 from codeagent_sdk import create_code_agent_server

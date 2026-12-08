@@ -53,7 +53,8 @@ class CiBuildParallel(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         shutil.copytree(ROOT / ".ci", self.root / ".ci")
-        (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 0\n")
+        for sdk in ("typescript", "python"):
+            (self.root / f".ci/build-{sdk}-sdk.sh").write_text("exit 0\n")
         (self.root / "Cargo.toml").write_text('cordis-rs = { git = "https://example.invalid/cordis" }\n')
         scripts = self.root / "scripts"
         scripts.mkdir()
@@ -147,7 +148,13 @@ class CiBuildParallel(unittest.TestCase):
         self.assertFalse(any(self.root.glob("linux-*.pid")))
 
     def test_typescript_failure_still_publishes_core_and_reports_gate(self):
-        (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 37\n")
+        self.assert_sdk_failure_preserves_core("typescript")
+
+    def test_python_failure_still_publishes_core_and_reports_gate(self):
+        self.assert_sdk_failure_preserves_core("python")
+
+    def assert_sdk_failure_preserves_core(self, sdk):
+        (self.root / f".ci/build-{sdk}-sdk.sh").write_text("exit 37\n")
         self.release("windows-x86_64")
         self.release("gate")
         self.start(CI_EVENT="merge_request")
