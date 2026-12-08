@@ -58,9 +58,12 @@ struct FunctionDelta {
     arguments: Option<String>,
 }
 
+/// Chat SSE 流的用量回执校验策略。
 #[derive(Clone, Copy)]
 pub enum UsageMode {
+    /// 每个响应最多接受一份用量回执。
     Strict,
+    /// 允许网关重复发送终态回执，重复回执的计量结果必须一致。
     GatewayFinal,
 }
 
