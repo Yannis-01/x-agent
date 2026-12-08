@@ -73,15 +73,33 @@ impl LoopEngine {
         };
         let ended_at_ms = now_ms();
         let part = match result {
-            ToolResult::Completed(output) => {
-                tool_completed(&identity, id, name, input, output, started_at_ms, ended_at_ms)
-            }
-            ToolResult::Cancelled => {
-                tool_failed(&identity, id, name, input, "operation was cancelled", started_at_ms, ended_at_ms)
-            }
-            ToolResult::Failed(error) | ToolResult::Rejected(error) => {
-                tool_failed(&identity, id, name, input, error, started_at_ms, ended_at_ms)
-            }
+            ToolResult::Completed(output) => tool_completed(
+                &identity,
+                id,
+                name,
+                input,
+                output,
+                started_at_ms,
+                ended_at_ms,
+            ),
+            ToolResult::Cancelled => tool_failed(
+                &identity,
+                id,
+                name,
+                input,
+                "operation was cancelled",
+                started_at_ms,
+                ended_at_ms,
+            ),
+            ToolResult::Failed(error) | ToolResult::Rejected(error) => tool_failed(
+                &identity,
+                id,
+                name,
+                input,
+                error,
+                started_at_ms,
+                ended_at_ms,
+            ),
             ToolResult::Skipped | ToolResult::OutcomeUnknown => return,
         };
         let _ = emit_part_updated(plugin_ctx, &identity.session_id, part);
@@ -167,7 +185,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
             return Preparation::Unavailable;
         };
         if let PreparedSlot::Settled(result) = &slot {
-            self.record(slots, index, result.clone());
+            self.record(slots, index, result.clone(), None);
         }
         Preparation::Ready(slot)
     }
@@ -177,15 +195,22 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     /// 每个调用得到结果都经过这里：准备时就已经确定的、执行出来的、运行取消后不再
     /// 执行的、运行时不可用的。终态紧跟结果发布，客户端才不会把一次已经结束的调用
     /// 一直显示为运行中，或者在运行结束时显示为已取消。
-    fn record(&self, slots: &mut ResultSlots<ToolResult>, index: usize, result: ToolResult) {
-        self.runtime.settle(self.ctx, index, &result);
+    fn record(
+        &self,
+        slots: &mut ResultSlots<ToolResult>,
+        index: usize,
+        result: ToolResult,
+        effective: Option<serde_json::Value>,
+    ) {
+        self.runtime
+            .settle(self.ctx, index, &result, effective.as_ref());
         slots.put(index, result);
     }
 
     /// 把从 `from` 起的每个调用记为同一个结果：这些调用不再准备或执行，各有一个结果。
     fn fill_from(&self, slots: &mut ResultSlots<ToolResult>, from: usize, result: ToolResult) {
         for index in from..slots.len() {
-            self.record(slots, index, result.clone());
+            self.record(slots, index, result.clone(), None);
         }
     }
 
@@ -244,8 +269,8 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         let PreparedSlot::Runnable { call, .. } = slot else {
             return;
         };
-        let result = self.invoke_or_cancel(call.clone()).await;
-        self.record(slots, index, result);
+        let (result, effective) = self.invoke_or_cancel(call.clone()).await;
+        self.record(slots, index, result, effective);
     }
 
     /// 执行一个调用，返回它的结果；本次运行被取消时不再等待它。
@@ -257,15 +282,18 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     ///
     /// 只有用户中止会取消令牌。扩展要求停止或预算用尽只登记停止原因，这里的等待
     /// 不受影响，工具仍然运行到结束。
-    async fn invoke_or_cancel(&self, call: ToolPreparedCall) -> ToolResult {
+    async fn invoke_or_cancel(
+        &self,
+        call: ToolPreparedCall,
+    ) -> (ToolResult, Option<serde_json::Value>) {
         if self.ctx.is_cancelled() {
-            return ToolResult::Cancelled;
+            return (ToolResult::Cancelled, None);
         }
         let mut invoke = self.runtime.invoke(call);
         tokio::select! {
             biased;
             result = &mut invoke => result,
-            () = self.ctx.cancelled() => ToolResult::Cancelled,
+            () = self.ctx.cancelled() => (ToolResult::Cancelled, None),
         }
     }
 
@@ -287,14 +315,14 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
                 PreparedSlot::Settled(_) => None,
             })
             .collect();
-        let executed: Vec<(usize, ToolResult)> = futures_util::future::join_all(
-            running
-                .into_iter()
-                .map(|(index, call)| async move { (index, self.invoke_or_cancel(call).await) }),
-        )
-        .await;
-        for (index, result) in executed {
-            self.record(slots, index, result);
+        let executed: Vec<(usize, ToolResult, Option<serde_json::Value>)> =
+            futures_util::future::join_all(running.into_iter().map(|(index, call)| async move {
+                let (result, effective) = self.invoke_or_cancel(call).await;
+                (index, result, effective)
+            }))
+            .await;
+        for (index, result, effective) in executed {
+            self.record(slots, index, result, effective);
         }
     }
 }
@@ -338,13 +366,20 @@ trait BatchRuntime {
     fn invoke<'a>(
         &'a self,
         call: ToolPreparedCall,
-    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = (ToolResult, Option<serde_json::Value>)> + Send + 'a>>;
 
     /// 一个调用得到了结果。默认什么都不做，所以不连接宿主的替身运行时不需要处理它；
     /// 真实的工具运行时在这里发布这次调用的终态。
     ///
     /// `index` 是这次调用在本轮里的下标，调用本身按这个下标从 `ctx` 里取。
-    fn settle(&self, _ctx: &LoopContext, _index: usize, _result: &ToolResult) {}
+    fn settle(
+        &self,
+        _ctx: &LoopContext,
+        _index: usize,
+        _result: &ToolResult,
+        _effective: Option<&serde_json::Value>,
+    ) {
+    }
 }
 
 impl BatchRuntime for LoopEngine {
@@ -359,15 +394,28 @@ impl BatchRuntime for LoopEngine {
     fn invoke<'a>(
         &'a self,
         call: ToolPreparedCall,
-    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = (ToolResult, Option<serde_json::Value>)> + Send + 'a>> {
         Box::pin(self.invoke_tool(call))
     }
 
-    fn settle(&self, ctx: &LoopContext, index: usize, result: &ToolResult) {
+    fn settle(
+        &self,
+        ctx: &LoopContext,
+        index: usize,
+        result: &ToolResult,
+        effective: Option<&serde_json::Value>,
+    ) {
         let Some(call) = tool_call_at(ctx, index) else {
             return;
         };
-        self.publish_tool_state(ctx, call.id, call.name, call.input, result);
+        // 展示用实际生效的输入；模型历史与会话仍保留模型原始输入。
+        self.publish_tool_state(
+            ctx,
+            call.id,
+            call.name,
+            effective.unwrap_or(call.input),
+            result,
+        );
     }
 }
 

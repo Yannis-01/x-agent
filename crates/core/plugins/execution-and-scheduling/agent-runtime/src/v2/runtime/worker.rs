@@ -141,6 +141,7 @@ fn settle_run<H: LoopHandle + 'static>(
     let run_id = active_run.run_id.clone();
     let submission_id = active_run.submission_id.clone();
     let abort_requested = active_run.abort_requested;
+    let consumed_steers = active_run.consumed_steers;
     let mut loop_outcome = LoopOutcome::Interrupted;
     let mut report_errors = Vec::new();
     let mut errors = Vec::new();
@@ -194,6 +195,27 @@ fn settle_run<H: LoopHandle + 'static>(
         }
         _ => None,
     };
+    // 插队输入没有独立的 Run：它们的终态借用消费它们的这次 Run 的报告，
+    // 调用方的 `wait(submission_id)` 因此同样能拿到稳定结果。
+    for steer in consumed_steers {
+        let outcome = match &outcome {
+            SubmissionOutcome::Executed(run) => SubmissionOutcome::Executed(run.clone()),
+            SubmissionOutcome::NotProcessed(reason) => {
+                SubmissionOutcome::NotProcessed(reason.clone())
+            }
+            SubmissionOutcome::CancelledBeforeStart => SubmissionOutcome::CancelledBeforeStart,
+        };
+        agent_instance.record_settlement(
+            &mut state,
+            SubmissionReport {
+                submission_id: steer,
+                run_id: Some(run_id.clone()),
+                outcome,
+                abort_requested,
+                errors: errors.clone(),
+            },
+        );
+    }
     agent_instance.record_settlement(
         &mut state,
         SubmissionReport {
@@ -204,14 +226,19 @@ fn settle_run<H: LoopHandle + 'static>(
             errors,
         },
     );
+    // 本轮结束后残留的插队输入：第一条转入排队队列，负责触发下一轮 Run；
+    // 其余留在 steer 队列，由下一轮上下文装配阶段的附件收集 waterfall 注入。
+    if let Some(input) = state.steer.take_first() {
+        state.followup.insert_ordered(input);
+    }
     if state.fault.is_some() {
         agent_instance.settle_pending_inputs(&mut state, NotProcessedReason::Faulted);
     } else if let Some(reason) = failed {
         agent_instance.settle_pending_inputs(&mut state, reason);
-    } else if let Some(next_input) = state.pending_inputs.pop_front() {
+    } else if let Some(next_input) = state.followup.pop() {
         agent_instance.begin_run(&mut state, next_input);
     }
-    let has_pending = state.active_run.is_some() || !state.pending_inputs.is_empty();
+    let has_pending = state.active_run.is_some() || !state.followup.is_empty();
     let facts = state::InstanceFacts {
         active_run: state.active_run.is_some(),
     };

@@ -12,4 +12,5 @@ pub use permission_approval::{
     ToolExecuteAskRequest, ToolExecuteAskResolution, ToolExecuteAskRoute,
 };
 pub use plugin::permission_approval::PermissionApprovalPlugin;
+pub use plugin::permission_explanation::PermissionExplanationPlugin;
 pub use plugin::{Activation, Factory};

@@ -142,7 +142,7 @@ cargo test --offline --locked -p codeagent-plugin-session-management --test stor
 cargo test --offline --locked -p codeagent-plugin-model-custom -p codeagent-plugin-model-providers -p codeagent-plugin-cac-llm
 cargo test --offline --locked -p core-bootstrap --lib --test model_catalog
 cargo test --offline --locked -p codeagent-core --test model_stream_signals -- --include-ignored
-cargo test --offline --locked -p core-sdk --test transport_contract --test loopback
+cargo test --offline --locked -p codeagent-core --test rust_sdk
 
 # 可选真实 Rust 流测试。文件须含可直读的 fixture 凭据。
 $env:CODEAGENT_TEST_MODEL_SETTINGS = "$env:USERPROFILE/.cac/settings.json"

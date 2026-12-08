@@ -7,9 +7,10 @@ pub use plugin::{
 
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
-    KernelMessage, KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply,
-    TextOperation, TextProviderIdentity,
+    KernelMessage, KernelModelProvider, KernelModelRequest, ModelChunk, ModelChunkStream,
+    ModelFailure, ModelReply, TextOperation, TextProviderIdentity,
 };
+use futures_util::StreamExt;
 use http::HeaderValue;
 use sha2::{Digest, Sha256};
 use std::{
@@ -22,6 +23,8 @@ use tool_execution_contracts::services::TextToolCatalog;
 
 use cac_codec_openai as protocol;
 mod transport;
+
+const PROVIDER_ID: &str = "codeagent.provider.loopback-text";
 
 #[derive(Debug, Error, Eq, PartialEq)]
 pub enum ProviderConfigError {
@@ -130,11 +133,11 @@ impl LoopbackModelProvider {
                 Instant::now() + Duration::from_secs(5),
                 "local-service".into(),
             );
-            transport::within_call(
-                &context,
+            collect_reply(
                 transport::stream(self.address, bearer, payload, &[], &context),
+                &context,
             )
-            .await?
+            .await
         } else {
             let response = tokio::time::timeout(
                 Duration::from_secs(5),
@@ -232,10 +235,75 @@ impl LoopbackModelProvider {
             }
         }
         TextProviderIdentity {
-            plugin_id: "codeagent.provider.loopback-text".into(),
+            plugin_id: PROVIDER_ID.into(),
             plugin_version: env!("CARGO_PKG_VERSION").into(),
             config_digest: digest.finalize().into(),
         }
+    }
+
+    /// 使用当前 Turn 的凭据发送回环请求，将 SSE 或 JSON 结果统一成内核分片。
+    fn stream_chunks<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        Box::pin(async_stream::stream! {
+            let target = transport::within_call(&context, async {
+                let payload = protocol::encode(
+                    &request,
+                    protocol::ChatOptions {
+                        model: &self.model,
+                        tools: &self.tools,
+                        streaming: self.streaming,
+                        tool_catalog: &self.tool_catalog,
+                        controls: protocol::ModelControls::default(),
+                    },
+                )?;
+                let bearer = self.request_bearer(&context).await?;
+                Ok::<_, ErrorCategory>((payload, bearer))
+            }).await;
+            let (payload, bearer) = match target {
+                Ok(target) => target,
+                Err(error) => {
+                    yield ModelChunk::Finish(Err(error.into()));
+                    return;
+                }
+            };
+            if self.streaming {
+                let mut chunks = transport::stream(self.address, bearer.as_ref(), payload, &self.tools, &context);
+                while let Some(chunk) = chunks.next().await {
+                    yield chunk;
+                }
+            } else {
+                let result = transport::within_call(&context, transport::complete(self.address, bearer.as_ref(), payload))
+                    .await.map_err(ModelFailure::from).and_then(|body| protocol::decode(&body, &self.tools));
+                if let Ok(reply) = &result {
+                    yield model_inference_support::completed_block(reply);
+                }
+                yield ModelChunk::Finish(result);
+            }
+        })
+    }
+
+    /// 有版本化凭据解析器时读取本轮固定的 Bearer，否则使用启动时配置的静态凭据。
+    async fn request_bearer(
+        &self,
+        context: &CallContext,
+    ) -> Result<Option<HeaderValue>, ErrorCategory> {
+        let Some(resolver) = &self.credentials else {
+            return Ok(self.bearer.clone());
+        };
+        let turn = context.turn_id.clone().ok_or(ErrorCategory::Conflict)?;
+        resolver
+            .bearer(turn)
+            .await?
+            .map(|value| {
+                let mut header =
+                    HeaderValue::from_str(value.expose()).map_err(|_| ErrorCategory::Validation)?;
+                header.set_sensitive(true);
+                Ok(header)
+            })
+            .transpose()
     }
 }
 
@@ -257,43 +325,25 @@ impl KernelModelProvider for LoopbackModelProvider {
         request: KernelModelRequest<'_>,
         context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
-        transport::within_call(&context, async {
-            let encoded = protocol::encode(
-                &request,
-                protocol::ChatOptions {
-                    model: &self.model,
-                    tools: &self.tools,
-                    streaming: self.streaming,
-                    tool_catalog: &self.tool_catalog,
-                    controls: protocol::ModelControls::default(),
-                },
-            )?;
-            let live;
-            let bearer = if let Some(resolver) = &self.credentials {
-                let turn = context.turn_id.clone().ok_or(ErrorCategory::Conflict)?;
-                live = resolver
-                    .bearer(turn)
-                    .await?
-                    .map(|value| {
-                        let mut header = HeaderValue::from_str(value.expose())
-                            .map_err(|_| ErrorCategory::Validation)?;
-                        header.set_sensitive(true);
-                        Ok::<_, ErrorCategory>(header)
-                    })
-                    .transpose()?;
-                live.as_ref()
-            } else {
-                self.bearer.as_ref()
-            };
-            if self.streaming {
-                return transport::stream(self.address, bearer, encoded, &self.tools, &context)
-                    .await;
-            }
-            let body = transport::complete(self.address, bearer, encoded).await?;
-            Ok(protocol::decode(&body, &self.tools))
-        })
-        .await?
+        collect_reply(self.stream_chunks(request, context.clone()), &context).await
     }
+}
+
+/// 聚合内核流到唯一终态，同时逐段转发正文供已有的预览消费者使用。
+async fn collect_reply(
+    mut chunks: ModelChunkStream<'_>,
+    context: &CallContext,
+) -> Result<ModelReply, ModelFailure> {
+    while let Some(chunk) = chunks.next().await {
+        match chunk {
+            ModelChunk::TextDelta { text, .. } => context.emit_token(&text),
+            ModelChunk::Finish(result) => return result,
+            _ => {}
+        }
+    }
+    Err(ModelFailure::from_detail(
+        core_contracts::ModelFailureDetail::Truncated,
+    ))
 }
 
 pub fn bearer_header(token: &str) -> Result<HeaderValue, ProviderConfigError> {

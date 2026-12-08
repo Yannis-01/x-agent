@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# ==============================================================================
+# =======================================================================
 # 【CI 流水线专用脚本 · 请勿在本地直接执行】
 #
 # 本脚本仅供 Jenkins CI 沙箱环境调用，强依赖平台注入的 CI SDK 命令
@@ -30,7 +30,7 @@ set -euo pipefail
 #      - Windows x86_64 .exe（原生 MSVC，需 rustup target add x86_64-pc-windows-msvc 与 clang / lld / cargo-xwin）：
 #          XWIN_ARCH=x86_64 cargo xwin build --release --target x86_64-pc-windows-msvc --locked
 #      - Windows 上编 Linux 产物：推荐在 WSL2 中执行上述 cargo zigbuild 命令，或在 Windows 安装 zig + cargo-zigbuild
-# ==============================================================================
+# =======================================================================
 
 export PATH="$HOME/.cargo/bin:$PATH"
 # Cargo 从上游默认分支解析 Git 依赖，使用系统 Git 的流水线认证配置。
@@ -112,6 +112,11 @@ else
     python_rc=$?
 fi
 if (( sdk_rc == 0 )); then sdk_rc=$python_rc; fi
+
+rust_sdk_rc=0
+runWithLog --name "Build and verify Rust SDK packages" package-rust-sdks.log \
+    python3 -B scripts/package_rust_sdks.py --save-dist --out-dir "$parallel_dir/rust-sdk" || rust_sdk_rc=$?
+if (( sdk_rc == 0 )); then sdk_rc=$rust_sdk_rc; fi
 
 cancelled=0
 trap 'cancelled=129' HUP

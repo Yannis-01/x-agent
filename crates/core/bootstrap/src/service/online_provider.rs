@@ -41,6 +41,7 @@ impl LocalService {
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
+            &self.data_dir,
         )
         .await?;
         self.serve(

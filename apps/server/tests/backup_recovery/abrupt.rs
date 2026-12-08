@@ -143,7 +143,7 @@ struct FixtureProcess {
 impl FixtureProcess {
     fn launch(data: &Path, profile: &Path, log: &str) -> Self {
         let log = data.join(log);
-        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent-server"));
+        let mut command = Command::new(env!("CARGO_BIN_EXE_codeagent"));
         let child = command
             .arg("--data-dir")
             .arg(data)

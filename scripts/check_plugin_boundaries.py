@@ -13,7 +13,7 @@ PLUGIN_DOMAINS = {
 }
 # Host-facing composition plugins that coordinate several domains sit directly under
 # plugins/ instead of claiming one business domain. Their domain label is the directory name.
-ROOT_LEVEL_PLUGINS = {"session-controller"}
+ROOT_LEVEL_PLUGINS = {"session-controller", "task-jobs"}
 WIRE_DEPENDENCIES = {"serde", "serde_json", "schemars"}
 NON_CODE = re.compile(
     r"//[^\n]*|/\*|(?P<raw>(?:br|cr|r)(?P<hashes>\#*)\")|(?:b|c)?\""
@@ -181,6 +181,7 @@ CONTRACTS_PACKAGES = {
     "identity-and-credentials-contracts", "authorization-and-approval-contracts",
     "background-jobs-contracts", "observability-service-contracts", "storage-contracts",
     "fs-contracts", "plugin-framework-contracts", "sdk-integration-contracts",
+    "task-jobs-contracts",
 }
 FLAGHUB_PACKAGE = "codeagent-flaghub-sdk"
 FLAGHUB_REPOSITORY = re.compile(
@@ -218,7 +219,7 @@ def layer_of(location):
     if parts[:3] == PLUGIN_ROOT:
         return "plugin"
     if parts[:3] == ("crates", "core", "contracts"):
-        return "sdk" if location == Path("crates/core/contracts/core-sdk") else "contract"
+        return "contract"
     if parts[:3] == ("crates", "core", "wire"):
         return "wire"
     if location.is_relative_to(BOOTSTRAP):
@@ -297,7 +298,7 @@ def dependency_problems(root, location, name, dependency, base):
         target_layer = layer_of(destination)
     else:
         return problems
-    if layer == "plugin" and target_layer in {"plugin", "runtime", "app", "client", "sdk"}:
+    if layer == "plugin" and target_layer in {"plugin", "runtime", "app", "client"}:
         # Permission and approval keep their protocols inside their own plugin crates, so the approval
         # plugin is allowed to depend on the permission plugin for the types they share.
         allowed_plugin_dependency = (location.name == "permission-approval" and name == "codeagent-plugin-permission"
@@ -314,10 +315,10 @@ def dependency_problems(root, location, name, dependency, base):
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}
-    if layer in shared and target_layer in {"plugin", "runtime", "app", "client", "sdk", "adapter"}:
+    if layer in shared and target_layer in {"plugin", "runtime", "app", "client", "adapter"}:
         problems.append(f"{location}: shared code must not depend on {destination}")
-    if layer in {"client", "sdk"} and (target_layer in {"plugin", "runtime", "app", "cordis", "adapter"}
-                                       or destination.is_relative_to(PRIVATE_SERVICES)):
+    if layer == "client" and (target_layer in {"plugin", "runtime", "app", "cordis", "adapter"}
+                              or destination.is_relative_to(PRIVATE_SERVICES)):
         problems.append(f"{location}: clients must use public contracts instead of runtime implementations or Service slots")
     if layer == "app" and target_layer == "plugin":
         problems.append(f"{location}: app entry points must select implementations through core-bootstrap")

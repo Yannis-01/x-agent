@@ -12,24 +12,30 @@ use codeagent_plugin_session_management::storage::SqliteStore;
 use model_access_contracts::services::ModelCatalogService;
 use model_selection_contracts::services::ModelSelector;
 use serde_json::{Value, json};
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 use tower::ServiceExt;
 
-async fn test_catalog(runtime: &mut BuiltinRuntime, state: &mut ServerState) {
+async fn test_catalog(runtime: &mut BuiltinRuntime, state: &mut ServerState, alternate: bool) {
     let providers = [("deepseek", 8081), ("zhipu", 8082)]
         .into_iter()
         .map(|(id, port)| ProviderRegistration {
             id: id.into(),
             name: id.into(),
-            models: BTreeMap::from([(
-                "model".into(),
-                LoopbackModelProvider::new(
-                    ([127, 0, 0, 1], port).into(),
-                    "model",
-                    Some("fixture-secret"),
-                )
-                .unwrap(),
-            )]),
+            models: ["model", "vendor/alternate"]
+                .into_iter()
+                .take(if alternate { 2 } else { 1 })
+                .map(|id| {
+                    (
+                        id.into(),
+                        LoopbackModelProvider::new(
+                            ([127, 0, 0, 1], port).into(),
+                            id,
+                            Some("fixture-secret"),
+                        )
+                        .unwrap(),
+                    )
+                })
+                .collect(),
         })
         .collect();
     let catalog = runtime
@@ -83,6 +89,314 @@ async fn request(
 }
 
 #[tokio::test]
+async fn desktop_catalog_and_global_config_project_the_effective_default() {
+    use crate::global_config_http::PATH as GLOBAL_CONFIG;
+    use codeagent_plugin_configuration_and_feature_flags::{
+        SettingsPlugin, settings::SettingsPaths,
+    };
+    use configuration_and_feature_flags_contracts::services::SettingsProvider;
+
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().canonicalize().unwrap();
+    let bin = root.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let project = root.join("project");
+    std::fs::create_dir(&project).unwrap();
+    std::fs::write(
+        root.join("settings.json"),
+        r#"{"provider":"stale","model":"stale","apiKey":"fixture-secret"}"#,
+    )
+    .unwrap();
+    let catalog_path = |path: &std::path::Path| {
+        let encoded: String = path
+            .to_str()
+            .unwrap()
+            .bytes()
+            .map(|byte| format!("%{byte:02X}"))
+            .collect();
+        format!("{CATALOG_PATH}?directory={encoded}")
+    };
+    let path = catalog_path(&bin);
+    let project_path = catalog_path(&project);
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace(
+            "project",
+            "local-user",
+            project.to_str().unwrap(),
+            "policy",
+            "now",
+        )
+        .unwrap();
+    let devices =
+        codeagent_plugin_identity_and_credentials::create_credentials(store.clone()).unwrap();
+    devices
+        .register_device("fixture", "local-user", "keychain:fixture")
+        .unwrap();
+    let device_token = devices
+        .issue_token(
+            "fixture",
+            &[
+                TokenScope::ProvidersRead,
+                TokenScope::Read,
+                TokenScope::Write,
+            ],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let resident_id = "resident:fixture";
+    devices
+        .register_device(resident_id, "local-user", "resident://fixture")
+        .unwrap();
+    let resident_token = devices
+        .issue_token(
+            resident_id,
+            &[TokenScope::Read, TokenScope::Write],
+            Duration::from_secs(60),
+        )
+        .unwrap();
+    let resident_read_only = devices
+        .issue_token(resident_id, &[TokenScope::Read], Duration::from_secs(60))
+        .unwrap();
+    let resident_token = resident_token.expose_secret();
+    let mut state = ServerState::with_storage(store.clone());
+    state.auth_token = Some("launcher".into());
+    state.devices = Some(devices);
+    state.resident_device_id = Some(Arc::from(resident_id));
+    state.desktop_install_bin = Some(bin.clone());
+    let mut runtime = BuiltinRuntime::new();
+    runtime
+        .mount_service::<_, SettingsProvider>(
+            SettingsPlugin,
+            Some(SettingsPaths {
+                user_dir: root.clone(),
+                home_dir: root.clone(),
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+    state.global_settings = Some(runtime.context().get().unwrap());
+    test_catalog(&mut runtime, &mut state, true).await;
+    let install_scope_loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    state.model_settings_loader = Some(Arc::new({
+        let install_scope_loaded = install_scope_loaded.clone();
+        let bin = bin.clone();
+        move |scope, workspace_root| {
+            if workspace_root == bin.as_path() {
+                assert_eq!(
+                    scope,
+                    &ModelRouteScope::new("local-user", Some("install".into()))
+                );
+                install_scope_loaded.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            Ok(())
+        }
+    }));
+    let app = router(state);
+
+    for endpoint in [path.as_str(), GLOBAL_CONFIG] {
+        assert_eq!(
+            request(&app, Method::GET, endpoint, "wrong", None).await.0,
+            StatusCode::UNAUTHORIZED,
+        );
+    }
+    for (endpoint, status) in [
+        (path.as_str(), StatusCode::NOT_FOUND),
+        (GLOBAL_CONFIG, StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            request(
+                &app,
+                Method::GET,
+                endpoint,
+                device_token.expose_secret(),
+                None
+            )
+            .await
+            .0,
+            status
+        );
+    }
+    for (endpoint, scoped_status) in [
+        (CATALOG_PATH.to_owned(), StatusCode::OK),
+        (project_path, StatusCode::OK),
+        (catalog_path(&root), StatusCode::NOT_FOUND),
+        (format!("{path}&workspace=missing"), StatusCode::NOT_FOUND),
+        (format!("{CATALOG_PATH}?unknown=1"), StatusCode::BAD_REQUEST),
+    ] {
+        assert_eq!(
+            request(
+                &app,
+                Method::GET,
+                &endpoint,
+                resident_read_only.expose_secret(),
+                None
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN,
+            "{endpoint}"
+        );
+        assert_eq!(
+            request(
+                &app,
+                Method::GET,
+                &endpoint,
+                device_token.expose_secret(),
+                None
+            )
+            .await
+            .0,
+            scoped_status,
+            "{endpoint}"
+        );
+    }
+    let (status, config) = request(&app, Method::GET, GLOBAL_CONFIG, "launcher", None).await;
+    assert_eq!(status, StatusCode::OK, "{config}");
+    assert!(config.get("model").is_none());
+    assert!(!config.to_string().contains("fixture-secret"));
+    for token in [
+        device_token.expose_secret(),
+        resident_read_only.expose_secret(),
+    ] {
+        let (status, _) = request(
+            &app,
+            Method::PATCH,
+            GLOBAL_CONFIG,
+            token,
+            Some(json!({"model": ""})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    assert_eq!(
+        request(
+            &app,
+            Method::GET,
+            crate::model_probe::MODELS_PATH,
+            resident_token,
+            None
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+    );
+    for (method, endpoint, body) in [
+        (Method::GET, path.as_str(), Body::empty()),
+        (Method::GET, GLOBAL_CONFIG, Body::empty()),
+        (Method::PATCH, GLOBAL_CONFIG, Body::from(r#"{"model":""}"#)),
+    ] {
+        let browser = Request::builder()
+            .method(method)
+            .uri(endpoint)
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::ORIGIN, "http://127.0.0.1")
+            .header(header::AUTHORIZATION, format!("Bearer {resident_token}"))
+            .body(body)
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(browser).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    for (preference, expected) in [
+        ("deepseek/vendor/alternate", "vendor/alternate"),
+        ("", "model"),
+    ] {
+        let (status, config) = request(
+            &app,
+            Method::PATCH,
+            GLOBAL_CONFIG,
+            resident_token,
+            Some(json!({"model": preference})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{config}");
+        let (status, current) =
+            request(&app, Method::GET, GLOBAL_CONFIG, resident_token, None).await;
+        assert_eq!(status, StatusCode::OK, "{current}");
+        assert!(config.get("provider").is_none());
+        if preference.is_empty() {
+            assert!(config.get("model").is_none());
+            assert!(current.get("provider").is_none());
+            assert!(current.get("model").is_none());
+        } else {
+            assert_eq!(config["model"], preference);
+            assert_eq!(current["provider"], "deepseek");
+            assert_eq!(current["model"], expected);
+        }
+        for token in ["launcher", resident_read_only.expose_secret()] {
+            let (status, catalog) = request(&app, Method::GET, &path, token, None).await;
+            assert_eq!(status, StatusCode::OK, "{catalog}");
+            assert_eq!(catalog["default"]["default"], "deepseek");
+            assert_eq!(catalog["default"]["deepseek"], expected);
+        }
+        let (_, ordinary) = request(&app, Method::GET, CATALOG_PATH, "launcher", None).await;
+        assert!(ordinary["default"].get("default").is_none());
+        assert_eq!(ordinary["default"]["deepseek"], "model");
+    }
+    for invalid in [json!({"theme": "dark"}), json!({"model": "deepseek/"})] {
+        assert_eq!(
+            request(
+                &app,
+                Method::PATCH,
+                GLOBAL_CONFIG,
+                resident_token,
+                Some(invalid)
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let install_root = bin.to_str().unwrap();
+    store
+        .create_workspace(
+            "foreign-install",
+            "other-owner",
+            install_root,
+            "policy",
+            "now",
+        )
+        .unwrap();
+    assert_eq!(
+        request(
+            &app,
+            Method::GET,
+            &path,
+            resident_read_only.expose_secret(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    store
+        .create_workspace("install", "local-user", install_root, "policy", "now")
+        .unwrap();
+    assert_eq!(
+        request(
+            &app,
+            Method::GET,
+            &path,
+            resident_read_only.expose_secret(),
+            None
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert!(install_scope_loaded.load(std::sync::atomic::Ordering::Relaxed));
+    assert_eq!(
+        request(&app, Method::GET, &path, "launcher", None).await.0,
+        StatusCode::NOT_FOUND
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     let store = SqliteStore::open_in_memory().unwrap();
     store.create_legacy_local_session("s").unwrap();
@@ -114,7 +428,7 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
     let mut state = ServerState::with_storage(store);
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
-    test_catalog(&mut runtime, &mut state).await;
+    test_catalog(&mut runtime, &mut state, false).await;
     let app = router(state);
 
     let (status, json) = request(&app, Method::GET, CATALOG_PATH, "wrong", None).await;
@@ -256,7 +570,7 @@ async fn authorized_catalog_uses_the_persisted_workspace_and_masks_inherited_rou
     let mut state = ServerState::with_storage(store);
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
-    test_catalog(&mut runtime, &mut state).await;
+    test_catalog(&mut runtime, &mut state, false).await;
 
     let scope = ModelRouteScope::new("local-user", Some("project".into()));
     let _publication = state
@@ -305,8 +619,14 @@ async fn authorized_catalog_uses_the_persisted_workspace_and_masks_inherited_rou
 }
 
 #[tokio::test]
-async fn selection_validates_ownership_and_updates_snapshot() {
+async fn selection_validates_ownership_and_round_trips_through_the_model_endpoint() {
     let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace("owned", "local-user", "/owned", "policy", "now")
+        .unwrap();
+    store
+        .create_session("s", "owned", "config", "9999-01-01", "now")
+        .unwrap();
     store
         .create_workspace("foreign", "another-user", "/outside", "policy", "now")
         .unwrap();
@@ -328,17 +648,10 @@ async fn selection_validates_ownership_and_updates_snapshot() {
     let write_only = devices
         .issue_token("fixture", &[TokenScope::Write], Duration::from_secs(60))
         .unwrap();
-    let catalog_writer = devices
-        .issue_token(
-            "fixture",
-            &[TokenScope::Write, TokenScope::ProvidersRead],
-            Duration::from_secs(60),
-        )
-        .unwrap();
     let mut state = ServerState::with_storage(store.clone());
     state.devices = Some(devices);
     let mut runtime = BuiltinRuntime::new();
-    test_catalog(&mut runtime, &mut state).await;
+    test_catalog(&mut runtime, &mut state, false).await;
     let app = router(state);
     let token = token.expose_secret();
 
@@ -351,44 +664,17 @@ async fn selection_validates_ownership_and_updates_snapshot() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{json}");
     }
 
-    let (status, json) = request(
-        &app,
-        Method::POST,
-        "/api/v1/sessions",
-        token,
-        Some(json!({"session_id": "s"})),
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED, "{json}");
-    assert!(json.get("model_selection").is_none());
-
-    for (token, session, can_read) in [
-        (write_only.expose_secret(), "write-only", false),
-        (catalog_writer.expose_secret(), "catalog-writer", true),
-    ] {
-        let (status, receipt) = request(
-            &app,
-            Method::POST,
-            "/api/v1/sessions",
-            token,
-            Some(json!({"session_id": session})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{receipt}");
-        if can_read {
-            assert_eq!(receipt["model_selection"]["provider_id"], "deepseek");
-        } else {
-            assert!(receipt.get("model_selection").is_none());
-        }
-    }
-    let (status, saved) = request(
+    let model_path = "/api/v1/sessions/s/model";
+    let (status, _) = request(
         &app,
         Method::GET,
-        "/api/v1/sessions/write-only",
-        token,
+        model_path,
+        write_only.expose_secret(),
         None,
     )
     .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, saved) = request(&app, Method::GET, model_path, token, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         saved["model_selection"],
@@ -417,21 +703,17 @@ async fn selection_validates_ownership_and_updates_snapshot() {
         }
     }
 
-    let (status, json) = request(&app, Method::GET, "/api/v1/sessions/s", token, None).await;
+    let (status, json) = request(&app, Method::GET, model_path, token, None).await;
     assert_eq!(status, StatusCode::OK, "{json}");
     assert_eq!(
         json["model_selection"],
         json!({"provider_id": "zhipu", "model_id": "model"})
     );
 
-    let sequence = json["last_sequence"].clone();
     runtime
         .unmount(&<ModelSelector as cordis_rs::Service>::NAME.into())
         .await
         .unwrap();
-    let (status, snapshot) = request(&app, Method::GET, "/api/v1/sessions/s", token, None).await;
-    assert_eq!(status, StatusCode::OK, "{snapshot}");
-    assert_eq!(snapshot["session_id"], "s");
-    assert_eq!(snapshot["last_sequence"], sequence);
-    assert!(snapshot.get("model_selection").is_none());
+    let (status, json) = request(&app, Method::GET, model_path, token, None).await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{json}");
 }

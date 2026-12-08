@@ -7,7 +7,7 @@ use super::{
 use crate::{
     ServerState,
     approval::renewal::Renewal,
-    observability::component::ObservedProvider,
+    model_inference::BoundTurnRuntime,
     service::plugin_admin_runtime::PluginAdminRuntime,
     turn_runner::{
         TurnRunOutcome, TurnRunnerError, close_scheduled_approval, reject_scheduled, selected_store,
@@ -18,9 +18,10 @@ use codeagent_plugin_agent_runtime::v1::agent_loop::{
     TextProviderIdentity,
 };
 use codeagent_plugin_agent_runtime::v1::application::TurnSnapshot;
+use codeagent_plugin_cac_llm::provider_for_turn;
 use codeagent_plugin_session_management::storage::{ApprovalRenewalReceipt, LinkedApprovalState};
 use core_contracts::ErrorCategory;
-use std::io;
+use std::{io, sync::Arc};
 use tokio::{sync::watch, task::spawn_blocking};
 
 // 签名 Manifest 要求有效 SemVer，停用或失联快照无法与任何 Worker 匹配。
@@ -107,8 +108,11 @@ impl<G: KernelTextGateway> DispatchRuntime for NativeDispatch<G> {
         let observer = selected
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
-        let provider = ObservedProvider(&selected);
-        let mut runner = state.turn_runner(&provider, &self.gateway)?;
+        let provider = provider_for_turn(selected.model_ref(), Arc::new(selected.clone()));
+        let runtime = BoundTurnRuntime(&provider);
+        let mut runner = state
+            .turn_runner(&selected, &self.gateway)?
+            .with_model_runtime(&runtime);
         if let Some(observer) = &observer {
             runner = runner.with_model_observer(observer);
         }

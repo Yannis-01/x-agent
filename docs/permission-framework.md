@@ -148,6 +148,9 @@ evaluate_permission
 | permission.rules.add 新增规则 | 权限 | `EditPermissionRulesService::add_permission_rule` | 已实现 |
 | permission.rules.delete 删除规则 | 权限 | `EditPermissionRulesService::delete_permission_rule` | 已实现 |
 | permission.explain 审批风险解释（仅 v2） | 审批 | `ExplainPermissionService::explain_permission` | 已实现 |
+| 按会话统计待审批数量（内部） | 审批 | `PendingPermissionAsksService::count_pending_permission_asks` | 已实现 |
+
+Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked` 到达时把该会话实例切到 `pending`（对外 `requires_action`）；`permission.replied` 到达时通过上面这个内部服务查询会话剩余的待审批数量，归零才恢复运行。计数按会话聚合，同一会话的多条请求不会提前结束等待。
 
 几条需要知道的行为：
 
@@ -157,7 +160,17 @@ evaluate_permission
 - **规则增删查**：`directory` 和 `workspace` 都是可选项；只读来源返回 400，规则不存在返回 404。配置模块没有提供写附加配置（`additionalSettings`）的入口，往它写规则时按不可写来源返回 400。
 - **工作目录的确定**：规格要求 `directory` 为空时取当前会话的工作目录，或用 `workspace` 反查。按工作空间 ID 反查目录目前没有来源，所以只传 `workspace`、不传 `directory` 的请求会返回 400，不会退回到别的目录。`directory` 和 `workspace` 都不传时使用默认工作目录；按当前会话取工作目录还没有来源，代码里标有 TODO。
 
-- **审批风险解释**：接口是 `GET /api/v2/permission/{requestID}/explain`，由配置项 `permissionExplainerEnabled` 控制是否启用。模型服务在生成解释时才查找，服务端在审批插件启动后才挂载模型也可以使用。请求不存在、功能关闭或模型调用失败时都返回 200 和 `success=false`，`error` 里是固定的说明；审批插件没有发布解释服务（不能读取配置）时返回 503。
+- **审批风险解释**：接口是 `GET /api/v2/permission/{requestID}/explain`，由配置文件**顶层**的 `permissionExplainerEnabled: true` 启用，放在 `permissions` 对象里不生效。解释由独立的解释组件生成：它自己声明模型服务依赖，因此模型服务在组件启动后才挂载、被替换或重新发布时都能继续使用，这些变化不会取消或重建待审批的审批请求。解释和 auto 模式的分类调用都使用模型侧解析出的小模型：每次调用前通过模型选择服务按 `Small` 角色查询模型，再把查到的模型传给模型调用；没有配置小模型时由模型选择服务自行回退，权限与审批不做额外处理。解释采用辅助调用，最长等待 480 秒；auto 模式的分类调用仍使用自己的 8 秒策略。
+- **解释的返回**：生成解释不改变审批决定，也不执行工具。成功时返回 200、`success=true` 和 `explanation`。没有生成解释时返回 200、`success=false` 和固定的原因字符串：`permission.explain.disabled`（未开启）、`settings_unavailable`（读不到配置）、`request_not_found`（审批请求不存在）、`approval_unavailable`（审批服务暂时不可用）、`model_unavailable`（模型服务缺失或请求准备失败）、`model_failed`（模型调用出错）、`timeout`（超过等待上限）、`invalid_response`（模型回复不是约定的 JSON）、`internal_error`（未预期的内部错误）。原因里不包含模型原文、工具入参或本机路径。审批插件所在服务没有发布解释服务时返回 503。
+
+  直接调用示例：
+
+  ```sh
+  curl -H "Authorization: Bearer <token>" \
+    http://127.0.0.1:<port>/api/v2/permission/<requestID>/explain
+  ```
+
+  `<requestID>` 取自权限事件或待审批列表的 `id`。该接口只在 v2 提供并且仍标记为内部接口，调用方的等待时间需要覆盖 480 秒。
 
 ### 错误与 HTTP 状态码
 
@@ -269,7 +282,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 
 ## 对外通知事件
 
-权限模块按事件清单发出五个通知事件，定义在插件的 `src/contracts/services/permission/events.rs`。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
+权限模块按事件清单发出五个通知事件，定义在共享契约 `crates/core/contracts/permission-contracts/src/events.rs`，权限、审批和 Agent Runtime 监听同一个 Rust 类型。每个事件都带 `timestamp` 字段：从 Unix 纪元起的微秒数（64 位整数）。
 
 | 事件 | 何时发出 | 主要内容 |
 |---|---|---|
@@ -287,6 +300,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 - `permission.rules_updated` 只在规则属于某个会话时带 `sessionID`。通过接口按目录增删规则属于工作区级变更，不带 `sessionID`，只能从全局事件流收到。
 - SDK 里另有 `permission.requested`，按约定不实现。
 - 被取消的请求（会话中止、级联拒绝）按 `reject` 通知。
+- Agent Runtime 监听 `permission.asked` / `permission.replied`：前者发布 `agent/asked` 与 `session.state_changed(requires_action)`，后者在计数归零时发布 `agent/replied` 与 `session.state_changed(running)`；`permission.timeout` 之后紧跟的 `permission.replied(reject)` 同样参与计数。
 - Agent 信息由发起方在请求的展示资料里提供（`details.agent`，含 `id`、`name`、`color`），没有提供时 `permission.asked` 不带这三个字段。
 - 原来的 `approval.asked` 等内部事件已经删除，测试改为监听 `permission.*` 事件。
 - 服务端的外层信封另有 `occurred_at`（服务端推送时刻的日期时间字符串），和事件里的 `timestamp` 不是同一个字段。
@@ -383,7 +397,9 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 |---|---|
 | [lib.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/mod.rs) | 导出权限、规则、Ask 的领域模块和 Cordis 服务 |
 | [permission/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/mod.rs) | 权限 Service 入口 |
-| [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs) | 本地候选 PermissionCheck 事件；当前没有监听注册，等待真实上游契约后替换或调整。 |
+| [permission/events.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/events.rs) | 原路径转发：通知事件已移到共享契约 `permission-contracts`，权限、审批和 Agent Runtime 监听同一个 Rust 类型。 |
+| [permission-contracts/events.rs](../crates/core/contracts/permission-contracts/src/events.rs) | 五个权限通知事件的属性、事件类型和微秒时间戳。 |
+| [permission-contracts/pending_asks.rs](../crates/core/contracts/permission-contracts/src/pending_asks.rs) | `CountPendingPermissionAsks` 端口与 `PendingPermissionAsksService` 服务槽；审批插件实现并发布，Agent Runtime 查询。 |
 | [permission/extensions.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/extensions.rs) | 模式/策略服务声明与 Cordis 接入 |
 | [permission/get_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_mode.rs) | 通过 Cordis 查找可用权限模式，并把模式调用交给 Cordis 的服务引用处理。 |
 | [permission/get_permission_check_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_check_rules.rs) | 通过 Cordis 查询当前已接入的可选检查项；不读取某个会话的具体规则数据。 |

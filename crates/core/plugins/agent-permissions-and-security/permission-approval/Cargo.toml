@@ -54,10 +54,25 @@ features = ["rt", "sync", "time", "macros"]
 [ "dependencies"."model-access-contracts" ]
 "workspace" = true
 
+[ "dependencies"."model-selection-contracts" ]
+"workspace" = true
+
+[ "dependencies"."agent-runtime-contracts" ]
+"workspace" = true
+
+[ "dependencies"."permission-contracts" ]
+"workspace" = true
+
 [dev-dependencies]
 
 [ "dev-dependencies"."codeagent-plugin-tool-runtime" ]
 "path" = "../../tools-and-extensions/tool-runtime"
+
+[ "dev-dependencies"."codeagent-plugin-cac-llm" ]
+"path" = "../../model-management/cac-llm"
+
+[ "dev-dependencies"."codeagent-plugin-model-providers" ]
+"path" = "../../model-management/model-providers"
 
 [ "dev-dependencies"."codeagent-plugin-observability-service" ]
 "path" = "../../observability/observability-service"

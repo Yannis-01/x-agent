@@ -2,8 +2,9 @@
 
 ## 提交与 Pull Request
 
+- 提交标题使用 `[类型] 一句话描述` 格式。类型只能是 `Bug`、`Feature`、`Doc` 或 `Other`，区分大小写，右方括号后留一个空格。例如 `[Bug] 修复配置文件重建后的重载问题`。
 - 创建 PR 时，使用目标仓库默认分支上的 [PR 描述模板](.gitcode/PULL_REQUEST_TEMPLATE.md)，保留小节和字段，并根据实际改动填写验证结果。通过 GitCode API 创建 PR 时，将填写后的模板作为 `body` 提交。
-- 提交信息按 [commit message 模板](.gitmessage) 填写。「自测与验证」中的六个字段（含「验证截图」）各占一行，字段名前保留字面星号 `*`。本地 `commit-msg` 使用与上游 GitCode 一致的格式规则。在仓库根目录运行以下命令启用钩子和模板，已有自定义钩子目录时可在现有的 `commit-msg` 中调用 `scripts/check_commit_message.py`。
+- 提交信息按 [commit message 模板](.gitmessage) 填写。「自测与验证」中的六个字段（含「验证截图」）各占一行，字段名和冒号用一对字面星号包裹，例如 `*类型：*`。本地 `commit-msg` 检查提交标题、双侧星号和「关联信息」中的 `*Refs / Closes：*` 字段。`Refs / Closes` 的值可以留空。在仓库根目录运行以下命令启用钩子和模板，已有自定义钩子目录时可在现有的 `commit-msg` 中调用 `scripts/check_commit_message.py`。
 
   ```sh
   git config --local core.hooksPath .githooks
@@ -22,7 +23,7 @@
 - Cordis 框架（`cordis-rs`、`cordis-plugin-sdk`、`cordis-loader`）及其文档、API 生成链路和分层门禁在独立工程 CodeAgent-Cordis 维护；不在本仓修改、复制其实现或接口清单。
 - 本仓通过根 `Cargo.toml` 的 `[workspace.dependencies]` 引入 CodeAgent-Cordis（`ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git`）和 CodeAgentContracts（`https://gitcode.com/rit-cac/CodeAgentContracts.git`）的默认分支，各 crate 使用 `workspace = true`。升级时用 `cargo update` 刷新依赖，`Cargo.lock` 记录解析到的提交。开发者和 CI 需要具备两仓的读取权限。本机联调可临时通过 Cargo `[patch]` 指向本地检出。
 - Cordis 服务业务调用使用 `get` 返回的 `ServiceRef` 及 `call`/`call_async`；测试中的业务调用同样遵循此约定。配置、派生端口和拥有所有权的副本通过 `call` 提取；只有宿主接收接口要求 `Arc<S>`、比较服务的 Arc 身份，或必须持有不可克隆的旧服务验证其自身退役保护时，才显式获取原始 `Arc<S>`，例如使用 `get().trace(context.clone()).original().clone()` 或 Published 目录反射。生产代码、测试和示例均不得使用 Cordis 已移除的 `lookup_service`、`try_service`、`peek_service`；静态门禁只报告有 Cordis 类型或构造来源证据的调用，无法归因的接收者由全目标编译验证。提交前运行 `cargo check --workspace --all-targets --locked`。
-- 插件只使用 `cordis-plugin-sdk`。`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`。客户端（`clients/`、`core-sdk`）不得依赖 Cordis。
+- 插件只使用 `cordis-plugin-sdk`。`bootstrap`、`core-runtime-services` 和 `apps/server` 的测试可直接使用 `cordis-rs`。客户端（`clients/`）不得依赖 Cordis。
 - 企业宿主在独立工作区接入 FlagHubSDK，通过 Core 的特性开关接口注入 provider。Core 的 Cargo 清单和锁文件不得引入 FlagHubSDK，包括测试和间接依赖。
 - `python -B scripts/check_plugin_boundaries.py` 将外部 Git 依赖限定为 CodeAgent-Cordis 的框架包与 CodeAgentContracts 的契约包。路径依赖不得离开工作区。
 - 运行证据、审计快照及性能结果只写入忽略的 `tmp/`、`target/` 或 CI 制品。

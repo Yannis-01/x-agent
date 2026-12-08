@@ -1,10 +1,9 @@
 //! 同一模型注册表供候选查询、选择验证和绑定后的调用使用。
 
 use core_contracts::{
-    CallContext, ErrorCategory, KernelModelRequest, LegacyModelEventSink, ModelAdapter,
-    ModelAdapterIdentity, ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure,
-    ModelFailureDetail, ModelProviderInfo, ModelRef, ModelReply, ModelRole, ModelRouteScope,
-    TextProviderIdentity,
+    CallContext, ErrorCategory, KernelModelRequest, ModelAdapter, ModelAdapterIdentity,
+    ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelFailureDetail,
+    ModelProviderInfo, ModelRef, ModelReply, ModelRole, ModelRouteScope, TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
 use model_access_contracts::services::{
@@ -25,13 +24,6 @@ use std::{
 };
 
 type ProviderRegistry = RwLock<RegistryState>;
-
-pub type LegacyStreamProjector = for<'a> fn(
-    ModelChunkStream<'a>,
-    ModelRef,
-    CallContext,
-    Arc<dyn LegacyModelEventSink>,
-) -> ModelChunkStream<'a>;
 
 struct RegistryState {
     active: bool,
@@ -105,7 +97,6 @@ impl RegistryState {
 pub(crate) struct ModelRegistry {
     default: ModelRef,
     registry: Arc<ProviderRegistry>,
-    legacy_projector: Option<LegacyStreamProjector>,
 }
 
 impl ModelRegistry {
@@ -144,14 +135,7 @@ impl ModelRegistry {
                 scoped: BTreeMap::new(),
                 deployment_default: DeploymentDefault::Startup,
             })),
-            legacy_projector: None,
         }
-    }
-
-    /// 由模型运行时插件在装配期提供旧协议映射。
-    pub fn with_legacy_stream_projector(mut self, projector: LegacyStreamProjector) -> Self {
-        self.legacy_projector = Some(projector);
-        self
     }
 
     fn providers_in(&self, scope: Option<&ModelRouteScope>) -> Vec<ModelProviderInfo> {
@@ -332,15 +316,13 @@ impl ModelRegistry {
         self.bound_route(scope, model, route)
     }
 
+    /// 给工作区路由记下作用域和 Provider，用于分发前复核这条绑定是否仍然有效。
     fn bound_route(
         &self,
         scope: Option<&ModelRouteScope>,
         model: &ModelRef,
         mut route: AdapterRoute,
     ) -> Option<AdapterRoute> {
-        route.legacy_projection = self
-            .legacy_projector
-            .map(|projector| (projector, model.clone()));
         if let Some(scope) = scope {
             route.scope_pin = Some(ScopePin {
                 registry: Arc::downgrade(&self.registry),
@@ -865,33 +847,11 @@ impl Registration {
         let routes = adapters
             .into_iter()
             .map(|(model, adapter)| {
-                let identity = adapter.identity();
-                let revision = adapter.publication_revision();
-                let roles = adapter.model_roles().to_vec();
-                let capabilities = adapter.model_capabilities();
-                let retry_max_attempts = adapter.retry_max_attempts();
-                let protocol_profile = adapter.protocol_profile().map(str::to_owned);
                 let model_ref = ModelRef {
                     provider_id: provider.id.clone(),
                     model_id: model.clone(),
                 };
-                (
-                    model,
-                    AdapterRoute {
-                        adapter,
-                        identity,
-                        revision,
-                        roles,
-                        capabilities,
-                        retry_max_attempts,
-                        protocol_profile,
-                        model_ref,
-                        lease: lease.clone(),
-                        listed: Arc::new(AtomicBool::new(true)),
-                        legacy_projection: None,
-                        scope_pin: None,
-                    },
-                )
+                (model, AdapterRoute::new(model_ref, adapter, lease.clone()))
             })
             .collect();
         Self {
@@ -931,8 +891,17 @@ struct AdapterRoute {
     model_ref: ModelRef,
     lease: Arc<AtomicBool>,
     listed: Arc<AtomicBool>,
-    legacy_projection: Option<(LegacyStreamProjector, ModelRef)>,
     scope_pin: Option<ScopePin>,
+}
+
+/// Wrap the exact adapter selected by a host Turn in the same model route as
+/// catalog-backed calls. Its readiness remains owned by the adapter.
+pub fn provider_for_turn(model: ModelRef, adapter: Arc<dyn ModelAdapter>) -> ModelProviderService {
+    ModelProviderService::new(AdapterRoute::new(
+        model,
+        adapter,
+        Arc::new(AtomicBool::new(true)),
+    ))
 }
 
 #[derive(Clone)]
@@ -955,6 +924,22 @@ impl ScopePin {
 }
 
 impl AdapterRoute {
+    fn new(model_ref: ModelRef, adapter: Arc<dyn ModelAdapter>, lease: Arc<AtomicBool>) -> Self {
+        Self {
+            identity: adapter.identity(),
+            revision: adapter.publication_revision(),
+            roles: adapter.model_roles().to_vec(),
+            capabilities: adapter.model_capabilities(),
+            retry_max_attempts: adapter.retry_max_attempts(),
+            protocol_profile: adapter.protocol_profile().map(str::to_owned),
+            adapter,
+            model_ref,
+            lease,
+            listed: Arc::new(AtomicBool::new(true)),
+            scope_pin: None,
+        }
+    }
+
     fn accepts_new_calls(&self) -> bool {
         self.lease.load(Ordering::Acquire) && self.listed.load(Ordering::Acquire)
     }
@@ -1053,6 +1038,7 @@ impl BoundRouteBackend for PinnedRoute {
         result
     }
 
+    /// 绑定一次内核流分发。创建时复核路由，首次轮询时再次检查代次、取消和截止时间。
     fn dispatch_chunks<'a>(
         &'a mut self,
         request: KernelModelRequest<'a>,
@@ -1065,24 +1051,13 @@ impl BoundRouteBackend for PinnedRoute {
         let bound = self.route.clone();
         context.set_model_route_check(move || bound.is_active());
         let route = &self.route;
-        let projection = route
-            .legacy_projection
-            .as_ref()
-            .zip(context.model_call_metadata().legacy_event_sink.as_ref())
-            .map(|((project, model), sink)| {
-                (*project, model.clone(), context.clone(), sink.clone())
-            });
         let start = stream::once(async move {
             // 流是惰性的。直到首次轮询才允许打开出站调用。
             if let Err(error) = route.check_start(&context) {
                 return Box::pin(stream::iter([ModelChunk::Finish(Err(error.into()))]))
                     as ModelChunkStream<'a>;
             }
-            let source = route.adapter.stream(request, context);
-            match projection {
-                Some((project, model, context, sink)) => project(source, model, context, sink),
-                None => source,
-            }
+            route.adapter.stream(request, context)
         });
         Ok(Box::pin(start.flatten()))
     }

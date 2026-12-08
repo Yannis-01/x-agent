@@ -8,6 +8,18 @@ use std::{fs, path::Path, sync::Arc};
 use tempfile::TempDir;
 use tool_execution_contracts::ToolRuntimeError;
 
+/// 技能使用记录写进用户主目录下的全局状态文件。测试把主目录指向一个临时
+/// 目录，不改动真实的文件。
+fn isolate_usage_dir() {
+    static DIRECTORY: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    let directory = DIRECTORY.get_or_init(|| tempfile::tempdir().unwrap());
+    // SAFETY: these tests all set the same value.
+    unsafe {
+        std::env::set_var("USERPROFILE", directory.path());
+        std::env::set_var("HOME", directory.path());
+    }
+}
+
 fn write_skill(root: &Path, name: &str, body: &str, description: &str) {
     let dir = root.join(name);
     fs::create_dir_all(&dir).unwrap();
@@ -80,6 +92,7 @@ fn text(body: &str) -> &str {
 
 #[test]
 fn description_is_a_fixed_instruction_and_names_no_asset() {
+    isolate_usage_dir();
     // The description is built once at registration, while a call resolves
     // the name against the catalogues as they are at call time. So it must
     // not carry a listing: after a same-named asset is replaced, a stale
@@ -112,6 +125,7 @@ fn description_is_a_fixed_instruction_and_names_no_asset() {
 
 #[test]
 fn description_is_the_same_whatever_sources_the_tool_has() {
+    isolate_usage_dir();
     // With catalogues, without them, and with empty ones: one description.
     let with = fix(&[("a", "A", "a")], &[("b.md", "B", "b")]);
     let bare = SkillTool::new(Sources::default());
@@ -124,6 +138,7 @@ fn description_is_the_same_whatever_sources_the_tool_has() {
 
 #[test]
 fn loads_a_skill_body_and_a_command_body() {
+    isolate_usage_dir();
     let f = fix(
         &[("review", "d", "SKILL BODY")],
         &[("deploy.md", "d", "COMMAND BODY")],
@@ -139,6 +154,7 @@ fn loads_a_skill_body_and_a_command_body() {
 
 #[test]
 fn command_wins_over_a_skill_with_the_same_name() {
+    isolate_usage_dir();
     // Without a slash registry the tool keeps its own rule: a command wins.
     let f = fix(
         &[("shared", "d", "from skill")],
@@ -150,6 +166,7 @@ fn command_wins_over_a_skill_with_the_same_name() {
 
 #[test]
 fn with_a_registry_a_shared_name_loads_the_side_the_listing_shows() {
+    isolate_usage_dir();
     // The context listing is built from the slash registry, which keeps the
     // handler registered first. The tool must load that same side, or the
     // model would read one asset's description and receive another's body.
@@ -242,6 +259,7 @@ impl skill_command_contracts::SlashCommandHandler for Noop {
 
 #[test]
 fn works_with_only_one_catalogue_mounted() {
+    isolate_usage_dir();
     let both = fix(&[("s", "d", "SKILL")], &[("c.md", "d", "CMD")]);
     let only_skills = SkillTool::new(Sources {
         skills: both.sources.skills.clone(),
@@ -264,6 +282,7 @@ fn works_with_only_one_catalogue_mounted() {
 
 #[test]
 fn disabled_skills_are_not_loadable() {
+    isolate_usage_dir();
     // A disabled skill is refused at load time. Which assets are advertised
     // is the context injection's concern, not the tool description's.
     let f = fix(&[("off", "d", "body"), ("on", "d", "body")], &[]);
@@ -284,6 +303,7 @@ fn disabled_skills_are_not_loadable() {
 
 #[test]
 fn unknown_name_is_an_invalid_input_not_an_execution_failure() {
+    isolate_usage_dir();
     let f = fix(&[("known", "d", "x")], &[]);
     let tool = SkillTool::new(f.sources.clone());
     let err = call(&tool, "nope").unwrap_err();
@@ -295,6 +315,7 @@ fn unknown_name_is_an_invalid_input_not_an_execution_failure() {
 
 #[test]
 fn missing_or_blank_name_argument_is_rejected() {
+    isolate_usage_dir();
     let f = fix(&[], &[]);
     let tool = SkillTool::new(f.sources.clone());
     for args in [
@@ -313,6 +334,7 @@ fn missing_or_blank_name_argument_is_rejected() {
 
 #[test]
 fn the_listing_follows_file_changes_without_reregistering() {
+    isolate_usage_dir();
     // A skill added after the tool was registered is loadable without any
     // re-registration: the call resolves against the current catalogues.
     let f = fix(&[], &[]);
@@ -339,6 +361,7 @@ fn the_listing_follows_file_changes_without_reregistering() {
 
 #[test]
 fn loading_is_parallel_and_has_no_side_effects() {
+    isolate_usage_dir();
     let tool = SkillTool::new(Sources::default());
     assert_eq!(
         tool.execution_mode(&serde_json::json!({})),
@@ -368,6 +391,7 @@ impl skill_command_contracts::CommandProvider for Locking {
 
 #[test]
 fn a_command_that_fails_to_load_is_never_replaced_by_a_same_named_skill() {
+    isolate_usage_dir();
     // Only `NotFound` may fall through to the skill catalogue. A command that
     // is locked, or a catalogue that is unavailable, must surface its own
     // error: silently loading the same-named skill would hand the model a
@@ -396,4 +420,96 @@ fn a_command_that_fails_to_load_is_never_replaced_by_a_same_named_skill() {
     // A name the command catalogue does not have still falls back to a skill.
     write_skill(&skills_dir, "plain", "PLAIN", "another skill");
     assert_eq!(text(&call(&tool, "plain").unwrap()), "PLAIN");
+}
+
+/// Writes a skill whose frontmatter carries the given extra fields.
+fn write_skill_with(root: &Path, name: &str, fields: &str, body: &str, description: &str) {
+    let dir = root.join(name);
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("SKILL.md"),
+        format!("---\nname: {name}\ndescription: {description}\n{fields}---\n{body}\n"),
+    )
+    .unwrap();
+}
+
+#[test]
+fn the_two_model_switches_hide_and_stop_independently() {
+    isolate_usage_dir();
+    // `disable-model-execution` (A) stops the model from calling a skill;
+    // `disable-model-invocation` (B) keeps it out of the context listing.
+    let dir = TempDir::new().unwrap();
+    let skills_dir = dir.path().join("skills");
+    fs::create_dir_all(&skills_dir).unwrap();
+    write_skill_with(
+        &skills_dir,
+        "locked",
+        "disable-model-execution: true\n",
+        "Locked body.",
+        "d",
+    );
+    write_skill_with(
+        &skills_dir,
+        "hidden",
+        "disable-model-invocation: true\n",
+        "Hidden body.",
+        "d",
+    );
+    write_skill_with(&skills_dir, "plain", "", "Plain body.", "d");
+    let catalog = SkillCatalogService::new(SkillCatalog::new(None));
+    let _handle = catalog.register_provider(Arc::new(FileSystemSkillProvider::user(&skills_dir)));
+    let sources = Sources {
+        skills: Some(catalog.clone()),
+        commands: None,
+        registry: None,
+    };
+    let summary = |name: &str| {
+        catalog
+            .list()
+            .unwrap()
+            .into_iter()
+            .find(|skill| skill.name == name)
+            .unwrap()
+    };
+
+    // A skill that is often used stays in the context; one that is not has
+    // B set for it by the system, and a `user-only` skill has both set.
+    assert!(summary("plain").listed_for_model());
+    assert!(summary("plain").invocable_by_model());
+    // A on, B off: listed, but the model cannot load it.
+    assert!(summary("locked").listed_for_model());
+    assert!(!summary("locked").invocable_by_model());
+    // A off, B on: not listed, but the model can load it once it knows the name.
+    assert!(!summary("hidden").listed_for_model());
+    assert!(summary("hidden").invocable_by_model());
+
+    let tool = SkillTool::new(sources.clone());
+    let err = call(&tool, "locked").unwrap_err();
+    assert!(
+        matches!(err, ToolRuntimeError::Execution { ref detail } if detail.contains("locked is not available to the model")),
+        "{err:?}"
+    );
+    assert_eq!(text(&call(&tool, "hidden").unwrap()), "Hidden body.");
+    assert_eq!(text(&call(&tool, "plain").unwrap()), "Plain body.");
+
+    // A `user-only` skill has both switches on.
+    catalog
+        .set_state("plain", skill_command_contracts::SkillState::UserOnly)
+        .unwrap();
+    assert!(!summary("plain").listed_for_model());
+    assert!(!summary("plain").invocable_by_model());
+    assert!(call(&tool, "plain").is_err());
+    // The user may still call it.
+    assert!(summary("plain").invocable_by_user());
+
+    // Search covers what the model may call, listed or not.
+    let search = SkillSearchTool::new(sources);
+    let hidden = search
+        .execute(&serde_json::json!({ "query": "select:hidden" }))
+        .unwrap();
+    assert!(hidden.contains("- hidden: d"), "{hidden}");
+    let locked = search
+        .execute(&serde_json::json!({ "query": "select:locked" }))
+        .unwrap();
+    assert_eq!(locked, "No matching skills found.");
 }

@@ -9,7 +9,7 @@ use std::{
     path::PathBuf,
 };
 
-pub(super) const USAGE: &str = "codeagent-server revoke-plugin --data-dir <path> --plugin-id <id> --plugin-version <version> --package-sha256 <sha256> --reason <reason>";
+pub(super) const USAGE: &str = "codeagent revoke-plugin --data-dir <path> --plugin-id <id> --plugin-version <version> --package-sha256 <sha256> --reason <reason>";
 
 pub(super) fn run(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     let mut data = None;

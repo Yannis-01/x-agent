@@ -9,7 +9,7 @@
 //! `RuntimeSummaryClient`，保留同一 `SummaryClient` 边界，使引擎主体与测试不受影响。
 //! TODO(design): 压缩后关键内容恢复、附件重声明与会话 start hooks 依赖 fs / 附件服务，
 //! 当前只保证摘要正文生成；compact 主流程提交边界后由后续插件补齐恢复链。
-//! TODO(design): pass 2 近期交互轨迹（第 12 节）尚未接入，当前只产 pass 1 的 1-11 节。
+//! TODO(design): 预备摘要租约命中时跳过 pass 2（租约尚未落地，命中分支待补）。
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -48,6 +48,9 @@ const SUMMARY_MAX_OUTPUT_TOKENS: u64 = 20_000;
 const SUMMARY_MODEL_TIMEOUT: Duration = Duration::from_secs(300);
 /// 模型把错误文案当作正文返回时的前缀（与 API 错误文案约定一致）。
 const API_ERROR_PREFIX: &str = "API Error";
+/// pass 2 取最近多少轮真实用户查询做交互轨迹；0 表示关闭（与设计
+/// `RECENT_INTERACTION_TRACE_ROUNDS` 一致）。
+const RECENT_INTERACTION_TRACE_ROUNDS: usize = 3;
 
 /// 摘要生成端口：生产实现走模型运行时，测试可注入确定性假件。
 pub(crate) trait SummaryClient: Send + Sync {
@@ -105,6 +108,31 @@ impl CompactLlm {
             Err(error) => Err(error),
         }
     }
+
+    /// pass 2：最近 `RECENT_INTERACTION_TRACE_ROUNDS` 轮用户查询的交互轨迹。
+    ///
+    /// 与 pass 1 并发跑；prompt too long、模型报错或正文为空都只降级为「没有第 12 节」，
+    /// 不影响 pass 1 已经产出的摘要。
+    async fn recent_trace(
+        &self,
+        session_id: &core_contracts::SessionId,
+        model: &ModelRef,
+        plan: &PromptPlan,
+    ) -> Option<String> {
+        let window = recent_user_query_window(&plan.messages, RECENT_INTERACTION_TRACE_ROUNDS)?;
+        let transcript = prompt::build_trace_transcript(&plan.messages[window]);
+        if transcript.trim().is_empty() {
+            return None;
+        }
+        let instructions = prompt::trace_prompt(plan.instructions.as_deref());
+        let raw = self
+            .client
+            .summarize(session_id, model, &instructions, &transcript)
+            .await
+            .ok()?;
+        let trace = prompt::extract_raw_summary(&raw);
+        (!trace.trim().is_empty()).then_some(trace)
+    }
 }
 
 /// 一次压缩所需的提示词快照；消息范围由 compact 主流程按请求上下文裁剪。
@@ -124,7 +152,8 @@ impl PromptPlan {
         direction: Option<CompactDirection>,
     ) -> Result<Self, CompactError> {
         let messages = request.messages.clone();
-        if messages.len() < 2 {
+        // 只要摘要段里有消息就能压：部分压缩的 UpTo 在 pivot 前一侧只剩 1 条时同样成立。
+        if messages.is_empty() {
             return Err(CompactError::NotEnoughMessages);
         }
         // compact 主流程已按 direction 切好 RequestContext.messages；这里只消费切好的快照。
@@ -180,6 +209,14 @@ impl CompactLlm {
                 plan.direction,
                 phase,
             ) else {
+                // 无可再裁内容：这一阶段既不进 CompactTiming 也不重试，留一条 debug 说明原因。
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = %session_id,
+                    phase = recovery_phase_name(phase),
+                    error.type = "prompt_too_long",
+                    "compact_llm_prompt_too_long_recovery_unavailable"
+                );
                 break;
             };
             self.timing.record_step(
@@ -214,21 +251,74 @@ impl CompactEngine for CompactLlm {
             let plan = PromptPlan::build(request, instructions, direction)?;
             // 引擎不知道触发来源（契约只传方向）；计时维度按手动入口记录，仅作诊断。
             let mut handle = self.timing.start(plan.strategy, CompactTrigger::Manual);
-            let (outcome, elapsed) = self
-                .generate_with_recovery(
+            // pass 1（1-11 节）与 pass 2（第 12 节轨迹）并发，失败互不影响。
+            let ((outcome, elapsed), trace) = futures_util::future::join(
+                self.generate_with_recovery(
                     session_id,
                     &request.model,
                     &request.system,
                     &plan,
                     &mut handle,
-                )
-                .await;
+                ),
+                self.recent_trace(session_id, &request.model, &plan),
+            )
+            .await;
             self.timing
                 .record_step(&mut handle, "llm_summary", elapsed, outcome.is_ok());
             self.timing.end(handle);
+            let outcome = outcome.map(|summary| match trace {
+                Some(trace) => prompt::merge_trace(&summary, &trace),
+                None => summary,
+            });
             log_summary(session_id, &outcome);
             outcome
         })
+    }
+}
+
+/// 最近 `rounds` 轮真实用户查询的窗口；不足 `rounds` 轮时从第一条查询开始。
+///
+/// 工具结果同样以 user 角色回灌，因此只把「带正文、且不含工具结果块」的用户消息算作查询。
+fn recent_user_query_window(
+    messages: &[AdapterMessage],
+    rounds: usize,
+) -> Option<std::ops::Range<usize>> {
+    if rounds == 0 {
+        return None;
+    }
+    let mut seen = 0usize;
+    let mut first = None;
+    for (index, message) in messages.iter().enumerate().rev() {
+        if !is_user_query(message) {
+            continue;
+        }
+        seen += 1;
+        first = Some(index);
+        if seen == rounds {
+            return Some(index..messages.len());
+        }
+    }
+    first.map(|start| start..messages.len())
+}
+
+/// 该消息是不是一次真实的用户查询（有正文、且不是工具结果回灌）。
+fn is_user_query(message: &AdapterMessage) -> bool {
+    if message.role != Role::User {
+        return false;
+    }
+    match &message.content {
+        MessageContent::Text(text) => !text.trim().is_empty(),
+        MessageContent::Blocks(blocks) => {
+            let mut has_text = false;
+            for block in blocks {
+                match block {
+                    ContentBlock::Text { text, .. } => has_text |= !text.trim().is_empty(),
+                    ContentBlock::ToolResult { .. } => return false,
+                    _ => {}
+                }
+            }
+            has_text
+        }
     }
 }
 
@@ -236,6 +326,14 @@ fn recovery_step_name(phase: RecoveryPhase) -> &'static str {
     match phase {
         RecoveryPhase::TrimToolResults => "ptl_recovery_trim_tool_results",
         RecoveryPhase::DropCurrentTurn => "ptl_recovery_drop_current_turn",
+    }
+}
+
+/// 恢复阶段名：日志里用不含前缀的稳定标识。
+fn recovery_phase_name(phase: RecoveryPhase) -> &'static str {
+    match phase {
+        RecoveryPhase::TrimToolResults => "trim_tool_results",
+        RecoveryPhase::DropCurrentTurn => "drop_current_turn",
     }
 }
 

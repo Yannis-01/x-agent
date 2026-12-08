@@ -17,9 +17,11 @@ fn identity() -> AgentIdentity {
     }
 }
 
-const AGENT_ACTIONS: [AgentAction; 4] = [
+const AGENT_ACTIONS: [AgentAction; 6] = [
     AgentAction::Create,
     AgentAction::Run,
+    AgentAction::Ask,
+    AgentAction::Reply,
     AgentAction::Abort,
     AgentAction::Dispose,
 ];
@@ -39,6 +41,8 @@ fn agent_action_table() {
     let expected = |status: AgentStatus, action: AgentAction| match (status, action) {
         (Creating, AgentAction::Create) => Some(Creating),
         (Creating | Idle | Pending | Disposing, AgentAction::Run) => Some(Running),
+        (Running, AgentAction::Ask) => Some(Pending),
+        (Pending, AgentAction::Reply) => Some(Running),
         (Creating | Running | Pending, AgentAction::Abort) => Some(Aborting),
         (Creating | Running | Pending | Aborting | Idle, AgentAction::Dispose) => Some(Disposing),
         _ => None,
@@ -194,12 +198,33 @@ fn apply_moves_both_axes_and_emits_names() {
 
     assert_eq!(AgentEvent::Created.name(), "agent/created");
     assert_eq!(AgentEvent::Started.name(), "agent/started");
+    assert_eq!(AgentEvent::Asked.name(), "agent/asked");
+    assert_eq!(AgentEvent::Replied.name(), "agent/replied");
     assert_eq!(AgentEvent::Aborted.name(), "agent/aborted");
     assert_eq!(AgentEvent::Disposing.name(), "agent/disposing");
     assert_eq!(AgentEvent::Disposed.name(), "agent/disposed");
     assert_eq!(AgentEvent::LoopStarted.name(), "loop/started");
     assert_eq!(AgentEvent::LoopAborted.name(), "loop/aborted");
     assert_eq!(AgentEvent::LoopFinished.name(), "loop/finished");
+}
+
+/// ask/reply 只在运行与等待之间迁移，并保持 Loop 状态不变。
+#[test]
+fn ask_and_reply_toggle_requires_action() {
+    let mut state = machine(AgentStatus::Running, LoopStatus::Running);
+    let step = authorize(&state, Action::Agent(AgentAction::Ask), false).unwrap();
+    assert_eq!(step.event, AgentEvent::Asked);
+    apply(&mut state, step, InstanceFacts { active_run: true });
+    assert_eq!(state.agent_status, AgentStatus::Pending);
+    assert_eq!(state.loop_status, LoopStatus::Running);
+    assert_eq!(state.status, VisibilityStatus::RequiresAction);
+
+    let step = authorize(&state, Action::Agent(AgentAction::Reply), false).unwrap();
+    assert_eq!(step.event, AgentEvent::Replied);
+    apply(&mut state, step, InstanceFacts { active_run: true });
+    assert_eq!(state.agent_status, AgentStatus::Running);
+    assert_eq!(state.loop_status, LoopStatus::Running);
+    assert_eq!(state.status, VisibilityStatus::Busy);
 }
 
 #[test]
@@ -308,10 +333,12 @@ fn snapshot_wraps_identity_and_agent_state() {
     let snapshot = AgentSnapshot {
         identity: identity(),
         agent_state: machine(AgentStatus::Running, LoopStatus::Running),
+        interactive: true,
     };
     assert_eq!(snapshot.identity.session_id.as_str(), "session-1");
     assert_eq!(snapshot.agent_state.agent_status, AgentStatus::Running);
     assert_eq!(snapshot.agent_state.loop_status, LoopStatus::Running);
+    assert!(snapshot.interactive);
 }
 
 /// 常量迁移表必须与 authorize 的 match 完全一致。

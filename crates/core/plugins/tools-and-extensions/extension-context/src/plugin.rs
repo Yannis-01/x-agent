@@ -11,8 +11,23 @@
 //! 2. 注册静态附件段，每次收集时从斜杠注册表（或两个目录）读出当前可用的
 //!    扩展，产出一个 `SkillListing` 附件。
 //!
-//! 清单只列名称和描述：正文在某一項被使用时才通过 `Skill` 工具进入上下文，
-//! 每次请求不携带任何正文。
+//! 清单只列名称和描述：正文在某一项被使用时才通过 `Skill` 工具进入上下文，
+//! 每次请求不携带任何正文。只列出模型可以调用的扩展；每条描述最多
+//! 250 个字符。
+//!
+//! 注入哪些、注入多少由技能搜索的开关决定：
+//!
+//! - 开启时，只注入常驻的扩展——按使用记录评分最高的 30 项，以及配置中始终
+//!   常驻的。其余的由模型通过 `skill_search` 工具查找。
+//! - 关闭时，全部注入。
+//!
+//! 两种情况下，清单中全部描述的总长度都不超过 [`MAX_LISTING_CHARS`] 个字符。
+//! 超出时，超出的部分由每条描述平均分摊截断；截断到头的描述只剩名称。
+//!
+//! 清单之后列出已连接的 MCP 服务器和各自的工具数。MCP 工具本身已经登记为普通
+//! 工具，这一段只告诉模型有哪些服务器、它们的工具以 `mcp__<服务器名>__` 开头。
+//! MCP 服务是可选依赖，与其他来源一样在激活时取得句柄，所以宿主要先挂载 MCP
+//! 插件，再挂载本插件。
 //!
 //! 附件服务和三个来源都是可选依赖：缺少附件服务时插件不注册任何内容；
 //! 缺少某个来源时只是不列那一类。
@@ -25,18 +40,40 @@ use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use mcp_contracts::{McpServerSummary, McpService};
 use skill_command_contracts::{
-    CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
+    CommandCatalogService, ExtensionScope, SkillCatalogService, SlashCommandOrigin,
+    SlashCommandRegistryService,
 };
 use std::{convert::Infallible, io, sync::Arc};
 
 /// 静态附件段的名称。附件服务按名称去重，因此同一运行时内是唯一的。
 pub const SECTION_NAME: &str = "available_extensions";
 
+/// 一条描述在清单中的最大长度（字符数）。超出时截断并加上省略标记。
+pub const MAX_LISTING_DESC_CHARS: usize = 250;
+
+/// 清单中全部描述的总长度上限（字符数）。
+pub const MAX_LISTING_CHARS: usize = 8000;
+
+/// 环境变量：清单中全部描述总长度的上限（字符数）。设置时优先于
+/// [`MAX_LISTING_CHARS`]。
+pub const CHAR_BUDGET_VARIABLE: &str = "SLASH_COMMAND_TOOL_CHAR_BUDGET";
+
+/// 截断描述时加在末尾的省略标记。
+const ELLIPSIS: &str = "…";
+
 /// 一条目录记录在附件中的一行。
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Entry {
+    /// 技能或命令的名称。
     pub name: String,
+    /// 已经合并了使用时机、并截到单条上限的描述。只列名称的记录为空串。
     pub description: String,
+    /// 来自内置来源。
+    pub bundled: bool,
+    /// 处于“只显示名称”的状态：清单中只有名称。
+    pub name_only: bool,
 }
 
 /// 清单开头的说明：告诉模型怎样使用其中的一项。
@@ -45,6 +82,71 @@ const LISTING_HEADER: &str = "可用扩展（技能与命令）。用户要求�
      请调用 Skill 工具加载它，name 填写斜杠后面的名称。\
      正文载入后严格按照正文执行，用户在请求中给出的内容就是这次使用的参数。\n";
 
+/// 把文本截到至多 `limit` 个字符；发生截断时用省略标记结尾。
+fn truncate(text: &str, limit: usize) -> String {
+    if text.chars().count() <= limit {
+        return text.trim().to_owned();
+    }
+    let mut out: String = text.chars().take(limit.saturating_sub(1)).collect();
+    out.push_str(ELLIPSIS);
+    out
+}
+
+/// 一条记录的描述：把使用时机合并到描述之后，再截到单条上限。两者共用
+/// 这个上限。
+pub fn describe(description: &str, when_to_use: Option<&str>) -> String {
+    let combined = match when_to_use.map(str::trim) {
+        Some(when) if !when.is_empty() && !description.contains(when) => {
+            format!("{description} {when}")
+        }
+        _ => description.to_owned(),
+    };
+    truncate(&combined, MAX_LISTING_DESC_CHARS)
+}
+
+/// 清单中全部描述的总长度上限（字符数）。环境变量
+/// `SLASH_COMMAND_TOOL_CHAR_BUDGET` 设置了绝对值时，以它为准。
+pub fn listing_budget() -> usize {
+    std::env::var_os(CHAR_BUDGET_VARIABLE)
+        .and_then(|value| value.into_string().ok())
+        .and_then(|value| value.trim().parse::<usize>().ok())
+        .unwrap_or(MAX_LISTING_CHARS)
+}
+
+/// 让全部描述的总长度不超过 `budget` 个字符。
+///
+/// 超出的部分由每条带描述的记录平均分摊：每条截去同样多的字符。描述比
+/// 分摊额短的截到只剩名称，它没能让出的部分由其余描述继续分摊，直到总长度
+/// 不超过上限。所以描述越长的截去得越多。只列名称的记录没有描述，不参与
+/// 分摊。
+pub fn apply_budget(entries: &mut [Entry], budget: usize) {
+    loop {
+        let described: Vec<usize> = entries
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| !entry.description.is_empty())
+            .map(|(index, _)| index)
+            .collect();
+        let total: usize = described
+            .iter()
+            .map(|&index| entries[index].description.chars().count())
+            .sum();
+        if total <= budget || described.is_empty() {
+            return;
+        }
+        let cut = (total - budget).div_ceil(described.len());
+        for index in described {
+            let entry = &mut entries[index];
+            let keep = entry.description.chars().count().saturating_sub(cut);
+            entry.description = if keep == 0 {
+                String::new()
+            } else {
+                truncate(&entry.description, keep)
+            };
+        }
+    }
+}
+
 /// 把目录记录渲染成附件文本。没有可用资产时返回空串，此时不产出附件。
 pub fn render(entries: &[Entry]) -> String {
     if entries.is_empty() {
@@ -52,71 +154,175 @@ pub fn render(entries: &[Entry]) -> String {
     }
     let mut out = String::from(LISTING_HEADER);
     for entry in entries {
-        out.push_str(&format!("- `/{}`: {}\n", entry.name, entry.description));
+        if entry.description.is_empty() {
+            out.push_str(&format!("- `/{}`{}", entry.name, '\n'));
+        } else {
+            out.push_str(&format!(
+                "- `/{}`: {}{}",
+                entry.name, entry.description, '\n'
+            ));
+        }
     }
     out
 }
 
-/// 从斜杠注册表收集条目：这里列出的就是实际可调用的命令。
+/// 模型可以调用的扩展，带预算处理后的描述。
 ///
-/// 技能和命令可能同名，而注册表对同一个名称只保留一个处理器（先注册成功的
-/// 那个）。直接把两个目录合并会描述一个实际不会被调用的资产，所以索引
-/// 以注册表为准。
-pub fn collect_registered(registry: &SlashCommandRegistryService) -> Vec<Entry> {
-    let mut entries: Vec<Entry> = registry
-        .list()
-        .into_iter()
-        .map(|command| Entry {
-            name: command.name,
-            description: command.description,
-        })
-        .collect();
-    entries.sort_by(|a, b| a.name.cmp(&b.name));
-    entries
-}
-
-/// 只有两个目录可用时的回退：合并两个目录的条目。
+/// 同名的技能和命令以斜杠注册表记录的归属为准：`Skill` 工具加载的是注册表
+/// 认可的那一方，清单只描述这一方。没有注册表时命令优先，与 `Skill` 工具
+/// 在这种情况下的规则一致。
 ///
-/// 注册表存在时不要使用这个函数：它不知道同名冲突时哪一方真正可调用。
+/// 清单只列出模型可以调用的扩展：`off` 和 `user-only` 状态的技能、文件头用
+/// `disable-model-invocation` 关闭了对模型可见性的扩展、从斜杠命令工具中隐藏
+/// 的命令，都不列出。`name-only` 状态的技能只列名称。
+///
+/// 技能搜索开启时，再只保留常驻的扩展，见模块说明。其他插件登记在斜杠注册表
+/// 中的命令（例如 `/info`）不在两个目录里，也不在搜索的范围里，始终列出。
 pub fn collect(
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
+    registry: Option<&SlashCommandRegistryService>,
 ) -> Vec<Entry> {
     let mut entries = Vec::new();
-    if let Some(skills) = skills {
-        for skill in skills.list().unwrap_or_default() {
-            if skill.enabled {
+    // 其他插件登记在斜杠注册表中的命令，以注册表中的描述为准。它们先加入，
+    // 同名时下面的去重保留它们。
+    if let Some(registry) = registry {
+        for command in registry.list() {
+            if command.origin == SlashCommandOrigin::Other {
                 entries.push(Entry {
-                    name: skill.name,
-                    description: skill.description,
+                    name: command.name,
+                    description: describe(&command.description, None),
+                    bundled: false,
+                    name_only: false,
                 });
             }
         }
     }
+    let outside_registry = entries.len();
+    // 再收集命令：没有注册表时命令优先，下面的去重保留先出现的记录。
     if let Some(commands) = commands {
         for command in commands.list().unwrap_or_default() {
+            if !command.listed_for_model() {
+                continue;
+            }
+            let skill_wins = registry.is_some_and(|registry| {
+                registry.origin_of(&command.name) == Some(SlashCommandOrigin::Skill)
+            });
+            if skill_wins {
+                continue;
+            }
             entries.push(Entry {
                 name: command.name,
-                description: command.description,
+                description: describe(&command.description, None),
+                bundled: command.scope == ExtensionScope::Builtin,
+                name_only: false,
+            });
+        }
+    }
+    if let Some(skills) = skills {
+        for skill in skills.list().unwrap_or_default() {
+            if !skill.listed_for_model() {
+                continue;
+            }
+            let command_wins = registry.is_some_and(|registry| {
+                registry.origin_of(&skill.name) == Some(SlashCommandOrigin::Command)
+            });
+            if command_wins {
+                continue;
+            }
+            // `name-only` 状态的技能只列名称，不携带描述。
+            entries.push(Entry {
+                description: if skill.state.name_only() {
+                    String::new()
+                } else {
+                    describe(&skill.description, skill.when_to_use.as_deref())
+                },
+                name: skill.name,
+                bundled: skill.scope == ExtensionScope::Builtin,
+                name_only: skill.state.name_only(),
             });
         }
     }
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     entries.dedup_by(|a, b| a.name == b.name);
+
+    // 技能搜索开启时只保留常驻的扩展。常驻名单由技能目录按使用记录评出。
+    if let Some(skills) = skills
+        && skills.skill_search_enabled()
+    {
+        let candidates: Vec<String> = entries[outside_registry..]
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        // 评不出名单（例如读不到目录）时按全部常驻处理，不影响模型使用扩展。
+        let resident = skills.resident_names(&candidates).unwrap_or_default();
+        let mut kept: Vec<Entry> = entries[..outside_registry].to_vec();
+        kept.extend(
+            entries[outside_registry..]
+                .iter()
+                .filter(|entry| resident.contains(&entry.name))
+                .cloned(),
+        );
+        entries = kept;
+    }
+    apply_budget(&mut entries, listing_budget());
     entries
 }
 
-/// 当前可调用的扩展，已渲染成附件文本。来源的选择与之前一致：优先注册表。
+/// 技能搜索开启时，在清单之后告诉模型怎样找到没有列出的扩展。
+const SEARCH_NOTE: &str = "这里只列出常用的扩展。需要其他技能或命令时，先用 skill_search 工具按关键词查找，\
+     再用 Skill 工具加载找到的那一项。\n";
+
+/// MCP 服务器清单开头的说明：告诉模型这些服务器的工具在哪里。
+const MCP_HEADER: &str = "已连接的 MCP 服务器。它们的工具已经在可用工具里，\
+     名称以 `mcp__<服务器名>__` 开头：\n";
+
+/// 把已连接的 MCP 服务器渲染成清单：名称和各自的工具数。没有服务器时返回空串。
+pub fn render_mcp(servers: &[McpServerSummary]) -> String {
+    if servers.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from(MCP_HEADER);
+    for server in servers {
+        if server.tool_count == 0 {
+            out.push_str("- `");
+            out.push_str(&server.name);
+            out.push_str("`：没有提供工具\n");
+        } else {
+            out.push_str(&format!(
+                "- `{}`：{} 个工具\n",
+                server.name, server.tool_count
+            ));
+        }
+    }
+    out
+}
+
+/// 当前模型可以调用的扩展和已连接的 MCP 服务器，已渲染成附件文本。
 fn current_listing(
     registry: Option<&SlashCommandRegistryService>,
     skills: Option<&SkillCatalogService>,
     commands: Option<&CommandCatalogService>,
+    mcp: Option<&McpService>,
 ) -> String {
-    let entries = match registry {
-        Some(registry) => collect_registered(registry),
-        None => collect(skills, commands),
-    };
-    render(&entries)
+    let mut listing = String::new();
+    let entries = collect(skills, commands, registry);
+    if !entries.is_empty() {
+        listing.push_str(&render(&entries));
+        if skills.is_some_and(|skills| skills.skill_search_enabled()) {
+            listing.push_str(SEARCH_NOTE);
+        }
+    }
+    if let Some(mcp) = mcp {
+        let servers = mcp.connected_servers();
+        if !servers.is_empty() {
+            if !listing.is_empty() {
+                listing.push('\n');
+            }
+            listing.push_str(&render_mcp(&servers));
+        }
+    }
+    listing
 }
 
 /// 把 `SkillListing` 附件转换成一条用户侧的消息，正文就是清单文本。
@@ -158,6 +364,8 @@ impl AttachmentSerializeService for SkillListingSerializer {
     }
 }
 
+/// 扩展上下文插件：把当前可用的技能和命令的清单登记为每次请求的
+/// 静态上下文，模型据此发现可以调用哪些技能和命令。
 pub struct ExtensionContextPlugin;
 
 impl Plugin for ExtensionContextPlugin {
@@ -180,6 +388,7 @@ impl Plugin for ExtensionContextPlugin {
             .optional::<SlashCommandRegistryService>()
             .optional::<SkillCatalogService>()
             .optional::<CommandCatalogService>()
+            .optional::<McpService>()
     }
 
     async fn apply(&self, context: PluginRunContext, (): &Self::Input) -> Result<(), io::Error> {
@@ -199,6 +408,11 @@ impl Plugin for ExtensionContextPlugin {
             .service_snapshot::<CommandCatalogService>()
             .ok()
             .map(|arc| (*arc).clone());
+        // 已连接的 MCP 服务器随连接变化，句柄在每次求值时给出当前的摘要。
+        let mcp = context
+            .service_snapshot::<McpService>()
+            .ok()
+            .map(|arc| (*arc).clone());
 
         // 第一步：登记序列化服务。同一类型只允许登记一次；已经登记过说明
         // 本进程里另有一个实例在负责技能列表，此时不重复登记，也不视为错误。
@@ -211,14 +425,18 @@ impl Plugin for ExtensionContextPlugin {
             Err(error) => return Err(io::Error::other(format!("{error:?}"))),
         }
 
-        // 第二步：登记静态附件段。每次请求重新求值，目录变化自动生效。
+        // 第二步：登记静态附件段。每次请求重新求值，目录和连接变化自动生效。
         let handle = attachments
             .api
             .register_static_section(
                 SECTION_NAME,
-                Arc::new(move |_: &AttachmentContext| {
-                    let listing =
-                        current_listing(registry.as_ref(), skills.as_ref(), commands.as_ref());
+                Arc::new(move |_context: &AttachmentContext| {
+                    let listing = current_listing(
+                        registry.as_ref(),
+                        skills.as_ref(),
+                        commands.as_ref(),
+                        mcp.as_ref(),
+                    );
                     // 没有可用扩展时不产出附件，避免往请求里塞一条空消息。
                     if listing.is_empty() {
                         return Vec::new();

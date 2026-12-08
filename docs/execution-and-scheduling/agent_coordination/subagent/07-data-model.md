@@ -1,0 +1,237 @@
+# Agent协同 · 子代理设计：数据模型
+
+> 本文是 [Agent协同 · 子代理（Subagent）设计](../subagent.md) 的一部分，包含原设计文档的第 3.1.6.5 节。各章内容原样保留，章节编号沿用拆分前的设计文档。
+
+## 3.1.6.5 数据模型设计
+
+### 1. 存储模型说明
+
+本子模块**不涉及数据库表**，也不写 sidecar 状态文件：持久化资产只有**子会话转录**（每个子代理一个会话，
+由会话管理维护）。不单独建任务输出文件（输出=子会话转录）；代理定义由 `SubagentCatalogService` 提供（§2.7，已实现）。
+**恢复候选不读盘**：来自进程内派发台账（§2.1），进程重启后台账消失。
+
+> **主键与最后更新时间适用性说明**：会话转录以消息序列号为主键（文件 mtime 即最后更新时间）；
+> 代理定义文件以路径为主键、frontmatter `name` 为逻辑主键；内存数据结构（派发台账/并发计数/深度台账）
+> 纯进程内缓存，不跨重启，也不随父会话转录重建。
+
+
+### 2. 内存数据结构
+
+#### 2.1 父会话级状态（按父会话 ID 隔离；每个子代理另有独立子会话）
+
+| 数据结构 | 键 | 值 | 说明 |
+|---|---|---|---|
+| `DispatchGate` | 共享 `Arc<Counters>` | sessions + depths + limits | 门控与台账的唯一入口；克隆共享同一份计数 |
+| `Counters.sessions: HashMap<SessionId, ParentSessionState>` | 父会话 ID | ParentSessionState | 每个父会话的运行计数与派发记录；子会话本身由 SessionService 持有 |
+| `ParentSessionState.running: u32` | - | u32 | 该父会话当前运行子代理数（上限 10），随 `GateSlot` 释放递减 |
+| `ParentSessionState.records: BTreeMap<AgentId, DispatchRecord>` | agentId | DispatchRecord | 派发台账（`plan` 快照 + 状态 + submission/task/摘要/失败类型/时间戳）；终态之后仍保留 |
+| `DispatchGate.counters.depths: HashMap<AgentId, u32>` | 子代理 ID | u32 | 每子代理深度台账，供下一次派发算 `depth + 1` |
+| `DispatchPlan` | - | 结构体 | 一次派发的执行计划：`agent_id`/`caller`/`parent_session_id`/`parent_agent_id`/`depth`/`form`/定义快照/模型/工具策略/权限模式/隔离/`max_turns`/原始输入 |
+
+> 恢复候选**不再是**独立字段：它由 `records` 里**状态为 `Failed` 且 `error_type ∈ {rate_limit, api_error,
+> no_response_requested}`** 的记录算出（推荐/手动由"此后是否已有成功终态"决定）；`Terminated` 记录可续命但
+> 不是候选，因此不存在第二个事实源。
+
+#### 2.2 项目级状态
+
+本模块**不缓存代理定义**：定义由 `SubagentCatalogService` 按查询提供（文件来源每次重新扫描），
+需要时直接 `get/list`；因此没有按 cwd 的定义缓存表。
+
+
+#### 2.3 进程级状态（全局只读）
+
+| 数据结构 | 类型 | 说明 |
+|---|---|---|
+| `MAX_NESTED_AGENT_DEPTH` | `u32` | 嵌套子代理最大深度（默认 5，环境变量可配） |
+| `MAX_RUNNING_SUBAGENTS_PER_SESSION` | `u32` | 单会话并发子代理上限（默认 10，环境变量可配） |
+| `MAX_PARALLEL_TOOL_CALLS` | `u32` | 单次并行工具调用上限（默认 10）；**不归本模块**：批次内并行度由 `ToolRuntimeService::execution_mode` 与宿主调度决定，插件不读这个变量 |
+| `SYNC_BACKGROUND_HINT_MS` | `u64` | 同步转后台提示阈值（约 2 秒） |
+| `AUTO_BACKGROUND_MS` | `u64` | 自动后台化阈值（约 2 分钟，仅部署开启时生效） |
+| `INHERIT_FORK_MAX_TURNS` | `u32` | 继承型最大轮次（200 轮） |
+| `NOTIFICATION_BUDGET` | `NotificationBudget` | 每轮通知预算（5 条/32000 字符；硬上限 200 条/160000 字符） |
+| `NOTIFICATION_MAX_CHARS` | `usize` | 单次通知结果上限（约 8000 字符，上限 32000） |
+| `BUILTIN_AGENT_TYPES` | `&'static [AgentType]` | 内置代理类型（general-purpose/Explore/Plan/codeagent-guide/statusline-setup/verification） |
+
+### 3. 文件存储格式——子代理定义（`.md`）
+
+定义来源只认 `.cac/agents` 下直接存放的 `.md`（项目级 `<cwd>/.cac/agents`、用户级 `~/.cac/agents`）；
+每个文件是一份定义，frontmatter 声明元信息，正文即系统提示。不读取 `.json`、子目录或符号链接；
+非法/超限（上限由 `codeagent-extension-assets` 的 `DEFAULT_MAX_FILE_BYTES` 决定）定义跳过。
+
+```markdown
+---
+name: code-reviewer
+description: 审查代码变更并输出分级问题清单
+color: blue
+model: inherit
+background: true
+memory: project
+isolation: worktree
+effort: high
+permissionMode: acceptEdits
+maxTurns: 30
+mode: subagent
+tools:
+  - Read
+  - Grep
+  - Glob
+  - Bash
+disallowedTools:
+  - Write
+  - Edit
+skills:
+  - code-review
+initialPrompt: 先读取变更，再按严重级别输出问题
+mcpServers:
+  - repo-tools
+hooks:
+  PreToolUse:
+    - matcher: Bash
+      hooks:
+        - type: command
+          command: echo "check"
+---
+你是一名代码审查代理。先确认变更范围，只报告有证据的问题，按严重级别排序。
+```
+
+字段含义见 §3.7；`initialPrompt` 仅 `mode: primary` 的主会话使用，子代理忽略。
+
+
+### 4. 文件存储格式——父子会话（子代理即子会话）
+
+**会话模型**：普通子代理 `create_session` 时显式指定 `session_id = agent_id`（UUID）、
+`parent_session_id = 父会话`；继承型 fork 由 `fork_session(父 agent_id)` 返回新会话 ID，并把它作为
+子代理 ID。两者都不使用 `subagents/agent-*.jsonl` 侧链文件。
+
+**磁盘布局**（沿用既有会话转录，不新增文件类型）：
+
+```text
+{config_home}/projects/{净化后的cwd}/{父会话ID}.jsonl                     # 父会话转录
+{config_home}/projects/{净化后的cwd}/{子代理ID}.jsonl                     # 普通子代理 = 子会话转录
+{config_home}/projects/{净化后的cwd}/{fork返回的会话ID}.jsonl             # 继承型 fork 子会话转录（含 forkedFrom）
+```
+
+- 子会话转录由 `SessionApi::create_session` / `SessionForkApi::fork_session` 建立，内容由 agent_runtime 的
+  Loop 通过 `SessionService::append_message` 写入（与主会话同一路径、同一格式）。
+- `fork_session` 复制源会话可达消息并重写身份（会话 ID、parent 链、`forkedFrom` 溯源），源会话不受影响；
+  因此 **fork 子代理的消息历史天然继承自父会话**，不需要子代理模块自行复制。
+- 父会话转录**不参与恢复候选**：候选只来自进程内派发台账（`DispatchGate` 的 `DispatchRecord`）——取
+  **状态 `Failed` 且 `error_type ∈ {rate_limit, api_error, no_response_requested}`** 的记录，再按"此后是否已有
+  成功终态"分推荐/手动。转录里**没有**子代理模块自造的 `agentId/errorType` 通知条目。
+  > 若界面/历史需要落盘 `task.notification`，那是 Task 插件的对外 payload（`sessionID/task_id/status/
+  > output_file/summary` 等字段），仅供展示，**不是**候选来源；两者不要混用。
+
+```json
+{"type":"task.notification","properties":{"sessionID":"<父会话>","task_id":"task_bbbb","status":"failed","errorType":"rate_limit","summary":"限流错误"}}
+{"type":"task.notification","properties":{"sessionID":"<父会话>","task_id":"task_dddd","status":"completed","summary":"审查完成，发现3个问题"}}
+```
+
+### 5. SDK HTTP API 契约数据结构（REST 未落地）
+
+> **实现状态**：本轮交付的是**领域类型**（§3.1.6.4 §2.3），2 个恢复 REST 路由**未落地**（实现设计 N1）。
+> 落地时由适配层把领域类型映射成 core-wire 的 camelCase 传输形状；那一步才补 `agentId`/`errorType` 等
+> JSON 名与 `deny_unknown_fields`，领域类型保持下划线命名、不绑传输 schema。
+
+恢复候选查询响应是**裸数组**（`RecoveryCandidate[]`）：
+
+```json
+[
+  {
+    "agent_id": "agent_aaaa",
+    "error_type": "rate_limit",
+    "status": "recommended_retry",
+    "summary": "审查变更文件时被限流"
+  },
+  {
+    "agent_id": "agent_cccc",
+    "error_type": "api_error",
+    "status": "manual_retry",
+    "summary": "规划重构方案时服务端 500"
+  }
+]
+```
+
+恢复执行响应（`RecoveryPipelineResult`）：
+
+```json
+{
+  "attempts": [
+    { "agent_id": "agent_aaaa", "success": true, "error": null },
+    { "agent_id": "agent_cccc", "success": false, "error": "会话记录缺失，无法重建上下文" }
+  ],
+  "rejected_agent_ids": []
+}
+```
+
+- `agent_id` 即子代理的子会话 ID；没有 `taskId`、`candidateIds` 字段。
+- 原稿的 `api_error: bool`、`statusPayload`、`output_file` 双层可空均已删除：`api_error` 可由
+  `error_type != no_response_requested` 推导（第二个事实源），`outputFile` 走 `SubagentResult.output_path`。
+
+### 6. 恢复记录与状态来源（C9 修订）
+
+**范围**：恢复面向**异步子代理**；同步子代理跟随父回合，不单独恢复（fork 子代理本轮未落地，见 §3.1.6.12）。
+
+**状态与记录来源**：
+
+- 运行期状态：一律查 `AgentRuntimeService.status/list`，由 `AgentInstance` 的状态机负责；
+- 任务状态/终态/输出位置：任务运行时端口 `TaskRuntimePort`（`register/mark_running/output_ref/progress/finish/stop`）；
+  Task 插件落地前注入 `DisabledTaskRuntime`，不登记任务、不发 `task.*`；
+- **恢复候选来源**：进程内派发台账（`DispatchGate` 里的 `DispatchRecord`），不是父会话转录、也不是任务运行归档；
+  进程重启后台账消失，续命与恢复按 `SessionRecordMissing` 拒绝（实现设计 N10）；
+- 本模块**不维护五态投影、不写 sidecar 状态**；台账只用于运行期门控、结果查询与恢复候选。
+
+**恢复候选**：由台账算出——只取 `status == Failed` 且 `error_type ∈ {rate_limit, api_error, no_response_requested}`
+的记录；`error_type` 来自派发失败分类（`SubagentResults::classify_failure`），推荐等级看该候选之后同一父会话是否
+已有成功终态（没有 → `recommended_retry`，有 → `manual_retry`）。`Terminated` 记录**不是候选**（但仍可续命）。
+
+**恢复执行**：`batch_recover` 对每个被受理的标识走续命链路（`open_session(子会话)` + `run_agent`，
+沿用首次派发的 `AgentOptions` 快照），单个失败记在 `RecoveryAttempt.error` 上，不作为整体错误返回；
+未被受理的标识留在 `rejected_agent_ids`。
+
+**`task.notification` 的落盘记录（参考，非候选来源）**：
+
+| 字段 | 说明 |
+|---|---|
+| agentId | 子代理 ID（= 子会话 ID） |
+| agentType | 定义类型；恢复时用于还原定义，缺失降级通用代理 |
+| status | `completed` / `failed` / `stopped`（与 `TaskTerminalStatus` 一一对应） |
+| errorType | `rate_limit` / `api_error` / `no_response_requested`（失败时） |
+| summary | 结果摘要（无输出写“无输出”） |
+| outputFile | 任务输出位置（`TaskRuntimePort::output_ref`）；子会话转录仍是权威输出 |
+| cancelled | 是否用户主动终止 |
+| isRecovery | 是否由恢复产生 |
+| timestamp | 终态时间 |
+
+> 该表随任务运行时一起落地（§2.1.1/TODO），是主 agent 可按需落盘的**会话记录**，不是 SSE payload，
+> 也**不**作为恢复候选来源。`SubagentStatus::Terminated` 对应 `TaskTerminalStatus::Stopped`（见 §3.1.6.6 §3.2）。
+
+
+### 7. 交互式标记与 fork 前置判定（C1）
+
+fork（继承型）只在**交互式**运行中可用。标记是 `run_agent` 的**请求字段**，受理时解析并冻结到实例快照，
+可按会话/agent 查询。
+
+**契约（agent-runtime-contracts，已落地）**：
+
+- `RunAgentRequest.interactive: Option<bool>`：`None` 或 `Some(true)` = 交互式；`Some(false)` = 无实时答复的
+  自动化调用（CLI/headless/SDK server/cron）。受理时 `None` 按 `true` 解析，**随实例快照冻结，后续输入不再改变**。
+- `AgentContext.interactive: bool`：冻结值；旧快照缺失时按 `true` 解析。
+- `AgentSnapshot.interactive: bool`：`status/list` 暴露。
+
+**查询方式**：`AgentRuntimeService.status(session_id).interactive`。主 agent 的 `agent_id` 与其
+`session_id` 同值；子代理的 `agent_id` 是子会话 ID，所以“按 agent ID 查询”等价于
+`status(SessionId::from(agent_id))`。
+
+**fork 判定**：派发前取父会话（`parent_session_id`）的 `AgentSnapshot`；`interactive == true` 才允许。
+`NotFound`、快照不可用、`interactive == false` → 在 `fork_session` **之前**拒绝
+（`AgentCoordinationError::InheritForkNotInteractive`），不产生会话副作用。
+
+**默认与兼容**：缺省 `None` 按 `true`，旧调用方（TUI）行为不变；CLI/headless/SDK server/cron 必须显式传
+`Some(false)`。该语义只在实例创建时生效，实例复用/续命沿用首次快照。
+
+**为什么放在 Runtime 请求里**：父级 `AgentOptions` 在子代理侧不可见（工具调用只带 caller 身份）；
+放进 `run_agent` 请求并由 Runtime 冻结，只有“一个事实源”，`status` 即可查。
+
+
+---
+

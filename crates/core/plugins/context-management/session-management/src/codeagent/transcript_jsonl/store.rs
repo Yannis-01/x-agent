@@ -57,16 +57,17 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
     AgentId, AppendReceipt, DeleteReport, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadDirection, ReadParams, Revision, TranscriptError, TranscriptStoreBackend,
-    TranscriptSummary, TranscriptTarget,
+    ReadDirection, ReadParams, Revision, TranscriptError, TranscriptForkReport,
+    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 
-use super::chain::{ChainState, chain_state_from_records, reachable_view};
-use super::format::entry_type;
+use super::format::{FORMAT_VERSION, entry_type};
+use super::identity::{IdentityState, identity_state_from_records};
 use super::layout::{Layout, validate_agent_id, validate_session_id};
 use super::lite;
 use super::load::{LoadCache, LoadedTranscript};
+use super::replay::{ReplayError, ReplayOptions, replay};
 use super::write_engine::{FLUSH_INTERVAL, MAX_CHUNK_BYTES, WriteEngine};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
@@ -75,34 +76,47 @@ const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 const SUBAGENTS_DIR: &str = "subagents";
 
 mod append;
+mod branch;
 mod config;
 mod delete;
+mod fork;
 mod repair;
+mod shared;
 pub use config::JsonlStoreConfig;
 use delete::DeletePlan;
 use repair::ensure_transcript_file;
+pub use shared::SharedJsonlStore;
 
 // ---- 运行时状态 ----
 
-/// 一个写入目标（主链或某个子代理）的运行时：修订计数与链状态由同一把锁保护。
+/// 一个写入目标（主链或某个子代理）的运行时：修订计数与已落盘 uuid 由同一把锁保护。
 #[derive(Default)]
 struct ChainRuntime {
     /// 下一条待分配的修订号（= 已占号条数；首次访问时由盘上记录数重建）。
     revision: Revision,
-    chain: ChainState,
+    identity: IdentityState,
     /// 是否已从盘上重建过。
     initialized: bool,
 }
 
 impl ChainRuntime {
     /// 首次访问时用 `loaded` 重建修订与链状态；已初始化则不动。
-    fn initialize(&mut self, loaded: &LoadedTranscript) {
+    /// 从盘上重建写侧状态；文件没有 v2 版本头时返回 `false`（拒绝升级旧格式）。
+    fn initialize(&mut self, loaded: &LoadedTranscript) -> bool {
         if self.initialized {
-            return;
+            return true;
+        }
+        if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
+            return false;
         }
         self.revision = loaded.revision();
-        self.chain = chain_state_from_records(&loaded.records);
+        // branch 形态的目标文件自身只有头部指针：写入侧从父会话的基线边界续号，父子修订不重复。
+        if let Some(branch) = loaded.branch() {
+            self.revision = self.revision.max(branch.parent_revision);
+        }
+        self.identity = identity_state_from_records(&loaded.records);
         self.initialized = true;
+        true
     }
 }
 
@@ -110,14 +124,14 @@ fn is_initialized(runtime: &Mutex<ChainRuntime>) -> bool {
     runtime.lock().unwrap().initialized
 }
 
-fn initialize(runtime: &Mutex<ChainRuntime>, loaded: &LoadedTranscript) {
-    runtime.lock().unwrap().initialize(loaded);
+fn initialize(runtime: &Mutex<ChainRuntime>, loaded: &LoadedTranscript) -> bool {
+    runtime.lock().unwrap().initialize(loaded)
 }
 
 /// 写失败后的回滚：只撤销 `recorded` 里的 uuid（游标不回退）。
 fn forget_uuid(runtime: &Mutex<ChainRuntime>, uuid: Option<&str>) {
     if let Some(uuid) = uuid {
-        runtime.lock().unwrap().chain.recorded.remove(uuid);
+        runtime.lock().unwrap().identity.recorded.remove(uuid);
     }
 }
 
@@ -200,6 +214,7 @@ pub struct JsonlStore {
     /// 按 config_home 共享：插件代次重启后仍能返回同一进程内的原回执。
     receipts: Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>,
     /// 同一 operation_id 的并发追加串行化：后来者等待首个结果，而不是重复入队。
+    #[allow(clippy::type_complexity)]
     operation_locks: Mutex<HashMap<(SessionId, OperationId), Arc<tokio::sync::Mutex<()>>>>,
     /// 显式 uuid 的并发追加串行化：首个写入完成前，重复 uuid 不提前返回成功。
     uuid_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
@@ -283,6 +298,8 @@ impl JsonlStore {
         let file = self
             .layout
             .find_session_file(session_id.as_str())
+            // 子代理形态的会话主转录没有 `{sid}.jsonl`：按会话目录下的子代理文件反查。
+            .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
             .ok_or_else(|| unavailable(session_id))?;
         adopt_found_session(self, session_id, file, repair).await
     }
@@ -301,7 +318,10 @@ impl JsonlStore {
         if let Some(cached) = self.path_cache.lock().unwrap().get(session_id).cloned() {
             return Some(cached);
         }
-        let file = self.layout.find_session_file(session_id.as_str())?;
+        let file = self
+            .layout
+            .find_session_file(session_id.as_str())
+            .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))?;
         match adopt_found_session(self, session_id, file.clone(), self.cfg.persistence_enabled)
             .await
         {
@@ -353,7 +373,11 @@ impl JsonlStore {
                 .session_dir(working_directory, session_id.as_str());
             return (derived, dir);
         }
-        match self.layout.find_session_file(session_id.as_str()) {
+        match self
+            .layout
+            .find_session_file(session_id.as_str())
+            .or_else(|| self.layout.find_session_agent_file(session_id.as_str()))
+        {
             Some(found) => {
                 let dir = session_dir_of(&found, session_id);
                 (found, dir)
@@ -387,6 +411,26 @@ fn shared_receipts(config_home: &Path) -> ReceiptTable {
 impl TranscriptStoreBackend for JsonlStore {
     fn kind(&self) -> &'static str {
         JSONL_BACKEND_KIND
+    }
+
+    /// 以目标会话身份派生新转录：clone / branch 的落盘语义只在这里实现一次。
+    fn fork_transcript(
+        &self,
+        request: TranscriptForkRequest,
+    ) -> BoxFuture<'_, Result<TranscriptForkReport, TranscriptError>> {
+        Box::pin(self.fork_transcript_inner(request))
+    }
+
+    /// 列出所有带转录的会话 ID（含子代理形态存放的会话）。
+    fn list_session_ids(&self) -> BoxFuture<'_, Result<Vec<SessionId>, TranscriptError>> {
+        Box::pin(async move {
+            Ok(self
+                .layout
+                .list_session_ids()
+                .into_iter()
+                .map(SessionId::new)
+                .collect())
+        })
     }
 
     /// 配置指纹 = 配置的 JSON 序列化，恒为 `Some`（仅包含有效的产品配置）。
@@ -425,7 +469,9 @@ impl TranscriptStoreBackend for JsonlStore {
                 .map_err(|error| io_error(session_id, error))?;
             // 创建期间被并发删除：不登记，尽力移除刚建的文件，按栅栏拒绝。
             if self.is_deleted(session_id) {
-                let _ = fs::remove_file(&file);
+                if let Err(error) = fs::remove_file(&file) {
+                    log_cleanup_failure(session_id, &file, &error);
+                }
                 return Err(delete_fenced(session_id));
             }
             if registered.is_none() {
@@ -499,11 +545,44 @@ impl TranscriptStoreBackend for JsonlStore {
                 self.cache.invalidate(&file);
             }
             let loaded = self.cache.load(&file).await;
-            // keep_dead_branches / keep_all_leaves 时它返回全量下标（仍受 post_compact_only 截断）。
-            let view = reachable_view(&loaded.records, &params.opts);
-            let selected: Vec<&EntryRecord> = view
+            let session_id = match target {
+                TranscriptTarget::Session(session_id) => session_id,
+                TranscriptTarget::Agent { session_id, .. } => session_id,
+            };
+            // 非空文件必须带 v2 版本头；空文件没有历史，按空视图返回。
+            if !loaded.records.is_empty() && loaded.format != Some(FORMAT_VERSION) {
+                return Err(unsupported_format(session_id, loaded.format));
+            }
+            let options = ReplayOptions {
+                keep_dead_branches: params.opts.keep_dead_branches,
+                keep_all_leaves: params.opts.keep_all_leaves,
+                post_compact_only: params.opts.post_compact_only,
+                keep_pre_compact: params.opts.keep_pre_compact,
+            };
+            // branch 形态只存自身增量：先把父会话基线拼到自身记录之前，再按同一套规则重放。
+            let records: std::borrow::Cow<'_, [EntryRecord]> = if loaded.branch().is_some() {
+                std::borrow::Cow::Owned(self.resolve_branch_baseline(session_id, &loaded).await)
+            } else {
+                std::borrow::Cow::Borrowed(&loaded.records)
+            };
+            let replayed = replay(records.as_ref(), &options).map_err(|error| match error {
+                ReplayError::UnsupportedFormat { found } => TranscriptError::BackendError {
+                    session_id: session_id.as_str().to_owned(),
+                    reason: format!("unsupported transcript format version: {found:?}"),
+                },
+            })?;
+            for diagnostic in &replayed.diagnostics {
+                tracing::debug!(
+                    target: LOG_TARGET,
+                    session_id = session_id.as_str(),
+                    revision = diagnostic.revision,
+                    reason = %diagnostic.reason,
+                    "transcript replay diagnostic"
+                );
+            }
+            let selected: Vec<&EntryRecord> = replayed
+                .records
                 .iter()
-                .map(|&index| &loaded.records[index])
                 .filter(|record| passes_filters(record, params))
                 .collect();
             Ok(apply_limit(selected, params))
@@ -576,8 +655,8 @@ async fn adopt_found_session(
             .map_err(|error| io_error(session_id, error))?;
     }
     if store.is_deleted(session_id) {
-        if created {
-            let _ = fs::remove_file(&file);
+        if created && let Err(error) = fs::remove_file(&file) {
+            log_cleanup_failure(session_id, &file, &error);
         }
         return Err(delete_fenced(session_id));
     }
@@ -599,23 +678,67 @@ async fn adopt_found_session(
 
 /// 会话目录 = 主文件所在的项目目录 / `{sid}`（与 `Layout::session_dir` 等价，对采纳的会话同样成立）。
 fn session_dir_of(file: &Path, session_id: &SessionId) -> PathBuf {
-    file.parent()
-        .unwrap_or_else(|| Path::new(""))
-        .join(session_id.as_str())
+    let parent = file.parent().unwrap_or_else(|| Path::new(""));
+    // 子代理形态的会话主转录 `{project}/{sid}/subagents/agent-{id}.jsonl`：会话目录是祖父目录。
+    if is_agent_file_name(file)
+        && parent.file_name().is_some_and(|name| name == SUBAGENTS_DIR)
+        && let Some(grandparent) = parent.parent()
+        && grandparent
+            .file_name()
+            .is_some_and(|name| name == session_id.as_str())
+    {
+        return grandparent.to_path_buf();
+    }
+    parent.join(session_id.as_str())
+}
+
+/// 文件名是否为子代理转录 `agent-*.jsonl`。
+fn is_agent_file_name(file: &Path) -> bool {
+    file.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with("agent-") && name.ends_with(".jsonl"))
 }
 
 /// 删除栅栏命中时丢弃本次调用刚建出来的子代理文件（`file` = `{dir}/subagents/agent-{id}.jsonl`），
 /// 连带清掉它所在的空目录：`subagents/` 与会话目录。只删得动**空**目录——里面还有别的子代理文件
 /// 时 `remove_dir` 失败、原样保留。每一步都尽力而为：删除方可能已经把其中一部分清掉了。
-fn discard_created_agent_file(file: &Path) {
-    let _ = fs::remove_file(file);
+fn discard_created_agent_file(session_id: &SessionId, file: &Path) {
+    if let Err(error) = fs::remove_file(file) {
+        log_cleanup_failure(session_id, file, &error);
+    }
     let Some(subagents) = file.parent() else {
         return;
     };
     if fs::remove_dir(subagents).is_ok()
         && let Some(session_dir) = subagents.parent()
+        && let Err(error) = fs::remove_dir(session_dir)
     {
-        let _ = fs::remove_dir(session_dir);
+        log_cleanup_failure(session_id, session_dir, &error);
+    }
+}
+
+/// 删除栅栏命中后"尽力删除"失败：只记文件名与稳定的错误类别，不记全路径与错误原文。
+fn log_cleanup_failure(session_id: &SessionId, path: &Path, error: &std::io::Error) {
+    tracing::warn!(
+        target: LOG_TARGET,
+        session_id = session_id.as_str(),
+        file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default(),
+        error.type = io_error_type(error),
+        "created_transcript_file_cleanup_failed"
+    );
+}
+
+/// `io::ErrorKind` 的稳定字符串分类：日志里只出现类别，不出现错误原文。
+fn io_error_type(error: &std::io::Error) -> &'static str {
+    match error.kind() {
+        std::io::ErrorKind::NotFound => "not_found",
+        std::io::ErrorKind::PermissionDenied => "permission_denied",
+        std::io::ErrorKind::AlreadyExists => "already_exists",
+        std::io::ErrorKind::DirectoryNotEmpty => "directory_not_empty",
+        _ => "other",
     }
 }
 
@@ -677,6 +800,14 @@ fn receipt_for(
 fn unavailable(session_id: &SessionId) -> TranscriptError {
     TranscriptError::BackendUnavailable {
         session_id: session_id.as_str().to_owned(),
+    }
+}
+
+/// 文件没有 v2 版本头（或是别的版本）：按损坏处理，拒绝读写。
+fn unsupported_format(session_id: &SessionId, found: Option<u64>) -> TranscriptError {
+    TranscriptError::BackendError {
+        session_id: session_id.as_str().to_owned(),
+        reason: format!("unsupported transcript format version: {found:?}"),
     }
 }
 

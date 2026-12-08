@@ -183,9 +183,12 @@ async fn runtime_with(
     loop_services::RecordingSessions,
 ) {
     let host = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&host, TestContext::default()).await;
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
     publish_model(&host, model).await;
     let sessions = publish_sessions(&host).await;
+    // 请求上下文按会话已写入的消息装配，与生产的上下文插件一致。
+    context_api.attach_sessions(&sessions);
     tool_services::publish_tools(&host, &fake).await;
     let context = host.context();
     context

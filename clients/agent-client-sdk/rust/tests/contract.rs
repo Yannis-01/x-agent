@@ -60,7 +60,6 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
                 "message_id": "m", "status": "started"
             })))
         }))
-        .route("/api/v1/session/{id}/prompt_async", post(|| async { StatusCode::NO_CONTENT }))
         .route("/api/v2/session", get(|OriginalUri(uri): OriginalUri| async move {
             let query: Vec<_> = form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
             assert_eq!(query, [("directory".into(), "/demo project".into())]);
@@ -85,7 +84,6 @@ async fn generated_clients_use_versioned_paths_and_shared_error_envelope() {
     let current = v2::create_code_agent_client(options.clone()).await.unwrap();
     assert!(old.global_health().await.unwrap().data.unwrap().healthy);
     let body: PromptAsyncRequest = serde_json::from_value(json!({"parts": []})).unwrap();
-    old.session_prompt_async("a/b", None, &body).await.unwrap();
     let receipt = current
         .session_prompt_async("a/b", None, &body)
         .await

@@ -1472,18 +1472,21 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
         }],
-        BTreeMap::from([(model, adapter)]),
+        BTreeMap::from([(model.clone(), adapter)]),
     );
-    let runtime = crate::ScopedModelRuntime::for_catalog(
-        &catalog,
-        None,
-        None,
+    let context = || {
         CallContext::new(
             "request".into(),
             "trace".into(),
             Instant::now() + Duration::from_secs(10),
             "owner".into(),
-        ),
+        )
+    };
+    let runtime = crate::ScopedModelRuntime::for_catalog(
+        &catalog,
+        None,
+        None,
+        context(),
         crate::CodecRegistry {
             contains: |profile| profile == "openai-chat",
             register: |_, _| unreachable!(),
@@ -1521,12 +1524,13 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
     assert!(matches!(stream.next().await.unwrap(), Chunk::BlockStart(_)));
-    assert!(
-        matches!(stream.next().await.unwrap(), Chunk::TextDelta { text, .. } if text == "working")
-    );
     assert!(matches!(
         stream.next().await.unwrap(),
-        Chunk::ReasoningDelta { .. }
+        Chunk::ReasoningDelta { block_index: 0, .. }
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::TextDelta { block_index: 1, text } if text == "working"
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
@@ -1534,7 +1538,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
-        Chunk::TextDelta { block_index: 0, text } if text == " now"
+        Chunk::TextDelta { block_index: 1, text } if text == " now"
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
@@ -1607,13 +1611,41 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
         Chunk::BlockStart(_),
-        Chunk::TextDelta { text, .. },
-        Chunk::ReasoningDelta { .. },
+        Chunk::ReasoningDelta { block_index: 0, .. },
+        Chunk::TextDelta { block_index: 1, text },
         Chunk::BlockCompleted { .. },
         Chunk::BlockCompleted { .. },
         Chunk::Usage(_),
         Chunk::Finish(Ok(_)),
     ] if text == "working"));
+
+    let provider = catalog.resolve(&model).unwrap();
+    let kernel_messages = [KernelMessage::User("plain stream".into())];
+    let kernel_request = KernelModelRequest {
+        messages: &kernel_messages,
+        remaining_tokens: 128,
+        remaining_cost_micros: 0,
+    };
+    let turn_runtime = crate::ScopedModelRuntime::for_turn(
+        &provider,
+        &kernel_request,
+        context(),
+        crate::CodecRegistry::https_builtins(),
+        None,
+    );
+    let prepared = turn_runtime
+        .prepare_call(options.clone(), None)
+        .await
+        .unwrap();
+    let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
+    assert!(matches!(&chunks[..], [
+        Chunk::BlockStart(_),
+        Chunk::TextDelta { text, .. },
+        Chunk::BlockCompleted { block: ContentBlock::Text { .. }, .. },
+        Chunk::Usage(usage),
+        Chunk::Finish(Ok(reply)),
+    ] if text == "working" && usage.input_tokens == 15
+        && matches!(reply.content.as_slice(), [ContentBlock::Text { text, .. }] if text == "working")));
 
     for (prompt, category, input_tokens) in [
         (

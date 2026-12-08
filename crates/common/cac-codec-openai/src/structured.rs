@@ -1,19 +1,19 @@
 use crate::{
     ChatResponse, PATH, Usage, parse_reply, reasoning_text,
-    streaming::{Choice, UsageMode, parse_frame, record_usage},
+    streaming::{ReplyFragments, SseEvent, UsageMode, read_sse, truncated},
 };
-use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
+use core_contracts::{CancellationToken, ErrorCategory, ModelFailure};
 use futures_util::StreamExt;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterChunkStream, CallFailure, Chunk, ContentBlock, DecodeContext,
-    EncodeContext, EncodedRequest, FrameStream, MessageContent, ModelReply, ReasoningDelta, Role,
-    StopReason, ToolCallDelta, TransportPreference,
+    AdapterCall, AdapterChunkStream, BlockHeader, CallFailure, Chunk, ContentBlock, DecodeContext,
+    EncodeContext, EncodedRequest, FrameStream, MessageContent, ModelReply, Role, StopReason,
+    TransportPreference,
 };
 use model_inference_support::{
     MAX_REQUEST_BYTES, json_post, missing_body, protocol_failure, tools::WireCall, wire_frames,
 };
 use serde_json::{Value, json};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 
 #[cfg(test)]
 #[path = "../tests/unit/protocol/structured.rs"]
@@ -179,13 +179,19 @@ pub(super) fn encode(
     Ok(json_post(PATH, bytes.into(), streaming))
 }
 
+/// 根据实际传输方式消费 SSE 或完整 JSON，并输出统一的内容块与终态。
 pub(super) fn decode(
     frames: FrameStream,
     context: &DecodeContext,
     usage_mode: UsageMode,
 ) -> AdapterChunkStream {
     if context.streaming {
-        return decode_stream(frames, context, usage_mode);
+        return decode_stream(
+            frames,
+            context.header.clone(),
+            context.signal.clone(),
+            usage_mode,
+        );
     }
     let header = context.header.clone();
     Box::pin(async_stream::stream! {
@@ -283,224 +289,82 @@ fn finish_reply(
     })
 }
 
-#[derive(Default)]
-struct ToolFragments {
-    id: String,
-    name: String,
-    arguments: String,
-    kind: String,
-}
-
-#[derive(Default)]
-struct ReplyFragments {
-    text: Option<String>,
-    reasoning: String,
-    tools: BTreeMap<u32, ToolFragments>,
-    finish_reason: Option<String>,
-    usage: Option<Usage>,
-}
-
-const TEXT_INDEX: u32 = 0;
-const REASONING_INDEX: u32 = 1;
-const FIRST_TOOL_INDEX: u32 = 2;
-const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
-
-/// Forward the current frame's deltas and wait for DONE before publishing completed blocks.
+/// 随帧转发共享解码器产生的三类增量。终止时释放帧流，再交付完整块、用量和终态。
 fn decode_stream(
     frames: FrameStream,
-    context: &DecodeContext,
+    mut header: BlockHeader,
+    signal: CancellationToken,
     usage_mode: UsageMode,
 ) -> AdapterChunkStream {
-    let mut header = context.header.clone();
-    let signal = context.signal.clone();
-    Box::pin(async_stream::stream! {
-        let mut source = wire_frames(frames);
-        let mut fragments = ReplyFragments::default();
-        let mut started = false;
-        let mut bytes = 0usize;
-        let result = loop {
-            if signal.is_cancelled() {
-                break Err(ErrorCategory::Cancelled.into());
-            }
-            let item = source.next().await;
-            let frame = match item {
-                Some(Ok(frame)) => frame,
-                Some(Err(error)) => break Err(fragments.preserve_usage(error)),
-                None => break Err(fragments.preserve_usage(truncated())),
-            };
-            bytes = bytes.saturating_add(frame.data.len());
-            if bytes > MAX_STREAM_BYTES {
-                break Err(ErrorCategory::ResourceExhausted.into());
-            }
-            let frame = match parse_frame(frame) {
-                Ok(Some(frame)) => frame,
-                Ok(None) => break fragments.finish(),
-                Err(error) => break Err(error),
-            };
-            if !started {
-                started = true;
-                header.model_request_id = frame.id;
-                if let Some(model) = frame.model {
-                    header.resolved_model_id = model;
-                }
-                yield Ok(Chunk::BlockStart(header.clone()));
-            }
-            match fragments.accept(frame.choices, frame.usage, usage_mode) {
-                Ok(chunks) => {
-                    for chunk in chunks {
-                        yield Ok(chunk);
-                    }
-                }
-                // Protocol validation may have rejected a conflicting usage receipt.
-                Err(error) => break Err(protocol_failure(error)),
-            }
-        };
-        if let Ok((reply, indices)) = &result {
-            for (block_index, block) in indices.iter().zip(&reply.content) {
-                yield Ok(Chunk::BlockCompleted { block_index: *block_index, block: block.clone() });
-            }
-            yield Ok(Chunk::Usage(reply.usage));
+    let mut events = read_sse(wire_frames(frames), usage_mode, false, move || {
+        if signal.is_cancelled() {
+            Err(ErrorCategory::Cancelled)
+        } else {
+            Ok(())
         }
-        yield Ok(Chunk::Finish(result.map(|(reply, _)| reply).map_err(CallFailure::from)));
+    });
+    Box::pin(async_stream::stream! {
+        while let Some(event) = events.next().await {
+            let result = match event {
+                Ok(SseEvent::Start(start)) => {
+                    header.model_request_id = start.message_id;
+                    if let Some(model) = start.model_id {
+                        header.resolved_model_id = model;
+                    }
+                    yield Ok(Chunk::BlockStart(header.clone()));
+                    continue;
+                }
+                Ok(SseEvent::Delta(delta)) => {
+                    yield Ok(delta);
+                    continue;
+                }
+                Ok(SseEvent::Done(fragments)) => finish_stream(fragments),
+                Err(error) => Err(error),
+            };
+            drop(events);
+            if let Ok((reply, indices)) = &result {
+                for (&block_index, block) in indices.iter().zip(&reply.content) {
+                    yield Ok(Chunk::BlockCompleted { block_index, block: block.clone() });
+                }
+                yield Ok(Chunk::Usage(reply.usage));
+            }
+            yield Ok(Chunk::Finish(result.map(|(reply, _)| reply).map_err(CallFailure::from)));
+            return;
+        }
     })
 }
 
-fn truncated() -> ModelFailure {
-    ModelFailure::from_detail(ModelFailureDetail::Truncated)
-}
-
-impl ReplyFragments {
-    fn preserve_usage(&self, error: ModelFailure) -> ModelFailure {
-        if error.usage.is_some() {
-            error
-        } else {
-            error.with_usage(self.usage.as_ref().and_then(|usage| usage.receipt().ok()))
-        }
+/// 校验累积的内容和用量，并恢复分片使用的块索引顺序，供完成块和聚合回复使用。
+fn finish_stream(fragments: ReplyFragments) -> Result<(ModelReply, Vec<u32>), ModelFailure> {
+    let text_index = fragments.text.as_ref().map(|_| {
+        fragments
+            .text_index
+            .unwrap_or(u32::from(fragments.reasoning_index.is_some()))
+    });
+    let mut indices: Vec<_> = [text_index, fragments.reasoning_index]
+        .into_iter()
+        .flatten()
+        .collect();
+    let calls = fragments
+        .tools
+        .into_iter()
+        .map(|(index, tool)| {
+            indices.push(index);
+            tool.into_wire()
+        })
+        .collect();
+    let mut reply = finish_reply(
+        fragments.text,
+        Some(fragments.reasoning).filter(|text| !text.is_empty()),
+        calls,
+        fragments.finish_reason.as_deref().ok_or_else(truncated)?,
+        fragments.usage,
+    )?;
+    // The shared assembler emits text before reasoning, then tools in provider order.
+    if matches!((text_index, fragments.reasoning_index), (Some(text), Some(reasoning)) if reasoning < text)
+    {
+        indices.swap(0, 1);
+        reply.content.swap(0, 1);
     }
-
-    /// Accumulate response state while returning only deltas from this frame.
-    fn accept(
-        &mut self,
-        mut choices: Vec<Choice>,
-        usage: Option<Usage>,
-        usage_mode: UsageMode,
-    ) -> Result<Vec<Chunk>, ErrorCategory> {
-        let mut chunks = Vec::new();
-        if choices.is_empty() {
-            record_usage(
-                &mut self.usage,
-                usage,
-                self.finish_reason.is_some(),
-                usage_mode,
-            )?;
-            return Ok(chunks);
-        }
-        if choices.len() != 1 || choices[0].index != 0 || self.finish_reason.is_some() {
-            return Err(ErrorCategory::Validation);
-        }
-        let choice = choices.pop().expect("one choice");
-        let delta = choice.delta;
-        if delta
-            .role
-            .as_deref()
-            .is_some_and(|role| role != "assistant")
-            || delta.function_call.is_some()
-        {
-            return Err(ErrorCategory::Validation);
-        }
-        if choice.finish_reason.as_deref().is_some_and(|reason| {
-            !matches!(reason, "stop" | "tool_calls" | "length" | "content_filter")
-        }) {
-            return Err(ErrorCategory::Validation);
-        }
-        self.finish_reason = choice.finish_reason;
-        record_usage(
-            &mut self.usage,
-            usage,
-            self.finish_reason.is_some(),
-            usage_mode,
-        )?;
-        if matches!(
-            self.finish_reason.as_deref(),
-            Some("length" | "content_filter")
-        ) {
-            return Ok(chunks);
-        }
-        if let Some(text) = delta.content {
-            self.text.get_or_insert_with(String::new).push_str(&text);
-            if !text.is_empty() {
-                chunks.push(Chunk::TextDelta {
-                    block_index: TEXT_INDEX,
-                    text,
-                });
-            }
-        }
-        if let Some(text) = reasoning_text(delta.reasoning_content, delta.reasoning) {
-            self.reasoning.push_str(&text);
-            chunks.push(Chunk::ReasoningDelta {
-                block_index: REASONING_INDEX,
-                delta: ReasoningDelta::Thinking {
-                    text,
-                    signature: None,
-                },
-            });
-        }
-        for tool in delta.tool_calls.into_iter().flatten() {
-            let block_index = tool
-                .index
-                .checked_add(FIRST_TOOL_INDEX)
-                .ok_or(ErrorCategory::Validation)?;
-            let state = self.tools.entry(tool.index).or_default();
-            if let Some(kind) = tool.kind {
-                if kind != "function" {
-                    return Err(ErrorCategory::Validation);
-                }
-                state.kind = kind;
-            }
-            let function = tool.function.unwrap_or_default();
-            let partial_json = function.arguments.unwrap_or_default();
-            if let Some(id) = &tool.id {
-                state.id.push_str(id);
-            }
-            if let Some(name) = &function.name {
-                state.name.push_str(name);
-            }
-            state.arguments.push_str(&partial_json);
-            chunks.push(Chunk::ToolCallDelta {
-                block_index,
-                delta: ToolCallDelta {
-                    id: tool.id,
-                    name: function.name,
-                    partial_json,
-                },
-            });
-        }
-        Ok(chunks)
-    }
-
-    fn finish(self) -> Result<(ModelReply, Vec<u32>), ModelFailure> {
-        let mut indices = Vec::new();
-        if self.text.is_some() {
-            indices.push(TEXT_INDEX);
-        }
-        if !self.reasoning.is_empty() {
-            indices.push(REASONING_INDEX);
-        }
-        let calls = self
-            .tools
-            .into_iter()
-            .map(|(index, tool)| {
-                indices.push(index + FIRST_TOOL_INDEX);
-                WireCall::from_fragments(tool.id, tool.kind, tool.name, tool.arguments)
-            })
-            .collect();
-        let reply = finish_reply(
-            self.text,
-            Some(self.reasoning).filter(|text| !text.is_empty()),
-            calls,
-            self.finish_reason.as_deref().ok_or_else(truncated)?,
-            self.usage,
-        )?;
-        Ok((reply, indices))
-    }
+    Ok((reply, indices))
 }

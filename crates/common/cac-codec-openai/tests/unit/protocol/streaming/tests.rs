@@ -72,6 +72,48 @@ const GATEWAY_REPLY: &str = concat!(
 
 const MATCHING_USAGE: &str = r#"{"prompt_tokens":91,"completion_tokens":17,"total_tokens":108}"#;
 
+#[tokio::test]
+async fn releases_upstream_frames_before_completed_block_or_failed_finish() {
+    for terminated in [true, false] {
+        let trailer = if terminated { "data: [DONE]\n\n" } else { "" };
+        let body = Full::new(Bytes::from(format!("{GATEWAY_REPLY}{trailer}")));
+        let frames = body_frames(body, test_context(), SseTimers::start(), has_model_content);
+        let upstream = std::sync::Arc::new(());
+        let lifetime = std::sync::Arc::downgrade(&upstream);
+        let frames = frames.inspect(move |_| {
+            let _ = &upstream;
+        });
+        let mut output = decode_frames(Box::pin(frames), &[], UsageMode::Strict, || Ok(()));
+        assert!(matches!(
+            output.next().await,
+            Some(ModelChunk::BlockStart(_))
+        ));
+        assert!(matches!(
+            output.next().await,
+            Some(ModelChunk::TextDelta { .. })
+        ));
+        assert!(lifetime.upgrade().is_some());
+
+        if terminated {
+            assert!(matches!(
+                output.next().await,
+                Some(ModelChunk::BlockCompleted { .. })
+            ));
+            assert!(lifetime.upgrade().is_none());
+            assert!(matches!(
+                output.next().await,
+                Some(ModelChunk::Finish(Ok(_)))
+            ));
+        } else {
+            let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
+                panic!("expected a failed terminal reply");
+            };
+            assert_eq!(failure.detail(), Some(ModelFailureDetail::Truncated));
+            assert!(lifetime.upgrade().is_none());
+        }
+    }
+}
+
 fn gateway_output(extra_usage: &str, mode: UsageMode) -> ModelChunkStream<'static> {
     let body = format!(
         "{}data: {{\"choices\":[],\"usage\":{extra_usage}}}\n\ndata: [DONE]\n\n",

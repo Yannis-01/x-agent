@@ -219,6 +219,144 @@ async fn abort_finalizes_the_turn_and_seals_the_handle() {
     );
 }
 
+fn observe_status(ctx: &PluginRunContext) -> Arc<Mutex<Vec<LoopStatusNotification>>> {
+    let notifications = Arc::new(Mutex::new(Vec::new()));
+    let observed = notifications.clone();
+    ctx.on::<LoopStatusEvent>(Listener::sync(move |_, notice| {
+        observed.lock().unwrap().push(notice);
+        Ok(())
+    }))
+    .unwrap();
+    notifications
+}
+
+/// 把阶段事件和状态事件按发出顺序记到同一个列表，用来比较两类事件的先后。
+fn observe_loop_events(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let stages = events.clone();
+    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
+        let label = match notice.stage {
+            LoopStage::LoopStart => "loop start",
+            LoopStage::LoopEnd { .. } => "loop end",
+            _ => "other stage",
+        };
+        stages.lock().unwrap().push(label.to_owned());
+        Ok(())
+    }))
+    .unwrap();
+    let statuses = events.clone();
+    ctx.on::<LoopStatusEvent>(Listener::sync(move |_, _: LoopStatusNotification| {
+        statuses.lock().unwrap().push("loop status".to_owned());
+        Ok(())
+    }))
+    .unwrap();
+    events
+}
+
+/// 正常运行发出 Idle → Running 和 Running → Idle；状态不变时不发事件。
+#[tokio::test]
+async fn completed_run_emits_running_then_idle_status_events() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    let statuses = observe_status(&plugin_ctx);
+    let events = observe_loop_events(&plugin_ctx);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+    // 还没有运行时中止被拒绝，状态不变。
+    assert_eq!(handle.abort(), AbortResult::Rejected);
+    assert!(statuses.lock().unwrap().is_empty());
+
+    let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        *statuses.lock().unwrap(),
+        [
+            LoopStatusNotification {
+                session_id: "s".into(),
+                run_id: "r".into(),
+                previous: LoopStatus::Idle,
+                current: LoopStatus::Running,
+            },
+            LoopStatusNotification {
+                session_id: "s".into(),
+                run_id: "r".into(),
+                previous: LoopStatus::Running,
+                current: LoopStatus::Idle,
+            },
+        ]
+    );
+    // 状态事件在 LoopEnd 之后发出，是本次运行的最后一个循环事件。
+    {
+        let events = events.lock().unwrap();
+        // Idle → Running 在 run 受理后立即发出，早于 LoopStart。
+        assert_eq!(events[0], "loop status");
+        assert_eq!(events[1], "loop start");
+        assert_eq!(events[events.len() - 2], "loop end");
+        assert_eq!(events[events.len() - 1], "loop status");
+    }
+
+    // 运行结束后重复运行、重复中止都被拒绝，状态不变，不再发事件。
+    let repeated = handle.run().await;
+    assert_eq!(repeated.outcome, LoopOutcome::Failed);
+    assert_eq!(handle.abort(), AbortResult::AlreadyCompleted);
+    assert_eq!(statuses.lock().unwrap().len(), 2);
+}
+
+/// 中止被接受后发出 Running → Interrupting，结束后发出 Interrupting → Idle；重复中止不多发。
+#[tokio::test]
+async fn aborted_run_emits_interrupting_then_idle_status_events() {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let (_runtime, plugin_ctx) = model_context(waiting_model(started.clone())).await;
+    let statuses = observe_status(&plugin_ctx);
+    let events = observe_loop_events(&plugin_ctx);
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap(),
+    );
+    let running = handle.clone();
+    let task = tokio::spawn(async move { running.run().await });
+    started.notified().await;
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    // 中止返回之前已发出状态事件，此时状态已是 Interrupting。
+    assert_eq!(handle.status(), LoopStatus::Interrupting);
+    assert!(statuses.lock().unwrap().contains(&LoopStatusNotification {
+        session_id: "s".into(),
+        run_id: "r".into(),
+        previous: LoopStatus::Running,
+        current: LoopStatus::Interrupting,
+    }));
+    let before = statuses.lock().unwrap().len();
+    assert_eq!(handle.abort(), AbortResult::AlreadyStopping);
+    assert_eq!(statuses.lock().unwrap().len(), before);
+
+    let report = tokio::time::timeout(std::time::Duration::from_secs(3), task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.outcome, LoopOutcome::Interrupted);
+    assert_eq!(handle.status(), LoopStatus::Idle);
+    let transitions: Vec<_> = statuses
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|notice| (notice.previous, notice.current))
+        .collect();
+    assert_eq!(
+        transitions,
+        [
+            (LoopStatus::Idle, LoopStatus::Running),
+            (LoopStatus::Running, LoopStatus::Interrupting),
+            (LoopStatus::Interrupting, LoopStatus::Idle),
+        ]
+    );
+    let events = events.lock().unwrap();
+    assert_eq!(events[events.len() - 2], "loop end");
+    assert_eq!(events[events.len() - 1], "loop status");
+}
+
 fn measured_model() -> impl LlmRuntimeApi {
     TestModel(|_| {
         Ok(prepared(|_| {

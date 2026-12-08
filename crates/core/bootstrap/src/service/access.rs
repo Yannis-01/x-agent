@@ -4,7 +4,6 @@ use super::maintenance_credentials::{MaintenanceCredentials, MaintenanceOperator
 use super::rate_limit::{AdmitError, Exhaustion, TokenBucket};
 use super::scoped_operator_token::ScopedOperatorToken;
 use super::stop_control::{self, TrustedLauncher};
-use super::ui;
 use crate::{
     ErrorResponse, RequestIdentity, ServerState, browser_auth, device_credentials::TokenScope,
 };
@@ -473,7 +472,7 @@ pub(super) async fn check(access: LocalAccess, request: Request, next: Next) -> 
             .is_some_and(|credentials| credentials.authorizes(&parts.method, path, headers))
     {
         parts.extensions.insert(MaintenanceOperator);
-    } else if route.is_write || (!public_health && !ui::is_public_asset(path)) {
+    } else if route.is_write || !public_health {
         audit_actor = match authorize_bearer(&access, &mut parts, route).await {
             Ok(identity) => Some(identity),
             Err(response) => return *response,
@@ -701,7 +700,14 @@ async fn authorize_bearer(
     };
     let is_launcher =
         matches!(identity, RequestIdentity::Launcher) && access.state.auth_token.is_some();
-    if needs_providers_read && authenticated_scope != scope {
+    if needs_providers_read
+        && authenticated_scope != scope
+        && !(native_request
+            && matched_route(parts, crate::model_http::CATALOG_PATH)
+            && access
+                .state
+                .is_native_resident_client(&identity, &parts.headers))
+    {
         return Err(crate::model_http::missing_catalog_scope().into());
     }
     if needs_providers_write && authenticated_scope != scope {

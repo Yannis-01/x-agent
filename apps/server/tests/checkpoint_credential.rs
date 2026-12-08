@@ -7,7 +7,7 @@ use std::process::Command;
 fn invalid_launcher_checkpoint_key_fails_startup_with_sanitized_status() {
     let directory = tempfile::tempdir().unwrap();
     let secret = "invalid-test-key-do-not-echo";
-    let output = Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
+    let output = Command::new(env!("CARGO_BIN_EXE_codeagent"))
         .arg("--data-dir")
         .arg(directory.path())
         .args(["--bind", "0.0.0.0:0"])

@@ -13,6 +13,9 @@ use std::{
 };
 use tempfile::NamedTempFile;
 
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_storage";
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(in super::super) struct LiveTail {
     header: [u8; HEADER_LEN],
@@ -82,6 +85,7 @@ pub(in super::super) fn stage_segment(
     let mut frame = [0; FRAME_HEADER_LEN];
     let mut page = vec![0; page_size];
     let mut next = None;
+    let mut unreadable_frame = None;
     for number in 1..=count {
         control.check()?;
         source.read_exact(&mut frame)?;
@@ -89,7 +93,10 @@ pub(in super::super) fn stage_segment(
         let committed = match validator.verify_frame(&frame, &page) {
             Ok(committed) => committed,
             // SQLite 可能在物理尾部留下前一事务的空闲或未提交帧。
-            Err(_) if number >= first_frame => break,
+            Err(_) if number >= first_frame => {
+                unreadable_frame = Some(number);
+                break;
+            }
             Err(error) => return Err(error),
         };
         let current = LiveTail {
@@ -110,6 +117,15 @@ pub(in super::super) fn stage_segment(
         if committed {
             next = Some((current, format!("{:x}", hash.clone().finalize())));
         }
+    }
+    if let Some(frame_number) = unreadable_frame {
+        // 常态分支：只记退出时的一条，不逐帧记录。
+        tracing::debug!(
+            target: LOG_TARGET,
+            wal_frame = frame_number,
+            error.type = "wal_frame_invalid",
+            "live_wal_frame_verification_ended_capture_early"
+        );
     }
     let Some((tail, sha256)) = next else {
         return Ok(None);

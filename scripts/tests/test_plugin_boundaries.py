@@ -706,8 +706,8 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
             'use std::fs; fn install() { fs::read("package"); }', encoding="utf-8")
         self.assertEqual(CHECKER.check_boundaries(root), [])
 
-    def test_private_services_and_sdk_may_use_file_types(self):
-        for owner in ("crates/core/contracts/core-runtime-services", "crates/core/contracts/core-sdk"):
+    def test_private_services_and_client_may_use_file_types(self):
+        for owner in ("crates/core/contracts/core-runtime-services", "clients/agent-client-sdk/rust"):
             with self.subTest(owner=owner):
                 root = self.fixture('', owner=owner)
                 (root / owner / "src/lib.rs").write_text(

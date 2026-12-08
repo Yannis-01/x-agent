@@ -8,6 +8,7 @@ rustflags = [
 ]
 
 [build]
-incremental = true
 ## 8并发
 jobs = 8
+# 增量编译仅 dev 生效（Cargo 默认）；不要在此全局开启 incremental：
+# release/dist 需完整编译（与 CI 产物一致，且 LTO 与增量互斥）。

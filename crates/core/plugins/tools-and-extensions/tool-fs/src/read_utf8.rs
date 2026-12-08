@@ -2,7 +2,8 @@
 use crate::file_workflow::{FileControl, ReadUtf8Options, expand, normalize, unc};
 use crate::kia_files::{KIA_FILE_DENY_MESSAGE, KiaFileInterceptor};
 use cordis_plugin_sdk::GenerationCancellation;
-use fs_contracts::{FileSystemService, FsErrorCode};
+use fs_contracts::{FileSystemService, FsError, FsErrorCode, FsTextStream};
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
@@ -216,18 +217,34 @@ async fn execute(
         Ok(t) => t,
         Err(e) => return fs_error(e, offset),
     };
-    let physical = normalize(target.key().as_path()).map_err(|_| ToolRuntimeError::Unavailable)?;
+    let physical =
+        normalize(&fs.process_path(&target)).map_err(|_| ToolRuntimeError::Unavailable)?;
     if !control.kia(kia, &options.main_cwd, &physical).await?
         || !options.grants.allows(&physical)
         || (unc(&physical) && !unc(&path))
     {
         return Ok(denied());
     }
-    let read = match control.run(fs.read_text(&target, control.signal())).await? {
-        Ok(read) => read,
-        Err(e) => return fs_error(e, offset),
+    let page = async {
+        let before = fs
+            .stat(&target, control.signal())
+            .await?
+            .ok_or_else(|| FsError::new(FsErrorCode::NotFound, "file does not exist"))?;
+        let stream = fs.stream_text(&target, control.signal()).await?;
+        let output = line_view(stream, offset, limit).await?;
+        let after = fs.stat(&target, control.signal()).await?;
+        if after.is_none_or(|stat| stat.version != before.version) {
+            return Err(FsError::new(
+                FsErrorCode::StaleVersion,
+                "file changed while being read",
+            ));
+        }
+        Ok(output)
     };
-    let output = line_view(&read.text, offset, limit);
+    let output = match control.run(page).await? {
+        Ok(output) => output,
+        Err(error) => return fs_error(error, offset),
+    };
     // No tokenizer is installed in R0. Only the specified conservative coarse
     // fast path is claimed. Outside it, return a known business refusal, never
     // an invented precise token count or silently token-truncated output.
@@ -259,9 +276,7 @@ fn fs_error(error: fs_contracts::FsError, offset: u32) -> Result<ToolBodyOutput,
                 FsErrorCode::NotText => "File is not supported UTF-8 text",
                 FsErrorCode::NotRegularFile => "Read requires a regular file",
                 FsErrorCode::PermissionDenied => "Host permissions denied the read",
-                FsErrorCode::TooLarge => {
-                    "File exceeds the provider text limit; large-file streaming is not available in this assembly"
-                }
+                FsErrorCode::TooLarge => "File exceeds the supported size for this read",
                 FsErrorCode::StaleVersion => "File changed while being read; retry Read",
                 _ => "Filesystem rejected the read",
             },
@@ -269,7 +284,7 @@ fn fs_error(error: fs_contracts::FsError, offset: u32) -> Result<ToolBodyOutput,
         ),
     }
 }
-fn line_view(text: &str, offset: u32, limit: u32) -> Output {
+async fn line_view(mut stream: FsTextStream, offset: u32, limit: u32) -> Result<Output, FsError> {
     let mut output = Output {
         content: String::new(),
         offset,
@@ -280,36 +295,56 @@ fn line_view(text: &str, offset: u32, limit: u32) -> Output {
         oversized_line: false,
         error: None,
     };
-    let mut lines = text
-        .split_inclusive('\n')
-        .enumerate()
-        .skip(offset as usize - 1)
-        .peekable();
-    for _ in 0..limit {
-        let Some((index, line)) = lines.peek() else {
-            break;
-        };
-        let prefix = format!("{}\t", index + 1);
-        if output
-            .content
-            .len()
-            .saturating_add(prefix.len())
-            .saturating_add(line.len())
-            > READ_BYTE_LIMIT
-        {
-            output.byte_truncated = true;
-            output.oversized_line = output.lines_read == 0;
-            break;
+    let mut line_number = 1u64;
+    let mut pending = String::new();
+    while let Some(chunk) = stream.next().await {
+        for piece in chunk?.split_inclusive('\n') {
+            let complete = piece.ends_with('\n');
+            if line_number >= u64::from(offset) {
+                if output.lines_read == limit {
+                    output.has_more = true;
+                    return Ok(output);
+                }
+                if pending.is_empty() {
+                    pending = format!("{line_number}\t");
+                }
+                if output
+                    .content
+                    .len()
+                    .saturating_add(pending.len())
+                    .saturating_add(piece.len())
+                    > READ_BYTE_LIMIT
+                {
+                    output.has_more = true;
+                    output.byte_truncated = true;
+                    output.oversized_line = output.lines_read == 0;
+                    return Ok(output);
+                }
+                pending.push_str(piece);
+                if complete {
+                    output.content.push_str(&pending);
+                    pending.clear();
+                    output.lines_read += 1;
+                    output.next_offset += 1;
+                }
+            }
+            if complete {
+                line_number += 1;
+            }
         }
-        output.content.push_str(&prefix);
-        output.content.push_str(line);
-        output.lines_read += 1;
-        lines.next();
     }
-    output.has_more = lines.peek().is_some();
-    output.next_offset += u64::from(output.lines_read);
-    output
+    if !pending.is_empty() {
+        output.content.push_str(&pending);
+        output.lines_read += 1;
+        output.next_offset += 1;
+    }
+    Ok(output)
 }
+
+#[cfg(test)]
+#[path = "../tests/unit/read_utf8.rs"]
+mod tests;
+
 fn describe(raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
     let output: Output =
         serde_json::from_value(raw.value().clone()).map_err(|_| ToolRuntimeError::Execution {

@@ -469,6 +469,7 @@ fn snapshot(session: &str, status: VisibilityStatus) -> AgentSnapshot {
             loop_status: LoopStatus::Idle,
             agent_status: AgentStatus::Idle,
         },
+        interactive: true,
     }
 }
 
@@ -629,11 +630,26 @@ async fn session_update_is_served_on_both_versions() {
         );
     }
 
+    // 标题有写入路径：先确认会话存在，不存在时报 404 而不是"更新成功"或"字段不支持"。
     let response = host
         .send(
             axum::http::Method::PATCH,
             &format!("/api/v2/session/{SESSION}"),
             r#"{"title":"renamed"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "session.not_found"
+    );
+
+    // 其余契约字段仍没有写入路径，在分发之前按无效请求拒绝。
+    let response = host
+        .send(
+            axum::http::Method::PATCH,
+            &format!("/api/v2/session/{SESSION}"),
+            r#"{"tag":"renamed"}"#,
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);

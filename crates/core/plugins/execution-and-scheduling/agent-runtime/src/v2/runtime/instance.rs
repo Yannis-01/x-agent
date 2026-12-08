@@ -1,6 +1,10 @@
-//! 实例锁同时保护活动 Run、等待队列和结果索引，业务执行和 join_worker 在锁外进行。
+//! 实例锁同时保护活动 Run、输入队列和结果索引，业务执行和 join_worker 在锁外进行。
 
 use super::*;
+use crate::v2::queue::{
+    AcceptedInput, QueueKind, followup::FollowupQueue, merge_in_acceptance_order,
+    steering::queue::SteerQueue,
+};
 use std::{
     collections::{HashMap, VecDeque},
     sync::Weak,
@@ -11,11 +15,6 @@ use tokio::{
     time::Instant,
 };
 
-/// 输入受理时即可获得 SubmissionId，排队期间尚未分配 RunId。
-pub(super) struct AcceptedInput {
-    pub submission_id: SubmissionId,
-    pub prompt: Prompt,
-}
 /// 活动 Run 的内部阶段；只用于迁移与取消判定，不直接对外发布。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunStage {
@@ -39,15 +38,20 @@ pub(super) struct ActiveRun<H> {
     pub pending_prompt: Option<Prompt>,
     pub loop_handle: Option<Arc<H>>,
     pub abort_requested: bool,
+    /// 本 Run 的上下文装配消费掉的插队输入；它们的终态跟随本 Run 的报告。
+    pub consumed_steers: Vec<SubmissionId>,
 }
-/// 同一临界区维护 FIFO、活动槽和终态记录，避免提交者观察到半完成的切换。
+/// 同一临界区维护两条队列、活动槽和终态记录，避免提交者观察到半完成的切换。
 pub(super) struct InstanceState<H> {
     /// 状态机原始状态；对外 idle/busy 不存储，查询时现算。
     pub agent_state: AgentState,
     pub lifecycle: InstanceLifecycle,
     pub fault: Option<AgentError>,
     pub active_run: Option<ActiveRun<H>>,
-    pub pending_inputs: VecDeque<AcceptedInput>,
+    /// 排队（followup）输入：当前 Run 结束后按 FIFO 依次作为新的 Run 执行。
+    pub followup: FollowupQueue,
+    /// 插队（steer）输入：当前 Run 的下一轮上下文装配时一次性出队注入。
+    pub steer: SteerQueue,
     pub settled_reports: VecDeque<(Instant, SubmissionReport)>,
     pub report_waiters: HashMap<SubmissionId, watch::Sender<Option<SubmissionReport>>>,
     pub next_submission_seq: u64,
@@ -66,6 +70,8 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     pub state_updates: watch::Sender<AgentState>,
     /// 事件 id 的实例内单调序号。
     pub(super) event_seq: AtomicU64,
+    /// 本地 `permission.asked` 序号：回复时用它判断计数查询期间是否又出现新请求。
+    pub(super) permission_wait_epoch: AtomicU64,
     worker_wakeup: Arc<Notify>,
     worker_task: AsyncMutex<Option<JoinHandle<()>>>,
 }
@@ -78,6 +84,8 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     pub session_id: SessionId,
     pub generation: u64,
     pub agent_options: AgentOptions,
+    /// 受理时解析出的交互式语义，写入实例上下文与对外快照。
+    pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     pub loop_factory: Arc<F>,
 }
@@ -93,6 +101,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             session_id,
             generation,
             agent_options,
+            interactive,
             runtime_config,
             loop_factory,
         } = assembly;
@@ -112,6 +121,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
             source: (!agent_options.source.is_empty()).then(|| agent_options.source.clone()),
             tool_policy: agent_options.tool_policy.clone(),
+            interactive,
         });
         let worker_wakeup = Arc::new(Notify::new());
         // 构造即执行 create 动作：先经状态机校验、变更，再发布事件。
@@ -142,7 +152,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     lifecycle: InstanceLifecycle::Active,
                     fault: None,
                     active_run: None,
-                    pending_inputs: VecDeque::new(),
+                    followup: FollowupQueue::default(),
+                    steer: SteerQueue::default(),
                     settled_reports: VecDeque::new(),
                     report_waiters: HashMap::new(),
                     next_submission_seq: 0,
@@ -150,6 +161,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 }),
                 state_updates,
                 event_seq: AtomicU64::new(0),
+                permission_wait_epoch: AtomicU64::new(0),
                 worker_wakeup,
                 worker_task: AsyncMutex::new(Some(worker_task)),
             };
@@ -254,6 +266,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         AgentSnapshot {
             identity: self.agent_context.identity.clone(),
             agent_state: state.agent_state,
+            interactive: self.agent_context.interactive,
         }
     }
     /// 订阅状态机持久化的 `AgentState`；没有订阅者时更新直接丢弃。
@@ -274,13 +287,22 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     pub(super) fn current_admission_error(&self) -> Option<AgentError> {
         self.state.lock().unwrap().ensure_accepting().err()
     }
-    /// 原子分配提交标识，并在返回回执前预留活动位置或加入队尾。
-    pub fn accept_input(&self, prompt: Prompt) -> Result<RunAgentReceipt, AgentError> {
+    /// 原子分配提交标识，并按调度语义预留活动位置或加入对应队列。
+    ///
+    /// 实例空闲时两种语义都以新 Run 执行：`Steer` 只有在实例正在运行时才插队，
+    /// 否则与排队输入没有区别。两条队列各自受 `max_pending_inputs` 约束。
+    pub fn accept_input(
+        &self,
+        prompt: Prompt,
+        kind: QueueKind,
+    ) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
-        if state.active_run.is_some()
-            && state.pending_inputs.len() >= self.runtime_config.max_pending_inputs
-        {
+        let queued = match kind {
+            QueueKind::Steer => state.steer.len(),
+            QueueKind::Followup => state.followup.len(),
+        };
+        if state.active_run.is_some() && queued >= self.runtime_config.max_pending_inputs {
             return Err(AgentError::QueueFull);
         }
         state.next_submission_seq += 1;
@@ -289,6 +311,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             SubmissionId::new(format!("{instance_id}-s{}", state.next_submission_seq));
         let input = AcceptedInput {
             submission_id: submission_id.clone(),
+            kind,
+            sequence: state.next_submission_seq,
             prompt,
         };
         let disposition = if state.active_run.is_none() {
@@ -296,9 +320,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 run_id: self.begin_run(&mut state, input),
             }
         } else {
-            state.pending_inputs.push_back(input);
             RunDisposition::Queued {
-                position: state.pending_inputs.len(),
+                position: match kind {
+                    QueueKind::Steer => state.steer.push(input),
+                    QueueKind::Followup => state.followup.push(input),
+                },
             }
         };
         let change = self.publish_state(&mut state);
@@ -318,6 +344,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             disposition,
         })
     }
+    /// 一次性取出全部插队输入，返回顺序为受理顺序。
+    ///
+    /// 上下文装配阶段调用：这些输入不再属于任何队列，由调用方注入当前 Run。
+    pub fn take_steer_inputs(&self) -> Vec<AcceptedInput> {
+        self.state.lock().unwrap().take_steer_inputs()
+    }
     /// 输入占用活动位置时才分配新的 RunId 和独立的取消令牌。
     pub fn begin_run(&self, state: &mut InstanceState<H>, input: AcceptedInput) -> RunId {
         state.next_run_seq += 1;
@@ -333,6 +365,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             pending_prompt: Some(input.prompt),
             loop_handle: None,
             abort_requested: false,
+            consumed_steers: Vec::new(),
         });
         run_id
     }
@@ -353,6 +386,75 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             before,
             after: state.agent_state.status,
         })
+    }
+    /// `permission.asked`：记录一次等待中的权限请求，运行中的实例切到 `Pending`。
+    ///
+    /// 计数按会话聚合，同一会话可能连续收到多条 ask：只有第一条需要状态迁移，
+    /// 后续只推进本地序号，供回复时判断计数查询期间是否又出现了新请求。
+    /// 返回本次是否真的发生了 `Running → Pending`。
+    pub(super) fn note_permission_asked(&self) -> bool {
+        let mut state = self.state.lock().unwrap();
+        self.permission_wait_epoch.fetch_add(1, Ordering::SeqCst);
+        if state.agent_state.agent_status != AgentStatus::Running {
+            return false;
+        }
+        let outcome = self.advance(
+            &mut state,
+            state::Action::Agent(state::AgentAction::Ask),
+            false,
+        );
+        let change = self.publish_state(&mut state);
+        drop(state);
+        self.publish_wait_transition(outcome, change);
+        true
+    }
+    /// 当前等待序号；回复处理在计数查询前读取，查询后交给
+    /// [`Self::finish_permission_wait`] 复核。
+    pub(super) fn permission_wait_epoch(&self) -> u64 {
+        self.permission_wait_epoch.load(Ordering::SeqCst)
+    }
+    /// 当前是否正在等待用户回复权限请求。
+    pub(super) fn is_awaiting_permission(&self) -> bool {
+        self.state.lock().unwrap().agent_state.agent_status == AgentStatus::Pending
+    }
+    /// `permission.replied` 且会话待审批计数归零：`Pending → Running`。
+    ///
+    /// 计数查询与状态迁移之间可能又有新的 ask：序号不一致时保持等待，由新的
+    /// ask 继续维持 `Pending`。返回本次是否真的恢复了运行。
+    pub(super) fn finish_permission_wait(&self, observed_epoch: u64) -> bool {
+        let mut state = self.state.lock().unwrap();
+        if self.permission_wait_epoch.load(Ordering::SeqCst) != observed_epoch
+            || state.agent_state.agent_status != AgentStatus::Pending
+        {
+            return false;
+        }
+        let outcome = self.advance(
+            &mut state,
+            state::Action::Agent(state::AgentAction::Reply),
+            false,
+        );
+        let change = self.publish_state(&mut state);
+        drop(state);
+        self.publish_wait_transition(outcome, change);
+        true
+    }
+    /// 在锁外发布权限等待的迁移及其派生的对外状态变化。
+    fn publish_wait_transition(
+        &self,
+        outcome: Option<events::TransitionOutcome>,
+        change: Option<events::StatusChange>,
+    ) {
+        if let Some(outcome) = &outcome {
+            self.publish_transitions(std::slice::from_ref(outcome));
+        }
+        if let Some(change) = change {
+            events::emit(
+                &self.ctx,
+                &self.event_seq,
+                &self.agent_context.identity,
+                &events::project_status_change(&change),
+            );
+        }
     }
     /// 等待空闲时的结算事实：关闭与故障提前报错，活动 Run 表示尚未空闲。
     pub fn idle_state(&self) -> Result<bool, AgentError> {
@@ -391,9 +493,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             state.settled_reports.pop_front();
         }
     }
-    /// 逐项结算尚未分配 RunId 的输入，唤醒相应等待者。
+    /// 逐项结算尚未分配 RunId 的输入（插队与排队），唤醒相应等待者。
+    ///
+    /// 两条队列都按受理顺序结算，每条输入各自得到一个终态。
     pub fn settle_pending_inputs(&self, state: &mut InstanceState<H>, reason: NotProcessedReason) {
-        while let Some(input) = state.pending_inputs.pop_front() {
+        let inputs = merge_in_acceptance_order(state.followup.take_all(), state.steer.take_all());
+        for input in inputs {
             self.record_settlement(
                 state,
                 SubmissionReport {
@@ -580,6 +685,18 @@ impl<H> InstanceState<H> {
             InstanceLifecycle::Active if self.fault.is_some() => Err(AgentError::InstanceFaulted),
             InstanceLifecycle::Active => Ok(()),
         }
+    }
+    /// 一次性取出全部插队输入，返回顺序为受理顺序。
+    ///
+    /// 上下文装配阶段由插队监听器调用：这些输入不再属于任何队列，由监听器转成附件
+    /// 注入当前 Run。被消费的输入登记到活动 Run 上，终态随这次 Run 的报告一起交付。
+    pub(super) fn take_steer_inputs(&mut self) -> Vec<AcceptedInput> {
+        let taken = self.steer.take_all();
+        if let Some(run) = self.active_run.as_mut() {
+            run.consumed_steers
+                .extend(taken.iter().map(|input| input.submission_id.clone()));
+        }
+        taken
     }
 }
 impl<H> ActiveRun<H> {

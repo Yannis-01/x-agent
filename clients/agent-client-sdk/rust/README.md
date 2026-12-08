@@ -59,7 +59,23 @@ SDK 通过本机回环 HTTP 发送短期设备读写令牌。宿主加密保存�
 离线生成时，传入 `v1.json v2.json` 生成 public SDK，追加 `--internal internal.json` 可同时生成 internal 类型。两种快照模式只需要 Python 和 rustfmt。
 
 v2 internal 接口的类型可从 `codeagent_sdk::types::internal::{requests, responses, events}` 按领域导入。
-手工调用时用 `FetchClient` 指定方法和路径，用 `serde_json::to_value` 序列化 query、body，再将响应或 SSE 帧反序列化为对应类型。v1/v2 客户端方法仍只覆盖 public 接口。
+公共版手工调用内部接口时用 `FetchClient` 指定方法和路径，用 `serde_json::to_value` 序列化 query、body，再将响应或 SSE 帧反序列化为对应类型。公共版的 v1/v2 客户端方法只覆盖 public 接口。
+
+需要同时构建两种发行包时，在仓库根目录运行：
+
+```sh
+python3 -B scripts/export_openapi.py
+python3 -B scripts/package_rust_sdks.py
+```
+
+两个经过 Cargo 验证的 `.crate` 位于 `tmp/ci/rust-sdk/`。公共包沿用 `codeagent-sdk`；内部全量包 `codeagent-sdk-full` 在同一个 v2 客户端上额外提供内部方法，例如 `client.team_list().await`。两者的 v1 接口相同。将全量包发布到内部 Cargo registry 后，消费方可在依赖中指定包名，现有 `use codeagent_sdk::...` 路径保持可用：
+
+```toml
+[dependencies]
+codeagent-sdk = { package = "codeagent-sdk-full", version = "0.1.0", registry = "internal" }
+```
+
+`internal` 为示例 registry 名称。离线生成全量绑定时使用 `python3 -B scripts/generate_rust_sdk.py v1.json v2.json --internal internal.json --edition full --output tmp/sdk-full/gen`。
 
 ## 拦截器与请求级选项
 

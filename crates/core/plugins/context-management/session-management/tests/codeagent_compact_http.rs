@@ -3,7 +3,7 @@
 mod support;
 
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use context_management_contracts::BoxFuture;
@@ -15,15 +15,15 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
+    MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
 };
 use context_management_contracts::session_management::compact::{
-    CompactDirection, CompactEngine, CompactError, CompactRequest,
+    CompactDirection, CompactEngine, CompactError,
 };
 use context_management_contracts::session_management::service::compact::CompactService;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{PluginRunContext, ResourceError};
-use core_contracts::{CancellationToken, ModelRef, SessionId};
+use core_contracts::{ModelRef, SessionId};
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
@@ -217,4 +217,88 @@ async fn compact_plugin_registers_summarize_routes() {
     assert_eq!(response.status(), StatusCode::OK);
     let body = response.into_body().collect().await.unwrap().to_bytes();
     assert_eq!(body.as_ref(), b"true");
+}
+
+/// 永不返回的引擎：用来证明 v1 只受理、不等模型。
+struct HangingEngine;
+
+impl CompactEngine for HangingEngine {
+    fn compact<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _request: &'a RequestContext,
+        _instructions: Option<String>,
+        _direction: Option<CompactDirection>,
+        _message_id: Option<MessageId>,
+    ) -> BoxFuture<'a, Result<String, CompactError>> {
+        Box::pin(std::future::pending())
+    }
+}
+
+#[tokio::test]
+async fn v1_summarize_accepts_without_waiting_for_the_engine() {
+    use agent_plugin_http::Method;
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+
+    let (_runtime, root) = support::runtime();
+    let session = Arc::new(support::FakeSession::new());
+    let session_state = Arc::clone(&session);
+    let session_id = SessionId::from("session");
+    session.register(&session_id);
+    session.set_messages(vec![
+        support::message(
+            "m1",
+            MessageRole::User,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hello".to_owned())],
+        ),
+        support::message(
+            "m2",
+            MessageRole::Assistant,
+            MessageKind::Conversation,
+            vec![MessageBlock::Text("hi".to_owned())],
+        ),
+    ]);
+    root.plugin(support::FakeSessionPlugin, session)
+        .await
+        .unwrap();
+    mount_context(&root).await;
+
+    let routes = support::http::RecordedRoutes::default();
+    root.plugin(
+        support::http::FakeHttpPlugin {
+            routes: routes.clone(),
+        },
+        (),
+    )
+    .await
+    .unwrap();
+    root.plugin(CompactPlugin, ()).await.unwrap();
+    assert!(support::http::wait_for_routes(&routes, 2).await);
+
+    root.get::<CompactService>()
+        .unwrap()
+        .call(|service, _| service.api.register_engine(Box::new(HangingEngine)))
+        .unwrap()
+        .unwrap();
+
+    let router = routes
+        .router(Method::POST, "/api/v1/session/{session_id}/summarize")
+        .expect("v1 summarize route");
+    let request = Request::builder()
+        .method(axum::http::Method::POST)
+        .uri("/api/v1/session/session/summarize")
+        .header(axum::http::header::CONTENT_TYPE, "application/json")
+        .body(Body::from(r#"{"providerID":"provider","modelID":"model"}"#))
+        .unwrap();
+    let response = tokio::time::timeout(Duration::from_secs(2), router.oneshot(request))
+        .await
+        .expect("v1 必须当场返回受理结果，不能等引擎")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), b"true");
+    // 引擎还挂着，会话里没有压缩结果：v1 的 true 只代表受理。
+    assert_eq!(session_state.messages_snapshot().len(), 2);
 }

@@ -1,4 +1,7 @@
 //! compact-auto 的 Cordis 适配：订阅 loop-stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
+// 临时：契约仓 !48 已将 Loop* 事件标记弃用、改由 events 模块承载，
+// 这里沿用旧类型待 agent-runtime 事件迁移统一替换。
+#![allow(deprecated)]
 
 mod support;
 
@@ -17,6 +20,7 @@ use context_management_contracts::context::context_token_meter::{
     AttachmentEstimator, CategoryOpts, ContextWindowLimits, CountTokensError, MeterError,
     NormalizedTokenUsage, TokenCategory, TokenDetails, TokenEstimate,
 };
+use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
@@ -38,12 +42,8 @@ use context_management_contracts::session_management::service::compact::{
 };
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, ModelRef, ModelRouteScope, SessionId, TurnId};
-use model_access_contracts::inference::{
-    CodecHandle, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions, PrepareCallOptions,
-    PreparedCall, ProtocolCodec, ProtocolProfile, RuntimeFuture,
-};
-use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
+use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
+use support::window_model::mount_window_model;
 
 #[derive(Clone)]
 struct FakeMeter {
@@ -193,6 +193,10 @@ impl CompactApi for FakeCompact {
                     },
                     operation_id: "op".to_owned(),
                     summary_text: "summary".to_owned(),
+                    trigger: CompactTrigger::Auto,
+                    pre_tokens: 0,
+                    messages_summarized: 0,
+                    preserved_segment: false,
                 }),
                 FakeResult::Aborted => Err(CompactionFailure::Aborted {
                     operation_id: "op".to_owned(),
@@ -226,70 +230,6 @@ fn config() -> AutoCompactConfig {
         window_override: None,
         blocking_limit_override: None,
     }
-}
-
-/// 只声明上下文窗口的模型替身；推理与编解码注册不应被自动压缩触达。
-#[derive(Clone)]
-struct WindowModel(u32);
-
-impl LlmRuntimeBinder for WindowModel {
-    fn bind<'a>(
-        &'a self,
-        _: core_contracts::CallContext,
-        _: Option<&'a ModelRouteScope>,
-    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, model_access_contracts::inference::CoreError> {
-        Ok(Box::new(self.clone()))
-    }
-}
-
-impl LlmRuntimeApi for WindowModel {
-    fn prepare_call(
-        &self,
-        _: Option<PrepareCallOptions>,
-        _: Option<CancellationToken>,
-    ) -> RuntimeFuture<'_, PreparedCall> {
-        Box::pin(async { unreachable!("auto compaction only queries the context window") })
-    }
-
-    fn model_context_window(
-        &self,
-        _: Option<ModelTargetOptions>,
-    ) -> RuntimeFuture<'_, ModelContextWindow> {
-        Box::pin(async move {
-            Ok(ModelContextWindow {
-                model: ModelRef {
-                    provider_id: "test".to_owned(),
-                    model_id: "model-a".to_owned(),
-                },
-                context_window: self.0,
-                max_input_tokens: None,
-                max_output_tokens: None,
-            })
-        })
-    }
-
-    fn register_codec(
-        &self,
-        _: ProtocolProfile,
-        _: Arc<dyn ProtocolCodec>,
-    ) -> Result<CodecHandle, model_access_contracts::inference::CoreError> {
-        unreachable!("auto compaction does not register codecs")
-    }
-}
-
-async fn mount_window_model(root: &cordis_plugin_sdk::Context, window: u32) {
-    root.plugin(
-        FunctionPlugin::new(
-            "test.window-model",
-            move |run: PluginRunContext, service: Arc<LlmRuntimeService>| async move {
-                run.provide(service)?;
-                Ok::<_, ResourceError>(())
-            },
-        ),
-        LlmRuntimeService::new(WindowModel(window)),
-    )
-    .await
-    .unwrap();
 }
 
 fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload {
@@ -873,4 +813,110 @@ async fn a_second_turn_start_while_compaction_is_in_flight_does_not_request_agai
 #[test]
 fn plugin_name_is_the_contract_service_name() {
     assert_eq!(CompactAutoService::NAME, "codeagent.compact.auto");
+}
+
+/// `/context` 返回前的 waterfall：本插件把自动压缩阈值补进响应体。
+#[tokio::test]
+async fn context_query_response_carries_the_auto_compact_threshold() {
+    let _env = support::env_lock::env_lock();
+    let harness = harness(config(), 0, 200_000, FakeResult::Failed).await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s" }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+    // 阈值口径与触发方一致：有效窗口 200k − 13k 保留缓冲。
+    assert_eq!(body["autoCompactThreshold"], 187_000_i64);
+    assert_eq!(body["autoCompactBuffer"], 13_000_i64);
+    assert_eq!(body["isAutoCompactEnabled"], true);
+    assert_eq!(body["compact"]["available"], true);
+}
+
+/// `compact` 对象里上下文端点先填好的字段（压缩时间）不能被订阅方覆盖掉。
+#[tokio::test]
+async fn context_query_keeps_the_compaction_timestamp_filled_by_the_endpoint() {
+    let harness = harness(config(), 0, 200_000, FakeResult::Failed).await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({
+                "session_id": "s",
+                "compact": { "last_compacted_at": "2026-12-06T12:00:00+00:00" },
+            }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+    assert_eq!(body["compact"]["available"], true);
+    assert_eq!(
+        body["compact"]["last_compacted_at"], "2026-12-06T12:00:00+00:00",
+        "{body}"
+    );
+}
+
+/// 自动压缩被关闭时不写入阈值：字段保持契约里的空值。
+#[tokio::test]
+async fn context_query_omits_the_threshold_when_auto_compact_is_disabled() {
+    let config = AutoCompactConfig {
+        auto_enabled: false,
+        ..config()
+    };
+    let harness = harness(config, 0, 200_000, FakeResult::Failed).await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s" }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+    assert!(body.get("autoCompactThreshold").is_none(), "{body}");
+    assert_eq!(body["isAutoCompactEnabled"], false);
+    assert_eq!(body["compact"]["available"], false);
+    assert!(body["compact"]["reason"].is_string(), "{body}");
+}
+
+/// 阈值按响应里的窗口算：上下文端点已经为会话当前模型解析出 `maxTokens`，阈值必须与它同源，
+/// 不能再经模型运行时解析出另一个模型（例如默认模型）。
+#[tokio::test]
+async fn context_query_derives_the_threshold_from_the_response_window() {
+    // 阈值口径读进程级环境变量，断言阈值的用例统一持锁串行。
+    let _env = support::env_lock::env_lock();
+    // 模型运行时给的窗口是 200k（与端点解析出的模型不同），响应里的窗口是 1M。
+    let harness = harness(config(), 0, 200_000, FakeResult::Failed).await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s", "maxTokens": 1_000_000_i64 }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(body["autoCompactThreshold"], 987_000_i64, "{body}");
+}
+
+/// 百分比覆写在查询时重读：插件挂载后再设置环境变量，下一次查询就按覆写后的阈值报告。
+#[tokio::test]
+async fn context_query_follows_the_pct_override_set_after_mount() {
+    let _env = support::env_lock::env_lock();
+    let harness = harness(config(), 0, 200_000, FakeResult::Failed).await;
+    // SAFETY: 本用例持有环境变量锁，串行改动进程级开关。
+    unsafe { std::env::set_var("CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE", "50") };
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s", "maxTokens": 1_000_000_i64 }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+    // SAFETY: 同上；在断言前恢复，避免影响后续用例。
+    unsafe { std::env::remove_var("CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE") };
+
+    // 1M × 50% 低于 1M − 13k，取较小者。
+    assert_eq!(body["autoCompactThreshold"], 500_000_i64, "{body}");
 }

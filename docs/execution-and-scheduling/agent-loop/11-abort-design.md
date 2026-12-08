@@ -1,6 +1,6 @@
 # Agent Loop 中止（Abort）重设计
 
-> 状态：已实现（2026-12-07，状态事件 4.7 小节除外，本仓暂不实现；契约类型已在契约仓的 `feat/loop-status-event` 分支上，未合入）。本文是 [Agent Loop 设计](../agent-loop-design.md)的一部分，定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）在用户中止一次运行时的行为，重点是工具执行中的中止。停止状态沿用 [停止逻辑重设计](10-stop-logic-design.md) 定义的 `StopState`，本文不新增停止状态。
+> 状态：已实现（2026-12-07，含 4.7 小节的状态事件）。本文是 [Agent Loop 设计](../agent-loop-design.md)的一部分，定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）在用户中止一次运行时的行为，重点是工具执行中的中止。停止状态沿用 [停止逻辑重设计](10-stop-logic-design.md) 定义的 `StopState`，本文不新增停止状态。
 
 ## 1. 背景
 
@@ -163,9 +163,11 @@ The tool call was cancelled by the user before it completed. Any partial effects
 
 - 中止被拒绝、重复中止、运行已结束这三种情况状态不变，不发事件。
 - 事件在状态锁释放之后发出。没有宿主运行上下文时不发出，与现有阶段事件一致。
+- 状态迁移在控制锁内按发生顺序登记，锁外按登记顺序派发，同一时刻只有一个任务派发。因此通知顺序与状态更新顺序一致，与哪个任务调用 `abort`、运行何时开始或结束无关。
+- Idle → Running 在 `LoopStart` 之前发出。句柄在结算报告时回到 Idle，此时还不发通知；通知排在 `LoopEnd` 之后。
 - 现有的 `LoopStageEvent` 不变。
 
-**契约变更。** 事件类型定义在外部契约仓 CodeAgentContracts 的 `agent-runtime-contracts` 中，需要在 `services/execution_and_scheduling/loop_events.rs` 新增 `LoopStatusEvent` 和对应的通知类型，然后在本仓用 `cargo update` 刷新依赖。采用独立的事件类型而不是给 `LoopStage` 增加变体，现有监听阶段事件的代码不需要修改。
+**契约。** 事件类型定义在外部契约仓 CodeAgentContracts 的 `agent-runtime-contracts` 中：`services/execution_and_scheduling/loop_events.rs` 的 `LoopStatusEvent`（通知类型 `LoopStatusNotification`）。本仓通过 `cargo update` 刷新依赖引入，并从 `v2::loop_runtime` 与其他循环事件类型一同导出。采用独立的事件类型而不是给 `LoopStage` 增加变体，现有监听阶段事件的代码不需要修改。
 
 ### 4.8 保持不变的行为
 
@@ -240,7 +242,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 | `agent-runtime/src/v2/loop_runtime/engine.rs` | 轮次结算开始时写入终止说明 |
 | `agent-runtime/src/v2/loop_runtime/handle.rs` | 状态变化时发出事件 |
 | `bootstrap/src/service/runtime_plugins/tools.rs` | 执行器宽限期改为 1 秒 |
-| CodeAgentContracts：`agent-runtime-contracts` | 新增 `LoopStatusEvent` 和通知类型 |
+| CodeAgentContracts：`agent-runtime-contracts` | 新增 `LoopStatusEvent` 和通知类型（已合入） |
 
 ## 8. 与概要设计 V1.1 的对应
 
@@ -258,7 +260,7 @@ The tool call was cancelled by the user before it completed. Any partial effects
 ### 实现后补充的已知事项
 
 - 实例被销毁（`dispose`）和插件代次退役也走“中止当前运行”的同一条路径，所以这两种情况同样会在会话里写入终止说明，`agentInterrupted` 的值也是 `user`。运行结果记为“被中断”是原有行为，终止说明沿用同一个判定。需要区分来源时，应给中止带上来源（见后续设计）。
-- 运行时层受理中止时先取消令牌、后登记中断。循环如果在两者之间就结束，运行报告不会是“被中断”，但工具结果已按取消补写，终止说明也已写入。这是原有的竞态，本次新增的可见不一致只有终止说明这一处。
+- 状态通知按状态迁移的登记顺序派发：迁移在控制锁内入队，锁外由单个任务依次发出。中止被接受时的迁移由调用 `abort` 的任务登记，回到 Idle 的迁移由运行任务在 `LoopEnd` 之后登记，所以监听器总是依次收到 Running → Interrupting、Interrupting → Idle，不会停留在 Interrupting。循环如果在“状态改为 Interrupting”和运行结束之间就结束，运行报告不会是“被中断”，但工具结果已按取消补写，终止说明也已写入。这是原有的竞态，与状态通知无关。
 
 ## 9. 后续设计
 

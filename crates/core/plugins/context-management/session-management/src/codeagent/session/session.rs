@@ -15,16 +15,17 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_meta::SessionMetaService;
 use context_management_contracts::session::session::SessionApi;
 use context_management_contracts::session::session::SessionClosedPayload;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
-    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
-    MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
-    ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
+    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
+    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError,
+    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{AppendReceipt, TranscriptError};
@@ -60,6 +61,8 @@ pub(crate) struct SessionInner {
     pub(crate) events: Arc<dyn SessionEventSink>,
     /// 运行配置。
     pub(crate) config: SessionConfig,
+    /// 设置服务：缺席时 compact 前消息一律按默认值（展示）处理。
+    pub(crate) settings: Option<SettingsProvider>,
     /// 时钟。
     pub(crate) clock: Clock,
     /// 随机源。
@@ -98,12 +101,21 @@ impl Session {
                 meta,
                 events,
                 config,
+                settings: None,
                 clock: Arc::new(|| (ids::now_epoch_ms(), ids::now_iso8601())),
                 random: Arc::new(ids::new_random),
                 registry: RwLock::new(Registry::default()),
                 ranker: Arc::new(OnceLock::new()),
             }),
         }
+    }
+
+    /// 注入设置服务（适配器接线 / 测试接缝）；须在 `Session` 被克隆共享之前调用。
+    pub fn with_settings(mut self, settings: SettingsProvider) -> Self {
+        Arc::get_mut(&mut self.inner)
+            .expect("session seams are set before the session is shared")
+            .settings = Some(settings);
+        self
     }
 
     /// 替换时钟（测试接缝）；须在 `Session` 被克隆共享之前调用。
@@ -386,6 +398,21 @@ impl SessionApi for Session {
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
         Box::pin(async move { self.reset_messages(session_id).await })
+    }
+
+    fn fork_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        options: ForkOptions,
+    ) -> BoxFuture<'a, Result<ForkOutcome, ForkError>> {
+        Box::pin(async move { self.fork_session_inner(session_id, options).await })
+    }
+
+    fn list_children<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SessionResponse>, ForkError>> {
+        Box::pin(async move { self.list_children_inner(session_id).await })
     }
 
     fn get_session_messages(

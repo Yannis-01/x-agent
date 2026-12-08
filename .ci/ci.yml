@@ -34,6 +34,13 @@ jobs:
       - name: 创建本次报告目录
         run: mkdir -p tmp/ci/reports
 
+  rust-sdk-packages:
+    needs: [prepare]
+    steps:
+      - name: Build and verify public and full Rust SDK crates
+        run: python3 -B scripts/package_rust_sdks.py --save-dist
+        log: package-rust-sdks.log
+
   typescript-sdk:
     needs: [prepare]
     steps:

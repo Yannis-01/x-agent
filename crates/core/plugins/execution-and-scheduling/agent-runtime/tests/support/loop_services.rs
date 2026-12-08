@@ -1,21 +1,31 @@
 #![allow(dead_code)]
 
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageEvent, LoopStageNotification,
+};
 pub use context_management_contracts::context::service::ContextService;
 use context_management_contracts::{
     BoxFuture, SessionId,
     context::{
         ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
         NormalizedTokenUsage, RequestContext, ViewError,
+        context_attachments::{AttachmentCollectPayload, AttachmentCollectPhase},
+        service::context_attachments::AttachmentCollectEvent,
     },
     pending_deps::QuerySource,
-    session::MessageRevision,
-    session::service::SessionService,
+    session::{
+        Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
+        service::SessionService,
+    },
 };
-pub use session_recorder::RecordingSessions;
-use cordis_plugin_sdk::{FiberHandle, InjectSpec, PluginRunContext, Runtime, sdk::FunctionPlugin};
+use cordis_plugin_sdk::{
+    FiberHandle, InjectSpec, Listener, ListenerOptions, PluginRunContext, Runtime,
+    sdk::FunctionPlugin,
+};
 use core_contracts::{CallContext, ModelRouteScope};
 use futures_util::StreamExt;
 use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService, inference::*};
+pub use session_recorder::RecordingSessions;
 use std::{
     convert::Infallible,
     num::NonZeroU32,
@@ -120,6 +130,112 @@ pub async fn loop_context(
     (receive.await.unwrap(), fiber)
 }
 
+/// 模拟上下文插件的轮次开始收集：订阅 `LoopStageEvent`，在 `TurnStart` 阶段 dispatch
+/// `context/attachments`，把收集到的插队附件写成用户消息。
+///
+/// 生产实现由上下文插件负责（后续改为订阅 `LoopStageEvent`），这里只保留它与 Runtime
+/// 之间的契约。
+pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
+    runtime
+        .context()
+        .plugin(
+            FunctionPlugin::new(
+                "test.turn-attachment-collector",
+                |ctx: PluginRunContext, _: Arc<()>| async move {
+                    let listener_ctx = ctx.clone();
+                    let listener = Listener::<LoopStageEvent>::observer(
+                        move |_, payload: LoopStageNotification| {
+                            let listener_ctx = listener_ctx.clone();
+                            async move {
+                                if payload.stage != LoopStage::TurnStart {
+                                    return Ok(());
+                                }
+                                collect_and_persist(&listener_ctx, payload).await
+                            }
+                        },
+                    )
+                    .options(ListenerOptions::global());
+                    ctx.on(listener).unwrap();
+                    Ok::<_, Infallible>(())
+                },
+            )
+            .inject(InjectSpec::none().require::<SessionService>()),
+            (),
+        )
+        .await
+        .unwrap();
+}
+
+/// 发布一轮附件收集，并把收集到的插队正文写成用户消息。
+async fn collect_and_persist(
+    ctx: &PluginRunContext,
+    payload: LoopStageNotification,
+) -> Result<(), cordis_plugin_sdk::CallbackError> {
+    let collected = AttachmentCollectPayload {
+        session_id: payload.session_id,
+        query_source: context_management_contracts::pending_deps::QuerySource("main".into()),
+        model: core_contracts::ModelRef {
+            provider_id: "test".into(),
+            model_id: "test-model".into(),
+        },
+        messages: Vec::new(),
+        cancellation: core_contracts::CancellationToken::new(),
+        phase: AttachmentCollectPhase::TurnStart {
+            turn_id: payload.turn_id.clone().unwrap_or_default(),
+        },
+        attachments: Vec::new(),
+    };
+    let session_id = collected.session_id.clone();
+    let attachments = ctx
+        .waterfall::<AttachmentCollectEvent, _, _>(collected, |collected| async move {
+            Ok::<_, cordis_plugin_sdk::CallbackError>(collected.attachments)
+        })
+        .await
+        .map_err(cordis_plugin_sdk::CallbackError::with_source)?;
+    if attachments.is_empty() {
+        return Ok(());
+    }
+    let Ok(sessions) = ctx.get::<SessionService>() else {
+        return Ok(());
+    };
+    for attachment in attachments {
+        let Some(text) = attachment.content.downcast_ref::<String>() else {
+            continue;
+        };
+        let message = attachment_message(text);
+        let session_id = session_id.clone();
+        let _ = sessions
+            .call_async(|sessions, _| async move {
+                sessions
+                    .api
+                    .append_message(&session_id, message, None)
+                    .await
+            })
+            .await;
+    }
+    Ok(())
+}
+
+/// 一条用户侧附件文本消息；生产由 `Steer` 的序列化服务负责。
+fn attachment_message(text: &str) -> Message {
+    Message {
+        id: MessageId(String::new()),
+        uuid: String::new(),
+        role: MessageRole::User,
+        kind: MessageKind::Attachment,
+        content: vec![MessageBlock::Text(text.to_owned())],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
+    }
+}
+
 #[derive(Clone, Default)]
 pub struct TestContext {
     events: Arc<Mutex<Vec<&'static str>>>,
@@ -127,12 +243,87 @@ pub struct TestContext {
     pub tools: Vec<model_access_contracts::inference::ToolSchema>,
     /// 快照里携带的历史消息；默认为空，需要验证历史装配时由测试设置。
     pub history: Vec<AdapterMessage>,
+    /// 挂上会话替身时，请求上下文按会话已写入的消息装配（与生产装配一致）。
+    sessions: Arc<Mutex<Option<RecordingSessions>>>,
 }
 
 impl TestContext {
     pub fn events(&self) -> Vec<&'static str> {
         self.events.lock().unwrap().clone()
     }
+
+    /// 让请求上下文反映会话写入；必须在发布上下文服务之后、运行 Loop 之前调用。
+    pub fn attach_sessions(&self, sessions: &RecordingSessions) {
+        *self.sessions.lock().unwrap() = Some(sessions.clone());
+    }
+
+    /// 本次请求上下文的消息：挂了会话替身时按会话已写入的消息装配，否则用固定历史。
+    fn request_messages(&self) -> Vec<AdapterMessage> {
+        match self.sessions.lock().unwrap().clone() {
+            Some(sessions) => adapter_messages(sessions.appended()),
+            None => self.history.clone(),
+        }
+    }
+}
+
+/// 把会话消息转换成模型适配器格式；与上下文插件的请求装配保持一致。
+fn adapter_messages(messages: Vec<Message>) -> Vec<AdapterMessage> {
+    messages
+        .into_iter()
+        .filter_map(|message| {
+            let role = match message.role {
+                MessageRole::Assistant => Role::Assistant,
+                MessageRole::System | MessageRole::User | MessageRole::Tool => Role::User,
+            };
+            let blocks: Vec<ContentBlock> = message
+                .content
+                .into_iter()
+                .filter_map(|block| match block {
+                    MessageBlock::Text(text) => Some(ContentBlock::Text {
+                        text,
+                        citations: None,
+                        cache_control: None,
+                    }),
+                    MessageBlock::Thinking(thinking) => Some(ContentBlock::Thinking {
+                        thinking,
+                        signature: None,
+                    }),
+                    MessageBlock::ToolUse { id, name, input } => Some(ContentBlock::ToolUse {
+                        id: id.0,
+                        name,
+                        input,
+                        caller: None,
+                        cache_control: None,
+                    }),
+                    MessageBlock::ToolResult {
+                        tool_use_id,
+                        content,
+                        is_error,
+                    } => Some(ContentBlock::ToolResult {
+                        tool_use_id: tool_use_id.0,
+                        content: Some(MessageContent::Text(match content {
+                            serde_json::Value::String(text) => text,
+                            other => other.to_string(),
+                        })),
+                        is_error: Some(is_error),
+                        cache_control: None,
+                    }),
+                    _ => None,
+                })
+                .collect();
+            match blocks.as_slice() {
+                [] => None,
+                [ContentBlock::Text { text, .. }] => Some(AdapterMessage {
+                    role,
+                    content: MessageContent::Text(text.clone()),
+                }),
+                _ => Some(AdapterMessage {
+                    role,
+                    content: MessageContent::Blocks(blocks),
+                }),
+            }
+        })
+        .collect()
 }
 
 impl ContextApi for TestContext {
@@ -178,6 +369,7 @@ impl ContextContextApi for TestContext {
     ) -> BoxFuture<'a, Result<RequestContext, ViewError>> {
         Box::pin(async move {
             self.events.lock().unwrap().push("snapshot");
+            let messages = self.request_messages();
             Ok(RequestContext {
                 session_id: session_id.clone(),
                 revision: MessageRevision {
@@ -189,7 +381,7 @@ impl ContextContextApi for TestContext {
                     text: "system from context".into(),
                     cache_control: None,
                 }],
-                messages: self.history.clone(),
+                messages,
                 tools: self.tools.clone(),
             })
         })

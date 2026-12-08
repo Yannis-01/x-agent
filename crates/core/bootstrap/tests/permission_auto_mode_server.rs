@@ -97,7 +97,7 @@ async fn create_session(address: SocketAddr) {
             let accepted = String::from_utf8(response).ok().is_some_and(|response| {
                 response
                     .split_once("\r\n\r\n")
-                    .is_some_and(|(headers, _)| headers.starts_with("HTTP/1.1 200"))
+                    .is_some_and(|(headers, _)| headers.starts_with("HTTP/1.1 200") || headers.starts_with("HTTP/1.1 201"))
             });
             if accepted {
                 return;

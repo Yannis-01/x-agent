@@ -24,12 +24,14 @@ use codeagent_plugin_session_management::storage::{RuntimeStorageFault, SqliteSt
 use core_contracts::ErrorCategory;
 use std::time::SystemTime;
 
+mod agents;
 mod approval;
 mod browser_auth;
 mod browser_socket;
 pub mod desktop_notifications;
 pub mod device_credentials;
 mod events;
+mod global_config_http;
 mod memory_ranker;
 mod model_http;
 mod model_inference;
@@ -71,7 +73,10 @@ pub mod scheduler;
 mod side_effects;
 mod skills;
 mod slash_commands;
+mod task_http;
 pub use side_effects::ArtifactGateway;
+mod mcp;
+mod mcp_stdio;
 mod status_observation;
 pub use status_observation::{
     ActivityObservation, CordisObservation, RuntimeObservations, SqliteObservation,
@@ -104,7 +109,13 @@ fn router_with_transport(
     // 集中维护所有版本化路由，确保各消费端使用同一协议表面。
     let mut routes = Router::new()
         .route("/health", get(health))
-        .route(model_http::CATALOG_PATH, get(model_http::get_catalog))
+        .route(model_http::CATALOG_PATH, get(model_http::get_v2_catalog))
+        .route(
+            global_config_http::PATH,
+            get(global_config_http::get)
+                .patch(global_config_http::patch)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(model_probe::MODELS_PATH, get(model_http::get_catalog))
         .route(
             model_probe::PROBE_PATH,
@@ -200,6 +211,15 @@ fn router_with_transport(
         )
         .route("/api/v2/command/{commandId}", delete(commands::delete_v2))
         .route("/api/v2/skill/{name}", get(skills::detail_v2))
+        // Subagent definitions: the operations declared by the OpenAPI contract
+        // that manage local definition files. Dispatching a subagent is not part
+        // of these routes, and installing from the market is not provided.
+        .route("/api/v1/agent", get(agents::list))
+        .route("/api/v2/agent", get(agents::list))
+        .route("/api/v2/agent/{agentId}/detail", get(agents::detail_v2))
+        .route("/api/v2/agent/create", post(agents::create_v2))
+        .route("/api/v2/agent/update", post(agents::update_v2))
+        .route("/api/v2/agent/delete", post(agents::delete_v2))
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
         .route("/api/v1/commands", get(commands::list_all))
@@ -226,6 +246,26 @@ fn router_with_transport(
             post(slash_commands::session_command),
         )
         .merge(plugin_admin::routes())
+        // MCP. Paths follow the OpenAPI contracts in core-openapi. `mcp.kill` and
+        // `mcp.elicitation.reply` exist under v2 only; v1 returns a boolean for
+        // connect and disconnect. The static `kill` segment is matched before the
+        // `{name}` capture, so a server literally named `kill` is removed through
+        // its v1 path.
+        .route("/api/v1/mcp", get(mcp::status))
+        .route("/api/v2/mcp", get(mcp::status))
+        .route("/api/v1/mcp", post(mcp::add))
+        .route("/api/v2/mcp", post(mcp::add))
+        .route("/api/v1/mcp/{name}", delete(mcp::remove))
+        .route("/api/v2/mcp/{name}", delete(mcp::remove))
+        .route("/api/v1/mcp/{name}/connect", post(mcp::connect_v1))
+        .route("/api/v2/mcp/{name}/connect", post(mcp::connect_v2))
+        .route("/api/v1/mcp/{name}/disconnect", post(mcp::disconnect_v1))
+        .route("/api/v2/mcp/{name}/disconnect", post(mcp::disconnect_v2))
+        .route("/api/v2/mcp/kill", post(mcp::kill))
+        .route(
+            "/api/v2/mcp/{name}/elicitation/reply",
+            post(mcp::elicitation_reply),
+        )
         .route(
             "/api/v1/capabilities/evaluate",
             post(approval::evaluate_capability),
@@ -241,6 +281,7 @@ fn router_with_transport(
         .route(question_http::REPLY_PATHS[1], post(question_http::reply))
         .route(question_http::REJECT_PATHS[0], post(question_http::reject))
         .route(question_http::REJECT_PATHS[1], post(question_http::reject))
+        .merge(task_http::routes())
         .route(notifications::LIST_PATH, get(notifications::list))
         .route(
             notifications::ACKNOWLEDGE_PATH,

@@ -64,6 +64,7 @@ impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
         &'a self,
         provider: &'a P,
         observer: Option<&'a TextObservation>,
+        model_runtime: Option<&'a BoundTurnRuntime<'a>>,
     ) -> StaticDispatch<'a, P, G> {
         StaticDispatch {
             provider,
@@ -73,6 +74,7 @@ impl<G: KernelTextGateway> CatalogDispatch<'_, G> {
             checkpoint_key: self.checkpoint_key,
             memory_retrieval_enabled: self.memory_retrieval_enabled,
             memory_ranker: None,
+            model_runtime,
         }
     }
 }
@@ -112,9 +114,8 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
         let runtime = BoundTurnRuntime(&provider);
-        self.dispatch(&provider, observer.as_ref())
+        self.dispatch(&provider, observer.as_ref(), Some(&runtime))
             .runner(state)?
-            .with_model_runtime(&runtime)
             .execute(state, turn, context, approval, shutdown)
             .await
     }
@@ -133,7 +134,7 @@ impl<G: KernelTextGateway> DispatchRuntime for CatalogDispatch<'_, G> {
                 let provider = self
                     .provider(scope.as_ref(), pin.as_ref())
                     .ok_or(TurnRunnerError::PinnedRouteUnavailable)?;
-                self.dispatch(&provider, None)
+                self.dispatch(&provider, None, None)
                     .renew(state, command, limits, shutdown)
                     .await
             }

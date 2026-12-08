@@ -9,7 +9,7 @@ use crate::{
     approval::renewal::Renewal,
     compose_fingerprints,
     memory_ranker::MemoryRanker,
-    observability::component::ObservedProvider,
+    model_inference::{BoundTurnRuntime, bound_loopback_provider},
     service::{
         plugin_admin_runtime::PluginAdminRuntime,
         wasi_memory::combined_fingerprint,
@@ -280,14 +280,16 @@ impl<G: KernelTextGateway> DispatchRuntime for OnlineDispatch<G> {
             .provider
             .text_provider_identity()
             .map(|identity| TextObservation::new(store.clone(), identity));
-        let provider = ObservedProvider(&snapshot.provider);
+        let provider = bound_loopback_provider(&snapshot.provider);
+        let runtime = BoundTurnRuntime(&provider);
         self.runner(
             state,
-            &provider,
+            &snapshot.provider,
             &gateway,
             observer.as_ref(),
             snapshot.memory,
         )?
+        .with_model_runtime(&runtime)
         .execute(state, turn, context, approval, shutdown)
         .await
     }

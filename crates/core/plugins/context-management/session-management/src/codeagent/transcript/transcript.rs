@@ -1,8 +1,8 @@
 use context_management_contracts::BoxFuture;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
-    ReadParams, ReadRange, Revision, StoreError, TranscriptApi, TranscriptError,
-    TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    ReadParams, Revision, StoreError, TranscriptApi, TranscriptError, TranscriptForkReport,
+    TranscriptForkRequest, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
 };
 use core_contracts::SessionId;
 use std::collections::HashMap;
@@ -318,6 +318,33 @@ impl TranscriptApi for Transcript {
             Ok(summaries)
         })
     }
+
+    /// 按源会话选型路由到对应后端；后端不支持派生时透传 `BackendUnavailable`。
+    fn fork_transcript(
+        &self,
+        request: TranscriptForkRequest,
+    ) -> BoxFuture<'_, Result<TranscriptForkReport, TranscriptError>> {
+        Box::pin(async move {
+            let backend = self.backend_for(&request.source_session_id).await?;
+            backend.fork_transcript(request).await
+        })
+    }
+
+    /// 汇总全部候选后端的会话 ID（含子代理形态），按字母序去重。
+    fn list_session_ids(&self) -> BoxFuture<'_, Result<Vec<SessionId>, TranscriptError>> {
+        Box::pin(async move {
+            let mut ids = Vec::new();
+            for backend in self.candidates()? {
+                // 子代理形态只存在于支持枚举的后端；不支持的后端按「没有额外会话」处理。
+                if let Ok(mut listed) = backend.list_session_ids().await {
+                    ids.append(&mut listed);
+                }
+            }
+            ids.sort();
+            ids.dedup();
+            Ok(ids)
+        })
+    }
 }
 
 fn unavailable(session_id: &SessionId) -> TranscriptError {
@@ -416,6 +443,3 @@ fn tagged_kind<T: serde::Serialize>(kind: EntryType, payload: &T) -> EntryValue 
     }
     value
 }
-
-#[allow(dead_code)]
-fn _range_marker(_: &ReadRange) {}

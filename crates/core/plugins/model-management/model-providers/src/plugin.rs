@@ -8,9 +8,10 @@ use cordis_plugin_sdk::{
 };
 use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{
-    KernelModelProvider, KernelModelRequest, ModelFailure, ModelReply, TextOperation,
-    TextProviderIdentity,
+    KernelModelProvider, KernelModelRequest, ModelAdapter, ModelAdapterIdentity, ModelChunk,
+    ModelChunkStream, ModelFailure, ModelRef, ModelReply, TextOperation, TextProviderIdentity,
 };
+use futures_util::{StreamExt, stream};
 use http::HeaderValue;
 use std::{convert::Infallible, sync::Arc};
 
@@ -63,6 +64,14 @@ impl LoopbackModelService {
         !self.generation.is_cancelled()
     }
 
+    /// 返回供推理调度使用的模型引用，由回环提供方 ID 和配置的模型 ID 组成。
+    pub fn model_ref(&self) -> ModelRef {
+        ModelRef {
+            provider_id: crate::PROVIDER_ID.into(),
+            model_id: self.provider.model.clone(),
+        }
+    }
+
     pub fn with_text_tools(mut self, tools: Vec<TextOperation>) -> Self {
         self.provider = self.provider.with_text_tools(tools);
         self
@@ -81,6 +90,36 @@ impl LoopbackModelService {
             provider,
             generation: self.generation.clone(),
         }
+    }
+}
+
+impl ModelAdapter for LoopbackModelService {
+    fn identity(&self) -> ModelAdapterIdentity {
+        ModelAdapterIdentity {
+            text: self.text_provider_identity(),
+            approval: self.approval_provider_identity(),
+            pins_dispatch_configuration: self.pins_dispatch_configuration(),
+        }
+    }
+
+    fn is_active(&self) -> bool {
+        Self::is_active(self)
+    }
+
+    fn stream<'a>(
+        &'a self,
+        request: KernelModelRequest<'a>,
+        context: CallContext,
+    ) -> ModelChunkStream<'a> {
+        let start = stream::once(async move {
+            // A direct adapter caller can retain the stream before polling it.
+            if let Err(error) = require_active(&self.generation) {
+                return Box::pin(stream::iter([ModelChunk::Finish(Err(error.into()))]))
+                    as ModelChunkStream<'a>;
+            }
+            self.provider.stream_chunks(request, context)
+        });
+        Box::pin(start.flatten())
     }
 }
 

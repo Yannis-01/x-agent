@@ -6,10 +6,9 @@ dist_dir="$2/dist/$platform"
 # Each Release needs its own host-profile build lock, including cross targets.
 # Place every platform below the cache root managed by the Jenkins runner.
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-target}/$platform"
-release_binaries=(codeagent codeagent-tui codeagent-plugin-pack codeagent-updater codeagent-launcher)
+release_binaries=(codeagent codeagent-plugin-pack codeagent-updater codeagent-launcher)
 release_targets=(
     -p codeagent-core
-    -p agent-client-tui
     -p codeagent-plugin-extension-management
     -p codeagent-plugin-updates-and-operations
 )

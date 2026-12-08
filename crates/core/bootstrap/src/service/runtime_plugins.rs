@@ -12,6 +12,7 @@ use crate::{
     turn_runner::{TurnContextPlugin, TurnContextService},
     turns::{TurnAdmissionPlugin, TurnAdmissionService},
 };
+use agent_coordination_contracts::AgentCoordinationService;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
@@ -24,6 +25,7 @@ use codeagent_plugin_extension_context::ExtensionContextPlugin;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginManagerPlugin, PluginManagerService,
 };
+use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
@@ -48,9 +50,16 @@ use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionServic
 use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
+use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
+use codeagent_plugin_task_jobs::plugin::jobs::{
+    TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService, TaskNotification,
+    TaskNotificationProperties, TaskProgress, TaskProgressProperties, TaskStarted,
+    TaskStartedProperties, TaskSubagentIdle, TaskSubagentIdleProperties,
+};
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
+use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
@@ -64,10 +73,14 @@ use context_management_contracts::session_management::service::compact::{
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
+use fs_contracts::services::FileSystemService;
+use mcp_contracts::McpService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
-use std::{io, path::Path, sync::Arc};
+use std::{io, path::Path, sync::Arc, time::Duration};
+use subagent_management_contracts::SubagentCatalogService;
+use task_jobs_contracts::{JobEvent, JobEventType};
 
 mod file_system;
 mod storage;
@@ -160,6 +173,30 @@ pub(super) async fn mount(
     .await?;
     state.tool_assembly = Some(assembly);
     state.subprocess_host = Some(subprocess_host);
+    // MCP 客户端把服务器的工具登记到工具运行时，所以放在运行时之后挂载。项目级
+    // 配置和子进程的工作目录与其他工具的工作目录一致。stdio 服务器由装配层启动：
+    // 工具与扩展域的插件不直接创建进程，可执行文件交给子进程执行器解析。
+    // 它还要先于扩展上下文插件上线：上下文里的 MCP 服务器清单在激活时取得
+    // MCP 服务的句柄。
+    let subprocess = runtime
+        .service::<subprocess_contracts::SubprocessExecutorService>()
+        .map_err(io::Error::other)?;
+    let mcp_config = McpConfig::new(
+        &tool_cwd,
+        Arc::new(crate::mcp_stdio::LocalStdioLauncher::new(subprocess)),
+    )
+    .with_tool_scope(
+        state
+            .tool_runtime
+            .as_ref()
+            .expect("tool runtime")
+            .authority
+            .root_scope(),
+    );
+    let mcp = runtime
+        .mount_service::<_, McpService>(McpPlugin, mcp_config)
+        .await?;
+    state.bind_mcp(mcp);
     let mut config = config_from_process(crate::PRODUCT_VERSION);
     config.provider = feature_flags.provider;
     config.refresh_interval = feature_flags.refresh_interval.or(config.refresh_interval);
@@ -193,6 +230,22 @@ pub(super) async fn mount(
         .mount_service::<_, CommandCatalogService>(CommandPlugin, command_config)
         .await?;
     state.bind_commands(commands);
+    // 子代理定义目录只读取定义文件，不依赖其他插件。项目级目录同样来自
+    // 当前工作目录；解析不出时只停用项目级来源。
+    let subagent_config = match std::env::current_dir() {
+        Ok(cwd) => SubagentConfig::for_cwd(&cwd),
+        Err(error) => {
+            tracing::warn!(
+                error = %error,
+                "current directory unavailable; project-level subagent definitions are disabled"
+            );
+            SubagentConfig::without_project_root()
+        }
+    };
+    let subagents = runtime
+        .mount_service::<_, SubagentCatalogService>(SubagentManagementPlugin, subagent_config)
+        .await?;
+    state.bind_subagents(subagents);
     // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
     // `Skill` 工具和上下文注入。
     let assembly =
@@ -237,6 +290,37 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_ask_user_question(question);
+    let jobs_context = runtime.context();
+    let task_jobs = runtime
+        .mount_service::<_, TaskJobsService>(
+            TaskJobsPlugin,
+            TaskJobsPluginConfig {
+                max_running_per_session: 10,
+                output_limit: 5 * 1024 * 1024 * 1024,
+                termination_grace: Duration::from_secs(5),
+                output_root: data_dir.join("task-outputs"),
+                archive_root: data_dir.join("task-archive"),
+                recovery_grace_period: Duration::from_secs(24 * 60 * 60),
+                events: Arc::new(move |event: JobEvent| {
+                    emit_task_event(&jobs_context, &event);
+                }),
+            },
+        )
+        .await?;
+    state.bind_task_jobs(task_jobs.clone());
+    // 任务工具是独立的 L2：只依赖注册表端口，由它自己向工具运行时登记。
+    runtime
+        .mount_service::<_, TaskToolService>(
+            TaskToolPlugin,
+            TaskToolConfig {
+                jobs: task_jobs.registry().clone(),
+                tool_scope: state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            },
+        )
+        .await?;
     let ledger = runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
@@ -284,6 +368,7 @@ pub(super) async fn mount_permissions(
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+    use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
         ExplainPermissionService, PermissionApprovalService,
     };
@@ -310,7 +395,10 @@ pub(super) async fn mount_permissions(
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
         )
         .await?;
-    // 审批插件只有在能读取配置时才发布风险解释服务。
+    // 解释组件自己声明审批、配置和模型依赖；它的重建不影响审批请求。
+    runtime
+        .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
+        .await?;
     let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
     state.bind_permission_explainer(explainer);
@@ -425,10 +513,48 @@ pub(super) async fn mount_agent_runtime(
     runtime: &mut BuiltinRuntime,
     tool_runtime: Option<&ToolRuntimeHandle>,
     state: &mut ServerState,
+    data_dir: &Path,
 ) -> io::Result<()> {
     let service = mount_v2(runtime, tool_runtime).await?;
     state.bind_agent_runtime(service);
-    mount_session_controller(runtime).await
+    mount_session_controller(runtime).await?;
+    mount_agent_coordination(runtime, tool_runtime, data_dir).await
+}
+
+/// 挂载 Agent 协同插件：把 `Agent`/`TeamCreate`/`TeamDelete`/`SendMessage` 注册进同一个工具目录，
+/// 真实会话里的工具阶段才能派发子代理与派生团队成员。
+///
+/// 依赖工具运行时、对话运行时、会话与会话元数据、子代理定义目录、文件与存储服务：这些都是
+/// `mount`/`mount_context`/`mount_v2` 已发布的服务槽。没有工作区绑定（`FileSystemService` 缺席）
+/// 或工具运行时缺席时只记一条 WARN 并跳过——团队档案要落盘，缺文件服务时插件本就不该挂载。
+/// 已在册时直接返回：对话运行时因模型服务重新发布而再次挂载时，依赖它的本插件已按代次重启。
+async fn mount_agent_coordination(
+    runtime: &mut BuiltinRuntime,
+    tool_runtime: Option<&ToolRuntimeHandle>,
+    data_dir: &Path,
+) -> io::Result<()> {
+    let Some(tools) = tool_runtime else {
+        tracing::warn!("tool runtime is absent; agent coordination is not mounted");
+        return Ok(());
+    };
+    if runtime.context().get::<AgentCoordinationService>().is_ok() {
+        return Ok(());
+    }
+    if runtime.service::<FileSystemService>().is_err() {
+        tracing::warn!("the file system service is absent; agent coordination is not mounted");
+        return Ok(());
+    }
+    runtime
+        .mount_service::<_, AgentCoordinationService>(
+            codeagent_plugin_agent_coordination::AgentCoordinationPlugin,
+            codeagent_plugin_agent_coordination::AgentCoordinationConfig {
+                tool_authority: tools.authority.clone(),
+                teams_root: data_dir.join(".cac").join("teams"),
+                gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
+            },
+        )
+        .await?;
+    Ok(())
 }
 
 pub(super) async fn mount_session_controller(runtime: &mut BuiltinRuntime) -> io::Result<()> {
@@ -480,6 +606,8 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
+    runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
     // 必须先于它们卸载。
     if let Some(assembly) = state.skill_command_assembly.take() {
@@ -495,6 +623,7 @@ pub(super) async fn retire(
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
         // 目录手里的 RAII 句柄就无处注销。
+        SubagentCatalogService::NAME,
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,
         SlashCommandRegistryService::NAME,
@@ -513,6 +642,8 @@ pub(super) async fn retire(
         RuntimeApprovalService::NAME,
         // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
         AskUserQuestionService::NAME,
+        TaskJobsService::NAME,
+        TaskToolService::NAME,
         TurnLifecycleService::NAME,
         NotificationService::NAME,
         FeatureFlagSdk::NAME,
@@ -525,4 +656,72 @@ pub(super) async fn retire(
         runtime.unmount(&PluginId::from(name)).await?;
     }
     Ok(())
+}
+
+/// 把注册表事件投影为 `task.*` 领域事件并发布到 Cordis 事件总线。
+fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
+    let payload = &event.properties;
+    let session_id = event.session_id.as_str().to_owned();
+    let parent = event
+        .parent_session_id
+        .as_ref()
+        .map(|id| id.as_str().to_owned());
+    let str_field = |name: &str| {
+        payload
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let result = match event.event_type {
+        JobEventType::Started => context.emit::<TaskStarted>(TaskStartedProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            task_type: str_field("task_type"),
+            workflow_name: str_field("workflow_name"),
+            prompt: str_field("prompt"),
+            run_id: str_field("run_id"),
+            turn_id: str_field("turn_id"),
+            parent_agent_id: None,
+        }),
+        JobEventType::Progress => context.emit::<TaskProgress>(TaskProgressProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            usage: payload.get("usage").cloned(),
+            last_tool_name: str_field("last_tool_name"),
+            summary: str_field("summary"),
+        }),
+        JobEventType::Notification if event.task_id.as_str().is_empty() => context
+            .emit::<TaskSubagentIdle>(TaskSubagentIdleProperties {
+                session_id,
+                parent_session_id: parent,
+                running_subagents: 0.0,
+            }),
+        JobEventType::Notification => {
+            context.emit::<TaskNotification>(TaskNotificationProperties {
+                session_id,
+                task_id: event.task_id.as_str().to_owned(),
+                agent_type: str_field("agent_type"),
+                tool_use_id: str_field("tool_use_id"),
+                status: str_field("status").unwrap_or_default(),
+                output_file: str_field("output_file").unwrap_or_default(),
+                summary: str_field("summary").unwrap_or_default(),
+                usage: payload.get("usage").cloned(),
+                foreground: payload
+                    .get("foreground")
+                    .and_then(serde_json::Value::as_bool),
+                cancelled: payload
+                    .get("cancelled")
+                    .and_then(serde_json::Value::as_bool),
+            })
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+    }
 }

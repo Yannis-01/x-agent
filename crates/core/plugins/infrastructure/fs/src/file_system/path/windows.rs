@@ -67,6 +67,36 @@ impl ParentDir {
         })
     }
 
+    pub(crate) fn remove_if_version(
+        &self,
+        target: &FsTarget,
+        expected: &FsVersion,
+        validate: impl FnOnce() -> Result<(), FsError>,
+    ) -> Result<(), FsError> {
+        let map_error = |error: io::Error| {
+            if error.kind() == io::ErrorKind::NotFound {
+                path_changed()
+            } else {
+                io_error("delete", target.display_path(), error)
+            }
+        };
+        let file = open_relative(
+            &self.dir,
+            &self.name,
+            DELETE | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ,
+            FILE_OPEN,
+            FILE_OPEN_REPARSE_POINT,
+        )
+        .map_err(map_error)?;
+        let actual = stat_file(&file).map_err(map_error)?;
+        if actual.kind != FsEntryType::File || actual.version != *expected {
+            return Err(path_changed());
+        }
+        validate()?;
+        mark_deleted(&file).map_err(map_error)
+    }
+
     pub(super) fn stat_child(&self) -> io::Result<Option<FsStat>> {
         match open_relative(
             &self.dir,
@@ -109,7 +139,7 @@ impl Drop for StagedFile<'_> {
     }
 }
 
-pub(super) fn open_chain(path: &Path, target: &FsTarget) -> Result<File, FsError> {
+pub(super) fn open_chain(path: &Path, target: &FsTarget, create: bool) -> Result<File, FsError> {
     let mut components = path.components();
     let (Some(Component::Prefix(prefix)), Some(Component::RootDir)) =
         (components.next(), components.next())
@@ -128,7 +158,7 @@ pub(super) fn open_chain(path: &Path, target: &FsTarget) -> Result<File, FsError
     for component in components {
         match component {
             Component::Normal(name) => {
-                directory = open_directory_at(&directory, name)
+                directory = open_directory_at(&directory, name, create)
                     .map_err(|error| directory_error(target, error))?;
             }
             Component::CurDir => {}
@@ -138,7 +168,7 @@ pub(super) fn open_chain(path: &Path, target: &FsTarget) -> Result<File, FsError
     Ok(directory)
 }
 
-fn open_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
+fn open_directory_at(parent: &File, name: &OsStr, create: bool) -> io::Result<File> {
     let open_existing = || {
         open_relative(
             parent,
@@ -151,7 +181,7 @@ fn open_directory_at(parent: &File, name: &OsStr) -> io::Result<File> {
     };
     let file = match open_existing() {
         Ok(file) => file,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+        Err(error) if create && error.kind() == io::ErrorKind::NotFound => {
             match open_relative(
                 parent,
                 name,
@@ -285,8 +315,12 @@ fn remove_staged_file(file: &File) -> io::Result<()> {
         permissions.set_readonly(false);
         file.set_permissions(permissions)?;
     }
+    mark_deleted(file)
+}
+
+fn mark_deleted(file: &File) -> io::Result<()> {
     let request = FILE_DISPOSITION_INFO { DeleteFile: true };
-    // SAFETY: the request and the staging handle are live for this call.
+    // SAFETY: the request and the file handle are live for this call.
     let deleted = unsafe {
         SetFileInformationByHandle(
             file.as_raw_handle(),
@@ -299,6 +333,14 @@ fn remove_staged_file(file: &File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+pub(crate) fn stat_with_permissions(path: &Path) -> io::Result<(FsStat, std::fs::Permissions)> {
+    let file = OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)?;
+    Ok((stat_file(&file)?, file.metadata()?.permissions()))
 }
 
 pub(super) fn stat_path(path: &Path) -> io::Result<FsStat> {

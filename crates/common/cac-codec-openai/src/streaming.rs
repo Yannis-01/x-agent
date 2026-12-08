@@ -1,144 +1,187 @@
 //! Chat Completions SSE 只在终止标记和用量回执齐全后产生最终动作。
 
-use super::{EmbeddedError, Usage, finalize};
-use core_contracts::{
-    ErrorCategory, ModelChunk, ModelChunkStream, ModelFailure, ModelFailureDetail, ModelReply,
-    ModelStreamHeader, TextOperation,
-};
-use futures_util::{StreamExt, stream};
+use super::finalize;
+use super::{EmbeddedError, Usage, reasoning_text};
+use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail, ModelStreamHeader};
+use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
+use futures_util::{StreamExt, stream::BoxStream};
+use model_access_contracts::inference::{Chunk as OutputChunk, ReasoningDelta, ToolCallDelta};
+use model_inference_support::completed_block;
 use model_inference_support::{
-    WireFrames, completed_block, embedded_failure, error_code, protocol_failure, tools::WireCall,
+    WireFrames, embedded_failure, error_code, protocol_failure, tools::WireCall,
 };
 use serde::{Deserialize, de::IgnoredAny};
+use std::collections::BTreeMap;
 
 const MAX_TOOL_ARGUMENT_BYTES: usize = 512 * 1024;
 const MAX_MODEL_TEXT_BYTES: usize = 1024 * 1024;
-const CONTENT_BLOCK_INDEX: u32 = 0;
 
 #[derive(Deserialize)]
-pub(super) struct Chunk {
-    pub(super) id: Option<String>,
-    pub(super) model: Option<String>,
+struct Chunk {
+    id: Option<String>,
+    model: Option<String>,
     #[serde(default)]
-    pub(super) choices: Vec<Choice>,
-    pub(super) usage: Option<Usage>,
-    pub(super) error: Option<EmbeddedError>,
+    choices: Vec<Choice>,
+    usage: Option<Usage>,
+    error: Option<EmbeddedError>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Choice {
-    pub(super) index: u32,
-    pub(super) delta: Delta,
-    pub(super) finish_reason: Option<String>,
+struct Choice {
+    index: u32,
+    delta: Delta,
+    finish_reason: Option<String>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct Delta {
-    pub(super) role: Option<String>,
-    pub(super) content: Option<String>,
-    pub(super) reasoning_content: Option<serde_json::Value>,
-    pub(super) reasoning: Option<serde_json::Value>,
-    pub(super) tool_calls: Option<Vec<ToolDelta>>,
-    pub(super) function_call: Option<IgnoredAny>,
+struct Delta {
+    role: Option<String>,
+    content: Option<String>,
+    reasoning_content: Option<serde_json::Value>,
+    reasoning: Option<serde_json::Value>,
+    tool_calls: Option<Vec<ToolDelta>>,
+    function_call: Option<IgnoredAny>,
 }
 
 #[derive(Deserialize)]
-pub(super) struct ToolDelta {
-    pub(super) index: u32,
-    pub(super) id: Option<String>,
+struct ToolDelta {
+    index: u32,
+    id: Option<String>,
     #[serde(rename = "type")]
-    pub(super) kind: Option<String>,
-    pub(super) function: Option<FunctionDelta>,
+    kind: Option<String>,
+    function: Option<FunctionDelta>,
 }
 
 #[derive(Default, Deserialize)]
-pub(super) struct FunctionDelta {
-    pub(super) name: Option<String>,
-    pub(super) arguments: Option<String>,
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
 }
 
-#[derive(Default)]
-struct Tool {
-    id: String,
-    declared_function: bool,
-    name: String,
-    arguments: String,
-}
-
-#[derive(Default)]
-struct Completion {
-    started: bool,
-    text: Option<String>,
-    tool: Option<Tool>,
-    finish_reason: Option<String>,
-    usage: Option<Usage>,
-}
-
-struct StreamingCompletion<'a> {
-    frames: WireFrames<'a>,
-    completion: Completion,
-    pending_text: Option<String>,
-    enabled_tools: &'a [TextOperation],
-    usage_mode: UsageMode,
-    check_active: Box<dyn Fn() -> Result<(), ErrorCategory> + Send + 'a>,
-}
-
+/// Chat SSE 流的用量回执校验策略。
 #[derive(Clone, Copy)]
 pub enum UsageMode {
+    /// 每个响应最多接受一份用量回执。
     Strict,
+    /// 允许网关重复发送终态回执，重复回执的计量结果必须一致。
     GatewayFinal,
 }
 
-enum Progress {
-    Start(ModelStreamHeader, Option<String>),
-    Text(String),
-    Done,
+#[derive(Default)]
+pub(super) struct ToolFragments {
+    id: String,
+    name: String,
+    arguments: String,
+    kind: String,
 }
 
+#[derive(Default)]
+pub(super) struct ReplyFragments {
+    pub(super) text: Option<String>,
+    pub(super) reasoning: String,
+    pub(super) tools: BTreeMap<u32, ToolFragments>,
+    pub(super) text_index: Option<u32>,
+    pub(super) reasoning_index: Option<u32>,
+    pub(super) finish_reason: Option<String>,
+    pub(super) usage: Option<Usage>,
+}
+
+// Reserve the first two indices for text and reasoning.
+const FIRST_TOOL_INDEX: u32 = 2;
+const MAX_STREAM_BYTES: usize = 16 * 1024 * 1024;
+
+pub(super) enum SseEvent {
+    Start(ModelStreamHeader),
+    Delta(OutputChunk),
+    Done(ReplyFragments),
+}
+
+/// 为内核固定文本工具路径投影 Chat 帧。共享解码器组装响应，这层只交付正文增量、
+/// 完整内容块和终态，并在交付完成结果前释放上游帧流。
 pub fn decode_frames<'a>(
     frames: WireFrames<'a>,
     enabled_tools: &'a [TextOperation],
     usage_mode: UsageMode,
     check_active: impl Fn() -> Result<(), ErrorCategory> + Send + 'a,
 ) -> ModelChunkStream<'a> {
-    let state = StreamingCompletion {
-        frames,
-        completion: Completion::default(),
-        pending_text: None,
-        enabled_tools,
-        usage_mode,
-        check_active: Box::new(check_active),
-    };
-    Box::pin(
-        stream::unfold(Some(state), |state| async move {
-            let mut state = state?;
-            Some(match state.advance().await {
-                Ok(Progress::Start(header, text)) => {
-                    state.pending_text = text;
-                    ([Some(ModelChunk::BlockStart(header)), None], Some(state))
+    let mut events = read_sse(frames, usage_mode, true, check_active);
+    Box::pin(async_stream::stream! {
+        while let Some(event) = events.next().await {
+            let result = match event {
+                Ok(SseEvent::Start(header)) => {
+                    yield ModelChunk::BlockStart(header);
+                    continue;
                 }
-                Ok(Progress::Text(text)) => ([Some(text_delta(text)), None], Some(state)),
-                Ok(Progress::Done) => {
-                    let result = state.completion.finish(state.enabled_tools);
-                    let block = result.as_ref().ok().map(completed_block);
-                    ([block, Some(ModelChunk::Finish(result))], None)
+                Ok(SseEvent::Delta(OutputChunk::TextDelta { block_index, text })) => {
+                    yield ModelChunk::TextDelta { block_index, text };
+                    continue;
                 }
-                Err(error) => ([Some(ModelChunk::Finish(Err(error))), None], None),
-            })
-        })
-        .flat_map(|batch| stream::iter(batch.into_iter().flatten())),
-    )
+                Ok(SseEvent::Delta(_)) => continue,
+                Ok(SseEvent::Done(reply)) => reply.finish_text(enabled_tools),
+                Err(error) => Err(error),
+            };
+            // The caller may retain the output stream after the final batch.
+            drop(events);
+            if let Ok(reply) = &result {
+                yield completed_block(reply);
+            }
+            yield ModelChunk::Finish(result);
+            return;
+        }
+    })
 }
 
-fn text_delta(text: String) -> ModelChunk {
-    ModelChunk::TextDelta {
-        block_index: CONTENT_BLOCK_INDEX,
-        text,
-    }
+/// 逐帧解析 Chat SSE，累积回复及用量并立即发出本帧增量。
+/// 收到 `[DONE]` 后把累积结果交给调用方完成工具参数校验和终态组装。
+pub(super) fn read_sse<'a>(
+    mut frames: WireFrames<'a>,
+    usage_mode: UsageMode,
+    fixed_text_tools: bool,
+    check_active: impl Fn() -> Result<(), ErrorCategory> + Send + 'a,
+) -> BoxStream<'a, Result<SseEvent, ModelFailure>> {
+    Box::pin(async_stream::try_stream! {
+        let mut reply = ReplyFragments::default();
+        let mut started = false;
+        let mut bytes = 0usize;
+        loop {
+            check_active().map_err(ModelFailure::from)?;
+            let frame = frames.next().await.unwrap_or_else(|| Err(truncated())).map_err(|error| {
+                if fixed_text_tools { error } else { reply.preserve_usage(error) }
+            })?;
+            if !fixed_text_tools {
+                bytes = bytes.saturating_add(frame.data.len());
+                if bytes > MAX_STREAM_BYTES {
+                    Err(ModelFailure::from(ErrorCategory::ResourceExhausted))?;
+                }
+            }
+            let Some(frame) = parse_frame(frame)? else {
+                yield SseEvent::Done(reply);
+                return;
+            };
+            let deltas = reply.accept(frame.choices, frame.usage, usage_mode, fixed_text_tools)
+                .map_err(protocol_failure);
+            // The fixed-tool path exposes a header only after validating its frame.
+            if !started && (!fixed_text_tools || deltas.is_ok()) {
+                started = true;
+                yield SseEvent::Start(ModelStreamHeader {
+                    message_id: frame.id,
+                    model_id: frame.model,
+                });
+            }
+            for delta in deltas? {
+                check_active().map_err(ModelFailure::from)?;
+                yield SseEvent::Delta(delta);
+            }
+        }
+    })
+}
+
+pub(super) fn truncated() -> ModelFailure {
+    ModelFailure::from_detail(ModelFailureDetail::Truncated)
 }
 
 /// Decode the shared Chat SSE envelope. Only the protocol terminator maps to None.
-pub(super) fn parse_frame(
+fn parse_frame(
     frame: model_access_contracts::inference::Frame,
 ) -> Result<Option<Chunk>, ModelFailure> {
     if frame.event.as_deref() == Some("error") {
@@ -157,7 +200,7 @@ pub(super) fn parse_frame(
 }
 
 /// Accept usage only after a finish reason. Some gateways repeat the final receipt.
-pub(super) fn record_usage(
+fn record_usage(
     slot: &mut Option<Usage>,
     usage: Option<Usage>,
     has_finish_reason: bool,
@@ -176,28 +219,6 @@ pub(super) fn record_usage(
         }
     }
     Ok(())
-}
-
-impl StreamingCompletion<'_> {
-    async fn advance(&mut self) -> Result<Progress, ModelFailure> {
-        (self.check_active)()?;
-        if let Some(text) = self.pending_text.take() {
-            return Ok(Progress::Text(text));
-        }
-        while let Some(frame) = self.frames.next().await {
-            let Some(chunk) = parse_frame(frame?)? else {
-                return Ok(Progress::Done);
-            };
-            if let Some(progress) = self
-                .completion
-                .accept(chunk, self.usage_mode)
-                .map_err(protocol_failure)?
-            {
-                return Ok(progress);
-            }
-        }
-        Err(ModelFailure::from_detail(ModelFailureDetail::Truncated))
-    }
 }
 
 /// Metadata, usage and reasoning do not reset the visible-content deadline.
@@ -222,143 +243,182 @@ pub fn has_model_content(frame: &model_access_contracts::inference::Frame) -> bo
     })
 }
 
-impl Completion {
-    fn accept(
-        &mut self,
-        chunk: Chunk,
-        usage_mode: UsageMode,
-    ) -> Result<Option<Progress>, ErrorCategory> {
-        let text = match chunk.choices.len() {
-            0 if chunk.usage.is_some() => None,
-            1 if self.finish_reason.is_none() => {
-                let choice = chunk
-                    .choices
-                    .into_iter()
-                    .next()
-                    .expect("one choice checked");
-                self.accept_choice(choice)?
-            }
-            _ => return Err(ErrorCategory::Validation),
-        };
-        record_usage(
-            &mut self.usage,
-            chunk.usage,
-            self.finish_reason.is_some(),
-            usage_mode,
-        )?;
-        let value = if std::mem::replace(&mut self.started, true) {
-            text.map(Progress::Text)
+impl ReplyFragments {
+    /// 将已通过校验的用量带到断流等失败结果中，供宿主按实际用量结算。
+    fn preserve_usage(&self, error: ModelFailure) -> ModelFailure {
+        if error.usage.is_some() {
+            error
         } else {
-            Some(Progress::Start(
-                ModelStreamHeader {
-                    message_id: chunk.id,
-                    model_id: chunk.model,
-                },
-                text,
-            ))
-        };
-        Ok(value)
+            error.with_usage(self.usage.as_ref().and_then(|usage| usage.receipt().ok()))
+        }
     }
 
-    fn accept_choice(&mut self, choice: Choice) -> Result<Option<String>, ErrorCategory> {
+    /// Accumulate response state while returning only deltas from this frame.
+    fn accept(
+        &mut self,
+        mut choices: Vec<Choice>,
+        usage: Option<Usage>,
+        usage_mode: UsageMode,
+        fixed_text_tools: bool,
+    ) -> Result<Vec<OutputChunk>, ErrorCategory> {
+        let mut chunks = Vec::new();
+        if choices.is_empty() {
+            if fixed_text_tools && usage.is_none() {
+                return Err(ErrorCategory::Validation);
+            }
+            record_usage(
+                &mut self.usage,
+                usage,
+                self.finish_reason.is_some(),
+                usage_mode,
+            )?;
+            return Ok(chunks);
+        }
+        if choices.len() != 1 || choices[0].index != 0 || self.finish_reason.is_some() {
+            return Err(ErrorCategory::Validation);
+        }
+        let choice = choices.pop().expect("one choice");
         let delta = choice.delta;
-        if choice.index != 0
-            || delta
-                .role
-                .as_deref()
-                .is_some_and(|role| role != "assistant")
+        if delta
+            .role
+            .as_deref()
+            .is_some_and(|role| role != "assistant")
             || delta.function_call.is_some()
-            || choice.finish_reason.as_deref().is_some_and(|reason| {
-                !matches!(reason, "stop" | "tool_calls" | "length" | "content_filter")
-            })
         {
             return Err(ErrorCategory::Validation);
         }
+        if choice.finish_reason.as_deref().is_some_and(|reason| {
+            !matches!(reason, "stop" | "tool_calls" | "length" | "content_filter")
+        }) {
+            return Err(ErrorCategory::Validation);
+        }
+        self.finish_reason = choice.finish_reason;
+        record_usage(
+            &mut self.usage,
+            usage,
+            self.finish_reason.is_some(),
+            usage_mode,
+        )?;
         if matches!(
-            choice.finish_reason.as_deref(),
+            self.finish_reason.as_deref(),
             Some("length" | "content_filter")
         ) {
-            // 已明确拒绝的终止帧不追加正文或工具片段，后续只核对用量和终止标记。
-            self.finish_reason = choice.finish_reason;
-            return Ok(None);
+            return Ok(chunks);
         }
-        let has_text = delta
-            .content
-            .as_deref()
-            .is_some_and(|text| !text.is_empty());
-        if let Some(calls) = delta.tool_calls.filter(|calls| !calls.is_empty()) {
-            if has_text || self.text.as_deref().is_some_and(|text| !text.is_empty()) {
-                return Err(ErrorCategory::Validation);
-            }
-            let [call]: [ToolDelta; 1] = calls.try_into().map_err(|_| ErrorCategory::Validation)?;
-            self.tool.get_or_insert_with(Tool::default).append(call)?;
-        }
-        if let Some(text) = delta.content.as_deref() {
-            if has_text
-                && (self.tool.is_some() || choice.finish_reason.as_deref() == Some("tool_calls"))
+        let calls = delta.tool_calls.unwrap_or_default();
+        let has_text = delta.content.as_ref().is_some_and(|text| !text.is_empty());
+        if fixed_text_tools {
+            if !calls.is_empty()
+                && (calls.len() != 1
+                    || calls[0].index != 0
+                    || has_text
+                    || self.text.as_ref().is_some_and(|text| !text.is_empty()))
             {
                 return Err(ErrorCategory::Validation);
             }
-            append(
-                self.text.get_or_insert_with(String::new),
-                text,
-                MAX_MODEL_TEXT_BYTES,
-            )?;
-            // 只广播已解码的可见正文。敏感的推理字段和工具参数从未进入输出通道。
+            if has_text
+                && (!self.tools.is_empty() || self.finish_reason.as_deref() == Some("tool_calls"))
+            {
+                return Err(ErrorCategory::Validation);
+            }
         }
-        self.finish_reason = choice.finish_reason;
-        Ok(delta.content.filter(|text| !text.is_empty()))
+        // Match the structured stream order when one upstream frame carries both fields.
+        if !fixed_text_tools
+            && let Some(text) = reasoning_text(delta.reasoning_content, delta.reasoning)
+        {
+            self.reasoning.push_str(&text);
+            chunks.push(OutputChunk::ReasoningDelta {
+                block_index: *self
+                    .reasoning_index
+                    .get_or_insert(u32::from(self.text_index.is_some())),
+                delta: ReasoningDelta::Thinking {
+                    text,
+                    signature: None,
+                },
+            });
+        }
+        if let Some(text) = delta.content {
+            let accumulated = self.text.get_or_insert_with(String::new);
+            if fixed_text_tools {
+                append(accumulated, &text, MAX_MODEL_TEXT_BYTES)?;
+            } else {
+                accumulated.push_str(&text);
+            }
+            if !text.is_empty() {
+                chunks.push(OutputChunk::TextDelta {
+                    block_index: *self
+                        .text_index
+                        .get_or_insert(u32::from(self.reasoning_index.is_some())),
+                    text,
+                });
+            }
+        }
+        for tool in calls {
+            let block_index = tool
+                .index
+                .checked_add(FIRST_TOOL_INDEX)
+                .ok_or(ErrorCategory::Validation)?;
+            let state = self.tools.entry(block_index).or_default();
+            if let Some(kind) = tool.kind {
+                if kind != "function" {
+                    return Err(ErrorCategory::Validation);
+                }
+                state.kind = kind;
+            }
+            let function = tool.function.unwrap_or_default();
+            let partial_json = function.arguments.unwrap_or_default();
+            let max_identifier = if fixed_text_tools {
+                128
+            } else {
+                MAX_STREAM_BYTES
+            };
+            let max_arguments = if fixed_text_tools {
+                MAX_TOOL_ARGUMENT_BYTES
+            } else {
+                MAX_STREAM_BYTES
+            };
+            if let Some(id) = &tool.id {
+                append(&mut state.id, id, max_identifier)?;
+            }
+            if let Some(name) = &function.name {
+                append(&mut state.name, name, max_identifier)?;
+            }
+            append(&mut state.arguments, &partial_json, max_arguments)?;
+            if !fixed_text_tools {
+                chunks.push(OutputChunk::ToolCallDelta {
+                    block_index,
+                    delta: ToolCallDelta {
+                        id: tool.id,
+                        name: function.name,
+                        partial_json,
+                    },
+                });
+            }
+        }
+        Ok(chunks)
     }
 
-    fn finish(self, enabled_tools: &[TextOperation]) -> Result<ModelReply, ModelFailure> {
-        let reason = self
-            .finish_reason
-            .ok_or_else(|| ModelFailure::from_detail(ModelFailureDetail::Truncated))?;
+    /// 校验完整工具参数和结束原因，生成内核一次调用的动作和用量。
+    fn finish_text(
+        self,
+        enabled_tools: &[TextOperation],
+    ) -> Result<core_contracts::ModelReply, ModelFailure> {
+        let reason = self.finish_reason.as_deref().ok_or_else(truncated)?;
         let usage = self
             .usage
             .ok_or_else(|| protocol_failure(ErrorCategory::Validation))?;
-        let calls = self.tool.map(|tool| vec![tool.into_wire()]);
-        finalize(&reason, self.text, calls, usage, enabled_tools)
+        let calls = self
+            .tools
+            .into_values()
+            .map(ToolFragments::into_wire)
+            .collect();
+        finalize(reason, self.text, Some(calls), usage, enabled_tools)
     }
 }
 
-impl Tool {
-    fn append(&mut self, call: ToolDelta) -> Result<(), ErrorCategory> {
-        if call.index != 0 {
-            return Err(ErrorCategory::Validation);
-        }
-        if let Some(kind) = call.kind {
-            if kind != "function" {
-                return Err(ErrorCategory::Validation);
-            }
-            self.declared_function = true;
-        }
-        if let Some(id) = call.id {
-            append(&mut self.id, &id, 128)?;
-        }
-        if let Some(function) = call.function {
-            if let Some(name) = function.name {
-                append(&mut self.name, &name, 128)?;
-            }
-            if let Some(arguments) = function.arguments {
-                append(&mut self.arguments, &arguments, MAX_TOOL_ARGUMENT_BYTES)?;
-            }
-        }
-        Ok(())
-    }
-
-    fn into_wire(self) -> WireCall {
-        WireCall::from_fragments(
-            self.id,
-            if self.declared_function {
-                "function"
-            } else {
-                ""
-            }
-            .into(),
-            self.name,
-            self.arguments,
-        )
+impl ToolFragments {
+    pub(super) fn into_wire(self) -> WireCall {
+        WireCall::from_fragments(self.id, self.kind, self.name, self.arguments)
     }
 }
 

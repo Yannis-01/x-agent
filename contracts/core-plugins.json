@@ -109,8 +109,8 @@
       "plugin_id": "agent_coordination",
       "domain": "execution-and-scheduling",
       "directory": "crates/core/plugins/execution-and-scheduling/agent-coordination",
-      "package": null,
-      "delivery": "reserved"
+      "package": "codeagent-plugin-agent-coordination",
+      "delivery": "mvp"
     },
     {
       "plugin_id": "agent_runtime",
@@ -346,6 +346,20 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "task_jobs",
+      "domain": "task-jobs",
+      "directory": "crates/core/plugins/task-jobs",
+      "package": "codeagent-plugin-task-jobs",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_task",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-task",
+      "package": "codeagent-plugin-tool-task",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "skill_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/skill-management",
@@ -384,13 +398,28 @@
       "package": "codeagent-plugin-extension-context",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "subagent_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/subagent-management",
+      "package": "codeagent-plugin-subagent-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "mcp",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/mcp",
+      "package": "codeagent-plugin-mcp",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [
     "apps/server",
     "crates/core/bootstrap",
     "crates/core/contracts/core-runtime-services",
-    "crates/core/contracts/core-sdk",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/updates-and-operations-contracts",
     "crates/core/contracts/extension-management-contracts",

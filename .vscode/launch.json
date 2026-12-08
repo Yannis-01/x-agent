@@ -8,7 +8,7 @@
             "type": "lldb",
             "request": "launch",
             "name": "Launch",
-            "program": "${workspaceFolder}/target/debug/codeagent-server.exe",
+            "program": "${workspaceFolder}/target/debug/codeagent.exe",
             "args": ["--data-dir", "C:/Users/11597/.cac"],
             "env": {
                 "CODEAGENT_BEARER_TOKEN": "1234"

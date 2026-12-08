@@ -55,6 +55,7 @@ pub const DEFAULT_TITLE: &str = "(session)";
 /// 标题回退链（AR-SE-39）：`custom_title` 非占位 → `ai_title` → 首条 prompt → [`DEFAULT_TITLE`]。
 ///
 /// 占位降级只作用于 `custom_title`；`ai_title` 与首条 prompt 按原值使用，纯空白的视为没有。
+/// 首条 prompt 优先取标题插件落盘的 `first_prompt`，缺失时再用转录摘要里的首条用户消息。
 /// 元数据值不是字符串时同样视为没有。
 pub fn resolve_title(metas: &HashMap<String, MetaValue>, first_prompt: Option<&str>) -> String {
     if let Some(title) =
@@ -64,6 +65,7 @@ pub fn resolve_title(metas: &HashMap<String, MetaValue>, first_prompt: Option<&s
     }
     meta_text(metas, META_AI_TITLE)
         .filter(|title| non_blank(title))
+        .or_else(|| meta_text(metas, META_FIRST_PROMPT).filter(|title| non_blank(title)))
         .or(first_prompt.filter(|title| non_blank(title)))
         .map_or_else(|| DEFAULT_TITLE.to_owned(), str::to_owned)
 }
@@ -201,12 +203,19 @@ impl Facts {
 impl Session {
     /// 读取会话的 init 条目：自修订 0 正向取 1 条并投影。链头不是 init 条目（消息或其他条目）
     /// 时为 `None`；无后端可路由（会话没有转录）同样为 `None`，其余读取失败原样报告。
+    ///
+    /// init 条目是会话身份（目录、父会话、版本），压缩边界切断链之后仍要沿 `logicalParentUuid`
+    /// 回到链头，所以这里固定 `keep_pre_compact`，与「展示是否包含压缩前消息」的设置无关。
     pub(crate) async fn load_init(
         &self,
         session_id: &SessionId,
     ) -> Result<Option<InitInfo>, SessionError> {
         let params = ReadParams {
             limit: Some(1),
+            opts: ReadOptions {
+                keep_pre_compact: true,
+                ..ReadOptions::default()
+            },
             ..ReadParams::default()
         };
         match self

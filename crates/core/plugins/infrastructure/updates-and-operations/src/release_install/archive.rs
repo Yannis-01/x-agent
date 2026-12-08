@@ -87,6 +87,13 @@ struct Manifest {
 }
 
 impl Manifest {
+    fn identifies(&self, build: &Build) -> bool {
+        matches!(self.format_version, 1 | 2)
+            && self.version == build.version
+            && self.revision == build.commit_id
+            && self.target == super::native_target()
+    }
+
     fn check_validity(&self, build_time: Option<&str>) -> io::Result<()> {
         if let Some(deadline) = self.expires_at {
             if build_time
@@ -138,17 +145,21 @@ pub(super) fn check_staged_manifest(
         Err(error) => return Err(error),
     }
     let manifest: Manifest = serde_json::from_slice(&strict_read(&path, MAX_METADATA)?)?;
-    if manifest.format_version != 1
-        || manifest.version != build.version
-        || manifest.revision != build.commit_id
-        || manifest.target != super::native_target()
-    {
+    if !manifest.identifies(build) {
         return Err(invalid(
             "staged release manifest does not identify its build",
         ));
     }
     manifest.check_validity(None)?;
     Ok(manifest.expires_at.is_some())
+}
+
+pub(super) fn uses_product_entry(path: &Path, build: &Build) -> io::Result<bool> {
+    let manifest: Manifest = serde_json::from_slice(&strict_read(path, MAX_METADATA)?)?;
+    let names = manifest.files.keys().cloned().collect();
+    Ok(manifest.format_version == 2
+        && manifest.identifies(build)
+        && valid_layout(&names, manifest.format_version))
 }
 
 pub(super) struct VerifiedArchive {
@@ -236,7 +247,6 @@ impl VerifiedArchive {
         };
         let manifest: Manifest = serde_json::from_slice(&manifest_bytes)?;
         if !names.remove(MANIFEST)
-            || manifest.format_version != 1
             || manifest.target != super::native_target()
             || manifest.source_dirty
             || !manifest.rustc.starts_with("rustc ")
@@ -246,7 +256,7 @@ impl VerifiedArchive {
                 .files
                 .values()
                 .any(|digest| !canonical_digest(digest))
-            || !valid_layout(&names)
+            || !valid_layout(&names, manifest.format_version)
         {
             return Err(invalid(
                 "unexpected release manifest, target or member list",
@@ -511,10 +521,17 @@ fn canonical_digest(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
 }
 
-fn valid_layout(names: &BTreeSet<String>) -> bool {
+fn valid_layout(names: &BTreeSet<String>, format_version: u32) -> bool {
+    let stems: &[&str] = match format_version {
+        1 => &["codeagent-server", "codeagent-client", "codeagent-tui"],
+        2 => &["codeagent"],
+        _ => return false,
+    };
     let suffix = std::env::consts::EXE_SUFFIX;
-    let binaries = ["codeagent-server", "codeagent-client", "codeagent-tui"]
-        .map(|name| format!("bin/{name}{suffix}"));
+    let binaries: Vec<_> = stems
+        .iter()
+        .map(|name| format!("bin/{name}{suffix}"))
+        .collect();
     let tools = update_tool_names().map(|name| format!("bin/{name}"));
     let has_tools = tools.iter().any(|name| names.contains(name));
     let required = [

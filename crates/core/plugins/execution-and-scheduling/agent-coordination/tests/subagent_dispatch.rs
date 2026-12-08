@@ -1,0 +1,777 @@
+//! 三种执行形态的契约级行为：子会话参数、运行选项、任务登记、取消与失败的投影。
+//!
+//! 这些用例走真实的门控、定义层、派发层与三种执行实现（同步、后台、继承型），只把上游服务
+//! 换成 `tests/support` 里的内存替身；断言落在“替身记录了什么”与“返回值投影成什么”上，
+//! 不依赖实现内部结构。
+
+mod support;
+
+use std::path::PathBuf;
+
+use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::{TaskKind, TaskTerminalStatus};
+use agent_coordination_contracts::subagent::{DispatchResult, ResultOwner, Subagent, SubagentForm};
+use agent_runtime_contracts::execution_and_scheduling::{
+    AgentError, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
+};
+use context_management_contracts::context::PermissionMode;
+use core_contracts::{AgentId, SessionId};
+use subagent_management_contracts::{
+    AgentConfig, AgentDefinition, AgentPermissionMode, AgentSource,
+};
+
+use codeagent_plugin_agent_coordination::subagent::definition::ResolvedDefinition;
+use codeagent_plugin_agent_coordination::subagent::result::SubagentResults;
+use support::fake_services::{FakeTaskRuntime, default_usage};
+use support::harness::{Harness, background_input, caller, inherit_input, input, input_for};
+
+/// 只改权限模式的具名定义；用于核对未知名称与未声明的兜底。
+fn resolved_with_permission(mode: Option<&str>) -> ResolvedDefinition {
+    ResolvedDefinition {
+        definition_name: "reviewer".to_owned(),
+        system_prompt: "You review changes.".to_owned(),
+        tool_policy: None,
+        model: None,
+        permission_mode: mode.map(str::to_owned),
+        isolation: None,
+        max_turns: None,
+        background: false,
+    }
+}
+
+/// 目录里的一份定义：只声明权限模式与系统提示，用于验证定义层到执行层的完整映射。
+fn definition_with_permission(name: &str, mode: AgentPermissionMode) -> AgentDefinition {
+    AgentDefinition {
+        name: name.to_owned(),
+        description: format!("Runs with {name}"),
+        source: AgentSource::Project,
+        path: String::new(),
+        system_prompt: format!("You run as {name}."),
+        config: AgentConfig {
+            permission_mode: Some(mode),
+            ..AgentConfig::default()
+        },
+    }
+}
+
+#[tokio::test]
+async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
+    let harness = Harness::new();
+    let caller = caller();
+    let request = input("say hi");
+
+    let result = harness
+        .dispatch_sync(request.clone(), caller.clone())
+        .await
+        .expect("the fake runtime completes the run");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+
+    // 计划携带完整的调用方关系：父会话与父代理都来自调用方上下文，主会话派发也不例外。
+    assert_eq!(plan.parent_session_id, caller.session_id);
+    assert_eq!(plan.parent_agent_id, Some(caller.agent_id.clone()));
+    assert_eq!(plan.depth, 1);
+    assert_eq!(plan.form, SubagentForm::Sync);
+    assert_eq!(plan.definition_name, "reviewer");
+    assert_eq!(plan.input, request);
+
+    let DispatchResult::Sync(sync) = result else {
+        panic!("a sync dispatch returns the sync variant");
+    };
+    assert_eq!(sync.content.as_deref(), Some("done"));
+    assert_eq!(sync.actual_form, SubagentForm::Sync);
+    assert_eq!(sync.agent_id, plan.agent_id);
+    assert_eq!(sync.tool_calls, 2);
+    assert_eq!(sync.usage, default_usage());
+
+    // 恰好一个子会话，参数与计划一一对应。
+    let created = harness.session.created_sessions();
+    assert_eq!(created.len(), 1);
+    let params = &created[0];
+    assert_eq!(
+        params.session_id,
+        Some(SessionId::from(plan.agent_id.as_str())),
+        "the child session id is the subagent identity"
+    );
+    assert_eq!(params.parent_session_id, Some(caller.session_id.clone()));
+    assert_eq!(params.agent.as_deref(), Some("reviewer"));
+    assert_eq!(params.permission_mode, Some(PermissionMode::AcceptEdits));
+
+    // 恰好一次提交；选项由计划逐字段装出来，来源是她固定标识。
+    let requests = harness.runtime.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0];
+    assert_eq!(
+        sent.session_id,
+        SessionId::from(plan.agent_id.as_str()),
+        "the run targets the child session"
+    );
+    assert_eq!(sent.prompt.text, "say hi");
+    assert_eq!(sent.agent_options.agent_id.as_str(), plan.agent_id.as_str());
+    assert_eq!(
+        sent.agent_options
+            .parent_agent_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some(caller.agent_id.as_str())
+    );
+    assert_eq!(sent.agent_options.agent_name, plan.definition_name);
+    assert_eq!(
+        sent.agent_options.agent_type, "reviewer",
+        "the requested agent type is carried as-is"
+    );
+    assert_eq!(sent.agent_options.system_prompt, plan.system_prompt);
+    assert_eq!(sent.agent_options.tool_policy, plan.tool_policy);
+    assert_eq!(sent.agent_options.model, plan.model);
+    assert_eq!(sent.agent_options.source, "subagent");
+    assert!(sent.agent_options.extras.is_empty());
+    assert_eq!(sent.steer, None);
+    assert_eq!(sent.interactive, None);
+}
+
+#[tokio::test]
+async fn a_second_dispatch_with_different_agent_options_is_an_options_conflict() {
+    let harness = Harness::new();
+    let first = harness
+        .dispatch_sync(input("say hi"), caller())
+        .await
+        .expect("the first dispatch completes");
+    assert!(matches!(first, DispatchResult::Sync(_)));
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+
+    // 生产链路里每次派发都会新铸 `agent_id`，因此“同一身份、不同选项”只能由本用例手工
+    // 复用计划来构造：真正的第二次派发会先在会话创建处撞上 `AlreadyExists`。保留这个场景是
+    // 为了钉住执行层对运行时选项冲突的映射，不代表派发层会这样调用。
+    //
+    // 同一身份、同一份选项：实例复用检查通过，可以再次受理。
+    harness
+        .execute(plan.clone())
+        .await
+        .expect("identical options reuse the instance");
+
+    // 只改一个字段：身份不变，选项逐字段比较在这里失败。
+    let mut changed = plan.clone();
+    changed.system_prompt = "You review changes twice.".to_owned();
+    assert_eq!(
+        changed.agent_id, plan.agent_id,
+        "the conflicting run keeps the same subagent identity"
+    );
+    assert_ne!(changed.system_prompt, plan.system_prompt);
+    assert_eq!(changed.definition_name, plan.definition_name);
+    assert_eq!(changed.model, plan.model);
+    assert_eq!(changed.tool_policy, plan.tool_policy);
+    assert_eq!(changed.input, plan.input);
+
+    let error = harness
+        .execute(changed)
+        .await
+        .expect_err("a different option set conflicts with the first run");
+    assert_eq!(error.code(), "runtime");
+    assert!(
+        matches!(error, AgentCoordinationError::Runtime { .. }),
+        "the runtime error family carries the upstream code"
+    );
+    assert!(
+        error.to_string().contains("agent.runtime.options_conflict"),
+        "the upstream code is preserved in the detail: {error}"
+    );
+
+    // 三次执行各建一次子会话：冲突由运行时判定，不发生在会话创建之前。
+    assert_eq!(harness.session.created_sessions().len(), 3);
+    assert_eq!(
+        harness.runtime.requests().len(),
+        2,
+        "the conflicting submission is never accepted"
+    );
+}
+
+#[tokio::test]
+async fn a_run_cancelled_before_start_is_reported_as_cancelled() {
+    let harness = Harness::new();
+    harness.runtime.script_cancelled_before_start();
+
+    let error = harness
+        .dispatch_sync(input("say hi"), caller())
+        .await
+        .expect_err("a cancelled run is not a success");
+    assert_eq!(error, AgentCoordinationError::Cancelled);
+    assert_eq!(error.code(), "cancelled");
+}
+
+#[tokio::test]
+async fn a_submission_skipped_by_a_closing_runtime_is_reported_as_cancelled() {
+    let harness = Harness::new();
+    harness
+        .runtime
+        .script_not_processed(NotProcessedReason::Closing);
+
+    let error = harness
+        .dispatch_sync(input("say hi"), caller())
+        .await
+        .expect_err("a closing runtime does not start the input");
+    assert_eq!(error, AgentCoordinationError::Cancelled);
+}
+
+#[tokio::test]
+async fn a_failed_run_outcome_is_a_runtime_error_that_mentions_the_loop_failure() {
+    let harness = Harness::new();
+    harness.runtime.script_run_outcome(
+        LoopOutcome::Failed,
+        Some(""),
+        vec![LoopError {
+            turn_id: None,
+            phase: ErrorPhase::ModelRequest,
+            reason: LoopErrorReason::HandlerFailed,
+            message: "the model request failed".to_owned(),
+            retryable: false,
+        }],
+        default_usage(),
+    );
+
+    let error = harness
+        .dispatch_sync(input("say hi"), caller())
+        .await
+        .expect_err("a failed run is not a success");
+    let AgentCoordinationError::Runtime { detail } = error else {
+        panic!("a failed run maps to the runtime family");
+    };
+    assert_eq!(
+        detail,
+        "ModelRequest/HandlerFailed: the model request failed"
+    );
+}
+
+#[tokio::test]
+async fn an_existing_child_session_is_an_internal_error_not_a_missing_agent() {
+    let harness = Harness::new();
+    harness.session.script_already_exists();
+
+    let error = harness
+        .dispatch_sync(input("say hi"), caller())
+        .await
+        .expect_err("a retried dispatch identity is a bug");
+    assert_eq!(
+        error,
+        AgentCoordinationError::Internal {
+            detail: "session already exists".to_owned(),
+        }
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_or_absent_permission_mode_falls_back_to_the_session_default() {
+    let harness = Harness::new();
+
+    // 目录只能表达六个合法定义变体，未知名称只能经由定义形状直接构造；这里检查执行层
+    // 不拿未知名称去猜一个模式。
+    harness
+        .dispatch_resolved(
+            resolved_with_permission(Some("not_a_mode")),
+            input("one"),
+            caller(),
+        )
+        .await
+        .expect("an unknown mode still dispatches");
+    assert_eq!(
+        harness
+            .session
+            .created_sessions()
+            .last()
+            .and_then(|params| params.permission_mode),
+        None
+    );
+
+    // 未声明同样不提交：回退会话默认模式，具体取哪个由会话/宿主决定。
+    harness
+        .dispatch_resolved(resolved_with_permission(None), input("one"), caller())
+        .await
+        .expect("a missing mode still dispatches");
+    assert_eq!(
+        harness
+            .session
+            .created_sessions()
+            .last()
+            .and_then(|params| params.permission_mode),
+        None
+    );
+}
+
+#[tokio::test]
+async fn every_definition_permission_mode_survives_the_definition_layer() {
+    // 定义层把定义里的 camelCase 变体翻译成 `snake_case` 名称，执行层再把它翻译成会话
+    // 契约的 `PermissionMode`；两段映射必须成对演进。手写 `ResolvedDefinition` 会跳过第一
+    // 段，因此这里走真实目录：任一名称被改坏都会在会话参数上暴露为 `None`。
+    let table = [
+        (
+            "default-mode",
+            AgentPermissionMode::Default,
+            PermissionMode::Default,
+        ),
+        ("plan-mode", AgentPermissionMode::Plan, PermissionMode::Plan),
+        (
+            "accept-edits",
+            AgentPermissionMode::AcceptEdits,
+            PermissionMode::AcceptEdits,
+        ),
+        (
+            "dont-ask",
+            AgentPermissionMode::DontAsk,
+            PermissionMode::DontAsk,
+        ),
+        (
+            "bypass-permissions",
+            AgentPermissionMode::BypassPermissions,
+            PermissionMode::BypassPermissions,
+        ),
+        ("auto-mode", AgentPermissionMode::Auto, PermissionMode::Auto),
+    ];
+    let definitions = table
+        .iter()
+        .map(|(name, mode, _)| definition_with_permission(name, *mode))
+        .collect();
+    let harness = Harness::with_definitions(definitions);
+
+    for (name, _, expected) in table {
+        harness
+            .dispatch_sync(input_for(Some(name), "one"), caller())
+            .await
+            .expect("the catalogue definition resolves and runs");
+        assert_eq!(
+            harness
+                .session
+                .created_sessions()
+                .last()
+                .and_then(|params| params.permission_mode),
+            Some(expected),
+            "{name} keeps its permission mode through both mappings"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unrequested_agent_type_falls_back_to_general_purpose_in_the_run_options() {
+    let harness = Harness::new();
+
+    // 计划里的定义名来自解析结果，请求本身没有声明类型：运行选项里 `agent_name` 用定义
+    // 名，`agent_type` 用通用兜底，两者不混。
+    let result = harness
+        .dispatch_resolved(
+            resolved_with_permission(None),
+            input_for(None, "one"),
+            caller(),
+        )
+        .await
+        .expect("the general-purpose request runs");
+    assert!(matches!(result, DispatchResult::Sync(_)));
+
+    let requests = harness.runtime.requests();
+    let sent = requests.last().expect("one submission");
+    assert_eq!(sent.agent_options.agent_name, "reviewer");
+    assert_eq!(sent.agent_options.agent_type, "general-purpose");
+}
+
+#[tokio::test]
+async fn background_degrades_to_sync_when_the_task_runtime_is_disabled() {
+    // 派发层按“宿主声明后台可用”产出 Background 计划；执行层发现端口不可用，于是降级同步。
+    let harness = Harness::with_background(FakeTaskRuntime::disabled());
+    let result = harness
+        .dispatch_background(background_input(), caller())
+        .await
+        .expect("the degraded run completes synchronously");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    assert_eq!(
+        plan.form,
+        SubagentForm::Background,
+        "the dispatcher did choose the background form"
+    );
+
+    let DispatchResult::Sync(sync) = result else {
+        panic!("a disabled task runtime degrades the dispatch to sync");
+    };
+    assert_eq!(sync.actual_form, SubagentForm::Sync);
+    assert_eq!(sync.agent_id, plan.agent_id);
+    assert_eq!(sync.content.as_deref(), Some("done"));
+    assert_eq!(harness.tasks.register_count(), 0, "no task was registered");
+    assert_eq!(
+        harness.tasks.register_attempts(),
+        0,
+        "the degradation never asks the task runtime to register"
+    );
+    assert_eq!(
+        harness.session.created_sessions().len(),
+        1,
+        "the degraded path creates the child session exactly once"
+    );
+    assert_eq!(
+        harness.runtime.wait_calls(),
+        1,
+        "the degraded path blocks until the terminal state"
+    );
+}
+
+#[tokio::test]
+async fn background_registers_a_task_and_returns_without_waiting() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let caller = caller();
+    let result = harness
+        .dispatch_background(background_input(), caller.clone())
+        .await
+        .expect("the task runtime accepts the registration");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    assert_eq!(plan.form, SubagentForm::Background);
+
+    let DispatchResult::Background(background) = result else {
+        panic!("an available task runtime returns the background variant");
+    };
+    assert_eq!(background.agent_id, plan.agent_id);
+    assert_eq!(background.task_id.as_str(), "task-1");
+    assert_eq!(background.output_path, PathBuf::from("task-1.out"));
+    assert_eq!(background.description, "review");
+    assert_eq!(background.task_prompt, "say hi");
+    assert_eq!(background.result_owner, ResultOwner::Parent);
+
+    // 一次登记 + 一次推进：任务归到父会话，拥有者是本次派发的子代理——
+    // 在后台形态里它就是刚建好的子会话，所以沿用计划里的标识（对照继承型：那边取分叉会话）。
+    let registrations = harness.tasks.registrations();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(registrations[0].kind, TaskKind::LocalAgent);
+    assert_eq!(registrations[0].description, "review");
+    assert_eq!(registrations[0].root_session_id, caller.session_id);
+    assert_eq!(
+        registrations[0].owner_session_id,
+        SessionId::from(plan.agent_id.as_str())
+    );
+    assert_eq!(
+        registrations[0].parent_session_id,
+        Some(caller.session_id.clone())
+    );
+    assert_eq!(harness.tasks.mark_running_count(), 1);
+
+    // 后台在受理后立即返回：不等待提交终态。
+    assert_eq!(
+        harness.runtime.wait_calls(),
+        0,
+        "background never waits for the submission"
+    );
+
+    // 输出引用只问一次，且问的是刚登记出来的那个任务句柄。
+    let output_calls = harness.tasks.output_calls();
+    assert_eq!(output_calls.len(), 1);
+    assert_eq!(output_calls[0].task_id.as_str(), "task-1");
+
+    // 子会话与同步形态同参数；运行选项显式声明非交互。
+    let created = harness.session.created_sessions();
+    assert_eq!(created.len(), 1);
+    assert_eq!(
+        created[0].session_id,
+        Some(SessionId::from(plan.agent_id.as_str()))
+    );
+    let requests = harness.runtime.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].session_id,
+        SessionId::from(plan.agent_id.as_str())
+    );
+    assert_eq!(requests[0].interactive, Some(false));
+    assert_eq!(requests[0].steer, None);
+    assert_eq!(requests[0].prompt.text, "say hi");
+}
+
+#[tokio::test]
+async fn a_background_run_that_fails_to_start_settles_the_task_as_failed() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.runtime.fail_run(AgentError::WorkerFaulted);
+
+    let error = harness
+        .dispatch_background(background_input(), caller())
+        .await
+        .expect_err("an unstartable run is a failure");
+    assert_eq!(error.code(), "runtime");
+    assert!(
+        error.to_string().contains("agent.runtime.worker_faulted"),
+        "the upstream code is preserved in the detail: {error}"
+    );
+
+    // 已登记的任务不能悬着：起步失败按 `Failed` 结算一次，摘要固定。
+    let finishes = harness.tasks.finishes();
+    assert_eq!(finishes.len(), 1, "the registered task is settled once");
+    assert_eq!(finishes[0].0.task_id.as_str(), "task-1");
+    assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
+    assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
+    assert!(finishes[0].1.usage.is_none());
+    assert_eq!(harness.tasks.register_count(), 1);
+}
+
+#[tokio::test]
+async fn a_registration_refused_after_the_availability_check_is_a_task_failure() {
+    // 端口先报可用、登记时才反悔：降级会重走建会话并撞成 AlreadyExists，因此必须按真实失败报出。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.tasks.script_register_unavailable();
+
+    let error = harness
+        .dispatch_background(background_input(), caller())
+        .await
+        .expect_err("a refused registration is not a success");
+    assert_eq!(
+        error,
+        AgentCoordinationError::Task {
+            detail: "the task runtime refused a registration it had reported as available"
+                .to_owned(),
+        }
+    );
+    assert_eq!(error.code(), "task");
+
+    // 恰好一次登记尝试：没有重试，也没有回退同步。
+    assert_eq!(harness.tasks.register_attempts(), 1);
+    assert_eq!(harness.tasks.register_count(), 0);
+    // 没有第二次建会话——降级路径会再建一次，这里必须是 1 次。
+    assert_eq!(harness.session.created_sessions().len(), 1);
+    assert_eq!(
+        harness.runtime.wait_calls(),
+        0,
+        "the refusal is not a degraded sync run"
+    );
+    assert!(
+        harness.runtime.requests().is_empty(),
+        "no run is submitted for a task that was never registered"
+    );
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "there is no task handle to settle"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_output_reference_settles_the_registered_task_as_failed() {
+    // 登记之后端口才在 output_ref 上反悔：同样按真实失败报出（裁决 39），不降级、不重试。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.tasks.script_output_ref_unavailable();
+
+    let error = harness
+        .dispatch_background(background_input(), caller())
+        .await
+        .expect_err("a refused output reference is not a success");
+    assert_eq!(
+        error,
+        AgentCoordinationError::Task {
+            detail: "the task runtime reported itself unavailable after the task was registered"
+                .to_owned(),
+        }
+    );
+    assert_eq!(harness.tasks.register_count(), 1);
+
+    // 已登记的任务按起步失败结算，不会停在 Running。
+    let finishes = harness.tasks.finishes();
+    assert_eq!(finishes.len(), 1);
+    assert_eq!(finishes[0].1.status, TaskTerminalStatus::Failed);
+    assert_eq!(finishes[0].1.summary.as_deref(), Some("start failed"));
+    assert_eq!(harness.tasks.output_calls().len(), 1);
+    assert!(
+        harness.runtime.requests().is_empty(),
+        "the run is never submitted"
+    );
+    assert_eq!(harness.runtime.wait_calls(), 0);
+}
+
+#[tokio::test]
+async fn inherited_dispatch_is_refused_before_forking_a_session() {
+    // 分叉服务缺席：拒绝发生在任何会话动作之前。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let error = harness
+        .dispatch_inherited(inherit_input(), caller(), None)
+        .await
+        .expect_err("inheritance needs the fork service");
+    assert_eq!(error, AgentCoordinationError::BackgroundUnavailable);
+    assert!(
+        harness.fork.calls().is_empty(),
+        "the fork service is never asked"
+    );
+    assert!(harness.session.created_sessions().is_empty());
+    assert_eq!(harness.tasks.register_count(), 0);
+
+    // 任务运行时不可用同样在分叉之前拒绝：哪怕分叉服务在场，也不产生孤儿会话。
+    let harness = Harness::with_background(FakeTaskRuntime::disabled());
+    let error = harness
+        .dispatch_inherited(inherit_input(), caller(), Some(harness.fork_service()))
+        .await
+        .expect_err("inheritance needs the task runtime");
+    assert_eq!(error, AgentCoordinationError::BackgroundUnavailable);
+    assert!(
+        harness.fork.calls().is_empty(),
+        "the fork service is still never asked"
+    );
+    assert_eq!(harness.tasks.register_count(), 0);
+}
+
+#[tokio::test]
+async fn inherited_dispatch_reports_the_fork_stub_error_without_falling_back() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.fork.script_not_implemented();
+
+    let error = harness
+        .dispatch_inherited(inherit_input(), caller(), Some(harness.fork_service()))
+        .await
+        .expect_err("a fork failure is not a success");
+    let AgentCoordinationError::Internal { detail } = error else {
+        panic!("a fork persistence failure is a real failure, not a capability gap");
+    };
+    assert!(
+        detail.contains("session forking is not implemented"),
+        "the upstream reason is preserved in the detail: {detail}"
+    );
+    assert_eq!(
+        harness.fork.calls(),
+        vec![caller().session_id],
+        "the caller's session is the fork source"
+    );
+    assert!(
+        harness.session.created_sessions().is_empty(),
+        "no regular session is created"
+    );
+    assert_eq!(harness.tasks.register_count(), 0, "no task is registered");
+}
+
+#[tokio::test]
+async fn a_registration_refused_after_the_fork_is_a_task_failure_that_names_the_orphan() {
+    // 分叉能力在场，登记却反悔：不回退同步（分叉已经发生），按真实失败报出，并明说孤儿。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    harness.tasks.script_register_unavailable();
+
+    let error = harness
+        .dispatch_inherited(inherit_input(), caller(), Some(harness.fork_service()))
+        .await
+        .expect_err("a refused registration is not a success");
+    assert_eq!(
+        error,
+        AgentCoordinationError::Task {
+            detail: "the task runtime refused a registration it had reported as available after the session was forked; the forked child session is left behind".to_owned(),
+        }
+    );
+    assert_eq!(error.code(), "task");
+
+    // 分叉先发生，登记只尝试一次；没有普通会话，也没有提交运行。
+    assert_eq!(
+        harness.fork.calls(),
+        vec![caller().session_id],
+        "the fork happened before the refusal"
+    );
+    assert_eq!(harness.tasks.register_attempts(), 1);
+    assert_eq!(harness.tasks.register_count(), 0);
+    assert!(
+        harness.session.created_sessions().is_empty(),
+        "the inherited form never creates a regular session"
+    );
+    assert!(harness.runtime.requests().is_empty());
+    assert_eq!(harness.runtime.wait_calls(), 0);
+    assert!(harness.tasks.finishes().is_empty());
+}
+
+#[tokio::test]
+async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let caller = caller();
+    let result = harness
+        .dispatch_inherited(
+            inherit_input(),
+            caller.clone(),
+            Some(harness.fork_service()),
+        )
+        .await
+        .expect("the stub fork succeeds");
+    let plan = harness.last_plan().expect("a dispatch produces a plan");
+    assert_eq!(plan.form, SubagentForm::InheritFork);
+
+    let DispatchResult::Inherited(inherited) = result else {
+        panic!("an inherited dispatch returns the inherited variant");
+    };
+    assert_eq!(inherited.agent_id, AgentId::from("forked-session"));
+    assert_eq!(inherited.task_id.as_str(), "task-1");
+    assert_eq!(
+        inherited.workspace_path, None,
+        "worktree isolation is out of scope for this form"
+    );
+    assert_eq!(inherited.workspace_branch, None);
+
+    // 没有普通会话：子会话由分叉服务建立。
+    assert!(harness.session.created_sessions().is_empty());
+    assert_eq!(harness.fork.calls(), vec![caller.session_id.clone()]);
+
+    // 运行落在分叉出来的会话上，身份取新会话标识，父代理仍是调用方。
+    let requests = harness.runtime.requests();
+    assert_eq!(requests.len(), 1);
+    let sent = &requests[0];
+    assert_eq!(sent.session_id, SessionId::from("forked-session"));
+    assert_eq!(sent.agent_options.agent_id.as_str(), "forked-session");
+    assert_eq!(
+        sent.agent_options
+            .parent_agent_id
+            .as_ref()
+            .map(|id| id.as_str()),
+        Some(caller.agent_id.as_str())
+    );
+    assert_eq!(sent.agent_options.agent_name, plan.definition_name);
+    assert_eq!(sent.interactive, Some(false));
+    assert_eq!(sent.prompt.text, "say hi");
+    assert_eq!(
+        harness.runtime.wait_calls(),
+        0,
+        "inherited runs never wait for the submission"
+    );
+
+    // 任务登记与后台形态同形，唯一差别是拥有者取分叉出来的子会话（裁决 40）：
+    // 登记表不能指向一个从未存在过的会话。
+    let registrations = harness.tasks.registrations();
+    assert_eq!(registrations.len(), 1);
+    assert_eq!(
+        registrations[0].owner_session_id,
+        SessionId::from("forked-session")
+    );
+    assert_eq!(
+        registrations[0].root_session_id, caller.session_id,
+        "the root session stays the user-facing parent session"
+    );
+    assert_eq!(
+        registrations[0].parent_session_id,
+        Some(caller.session_id.clone())
+    );
+    assert_ne!(
+        registrations[0].owner_session_id,
+        SessionId::from(plan.agent_id.as_str()),
+        "the planned agent id is never a session in the inherited form"
+    );
+    assert_eq!(harness.tasks.mark_running_count(), 1);
+}
+
+#[tokio::test]
+async fn an_inherited_dispatch_records_the_submission_it_was_accepted_with() {
+    // 继承型在受理后立即返回，但提交标识必须已经落进台账：列表/查询与续命都靠它对齐运行时里
+    // 的这次提交（契约的 `SubagentTask::submission_id`）。
+    let harness = Harness::with_background(FakeTaskRuntime::available());
+    let subagent = harness.coordinator();
+    let DispatchResult::Inherited(inherited) = subagent
+        .dispatch(inherit_input(), caller())
+        .await
+        .expect("the stub fork succeeds")
+    else {
+        panic!("an inherited dispatch returns the inherited variant");
+    };
+
+    let listed = harness
+        .results()
+        .list(&caller().session_id)
+        .await
+        .expect("a list of the parent session");
+    assert_eq!(listed.len(), 1);
+    // 记录按**计划里的**子代理标识索引；继承型的分叉会话标识只出现在结果载荷里（裁决 40）。
+    assert_ne!(
+        listed[0].agent_id, inherited.agent_id,
+        "the planned agent id is not the forked session id"
+    );
+    let submission_id = listed[0]
+        .submission_id
+        .as_deref()
+        .expect("the accepted submission is recorded in the ledger");
+    assert!(
+        !submission_id.is_empty(),
+        "the recorded submission id is not empty"
+    );
+}

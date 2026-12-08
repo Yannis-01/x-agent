@@ -47,6 +47,7 @@ pub(crate) type ModelSettingsRefresh = dyn Fn(ModelRouteScope) -> std::pin::Pin<
     + Sync;
 
 /// 已校验的请求身份。启动器使用进程级授权，设备请求仍按数据所有者限制访问。
+#[derive(Clone)]
 pub(crate) enum RequestIdentity {
     Launcher,
     Device { owner_id: String, device_id: String },
@@ -88,6 +89,7 @@ pub struct ServerState {
     turn_context: Option<Arc<crate::turn_runner::TurnContextService>>,
     pub auth_token: Option<String>,
     pub(crate) devices: Option<DeviceCredentials>,
+    pub(crate) resident_device_id: Option<Arc<str>>,
     /// 配置后，Session 和 Turn 接纳会同步写入 SQLite。
     pub storage: Option<SqliteStore>,
     verified_events: Option<Arc<crate::events::EventReadService>>,
@@ -121,6 +123,11 @@ pub struct ServerState {
         Option<Arc<skill_command_contracts::SlashCommandRegistryService>>,
     pub(crate) managed_skills: Option<Arc<skill_command_contracts::SkillCatalogService>>,
     pub(crate) managed_commands: Option<Arc<skill_command_contracts::CommandCatalogService>>,
+    /// MCP 服务。未装配时 MCP 接口统一返回不可用。
+    managed_mcp: Option<Arc<mcp_contracts::McpService>>,
+    /// 子代理定义目录。只用于回答“有哪些子代理及其定义”；派发与执行不经过它。
+    pub(crate) managed_subagents:
+        Option<Arc<subagent_management_contracts::SubagentCatalogService>>,
     /// 上下文附件服务。上下文注入把可用资产清单登记为它的静态附件段。
     pub(crate) context_attachments:
         Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>,
@@ -134,6 +141,10 @@ pub struct ServerState {
     pub(crate) active_custom_models: Option<Arc<codeagent_plugin_model_custom::CustomModels>>,
     pub(crate) model_settings_loader: Option<Arc<ModelSettingsLoader>>,
     pub(crate) model_settings_refresh: Option<Arc<ModelSettingsRefresh>>,
+    pub(crate) desktop_install_bin: Option<std::path::PathBuf>,
+    pub(crate) global_settings: Option<
+        cordis_rs::ServiceRef<codeagent_plugin_configuration_and_feature_flags::UserGlobalSettings>,
+    >,
     pub(crate) model_provider_management:
         Option<Arc<crate::model_provider_http::ProviderManagement>>,
     model_selector: Option<Arc<ModelSelector>>,
@@ -144,6 +155,8 @@ pub struct ServerState {
         Option<cordis_rs::ServiceRef<codeagent_plugin_model_selection::TranscriptModelStore>>,
     session_service: Option<Arc<context_management_contracts::session::service::SessionService>>,
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
+    /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
+    pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
 }
 
 impl ServerState {
@@ -157,6 +170,7 @@ impl ServerState {
             turn_context: None,
             auth_token: None,
             devices: None,
+            resident_device_id: None,
             storage: None,
             verified_events: None,
             turn_lifecycle: None,
@@ -182,6 +196,8 @@ impl ServerState {
             managed_slash_commands: None,
             managed_skills: None,
             managed_commands: None,
+            managed_mcp: None,
+            managed_subagents: None,
             context_attachments: None,
             reapprovals: Default::default(),
             transients: Default::default(),
@@ -193,12 +209,15 @@ impl ServerState {
             active_custom_models: None,
             model_settings_loader: None,
             model_settings_refresh: None,
+            desktop_install_bin: None,
+            global_settings: None,
             model_provider_management: None,
             model_selector: None,
             ask_user_question: None,
             transcript_session_models: None,
             session_service: None,
             maintenance_dispatch: None,
+            task_jobs: None,
         }
     }
 
@@ -250,6 +269,22 @@ impl ServerState {
         self.managed_commands = Some(service);
     }
 
+    pub(crate) fn bind_mcp(&mut self, service: Arc<mcp_contracts::McpService>) {
+        self.managed_mcp = Some(service);
+    }
+
+    /// MCP 服务；没有装配时返回 `None`。
+    pub(crate) fn managed_mcp(&self) -> Option<&Arc<mcp_contracts::McpService>> {
+        self.managed_mcp.as_ref()
+    }
+
+    pub(crate) fn bind_subagents(
+        &mut self,
+        service: Arc<subagent_management_contracts::SubagentCatalogService>,
+    ) {
+        self.managed_subagents = Some(service);
+    }
+
     pub(crate) fn bind_context_attachments(
         &mut self,
         service: Arc<context_management_contracts::context::service::ContextAttachmentsService>,
@@ -268,6 +303,23 @@ impl ServerState {
         &self,
     ) -> Option<&Arc<context_management_contracts::session::service::SessionService>> {
         self.session_service.as_ref()
+    }
+
+    pub(crate) fn bind_task_jobs(
+        &mut self,
+        service: Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>,
+    ) {
+        self.task_jobs = Some(service);
+    }
+
+    /// 任务注册表。只读恢复下插件已退役，统一返回不可用。
+    pub(crate) fn task_jobs(
+        &self,
+    ) -> Option<&Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>> {
+        if matches!(self.policy, PolicyBinding::Unavailable) {
+            return None;
+        }
+        self.task_jobs.as_ref()
     }
 
     pub(crate) fn bind_turn_admission(&mut self, service: Arc<SqliteTurnAdmissionService>) {
@@ -774,6 +826,21 @@ impl ServerState {
             owner_id: principal.owner_id,
             device_id: principal.device_id,
         })
+    }
+
+    pub(crate) fn is_native_resident_client(
+        &self,
+        identity: &RequestIdentity,
+        headers: &HeaderMap,
+    ) -> bool {
+        matches!(
+            identity,
+            RequestIdentity::Device { device_id, .. }
+                if self.resident_device_id.as_deref() == Some(device_id.as_str())
+        ) && !headers.contains_key(axum::http::header::ORIGIN)
+            && !headers
+                .keys()
+                .any(|name| name.as_str().starts_with("sec-fetch-"))
     }
 }
 

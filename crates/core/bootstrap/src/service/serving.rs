@@ -15,14 +15,16 @@ use super::{
     model_credentials, operator_maintenance, plugin_admin_runtime, plugin_emergency,
     plugin_supervision, report_status, runtime_maintenance,
     scheduler_plugin::{DrainError, LaunchScheduler, SchedulerPlugin, SchedulerService},
-    scoped_operator_token, shutdown, snapshot_worker, stop_control, ui, wait_for_shutdown,
+    scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
 };
 use crate::model_provider_http::ProviderManagement;
-use crate::{ServerState, router_with_transport};
+use crate::{ServerState, VerifiedWorkerProvider, router_with_transport};
 use axum::Extension;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{KernelModelProvider, KernelTextGateway};
-use codeagent_plugin_cac_llm::{CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin};
+use codeagent_plugin_cac_llm::{
+    CacLlmPlugin, CatalogConfig, CatalogPlugin, LlmRuntimePlugin, model_catalog,
+};
 use codeagent_plugin_cac_llm::{HttpsCodecRegistry, HttpsModelGateway};
 use codeagent_plugin_configuration_and_feature_flags::settings::{
     SettingsPaths, storage::FileTarget,
@@ -35,7 +37,7 @@ use codeagent_plugin_model_selection::{
     ModelSelectionPlugin, SelectionConfig, TranscriptModelStore,
 };
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
-use core_contracts::ModelRef;
+use core_contracts::{ModelAdapter, ModelProviderInfo, ModelRef};
 use core_runtime_services::llm::LlmRuntimeService;
 use model_access_contracts::{ModelSelectionError, services::LlmRuntime};
 use model_providers_contracts::model_defaults::SettingsModelGateway;
@@ -414,6 +416,7 @@ impl LocalService {
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
+            &self.data_dir,
         )
         .await?;
         let gateway = self.bind_tool_gateway(gateway).await?;
@@ -452,10 +455,42 @@ impl LocalService {
                 &mut self.runtime,
                 tool_runtime.as_deref(),
                 &mut self.state,
+                &self.data_dir,
             )
             .await?;
         }
         self.serve(stop, None).await
+    }
+
+    /// 为固定 Worker 发布对话运行时，供权限评估等独立模型调用使用。
+    pub async fn serve_with_worker_model<G: KernelTextGateway + 'static>(
+        mut self,
+        provider: VerifiedWorkerProvider,
+        gateway: G,
+        stop: impl Future<Output = ()> + Send + 'static,
+    ) -> io::Result<()> {
+        if self.maintenance {
+            return self.serve(stop, None).await;
+        }
+        self.require_no_wasi_routes()?;
+        let model = provider.model_ref();
+        let info = ModelProviderInfo {
+            id: model.provider_id.clone(),
+            name: model.provider_id.clone(),
+            models: vec![model.model_id.clone()],
+            default_model: model.model_id.clone(),
+        };
+        let adapter: Arc<dyn ModelAdapter> = Arc::new(provider.clone());
+        let catalog = model_catalog(model.clone(), vec![info], [(model, adapter)].into());
+        if let Err(error) = self
+            .runtime
+            .mount_service::<_, LlmRuntimeService>(LlmRuntimePlugin::for_fixed_catalog(catalog), ())
+            .await
+        {
+            self.abort_startup(ReasonCode::RuntimeUnavailable).await;
+            return Err(error);
+        }
+        self.serve_with_model(provider, gateway, stop).await
     }
 
     /// 运行本机服务及注入的模型。调度器从已持久化的执行槽取任务。
@@ -490,6 +525,7 @@ impl LocalService {
         self.serve_with_model_inner(
             provider,
             codeagent_plugin_model_providers::ModelProviderService::is_active,
+            None,
             gateway,
             stop,
         )
@@ -500,6 +536,7 @@ impl LocalService {
         mut self,
         provider: P,
         is_provider_active: fn(&P) -> bool,
+        model_route: Option<model_access_contracts::services::ModelProviderService>,
         gateway: G,
         stop: impl Future<Output = ()> + Send + 'static,
     ) -> io::Result<()>
@@ -520,6 +557,7 @@ impl LocalService {
             &mut self.runtime,
             tool_runtime.as_deref(),
             &mut self.state,
+            &self.data_dir,
         )
         .await?;
         self.serve(
@@ -527,7 +565,8 @@ impl LocalService {
             Some(Box::new(move |state, signal| {
                 Box::pin(async move {
                     let mut scheduler = crate::scheduler::TurnScheduler::new(provider, gateway)
-                        .with_provider_readiness(is_provider_active);
+                        .with_provider_readiness(is_provider_active)
+                        .with_model_route(model_route);
                     if let Some(key) = checkpoint_key {
                         scheduler = scheduler.with_checkpoint_key(&key);
                     }
@@ -1022,11 +1061,11 @@ impl LocalService {
         });
         let mut app = build_router(
             RouterContext {
+                resident: self.state.resident_device_id.is_some(),
                 state: self.state,
                 transport: self.transport,
                 release_routes,
                 sdk_ready,
-                resident: self.resident_sdk,
                 plugin_http: self.http.clone(),
                 edge: self
                     .runtime
@@ -1283,7 +1322,6 @@ fn build_router(
         .merge(operator_maintenance::routes())
         .merge(credential_revocation_routes)
         .merge(plugin_emergency_routes)
-        .merge(ui::router())
         .merge(hot_profile::routes())
         .merge(model_credential_routes);
     let app = plugin_http

@@ -1,8 +1,17 @@
-//! 权限插件对外发布的共享契约：按会话切换和查询权限模式的端口与服务槽。
+//! 权限与审批插件对外发布的共享契约：权限通知事件、按会话切换和查询权限模式的端口，
+//! 以及按会话统计待审批请求数量的查询端口与服务槽。
 //!
-//! 权限插件实现端口并发布 [`SessionPermissionModeSwitchService`] 和
-//! [`SessionPermissionModeQueryService`]；其他插件只依赖本 crate，经 Cordis 服务引用调用，
-//! 不依赖权限插件的实现。
+//! 权限插件实现模式端口并发布 [`SessionPermissionModeSwitchService`] 和
+//! [`SessionPermissionModeQueryService`]；审批插件实现 [`CountPendingPermissionAsks`]
+//! 并发布 [`PendingPermissionAsksService`]。其他插件只依赖本 crate，经 Cordis 服务引用调用，
+//! 不依赖权限或审批插件的实现。
+
+pub mod events;
+pub mod pending_asks;
+
+pub use pending_asks::{
+    CountPendingPermissionAsks, PendingAsksError, PendingPermissionAsksService,
+};
 
 use cordis_plugin_sdk::Service;
 use std::{future::Future, pin::Pin, sync::Arc};

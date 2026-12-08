@@ -38,6 +38,15 @@ fn headless_options_use_session_and_run_fields() {
     assert!(options.extras.is_empty());
 }
 
+/// 一次性的 CLI 运行按非交互式声明，随运行请求交给运行时。
+#[test]
+fn headless_submission_is_declared_non_interactive() {
+    let submission = submission(&request(), "session".into());
+    assert_eq!(submission.interactive, Some(false));
+    assert_eq!(submission.session_id.as_str(), "session");
+    assert_eq!(submission.prompt.text, "hello");
+}
+
 /// SDV for a print request without a permission mode.
 /// # Brief
 /// No permissionMode is forwarded with the session creation parameters.

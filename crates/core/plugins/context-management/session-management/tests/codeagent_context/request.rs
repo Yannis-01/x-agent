@@ -1,6 +1,84 @@
 use super::*;
 
 #[tokio::test]
+async fn request_context_collects_the_assembly_phase_before_static_sections() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    let seen = Arc::new(Mutex::new(None));
+    let setup_seen = Arc::clone(&seen);
+    let (_runtime, _root, context) = mounted_with_setup(
+        fake.clone(),
+        FakePrompt::new("SYS"),
+        move |root| async move {
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(1, 1, 1, 200_000)),
+                )
+                .await
+                .unwrap();
+            root.plugin(StaticAndAssembledPlugin, setup_seen)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    let request = handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+
+    // 顺序：组装期收集 → 静态段 → 会话消息；组装期收集同样不写会话。
+    assert_eq!(request.messages.len(), 3);
+    assert_adapter_attachment_message(&request.messages[0], "assembled");
+    assert_adapter_attachment_message(&request.messages[1], "static");
+    assert_adapter_text_message(&request.messages[2], MessageRole::User, "t");
+    assert_eq!(fake.messages_snapshot().len(), 1);
+    // 组装期载荷带上窗口、输入与输出上限。
+    assert_eq!(*seen.lock().unwrap(), Some((200_000, 200_000, 0)));
+}
+
+#[tokio::test]
+async fn assembly_phase_limits_come_from_the_model_service_not_the_meter() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    let seen = Arc::new(Mutex::new(None));
+    let setup_seen = Arc::clone(&seen);
+    let (_runtime, _root, context) = mounted_with_setup(
+        fake.clone(),
+        FakePrompt::new("SYS"),
+        move |root| async move {
+            // 计量服务给的窗口是兜底值，模型服务声明的窗口必须优先。
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(1, 1, 1, 200_000)),
+                )
+                .await
+                .unwrap();
+            support::window_model::mount_window_model_with_output(&root, 123_456, 4_096).await;
+            root.plugin(StaticAndAssembledPlugin, setup_seen)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    handle
+        .get_request_context(&s, None, model(), query_source())
+        .await
+        .unwrap();
+
+    // 窗口与输出上限取自模型服务的 `model_context_window`，输入上限未声明时跟随窗口。
+    assert_eq!(*seen.lock().unwrap(), Some((123_456, 123_456, 4_096)));
+}
+
+#[tokio::test]
 async fn get_request_context_on_unknown_session_returns_session_not_found() {
     let (_runtime, _root, context) = mounted(Arc::new(support::FakeSession::new())).await;
     let ghost = SessionId::from("ghost");
@@ -41,7 +119,7 @@ async fn get_request_context_assembles_prompt_messages_and_tools() {
 async fn request_context_prepends_static_attachments_without_persisting_them() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![msg("m1", MessageRole::User)]);
-    let (_runtime, root, context) =
+    let (_runtime, _root, context) =
         mounted_with_setup(fake.clone(), FakePrompt::new("SYS"), |root| async move {
             root.plugin(StaticAttachmentsPlugin, ()).await.unwrap();
         })
@@ -116,7 +194,7 @@ async fn pre_context_final_appends_additional_attachments() {
         .iter()
         .zip(&session_messages)
     {
-        assert_adapter_text_message(message, original.role.clone(), "t");
+        assert_adapter_text_message(message, original.role, "t");
     }
     assert_adapter_attachment_message(&request.messages[session_messages.len()], "pre.txt");
 }
@@ -269,7 +347,7 @@ async fn attachment_with_non_string_content_is_skipped() {
 async fn get_request_context_passes_session_cwd_and_options_to_prompt() {
     let fake = Arc::new(support::FakeSession::new());
     let prompt = FakePrompt::with_cwd("SYS");
-    let (_runtime, root, context) =
+    let (_runtime, _root, context) =
         mounted_with_setup(fake.clone(), prompt.clone(), |root| async move {
             let _catalog = root
                 .plugin(
@@ -316,7 +394,7 @@ async fn get_request_context_without_tool_catalog_yields_empty_tools() {
 
 #[tokio::test]
 async fn get_request_context_uses_tool_catalog() {
-    let (_runtime, root, context) = mounted_with_setup(
+    let (_runtime, _root, context) = mounted_with_setup(
         Arc::new(support::FakeSession::new()),
         FakePrompt::new("SYS"),
         |root| async move {
@@ -382,7 +460,7 @@ async fn attachment_with_non_string_content_is_serialized_by_registry() {
     assert_eq!(request.messages.len(), original_len + 1);
     assert_eq!(
         attachment_payload(&request.messages[original_len])["serialized"],
-        42
+        42_u64
     );
 }
 
@@ -416,4 +494,81 @@ async fn string_attachment_falls_back_when_registry_declines() {
     // 注册表回报 SerializationFailed 时退回字符串兜底。
     assert_eq!(request.messages.len(), original_len + 1);
     assert_adapter_attachment_message(&request.messages[original_len], "fallback.txt");
+}
+
+#[tokio::test]
+async fn request_context_reassembles_blocks_of_one_model_reply() {
+    let fake = Arc::new(support::FakeSession::new());
+    let reply_block = |line, block| {
+        let mut message = msg(line, MessageRole::Assistant);
+        message.id = MessageId("model-reply".into());
+        message.content = vec![block];
+        message
+    };
+    let tool_call = |line, id: &str| {
+        reply_block(
+            line,
+            MessageBlock::ToolUse {
+                id: ToolUseId(id.into()),
+                name: "echo".into(),
+                input: serde_json::json!({}),
+            },
+        )
+    };
+    let tool_result = |line, id: &str| {
+        let mut message = msg(line, MessageRole::Tool);
+        message.content = vec![MessageBlock::ToolResult {
+            tool_use_id: ToolUseId(id.into()),
+            content: serde_json::json!("ok"),
+            is_error: false,
+        }];
+        message
+    };
+    fake.set_messages(vec![
+        msg("user", MessageRole::User),
+        reply_block("thinking-line", MessageBlock::Thinking("check".into())),
+        reply_block("text-line", MessageBlock::Text("checking".into())),
+        tool_call("tool-line-0", "call-0"),
+        tool_call("tool-line-1", "call-1"),
+        tool_result("result-line-0", "call-0"),
+        tool_result("result-line-1", "call-1"),
+        msg("later-assistant", MessageRole::Assistant),
+    ]);
+    let (_runtime, _root, context) = mounted(fake.clone()).await;
+    let session = SessionId::from("s");
+    let handle = context.api.create_session_context(&session).await.unwrap();
+    let request = handle
+        .get_request_context(&session, None, model(), query_source())
+        .await
+        .unwrap();
+
+    let [user, reply, result_zero, result_one, later] = request.messages.as_slice() else {
+        panic!("expected one assembled reply and two tool results");
+    };
+    assert!(matches!(user.role, Role::User));
+    assert!(matches!(reply.role, Role::Assistant));
+    assert!(matches!(
+        &reply.content,
+        MessageContent::Blocks(blocks) if matches!(
+            blocks.as_slice(),
+            [
+                ContentBlock::Thinking { .. },
+                ContentBlock::Text { .. },
+                ContentBlock::ToolUse { id: first, .. },
+                ContentBlock::ToolUse { id: second, .. },
+            ] if first == "call-0" && second == "call-1"
+        )
+    ));
+    for (result, expected) in [(result_zero, "call-0"), (result_one, "call-1")] {
+        assert!(matches!(result.role, Role::User));
+        assert!(matches!(
+            &result.content,
+            MessageContent::Blocks(blocks) if matches!(
+                blocks.as_slice(), [ContentBlock::ToolResult { tool_use_id, .. }]
+                    if tool_use_id == expected
+            )
+        ));
+    }
+    assert!(matches!(later.role, Role::Assistant));
+    assert_eq!(fake.messages_snapshot().len(), 8);
 }

@@ -7,6 +7,7 @@
 //!
 //! 时间一律是 Unix 毫秒，与会话查询接口一致。
 
+use agent_runtime_events::{AssistantMessageFailed, AssistantMessageStarted};
 use codeagent_plugin_permission::permission_evaluate::session_permission_adapters::PERMISSION_MODE_META_NAME;
 use codeagent_plugin_session_management::codeagent::session::codec;
 use codeagent_plugin_session_management::codeagent::session::queries::{
@@ -141,6 +142,53 @@ pub(crate) fn message_info(
         "providerID": "",
         "agent": "",
     }))
+}
+
+/// 模型回复开始时 `message.created` 的 `info`：助手消息的头，正文为空。
+///
+/// 每个字段都在 `core-wire` 的 `AssistantMessage` 里，整条通知可以按 `EventMessageCreated`
+/// 严格解码。只带开始时刻已经确定的字段：`error`、`tokens`、`path` 等要等回复结束或 Core 没有
+/// 来源的字段不带；`finish` 也不带，参考实现在这里使用的 `started` 还不在契约的
+/// `AssistantMessageFinish` 里，带上它会让严格解码的客户端拒收整条通知。没有完成的尝试由
+/// [`assistant_message_failed_info`] 标记为失败。
+pub(crate) fn assistant_message_started_info(
+    started: &AssistantMessageStarted,
+    parent_id: Option<&str>,
+) -> Value {
+    json!({
+        "id": started.message_id,
+        "sessionID": started.session_id,
+        "role": "assistant",
+        "time": { "created": now_ms() },
+        "parentID": parent_id,
+        "providerID": started.provider_id,
+        "modelID": started.model_id,
+        "mode": if started.mode.is_empty() { "normal" } else { started.mode.as_str() },
+    })
+}
+
+/// 一次没有完成的尝试的 `message.updated` 的 `info`：认定时的消息头，加上 `finish: "failed"`、
+/// 结束时刻和失败原因。
+///
+/// 与参考实现一致：消息保留并标记为失败，不撤销。`failed` 在 `core-wire` 的 `AssistantMessageFinish`
+/// 里，整条通知可以按 `EventMessageUpdated` 严格解码。
+pub(crate) fn assistant_message_failed_info(
+    failed: &AssistantMessageFailed,
+    parent_id: Option<&str>,
+) -> Value {
+    let started = AssistantMessageStarted {
+        session_id: failed.session_id.clone(),
+        message_id: failed.message_id.clone(),
+        provider_id: failed.provider_id.clone(),
+        model_id: failed.model_id.clone(),
+        mode: failed.mode.clone(),
+    };
+    let mut info = assistant_message_started_info(&started, parent_id);
+    info["time"]["created"] = json!(failed.created_at_ms);
+    info["time"]["completed"] = json!(now_ms());
+    info["finish"] = json!("failed");
+    info["error"] = json!({ "message": failed.error });
+    info
 }
 
 /// `message.updated` 的 `info`：结构是 `{ type, message }`，`message` 带上这条消息的完整内容。

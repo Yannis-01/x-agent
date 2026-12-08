@@ -60,6 +60,15 @@
 [ "dependencies"."codeagent-plugin-background-jobs" ]
 "path" = "../plugins/execution-and-scheduling/background-jobs"
 
+[ "dependencies"."codeagent-plugin-task-jobs" ]
+"path" = "../plugins/task-jobs"
+
+[ "dependencies"."codeagent-plugin-tool-task" ]
+"path" = "../plugins/tools-and-extensions/tool-task"
+
+[ "dependencies"."task-jobs-contracts" ]
+"workspace" = true
+
 [ "dependencies"."codeagent-plugin-identity-and-credentials" ]
 "path" = "../plugins/infrastructure/identity-and-credentials"
 
@@ -87,6 +96,9 @@
 
 [ "dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../plugins/infrastructure/configuration-and-feature-flags"
+
+[ "dependencies"."cordis-loader" ]
+"workspace" = true
 
 [ "dependencies"."cordis-rs" ]
 "workspace" = true
@@ -213,7 +225,7 @@ version = "0.17"
 
 [ "dependencies"."tokio" ]
 "version" = "1"
-"features" = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"]
+"features" = ["fs", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"]
 
 [ "dependencies"."tonic" ]
 "version" = "0.14"
@@ -420,3 +432,21 @@ path = "../plugins/tools-and-extensions/skill-tool"
 
 [ "dependencies"."codeagent-plugin-extension-context" ]
 path = "../plugins/tools-and-extensions/extension-context"
+
+[ "dependencies"."codeagent-plugin-mcp" ]
+"path" = "../plugins/tools-and-extensions/mcp"
+
+[ "dependencies"."mcp-contracts" ]
+"workspace" = true
+
+[ "dependencies"."codeagent-plugin-subagent-management" ]
+path = "../plugins/tools-and-extensions/subagent-management"
+
+[ "dependencies"."subagent-management-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-plugin-agent-coordination" ]
+path = "../plugins/execution-and-scheduling/agent-coordination"
+
+[ "dependencies"."agent-coordination-contracts" ]
+workspace = true

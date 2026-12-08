@@ -9,6 +9,7 @@
 //! 因此 `/team:fix 42` 的行为与手动输入渲染后的提示词完全一致。
 
 use crate::models::{ErrorResponse, RequestIdentity, ServerState, SubmitTurnRequest};
+use agent_plugin_http::RequestDirectory;
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId, AgentOptions, Prompt, PromptPart, RunAgentRequest, RunDisposition,
 };
@@ -66,6 +67,8 @@ fn command_error(error: SlashCommandError) -> Response {
         SlashCommandError::InvalidName(_) | SlashCommandError::InvalidArgument(_, _) => {
             (StatusCode::BAD_REQUEST, "validation")
         }
+        // 调用方不能使用这个技能或命令：例如状态为 `off`，或者文件头关闭了这一方的调用。
+        SlashCommandError::NotInvocable(_) => (StatusCode::FORBIDDEN, "command_not_invocable"),
         SlashCommandError::Failed(_, _) => (StatusCode::INTERNAL_SERVER_ERROR, "internal"),
     };
     (
@@ -75,11 +78,49 @@ fn command_error(error: SlashCommandError) -> Response {
         .into_response()
 }
 
-fn context(session_id: Option<&str>) -> SlashCommandContext<'_> {
+/// 一次调用的上下文。工作目录来自请求，项目级的技能和命令随它变化。
+fn context<'a>(
+    session_id: Option<&'a str>,
+    directory: Option<&'a std::path::Path>,
+) -> SlashCommandContext<'a> {
     SlashCommandContext {
         session_id,
+        directory,
         cancellation: CancellationToken::default(),
     }
+}
+
+/// 这个名称是否对应一个用户不能调用的技能或命令。
+fn refuses_user(state: &ServerState, name: &str, directory: &std::path::Path) -> bool {
+    let skill = state
+        .managed_skills
+        .as_ref()
+        .and_then(|skills| skills.get_at(name, Some(directory)).ok());
+    if let Some(skill) = skill {
+        return !skill.summary.invocable_by_user();
+    }
+    state
+        .managed_commands
+        .as_ref()
+        .and_then(|commands| commands.get_at(name, Some(directory)).ok())
+        .is_some_and(|command| !command.summary.invocable_by_user())
+}
+
+/// `403 command_not_invocable`：名称存在，但调用方不能使用它。
+fn not_invocable(name: &str) -> Response {
+    let status = StatusCode::FORBIDDEN;
+    (
+        status,
+        Json(
+            ErrorResponse::new(
+                "command_not_invocable",
+                format!("command /{name} is not available to the caller"),
+                false,
+            )
+            .with_status(status.as_u16()),
+        ),
+    )
+        .into_response()
 }
 
 pub(crate) async fn list_commands(
@@ -107,6 +148,7 @@ pub(crate) async fn list_commands(
 pub(crate) async fn execute_command(
     State(state): State<ServerState>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     Json(request): Json<SlashCommandExecuteBody>,
 ) -> Response {
     let Some(registry) = state.managed_slash_commands.clone() else {
@@ -118,7 +160,10 @@ pub(crate) async fn execute_command(
     };
     let session_id = request.session_id.clone();
     let result = match registry
-        .dispatch_line(&request.line, &context(session_id.as_deref()))
+        .dispatch_line(
+            &request.line,
+            &context(session_id.as_deref(), Some(request_dir.as_path())),
+        )
         .await
     {
         Ok(result) => result,
@@ -284,6 +329,7 @@ pub(crate) async fn session_command(
     State(state): State<ServerState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
+    request_dir: RequestDirectory,
     body: Result<Json<SessionCommandRequest>, JsonRejection>,
 ) -> Response {
     let Ok(Json(request)) = body else {
@@ -319,11 +365,19 @@ pub(crate) async fn session_command(
         Some(arguments) => format!("/{command} {arguments}"),
         None => format!("/{command}"),
     };
+    let directory = request_dir.as_path();
     let result = match registry
-        .dispatch_line(&line, &context(Some(session_id)))
+        .dispatch_line(&line, &context(Some(session_id), Some(directory)))
         .await
     {
         Ok(result) => result,
+        // 没有登记为斜杠命令的技能或命令，可能是因为它对用户关闭了调用：
+        // 文件头的 `user-invocable: false`、`hide-from-slash-command-tool: true`，
+        // 或者状态被改成了 `off` 之后注册表已经注销了它。设计要求这种情况回答
+        // “调用方不可用”，而不是“命令不存在”。
+        Err(SlashCommandError::Unknown(name)) if refuses_user(&state, &name, directory) => {
+            return not_invocable(&name);
+        }
         Err(error) => return command_error(error),
     };
     match result {

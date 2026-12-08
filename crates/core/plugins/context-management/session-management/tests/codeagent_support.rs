@@ -117,13 +117,6 @@ fn entry(chain: &ChainEntryInput, text: &str) -> EntryValue {
     serde_json::to_value(user_input(chain.clone(), text)).unwrap()
 }
 
-fn first_uuid(backend: &InMemoryBackend, session_id: &SessionId) -> String {
-    backend.entries(session_id)[0]["uuid"]
-        .as_str()
-        .unwrap()
-        .to_owned()
-}
-
 fn chain_input(timestamp: &str) -> ChainEntryInput {
     ChainEntryInput {
         uuid: None,
@@ -175,7 +168,7 @@ fn keep_dead_branches() -> ReadParams {
 }
 
 #[test]
-fn backend_lifts_chain_fields_and_simulates_revert_reachability() {
+fn backend_lifts_chain_fields_and_replays_op_entries() {
     let backend = InMemoryBackend::new();
     let sid = SessionId::from("s");
     resolve(backend.create_transcripts(&sid, Path::new("."))).unwrap();
@@ -201,14 +194,24 @@ fn backend_lifts_chain_fields_and_simulates_revert_reachability() {
         None,
     ))
     .unwrap();
-    let boundary = serde_json::json!({"chain": chain("t3"), "anchor": {"Uuid": first_uuid(&backend, &sid)}, "type": "system", "subtype": "revert_boundary"});
-    resolve(backend.append_entry(&sid, boundary, None, None)).unwrap();
+    // v2 操作条目：删掉 m2，视图里只剩 m1。
+    let m2 = backend.entries(&sid)[1]["uuid"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let delete = serde_json::json!({
+        "chain": chain("t3"),
+        "type": "system",
+        "subtype": "v2op",
+        "op": {"kind": "delete", "from": m2, "to": m2},
+    });
+    resolve(backend.append_entry(&sid, delete, None, None)).unwrap();
     let reach = resolve(backend.read_events(
         &TranscriptTarget::Session(sid.clone()),
         &ReadParams::default(),
     ))
     .unwrap();
-    assert_eq!(reach.len(), 2); // m1 + boundary；m2 成为死分支
+    assert_eq!(reach.len(), 1); // 只剩 m1
     let all = resolve(backend.read_events(
         &TranscriptTarget::Session(sid.clone()),
         &ReadParams {
@@ -220,7 +223,8 @@ fn backend_lifts_chain_fields_and_simulates_revert_reachability() {
         },
     ))
     .unwrap();
-    assert_eq!(all.len(), 3);
+    // 历史视图：内容条目原样返回（m1、m2），op 本身不出现。
+    assert_eq!(all.len(), 2);
     assert_eq!(
         resolve(backend.list_transcripts(None)).unwrap()[0].message_count,
         1
@@ -256,11 +260,9 @@ fn append_lifts_chain_fields_and_links_each_entry_to_the_chain_tail() {
     assert!(uuid::Uuid::parse_str(&first.uuid).is_ok_and(|uuid| uuid.get_version_num() == 4));
     assert_eq!(second.uuid, "given-uuid");
     assert_eq!(entries[1]["uuid"], "given-uuid");
-    // 父链：首条无父，之后每条的父级是追加时的链尾；逻辑父级同父级，`None` 写为 null。
-    assert_eq!(entries[0]["parent_uuid"], serde_json::Value::Null);
-    assert_eq!(entries[0]["logical_parent_uuid"], serde_json::Value::Null);
-    assert_eq!(entries[1]["parent_uuid"], entries[0]["uuid"]);
-    assert_eq!(entries[1]["logical_parent_uuid"], entries[0]["uuid"]);
+    // v2 不再写父链字段：顺序由文件顺序决定。
+    assert!(entries[0].get("parent_uuid").is_none());
+    assert!(entries[1].get("parent_uuid").is_none());
     assert_eq!(
         (first.entry_seq, first.revision, first.receipt_id.as_str()),
         (1, 1, "s:1")
@@ -500,7 +502,7 @@ fn limit_keeps_the_first_or_last_records_but_always_returns_them_ascending() {
 fn select_matches_each_entry_type_by_its_disk_type_and_subtype() {
     let backend = InMemoryBackend::new();
     let sid = SessionId::from("s");
-    let entries = DISK_TYPES
+    let mut entries = DISK_TYPES
         .iter()
         .enumerate()
         .map(|(index, &(_, kind, subtype))| {
@@ -510,7 +512,23 @@ fn select_matches_each_entry_type_by_its_disk_type_and_subtype() {
             }
             entry
         })
-        .collect();
+        .collect::<Vec<_>>();
+    // 旧回退边界必须带锚点，且锚点得是视图里的内容条目：没有锚点在 v2 重放里等价于
+    // 「清空前缀」，锚点不在视图里则该边界被跳过。指向前面最近的内容条目等价于
+    // 「什么都没回退」，本用例才只考察磁盘类型判别。
+    for index in 1..entries.len() {
+        if entries[index]["subtype"] != "revert_boundary" {
+            continue;
+        }
+        let anchor = (0..index).rev().find_map(|candidate| {
+            let kind = entries[candidate]["type"].as_str()?;
+            matches!(kind, "user" | "assistant" | "attachment")
+                .then(|| entries[candidate]["uuid"].clone())
+        });
+        if let Some(anchor) = anchor {
+            entries[index]["parentUuid"] = anchor;
+        }
+    }
     backend.seed(&sid, entries);
 
     // 每个变体恰好命中磁盘判别对应的那一条，其余条目都不命中。
@@ -538,7 +556,8 @@ fn transcript_message_select_covers_every_message_disk_type_but_not_boundaries()
             serde_json::json!({"type":"assistant","uuid":"a","message":{"role":"assistant","content":[]}}),
             serde_json::json!({"type":"system","subtype":null,"uuid":"s","message":{"role":"system","content":[]}}),
             serde_json::json!({"type":"attachment","uuid":"t","attachment":{"kind":"dir"}}),
-            serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b"}),
+            // 旧回退边界带锚点（指向最后一条消息）：不回退任何条目，边界自己留在视图里。
+            serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b","parentUuid":"t"}),
         ],
     );
     let params = ReadParams {
@@ -557,7 +576,8 @@ fn list_transcripts_summarizes_the_live_chain_and_reports_touched_times() {
         serde_json::json!({"type":"system","is_meta":true,"uuid":"i","message":{"role":"system","subtype":"init"}}),
         serde_json::json!({"type":"user","uuid":"u","message":{"role":"user","content":[{"type":"image","value":{"source":"a"}},{"type":"text","text":"hello"}]}}),
         serde_json::json!({"type":"assistant","uuid":"a","message":{"role":"assistant","content":[{"type":"text","text":"hi"}]}}),
-        serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b"}),
+        // 旧回退边界带锚点（指向助手消息）：只回退锚点之后的条目，前缀保留。
+        serde_json::json!({"type":"system","subtype":"revert_boundary","uuid":"b","parentUuid":"a"}),
         serde_json::json!({"type":"custom-title","uuid":"c","customTitle":"x"}),
         // is_meta 的普通消息可以投影为 Message，但不计入消息数。
         serde_json::json!({"type":"user","is_meta":true,"uuid":"meta","message":{"role":"user","content":[{"type":"text","text":"/clear"}]}}),
@@ -680,9 +700,9 @@ fn delete_transcript_removes_the_session_and_reports_whether_it_existed() {
 }
 
 #[test]
-fn reachable_entries_follow_the_latest_non_sidechain_leaf_and_keep_orphan_roots() {
+fn reachable_entries_keep_every_content_entry_and_put_metadata_last() {
     let backend = InMemoryBackend::new();
-    // 外部条目没有父链：无人引用的根条目各自保持可达。
+    // v2 没有父链：内容条目按文件序全部进视图，元数据条目接在消息之后。
     backend.seed(
         &SessionId::from("foreign"),
         vec![
@@ -693,10 +713,10 @@ fn reachable_entries_follow_the_latest_non_sidechain_leaf_and_keep_orphan_roots(
     );
     assert_eq!(
         revisions_of(&backend, "foreign", &ReadParams::default()),
-        [1, 2, 3]
+        [1, 3, 2]
     );
 
-    // 侧链条目不作叶子起点：从主链最新叶子回溯不到的侧链分支被剔除。
+    // 侧链条目同样按文件序进入视图（是否为侧链由调用方按 `is_sidechain` 判断）。
     backend.seed(
         &SessionId::from("branched"),
         vec![
@@ -707,14 +727,14 @@ fn reachable_entries_follow_the_latest_non_sidechain_leaf_and_keep_orphan_roots(
     );
     assert_eq!(
         revisions_of(&backend, "branched", &ReadParams::default()),
-        [1, 2]
+        [1, 2, 3]
     );
     assert_eq!(
         revisions_of(&backend, "branched", &keep_dead_branches()),
         [1, 2, 3]
     );
 
-    // 没有非侧链叶子时（侧链挂在主链尾部）无法回溯，不剔除任何条目。
+    // 尾部侧链同样保留。
     backend.seed(
         &SessionId::from("tailed"),
         vec![

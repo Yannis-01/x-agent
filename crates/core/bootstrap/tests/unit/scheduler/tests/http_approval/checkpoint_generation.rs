@@ -53,6 +53,7 @@ async fn retired_store_leaves_an_approved_checkpoint_unconsumed() {
         checkpoint_key: Some(&key),
         memory_retrieval_enabled: false,
         memory_ranker: None,
+        model_runtime: None,
     };
     let (_stop, shutdown) = watch::channel(false);
     let retired_provider = execute_turn(

@@ -12,8 +12,9 @@ use codeagent_plugin_updates_and_operations::release_install::{ActivationOutcome
 use codeagent_plugin_updates_and_operations::release_install::{
     Phase, ReleaseInstall, native_target,
 };
-use core_sdk::{Client, ClientError, UpdateStream};
+use codeagent_sdk::{ClientOptions, FetchClient, TransportBody, v1, v2};
 use ed25519_dalek::{Signer, SigningKey};
+use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
@@ -38,7 +39,8 @@ use tokio::{
     time::{sleep, timeout},
 };
 use updates_and_operations_contracts::wire::{
-    ApplyRequest, CHECK_PATH, DownloadRequest, InstallRequest, UpdateCheck, UpdateFrame, UpdateKind,
+    ApplyRequest, CHECK_PATH, DOWNLOAD_PATH, DownloadRequest, INSTALL_PATH, InstallRequest,
+    InstallResult, PREPARE_PATH, UpdateCheck, UpdateFrame, UpdateKind,
 };
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 
@@ -196,7 +198,15 @@ async fn failed_linux_corefull_updates_activate_the_signed_legacy_installer() {
             let offer = check.offer.unwrap();
             assert!(offer.package.download_url.contains("native.zip"));
             let stream = if applying {
-                assert!(server.client.supports_apply_update());
+                assert!(
+                    server
+                        .client
+                        .has_feature(
+                            server.address,
+                            updates_and_operations_contracts::wire::APPLY_FEATURE
+                        )
+                        .await
+                );
                 server
                     .client
                     .apply_update(&ApplyRequest {
@@ -253,7 +263,7 @@ async fn confirmed_apply_rejects_an_offer_replaced_with_a_new_build_of_the_same_
             offer_id: "invalid".into(),
         })
         .await;
-    assert!(matches!(invalid, Err(ClientError::Api(problem)) if problem.status == 400));
+    assert!(matches!(invalid, Err((StatusCode::BAD_REQUEST, _))));
     let stream = client
         .apply_update(&ApplyRequest {
             offer_id: old.offer_id.unwrap(),
@@ -313,7 +323,7 @@ async fn changing_authenticated_profile_requires_reconfirming_the_same_signed_bu
     let running = tokio::spawn(service.serve_until(async {
         let _ = signal.await;
     }));
-    let client = Client::connect(address, Some(TOKEN)).await.unwrap();
+    let client = UpdateClient::connect(address).await;
     let before = client.check_update().await.unwrap();
     let old = ApplyRequest {
         offer_id: before.offer_id.unwrap(),
@@ -342,7 +352,7 @@ async fn changing_authenticated_profile_requires_reconfirming_the_same_signed_bu
     assert_failure(&frames, "update_offer_changed");
     assert!(matches!(
         client.install_update(&install).await,
-        Err(ClientError::Api(problem)) if problem.status == 409
+        Err((StatusCode::CONFLICT, _))
     ));
     assert_eq!(fixture.state.archive_requests.load(Ordering::SeqCst), 1);
     assert_eq!(fixture.install().status().unwrap().state, Phase::Idle);
@@ -790,7 +800,7 @@ async fn stale_force_preserves_pending_stage_and_a_fresh_downgrade_can_withdraw_
     let running = tokio::spawn(service.serve_until(async {
         let _ = signal.await;
     }));
-    let client = Client::connect(address, Some(TOKEN)).await.unwrap();
+    let client = UpdateClient::connect(address).await;
 
     let check = client.check_update().await.unwrap();
     assert_eq!(check.staged_version.as_deref(), Some("4.0.0"));
@@ -1101,10 +1111,11 @@ async fn downloads_signed_archive_reports_progress_and_only_installs_its_receipt
     let client = &server.client;
     assert!(
         client
-            .capabilities()
-            .features
-            .iter()
-            .any(|feature| feature == updates_and_operations_contracts::wire::FEATURE)
+            .has_feature(
+                server.address,
+                updates_and_operations_contracts::wire::FEATURE
+            )
+            .await
     );
     let check = client.check_update().await.unwrap();
     let update = check.update.unwrap();
@@ -1188,7 +1199,7 @@ async fn downloads_signed_archive_reports_progress_and_only_installs_its_receipt
         .await;
     assert!(matches!(
         conflict,
-        Err(ClientError::Api(problem)) if problem.status == 409 && problem.code == "update_busy"
+        Err((StatusCode::CONFLICT, problem)) if problem["code"] == "update_busy"
     ));
     operation_lock.unlock().unwrap();
     drop(operation_lock);
@@ -1396,7 +1407,7 @@ async fn prepare_reuses_the_forced_offer_and_stages_only_once() {
     fixture.state.reject_query.store(true, Ordering::SeqCst);
     let mut first = client.prepare_update().await.unwrap();
     assert!(matches!(
-        first.next_frame().await.unwrap(),
+        first.next_frame().await,
         Some(UpdateFrame::Progress { .. })
     ));
     let second = read_frames(client.prepare_update().await.unwrap()).await;
@@ -1904,7 +1915,7 @@ impl Fixture {
         .unwrap();
         let stdout =
             tokio::spawn(async move { while let Ok(Some(_)) = lines.next_line().await {} });
-        let client = Client::connect(address, Some(TOKEN)).await.unwrap();
+        let client = UpdateClient::connect(address).await;
         Server {
             child,
             stdout,
@@ -1929,7 +1940,7 @@ fn assert_no_rollout_headers(headers: &HeaderMap) {
 struct Server {
     child: Child,
     stdout: JoinHandle<()>,
-    client: Client,
+    client: UpdateClient,
     address: SocketAddr,
 }
 
@@ -1958,10 +1969,147 @@ impl Server {
     }
 }
 
+// Open the response eagerly, so tests can hold a live stream while issuing a second request.
+struct UpdateClient(FetchClient);
+
+type Rejection = (StatusCode, Value);
+
+impl UpdateClient {
+    fn options(address: SocketAddr) -> ClientOptions {
+        let mut options = ClientOptions::new(format!("http://{address}"), "fixture", "fixture");
+        options.auth_token = Some(TOKEN.to_owned());
+        options.timeout = Some(Duration::from_secs(20));
+        options
+    }
+
+    async fn connect(address: SocketAddr) -> Self {
+        Self(
+            v2::create_code_agent_client_fetch(Self::options(address))
+                .await
+                .unwrap(),
+        )
+    }
+
+    async fn has_feature(&self, address: SocketAddr, expected: &str) -> bool {
+        let v1 = v1::create_code_agent_client_fetch(Self::options(address))
+            .await
+            .unwrap();
+        let response = Self::success(v1.get("/capabilities", None, None).await.unwrap())
+            .await
+            .unwrap();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        let capabilities: Value = serde_json::from_slice(&body).unwrap();
+        capabilities["features"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|feature| feature == expected)
+    }
+
+    async fn check_update(&self) -> Result<UpdateCheck, Rejection> {
+        let response = self
+            .0
+            .get(CHECK_PATH.strip_prefix("/api/v2").unwrap(), None, None)
+            .await
+            .unwrap();
+        Self::json(response).await
+    }
+
+    async fn apply_update(&self, request: &ApplyRequest) -> Result<UpdateStream, Rejection> {
+        self.stream(PREPARE_PATH, Some(json!(request))).await
+    }
+
+    async fn prepare_update(&self) -> Result<UpdateStream, Rejection> {
+        self.stream(PREPARE_PATH, None).await
+    }
+
+    async fn download_update(&self, request: &DownloadRequest) -> Result<UpdateStream, Rejection> {
+        self.stream(DOWNLOAD_PATH, Some(json!(request))).await
+    }
+
+    async fn install_update(&self, request: &InstallRequest) -> Result<InstallResult, Rejection> {
+        let path = INSTALL_PATH.strip_prefix("/api/v2").unwrap();
+        let response = self
+            .0
+            .post(path, None, Some(&json!(request)))
+            .await
+            .unwrap();
+        Self::json(response).await
+    }
+
+    async fn stream(&self, path: &str, body: Option<Value>) -> Result<UpdateStream, Rejection> {
+        let path = path.strip_prefix("/api/v2").unwrap();
+        let response = Self::success(self.0.post(path, None, body.as_ref()).await.unwrap()).await?;
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/event-stream"
+        );
+        Ok(UpdateStream {
+            body: response.into_body(),
+            pending: Vec::new(),
+            complete: false,
+        })
+    }
+
+    async fn json<T: serde::de::DeserializeOwned>(
+        response: axum::http::Response<TransportBody>,
+    ) -> Result<T, Rejection> {
+        let response = Self::success(response).await?;
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        Ok(serde_json::from_slice(&body).unwrap())
+    }
+
+    async fn success(
+        response: axum::http::Response<TransportBody>,
+    ) -> Result<axum::http::Response<TransportBody>, Rejection> {
+        let status = response.status();
+        if status.is_success() {
+            return Ok(response);
+        }
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        Err((status, serde_json::from_slice(&body).unwrap_or(Value::Null)))
+    }
+}
+
+// Core emits one JSON data line per update frame. Frame boundaries can split an HTTP chunk.
+struct UpdateStream {
+    body: TransportBody,
+    pending: Vec<u8>,
+    complete: bool,
+}
+
+impl UpdateStream {
+    async fn next_frame(&mut self) -> Option<UpdateFrame> {
+        if self.complete {
+            return None;
+        }
+        loop {
+            if let Some(end) = self.pending.iter().position(|byte| *byte == b'\n') {
+                let line = self.pending.drain(..=end).collect::<Vec<_>>();
+                if let Some(data) = line.strip_prefix(b"data:") {
+                    let frame = serde_json::from_slice(data).unwrap();
+                    self.complete = matches!(frame, UpdateFrame::Complete { .. });
+                    return Some(frame);
+                }
+            } else {
+                let frame = self
+                    .body
+                    .frame()
+                    .await
+                    .expect("update stream closed before completion")
+                    .unwrap();
+                if let Ok(bytes) = frame.into_data() {
+                    self.pending.extend_from_slice(&bytes);
+                }
+            }
+        }
+    }
+}
+
 async fn read_frames(mut stream: UpdateStream) -> Vec<UpdateFrame> {
     timeout(Duration::from_secs(10), async {
         let mut frames = Vec::new();
-        while let Some(frame) = stream.next_frame().await.unwrap() {
+        while let Some(frame) = stream.next_frame().await {
             frames.push(frame);
         }
         assert!(
@@ -2012,23 +2160,21 @@ fn signed_archive(version: &str) -> (Bytes, [u8; 64], [u8; 32]) {
         zip.write_all(content).unwrap();
         files.insert(name.to_owned(), hex::encode(Sha256::digest(content)));
     }
-    for binary in ["codeagent-server", "codeagent-client", "codeagent-tui"] {
-        let name = format!("bin/{binary}{}", std::env::consts::EXE_SUFFIX);
-        let content = if cfg!(unix) && binary == "codeagent-server" {
-            b"#!/bin/sh\nexit 0\n".to_vec()
-        } else {
-            vec![1u8; 65_536]
-        };
-        zip.start_file(&name, regular.unix_permissions(0o755))
-            .unwrap();
-        zip.write_all(&content).unwrap();
-        files.insert(name, hex::encode(Sha256::digest(&content)));
-    }
+    let binary = format!("bin/codeagent{}", std::env::consts::EXE_SUFFIX);
+    let content: &[u8] = if cfg!(unix) {
+        b"#!/bin/sh\nexit 0\n"
+    } else {
+        &[1; 65_536]
+    };
+    zip.start_file(&binary, regular.unix_permissions(0o755))
+        .unwrap();
+    zip.write_all(content).unwrap();
+    files.insert(binary, hex::encode(Sha256::digest(content)));
     zip.start_file("release.json", regular).unwrap();
     serde_json::to_writer(
         &mut zip,
         &json!({
-            "format_version": 1, "target": native_target(), "version":version,"revision":REVISION,
+            "format_version": 2, "target": native_target(), "version":version,"revision":REVISION,
             "source_dirty":false,"rustc":"rustc test","files":files
         }),
     )

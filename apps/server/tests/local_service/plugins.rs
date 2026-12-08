@@ -129,7 +129,7 @@ impl Drop for ServerChild {
 
 fn start_server(data_dir: &Path) -> ServerChild {
     ServerChild(
-        Command::new(env!("CARGO_BIN_EXE_codeagent-server"))
+        Command::new(env!("CARGO_BIN_EXE_codeagent"))
             .arg("--data-dir")
             .arg(data_dir)
             .args(["--bind", "127.0.0.1:0"])

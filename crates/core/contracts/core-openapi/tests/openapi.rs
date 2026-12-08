@@ -72,6 +72,22 @@ fn prompt_status_matches_the_typescript_contract_fields() {
 }
 
 #[test]
+fn retired_prompt_operations_are_only_exported_in_v2() {
+    for operation in ["session.prompt_async", "session.abort"] {
+        assert!(
+            !Version::V1
+                .contracts()
+                .any(|contract| contract.id == operation)
+        );
+        assert!(
+            Version::V2
+                .contracts()
+                .any(|contract| contract.id == operation)
+        );
+    }
+}
+
+#[test]
 fn request_body_and_event_still_reference_wire_types() {
     let prompt = v2::prompt::SESSION_PROMPT_ASYNC;
     assert_eq!(prompt.requestType.name(), "PromptAsyncRequest");
@@ -108,7 +124,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 57), (Version::V2, 82)] {
+    for (version, operation_count) in [(Version::V1, 55), (Version::V2, 82)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(

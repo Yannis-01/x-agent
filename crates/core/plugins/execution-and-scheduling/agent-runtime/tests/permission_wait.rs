@@ -1,0 +1,369 @@
+//! 权限通知驱动实例等待态：`permission.asked` 置为 `requires_action`，该会话的
+//! 待审批计数归零后恢复运行；每次切换同时发布 agent 事件与状态变化事件。
+
+use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
+use agent_runtime_events::*;
+use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntimeController};
+use cordis_plugin_sdk::{Listener, PluginRunContext};
+use permission_contracts::PendingAsksError;
+use permission_contracts::events::{
+    PermissionAsked, PermissionAskedProperties, PermissionReplied, PermissionRepliedProperties,
+    event_timestamp,
+};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::sync::{mpsc, oneshot};
+
+mod support;
+use support::pending_asks::FakePendingAsks;
+
+fn request(session: &str) -> RunAgentRequest {
+    RunAgentRequest::new(
+        session.into(),
+        Prompt::text("hello"),
+        AgentOptions::new("agent".into(), "assistant"),
+    )
+}
+
+fn asked(session: &str, id: &str) -> PermissionAskedProperties {
+    PermissionAskedProperties {
+        timestamp: event_timestamp(),
+        id: id.into(),
+        session_id: session.into(),
+        permission: "shell".into(),
+        patterns: Vec::new(),
+        permission_suggestions: Vec::new(),
+        metadata: serde_json::Value::Null,
+        always: Vec::new(),
+        tool: None,
+        agent_id: None,
+        agent_name: None,
+        agent_color: None,
+    }
+}
+
+fn replied(session: &str, id: &str) -> PermissionRepliedProperties {
+    PermissionRepliedProperties {
+        timestamp: event_timestamp(),
+        session_id: session.into(),
+        request_id: id.into(),
+        reply: "once".into(),
+        effective_reply: "once".into(),
+    }
+}
+
+/// 只由测试结束的 Loop：受理后停在运行态，直到测试发送终态报告。
+struct Driver {
+    input: LoopInput,
+    reply: oneshot::Sender<LoopReport>,
+}
+
+impl Driver {
+    fn complete(self) {
+        let input = &self.input;
+        let report = LoopReport::completed(
+            input.runtime_id.clone(),
+            input.session_id.clone(),
+            input.agent_instance_id.clone(),
+            input.submission_id.clone(),
+            input.run_id.clone(),
+        );
+        let _ = self.reply.send(report);
+    }
+}
+
+struct Factory(mpsc::UnboundedSender<Driver>);
+
+struct Blocking {
+    input: LoopInput,
+    tx: mpsc::UnboundedSender<Driver>,
+}
+
+impl LoopFactory for Factory {
+    type Handle = Blocking;
+
+    fn create(&self, input: LoopInput) -> Result<Self::Handle, LoopCreateError> {
+        Ok(Blocking {
+            input,
+            tx: self.0.clone(),
+        })
+    }
+}
+
+impl LoopHandle for Blocking {
+    fn run_id(&self) -> &RunId {
+        &self.input.run_id
+    }
+    fn status(&self) -> LoopStatus {
+        LoopStatus::Running
+    }
+    fn abort(&self) -> AbortResult {
+        AbortResult::Accepted
+    }
+    async fn run(&self) -> LoopReport {
+        let (reply, rx) = oneshot::channel();
+        self.tx
+            .send(Driver {
+                input: self.input.clone(),
+                reply,
+            })
+            .expect("the test keeps the driver receiver");
+        rx.await.expect("the test sends the report")
+    }
+}
+
+fn controlled(
+    ctx: PluginRunContext,
+) -> (
+    AgentRuntimeController<Factory>,
+    mpsc::UnboundedReceiver<Driver>,
+) {
+    let (tx, rx) = mpsc::unbounded_channel();
+    (
+        AgentRuntimeController::with_delegates(ctx, RuntimeConfig::default(), Factory(tx)).unwrap(),
+        rx,
+    )
+}
+
+/// 已发布事件：名称 + 关键细节（agent 状态或会话状态）。
+type Seen = Arc<Mutex<Vec<(&'static str, String)>>>;
+
+macro_rules! record {
+    ($ctx:expr, $sink:expr, $event:ty, $name:literal, |$payload:ident| $detail:expr) => {{
+        let sink = Arc::clone(&$sink);
+        $ctx.on(Listener::<$event>::sync(move |_, $payload| {
+            sink.lock().unwrap().push(($name, $detail));
+            Ok(())
+        }))
+        .unwrap()
+    }};
+}
+
+fn recorded(seen: &Seen) -> Vec<(&'static str, String)> {
+    seen.lock().unwrap().clone()
+}
+
+/// 让出执行权，等待异步监听器完成（测试运行时内已就绪的任务）。
+async fn drain_listeners() {
+    for _ in 0..64 {
+        tokio::task::yield_now().await;
+    }
+}
+
+/// 等到实例快照满足条件；超时即失败。
+async fn wait_until(handle: &AgentHandle<Blocking>, predicate: impl Fn(&AgentSnapshot) -> bool) {
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if predicate(&handle.status()) {
+                return;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("instance status did not converge");
+}
+
+fn emit_asked(ctx: &PluginRunContext, session: &str, id: &str) {
+    ctx.emit::<PermissionAsked>(asked(session, id)).unwrap();
+}
+
+fn emit_replied(ctx: &PluginRunContext, session: &str, id: &str) {
+    ctx.emit::<PermissionReplied>(replied(session, id)).unwrap();
+}
+
+/// ask 置为 requires_action；计数归零前保持等待，归零后恢复 busy 并各发一条事件。
+#[tokio::test]
+async fn asked_waits_until_every_pending_request_is_answered() {
+    let (asks, mut entered) = FakePendingAsks::counts([1, 0]);
+    let test_context = support::context_test_context().await;
+    let seen = Seen::default();
+    let _asked = record!(
+        test_context.ctx,
+        seen,
+        AgentAskedEvent,
+        "agent/asked",
+        |payload| format!("{:?}", payload.agent_state.status)
+    );
+    let _replied = record!(
+        test_context.ctx,
+        seen,
+        AgentRepliedEvent,
+        "agent/replied",
+        |payload| format!("{:?}", payload.agent_state.status)
+    );
+    let _changed = record!(
+        test_context.ctx,
+        seen,
+        SessionStateChangedEvent,
+        "session.state_changed",
+        |payload| format!("{:?}", payload.properties.state)
+    );
+    let (runtime, mut drivers) = controlled(test_context.ctx.clone());
+    // 先挂载 Runtime，再发布计数服务：审批插件可能晚于 Agent Runtime 挂载。
+    support::pending_asks::publish_pending_asks(&test_context.host, asks.clone()).await;
+    let receipt = runtime.run_agent(request("s")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let driver = drivers.recv().await.unwrap();
+
+    emit_asked(&test_context.ctx, "s", "perm-1");
+    assert_eq!(
+        handle.status().agent_state.agent_status,
+        AgentStatus::Pending,
+        "the first ask moves the instance to pending"
+    );
+    assert_eq!(
+        handle.status().agent_state.status,
+        VisibilityStatus::RequiresAction,
+        "pending projects to requires_action"
+    );
+    assert_eq!(
+        *handle.subscribe_state().borrow(),
+        handle.status().agent_state,
+        "the watch channel publishes the same state"
+    );
+    assert_eq!(
+        recorded(&seen),
+        vec![
+            ("agent/asked", "RequiresAction".to_owned()),
+            ("session.state_changed", "RequiresAction".to_owned()),
+        ]
+    );
+
+    // 还有一条请求在等待：计数为 1，不恢复运行。
+    emit_replied(&test_context.ctx, "s", "perm-1");
+    assert_eq!(entered.recv().await.as_deref(), Some("s"));
+    drain_listeners().await;
+    assert_eq!(
+        handle.status().agent_state.agent_status,
+        AgentStatus::Pending
+    );
+
+    // 同一会话的第二条请求：只推进等待序号，不重复迁移。
+    emit_asked(&test_context.ctx, "s", "perm-2");
+    assert_eq!(
+        handle.status().agent_state.status,
+        VisibilityStatus::RequiresAction
+    );
+    emit_replied(&test_context.ctx, "s", "perm-2");
+    assert_eq!(entered.recv().await.as_deref(), Some("s"));
+    wait_until(&handle, |snapshot| {
+        snapshot.agent_state.agent_status == AgentStatus::Running
+    })
+    .await;
+    assert_eq!(
+        handle.status().agent_state.status,
+        VisibilityStatus::Busy,
+        "all requests answered restores the running state"
+    );
+    assert_eq!(
+        recorded(&seen),
+        vec![
+            ("agent/asked", "RequiresAction".to_owned()),
+            ("session.state_changed", "RequiresAction".to_owned()),
+            ("agent/replied", "Busy".to_owned()),
+            ("session.state_changed", "Running".to_owned()),
+        ],
+        "each transition publishes one agent event and one state change"
+    );
+    assert_eq!(asks.calls(), ["s", "s"]);
+
+    driver.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 计数查询返回之前又出现新的 ask：查询结果 0 不能把状态切回运行。
+#[tokio::test]
+async fn new_ask_during_count_query_keeps_the_instance_waiting() {
+    let (asks, mut entered, gate) = FakePendingAsks::gated_counts([0]);
+    let test_context = support::context_test_context().await;
+    let (runtime, mut drivers) = controlled(test_context.ctx.clone());
+    support::pending_asks::publish_pending_asks(&test_context.host, asks.clone()).await;
+    let receipt = runtime.run_agent(request("s")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let driver = drivers.recv().await.unwrap();
+
+    emit_asked(&test_context.ctx, "s", "perm-1");
+    emit_replied(&test_context.ctx, "s", "perm-1");
+    assert_eq!(entered.recv().await.as_deref(), Some("s"));
+
+    // 查询尚未返回时又收到 ask：等待序号前移，本次回复结果作废。
+    emit_asked(&test_context.ctx, "s", "perm-2");
+    gate.notify_one();
+    drain_listeners().await;
+    assert_eq!(
+        handle.status().agent_state.status,
+        VisibilityStatus::RequiresAction,
+        "a newer ask keeps the instance waiting"
+    );
+
+    driver.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 计数查询失败时保持等待，下一次回复重试并恢复运行。
+#[tokio::test]
+async fn failed_count_query_keeps_waiting_and_retries_on_the_next_reply() {
+    let (asks, mut entered) = FakePendingAsks::results([
+        Err(PendingAsksError::Unavailable("store offline".into())),
+        Ok(0),
+    ]);
+    let test_context = support::context_test_context().await;
+    let (runtime, mut drivers) = controlled(test_context.ctx.clone());
+    support::pending_asks::publish_pending_asks(&test_context.host, asks.clone()).await;
+    let receipt = runtime.run_agent(request("s")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let driver = drivers.recv().await.unwrap();
+
+    emit_asked(&test_context.ctx, "s", "perm-1");
+    emit_replied(&test_context.ctx, "s", "perm-1");
+    assert_eq!(entered.recv().await.as_deref(), Some("s"));
+    drain_listeners().await;
+    assert_eq!(
+        handle.status().agent_state.status,
+        VisibilityStatus::RequiresAction,
+        "an unavailable count cannot prove the wait is over"
+    );
+
+    emit_replied(&test_context.ctx, "s", "perm-1");
+    assert_eq!(entered.recv().await.as_deref(), Some("s"));
+    wait_until(&handle, |snapshot| {
+        snapshot.agent_state.agent_status == AgentStatus::Running
+    })
+    .await;
+    assert_eq!(asks.calls(), ["s", "s"]);
+
+    driver.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 没有实例的会话或已经恢复运行的实例不再查询审批存储。
+#[tokio::test]
+async fn replies_without_a_waiting_instance_do_not_query_the_store() {
+    let (asks, mut entered) = FakePendingAsks::counts([]);
+    let test_context = support::context_test_context().await;
+    let (runtime, mut drivers) = controlled(test_context.ctx.clone());
+    support::pending_asks::publish_pending_asks(&test_context.host, asks.clone()).await;
+    let receipt = runtime.run_agent(request("s")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    let driver = drivers.recv().await.unwrap();
+
+    emit_replied(&test_context.ctx, "missing", "perm-1");
+    emit_replied(&test_context.ctx, "s", "perm-1");
+    drain_listeners().await;
+    assert!(asks.calls().is_empty(), "no query without a waiting ask");
+    assert!(entered.try_recv().is_err());
+    assert_eq!(
+        handle.status().agent_state.status,
+        VisibilityStatus::Busy,
+        "a stray reply does not change the running state"
+    );
+
+    driver.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}

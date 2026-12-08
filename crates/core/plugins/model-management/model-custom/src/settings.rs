@@ -259,6 +259,7 @@ impl<'a> ModelProtocol<'a> {
 }
 
 impl CustomProviderSettings {
+    /// 优先使用显式协议，兼容旧的 provider 字段。两者缺省时选用 Chat。
     pub fn protocol(&self) -> ModelProtocol<'_> {
         let legacy_protocol = self
             .provider
@@ -327,6 +328,7 @@ impl CustomProviderSettings {
         .collect()
     }
 
+    /// 优先解密已配置的凭据，再尝试明文和宿主允许的环境变量。解密失败直接交付错误。
     fn bearer(
         &self,
         decrypt: &impl Fn(&str) -> io::Result<Zeroizing<String>>,
@@ -369,7 +371,7 @@ impl CustomProviderSettings {
 }
 
 impl CustomSettings {
-    /// Each project declaration replaces the whole same-name user declaration.
+    /// 解析用户和项目 Settings。同名项目接入整条覆盖用户接入，其他接入仍可使用。
     pub fn parse(user: Option<&[u8]>, project: Option<&[u8]>) -> io::Result<Self> {
         let user = parse_document(user)?;
         let project = parse_document(project)?;
@@ -401,65 +403,8 @@ impl CustomSettings {
         })
     }
 
-    /// Prepare HTTPS Chat registrations from complete, enabled Settings entries.
-    pub fn prepare_chat(
-        &self,
-        connect: impl Fn(&str, &str) -> io::Result<Arc<dyn SettingsModelGateway>>,
-    ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
-        self.prepare_providers(
-            |protocol, url, key, _| match protocol {
-                ModelProtocol::OpenAiChat => connect(url, key).map(Some),
-                _ => Ok(None),
-            },
-            |_| {
-                Err(io::Error::new(
-                    io::ErrorKind::Unsupported,
-                    "no model credential decryptor",
-                ))
-            },
-            false,
-            false,
-            false,
-            |profile| profile == "openai-chat",
-        )
-    }
-
-    /// Assemble configured protocols using the host's transport and credential resolver.
-    pub fn prepare_models(
-        &self,
-        connect: impl Fn(ModelProtocol<'_>, &str, &str) -> io::Result<Arc<dyn SettingsModelGateway>>,
-        decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
-        allow_environment: bool,
-        discover_models: bool,
-    ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
-        self.prepare_models_with_profiles(
-            connect,
-            decrypt,
-            allow_environment,
-            discover_models,
-            |profile| matches!(profile, "openai-chat" | "openai-responses"),
-        )
-    }
-
-    /// Use the host codec registry to admit named profiles before accessing credentials.
-    pub fn prepare_models_with_profiles(
-        &self,
-        connect: impl Fn(ModelProtocol<'_>, &str, &str) -> io::Result<Arc<dyn SettingsModelGateway>>,
-        decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
-        allow_environment: bool,
-        discover_models: bool,
-        profile_available: impl Fn(&str) -> bool,
-    ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
-        self.prepare_models_with_request_options(
-            |protocol, url, key, _| connect(protocol, url, key),
-            decrypt,
-            allow_environment,
-            discover_models,
-            profile_available,
-        )
-    }
-
-    /// Supply transport options from the same provider Settings entry.
+    /// 把启用的 Settings 接入准备成可注册的模型路由。先用宿主的编解码器清单筛选
+    /// 协议，再解析凭据并构造同一接入的网关。旧格式接入仍可按 Chat 协议装配。
     pub fn prepare_models_with_request_options(
         &self,
         connect: impl Fn(
@@ -473,39 +418,10 @@ impl CustomSettings {
         discover_models: bool,
         profile_available: impl Fn(&str) -> bool,
     ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
-        self.prepare_providers(
-            |protocol, url, key, options| connect(protocol, url, key, options).map(Some),
-            decrypt,
-            allow_environment,
-            true,
-            discover_models,
-            profile_available,
-        )
-    }
-
-    fn prepare_providers(
-        &self,
-        connect: impl Fn(
-            ModelProtocol<'_>,
-            &str,
-            &str,
-            GatewayRequestOptions<'_>,
-        ) -> io::Result<Option<Arc<dyn SettingsModelGateway>>>,
-        decrypt: impl Fn(&str) -> io::Result<Zeroizing<String>>,
-        allow_environment: bool,
-        include_legacy: bool,
-        discover_models: bool,
-        profile_available: impl Fn(&str) -> bool,
-    ) -> io::Result<Option<(ModelRef, Vec<ProviderRegistration>)>> {
         let mut registrations = Vec::new();
         for (id, provider) in &self.providers {
             let protocol = provider.protocol();
             if provider.disabled || !profile_available(protocol.profile()) {
-                continue;
-            }
-            if !include_legacy
-                && (protocol != ModelProtocol::OpenAiChat || provider.encrypted_api_key().is_some())
-            {
                 continue;
             }
             let (Some(url), Some(main)) = (
@@ -524,8 +440,7 @@ impl CustomSettings {
                 continue;
             };
             let gateway = match connect(protocol, url, &key, provider.request_options()) {
-                Ok(Some(gateway)) => gateway,
-                Ok(None) => continue,
+                Ok(gateway) => gateway,
                 Err(error)
                     if error.kind() == io::ErrorKind::Unsupported
                         && matches!(protocol, ModelProtocol::Named(_)) =>
@@ -606,7 +521,7 @@ impl CustomSettings {
             }
             registrations.push(registration);
         }
-        if include_legacy && profile_available("openai-chat") {
+        if profile_available("openai-chat") {
             for (id, provider) in &self.legacy_providers {
                 if provider.disabled || self.providers.contains_key(id) {
                     continue;
@@ -622,15 +537,12 @@ impl CustomSettings {
                     // A machine-bound legacy credential may belong to another installation.
                     continue;
                 };
-                let Some(gateway) = connect(
+                let gateway = connect(
                     ModelProtocol::OpenAiChat,
                     url,
                     &key,
                     GatewayRequestOptions::default(),
-                )?
-                else {
-                    continue;
-                };
+                )?;
                 let adapters = provider
                     .models
                     .keys()

@@ -27,8 +27,6 @@ class TestLayoutTests(unittest.TestCase):
         self.write("kernel/sample/tests/public_api.rs", "mod cases;\n")
         self.write("kernel/sample/tests/public_api/cases.rs", "#[test]\nfn works() {}\n")
         self.write("kernel/sample/tests/fixtures/program.rs")
-        self.write("clients/web/tests/lifecycle.test.mjs")
-        self.write("clients/web/tests/fixtures/private-directory.mjs")
         self.write("scripts/tests/test_delivery.py")
         self.write("scripts/tests/fixtures/pipeline.py")
         self.write("contracts/proto/tests/test_worker_contract.py")
@@ -66,7 +64,6 @@ class TestLayoutTests(unittest.TestCase):
 
     def test_reports_standalone_tests_hidden_in_support_directories(self):
         paths = [
-            "clients/web/tests/support/hidden.test.mjs",
             "scripts/tests/fixtures/test_hidden.py",
         ]
         for path in paths:
@@ -75,17 +72,13 @@ class TestLayoutTests(unittest.TestCase):
             [issue.split(": ", 1)[0] for issue in check_layout(self.root)], paths
         )
 
-    def test_reports_unregistered_web_and_python_suites(self):
-        self.write("clients/web/lifecycle.test.mjs")
-        self.write("clients/web/tests/lifecycle.mjs")
+    def test_reports_unregistered_python_suites(self):
         self.write("scripts/test_delivery.py")
         self.write("scripts/tests/delivery.py")
         self.write("contracts/proto/tests/test_bad-name.py")
         self.write("contracts/schemas/tests/test_bad-name.py")
         problems = check_layout(self.root)
         for path in (
-            "clients/web/lifecycle.test.mjs",
-            "clients/web/tests/lifecycle.mjs",
             "scripts/test_delivery.py",
             "scripts/tests/delivery.py",
             "contracts/proto/tests/test_bad-name.py",

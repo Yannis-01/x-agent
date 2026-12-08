@@ -25,17 +25,21 @@ def public_document(document):
     return dict(document, paths=paths)
 
 
-def type_path(generator, version, category, name):
+PUBLIC_TYPES = "crate::generated::types"
+INTERNAL_TYPES = PUBLIC_TYPES + "::internal"
+
+
+def type_path(generator, version, category, name, namespace):
     home, resolved = generator.operation_names[category, name, version]
     path = generator.operation_paths[home, resolved]
-    return path.replace("core_wire::", "crate::generated::types::", 1)
+    return path.replace("core_wire::", namespace + "::", 1)
 
 
-def schema_type(generator, mapping, schema, fallback):
+def schema_type(generator, mapping, schema, fallback, namespace):
     if "$ref" not in schema:
         return fallback
     path = generator.paths[mapping[ref_name(schema)]]
-    return path.replace("crate::", "crate::generated::types::", 1)
+    return path.replace("crate::", namespace + "::", 1)
 
 
 def check_path_parameter(operation, parameter, schema):
@@ -44,10 +48,9 @@ def check_path_parameter(operation, parameter, schema):
         raise ValueError(f"{operation}: unsupported path parameter {parameter}")
 
 
-def render_client(generator, version, document, mapping):
+def render_operations(generator, version, document, mapping, namespace, names, routes, api_version):
     methods = []
     registry = []
-    names = set()
     for path, item in document["paths"].items():
         for verb, op in item.items():
             if verb not in METHODS:
@@ -57,6 +60,10 @@ def render_client(generator, version, document, mapping):
             if rust_name in names:
                 raise ValueError(f"Duplicate Rust method {rust_name}")
             names.add(rust_name)
+            route = (verb, re.sub(r"\{[^}]+\}", "{}", path))
+            if route in routes:
+                raise ValueError(f"Duplicate SDK route {verb} {path}")
+            routes.add(route)
             prefix = identifier(operation, pascal=True)
             params = {(p["in"], p["name"]): p for p in item.get("parameters", [])}
             params.update({(p["in"], p["name"]): p for p in op.get("parameters", [])})
@@ -76,7 +83,7 @@ def render_client(generator, version, document, mapping):
             if fields:
                 path_params = "Some(serde_json::json!({" + ", ".join(fields) + "}))"
             if any(kind == "query" for kind, _ in params):
-                ty = type_path(generator, version, "requests", prefix + "Query")
+                ty = type_path(generator, version, "requests", prefix + "Query", namespace)
                 required = any(kind == "query" and p.get("required") for (kind, _), p in params.items())
                 args.append(f"query: {'&' + ty if required else 'Option<&' + ty + '>'}")
                 query = "Some(query)" if required else "query"
@@ -86,7 +93,7 @@ def render_client(generator, version, document, mapping):
                 if set(request["content"]) != {"application/json"}:
                     raise ValueError(f"{operation}: unsupported request content")
                 ty = schema_type(generator, mapping, request["content"]["application/json"]["schema"],
-                                 type_path(generator, version, "requests", prefix + "Body"))
+                                 type_path(generator, version, "requests", prefix + "Body", namespace), namespace)
                 required = request.get("required")
                 args.append(f"body: {'&' + ty if required else 'Option<&' + ty + '>'}")
                 body = "Some(body)" if required else "body"
@@ -102,7 +109,7 @@ def render_client(generator, version, document, mapping):
             if kind == "sse":
                 ty = schema_type(
                     generator, mapping, op["responses"][status]["content"]["text/event-stream"]["schema"],
-                    type_path(generator, version, "events", f"{prefix}Event{status}TextEventStream"),
+                    type_path(generator, version, "events", f"{prefix}Event{status}TextEventStream", namespace), namespace,
                 )
                 result = f"crate::EventStream<{ty}>"
                 args.append("options: crate::SseOptions")
@@ -112,7 +119,7 @@ def render_client(generator, version, document, mapping):
             elif kind == "json":
                 result = schema_type(
                     generator, mapping, op["responses"][status]["content"]["application/json"]["schema"],
-                    type_path(generator, version, "responses", f"{prefix}Response{status}"),
+                    type_path(generator, version, "responses", f"{prefix}Response{status}", namespace), namespace,
                 )
                 call = "operation::<_, S>(request, |body| self.0.decode_json(body))"
             else:
@@ -127,6 +134,9 @@ def render_client(generator, version, document, mapping):
                     f"        self.{rust_name}_with_options({', '.join(forward)}).await\n    }}"
                 )
                 rust_name += "_with_options"
+                if rust_name in names:
+                    raise ValueError(f"Duplicate Rust method {rust_name}")
+                names.add(rust_name)
                 args.append("options: Option<&crate::RequestOptions>")
                 apply = (
                     "        if let Some(options) = options {\n"
@@ -146,7 +156,19 @@ def render_client(generator, version, document, mapping):
                 f"{apply}"
                 f"        self.0.{call}.await\n    }}"
             )
-            registry.append(f"    ({string(operation)}, {string(verb.upper())}, {string(f'/api/v{version}{path}')}),")
+            registry.append(f"    ({string(operation)}, {string(verb.upper())}, {string(f'/api/v{api_version}{path}')}),")
+    return methods, registry
+
+
+def render_client(generator, version, document, mapping, extras=()):
+    names, routes = set(), set()
+    methods, registry = render_operations(generator, version, document, mapping, PUBLIC_TYPES,
+                                          names, routes, version)
+    for extra_generator, extra_document, extra_mapping, namespace in extras:
+        more_methods, more_registry = render_operations(
+            extra_generator, 1, extra_document, extra_mapping, namespace, names, routes, version)
+        methods.extend(more_methods)
+        registry.extend(more_registry)
     entry = """pub use crate::{
     ClientOptions, LaunchError, LifecycleEvent, LifecycleEventKind, ServerHandle, ServerOptions,
     create_code_agent_server, register_event_cb, unregister_event_cb,
@@ -167,7 +189,7 @@ pub use crate::{
 };"""
     return HEADER + f"""
 {entry}
-/// (operation ID, HTTP method, versioned path template) for each public operation.
+/// (operation ID, HTTP method, versioned path template) for each generated operation.
 pub const OPERATIONS: &[(&str, &str, &str)] = &[
 {chr(10).join(registry)}
 ];
@@ -238,7 +260,7 @@ def render_types(blocks, namespace):
     return "\n".join(types) + "\n"
 
 
-def internal_types(document, public_documents, public_generator, mappings):
+def internal_types(document, public_documents, public_generator, mappings, namespace=INTERNAL_TYPES):
     schemas = document["components"]["schemas"]
     needed = set()
     pending = list(references(document["paths"]))
@@ -255,18 +277,26 @@ def internal_types(document, public_documents, public_generator, mappings):
         for name in identical_components(schemas, public["components"]["schemas"]):
             path = public_generator.paths[mapping[name]].removeprefix("crate::")
             reexports[name] = f"crate::generated::types::{path}"
-    return render_types(dict(generator.files(reexports)), "crate::generated::types::internal")
+    types = render_types(dict(generator.files(reexports)), namespace)
+    return types, (generator, document, {name: name for name in schemas}, namespace)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("v1", nargs="?", type=Path)
     parser.add_argument("v2", nargs="?", type=Path)
+    parser.add_argument("--edition", choices=("public", "full"), default="public")
+    parser.add_argument("--output", type=Path, default=OUTPUT)
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--internal", type=Path, help="read internal types from this OpenAPI snapshot")
     source.add_argument("--from-source", action="store_true",
                         help="collect internal types from the local Rust contracts")
     args = parser.parse_args()
+    if args.edition == "full":
+        if not (args.internal or args.from_source):
+            parser.error("full edition requires --internal or --from-source")
+        if args.output.resolve() == OUTPUT.resolve():
+            parser.error("full edition requires a separate --output directory")
     default_dir = ROOT / "contracts/openapi"
     documents = [public_document(load_document(path)) for path in (
         args.v1 or default_dir / "openapi-v1.json", args.v2 or default_dir / "openapi-v2.json",
@@ -279,20 +309,25 @@ def main():
         internal = load_document(args.internal)
     elif args.from_source:
         internal = json.loads(subprocess.check_output(
-            ["cargo", "run", "--quiet", "--locked", "-p", "core-openapi", "--", "internal-types"],
+            ["cargo", "run", "--quiet", "--locked", "-p", "core-openapi", "--",
+             "internal-types"],
             cwd=ROOT,
         ))
     files = {
         "mod.rs": HEADER + "pub mod types;\npub mod v1;\npub mod v2;\n",
         "types.rs": render_types(blocks, "crate::generated::types"),
     }
+    extras = []
     if internal is not None:
         files["types.rs"] += '\n#[path = "internal_types.rs"]\npub mod internal;\n'
-        files["internal_types.rs"] = internal_types(internal, documents, generator, mappings)
+        files["internal_types.rs"], bindings = internal_types(internal, documents, generator, mappings)
+        extras.append(bindings)
     for version, document in enumerate(documents, 1):
-        files[f"v{version}.rs"] = render_client(generator, version, document, mappings[version - 1])
-    stale = [OUTPUT / "internal_types.rs"] if internal is None and (OUTPUT / "internal_types.rs").exists() else []
-    publish_rust_files(OUTPUT, {Path(name): content for name, content in files.items()}, stale)
+        files[f"v{version}.rs"] = render_client(generator, version, document, mappings[version - 1],
+                                                extras if version == 2 and args.edition == "full" else ())
+    args.output.mkdir(parents=True, exist_ok=True)
+    stale = [args.output / "internal_types.rs"] if internal is None and (args.output / "internal_types.rs").exists() else []
+    publish_rust_files(args.output, {Path(name): content for name, content in files.items()}, stale)
 
 
 if __name__ == "__main__":

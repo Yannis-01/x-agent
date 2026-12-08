@@ -1,0 +1,95 @@
+# Agent协同 · Agent Team 设计：配置
+
+> 本文是 [Agent协同 · Agent Team（团队）设计](../team.md) 的一部分，包含原设计文档的第 3.1.6.10 节。各章内容原样保留，章节编号沿用拆分前的设计文档。
+
+## 3.1.6.10 配置设计
+
+> **实现状态**：🟡 本节按合并设计 §2.9 口径定稿；兼容环境变量由宿主统一解析，团队不自行解析、不另设读取点。Task / Collaboration 两个包的代码均待落地。
+
+配置分三类，**不混用**：能力开关（兼容启动参数/环境变量，任一开启即启用）、团队侧 settings 强类型字段（行为参数）、Task 侧配额与通知预算变量（团队只消费结果，不读取）。
+
+### 1. 三类配置总览
+
+| 类别 | 载体 | 解析方 | 团队侧用法 |
+|---|---|---|---|
+| ① 能力开关 | `--agent-teams`（启动参数）、`CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS`（环境变量） | 宿主统一解析 | 决定团队工具是否注册、建队是否受理；创建成员时把开关传给成员会话 |
+| ② 团队行为参数 | settings 强类型字段 | `ConfigSchemaRegistry::register_fields` + `SettingsProvider::read_config` | 成员运行方式、默认模型、先出计划默认、保留期 |
+| ③ 配额与通知预算 | 兼容环境变量 | 宿主与 Task 服务 | 深度/并发门控由 Task 服务与子代理执行；通知预算由 Task 服务读取，团队不重复读取 |
+
+### 2. 能力开关
+
+| 项 | 约定 |
+|---|---|
+| 键 | `--agent-teams`（启动参数）、`CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS`（环境变量）；**任一开启即启用** |
+| 默认 | 关闭 |
+| 生效 | 建队与成员创建时读取；**创建成员时把该开关传给成员会话**（成员会话继承团队能力标记，用于恢复与身份补齐） |
+| 关闭时行为 | 团队工具（建队/解散/成员管理/发消息）**不注册**到 `ToolCatalog`；即便工具清单已随会话恢复带入，建队与成员派发也直接拒绝并返回"功能未开启"；`team.*` 事件不发射；已有档案仍可只读查看，但不提供任何写接口 |
+| 冲突口径 | 两个来源只要有一个开启即为启用；不存在"环境变量优先于启动参数"的二次判定，避免出现第二个开关事实源 |
+| 不做的事 | 本期不新增独立的 feature flag 键；是否把总开关迁到特性开关接口（`FeatureFlagSdk::is_on`）由配置插件确认后另行登记（**待落地**） |
+
+### 3. 团队行为参数（settings 强类型字段）
+
+全部字段经 `ConfigSchemaRegistry::register_fields(Registration)` 注册为强类型字段（**不是**任意 key/value），并在绑定工作区后用 `SettingsProvider::read_config(&BoundWorkspace, Option<ConfigSource>)` 读取；工作区绑定用 `SettingsProvider::bind_workspace(WorkspaceBinding)`。
+
+| 字段 | 类型 | 取值 | 默认 | 生效时机 | 说明 |
+|---|---|---|---|---|---|
+| `teammateMode` | 枚举 | 本期只接受 `in-process` | `in-process` | 建队时读取并缓存在会话级团队状态 | `auto` / `tmux` / `iTerm2` 属分屏形态（**后置**）：合并设计 §2.3.3-2 的 `auto` 分支顺序（已有降级标记 → 非交互 → tmux → iTerm2 → 外部 tmux → 缺分屏则记本会话降级并通知）在跨进程后端落地后启用；本期配置这些值返回参数错误并给出可操作说明，不做静默降级 |
+| `teammateDefaultModel` | 三态枚举 | `Specific{ provider, model, reasoning_effort, max_tokens }` / `Inherit` / `None` | `None` | 成员创建时 | `Specific` → 填进 `AgentOptions.model`；`Inherit` → 不填 `AgentOptions.model`，由 agent-runtime 继承 leader 模型；`None` → 回退硬编码默认模型（F-TC-11 三态语义）。成员模型的有效值按"调用指定 → 定义指定 → 父级 → 成员默认"取首个命中 |
+| `planModeRequired` | bool | true / false | 由 `CODEAGENT3_PLAN_MODE_REQUIRED` 决定（环境默认值） | 成员创建时 | 先出计划要求：派生时的显式设置优先于会话默认和环境默认；为 true 时只授予规划能力，批准与计划版本绑定，批准后按真实权限模式重新装配 |
+| `cleanupPeriodDays` | u32 | ≥ 0 | 30 | 启动时读一次 | 任务记录保留期：超期归档或删除；`0` 表示不按保留期自动清理 |
+| `team.orphanRetentionDays` | u32 | ≥ 1 | 7 | 启动时读一次 | 孤儿团队保留期，与 `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` 同义；见第 5 节的优先级口径 |
+
+读取与冻结约定：
+
+1. 建队时读一次并缓存在会话级团队状态；运行期改配置不回溯生效，需要生效须新建团队。
+2. 字段缺失或类型不合法时取上表默认值并记一次 WARN（`error.type = invalid_value`），不因单个字段坏值导致建队失败。
+3. 保留期只由团队读取；Task 记录保留期由 Task 服务按自身字段处理，两者不互相借用。
+
+### 4. 派生、配额与启动（宿主解析，团队与子代理消费结果）
+
+| 变量 | 默认与作用 |
+|---|---|
+| `CODEAGENT_MAX_NESTED_AGENT_DEPTH` | `5`。深度从 0 计，超过上限拒绝派生 |
+| `CODEAGENT_MAX_RUNNING_SUBAGENTS_PER_SESSION` | `10`。单会话派发上限，按根会话原子预留，已预留槽位计入；会话满直接拒绝。同一次工具响应中超过 10 个并行调用的部分在工具调度器内排队，单批工具并发 10 由宿主有效配置控制 |
+| `CODEAGENT3_TEAMMATE_COMMAND` | 可选的受信任启动程序路径，供成员后端启动外部执行体时使用；未设置时 in-process 成员直接经 `run_agent` 启动，不做任何外部程序调用。派生时显式设置优先于会话默认和环境默认 |
+
+团队不自行计数、不另建槽位登记：配额由 `QuotaReservation` 在 Task 服务侧预留与释放，团队只把拒绝原因原样返回给调用方。
+
+### 5. 清理与保留
+
+| 变量 | 默认与作用 |
+|---|---|
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS` | `7` 天。保留天数仅接受正整数，非法值回退默认并告警一次 |
+| `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DISABLED` | 默认**未禁用**；禁用值为 `1`。置位后整体关闭孤儿团队清理，不做保留期判定 |
+| 优先级口径 | 两者与 `team.orphanRetentionDays` 指向同一语义，以宿主解析后的有效值为准；团队侧只读一处有效值，避免两个默认值打架（**待落地**：最终由谁持有权威值需与 Task/配置负责人确认） |
+
+回收动作：只清理"能解析 + 非当前会话 + 无活跃分屏成员 + 超保留期"的档案；先处理已登记工作树，再清团队目录；任务记录按 `cleanupPeriodDays`（默认 30 天）归档或删除；无法确认时记待处理，其它团队继续。
+
+### 6. 通知预算（Task 服务读取，团队不重复读取）
+
+| 变量 | 默认 | 封顶 | 说明 |
+|---|---|---|---|
+| `TASK_NOTIFICATION_RESULT_MAX_CHARS` | 8,000 字符 | 32,000 | 通知结果摘要长度；成员一轮汇报摘要约 120 字符，远低于该预算 |
+| `TASK_NOTIFICATION_MAX_PER_TURN` | 5 条 | 200 条 | 每轮通知条数；默认值存在规格冲突（子代理规格约 5 条、环境审计表默认 10 条），本期取 5 条并保留变量覆写与硬上限，由接口/客户端负责人确认（见合并设计 §2.10） |
+| `TASK_NOTIFICATION_MAX_CHARS_PER_TURN` | 32,000 字符 | 160,000 | 每轮通知总字符预算，超预算留到下一轮 |
+
+团队只影响"成员汇报摘要"这一项（约 120 字符），不读取上述三个变量、不做二次截断。
+
+### 7. 解析规则与非法值
+
+1. **兼容环境变量由宿主统一解析**：团队侧不调用环境变量读取、不缓存原始字符串，只消费解析后的有效值。
+2. 配额取有效正整数；非法值（负数、非数字、空串）**回退默认并对该配置项记录一次告警**——同一次进程生命周期内同一配置项只告警一次，不逐次刷屏。
+3. 硬上限按规格有效（如通知预算封顶 32,000 / 200 / 160,000），配置试图超过上限时按上限生效并告警一次。
+4. 团队总开关缺失或非法时按"关闭"处理，并记 `team switch unreadable`（WARN，与第 2 条第 2 点共用限频）。
+5. 后台总开关优先于自动切换（`CODEAGENT3_DISABLE_BACKGROUND_TASKS` / `CODEAGENT3_AUTO_BACKGROUND_TASKS` 等 Task 侧开关）：这些开关只影响 Task 服务，团队不参与判定；后台不可用时团队按"同步执行 + 不登记任务则仅会话转录可查"降级。
+
+### 8. 待落地清单
+
+| 项 | 状态 | 说明 |
+|---|---|---|
+| 总开关是否迁到特性开关接口 | ⛔ 待落地 | 本期按 `--agent-teams` / `CODEAGENT3_EXPERIMENTAL_AGENT_TEAMS` 执行；`FeatureFlagSdk::is_on` 的键与注册时机需配置插件确认 |
+| `teammateMode` 的 `auto` / 分屏枚举值 | ⛔ 后置 | 依赖跨进程成员形态与分屏探测，本期只接受 `in-process` |
+| 保留期三处来源的权威值 | ⛔ 待落地 | `CODEAGENT_CLEANUP_ORPHANED_TEAMS_DAYS`、`..._DISABLED` 与 `team.orphanRetentionDays` 需与 Task/配置负责人定唯一权威 |
+| `TASK_NOTIFICATION_MAX_PER_TURN` 默认值冲突 | ⛔ 待落地 | 5 条与 10 条取一，需接口/客户端负责人确认 |
+| settings 字段注册的 schema 版本与迁移 | ⛔ 待落地 | 注册单元与命名空间需与配置插件确认后再定 |
+

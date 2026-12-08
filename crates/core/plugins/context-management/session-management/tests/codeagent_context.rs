@@ -7,6 +7,7 @@ use codeagent_plugin_session_management::ContextServiceSnapshot;
 mod support;
 
 use support::env_lock::env_lock;
+use support::prompt::{FakePrompt, FakePromptPlugin};
 
 use std::convert::Infallible;
 use std::path::PathBuf;
@@ -17,7 +18,8 @@ use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlug
 use context_management_contracts::BoxFuture;
 use context_management_contracts::DecisionAction;
 use context_management_contracts::context::context_attachments::{
-    AttachmentSectionHandle, AttachmentSerializeService, StaticAttachmentProvider,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSectionHandle,
+    AttachmentSerializeService, StaticAttachmentProvider,
 };
 use context_management_contracts::context::context_token_meter::{
     AgentTokenDetail, AttachmentEstimator, CategoryOpts, ContextTokenMeterApi, ContextWindowLimits,
@@ -25,15 +27,14 @@ use context_management_contracts::context::context_token_meter::{
     TokenCategory, TokenDetails, TokenEstimate,
 };
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent,
-    ContextPromptService, ContextService, ContextTokenMeterService,
+    ContextAttachmentsService, ContextPostContextEvent, ContextPreContextEvent, ContextService,
+    ContextTokenMeterService,
 };
 use context_management_contracts::context::{
     Attachment, AttachmentContext, AttachmentType, ContextAttachmentsApi, ContextCommandArgs,
-    ContextPromptApi, HookHandle, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
-    PostSystemPromptHook, PreContextDecision, PreContextPayload, PromptError, PromptOpts,
-    PromptSection, PromptSectionHandle, RequestContext, SessionWriteError, SystemMessageEdit,
-    ViewError, parse_context_command,
+    NormalizedTokenUsage, PostContextDecision, PostContextPayload, PreContextDecision,
+    PreContextPayload, RequestContext, SessionWriteError, SystemMessageEdit, ViewError,
+    parse_context_command,
 };
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
@@ -61,140 +62,6 @@ use core_contracts::SessionId;
 use model_access_contracts::inference::{
     AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock, ToolSchema,
 };
-
-/// 假提示词服务的共享状态：固定文本、是否把 cwd 拼成第二段，以及调用留痕。
-struct PromptState {
-    text: String,
-    include_cwd: bool,
-    /// `true` 时失效请求回报失败：用于确认删除会话不被缓存清理失败拖累。
-    fail_invalidate: bool,
-    /// 每次组装收到的选项；断言在回调之外进行。
-    seen: Mutex<Option<PromptOpts>>,
-    /// 收到失效请求的会话；用于确认删除会话时缓存被清。
-    invalidated: Mutex<Vec<SessionId>>,
-}
-
-/// 固定返回单段系统提示的 `ContextPromptApi` 假实现。
-#[derive(Clone)]
-struct FakePrompt(Arc<PromptState>);
-
-impl FakePrompt {
-    fn new(text: &str) -> Self {
-        Self::build(text, false, false)
-    }
-
-    /// 把会话 cwd 作为额外段落拼进提示词：用于确认 cwd 真的流到了提示词组装。
-    fn with_cwd(text: &str) -> Self {
-        Self::build(text, true, false)
-    }
-
-    /// 失效请求一律失败：用于确认 `delete_session_context` 仍成功返回。
-    fn with_failing_invalidate(text: &str) -> Self {
-        Self::build(text, false, true)
-    }
-
-    fn build(text: &str, include_cwd: bool, fail_invalidate: bool) -> Self {
-        Self(Arc::new(PromptState {
-            text: text.to_string(),
-            include_cwd,
-            fail_invalidate,
-            seen: Mutex::new(None),
-            invalidated: Mutex::new(Vec::new()),
-        }))
-    }
-
-    fn seen(&self) -> Option<PromptOpts> {
-        self.0.seen.lock().unwrap().clone()
-    }
-
-    fn invalidated(&self) -> Vec<SessionId> {
-        self.0.invalidated.lock().unwrap().clone()
-    }
-}
-
-impl ContextPromptApi for FakePrompt {
-    fn get_system_prompt<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-        opts: PromptOpts,
-    ) -> BoxFuture<'a, Result<Vec<String>, PromptError>> {
-        *self.0.seen.lock().unwrap() = Some(opts.clone());
-        let mut sections = vec![self.0.text.clone()];
-        if self.0.include_cwd
-            && let Some(cwd) = &opts.cwd
-        {
-            sections.push(format!("CWD:{cwd}"));
-        }
-        Box::pin(async move { Ok(sections) })
-    }
-
-    fn register_post_system_prompt_hook(
-        &self,
-        _hook: PostSystemPromptHook,
-    ) -> Result<HookHandle, PromptError> {
-        Ok(HookHandle { id: 1 })
-    }
-
-    fn unregister_post_system_prompt_hook(&self, _handle: HookHandle) -> Result<(), PromptError> {
-        Ok(())
-    }
-
-    fn register_section(
-        &self,
-        _section: PromptSection,
-    ) -> Result<PromptSectionHandle, PromptError> {
-        Ok(PromptSectionHandle { id: 1 })
-    }
-
-    fn unregister_section(&self, _handle: PromptSectionHandle) -> Result<(), PromptError> {
-        Ok(())
-    }
-
-    fn register_system_prompt_template(&self, _template: String) -> Result<(), PromptError> {
-        Ok(())
-    }
-
-    fn invalidate_sections(&self, session_id: &SessionId) -> Result<(), PromptError> {
-        self.0.invalidated.lock().unwrap().push(session_id.clone());
-        if self.0.fail_invalidate {
-            return Err(PromptError::BuildFailed("invalidate failed".into()));
-        }
-        Ok(())
-    }
-}
-
-/// 把假提示词服务发布为当前代次的 `ContextPromptService`。
-struct FakePromptPlugin;
-
-impl Plugin for FakePromptPlugin {
-    type Config = FakePrompt;
-    type Input = FakePrompt;
-    type PrepareError = Infallible;
-    type ApplyError = ResourceError;
-
-    fn name(&self) -> &str {
-        ContextPromptService::NAME
-    }
-
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
-        Ok(config)
-    }
-
-    fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-    }
-
-    async fn apply(
-        &self,
-        context: PluginRunContext,
-        prompt: &Self::Input,
-    ) -> Result<(), Self::ApplyError> {
-        context.provide(Arc::new(ContextPromptService {
-            api: Box::new(prompt.clone()),
-        }))?;
-        Ok(())
-    }
-}
 
 /// 依次挂载 `FakeSessionPlugin` → `FakePromptPlugin`（"SYS"）→ `ContextPlugin`。
 async fn mounted(fake: Arc<support::FakeSession>) -> (Runtime, Context, Arc<ContextService>) {
@@ -385,12 +252,12 @@ fn assert_default_assembly(
     session_id: &SessionId,
 ) {
     assert_eq!(request.session_id, *session_id);
-    assert_eq!(system_texts(&request), ["SYS"]);
+    assert_eq!(system_texts(request), ["SYS"]);
     // 请求消息是模型适配器格式：条数、顺序与会话快照一致，角色与文本原样带出。
     let snapshot = fake.messages_snapshot();
     assert_eq!(request.messages.len(), snapshot.len());
     for (message, original) in request.messages.iter().zip(&snapshot) {
-        assert_adapter_text_message(message, original.role.clone(), "t");
+        assert_adapter_text_message(message, original.role, "t");
     }
     assert_eq!(request.revision.revision_id, fake.revision().to_string());
     assert_eq!(request.model, model());
@@ -398,6 +265,7 @@ fn assert_default_assembly(
 }
 
 /// 由附件生成的消息：用户侧附件消息，单个 `changed_files` 附件块。
+#[allow(dead_code)]
 fn assert_attachment_message(message: &Message, text: &str) {
     assert_eq!(message.role, MessageRole::User);
     assert_eq!(message.kind, MessageKind::Attachment);
@@ -694,6 +562,13 @@ impl Plugin for FakeMeterPlugin {
 struct NonStringSerializer;
 
 impl ContextAttachmentsApi for NonStringSerializer {
+    fn collect_attachments<'a>(
+        &'a self,
+        _payload: AttachmentCollectPayload,
+    ) -> BoxFuture<'a, Vec<Attachment>> {
+        Box::pin(async { Vec::new() })
+    }
+
     fn static_attachments(&self, _context: &AttachmentContext) -> Vec<Attachment> {
         Vec::new()
     }
@@ -787,6 +662,13 @@ impl Plugin for FakeAttachmentsPlugin {
 struct StaticAttachments;
 
 impl ContextAttachmentsApi for StaticAttachments {
+    fn collect_attachments<'a>(
+        &'a self,
+        _payload: AttachmentCollectPayload,
+    ) -> BoxFuture<'a, Vec<Attachment>> {
+        Box::pin(async { Vec::new() })
+    }
+
     fn static_attachments(&self, _context: &AttachmentContext) -> Vec<Attachment> {
         vec![Attachment {
             r#type: AttachmentType::File,
@@ -851,6 +733,107 @@ impl Plugin for StaticAttachmentsPlugin {
     ) -> Result<(), Self::ApplyError> {
         context.provide(Arc::new(ContextAttachmentsService {
             api: Box::new(StaticAttachments),
+        }))?;
+        Ok(())
+    }
+}
+
+/// 同时提供静态段与组装期收集的附件服务：静态段为 `static`，组装期收集为 `assembled`，
+/// 并记录组装期看到的窗口上限。
+struct StaticAndAssembledAttachments {
+    seen: Arc<Mutex<Option<(u64, u64, u64)>>>,
+}
+
+impl StaticAndAssembledAttachments {
+    fn file(text: &str) -> Attachment {
+        Attachment {
+            r#type: AttachmentType::ChangedFiles,
+            content: Arc::new(text.to_string()),
+        }
+    }
+}
+
+impl ContextAttachmentsApi for StaticAndAssembledAttachments {
+    fn collect_attachments<'a>(
+        &'a self,
+        payload: AttachmentCollectPayload,
+    ) -> BoxFuture<'a, Vec<Attachment>> {
+        Box::pin(async move {
+            if let AttachmentCollectPhase::ContextAssembly {
+                context_window,
+                max_input,
+                max_output,
+            } = payload.phase
+            {
+                *self.seen.lock().unwrap() = Some((context_window, max_input, max_output));
+            }
+            vec![Self::file("assembled")]
+        })
+    }
+
+    fn static_attachments(&self, _context: &AttachmentContext) -> Vec<Attachment> {
+        vec![Self::file("static")]
+    }
+
+    fn attachment_message(&self, _attachment: &Attachment) -> Result<Message, SessionWriteError> {
+        Err(SessionWriteError::SerializationFailed {
+            attachment_type: AttachmentType::ChangedFiles,
+        })
+    }
+
+    fn register_attachment_serialize_service(
+        &self,
+        _attachment_type: AttachmentType,
+        _serializer: Box<dyn AttachmentSerializeService>,
+    ) -> Result<(), SessionError> {
+        Ok(())
+    }
+
+    fn register_static_section(
+        &self,
+        _name: &str,
+        _get_attachment: Arc<StaticAttachmentProvider>,
+    ) -> Result<AttachmentSectionHandle, SessionError> {
+        Ok(AttachmentSectionHandle { id: 1 })
+    }
+
+    fn unregister_static_section(
+        &self,
+        _handle: AttachmentSectionHandle,
+    ) -> Result<(), SessionError> {
+        Ok(())
+    }
+}
+
+struct StaticAndAssembledPlugin;
+
+impl Plugin for StaticAndAssembledPlugin {
+    type Config = Arc<Mutex<Option<(u64, u64, u64)>>>;
+    type Input = Arc<Mutex<Option<(u64, u64, u64)>>>;
+    type PrepareError = Infallible;
+    type ApplyError = ResourceError;
+
+    fn name(&self) -> &str {
+        ContextAttachmentsService::NAME
+    }
+
+    fn prepare(&self, seen: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(seen)
+    }
+
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        seen: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        context.provide(Arc::new(ContextAttachmentsService {
+            api: Box::new(StaticAndAssembledAttachments {
+                seen: Arc::clone(seen),
+            }),
         }))?;
         Ok(())
     }
@@ -1084,6 +1067,8 @@ async fn wait_unregistered(context: &Arc<ContextService>, session_id: &SessionId
 
 #[path = "codeagent_context/hooks.rs"]
 mod hooks;
+#[path = "codeagent_context/query.rs"]
+mod query;
 #[path = "codeagent_context/report.rs"]
 mod report;
 #[path = "codeagent_context/request.rs"]

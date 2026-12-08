@@ -708,7 +708,9 @@ fn persisted_revision_holes_are_not_renumbered_by_the_loader() {
     ];
     let loaded = LoadedTranscript {
         records,
+        branch: None,
         read_failed: false,
+        format: Some(2),
     };
     assert_eq!(revisions(&loaded.records), [0, 2]);
     assert_eq!(
@@ -732,4 +734,50 @@ fn load_distinguishes_read_failure_from_an_absent_file() {
     let absent = load_from_disk(&missing);
     assert!(!absent.read_failed, "an absent file is a valid empty start");
     assert!(absent.records.is_empty());
+}
+
+#[test]
+fn branch_pointer_does_not_occupy_a_revision_and_is_exposed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(b"{\"type\":\"format\",\"version\":2}\n");
+    bytes.extend_from_slice(
+        b"{\"type\":\"branch\",\"parentSessionId\":\"parent\",\"parentRevision\":9}\n",
+    );
+    bytes.extend_from_slice(&user_line(0));
+    fs::write(&path, &bytes).unwrap();
+
+    let loaded = load_from_disk(&path);
+    assert_eq!(loaded.format, Some(2));
+    assert_eq!(
+        loaded.branch(),
+        Some(&BranchHead {
+            parent_session_id: "parent".to_owned(),
+            parent_revision: 9,
+        })
+    );
+    assert_eq!(
+        revisions(&loaded.records),
+        [0, 0, 0],
+        "版本头与分支指针都不占号，首条内容条目从 0 开始"
+    );
+    assert_eq!(
+        loaded.revision(),
+        1,
+        "写入侧只按内容条目计数，基线边界由 branch 载荷单独承载"
+    );
+}
+
+#[test]
+fn self_contained_transcript_has_no_branch_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("s.jsonl");
+    let mut bytes = b"{\"type\":\"format\",\"version\":2}\n".to_vec();
+    bytes.extend_from_slice(&user_line(0));
+    fs::write(&path, &bytes).unwrap();
+
+    let loaded = load_from_disk(&path);
+    assert!(loaded.branch().is_none());
+    assert_eq!(loaded.revision(), 1);
 }

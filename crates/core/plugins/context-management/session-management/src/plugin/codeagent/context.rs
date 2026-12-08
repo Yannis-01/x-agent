@@ -19,8 +19,12 @@ use cordis_plugin_sdk::{
     ServiceLookupError,
 };
 use core_runtime_services::http_server::HttpServerService;
+use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::context::Context;
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_context";
 
 #[path = "context_http.rs"]
 mod context_http;
@@ -53,14 +57,17 @@ impl Plugin for ContextPlugin {
         Ok(())
     }
 
-    fn inject(&self, (): &Self::Input) -> InjectSpec {
+    fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<SessionService>()
             .require::<ContextPromptService>()
             .optional::<HttpServerService>()
             .optional::<ContextTokenMeterService>()
+            .optional::<crate::codeagent::context_token_meter::ContextTokenBreakdownService>()
             .optional::<ToolCatalogService>()
             .optional::<ContextAttachmentsService>()
+            // 窗口上限以模型服务为准：缺席时回退计量服务。
+            .optional::<LlmRuntimeService>()
     }
 
     async fn apply(
@@ -71,7 +78,7 @@ impl Plugin for ContextPlugin {
         let session = context.service_snapshot::<SessionService>()?;
         let prompt = context.service_snapshot::<ContextPromptService>()?;
         let run = context.clone();
-        let api = Arc::new(Context::new(session, prompt, run));
+        let api = Arc::new(Context::new(Arc::clone(&session), prompt, run));
         register_recovery(&context, &api)?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
@@ -79,7 +86,23 @@ impl Plugin for ContextPlugin {
         // HTTP 端点依赖宿主是否提供 HTTP 服务：提供时注册，未提供时插件照常发布服务。
         if let Ok(http) = context.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&context)?;
-            context_http::register(&context, &registrar, Arc::clone(&service))?;
+            // 会话模型在请求时解析，句柄用根视图：它不随 apply 代次失效。
+            context_http::register(
+                &context,
+                &registrar,
+                Arc::clone(&service),
+                Arc::clone(&api),
+                context.context().root(),
+                Some(Arc::clone(&session)),
+            )?;
+        } else {
+            // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
+            tracing::info!(
+                target: LOG_TARGET,
+                plugin_name = ContextService::NAME,
+                error.type = "service_unavailable",
+                "session_http_endpoints_not_registered"
+            );
         }
         context.provide(service)?;
         Ok(())

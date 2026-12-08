@@ -9,7 +9,7 @@ use core_contracts::{ModelRef, ModelRouteScope};
 use model_access_contracts::{
     ModelSelectionError, ModelSelectionStore, SessionSelectionSource, StoredModelSelection,
 };
-use model_selection_storage::sqlite::{self as models, SelectionWriteError};
+use model_selection_storage::sqlite::{self as models, ModelWorkspaceMatch, SelectionWriteError};
 use rusqlite::{Connection, params};
 
 impl SqliteStore {
@@ -28,13 +28,15 @@ impl SqliteStore {
         scope: TurnAdmissionScope<'_>,
         workspace_id: Option<&str>,
         directory: Option<&str>,
-    ) -> StorageResult<Option<(ModelRouteScope, String)>> {
+        canonical_directory: Option<&str>,
+    ) -> StorageResult<ModelWorkspaceMatch> {
         self.with_read_connection(|db| {
             Ok(models::model_workspace_scope(
                 db,
                 scope,
                 workspace_id,
                 directory,
+                canonical_directory,
             )?)
         })
     }

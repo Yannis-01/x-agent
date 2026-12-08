@@ -93,7 +93,8 @@ pub fn init_entry(
     )))
 }
 
-/// 把 `Message` 编码为转录条目：盘上 `type` 由角色决定，`message` 为投影信封。
+/// 把 `Message` 编码为转录条目：盘上 `type` 由角色决定，`message` 为投影信封，消息种类写条目
+/// 顶层的 `subtype`（`Conversation` 不写）。
 pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
     let mut entry = transcript_input(
         chain_input(Some(message.uuid.clone()), &message.timestamp, cwd),
@@ -111,7 +112,48 @@ pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
     {
         entry.is_compact_summary = Some(value);
     }
+    // 消息种类落为条目顶层 `subtype`，与磁盘的 `type` + `subtype` 二级判别一致：压缩边界因此
+    // 被转录层按边界建链（`parentUuid = null`、`logicalParentUuid = 写前链尾`），不靠信封字段。
+    if let Some(subtype) = subtype_name(message.kind) {
+        entry
+            .meta
+            .insert(SUBTYPE.to_owned(), Value::String(subtype.to_owned()));
+    }
     entry
+}
+
+/// v2 操作条目：`type=system`、`subtype=v2op`，载荷放在顶层 `op` 字段。
+///
+/// 契约的 `EntryType::from_disk` 会把 `system` 归为消息条目；读侧在分类前先识别 `subtype=v2op`
+/// 并当作操作条目处理（见 `transcript_jsonl::format::record_kind`），因此不需要契约新增类别。
+pub(super) fn op_entry(op: Value, cwd: &Path, timestamp: &str) -> EntryInput {
+    let chain = chain_input(None, timestamp, cwd);
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        "subtype".to_owned(),
+        json!(crate::codeagent::transcript_jsonl::OP_SUBTYPE),
+    );
+    meta.insert("op".to_owned(), op);
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
+        chain,
+        meta,
+        r#type: MessageType::System,
+        is_meta: None,
+        is_auto_wake_up: None,
+        is_compact_summary: None,
+        tool_use_result: None,
+        is_visible_in_transcript_only: None,
+        attachment: None,
+        message: None,
+        entrypoint: None,
+        team_name: None,
+        agent_name: None,
+        prompt_id: None,
+        git_branch: None,
+        slug: None,
+        agent_id: None,
+        source_tool_assistant_uuid: None,
+    }))
 }
 
 /// 角色对应的盘上 `type`：`Tool` 角色落盘为 `user`，真实角色由信封 `role` 保留。
@@ -125,11 +167,12 @@ pub fn disk_type(role: MessageRole) -> MessageType {
 
 /// 把盘上条目投影为会话视图元素。
 ///
-/// - `type` 不是 `user|assistant|system|attachment`，或带 `subtype` → [`Projected::Other`]；
+/// - `type` 不是 `user|assistant|system|attachment`，或没有 `message` 信封 → [`Projected::Other`]；
 /// - `is_meta == true` 且 `message.subtype == "init"` → [`Projected::Init`]；
 /// - `message.role` 可识别 → [`Projected::Message`]：`uuid`/`timestamp` 取条目顶层（缺失为空串），
 ///   其余字段取自信封；没有信封字段的外部条目退化为基础投影（`id` 为空、`kind` 为
 ///   `Conversation`、无用量等）；
+/// - 消息种类取条目顶层 `subtype`（缺失按 `Conversation`），不读信封里的 `kind`；
 /// - 其余 → [`Projected::Other`]。
 pub fn project(entry: &EntryValue) -> Projected {
     if !is_message_entry(entry) {
@@ -158,10 +201,10 @@ pub fn project(entry: &EntryValue) -> Projected {
         id: MessageId(text_or_empty(message.get("id"))),
         uuid: text_or_empty(entry.get("uuid")),
         role,
-        kind: message
-            .get("kind")
+        kind: entry
+            .get(SUBTYPE)
             .and_then(Value::as_str)
-            .and_then(parse_kind)
+            .and_then(parse_subtype)
             .unwrap_or(MessageKind::Conversation),
         content: parse_blocks(message.get("content")),
         timestamp: text_or_empty(entry.get("timestamp")),
@@ -227,6 +270,36 @@ fn message_meta(entry: &Value) -> BTreeMap<String, Value> {
     }
     meta
 }
+
+/// 恢复统计用：该条目是否因 `message.role` 不认识而被 [`project`] 丢弃。
+///
+/// 只做与 [`project`] 一致的判定，供恢复循环聚合计数；`project` 本身不改签名或行为。
+pub fn drops_unknown_role(entry: &EntryValue) -> bool {
+    if !is_message_entry(entry) {
+        return false;
+    }
+    let Some(message) = entry.get("message").and_then(Value::as_object) else {
+        return false;
+    };
+    message
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| parse_role(role).is_none())
+}
+
+/// 恢复统计用：该条目 `message.kind` 有值但不认识（[`project`] 会退化成 `Conversation`）。
+pub fn unknown_message_kind(entry: &EntryValue) -> Option<&str> {
+    if !is_message_entry(entry) {
+        return None;
+    }
+    let message = entry.get("message")?.as_object()?;
+    let kind = message.get("kind")?.as_str()?;
+    parse_kind(kind).is_none().then_some(kind)
+}
+
+/// 消息种类在转录条目里的字段名：与磁盘 `type` 一起做二级判别（压缩/回退边界用 `system` +
+/// `subtype`），不再在信封里另写 `kind`。
+const SUBTYPE: &str = "subtype";
 
 /// 权限模式在转录中的名称。
 pub fn permission_mode_name(mode: PermissionMode) -> &'static str {
@@ -323,7 +396,6 @@ fn envelope(message: &Message) -> Value {
         "role": role_name(message.role),
         "content": message.content.iter().map(block_value).collect::<Vec<_>>(),
         "id": message.id,
-        "kind": kind_name(message.kind),
         "modelResponseId": message.model_response_id,
         "usage": message.usage.as_ref().map(usage_value),
         "synthesized": message.synthesized,
@@ -372,12 +444,13 @@ fn usage_value(usage: &NormalizedTokenUsage) -> Value {
     })
 }
 
-/// `type` 属于消息类型，且不带 `subtype`（`null` 视为不带）。
+/// `type` 属于消息类型。压缩/回退边界另在顶层带 `subtype`，但只有带 `message` 信封的条目才会
+/// 投影成消息：外部写入的边界条目没有信封，按 [`Projected::Other`] 处理。
 fn is_message_entry(entry: &EntryValue) -> bool {
     matches!(
         entry.get("type").and_then(Value::as_str),
         Some("user" | "assistant" | "system" | "attachment")
-    ) && entry.get("subtype").is_none_or(|subtype| subtype.is_null())
+    )
 }
 
 fn init_info(message: &Map<String, Value>) -> InitInfo {
@@ -482,26 +555,35 @@ fn parse_role(name: &str) -> Option<MessageRole> {
     }
 }
 
-fn kind_name(kind: MessageKind) -> &'static str {
+/// 消息种类对应的条目顶层 `subtype`；`Conversation` 是默认种类，不写 `subtype`。
+fn subtype_name(kind: MessageKind) -> Option<&'static str> {
     match kind {
-        MessageKind::Conversation => "conversation",
-        MessageKind::Attachment => "attachment",
-        MessageKind::HookResult => "hook_result",
-        MessageKind::Command => "command",
-        MessageKind::CompactBoundary => "compact_boundary",
-        MessageKind::RevertBoundary => "revert_boundary",
+        MessageKind::Conversation => None,
+        MessageKind::Attachment => Some("attachment"),
+        MessageKind::HookResult => Some("hook_result"),
+        MessageKind::Command => Some("command"),
+        MessageKind::CompactBoundary => Some("compact_boundary"),
+        MessageKind::RevertBoundary => Some("revert_boundary"),
     }
 }
 
-fn parse_kind(name: &str) -> Option<MessageKind> {
+fn parse_subtype(name: &str) -> Option<MessageKind> {
     match name {
-        "conversation" => Some(MessageKind::Conversation),
         "attachment" => Some(MessageKind::Attachment),
         "hook_result" => Some(MessageKind::HookResult),
         "command" => Some(MessageKind::Command),
         "compact_boundary" => Some(MessageKind::CompactBoundary),
         "revert_boundary" => Some(MessageKind::RevertBoundary),
         _ => None,
+    }
+}
+
+/// 旧格式信封里 `message.kind` 的名称解析：只服务恢复统计（[`unknown_message_kind`]），
+/// 新格式不再写该字段；名称与 `subtype` 共用，额外接受默认种类 `conversation`。
+fn parse_kind(name: &str) -> Option<MessageKind> {
+    match name {
+        "conversation" => Some(MessageKind::Conversation),
+        other => parse_subtype(other),
     }
 }
 

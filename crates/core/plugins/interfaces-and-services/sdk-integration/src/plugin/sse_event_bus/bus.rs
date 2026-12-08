@@ -25,7 +25,7 @@ use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::sync::broadcast::{self, Sender};
 
 /// 非流式通知全局广播容量。
-pub const BROADCAST_CAPACITY: usize = 4096;
+pub const BROADCAST_CAPACITY: usize = 1024;
 /// 流式增量定向通道容量。token 级瞬态，lagging 即丢（收端推 stream_reset）。
 pub const STREAMING_CHANNEL_CAPACITY: usize = 512;
 

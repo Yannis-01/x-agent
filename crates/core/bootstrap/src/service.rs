@@ -91,7 +91,6 @@ pub(crate) mod stop_control;
 pub(crate) mod worker_health;
 mod worker_startup;
 pub use worker_startup::{InstalledWorkerRuntime, WorkerBinding};
-mod ui;
 pub(crate) mod wasi_memory;
 pub(crate) mod wasi_online;
 mod wasi_tool;
@@ -121,7 +120,6 @@ pub struct LocalService {
     // holds a Weak reference, so the owner must outlive the tool plugins.
     #[allow(dead_code)]
     subprocess_host: Option<Arc<codeagent_plugin_local_subprocess_executor::LocalSubprocessHost>>,
-    pub(crate) resident_sdk: bool,
     sdk_ready: Option<crate::cli::sdk_serve::ReadyOutput>,
     transport: Transport,
     bucket: rate_limit::TokenBucket,
@@ -159,6 +157,10 @@ pub struct LocalService {
 type PersistenceService = SqliteStore;
 
 impl LocalService {
+    pub(crate) fn bind_resident_sdk_device(&mut self, device_id: String) {
+        self.state.resident_device_id = Some(Arc::from(device_id));
+    }
+
     pub fn with_release_query(
         mut self,
         config: codeagent_plugin_updates_and_operations::ReleaseQueryConfig,
@@ -174,6 +176,16 @@ impl LocalService {
     ) -> Self {
         self.authenticated_user_profile = Some(profile);
         self
+    }
+
+    /// Trusted host control for native modules. This does not expose a client installation API.
+    pub fn native_plugin_loader(&self) -> io::Result<cordis_loader::PluginLoader> {
+        self.runtime
+            .context()
+            .get::<cordis_loader::PluginLoader>()
+            .map_err(io::Error::other)?
+            .call(|loader, _| loader.clone())
+            .map_err(io::Error::other)
     }
 
     /// Obtain the filesystem service for trusted, already authorized callers.

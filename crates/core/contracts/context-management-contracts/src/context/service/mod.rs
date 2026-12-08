@@ -20,6 +20,8 @@ pub mod context_prompt_llm;
 pub mod context_prompt_optimize;
 #[path = "../../service/context-prompt-suggestion/mod.rs"]
 pub mod context_prompt_suggestion;
+#[path = "../../service/context-query/mod.rs"]
+pub mod context_query;
 #[path = "../../service/context-recap/mod.rs"]
 pub mod context_recap;
 
@@ -32,4 +34,5 @@ pub use context_persist::ContextPersistService;
 pub use context_prompt_llm::ContextPromptLlmService;
 pub use context_prompt_optimize::ContextPromptOptimizeService;
 pub use context_prompt_suggestion::ContextPromptSuggestionService;
+pub use context_query::ContextQueryResultEvent;
 pub use context_recap::ContextRecapService;

@@ -4,6 +4,10 @@
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 mod support;
 
+use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageEvent, LoopStageNotification,
+};
 use codeagent_plugin_session_management::codeagent::context_prompt::ContextPrompt;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
 use context_management_contracts::context::context_prompt::{
@@ -13,15 +17,14 @@ use context_management_contracts::context::context_prompt::{
 use context_management_contracts::context::service::ContextPromptService;
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
 use context_management_contracts::pending_deps::ToolsContext;
-use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::pending_deps::{
-    SessionStartEvent, SessionStartPayload, SessionStartSource, TurnStartEvent, TurnStartPayload,
+    SessionStartEvent, SessionStartPayload, SessionStartSource,
 };
 use context_management_contracts::session::SessionClosedPayload;
 use context_management_contracts::session::service::SessionClosedEvent;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{CallbackError, Listener, ListenerOptions, PluginRunContext, Runtime};
-use core_contracts::{CancellationToken, SessionId, TurnId};
+use core_contracts::{SessionId, TurnId};
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -87,21 +90,13 @@ fn volatile_section(priority: u32, counter: Arc<AtomicUsize>) -> PromptSection {
     }
 }
 
-/// `turn.start` 载荷：只关心会话 ID，其余字段取最小构造。
-fn turn_start(session: &SessionId) -> TurnStartPayload {
-    TurnStartPayload {
+/// 一次轮次开始通知：只关心会话 ID，其余字段取最小构造。
+fn turn_start(session: &SessionId) -> LoopStageNotification {
+    LoopStageNotification {
         session_id: session.clone(),
-        turn_id: TurnId::new("turn-test"),
-        model: support::model_ref("test-model"),
-        input: "hi".to_string(),
-        tool_use_context: ToolUseContext {
-            cancellation: CancellationToken::new(),
-            agent_id: None,
-        },
-        ide_selection: None,
-        queued_commands: Vec::new(),
-        messages: Vec::new(),
-        query_source: QuerySource("test".to_string()),
+        run_id: RunId::new("run-test"),
+        turn_id: Some(TurnId::new("turn-test")),
+        stage: LoopStage::TurnStart,
     }
 }
 

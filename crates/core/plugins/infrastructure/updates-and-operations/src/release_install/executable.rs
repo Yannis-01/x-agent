@@ -1,6 +1,6 @@
 //! Select the platform executable for installed releases and for a verified candidate.
 
-use super::{Build, MARKER, ReleaseInstall, invalid, strict_read};
+use super::{Build, MARKER, ReleaseInstall, archive::uses_product_entry, invalid, strict_read};
 use std::{
     env,
     fs::{self, Metadata},
@@ -90,18 +90,26 @@ impl ReleaseInstall {
         }
 
         let native = local_executable(&bin, &[SERVER])?;
-        if native.is_some() || matches!(layout, ExecutableLayout::Native) {
+        if native.is_some() {
             return Ok(native);
         }
-        // The native ZIP manifest names codeagent-server. The old installed layout has no
-        // such manifest and can legitimately have only codeagent-core.
-        match fs::symlink_metadata(target.join("release.json")) {
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                local_executable(&bin, &[LEGACY_CORE])
+
+        let manifest = target.join("release.json");
+        match local_metadata(&manifest)? {
+            Some(metadata) if metadata.is_file() => {
+                if let Some(product) = local_executable(&bin, &[PRODUCT])?
+                    && uses_product_entry(&manifest, build)?
+                {
+                    return Ok(Some(product));
+                }
             }
-            Err(error) => Err(error),
-            Ok(_) => Ok(None),
+            None if matches!(layout, ExecutableLayout::Installed) => {
+                // Installations predating release manifests used codeagent-core.
+                return local_executable(&bin, &[LEGACY_CORE]);
+            }
+            _ => {}
         }
+        Ok(None)
     }
 }
 

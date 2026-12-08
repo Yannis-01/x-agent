@@ -15,7 +15,7 @@ impl ContextAttachments {
     ) -> Vec<Attachment> {
         let meter = self.meter(session_id);
         let mut attachments = Vec::new();
-        attachments.extend(self.date_change(session_id));
+        attachments.extend(self.date_change(session_id, messages));
         attachments.extend(self.token_usage(session_id, messages, model, meter.as_deref()));
         attachments.extend(self.output_token_usage(session_id, messages, meter.as_deref()));
         self.log_unimplemented_self_retained(session_id, model);
@@ -40,18 +40,23 @@ impl ContextAttachments {
 
     /// 跨日通知（设计 §1597 `date_change`）：按会话记录最近一次已发布的本地日期，
     /// 日期变化时发布一次；写入成功后才把日期记入 `last_dates`，写入失败下次重发。
-    fn date_change(&self, session_id: &SessionId) -> Option<Attachment> {
+    ///
+    /// 除了进程内的日期状态，还要看会话本身：插件每代次重建时进程内状态是空的，
+    /// 只靠它会让同一天的跨日通知在后续时机重复写入，因此已落在会话里的同日通知同样跳过。
+    fn date_change(&self, session_id: &SessionId, messages: &[Message]) -> Option<Attachment> {
         let today = chrono::Local::now().date_naive();
-        let published = Self::locked(&self.last_dates)
+        let content = format!("Today's date is now {today}.");
+        let published = Self::locked(date_state())
             .get(session_id)
             .copied()
-            .is_some_and(|previous| previous == today);
+            .is_some_and(|previous| previous == today)
+            || has_date_change(messages, &content);
         if published {
             return None;
         }
         Some(Attachment {
             r#type: AttachmentType::DateChange,
-            content: Arc::new(format!("Today's date is now {today}.")),
+            content: Arc::new(content),
         })
     }
 
@@ -130,4 +135,17 @@ impl ContextAttachments {
             "attachment_self_retained_unavailable"
         );
     }
+}
+
+/// 会话里是否已有同一条跨日通知：按序列化后的附件内容比对，避免同日重复注入。
+fn has_date_change(messages: &[Message], content: &str) -> bool {
+    messages.iter().any(|message| {
+        message.content.iter().any(|block| {
+            let MessageBlock::Attachment(value) = block else {
+                return false;
+            };
+            value.get("type").and_then(|kind| kind.as_str()) == Some("date_change")
+                && value.get("content").and_then(|text| text.as_str()) == Some(content)
+        })
+    })
 }
