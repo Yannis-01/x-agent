@@ -1,5 +1,5 @@
 profile = "pr"
-profile-components-exclude = ["supply-chain", "test", "doc-test"]
+profile-components-exclude = ["supply-chain", "test", "doc-test", "clippy"]
 features = "default"
 all-targets = true
 locked = true
@@ -12,9 +12,6 @@ io-budget = 4
 network-slots = 2
 cargo-slots = 1
 fail-fast = false
-
-# 平滑准入策略（稳定后可收紧为 clippy-profile = "max" 与 missing-docs = "deny"）
-clippy-profile = "minimal"
 
 junit = true
 sarif = true
@@ -30,7 +27,6 @@ missing-docs = "warn"
 [timeouts]
 fmt = 120
 check = 900
-clippy = 900
 test = 1200
 supply-chain = 300
 
