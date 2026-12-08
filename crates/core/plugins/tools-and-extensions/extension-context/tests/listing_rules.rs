@@ -4,9 +4,10 @@
 use codeagent_plugin_command_management::{CommandCatalog, CommandConfig};
 use codeagent_plugin_extension_context::{
     Entry, MAX_LISTING_CHARS, MAX_LISTING_DESC_CHARS, apply_budget, collect, describe,
-    listing_budget, render,
+    listing_budget, render, render_mcp,
 };
 use codeagent_plugin_skill_management::{SkillCatalog, SkillConfig};
+use mcp_contracts::McpServerSummary;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SkillSettings, SkillState,
 };
@@ -330,4 +331,34 @@ fn the_listing_ends_up_in_the_request_with_descriptions() {
     let text = render(&entries);
     assert!(text.contains("`/open`: Open to everyone."), "{text}");
     assert!(text.contains("`/deploy`: Ship it."), "{text}");
+}
+
+// ---- MCP 服务器清单 ----
+
+fn server(name: &str, tool_count: usize) -> McpServerSummary {
+    McpServerSummary {
+        name: name.to_owned(),
+        tool_count,
+    }
+}
+
+#[test]
+fn the_mcp_listing_names_each_connected_server_and_its_tool_count() {
+    let text = render_mcp(&[server("filesystem", 16), server("time", 3)]);
+    assert!(text.contains("已连接的 MCP 服务器"), "{text}");
+    // 告诉模型这些服务器的工具在工具列表里的名称形式。
+    assert!(text.contains("mcp__<服务器名>__"), "{text}");
+    assert!(text.contains("- `filesystem`：16 个工具"), "{text}");
+    assert!(text.contains("- `time`：3 个工具"), "{text}");
+}
+
+#[test]
+fn a_server_without_tools_is_still_listed() {
+    let text = render_mcp(&[server("empty", 0)]);
+    assert!(text.contains("- `empty`：没有提供工具"), "{text}");
+}
+
+#[test]
+fn nothing_is_rendered_without_connected_servers() {
+    assert_eq!(render_mcp(&[]), "");
 }

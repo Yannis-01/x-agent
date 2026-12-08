@@ -466,6 +466,30 @@ async fn user_scope_servers_are_kept_in_the_global_state_file() {
     harness.fiber.dispose().await.unwrap();
 }
 
+/// 已连接服务器的摘要可以同步读取，供组装请求的上下文使用；它随连接和断开更新。
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn connected_servers_are_available_without_waiting() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+    assert_eq!(
+        harness.mcp.connected_servers(),
+        vec![mcp_contracts::McpServerSummary {
+            name: "test".to_owned(),
+            tool_count: 3,
+        }]
+    );
+
+    harness.mcp.disconnect("test").await.unwrap();
+    assert!(
+        harness.mcp.connected_servers().is_empty(),
+        "after disconnect"
+    );
+
+    harness.mcp.connect("test").await.unwrap();
+    assert_eq!(harness.mcp.connected_servers().len(), 1, "after reconnect");
+
+    harness.fiber.dispose().await.unwrap();
+}
+
 fn transport_of(config: &Value) -> McpTransportConfig {
     serde_json::from_value(config.clone()).unwrap()
 }

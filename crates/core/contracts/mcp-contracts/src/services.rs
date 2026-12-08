@@ -6,7 +6,8 @@
 use crate::config::{McpAddOutcome, McpAddRequest, McpRemovedServer, McpScope};
 use crate::error::McpError;
 use crate::status::{
-    ElicitationAction, McpElicitation, McpServerStatus, McpToolInfo, McpToolResult,
+    ElicitationAction, McpElicitation, McpServerStatus, McpServerSummary, McpToolInfo,
+    McpToolResult,
 };
 use cordis_rs::Service;
 use serde_json::Value;
@@ -17,6 +18,13 @@ pub type McpFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, McpError>> + S
 
 /// MCP 插件提供的能力。
 pub trait McpBackend: Send + Sync + 'static {
+    /// 当前已连接的服务器和它们各自提供的工具数，按服务器名排序。
+    ///
+    /// 这个方法同步返回，供组装请求上下文这类不能等待的场合使用；结果由实现
+    /// 随连接状态更新，可能比 [`McpBackend::servers`] 略旧。默认没有服务器。
+    fn connected_servers(&self) -> Vec<McpServerSummary> {
+        Vec::new()
+    }
     /// 重新读取配置，返回每台服务器当前的状态，按服务器名排序。
     fn servers(&self) -> McpFuture<'_, Vec<McpServerStatus>>;
     /// 添加一台服务器并连接它。
@@ -60,6 +68,14 @@ impl McpService {
     /// 共享一个已有的实现创建 Service。
     pub fn from_arc(backend: Arc<dyn McpBackend>) -> Self {
         Self(backend)
+    }
+
+    /// 当前已连接的服务器和它们各自提供的工具数，按服务器名排序。
+    ///
+    /// 结果随连接状态更新，供不能等待的场合同步读取。
+    #[must_use]
+    pub fn connected_servers(&self) -> Vec<McpServerSummary> {
+        self.0.connected_servers()
     }
 
     /// 重新读取配置，返回每台服务器当前的状态，按服务器名排序。

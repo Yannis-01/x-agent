@@ -56,6 +56,15 @@ pub struct McpServerStatus {
     pub authenticated: Option<bool>,
 }
 
+/// 一台已连接的服务器在上下文清单里的摘要。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct McpServerSummary {
+    /// 服务器名。
+    pub name: String,
+    /// 这台服务器当前提供给模型的工具数量。
+    pub tool_count: usize,
+}
+
 /// 服务器提供的一个工具。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct McpToolInfo {

@@ -15,7 +15,8 @@ use crate::tools::{self, ToolSet};
 use mcp_contracts::{
     ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpContent,
     McpElicitation, McpError, McpFuture, McpRemovedServer, McpScope, McpServerEntry,
-    McpServerState, McpServerStatus, McpService, McpStdioLauncher, McpToolInfo, McpToolResult,
+    McpServerState, McpServerStatus, McpServerSummary, McpService, McpStdioLauncher, McpToolInfo,
+    McpToolResult,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use rmcp::service::ServiceError;
@@ -159,6 +160,8 @@ pub(crate) struct RegistryOptions {
 pub(crate) struct Registry {
     tx: mpsc::Sender<Command>,
     elicitations: Arc<ElicitationRegistry>,
+    /// 已连接的服务器和各自的工具数，供同步读取。
+    overview: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
 }
 
 struct Actor {
@@ -172,6 +175,7 @@ struct Actor {
     service: McpService,
     slots: BTreeMap<String, Slot>,
     generation: u64,
+    overview: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
 }
 
 /// 启动登记表，返回对外服务和登记任务的将来。
@@ -181,9 +185,11 @@ pub(crate) fn launch(
     let (tx, commands) = mpsc::channel::<Command>(64);
     let (events, notifications) = mpsc::unbounded_channel::<ServerEvent>();
     let elicitations = ElicitationRegistry::new();
+    let overview = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
     let registry = Arc::new(Registry {
         tx,
         elicitations: Arc::clone(&elicitations),
+        overview: Arc::clone(&overview),
     });
     let service = McpService::from_arc(Arc::clone(&registry) as Arc<dyn McpBackend>);
     let actor = Actor {
@@ -197,6 +203,7 @@ pub(crate) fn launch(
         service: service.clone(),
         slots: BTreeMap::new(),
         generation: 0,
+        overview,
     };
     (service, actor.run(commands, notifications))
 }
@@ -211,11 +218,17 @@ impl Actor {
         loop {
             tokio::select! {
                 command = commands.recv() => match command {
-                    Some(command) => self.handle(command).await,
+                    Some(command) => {
+                        self.handle(command).await;
+                        self.publish_overview();
+                    }
                     None => break,
                 },
                 event = notifications.recv() => match event {
-                    Some(event) => self.on_event(event).await,
+                    Some(event) => {
+                        self.on_event(event).await;
+                        self.publish_overview();
+                    }
                     None => break,
                 },
             }
@@ -223,6 +236,22 @@ impl Actor {
         let names: Vec<String> = self.slots.keys().cloned().collect();
         for name in names {
             self.tear_down(&name);
+        }
+        self.publish_overview();
+    }
+
+    /// 按当前的连接状态刷新供同步读取的摘要。连接和工具清单变化后都会经过这里。
+    fn publish_overview(&self) {
+        let overview: BTreeMap<String, usize> = self
+            .slots
+            .iter()
+            .filter_map(|(name, slot)| match slot {
+                Slot::Connected(connected) => Some((name.clone(), connected.tools().len())),
+                _ => None,
+            })
+            .collect();
+        if let Ok(mut current) = self.overview.write() {
+            *current = overview;
         }
     }
 
@@ -785,6 +814,21 @@ fn describe(error: ServiceError) -> String {
 }
 
 impl McpBackend for Registry {
+    fn connected_servers(&self) -> Vec<McpServerSummary> {
+        let overview = self.overview.read().map(|overview| overview.clone());
+        match overview {
+            Ok(overview) => overview
+                .into_iter()
+                .map(|(name, tool_count)| McpServerSummary { name, tool_count })
+                .collect(),
+            // 锁被破坏时按没有服务器处理；下一次状态变化会重新写入。
+            Err(poisoned) => {
+                drop(poisoned);
+                Vec::new()
+            }
+        }
+    }
+
     fn servers(&self) -> McpFuture<'_, Vec<McpServerStatus>> {
         Box::pin(self.request(Command::Servers))
     }
