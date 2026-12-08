@@ -344,6 +344,9 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
     /// 登记并启动。准入在启动之前完成：返回即表示记录已提交、启动成功。
     fn start(&self, spec: JobSpec, launch: JobLaunch<'_>) -> Result<JobId, JobsError> {
         Self::validate(&spec)?;
+        if !self.state.config.enabled {
+            return Err(JobsError::Unavailable);
+        }
         let mut jobs = self
             .state
             .jobs

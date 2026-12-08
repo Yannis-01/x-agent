@@ -18,6 +18,7 @@ fn collector() -> (Arc<Mutex<Vec<JobEvent>>>, task_jobs_contracts::JobEvents) {
 
 fn config(dir: &std::path::Path, events: task_jobs_contracts::JobEvents) -> TaskJobsPluginConfig {
     TaskJobsPluginConfig {
+        enabled: true,
         max_running_per_session: 2,
         output_limit: 1024,
         termination_grace: std::time::Duration::from_millis(100),

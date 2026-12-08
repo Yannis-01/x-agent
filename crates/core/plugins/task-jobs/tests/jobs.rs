@@ -23,6 +23,7 @@ fn collector() -> (Arc<Mutex<Vec<JobEvent>>>, task_jobs_contracts::JobEvents) {
 
 fn config(dir: &std::path::Path) -> task_jobs_contracts::TaskJobsConfig {
     task_jobs_contracts::TaskJobsConfig {
+        enabled: true,
         max_running_per_session: 2,
         output_limit: 1024,
         termination_grace: std::time::Duration::from_millis(100),
@@ -233,6 +234,20 @@ async fn start_is_rejected_after_shutdown() {
 }
 
 #[tokio::test]
+async fn start_is_rejected_when_the_capability_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let mut config = config(dir.path());
+    config.enabled = false;
+    let registry = TaskJobsRegistry::new(config, sink);
+    let error = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap_err();
+    assert!(matches!(error, JobsError::Unavailable));
+    assert!(registry.list(&SessionId::new("session-1")).is_empty());
+}
+
+#[tokio::test]
 async fn failed_launch_withdraws_the_record() {
     let dir = tempfile::tempdir().unwrap();
     let (_events, sink) = collector();
@@ -296,6 +311,7 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
             PreparedPlugin::prepare(
                 TaskJobsPlugin,
                 TaskJobsPluginConfig {
+                    enabled: true,
                     max_running_per_session: 2,
                     output_limit: 1024,
                     termination_grace: std::time::Duration::from_millis(100),

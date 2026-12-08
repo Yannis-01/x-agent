@@ -126,6 +126,7 @@ impl cordis_plugin_sdk::Event for TaskNotification {
 
 /// 插件配置：注册表参数、输出根目录与事件出口。
 pub struct TaskJobsPluginConfig {
+    pub enabled: bool,
     pub max_running_per_session: usize,
     pub output_limit: u64,
     pub termination_grace: Duration,
@@ -137,6 +138,7 @@ pub struct TaskJobsPluginConfig {
 impl TaskJobsPluginConfig {
     fn registry_config(&self) -> TaskJobsConfig {
         TaskJobsConfig {
+            enabled: self.enabled,
             max_running_per_session: self.max_running_per_session,
             output_limit: self.output_limit,
             termination_grace: self.termination_grace,

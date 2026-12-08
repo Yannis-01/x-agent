@@ -18,6 +18,7 @@ use tool_execution_contracts::{ToolCatalog, ToolName};
 fn registry(dir: &Path) -> Arc<dyn TaskJobs> {
     Arc::new(TaskJobsRegistry::new(
         TaskJobsConfig {
+            enabled: true,
             max_running_per_session: 2,
             output_limit: 1024,
             termination_grace: std::time::Duration::from_millis(100),
