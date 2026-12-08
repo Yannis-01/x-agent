@@ -1,0 +1,41 @@
+[package]
+name = "codeagent-plugin-agent-coordination"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Subagent dispatch and agent team coordination plugin"
+
+[package.metadata.codeagent]
+domain = "execution-and-scheduling"
+plugin_id = "agent_coordination"
+logical_plugins = ["agent_coordination"]
+
+[[bin]]
+name = "coordination-smoke"
+path = "src/bin/coordination_smoke.rs"
+
+[dependencies]
+agent-coordination-contracts = { workspace = true }
+agent-runtime-contracts = { workspace = true }
+configuration-and-feature-flags-contracts = { workspace = true }
+context-management-contracts = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+fs-contracts = { workspace = true }
+permission-contracts = { workspace = true }
+storage-contracts = { workspace = true }
+subagent-management-contracts = { workspace = true }
+tool-execution-contracts = { workspace = true }
+chrono = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time"] }
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+futures-util = "0.3"
+tempfile = "3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

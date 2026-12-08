@@ -500,9 +500,20 @@ def adapter_problems(member, location, namespaces, sources):
         return problems
     exports = crate_trait_exports(member, sources, namespaces)
     for source in sorted(sources):
+        relative = source.relative_to(member)
+        # Ruling 90 — narrow exemption for every bin target of a plugin crate.
+        # A bin must publish its own upstream providers before mounting the plugin under test.
+        # It cannot reuse the real providers: `plugin -> plugin` production dependencies are
+        # forbidden by this same gate, and `PluginRunContext` is the only way to publish a
+        # service, so `impl Plugin` has to live in the binary itself. The exemption therefore
+        # covers every `src/bin/**` path of a plugin crate, including product binaries that live
+        # there; for library code `src/lib.rs` and `src/plugin.rs` remain the only lifecycle
+        # locations. Every other rule (plugin dependencies, `std::fs` in contracts, removed
+        # Cordis APIs) still applies.
+        if layer == "plugin" and relative.parts[:2] == ("src", "bin"):
+            continue
         if not implements_plugin(source.read_text(encoding="utf-8-sig"), namespaces, exports):
             continue
-        relative = source.relative_to(member)
         if not owns_adapter or not is_adapter_root(relative):
             problems.append(f"{location / relative}: Cordis lifecycle belongs in src/plugin.rs or src/plugin/ of an approved L0 or L2 plugin crate")
     return problems

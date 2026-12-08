@@ -1,0 +1,958 @@
+//! 插件生命周期：在真实 Cordis 运行时上挂载，用契约层替身观察装配做了什么。
+//!
+//! 每个用例都先挂载一组"宿主已经装好"的服务（工具运行时、代理运行时、会话、会话元数据、代理定义
+//! 目录、文件系统、存储；按需再加附件服务与特性开关），再用 `PreparedPlugin::prepare` 挂上
+//! [`AgentCoordinationPlugin`]。断言落在三处：
+//!
+//! - **服务槽**：`reflect().get::<AgentCoordinationService>(Published)` 在挂载后可见、`dispose`
+//!   后消失；
+//! - **工具运行时**：替身记录注册、注销、排空与调用的事件顺序；
+//! - **上游替身**：成员轮次是否还在等终态（[`FakeAgentRuntime::in_flight_waits`]）、静态段是否
+//!   还在册（[`FakeAttachments::section_names`]）。
+//!
+//! "必需服务缺席"用**空槽位**表达（[`ProvidesEmpty`]）：依赖门禁对空槽位放行，`apply` 才会真的
+//! 跑到取服务那一步；如果连槽位都不预留，框架会让插件停在 `Pending`，`apply` 根本不执行——那是
+//! 依赖门禁的行为，不是本插件的行为。
+
+mod support;
+
+use std::collections::BTreeSet;
+use std::io;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent_coordination_contracts::AgentCoordinationService;
+use agent_coordination_contracts::subagent::CallerContext;
+use agent_coordination_contracts::team::{CreateMemberRequest, CreateTeamRequest, MemberStatus};
+use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
+use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use context_management_contracts::context::context_attachments::{
+    AttachmentContext, AttachmentType, CollectType,
+};
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
+use cordis_plugin_sdk::sdk::PropertyContextExt;
+use cordis_plugin_sdk::{
+    Context, FiberHandle, FiberState, PreparedPlugin, Runtime, ServiceVisibility,
+};
+use core_contracts::{
+    AgentId, CallContext, ModelRef, RequestId, SessionId, SubjectId, ToolCallId, TraceId,
+};
+use fs_contracts::FileSystemService;
+use serde_json::json;
+use storage_contracts::StorageService;
+use subagent_management_contracts::SubagentCatalogService;
+use tempfile::TempDir;
+use tool_execution_contracts::{
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
+    ToolPreparation, ToolRuntimeService,
+};
+
+use codeagent_plugin_agent_coordination::team::TeamContextAttachment;
+use codeagent_plugin_agent_coordination::{
+    AgentCoordinationConfig, AgentCoordinationPlugin, GateSettings,
+};
+
+use support::cordis::{Provides, ProvidesEmpty};
+use support::fake_services::{
+    DiskFileStore, DiskJsonl, FakeAgentRuntime, FakeAttachments, FakeCatalog, FakeFeatureFlags,
+    FakeSession, FakeSessionMeta, FakeToolRuntime, agent_runtime_service, catalogue_service,
+    session_meta_service, session_service, storage_service, tool_runtime_service,
+};
+
+/// 用例里的 leader 会话标识。
+const LEADER_SESSION: &str = "parent-session";
+/// 用例里的 leader 代理标识。
+const LEADER_AGENT: &str = "lead";
+/// 用例里的团队名。
+const TEAM: &str = "refactor";
+/// 用例里的成员名。
+const MEMBER: &str = "explorer";
+/// 轮次/状态等待的上限：足够宽松，只用来在对实现不满意时报错而不是挂住。
+const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
+/// 轮次/状态轮询间隔。
+const WAIT_POLL: Duration = Duration::from_millis(5);
+
+/// 一次 Cordis 装配：替身、临时目录与被挂载的插件。
+///
+/// `new()` 只准备替身（不碰 Cordis）；[`PluginHarness::mount`] 在 tokio 上下文里创建运行时、挂载
+/// 服务提供者与被测插件。用例在这两步之间调整"宿主能力"（缺哪个服务、开关取值）。
+struct PluginHarness {
+    /// 工具运行时替身：记录登记、注销、排空与调用。
+    tools: FakeToolRuntime,
+    /// 代理运行时替身：记录受理、等待与中断/释放。
+    agent: FakeAgentRuntime,
+    /// 会话替身：记录建会话参数。
+    session: FakeSession,
+    /// 代理定义目录替身：提供 `reviewer` 定义。
+    catalog: FakeCatalog,
+    /// 直连磁盘的文件系统替身：团队档案与邮箱都落在临时目录上。
+    fs: DiskFileStore,
+    /// 直连磁盘的 JSONL 替身：邮箱分片。
+    storage: DiskJsonl,
+    /// 会话元数据替身：归属指针与邮箱游标。
+    meta: FakeSessionMeta,
+    /// 附件服务替身：静态段与序列化器。
+    attachments: FakeAttachments,
+    /// 特性开关替身：团队开关。
+    flags: FakeFeatureFlags,
+    /// 临时目录：`Drop` 时清理。
+    directory: TempDir,
+    /// 宿主铸造的工具授权：注册范围与工具调用上下文都来自它。
+    authority: Arc<ToolAuthority>,
+    /// `SessionMetaService` 的挂载形状：正常发布 / 只留空槽 / 完全不挂。
+    session_meta_mount: Mount,
+    /// 是否挂载附件服务。
+    mount_attachments: bool,
+    /// 团队开关的挂载形状（见 [`TeamFlag`]）。
+    team_flag: TeamFlag,
+    /// Cordis 运行时；必须在整个用例里存活，因此只持有、不读取。
+    _runtime: Option<Runtime>,
+    /// 运行时上下文（根视图）。
+    context: Option<Context>,
+    /// 已挂载插件的代次句柄。
+    fiber: Option<FiberHandle>,
+    /// 挂载时用的工具运行时服务句柄：用例用它按真实路径调用工具。
+    tool_runtime: Option<Arc<ToolRuntimeService>>,
+}
+
+/// 一个必需服务的挂载形状。
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum Mount {
+    /// 正常发布。
+    Published,
+    /// 只预留空槽位：注入被满足，读取失败。
+    Empty,
+}
+
+/// 团队开关的挂载形状。
+///
+/// 三种形状对应装配的三个分支：服务在位且显式关闭、服务在位但**没配这一项**、服务完全缺席。
+/// "没配"与"缺席"都应当按打开处理——这正是"只有显式关闭才算关闭"的口径。
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TeamFlag {
+    /// 挂特性开关服务，并把它脚本化成 `team.enabled = true`。
+    On,
+    /// 挂特性开关服务，但**不登记** `team.enabled`（未知键）。
+    Undefined,
+    /// 挂特性开关服务，并把它脚本化成 `team.enabled = false`。
+    Off,
+    /// 完全不挂特性开关服务。
+    Absent,
+}
+
+impl PluginHarness {
+    /// 准备替身与临时目录；此时还没有 Cordis 运行时。
+    fn new() -> Self {
+        Self {
+            tools: FakeToolRuntime::new(),
+            agent: FakeAgentRuntime::new(),
+            session: FakeSession::new(),
+            catalog: FakeCatalog::new(),
+            fs: DiskFileStore::new(),
+            storage: DiskJsonl::new(),
+            meta: FakeSessionMeta::new(),
+            attachments: FakeAttachments::new(),
+            flags: FakeFeatureFlags::new(),
+            directory: TempDir::new().expect("a temporary directory is available"),
+            authority: Arc::new(ToolAuthority::new()),
+            session_meta_mount: Mount::Published,
+            mount_attachments: true,
+            team_flag: TeamFlag::On,
+            _runtime: None,
+            context: None,
+            fiber: None,
+            tool_runtime: None,
+        }
+    }
+
+    /// 团队档案根目录（临时目录下的 `teams`）。
+    fn teams_root(&self) -> std::path::PathBuf {
+        self.directory.path().join("teams")
+    }
+
+    /// 挂载替身服务与被测插件；返回插件的代次句柄。
+    async fn mount(&mut self) -> io::Result<FiberHandle> {
+        let runtime = Runtime::new(tokio::runtime::Handle::current());
+        let context = runtime.context();
+        // 七个必需服务。
+        let tool_runtime = tool_runtime_service(self.tools.clone());
+        let agent_runtime: Arc<AgentRuntimeService> =
+            Arc::new(agent_runtime_service(self.agent.clone()));
+        let session: Arc<SessionService> = Arc::new(session_service(self.session.clone()));
+        let catalog: Arc<SubagentCatalogService> =
+            Arc::new(catalogue_service(self.catalog.clone()));
+        let fs: Arc<FileSystemService> = Arc::new(FileSystemService::new(self.fs.clone()));
+        let storage: Arc<StorageService> = storage_service(self.storage.clone());
+        mount_service(&context, tool_runtime.clone()).await?;
+        mount_service(&context, agent_runtime).await?;
+        mount_service(&context, session).await?;
+        mount_service(&context, catalog).await?;
+        mount_service(&context, fs).await?;
+        mount_service(&context, storage).await?;
+        match self.session_meta_mount {
+            Mount::Published => {
+                mount_service(&context, session_meta_service(self.meta.clone())).await?
+            }
+            Mount::Empty => mount_empty::<SessionMetaService>(&context).await?,
+        }
+        // 可选服务。
+        if self.mount_attachments {
+            mount_service(&context, self.attachments.service()).await?;
+        }
+        if let Some(on) = match self.team_flag {
+            TeamFlag::On => Some(true),
+            TeamFlag::Off => Some(false),
+            TeamFlag::Undefined | TeamFlag::Absent => None,
+        } {
+            self.flags.set("team.enabled", on);
+        }
+        if self.team_flag != TeamFlag::Absent {
+            mount_service(&context, self.flags.service()).await?;
+        }
+        // 被测插件。
+        let config = AgentCoordinationConfig {
+            tool_authority: Arc::clone(&self.authority),
+            teams_root: self.teams_root(),
+            gates: GateSettings::from_pairs(&[]),
+        };
+        let prepared = PreparedPlugin::prepare(AgentCoordinationPlugin, config)
+            .map_err(|error| io::Error::other(error.to_string()))?;
+        let fiber = context.spawn(prepared).await.map_err(io::Error::other)?;
+        self._runtime = Some(runtime);
+        self.context = Some(context);
+        self.fiber = Some(fiber.clone());
+        self.tool_runtime = Some(tool_runtime);
+        Ok(fiber)
+    }
+
+    /// 发布后的服务槽；没有发布时 `None`。
+    fn published(&self) -> Option<Arc<AgentCoordinationService>> {
+        self.context
+            .as_ref()
+            .expect("the harness is mounted")
+            .reflect()
+            .get::<AgentCoordinationService>(ServiceVisibility::Published)
+            .expect("the reflection lookup succeeds")
+    }
+
+    /// 发布后的服务槽；用例的常规入口。
+    fn service(&self) -> Arc<AgentCoordinationService> {
+        self.published().expect("the service slot is published")
+    }
+
+    /// 工具运行时服务句柄（挂载时交给插件的那一份）。
+    fn tool_runtime(&self) -> Arc<ToolRuntimeService> {
+        self.tool_runtime
+            .as_ref()
+            .expect("the harness is mounted")
+            .clone()
+    }
+
+    /// 卸载被测插件。
+    async fn dispose(&mut self) {
+        let fiber = self.fiber.take().expect("the plugin is mounted");
+        tokio::time::timeout(WAIT_TIMEOUT, fiber.dispose())
+            .await
+            .expect("the dispose completes: the defer cancels and joins every member round")
+            .expect("the fiber disposes without an error");
+    }
+
+    /// 当前工具名（在册，按登记顺序）。
+    fn tool_names(&self) -> Vec<String> {
+        let mut names = self.tools.active_names();
+        names.sort_unstable();
+        names
+    }
+
+    /// 一次工具调用的可信上下文：授权范围就是装配用的根范围。
+    fn call_context(&self) -> ToolCallContext {
+        let trusted = self
+            .authority
+            .caller(
+                AgentId::from(LEADER_AGENT),
+                SessionId::from(LEADER_SESSION),
+                Vec::new(),
+            )
+            .expect("the caller is minted in this authority domain");
+        let policy = ToolAccessPolicy::new(
+            trusted,
+            self.authority.root_scope(),
+            None::<BTreeSet<ToolName>>,
+            BTreeSet::new(),
+        )
+        .expect("the policy is in the same authority domain");
+        let mut request = CallContext::new(
+            RequestId::new("request"),
+            TraceId::new("trace"),
+            Instant::now() + Duration::from_secs(60),
+            SubjectId::from("test"),
+        );
+        request.session_id = Some(SessionId::from(LEADER_SESSION));
+        ToolCallContext::new(request, policy)
+            .expect("the request and the caller agree on the session")
+    }
+
+    /// 建队请求：leader 就是默认调用方。
+    fn team_request(&self) -> CreateTeamRequest {
+        CreateTeamRequest {
+            name: TEAM.to_owned(),
+            description: Some("a parallel refactor team".to_owned()),
+            session_id: SessionId::from(LEADER_SESSION),
+            leader_agent_id: AgentId::from(LEADER_AGENT),
+        }
+    }
+
+    /// 派生请求：调用方就是 leader。
+    fn member_request(&self) -> CreateMemberRequest {
+        CreateMemberRequest {
+            team_name: TEAM.to_owned(),
+            member_name: MEMBER.to_owned(),
+            task_prompt: "explore the repository".to_owned(),
+            model: None,
+            cwd: None,
+            force_plan: false,
+            permission_mode: None,
+            caller: CallerContext {
+                session_id: SessionId::from(LEADER_SESSION),
+                agent_id: AgentId::from(LEADER_AGENT),
+                agent_type: None,
+            },
+        }
+    }
+}
+
+/// 挂载一个服务提供者并等它进入活动状态。
+async fn mount_service<S: cordis_plugin_sdk::Service>(
+    context: &Context,
+    value: Arc<S>,
+) -> io::Result<()> {
+    let prepared = PreparedPlugin::prepare(Provides::new(value), ())
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let fiber = context.spawn(prepared).await.map_err(io::Error::other)?;
+    assert_eq!(
+        fiber.state().state,
+        FiberState::Active,
+        "the fake provider becomes active"
+    );
+    Ok(())
+}
+
+/// 只把一个服务槽预留为空。
+async fn mount_empty<S: cordis_plugin_sdk::Service>(context: &Context) -> io::Result<()> {
+    let prepared = PreparedPlugin::prepare(ProvidesEmpty::<S>::new(), ())
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    let fiber = context.spawn(prepared).await.map_err(io::Error::other)?;
+    assert_eq!(
+        fiber.state().state,
+        FiberState::Active,
+        "the empty slot becomes active"
+    );
+    Ok(())
+}
+
+/// 轮询直到条件成立；超时直接失败，避免用例挂在不确定的调度上。
+async fn wait_until(label: &str, mut predicate: impl FnMut() -> bool) {
+    let mut waited = Duration::ZERO;
+    while waited < WAIT_TIMEOUT {
+        if predicate() {
+            return;
+        }
+        tokio::time::sleep(WAIT_POLL).await;
+        waited += WAIT_POLL;
+    }
+    panic!("timed out waiting for {label}");
+}
+
+/// 一次附件求值的请求上下文。
+fn attachment_context(session_id: &str) -> AttachmentContext {
+    AttachmentContext {
+        session_id: SessionId::from(session_id),
+        collect_type: CollectType::TurnStart,
+        messages: Vec::new(),
+        context_window: 200_000,
+        model: ModelRef {
+            provider_id: "main".to_owned(),
+            model_id: "model-x".to_owned(),
+        },
+    }
+}
+
+/// 只收集事件正文的 tracing 订阅器：用来断言固定诊断真的打出来了。
+///
+/// 用例跑在 `#[tokio::test]` 的 current_thread 运行时上，装配的 `apply` 与 defer 都在同一线程执行，
+/// 因此线程局部的 `set_default` 能覆盖整段装配。断言按**正文片段**匹配，不依赖事件顺序。
+#[derive(Clone, Default)]
+struct CapturedWarnings(Arc<Mutex<Vec<String>>>);
+
+impl CapturedWarnings {
+    /// 构造一个空收集器。
+    fn new() -> Self {
+        Self::default()
+    }
+
+    /// 取出已经记录的事件正文。
+    fn messages(&self) -> Vec<String> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+}
+
+impl tracing::Subscriber for CapturedWarnings {
+    /// 全部级别都放行：装配里的固定诊断既有 WARN 也有 INFO。
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    /// 替身不跟踪 span：只给一个固定编号。
+    fn new_span(&self, _attributes: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    /// 替身不记录 span 字段。
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    /// 替身不追踪 span 关系。
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    /// 记录事件里 `message` 字段的文本。
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = MessageText(String::new());
+        event.record(&mut visitor);
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(visitor.0);
+    }
+
+    /// 替身不追踪 span 进入。
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    /// 替身不追踪 span 退出。
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+/// 事件访问者：只保留 `message` 字段。
+struct MessageText(String);
+
+impl tracing::field::Visit for MessageText {
+    /// `message` 字段的调试渲染；其余字段忽略。
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = format!("{value:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn mounting_publishes_the_slot_and_registers_four_tools() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+
+    let service = harness.service();
+    assert!(
+        service
+            .subagent
+            .list_subagents(&SessionId::from(LEADER_SESSION))
+            .await
+            .expect("the dispatch ledger answers")
+            .is_empty(),
+        "a fresh generation has no dispatched subagents"
+    );
+    assert_eq!(
+        harness.tool_names(),
+        vec![
+            "Agent".to_owned(),
+            "SendMessage".to_owned(),
+            "TeamCreate".to_owned(),
+            "TeamDelete".to_owned(),
+        ],
+        "exactly the four coordination tools are registered"
+    );
+    assert_eq!(
+        harness.tools.events(),
+        vec![
+            "register:Agent".to_owned(),
+            "register:TeamCreate".to_owned(),
+            "register:TeamDelete".to_owned(),
+            "register:SendMessage".to_owned(),
+        ],
+        "the definitions are registered in assembly order"
+    );
+    assert!(
+        harness.tools.all_enabled(),
+        "every registration is enabled: a disabled one is invisible to the model"
+    );
+
+    // 静态段：附件服务在位时注册一次静态段与一次序列化器。
+    assert_eq!(
+        harness.attachments.section_names(),
+        vec!["team_context".to_owned()],
+        "the team context section is registered once"
+    );
+    assert_eq!(
+        harness.attachments.serializer_types(),
+        vec![AttachmentType::TeamContext],
+        "the team context serializer is registered once"
+    );
+
+    // 建队会经真实求值端口刷新缓存，静态段因此对本会话产出一个附件。
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    let emitted = harness
+        .attachments
+        .static_attachments(&attachment_context(LEADER_SESSION));
+    assert_eq!(
+        emitted.len(),
+        1,
+        "the cached leader session yields one attachment"
+    );
+    let payload = emitted[0]
+        .content
+        .downcast_ref::<TeamContextAttachment>()
+        .expect("the attachment keeps its concrete payload");
+    assert_eq!(payload.team_name, TEAM);
+    assert!(
+        payload.member_lines.is_empty(),
+        "a team without members renders an empty roster"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn disposing_withdraws_the_slot_and_unregisters_everything_in_order() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+
+    // 布置一个停在后台的成员轮次：`hold_waits` 让结算 future 挂在终态等待上。
+    harness.agent.hold_waits();
+    harness.agent.script_status(VisibilityStatus::Busy);
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+    wait_until("the member round is waiting for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+
+    harness.dispose().await;
+
+    assert!(
+        harness.published().is_none(),
+        "the service slot is withdrawn on dispose"
+    );
+    assert!(
+        harness.tool_names().is_empty(),
+        "every coordination tool is unregistered"
+    );
+    // 先注销、后排空：两步各自覆盖四个工具，顺序在事件记录里可见。
+    let events = harness.tools.events();
+    let cleanup = &events[4..];
+    assert_eq!(
+        cleanup.len(),
+        8,
+        "four unregister steps and four drains: {cleanup:?}"
+    );
+    assert!(
+        cleanup[..4]
+            .iter()
+            .all(|event| event.starts_with("unregister:")),
+        "the registration surface is withdrawn before draining: {cleanup:?}"
+    );
+    assert!(
+        cleanup[4..].iter().all(|event| event.starts_with("drain:")),
+        "each receipt is drained after unregistering: {cleanup:?}"
+    );
+    assert!(
+        harness.attachments.section_names().is_empty(),
+        "the static section is unregistered"
+    );
+    assert_eq!(
+        harness.agent.in_flight_waits(),
+        0,
+        "dispose cancels and joins the member round instead of leaving it waiting"
+    );
+}
+
+#[tokio::test]
+async fn a_missing_required_service_fails_apply_without_publishing() {
+    let mut harness = PluginHarness::new();
+    // 只预留空槽位：依赖门禁放行，`apply` 取服务时失败。
+    harness.session_meta_mount = Mount::Empty;
+    let fiber = harness.mount().await.expect("the fiber is admitted");
+
+    assert_eq!(
+        fiber.state().state,
+        FiberState::Failed,
+        "apply fails instead of publishing a partial assembly"
+    );
+    assert!(
+        harness.published().is_none(),
+        "nothing is published when a required service is missing"
+    );
+    assert!(
+        harness.tools.registered_names().is_empty(),
+        "no tool is registered when the assembly fails"
+    );
+    assert!(
+        harness.attachments.section_names().is_empty(),
+        "no static section is registered when the assembly fails"
+    );
+}
+
+#[tokio::test]
+async fn the_team_tools_are_absent_when_the_feature_is_explicitly_off() {
+    let mut harness = PluginHarness::new();
+    harness.team_flag = TeamFlag::Off;
+    harness.mount().await.expect("the assembly succeeds");
+
+    assert_eq!(
+        harness.tool_names(),
+        vec!["Agent".to_owned()],
+        "only the dispatch tool is registered when the team feature is off"
+    );
+    assert_eq!(
+        harness.tools.events(),
+        vec!["register:Agent".to_owned()],
+        "the three team tools are never registered"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn an_undefined_team_flag_still_registers_the_team_tools() {
+    // 宿主接了开关基础设施但没配 `team.enabled`：按打开处理（缺省值），不是静默关闭。
+    let mut harness = PluginHarness::new();
+    harness.team_flag = TeamFlag::Undefined;
+    harness.mount().await.expect("the assembly succeeds");
+
+    assert_eq!(
+        harness.tool_names(),
+        vec![
+            "Agent".to_owned(),
+            "SendMessage".to_owned(),
+            "TeamCreate".to_owned(),
+            "TeamDelete".to_owned(),
+        ],
+        "an unconfigured team flag keeps the team capability"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn an_absent_feature_flag_service_keeps_the_team_tools_and_warns() {
+    // 开关服务缺席：按打开处理，并记一条固定 WARN。WARN 的正文也断言，免得"漏掉这条诊断"没人发现。
+    let mut harness = PluginHarness::new();
+    harness.team_flag = TeamFlag::Absent;
+    let warnings = CapturedWarnings::new();
+    let _guard = tracing::subscriber::set_default(warnings.clone());
+    harness.mount().await.expect("the assembly succeeds");
+
+    assert_eq!(
+        harness.tool_names().len(),
+        4,
+        "a host without a feature flag service keeps the team capability"
+    );
+    assert!(
+        warnings.messages().iter().any(|message| message
+            .contains("the feature flag service is absent; the team tools are registered as if the feature were on")),
+        "the absent switch service is reported: {:?}",
+        warnings.messages()
+    );
+
+    drop(_guard);
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_team_request_through_the_tool_runtime_is_denied_when_the_feature_is_off() {
+    // 团队特性关闭时 `Agent` 仍然注册，但它的团队分支必须在做任何会话/团队工作之前拒绝。
+    let mut harness = PluginHarness::new();
+    harness.team_flag = TeamFlag::Off;
+    harness.mount().await.expect("the assembly succeeds");
+
+    let runtime = harness.tool_runtime();
+    let prepared = runtime
+        .prepare(
+            ToolCall {
+                call_id: ToolCallId::new("call-team"),
+                name: ToolName::new("Agent").expect("constant tool name"),
+                arguments: json!({
+                    "description": "explore",
+                    "prompt": "explore the repository",
+                    "team_name": TEAM,
+                    "member_name": MEMBER
+                }),
+            },
+            harness.call_context(),
+        )
+        .await
+        .expect("the tool runtime accepts the call");
+    let ToolPreparation::Ready(prepared) = prepared else {
+        panic!("a registered tool is prepared, not settled up front");
+    };
+    let result = runtime
+        .invoke(prepared)
+        .await
+        .expect("the body returns a value");
+
+    let Ok(ToolOutcome::Denied { reason, code }) = result.outcome() else {
+        panic!("a disabled team request is denied: {:?}", result.outcome());
+    };
+    assert_eq!(code.as_deref(), Some("feature_disabled"));
+    assert_eq!(reason, "the team feature is disabled in this host");
+    assert!(
+        harness.session.created_sessions().is_empty(),
+        "a denied team request creates no session"
+    );
+    assert!(
+        !harness.teams_root().exists(),
+        "a denied team request touches no team directory"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn terminating_a_member_cancels_its_round_through_the_shared_ledger() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+
+    harness.agent.hold_waits();
+    harness.agent.script_status(VisibilityStatus::Busy);
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+    wait_until("the member round is waiting for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+
+    // 终止走关闭协调器：它要取消的正是生命周期层派生的那一轮——只有共享同一份台账才做得到。
+    let terminated = service
+        .team
+        .terminate_member(TEAM, MEMBER)
+        .await
+        .expect("the member is terminated");
+    assert_eq!(
+        terminated.status,
+        agent_coordination_contracts::team::MemberOperationStatus::Terminated,
+        "the member leaves the roster"
+    );
+    wait_until("the terminated round stops waiting", || {
+        harness.agent.in_flight_waits() == 0
+    })
+    .await;
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_tool_call_through_the_tool_runtime_dispatches_a_sync_subagent() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    harness
+        .agent
+        .script_completed("the subagent finished the review");
+
+    let runtime = harness.tool_runtime();
+    let call = ToolCall {
+        call_id: ToolCallId::new("call-1"),
+        name: ToolName::new("Agent").expect("constant tool name"),
+        arguments: json!({
+            "description": "review",
+            "prompt": "say hi"
+        }),
+    };
+    let prepared = runtime
+        .prepare(call, harness.call_context())
+        .await
+        .expect("the tool runtime accepts the call");
+    let ToolPreparation::Ready(prepared) = prepared else {
+        panic!("a registered tool is prepared, not settled up front");
+    };
+    let result = runtime
+        .invoke(prepared)
+        .await
+        .expect("the tool body returns a value");
+
+    let Ok(ToolOutcome::Completed(tool_result)) = result.outcome() else {
+        panic!("a plain prompt produces a value: {:?}", result.outcome());
+    };
+    let payload = tool_result
+        .structured
+        .as_ref()
+        .expect("the produced payload is structured");
+    assert_eq!(
+        payload["form"], "sync",
+        "the assembly-level dispatch is synchronous: {payload}"
+    );
+    assert_eq!(payload["content"], "the subagent finished the review");
+    assert!(
+        payload["task_id"].is_null(),
+        "a synchronous subagent never registers a task"
+    );
+    assert_eq!(
+        harness.tools.invoked_names(),
+        vec!["Agent".to_owned()],
+        "the invocation went through the registered definition"
+    );
+
+    // 台账里正好一条已完成的记录：装配后的服务与工具调用看到的是同一份台账。
+    let listed = harness
+        .service()
+        .subagent
+        .list_subagents(&SessionId::from(LEADER_SESSION))
+        .await
+        .expect("the dispatch ledger answers");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].status,
+        agent_coordination_contracts::subagent::SubagentStatus::Completed
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn disposing_without_a_member_round_still_unregisters_everything() {
+    // 没有成员轮次时清理也必须完整：defer 的每一步都不能依赖"有东西可清"。
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    assert_eq!(harness.agent.in_flight_waits(), 0);
+
+    harness.dispose().await;
+
+    assert!(harness.published().is_none());
+    assert!(harness.tool_names().is_empty());
+    assert!(harness.attachments.section_names().is_empty());
+    assert_eq!(harness.tools.drained_names().len(), 4);
+    assert_eq!(harness.tools.unregistered_names().len(), 4);
+}
+
+#[tokio::test]
+async fn a_member_round_is_visible_on_the_roster_while_it_runs() {
+    // 装配后的成员编排仍然可用：建队、派生、查询详情都经发布的服务端口。
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+    harness.agent.hold_waits();
+    harness.agent.script_status(VisibilityStatus::Busy);
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+
+    let detail = service
+        .team
+        .get_member_detail(TEAM, MEMBER)
+        .await
+        .expect("the member is on the roster");
+    assert_eq!(detail.member.name, MEMBER);
+    assert_eq!(detail.status, MemberStatus::Running);
+    assert_eq!(
+        detail.running_rounds, 1,
+        "the member ledger owns one in-flight round"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn settling_a_member_round_wakes_the_idle_leader() {
+    // 结算链路的最后一环：名册写 `idle`、写 idle 汇报之后，对**leader 会话**提交一次
+    // `run_agent(steer = Some(true))`。协调器在建队时把 leader 的冻结选项交给生命周期层，leader
+    // 会话由团队档案给出（裁决 96）——因此这里**不写任何归属指针**，唤醒仍然可达。
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+
+    // 前提：leader 空闲（唤醒判定的第一条），成员轮次的终态等待被挂住。
+    harness.agent.script_status(VisibilityStatus::Idle);
+    harness.agent.hold_waits();
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+    wait_until("the member round is waiting for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+
+    // 放行成员轮次：结算写档案与邮箱，随后唤醒空闲的 leader。
+    harness.agent.release_waits();
+    let leader_session = SessionId::from(LEADER_SESSION);
+    wait_until("the settled round wakes the idle leader", || {
+        harness
+            .agent
+            .requests_for(&leader_session)
+            .iter()
+            .any(|request| request.steer == Some(true))
+    })
+    .await;
+
+    let leader_requests = harness.agent.requests_for(&leader_session);
+    assert_eq!(
+        leader_requests.len(),
+        1,
+        "one settled round produces exactly one leader wake-up"
+    );
+    assert_eq!(
+        leader_requests[0].steer,
+        Some(true),
+        "the wake-up steers instead of queueing"
+    );
+    assert_eq!(
+        leader_requests[0].agent_options.agent_id,
+        agent_runtime_contracts::execution_and_scheduling::AgentId::from(LEADER_AGENT),
+        "the wake-up reuses the leader's frozen instance identity"
+    );
+    // 成员自己的首轮提交仍在自己的会话上：两次受理分属两个会话，不是同一条被数了两遍。
+    let member_requests = harness
+        .agent
+        .requests()
+        .into_iter()
+        .filter(|request| request.session_id != leader_session)
+        .count();
+    assert_eq!(
+        member_requests, 1,
+        "the member round is submitted on the member session"
+    );
+
+    harness.dispose().await;
+}

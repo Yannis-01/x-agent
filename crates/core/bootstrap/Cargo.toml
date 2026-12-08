@@ -429,3 +429,9 @@ path = "../plugins/tools-and-extensions/subagent-management"
 
 [ "dependencies"."subagent-management-contracts" ]
 workspace = true
+
+[ "dependencies"."codeagent-plugin-agent-coordination" ]
+path = "../plugins/execution-and-scheduling/agent-coordination"
+
+[ "dependencies"."agent-coordination-contracts" ]
+workspace = true
