@@ -473,6 +473,98 @@ async fn a_server_that_cannot_start_is_added_but_reported_as_failed() {
     serve.abort();
 }
 
+/// 把一个目录放到 `PATH` 的最前面，守卫释放时恢复原来的 `PATH`。
+struct PathPrefix {
+    previous: Option<std::ffi::OsString>,
+}
+
+impl PathPrefix {
+    fn enter(directory: &std::path::Path) -> Self {
+        let previous = std::env::var_os("PATH");
+        // SAFETY: 本测试程序里的测试共用一把锁；改环境变量时没有其他测试在运行，
+        // 服务尚未启动。
+        unsafe {
+            let mut paths = vec![directory.to_path_buf()];
+            paths.extend(std::env::split_paths(
+                previous.as_deref().unwrap_or_default(),
+            ));
+            std::env::set_var("PATH", std::env::join_paths(paths).unwrap());
+        }
+        Self { previous }
+    }
+}
+
+impl Drop for PathPrefix {
+    fn drop(&mut self) {
+        // SAFETY: 同上，此时服务已经停止。
+        unsafe {
+            match &self.previous {
+                Some(previous) => std::env::set_var("PATH", previous),
+                None => std::env::remove_var("PATH"),
+            }
+        }
+    }
+}
+
+/// Windows 上，`npx` 这类命令的安装目录里同时有一个给类 Unix 系统用的同名脚本和
+/// 一个 `.cmd`。启动器必须按系统查找可执行文件的顺序补全扩展名、选中 `.cmd`；
+/// 先解析原名会选中那个脚本，而 Windows 无法启动它。
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_command_without_an_extension_is_started_through_its_cmd_shim() {
+    let fixture = Fixture::enter().await;
+    let shims = tempfile::tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    std::fs::write(
+        shims.path().join("mcp-shim.cmd"),
+        format!(
+            "@echo off\r\n\"{}\" --exact {SERVER_TEST} --nocapture\r\n",
+            executable.display()
+        ),
+    )
+    .unwrap();
+    // 与 `.cmd` 同名、不带扩展名的脚本。它排在解析顺序的最前面，但不能被启动。
+    std::fs::write(shims.path().join("mcp-shim"), "#!/bin/sh\nexit 0\n").unwrap();
+    let _path = PathPrefix::enter(shims.path());
+    let (address, serve) = start(&fixture).await;
+
+    let config = json!({
+        "source": "config",
+        "name": "shim",
+        "config": { "type": "stdio", "command": "mcp-shim", "env": { SERVER_ENV: "1" } }
+    });
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/mcp",
+        Some(LAUNCHER),
+        Some(&config),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["success"], true, "{body}");
+
+    let entry = wait_for(address, "shim", |state| {
+        state == "connected" || state == "failed"
+    })
+    .await;
+    assert_eq!(
+        entry["status"], "connected",
+        "the shim must be started through its .cmd file: {entry}"
+    );
+    let tools: Vec<&str> = entry["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["broken_schema", "echo", "fail"]);
+
+    let (status, body) = request(address, "DELETE", "/api/v2/mcp/shim", Some(LAUNCHER), None).await;
+    assert_eq!(status, 200, "{body}");
+    serve.abort();
+}
+
 /// 平时是一个空测试；带上环境变量时充当服务器，直到标准输入关闭。
 #[test]
 fn stdio_server_helper() {

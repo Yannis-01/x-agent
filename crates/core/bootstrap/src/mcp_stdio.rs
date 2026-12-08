@@ -15,7 +15,7 @@ use mcp_contracts::{
 use std::ffi::{OsStr, OsString};
 use std::future::Future;
 use std::io;
-
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -50,18 +50,7 @@ impl McpStdioLauncher for LocalStdioLauncher {
         let env = command.env.clone();
         let directory = command.directory.clone();
         Box::pin(async move {
-            let program = self
-                .executor
-                .resolve_executable(OsStr::new(&name), &environment)
-                .await
-                .map_err(|error| match error {
-                    SubprocessError::ExecutableNotFound { .. } => McpStdioLaunchError {
-                        message: "the server command was not found".to_owned(),
-                    },
-                    other => McpStdioLaunchError {
-                        message: format!("the server command cannot be resolved: {other}"),
-                    },
-                })?;
+            let program = resolve(&self.executor, &name, &environment).await?;
             let mut process = Command::new(&program);
             process
                 .args(&args)
@@ -79,11 +68,57 @@ impl McpStdioLauncher for LocalStdioLauncher {
                 process.creation_flags(CREATE_NO_WINDOW);
             }
             let child = process.spawn().map_err(|error| McpStdioLaunchError {
-                message: io_error("the server process cannot be started", &error),
+                message: spawn_error(&error),
             })?;
             Ok(Box::new(LocalStdioProcess { child: Some(child) }) as Box<dyn McpStdioProcess>)
         })
     }
+}
+
+/// Windows 为不带扩展名的命令补全扩展名时使用的顺序。
+#[cfg(windows)]
+const WINDOWS_EXTENSIONS: [&str; 4] = ["com", "exe", "bat", "cmd"];
+
+/// 解析服务器的启动命令。解析本身交给子进程执行器，与其他工具使用同一条规则：
+/// 绝对路径原样使用，否则在 `PATH` 里查找。
+///
+/// Windows 上，不带扩展名的命令先按系统查找可执行文件的顺序补全扩展名再去解析，
+/// 最后才解析原名。`npx` 这类命令的安装目录里同时有一个给类 Unix 系统用的同名
+/// 脚本，先解析原名会选中它，而 Windows 无法把它当作程序启动。
+async fn resolve(
+    executor: &SubprocessExecutorService,
+    name: &str,
+    environment: &SubprocessEnvironment,
+) -> Result<PathBuf, McpStdioLaunchError> {
+    let mut candidates = Vec::new();
+    #[cfg(windows)]
+    if std::path::Path::new(name).extension().is_none() {
+        candidates.extend(
+            WINDOWS_EXTENSIONS
+                .iter()
+                .map(|extension| format!("{name}.{extension}")),
+        );
+    }
+    candidates.push(name.to_owned());
+
+    let mut failure = None;
+    for candidate in &candidates {
+        match executor
+            .resolve_executable(OsStr::new(candidate), environment)
+            .await
+        {
+            Ok(path) => return Ok(path),
+            Err(error) => failure = Some(error),
+        }
+    }
+    Err(match failure {
+        Some(SubprocessError::ExecutableNotFound { .. }) | None => McpStdioLaunchError {
+            message: "the server command was not found".to_owned(),
+        },
+        Some(other) => McpStdioLaunchError {
+            message: format!("the server command cannot be resolved: {other}"),
+        },
+    })
 }
 
 /// 解析可执行文件时参考的环境。解析按工具共用的规则进行：绝对路径原样使用，
@@ -95,10 +130,13 @@ fn environment_of(command: &McpStdioCommand) -> SubprocessEnvironment {
         .map(|(name, value)| (OsString::from(name), Some(OsString::from(value))))
         .collect()
 }
-/// 命令不存在、无法执行或者进程无法启动时的原因。系统错误里可能带有路径，
-/// 只保留错误的种类。
-fn io_error(what: &str, error: &io::Error) -> String {
-    format!("{what} ({:?})", error.kind())
+/// 进程无法启动的原因。系统错误里可能带有路径，只保留错误的种类。
+fn spawn_error(error: &io::Error) -> String {
+    // `ERROR_BAD_EXE_FORMAT`：选中的文件不是 Windows 能启动的程序。
+    if error.raw_os_error() == Some(193) {
+        return "the server command is not a program Windows can start".to_owned();
+    }
+    format!("the server process cannot be started ({:?})", error.kind())
 }
 
 /// 一台正在运行的服务器。
