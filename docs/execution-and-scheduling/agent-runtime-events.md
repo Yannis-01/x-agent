@@ -1,6 +1,6 @@
 # Agent Runtime 事件设计
 
-> 状态：已实现为并行发布，旧事件过渡期保留；对应分支 `feat/agent-runtime-events`；事件外层结构（3.1）为后续补充，契约仓对应分支 `feat/agent-runtime-event-envelope`。更新：2026-12-08。
+> 状态：已实现为并行发布，旧事件过渡期保留；对应分支 `feat/agent-runtime-events`；事件外层结构（3.1）为后续补充，事件外层结构（3.1）的契约改动已合入契约仓 master。更新：2026-12-08。
 > 
 > 本文定义 agent-runtime 模块发布的全部进程内事件：事件分类、命名、载荷、发布约定，以及这些事件到 SSE 事件的映射方式。实现完成后，[Turn 和 Phase 的 6.3.1 节](agent-loop/03-turn-and-phases.md#631-助手消息开始事件与内容块事件)中的事件表以本文为准。
 
@@ -188,7 +188,7 @@ waterfall 的名称是名词，表示一个挂载点；通知的名称是动词�
 - 新事件（4.1、4.2）同时发布，目前没有订阅方；第 7 节的 SSE 映射在过渡期尚未启用。
 - 旧事件相关的代码用 `//后续删除start` 和 `//后续删除end` 包起来，过渡期结束时连同订阅方一起删除。
 - waterfall 过渡期只走旧的，不补发新的：补发会让钩子执行两次。
-- 工具调用的结束事件（`loop.tool_call_completed`）在过渡期沿用整批调用都返回之后发布的时机，不在各自返回时发布。
+- 工具调用的结束事件（`loop.tool_call_completed`）按 6.4 的约定在各自返回时发布，旧的工具内容块终态事件仍按原来的时机发布。
 
 过渡期结束后，订阅方改用新事件，旧事件及其发布代码按 4.4 的对照删除。
 
@@ -586,7 +586,7 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 | `agent-runtime/src/v2/loop_runtime/engine.rs`、`phases.rs`                                            | 阶段事件改名；waterfall 改名                                                                                          |
 | `agent-runtime/src/v2/loop_runtime/context_assembly_invoke.rs`                                       | 发布上下文组装的开始和结束事件                                                                                              |
 | `agent-runtime/src/v2/loop_runtime/llm_request_invoke.rs`、`part_events_invoke.rs`、`part_snapshot.rs` | 事件改名，载荷改为 5.5、5.6 的领域类型，补上 `run_id` 和 `turn_id`；成功结束时也发布回复结束事件                                               |
-| `agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs`                                         | 发布工具调用的开始和结束事件，同时执行的调用在各自返回时发布结束事件，不等整批返回；不再为工具的最终状态发布内容块事件                                                                             |
+| `agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs`                                         | 发布工具调用的开始和结束事件，同时执行的调用在各自返回时发布结束事件，不等整批返回；旧的工具内容块终态事件保留并标记为后续删除 |
 | `agent-runtime/Cargo.toml`                                                                           | 去掉对 `core-wire` 的依赖                                                                                          |
 | `bootstrap/src/service/startup.rs`                                                                   | 按 7 重新注册映射，转换逻辑抽到独立模块                                                                                        |
 | `session-controller/src/event.rs`                                                                    | 改为读取 `AgentLifecycle`、`AgentStatusChanged` 的领域载荷                                                               |

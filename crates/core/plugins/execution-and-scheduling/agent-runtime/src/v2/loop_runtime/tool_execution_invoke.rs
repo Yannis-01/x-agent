@@ -10,7 +10,7 @@ use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolRes
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use model_access_contracts::inference::ContentBlock;
-use std::{future::Future, pin::Pin};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Mutex};
 use tool_execution_contracts::ToolPreparedCall;
 
 impl LoopEngine {
@@ -24,7 +24,13 @@ impl LoopEngine {
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
-        let results = BatchRunner { runtime: self, ctx }.run_batch().await;
+        let results = BatchRunner {
+            runtime: self,
+            ctx,
+            completed: Mutex::new(HashSet::new()),
+        }
+        .run_batch()
+        .await;
         // 工具调用计数按模型给出的调用数量累计，与执行方式和单个调用的结果无关。
         let count = u32::try_from(ctx.current_turn.tool_calls.len()).unwrap_or(u32::MAX);
         ctx.payload.turn.tool_results = results;
@@ -150,7 +156,6 @@ impl LoopEngine {
     /// 一个工具调用有了结果：发布结束事件，载荷带结果和结束时间。
     ///
     /// `effective` 是工具运行时报告的实际生效的调用参数；没有时用模型给出的参数。
-    /// 过渡期结束事件沿用旧时机：整批调用都返回之后才发布，不在各自返回时发布。
     fn notify_tool_completed(
         &self,
         ctx: &LoopContext,
@@ -193,6 +198,9 @@ struct BatchRunner<'a, R> {
     ctx: &'a LoopContext,
     /// 准备和执行工具调用的地方。
     runtime: &'a R,
+    /// 已经发布过结束事件的调用下标。同时执行的调用在各自返回时发布结束事件，
+    /// 结果归入槽位时不再发布，保证每个调用只发布一次。
+    completed: Mutex<HashSet<usize>>,
 }
 
 impl<R: BatchRuntime> BatchRunner<'_, R> {
@@ -280,9 +288,22 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         result: ToolResult,
         effective: Option<serde_json::Value>,
     ) {
+        self.notify_completed(index, &result, effective.as_ref());
         self.runtime
             .settle(self.ctx, index, &result, effective.as_ref());
         slots.put(index, result);
+    }
+
+    /// 发布一次调用的结束事件；同一个调用只发布一次。
+    fn notify_completed(
+        &self,
+        index: usize,
+        result: &ToolResult,
+        effective: Option<&serde_json::Value>,
+    ) {
+        if self.completed.lock().unwrap().insert(index) {
+            self.runtime.completed(self.ctx, index, result, effective);
+        }
     }
 
     /// 把从 `from` 起的每个调用记为同一个结果：这些调用不再准备或执行，各有一个结果。
@@ -404,6 +425,8 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
                     self.runtime.started(self.ctx, index);
                 }
                 let (result, effective) = self.invoke_or_cancel(call).await;
+                // 同时执行的调用互不等待：结果一返回就发布结束事件。
+                self.notify_completed(index, &result, effective.as_ref());
                 (index, result, effective)
             }))
             .await;
@@ -457,6 +480,17 @@ trait BatchRuntime {
     /// 一个调用即将执行。默认什么都不做；真实的工具运行时在这里发布开始事件。
     fn started(&self, _ctx: &LoopContext, _index: usize) {}
 
+    /// 一个调用得到了结果。默认什么都不做；真实的工具运行时在这里发布结束事件。
+    /// 同时执行的调用在各自返回时调用，所以每个调用的结束事件紧跟它自己的结果。
+    fn completed(
+        &self,
+        _ctx: &LoopContext,
+        _index: usize,
+        _result: &ToolResult,
+        _effective: Option<&serde_json::Value>,
+    ) {
+    }
+
     /// 一个调用得到了结果。默认什么都不做，所以不连接宿主的替身运行时不需要处理它；
     /// 真实的工具运行时在这里发布这次调用的终态。
     ///
@@ -491,6 +525,16 @@ impl BatchRuntime for LoopEngine {
         self.notify_tool_started(ctx, index);
     }
 
+    fn completed(
+        &self,
+        ctx: &LoopContext,
+        index: usize,
+        result: &ToolResult,
+        effective: Option<&serde_json::Value>,
+    ) {
+        self.notify_tool_completed(ctx, index, effective, result);
+    }
+
     fn settle(
         &self,
         ctx: &LoopContext,
@@ -511,7 +555,6 @@ impl BatchRuntime for LoopEngine {
             result,
         );
         //后续删除end
-        self.notify_tool_completed(ctx, index, effective, result);
     }
 }
 
