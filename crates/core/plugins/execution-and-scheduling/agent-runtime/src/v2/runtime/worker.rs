@@ -35,13 +35,6 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                     }
                 };
                 let identity = &agent_instance.agent_context.identity;
-                let agent_context = match active_run.model.take() {
-                    Some(model) => Arc::new(AgentContext {
-                        model: Some(model),
-                        ..agent_instance.agent_context.as_ref().clone()
-                    }),
-                    None => agent_instance.agent_context.clone(),
-                };
                 LoopInput {
                     runtime_id: identity.runtime_id.clone(),
                     session_id: identity.session_id.clone(),
@@ -53,7 +46,7 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                         .take()
                         .expect("single worker owns each prompt"),
                     cancellation: active_run.cancellation_token.clone(),
-                    agent_context,
+                    agent_context: agent_instance.agent_context.clone(),
                 }
             };
             let task = tokio::spawn(execute_run(

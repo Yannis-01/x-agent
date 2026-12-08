@@ -1,5 +1,5 @@
 use crate::{
-    CatalogDatabase, CatalogRefreshOutcome, ProviderSnapshot,
+    CatalogDatabase, ProviderSnapshot,
     config::{CustomModelConfig, ProviderRegistration},
     discovery::{ActiveModelDiscovery, RemoteModelsFetcher},
     replace_provider_snapshots, retire_replaced_discoveries,
@@ -77,22 +77,14 @@ impl CustomModels {
         }
     }
 
-    /// Refreshes discovered models for active deployment providers and reports publication and failure.
-    pub async fn refresh_catalog(
-        &self,
-        requested_at: Option<tokio::time::Instant>,
-    ) -> CatalogRefreshOutcome {
-        let Some((epoch, discoveries)) = self.active_discoveries() else {
-            return CatalogRefreshOutcome::default();
-        };
-        futures_util::future::join_all(discoveries.iter().map(|discovery| {
-            discovery.refresh(requested_at, |registration| {
-                self.update_catalog(registration, epoch)
-            })
-        }))
-        .await
-        .into_iter()
-        .collect()
+    pub async fn refresh_if_expired(&self) {
+        if let Some((epoch, discoveries)) = self.active_discoveries() {
+            futures_util::future::join_all(discoveries.iter().map(|discovery| {
+                discovery
+                    .refresh_if_expired(|registration| self.update_catalog(registration, epoch))
+            }))
+            .await;
+        }
     }
 
     fn active_discoveries(&self) -> Option<(u64, Vec<Arc<ActiveModelDiscovery>>)> {

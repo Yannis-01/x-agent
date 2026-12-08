@@ -9,7 +9,6 @@ use context_management_contracts::{
     session::service::SessionService,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
-use core_runtime_services::prompt_model::PromptModelRuntimeService;
 use model_access_contracts::LlmRuntimeService;
 use std::{convert::Infallible, io, sync::Arc};
 use tool_execution_contracts::ToolAuthority;
@@ -44,10 +43,6 @@ impl Plugin for AgentRuntimePlugin {
     /// 只实例化 Runtime 并以契约类型发布到当前 Cordis 上下文；代次清理在 `new` 内登记。
     async fn apply(&self, ctx: PluginRunContext, authority: &Self::Input) -> io::Result<()> {
         let api = AgentRuntime::new(ctx.clone(), authority.clone()).map_err(io::Error::other)?;
-        ctx.provide(Arc::new(PromptModelRuntimeService(
-            api.controller().clone(),
-        )))
-        .map_err(io::Error::other)?;
         ctx.provide(Arc::new(AgentRuntimeService { api: Box::new(api) }))
             .map_err(io::Error::other)?;
         Ok(())

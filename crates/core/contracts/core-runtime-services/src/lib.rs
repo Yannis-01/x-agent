@@ -12,6 +12,5 @@ pub mod llm;
 
 pub mod maintenance;
 pub use maintenance::*;
-pub mod prompt_model;
 
 pub mod worker_host;
