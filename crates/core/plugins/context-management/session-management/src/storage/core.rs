@@ -10,7 +10,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 /// 每连接页缓存上限（KiB），约束空闲与负载期的 SQLite 缓存堆占用。
-pub(super) const PAGE_CACHE_KIB: i64 = 512;
+pub(super) const PAGE_CACHE_KIB: i64 = 256;
 
 #[cfg(test)]
 #[path = "../../tests/unit/storage/core/tests/write_contention.rs"]

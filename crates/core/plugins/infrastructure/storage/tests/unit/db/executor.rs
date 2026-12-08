@@ -43,7 +43,7 @@ fn ut_database_applies_all_durability_pragmas() {
         assert!(keys);
         assert!(!trusted);
         assert_eq!(busy, 1234);
-        assert_eq!(cache, -512);
+        assert_eq!(cache, -256);
         db.close().unwrap();
     }
 }
