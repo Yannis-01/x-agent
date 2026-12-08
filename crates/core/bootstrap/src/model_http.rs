@@ -4,8 +4,8 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState,
     device_credentials::TokenScope,
     model_scope::{
-        ModelScopeError, authorize_desktop_catalog_scope, authorize_model_catalog_scope,
-        load_session_model_scope,
+        ModelScopeError, authorize_desktop_catalog_scope, authorize_launcher_session_catalog_scope,
+        authorize_model_catalog_scope, load_session_model_scope,
     },
     write_json::WriteJson,
 };
@@ -69,21 +69,21 @@ async fn catalog_response(
     state: ServerState,
     headers: HeaderMap,
     query: Result<Query<CatalogQuery>, QueryRejection>,
-    allow_desktop: bool,
+    is_v2: bool,
 ) -> Response {
     let authorization_state = state.clone();
     let authorized = tokio::task::spawn_blocking(move || {
         let (catalog_identity, desktop_identity) =
             match provider_read_identity(&authorization_state, &headers) {
                 Ok(identity) => {
-                    let desktop = allow_desktop
+                    let desktop = is_v2
                         && ((authorization_state.auth_token.is_some()
                             && matches!(identity, RequestIdentity::Launcher))
                             || authorization_state.is_native_resident_client(&identity, &headers));
                     let desktop_identity = desktop.then(|| identity.clone());
                     (Ok(identity), desktop_identity)
                 }
-                Err(ModelHttpError::MissingCatalogScope) if allow_desktop => {
+                Err(ModelHttpError::MissingCatalogScope) if is_v2 => {
                     let identity = authorization_state
                         .identify(&headers, TokenScope::Read)
                         .filter(|identity| {
@@ -121,14 +121,22 @@ async fn catalog_response(
             return Ok((scope, Some(identity)));
         }
         let identity = catalog_identity?;
-        authorize_model_catalog_scope(
-            &authorization_state,
-            identity.session_owner(),
-            query.workspace.as_deref(),
-            query.directory.as_deref(),
-        )
-        .map(|scope| (scope, None))
-        .map_err(ModelHttpError::from)
+        let scope = if is_v2
+            && authorization_state.auth_token.is_some()
+            && matches!(identity, RequestIdentity::Launcher)
+            && query.workspace.is_none()
+            && let Some(directory) = query.directory.as_deref()
+        {
+            authorize_launcher_session_catalog_scope(&authorization_state, directory)
+        } else {
+            authorize_model_catalog_scope(
+                &authorization_state,
+                identity.session_owner(),
+                query.workspace.as_deref(),
+                query.directory.as_deref(),
+            )
+        }?;
+        Ok((scope, None))
     })
     .await;
     let (scope, desktop) = match authorized {
