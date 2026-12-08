@@ -196,16 +196,16 @@ fn apply_moves_both_axes_and_emits_names() {
     assert_eq!(state.loop_status, LoopStatus::Idle);
     assert_eq!(state.status, VisibilityStatus::Idle);
 
-    assert_eq!(AgentEvent::Created.name(), "agent-runtime/agent.created");
-    assert_eq!(AgentEvent::Started.name(), "agent-runtime/agent.started");
-    assert_eq!(AgentEvent::Asked.name(), "agent-runtime/agent.asked");
-    assert_eq!(AgentEvent::Replied.name(), "agent-runtime/agent.replied");
-    assert_eq!(AgentEvent::Aborted.name(), "agent-runtime/agent.aborting");
-    assert_eq!(AgentEvent::Disposing.name(), "agent-runtime/agent.disposing");
-    assert_eq!(AgentEvent::Disposed.name(), "agent-runtime/agent.disposed");
-    assert_eq!(AgentEvent::LoopStarted.name(), "agent-runtime/loop.started");
-    assert_eq!(AgentEvent::LoopAborted.name(), "agent-runtime/loop.aborting");
-    assert_eq!(AgentEvent::LoopFinished.name(), "agent-runtime/agent.completed");
+    assert_eq!(AgentEvent::Created.name(), "agent/created");
+    assert_eq!(AgentEvent::Started.name(), "agent/started");
+    assert_eq!(AgentEvent::Asked.name(), "agent/asked");
+    assert_eq!(AgentEvent::Replied.name(), "agent/replied");
+    assert_eq!(AgentEvent::Aborted.name(), "agent/aborted");
+    assert_eq!(AgentEvent::Disposing.name(), "agent/disposing");
+    assert_eq!(AgentEvent::Disposed.name(), "agent/disposed");
+    assert_eq!(AgentEvent::LoopStarted.name(), "loop/started");
+    assert_eq!(AgentEvent::LoopAborted.name(), "loop/aborted");
+    assert_eq!(AgentEvent::LoopFinished.name(), "loop/finished");
 }
 
 /// ask/reply 只在运行与等待之间迁移，并保持 Loop 状态不变。

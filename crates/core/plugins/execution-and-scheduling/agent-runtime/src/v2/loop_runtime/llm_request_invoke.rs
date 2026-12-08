@@ -1,6 +1,7 @@
 use super::{
     LoopContext, LoopEngine,
-    reply_events_invoke::{ReplyEventEmitter, ReplyModel},
+    part_events_invoke::{PartEventEmitter, ReplyModel},
+    reply_events_invoke::ReplyEventEmitter,
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -57,14 +58,21 @@ impl LoopEngine {
                 let api = service
                     .bind(call_context(&ctx.input), None)
                     .map_err(prepare_error)?;
-                let mut parts = ReplyEventEmitter::new(
+                //后续删除start
+                let mut parts = PartEventEmitter::new(
+                    plugin_ctx,
+                    ctx.input.session_id.as_str(),
+                    reply_model(&ctx.input).clone(),
+                );
+                //后续删除end
+                let mut replies = ReplyEventEmitter::new(
                     plugin_ctx,
                     ctx.input.session_id.clone(),
                     ctx.input.run_id.clone(),
                     ctx.current_turn.summary.turn_id.clone(),
                     reply_model(&ctx.input),
                 );
-                request_model(ctx, api.as_ref(), sessions, &mut parts).await
+                request_model(ctx, api.as_ref(), sessions, &mut parts, &mut replies).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
@@ -85,7 +93,7 @@ pub(super) fn call_context(input: &LoopInput) -> CallContext {
     context
 }
 
-/// 本次运行指定的模型和模式，写进模型回复事件；没有指定时相应字段为空。
+/// 本次运行指定的模型和模式，写进助手消息开始事件；没有指定时相应字段为空。
 fn reply_model(input: &LoopInput) -> ReplyModel {
     let selected = configured_model(input);
     ReplyModel {
@@ -117,7 +125,8 @@ async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
     sessions: Option<ServiceRef<SessionService>>,
-    parts: &mut ReplyEventEmitter<'_>,
+    parts: &mut PartEventEmitter<'_>,
+    replies: &mut ReplyEventEmitter<'_>,
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some(request) = ctx.current_turn.request.take() else {
         return Err((
@@ -159,7 +168,10 @@ async fn request_model(
             chunk_sequence += 1i32;
             log_model_chunk(chunk_sequence, &chunk);
         }
+        //后续删除start
         parts.on_chunk(&chunk);
+        //后续删除end
+        replies.on_chunk(&chunk);
         match chunk {
             Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
@@ -176,21 +188,33 @@ async fn request_model(
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
-                ctx.tool_parts = parts.take_tool_blocks();
+                //后续删除start
+                ctx.tool_parts = parts.take_tool_parts();
+                //后续删除end
+                ctx.tool_blocks = replies.take_tool_blocks();
                 complete_model_reply(ctx, reply, tools);
-                parts.complete();
+                //后续删除start
+                parts.settle();
+                //后续删除end
+                replies.complete();
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => {
                 let failure = finish_error(ctx, error, usage);
+                //后续删除start
                 parts.fail(&failure.1);
+                //后续删除end
+                replies.fail(&failure.1);
                 return Err(failure);
             }
             _ => {}
         }
     }
     ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
+    //后续删除start
     parts.fail("model stream ended without a result");
+    //后续删除end
+    replies.fail("model stream ended without a result");
     Err((
         LoopErrorReason::HandlerFailed,
         "model stream ended without a result".into(),

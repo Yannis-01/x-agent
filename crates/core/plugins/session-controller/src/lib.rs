@@ -6,5 +6,4 @@ mod plugin;
 
 pub use api::MAX_PROMPT_BYTES;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
-pub use event::SessionStatusEvent;
 pub use plugin::{Activation, Factory, SessionControllerPlugin};

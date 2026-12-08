@@ -21,6 +21,9 @@
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
 
+[ "dependencies"."agent-runtime-events" ]
+"workspace" = true
+
 [ "dependencies"."cli-framework" ]
 "path" = "../../common/cli-framework"
 

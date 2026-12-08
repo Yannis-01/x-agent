@@ -1,9 +1,11 @@
-//! 事件投影的纯函数测试：状态变化、结算顺序与载荷。
+//! 事件投影的纯函数测试：状态变化、结算顺序与错误负载。
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopError, LoopErrorReason};
-use cordis_plugin_sdk::Event;
-use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use core_wire::events::session::{
+    EventSessionCompletedPropertiesReason, EventSessionCompletedPropertiesReasonVariant1,
+    EventSessionCompletedPropertiesReasonVariant2, EventSessionCompletedPropertiesReasonVariant3,
+};
 
 fn agent_state(status: VisibilityStatus) -> AgentState {
     let mut state = state::new_state();
@@ -16,62 +18,49 @@ fn run() -> RunId {
 }
 
 fn names(events: &[RuntimeEvent]) -> Vec<&'static str> {
-    use state::AgentEvent;
     events
         .iter()
         .map(|event| match event {
-            RuntimeEvent::Lifecycle { event, .. } => match event {
-                AgentEvent::Created => ev::AgentCreatedEvent::NAME,
-                AgentEvent::Started => ev::AgentStartedEvent::NAME,
-                AgentEvent::Asked => ev::AgentAskedEvent::NAME,
-                AgentEvent::Replied => ev::AgentRepliedEvent::NAME,
-                AgentEvent::Aborted => ev::AgentAbortingEvent::NAME,
-                AgentEvent::Disposing => ev::AgentDisposingEvent::NAME,
-                AgentEvent::Disposed => ev::AgentDisposedEvent::NAME,
-                AgentEvent::LoopStarted => ev::LoopStartedEvent::NAME,
-                AgentEvent::LoopAborted => ev::LoopAbortingEvent::NAME,
-                AgentEvent::LoopFinished => "<no event>",
-            },
-            RuntimeEvent::StatusChanged(_) => ev::AgentStatusChangedEvent::NAME,
-            RuntimeEvent::AgentCompleted(_) => ev::AgentCompletedEvent::NAME,
+            RuntimeEvent::Agent { event, .. } => event.name(),
+            RuntimeEvent::SessionStateChanged(_) => "session.state_changed",
+            RuntimeEvent::SessionIdle => "session.idle",
+            RuntimeEvent::SessionCompleted { .. } => "session.completed",
+            RuntimeEvent::SessionError(_) => "session.error",
         })
         .collect()
 }
 
-fn settlement(outcome: LoopOutcome, abort_requested: bool, errors: Vec<LoopError>) -> RunSettlement {
+fn settlement(
+    outcome: LoopOutcome,
+    abort_requested: bool,
+    errors: Vec<LoopError>,
+) -> RunSettlement {
     RunSettlement {
         identity: AgentIdentity::default(),
+        stop_reason: None,
         run_id: run(),
         outcome,
-        stop_reason: None,
         abort_requested,
         errors,
         agent_error: None,
         transition: None,
+        agent_state_after: agent_state(VisibilityStatus::Idle),
         status_change: Some(StatusChange {
             before: VisibilityStatus::Busy,
             after: VisibilityStatus::Idle,
         }),
-        agent_state_after: agent_state(VisibilityStatus::Idle),
     }
 }
 
-fn completed(events: &[RuntimeEvent]) -> &ev::AgentCompleted {
-    let RuntimeEvent::AgentCompleted(payload) = &events[0] else {
-        panic!("first event must be agent.completed");
-    };
-    payload
-}
-
 #[test]
-fn status_change_projects_one_event() {
+fn status_change_projects_state_and_idle() {
     let change = StatusChange {
         before: VisibilityStatus::Busy,
         after: VisibilityStatus::Idle,
     };
     assert_eq!(
         names(&project_status_change(&change)),
-        ["agent-runtime/agent.status_changed"]
+        ["session.state_changed", "session.idle"]
     );
 
     let change = StatusChange {
@@ -80,7 +69,7 @@ fn status_change_projects_one_event() {
     };
     assert_eq!(
         names(&project_status_change(&change)),
-        ["agent-runtime/agent.status_changed"]
+        ["session.state_changed"]
     );
 
     let change = StatusChange {
@@ -91,31 +80,14 @@ fn status_change_projects_one_event() {
 }
 
 #[test]
-fn disposed_transition_emits_only_agent_disposed() {
+fn disposed_transition_suppresses_session_events() {
     let outcome = TransitionOutcome {
         event: state::AgentEvent::Disposed,
         before: VisibilityStatus::Busy,
         agent_state: agent_state(VisibilityStatus::Idle),
         run_id: None,
     };
-    assert_eq!(
-        names(&project_transition(&outcome)),
-        ["agent-runtime/agent.disposed"]
-    );
-}
-
-#[test]
-fn finished_loop_transition_emits_no_lifecycle_event() {
-    let outcome = TransitionOutcome {
-        event: state::AgentEvent::LoopFinished,
-        before: VisibilityStatus::Busy,
-        agent_state: agent_state(VisibilityStatus::Idle),
-        run_id: Some(run()),
-    };
-    assert_eq!(
-        names(&project_transition(&outcome)),
-        ["<no event>", "agent-runtime/agent.status_changed"]
-    );
+    assert_eq!(names(&project_transition(&outcome)), ["agent/disposed"]);
 }
 
 #[test]
@@ -123,16 +95,21 @@ fn completed_settlement_orders_completed_before_state() {
     let events = project_settlement(&settlement(LoopOutcome::Completed, false, Vec::new()));
     assert_eq!(
         names(&events),
-        [
-            "agent-runtime/agent.completed",
-            "agent-runtime/agent.status_changed"
-        ]
+        ["session.completed", "session.state_changed", "session.idle"]
     );
-    assert_eq!(completed(&events).outcome, LoopOutcome::Completed);
+    let RuntimeEvent::SessionCompleted { reason, .. } = &events[0] else {
+        panic!("first event must be completed");
+    };
+    assert_eq!(
+        reason,
+        &EventSessionCompletedPropertiesReason::Variant1(
+            EventSessionCompletedPropertiesReasonVariant1::Completed
+        )
+    );
 }
 
 #[test]
-fn settlement_carries_errors_in_payload() {
+fn stopped_with_errors_emits_completed_then_error() {
     let error = LoopError {
         turn_id: None,
         phase: ErrorPhase::ModelRequest,
@@ -144,28 +121,56 @@ fn settlement_carries_errors_in_payload() {
     assert_eq!(
         names(&events),
         [
-            "agent-runtime/agent.completed",
-            "agent-runtime/agent.status_changed"
+            "session.completed",
+            "session.state_changed",
+            "session.idle",
+            "session.error"
         ]
     );
-    let completed = completed(&events);
-    assert_eq!(completed.errors.len(), 1);
-    assert_eq!(completed.errors[0].reason, LoopErrorReason::Transient);
+    let RuntimeEvent::SessionCompleted { reason, .. } = &events[0] else {
+        panic!("first event must be completed");
+    };
+    assert_eq!(
+        reason,
+        &EventSessionCompletedPropertiesReason::Variant1(
+            EventSessionCompletedPropertiesReasonVariant1::Completed
+        )
+    );
+    let RuntimeEvent::SessionError(EventSessionErrorPropertiesError::UnknownError(error)) =
+        &events[3]
+    else {
+        panic!("last event must be UnknownError");
+    };
+    assert_eq!(error.error_code.as_deref(), Some("ModelRequest:Transient"));
+    assert_eq!(error.data.message, "boom");
 }
 
 #[test]
-fn failed_settlement_reports_outcome_and_instance_error() {
+fn failed_settlement_uses_failed_reason_and_agent_error() {
     let mut settlement = settlement(LoopOutcome::Failed, false, Vec::new());
     settlement.agent_error = Some(AgentError::InstanceFaulted);
     let events = project_settlement(&settlement);
-    assert_eq!(completed(&events).outcome, LoopOutcome::Failed);
     assert_eq!(
-        completed(&events).instance_error,
-        Some(AgentError::InstanceFaulted)
+        names(&events),
+        [
+            "session.completed",
+            "session.state_changed",
+            "session.idle",
+            "session.error"
+        ]
+    );
+    let RuntimeEvent::SessionCompleted { reason, .. } = &events[0] else {
+        panic!("first event must be completed");
+    };
+    assert_eq!(
+        reason,
+        &EventSessionCompletedPropertiesReason::Variant2(
+            EventSessionCompletedPropertiesReasonVariant2::Failed
+        )
     );
 }
 
-/// 错误信息与 aborted 不是互斥关系：中止时错误原样保留在完成载荷里。
+/// 错误信息与 completed/aborted 不是互斥关系：只要有错误信息就补发 error。
 #[test]
 fn aborted_with_errors_also_reports_error() {
     let error = LoopError {
@@ -175,16 +180,30 @@ fn aborted_with_errors_also_reports_error() {
         message: "cancelled".to_owned(),
         retryable: false,
     };
-    let events = project_settlement(&settlement(LoopOutcome::Interrupted, true, vec![error.clone()]));
-    let completed = completed(&events);
-    assert!(completed.abort_requested);
-    assert_eq!(completed.outcome, LoopOutcome::Interrupted);
-    assert_eq!(completed.errors, vec![error]);
+    let events = project_settlement(&settlement(LoopOutcome::Interrupted, true, vec![error]));
+    assert_eq!(
+        names(&events),
+        [
+            "session.completed",
+            "session.state_changed",
+            "session.idle",
+            "session.error"
+        ]
+    );
+    let RuntimeEvent::SessionCompleted { reason, .. } = &events[0] else {
+        panic!("first event must be completed");
+    };
+    assert_eq!(
+        reason,
+        &EventSessionCompletedPropertiesReason::Variant3(
+            EventSessionCompletedPropertiesReasonVariant3::Aborted
+        )
+    );
 }
 
-/// 错误信息与 completed 不是互斥关系：重试后成功时错误仍保留在载荷里。
+/// 错误信息与 completed 不是互斥关系：重试后成功也要补发 error。
 #[test]
-fn completed_with_errors_keeps_outcome_and_errors() {
+fn completed_with_errors_still_emits_error() {
     let error = LoopError {
         turn_id: None,
         phase: ErrorPhase::ModelRequest,
@@ -192,8 +211,14 @@ fn completed_with_errors_keeps_outcome_and_errors() {
         message: "retried".to_owned(),
         retryable: true,
     };
-    let events = project_settlement(&settlement(LoopOutcome::Completed, false, vec![error.clone()]));
-    let completed = completed(&events);
-    assert_eq!(completed.outcome, LoopOutcome::Completed);
-    assert_eq!(completed.errors, vec![error]);
+    let events = project_settlement(&settlement(LoopOutcome::Completed, false, vec![error]));
+    assert_eq!(
+        names(&events),
+        [
+            "session.completed",
+            "session.state_changed",
+            "session.idle",
+            "session.error"
+        ]
+    );
 }

@@ -1,4 +1,4 @@
-//! compact-auto：订阅 `agent-runtime/loop.stage` 的 `TurnStart`，做阈值触发与余量告警。
+//! compact-auto：订阅 `agent-runtime/loop-stage` 的 `TurnStart`，做阈值触发与余量告警。
 //!
 //! 触发方只经 compact 的 `request_compaction(trigger=Auto)` 入口启动压缩；压缩怎么压、
 //! 提交与事件编排都在 compact 主流程内完成。本插件只维护阈值、告警与 per-session 熔断。

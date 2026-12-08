@@ -46,25 +46,25 @@ pub enum Action {
 /// 状态迁移后发出的事件。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum AgentEvent {
-    /// `agent-runtime/agent.created`
+    /// `agent/created`
     Created,
-    /// `agent-runtime/agent.started`
+    /// `agent/started`
     Started,
-    /// `agent-runtime/agent.asked`
+    /// `agent/asked`
     Asked,
-    /// `agent-runtime/agent.replied`
+    /// `agent/replied`
     Replied,
-    /// `agent-runtime/agent.aborting`
+    /// `agent/aborted`
     Aborted,
-    /// `agent-runtime/agent.disposing`
+    /// `agent/disposing`
     Disposing,
-    /// `agent-runtime/agent.disposed`
+    /// `agent/disposed`
     Disposed,
-    /// `agent-runtime/loop.started`
+    /// `loop/started`
     LoopStarted,
-    /// `agent-runtime/loop.aborting`
+    /// `loop/aborted`
     LoopAborted,
-    /// Loop 结束自身没有事件，运行的结束由 `agent-runtime/agent.completed` 报告。
+    /// `loop/finished`
     LoopFinished,
 }
 
@@ -72,16 +72,16 @@ impl AgentEvent {
     /// 事件名，供事件总线与日志使用。
     pub const fn name(self) -> &'static str {
         match self {
-            Self::Created => "agent-runtime/agent.created",
-            Self::Started => "agent-runtime/agent.started",
-            Self::Asked => "agent-runtime/agent.asked",
-            Self::Replied => "agent-runtime/agent.replied",
-            Self::Aborted => "agent-runtime/agent.aborting",
-            Self::Disposing => "agent-runtime/agent.disposing",
-            Self::Disposed => "agent-runtime/agent.disposed",
-            Self::LoopStarted => "agent-runtime/loop.started",
-            Self::LoopAborted => "agent-runtime/loop.aborting",
-            Self::LoopFinished => "agent-runtime/agent.completed",
+            Self::Created => "agent/created",
+            Self::Started => "agent/started",
+            Self::Asked => "agent/asked",
+            Self::Replied => "agent/replied",
+            Self::Aborted => "agent/aborted",
+            Self::Disposing => "agent/disposing",
+            Self::Disposed => "agent/disposed",
+            Self::LoopStarted => "loop/started",
+            Self::LoopAborted => "loop/aborted",
+            Self::LoopFinished => "loop/finished",
         }
     }
 }
@@ -277,7 +277,7 @@ pub fn apply(state: &mut AgentState, step: Step, facts: InstanceFacts) {
     refresh(state, facts);
 }
 
-/// 收尾完成：`Disposing → Disposed`，发 `agent-runtime/agent.disposed`；其它状态返回 `None`。
+/// 收尾完成：`Disposing → Disposed`，发 `agent/disposed`；其它状态返回 `None`。
 pub fn complete_dispose(state: &mut AgentState, facts: InstanceFacts) -> Option<AgentEvent> {
     if state.agent_status == AgentStatus::Disposing {
         state.agent_status = AgentStatus::Disposed;
