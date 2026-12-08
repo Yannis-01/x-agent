@@ -17,10 +17,10 @@ build:
     --core-sha "$RELEASE_CORE_SHA"
     --tui "$RELEASE_TUI_DIR"
     --tui-sha "$RELEASE_TUI_SHA"
-    --output tmp/wiki-desktop/dist
+    --output "$RELEASE_ARTIFACTS_DIR"
 
 artifacts:
-  directory: tmp/wiki-desktop/dist
+  directory: dist
   packages:
     - zip: "codeagent-*-windows-x64.zip"
       contains: [bin/codeagent.exe, bin/tui/codeagent-tui.exe, release.json]

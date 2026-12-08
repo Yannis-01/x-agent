@@ -44,7 +44,7 @@ TUI_TARGET="$TUI/target"
 
 ## 3. 组包、核验、发布到指定目录
 
-Wiki 生产包使用 [release.yml](../../../.ci/release.yml)。确认页分别选择 Core 和外部 CodeAgentTUI 的分支或标签，默认均为 `master`。Jenkins 按确认的两份提交运行准备步骤和仓库打包脚本。Windows x64、Linux x64、Linux ARM64 三个 ZIP 均包含 `bin/codeagent`、`bin/tui/codeagent-tui` 和 `release.json` 后归档，Windows 可执行文件带 `.exe` 后缀。本节后续的终端联调适用于手工验证。
+Wiki 生产包使用 [release.yml](../../../.ci/release.yml)。确认页分别选择 Core 和外部 CodeAgentTUI 的分支或标签，默认均为 `master`。Jenkins 按确认的两份提交运行准备步骤和仓库打包脚本，通过 `RELEASE_ARTIFACTS_DIR` 分配每次构建独享的输出目录，并从同一目录归档。Windows x64、Linux x64、Linux ARM64 三个 ZIP 均包含 `bin/codeagent`、`bin/tui/codeagent-tui` 和 `release.json` 后归档，Windows 可执行文件带 `.exe` 后缀。本节后续的终端联调适用于手工验证。
 
 `codeagent` 提供产品 CLI 入口，CLI 的 TUI 插件按相邻的 `tui/codeagent-tui` 查找外部客户端。默认入口先发现或启动独立常驻 Core，再启动 TUI 并交接共享宿主上下文；TUI 使用可续签 SDK transport，退出不停止宿主。`codeagent --standalone` 保留在当前进程装配私有 Core、随窗口退出的行为。ZIP 中的两个入口均为原生可执行文件。命令中的 `SKILL` 指向本技能目录；若在独立分支维护技能，请使用该分支中的路径。
 
