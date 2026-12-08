@@ -482,11 +482,14 @@ async fn a_server_that_cannot_start_is_added_but_reported_as_failed() {
     serve.abort();
 }
 
-/// 把一个目录放到 `PATH` 的最前面，守卫释放时恢复原来的 `PATH`。
+/// 把一个目录放到 `PATH` 的最前面，守卫释放时恢复原来的 `PATH`。只有下面那个
+/// Windows 专用的测试使用它，所以同样只在 Windows 上编译。
+#[cfg(windows)]
 struct PathPrefix {
     previous: Option<std::ffi::OsString>,
 }
 
+#[cfg(windows)]
 impl PathPrefix {
     fn enter(directory: &std::path::Path) -> Self {
         let previous = std::env::var_os("PATH");
@@ -503,6 +506,7 @@ impl PathPrefix {
     }
 }
 
+#[cfg(windows)]
 impl Drop for PathPrefix {
     fn drop(&mut self) {
         // SAFETY: 同上，此时服务已经停止。
