@@ -9,8 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use task_jobs_contracts::{
-    JobId, JobSpec, JobStatus, JobView, ProgressReport, RecoveryErrorType, StopCause, StopResult,
-    Terminal,
+    JobId, JobSpec, JobStatus, JobView, ProgressReport, StopCause, StopResult, Terminal,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -33,8 +32,6 @@ pub struct JobRecord {
     pub(super) started_at: i64,
     pub(super) finished_at: AtomicI64,
     pub(super) summary: Mutex<Option<String>>,
-    /// 因可重试错误结算时记录的原因；其余终态为空。
-    interrupted: Mutex<Option<RecoveryErrorType>>,
     /// 结算提交后关闭，供阻塞读取与等待方释放。
     pub(super) done: Mutex<Option<oneshot::Sender<()>>>,
     /// 进程监督任务已启动；句柄登记与 start 返回两处都可能是首次触发。
@@ -105,19 +102,6 @@ impl task_jobs_contracts::TaskJobs for TaskJobsService {
     fn cleanup_session(&self, owner: &SessionId) {
         self.0.cleanup_session(owner)
     }
-    fn list_recovery_candidates(
-        &self,
-        owner: &SessionId,
-    ) -> Vec<task_jobs_contracts::RecoveryCandidate> {
-        self.0.list_recovery_candidates(owner)
-    }
-    fn execute_recovery(
-        &self,
-        owner: &SessionId,
-        ids: Vec<JobId>,
-    ) -> Result<task_jobs_contracts::RecoveryReport, task_jobs_contracts::JobsError> {
-        self.0.execute_recovery(owner, ids)
-    }
 }
 
 pub(super) fn now_ms() -> i64 {
@@ -150,24 +134,9 @@ impl JobRecord {
             started_at: now_ms(),
             finished_at: AtomicI64::new(0),
             summary: Mutex::new(None),
-            interrupted: Mutex::new(None),
             done: Mutex::new(Some(done)),
             supervised: AtomicBool::new(false),
         }
-    }
-
-    pub(super) fn interrupted_kind(&self) -> Option<RecoveryErrorType> {
-        *self
-            .interrupted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner())
-    }
-
-    pub(super) fn set_interrupted(&self, kind: RecoveryErrorType) {
-        *self
-            .interrupted
-            .lock()
-            .unwrap_or_else(|error| error.into_inner()) = Some(kind);
     }
 
     pub(super) fn id(&self) -> &JobId {

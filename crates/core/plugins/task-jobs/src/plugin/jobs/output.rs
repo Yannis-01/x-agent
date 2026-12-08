@@ -39,15 +39,6 @@ impl OutputFile {
         self.truncated
     }
 
-    /// 挂回一个已存在的输出文件；恢复重建记录时使用，不改动文件内容。
-    pub(super) fn attach(path: PathBuf, limit: u64, truncated: bool) -> Option<Self> {
-        path.is_file().then_some(Self {
-            path,
-            limit,
-            truncated,
-        })
-    }
-
     /// 追加写入；超限后只写一次截断提示并报告容量上限已到。
     pub(super) fn append(&mut self, chunk: &[u8]) -> Result<bool, JobsError> {
         if self.truncated {

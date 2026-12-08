@@ -435,7 +435,6 @@ async fn start_background(
             output: task_jobs_contracts::OutputMode::Redirect,
             output_limit: None,
             liveness: task_jobs_contracts::Liveness::ActivityObserved,
-            counts_as_subagent: false,
         },
         Box::new(move |launch| {
             // The registry created the output file; the child writes into it

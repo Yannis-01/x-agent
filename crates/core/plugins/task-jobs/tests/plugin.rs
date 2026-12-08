@@ -18,12 +18,11 @@ fn collector() -> (Arc<Mutex<Vec<JobEvent>>>, task_jobs_contracts::JobEvents) {
 
 fn config(dir: &std::path::Path, events: task_jobs_contracts::JobEvents) -> TaskJobsPluginConfig {
     TaskJobsPluginConfig {
+        enabled: true,
         max_running_per_session: 2,
         output_limit: 1024,
         termination_grace: std::time::Duration::from_millis(100),
         output_root: dir.to_path_buf(),
-        archive_root: dir.join("archive"),
-        recovery_grace_period: std::time::Duration::from_secs(24 * 60 * 60),
         events,
     }
 }
@@ -46,7 +45,6 @@ fn cancellable_spec(owner: &str, cancelled: Arc<Mutex<bool>>) -> JobSpec {
         output: OutputMode::Append,
         output_limit: None,
         liveness: Default::default(),
-        counts_as_subagent: false,
     }
 }
 

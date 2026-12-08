@@ -173,12 +173,11 @@ pub(super) async fn mount(
         .mount_service::<_, TaskJobsService>(
             TaskJobsPlugin,
             TaskJobsPluginConfig {
+                enabled: true,
                 max_running_per_session: 10,
                 output_limit: 5 * 1024 * 1024 * 1024,
                 termination_grace: Duration::from_secs(5),
                 output_root: data_dir.join("task-outputs"),
-                archive_root: data_dir.join("task-archive"),
-                recovery_grace_period: Duration::from_secs(24 * 60 * 60),
                 events: Arc::new(move |event: JobEvent| {
                     emit_task_event(&jobs_context, &event);
                 }),
@@ -186,6 +185,7 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_task_jobs(task_jobs.clone());
+    state.bind_task_context(runtime.context());
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),

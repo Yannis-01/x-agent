@@ -18,12 +18,11 @@ fn registry(root: &std::path::Path) -> (Arc<TaskJobsRegistry>, Arc<Mutex<Vec<Job
     let sink = events.clone();
     let registry = TaskJobsRegistry::new(
         task_jobs_contracts::TaskJobsConfig {
+            enabled: true,
             max_running_per_session: 4,
             output_limit: 64 * 1024,
             termination_grace: std::time::Duration::from_millis(200),
             output_root: root.join("task-outputs"),
-            archive_root: root.join("task-archive"),
-            recovery_grace_period: std::time::Duration::from_secs(60),
         },
         Arc::new(move |event| sink.lock().unwrap().push(event)),
     );
