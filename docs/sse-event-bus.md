@@ -22,7 +22,7 @@
 | transient | `message.part.delta`、`message.part.updated` | 不持久化、不回放 | 清除预览，以最终消息补齐 |
 | transport | `server.connected`、`server.heartbeat`、`server.replay_truncated` | 由连接现场产生 | 重连或重新取快照 |
 
-实例流还推送运行时的会话生命周期事件：`session.state_changed`、`session.status`、`session.idle`、`session.completed` 与 `session.error`。它们属于会话范围，载荷只带会话 ID，`directory` 由组合根按会话登记（存储层登记优先，缺省回退会话服务登记）补齐后注入 `properties`；两处都没有登记的会话丢弃该条通知。这些类型只在实例流上发布：不进入全局流的 `GLOBAL_EVENT_TYPES` 白名单，也不写回放表（`LiveOnly`）。一次 Run 的终态以 `session.completed` 的 `reason` 为准（`completed`/`failed`/`aborted`）；`session.error` 与之并列发出，被取消的 Run 同样带一条 `cancelled` 错误，客户端不应把它当作失败终态；有错误的运行里 `session.error` 紧跟在 `session.completed` 之后，再往后是状态事件（顺序见 [Agent Runtime 事件设计](agent-runtime-events.md) 第 7 节）。新实例创建完成时对外状态已经是 `busy`，状态机没有 `idle → busy` 迁移，因此首次 Run 只补发一条 `session.status(busy)`，不产生 `session.state_changed`。
+实例流还推送运行时的会话生命周期事件：`session.state_changed`、`session.status`、`session.idle`、`session.completed` 与 `session.error`。它们属于会话范围，载荷只带会话 ID，`directory` 由组合根按会话登记（存储层登记优先，缺省回退会话服务登记）补齐后注入 `properties`；两处都没有登记的会话丢弃该条通知。这些类型只在实例流上发布：不进入全局流的 `GLOBAL_EVENT_TYPES` 白名单，也不写回放表（`LiveOnly`）。一次 Run 的终态以 `session.completed` 的 `reason` 为准（`completed`/`failed`/`aborted`）；`session.error` 与之并列发出，被取消的 Run 同样带一条 `cancelled` 错误，客户端不应把它当作失败终态；有错误的运行里 `session.error` 紧跟在 `session.completed` 之后，再往后是状态事件（顺序见 [Agent Runtime 事件设计](execution-and-scheduling/agent-runtime-events.md) 第 7 节）。新实例创建完成时对外状态已经是 `busy`，状态机没有 `idle → busy` 迁移，因此首次 Run 只补发一条 `session.status(busy)`，不产生 `session.state_changed`。
 
 事件 ID 为 `evt_<sequence>`，兼容旧协议。sequence 在当前总线实例内单调递增，上限为 `i64::MAX`；初始参考 ID 为 `evt_0`，第一条事件为 `evt_1`。总线重建后序号重新开始，ID 不保证跨实例唯一，也不是持久投递确认。epoch 作为独立的实例身份保留，不再拼入 ID；它使用系统随机源生成 128 位身份，编码为 32 位小写十六进制，随机源失败则启动失败。不依赖 epoch 文件。
 

@@ -1,8 +1,8 @@
 # Agent Runtime 事件设计
 
-> 状态：实现中，对应分支 `feat/agent-runtime-events`。更新：2026-12-08。
+> 状态：已实现，对应分支 `feat/agent-runtime-events`。更新：2026-12-08。
 > 
-> 本文定义 agent-runtime 模块发布的全部进程内事件：事件分类、命名、载荷、发布约定，以及这些事件到 SSE 事件的映射方式。实现完成后，[Turn 和 Phase 的 6.3.1 节](execution-and-scheduling/agent-loop/03-turn-and-phases.md#631-助手消息开始事件与内容块事件)中的事件表以本文为准。
+> 本文定义 agent-runtime 模块发布的全部进程内事件：事件分类、命名、载荷、发布约定，以及这些事件到 SSE 事件的映射方式。实现完成后，[Turn 和 Phase 的 6.3.1 节](agent-loop/03-turn-and-phases.md#631-助手消息开始事件与内容块事件)中的事件表以本文为准。
 
 ## 1. 目标与范围
 

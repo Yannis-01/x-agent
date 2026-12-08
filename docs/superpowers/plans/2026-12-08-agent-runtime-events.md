@@ -8,7 +8,7 @@
 
 **Tech Stack:** Rust 2024、Cordis `cordis-plugin-sdk` / `cordis-rs` 的 `Event`、serde、tokio。
 
-**Spec:** `docs/agent-runtime-events.md`（随本分支一起提交）。执行每个任务前先读它的第 3、4、5、6、7 节。
+**Spec:** `docs/execution-and-scheduling/agent-runtime-events.md`（编写计划时位于 `docs/agent-runtime-events.md`，实现完成后移入）（随本分支一起提交）。执行每个任务前先读它的第 3、4、5、6、7 节。
 
 ## Global Constraints
 

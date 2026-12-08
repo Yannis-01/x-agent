@@ -1187,7 +1187,7 @@ pub fn compute_status(
 
 ### 9.2 状态快照与日志
 
-状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 5 节定义的领域载荷；生命周期事件为身份 + 迁移后的 `AgentState` + `RunId`），监听方错误不打断状态机。读取 `status()` / `list()` 时的 Loop 采样只进入本次返回值，不写回、不唤醒订阅者。
+状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 [Agent Runtime 事件设计](agent-runtime-events.md) 第 5 节定义的领域载荷；生命周期事件为身份 + 迁移后的 `AgentState` + `RunId`），监听方错误不打断状态机。读取 `status()` / `list()` 时的 Loop 采样只进入本次返回值，不写回、不唤醒订阅者。
 
 ### 9.2.1 事件目录与触发
 
@@ -1205,9 +1205,9 @@ pub fn compute_status(
 | `agent-runtime/agent.status_changed` | 派生 `status` 真的变化 | 身份 + `status`（idle/running/requires_action） |
 | `agent-runtime/agent.completed` | 每个 Run 结算一次 | 身份、`RunId`、结果、停止原因、错误列表、实例级故障、结算后的 `AgentState` |
 
-`session.idle`、`session.completed` 和 `session.error` 不是运行时事件：它们由 bootstrap 的映射层从 `agent-runtime/agent.status_changed` 和 `agent-runtime/agent.completed` 转换得到，对外的顺序见 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 7 节。
+`session.idle`、`session.completed` 和 `session.error` 不是运行时事件：它们由 bootstrap 的映射层从 `agent-runtime/agent.status_changed` 和 `agent-runtime/agent.completed` 转换得到，对外的顺序见 [Agent Runtime 事件设计](agent-runtime-events.md) 第 7 节。
 
-- 顺序：一次运行里先发 `agent-runtime/agent.*`/`agent-runtime/loop.*` 的迁移事件，再发 `agent-runtime/agent.status_changed`，结算事件 `agent-runtime/agent.completed` 在状态事件之前；映射出的 `session.*` 事件的顺序以 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 7 节为准。
+- 顺序：一次运行里先发 `agent-runtime/agent.*`/`agent-runtime/loop.*` 的迁移事件，再发 `agent-runtime/agent.status_changed`，结算事件 `agent-runtime/agent.completed` 在状态事件之前；映射出的 `session.*` 事件的顺序以 [Agent Runtime 事件设计](agent-runtime-events.md) 第 7 节为准。
 - 映射出的 `session.completed` 的 `reason`：`Completed`/`Stopped` → `completed`；`Interrupted`/abort → `aborted`；`Failed` → `failed`。
 - 事件不带运行时分配的 id；全部在释放实例状态锁后发布。
 - `Disposed` 终态只发 `agent-runtime/agent.disposed`，不补 `session.state_changed/idle`。
