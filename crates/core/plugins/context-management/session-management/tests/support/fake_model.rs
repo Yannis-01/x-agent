@@ -229,7 +229,7 @@ impl ModelSelectionBackend for FixedSelection {
         &self,
         _role: ModelRole,
         _session_id: Option<&str>,
-        _scope: TurnAdmissionScope<'_>,
+        _scope: Option<TurnAdmissionScope<'_>>,
     ) -> Result<ModelRef, ModelSelectionError> {
         Ok(self.model.clone())
     }
