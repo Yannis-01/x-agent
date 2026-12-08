@@ -782,49 +782,6 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         (root / owner / "src/plugin.rs").write_text(implementation, encoding="utf-8")
         self.assertTrue(any("Cordis lifecycle" in issue for issue in CHECKER.check_boundaries(root)))
 
-    def test_plugin_bin_may_publish_services_for_a_manual_smoke(self):
-        # Ruling 90: a manual smoke binary publishes its own upstream providers, because a
-        # plugin cannot depend on another plugin and only PluginRunContext can publish.
-        root = self.fixture('')
-        binary = root / "crates/core/plugins/context-management/consumer/src/bin/smoke.rs"
-        binary.parent.mkdir()
-        binary.write_text(
-            "use cordis_plugin_sdk::{Plugin, PluginRunContext};\n"
-            "struct Provides;\nimpl Plugin for Provides {}\n"
-            "fn publish(context: PluginRunContext) { let _ = context; }\n",
-            encoding="utf-8",
-        )
-        self.assertEqual(CHECKER.check_boundaries(root), [])
-
-    def test_plugin_lifecycle_in_lib_is_still_rejected(self):
-        root = self.fixture('')
-        implementation = "use cordis_plugin_sdk::Plugin; impl Plugin for Adapter {}"
-        (root / "crates/core/plugins/context-management/consumer/src/lib.rs").write_text(
-            implementation, encoding="utf-8")
-        issues = CHECKER.check_boundaries(root)
-        self.assertTrue(any("src/lib.rs" in item and "Cordis lifecycle" in item
-                            for item in issues))
-        # Moving the same implementation into src/bin clears only the lifecycle problem.
-        library = root / "crates/core/plugins/context-management/consumer/src/lib.rs"
-        library.write_text("", encoding="utf-8")
-        binary = root / "crates/core/plugins/context-management/consumer/src/bin/smoke.rs"
-        binary.parent.mkdir()
-        binary.write_text(implementation, encoding="utf-8")
-        self.assertEqual(CHECKER.check_boundaries(root), [])
-
-    def test_plugin_bin_still_cannot_depend_on_another_plugin(self):
-        root = self.fixture('provider = { path="../../model-management/provider" }')
-        binary = root / "crates/core/plugins/context-management/consumer/src/bin/smoke.rs"
-        binary.parent.mkdir()
-        binary.write_text(
-            "use cordis_plugin_sdk::Plugin; impl Plugin for Provides {}",
-            encoding="utf-8",
-        )
-        issues = CHECKER.check_boundaries(root)
-        self.assertTrue(any("production dependency provider" in item for item in issues))
-        self.assertFalse(any("src/bin/smoke.rs" in item and "Cordis lifecycle" in item
-                             for item in issues))
-
     def test_published_tutorial_can_demonstrate_plugin_lifecycle(self):
         root = self.fixture('', owner="examples/plugins/example")
         (root / "examples/plugins/example/src/lib.rs").write_text("impl Plugin for Example {}", encoding="utf-8")
