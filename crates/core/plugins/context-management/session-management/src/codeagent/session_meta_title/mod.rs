@@ -11,22 +11,25 @@
 //!   后续 AI 生成。
 //! - 用户命名优先：`TitleSource::Auto` 写入被拒绝，`ai_title` 的覆盖写在
 //!   `pre/session-meta-change` waterfall 上被拦截；AI 候选在落盘前做终点复查（门控④）。
-//! - AI 标题生成：描述取自会话消息视图里的对话文本，经模型目录（`LlmRuntime`，
-//!   `codeagent.model.catalog`）调用小模型，候选经门控④复查后写入 `ai_title`；斜杠命令直接
-//!   取命令名，模型失败、超时或轮次取消不落盘。
+//! - 三个标题字段各自独立落盘、互不覆盖：`first_prompt` 在首次轮次开始时写一次，
+//!   `ai_title` 由生成写入，`custom_title` 由用户命名写入；显示链按 `custom_title`（占位
+//!   降级）→ `ai_title` → `first_prompt`（缺失时回退转录摘要）取第一个有效值。
+//! - AI 标题生成：描述取自会话消息视图里的对话文本；小模型经选模服务（`ModelSelection`，
+//!   `codeagent.model.selection`）按会话/部署选择解析（会话还没有选模记录时退回部署默认），
+//!   再用模型目录（`LlmRuntime`，`codeagent.model.catalog`）解析出可调用的 Provider。候选经
+//!   门控④复查后写入 `ai_title`；斜杠命令直接取命令名，模型失败、超时或被取消都不落盘。
+//!   生成在后台任务里进行，并按会话单飞：同一会话已有生成在途时新的轮次开始直接跳过。
 //!
 //! 消费的服务：`SessionMetaService`、`SessionService`（读取消息视图）。
-//! 可选依赖的服务：`LlmRuntime`（模型目录，缺席时不生成 AI 标题）。
-//! 订阅的事件：`turn.start`（触发标题生成，在后台进行）、`pre/session-meta-change`
-//! （waterfall，守护 AI 标题）。
-//!
-//! 待接入（依赖 agentloop）：
-//! - `turn.start` 目前只有契约里的临时定义，agentloop 尚未发布它。
+//! 可选依赖的服务：`ModelSelector`（选模服务）与 `LlmRuntime`（模型目录），任一缺席时不生成
+//! AI 标题。
+//! 订阅的事件：`agent-runtime/loop-stage` 的 `TurnStart`（触发标题生成，在后台进行）与
+//! `pre/session-meta-change`（waterfall，守护 AI 标题）。
 
 #[allow(clippy::module_inception, reason = "插件模块与所属子域同名")]
 mod session_meta_title;
 
 pub use session_meta_title::{
     AI_TITLE, CUSTOM_TITLE, ConversationText, DISPLAY_FALLBACK_TITLE, FIRST_PROMPT, GenerationGate,
-    PLACEHOLDER_TITLE_PREFIXES, PLUGIN_NAME, SessionMetaTitle, TitleField,
+    GenerationGuard, PLACEHOLDER_TITLE_PREFIXES, PLUGIN_NAME, SessionMetaTitle, TitleField,
 };

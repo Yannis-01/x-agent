@@ -1,37 +1,38 @@
 //! `session-meta-title` 的 Cordis 适配入口：把 `SessionMetaTitle` 绑定进
-//! `SessionMetaTitleService`，接入模型目录，订阅 `session-meta/create` 按创建请求里的 `title`
-//! 设置标题，订阅 `turn.start` 触发标题生成，并把 AI 标题门控挂到
+//! `SessionMetaTitleService`，接入选模服务与模型目录，订阅 `session-meta/create` 按创建请求里的 `title`
+//! 设置标题，订阅 `agent-runtime/loop-stage` 的 `TurnStart` 触发标题生成，并把 AI 标题门控挂到
 //! `pre/session-meta-change` waterfall 上。
 //!
 //! 服务类型与事件由共享契约层定义，本 crate 只负责生命周期：`prepare` → `inject` 声明
-//! `SessionMetaService`、`SessionService` 依赖与可选的 `LlmRuntime` → `apply` 订阅事件与门控并
+//! `SessionMetaService`、`SessionService` 依赖与可选的 `ModelSelector` / `LlmRuntime` → `apply` 订阅事件与门控并
 //! 提供服务实例；
 //! 调用方只依赖 `core-services` 即可按 `SessionMetaTitleService::NAME` 解析。
 //!
-//! `turn.start` 由 agentloop 发布：监听器只用到载荷里的会话 ID、取消信号和本轮输入，描述
-//! 取自会话消息视图（`SessionService`），本轮输入在视图还没有它时补上。生成要等模型回复，
-//! 因此放进本插件代次拥有的后台任务，发布方不等它；插件退役时任务随代次取消，进行中的
-//! 生成不会在退役后落盘。
+//! 触发事件由 agent-runtime 的 Loop 发布：监听器只认 `TurnStart` 阶段，描述取自会话消息视图
+//! （`SessionService`）。同一会话同时只允许一次生成：监听器在起任务之前领取
+//! [`SessionMetaTitle::try_begin_generation`] 的独占凭证，已有生成在途时直接跳过。生成要等
+//! 模型回复，因此放进本插件代次拥有的后台任务，发布方不等它；插件退役时任务随代次取消，
+//! 进行中的生成不会在退役后落盘。
 //!
 //! 订阅约定：`pre/session-meta-change` 是 waterfall，用 `Listener::around` 订阅——放行时把
 //! 载荷交给 `next`，拦截时直接短路成 `MetaChangeDecision::Reject`。
 //!
-//! 模型目录是可选依赖：`LlmRuntime`（`codeagent.model.catalog`，由模型插件发布）缺席时插件
-//! 照常激活，只是 `generate_title` 不生成标题。目录在 `apply` 里用 `ctx.get` 解析一次；目录
-//! 发布、退役或重新发布时 Cordis 会重启本插件，新代次按当时的目录重新装配。
+//! 选模服务与模型目录都是可选依赖：`ModelSelector`（`codeagent.model.selection`）解析小模型，
+//! `LlmRuntime`（`codeagent.model.catalog`）把模型解析成可调用的 Provider；任一缺席时插件照常
+//! 激活，只是 `generate_title` 不生成标题。两者都在 `apply` 里用 `ctx.get` 解析一次；发布、退役或
+//! 重新发布时 Cordis 会重启本插件，新代次按当时的服务重新装配。
 //!
-//! # 待接入（agentloop）
+//! # 取消
 //!
-//! 以下链路的契约尚未就位，先保留 TODO，不在此伪造实现：
-//!
-//! 1. `turn.start` 目前只有契约里的临时定义（`context-management-contracts` 的 `pending_deps`），
-//!    agentloop 尚未发布它；agentloop 自己的轮次事件进入契约仓之后，由发布方对齐载荷语义；
-//!    设计稿的载荷只有会话 ID，这里的消息视图读取方式届时保持不变。
+//! `LoopStageNotification` 暂不带本轮取消令牌：生成先使用独立令牌，接入 Run 取消后改为随
+//! 轮次中止（与 `compact-auto` 的处理一致）。
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::pending_deps::{TurnStartEvent, TurnStartPayload};
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageEvent, LoopStageNotification,
+};
 use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::session_meta::{
     SessionMetaChangePreEvent, SessionMetaCreateEvent,
@@ -44,7 +45,9 @@ use cordis_plugin_sdk::{
     Context, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError,
     Service,
 };
+use core_contracts::CancellationToken;
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::session_meta_title::SessionMetaTitle;
 
@@ -77,11 +80,13 @@ impl Plugin for SessionMetaTitlePlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 消息视图用来生成标题。模型目录是可选依赖：缺席时插件照常激活，只是不生成 AI 标题。
+        // 消息视图用来生成标题。模型目录与选模服务都是可选依赖：缺席时插件照常激活，只是
+        // 不生成 AI 标题（小模型经 `ModelSelection` 解析，目录负责解析出可调用的 Provider）。
         InjectSpec::none()
             .require::<SessionMetaService>()
             .require::<SessionService>()
             .optional::<LlmRuntime>()
+            .optional::<ModelSelector>()
     }
 
     async fn apply(
@@ -93,6 +98,10 @@ impl Plugin for SessionMetaTitlePlugin {
         let title = match catalog_snapshot(ctx.context()) {
             Some(catalog) => SessionMetaTitle::with_catalog(meta, catalog),
             None => SessionMetaTitle::new(meta),
+        };
+        let title = match selector_snapshot(ctx.context()) {
+            Some(selector) => title.with_model_selector(selector),
+            None => title,
         };
         let session = ctx.service_snapshot::<SessionService>()?;
         mount_create_title(&ctx, &title)?;
@@ -111,6 +120,12 @@ impl Plugin for SessionMetaTitlePlugin {
 fn catalog_snapshot(context: &Context) -> Option<Arc<LlmRuntime>> {
     let catalog = context.get::<LlmRuntime>().ok()?;
     Some(Arc::clone(catalog.trace(context.clone()).original()))
+}
+
+/// 用 `ctx.get` 取当前发布的选模服务，缺席时返回 `None`。
+fn selector_snapshot(context: &Context) -> Option<Arc<ModelSelector>> {
+    let selector = context.get::<ModelSelector>().ok()?;
+    Some(Arc::clone(selector.trace(context.clone()).original()))
 }
 
 /// 订阅 `session-meta/create`：创建请求里带有 `title` 时把它写成会话的自定义标题。
@@ -144,7 +159,8 @@ fn mount_create_title(
     Ok(())
 }
 
-/// 订阅 `turn.start`：每次轮次开始都尝试生成标题，已有标题时由门控跳过。
+/// 订阅 `agent-runtime/loop-stage`：每次轮次开始（`TurnStart`）都尝试生成标题，已有标题时由
+/// 门控跳过，同一会话已有生成在途时直接跳过本次触发。
 ///
 /// 生成放进本插件代次拥有的任务：发布方不等模型，插件退役时任务随代次取消。
 fn mount_turn_start_generation(
@@ -154,7 +170,7 @@ fn mount_turn_start_generation(
 ) -> Result<(), ResourceError> {
     let owner = ctx.clone();
     ctx.on(
-        Listener::<TurnStartEvent>::observer(move |_, payload: TurnStartPayload| {
+        Listener::<LoopStageEvent>::observer(move |_, payload: LoopStageNotification| {
             let owner = owner.clone();
             let title = title.clone();
             let session = Arc::clone(&session);
@@ -173,9 +189,21 @@ fn start_generation(
     owner: &PluginRunContext,
     title: SessionMetaTitle,
     session: &SessionService,
-    payload: TurnStartPayload,
+    payload: LoopStageNotification,
 ) {
-    let session_id = payload.session_id.clone();
+    if payload.stage != LoopStage::TurnStart {
+        return;
+    }
+    let session_id = payload.session_id;
+    // 单飞：在起任务之前领取本会话的生成凭证；已有生成在途时不再触发。
+    let Some(claim) = title.try_begin_generation(&session_id) else {
+        tracing::debug!(
+            target: LOG_TARGET,
+            session_id = session_id.as_str(),
+            "session_meta_title_generation_in_flight"
+        );
+        return;
+    };
     let messages = match session.api.get_session_messages(&session_id, None) {
         Ok(view) => view.messages,
         Err(error) => {
@@ -190,11 +218,13 @@ fn start_generation(
     };
     let generation = {
         let session_id = session_id.clone();
-        let input = payload.input.clone();
-        let signal = payload.tool_use_context.cancellation.clone();
+        // `LoopStageNotification` 不带本轮取消令牌，这里用独立令牌：标题是会话级的，本轮之后
+        // 被取消不影响已经落盘的对话内容，生成完成仍有意义；调用期间收到取消时中止模型调用，
+        // 回复到达后再复查一次取消状态，避免在取消后固化候选。
+        let signal = CancellationToken::new();
         async move {
             title
-                .on_turn_started(&session_id, &messages, Some(&input), &signal)
+                .on_turn_started(&session_id, &messages, &signal, claim)
                 .await
         }
     };

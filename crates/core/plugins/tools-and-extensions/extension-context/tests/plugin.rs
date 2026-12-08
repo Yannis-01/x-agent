@@ -209,8 +209,13 @@ struct Fixture {
     _project: tempfile::TempDir,
 }
 
-/// 挂载附件服务 → 两个目录 → 本插件。
-async fn fixture(with_commands: bool, with_skills: bool) -> Fixture {
+/// 挂载附件服务 → 两个目录 → MCP 服务替身 → 本插件。MCP 服务与本插件的真实
+/// 挂载顺序相同：先有 MCP 服务，扩展上下文插件再激活。
+async fn fixture_with(
+    with_commands: bool,
+    with_skills: bool,
+    mcp: Vec<mcp_contracts::McpServerSummary>,
+) -> (Fixture, Summaries) {
     let skills = tempfile::TempDir::new().unwrap();
     let commands = tempfile::TempDir::new().unwrap();
     let project = tempfile::TempDir::new().unwrap();
@@ -240,14 +245,26 @@ async fn fixture(with_commands: bool, with_skills: bool) -> Fixture {
         .await
         .unwrap();
     }
+    let mcp = Arc::new(Mutex::new(mcp));
+    root.plugin(FakeMcpPlugin(Arc::clone(&mcp)), ())
+        .await
+        .unwrap();
     root.plugin(ExtensionContextPlugin, ()).await.unwrap();
-    Fixture {
-        state,
-        _runtime: Arc::new(runtime),
-        _skills: skills,
-        _commands: commands,
-        _project: project,
-    }
+    (
+        Fixture {
+            state,
+            _runtime: Arc::new(runtime),
+            _skills: skills,
+            _commands: commands,
+            _project: project,
+        },
+        mcp,
+    )
+}
+
+/// 挂载附件服务 → 两个目录 → 本插件。
+async fn fixture(with_commands: bool, with_skills: bool) -> Fixture {
+    fixture_with(with_commands, with_skills, Vec::new()).await.0
 }
 
 impl Fixture {
@@ -508,4 +525,184 @@ async fn with_a_registry_the_listing_follows_what_is_actually_registered() {
         text.contains("`/only-skill`: a skill with no command"),
         "{text}"
     );
+}
+
+// ---- MCP 服务器清单 ----
+
+type Summaries = Arc<Mutex<Vec<mcp_contracts::McpServerSummary>>>;
+
+/// MCP 服务的替身。只实现同步读取的摘要；清单不调用其余方法，它们返回“未提供”。
+struct FakeMcp(Summaries);
+
+fn unsupported<T>() -> mcp_contracts::McpFuture<'static, T> {
+    Box::pin(async {
+        Err(mcp_contracts::McpError::Unsupported(
+            "not needed".to_owned(),
+        ))
+    })
+}
+
+impl mcp_contracts::McpBackend for FakeMcp {
+    fn connected_servers(&self) -> Vec<mcp_contracts::McpServerSummary> {
+        self.0.lock().unwrap().clone()
+    }
+
+    fn servers(&self) -> mcp_contracts::McpFuture<'_, Vec<mcp_contracts::McpServerStatus>> {
+        unsupported()
+    }
+
+    fn add(
+        &self,
+        _request: mcp_contracts::McpAddRequest,
+    ) -> mcp_contracts::McpFuture<'_, mcp_contracts::McpAddOutcome> {
+        unsupported()
+    }
+
+    fn remove(
+        &self,
+        _name: &str,
+        _scope: Option<mcp_contracts::McpScope>,
+    ) -> mcp_contracts::McpFuture<'_, mcp_contracts::McpRemovedServer> {
+        unsupported()
+    }
+
+    fn connect(&self, _name: &str) -> mcp_contracts::McpFuture<'_, mcp_contracts::McpServerStatus> {
+        unsupported()
+    }
+
+    fn disconnect(
+        &self,
+        _name: &str,
+    ) -> mcp_contracts::McpFuture<'_, mcp_contracts::McpServerStatus> {
+        unsupported()
+    }
+
+    fn disconnect_all(&self) -> mcp_contracts::McpFuture<'_, usize> {
+        unsupported()
+    }
+
+    fn tools(&self) -> mcp_contracts::McpFuture<'_, Vec<mcp_contracts::McpToolInfo>> {
+        unsupported()
+    }
+
+    fn call_tool(
+        &self,
+        _server: &str,
+        _tool: &str,
+        _arguments: serde_json::Value,
+    ) -> mcp_contracts::McpFuture<'_, mcp_contracts::McpToolResult> {
+        unsupported()
+    }
+
+    fn elicitations(&self) -> mcp_contracts::McpFuture<'_, Vec<mcp_contracts::McpElicitation>> {
+        unsupported()
+    }
+
+    fn reply_elicitation(
+        &self,
+        _server: &str,
+        _elicitation_id: Option<&str>,
+        _action: mcp_contracts::ElicitationAction,
+        _content: Option<serde_json::Value>,
+    ) -> mcp_contracts::McpFuture<'_, ()> {
+        unsupported()
+    }
+}
+
+/// 把 MCP 服务替身发布为 `McpService` 的插件。
+struct FakeMcpPlugin(Summaries);
+
+impl Plugin for FakeMcpPlugin {
+    type Config = ();
+    type Input = Summaries;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = std::io::Error;
+
+    fn name(&self) -> &str {
+        "test.mcp"
+    }
+
+    fn prepare(&self, (): Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(Arc::clone(&self.0))
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        state: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let backend: Arc<dyn mcp_contracts::McpBackend> = Arc::new(FakeMcp(Arc::clone(state)));
+        context
+            .provide(Arc::new(mcp_contracts::McpService::from_arc(backend)))
+            .map(|_| ())
+            .map_err(|error| std::io::Error::other(format!("{error:?}")))
+    }
+}
+
+fn summary(name: &str, tool_count: usize) -> mcp_contracts::McpServerSummary {
+    mcp_contracts::McpServerSummary {
+        name: name.to_owned(),
+        tool_count,
+    }
+}
+
+/// MCP 服务替身在本插件之前挂载，与真实装配的顺序一致：宿主先挂载 MCP 插件，
+/// 再挂载扩展上下文插件。
+#[tokio::test]
+async fn connected_mcp_servers_are_listed_after_the_extensions() {
+    let (f, _state) = fixture_with(
+        true,
+        true,
+        vec![summary("filesystem", 16), summary("time", 3)],
+    )
+    .await;
+
+    let text = listing(&f.attachments()).expect("the listing is attached");
+    assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
+    assert!(text.contains("已连接的 MCP 服务器"), "{text}");
+    assert!(text.contains("- `filesystem`：16 个工具"), "{text}");
+    assert!(text.contains("- `time`：3 个工具"), "{text}");
+    // MCP 清单在扩展清单之后，两者之间空一行。
+    let extensions = text.find("可用扩展").unwrap();
+    let mcp = text.find("已连接的 MCP 服务器").unwrap();
+    assert!(extensions < mcp, "{text}");
+}
+
+#[tokio::test]
+async fn the_mcp_listing_follows_the_service_without_remounting() {
+    let (f, state) = fixture_with(true, true, vec![summary("filesystem", 16)]).await;
+    let text = listing(&f.attachments()).unwrap();
+    assert!(text.contains("- `filesystem`：16 个工具"), "{text}");
+
+    state.lock().unwrap().clear();
+    let text = listing(&f.attachments()).unwrap();
+    assert!(
+        !text.contains("MCP"),
+        "a disconnected server is no longer listed: {text}"
+    );
+    assert!(
+        text.contains("`/safe-edit`"),
+        "extensions are still listed: {text}"
+    );
+}
+
+#[tokio::test]
+async fn mcp_servers_are_listed_even_without_extensions() {
+    let (f, _state) = fixture_with(false, false, vec![summary("time", 3)]).await;
+
+    let text = listing(&f.attachments()).expect("the MCP listing is attached on its own");
+    assert!(text.contains("已连接的 MCP 服务器"), "{text}");
+    assert!(!text.contains("可用扩展"), "{text}");
+}
+
+#[tokio::test]
+async fn a_missing_mcp_service_leaves_the_listing_unchanged() {
+    let f = fixture(true, true).await;
+    let text = listing(&f.attachments()).unwrap();
+    assert!(!text.contains("MCP"), "{text}");
+    assert!(text.contains("`/safe-edit`: Edit with care"), "{text}");
 }

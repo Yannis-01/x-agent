@@ -61,7 +61,7 @@ impl Default for StorageConfig {
         Self {
             sqlite_journal_mode: SqliteJournalMode::Wal,
             sqlite_busy_timeout_ms: 5000,
-            sqlite_cache_size_kib: 512,
+            sqlite_cache_size_kib: 256,
             jsonl_lock_timeout_ms: 5000,
             jsonl_flush_interval_ms: 100,
             max_open_databases: 8,
