@@ -113,25 +113,17 @@ fn parse_body<T: serde::de::DeserializeOwned>(body: &Bytes) -> HttpResult<T> {
     })
 }
 
-/// 项目级配置取自服务的工作目录；`directory` 只在指向它时接受。
-fn check_directory(directory: Option<&str>, workspace: Option<&str>) -> HttpResult<()> {
+/// MCP 的配置按服务的工作目录读取。客户端会带上自己的目录（TUI 调用时自动附加
+/// `directory`），它不必与服务的工作目录相同，所以不检查它的取值；返回的状态和
+/// 配置文件的位置说明了配置来自哪里。`workspace` 无法解析成目录，带上时返回 400。
+fn check_directory(workspace: Option<&str>) -> HttpResult<()> {
     if workspace.is_some() {
         return Err(Box::new(validation(
-            "workspace cannot be resolved to a directory; pass the working directory of the \
-             service in \"directory\", or omit both",
+            "workspace cannot be resolved to a directory; pass the directory in \"directory\", \
+             or omit both",
         )));
     }
-    let Some(directory) = directory else {
-        return Ok(());
-    };
-    let service_directory = std::env::current_dir().and_then(std::fs::canonicalize);
-    let requested = std::fs::canonicalize(std::path::Path::new(directory));
-    match (requested, service_directory) {
-        (Ok(requested), Ok(service)) if requested == service => Ok(()),
-        _ => Err(Box::new(validation(
-            "\"directory\" must be the working directory of the service",
-        ))),
-    }
+    Ok(())
 }
 
 fn state_of(state: McpServerState) -> McpStatusDetailStatus {
@@ -189,7 +181,7 @@ pub(crate) async fn status(
     if require_read(&state, &headers).is_none() {
         return unauthorized();
     }
-    if let Err(rejected) = check_directory(query.directory.as_deref(), query.workspace.as_deref()) {
+    if let Err(rejected) = check_directory(query.workspace.as_deref()) {
         return *rejected;
     }
     let Some(service) = state.managed_mcp() else {
@@ -335,7 +327,7 @@ pub(crate) async fn add(
     if require_write(&state, &headers).is_none() {
         return unauthorized();
     }
-    if let Err(rejected) = check_directory(query.directory.as_deref(), query.workspace.as_deref()) {
+    if let Err(rejected) = check_directory(query.workspace.as_deref()) {
         return *rejected;
     }
     let request = match parse_body::<McpAddBody>(&body) {
@@ -394,7 +386,7 @@ pub(crate) async fn remove(
     if require_write(&state, &headers).is_none() {
         return unauthorized();
     }
-    if let Err(rejected) = check_directory(query.directory.as_deref(), query.workspace.as_deref()) {
+    if let Err(rejected) = check_directory(query.workspace.as_deref()) {
         return *rejected;
     }
     let Some(service) = state.managed_mcp() else {
@@ -415,11 +407,11 @@ pub(crate) async fn remove(
 }
 
 fn check_connect_directory(query: &McpConnectQuery) -> HttpResult<()> {
-    check_directory(query.directory.as_deref(), query.workspace.as_deref())
+    check_directory(query.workspace.as_deref())
 }
 
 fn check_disconnect_directory(query: &McpDisconnectQuery) -> HttpResult<()> {
-    check_directory(query.directory.as_deref(), query.workspace.as_deref())
+    check_directory(query.workspace.as_deref())
 }
 
 macro_rules! connection_handlers {

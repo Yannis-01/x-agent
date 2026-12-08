@@ -189,16 +189,18 @@ async fn mcp_operations_follow_the_contract_over_tcp() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(body, json!({}));
 
-    // 目录参数只接受服务的工作目录。
+    // TUI 调用时会自动带上它自己的目录，与服务的工作目录不同；接口照常回答，
+    // 因为配置按服务的工作目录读取。`workspace` 无法解析成目录，仍然返回 400。
     let (status, body) = request(
         address,
         "GET",
-        "/api/v1/mcp?directory=C:\\definitely-not-the-working-directory",
+        "/api/v2/mcp?directory=C:\\the-client-directory",
         Some(LAUNCHER),
         None,
     )
     .await;
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body, json!({}));
     let (status, body) = request(
         address,
         "GET",
@@ -240,6 +242,17 @@ async fn mcp_operations_follow_the_contract_over_tcp() {
 
     let entry = wait_for(address, "smoke", |state| state == "connected").await;
     assert_eq!(entry["scope"], "project");
+    // TUI 的 `/mcp` 命令带着它自己的目录请求状态，同样能列出已连接的服务器。
+    let (status, body) = request(
+        address,
+        "GET",
+        "/api/v2/mcp?directory=C:\\the-client-directory",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["smoke"]["status"], "connected", "{body}");
     assert_eq!(entry["transport"], "stdio");
     assert_eq!(entry["tool_count"].as_f64(), Some(3.0_f64));
     let tools: Vec<&str> = entry["tools"]
