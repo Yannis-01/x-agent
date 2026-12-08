@@ -38,6 +38,9 @@ const COLLECT_BUDGET: Duration = Duration::from_millis(1000);
 /// 主线程来源标签：自留项只注入主线程。
 const MAIN_QUERY_SOURCE: &str = "main";
 
+/// `token_usage` 附件的环境开关：`CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT`，默认关闭。
+const ENV_ENABLE_TOKEN_USAGE_ATTACHMENT: &str = "CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT";
+
 /// 附件注入预算：上下文窗口的 20%，且不低于 50000 token。
 const ATTACHMENT_BUDGET_PERCENT: u64 = 20;
 const ATTACHMENT_BUDGET_FLOOR: u64 = 50_000;
@@ -169,6 +172,11 @@ fn env_flag(name: &str) -> bool {
 /// 附件总开关：动态收集与请求级静态附件共用同一判定。
 pub(crate) fn attachments_disabled() -> bool {
     env_flag("CODEAGENT3_DISABLE_ATTACHMENTS") || env_flag("CODEAGENT3_SIMPLE")
+}
+
+/// `token_usage` 附件是否启用：只有 `CODEAGENT3_ENABLE_TOKEN_USAGE_ATTACHMENT` 为真值时才注入。
+pub(crate) fn token_usage_attachment_enabled() -> bool {
+    env_flag(ENV_ENABLE_TOKEN_USAGE_ATTACHMENT)
 }
 
 /// 静态段 token 上限：`max(上下文窗口 × 20%, 50000)`。
@@ -347,7 +355,12 @@ impl ContextAttachments {
             .await?;
         // 自留项属于主线程附件组（设计 §1688）：子代理轮次不注入主线程专属附件。
         if input.query_source.0 == MAIN_QUERY_SOURCE {
-            collected.extend(self.self_retained(input.session_id, &input.model, &messages));
+            collected.extend(self.self_retained(
+                input.session_id,
+                &input.model,
+                &messages,
+                &input.phase,
+            ));
         }
         Ok(collected)
     }
