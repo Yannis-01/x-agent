@@ -579,6 +579,7 @@ session-controller ──> 事件类型与领域类型（契约层） + core-wir
 | `bootstrap/src/service/startup.rs`                                                                   | 按 7 重新注册映射，转换逻辑抽到独立模块                                                                                        |
 | `session-controller/src/event.rs`                                                                    | 改为读取 `AgentLifecycle`、`AgentStatusChanged` 的领域载荷                                                               |
 | `session-management` 的 compact-auto                                                                  | 改为订阅 `LoopStageEvent`，业务载荷在外层的 `properties` 里；事件名变化不需要改代码                                                             |
+| `session-management` 的 context、context-prompt、context-attachments、session-meta-title | 改为订阅 `loop.stage` 和 `loop.lifecycle`：阶段事件从外层的 `properties` 里取业务载荷，生命周期拦截只换事件类型，载荷不变 |
 | `docs/execution-and-scheduling/agent-loop/03-turn-and-phases.md`                                     | 6.3.1 的事件表改为指向本文                                                                                             |
 | 测试                                                                                                   | agent-runtime 的事件与顺序测试、bootstrap 的映射测试按新事件更新                                                                 |
 
