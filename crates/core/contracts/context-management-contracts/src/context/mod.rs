@@ -20,5 +20,7 @@ pub mod context_prompt_optimize;
 pub mod context_prompt_suggestion;
 #[path = "context-recap/mod.rs"]
 pub mod context_recap;
+#[path = "context-usage/mod.rs"]
+pub mod context_usage;
 
 pub mod service;

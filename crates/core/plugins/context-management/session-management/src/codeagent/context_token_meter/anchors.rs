@@ -61,7 +61,7 @@ impl ContextTokenMeter {
 
     /// 一条消息能否作为 usage 锚点：助手消息、非合成占位、非 API 错误，且用量非全零
     /// （流式未完成时 JSONL 里会留下全零记录，跳过继续回溯）。
-    pub(super) fn is_usage_anchor(message: &Message) -> bool {
+    pub(in crate::codeagent) fn is_usage_anchor(message: &Message) -> bool {
         message.role == MessageRole::Assistant
             && !message.synthesized
             && !message.is_api_error
