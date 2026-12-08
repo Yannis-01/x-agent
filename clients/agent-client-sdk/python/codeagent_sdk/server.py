@@ -5,6 +5,8 @@ import json
 import math
 import os
 import platform
+import signal
+import time
 import subprocess
 import sys
 import threading
@@ -64,7 +66,26 @@ def _binary(explicit, env):
     )
 
 
-def _stop(process):
+def _stop(process, *, process_group=False):
+    if process_group:
+        # start_new_session makes the child PID the process group ID.
+        try:
+            deadline = time.monotonic() + 5
+            pending_signal = signal.SIGTERM
+            while time.monotonic() < deadline:
+                process.poll()  # Reap the leader even if descendants remain.
+                try:
+                    os.killpg(process.pid, pending_signal)
+                    pending_signal = 0  # Probe the group during the grace period.
+                except PermissionError:
+                    # Darwin can return EPERM while the last member is exiting.
+                    pass
+                time.sleep(0.05)
+            os.killpg(process.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        process.wait(5)
+        return
     if process.poll() is not None:
         return
     if os.name == "nt":
@@ -88,6 +109,8 @@ class CodeAgentServer:
     process: subprocess.Popen[str] = field(repr=False)
     _app_id: str = field(default="", repr=False)
     _api_key: str = field(default="", repr=False)
+    _owns_group: bool = field(default=False, init=False, repr=False, compare=False)
+    _closed: bool = field(default=False, init=False, repr=False, compare=False)
     _lock: threading.Lock = field(
         default_factory=threading.Lock, init=False, repr=False, compare=False
     )
@@ -120,7 +143,10 @@ class CodeAgentServer:
 
     def close(self) -> None:
         with self._lock:
-            _stop(self.process)
+            if self._closed:
+                return
+            _stop(self.process, process_group=self._owns_group)
+            self._closed = True
             atexit.unregister(self.close)
 
 
@@ -216,6 +242,7 @@ def create_code_agent_server(
     process = subprocess.Popen(
         args,
         cwd=cwd,
+        start_new_session=os.name == "posix",
         env=child_env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.PIPE,
@@ -244,10 +271,11 @@ def create_code_agent_server(
         started.set()
         diagnostics.clear()
         server = CodeAgentServer(url, token, config, process, app_id, api_key)
+        server._owns_group = os.name == "posix"
         atexit.register(server.close)
         return server
     except BaseException as error:
-        _stop(process)
+        _stop(process, process_group=os.name == "posix")
         if stderr.ident is not None:
             stderr.join(timeout=1)
         if isinstance(error, (FutureTimeout, ValueError, RuntimeError)):

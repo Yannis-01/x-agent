@@ -244,7 +244,7 @@ class FactoryTests(unittest.TestCase):
             if req.url.path.endswith("validate"):
                 return httpx.Response(200, json={"success": True})
             if len(requests) == 2:
-                return httpx.Response(200, text="retry: 100\nid: cursor\n")
+                return httpx.Response(200, text="retry: 100\nid: cursor\n\n")
             return httpx.Response(503)
 
         with v2.create_client(
@@ -309,6 +309,86 @@ class FactoryTests(unittest.TestCase):
 
 
 class AsyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_sse_commits_cursor_only_at_block_boundary(self):
+        from codeagent_sdk.client import Client
+
+        for asynchronous in (False, True):
+            seen = []
+
+            def serve(req):
+                seen.append(req.headers.get("last-event-id"))
+                data = [
+                    "id: 1\ndata: first\n\nid: 2\ndata: interrupted\n",
+                    "id: 2\ndata: replayed\n\nid: checkpoint\n\n",
+                    "",
+                ][len(seen) - 1]
+                return httpx.Response(200, text=data)
+
+            client = Client(
+                base_url="http://core",
+                httpx_args={"transport": httpx.MockTransport(serve)},
+            )
+            if asynchronous:
+                async with client:
+                    with patch("codeagent_sdk._sse.asyncio.sleep"):
+                        frames = [
+                            f
+                            async for f in event_subscribe.async_stream(
+                                client=client, max_retries=2
+                            )
+                        ]
+            else:
+                with client, patch("codeagent_sdk._sse.time.sleep"):
+                    frames = list(event_subscribe.stream(client=client, max_retries=2))
+            self.assertEqual(
+                [(f.id, f.data) for f in frames], [("1", "first"), ("2", "replayed")]
+            )
+            self.assertEqual(seen, [None, "1", "checkpoint"])
+
+    async def test_permanent_sse_errors_propagate_without_retry(self):
+        from codeagent_sdk.client import Client
+
+        for code in (401, 403, 404):
+            for asynchronous in (False, True):
+                transport = httpx.MockTransport(lambda req: httpx.Response(code))
+                client = Client(
+                    base_url="http://core", httpx_args={"transport": transport}
+                )
+                with self.assertRaises(httpx.HTTPStatusError) as error:
+                    if asynchronous:
+                        async with client:
+                            with patch(
+                                "codeagent_sdk._sse.asyncio.sleep",
+                                side_effect=AssertionError("unexpected retry"),
+                            ):
+                                await anext(event_subscribe.async_stream(client=client))
+                    else:
+                        with (
+                            client,
+                            patch(
+                                "codeagent_sdk._sse.time.sleep",
+                                side_effect=AssertionError("unexpected retry"),
+                            ),
+                        ):
+                            next(event_subscribe.stream(client=client))
+                self.assertEqual(error.exception.response.status_code, code)
+
+    async def test_outer_async_scope_keeps_inner_sync_pool(self):
+        from codeagent_sdk.client import Client
+
+        transport = httpx.MockTransport(lambda req: httpx.Response(200))
+        for injected in (False, True):
+            client = Client(base_url="http://core", httpx_args={"transport": transport})
+            if injected:
+                client.set_httpx_client(
+                    httpx.Client(base_url="http://core", transport=transport)
+                )
+            async with client:
+                with client:
+                    pool = client.get_httpx_client()
+                self.assertEqual(pool.get("probe").status_code, 200)
+            self.assertTrue(pool.is_closed)
+
     async def test_path_parameters_remain_one_segment(self):
         from http import HTTPStatus
         from codeagent_sdk.client import AuthenticatedClient
@@ -588,6 +668,56 @@ time.sleep(60)
                 server.close()
                 server.close()
             self.assertIsNotNone(server.process.poll())
+
+    @unittest.skipUnless(os.name == "posix", "requires POSIX process groups")
+    def test_group_cleanup_after_leader_exit_and_failed_handshake(self):
+        import fcntl
+        import time
+
+        # The descendant holds a lock and inherits both output pipes.
+        descendant = """import fcntl, pathlib, signal, time
+lock = open("lock", "w")
+fcntl.flock(lock, fcntl.LOCK_EX)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if pathlib.Path("ignore-term").exists() else signal.SIG_DFL)
+pathlib.Path("locked").touch()
+time.sleep(20)
+"""
+        for failure in (True, False):
+            with tempfile.TemporaryDirectory() as root:
+                if not failure:
+                    Path(root, "ignore-term").touch()
+                ready = (
+                    '{"type":"codeagent.server.ready"}'
+                    if failure
+                    else '{"type":"codeagent.server.ready","base_url":"http://localhost","auth":{"token":"t"}}'
+                )
+                program = f"""import os, pathlib, subprocess, sys, time
+assert os.getpgrp() == os.getpid()
+subprocess.Popen([sys.executable, "-c", {descendant!r}])
+while not pathlib.Path("locked").exists():
+    time.sleep(.01)
+print({ready!r}, flush=True)
+"""
+                if failure:
+                    with self.assertRaisesRegex(ValueError, "missing"):
+                        self.launch(root, program)
+                else:
+                    server = self.launch(root, program)
+                    try:
+                        server.process.wait(2)
+                    finally:
+                        server.close()
+                    server.close()
+                with Path(root, "lock").open() as lock:
+                    deadline = time.monotonic() + 2
+                    while True:
+                        try:
+                            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            break
+                        except BlockingIOError:
+                            if time.monotonic() >= deadline:
+                                self.fail("descendant retained lock after cleanup")
+                            time.sleep(0.02)
 
     def test_relative_ca_survives_child_working_directory(self):
         program = """import json, os, time

@@ -11,6 +11,7 @@ from typing import Any
 import httpx
 
 
+_RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 _LINE_END = re.compile(rb"\r\n|[\r\n]")
 
 
@@ -24,6 +25,7 @@ class Frame:
 class Parser:
     def __init__(self, cursor, retry_base):
         self.cursor = cursor
+        self.block_id = cursor
         self.retry_base = retry_base
         self.event = ""
         self.lines = []
@@ -62,13 +64,14 @@ class Parser:
             elif field == "event":
                 self.event = value
             elif field == "id" and "\0" not in value:
-                self.cursor = value
+                self.block_id = value
             elif field == "retry" and value.isascii() and value.isdecimal():
                 digits = value.lstrip("0")
                 self.retry_base = (
                     30 if len(digits) > 5 else min(int(digits or "0") / 1000, 30)
                 )
             return None
+        self.cursor = self.block_id
         frame = None
         if self.lines:
             data = "\n".join(self.lines)
@@ -107,9 +110,14 @@ def streams(request_options):
                     response.raise_for_status()
                     for chunk in response.iter_bytes():
                         yield from parser.frames(chunk)
-                    if parser.pending:
-                        parser.end_line()
-            except httpx.HTTPError:
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code not in _RETRYABLE_STATUS:
+                    raise
+            except (
+                httpx.NetworkError,
+                httpx.TimeoutException,
+                httpx.RemoteProtocolError,
+            ):
                 pass
             if max_retries is not None and retries >= max_retries:
                 return
@@ -134,9 +142,14 @@ def streams(request_options):
                     async for chunk in response.aiter_bytes():
                         for frame in parser.frames(chunk):
                             yield frame
-                    if parser.pending:
-                        parser.end_line()
-            except httpx.HTTPError:
+            except httpx.HTTPStatusError as error:
+                if error.response.status_code not in _RETRYABLE_STATUS:
+                    raise
+            except (
+                httpx.NetworkError,
+                httpx.TimeoutException,
+                httpx.RemoteProtocolError,
+            ):
                 pass
             if max_retries is not None and retries >= max_retries:
                 return

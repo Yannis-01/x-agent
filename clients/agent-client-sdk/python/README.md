@@ -16,12 +16,12 @@ finally:
     server.close()
 ```
 
-根入口是 v1；从 `codeagent_sdk.v2` 导入 `create_client` 可以连接已有服务。两个工厂都会请求认证准入接口。服务须在相应版本的 `POST /api/v{1,2}/auth/validate` 返回成功状态和 `{"success": true}`。凭据被拒绝或路由缺失（HTTP 404）时，客户端创建失败。
+根入口是 v1；从 `codeagent_sdk.v2` 导入 `create_client` 可以连接已有服务。两个工厂都会请求认证准入接口。服务须在相应版本的 `POST /api/v{1,2}/auth/validate` 返回成功状态和 `{"success": true}`。凭据被拒绝或路由缺失（HTTP 404）时，客户端创建失败。准入请求沿用客户端的超时设置，默认不限时。可向 `create_client` 传入 `timeout=httpx.Timeout(5.0)` 设置 HTTPX 的各阶段超时。
 
 二进制优先使用显式 `binary_path` 或 `CODEAGENT_BINARY_PATH`。Windows x64、Linux x64 和 Linux arm64 从同版本的平台 wheel 加载 `codeagent_sdk/bin/codeagentcli[.exe]`；发布主包前需先在同一索引提供对应平台 wheel。macOS 可指定原生 `codeagent` 的绝对路径。
 
 运行 `python -m unittest discover -s tests` 验证已安装的 SDK。设置 `CODEAGENT_BINARY_PATH` 后会额外通过真实 Core 验证启动、HTTP、事件和退出。
 
-读取 SSE 可用 `from codeagent_sdk.v2.api.event import event_subscribe`，再迭代 `event_subscribe.stream(client=client, directory=...)`。每帧提供 `event`、`data`、`id`；异步使用 `async_stream`。提前停止时使用 `contextlib.closing` 或 `aclosing` 释放连接。流结束（包括 HTTP 204 空响应）或断线后默认重连，退避从 3 秒到 30 秒，可通过 `max_retries=0` 禁止重连。
+读取 SSE 可用 `from codeagent_sdk.v2.api.event import event_subscribe`，再迭代 `event_subscribe.stream(client=client, directory=...)`。完整事件块的结束空行提交续传游标，仅含 `id:` 的完整块也会更新游标。每帧提供 `event`、`data`、`id`；异步使用 `async_stream`。提前停止时使用 `contextlib.closing` 或 `aclosing` 释放连接。流结束（包括 HTTP 204 空响应）、网络中断或收到 HTTP 408、429、500、502、503、504 时默认重连；其余非成功状态直接抛出 `httpx.HTTPStatusError`，退避从 3 秒到 30 秒，可通过 `max_retries=0` 禁止重连。
 
 制作平台 wheel 时，使用该平台 Release 目录（包含 `codeagent` 或 `codeagent.exe`）。例如使用已安装 `wheel` 的 Python 3.11+ 运行 `python scripts/build_runtime.py linux-x64 /path/to/linux-x86_64 --out-dir dist`，有企业证书时追加 `--cert /path/to/cert.pem`。安装验收可将此 wheel 与主包放在同一目录，在目标机器的空虚拟环境执行 `pip install --find-links dist codeagent3==0.1.0`。
