@@ -44,9 +44,8 @@ use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
     ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
-use model_access_contracts::ModelSelectionBackend;
-use model_access_contracts::ModelSelectionError;
 use model_access_contracts::services::LlmRuntime;
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use model_selection_contracts::services::ModelSelector;
 use tracing::Level;
 
