@@ -4,6 +4,7 @@
 //! 代次由 Runtime 创建一次，`sessionId → AgentInstance` 的目录因此天然共享。
 
 use super::*;
+use core_runtime_services::prompt_model::PromptModelRuntime;
 use futures_util::FutureExt;
 use tool_execution_contracts::ToolAuthority;
 
@@ -76,7 +77,9 @@ where
 
     /// 受理一条输入；返回回执后由该实例的 worker 执行。
     pub async fn run_agent(&self, request: RunAgentRequest) -> Result<RunAgentReceipt, AgentError> {
-        self.accept_input(request).await.map(|(receipt, _)| receipt)
+        self.accept_input(request, None)
+            .await
+            .map(|(receipt, _)| receipt)
     }
 
     /// 只返回已发布实例的控制句柄；创建中的占位不可见。
@@ -193,6 +196,7 @@ where
     async fn accept_input(
         &self,
         mut request: RunAgentRequest,
+        model: Option<ModelRef>,
     ) -> Result<(RunAgentReceipt, AgentHandle<F::Handle>), AgentError> {
         if self.lifecycle() != RuntimeLifecycle::Open {
             return Err(AgentError::RuntimeClosed);
@@ -203,8 +207,9 @@ where
             &self.instance_directory,
             &session_id,
             &request,
+            model.is_some(),
             self.runtime_config.max_instances,
-            |tokens| self.creation_future(tokens, &request),
+            |tokens| self.creation_future(tokens, &request, model.clone()),
         )? {
             InstanceAcquisition::Create(slot) => {
                 // 创建者被取消时让共享 future 以 CreationInterrupted 结束并清理注册表项。
@@ -245,7 +250,8 @@ where
         admission?;
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
-        let receipt = agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer))?;
+        let receipt =
+            agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer), model)?;
         Ok((
             receipt,
             AgentHandle::new(agent_instance, &self.instance_directory),
@@ -257,6 +263,7 @@ where
         &self,
         tokens: registry::CreationTokens,
         request: &RunAgentRequest,
+        model: Option<ModelRef>,
     ) -> registry::CreationFuture<F::Handle> {
         let registry_handle = self.instance_directory.clone();
         let ctx = self.ctx.clone();
@@ -314,11 +321,14 @@ where
                     runtime_config: runtime_config.clone(),
                     loop_factory,
                 });
-                let receipt =
-                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer)) {
-                        Ok(receipt) => receipt,
-                        Err(error) => return Err(fail(error)),
-                    };
+                let receipt = match agent_instance.accept_input(
+                    prompt,
+                    QueueKind::from_steer(steer),
+                    model,
+                ) {
+                    Ok(receipt) => receipt,
+                    Err(error) => return Err(fail(error)),
+                };
                 let published = {
                     let mut registry = registry_handle.lock().unwrap();
                     if registry.lifecycle != RuntimeLifecycle::Open {
@@ -356,6 +366,22 @@ where
             .get(session_id)
             .cloned()?;
         Some(AgentHandle::new(agent_instance, &self.instance_directory))
+    }
+}
+
+impl PromptModelRuntime for AgentRuntimeController {
+    fn submit(
+        &self,
+        mut request: RunAgentRequest,
+        model: ModelRef,
+    ) -> BoxFuture<'_, Result<RunAgentReceipt, AgentError>> {
+        // A prompt with its own model needs its own Run instead of steering an active Run.
+        request.steer = Some(false);
+        Box::pin(async move {
+            self.accept_input(request, Some(model))
+                .await
+                .map(|(receipt, _)| receipt)
+        })
     }
 }
 

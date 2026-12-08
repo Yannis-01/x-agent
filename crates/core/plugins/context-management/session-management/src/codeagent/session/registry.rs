@@ -82,6 +82,14 @@ impl Registry {
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
+
+    pub(super) fn live_ids(&self) -> Vec<SessionId> {
+        self.sessions
+            .iter()
+            .filter(|(_, entry)| !entry.disposed)
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]

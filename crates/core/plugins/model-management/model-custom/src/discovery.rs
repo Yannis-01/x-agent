@@ -22,7 +22,7 @@ use std::{
     },
 };
 use time::{Duration, OffsetDateTime, format_description::well_known::Rfc3339};
-use tokio::sync::Mutex;
+use tokio::{sync::Mutex, time::Instant};
 
 #[cfg(test)]
 #[path = "../tests/unit/discovery.rs"]
@@ -59,6 +59,7 @@ pub struct ActiveModelDiscovery {
 struct RefreshState {
     initialized: bool,
     snapshot: CatalogSnapshot,
+    last_refresh: Option<Instant>,
     retry_at: Option<tokio::time::Instant>,
     persisted: Option<CatalogRow>,
     cache_read_succeeded: bool,
@@ -536,22 +537,40 @@ impl ActiveModelDiscovery {
         }
     }
 
-    pub async fn refresh_if_expired(
+    pub(super) async fn refresh(
         &self,
+        requested_at: Option<Instant>,
         publish: impl FnOnce(ProviderRegistration) -> io::Result<()>,
-    ) {
-        let Ok(mut current) = self.current.try_lock() else {
-            return;
+    ) -> CatalogRefreshOutcome {
+        let mut current = match requested_at {
+            Some(_) => self.current.lock().await,
+            None => match self.current.try_lock() {
+                Ok(current) => current,
+                Err(_) => return CatalogRefreshOutcome::default(),
+            },
         };
         if !self.is_active() {
-            return;
+            return CatalogRefreshOutcome::default();
         }
+        if requested_at
+            .is_some_and(|requested| current.last_refresh.is_some_and(|last| last >= requested))
+        {
+            return CatalogRefreshOutcome::default();
+        }
+        let mut outcome = CatalogRefreshOutcome::default();
         let recovered = if current.initialized {
             None
         } else {
-            self.initialize(&mut current).await.ok()
+            match self.initialize(&mut current).await {
+                Ok(registration) => Some(registration),
+                Err(_) => {
+                    outcome.failed = true;
+                    None
+                }
+            }
         };
-        let refresh_due = !current.snapshot.is_fresh(OffsetDateTime::now_utc())
+        let refresh_due = (requested_at.is_some()
+            || !current.snapshot.is_fresh(OffsetDateTime::now_utc()))
             && current
                 .retry_at
                 .is_none_or(|deadline| tokio::time::Instant::now() >= deadline);
@@ -562,6 +581,7 @@ impl ActiveModelDiscovery {
             }) {
                 Ok(result) => Some(result),
                 Err(_) => {
+                    outcome.failed = true;
                     current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
                     tracing::warn!("could not refresh the custom model catalog");
                     None
@@ -571,7 +591,7 @@ impl ActiveModelDiscovery {
             None
         };
         if !self.is_active() {
-            return;
+            return outcome;
         }
         let result = async {
             if let Some((snapshot, registration)) = fetched {
@@ -579,18 +599,47 @@ impl ActiveModelDiscovery {
                 current.snapshot = snapshot;
                 current.retry_at = None;
                 self.persist(&mut current, &registration).await;
+                current.last_refresh = Some(Instant::now());
+                return Ok(true);
             } else if let Some(registration) = recovered {
                 publish(registration.clone())?;
                 self.persist(&mut current, &registration).await;
+                return Ok(true);
             }
-            Ok::<_, io::Error>(())
+            Ok::<_, io::Error>(false)
         }
         .await;
-        if result.is_err() {
-            current.initialized = false;
-            current.retry_at = Some(tokio::time::Instant::now() + REFRESH_BACKOFF);
-            tracing::warn!("could not refresh the custom model catalog");
+        match result {
+            Ok(published) => outcome.published = published,
+            Err(_) => {
+                current.initialized = false;
+                current.retry_at = Some(Instant::now() + REFRESH_BACKOFF);
+                tracing::warn!("could not refresh the custom model catalog");
+                outcome.failed = true;
+            }
         }
+        outcome
+    }
+}
+
+/// Publication and failure can both occur during the same catalog refresh.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CatalogRefreshOutcome {
+    /// At least one refreshed or recovered provider catalog was published.
+    pub published: bool,
+    /// At least one provider catalog could not be loaded, refreshed, or published.
+    pub failed: bool,
+}
+
+impl FromIterator<Self> for CatalogRefreshOutcome {
+    fn from_iter<T: IntoIterator<Item = Self>>(outcomes: T) -> Self {
+        outcomes
+            .into_iter()
+            .fold(Self::default(), |mut combined, outcome| {
+                combined.published |= outcome.published;
+                combined.failed |= outcome.failed;
+                combined
+            })
     }
 }
 

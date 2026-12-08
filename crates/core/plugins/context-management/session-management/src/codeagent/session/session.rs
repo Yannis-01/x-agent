@@ -346,6 +346,28 @@ impl Session {
     pub(super) fn write_registry(&self) -> Result<RwLockWriteGuard<'_, Registry>, SessionError> {
         self.inner.registry.write().map_err(|_| registry_poisoned())
     }
+
+    pub(crate) fn has_current_directory(
+        &self,
+        canonical_directory: &Path,
+    ) -> Result<bool, SessionError> {
+        // Resolve paths after dropping the registry lock. A session may close after the snapshot.
+        let ids = self.read_registry()?.live_ids();
+        for id in ids {
+            let cwd = match self.get_cwd(&id) {
+                Ok(cwd) => cwd,
+                Err(SessionError::NotFound) => continue,
+                Err(error) => return Err(error),
+            };
+            if cwd
+                .canonicalize()
+                .is_ok_and(|cwd| cwd == canonical_directory)
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
 }
 
 // `SessionApi` 的唯一实现块：每个方法只做一行转发，实现写在归属模块的固有方法里（create/open/

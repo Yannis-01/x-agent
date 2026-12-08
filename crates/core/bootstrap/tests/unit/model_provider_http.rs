@@ -309,11 +309,11 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
     let startup = br#"{
         "providers":{"legacy":{"models":{"legacy-model":{}}}},
         "enterprise":{"providers":{
-            "ready":{"mainModel":"stale"},
+            "ready":{"mainModel":"stale","apiBaseUrl":"https://ready.example/v1","apiKey":"fixture-secret","temperature":0.5,"topP":0.8,"headers":{"x-private":"fixture-private-header"}},
             "disabled":{"mainModel":"user-disabled","disabled":true},
             "no-codec":{"mainModel":"unknown-model","protocol":"unregistered-fixture"},
             "no-endpoint":{"mainModel":"test"},
-            "no-key":{"mainModel":"test","apiBaseUrl":"https://provider.example/v1"},
+            "no-key":{"mainModel":"test","apiBaseUrl":"https://provider.example/v1","apiKeyEnv":"CODEAGENT_TEST_MISSING_PROVIDER_KEY"},
             "no-model":{"smallModel":"unused","apiBaseUrl":"https://provider.example/v1"}
         }}
     }"#;
@@ -413,7 +413,7 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         )
         .route(
             crate::model_http::CATALOG_PATH,
-            get(crate::model_http::get_catalog),
+            get(crate::model_http::get_v2_catalog),
         )
         .route(
             crate::model_probe::PROBE_PATH,
@@ -462,11 +462,52 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
         providers["no-key"]["test"]["disabled_reason"],
         "provider_missing_credential"
     );
-    assert!(!providers.contains_key("legacy") && !providers.contains_key("no-model"));
+    assert!(!providers.contains_key("legacy"));
+    assert_eq!(providers["no-model"], json!({}));
     assert!(
         !user.to_string().contains("fixture-secret")
-            && !user.to_string().contains("provider.example")
+            && !user.to_string().contains("fixture-private-header")
     );
+    let provider = |catalog: &Value, id: &str| {
+        catalog["providers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|provider| provider["id"] == id)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(
+        provider(&user, "ready"),
+        json!({
+            "id": "ready", "name": "Ready", "source": "custom", "env": [], "key": "apiKey",
+            "options": {"baseURL": "https://ready.example/v1", "protocol": "openai-chat", "temperature": 0.5, "topP": 0.8},
+            "models": {"ready-model": {}}, "status": "available", "readOnly": false,
+        })
+    );
+    let missing = provider(&user, "no-key");
+    assert_eq!(
+        missing["env"],
+        json!(["CODEAGENT_TEST_MISSING_PROVIDER_KEY"])
+    );
+    assert_eq!(missing["key"], "apiKeyEnv");
+    assert_eq!(missing["source"], "env");
+    assert_eq!(missing["status"], "missing_auth");
+    assert_eq!(provider(&user, "no-model")["status"], "error");
+
+    let (status, scoped) = request(
+        &app,
+        Method::GET,
+        &format!("{}?workspace=project", crate::model_http::CATALOG_PATH),
+        TOKEN,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let disabled = provider(&scoped, "disabled");
+    assert_eq!(disabled["status"], "disabled");
+    assert_eq!(disabled["readOnly"], true);
+    assert_eq!(disabled["source"], "config");
 
     let (status, project) = request(
         &app,

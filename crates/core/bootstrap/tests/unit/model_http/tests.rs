@@ -89,6 +89,147 @@ async fn request(
 }
 
 #[tokio::test]
+async fn v2_catalog_returns_each_known_model_token_limit() {
+    use core_contracts::{
+        CallContext, KernelModelRequest, ModelAdapter, ModelCapabilities, ModelChunkStream,
+        ModelProviderInfo,
+    };
+
+    struct CatalogAdapter(ModelCapabilities);
+
+    impl ModelAdapter for CatalogAdapter {
+        fn model_capabilities(&self) -> ModelCapabilities {
+            self.0.clone()
+        }
+
+        fn stream<'a>(&'a self, _: KernelModelRequest<'a>, _: CallContext) -> ModelChunkStream<'a> {
+            panic!("listing the catalog must not send an upstream request");
+        }
+    }
+
+    let model = |id: &str| ModelRef {
+        provider_id: "fixture".into(),
+        model_id: id.into(),
+    };
+    let routes = [
+        ("known", Some(128_000), Some(120_000)),
+        ("partial", Some(32_000), None),
+        ("unknown", None, None),
+    ]
+    .into_iter()
+    .map(|(id, context_window, max_input_tokens)| {
+        let adapter: Arc<dyn ModelAdapter> = Arc::new(CatalogAdapter(ModelCapabilities {
+            context_window,
+            max_input_tokens,
+            ..Default::default()
+        }));
+        (model(id), adapter)
+    })
+    .collect();
+    let catalog = codeagent_plugin_cac_llm::model_catalog(
+        model("known"),
+        vec![ModelProviderInfo {
+            id: "fixture".into(),
+            name: "Fixture".into(),
+            models: vec!["known".into(), "partial".into(), "unknown".into()],
+            default_model: "known".into(),
+        }],
+        routes,
+    );
+    let mut state = ServerState::with_storage(SqliteStore::open_in_memory().unwrap());
+    state.auth_token = Some("fixture-token".into());
+    state.bind_model_catalog(Arc::new(catalog));
+    let app = router(state);
+
+    let (status, v2) = request(&app, Method::GET, CATALOG_PATH, "fixture-token", None).await;
+    assert_eq!(status, StatusCode::OK, "{v2}");
+    assert_eq!(
+        v2["providers"][0]["models"],
+        json!({
+            "known": {"max_context_tokens": 128_000.0, "max_input_tokens": 120_000.0},
+            "partial": {"max_context_tokens": 32_000.0},
+            "unknown": {},
+        }),
+    );
+
+    let (status, v1) = request(
+        &app,
+        Method::GET,
+        crate::model_probe::MODELS_PATH,
+        "fixture-token",
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{v1}");
+    assert_eq!(
+        v1["providers"][0]["models"],
+        json!({"known": {}, "partial": {}, "unknown": {}}),
+    );
+}
+
+#[tokio::test]
+async fn forced_catalog_refresh_runs_in_background_and_notifies_after_publication() {
+    use tokio::{sync::Notify, time::timeout};
+
+    let directory = tempfile::tempdir().unwrap();
+    let root = directory.path().to_str().unwrap();
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_workspace("project", "local-user", root, "policy", "now")
+        .unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let bus = crate::mount_sse_event_bus(&mut runtime, &store)
+        .await
+        .unwrap();
+    let mut events = bus.subscribe();
+    let mut state = ServerState::with_storage(store);
+    state.auth_token = Some("fixture-token".into());
+    state.bind_sse_event_bus(bus);
+    test_catalog(&mut runtime, &mut state, false).await;
+    let started = Arc::new(Notify::new());
+    let publish = Arc::new(Notify::new());
+    state.model_settings_refresh = Some(Arc::new({
+        let started = started.clone();
+        let publish = publish.clone();
+        move |scope, requested_at| {
+            let started = started.clone();
+            let publish = publish.clone();
+            Box::pin(async move {
+                assert_eq!(scope.workspace_id.as_deref(), Some("project"));
+                assert!(requested_at.is_some());
+                started.notify_one();
+                publish.notified().await;
+                CatalogRefreshOutcome {
+                    published: true,
+                    failed: true,
+                }
+            })
+        }
+    }));
+    let app = router(state);
+    let path = format!("{CATALOG_PATH}?workspace=project&refresh=true");
+    let wait = Duration::from_secs(5);
+    let (status, _) = request(&app, Method::GET, &path, "wrong", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, body) = timeout(
+        wait,
+        request(&app, Method::GET, &path, "fixture-token", None),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status, StatusCode::OK, "{body}");
+    timeout(wait, started.notified()).await.unwrap();
+    assert!(matches!(
+        events.try_recv(),
+        Err(tokio::sync::broadcast::error::TryRecvError::Empty)
+    ));
+    publish.notify_one();
+    let event = timeout(wait, events.recv()).await.unwrap().unwrap();
+    assert_eq!(event.event_type, "providers.refreshed");
+    assert_eq!(event.directory(), Some(root));
+}
+
+#[tokio::test]
 async fn desktop_catalog_and_global_config_project_the_effective_default() {
     use crate::global_config_http::PATH as GLOBAL_CONFIG;
     use codeagent_plugin_configuration_and_feature_flags::{
@@ -178,6 +319,12 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
         .unwrap();
     state.global_settings = Some(runtime.context().get().unwrap());
     test_catalog(&mut runtime, &mut state, true).await;
+    let project_scope = ModelRouteScope::new("local-user", Some("project".into()));
+    let project_routes = state
+        .model_catalog()
+        .unwrap()
+        .register_scoped_adapters(&project_scope, vec![], vec!["zhipu".into()])
+        .unwrap();
     let install_scope_loaded = Arc::new(std::sync::atomic::AtomicBool::new(false));
     state.model_settings_loader = Some(Arc::new({
         let install_scope_loaded = install_scope_loaded.clone();
@@ -220,7 +367,7 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
     }
     for (endpoint, scoped_status) in [
         (CATALOG_PATH.to_owned(), StatusCode::OK),
-        (project_path, StatusCode::OK),
+        (project_path.clone(), StatusCode::OK),
         (catalog_path(&root), StatusCode::NOT_FOUND),
         (format!("{path}&workspace=missing"), StatusCode::NOT_FOUND),
         (format!("{CATALOG_PATH}?unknown=1"), StatusCode::BAD_REQUEST),
@@ -252,6 +399,13 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
             "{endpoint}"
         );
     }
+    let (status, project_catalog) =
+        request(&app, Method::GET, &project_path, "launcher", None).await;
+    assert_eq!(status, StatusCode::OK, "{project_catalog}");
+    assert_eq!(project_catalog["providers"][0]["id"], "deepseek");
+    assert_eq!(project_catalog["providers"].as_array().unwrap().len(), 1);
+    drop(project_routes);
+
     let (status, config) = request(&app, Method::GET, GLOBAL_CONFIG, "launcher", None).await;
     assert_eq!(status, StatusCode::OK, "{config}");
     assert!(config.get("model").is_none());
@@ -333,9 +487,27 @@ async fn desktop_catalog_and_global_config_project_the_effective_default() {
             assert_eq!(catalog["default"]["default"], "deepseek");
             assert_eq!(catalog["default"]["deepseek"], expected);
         }
-        let (_, ordinary) = request(&app, Method::GET, CATALOG_PATH, "launcher", None).await;
-        assert!(ordinary["default"].get("default").is_none());
-        assert_eq!(ordinary["default"]["deepseek"], "model");
+        let workspace_path = format!("{CATALOG_PATH}?workspace=project");
+        for path in [CATALOG_PATH, workspace_path.as_str()] {
+            let (status, ordinary) = request(&app, Method::GET, path, "launcher", None).await;
+            assert_eq!(status, StatusCode::OK, "{ordinary}");
+            assert_eq!(ordinary["default"]["default"], "deepseek");
+            assert_eq!(ordinary["default"]["deepseek"], expected);
+            assert_eq!(ordinary["default"]["zhipu"], "model");
+        }
+        let (status, v1) = request(
+            &app,
+            Method::GET,
+            crate::model_probe::MODELS_PATH,
+            "launcher",
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{v1}");
+        assert_eq!(
+            v1["default"],
+            json!({"deepseek": "model", "zhipu": "model"})
+        );
     }
     for invalid in [json!({"theme": "dark"}), json!({"model": "deepseek/"})] {
         assert_eq!(
@@ -449,10 +621,10 @@ async fn catalog_applies_scope_and_workspace_boundary_and_omits_secrets() {
         json,
         json!({
             "providers": [
-                {"id": "deepseek", "name": "deepseek", "env": [], "options": {}, "models": {"model": {}}},
-                {"id": "zhipu", "name": "zhipu", "env": [], "options": {}, "models": {"model": {}}}
+                {"id": "deepseek", "name": "deepseek", "env": [], "options": {}, "models": {"model": {}}, "source": "codeagent", "readOnly": true, "status": "available"},
+                {"id": "zhipu", "name": "zhipu", "env": [], "options": {}, "models": {"model": {}}, "source": "codeagent", "readOnly": true, "status": "available"}
             ],
-            "default": {"deepseek": "model", "zhipu": "model"}
+            "default": {"default": "deepseek", "deepseek": "model", "zhipu": "model"}
         }),
     );
 
@@ -573,6 +745,17 @@ async fn authorized_catalog_uses_the_persisted_workspace_and_masks_inherited_rou
     test_catalog(&mut runtime, &mut state, false).await;
 
     let scope = ModelRouteScope::new("local-user", Some("project".into()));
+    state
+        .model_selector()
+        .unwrap()
+        .set_default(
+            agent_runtime_contracts::TurnAdmissionScope::Owner("local-user"),
+            Some(&ModelRef {
+                provider_id: "zhipu".into(),
+                model_id: "model".into(),
+            }),
+        )
+        .unwrap();
     let _publication = state
         .model_catalog()
         .unwrap()
@@ -599,12 +782,15 @@ async fn authorized_catalog_uses_the_persisted_workspace_and_masks_inherited_rou
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(project["default"], json!({"deepseek": "model"}));
+    assert_eq!(
+        project["default"],
+        json!({"default": "deepseek", "deepseek": "model"})
+    );
     let (status, deployment) = request(&app, Method::GET, CATALOG_PATH, token, None).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         deployment["default"],
-        json!({"deepseek": "model", "zhipu": "model"})
+        json!({"default": "zhipu", "deepseek": "model", "zhipu": "model"})
     );
     let (status, _) = request(
         &app,

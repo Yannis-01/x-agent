@@ -4,8 +4,8 @@ use crate::{
     ErrorResponse, RequestIdentity, ServerState,
     device_credentials::TokenScope,
     model_scope::{
-        ModelScopeError, authorize_desktop_catalog_scope, authorize_model_catalog_scope,
-        load_session_model_scope,
+        ModelCatalogScope, ModelScopeError, authorize_desktop_catalog_scope,
+        authorize_model_catalog, authorize_session_catalog_scope, load_session_model_scope,
     },
     write_json::WriteJson,
 };
@@ -15,21 +15,30 @@ use axum::{
     http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use codeagent_plugin_model_custom::provider_store::DeclaredCandidate;
+use codeagent_plugin_model_custom::{
+    CatalogRefreshOutcome,
+    provider_store::{CandidateUnavailable, DeclaredCandidate, DeclaredProviderInfo},
+};
 use codeagent_plugin_model_selection::TranscriptModelError;
+use core_contracts::sse_event::EventAppendInput;
 use core_contracts::{ModelRef, ModelRouteScope, SessionId};
+use core_wire::responses::config::{
+    ProviderConfigProvidersResult, ProviderInfo, ProviderInfoModelsValue, ProviderInfoSource,
+    ProviderInfoStatus,
+};
 use core_wire::{
-    DefaultModelPreferenceResponse, ModelReference, ProviderConfigModel, ProviderConfigProvider,
-    ProviderConfigProvidersResult, SelectSessionModelRequest, SessionModelSelection,
-    SessionModelSelectionResponse, SetDefaultModelRequest,
+    DefaultModelPreferenceResponse, ModelReference, SelectSessionModelRequest,
+    SessionModelSelection, SessionModelSelectionResponse, SetDefaultModelRequest,
 };
 use model_access_contracts::services::LlmRuntime;
 use model_access_contracts::{ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError};
 use serde::Deserialize;
+use serde_json::Value;
 use std::{
     collections::BTreeMap,
     path::{Path as FsPath, PathBuf},
 };
+use tokio::time::Instant;
 
 #[cfg(test)]
 #[path = "../tests/unit/model_http/tests.rs"]
@@ -44,9 +53,8 @@ pub(crate) const DEFAULT_MODEL_PATH: &str = "/api/v1/preferences/default-model";
 pub(crate) struct CatalogQuery {
     directory: Option<String>,
     workspace: Option<String>,
-    // 兼容现有调用方。打开目录时按 TTL 刷新，不强制绕过缓存。
-    #[serde(default, rename = "refresh")]
-    _refresh: bool,
+    #[serde(default)]
+    refresh: bool,
 }
 
 pub(crate) async fn get_catalog(
@@ -69,21 +77,21 @@ async fn catalog_response(
     state: ServerState,
     headers: HeaderMap,
     query: Result<Query<CatalogQuery>, QueryRejection>,
-    allow_desktop: bool,
+    is_v2: bool,
 ) -> Response {
     let authorization_state = state.clone();
     let authorized = tokio::task::spawn_blocking(move || {
         let (catalog_identity, desktop_identity) =
             match provider_read_identity(&authorization_state, &headers) {
                 Ok(identity) => {
-                    let desktop = allow_desktop
+                    let desktop = is_v2
                         && ((authorization_state.auth_token.is_some()
                             && matches!(identity, RequestIdentity::Launcher))
                             || authorization_state.is_native_resident_client(&identity, &headers));
                     let desktop_identity = desktop.then(|| identity.clone());
                     (Ok(identity), desktop_identity)
                 }
-                Err(ModelHttpError::MissingCatalogScope) if allow_desktop => {
+                Err(ModelHttpError::MissingCatalogScope) if is_v2 => {
                     let identity = authorization_state
                         .identify(&headers, TokenScope::Read)
                         .filter(|identity| {
@@ -102,6 +110,10 @@ async fn catalog_response(
                     .unwrap_or(ModelHttpError::InvalidSelector));
             }
         };
+        let force_refresh = is_v2 && query.refresh;
+        if force_refresh && catalog_identity.is_err() {
+            return Err(ModelHttpError::MissingCatalogScope);
+        }
         if let Some(identity) = desktop_identity
             && query.workspace.is_none()
             && let Some(directory) = query.directory.as_deref()
@@ -118,20 +130,28 @@ async fn catalog_response(
                 directory,
                 canonical,
             )?;
-            return Ok((scope, Some(identity)));
+            return Ok((scope, Some(identity), force_refresh));
         }
         let identity = catalog_identity?;
-        authorize_model_catalog_scope(
-            &authorization_state,
-            identity.session_owner(),
-            query.workspace.as_deref(),
-            query.directory.as_deref(),
-        )
-        .map(|scope| (scope, None))
-        .map_err(ModelHttpError::from)
+        let scope = if is_v2
+            && authorization_state.auth_token.is_some()
+            && matches!(identity, RequestIdentity::Launcher)
+            && query.workspace.is_none()
+            && let Some(directory) = query.directory.as_deref()
+        {
+            authorize_session_catalog_scope(&authorization_state, directory)?
+        } else {
+            authorize_model_catalog(
+                &authorization_state,
+                identity.session_owner(),
+                query.workspace.as_deref(),
+                query.directory.as_deref(),
+            )?
+        };
+        Ok((scope, is_v2.then_some(identity), force_refresh))
     })
     .await;
-    let (scope, desktop) = match authorized {
+    let (scope, selection_identity, force_refresh) = match authorized {
         Ok(Ok(projection)) => projection,
         Ok(Err(error)) => return error.into_response(),
         Err(_) => return ModelHttpError::Unavailable.into_response(),
@@ -139,39 +159,44 @@ async fn catalog_response(
     if state.model_catalog().is_none() {
         return ModelHttpError::Unavailable.into_response();
     }
-    if let Some(models) = &state.active_custom_models {
-        models.refresh_if_expired().await;
+    if !force_refresh {
+        refresh_catalog(&state, scope.scope.as_ref(), None).await;
     }
-    if let (Some(scope), Some(refresh)) = (&scope, &state.model_settings_refresh) {
-        refresh(scope.clone()).await;
-    }
+    let refresh_state = state.clone();
+    let ModelCatalogScope { scope, directory } = scope;
+    let refresh_scope = scope.clone();
     let result = tokio::task::spawn_blocking(move || {
         let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-        let project = |declared| project_catalog(catalog, scope.as_ref(), declared);
+        let project = |declared| project_catalog(catalog, scope.as_ref(), declared, is_v2);
         let mut response = match &state.model_provider_management {
             Some(management) => management
                 .with_catalog_declarations(scope.as_ref(), project)
                 .map_err(|_| ModelHttpError::Unavailable),
             None => Ok(project(BTreeMap::new())),
         }?;
-        // The old TUI interprets this extra map entry as a pointer to the effective model.
-        if let Some(identity) = desktop
+        // V2 clients follow this map entry to the effective model for a new session.
+        if let Some(identity) = selection_identity
             && !response.default.contains_key("default")
+            && let Some(selector) = state.model_selector()
         {
-            let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
             match codeagent_plugin_cac_llm::initial_transcript_model(
                 catalog,
                 selector,
                 identity.admission_scope(),
                 scope.as_ref(),
             ) {
-                Ok(model) => {
+                Ok(model)
+                    if response.providers.iter().any(|provider| {
+                        provider.id == model.provider_id
+                            && provider.models.contains_key(&model.model_id)
+                    }) =>
+                {
                     response
                         .default
                         .insert("default".into(), model.provider_id.clone());
                     response.default.insert(model.provider_id, model.model_id);
                 }
-                Err(ModelSelectionError::ModelUnavailable) => {}
+                Ok(_) | Err(ModelSelectionError::ModelUnavailable) => {}
                 Err(error) => return Err(error.into()),
             }
         }
@@ -179,10 +204,53 @@ async fn catalog_response(
     })
     .await;
     match result {
-        Ok(Ok(result)) => ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response(),
+        Ok(Ok(result)) => {
+            if force_refresh {
+                let requested_at = Instant::now();
+                tokio::spawn(async move {
+                    if refresh_catalog(&refresh_state, refresh_scope.as_ref(), Some(requested_at))
+                        .await
+                        .published
+                        && let Some(bus) = refresh_state.sse_event_bus()
+                    {
+                        let mut payload = serde_json::Map::new();
+                        if let Some(directory) = directory {
+                            payload.insert("directory".into(), Value::String(directory));
+                        }
+                        let _ = bus.append(EventAppendInput::new(
+                            "providers.refreshed",
+                            None,
+                            payload.into(),
+                        ));
+                    }
+                });
+            }
+            ([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response()
+        }
         Ok(Err(error)) => error.into_response(),
         Err(_) => ModelHttpError::Unavailable.into_response(),
     }
+}
+
+async fn refresh_catalog(
+    state: &ServerState,
+    scope: Option<&ModelRouteScope>,
+    requested_at: Option<Instant>,
+) -> CatalogRefreshOutcome {
+    let deployment = async {
+        match &state.active_custom_models {
+            Some(models) => models.refresh_catalog(requested_at).await,
+            None => CatalogRefreshOutcome::default(),
+        }
+    };
+    let project = async {
+        match (scope, &state.model_settings_refresh) {
+            (Some(scope), Some(refresh)) => refresh(scope.clone(), requested_at).await,
+            _ => CatalogRefreshOutcome::default(),
+        }
+    };
+    let (deployment, project) = tokio::join!(deployment, project);
+    [deployment, project].into_iter().collect()
 }
 
 /// Resolves the bundled TUI location from the executable layout or the host's launch override.
@@ -212,53 +280,148 @@ pub(crate) fn desktop_install_bin() -> Option<PathBuf> {
 fn project_catalog(
     catalog: &LlmRuntime,
     scope: Option<&ModelRouteScope>,
-    declared: BTreeMap<String, DeclaredCandidate>,
+    mut declared: BTreeMap<String, DeclaredCandidate>,
+    is_v2: bool,
 ) -> ProviderConfigProvidersResult {
-    let (active, declared) = codeagent_plugin_cac_llm::catalog_candidates(catalog, scope, declared);
+    let active = scope.map_or_else(|| catalog.providers(), |scope| catalog.providers_for(scope));
     let mut default = BTreeMap::new();
     let mut providers: Vec<_> = active
         .into_iter()
         .map(|provider| {
+            let declaration = declared.remove(&provider.id);
             default.insert(provider.id.clone(), provider.default_model);
-            ProviderConfigProvider {
-                id: provider.id,
-                name: provider.name,
-                env: Vec::new(),
-                options: Default::default(),
-                models: provider
-                    .models
-                    .into_iter()
-                    .map(|id| (id, ProviderConfigModel::default()))
-                    .collect(),
-            }
-        })
-        .collect();
-    providers.extend(declared.into_iter().filter_map(|(provider_id, provider)| {
-        if provider.model_ids.is_empty() {
-            return None;
-        }
-        let reason = provider.unavailable_reason.code();
-        Some(ProviderConfigProvider {
-            name: provider_id.clone(),
-            id: provider_id,
-            env: Vec::new(),
-            options: Default::default(),
-            models: provider
-                .model_ids
+            let models = provider
+                .models
                 .into_iter()
-                .map(|id| {
+                .map(|model_id| {
+                    let capabilities = is_v2
+                        .then(|| {
+                            catalog.model_capabilities_for(
+                                scope,
+                                &ModelRef {
+                                    provider_id: provider.id.clone(),
+                                    model_id: model_id.clone(),
+                                },
+                            )
+                        })
+                        .flatten()
+                        .unwrap_or_default();
                     (
-                        id,
-                        ProviderConfigModel {
-                            disabled: Some(true),
-                            disabled_reason: Some(reason.to_owned()),
+                        model_id,
+                        ProviderInfoModelsValue {
+                            max_context_tokens: capabilities.context_window.map(f64::from),
+                            max_input_tokens: capabilities.max_input_tokens.map(f64::from),
+                            additional_properties: BTreeMap::new(),
                         },
                     )
                 })
-                .collect(),
+                .collect();
+            catalog_provider(
+                provider.id,
+                provider.name,
+                models,
+                is_v2,
+                declaration.map(|entry| entry.catalog),
+                ProviderInfoStatus::Available,
+            )
         })
+        .collect();
+    providers.extend(declared.into_iter().filter_map(|(provider_id, provider)| {
+        if !is_v2 && provider.model_ids.is_empty() {
+            return None;
+        }
+        let status = match provider.unavailable_reason {
+            CandidateUnavailable::Disabled => ProviderInfoStatus::Disabled,
+            CandidateUnavailable::MissingCredential => ProviderInfoStatus::MissingAuth,
+            _ => ProviderInfoStatus::Error,
+        };
+        let reason = provider.unavailable_reason.code();
+        let models = provider
+            .model_ids
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    ProviderInfoModelsValue {
+                        max_context_tokens: None,
+                        max_input_tokens: None,
+                        additional_properties: BTreeMap::from([
+                            ("disabled".into(), Value::Bool(true)),
+                            ("disabled_reason".into(), Value::String(reason.into())),
+                        ]),
+                    },
+                )
+            })
+            .collect();
+        Some(catalog_provider(
+            provider_id.clone(),
+            provider_id,
+            models,
+            is_v2,
+            Some(provider.catalog),
+            status,
+        ))
     }));
     ProviderConfigProvidersResult { providers, default }
+}
+
+fn catalog_provider(
+    id: String,
+    name: String,
+    models: BTreeMap<String, ProviderInfoModelsValue>,
+    is_v2: bool,
+    declared: Option<DeclaredProviderInfo>,
+    status: ProviderInfoStatus,
+) -> ProviderInfo {
+    let mut provider = ProviderInfo {
+        id,
+        name,
+        env: Vec::new(),
+        options: BTreeMap::new(),
+        models,
+        source: None,
+        key: None,
+        status: None,
+        read_only: None,
+    };
+    if !is_v2 {
+        return provider;
+    }
+    provider.status = Some(status);
+    let Some(declared) = declared else {
+        provider.source = Some(ProviderInfoSource::Codeagent);
+        provider.read_only = Some(true);
+        return provider;
+    };
+    provider.source = Some(if declared.project {
+        ProviderInfoSource::Config
+    } else if declared.credential_key == Some("apiKeyEnv") {
+        ProviderInfoSource::Env
+    } else {
+        ProviderInfoSource::Custom
+    });
+    provider.read_only = Some(declared.read_only);
+    if declared.credential_key == Some("apiKeyEnv") {
+        provider.env.extend(declared.credential_env);
+    }
+    provider.key = declared.credential_key.map(str::to_owned);
+    if let Some(url) = declared.base_url {
+        provider
+            .options
+            .insert("baseURL".into(), Value::String(url));
+    }
+    provider
+        .options
+        .insert("protocol".into(), Value::String(declared.protocol));
+    for (key, value) in [
+        ("temperature", declared.temperature),
+        ("topP", declared.top_p),
+    ] {
+        if let Some(value) = value.and_then(serde_json::Number::from_f64) {
+            provider.options.insert(key.into(), Value::Number(value));
+        }
+    }
+    provider
 }
 
 pub(crate) fn identify_other_scope(

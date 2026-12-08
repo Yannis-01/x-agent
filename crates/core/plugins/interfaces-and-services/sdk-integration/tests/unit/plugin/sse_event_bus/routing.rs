@@ -73,6 +73,42 @@ fn directory_controls_global_fallback_without_owner() {
 }
 
 #[test]
+fn provider_catalog_refresh_stays_on_its_directory_stream() {
+    use super::{EventRouting, matches_global, matches_instance};
+    use core_contracts::sse_event::ServerEvent;
+
+    let event = ServerEvent {
+        id: "evt_1".into(),
+        sequence: 1,
+        event_type: "providers.refreshed".into(),
+        session_id: None,
+        parent_session_id: None,
+        payload: serde_json::json!({"directory": "/repo"}),
+        created_at: String::new(),
+    };
+    assert!(!matches_global(&event));
+    assert!(!matches_instance(&event, &EventRouting::default()));
+    assert!(matches_instance(
+        &event,
+        &EventRouting {
+            directory: Some("/repo".into()),
+            ..Default::default()
+        }
+    ));
+    assert!(!matches_instance(
+        &event,
+        &EventRouting {
+            directory: Some("/other".into()),
+            ..Default::default()
+        }
+    ));
+    assert_eq!(
+        super::super::transform::event_properties(&event),
+        serde_json::json!({})
+    );
+}
+
+#[test]
 fn global_event_types_keep_v1_egress_contract() {
     const V1_EGRESS: [&str; 20] = [
         "team.member.status.changed",

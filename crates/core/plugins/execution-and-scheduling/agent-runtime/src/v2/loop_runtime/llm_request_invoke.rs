@@ -99,7 +99,7 @@ fn reply_model(input: &LoopInput) -> ReplyModel {
     }
 }
 
-/// Convert a specified instance model into the catalog's model reference.
+/// Convert the model bound to this Run into the catalog's model reference.
 pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
     let selected = input.agent_context.model.as_ref()?;
     if selected.provider.trim().is_empty() || selected.model.trim().is_empty() {

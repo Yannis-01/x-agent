@@ -13,7 +13,9 @@ use super::{
     file_maintenance::{FileMaintenancePlugin, FileMaintenanceService},
     hot_profile, maintenance_credentials, maintenance_notice, manual_backup, manual_health,
     model_credentials, operator_maintenance, plugin_admin_runtime, plugin_emergency,
-    plugin_supervision, report_status, runtime_maintenance,
+    plugin_supervision,
+    prompt_model::PromptModels,
+    report_status, runtime_maintenance,
     scheduler_plugin::{DrainError, LaunchScheduler, SchedulerPlugin, SchedulerService},
     scoped_operator_token, shutdown, snapshot_worker, stop_control, wait_for_shutdown,
     worker_startup,
@@ -309,9 +311,9 @@ impl LocalService {
                     |bytes, publish_routes| source.publish_project(scope, bytes, publish_routes),
                 )
             }));
-            self.state.model_settings_refresh = Some(Arc::new(move |scope| {
+            self.state.model_settings_refresh = Some(Arc::new(move |scope, requested_at| {
                 let snapshots = snapshots.clone();
-                Box::pin(async move { snapshots.refresh(scope).await })
+                Box::pin(async move { snapshots.refresh(scope, requested_at).await })
             }));
             self.state.model_provider_management = Some(management);
         }
@@ -889,6 +891,14 @@ impl LocalService {
         let emergency_credentials = emergency_publisher.as_ref().map(|_| {
             scoped_operator_token::ScopedOperatorToken::new(address, self.instance_lock.clone())
         });
+        let prompt_models =
+            if address.ip().is_loopback() && self.state.transcript_session_models.is_some() {
+                Some(PromptModels::new(
+                    self.runtime.context().get().map_err(io::Error::other)?,
+                ))
+            } else {
+                None
+            };
         let access = access::LocalAccess::new(
             address,
             self.state.clone(),
@@ -897,6 +907,8 @@ impl LocalService {
             self.instance_lock.clone(),
             signal.clone(),
         )
+        .with_prompt_models(prompt_models)
+        .with_transcript_model_reader(self.runtime.context().get().ok())
         .with_maintenance_credentials(maintenance_credentials.clone())
         .with_emergency_credentials(emergency_credentials.clone());
         if paused_on_start {
