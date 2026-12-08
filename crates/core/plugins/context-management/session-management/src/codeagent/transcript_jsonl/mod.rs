@@ -12,7 +12,7 @@ mod write_engine;
 
 pub use layout::validate_session_id;
 pub use replay::{Diagnostic as ReplayDiagnostic, ReplayError, ReplayOptions, Replayed, replay};
-pub use store::{JsonlStore, JsonlStoreConfig};
+pub use store::{JsonlStore, JsonlStoreConfig, SharedJsonlStore};
 pub(crate) use write_engine::WriteEngine;
 
 /// v2 操作条目的 system 子类型：`type=system` + `subtype=v2op`。

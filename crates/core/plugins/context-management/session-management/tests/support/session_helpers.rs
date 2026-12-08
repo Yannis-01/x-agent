@@ -337,6 +337,7 @@ pub fn transcript_service(backend: &InMemoryBackend) -> Arc<TranscriptService> {
     transcript
         .register_store(Box::new(backend.clone()))
         .expect("a fresh transcript accepts its first backend");
+    // 内存后端不实现派生，需要 fork 的测试直接用 JSONL 后端。
     Arc::new(TranscriptService {
         api: Box::new(transcript),
     })
