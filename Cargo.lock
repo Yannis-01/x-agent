@@ -5643,8 +5643,10 @@ dependencies = [
 name = "subagent-management-contracts"
 version = "0.1.0"
 dependencies = [
+ "codeagent-extension-assets",
  "cordis-rs",
  "serde_json",
+ "serde_yaml",
  "thiserror",
 ]
 
