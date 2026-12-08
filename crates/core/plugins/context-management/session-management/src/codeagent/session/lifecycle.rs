@@ -19,7 +19,7 @@ use context_management_contracts::session::{
     SessionInfo,
 };
 use context_management_contracts::transcript::{
-    EntryInput, EntryRecord, ReadParams, TranscriptError, TranscriptTarget,
+    EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
 };
 use core_contracts::{SessionId, WorkspaceId};
 use serde_json::{Value, json};
@@ -258,7 +258,7 @@ impl Session {
         if let Some(handle) = self.registered_live_handle(session_id)? {
             return Ok(handle);
         }
-        let records = self.read_history(session_id).await?;
+        let records = self.read_history(session_id, cwd.as_deref()).await?;
         let restored = restore(&records);
         let entry = self.restored_entry(session_id, restored, &records, cwd)?;
         let context = entry.context.clone();
@@ -300,15 +300,38 @@ impl Session {
     }
 
     /// ② 读取转录：读不到历史（无后端可路由）与确实没有历史都视为 NotFound。
-    async fn read_history(&self, session_id: &SessionId) -> Result<Vec<EntryRecord>, SessionError> {
+    ///
+    /// `keep_pre_compact` 取 `showPreCompactMessages` 设置（默认 `true`）：
+    /// - 展示视角保留 compact 前消息：建链在 CompactBoundary 处沿 `logicalParentUuid` 继续回到
+    ///   压缩前的链；
+    /// - 关闭时在最后一个 CompactBoundary 处截断，恢复出的视图与对外展示都不含 compact 前消息。
+    ///
+    /// 环境变量 `CODEAGENT3_DISABLE_PRECOMPACT_SKIP` 为真值时禁用跳过（kill switch），强制保留。
+    async fn read_history(
+        &self,
+        session_id: &SessionId,
+        directory: Option<&Path>,
+    ) -> Result<Vec<EntryRecord>, SessionError> {
+        let directory = directory
+            .map(Path::to_path_buf)
+            .or_else(|| std::env::current_dir().ok());
+        let keep_pre_compact = super::pre_compact::show_pre_compact_messages(
+            self.inner.settings.as_ref(),
+            directory.as_deref(),
+        )
+        .await;
+        let params = ReadParams {
+            opts: ReadOptions {
+                keep_pre_compact,
+                ..ReadOptions::default()
+            },
+            ..ReadParams::default()
+        };
         match self
             .inner
             .transcript
             .api
-            .read_events(
-                &TranscriptTarget::Session(session_id.clone()),
-                &ReadParams::default(),
-            )
+            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
             .await
         {
             Ok(records) if records.is_empty() => Err(SessionError::NotFound),
