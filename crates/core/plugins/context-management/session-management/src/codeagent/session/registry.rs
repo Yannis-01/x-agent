@@ -82,6 +82,14 @@ impl Registry {
     pub fn len(&self) -> usize {
         self.sessions.len()
     }
+
+    pub(super) fn live_directories(&self) -> Vec<PathBuf> {
+        self.sessions
+            .values()
+            .filter(|entry| !entry.disposed)
+            .map(|entry| entry.context.cwd.clone())
+            .collect()
+    }
 }
 
 #[cfg(test)]
