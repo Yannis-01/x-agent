@@ -166,12 +166,15 @@ export async function createCodeAgentDataClient<P extends ParseAs = "auto">(
   await admit(raw, options);
   return api;
 }
-export class CodeAgentLauncher extends RuntimeLauncher<
-  CodeAgentApiWithBugLog,
+export class CodeAgentLauncher<in out C = CodeAgentApiWithBugLog> extends RuntimeLauncher<
+  C,
   CodeAgentDataApi
 > {
-  constructor() {
-    super(createCodeAgentClient, createCodeAgentDataClient, createCodeAgentFetchClient);
+  constructor(
+    ...args: [factory: Factory<C>] | (CodeAgentApiWithBugLog extends C ? [] : never)
+  ) {
+    // The empty argument list is available only when C includes the default SDK.
+    super(args[0] ?? (createCodeAgentClient as Factory<C>), createCodeAgentDataClient, createCodeAgentFetchClient);
   }
 
   static start(options: CodeAgentServerOptions): Promise<CodeAgentLauncher>;
@@ -185,9 +188,8 @@ export class CodeAgentLauncher extends RuntimeLauncher<
   static start(
     options: CodeAgentServerOptions,
     factory?: Factory<unknown>,
-  ): Promise<ServerHandle<unknown, CodeAgentDataApi>> {
-    const launcher = new CodeAgentLauncher();
-    if (factory) launcher.setClientFactory(factory);
+  ): Promise<ServerHandle<unknown, CodeAgentDataApi, never>> {
+    const launcher = factory ? new CodeAgentLauncher(factory) : new CodeAgentLauncher();
     return launcher.start(options);
   }
 }

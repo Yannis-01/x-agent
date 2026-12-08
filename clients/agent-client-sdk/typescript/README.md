@@ -37,7 +37,7 @@ try {
 
 资源客户端支持逐请求传入 `responseStyle: "fields"`，裸客户端支持 `responseStyle: "data"`。SSE 迭代器按顺序返回每个带 `data:` 的帧。JSON 会被解析，普通文本保留为字符串。资源订阅的迭代值类型为 `unknown`，因为同一条流也能收到连接帧、未知事件和文本。调用方可以用类型守卫识别所需的业务事件，再访问其字段。
 
-若自定义工厂在启动时就已确定，使用 `const server = await CodeAgentLauncher.start(options, factory)`，此时 `server.client()` 和重启后的句柄均保留工厂返回类型。普通句柄的 `setClientFactory(factory)` 也接受返回其他类型的旧工厂。
+若自定义工厂在启动时就已确定，使用 `const server = await CodeAgentLauncher.start(options, factory)`，此时 `server.client()` 和重启后的句柄均保留工厂返回类型。默认启动句柄的 `setClientFactory(factory)` 要求工厂返回该版本的 SDK 客户端。
 
 TypeScript 无法追踪通过其他引用替换工厂后的结果类型。如果需要静态检查启动后换成另一种客户端的代码，使用 `CodeAgentLauncher.start<MyClient>(options)` 后再调用 `setClientFactory(factory)`。此时 `client()` 的类型包含默认客户端和 `MyClient`，可按业务字段收窄。
 

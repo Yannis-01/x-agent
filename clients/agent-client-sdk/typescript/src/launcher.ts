@@ -454,11 +454,9 @@ export interface ServerConnection<T, D> {
   close(): Promise<void>;
   restart(): Promise<ServerConnection<T, D> | null>;
 }
-export interface ServerHandle<T, D, FactoryResult = T>
+export interface ServerHandle<T, D, FactoryResult extends T = T>
   extends ServerConnection<T, D>, Pick<RuntimeLauncher<T, D>, "cwd" | "serverPid"> {
-  setClientFactory(
-    factory: (options: ClientFactoryOptions) => Promise<FactoryResult>,
-  ): void;
+  setClientFactory: (factory: Factory<FactoryResult>) => void;
   restart(): Promise<ServerHandle<T, D, FactoryResult> | null>;
 }
 async function prepare(
@@ -636,10 +634,8 @@ export abstract class RuntimeLauncher<C, D> {
     return this.options.configDir;
   }
 
-  setClientFactory(factory: Factory<unknown>) {
-    // The original mutable launcher accepts any factory. Only the typed
-    // start overload couples future replacements to a declared result.
-    this.factory = factory as Factory<C>;
+  setClientFactory(factory: Factory<C>) {
+    this.factory = factory;
   }
   private credentials(
     overrides: Overrides = {},
@@ -684,10 +680,10 @@ export abstract class RuntimeLauncher<C, D> {
     const current = () => this.monitoring === generation;
     const credentials = (options?: Overrides) =>
       this.credentials(options, snapshot);
-    let factory: Factory<unknown> = this.factory;
+    let factory = this.factory;
 
     const owner = this;
-    const handle: ServerHandle<unknown, unknown> = {
+    const handle: ServerHandle<C, D> = {
       ...snapshot,
       cwd,
       serverPid: pid,

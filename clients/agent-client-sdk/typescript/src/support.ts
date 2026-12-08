@@ -87,7 +87,7 @@ type Snapshot = {
   pid: number;
 };
 export type RestartEvent = Snapshot &
-  import("./launcher.js").ServerHandle<unknown, unknown>;
+  import("./launcher.js").ServerHandle<unknown, unknown, never>;
 export function buildKillPayload(reason: KillReason, ctx: Snapshot) {
   const detail =
     reason.type === "health"

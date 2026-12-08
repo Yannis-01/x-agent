@@ -103,8 +103,20 @@ export async function compatibility(
     handle.proxyUrl,
   ];
   const launcher = await CodeAgentLauncher.start(launch);
-  // The documented launcher accepts a factory with any result.
+  launcher.setClientFactory(v2.createCodeAgentClient);
+  // @ts-expect-error The default handle promises the v2 SDK.
   launcher.setClientFactory(async () => ({ custom: true }));
+  // @ts-expect-error A wider mutable alias could replace the default factory.
+  const widened: CodeAgentLauncher<unknown> = launcher;
+  const restarted = await launcher.restart();
+  // @ts-expect-error Restart preserves the default client type.
+  restarted?.setClientFactory(async () => ({ custom: true }));
+  const v1Launcher = await v1.CodeAgentLauncher.start(launch);
+  v1Launcher.setClientFactory(v1.createCodeAgentClient);
+  // @ts-expect-error The default handle promises the v1 SDK.
+  v1Launcher.setClientFactory(async () => ({ custom: true }));
+  // @ts-expect-error A custom-only launcher requires its factory.
+  new CodeAgentLauncher<{ custom: true }>();
   const mutable = await CodeAgentLauncher.start<{ custom: true }>(launch);
   mutable.setClientFactory(async () => ({ custom: true as const }));
   const changed = await mutable.client();
@@ -123,6 +135,8 @@ export async function compatibility(
     baseUrl,
     authToken,
   }));
+  // @ts-expect-error Replacements must preserve the inferred custom client type.
+  custom.setClientFactory(async () => ({ unrelated: true }));
   const replacement = await custom.restart();
   if (replacement) {
     const token: string = (await replacement.client()).authToken;
