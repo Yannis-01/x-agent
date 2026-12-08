@@ -54,8 +54,12 @@ pub(crate) fn register(
                 let session = session.clone();
                 async move {
                     // 窗口与用量必须按会话当前模型解析，否则会落到占位模型上。
-                    let model = crate::codeagent::model_service::session_model(&root, &session_id)
-                        .unwrap_or_else(default_model);
+                    let model = crate::codeagent::model_service::session_model_or_transcript(
+                        &root,
+                        &SessionId::from(session_id.clone()),
+                    )
+                    .await
+                    .unwrap_or_else(default_model);
                     get(
                         &context,
                         Some(&breakdown),

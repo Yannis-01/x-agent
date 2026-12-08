@@ -97,6 +97,48 @@ async fn get_request_context_on_unknown_session_returns_session_not_found() {
 }
 
 #[tokio::test]
+async fn assembly_phase_limits_follow_the_session_model_when_the_caller_has_none() {
+    let fake = Arc::new(support::FakeSession::new());
+    fake.set_messages(vec![msg("m1", MessageRole::User)]);
+    let seen = Arc::new(Mutex::new(None));
+    let setup_seen = Arc::clone(&seen);
+    let (_runtime, _root, context) = mounted_with_setup(
+        fake.clone(),
+        FakePrompt::new("SYS"),
+        move |root| async move {
+            let _meter = root
+                .plugin(
+                    FakeMeterPlugin,
+                    Arc::new(FakeMeter::working(1, 1, 1, 200_000)),
+                )
+                .await
+                .unwrap();
+            support::window_model::mount_transcript_model(&root, support::window_model::model_a())
+                .await;
+            support::window_model::mount_window_model_by_target(&root, 123_456, 4_096).await;
+            root.plugin(StaticAndAssembledPlugin, setup_seen)
+                .await
+                .unwrap();
+        },
+    )
+    .await;
+    let s = SessionId::from("s");
+    let handle = context.api.create_session_context(&s).await.unwrap();
+
+    // 调用方还没有解析出模型（空的模型引用）：窗口按会话转录里的模型向模型服务查询。
+    let unnamed = ModelRef {
+        provider_id: String::new(),
+        model_id: String::new(),
+    };
+    handle
+        .get_request_context(&s, None, unnamed, query_source())
+        .await
+        .unwrap();
+
+    assert_eq!(*seen.lock().unwrap(), Some((123_456, 123_456, 4_096)));
+}
+
+#[tokio::test]
 async fn get_request_context_assembles_prompt_messages_and_tools() {
     let fake = Arc::new(support::FakeSession::new());
     fake.set_messages(vec![
