@@ -10,10 +10,10 @@ pub const TAG_PLUGIN_NAME: &str = "session-meta-tag";
 pub const ARCHIVED_TAG: &str = "archived";
 
 /// 保留字：`archived` 只能经归档通道写入，`all` 为会话选择器保留。
-pub const RESERVED_TAG_VALUES: [&str; 2] = [ARCHIVED_TAG, "all"];
+pub const RESERVED_TAG_VALUES: [&str; 2_usize] = [ARCHIVED_TAG, "all"];
 
 /// 标签长度上限，按 Unicode 码点计。
-pub const TAG_MAX_LENGTH: usize = 64;
+pub const TAG_MAX_LENGTH: usize = 64_usize;
 
 /// 标签校验未通过的原因。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

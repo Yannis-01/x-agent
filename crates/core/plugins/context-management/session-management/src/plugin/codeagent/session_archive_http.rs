@@ -17,7 +17,7 @@ use super::super::session_view::check_session_id;
 use crate::codeagent::session_archive::{DELETE_TIMEOUT, SessionArchive};
 
 /// 注册的 API 版本前缀：两个版本的删除端点行为相同，各注册一次。
-const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
+const VERSIONS: [&str; 2_usize] = ["/api/v1", "/api/v2"];
 
 /// 把删除会话的端点注册到当前运行代次的 HTTP 路由上，V1 与 V2 各注册一次，处理相同。
 pub(super) fn register(

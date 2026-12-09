@@ -36,10 +36,10 @@ const NOT_ACTIVE: &str = "session is not active";
 const LOG_TARGET: &str = "codeagent_session_archive";
 
 /// 删除前等待在途标题生成的上限：尽力让 AI 标题落地，超过后照常删除。
-const TITLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5);
+const TITLE_FLUSH_TIMEOUT: Duration = Duration::from_secs(5_u64);
 
 /// HTTP 删除端点使用的删除屏障超时。
-pub const DELETE_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DELETE_TIMEOUT: Duration = Duration::from_secs(5_u64);
 
 /// 会话的归档、删除与过期清理。
 #[derive(Clone)]
@@ -128,7 +128,7 @@ impl SessionArchiveApi for SessionArchive {
                 // TODO(session-archive): 会话代次没有查询接口；删除同步等到会话关闭完成，没有
                 // 「超时后仍未收尾」的资源。目标态的代次仲裁与超时强制推进落地后，这里报告
                 // 被删除会话的真实代次与未收尾清单。
-                generation: 0,
+                generation: 0_u64,
                 transcript_removed,
                 unfinished_resources: Vec::new(),
             })
@@ -167,7 +167,7 @@ impl SessionArchiveApi for SessionArchive {
                 match self.delete_session(&session_id, Duration::ZERO).await {
                     // 列出之后已被别处删除的会话同样算清理完成。
                     Ok(_) | Err(ArchiveError::NotFound) => {
-                        result.messages = result.messages.saturating_add(1);
+                        result.messages = result.messages.saturating_add(1_u32);
                     }
                     Err(error) => {
                         tracing::warn!(
@@ -176,7 +176,7 @@ impl SessionArchiveApi for SessionArchive {
                             error = ?error,
                             "session_archive_cleanup_failed"
                         );
-                        result.errors = result.errors.saturating_add(1);
+                        result.errors = result.errors.saturating_add(1_u32);
                     }
                 }
             }
@@ -214,7 +214,7 @@ fn now_millis() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(millis_of)
-        .unwrap_or(0)
+        .unwrap_or(0_u64)
 }
 
 /// 时长换算为毫秒；超出 `u64` 时取 `u64::MAX`。

@@ -8,7 +8,7 @@ fn accepted_values_are_normalized() {
     assert_eq!(normalize_tag("foo"), Ok(Some("foo".to_owned())));
     assert_eq!(normalize_tag("##foo"), Ok(Some("foo".to_owned())));
     assert_eq!(normalize_tag("  foo  "), Ok(Some("foo".to_owned())));
-    let longest = "中".repeat(64);
+    let longest = "中".repeat(64_usize);
     assert_eq!(normalize_tag(&longest), Ok(Some(longest)));
 }
 
@@ -33,7 +33,10 @@ fn control_characters_are_rejected() {
 
 #[test]
 fn oversized_values_are_rejected() {
-    assert_eq!(normalize_tag(&"a".repeat(65)), Err(TagViolation::TooLong));
+    assert_eq!(
+        normalize_tag(&"a".repeat(65_usize)),
+        Err(TagViolation::TooLong)
+    );
 }
 
 #[test]

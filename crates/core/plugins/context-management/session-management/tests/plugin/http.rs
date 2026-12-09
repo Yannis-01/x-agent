@@ -24,14 +24,14 @@ use std::sync::{Arc, Mutex};
 const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
 
 /// session 插件按设计注册的端点数：列出、查询、读取消息，各一份 v1 与 v2。
-const SESSION_ROUTES: usize = 3;
-const ROUTES: [(Method, &str); 3] = [
+const SESSION_ROUTES: usize = 3_usize;
+const ROUTES: [(Method, &str); 3_usize] = [
     (Method::GET, "/api/v1/session"),
     GET,
     (Method::GET, "/api/v1/session/{session_id}/message"),
 ];
 /// session-archive 插件注册的端点数：删除会话，v1 与 v2 各一份。
-const ARCHIVE_ROUTES: usize = 1;
+const ARCHIVE_ROUTES: usize = 1_usize;
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");
 const DELETE: (Method, &str) = (Method::DELETE, "/api/v1/session/{session_id}");
@@ -48,7 +48,7 @@ async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) 
     )
     .await;
     assert!(
-        support::http::wait_for_routes(&routes, (SESSION_ROUTES + ARCHIVE_ROUTES) * 2).await,
+        support::http::wait_for_routes(&routes, (SESSION_ROUTES + ARCHIVE_ROUTES) * 2_usize).await,
         "session and session-archive plugins did not register their endpoints twice"
     );
     (dir, routes, runtime)
@@ -79,7 +79,7 @@ async fn session_plugin_registers_exactly_the_designed_endpoints() {
     }
     assert_eq!(
         routes.len(),
-        (SESSION_ROUTES + ARCHIVE_ROUTES) * 2,
+        (SESSION_ROUTES + ARCHIVE_ROUTES) * 2_usize,
         "unexpected extra endpoints (v1 and v2 each register {SESSION_ROUTES} session routes and {ARCHIVE_ROUTES} archive route)"
     );
 }
@@ -105,7 +105,7 @@ async fn the_delete_endpoint_is_served_on_both_versions() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body, Value::Bool(true), "{body}");
 }
 
@@ -115,7 +115,7 @@ async fn get_and_list_return_the_session_response_shape() {
     let id = create_session(&runtime).await;
 
     let (status, fetched) = call(&routes, GET, &format!("/api/v1/session/{id}"), None).await;
-    assert_eq!(status, 200, "{fetched}");
+    assert_eq!(status, 200_u16, "{fetched}");
     for field in [
         "id",
         "slug",
@@ -133,7 +133,7 @@ async fn get_and_list_return_the_session_response_shape() {
     assert_eq!(fetched["id"], id.as_str(), "{fetched}");
 
     let (status, listed) = call(&routes, LIST, "/api/v1/session", None).await;
-    assert_eq!(status, 200, "{listed}");
+    assert_eq!(status, 200_u16, "{listed}");
     assert!(
         listed
             .as_array()
@@ -146,7 +146,7 @@ async fn get_and_list_return_the_session_response_shape() {
 async fn list_rejects_an_unknown_scope_as_invalid_request() {
     let (_dir, routes, _runtime) = mount().await;
     let (status, body) = call(&routes, LIST, "/api/v1/session?scope=everywhere", None).await;
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 400_u16, "{body}");
     assert_error(&body, "invalid_request", "session.invalid_request");
 }
 
@@ -161,7 +161,7 @@ async fn messages_of_a_new_session_is_an_empty_list() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{messages}");
+    assert_eq!(status, 200_u16, "{messages}");
     assert_eq!(messages["data"], Value::Array(Vec::new()), "{messages}");
     assert!(messages.get("cursor").is_some(), "{messages}");
 }
@@ -206,7 +206,7 @@ async fn messages_of_a_reclaimed_session_are_restored_from_the_transcript() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{messages}");
+    assert_eq!(status, 200_u16, "{messages}");
     assert_eq!(
         messages["data"].as_array().map(Vec::len),
         Some(1),
@@ -226,7 +226,7 @@ async fn malformed_session_id_is_400_not_500() {
             None,
         )
         .await;
-        assert_eq!(status, 400, "{route:?}: {body}");
+        assert_eq!(status, 400_u16, "{route:?}: {body}");
         assert_error(&body, "invalid_request", "session.invalid_request");
     }
 }
@@ -237,7 +237,7 @@ async fn delete_removes_the_session() {
     let id = create_session(&runtime).await;
     let path = format!("/api/v1/session/{id}");
     let (status, body) = call(&routes, DELETE, &path, None).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(
         body,
         Value::Bool(true),
@@ -283,7 +283,7 @@ async fn delete_publishes_session_deleted_and_waits_for_its_subscribers() {
     );
 
     let (status, body) = call(&routes, DELETE, &format!("/api/v1/session/{id}"), None).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(
         deleted.lock().unwrap().as_slice(),
         [id],

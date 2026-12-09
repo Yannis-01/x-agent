@@ -221,7 +221,7 @@ async fn invalid_tags_are_rejected_with_a_fixed_reason() {
         "tag must not contain control characters"
     );
     assert_eq!(
-        reason(mounted.set_tag(&"a".repeat(65)).await.unwrap_err()),
+        reason(mounted.set_tag(&"a".repeat(65_usize)).await.unwrap_err()),
         "tag must not exceed 64 characters"
     );
     assert_eq!(
@@ -353,7 +353,7 @@ async fn the_plugin_waits_for_session_meta() {
         .unwrap();
 
     // session-meta 是必需依赖：缺席时插件不启动，保持等待。
-    let state = tokio::time::timeout(Duration::from_secs(5), fiber.ready())
+    let state = tokio::time::timeout(Duration::from_secs(5_u64), fiber.ready())
         .await
         .unwrap()
         .unwrap()

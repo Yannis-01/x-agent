@@ -38,7 +38,7 @@ use std::sync::Arc;
 use crate::codeagent::model_service;
 
 /// `exceeds200kTokens` 的阈值：最近一次 API 用量的输入与输出合计超过它即为真。
-const EXCEEDS_TOKENS: u64 = 200_000;
+const EXCEEDS_TOKENS: u64 = 200_000_u64;
 
 /// 简报组装失败的原因。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -192,13 +192,12 @@ impl SessionStatusline {
                 fill_context_window(&mut brief, usage.as_ref(), session_id, &messages, &model);
             }
         }
-        if let Some(query) = &self.permission_mode {
-            if let Ok(mode) = query
+        if let Some(query) = &self.permission_mode
+            && let Ok(mode) = query
                 .get_session_permission_mode(session_id.to_string())
                 .await
-            {
-                brief.permission_mode = Some(mode);
-            }
+        {
+            brief.permission_mode = Some(mode);
         }
         brief.session_name = session
             .title
@@ -246,14 +245,14 @@ fn fill_context_window(
         .saturating_add(last.cache_read_input_tokens);
     brief.exceeds200k_tokens = Some(prompt.saturating_add(last.output_tokens) > EXCEEDS_TOKENS);
     let size = window.context_window as f64;
-    let used_percentage = (size > 0.0).then(|| current as f64 * 100.0 / size);
+    let used_percentage = (size > 0.0_f64).then(|| current as f64 * 100.0_f64 / size);
     brief.context_window = Some(StatusLineRequestContextWindow {
         total_input_tokens: Some(prompt as f64),
         total_output_tokens: Some(last.output_tokens as f64),
         context_window_size: Some(size),
         current_usage: Some(current as f64),
         used_percentage,
-        remaining_percentage: used_percentage.map(|used| 100.0 - used),
+        remaining_percentage: used_percentage.map(|used| 100.0_f64 - used),
         additional_properties: BTreeMap::new(),
     });
 }

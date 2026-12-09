@@ -14,7 +14,7 @@ use tokio::{
 };
 
 const AUTH: &str = "local-session-archive-test";
-const DEADLINE: Duration = Duration::from_secs(10);
+const DEADLINE: Duration = Duration::from_secs(10_u64);
 const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 /// SDV for session tag, archive, statusline and delete over loopback HTTP.
@@ -31,10 +31,10 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
     timeout(DEADLINE, async {
         loop {
             let (status, _) = request(address, "GET", "/api/v1/session", None).await;
-            if status == 200 {
+            if status == 200_u16 {
                 break;
             }
-            tokio::time::sleep(Duration::from_millis(20)).await;
+            tokio::time::sleep(Duration::from_millis(20_u64)).await;
         }
     })
     .await
@@ -46,21 +46,21 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
         Some(json!({ "sessionId": SESSION })),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     let by_id = format!("/api/v1/session/{SESSION}");
     let update = format!("/api/v2/session/{SESSION}");
 
     // 标签：自定义标签写入后可以在会话响应里读到；保留字按无效请求拒绝。
     let (status, body) = request(address, "PATCH", &update, Some(json!({ "tag": "feat" }))).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body["tag"], "feat", "{body}");
     let (status, body) = request(address, "GET", &by_id, None).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body["tag"], "feat", "{body}");
     for reserved in ["archived", "all"] {
         let (status, body) =
             request(address, "PATCH", &update, Some(json!({ "tag": reserved }))).await;
-        assert_eq!(status, 400, "{reserved}: {body}");
+        assert_eq!(status, 400_u16, "{reserved}: {body}");
     }
 
     // 归档：默认列表不再包含该会话，`includeArchived=true` 时可见，并带归档时间。
@@ -68,10 +68,10 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
         address,
         "PATCH",
         &update,
-        Some(json!({ "time": { "archived": 1 } })),
+        Some(json!({ "time": { "archived": 1_i64 } })),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     let (_, listed) = request(address, "GET", "/api/v1/session", None).await;
     assert!(
         !lists(&listed, SESSION),
@@ -79,10 +79,10 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
     );
     let (status, listed) =
         request(address, "GET", "/api/v1/session?includeArchived=true", None).await;
-    assert_eq!(status, 200, "{listed}");
+    assert_eq!(status, 200_u16, "{listed}");
     assert!(lists(&listed, SESSION), "{listed}");
     let (status, body) = request(address, "GET", &by_id, None).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert!(
         body["time"]["archived"].is_number(),
         "archived session carries its archive time: {body}"
@@ -90,7 +90,7 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
 
     // 取消归档：会话回到默认列表，不再带归档时间。
     let (status, body) = request(address, "PATCH", &update, Some(json!({ "time": {} }))).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     let (_, listed) = request(address, "GET", "/api/v1/session", None).await;
     assert!(lists(&listed, SESSION), "{listed}");
     let (_, body) = request(address, "GET", &by_id, None).await;
@@ -107,7 +107,7 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body, json!({ "succeeded": false }), "{body}");
     let (status, _) = request(
         address,
@@ -116,16 +116,16 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
         Some(json!({})),
     )
     .await;
-    assert_eq!(status, 404, "statusline is v2-only");
+    assert_eq!(status, 404_u16, "statusline is v2-only");
 
     // 删除：端点由归档插件提供，删除后会话不再可读。
     let (status, body) = request(address, "DELETE", &by_id, None).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body, json!(true), "{body}");
     let (status, _) = request(address, "GET", &by_id, None).await;
-    assert_eq!(status, 404, "deleted session should be gone");
+    assert_eq!(status, 404_u16, "deleted session should be gone");
     let (status, _) = request(address, "DELETE", &by_id, None).await;
-    assert_eq!(status, 404, "deleting twice should report not found");
+    assert_eq!(status, 404_u16, "deleting twice should report not found");
 
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
@@ -173,7 +173,12 @@ async fn request(
         let mut response = String::new();
         socket.read_to_string(&mut response).await.unwrap();
         let (headers, body) = response.split_once("\r\n\r\n").unwrap();
-        let status = headers.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let status = headers
+            .split_whitespace()
+            .nth(1_usize)
+            .unwrap()
+            .parse()
+            .unwrap();
         // 错误响应可能没有 JSON 正文，这时保留原始文本便于断言信息。
         let body = serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()));
         (status, body)

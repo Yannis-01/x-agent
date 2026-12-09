@@ -36,7 +36,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// 归档会话的修改时间（epoch 毫秒）：归档时间取它，期望值才能写成字面量。
-const UPDATED_AT_MS: u64 = 1_700_000_000_000;
+const UPDATED_AT_MS: u64 = 1_700_000_000_000_u64;
 
 const DELETE_V1: (Method, &str) = (Method::DELETE, "/api/v1/session/{session_id}");
 const DELETE_V2: (Method, &str) = (Method::DELETE, "/api/v2/session/{session_id}");
@@ -263,7 +263,7 @@ async fn archive_rejects_malformed_and_unknown_session_ids() {
     assert!(matches!(
         archive
             .api
-            .delete_session(&malformed, Duration::from_secs(5))
+            .delete_session(&malformed, Duration::from_secs(5_u64))
             .await,
         Err(ArchiveError::InvalidSessionId)
     ));
@@ -276,7 +276,7 @@ async fn archive_rejects_malformed_and_unknown_session_ids() {
     assert!(matches!(
         archive
             .api
-            .delete_session(&missing, Duration::from_secs(5))
+            .delete_session(&missing, Duration::from_secs(5_u64))
             .await,
         Err(ArchiveError::NotFound)
     ));
@@ -291,7 +291,7 @@ async fn deleting_a_session_reports_the_removed_transcript_and_a_repeat_is_not_f
 
     let report = archive
         .api
-        .delete_session(&id, Duration::from_secs(5))
+        .delete_session(&id, Duration::from_secs(5_u64))
         .await
         .unwrap();
 
@@ -306,7 +306,7 @@ async fn deleting_a_session_reports_the_removed_transcript_and_a_repeat_is_not_f
     assert!(matches!(
         archive
             .api
-            .delete_session(&id, Duration::from_secs(5))
+            .delete_session(&id, Duration::from_secs(5_u64))
             .await,
         Err(ArchiveError::NotFound)
     ));
@@ -367,36 +367,42 @@ async fn waiting_for_title_generation_follows_the_generation_of_that_session() {
 
     // 没有在途生成：立即返回。
     let started = Instant::now();
-    titles.wait_pending_title(&id, Duration::from_secs(5)).await;
-    assert!(started.elapsed() < Duration::from_millis(200));
+    titles
+        .wait_pending_title(&id, Duration::from_secs(5_u64))
+        .await;
+    assert!(started.elapsed() < Duration::from_millis(200_u64));
 
     // 在途生成在 100 ms 后结束：等待随之结束，而不是等到时限。
     let guard = titles.try_begin_generation(&id).unwrap();
     tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(100_u64)).await;
         drop(guard);
     });
     let started = Instant::now();
-    titles.wait_pending_title(&id, Duration::from_secs(5)).await;
-    assert!(started.elapsed() >= Duration::from_millis(80));
-    assert!(started.elapsed() < Duration::from_secs(2));
+    titles
+        .wait_pending_title(&id, Duration::from_secs(5_u64))
+        .await;
+    assert!(started.elapsed() >= Duration::from_millis(80_u64));
+    assert!(started.elapsed() < Duration::from_secs(2_u64));
 
     // 只等本会话：别的会话在生成时立即返回。
     let _other = titles
         .try_begin_generation(&SessionId::from("other"))
         .unwrap();
     let started = Instant::now();
-    titles.wait_pending_title(&id, Duration::from_secs(5)).await;
-    assert!(started.elapsed() < Duration::from_millis(200));
+    titles
+        .wait_pending_title(&id, Duration::from_secs(5_u64))
+        .await;
+    assert!(started.elapsed() < Duration::from_millis(200_u64));
 
     // 生成一直不结束：到时限返回。
     let _held = titles.try_begin_generation(&id).unwrap();
     let started = Instant::now();
     titles
-        .wait_pending_title(&id, Duration::from_millis(50))
+        .wait_pending_title(&id, Duration::from_millis(50_u64))
         .await;
-    assert!(started.elapsed() >= Duration::from_millis(40));
-    assert!(started.elapsed() < Duration::from_millis(500));
+    assert!(started.elapsed() >= Duration::from_millis(40_u64));
+    assert!(started.elapsed() < Duration::from_millis(500_u64));
 }
 
 #[tokio::test]
@@ -407,7 +413,7 @@ async fn deletion_waits_for_title_generation_before_deleting() {
         dir.path(),
         Some(FakeTitleConfig {
             waits: Arc::clone(&waits),
-            delay: Duration::from_millis(100),
+            delay: Duration::from_millis(100_u64),
         }),
         true,
         true,
@@ -419,17 +425,17 @@ async fn deletion_waits_for_title_generation_before_deleting() {
     let report = mounted
         .archive()
         .api
-        .delete_session(&id, Duration::from_secs(30))
+        .delete_session(&id, Duration::from_secs(30_u64))
         .await
         .unwrap();
 
     assert!(
-        started.elapsed() >= Duration::from_millis(80),
+        started.elapsed() >= Duration::from_millis(80_u64),
         "删除必须等标题生成的等待结束"
     );
     assert_eq!(
         waits.lock().unwrap().as_slice(),
-        [(id.to_string(), Duration::from_secs(5), true,)],
+        [(id.to_string(), Duration::from_secs(5_u64), true,)],
         "等待上限是 5 s，且等待开始时会话仍然存在"
     );
     assert!(report.transcript_removed);

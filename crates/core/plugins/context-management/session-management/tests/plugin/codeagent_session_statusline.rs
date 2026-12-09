@@ -306,7 +306,7 @@ async fn an_unknown_session_is_404_and_a_malformed_id_is_400() {
         Some(serde_json::json!({})),
     )
     .await;
-    assert_eq!(status, 404, "{body}");
+    assert_eq!(status, 404_u16, "{body}");
     assert_eq!(body["error"]["code"], "not_found", "{body}");
 
     let (status, body) = call(
@@ -316,7 +316,7 @@ async fn an_unknown_session_is_404_and_a_malformed_id_is_400() {
         Some(serde_json::json!({})),
     )
     .await;
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 400_u16, "{body}");
     assert_eq!(body["error"]["code"], "invalid_request", "{body}");
 }
 
@@ -333,7 +333,7 @@ async fn a_body_with_an_unknown_field_is_rejected() {
         Some(serde_json::json!({ "colour": "red" })),
     )
     .await;
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 400_u16, "{body}");
 }
 
 #[tokio::test]
@@ -350,7 +350,7 @@ async fn without_a_configured_command_the_endpoint_reports_failure() {
     )
     .await;
 
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body, serde_json::json!({ "succeeded": false }), "{body}");
 }
 
@@ -380,16 +380,16 @@ async fn the_brief_takes_its_values_from_other_plugins() {
     )
     .with_usage(Arc::new(FakeUsage {
         last: Some(NormalizedTokenUsage {
-            input_tokens: 100,
-            output_tokens: 20,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 30,
+            input_tokens: 100_u64,
+            output_tokens: 20_u64,
+            cache_creation_input_tokens: 0_u64,
+            cache_read_input_tokens: 30_u64,
         }),
-        current: Some(150),
+        current: Some(150_u64),
         window: Some(ContextWindowLimits {
-            context_window: 1_000,
-            max_input: 900,
-            max_output: 100,
+            context_window: 1_000_u64,
+            max_input: 900_u64,
+            max_output: 100_u64,
         }),
         seen_messages: Arc::clone(&seen_messages),
     }));
@@ -417,12 +417,12 @@ async fn the_brief_takes_its_values_from_other_plugins() {
     assert_eq!(
         brief.context_window,
         Some(StatusLineRequestContextWindow {
-            total_input_tokens: Some(130.0),
-            total_output_tokens: Some(20.0),
-            context_window_size: Some(1_000.0),
-            current_usage: Some(150.0),
-            used_percentage: Some(15.0),
-            remaining_percentage: Some(85.0),
+            total_input_tokens: Some(130.0_f64),
+            total_output_tokens: Some(20.0_f64),
+            context_window_size: Some(1_000.0_f64),
+            current_usage: Some(150.0_f64),
+            used_percentage: Some(15.0_f64),
+            remaining_percentage: Some(85.0_f64),
             additional_properties: Default::default(),
         })
     );
@@ -447,16 +447,16 @@ async fn the_brief_flags_responses_over_200k_tokens_and_skips_percentages_withou
     )
     .with_usage(Arc::new(FakeUsage {
         last: Some(NormalizedTokenUsage {
-            input_tokens: 200_000,
-            output_tokens: 1,
-            cache_creation_input_tokens: 0,
-            cache_read_input_tokens: 0,
+            input_tokens: 200_000_u64,
+            output_tokens: 1_u64,
+            cache_creation_input_tokens: 0_u64,
+            cache_read_input_tokens: 0_u64,
         }),
-        current: Some(0),
+        current: Some(0_u64),
         window: Some(ContextWindowLimits {
-            context_window: 0,
-            max_input: 0,
-            max_output: 0,
+            context_window: 0_u64,
+            max_input: 0_u64,
+            max_output: 0_u64,
         }),
         seen_messages: Arc::default(),
     }));
@@ -470,7 +470,7 @@ async fn the_brief_flags_responses_over_200k_tokens_and_skips_percentages_withou
     let window = brief.context_window.unwrap();
     assert_eq!(window.used_percentage, None, "窗口为 0 时不计算百分比");
     assert_eq!(window.remaining_percentage, None);
-    assert_eq!(window.context_window_size, Some(0.0));
+    assert_eq!(window.context_window_size, Some(0.0_f64));
 }
 
 #[tokio::test]
