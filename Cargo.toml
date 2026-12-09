@@ -57,6 +57,7 @@ members = [
     "crates/core/plugins/infrastructure/sandbox-isolation",
     "crates/core/plugins/infrastructure/storage",
     "crates/core/plugins/infrastructure/updates-and-operations",
+  "crates/core/plugins/infrastructure/workspace-management",
     "crates/core/plugins/interfaces-and-services/cli-integration",
     "crates/core/plugins/interfaces-and-services/http-server",
     "crates/core/plugins/interfaces-and-services/cli-flag-commands",

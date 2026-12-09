@@ -276,6 +276,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "workspace_management",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/workspace-management",
+        crate_name: Some("codeagent_plugin_workspace_management"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "local_subprocess_executor",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/local-subprocess-executor",

@@ -479,6 +479,44 @@ fn example(ctx: &Context) { ctx.get::<Tools>(); ctx.reflect().get::<Tools>(visib
         self.assertTrue(any("crates/core/contracts/consumer" in item and "shared code must not depend" in item
                             and "model-management/provider" in item for item in CHECKER.check_boundaries(root)))
 
+    def add_workspace_management(self, root):
+        crate = root / "crates/core/plugins/infrastructure/workspace-management"
+        (crate / "src").mkdir(parents=True)
+        (crate / "src/plugin.rs").write_text("", encoding="utf-8")
+        (crate / "src/lib.rs").write_text("", encoding="utf-8")
+        (crate / "Cargo.toml").write_text(
+            '[package]\nname="codeagent-plugin-workspace-management"\nversion="0.1.0"\n\n'
+            '[package.metadata.codeagent]\ndomain="infrastructure"\nplugin_id="workspace_management"\n'
+            'logical_plugins=["workspace_management"]\n', encoding="utf-8")
+        workspace = root / "Cargo.toml"
+        members = workspace.read_text(encoding="utf-8").rstrip()
+        assert members.endswith("]")
+        workspace.write_text(
+            members[:-1] + ',"crates/core/plugins/infrastructure/workspace-management"]\n',
+            encoding="utf-8",
+        )
+
+    def test_any_plugin_may_depend_on_workspace_management_for_its_service(self):
+        root = self.fixture('service = { path="../../../crates/core/contracts/service" }')
+        self.add_workspace_management(root)
+        with (root / "crates/core/plugins/context-management/consumer/Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\ncodeagent-plugin-workspace-management = { path="../../infrastructure/workspace-management" }\n')
+        self.assertEqual(CHECKER.check_boundaries(root), [])
+
+    def test_workspace_management_exception_is_limited_to_its_own_crate(self):
+        root = self.fixture('service = { path="../../../crates/core/contracts/service" }')
+        self.add_workspace_management(root)
+        with (root / "crates/core/plugins/context-management/consumer/Cargo.toml").open("a", encoding="utf-8") as output:
+            output.write('\ncodeagent-plugin-workspace-management = { path="../../model-management/provider" }\n')
+        self.assertTrue(any("consumer" in item and "production dependency codeagent-plugin-workspace-management must use shared contracts"
+                            and "model-management/provider" in item for item in CHECKER.check_boundaries(root)))
+
+    def test_workspace_management_still_cannot_depend_on_other_plugins(self):
+        root = self.fixture('provider = { path="../../model-management/provider" }',
+                            owner="crates/core/plugins/infrastructure/workspace-management")
+        self.assertTrue(any("production dependency provider must use shared contracts"
+                            for item in CHECKER.check_boundaries(root)))
+
     def test_search_backend_abstraction_is_forbidden_in_tool_contracts(self):
         root = self.fixture('', owner="crates/core/contracts/consumer")
         (root / "crates/core/contracts/consumer/src/lib.rs").write_text(

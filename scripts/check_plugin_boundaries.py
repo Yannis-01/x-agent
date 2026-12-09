@@ -208,6 +208,7 @@ NON_PRODUCTION_SOURCE_DIRECTORIES = {"tests", "benches", "target"}
 LIFECYCLE_EXCLUDED_TARGET_KINDS = NON_PRODUCTION_TARGET_KINDS | {"example"}
 LIFECYCLE_EXCLUDED_SOURCE_DIRECTORIES = NON_PRODUCTION_SOURCE_DIRECTORIES | {"examples"}
 TOOL_RUNTIME = Path("crates/core/plugins/tools-and-extensions/tool-runtime")
+WORKSPACE_MANAGEMENT = Path("crates/core/plugins/infrastructure/workspace-management")
 
 
 def layer_of(location):
@@ -319,8 +320,15 @@ def dependency_problems(root, location, name, dependency, base):
             and name == "codeagent-plugin-task-jobs"
             and destination == Path("crates/core/plugins/task-jobs")
         )
+        # Workspace management keeps its protocol inside its own plugin crate, so any plugin may
+        # depend on it to call the Workspace service.
+        workspace_management_dependency = (name == "codeagent-plugin-workspace-management"
+                                           and destination == WORKSPACE_MANAGEMENT)
         allowed_plugin_dependency = (
-            allowed_plugin_dependency or tool_suite_dependency or task_notification_dependency
+            allowed_plugin_dependency
+            or tool_suite_dependency
+            or task_notification_dependency
+            or workspace_management_dependency
         )
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
