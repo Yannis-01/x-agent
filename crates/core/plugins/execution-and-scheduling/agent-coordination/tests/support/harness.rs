@@ -136,7 +136,7 @@ impl Harness {
             catalog: catalog.clone(),
             tasks,
             fork: FakeSessionFork::new(),
-            definition: DefinitionLayer::new(catalog),
+            definition: DefinitionLayer::new(catalog, None),
             gate: Arc::clone(&gate),
             dispatch: DispatchLayer::new(gate, gates, background_enabled),
             execution: SyncExecution::new(

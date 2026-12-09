@@ -19,6 +19,7 @@ core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
 fs-contracts = { workspace = true }
+model-selection-contracts = { workspace = true }
 permission-contracts = { workspace = true }
 storage-contracts = { workspace = true }
 subagent-management-contracts = { workspace = true }
@@ -32,5 +33,6 @@ uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
 futures-util = "0.3"
+model-access-contracts = { workspace = true }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "test-util"] }

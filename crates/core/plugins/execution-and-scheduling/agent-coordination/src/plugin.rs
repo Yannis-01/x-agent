@@ -50,6 +50,7 @@ use context_management_contracts::session::service::{
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
 use fs_contracts::FileSystemService;
+use model_selection_contracts::services::ModelSelector;
 use permission_contracts::{
     PendingPermissionAsksService, SessionPermissionModeQueryService,
     SessionPermissionModeSwitchService,
@@ -128,6 +129,7 @@ impl Plugin for AgentCoordinationPlugin {
             .optional::<SessionPermissionModeQueryService>()
             .optional::<PendingPermissionAsksService>()
             .optional::<FeatureFlagSdk>()
+            .optional::<ModelSelector>()
     }
 
     /// 装配：发布服务槽、注册四个工具与团队名册静态段，并登记一个有序 defer。
@@ -156,6 +158,8 @@ impl Plugin for AgentCoordinationPlugin {
         let _permission_query = optional::<SessionPermissionModeQueryService>(&context);
         let _pending_asks = optional::<PendingPermissionAsksService>(&context);
         let feature_flags = optional::<FeatureFlagSdk>(&context);
+        // 选模服务只在定义里出现角色别名时消费；缺席时别名按不可解析失败。
+        let model_selection = optional::<ModelSelector>(&context);
 
         // 2. 一次代次的取消令牌：团队三层、成员台账与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
@@ -175,7 +179,10 @@ impl Plugin for AgentCoordinationPlugin {
         // 协调器与恢复层读的也是它。
         let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(gate.clone()));
         let subagent: Arc<dyn Subagent> = Arc::new(SubagentCoordinator::new(SubagentPorts {
-            definition: Arc::new(DefinitionLayer::new(catalog.as_ref().clone())),
+            definition: Arc::new(DefinitionLayer::new(
+                catalog.as_ref().clone(),
+                model_selection,
+            )),
             dispatch: Arc::new(dispatch),
             sync: Arc::new(SyncExecution::new(
                 agent_runtime.clone(),
