@@ -50,12 +50,15 @@ use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBac
 use codeagent_plugin_session_management::plugin::codeagent::session::{
     SessionDirectoryLookup, SessionPlugin,
 };
+use codeagent_plugin_session_management::plugin::codeagent::session_archive::SessionArchivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_statusline::SessionStatuslinePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
@@ -79,8 +82,8 @@ use context_management_contracts::context::service::{
     ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    FileBackupService, SessionHistoryService, SessionMetaService, SessionMetaTitleService,
-    SessionRevertService, SessionService,
+    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaService,
+    SessionMetaTagService, SessionMetaTitleService, SessionRevertService, SessionService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactService,
@@ -540,6 +543,16 @@ pub(super) async fn mount_context(
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
         .await?;
+    // 标签插件是会话标签的唯一归属，并在 `pre/session-meta-change` 上拦截非法标签；它只依赖
+    // session-meta。
+    runtime
+        .mount_service::<_, SessionMetaTagService>(SessionMetaTagPlugin, ())
+        .await?;
+    // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
+    // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
+    runtime
+        .mount_service::<_, SessionArchiveService>(SessionArchivePlugin, ())
+        .await?;
     // 导出插件把 v2 导出端点注册到当前运行代次：只经 transcript 读取，经会话与元数据服务解析
     // 输出目录与标题；它不发布服务，随插件代次注册和撤销。
     let session_export = runtime
@@ -605,6 +618,28 @@ pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> 
     runtime
         .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
         .await?;
+    Ok(())
+}
+
+/// 挂载状态栏插件：它注册 `POST /api/v2/session/{session_id}/statusline`，简报里的权限模式与
+/// 上下文用量取自权限插件与计量服务。
+///
+/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务
+/// 与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的最早位置。
+/// 插件不发布服务，HTTP 服务缺席时没有任何效果，因此要求它进入 active 状态。
+pub(super) async fn mount_session_statusline(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    let state = runtime
+        .mount(
+            PluginId::from("session-statusline"),
+            SessionStatuslinePlugin,
+            (),
+        )
+        .await?;
+    if state != FiberState::Active {
+        return Err(io::Error::other(format!(
+            "built-in plugin session-statusline did not become active: {state:?}"
+        )));
+    }
     Ok(())
 }
 

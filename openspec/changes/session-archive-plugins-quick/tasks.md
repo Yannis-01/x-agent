@@ -8,5 +8,5 @@
 - [x] 1.6 Implement session-archive：归档通道、删除编排与删除报告、`DELETE` 端点迁入、`time.archived` 投影、标题生成等待、过期清理函数与阻塞点 TODO
 - [x] 1.7 Write tests for session-statusline：路由注册（T25）、错误映射（T26）、简报取数（T27）
 - [x] 1.8 Implement session-statusline：v2 端点、简报组装与请求体回退、未配置命令时的响应与阻塞点 TODO
-- [ ] 1.9 Write tests for bootstrap：挂载三个组件后的真实回环 HTTP 黑盒（Test Design T18～T20）
-- [ ] 1.10 Implement bootstrap 装配并完成验证：挂载顺序按 D9；fmt、check、test、clippy 全部通过
+- [x] 1.9 Write tests for bootstrap：挂载三个组件后的真实回环 HTTP 黑盒（Test Design T18～T20）
+- [x] 1.10 Implement bootstrap 装配并完成验证：挂载顺序按 D9；fmt、check、test、clippy 全部通过
