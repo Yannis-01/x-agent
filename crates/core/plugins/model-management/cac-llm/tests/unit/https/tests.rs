@@ -1018,6 +1018,48 @@ fn retry_after_accepts_delay_seconds_and_http_dates() {
 fn http_failure_normalization_preserves_status_and_only_recognized_details() {
     for (status, raw, code, suggested) in [
         (
+            StatusCode::PAYMENT_REQUIRED,
+            b"".as_slice(),
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"type":"insufficient_quota","code":"billing_limit_reached"}}"#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"code":42,"message":"Account credits exhausted"}"#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            br#"{"error":{"message":"You exceeded your current quota"}} "#,
+            "quota_exhausted",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"message":"Request rate limit reached"}}"#,
+            "rate_limited",
+            429,
+        ),
+        (
+            StatusCode::TOO_MANY_REQUESTS,
+            br#"{"error":{"type":"permission_error","message":"Account credits exhausted"}}"#,
+            "permission_denied",
+            403,
+        ),
+        (
+            StatusCode::FORBIDDEN,
+            br#"{"error":{"code":"insufficient_quota"}}"#,
+            "permission_denied",
+            403,
+        ),
+        (
             StatusCode::PAYLOAD_TOO_LARGE,
             br#"{"error":{"code":"context_length_exceeded"}}"#.as_slice(),
             "context_window_exceeded",

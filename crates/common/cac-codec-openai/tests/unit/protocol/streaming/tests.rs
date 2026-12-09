@@ -28,6 +28,26 @@ fn test_context() -> CallContext {
 }
 
 #[tokio::test]
+async fn recognizes_quota_in_chat_error_frames_and_json_replies() {
+    for payload in [
+        "event: error\ndata: {\"type\":\"insufficient_quota\",\"code\":128}\n\n",
+        "data: {\"error\":{\"message\":\"Account credits exhausted\"}}\n\n",
+    ] {
+        let body = Full::new(Bytes::from_static(payload.as_bytes()));
+        let output: Vec<_> = chunks(body, &[], test_context(), UsageMode::Strict)
+            .collect()
+            .await;
+        assert!(matches!(
+            output.as_slice(),
+            [ModelChunk::Finish(Err(error))] if error.public_code() == "quota_exhausted"
+        ));
+    }
+    let error =
+        super::super::decode(br#"{"error":{"type":"insufficient_quota"}}"#, &[]).unwrap_err();
+    assert_eq!(error.public_code(), "quota_exhausted");
+}
+
+#[tokio::test]
 async fn yields_visible_deltas_then_one_terminal_reply_with_usage() {
     let body = Bytes::from_static(
         concat!(

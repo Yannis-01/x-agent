@@ -1,7 +1,7 @@
 //! OpenAI Responses 的单次请求编码和流式/普通响应归一。
 
 use model_inference_support::{
-    WireFrames, WireModelControls, embedded_failure, protocol_failure, tools::WireCall,
+    UpstreamError, WireFrames, WireModelControls, protocol_failure, tools::WireCall,
 };
 mod codec;
 use bytes::Bytes;
@@ -180,17 +180,6 @@ struct IncompleteDetails {
 }
 
 #[derive(Deserialize)]
-struct UpstreamError {
-    code: Option<String>,
-}
-
-impl UpstreamError {
-    fn failure(&self) -> ModelFailure {
-        embedded_failure(self.code.as_deref())
-    }
-}
-
-#[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum OutputItem {
     Message {
@@ -302,7 +291,11 @@ enum Event {
     #[serde(rename = "response.failed")]
     Failed { response: Response },
     #[serde(rename = "error")]
-    Error { code: Option<String> },
+    Error {
+        error: Option<UpstreamError>,
+        #[serde(flatten)]
+        fields: UpstreamError,
+    },
     #[serde(other)]
     Other,
 }
@@ -493,10 +486,10 @@ impl Assembly {
                 }
             }
             ResponseStatus::Failed | ResponseStatus::Completed | ResponseStatus::Incomplete => {
-                let failure = response
-                    .error
-                    .as_ref()
-                    .map_or_else(|| embedded_failure(None), UpstreamError::failure);
+                let failure = response.error.as_ref().map_or_else(
+                    || UpstreamError::default().embedded_failure(),
+                    UpstreamError::embedded_failure,
+                );
                 return Err(failure.with_usage(usage));
             }
             ResponseStatus::Cancelled => {
@@ -631,7 +624,7 @@ fn decode(body: &[u8], enabled_tools: &[TextOperation]) -> Result<ModelReply, Mo
         .map_err(|_| protocol_failure(ErrorCategory::Validation))?
     {
         Outcome::Response(response) => response,
-        Outcome::Error { error } => return Err(error.failure()),
+        Outcome::Error { error } => return Err(error.embedded_failure()),
     };
     Assembly::default()
         .terminal(response, enabled_tools)
@@ -654,14 +647,13 @@ fn decode_frames<'a>(
                 let event = frames.next().await.transpose().and_then(|frame| {
                     frame
                         .map(|frame| {
-                            let event: Event = serde_json::from_slice(&frame.data)
-                                .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
-                            if frame.event.as_deref() == Some("error")
-                                && !matches!(event, Event::Error { .. })
-                            {
-                                return Err(protocol_failure(ErrorCategory::Validation));
+                            if frame.event.as_deref() == Some("error") {
+                                let error =
+                                    UpstreamError::from_body(&frame.data).unwrap_or_default();
+                                return Err(error.embedded_failure());
                             }
-                            Ok(event)
+                            serde_json::from_slice(&frame.data)
+                                .map_err(|_| protocol_failure(ErrorCategory::Validation))
                         })
                         .transpose()
                 });
@@ -684,7 +676,9 @@ fn decode_frames<'a>(
                     Ok(Some(
                         Event::Completed { .. } | Event::Incomplete { .. } | Event::Failed { .. },
                     )) => Err(protocol_failure(ErrorCategory::Validation)),
-                    Ok(Some(Event::Error { code })) => Err(embedded_failure(code.as_deref())),
+                    Ok(Some(Event::Error { error, fields })) => {
+                        Err(error.unwrap_or(fields).embedded_failure())
+                    }
                     Ok(Some(event)) => match assembly.accept(event) {
                         Ok(chunks) if chunks.is_empty() => continue,
                         Ok(chunks) => return Some((chunks, Some((frames, assembly)))),
