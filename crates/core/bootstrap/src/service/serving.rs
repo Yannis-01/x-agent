@@ -353,7 +353,11 @@ impl LocalService {
                 return Err(error);
             }
         };
+        let resolver_catalog = catalog.clone();
         let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
+            .with_model_resolver(Arc::new(move |scope, model| {
+                codeagent_plugin_cac_llm::resolve_model_reference(&resolver_catalog, scope, model)
+            }))
             .with_transcript_models(transcript_models);
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();

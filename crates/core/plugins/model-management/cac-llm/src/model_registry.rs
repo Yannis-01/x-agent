@@ -1185,8 +1185,10 @@ impl ModelRuntimeBackend for ModelRegistry {
         let providers = registry.effective_providers(Some(scope));
         drop(registry);
         if let Some(default) = &configured_default
-            && providers
-                .get(default.provider_id.as_deref()?)
+            && default
+                .provider_id
+                .as_deref()
+                .and_then(|provider_id| providers.get(provider_id))
                 .and_then(|provider| provider.routes.get(&default.model_id))
                 .is_some_and(AdapterRoute::is_active)
         {
