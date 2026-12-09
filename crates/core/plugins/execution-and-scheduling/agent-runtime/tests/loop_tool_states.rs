@@ -19,11 +19,11 @@ use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
 use core_contracts::CancellationToken;
 use futures_util::StreamExt;
-use loop_services::{loop_context, prepared, publish_model, publish_sessions, reply, TestModel};
+use loop_services::{TestModel, loop_context, prepared, publish_model, publish_sessions, reply};
 use model_access_contracts::inference::{BlockHeader, Chunk, ContentBlock, LlmRuntimeApi};
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
 };
 use tool_services::FakeToolRuntime;
 
@@ -132,8 +132,8 @@ struct SeenToolCalls {
 fn result_name(result: &ToolResult) -> &'static str {
     match result {
         ToolResult::Completed(_) => "Completed",
-        ToolResult::Failed(_) => "Failed",
-        ToolResult::Rejected(_) => "Rejected",
+        ToolResult::Failed { .. } => "Failed",
+        ToolResult::Rejected { .. } => "Rejected",
         ToolResult::Cancelled => "Cancelled",
         ToolResult::Skipped => "Skipped",
         ToolResult::OutcomeUnknown => "OutcomeUnknown",
@@ -146,23 +146,25 @@ fn listen_tool_states(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Se
     {
         let sink = Arc::clone(&seen);
         ctx.on(Listener::<ToolCallStartedEvent>::sync(move |_, payload| {
-            sink.lock().unwrap().started.push(payload.properties.call_id);
+            sink.lock()
+                .unwrap()
+                .started
+                .push(payload.properties.call_id);
             Ok(())
         }))
         .unwrap();
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on(Listener::<ToolCallCompletedEvent>::sync(move |_, payload| {
-            sink.lock()
-                .unwrap()
-                .completed
-                .push((
+        ctx.on(Listener::<ToolCallCompletedEvent>::sync(
+            move |_, payload| {
+                sink.lock().unwrap().completed.push((
                     payload.properties.call_id,
                     result_name(&payload.properties.result),
                 ));
-            Ok(())
-        }))
+                Ok(())
+            },
+        ))
         .unwrap();
     }
     seen

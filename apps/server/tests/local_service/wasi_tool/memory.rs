@@ -1,7 +1,7 @@
 //! 签名动态记忆组件只能重排可信检索已经筛出的引用。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_extension_management::{
     HostCompatibility, PluginInstallationStore, PluginPackagePin,
 };

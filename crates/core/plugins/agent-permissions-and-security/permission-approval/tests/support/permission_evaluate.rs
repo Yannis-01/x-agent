@@ -186,7 +186,9 @@ impl ManageSessionPermissionMode for TestSessionPermissionMode {
     ) -> PermissionFuture<'_, SessionSnapshot> {
         Box::pin(async move {
             self.0
-                .call_async(|s, _| async move { s.restore_session_permission_mode(session_id).await })
+                .call_async(
+                    |s, _| async move { s.restore_session_permission_mode(session_id).await },
+                )
                 .await
                 .map_err(session_error)?
         })

@@ -6,15 +6,15 @@ mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    LlmBlockContent, LlmBlockReceivedEvent, LlmChunkField, LlmChunkReceivedEvent, LlmReplyCompletedEvent,
-    LlmReplyOutcome, LlmReplyStartedEvent,
+    LlmBlockContent, LlmBlockReceivedEvent, LlmChunkField, LlmChunkReceivedEvent,
+    LlmReplyCompletedEvent, LlmReplyOutcome, LlmReplyStartedEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use cordis_plugin_sdk::{InjectSpec, Listener, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::StreamExt;
-use loop_services::{loop_context, prepared, publish_model, tool_block, TestModel};
+use loop_services::{TestModel, loop_context, prepared, publish_model, tool_block};
 use model_access_contracts::inference::{
     AdapterCall, Chunk, ContentBlock, LlmRuntimeApi, PrepareCallOptions, ReasoningDelta,
     ToolCallDelta,
@@ -157,37 +157,43 @@ fn listen(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Seen>> {
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on(Listener::<LlmReplyCompletedEvent>::sync(move |_, payload| {
-            sink.lock().unwrap().completed.push((
-                payload.properties.message_id,
-                outcome_name(&payload.properties.outcome),
-                outcome_detail(&payload.properties.outcome),
-            ));
-            Ok(())
-        }))
+        ctx.on(Listener::<LlmReplyCompletedEvent>::sync(
+            move |_, payload| {
+                sink.lock().unwrap().completed.push((
+                    payload.properties.message_id,
+                    outcome_name(&payload.properties.outcome),
+                    outcome_detail(&payload.properties.outcome),
+                ));
+                Ok(())
+            },
+        ))
         .unwrap();
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, payload| {
-            sink.lock().unwrap().blocks.push((
-                payload.properties.block.message_id,
-                payload.properties.block.part_id,
-                block_kind(&payload.properties.block.content),
-            ));
-            Ok(())
-        }))
+        ctx.on(Listener::<LlmBlockReceivedEvent>::sync(
+            move |_, payload| {
+                sink.lock().unwrap().blocks.push((
+                    payload.properties.block.message_id,
+                    payload.properties.block.part_id,
+                    block_kind(&payload.properties.block.content),
+                ));
+                Ok(())
+            },
+        ))
         .unwrap();
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on(Listener::<LlmChunkReceivedEvent>::sync(move |_, payload| {
-            sink.lock()
-                .unwrap()
-                .chunks
-                .push((payload.properties.part_id, payload.properties.field));
-            Ok(())
-        }))
+        ctx.on(Listener::<LlmChunkReceivedEvent>::sync(
+            move |_, payload| {
+                sink.lock()
+                    .unwrap()
+                    .chunks
+                    .push((payload.properties.part_id, payload.properties.field));
+                Ok(())
+            },
+        ))
         .unwrap();
     }
     seen
@@ -197,12 +203,14 @@ fn listen(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Seen>> {
 fn listen_tool_call_ids(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let call_ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let sink = Arc::clone(&call_ids);
-    ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, payload| {
-        if let LlmBlockContent::Tool { call_id, .. } = payload.properties.block.content {
-            sink.lock().unwrap().push(call_id);
-        }
-        Ok(())
-    }))
+    ctx.on(Listener::<LlmBlockReceivedEvent>::sync(
+        move |_, payload| {
+            if let LlmBlockContent::Tool { call_id, .. } = payload.properties.block.content {
+                sink.lock().unwrap().push(call_id);
+            }
+            Ok(())
+        },
+    ))
     .unwrap();
     call_ids
 }
@@ -514,43 +522,49 @@ fn failing_listeners(ctx: &cordis_plugin_sdk::PluginRunContext) -> Arc<Mutex<See
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on(Listener::<LlmReplyCompletedEvent>::sync(move |_, payload| {
-            sink.lock().unwrap().completed.push((
-                payload.properties.message_id,
-                outcome_name(&payload.properties.outcome),
-                String::new(),
-            ));
-            Err(cordis_plugin_sdk::CallbackError::new(
-                "completed listener failed",
-            ))
-        }))
+        ctx.on(Listener::<LlmReplyCompletedEvent>::sync(
+            move |_, payload| {
+                sink.lock().unwrap().completed.push((
+                    payload.properties.message_id,
+                    outcome_name(&payload.properties.outcome),
+                    String::new(),
+                ));
+                Err(cordis_plugin_sdk::CallbackError::new(
+                    "completed listener failed",
+                ))
+            },
+        ))
         .unwrap();
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, payload| {
-            sink.lock().unwrap().blocks.push((
-                String::new(),
-                payload.properties.block.part_id,
-                block_kind(&payload.properties.block.content),
-            ));
-            Err(cordis_plugin_sdk::CallbackError::new(
-                "block listener failed",
-            ))
-        }))
+        ctx.on(Listener::<LlmBlockReceivedEvent>::sync(
+            move |_, payload| {
+                sink.lock().unwrap().blocks.push((
+                    String::new(),
+                    payload.properties.block.part_id,
+                    block_kind(&payload.properties.block.content),
+                ));
+                Err(cordis_plugin_sdk::CallbackError::new(
+                    "block listener failed",
+                ))
+            },
+        ))
         .unwrap();
     }
     {
         let sink = Arc::clone(&seen);
-        ctx.on(Listener::<LlmChunkReceivedEvent>::sync(move |_, payload| {
-            sink.lock()
-                .unwrap()
-                .chunks
-                .push((payload.properties.part_id, payload.properties.field));
-            Err(cordis_plugin_sdk::CallbackError::new(
-                "chunk listener failed",
-            ))
-        }))
+        ctx.on(Listener::<LlmChunkReceivedEvent>::sync(
+            move |_, payload| {
+                sink.lock()
+                    .unwrap()
+                    .chunks
+                    .push((payload.properties.part_id, payload.properties.field));
+                Err(cordis_plugin_sdk::CallbackError::new(
+                    "chunk listener failed",
+                ))
+            },
+        ))
         .unwrap();
     }
     seen

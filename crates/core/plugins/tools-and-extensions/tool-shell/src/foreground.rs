@@ -3,7 +3,9 @@ use cordis_plugin_sdk::GenerationCancellation;
 use core_contracts::CancellationToken;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use shell_contracts::{ShellError, ShellExecutor, ShellExecutorService, ShellKind, ShellRequest};
+use shell_contracts::{
+    ShellError, ShellExecutor, ShellExecutorService, ShellKind, ShellProcess, ShellRequest,
+};
 use std::{
     num::NonZeroUsize,
     path::PathBuf,
@@ -74,6 +76,8 @@ struct Input {
     command: String,
     timeout: Option<Value>,
     description: Option<String>,
+    #[serde(default, rename = "run_in_background")]
+    run_in_background: bool,
     #[serde(rename = "dangerouslyDisableSandbox")]
     disable_sandbox: Option<bool>,
 }
@@ -83,7 +87,13 @@ fn invalid(kind: ShellKind, detail: impl Into<String>) -> ToolRuntimeError {
         detail: detail.into(),
     }
 }
-fn parse(kind: ShellKind, value: &Value) -> Result<Input, ToolRuntimeError> {
+/// `background_available` 是装配事实：没有注册表时该参数在输入校验阶段
+/// 被拒绝，不会到达策略与执行器。
+fn parse(
+    kind: ShellKind,
+    background_available: bool,
+    value: &Value,
+) -> Result<Input, ToolRuntimeError> {
     for field in ["timeout", "description", "dangerouslyDisableSandbox"] {
         if value.get(field).is_some_and(Value::is_null) {
             return Err(invalid(
@@ -122,10 +132,26 @@ fn parse(kind: ShellKind, value: &Value) -> Result<Input, ToolRuntimeError> {
             ),
         ));
     }
+    if input.run_in_background && kind != ShellKind::Bash {
+        return Err(invalid(
+            kind,
+            "run_in_background is only available for Bash",
+        ));
+    }
+    if input.run_in_background && !background_available {
+        return Err(invalid(
+            kind,
+            "run_in_background is unavailable: no task registry is mounted",
+        ));
+    }
     Ok(input)
 }
-pub(crate) fn prepare(kind: ShellKind, value: Value) -> Result<Value, ToolRuntimeError> {
-    let input = parse(kind, &value)?;
+pub(crate) fn prepare(
+    kind: ShellKind,
+    background_available: bool,
+    value: Value,
+) -> Result<Value, ToolRuntimeError> {
+    let input = parse(kind, background_available, &value)?;
     let (default_timeout, max_timeout) = timeout_limits(kind);
     // Invalid numeric timeout values mean unspecified, as in the command spec.
     // Type/shape errors are still rejected and the normalized value is frozen.
@@ -147,6 +173,7 @@ pub(crate) fn prepare(kind: ShellKind, value: Value) -> Result<Value, ToolRuntim
         .unwrap_or(default_timeout);
     let mut prepared =
         json!({"command":input.command,"timeout":timeout,"dangerouslyDisableSandbox":false});
+    prepared["run_in_background"] = json!(input.run_in_background);
     if let Some(description) = input.description {
         prepared["description"] = json!(description);
     }
@@ -156,35 +183,60 @@ pub(crate) fn definition(
     declaration: (ShellKind, &'static str),
     options: Arc<ShellForegroundOptions>,
     shell: Arc<ShellExecutorService>,
+    jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     generation: GenerationCancellation,
     capabilities: Vec<ToolCapability>,
     rewrite: tool_execution_contracts::ToolInputRewriteRegistration,
 ) -> Result<ToolDefinition, ToolRuntimeError> {
     let (kind, description) = declaration;
+    let background_available = jobs.is_some();
     let definition = ToolDefinition::new(
         ToolName::new(tool_name(kind))?,
         description,
         json!({"type":"object","additionalProperties":false,"required":["command"],"properties":{
             "command":{"type":"string","minLength":1,"maxLength":10000},
-            "timeout":{"type":"number"},"description":{"type":"string"},"dangerouslyDisableSandbox":{"type":"boolean"}
+            "timeout":{"type":"number"},"description":{"type":"string"},"dangerouslyDisableSandbox":{"type":"boolean"},
+            "run_in_background":{"type":"boolean"}
         }}),
         capabilities,
         None,
         Arc::new(move |execution| {
-            let (options, shell, generation) = (options.clone(), shell.clone(), generation.clone());
-            Box::pin(async move { execute(kind, &options, &shell, &generation, execution).await })
+            let (options, shell, jobs, generation) = (
+                options.clone(),
+                shell.clone(),
+                jobs.clone(),
+                generation.clone(),
+            );
+            Box::pin(async move {
+                execute(
+                    kind,
+                    &options,
+                    &shell,
+                    jobs.as_ref(),
+                    &generation,
+                    execution,
+                )
+                .await
+            })
         }),
         Arc::new(move |raw| describe_output(kind, raw)),
     )?;
     Ok(definition
         .with_required_rewrites(vec![rewrite])
-        .with_validate_input(Arc::new(move |value| parse(kind, value).map(|_| ()))))
+        .with_validate_input(Arc::new(move |value| {
+            parse(kind, background_available, value).map(|_| ())
+        })))
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Output {
     #[serde(default, skip_serializing_if = "is_false")]
     preflight_unavailable: bool,
+    /// 后台启动成功后的任务编号；前台结果没有这个字段。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    task_id: Option<String>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    background: bool,
     exit_code: Option<i32>,
     signal: Option<String>,
     stdout: String,
@@ -225,6 +277,18 @@ fn shell_error(error: ShellError) -> ToolRuntimeError {
         },
     }
 }
+
+fn jobs_error(error: task_jobs_contracts::JobsError) -> ToolRuntimeError {
+    match error {
+        task_jobs_contracts::JobsError::InvalidSpec => ToolRuntimeError::InvalidInput {
+            name: ToolName::new("Bash").expect("constant tool name"),
+            detail: "background task spec is invalid".into(),
+        },
+        error => ToolRuntimeError::Execution {
+            detail: error.to_string(),
+        },
+    }
+}
 fn stopped(
     execution: &ToolExecution,
     generation: &GenerationCancellation,
@@ -249,12 +313,16 @@ async fn execute(
     kind: ShellKind,
     options: &ShellForegroundOptions,
     shell: &ShellExecutorService,
+    jobs: Option<&Arc<dyn task_jobs_contracts::TaskJobs>>,
     generation: &GenerationCancellation,
     execution: ToolExecution,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
-    let input = parse(kind, execution.prepared().effective_arguments())?;
+    let input = parse(kind, true, execution.prepared().effective_arguments())?;
     if let Some(error) = stopped(&execution, generation) {
         return Err(error);
+    }
+    if input.run_in_background {
+        return start_background(kind, options, shell, jobs, input.command, &execution).await;
     }
     let timeout = input
         .timeout
@@ -270,6 +338,7 @@ async fn execute(
         env: options.env.clone(),
         timeout: Some(Duration::from_millis(timeout)),
         output_limit_bytes: options.output_limit_bytes.get(),
+        output_file: None,
         cancellation: stop.clone(),
     });
     tokio::pin!(result);
@@ -279,7 +348,7 @@ async fn execute(
         returned=&mut result=>match returned {
             Ok(outcome) => outcome,
             Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
-                preflight_unavailable: true, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None,
+                preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None,
             }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
             Err(error) => return Err(shell_error(error)),
         },
@@ -295,6 +364,8 @@ async fn execute(
     };
     let output = Output {
         preflight_unavailable: false,
+        task_id: None,
+        background: false,
         exit_code: outcome.exit_code,
         signal: outcome.signal,
         stdout: outcome.stdout,
@@ -311,11 +382,164 @@ async fn execute(
     })?;
     Ok(ToolBodyOutput::Produced(ToolRawOutput::new(raw)))
 }
+/// 显式后台：准入在启动之前完成；登记失败则进程不会启动。
+async fn start_background(
+    kind: ShellKind,
+    options: &ShellForegroundOptions,
+    shell: &ShellExecutorService,
+    jobs: Option<&Arc<dyn task_jobs_contracts::TaskJobs>>,
+    command: String,
+    execution: &ToolExecution,
+) -> Result<ToolBodyOutput, ToolRuntimeError> {
+    let jobs = jobs.ok_or_else(|| {
+        invalid(
+            kind,
+            "run_in_background is unavailable: no task registry is mounted",
+        )
+    })?;
+    let request = execution.prepared().context().request();
+    let owner = request
+        .session_id
+        .clone()
+        .ok_or(ToolRuntimeError::Unavailable)?;
+    let launcher = shell.clone();
+    let base = ShellRequest {
+        kind,
+        script: command.clone(),
+        cwd: options.cwd.clone(),
+        env: options.env.clone(),
+        // A background process has no foreground deadline; the registry owns it.
+        timeout: None,
+        output_limit_bytes: options.output_limit_bytes.get(),
+        output_file: None,
+        cancellation: core_contracts::CancellationToken::new(),
+    };
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel::<Result<(), String>>();
+    let launch_result = jobs.start(
+        task_jobs_contracts::JobSpec {
+            kind: task_jobs_contracts::JobKind::Process,
+            label: command,
+            owner,
+            parent_session_id: None,
+            owning_turn: request.turn_id.clone(),
+            tool_call: Some(task_jobs_contracts::ToolCallRef {
+                tool_use_id: execution.prepared().call().call_id.to_string(),
+                task_type: None,
+                agent_type: None,
+                workflow_name: None,
+                prompt: None,
+                run_id: None,
+            }),
+            termination: task_jobs_contracts::Termination::ProcessTree,
+            cancel: None,
+            output: task_jobs_contracts::OutputMode::Redirect,
+            output_limit: None,
+            liveness: task_jobs_contracts::Liveness::ActivityObserved,
+        },
+        Box::new(move |launch| {
+            // The registry created the output file; the child writes into it
+            // directly so an unbounded producer never grows parent memory.
+            let request = ShellRequest {
+                output_file: launch.output_path.clone(),
+                cancellation: launch.cancellation.clone(),
+                ..base
+            };
+            let launcher = launcher.clone();
+            let registration = launch.process.clone();
+            tokio::spawn(async move {
+                let result = match launcher.start(request).await {
+                    Ok(process) => {
+                        registration.register(Arc::new(ShellJobProcess(process)));
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                };
+                let _ = started_tx.send(result);
+            });
+            Ok(())
+        }),
+    );
+    let id = match launch_result {
+        Ok(id) => id,
+        Err(error) => return Err(jobs_error(error)),
+    };
+    // 启动失败则回滚登记：进程未启动，记录不应留在注册表。
+    match started_rx.await {
+        Ok(Ok(())) => {}
+        _ => {
+            jobs.finish(&id, task_jobs_contracts::Terminal::Failed, None);
+            return Err(ToolRuntimeError::Execution {
+                detail: "background process failed to start".into(),
+            });
+        }
+    }
+    let raw = serde_json::to_value(Output {
+        preflight_unavailable: false,
+        task_id: Some(id.to_string()),
+        background: true,
+        exit_code: None,
+        signal: None,
+        stdout: String::new(),
+        stderr: String::new(),
+        truncated: false,
+        timed_out: false,
+        cancelled: false,
+        command_name: None,
+    })
+    .map_err(|error| ToolRuntimeError::Execution {
+        detail: error.to_string(),
+    })?;
+    Ok(ToolBodyOutput::Produced(ToolRawOutput::new(raw)))
+}
+
+/// 把 shell 进程句柄适配到注册表的进程端口。
+struct ShellJobProcess(Box<dyn ShellProcess>);
+
+impl task_jobs_contracts::ProcessRange for ShellJobProcess {
+    fn wait(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<Option<i32>>> {
+        Box::pin(async move {
+            self.0
+                .wait()
+                .await
+                .map(|outcome| outcome.exit_code)
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        })
+    }
+    fn terminate(&self) -> futures_util::future::BoxFuture<'_, std::io::Result<()>> {
+        Box::pin(async move {
+            self.0
+                .terminate()
+                .await
+                .map_err(|error| std::io::Error::other(error.to_string()))
+        })
+    }
+}
+
 fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, ToolRuntimeError> {
     let output: Output =
         serde_json::from_value(raw.value().clone()).map_err(|_| ToolRuntimeError::Execution {
             detail: format!("invalid raw {} output", tool_name(kind)),
         })?;
+    if output.background {
+        let Some(task_id) = output.task_id.as_deref() else {
+            return Err(ToolRuntimeError::Execution {
+                detail: "background output is missing its task id".into(),
+            });
+        };
+        return Ok(ToolResult {
+            content: format!("Command running in background with task ID {task_id}."),
+            structured: Some(json!({
+                "status": "background",
+                "task_id": task_id,
+                "background": true,
+                "exit_code": null,
+                "stdout": "",
+                "stderr": "",
+            })),
+            truncated: false,
+            is_error: false,
+        });
+    }
     if output.preflight_unavailable {
         if kind != ShellKind::PowerShell
             || output.exit_code.is_some()
@@ -341,17 +565,19 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
             is_error: false,
         });
     }
-    let no_matches = kind == ShellKind::Bash
+    // 命令自身的退出码语义：这些命令的 exit 1 表示“无匹配 / 条件为假 / 有差异 /
+    // 部分成功”，不是执行失败。对齐 cli 仓的 commandSemantics 规则。
+    let exit_one_is_not_error = kind == ShellKind::Bash
         && !output.timed_out
         && !output.cancelled
         && output.signal.is_none()
         && matches!(
             output.command_name.as_deref(),
-            Some("grep" | "rg" | "findstr")
+            Some("grep" | "rg" | "findstr" | "find" | "diff" | "test" | "[")
         )
         && output.exit_code == Some(1);
     let success = output.exit_code == Some(0)
-        || no_matches
+        || exit_one_is_not_error
         || kind == ShellKind::Bash
             && output.command_name.as_deref() == Some("robocopy")
             && output.exit_code.is_some_and(|code| (0..8).contains(&code));
@@ -365,8 +591,13 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
         content.push_str(&output.stderr);
     }
     if content.is_empty() {
-        content = if no_matches {
-            "No matches found"
+        content = if exit_one_is_not_error {
+            match output.command_name.as_deref() {
+                Some("find") => "Some directories were inaccessible",
+                Some("diff") => "Files differ",
+                Some("test" | "[") => "Condition is false",
+                _ => "No matches found",
+            }
         } else {
             "No output"
         }

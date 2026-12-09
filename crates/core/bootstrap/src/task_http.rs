@@ -1,10 +1,16 @@
 //! 运行时任务与子代理恢复的对内接口。
 //!
 //! 契约见 `core-openapi` 的 `v2/task`。`task.cancel` 按编号形态分流：会话请求
-//! 编号中止会话，其余编号查任务注册表后终止。
+//! 编号中止会话，其余编号查任务注册表后终止。子代理恢复的两个接口由
+//! `AgentCoordinationService` 提供数据：任务注册表只管后台任务，不承载子代理身份。
 
 use crate::models::{RequestIdentity, ServerState};
 use crate::service::LocalAccess;
+use agent_coordination_contracts::AgentCoordinationService;
+use agent_coordination_contracts::subagent::{
+    RecoveryCandidate as DomainCandidate, RecoveryCandidateErrorType as DomainErrorType,
+    RecoveryCandidateStatus as DomainStatus,
+};
 use axum::{
     Extension, Json, Router,
     body::Body,
@@ -25,7 +31,6 @@ use core_wire::responses::session::{
 };
 use core_wire::responses::task::{TaskResource, TaskResourceStatus};
 use identity_and_credentials_contracts::TokenScope;
-use task_jobs_contracts::RecoveryErrorType;
 use task_jobs_contracts::{JobId, JobStatus, StopCause, StopResult, TaskJobs};
 
 pub(crate) const LIST_PATH: &str = "/api/v2/task";
@@ -138,7 +143,12 @@ fn resource(view: task_jobs_contracts::JobView) -> TaskResource {
     }
 }
 
-/// `session.subagent_recovery_list`：扫描会话内的崩溃子代理候选。
+/// 在当前代次解析 `AgentCoordinationService`；未装配或只读模式下为 `None`。
+fn coordination(state: &ServerState) -> Option<cordis_rs::ServiceRef<AgentCoordinationService>> {
+    state.task_context()?.get::<AgentCoordinationService>().ok()
+}
+
+/// `session.subagent_recovery_list`：列出父会话下可恢复的子代理候选。
 async fn recovery_candidates(
     State(state): State<ServerState>,
     access: Option<Extension<LocalAccess>>,
@@ -155,10 +165,22 @@ async fn recovery_candidates(
     if identify(&state, &headers, access.as_ref(), TokenScope::Read).is_none() {
         return unauthorized();
     }
-    let Some(jobs) = state.task_jobs() else {
+    let Some(service) = coordination(&state) else {
         return unavailable();
     };
-    let candidates = jobs.list_recovery_candidates(&core_contracts::SessionId::new(session_id));
+    let session = core_contracts::SessionId::new(session_id);
+    let candidates = service
+        .call_async(move |service, _| async move {
+            service
+                .subagent
+                .query_recovery_candidates(&session)
+                .await
+                .map_err(|_| ())
+        })
+        .await;
+    let Ok(Ok(candidates)) = candidates else {
+        return unavailable();
+    };
     (
         [(header::CACHE_CONTROL, "no-store")],
         Json(
@@ -171,7 +193,7 @@ async fn recovery_candidates(
         .into_response()
 }
 
-/// `session.resumeSubagent`：按用户选择重建可读记录；不重跑任务。
+/// `session.resumeSubagent`：按用户选择续跑子代理。
 async fn resume_subagents(
     State(state): State<ServerState>,
     access: Option<Extension<LocalAccess>>,
@@ -185,9 +207,6 @@ async fn resume_subagents(
     };
     if identify(&state, &headers, access.as_ref(), TokenScope::Write).is_none() {
         return unauthorized();
-    }
-    let Some(jobs) = state.task_jobs() else {
-        return unavailable();
     };
     let Ok(bytes) = axum::body::to_bytes(body, 64 * 1024).await else {
         return invalid_query();
@@ -195,85 +214,104 @@ async fn resume_subagents(
     let Ok(request) = serde_json::from_slice::<SessionResumeSubagentBody>(&bytes) else {
         return invalid_query();
     };
-    let report = jobs
-        .execute_recovery(
-            &core_contracts::SessionId::new(session_id),
-            request
-                .agent_ids
-                .iter()
-                .map(task_jobs_contracts::JobId::new)
-                .collect(),
-        )
-        .unwrap_or_default();
-    let entries: Vec<RecoveryStatusEntry> = report
-        .attempts
+    let Some(service) = coordination(&state) else {
+        return unavailable();
+    };
+    let session = core_contracts::SessionId::new(session_id);
+    let ids: Vec<core_contracts::AgentId> = request
+        .agent_ids
         .iter()
-        .map(|attempt| RecoveryStatusEntry {
-            agent_id: attempt.agent_id.clone(),
-            error_type: recovery_entry_error_type(attempt.error_type),
-            recovered: attempt.recovered,
-            output_file: attempt
-                .output_file
-                .as_ref()
-                .map(|path| Some(path.to_string_lossy().into_owned())),
-            error: attempt.error.clone().map(Some),
-        })
+        .map(|id| core_contracts::AgentId::new(id.clone()))
         .collect();
+    // 恢复前先取候选：`statusPayload.resumeEntries` 需要每个子代理的失败类型，而批量恢复
+    // 的结果只带成功与否。候选与恢复在同一次服务调用里完成，避免代次切换造成两者错位。
+    let report = service
+        .call_async(move |service, _| {
+            let ids = ids.clone();
+            async move {
+                let candidates = service
+                    .subagent
+                    .query_recovery_candidates(&session)
+                    .await
+                    .map_err(|_| ())?;
+                let report = service
+                    .subagent
+                    .batch_recover(&session, &ids)
+                    .await
+                    .map_err(|_| ())?;
+                Ok::<_, ()>((candidates, report))
+            }
+        })
+        .await;
+    let Ok(Ok((candidates, report))) = report else {
+        return unavailable();
+    };
+    let error_type = |agent_id: &str| {
+        candidates
+            .iter()
+            .find(|candidate| candidate.agent_id.as_str() == agent_id)
+            .map(|candidate| match candidate.error_type {
+                DomainErrorType::RateLimit => RecoveryStatusEntryErrorType::RateLimit,
+                DomainErrorType::ApiError => RecoveryStatusEntryErrorType::ApiError,
+                DomainErrorType::NoResponseRequested => {
+                    RecoveryStatusEntryErrorType::NoResponseRequested
+                }
+            })
+            .unwrap_or(RecoveryStatusEntryErrorType::NoResponseRequested)
+    };
     let attempts: Vec<RecoveryAttemptResult> = report
         .attempts
         .iter()
         .map(|attempt| RecoveryAttemptResult {
-            agent_id: attempt.agent_id.clone(),
-            success: attempt.recovered,
-            output_file: attempt
-                .output_file
-                .as_ref()
-                .map(|path| Some(path.to_string_lossy().into_owned())),
+            agent_id: attempt.agent_id.to_string(),
+            success: attempt.success,
+            output_file: None,
             error: attempt.error.clone().map(Some),
         })
         .collect();
-    let payload = (!entries.is_empty()).then(|| RecoveryStatusPayloadValue {
+    let entries: Vec<RecoveryStatusEntry> = report
+        .attempts
+        .iter()
+        .map(|attempt| RecoveryStatusEntry {
+            agent_id: attempt.agent_id.to_string(),
+            error_type: error_type(attempt.agent_id.as_str()),
+            recovered: attempt.success,
+            output_file: None,
+            error: attempt.error.clone().map(Some),
+        })
+        .collect();
+    let payload = (!entries.is_empty()).then_some(RecoveryStatusPayloadValue {
         kind: RecoveryStatusPayloadValueKind::SubagentRecoveryNotification,
         resume_entries: entries,
     });
     Json(RecoveryPipelineResult {
         attempts,
         status_payload: payload,
-        rejected_agent_ids: report.rejected,
+        rejected_agent_ids: report
+            .rejected_agent_ids
+            .iter()
+            .map(|id| id.to_string())
+            .collect(),
     })
     .into_response()
 }
 
-fn recovery_candidate(candidate: task_jobs_contracts::RecoveryCandidate) -> RecoveryCandidate {
+fn recovery_candidate(candidate: DomainCandidate) -> RecoveryCandidate {
     RecoveryCandidate {
-        agent_id: candidate.agent_id,
-        api_error: candidate.api_error,
+        agent_id: candidate.agent_id.to_string(),
+        api_error: matches!(candidate.error_type, DomainErrorType::ApiError),
         error_type: match candidate.error_type {
-            RecoveryErrorType::RateLimit => RecoveryCandidateErrorType::RateLimit,
-            RecoveryErrorType::ApiError => RecoveryCandidateErrorType::ApiError,
-            RecoveryErrorType::ProcessCrashed => RecoveryCandidateErrorType::ProcessCrashed,
-            RecoveryErrorType::NoResponseRequested => {
-                RecoveryCandidateErrorType::NoResponseRequested
-            }
+            DomainErrorType::RateLimit => RecoveryCandidateErrorType::RateLimit,
+            DomainErrorType::ApiError => RecoveryCandidateErrorType::ApiError,
+            DomainErrorType::NoResponseRequested => RecoveryCandidateErrorType::NoResponseRequested,
         },
-        status: if candidate.recommended {
-            RecoveryCandidateStatus::RecommendedRetry
-        } else {
-            RecoveryCandidateStatus::ManualRetry
+        status: match candidate.status {
+            DomainStatus::RecommendedRetry => RecoveryCandidateStatus::RecommendedRetry,
+            DomainStatus::ManualRetry => RecoveryCandidateStatus::ManualRetry,
         },
         summary: candidate.summary,
     }
 }
-
-fn recovery_entry_error_type(error_type: RecoveryErrorType) -> RecoveryStatusEntryErrorType {
-    match error_type {
-        RecoveryErrorType::RateLimit => RecoveryStatusEntryErrorType::RateLimit,
-        RecoveryErrorType::ApiError => RecoveryStatusEntryErrorType::ApiError,
-        RecoveryErrorType::ProcessCrashed => RecoveryStatusEntryErrorType::ProcessCrashed,
-        RecoveryErrorType::NoResponseRequested => RecoveryStatusEntryErrorType::NoResponseRequested,
-    }
-}
-
 fn wire_status(status: TaskListQueryStatus) -> TaskResourceStatus {
     match status {
         TaskListQueryStatus::Pending => TaskResourceStatus::Pending,

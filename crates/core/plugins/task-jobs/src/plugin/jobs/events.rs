@@ -152,14 +152,12 @@ impl cordis_plugin_sdk::Event for TaskSubagentIdle {
 
 /// 插件配置：注册表参数、输出根目录与事件出口。
 pub struct TaskJobsPluginConfig {
+    /// 后台能力总开关。
+    pub enabled: bool,
     pub max_running_per_session: usize,
     pub output_limit: u64,
     pub termination_grace: Duration,
     pub output_root: PathBuf,
-    /// 运行归档根目录。
-    pub archive_root: PathBuf,
-    /// 恢复候选保留期。
-    pub recovery_grace_period: Duration,
     /// 事件出口；宿主把它接到事件总线，测试可以注入收集器。
     pub events: task_jobs_contracts::JobEvents,
 }
@@ -167,12 +165,11 @@ pub struct TaskJobsPluginConfig {
 impl TaskJobsPluginConfig {
     fn registry_config(&self) -> TaskJobsConfig {
         TaskJobsConfig {
+            enabled: self.enabled,
             max_running_per_session: self.max_running_per_session,
             output_limit: self.output_limit,
             termination_grace: self.termination_grace,
             output_root: self.output_root.clone(),
-            archive_root: self.archive_root.clone(),
-            recovery_grace_period: self.recovery_grace_period,
         }
     }
 }

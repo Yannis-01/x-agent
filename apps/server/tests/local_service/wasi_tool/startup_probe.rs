@@ -1,7 +1,7 @@
 //! 初始装配必须在合成调用通过后才发布完整的签名插件批次。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use core_bootstrap::WasiMemoryBinding;
 use std::path::Path;
 

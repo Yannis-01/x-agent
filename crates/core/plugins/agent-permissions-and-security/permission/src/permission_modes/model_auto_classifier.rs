@@ -60,7 +60,8 @@ impl AutoClassifier for ModelAutoClassifier {
             );
             // 提示里不放过长的入参。
             let user: String = user.chars().take(4_000).collect();
-            let reply = self.completion
+            let reply = self
+                .completion
                 .complete_text(Some(eval.session.session_id.as_str()), SYSTEM_PROMPT, &user)
                 .await?;
             // 模型没有给出明确结论时交给用户确认。

@@ -1,6 +1,5 @@
 //! 已验签 Worker 工件的隔离启动与本机协议监督。
 
-use agent_plugin_package::PluginManifestExt as _;
 use crate::executor::WorkerCandidate;
 use crate::executor::WorkerProcessObservation;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -11,6 +10,7 @@ use crate::executor::{
     WorkerTermination,
     worker_termination::{StopSignal, TerminationReport},
 };
+use agent_plugin_package::PluginManifestExt as _;
 use configuration_and_feature_flags_contracts::config::ConfigSnapshot;
 use configuration_and_feature_flags_contracts::services::ProfileView;
 use core_runtime_services::worker_host::{
@@ -293,9 +293,7 @@ impl RunningWorker {
                     .files()
                     .find(|(path, _)| *path == package.plugin().manifest.state_schema)
                     .ok_or(agent_plugin_package::StateSchemaError::Missing)
-                    .and_then(|(_, bytes)| {
-                        agent_plugin_package::StateSchema::parse(bytes)
-                    })
+                    .and_then(|(_, bytes)| agent_plugin_package::StateSchema::parse(bytes))
                     .and_then(|schema| schema.validate(&startup.state))
                     .map_err(|_| WorkerProcessError::HostConfiguration)?;
             }

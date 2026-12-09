@@ -4,8 +4,11 @@ use cordis_plugin_sdk::{
     GenerationCancellation, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
 };
 use core_contracts::*;
-use observability_service_contracts::{ObservationError, OperationPage, OperationQuery, OperationRecordingHealth, OperationReference, OperationSnapshot};
 use observability_service_contracts::OperationQueryService;
+use observability_service_contracts::{
+    ObservationError, OperationPage, OperationQuery, OperationRecordingHealth, OperationReference,
+    OperationSnapshot,
+};
 use std::{convert::Infallible, num::NonZeroUsize, sync::Arc};
 
 struct QueryView {

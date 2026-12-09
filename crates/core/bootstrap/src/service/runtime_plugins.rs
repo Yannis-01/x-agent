@@ -168,10 +168,30 @@ pub(super) async fn mount(
     }
     state.storage_service = Some(storage::mount(runtime).await?);
     state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
+    // 注册表先于工具装配：Bash 的后台入口要拿到端口，工具才对外承诺该参数。
+    let jobs_context = runtime.context();
+    let task_jobs = runtime
+        .mount_service::<_, TaskJobsService>(
+            TaskJobsPlugin,
+            TaskJobsPluginConfig {
+                enabled: true,
+                max_running_per_session: 10,
+                output_limit: 5 * 1024 * 1024 * 1024,
+                termination_grace: Duration::from_secs(5),
+                output_root: data_dir.join("task-outputs"),
+                events: Arc::new(move |event: JobEvent| {
+                    emit_task_event(&jobs_context, &event);
+                }),
+            },
+        )
+        .await?;
+    state.bind_task_jobs(task_jobs.clone());
+    state.bind_task_context(runtime.context());
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
+        Some(task_jobs.registry().clone()),
     )
     .await?;
     state.tool_assembly = Some(assembly);
@@ -293,24 +313,6 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_ask_user_question(question);
-    let jobs_context = runtime.context();
-    let task_jobs = runtime
-        .mount_service::<_, TaskJobsService>(
-            TaskJobsPlugin,
-            TaskJobsPluginConfig {
-                max_running_per_session: 10,
-                output_limit: 5 * 1024 * 1024 * 1024,
-                termination_grace: Duration::from_secs(5),
-                output_root: data_dir.join("task-outputs"),
-                archive_root: data_dir.join("task-archive"),
-                recovery_grace_period: Duration::from_secs(24 * 60 * 60),
-                events: Arc::new(move |event: JobEvent| {
-                    emit_task_event(&jobs_context, &event);
-                }),
-            },
-        )
-        .await?;
-    state.bind_task_jobs(task_jobs.clone());
     // 任务工具是独立的 L2：只依赖注册表端口，由它自己向工具运行时登记。
     runtime
         .mount_service::<_, TaskToolService>(

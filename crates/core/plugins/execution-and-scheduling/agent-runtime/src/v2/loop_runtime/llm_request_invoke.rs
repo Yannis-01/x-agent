@@ -347,7 +347,7 @@ impl LoopContext {
                     _ => unreachable!("tool calls only contain ToolUse blocks"),
                 },
                 content: Some(MessageContent::Text(result_text(result).to_owned())),
-                is_error: Some(!matches!(result, ToolResult::Completed(_))),
+                is_error: Some(!matches!(result, ToolResult::Completed(data) if !data.is_error)),
                 cache_control: None,
             })
             .collect::<Vec<_>>();
@@ -371,7 +371,8 @@ pub(super) const CANCELLED_RESULT_TEXT: &str =
 /// 结果带文字时原样返回；取消按 [`CANCELLED_RESULT_TEXT`] 返回，跳过和结果未知按固定说明返回。
 pub(super) fn result_text(result: &ToolResult) -> &str {
     match result {
-        ToolResult::Completed(text) | ToolResult::Failed(text) | ToolResult::Rejected(text) => text,
+        ToolResult::Completed(data) => &data.content,
+        ToolResult::Failed { detail, .. } | ToolResult::Rejected { reason: detail, .. } => detail,
         ToolResult::Cancelled => CANCELLED_RESULT_TEXT,
         ToolResult::Skipped => "tool call skipped",
         ToolResult::OutcomeUnknown => "tool outcome unknown",

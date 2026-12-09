@@ -3,8 +3,10 @@
 //! agent-runtime 只发布领域事件；对外事件的名称和载荷在这里生成。全部是不依赖总线状态的
 //! 纯函数，`startup.rs` 只负责注册映射。
 
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopOutcome, ToolResult, VisibilityStatus,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
-use agent_runtime_contracts::execution_and_scheduling::{LoopOutcome, ToolResult, VisibilityStatus};
 use core_wire::events::message::{
     EventMessagePartDeltaProperties, EventMessagePartUpdatedProperties, Part, ReasoningPart,
     ReasoningPartTime, ReasoningPartType, TextPart, TextPartTime, TextPartType, ToolPart,
@@ -17,9 +19,8 @@ use core_wire::events::session::{
     EventSessionCompletedPropertiesReasonVariant1, EventSessionCompletedPropertiesReasonVariant2,
     EventSessionCompletedPropertiesReasonVariant3, EventSessionErrorProperties,
     EventSessionErrorPropertiesError, EventSessionErrorPropertiesResult,
-    EventSessionIdleProperties,
-    EventSessionStateChangedProperties, EventSessionStateChangedPropertiesState, UnknownError,
-    UnknownErrorData, UnknownErrorName,
+    EventSessionIdleProperties, EventSessionStateChangedProperties,
+    EventSessionStateChangedPropertiesState, UnknownError, UnknownErrorData, UnknownErrorName,
 };
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -31,9 +32,7 @@ pub(crate) fn session_state_changed(
     let state = match payload.status {
         VisibilityStatus::Idle => EventSessionStateChangedPropertiesState::Idle,
         VisibilityStatus::Busy => EventSessionStateChangedPropertiesState::Running,
-        VisibilityStatus::RequiresAction => {
-            EventSessionStateChangedPropertiesState::RequiresAction
-        }
+        VisibilityStatus::RequiresAction => EventSessionStateChangedPropertiesState::RequiresAction,
     };
     EventSessionStateChangedProperties {
         session_id: payload.identity.session_id.to_string(),
@@ -42,9 +41,7 @@ pub(crate) fn session_state_changed(
 }
 
 /// 新状态是空闲时才有 `session.idle`。
-pub(crate) fn session_idle(
-    payload: &ev::AgentStatusChanged,
-) -> Option<EventSessionIdleProperties> {
+pub(crate) fn session_idle(payload: &ev::AgentStatusChanged) -> Option<EventSessionIdleProperties> {
     (payload.status == VisibilityStatus::Idle).then(|| EventSessionIdleProperties {
         session_id: payload.identity.session_id.to_string(),
         running_subagents: None,
@@ -75,9 +72,7 @@ pub(crate) fn session_completed(payload: &ev::AgentCompleted) -> EventSessionCom
 }
 
 /// 有错误信息才发 `session.error`：优先取最后一个 Loop 错误，没有时取实例级故障。
-pub(crate) fn session_error(
-    payload: &ev::AgentCompleted,
-) -> Option<EventSessionErrorProperties> {
+pub(crate) fn session_error(payload: &ev::AgentCompleted) -> Option<EventSessionErrorProperties> {
     let (error_code, message, reference) = if let Some(error) = payload.errors.last() {
         (
             format!("{:?}:{:?}", error.phase, error.reason),
@@ -91,14 +86,16 @@ pub(crate) fn session_error(
     };
     Some(EventSessionErrorProperties {
         session_id: Some(payload.identity.session_id.to_string()),
-        error: Some(EventSessionErrorPropertiesError::UnknownError(UnknownError {
-            name: UnknownErrorName::UnknownError,
-            error_code: Some(error_code),
-            data: UnknownErrorData {
-                message,
-                field_ref: reference,
+        error: Some(EventSessionErrorPropertiesError::UnknownError(
+            UnknownError {
+                name: UnknownErrorName::UnknownError,
+                error_code: Some(error_code),
+                data: UnknownErrorData {
+                    message,
+                    field_ref: reference,
+                },
             },
-        })),
+        )),
         // 与改造前运行时发布的载荷一致：这是终态错误，不重试。
         result: Some(EventSessionErrorPropertiesResult::Error),
         retry: None,
@@ -110,10 +107,7 @@ pub(crate) fn session_error(
 }
 
 /// `message.created` 的 `info`：助手消息的头，正文为空。
-pub(crate) fn reply_started_info(
-    payload: &ev::LlmReplyStarted,
-    parent_id: Option<&str>,
-) -> Value {
+pub(crate) fn reply_started_info(payload: &ev::LlmReplyStarted, parent_id: Option<&str>) -> Value {
     serde_json::json!({
         "id": payload.message_id,
         "sessionID": payload.session_id,
@@ -184,14 +178,18 @@ pub(crate) fn part_delta(payload: &ev::LlmChunkReceived) -> EventMessagePartDelt
 }
 
 /// 工具调用结束后的 `message.part.updated`：被跳过和结果未知时不发布。
+///
+/// `Completed` 不等于成功：`is_error` 是工具自己判定的业务错误（例如命令以非零
+/// 退出码结束），这类结果按出错状态发布，与写入会话和模型历史时的判定一致。
 pub(crate) fn tool_call_part_updated(
     payload: &ev::ToolCallCompleted,
 ) -> Option<EventMessagePartUpdatedProperties> {
     let state = match &payload.result {
+        ToolResult::Completed(output) if output.is_error => tool_error(payload, &output.content),
         ToolResult::Completed(output) => ToolState::Completed(ToolStateCompleted {
             status: ToolStateCompletedStatus::Completed,
             input: tool_input(&payload.input),
-            output: output.clone(),
+            output: output.content.clone(),
             title: String::new(),
             metadata: BTreeMap::new(),
             time: ToolStateCompletedTime {
@@ -202,7 +200,8 @@ pub(crate) fn tool_call_part_updated(
             attachments: None,
         }),
         ToolResult::Cancelled => tool_error(payload, "operation was cancelled"),
-        ToolResult::Failed(error) | ToolResult::Rejected(error) => tool_error(payload, &error),
+        ToolResult::Failed { detail, .. } => tool_error(payload, detail),
+        ToolResult::Rejected { reason, .. } => tool_error(payload, reason),
         ToolResult::Skipped | ToolResult::OutcomeUnknown => return None,
     };
     Some(EventMessagePartUpdatedProperties {
@@ -268,7 +267,11 @@ fn wire_part(session_id: &str, block: &ev::LlmBlock) -> Option<Part> {
                 time: ReasoningPartTime { start, end },
             }))
         }
-        ev::LlmBlockContent::Tool { call_id, tool, input } => Some(Part::ToolPart(ToolPart {
+        ev::LlmBlockContent::Tool {
+            call_id,
+            tool,
+            input,
+        } => Some(Part::ToolPart(ToolPart {
             id,
             session_id: session_id.to_owned(),
             message_id,

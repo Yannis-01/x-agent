@@ -32,10 +32,8 @@ pub(crate) async fn execute(
         .iter()
         .map(|(key, value)| Ok((key.clone(), expand(value, &variables)?)))
         .collect::<Result<BTreeMap<_, _>, HookError>>()?;
-    let method = reqwest::Method::from_bytes(
-        method.as_deref().unwrap_or("POST").as_bytes(),
-    )
-    .map_err(|_| HookError::Invalid("invalid HTTP method".into()))?;
+    let method = reqwest::Method::from_bytes(method.as_deref().unwrap_or("POST").as_bytes())
+        .map_err(|_| HookError::Invalid("invalid HTTP method".into()))?;
     for hop in 0..=MAX_REDIRECTS {
         if !matches!(url.scheme(), "http" | "https")
             || !url.username().is_empty()
@@ -71,7 +69,9 @@ pub(crate) async fn execute(
             .resolve_to_addrs(hostname, &addresses)
             .build()
             .map_err(|_| HookError::Execution("HTTP client initialization failed".into()))?;
-        let mut request = client.request(method.clone(), url.clone()).json(&call.request.input);
+        let mut request = client
+            .request(method.clone(), url.clone())
+            .json(&call.request.input);
         for (name, value) in &headers {
             request = request.header(name, value);
         }

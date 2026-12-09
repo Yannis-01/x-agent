@@ -1,10 +1,9 @@
 //! 有界签名包验证基础设施；受信任密钥的选择由安装管理插件负责。
-use ed25519_dalek::{Signature, VerifyingKey};
 use crate::version_range::parse_range;
+use ed25519_dalek::{Signature, VerifyingKey};
 pub use plugin_framework_contracts::plugin_management::{
-    CapabilityDecl, HealthPolicy, ManifestError, PermissionSet,
-    PluginManifest, ReplacePolicy, ResourceLimits, RuntimeKind, ServiceRequirement, StateMigration,
-    VerifiedPlugin,
+    CapabilityDecl, HealthPolicy, ManifestError, PermissionSet, PluginManifest, ReplacePolicy,
+    ResourceLimits, RuntimeKind, ServiceRequirement, StateMigration, VerifiedPlugin,
 };
 use semver::Version;
 use sha2::{Digest, Sha256};

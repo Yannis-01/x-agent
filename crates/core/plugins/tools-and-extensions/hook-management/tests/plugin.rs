@@ -1268,8 +1268,9 @@ async fn mismatched_event_name_is_ignored_and_invalid_response_fails() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let host = Arc::new(Host {
         raw: HookRawOutput {
-            stdout: json!({"hookSpecificOutput":{"hookEventName":"Elicitation","response":"invalid"}})
-                .to_string(),
+            stdout:
+                json!({"hookSpecificOutput":{"hookEventName":"Elicitation","response":"invalid"}})
+                    .to_string(),
             ..Host::default().raw
         },
         ..Default::default()
@@ -1315,7 +1316,12 @@ async fn stop_continue_is_capped_after_eight_consecutive_blocks() {
     }
     let result = service.0.invoke(request("Stop")).await.unwrap();
     assert_eq!(result.decision, Some(HookDecision::Allow));
-    assert!(result.diagnostics.iter().any(|d| d == "hook.stop_continue_cap"));
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| d == "hook.stop_continue_cap")
+    );
     fiber.dispose().await.unwrap();
 }
 

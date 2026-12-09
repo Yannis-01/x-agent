@@ -1,6 +1,6 @@
 //! Cordis service slot for shell semantics over SubprocessExecutor.
 
-use crate::{ShellError, ShellExecutor, ShellFuture, ShellRequest};
+use crate::{ShellError, ShellExecutor, ShellFuture, ShellRequest, ShellStartFuture};
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -29,5 +29,15 @@ impl ShellExecutor for ShellExecutorService {
             return Box::pin(async { Err(ShellError::Cancelled) });
         }
         self.0.execute(request)
+    }
+
+    fn start(&self, request: ShellRequest) -> ShellStartFuture<'_> {
+        if let Err(error) = request.validate() {
+            return Box::pin(async move { Err(error) });
+        }
+        if request.cancellation.is_cancelled() {
+            return Box::pin(async { Err(ShellError::Cancelled) });
+        }
+        self.0.start(request)
     }
 }

@@ -2,8 +2,8 @@
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentIdentity, AgentStatus, AgentState, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome,
-    LoopStatus, RunId, ToolResult, VisibilityStatus,
+    AgentIdentity, AgentState, AgentStatus, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome,
+    LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::{SessionId, TurnId};
@@ -229,12 +229,62 @@ fn tool_call_results_update_the_tool_part_unless_skipped() {
     let Part::ToolPart(part) = failed.part else {
         panic!("expected a tool part");
     };
-    assert!(serde_json::to_string(&part.state).unwrap().contains("cancelled"));
+    assert!(
+        serde_json::to_string(&part.state)
+            .unwrap()
+            .contains("cancelled")
+    );
 
     assert!(tool_call_part_updated(&tool_call(ToolResult::Skipped)).is_none());
-    assert!(
-        tool_call_part_updated(&tool_call(ToolResult::OutcomeUnknown)).is_none()
-    );
+    assert!(tool_call_part_updated(&tool_call(ToolResult::OutcomeUnknown)).is_none());
+}
+
+/// `Completed` 只是“调用执行完了”，不代表成功：`is_error` 是工具判定的业务错误，
+/// 例如命令以非零退出码结束。这类结果必须以出错状态发布。
+#[test]
+fn a_completed_result_that_is_a_business_error_is_published_as_an_error() {
+    let result = ToolResult::Completed(ToolResultData {
+        content: "exit code 7".into(),
+        structured: None,
+        truncated: false,
+        is_error: true,
+    });
+    let updated = tool_call_part_updated(&tool_call(result)).unwrap();
+    let Part::ToolPart(part) = updated.part else {
+        panic!("expected a tool part");
+    };
+    let state = serde_json::to_value(&part.state).unwrap();
+    assert_eq!(state["status"], "error");
+    assert_eq!(state["error"], "exit code 7");
+    assert!(state.get("output").is_none());
+}
+
+/// `Failed` 与 `Rejected` 是结构体变体：错误文本分别取 `detail` 与 `reason`。
+#[test]
+fn failed_and_rejected_results_publish_their_own_error_text() {
+    let failed = tool_call_part_updated(&tool_call(ToolResult::Failed {
+        kind: ToolFailureKind::Execution,
+        detail: "tool crashed".into(),
+    }))
+    .unwrap();
+    let Part::ToolPart(part) = failed.part else {
+        panic!("expected a tool part");
+    };
+    let state = serde_json::to_value(&part.state).unwrap();
+    assert_eq!(state["status"], "error");
+    assert_eq!(state["error"], "tool crashed");
+
+    let rejected = tool_call_part_updated(&tool_call(ToolResult::Rejected {
+        reason: "policy denied".into(),
+        code: Some("policy_denied".into()),
+    }))
+    .unwrap();
+    let Part::ToolPart(part) = rejected.part else {
+        panic!("expected a tool part");
+    };
+    let state = serde_json::to_value(&part.state).unwrap();
+    assert_eq!(state["status"], "error");
+    assert_eq!(state["error"], "policy denied");
 }
 
 #[test]

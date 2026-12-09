@@ -201,11 +201,20 @@ fn apply_moves_both_axes_and_emits_names() {
     assert_eq!(AgentEvent::Asked.name(), "agent-runtime/agent.asked");
     assert_eq!(AgentEvent::Replied.name(), "agent-runtime/agent.replied");
     assert_eq!(AgentEvent::Aborted.name(), "agent-runtime/agent.aborting");
-    assert_eq!(AgentEvent::Disposing.name(), "agent-runtime/agent.disposing");
+    assert_eq!(
+        AgentEvent::Disposing.name(),
+        "agent-runtime/agent.disposing"
+    );
     assert_eq!(AgentEvent::Disposed.name(), "agent-runtime/agent.disposed");
     assert_eq!(AgentEvent::LoopStarted.name(), "agent-runtime/loop.started");
-    assert_eq!(AgentEvent::LoopAborted.name(), "agent-runtime/loop.aborting");
-    assert_eq!(AgentEvent::LoopFinished.name(), "agent-runtime/agent.completed");
+    assert_eq!(
+        AgentEvent::LoopAborted.name(),
+        "agent-runtime/loop.aborting"
+    );
+    assert_eq!(
+        AgentEvent::LoopFinished.name(),
+        "agent-runtime/agent.completed"
+    );
 }
 
 /// ask/reply 只在运行与等待之间迁移，并保持 Loop 状态不变。
