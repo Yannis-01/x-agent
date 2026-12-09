@@ -8,11 +8,11 @@ use std::collections::HashMap;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 
-// 运行时仍以 `agent-runtime/loop-stage` 发布轮次阶段，契约里带新事件名的
-// `events::LoopStageEvent` 目前没有发布方；沿用旧类型，运行时迁移后一并切换。
-#[allow(deprecated)]
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
@@ -122,13 +122,13 @@ impl Plugin for ContextPlugin {
 /// 订阅轮次阶段，在轮次结束补发 `context/usage`：此时本轮模型回复已落库，可以读到最新的
 /// API usage。轮次开始时记下当时的用量锚点，轮尾只发布本轮新出现的锚点：本轮没有模型回复
 /// 或回复失败时不把上一轮的用量再发一次。
-#[allow(deprecated)] // 订阅的是运行时仍在发布的旧事件名，见文件顶部的说明。
 fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
     context.on(Listener::<LoopStageEvent>::observer({
         let api = Arc::clone(api);
         // 各运行在轮次开始时的用量锚点，轮次结束时取走。
         let anchors_at_start = Mutex::new(HashMap::new());
-        move |_, payload: LoopStageNotification| {
+        move |_, envelope: EventEnvelope<LoopStageNotification>| {
+            let payload = envelope.properties;
             let key = (payload.session_id.clone(), payload.run_id);
             match payload.stage {
                 LoopStage::TurnStart => {

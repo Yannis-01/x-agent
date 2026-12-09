@@ -8,11 +8,13 @@
 
 use core_contracts::CancellationToken;
 use shell_contracts::{
-    ShellError, ShellExecutor, ShellFuture, ShellKind, ShellOutcome, ShellRequest,
+    ShellError, ShellExecutor, ShellFuture, ShellKind, ShellOutcome, ShellProcess, ShellRequest,
+    ShellStartFuture, ShellTerminateFuture,
 };
 use std::{
     ffi::OsString,
     future::pending,
+    path::PathBuf,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -97,6 +99,57 @@ impl LocalShellExecutor {
         self.run(request, Some(control)).await
     }
 
+    /// Resolve the interpreter and start the process, without arming a
+    /// foreground deadline or a drop-cancellation guard.
+    async fn spawn(
+        &self,
+        request: &ShellRequest,
+        cancellation: CancellationToken,
+    ) -> Result<Arc<dyn SubprocessHandle>, ShellError> {
+        let program = match request.kind {
+            ShellKind::Bash => self.config.bash.as_ref(),
+            ShellKind::PowerShell => self.config.powershell.as_ref(),
+        }
+        .ok_or(ShellError::Unavailable)?;
+        let resolving = self.subprocess.resolve_executable(program, &request.env);
+        tokio::pin!(resolving);
+        let program = tokio::select! {
+            biased;
+            _ = cancellation.cancelled() => return Err(ShellError::Cancelled),
+            result = &mut resolving => result.map_err(map_error)?,
+        };
+        self.spawn_prepared(request, program, cancellation)
+    }
+
+    /// Start the process with an already-resolved interpreter.
+    fn spawn_prepared(
+        &self,
+        request: &ShellRequest,
+        program: PathBuf,
+        cancellation: CancellationToken,
+    ) -> Result<Arc<dyn SubprocessHandle>, ShellError> {
+        let output = match &request.output_file {
+            Some(path) => SubprocessOutputMode::File { path: path.clone() },
+            None => SubprocessOutputMode::Capture {
+                max_bytes: request.output_limit_bytes,
+            },
+        };
+        self.subprocess
+            .spawn(SubprocessSpec {
+                program,
+                args: arguments(request.kind, &request.script),
+                cwd: request.cwd.clone(),
+                env: request.env.clone(),
+                stdin: SubprocessStdin::Ignore,
+                stdout: output.clone(),
+                stderr: output,
+                merge_output: true,
+                termination_grace: self.config.termination_grace,
+                cancellation,
+            })
+            .map_err(execution_error)
+    }
+
     async fn run(
         &self,
         request: ShellRequest,
@@ -142,25 +195,7 @@ impl LocalShellExecutor {
             control.cancellation.clone()
         });
         let _stop_on_drop = StopOnDrop(stop.clone());
-        let process = self
-            .subprocess
-            .spawn(SubprocessSpec {
-                program,
-                args: arguments(request.kind, &request.script),
-                cwd: request.cwd,
-                env: request.env,
-                stdin: SubprocessStdin::Ignore,
-                stdout: SubprocessOutputMode::Capture {
-                    max_bytes: request.output_limit_bytes,
-                },
-                stderr: SubprocessOutputMode::Capture {
-                    max_bytes: request.output_limit_bytes,
-                },
-                merge_output: true,
-                termination_grace: self.config.termination_grace,
-                cancellation: stop.clone(),
-            })
-            .map_err(execution_error)?;
+        let process = self.spawn_prepared(&request, program, stop.clone())?;
         if let Some(control) = control {
             *control
                 .process
@@ -204,6 +239,57 @@ impl LocalShellExecutor {
 impl ShellExecutor for LocalShellExecutor {
     fn execute(&self, request: ShellRequest) -> ShellFuture<'_> {
         Box::pin(self.run(request, None))
+    }
+
+    fn start(&self, request: ShellRequest) -> ShellStartFuture<'_> {
+        Box::pin(async move {
+            request.validate()?;
+            if request.cancellation.is_cancelled() {
+                return Err(ShellError::Cancelled);
+            }
+            // No StopOnDrop here: the returned handle transfers the process to
+            // its caller. A detached process has no foreground deadline, so the
+            // request timeout is deliberately not armed.
+            let process = self.spawn(&request, request.cancellation.clone()).await?;
+            Ok(Box::new(StartedShell {
+                process,
+                output_limit_bytes: request.output_limit_bytes,
+            }) as Box<dyn ShellProcess>)
+        })
+    }
+}
+
+/// The started process behind [`ShellExecutor::start`].
+struct StartedShell {
+    process: Arc<dyn SubprocessHandle>,
+    output_limit_bytes: usize,
+}
+
+impl ShellProcess for StartedShell {
+    fn wait(&self) -> ShellFuture<'_> {
+        let waiting = self.process.wait();
+        let limit = self.output_limit_bytes;
+        Box::pin(async move {
+            let result = waiting.await.map_err(execution_error)?;
+            let (stdout, stdout_cut) = decode_tail(&result.stdout.bytes, limit);
+            let (stderr, stderr_cut) = decode_tail(&result.stderr.bytes, limit);
+            Ok(ShellOutcome {
+                exit_code: result.exit_code,
+                signal: result.signal,
+                stdout,
+                stderr,
+                truncated: result.stdout.truncated
+                    || result.stderr.truncated
+                    || stdout_cut
+                    || stderr_cut,
+                timed_out: false,
+                cancelled: false,
+            })
+        })
+    }
+
+    fn terminate(&self) -> ShellTerminateFuture<'_> {
+        Box::pin(async move { self.process.terminate().await.map_err(execution_error) })
     }
 }
 

@@ -44,6 +44,10 @@ mod session_goal_action;
 pub use session_goal_action::SESSION_GOAL_ACTION;
 mod session_recap;
 pub use session_recap::SESSION_RECAP;
+mod session_subagent_recovery_list;
+pub use session_subagent_recovery_list::SESSION_SUBAGENT_RECOVERY_LIST;
+mod session_resume_subagent;
+pub use session_resume_subagent::SESSION_RESUME_SUBAGENT;
 mod session_suggestion;
 pub use session_suggestion::SESSION_SUGGESTION;
 mod session_side_question;
@@ -90,6 +94,8 @@ pub const CONTRACTS: &[&crate::Contract] = &[
     &SESSION_CD,
     &SESSION_GOAL_ACTION,
     &SESSION_RECAP,
+    &SESSION_SUBAGENT_RECOVERY_LIST,
+    &SESSION_RESUME_SUBAGENT,
     &SESSION_SUGGESTION,
     &SESSION_SIDE_QUESTION,
     &SESSION_WORKING_TREE_DIFF,

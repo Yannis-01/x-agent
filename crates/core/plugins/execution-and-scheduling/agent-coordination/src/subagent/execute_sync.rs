@@ -72,7 +72,7 @@ use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
 /// 子代理来源标识：参与实例复用比较，用来区分“派发出来的实例”与其他来源。
-const SOURCE: &str = "subagent";
+pub(crate) const SOURCE: &str = "subagent";
 
 /// 未声明 `agent_type` 时的类型名，与定义层的内置兜底保持一致。
 const GENERAL_PURPOSE: &str = "general-purpose";

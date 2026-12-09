@@ -126,6 +126,7 @@ impl cordis_plugin_sdk::Event for TaskNotification {
 
 /// 插件配置：注册表参数、输出根目录与事件出口。
 pub struct TaskJobsPluginConfig {
+    /// 后台能力总开关。
     pub enabled: bool,
     pub max_running_per_session: usize,
     pub output_limit: u64,

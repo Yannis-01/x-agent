@@ -1,8 +1,13 @@
 //! Bounded local operation facts. Publication and optional export do not own recording.
 mod slot;
 use core_contracts::*;
-use observability_service_contracts::{ObservationError, OperationContext, OperationFact, OperationIssuer, OperationKind, OperationMarkRecord, OperationPage, OperationQuery, OperationRecording, OperationRecordingHealth, OperationReference, OperationRelation, OperationSnapshot, OperationStart, OperationStartDrops, OperationStartRecord, OperationToken};
 use observability_service_contracts::OperationRecorder;
+use observability_service_contracts::{
+    ObservationError, OperationContext, OperationFact, OperationIssuer, OperationKind,
+    OperationMarkRecord, OperationPage, OperationQuery, OperationRecording,
+    OperationRecordingHealth, OperationReference, OperationRelation, OperationSnapshot,
+    OperationStart, OperationStartDrops, OperationStartRecord, OperationToken,
+};
 use slot::Slot;
 use std::{
     collections::VecDeque,

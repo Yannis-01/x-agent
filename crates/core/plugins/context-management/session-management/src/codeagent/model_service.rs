@@ -209,8 +209,9 @@ pub(crate) fn session_model(root: &Context, session_id: &str) -> Option<ModelRef
         .map(|choice| choice.model)
 }
 
-/// 会话当前使用的模型：先问模型选择器；会话对选择器不可见时（例如按启动器范围查询其他主体
-/// 创建的会话），读会话转录里保存的模型。两者都没有时返回 `None`，由调用方回退。
+/// 会话当前使用的模型：先问模型选择器；会话对选择器不可见时（例如服务重启后尚未加载的
+/// 会话），读会话转录里保存的模型；两者都没有时用会话开新一轮时会采用的初始模型，与会话
+/// 模型接口对这类会话的口径一致。只有连初始模型都解析不到时才返回 `None`，由调用方回退。
 pub(crate) async fn session_model_or_transcript(
     root: &Context,
     session_id: &SessionId,
@@ -218,12 +219,27 @@ pub(crate) async fn session_model_or_transcript(
     if let Some(model) = session_model(root, session_id.as_str()) {
         return Some(model);
     }
-    let reader = root.get::<TranscriptModelSelection>().ok()?;
-    let id = session_id.clone();
-    reader
-        .call_async(|reader, _| async move { reader.0.get(&id).await })
-        .await
+    if let Ok(reader) = root.get::<TranscriptModelSelection>() {
+        let id = session_id.clone();
+        let stored = reader
+            .call_async(|reader, _| async move { reader.0.get(&id).await })
+            .await
+            .ok()
+            .and_then(|stored| stored.ok().flatten());
+        if stored.is_some() {
+            return stored;
+        }
+    }
+    // 从未显式选模的会话不会在转录里保存模型：它每一轮用的就是初始模型。
+    initial_model(root)
+}
+
+/// 会话开新一轮时会采用的模型：模型选择器按启动器范围给出的初始模型（用户默认，其次是
+/// 部署默认）。选择器未发布或没有可用默认模型时返回 `None`。
+fn initial_model(root: &Context) -> Option<ModelRef> {
+    let selector = root.get::<ModelSelector>().ok()?;
+    selector
+        .call(|selector, _| selector.initial_model(TurnAdmissionScope::Launcher))
         .ok()?
         .ok()
-        .flatten()
 }

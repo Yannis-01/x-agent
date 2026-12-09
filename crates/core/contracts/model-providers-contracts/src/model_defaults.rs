@@ -141,10 +141,7 @@ tokio::task_local! {
 }
 
 impl RequestOverrides {
-    pub fn from_call(
-        controls: &CallControls,
-        remaining_context_tokens: Option<u64>,
-    ) -> Self {
+    pub fn from_call(controls: &CallControls, remaining_context_tokens: Option<u64>) -> Self {
         Self {
             temperature: controls.temperature,
             top_p: controls.top_p,

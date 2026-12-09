@@ -1,11 +1,11 @@
 //! 通过真实模型请求观察签名 Wasi Memory 的在线切流、拒绝和恢复。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::{
     admin_client::{command, confirm, headers, manage, view},
     memory::seed_memory,
     *,
 };
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use core_bootstrap::WasiMemoryBinding;
 use rusqlite::Connection;
 use std::{io, path::Path};

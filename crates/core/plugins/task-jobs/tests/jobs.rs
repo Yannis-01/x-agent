@@ -8,7 +8,7 @@ use std::sync::{
 };
 use task_jobs_contracts::{
     JobEvent, JobEventType, JobId, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, OutputMode,
-    StopCause, StopResult, TaskJobs, Terminal, Termination,
+    ProcessRegistration, StopCause, StopResult, TaskJobs, Terminal, Termination,
 };
 
 const TRUNCATION_NOTICE: &[u8] = b"\n[output truncated: the task output limit was reached]\n";
@@ -83,6 +83,52 @@ impl task_jobs_contracts::ProcessRange for FakeProcess {
         Box::pin(async { Ok(()) })
     }
 }
+#[tokio::test]
+async fn handle_registered_after_start_returns_is_still_supervised() {
+    // 生产方的启动是异步的：launch 闭包返回时还没有句柄，句柄在之后到达。
+    // 注册表必须在这时补上监督，否则进程退出后记录永远不会结算。
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let registration = Arc::new(Mutex::new(None::<ProcessRegistration>));
+    let id = registry
+        .start(
+            spec("session-1", Termination::ProcessTree),
+            Box::new({
+                let registration = registration.clone();
+                move |launch: task_jobs_contracts::LaunchContext| {
+                    *registration.lock().unwrap() = Some(launch.process.clone());
+                    Ok(())
+                }
+            }),
+        )
+        .unwrap();
+    let (process, terminated) = FakeProcess::new();
+    let handle: task_jobs_contracts::ProcessHandle = process.clone();
+    registration
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("launch captured the registration")
+        .register(handle);
+    assert_eq!(
+        registry.get(&id).unwrap().status,
+        JobStatus::Running,
+        "a registered handle alone does not settle the record"
+    );
+    terminated.store(true, Ordering::Release);
+    // notify_one stores a permit, so the supervisor observes the exit even if
+    // it has not reached `notified().await` yet.
+    process.exited.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while registry.get(&id).unwrap().status != JobStatus::Completed {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the late-registered handle is supervised and settles");
+}
+
 #[tokio::test]
 async fn start_registers_running_job_and_emits_started() {
     let dir = tempfile::tempdir().unwrap();
@@ -218,6 +264,20 @@ async fn cancel_closure_stops_and_marks_cancelled() {
     assert_eq!(notification.properties["cancelled"], true);
     let again = registry.stop(&id, StopCause::User).unwrap();
     assert!(matches!(again, StopResult::AlreadyTerminal(_)));
+}
+
+#[tokio::test]
+async fn disabled_registry_rejects_new_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let mut settings = config(dir.path());
+    settings.enabled = false;
+    let registry = TaskJobsRegistry::new(settings, sink);
+    let error = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap_err();
+    assert!(matches!(error, JobsError::Unavailable));
+    assert!(registry.list(&SessionId::new("session-1")).is_empty());
 }
 
 #[tokio::test]

@@ -9,8 +9,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use task_jobs_contracts::{
-    JobId, JobSpec, JobStatus, JobView, ProgressReport, StopCause, StopResult,
-    Terminal,
+    JobId, JobSpec, JobStatus, JobView, ProgressReport, StopCause, StopResult, Terminal,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -32,10 +31,12 @@ pub struct JobRecord {
     stop_cause: Mutex<Option<StopCause>>,
     pub(super) started_at: i64,
     pub(super) finished_at: AtomicI64,
-    pub(super) summary: Mutex<Option<String>>,
     /// 因可重试错误结算时记录的原因；其余终态为空。
+    pub(super) summary: Mutex<Option<String>>,
     /// 结算提交后关闭，供阻塞读取与等待方释放。
     pub(super) done: Mutex<Option<oneshot::Sender<()>>>,
+    /// 进程监督任务已启动；句柄登记与 start 返回两处都可能是首次触发。
+    pub(super) supervised: AtomicBool,
 }
 
 /// 注册表对外发布的 Cordis 服务。
@@ -135,6 +136,7 @@ impl JobRecord {
             finished_at: AtomicI64::new(0),
             summary: Mutex::new(None),
             done: Mutex::new(Some(done)),
+            supervised: AtomicBool::new(false),
         }
     }
 

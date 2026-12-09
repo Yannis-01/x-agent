@@ -34,7 +34,9 @@ struct FakeSubprocess {
 
 fn capture(bytes: Vec<u8>, mode: &SubprocessOutputMode) -> CapturedStream {
     match mode {
-        SubprocessOutputMode::Inherit => CapturedStream::default(),
+        SubprocessOutputMode::Inherit | SubprocessOutputMode::File { .. } => {
+            CapturedStream::default()
+        }
         SubprocessOutputMode::Capture { max_bytes } => {
             let total_bytes = bytes.len() as u64;
             let truncated = bytes.len() > *max_bytes;

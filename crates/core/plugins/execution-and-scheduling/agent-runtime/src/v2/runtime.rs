@@ -4,6 +4,7 @@
 //! `AgentRuntimeController`（调度与实例注册表）→ `AgentInstance`（单会话执行）。
 //! 上下文沿 Runtime → Controller → Instance 向下游传递。
 
+mod admission;
 mod controller;
 mod events;
 mod handle;
@@ -22,7 +23,6 @@ use crate::{
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use agent_runtime_events::*;
 use context_management_contracts::context::service::ContextService;
 pub use controller::AgentRuntimeController;
 use cordis_plugin_sdk::PluginRunContext;

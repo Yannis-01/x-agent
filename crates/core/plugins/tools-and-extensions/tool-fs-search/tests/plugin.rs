@@ -5,8 +5,6 @@
 mod directory;
 #[path = "plugin/glob.rs"]
 mod glob;
-#[path = "plugin/suite.rs"]
-mod suite;
 #[path = "support/grep_engine.rs"]
 mod grep_support;
 #[path = "plugin/grep_tool.rs"]
@@ -15,6 +13,8 @@ mod grep_tool;
 mod grep_tool_support;
 #[path = "support/runtime.rs"]
 mod runtime_support;
+#[path = "plugin/suite.rs"]
+mod suite;
 #[path = "support/glob.rs"]
 mod support;
 

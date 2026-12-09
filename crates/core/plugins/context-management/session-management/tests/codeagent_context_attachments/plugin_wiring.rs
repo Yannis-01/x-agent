@@ -24,10 +24,9 @@ async fn mount_with_meter(root: &Context, fake: Arc<FakeSession>) {
 }
 
 /// 轮次结束的生命周期事件：真实插件在它上面收集附件并写入会话。
-#[allow(deprecated)]
 async fn dispatch_turn_end(root: &Context, session: &SessionId) {
     use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
-    use agent_runtime_contracts::services::execution_and_scheduling::LoopLifecycleWaterfall;
+    use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
     use agent_runtime_contracts::services::execution_and_scheduling::{
         LoopLifecycleHook, LoopLifecycleStage,
     };

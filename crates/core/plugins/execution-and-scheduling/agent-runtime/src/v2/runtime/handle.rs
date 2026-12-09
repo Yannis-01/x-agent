@@ -28,7 +28,7 @@ impl<H: LoopHandle + 'static> AgentHandle<H> {
     }
     /// 返回获取句柄时绑定的实例身份。
     pub fn identity(&self) -> &AgentIdentity {
-        &self.agent_instance.agent_context.identity
+        &self.agent_instance.identity
     }
     /// 读取此代次的实例快照及活动 Loop 的实时状态。
     pub fn status(&self) -> AgentSnapshot {

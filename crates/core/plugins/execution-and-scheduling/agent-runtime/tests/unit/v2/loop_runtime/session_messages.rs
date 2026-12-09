@@ -1,6 +1,6 @@
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopInput, LoopLimits, Prompt, ToolResult,
+    LoopInput, LoopLimits, Prompt, ToolFailureKind, ToolResult, ToolResultData,
 };
 use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
 
@@ -126,10 +126,33 @@ fn completed_tool_result_becomes_one_tool_message() {
 }
 
 #[test]
+fn completed_result_with_business_error_is_marked_as_error() {
+    // 命令以非零退出码结束时，工具层判定为业务错误；调用本身是完成的。
+    let result = ToolResult::Completed(ToolResultData {
+        content: "No output\nExit code 7".into(),
+        structured: Some(serde_json::json!({"exit_code": 7})),
+        truncated: false,
+        is_error: true,
+    });
+    let message = tool_result_message("call_1", &result);
+
+    assert_eq!(
+        describe_result(&message),
+        [r##"call_1:"No output\nExit code 7":true"##]
+    );
+}
+
+#[test]
 fn unsuccessful_tool_results_are_marked_as_error() {
     for result in [
-        ToolResult::Rejected("tool is disabled".into()),
-        ToolResult::Failed("tool crashed".into()),
+        ToolResult::Rejected {
+            reason: "tool is disabled".into(),
+            code: None,
+        },
+        ToolResult::Failed {
+            kind: ToolFailureKind::Unavailable,
+            detail: "tool crashed".into(),
+        },
         ToolResult::Cancelled,
         ToolResult::Skipped,
         ToolResult::OutcomeUnknown,

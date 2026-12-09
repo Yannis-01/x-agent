@@ -161,11 +161,7 @@ async fn real_settings_service_loads_five_sources_and_freezes_existing_sessions(
 async fn http_listing_prepares_cwd_settings_without_a_session() {
     let fixture = Fixture::new().await;
     let (fiber, service) = mount(&fixture.runtime, Arc::new(Host::default()), vec![]).await;
-    service
-        .0
-        .prepare_settings(&fixture.root, "")
-        .await
-        .unwrap();
+    service.0.prepare_settings(&fixture.root, "").await.unwrap();
     let rows = service.0.list(&fixture.root, "").unwrap();
     assert!(
         rows.iter().any(|entry| entry.event == "PreToolUse"),
@@ -506,8 +502,7 @@ async fn config_change_hook_uses_3x_source_and_file_path() {
         json!(fixture.root.join(".cac/settings.json"))
     );
     assert!(
-        inputs[0].get("changed_keys").is_none()
-            && inputs[0].get("config_path").is_none(),
+        inputs[0].get("changed_keys").is_none() && inputs[0].get("config_path").is_none(),
         "3.x ConfigChange only carries source and file_path"
     );
     fiber.dispose().await.unwrap();

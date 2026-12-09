@@ -4,14 +4,13 @@
 mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LlmBlockReceivedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
-use agent_runtime_events::MessagePartUpdatedEvent;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
-use core_wire::events::message::Part;
 use futures_util::StreamExt;
 use loop_services::{
     RecordingSessions, TestContext, TestModel, final_answer_model, loop_context, prepared,
@@ -83,23 +82,17 @@ fn reasoning_and_text_model() -> impl LlmRuntimeApi + 'static {
     })
 }
 
-/// 订阅内容块快照事件，按发出顺序记下每个事件所属的消息 ID。
+/// 订阅内容块事件，按发出顺序记下每个事件所属的消息 ID。
 fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let message_ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let recorded = message_ids.clone();
-    ctx.on::<MessagePartUpdatedEvent>(Listener::sync(
-        move |_, event: core_wire::events::message::EventMessagePartUpdated| {
-            let part = &event.properties.part;
-            let message_id = match part {
-                Part::TextPart(part) => part.message_id.clone(),
-                Part::ReasoningPart(part) => part.message_id.clone(),
-                Part::ToolPart(part) => part.message_id.clone(),
-                _ => String::new(),
-            };
-            recorded.lock().unwrap().push(message_id);
-            Ok(())
-        },
-    ))
+    ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, event| {
+        recorded
+            .lock()
+            .unwrap()
+            .push(event.properties.block.message_id);
+        Ok(())
+    }))
     .unwrap();
     message_ids
 }
@@ -127,7 +120,9 @@ fn outline(message: &Message) -> String {
             MessageBlock::Thinking(_) => "thinking".to_owned(),
             MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
             MessageBlock::ToolResult {
-                tool_use_id, is_error, ..
+                tool_use_id,
+                is_error,
+                ..
             } => format!("result:{}:{is_error}", tool_use_id.0),
             other => format!("{other:?}"),
         })
@@ -264,7 +259,7 @@ async fn without_a_session_service_tool_results_are_not_written() {
     assert_eq!(report.usage.tool_calls, 1);
 }
 
-/// 一次模型回复里每个内容块的完成快照事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
+/// 一次模型回复里每个内容块事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
 #[tokio::test]
 async fn every_completed_block_of_a_reply_carries_the_message_id_of_the_model_reply() {
     let (plugin_ctx, _sessions) = loop_with_sessions(reasoning_and_text_model()).await;
@@ -312,7 +307,10 @@ async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
             "Assistant:text",
         ]
     );
-    for message in appended.iter().filter(|message| message.role == MessageRole::Assistant) {
+    for message in appended
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant)
+    {
         assert_eq!(
             message.id.0, event_message_id,
             "模型回复块写入会话时应当带上内容块事件里的消息 ID"
@@ -382,11 +380,9 @@ async fn the_next_request_sees_the_tool_result_of_the_previous_turn() {
             .iter()
             .any(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == "a"))
     );
-    assert!(
-        second
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "a"))
-    );
+    assert!(second.iter().any(
+        |block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "a")
+    ));
 }
 
 /// 模型流失败时没有工具结果可写，会话里不会出现工具消息。
@@ -452,9 +448,7 @@ async fn a_completed_tool_exchange_survives_context_assembly() {
     let model = TestModel(move |_| {
         let seen = seen.clone();
         Ok(prepared(move |call| {
-            seen.lock()
-                .unwrap()
-                .push(outline_blocks(&call.messages));
+            seen.lock().unwrap().push(outline_blocks(&call.messages));
             futures_util::stream::iter(text_chunks()).boxed()
         }))
     });
@@ -498,9 +492,7 @@ async fn an_unanswered_tool_call_is_dropped_from_context_assembly() {
     let model = TestModel(move |_| {
         let seen = seen.clone();
         Ok(prepared(move |call| {
-            seen.lock()
-                .unwrap()
-                .push(outline_blocks(&call.messages));
+            seen.lock().unwrap().push(outline_blocks(&call.messages));
             futures_util::stream::iter(text_chunks()).boxed()
         }))
     });

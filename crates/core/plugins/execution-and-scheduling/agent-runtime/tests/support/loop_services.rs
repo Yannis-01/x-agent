@@ -1,7 +1,8 @@
 #![allow(dead_code)]
 
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 pub use context_management_contracts::context::service::ContextService;
 use context_management_contracts::{
@@ -143,17 +144,15 @@ pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
                 "test.turn-attachment-collector",
                 |ctx: PluginRunContext, _: Arc<()>| async move {
                     let listener_ctx = ctx.clone();
-                    let listener = Listener::<LoopStageEvent>::observer(
-                        move |_, payload: LoopStageNotification| {
-                            let listener_ctx = listener_ctx.clone();
-                            async move {
-                                if payload.stage != LoopStage::TurnStart {
-                                    return Ok(());
-                                }
-                                collect_and_persist(&listener_ctx, payload).await
+                    let listener = Listener::<LoopStageEvent>::observer(move |_, payload| {
+                        let listener_ctx = listener_ctx.clone();
+                        async move {
+                            if payload.properties.stage != LoopStage::TurnStart {
+                                return Ok(());
                             }
-                        },
-                    )
+                            collect_and_persist(&listener_ctx, payload.properties).await
+                        }
+                    })
                     .options(ListenerOptions::global());
                     ctx.on(listener).unwrap();
                     Ok::<_, Infallible>(())

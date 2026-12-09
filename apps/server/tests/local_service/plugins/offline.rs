@@ -1,7 +1,7 @@
 //! 离线安装命令与下一次服务启动共用目录及签名校验。
 
-use codeagent_plugin_extension_management::PluginManifestExt as _;
 use super::*;
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::{
     InstallDisposition, PluginManifest, TrustedKeyRing, zip_signing_payload,
 };
