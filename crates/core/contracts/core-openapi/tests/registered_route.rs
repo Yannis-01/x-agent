@@ -73,3 +73,48 @@ fn rejects_unsupported_route_declarations() {
     }
     assert!(RouteDeclaration(Version::V1, IMPORT).validate().is_err());
 }
+
+#[test]
+fn public_export_detects_conflicts_with_internal_routes() {
+    for contract in [
+        Contract {
+            id: "public.collision",
+            visibility: "public",
+            ..IMPORT
+        },
+        Contract {
+            path: "/another-path",
+            visibility: "public",
+            ..IMPORT
+        },
+    ] {
+        let error =
+            core_openapi::export_openapi_with_contracts(Version::V2, [&contract]).unwrap_err();
+        assert!(error.to_string().contains(IMPORT.id), "{error}");
+    }
+}
+
+#[test]
+fn missing_and_extra_path_parameters_fail_export() {
+    for (path, schema, expected) in [
+        ("/probe/{id}", None, "missing path parameter id"),
+        (
+            "/probe",
+            v2::session::SESSION_GET.paramsSchema,
+            "unexpected path parameter sessionID",
+        ),
+    ] {
+        let contract = Contract {
+            id: "probe.parameters",
+            path,
+            paramsSchema: schema,
+            ..STATUS
+        };
+        let error =
+            core_openapi::export_openapi_with_contracts(Version::V2, [&contract]).unwrap_err();
+        assert!(
+            error.to_string().contains(contract.id) && error.to_string().contains(expected),
+            "{error}"
+        );
+    }
+}

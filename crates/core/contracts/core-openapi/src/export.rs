@@ -20,9 +20,8 @@ pub fn export_openapi_with_contracts<'a>(
         Components::new()?,
         version
             .contracts()
-            .map(|c| -> &'a Contract { c })
-            .filter(|c| c.visibility == "public")
-            .chain(additional),
+            .map(|c| (c, c.visibility == "public"))
+            .chain(additional.into_iter().map(|c| (c, true))),
     )
 }
 
@@ -43,7 +42,7 @@ pub fn export_internal_openapi(build_version: &str) -> serde_json::Result<Value>
         components,
         Version::V2
             .contracts()
-            .filter(|c| c.visibility == "internal"),
+            .map(|c| (c, c.visibility == "internal")),
     )?;
     document["info"]["version"] = json!(build_version);
     Ok(document)
@@ -51,21 +50,24 @@ pub fn export_internal_openapi(build_version: &str) -> serde_json::Result<Value>
 
 fn export<'a>(
     mut components: Components,
-    contracts: impl Iterator<Item = &'a Contract>,
+    contracts: impl Iterator<Item = (&'a Contract, bool)>,
 ) -> serde_json::Result<Value> {
     let mut paths = Map::new();
     let mut operations = HashSet::new();
     let mut path_templates = HashMap::new();
-    for contract in contracts {
+    let mut routes = HashMap::new();
+    for (contract, include) in contracts {
+        let mut captures = Vec::new();
         let mut template = String::new();
         let mut remaining = contract.path;
         while let Some((prefix, placeholder)) = remaining.split_once('{') {
-            let Some((_, suffix)) = placeholder.split_once('}') else {
+            let Some((name, suffix)) = placeholder.split_once('}') else {
                 return Err(invalid(format!(
                     "unclosed OpenAPI path parameter in {}",
                     contract.path
                 )));
             };
+            captures.push(name);
             template.push_str(prefix);
             template.push_str("{}");
             remaining = suffix;
@@ -80,14 +82,22 @@ fn export<'a>(
             )));
         }
         let method = contract.method.to_ascii_lowercase();
-        let path = paths.entry(contract.path).or_insert_with(|| json!({}));
-        if path.get(&method).is_some() || !operations.insert(contract.id) {
+        if !operations.insert(contract.id) {
             return Err(invalid(format!(
                 "duplicate OpenAPI operation {}",
                 contract.id
             )));
         }
-        path[method] = export_operation(contract, &mut components)?;
+        if let Some(previous) = routes.insert((contract.path, method.clone()), contract.id) {
+            return Err(invalid(format!(
+                "duplicate OpenAPI route {} {} for {previous} and {}",
+                contract.method, contract.path, contract.id
+            )));
+        }
+        if include {
+            let path = paths.entry(contract.path).or_insert_with(|| json!({}));
+            path[method] = export_operation(contract, &captures, &mut components)?;
+        }
     }
     let mut document = schemas::document();
     document["paths"] = Value::Object(paths);
@@ -95,7 +105,11 @@ fn export<'a>(
     Ok(document)
 }
 
-fn export_operation(contract: &Contract, components: &mut Components) -> serde_json::Result<Value> {
+fn export_operation(
+    contract: &Contract,
+    captures: &[&str],
+    components: &mut Components,
+) -> serde_json::Result<Value> {
     let mut response = json!({ "description": contract.response.description });
     if let Some(schema) = contract.response.schema {
         let media = match contract.response.kind {
@@ -139,6 +153,27 @@ fn export_operation(contract: &Contract, components: &mut Components) -> serde_j
     ] {
         if let Some(schema) = schema {
             parameters.extend(components.parameters(schema, location)?);
+        }
+    }
+    let declared: HashSet<_> = parameters
+        .iter()
+        .filter(|p| p["in"] == "path")
+        .filter_map(|p| p["name"].as_str())
+        .collect();
+    for &name in captures {
+        if !declared.contains(name) {
+            return Err(invalid(format!(
+                "{}: missing path parameter {name}",
+                contract.id
+            )));
+        }
+    }
+    for name in declared {
+        if !captures.contains(&name) {
+            return Err(invalid(format!(
+                "{}: unexpected path parameter {name}",
+                contract.id
+            )));
         }
     }
     if !parameters.is_empty() {
