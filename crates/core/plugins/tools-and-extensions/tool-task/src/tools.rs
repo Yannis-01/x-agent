@@ -247,6 +247,8 @@ impl TaskTools {
                 });
             }
         };
+        // 结果已同步交给模型：完成事件照常对外发布，但运行时不再把它作为新输入投递。
+        self.jobs.acknowledge(&id);
         Ok(Self::produced(json!({
             "status": "completed",
             "status_word": result.status.resource_status(),
@@ -279,6 +281,8 @@ impl TaskTools {
                 "error": "task not found",
             })));
         }
+        // 与 dsh 一致：读取方自己发起终止后，不再向模型投递完成通知。
+        self.jobs.acknowledge(&id);
         match self.jobs.stop(&id, StopCause::User) {
             Ok(StopResult::Requested) => Ok(Self::produced(json!({
                 "status": "stopping",

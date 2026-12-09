@@ -202,12 +202,13 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
     let properties = |session_id: &str| TaskProgressProperties {
         session_id: session_id.into(),
         task_id: "task-1".into(),
-        agent_type: None,
         description: "running".into(),
         tool_use_id: None,
         usage: None,
         last_tool_name: None,
         summary: None,
+        attributes: Default::default(),
+        routing: Default::default(),
     };
     context
         .parallel::<TaskProgress>(properties("bound"))

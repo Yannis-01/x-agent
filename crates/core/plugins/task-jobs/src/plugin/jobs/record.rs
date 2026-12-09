@@ -33,6 +33,10 @@ pub struct JobRecord {
     pub(super) finished_at: AtomicI64,
     /// 因可重试错误结算时记录的原因；其余终态为空。
     pub(super) summary: Mutex<Option<String>>,
+    /// 最后一次进度上报的用量；结算时并入完成通知。
+    pub(super) usage: Mutex<Option<task_jobs_contracts::Usage>>,
+    /// 读取方已把终态交给模型；完成通知不再作为新输入投递。
+    acknowledged: AtomicBool,
     /// 结算提交后关闭，供阻塞读取与等待方释放。
     pub(super) done: Mutex<Option<oneshot::Sender<()>>>,
     /// 进程监督任务已启动；句柄登记与 start 返回两处都可能是首次触发。
@@ -76,6 +80,9 @@ impl task_jobs_contracts::TaskJobs for TaskJobsService {
     }
     fn finish(&self, id: &JobId, status: Terminal, summary: Option<String>) {
         self.0.finish(id, status, summary)
+    }
+    fn acknowledge(&self, id: &JobId) -> bool {
+        self.0.acknowledge(id)
     }
     fn read(
         &self,
@@ -135,6 +142,8 @@ impl JobRecord {
             started_at: now_ms(),
             finished_at: AtomicI64::new(0),
             summary: Mutex::new(None),
+            usage: Mutex::new(None),
+            acknowledged: AtomicBool::new(false),
             done: Mutex::new(Some(done)),
             supervised: AtomicBool::new(false),
         }
@@ -185,6 +194,42 @@ impl JobRecord {
             let _ = done.send(());
         }
         true
+    }
+
+    /// 登记读取方已收集结果，或读取方自己发起了终止；返回 true 表示本次调用首次登记成功。
+    /// 未结算的任务同样生效：之后的完成事件带 `acknowledged`，运行时不再投递。
+    pub(super) fn acknowledge(&self) -> bool {
+        !self.acknowledged.swap(true, Ordering::AcqRel)
+    }
+
+    /// 读取方是否已收集终态。
+    pub(super) fn acknowledged(&self) -> bool {
+        self.acknowledged.load(Ordering::Acquire)
+    }
+
+    /// 保存最后一次进度用量。
+    pub(super) fn record_usage(&self, usage: task_jobs_contracts::Usage) {
+        *self.usage.lock().unwrap_or_else(|error| error.into_inner()) = Some(usage);
+    }
+
+    /// 结算时并入通知的用量：有上报取上报值，否则只带运行时长。
+    pub(super) fn settle_usage(&self) -> task_jobs_contracts::Usage {
+        match self
+            .usage
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+        {
+            Some(usage) => usage,
+            None => task_jobs_contracts::Usage {
+                duration_ms: self
+                    .finished_at
+                    .load(Ordering::Acquire)
+                    .saturating_sub(self.started_at)
+                    .max(0) as u64,
+                ..Default::default()
+            },
+        }
     }
 
     /// 请求停止：返回 true 表示本次调用负责发起终止。
