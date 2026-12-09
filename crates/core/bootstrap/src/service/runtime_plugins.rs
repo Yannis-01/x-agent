@@ -205,6 +205,7 @@ pub(super) async fn mount(
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
         Some(task_jobs.registry().clone()),
+        data_dir,
     )
     .await?;
     state.tool_assembly = Some(assembly);

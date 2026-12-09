@@ -1914,6 +1914,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-tool-task-list"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "hook-management-contracts",
+ "libc",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "task-list-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "codeagent-plugin-tool-web"
 version = "0.1.0"
 dependencies = [
@@ -2283,6 +2305,7 @@ dependencies = [
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
  "codeagent-plugin-tool-task",
+ "codeagent-plugin-tool-task-list",
  "codeagent-plugin-tool-web",
  "codeagent-plugin-updates-and-operations",
  "codeagent-plugin-web-fetch-http",
@@ -6236,6 +6259,16 @@ dependencies = [
  "serde_json",
  "thiserror",
  "tokio",
+]
+
+[[package]]
+name = "task-list-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-plugin-sdk",
+ "serde",
+ "serde_json",
+ "thiserror",
 ]
 
 [[package]]
