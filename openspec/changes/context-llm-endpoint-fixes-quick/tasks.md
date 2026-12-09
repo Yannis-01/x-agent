@@ -23,3 +23,6 @@
 - [x] 3.2 Write tests for compact：摘要失败而轨迹调用仍未返回时，压缩立即以摘要的错误结束
 - [x] 3.3 Implement compact：pass 1 与 pass 2 改为 `select`，pass 1 失败即丢弃轨迹调用；补 `compact_llm_trace_finished` / `compact_llm_trace_abandoned` 日志
 - [x] 3.4 Implement compact-auto：记录 `compact_auto_turn_waiting` / `compact_auto_turn_resumed`（token 数、等待时长、是否成功）
+- [x] 3.5 Write tests for optimize：思考控制被以 `Validation` 拒绝时退到最低推理强度、再退到不控制；其他失败分类不重试
+- [x] 3.6 Implement optimize：思考控制按「关闭 → 最低推理强度 → 不控制」逐级尝试（真实模型不支持关闭思考）
+- [x] 3.7 Implement transcript：`encode_line` 的其余键与嵌套键显式排序，不随 `serde_json/preserve_order` 变化

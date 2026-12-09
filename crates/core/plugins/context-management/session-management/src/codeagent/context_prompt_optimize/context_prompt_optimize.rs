@@ -2,7 +2,7 @@
 //!
 //! 流程顺序即设计稿顺序（`sr.prompt-optimize.optimize-input`）：空输入报错 → 斜杠前缀分离
 //! （纯命令原样返回）→ 分档限长 → 引用提取 → 组装提示词 → 小模型调用（模型目录的
-//! `ModelRole::Small`，默认超时 30s，关闭模型思考）→ 缺失引用拼回尾部 → 长度终判（超限带更严格的约束
+//! `ModelRole::Small`，默认超时 30s，尽量不花输出预算在思考上）→ 缺失引用拼回尾部 → 长度终判（超限带更严格的约束
 //! 重试一次，仍超限则不截断、回传原输入）。
 //!
 //! 关键口径：
@@ -12,9 +12,10 @@
 //! - 引用恢复（AR-PO-02）只追加、不重写，绝不丢弃用户粘贴内容或文件引用；
 //! - 超限（AR-PO-04）不截断：第一次超限时带着上一版的长度与更严格的约束重试一次，重试仍超限
 //!   才报错，`original` 回传原输入供调用方回退；模型调用失败（网络、超时、空响应）不重试；
-//! - 改写调用关闭模型思考（经 `RequestOverrides` 的调用作用域传入 `thinking: disabled`）：改写只要
-//!   一段直出的短文本，思考只会占用输出预算与 `timeoutMs`。开关只覆盖这一次调用，不改变会话里
-//!   其他模型调用的思考设置；模型协议不支持思考开关时由模型运行时忽略该控制项；
+//! - 改写调用尽量不花输出预算在思考上（经 `RequestOverrides` 的调用作用域传入，只覆盖这一次调用，
+//!   不改变会话里其他模型调用的思考设置）：先请求关闭思考；模型不能关闭思考时网关会以 Validation
+//!   拒绝，这时改为最低推理强度；仍被拒绝则不做控制、沿用模型默认。被拒绝的请求在生成之前就
+//!   返回，不占用输出预算与 `timeoutMs`；
 //! - 纯旁路（AR-PO-05）：本组件不依赖 `SessionService`，不写会话状态与历史；优化结果由调用方
 //!   作为新一轮用户消息追加（不破坏前缀缓存）。
 //!
@@ -429,36 +430,45 @@ impl ContextPromptOptimize {
             tracing::debug!(target: LOG_TARGET, "prompt_optimize_model_unavailable");
             return Err(ModelQueryFailure::ModelUnavailable);
         };
-        let request = KernelModelRequest {
-            // 模板自包含：只发一条用户消息，不再单发 system prompt。
-            messages: &[KernelMessage::User(user_prompt.to_owned())],
-            remaining_tokens,
-            remaining_cost_micros: 0,
-        };
-        // 改写只要一段直出的短文本：关掉思考，把输出预算与 `timeoutMs` 都留给正文。开关只在
-        // 这次调用的作用域内生效，不改变会话里其他模型调用的思考设置。
-        let overrides = RequestOverrides {
-            thinking: Some(ThinkingConfig::Disabled),
-            ..RequestOverrides::default()
-        };
-        let reply = tokio::time::timeout(
-            config.timeout(),
-            overrides.scope(provider.complete(request, self.call_context(config))),
-        )
-        .await;
-        let action = match reply {
-            Ok(Ok(reply)) => reply.action,
-            Ok(Err(failure)) => {
+        // 改写只要一段直出的短文本，输出预算与 `timeoutMs` 都应留给正文。思考控制按「关闭 →
+        // 最低推理强度 → 不控制」依次尝试：模型不支持某种控制时，网关在生成之前就以 Validation
+        // 拒绝，这时换下一种。控制只在这次调用的作用域内生效，不改变会话里其他模型调用的思考设置。
+        let mut attempt = 0_usize;
+        let action = loop {
+            let request = KernelModelRequest {
+                // 模板自包含：只发一条用户消息，不再单发 system prompt。
+                messages: &[KernelMessage::User(user_prompt.to_owned())],
+                remaining_tokens,
+                remaining_cost_micros: 0,
+            };
+            let overrides = ThinkingControl::ALL[attempt].overrides();
+            let reply = tokio::time::timeout(
+                config.timeout(),
+                overrides.scope(provider.complete(request, self.call_context(config))),
+            )
+            .await;
+            let failure = match reply {
+                Ok(Ok(reply)) => break reply.action,
+                Ok(Err(failure)) => failure,
+                Err(_) => {
+                    return Err(ModelQueryFailure::Timeout {
+                        model: model.model_id,
+                    });
+                }
+            };
+            let last = attempt + 1_usize == ThinkingControl::ALL.len();
+            if last || failure.category != ErrorCategory::Validation {
                 return Err(ModelQueryFailure::Failed {
                     model: model.model_id,
                     category: failure.category,
                 });
             }
-            Err(_) => {
-                return Err(ModelQueryFailure::Timeout {
-                    model: model.model_id,
-                });
-            }
+            tracing::debug!(
+                target: LOG_TARGET,
+                control = ThinkingControl::ALL[attempt].name(),
+                "prompt_optimize_thinking_control_rejected"
+            );
+            attempt += 1_usize;
         };
         let ModelAction::Final(text) = action else {
             return Err(ModelQueryFailure::UnusableReply {
@@ -488,6 +498,46 @@ impl ContextPromptOptimize {
         context.enforce_model_single_shot();
         context.set_model_max_attempts(NonZeroU32::MIN);
         context
+    }
+}
+
+/// 改写调用的思考控制，按尝试顺序排列。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ThinkingControl {
+    /// 关闭思考：模型支持时最省输出预算。
+    Disabled,
+    /// 不能关闭思考的模型改用最低推理强度。
+    LowEffort,
+    /// 前两种都被拒绝时不做控制，沿用模型默认。
+    Default,
+}
+
+impl ThinkingControl {
+    /// 尝试顺序。
+    const ALL: [Self; 3_usize] = [Self::Disabled, Self::LowEffort, Self::Default];
+
+    /// 这次调用的覆盖值。
+    fn overrides(self) -> RequestOverrides {
+        match self {
+            Self::Disabled => RequestOverrides {
+                thinking: Some(ThinkingConfig::Disabled),
+                ..RequestOverrides::default()
+            },
+            Self::LowEffort => RequestOverrides {
+                reasoning_effort: Some("low".to_owned()),
+                ..RequestOverrides::default()
+            },
+            Self::Default => RequestOverrides::default(),
+        }
+    }
+
+    /// 日志里使用的名字。
+    fn name(self) -> &'static str {
+        match self {
+            Self::Disabled => "disabled",
+            Self::LowEffort => "low_effort",
+            Self::Default => "default",
+        }
     }
 }
 

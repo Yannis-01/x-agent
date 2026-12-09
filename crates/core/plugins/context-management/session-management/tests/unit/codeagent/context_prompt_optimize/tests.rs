@@ -1070,6 +1070,72 @@ async fn the_rewrite_asks_the_model_not_to_think() {
     );
 }
 
+#[tokio::test]
+async fn a_rejected_thinking_control_falls_back_to_low_effort() {
+    // 有的模型不能关闭思考，网关以 Validation 拒绝；改写改用最低推理强度重发。
+    let (api, log) = small_model(Reply::Reject {
+        times: 1_u32,
+        category: ErrorCategory::Validation,
+        then: "Clearer rewrite.",
+    });
+
+    let text = api
+        .optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(text, "Clearer rewrite.");
+    let calls = recorded_calls(&log);
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].thinking, Some(false));
+    assert_eq!(calls[1].thinking, None, "第二种控制不再要求关闭思考");
+    assert_eq!(calls[1].reasoning_effort.as_deref(), Some("low"));
+}
+
+#[tokio::test]
+async fn every_rejected_thinking_control_falls_back_to_the_model_defaults() {
+    let (api, log) = small_model(Reply::Reject {
+        times: 2_u32,
+        category: ErrorCategory::Validation,
+        then: "Clearer rewrite.",
+    });
+
+    let text = api
+        .optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(text, "Clearer rewrite.");
+    let calls = recorded_calls(&log);
+    assert_eq!(calls.len(), 3);
+    assert_eq!(calls[2].thinking, None);
+    assert_eq!(calls[2].reasoning_effort, None);
+}
+
+#[tokio::test]
+async fn other_rejections_are_not_retried_with_another_thinking_control() {
+    let (api, log) = small_model(Reply::Reject {
+        times: 1_u32,
+        category: ErrorCategory::RateLimited,
+        then: "unused",
+    });
+
+    let error = api
+        .optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap_err();
+
+    let OptimizeError::Api { message } = error else {
+        panic!("模型失败应映射成 Api 错误");
+    };
+    assert_eq!(message.as_deref(), Some("model call failed: RateLimited"));
+    assert_eq!(
+        recorded_calls(&log).len(),
+        1,
+        "限流等其他失败不换思考控制重试"
+    );
+}
+
 /// 会话不存在（读不到 cwd）时退回注入值，并记 debug 日志，不中断生成。
 #[tokio::test]
 async fn an_unknown_session_falls_back_to_the_injected_working_directory() {

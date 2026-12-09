@@ -17,13 +17,14 @@
 ## What Changes
 
 - optimize：长度提示、输出 token 预算与终判上限对齐为同一个数（分档上限与 `maxOutputChars` 取小）；改写超限时带更严格的约束重试一次，仍超限才报错并回传原输入。
-- optimize：`timeoutMs` 默认值保持 30000；改写调用经 `RequestOverrides` 的调用作用域关闭模型思考（请求体带 `thinking: {type: disabled}`），只影响这一次调用。
+- optimize：`timeoutMs` 默认值保持 30000；改写调用经 `RequestOverrides` 的调用作用域带上思考控制，只影响这一次调用。先请求关闭思考；模型不支持关闭时网关以 `Validation` 拒绝（实测 `zhipu/glm-5.4` 返回 HTTP 400、错误码 1210），这时改为最低推理强度，仍被拒绝则不做控制。
 - suggestion：词数改为中日韩感知的计数（每两个表意文字计一个词，混排的非中日韩单词段另计）；补充中文单词白名单；多句判定识别中文句末标点。
 - recap：门控的轮次改为「模型回复轮次 + 用户输入轮次」，阈值仍是 5；用户发起的对话或命令消息每条计一轮，附件与压缩、回退边界不计。轮次不足时记录各类计数（debug）。
 - compact：自动压缩的在途标记改由守卫在作用域结束时复位；摘要模型调用补开始、首块与结束日志（只记长度与耗时）。
 - compact：摘要调用在模型已经开始输出之后以 `ResourceExhausted` 结束时，不再当作提示词过长重发，直接以 `summary response exceeded the model transport byte limit` 结束。
 - compact：摘要（pass 1）失败后不再等待第 12 节的轨迹调用（pass 2），立即报告失败；轨迹调用结束或被丢弃时记录耗时。
 - compact：自动压缩记录轮次开始等待与恢复的时间点（token 数、等待时长、是否成功）。
+- transcript：转录行编码的其余键与嵌套键显式按键名排序。工作区启用 `serde_json/preserve_order` 后，原有的三个「其余键按键名排序」用例在 master 上失败。
 
 未纳入本次改动、需要另行处理：模型运行时对流式响应的 1 MiB 累计上限（`crates/common/model-inference-support/src/sse.rs`）是摘要被截断的直接原因，该文件不在上下文领域的改动范围内，需模型运行时负责人调整或由用户授权。
 
@@ -31,7 +32,7 @@
 
 ### New Capabilities
 
-- `context-llm-endpoint-fixes`：optimize 限长与关闭思考、suggestion 中文过滤、recap 轮次口径与诊断、自动压缩在途守卫、摘要调用可观测性、截断快速失败、摘要失败后不等待轨迹调用。
+- `context-llm-endpoint-fixes`：optimize 限长与思考控制逐级尝试、suggestion 中文过滤、recap 轮次口径与诊断、自动压缩在途守卫、摘要调用可观测性、截断快速失败、摘要失败后不等待轨迹调用、转录行键序稳定。
 
 ### Modified Capabilities
 

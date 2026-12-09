@@ -28,13 +28,25 @@
 - **WHEN** 两次改写均为 3001 个字符
 - **THEN** 返回 `Err(OutputTooLong { original: "fix the login flow" })`，模型被调用 2 次而不是 3 次
 
-### Requirement: Optimize disables model thinking and keeps the default timeout
+### Requirement: Optimize minimizes thinking on the rewrite call and keeps the default timeout
 
-`optimize-prompt` 的改写调用 SHALL 要求模型关闭思考，且该要求 SHALL 只作用于这一次调用，不改变会话里其他模型调用的思考设置。`settings.promptOptimizer.timeoutMs` 未配置时时限 SHALL 保持 30000 ms；配置了该值时 SHALL 使用配置值。模型调用失败（含超时）SHALL 不重试。
+`optimize-prompt` 的改写调用 SHALL 先要求模型关闭思考，且该要求 SHALL 只作用于这一次调用，不改变会话里其他模型调用的思考设置。模型调用以 `Validation` 失败时 SHALL 改为请求最低推理强度重发一次，仍以 `Validation` 失败时 SHALL 不带思考控制再重发一次；被拒绝的请求之后的失败分类不变。其他失败分类（限流、不可用、超时等）SHALL 不重试。`settings.promptOptimizer.timeoutMs` 未配置时时限 SHALL 保持 30000 ms；配置了该值时 SHALL 使用配置值。
 
 #### Scenario: Rewrite call
 - **WHEN** `optimize-prompt` 调用模型改写
 - **THEN** 模型调用时的思考开关为「关闭」
+
+#### Scenario: Model rejects disabling thinking
+- **WHEN** 模型调用以 `Validation` 失败
+- **THEN** 用最低推理强度重发一次，重发时不再要求关闭思考
+
+#### Scenario: Model rejects every thinking control
+- **WHEN** 前两次调用都以 `Validation` 失败
+- **THEN** 第三次调用不带任何思考控制
+
+#### Scenario: Other failure
+- **WHEN** 模型调用以 `Validation` 以外的分类失败
+- **THEN** 不重试，返回该失败
 
 #### Scenario: Default timeout
 - **WHEN** 配置整键缺失
@@ -119,3 +131,11 @@ compact-llm SHALL 在每次摘要模型调用开始时记录 `compact_llm_model_
 #### Scenario: Trace call still pending when the summary fails
 - **WHEN** 摘要与轨迹调用并发发出后，摘要调用以 `Engine("boom")` 结束而轨迹调用仍未返回
 - **THEN** 压缩立即以 `Engine("boom")` 结束，并记录 `compact_llm_trace_abandoned`
+
+### Requirement: Transcript line encoding has a stable key order
+
+转录行编码 SHALL 先写顶层的 `type`、`subtype`、`uuid`、`timestamp`（出现者），再按键名排序写其余顶层键；嵌套对象的键 SHALL 同样按键名排序，数组 SHALL 保持元素顺序。键序 SHALL NOT 随 `serde_json` 是否启用 `preserve_order` 变化。
+
+#### Scenario: Unsorted keys in the entry
+- **WHEN** 条目的顶层键与嵌套对象的键不是按键名顺序给出
+- **THEN** 编码出的行里四个引导键在前，其余键与嵌套对象的键按键名排序

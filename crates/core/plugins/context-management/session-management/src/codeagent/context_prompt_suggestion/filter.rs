@@ -332,19 +332,19 @@ fn words_in_segment(segment: &str) -> usize {
     let mut inside_other_word = false;
     for character in segment.chars() {
         if is_cjk(character) {
-            ideographs = ideographs.saturating_add(1);
+            ideographs = ideographs.saturating_add(1_usize);
             inside_other_word = false;
         } else if character.is_alphanumeric() {
             if !inside_other_word {
-                other_words = other_words.saturating_add(1);
+                other_words = other_words.saturating_add(1_usize);
             }
             inside_other_word = true;
         } else {
             inside_other_word = false;
         }
     }
-    let count = ideographs.div_ceil(2).saturating_add(other_words);
-    if count == 0 { 1 } else { count }
+    let count = ideographs.div_ceil(2_usize).saturating_add(other_words);
+    if count == 0_usize { 1_usize } else { count }
 }
 
 /// 是否中日韩文字：平假名与片假名、统一表意文字（含扩展与兼容区）、谚文音节。

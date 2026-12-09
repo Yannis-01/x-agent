@@ -24,7 +24,7 @@ routed_skills: []
 
 ## Goals / Non-Goals
 
-目标：optimize 的长度提示、输出预算与终判口径一致，超限时有一次带约束的重试，改写调用关闭模型思考；中文建议不再被 `too_few_words` 误杀；recap 的轮次计入用户输入且不足时可从日志定位；自动压缩流程被丢弃后在途标记复位；摘要模型调用全程有日志，响应被传输层截断时不做无用的重发。
+目标：optimize 的长度提示、输出预算与终判口径一致，超限时有一次带约束的重试，改写调用尽量不把输出预算花在思考上；中文建议不再被 `too_few_words` 误杀；recap 的轮次计入用户输入且不足时可从日志定位；自动压缩流程被丢弃后在途标记复位；摘要模型调用全程有日志，响应被传输层截断时不做无用的重发；转录行编码不随 `serde_json` 的特性统一改变键序。
 
 边界：不改 recap 的 5 轮阈值；不改 `promptOptimizer.timeoutMs` 的默认值 30000；不改压缩摘要的提示词、转录截断（180000 字节）与 300 s 调用上限；不调整模型运行时对流式响应的 1 MiB 累计上限（不在本领域改动范围内）；不新增 SSE 进度事件（wire 契约无对应字段）。
 
@@ -37,10 +37,10 @@ routed_skills: []
 | 文件 | 职责 | 依据 | 归属任务 |
 |---|---|---|---|
 | S/src/codeagent/context_prompt_optimize/context_prompt_optimize.rs | 上限对齐、超限重试、模块文档同步 | D1、D2 | 1.1、1.2 |
-| S/src/codeagent/context_prompt_optimize/context_prompt_optimize.rs | 上限对齐、超限重试、关闭思考、模块文档同步 | D1、D2、D3 | 1.2、2.2 |
+| S/src/codeagent/context_prompt_optimize/context_prompt_optimize.rs | 上限对齐、超限重试、思考控制逐级尝试、模块文档同步 | D1、D2、D3 | 1.2、2.2、3.5 |
 | S/src/codeagent/context_prompt_optimize/config.rs | `DEFAULT_TIMEOUT_MS` 保持 30000 | D3 | 2.2 |
 | S/tests/unit/codeagent/context_prompt_optimize/tests.rs | optimize 用例 | Test Design T1～T5、T15 | 1.1、1.2、2.1 |
-| S/tests/support/fake_model.rs | `Reply::Then`（先长后短的回复脚本）、记录调用时的思考开关 | D2、D3 | 1.1、2.1 |
+| S/tests/support/fake_model.rs | `Reply::Then`（先长后短的回复脚本）、`Reply::Reject`（先拒绝后回复）、记录调用时的思考开关与推理强度 | D2、D3 | 1.1、2.1、3.5 |
 | S/src/codeagent/context_prompt_suggestion/filter.rs | 词数、白名单、句末标点 | D4 | 1.3、1.4 |
 | S/tests/unit/codeagent/context_prompt_suggestion/tests.rs | suggestion 用例 | Test Design T6～T12 | 1.3、1.4 |
 | S/src/codeagent/compact_auto/state.rs | `InFlightCompaction` 守卫 | D5 | 1.5、1.6 |
@@ -72,11 +72,13 @@ routed_skills: []
 
 第二次仍超限则按原路径记 `prompt_optimize_failed`（`reason = length_exceeded`）并返回 `OutputTooLong { original }`。模型调用失败（网络、超时、空响应）不重试，保持单次尝试。`prompt_optimize_started` 只在第一次调用前记录一次。
 
-### D3. optimize 关闭模型思考，默认时限不变
+### D3. optimize 的思考控制逐级尝试，默认时限不变
 
-`timeoutMs` 默认值保持设计稿的 30000（第一版曾改成 120000，按评审意见撤回）。改写调用在 `RequestOverrides { thinking: Some(ThinkingConfig::Disabled), ..Default::default() }` 的作用域内发起：内核兼容路径在编码请求时读取该作用域，openai-chat 协议的请求体因此带上 `thinking: {type: disabled}`。依据：改写只要一段直出的短文本，思考内容会占用输出预算与这 30 s；Small 角色未配置时回落到主模型，问题更明显。
+`timeoutMs` 默认值保持设计稿的 30000（第一版曾改成 120000，按评审意见撤回）。改写调用只要一段直出的短文本，思考内容会占用输出预算与这 30 s；Small 角色未配置时回落到主模型，问题更明显。因此改写调用在 `RequestOverrides` 的作用域内带上思考控制，内核兼容路径在编码请求时读取该作用域。
 
-作用域只包住这一次 `provider.complete`，会话里其他模型调用的思考设置不变；协议不支持思考开关时模型运行时按「控制项降级」忽略它，请求照常发出。
+控制按「关闭思考 → 最低推理强度 → 不控制」逐级尝试（`ThinkingControl`）：第一次带 `thinking: Some(ThinkingConfig::Disabled)`（openai-chat 协议的请求体带 `thinking: {type: disabled}`）；模型调用以 `Validation` 失败时换下一种——`reasoning_effort: Some("low")`（请求体带 `thinking: {type: enabled}` 与 `reasoning_effort: low`）；仍被拒绝则不带任何控制重发。被拒绝的请求在模型生成之前就返回，不占用输出预算与时限。其他失败分类（限流、不可用、超时等）不因此重试，保持单次尝试。
+
+依据（真实模型，`zhipu/glm-5.4`）：网关对 `thinking.type = disabled` 返回 HTTP 400（错误码 1210，「该模型始终思考，不支持关闭思考；请使用 low、high 或 max」），只带 `thinking: {type: disabled}` 的第一版会让 optimize 直接失败；`thinking: {type: enabled}` 加 `reasoning_effort: low` 返回 200。作用域只包住每一次 `provider.complete`，会话里其他模型调用的思考设置不变。
 
 ### D4. suggestion 的词数与句末标点
 
@@ -124,6 +126,12 @@ routed_skills: []
 
 配套可观测性：compact-auto 在开始等待压缩时记 `compact_auto_turn_waiting`（`tokens`），结束时记 `compact_auto_turn_resumed`（`waited_ms`、`succeeded`），把「轮次开始卡了多久」与 compact 主流程、模型调用的耗时对应起来。
 
+### D10. 转录行编码显式排序
+
+现状：`encode_line` 先写 `type`、`subtype`、`uuid`、`timestamp`，其余键按 `serde_json::Map` 自身的顺序写出。工作区里其他 crate 启用 `serde_json/preserve_order` 后，映射保持插入顺序，同一行在不同构建下的键序不同，既有用例「其余键按键名排序」失败。
+
+决定：其余顶层键与嵌套对象的键都按键名显式排序（`SortedValue`），数组保持元素顺序，顶层非对象条目原样写出。落盘行格式不再随特性统一变化；读取方按键取值，不受影响。
+
 ## Test Design
 
 期望值均为字面量，在写测试前锁定。`S` 同文件结构表。
@@ -148,6 +156,10 @@ routed_skills: []
 | T16 | 流中断的映射 | `stream_failure(category, response_started)` | `(ResourceExhausted, true)` 为 `Engine("summary response exceeded the model transport byte limit")`；`(ResourceExhausted, false)` 为 `PromptTooLong`；`(Timeout, true)` 为 `Engine("summary model call failed: Timeout")` |
 | T17 | 流中断不重发 | 假客户端第一次返回 T16 的 `Engine` 错误 | 返回该错误；摘要提示词只发出 1 次 |
 | T23 | 摘要失败不等待轨迹 | 摘要与轨迹调用都先挂起；先放行摘要并返回 `Engine("boom")`，轨迹调用保持挂起 | 压缩在 5 s 内以 `Engine("boom")` 结束；轨迹调用已发出 1 次 |
+| T24 | 思考控制退到最低推理强度 | 假模型第一次以 `Validation` 失败、第二次回复「Clearer rewrite.」 | 返回「Clearer rewrite.」；调用 2 次，第 1 次思考开关为 `Some(false)`，第 2 次思考开关为 `None`、推理强度为 `Some("low")` |
+| T25 | 思考控制全部被拒 | 假模型前两次以 `Validation` 失败、第三次回复 | 调用 3 次，第 3 次思考开关与推理强度都是 `None` |
+| T26 | 其他失败不换控制重试 | 假模型第一次以 `RateLimited` 失败 | 返回 `model call failed: RateLimited`；只调用 1 次 |
+| T27 | 转录行键序 | 顶层与嵌套对象键乱序输入 | 顶层先写四个引导键，其余键与嵌套对象键按键名排序（既有用例） |
 | T18 | 用户输入计入轮次 | 3 组「用户问 / 助手答」 | `count_recap_turns == 6`；返回「回顾」，模型调用 1 次 |
 | T19 | 轮次不足 | 2 组「用户问 / 助手答」 | `count_recap_turns == 4`；返回 `NoTurn`，不调用模型 |
 | T20 | 未回复的用户输入 | 2 组对话再加 1 条用户消息 | `count_recap_turns == 5`；返回「回顾」，模型调用 1 次 |

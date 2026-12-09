@@ -41,6 +41,8 @@ pub struct RecordedModelCall {
     pub received_at: Instant,
     /// 调用发生时生效的思考开关：`Some(false)` 表示调用方要求关闭思考，`None` 表示没有要求。
     pub thinking: Option<bool>,
+    /// 调用发生时生效的推理强度；没有要求时为 `None`。
+    pub reasoning_effort: Option<String>,
 }
 
 /// 所有假模型共用的调用记录。
@@ -59,6 +61,12 @@ pub enum Reply {
     Tool,
     /// 调用失败。
     Fail,
+    /// 前若干次调用以指定分类失败，之后的调用回复文本；用来观察调用方是否换一种方式重试。
+    Reject {
+        times: u32,
+        category: ErrorCategory,
+        then: &'static str,
+    },
     /// 永不回复。
     Hang,
 }
@@ -102,6 +110,7 @@ impl ModelAdapter for FakeModel {
             thinking: RequestOverrides::current()
                 .thinking
                 .map(|thinking| thinking != ThinkingConfig::Disabled),
+            reasoning_effort: RequestOverrides::current().reasoning_effort,
         });
         match self.reply {
             Reply::Text(text) => finished(Ok(text_reply(ModelAction::Final(text.into())))),
@@ -123,6 +132,17 @@ impl ModelAdapter for FakeModel {
                 text: "not a title".into(),
             })))),
             Reply::Fail => finished(Err(ModelFailure::from(ErrorCategory::Unavailable))),
+            Reply::Reject {
+                times,
+                category,
+                then,
+            } => {
+                if self.calls.lock().unwrap().len() <= times as usize {
+                    finished(Err(ModelFailure::from(category)))
+                } else {
+                    finished(Ok(text_reply(ModelAction::Final(then.into()))))
+                }
+            }
             Reply::Hang => Box::pin(stream::pending()),
         }
     }
