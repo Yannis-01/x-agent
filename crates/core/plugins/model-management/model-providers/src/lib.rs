@@ -241,6 +241,7 @@ impl LoopbackModelProvider {
         }
     }
 
+    /// 使用当前 Turn 的凭据发送回环请求，将 SSE 或 JSON 结果统一成内核分片。
     fn stream_chunks<'a>(
         &'a self,
         request: KernelModelRequest<'a>,
@@ -284,6 +285,7 @@ impl LoopbackModelProvider {
         })
     }
 
+    /// 有版本化凭据解析器时读取本轮固定的 Bearer，否则使用启动时配置的静态凭据。
     async fn request_bearer(
         &self,
         context: &CallContext,
@@ -327,6 +329,7 @@ impl KernelModelProvider for LoopbackModelProvider {
     }
 }
 
+/// 聚合内核流到唯一终态，同时逐段转发正文供已有的预览消费者使用。
 async fn collect_reply(
     mut chunks: ModelChunkStream<'_>,
     context: &CallContext,

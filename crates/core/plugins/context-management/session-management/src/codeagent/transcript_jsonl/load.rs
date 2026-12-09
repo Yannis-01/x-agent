@@ -41,7 +41,7 @@ use context_management_contracts::transcript::transcript::{EntryRecord, Revision
 use tokio::sync::OnceCell;
 use tokio::task::spawn_blocking;
 
-use super::format::{parse_record, split_lines};
+use super::format::{BranchHead, RecordKind, branch_head, parse_record, record_kind, split_lines};
 
 const LOG_TARGET: &str = "codeagent_transcript_jsonl";
 
@@ -65,6 +65,8 @@ const FIRST_LINE: usize = 1;
 pub struct LoadedTranscript {
     /// 已解析记录；每条的 `revision` 优先取行内持久化值。版本头固定标为修订 0，不占号。
     pub records: Vec<EntryRecord>,
+    /// 分支基线指针：文件头部声明了父会话时给出（branch 形态 fork 的产物）。
+    pub(crate) branch: Option<BranchHead>,
     /// 读取失败（区别于文件确实不存在/为空）；失败结果不得用于初始化写入修订与父链。
     pub(crate) read_failed: bool,
     /// 版本头声明的格式版本；文件为空或没有版本头时为 `None`。
@@ -77,17 +79,26 @@ impl LoadedTranscript {
         self.records
             .iter()
             .filter(|record| {
-                super::format::record_kind(&record.entry) != Some(super::format::RecordKind::Format)
+                !matches!(
+                    record_kind(&record.entry),
+                    Some(RecordKind::Format | RecordKind::Branch)
+                )
             })
             .map(|record| record.revision)
             .max()
             .map_or(0, |revision| revision.saturating_add(1))
     }
 
+    /// 分支基线边界：文件头部指向父会话时给出，`None` 表示自包含转录。
+    pub fn branch(&self) -> Option<&BranchHead> {
+        self.branch.as_ref()
+    }
+
     /// 一个新的空结果（每次调用都是新实例；空结果不进缓存）。
     pub fn empty() -> Arc<Self> {
         Arc::new(Self {
             records: Vec::new(),
+            branch: None,
             read_failed: false,
             format: None,
         })
@@ -327,6 +338,7 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
             );
             return Arc::new(LoadedTranscript {
                 records: Vec::new(),
+                branch: None,
                 read_failed: true,
                 format: None,
             });
@@ -339,8 +351,10 @@ fn load_from_disk(path: &Path) -> Arc<LoadedTranscript> {
     };
     let mut records = records;
     let format = mark_version_header(&mut records);
+    let branch = records.iter().find_map(|record| branch_head(&record.entry));
     Arc::new(LoadedTranscript {
         records,
+        branch,
         read_failed,
         format,
     })
@@ -366,10 +380,17 @@ fn mark_version_header(records: &mut [EntryRecord]) -> Option<u64> {
     records[0].revision = 0;
     // 有行内修订号的条目（本后端自己写的）已经是「版本头不占号」的口径；只有按物理位置
     // 兜底编号的条目（手写夹具）才需要整体前移一位。
-    for (index, record) in records.iter_mut().enumerate().skip(1) {
-        if record.entry.get(super::format::INTERNAL_REVISION).is_none() {
-            record.revision = index.saturating_sub(1) as Revision;
+    // 分支基线指针同样不占修订号：它只声明基线来源，读侧在拼接基线时剔除。
+    let mut content_index: Revision = 0;
+    for record in records.iter_mut().skip(1) {
+        if record_kind(&record.entry) == Some(RecordKind::Branch) {
+            record.revision = 0;
+            continue;
         }
+        if record.entry.get(super::format::INTERNAL_REVISION).is_none() {
+            record.revision = content_index;
+        }
+        content_index = content_index.saturating_add(1);
     }
     Some(version.unwrap_or(0))
 }

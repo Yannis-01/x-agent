@@ -11,7 +11,7 @@ use context_management_contracts::context::context::{ContextData, ViewError};
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::service::{ContextQueryResultEvent, ContextService};
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind};
+use context_management_contracts::session::{Message, MessageBlock, MessageKind, SessionError};
 use context_management_contracts::validate_session_id;
 use core_contracts::{ModelRef, SessionId};
 use serde::Deserialize;
@@ -54,8 +54,12 @@ pub(crate) fn register(
                 let session = session.clone();
                 async move {
                     // 窗口与用量必须按会话当前模型解析，否则会落到占位模型上。
-                    let model = crate::codeagent::model_service::session_model(&root, &session_id)
-                        .unwrap_or_else(default_model);
+                    let model = crate::codeagent::model_service::session_model_or_transcript(
+                        &root,
+                        &SessionId::from(session_id.clone()),
+                    )
+                    .await
+                    .unwrap_or_else(default_model);
                     get(
                         &context,
                         Some(&breakdown),
@@ -80,6 +84,49 @@ fn default_model() -> ModelRef {
     }
 }
 
+/// 确保会话的上下文已打开：已登记的上下文直接复用；未登记时经 `create_session_context`
+/// 打开，由它加载会话并登记上下文。
+///
+/// 只对已存在的会话打开：`create_session_context` 对不存在的会话会新建，而查询不能产生这个
+/// 副作用，所以先打开会话确认它存在；不存在的会话仍按会话不存在返回。
+async fn ensure_context_open(
+    context: &ContextService,
+    session: Option<&Arc<SessionService>>,
+    id: &SessionId,
+) -> Result<(), ApiError> {
+    if context
+        .api
+        .get_session_context(id)
+        .await
+        .map_err(view_error)?
+        .is_some()
+    {
+        return Ok(());
+    }
+    let Some(session) = session else {
+        // 没有会话服务时无法确认会话是否存在：交给统计按会话不存在处理。
+        return Ok(());
+    };
+    session
+        .api
+        .open_session(id, None)
+        .await
+        .map_err(session_error)?;
+    match context.api.create_session_context(id).await {
+        // 并发请求已抢先打开：上下文已就绪。
+        Err(ViewError::SessionAlreadyExists) => Ok(()),
+        result => result.map(|_| ()).map_err(view_error),
+    }
+}
+
+/// 会话服务的错误信封：会话不存在 404，其余 500。
+fn session_error(error: SessionError) -> ApiError {
+    match error {
+        SessionError::NotFound => ApiError::not_found("session.not_found", "session not found"),
+        error => ApiError::internal(format!("{error:?}")),
+    }
+}
+
 async fn get(
     context: &ContextService,
     breakdown: Option<&crate::codeagent::context::Context>,
@@ -92,6 +139,8 @@ async fn get(
     // 与会话端点一致：格式不对的会话 ID 是参数错误，不是"会话不存在"。
     validate_session_id(&id)
         .map_err(|_| ApiError::invalid_request("session.invalid_request", "invalid session id"))?;
+    // 会话的上下文尚未打开时（服务重启或会话被回收后）先打开，再统计。
+    ensure_context_open(context, session, &id).await?;
     let data = context
         .api
         .analyze_context(&id, None, model.clone())

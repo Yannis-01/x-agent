@@ -2,9 +2,11 @@
 //!
 //! 这个 crate 负责文件头的提取、名称的校验，以及技能和命令的调用策略字段的
 //! 解析和校验；几个扩展插件都使用它，这样它们在磁盘格式上的基本行为就不会
-//! 出现差异。
+//! 出现差异。按目录扫描并加载技能文件和命令文件（[`scan_skills`]、
+//! [`scan_commands`]）的过程也在这里，内置的文件系统来源和插件来源共用。
 
 pub mod frontmatter;
+pub mod loaders;
 pub mod paths;
 pub mod policy;
 pub mod usage;
@@ -13,6 +15,7 @@ pub use frontmatter::{
     Frontmatter, FrontmatterText, parse_frontmatter, read_frontmatter_file, read_text_file,
     split_frontmatter,
 };
+pub use loaders::{LoadedCommand, LoadedSkill, scan_commands, scan_skills};
 pub use paths::{display_path, validate_agent_name, validate_command_name, validate_skill_name};
 pub use policy::{
     CommandFields, FieldIssue, FieldReport, Policy, RunContext, Shell, SkillFields, glob_is_valid,

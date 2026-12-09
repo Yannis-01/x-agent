@@ -102,9 +102,7 @@ impl SessionPermissionMode {
 
     fn validate_session_id(session_id: &str) -> Result<(), PermissionError> {
         if session_id.trim().is_empty() {
-            return Err(PermissionError::InvalidRequest(
-                "empty session id".into(),
-            ));
+            return Err(PermissionError::InvalidRequest("empty session id".into()));
         }
         Ok(())
     }
@@ -344,9 +342,9 @@ impl SessionPermissionMode {
         let _write = self.write.lock().await;
         let old = {
             let data = self.lock()?;
-            if let Some((revision, mode, applied)) =
-                data.receipts
-                    .get(&(session_id.to_owned(), command.to_owned()))
+            if let Some((revision, mode, applied)) = data
+                .receipts
+                .get(&(session_id.to_owned(), command.to_owned()))
             {
                 return Self::replay(revision, mode, applied, expected, target);
             }
@@ -372,9 +370,9 @@ impl SessionPermissionMode {
         // 先在不改动内存的情况下检查回执和版本，再保存；保存成功后才更新内存。
         {
             let data = self.lock()?;
-            if let Some((revision, mode, applied)) =
-                data.receipts
-                    .get(&(session_id.to_owned(), command.to_owned()))
+            if let Some((revision, mode, applied)) = data
+                .receipts
+                .get(&(session_id.to_owned(), command.to_owned()))
             {
                 return Self::replay(revision, mode, applied, expected, target);
             }

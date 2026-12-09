@@ -16,6 +16,15 @@ case "${0##*/}" in
     runWithLog) shift 3; exec "$@" ;;
     saveReport) cat > "$STATE/report" ;;
     saveDist)
+        if [[ $1 == *.whl ]]; then
+            [[ ! -e "$STATE/wheel-save.fail" ]] || exit 61
+            for wheel in "$@"; do cat "$wheel"; done > "$STATE/saved-wheel"
+            exit 0
+        fi
+        if [[ $1 == *.crate ]]; then
+            [[ $# == 2 && -f $1 && -f $2 ]]
+            exit
+        fi
         [[ ! -e "$STATE/saveDist.fail" ]] || exit 53
         find "$@" -type f -print > "$STATE/dist"
         echo saved >> "$STATE/saveDist.calls"

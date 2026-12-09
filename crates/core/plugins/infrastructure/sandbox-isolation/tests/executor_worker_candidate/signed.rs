@@ -1,7 +1,7 @@
 //! 签名包工件只用来绑定身份，测试通过进程内 RPC 运行受信任的只读适配器。
 
-use codeagent_plugin_extension_management::PluginManifestExt as _;
 use super::*;
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::{
     TrustedKeyRing, VerifiedPluginPackage, verify_zip_package, zip_signing_payload,
 };

@@ -1,13 +1,16 @@
 use super::{
     LoopContext, LoopEngine,
-    part_events_invoke::{ToolPartLocation, emit_part_updated},
-    part_snapshot::{PartIdentity, now_ms, tool_completed, tool_failed},
     session_append_invoke::{append_tool_results, session_service},
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
-use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolResult};
+use crate::v2::envelope::envelope;
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopErrorReason, ToolFailureKind, ToolResult,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use cordis_plugin_sdk::Event as _;
 use model_access_contracts::inference::ContentBlock;
-use std::{future::Future, pin::Pin};
+use std::{collections::HashSet, future::Future, pin::Pin, sync::Mutex};
 use tool_execution_contracts::ToolPreparedCall;
 
 impl LoopEngine {
@@ -21,7 +24,13 @@ impl LoopEngine {
         &self,
         ctx: &mut LoopContext,
     ) -> Result<(), (LoopErrorReason, String)> {
-        let results = BatchRunner { runtime: self, ctx }.run_batch().await;
+        let results = BatchRunner {
+            runtime: self,
+            ctx,
+            completed: Mutex::new(HashSet::new()),
+        }
+        .run_batch()
+        .await;
         // 工具调用计数按模型给出的调用数量累计，与执行方式和单个调用的结果无关。
         let count = u32::try_from(ctx.current_turn.tool_calls.len()).unwrap_or(u32::MAX);
         ctx.payload.turn.tool_results = results;
@@ -41,68 +50,76 @@ impl LoopEngine {
             .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
 
-    /// 一个工具调用有了结果时更新它的内容块：客户端在模型输出工具调用时只收到运行中
-    /// 的状态，没有终态时会把这次调用显示为已取消。找不到对应的内容块时没有可更新的
-    /// 目标，什么也不发。
+    /// 这次调用和它在模型回复里对应的内容块的位置；模型输出这次调用时记录。
     ///
-    /// 逐个执行的调用在各自返回时发布；同时执行的调用在整批都返回后按调用顺序发布。
-    fn publish_tool_state(
+    /// 模型的回复没有成功结束的轮次里没有记录内容块，调用事件没有可定位的位置，不发布。
+    fn tool_call_site<'a>(
+        &self,
+        ctx: &'a LoopContext,
+        index: usize,
+    ) -> Option<(ToolCallRef<'a>, ev::BlockLocation)> {
+        let call = tool_call_at(ctx, index)?;
+        let block = ctx.tool_blocks.get(call.id).cloned()?;
+        Some((call, block))
+    }
+
+    /// 一个工具调用即将交给工具运行时：发布开始事件，载荷带模型给出的调用和内容块的位置。
+    fn notify_tool_started(&self, ctx: &LoopContext, index: usize) {
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let Some((call, block)) = self.tool_call_site(ctx, index) else {
+            return;
+        };
+        let emitted = plugin_ctx.emit::<ev::ToolCallStartedEvent>(envelope(
+            ev::ToolCallStartedEvent::NAME,
+            ctx.input.session_id.to_string(),
+            ev::ToolCallStarted {
+                session_id: ctx.input.session_id.clone(),
+                run_id: ctx.input.run_id.clone(),
+                turn_id: ctx.current_turn.summary.turn_id.clone(),
+                call_id: call.id.to_owned(),
+                tool: call.name.to_owned(),
+                input: call.input.clone(),
+                block,
+            },
+        ));
+        Self::report_emit_failure("loop.tool_call_started", emitted);
+    }
+
+    /// 一个工具调用有了结果：发布结束事件，载荷带结果和结束时间。
+    ///
+    /// `effective` 是工具运行时报告的实际生效的调用参数；没有时用模型给出的参数。
+    fn notify_tool_completed(
         &self,
         ctx: &LoopContext,
-        id: &str,
-        name: &str,
-        input: &serde_json::Value,
+        index: usize,
+        effective: Option<&serde_json::Value>,
         result: &ToolResult,
     ) {
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
             return;
         };
-        let Some(location) = ctx.tool_parts.get(id).cloned() else {
+        let Some((call, block)) = self.tool_call_site(ctx, index) else {
             return;
         };
-        let ToolPartLocation {
-            session_id,
-            message_id,
-            part_id,
-            started_at_ms,
-        } = location;
-        let identity = PartIdentity {
-            session_id,
-            message_id,
-            part_id,
-        };
-        let ended_at_ms = now_ms();
-        let part = match result {
-            ToolResult::Completed(output) => tool_completed(
-                &identity,
-                id,
-                name,
-                input,
-                output,
-                started_at_ms,
-                ended_at_ms,
-            ),
-            ToolResult::Cancelled => tool_failed(
-                &identity,
-                id,
-                name,
-                input,
-                "operation was cancelled",
-                started_at_ms,
-                ended_at_ms,
-            ),
-            ToolResult::Failed(error) | ToolResult::Rejected(error) => tool_failed(
-                &identity,
-                id,
-                name,
-                input,
-                error,
-                started_at_ms,
-                ended_at_ms,
-            ),
-            ToolResult::Skipped | ToolResult::OutcomeUnknown => return,
-        };
-        let _ = emit_part_updated(plugin_ctx, &identity.session_id, part);
+        let input = effective.unwrap_or(call.input);
+        let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(envelope(
+            ev::ToolCallCompletedEvent::NAME,
+            ctx.input.session_id.to_string(),
+            ev::ToolCallCompleted {
+                session_id: ctx.input.session_id.clone(),
+                run_id: ctx.input.run_id.clone(),
+                turn_id: ctx.current_turn.summary.turn_id.clone(),
+                call_id: call.id.to_owned(),
+                tool: call.name.to_owned(),
+                input: input.clone(),
+                block,
+                result: result.clone(),
+                ended_at_ms: super::reply_events_invoke::now_ms(),
+            },
+        ));
+        Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }
 
@@ -115,6 +132,9 @@ struct BatchRunner<'a, R> {
     ctx: &'a LoopContext,
     /// 准备和执行工具调用的地方。
     runtime: &'a R,
+    /// 已经发布过结束事件的调用下标。同时执行的调用在各自返回时发布结束事件，
+    /// 结果归入槽位时不再发布，保证每个调用只发布一次。
+    completed: Mutex<HashSet<usize>>,
 }
 
 impl<R: BatchRuntime> BatchRunner<'_, R> {
@@ -202,9 +222,20 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         result: ToolResult,
         effective: Option<serde_json::Value>,
     ) {
-        self.runtime
-            .settle(self.ctx, index, &result, effective.as_ref());
+        self.notify_completed(index, &result, effective.as_ref());
         slots.put(index, result);
+    }
+
+    /// 发布一次调用的结束事件；同一个调用只发布一次。
+    fn notify_completed(
+        &self,
+        index: usize,
+        result: &ToolResult,
+        effective: Option<&serde_json::Value>,
+    ) {
+        if self.completed.lock().unwrap().insert(index) {
+            self.runtime.completed(self.ctx, index, result, effective);
+        }
     }
 
     /// 把从 `from` 起的每个调用记为同一个结果：这些调用不再准备或执行，各有一个结果。
@@ -269,6 +300,10 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         let PreparedSlot::Runnable { call, .. } = slot else {
             return;
         };
+        // 运行已经取消时不再调用工具运行时，这个调用没有开始，也就没有开始事件。
+        if !self.ctx.is_cancelled() {
+            self.runtime.started(self.ctx, index);
+        }
         let (result, effective) = self.invoke_or_cancel(call.clone()).await;
         self.record(slots, index, result, effective);
     }
@@ -317,7 +352,13 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
             .collect();
         let executed: Vec<(usize, ToolResult, Option<serde_json::Value>)> =
             futures_util::future::join_all(running.into_iter().map(|(index, call)| async move {
+                // 运行已经取消时不再调用工具运行时，这个调用没有开始，也就没有开始事件。
+                if !self.ctx.is_cancelled() {
+                    self.runtime.started(self.ctx, index);
+                }
                 let (result, effective) = self.invoke_or_cancel(call).await;
+                // 同时执行的调用互不等待：结果一返回就发布结束事件。
+                self.notify_completed(index, &result, effective.as_ref());
                 (index, result, effective)
             }))
             .await;
@@ -368,11 +409,12 @@ trait BatchRuntime {
         call: ToolPreparedCall,
     ) -> Pin<Box<dyn Future<Output = (ToolResult, Option<serde_json::Value>)> + Send + 'a>>;
 
-    /// 一个调用得到了结果。默认什么都不做，所以不连接宿主的替身运行时不需要处理它；
-    /// 真实的工具运行时在这里发布这次调用的终态。
-    ///
-    /// `index` 是这次调用在本轮里的下标，调用本身按这个下标从 `ctx` 里取。
-    fn settle(
+    /// 一个调用即将执行。默认什么都不做；真实的工具运行时在这里发布开始事件。
+    fn started(&self, _ctx: &LoopContext, _index: usize) {}
+
+    /// 一个调用得到了结果。默认什么都不做；真实的工具运行时在这里发布结束事件。
+    /// 同时执行的调用在各自返回时调用，所以每个调用的结束事件紧跟它自己的结果。
+    fn completed(
         &self,
         _ctx: &LoopContext,
         _index: usize,
@@ -398,24 +440,18 @@ impl BatchRuntime for LoopEngine {
         Box::pin(self.invoke_tool(call))
     }
 
-    fn settle(
+    fn started(&self, ctx: &LoopContext, index: usize) {
+        self.notify_tool_started(ctx, index);
+    }
+
+    fn completed(
         &self,
         ctx: &LoopContext,
         index: usize,
         result: &ToolResult,
         effective: Option<&serde_json::Value>,
     ) {
-        let Some(call) = tool_call_at(ctx, index) else {
-            return;
-        };
-        // 展示用实际生效的输入；模型历史与会话仍保留模型原始输入。
-        self.publish_tool_state(
-            ctx,
-            call.id,
-            call.name,
-            effective.unwrap_or(call.input),
-            result,
-        );
+        self.notify_tool_completed(ctx, index, effective, result);
     }
 }
 
@@ -446,7 +482,10 @@ fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
 /// 服务调用出错时一个调用的结果；宿主上下文已失效或服务已撤下，这个调用没有办法再
 /// 取得结果。
 fn unavailable_result() -> ToolResult {
-    ToolResult::Failed("tool runtime is unavailable".into())
+    ToolResult::Failed {
+        kind: ToolFailureKind::Unavailable,
+        detail: "tool runtime is unavailable".into(),
+    }
 }
 
 /// 按调用顺序取出全部结果。

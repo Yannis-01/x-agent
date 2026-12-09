@@ -69,7 +69,11 @@ impl ModelAdapter for Fixture {
         Box::pin(stream::iter([
             ModelChunk::TextDelta {
                 block_index: 0,
-                text: "hello".into(),
+                text: "he".into(),
+            },
+            ModelChunk::TextDelta {
+                block_index: 0,
+                text: "llo".into(),
             },
             ModelChunk::Finish(Ok(ModelReply {
                 action: ModelAction::Final("hello".into()),
@@ -421,12 +425,12 @@ fn kernel_bridge_and_direct_prepared_call_share_the_adapter_result_and_usage() {
             .unwrap();
         let mut prepared = runtime.bind_model(&model()).unwrap();
         let mut context = context();
-        let emitted = Arc::new(Mutex::new(String::new()));
+        let emitted = Arc::new(Mutex::new(Vec::new()));
         context.set_transient_sink({
             let emitted = emitted.clone();
             move |update| {
                 if let TransientUpdate::Token(text) = update {
-                    emitted.lock().unwrap().push_str(text);
+                    emitted.lock().unwrap().push(text.to_owned());
                 }
             }
         });
@@ -449,7 +453,7 @@ fn kernel_bridge_and_direct_prepared_call_share_the_adapter_result_and_usage() {
         let reply = resolved.complete(request(), context).await.unwrap();
         assert_eq!(reply.usage, USAGE);
         assert_eq!(dispatches.load(Ordering::Relaxed), 2);
-        assert_eq!(emitted.lock().unwrap().as_str(), "hellohello");
+        assert_eq!(*emitted.lock().unwrap(), ["he", "llo", "he", "llo"]);
     });
 }
 
@@ -624,7 +628,7 @@ fn replacement_retires_old_unpolled_calls_and_keeps_started_streams() {
             .unwrap();
         assert!(matches!(
             started.next().await,
-            Some(ModelChunk::TextDelta { .. })
+            Some(ModelChunk::TextDelta { text, .. }) if text == "he"
         ));
 
         handle
@@ -633,6 +637,10 @@ fn replacement_retires_old_unpolled_calls_and_keeps_started_streams() {
         assert!(
             matches!(pending.next().await, Some(ModelChunk::Finish(Err(failure))) if failure.category == ErrorCategory::Unavailable)
         );
+        assert!(matches!(
+            started.next().await,
+            Some(ModelChunk::TextDelta { text, .. }) if text == "llo"
+        ));
         assert!(matches!(
             started.next().await,
             Some(ModelChunk::Finish(Ok(_)))

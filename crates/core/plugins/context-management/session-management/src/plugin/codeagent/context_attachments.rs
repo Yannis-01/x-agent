@@ -1,27 +1,25 @@
-//! `context-attachments` 的 Cordis 适配入口：在会话创建/恢复与轮次开始/结束事件上触发附件
-//! 收集，并把 ContextAttachments 绑定进 `ContextAttachmentsService` 发布到运行代次。
+//! `context-attachments` 的 Cordis 适配入口：订阅 agent loop 的生命周期，把收集结果写入会话，
+//! 并把 ContextAttachments 绑定进 `ContextAttachmentsService` 发布到运行代次。
 //!
-//! 服务类型与事件由共享契约层 `core-services` 定义，本 crate 只负责生命周期：
+//! 服务类型与事件由共享契约层定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 注册监听、提供服务实例；
-//! 调用方只依赖 `core-services` 即可按 `ContextAttachmentsService::NAME` 解析，不需要依赖本插件。
+//! 调用方只依赖契约即可按 `ContextAttachmentsService::NAME` 解析，不需要依赖本插件。
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::context::context_attachments::{
-    CollectType, SessionCreateEvent, SessionRestoreEvent,
+use agent_runtime_contracts::services::execution_and_scheduling::LoopLifecycleHook;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use context_management_contracts::context::service::{
+    ContextAttachmentsService, ContextTokenMeterService,
 };
-use context_management_contracts::context::service::ContextAttachmentsService;
-use context_management_contracts::pending_deps::{TurnEndEvent, TurnStartEvent};
-use context_management_contracts::session::service::{
-    SessionClosedEvent, SessionCreatedEvent, SessionService, SessionStateRestoredEvent,
-};
+use context_management_contracts::session::service::{SessionClosedEvent, SessionService};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
 
-use crate::codeagent::context_attachments::ContextAttachments;
+use crate::codeagent::context_attachments::{ContextAttachments, LifecycleCollect};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ContextAttachmentsPluginError {
@@ -50,7 +48,12 @@ impl Plugin for ContextAttachmentsPlugin {
 
     fn inject(&self, (): &Self::Input) -> InjectSpec {
         // 附件消息经 SessionService 写入：会话服务就绪后本插件才启动。
-        InjectSpec::none().require::<SessionService>()
+        // 预算裁剪与静态段限流按 context-token-meter 的计量结果执行：声明为可选依赖，
+        // 宿主未提供计量服务时插件照常激活，本次收集的附件全部保留。
+        // 计量服务须先于本插件发布：晚发布会让框架重启本插件，旧实例上登记的静态段随之失效。
+        InjectSpec::none()
+            .require::<SessionService>()
+            .optional::<ContextTokenMeterService>()
     }
 
     async fn apply(
@@ -61,68 +64,25 @@ impl Plugin for ContextAttachmentsPlugin {
         let session = context.service_snapshot::<SessionService>()?;
         let attachments = Arc::new(ContextAttachments::new(session, context.clone()));
 
-        // 收集与写入的失败已在业务层记录（fail-open），不向事件发布方传播。
-        context.on(Listener::<SessionCreatedEvent>::observer({
+        // 用户输入提交 / 轮次开始 / 轮次结束三个时机都来自 agent loop 的生命周期：
+        // 本插件只订阅，不要求执行侧发出任何附件相关事件。生命周期是 waterfall，
+        // 这里只旁路收集，载荷原样传给下一个订阅方；收集与写入的失败已在业务层记录
+        // （fail-open），不影响运行。写入侧的日期去重保证两个时机并发收集时只落一条跨日通知。
+        context.on(Listener::<LoopLifecycleWaterfall>::around({
             let attachments = Arc::clone(&attachments);
-            move |_, payload| {
+            move |_, hook: LoopLifecycleHook, next| {
                 let attachments = Arc::clone(&attachments);
-                async move {
-                    let _ = attachments
-                        .on_session_create(SessionCreateEvent {
-                            session_id: payload.session_id,
-                            messages: Vec::new(),
-                            collect_type: CollectType::SessionCreate,
-                        })
-                        .await;
-                    Ok(())
-                }
-            }
-        })
-        .options(ListenerOptions::global()))?;
-        context.on(Listener::<SessionStateRestoredEvent>::observer({
-            let attachments = Arc::clone(&attachments);
-            move |_, payload| {
-                let attachments = Arc::clone(&attachments);
-                async move {
-                    let _ = attachments
-                        .on_session_restore(SessionRestoreEvent {
-                            session_id: payload.session_id,
-                            messages: Vec::new(),
-                            collect_type: CollectType::SessionRestore,
-                        })
-                        .await;
-                    Ok(())
-                }
+                Box::pin(async move {
+                    if let Some(collect) = LifecycleCollect::of(&hook) {
+                        let _ = attachments.on_lifecycle(collect).await;
+                    }
+                    next.run(hook).await
+                })
             }
         })
         .options(ListenerOptions::global()))?;
 
-        // agentloop 的用户输入轮：载荷原样交给编排层，附件收集入口即此订阅（设计 §3258 事件表）。
-        context.on(Listener::<TurnStartEvent>::observer({
-            let attachments = Arc::clone(&attachments);
-            move |_, payload| {
-                let attachments = Arc::clone(&attachments);
-                async move {
-                    let _ = attachments.on_turn_start(payload).await;
-                    Ok(())
-                }
-            }
-        })
-        .options(ListenerOptions::global()))?;
-        // agentloop 的工具循环轮：只收集全线程与主线程附件，不重复收集用户输入。
-        context.on(Listener::<TurnEndEvent>::observer({
-            let attachments = Arc::clone(&attachments);
-            move |_, payload| {
-                let attachments = Arc::clone(&attachments);
-                async move {
-                    let _ = attachments.on_turn_end(payload).await;
-                    Ok(())
-                }
-            }
-        })
-        .options(ListenerOptions::global()))?;
-
-        // 会话关闭：丢弃该会话的预取槽位、累计字节与自留项日期状态。
+        // 会话关闭：丢弃该会话的自留项日期状态。
         context.on(Listener::<SessionClosedEvent>::observer({
             let attachments = Arc::clone(&attachments);
             move |_, payload| {

@@ -44,15 +44,26 @@ fn sessions() -> ServiceSessions {
 
 #[test]
 fn message_info_puts_identity_fields_directly_in_info() {
-    let user = message(MessageRole::User, "m-1", vec![MessageBlock::Text("hi".into())]);
+    let user = message(
+        MessageRole::User,
+        "m-1",
+        vec![MessageBlock::Text("hi".into())],
+    );
     let info = context_events::message_info(&user, "s", None).unwrap();
     assert_eq!(info["id"], "m-1", "{info}");
     assert_eq!(info["sessionID"], "s", "{info}");
     assert_eq!(info["role"], "user", "{info}");
     assert!(info["parentID"].is_null(), "{info}");
-    assert!(info.get("message").is_none(), "content travels in message.updated: {info}");
+    assert!(
+        info.get("message").is_none(),
+        "content travels in message.updated: {info}"
+    );
 
-    let assistant = message(MessageRole::Assistant, "m-2", vec![MessageBlock::Text("hello".into())]);
+    let assistant = message(
+        MessageRole::Assistant,
+        "m-2",
+        vec![MessageBlock::Text("hello".into())],
+    );
     let info = context_events::message_info(&assistant, "s", Some("m-1")).unwrap();
     assert_eq!(info["role"], "assistant", "{info}");
     assert_eq!(info["parentID"], "m-1", "{info}");
@@ -87,7 +98,10 @@ fn message_body_info_carries_the_full_content() {
     let assistant = message(
         MessageRole::Assistant,
         "m-2",
-        vec![MessageBlock::Text("hello".into()), MessageBlock::Thinking("hmm".into())],
+        vec![
+            MessageBlock::Text("hello".into()),
+            MessageBlock::Thinking("hmm".into()),
+        ],
     );
     let info = context_events::message_body_info(&assistant).unwrap();
     assert_eq!(info["type"], "assistant", "{info}");
@@ -112,10 +126,14 @@ fn permission_request_gets_the_message_that_made_the_tool_call() {
         }],
     );
     sessions.note_tool_calls("s", &call);
-    assert_eq!(sessions.message_for_tool_call("s", "c-1").as_deref(), Some("m-2"));
+    assert_eq!(
+        sessions.message_for_tool_call("s", "c-1").as_deref(),
+        Some("m-2")
+    );
     assert_eq!(sessions.message_for_tool_call("s", "c-unknown"), None);
 
-    let mut payload = json!({ "sessionID": "s", "id": "r-1", "tool": { "callID": "c-1", "messageID": null } });
+    let mut payload =
+        json!({ "sessionID": "s", "id": "r-1", "tool": { "callID": "c-1", "messageID": null } });
     complete_tool_message_id(&sessions, "s", &mut payload);
     assert_eq!(payload["tool"]["messageID"], "m-2", "{payload}");
 
@@ -123,7 +141,8 @@ fn permission_request_gets_the_message_that_made_the_tool_call() {
     complete_tool_message_id(&sessions, "s", &mut unknown);
     assert!(unknown["tool"].is_null(), "{unknown}");
 
-    let mut given = json!({ "sessionID": "s", "id": "r-3", "tool": { "callID": "c-1", "messageID": "m-9" } });
+    let mut given =
+        json!({ "sessionID": "s", "id": "r-3", "tool": { "callID": "c-1", "messageID": "m-9" } });
     complete_tool_message_id(&sessions, "s", &mut given);
     assert_eq!(given["tool"]["messageID"], "m-9", "{given}");
 }

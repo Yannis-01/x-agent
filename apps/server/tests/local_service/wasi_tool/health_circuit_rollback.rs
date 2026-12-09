@@ -1,8 +1,8 @@
 //! 验证在线选版不能绕过同一精确 WASI 包已有的断路器。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use crate::wasi_tool::admin_client::{command, manage};
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 
 #[tokio::test]
 async fn rollback_cannot_publish_a_wasi_candidate_during_cooldown() {

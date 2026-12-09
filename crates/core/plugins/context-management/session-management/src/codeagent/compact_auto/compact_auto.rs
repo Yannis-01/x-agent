@@ -1,15 +1,14 @@
-//! compact-auto：订阅 `agent-runtime/loop-stage` 的 `TurnStart`，做阈值触发与余量告警。
+//! compact-auto：在 agent loop 的 `BeforeTurnStart` 生命周期里做阈值触发与余量告警。
 //!
 //! 触发方只经 compact 的 `request_compaction(trigger=Auto)` 入口启动压缩；压缩怎么压、
 //! 提交与事件编排都在 compact 主流程内完成。本插件只维护阈值、告警与 per-session 熔断。
+//! agent loop 等待生命周期返回：达到阈值时压缩完成后，本轮才会继续装配上下文。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageNotification,
-};
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::Message;
 use context_management_contracts::session::service::SessionService;
@@ -32,8 +31,9 @@ use model_access_contracts::LlmRuntimeService;
 use uuid::Uuid;
 
 use super::config::{
-    AUTOCOMPACT_BUFFER_TOKENS, AutoCompactConfig, MAX_CONSECUTIVE_FAILURES, Thresholds,
-    recursion_guard, should_auto_compact, token_warning_state,
+    AutoCompactConfig, MAX_CONSECUTIVE_FAILURES, Thresholds, UserAutoCompactSettings,
+    autocompact_buffer, read_user_settings, recursion_guard, should_auto_compact,
+    token_warning_state,
 };
 use super::state::AutoCompactTrackingState;
 
@@ -57,14 +57,21 @@ struct AutoTurnStart {
 pub struct CompactAuto {
     run: PluginRunContext,
     config: AutoCompactConfig,
+    /// 设置服务：有它时每轮判定与每次查询都读取用户配置的自动压缩开关与阈值比例。
+    settings: Option<SettingsProvider>,
     sessions: Arc<Mutex<HashMap<SessionId, AutoCompactTrackingState>>>,
 }
 
 impl CompactAuto {
-    pub fn new(run: PluginRunContext, config: AutoCompactConfig) -> Self {
+    pub fn new(
+        run: PluginRunContext,
+        config: AutoCompactConfig,
+        settings: Option<SettingsProvider>,
+    ) -> Self {
         Self {
             run,
             config,
+            settings,
             sessions: Arc::default(),
         }
     }
@@ -74,15 +81,16 @@ impl CompactAuto {
         let Some((tokens, window)) = self.measure(&payload, payload.model_window) else {
             return;
         };
-        let thresholds = self.config.thresholds(window);
-        let warning = token_warning_state(tokens, window, self.config.auto_enabled, thresholds);
+        let config = self.effective_config().await;
+        let thresholds = config.thresholds(window);
+        let warning = token_warning_state(tokens, window, config.auto_enabled, thresholds);
         self.publish_warning(&payload.session_id, warning);
 
-        if self.should_skip(&payload) {
+        if self.should_skip(&payload, &config) {
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = %payload.session_id,
-                disabled = self.config.disabled,
+                disabled = config.disabled,
                 query_source = %payload.query_source.0,
                 "compact_auto_skipped"
             );
@@ -94,71 +102,63 @@ impl CompactAuto {
             payload.turn_id.as_str(),
             tokens,
             thresholds,
+            &config,
         ) {
             self.start_compaction(payload, tokens).await;
         }
     }
 
-    /// `LoopStageEvent` 的轮次开始入口：从运行事件补齐模型和会话消息后复用阈值逻辑。
-    pub async fn on_loop_stage(&self, payload: LoopStageNotification) {
-        if payload.stage != LoopStage::TurnStart {
-            return;
-        }
-        let Some(turn_id) = payload.turn_id else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                "compact_auto_turn_start_without_turn_id"
-            );
-            return;
-        };
+    /// 轮次开始的生命周期入口：补齐会话消息和模型后复用阈值逻辑。
+    ///
+    /// 调用方是 agent loop 等待的 `BeforeTurnStart` waterfall：本方法返回（达到阈值时是
+    /// 压缩完成返回）之后，本轮才会继续装配上下文。
+    pub async fn on_before_turn_start(&self, session_id: SessionId, turn_id: TurnId) {
         let Some(session) = self.run.get::<SessionService>().ok() else {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 "compact_auto_session_service_unavailable"
             );
             return;
         };
         let Some(messages) = session
-            .call(|service, _| service.api.get_session_messages(&payload.session_id, None))
+            .call(|service, _| service.api.get_session_messages(&session_id, None))
             .ok()
             .and_then(Result::ok)
             .map(|view| view.messages)
         else {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 "compact_auto_session_messages_unavailable"
             );
             return;
         };
-        // 首个 TurnStart 发生在用户消息落库前，此时没有可压缩的对话区间；等下一轮再触发，
-        // 避免把一次必然失败的压缩计入熔断。
+        // 首个轮次开始时可能还没有落库的用户消息，此时没有可压缩的对话区间；等下一轮再
+        // 触发，避免把一次必然失败的压缩计入熔断。
         if messages.len() < 2 {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 messages = messages.len(),
                 "compact_auto_not_enough_messages"
             );
             return;
         }
-        let Some((model, model_window)) = self.query_resolved_model(&payload.session_id).await
-        else {
+        let Some((model, model_window)) = self.query_resolved_model(&session_id).await else {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 "compact_auto_model_unavailable"
             );
             return;
         };
         self.on_turn_start(AutoTurnStart {
-            session_id: payload.session_id,
+            session_id,
             turn_id,
             model,
             model_window,
-            // TODO(compact-auto): LoopStageNotification 暂不带本轮取消令牌；
+            // TODO(compact-auto): 生命周期载荷暂不带本轮取消令牌；
             // 先使用独立令牌，接入 Run 取消后再改为随 Turn 中止。
             cancellation: CancellationToken::new(),
             messages,
@@ -167,8 +167,8 @@ impl CompactAuto {
         .await;
     }
 
-    fn should_skip(&self, payload: &AutoTurnStart) -> bool {
-        self.config.disabled || recursion_guard(&payload.query_source)
+    fn should_skip(&self, payload: &AutoTurnStart, config: &AutoCompactConfig) -> bool {
+        config.disabled || recursion_guard(&payload.query_source)
     }
 
     fn begin_attempt(
@@ -177,14 +177,37 @@ impl CompactAuto {
         turn_id: &str,
         tokens: u64,
         thresholds: Thresholds,
+        config: &AutoCompactConfig,
     ) -> bool {
         let mut sessions = self.sessions();
         let state = sessions.entry(session_id.clone()).or_default();
         state.on_turn_start(turn_id);
         let allowed = !state.breaker_open()
             && !state.compacted
-            && should_auto_compact(tokens, self.config.auto_enabled, thresholds);
+            && should_auto_compact(tokens, config.auto_enabled, thresholds);
         allowed && state.begin_compaction()
+    }
+
+    /// 本轮判定使用的配置：进程级配置叠加此刻的用户全局配置。
+    ///
+    /// `autoCompactEnabled` / `autoCompactThrd` 按设计在每轮判定与每次查询时读取，用户改了
+    /// 设置无需重新挂载；环境覆写同样在此时重读。
+    async fn effective_config(&self) -> AutoCompactConfig {
+        let config = AutoCompactConfig {
+            auto_enabled: self.config.auto_enabled,
+            disabled: self.config.disabled,
+            ..AutoCompactConfig::from_env()
+        };
+        match self.user_settings().await {
+            Some(user) => config.with_user(user),
+            None => config,
+        }
+    }
+
+    /// 用户全局配置里的自动压缩设置；设置服务未发布或读取失败时返回 `None`。
+    async fn user_settings(&self) -> Option<UserAutoCompactSettings> {
+        let settings = self.settings.as_ref()?;
+        read_user_settings(settings, &std::env::current_dir().ok()?).await
     }
 
     async fn start_compaction(&self, payload: AutoTurnStart, tokens: u64) {
@@ -241,10 +264,9 @@ impl CompactAuto {
     /// 阈值（`autoCompactThreshold`）与压缩可用性（`compact.available` / `compact.reason`）。
     /// 阈值依赖"会话当前模型 + 有效窗口"，解析不到时不写阈值，改在 `compact` 里说明原因。
     pub async fn on_context_query(&self, mut body: serde_json::Value) -> serde_json::Value {
-        let config = self.query_config();
+        let config = self.effective_config().await;
         let enabled = config.auto_enabled && !config.disabled;
         body["isAutoCompactEnabled"] = serde_json::Value::Bool(enabled);
-        body["autoCompactBuffer"] = serde_json::Value::from(AUTOCOMPACT_BUFFER_TOKENS);
         let Some(session_id) = body
             .get("session_id")
             .and_then(serde_json::Value::as_str)
@@ -252,10 +274,15 @@ impl CompactAuto {
         else {
             return body;
         };
-        match self.auto_compact_threshold(&session_id, &body).await {
-            Ok(auto_compact) => {
+        let mut resolved = None;
+        match self
+            .auto_compact_threshold(&session_id, &body, &config)
+            .await
+        {
+            Ok((window, threshold)) => {
                 if enabled {
-                    body["autoCompactThreshold"] = serde_json::Value::from(auto_compact);
+                    body["autoCompactThreshold"] = serde_json::Value::from(threshold);
+                    resolved = Some((window, threshold));
                 }
                 set_compact(&mut body, enabled, None);
             }
@@ -263,19 +290,10 @@ impl CompactAuto {
                 set_compact(&mut body, false, Some(reason));
             }
         }
+        let (window, threshold) = resolved.unzip();
+        let buffer = autocompact_buffer(window.unwrap_or(0), threshold);
+        body["autoCompactBuffer"] = serde_json::Value::from(buffer);
         body
-    }
-
-    /// 查询时的阈值配置：开关沿用插件配置，环境覆写在查询时重读。
-    ///
-    /// 插件挂载时的快照只反映启动环境；`CODEAGENT3_AUTOCOMPACT_PCT_OVERRIDE` 之类在启动后写入时，
-    /// 查询要能看到新的覆写（触发侧仍按挂载时的配置）。
-    fn query_config(&self) -> AutoCompactConfig {
-        AutoCompactConfig {
-            auto_enabled: self.config.auto_enabled,
-            disabled: self.config.disabled,
-            ..AutoCompactConfig::from_env()
-        }
     }
 
     /// 自动压缩阈值；失败时返回可对外的原因（写进 `/context` 的 `compact.reason`）。
@@ -287,8 +305,8 @@ impl CompactAuto {
         &self,
         session_id: &str,
         body: &serde_json::Value,
-    ) -> Result<u64, &'static str> {
-        let config = self.query_config();
+        config: &AutoCompactConfig,
+    ) -> Result<(u64, u64), &'static str> {
         if !config.auto_enabled || config.disabled {
             return Err("auto compaction is disabled");
         }
@@ -297,7 +315,7 @@ impl CompactAuto {
             .and_then(serde_json::Value::as_u64)
             .filter(|window| *window > 0)
         {
-            return Ok(config.thresholds(window).auto_compact);
+            return Ok((window, config.thresholds(window).auto_compact));
         }
         let id = SessionId::from(session_id.to_owned());
         // 与会话触发同一条解析路径：模型运行时给出本轮模型与模型声明的窗口。
@@ -319,7 +337,7 @@ impl CompactAuto {
                     .context_window
             }
         };
-        Ok(config.thresholds(window).auto_compact)
+        Ok((window, config.thresholds(window).auto_compact))
     }
 
     fn sessions(&self) -> std::sync::MutexGuard<'_, HashMap<SessionId, AutoCompactTrackingState>> {

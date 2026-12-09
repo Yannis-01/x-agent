@@ -68,7 +68,9 @@ impl Inner {
         let system_prompt = self.report_system_prompt(session_id, model, &tools).await;
         let categories =
             self.category_items(session_id, model, &tools, messages, &system_prompt, meter);
-        let totals = self.meter_totals(session_id, messages, model, &tools, &system_prompt, meter);
+        let totals = self
+            .meter_totals(session_id, messages, model, &tools, &system_prompt, meter)
+            .await;
         let details = self.token_details(session_id, model, meter);
         ContextData {
             categories,
@@ -162,7 +164,7 @@ impl Inner {
         }
     }
 
-    fn meter_totals(
+    async fn meter_totals(
         &self,
         session_id: &SessionId,
         messages: &[Message],
@@ -171,10 +173,12 @@ impl Inner {
         system_prompt: &[String],
         meter: Option<&ContextTokenMeterService>,
     ) -> MeterTotals {
+        // 窗口上限由模型服务给出：计量服务缺席时仍然能报出窗口，只是总量按 0 记录。
+        let max = self.window_max(session_id, model).await;
         let Some(meter) = meter else {
             return MeterTotals {
                 total: 0,
-                max: 0,
+                max,
                 usage: NormalizedTokenUsage::default(),
             };
         };
@@ -208,16 +212,6 @@ impl Inner {
                 Some(meter),
             ));
         }
-        let max = match meter
-            .api
-            .get_effective_context_window_size(session_id, model)
-        {
-            Ok(limits) => limits.context_window,
-            Err(error) => {
-                log_meter_error("context_window_unavailable", session_id, error);
-                0
-            }
-        };
         let usage = match meter.api.get_last_api_usage(session_id, messages) {
             Ok(usage) => usage.unwrap_or_default(),
             Err(error) => {
@@ -226,6 +220,13 @@ impl Inner {
             }
         };
         MeterTotals { total, max, usage }
+    }
+
+    /// /context 的窗口上限：模型服务优先，模型服务不可用时回退计量服务。
+    async fn window_max(&self, session_id: &SessionId, model: &ModelRef) -> u64 {
+        crate::codeagent::model_service::window_limits(&self.run, session_id, model)
+            .await
+            .context_window
     }
 
     /// 分类计量：由 meter 的提供方汇总（设计 §2597-2607：`count_memory_tokens` / `count_skill_tokens`

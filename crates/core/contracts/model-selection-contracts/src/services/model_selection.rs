@@ -10,6 +10,17 @@ impl ModelSelector {
     pub fn new(backend: impl ModelSelectionBackend + 'static) -> Self {
         Self(Box::new(backend))
     }
+
+    /// 按已获准访问的会话解析角色模型，供可信的进程内调用者使用。
+    ///
+    /// 处理外部请求时，宿主通过 [`ModelSelectionBackend::resolve_role`] 传入已核验的授权范围。
+    pub fn resolve_role_for_session(
+        &self,
+        session_id: &str,
+        role: ModelRole,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        self.0.resolve_role(role, Some(session_id), None)
+    }
 }
 
 impl Service for ModelSelector {
@@ -46,7 +57,7 @@ impl ModelSelectionBackend for ModelSelector {
         &self,
         role: ModelRole,
         session_id: Option<&str>,
-        scope: TurnAdmissionScope<'_>,
+        scope: Option<TurnAdmissionScope<'_>>,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.0.resolve_role(role, session_id, scope)
     }

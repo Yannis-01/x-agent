@@ -24,7 +24,7 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
     devices
         .register_device("fixture", "local-user", "keychain:fixture")
         .unwrap();
-    let ttl = Duration::from_secs(60);
+    let ttl = Duration::from_secs(60_u64);
     let scoped = devices
         .issue_token("fixture", &[TokenScope::ProvidersRead], ttl)
         .unwrap();
@@ -152,4 +152,87 @@ async fn draining_waits_for_admitted_socket_and_emergency_writes() {
     tokio::time::timeout(std::time::Duration::from_secs(1), drain)
         .await
         .unwrap();
+}
+
+/// 只读旁路端点（建议 / 回顾）按契约声明为 `sessions:read`：只读令牌必须能调用它们，
+/// 而通用「POST 需要写作用域」的规则仍要挡住真正的写端点（优化）。
+#[tokio::test]
+async fn read_scope_reaches_the_read_only_side_channels_but_not_prompt_optimization() {
+    use axum::{body::Body, middleware};
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    let store =
+        codeagent_plugin_session_management::storage::SqliteStore::open_in_memory().unwrap();
+    let devices =
+        codeagent_plugin_identity_and_credentials::create_credentials(store.clone()).unwrap();
+    devices
+        .register_device("fixture", "local-user", "keychain:fixture")
+        .unwrap();
+    let ttl = Duration::from_secs(60);
+    let read = devices
+        .issue_token("fixture", &[TokenScope::Read], ttl)
+        .unwrap();
+    let write = devices
+        .issue_token("fixture", &[TokenScope::Write], ttl)
+        .unwrap();
+    let mut state = ServerState::with_storage(store);
+    state.devices = Some(devices);
+    let (_stop, shutdown) = watch::channel(false);
+    let access = LocalAccess::new(
+        "127.0.0.1:8765".parse().unwrap(),
+        state,
+        TokenBucket::new(&RateLimit::default()).unwrap(),
+        false,
+        Arc::new(tempfile::tempfile().unwrap()),
+        shutdown,
+    );
+    // 挂上三条真实路由模式：作用域判定依赖 MatchedPath，未匹配的路径无法证明分类正确。
+    let app = axum::Router::new()
+        .route(
+            "/api/v2/global/optimize-prompt",
+            axum::routing::post(|| async { "optimized" }),
+        )
+        .route(
+            "/api/v2/session/{session_id}/suggestion",
+            axum::routing::post(|| async { "suggested" }),
+        )
+        .route(
+            "/api/v2/session/{session_id}/recap",
+            axum::routing::post(|| async { "recapped" }),
+        )
+        .layer(middleware::from_fn(move |request, next| {
+            check(access.clone(), request, next)
+        }));
+    for (path, secret, expected) in [
+        (
+            "/api/v2/session/00000000-0000-0000-0000-000000000000/suggestion",
+            read.expose_secret(),
+            StatusCode::OK,
+        ),
+        (
+            "/api/v2/session/00000000-0000-0000-0000-000000000000/recap",
+            read.expose_secret(),
+            StatusCode::OK,
+        ),
+        (
+            "/api/v2/global/optimize-prompt",
+            read.expose_secret(),
+            // 通用路由的作用域不足统一由 `identify_bearer` 返回 None，落到 401。
+            StatusCode::UNAUTHORIZED,
+        ),
+        (
+            "/api/v2/global/optimize-prompt",
+            write.expose_secret(),
+            StatusCode::OK,
+        ),
+    ] {
+        let request = axum::http::Request::post(path)
+            .header(header::HOST, "127.0.0.1:8765")
+            .header(header::AUTHORIZATION, format!("Bearer {secret}"))
+            .body(Body::empty())
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), expected, "路径 {path}");
+    }
 }

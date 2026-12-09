@@ -137,10 +137,7 @@ async fn remove(root: &Context, session_id: &'static str) -> Result<(), Permissi
         .unwrap()
 }
 
-async fn restore(
-    root: &Context,
-    session_id: String,
-) -> Result<SessionSnapshot, PermissionError> {
+async fn restore(root: &Context, session_id: String) -> Result<SessionSnapshot, PermissionError> {
     root.get::<SessionPermissionModeService>()
         .unwrap()
         .call_async(|s, _| async move { s.restore_session_permission_mode(session_id).await })
@@ -583,10 +580,8 @@ async fn sdv_mode_session_isolation() {
         "bypassPermissions"
     );
     // 同一会话的工具调用换一个发起主体和工作区，仍然按会话读取这一个模式。
-    let request = support::permission_evaluate::request(
-        "write",
-        serde_json::json!({"isReadOnly": false}),
-    );
+    let request =
+        support::permission_evaluate::request("write", serde_json::json!({"isReadOnly": false}));
     let caller = FrozenToolCall {
         scope: EvaluationScope {
             subject: "bob".into(),
@@ -595,13 +590,10 @@ async fn sdv_mode_session_isolation() {
         },
         ..request
     };
-    let decision = support::permission_evaluate::evaluate_request(
-        &root,
-        PermissionConfig::default(),
-        caller,
-    )
-    .await
-    .unwrap();
+    let decision =
+        support::permission_evaluate::evaluate_request(&root, PermissionConfig::default(), caller)
+            .await
+            .unwrap();
     assert_eq!(
         support::permission_evaluate::code(decision),
         "deny",
@@ -623,9 +615,7 @@ async fn sdv_mode_invalid_session() {
     let modes = mount_modes(&root).await;
     let defaults = Defaults::new(vec![]);
     let plugin = mount_with(&root, Some(defaults.clone()), None).await;
-    let rejected = Err(PermissionError::InvalidRequest(
-        "empty session id".into(),
-    ));
+    let rejected = Err(PermissionError::InvalidRequest("empty session id".into()));
     for invalid in [String::new(), "  ".to_owned()] {
         assert_eq!(get(&root, invalid.clone()).await, rejected);
         assert_eq!(restore(&root, invalid.clone()).await, rejected);
@@ -1023,11 +1013,7 @@ async fn sdv_mode_from_session_creation() {
     // 指定的名称不存在：和已保存但不可用的模式一样，回退到内置的 default。
     created("unknown", Some("not-a-mode"));
     assert_eq!(
-        get(&root, named("unknown"))
-            .await
-            .unwrap()
-            .binding
-            .mode_id,
+        get(&root, named("unknown")).await.unwrap().binding.mode_id,
         "default"
     );
 

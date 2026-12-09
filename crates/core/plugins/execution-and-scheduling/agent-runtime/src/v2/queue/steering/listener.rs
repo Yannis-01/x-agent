@@ -1,4 +1,4 @@
-//! 插队输入的收集监听器：处理 `context/attachments` waterfall，把该会话实例残留的
+//! 插队输入的收集监听器：处理 `context/attachments/collect` waterfall，把该会话实例残留的
 //! 插队输入一次性出队并转成 `Steer` 附件。
 //!
 //! 附件的序列化与会话写入由上下文插件的注入入口统一完成；这里只负责出队与类型标注，
@@ -9,8 +9,10 @@ use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::{
     SessionId,
     context::{
-        context_attachments::{Attachment, AttachmentType, AttachmentsCollectPayload, CollectType},
-        service::context_attachments::AttachmentsCollectEvent,
+        context_attachments::{
+            Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentType,
+        },
+        service::context_attachments::AttachmentCollectEvent,
     },
 };
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
@@ -26,7 +28,7 @@ where
 {
     let take_steer = Arc::new(take_steer);
     ctx.on(
-        Listener::<AttachmentsCollectEvent>::mapper(move |_, mut payload| {
+        Listener::<AttachmentCollectEvent>::mapper(move |_, mut payload| {
             let take_steer = Arc::clone(&take_steer);
             async move {
                 drain(take_steer.as_ref(), &mut payload);
@@ -41,13 +43,13 @@ where
 
 /// 取出该会话实例残留的插队输入，按受理顺序追加成 `Steer` 附件。
 ///
-/// 只有轮次开始的收集阶段会消费队列：会话创建/恢复不是一次新的模型请求，
-/// 轮次结束则是本轮已经组装完成的请求，都不应该把插队输入提前取走。
-fn drain<F>(take_steer: &F, payload: &mut AttachmentsCollectPayload)
+/// 只有轮次开始的收集阶段会消费队列：用户输入提交阶段本轮请求还没组装，
+/// 组装阶段请求已经定稿，轮次结束则是本轮已经组装完成的请求，都不应该把插队输入提前取走。
+fn drain<F>(take_steer: &F, payload: &mut AttachmentCollectPayload)
 where
     F: Fn(&SessionId) -> Vec<AcceptedInput>,
 {
-    if payload.collect_type != CollectType::TurnStart {
+    if !matches!(payload.phase, AttachmentCollectPhase::TurnStart { .. }) {
         return;
     }
     let inputs = take_steer(&payload.session_id);

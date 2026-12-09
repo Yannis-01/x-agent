@@ -1,38 +1,34 @@
 use super::*;
 
 #[tokio::test]
-async fn collection_budget_discards_only_the_slow_phase() {
+async fn collection_budget_drops_the_slow_dispatch() {
     let harness = harness(false).await;
     let session = SessionId::from("s");
     harness.fake.register(&session);
     let _slow = listen(
         &harness.root,
         "test.slow",
-        Listener::<AttachmentsCollectEvent>::mapper(|_, payload| async move {
-            if payload.scope != AttachmentCollectScope::AllThread {
-                return Ok(payload);
-            }
+        Listener::<AttachmentCollectEvent>::mapper(|_, payload| async move {
             tokio::time::sleep(Duration::from_millis(1_500)).await;
             Ok(payload)
         }),
     )
     .await;
-    let _main = collector(&harness.root, "test.main", |_| {
-        vec![text_attachment(AttachmentType::File, "main")]
+    let _collector = collector(&harness.root, "test.collector", |_| {
+        vec![text_attachment(AttachmentType::File, "late")]
     })
     .await;
 
     harness
         .attachments
-        .on_turn_end(turn_end(&session, None))
+        .on_collect_request(turn_end_request(&session))
         .await
         .unwrap();
 
-    // 全线程阶段超时被丢弃；主线程阶段独立完成并写入。
-    assert_eq!(
-        attachment_texts(&harness.fake.messages_snapshot()),
-        vec!["main"]
-    );
+    // 超过预算的收集整体丢弃，只留下主线程自留项。
+    let messages = harness.fake.messages_snapshot();
+    assert!(attachment_texts(&messages).is_empty(), "超时结果不得写入");
+    assert!(messages.iter().all(is_self_retained));
 }
 
 #[tokio::test]

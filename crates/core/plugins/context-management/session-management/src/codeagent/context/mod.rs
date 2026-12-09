@@ -12,6 +12,7 @@ mod hooks;
 mod report;
 mod request;
 mod serialize;
+mod usage;
 
 pub(crate) use request::adapter_messages;
 
@@ -26,12 +27,15 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextTokenMeterService,
 };
 use context_management_contracts::context::{
-    Attachment, AttachmentContext, AttachmentType, CategoryItem, CategoryOpts, CollectType,
-    ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
+    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
+    CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
     MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
     PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
     SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
+// 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
+#[allow(deprecated)]
+use context_management_contracts::context::context_attachments::CollectType;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::ToolsContext;
@@ -41,7 +45,7 @@ use context_management_contracts::session::{
     MessageRole, MessageView, SessionError,
 };
 use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext, Service, ServiceLookupError};
-use core_contracts::ModelRef;
+use core_contracts::{CancellationToken, ModelRef};
 
 fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, ServiceLookupError> {
     let service = run.get::<S>()?;

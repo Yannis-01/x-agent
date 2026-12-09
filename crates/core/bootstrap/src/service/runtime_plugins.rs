@@ -27,6 +27,7 @@ use codeagent_plugin_extension_management::{
 };
 use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
+use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
 use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHostService};
@@ -41,7 +42,14 @@ use codeagent_plugin_session_management::plugin::codeagent::compact_llm::Compact
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt::ContextPromptPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::context_recap::ContextRecapPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session::{
+    SessionDirectoryLookup, SessionPlugin,
+};
+use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
@@ -51,12 +59,19 @@ use codeagent_plugin_skill_management::{SkillConfig, SkillPlugin};
 use codeagent_plugin_skill_tool::{SkillToolConfig, SkillToolPlugin};
 use codeagent_plugin_slash_command::SlashCommandPlugin;
 use codeagent_plugin_subagent_management::{SubagentConfig, SubagentManagementPlugin};
+use codeagent_plugin_task_jobs::plugin::jobs::{
+    TaskJobsPlugin, TaskJobsPluginConfig, TaskJobsService, TaskNotification,
+    TaskNotificationProperties, TaskProgress, TaskProgressProperties, TaskStarted,
+    TaskStartedProperties,
+};
 use codeagent_plugin_tool_ask_user::{
     AskUserQuestionConfig, AskUserQuestionService, AskUserQuestionToolPlugin, PendingQuestionStore,
 };
+use codeagent_plugin_tool_task::{TaskToolConfig, TaskToolPlugin, TaskToolService};
 use configuration_and_feature_flags_contracts::services::feature_flags::FeatureFlagSdk;
 use context_management_contracts::context::service::{
-    ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
+    ContextAttachmentsService, ContextPromptOptimizeService, ContextPromptService,
+    ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
     SessionMetaService, SessionMetaTitleService, SessionService,
@@ -69,11 +84,13 @@ use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
 use mcp_contracts::McpService;
+use plugin_management_contracts::PluginManagementService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
-use std::{io, path::Path, sync::Arc};
+use std::{io, path::Path, sync::Arc, time::Duration};
 use subagent_management_contracts::SubagentCatalogService;
+use task_jobs_contracts::{JobEvent, JobEventType};
 
 mod file_system;
 mod storage;
@@ -158,10 +175,30 @@ pub(super) async fn mount(
     }
     state.storage_service = Some(storage::mount(runtime).await?);
     state.tool_runtime = Some(Arc::new(tool_runtime::mount(runtime).await?));
+    // 注册表先于工具装配：Bash 的后台入口要拿到端口，工具才对外承诺该参数。
+    let jobs_context = runtime.context();
+    let task_jobs = runtime
+        .mount_service::<_, TaskJobsService>(
+            TaskJobsPlugin,
+            TaskJobsPluginConfig {
+                enabled: true,
+                max_running_per_session: 10,
+                output_limit: 5 * 1024 * 1024 * 1024,
+                termination_grace: Duration::from_secs(5),
+                output_root: data_dir.join("task-outputs"),
+                events: Arc::new(move |event: JobEvent| {
+                    emit_task_event(&jobs_context, &event);
+                }),
+            },
+        )
+        .await?;
+    state.bind_task_jobs(task_jobs.clone());
+    state.bind_task_context(runtime.context());
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
+        Some(task_jobs.registry().clone()),
     )
     .await?;
     state.tool_assembly = Some(assembly);
@@ -239,6 +276,20 @@ pub(super) async fn mount(
         .mount_service::<_, SubagentCatalogService>(SubagentManagementPlugin, subagent_config)
         .await?;
     state.bind_subagents(subagents);
+    // 目录型 Agent 插件的管理放在三个扩展目录之后挂载：它向这三个目录登记
+    // 已启用的插件携带的技能、命令和子代理。安装记录、市场和缓存的根目录取自
+    // 环境变量或者用户主目录。解析不出当前目录时本进程不提供插件管理。
+    match PluginConfig::from_env() {
+        Ok(plugin_config) => {
+            let plugins = runtime
+                .mount_service::<_, PluginManagementService>(PluginManagementPlugin, plugin_config)
+                .await?;
+            state.bind_plugins(plugins);
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "plugin management is not mounted");
+        }
+    }
     // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
     // `Skill` 工具和上下文注入。
     let assembly =
@@ -283,6 +334,19 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_ask_user_question(question);
+    // 任务工具是独立的 L2：只依赖注册表端口，由它自己向工具运行时登记。
+    runtime
+        .mount_service::<_, TaskToolService>(
+            TaskToolPlugin,
+            TaskToolConfig {
+                jobs: task_jobs.registry().clone(),
+                tool_scope: state
+                    .tool_runtime
+                    .as_ref()
+                    .map(|tools| tools.authority.root_scope()),
+            },
+        )
+        .await?;
     let ledger = runtime
         .mount_service::<_, EffectLedgerService>(EffectLedgerPlugin, storage.clone())
         .await?;
@@ -330,6 +394,7 @@ pub(super) async fn mount_permissions(
 ) -> io::Result<()> {
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
+    use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
     use codeagent_plugin_permission_approval::contracts::services::permission_approval::{
         ExplainPermissionService, PermissionApprovalService,
     };
@@ -356,7 +421,10 @@ pub(super) async fn mount_permissions(
             codeagent_plugin_permission_approval::ApprovalConfig::default(),
         )
         .await?;
-    // 审批插件只有在能读取配置时才发布风险解释服务。
+    // 解释组件自己声明审批、配置和模型依赖；它的重建不影响审批请求。
+    runtime
+        .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
+        .await?;
     let explainer = runtime.service::<ExplainPermissionService>().ok();
     state.bind_permission_services(approval, rules);
     state.bind_permission_explainer(explainer);
@@ -365,7 +433,7 @@ pub(super) async fn mount_permissions(
     Ok(())
 }
 
-/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt/attachments/context。
+/// 挂载 context/session 组件栈：transcript -> meta -> session -> prompt -> token-meter -> attachments -> context。
 pub(super) async fn mount_context(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -408,12 +476,42 @@ pub(super) async fn mount_context(
         )
         .await?;
     state.bind_session_service(session_service);
+    // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
+    // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-fork"),
+            SessionForkPlugin,
+            (),
+        )
+        .await?;
+    state.session_directories = Some(
+        runtime
+            .context()
+            .get::<SessionDirectoryLookup>()
+            .map_err(io::Error::other)?,
+    );
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
         .await?;
+    // 导出插件把 v2 导出端点注册到当前运行代次：只经 transcript 读取，经会话与元数据服务解析
+    // 输出目录与标题；它不发布服务，随插件代次注册和撤销。
+    let session_export = runtime
+        .mount(PluginId::from("session-export"), SessionExportPlugin, ())
+        .await?;
+    if session_export != FiberState::Active {
+        return Err(io::Error::other(format!(
+            "built-in plugin session-export did not become active: {session_export:?}"
+        )));
+    }
     runtime
         .mount_service::<_, ContextPromptService>(ContextPromptPlugin, ())
+        .await?;
+    // 计量服务先于附件插件发布：附件插件把它声明为可选依赖，晚发布会让框架重启附件插件，
+    // 下面留给宿主的句柄随之指向不再服务的旧实例。
+    runtime
+        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
         .await?;
     let attachments = runtime
         .mount_service::<_, ContextAttachmentsService>(ContextAttachmentsPlugin, ())
@@ -421,9 +519,6 @@ pub(super) async fn mount_context(
     // 保留附件服务的句柄：上下文注入把可用资产清单登记为它的静态附件段，
     // 联调和测试需要通过它确认清单确实进入了每次请求。
     state.bind_context_attachments(attachments);
-    runtime
-        .mount_service::<_, ContextTokenMeterService>(ContextTokenMeter::new(), ())
-        .await?;
     runtime
         .mount_service::<_, ContextService>(ContextPlugin, ())
         .await?;
@@ -443,6 +538,27 @@ pub(super) async fn mount_context(
 pub(super) async fn mount_compact_llm(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     runtime
         .mount_service::<_, CompactLlmService>(CompactLlmPlugin, ())
+        .await?;
+    Ok(())
+}
+
+/// 挂载依赖模型的 context 侧 LLM 服务：提示词优化、下一步建议、会话回顾。
+///
+/// 三者都要求 `SessionService`、把 `LlmRuntime` 与 HTTP 服务声明为可选依赖：Cordis 只在
+/// `apply` 时解析一次可选依赖，因此必须在模型运行时、权限插件与会话服务都已发布之后挂载，
+/// 否则它们会以"没有模型目录"的代次常驻。`mount_permissions` 之后是满足这一点的最早位置。
+///
+/// HTTP 服务在场时三个插件各自注册端点（`/api/v2/global/optimize-prompt`、
+/// `/api/v2/session/{id}/suggestion`、`/api/v2/session/{id}/recap`）；缺席时只发布服务。
+pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    runtime
+        .mount_service::<_, ContextPromptOptimizeService>(ContextPromptOptimizePlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextPromptSuggestionService>(ContextPromptSuggestionPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
         .await?;
     Ok(())
 }
@@ -571,6 +687,11 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // 插件管理向 MCP 客户端登记了插件携带的服务器，必须先于它卸载，移除
+    // 服务器时 MCP 客户端还在。
+    runtime
+        .unmount(&PluginId::from(PluginManagementService::NAME))
+        .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
@@ -585,9 +706,13 @@ pub(super) async fn retire(
     storage::retire(runtime).await?;
     file_system::retire(runtime).await?;
     for name in [
+        // 三个 context LLM 服务依赖会话服务与模型目录，先于它们卸载。
+        ContextRecapService::NAME,
+        ContextPromptSuggestionService::NAME,
+        ContextPromptOptimizeService::NAME,
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
-        // 目录手里的 RAII 句柄就无处注销。
+        // 目录手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
         SubagentCatalogService::NAME,
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,
@@ -608,6 +733,8 @@ pub(super) async fn retire(
         RuntimeApprovalService::NAME,
         // 进入只读恢复前一并撤下问答服务：此后新的提问无处登记，HTTP 侧统一返回不可用。
         AskUserQuestionService::NAME,
+        TaskJobsService::NAME,
+        TaskToolService::NAME,
         TurnLifecycleService::NAME,
         NotificationService::NAME,
         FeatureFlagSdk::NAME,
@@ -621,3 +748,69 @@ pub(super) async fn retire(
     }
     Ok(())
 }
+
+/// 把注册表事件投影为 `task.*` 领域事件并发布到 Cordis 事件总线。
+fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
+    let payload = &event.properties;
+    let session_id = event.session_id.as_str().to_owned();
+    let parent = event
+        .parent_session_id
+        .as_ref()
+        .map(|id| id.as_str().to_owned());
+    let str_field = |name: &str| {
+        payload
+            .get(name)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_owned)
+    };
+    let result = match event.event_type {
+        JobEventType::Started => context.emit::<TaskStarted>(TaskStartedProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            task_type: str_field("task_type"),
+            workflow_name: str_field("workflow_name"),
+            prompt: str_field("prompt"),
+            run_id: str_field("run_id"),
+            turn_id: str_field("turn_id"),
+            parent_agent_id: None,
+        }),
+        JobEventType::Progress => context.emit::<TaskProgress>(TaskProgressProperties {
+            session_id,
+            task_id: event.task_id.as_str().to_owned(),
+            agent_type: str_field("agent_type"),
+            description: str_field("description").unwrap_or_default(),
+            tool_use_id: str_field("tool_use_id"),
+            usage: payload.get("usage").cloned(),
+            last_tool_name: str_field("last_tool_name"),
+            summary: str_field("summary"),
+        }),
+        JobEventType::Notification => {
+            context.emit::<TaskNotification>(TaskNotificationProperties {
+                session_id,
+                task_id: event.task_id.as_str().to_owned(),
+                agent_type: str_field("agent_type"),
+                tool_use_id: str_field("tool_use_id"),
+                status: str_field("status").unwrap_or_default(),
+                output_file: str_field("output_file").unwrap_or_default(),
+                summary: str_field("summary").unwrap_or_default(),
+                usage: payload.get("usage").cloned(),
+                foreground: payload
+                    .get("foreground")
+                    .and_then(serde_json::Value::as_bool),
+                cancelled: payload
+                    .get("cancelled")
+                    .and_then(serde_json::Value::as_bool),
+            })
+        }
+    };
+    if let Err(error) = result {
+        tracing::warn!(target: "codeagent_background_jobs", %error, "task_event_emit_failed");
+    }
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/service/runtime_plugins/tests.rs"]
+mod tests;

@@ -19,10 +19,6 @@ use serde_json::{Map, Value, json};
 
 use crate::codeagent::session::ids::APP_VERSION;
 
-// 仅供单元测试的 `disk_entry` 助手把写入形态的条目摊平成盘上条目。
-#[cfg(test)]
-use context_management_contracts::transcript::{ChainEntryBase, EntryBase, TranscriptMessage};
-
 /// init 条目 `message.subtype` 的取值。
 pub const INIT_SUBTYPE: &str = "init";
 
@@ -89,19 +85,35 @@ pub fn init_entry(
         chain,
         MessageType::System,
         Some(true),
-        message,
+        Some(message),
     )))
 }
 
-/// 把 `Message` 编码为转录条目：盘上 `type` 由角色决定，`message` 为投影信封，消息种类写条目
-/// 顶层的 `subtype`（`Conversation` 不写）。
+/// 把 `Message` 编码为转录条目。
+///
+/// 附件消息走独立的磁盘形态：`type=attachment`，载荷只放顶层 `attachment`，不写 `message`
+/// 信封（读侧见 [`project`] 的附件条目分支）。其余消息仍用 `type`（角色）+ 顶层 `subtype`
+/// （消息种类，`Conversation` 不写）+ `message` 投影信封。
+///
+/// 附件消息的内容不是「一个附件块」时（多个块或混入文本）退回信封形态：顶层 `attachment`
+/// 只能装一个载荷，拆开写会丢内容。
 pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
-    let mut entry = transcript_input(
-        chain_input(Some(message.uuid.clone()), &message.timestamp, cwd),
-        disk_type(message.role),
-        None,
-        envelope(message),
-    );
+    let chain = chain_input(Some(message.uuid.clone()), &message.timestamp, cwd);
+    let payload = attachment_payload(message);
+    let is_attachment_entry = payload.is_some();
+    let mut entry = match payload {
+        Some(payload) => {
+            let mut entry = transcript_input(chain, MessageType::Attachment, None, None);
+            entry.attachment = Some(payload);
+            entry
+        }
+        None => transcript_input(
+            chain,
+            disk_type(message.role),
+            None,
+            Some(envelope(message)),
+        ),
+    };
     // `Message.meta` 平铺到转录条目顶层；读取时由 `project` 收回到消息里。
     // `isCompactSummary` 有强类型字段，先映射过去，避免空字段覆盖扁平 map。
     entry.meta = message.meta.clone();
@@ -114,12 +126,26 @@ pub fn message_entry(message: &Message, cwd: &Path) -> TranscriptMessageInput {
     }
     // 消息种类落为条目顶层 `subtype`，与磁盘的 `type` + `subtype` 二级判别一致：压缩边界因此
     // 被转录层按边界建链（`parentUuid = null`、`logicalParentUuid = 写前链尾`），不靠信封字段。
-    if let Some(subtype) = subtype_name(message.kind) {
+    // 附件条目的种类已由磁盘 `type=attachment` 表达，不再重复写 `subtype`。
+    if !is_attachment_entry && let Some(subtype) = subtype_name(message.kind) {
         entry
             .meta
             .insert(SUBTYPE.to_owned(), Value::String(subtype.to_owned()));
     }
     entry
+}
+
+/// 附件消息的顶层载荷：只有「种类为附件且内容恰好是一个附件块」才返回载荷。
+///
+/// 顶层 `attachment` 只能承载一个值，其余组合由 [`message_entry`] 退回信封形态。
+fn attachment_payload(message: &Message) -> Option<Value> {
+    if message.kind != MessageKind::Attachment {
+        return None;
+    }
+    match message.content.as_slice() {
+        [MessageBlock::Attachment(payload)] => Some(payload.clone()),
+        _ => None,
+    }
 }
 
 /// v2 操作条目：`type=system`、`subtype=v2op`，载荷放在顶层 `op` 字段。
@@ -167,19 +193,26 @@ pub fn disk_type(role: MessageRole) -> MessageType {
 
 /// 把盘上条目投影为会话视图元素。
 ///
-/// - `type` 不是 `user|assistant|system|attachment`，或没有 `message` 信封 → [`Projected::Other`]；
+/// - `type` 不是 `user|assistant|system|attachment` → [`Projected::Other`]；
+/// - 没有 `message` 信封的 `type=attachment` 条目：顶层 `attachment` 是载荷，合成一条 user 侧的
+///   附件消息（附件没有独立角色，内容块就是载荷本身）；缺 `attachment` 时 → [`Projected::Other`]；
+/// - 没有信封的其他条目 → [`Projected::Other`]；
 /// - `is_meta == true` 且 `message.subtype == "init"` → [`Projected::Init`]；
 /// - `message.role` 可识别 → [`Projected::Message`]：`uuid`/`timestamp` 取条目顶层（缺失为空串），
 ///   其余字段取自信封；没有信封字段的外部条目退化为基础投影（`id` 为空、`kind` 为
 ///   `Conversation`、无用量等）；
-/// - 消息种类取条目顶层 `subtype`（缺失按 `Conversation`），不读信封里的 `kind`；
+/// - 消息种类取条目顶层 `subtype`；`subtype` 缺失时 `type=attachment` 按附件消息、其余按
+///   `Conversation`，不读信封里的 `kind`；
 /// - 其余 → [`Projected::Other`]。
 pub fn project(entry: &EntryValue) -> Projected {
     if !is_message_entry(entry) {
         return Projected::Other;
     }
     let Some(message) = entry.get("message").and_then(Value::as_object) else {
-        return Projected::Other;
+        return match attachment_entry(entry) {
+            Some(message) => Projected::Message(message),
+            None => Projected::Other,
+        };
     };
     if entry
         .get("isMeta")
@@ -201,11 +234,7 @@ pub fn project(entry: &EntryValue) -> Projected {
         id: MessageId(text_or_empty(message.get("id"))),
         uuid: text_or_empty(entry.get("uuid")),
         role,
-        kind: entry
-            .get(SUBTYPE)
-            .and_then(Value::as_str)
-            .and_then(parse_subtype)
-            .unwrap_or(MessageKind::Conversation),
+        kind: message_kind(entry),
         content: parse_blocks(message.get("content")),
         timestamp: text_or_empty(entry.get("timestamp")),
         model_response_id: optional_text(message.get("modelResponseId")),
@@ -223,6 +252,48 @@ pub fn project(entry: &EntryValue) -> Projected {
         is_mute: false,
         meta: message_meta(entry),
     })
+}
+
+/// 附件条目（无信封）→ 会话消息：`type=attachment` 且顶层带 `attachment` 载荷。
+///
+/// 附件在会话里没有独立角色，统一按 user 侧注入；`id` 留空，由恢复流程按视图序补 `msg-{n}`
+/// （与无信封的外部消息一致）。
+fn attachment_entry(entry: &EntryValue) -> Option<Message> {
+    if !is_attachment_type(entry) {
+        return None;
+    }
+    let payload = entry.get("attachment")?.clone();
+    Some(Message {
+        id: MessageId(String::new()),
+        uuid: text_or_empty(entry.get("uuid")),
+        role: MessageRole::User,
+        kind: MessageKind::Attachment,
+        content: vec![MessageBlock::Attachment(payload)],
+        timestamp: text_or_empty(entry.get("timestamp")),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: message_meta(entry),
+    })
+}
+
+/// 条目 `type` 是否为附件判别：附件条目不在信封里写角色与种类。
+fn is_attachment_type(entry: &EntryValue) -> bool {
+    entry.get("type").and_then(Value::as_str) == Some("attachment")
+}
+
+/// 消息种类：顶层 `subtype` 优先；附件条目没有 `subtype`，按磁盘 `type` 认成附件消息。
+fn message_kind(entry: &EntryValue) -> MessageKind {
+    entry
+        .get(SUBTYPE)
+        .and_then(Value::as_str)
+        .and_then(parse_subtype)
+        .or_else(|| is_attachment_type(entry).then_some(MessageKind::Attachment))
+        .unwrap_or(MessageKind::Conversation)
 }
 
 /// 把转录条目顶层未识别的字段收回 `Message.meta`；`isCompactSummary` 是已知的线上字段，
@@ -362,11 +433,13 @@ pub(super) fn chain_input(uuid: Option<String>, timestamp: &str, cwd: &Path) -> 
 }
 
 /// 组装转录消息条目：`chain`、`type`、`is_meta`、`message` 之外的字段本插件不使用。
+///
+/// `message` 为 `None` 表示该条目不带信封（附件条目把载荷放在顶层 `attachment`）。
 fn transcript_input(
     chain: ChainEntryInput,
     r#type: MessageType,
     is_meta: Option<bool>,
-    message: Value,
+    message: Option<Value>,
 ) -> TranscriptMessageInput {
     TranscriptMessageInput {
         chain,
@@ -378,7 +451,7 @@ fn transcript_input(
         tool_use_result: None,
         is_visible_in_transcript_only: None,
         attachment: None,
-        message: Some(message),
+        message,
         entrypoint: None,
         team_name: None,
         agent_name: None,

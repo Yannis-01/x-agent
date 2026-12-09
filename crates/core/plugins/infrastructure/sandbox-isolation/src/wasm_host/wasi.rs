@@ -6,8 +6,8 @@ use crate::wasm_host::{
     limits::StoreResources,
     package::{PackageBudget, restrict},
 };
-use core_contracts::CancellationToken;
 use agent_plugin_package::HostCompatibility;
+use core_contracts::CancellationToken;
 use plugin_framework_contracts::plugin_management::{
     CapabilityDecl, PermissionSet, PluginIdentity, RuntimeKind, StateMigration,
 };

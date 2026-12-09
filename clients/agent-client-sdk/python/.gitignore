@@ -1,0 +1,12 @@
+__pycache__/
+.venv/
+/dist/
+/build/
+/codeagent_sdk/api/
+/codeagent_sdk/models/
+/codeagent_sdk/types.py
+/codeagent_sdk/errors.py
+/codeagent_sdk/v2/api/
+/codeagent_sdk/v2/models/
+/codeagent_sdk/v2/types.py
+/codeagent_sdk/v2/errors.py

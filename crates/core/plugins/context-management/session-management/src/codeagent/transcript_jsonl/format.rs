@@ -17,8 +17,14 @@ pub const TYPE: &str = "type";
 pub const TYPE_FORMAT: &str = "format";
 /// v2 操作条目的 `type` 取值。
 pub const TYPE_OP: &str = "op";
+/// 分支基线指针行的 `type` 取值（branch 形态 fork 的头部指针）。
+pub const TYPE_BRANCH: &str = "branch";
 /// 当前磁盘格式版本。
 pub const FORMAT_VERSION: u64 = 2;
+/// 分支基线指针行：指向的父会话 ID。
+pub const PARENT_SESSION_ID: &str = "parentSessionId";
+/// 分支基线指针行：父会话的基线边界（只取修订小于该值的父记录）。
+pub const PARENT_REVISION: &str = "parentRevision";
 /// 子类别判别字段：system 条目用它区分边界与普通系统消息。
 pub const SUBTYPE: &str = "subtype";
 /// 条目自身的 UUID。
@@ -69,6 +75,8 @@ pub fn entry_type(value: &EntryValue) -> Option<EntryType> {
 pub enum RecordKind {
     /// `{"type":"format","version":2}` 版本头。
     Format,
+    /// `{"type":"branch","parentSessionId":…,"parentRevision":…}` 分支基线指针。
+    Branch,
     /// `{"type":"op","op":{…}}` 操作条目。
     Op,
     /// 会话消息（`TranscriptMessage`）。
@@ -83,12 +91,42 @@ pub fn record_kind(value: &EntryValue) -> Option<RecordKind> {
     let subtype = value.get(SUBTYPE).and_then(Value::as_str);
     match (disk_type, subtype) {
         (TYPE_FORMAT, _) => Some(RecordKind::Format),
+        (TYPE_BRANCH, _) => Some(RecordKind::Branch),
         (TYPE_OP, _) | ("system", Some(super::OP_SUBTYPE)) => Some(RecordKind::Op),
         _ => entry_type(value).map(|kind| match kind {
             EntryType::TranscriptMessage => RecordKind::Message,
             _ => RecordKind::Metadata,
         }),
     }
+}
+
+/// 分支基线指针行的载荷。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchHead {
+    /// 父会话 ID。
+    pub parent_session_id: String,
+    /// 父会话的基线边界：只取修订小于该值的父记录。
+    pub parent_revision: u64,
+}
+
+/// 读取分支基线指针；记录不是分支指针行或字段缺失时返回 `None`。
+pub fn branch_head(value: &EntryValue) -> Option<BranchHead> {
+    if record_kind(value) != Some(RecordKind::Branch) {
+        return None;
+    }
+    Some(BranchHead {
+        parent_session_id: value.get(PARENT_SESSION_ID)?.as_str()?.to_owned(),
+        parent_revision: value.get(PARENT_REVISION)?.as_u64()?,
+    })
+}
+
+/// 分支基线指针行的落盘形态。
+pub fn branch_entry(parent_session_id: &str, parent_revision: u64) -> EntryValue {
+    serde_json::json!({
+        TYPE: TYPE_BRANCH,
+        PARENT_SESSION_ID: parent_session_id,
+        PARENT_REVISION: parent_revision,
+    })
 }
 
 /// 剥离顶层值为 null 的键；嵌套对象内的 null 与其他取值原样保留，非对象值原样返回。

@@ -131,6 +131,43 @@ impl Layout {
         )
     }
 
+    /// 在所有项目目录中查找「以子代理形态存放的会话主转录」：
+    /// `projects/*/{session_id}/subagents/agent-*.jsonl`。
+    ///
+    /// fork 的子代理形态把新会话的主转录放进它自己的会话目录下的 `subagents/`，主文件因此不存在；
+    /// 重启后按会话 ID 恢复时要靠本方法反查。调用方须先通过 [`validate_session_id`]。
+    /// 多个命中取 mtime 最新者，mtime 相等取字母序后者。
+    pub fn find_session_agent_file(&self, session_id: &str) -> Option<PathBuf> {
+        let mut candidates: Vec<(Option<std::time::SystemTime>, PathBuf)> = Vec::new();
+        for project_dir in self.project_dirs() {
+            let dir = project_dir.join(session_id).join("subagents");
+            let Ok(entries) = fs::read_dir(&dir) else {
+                continue;
+            };
+            for candidate in entries.flatten().map(|entry| entry.path()) {
+                let Some(name) = candidate.file_name().and_then(|name| name.to_str()) else {
+                    continue;
+                };
+                if !name.starts_with("agent-") || !name.ends_with(".jsonl") {
+                    continue;
+                }
+                let Ok(metadata) = fs::metadata(&candidate) else {
+                    continue;
+                };
+                if metadata.is_file() {
+                    candidates.push((metadata.modified().ok(), candidate));
+                }
+            }
+        }
+        // 多个命中取 mtime 最新者，mtime 相等取字母序后者（与 [`Self::find_newest`] 一致）。
+        candidates
+            .into_iter()
+            .max_by(|(a_mtime, a_path), (b_mtime, b_path)| {
+                a_mtime.cmp(b_mtime).then_with(|| a_path.cmp(b_path))
+            })
+            .map(|(_, path)| path)
+    }
+
     /// `projects_root` 下的全部一级子目录，按字母序；`projects_root` 不存在时为空。
     pub fn project_dirs(&self) -> Vec<PathBuf> {
         let Ok(entries) = fs::read_dir(&self.projects_root) else {
@@ -143,6 +180,37 @@ impl Layout {
             .collect();
         dirs.sort();
         dirs
+    }
+
+    /// 全部带转录的会话 ID（含子代理形态存放的会话），去重后按字母序。
+    ///
+    /// 会话 ID 有两个落点：主转录 `projects/*/{session_id}.jsonl` 的文件名，以及会话目录
+    /// `projects/*/{session_id}/` 的目录名（子代理形态的会话只有目录，`.jsonl` 在 `subagents/` 里）。
+    /// 目录不可读时跳过，不报错；不校验形状，调用方按需自行过滤。
+    pub fn list_session_ids(&self) -> Vec<String> {
+        let mut ids: Vec<String> = Vec::new();
+        for project_dir in self.project_dirs() {
+            let Ok(entries) = fs::read_dir(&project_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else {
+                    continue;
+                };
+                let Ok(file_type) = entry.file_type() else {
+                    continue;
+                };
+                if file_type.is_dir() {
+                    ids.push(name.to_owned());
+                } else if let Some(stem) = name.strip_suffix(".jsonl") {
+                    ids.push(stem.to_owned());
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
     }
 
     /// 在每个项目目录下解析 `relative`，只认普通文件；多个命中取 mtime 最新者（相等取字母序后者）。

@@ -1,8 +1,8 @@
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
     AdapterCall, BlockHeader, CallPurpose, CancellationToken, Chunk, ChunkStream,
-    INVALID_PREPARED_CALL, ModelCapabilities, ModelInfo, ModelRef, ModelReply,
-    ModelUsage, PreparedCall, RetryHint, StopReason,
+    INVALID_PREPARED_CALL, ModelCapabilities, ModelInfo, ModelRef, ModelReply, ModelUsage,
+    PreparedCall, RetryHint, StopReason,
 };
 use std::{
     num::NonZeroU32,
@@ -137,10 +137,7 @@ async fn first_content_has_a_header_and_success_reuses_its_message_id() {
             success(),
         ]))
     });
-    let chunks = call
-        .stream(input())
-        .collect::<Vec<_>>()
-        .await;
+    let chunks = call.stream(input()).collect::<Vec<_>>().await;
     let [
         Chunk::BlockStart(header),
         Chunk::TextDelta { block_index: 0, .. },

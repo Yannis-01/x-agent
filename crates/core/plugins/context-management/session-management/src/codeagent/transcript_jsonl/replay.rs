@@ -27,6 +27,8 @@ const KIND_COMPACT: &str = "compact";
 const FIELD_UUID: &str = "uuid";
 const FIELD_TYPE: &str = "type";
 const FIELD_MESSAGE: &str = "message";
+/// 附件条目的载荷字段：`type=attachment` 的条目不带 `message` 信封。
+const FIELD_ATTACHMENT: &str = "attachment";
 const FIELD_OP: &str = "op";
 const FIELD_KIND: &str = "kind";
 const FIELD_FROM: &str = "from";
@@ -167,7 +169,7 @@ fn history_view(records: &[EntryRecord], start: usize) -> Replayed {
             Some(RecordKind::Message) | Some(RecordKind::Metadata) => {
                 out.records.push(record.clone());
             }
-            Some(RecordKind::Format) => {}
+            Some(RecordKind::Format | RecordKind::Branch) => {}
             Some(RecordKind::Op) => {
                 let Some(spec) = parse_op(&record.entry) else {
                     out.diagnostics
@@ -208,7 +210,8 @@ fn replay_from(
 
     for (position, record) in records.iter().enumerate().skip(start) {
         match record_kind(&record.entry) {
-            Some(RecordKind::Format) => {}
+            // 版本头与分支基线指针只用于定位文件，不进入视图。
+            Some(RecordKind::Format | RecordKind::Branch) => {}
             Some(RecordKind::Metadata) => {
                 // 旧格式的 revert 边界在这里翻译成等价的回退：截断到锚点（保留锚点本身），
                 // 再把边界条目当作消息放进视图（它是视图里的那条边界消息）。
@@ -385,7 +388,8 @@ fn materialize(
     out
 }
 
-/// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带 `message`。
+/// 单条内联条目 → 记录。要求：对象、消息类 `type`、非空 `uuid`、带载荷字段
+/// （普通消息带 `message` 信封，附件条目带顶层 `attachment`）。
 fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, String> {
     let Some(fields) = entry.as_object() else {
         return Err("inline entry is not an object".to_owned());
@@ -394,8 +398,14 @@ fn inline_record(entry: &EntryValue, revision: Revision) -> Result<EntryRecord, 
     if !matches!(kind, Some("user" | "assistant" | "system" | "attachment")) {
         return Err(format!("inline entry type {kind:?} is not a message type"));
     }
-    if fields.get(FIELD_MESSAGE).is_none() {
-        return Err("inline entry has no message".to_owned());
+    // 内联条目来自序列化的写入形态，未经过顶层 null 剥离：判「带载荷」要看值本身。
+    let payload = if kind == Some("attachment") {
+        FIELD_ATTACHMENT
+    } else {
+        FIELD_MESSAGE
+    };
+    if fields.get(payload).is_none_or(Value::is_null) {
+        return Err(format!("inline entry has no {payload}"));
     }
     if fields
         .get(FIELD_UUID)
@@ -519,6 +529,31 @@ pub fn last_compact_index(records: &[EntryRecord]) -> Option<usize> {
                 == Some(SUBTYPE_COMPACT_BOUNDARY);
             (is_compact_op || is_legacy_boundary).then_some(index)
         })
+}
+
+/// fork 复制用的「从压缩边界开始」片段：边界条目原样保留，边界之后的记录也原样保留。
+///
+/// 压缩边界是一条 `compact` op：它的 `with` 内联了边界消息与摘要。新转录以这条 op 开头，
+/// 重放走「文件首条 op 只追加」的分支，把 `with` 落进视图——新会话的视图因此从压缩边界开始，
+/// 摘要还在。不要把 `with` 拆成独立的内容条目：`compact_boundary` 在读取侧按条目 `subtype`
+/// 归类为边界条目而不是消息条目，拆开会让边界与摘要排到视图末尾。
+///
+/// 没有压缩边界时原样返回（复制全部记录由调用方决定）。
+pub(crate) fn fork_tail_from_compact(records: &[EntryRecord]) -> Vec<EntryRecord> {
+    let Some(index) = last_compact_index(records) else {
+        return records.to_vec();
+    };
+    let mut tail = records[index..].to_vec();
+    // 区间端点指向源会话里被压缩掉的记录，新文件没有对应条目：一并清掉，
+    // 既避免把压缩前的 uuid 带进新转录，也让后续写入不会再引用源会话的锚点。
+    if let Some(head) = tail.first_mut()
+        && let Value::Object(fields) = &mut head.entry
+        && let Some(op) = fields.get_mut(FIELD_OP).and_then(Value::as_object_mut)
+    {
+        op.remove(FIELD_FROM);
+        op.remove(FIELD_TO);
+    }
+    tail
 }
 
 #[cfg(test)]

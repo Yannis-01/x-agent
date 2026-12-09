@@ -1,7 +1,9 @@
 //! Generation admission and logical call retirement over provider-owned ranges.
 use crate::{LocalShellExecutor, ShellExecutorConfig, shell::ShellRunControl};
 use cordis_plugin_sdk::{GenerationCancellation, InjectSpec, Plugin, PluginRunContext, Service};
-use shell_contracts::{ShellError, ShellExecutor, ShellExecutorService, ShellFuture, ShellRequest};
+use shell_contracts::{
+    ShellError, ShellExecutor, ShellExecutorService, ShellFuture, ShellRequest, ShellStartFuture,
+};
 use std::{
     collections::BTreeMap,
     io,
@@ -129,6 +131,25 @@ impl ShellExecutor for ScopedShell {
             };
             call.finish();
             result
+        })
+    }
+
+    fn start(&self, request: ShellRequest) -> ShellStartFuture<'_> {
+        Box::pin(async move {
+            // A detached process deliberately skips call admission: a `Call`
+            // owns drop-cancellation and a generation-scoped record, while a
+            // started process must outlive both. Its lifetime belongs to the
+            // caller that holds the handle (a background job registry), which
+            // is responsible for terminating it on shutdown.
+            if self.generation.is_cancelled() {
+                return Err(ShellError::Unavailable);
+            }
+            let started = self.backend.start(request).await?;
+            if self.generation.is_cancelled() {
+                let _ = started.terminate().await;
+                return Err(ShellError::Unavailable);
+            }
+            Ok(started)
         })
     }
 }

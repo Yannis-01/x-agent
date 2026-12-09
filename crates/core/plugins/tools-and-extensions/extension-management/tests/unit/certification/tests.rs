@@ -1,5 +1,5 @@
-use crate::PluginManifestExt as _;
 use super::*;
+use crate::PluginManifestExt as _;
 use crate::tests::package::{archive, signed_fixture};
 use crate::{
     HostCompatibility, PluginManifest, VerifiedPluginPackage, verify_zip_package,

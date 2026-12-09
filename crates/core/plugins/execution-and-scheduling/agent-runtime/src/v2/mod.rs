@@ -1,5 +1,7 @@
 //! V2 新增的 Agent Runtime、Agent Loop 。
 
+/// 为 agent-runtime 发布的事件生成外层。
+mod envelope;
 /// 为每次 Run 创建单独句柄，分别处理业务执行、取消受理和最终资源清理。
 pub mod loop_runtime;
 /// 实例的两条输入队列：排队（followup）与插队（steering）。

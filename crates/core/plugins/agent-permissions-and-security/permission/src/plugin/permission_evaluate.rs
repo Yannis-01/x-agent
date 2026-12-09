@@ -74,6 +74,7 @@ impl Plugin for PermissionEvaluatePlugin {
             .optional::<SessionService>()
             .optional::<SessionMetaService>()
             .optional::<LlmRuntimeService>()
+            .optional::<model_selection_contracts::services::ModelSelector>()
             // 工具运行时是可选依赖：挂载后登记 plan 模式的两个工具。
             .optional::<tool_execution_contracts::ToolRuntimeService>()
     }
@@ -145,7 +146,8 @@ impl Plugin for PermissionEvaluatePlugin {
                 crate::permission_evaluate::complete_model_text::share(
                     crate::permission_evaluate::complete_model_text::ModelServiceTextCompletion::new(
                         ctx.context().clone(),
-                    ),
+                    )
+                    .with_role(core_contracts::ModelRole::Small),
                 ),
             )));
         }

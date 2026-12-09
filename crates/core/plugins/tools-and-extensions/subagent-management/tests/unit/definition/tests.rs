@@ -1,14 +1,16 @@
-use super::*;
 use serde_json::json;
 use std::collections::BTreeMap;
-use subagent_management_contracts::AgentSource;
+use subagent_management_contracts::{
+    AgentCatalogError, AgentDefinition, AgentEffort, AgentIsolation, AgentMcpServer, AgentMemory,
+    AgentMode, AgentPermissionMode, AgentSource, parse_agent_definition,
+};
 
 const PROMPT: &str = "You review code changes.";
 
 fn parse(yaml: &str, body: &str) -> Result<Option<AgentDefinition>, AgentCatalogError> {
     let file = format!("---\n{yaml}\n---\n{body}");
     let frontmatter = codeagent_extension_assets::parse_frontmatter(&file).unwrap();
-    parse_definition(
+    parse_agent_definition(
         &frontmatter,
         AgentSource::User,
         "agents/reviewer.md",

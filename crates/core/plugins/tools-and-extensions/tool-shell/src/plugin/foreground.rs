@@ -24,6 +24,8 @@ pub struct ShellForegroundConfig {
     pub registration: ToolRegistrationOptions,
     pub required_capabilities: Vec<ToolCapability>,
     pub options: ShellForegroundOptions,
+    /// The task registry used for `run_in_background`; `None` rejects that flag.
+    pub jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     /// The composition root installs the matching rewrite producer on the
     /// shared Runtime and passes its exact receipt here.
     pub required_rewrite: ToolInputRewriteRegistration,
@@ -34,20 +36,20 @@ pub struct ShellForegroundConfig {
 
 /// Frozen effective Bash value for one bound definition. The composition root
 /// installs this through the shared Runtime's input rewriter.
-pub fn bash_rewriter() -> ToolInputRewriter {
-    rewriter(ShellKind::Bash)
+pub fn bash_rewriter(background_available: bool) -> ToolInputRewriter {
+    rewriter(ShellKind::Bash, background_available)
 }
 
 /// Frozen effective PowerShell value for one bound definition.
-pub fn powershell_rewriter() -> ToolInputRewriter {
-    rewriter(ShellKind::PowerShell)
+pub fn powershell_rewriter(background_available: bool) -> ToolInputRewriter {
+    rewriter(ShellKind::PowerShell, background_available)
 }
 
-fn rewriter(kind: ShellKind) -> ToolInputRewriter {
+fn rewriter(kind: ShellKind, background_available: bool) -> ToolInputRewriter {
     Arc::new(move |input: Arc<ToolInputRewriteInput>| {
         Box::pin(async move {
             if input.is_required() {
-                prepare(kind, input.arguments().clone())
+                prepare(kind, background_available, input.arguments().clone())
             } else {
                 Ok(input.arguments().clone())
             }
@@ -57,11 +59,12 @@ fn rewriter(kind: ShellKind) -> ToolInputRewriter {
 
 fn prepare(
     kind: ShellKind,
+    background_available: bool,
     value: serde_json::Value,
 ) -> Result<serde_json::Value, ToolRuntimeError> {
     match kind {
-        ShellKind::Bash => bash::prepare(value),
-        ShellKind::PowerShell => powershell::prepare(value),
+        ShellKind::Bash => bash::prepare(background_available, value),
+        ShellKind::PowerShell => powershell::prepare(background_available, value),
     }
 }
 
@@ -137,6 +140,7 @@ impl Plugin for ShellForegroundPlugin {
         let definition = build(
             Arc::new(config.options.clone()),
             shell,
+            config.jobs.clone(),
             context.cancellation(),
             config.required_capabilities.clone(),
             config.required_rewrite.clone(),

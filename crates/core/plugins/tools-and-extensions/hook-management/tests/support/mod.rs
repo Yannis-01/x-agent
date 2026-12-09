@@ -49,10 +49,7 @@ impl HookHost for Host {
     ) -> HookFuture<'a, CallbackOutput> {
         Box::pin(async move {
             self.calls.fetch_add(1, Ordering::SeqCst);
-            self.inputs
-                .lock()
-                .unwrap()
-                .push(call.request.input.clone());
+            self.inputs.lock().unwrap().push(call.request.input.clone());
             Ok(CallbackOutput::Full(
                 serde_json::from_str(&self.raw.stdout).unwrap(),
             ))

@@ -24,15 +24,15 @@ use codeagent_plugin_session_management::codeagent::session::search::{
 use codeagent_plugin_session_management::codeagent::session::{Clock, Random, Session};
 use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_token_meter::PermissionMode;
-use context_management_contracts::session::MessageRole;
 use context_management_contracts::session::session::{
     CreateSessionParams, SessionApi, SessionError, SessionHandle, SessionRestoreSource,
 };
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CrossProjectResumeResult, DeleteMessageError,
-    InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId, MessageRange,
-    MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionLogEntry, SessionResponse, SessionScope,
+    InsertMessageError, ListSessionsParams, Message, MessageBlock, MessageId, MessageKind,
+    MessageRange, MessageRevision, MessageRole, MessageView, MessageWriteError,
+    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionLogEntry, SessionResponse,
+    SessionScope,
 };
 use context_management_contracts::transcript::transcript::{AppendReceipt, EntryInput};
 use core_contracts::CancellationToken;
@@ -472,6 +472,71 @@ async fn open_session_projects_foreign_entries_without_envelope() {
         ["msg-1", "msg-2"]
     );
     assert_eq!(view.messages[1].role, MessageRole::Assistant);
+}
+
+#[tokio::test]
+async fn attachment_message_is_written_as_an_attachment_entry_and_reopens() {
+    let h = harness();
+    let sid = create(&h, Some("s")).await.context.session_id;
+    let payload = json!({"type": "date_change", "content": "2026-12-08"});
+    let attachment = message(
+        "msg-attachment",
+        MessageRole::User,
+        MessageKind::Attachment,
+        vec![MessageBlock::Attachment(payload.clone())],
+    );
+    h.session
+        .append_message(&sid, attachment, None)
+        .await
+        .unwrap();
+    // 盘上形态：`type=attachment`，载荷只在顶层 `attachment`，不带 `message` 信封。
+    let entries = h.backend.entries(&sid);
+    let stored = entries
+        .iter()
+        .find(|entry| entry["type"] == "attachment")
+        .expect("attachment entry is on disk");
+    assert_eq!(stored["attachment"], payload);
+    // 内存后端不做顶层 null 剥离（真实 JSONL 写入会剥掉 `message: null`）。
+    assert!(
+        stored.get("message").is_none_or(Value::is_null),
+        "attachment entries carry no message envelope: {stored}"
+    );
+    h.session.close_session(&sid).await.unwrap();
+    h.session.open_session(&sid, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    let restored = view
+        .messages
+        .iter()
+        .find(|message| message.kind == MessageKind::Attachment)
+        .expect("attachment message is restored into the view");
+    assert_eq!(restored.role, MessageRole::User);
+    assert!(
+        matches!(&restored.content[..], [MessageBlock::Attachment(value)] if value == &payload)
+    );
+}
+
+#[tokio::test]
+async fn open_session_projects_an_attachment_entry_without_envelope() {
+    let h = harness();
+    let sid = SessionId::from("attachments");
+    h.backend.seed(
+        &sid,
+        vec![
+            serde_json::json!({"type":"user","uuid":"u1","timestamp":"2026-12-08T00:00:00.000Z","message":{"role":"user","content":[{"type":"text","text":"hi"}]}}),
+            serde_json::json!({"type":"attachment","uuid":"a1","timestamp":"2026-12-08T00:00:01.000Z","attachment":{"type":"date_change","content":"2026-12-08"}}),
+        ],
+    );
+    h.session.open_session(&sid, None).await.unwrap();
+    let view = h.session.get_session_messages(&sid, None).unwrap();
+    assert_eq!(view.messages.len(), 2);
+    let attachment = &view.messages[1];
+    assert_eq!(attachment.kind, MessageKind::Attachment);
+    assert_eq!(attachment.role, MessageRole::User);
+    assert_eq!(attachment.uuid, "a1");
+    assert_eq!(attachment.timestamp, "2026-12-08T00:00:01.000Z");
+    assert!(
+        matches!(&attachment.content[..], [MessageBlock::Attachment(value)] if value["type"] == "date_change")
+    );
 }
 
 #[tokio::test]

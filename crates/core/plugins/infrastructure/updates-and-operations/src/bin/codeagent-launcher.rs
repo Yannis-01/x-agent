@@ -3,7 +3,8 @@ use codeagent_plugin_updates_and_operations::release_install::{
 };
 use std::{env, ffi::OsString, io, path::PathBuf};
 
-const USAGE: &str = "codeagent-launcher [--root <install-root>] [--registered-service] [-- <codeagent arguments>]";
+const USAGE: &str =
+    "codeagent-launcher [--root <install-root>] [--registered-service] [-- <codeagent arguments>]";
 
 fn main() {
     match run() {

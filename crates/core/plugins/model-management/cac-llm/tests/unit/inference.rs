@@ -500,7 +500,7 @@ impl ModelSelectionBackend for SessionSelectorFixture {
         &self,
         _: core_contracts::ModelRole,
         _: Option<&str>,
-        _: TurnAdmissionScope<'_>,
+        _: Option<TurnAdmissionScope<'_>>,
     ) -> Result<ModelRef, ModelSelectionError> {
         unreachable!()
     }

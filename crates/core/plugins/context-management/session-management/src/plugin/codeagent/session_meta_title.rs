@@ -1,6 +1,6 @@
 //! `session-meta-title` 的 Cordis 适配入口：把 `SessionMetaTitle` 绑定进
 //! `SessionMetaTitleService`，接入选模服务与模型目录，订阅 `session-meta/create` 按创建请求里的 `title`
-//! 设置标题，订阅 `agent-runtime/loop-stage` 的 `TurnStart` 触发标题生成，并把 AI 标题门控挂到
+//! 设置标题，订阅 `agent-runtime/loop.stage` 的 `TurnStart` 触发标题生成，并把 AI 标题门控挂到
 //! `pre/session-meta-change` waterfall 上。
 //!
 //! 服务类型与事件由共享契约层定义，本 crate 只负责生命周期：`prepare` → `inject` 声明
@@ -30,8 +30,11 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::session_meta::{
@@ -159,7 +162,7 @@ fn mount_create_title(
     Ok(())
 }
 
-/// 订阅 `agent-runtime/loop-stage`：每次轮次开始（`TurnStart`）都尝试生成标题，已有标题时由
+/// 订阅 `agent-runtime/loop.stage`：每次轮次开始（`TurnStart`）都尝试生成标题，已有标题时由
 /// 门控跳过，同一会话已有生成在途时直接跳过本次触发。
 ///
 /// 生成放进本插件代次拥有的任务：发布方不等模型，插件退役时任务随代次取消。
@@ -169,18 +172,18 @@ fn mount_turn_start_generation(
     session: Arc<SessionService>,
 ) -> Result<(), ResourceError> {
     let owner = ctx.clone();
-    ctx.on(
-        Listener::<LoopStageEvent>::observer(move |_, payload: LoopStageNotification| {
+    ctx.on(Listener::<LoopStageEvent>::observer(
+        move |_, envelope: EventEnvelope<LoopStageNotification>| {
             let owner = owner.clone();
             let title = title.clone();
             let session = Arc::clone(&session);
             async move {
-                start_generation(&owner, title, &session, payload);
+                start_generation(&owner, title, &session, envelope.properties);
                 Ok(())
             }
-        })
-        .options(ListenerOptions::global()),
-    )?;
+        },
+    )
+    .options(ListenerOptions::global()))?;
     Ok(())
 }
 

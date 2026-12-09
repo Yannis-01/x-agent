@@ -58,7 +58,7 @@ sequenceDiagram
 
 2. **run 结束 = `idle`，实例与任务都还在**：run settle 后成员档案状态转 `idle`（`TeamManifest` 成员表 CAS 写入空闲态与待发汇报引用），但**实例不自动回收**（转录、`AgentOptions` 快照、工具装配都在实例里），其 `Task` 记录也**仍是 `Running`**——成员执行生命周期跨多个工作轮次，任务只在整个生命周期结束时收敛。两种状态**互相独立**：档案只有 `running` / `idle` / `shutdown_requested` 三值；`Task` 走 `Pending → Running → Completed | Failed | Stopped`（`Stalled` 是后台化工具专用态，成员不使用）。显式回收实例只有一条路径：`dispose(session_id)`。
 
-3. **唤醒 = 再次 `run_agent`**：对同一 `session_id` 再次 `run_agent` 即叫醒空闲成员，前提是 `AgentOptions` 与首次**逐字段相等**（含 `extras` 与 `source`），否则返回 `AgentError::AgentOptionsConflict`。直接后果：团队身份（`codeagent.team.*` 等 `extras` 键）在成员存续期间不可变，改身份必须 `dispose` 后按新 `AgentOptions` 重建实例。
+3. **唤醒 = 再次 `run_agent`**：对同一 `session_id` 再次 `run_agent` 即叫醒空闲成员，前提是本次请求的身份字段与实例当前身份一致（`agent_id`、`parent_agent_id`、`agent_name`、`agent_type`、`source`、`extras`），否则本插件注册的准入监听器返回 `AgentError::AgentOptionsConflict`。直接后果：团队身份（`codeagent.team.*` 等 `extras` 键）在成员存续期间不可变，改身份必须 `dispose` 后按新 `AgentOptions` 重建实例。`model`、`system_prompt`、`tool_policy` 属于运行期旋钮，不在比较范围内。
 
 4. **运行时输入队列只有两个，且没有优先级**：
 
@@ -108,7 +108,7 @@ sequenceDiagram
 | 发消息（成员 ↔ 成员 / 成员 → leader，F-TC-09） | `SendMessage` 工具（含团队参数的团队路径）/ REST `POST /team/{teamName}/messages` | `AgentTeam::send_message` → 收件人邮箱一次追加 → `team.inbox.message` | 不触碰任何 Run；收件人空闲也照常落盘，下次 `run_agent` 的 `TurnStart` 读到；只接受纯文本广播 |
 | 插话（用户 / leader 给运行中成员补充输入） | `run_agent(steer = Some(true))`（或 `None`） | 入插队队列 → 下一轮 `TurnStart` 以 `AttachmentType::Steer` 注入 | 只注入 `prompt.text`；不改当前 Turn 的模型请求与工具执行；不改 `AgentOptions` |
 | 追加输入（等当前 Run 结束再说） | `run_agent(steer = Some(false))` | 入 followup 队列，当前 Run 结束后作为新 Run 起点 | 两队列严格 FIFO、无优先级；不改变档案的 `idle` 之外可见状态 |
-| 唤醒空闲成员 | `run_agent`（`AgentOptions` 逐字段一致） | 在既有实例上 `Started{run_id}`；档案转 `running` | 字段不一致 → `AgentError::AgentOptionsConflict`，必须先 `dispose` 重建 |
+| 唤醒空闲成员 | `run_agent`（身份字段与实例当前身份一致） | 在既有实例上 `Started{run_id}`；档案转 `running` | 身份字段不一致 → `AgentError::AgentOptionsConflict`，必须先 `dispose` 重建 |
 | 请求关闭（协商退出，F-TC-14） | `AgentTeam::shutdown_member` / REST `POST /team/{teamName}/members/{memberName}/shutdown` | 写退出请求到成员邮箱（档案转 `shutdown_requested`） | 不 abort；成员决定接受或带原因拒绝；接受后等当前操作返回才终止；"已请求退出"≠"已退出" |
 | 强制终止成员 | `AgentTeam::terminate_member` / REST `DELETE /team/{teamName}/members/{memberName}` | 校验成员/团队/运行状态 → 确认后端停止 → `abort` + `dispose` → `stop(ctx, TaskId, CancelOrigin)` → 移除名册、上下文、工作项绑定与界面投影 | 运行状态不成立返回"未终止"且不改任何状态；任务解绑失败给"部分收尾"结论与原因，不反复重试 |
 | 团队解散 / 会话销毁 | `AgentTeam::disband_team` / `SessionDeletedEvent`、`SessionClosedEvent` | 见 §4 三时机；终止动作同上，任务侧由宿主/`TaskSupervisor` 清理 | 解散最多等 10s（每 500ms 检查），仍有活跃成员则返回名单并拒绝解散 |

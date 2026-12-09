@@ -12,7 +12,13 @@ fn unrelated_settings_edits_preserve_discovered_routes() {
         }}}).to_string();
         CustomSettings::parse(Some(settings.as_bytes()), None)
             .unwrap()
-            .prepare_chat(|_, _| Ok(Arc::new(TestGateway)))
+            .prepare_models_with_request_options(
+                |_, _, _, _| Ok(Arc::new(TestGateway)),
+                |_| panic!("the fixture uses a plaintext credential"),
+                false,
+                false,
+                |profile| profile == "openai-chat",
+            )
             .unwrap()
             .unwrap()
             .1
@@ -60,21 +66,43 @@ fn startup_prepares_all_eligible_providers_and_prefers_the_selected_model() {
     }"#;
     let settings = CustomSettings::parse(Some(user), None).unwrap();
     let (selected, registrations) = settings
-        .prepare_chat(|url, key| {
-            assert!(matches!(
-                (url, key),
-                ("https://first.test/v1", "first-key") | ("https://second.test/v1", "second-key")
-            ));
-            Ok(Arc::new(TestGateway))
-        })
+        .prepare_models_with_request_options(
+            |protocol, url, key, _| {
+                assert!(matches!(
+                    (protocol, url, key),
+                    (
+                        ModelProtocol::OpenAiChat,
+                        "https://first.test/v1",
+                        "first-key"
+                    ) | (
+                        ModelProtocol::OpenAiChat,
+                        "https://second.test/v1",
+                        "second-key"
+                    ) | (
+                        ModelProtocol::OpenAiResponses,
+                        "https://responses.test/v1",
+                        "responses-key"
+                    )
+                ));
+                Ok(Arc::new(TestGateway))
+            },
+            |_| panic!("the fixture uses plaintext credentials"),
+            false,
+            false,
+            |profile| matches!(profile, "openai-chat" | "openai-responses"),
+        )
         .unwrap()
         .unwrap();
     assert_eq!(selected.provider_id, "second");
     assert_eq!(selected.model_id, "shared");
-    let [first, second] = registrations.as_slice() else {
-        panic!("expected two Chat registrations");
+    let [first, responses, second] = registrations.as_slice() else {
+        panic!("expected two Chat registrations and one Responses registration");
     };
+    assert_eq!(first.info.id, "first");
     assert_eq!(first.info.models, ["shared", "small"]);
+    assert_eq!(responses.info.id, "responses");
+    assert_eq!(responses.info.models, ["main"]);
+    assert_eq!(second.info.id, "second");
     assert_eq!(second.info.models, ["main", "shared"]);
 }
 
@@ -164,7 +192,13 @@ fn model_settings_register_authoritative_capabilities_with_per_field_precedence(
     }}"#;
     let (_, registrations) = CustomSettings::parse(Some(user), None)
         .unwrap()
-        .prepare_chat(|_, _| Ok(Arc::new(TestGateway)))
+        .prepare_models_with_request_options(
+            |_, _, _, _| Ok(Arc::new(TestGateway)),
+            |_| panic!("the fixture uses a plaintext credential"),
+            false,
+            false,
+            |profile| profile == "openai-chat",
+        )
         .unwrap()
         .unwrap();
     let main = &registrations[0].adapters["org/main"];
@@ -193,8 +227,8 @@ fn named_profiles_are_resolved_before_credential_lookup() {
     }}}"#;
     let (_, registrations) = CustomSettings::parse(Some(user), None)
         .unwrap()
-        .prepare_models_with_profiles(
-            |protocol, _, _| {
+        .prepare_models_with_request_options(
+            |protocol, _, _, _| {
                 assert!(matches!(
                     protocol.profile(),
                     "openai-chat" | "private-codec"

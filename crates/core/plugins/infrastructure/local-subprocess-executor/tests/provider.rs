@@ -1057,6 +1057,96 @@ async fn merged_inherited_stderr_uses_the_stdout_destination() {
 }
 
 #[tokio::test]
+async fn file_output_streams_the_child_output_to_disk_without_a_parent_capture() {
+    let host = host_support::host(64);
+    let fixture = fixture();
+    let dir = tempfile::tempdir().expect("output directory");
+    let path = dir.path().join("stdout.log");
+    #[cfg(windows)]
+    let args = vec![OsString::from("/C"), OsString::from("echo file-output")];
+    #[cfg(not(windows))]
+    let args = vec![OsString::from("-c"), OsString::from("printf file-output")];
+    let mut request = spec(&fixture, args, CancellationToken::new());
+    request.stdout = SubprocessOutputMode::File { path: path.clone() };
+    let outcome = host
+        .executor()
+        .spawn(request)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(outcome.exit_code, Some(0));
+    // The parent never reads these bytes: the stream stays empty in memory.
+    assert!(outcome.stdout.bytes.is_empty());
+    assert_eq!(outcome.stdout.total_bytes, 0);
+    assert!(!outcome.stdout.truncated);
+    let written = std::fs::read_to_string(&path).expect("output file");
+    assert!(written.contains("file-output"), "{written:?}");
+}
+
+#[tokio::test]
+async fn file_output_merges_stderr_into_the_same_file() {
+    let host = host_support::host(64);
+    let fixture = fixture();
+    let dir = tempfile::tempdir().expect("output directory");
+    let path = dir.path().join("merged.log");
+    #[cfg(windows)]
+    let args = vec![
+        OsString::from("/C"),
+        OsString::from("<nul set /p =file-out & echo file-err 1>&2"),
+    ];
+    #[cfg(not(windows))]
+    let args = vec![
+        OsString::from("-c"),
+        OsString::from("printf file-out; printf file-err >&2"),
+    ];
+    let mut request = spec(&fixture, args, CancellationToken::new());
+    request.stdout = SubprocessOutputMode::File { path: path.clone() };
+    request.stderr = SubprocessOutputMode::File { path: path.clone() };
+    request.merge_output = true;
+    host.executor()
+        .spawn(request)
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    let written = std::fs::read_to_string(&path).expect("output file");
+    assert!(written.contains("file-out"), "{written:?}");
+    assert!(written.contains("file-err"), "{written:?}");
+}
+
+#[test]
+fn file_output_rejects_stderr_without_a_merged_stdout_file() {
+    let fixture = fixture();
+    let dir = tempfile::tempdir().expect("output directory");
+    let path = dir.path().join("stderr.log");
+    let mut request = spec(&fixture, Vec::new(), CancellationToken::new());
+    request.stderr = SubprocessOutputMode::File { path };
+    let error = request
+        .validate()
+        .expect_err("stderr-only file output is invalid");
+    assert!(
+        matches!(error, SubprocessError::InvalidSpec { .. }),
+        "{error}"
+    );
+}
+
+#[test]
+fn file_output_requires_an_absolute_path() {
+    let fixture = fixture();
+    let mut request = spec(&fixture, Vec::new(), CancellationToken::new());
+    request.stdout = SubprocessOutputMode::File {
+        path: PathBuf::from("relative.log"),
+    };
+    let error = request
+        .validate()
+        .expect_err("relative output paths are invalid");
+    assert!(
+        matches!(error, SubprocessError::InvalidSpec { .. }),
+        "{error}"
+    );
+}
+#[tokio::test]
 async fn bounded_collectors_drain_large_binary_output_and_stdin() {
     let host = host_support::host(64);
     let fixture = fixture();

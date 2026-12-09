@@ -49,6 +49,9 @@
 [ "dependencies"."model-selection-contracts" ]
 "workspace" = true
 
+[ "dependencies"."permission-contracts" ]
+"workspace" = true
+
 [ "dependencies"."futures-core" ]
 "version" = "0.3"
 
@@ -124,6 +127,9 @@
 
 [ "dev-dependencies"."codeagent-plugin-configuration-and-feature-flags" ]
 "path" = "../../infrastructure/configuration-and-feature-flags"
+
+[ "dev-dependencies"."codeagent-plugin-agent-runtime" ]
+"path" = "../../execution-and-scheduling/agent-runtime"
 
 [ "dev-dependencies"."http-body-util" ]
 "version" = "0.1"

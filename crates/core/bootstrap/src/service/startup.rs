@@ -952,6 +952,10 @@ pub async fn mount_sse_event_bus(
         Arc::clone(&sessions),
     ));
     mappings.extend(question_event_mappings(Arc::new(store.clone())));
+    mappings.extend(task_event_mappings(
+        Arc::new(store.clone()),
+        Arc::clone(&sessions),
+    ));
     mappings.extend(context_event_mappings(Arc::new(store.clone()), sessions));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
@@ -1192,6 +1196,97 @@ fn permission_event_mappings(
     vec![asked, replied, timeout, mode_changed, rules_updated]
 }
 
+/// 任务通知映射：`task.started` / `task.progress` / `task.notification` /
+///
+/// 任务状态只存在于进程内的注册表，事件直接来自后台任务插件，不经过会话存储；
+/// 这里只用会话目录决定通知范围。目录先查会话存储，再查仅在会话服务中登记的会话，
+/// 两者都没有时才进入全局流。
+fn task_event_mappings(
+    store: Arc<SqliteStore>,
+    sessions: Arc<ServiceSessions>,
+) -> Vec<ErasedMapping> {
+    use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskProgress, TaskStarted};
+    fn notification<E>(
+        event_type: &'static str,
+        store: &SqliteStore,
+        sessions: &ServiceSessions,
+        session_id: String,
+        parent_session_id: Option<String>,
+        payload: serde_json::Value,
+    ) -> Option<Notification>
+    where
+        E: cordis_rs::Event<Output = ()>,
+    {
+        let scope = match store
+            .session_directory(&session_id)
+            .ok()
+            .flatten()
+            .or_else(|| {
+                sessions
+                    .get(&session_id)
+                    .map(|session| session.cwd.to_string_lossy().into_owned())
+            }) {
+            Some(directory) => NotificationScope::Session {
+                session_id,
+                directory: Some(directory),
+            },
+            None => NotificationScope::Global,
+        };
+        Some(Notification {
+            event_type,
+            scope,
+            parent_session_id,
+            payload,
+        })
+    }
+    let started = {
+        let store = store.clone();
+        let sessions = Arc::clone(&sessions);
+        EventMapping::<TaskStarted>::new("task_started", None, move |properties| {
+            notification::<TaskStarted>(
+                "task.started",
+                &store,
+                &sessions,
+                properties.session_id.clone(),
+                None,
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let progress = {
+        let store = store.clone();
+        let sessions = Arc::clone(&sessions);
+        EventMapping::<TaskProgress>::new("task_progress", None, move |properties| {
+            notification::<TaskProgress>(
+                "task.progress",
+                &store,
+                &sessions,
+                properties.session_id.clone(),
+                None,
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    let completed = {
+        let store = store.clone();
+        let sessions = Arc::clone(&sessions);
+        EventMapping::<TaskNotification>::new("task_notification", None, move |properties| {
+            notification::<TaskNotification>(
+                "task.notification",
+                &store,
+                &sessions,
+                properties.session_id.clone(),
+                None,
+                serde_json::to_value(properties).ok()?,
+            )
+        })
+        .into()
+    };
+    vec![started, progress, completed]
+}
+
 /// 问答通知映射：`question.asked` / `question.replied` / `question.rejected` 按
 /// 会话路由，客户端据此在会话切换时重新渲染问答卡片。
 ///
@@ -1399,12 +1494,10 @@ fn context_event_mappings(
     service_sessions: Arc<ServiceSessions>,
 ) -> Vec<ErasedMapping> {
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
-    use agent_runtime_events::{
-        AssistantMessageFailedEvent, AssistantMessageStartedEvent, MessagePartDeltaEvent,
-        MessagePartUpdatedEvent,
-        SessionCompletedEvent, SessionErrorEvent, SessionIdleEvent, SessionStateChangedEvent,
-        SessionStatusEvent,
-    };
+    use super::runtime_events;
+    use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use codeagent_plugin_session_controller::SessionStatusEvent;
+    use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
     use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
     use context_management_contracts::session::service::{
@@ -1661,46 +1754,42 @@ fn context_event_mappings(
         })
         .into()
     };
-    // 模型回复的尝试没有完成（Agent 运行时发布）：它对外认定过，按它认定时的消息标识发
-    // `message.updated`，`finish` 为 `failed` 并带失败原因，客户端据此结束这条助手消息。
-    let assistant_failed = {
-        let store = store.clone();
-        let sessions = Arc::clone(&service_sessions);
-        EventMapping::<AssistantMessageFailedEvent>::new(
-            "assistant_message_failed",
-            None,
-            move |payload| {
-                let session_id = payload.session_id.as_str();
-                let parent_id = sessions.parent_for_assistant(session_id);
-                let mut notification =
-                    identified(&store, &sessions, "message.updated", session_id)?;
-                notification.payload["info"] = context_events::assistant_message_failed_info(
-                    &payload,
-                    parent_id.as_deref(),
-                );
-                Some(notification)
-            },
-        )
-        .into()
-    };
-    // 认定归属之后紧接着补一条带正文的 `message.updated`：运行时的内容块事件先于助手消息到达，
-    // 客户端在认定回复之前收到的内容块不会显示。
     // 模型回复开始（Agent 运行时发布）：`message.created` 先认定这一轮的助手消息；正文随后由
     // 内容块事件和会话写入产生的 `message.updated` 带出。自动重试的每次尝试有自己的消息标识，
     // 各发一条。路由不到目录的事件照 [`runtime_notice`] 的约定丢弃。
-    let assistant_started = {
+    let reply_started = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<AssistantMessageStartedEvent>::new(
-            "assistant_message_started",
+        EventMapping::<ev::LlmReplyStartedEvent>::new("llm_reply_started", None, move |payload| {
+            let payload = &payload.properties;
+            let session_id = payload.session_id.to_string();
+            let parent_id = sessions.parent_for_assistant(session_id.as_str());
+            let mut notification =
+                identified(&store, &sessions, "message.created", session_id.as_str())?;
+            notification.payload["info"] =
+                runtime_events::reply_started_info(&payload, parent_id.as_deref());
+            Some(notification)
+        })
+        .into()
+    };
+    // 回复被放弃或失败：这条尝试对外认定过，按它认定时的消息标识发 `message.updated`，
+    // `finish` 为失败并带原因，客户端据此结束这条助手消息。成功结束时没有这条通知。
+    // 认定归属之后紧接着补一条带正文的 `message.updated`：运行时的内容块事件先于助手消息到达，
+    // 客户端在认定回复之前收到的内容块不会显示。
+    let reply_completed = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<ev::LlmReplyCompletedEvent>::new(
+            "llm_reply_completed",
             None,
             move |payload| {
-                let session_id = payload.session_id.as_str();
-                let parent_id = sessions.parent_for_assistant(session_id);
+                let payload = &payload.properties;
+                let session_id = payload.session_id.to_string();
+                let parent_id = sessions.parent_for_assistant(session_id.as_str());
+                let info = runtime_events::reply_failed_info(&payload, parent_id.as_deref())?;
                 let mut notification =
-                    identified(&store, &sessions, "message.created", session_id)?;
-                notification.payload["info"] =
-                    context_events::assistant_message_started_info(&payload, parent_id.as_deref());
+                    identified(&store, &sessions, "message.updated", session_id.as_str())?;
+                notification.payload["info"] = info;
                 Some(notification)
             },
         )
@@ -1762,97 +1851,137 @@ fn context_event_mappings(
     // `message.part.delta` 带文本增量。不设节流——中间增量不能合并；总线恒瞬态，事件随
     // 广播分发、实例级流按 directory 过滤，消费落后由收端的 `server.stream_reset` 触发
     // 快照对齐。路由不到目录的事件照 [`runtime_notice`] 的约定丢弃。
-    let part_updated = {
+    let block_received = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartUpdatedEvent>::new("message_part_updated", None, move |payload| {
+        EventMapping::<ev::LlmBlockReceivedEvent>::new("llm_block_received", None, move |payload| {
+            let payload = &payload.properties;
             runtime_notice(
                 &store,
                 &sessions,
                 "message.part.updated",
-                payload.properties.session_id.as_str(),
-                serde_json::to_value(&payload.properties).ok()?,
+                payload.session_id.as_str(),
+                serde_json::to_value(runtime_events::part_updated(&payload)?).ok()?,
             )
         })
         .into()
     };
-    let part_delta = {
+    let chunk_received = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<MessagePartDeltaEvent>::new("message_part_delta", None, move |payload| {
+        EventMapping::<ev::LlmChunkReceivedEvent>::new("llm_chunk_received", None, move |payload| {
+            let payload = &payload.properties;
             runtime_notice(
                 &store,
                 &sessions,
                 "message.part.delta",
-                payload.properties.session_id.as_str(),
-                serde_json::to_value(&payload.properties).ok()?,
+                payload.session_id.as_str(),
+                serde_json::to_value(runtime_events::part_delta(&payload)).ok()?,
             )
         })
         .into()
     };
-    // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，
-    // 路由字段由 `routing` 补齐。`session.status` 是会话控制器对 `session.state_changed`
-    // 的对外投影，两者都发，客户端按需消费其一即可。
-    let state_changed = {
+    // 工具调用结束后更新工具内容块的状态；被跳过和结果未知时转换函数返回空，不发布。
+    let tool_call_completed = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<SessionStateChangedEvent>::new(
-            "session_state_changed",
-            Some(SESSION_STATUS_INTERVAL),
+        EventMapping::<ev::ToolCallCompletedEvent>::new(
+            "tool_call_completed",
+            None,
             move |payload| {
+                let payload = &payload.properties;
                 runtime_notice(
                     &store,
                     &sessions,
-                    "session.state_changed",
-                    payload.properties.session_id.as_str(),
-                    serde_json::to_value(&payload.properties).ok()?,
+                    "message.part.updated",
+                    payload.session_id.as_str(),
+                    serde_json::to_value(runtime_events::tool_call_part_updated(&payload)?).ok()?,
                 )
             },
         )
         .into()
     };
+    // 运行时与会话控制器的会话生命周期事件。它们不进入全局事件流：只属于一个会话，
+    // 路由字段由 `routing` 补齐。`session.status` 是会话控制器对 `agent-runtime/agent.status_changed`
+    // 和 `agent-runtime/agent.created` 的对外投影；它与 `session.state_changed` 两者都发，
+    // 客户端按需消费其一即可。
+    let state_changed = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<ev::AgentStatusChangedEvent>::new(
+            "agent_status_changed",
+            Some(SESSION_STATUS_INTERVAL),
+            move |payload| {
+                let payload = &payload.properties;
+                runtime_notice(
+                    &store,
+                    &sessions,
+                    "session.state_changed",
+                    payload.identity.session_id.as_str(),
+                    serde_json::to_value(runtime_events::session_state_changed(&payload)).ok()?,
+                )
+            },
+        )
+        .into()
+    };
+    // 状态变为空闲时追加 `session.idle`；它不节流，所以单独注册一条映射。
     let idle = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<SessionIdleEvent>::new("session_idle", None, move |payload| {
-            runtime_notice(
-                &store,
-                &sessions,
-                "session.idle",
-                payload.properties.session_id.as_str(),
-                serde_json::to_value(&payload.properties).ok()?,
-            )
-        })
+        EventMapping::<ev::AgentStatusChangedEvent>::new(
+            "agent_status_idle",
+            None,
+            move |payload| {
+                let payload = &payload.properties;
+                let properties = runtime_events::session_idle(&payload)?;
+                let session_id = properties.session_id.clone();
+                runtime_notice(
+                    &store,
+                    &sessions,
+                    "session.idle",
+                    session_id.as_str(),
+                    serde_json::to_value(properties).ok()?,
+                )
+            },
+        )
         .into()
     };
     let completed = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<SessionCompletedEvent>::new("session_completed", None, move |payload| {
+        EventMapping::<ev::AgentCompletedEvent>::new("agent_completed", None, move |payload| {
+            let payload = &payload.properties;
+            let session_id = payload.identity.session_id.to_string();
             runtime_notice(
                 &store,
                 &sessions,
                 "session.completed",
-                payload.properties.session_id.as_str(),
-                serde_json::to_value(&payload.properties).ok()?,
+                session_id.as_str(),
+                serde_json::to_value(runtime_events::session_completed(&payload)).ok()?,
             )
         })
         .into()
     };
+    // 有错误信息才发 `session.error`，同样单独注册一条映射。
     let failed = {
         let store = store.clone();
         let sessions = Arc::clone(&service_sessions);
-        EventMapping::<SessionErrorEvent>::new("session_error", None, move |payload| {
-            // 错误事件允许省略会话 ID；没有会话就没有可路由的读者，直接丢弃。
-            let session_id = payload.properties.session_id.as_deref()?;
-            runtime_notice(
-                &store,
-                &sessions,
-                "session.error",
-                session_id,
-                serde_json::to_value(&payload.properties).ok()?,
-            )
-        })
+        EventMapping::<ev::AgentCompletedEvent>::new(
+            "agent_completed_error",
+            None,
+            move |payload| {
+                let payload = &payload.properties;
+                let properties = runtime_events::session_error(&payload)?;
+                let session_id = properties.session_id.clone()?;
+                runtime_notice(
+                    &store,
+                    &sessions,
+                    "session.error",
+                    session_id.as_str(),
+                    serde_json::to_value(properties).ok()?,
+                )
+            },
+        )
         .into()
     };
     let status = {
@@ -1869,6 +1998,41 @@ fn context_event_mappings(
                     payload.properties.session_id.as_str(),
                     serde_json::to_value(&payload.properties).ok()?,
                 )
+            },
+        )
+        .into()
+    };
+    // 上下文用量：`context/usage` 只在轮次结束时发布，不设节流；按 core-wire 的
+    // `session.updated` 通知发出，`info` 只带会话 ID 与 `tokens`。
+    let context_usage = {
+        let store = store.clone();
+        let sessions = Arc::clone(&service_sessions);
+        EventMapping::<ContextUsageEvent>::new(
+            "context_usage",
+            None,
+            move |payload: &ContextUsage| {
+                // `SessionTokens` 没有独立的估算字段：缓存合并值放在 `read`，估算总量放在
+                // `contextWindow`。
+                Some(Notification {
+                    event_type: "session.updated",
+                    scope: NotificationScope::Session {
+                        session_id: payload.session_id.as_str().to_owned(),
+                        directory: Some(directory(&store, &sessions, payload.session_id.as_str())?),
+                    },
+                    parent_session_id: None,
+                    payload: serde_json::json!({
+                        "sessionID": payload.session_id.as_str(),
+                        "info": {
+                            "id": payload.session_id.as_str(),
+                            "tokens": {
+                                "input": payload.input_usage as f64,
+                                "output": payload.output_usage as f64,
+                                "cache": { "read": payload.cache_usage as f64 },
+                                "contextWindow": payload.estimate_total_usage as f64,
+                            },
+                        },
+                    }),
+                })
             },
         )
         .into()
@@ -2035,19 +2199,21 @@ fn context_event_mappings(
         restored,
         closed,
         deleted,
-        assistant_started,
-        assistant_failed,
+        reply_started,
+        reply_completed,
         message_created,
         message_updated,
         message_removed,
         meta_updated,
-        part_updated,
-        part_delta,
+        block_received,
+        chunk_received,
+        tool_call_completed,
         state_changed,
         idle,
         completed,
         failed,
         status,
+        context_usage,
         compaction_started,
         compaction_delta,
         compaction_ended,

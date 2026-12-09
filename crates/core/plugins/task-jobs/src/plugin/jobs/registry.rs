@@ -1,0 +1,710 @@
+//! 注册表主体：准入、登记、结算、停止与读取。
+
+use super::{
+    events::{TaskNotificationProperties, TaskProgressProperties, TaskStartedProperties},
+    output::OutputFile,
+    record::JobRecord,
+};
+use core_contracts::{CancellationToken, SessionId};
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
+};
+use task_jobs_contracts::TaskJobs as _;
+use task_jobs_contracts::{
+    JobEvent, JobEventType, JobId, JobLaunch, JobSpec, JobStatus, JobView, JobsError,
+    LaunchContext, ProcessRegistration, ProgressReport, ReadOptions, ReadResult, StopCause,
+    StopResult, Terminal, Termination,
+};
+use tokio::sync::oneshot;
+
+/// 进程内注册表。所有状态由一把互斥锁保护，登记与门控计数在同一临界区内完成。
+pub struct TaskJobsRegistry {
+    state: Arc<Shared>,
+}
+
+/// 注册表的自持有部分：派发的等待任务在插件退役后仍可能到达，经它提交结算。
+pub(super) struct Shared {
+    jobs: Mutex<Jobs>,
+    config: task_jobs_contracts::TaskJobsConfig,
+    events: task_jobs_contracts::JobEvents,
+    /// 退役后关闭准入：旧服务副本不能再启动任务。
+    accepting: AtomicBool,
+}
+
+#[derive(Default)]
+struct Jobs {
+    by_id: HashMap<JobId, Arc<JobRecord>>,
+    by_owner: HashMap<SessionId, Vec<JobId>>,
+}
+
+impl Jobs {
+    fn remove(&mut self, id: &JobId) -> Option<Arc<JobRecord>> {
+        let record = self.by_id.remove(id)?;
+        if let Some(ids) = self.by_owner.get_mut(&record.spec().owner) {
+            ids.retain(|candidate| candidate != id);
+            if ids.is_empty() {
+                self.by_owner.remove(&record.spec().owner);
+            }
+        }
+        Some(record)
+    }
+}
+
+impl TaskJobsRegistry {
+    pub fn new(
+        config: task_jobs_contracts::TaskJobsConfig,
+        events: task_jobs_contracts::JobEvents,
+    ) -> Self {
+        Self {
+            state: Arc::new(Shared {
+                jobs: Mutex::new(Jobs::default()),
+                config,
+                events,
+                accepting: AtomicBool::new(true),
+            }),
+        }
+    }
+
+    /// 共享句柄：供进程等待任务提交结算，不延长插件注册之外的生命周期语义。
+    pub(super) fn shared(&self) -> Arc<Shared> {
+        Arc::clone(&self.state)
+    }
+
+    /// 插件退役或宿主关停时终止全部任务并清空登记。
+    pub fn shutdown(&self) {
+        // 准入与快照在同一临界区内完成：之后到达的 start 被拒绝，不会落入未被停止的区间。
+        let ids: Vec<JobId> = {
+            let mut jobs = self
+                .state
+                .jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            self.state.accepting.store(false, Ordering::Release);
+            std::mem::take(&mut jobs.by_owner)
+                .into_values()
+                .flatten()
+                .filter(|id| {
+                    jobs.by_id
+                        .get(id)
+                        .is_some_and(|record| !record.status().is_terminal())
+                })
+                .collect()
+        };
+        for id in ids {
+            let _ = self.stop(&id, StopCause::System);
+        }
+        let mut jobs = self
+            .state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        jobs.by_id.clear();
+        jobs.by_owner.clear();
+        jobs.by_owner.shrink_to_fit();
+    }
+
+    fn validate(spec: &JobSpec) -> Result<(), JobsError> {
+        if spec.label.trim().is_empty() {
+            return Err(JobsError::InvalidSpec);
+        }
+        match spec.termination {
+            Termination::CancelClosure if spec.cancel.is_none() => Err(JobsError::InvalidSpec),
+            _ => Ok(()),
+        }
+    }
+
+    fn create_output(&self, id: &JobId, spec: &JobSpec) -> Result<Option<OutputFile>, JobsError> {
+        if matches!(spec.output, task_jobs_contracts::OutputMode::None) {
+            return Ok(None);
+        }
+        std::fs::create_dir_all(&self.state.config.output_root)
+            .map_err(|_| JobsError::OutputUnavailable)?;
+        let path = self
+            .state
+            .config
+            .output_root
+            .join(format!("{}.log", id.as_str()));
+        let limit = spec.output_limit.unwrap_or(self.state.config.output_limit);
+        OutputFile::create(path, limit).map(Some)
+    }
+
+    /// 分配编号：类型前缀加随机串。前缀取展示名首个单词，冲突重试。
+    fn allocate_id(jobs: &Jobs, label: &str) -> JobId {
+        let prefix = label
+            .split_whitespace()
+            .next()
+            .unwrap_or("task")
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect::<String>()
+            .to_ascii_lowercase();
+        let prefix = if prefix.is_empty() {
+            "task".to_owned()
+        } else {
+            prefix
+        };
+        let mut nonce = [0_u8; 8];
+        loop {
+            let _ = getrandom::fill(&mut nonce);
+            let id = JobId::from_parts(&prefix, &hex::encode(nonce));
+            if !jobs.by_id.contains_key(&id) {
+                return id;
+            }
+        }
+    }
+
+    fn live_count(jobs: &Jobs, owner: &SessionId) -> usize {
+        jobs.by_owner
+            .get(owner)
+            .map(|ids| {
+                ids.iter()
+                    .filter(|id| {
+                        jobs.by_id
+                            .get(*id)
+                            .is_some_and(|record| !record.status().is_terminal())
+                    })
+                    .count()
+            })
+            .unwrap_or(0)
+    }
+
+    fn lookup(&self, id: &JobId) -> Result<Arc<JobRecord>, JobsError> {
+        self.state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .by_id
+            .get(id)
+            .cloned()
+            .ok_or_else(|| JobsError::NotFound(id.clone()))
+    }
+
+    /// 发起进程树终止；发起失败时撤销停止请求，后续 stop 可以重试。
+    /// 启动进程监督：句柄登记与 start 返回两处都可能是首次触发，
+    /// `supervised` 保证只启动一次；没有句柄时留待登记时再启动。
+    fn supervise(shared: Arc<Shared>, record: &Arc<JobRecord>) {
+        if record
+            .process
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_none()
+        {
+            return;
+        }
+        if record
+            .supervised
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        let supervised = record.clone();
+        tokio::spawn(async move {
+            let handle = supervised
+                .process
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .clone();
+            let Some(handle) = handle else {
+                return;
+            };
+            let outcome = handle.wait().await;
+            let status = match outcome {
+                Ok(Some(code)) if code != 0 => JobStatus::Failed,
+                Ok(_) => JobStatus::Completed,
+                Err(_) => JobStatus::Failed,
+            };
+            let stopping = supervised.is_stopping();
+            shared.settle(
+                &supervised,
+                if stopping {
+                    JobStatus::Terminated
+                } else {
+                    status
+                },
+                None,
+                stopping.then(|| supervised.stop_cause()),
+            );
+        });
+    }
+
+    fn terminate_process(
+        shared: Arc<Shared>,
+        record: &Arc<JobRecord>,
+        handle: Arc<dyn task_jobs_contracts::ProcessRange>,
+        cause: StopCause,
+    ) {
+        let stopping = record.clone();
+        let grace = shared.config.termination_grace;
+        tokio::spawn(async move {
+            if handle.terminate().await.is_err() {
+                // 终止没有发起成功：撤销停止请求，后续 stop 可以重试。
+                stopping.abort_stop();
+                return;
+            }
+            let _ = tokio::time::timeout(grace, await_settled(&stopping)).await;
+            if !stopping.status().is_terminal() {
+                shared.settle(&stopping, JobStatus::Terminated, None, Some(cause));
+            }
+        });
+    }
+    fn view(record: &JobRecord) -> JobView {
+        let output = record
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let summary = record
+            .summary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone();
+        let finished_at = match record.finished_at.load(Ordering::Acquire) {
+            0 => None,
+            value => Some(value),
+        };
+        JobView {
+            id: record.id().clone(),
+            kind: record.spec().kind.clone(),
+            label: record.spec().label.clone(),
+            owner: record.spec().owner.clone(),
+            status: record.status(),
+            tool_call: record.spec().tool_call.clone(),
+            output_file: output.as_ref().map(|file| file.path().to_path_buf()),
+            truncated: output.as_ref().is_some_and(|file| file.truncated()),
+            started_at: record.started_at,
+            finished_at,
+            summary,
+        }
+    }
+}
+
+/// 共享状态上的结算与事件发布。
+impl Shared {
+    fn emit(&self, event_type: JobEventType, record: &JobRecord, properties: serde_json::Value) {
+        (self.events)(JobEvent {
+            event_type,
+            session_id: record.spec().owner.clone(),
+            parent_session_id: record.spec().parent_session_id.clone(),
+            task_id: record.id().clone(),
+            properties,
+        });
+    }
+
+    fn emit_started(&self, record: &JobRecord) {
+        let tool_call = record.spec().tool_call.clone();
+        let payload = TaskStartedProperties {
+            task_id: record.id().as_str().to_owned(),
+            session_id: record.spec().owner.as_str().to_owned(),
+            agent_type: tool_call.as_ref().and_then(|call| call.agent_type.clone()),
+            description: record.spec().label.clone(),
+            tool_use_id: tool_call.as_ref().map(|call| call.tool_use_id.clone()),
+            task_type: tool_call.as_ref().and_then(|call| call.task_type.clone()),
+            workflow_name: tool_call
+                .as_ref()
+                .and_then(|call| call.workflow_name.clone()),
+            prompt: tool_call.as_ref().and_then(|call| call.prompt.clone()),
+            run_id: tool_call.as_ref().and_then(|call| call.run_id.clone()),
+            turn_id: record
+                .spec()
+                .owning_turn
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            parent_agent_id: None,
+        };
+        self.emit(
+            JobEventType::Started,
+            record,
+            serde_json::to_value(&payload).unwrap_or_default(),
+        );
+    }
+
+    /// 结算首个终态；迟到结果丢弃。返回是否由本次调用提交终态。
+    fn settle(
+        &self,
+        record: &Arc<JobRecord>,
+        status: JobStatus,
+        summary: Option<String>,
+        cause: Option<StopCause>,
+    ) -> bool {
+        if !record.settle(status, summary) {
+            return false;
+        }
+        // 会话已清理的记录不再有读取方，结算后回收输出文件。
+        if record.take_output_release() {
+            let path = record
+                .output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(|file| file.path().to_path_buf());
+            if let Some(path) = path {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+        let status_word = match status {
+            JobStatus::Completed => "completed",
+            JobStatus::Failed => "failed",
+            JobStatus::Terminated => "stopped",
+            _ => return true,
+        };
+        let output = record
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let tool_call = record.spec().tool_call.clone();
+        let summary = record
+            .summary
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clone()
+            .unwrap_or_default();
+        let payload = TaskNotificationProperties {
+            session_id: record.spec().owner.as_str().to_owned(),
+            task_id: record.id().as_str().to_owned(),
+            agent_type: tool_call.as_ref().and_then(|call| call.agent_type.clone()),
+            tool_use_id: tool_call.as_ref().map(|call| call.tool_use_id.clone()),
+            status: status_word.to_owned(),
+            output_file: output
+                .as_ref()
+                .map(|file| file.path().to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            summary,
+            usage: None,
+            foreground: None,
+            cancelled: (status == JobStatus::Terminated && cause == Some(StopCause::User))
+                .then_some(true),
+        };
+        drop(output);
+        self.emit(
+            JobEventType::Notification,
+            record,
+            serde_json::to_value(&payload).unwrap_or_default(),
+        );
+        true
+    }
+}
+
+impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
+    /// 登记并启动。准入在启动之前完成：返回即表示记录已提交、启动成功。
+    fn start(&self, spec: JobSpec, launch: JobLaunch<'_>) -> Result<JobId, JobsError> {
+        Self::validate(&spec)?;
+        if !self.state.config.enabled {
+            return Err(JobsError::Unavailable);
+        }
+        let mut jobs = self
+            .state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if !self.state.config.enabled || !self.state.accepting.load(Ordering::Acquire) {
+            return Err(JobsError::Unavailable);
+        }
+        if Self::live_count(&jobs, &spec.owner) >= self.state.config.max_running_per_session {
+            return Err(JobsError::QuotaExceeded);
+        }
+        let id = Self::allocate_id(&jobs, &spec.label);
+        let output = self.create_output(&id, &spec)?;
+        let (done_tx, done_rx) = oneshot::channel::<()>();
+        let record = Arc::new(JobRecord::new(
+            id.clone(),
+            spec,
+            JobStatus::Running,
+            output,
+            done_tx,
+        ));
+        let registration = {
+            let shared = self.shared();
+            let record = record.clone();
+            ProcessRegistration::new(move |handle| {
+                let _ = record
+                    .process
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .insert(handle.clone());
+                // 取消可能先于句柄登记到达：那时没有句柄可以终止，停止请求被保留到现在。
+                if record.is_stopping() {
+                    Self::terminate_process(
+                        Arc::clone(&shared),
+                        &record,
+                        handle,
+                        record.stop_cause(),
+                    );
+                }
+                Self::supervise(Arc::clone(&shared), &record);
+            })
+        };
+        jobs.by_id.insert(id.clone(), record.clone());
+        jobs.by_owner
+            .entry(record.spec().owner.clone())
+            .or_default()
+            .push(id.clone());
+        drop(jobs);
+        let cancellation = CancellationToken::new();
+        if let Err(error) = launch(LaunchContext {
+            output_path: record
+                .output
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .as_ref()
+                .map(|file| file.path().to_path_buf()),
+            cancellation: cancellation.clone(),
+            process: registration,
+        }) {
+            // 启动失败：撤销发布，释放等待方；记录不再对外可见。
+            let mut jobs = self
+                .state
+                .jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            jobs.remove(&id);
+            drop(jobs);
+            record.settle(JobStatus::Terminated, None);
+            return Err(error);
+        }
+        self.state.emit_started(&record);
+        Self::supervise(self.shared(), &record);
+        let _done_rx = done_rx;
+        Ok(id)
+    }
+
+    fn promote(&self, id: &JobId) -> Result<(), JobsError> {
+        let record = self.lookup(id)?;
+        let mut status = record
+            .status
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if *status == JobStatus::Foreground {
+            *status = JobStatus::Running;
+            drop(status);
+            record.status_waiters.send_replace(JobStatus::Running);
+            self.state.emit_started(&record);
+        }
+        Ok(())
+    }
+
+    fn append(&self, id: &JobId, chunk: &[u8]) -> Result<u64, JobsError> {
+        let record = self.lookup(id)?;
+        let mut output = record
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(file) = output.as_mut() else {
+            return Err(JobsError::OutputUnavailable);
+        };
+        let limit_hit = file.append(chunk)?;
+        let _ = limit_hit;
+        Ok(file.path().metadata().map(|meta| meta.len()).unwrap_or(0))
+    }
+
+    fn report_progress(&self, id: &JobId, progress: ProgressReport) {
+        let Ok(record) = self.lookup(id) else {
+            return;
+        };
+        if record.status().is_terminal() {
+            return;
+        }
+        let payload = TaskProgressProperties {
+            session_id: record.spec().owner.as_str().to_owned(),
+            task_id: record.id().as_str().to_owned(),
+            agent_type: record
+                .spec()
+                .tool_call
+                .as_ref()
+                .and_then(|call| call.agent_type.clone()),
+            tool_use_id: record
+                .spec()
+                .tool_call
+                .as_ref()
+                .map(|call| call.tool_use_id.clone()),
+            description: progress.description.clone().unwrap_or_default(),
+            last_tool_name: progress.last_tool_name,
+            summary: progress.summary,
+            usage: progress.usage.map(|usage| {
+                serde_json::json!({
+                    "total_tokens": usage.total_tokens,
+                    "tool_uses": usage.tool_uses,
+                    "duration_ms": usage.duration_ms,
+                })
+            }),
+        };
+        self.state.emit(
+            JobEventType::Progress,
+            &record,
+            serde_json::to_value(&payload).unwrap_or_default(),
+        );
+    }
+
+    fn finish(&self, id: &JobId, status: Terminal, summary: Option<String>) {
+        let Ok(record) = self.lookup(id) else {
+            return;
+        };
+        let status = match status {
+            Terminal::Completed => JobStatus::Completed,
+            Terminal::Failed | Terminal::Interrupted => JobStatus::Failed,
+        };
+        if record.status() == JobStatus::Foreground {
+            if record.settle(status, summary) {
+                self.state
+                    .jobs
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .remove(id);
+            }
+            return;
+        }
+        self.state.settle(&record, status, summary, None);
+    }
+
+    fn read(&self, id: &JobId, options: ReadOptions) -> Result<ReadResult, JobsError> {
+        let record = self.lookup(id)?;
+        let output = record
+            .output
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(file) = output.as_ref() else {
+            return Err(JobsError::OutputUnavailable);
+        };
+        let (bytes, next, truncated) = file.read(options.offset, options.limit)?;
+        Ok(ReadResult {
+            status: record.status(),
+            output: bytes,
+            next_offset: next,
+            truncated,
+            output_file: Some(file.path().to_path_buf()),
+        })
+    }
+
+    fn stop(&self, id: &JobId, cause: StopCause) -> Result<StopResult, JobsError> {
+        let record = self.lookup(id)?;
+        if record.status().is_terminal() {
+            return Ok(StopResult::AlreadyTerminal(record.status()));
+        }
+        if record.spec().termination == Termination::Unsupported {
+            return Err(JobsError::UnsupportedType(id.clone()));
+        }
+        if !record.request_stop() {
+            return Ok(StopResult::AlreadyStopping);
+        }
+        record.set_stop_cause(cause);
+        match record.spec().termination {
+            Termination::CancelClosure => {
+                if let Some(cancel) = record.spec().cancel.clone() {
+                    cancel(cause);
+                }
+                self.state
+                    .settle(&record, JobStatus::Terminated, None, Some(cause));
+            }
+            Termination::ProcessTree => {
+                let handle = record
+                    .process
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .clone();
+                if let Some(handle) = handle {
+                    Self::terminate_process(self.shared(), &record, handle, cause);
+                }
+                // 句柄尚未登记：保留停止请求，登记回调会立即终止进程；
+                // 启动失败则由启动路径结算，不会留下无主的运行中记录。
+            }
+            Termination::Unsupported => {}
+        }
+        Ok(StopResult::Requested)
+    }
+
+    fn list(&self, owner: &SessionId) -> Vec<JobView> {
+        let jobs = self
+            .state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let Some(ids) = jobs.by_owner.get(owner) else {
+            return Vec::new();
+        };
+        ids.iter()
+            .filter_map(|id| jobs.by_id.get(id))
+            .filter(|record| record.status().is_listed())
+            .map(|record| Self::view(record))
+            .collect()
+    }
+
+    fn get(&self, id: &JobId) -> Option<JobView> {
+        self.state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .by_id
+            .get(id)
+            .filter(|record| record.status().is_listed())
+            .map(|record| Self::view(record))
+    }
+
+    fn list_all(&self) -> Vec<JobView> {
+        self.state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .by_id
+            .values()
+            .filter(|record| record.status().is_listed())
+            .map(|record| Self::view(record))
+            .collect()
+    }
+
+    fn cleanup_session(&self, owner: &SessionId) {
+        let ids: Vec<JobId> = {
+            let jobs = self
+                .state
+                .jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            jobs.by_owner.get(owner).cloned().unwrap_or_default()
+        };
+        for id in &ids {
+            let _ = self.stop(id, StopCause::System);
+        }
+        self.state
+            .jobs
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .by_owner
+            .remove(owner);
+        let mut removed = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(record) = self
+                .state
+                .jobs
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .remove(&id)
+            {
+                removed.push(record);
+            }
+        }
+        // 会话结束后不再有读取方：已结算的记录直接回收输出文件；
+        // 仍在异步停止的记录先打标记，由结算路径在到达终态后回收。
+        for record in removed {
+            if record.status().is_terminal() {
+                let path = record
+                    .output
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner())
+                    .as_ref()
+                    .map(|file| file.path().to_path_buf());
+                if let Some(path) = path {
+                    let _ = std::fs::remove_file(path);
+                }
+            } else {
+                record.mark_output_release();
+            }
+        }
+    }
+}
+
+async fn await_settled(record: &JobRecord) {
+    let mut receiver = record.watch();
+    let _ = receiver.wait_for(|status| status.is_terminal()).await;
+}

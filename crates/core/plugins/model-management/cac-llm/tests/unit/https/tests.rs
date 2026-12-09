@@ -314,7 +314,8 @@ fn model_directory_preserves_id_spelling_and_ignores_duplicates() {
 
 #[tokio::test]
 async fn each_https_route_encodes_its_endpoint_model_and_credential() {
-    let messages = [KernelMessage::User("hello".into())];
+    let prompt = "line\n".repeat(60_000);
+    let messages = [KernelMessage::User(prompt.clone())];
     let request = KernelModelRequest {
         messages: &messages,
         remaining_tokens: 40,
@@ -346,6 +347,10 @@ async fn each_https_route_encodes_its_endpoint_model_and_credential() {
             let body = outgoing.into_body().collect().await.unwrap().to_bytes();
             let body: Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(body["model"], model);
+            assert_eq!(
+                body["messages"][0]["content"].as_str(),
+                Some(prompt.as_str())
+            );
             assert_eq!(body["max_tokens"], 40);
             assert_eq!(body["stream"], streaming);
             assert!(body.get("tools").is_none());
@@ -481,9 +486,10 @@ async fn responses_gateway_preserves_api_prefix_and_selects_wire_format() {
         gateway.list_request().unwrap().uri(),
         "https://models.example.test:9443/api/v1/models"
     );
+    let prompt = "line\n".repeat(60_000);
     let messages = [
         KernelMessage::System("system".into()),
-        KernelMessage::User("hello".into()),
+        KernelMessage::User(prompt.clone()),
     ];
     let request = KernelModelRequest {
         messages: &messages,
@@ -502,6 +508,7 @@ async fn responses_gateway_preserves_api_prefix_and_selects_wire_format() {
         let body = outgoing.into_body().collect().await.unwrap().to_bytes();
         let body: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(body["instructions"], "system");
+        assert_eq!(body["input"][0]["content"].as_str(), Some(prompt.as_str()));
         assert_eq!(body["model"], "gateway/model");
         assert_eq!(body["max_output_tokens"], 40);
         assert_eq!(body["stream"], streaming);

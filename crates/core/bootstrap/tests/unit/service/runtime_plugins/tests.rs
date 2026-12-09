@@ -1,0 +1,159 @@
+//! `mount_context` 的装配顺序。`context-attachments` 把计量服务声明为可选依赖：
+//! 没有声明时它拿不到计量服务，每次注入决策都记 `attachment_meter_unavailable`；
+//! 计量服务晚于它发布时，框架会重启附件插件，宿主在重启前留存的句柄随即指向不再服务的旧实例。
+
+use super::*;
+use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopLifecycleHook, LoopLifecycleStage,
+};
+use core_contracts::{SessionId, TurnId};
+use tracing::{
+    Event, Subscriber,
+    field::{Field, Visit},
+};
+use tracing_subscriber::{Layer, layer::Context, prelude::*, registry::Registry};
+
+/// 启动流程先挂设置插件再挂上下文插件栈：会话插件与自动压缩插件登记的是同一份设置字段，
+/// 第二个组件登记时不能因为身份相同而被配置目录拒绝。
+#[tokio::test]
+async fn context_stack_starts_with_the_settings_plugin_mounted() {
+    use codeagent_plugin_configuration_and_feature_flags::{
+        SettingsPlugin, settings::SettingsPaths,
+    };
+    use configuration_and_feature_flags_contracts::services::SettingsProvider;
+
+    let data_dir = tempfile::tempdir().unwrap();
+    let settings_home = tempfile::tempdir().unwrap();
+    let user_dir = settings_home.path().join("settings").join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+    runtime
+        .mount_service::<_, SettingsProvider>(
+            SettingsPlugin,
+            Some(SettingsPaths {
+                home_dir: settings_home.path().join("settings"),
+                user_dir,
+                additional_dir: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+    mount_context(&mut runtime, &mut state, data_dir.path())
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn host_context_attachments_handle_is_the_instance_served_after_mounting() {
+    let data_dir = tempfile::tempdir().unwrap();
+    let mut runtime = BuiltinRuntime::new();
+    let mut state = ServerState::default();
+
+    mount_context(&mut runtime, &mut state, data_dir.path())
+        .await
+        .unwrap();
+
+    let handle = state
+        .context_attachments
+        .clone()
+        .expect("the context stack binds the attachments service");
+    let served = runtime
+        .service::<ContextAttachmentsService>()
+        .expect("the attachments service is published");
+    assert!(
+        Arc::ptr_eq(&handle, &served),
+        "the host handle must be the attachments instance that assembles requests"
+    );
+}
+
+const ATTACHMENTS_LOG_TARGET: &str = "codeagent_context_attachments";
+
+/// 事件里固定消息字段 `message` 的文本。
+#[derive(Default)]
+struct MessageText(Option<String>);
+
+impl Visit for MessageText {
+    fn record_str(&mut self, field: &Field, value: &str) {
+        if field.name() == "message" {
+            self.0 = Some(value.to_owned());
+        }
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            self.0 = Some(format!("{value:?}"));
+        }
+    }
+}
+
+/// 收集附件插件产生的日志消息，任意级别。
+#[derive(Clone, Default)]
+struct AttachmentLogs(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl<S: Subscriber> Layer<S> for AttachmentLogs {
+    fn on_event(&self, event: &Event<'_>, _context: Context<'_, S>) {
+        if event.metadata().target() == ATTACHMENTS_LOG_TARGET {
+            let mut message = MessageText::default();
+            event.record(&mut message);
+            let Some(message) = message.0 else {
+                return;
+            };
+            self.0.lock().unwrap().push(message);
+        }
+    }
+}
+
+#[test]
+fn mounted_context_stack_resolves_the_token_meter_for_injection_decisions() {
+    let logs = AttachmentLogs::default();
+    // 线程局部的订阅者只覆盖当前线程：单线程运行时上的全部任务都在它的作用域内执行。
+    tracing::subscriber::with_default(Registry::default().with(logs.clone()), || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let data_dir = tempfile::tempdir().unwrap();
+                let mut runtime = BuiltinRuntime::new();
+                let mut state = ServerState::default();
+                mount_context(&mut runtime, &mut state, data_dir.path())
+                    .await
+                    .unwrap();
+
+                // 轮次结束：真实的附件插件在它上面收集自留项，并为它们做注入决策。
+                let hook = LoopLifecycleHook {
+                    session_id: SessionId::from("meter-visible"),
+                    run_id: RunId::new("run-test"),
+                    turn_id: Some(TurnId::new("turn-test")),
+                    stage: LoopLifecycleStage::AfterTurnEnd,
+                    payload: LoopPayload::default(),
+                };
+                let payload = runtime
+                    .context()
+                    .waterfall::<LoopLifecycleWaterfall, _, _>(hook, |hook| async move {
+                        Ok(hook.payload)
+                    })
+                    .await
+                    .unwrap();
+                drop(payload);
+            });
+    });
+
+    let messages = logs.0.lock().unwrap().clone();
+    assert!(
+        messages
+            .iter()
+            .any(|message| message == "attachment_collected"),
+        "the lifecycle dispatch must reach the attachments plugin: {messages:?}"
+    );
+    assert!(
+        !messages
+            .iter()
+            .any(|message| message == "attachment_meter_unavailable"),
+        "the mounted attachments plugin must resolve the token meter: {messages:?}"
+    );
+}

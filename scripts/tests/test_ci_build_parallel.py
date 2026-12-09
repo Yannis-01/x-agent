@@ -54,12 +54,20 @@ class CiBuildParallel(unittest.TestCase):
         self.root = Path(temp.name)
         shutil.copytree(ROOT / ".ci", self.root / ".ci")
         (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 0\n")
+        (self.root / ".ci/build-python-sdk.sh").write_text(
+            'mkdir -p "$1" && echo current > "$1/codeagent3.whl"\n'
+        )
         (self.root / "Cargo.toml").write_text('cordis-rs = { git = "https://example.invalid/cordis" }\n')
         scripts = self.root / "scripts"
         scripts.mkdir()
         for name in ("check_ssot_layout", "generate_core_plugin_catalog", "check_plugin_boundaries",
                      "check_test_layout", "export_openapi", "generate_rust_sdk"):
             (scripts / f"{name}.py").touch()
+        (scripts / "package_rust_sdks.py").write_text(
+            "import subprocess, sys\nfrom pathlib import Path\nout = Path(sys.argv[-1])\nout.mkdir()\n"
+            "for name in ('codeagent-sdk', 'codeagent-sdk-full'):\n    (out / (name + '-0.1.0.crate')).touch()\n"
+            "if '--save-dist' in sys.argv: sys.exit(subprocess.call(['saveDist', *sorted(out.glob('*.crate'))]))\n"
+        )
         self.bin = self.root / "bin"
         self.bin.mkdir()
         formatter = self.bin / "rustfmt"
@@ -145,9 +153,27 @@ class CiBuildParallel(unittest.TestCase):
         self.assertIn("17", (self.root / "report").read_text())
         self.assert_release_artifacts(("windows-x86_64",))
         self.assertFalse(any(self.root.glob("linux-*.pid")))
+        self.assertEqual((self.root / "saved-wheel").read_text(), "current\n")
 
     def test_typescript_failure_still_publishes_core_and_reports_gate(self):
-        (self.root / ".ci/build-typescript-sdk.sh").write_text("exit 37\n")
+        self.assert_sdk_failure_preserves_core("typescript")
+
+    def test_python_failure_still_publishes_core_and_reports_gate(self):
+        self.assert_sdk_failure_preserves_core("python")
+
+        self.assertFalse((self.root / "saved-wheel").exists())
+
+    def test_python_archive_failure_still_publishes_core_and_reports_gate(self):
+        (self.root / "wheel-save.fail").touch()
+        self.release("windows-x86_64")
+        self.release("gate")
+        self.start(CI_EVENT="merge_request")
+        self.assertEqual(self.job.wait(timeout=10), 61, self.log.read_text())
+        self.assert_release_artifacts(("windows-x86_64",))
+        self.assertIn("CI_REPORT_V2", (self.root / "report").read_text())
+
+    def assert_sdk_failure_preserves_core(self, sdk):
+        (self.root / f".ci/build-{sdk}-sdk.sh").write_text("exit 37\n")
         self.release("windows-x86_64")
         self.release("gate")
         self.start(CI_EVENT="merge_request")

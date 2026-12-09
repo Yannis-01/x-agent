@@ -21,9 +21,6 @@
 [ "dependencies"."agent-plugin-http" ]
 "path" = "../../common/plugin-http"
 
-[ "dependencies"."agent-runtime-events" ]
-"workspace" = true
-
 [ "dependencies"."cli-framework" ]
 "path" = "../../common/cli-framework"
 
@@ -59,6 +56,15 @@
 
 [ "dependencies"."codeagent-plugin-background-jobs" ]
 "path" = "../plugins/execution-and-scheduling/background-jobs"
+
+[ "dependencies"."codeagent-plugin-task-jobs" ]
+"path" = "../plugins/task-jobs"
+
+[ "dependencies"."codeagent-plugin-tool-task" ]
+"path" = "../plugins/tools-and-extensions/tool-task"
+
+[ "dependencies"."task-jobs-contracts" ]
+"workspace" = true
 
 [ "dependencies"."codeagent-plugin-identity-and-credentials" ]
 "path" = "../plugins/infrastructure/identity-and-credentials"
@@ -434,6 +440,12 @@ path = "../plugins/tools-and-extensions/extension-context"
 path = "../plugins/tools-and-extensions/subagent-management"
 
 [ "dependencies"."subagent-management-contracts" ]
+workspace = true
+
+[ "dependencies"."codeagent-plugin-plugin-management" ]
+path = "../plugins/tools-and-extensions/plugin-management"
+
+[ "dependencies"."plugin-management-contracts" ]
 workspace = true
 
 [ "dependencies"."codeagent-plugin-agent-coordination" ]

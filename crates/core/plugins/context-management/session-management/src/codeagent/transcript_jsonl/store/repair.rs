@@ -44,13 +44,13 @@ fn create_transcript_file(file: &Path) -> io::Result<bool> {
 }
 
 /// v2 版本头行：`{"type":"format","version":2}`，末尾换行。
-fn version_header() -> Vec<u8> {
+pub(super) fn version_header() -> Vec<u8> {
     format!("{{\"{TYPE}\":\"{TYPE_FORMAT}\",\"version\":{FORMAT_VERSION}}}\n").into_bytes()
 }
 
 /// 以读写方式打开会话文件；`create_new` 时新建（unix 下新文件 0o600）。
 #[cfg(unix)]
-fn open_session_file(path: &Path, create_new: bool) -> io::Result<File> {
+pub(super) fn open_session_file(path: &Path, create_new: bool) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut options = OpenOptions::new();
     options.read(true).write(true).mode(0o600);
@@ -62,7 +62,7 @@ fn open_session_file(path: &Path, create_new: bool) -> io::Result<File> {
 
 /// 以读写方式打开会话文件；Windows 忽略权限位。
 #[cfg(not(unix))]
-fn open_session_file(path: &Path, create_new: bool) -> io::Result<File> {
+pub(super) fn open_session_file(path: &Path, create_new: bool) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true).write(true);
     if create_new {

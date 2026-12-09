@@ -1,7 +1,7 @@
 //! 先装配 Worker 时，后接 WASI 不能占用同一插件身份或操作。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use core_bootstrap::{WasiMemoryBinding, WasiTextBinding};
 use std::io;
 

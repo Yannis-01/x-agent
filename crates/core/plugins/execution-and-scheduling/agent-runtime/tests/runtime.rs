@@ -1,8 +1,8 @@
 //! 通过可控制完成时机的 Loop 句柄验证调度、代次隔离和终态交付。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use agent_runtime_events::*;
 use codeagent_plugin_agent_runtime::{
     AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
 };
@@ -602,7 +602,9 @@ async fn fifo_isolated_by_session_and_abort_only_affects_target_run() {
         matches!(result.outcome,SubmissionOutcome::Executed(run) if run.outcome==LoopOutcome::Completed)
     );
     let second = calls.recv().await.unwrap();
-    assert!(Arc::ptr_eq(&context, &second.input.agent_context));
+    // 配置快照按 Run 现拼：同一实例的下一 Run 换一份 `AgentContext`，身份与代次不变。
+    assert_eq!(context.identity, second.input.agent_context.identity);
+    assert_eq!(context.generation, second.input.agent_context.generation);
     assert_ne!(first_run, second.input.run_id);
     assert!(!second.input.cancellation.is_cancelled());
     assert_eq!(second.input.submission_id, next.submission_id);
@@ -628,8 +630,24 @@ async fn pending_abort_and_creation_failure_release_the_next_input() {
         .await
         .unwrap();
     let next = runtime.run_agent(request("s", "next")).await.unwrap();
+    // 取消与启动之间没有同步点：worker 可能已经进入 Loop。把它放行，让这条输入仍有终态，
+    // 而不是让测试悬在 "启动前取消" 这一侧。
+    while let Ok(driver) = calls.try_recv() {
+        assert_eq!(
+            driver.input.submission_id, pending.submission_id,
+            "only the aborted run may reach the loop before the queue advances"
+        );
+        driver.complete();
+    }
     let result = handle.wait(pending.submission_id).await.unwrap();
-    assert_eq!(result.outcome, SubmissionOutcome::CancelledBeforeStart);
+    assert!(result.abort_requested);
+    match result.outcome {
+        SubmissionOutcome::CancelledBeforeStart => {}
+        SubmissionOutcome::Executed(run) => {
+            assert_eq!(run.outcome, LoopOutcome::Completed);
+        }
+        other => panic!("unexpected terminal outcome: {other:?}"),
+    }
     let failure = handle.wait(failed.submission_id).await.unwrap();
     assert_eq!(
         failure.outcome,
@@ -858,39 +876,64 @@ async fn admission_normalizes_tool_policy_and_distinguishes_expired_from_unknown
 #[tokio::test]
 async fn state_machine_emits_lifecycle_events_through_ctx() {
     let test_context = support::context_test_context().await;
-    let seen = Arc::new(Mutex::new(
-        Vec::<(&'static str, AgentLifecycleEventPayload)>::new(),
-    ));
+    let seen = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+    let abort_requested = Arc::new(Mutex::new(None));
     let mut guards = Vec::new();
-    macro_rules! listen {
+    macro_rules! listen_lifecycle {
         ($event:ty, $name:literal) => {{
             let sink = seen.clone();
             guards.push(
                 test_context
                     .ctx
                     .on(Listener::<$event>::sync(move |_, payload| {
-                        sink.lock().unwrap().push(($name, payload));
+                        let payload = &payload.properties;
+                        sink.lock().unwrap().push((
+                            $name,
+                            format!(
+                                "{}|{:?}",
+                                payload.identity.session_id, payload.agent_state.agent_status
+                            ),
+                        ));
                         Ok(())
                     }))
                     .unwrap(),
             );
         }};
     }
-    listen!(AgentCreatedEvent, "agent/created");
-    listen!(AgentStartedEvent, "agent/started");
-    listen!(AgentAbortedEvent, "agent/aborted");
-    listen!(AgentDisposingEvent, "agent/disposing");
-    listen!(AgentDisposedEvent, "agent/disposed");
-    listen!(LoopStartedEvent, "loop/started");
-    listen!(LoopAbortedEvent, "loop/aborted");
-    listen!(LoopFinishedEvent, "loop/finished");
+    listen_lifecycle!(ev::AgentCreatedEvent, "agent-runtime/agent.created");
+    listen_lifecycle!(ev::AgentStartedEvent, "agent-runtime/agent.started");
+    listen_lifecycle!(ev::AgentAbortingEvent, "agent-runtime/agent.aborting");
+    listen_lifecycle!(ev::AgentDisposingEvent, "agent-runtime/agent.disposing");
+    listen_lifecycle!(ev::AgentDisposedEvent, "agent-runtime/agent.disposed");
+    listen_lifecycle!(ev::LoopStartedEvent, "agent-runtime/loop.started");
+    listen_lifecycle!(ev::LoopAbortingEvent, "agent-runtime/loop.aborting");
+    {
+        let sink = seen.clone();
+        let abort_requested = abort_requested.clone();
+        guards.push(
+            test_context
+                .ctx
+                .on(Listener::<ev::AgentCompletedEvent>::sync(
+                    move |_, payload| {
+                        let payload = &payload.properties;
+                        *abort_requested.lock().unwrap() = Some(payload.abort_requested);
+                        sink.lock().unwrap().push((
+                            "agent-runtime/agent.completed",
+                            format!("{}|{:?}", payload.run_id, payload.outcome),
+                        ));
+                        Ok(())
+                    },
+                ))
+                .unwrap(),
+        );
+    }
 
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "state")).await.unwrap();
     let handle = runtime.get(&"s".into()).unwrap();
     let control = calls.recv().await.unwrap();
 
-    // 等 Loop 句柄绑定，此时 create/started 与 loop/started 已经同步发出。
+    // 等 Loop 句柄绑定，此时 created/started 与 loop.started 已经同步发出。
     tokio::time::timeout(std::time::Duration::from_secs(1), async {
         loop {
             if handle.status().agent_state.loop_status == LoopStatus::Running {
@@ -911,7 +954,11 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     };
     assert_eq!(
         take(&mut cursor),
-        ["agent/created", "agent/started", "loop/started"]
+        [
+            "agent-runtime/agent.created",
+            "agent-runtime/agent.started",
+            "agent-runtime/loop.started"
+        ]
     );
     let view = handle.snapshot_view();
     assert_eq!(view.identity.session_id.as_str(), "s");
@@ -922,11 +969,27 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     );
 
     handle.abort().await.unwrap();
-    assert_eq!(take(&mut cursor), ["agent/aborted", "loop/aborted"]);
+    assert_eq!(
+        take(&mut cursor),
+        [
+            "agent-runtime/agent.aborting",
+            "agent-runtime/loop.aborting"
+        ]
+    );
 
     control.complete();
     handle.wait(receipt.submission_id).await.unwrap();
-    assert_eq!(take(&mut cursor), ["loop/finished"]);
+    assert_eq!(take(&mut cursor), ["agent-runtime/agent.completed"]);
+    {
+        let all = seen.lock().unwrap();
+        let (_, summary) = all.last().unwrap();
+        // 受控 Loop 不响应中止，仍按完成报告；中止请求由载荷的 abort_requested 单独携带。
+        assert!(
+            summary.ends_with("|Completed"),
+            "the controlled loop reports Completed: {summary}"
+        );
+    }
+    assert_eq!(*abort_requested.lock().unwrap(), Some(true));
     assert_eq!(
         handle.snapshot_view().agent_state.status,
         VisibilityStatus::Idle,
@@ -934,20 +997,25 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     );
 
     handle.dispose().await.unwrap();
-    assert_eq!(take(&mut cursor), ["agent/disposing", "agent/disposed"]);
+    assert_eq!(
+        take(&mut cursor),
+        [
+            "agent-runtime/agent.disposing",
+            "agent-runtime/agent.disposed"
+        ]
+    );
     {
         let all = seen.lock().unwrap();
-        let (_, disposed) = all.last().unwrap();
-        assert_eq!(disposed.agent_state.agent_status, AgentStatus::Disposed);
-        assert_eq!(disposed.identity.session_id.as_str(), "s");
+        let (_, summary) = all.last().unwrap();
+        assert_eq!(summary, "s|Disposed");
     }
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 会话事件经 ctx.emit 发布：completed → state_changed → idle。
+/// 运行结束与对外状态变化经 ctx.emit 发布：completed → status_changed。
 #[tokio::test]
-async fn session_events_are_emitted_through_ctx() {
+async fn run_completion_and_status_are_emitted_through_ctx() {
     let test_context = support::context_test_context().await;
     let seen = Arc::new(Mutex::new(
         Vec::<(&'static str, Option<String>, String)>::new(),
@@ -960,6 +1028,7 @@ async fn session_events_are_emitted_through_ctx() {
                 test_context
                     .ctx
                     .on(Listener::<$event>::sync(move |_, $payload| {
+                        let $payload = &$payload.properties;
                         sink.lock().unwrap().push(($name, $session, $detail));
                         Ok(())
                     }))
@@ -968,30 +1037,17 @@ async fn session_events_are_emitted_through_ctx() {
         }};
     }
     listen!(
-        SessionStateChangedEvent,
-        "session.state_changed",
-        Some(payload.properties.session_id.clone()),
-        |payload| format!("{:?}", payload.properties.state)
+        ev::AgentCompletedEvent,
+        "agent-runtime/agent.completed",
+        None,
+        |payload| format!("{}:{:?}", payload.run_id, payload.outcome)
     );
     listen!(
-        SessionIdleEvent,
-        "session.idle",
-        Some(payload.properties.session_id.clone()),
-        |payload| payload.properties.session_id.clone()
+        ev::AgentStatusChangedEvent,
+        "agent-runtime/agent.status_changed",
+        Some(payload.identity.session_id.to_string()),
+        |payload| format!("{:?}", payload.status)
     );
-    listen!(
-        SessionCompletedEvent,
-        "session.completed",
-        Some(payload.properties.session_id.clone()),
-        |payload| format!(
-            "{}:{:?}",
-            payload.properties.prompt_id, payload.properties.reason
-        )
-    );
-    listen!(SessionErrorEvent, "session.error", None, |payload| format!(
-        "{:?}",
-        payload.properties.error
-    ));
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
     let receipt = runtime.run_agent(request("s", "events")).await.unwrap();
     let run_id = match &receipt.disposition {
@@ -1007,11 +1063,14 @@ async fn session_events_are_emitted_through_ctx() {
     let names: Vec<&str> = recorded.iter().map(|(name, _, _)| *name).collect();
     assert_eq!(
         names,
-        ["session.completed", "session.state_changed", "session.idle"]
+        [
+            "agent-runtime/agent.completed",
+            "agent-runtime/agent.status_changed"
+        ]
     );
-    assert_eq!(recorded[0].2, format!("{run_id}:Variant1(Completed)"));
-    assert!(recorded[1].2.contains("Idle"));
-    assert_eq!(recorded[2].1.as_deref(), Some("s"));
+    assert_eq!(recorded[0].2, format!("{run_id}:Completed"));
+    assert_eq!(recorded[1].2, "Idle");
+    assert_eq!(recorded[1].1.as_deref(), Some("s"));
 
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

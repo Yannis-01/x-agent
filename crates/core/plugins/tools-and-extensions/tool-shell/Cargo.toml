@@ -25,9 +25,12 @@ tokio.features = ["macros", "rt", "sync", "time"]
 tool-execution-contracts.workspace = true
 subprocess-contracts.workspace = true
 shell-contracts.workspace = true
+task-jobs-contracts.workspace = true
+futures-util = "0.3"
 
 [dev-dependencies]
 codeagent-plugin-local-subprocess-executor.path = "../../infrastructure/local-subprocess-executor"
+codeagent-plugin-task-jobs.path = "../../task-jobs"
 codeagent-plugin-observability-service.path = "../../observability/observability-service"
 codeagent-plugin-tool-runtime.path = "../tool-runtime"
 observability-service-contracts.workspace = true
