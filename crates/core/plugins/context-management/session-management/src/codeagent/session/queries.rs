@@ -46,9 +46,10 @@ pub const META_AI_TITLE: &str = "ai_title";
 /// 元数据字段名：首条 prompt。
 pub const META_FIRST_PROMPT: &str = "first_prompt";
 /// 元数据字段名：标签。
-pub const META_TAG: &str = "tag";
+pub const META_TAG: &str = context_management_contracts::session::session_meta_tag::TAG_NAME;
 /// 归档会话的标签值。
-pub const ARCHIVED_TAG: &str = "archived";
+pub const ARCHIVED_TAG: &str =
+    context_management_contracts::session::session_meta_tag::ARCHIVED_TAG;
 /// 标题回退链的终点。
 pub const DEFAULT_TITLE: &str = "(session)";
 

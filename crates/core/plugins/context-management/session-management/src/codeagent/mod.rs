@@ -28,6 +28,7 @@ pub(crate) mod session_gate;
 pub mod session_history;
 pub mod session_meta;
 pub mod session_meta_cwd;
+pub mod session_meta_tag;
 pub mod session_meta_title;
 pub mod session_revert;
 pub mod session_worktree;

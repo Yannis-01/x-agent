@@ -1,0 +1,173 @@
+# 会话归档、标签与状态栏组件详细设计
+
+## Context
+
+状态：`session-archive` 是全部方法报「未实现」的桩；`tag` 没有归属插件，`session.update` 对 `tag`、`time` 一律按字段不支持拒绝；`core-openapi::v2::session::SESSION_STATUSLINE` 已定义但无路由。依据是会话管理设计稿 `sr.session-archive.archive-and-filter`（AR-SA-01）、`sr.session-archive.delete-and-cleanup`（AR-SA-02～05）、`PATCH /session/:sessionID`（`tag`、`time.archived`）与 TUI 的 `/tags` 设计（校验常量）。阅读顺序：D1～D9 看行为口径，文件结构表看改动位置，Test Design 看测试期望值。
+
+### 横切约定
+
+策略: 自主设计
+参考源: 会话管理设计稿的 AR-SA-01～05 与 `PATCH /session/:sessionID` 字段表；`/tags` 设计的校验常量（`TAG_MAX_LENGTH = 64` 码点、保留字 `archived` / `all` 小写比较、控制字符覆盖 C0/C1 + DEL、只剥首个 `^#+`）。
+
+- 业务代码只改 `crates/core/plugins/context-management/session-management`、`crates/core/contracts/context-management-contracts` 与 `crates/core/bootstrap`；`session.update` 的分发是用户点名接入的接口，在 `crates/core/plugins/session-controller` 内只动 `api/session_update.rs`、会话 JSON 投影、依赖声明与测试。
+- 元数据事实一律经 `SessionMetaApi` 写入：事实是转录里的 `MetadataChanged`，`session/updated` 由 session-meta 统一发布，新组件不自己推送公共事件。
+- 插件只使用 `cordis-plugin-sdk`；业务调用用 `service_snapshot` / `get` 得到的句柄与 `call` / `call_async`。
+- 日志只记会话 ID、字段名与错误分类，不记标签值、标题、命令或简报内容。
+- 测试放在 crate 的 `tests/`：单元测试经源模块的 `#[cfg(test)] #[path]` 入口挂载，插件生命周期与 HTTP 用例挂进 `tests/plugin.rs`；黑盒用例放在 `crates/core/bootstrap/tests/`。
+- 数值字面量带类型后缀；`usize` / `u64` 运算用 `saturating_*`；百分比用 `f64` 且先判窗口非零；生产代码不新增 `unwrap` / `expect`。
+- 未实现的行为在函数内标 `TODO(<组件>): ...` 并写明阻塞原因，不返回伪造的成功结果。
+
+### 知识路由
+
+tags: [session, metadata, http, cordis]
+routed_skills: []
+
+本次不引入新依赖，也不涉及异步运行时或并发原语的新用法；会话内没有可路由的 `rust-*` 技能。PB-A / PB-C 不可用：依据本地源码与设计稿设计。
+
+## Goals / Non-Goals
+
+目标：标签有唯一归属且非法值在写入前被拒绝；归档与取消归档可用，列表默认过滤归档会话；删除按设计稿顺序编排并返回删除报告；`session.update` 的 `tag` 与 `time.archived` 有写入路径；`session.statusline` 有路由并从其他插件取数；三个组件在 bootstrap 中挂载。
+
+边界：不改 wire DTO 与 `core-openapi`；不改 session-meta 的活跃会话门闩；不执行状态栏命令；不启用过期清理的定时触发；不实现删除的代次仲裁与超时强制推进；`metadata`、`permission` 字段仍按不支持拒绝。
+
+## Decisions
+
+### 文件结构
+
+路径缩写仅用于本表：C=`crates/core/contracts/context-management-contracts`，S=`crates/core/plugins/context-management/session-management`，SC=`crates/core/plugins/session-controller`，B=`crates/core/bootstrap`。标「新」的文件为新增，其余为现有文件。
+
+| 文件 | 职责 | 依据 | 归属任务 |
+|---|---|---|---|
+| C/src/session/session-meta-tag/{mod,api,types}.rs（新） | 标签常量与 `SessionMetaTagApi` | D1 | 1.2 |
+| C/src/service/session-meta-tag/{mod,service}.rs（新） | `SessionMetaTagService` 槽 | D1 | 1.2 |
+| C/src/session/mod.rs、C/src/session/service/mod.rs | 导出标签契约 | D1 | 1.2 |
+| C/src/session/session-meta-title/api.rs | `wait_pending_title` 默认方法 | D5 | 1.6 |
+| S/src/codeagent/session_meta_tag/{mod,session_meta_tag}.rs（新） | 校验、读写、归档通道、门控 | D1～D3 | 1.1、1.2 |
+| S/src/plugin/codeagent/session_meta_tag.rs（新） | Cordis 适配与 waterfall 挂载 | D3 | 1.2 |
+| S/src/codeagent/mod.rs、S/src/plugin/codeagent/mod.rs | 登记三个组件 | — | 1.2、1.6、1.8 |
+| S/src/codeagent/session_meta/projection.rs | `ARCHIVE_PLUGIN` 公开给标签组件 | D3 | 1.2 |
+| S/src/codeagent/session/queries.rs | 常量改引契约；`time.archived` 取值 | D4 | 1.6 |
+| S/src/plugin/codeagent/session_view.rs、SC/src/api/session.rs | 投影 `time.archived` | D4 | 1.6 |
+| S/src/codeagent/session_archive/{mod,session_archive}.rs | 归档、删除编排、过期清理 | D4～D6 | 1.5、1.6 |
+| S/src/plugin/codeagent/{session_archive,session_archive_http}.rs | 服务发布与 `DELETE` 端点 | D6 | 1.5、1.6 |
+| S/src/plugin/codeagent/session_http.rs | 撤掉 `DELETE` 注册 | D6 | 1.6 |
+| S/src/codeagent/session_meta_title/session_meta_title.rs | 等待在途标题生成 | D5 | 1.6 |
+| S/src/codeagent/session_statusline/{mod,session_statusline}.rs（新） | 状态简报组装 | D7、D8 | 1.7、1.8 |
+| S/src/plugin/codeagent/{session_statusline,session_statusline_http}.rs（新） | v2 端点 | D8 | 1.8 |
+| SC/src/api/session_update.rs、SC/src/plugin.rs | `tag` 与 `time.archived` 分发 | D2 | 1.3、1.4 |
+| SC/tests/plugin.rs | 分发用例 | Test Design T8～T12 | 1.3、1.4 |
+| B/src/service/runtime_plugins.rs | 挂载三个组件 | D9 | 1.10 |
+| B/tests/session_archive_http.rs（新） | 真实回环 HTTP 黑盒 | Test Design T18～T20 | 1.9、1.10 |
+
+### D1. 标签的唯一归属与校验
+
+`tag` 是每会话至多一个值的单值字段，归属 `session-meta-tag`，键固定为 `("session-meta-tag", "tag")`。契约常量放在 `session-meta-tag::types`：字段名 `TAG_NAME`、保留字 `ARCHIVED_TAG = "archived"`、`RESERVED_TAG_VALUES = ["archived", "all"]`、`TAG_MAX_LENGTH = 64`；会话查询里的同名常量改为引用它们，避免两处字面量漂移。
+
+`normalize_tag` 依次执行：剥掉开头的连续 `#`、去除首尾空白、拒绝含 C0/C1 控制字符或 DEL 的值、拒绝超过 64 个码点的值、拒绝小写比较后命中保留字的值。通过时返回规范化后的标签；去掉 `#` 与空白后为空时返回 `None`，设计稿的 `PATCH` 字段表规定「null/空串=移除」，所以 `set_tag` 把它当作移除标签。校验失败统一表示为 `TagViolation`，由 `set_tag` 转成 `MetaError::Rejected`，原因文本固定（见 Test Design T7）。
+
+有效标签按会话查询的同一口径读取：`get_session_metas` 后按字段名展开。这样旧转录经投影得到的 `("session-archive", "tag")` 也能读到。
+
+### D2. `session.update` 的分发
+
+`session-controller` 的 `update` 在写入前解析全部服务，提交顺序为 `permission_mode` → `title` → `tag` → `time.archived`：
+
+- `tag` 为 `Some(Some(值))` 时调用 `set_tag(id, Some(值))`，为 `Some(None)`（显式 `null`）时调用 `set_tag(id, None)` 移除标签；未携带时不处理。
+- `time` 存在时交给归档通道：`archived` 有值即归档，为 `null` 或缺省即取消归档。
+- 标签服务或归档服务缺席时返回 500 `tag service is unavailable` / `archive service is unavailable`；`Rejected` 映射 400 并带原因，`NotActive` 映射 400 `session is not active`，`InvalidSessionId` 映射 400，`NotFound` 映射 404，其余 500。
+- `metadata` 与 `permission` 仍按 `session update field is not supported` 拒绝。
+
+响应重新读取会话，因此 `tag` 与 `time.archived` 是写入后的实际值。
+
+### D3. 保留字门控与旧槽位
+
+`session-meta-tag` 用 `Listener::around` 订阅 `pre/session-meta-change`：写入方是本组件时放行；`source` 为删除或恢复回填时放行；其余写入只要字段名是 `tag`，就按 D1 校验新值，非法值短路为 `MetaChangeDecision::Reject`，规范化后为空的值同样拒绝（原因 `tag must not be empty`），因为其他写入方要移除标签应使用删除。因此其他插件无法绕过校验写入保留字，而归档通道可以在自己的键上写入 `archived`。
+
+旧转录的 `tag` 条目被投影为 `("session-archive", "tag")`。标签组件每次写入或清除时，如果这个旧槽位存在，就对它追加墓碑，保证有效标签只由自己的键决定：写入自定义标签后旧值不再残留，清除后旧值不会重新出现。
+
+归档通道 `set_archived(id, true)` 直接写入 `archived`；`set_archived(id, false)` 仅在有效标签是 `archived` 时清除，否则不做任何事。有效标签是 `archived` 时 `set_tag` 被拒绝，原因 `archived sessions cannot be tagged`：归档必须经 `time.archived` 通道，解除归档后才能改标签。
+
+### D4. 归档状态在会话响应里的表达
+
+`assemble` 在有效标签为 `archived` 时把转录摘要的 `updated_at`（epoch 毫秒）写进 `SessionTime.archived`，否则为 `None`。两处会话 JSON 投影在 `archived` 能解析为数字时输出 `time.archived`，不能解析或缺失时省略该键。列表过滤沿用现有实现：未指定 `includeArchived=true` 时剔除标签为 `archived` 的会话。
+
+### D5. 删除前等待标题生成
+
+`SessionMetaTitleApi` 新增带默认实现的 `wait_pending_title(session_id, timeout)`：默认不等待，供不生成标题的实现使用。`SessionMetaTitle` 用进程级 `Notify` 实现：生成凭证 `GenerationGuard` 释放时唤醒等待者；等待方先登记通知再检查在途集合，避免漏掉唤醒；超过 `timeout` 直接返回。它只等待，不取消也不触发生成。
+
+### D6. 删除编排、端点归属与过期清理
+
+`delete_session(id, timeout)` 的顺序：
+
+1. 会话 ID 不是 UUID 形状时返回 `InvalidSessionId`，不触碰存储。
+2. 会话不存在返回 `NotFound`。
+3. 标题插件在场时等待在途的标题生成，等待上限取 `min(timeout, 5 s)`；标题插件缺席或超时都继续删除。
+4. 调用 `SessionService::delete_session`：关闭会话、删除元数据行、经转录层删除屏障移除转录、发布 `session/next/deleted`。
+5. 删除后读取会话，`NotFound` 即表示转录已移除，写入 `DeleteReport.transcript_removed`。
+
+`DeleteReport.generation` 恒为 `0`、`unfinished_resources` 恒为空：会话代次没有查询接口，删除同步等到会话关闭完成，没有「超时后仍未收尾」的资源。这两项依赖目标态的代次仲裁与超时强制推进，标 `TODO(session-archive)`。
+
+`DELETE /api/v{1,2}/session/{session_id}` 改由 `session-archive` 注册：`session` 插件依赖归档服务会形成循环依赖，所以由归档组件在依赖 `SessionService` 的前提下注册端点。行为与现状一致：成功返回 `true`，重复删除或会话不存在返回 404，ID 形状非法返回 400。
+
+`cleanup_expired_sessions(older_than)` 列出全部会话（含归档），删除 `time.updated` 早于截止时刻的会话，返回清理数量与失败数量。它不被定时调用：设置里没有 `cleanupPeriodDays` 配置键，默认 30 天的自动删除在补上配置键之前不应生效，标 `TODO(session-archive)`。
+
+未在本进程打开的会话无法归档或改标签：session-meta 只给活跃会话发写入许可，而为了写一个标签去打开会话会触发恢复链（状态恢复事件、SessionStart hooks、工作目录切换），副作用与归档无关。标 `TODO(session-meta-tag)`。
+
+### D7. 状态简报的数据来源
+
+`session-statusline` 不持有业务状态，按需向其他插件取数：
+
+| 字段 | 来源 | 取不到时 |
+|---|---|---|
+| `model` | 模型选择器的会话当前模型，其次转录里保存的模型，再次初始模型；取 `model_id` | 缺省 |
+| `permissionMode` | 权限插件发布的 `SessionPermissionModeQueryService` | 缺省 |
+| `sessionName` | 会话查询的标题回退链 | 缺省 |
+| `contextWindow` | 计量服务：最近一次 API usage 给出输入 / 输出 token，`get_effective_context_window_size` 给出窗口大小，`get_token` 给出当前用量；`used_percentage = 当前用量 / 窗口 × 100`，`remaining_percentage = 100 - used_percentage` | 缺省 |
+| `exceeds200kTokens` | 输入与输出 token 合计超过 200000 | 缺省 |
+| `cost`、`addedDirs` | 无服务提供 | 缺省，标 `TODO(session-statusline)` |
+| `vimMode` | 只有 TUI 知道，取请求体 | 缺省 |
+
+服务端取到的值优先；服务端没有来源的字段回退到请求体里客户端给出的值。会话不存在时返回 404，ID 形状非法返回 400。
+
+### D8. 端点与命令执行
+
+插件注册 `POST /api/v2/session/{session_id}/statusline`，路径、入参与响应取自 `core-openapi::v2::session::SESSION_STATUSLINE` 的定义。请求体按 `StatusLineRequest` 解析。
+
+命令不执行：设置里没有 `statusLine` 配置键，也没有面向本组件的工作区信任与「停用全部 hooks」门控，无法确定要执行的命令，也不应在没有门控的情况下运行用户命令。响应按契约返回 `{"succeeded": false}`，`output` 与 `command` 省略。标 `TODO(session-statusline)`。组装好的简报由 `SessionStatusline::brief` 对进程内调用方开放。
+
+### D9. 装配顺序
+
+`mount_context` 在标题组件之后依次挂载 `session-meta-tag` 与 `session-archive`：前者只依赖 session-meta，后者依赖会话服务与标签服务，并把标题服务与 HTTP 服务声明为可选依赖。`session-statusline` 依赖会话服务，把权限模式查询服务与计量服务声明为可选依赖；Cordis 只在 `apply` 时解析一次可选依赖，所以它必须在权限插件与计量服务发布之后挂载，位置放在 `mount_context_llm_services` 之后。
+
+## Test Design
+
+期望值在写测试前锁定为字面量。T1～T3 的标签用例挂在真实插件栈上（transcript + JSONL 后端 + session-meta + session + session-meta-tag）。
+
+| 编号 | 场景 | 输入 | 期望 |
+|---|---|---|---|
+| T1 | `normalize_tag` 边界 | `"foo"`、`"##foo"`、`"  foo  "` | `Ok("foo")` |
+| T2 | `normalize_tag` 空值 | `""`、`"   "`、`"#"` | `Ok(None)`，表示移除 |
+| T3 | `normalize_tag` 控制字符 | `"a\u{0007}b"`、`"a\u{009F}b"` | `Err(ControlCharacter)` |
+| T4 | `normalize_tag` 长度 | 64 个 `中`、65 个 `a` | `Ok(64 字符)`、`Err(TooLong)` |
+| T5 | `normalize_tag` 保留字 | `"archived"`、`"ARCHIVED"`、`"all"`、`"ALL"` | `Err(Reserved)` |
+| T6 | 写入、读取、清除 | `set_tag("foo")` → `get_tag` → `set_tag(None)` → `get_tag` | `Some("foo")`、`None`；`get_session().tag` 同步变化 |
+| T7 | 原因文本 | 依次用控制字符、65 字符、`"archived"` 调 `set_tag` | `Rejected` 的 `reason` 依次为 `tag must not contain control characters`、`tag must not exceed 64 characters`、`tag is reserved: archived` |
+| T8 | 门控拦截其他写入方 | 以 `other` 为写入方直接 `set_session_meta(tag = "archived")` | `Err(Rejected)`，`reason` 为 `tag is reserved: archived` |
+| T9 | 门控放行与拦截其他写入方的合法值 | 以 `other` 为写入方写 `tag = "foo"`，再写 `tag = ""` | 前者 `Ok` 且 `get_tag` 为 `Some("foo")`；后者 `Rejected`，`reason` 为 `tag must not be empty` |
+| T10 | 归档通道 | `set_archived(true)` → `get_tag` → `set_archived(false)` → `get_tag` | `Some("archived")`、`None` |
+| T11 | 归档会话不能改标签 | `set_archived(true)` 后 `set_tag("bar")` | `Err(Rejected)`，`reason` 为 `archived sessions cannot be tagged` |
+| T12 | 旧槽位墓碑 | 直接写 `("session-archive", "tag") = "old"` → `get_tag` → `set_tag(None)` → `get_tag` | `Some("old")`、`None` |
+| T13 | 列表过滤与归档时间 | `set_archived(true)` 后 `list_sessions`（缺省与 `include_archived = true`）、`get_session`；再 `set_archived(false)` 后 `get_session` | 缺省列表不含该会话，`include_archived` 含；归档时 `time.archived` 与 `time.updated` 相等，取消归档后 `archived` 为 `None` |
+| T14 | `session.update` 的 `tag` | 请求体 `{"tag":"foo"}`、`{"tag":null}`，标签服务为记录调用的假件 | 状态 200；假件依次收到 `Some("foo")`、`None` |
+| T15 | `session.update` 的标签错误 | 假件返回 `Rejected{reason}`、`NotActive` | 状态 400，`message` 为原因文本、`session is not active` |
+| T16 | `session.update` 服务缺席 | 请求体 `{"tag":"foo"}`、`{"time":{"archived":1}}`，不挂载对应服务 | 状态 500 |
+| T17 | `session.update` 的 `time.archived` | `{"time":{"archived":1}}`、`{"time":{"archived":null}}`、`{"time":{}}`，归档服务为假件 | 状态 200；假件依次收到 `archived = true`、`false`、`false` |
+| T18 | 黑盒：标签 | `PATCH {"tag":"feat"}` → `GET`；`PATCH {"tag":"archived"}` | 200 且 `tag == "feat"`；400 |
+| T19 | 黑盒：归档 | `PATCH {"time":{"archived":1}}` → 列表（缺省与 `includeArchived=true`）→ `GET` → `PATCH {"time":{"archived":null}}` → 列表 | 200；缺省列表不含，`includeArchived` 含；`time.archived` 为数字；200 后列表重新含该会话 |
+| T20 | 黑盒：状态栏与删除 | `POST /api/v2/session/{id}/statusline`，请求体 `{}`；`DELETE` → `GET` | 200 且 `succeeded == false`；200 `true` 后 `GET` 为 404 |
+| T21 | 等待标题生成 | 无在途生成；在途生成在 100 ms 后释放；在途生成一直持有且 `timeout = 50 ms` | 立即返回（耗时 < 200 ms）；释放后返回（耗时 ≥ 80 ms）；约 50 ms 后返回（耗时 ≥ 40 ms） |
+| T22 | 归档服务错误 | 形状非法的 ID、不存在的 ID 调 `archive_session` 与 `delete_session` | 依次为 `InvalidSessionId`、`NotFound` |
+| T23 | 删除报告 | 删除已存在的会话后再删一次 | `transcript_removed == true`、`generation == 0`、`unfinished_resources` 为空；再删为 `NotFound` |
+| T24 | 端点归属 | 挂载会话插件与归档插件 | 会话插件只注册列出、查询、消息各两个版本；`DELETE` 的 v1 与 v2 由归档插件注册 |
+| T25 | 状态栏路由 | 挂载状态栏组件 | 只注册 `POST /api/v2/session/{session_id}/statusline`，v1 没有 |
+| T26 | 状态栏错误 | 不存在的会话、形状非法的 ID | 404、400 |
+| T27 | 简报取数 | 标题为 `T` 的会话，权限查询假件返回 `plan`，请求体 `{"vimMode":"NORMAL"}` | `session_name == Some("T")`、`permission_mode == Some("plan")`、`vim_mode == Some("NORMAL")`；没有来源的 `cost`、`added_dirs`、`context_window` 为 `None` |
