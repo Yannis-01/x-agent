@@ -765,6 +765,10 @@ async fn revert_and_file_history_events_reach_the_stream() {
     let frame = next_event(&mut running.stream, "session.reverted").await;
     assert_eq!(frame["properties"]["sessionID"], MESSAGES);
     assert_eq!(frame["properties"]["messageID"], "m-1");
+    let typed: core_wire::events::session::EventSessionReverted =
+        serde_json::from_value(frame.clone()).expect("session.reverted matches core-wire");
+    assert_eq!(typed.properties.session_id, MESSAGES);
+    assert_eq!(typed.properties.message_id.as_deref(), Some("m-1"));
 
     running
         .probe
@@ -773,6 +777,9 @@ async fn revert_and_file_history_events_reach_the_stream() {
         });
     let frame = next_event(&mut running.stream, "file_history.updated").await;
     assert_eq!(frame["properties"]["sessionID"], MESSAGES);
+    let typed: core_wire::events::file_history::EventFileHistoryUpdated =
+        serde_json::from_value(frame.clone()).expect("file_history.updated matches core-wire");
+    assert_eq!(typed.properties.session_id, MESSAGES);
 
     running.stop().await;
 }

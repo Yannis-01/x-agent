@@ -428,6 +428,28 @@ async fn file_edit_is_visible_as_turn_diff_and_restored_by_revert() {
             .is_some_and(|hunks| !hunks.is_empty()),
         "turn diff records hunks: {turn_diffs}"
     );
+    let typed_diffs: core_wire::responses::session::TurnDiffArray =
+        serde_json::from_value(turn_diffs.clone()).expect("turn-diffs matches core-wire");
+    assert_eq!(typed_diffs.len(), 1_usize);
+    assert_eq!(typed_diffs[0].stats.files_changed, 1.0_f64);
+
+    // 摘要端点：同一轮次，但不带 files/hunks。
+    let (status, summary) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/turn-diffs/summary"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{summary}");
+    let typed_summary: core_wire::responses::session::TurnDiffSummaryArray =
+        serde_json::from_value(summary.clone()).expect("turn-diff summary matches core-wire");
+    assert_eq!(typed_summary.len(), 1_usize);
+    assert_eq!(typed_summary[0].user_prompt_preview, "edit note");
+    assert!(
+        summary[0].get("files").is_none(),
+        "summary must not carry files: {summary}"
+    );
 
     // 2. 文件列表可查询到该文件。
     let (status, files_response) = request(
