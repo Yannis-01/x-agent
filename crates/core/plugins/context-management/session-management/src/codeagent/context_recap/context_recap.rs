@@ -107,8 +107,11 @@ const LOG_TARGET: &str = "codeagent_context_recap";
 /// 模型调用上下文里的调用主体插件名。
 pub const PLUGIN_NAME: &str = "context-recap";
 
-/// `/recap` 的最少 LLM 轮次门控（AR-RECAP-01，硬编码不可配）。
-pub const MIN_LLM_TURNS_FOR_RECAP: usize = 5_usize;
+/// `/recap` 的最少对话轮次门控（AR-RECAP-01，硬编码不可配）。
+///
+/// 一轮是一次模型回复或一次用户输入；两个计数之和不足这个数时不生成回顾。只数模型回复时，
+/// 工具调用多的会话要聊很多轮才够数，而用户每发一条消息本身就是一轮对话。
+pub const MIN_TURNS_FOR_RECAP: usize = 5_usize;
 
 /// 消息窗口的 token 扩轮阈值（AR-RECAP-02，硬编码不可配）。
 pub const MIN_TOKENS_FOR_RECAP: usize = 10_000_usize;
@@ -496,17 +499,19 @@ impl ContextRecap {
                 .generate_from_disk(session_id, trigger, &op_id, language, &signal)
                 .await;
         }
-        let turns = count_llm_turns(&messages);
-        if turns < MIN_LLM_TURNS_FOR_RECAP {
-            // 轮次按模型回复计，与消息条数不是一回事：一次回复按内容块拆成多条消息，
-            // 工具结果另算。把两个计数都留下，便于对照消息接口的返回定位「no turn」。
+        let turns = count_recap_turns(&messages);
+        if turns < MIN_TURNS_FOR_RECAP {
+            // 轮次与消息条数不是一回事：一次回复按内容块拆成多条消息，工具结果另算。
+            // 把各类计数都留下，便于对照消息接口的返回定位「no turn」。
             tracing::debug!(
                 target: LOG_TARGET,
                 session_id = session_id.as_str(),
-                llm_turns = turns,
+                turns,
+                llm_turns = count_llm_turns(&messages),
+                user_turns = count_user_turns(&messages),
                 messages = messages.len(),
-                required_turns = MIN_LLM_TURNS_FOR_RECAP,
-                "recap_insufficient_llm_turns"
+                required_turns = MIN_TURNS_FOR_RECAP,
+                "recap_insufficient_turns"
             );
             log_skipped(session_id, trigger, SKIP_INSUFFICIENT_LLM_TURNS);
             return Err(RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()));
@@ -837,6 +842,22 @@ pub fn count_llm_turns(messages: &[Message]) -> usize {
         .iter()
         .filter(|message| message.role == MessageRole::Assistant && !message.is_api_error)
         .filter(|message| seen.insert(&message.id))
+        .count()
+}
+
+/// 回顾门控用的对话轮次：模型回复轮次（[`count_llm_turns`]）加上用户输入轮次
+/// （[`count_user_turns`]）。
+pub fn count_recap_turns(messages: &[Message]) -> usize {
+    count_llm_turns(messages).saturating_add(count_user_turns(messages))
+}
+
+/// 用户输入轮次：用户发起的对话或命令消息（见 [`is_turn_start`]），每条计一轮。
+///
+/// 附件、钩子结果与压缩、回退边界虽然也以 user 角色存储，但不是用户发的话，不计入。
+pub fn count_user_turns(messages: &[Message]) -> usize {
+    messages
+        .iter()
+        .filter(|message| is_turn_start(message))
         .count()
 }
 
