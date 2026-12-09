@@ -534,6 +534,34 @@ async fn prompt_async_forwards_the_requested_model_to_the_runtime() {
     );
 }
 
+/// 同一会话第二次带不同模型：HTTP 层不拦、不丢参数，交给 Runtime 的准入阶段处理。
+#[tokio::test]
+async fn prompt_async_accepts_a_second_model_for_the_same_session() {
+    let host = start().await;
+    host.mount().await;
+    for (text, model) in [("hello", "model-a"), ("again", "model-b")] {
+        let response = host
+            .send(
+                axum::http::Method::POST,
+                PROMPT_PATH,
+                &prompt_body_with_model(text, "provider", model),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::ACCEPTED,
+            "a changed model must not be rejected by the HTTP boundary"
+        );
+    }
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[1].2.model,
+        Some(ModelRef::new("provider", "model-b")),
+        "the runtime is the only place that decides how a changed model is applied"
+    );
+}
+
 #[tokio::test]
 async fn prompt_async_rejects_empty_input_without_reaching_the_runtime() {
     let host = start().await;

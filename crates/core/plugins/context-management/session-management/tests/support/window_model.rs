@@ -3,14 +3,19 @@
 //! 上下文与自动压缩的窗口上限以模型服务为准，测试用这里的最小替身验证「模型服务优先」
 //! 以及「模型服务声明不全时的输入端兜底」。
 
+use agent_runtime_contracts::TurnAdmissionScope;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Context, PluginRunContext, ResourceError};
-use core_contracts::{CallContext, ModelRef, ModelRouteScope, SessionId};
+use core_contracts::{CallContext, ModelRef, ModelRole, ModelRouteScope, SessionId};
 use model_access_contracts::inference::{
     CodecHandle, CoreError, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions,
     PrepareCallOptions, PreparedCall, ProtocolCodec, ProtocolProfile, RuntimeFuture,
 };
-use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
+use model_access_contracts::{
+    LlmRuntimeBinder, LlmRuntimeService, ModelSelectionBackend, ModelSelectionError,
+    SessionModelChoice,
+};
+use model_selection_contracts::services::ModelSelector;
 use model_selection_contracts::{
     TranscriptModelFuture, TranscriptModelReader, TranscriptModelSelection,
 };
@@ -147,6 +152,92 @@ pub async fn mount_transcript_model(root: &Context, model: ModelRef) {
             },
         ),
         TranscriptModelSelection(Arc::new(FixedTranscriptModel(model))),
+    )
+    .await
+    .unwrap();
+}
+
+/// 选模假件：会话在选择器里没有登记（`current` 报会话不存在），但能给出会话开新一轮时
+/// 使用的初始模型。
+struct InitialOnlySelection(ModelRef);
+
+impl ModelSelectionBackend for InitialOnlySelection {
+    fn current(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<SessionModelChoice, ModelSelectionError> {
+        Err(ModelSelectionError::SessionNotFound)
+    }
+
+    fn select_for_session(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+        _model: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        Ok(())
+    }
+
+    fn restore_default(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.0.clone())
+    }
+
+    fn resolve_role(
+        &self,
+        _role: ModelRole,
+        _session_id: Option<&str>,
+        _scope: Option<TurnAdmissionScope<'_>>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.0.clone())
+    }
+
+    fn default_preference(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        Ok(Some(self.0.clone()))
+    }
+
+    fn set_default(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _model: Option<&ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        Ok(())
+    }
+
+    fn initial_model(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.0.clone())
+    }
+
+    fn initial_model_for(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _routes: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.0.clone())
+    }
+}
+
+/// 挂载选模假件：所有会话都没有登记选择，初始模型是 `model`。
+pub async fn mount_initial_model_selector(root: &Context, model: ModelRef) {
+    root.plugin(
+        FunctionPlugin::new(
+            "test.initial-model-selector",
+            |run: PluginRunContext, selector: Arc<ModelSelector>| async move {
+                run.provide(selector)?;
+                Ok::<_, ResourceError>(())
+            },
+        ),
+        ModelSelector::new(InitialOnlySelection(model)),
     )
     .await
     .unwrap();

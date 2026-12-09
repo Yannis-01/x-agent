@@ -191,7 +191,7 @@ pub enum AgentError {
 | `ClosingDuringCreation` | `agent.runtime.instance_closing` | 实例在发布前已被关闭 |
 | `SessionUnavailable` / `SessionLoadFailed` / `SessionCreateFailed` | `agent.runtime.session_unavailable` / `.session_load_failed` / `.session_create_failed` | 查询、恢复或创建会话失败 |
 | `SessionNotFound` | `agent.runtime.session_not_found` | 复用已有实例时查询到会话不存在 |
-| `AgentOptionsConflict` | `agent.runtime.options_conflict` | 同 Session 实例配置不一致 |
+| `AgentOptionsConflict` | `agent.runtime.options_conflict` | 同 Session 实例身份不一致（其余字段由准入阶段刷新） |
 | `StaleInstance` | `agent.runtime.stale_instance` | 旧实例句柄或代际过期 |
 | `StaleReport` | `agent.runtime.stale_report` | `LoopReport` 身份字段与当前 Run 不一致 |
 | `LoopCreateFailed` | `agent.runtime.loop_create_failed` | `LoopFactory::create` 失败，输入未进入 Loop |

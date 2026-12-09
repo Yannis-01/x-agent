@@ -31,7 +31,7 @@
 | T23 | `run()` panic | 子任务 `JoinError` 被观测；该输入 `NotProcessed(Faulted)`；实例置 `fault`，`dispose` 后才 `Closing → Closed`；等待者不悬挂；已结算结果不被覆盖 |
 | T24 | `LoopReport.cleanup` 有失败 | `safe_exit == false`；不启动下一 Run；实例置 `fault`，`Faulted` 并拒绝新输入 |
 | T25 | 重复提交同一 `prompt` | 无幂等去重：两条独立输入、两个 `SubmissionId`，按 FIFO 各执行一次 |
-| T26 | 同 Session 不同 `AgentOptions` | `AgentOptionsConflict`；发生在会话查询之前 |
+| T26 | 同 Session 身份字段（`agent_id`/`parent_agent_id`）不同 | `AgentOptionsConflict`；发生在会话查询之前。运行期旋钮（`model` 等）改由准入 waterfall 刷新，不再报错 |
 | T27 | 调用方放弃等待 | 已受理输入继续执行；结果可后查；Runtime 不因此取消 Run，也不产生"超时"终态 |
 | T28 | 状态派生优先级 | `Disposing/Disposed` 覆盖运行态；`Faulted` 覆盖 `Interrupting` |
 | T29 | 完成记录过期 | `ReportExpired`，不返回成功 |

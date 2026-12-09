@@ -143,6 +143,11 @@ Runtime 不提供 `get_context`，也不提供按会话的匿名 `wait`。`get` 
 
 - `session_id` 非空、`prompt.text` 非空、`agent_id` / `agent_name` 非空、模型若提供则 `provider` / `model` 非空；`parent_agent_id == agent_id` 直接拒绝（`InvalidInput`）。`agent_type` 是可选标签，未指定时保留空串，不合成默认类型。
 - `session_id` 去首尾空白后再校验与写入。V2 的校验落在 `normalize_request`，并且发生在获取创建占位之前。
-- `agent_options` 先规范化再比较：字符串去首尾空白、`extras` 按键排序、缺省值补齐。实例已存在且规范化结果不同 → `AgentOptionsConflict`，且**在查询会话之前**失败，避免产生无意义的会话查询与准备；同一会话已有创建事务但 `agent_options` 不同也返回 `AgentOptionsConflict`。
+- `agent_options` 先规范化再进入准入阶段：字符串去首尾空白、名单去空去重。**Runtime 不做整份相等比较**——
+  已有实例时派发 `agent-runtime/input-admission` waterfall，链尾按「运行期旋钮非空即刷新、实例身份必须一致」合并：
+  `model`、`tool_policy`、`agent_name`、`agent_type`、`system_prompt`、`source`、`extras` 非空即采用（空值表示未声明、沿用当前值），
+  `agent_id` 必须相等、`parent_agent_id` 一旦声明也必须相等，否则在**查询会话之前**返回 `AgentOptionsConflict`。
+  刷新只影响**下一个 Run**（`LoopInput.agent_context` 在 Run 开始时现拼），正在运行的 Run 不受影响。
+  订阅方（如团队/子代理）可以在准入阶段拒绝输入或返回自己的生效配置；钩子故障按失败关闭处理（`InstanceFaulted`）。
 - 本版不做请求去重：没有幂等键，重复提交同一 `prompt` 会产生两条独立输入，各自分配 `SubmissionId`，按 FIFO 各执行一次。去重与重试判定由调用方或编排层负责。
 - Runtime 门禁为 `Closing/Closed` 时 → `RuntimeClosed`；实例处于 `Closing` 时 → `Closing`。
