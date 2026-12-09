@@ -1,4 +1,4 @@
-//! Mount the production event bridge against a test's SQLite store.
+//! Mount the production event bridge without a business database.
 
 use crate::{ServerState, service::builtin_runtime::BuiltinRuntime};
 use axum::{
@@ -15,11 +15,20 @@ use tower::ServiceExt;
 const DEADLINE: Duration = Duration::from_secs(5);
 
 pub(crate) async fn mount(state: &mut ServerState) -> BuiltinRuntime {
-    let store = state.storage.as_ref().unwrap().clone();
     let mut runtime = BuiltinRuntime::new();
-    let service = crate::mount_sse_event_bus(&mut runtime, &store)
+    runtime
+        .mount_service::<_, core_runtime_services::event_scopes::EventScopesService>(
+            crate::service::event_scopes::EventScopesPlugin,
+            (),
+        )
         .await
         .unwrap();
+    let service = crate::mount_sse_event_bus(&mut runtime).await.unwrap();
+    state.event_scopes = Some(
+        runtime
+            .service::<core_runtime_services::event_scopes::EventScopesService>()
+            .unwrap(),
+    );
     state.bind_sse_event_bus(service);
     runtime
 }
@@ -62,9 +71,15 @@ pub(crate) async fn next_event(
                 .expect("SSE disconnected before receiving expected event")
                 .unwrap();
             let frame = std::str::from_utf8(&frame).unwrap();
-            if frame
-                .lines()
-                .any(|line| line.strip_prefix("event: ") == Some(expected_type))
+            let kind = frame.lines().find_map(|line| line.strip_prefix("event: "));
+            let data = frame.lines().find_map(|line| line.strip_prefix("data: "));
+            let value: Value = match data.and_then(|data| serde_json::from_str(data).ok()) {
+                Some(value) => value,
+                None => continue,
+            };
+            if kind == Some(expected_type)
+                || kind == Some("message")
+                    && (value["type"] == expected_type || value["payload"]["type"] == expected_type)
             {
                 let cursor = frame.lines().find_map(|line| line.strip_prefix("id: "));
                 let data = frame

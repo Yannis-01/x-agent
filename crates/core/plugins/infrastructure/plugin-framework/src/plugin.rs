@@ -9,6 +9,10 @@ use std::{io, sync::Arc};
 mod loader;
 use loader::BuiltinLoader;
 
+// 宿主在业务插件之前建立事件归属，避免 SSE 传输组件拥有业务 Namespace 的生命周期。
+mod event_scopes;
+pub use event_scopes::{EventScopeDirectory, EventScopesPlugin};
+
 pub struct BuiltinRuntime {
     runtime: Runtime,
     loader: Option<BuiltinLoader>,
@@ -164,10 +168,17 @@ impl BuiltinRuntime {
         plugin: P,
         config: P::Config,
     ) -> io::Result<Arc<S>> {
-        if self.mount(PluginId::from(S::NAME), plugin, config).await? != FiberState::Active {
+        let handle = self
+            .mount_handle(PluginId::from(S::NAME), plugin, config)
+            .await?;
+        let snapshot = handle.state();
+        if snapshot.state != FiberState::Active {
+            // 保留实际状态和缺失依赖，避免启动失败只报服务名而掩盖维护装配问题。
             return Err(io::Error::other(format!(
-                "built-in service {} did not become active",
-                S::NAME
+                "built-in service {} did not become active (state: {:?}, missing dependencies: {:?})",
+                S::NAME,
+                snapshot.state,
+                snapshot.missing_dependencies
             )));
         }
         self.service::<S>().map_err(io::Error::other)

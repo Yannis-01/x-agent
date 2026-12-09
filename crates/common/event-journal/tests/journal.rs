@@ -1,0 +1,384 @@
+use agent_event_journal::{EventJournal, EventView, JournalError, JournalOptions};
+use core_contracts::sse_event::EventAppendInput;
+use std::{fs::OpenOptions, io::Write};
+use tempfile::TempDir;
+
+fn input(text: &str) -> EventAppendInput {
+    EventAppendInput::new(
+        "message.part.delta",
+        Some("session-without-sql-row".into()),
+        serde_json::json!({"text": text}),
+    )
+}
+
+fn now() -> i64 {
+    time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64
+}
+
+#[test]
+fn accepted_delta_survives_restart_with_stable_identity_and_cursor() {
+    let directory = TempDir::new().unwrap();
+    let options = JournalOptions::new(directory.path().into());
+    let view = EventView::workspace("/a".into());
+    let journal = EventJournal::open(options.clone()).unwrap();
+    let cursor = journal.cursor(&view, 0);
+    let receipt = journal
+        .append(
+            Some("/a".into()),
+            "attempt-1:delta:1".into(),
+            now(),
+            input("hello"),
+        )
+        .unwrap();
+    drop(journal);
+    let reopened = EventJournal::open(options).unwrap();
+    let after = reopened.resolve_cursor(&view, &cursor).unwrap();
+    let page = reopened.read(&view, after, 64).unwrap();
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].event.id, receipt.event.id);
+    assert_eq!(page.records[0].event.payload["text"], "hello");
+    assert_eq!(
+        reopened
+            .append(
+                Some("/a".into()),
+                "attempt-1:delta:1".into(),
+                now(),
+                input("hello")
+            )
+            .unwrap()
+            .event
+            .id,
+        receipt.event.id
+    );
+    assert_eq!(reopened.position(), 1);
+}
+
+#[test]
+fn workspace_views_are_isolated_and_cursor_cannot_change_views() {
+    let directory = TempDir::new().unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().into())).unwrap();
+    for workspace in ["/a", "/b"] {
+        journal
+            .append(
+                Some(workspace.into()),
+                workspace.into(),
+                now(),
+                input(workspace),
+            )
+            .unwrap();
+    }
+    let instance = EventView::workspace("/a".into());
+    assert_eq!(journal.read(&instance, 0, 64).unwrap().records.len(), 1);
+    assert_eq!(
+        journal
+            .read(&EventView::global(None), 0, 64)
+            .unwrap()
+            .records
+            .len(),
+        2
+    );
+    assert_eq!(
+        journal
+            .read(&EventView::global(Some("/a".into())), 0, 64)
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+    let cursor = journal.cursor(&instance, 1);
+    assert!(matches!(
+        journal.resolve_cursor(&EventView::workspace("/b".into()), &cursor),
+        Err(JournalError::CursorMismatch)
+    ));
+    assert!(matches!(
+        journal.resolve_cursor(&EventView::global(Some("/a".into())), &cursor),
+        Err(JournalError::CursorMismatch)
+    ));
+}
+
+#[test]
+fn publication_conflict_and_missing_origin_fail_without_appending() {
+    let directory = TempDir::new().unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().into())).unwrap();
+    journal
+        .append(Some("/a".into()), "same-key".into(), now(), input("first"))
+        .unwrap();
+    assert!(matches!(
+        journal.append(
+            Some("/a".into()),
+            "same-key".into(),
+            now(),
+            input("changed")
+        ),
+        Err(JournalError::PublicationConflict)
+    ));
+    assert!(matches!(
+        journal.append(None, "unbound".into(), now(), input("missing")),
+        Err(JournalError::InvalidPublication)
+    ));
+    assert!(matches!(
+        journal.append(
+            Some("/a".into()),
+            "expired".into(),
+            now() - 100_000_000_000_000,
+            input("old")
+        ),
+        Err(JournalError::PublicationExpired)
+    ));
+    assert_eq!(journal.position(), 1);
+}
+
+#[test]
+fn partial_tail_is_recovered_but_committed_corruption_is_rejected() {
+    let directory = TempDir::new().unwrap();
+    let options = JournalOptions::new(directory.path().into());
+    let journal = EventJournal::open(options.clone()).unwrap();
+    journal
+        .append(Some("/a".into()), "one".into(), now(), input("one"))
+        .unwrap();
+    drop(journal);
+    let segment = std::fs::read_dir(directory.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "events")
+        })
+        .unwrap();
+    let committed = std::fs::metadata(&segment).unwrap().len();
+    OpenOptions::new()
+        .append(true)
+        .open(&segment)
+        .unwrap()
+        .write_all(&[12, 0, 0])
+        .unwrap();
+    let recovered = EventJournal::open(options.clone()).unwrap();
+    assert_eq!(recovered.position(), 1);
+    assert_eq!(std::fs::metadata(&segment).unwrap().len(), committed);
+    drop(recovered);
+    let mut bytes = std::fs::read(&segment).unwrap();
+    bytes[40] ^= 1;
+    std::fs::write(&segment, bytes).unwrap();
+    assert!(matches!(
+        EventJournal::open(options),
+        Err(JournalError::Corrupt)
+    ));
+}
+
+#[test]
+fn retention_expires_old_cursors_and_slow_readers_do_not_need_broadcast_payloads() {
+    let directory = TempDir::new().unwrap();
+    let mut options = JournalOptions::new(directory.path().into());
+    options.max_bytes = 3000;
+    options.segment_bytes = 1000;
+    let journal = EventJournal::open(options.clone()).unwrap();
+    let view = EventView::workspace("/a".into());
+    let mut progress = journal.subscribe(&view);
+    let old = journal.cursor(&view, 0);
+    for sequence in 1..=20 {
+        journal
+            .append(
+                Some("/a".into()),
+                format!("delta-{sequence}"),
+                now(),
+                input(&"x".repeat(100)),
+            )
+            .unwrap();
+    }
+    assert!(progress.has_changed().unwrap());
+    assert_eq!(*progress.borrow_and_update(), 20);
+    assert!(matches!(
+        journal.resolve_cursor(&view, &old),
+        Err(JournalError::HistoryExpired)
+    ));
+    assert_eq!(
+        journal.read(&view, 19, 64).unwrap().records[0]
+            .event
+            .sequence,
+        20
+    );
+    drop(journal);
+    let reopened = EventJournal::open(options).unwrap();
+    assert_eq!(reopened.position(), 20);
+    assert!(matches!(
+        reopened.resolve_cursor(&view, &old),
+        Err(JournalError::HistoryExpired)
+    ));
+}
+
+#[test]
+fn only_one_writer_can_open_a_journal() {
+    let directory = TempDir::new().unwrap();
+    let options = JournalOptions::new(directory.path().into());
+    let journal = EventJournal::open(options.clone()).unwrap();
+    assert!(EventJournal::open(options.clone()).is_err());
+    drop(journal);
+    assert!(EventJournal::open(options).is_ok());
+}
+
+#[test]
+fn capacity_eviction_rejects_a_retry_even_after_restart() {
+    let directory = TempDir::new().unwrap();
+    let mut options = JournalOptions::new(directory.path().into());
+    options.max_bytes = 2400;
+    options.segment_bytes = 800;
+    let journal = EventJournal::open(options.clone()).unwrap();
+    let issued = now();
+    journal
+        .append(Some("/a".into()), "old".into(), issued, input("first"))
+        .unwrap();
+    for sequence in 0..12 {
+        journal
+            .append(
+                Some("/a".into()),
+                format!("new-{sequence}"),
+                now(),
+                input(&"x".repeat(100)),
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        journal.append(Some("/a".into()), "old".into(), issued, input("first")),
+        Err(JournalError::PublicationExpired)
+    ));
+    drop(journal);
+    let reopened = EventJournal::open(options).unwrap();
+    assert!(matches!(
+        reopened.append(Some("/a".into()), "old".into(), issued, input("first")),
+        Err(JournalError::PublicationExpired)
+    ));
+    assert_eq!(reopened.position(), 13);
+}
+
+#[test]
+fn invalid_unfiltered_instance_view_cannot_read_global_events() {
+    let journal = EventJournal::temporary().unwrap();
+    assert!(matches!(
+        journal.read(
+            &EventView {
+                global: false,
+                workspace: None
+            },
+            0,
+            64
+        ),
+        Err(JournalError::InvalidPublication)
+    ));
+}
+
+#[test]
+fn record_limit_bounds_the_index_and_expires_evicted_cursors() {
+    let directory = TempDir::new().unwrap();
+    let mut options = JournalOptions::new(directory.path().into());
+    options.max_records = 3;
+    let journal = EventJournal::open(options.clone()).unwrap();
+    let view = EventView::workspace("/a".into());
+    let cursor = journal.cursor(&view, 0);
+    for sequence in 0..8 {
+        journal
+            .append(
+                Some("/a".into()),
+                sequence.to_string(),
+                now(),
+                input("delta"),
+            )
+            .unwrap();
+    }
+    assert!(matches!(
+        journal.resolve_cursor(&view, &cursor),
+        Err(JournalError::HistoryExpired)
+    ));
+    let last = journal.read(&view, 7, 64).unwrap().records[0]
+        .event
+        .id
+        .clone();
+    drop(journal);
+    let reopened = EventJournal::open(options).unwrap();
+    assert_eq!(reopened.position(), 8);
+    assert_eq!(
+        reopened.read(&view, 7, 64).unwrap().records[0].event.id,
+        last
+    );
+}
+
+#[test]
+fn failed_rotation_never_acknowledges_or_reuses_the_writer() {
+    let directory = TempDir::new().unwrap();
+    let mut options = JournalOptions::new(directory.path().into());
+    options.segment_bytes = 1;
+    let journal = EventJournal::open(options).unwrap();
+    journal
+        .append(Some("/a".into()), "first".into(), now(), input("one"))
+        .unwrap();
+    let obstruction = directory.path().join("00000000000000000002.events");
+    std::fs::create_dir(&obstruction).unwrap();
+    assert!(
+        journal
+            .append(Some("/a".into()), "second".into(), now(), input("two"))
+            .is_err()
+    );
+    assert_eq!(journal.position(), 1);
+    std::fs::remove_dir(obstruction).unwrap();
+    assert!(
+        journal
+            .append(Some("/a".into()), "third".into(), now(), input("three"))
+            .is_err()
+    );
+    assert_eq!(journal.position(), 1);
+}
+
+#[test]
+fn process_crash_writer() {
+    let Some(directory) = std::env::var_os("CODEAGENT_SSE_CRASH_FIXTURE") else {
+        return;
+    };
+    let directory = std::path::PathBuf::from(directory);
+    let journal = EventJournal::open(JournalOptions::new(directory.join("events"))).unwrap();
+    let receipt = journal
+        .append(
+            Some("/a".into()),
+            "crash-delta".into(),
+            now(),
+            input("persisted delta"),
+        )
+        .unwrap();
+    std::fs::write(
+        directory.join("accepted.json"),
+        serde_json::to_vec(&receipt.event).unwrap(),
+    )
+    .unwrap();
+    loop {
+        std::thread::park();
+    }
+}
+
+#[test]
+fn acknowledged_delta_survives_forced_process_termination() {
+    let directory = TempDir::new().unwrap();
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "process_crash_writer", "--nocapture"])
+        .env("CODEAGENT_SSE_CRASH_FIXTURE", directory.path())
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let accepted = directory.path().join("accepted.json");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !accepted.exists() && std::time::Instant::now() < deadline {
+        if child.try_wait().unwrap().is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let _ = child.kill();
+    child.wait().unwrap();
+    let receipt: core_contracts::sse_event::ServerEvent =
+        serde_json::from_slice(&std::fs::read(accepted).unwrap()).unwrap();
+    let journal = EventJournal::open(JournalOptions::new(directory.path().join("events"))).unwrap();
+    let page = journal
+        .read(&EventView::workspace("/a".into()), 0, 64)
+        .unwrap();
+    assert_eq!(page.records.len(), 1);
+    assert_eq!(page.records[0].event.id, receipt.id);
+    assert_eq!(page.records[0].event.sequence, receipt.sequence);
+    assert_eq!(page.records[0].event.payload, receipt.payload);
+}

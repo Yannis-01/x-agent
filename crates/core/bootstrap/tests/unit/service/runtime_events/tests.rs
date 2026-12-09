@@ -303,3 +303,39 @@ fn chunks_carry_the_wire_field_name() {
     assert_eq!(delta.delta, "th");
     assert_eq!(delta.part_id, "prt_0");
 }
+
+#[test]
+fn runtime_public_projection_preserves_wire_payloads_and_skips_unrenderable_events() {
+    use core_runtime_services::runtime_public_events::RuntimePublicEvent;
+    let event = RuntimePublicEvent::Block(block(ev::LlmBlockContent::Text {
+        text: "hello".into(),
+    }));
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.event_type, "message.part.updated");
+    assert_eq!(projected.session_id.as_deref(), Some("s"));
+    assert_eq!(projected.payload["part"]["messageID"], "msg-1");
+    assert_eq!(projected.payload["part"]["text"], "hello");
+
+    let event = RuntimePublicEvent::Chunk(ev::LlmChunkReceived {
+        session_id: SessionId::from("s"),
+        run_id: RunId::new("run-1"),
+        turn_id: TurnId::from("t"),
+        message_id: "msg-1".into(),
+        part_id: "prt_0".into(),
+        field: ev::LlmChunkField::Text,
+        chunk: "hello".into(),
+    });
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.event_type, "message.part.delta");
+    assert_eq!(projected.payload["sessionID"], "s");
+    assert_eq!(projected.payload["delta"], "hello");
+
+    let event = RuntimePublicEvent::ToolCompleted(tool_call(ToolResult::Failed {
+        kind: ToolFailureKind::Execution,
+        detail: "failed".into(),
+    }));
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.payload["part"]["state"]["error"], "failed");
+    let skipped = RuntimePublicEvent::ToolCompleted(tool_call(ToolResult::Skipped));
+    assert!(project_public_event(&skipped).unwrap().is_none());
+}

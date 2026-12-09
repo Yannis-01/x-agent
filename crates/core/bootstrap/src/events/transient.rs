@@ -58,15 +58,10 @@ impl TransientHub {
         &self,
         call: &mut CallContext,
         turn_version: i64,
-        bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
+        scopes: Option<Arc<core_runtime_services::event_scopes::EventScopesService>>,
     ) -> Option<TurnSignals> {
-        let route = if let Some(bus) = bus {
-            let session = call.session_id.as_ref()?.as_str().to_owned();
-            let directory = bus.directory_async(session).await.ok().flatten();
-            directory.map(|directory| (bus, directory))
-        } else {
-            None
-        };
+        // 复用执行所属会话的既有绑定，SSE 的安装与订阅都不负责创建业务关系。
+        let route = scopes.and_then(|scopes| scopes.0.session(call.session_id.as_ref()?.as_str()));
         self.bind_inner(call, turn_version, route)
     }
 
@@ -80,10 +75,7 @@ impl TransientHub {
         &self,
         call: &mut CallContext,
         turn_version: i64,
-        route: Option<(
-            Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
-            String,
-        )>,
+        route: Option<core_runtime_services::event_scopes::EventScopeBinding>,
     ) -> Option<TurnSignals> {
         let turn: Arc<str> = call.turn_id.as_ref()?.as_str().into();
         let scope = Arc::new(Scope {
@@ -94,6 +86,12 @@ impl TransientHub {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).ok()?;
         let attempt_id = hex::encode(nonce);
+        let route = route.map(|session| {
+            session
+                .turn(turn.to_string(), attempt_id.clone())
+                .agent(format!("main:{attempt_id}"))
+        });
+        let cancellation = call.cancellation_token.clone();
         let live = Arc::new(AtomicBool::new(true));
         let observing = live.clone();
         let tokens = AtomicU64::new(0);
@@ -109,9 +107,8 @@ impl TransientHub {
                     return;
                 };
                 // 标识仅依赖本次尝试，不能通过跨会话的全局计数推断其他活动。
-                if let Some((bus, directory)) = &route {
+                if let Some(binding) = &route {
                     let mut properties = serde_json::to_value(&payload).unwrap_or_default();
-                    properties["directory"] = serde_json::json!(directory);
                     properties["turnID"] = serde_json::json!(&*turn);
                     properties["turnStateVersion"] = serde_json::json!(turn_version);
                     properties["attemptID"] = serde_json::json!(attempt_id);
@@ -125,11 +122,27 @@ impl TransientHub {
                         Payload::Token { .. } => "message.part.delta",
                         Payload::Tool { .. } => "message.part.updated",
                     };
-                    let _ = bus.append(core_contracts::sse_event::EventAppendInput::new(
-                        event_type,
-                        Some(scope.session.clone()),
-                        properties,
-                    ));
+                    let publish = || {
+                        binding.publish_sync(
+                            format!("{attempt_id}:{id}"),
+                            OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+                            event_type.into(),
+                            properties,
+                        )
+                    };
+                    let receipt = if tokio::runtime::Handle::try_current().is_ok_and(|handle| {
+                        handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+                    }) {
+                        tokio::task::block_in_place(publish)
+                    } else {
+                        publish()
+                    };
+                    if receipt.is_err() {
+                        cancellation.cancel();
+                        observing.store(false, Ordering::Release);
+                        tracing::warn!("public_event_publication_failed");
+                        return;
+                    }
                 }
                 let _ = channel.send(Arc::new(Signal {
                     scope: scope.clone(),

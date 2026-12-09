@@ -13,6 +13,16 @@ use context_management_contracts::session::session_revert::events::MessageRemove
 
 /// 接收 `session` 插件发布的生命周期事件。
 pub trait SessionEventSink: Send + Sync {
+    // 生命周期所有者先绑定公开事件的作用域，传代次以便失败回收时不误伤新会话。
+    fn bind_scope(
+        &self,
+        _session: &str,
+        _workspace: &std::path::Path,
+        _generation: u64,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn release_scope(&self, _session: &str, _generation: u64) {}
     /// 新会话登记完成后发布 `session/created`。
     ///
     /// **仅新建**：恢复（open/resume）不发布本事件，恢复侧的订阅方由

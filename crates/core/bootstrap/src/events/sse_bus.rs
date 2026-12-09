@@ -1,12 +1,10 @@
-//! SSE 事件总线端点：实例级 `GET /event` 与全局级 `GET /global/event`。
-//!
-//! 两条端点由 `codeagent-plugin-sdk-integration` 的 SSE 事件总线组件支撑：
-//! Last-Event-ID 断线重连（积压区优先、持久化兜底、截断通知）、directory
-//! 硬过滤、per-session 流式增量定向通道与心跳。鉴权沿用服务端读接入门禁。
-
 use super::authorize_reader;
-use crate::service::{ShutdownSignal, wait_for_shutdown};
-use crate::{ErrorResponse, ServerState};
+use crate::{
+    ErrorResponse, RequestIdentity, ServerState,
+    device_credentials::TokenScope,
+    service::{ShutdownSignal, wait_for_shutdown},
+};
+use agent_event_journal::{EventView, JournalError};
 use axum::{
     Extension, Json,
     extract::{Query, State},
@@ -16,49 +14,52 @@ use axum::{
 use codeagent_plugin_sdk_integration::sse_event_bus::{
     EventRouting, SseStreamOptions, create_global_sse_stream, create_instance_sse_stream,
 };
-use core_runtime_services::edge::EdgeCancellation;
+use core_runtime_services::{edge::EdgeCancellation, event_scopes::normalize_workspace};
 use futures_util::StreamExt;
 use serde::Deserialize;
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct EventStreamQuery {
-    /// 事件目录过滤键（服务端硬过滤）。
-    pub directory: Option<String>,
-    /// 名义维度：沿用查询参数兼容，不作为实际隔离键。
     pub workspace: Option<String>,
-    /// 绑定会话：设置后流额外接入该会话的流式增量定向通道。
-    pub session_id: Option<String>,
+    pub cursor: Option<String>,
 }
 
 pub(crate) async fn event_snapshot(
     State(state): State<ServerState>,
-    Query(query): Query<EventStreamQuery>,
+    Query(query): Query<core_wire::requests::event::EventSnapshotQuery>,
     headers: HeaderMap,
 ) -> Response {
-    if let Err(error) = authorize_reader(&state, &headers) {
-        return error.into_response();
+    if let Err(response) = authorize_view(&state, &headers, false) {
+        return response;
     }
-    let Some(bus) = state.sse_event_bus() else {
-        return unavailable();
+    let workspace = match workspace(Some(query.workspace), true) {
+        Ok(Some(workspace)) => workspace,
+        Ok(None) => unreachable!(),
+        Err(response) => return response,
     };
-    if let Some(error) = check_scope(&bus, &query).await {
-        return error;
-    }
-    match bus
-        .snapshot_async("local-user".into(), query.directory, query.session_id)
-        .await
-    {
-        Ok(snapshot) => ([(header::CACHE_CONTROL, "no-store")], Json(snapshot)).into_response(),
-        Err(core_contracts::sse_event::EventAppendError::RecoveryRequired) => {
-            super::EventReadError::RecoveryRequired.into_response()
-        }
-        Err(_) => unavailable(),
-    }
+    super::state_snapshot::snapshot(state, workspace).await
 }
 
-/// 实例级事件流：扁平格式 `{ id, type, properties }`，directory 硬过滤。
 pub(crate) async fn stream_instance_events(
     State(state): State<ServerState>,
+    Query(query): Query<core_wire::requests::event::EventSubscribeQuery>,
+    headers: HeaderMap,
+    (stop, edge): (
+        Option<Extension<ShutdownSignal>>,
+        Option<Extension<EdgeCancellation>>,
+    ),
+) -> Response {
+    // directory 只在 HTTP 边界作为别名接受，进入订阅读取后统一使用 workspace。
+    let query = EventStreamQuery {
+        workspace: query.workspace.or(query.directory),
+        cursor: query.cursor,
+    };
+    open(state, query, headers, stop, edge, false).await
+}
+
+pub(crate) async fn stream_global_events(
+    State(state): State<ServerState>,
     Query(query): Query<EventStreamQuery>,
     headers: HeaderMap,
     (stop, edge): (
@@ -66,104 +67,172 @@ pub(crate) async fn stream_instance_events(
         Option<Extension<EdgeCancellation>>,
     ),
 ) -> Response {
-    if let Err(error) = authorize_reader(&state, &headers) {
-        return error.into_response();
-    }
-    let Some(bus) = state.sse_event_bus() else {
-        return unavailable();
-    };
-    if let Some(error) = check_scope(&bus, &query).await {
-        return error;
-    }
-    let scope = query.clone();
-    let options = SseStreamOptions {
-        routing: EventRouting {
-            directory: query.directory,
-            workspace: query.workspace,
-            session_id: query.session_id,
-        },
-        heartbeat_interval: None,
-        termination: termination(stop, edge, state.clone(), headers.clone(), Some(scope)),
-    };
-    observe_response(sse_response(create_instance_sse_stream(
-        bus.as_ref().clone(),
-        options,
-    )))
+    open(state, query, headers, stop, edge, true).await
 }
 
-/// 全局级事件流：嵌套格式 `{ directory, payload: { id, type, properties } }`。
-pub(crate) async fn stream_global_events(
-    State(state): State<ServerState>,
+async fn open(
+    state: ServerState,
+    query: EventStreamQuery,
     headers: HeaderMap,
-    (stop, edge): (
-        Option<Extension<ShutdownSignal>>,
-        Option<Extension<EdgeCancellation>>,
-    ),
+    stop: Option<Extension<ShutdownSignal>>,
+    edge: Option<Extension<EdgeCancellation>>,
+    global: bool,
 ) -> Response {
-    if let Err(error) = authorize_reader(&state, &headers) {
-        return error.into_response();
+    if let Err(response) = authorize_view(&state, &headers, global) {
+        return response;
     }
+    let workspace = match workspace(query.workspace, !global) {
+        Ok(workspace) => workspace,
+        Err(response) => return response,
+    };
     let Some(bus) = state.sse_event_bus() else {
         return unavailable();
     };
-    let options = SseStreamOptions {
-        routing: EventRouting {
-            ..EventRouting::default()
-        },
-        heartbeat_interval: None,
-        termination: termination(stop, edge, state.clone(), headers.clone(), None),
+    let admission = match bus.stream_registration() {
+        Ok(admission) => admission,
+        Err(_) => {
+            return problem(
+                StatusCode::TOO_MANY_REQUESTS,
+                "event_stream_limit",
+                "event stream capacity is exhausted",
+                true,
+            );
+        }
     };
-    observe_response(sse_response(create_global_sse_stream(
-        bus.as_ref().clone(),
-        options,
-    )))
+    let view = EventView {
+        global,
+        workspace: workspace.clone(),
+    };
+    let cursor = match headers.get("last-event-id") {
+        Some(cursor) => match cursor.to_str() {
+            Ok(cursor) if !cursor.is_empty() => Some(cursor.to_owned()),
+            _ => {
+                return problem(
+                    StatusCode::BAD_REQUEST,
+                    "validation",
+                    "Last-Event-ID must contain a valid cursor",
+                    false,
+                );
+            }
+        },
+        None => query.cursor,
+    };
+    let after = match cursor {
+        Some(cursor) => {
+            let journal = bus.journal();
+            match tokio::task::spawn_blocking(move || journal.resolve_cursor(&view, &cursor)).await
+            {
+                Ok(Ok(position)) => Some(position),
+                Ok(Err(JournalError::HistoryExpired)) => {
+                    return problem(
+                        StatusCode::CONFLICT,
+                        "event_history_expired",
+                        "event history has expired; reload business state",
+                        false,
+                    );
+                }
+                Ok(Err(JournalError::CursorMismatch)) => {
+                    return problem(
+                        StatusCode::CONFLICT,
+                        "event_cursor_mismatch",
+                        "cursor does not belong to this event view",
+                        false,
+                    );
+                }
+                _ => return unavailable(),
+            }
+        }
+        None => None,
+    };
+    let options = SseStreamOptions {
+        routing: EventRouting { workspace },
+        after,
+        heartbeat_interval: None,
+        termination: termination(stop, edge, state, headers, global),
+        admission: Some(admission),
+    };
+    let response = if global {
+        create_global_sse_stream(bus.as_ref().clone(), options).into_response()
+    } else {
+        create_instance_sse_stream(bus.as_ref().clone(), options).into_response()
+    };
+    observe_response(sse_response(response))
 }
 
-/// 组合服务停机与 Edge 退役信号：任一触发即收流，保证优雅停机
-/// 不被空闲 SSE 长连接阻塞。
+fn workspace(workspace: Option<String>, required: bool) -> Result<Option<String>, Response> {
+    match workspace {
+        Some(workspace) => normalize_workspace(&workspace).map(Some).map_err(|_| {
+            problem(
+                StatusCode::BAD_REQUEST,
+                "validation",
+                "workspace must be an absolute directory",
+                false,
+            )
+        }),
+        None if required => Err(problem(
+            StatusCode::BAD_REQUEST,
+            "validation",
+            "workspace is required",
+            false,
+        )),
+        None => Ok(None),
+    }
+}
+
+fn authorize_view(state: &ServerState, headers: &HeaderMap, global: bool) -> Result<(), Response> {
+    authorize_reader(state, headers).map_err(IntoResponse::into_response)?;
+    if global
+        && !matches!(
+            state.identify(headers, TokenScope::Read),
+            Some(RequestIdentity::Launcher)
+        )
+    {
+        return Err(problem(
+            StatusCode::FORBIDDEN,
+            "permission_denied",
+            "global event access requires launcher authority",
+            false,
+        ));
+    }
+    Ok(())
+}
+
 fn termination(
     stop: Option<Extension<ShutdownSignal>>,
     edge: Option<Extension<EdgeCancellation>>,
     state: ServerState,
     headers: HeaderMap,
-    scope: Option<EventStreamQuery>,
+    global: bool,
 ) -> Option<codeagent_plugin_sdk_integration::sse_event_bus::Termination> {
     Some(Box::pin(async move {
         tokio::select! {
             () = wait_for_shutdown(stop.map(|extension| extension.0)) => {}
             () = wait_for_edge_retirement(edge.map(|extension| extension.0)) => {}
-            () = wait_for_read_revocation(state, headers, scope) => {}
+            () = wait_for_read_revocation(state, headers, global) => {}
         }
     }))
 }
 
-async fn wait_for_read_revocation(
-    state: ServerState,
-    headers: HeaderMap,
-    scope: Option<EventStreamQuery>,
-) {
+async fn wait_for_read_revocation(state: ServerState, headers: HeaderMap, global: bool) {
     let mut changes = state.devices.as_ref().map(|devices| devices.revocations());
     loop {
         let check_state = state.clone();
         let check_headers = headers.clone();
-        let allowed =
-            tokio::task::spawn_blocking(move || check_state.allows_read(&check_headers)).await;
-        if !matches!(allowed, Ok(true)) {
+        if !matches!(
+            tokio::task::spawn_blocking(move || authorize_view(
+                &check_state,
+                &check_headers,
+                global
+            )
+            .is_ok())
+            .await,
+            Ok(true)
+        ) {
             return;
-        }
-        if let Some(scope) = &scope {
-            let Some(bus) = state.sse_event_bus() else {
-                return;
-            };
-            if check_scope(&bus, scope).await.is_some() {
-                return;
-            }
         }
         match changes.as_mut() {
             Some(changes) => tokio::select! {
-                changed = changes.changed() => {
-                    if changed.is_err() { return; }
-                }
+                changed = changes.changed() => { if changed.is_err() { return; } }
                 () = tokio::time::sleep(std::time::Duration::from_millis(500)) => {}
             },
             None => tokio::time::sleep(std::time::Duration::from_millis(500)).await,
@@ -178,69 +247,29 @@ async fn wait_for_edge_retirement(edge: Option<EdgeCancellation>) {
     }
 }
 
-/// v1 出口契约响应头：`Cache-Control: no-cache, no-transform` 与带 charset 的
-/// 事件流类型由传输层统一施加（Sse 自身只设置裸 text/event-stream）。
-fn sse_response(stream: impl axum::response::IntoResponse) -> Response {
-    let mut response = stream.into_response();
+fn sse_response(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-cache, no-transform"),
     );
-    if response
-        .headers()
-        .get(header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.starts_with("text/event-stream"))
-    {
-        response.headers_mut().insert(
-            header::CONTENT_TYPE,
-            header::HeaderValue::from_static("text/event-stream; charset=utf-8"),
-        );
-    }
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        header::HeaderValue::from_static("text/event-stream; charset=utf-8"),
+    );
     response
 }
 
-async fn check_scope(
-    bus: &codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService,
-    query: &EventStreamQuery,
-) -> Option<Response> {
-    match bus
-        .allows_scope_async(
-            "local-user".into(),
-            query.directory.clone(),
-            query.session_id.clone(),
-        )
-        .await
-    {
-        Ok(true) => None,
-        Ok(false) => Some(
-            (
-                StatusCode::NOT_FOUND,
-                Json(ErrorResponse::new(
-                    "not_found",
-                    "event scope not found",
-                    false,
-                )),
-            )
-                .into_response(),
-        ),
-        Err(core_contracts::sse_event::EventAppendError::RecoveryRequired) => {
-            Some(super::EventReadError::RecoveryRequired.into_response())
-        }
-        Err(_) => Some(unavailable()),
-    }
+fn problem(status: StatusCode, code: &str, detail: &str, retryable: bool) -> Response {
+    (status, Json(ErrorResponse::new(code, detail, retryable))).into_response()
 }
 
 fn unavailable() -> Response {
-    (
+    problem(
         StatusCode::SERVICE_UNAVAILABLE,
-        Json(ErrorResponse::new(
-            "unavailable",
-            "SSE event bus is not configured",
-            true,
-        )),
+        "unavailable",
+        "SSE event runtime is unavailable",
+        true,
     )
-        .into_response()
 }
 
 fn observe_response(response: Response) -> Response {
@@ -259,3 +288,7 @@ fn observe_response(response: Response) -> Response {
         })),
     )
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/events/sse_bus/tests.rs"]
+mod tests;

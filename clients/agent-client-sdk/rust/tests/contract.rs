@@ -163,7 +163,7 @@ async fn reconnects_with_the_last_complete_sse_cursor_and_keeps_raw_frames() {
     let app = Router::new().route("/api/v2/event", get(
         |State(calls): State<Arc<AtomicUsize>>, OriginalUri(uri): OriginalUri, headers: HeaderMap| async move {
             let query: Vec<_> = form_urlencoded::parse(uri.query().unwrap().as_bytes()).collect();
-            assert_eq!(query, [("directory".into(), "/project".into()), ("workspace".into(), "w".into())]);
+            assert_eq!(query, [("workspace".into(), "/project".into())]);
             assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-token");
             let count = calls.fetch_add(1, Ordering::Relaxed);
             if count == 0 {
@@ -191,8 +191,9 @@ async fn reconnects_with_the_last_complete_sse_cursor_and_keeps_raw_frames() {
     options.auth_token = Some("fixture-token".into());
     let client = v2::create_code_agent_client(options).await.unwrap();
     let query = EventSubscribeQuery {
-        directory: Some("/project".into()),
-        workspace: Some("w".into()),
+        workspace: Some("/project".into()),
+        directory: None,
+        cursor: None,
     };
     let mut stream = client
         .event_subscribe(
@@ -504,4 +505,14 @@ fn internal_types_decode_sse_frames_and_reuse_public_components() {
     );
     let shared: internal::responses::command::CommandInfoArray = Vec::new();
     let _: responses::command::CommandInfoArray = shared;
+}
+
+#[test]
+fn global_event_generated_type_requires_a_workspace_property_and_accepts_process_null() {
+    use codeagent_sdk::types::events::global::GlobalEvent;
+    let payload = json!({"id": "journal:1", "type": "global.config.updated", "properties": {"info": {}, "patch": {}}});
+    let event: GlobalEvent =
+        serde_json::from_value(json!({"workspace": null, "payload": payload})).unwrap();
+    assert!(event.workspace.is_none());
+    assert!(serde_json::from_value::<GlobalEvent>(json!({"payload": payload})).is_err());
 }

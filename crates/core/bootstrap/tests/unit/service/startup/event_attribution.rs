@@ -146,3 +146,90 @@ fn permission_request_gets_the_message_that_made_the_tool_call() {
     complete_tool_message_id(&sessions, "s", &mut given);
     assert_eq!(given["tool"]["messageID"], "m-9", "{given}");
 }
+
+#[tokio::test]
+async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
+    use agent_event_journal::{EventJournal, EventView};
+    use codeagent_plugin_sdk_integration::sse_event_bus::{
+        EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+    };
+    use codeagent_plugin_task_jobs::plugin::jobs::{TaskProgress, TaskProgressProperties};
+    use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+    use std::sync::Arc;
+
+    let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let owner = context
+        .plugin(crate::service::event_scopes::EventScopesPlugin, ())
+        .await
+        .unwrap();
+    owner.ready().await.unwrap();
+    let scopes = context
+        .get::<EventScopesService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
+    let journal = Arc::new(EventJournal::temporary().unwrap());
+    let bridge = context
+        .plugin(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                catalog: crate::service::public_events::catalog().unwrap(),
+                scopes: Some(Arc::new(scopes.clone())),
+                options: EventBusOptions {
+                    journal: Some(journal.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    bridge.ready().await.unwrap();
+    let adapter = context
+        .plugin(
+            super::super::PublicEventAdaptersPlugin,
+            super::super::task_event_mappings(),
+        )
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let workspace = normalize_workspace(
+        &std::env::temp_dir()
+            .join("sse-merge-task")
+            .to_string_lossy(),
+    )
+    .unwrap();
+    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    let properties = |session_id: &str| TaskProgressProperties {
+        session_id: session_id.into(),
+        task_id: "task-1".into(),
+        agent_type: None,
+        description: "running".into(),
+        tool_use_id: None,
+        usage: None,
+        last_tool_name: None,
+        summary: None,
+    };
+    context
+        .parallel::<TaskProgress>(properties("bound"))
+        .await
+        .unwrap();
+    let records = journal
+        .read(&EventView::workspace(workspace), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event.event_type, "task.progress");
+    assert_eq!(records[0].event.payload["task_id"], "task-1");
+    let _ = context
+        .parallel::<TaskProgress>(properties("unbound"))
+        .await;
+    assert_eq!(journal.position(), 1);
+    assert_eq!(
+        journal
+            .read(&EventView::global(None), 0, 64)
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}

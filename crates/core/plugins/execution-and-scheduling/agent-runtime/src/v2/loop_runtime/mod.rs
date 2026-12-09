@@ -9,6 +9,7 @@ mod handle;
 mod llm_request_invoke;
 pub(crate) mod log;
 mod phases;
+mod public_events;
 mod reply_events_invoke;
 mod session_append_invoke;
 mod stop_state;

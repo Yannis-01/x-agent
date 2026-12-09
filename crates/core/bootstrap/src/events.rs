@@ -21,6 +21,7 @@ mod controls;
 mod cursor_problem;
 pub(crate) mod http_plugin;
 mod sse_bus;
+mod state_snapshot;
 mod subscriptions;
 mod transient;
 

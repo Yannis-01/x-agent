@@ -243,6 +243,23 @@ async fn failed_initial_mount_is_reported_and_rolled_back_before_retry() {
 }
 
 #[tokio::test]
+async fn service_mount_reports_the_pending_state_and_missing_dependencies() {
+    let mut runtime = BuiltinRuntime::new();
+    let error = runtime
+        .mount_service::<_, Counter>(RequireCounter, ())
+        .await
+        .err()
+        .expect("the required counter service is absent");
+    let message = error.to_string();
+    assert!(message.contains("state: Pending"), "{message}");
+    assert!(
+        message.contains("missing dependencies: [\"test.codeagent.counter\"]"),
+        "{message}"
+    );
+    runtime.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn duplicate_mount_does_not_disturb_the_active_plugin_and_shutdown_cleans_reverse_order() {
     let log = Arc::new(Mutex::new(Vec::new()));
     let mut runtime = BuiltinRuntime::new();

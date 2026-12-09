@@ -33,6 +33,7 @@ use cordis_plugin_sdk::{
     Context, Event, InjectSpec, Plugin, PluginRunContext, ResourceError, Service,
     ServiceLookupError,
 };
+use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
 use core_runtime_services::http_server::HttpServerService;
 
 #[path = "session_http.rs"]
@@ -95,6 +96,7 @@ impl Plugin for SessionPlugin {
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<HttpServerService>()
+            .optional::<EventScopesService>()
     }
 
     async fn apply(
@@ -135,6 +137,10 @@ impl Plugin for SessionPlugin {
             meta,
             Arc::new(CordisEventSink {
                 ctx: ctx.context().clone(),
+                scopes: ctx
+                    .get::<EventScopesService>()
+                    .ok()
+                    .and_then(|service| service.call(|service, _| service.0.clone()).ok()),
             }),
             config.clone(),
         );
@@ -168,6 +174,7 @@ impl Plugin for SessionPlugin {
 /// 把 `Session` 的生命周期事件转发到 Cordis 事件总线；订阅方失败只记 warn，不外溢到会话层。
 struct CordisEventSink {
     ctx: Context,
+    scopes: Option<Arc<dyn EventScopeRegistry>>,
 }
 
 impl CordisEventSink {
@@ -184,6 +191,23 @@ impl CordisEventSink {
 }
 
 impl SessionEventSink for CordisEventSink {
+    fn bind_scope(
+        &self,
+        session: &str,
+        workspace: &std::path::Path,
+        generation: u64,
+    ) -> Result<(), String> {
+        if let Some(scopes) = &self.scopes {
+            // 把业务实际工作目录交给宿主，SSE 不负责反查会话和建立 Namespace。
+            scopes.bind_session(session, &workspace.to_string_lossy(), generation)?;
+        }
+        Ok(())
+    }
+    fn release_scope(&self, session: &str, generation: u64) {
+        if let Some(scopes) = &self.scopes {
+            scopes.release_session(session, generation);
+        }
+    }
     fn created(&self, payload: SessionCreatedPayload) {
         self.emit::<SessionCreatedEvent>(payload);
     }

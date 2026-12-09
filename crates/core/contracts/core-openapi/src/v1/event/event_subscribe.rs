@@ -12,7 +12,9 @@ pub const EVENT_SUBSCRIBE: Contract = Contract {
     path: "/event",
     tags: &["event"],
     summary: "Stream instance events",
-    description: None,
+    description: Some(
+        "Streams durable public events for exactly one of workspace or its directory alias; both normalize to the same workspace view. Last-Event-ID overrides cursor.",
+    ),
     auth: Auth {
         kind: "scope",
         scope: Some("sessions:read"),

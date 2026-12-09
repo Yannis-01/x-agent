@@ -64,6 +64,9 @@ impl LoopEngine {
                     ctx.input.run_id.clone(),
                     ctx.current_turn.summary.turn_id.clone(),
                     model,
+                    // 领域事件继续使用上游身份，公开出口继承本轮 Scope 和失败取消令牌。
+                    ctx.public_event_scope.clone(),
+                    ctx.input.cancellation.clone(),
                 );
                 request_model(ctx, api.as_ref(), sessions, &mut parts).await
             })
@@ -161,6 +164,13 @@ async fn request_model(
             log_model_chunk(chunk_sequence, &chunk);
         }
         parts.on_chunk(&chunk);
+        // 公开增量落盘失败会触发取消；必须在消费下一片和提交最终回复前停止。
+        if ctx.is_cancelled() {
+            return Err((
+                LoopErrorReason::Cancelled,
+                "model stream cancelled before publication completed".into(),
+            ));
+        }
         match chunk {
             Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);

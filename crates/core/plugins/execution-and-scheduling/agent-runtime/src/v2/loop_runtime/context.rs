@@ -22,6 +22,9 @@ pub(super) struct CurrentTurn {
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
+    pub(super) session_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    pub(super) public_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    turn_event_scope: Option<super::public_events::ScopeLease>,
     /// 本次 Run 的固定输入：五级身份、prompt、共享实例上下文及独立取消令牌。
     pub(super) input: LoopInput,
     /// 正在累积的终态报告；outcome、用量、错误和续推记录都汇总于此。
@@ -65,6 +68,9 @@ impl LoopContext {
             ..Default::default()
         };
         Self {
+            session_event_scope: None,
+            public_event_scope: None,
+            turn_event_scope: None,
             input,
             report,
             limits,
@@ -217,6 +223,14 @@ impl LoopContext {
         };
         if let Some(last) = self.report.continuation_history.last_mut() {
             last.started_next_turn = true;
+        }
+        if let Some(session) = &self.session_event_scope {
+            let turn = session.turn(
+                self.current_turn.summary.turn_id.to_string(),
+                self.input.run_id.to_string(),
+            );
+            self.public_event_scope = Some(turn.agent(self.input.agent_instance_id.to_string()));
+            self.turn_event_scope = Some(super::public_events::ScopeLease(turn));
         }
     }
     pub(super) fn record_error(

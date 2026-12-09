@@ -49,7 +49,11 @@ async fn event_http_routes_follow_the_plugin_lifetime() {
         // No bus is installed: reaching the handler returns unavailable, not missing route.
         assert_eq!(
             app.clone().oneshot(request()).await.unwrap().status(),
-            StatusCode::SERVICE_UNAVAILABLE
+            if path.ends_with("/global/event") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_REQUEST
+            }
         );
     }
     adapter.dispose().await.unwrap();

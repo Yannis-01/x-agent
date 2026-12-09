@@ -136,6 +136,8 @@ pub struct ServerState {
         Option<Arc<context_management_contracts::context::service::ContextAttachmentsService>>,
     pub(crate) reapprovals: crate::approval::renewal::ReapprovalQueue,
     pub(crate) transients: crate::events::TransientHub,
+    // 执行入口直接拿宿主作用域目录，避免通过 SSE 服务反查业务归属。
+    pub(crate) event_scopes: Option<Arc<core_runtime_services::event_scopes::EventScopesService>>,
     sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
@@ -213,6 +215,7 @@ impl ServerState {
             context_attachments: None,
             reapprovals: Default::default(),
             transients: Default::default(),
+            event_scopes: None,
             sse_event_bus: None,
             model_credentials: None,
             admission_provider: None,
