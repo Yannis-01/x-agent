@@ -10,6 +10,15 @@
 [ "dependencies"."core-bootstrap" ]
 "path" = "../../crates/core/bootstrap"
 
+[ "dependencies"."core-openapi" ]
+"path" = "../../crates/core/contracts/core-openapi"
+"optional" = true
+
+[[ "bin" ]]
+"name" = "export-openapi"
+"path" = "src/bin/export-openapi.rs"
+"required-features" = ["openapi-export"]
+
 [ "dependencies"."testcontainers" ]
 "version" = "=0.28.0"
 "default-features" = false
@@ -256,6 +265,7 @@
 "features" = ["fs", "process"]
 
 [ "features" ]
+"openapi-export" = ["dep:core-openapi"]
 "container-tests" = ["core-bootstrap/container-tests", "dep:testcontainers"]
 
 [ "dev-dependencies"."updates-and-operations-contracts" ]
