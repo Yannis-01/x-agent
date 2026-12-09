@@ -189,3 +189,6 @@
 
 [ "dependencies"."sdk-integration-contracts" ]
 "workspace" = true
+
+[ "dependencies"."model-providers-contracts" ]
+"workspace" = true

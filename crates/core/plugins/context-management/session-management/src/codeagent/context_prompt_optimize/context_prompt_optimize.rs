@@ -2,7 +2,7 @@
 //!
 //! 流程顺序即设计稿顺序（`sr.prompt-optimize.optimize-input`）：空输入报错 → 斜杠前缀分离
 //! （纯命令原样返回）→ 分档限长 → 引用提取 → 组装提示词 → 小模型调用（模型目录的
-//! `ModelRole::Small`，默认超时 120s）→ 缺失引用拼回尾部 → 长度终判（超限带更严格的约束
+//! `ModelRole::Small`，默认超时 30s，关闭模型思考）→ 缺失引用拼回尾部 → 长度终判（超限带更严格的约束
 //! 重试一次，仍超限则不截断、回传原输入）。
 //!
 //! 关键口径：
@@ -12,14 +12,16 @@
 //! - 引用恢复（AR-PO-02）只追加、不重写，绝不丢弃用户粘贴内容或文件引用；
 //! - 超限（AR-PO-04）不截断：第一次超限时带着上一版的长度与更严格的约束重试一次，重试仍超限
 //!   才报错，`original` 回传原输入供调用方回退；模型调用失败（网络、超时、空响应）不重试；
+//! - 改写调用关闭模型思考（经 `RequestOverrides` 的调用作用域传入 `thinking: disabled`）：改写只要
+//!   一段直出的短文本，思考只会占用输出预算与 `timeoutMs`。开关只覆盖这一次调用，不改变会话里
+//!   其他模型调用的思考设置；模型协议不支持思考开关时由模型运行时忽略该控制项；
 //! - 纯旁路（AR-PO-05）：本组件不依赖 `SessionService`，不写会话状态与历史；优化结果由调用方
 //!   作为新一轮用户消息追加（不破坏前缀缓存）。
 //!
 //! # 配置
 //!
-//! 时限与长度上限来自 `settings.promptOptimizer`（[`super::config`]；时限默认 120000 ms，比设计稿的
-//! 30000 ms 长：Small 角色未配置时回落到主模型，800～3000 token 的改写在 30 s 内经常完不成）：
-//! 插件的 Cordis 适配器在
+//! 时限与长度上限来自 `settings.promptOptimizer`（[`super::config`]；时限默认 30000 ms）：插件的
+//! Cordis 适配器在
 //! 配置服务在场时挂上 [`OptimizeSettings`] 读取器，每次优化按层读取（后者覆盖前者）；读取器缺席
 //! 时用 [`PromptOptimizerConfig::default`] 或 [`ContextPromptOptimize::with_config`] 的静态配置。
 //! `enabled` 只读取、不检查其值（AR-PO-06），仅在 `prompt_optimize_started` 里作为属性输出。
@@ -55,7 +57,9 @@ use core_contracts::{
     ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
 use model_access_contracts::ModelSelectionCatalog;
+use model_access_contracts::inference::ThinkingConfig;
 use model_access_contracts::services::LlmRuntime;
+use model_providers_contracts::model_defaults::RequestOverrides;
 use model_selection_contracts::services::ModelSelector;
 
 use super::LOG_TARGET;
@@ -431,9 +435,15 @@ impl ContextPromptOptimize {
             remaining_tokens,
             remaining_cost_micros: 0,
         };
+        // 改写只要一段直出的短文本：关掉思考，把输出预算与 `timeoutMs` 都留给正文。开关只在
+        // 这次调用的作用域内生效，不改变会话里其他模型调用的思考设置。
+        let overrides = RequestOverrides {
+            thinking: Some(ThinkingConfig::Disabled),
+            ..RequestOverrides::default()
+        };
         let reply = tokio::time::timeout(
             config.timeout(),
-            provider.complete(request, self.call_context(config)),
+            overrides.scope(provider.complete(request, self.call_context(config))),
         )
         .await;
         let action = match reply {
@@ -800,7 +810,11 @@ fn build_user_prompt(
         .replace("{cwd}", available)
         .replace("{recent_conversation}", recent)
         .replace("{max_output_chars}", &max_output_chars.to_string())
-        .replacen("</output_constraints>", &format!("{constraints}</output_constraints>"), 1)
+        .replacen(
+            "</output_constraints>",
+            &format!("{constraints}</output_constraints>"),
+            1,
+        )
 }
 
 /// 把优化结果里缺失的引用追加到尾部（AR-PO-02）：`{optimized}\n\n{missing refs}`。

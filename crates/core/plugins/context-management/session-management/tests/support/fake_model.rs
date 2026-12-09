@@ -15,12 +15,14 @@ use core_contracts::{
     TextToolCall, TurnId,
 };
 use futures_util::{StreamExt, stream};
+use model_access_contracts::inference::ThinkingConfig;
 use model_access_contracts::services::{
     AdapterHandle, AdapterRegistration, BoundModelRoute, BoundRouteBackend, LlmRuntime,
     ModelBackend, ModelProviderService, ModelRuntimeBackend, ScopedAdapterHandle,
 };
 use model_access_contracts::{ModelSelectionBackend, SessionModelChoice};
 use model_access_contracts::{ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError};
+use model_providers_contracts::model_defaults::RequestOverrides;
 use model_selection_contracts::services::ModelSelector;
 
 use crate::support::model_ref;
@@ -37,6 +39,8 @@ pub struct RecordedModelCall {
     pub max_attempts: Option<NonZeroU32>,
     pub deadline: Instant,
     pub received_at: Instant,
+    /// 调用发生时生效的思考开关：`Some(false)` 表示调用方要求关闭思考，`None` 表示没有要求。
+    pub thinking: Option<bool>,
 }
 
 /// 所有假模型共用的调用记录。
@@ -95,6 +99,9 @@ impl ModelAdapter for FakeModel {
             max_attempts: context.model_max_attempts(),
             deadline: context.deadline,
             received_at: Instant::now(),
+            thinking: RequestOverrides::current()
+                .thinking
+                .map(|thinking| thinking != ThinkingConfig::Disabled),
         });
         match self.reply {
             Reply::Text(text) => finished(Ok(text_reply(ModelAction::Final(text.into())))),

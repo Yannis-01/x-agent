@@ -20,8 +20,8 @@
 //! - **配置**：`settings.promptOptimizer`（`enabled` / `timeoutMs` / `maxOutputChars`）经配置服务
 //!   下发：`ConfigSchemaRegistry` 注册字段，`SettingsProvider` 每次优化时读取工作区视图，层顺序
 //!   `User → Additional → Project → Local → Flag`（后者覆盖前者）；缺失/类型不符/读取失败一律回退
-//!   默认值，不阻断优化。`timeoutMs` 默认 120000（设计稿为 30000，原因见
-//!   [`config::DEFAULT_TIMEOUT_MS`]）。`enabled` 只读取、不检查其值（AR-PO-06）。
+//!   默认值，不阻断优化。`enabled` 只读取、不检查其值（AR-PO-06）。
+//! - **模型调用**：改写调用在 `RequestOverrides` 的调用作用域里关闭模型思考，只影响这一次调用。
 //! - **遥测**：本仓当前的埋点实现是 **tracing 结构化事件**，事件名与设计稿的
 //!   `prompt_optimize_*` 一致；observability.emit 服务接线后同一份属性改走 emit，事件名不变。
 //!

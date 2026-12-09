@@ -1660,6 +1660,7 @@ dependencies = [
  "http-body-util",
  "identity-and-credentials-contracts",
  "model-access-contracts",
+ "model-providers-contracts",
  "model-selection-contracts",
  "model-selection-storage",
  "permission-contracts",

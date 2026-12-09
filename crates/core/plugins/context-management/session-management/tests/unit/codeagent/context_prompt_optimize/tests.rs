@@ -524,7 +524,7 @@ fn config_fields_fall_back_to_defaults() {
     );
     assert_eq!(
         PromptOptimizerConfig::default().timeout(),
-        Duration::from_millis(120_000)
+        Duration::from_millis(30_000)
     );
 }
 
@@ -729,7 +729,7 @@ fn settings_fields_are_registered_under_the_plugin_owner() {
     assert_eq!(defaults[0].and_then(|value| value.as_bool()), Some(true));
     assert_eq!(
         defaults[1].map(ToString::to_string).as_deref(),
-        Some("120000")
+        Some("30000")
     );
     assert_eq!(
         defaults[2].map(ToString::to_string).as_deref(),
@@ -1051,8 +1051,23 @@ async fn a_second_oversize_is_reported_without_a_third_call() {
 }
 
 #[test]
-fn the_default_timeout_covers_a_main_model_fallback() {
-    assert_eq!(PromptOptimizerConfig::default().timeout_ms, 120_000);
+fn the_default_timeout_is_the_design_value() {
+    assert_eq!(PromptOptimizerConfig::default().timeout_ms, 30_000);
+}
+
+#[tokio::test]
+async fn the_rewrite_asks_the_model_not_to_think() {
+    let (api, log) = small_model(Reply::Text("Clearer rewrite."));
+
+    api.optimize_prompt("fix the login flow", None, None)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        recorded_calls(&log)[0].thinking,
+        Some(false),
+        "改写调用要求模型关闭思考"
+    );
 }
 
 /// 会话不存在（读不到 cwd）时退回注入值，并记 debug 日志，不中断生成。

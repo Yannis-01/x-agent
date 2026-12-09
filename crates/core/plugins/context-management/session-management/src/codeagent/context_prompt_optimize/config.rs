@@ -36,10 +36,7 @@ pub const SETTINGS_OWNER: &str = "context-prompt-optimize";
 pub const SETTINGS_KEY: &str = "promptOptimizer";
 
 /// `timeoutMs` 的默认值：单次小模型调用的时限。
-///
-/// 设计稿写的是 30000；Small 角色未单独配置时回落到主模型，800～3000 token 的改写在 30 s 内
-/// 经常完不成，联调中稳定报 `model call failed: Timeout`，因此默认值放宽到 120000。
-pub const DEFAULT_TIMEOUT_MS: u64 = 120_000_u64;
+pub const DEFAULT_TIMEOUT_MS: u64 = 30_000_u64;
 
 /// `maxOutputChars` 的默认值：最终结果的字符上限。
 pub const DEFAULT_MAX_OUTPUT_CHARS: usize = 3_000_usize;
@@ -65,8 +62,7 @@ pub struct PromptOptimizerConfig {
 }
 
 impl Default for PromptOptimizerConfig {
-    /// 设计稿默认对象 `{timeoutMs:30000, maxOutputChars:3000, telemetryEnabled:true}`，其中
-    /// `timeoutMs` 取 [`DEFAULT_TIMEOUT_MS`]（见该常量的说明）；
+    /// 设计稿默认对象 `{timeoutMs:30000, maxOutputChars:3000, telemetryEnabled:true}`；
     /// `telemetryEnabled` 属于遥测开关，本组件按 AR-PO-07 无条件记结构化事件，不建字段。
     fn default() -> Self {
         Self {
