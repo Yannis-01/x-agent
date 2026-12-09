@@ -15,10 +15,15 @@
 //! 当前占用取计量服务的统一入口 `get_token`：工具清单来自工具域的 `ToolCatalogService`，它
 //! 缺席时按空清单估算，当前占用不含工具定义。
 //!
-//! TODO(session-statusline): `cost`（成本统计）与 `addedDirs`（额外工作目录）没有任何服务
-//! 提供，简报只能保留请求体的值；`vimMode` 只有 TUI 知道。
+//! 尚未接入的部分（`TODO(session-statusline)`），每项都写明「缺什么」和「补上什么就能做」：
 //!
-//! 命令执行见 [`SessionStatusline::execute`] 的 TODO。
+//! | 缺的部分 | 现在的表现 | 没做的原因 | 解除条件 |
+//! |---|---|---|---|
+//! | 执行状态栏命令 | [`SessionStatusline::execute`] 固定返回失败 | 仓库里没有 `statusLine` 配置项，拿不到要执行的命令；运行用户配置的命令之前，还必须像 hooks 一样先确认「工作区受信任」且「没有停用全部 hooks」，这两个判断目前没有面向本组件的入口 | 配置域加上 `statusLine` 配置项，hook 域提供信任与停用判断；之后经 `ShellExecutorService` 执行命令 |
+//! | `cost`（本会话花费） | 保留请求体的值 | 没有任何服务统计会话花费 | 有服务提供会话花费统计 |
+//! | `addedDirs`（额外工作目录） | 保留请求体的值 | 没有任何服务提供会话的额外工作目录 | 有服务提供会话的额外工作目录 |
+//!
+//! `vimMode` 不是缺口：它只有 TUI 知道，按设计取请求体的值。
 
 use context_management_contracts::context::context_token_meter::{
     ContextWindowLimits, NormalizedTokenUsage,
@@ -208,10 +213,13 @@ impl SessionStatusline {
 
     /// 用状态简报执行状态栏命令。
     ///
-    /// TODO(session-statusline): 设置里没有 `statusLine` 配置键，也没有面向本组件的工作区信任
-    /// 与「停用全部 hooks」门控：既无法确定要执行的命令，也不应在没有门控的情况下运行用户
-    /// 命令。补上配置键与门控之后，这里按命令经 `ShellExecutorService` 执行，把标准输出与
-    /// 退出码写进响应。
+    /// TODO(session-statusline): 现在固定返回失败，不执行任何命令。缺两样东西：
+    /// 1. 要执行的命令——仓库里没有 `statusLine` 配置项，无从取得；
+    /// 2. 执行前的安全判断——运行用户配置的命令之前，要像 hooks 一样先确认工作区受信任、
+    ///    且没有设置「停用全部 hooks」，这两个判断目前没有面向本组件的入口。
+    ///
+    /// 两者补齐后，这里用简报渲染命令并经 `ShellExecutorService` 执行，把标准输出与退出码
+    /// 写进响应。
     pub fn execute(&self, _brief: StatusLineRequest) -> StatusLineResponse {
         StatusLineResponse {
             output: None,

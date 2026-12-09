@@ -10,3 +10,15 @@
 - [x] 1.8 Implement session-statusline：v2 端点、简报组装与请求体回退、未配置命令时的响应与阻塞点 TODO
 - [x] 1.9 Write tests for bootstrap：挂载三个组件后的真实回环 HTTP 黑盒（Test Design T18～T20）
 - [x] 1.10 Implement bootstrap 装配并完成验证：挂载顺序按 D9；fmt、check、test、clippy 全部通过
+
+## 2. 评审反馈：删除端点位置、未打开会话的写入与定期清理
+
+- [x] 2.1 Write tests for `DELETE` 端点回归会话插件：挂载与不挂载归档插件时的端点归属与删除结果（Test Design T24）
+- [x] 2.2 Implement `DELETE` 端点回归会话插件：`session_http.rs` 注册端点并在请求时解析归档服务，删除 `session_archive_http.rs`，恢复各测试的路由计数
+- [x] 2.3 Write tests for session-meta 离线写入：未登记会话的写入与删除、普通写入仍要求活跃登记、正在关闭时拒绝、并发写入按转录顺序叠加（T28、T29）
+- [x] 2.4 Implement session-meta 离线写入：`SessionMetaApi` 新增带默认实现的离线写入方法，`SessionMeta` 实现不经门闩的提交链路
+- [x] 2.5 Write tests for 未打开会话的标签、归档与改名（标签与归档插件的装配用例、标题插件用例、黑盒重启场景 T30）
+- [x] 2.6 Implement 标签、归档与用户命名走离线写入；移除「未在本进程打开的会话无法归档」的 TODO
+- [x] 2.7 Write tests for 定期清理：默认关闭、配置为 0 关闭、正整数开启、配置变更在下一个周期生效、插件停止后停止（T31～T33）与 `cleanupPeriodDays` 取值规则
+- [x] 2.8 Implement 定期清理：声明并读取 `cleanupPeriodDays`，归档插件启动属于本运行代次的清理任务
+- [x] 2.9 更新 openspec 设计、规格与任务并通过 strict 校验；在独立的构建目录里完成 fmt、check、test、clippy 与 rustdoc 验证

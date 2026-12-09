@@ -9,9 +9,10 @@
 //! 与 `ToolCatalogService` 缺席时对应的简报字段保留请求体的值，`HttpServerService` 缺席时不
 //! 注册端点。
 //!
-//! TODO(session-statusline): 尚未发布类型化 Service 槽——按仓库约定 Service 槽声明在契约层
-//! （`context-management-contracts` / CodeAgentContracts）。契约补齐后由本插件 `provide` 导出
-//! 简报句柄，进程内调用方即可不经 HTTP 取得状态简报。
+//! TODO(session-statusline): 进程内的其他插件暂时只能经 HTTP 取状态简报。原因是本插件没有
+//! 发布类型化的 Service 槽：按仓库约定，Service 槽要声明在契约层
+//! （`context-management-contracts` / CodeAgentContracts），而契约层还没有状态栏的槽。契约补上
+//! 之后，本插件在 `apply` 里 `provide` 简报句柄即可，不影响现有端点。
 
 use std::convert::Infallible;
 use std::sync::Arc;

@@ -2,7 +2,7 @@
 
 ## Context
 
-状态：`session-archive` 是全部方法报「未实现」的桩；`tag` 没有归属插件，`session.update` 对 `tag`、`time` 一律按字段不支持拒绝；`core-openapi::v2::session::SESSION_STATUSLINE` 已定义但无路由。依据是会话管理设计稿 `sr.session-archive.archive-and-filter`（AR-SA-01）、`sr.session-archive.delete-and-cleanup`（AR-SA-02～05）、`PATCH /session/:sessionID`（`tag`、`time.archived`）与 TUI 的 `/tags` 设计（校验常量）。阅读顺序：D1～D9 看行为口径，文件结构表看改动位置，Test Design 看测试期望值。
+状态：`session-archive` 是全部方法报「未实现」的桩；`tag` 没有归属插件，`session.update` 对 `tag`、`time` 一律按字段不支持拒绝；`core-openapi::v2::session::SESSION_STATUSLINE` 已定义但无路由。依据是会话管理设计稿 `sr.session-archive.archive-and-filter`（AR-SA-01）、`sr.session-archive.delete-and-cleanup`（AR-SA-02～05）、`PATCH /session/:sessionID`（`tag`、`time.archived`）与 TUI 的 `/tags` 设计（校验常量）。阅读顺序：D1～D11 看行为口径，文件结构表看改动位置，Test Design 看测试期望值。
 
 ### 横切约定
 
@@ -28,7 +28,7 @@ routed_skills: []
 
 目标：标签有唯一归属且非法值在写入前被拒绝；归档与取消归档可用，列表默认过滤归档会话；删除按设计稿顺序编排并返回删除报告；`session.update` 的 `tag` 与 `time.archived` 有写入路径；`session.statusline` 有路由并从其他插件取数；三个组件在 bootstrap 中挂载。
 
-边界：不改 wire DTO 与 `core-openapi`；不改 session-meta 的活跃会话门闩；不执行状态栏命令；不启用过期清理的定时触发；不实现删除的代次仲裁与超时强制推进；`metadata`、`permission` 字段仍按不支持拒绝。
+边界：不改 wire DTO 与 `core-openapi`；不改 session-meta 对普通写入的活跃会话门闩（离线写入是新增的显式入口，见 D10）；不执行状态栏命令；不实现删除的代次仲裁与超时强制推进；`metadata`、`permission` 字段仍按不支持拒绝。
 
 ## Decisions
 
@@ -42,6 +42,7 @@ routed_skills: []
 | C/src/service/session-meta-tag/{mod,service}.rs（新） | `SessionMetaTagService` 槽 | D1 | 1.2 |
 | C/src/session/mod.rs、C/src/session/service/mod.rs | 导出标签契约 | D1 | 1.2 |
 | C/src/session/session-meta-title/api.rs | `wait_pending_title` 默认方法 | D5 | 1.6 |
+| C/src/session/session-meta/api.rs | 离线写入的默认方法 `set_session_meta_detached` / `delete_session_meta_key_detached` | D10 | 2.2 |
 | S/src/codeagent/session_meta_tag/{mod,session_meta_tag}.rs（新） | 校验、读写、归档通道、门控 | D1～D3 | 1.1、1.2 |
 | S/src/plugin/codeagent/session_meta_tag.rs（新） | Cordis 适配与 waterfall 挂载 | D3 | 1.2 |
 | S/src/codeagent/mod.rs、S/src/plugin/codeagent/mod.rs | 登记三个组件 | — | 1.2、1.6、1.8 |
@@ -49,15 +50,17 @@ routed_skills: []
 | S/src/codeagent/session/queries.rs | 常量改引契约；`time.archived` 取值 | D4 | 1.6 |
 | S/src/plugin/codeagent/session_view.rs、SC/src/api/session.rs | 投影 `time.archived` | D4 | 1.6 |
 | S/src/codeagent/session_archive/{mod,session_archive}.rs | 归档、删除编排、过期清理 | D4～D6 | 1.5、1.6 |
-| S/src/plugin/codeagent/{session_archive,session_archive_http}.rs | 服务发布与 `DELETE` 端点 | D6 | 1.5、1.6 |
-| S/src/plugin/codeagent/session_http.rs | 撤掉 `DELETE` 注册 | D6 | 1.6 |
-| S/src/codeagent/session_meta_title/session_meta_title.rs | 等待在途标题生成 | D5 | 1.6 |
+| S/src/codeagent/session_archive/cleanup.rs（新） | 清理配置 `cleanupPeriodDays` 的声明与读取、定期触发 | D11 | 2.4 |
+| S/src/plugin/codeagent/session_archive.rs | 服务发布与清理任务 | D6、D11 | 1.5、1.6、2.4 |
+| S/src/plugin/codeagent/session_http.rs | `DELETE` 端点留在会话插件，经归档服务编排 | D6 | 2.1 |
+| S/src/codeagent/session_meta/session_meta/{mod,read,write}.rs、session_gate.rs | 离线写入的提交链路与 `is_registered` | D10 | 2.2 |
+| S/src/codeagent/session_meta_title/session_meta_title.rs | 等待在途标题生成；用户命名走离线写入 | D5、D10 | 1.6、2.3 |
 | S/src/codeagent/session_statusline/{mod,session_statusline}.rs（新） | 状态简报组装 | D7、D8 | 1.7、1.8 |
 | S/src/plugin/codeagent/{session_statusline,session_statusline_http}.rs（新） | v2 端点 | D8 | 1.8 |
 | SC/src/api/session_update.rs、SC/src/plugin.rs | `tag` 与 `time.archived` 分发 | D2 | 1.3、1.4 |
 | SC/tests/plugin.rs | 分发用例 | Test Design T8～T12 | 1.3、1.4 |
 | B/src/service/runtime_plugins.rs | 挂载三个组件 | D9 | 1.10 |
-| B/tests/session_archive_http.rs（新） | 真实回环 HTTP 黑盒 | Test Design T18～T20 | 1.9、1.10 |
+| B/tests/session_archive_http.rs（新） | 真实回环 HTTP 黑盒 | Test Design T18～T20、T30 | 1.9、1.10、2.5 |
 
 ### D1. 标签的唯一归属与校验
 
@@ -106,11 +109,30 @@ routed_skills: []
 
 `DeleteReport.generation` 恒为 `0`、`unfinished_resources` 恒为空：会话代次没有查询接口，删除同步等到会话关闭完成，没有「超时后仍未收尾」的资源。这两项依赖目标态的代次仲裁与超时强制推进，标 `TODO(session-archive)`。
 
-`DELETE /api/v{1,2}/session/{session_id}` 改由 `session-archive` 注册：`session` 插件依赖归档服务会形成循环依赖，所以由归档组件在依赖 `SessionService` 的前提下注册端点。行为与现状一致：成功返回 `true`，重复删除或会话不存在返回 404，ID 形状非法返回 400。
+`DELETE /api/v{1,2}/session/{session_id}` 仍由 `session` 插件注册（会话端点不拆到别的插件）。删除前的编排属于 `session-archive`，而它反过来依赖 `SessionService`，会话插件不能把它声明成依赖，所以在请求时用根访问视图解析：归档服务在场时经 `delete_session` 删除（等待在途的标题生成），不在场时直接调用 `SessionService::delete_session`。两个路径的对外行为一致：成功返回 `true`，重复删除或会话不存在返回 404，ID 形状非法返回 400。
 
-`cleanup_expired_sessions(older_than)` 列出全部会话（含归档），删除 `time.updated` 早于截止时刻的会话，返回清理数量与失败数量。它不被定时调用：设置里没有 `cleanupPeriodDays` 配置键，默认 30 天的自动删除在补上配置键之前不应生效，标 `TODO(session-archive)`。
+`cleanup_expired_sessions(older_than)` 列出全部会话（含归档），删除 `time.updated` 早于截止时刻的会话，返回清理数量与失败数量。定期触发见 D11。
 
-未在本进程打开的会话无法归档或改标签：session-meta 只给活跃会话发写入许可，而为了写一个标签去打开会话会触发恢复链（状态恢复事件、SessionStart hooks、工作目录切换），副作用与归档无关。标 `TODO(session-meta-tag)`。
+### D10. 未在本进程打开的会话也可以改标签、归档与改名
+
+标签、归档与用户命名面向列表里的全部会话，其中包括服务重启后尚未加载的会话和已经关闭的会话；为了写一个标签去打开会话会触发恢复链（状态恢复事件、SessionStart hooks、工作目录切换），副作用与写入无关。所以 session-meta 增加离线写入，普通写入的活跃会话门闩保持不变：
+
+- `SessionMetaApi` 新增带默认实现的 `set_session_meta_detached` 与 `delete_session_meta_key_detached`，默认实现等同于普通写入；`SessionMeta` 覆盖为离线写入。普通 `set` / `remove` 仍只许活跃会话（关闭后返回 `NotActive`），依赖这一点的调用方不受影响。
+- 准入：会话已登记且未在关闭时与普通写入完全相同（持有本代次的许可）；已登记但正在关闭时返回 `NotActive`，不追加事实；未登记时继续，不经门闩。
+- 提交链路与普通写入一致：对齐投影 → `change.pre` → 追加 `MetadataChanged`。区别在提交之后：按转录重建整份投影并只写 projection-cache，不在内存里保留该会话的投影，结束时回收会话锁槽位。
+- 一致性：重建总是在会话写锁内进行，并发的离线写入无论谁先落表，行都与转录一致；本次修订已不是最新时不重复发 `session/updated`。追加事实之后会话若在本进程被打开，交给普通路径按代次重建；转录里已找不到本次修订（会话被删除）时不落表。
+- 删除安全：会话在本进程被删除后，转录层的删除屏障拒绝后续追加，离线写入不会让已删除的会话重新出现。调用方先确认会话存在（归档组件的 `ensure_exists`，`session.update` 的会话查询）。
+
+`session-meta-tag` 的全部写入走离线入口；`session-meta-title` 的用户命名（`TitleSource::User`）走离线入口，自动生成仍走普通写入（它只发生在活跃会话的轮次里）。
+
+### D11. 定期清理默认关闭，由配置显式开启
+
+清理默认关闭，没有兜底的默认天数：只有配置里显式给出 `cleanupPeriodDays`（正整数，单位为天）才启用，删除修改时间早于 N 天的会话。没有配置这一项、配置为 `0`、负数或非整数都按关闭处理。
+
+- 配置声明：归档插件在 `ConfigSchemaRegistry` 在场时声明整数类型的 `cleanupPeriodDays`（拥有者 `session-archive`，取值范围 0～36500）。注册表缺席或注册失败只记日志，不阻止插件激活。
+- 读取：`cleanupPeriodDays` 是全局配置，清理也面向全部会话，所以经 `SettingsProvider` 按当前进程目录绑定读取，不绑定某个会话的工作区。配置服务缺席或读不出来时按关闭处理。读取入口是 `CleanupPeriodSource` 端口，生产实现是 `SettingsProvider` 的薄包装。
+- 触发：归档插件在 `apply` 里启动属于本运行代次的任务，启动时先清理一次，之后每天一次；每次触发都重新读取配置，所以修改配置（包括改回 `0`）最迟在下一个周期生效。插件停止时任务随代次取消。错过的周期不补跑。
+- 测试注入：插件配置 `SessionArchiveConfig::cleanup_interval` 可缩短周期，为零时取默认值（一天）。
 
 ### D7. 状态简报的数据来源
 
@@ -134,11 +156,11 @@ routed_skills: []
 
 插件注册 `POST /api/v2/session/{session_id}/statusline`，路径、入参与响应取自 `core-openapi::v2::session::SESSION_STATUSLINE` 的定义。请求体按 `StatusLineRequest` 解析。
 
-命令不执行：设置里没有 `statusLine` 配置键，也没有面向本组件的工作区信任与「停用全部 hooks」门控，无法确定要执行的命令，也不应在没有门控的情况下运行用户命令。响应按契约返回 `{"succeeded": false}`，`output` 与 `command` 省略。标 `TODO(session-statusline)`。组装好的简报由 `SessionStatusline::brief` 对进程内调用方开放。
+命令不执行，原因是缺两样东西：一是要执行的命令——仓库里没有 `statusLine` 配置项；二是执行前的安全判断——运行用户配置的命令之前，要像 hooks 一样确认工作区受信任且没有停用全部 hooks，这两个判断目前没有面向本组件的入口。因此在没有配置与门控的情况下不运行任何用户命令，响应按契约返回 `{"succeeded": false}`，`output` 与 `command` 省略。解除条件：配置域加上 `statusLine` 配置项并提供上述两个判断，之后经 `ShellExecutorService` 执行命令。标 `TODO(session-statusline)`。组装好的简报由 `SessionStatusline::brief` 对进程内调用方开放。
 
 ### D9. 装配顺序
 
-`mount_context` 在标题组件之后依次挂载 `session-meta-tag` 与 `session-archive`：前者只依赖 session-meta，后者依赖会话服务与标签服务，并把标题服务与 HTTP 服务声明为可选依赖。`session-statusline` 依赖会话服务，把权限模式查询服务与计量服务声明为可选依赖；Cordis 只在 `apply` 时解析一次可选依赖，所以它必须在权限插件与计量服务发布之后挂载，位置放在 `mount_context_llm_services` 之后。
+`mount_context` 在标题组件之后依次挂载 `session-meta-tag` 与 `session-archive`：前者只依赖 session-meta，后者依赖会话服务与标签服务，并把标题服务、`ConfigSchemaRegistry` 与 `SettingsProvider` 声明为可选依赖。`session-statusline` 依赖会话服务，把权限模式查询服务与计量服务声明为可选依赖；Cordis 只在 `apply` 时解析一次可选依赖，所以它必须在权限插件与计量服务发布之后挂载，位置放在 `mount_context_llm_services` 之后。
 
 ## Test Design
 
@@ -169,10 +191,16 @@ routed_skills: []
 | T21 | 等待标题生成 | 无在途生成；在途生成在 100 ms 后释放；在途生成一直持有且 `timeout = 50 ms` | 立即返回（耗时 < 200 ms）；释放后返回（耗时 ≥ 80 ms）；约 50 ms 后返回（耗时 ≥ 40 ms） |
 | T22 | 归档服务错误 | 形状非法的 ID、不存在的 ID 调 `archive_session` 与 `delete_session` | 依次为 `InvalidSessionId`、`NotFound` |
 | T23 | 删除报告 | 删除已存在的会话后再删一次 | `transcript_removed == true`、`generation == 0`、`unfinished_resources` 为空；再删为 `NotFound` |
-| T24 | 端点归属 | 挂载会话插件与归档插件 | 会话插件只注册列出、查询、消息各两个版本；`DELETE` 的 v1 与 v2 由归档插件注册 |
+| T24 | 端点归属 | 分别在挂载与不挂载归档插件时启动 | 会话插件注册列出、查询、消息、删除各两个版本；归档插件不注册端点；不挂载归档插件时 `DELETE` 同样删除成功 |
 | T25 | 状态栏路由 | 挂载状态栏组件 | 只注册 `POST /api/v2/session/{session_id}/statusline`，v1 没有 |
 | T26 | 状态栏错误 | 不存在的会话、形状非法的 ID | 404、400 |
 | T27 | 简报取数 | 标题为 `T` 的会话，权限查询假件返回 `plan`，选模假件解析到 `main`，用量假件给出最近用量 `input 100 / output 20 / cache_read 30`、当前占用 `150`、窗口 `1000`，请求体 `{"vimMode":"NORMAL","model":"client-model"}` | `session_name == Some("T")`、`permission_mode == Some("plan")`、`model == Some("main")`、`vim_mode == Some("NORMAL")`；`context_window` 的 `total_input_tokens 130`、`total_output_tokens 20`、`context_window_size 1000`、`current_usage 150`、`used_percentage 15`、`remaining_percentage 85`；`exceeds200k_tokens == Some(false)`；`cost`、`added_dirs` 为 `None` |
 | T27b | 简报没有来源 | 没有选模、计量与权限来源，请求体 `{"model":"client-model","permissionMode":"default"}` | `model`、`permission_mode` 保持请求体的值，`context_window`、`exceeds200k_tokens` 为 `None` |
 | T27c | 简报的阈值与零窗口 | 最近用量 `input 200000 / output 1`，窗口 `0` | `exceeds200k_tokens == Some(true)`；`used_percentage`、`remaining_percentage` 为 `None` |
 | T27d | 状态栏请求体 | `{"colour":"red"}` | 400：契约不接受未知字段 |
+| T28 | 离线写入 | 只登记转录、不登记活跃会话，调 `set_detached` | 事实进入转录，投影行落表；新的 `SessionMeta` 实例读到新值；内存里没有该会话的投影，锁槽位已回收；对外发布一次 `session/updated` |
+| T29 | 普通写入仍然要求活跃登记 | 同上，调普通 `set`；对正在关闭的会话调 `set_detached` | 都返回 `NotActive`，不追加事实 |
+| T30 | 黑盒：重启后的会话 | 第一个进程创建会话并停止；第二个进程对它 `PATCH {"title","tag"}`、归档、`DELETE` | 200 且响应带新的标题与标签；默认列表不再包含它；`DELETE` 为 200，之后 `GET` 为 404 |
+| T31 | 清理默认关闭 | 配置里没有 `cleanupPeriodDays`；配置为 `0` | 等过多个周期后过期会话仍然存在 |
+| T32 | 配置开启清理 | `cleanupPeriodDays = 1`，一个会话的修改时间很早，另一个刚刚修改 | 第一个会话在首次触发时被删除，第二个保留；注册表收到拥有者为 `session-archive` 的整数声明 |
+| T33 | 配置变更与停止 | 清理过程中把配置改为 `0` 再改回 `1`；停止归档插件 | 改为 `0` 后过期会话保留，改回 `1` 后下一个周期被删除；插件停止后不再清理 |
