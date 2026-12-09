@@ -29,17 +29,24 @@ const HUNK_CONTEXT_LINES: usize = 3;
 /// 一次编辑的逐行 diff：增删行数与 hunk 列表。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Changes {
+    /// 新增行数。
     pub insertions: u32,
+    /// 删除行数。
     pub deletions: u32,
+    /// 逐 hunk 的 diff 明细。
     pub hunks: Vec<Hunk>,
 }
 
 /// 一个 diff hunk。
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hunk {
+    /// 旧文件起始行号（1 起）。
     pub old_start: u32,
+    /// 旧文件覆盖行数。
     pub old_lines: u32,
+    /// 新文件起始行号（1 起）。
     pub new_start: u32,
+    /// 新文件覆盖行数。
     pub new_lines: u32,
     /// 带 `" "` / `"-"` / `"+"` 前缀的行。
     pub lines: Vec<String>,

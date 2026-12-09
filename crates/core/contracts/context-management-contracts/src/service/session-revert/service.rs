@@ -5,6 +5,7 @@ use cordis_rs::Service;
 
 /// session-revert 的 Cordis 服务句柄。
 pub struct SessionRevertService {
+    /// 回退业务接口。
     pub api: Box<dyn SessionRevertApi>,
 }
 

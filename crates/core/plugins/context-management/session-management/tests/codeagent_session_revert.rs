@@ -19,8 +19,11 @@ use agent_runtime_contracts::execution_and_scheduling::{
     RunAgentReceipt, RunAgentRequest, RuntimeLifecycle, ShutdownMode, SubmissionId,
     SubmissionReport, VisibilityStatus,
 };
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    AgentRuntimeApi, AgentRuntimeService, LoopStage, LoopStageEvent, LoopStageNotification,
+    AgentRuntimeApi, AgentRuntimeService, LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::codeagent::session_revert::{
@@ -1457,12 +1460,17 @@ async fn turn_end_stage_records_a_checkpoint_for_the_last_message() {
 
     // 非 TurnEnd 阶段不触发检查点。
     context
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: sid.clone(),
-            run_id: "run-1".into(),
-            turn_id: Some(TurnId::from("turn-1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(EventEnvelope::new(
+            "stage-turn-start",
+            "agent-runtime/loop.stage",
+            "2026-12-09T00:00:00.000Z",
+            LoopStageNotification {
+                session_id: sid.clone(),
+                run_id: "run-1".into(),
+                turn_id: Some(TurnId::from("turn-1")),
+                stage: LoopStage::TurnStart,
+            },
+        ))
         .unwrap();
     settle().await;
     assert!(
@@ -1471,12 +1479,17 @@ async fn turn_end_stage_records_a_checkpoint_for_the_last_message() {
     );
 
     context
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: sid.clone(),
-            run_id: "run-1".into(),
-            turn_id: Some(TurnId::from("turn-1")),
-            stage: LoopStage::TurnEnd,
-        })
+        .emit::<LoopStageEvent>(EventEnvelope::new(
+            "stage-turn-end",
+            "agent-runtime/loop.stage",
+            "2026-12-09T00:00:00.000Z",
+            LoopStageNotification {
+                session_id: sid.clone(),
+                run_id: "run-1".into(),
+                turn_id: Some(TurnId::from("turn-1")),
+                stage: LoopStage::TurnEnd,
+            },
+        ))
         .unwrap();
     wait_until(|| !history.checkpoint_calls().is_empty()).await;
 

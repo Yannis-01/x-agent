@@ -58,16 +58,23 @@ const TOOL_USE_COLUMN: (&str, &str) = ("tool_use_id", "TEXT");
 /// 一行待写入的文件变更。
 #[derive(Clone, Copy, Debug)]
 pub struct NewChange<'a> {
+    /// 会话 ID。
     pub session_id: &'a str,
+    /// 编辑所挂载的消息 ID。
     pub message_id: &'a str,
+    /// 消息在转录里的 UUID。
     pub uuid: &'a str,
     /// 编辑所在消息在会话视图里的下标；定位不到时为 [`MISSING_MESSAGE_INDEX`]。
     pub message_index: i64,
+    /// 被编辑文件路径。
     pub file_path: &'a Path,
+    /// 备份文件名（`{hash}@v{n}`）。
     pub backup_file_name: &'a str,
+    /// 该文件在第几次备份（从 1 起）。
     pub version: u32,
     /// 逐行 diff 的 JSON（`{insertions, deletions, hunks}`）。
     pub changes: &'a str,
+    /// 记录创建时刻（RFC 3339）。
     pub created_at: &'a str,
     /// 工具调用 ID：两条事件来源按 `(session_id, tool_use_id)` 去重。
     pub tool_use_id: &'a str,
@@ -76,25 +83,38 @@ pub struct NewChange<'a> {
 /// 一条已落库的文件变更。
 #[derive(Clone, Debug)]
 pub struct StoredChange {
+    /// 自增主键。
     pub id: i64,
+    /// 会话 ID。
     pub session_id: String,
+    /// 编辑所挂载的消息 ID。
     pub message_id: String,
+    /// 消息 UUID。
     pub uuid: String,
+    /// 消息在会话视图里的下标。
     pub message_index: i64,
+    /// 被编辑文件路径。
     pub file_path: PathBuf,
+    /// 备份文件名。
     pub backup_file_name: String,
+    /// 备份版本。
     pub version: u32,
+    /// 逐行 diff 的 JSON。
     pub changes: String,
+    /// 记录创建时刻。
     pub created_at: String,
     /// 工具调用 ID（`Edit`/`Write` 必有值）。
     pub tool_use_id: String,
+    /// 该变更是否已被回退。
     pub reverted: bool,
 }
 
 /// 一条读取记录：文件路径与最近读取时刻（epoch 毫秒）。
 #[derive(Clone, Debug)]
 pub struct ReadEntry {
+    /// 文件路径。
     pub file_path: PathBuf,
+    /// 最近读取时刻（epoch 毫秒）。
     pub last_read_at: u64,
 }
 

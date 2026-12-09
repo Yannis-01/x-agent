@@ -133,9 +133,13 @@ fn env_truthy(name: &str) -> bool {
 /// `tool_name` / `tool_use_id` / `tool_input` 一一对应。
 #[derive(Clone, Debug)]
 pub struct ToolCompletion {
+    /// 工具执行所属会话。
     pub session_id: String,
+    /// 工具名（`Edit` / `Write`）。
     pub tool_name: String,
+    /// 工具调用 ID，用于两条事件来源去重。
     pub tool_use_id: String,
+    /// 工具参数（`file_path`、`old_string`、`new_string` 或 `content`）。
     pub tool_input: serde_json::Value,
 }
 

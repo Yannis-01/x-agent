@@ -46,12 +46,12 @@ use codeagent_plugin_session_management::plugin::codeagent::context_prompt::Cont
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_optimize::ContextPromptOptimizePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_prompt_suggestion::ContextPromptSuggestionPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_recap::ContextRecapPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBackupPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session::{
     SessionDirectoryLookup, SessionPlugin,
 };
 use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
-use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBackupPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;

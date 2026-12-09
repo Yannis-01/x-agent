@@ -18,6 +18,7 @@ use crate::codeagent::session_history::SessionHistory;
 /// `session-history` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SessionHistoryPluginError {
+    /// Cordis 资源登记失败。
     #[error("session-history resource registration failed")]
     Resource(#[from] ResourceError),
 }

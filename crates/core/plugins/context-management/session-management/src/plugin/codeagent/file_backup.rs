@@ -48,12 +48,16 @@ const LOG_TARGET: &str = "codeagent_file_backup";
 /// `file-backup` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum FileBackupPluginError {
+    /// Cordis 资源登记失败。
     #[error("file-backup resource registration failed")]
     Resource(#[from] ResourceError),
+    /// 依赖的会话历史服务不可用。
     #[error("file-backup dependency unavailable")]
     Dependency(#[from] cordis_plugin_sdk::ServiceLookupError),
+    /// 向 session-history 注册 file 变更服务失败。
     #[error("file-backup backup service registration failed")]
     Registration(String),
+    /// HTTP 端点注册失败。
     #[error("file-backup http registration failed")]
     Http(#[from] io::Error),
     /// 数据库打不开：不携带路径（本机绝对路径不进日志/错误串）。

@@ -20,8 +20,11 @@ use std::io;
 use std::sync::Arc;
 
 use agent_plugin_http::{ApiError, ApiErrorCode, HttpRegistrar, Json, Method, Path, StatusCode};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    AgentRuntimeService, LoopStage, LoopStageEvent,
+    AgentRuntimeService, LoopStage, LoopStageNotification,
 };
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::session_revert::{
@@ -58,10 +61,13 @@ const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 /// `session-revert` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SessionRevertPluginError {
+    /// Cordis 资源登记失败。
     #[error("session-revert resource registration failed")]
     Resource(#[from] ResourceError),
+    /// 依赖服务不可用。
     #[error("session-revert dependency unavailable")]
     Dependency(#[from] cordis_plugin_sdk::ServiceLookupError),
+    /// HTTP 端点注册失败。
     #[error("session-revert http endpoint registration failed")]
     Http(#[from] io::Error),
 }
@@ -120,22 +126,25 @@ impl Plugin for SessionRevertPlugin {
 
         // engine Stop hook：TurnEnd 时对会话最后一条消息落检查点。
         let turn_end = Arc::clone(&revert);
-        ctx.on(Listener::<LoopStageEvent>::new(move |_ctx, notification| {
-            let turn_end = Arc::clone(&turn_end);
-            async move {
-                if notification.stage == LoopStage::TurnEnd {
-                    let step_id = notification
-                        .turn_id
-                        .as_ref()
-                        .map(|turn_id| turn_id.to_string());
-                    // 失败已在业务侧按 warn 降级，监听器恒成功，不把 engine 带崩。
-                    turn_end
-                        .on_turn_end(&notification.session_id, step_id)
-                        .await;
+        ctx.on(Listener::<LoopStageEvent>::new(
+            move |_ctx, notification: EventEnvelope<LoopStageNotification>| {
+                let turn_end = Arc::clone(&turn_end);
+                async move {
+                    if notification.properties.stage == LoopStage::TurnEnd {
+                        let step_id = notification
+                            .properties
+                            .turn_id
+                            .as_ref()
+                            .map(|turn_id| turn_id.to_string());
+                        // 失败已在业务侧按 warn 降级，监听器恒成功，不把 engine 带崩。
+                        turn_end
+                            .on_turn_end(&notification.properties.session_id, step_id)
+                            .await;
+                    }
+                    Ok(())
                 }
-                Ok(())
-            }
-        })
+            },
+        )
         .options(ListenerOptions::global()))?;
 
         // compact 门控：压缩期间为非用户检查点让路（防读到半替换的消息数组）。
