@@ -7,8 +7,7 @@ use context_management_contracts::{SnapshotCapture, SnapshotCaptureRequest, Snap
 use std::{fs::File, future::pending, io, sync::Arc};
 use tokio::sync::watch;
 
-#[derive(Clone)]
-pub(crate) struct ShutdownSignal(pub(super) watch::Receiver<bool>);
+pub(crate) use core_runtime_services::http_server::ShutdownSignal;
 
 /// 外部宿主撤回服务 Future 时，也要通知已接收的连接与后台任务退出。
 pub(super) struct StopOnDrop(pub(super) watch::Sender<bool>);
@@ -20,8 +19,8 @@ impl Drop for StopOnDrop {
 }
 
 pub(crate) async fn wait_for_shutdown(signal: Option<ShutdownSignal>) {
-    if let Some(ShutdownSignal(mut receiver)) = signal {
-        let _ = receiver.wait_for(|stopped| *stopped).await;
+    if let Some(signal) = signal {
+        signal.cancelled().await;
     } else {
         pending::<()>().await;
     }

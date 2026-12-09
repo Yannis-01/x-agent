@@ -191,6 +191,7 @@ fn run_to_with_intent(
         operation.set_running(false, None)?;
     }
     if stopping && managed {
+        // PANIC-SAFETY: managed is true only when the verified manager was constructed.
         manager.expect("registered manager").apply(
             Action::Stop,
             None,

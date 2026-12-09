@@ -971,7 +971,6 @@ dependencies = [
  "cmdline-host",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
- "cordis-rs",
  "core-contracts",
  "core-plugin-catalog",
  "core-runtime-services",

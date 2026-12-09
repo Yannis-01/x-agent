@@ -136,6 +136,7 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
                 "stop the running instance before registering this data directory",
             ));
         }
+        // PANIC-SAFETY: Install acquires the lifecycle operation above.
         let operation = lifecycle
             .as_mut()
             .expect("installation holds the lifecycle lock");
@@ -147,6 +148,7 @@ pub(super) fn run(action: Action, mut args: impl Iterator<Item = OsString>) -> i
                 ));
             }
             (Some(expected), _) => expected,
+            // PANIC-SAFETY: DEFAULT_BIND is a static socket address literal.
             (None, requested) => requested
                 .unwrap_or_else(|| super::DEFAULT_BIND.parse().expect("valid default address")),
         };

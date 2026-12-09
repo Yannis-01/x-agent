@@ -919,7 +919,9 @@ pub(crate) async fn dispatch(
 ) -> io::Result<u8> {
     let args: Vec<_> = args.into_iter().collect();
     if args.first().is_some_and(|arg| arg == "host") {
-        return host_command::run(&args[1..]);
+        return tokio::task::spawn_blocking(move || host_command::run(&args[1..]))
+            .await
+            .map_err(io::Error::other)?;
     }
     if let Some(code) = prepare_update_task(&args) {
         return Ok(code);

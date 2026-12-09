@@ -16,14 +16,15 @@ fn request() -> HeadlessRequest {
     }
 }
 
+/// UT: Session fields and execution options retain independent ownership.
 #[test]
-fn headless_options_use_session_and_run_fields() {
+fn ut_headless_options_use_session_and_run_fields() {
     let request = request();
     let session = session_params(&request);
     assert_eq!(session.agent.as_deref(), Some("reviewer"));
     assert_eq!(session.model.as_deref(), Some("acme/llm-x"));
     assert_eq!(session.permission_mode, Some(PermissionMode::Plan));
-    // 权限模式同时写进随 session/created 转交的请求参数，键名与 HTTP 请求体一致。
+    // The HTTP request and session event use the same permissionMode key.
     assert_eq!(
         session.params.get("permissionMode"),
         Some(&serde_json::json!("plan"))
@@ -41,23 +42,49 @@ fn headless_options_use_session_and_run_fields() {
     assert!(options.extras.is_empty());
 }
 
-/// 一次性的 CLI 运行按非交互式声明，随运行请求交给运行时。
+/// UT: One-shot execution cannot answer interactive prompts.
 #[test]
-fn headless_submission_is_declared_non_interactive() {
+fn ut_headless_submission_is_declared_non_interactive() {
     let submission = submission(&request(), "session".into());
     assert_eq!(submission.interactive, Some(false));
     assert_eq!(submission.session_id.as_str(), "session");
     assert_eq!(submission.prompt.text, "hello");
 }
 
-/// SDV for a print request without a permission mode.
-/// # Brief
-/// No permissionMode is forwarded with the session creation parameters.
+/// UT: An absent permission mode does not introduce an override parameter.
 #[test]
-fn headless_without_permission_mode_forwards_no_parameter() {
+fn ut_headless_without_permission_mode_forwards_no_parameter() {
     let session = session_params(&HeadlessRequest {
         permission_mode: None,
         ..request()
     });
     assert!(session.params.is_empty());
+}
+
+/// UT: Missing identities and temporarily unavailable execution stay distinguishable.
+#[test]
+fn ut_agent_errors_preserve_transport_categories() {
+    for error in [
+        AgentError::NotFound,
+        AgentError::SessionNotFound,
+        AgentError::UnknownId,
+    ] {
+        assert_eq!(agent_error(error).kind(), io::ErrorKind::NotFound);
+    }
+    assert_eq!(
+        agent_error(AgentError::RuntimeClosed).kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(
+        agent_error(AgentError::QueueFull).kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(
+        agent_error(AgentError::InvalidInput).kind(),
+        io::ErrorKind::InvalidInput
+    );
+    assert_eq!(
+        agent_error(AgentError::AgentOptionsConflict).kind(),
+        io::ErrorKind::AlreadyExists
+    );
 }

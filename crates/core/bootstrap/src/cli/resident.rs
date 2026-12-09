@@ -147,6 +147,9 @@ pub(super) fn reply_to(
             Err(error) => return Err(error),
         }
     } else {
+        if !authenticated_ready(&record.grant) {
+            return Ok(false);
+        }
         use sha2::{Digest, Sha256};
         #[derive(serde::Serialize)]
         struct Reply<'a> {
@@ -168,3 +171,43 @@ pub(super) fn reply_to(
     }
     Ok(true)
 }
+
+fn authenticated_ready(grant: &Grant) -> bool {
+    use std::io::Read;
+    let timeout = Duration::from_millis(250);
+    let Ok(mut socket) = std::net::TcpStream::connect_timeout(&grant.address, timeout) else {
+        return false;
+    };
+    let mut ready = || -> io::Result<bool> {
+        socket.set_read_timeout(Some(timeout))?;
+        socket.set_write_timeout(Some(timeout))?;
+        let request = zeroize::Zeroizing::new(format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            super::shared_headless::PATH,
+            grant.address,
+            grant.token,
+        ));
+        socket.write_all(request.as_bytes())?;
+        let deadline = std::time::Instant::now() + timeout;
+        let mut status = [0; 128];
+        let mut length = 0;
+        while length < status.len() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                return Ok(false);
+            }
+            socket.set_read_timeout(Some(remaining))?;
+            socket.read_exact(&mut status[length..length + 1])?;
+            length += 1;
+            if status[length - 1] == b'\n' {
+                return Ok(status[..length].starts_with(b"HTTP/1.1 204 "));
+            }
+        }
+        Ok(false)
+    };
+    ready().unwrap_or(false)
+}
+
+#[cfg(test)]
+#[path = "../../tests/unit/cli/resident/tests.rs"]
+mod tests;

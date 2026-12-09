@@ -14,8 +14,8 @@ use core_contracts::SessionId;
 use std::io;
 /// Submit and await a headless task without owning the host lifetime.
 pub async fn run_prompt(
-    runtime: &cordis_rs::ServiceRef<AgentRuntimeService>,
-    sessions: &cordis_rs::ServiceRef<SessionService>,
+    runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
+    sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
     request: &HeadlessRequest,
 ) -> io::Result<HeadlessOutcome> {
     let accepted = submit_prompt(runtime, sessions, request).await?;
@@ -24,16 +24,21 @@ pub async fn run_prompt(
 
 /// Return the authoritative acceptance receipt before waiting for execution.
 pub async fn submit_prompt(
-    runtime: &cordis_rs::ServiceRef<AgentRuntimeService>,
-    sessions: &cordis_rs::ServiceRef<SessionService>,
+    runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
+    sessions: &cordis_plugin_sdk::ServiceRef<SessionService>,
     request: &HeadlessRequest,
 ) -> io::Result<HeadlessAccepted> {
-    // 每次运行先经会话服务创建新会话，提示词之间互不影响；会话 ID 的生成规则归会话服务。
+    // Session identity and persistence belong to the session service.
     let session_params = session_params(request);
     let created = sessions
         .call_async(|service, _| async move { service.api.create_session(session_params).await })
         .await
-        .map_err(|_| io::Error::other("the session service is not available"))?
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the session service is not available",
+            )
+        })?
         .map_err(|error: SessionError| {
             io::Error::other(format!("the session could not be created: {error:?}"))
         })?;
@@ -42,8 +47,13 @@ pub async fn submit_prompt(
     let receipt = runtime
         .call_async(|service, _| async move { service.api.run_agent(submission).await })
         .await
-        .map_err(|_| io::Error::other("the agent runtime is not available"))?
-        .map_err(|error: AgentError| io::Error::other(error.to_string()))?;
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the agent runtime is not available",
+            )
+        })?
+        .map_err(agent_error)?;
     Ok(HeadlessAccepted {
         session_id: session.to_string(),
         submission_id: receipt.submission_id.to_string(),
@@ -52,7 +62,7 @@ pub async fn submit_prompt(
 
 /// Await an accepted task; dropping this wait does not cancel the submission.
 pub async fn wait_prompt(
-    runtime: &cordis_rs::ServiceRef<AgentRuntimeService>,
+    runtime: &cordis_plugin_sdk::ServiceRef<AgentRuntimeService>,
     accepted: HeadlessAccepted,
 ) -> io::Result<HeadlessOutcome> {
     let session = SessionId::from(accepted.session_id);
@@ -64,8 +74,13 @@ pub async fn wait_prompt(
                 .await
         })
         .await
-        .map_err(|_| io::Error::other("the agent runtime is not available"))?
-        .map_err(|error: AgentError| io::Error::other(error.to_string()))?;
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::NotConnected,
+                "the agent runtime is not available",
+            )
+        })?
+        .map_err(agent_error)?;
     Ok(match report.outcome {
         SubmissionOutcome::Executed(run) => match run.reply {
             Some(reply) if !reply.trim().is_empty() => HeadlessOutcome {
@@ -99,12 +114,13 @@ fn session_params(request: &HeadlessRequest) -> CreateSessionParams {
             .as_ref()
             .map(|(provider, model)| format!("{provider}/{model}")),
         permission_mode: request.permission_mode.map(permission_mode),
-        // 创建会话的请求参数会随 session/created 转交给各插件；权限模块从中读取初始权限模式。
+        // The permission plugin reads the initial mode from session/created parameters.
         params: request
             .permission_mode
             .map(|mode| {
                 [(
                     "permissionMode".to_owned(),
+                    // PANIC-SAFETY: PermissionMode serializes to a fieldless string variant.
                     serde_json::to_value(permission_mode(mode))
                         .expect("permission mode is a plain string"),
                 )]
@@ -127,9 +143,9 @@ fn permission_mode(mode: HeadlessPermissionMode) -> PermissionMode {
     }
 }
 
-/// 组装一次提交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
+/// Pass model, system prompt and tool policy through to the authoritative runtime.
 ///
-/// 一次性的 CLI 运行没有可实时答复的用户，因此按非交互式声明。
+/// A one-shot CLI invocation cannot answer interactive questions.
 fn submission(request: &HeadlessRequest, session: SessionId) -> RunAgentRequest {
     let options = agent_options(request, session.as_str());
     let mut submission =
@@ -163,6 +179,27 @@ fn failure(reason: &str) -> HeadlessOutcome {
         reply: None,
         failure: Some(reason.to_owned()),
     }
+}
+
+fn agent_error(error: AgentError) -> io::Error {
+    let kind = match error {
+        AgentError::NotFound
+        | AgentError::SessionNotFound
+        | AgentError::UnknownId
+        | AgentError::ReportExpired => io::ErrorKind::NotFound,
+        AgentError::Closing
+        | AgentError::ClosingDuringCreation
+        | AgentError::Disposed
+        | AgentError::RuntimeClosed
+        | AgentError::SessionUnavailable => io::ErrorKind::NotConnected,
+        AgentError::InstanceLimit | AgentError::QueueFull => io::ErrorKind::WouldBlock,
+        AgentError::InvalidInput => io::ErrorKind::InvalidInput,
+        AgentError::AgentOptionsConflict | AgentError::StaleInstance | AgentError::StaleReport => {
+            io::ErrorKind::AlreadyExists
+        }
+        _ => io::ErrorKind::Other,
+    };
+    io::Error::new(kind, error)
 }
 
 #[cfg(test)]

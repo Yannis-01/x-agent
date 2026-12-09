@@ -1,7 +1,8 @@
 use super::*;
 
+/// UT: Explicit endpoints cannot redirect credentials away from loopback.
 #[test]
-fn explicit_endpoint_accepts_only_a_concrete_loopback_origin() {
+fn ut_explicit_endpoint_accepts_only_a_concrete_loopback_origin() {
     assert_eq!(
         explicit_endpoint("http://127.0.0.1:8765").unwrap(),
         "127.0.0.1:8765".parse().unwrap()

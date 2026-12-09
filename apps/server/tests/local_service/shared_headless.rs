@@ -16,8 +16,9 @@ use tokio::{
 
 const PATH: &str = "/api/v2/host/headless";
 
+/// SDV: Disconnect preserves execution; stopping releases an active result waiter.
 #[tokio::test]
-async fn shared_submission_survives_waiter_disconnect_and_remains_queryable() {
+async fn sdv_shared_submission_survives_disconnect_and_stop_releases_active_waiter() {
     let directory = tempfile::tempdir().unwrap();
     let workspace = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(loopback()).await.unwrap();
@@ -67,8 +68,8 @@ async fn shared_submission_survives_waiter_disconnect_and_remains_queryable() {
     let headers = format!("Authorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\n");
     let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     loop {
-        let ready = get(address, &format!("{PATH}/absent/absent"), &headers).await;
-        if ready.starts_with("HTTP/1.1 409") {
+        let ready = get(address, PATH, &headers).await;
+        if ready.starts_with("HTTP/1.1 204") {
             break;
         }
         assert!(
@@ -77,6 +78,12 @@ async fn shared_submission_survives_waiter_disconnect_and_remains_queryable() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    assert!(get(address, PATH, "").await.starts_with("HTTP/1.1 401"));
+    assert!(
+        get(address, &format!("{PATH}/absent/absent"), &headers)
+            .await
+            .starts_with("HTTP/1.1 404")
+    );
     let first_events = subscribe(address).await;
     let mut second_events = subscribe(address).await;
     let body = json!({"execution_mode":"shared","prompt":"Say shared reply", "cwd":workspace.path(), "model":["fixture-provider","fixture"], "allowed_tools":[],"disallowed_tools":[],"replay_user_messages":false}).to_string();
@@ -158,6 +165,30 @@ async fn shared_submission_survives_waiter_disconnect_and_remains_queryable() {
             .await
             .starts_with("HTTP/1.1 200")
     );
+    // Keep a second execution blocked while its HTTP waiter observes shutdown.
+    let accepted = request(address, "POST", PATH, &headers, &body).await;
+    assert!(accepted.starts_with("HTTP/1.1 202"), "{accepted}");
+    let receipt: Value = serde_json::from_str(accepted.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let path = format!(
+        "{PATH}/{}/{}",
+        receipt["session_id"].as_str().unwrap(),
+        receipt["submission_id"].as_str().unwrap()
+    );
+    timeout(Duration::from_secs(10), observed.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut waiter = tokio::spawn({
+        let headers = headers.clone();
+        async move { get(address, &path, &headers).await }
+    });
+    assert!(
+        timeout(Duration::from_millis(150), &mut waiter)
+            .await
+            .is_err()
+    );
+    let mut partial_post = TcpStream::connect(address).await.unwrap();
+    partial_post.write_all(format!("POST {PATH} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nContent-Length: 64\r\n{headers}\r\n{{").as_bytes()).await.unwrap();
     let stopping = request(
         address,
         "POST",
@@ -167,6 +198,22 @@ async fn shared_submission_survives_waiter_disconnect_and_remains_queryable() {
     )
     .await;
     assert!(stopping.starts_with("HTTP/1.1 202"), "{stopping}");
+    let waiting = timeout(Duration::from_secs(3), waiter)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(waiting.starts_with("HTTP/1.1 503"), "{waiting}");
+    let mut partial_reply = String::new();
+    timeout(
+        Duration::from_secs(3),
+        partial_post.read_to_string(&mut partial_reply),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(partial_reply.starts_with("HTTP/1.1 503"), "{partial_reply}");
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    resume.notify_one();
     let control: Value =
         serde_json::from_slice(&std::fs::read(directory.path().join("host-control.json")).unwrap())
             .unwrap();
@@ -178,6 +225,33 @@ async fn shared_submission_survives_waiter_disconnect_and_remains_queryable() {
         .unwrap()
         .unwrap();
     model.abort();
+}
+
+/// SDV: A durable stop committed during initialization wins before storage opens.
+#[tokio::test]
+async fn sdv_startup_rechecks_durable_stop_after_an_earlier_read() {
+    let directory = tempfile::tempdir().unwrap();
+    let control = directory.path().join("host-control.json");
+    // Model the launcher's earlier check, before the user commits stop.
+    assert!(!control.exists());
+    std::fs::write(
+        &control,
+        br#"{"format_version":1,"revision":1,"desired_running":false,"endpoint":null}"#,
+    )
+    .unwrap();
+    let error = match LocalService::open(directory.path(), loopback(), TOKEN).await {
+        Ok(_) => panic!("the stopped host must not open storage"),
+        Err(error) => error,
+    };
+    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    assert!(!directory.path().join("db/codeagent.sqlite").exists());
+    // The failed startup released its owner lock.
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(directory.path().join("service.lock"))
+        .unwrap();
+    file.try_lock().unwrap();
 }
 
 async fn subscribe(address: std::net::SocketAddr) -> BufReader<TcpStream> {

@@ -1,5 +1,6 @@
 //! Exposes the same headless execution port through authenticated shared access.
 use crate::{HeadlessAccepted, HeadlessRequest};
+use agent_runtime_contracts::execution_and_scheduling::RuntimeLifecycle;
 use agent_runtime_contracts::services::AgentRuntimeService;
 use axum::{
     body::{Body, to_bytes},
@@ -8,8 +9,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use context_management_contracts::session::service::SessionService;
-use cordis_rs::{InjectSpec, Plugin, PluginRunContext};
-use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext};
+use core_runtime_services::http_server::{HttpServerService, RequestPrincipal, ShutdownSignal};
 use std::{convert::Infallible, io};
 
 /// Authenticated shared ingress for the headless execution adapter.
@@ -39,17 +40,52 @@ impl Plugin for SharedHeadlessPlugin {
         let registrar = http.registrar_for(&ctx)?;
         let context = ctx.context().clone();
         let cancellation = ctx.cancellation();
-        registrar.register(&ctx, agent_plugin_http::Method::POST, "/api/v2/host/headless",
-            move |principal: Option<Extension<RequestPrincipal>>, body: Body| {
+        registrar.register(
+            &ctx,
+            agent_plugin_http::Method::GET,
+            "/api/v2/host/headless",
+            move |principal: Option<Extension<RequestPrincipal>>,
+                  Extension(shutdown): Extension<ShutdownSignal>| {
                 let context = context.clone();
                 let cancellation = cancellation.clone();
                 async move {
-                    if principal.is_none() { return StatusCode::UNAUTHORIZED.into_response(); }
-                    if matches!(principal, Some(Extension(RequestPrincipal::Device { ref owner_id })) if owner_id != "local-user") {
-                        return StatusCode::FORBIDDEN.into_response();
+                    if let Err(status) = authorize(principal) {
+                        return status;
                     }
+                    if *shutdown.0.borrow() || cancellation.is_cancelled() {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    }
+                    let Ok(runtime) = context.get::<AgentRuntimeService>() else {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    };
+                    if context.get::<SessionService>().is_err() {
+                        return StatusCode::SERVICE_UNAVAILABLE;
+                    }
+                    match runtime
+                        .call(|service, _| service.api.lifecycle() == RuntimeLifecycle::Open)
+                    {
+                        Ok(true) => StatusCode::NO_CONTENT,
+                        _ => StatusCode::SERVICE_UNAVAILABLE,
+                    }
+                }
+            },
+        )?;
+        let context = ctx.context().clone();
+        let cancellation = ctx.cancellation();
+        registrar.register(&ctx, agent_plugin_http::Method::POST, "/api/v2/host/headless",
+            move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, body: Body| {
+                let context = context.clone();
+                let cancellation = cancellation.clone();
+                async move {
+                    if let Err(status) = authorize(principal) { return status.into_response(); }
                     if cancellation.is_cancelled() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
-                    let bytes = match to_bytes(body, 64 * 1024).await {
+                    let body = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        _ = cancellation.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        body = to_bytes(body, 64 * 1024) => body,
+                    };
+                    let bytes = match body {
                         Ok(bytes) => bytes,
                         Err(_) => return StatusCode::PAYLOAD_TOO_LARGE.into_response(),
                     };
@@ -62,6 +98,9 @@ impl Plugin for SharedHeadlessPlugin {
                         || !request.cwd.as_ref().is_some_and(|path| path.is_absolute() && path.is_dir()) {
                         return StatusCode::BAD_REQUEST.into_response();
                     }
+                    if *shutdown.0.borrow() || cancellation.is_cancelled() {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                     execute(&context, request).await
                 }
             })?;
@@ -69,23 +108,22 @@ impl Plugin for SharedHeadlessPlugin {
         let cancellation = ctx.cancellation();
         registrar.register(&ctx, agent_plugin_http::Method::GET,
             "/api/v2/host/headless/{session_id}/{submission_id}",
-            move |principal: Option<Extension<RequestPrincipal>>, axum::extract::Path((session_id, submission_id)): axum::extract::Path<(String, String)>| {
+            move |principal: Option<Extension<RequestPrincipal>>, Extension(shutdown): Extension<ShutdownSignal>, axum::extract::Path((session_id, submission_id)): axum::extract::Path<(String, String)>| {
                 let context = context.clone();
                 let cancellation = cancellation.clone();
                 async move {
-                    if principal.is_none() { return StatusCode::UNAUTHORIZED.into_response(); }
-                    if matches!(principal, Some(Extension(RequestPrincipal::Device { ref owner_id })) if owner_id != "local-user") {
-                        return StatusCode::FORBIDDEN.into_response();
-                    }
+                    if let Err(status) = authorize(principal) { return status.into_response(); }
                     if cancellation.is_cancelled() { return StatusCode::SERVICE_UNAVAILABLE.into_response(); }
                     let Ok(runtime) = context.get::<AgentRuntimeService>() else { return StatusCode::SERVICE_UNAVAILABLE.into_response(); };
                     let outcome = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                         _ = cancellation.cancelled() => return StatusCode::SERVICE_UNAVAILABLE.into_response(),
                         outcome = crate::runtime::wait_prompt(&runtime, HeadlessAccepted { session_id, submission_id }) => outcome,
                     };
                     match outcome {
                         Ok(outcome) => axum::Json(outcome).into_response(),
-                        Err(_) => StatusCode::CONFLICT.into_response(),
+                        Err(error) => error_status(&error).into_response(),
                     }
                 }
             })?;
@@ -93,7 +131,17 @@ impl Plugin for SharedHeadlessPlugin {
     }
 }
 
-async fn execute(context: &cordis_rs::Context, request: HeadlessRequest) -> Response {
+fn authorize(principal: Option<Extension<RequestPrincipal>>) -> Result<(), StatusCode> {
+    match principal {
+        None => Err(StatusCode::UNAUTHORIZED),
+        Some(Extension(RequestPrincipal::Device { owner_id })) if owner_id != "local-user" => {
+            Err(StatusCode::FORBIDDEN)
+        }
+        _ => Ok(()),
+    }
+}
+
+async fn execute(context: &Context, request: HeadlessRequest) -> Response {
     let (Ok(runtime), Ok(sessions)) = (
         context.get::<AgentRuntimeService>(),
         context.get::<SessionService>(),
@@ -102,6 +150,16 @@ async fn execute(context: &cordis_rs::Context, request: HeadlessRequest) -> Resp
     };
     match crate::runtime::submit_prompt(&runtime, &sessions, &request).await {
         Ok(accepted) => (StatusCode::ACCEPTED, axum::Json(accepted)).into_response(),
-        Err(_) => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+        Err(error) => error_status(&error).into_response(),
+    }
+}
+
+fn error_status(error: &io::Error) -> StatusCode {
+    match error.kind() {
+        io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+        io::ErrorKind::NotConnected | io::ErrorKind::WouldBlock => StatusCode::SERVICE_UNAVAILABLE,
+        io::ErrorKind::InvalidInput => StatusCode::BAD_REQUEST,
+        io::ErrorKind::AlreadyExists => StatusCode::CONFLICT,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
     }
 }

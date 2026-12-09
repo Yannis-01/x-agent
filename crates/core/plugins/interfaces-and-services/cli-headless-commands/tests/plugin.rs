@@ -243,8 +243,9 @@ async fn sdv_print_rejects_invalid_option_combinations() {
     }
 }
 
+/// SDV: Execution location follows explicit mode and endpoint choices.
 #[tokio::test]
-async fn shared_execution_is_explicit_or_implied_by_an_endpoint() {
+async fn sdv_shared_execution_is_explicit_or_implied_by_an_endpoint() {
     for args in [
         vec!["-p", "hi", "--execution-mode", "shared"],
         vec!["-p", "hi", "--sdk-url", "http://127.0.0.1:8765"],

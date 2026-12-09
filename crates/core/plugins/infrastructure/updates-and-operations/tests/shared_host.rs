@@ -1,8 +1,9 @@
 use codeagent_plugin_updates_and_operations::shared_host::{HostOperation, status};
 use std::{fs, io, time::Duration};
 
+/// SDV: Inspection must preserve an absent state root.
 #[test]
-fn inspecting_an_absent_host_does_not_create_state() {
+fn sdv_inspecting_an_absent_host_does_not_create_state() {
     let root = tempfile::tempdir().unwrap();
     let absent = root.path().join("absent");
     let state = status(&absent).unwrap();
@@ -11,8 +12,9 @@ fn inspecting_an_absent_host_does_not_create_state() {
     assert!(!absent.exists());
 }
 
+/// SDV: A persistent stop cannot be cleared by automatic discovery.
 #[test]
-fn stop_survives_reopen_and_only_explicit_start_clears_it() {
+fn sdv_stop_survives_reopen_and_only_explicit_start_clears_it() {
     let root = tempfile::tempdir().unwrap();
     let revision = {
         let mut operation = HostOperation::acquire(root.path(), Duration::ZERO).unwrap();
@@ -32,8 +34,9 @@ fn stop_survives_reopen_and_only_explicit_start_clears_it() {
     operation.require_running().unwrap();
 }
 
+/// SDV: Competing coordinators cannot overlap their control changes.
 #[test]
-fn operation_lock_serializes_competing_launchers() {
+fn sdv_operation_lock_serializes_competing_launchers() {
     let root = tempfile::tempdir().unwrap();
     let owner = HostOperation::acquire(root.path(), Duration::ZERO).unwrap();
     assert!(
@@ -43,8 +46,9 @@ fn operation_lock_serializes_competing_launchers() {
     assert!(HostOperation::acquire(root.path(), Duration::ZERO).is_ok());
 }
 
+/// SDV: Reconnection preserves the original browser origin.
 #[test]
-fn endpoint_is_stable_and_cannot_move_during_a_reconnect() {
+fn sdv_endpoint_is_stable_and_cannot_move_during_a_reconnect() {
     let root = tempfile::tempdir().unwrap();
     let address = "127.0.0.1:12345".parse().unwrap();
     {
@@ -61,8 +65,9 @@ fn endpoint_is_stable_and_cannot_move_during_a_reconnect() {
     );
 }
 
+/// SDV: A draining owner can coexist with a committed stop intent.
 #[test]
-fn live_owner_is_distinct_from_durable_running_intent() {
+fn sdv_live_owner_is_distinct_from_durable_running_intent() {
     let root = tempfile::tempdir().unwrap();
     let owner = fs::OpenOptions::new()
         .read(true)
@@ -80,8 +85,9 @@ fn live_owner_is_distinct_from_durable_running_intent() {
     assert!(!status(root.path()).unwrap().running);
 }
 
+/// SDV: Corrupt and unsupported control records cannot authorize startup.
 #[test]
-fn damaged_or_future_control_records_fail_closed() {
+fn sdv_damaged_or_future_control_records_fail_closed() {
     let root = tempfile::tempdir().unwrap();
     for content in [
         "{",

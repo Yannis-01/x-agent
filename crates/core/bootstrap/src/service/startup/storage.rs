@@ -45,6 +45,17 @@ impl StartupStorage {
         backup_status: BackupStatus,
     ) -> io::Result<Self> {
         let instance_lock = lock_data_dir(data_dir)?;
+        // Stop may commit while an unmanaged launcher is still initializing.
+        // Read after the owner lock without taking the lifecycle lock in reverse order.
+        if !codeagent_plugin_updates_and_operations::shared_host::status(data_dir)?
+            .control
+            .desired_running
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "shared host explicitly stopped; use host start",
+            ));
+        }
         let status_file = StatusFile::new(data_dir);
         let db_dir = data_dir.join("db");
         let database_path = db_dir.join("codeagent.sqlite");

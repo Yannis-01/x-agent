@@ -26,8 +26,9 @@ fn json(output: Output) -> serde_json::Value {
     serde_json::from_slice(&output.stdout).unwrap()
 }
 
+/// SDV: Management status and stop never create a host.
 #[test]
-fn status_is_read_only_and_stop_persists_without_starting_a_host() {
+fn sdv_status_is_read_only_and_stop_persists_without_starting_a_host() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("not-created");
     let status = json(command(&root, "status").output().unwrap());
@@ -57,8 +58,9 @@ fn status_is_read_only_and_stop_persists_without_starting_a_host() {
     );
 }
 
+/// SDV: A stale management revision cannot stop a newer host.
 #[test]
-fn explicit_start_reuses_the_endpoint_and_control_revision_rejects_stale_stop() {
+fn sdv_explicit_start_reuses_the_endpoint_and_control_revision_rejects_stale_stop() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("shared 目录");
     let cleanup = ResidentCleanup::new(&root);
@@ -98,8 +100,9 @@ fn explicit_start_reuses_the_endpoint_and_control_revision_rejects_stale_stop() 
     cleanup.stop();
 }
 
+/// SDV: Independent print never opens a stopped shared database.
 #[test]
-fn default_print_owns_private_state_even_when_shared_start_is_disabled() {
+fn sdv_default_print_owns_private_state_even_when_shared_start_is_disabled() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("shared");
     json(command(&root, "stop").output().unwrap());

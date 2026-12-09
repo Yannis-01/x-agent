@@ -10,6 +10,7 @@ use std::{io, net::SocketAddr, time::Duration};
 use zeroize::Zeroizing;
 
 pub(super) const PATH: &str = "/api/v2/host/headless";
+const WAIT_TIMEOUT: Duration = Duration::from_secs(1800);
 
 pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutcome> {
     let endpoint = request.sdk_url.take();
@@ -45,9 +46,14 @@ pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutc
     };
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build_http();
+    let bearer = Zeroizing::new(format!("Bearer {}", token.as_str()));
+    let mut authorization =
+        hyper::header::HeaderValue::from_str(&bearer).map_err(io::Error::other)?;
+    authorization.set_sensitive(true);
+    drop(token);
     let request = Request::post(format!("http://{address}{PATH}"))
         .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {}", token.as_str()))
+        .header("authorization", authorization.clone())
         .body(Full::new(Bytes::from(payload)))
         .map_err(io::Error::other)?;
     let response = tokio::time::timeout(Duration::from_secs(30), client.request(request))
@@ -90,15 +96,15 @@ pub(super) async fn run(mut request: HeadlessRequest) -> io::Result<HeadlessOutc
         "http://{address}{PATH}/{}/{}",
         accepted.session_id, accepted.submission_id
     ))
-    .header("authorization", format!("Bearer {}", token.as_str()))
+    .header("authorization", authorization)
     .body(Full::new(Bytes::new()))
     .map_err(io::Error::other)?;
-    let response = tokio::time::timeout(Duration::from_secs(1800), client.request(request))
+    let response = tokio::time::timeout(WAIT_TIMEOUT, client.request(request))
         .await
         .map_err(|_| {
             io::Error::new(
                 io::ErrorKind::TimedOut,
-                "shared headless wait expired; task ownership remains with the host",
+                format!("shared headless wait expired after 1800 seconds; task ownership remains with the host; query session {} submission {} before resubmitting", accepted.session_id, accepted.submission_id),
             )
         })?
         .map_err(|_| {
