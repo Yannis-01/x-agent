@@ -72,6 +72,11 @@ where
             controller.ctx.clone(),
             Arc::clone(&controller.instance_directory),
         )?;
+        // 任务终态通知同样落在本代次：订阅 task.notification，按会话把通知投进插队队列。
+        task_notification::register::<F>(
+            controller.ctx.clone(),
+            Arc::clone(&controller.instance_directory),
+        )?;
         Ok(controller)
     }
 

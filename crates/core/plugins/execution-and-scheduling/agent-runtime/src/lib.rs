@@ -6,5 +6,6 @@ pub mod v2;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use plugin::{Activation, AgentRuntimePlugin};
+pub use v2::SteerInput;
 pub use v2::loop_runtime::{DefaultLoopFactory, LOG_TARGET};
 pub use v2::runtime::{AgentHandle, AgentRuntime, AgentRuntimeController};

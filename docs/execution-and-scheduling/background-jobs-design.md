@@ -545,7 +545,7 @@ flowchart TD
 | 3 | 契约缺少 `task.removed` 事件，会话释放后界面无法得知记录已移除 | 同上；或确认界面只靠列表刷新收敛 |
 | 4 | 契约没有后台任务输出读取接口，TUI 只能按 `output_file` 直读文件，无法断线续读 | 是否按 DSH `job.follow` 形态新增 v2 internal 接口 |
 | 5 | `task.list` / `task.get` 目前只投影会话请求任务，接入后需合并注册表中属于该会话的任务 | TUI 的 gap 调用需同步 |
-| 6 | Agent 循环订阅 `task.notification` 后的入队与续跑规则（过滤、两时机、同批合并） | Agent 循环设计 |
+| 6 | Agent 循环订阅 `task.notification` 后的入队与续跑规则（过滤、两时机、同批合并） | 已实现插队注入与过滤（前台跳过、无实例丢弃），见[任务通知注入](agent-runtime/15-task-notification-injection.md)；同批合并与跨轮预算仍待定 |
 | 7 | 归纳类任务只广播开始、不发进度与结束通知，注册表需按生产方声明支持该变体 | 与 context-management 对齐 |
 
 ## 变更记录

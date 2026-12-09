@@ -6,6 +6,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
     AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
 };
+use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskNotificationProperties};
 use cordis_plugin_sdk::{Listener, Runtime};
 use core_contracts::SessionId;
 use futures_util::{StreamExt, stream};
@@ -1266,5 +1267,251 @@ async fn steer_input_is_injected_into_the_next_turn() {
         steer_report.outcome,
         SubmissionOutcome::Executed(_)
     ));
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 一条终态任务通知；`sessionID` 由调用方指定。
+fn task_notification(session: &str) -> TaskNotificationProperties {
+    TaskNotificationProperties {
+        session_id: session.into(),
+        task_id: "task_web".into(),
+        agent_type: Some("subagent".into()),
+        tool_use_id: Some("toolu_web".into()),
+        status: "completed".into(),
+        output_file: "C:/tmp/task_web.out".into(),
+        summary: "部署完成".into(),
+        usage: None,
+        foreground: None,
+        cancelled: None,
+    }
+}
+
+/// `task.notification` 在 Run 进行中到达：通知按会话投进插队队列，下一轮请求以它为最新的
+/// 用户消息，并同时写入会话转录。
+#[tokio::test]
+async fn task_notification_is_steered_into_the_next_turn() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("task-notification-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("task-notification-session", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first model request must start");
+    // 后台任务在第一轮模型请求进行中进入终态：没有调用方 waiting，通知只能靠插队进入下一轮。
+    context
+        .emit::<TaskNotification>(task_notification("task-notification-session"))
+        .expect("the notification must dispatch");
+    release.notify_one();
+
+    let report = runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(run) = &report.outcome else {
+        panic!("expected an executed run: {report:?}");
+    };
+    assert_eq!(run.outcome, LoopOutcome::Completed);
+    assert_eq!(run.turn_count, 2, "the tool call opens a second turn");
+    let requests = requests.lock().unwrap().clone();
+    let text = match &requests[1].last().unwrap().content {
+        model_access_contracts::inference::MessageContent::Text(text) => text.clone(),
+        other => panic!("the notification must be a text message: {other:?}"),
+    };
+    assert!(
+        text.starts_with("[task.notification] task task_web status=completed"),
+        "unexpected notification text: {text}"
+    );
+    assert!(text.contains("agent_type: subagent"));
+    assert!(text.contains("summary:\n部署完成"));
+    assert!(text.contains("output_file: C:/tmp/task_web.out"));
+    // 通知同时写入会话：消息标记为 mute，会话服务不广播 message/created。
+    let persisted = sessions
+        .appended()
+        .into_iter()
+        .find(|message| {
+            message.role == context_management_contracts::session::MessageRole::User
+                && matches!(
+                    message.content.as_slice(),
+                    [context_management_contracts::session::MessageBlock::Text(persisted)]
+                        if *persisted == text
+                )
+        })
+        .expect("the notification must be persisted");
+    assert!(
+        persisted.is_mute,
+        "the notification must be a bypass message"
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 会话没有在册实例时通知被丢弃：不为通知创建实例，也不留下任何状态。
+#[tokio::test]
+async fn task_notification_without_an_instance_is_dropped() {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    publish_context(&host, TestContext::default()).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    context
+        .emit::<TaskNotification>(task_notification("ghost-session"))
+        .expect("the notification must dispatch");
+    assert!(runtime.api.status(&"ghost-session".into()).is_err());
+    assert!(runtime.api.list().unwrap().is_empty());
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 前台任务的终态已经作为工具结果返回，通知不再注入第二轮请求。
+#[tokio::test]
+async fn foreground_task_notifications_are_not_steered() {
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(
+        &host,
+        gated_tool_model(
+            Arc::clone(&entered),
+            Arc::clone(&release),
+            Arc::clone(&requests),
+        ),
+    )
+    .await;
+    publish_turn_attachment_collection(&host).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("foreground-task-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("foreground-task-session", "hello"))
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+        .await
+        .expect("the first model request must start");
+    let mut properties = task_notification("foreground-task-session");
+    properties.foreground = Some(true);
+    context
+        .emit::<TaskNotification>(properties)
+        .expect("the notification must dispatch");
+    release.notify_one();
+
+    let report = runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    let SubmissionOutcome::Executed(run) = &report.outcome else {
+        panic!("expected an executed run: {report:?}");
+    };
+    assert_eq!(run.turn_count, 2, "the tool call opens a second turn");
+    let requests = requests.lock().unwrap().clone();
+    assert!(
+        !requests[1].iter().any(|message| matches!(
+            &message.content,
+            model_access_contracts::inference::MessageContent::Text(text)
+                if text.contains("[task.notification]")
+        )),
+        "a foreground notification must not be injected again"
+    );
+    runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 实例空闲时通知以新 Run 执行：这是“会话被后台任务唤醒”的路径，与插队同一个受理入口。
+#[tokio::test]
+async fn task_notification_wakes_an_idle_session() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let recording = Arc::clone(&requests);
+    let model = TestModel(move |_| {
+        let recording = Arc::clone(&recording);
+        Ok(prepared(move |call| {
+            recording.lock().unwrap().push(call.messages.clone());
+            stream::iter([final_answer()]).boxed()
+        }))
+    });
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    let context_api = TestContext::default();
+    publish_context(&host, context_api.clone()).await;
+    let sessions = publish_sessions(&host).await;
+    context_api.attach_sessions(&sessions);
+    publish_model(&host, model).await;
+    let context = host.context();
+    let _activation = context.plugin(AgentRuntimePlugin, None).await.unwrap();
+    let runtime = context.lease::<AgentRuntimeService>().unwrap();
+    let session = SessionId::from("idle-task-session");
+
+    let first = runtime
+        .api
+        .run_agent(request("idle-task-session", "hello"))
+        .await
+        .unwrap();
+    runtime
+        .api
+        .wait_submission(&session, &first.submission_id)
+        .await
+        .unwrap();
+    assert_eq!(requests.lock().unwrap().len(), 1);
+    // 实例此刻空闲：没有活动 Run 可插队，通知以新的 Run 执行。
+    context
+        .emit::<TaskNotification>(task_notification("idle-task-session"))
+        .expect("the notification must dispatch");
+    for _ in 0..200 {
+        if requests.lock().unwrap().len() >= 2 {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let requests = requests.lock().unwrap().clone();
+    assert_eq!(
+        requests.len(),
+        2,
+        "the notification must start a new run: {} requests",
+        requests.len()
+    );
+    let text = match &requests[1].last().unwrap().content {
+        model_access_contracts::inference::MessageContent::Text(text) => text.clone(),
+        other => panic!("the notification must be a text message: {other:?}"),
+    };
+    assert!(
+        text.starts_with("[task.notification] task task_web status=completed"),
+        "unexpected notification text: {text}"
+    );
+    // 等这次唤醒 Run 结束再关停，避免把在途 Run 当作退出失败。
+    for _ in 0..200 {
+        if runtime.api.status(&session).unwrap().agent_state.status == VisibilityStatus::Idle {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }

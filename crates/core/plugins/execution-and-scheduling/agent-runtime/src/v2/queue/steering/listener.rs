@@ -4,6 +4,7 @@
 //! 附件的序列化与会话写入由上下文插件的注入入口统一完成；这里只负责出队与类型标注，
 //! Loop 完全不感知插队语义。
 
+use super::SteerInput;
 use crate::v2::queue::AcceptedInput;
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::{
@@ -56,10 +57,26 @@ where
     if inputs.is_empty() {
         return;
     }
+    let taken = inputs.len();
+    let submission_ids: Vec<String> = inputs
+        .iter()
+        .map(|input| input.submission_id.to_string())
+        .collect();
     payload
         .attachments
         .extend(inputs.into_iter().map(|input| Attachment {
             r#type: AttachmentType::Steer,
-            content: Arc::new(input.prompt.text),
+            content: Arc::new(SteerInput {
+                text: input.prompt.text,
+                is_mute: input.is_mute,
+            }),
         }));
+    // 插队生效的证据：本轮装配确实取走了排队输入，它们会随附件写成会话里的用户消息。
+    tracing::debug!(
+        target: crate::LOG_TARGET,
+        session_id = %payload.session_id,
+        taken,
+        submission_ids = ?submission_ids,
+        "steer_input_injected"
+    );
 }

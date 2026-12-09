@@ -295,14 +295,36 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     pub(super) fn current_admission_error(&self) -> Option<AgentError> {
         self.state.lock().unwrap().ensure_accepting().err()
     }
-    /// 原子分配提交标识，并按调度语义预留活动位置或加入对应队列。
-    ///
-    /// 实例空闲时两种语义都以新 Run 执行：`Steer` 只有在实例正在运行时才插队，
-    /// 否则与排队输入没有区别。两条队列各自受 `max_pending_inputs` 约束。
+    /// 受理一条用户输入。
     pub fn accept_input(
         &self,
         prompt: Prompt,
         kind: QueueKind,
+    ) -> Result<RunAgentReceipt, AgentError> {
+        self.accept(prompt, kind, false)
+    }
+
+    /// 受理一条由 Runtime 自己产生的输入（任务通知）。
+    ///
+    /// 与用户输入走同一条受理路径与同一组队列，只是写入会话时放进 `Message.is_mute`：模型的
+    /// 下一轮请求会看到这段文本，客户端则按旁路消息处理。
+    pub fn accept_muted_input(
+        &self,
+        prompt: Prompt,
+        kind: QueueKind,
+    ) -> Result<RunAgentReceipt, AgentError> {
+        self.accept(prompt, kind, true)
+    }
+
+    /// 原子分配提交标识，并按调度语义预留活动位置或加入对应队列。
+    ///
+    /// 实例空闲时两种语义都以新 Run 执行：`Steer` 只有在实例正在运行时才插队，
+    /// 否则与排队输入没有区别。两条队列各自受 `max_pending_inputs` 约束。
+    fn accept(
+        &self,
+        prompt: Prompt,
+        kind: QueueKind,
+        is_mute: bool,
     ) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
@@ -321,9 +343,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             submission_id: submission_id.clone(),
             kind,
             sequence: state.next_submission_seq,
+            is_mute,
             prompt,
         };
-        let disposition = if state.active_run.is_none() {
+        let idle = state.active_run.is_none();
+        let disposition = if idle {
             RunDisposition::Started {
                 run_id: self.begin_run(&mut state, input),
             }
@@ -335,6 +359,22 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 },
             }
         };
+        let position = match &disposition {
+            RunDisposition::Started { .. } => None,
+            RunDisposition::Queued { position } => Some(*position),
+        };
+        // 受理事实是判断插队是否生效的唯一事实源：这条输入进了哪条队列、实例当时是否空闲。
+        tracing::debug!(
+            target: crate::LOG_TARGET,
+            session_id = %self.session_id,
+            submission_id = %submission_id,
+            queue = ?kind,
+            idle,
+            position,
+            steer_pending = state.steer.len(),
+            followup_pending = state.followup.len(),
+            "input_admitted"
+        );
         let change = self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
         drop(state);

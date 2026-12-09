@@ -311,7 +311,17 @@ def dependency_problems(root, location, name, dependency, base):
             and name == "codeagent-plugin-tool-runtime"
             and destination == TOOL_RUNTIME
         )
-        allowed_plugin_dependency = allowed_plugin_dependency or tool_suite_dependency
+        # task.notification 由根级 task_jobs 插件发布，Agent Runtime 订阅同一个 Cordis 事件；
+        # Cordis 按类型身份路由，发布方与订阅方必须共用同一个 Rust 类型，而契约仓目前还没有
+        # 该事件的 Event 实现，因此只允许这一处跨插件引用事件定义。
+        task_notification_dependency = (
+            location == Path("crates/core/plugins/execution-and-scheduling/agent-runtime")
+            and name == "codeagent-plugin-task-jobs"
+            and destination == Path("crates/core/plugins/task-jobs")
+        )
+        allowed_plugin_dependency = (
+            allowed_plugin_dependency or tool_suite_dependency or task_notification_dependency
+        )
         if not (target_layer == "plugin" and allowed_plugin_dependency):
             problems.append(f"{location}: production dependency {name} must use shared contracts instead of {destination}")
     shared = {"contract", "wire", "common", "external-contract"}
