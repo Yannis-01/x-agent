@@ -171,10 +171,11 @@ fn every_variant_with_code() -> Vec<(AgentCoordinationError, &'static str)> {
             "task",
         ),
         (
-            AgentCoordinationError::UnsupportedModelAlias {
+            AgentCoordinationError::ModelAliasUnresolved {
                 alias: "smallModel".into(),
+                detail: "model is not available".into(),
             },
-            "unsupported_model_alias",
+            "model_alias_unresolved",
         ),
         (
             AgentCoordinationError::ApprovalUnavailable,
