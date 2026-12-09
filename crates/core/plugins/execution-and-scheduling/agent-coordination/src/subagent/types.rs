@@ -12,9 +12,9 @@ use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
     CallerContext, DispatchInput, IsolationMode, SubagentForm, SubagentStatus,
 };
-use agent_runtime_contracts::runtime::{ModelRef, ToolPolicy};
+use agent_runtime_contracts::runtime::ToolPolicy;
 use chrono::{DateTime, Utc};
-use core_contracts::{AgentId, SessionId};
+use core_contracts::{AgentId, ModelRef, SessionId};
 
 /// 一次派发在内存里的记录；进程重启后消失（恢复只依赖同一会话的进程内记录）。
 ///

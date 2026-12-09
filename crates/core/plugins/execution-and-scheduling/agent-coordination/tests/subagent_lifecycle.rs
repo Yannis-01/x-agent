@@ -17,7 +17,7 @@ use agent_coordination_contracts::subagent::{
     TerminateResult,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, Prompt,
+    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef, Prompt,
 };
 use context_management_contracts::session::{ForkMode, ForkOptions, ForkOutcome};
 use core_contracts::{AgentId, SessionId};
@@ -822,7 +822,13 @@ async fn resuming_reuses_the_recorded_options_and_closes_the_ledger() {
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
         tool_policy: plan.tool_policy.clone(),
-        model: plan.model.clone(),
+        // 模型在 `agent_options` 的契约边界转换：计划里的模型域引用（接入可省略）
+        // 翻译成运行期形状——未声明接入对应空 provider，其余字段逐字面透传。
+        model: plan.model.as_ref().map(|model| ModelRef {
+            provider: model.provider_id.clone().unwrap_or_default(),
+            model: model.model_id.clone(),
+            ..ModelRef::default()
+        }),
         source: "subagent".to_owned(),
     };
     assert_eq!(resumed_request.agent_options, expected);

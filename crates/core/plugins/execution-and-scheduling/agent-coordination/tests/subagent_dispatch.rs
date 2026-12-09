@@ -12,7 +12,7 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::{TaskKind, TaskTerminalStatus};
 use agent_coordination_contracts::subagent::{DispatchResult, ResultOwner, Subagent, SubagentForm};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, NotProcessedReason,
+    AgentError, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome, ModelRef, NotProcessedReason,
 };
 use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::{ForkError, ForkMode, ForkOptions};
@@ -122,7 +122,15 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
     );
     assert_eq!(sent.agent_options.system_prompt, plan.system_prompt);
     assert_eq!(sent.agent_options.tool_policy, plan.tool_policy);
-    assert_eq!(sent.agent_options.model, plan.model);
+    // 模型在 `agent_options` 的契约边界转换：模型域引用（接入可省略）→ 运行期形状。
+    assert_eq!(
+        sent.agent_options.model,
+        plan.model.as_ref().map(|model| ModelRef {
+            provider: model.provider_id.clone().unwrap_or_default(),
+            model: model.model_id.clone(),
+            ..ModelRef::default()
+        })
+    );
     assert_eq!(sent.agent_options.source, "subagent");
     assert!(sent.agent_options.extras.is_empty());
     assert_eq!(sent.steer, None);

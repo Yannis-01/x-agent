@@ -193,6 +193,7 @@ async fn reconnects_with_the_last_complete_sse_cursor_and_keeps_raw_frames() {
     let query = EventSubscribeQuery {
         workspace: Some("/project".into()),
         directory: None,
+        cursor: None,
     };
     let mut stream = client
         .event_subscribe(
