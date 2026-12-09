@@ -121,10 +121,12 @@ routed_skills: []
 | `model` | 模型选择器的会话当前模型，其次转录里保存的模型，再次初始模型；取 `model_id` | 缺省 |
 | `permissionMode` | 权限插件发布的 `SessionPermissionModeQueryService` | 缺省 |
 | `sessionName` | 会话查询的标题回退链 | 缺省 |
-| `contextWindow` | 计量服务：最近一次 API usage 给出输入 / 输出 token，`get_effective_context_window_size` 给出窗口大小，`get_token` 给出当前用量；`used_percentage = 当前用量 / 窗口 × 100`，`remaining_percentage = 100 - used_percentage` | 缺省 |
-| `exceeds200kTokens` | 输入与输出 token 合计超过 200000 | 缺省 |
+| `contextWindow` | 计量服务：`total_input_tokens` 取最近一次 API usage 的 `input + cache_creation + cache_read`，`total_output_tokens` 取 `output`；`get_effective_context_window_size` 给出 `context_window_size`；`get_token` 给出 `current_usage`（工具清单取自 `ToolCatalogService`，缺席时按空清单）；`used_percentage = current_usage × 100 / context_window_size`，`remaining_percentage = 100 - used_percentage`，窗口为 0 时两个百分比缺省 | 缺省 |
+| `exceeds200kTokens` | 最近一次 API usage 的 `total_input_tokens + total_output_tokens` 超过 200000 | 缺省 |
 | `cost`、`addedDirs` | 无服务提供 | 缺省，标 `TODO(session-statusline)` |
 | `vimMode` | 只有 TUI 知道，取请求体 | 缺省 |
+
+`model` 解析不出来时（没有模型选择器、转录与初始模型都没有）不查询计量服务：窗口与占用都依赖模型，这两个字段保持请求体的值。业务组件经窄接口 `StatuslineUsage` 读取用量，计量服务的适配 `MeterUsage` 把任何读取失败都当作取不到。
 
 服务端取到的值优先；服务端没有来源的字段回退到请求体里客户端给出的值。会话不存在时返回 404，ID 形状非法返回 400。
 
@@ -170,4 +172,7 @@ routed_skills: []
 | T24 | 端点归属 | 挂载会话插件与归档插件 | 会话插件只注册列出、查询、消息各两个版本；`DELETE` 的 v1 与 v2 由归档插件注册 |
 | T25 | 状态栏路由 | 挂载状态栏组件 | 只注册 `POST /api/v2/session/{session_id}/statusline`，v1 没有 |
 | T26 | 状态栏错误 | 不存在的会话、形状非法的 ID | 404、400 |
-| T27 | 简报取数 | 标题为 `T` 的会话，权限查询假件返回 `plan`，请求体 `{"vimMode":"NORMAL"}` | `session_name == Some("T")`、`permission_mode == Some("plan")`、`vim_mode == Some("NORMAL")`；没有来源的 `cost`、`added_dirs`、`context_window` 为 `None` |
+| T27 | 简报取数 | 标题为 `T` 的会话，权限查询假件返回 `plan`，选模假件解析到 `main`，用量假件给出最近用量 `input 100 / output 20 / cache_read 30`、当前占用 `150`、窗口 `1000`，请求体 `{"vimMode":"NORMAL","model":"client-model"}` | `session_name == Some("T")`、`permission_mode == Some("plan")`、`model == Some("main")`、`vim_mode == Some("NORMAL")`；`context_window` 的 `total_input_tokens 130`、`total_output_tokens 20`、`context_window_size 1000`、`current_usage 150`、`used_percentage 15`、`remaining_percentage 85`；`exceeds200k_tokens == Some(false)`；`cost`、`added_dirs` 为 `None` |
+| T27b | 简报没有来源 | 没有选模、计量与权限来源，请求体 `{"model":"client-model","permissionMode":"default"}` | `model`、`permission_mode` 保持请求体的值，`context_window`、`exceeds200k_tokens` 为 `None` |
+| T27c | 简报的阈值与零窗口 | 最近用量 `input 200000 / output 1`，窗口 `0` | `exceeds200k_tokens == Some(true)`；`used_percentage`、`remaining_percentage` 为 `None` |
+| T27d | 状态栏请求体 | `{"colour":"red"}` | 400：契约不接受未知字段 |
