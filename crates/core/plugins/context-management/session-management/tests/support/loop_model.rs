@@ -77,7 +77,7 @@ impl LlmRuntimeApi for RecordingModel {
             Ok(PreparedCall::new(
                 ModelInfo {
                     model: ModelRef {
-                        provider_id: "test".into(),
+                        provider_id: Some("test".into()),
                         model_id: "test-model".into(),
                     },
                     capabilities: Default::default(),
@@ -98,7 +98,7 @@ impl LlmRuntimeApi for RecordingModel {
         Box::pin(async move {
             Ok(ModelContextWindow {
                 model: ModelRef {
-                    provider_id: "test".into(),
+                    provider_id: Some("test".into()),
                     model_id: "test-model".into(),
                 },
                 context_window: 200_000,

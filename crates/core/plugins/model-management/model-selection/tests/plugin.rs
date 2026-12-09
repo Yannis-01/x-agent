@@ -38,7 +38,7 @@ impl ModelSelectionCatalog for TestCatalog {
         Some(
             self.alternatives
                 .iter()
-                .find(|model| Some(model.provider_id.as_str()) == preferred_provider)
+                .find(|model| model.provider_id.as_deref() == preferred_provider)
                 .unwrap_or(&self.default)
                 .clone(),
         )
@@ -58,7 +58,7 @@ impl ModelSelectionCatalog for TestCatalog {
 
 fn model_ref(provider_id: &str, model_id: &str) -> ModelRef {
     ModelRef {
-        provider_id: provider_id.into(),
+        provider_id: Some(provider_id.into()),
         model_id: model_id.into(),
     }
 }

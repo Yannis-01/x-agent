@@ -116,7 +116,7 @@ async fn start(directory: &Path) -> (SocketAddr, oneshot::Sender<()>, JoinHandle
             .with_dispatch_fingerprint(None);
     let config = CatalogConfig {
         default: ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [ProviderRegistration {

@@ -37,6 +37,8 @@ fn cancellable_spec(owner: &str, cancelled: Arc<Mutex<bool>>) -> JobSpec {
         parent_session_id: None,
         owning_turn: None,
         tool_call: None,
+        attributes: Default::default(),
+        is_resume: false,
         termination: Termination::CancelClosure,
         cancel: Some(Arc::new(move |cause| {
             assert_eq!(cause, StopCause::System);
@@ -73,7 +75,7 @@ async fn retirement_stops_running_jobs_and_reports_the_stop() {
     let cancelled = Arc::new(Mutex::new(false));
     let id = service
         .call(|jobs, _| {
-            jobs.start(
+            jobs.registry().start(
                 cancellable_spec("session-1", cancelled.clone()),
                 Box::new(|_| Ok(())),
             )
@@ -82,7 +84,7 @@ async fn retirement_stops_running_jobs_and_reports_the_stop() {
         .unwrap();
     assert_eq!(
         service
-            .call(|jobs, _| jobs.list(&SessionId::new("session-1")))
+            .call(|jobs, _| jobs.registry().list(&SessionId::new("session-1")))
             .unwrap()
             .len(),
         1
@@ -114,7 +116,7 @@ async fn jobs_of_a_closed_session_are_removed_with_their_owner() {
     let owner = SessionId::new("session-2");
     service
         .call(|jobs, _| {
-            jobs.start(
+            jobs.registry().start(
                 cancellable_spec("session-2", Arc::new(Mutex::new(false))),
                 Box::new(|_| Ok(())),
             )
@@ -123,11 +125,11 @@ async fn jobs_of_a_closed_session_are_removed_with_their_owner() {
         .unwrap();
 
     service
-        .call(|jobs, _| jobs.cleanup_session(&owner))
+        .call(|jobs, _| jobs.registry().cleanup_session(&owner))
         .unwrap();
     assert!(
         service
-            .call(|jobs, _| jobs.list(&owner))
+            .call(|jobs, _| jobs.registry().list(&owner))
             .unwrap()
             .is_empty()
     );

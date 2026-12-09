@@ -125,9 +125,9 @@ async fn assembly_phase_limits_follow_the_session_model_when_the_caller_has_none
     let s = SessionId::from("s");
     let handle = context.api.create_session_context(&s).await.unwrap();
 
-    // 调用方还没有解析出模型（空的模型引用）：窗口按会话转录里的模型向模型服务查询。
+    // 调用方还没有解析出模型（省略接入与模型）：窗口按会话转录里的模型向模型服务查询。
     let unnamed = ModelRef {
-        provider_id: String::new(),
+        provider_id: None,
         model_id: String::new(),
     };
     handle

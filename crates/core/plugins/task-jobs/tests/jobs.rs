@@ -39,6 +39,8 @@ fn spec(owner: &str, termination: Termination) -> JobSpec {
         parent_session_id: None,
         owning_turn: None,
         tool_call: None,
+        attributes: Default::default(),
+        is_resume: false,
         termination,
         cancel: None,
         output: OutputMode::Append,
@@ -173,6 +175,108 @@ async fn finish_settles_and_emits_notification_once() {
     assert_eq!(notifications.len(), 1);
     assert_eq!(notifications[0].properties["status"], "completed");
     assert_eq!(notifications[0].properties["summary"], "done");
+}
+
+#[tokio::test]
+async fn started_event_carries_tool_call_turn_and_resume_flag() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut job = spec("session-1", Termination::Unsupported);
+    job.is_resume = true;
+    job.parent_session_id = Some(SessionId::new("parent-1"));
+    let mut attributes = serde_json::Map::new();
+    attributes.insert("agent_type".into(), "general-purpose".into());
+    attributes.insert("prompt".into(), "do it".into());
+    job.tool_call = Some(task_jobs_contracts::ToolCallRef {
+        tool_use_id: "call-1".to_owned(),
+        task_type: Some("local_agent".to_owned()),
+        turn_id: Some(core_contracts::TurnId::new("turn-1")),
+        attributes,
+    });
+    let id = registry.start(job, noop_launch()).unwrap();
+    let events = events.lock().unwrap();
+    let started = &events[0];
+    assert_eq!(started.event_type, JobEventType::Started);
+    assert_eq!(started.task_id, id);
+    assert_eq!(started.session_id, SessionId::new("session-1"));
+    assert_eq!(started.parent_session_id, Some(SessionId::new("parent-1")));
+    assert!(!started.acknowledged);
+    assert_eq!(started.properties["task_type"], "local_agent");
+    assert_eq!(started.properties["turn_id"], "turn-1");
+    assert_eq!(started.properties["is_resume"], true);
+    assert_eq!(started.properties["agent_type"], "general-purpose");
+    assert_eq!(started.properties["prompt"], "do it");
+    assert_eq!(started.properties["_jobs_parent_session_id"], "parent-1");
+    assert!(started.properties.get("_jobs_acknowledged").is_none());
+}
+
+#[tokio::test]
+async fn progress_event_carries_usage_and_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let id = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap();
+    registry.report_progress(
+        &id,
+        task_jobs_contracts::ProgressReport {
+            description: Some("analyzing".to_owned()),
+            last_tool_name: Some("Read".to_owned()),
+            usage: Some(task_jobs_contracts::Usage {
+                total_tokens: 3000,
+                tool_uses: 8,
+                duration_ms: 45000,
+            }),
+            summary: Some("still working".to_owned()),
+            attributes: [(
+                String::from("steps"),
+                serde_json::json!([{ "step": 1, "name": "collect" }]),
+            )]
+            .into_iter()
+            .collect(),
+        },
+    );
+    registry.finish(&id, Terminal::Completed, None);
+    let events = events.lock().unwrap();
+    let progress = events
+        .iter()
+        .find(|event| event.event_type == JobEventType::Progress)
+        .unwrap();
+    assert_eq!(progress.properties["description"], "analyzing");
+    assert_eq!(progress.properties["last_tool_name"], "Read");
+    assert_eq!(progress.properties["summary"], "still working");
+    assert_eq!(progress.properties["usage"]["total_tokens"], 3000);
+    assert_eq!(progress.properties["usage"]["tool_uses"], 8);
+    assert_eq!(progress.properties["usage"]["duration_ms"], 45000);
+    assert_eq!(progress.properties["steps"][0]["step"], 1);
+    let notification = events
+        .iter()
+        .find(|event| event.event_type == JobEventType::Notification)
+        .unwrap();
+    assert_eq!(notification.properties["usage"]["total_tokens"], 3000);
+    assert_eq!(notification.properties["summary"], "test job completed");
+}
+
+#[tokio::test]
+async fn acknowledged_job_notification_is_flagged_for_the_runtime() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let id = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap();
+    assert!(registry.acknowledge(&id));
+    assert!(!registry.acknowledge(&id));
+    registry.finish(&id, Terminal::Completed, Some("done".to_owned()));
+    let events = events.lock().unwrap();
+    let notification = events
+        .iter()
+        .find(|event| event.event_type == JobEventType::Notification)
+        .unwrap();
+    assert!(notification.acknowledged);
+    assert_eq!(notification.properties["_jobs_acknowledged"], true);
 }
 
 #[tokio::test]
@@ -383,23 +487,23 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
         )
         .await
         .unwrap();
-    let service = ctx
+    let jobs = ctx
         .get::<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>()
         .unwrap()
-        .call(|service, _| service.clone())
+        .call(|jobs, _| jobs.registry().clone())
         .unwrap();
-    let owned = service
+    let owned = jobs
         .start(spec("session-1", Termination::Unsupported), noop_launch())
         .unwrap();
-    let other = service
+    let other = jobs
         .start(spec("session-2", Termination::Unsupported), noop_launch())
         .unwrap();
     ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: SessionId::new("session-1"),
     })
     .unwrap();
-    assert!(service.get(&owned).is_none());
-    assert!(service.get(&other).is_some());
+    assert!(jobs.get(&owned).is_none());
+    assert!(jobs.get(&other).is_some());
     fiber.dispose().await.unwrap();
 }
 
@@ -465,4 +569,84 @@ async fn cleanup_session_releases_the_output_of_a_job_still_being_stopped() {
         !output_file.is_file(),
         "output of a stopped job must be released after it settles"
     );
+}
+
+/// 注册表拥有的键不能被工具自定义属性覆盖；违规的登记请求被拒绝且不留记录。
+#[tokio::test]
+async fn start_rejects_attributes_that_shadow_registry_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut job = spec("session-1", Termination::Unsupported);
+    job.attributes
+        .insert("task_id".to_owned(), serde_json::json!("forged"));
+    let error = registry.start(job, noop_launch()).unwrap_err();
+    assert!(matches!(error, JobsError::InvalidSpec));
+    assert!(registry.list(&SessionId::new("session-1")).is_empty());
+    assert!(events.lock().unwrap().is_empty());
+}
+
+/// 违规的进度上报被忽略：不发事件、不记录用量；合法上报照常。
+#[tokio::test]
+async fn progress_with_reserved_attribute_keys_is_dropped() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let id = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap();
+    registry.report_progress(
+        &id,
+        task_jobs_contracts::ProgressReport {
+            usage: Some(task_jobs_contracts::Usage {
+                total_tokens: 99,
+                tool_uses: 9,
+                duration_ms: 999,
+            }),
+            attributes: [(String::from("task_id"), serde_json::json!("forged"))]
+                .into_iter()
+                .collect(),
+            ..Default::default()
+        },
+    );
+    {
+        let events = events.lock().unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| event.event_type != JobEventType::Progress),
+            "a report with reserved keys must not be published"
+        );
+    }
+    // 被拒绝的上报没有记下用量：完成通知只带运行时长。
+    registry.finish(&id, Terminal::Completed, None);
+    let events = events.lock().unwrap();
+    let notification = events
+        .iter()
+        .find(|event| event.event_type == JobEventType::Notification)
+        .unwrap();
+    assert_eq!(notification.properties["usage"]["total_tokens"], 0);
+    assert!(notification.properties.get("task_id").is_some());
+    assert_eq!(notification.properties["task_id"], id.as_str());
+}
+
+/// 登记时的自定义属性同时出现在 started 与 notification 上，工具不必在两处各报一次。
+#[tokio::test]
+async fn spec_attributes_are_carried_by_started_and_notification() {
+    let dir = tempfile::tempdir().unwrap();
+    let (events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let mut job = spec("session-1", Termination::Unsupported);
+    job.attributes
+        .insert("ticket".to_owned(), serde_json::json!("OPS-1"));
+    let id = registry.start(job, noop_launch()).unwrap();
+    registry.finish(&id, Terminal::Completed, None);
+    let events = events.lock().unwrap();
+    for event_type in [JobEventType::Started, JobEventType::Notification] {
+        let event = events
+            .iter()
+            .find(|event| event.event_type == event_type)
+            .unwrap();
+        assert_eq!(event.properties["ticket"], "OPS-1", "{event_type:?}");
+    }
 }

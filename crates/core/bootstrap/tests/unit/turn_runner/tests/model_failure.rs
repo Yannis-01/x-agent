@@ -48,14 +48,14 @@ async fn model_failure_commits_sanitized_error_and_streams_the_same_fact() {
     let mut stream = sse::open(&app, &event_path, None, None).await;
 
     let model = ModelRef {
-        provider_id: "fixture".into(),
+        provider_id: Some("fixture".into()),
         model_id: "model".into(),
     };
     let models = codeagent_plugin_cac_llm::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
-            name: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
+            name: model.provider_id.clone().unwrap(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
         }],

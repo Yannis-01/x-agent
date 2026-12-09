@@ -4,7 +4,7 @@ use super::*;
 
 fn model(model_id: &str) -> ModelRef {
     ModelRef {
-        provider_id: "provider".into(),
+        provider_id: Some("provider".into()),
         model_id: model_id.into(),
     }
 }

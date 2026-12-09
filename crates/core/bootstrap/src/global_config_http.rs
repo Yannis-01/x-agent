@@ -113,9 +113,14 @@ async fn config(
         // The desktop picker decodes the write receipt as provider/model. Its read path also
         // accepts distinct fields, which carry the unmodified model ID.
         if write_receipt {
-            view.model = Some(format!("{}/{}", model.provider_id, model.model_id));
+            view.model = Some(match model.provider_id {
+                Some(provider_id) => format!("{provider_id}/{}", model.model_id),
+                // 省略接入标识时只输出模型 ID，与 parse_patch 接受的形态一致。
+                None => model.model_id.clone(),
+            });
         } else {
-            view.provider = Some(model.provider_id);
+            // 传输层的接入标识必填；省略时沿用空串占位。
+            view.provider = Some(model.provider_id.unwrap_or_default());
             view.model = Some(model.model_id);
         }
     }
@@ -131,8 +136,15 @@ fn parse_patch(patch: ModelPatch) -> Result<Option<ModelRef>, ModelHttpError> {
         && !model.is_empty()
     {
         return Ok(Some(ModelRef {
-            provider_id: provider.to_owned(),
+            provider_id: Some(provider.to_owned()),
             model_id: model.to_owned(),
+        }));
+    }
+    // 省略接入标识时接受裸模型 ID，由模型域在使用路由前解析接入。
+    if !patch.model.trim().is_empty() {
+        return Ok(Some(ModelRef {
+            provider_id: None,
+            model_id: patch.model,
         }));
     }
     Err(ModelHttpError::InvalidModelReference)

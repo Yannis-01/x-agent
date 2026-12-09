@@ -142,11 +142,11 @@ async fn decide(root: &Context) -> Result<PermissionDecision, PermissionError> {
 
 async fn mount_model(root: &Context, provider: ScriptedProvider) -> FiberHandle {
     let model = ModelRef {
-        provider_id: "scripted".into(),
+        provider_id: Some("scripted".into()),
         model_id: "classifier".into(),
     };
     let info = ModelProviderInfo {
-        id: model.provider_id.clone(),
+        id: model.provider_id.clone().unwrap(),
         name: "Scripted".into(),
         models: vec![model.model_id.clone()],
         default_model: model.model_id.clone(),
@@ -246,7 +246,7 @@ async fn mount_selection(
 ) -> Arc<Mutex<Vec<(ModelRole, Option<String>)>>> {
     let selection = FakeSelection {
         model: ModelRef {
-            provider_id: provider_id.into(),
+            provider_id: Some(provider_id.into()),
             model_id: model_id.into(),
         },
         queries: Arc::new(Mutex::new(Vec::new())),
@@ -527,7 +527,7 @@ async fn mount_catalog_models(root: &Context, upstream: std::net::SocketAddr) {
             .unwrap();
     let config = CatalogConfig {
         default: core_contracts::ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [ProviderRegistration {
@@ -591,7 +591,7 @@ async fn sdv_auto_classifier_uses_the_resolved_small_model() {
             .unwrap();
     let config = codeagent_plugin_cac_llm::CatalogConfig {
         default: ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [codeagent_plugin_cac_llm::ProviderRegistration {

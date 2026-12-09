@@ -792,60 +792,37 @@ pub(super) async fn retire(
 }
 
 /// 把注册表事件投影为 `task.*` 领域事件并发布到 Cordis 事件总线。
+///
+/// 注册表产出的属性已经带有归属与投递提示（`TaskEventRouting`，以 `_jobs` 前缀字段
+/// 序列化）；这里按事件类型还原成强类型属性后发布，SSE 映射负责剥离内部字段。
 fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
-    let payload = &event.properties;
-    let session_id = event.session_id.as_str().to_owned();
-    let parent = event
-        .parent_session_id
-        .as_ref()
-        .map(|id| id.as_str().to_owned());
-    let str_field = |name: &str| {
-        payload
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
     let result = match event.event_type {
-        JobEventType::Started => context.emit::<TaskStarted>(TaskStartedProperties {
-            session_id,
-            task_id: event.task_id.as_str().to_owned(),
-            agent_type: str_field("agent_type"),
-            description: str_field("description").unwrap_or_default(),
-            tool_use_id: str_field("tool_use_id"),
-            task_type: str_field("task_type"),
-            workflow_name: str_field("workflow_name"),
-            prompt: str_field("prompt"),
-            run_id: str_field("run_id"),
-            turn_id: str_field("turn_id"),
-            parent_agent_id: None,
-        }),
-        JobEventType::Progress => context.emit::<TaskProgress>(TaskProgressProperties {
-            session_id,
-            task_id: event.task_id.as_str().to_owned(),
-            agent_type: str_field("agent_type"),
-            description: str_field("description").unwrap_or_default(),
-            tool_use_id: str_field("tool_use_id"),
-            usage: payload.get("usage").cloned(),
-            last_tool_name: str_field("last_tool_name"),
-            summary: str_field("summary"),
-        }),
+        JobEventType::Started => {
+            serde_json::from_value::<TaskStartedProperties>(event.properties.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|properties| {
+                    context
+                        .emit::<TaskStarted>(properties)
+                        .map_err(|error| error.to_string())
+                })
+        }
+        JobEventType::Progress => {
+            serde_json::from_value::<TaskProgressProperties>(event.properties.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|properties| {
+                    context
+                        .emit::<TaskProgress>(properties)
+                        .map_err(|error| error.to_string())
+                })
+        }
         JobEventType::Notification => {
-            context.emit::<TaskNotification>(TaskNotificationProperties {
-                session_id,
-                task_id: event.task_id.as_str().to_owned(),
-                agent_type: str_field("agent_type"),
-                tool_use_id: str_field("tool_use_id"),
-                status: str_field("status").unwrap_or_default(),
-                output_file: str_field("output_file").unwrap_or_default(),
-                summary: str_field("summary").unwrap_or_default(),
-                usage: payload.get("usage").cloned(),
-                foreground: payload
-                    .get("foreground")
-                    .and_then(serde_json::Value::as_bool),
-                cancelled: payload
-                    .get("cancelled")
-                    .and_then(serde_json::Value::as_bool),
-            })
+            serde_json::from_value::<TaskNotificationProperties>(event.properties.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|properties| {
+                    context
+                        .emit::<TaskNotification>(properties)
+                        .map_err(|error| error.to_string())
+                })
         }
     };
     if let Err(error) = result {

@@ -105,7 +105,10 @@ async fn bound_window(
     let context = model_call_context(session_id);
     let target = (!model.model_id.is_empty()).then(|| ModelTargetOptions {
         model_id: Some(model.model_id.clone()),
-        route: (!model.provider_id.is_empty()).then(|| model.provider_id.clone()),
+        route: model
+            .provider_id
+            .clone()
+            .filter(|provider_id| !provider_id.is_empty()),
     });
     service
         .call_async(|service, _| async move {

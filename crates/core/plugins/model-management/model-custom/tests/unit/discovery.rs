@@ -337,7 +337,7 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
             PreparedPlugin::prepare(
                 CacLlmPlugin,
                 core_contracts::ModelRef {
-                    provider_id: PROVIDER.into(),
+                    provider_id: Some(PROVIDER.into()),
                     model_id: DEFAULT.into(),
                 },
             )

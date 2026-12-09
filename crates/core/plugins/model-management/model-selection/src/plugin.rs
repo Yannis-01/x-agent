@@ -323,7 +323,7 @@ impl ModelSelectionBackend for Selection {
         };
         let preferred_provider = stored
             .as_ref()
-            .map(|stored| stored.model.provider_id.as_str());
+            .and_then(|stored| stored.model.provider_id.as_deref());
         self.config
             .catalog
             .role_model(routes.as_ref(), preferred_provider, role)

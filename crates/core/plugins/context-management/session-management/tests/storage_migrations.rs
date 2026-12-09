@@ -284,7 +284,7 @@ fn turn_binding_merge_preserves_exact_models_and_provider_only_rows() {
         .unwrap()
         .unwrap();
     let model = exact.model.unwrap();
-    assert_eq!(model.provider_id, "provider");
+    assert_eq!(model.provider_id.as_deref(), Some("provider"));
     assert_eq!(model.model_id, "model");
     let legacy = store
         .load_turn_provider_config("provider-only", "session", 1)
@@ -305,7 +305,7 @@ fn turn_binding_merge_preserves_exact_models_and_provider_only_rows() {
         .unwrap();
     assert_eq!(details, ("Display name".into(), 2, "session".into()));
     let new_model = ModelRef {
-        provider_id: "provider".into(),
+        provider_id: Some("provider".into()),
         model_id: "new-model".into(),
     };
     assert!(
@@ -374,15 +374,15 @@ fn manual_model_switch_records_before_and_after_display_names() {
         .unwrap();
     let scope = TurnAdmissionScope::Owner("owner");
     let first = ModelRef {
-        provider_id: "first".into(),
+        provider_id: Some("first".into()),
         model_id: "shared-id".into(),
     };
     let second = ModelRef {
-        provider_id: "second".into(),
+        provider_id: Some("second".into()),
         model_id: "shared-id".into(),
     };
     let unnamed = ModelRef {
-        provider_id: "second".into(),
+        provider_id: Some("second".into()),
         model_id: "unnamed".into(),
     };
     let name = |model: &ModelRef| {

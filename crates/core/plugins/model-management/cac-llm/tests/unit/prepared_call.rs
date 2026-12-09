@@ -26,7 +26,7 @@ fn prepared(dispatch: impl FnOnce(AdapterCall) -> ChunkStream + Send + 'static) 
     super::prepare_dispatch(
         ModelInfo {
             model: ModelRef {
-                provider_id: "test".to_owned(),
+                provider_id: Some("test".to_owned()),
                 model_id: "test".to_owned(),
             },
             capabilities: ModelCapabilities::default(),

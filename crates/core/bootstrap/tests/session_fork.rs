@@ -203,7 +203,7 @@ fn catalog() -> CatalogConfig<LoopbackModelProvider> {
             .with_dispatch_fingerprint(None);
     CatalogConfig {
         default: ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [ProviderRegistration {

@@ -50,6 +50,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use task_jobs_contracts::TaskEventRouting;
 
 mod storage;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
@@ -1158,6 +1159,17 @@ fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMappin
     vec![asked, replied, timeout, mode_changed, rules_updated]
 }
 
+/// `task.*` 事件对外的属性：去掉只在进程内传递的 `_jobs_*` 路由与投递提示字段。
+pub(crate) fn task_event_public_payload<E: serde::Serialize>(
+    properties: &E,
+) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(properties).ok()?;
+    let map = value.as_object_mut()?;
+    map.remove(TaskEventRouting::PARENT_FIELD);
+    map.remove(TaskEventRouting::ACKNOWLEDGED_FIELD);
+    Some(value)
+}
+
 /// 任务通知映射：`task.started` / `task.progress` / `task.notification` 按会话路由。
 ///
 /// 任务状态只存在于进程内的注册表，事件直接来自后台任务插件，不经过会话存储；
@@ -1182,13 +1194,19 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             payload,
         })
     }
+    fn public_payload<E>(properties: &E) -> Option<serde_json::Value>
+    where
+        E: serde::Serialize,
+    {
+        task_event_public_payload(properties)
+    }
     let started = {
         EventMapping::<TaskStarted>::new("task_started", move |properties| {
             notification::<TaskStarted>(
                 "task.started",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
@@ -1198,8 +1216,8 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             notification::<TaskProgress>(
                 "task.progress",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
@@ -1209,8 +1227,8 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             notification::<TaskNotification>(
                 "task.notification",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()

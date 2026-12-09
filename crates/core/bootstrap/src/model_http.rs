@@ -174,10 +174,13 @@ async fn catalog_response(
                 scope.as_ref(),
             ) {
                 Ok(model) => {
+                    response.default.insert(
+                        "default".into(),
+                        model.provider_id.clone().unwrap_or_default(),
+                    );
                     response
                         .default
-                        .insert("default".into(), model.provider_id.clone());
-                    response.default.insert(model.provider_id, model.model_id);
+                        .insert(model.provider_id.unwrap_or_default(), model.model_id);
                 }
                 Err(ModelSelectionError::ModelUnavailable) => {}
                 Err(error) => return Err(error.into()),
@@ -531,14 +534,15 @@ fn default_model_response(model: Option<ModelRef>, catalog: Option<&LlmRuntime>)
 
 fn model_ref(model: ModelReference) -> ModelRef {
     ModelRef {
-        provider_id: model.provider_id,
+        // 传输层的空串表示省略接入标识。
+        provider_id: (!model.provider_id.is_empty()).then_some(model.provider_id),
         model_id: model.model_id,
     }
 }
 
 fn model_reference(model: ModelRef) -> ModelReference {
     ModelReference {
-        provider_id: model.provider_id,
+        provider_id: model.provider_id.unwrap_or_default(),
         model_id: model.model_id,
     }
 }

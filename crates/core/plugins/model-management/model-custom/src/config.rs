@@ -37,6 +37,11 @@ impl CustomModelConfig {
         &self.default
     }
 
+    /// 这份配置只服务一个接入；配置省略接入标识时按该接入取键。
+    pub fn provider_id(&self) -> &str {
+        self.default.provider_id.as_deref().unwrap_or(PROVIDER_ID)
+    }
+
     pub(super) fn declared_models(&self) -> impl Iterator<Item = &str> {
         let [ProviderConfig::Volcano { models, .. }] = &self.providers;
         iter::once(self.default.model_id.as_str()).chain(models.iter().map(String::as_str))
@@ -85,7 +90,9 @@ impl CustomModelConfig {
     }
 
     fn validate(&self) -> io::Result<()> {
-        if self.default.provider_id != PROVIDER_ID || !valid_id(&self.default.model_id) {
+        if self.default.provider_id.as_deref() != Some(PROVIDER_ID)
+            || !valid_id(&self.default.model_id)
+        {
             return Err(invalid("default must identify a volcano model"));
         }
         let [ProviderConfig::Volcano { models, .. }] = &self.providers;

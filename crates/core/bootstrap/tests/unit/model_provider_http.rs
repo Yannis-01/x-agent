@@ -92,7 +92,7 @@ async fn provider_files_publish_edits_and_project_override_leaves_user_file_unch
         .mount_service::<_, LlmRuntime>(
             CacLlmPlugin,
             ModelRef {
-                provider_id: String::new(),
+                provider_id: None,
                 model_id: String::new(),
             },
         )
@@ -378,7 +378,7 @@ async fn catalog_includes_unavailable_settings_rows_without_defaults_or_legacy_e
             CatalogPlugin::default(),
             CatalogConfig {
                 default: ModelRef {
-                    provider_id: "ready".into(),
+                    provider_id: Some("ready".into()),
                     model_id: "ready-model".into(),
                 },
                 providers: vec![ProviderRegistration {

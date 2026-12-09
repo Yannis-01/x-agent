@@ -502,7 +502,10 @@ fn map_model_failure(category: ErrorCategory) -> CompactError {
 /// 兼容 `provider/model` 形态：有 provider 前缀时限定路由，否则按模型 ID 在作用域内解析。
 fn model_target(model: &ModelRef) -> ModelTargetOptions {
     ModelTargetOptions {
-        route: (!model.provider_id.is_empty()).then(|| model.provider_id.clone()),
+        route: model
+            .provider_id
+            .clone()
+            .filter(|provider_id| !provider_id.is_empty()),
         model_id: Some(model.model_id.clone()),
     }
 }

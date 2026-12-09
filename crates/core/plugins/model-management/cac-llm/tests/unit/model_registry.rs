@@ -85,7 +85,7 @@ impl ModelAdapter for Fixture {
 
 fn model() -> ModelRef {
     ModelRef {
-        provider_id: "fixture".into(),
+        provider_id: Some("fixture".into()),
         model_id: "model".into(),
     }
 }
@@ -291,7 +291,7 @@ fn scope_overlays_whole_providers_and_does_not_reuse_another_workspace_identity(
         );
         assert!(runtime.resolve_for(&first, &model()).is_some());
         first_handle
-            .replace(vec![], vec![model().provider_id])
+            .replace(vec![], vec![model().provider_id.clone().unwrap()])
             .unwrap();
         assert!(runtime.providers_for(&first).is_empty());
         assert!(runtime.resolve_for(&first, &model()).is_none());
@@ -315,7 +315,7 @@ fn batched_publication_rejects_partial_conflicts_and_keeps_legacy_out_of_candida
         ..provider()
     };
     let legacy_model = ModelRef {
-        provider_id: legacy.id.clone(),
+        provider_id: Some(legacy.id.clone()),
         ..model()
     };
     let conflict = vec![
@@ -331,7 +331,7 @@ fn batched_publication_rejects_partial_conflicts_and_keeps_legacy_out_of_candida
     let mut legacy_handles = runtime
         .register_adapters(
             vec![(legacy.clone(), adapters(2, &sends))],
-            &[legacy_model.provider_id.clone()],
+            &[legacy_model.provider_id.clone().unwrap()],
         )
         .unwrap();
     assert!(runtime.bind_model(&legacy_model).is_ok());
@@ -374,7 +374,7 @@ fn batched_publication_rejects_partial_conflicts_and_keeps_legacy_out_of_candida
             &mut legacy_handles,
             vec![(
                 ModelProviderInfo {
-                    id: legacy_model.provider_id.clone(),
+                    id: legacy_model.provider_id.clone().unwrap(),
                     ..provider()
                 },
                 equivalent,
@@ -396,7 +396,7 @@ fn batched_publication_rejects_partial_conflicts_and_keeps_legacy_out_of_candida
 fn scoped_default_allows_project_only_configuration_without_replacing_an_unavailable_deployment_default()
  {
     let missing = ModelRef {
-        provider_id: "deployment".into(),
+        provider_id: Some("deployment".into()),
         model_id: "default".into(),
     };
     let runtime = ModelRegistry::new(missing, vec![], BTreeMap::new());
@@ -555,7 +555,7 @@ fn scoped_discovery_preserves_prepared_calls_and_cannot_restore_overridden_route
                     (provider(), adapters(2, &sends)),
                     (legacy.clone(), adapters(3, &sends)),
                 ],
-                vec![model().provider_id],
+                vec![model().provider_id.clone().unwrap()],
                 &[legacy.id.clone()],
             )
             .unwrap();
@@ -601,7 +601,9 @@ fn scoped_discovery_preserves_prepared_calls_and_cannot_restore_overridden_route
             USAGE
         );
 
-        handle.replace(vec![], vec![model().provider_id]).unwrap();
+        handle
+            .replace(vec![], vec![model().provider_id.clone().unwrap()])
+            .unwrap();
         assert_eq!(
             handle.update_catalog(provider(), adapters(2, &sends)),
             Err(ErrorCategory::Unavailable)

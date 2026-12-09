@@ -940,7 +940,7 @@ fn title_plugin_declares_the_model_catalog_as_optional() {
 async fn title_plugin_activates_with_a_published_model_catalog() {
     let dir = tempfile::tempdir().unwrap();
     let catalog = Arc::new(empty_catalog(ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "model".into(),
     }));
     let (runtime, fibers, _backend, _messages) =

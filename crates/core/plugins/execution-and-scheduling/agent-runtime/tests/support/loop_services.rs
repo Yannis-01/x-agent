@@ -175,7 +175,7 @@ async fn collect_and_persist(
         session_id: payload.session_id,
         query_source: context_management_contracts::pending_deps::QuerySource("main".into()),
         model: core_contracts::ModelRef {
-            provider_id: "test".into(),
+            provider_id: Some("test".into()),
             model_id: "test-model".into(),
         },
         messages: Vec::new(),
@@ -615,7 +615,7 @@ pub fn prepared(
     PreparedCall::new(
         ModelInfo {
             model: ModelRef {
-                provider_id: "provider".into(),
+                provider_id: Some("provider".into()),
                 model_id: "model".into(),
             },
             capabilities: Default::default(),
