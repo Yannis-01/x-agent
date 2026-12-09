@@ -1042,6 +1042,11 @@ impl LocalService {
             self.builtin_reattachment.as_ref(),
         )
         .await?;
+        // 三个 context 侧 LLM 服务在模型运行时、权限插件和 HTTP 服务都发布之后挂载：
+        // 模型目录与权限模式查询是可选依赖、HTTP 服务用于注册端点，三者都只在 `apply` 时解析
+        // 一次；`HttpServerService` 由上面的 `prepare_http_services` 发布，早于它的挂载点会让
+        // 端点永远注册不进路由表。
+        super::runtime_plugins::mount_context_llm_services(&mut self.runtime).await?;
         if self.transport.sse {
             self.runtime
                 .mount(

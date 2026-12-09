@@ -1,5 +1,6 @@
 //! context-recap 的业务 trait 接口。
 
+use crate::BoxFuture;
 use crate::context::context_recap::{Language, RecapError, RecapTrigger};
 use crate::transcript::OperationId;
 use crate::{CancellationToken, SessionId};
@@ -16,13 +17,13 @@ pub trait ContextRecapApi: Send + Sync {
     /// - `directory`：工作目录覆写；`None` 时使用会话工作目录。
     /// # 返回值
     /// `Ok`：回顾文本；`Err(RecapError::NoTurn)`：LLM 轮次不足 5（或磁盘回退路径无会话 ID / 转录缺失 / 转录为空），携带提示文案；`Err(RecapError::Api)`：模型 API 失败，携带错误文案；`Err(RecapError::Aborted)`：被 `signal` 中止；`Err(RecapError::Failed)`：快路径无 assistant 消息或文本为空、磁盘回退加载转录失败。
-    fn generate_recap(
-        &self,
-        session_id: &SessionId,
+    fn generate_recap<'a>(
+        &'a self,
+        session_id: &'a SessionId,
         trigger: Option<RecapTrigger>,
         signal: Option<CancellationToken>,
         op_id: OperationId,
         language_override: Option<Language>,
         directory: Option<String>,
-    ) -> Result<String, RecapError>;
+    ) -> BoxFuture<'a, Result<String, RecapError>>;
 }
