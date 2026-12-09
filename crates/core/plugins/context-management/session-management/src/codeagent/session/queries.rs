@@ -10,14 +10,14 @@
 //! 持有：查表只取值的副本，读转录与读元数据都在锁释放之后进行。
 
 use std::collections::HashMap;
-use std::io::ErrorKind;
 use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::Arc;
 
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_meta::MetaValue;
 use context_management_contracts::session::{
-    CrossProjectResumeResult, ExportResponse, ListSessionsParams, Message, MessageBlock,
-    MessageRole, SessionError, SessionInfo, SessionResponse, SessionTime,
+    CrossProjectResumeResult, ExportResponse, ListSessionsParams, SessionError, SessionInfo,
+    SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::{
     ReadOptions, ReadParams, TranscriptError, TranscriptSummary, TranscriptTarget,
@@ -27,11 +27,11 @@ use futures_executor::block_on;
 use serde_json::Value;
 
 use super::codec::{InitInfo, Projected, is_placeholder_title, project};
-use super::export::{
-    plain_filename, render_export, title_filename, with_txt_suffix, write_new_file,
-};
 use super::ids::APP_VERSION;
 use super::session::{Session, map_session_error};
+use crate::codeagent::session_export::{
+    ExportError, ExportRequest, ExportRevision, SessionExport, subagents_enabled,
+};
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session";
@@ -369,73 +369,47 @@ impl Session {
         })
     }
 
-    /// 导出会话为纯文本（AR-SE-45/46）：
+    /// 导出会话为纯文本（AR-SE-45/46/47）：定位输出目录后交给 `session-export` 组件渲染与发布。
     ///
-    /// 1. 先校验文件名：显式给出的 `filename` 必须是纯文件名（非空，不含分隔符、`..`、盘符或根），
-    ///    否则 `InvalidInput`——在任何查找与 I/O 之前拒绝，调用方不能借此写到会话目录之外。
-    /// 2. 定位会话与输出目录：已登记取注册表里的工作目录，未登记取 init 条目记录的目录，都没有
-    ///    → `NotFound`；禁用持久化的会话 → `PersistenceDisabled`。
-    /// 3. 按文件顺序读取全部条目（含死分支）并投影消息，一条消息都没有 → `NotFound`。
-    /// 4. 文件名：显式给出时原样使用（没有 `.txt` 则补上）；否则取标题回退链的结果净化后加
-    ///    `.txt`，首条 prompt 取第一条 user 消息的首个文本块。
-    /// 5. 以独占创建方式写入会话目录：文件已存在 → `FileAlreadyExists`，其他 I/O 失败 → `Internal`。
+    /// 1. 定位会话与输出目录：已登记取注册表里的工作目录，未登记交给组件按 init 条目记录的目录
+    ///    解析，都没有 → `NotFound`；禁用持久化的会话 → `PersistenceDisabled`。
+    /// 2. 其余由 [`SessionExport::export`] 完成：显式文件名在任何查找与 I/O 之前校验（调用方不能
+    ///    借此写到会话目录之外）；按文件顺序读取全部条目并逐条渲染；文件名缺省取标题回退链；
+    ///    以独占创建方式发布，文件已存在 → `FileAlreadyExists`，其他 I/O 失败 → `Internal`。
+    ///    是否追加子代理转录由环境变量 `CODEAGENT3_EXPORT_SUBAGENTS` 决定。
     pub(super) async fn export_session(
         &self,
         session_id: &SessionId,
         filename: Option<&str>,
     ) -> Result<ExportResponse, SessionError> {
-        let filename = filename.map(plain_filename).transpose()?;
         let directory = match self.registered(session_id)? {
             Some(registered) if registered.disable_persistence => {
                 return Err(SessionError::PersistenceDisabled);
             }
-            Some(registered) => registered.cwd,
-            None => recorded_directory(self.load_init(session_id).await?)?,
+            Some(registered) => Some(registered.cwd),
+            None => None,
         };
-        let params = ReadParams {
-            opts: ReadOptions {
-                keep_dead_branches: true,
-                ..ReadOptions::default()
-            },
-            ..ReadParams::default()
-        };
-        let records = self
-            .inner
-            .transcript
-            .api
-            .read_events(&TranscriptTarget::Session(session_id.clone()), &params)
+        let exporter = SessionExport::new(Arc::clone(&self.inner.transcript))
+            .with_metas(Arc::clone(&self.inner.meta));
+        let receipt = exporter
+            .export(
+                ExportRequest {
+                    session_id: session_id.clone(),
+                    revision: ExportRevision::Latest,
+                    directory,
+                    workspace_id: None,
+                    filename: filename.map(str::to_owned),
+                    include_subagents: subagents_enabled(),
+                },
+                None,
+            )
             .await
-            .map_err(map_session_error)?;
-        let messages: Vec<Message> = records
-            .iter()
-            .filter_map(|record| match project(&record.entry) {
-                Projected::Message(message) => Some(message),
-                Projected::Init(_) | Projected::Other => None,
-            })
-            .collect();
-        if messages.is_empty() {
-            return Err(SessionError::NotFound);
-        }
-        let filename = match filename {
-            Some(filename) => with_txt_suffix(filename),
-            None => {
-                let metas = self.session_metas(session_id).await;
-                let title = resolve_title(&metas, first_user_text(&messages).as_deref());
-                title_filename(&title)
-            }
-        };
-        let file_path = directory.join(&filename);
-        let content = render_export(session_id, &directory, &messages);
-        let byte_size =
-            write_new_file(&file_path, &content).map_err(|error| match error.kind() {
-                ErrorKind::AlreadyExists => SessionError::FileAlreadyExists(file_path.clone()),
-                _ => SessionError::Internal(format!("session export failed: {error}")),
-            })?;
+            .map_err(export_error)?;
         Ok(ExportResponse {
-            file_path,
-            filename,
-            message_count: messages.len(),
-            byte_size,
+            file_path: receipt.file_path,
+            filename: receipt.filename,
+            message_count: receipt.message_count,
+            byte_size: receipt.byte_size,
         })
     }
 
@@ -491,6 +465,20 @@ impl Session {
 }
 
 /// 目录过滤条件：`scope = All` 时不过滤；`scope = Project` 而未给出目录时取当前目录。
+/// 导出组件的错误 → 会话错误：入参与未找到原样对应，落盘失败分为「文件已存在」与其他 I/O 失败。
+fn export_error(error: ExportError) -> SessionError {
+    match error {
+        ExportError::InvalidInput(detail) => SessionError::InvalidInput(detail),
+        ExportError::NotFound => SessionError::NotFound,
+        ExportError::FileAlreadyExists(path) => SessionError::FileAlreadyExists(path),
+        ExportError::Cancelled => SessionError::Internal("session export cancelled".to_owned()),
+        ExportError::Transcript(error) => SessionError::Transcript(error),
+        ExportError::Write(detail) => {
+            SessionError::Internal(format!("session export failed: {detail}"))
+        }
+    }
+}
+
 fn filter_directory(params: &ListSessionsParams) -> Result<Option<PathBuf>, SessionError> {
     match params.scope {
         Some(SessionScope::All) => Ok(None),
@@ -554,19 +542,6 @@ pub(crate) fn meta_text<'a>(metas: &'a HashMap<String, MetaValue>, name: &str) -
 /// 文本是否含有非空白字符。
 fn non_blank(text: &str) -> bool {
     !text.trim().is_empty()
-}
-
-/// 消息列表里第一条 user 消息的首个文本块。
-fn first_user_text(messages: &[Message]) -> Option<String> {
-    messages
-        .iter()
-        .filter(|message| message.role == MessageRole::User)
-        .find_map(|message| {
-            message.content.iter().find_map(|block| match block {
-                MessageBlock::Text(text) => Some(text.clone()),
-                _ => None,
-            })
-        })
 }
 
 /// 路径的规范形式：规范化成功取规范路径，目录不存在或无权限时用原路径。
