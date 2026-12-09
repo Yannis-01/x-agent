@@ -434,3 +434,88 @@ async fn recap_endpoint_is_not_registered_on_v1() {
 
     assert_eq!(response.status, 404, "v1 不该有这条路由：{}", response.body);
 }
+
+// ─── 扫描复核补充：斜杠前缀与引用保留 / 建议过滤 / 手动回顾边界 ─────────────
+
+/// AR-PO-02/03 的线上证据：斜杠命令前缀不交模型、原样回拼；模型回复里缺失的
+/// `[Pasted text #N]` 引用追加到结果尾部，不被丢弃。
+#[tokio::test]
+async fn optimize_endpoint_keeps_the_slash_prefix_and_restores_missing_references() {
+    // 模型只回正文：既不带斜杠前缀，也不带引用，二者都必须由服务端补回。
+    let harness = Harness::start(Arc::new(FakeSession::new()), Reply::Text("Trim the log.")).await;
+    let response = call(
+        harness.optimize,
+        "POST",
+        OPTIMIZE_PATH,
+        Some(r#"{"prompt":"/fix trim [Pasted text #1] please"}"#),
+    )
+    .await;
+
+    assert_eq!(response.status, 200, "正文：{}", response.body);
+    let parsed: OptimizePromptResponse = serde_json::from_str(&response.body)
+        .unwrap_or_else(|error| panic!("响应不符合 OptimizePromptResponse：{error}"));
+    let text = parsed.text.expect("ok 分支必须带 text");
+    assert!(text.starts_with("/fix "), "斜杠前缀原样保留：{text}");
+    assert!(text.contains("Trim the log."), "正文保留：{text}");
+    assert!(
+        text.ends_with("[Pasted text #1]"),
+        "缺失引用追加到尾部：{text}"
+    );
+}
+
+/// AR-PSG-03 的线上证据：模型给出的候选命中质量过滤时，端点仍返回 200 且三字段全 null。
+#[tokio::test]
+async fn suggestion_endpoint_returns_all_null_when_the_candidate_is_filtered() {
+    let session = Arc::new(FakeSession::new());
+    seed(&session, 2);
+    // "All done" 命中 done 标记过滤，属于「有建议但被过滤」而不是门控未过。
+    let harness = Harness::start(Arc::clone(&session), Reply::Text("All done")).await;
+    let response = call(
+        harness.suggestion,
+        "POST",
+        &format!("/api/v2/session/{SESSION}/suggestion"),
+        None,
+    )
+    .await;
+
+    assert_eq!(response.status, 200, "正文：{}", response.body);
+    let parsed: SuggestionResponse = serde_json::from_str(&response.body)
+        .unwrap_or_else(|error| panic!("响应不符合 SuggestionResponse：{error}"));
+    assert_eq!(parsed.suggestion, None);
+    assert_eq!(parsed.prompt_id, None);
+    assert_eq!(parsed.generation_request_id, None);
+}
+
+/// AR-RECAP-01 的线上证据：assistant 轮次低于 5 时返回 no-turn 并给出提示文案，
+/// 且不调用模型（假模型只配置了慢回复也不会被等待）。
+#[tokio::test]
+async fn recap_endpoint_reports_no_turn_below_the_minimum() {
+    let session = Arc::new(FakeSession::new());
+    seed(&session, 4);
+    let harness = Harness::start(
+        Arc::clone(&session),
+        Reply::After(Duration::from_millis(50), "不应发生"),
+    )
+    .await;
+    let response = call(
+        harness.recap,
+        "POST",
+        &format!("/api/v2/session/{SESSION}/recap"),
+        Some("{}"),
+    )
+    .await;
+
+    assert_eq!(response.status, 200, "正文：{}", response.body);
+    let parsed: RecapResponse = serde_json::from_str(&response.body)
+        .unwrap_or_else(|error| panic!("响应不符合 RecapResponse：{error}"));
+    assert_eq!(
+        parsed.result,
+        core_wire::responses::session::RecapResponseResult::NoTurn
+    );
+    let text = parsed
+        .text
+        .as_ref()
+        .and_then(|text| text.as_deref())
+        .unwrap_or("");
+    assert!(text.contains("No enough message"), "轮次不足文案：{text}");
+}
