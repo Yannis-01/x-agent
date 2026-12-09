@@ -176,7 +176,7 @@ registrar.register_contract(ctx, sdk_route!(V2, MY_OPERATION), handler)?;
 
 `Contract`、配套的契约类型和 `sdk_route!` 均由 `agent_plugin_http` 导出。handler 的写法与 `register` 相同，可以只接收 query、只接收 JSON 或不带参数。业务应在契约和 handler 中复用同一组 DTO，注册器不会从函数签名推断或核对正文类型。
 
-构建时，导出器链接宿主包含的插件，从注册点取得版本、方法、路径和契约。public 操作进入对应版本的公开 OpenAPI，v2 internal 操作进入内部文档。每个操作只声明一次；将内置契约迁至插件时，应移除原清单里的条目。运行时，只有插件实际执行注册后，该 handler 才能处理请求。
+构建时，导出器链接宿主包含的插件，从注册点取得版本、方法、路径和契约。public 操作进入对应版本的公开 OpenAPI，v2 internal 操作进入内部文档。每个操作只声明一次：`sdk_route!` 在每个文本调用点都产生一个独立的链接期声明，同一契约在第二个调用点重复展开不会复用先前的声明，导出会以 `duplicate OpenAPI operation` 报错，运行期没有任何征兆；多个注册处需要同一契约时，应由唯一的辅助函数返回展开结果并传递。将内置契约迁至插件时，应移除原清单里的条目。运行时，只有插件实际执行注册后，该 handler 才能处理请求。
 
 ### 特性开关
 
