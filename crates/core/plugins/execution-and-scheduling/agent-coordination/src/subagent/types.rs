@@ -29,6 +29,20 @@ pub struct DispatchRecord {
     pub plan: DispatchPlan,
     /// 当前运行状态。
     pub status: SubagentStatus,
+    /// 终止方是否已经认领这次运行。
+    ///
+    /// [`SubagentCoordinator::terminate`] 在 `abort`/`dispose` 之前把它置位；后台监控台账据此把
+    /// 收场写成 `Terminated`，而不是运行报告里的 `Completed`/`Failed`。置位与“是否已经收场”在
+    /// 同一个写锁内完成（`ResultLayer::claim_termination`），因此一条记录不会既被终止方认领、
+    /// 又被运行报告结算——这是竞态里唯一的裁决点。
+    ///
+    /// 续命打开记录时清回 `false`：认领属于上一次运行，不能被新一次运行继承；
+    /// `abort`/`dispose` 失败时 [`SubagentResults::release_termination`] 也把它清回 `false`，
+    /// 因为那次终止没有成立（见 [`crate::subagent::result`] 的模块文档“终止认领”）。
+    ///
+    /// [`SubagentResults::release_termination`]: crate::subagent::SubagentResults::release_termination
+    /// [`SubagentCoordinator::terminate`]: crate::subagent::SubagentCoordinator
+    pub terminating: bool,
     /// 提交给运行时的 submission 标识；尚未受理时为 `None`。
     pub submission_id: Option<String>,
     /// 任务运行时分配的任务编号；未登记后台任务（同步形态）时为 `None`。

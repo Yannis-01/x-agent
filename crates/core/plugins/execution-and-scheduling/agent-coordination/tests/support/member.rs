@@ -1,9 +1,10 @@
 //! 成员台账与生命周期层的最小装配：真实临时目录（档案 / 邮箱 / 指针）加两个上游替身（运行时与会话）。
 //!
-//! 生命周期层要的五个上游里，档案、邮箱、身份三层都需要**真的**目录与**真的**字节（"结算写进
-//! 档案"、"汇报落在 leader 的邮箱分片里"、"成员指针按会话存"这类断言无法在纯内存里做），因此这里
-//! 复用 [`TeamHarness`] 的临时目录；只有运行时与会话换成 [`fake_services`] 的替身——真实插件要经
-//! Cordis 上下文装配，本 crate 的测试不依赖 `cordis-rs`。
+//! 生命周期层要的上游里，档案、邮箱、身份三层都需要**真的**目录与**真的**字节（"结算写进档案"、
+//! "汇报落在 leader 的邮箱分片里"、"成员指针按会话存"这类断言无法在纯内存里做），因此这里复用
+//! [`TeamHarness`] 的临时目录；运行时、会话与任务运行时换成 [`fake_services`] 的替身——真实插件
+//! 要经 Cordis 上下文装配，本 crate 的测试不依赖 `cordis-rs`。任务运行时替身默认可用，成员轮次
+//! 因此真的走一遍"登记 → 结算"；[`MemberHarness::with_tasks`] 注入不可用的替身覆盖降级路径。
 //!
 //! 装配是"一支已经建好的团队 + 在册成员"：生命周期层的用例都从这里出发，分别脚本化运行时状态
 //! （leader 空闲/忙）、终态（完成/失败）与等待闸门（在途轮次）。成员默认只有一个（[`MEMBER`]），
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::TaskRuntimePort;
 use agent_coordination_contracts::team::{
     MailboxEntry, Member, MemberInfo, MemberModel, MemberStatus, StructuredMessage, TeamBackend,
     TeamManifest,
@@ -34,10 +36,13 @@ use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
 
 use codeagent_plugin_agent_coordination::team::{
-    IdentityResolver, LifecycleLayer, MemberLedger, MemberLifecycle, NewMailboxEntry, SpawnMember,
+    IdentityResolver, LifecycleLayer, MemberLedger, MemberLifecycle, NewMailboxEntry,
+    ShutdownCoordinator, SpawnMember,
 };
 
-use super::fake_services::{FakeAgentRuntime, FakeSession, agent_runtime_service, session_service};
+use super::fake_services::{
+    FakeAgentRuntime, FakeSession, FakeTaskRuntime, agent_runtime_service, session_service,
+};
 use super::team::TeamHarness;
 
 /// 用例里的团队名。
@@ -73,6 +78,8 @@ pub struct MemberHarness {
     pub runtime: FakeAgentRuntime,
     /// 会话替身：记录建会话参数、可脚本化"会话已存在"。
     pub session: FakeSession,
+    /// 任务运行时替身：记录成员轮次的登记、结算与终止请求。
+    pub tasks: FakeTaskRuntime,
     /// 生命周期层句柄；克隆共享同一份台账。
     layer: LifecycleLayer,
     /// 共享的成员台账：生命周期层与（装配方给的）关闭协调器拿到的是同一个实例。
@@ -90,7 +97,15 @@ impl Default for MemberHarness {
 
 impl MemberHarness {
     /// 装配一份空的成员工作区：团队尚未建出，用例先调 [`MemberHarness::seed`]。
+    ///
+    /// 任务运行时默认可用：成员轮次因此真的登记一条任务，与"宿主装上了任务注册表"的生产形态
+    /// 一致；覆盖降级路径的用例用 [`MemberHarness::with_tasks`] 注入不可用的替身。
     pub fn new() -> Self {
+        Self::with_tasks(FakeTaskRuntime::available())
+    }
+
+    /// 用给定的任务运行时替身装配：`FakeTaskRuntime::disabled()` 覆盖"端口不可用"的降级路径。
+    pub fn with_tasks(tasks: FakeTaskRuntime) -> Self {
         let team = TeamHarness::new();
         let runtime = FakeAgentRuntime::new();
         let session = FakeSession::new();
@@ -98,7 +113,11 @@ impl MemberHarness {
         let runtime_service: Arc<AgentRuntimeService> =
             Arc::new(agent_runtime_service(runtime.clone()));
         let session_service: Arc<SessionService> = Arc::new(session_service(session.clone()));
-        let ledger = Arc::new(Mutex::new(MemberLedger::new(signal.clone())));
+        let task_runtime: Arc<dyn TaskRuntimePort> = Arc::new(tasks.clone());
+        let ledger = Arc::new(Mutex::new(MemberLedger::new(
+            signal.clone(),
+            task_runtime.clone(),
+        )));
         let layer = LifecycleLayer::new(
             runtime_service,
             session_service,
@@ -106,15 +125,34 @@ impl MemberHarness {
             team.mailbox_service(),
             Arc::new(team.identity()),
             ledger.clone(),
+            task_runtime,
         );
         Self {
             team,
             runtime,
             session,
+            tasks,
             layer,
             ledger,
             signal,
         }
+    }
+
+    /// 用同一组上游（档案、邮箱、身份、台账、任务运行时、代次信号）装配关闭协调器。
+    ///
+    /// 终止用例需要真实的派生路径与真实的终止路径共用一份台账：生命周期层登记出来的轮次必须
+    /// 能被 `terminate` 取消，成员行里的 `task_id` 必须能被收敛链路读到来请求 `stop`。
+    pub fn shutdown(&self) -> ShutdownCoordinator {
+        ShutdownCoordinator::new(
+            Arc::new(agent_runtime_service(self.runtime.clone())),
+            Arc::new(session_service(self.session.clone())),
+            self.team.archive_service(),
+            self.team.mailbox_service(),
+            Arc::new(self.team.identity()),
+            self.ledger.clone(),
+            Arc::new(self.tasks.clone()),
+            self.signal.clone(),
+        )
     }
 
     /// 共享的成员台账句柄：装配方可以把同一个实例交给关闭协调器。
@@ -256,6 +294,19 @@ impl MemberHarness {
     /// 等 [`MEMBER`] 的活跃轮次数到达期望值。
     pub async fn wait_rounds(&self, expected: u32) {
         self.wait_rounds_of(MEMBER, expected).await;
+    }
+
+    /// 等派生进入 `run_agent`；配合 [`FakeAgentRuntime::hold_runs`] 把派生停在提交窗口里。
+    pub async fn wait_run_entry(&self) {
+        let mut waited = Duration::ZERO;
+        while waited < ROUND_TIMEOUT {
+            if self.runtime.run_entries() > 0 {
+                return;
+            }
+            tokio::time::sleep(ROUND_POLL).await;
+            waited += ROUND_POLL;
+        }
+        panic!("the member spawn never entered run_agent");
     }
 
     /// 放行被挂住的终态等待，并等到这一轮结算完（活跃轮次归零）。

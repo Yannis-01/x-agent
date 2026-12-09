@@ -1,4 +1,4 @@
-//! 任务运行时端口的桩：Task 插件还没落地，装配注入它，而不是伪造一个"可用"的后台能力。
+//! 任务运行时端口的桩：宿主没有 `task-jobs` 注册表时，装配注入它，而不是伪造一个"可用"的后台能力。
 //!
 //! # 为什么是桩而不是空实现
 //!
@@ -10,13 +10,12 @@
 //!   降级**，按任务侧真实失败报出。桩永远走不到这一支（探测先说了不可用），但如果上游调用顺序
 //!   变了，返回值仍然是稳定的拒绝，而不是一个看起来成功的假终态。
 //!
-//! 因此这里不给 `register` 返回伪造的任务编号：伪造编号会让任务列表、终止请求与代次清理都指向
-//! 一个不存在的任务，比"不可用"更难诊断。
+//! 因此这里不给 `register` 返回伪造的登记回执：伪造的句柄与输出位置会让任务列表、终止请求与
+//! 代次清理都指向一个不存在的任务，比"不可用"更难诊断。
 
-use agent_coordination_contracts::ports::TaskTerminalResult;
 use agent_coordination_contracts::ports::{
-    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
-    TaskRuntimePort, TaskSnapshot,
+    CancelOrigin, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
+    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
 };
 
 /// 恒不可用的任务运行时桩：宿主没有后台任务能力时由装配注入。
@@ -39,18 +38,11 @@ impl TaskRuntimePort for DisabledTaskRuntime {
         false
     }
 
-    /// 不可用即拒绝；不返回伪造的任务编号。
-    fn register(&self, _registration: TaskRegistration) -> Result<TaskHandle, TaskError> {
-        Err(TaskError::Unavailable)
-    }
-
-    /// 不可用即拒绝；没有可推进的任务。
-    fn mark_running(&self, _handle: &TaskHandle) -> Result<TaskSnapshot, TaskError> {
-        Err(TaskError::Unavailable)
-    }
-
-    /// 不可用即拒绝；桩不提供输出位置。
-    fn output_ref(&self, _handle: &TaskHandle) -> Result<OutputRef, TaskError> {
+    /// 不可用即拒绝；不返回伪造的句柄与输出位置。
+    fn register(
+        &self,
+        _registration: TaskRegistration,
+    ) -> Result<TaskRegistrationReceipt, TaskError> {
         Err(TaskError::Unavailable)
     }
 
@@ -59,7 +51,7 @@ impl TaskRuntimePort for DisabledTaskRuntime {
         &self,
         _handle: &TaskHandle,
         _progress: TaskProgress,
-    ) -> Result<TaskSnapshot, TaskError> {
+    ) -> Result<TaskStatus, TaskError> {
         Err(TaskError::Unavailable)
     }
 
@@ -68,12 +60,16 @@ impl TaskRuntimePort for DisabledTaskRuntime {
         &self,
         _handle: &TaskHandle,
         _result: TaskTerminalResult,
-    ) -> Result<TaskSnapshot, TaskError> {
+    ) -> Result<TaskStatus, TaskError> {
         Err(TaskError::Unavailable)
     }
 
     /// 不可用即拒绝；调用方按"无法请求终止"处理（团队收敛把这一项记成未收敛）。
-    fn stop(&self, _task_id: &TaskId, _origin: CancelOrigin) -> Result<TaskSnapshot, TaskError> {
+    fn stop(&self, _task_id: &TaskId, _origin: CancelOrigin) -> Result<TaskStatus, TaskError> {
         Err(TaskError::Unavailable)
     }
 }
+
+#[cfg(test)]
+#[path = "../../tests/unit/ports/disabled/tests.rs"]
+mod tests;

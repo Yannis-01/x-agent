@@ -580,3 +580,168 @@ async fn attaching_a_task_moves_a_pending_record_to_running() {
     assert_eq!(result.status, SubagentStatus::Running);
     assert_eq!(result.task_id.as_ref().map(TaskId::as_str), Some("task-7"));
 }
+
+#[tokio::test]
+async fn claiming_an_already_terminal_record_returns_its_status() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+    layer
+        .notify_terminal(&plan.agent_id, SubagentStatus::Completed, Some("done"))
+        .await
+        .expect("the first terminal is stored");
+
+    // 已经收场：认领返回既有终态，且不会把记录标成“终止中”。
+    let claim = layer
+        .claim_termination(&plan.agent_id)
+        .await
+        .expect("the record exists");
+    assert_eq!(
+        claim,
+        TerminationClaim::AlreadyTerminal(SubagentStatus::Completed)
+    );
+    let record = layer.record(&plan.agent_id).await.expect("a record");
+    assert!(!record.terminating, "a settled record is never claimed");
+}
+
+#[tokio::test]
+async fn settling_a_claimed_record_writes_terminated_and_ignores_the_report() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    // 终止方先认领；随后运行报告到达，收场仍必须是 `Terminated`。
+    assert_eq!(
+        layer
+            .claim_termination(&plan.agent_id)
+            .await
+            .expect("the record exists"),
+        TerminationClaim::Claimed
+    );
+    let settlement = layer
+        .settle_background(&plan.agent_id, SubagentStatus::Completed, Some("done"))
+        .await
+        .expect("the record exists");
+    assert_eq!(settlement, BackgroundSettlement::Terminated);
+
+    let record = layer.record(&plan.agent_id).await.expect("a record");
+    assert_eq!(record.status, SubagentStatus::Terminated);
+    assert_eq!(record.summary.as_deref(), Some("terminated by caller"));
+    assert!(record.terminal_at.is_some());
+
+    // 首终态生效：再结算一次是 no-op，返回“已经收场”，摘要不被运行报告改写。
+    let again = layer
+        .settle_background(&plan.agent_id, SubagentStatus::Failed, Some("boom"))
+        .await
+        .expect("the record exists");
+    assert_eq!(again, BackgroundSettlement::AlreadyTerminal);
+    let record = layer.record(&plan.agent_id).await.expect("a record");
+    assert_eq!(record.status, SubagentStatus::Terminated);
+    assert_eq!(record.summary.as_deref(), Some("terminated by caller"));
+}
+
+#[tokio::test]
+async fn settling_an_unclaimed_record_writes_the_report_status() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    let settlement = layer
+        .settle_background(&plan.agent_id, SubagentStatus::Failed, Some("boom"))
+        .await
+        .expect("the record exists");
+    assert_eq!(settlement, BackgroundSettlement::Reported);
+
+    let record = layer.record(&plan.agent_id).await.expect("a record");
+    assert_eq!(record.status, SubagentStatus::Failed);
+    assert_eq!(record.summary.as_deref(), Some("boom"));
+    assert!(record.terminal_at.is_some());
+}
+
+#[tokio::test]
+async fn begin_resume_clears_the_termination_claim() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+    assert_eq!(
+        layer
+            .claim_termination(&plan.agent_id)
+            .await
+            .expect("the record exists"),
+        TerminationClaim::Claimed
+    );
+    layer
+        .notify_terminal(
+            &plan.agent_id,
+            SubagentStatus::Terminated,
+            Some("terminated by caller"),
+        )
+        .await
+        .expect("the termination is stored");
+
+    // 续命是同一身份上的新一次运行：上一次运行的终止认领不能继承，否则监控台账会立刻把新运行
+    // 结算成 `Terminated`。
+    layer
+        .begin_resume(&plan.agent_id)
+        .expect("a settled record can be resumed");
+    let record = layer.record(&plan.agent_id).await.expect("a record");
+    assert_eq!(record.status, SubagentStatus::Running);
+    assert!(!record.terminating, "the claim belongs to the previous run");
+    assert!(record.terminal_at.is_none());
+    assert!(record.summary.is_none());
+}
+
+#[tokio::test]
+async fn releasing_a_claim_only_touches_a_record_that_is_still_live() {
+    let layer = layer();
+    let plan = plan("agent-1", "parent");
+    layer.register(plan.clone()).await.expect("a record");
+
+    // 未收场的记录：回滚生效。
+    assert_eq!(
+        layer
+            .claim_termination(&plan.agent_id)
+            .await
+            .expect("the record exists"),
+        TerminationClaim::Claimed
+    );
+    layer
+        .release_termination(&plan.agent_id)
+        .await
+        .expect("the record exists");
+    assert!(
+        !layer
+            .record(&plan.agent_id)
+            .await
+            .expect("a record")
+            .terminating,
+        "a failed termination releases its claim"
+    );
+
+    // 已经收场的记录：回滚不生效（认领属于已经发生的终止）。
+    assert_eq!(
+        layer
+            .claim_termination(&plan.agent_id)
+            .await
+            .expect("the record exists"),
+        TerminationClaim::Claimed
+    );
+    layer
+        .notify_terminal(
+            &plan.agent_id,
+            SubagentStatus::Terminated,
+            Some("terminated by caller"),
+        )
+        .await
+        .expect("the termination is stored");
+    layer
+        .release_termination(&plan.agent_id)
+        .await
+        .expect("the record exists");
+    let record = layer.record(&plan.agent_id).await.expect("a record");
+    assert_eq!(record.status, SubagentStatus::Terminated);
+    assert!(
+        record.terminating,
+        "a settled record keeps the claim it was terminated under"
+    );
+}

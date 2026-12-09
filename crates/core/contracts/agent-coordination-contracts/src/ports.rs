@@ -1,12 +1,23 @@
 //! 任务运行时的领域端口与任务值类型。
 //!
-//! 本模块只声明“后台任务运行时对协同层提供什么”。真正的任务运行时（`TaskService`）
-//! 目前还没有落地：Task 插件实现 [`TaskRuntimePort`]，agent_coordination 插件在装配时
-//! 注入实现，Task 落地之前注入一个恒返回 [`TaskError::Unavailable`] 的桩。
+//! 本模块只声明“后台任务对协同层提供什么”。真实的登记簿是 `task-jobs` 的
+//! `TaskJobs`：它持有任务状态、输出文件与终止闭包，但不执行任务；协同层经本端口登记、
+//! 回报进度、结算与终止，端口的实现（适配器）由插件提供，宿主没有注册表时注入一个恒返回
+//! [`TaskError::Unavailable`] 的桩。
 //!
 //! 端口是同步的：这里的每个方法只是一次台账写入或状态推进，不做执行等待，也就不需要
 //! `BoxFuture`。任务的推进由执行层负责（后台子代理跑在自己的轮次里，团队成员跑在
 //! [`crate::Subagent`] 派发出来的后台轮次里），本端口只记录与结算。
+//!
+//! # 形状是登记簿的子集，不是它的投影
+//!
+//! 端口的形状按“注册表真的能表达什么”裁剪（设计 §7.3）：登记簿在受理时就把任务置为
+//! `Running`，因此没有 `mark_running`（登记即运行中）；输出文件由登记时的启动上下文
+//! 一并给出，因此没有独立的 `output_ref`，输出位置随 [`TaskRegistrationReceipt`] 返回；
+//! 登记簿没有状态版本号，因此 `progress` 与 `finish` 直接返回 [`TaskStatus`]，不返回带
+//! `revision` 的快照；
+//! 终止只经 [`TaskRuntimePort::stop`] 表达，因此 [`TaskTerminalStatus`] 没有 `Stopped`；
+//! 状态被并发改动不是可区分的错误，因此 [`TaskError`] 没有 `Conflict`。
 //!
 //! 两个调用方使用同一个端口但关注点不同：
 //! - `Subagent` 用它登记后台子代理与继承型 fork，并在端口不可用时把后台请求降级为
@@ -14,7 +25,7 @@
 //! - `AgentTeam` 用它登记成员轮次，并在关闭、删除团队或终止成员时请求终止；端口不可用
 //!   时团队不登记任务、不发 `task.*` 通知，成员推进改由插件内的成员台账承担。
 //!
-//! 任务编号与子代理标识不是一回事：[`TaskId`] 是任务运行时分配的任务编号，`AgentId`
+//! 任务编号与子代理标识不是一回事：[`TaskId`] 是任务登记簿分配的任务编号，`AgentId`
 //! 是子会话标识；未登记任务时任务编号一律为 `None`，不得用 `AgentId` 冒充。
 
 use std::path::PathBuf;
@@ -22,10 +33,10 @@ use std::path::PathBuf;
 use agent_runtime_contracts::UsageSummary;
 use core_contracts::SessionId;
 
-/// 任务编号：由任务运行时分配，插件只持有。
+/// 任务编号：由任务登记簿分配，插件只持有。
 ///
 /// 与 `AgentId`（子会话标识）不是一回事：`AgentId` 由执行层按子会话分配，`TaskId`
-/// 由任务运行时在登记受理后返回。子代理与团队两处都只把它当作不透明凭据——持久化、
+/// 由任务登记簿在登记受理后返回。子代理与团队两处都只把它当作不透明凭据——持久化、
 /// 查询和终止时原样带回，不解析、不拼接、不假设格式。
 #[derive(
     Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
@@ -72,7 +83,7 @@ impl From<String> for TaskId {
 
 /// 任务的种类。
 ///
-/// 用来告诉任务运行时“这条任务由谁推进”：本地代理任务由执行层的轮次推进，本地工作流
+/// 用来告诉任务登记簿“这条任务由谁推进”：本地代理任务由执行层的轮次推进，本地工作流
 /// 任务由工作流运行时推进。协同层目前只产生 [`TaskKind::LocalAgent`]；
 /// [`TaskKind::LocalWorkflow`] 是预留取值，工作流侧接入前不会出现。
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
@@ -85,42 +96,105 @@ pub enum TaskKind {
     LocalWorkflow,
 }
 
+/// 创建该任务的工具调用标识。
+///
+/// 只保留“事件里能说明是谁派生的”这一段最小信息：工具调用编号、任务类型、轮次与工具
+/// 自定义字段。它是协同层的领域形状，不是登记簿的类型——适配器逐字段映射到
+/// `task_jobs_contracts::ToolCallRef`，两边字段同名，映射一眼可核对。
+///
+/// 协同层目前一律填 `None`：派发计划里还没有工具调用标识（工具执行上下文没有传进
+/// 派发计划），字段先随形状落地，取值由后续任务补。
+#[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ToolCallRef {
+    /// 工具调用编号：同一次父回合内唯一。
+    pub tool_use_id: String,
+    /// 工具声明的任务类型；未声明时为 `None`。
+    pub task_type: Option<String>,
+    /// 发起该任务的轮次；由工具调用上下文带出，供事件关联。
+    pub turn_id: Option<core_contracts::TurnId>,
+    /// 工具自定义字段；原样透传到任务事件属性。
+    pub attributes: serde_json::Map<String, serde_json::Value>,
+}
+
 /// 登记一次任务所需的全部上下文。
 ///
 /// 由调用方在任务被受理之后、开始执行之前构造：后台子代理与继承型 fork 由
 /// [`crate::Subagent`] 的派发链路填写，团队成员由 `AgentTeam` 的派生链路填写。
-/// 运行时据这些字段把任务归到会话名下，后续按会话清理与统计。
+/// 登记簿据这些字段把任务归到会话名下，后续按会话清理与统计。
+///
+/// # 归属字段的口径（与旧端口相反，不要改回去）
+///
+/// [`TaskRegistration::owner_session_id`] 是**父/leader 会话**，也就是登记簿的
+/// `owner`：`task.*` 事件的 `sessionID`、按会话清理与并发计数都记在这个会话名下，因此
+/// 父级界面能看到自己派生的子代理任务，配额口径也与派发门控一致。
+///
+/// 旧端口把“拥有者”理解成**子会话**，并要求它必须是一个真实存在的会话。那个口径会让
+/// 父会话看不到自己的子代理任务、关闭子会话才清理任务，而且登记簿的 `owner` 本来就不是
+/// 这个意思——这是刻意纠正的行为差异（设计 §7.3），不是笔误。
+///
+/// [`TaskRegistration::parent_session_id`] 是**直接父会话**（嵌套派发时仍然是父级，
+/// 不是顶层会话）；[`TaskRegistration::root_session_id`] 只作诊断与未来分组用，不参与
+/// 归属、清理与鉴权。
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TaskRegistration {
     /// 任务种类；协同层只填 [`TaskKind::LocalAgent`]。
     pub kind: TaskKind,
     /// 任务描述：任务列表展示与结果通知用的简短说明。
     pub description: String,
-    /// 根会话标识：用户直接面对的会话，任务清理与配额统计按它汇总。
+    /// 根会话标识：**只作诊断与未来分组**，不参与归属、清理或鉴权。
+    ///
+    /// 取调用方所在的会话（当前派发链路拿不到真正的顶层会话，因此它是“派发起点”而非
+    /// 用户直接面对的那个会话）。
     pub root_session_id: SessionId,
-    /// 任务拥有者会话：后台子代理是父会话，团队成员是 leader 会话。
+    /// 任务拥有者会话：**父会话 / leader 会话**，即登记簿的 `owner`。
+    ///
+    /// 见类型文档的“归属字段的口径”：这里**不是**子会话，不要恢复旧读法。
     pub owner_session_id: SessionId,
-    /// 直接父会话标识；由主会话直接派发时为 `None`。
+    /// 直接父会话标识；由主会话直接派发时它是调用方会话，嵌套派发时仍是直接父会话。
     pub parent_session_id: Option<SessionId>,
+    /// 创建该任务的工具调用；协同层当前一律填 `None`（见 [`ToolCallRef`]）。
+    pub tool_call: Option<ToolCallRef>,
+    /// 调用方声明的口径：子代理与继承型 fork 为 `true`，团队成员为 `false`。
+    ///
+    /// **当前没有消费者**：上游登记簿（`task-jobs-contracts`）已移除会话级子代理并发计数，
+    /// 适配器只把该值显式丢弃。保留字段是为了让派发链路继续表达“这次登记属于子代理还是团队成员”，
+    /// 等登记簿恢复该概念或换成按任务计数时再接上；在那之前不得据此断言任何计数行为。
+    pub counts_as_subagent: bool,
 }
 
 /// 一次任务登记成功后返回的凭据。
 ///
-/// 调用方必须保留它：后续的 [`TaskRuntimePort::mark_running`]、
-/// [`TaskRuntimePort::output_ref`]、[`TaskRuntimePort::progress`] 与
-/// [`TaskRuntimePort::finish`] 都以它为入参，只按任务编号无法区分同一任务的多次尝试。
+/// 调用方必须保留 [`TaskRegistrationReceipt::handle`]：后续的
+/// [`TaskRuntimePort::progress`] 与 [`TaskRuntimePort::finish`] 都以它为入参。终止是例外：
+/// [`TaskRuntimePort::stop`] 只按 [`TaskId`] 请求终止，不经过句柄。
+///
+/// [`TaskRegistrationReceipt::output`] 是登记时一并给出的输出位置（登记簿在启动闭包里
+/// 创建输出文件）：旧端口要单独调一次 `output_ref`，现在合并进回执，调用方少一次往返，
+/// 也少一个“登记成功但取输出失败”的中间态。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct TaskRegistrationReceipt {
+    /// 任务句柄：`progress` 与 `finish` 的入参；终止只用任务编号。
+    pub handle: TaskHandle,
+    /// 输出位置；任务没有输出文件时为 `None`（由登记时的输出方式决定）。
+    pub output: Option<OutputRef>,
+}
+
+/// 一次任务登记后返回的任务句柄。
+///
+/// 只有任务编号：登记簿按编号定位任务，`progress` 与 `finish` 都以它为入参，同一编号的状态
+/// 推进与结算天然幂等。终止不走句柄——[`TaskRuntimePort::stop`] 直接取任务编号。
+#[derive(
+    Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
+)]
 pub struct TaskHandle {
-    /// 任务编号，由运行时在登记时分配。
+    /// 任务编号，由登记簿在登记时分配。
     pub task_id: TaskId,
-    /// 尝试序号：同一任务每次登记递增，用来区分续命前后的多次尝试。
-    pub attempt: u64,
 }
 
 /// 任务执行进度。
 ///
-/// 执行层每完成一轮就把这一轮的观测值报到运行时；运行时据此判定任务是否停滞
-/// （[`TaskStatus::Stalled`]），并把进度透给关注列表展示的调用方。它不是终态数据，
+/// 执行层每完成一轮就把这一轮的观测值报到登记簿；登记簿据此判活（长时间没有进度与输出
+/// 增长的任务会被标记为停滞）并把进度透给关注列表展示的调用方。它不是终态数据，
 /// 不携带内容或输出。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskProgress {
@@ -132,29 +206,27 @@ pub struct TaskProgress {
 
 /// 任务的运行状态。
 ///
-/// 与 [`TaskTerminalStatus`] 的区别：这里包含未终态的 `Pending`、`Running`、
-/// `Stalled`，用于任务列表与进程重启后的恢复判定；终态结算只用 [`TaskTerminalStatus`]。
+/// 只保留登记簿真的会给出的四个取值：登记即 [`TaskStatus::Running`]（没有 `Pending`），
+/// 停滞是判活派生的内部标记而不是对外状态（没有 `Stalled`）。终态结算用
+/// [`TaskTerminalStatus`]，被终止的任务用 [`TaskStatus::Stopped`]。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskStatus {
-    /// 已登记、尚未开始执行。
-    Pending,
-    /// 正在执行。
+    /// 正在执行；登记成功即进入这个状态。
     Running,
-    /// 长时间没有进度，判定为停滞；仍可恢复，不是终态。
-    Stalled,
     /// 正常完成（终态）。
     Completed,
     /// 执行失败（终态）。
     Failed,
-    /// 被父级、用户、宿主关闭或崩溃恢复结束（终态）。
+    /// 被终止（终态）：父级、用户、宿主关闭或进程重启后的遗留记账。
     Stopped,
 }
 
 /// 任务的终态。
 ///
-/// 由 [`TaskRuntimePort::finish`] 传入。取值与任务通知里的 `completed`/`failed`/
-/// `stopped` 一一对应，消费方不要再从 [`TaskStatus`] 里自行推导终态。
+/// 由 [`TaskRuntimePort::finish`] 传入，只有“跑完了”的两种结局：正常完成与执行失败。
+/// **终止不在这里**——被终止的任务用 [`TaskRuntimePort::stop`] 表达，它是另一条链路
+/// （登记簿的取消闭包），不要在结算里把 `Stopped` 拼回来。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TaskTerminalStatus {
@@ -162,15 +234,12 @@ pub enum TaskTerminalStatus {
     Completed,
     /// 执行失败。
     Failed,
-    /// 被终止：父级、用户、宿主关闭或崩溃恢复；对应子代理状态的
-    /// [`crate::subagent::SubagentStatus::Terminated`]。
-    Stopped,
 }
 
 /// 一次任务的终态结算数据。
 ///
-/// 由执行层在任务结束时构造，交给 [`TaskRuntimePort::finish`]；运行时把它写成任务的
-/// 终态结果，供列表、查询与结果通知读取。
+/// 由执行层在任务结束时构造，交给 [`TaskRuntimePort::finish`]；登记簿把它写进输出
+/// 文件与任务视图，供列表、查询与结果通知读取。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TaskTerminalResult {
     /// 终态。
@@ -181,24 +250,10 @@ pub struct TaskTerminalResult {
     pub usage: Option<UsageSummary>,
 }
 
-/// 一次状态推进之后的观察快照。
-///
-/// 推进与结算方法（[`TaskRuntimePort::mark_running`]、[`TaskRuntimePort::progress`]、
-/// [`TaskRuntimePort::finish`] 与 [`TaskRuntimePort::stop`]）都返回它，调用方不必再查询
-/// 一次；登记不走这里——[`TaskRuntimePort::register`] 只返回 [`TaskHandle`]。`revision`
-/// 是任务状态的版本号，每次状态变化递增；调用方用它比较两次观察之间有没有别的推进，
-/// 它不是带条件的写入令牌。
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct TaskSnapshot {
-    /// 推进之后的状态。
-    pub status: TaskStatus,
-    /// 状态版本号，随状态变化单调递增。
-    pub revision: u64,
-}
-
 /// 请求终止任务的来源。
 ///
-/// 运行时按来源决定如何结算：前三种有可中断的执行，最后一种是进程重启后的记账。
+/// 登记簿只区分“用户发起”与“系统级联”，因此这里按来源归类：前两种是有人在终止，
+/// 后两种是宿主收场（关闭或重启后的补记）。
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CancelOrigin {
@@ -212,35 +267,24 @@ pub enum CancelOrigin {
     Crash,
 }
 
-/// 任务运行时的配额计量。
-///
-/// `slots` 是这次登记占用的并发槽位数。本轮端口不暴露显式预留方法：任务运行时在
-/// [`TaskRuntimePort::register`] 内部结算配额，协同层的派发门控仍自持计数（裁决 5）；
-/// 保留这个类型供 Task 落地后把门控计数换成运行时的配额预留。
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct QuotaReservation {
-    /// 这次登记占用的并发槽位数。
-    pub slots: u32,
-}
-
 /// 后台任务输出文件的引用。
 ///
-/// 任务运行时在登记后创建输出文件，任务结束时写入终态结果；派发链路把同一个位置
-/// 写进后台结果与继承型结果的输出字段，供父级或用户读取。
-#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// 登记簿在登记时创建输出文件，任务结束时写入终态结果；派发链路把同一个位置写进后台
+/// 结果的输出字段，供父级或用户读取。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct OutputRef {
-    /// 输出文件路径，由运行时决定，插件只转发。
+    /// 输出文件路径，由登记簿决定，插件只转发。
     pub path: PathBuf,
 }
 
 /// 任务运行时拒绝或无法完成请求的原因。
 ///
-/// 标记为 `#[non_exhaustive]`：任务运行时落地后可能补出更细的失败原因，消费方必须
-/// 写通配分支。`Display` 只写人能读的说明，不包含文件内容、提示词或绝对路径。
+/// 标记为 `#[non_exhaustive]`：登记簿的映射表可能补出更细的失败原因，消费方必须写通配
+/// 分支。`Display` 只写人能读的说明，不包含文件内容、提示词或绝对路径。
 #[derive(Clone, Debug, Eq, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TaskError {
-    /// 宿主没有可用的任务运行时（Task 插件缺席，或本代次已退出）。
+    /// 宿主没有可用的任务运行时（注册表服务缺席，或本代次已退出）。
     ///
     /// 它不是异常，语义取决于出现的位置：在能力探测阶段看到它（
     /// [`TaskRuntimePort::is_available`] 返回 `false`）是降级信号，后台派发按同步执行、团队不
@@ -248,7 +292,7 @@ pub enum TaskError {
     /// 降级，按任务侧真实失败报出。
     #[error("the task runtime is unavailable")]
     Unavailable,
-    /// 任务编号在运行时里不存在：进程重启后遗留的编号，或来自另一个运行时实例。
+    /// 任务编号在登记簿里不存在：进程重启后遗留的编号，或来自另一个登记簿实例。
     ///
     /// 调用方按“已经结束”处理，不重试；`task_id` 是请求的编号。
     #[error("task {task_id} was not found")]
@@ -256,11 +300,6 @@ pub enum TaskError {
         /// 请求的任务编号。
         task_id: String,
     },
-    /// 任务状态在此期间被别的调用方改过（例如已终态又被要求推进）。
-    ///
-    /// 调用方重新观察一次快照再决定动作，不要原样重试。
-    #[error("the task state changed concurrently")]
-    Conflict,
     /// 配额已满：同一父会话下并发运行的任务达到上限。
     ///
     /// 派发层把它映射为“并发超限”，提示父级等待或减少并发；失败不占用配额。
@@ -276,13 +315,14 @@ pub enum TaskError {
     },
 }
 
-/// 任务运行时端口：登记、推进、结算与终止后台任务。
+/// 任务运行时端口：登记、回报进度、结算与终止后台任务。
 ///
-/// 实现方是未来的 Task 插件；Task 落地之前由插件注入一个恒不可用的桩，因此调用方
-/// 必须先看 [`TaskRuntimePort::is_available`] 再决定是否降级，不能假设方法可用。
+/// 实现方是宿主侧的适配器（把本端口映射到 `task-jobs` 的注册表）；注册表服务缺席时由
+/// 插件注入一个恒不可用的桩，因此调用方必须先看 [`TaskRuntimePort::is_available`] 再决定
+/// 是否降级，不能假设方法可用。
 ///
 /// 端口是同步的，只做台账写入与状态推进：任务本身的执行由调用方（后台子代理轮次、
-/// 团队成员轮次）推进，运行时不会反过来启动或等待执行。
+/// 团队成员轮次）推进，登记簿不会反过来启动或等待执行。
 ///
 /// 对象安全：方法都不带泛型，`Self` 不出现在签名里，因此可以放进 `Arc<dyn
 /// TaskRuntimePort>` 由插件持有、由服务槽转发。
@@ -300,77 +340,57 @@ pub trait TaskRuntimePort: Send + Sync {
     /// 登记一次任务并占用配额。
     ///
     /// 谁在何时调用：`Subagent` 在后台/继承型派发被受理之后、开始执行之前调用；
-    /// `AgentTeam` 在成员轮次被受理之后调用。一次尝试登记一次，续命后重新登记。
+    /// `AgentTeam` 在成员轮次被受理之后调用。一次登记对应一个任务编号；续命重新登记会得到
+    /// 新编号。
     ///
-    /// 成功返回 [`TaskHandle`]，调用方必须保留它来推进与结算。失败时不留下任务记录、
-    /// 不占用配额：`QuotaExhausted` 让派发层提示并发已满，`InvalidInput` 说明登记上下文不完整。
+    /// 成功返回 [`TaskRegistrationReceipt`]：句柄用于 [`TaskRuntimePort::progress`] 与
+    /// [`TaskRuntimePort::finish`]（终止只用任务编号），输出位置随回执一并给出
+    /// （登记簿在启动闭包里创建输出文件）。失败时不留下任务记录、不占用配额：
+    /// `QuotaExhausted` 让派发层提示并发已满，`InvalidInput` 说明登记上下文不完整。
     ///
     /// `Unavailable` 的语义取决于调用点在哪个阶段看到它。能力探测已经说了“不可用”时根本不该
     /// 走到登记，后台派发在那之前就降级同步；已经看到可用、登记却被拒时，端口是在同一次派发里
     /// 反悔，调用方**不回退降级**（回退会重走一遍已完成的准备步骤，把真实故障伪装成别的错误），
     /// 而是按任务侧真实失败报出。
-    fn register(&self, registration: TaskRegistration) -> Result<TaskHandle, TaskError>;
-
-    /// 把已登记的任务标记为正在执行。
-    ///
-    /// 谁在何时调用：执行层在任务真正开始执行时调用一次。`Subagent` 的后台轮次与
-    /// `AgentTeam` 的成员轮次都在其起点调用，用于区分“已登记但还没跑起来”的
-    /// [`TaskStatus::Pending`] 与 [`TaskStatus::Running`]。
-    ///
-    /// 成功返回推进后的快照；`NotFound` 说明任务已随进程重启消失，调用方可以继续执行
-    /// 但不再期待通知；`Conflict` 说明状态已被别处改过（例如登记后立即被终止），调用方
-    /// 应停止推进。
-    fn mark_running(&self, handle: &TaskHandle) -> Result<TaskSnapshot, TaskError>;
-
-    /// 该任务尝试的输出引用。
-    ///
-    /// 谁在何时调用：`Subagent` 在后台子代理与继承型 fork 登记成功之后、提交运行之前各调用
-    /// 一次。后台子代理把位置写进 [`crate::subagent::BackgroundResult::output_path`]；继承型
-    /// fork 的结果载荷没有输出字段，只校验这次引用取得回来，位置由关注方按任务台账查询。
-    ///
-    /// 只转发运行时给出的位置：不在插件里拼接路径，也不要求文件此刻已经存在——运行时在任务
-    /// 结束时写入。
-    ///
-    /// 成功返回该任务的输出引用。只在任务已经登记之后调用，因此它的错误都按“这次尝试没能
-    /// 启动”处理，**不是**降级信号：`Unavailable` 说明端口在登记之后反悔（调用方不回退、不重试，
-    /// 按任务侧真实失败报出），`NotFound` 说明任务已随进程重启消失（按“已经结束”处理）。
-    fn output_ref(&self, handle: &TaskHandle) -> Result<OutputRef, TaskError>;
+    fn register(
+        &self,
+        registration: TaskRegistration,
+    ) -> Result<TaskRegistrationReceipt, TaskError>;
 
     /// 回报一次进度。
     ///
     /// 谁在何时调用：执行层每完成一轮调用一次，`Subagent` 的后台轮次与 `AgentTeam` 的
-    /// 成员轮次共用同一入口。运行时据此判定 [`TaskStatus::Stalled`] 并刷新列表展示。
+    /// 成员轮次共用同一入口。登记簿据此判活并刷新列表展示。
     ///
-    /// 进度不会把任务推进到终态，但可能让运行时把任务标记为 [`TaskStatus::Stalled`]；
-    /// `NotFound` 或 `Conflict` 时调用方忽略即可，不必中止执行。
+    /// 成功返回推进后的状态；进度不会把任务推进到终态。`NotFound` 时调用方忽略即可，
+    /// 不必中止执行。
     fn progress(
         &self,
         handle: &TaskHandle,
         progress: TaskProgress,
-    ) -> Result<TaskSnapshot, TaskError>;
+    ) -> Result<TaskStatus, TaskError>;
 
     /// 以终态结束任务并结算配额。
     ///
-    /// 谁在何时调用：执行层在任务结束时调用一次——完成、失败或已被终止都走这里，
-    /// 由 `Subagent` 的后台轮次与 `AgentTeam` 的成员轮次分别调用。终态之后不得再回到
-    /// `Running`。
+    /// 谁在何时调用：执行层在任务结束时调用一次——完成或失败走这里，**被终止不走这里**
+    /// （终止只经 [`TaskRuntimePort::stop`]）。终态之后不得再回到 `Running`。
     ///
-    /// 成功返回终态快照并释放这次登记占用的配额；`Conflict` 说明任务已被
-    /// [`TaskRuntimePort::stop`] 提前结算，此时保留被终止的终态，覆盖为“完成”不合法。
+    /// 成功返回终态并释放这次登记占用的配额；任务已被 [`TaskRuntimePort::stop`] 提前结算时
+    /// 登记簿保持被终止的终态，不会覆盖为“完成”。
     fn finish(
         &self,
         handle: &TaskHandle,
         result: TaskTerminalResult,
-    ) -> Result<TaskSnapshot, TaskError>;
+    ) -> Result<TaskStatus, TaskError>;
 
     /// 请求终止任务。
     ///
     /// 谁在何时调用：`Subagent` 的终止工具、父会话或父回合的中止级联、
     /// `AgentTeam` 的 `terminate_member`/`shutdown`/删除团队，以及进程重启后的遗留任务
     /// 补记（`CancelOrigin::Crash`）。按 [`CancelOrigin`] 区分来源，便于通知里说明是谁
-    /// 结束的任务。
+    /// 结束的任务；登记簿把它归并成“用户发起”或“系统级联”两种取消原因。
     ///
-    /// 成功返回 [`TaskStatus::Stopped`] 的快照；`NotFound` 按“已经结束”处理；`Conflict`
-    /// 说明任务已进入其他终态，调用方读取快照而不是重试。
-    fn stop(&self, task_id: &TaskId, origin: CancelOrigin) -> Result<TaskSnapshot, TaskError>;
+    /// 成功返回 [`TaskStatus::Stopped`]；`NotFound` 按“已经结束”处理，已是其他终态时
+    /// 登记簿返回它的当前状态而不是重试。
+    fn stop(&self, task_id: &TaskId, origin: CancelOrigin) -> Result<TaskStatus, TaskError>;
 }

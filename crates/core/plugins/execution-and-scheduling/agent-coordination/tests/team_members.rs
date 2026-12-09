@@ -10,8 +10,9 @@ mod support;
 use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::{CancelOrigin, TaskId, TaskKind, TaskTerminalStatus};
 use agent_coordination_contracts::team::{
-    CompletionStatus, IdleReason, MemberStatus, StructuredMessage,
+    CompletionStatus, IdleReason, MemberOperationStatus, MemberStatus, StructuredMessage,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, LoopOutcome, VisibilityStatus,
@@ -20,6 +21,7 @@ use codeagent_plugin_agent_coordination::subagent::WAKEUP_SUMMARY_MAX_CHARS;
 use codeagent_plugin_agent_coordination::team::MemberLifecycle;
 use context_management_contracts::context::PermissionMode;
 use core_contracts::SessionId;
+use support::fake_services::{FAKE_TASK_ID, FakeTaskRuntime};
 use support::member::{
     LEADER_AGENT, LEADER_SESSION, MEMBER, MEMBER_COLOR, MEMBER_SESSION, MemberHarness,
     SECOND_MEMBER, TEAM,
@@ -46,8 +48,14 @@ async fn spawning_a_member_returns_before_the_round_settles() {
     assert_eq!(info.member_agent_id.as_str(), MEMBER_SESSION);
     assert_eq!(info.color.as_deref(), Some(MEMBER_COLOR));
     assert_eq!(
-        info.task_id, None,
-        "task registration belongs to the task service"
+        info.task_id,
+        Some(TaskId::new(FAKE_TASK_ID)),
+        "the accepted round is registered as a task"
+    );
+    assert_eq!(
+        harness.tasks.register_count(),
+        1,
+        "one round registers exactly one task"
     );
     assert_eq!(
         harness.rounds().await,
@@ -170,7 +178,11 @@ async fn a_settled_round_turns_the_member_idle_and_writes_one_report() {
     assert_eq!(*reason, IdleReason::TurnFinished);
     assert_eq!(*completion, CompletionStatus::Completed);
     assert!(failure_reason.is_none());
-    assert!(task_id.is_none(), "no task was registered for this member");
+    assert_eq!(
+        *task_id,
+        Some(TaskId::new(FAKE_TASK_ID)),
+        "the idle report names the round's task"
+    );
     assert_eq!(
         last_turn_summary.as_deref(),
         Some("done"),
@@ -833,5 +845,293 @@ async fn a_pointer_failure_reports_the_metadata_error() {
     assert!(
         harness.runtime.requests().is_empty(),
         "no work is submitted without a membership pointer"
+    );
+}
+
+#[tokio::test]
+async fn a_member_round_registers_one_task_owned_by_the_leader_session() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    harness.runtime.hold_waits();
+
+    let info = harness.spawn().await.expect("the round is accepted");
+
+    assert_eq!(
+        harness.tasks.register_attempts(),
+        1,
+        "one round registers exactly one task"
+    );
+    let registration = &harness.tasks.registrations()[0];
+    assert_eq!(
+        registration.kind,
+        TaskKind::LocalAgent,
+        "a member round is a local agent task"
+    );
+    assert_eq!(
+        registration.description, "explorer round",
+        "the description is stable and human-readable"
+    );
+    assert_eq!(
+        registration.root_session_id,
+        SessionId::from(LEADER_SESSION),
+        "the leader session is the dispatch root"
+    );
+    assert_eq!(
+        registration.owner_session_id,
+        SessionId::from(LEADER_SESSION),
+        "the registry owner is the leader session, never the member session"
+    );
+    assert_eq!(
+        registration.parent_session_id,
+        Some(SessionId::from(LEADER_SESSION)),
+        "the member session is a child of the leader session"
+    );
+    assert!(
+        registration.tool_call.is_none(),
+        "the member round is not created by a tool call"
+    );
+    assert!(
+        !registration.counts_as_subagent,
+        "team members do not count toward the session's subagent budget"
+    );
+    assert_eq!(
+        info.task_id,
+        Some(TaskId::new(FAKE_TASK_ID)),
+        "the member view exposes this round's task id"
+    );
+    assert_eq!(
+        harness.manifest_member().await.task_id,
+        Some(TaskId::new(FAKE_TASK_ID)),
+        "the roster carries the id the terminate path reads"
+    );
+
+    harness.settle().await;
+}
+
+#[tokio::test]
+async fn a_completed_round_settles_the_registered_task_as_completed() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    harness.runtime.hold_waits();
+    harness.spawn().await.expect("the round is accepted");
+
+    harness.settle().await;
+
+    let finishes = harness.tasks.finishes();
+    assert_eq!(finishes.len(), 1, "the round settles its task exactly once");
+    let (handle, result) = &finishes[0];
+    assert_eq!(handle.task_id, TaskId::new(FAKE_TASK_ID));
+    assert_eq!(
+        result.status,
+        TaskTerminalStatus::Completed,
+        "a completed round completes its task"
+    );
+    assert_eq!(
+        result.summary.as_deref(),
+        Some("done"),
+        "the reply becomes the task summary"
+    );
+    assert_eq!(
+        result.usage,
+        Some(MemberHarness::default_usage()),
+        "the run's usage is carried to the task registry"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_round_settles_the_registered_task_as_failed() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    harness.runtime.script_run_outcome(
+        LoopOutcome::Failed,
+        None,
+        Vec::new(),
+        MemberHarness::default_usage(),
+    );
+    harness.runtime.hold_waits();
+    harness.spawn().await.expect("the round is accepted");
+
+    harness.settle().await;
+
+    let finishes = harness.tasks.finishes();
+    assert_eq!(finishes.len(), 1, "the failed round settles its task once");
+    let (_, result) = &finishes[0];
+    assert_eq!(result.status, TaskTerminalStatus::Failed);
+    assert!(
+        result.summary.is_none(),
+        "a failed round has no deliverable summary"
+    );
+    assert!(result.usage.is_none());
+}
+
+#[tokio::test]
+async fn a_disabled_task_runtime_registers_nothing_and_keeps_the_task_id_empty() {
+    let harness = MemberHarness::with_tasks(FakeTaskRuntime::disabled());
+    harness.seed().await;
+    harness.runtime.hold_waits();
+
+    let info = harness.spawn().await.expect("the round is accepted");
+
+    assert_eq!(
+        harness.tasks.register_attempts(),
+        0,
+        "the unavailable port is never asked to register"
+    );
+    assert_eq!(
+        info.task_id, None,
+        "without a task runtime the member view carries no task id"
+    );
+    assert_eq!(
+        harness.manifest_member().await.task_id,
+        None,
+        "the roster keeps the task id empty as well"
+    );
+
+    harness.settle().await;
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "a round without a registration settles no task"
+    );
+}
+
+#[tokio::test]
+async fn a_refused_registration_leaves_the_round_without_a_task() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    // 端口先报可用、登记时才反悔：这是"任务侧真实失败"，不是能力探测阶段的降级。
+    harness.tasks.script_register_unavailable();
+    harness.runtime.hold_waits();
+
+    let info = harness
+        .spawn()
+        .await
+        .expect("the round is accepted without a task");
+
+    assert_eq!(
+        harness.tasks.register_attempts(),
+        1,
+        "the available port is asked exactly once"
+    );
+    assert_eq!(
+        harness.tasks.register_count(),
+        0,
+        "a refused registration leaves no task record"
+    );
+    assert_eq!(
+        info.task_id, None,
+        "a refused registration yields no task id"
+    );
+    assert_eq!(
+        harness.manifest_member().await.task_id,
+        None,
+        "the roster is left unchanged"
+    );
+
+    harness.settle().await;
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "a round without a task finishes nothing"
+    );
+    assert!(
+        harness.tasks.stop_calls().is_empty(),
+        "a round without a task stops nothing"
+    );
+}
+
+#[tokio::test]
+async fn a_round_rejected_by_the_ledger_stops_its_registered_task_once() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    harness.runtime.hold_runs();
+    let layer = harness.layer();
+    let request = harness.request();
+    let spawn = tokio::spawn(async move { layer.spawn(request).await });
+    harness.wait_run_entry().await;
+    // 代次/台账在提交窗口里关闭：派生已经过了"台账是否关闭"的第一道检查，但还没有登记台账。
+    harness.layer().drain_rounds().await;
+    harness.runtime.release_runs();
+
+    let error = spawn
+        .await
+        .expect("the spawn task does not panic")
+        .expect_err("a closed ledger rejects the round");
+    assert!(
+        matches!(error, AgentCoordinationError::Internal { ref detail }
+            if detail == "the member ledger is closed"),
+        "{error:?}"
+    );
+    assert_eq!(
+        harness.tasks.register_count(),
+        1,
+        "the task was registered before the ledger refused the round"
+    );
+    assert_eq!(
+        harness.tasks.stop_calls(),
+        vec![(TaskId::new(FAKE_TASK_ID), CancelOrigin::Shutdown)],
+        "the abandoned task is stopped exactly once"
+    );
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "no monitor exists to finish the abandoned task"
+    );
+}
+
+#[tokio::test]
+async fn a_generation_exit_stops_the_in_flight_rounds_task() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    harness.runtime.hold_waits();
+    harness.spawn().await.expect("the round is accepted");
+
+    harness.signal().cancel();
+    harness.wait_rounds(0).await;
+
+    assert_eq!(
+        harness.tasks.stop_calls(),
+        vec![(TaskId::new(FAKE_TASK_ID), CancelOrigin::Shutdown)],
+        "the generation exit stops the round's task before dropping its settle future"
+    );
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "a cancelled round is not settled by the monitor"
+    );
+
+    // 随后的台账关闭不会重复 stop：监控任务已经退出，没有令牌可取消。
+    harness.layer().drain_rounds().await;
+    assert_eq!(
+        harness.tasks.stop_calls().len(),
+        1,
+        "closing the ledger afterwards does not stop the task a second time"
+    );
+}
+
+#[tokio::test]
+async fn terminating_a_member_stops_its_task_without_settling_it() {
+    let harness = MemberHarness::new();
+    harness.seed().await;
+    harness.runtime.hold_waits();
+    harness.spawn().await.expect("the round is accepted");
+    assert_eq!(harness.rounds().await, 1);
+
+    let result = harness
+        .shutdown()
+        .terminate(TEAM, MEMBER)
+        .await
+        .expect("the termination succeeds");
+
+    assert_eq!(result.status, MemberOperationStatus::Terminated);
+    harness.wait_rounds(0).await;
+    assert_eq!(
+        harness.tasks.stop_calls(),
+        vec![(TaskId::new(FAKE_TASK_ID), CancelOrigin::Parent)],
+        "the terminate path stops the round's task from the parent"
+    );
+    assert!(
+        harness.tasks.finishes().is_empty(),
+        "a terminated round is not also settled as completed"
+    );
+    assert!(
+        harness.leader_mailbox().await.is_empty(),
+        "a terminated round writes no idle report"
     );
 }

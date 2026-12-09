@@ -91,7 +91,7 @@ sequenceDiagram
 
 **v2 实现骨架（逐段可执行）**：成员 run settle → `AgentRuntimeService` 把实例置 `Idle`（实例保留，不自动回收）→ 团队以 CAS 原子写档案 `idle` + 上一轮摘要 → 写邮箱记录（`seq`/`message_id`）→ emit `TeammateIdle` hook → emit `team.member.status.changed(member_status = idle)` → 团队读档案取 `leader_session`（裁决 96）→ 用 `AgentRuntimeService::status(leader_session)` 判 leader 是否 `Idle` → `run_agent(leader_session, steer = Some(true))` 唤醒 leader 新轮 → leader 新轮的 `context/attachments` 瀑布把 `TeammateMailbox` 附件注入上下文。
 
-**成员执行生命周期与任务的关系**：同进程成员把**多个工作轮次维持在同一个成员执行生命周期**中。成员派生时经 `TaskService::register(ctx, TaskRegistration{ kind = local_agent, root_session_id, owner_session_id, parent_session_id, branch_id, description, retention_policy, .. }, quota)` 登记，随后 `mark_running(handle, RunningResources)`；**一轮结束只改档案状态为 `idle`，Task 仍是 `Running`**——Task 执行状态（`Pending → Running → Completed | Failed | Stopped`）与成员状态（`running`/`idle`/`shutdown_requested`）互相独立。成员真正退出时才 `finish(handle, TaskTerminalResult)` 或 `stop(ctx, TaskId, CancelOrigin)`。
+**成员执行生命周期与任务的关系**：同进程成员把**多个工作轮次维持在同一个成员执行生命周期**中。每一轮经 `TaskRuntimePort::register(TaskRegistration{ kind = LocalAgent, root_session_id / owner_session_id = leader 会话, parent_session_id = Some(leader 会话), description = "<成员名> round", counts_as_subagent = false })` 登记**这一轮**的任务；**一轮结束时本轮任务按终态结算、档案状态转 `idle`**——任务执行状态（`Running → Completed | Failed | Stopped`）与成员状态（`running`/`idle`/`shutdown_requested`）互相独立，`Member.task_id` 是最近一轮的编号。终止先于结算时任务由 `stop(ctx, TaskId, CancelOrigin)` 收场；任务运行时不可用时本轮不登记任务，`task_id` 为 `None`。
 
 ```mermaid
 sequenceDiagram

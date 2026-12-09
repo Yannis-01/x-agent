@@ -33,10 +33,10 @@
 //! 2. `ResultLayer::classify`：新运行收场后写入或清掉失败分类，让“这次运行失败了吗、为什么”
 //!    成为台账的当前事实，而不是沿用它失败之前的旧分类。
 //!
-//! # 协调器的四个额外入口
+//! # 协调器与后台台账的额外入口
 //!
-//! 协调器只按 trait 持有本层（`Arc<dyn SubagentResults>`），但它需要的四件事不在“登记、通知、
-//! 查询”的常规写路径上，因此本层额外暴露四个入口：
+//! 协调器只按 trait 持有本层（`Arc<dyn SubagentResults>`），但它需要的几件事不在“登记、通知、
+//! 查询”的常规写路径上，因此本层额外暴露八个入口：
 //!
 //! 1. [`SubagentResults::record`]：读整条记录。终止的归属校验（记录的计划里是不是这个调用方）、
 //!    幂等判断（是否已经收场）与任务编号都需要计划与时间戳，结果投影给不全。
@@ -46,8 +46,27 @@
 //!    `stop`；同步形态从不登记任务，也就不写。
 //! 4. [`SubagentResults::attach_submission`]：三种执行形态在 `run_agent` 返回后把提交标识写回
 //!    台账，供列表/查询与续命对齐运行时里的提交。
+//! 5. [`SubagentResults::rekey`]：继承型在分叉之后把记录与深度登记迁到子会话标识上；契约要求
+//!    记录键等于子会话标识，而计划标识在分叉之前就已铸造。
+//! 6. [`SubagentResults::claim_termination`]：终止方在 `abort`/`dispose` 之前**原子认领**这条
+//!    记录（置 `terminating`）；已经收场时返回既有终态，终止因此是幂等的。
+//! 7. [`SubagentResults::release_termination`]：`abort`/`dispose` 失败（尚未 `stop`）时**回滚**
+//!    认领，让监控台账回到按运行报告结算；已收场或已过 `stop` 的认领不受影响。
+//! 8. [`SubagentResults::settle_background`]：后台监控台账的收场入口。在同一个写锁里做“认领优先”
+//!    的裁决：已认领 → 写 `Terminated`；否则写运行报告给出的终态；已经收场 → 什么都不写。
 //!
-//! 四者都是本层写锁的普通使用者，不引入绕开台账的第二条写路径。
+//! 八者都是本层写锁的普通使用者，不引入绕开台账的第二条写路径。
+//!
+//! # 终止认领（竞态的裁决点）
+//!
+//! 一个正在跑的后台运行可能同时收到两条收场消息：运行报告（`wait_submission` 返回）与终止
+//! （`SubagentCoordinator::terminate`）。谁先写终态谁赢（首终态生效），但“谁先”不能取决于两个
+//! 异步任务谁先被调度，否则同一次终止有时记 `Terminated`、有时记 `Completed`。
+//!
+//! 裁决点是 [`DispatchRecord::terminating`](crate::subagent::types::DispatchRecord)：终止方在
+//! `abort` 之前置位，后台台账在写任何终态之前与它同一个写锁内复读。置位成功的一方决定终态：
+//! 认领先到 → 记录写 `Terminated`、任务登记簿交给终止链路的 `stop`；报告先到 → 记录与任务都按
+//! 报告结算，之后的终止只做幂等返回。两条路径都不再看 `finish` 的返回值。
 //!
 //! # 摘要截断
 //!
@@ -81,6 +100,8 @@ use core_contracts::{AgentId, SessionId};
 use crate::subagent::gating::DispatchGate;
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
 
+use super::TERMINATED_BY_CALLER;
+
 /// 单次结果通知的字符上限（设计 §3.1.6.5 的 8000 字符预算）。
 ///
 /// 超出部分按尾部保留；这是**本层**的上限，通知预算里的条数与总字符数由协调器在发送侧
@@ -98,6 +119,31 @@ pub const WAKEUP_SUMMARY_MAX_CHARS: usize = 120;
 /// 50ms 是“人眼察觉不到、又不会把台账读成忙等”的经验值：同步子代理常在几十毫秒内结束，
 /// 更长的间隔会让父级明显多等一截。
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
+
+/// 一次终止认领的结果。
+///
+/// 认领是终止与运行报告之间的裁决点：置位成功的一方决定终态（见模块文档“终止认领”）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum TerminationClaim {
+    /// 记录仍是活的，终止方已认领：`terminating` 已置位，后续收场必须写 `Terminated`。
+    Claimed,
+    /// 记录已经收场：没有可中断的对象，调用方按幂等返回这个终态。
+    AlreadyTerminal(SubagentStatus),
+}
+
+/// 一次后台收场的裁决结果。
+///
+/// 由 [`SubagentResults::settle_background`] 在一个写锁内产生：认领优先，否则按运行报告写终态。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum BackgroundSettlement {
+    /// 记录没有被终止方认领：本次调用已按运行报告写入终态，调用方仍需结算任务端口。
+    Reported,
+    /// 终止方已认领：本次调用已把记录写成 `Terminated`，任务登记簿的终态由终止链路的 `stop`
+    /// 产生，调用方**不要**再 `finish`。
+    Terminated,
+    /// 记录在本次调用之前已经收场：什么也没写，调用方不要再写任何东西。
+    AlreadyTerminal,
+}
 
 /// 结果层端口：登记、终态通知、单条查询、批量等待与列表。
 ///
@@ -132,9 +178,10 @@ pub trait SubagentResults: Send + Sync {
 
     /// 查询单个子代理的结果视图。
     ///
-    /// 非终态的后台/继承型记录是**正常事实**，不是卡死（裁决 50）：装配完成之前，这两类子代理
-    /// 的任何一次运行都不会走到终态——收场由任务服务结算，而任务服务还没有接线。因此 `Pending`/
-    /// `Running` 的后台记录只说明“任务仍在任务侧推进”，调用方不该据此重试、终止或报告异常。
+    /// 非终态的后台/继承型记录是**正常事实**，不是卡死（裁决 50）：受理到运行收场之间记录就是
+    /// `Running`，终态由后台监控台账（[`crate::subagent::BackgroundLedger`]）在运行报告到达后
+    /// 写入。因此 `Pending`/`Running` 的后台记录只说明“任务仍在任务侧推进”，调用方不该据此重试、
+    /// 终止或报告异常。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
     fn get_result<'a>(
@@ -223,6 +270,66 @@ pub trait SubagentResults: Send + Sync {
         agent_id: &'a AgentId,
         submission_id: String,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+
+    /// 把一条派发记录与它的深度登记迁到新的子代理标识上。
+    ///
+    /// 继承型 fork 先登记计划标识、分叉之后才知道子会话标识；契约要求记录键、深度登记与
+    /// [`SubagentTask::agent_id`](crate::subagent::SubagentTask) 都等于子会话标识，因此在分叉
+    /// 与父链接校验之后、任务登记与运行提交之前调用本方法。计划里的 `agent_id` 同时更新，
+    /// 结果投影与后续提交编号因此都落在同一个标识上。
+    ///
+    /// 旧标识没有登记时是 no-op（直接的执行层调用不经过协调器的登记步骤），调用方不必把
+    /// 它当成失败。记录已经收场时同样迁移：它仍属于这个子代理，只是终态先到了。
+    ///
+    /// 失败约定：无。台账是进程内状态，迁移只做键替换，没有可失败的 I/O。
+    fn rekey<'a>(&'a self, from: &'a AgentId, to: AgentId) -> BoxFuture<'a, ()>;
+
+    /// 原子认领一次终止：把记录置为“终止中”，并回答它是否已经收场。
+    ///
+    /// 置位与“是否已经收场”在同一个写锁内完成，因此它是终止与运行报告之间唯一的裁决点：
+    /// 认领成功的一方决定终态（见模块文档“终止认领”）。认领之后，后台监控台账的
+    /// [`SubagentResults::settle_background`] 会把收场写成 `Terminated`，而不是运行报告里的
+    /// `Completed`/`Failed`。
+    ///
+    /// 同步形态也用这个入口：它的收场由终止链路自己的终态写入完成，认领只用于让“已经收场”
+    /// 的判断保持同一条原子路径。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。
+    fn claim_termination<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>>;
+
+    /// 释放一次尚未生效的终止认领：只在该记录尚未收场时清 `terminating`。
+    ///
+    /// 终止链路在 `stop` 之前失败（`abort`/`dispose` 报错）时调用：那一次终止没有成立，运行仍在
+    /// 继续，监控台账应当回到“按运行报告结算”，不能凭空写 `Terminated`、也不能跳过任务结算。
+    /// 已经收场或没有认领的记录什么也不改。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]。调用方只记 WARN，不掩盖
+    /// 原始的中断/释放错误。
+    fn release_termination<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>>;
+
+    /// 结算一次后台收场：终止认领优先，否则写运行报告给出的终态。
+    ///
+    /// `status` 必须是终态（[`SubagentStatus::Completed`] 或 [`SubagentStatus::Failed`]）：
+    /// 参数错误先于台账状态校验。`summary` 按 [`RESULT_MAX_CHARS`] 截断。
+    ///
+    /// 三种结论见 [`BackgroundSettlement`]：认领过的记录写 `Terminated`（摘要固定为终止文案）；
+    /// 其余按 `status` 写入；已经收场则什么都不写。任务端口的结算由调用方按结论决定——认领过的
+    /// 运行**不**调用 `finish`，它的登记簿终态来自终止链路的 `stop`。
+    ///
+    /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]；状态不是终态 →
+    /// [`AgentCoordinationError::Internal`]。
+    fn settle_background<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        status: SubagentStatus,
+        summary: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>>;
 }
 
 /// 结果层的实现：只有一份台账句柄，内部无可变状态。
@@ -252,11 +359,13 @@ impl ResultLayer {
     ///
     /// 清掉 `terminal_at` 与 `summary`（它们属于已经收场的那次运行），保留 `error_type`：续命
     /// 本身还没失败或成功，分类要等新运行收场由 `classify` 覆盖；保留它让“续命途中”的诊断仍能
-    /// 看到上一次失败的原因。
+    /// 看到上一次失败的原因。同时把终止认领（`terminating`）清回 `false`：那是上一次运行的
+    /// 终止方留下的标记，新一次运行必须能按报告结算。
     ///
     /// 只在恢复层内部使用：它不是结果层对外契约的一部分——trait 上的写读入口是登记、终态通知、
-    /// 单条查询、批量等待、列表，以及协调器需要的记录读取、失败分类与任务编号（共八个方法）；
-    /// “续命占位”只属于恢复层的一次运行，不该成为通用入口。
+    /// 单条查询、批量等待、列表，以及协调器与后台台账需要的记录读取、失败分类、任务编号、提交
+    /// 标识、标识迁移、终止认领、认领回滚与后台收场（共十三个方法）；“续命占位”只属于恢复层的
+    /// 一次运行，不该成为通用入口。
     ///
     /// 失败约定：没有记录 → [`AgentCoordinationError::AgentNotFound`]；记录未收场（`Running`、
     /// `Pending` 或 `Completed` 之外的活状态）→ [`AgentCoordinationError::Internal`]，`detail`
@@ -272,6 +381,8 @@ impl ResultLayer {
             record.status = SubagentStatus::Running;
             record.terminal_at = None;
             record.summary = None;
+            // 认领属于上一次运行：新一次运行没有终止方，监控台账必须能按报告结算它。
+            record.terminating = false;
             record.updated_at = now;
             Ok(())
         });
@@ -351,6 +462,7 @@ impl SubagentResults for ResultLayer {
             let record = DispatchRecord {
                 plan,
                 status: SubagentStatus::Pending,
+                terminating: false,
                 submission_id: None,
                 task_id: None,
                 summary: None,
@@ -530,6 +642,93 @@ impl SubagentResults for ResultLayer {
         submission_id: String,
     ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
         Box::pin(async move { ResultLayer::attach_submission(self, agent_id, &submission_id) })
+    }
+
+    /// 见 [`SubagentResults::claim_termination`]：同一个写锁内判断“是否已收场 + 置 `terminating`”。
+    fn claim_termination<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>> {
+        Box::pin(async move {
+            let claimed = self.gate.update_record(agent_id, |record| {
+                if record_is_terminal(record) {
+                    return TerminationClaim::AlreadyTerminal(record.status);
+                }
+                record.terminating = true;
+                TerminationClaim::Claimed
+            });
+            claimed.ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })
+        })
+    }
+
+    /// 见 [`SubagentResults::rekey`]：把记录与深度登记一起换键。
+    fn rekey<'a>(&'a self, from: &'a AgentId, to: AgentId) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            self.gate.rekey_record(from, to);
+        })
+    }
+
+    /// 见 [`SubagentResults::release_termination`]：尚未收场时清掉 `terminating`。
+    fn release_termination<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move {
+            let released = self.gate.update_record(agent_id, |record| {
+                // 与认领同一口径：已经收场的记录不再改；未收场时无条件清掉落空认领（幂等）。
+                if !record_is_terminal(record) {
+                    record.terminating = false;
+                }
+            });
+            released.ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })
+        })
+    }
+
+    /// 见 [`SubagentResults::settle_background`]：认领优先，否则写运行报告的终态。
+    ///
+    /// 判断与写入在同一个写锁内完成：认领与运行报告的收场不可能都成功，先到的一方决定终态。
+    /// 认领过（`terminating`）时写 [`SubagentStatus::Terminated`]，摘要固定为终止文案
+    /// `terminated by caller`——与终止链路写的是同一句事实。
+    fn settle_background<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        status: SubagentStatus,
+        summary: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
+        Box::pin(async move {
+            // 先校验参数：写错状态是调用方的 bug，不该被“首终态生效”当成重复通知咽下去。
+            if !is_terminal(status) {
+                return Err(AgentCoordinationError::Internal {
+                    detail: format!("the status {status:?} of agent {agent_id} is not terminal"),
+                });
+            }
+            let now = Utc::now();
+            let summary = summary.map(|text| truncate_tail(text, RESULT_MAX_CHARS));
+            let settled = self.gate.update_record(agent_id, |record| {
+                if record_is_terminal(record) {
+                    return BackgroundSettlement::AlreadyTerminal;
+                }
+                if record.terminating {
+                    record.status = SubagentStatus::Terminated;
+                    record.summary = Some(TERMINATED_BY_CALLER.to_owned());
+                    record.updated_at = now;
+                    record.terminal_at = Some(now);
+                    return BackgroundSettlement::Terminated;
+                }
+                record.status = status;
+                record.summary = summary;
+                record.updated_at = now;
+                record.terminal_at = Some(now);
+                BackgroundSettlement::Reported
+            });
+            settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
+                agent_id: agent_id.to_string(),
+            })
+        })
     }
 }
 

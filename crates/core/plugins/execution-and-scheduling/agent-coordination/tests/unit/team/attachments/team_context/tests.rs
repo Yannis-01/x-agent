@@ -1,7 +1,7 @@
-//! 团队上下文静态段：缓存命中的 leader 会话产出附件、序列化后的文本、注销与重复注册。
+//! 团队上下文静态段：缓存命中的 leader 会话产出附件、序列化后的文本、注销与注册编排。
 //!
 //! 用例只需要两个替身：附件服务（记录静态段与序列化器）与团队视图（同步快照读缓存、异步求值读
-//! 上游）。入口见 `src/team/attachments.rs` 里的 `#[cfg(test)] #[path]`。
+//! 上游）。入口见 `src/team/attachments/team_context.rs` 里的 `#[cfg(test)] #[path]`。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -17,7 +17,10 @@ use context_management_contracts::session::{
 };
 use core_contracts::ModelRef;
 
+use super::super::{register, unregister};
 use super::*;
+use agent_coordination_contracts::team::{Identity, TeamRole};
+use core_contracts::AgentId;
 
 /// 用例里的团队名。
 const TEAM: &str = "refactor";
@@ -61,6 +64,15 @@ impl FakeAttachments {
             .sections
             .iter()
             .map(|(_, name, _)| name.clone())
+            .collect()
+    }
+
+    /// 当前已注册的序列化器类型，按注册顺序。
+    fn serializer_types(&self) -> Vec<AttachmentType> {
+        Self::locked(&self.state)
+            .serializers
+            .iter()
+            .map(|(kind, _)| *kind)
             .collect()
     }
 
@@ -340,7 +352,7 @@ async fn unregister_removes_the_static_section() {
 }
 
 #[tokio::test]
-async fn a_second_register_returns_internal() {
+async fn a_second_register_while_the_section_is_live_returns_internal() {
     let source = FakeSource::new(Vec::new());
     let attachments = FakeAttachments::new();
     let service = attachments.service();
@@ -350,13 +362,52 @@ async fn a_second_register_returns_internal() {
 
     assert!(
         matches!(second, Err(AgentCoordinationError::Internal { .. })),
-        "a second registration on the same service is refused: {second:?}"
+        "a second registration while the section is live is refused: {second:?}"
     );
     assert_eq!(
         attachments.section_names(),
         vec![SECTION_NAME.to_owned()],
         "the refused registration does not add a second section"
     );
+    assert_eq!(
+        attachments.serializer_types(),
+        expected_serializers(),
+        "the refused registration does not duplicate a serializer either"
+    );
+}
+
+#[tokio::test]
+async fn a_second_generation_re_registers_after_the_serializers_stay_behind() {
+    // 契约没有注销序列化服务的接口：第二代 `apply` 必然再登记一次同一批 `AttachmentType`。
+    // 这不是错误——静态段在上一代退出时已注销，名字是空的；序列化器的"已注册"只记 DEBUG。
+    let attachments = FakeAttachments::new();
+    let service = attachments.service();
+    let handle = register(&service, Arc::new(FakeSource::new(Vec::new())))
+        .expect("the first registration succeeds");
+    unregister(&service, handle);
+
+    register(&service, Arc::new(FakeSource::new(Vec::new())))
+        .expect("a second generation re-registers without failing over the serializers");
+
+    assert_eq!(
+        attachments.section_names(),
+        vec![SECTION_NAME.to_owned()],
+        "the static section is registered exactly once"
+    );
+    assert_eq!(
+        attachments.serializer_types(),
+        expected_serializers(),
+        "the duplicate serializer registration is tolerated and does not stack up"
+    );
+}
+
+/// 一次 `register` 应登记的序列化器：三个团队附件类型各一个。
+fn expected_serializers() -> Vec<AttachmentType> {
+    vec![
+        AttachmentType::TeamContext,
+        AttachmentType::TeammateMailbox,
+        AttachmentType::TeammateHeartbeatStatus,
+    ]
 }
 
 #[tokio::test]
@@ -386,18 +437,64 @@ async fn refreshing_the_cache_rewrites_and_clears_the_snapshot() {
     );
 }
 
+/// 一份 leader 身份的载荷。
+fn leader_identity() -> Identity {
+    Identity {
+        team_id: "team-1".to_owned(),
+        team_name: TEAM.to_owned(),
+        member_id: "lead".to_owned(),
+        member_name: "leader".to_owned(),
+        color: None,
+        role: TeamRole::Leader,
+        member_agent_id: AgentId::from("lead"),
+    }
+}
+
+#[test]
+fn the_leader_identity_cache_holds_positive_and_negative_answers() {
+    let cache = TeamContextCache::new();
+    let session = SessionId::from(LEADER);
+
+    assert_eq!(
+        cache.cached_leader_identity(&session),
+        None,
+        "nothing is cached before the first lookup"
+    );
+
+    // 否定答案也要缓存：普通会话每轮都会反查一次，不缓存就会反复枚举档案。
+    cache.set_leader_identity(session.clone(), None);
+    assert_eq!(cache.cached_leader_identity(&session), Some(None));
+
+    cache.set_leader_identity(session.clone(), Some(leader_identity()));
+    assert_eq!(
+        cache.cached_leader_identity(&session),
+        Some(Some(leader_identity()))
+    );
+
+    cache.forget_leader_identity(&session);
+    assert_eq!(cache.cached_leader_identity(&session), None);
+}
+
 #[test]
 fn clearing_every_snapshot_drops_the_whole_cache() {
     // 代次退出用 clear_all 丢掉整份缓存：一个会话都没留下，下一代才不会读到上一代的名册。
     let cache = TeamContextCache::new();
     cache.set(SessionId::from(LEADER), payload());
     cache.set(SessionId::from(OTHER), payload());
+    cache.set_leader_identity(SessionId::from(LEADER), Some(leader_identity()));
+    cache.set_leader_identity(SessionId::from(OTHER), None);
     assert!(cache.get(&SessionId::from(LEADER)).is_some());
 
     cache.clear_all();
 
     assert_eq!(cache.get(&SessionId::from(LEADER)), None);
     assert_eq!(cache.get(&SessionId::from(OTHER)), None);
+    assert_eq!(
+        cache.cached_leader_identity(&SessionId::from(LEADER)),
+        None,
+        "the leader identity cache is dropped with the roster snapshots"
+    );
+    assert_eq!(cache.cached_leader_identity(&SessionId::from(OTHER)), None);
     // 幂等：再清一次仍然是空的，不会把状态弄坏。
     cache.clear_all();
     assert_eq!(cache.get(&SessionId::from(LEADER)), None);

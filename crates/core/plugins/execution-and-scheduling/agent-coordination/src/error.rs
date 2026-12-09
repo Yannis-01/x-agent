@@ -16,7 +16,7 @@
 
 use agent_coordination_contracts::{AgentCoordinationError, TaskError};
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
-use context_management_contracts::session::{SessionError, session_fork::ForkError};
+use context_management_contracts::session::{ForkError, SessionError};
 use core_contracts::SessionId;
 
 /// 映射 `AgentRuntimeService` 的调用错误。
@@ -88,14 +88,17 @@ pub(crate) fn session_error(
     }
 }
 
-/// 映射 `SessionForkService` 的调用错误。
+/// 映射 `SessionApi::fork_session` 的调用错误。
+///
+/// `Unsupported` 是**能力缺口**（宿主实现的 `SessionApi` 走了 trait 缺省实现），归到
+/// [`AgentCoordinationError::BackgroundUnavailable`]：调用方据此知道换宿主或换形态才有意义。
 ///
 /// `SessionNotFound` 用调用点已知的源会话标识补全。
 ///
-/// `Persistence` 归到 [`AgentCoordinationError::Internal`]：分叉服务在场却分叉失败是**真实失败**，
-/// 不是“本宿主无法提供后台执行”的降级信号。`BackgroundUnavailable` 的语义是能力缺席（调用方
-/// 换宿主或换形态才有意义），把持久化故障说成能力缺席会让调用方误以为绕开就行，也让运维看不到
-/// 故障。`detail` 保留上游原因，桩实现（“会话分叉尚未实现”）与真实持久化故障因此可以区分。
+/// `Persistence` 归到 [`AgentCoordinationError::Internal`]：分叉能力在场却分叉失败是**真实失败**，
+/// 不是“本宿主无法提供后台执行”的降级信号。把持久化故障说成能力缺席会让调用方误以为绕开就行，
+/// 也让运维看不到故障。`detail` 保留上游原因，桩实现（“会话分叉尚未实现”）与真实持久化故障
+/// 因此可以区分。
 ///
 /// `AnchorNotFound` 与 `InvalidInput` 归到 [`AgentCoordinationError::Internal`]，理由与
 /// [`session_error`] 相同：契约层还没有「调用方可修正的入参错误」变体，缺口有意留着，等
@@ -104,6 +107,7 @@ pub(crate) fn session_error(
 /// `detail` 是上游原文，按模块级规则不得进入工具载荷、SSE 正文或日志属性。
 pub(crate) fn fork_error(session_id: &SessionId, error: ForkError) -> AgentCoordinationError {
     match error {
+        ForkError::Unsupported => AgentCoordinationError::BackgroundUnavailable,
         ForkError::SessionNotFound => AgentCoordinationError::SessionNotFound {
             session_id: session_id.to_string(),
         },
@@ -125,15 +129,15 @@ pub(crate) fn fork_error(session_id: &SessionId, error: ForkError) -> AgentCoord
 /// 按同步执行，团队不登记任务。其余任务侧失败归到 [`AgentCoordinationError::Task`]，`detail`
 /// 保留任务编号与可读原因。尾部通配分支与 [`agent_error`] 同理：新增的上游变体先落 `Task`。
 ///
+/// 端口没有 `Conflict` 变体：登记簿不暴露状态版本号，状态被并发改动不是可区分的失败，因此
+/// 这里也没有对应的分支。
+///
 /// `detail` 是上游原文，按模块级规则不得进入工具载荷、SSE 正文或日志属性。
 pub(crate) fn task_error(error: TaskError) -> AgentCoordinationError {
     match error {
         TaskError::Unavailable => AgentCoordinationError::BackgroundUnavailable,
         TaskError::NotFound { task_id } => AgentCoordinationError::Task {
             detail: format!("task {task_id} was not found"),
-        },
-        TaskError::Conflict => AgentCoordinationError::Task {
-            detail: "the task state changed concurrently".into(),
         },
         TaskError::QuotaExhausted => AgentCoordinationError::Task {
             detail: "the task quota is exhausted".into(),
