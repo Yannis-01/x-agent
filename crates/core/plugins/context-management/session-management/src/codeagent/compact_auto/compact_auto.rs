@@ -213,10 +213,8 @@ impl CompactAuto {
     async fn start_compaction(&self, payload: AutoTurnStart, tokens: u64) {
         // 在途标记由守卫复位：流程正常结束走 `record_outcome`，future 被丢弃（运行取消）时
         // 由守卫的 Drop 兜底，避免同一会话之后的自动压缩被静默跳过。
-        let _in_flight = InFlightCompaction::new(
-            Arc::clone(&self.sessions),
-            payload.session_id.clone(),
-        );
+        let _in_flight =
+            InFlightCompaction::new(Arc::clone(&self.sessions), payload.session_id.clone());
         let compact = match self.run.get::<CompactService>() {
             Ok(compact) => compact,
             Err(error) => {

@@ -451,6 +451,45 @@ fn prompt_too_long_without_trimmable_history_stops_without_resending() {
 }
 
 #[test]
+fn exhaustion_after_the_response_started_is_not_prompt_too_long() {
+    // 提示词是否过长在模型开始回答之前就已确定：已经开始输出后的资源耗尽是响应被截断。
+    assert_eq!(
+        stream_failure(ErrorCategory::ResourceExhausted, true),
+        CompactError::Engine("summary response exceeded the model transport byte limit".to_owned())
+    );
+    assert_eq!(
+        stream_failure(ErrorCategory::ResourceExhausted, false),
+        CompactError::PromptTooLong
+    );
+    assert_eq!(
+        stream_failure(ErrorCategory::Timeout, true),
+        CompactError::Engine("summary model call failed: Timeout".to_owned())
+    );
+}
+
+#[test]
+fn a_response_cut_mid_stream_is_not_retried_as_prompt_too_long() {
+    let error =
+        CompactError::Engine("summary response exceeded the model transport byte limit".to_owned());
+    let client = FakeClient::sequence(vec![Err(error.clone()), Ok("unused".to_owned())]);
+
+    let outcome = compact(
+        &engine(client.clone()),
+        &request(tool_conversation()),
+        None,
+        None,
+        None,
+    );
+
+    assert_eq!(outcome, Err(error));
+    assert_eq!(
+        client.prompts().len(),
+        1,
+        "响应被截断时不重发裁剪后的提示词"
+    );
+}
+
+#[test]
 fn oversized_transcripts_are_truncated_below_the_request_limit() {
     let huge = "x".repeat(300_000);
     let messages = vec![

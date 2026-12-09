@@ -452,18 +452,10 @@ impl SummaryClient for RuntimeSummaryClient {
                         transcript_chars,
                         "compact_llm_model_call_started"
                     );
+                    // 只在终态分块之前收到过其他分块时才有值：表示模型已经开始输出。
                     let mut first_chunk_ms: Option<u64> = None;
                     let mut chunks = prepared.stream(call);
                     while let Some(chunk) = chunks.next().await {
-                        if first_chunk_ms.is_none() {
-                            first_chunk_ms = Some(elapsed_ms(started));
-                            tracing::debug!(
-                                target: LOG_TARGET,
-                                session_id = %session_id,
-                                elapsed_ms = first_chunk_ms,
-                                "compact_llm_model_first_chunk"
-                            );
-                        }
                         match chunk {
                             Chunk::Finish(Ok(reply)) => {
                                 let mut text = String::new();
@@ -499,9 +491,22 @@ impl SummaryClient for RuntimeSummaryClient {
                                     category = ?failure.category,
                                     "compact_llm_model_call_failed"
                                 );
-                                return Err(map_model_failure(failure.category));
+                                return Err(stream_failure(
+                                    failure.category,
+                                    first_chunk_ms.is_some(),
+                                ));
                             }
-                            _ => {}
+                            _ => {
+                                if first_chunk_ms.is_none() {
+                                    first_chunk_ms = Some(elapsed_ms(started));
+                                    tracing::debug!(
+                                        target: LOG_TARGET,
+                                        session_id = %session_id,
+                                        elapsed_ms = first_chunk_ms,
+                                        "compact_llm_model_first_chunk"
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(CompactError::Engine(
@@ -539,6 +544,18 @@ fn map_model_failure(category: ErrorCategory) -> CompactError {
         // 契约没有独立的 prompt-too-long 类别：资源耗尽按 PTL 交给两阶段恢复。
         ErrorCategory::ResourceExhausted => CompactError::PromptTooLong,
         category => CompactError::Engine(format!("summary model call failed: {category:?}")),
+    }
+}
+
+/// 摘要流以失败结束时映射为压缩错误；`response_started` 表示失败前已经收到过分块。
+fn stream_failure(category: ErrorCategory, response_started: bool) -> CompactError {
+    match (category, response_started) {
+        // 提示词过长在模型开始回答前就会被拒绝；开始输出之后的资源耗尽是响应体超过
+        // 模型传输层的字节上限被截断，裁剪提示词重发无济于事。
+        (ErrorCategory::ResourceExhausted, true) => CompactError::Engine(
+            "summary response exceeded the model transport byte limit".to_owned(),
+        ),
+        (category, _) => map_model_failure(category),
     }
 }
 

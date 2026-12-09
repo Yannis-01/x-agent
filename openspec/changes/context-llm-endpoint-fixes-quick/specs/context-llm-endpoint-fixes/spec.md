@@ -28,13 +28,17 @@
 - **WHEN** 两次改写均为 3001 个字符
 - **THEN** 返回 `Err(OutputTooLong { original: "fix the login flow" })`，模型被调用 2 次而不是 3 次
 
-### Requirement: Optimize default timeout
+### Requirement: Optimize disables model thinking and keeps the default timeout
 
-`settings.promptOptimizer.timeoutMs` 未配置时，`optimize-prompt` 的单次模型调用时限 SHALL 为 120000 ms；配置了该值时 SHALL 使用配置值。模型调用失败（含超时）SHALL 不重试。
+`optimize-prompt` 的改写调用 SHALL 要求模型关闭思考，且该要求 SHALL 只作用于这一次调用，不改变会话里其他模型调用的思考设置。`settings.promptOptimizer.timeoutMs` 未配置时时限 SHALL 保持 30000 ms；配置了该值时 SHALL 使用配置值。模型调用失败（含超时）SHALL 不重试。
+
+#### Scenario: Rewrite call
+- **WHEN** `optimize-prompt` 调用模型改写
+- **THEN** 模型调用时的思考开关为「关闭」
 
 #### Scenario: Default timeout
 - **WHEN** 配置整键缺失
-- **THEN** `PromptOptimizerConfig::default().timeout_ms` 为 `120000`
+- **THEN** `PromptOptimizerConfig::default().timeout_ms` 为 `30000`
 
 ### Requirement: CJK-aware suggestion filtering
 
@@ -64,13 +68,21 @@ suggestion 的质量过滤 SHALL 按词数判断而不是按空白切分数量�
 - **WHEN** 候选为「打开文件。然后保存」
 - **THEN** 以 `multiple_sentences` 过滤；「打开文件，然后保存」不被过滤
 
-### Requirement: Recap turn diagnostics
+### Requirement: Recap gate counts user input
 
-`recap` 在 assistant 轮次不足 `MIN_LLM_TURNS_FOR_RECAP` 时 SHALL 保持返回 `NoTurn`，并 SHALL 记录一条 debug 日志，带上会话 ID、统计到的轮次数与消息条数。
+`recap` 的轮次门控 SHALL 按「模型回复轮次 + 用户输入轮次」计数，阈值保持 5：用户发起的对话或命令消息每条计一轮，包括模型尚未回复的消息；附件、钩子结果与压缩、回退边界 SHALL 不计入。轮次不足时 SHALL 返回 `NoTurn`，并 SHALL 记录一条 debug 日志，带上会话 ID、轮次总数、两类轮次数与消息条数。
+
+#### Scenario: User sends complete the count
+- **WHEN** 会话里有 3 组「用户输入 / 模型回复」
+- **THEN** 轮次为 6，生成回顾并调用模型 1 次
+
+#### Scenario: Unanswered user send
+- **WHEN** 会话里有 2 组「用户输入 / 模型回复」和 1 条尚未回复的用户消息
+- **THEN** 轮次为 5，生成回顾
 
 #### Scenario: Insufficient turns
-- **WHEN** 会话消息里去重后的 assistant 回应少于 5 个
-- **THEN** 返回 `NoTurn`，日志事件 `recap_insufficient_llm_turns` 带 `llm_turns` 与 `messages`
+- **WHEN** 会话里只有 2 组「用户输入 / 模型回复」，另有 user 角色的附件与压缩边界
+- **THEN** 轮次为 4，返回 `NoTurn` 且不调用模型，日志事件 `recap_insufficient_turns` 带 `turns`、`llm_turns`、`user_turns` 与 `messages`
 
 ### Requirement: Auto compaction in-flight guard
 
@@ -91,3 +103,11 @@ compact-llm SHALL 在每次摘要模型调用开始时记录 `compact_llm_model_
 #### Scenario: Call completes
 - **WHEN** 摘要模型调用返回终态
 - **THEN** 依次出现 `compact_llm_model_call_started` 与结束事件，两者带相同的 `session_id`
+
+### Requirement: Truncated summary stream fails without resending
+
+当摘要模型调用在已经输出过分块之后以资源耗尽结束时，compact-llm SHALL 以说明「摘要响应超过模型传输字节上限」的错误结束本次压缩，SHALL NOT 按提示词过长裁剪后重发。尚未收到任何分块就以资源耗尽结束时 SHALL 继续按提示词过长处理。
+
+#### Scenario: Response cut after it started
+- **WHEN** 摘要调用收到过分块后以 `ResourceExhausted` 结束
+- **THEN** 压缩以 `summary response exceeded the model transport byte limit` 结束，摘要提示词只发出 1 次
