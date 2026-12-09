@@ -4,6 +4,9 @@
 //! 其余检查的常量与判定语义按设计稿的描述自拟，逐项标了 `TODO(design)`。为了不引入
 //! `regex` 依赖，所有检查都是手写判定：词边界按 ASCII 字母数字判断，正则等价关系写在
 //! 每个检查的注释里。
+//!
+//! 词数与多句判定对中日韩文本单独处理：词数按每两个表意文字计一个词（`count_words`），
+//! 中文句末标点 `。！？` 也作为句子边界；只按空白切分时没有空白的中文整句会被算成 1 个词。
 
 /// 建议的词数上限：超过即视为一段话而不是下一步输入（AR-PSG-03）。
 pub const MAX_SUGGESTION_WORDS: usize = 12_usize;
@@ -18,6 +21,13 @@ pub const MAX_SUGGESTION_CHARS: usize = 100_usize;
 pub const ALLOWED_SINGLE_WORDS: [&str; 17] = [
     "yes", "yeah", "yep", "yea", "yup", "sure", "ok", "okay", "push", "commit", "deploy", "stop",
     "continue", "check", "exit", "quit", "no",
+];
+
+/// 单词建议的中文白名单：与 [`ALLOWED_SINGLE_WORDS`] 同义，在同一处判定。
+///
+/// TODO(design): 设计稿只给了英文白名单；中文等价词按同义关系自拟，待设计稿确认。
+pub const ALLOWED_SINGLE_WORDS_CJK: [&str; 14] = [
+    "继续", "好的", "好", "是的", "对", "可以", "行", "提交", "推送", "部署", "停止", "退出", "检查", "开始",
 ];
 
 /// `done` 检查的完成标记：候选只是对上一轮的收尾确认，不是下一步输入。
@@ -208,8 +218,11 @@ pub fn should_filter_suggestion(text: &str) -> Option<FilterReason> {
     if has_prefixed_label(text) {
         return Some(FilterReason::PrefixedLabel);
     }
-    let words = text.split_whitespace().count();
-    if words == 1 && !is_slash_command(text) && !ALLOWED_SINGLE_WORDS.contains(&normalized.as_str())
+    let words = count_words(text);
+    if words == 1
+        && !is_slash_command(text)
+        && !ALLOWED_SINGLE_WORDS.contains(&normalized.as_str())
+        && !ALLOWED_SINGLE_WORDS_CJK.contains(&text)
     {
         return Some(FilterReason::TooFewWords);
     }
@@ -302,11 +315,66 @@ fn is_word_char(character: char) -> bool {
     character.is_ascii_alphanumeric() || character == '_'
 }
 
+/// 候选的词数：按空白分段后逐段累计，见 [`words_in_segment`]。
+///
+/// 只按空白切分时，没有空白的中文整句会算成 1 个词并被 `too_few_words` 丢弃；这里让每个
+/// 中日韩表意文字占半个词，使 12 词的上限对应约 24 个汉字，英文文本的计数与空白切分一致。
+fn count_words(text: &str) -> usize {
+    text.split_whitespace().map(words_in_segment).sum()
+}
+
+/// 一个空白分隔段的词数：每两个中日韩表意文字计一个词（向上取整），其中的非中日韩字母数字
+/// 连续段每段计一个词；两者都没有的段（纯标点）仍计一个词。
+fn words_in_segment(segment: &str) -> usize {
+    let mut ideographs = 0_usize;
+    let mut other_words = 0_usize;
+    let mut inside_other_word = false;
+    for character in segment.chars() {
+        if is_cjk(character) {
+            ideographs = ideographs.saturating_add(1);
+            inside_other_word = false;
+        } else if character.is_alphanumeric() {
+            if !inside_other_word {
+                other_words = other_words.saturating_add(1);
+            }
+            inside_other_word = true;
+        } else {
+            inside_other_word = false;
+        }
+    }
+    let count = ideographs.div_ceil(2).saturating_add(other_words);
+    if count == 0 { 1 } else { count }
+}
+
+/// 是否中日韩文字：平假名与片假名、统一表意文字（含扩展与兼容区）、谚文音节。
+fn is_cjk(character: char) -> bool {
+    matches!(
+        u32::from(character),
+        0x3040..=0x30FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0x20000..=0x2FA1F
+    )
+}
+
 /// 多句判定，等价于 `[.!?]\s+[A-Z]`：句末标点后跟空白再跟大写字母。
+///
+/// 中文句末标点 `。！？` 之后不要求空白与大写：后面紧跟任意非标点字符即算新句。
 fn has_multiple_sentences(text: &str) -> bool {
     let characters = text.chars().collect::<Vec<_>>();
     let mut index = 0;
     while index < characters.len() {
+        if matches!(characters[index], '。' | '！' | '？') {
+            let mut next = index + 1;
+            while next < characters.len() && characters[next].is_whitespace() {
+                next += 1;
+            }
+            if next < characters.len() && characters[next].is_alphanumeric() {
+                return true;
+            }
+        }
         if matches!(characters[index], '.' | '!' | '?') {
             let mut next = index + 1;
             let mut saw_whitespace = false;
