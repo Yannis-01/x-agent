@@ -272,6 +272,8 @@ where
         let admission = ev::AgentInputAdmission {
             current: agent_instance.current_options()?,
             requested: requested.clone(),
+            // 准入时尚未接入调用方继承树，保持未知。
+            caller_tree: None,
         };
         self.ctx
             .waterfall::<ev::AgentInputAdmissionWaterfall, _, _>(admission, |_| async move {

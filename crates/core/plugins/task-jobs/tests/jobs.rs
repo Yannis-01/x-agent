@@ -487,23 +487,23 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
         )
         .await
         .unwrap();
-    let service = ctx
+    let jobs = ctx
         .get::<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>()
         .unwrap()
-        .call(|service, _| service.clone())
+        .call(|jobs, _| jobs.registry().clone())
         .unwrap();
-    let owned = service
+    let owned = jobs
         .start(spec("session-1", Termination::Unsupported), noop_launch())
         .unwrap();
-    let other = service
+    let other = jobs
         .start(spec("session-2", Termination::Unsupported), noop_launch())
         .unwrap();
     ctx.emit::<SessionClosedEvent>(SessionClosedPayload {
         session_id: SessionId::new("session-1"),
     })
     .unwrap();
-    assert!(service.get(&owned).is_none());
-    assert!(service.get(&other).is_some());
+    assert!(jobs.get(&owned).is_none());
+    assert!(jobs.get(&other).is_some());
     fiber.dispose().await.unwrap();
 }
 

@@ -1,6 +1,5 @@
 //! 注册表记录与状态迁移。
 
-use core_contracts::SessionId;
 use std::{
     sync::{
         Arc, Mutex,
@@ -8,9 +7,7 @@ use std::{
     },
     time::{SystemTime, UNIX_EPOCH},
 };
-use task_jobs_contracts::{
-    JobId, JobSpec, JobStatus, JobView, ProgressReport, StopCause, StopResult, Terminal,
-};
+use task_jobs_contracts::{JobId, JobSpec, JobStatus, StopCause};
 use tokio::sync::{oneshot, watch};
 
 /// 一个登记在册的任务。
@@ -43,74 +40,7 @@ pub struct JobRecord {
     pub(super) supervised: AtomicBool,
 }
 
-/// 注册表对外发布的 Cordis 服务。
-#[derive(Clone)]
-pub struct TaskJobsService(Arc<dyn task_jobs_contracts::TaskJobs>);
-
-impl TaskJobsService {
-    pub fn new(registry: Arc<dyn task_jobs_contracts::TaskJobs>) -> Self {
-        Self(registry)
-    }
-
-    pub fn registry(&self) -> &Arc<dyn task_jobs_contracts::TaskJobs> {
-        &self.0
-    }
-}
-
-impl cordis_plugin_sdk::Service for TaskJobsService {
-    const NAME: &'static str = "codeagent.execution.task-jobs";
-}
-
-impl task_jobs_contracts::TaskJobs for TaskJobsService {
-    fn start(
-        &self,
-        spec: JobSpec,
-        launch: task_jobs_contracts::JobLaunch<'_>,
-    ) -> Result<JobId, task_jobs_contracts::JobsError> {
-        self.0.start(spec, launch)
-    }
-    fn promote(&self, id: &JobId) -> Result<(), task_jobs_contracts::JobsError> {
-        self.0.promote(id)
-    }
-    fn append(&self, id: &JobId, chunk: &[u8]) -> Result<u64, task_jobs_contracts::JobsError> {
-        self.0.append(id, chunk)
-    }
-    fn report_progress(&self, id: &JobId, progress: ProgressReport) {
-        self.0.report_progress(id, progress)
-    }
-    fn finish(&self, id: &JobId, status: Terminal, summary: Option<String>) {
-        self.0.finish(id, status, summary)
-    }
-    fn acknowledge(&self, id: &JobId) -> bool {
-        self.0.acknowledge(id)
-    }
-    fn read(
-        &self,
-        id: &JobId,
-        options: task_jobs_contracts::ReadOptions,
-    ) -> Result<task_jobs_contracts::ReadResult, task_jobs_contracts::JobsError> {
-        self.0.read(id, options)
-    }
-    fn stop(
-        &self,
-        id: &JobId,
-        cause: StopCause,
-    ) -> Result<StopResult, task_jobs_contracts::JobsError> {
-        self.0.stop(id, cause)
-    }
-    fn list(&self, owner: &SessionId) -> Vec<JobView> {
-        self.0.list(owner)
-    }
-    fn list_all(&self) -> Vec<JobView> {
-        self.0.list_all()
-    }
-    fn get(&self, id: &JobId) -> Option<JobView> {
-        self.0.get(id)
-    }
-    fn cleanup_session(&self, owner: &SessionId) {
-        self.0.cleanup_session(owner)
-    }
-}
+pub use task_jobs_contracts::TaskJobsService;
 
 pub(super) fn now_ms() -> i64 {
     SystemTime::now()
