@@ -82,7 +82,15 @@ impl Inner {
         mut request: RequestContext,
         payload: PreContextPayload,
     ) -> Result<RequestContext, ViewError> {
-        match self.decide::<ContextPreContextEvent>(payload).await {
+        match self
+            .decide::<ContextPreContextEvent>(payload, || PreContextDecision {
+                action: DecisionAction::Final,
+                system_message_edits: Vec::new(),
+                additional_attachments: Vec::new(),
+                tools_override: None,
+            })
+            .await
+        {
             Some(PreContextDecision {
                 action: DecisionAction::Abort,
                 ..
@@ -105,6 +113,7 @@ impl Inner {
                     &additional_attachments,
                 );
             }
+            // 分发失败：按 fail-open 保持默认组装。
             None => {}
         }
         self.apply_post_context(request).await
@@ -126,7 +135,14 @@ impl Inner {
             system_message_edits,
             additional_attachments,
             tools_override,
-        }) = self.decide::<ContextPostContextEvent>(payload).await
+        }) = self
+            .decide::<ContextPostContextEvent>(payload, || PostContextDecision {
+                action: DecisionAction::Final,
+                system_message_edits: Vec::new(),
+                additional_attachments: Vec::new(),
+                tools_override: None,
+            })
+            .await
         {
             self.apply_overrides(
                 &mut request,
