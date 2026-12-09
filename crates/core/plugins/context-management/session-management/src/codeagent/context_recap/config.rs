@@ -64,6 +64,7 @@ pub struct FixedAutoRecap {
 }
 
 impl FixedAutoRecap {
+    /// 用固定值构造开关：`true` 表示启用离场摘要。
     pub const fn new(enabled: bool) -> Self {
         Self { enabled }
     }
@@ -86,6 +87,7 @@ pub struct WorkspaceAutoRecap {
 }
 
 impl WorkspaceAutoRecap {
+    /// 用配置服务与读取 cwd 的会话服务构造。
     pub fn new(provider: SettingsProvider, session: Arc<SessionService>) -> Self {
         Self { provider, session }
     }

@@ -46,8 +46,10 @@ mod context_prompt_optimize_http;
 /// 配置服务相关的失败不在这里——它们已降级为 warn/debug，不影响服务发布。
 #[derive(Debug, thiserror::Error)]
 pub enum ContextPromptOptimizePluginError {
+    /// 服务资源发布失败。
     #[error("context prompt optimize resource registration failed")]
     Resource(#[from] ResourceError),
+    /// HTTP 端点注册失败。
     #[error("context prompt optimize http endpoint registration failed")]
     Http(#[from] std::io::Error),
 }

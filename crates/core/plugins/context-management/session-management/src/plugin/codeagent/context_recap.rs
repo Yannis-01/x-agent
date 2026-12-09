@@ -83,10 +83,13 @@ const LOG_TARGET: &str = "codeagent_context_recap";
 /// `context-recap` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ContextRecapPluginError {
+    /// 服务资源发布失败。
     #[error("context-recap resource registration failed")]
     Resource(#[from] ResourceError),
+    /// 必需依赖（会话服务）不可用。
     #[error("context-recap dependency unavailable")]
     Dependency(#[from] ServiceLookupError),
+    /// HTTP 端点注册失败。
     #[error("context-recap http endpoint registration failed")]
     Http(#[from] std::io::Error),
 }

@@ -44,12 +44,16 @@ mod context_prompt_suggestion_http;
 /// `context-prompt-suggestion` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum ContextPromptSuggestionPluginError {
+    /// 服务资源发布失败。
     #[error("context-prompt-suggestion resource registration failed")]
     Resource(#[from] ResourceError),
+    /// 必需依赖（会话服务）不可用。
     #[error("context-prompt-suggestion dependency unavailable")]
     Dependency(#[from] cordis_plugin_sdk::ServiceLookupError),
+    /// 配置字段声明注册失败。
     #[error("context-prompt-suggestion settings schema registration failed")]
     Settings,
+    /// HTTP 端点注册失败。
     #[error("context-prompt-suggestion http endpoint registration failed")]
     Http(#[from] std::io::Error),
 }
