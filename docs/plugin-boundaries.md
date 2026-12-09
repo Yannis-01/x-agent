@@ -107,7 +107,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `infrastructure` | `core_primitives` | `codeagent-plugin-core-primitives` | MVP |
 | `infrastructure` | `fs` | `codeagent-plugin-fs` | MVP |
 | `infrastructure` | `storage` | `codeagent-plugin-storage` | 通过 `StorageService` 提供 SQLite、JSONL 和普通文件基础操作 |
-| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；挂载失败不阻断启动 |
+| `infrastructure` | `workspace_management` | `codeagent-plugin-workspace-management` | 以会话主工作目录登记 Workspace，通过会话创建与删除事件及启动对账维护会话关联；`WorkspaceService` 是插件对外的标准协议，其中 `create_workspace`、`list_workspaces`、`get_workspace` 与 HTTP 契约 `workspaces.create/list/get` 共用入参和出参类型；`find_files` 对应契约 `find.files`，在指定目录、已登记的 Workspace 目录或宿主解析的请求工作目录下按文件名和相对路径检索，遍历遵守 `.gitignore` 并跳过隐藏文件和构建产物目录，结果按相关度排序后截断；挂载失败不阻断启动 |
 | `infrastructure` | `sandbox_isolation` | `codeagent-plugin-sandbox-isolation` | MVP |
 | `infrastructure` | `runtime_diagnostics` | `codeagent-plugin-runtime-diagnostics` | MVP |
 | `infrastructure` | `debug_sessions` | `codeagent-plugin-debug-sessions` | MVP |
