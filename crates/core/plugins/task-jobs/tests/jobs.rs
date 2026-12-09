@@ -1,4 +1,4 @@
-//! 任务注册表的行为：登记、输出、停止、配额、会话清理与崩溃恢复。
+//! 任务注册表的行为：登记、输出、停止、配额与会话清理。
 
 use codeagent_plugin_task_jobs::plugin::jobs::TaskJobsRegistry;
 use core_contracts::SessionId;
@@ -7,8 +7,8 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use task_jobs_contracts::{
-    JobEvent, JobEventType, JobId, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, OutputMode,
-    RecoveryErrorType, StopCause, StopResult, TaskJobs, Terminal, Termination,
+    JobEvent, JobEventType, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, OutputMode,
+    ProcessRegistration, StopCause, StopResult, TaskJobs, Terminal, Termination,
 };
 
 const TRUNCATION_NOTICE: &[u8] = b"\n[output truncated: the task output limit was reached]\n";
@@ -23,12 +23,11 @@ fn collector() -> (Arc<Mutex<Vec<JobEvent>>>, task_jobs_contracts::JobEvents) {
 
 fn config(dir: &std::path::Path) -> task_jobs_contracts::TaskJobsConfig {
     task_jobs_contracts::TaskJobsConfig {
+        enabled: true,
         max_running_per_session: 2,
         output_limit: 1024,
         termination_grace: std::time::Duration::from_millis(100),
         output_root: dir.to_path_buf(),
-        archive_root: dir.join("archive"),
-        recovery_grace_period: std::time::Duration::from_secs(24 * 60 * 60),
     }
 }
 
@@ -45,7 +44,6 @@ fn spec(owner: &str, termination: Termination) -> JobSpec {
         output: OutputMode::Append,
         output_limit: None,
         liveness: Default::default(),
-        counts_as_subagent: false,
     }
 }
 
@@ -85,6 +83,52 @@ impl task_jobs_contracts::ProcessRange for FakeProcess {
         Box::pin(async { Ok(()) })
     }
 }
+#[tokio::test]
+async fn handle_registered_after_start_returns_is_still_supervised() {
+    // 生产方的启动是异步的：launch 闭包返回时还没有句柄，句柄在之后到达。
+    // 注册表必须在这时补上监督，否则进程退出后记录永远不会结算。
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
+    let registration = Arc::new(Mutex::new(None::<ProcessRegistration>));
+    let id = registry
+        .start(
+            spec("session-1", Termination::ProcessTree),
+            Box::new({
+                let registration = registration.clone();
+                move |launch: task_jobs_contracts::LaunchContext| {
+                    *registration.lock().unwrap() = Some(launch.process.clone());
+                    Ok(())
+                }
+            }),
+        )
+        .unwrap();
+    let (process, terminated) = FakeProcess::new();
+    let handle: task_jobs_contracts::ProcessHandle = process.clone();
+    registration
+        .lock()
+        .unwrap()
+        .as_ref()
+        .expect("launch captured the registration")
+        .register(handle);
+    assert_eq!(
+        registry.get(&id).unwrap().status,
+        JobStatus::Running,
+        "a registered handle alone does not settle the record"
+    );
+    terminated.store(true, Ordering::Release);
+    // notify_one stores a permit, so the supervisor observes the exit even if
+    // it has not reached `notified().await` yet.
+    process.exited.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while registry.get(&id).unwrap().status != JobStatus::Completed {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the late-registered handle is supervised and settles");
+}
+
 #[tokio::test]
 async fn start_registers_running_job_and_emits_started() {
     let dir = tempfile::tempdir().unwrap();
@@ -223,6 +267,20 @@ async fn cancel_closure_stops_and_marks_cancelled() {
 }
 
 #[tokio::test]
+async fn disabled_registry_rejects_new_jobs() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let mut settings = config(dir.path());
+    settings.enabled = false;
+    let registry = TaskJobsRegistry::new(settings, sink);
+    let error = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap_err();
+    assert!(matches!(error, JobsError::Unavailable));
+    assert!(registry.list(&SessionId::new("session-1")).is_empty());
+}
+
+#[tokio::test]
 async fn start_is_rejected_after_shutdown() {
     let dir = tempfile::tempdir().unwrap();
     let (_events, sink) = collector();
@@ -233,15 +291,10 @@ async fn start_is_rejected_after_shutdown() {
         .unwrap_err();
     assert!(matches!(error, JobsError::Unavailable));
     assert!(registry.list(&SessionId::new("session-1")).is_empty());
-    assert!(
-        registry
-            .list_recovery_candidates(&SessionId::new("session-1"))
-            .is_empty()
-    );
 }
 
 #[tokio::test]
-async fn failed_launch_withdraws_the_record_and_the_archive() {
+async fn failed_launch_withdraws_the_record() {
     let dir = tempfile::tempdir().unwrap();
     let (_events, sink) = collector();
     let registry = TaskJobsRegistry::new(config(dir.path()), sink);
@@ -253,54 +306,6 @@ async fn failed_launch_withdraws_the_record_and_the_archive() {
         .unwrap_err();
     assert!(matches!(error, JobsError::OutputUnavailable));
     assert!(registry.list(&SessionId::new("session-1")).is_empty());
-    assert!(
-        registry
-            .list_recovery_candidates(&SessionId::new("session-1"))
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn cancel_immediately_after_start_does_not_leave_a_crash_archive() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_events, sink) = collector();
-    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
-    let mut job = spec("session-1", Termination::CancelClosure);
-    job.cancel = Some(Arc::new(|_| {}));
-    let id = registry.start(job, noop_launch()).unwrap();
-    // 运行中的任务不是恢复候选；取消后归档同样撤销，不会留下进程崩溃记录。
-    assert!(
-        registry
-            .list_recovery_candidates(&SessionId::new("session-1"))
-            .is_empty()
-    );
-    registry.stop(&id, StopCause::User).unwrap();
-    assert!(
-        registry
-            .list_recovery_candidates(&SessionId::new("session-1"))
-            .is_empty()
-    );
-}
-
-#[tokio::test]
-async fn running_job_is_not_a_recovery_candidate_and_recovery_keeps_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_events, sink) = collector();
-    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
-    let id = registry
-        .start(spec("session-1", Termination::Unsupported), noop_launch())
-        .unwrap();
-    assert!(
-        registry
-            .list_recovery_candidates(&SessionId::new("session-1"))
-            .is_empty()
-    );
-    let report = registry
-        .execute_recovery(&SessionId::new("session-1"), vec![id.clone()])
-        .unwrap();
-    assert!(report.attempts.is_empty());
-    assert_eq!(report.rejected, vec![id.as_str().to_owned()]);
-    assert_eq!(registry.get(&id).unwrap().status, JobStatus::Running);
 }
 
 #[tokio::test]
@@ -320,25 +325,6 @@ async fn cleanup_session_removes_the_output_file_of_a_terminal_job() {
 }
 
 #[tokio::test]
-async fn subagent_idle_notification_carries_an_empty_task_id() {
-    let dir = tempfile::tempdir().unwrap();
-    let (events, sink) = collector();
-    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
-    let mut job = spec("session-1", Termination::CancelClosure);
-    job.counts_as_subagent = true;
-    job.cancel = Some(Arc::new(|_| {}));
-    let id = registry.start(job, noop_launch()).unwrap();
-    registry.finish(&id, Terminal::Completed, None);
-    let events = events.lock().unwrap();
-    let idle = events
-        .iter()
-        .filter(|event| event.event_type == JobEventType::Notification)
-        .find(|event| event.properties["kind"] == "subagent_idle")
-        .unwrap();
-    assert_eq!(idle.task_id.as_str(), "");
-}
-
-#[tokio::test]
 async fn cleanup_session_stops_and_removes_its_jobs() {
     let dir = tempfile::tempdir().unwrap();
     let (_events, sink) = collector();
@@ -352,42 +338,6 @@ async fn cleanup_session_stops_and_removes_its_jobs() {
     registry.cleanup_session(&SessionId::new("session-1"));
     assert!(registry.get(&id).is_none());
     assert!(registry.get(&other).is_some());
-}
-
-#[tokio::test]
-async fn recovery_lists_archives_left_by_a_crash_and_rebuilds_them_on_demand() {
-    let dir = tempfile::tempdir().unwrap();
-    let (_events, sink) = collector();
-    // 第一次登记后直接丢弃注册表，模拟进程崩溃：归档留在磁盘上，结算没有发生。
-    let id = {
-        let registry = TaskJobsRegistry::new(config(dir.path()), sink.clone());
-        registry
-            .start(spec("session-1", Termination::Unsupported), noop_launch())
-            .unwrap()
-    };
-    let registry = TaskJobsRegistry::new(config(dir.path()), sink);
-    let candidates = registry.list_recovery_candidates(&SessionId::new("session-1"));
-    assert_eq!(candidates.len(), 1);
-    assert_eq!(candidates[0].task_id, id);
-    assert_eq!(candidates[0].error_type, RecoveryErrorType::ProcessCrashed);
-    assert!(candidates[0].recommended);
-    let report = registry
-        .execute_recovery(
-            &SessionId::new("session-1"),
-            vec![id.clone(), JobId::new("agent_missing")],
-        )
-        .unwrap();
-    assert_eq!(report.attempts.len(), 1);
-    assert!(report.attempts[0].recovered);
-    assert_eq!(report.rejected, vec!["agent_missing".to_owned()]);
-    let restored = registry.get(&id).unwrap();
-    assert_eq!(restored.status, JobStatus::Failed);
-    // 重建后归档撤销，同一候选不会被列出第二次。
-    assert!(
-        registry
-            .list_recovery_candidates(&SessionId::new("session-1"))
-            .is_empty()
-    );
 }
 
 #[tokio::test]
@@ -407,12 +357,11 @@ async fn session_closed_event_stops_and_removes_that_sessions_jobs() {
             PreparedPlugin::prepare(
                 TaskJobsPlugin,
                 TaskJobsPluginConfig {
+                    enabled: true,
                     max_running_per_session: 2,
                     output_limit: 1024,
                     termination_grace: std::time::Duration::from_millis(100),
                     output_root: dir.path().to_path_buf(),
-                    archive_root: dir.path().join("archive"),
-                    recovery_grace_period: std::time::Duration::from_secs(24 * 60 * 60),
                     events: sink,
                 },
             )

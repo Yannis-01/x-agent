@@ -1144,11 +1144,7 @@ impl CodeAgentHooks for HooksHandle {
     ) -> HookFuture<'a, ()> {
         Box::pin(async move {
             self.0
-                .prepare_settings(
-                    (!session_id.is_empty()).then_some(session_id),
-                    cwd,
-                    false,
-                )
+                .prepare_settings((!session_id.is_empty()).then_some(session_id), cwd, false)
                 .await
         })
     }

@@ -1,10 +1,10 @@
 //! 从签名包安装到调用及回收，使用平台原生进程、IPC 和隔离器。
 
-use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_agent_runtime::v1::agent_loop::{
     KernelTextGateway, TextOperation, TextToolCall, TextToolOutcome,
 };
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::{
     ActivationError, HostCompatibility, InstallationError, PluginInstallationStore, PluginManifest,
     PluginPackagePin, TrustedKeyRing, zip_signing_payload,

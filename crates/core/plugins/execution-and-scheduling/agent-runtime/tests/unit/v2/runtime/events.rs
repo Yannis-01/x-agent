@@ -38,7 +38,11 @@ fn names(events: &[RuntimeEvent]) -> Vec<&'static str> {
         .collect()
 }
 
-fn settlement(outcome: LoopOutcome, abort_requested: bool, errors: Vec<LoopError>) -> RunSettlement {
+fn settlement(
+    outcome: LoopOutcome,
+    abort_requested: bool,
+    errors: Vec<LoopError>,
+) -> RunSettlement {
     RunSettlement {
         identity: AgentIdentity::default(),
         run_id: run(),
@@ -175,7 +179,11 @@ fn aborted_with_errors_also_reports_error() {
         message: "cancelled".to_owned(),
         retryable: false,
     };
-    let events = project_settlement(&settlement(LoopOutcome::Interrupted, true, vec![error.clone()]));
+    let events = project_settlement(&settlement(
+        LoopOutcome::Interrupted,
+        true,
+        vec![error.clone()],
+    ));
     let completed = completed(&events);
     assert!(completed.abort_requested);
     assert_eq!(completed.outcome, LoopOutcome::Interrupted);
@@ -192,7 +200,11 @@ fn completed_with_errors_keeps_outcome_and_errors() {
         message: "retried".to_owned(),
         retryable: true,
     };
-    let events = project_settlement(&settlement(LoopOutcome::Completed, false, vec![error.clone()]));
+    let events = project_settlement(&settlement(
+        LoopOutcome::Completed,
+        false,
+        vec![error.clone()],
+    ));
     let completed = completed(&events);
     assert_eq!(completed.outcome, LoopOutcome::Completed);
     assert_eq!(completed.errors, vec![error]);

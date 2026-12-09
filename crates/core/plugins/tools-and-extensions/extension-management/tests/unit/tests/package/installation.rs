@@ -1,7 +1,7 @@
 //! 使用签名包验证发布、重启重验与原子安装失败路径。
 
-use crate::PluginManifestExt as _;
 use super::*;
+use crate::PluginManifestExt as _;
 use crate::package::MAX_ZIP_PACKAGE_BYTES;
 use std::fs;
 use std::sync::Barrier;

@@ -235,7 +235,7 @@ pub(super) async fn append_tool_results(
 /// 结果带文字时原样写入；没有文字的取消、跳过和结果未知按固定说明写入。
 /// 除“已完成”外的结果都标记为出错。
 fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
-    let is_error = !matches!(result, ToolResult::Completed(_));
+    let is_error = !matches!(result, ToolResult::Completed(data) if !data.is_error);
     conversation_message(
         MessageRole::Tool,
         vec![MessageBlock::ToolResult {

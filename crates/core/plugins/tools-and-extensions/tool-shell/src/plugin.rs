@@ -1,15 +1,15 @@
 //! Cordis adapter entry for the tool_shell L2 plugin.
 
 pub mod foreground;
-mod suite;
 pub mod shell;
+mod suite;
 
 pub use foreground::{
     ShellForegroundConfig, ShellForegroundPlugin, ShellForegroundPluginError, bash_rewriter,
     powershell_rewriter,
 };
-pub use suite::{ShellToolConfig, ToolShellConfig, ToolShellPlugin, ToolShellPluginError};
 pub use shell::{ShellExecutorPlugin, ShellExecutorPluginConfig};
+pub use suite::{ShellToolConfig, ToolShellConfig, ToolShellPlugin, ToolShellPluginError};
 pub mod factory;
 
 pub struct Factory;

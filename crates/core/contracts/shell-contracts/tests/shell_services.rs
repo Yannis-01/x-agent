@@ -40,6 +40,7 @@ fn request(cancellation: CancellationToken) -> ShellRequest {
         env: BTreeMap::new(),
         timeout: None,
         output_limit_bytes: 1024,
+        output_file: None,
         cancellation,
     }
 }

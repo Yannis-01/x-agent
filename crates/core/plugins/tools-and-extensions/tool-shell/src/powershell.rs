@@ -10,12 +10,13 @@ use tool_execution_contracts::{
 pub const POWERSHELL_TOOL_NAME: &str = "PowerShell";
 pub const POWERSHELL_DEFAULT_TIMEOUT_MS: u64 = 120_000;
 pub const POWERSHELL_MAX_TIMEOUT_MS: u64 = 600_000;
-pub(crate) fn prepare(value: Value) -> Result<Value, ToolRuntimeError> {
-    crate::foreground::prepare(ShellKind::PowerShell, value)
+pub(crate) fn prepare(background_available: bool, value: Value) -> Result<Value, ToolRuntimeError> {
+    crate::foreground::prepare(ShellKind::PowerShell, background_available, value)
 }
 pub(crate) fn definition(
     options: Arc<ShellForegroundOptions>,
     shell: Arc<ShellExecutorService>,
+    jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
     generation: GenerationCancellation,
     capabilities: Vec<ToolCapability>,
     rewrite: ToolInputRewriteRegistration,
@@ -27,6 +28,7 @@ pub(crate) fn definition(
         ),
         options,
         shell,
+        jobs,
         generation,
         capabilities,
         rewrite,

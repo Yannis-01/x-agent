@@ -13,10 +13,12 @@ use std::{
 use crate::v1::application::{AppError, SessionCoordinator, TurnSnapshot};
 mod service;
 
-pub use service::{AppAccessError, AppGuard, AppService};
-use service::{ApplicationBackend, ApplicationSource, ApplicationState, SessionAccess, SessionView};
 use crate::v1::agent_loop::TurnMachine;
 use core_contracts::{CreateSession, SessionId, SubmitTurn, TurnId, TurnState};
+pub use service::{AppAccessError, AppGuard, AppService};
+use service::{
+    ApplicationBackend, ApplicationSource, ApplicationState, SessionAccess, SessionView,
+};
 struct ManagedApplication {
     state: Arc<Mutex<AppState>>,
     cancellation: GenerationCancellation,

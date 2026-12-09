@@ -522,7 +522,9 @@ async fn fake_model_server(reply: &'static str) -> (std::net::SocketAddr, Arc<Mu
 async fn mount_catalog_models(root: &Context, upstream: std::net::SocketAddr) {
     use codeagent_plugin_cac_llm::{CatalogConfig, CatalogPlugin, ProviderRegistration};
     use codeagent_plugin_model_providers::LoopbackModelProvider;
-    let route = codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-a", None).unwrap();
+    let route =
+        codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-a", None)
+            .unwrap();
     let config = CatalogConfig {
         default: core_contracts::ModelRef {
             provider_id: "first".into(),
@@ -581,8 +583,12 @@ async fn sdv_auto_classifier_uses_the_resolved_small_model() {
     let (upstream, requests) = fake_model_server(r#""{\"decision\":\"allow\"}""#).await;
     let runtime = runtime();
     let root = runtime.context();
-    let route = codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-small", None).unwrap();
-    let default_route = codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-a", None).unwrap();
+    let route =
+        codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-small", None)
+            .unwrap();
+    let default_route =
+        codeagent_plugin_model_providers::LoopbackModelProvider::new(upstream, "model-a", None)
+            .unwrap();
     let config = codeagent_plugin_cac_llm::CatalogConfig {
         default: ModelRef {
             provider_id: "first".into(),
@@ -621,6 +627,9 @@ async fn sdv_auto_classifier_uses_the_resolved_small_model() {
     );
     assert_eq!(
         queries.lock().unwrap().as_slice(),
-        [(ModelRole::Small, Some(crate::support::permission_evaluate::scope().session))]
+        [(
+            ModelRole::Small,
+            Some(crate::support::permission_evaluate::scope().session)
+        )]
     );
 }

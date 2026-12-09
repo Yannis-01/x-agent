@@ -87,7 +87,10 @@ fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let message_ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let recorded = message_ids.clone();
     ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, event| {
-        recorded.lock().unwrap().push(event.properties.block.message_id);
+        recorded
+            .lock()
+            .unwrap()
+            .push(event.properties.block.message_id);
         Ok(())
     }))
     .unwrap();
@@ -117,7 +120,9 @@ fn outline(message: &Message) -> String {
             MessageBlock::Thinking(_) => "thinking".to_owned(),
             MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
             MessageBlock::ToolResult {
-                tool_use_id, is_error, ..
+                tool_use_id,
+                is_error,
+                ..
             } => format!("result:{}:{is_error}", tool_use_id.0),
             other => format!("{other:?}"),
         })
@@ -302,7 +307,10 @@ async fn model_reply_blocks_are_written_with_the_message_id_of_their_events() {
             "Assistant:text",
         ]
     );
-    for message in appended.iter().filter(|message| message.role == MessageRole::Assistant) {
+    for message in appended
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant)
+    {
         assert_eq!(
             message.id.0, event_message_id,
             "模型回复块写入会话时应当带上内容块事件里的消息 ID"
@@ -372,11 +380,9 @@ async fn the_next_request_sees_the_tool_result_of_the_previous_turn() {
             .iter()
             .any(|block| matches!(block, ContentBlock::ToolUse { id, .. } if id == "a"))
     );
-    assert!(
-        second
-            .iter()
-            .any(|block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "a"))
-    );
+    assert!(second.iter().any(
+        |block| matches!(block, ContentBlock::ToolResult { tool_use_id, .. } if tool_use_id == "a")
+    ));
 }
 
 /// 模型流失败时没有工具结果可写，会话里不会出现工具消息。
@@ -442,9 +448,7 @@ async fn a_completed_tool_exchange_survives_context_assembly() {
     let model = TestModel(move |_| {
         let seen = seen.clone();
         Ok(prepared(move |call| {
-            seen.lock()
-                .unwrap()
-                .push(outline_blocks(&call.messages));
+            seen.lock().unwrap().push(outline_blocks(&call.messages));
             futures_util::stream::iter(text_chunks()).boxed()
         }))
     });
@@ -488,9 +492,7 @@ async fn an_unanswered_tool_call_is_dropped_from_context_assembly() {
     let model = TestModel(move |_| {
         let seen = seen.clone();
         Ok(prepared(move |call| {
-            seen.lock()
-                .unwrap()
-                .push(outline_blocks(&call.messages));
+            seen.lock().unwrap().push(outline_blocks(&call.messages));
             futures_util::stream::iter(text_chunks()).boxed()
         }))
     });

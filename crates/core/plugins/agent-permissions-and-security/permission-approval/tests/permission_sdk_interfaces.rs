@@ -388,9 +388,7 @@ async fn sdv_sdk_modes_and_session_mode_by_session_id() {
         let service = service.clone();
         async move {
             service
-                .call_async(move |s, _| async move {
-                    s.get_session_permission_mode(session).await
-                })
+                .call_async(move |s, _| async move { s.get_session_permission_mode(session).await })
                 .await
                 .map_err(|_| {
                     PermissionError::StoreFailure("session mode service is unavailable".into())

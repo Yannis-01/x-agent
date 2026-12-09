@@ -1,15 +1,13 @@
-//! compact-auto：订阅 `agent-runtime/loop.stage` 的 `TurnStart`，做阈值触发与余量告警。
+//! compact-auto：在 agent loop 的 `BeforeTurnStart` 生命周期里做阈值触发与余量告警。
 //!
 //! 触发方只经 compact 的 `request_compaction(trigger=Auto)` 入口启动压缩；压缩怎么压、
 //! 提交与事件编排都在 compact 主流程内完成。本插件只维护阈值、告警与 per-session 熔断。
+//! agent loop 等待生命周期返回：达到阈值时压缩完成后，本轮才会继续装配上下文。
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageNotification,
-};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::session::Message;
@@ -110,66 +108,57 @@ impl CompactAuto {
         }
     }
 
-    /// `LoopStageEvent` 的轮次开始入口：从运行事件补齐模型和会话消息后复用阈值逻辑。
-    pub async fn on_loop_stage(&self, payload: LoopStageNotification) {
-        if payload.stage != LoopStage::TurnStart {
-            return;
-        }
-        let Some(turn_id) = payload.turn_id else {
-            tracing::debug!(
-                target: LOG_TARGET,
-                session_id = %payload.session_id,
-                "compact_auto_turn_start_without_turn_id"
-            );
-            return;
-        };
+    /// 轮次开始的生命周期入口：补齐会话消息和模型后复用阈值逻辑。
+    ///
+    /// 调用方是 agent loop 等待的 `BeforeTurnStart` waterfall：本方法返回（达到阈值时是
+    /// 压缩完成返回）之后，本轮才会继续装配上下文。
+    pub async fn on_before_turn_start(&self, session_id: SessionId, turn_id: TurnId) {
         let Some(session) = self.run.get::<SessionService>().ok() else {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 "compact_auto_session_service_unavailable"
             );
             return;
         };
         let Some(messages) = session
-            .call(|service, _| service.api.get_session_messages(&payload.session_id, None))
+            .call(|service, _| service.api.get_session_messages(&session_id, None))
             .ok()
             .and_then(Result::ok)
             .map(|view| view.messages)
         else {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 "compact_auto_session_messages_unavailable"
             );
             return;
         };
-        // 首个 TurnStart 发生在用户消息落库前，此时没有可压缩的对话区间；等下一轮再触发，
-        // 避免把一次必然失败的压缩计入熔断。
+        // 首个轮次开始时可能还没有落库的用户消息，此时没有可压缩的对话区间；等下一轮再
+        // 触发，避免把一次必然失败的压缩计入熔断。
         if messages.len() < 2 {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 messages = messages.len(),
                 "compact_auto_not_enough_messages"
             );
             return;
         }
-        let Some((model, model_window)) = self.query_resolved_model(&payload.session_id).await
-        else {
+        let Some((model, model_window)) = self.query_resolved_model(&session_id).await else {
             tracing::debug!(
                 target: LOG_TARGET,
-                session_id = %payload.session_id,
+                session_id = %session_id,
                 "compact_auto_model_unavailable"
             );
             return;
         };
         self.on_turn_start(AutoTurnStart {
-            session_id: payload.session_id,
+            session_id,
             turn_id,
             model,
             model_window,
-            // TODO(compact-auto): LoopStageNotification 暂不带本轮取消令牌；
+            // TODO(compact-auto): 生命周期载荷暂不带本轮取消令牌；
             // 先使用独立令牌，接入 Run 取消后再改为随 Turn 中止。
             cancellation: CancellationToken::new(),
             messages,

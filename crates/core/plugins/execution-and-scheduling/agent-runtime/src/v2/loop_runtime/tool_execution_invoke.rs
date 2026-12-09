@@ -4,7 +4,9 @@ use super::{
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
 use crate::v2::envelope::envelope;
-use agent_runtime_contracts::execution_and_scheduling::{LoopErrorReason, ToolResult};
+use agent_runtime_contracts::execution_and_scheduling::{
+    LoopErrorReason, ToolFailureKind, ToolResult,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use cordis_plugin_sdk::Event as _;
 use model_access_contracts::inference::ContentBlock;
@@ -420,7 +422,6 @@ trait BatchRuntime {
         _effective: Option<&serde_json::Value>,
     ) {
     }
-
 }
 
 impl BatchRuntime for LoopEngine {
@@ -481,7 +482,10 @@ fn tool_calls(ctx: &LoopContext) -> Vec<ToolCallRef<'_>> {
 /// 服务调用出错时一个调用的结果；宿主上下文已失效或服务已撤下，这个调用没有办法再
 /// 取得结果。
 fn unavailable_result() -> ToolResult {
-    ToolResult::Failed("tool runtime is unavailable".into())
+    ToolResult::Failed {
+        kind: ToolFailureKind::Unavailable,
+        detail: "tool runtime is unavailable".into(),
+    }
 }
 
 /// 按调用顺序取出全部结果。

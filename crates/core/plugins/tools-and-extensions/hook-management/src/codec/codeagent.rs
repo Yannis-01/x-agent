@@ -184,9 +184,7 @@ fn decode_event_effects(
                 "continue" => HookDecision::Deny,
                 "block" => HookDecision::Allow,
                 _ => {
-                    result
-                        .diagnostics
-                        .push("hook.invalid_stop_decision".into());
+                    result.diagnostics.push("hook.invalid_stop_decision".into());
                     HookDecision::Deny
                 }
             });
