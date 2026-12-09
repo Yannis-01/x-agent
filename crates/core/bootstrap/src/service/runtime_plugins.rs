@@ -632,6 +632,11 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // 插件管理向 MCP 客户端登记了插件携带的服务器，必须先于它卸载，移除
+    // 服务器时 MCP 客户端还在。
+    runtime
+        .unmount(&PluginId::from(PluginManagementService::NAME))
+        .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
@@ -648,9 +653,7 @@ pub(super) async fn retire(
     for name in [
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
-        // 目录手里的 RAII 句柄就无处注销。插件管理同理：它向三个目录登记了
-        // 已启用的插件携带的来源，必须先于它们退役。
-        PluginManagementService::NAME,
+        // 目录手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
         SubagentCatalogService::NAME,
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,

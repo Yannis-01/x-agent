@@ -79,7 +79,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `extension_context` | `codeagent-plugin-extension-context` | MVP，把可用的技能与命令目录作为静态附件注入每次请求；请求级求值，不写会话 |
 | `tools-and-extensions` | `subagent_management` | `codeagent-plugin-subagent-management` | MVP，发现 `~/.cac/agents` 与 `<cwd>/.cac/agents` 下的子代理定义并提供内置子代理，支持在两个目录里创建、修改和删除定义，发布 `codeagent.subagent.catalog`；只管理定义，派发与执行子代理不属于本插件 |
 | `tools-and-extensions` | `mcp` | `codeagent-plugin-mcp` | MVP，读取各作用域的 MCP 服务器配置，连接启用的服务器并把它们的工具登记到 Tool Runtime；发布 `codeagent.mcp`，提供连接管理与工具调用 |
-| `tools-and-extensions` | `plugin_management` | `codeagent-plugin-plugin-management` | MVP，管理以 `.cac-plugin/plugin.json` 为核心的目录型插件：解析插件与市场清单，维护安装记录和市场注册表，支持用户、项目、本地三个安装范围以及启用和禁用，并把已启用插件携带的技能、命令和子代理提供给各自的目录，发布 `codeagent.plugin.management`；远程来源的市场、签名包和 Worker/Wasm 运行时不属于本插件 |
+| `tools-and-extensions` | `plugin_management` | `codeagent-plugin-plugin-management` | MVP，管理以 `.cac-plugin/plugin.json` 为核心的目录型插件：解析插件与市场清单，维护安装记录和市场注册表，支持用户、项目、本地三个安装范围以及启用和禁用，把已启用插件携带的技能、命令和子代理提供给各自的目录、把它携带的 MCP 服务器登记到 `codeagent.mcp`，发布 `codeagent.plugin.management`；远程来源的市场、签名包和 Worker/Wasm 运行时不属于本插件 |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
 | `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |

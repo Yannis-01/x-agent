@@ -14,7 +14,7 @@
 | 以 `.cac-plugin/plugin.json` 为核心的目录型 Agent 插件 | 签名的 Worker/Wasm 包 | Cordis 自身的内置插件 |
 | 从市场安装到用户、项目或项目本地的范围 | 验证、安装、选版和路由 | 装配与逆序清理 |
 | 可以启用、禁用和卸载 | 在线升级、回滚和紧急撤销 | 不涉及安装 |
-| 把插件携带的技能、命令和子代理提供给各自的目录 | 不提供 Agent 可用的组件 | 不涉及 |
+| 把插件携带的技能、命令和子代理提供给各自的目录，把它携带的 MCP 服务器登记到 MCP 客户端 | 不提供 Agent 可用的组件 | 不涉及 |
 | Service 名 `codeagent.plugin.management` | Service 名 `codeagent.plugin-manager` | 发布 `PluginFrameworkService` |
 
 插件管理只回答“有哪些插件和市场、怎样安装、卸载和启停”。它不解释插件清单里与运行时有关的
@@ -45,9 +45,13 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 }
 ```
 
-插件的适配器另有三个可选依赖：配置模块（`ConfigSchemaRegistry`、`SettingsProvider`、
-`SettingsWriter`）和三个扩展目录。配置模块没有挂载时，已安装的插件全部按启用处理，
-启用和禁用的请求返回 `Unsupported`。某个扩展目录没有挂载时，插件携带的相应组件不提供。
+插件的适配器另有可选依赖：配置模块（`ConfigSchemaRegistry`、`SettingsProvider`、
+`SettingsWriter`）、三个扩展目录和 MCP 客户端（`McpService`）。配置模块没有挂载时，已安装
+的插件全部按启用处理，启用和禁用的请求返回 `Unsupported`。某个扩展目录没有挂载时，插件携带
+的相应组件不提供；MCP 客户端没有挂载时，插件的 MCP 服务器只被检查和列出，不登记。
+
+MCP 客户端必须先于本插件挂载，并在本插件之后退役：本插件在激活时取得它的句柄，退役时
+通过这个句柄移除登记的服务器。
 
 ### 2.2 方法
 
@@ -208,7 +212,7 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 | `version` | 语义化版本。`1` 和 `1.2` 分别补全为 `1.0.0` 和 `1.2.0` |
 | `description`、`author`、`homepage`、`repository`、`license`、`keywords` | 说明信息，原样提供给详情接口。`author` 可以是对象，也可以是一个名字 |
 | `dependencies` | 依赖的其他插件，每项写成 `名称`、`名称@市场` 或 `{"name": …, "marketplace": …}` |
-| `mcpServers` | MCP 服务器的声明：一个或多个 `.mcp.json` 文件的路径，或者直接写出的对象。本模块只列出服务器的名称 |
+| `mcpServers` | MCP 服务器的声明：一个或多个 `.mcp.json` 文件的路径，或者直接写出的对象。它覆盖插件根目录 `.mcp.json` 里的同名服务器，见第 6 节 |
 | `commands` | 命令的位置（一个或一组路径），或者以名称为键的映射 |
 | `skills`、`agents`、`hooks`、`workflows`、`outputStyles` | 相应组件的位置；没有声明时使用同名的默认目录，钩子默认在 `hooks/hooks.json` |
 
@@ -225,7 +229,7 @@ async fn apply(&self, context: PluginRunContext, _: &()) -> Result<(), std::io::
 | 命令 | `commands/` | Markdown 文件的相对路径，子目录用冒号连接 |
 | 子代理 | `agents/` | 目录下直接的 Markdown 文件 |
 | 钩子 | `hooks/hooks.json` | 文件名 |
-| MCP 服务器 | `.mcp.json` | 对象的键 |
+| MCP 服务器 | `.mcp.json` | `plugin:插件名:服务器名`，见第 6 节 |
 | 输出样式 | `output-styles/` | Markdown 文件的文件名 |
 | 工作流 | `workflows/` | JavaScript 文件的文件名 |
 
@@ -248,7 +252,8 @@ Git、GitHub、URL、npm 和 pip 的来源返回 `Unsupported`。形如 `所有�
 
 ## 6. 插件携带的组件
 
-已启用的插件把它的技能、命令和子代理提供给各自的目录：
+已启用的插件把它的技能、命令和子代理提供给各自的目录，并把它携带的 MCP 服务器登记到
+MCP 客户端：
 
 - 技能和命令的名称带上 `插件名:` 前缀，来源层级是插件来源（用户级、项目级或项目本地的插件）。
   同名裁决时，插件来源的优先级高于项目级的普通资产。这些资产由插件维护：状态是锁定的，不能
@@ -259,8 +264,45 @@ Git、GitHub、URL、npm 和 pip 的来源返回 `Unsupported`。形如 `所有�
   才提供子代理。
 - 只在清单里以映射声明的命令会出现在组件清单里，不注册为斜杠命令。
 
-插件被禁用或卸载后，这些组件随之消失。插件携带的 MCP 服务器、钩子和 LSP 服务器目前只在
-组件清单里列出名称。
+插件被禁用或卸载后，这些组件随之消失。插件携带的钩子和 LSP 服务器目前只在组件清单里
+列出名称。
+
+### 6.1 MCP 服务器
+
+**声明的位置**。服务器的配置格式与 MCP 客户端读取的配置相同。本地进程类型的服务器可以不写
+`type`：
+
+```json
+{
+  "notes": { "command": "notes-server", "args": ["${CODEAGENT3_PLUGIN_DATA}"] },
+  "remote": { "type": "http", "url": "https://example.com/mcp" }
+}
+```
+
+服务器来自两个位置，清单里的声明覆盖插件根目录 `.mcp.json` 里的同名服务器：
+
+- 插件根目录的 `.mcp.json`；
+- 清单的 `mcpServers` 字段：直接写出的对象，或者一个或多个 `.mcp.json` 文件的路径。
+
+配置里的字符串可以用 `${CODEAGENT3_PLUGIN_ROOT}`（插件的安装目录）和
+`${CODEAGENT3_PLUGIN_DATA}`（插件的数据目录）引用插件自己的位置。本地进程类型的服务器
+还会在这两个环境变量里得到这两个目录，配置里显式写出的值保留不变。数据目录在第一次登记
+时创建。
+
+**登记**。插件启用后，它的每台服务器以 `plugin:插件名:服务器名` 登记到 MCP 客户端
+（`codeagent.mcp`）：
+
+- 服务器只在 MCP 客户端的内存里登记，不写入任何设置文件，在 MCP 的状态里属于 `dynamic`
+  作用域。
+- 连接、工具的登记和调用都由 MCP 客户端负责。插件的服务器与用户配置的服务器遵守同一组
+  允许、拒绝和停用的名单；连接失败不报告为插件的错误，而是体现在 MCP 的状态里。
+- 插件被禁用、卸载或者更新，或者它所在的市场被移除时，它的服务器被移除，工具随之注销；
+  重新启用后再次登记。插件管理退役时，它登记的全部服务器被移除。
+
+某台服务器的配置不合法时，它不会被登记，插件详情的 `errors` 里给出是哪一台服务器和原因，
+插件的状态为加载失败；插件的其余组件照常提供。
+
+MCPB（`.mcpb`、`.dxt`）文件和 `channels` 里的服务器目前不支持。
 
 ## 7. 内置插件
 
@@ -287,8 +329,10 @@ Git、GitHub、URL、npm 和 pip 的来源返回 `Unsupported`。形如 `所有�
 
 - 远程来源的市场和插件（Git、GitHub、URL、npm、pip）没有实现，对应的安全门控（企业网络策略、
   npm 禁用生命周期脚本）也没有实现。市场的白名单和黑名单已经生效，只针对本地来源。
-- 插件携带的 MCP 服务器、钩子、LSP 服务器和工作流没有注册到运行时，只列出名称。MCP 模块合入
-  master 之后可以对接 MCP 服务器的登记。
+- 插件携带的钩子、LSP 服务器和工作流没有注册到运行时，只列出名称。插件携带的 MCP 服务器
+  只支持 `.mcp.json` 和清单里的声明；MCPB（`.mcpb`、`.dxt`）文件和 `channels` 没有支持。
+- MCP 客户端把运行时登记的服务器与用户配置的服务器同等对待，不按会话隔离。插件的服务器
+  属于 `dynamic` 作用域，在同名的服务器里优先级最高。
 - 内置 LSP 插件启用后没有效果，等待 LSP 的运行时。
 - AI 市场（`aimarket`）、`market.*` 和 `component.*` 接口、市场的自动更新、下架检测没有实现。
   `autoUpdate` 开关只被保存。
@@ -299,4 +343,5 @@ Git、GitHub、URL、npm 和 pip 的来源返回 `Unsupported`。形如 `所有�
 - 子代理目录不按项目目录区分定义，其他项目里安装的插件不提供子代理。
 - 命令行（`plugin list`、`plugin install` 等）没有提供，属于 `cli_plugin_commands`。
 - 技能模块在退役时用后台任务撤销目录的写入资格。后台任务在取消时会被直接丢弃，清理部分
-  不会执行；这里改用框架的退役钩子（`defer_sync`）。
+  不会执行；这里改用框架的退役钩子（`defer`）。宿主让 MCP 客户端在本插件之后退役，退役时
+  才能移除登记的服务器。

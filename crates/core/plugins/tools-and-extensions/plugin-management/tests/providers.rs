@@ -73,6 +73,7 @@ async fn fixture() -> Fixture {
         skills: Some(skills.clone()),
         commands: Some(commands.clone()),
         agents: Some(agents.clone()),
+        mcp: None,
     };
     let config = PluginConfig::new(directory.path().join("root"), &project);
     let service = PluginManagementService::new(SharedPluginCatalog(Arc::new(PluginCatalog::new(

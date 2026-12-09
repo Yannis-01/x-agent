@@ -16,6 +16,7 @@ configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 cordis-plugin-sdk = { workspace = true }
+mcp-contracts = { workspace = true }
 plugin-management-contracts = { workspace = true }
 regex-lite = "0.1"
 semver = "1"

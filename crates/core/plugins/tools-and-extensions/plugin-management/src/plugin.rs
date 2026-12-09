@@ -11,6 +11,7 @@ use configuration_and_feature_flags_contracts::services::{
 use cordis_plugin_sdk::{
     CallbackError, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
+use mcp_contracts::McpService;
 use plugin_management_contracts::{PluginError, PluginManagementService};
 use skill_command_contracts::{CommandCatalogService, SkillCatalogService};
 use std::{convert::Infallible, sync::Arc};
@@ -23,8 +24,11 @@ fn unavailable(error: impl std::fmt::Display) -> PluginError {
 /// 插件管理插件：读取安装记录和市场注册表，登记插件携带的组件，并发布
 /// `codeagent.plugin.management`。
 ///
-/// 配置模块和三个扩展目录都是可选依赖。配置模块挂载时，启用状态保存在设置
-/// 文件里；没有挂载时，已安装的插件全部按启用处理，启用和禁用的请求被拒绝。
+/// 配置模块、三个扩展目录和 MCP 客户端都是可选依赖。配置模块挂载时，启用状态
+/// 保存在设置文件里；没有挂载时，已安装的插件全部按启用处理，启用和禁用的请求
+/// 被拒绝。某个目录或 MCP 客户端挂载时，插件携带的相应组件被登记到它那里。
+///
+/// MCP 客户端必须先于本插件挂载：本插件在激活时取得它的句柄。
 pub struct PluginManagementPlugin;
 
 impl Plugin for PluginManagementPlugin {
@@ -42,8 +46,9 @@ impl Plugin for PluginManagementPlugin {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 配置模块和三个扩展目录都是可选依赖：配置模块挂载时启用状态保存在
-        // 设置文件里；某个目录挂载时，插件携带的相应组件被登记到它那里。
+        // 配置模块、三个扩展目录和 MCP 客户端都是可选依赖：配置模块挂载时启用
+        // 状态保存在设置文件里；某个目录或 MCP 客户端挂载时，插件携带的相应组件
+        // 被登记到它那里。
         InjectSpec::none()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
@@ -51,6 +56,7 @@ impl Plugin for PluginManagementPlugin {
             .optional::<SkillCatalogService>()
             .optional::<CommandCatalogService>()
             .optional::<SubagentCatalogService>()
+            .optional::<McpService>()
     }
 
     async fn apply(
@@ -76,11 +82,12 @@ impl Plugin for PluginManagementPlugin {
             skills: context.service_snapshot::<SkillCatalogService>().ok(),
             commands: context.service_snapshot::<CommandCatalogService>().ok(),
             agents: context.service_snapshot::<SubagentCatalogService>().ok(),
+            mcp: context.service_snapshot::<McpService>().ok(),
         };
         let catalog = Arc::new(PluginCatalog::new(config.clone(), settings, catalogs));
 
         // 先按当前的记录登记来源，再发布服务：使用者看到服务时，已启用插件
-        // 携带的技能、命令和子代理已经可用。
+        // 携带的技能、命令、子代理和 MCP 服务器已经登记。
         catalog.reconcile().await;
         if has_settings {
             // 设置被其他途径改写时（例如客户端直接修改 `enabledPlugins`），
@@ -105,14 +112,18 @@ impl Plugin for PluginManagementPlugin {
             ))))
             .map_err(unavailable)?;
 
-        // 退役时注销这个目录登记的全部来源，并让它拒绝之后的操作。服务的句柄
-        // 可能仍被调用方持有，因此不能只依靠句柄被丢弃。清理登记在框架的
-        // 退役钩子里：后台任务在取消时会被直接丢弃，等不到它执行清理。
+        // 退役时移除登记的 MCP 服务器、注销这个目录登记的全部来源，并让它拒绝
+        // 之后的操作。服务的句柄可能仍被调用方持有，因此不能只依靠句柄被丢弃。
+        // 清理登记在框架的退役钩子里：后台任务在取消时会被直接丢弃，等不到它
+        // 执行清理。宿主让 MCP 客户端在本插件之后退役，移除服务器时它还在。
         let retiring = catalog.clone();
         context
-            .defer_sync("retire plugin management", move || {
-                retiring.retire();
-                Ok::<(), PluginError>(())
+            .defer("retire plugin management", move || {
+                let retiring = retiring.clone();
+                async move {
+                    retiring.retire().await;
+                    Ok::<(), PluginError>(())
+                }
             })
             .map_err(unavailable)?;
         Ok(())

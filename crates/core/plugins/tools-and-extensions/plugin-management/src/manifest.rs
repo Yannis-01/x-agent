@@ -23,7 +23,6 @@ const DEFAULT_AGENTS: &[&str] = &["agents"];
 const DEFAULT_HOOKS: &[&str] = &["hooks/hooks.json"];
 const DEFAULT_OUTPUT_STYLES: &[&str] = &["output-styles"];
 const DEFAULT_WORKFLOWS: &[&str] = &["workflows"];
-const MCP_FILE: &str = ".mcp.json";
 
 /// 名称的规则：1 到 64 个字符，可以使用字母、数字、`-` 和 `_`，并以字母或数字
 /// 开头。插件和市场的名称都用这条规则。
@@ -347,16 +346,6 @@ fn command_names(location: &Path) -> Vec<String> {
     .map(|command| command.name)
     .collect()
 }
-/// 一个 `.mcp.json` 文件里声明的服务器名称。文件不是对象时返回空。
-fn mcp_names(file: &Path) -> Vec<String> {
-    let Ok(text) = std::fs::read_to_string(file) else {
-        return Vec::new();
-    };
-    let Ok(serde_json::Value::Object(servers)) = serde_json::from_str(&text) else {
-        return Vec::new();
-    };
-    servers.keys().cloned().collect()
-}
 
 fn sorted(mut names: Vec<String>) -> Vec<String> {
     names.sort();
@@ -462,29 +451,13 @@ pub fn discover_components(
         },
     );
 
-    let mut mcp_servers = Vec::new();
-    let mut mcp_files = vec![root.join(MCP_FILE)];
-    match &manifest.mcp_servers {
-        Some(McpServersDeclaration::File(path)) => mcp_files.push(root.join(path)),
-        Some(McpServersDeclaration::Files(paths)) => {
-            mcp_files.extend(paths.iter().map(|path| root.join(path)))
-        }
-        Some(McpServersDeclaration::Inline(servers)) => {
-            mcp_servers.extend(servers.keys().cloned());
-        }
-        None => (),
-    }
-    for file in mcp_files {
-        if file.is_file() {
-            mcp_servers.extend(mcp_names(&file));
-        }
-    }
-
+    // MCP 服务器不在这里发现：它们的配置要经过检查，名称还要带上插件的
+    // 前缀，见 `mcp` 模块和 `catalog` 的 `load_installed`。
     (
         PluginComponents {
             skills: sorted(skills),
             hooks: sorted(hooks),
-            mcp_servers: sorted(mcp_servers),
+            mcp_servers: Vec::new(),
             commands: sorted(commands),
             agents: sorted(agents),
             output_styles: sorted(output_styles),

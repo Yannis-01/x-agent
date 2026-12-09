@@ -21,12 +21,19 @@ use tokio::{
 };
 
 const LAUNCHER: &str = "plugin-endpoints-fixture";
+/// 带上这个环境变量时，本测试程序充当一台最小的 MCP 服务器。
+const SERVER_ENV: &str = "CODEAGENT_PLUGIN_TEST_SERVER";
+/// 充当服务器的测试在本程序里的名字。
+const SERVER_TEST: &str = "stdio_server_helper";
 
 static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// 服务运行期间 `USERPROFILE` / `HOME` 指向的临时目录。它必须比服务活得久，
 /// 所以由调用方持有，直到服务停止。
-struct IsolatedHome(tempfile::TempDir);
+struct IsolatedHome {
+    /// 临时目录本身。持有它只是为了在服务停止前保持目录存在。
+    _directory: tempfile::TempDir,
+}
 
 impl IsolatedHome {
     fn new() -> Self {
@@ -37,7 +44,9 @@ impl IsolatedHome {
             std::env::set_var("USERPROFILE", directory.path());
             std::env::set_var("HOME", directory.path());
         }
-        Self(directory)
+        Self {
+            _directory: directory,
+        }
     }
 }
 
@@ -123,7 +132,8 @@ async fn request(
 /// 环境，最后才放行下一个测试。
 struct Running {
     address: SocketAddr,
-    serve: tokio::task::JoinHandle<std::io::Result<()>>,
+    /// 服务的运行任务。持有它只是为了在测试结束前保持服务运行。
+    _serve: tokio::task::JoinHandle<std::io::Result<()>>,
     /// 本地市场 `team` 的原始目录。
     marketplace: PathBuf,
     _data: tempfile::TempDir,
@@ -168,15 +178,15 @@ async fn start(_serial: tokio::sync::MutexGuard<'static, ()>) -> Running {
     let address = service.local_addr().unwrap();
     let serve = tokio::spawn(service.serve_until(pending()));
     // 等监听器开始接受连接后再发第一个请求。
-    for _ in 0..50 {
+    for _ in 0_i32..50_i32 {
         if TcpStream::connect(address).await.is_ok() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        tokio::time::sleep(Duration::from_millis(20_u64)).await;
     }
     Running {
         address,
-        serve,
+        _serve: serve,
         marketplace: team,
         _data: data,
         _marketplace: marketplace,
@@ -439,5 +449,166 @@ async fn requests_that_break_the_rules_are_rejected() {
         let (actual, response) = request(address, method, path, token, body.as_ref()).await;
         assert_eq!(actual, status, "{method} {path}: {response}");
         assert_eq!(response["code"], code, "{method} {path}: {response}");
+    }
+}
+
+/// 插件携带的 MCP 服务器登记到 MCP 客户端：服务器名带插件前缀，只在运行时
+/// 保存，工具进入 MCP 的工具清单；插件被禁用或卸载后服务器消失。
+#[tokio::test]
+async fn a_plugin_brings_its_mcp_servers_to_the_mcp_client() {
+    let server = start(SERIAL.lock().await).await;
+    let address = server.address;
+    // 插件根目录的 `.mcp.json` 启动本测试程序的一个副本作为服务器。
+    let config = serde_json::json!({
+        "helper": {
+            "command": std::env::current_exe().unwrap().to_string_lossy(),
+            "args": ["--exact", SERVER_TEST, "--nocapture"],
+            "env": { SERVER_ENV: "1" }
+        }
+    });
+    std::fs::write(
+        server
+            .marketplace
+            .join("plugins")
+            .join("toolkit")
+            .join(".mcp.json"),
+        config.to_string(),
+    )
+    .unwrap();
+    let source = server.marketplace.to_string_lossy().replace('\\', "/");
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/marketplaces",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({"source": source})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/plugin/add",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({"pluginId": "toolkit"})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+
+    // 服务器以 `plugin:插件名:服务器名` 出现在 MCP 的状态里，并完成连接。
+    let entry = wait_for_server(address, "plugin:toolkit:helper", true).await;
+    assert_eq!(entry["status"], "connected", "{entry}");
+    assert_eq!(entry["transport"], "stdio");
+    assert!(
+        entry.get("configPath").is_none(),
+        "a plugin server is not stored in a settings file: {entry}"
+    );
+    let tools: Vec<&str> = entry["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tools, ["echo"]);
+
+    // 插件详情用登记后的名称列出服务器。
+    let detail = get(address, "/api/v2/plugin/toolkit").await;
+    assert_eq!(
+        detail["mcpServers"],
+        serde_json::json!(["plugin:toolkit:helper"])
+    );
+    assert!(detail["errors"].is_null(), "{detail}");
+
+    // 禁用插件后服务器被移除，工具随之注销；重新启用后恢复。
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/plugin/enable",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({"pluginId": "toolkit", "enabled": false})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for_server(address, "plugin:toolkit:helper", false).await;
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v2/plugin/enable",
+        Some(LAUNCHER),
+        Some(&serde_json::json!({"pluginId": "toolkit", "enabled": true})),
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for_server(address, "plugin:toolkit:helper", true).await;
+
+    // 卸载插件后服务器不再出现。
+    let (status, body) = request(
+        address,
+        "DELETE",
+        "/api/v2/plugin/toolkit",
+        Some(LAUNCHER),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{body}");
+    wait_for_server(address, "plugin:toolkit:helper", false).await;
+}
+
+/// 等到 MCP 的状态里出现（或者不再有）`name` 这台服务器，返回它最后一次的状态。
+async fn wait_for_server(address: SocketAddr, name: &str, present: bool) -> serde_json::Value {
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let servers = get(address, "/api/v2/mcp").await;
+        let entry = servers.get(name).cloned();
+        if entry.is_some() == present {
+            return entry.unwrap_or(serde_json::Value::Null);
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "{name} did not settle: {servers}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
+/// 平时是一个空测试；带上环境变量时充当服务器，直到标准输入关闭。
+#[test]
+fn stdio_server_helper() {
+    if std::env::var_os(SERVER_ENV).is_some() {
+        serve();
+    }
+}
+
+/// 最小的 MCP 服务器：只回应握手、工具清单和工具调用。
+fn serve() {
+    use std::io::{BufRead, Write};
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        let Ok(request) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        let Some(method) = request["method"].as_str() else {
+            continue;
+        };
+        let result = match method {
+            "initialize" => serde_json::json!({
+                "protocolVersion": request["params"]["protocolVersion"],
+                "capabilities": {},
+                "serverInfo": { "name": "plugin-server", "version": "0.0.0" }
+            }),
+            "tools/list" => serde_json::json!({ "tools": [
+                { "name": "echo", "description": "Repeat the text", "inputSchema": { "type": "object" } }
+            ] }),
+            "tools/call" => serde_json::json!({ "content": [{ "type": "text", "text": "ok" }] }),
+            _ => continue,
+        };
+        let response =
+            serde_json::json!({ "jsonrpc": "2.0", "id": request["id"], "result": result });
+        if writeln!(stdout, "{response}").is_err() || stdout.flush().is_err() {
+            break;
+        }
     }
 }

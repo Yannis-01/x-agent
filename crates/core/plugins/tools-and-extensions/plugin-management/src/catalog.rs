@@ -2,16 +2,18 @@
 //!
 //! 它实现插件管理的后端端口。每次操作都重新读取记录文件，不在内存里保存
 //! 副本；会改动状态的操作串行执行。状态每改动一次，都按新的状态重新登记
-//! 插件携带的技能、命令和子代理。
+//! 插件携带的技能、命令、子代理和 MCP 服务器。
 
 use crate::builtin;
 use crate::config::{PluginConfig, normalize_path, now, same_path};
 use crate::install;
 use crate::manifest::{self, normalize_version, validate_name};
 use crate::marketplace::{self, LocalSource};
+use crate::mcp::{McpDeclarations, PluginDirectories};
 use crate::providers::{ComponentCatalogs, PluginInstance, Registrations};
 use crate::settings::{EnabledLayers, SettingsAccess};
 use crate::store::{InstallEntry, InstalledRecords, MarketplaceRecord, MarketplaceRegistry};
+use mcp_contracts::{McpToolOverride, McpTransportConfig};
 use plugin_management_contracts::{
     AddMarketplaceRequest, AddedMarketplace, BUILTIN_MARKETPLACE, DIRECTORY_SOURCE, EnabledReport,
     FILE_SOURCE, InstallReport, InstallRequest, InstalledPlugin, MarketplaceDetail,
@@ -33,12 +35,67 @@ struct LoadedPlugin {
     errors: Vec<String>,
 }
 
+/// 一台已经登记到 MCP 模块的服务器。
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct RegisteredMcp {
+    /// 所属插件的标识。
+    id: String,
+    /// 清单里的插件名称，用来组成登记名。
+    plugin: String,
+    /// 不带前缀的服务器名称。
+    server: String,
+    /// 登记时的传输参数。
+    transport: McpTransportConfig,
+    /// 登记时对单个工具的覆盖。
+    tool_overrides: Vec<McpToolOverride>,
+}
+
+/// 一个已启用的插件里的一台 MCP 服务器，以及登记它需要的信息。
+struct WantedMcp {
+    /// 所属插件的标识。
+    id: String,
+    /// 清单里的插件名称。
+    plugin: String,
+    /// 不带前缀的服务器名称。
+    server: String,
+    /// 服务器的声明。
+    declarations: McpDeclarations,
+    /// 变量所指向的目录。
+    directories: PluginDirectories,
+}
+
+impl WantedMcp {
+    /// 登记到 MCP 模块时使用的名称。
+    fn name(&self) -> String {
+        McpDeclarations::registered_name(&self.plugin, &self.server)
+    }
+}
+
 /// 从安装目录读取清单并找出组件。清单缺失或者不合法时记录原因。
-fn load_installed(entry: &InstallEntry) -> LoadedPlugin {
+///
+/// MCP 服务器在这里只检查配置是否合法并列出名称；登记到 MCP 模块在插件启用
+/// 之后进行，见 [`PluginCatalog::reconcile_mcp`]。
+fn load_installed(config: &PluginConfig, id: &str, entry: &InstallEntry) -> LoadedPlugin {
     match manifest::read_plugin_manifest(&entry.install_path) {
         Ok(manifest) => {
-            let (components, errors) =
+            let (mut components, mut errors) =
                 manifest::discover_components(&entry.install_path, &manifest);
+            let (name, marketplace) = split_plugin_id(id).unwrap_or((manifest.name.as_str(), ""));
+            let directories = PluginDirectories {
+                root: entry.install_path.clone(),
+                data: config.data_dir(marketplace, name),
+            };
+            let declarations = McpDeclarations::load(&entry.install_path, &manifest);
+            let mut servers = Vec::new();
+            for server in declarations.names() {
+                match declarations.transport(server, &directories) {
+                    Ok(_) => servers.push(McpDeclarations::registered_name(&manifest.name, server)),
+                    Err(reason) => errors.push(format!(
+                        "MCP server \"{server}\" cannot be registered: {reason}"
+                    )),
+                }
+            }
+            components.mcp_servers = servers;
             LoadedPlugin {
                 manifest: Some(manifest),
                 components,
@@ -180,11 +237,15 @@ pub struct PluginCatalog {
     mutation: tokio::sync::Mutex<()>,
     /// 当前登记的来源句柄。重新登记时整批替换，旧句柄随之注销。
     registrations: Mutex<Registrations>,
+    /// 已经登记到 MCP 模块的服务器，登记名到它的来源和配置。
+    registered_mcp: Mutex<BTreeMap<String, RegisteredMcp>>,
+    /// 串行化重新登记，两次并发的登记不会交错地添加和移除服务器。
+    reconciling: tokio::sync::Mutex<()>,
     retired: AtomicBool,
 }
 
 impl PluginCatalog {
-    /// 用插件的路径配置、可选的配置服务和三个接受插件来源的目录创建。
+    /// 用插件的路径配置、可选的配置服务和接受插件来源的各个目录创建。
     pub fn new(
         config: PluginConfig,
         settings: Option<SettingsAccess>,
@@ -196,6 +257,8 @@ impl PluginCatalog {
             catalogs,
             mutation: tokio::sync::Mutex::new(()),
             registrations: Mutex::new(Registrations::default()),
+            registered_mcp: Mutex::new(BTreeMap::new()),
+            reconciling: tokio::sync::Mutex::new(()),
             retired: AtomicBool::new(false),
         }
     }
@@ -475,8 +538,10 @@ impl PluginCatalog {
         }
     }
 
-    /// 按当前的记录和启用状态，重新登记插件携带的技能、命令和子代理。
+    /// 按当前的记录和启用状态，重新登记插件携带的技能、命令、子代理和 MCP
+    /// 服务器。
     pub async fn reconcile(&self) {
+        let _serial = self.reconciling.lock().await;
         let mut records = InstalledRecords::load(&self.config.installed_file()).value;
         if records.retain(|_, entry| entry.install_path.is_dir()) {
             let _ = records.save(&self.config.installed_file());
@@ -501,7 +566,10 @@ impl PluginCatalog {
                 if !layers[&directory].is_enabled(id) {
                     continue;
                 }
+                let (_, marketplace) = split_plugin_id(id).unwrap_or(("", ""));
                 instances.push(Arc::new(PluginInstance {
+                    id: id.clone(),
+                    marketplace: marketplace.to_owned(),
                     scope: entry.scope,
                     root: entry.install_path.clone(),
                     project: entry.scope.belongs_to_project().then_some(directory),
@@ -512,11 +580,138 @@ impl PluginCatalog {
         if let Ok(mut registrations) = self.registrations.lock() {
             *registrations = self.catalogs.register(&instances, &self.config.working_dir);
         }
+        self.reconcile_mcp(&instances).await;
     }
 
-    /// 撤销这个目录：注销它登记的全部来源，之后拒绝所有操作。
-    pub fn retire(&self) {
+    /// 让 MCP 模块里的插件服务器与已启用的插件保持一致：不再需要的服务器被
+    /// 移除，新出现或者配置变了的服务器重新登记。移除失败的服务器留在登记
+    /// 里，下一次重新登记时再试。
+    async fn reconcile_mcp(&self, instances: &[Arc<PluginInstance>]) {
+        let Some(mcp) = &self.catalogs.mcp else {
+            return;
+        };
+        let mut wanted: Vec<WantedMcp> = Vec::new();
+        for instance in instances {
+            let declarations = McpDeclarations::load(&instance.root, &instance.manifest);
+            let directories = PluginDirectories::of(&self.config, instance);
+            for server in declarations.names() {
+                wanted.push(WantedMcp {
+                    id: instance.id.clone(),
+                    plugin: instance.manifest.name.clone(),
+                    server: server.to_owned(),
+                    declarations: declarations.clone(),
+                    directories: directories.clone(),
+                });
+            }
+        }
+        let mut registered = match self.registered_mcp.lock() {
+            Ok(registered) => registered.clone(),
+            Err(_) => return,
+        };
+        let stale: Vec<(String, RegisteredMcp)> = registered
+            .iter()
+            .filter(|(name, current)| {
+                wanted.iter().all(|server| {
+                    server.name() != name.as_str()
+                        || server.id != current.id
+                        || !matches!(
+                            server.declarations.transport(&server.server, &server.directories),
+                            Ok((transport, tool_overrides)) if transport == current.transport && tool_overrides == current.tool_overrides
+                        )
+                })
+            })
+            .map(|(name, current)| (name.clone(), current.clone()))
+            .collect();
+        for (name, current) in stale {
+            match crate::mcp::unregister(mcp, &name).await {
+                Ok(()) => {
+                    registered.remove(&name);
+                }
+                Err(error) => tracing::warn!(
+                    plugin = %current.id,
+                    server = %current.server,
+                    reason = %error,
+                    "an MCP server of a plugin cannot be removed from the MCP client"
+                ),
+            }
+        }
+        for server in wanted {
+            let name = server.name();
+            if registered.contains_key(&name) {
+                continue;
+            }
+            let (transport, tool_overrides) = match server
+                .declarations
+                .transport(&server.server, &server.directories)
+            {
+                Ok(configuration) => configuration,
+                Err(reason) => {
+                    tracing::warn!(
+                        plugin = server.id,
+                        server = server.server,
+                        reason = %reason,
+                        "an MCP server of a plugin is not registered because its configuration is invalid"
+                    );
+                    continue;
+                }
+            };
+            // 数据目录在第一次使用时创建，服务器可以往里面保存数据。
+            let _ = std::fs::create_dir_all(&server.directories.data);
+            match crate::mcp::register(mcp, &name, transport.clone(), tool_overrides.clone()).await
+            {
+                // 连接失败不在这里报告：它的状态由 MCP 模块提供给客户端。
+                Ok(_) => {
+                    registered.insert(
+                        name,
+                        RegisteredMcp {
+                            id: server.id.to_owned(),
+                            plugin: server.plugin.to_owned(),
+                            server: server.server.to_owned(),
+                            transport,
+                            tool_overrides,
+                        },
+                    );
+                }
+                Err(error) => tracing::warn!(
+                    plugin = server.id,
+                    server = server.server,
+                    reason = %error,
+                    "an MCP server of a plugin cannot be registered with the MCP client"
+                ),
+            }
+        }
+        if let Ok(mut guard) = self.registered_mcp.lock() {
+            *guard = registered;
+        }
+    }
+
+    /// 撤销这个目录：移除它登记的 MCP 服务器，注销它登记的全部来源，之后拒绝
+    /// 所有操作。
+    pub async fn retire(&self) {
         self.retired.store(true, Ordering::Release);
+        let registered: Vec<(String, RegisteredMcp)> = match self.registered_mcp.lock() {
+            Ok(registered) => registered
+                .iter()
+                .map(|(name, current)| (name.clone(), current.clone()))
+                .collect(),
+            // 锁被破坏时没有可移除的服务器。
+            Err(_) => Vec::new(),
+        };
+        if let Some(mcp) = &self.catalogs.mcp {
+            for (name, current) in &registered {
+                if let Err(error) = crate::mcp::unregister(mcp, name).await {
+                    tracing::warn!(
+                        plugin = %current.id,
+                        server = %current.server,
+                        reason = %error,
+                        "an MCP server of a plugin cannot be removed while retiring"
+                    );
+                }
+            }
+        }
+        if let Ok(mut registered) = self.registered_mcp.lock() {
+            registered.clear();
+        }
         if let Ok(mut registrations) = self.registrations.lock() {
             *registrations = Registrations::default();
         }
@@ -536,7 +731,12 @@ impl PluginCatalog {
             let Some(entry) = effective_entry(&records, id, None, &directory) else {
                 continue;
             };
-            items.push(item(id, entry, &load_installed(entry), &layers));
+            items.push(item(
+                id,
+                entry,
+                &load_installed(&self.config, id, entry),
+                &layers,
+            ));
         }
         for name in builtin::BUILTIN_LSP_PLUGINS {
             items.push(builtin::builtin_plugin(
@@ -586,7 +786,7 @@ effect when the language server runtime is available."
         let id = Self::resolve_id(&records, plugin_id, &directory)?;
         let entry = effective_entry(&records, id, scope, &directory)
             .ok_or_else(|| PluginError::NotFound(id.to_owned()))?;
-        let loaded = load_installed(entry);
+        let loaded = load_installed(&self.config, id, entry);
         let installed = item(id, entry, &loaded, &layers);
         Ok(PluginDetail {
             description: loaded

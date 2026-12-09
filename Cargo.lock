@@ -1480,6 +1480,7 @@ dependencies = [
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "mcp-contracts",
  "plugin-management-contracts",
  "regex-lite",
  "semver",

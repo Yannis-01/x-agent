@@ -1,7 +1,13 @@
 //! 清单的解析规则和组件的发现。
 
 use super::*;
+use crate::mcp::McpDeclarations;
 use std::fs;
+
+/// 一个插件声明的 MCP 服务器的名称，不带前缀。
+fn names(declarations: &McpDeclarations) -> Vec<String> {
+    declarations.names().map(str::to_owned).collect()
+}
 
 fn plugin_with(manifest: &str) -> (tempfile::TempDir, PathBuf) {
     let directory = tempfile::TempDir::new().unwrap();
@@ -145,7 +151,12 @@ fn components_are_discovered_from_the_default_locations() {
     assert_eq!(components.commands, ["deploy", "hello", "ops:rollback"]);
     assert_eq!(components.agents, ["reviewer"]);
     assert_eq!(components.hooks, ["hooks.json"]);
-    assert_eq!(components.mcp_servers, ["fs", "time"]);
+    // MCP 服务器不在这里列出：它们的名称带插件前缀，由插件目录在检查配置后给出。
+    assert!(components.mcp_servers.is_empty());
+    assert_eq!(
+        names(&McpDeclarations::load(&root, &manifest)),
+        ["fs", "time"]
+    );
     assert_eq!(components.output_styles, ["formal"]);
     assert_eq!(components.workflows, ["release"]);
 }
@@ -202,7 +213,7 @@ fn declared_locations_replace_the_default_ones() {
     assert!(issues.is_empty(), "{issues:?}");
     assert_eq!(components.skills, ["extra"]);
     assert_eq!(components.commands, ["greet"]);
-    assert_eq!(components.mcp_servers, ["docs"]);
+    assert_eq!(names(&McpDeclarations::load(&root, &manifest)), ["docs"]);
 }
 
 #[test]

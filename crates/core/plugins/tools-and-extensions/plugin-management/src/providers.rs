@@ -36,6 +36,10 @@ const DEFAULT_AGENTS: &str = "agents";
 
 /// 一个处于启用状态的插件实例：一份安装和它的清单。
 pub struct PluginInstance {
+    /// 插件的标识，形式是 `名称@市场`。
+    pub id: String,
+    /// 插件所在的市场。
+    pub marketplace: String,
     /// 安装的范围。
     pub scope: PluginScope,
     /// 插件的安装目录。
@@ -397,7 +401,8 @@ pub struct Registrations {
     agents: Vec<AgentProviderRegistration>,
 }
 
-/// 接受插件来源的三个目录。某个目录没有挂载时，相应的组件不提供。
+/// 接受插件来源的三个目录，以及接收插件携带的 MCP 服务器的 MCP 客户端。
+/// 某一项没有挂载时，相应的组件不提供。
 #[derive(Default)]
 pub struct ComponentCatalogs {
     /// 技能目录。
@@ -406,6 +411,8 @@ pub struct ComponentCatalogs {
     pub commands: Option<Arc<CommandCatalogService>>,
     /// 子代理目录。
     pub agents: Option<Arc<SubagentCatalogService>>,
+    /// MCP 客户端。插件携带的 MCP 服务器登记到这里。
+    pub mcp: Option<Arc<mcp_contracts::McpService>>,
 }
 
 impl ComponentCatalogs {
