@@ -201,7 +201,7 @@ impl ModelSelectionBackend for FakeSelection {
         &self,
         role: ModelRole,
         session_id: Option<&str>,
-        _: TurnAdmissionScope<'_>,
+        _: Option<TurnAdmissionScope<'_>>,
     ) -> Result<ModelRef, ModelSelectionError> {
         self.queries
             .lock()

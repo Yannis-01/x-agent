@@ -16,7 +16,9 @@ use core_contracts::{
 };
 use model_access_contracts::LlmRuntimeService;
 use model_access_contracts::ModelSelectionBackend;
+use model_access_contracts::inference::ModelTargetOptions;
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::TranscriptModelSelection;
 use model_selection_contracts::services::ModelSelector;
 use uuid::Uuid;
 
@@ -40,7 +42,14 @@ pub(crate) async fn window_limits(
     session_id: &SessionId,
     model: &ModelRef,
 ) -> ContextWindowLimits {
-    if let Some(limits) = bound_window(run, session_id).await {
+    // 调用方还没有解析出模型时（空的模型引用），窗口按会话当前模型解析。
+    let session_model = if model.model_id.is_empty() {
+        session_model_or_transcript(&run.context().root(), session_id).await
+    } else {
+        None
+    };
+    let model = session_model.as_ref().unwrap_or(model);
+    if let Some(limits) = bound_window(run, session_id, model).await {
         tracing::debug!(
             target: WINDOW_LOG_TARGET,
             session_id = %session_id,
@@ -72,9 +81,13 @@ pub(crate) async fn window_limits(
 }
 
 /// 模型服务给出的窗口：绑定本轮运行时后读取 `model_context_window`。
+///
+/// 先让模型服务按会话解析本轮模型；会话对模型选择器不可见时（例如按启动器范围查询其他主体
+/// 创建的会话），再按会话模型显式查询目录里声明的窗口。
 async fn bound_window(
     run: &PluginRunContext,
     session_id: &SessionId,
+    model: &ModelRef,
 ) -> Option<ContextWindowLimits> {
     let service = match run.get::<LlmRuntimeService>() {
         Ok(service) => service,
@@ -90,6 +103,10 @@ async fn bound_window(
         }
     };
     let context = model_call_context(session_id);
+    let target = (!model.model_id.is_empty()).then(|| ModelTargetOptions {
+        model_id: Some(model.model_id.clone()),
+        route: (!model.provider_id.is_empty()).then(|| model.provider_id.clone()),
+    });
     service
         .call_async(|service, _| async move {
             let api = match service.bind(context, None) {
@@ -107,33 +124,44 @@ async fn bound_window(
             };
             let window = match api.model_context_window(None).await {
                 Ok(window) => window,
-                Err(error) => {
-                    tracing::debug!(
-                        target: WINDOW_LOG_TARGET,
-                        session_id = %session_id,
-                        reason = "query",
-                        error = ?error,
-                        "context_window_model_unavailable"
-                    );
-                    return None;
+                Err(_) => {
+                    let target = target?;
+                    match api.model_context_window(Some(target)).await {
+                        Ok(window) => window,
+                        Err(error) => {
+                            tracing::debug!(
+                                target: WINDOW_LOG_TARGET,
+                                session_id = %session_id,
+                                reason = "query",
+                                error = ?error,
+                                "context_window_model_unavailable"
+                            );
+                            return None;
+                        }
+                    }
                 }
             };
-            let context_window = u64::from(window.context_window);
-            Some(ContextWindowLimits {
-                context_window,
-                max_input: window
-                    .max_input_tokens
-                    .map(u64::from)
-                    .unwrap_or(context_window),
-                max_output: window
-                    .max_output_tokens
-                    .map(u64::from)
-                    .unwrap_or((context_window / MAX_OUTPUT_RATIO).min(MAX_OUTPUT_CAP)),
-            })
+            Some(limits_of(window))
         })
         .await
         .ok()
         .flatten()
+}
+
+/// 模型服务声明的三档上限；未声明输出上限时按窗口的四分之一封顶。
+fn limits_of(window: model_access_contracts::inference::ModelContextWindow) -> ContextWindowLimits {
+    let context_window = u64::from(window.context_window);
+    ContextWindowLimits {
+        context_window,
+        max_input: window
+            .max_input_tokens
+            .map(u64::from)
+            .unwrap_or(context_window),
+        max_output: window
+            .max_output_tokens
+            .map(u64::from)
+            .unwrap_or((context_window / MAX_OUTPUT_RATIO).min(MAX_OUTPUT_CAP)),
+    }
 }
 
 /// 计量服务的窗口：它自己按「模型能力声明 → 模型族规则表 → 默认保守窗口」解析。
@@ -179,4 +207,23 @@ pub(crate) fn session_model(root: &Context, session_id: &str) -> Option<ModelRef
         .ok()?
         .ok()
         .map(|choice| choice.model)
+}
+
+/// 会话当前使用的模型：先问模型选择器；会话对选择器不可见时（例如按启动器范围查询其他主体
+/// 创建的会话），读会话转录里保存的模型。两者都没有时返回 `None`，由调用方回退。
+pub(crate) async fn session_model_or_transcript(
+    root: &Context,
+    session_id: &SessionId,
+) -> Option<ModelRef> {
+    if let Some(model) = session_model(root, session_id.as_str()) {
+        return Some(model);
+    }
+    let reader = root.get::<TranscriptModelSelection>().ok()?;
+    let id = session_id.clone();
+    reader
+        .call_async(|reader, _| async move { reader.0.get(&id).await })
+        .await
+        .ok()?
+        .ok()
+        .flatten()
 }

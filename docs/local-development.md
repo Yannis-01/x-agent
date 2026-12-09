@@ -98,6 +98,25 @@ Git Bash 终端使用 `./dev`，PowerShell 终端使用 `./dev.cmd`。
 服务在终端前台运行，按 Ctrl+C 停止。更改 Rust 源码后，停止服务，再执行 `./dev`；不会自动热更新。
 没有修改时复用构建结果，已有依赖从 Cargo 缓存读取。保留 `target/`，不要为了普通重启执行 `cargo clean`。
 
+### 构建缓存上限
+
+Cargo 没有内置的缓存上限。本仓用 `scripts/trim-cargo-cache.ps1` 分别限制两处缓存，超限时先删最久未用的条目：
+
+| 位置 | 默认上限 | 裁剪内容 |
+| --- | --- | --- |
+| 编译产物（`CARGO_TARGET_DIR`，未设置时为 `target/`） | 20 GB | `incremental/`、`build/`、`deps/` 中可重建的单元产物，`.fingerprint/` 最后 |
+| `CARGO_HOME`（默认 `%USERPROFILE%\.cargo`） | 6 GB | `registry/cache`、`registry/src`、`git/checkouts`、`git/db` 中最早使用的 crate |
+
+两处上限互不影响，传 `0` 关闭对应上限；`-Scope target` 或 `-Scope registry` 只处理一处：
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/trim-cargo-cache.ps1 -DryRun
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/trim-cargo-cache.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/trim-cargo-cache.ps1 -MaxTargetGB 8 -MaxRegistryGB 4
+```
+
+脚本默认只按大小裁剪（超限才删），删掉的产物会在下一次构建时重新编译；`-TargetMaxAgeDays`、`-RegistryMaxAgeDays` 可额外按天数清理。检测到 Cargo 正在写同一目录（锁文件被占用）时脚本拒绝执行，等构建结束，或用 `-DryRun` 先看计划、用 `-Force` 强制裁剪。裁剪不会删除 `registry/index` 和目标目录顶层的可执行文件；注册表被裁剪后，下次离线构建前先执行 `./dev online`。
+
 首次执行会自动生成 `.vscode/.local/server.env`，以后重复使用同一个令牌。该目录已被 Git 忽略。
 在另一终端执行 `./dev token`，用输出的令牌连接本机 API。脚本使用 `%LOCALAPPDATA%/CodeAgentCore` 中原有的数据。
 运行调试实例前，先停止占用 8765 端口或同一数据目录的其他实例。

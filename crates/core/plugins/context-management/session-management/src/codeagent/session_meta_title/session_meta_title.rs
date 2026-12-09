@@ -545,11 +545,11 @@ impl SessionMetaTitle {
         let scoped = selector.resolve_role(
             ModelRole::Small,
             Some(session_id.as_str()),
-            TurnAdmissionScope::Launcher,
+            Some(TurnAdmissionScope::Launcher),
         );
         let model = match scoped.or_else(|error| match error {
             ModelSelectionError::SessionNotFound | ModelSelectionError::ModelUnavailable => {
-                selector.resolve_role(ModelRole::Small, None, TurnAdmissionScope::Launcher)
+                selector.resolve_role(ModelRole::Small, None, Some(TurnAdmissionScope::Launcher))
             }
             other => Err(other),
         }) {

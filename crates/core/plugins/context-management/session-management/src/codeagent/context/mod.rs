@@ -12,6 +12,7 @@ mod hooks;
 mod report;
 mod request;
 mod serialize;
+mod usage;
 
 pub(crate) use request::adapter_messages;
 
@@ -26,11 +27,11 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextTokenMeterService,
 };
 use context_management_contracts::context::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext,
-    AttachmentType, CategoryItem, CategoryOpts, ContextApi, ContextCommandArgs, ContextContext,
-    ContextContextApi, ContextData, MessageBreakdown, NormalizedTokenUsage, PostContextDecision,
-    PostContextPayload, PreContextDecision, PreContextPayload, PromptOpts, RequestContext,
-    SessionWriteError, SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
+    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
+    CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
+    MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
+    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
+    SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
 #[allow(deprecated)]

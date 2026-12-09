@@ -1,20 +1,24 @@
 //! 验证 Loop 通过 Cordis 查找服务、发送通知和执行 Waterfall。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    ContextAssemblyCompletedEvent, ContextAssemblyOutcome, ContextAssemblyStartedEvent,
+    LoopLifecycleWaterfall, LoopPhaseWaterfall, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopFactory, LoopHandle, LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall,
-    LoopPhaseHook, LoopPhaseWaterfall, LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopFactory, LoopHandle, LoopLifecycleHook, LoopLifecycleStage, LoopPhaseHook, LoopStage,
 };
 use codeagent_plugin_agent_runtime::DefaultLoopFactory;
 use context_management_contracts::context::service::ContextService;
-use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
+use cordis_plugin_sdk::{CallbackError, Event, InjectSpec, Listener, PluginRunContext, Runtime};
 use core_contracts::CancellationToken;
 use std::sync::{Arc, Mutex};
 
 #[path = "support/loop_services.rs"]
 mod loop_services;
 use loop_services::{
-    TestContext, loop_context, model_context, publish_context, tool_then_final_model,
+    TestContext, final_answer_model, loop_context, model_context, publish_context,
+    tool_then_final_model,
 };
 
 fn input() -> LoopInput {
@@ -70,8 +74,8 @@ async fn lifecycle_waterfalls_run_at_the_requested_boundaries() {
     ))
     .unwrap();
     let event_calls = calls.clone();
-    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
-        let label = match notice.stage {
+    ctx.on(Listener::<LoopStageEvent>::sync(move |_, notice| {
+        let label = match notice.properties.stage {
             LoopStage::LoopStart => "loop start",
             LoopStage::TurnStart => "turn start",
             LoopStage::TurnEnd => "turn end",
@@ -213,8 +217,8 @@ async fn cordis_waterfall_precedes_notifications_for_executed_phases() {
     }))
     .unwrap();
     let event_calls = calls.clone();
-    ctx.on::<LoopStageEvent>(Listener::sync(move |_, notice: LoopStageNotification| {
-        let (phase, result) = match notice.stage {
+    ctx.on(Listener::<LoopStageEvent>::sync(move |_, notice| {
+        let (phase, result) = match notice.properties.stage {
             LoopStage::Before(phase) => (phase, None),
             LoopStage::After { phase, result, .. } => (phase, Some(result)),
             _ => return Ok(()),
@@ -372,5 +376,86 @@ async fn sdv_loop_handle_without_plugin_ctx_completes_normally() {
     assert!(handle.plugin_ctx().is_none());
 
     let report = handle.run().await;
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+}
+
+/// 上下文组装的业务调用有开始和结束事件，结束事件带组装出的消息条数。
+/// 运行时发布的通知都带统一的外层：标识、类型、时间、来源和版本由外层固定。
+macro_rules! assert_envelope {
+    ($payload:expr, $name:expr) => {{
+        assert!(!$payload.uuid.is_empty(), "uuid is filled");
+        assert_eq!($payload.r#type, $name);
+        assert_eq!($payload.source.as_deref(), Some("agent-runtime"));
+        let session = $payload.properties.session_id.to_string();
+        assert_eq!(
+            $payload.session_id.as_deref(),
+            Some(session.as_str()),
+            "envelope names the session"
+        );
+        assert_eq!($payload.version, "v1");
+        assert_eq!($payload.timestamp.len(), 24, "RFC 3339 with milliseconds");
+        assert!(($payload.timestamp).ends_with('Z'), "timestamp is UTC");
+    }};
+}
+
+#[tokio::test]
+async fn context_assembly_publishes_started_and_completed() {
+    let (_runtime, plugin_ctx) = loop_services::model_context(final_answer_model()).await;
+    let seen = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
+    {
+        let sink = seen.clone();
+        plugin_ctx
+            .on(Listener::<ContextAssemblyStartedEvent>::sync(
+                move |_, payload| {
+                    sink.lock().unwrap().push((
+                        ContextAssemblyStartedEvent::NAME,
+                        payload.properties.turn_id.to_string(),
+                    ));
+                    assert_envelope!(payload, ContextAssemblyStartedEvent::NAME);
+                    Ok(())
+                },
+            ))
+            .unwrap();
+    }
+    {
+        let sink = seen.clone();
+        plugin_ctx
+            .on(Listener::<ContextAssemblyCompletedEvent>::sync(
+                move |_, payload| {
+                    assert_envelope!(payload, ContextAssemblyCompletedEvent::NAME);
+                    let detail = match payload.properties.outcome {
+                        ContextAssemblyOutcome::Completed { message_count } => {
+                            format!("{}:{}", payload.properties.turn_id, message_count)
+                        }
+                        ContextAssemblyOutcome::Failed { reason, .. } => {
+                            format!("{}:{:?}", payload.properties.turn_id, reason)
+                        }
+                    };
+                    sink.lock()
+                        .unwrap()
+                        .push((ContextAssemblyCompletedEvent::NAME, detail));
+                    Ok(())
+                },
+            ))
+            .unwrap();
+    }
+    let report = DefaultLoopFactory::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    let seen = seen.lock().unwrap().clone();
+    let names: Vec<&str> = seen.iter().map(|(name, _)| *name).collect();
+    assert_eq!(
+        names,
+        [
+            "agent-runtime/loop.context_assembly_started",
+            "agent-runtime/loop.context_assembly_completed",
+        ]
+    );
+    assert_eq!(seen[0].1, seen[1].1.split(':').next().unwrap());
+    assert!(seen[1].1.ends_with(":1"), "one user message is assembled");
     assert_eq!(report.outcome, LoopOutcome::Completed);
 }

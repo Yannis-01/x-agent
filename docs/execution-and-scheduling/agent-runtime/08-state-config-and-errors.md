@@ -53,7 +53,7 @@ pub struct AgentState {
 - `ask` / `reply` 是权限等待的专属动作：`permission.asked` 通知到达时 `running → pending`（对外 `requires_action`）；`permission.replied` 到达后查询该会话剩余的待审批数量，归零才 `pending → running`。计数查询与状态迁移之间可能又出现新的 ask，实例用本地等待序号复核，序号前移就保持等待。计数查询失败时保持 `pending`，由下一次回复重试。
 - `dispose` 动作只到 `disposing`；worker 退出后由 `complete_dispose` 完成 `disposing → disposed`。
 
-事件名（变更后发出）：`agent/created`、`agent/started`、`agent/asked`、`agent/replied`、`agent/aborted`、`agent/disposing`、`agent/disposed`、`loop/started`、`loop/aborted`、`loop/finished`。
+事件名（变更后发出）：`agent-runtime/agent.created`、`agent-runtime/agent.started`、`agent-runtime/agent.asked`、`agent-runtime/agent.replied`、`agent-runtime/agent.aborting`、`agent-runtime/agent.disposing`、`agent-runtime/agent.disposed`、`agent-runtime/loop.started`、`agent-runtime/loop.aborting`、`agent-runtime/agent.completed`。
 
 **对外状态计算**
 
@@ -92,31 +92,30 @@ pub fn compute_status(
 
 ### 9.2 状态快照与日志
 
-状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 `AgentLifecycleEventPayload`：身份 + 迁移后的 `AgentState` + `RunId`），监听方错误不打断状态机。读取 `status()` / `list()` 时的 Loop 采样只进入本次返回值，不写回、不唤醒订阅者。
+状态以 `watch` 发布最新 `AgentState`（`AgentHandle::subscribe_state()`），允许合并中间变化；订阅者变慢不得阻塞 worker，丢弃中间值、从下一次状态恢复即可。状态机事件通过 Cordis 上下文 `ctx.emit` 同步发布（负载为 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 5 节定义的领域载荷；生命周期事件为身份 + 迁移后的 `AgentState` + `RunId`，外层带统一的事件信封），监听方错误不打断状态机。读取 `status()` / `list()` 时的 Loop 采样只进入本次返回值，不写回、不唤醒订阅者。
 
 ### 9.2.1 事件目录与触发
 
 | 事件 | 触发场景 | 负载 |
 |---|---|---|
-| `agent/created` | 实例构造完成 | 身份 + `AgentState(Creating)` |
-| `agent/started` | worker 为一次 Run 执行 `run` 迁移 | 身份 + 状态 + `RunId` |
-| `agent/asked` | `permission.asked` 到达，实例 `running → pending` | 身份 + 状态 + `RunId` |
-| `agent/replied` | 会话待审批计数归零，实例 `pending → running` | 同上 |
-| `agent/aborted` | `request_abort` 受理成功 | 同上 |
-| `agent/disposing` | `begin_shutdown` 的 `dispose` 迁移 | 同上 |
-| `agent/disposed` | `complete_dispose` 收尾 | 同上 |
-| `loop/started` | `loop run` 迁移 | 同上 |
-| `loop/aborted` | `loop abort` 迁移 | 同上 |
-| `loop/finished` | `loop finish` 迁移 | 同上 |
-| `session.state_changed` | 派生 `status` 真的变化 | `sessionID` + `state`（idle/running/requires_action） |
-| `session.idle` | 状态变化后新值为 idle | `sessionID` |
-| `session.completed` | 每个 Run 结算一次 | `sessionID`、`promptID = RunId`、`reason`（completed/aborted/failed） |
-| `session.error` | 结算有错误信息（`report.errors` 非空或实例故障） | `sessionID`、`error: UnknownError`、`result: error` |
+| `agent-runtime/agent.created` | 实例构造完成 | 身份 + `AgentState(Creating)` |
+| `agent-runtime/agent.started` | worker 为一次 Run 执行 `run` 迁移 | 身份 + 状态 + `RunId` |
+| `agent-runtime/agent.asked` | `permission.asked` 到达，实例 `running → pending` | 身份 + 状态 + `RunId` |
+| `agent-runtime/agent.replied` | 会话待审批计数归零，实例 `pending → running` | 同上 |
+| `agent-runtime/agent.aborting` | `request_abort` 受理成功 | 同上 |
+| `agent-runtime/agent.disposing` | `begin_shutdown` 的 `dispose` 迁移 | 同上 |
+| `agent-runtime/agent.disposed` | `complete_dispose` 收尾 | 同上 |
+| `agent-runtime/loop.started` | `loop run` 迁移 | 同上 |
+| `agent-runtime/loop.aborting` | `loop abort` 迁移 | 同上 |
+| `agent-runtime/agent.status_changed` | 派生 `status` 真的变化 | 身份 + `status`（idle/running/requires_action） |
+| `agent-runtime/agent.completed` | 每个 Run 结算一次 | 身份、`RunId`、结果、停止原因、错误列表、实例级故障、结算后的 `AgentState` |
 
-- 顺序：`session.completed` → `agent/*`/`loop/*` → `session.state_changed` → `session.idle` → `session.error`（error 固定最后，且与 completed/aborted 并列，不互斥）。
-- `reason`：`Completed`/`Stopped` → `completed`；`Interrupted`/abort → `aborted`；`Failed` → `failed`。
-- 事件 id：`evt_{sessionID}_{seq}`，实例内自增；全部在释放实例状态锁后发布。
-- `Disposed` 终态只发 `agent/disposed`，不补 `session.state_changed/idle`。
+`session.state_changed`、`session.idle`、`session.completed` 和 `session.error` 不是运行时事件：它们由 bootstrap 的映射层从 `agent-runtime/agent.status_changed` 和 `agent-runtime/agent.completed` 转换得到，对外的顺序见 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 7 节。
+
+- 顺序：一次运行里先发 `agent-runtime/agent.*`/`agent-runtime/loop.*` 的迁移事件，再发 `agent-runtime/agent.status_changed`，结算事件 `agent-runtime/agent.completed` 在状态事件之前；映射出的 `session.*` 事件的顺序以 [Agent Runtime 事件设计](../agent-runtime-events.md) 第 7 节为准。
+- 映射出的 `session.completed` 的 `reason`：`Completed`/`Stopped` → `completed`；`Interrupted`/abort → `aborted`；`Failed` → `failed`。
+- 事件不带运行时分配的 id；全部在释放实例状态锁后发布。
+- `Disposed` 终态只发 `agent-runtime/agent.disposed`，不补对外状态变化。
 
 日志建议字段：`runtime_id`、`session_id`、`agent_instance_id`、`run_id`、`submission_id`、`queue_depth`、`status`、`outcome`、`error_code`、`duration`；默认不记录完整输入与敏感上下文。
 
