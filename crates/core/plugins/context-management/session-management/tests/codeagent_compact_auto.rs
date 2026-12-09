@@ -1,16 +1,19 @@
-//! compact-auto 的 Cordis 适配：订阅 loop.stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
+//! compact-auto 的 Cordis 适配：agent loop 在轮次开始的生命周期 waterfall 上等待阈值触发、
+//! 余量告警与压缩完成的事件驱动测试。
 
 mod support;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use agent_runtime_contracts::execution_and_scheduling::LoopPayload;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
-    self as ev, EventEnvelope, LoopStageEvent,
+    self as ev, EventEnvelope, LoopLifecycleWaterfall, LoopStageEvent,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageNotification,
+    LoopLifecycleHook, LoopLifecycleStage, LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
@@ -23,7 +26,6 @@ use context_management_contracts::context::context_token_meter::{
 use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolsContext;
-use context_management_contracts::pending_deps::{QuerySource, ToolUseContext};
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
@@ -34,7 +36,6 @@ use context_management_contracts::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactTrigger, CompactionCommitted,
     CompactionDelta, CompactionEndReason, CompactionEnded, CompactionFailure, CompactionStarted,
 };
-use context_management_contracts::session_management::pending_deps::TurnStartPayload;
 use context_management_contracts::session_management::service::compact::compact_auto::TokenWarningStateChangedEvent;
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactService, CompactionDeltaEvent, CompactionEndedEvent,
@@ -43,7 +44,7 @@ use context_management_contracts::session_management::service::compact::{
 use cordis_plugin_sdk::Event;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
+use core_contracts::{ModelRef, SessionId, TurnId};
 use support::window_model::mount_window_model;
 
 #[derive(Clone)]
@@ -234,39 +235,23 @@ fn config() -> AutoCompactConfig {
     }
 }
 
-fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload {
-    TurnStartPayload {
-        session_id: session.clone(),
-        turn_id: TurnId::new(turn),
-        model: ModelRef {
-            provider_id: "test".to_owned(),
-            model_id: "model-a".to_owned(),
-        },
-        input: "hello".to_owned(),
-        tool_use_context: ToolUseContext {
-            cancellation: CancellationToken::new(),
-            agent_id: None,
-        },
-        ide_selection: None,
-        queued_commands: Vec::new(),
-        messages: vec![Message {
-            id: MessageId("m1".to_owned()),
-            uuid: "uuid-1".to_owned(),
-            role: MessageRole::User,
-            kind: MessageKind::Conversation,
-            content: vec![MessageBlock::Text("hello".to_owned())],
-            timestamp: "2026-12-03T00:00:00Z".to_owned(),
-            model_response_id: None,
-            usage: None,
-            synthesized: false,
-            is_api_error: false,
-            stop_reason: None,
-            is_persist: true,
-            is_mute: false,
-            meta: Default::default(),
-        }],
-        // 旧测试仍构造来源标签；LoopStageEvent 入口不携带它。
-        query_source: QuerySource(source.to_owned()),
+/// 会话里的一条用户消息。
+fn user_message() -> Message {
+    Message {
+        id: MessageId("m1".to_owned()),
+        uuid: "uuid-1".to_owned(),
+        role: MessageRole::User,
+        kind: MessageKind::Conversation,
+        content: vec![MessageBlock::Text("hello".to_owned())],
+        timestamp: "2026-12-03T00:00:00Z".to_owned(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
     }
 }
 
@@ -387,10 +372,9 @@ async fn mount_session(
 ) -> support::FakeSession {
     let session = support::FakeSession::new();
     session.register(&SessionId::from(session_id));
-    let seed = turn_start(&SessionId::from(session_id), "seed", "test");
-    let mut second = seed.messages[0].clone();
+    let mut second = user_message();
     second.id = MessageId("m2".to_owned());
-    session.set_messages(vec![seed.messages[0].clone(), second]);
+    session.set_messages(vec![user_message(), second]);
     root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
         .await
         .unwrap();
@@ -548,14 +532,107 @@ async fn mount_delta_listener(
     deltas
 }
 
-async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
-    root.emit::<LoopStageEvent>(turn_start_event(turn.session_id, turn.turn_id))
-    .unwrap();
-    tokio::time::sleep(Duration::from_millis(20)).await;
+/// agent loop 开始一轮：等到生命周期 waterfall 返回，并断言链尾（随后的上下文装配）已执行。
+async fn begin_turn(root: &cordis_plugin_sdk::Context, session: &SessionId, turn: &str) {
+    assert!(
+        before_turn_start(root, session, turn).await,
+        "the turn start should always reach the context assembly"
+    );
 }
 
-/// 构造一条轮次开始事件；外层与 agent-runtime 发布的一致，业务载荷在 `properties` 里。
-fn turn_start_event(session_id: SessionId, turn_id: TurnId) -> EventEnvelope<LoopStageNotification> {
+/// agent loop 在每个轮次开始前等待的生命周期 waterfall；链尾代表随后的上下文装配与
+/// 模型请求。返回链尾是否已经执行。
+async fn before_turn_start(
+    root: &cordis_plugin_sdk::Context,
+    session: &SessionId,
+    turn: &str,
+) -> bool {
+    let reached_tail = Arc::new(AtomicBool::new(false));
+    let hook = LoopLifecycleHook {
+        session_id: session.clone(),
+        run_id: RunId::new("r"),
+        turn_id: Some(TurnId::new(turn)),
+        stage: LoopLifecycleStage::BeforeTurnStart,
+        payload: LoopPayload::default(),
+    };
+    let mark = Arc::clone(&reached_tail);
+    root.waterfall::<LoopLifecycleWaterfall, _, _>(hook, move |hook| {
+        let mark = Arc::clone(&mark);
+        async move {
+            mark.store(true, Ordering::SeqCst);
+            Ok(hook.payload)
+        }
+    })
+    .await
+    .unwrap();
+    reached_tail.load(Ordering::SeqCst)
+}
+
+/// 等到压缩替身收到 `count` 次请求；超时返回 `false`。
+async fn wait_for_requests(compact: &FakeCompact, count: usize) -> bool {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while compact.requests().len() < count {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .is_ok()
+}
+
+/// 轮次开始的生命周期由 agent loop 逐个等待：自动压缩必须在放行之前完成，否则本轮的
+/// 上下文装配读到的仍是压缩前的会话。
+#[tokio::test]
+async fn before_turn_start_waits_for_the_compaction_before_releasing_the_turn() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+    let (release, gate) = tokio::sync::oneshot::channel();
+    *harness.compact.gate.lock().unwrap() = Some(gate);
+
+    let root = harness.root.clone();
+    let turn = tokio::spawn(async move { before_turn_start(&root, &session, "r/2").await });
+
+    // 压缩请求已经到达引擎，引擎还没有放行：生命周期必须仍在等待。
+    assert!(
+        wait_for_requests(&harness.compact, 1).await,
+        "the turn start should request the compaction"
+    );
+    assert!(
+        !turn.is_finished(),
+        "the turn was released before the compaction finished"
+    );
+    assert!(harness.ended.lock().unwrap().is_empty());
+    release.send(()).unwrap();
+
+    let reached_tail = tokio::time::timeout(Duration::from_secs(5), turn)
+        .await
+        .expect("the turn start should resume once the compaction finished")
+        .unwrap();
+    assert!(reached_tail);
+    assert_eq!(harness.ended.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn before_turn_start_requests_compaction() {
+    let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
+    let session = SessionId::from("s");
+
+    begin_turn(&harness.root, &session, "r/1").await;
+
+    assert_eq!(
+        harness.compact.requests(),
+        vec![RequestRecord {
+            trigger: CompactTrigger::Auto,
+            model: "model-a".to_owned(),
+            instructions: None,
+        }]
+    );
+}
+
+/// 构造一条轮次开始通知；外层与 agent-runtime 发布的一致，业务载荷在 `properties` 里。
+fn turn_start_event(
+    session_id: SessionId,
+    turn_id: TurnId,
+) -> EventEnvelope<LoopStageNotification> {
     EventEnvelope::new(
         "evt_compact_auto_test",
         LoopStageEvent::NAME,
@@ -571,8 +648,10 @@ fn turn_start_event(session_id: SessionId, turn_id: TurnId) -> EventEnvelope<Loo
     .with_session_id(session_id.to_string())
 }
 
+/// 轮次开始的通知只是观测事件：自动压缩只挂在 agent loop 等待的生命周期上。通知不等待
+/// 订阅方，在它上面触发会让压缩发生在请求装配之后，或者在同一次轮次开始里执行两遍。
 #[tokio::test]
-async fn loop_stage_turn_start_requests_compaction() {
+async fn loop_stage_turn_start_does_not_request_a_compaction() {
     let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
 
@@ -582,28 +661,16 @@ async fn loop_stage_turn_start_requests_compaction() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
-    assert_eq!(
-        harness.compact.requests(),
-        vec![RequestRecord {
-            trigger: CompactTrigger::Auto,
-            model: "model-a".to_owned(),
-            instructions: None,
-        }]
-    );
+    assert!(harness.compact.requests().is_empty());
 }
 
 #[tokio::test]
-async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
+async fn before_turn_start_skips_compaction_without_enough_messages() {
     let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
-    let message = turn_start(&session, "seed", "test").messages.remove(0);
-    harness.session.set_messages(vec![message]);
+    harness.session.set_messages(vec![user_message()]);
 
-    harness
-        .root
-        .emit::<LoopStageEvent>(turn_start_event(session, TurnId::new("r/1")))
-        .unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    begin_turn(&harness.root, &session, "r/1").await;
 
     assert!(harness.compact.requests().is_empty());
     assert!(harness.started.lock().unwrap().is_empty());
@@ -617,11 +684,7 @@ async fn below_the_threshold_only_publishes_the_warning_state() {
     let harness = harness(config(), 100_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t1").await;
 
     let warnings = harness.warnings.lock().unwrap();
     assert_eq!(warnings.len(), 1);
@@ -634,11 +697,7 @@ async fn reaching_the_threshold_requests_an_auto_compaction() {
     let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t1").await;
 
     let requests = harness.compact.requests();
     assert_eq!(
@@ -658,11 +717,7 @@ async fn successful_compaction_publishes_correlated_started_and_ended_events() {
     let harness = harness(config(), 190_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t1").await;
 
     let started = harness.started.lock().unwrap();
     let deltas = harness.deltas.lock().unwrap();
@@ -686,11 +741,7 @@ async fn model_declared_context_window_prevents_auto_compaction() {
         harness_with_model_window(config(), 190_000, 200_000, FakeResult::Success, 1_000_000).await;
     let session = SessionId::from("s");
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t1").await;
 
     assert!(
         harness.compact.requests().is_empty(),
@@ -707,11 +758,7 @@ async fn lowering_model_declared_window_triggers_auto_compaction() {
         harness_with_model_window(config(), 90_000, 200_000, FakeResult::Success, 80_000).await;
     let session = SessionId::from("s");
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t1").await;
 
     assert_eq!(
         harness.compact.requests().len(),
@@ -728,11 +775,7 @@ async fn failed_compaction_reports_the_engine_error_in_the_ended_event() {
     let harness = harness(config(), 190_000, 200_000, FakeResult::Failed).await;
     let session = SessionId::from("s");
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t1").await;
 
     let ended = harness.ended.lock().unwrap();
     assert_eq!(ended.len(), 1);
@@ -747,11 +790,7 @@ async fn disabling_auto_compaction_keeps_warnings_but_skips_the_request() {
     let harness = harness(options, 190_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t1").await;
 
     assert!(harness.compact.requests().is_empty());
     let warnings = harness.warnings.lock().unwrap();
@@ -765,11 +804,7 @@ async fn three_failures_open_the_session_breaker() {
     let session = SessionId::from("s");
 
     for turn in ["t1", "t2", "t3", "t4"] {
-        emit(
-            &harness.root,
-            turn_start(&session, turn, "repl_main_thread"),
-        )
-        .await;
+        begin_turn(&harness.root, &session, turn).await;
     }
 
     assert_eq!(harness.compact.requests().len(), 3);
@@ -781,11 +816,7 @@ async fn aborted_compactions_do_not_count_toward_the_breaker() {
     let session = SessionId::from("s");
 
     for turn in ["t1", "t2", "t3", "t4"] {
-        emit(
-            &harness.root,
-            turn_start(&session, turn, "repl_main_thread"),
-        )
-        .await;
+        begin_turn(&harness.root, &session, turn).await;
     }
 
     assert_eq!(harness.compact.requests().len(), 4);
@@ -797,11 +828,7 @@ async fn closing_the_session_clears_its_breaker() {
     let session = SessionId::from("s");
 
     for turn in ["t1", "t2", "t3"] {
-        emit(
-            &harness.root,
-            turn_start(&session, turn, "repl_main_thread"),
-        )
-        .await;
+        begin_turn(&harness.root, &session, turn).await;
     }
     assert_eq!(harness.compact.requests().len(), 3);
 
@@ -813,11 +840,7 @@ async fn closing_the_session_clears_its_breaker() {
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t4", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &session, "t4").await;
     assert_eq!(harness.compact.requests().len(), 4);
 }
 
@@ -828,11 +851,11 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
     let (release, gate) = tokio::sync::oneshot::channel();
     *harness.compact.gate.lock().unwrap() = Some(gate);
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
+    // 第一轮停在压缩引擎里，此时会话被关闭。
+    let root = harness.root.clone();
+    let closing_session = session.clone();
+    let first = tokio::spawn(async move { before_turn_start(&root, &closing_session, "t1").await });
+    assert!(wait_for_requests(&harness.compact, 1).await);
     harness
         .root
         .emit::<SessionClosedEvent>(SessionClosedPayload {
@@ -841,14 +864,13 @@ async fn closing_the_session_during_compaction_does_not_resurrect_tracking_state
         .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
     release.send(()).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
 
     for turn in ["t2", "t3", "t4"] {
-        emit(
-            &harness.root,
-            turn_start(&session, turn, "repl_main_thread"),
-        )
-        .await;
+        begin_turn(&harness.root, &session, turn).await;
     }
 
     // 若关闭后在途失败把状态复活，熔断会在 t4 之前打开，只有 3 次请求。
@@ -862,20 +884,20 @@ async fn a_second_turn_start_while_compaction_is_in_flight_does_not_request_agai
     let (release, gate) = tokio::sync::oneshot::channel();
     *harness.compact.gate.lock().unwrap() = Some(gate);
 
-    emit(
-        &harness.root,
-        turn_start(&session, "t1", "repl_main_thread"),
-    )
-    .await;
-    emit(
-        &harness.root,
-        turn_start(&session, "t2", "repl_main_thread"),
-    )
-    .await;
+    // 第一轮停在压缩引擎里，同一会话又有新一轮开始。
+    let root = harness.root.clone();
+    let first_session = session.clone();
+    let first = tokio::spawn(async move { before_turn_start(&root, &first_session, "t1").await });
+    assert!(wait_for_requests(&harness.compact, 1).await);
+    begin_turn(&harness.root, &session, "t2").await;
 
     assert_eq!(harness.compact.requests().len(), 1);
     release.send(()).unwrap();
-    tokio::time::sleep(Duration::from_millis(50)).await;
+    tokio::time::timeout(Duration::from_secs(5), first)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(harness.ended.lock().unwrap().len(), 1);
 }
 
 #[test]
@@ -1031,11 +1053,7 @@ async fn turn_start_follows_the_threshold_ratio_in_user_settings() {
     )
     .await;
 
-    emit(
-        &harness.root,
-        turn_start(&SessionId::from("s"), "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &SessionId::from("s"), "t1").await;
 
     // 默认比例 90% 对应 180k，135k 不会触发；按用户设置的 65%（130k）则触发。
     assert_eq!(
@@ -1060,11 +1078,7 @@ async fn auto_compact_disabled_in_user_settings_is_reported_and_never_triggers()
     )
     .await;
 
-    emit(
-        &harness.root,
-        turn_start(&SessionId::from("s"), "t1", "repl_main_thread"),
-    )
-    .await;
+    begin_turn(&harness.root, &SessionId::from("s"), "t1").await;
     let body = harness
         .root
         .waterfall::<ContextQueryResultEvent, _, _>(
