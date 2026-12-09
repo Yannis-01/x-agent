@@ -84,10 +84,19 @@ impl BuiltinLoader {
     pub(super) fn live(&self) -> cordis_plugin_sdk::loader::LiveLoader {
         self.inner.tree.live()
     }
+    /// Return the entry's currently published Fiber, or `None` if none is published.
     pub fn fiber(&self, id: &str) -> Option<FiberHandle> {
         self.live().fiber(id)
     }
 
+    /// Install a prepared plugin in the shared tree and return its published Fiber.
+    ///
+    /// An existing entry must be disposed before its ID can be reused. Once the
+    /// mutation is submitted, cancelling the caller's wait does not cancel it.
+    ///
+    /// # Errors
+    /// Return an error if the Loader is closed, the ID is still occupied, or
+    /// module registration, startup, or the mutation task fails.
     pub async fn install<P: Plugin>(
         &self,
         id: &str,
@@ -209,6 +218,13 @@ impl BuiltinLoader {
             .ok_or_else(|| io::Error::other("Loader did not publish a built-in Fiber"))
     }
 
+    /// Remove an entry from the configuration tree and release its factory inputs.
+    ///
+    /// During host shutdown, only the inputs are released here; the Loader owner
+    /// disposes its Fibers. Use [`Self::retire`] to drain leases before removal.
+    ///
+    /// # Errors
+    /// Return an error if the tree edit or mutation task fails.
     pub async fn remove(&self, id: &str) -> io::Result<()> {
         self.remove_if(id, |_, _| true).await
     }
