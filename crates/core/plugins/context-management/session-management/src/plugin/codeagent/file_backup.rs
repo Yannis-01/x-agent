@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::file_backup::{
-    FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload, TurnDiff,
+    FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
 };
 use context_management_contracts::session::service::file_backup::FileHistoryUpdatedEvent;
 use context_management_contracts::session::service::{
