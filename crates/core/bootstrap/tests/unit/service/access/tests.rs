@@ -24,7 +24,7 @@ async fn provider_catalog_scope_is_applied_before_dispatch_and_does_not_grant_ge
     devices
         .register_device("fixture", "local-user", "keychain:fixture")
         .unwrap();
-    let ttl = Duration::from_secs(60);
+    let ttl = Duration::from_secs(60_u64);
     let scoped = devices
         .issue_token("fixture", &[TokenScope::ProvidersRead], ttl)
         .unwrap();
