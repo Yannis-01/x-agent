@@ -6,7 +6,7 @@ use core_contracts::{
     ModelUsage, TextOperation, TextToolFeedback,
 };
 use model_inference_support::{
-    WireModelControls, embedded_failure, protocol_failure,
+    UpstreamError, WireModelControls, protocol_failure,
     tools::{self, WireCall},
 };
 use serde::{Deserialize, Serialize, de::IgnoredAny};
@@ -218,13 +218,13 @@ fn parse_reply(body: &[u8]) -> Result<ChatResponse, ModelFailure> {
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Outcome {
-        Failure { error: EmbeddedError },
+        Failure { error: UpstreamError },
         Success(ChatResponse),
     }
     let response = match serde_json::from_slice(body)
         .map_err(|_| protocol_failure(ErrorCategory::Validation))?
     {
-        Outcome::Failure { error } => return Err(embedded_failure(error.code.as_deref())),
+        Outcome::Failure { error } => return Err(error.embedded_failure()),
         Outcome::Success(response) => response,
     };
     let message = &response.choices[0].message;
@@ -251,11 +251,6 @@ pub fn decode(body: &[u8], enabled_tools: &[TextOperation]) -> Result<ModelReply
         usage,
         enabled_tools,
     )
-}
-
-#[derive(Deserialize)]
-struct EmbeddedError {
-    code: Option<String>,
 }
 
 fn finalize(

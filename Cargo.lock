@@ -4146,6 +4146,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "model-access-contracts",
+ "regex",
  "serde",
  "serde_json",
  "tokio",

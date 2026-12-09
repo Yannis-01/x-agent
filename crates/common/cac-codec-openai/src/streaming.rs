@@ -1,15 +1,13 @@
 //! Chat Completions SSE 只在终止标记和用量回执齐全后产生最终动作。
 
 use super::finalize;
-use super::{EmbeddedError, Usage, reasoning_text};
+use super::{Usage, reasoning_text};
 use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail, ModelStreamHeader};
 use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::{StreamExt, stream::BoxStream};
 use model_access_contracts::inference::{Chunk as OutputChunk, ReasoningDelta, ToolCallDelta};
 use model_inference_support::completed_block;
-use model_inference_support::{
-    WireFrames, embedded_failure, error_code, protocol_failure, tools::WireCall,
-};
+use model_inference_support::{UpstreamError, WireFrames, protocol_failure, tools::WireCall};
 use serde::{Deserialize, de::IgnoredAny};
 use std::collections::BTreeMap;
 
@@ -23,7 +21,7 @@ struct Chunk {
     #[serde(default)]
     choices: Vec<Choice>,
     usage: Option<Usage>,
-    error: Option<EmbeddedError>,
+    error: Option<UpstreamError>,
 }
 
 #[derive(Deserialize)]
@@ -185,8 +183,8 @@ fn parse_frame(
     frame: model_access_contracts::inference::Frame,
 ) -> Result<Option<Chunk>, ModelFailure> {
     if frame.event.as_deref() == Some("error") {
-        let error = serde_json::from_slice::<serde_json::Value>(&frame.data).ok();
-        return Err(embedded_failure(error.as_ref().and_then(error_code)));
+        let error = UpstreamError::from_body(&frame.data).unwrap_or_default();
+        return Err(error.embedded_failure());
     }
     if frame.data.as_slice() == b"[DONE]" {
         return Ok(None);
@@ -194,7 +192,7 @@ fn parse_frame(
     let chunk: Chunk = serde_json::from_slice(&frame.data)
         .map_err(|_| protocol_failure(ErrorCategory::Validation))?;
     if let Some(error) = &chunk.error {
-        return Err(embedded_failure(error.code.as_deref()));
+        return Err(error.embedded_failure());
     }
     Ok(Some(chunk))
 }

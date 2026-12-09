@@ -235,6 +235,25 @@ async fn function_fragments_use_call_id_and_never_expose_an_incomplete_tool() {
 }
 
 #[tokio::test]
+async fn recognizes_quota_in_responses_error_events_and_failed_responses() {
+    for event in [
+        json!({"type":"error", "message":"Account credits exhausted"}),
+        json!({"type":"error", "error":{"type":"insufficient_quota","code":42}}),
+        json!({"type":"response.failed","response":{
+            "status":"failed","error":{"code":"quota_exceeded"}
+        }}),
+    ] {
+        let output: Vec<_> = chunks(body(&[event]), &[], context()).collect().await;
+        assert!(matches!(
+            output.as_slice(),
+            [ModelChunk::Finish(Err(error))] if error.public_code() == "quota_exhausted"
+        ));
+    }
+    let error = decode(br#"{"error":{"message":"Account credits exhausted"}}"#, &[]).unwrap_err();
+    assert_eq!(error.public_code(), "quota_exhausted");
+}
+
+#[tokio::test]
 async fn a_failed_or_truncated_stream_has_one_failed_terminal() {
     let error = json!({"type":"response.failed","response":{"status":"failed","error":{"code":"rate_limit_exceeded"}}});
     let output: Vec<_> = chunks(body(&[error]), &[], context()).collect().await;
