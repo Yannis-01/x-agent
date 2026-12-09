@@ -29,7 +29,7 @@
 |---|---|---|
 | `session_id` | `SessionId` | 路由键：找实例、找会话 |
 | `prompt` | `Prompt` | 本次模型输入（一次性） |
-| `agent_options` | `AgentOptions` | 实例配置；实例已存在时用于一致性比对，冲突返回 `AgentOptionsConflict` |
+| `agent_options` | `AgentOptions` | 实例配置；实例已存在时由准入 waterfall 按「非空即刷新」合并，只有身份字段冲突返回 `AgentOptionsConflict` |
 | `steer` | `Option<bool>` | 是否插队，`None` 按插队处理；只有实例正在运行时影响入哪条队列 |
 
 #### 15.3.3 `Prompt`（阶段 ④–⑤）
@@ -305,7 +305,7 @@ Runtime 只做规范化（去重、排序、剔除空名）；工具解析、权
 | `WorkerFaulted` / `InstanceFaulted` | worker / 实例故障 |
 | `LoopCreateFailed` | `LoopFactory::create` 失败，输入未进入 Loop |
 | `SessionUnavailable` / `SessionLoadFailed` / `SessionCreateFailed` / `SessionNotFound` | 会话准备失败 |
-| `AgentOptionsConflict` | 同 Session 配置不一致 |
+| `AgentOptionsConflict` | 同 Session 实例身份不一致（`agent_id`/`parent_agent_id`），运行期旋钮由准入阶段刷新 |
 | `StaleInstance` / `StaleReport` | 旧实例句柄失效 / `LoopReport` 身份与当前 Run 不匹配 |
 | `CancelledBeforeStart` | 输入在进入 Loop 前被取消 |
 | `CleanupTimeout` / `ReportExpired` / `UnknownId` | 清理与结果查询 |

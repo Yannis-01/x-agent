@@ -364,9 +364,11 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
 
 **关键约束**
 
-1. **实例复用一致性**：同一 `session_id` 再次 `run_agent` 时，`AgentOptions` 必须与首次受理逐字段相等
-   （含 `agent_id/parent_agent_id/agent_name/agent_type/system_prompt/extras/tool_policy/model/source`）
-   否则返回 `AgentOptionsConflict`。子代理复用“续命”时必须沿用首次派发的配置快照。
+1. **实例复用一致性**：同一 `session_id` 再次 `run_agent` 时，本次请求的**身份字段**必须与实例当前身份一致
+   （`agent_id`、`parent_agent_id`、`agent_name`、`agent_type`、`source`、`extras`；由本插件注册的
+   `agent-runtime/input-admission` 监听器比对），否则返回 `AgentOptionsConflict`。
+   子代理复用“续命”时必须沿用首次派发的配置快照。`model`、`system_prompt`、`tool_policy` 属于运行期旋钮，
+   由 Runtime 的默认合并规则刷新（下一个 Run 生效），不参与该比较。
 2. **模型**：`AgentOptions.model = None` 表示“不提交模型目标，由模型服务按会话选择或部署默认解析”，
    不是继承父级；父会话模型来源是 `SessionService.get_session(parent_session_id).model{providerID,id,variant}`。
    定义 `model` 为 `"provider/model"` 时按 `/` 切分；`"inherit"` 或裸标识按“未声明”处理（§2.7）。

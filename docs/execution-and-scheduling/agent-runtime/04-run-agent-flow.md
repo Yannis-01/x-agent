@@ -87,13 +87,13 @@ struct CreationSlot<H> {
 
 | 变体 | 含义 | 调用方接下来做什么 |
 |---|---|---|
-| `Live` | 实例早已发布 | 只做配置一致性校验，直接复用 |
-| `Join` | 别人正在创建 | 在锁外 await 同一个 `result`；成功拿同一实例，失败透传同一错误 |
-| `Create` | 本请求发起创建 | 提供创建 future；future 负责准备会话、构造实例、受理**本请求**的输入并发布 |
+| `Live` | 实例早已发布 | 派发准入 waterfall 合并配置，再做会话准备并复用 |
+| `Join` | 别人正在创建 | 在锁外 await 同一个 `result`；成功拿同一实例，失败透传同一错误；随后按 `current = 创建者配置` 走一次准入 |
+| `Create` | 本请求发起创建 | 提供创建 future；future 负责准备会话、以 `current = None` 走一次准入、构造实例、受理**本请求**的输入并发布 |
 
 1. 在注册表短临界区内查已发布实例与进行中的创建。
-2. 命中 `entries`：返回 `InstanceAcquisition::Live`。调用方校验配置一致后直接复用。
-3. 命中 `creating` 且 `agent_options` 相同：返回 `InstanceAcquisition::Join`；配置不同 → `AgentOptionsConflict`。等待在锁外进行，不占注册表锁。
+2. 命中 `entries`：返回 `InstanceAcquisition::Live`；调用方随后派发准入 waterfall，配置差异由合并规则处理。
+3. 命中 `creating`：返回 `InstanceAcquisition::Join`（只按会话匹配，配置差异不再拒绝）。等待在锁外进行，不占注册表锁。
 4. 未命中：分配 `generation` 与三条取消令牌，调用 `make_future` 构造共享 future，插入 `creating`，并 spawn 一个只 await `result` 的守卫任务，返回 `Create(slot)`。
 5. future 的正文：准备会话（受 `creation_timeout` 与三条取消令牌约束）→ 构造实例 → 受理创建者输入 → 在同一把锁内校验代次与 Runtime 门禁，成功后 `creating` 移除、`entries` 插入。
 6. 失败、取消或超时：future 返回稳定错误码，并在返回前撤回仍属于自己的注册表项（代次不符说明已被接管，不再触碰）。

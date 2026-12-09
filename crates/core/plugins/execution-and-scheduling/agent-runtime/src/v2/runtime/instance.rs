@@ -48,6 +48,8 @@ pub(super) struct InstanceState<H> {
     pub lifecycle: InstanceLifecycle,
     pub fault: Option<AgentError>,
     pub active_run: Option<ActiveRun<H>>,
+    /// 实例当前生效的配置；准入阶段按「非空即刷新」合并后写回这里。
+    pub options: AgentOptions,
     /// 排队（followup）输入：当前 Run 结束后按 FIFO 依次作为新的 Run 执行。
     pub followup: FollowupQueue,
     /// 插队（steer）输入：当前 Run 的下一轮上下文装配时一次性出队注入。
@@ -61,9 +63,13 @@ pub(super) struct InstanceState<H> {
 pub(super) struct AgentInstance<H: LoopHandle> {
     /// 本次插件代次的 Cordis 上下文；随实例向下游（worker）传递。
     pub(super) ctx: PluginRunContext,
-    pub agent_context: Arc<AgentContext>,
+    /// 实例身份：创建后不再变化，事件、报告归属与句柄都读它。
+    pub identity: AgentIdentity,
+    /// 运行时分配的实例序号，同一会话重建实例时递增。
+    pub generation: u64,
     pub session_id: SessionId,
-    agent_options: AgentOptions,
+    /// 受理时解析出的交互式语义；随实例冻结，后续输入不再改变。
+    pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     pub state: Mutex<InstanceState<H>>,
     /// 状态机持久化状态的订阅通道；快照只在查询时组装，不由通道承载。
@@ -103,24 +109,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             runtime_config,
             loop_factory,
         } = assembly;
-        let agent_context = Arc::new(AgentContext {
-            identity: identity.clone(),
-            generation,
-            agent_id: agent_options.agent_id.clone(),
-            parent_agent_id: agent_options.parent_agent_id.clone(),
-            agent_name: agent_options.agent_name.clone(),
-            agent_type: agent_options.agent_type.clone(),
-            mode: None,
-            system_prompt: agent_options.system_prompt.clone(),
-            // 空扩展与未声明等价；空来源表示调用方未声明，二者都不占位。
-            extras: (!agent_options.extras.is_empty()).then(|| agent_options.extras.clone()),
-            // 未指定模型时保持 `None`；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
-            model: agent_options.model.clone(),
-            // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
-            source: (!agent_options.source.is_empty()).then(|| agent_options.source.clone()),
-            tool_policy: agent_options.tool_policy.clone(),
-            interactive,
-        });
         let worker_wakeup = Arc::new(Notify::new());
         // 构造即执行 create 动作：先经状态机校验、变更，再发布事件。
         let mut agent_state = state::new_state();
@@ -141,15 +129,17 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             ));
             let instance = Self {
                 ctx,
-                agent_context,
+                identity,
+                generation,
                 session_id,
-                agent_options,
+                interactive,
                 runtime_config,
                 state: Mutex::new(InstanceState {
                     agent_state,
                     lifecycle: InstanceLifecycle::Active,
                     fault: None,
                     active_run: None,
+                    options: agent_options,
                     followup: FollowupQueue::default(),
                     steer: SteerQueue::default(),
                     settled_reports: VecDeque::new(),
@@ -165,7 +155,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             // 构造完成即发布 create 事件；此刻还没有订阅者，事件属通知性质。
             events::emit(
                 &instance.ctx,
-                &instance.agent_context.identity,
+                &instance.identity,
                 &[events::RuntimeEvent::Lifecycle {
                     event: created.event,
                     agent_state: created_state,
@@ -174,6 +164,27 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             );
             instance
         })
+    }
+    /// 由当前生效的配置组装一份 `AgentContext`；每个 Run 开始时现拼，配置刷新因此只影响下一个 Run。
+    pub fn agent_context(&self, options: &AgentOptions) -> AgentContext {
+        AgentContext {
+            identity: self.identity.clone(),
+            generation: self.generation,
+            agent_id: options.agent_id.clone(),
+            parent_agent_id: options.parent_agent_id.clone(),
+            agent_name: options.agent_name.clone(),
+            agent_type: options.agent_type.clone(),
+            mode: None,
+            system_prompt: options.system_prompt.clone(),
+            // 空扩展与未声明等价；空来源表示调用方未声明，二者都不占位。
+            extras: (!options.extras.is_empty()).then(|| options.extras.clone()),
+            // 未指定模型时保持 `None`；Loop 请求阶段据此不提交模型目标，交由模型服务解析。
+            model: options.model.clone(),
+            // 发起来源与受理时保持一致，供装配与适配阶段识别 compact 等实例。
+            source: (!options.source.is_empty()).then(|| options.source.clone()),
+            tool_policy: options.tool_policy.clone(),
+            interactive: self.interactive,
+        }
     }
     /// 状态机动作：校验通过才变更；返回本次迁移（Agent 事件 + 前后对外状态），
     /// 由调用方在释放状态锁后统一发布。
@@ -212,20 +223,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         for outcome in outcomes {
             runtime_events.extend(events::project_transition(outcome));
         }
-        events::emit(
-            &self.ctx,
-            &self.agent_context.identity,
-            &runtime_events,
-        );
+        events::emit(&self.ctx, &self.identity, &runtime_events);
     }
     /// 发布一次 Run 的结算事件；调用方必须已释放状态锁。
     pub(super) fn publish_settlement(&self, settlement: &events::RunSettlement) {
         let runtime_events = events::project_settlement(settlement);
-        events::emit(
-            &self.ctx,
-            &self.agent_context.identity,
-            &runtime_events,
-        );
+        events::emit(&self.ctx, &self.identity, &runtime_events);
     }
     /// 对外查询包装：身份 + 查询时刻的 `AgentState`。
     ///
@@ -258,20 +261,31 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         };
         state::refresh(&mut state.agent_state, facts);
         AgentSnapshot {
-            identity: self.agent_context.identity.clone(),
+            identity: self.identity.clone(),
             agent_state: state.agent_state,
-            interactive: self.agent_context.interactive,
+            interactive: self.interactive,
         }
     }
     /// 订阅状态机持久化的 `AgentState`；没有订阅者时更新直接丢弃。
     pub fn subscribe_state(&self) -> watch::Receiver<AgentState> {
         self.state_updates.subscribe()
     }
-    /// 拒绝正在关闭、故障或配置与本代次不符的请求。
-    pub fn check_acceptance(&self, options: &AgentOptions) -> Result<(), AgentError> {
-        self.state.lock().unwrap().ensure_accepting()?;
-        if options != &self.agent_options {
-            return Err(AgentError::AgentOptionsConflict);
+    /// 实例当前生效的配置；准入阶段据此派发 waterfall。
+    pub fn current_options(&self) -> Result<AgentOptions, AgentError> {
+        let state = self.state.lock().unwrap();
+        state.ensure_accepting()?;
+        Ok(state.options.clone())
+    }
+    /// 把本次请求声明的配置合并进实例；实例身份不一致时返回 [`AgentError::AgentOptionsConflict`]。
+    ///
+    /// 合并在状态锁内完成，因此并发的两个准入不会互相覆盖成半合状态；
+    /// 合并结果只影响之后的 Run（`LoopInput.agent_context` 在 Run 开始时现拼）。
+    pub fn apply_requested_options(&self, requested: &AgentOptions) -> Result<(), AgentError> {
+        let mut state = self.state.lock().unwrap();
+        state.ensure_accepting()?;
+        let merged = admission::merge_options(&state.options, requested)?;
+        if merged != state.options {
+            state.options = merged;
         }
         Ok(())
     }
@@ -300,7 +314,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             return Err(AgentError::QueueFull);
         }
         state.next_submission_seq += 1;
-        let instance_id = self.agent_context.identity.agent_instance_id.clone();
+        let instance_id = self.identity.agent_instance_id.clone();
         let submission_id =
             SubmissionId::new(format!("{instance_id}-s{}", state.next_submission_seq));
         let input = AcceptedInput {
@@ -327,7 +341,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.agent_context.identity,
+                &self.identity,
                 &events::project_status_change(&change),
             );
         }
@@ -348,7 +362,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         state.next_run_seq += 1;
         let run_id = RunId::new(format!(
             "{}-r{}",
-            self.agent_context.identity.agent_instance_id, state.next_run_seq
+            self.identity.agent_instance_id, state.next_run_seq
         ));
         state.active_run = Some(ActiveRun {
             run_id: run_id.clone(),
@@ -443,7 +457,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.agent_context.identity,
+                &self.identity,
                 &events::project_status_change(&change),
             );
         }
@@ -511,7 +525,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             InstanceLifecycle::Closing => return Err(AgentError::Closing),
             InstanceLifecycle::Active => {}
         }
-        let instance_id = self.agent_context.identity.agent_instance_id.clone();
+        let instance_id = self.identity.agent_instance_id.clone();
         let active_run = state.active_run.as_mut();
         let run_id = active_run.as_ref().map(|run| run.run_id.clone());
         let (disposition, loop_handle) = match active_run {
@@ -560,7 +574,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.agent_context.identity,
+                &self.identity,
                 &events::project_status_change(&change),
             );
         }
@@ -616,7 +630,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.agent_context.identity,
+                &self.identity,
                 &events::project_status_change(&change),
             );
         }
@@ -656,7 +670,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             if let Some(change) = change {
                 events::emit(
                     &self.ctx,
-                    &self.agent_context.identity,
+                    &self.identity,
                     &events::project_status_change(&change),
                 );
             }

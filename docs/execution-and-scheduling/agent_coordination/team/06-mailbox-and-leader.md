@@ -144,7 +144,7 @@ sequenceDiagram
 4. **档案写入不再提文件锁**：临时文件与目标文件同目录、刷盘、校验版本后原子替换（`FileStore::write_text` + `FsWriteIntent::ReplaceIfVersion`）；**读失败或档案损坏时保留原件**，不得用默认值覆盖。
 5. **`TeammateIdle` hook**：`hook-management-contracts` 已注册 `TeammateIdleHook`（`"TeammateIdle"`），但**当前无生产者**；团队应在一轮结束转 idle 时 emit（启动/终止分别对应 `SubagentStartHook`/`SubagentStopHook`）。该项为 🟡 待接，不得写成"已具备"。
 6. **`team.member.status.changed`**：13 类团队事件在档案/邮箱落地后才有发射方；bootstrap 里目前没有对应 `EventMapping`，SSE 白名单只登记了四个成员/团队类事件。团队在成员 settle 与唤醒后各 emit 一次（`member_status` 取 `running`/`idle`/`shutdown_requested`），并以**档案版本或消息 ID** 关联去重。
-7. **唤醒动作 = 对 leader 会话 `run_agent`**：leader 已 `Idle`，理论上无活动 Run，插队与排队等价；仍显式给 `steer = Some(true)`，语义固定、不依赖缺省。`AgentOptions` 必须与 leader 首轮**逐字段相等**（含 `extras`、`source`、`agent_type`），否则 `AgentError::AgentOptionsConflict`。摘要约 **120 字符**，执行中的来信留到后续处理。
+7. **唤醒动作 = 对 leader 会话 `run_agent`**：leader 已 `Idle`，理论上无活动 Run，插队与排队等价；仍显式给 `steer = Some(true)`，语义固定、不依赖缺省。本次请求的身份字段必须与 leader 实例当前身份一致（`agent_id`、`parent_agent_id`、`agent_name`、`agent_type`、`source`、`extras`），否则本插件的准入监听器返回 `AgentError::AgentOptionsConflict`，唤醒按「跳过 + WARN」降级。摘要约 **120 字符**，执行中的来信留到后续处理。
 8. **唤醒 prompt 只放一句摘要，消息体走附件**：插队输入只注入 `prompt.text`（`AttachmentType::Steer`），消息体由同轮 `context/attachments` 的 `TeammateMailbox` 附件承载——避免同一内容注入两份、也避免撑爆 prompt 预算。
 9. **消息注入靠附件，且必须能序列化**：`TeammateMailbox` 附件要真正写进会话，必须 `ContextAttachmentsService::register_attachment_serialize_service(AttachmentType::TeammateMailbox, ...)`；未注册写会话报 `SessionWriteError::SerializationFailed`（见 §6）。
 10. **成员空闲处理顺序（按合并设计 §2.3.3-4）**：用户插话 → 整体终止 → 成员终止 → 退出请求 → 计划审批结论 → 未读来信（leader 优先，同优先级按顺序）→ 自主领任务 → 等待。**投递由团队侧选择下一条消息；Runtime 队列是严格 FIFO、没有优先级**——"leader 优先"是团队在写邮箱/排队时的选择，不是给 `run_agent` 传入的优先级参数。

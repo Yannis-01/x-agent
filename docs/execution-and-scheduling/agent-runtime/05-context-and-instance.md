@@ -57,10 +57,10 @@ flowchart LR
     subgraph CFG["RuntimeConfig · 插件配置"]
         C1["默认工具策略"]
     end
-    subgraph OUT["AgentContext · 实例内 Arc 共享"]
+    subgraph OUT["AgentContext · 每个 Run 现拼（同一实例多 Run 不共享）"]
         O1["业务身份（规范化）"]
         O2["能力与扩展"]
-        O3["执行配置快照（已补全）"]
+        O3["执行配置快照（准入合并结果）"]
         O4["identity（runtimeId + sessionId + agentInstanceId）+ generation"]
     end
     A1 --> O1
@@ -78,7 +78,7 @@ flowchart LR
 | `agentOptions` | `system_prompt` | 原样写入；允许为空，表示只用 Loop 的装配规则 |
 | `agentOptions` | `tool_policy` | 规范化 allow / deny（去重、排序、剔除空名）；缺省 `allow = None`、`deny` 为空 |
 | `agentOptions` | `extras` | 非空时原样写入，空对象保持 `None`；键必须带命名空间前缀（如 `module.key`） |
-| `agentOptions` | `model` | 提供时去首尾空白并写入**冻结快照**，后续不再变化；未提供时保持 `None`，由模型服务在请求阶段解析会话选择或部署默认模型 |
+| `agentOptions` | `model` | 准入阶段按「非空即刷新」写入实例配置；`AgentContext` 在**每个 Run 开始时**按当前配置现拼，因此刷新从下一个 Run 起生效。未声明时保持 `None`，由模型服务在请求阶段解析会话选择或部署默认模型 |
 | `runAgent` | `session_id` | 路由参数写入 `identity.session_id`，同时作为会话插件查找键 |
 | Runtime | `agent_instance_id` | 每次实例创建分配 Runtime 内唯一字符串，写入 `identity.agent_instance_id`；同一 Session 的新实例代际不同 |
 | Runtime | `runtime_id` | 插件激活时分配，写入 `identity.runtime_id` |

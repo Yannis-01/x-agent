@@ -367,7 +367,7 @@ pub struct RunAgentRequest {
 }
 
 
-/// 实例配置（同一会话复用实例时要求逐字段相等，否则 AgentOptionsConflict）
+/// 实例配置（同一会话复用实例时，身份字段须一致，否则 AgentOptionsConflict；运行期旋钮由准入阶段刷新）
 pub struct AgentOptions {
     pub agent_id: AgentId,
     pub parent_agent_id: Option<AgentId>,   // 子代理必填；不得等于 agent_id
