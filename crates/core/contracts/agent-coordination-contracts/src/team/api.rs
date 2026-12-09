@@ -86,7 +86,7 @@ pub trait AgentTeam: Send + Sync {
     /// 返回 [`AgentCoordinationError::TeamNotFound`]；同名成员在册返回
     /// [`AgentCoordinationError::MemberExists`]；成员名、模型或权限模式不被接受返回
     /// [`AgentCoordinationError::MissingField`]、[`AgentCoordinationError::InvalidMode`] 或
-    /// [`AgentCoordinationError::UnsupportedModelAlias`]；`caller` 不是该团队 leader 返回
+    /// [`AgentCoordinationError::ModelAliasUnresolved`]；`caller` 不是该团队 leader 返回
     /// [`AgentCoordinationError::NotOwner`]；档案写入失败返回
     /// [`AgentCoordinationError::Archive`]。
     ///

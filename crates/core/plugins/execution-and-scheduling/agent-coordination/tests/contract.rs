@@ -117,6 +117,7 @@ fn the_plugin_declares_its_upstream_services_in_order() {
             ("codeagent.permission.session_mode.query", false),
             ("codeagent.approval.pending_asks", false),
             ("codeagent.feature-flags", false),
+            ("codeagent.model.selection", false),
         ]
     );
 }
