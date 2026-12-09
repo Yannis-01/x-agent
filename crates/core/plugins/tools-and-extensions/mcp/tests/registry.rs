@@ -559,6 +559,55 @@ async fn requests_that_cannot_be_satisfied_are_rejected_before_anything_is_writt
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_runtime_server_may_carry_its_plugin_in_its_name() {
+    let harness = mount(json!({})).await;
+
+    // 插件携带的服务器以 `plugin:插件名:服务器名` 登记，只保存在运行时。
+    let outcome = harness
+        .mcp
+        .add(request(
+            "plugin:team:helper",
+            transport_of(&stdio_server::server_config()),
+            false,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(outcome.status.scope, McpScope::Dynamic);
+    assert_eq!(outcome.status.state, McpServerState::Connected);
+
+    // 写入配置文件的服务器名保持原有的规则，带冒号的名称被拒绝。
+    let persisted = request(
+        "plugin:team:helper",
+        transport_of(&stdio_server::server_config()),
+        true,
+    );
+    assert!(matches!(
+        harness.mcp.add(persisted).await.unwrap_err(),
+        McpError::Invalid(_)
+    ));
+
+    // 冒号之外的其他符号在运行时登记时也不接受。
+    let dotted = request(
+        "plugin.team:helper",
+        transport_of(&stdio_server::server_config()),
+        false,
+    );
+    assert!(matches!(
+        harness.mcp.add(dotted).await.unwrap_err(),
+        McpError::Invalid(_)
+    ));
+
+    let removed = harness
+        .mcp
+        .remove("plugin:team:helper", Some(McpScope::Dynamic))
+        .await
+        .unwrap();
+    assert_eq!(removed.scope, McpScope::Dynamic);
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_server_that_needs_authentication_is_not_connected() {
     let harness = mount(json!({})).await;
 
