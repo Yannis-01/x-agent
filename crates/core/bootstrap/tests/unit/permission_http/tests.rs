@@ -101,6 +101,34 @@ fn sdk_rule_requests_cannot_express_the_session_source() {
     );
 }
 
+/// SDK 定义的额外工作目录列表：每个目录带路径和来源，来源使用接口里的名称。
+#[test]
+fn working_directory_list_keeps_paths_and_sources() {
+    use codeagent_plugin_permission::contracts::permission::{
+        AdditionalDirectory, AdditionalDirectorySource,
+    };
+    let directories = [
+        AdditionalDirectory {
+            path: std::path::PathBuf::from("/extra/first"),
+            source: AdditionalDirectorySource::Session,
+        },
+        AdditionalDirectory {
+            path: std::path::PathBuf::from("/extra/second"),
+            source: AdditionalDirectorySource::UserSettings,
+        },
+    ];
+    let json = serde_json::to_value(working_directory_list(&directories)).unwrap();
+    assert_eq!(
+        json,
+        json!({
+            "directories": [
+                {"path": "/extra/first", "source": "session"},
+                {"path": "/extra/second", "source": "userSettings"},
+            ]
+        })
+    );
+}
+
 /// 插件生成的待审批请求符合 SDK 定义的字段。
 #[test]
 fn pending_request_conforms_to_sdk_schema() {

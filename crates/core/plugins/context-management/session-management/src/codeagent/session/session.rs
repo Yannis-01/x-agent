@@ -152,14 +152,6 @@ impl Session {
         self.read_registry().map_or(0, |registry| registry.len())
     }
 
-    /// 会话的附加工作目录；会话未登记返回 `Err(NotFound)`。
-    pub fn additional_directories(
-        &self,
-        session_id: &SessionId,
-    ) -> Result<Vec<PathBuf>, SessionError> {
-        self.with_entry(session_id, |entry| entry.additional_directories.clone())
-    }
-
     /// 读取时钟一次：`(epoch 毫秒, ISO 8601 时间)`。
     pub(crate) fn now(&self) -> (u64, String) {
         (self.inner.clock)()

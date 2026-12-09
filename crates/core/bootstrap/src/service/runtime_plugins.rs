@@ -425,6 +425,7 @@ pub(super) async fn mount_permissions(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    use codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService;
     use codeagent_plugin_permission::contracts::services::permission::SessionPermissionModeService;
     use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
     use codeagent_plugin_permission_approval::PermissionExplanationPlugin;
@@ -448,6 +449,8 @@ pub(super) async fn mount_permissions(
         .await?;
     // 规则编辑服务只在配置模块可读写时提供；没有它时，规则接口和"始终允许"写入规则不可用。
     let rules = runtime.service::<EditPermissionRulesService>().ok();
+    // 额外工作目录服务由权限插件始终发布；没有挂载权限插件时相应接口返回服务不可用。
+    let directories = runtime.service::<AdditionalDirectoriesService>().ok();
     let approval = runtime
         .mount_service::<_, PermissionApprovalService>(
             codeagent_plugin_permission_approval::PermissionApprovalPlugin,
@@ -459,7 +462,7 @@ pub(super) async fn mount_permissions(
         .mount_service::<_, ExplainPermissionService>(PermissionExplanationPlugin, ())
         .await?;
     let explainer = runtime.service::<ExplainPermissionService>().ok();
-    state.bind_permission_services(approval, rules);
+    state.bind_permission_services(approval, rules, directories);
     state.bind_permission_explainer(explainer);
     // 上面的实例只代表挂载时的代次；接口每次请求都通过上下文解析当前的服务。
     state.bind_permission_context(runtime.context());

@@ -109,6 +109,7 @@ async fn create(
             permission_mode,
             set_current_as_parent: body.set_current_as_parent,
             dispose_session_id: id(body.dispose_session_id),
+            // 额外工作目录由权限插件管理：它从 `session/created` 事件的请求参数里读取，会话模块不保存。
             additional_directories: Vec::new(),
             disable_persistence: false,
             params,

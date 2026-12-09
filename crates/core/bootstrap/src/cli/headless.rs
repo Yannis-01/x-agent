@@ -11,7 +11,7 @@ use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
-use std::{io, net::SocketAddr, time::Duration};
+use std::{collections::BTreeMap, io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, sync::oneshot};
 
 #[cfg(test)]
@@ -146,21 +146,28 @@ fn session_params(request: &HeadlessRequest) -> CreateSessionParams {
             .as_ref()
             .map(|(provider, model)| format!("{provider}/{model}")),
         permission_mode: request.permission_mode.map(permission_mode),
-        // 创建会话的请求参数会随 session/created 转交给各插件；权限模块从中读取初始权限模式。
-        params: request
-            .permission_mode
-            .map(|mode| {
-                [(
-                    "permissionMode".to_owned(),
-                    serde_json::to_value(permission_mode(mode))
-                        .expect("permission mode is a plain string"),
-                )]
-                .into_iter()
-                .collect()
-            })
-            .unwrap_or_default(),
+        // 创建会话的请求参数会随 session/created 转交给各插件；权限模块从中读取初始权限模式，
+        // 以及只对该会话生效的额外工作目录。
+        params: session_params_map(request),
         ..Default::default()
     }
+}
+
+fn session_params_map(request: &HeadlessRequest) -> BTreeMap<String, serde_json::Value> {
+    let mut params = BTreeMap::new();
+    if let Some(mode) = request.permission_mode {
+        params.insert(
+            "permissionMode".to_owned(),
+            serde_json::to_value(permission_mode(mode)).expect("permission mode is a plain string"),
+        );
+    }
+    if !request.additional_directories.is_empty() {
+        params.insert(
+            "additionalDirectories".to_owned(),
+            serde_json::json!(request.additional_directories),
+        );
+    }
+    params
 }
 
 fn permission_mode(mode: HeadlessPermissionMode) -> PermissionMode {

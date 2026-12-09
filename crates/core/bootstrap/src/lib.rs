@@ -156,6 +156,13 @@ fn router_with_transport(
             permission_http::EXPLAIN_PATH,
             get(permission_http::explain_permission),
         )
+        // 额外工作目录的添加和删除：`session.addWorkingDirectory` 与 `session.removeDirectory`。
+        .route(
+            permission_http::WORKING_DIRECTORY_PATH,
+            post(permission_http::add_working_directory)
+                .delete(permission_http::remove_working_directory)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             permission_http::RULES_PATH,
             get(permission_http::list_rules)

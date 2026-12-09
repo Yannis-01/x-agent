@@ -252,3 +252,61 @@ async fn sdv_sdk_permission_explain_is_routed() {
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
+
+/// SDV for the working-directory routes.
+/// # Brief
+/// A directory added to a session without persisting is listed with the session source, removing it
+/// empties the list, removing it again is 404, a relative path is 400, and v1 has no such route.
+#[tokio::test]
+async fn sdv_working_directory_routes() {
+    let directory = tempfile::tempdir().unwrap();
+    let (address, stop, server) = start(directory.path()).await;
+    let route = "/api/v2/session/working-directory-test/working-directory";
+    let path = directory.path().to_string_lossy().into_owned();
+
+    let (status, added) = request(
+        address,
+        None,
+        "POST",
+        route,
+        Some(json!({"path": path, "persist": false})),
+    )
+    .await;
+    assert_eq!(status, 200, "{added}");
+    assert_eq!(
+        added,
+        json!({"directories": [{"path": path, "source": "session"}]})
+    );
+
+    let (status, removed) =
+        request(address, None, "DELETE", route, Some(json!({"path": path}))).await;
+    assert_eq!(status, 200, "{removed}");
+    assert_eq!(removed, json!({"directories": []}));
+
+    // 不存在的目录返回 404；相对路径返回 400。
+    let (status, _) = request(address, None, "DELETE", route, Some(json!({"path": path}))).await;
+    assert_eq!(status, 404);
+    let (status, _) = request(
+        address,
+        None,
+        "POST",
+        route,
+        Some(json!({"path": "relative", "persist": false})),
+    )
+    .await;
+    assert_eq!(status, 400);
+
+    // SDK 只在 v2 定义了这个接口。
+    let (status, _) = request(
+        address,
+        None,
+        "POST",
+        "/api/v1/session/working-directory-test/working-directory",
+        Some(json!({"path": path, "persist": false})),
+    )
+    .await;
+    assert_eq!(status, 404);
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+}

@@ -89,7 +89,6 @@ impl Session {
             parent_session_id,
             permission_mode,
             dispose_session_id,
-            additional_directories,
             disable_persistence,
         } = parts;
         let cwd = resolve_cwd(cwd)?;
@@ -101,9 +100,8 @@ impl Session {
         let (created_at_ms, now) = self.now();
         // 未指定 ID 时分配 UUID v4；随机数取自注入的随机源。
         let session_id = session_id.unwrap_or_else(|| generate_session_id((self.inner.random)()));
-        // ③ 权限模式缺省为 default；附加目录只保留已存在的目录。
+        // ③ 权限模式缺省为 default。
         let permission_mode = permission_mode.unwrap_or(PermissionMode::Default);
-        let additional_directories = existing_directories(additional_directories);
         let init = self.build_init(
             &session_id,
             &cwd,
@@ -122,7 +120,6 @@ impl Session {
             permission_mode,
             workspace_id,
             disable_persistence,
-            additional_directories,
         }
         .into_entry();
         Ok((entry, init))
@@ -449,7 +446,6 @@ impl Session {
             workspace_id: init.as_ref().and_then(|info| info.workspace_id.clone()),
             disable_persistence: false,
             init_uuid,
-            additional_directories: Vec::new(),
             disposed: false,
             write_lock: Arc::default(),
         })
@@ -761,7 +757,6 @@ struct NewSession {
     permission_mode: PermissionMode,
     workspace_id: Option<WorkspaceId>,
     disable_persistence: bool,
-    additional_directories: Vec<PathBuf>,
 }
 
 impl NewSession {
@@ -775,19 +770,10 @@ impl NewSession {
             workspace_id: self.workspace_id,
             disable_persistence: self.disable_persistence,
             init_uuid: None,
-            additional_directories: self.additional_directories,
             disposed: false,
             write_lock: Arc::default(),
         }
     }
-}
-
-/// 附加目录只保留已存在的目录。
-fn existing_directories(directories: Vec<PathBuf>) -> Vec<PathBuf> {
-    directories
-        .into_iter()
-        .filter(|directory| directory.is_dir())
-        .collect()
 }
 
 /// 新建会话的原始入参（校验与解析之前）。
@@ -798,7 +784,6 @@ struct CreateParts {
     parent_session_id: Option<SessionId>,
     permission_mode: Option<PermissionMode>,
     dispose_session_id: Option<SessionId>,
-    additional_directories: Vec<PathBuf>,
     disable_persistence: bool,
 }
 
@@ -813,7 +798,6 @@ impl From<CreateSessionParams> for CreateParts {
             parent_session_id,
             permission_mode,
             dispose_session_id,
-            additional_directories,
             disable_persistence,
             ..
         } = params;
@@ -824,7 +808,6 @@ impl From<CreateSessionParams> for CreateParts {
             parent_session_id,
             permission_mode,
             dispose_session_id,
-            additional_directories,
             disable_persistence,
         }
     }

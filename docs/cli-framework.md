@@ -57,7 +57,7 @@ codeagent plugin validate <package>
 ## 无头模式
 
 ```powershell
-codeagent -p <prompt> [--model <provider>/<model>] [--agent <name>] [--permission-mode <mode>] [--system-prompt <text> | --system-prompt-file <path>] [--tools <names> | --allowed-tools <names>] [--disallowed-tools <names>] [--replay-user-messages]
+codeagent -p <prompt> [--model <provider>/<model>] [--agent <name>] [--permission-mode <mode>] [--system-prompt <text> | --system-prompt-file <path>] [--tools <names> | --allowed-tools <names>] [--disallowed-tools <names>] [--add-dir <directories>] [--replay-user-messages]
 codeagent --print <prompt> [...]
 ```
 
@@ -73,6 +73,7 @@ codeagent --print <prompt> [...]
 | `--system-prompt <text>` 或 `--system-prompt-file <path>` | 用给定的文本替换默认系统提示词，两者不能同时使用 |
 | `--tools <names>` 或 `--allowed-tools <names>` | 只保留列出的工具，逗号分隔；两者是同一个选项，不能同时使用 |
 | `--disallowed-tools <names>` | 禁用列出的工具，优先于白名单 |
+| `--add-dir <directories>` | 逗号分隔的绝对路径目录，作为新会话的额外工作目录；只对该会话生效，不写入任何文件 |
 | `--replay-user-messages` | 输出回复之前先打印提示词 |
 
 `--model`、`--agent` 和 `--permission-mode` 同时写入 `CreateSessionParams` 的对应字段；`--model` 还会写入 `AgentOptions.model`，供当前 agent-runtime 实际使用。`--agent` 同时写入 `AgentOptions.agent_type`，避免依赖未定义的自定义扩展键。会话模块当前尚未消费 `CreateSessionParams.agent/model`，但 `permission_mode` 已由会话创建流程实际应用。模型看到的工具清单来自上下文模块经 Tool Runtime 组装的结果：文件、搜索、Shell 等已注册工具都会随请求下发；`--tools`、`--disallowed-tools` 在 agent-runtime 拿到清单后按实例策略过滤。其余运行选项只使用提交接口的显式字段，缺省项由运行时补全。
