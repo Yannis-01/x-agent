@@ -5,7 +5,7 @@ use crate::{
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
 
-/// Builds a complete OpenAPI document for the selected built-in contract version.
+/// Builds a complete OpenAPI document for the selected version, including linked plugins.
 pub fn export_openapi(version: Version) -> serde_json::Result<Value> {
     export_openapi_with_contracts(version, std::iter::empty())
 }
@@ -15,6 +15,7 @@ pub fn export_openapi_with_contracts<'a>(
     version: Version,
     additional: impl IntoIterator<Item = &'a Contract>,
 ) -> serde_json::Result<Value> {
+    version.validate_plugin_routes()?;
     export(
         Components::new()?,
         version
@@ -27,6 +28,7 @@ pub fn export_openapi_with_contracts<'a>(
 
 /// Builds the internal v2 document for a given server build version.
 pub fn export_internal_openapi(build_version: &str) -> serde_json::Result<Value> {
+    Version::V2.validate_plugin_routes()?;
     let mut components = Components::new()?;
     for schema in [
         crate::Schema::of::<core_wire::responses::app::AgentInfo>(),

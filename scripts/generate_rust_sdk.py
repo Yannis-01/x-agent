@@ -309,8 +309,8 @@ def main():
         internal = load_document(args.internal)
     elif args.from_source:
         internal = json.loads(subprocess.check_output(
-            ["cargo", "run", "--quiet", "--locked", "-p", "core-openapi", "--",
-             "internal-types"],
+            ["cargo", "run", "--quiet", "--locked", "-p", "codeagent-core", "--bin",
+             "export-openapi", "--features", "openapi-export", "--", "internal-types"],
             cwd=ROOT,
         ))
     files = {

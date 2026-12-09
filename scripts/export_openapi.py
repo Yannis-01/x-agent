@@ -16,7 +16,8 @@ def main():
         for version in VERSIONS:
             with (staged / f"openapi-{version}.json").open("wb") as output:
                 subprocess.run(
-                    ["cargo", "run", "--quiet", "--locked", "-p", "core-openapi", "--", version],
+                    ["cargo", "run", "--quiet", "--locked", "-p", "codeagent-core",
+                     "--bin", "export-openapi", "--features", "openapi-export", "--", version],
                     cwd=ROOT,
                     stdout=output,
                     check=True,
