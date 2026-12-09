@@ -90,8 +90,8 @@ async fn mount(root_dir: &Path) -> (Stack, support::http::RecordedRoutes) {
     );
     fibers.push(root.plugin(SessionExportPlugin, ()).await.unwrap());
     assert!(
-        support::http::wait_for_routes(&routes, 9_usize).await,
-        "会话端点 8 个与导出端点 1 个都应注册完"
+        support::http::wait_for_routes(&routes, 7_usize).await,
+        "会话端点 6 个与导出端点 1 个都应注册完"
     );
     (
         Stack {

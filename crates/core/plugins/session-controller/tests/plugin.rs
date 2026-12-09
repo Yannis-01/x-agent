@@ -16,7 +16,7 @@ use context_management_contracts::session::service::{
 };
 use context_management_contracts::session::session::SessionApi;
 use context_management_contracts::session::session_archive::{
-    ArchiveError, DeleteReport, SessionArchiveApi,
+    ArchiveError, CleanupResult, DeleteReport, SessionArchiveApi,
 };
 use context_management_contracts::session::session_meta::MetaError;
 use context_management_contracts::session::session_meta_tag::SessionMetaTagApi;
@@ -476,6 +476,13 @@ impl SessionArchiveApi for FakeArchive {
         _timeout: Duration,
     ) -> BoxFuture<'a, Result<DeleteReport, ArchiveError>> {
         Box::pin(async move { Err(ArchiveError::NotFound) })
+    }
+
+    fn cleanup_expired_sessions<'a>(
+        &'a self,
+        _older_than: Duration,
+    ) -> BoxFuture<'a, CleanupResult> {
+        Box::pin(async move { CleanupResult::default() })
     }
 }
 

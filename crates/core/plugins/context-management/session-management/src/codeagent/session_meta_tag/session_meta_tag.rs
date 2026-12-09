@@ -14,7 +14,9 @@
 //!
 //! 消费的服务：`SessionMetaService`。
 //!
-//! 已知限制：session-meta 只给活跃会话发写入许可，未在本进程打开的会话无法改标签或归档。
+//! TODO(session-meta-tag): session-meta 只给活跃会话发写入许可，未在本进程打开的会话无法改标签
+//! 或归档。为了写一个标签去打开会话会触发恢复链（状态恢复事件、SessionStart hooks、工作目录
+//! 切换），副作用与改标签无关；在门闩支持按需写入之前，这类写入只能返回 `NotActive`。
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::SessionMetaService;

@@ -75,8 +75,8 @@ async fn session_export_plugin_registers_the_v2_route_when_http_is_available() {
     let fibers = mount_stack(&root, dir.path(), Some(routes.clone())).await;
 
     assert!(
-        support::http::wait_for_routes(&routes, 9_usize).await,
-        "会话端点 8 个与导出端点 1 个都应注册完"
+        support::http::wait_for_routes(&routes, 7_usize).await,
+        "会话端点 6 个与导出端点 1 个都应注册完"
     );
     assert!(
         routes

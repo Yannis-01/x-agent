@@ -30,6 +30,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use tokio::sync::Notify;
+
 use agent_runtime_contracts::TurnAdmissionScope;
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::SessionMetaService;
@@ -161,6 +163,8 @@ pub struct SessionMetaTitle {
     call_timeout: Duration,
     /// 正在生成标题的会话：同一会话同时只有一次生成。
     in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+    /// 在途生成结束时唤醒 [`Self::wait_pending_title`] 的等待者（删除会话前等待标题落地）。
+    idle: Arc<Notify>,
     /// 选模服务：小模型按用户/部署的模型选择解析（`ModelSelection`），与轮次共用同一套选择。
     model_selector: Option<Arc<ModelSelector>>,
 }
@@ -171,11 +175,13 @@ pub struct SessionMetaTitle {
 pub struct GenerationGuard {
     session_id: SessionId,
     in_flight: Arc<Mutex<BTreeSet<SessionId>>>,
+    idle: Arc<Notify>,
 }
 
 impl Drop for GenerationGuard {
     fn drop(&mut self) {
         lock_in_flight(&self.in_flight).remove(&self.session_id);
+        self.idle.notify_waiters();
     }
 }
 
@@ -196,6 +202,7 @@ impl SessionMetaTitle {
             catalog: None,
             call_timeout: TITLE_CALL_TIMEOUT,
             in_flight: Arc::default(),
+            idle: Arc::default(),
             model_selector: None,
         }
     }
@@ -229,7 +236,13 @@ impl SessionMetaTitle {
         Some(GenerationGuard {
             session_id: session_id.clone(),
             in_flight: Arc::clone(&self.in_flight),
+            idle: Arc::clone(&self.idle),
         })
+    }
+
+    /// 这个会话是否有标题生成在途。
+    fn is_generating(&self, session_id: &SessionId) -> bool {
+        lock_in_flight(&self.in_flight).contains(session_id)
     }
 
     /// 标题显示链（AR-ST-06）：按 [`TitleField::DISPLAY_ORDER`] 取第一个有效值。
@@ -1113,6 +1126,32 @@ impl SessionMetaTitleApi for SessionMetaTitle {
         Box::pin(SessionMetaTitle::save_custom_title(
             self, session_id, title, source, full_path,
         ))
+    }
+
+    fn wait_pending_title<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        timeout: Duration,
+    ) -> BoxFuture<'a, ()> {
+        Box::pin(async move {
+            let wait = async {
+                loop {
+                    if !self.is_generating(session_id) {
+                        return;
+                    }
+                    let notified = self.idle.notified();
+                    tokio::pin!(notified);
+                    // 先登记等待再复查在途集合：登记与复查之间结束的生成也会唤醒这里。
+                    notified.as_mut().enable();
+                    if !self.is_generating(session_id) {
+                        return;
+                    }
+                    notified.await;
+                }
+            };
+            // 到时限直接返回：删除是尽力等待，不取消也不触发生成。
+            let _ = tokio::time::timeout(timeout, wait).await;
+        })
     }
 }
 

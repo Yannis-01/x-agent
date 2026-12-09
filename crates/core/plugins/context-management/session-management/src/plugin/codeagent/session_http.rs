@@ -1,7 +1,8 @@
-//! 会话的 HTTP 端点，按对外 API 设计实现：列出、查询、删除会话与读取消息。
+//! 会话的 HTTP 端点，按对外 API 设计实现：列出、查询会话与读取消息。
 //!
 //! 创建会话由 `session-controller` 负责；其余会话端点留在会话插件里，由 [`super::SessionPlugin`]
 //! 在 `apply` 中经 `HttpServerService` 注册，随插件的运行代次一起生效和退役。
+//! 删除会话的端点由 `session-archive` 插件注册，不在这里。
 //!
 //! 契约里的会话与消息类型是进程内结构，不是传输类型；这里按对外 API 的字段名投影为 JSON。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
@@ -53,7 +54,7 @@ struct ListQuery {
     include_archived: Option<bool>,
 }
 
-/// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询、删除会话与读取消息，V1 与 V2
+/// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询会话与读取消息，V1 与 V2
 /// 各注册一次，处理相同。
 pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
@@ -77,13 +78,6 @@ pub(crate) fn register(
             move |Path(session_id): Path<String>| {
                 let sessions = Arc::clone(&sessions);
                 async move { get(&sessions, session_id).await }
-            }
-        })?;
-        http.register(ctx, Method::DELETE, &by_id, {
-            let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                async move { delete(&sessions, session_id).await }
             }
         })?;
         http.register(ctx, Method::GET, &message_path, {
@@ -143,18 +137,6 @@ async fn get(
         .await
         .map_err(session_error)?;
     Ok(Json(session_json(&response)))
-}
-
-/// 删除会话：关闭它，再删除它的元数据与转录文件。
-async fn delete(sessions: &SessionService, session_id: String) -> Result<Json<bool>, ApiError> {
-    check_session_id(&session_id)?;
-    let session_id = SessionId::from(session_id);
-    sessions
-        .api
-        .delete_session(&session_id)
-        .await
-        .map_err(session_error)?;
-    Ok(Json(true))
 }
 
 /// 读取会话消息。会话未登记（例如进程重启后尚未加载，或已被关闭）时先从转录恢复：
