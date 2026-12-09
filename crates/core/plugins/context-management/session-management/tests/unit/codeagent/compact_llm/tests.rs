@@ -451,7 +451,7 @@ fn prompt_too_long_without_trimmable_history_stops_without_resending() {
 }
 
 #[test]
-fn oversized_transcripts_are_truncated_below_the_request_limit() {
+fn large_transcripts_retain_all_messages() {
     let huge = "x".repeat(300_000);
     let messages = vec![
         message(Role::User, &huge),
@@ -460,8 +460,7 @@ fn oversized_transcripts_are_truncated_below_the_request_limit() {
 
     let (_, transcript) = prompt::build_messages(&[], &messages, None, None);
 
-    assert!(transcript.len() <= 180_000);
-    assert!(transcript.contains("[... transcript truncated to fit the model request ...]"));
+    assert!(transcript.contains(&huge));
     assert!(transcript.contains("tail stays"));
 }
 

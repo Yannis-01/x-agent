@@ -6,7 +6,7 @@ use core_contracts::{CallContext, ErrorCategory};
 use core_contracts::{ModelChunk, ModelChunkStream, TextOperation};
 use futures_util::StreamExt;
 use http::{HeaderValue, header};
-use http_body_util::{Full, Limited};
+use http_body_util::Full;
 use hyper::{Request, body::Incoming, client::conn::http1};
 use hyper_util::rt::TokioIo;
 pub(super) use model_inference_support::sse::within_call;
@@ -70,7 +70,7 @@ async fn exchange<T, F>(
     bearer: Option<&HeaderValue>,
     payload: Bytes,
     accept: &'static str,
-    read: impl FnOnce(Limited<Incoming>) -> F,
+    read: impl FnOnce(Incoming) -> F,
 ) -> Result<T, ErrorCategory>
 where
     F: Future<Output = Result<T, ErrorCategory>>,

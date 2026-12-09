@@ -63,7 +63,7 @@ async fn terminal_rejection_reports_only_validated_usage() {
 }
 
 #[tokio::test]
-async fn rejects_oversized_announced_response_without_waiting_for_payload() {
+async fn large_announced_response_remains_subject_to_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let provider =
         LoopbackModelProvider::new(listener.local_addr().unwrap(), "model", None).unwrap();
@@ -75,7 +75,7 @@ async fn rejects_oversized_announced_response_without_waiting_for_payload() {
             .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048577\r\n\r\n")
             .await
             .unwrap();
-        // 对端在收到头部后应关闭连接，不能等待尚未发送的响应体。
+        // 保持连接打开，直到客户端等待响应体超时。
         while stream.read(&mut request).await.unwrap_or(0) > 0 {}
     });
     let result = provider
@@ -84,10 +84,7 @@ async fn rejects_oversized_announced_response_without_waiting_for_payload() {
             context(Duration::from_millis(200)),
         )
         .await;
-    assert_eq!(
-        result.unwrap_err().category,
-        ErrorCategory::ResourceExhausted
-    );
+    assert_eq!(result.unwrap_err().category, ErrorCategory::Timeout);
     tokio::time::timeout(Duration::from_secs(2), server)
         .await
         .unwrap()
@@ -347,37 +344,48 @@ async fn wall_deadline_and_cancellation_interrupt_inflight_http() {
 }
 
 #[tokio::test]
-async fn oversized_body_and_invalid_usage_are_rejected() {
-    for (payload, expected) in [
-        (
-            reply(&"x".repeat(1024 * 1024)),
-            ErrorCategory::ResourceExhausted,
-        ),
-        (
-            json!({
+async fn large_json_response_is_read_in_full() {
+    let text = "x".repeat(1024 * 1024);
+    let payload = reply(&text);
+    let mock = Mock::serve(Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let payload = payload.clone();
+            async { Json(payload) }
+        }),
+    ))
+    .await;
+    let provider = LoopbackModelProvider::new(mock.addr, "model", None).unwrap();
+    let result = provider
+        .complete(
+            request(&[KernelMessage::User("hello".into())]),
+            context(Duration::from_secs(5)),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result.action, ModelAction::Final(answer) if answer == text));
+}
+
+#[tokio::test]
+async fn invalid_usage_is_rejected() {
+    let mock = Mock::serve(Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            Json(json!({
                 "choices": [{"message": {"role": "assistant", "content": "text"}, "finish_reason": "stop"}],
                 "usage": {"prompt_tokens": 1, "completion_tokens": 1, "prompt_tokens_details": {"cached_tokens": 3}}
-            }),
-            ErrorCategory::Validation,
-        ),
-    ] {
-        let mock = Mock::serve(Router::new().route(
-            "/v1/chat/completions",
-            post(move || {
-                let payload = payload.clone();
-                async { Json(payload) }
-            }),
-        ))
+            }))
+        }),
+    ))
+    .await;
+    let provider = LoopbackModelProvider::new(mock.addr, "model", None).unwrap();
+    let response = provider
+        .complete(
+            request(&[KernelMessage::User("hello".into())]),
+            context(Duration::from_secs(5)),
+        )
         .await;
-        let provider = LoopbackModelProvider::new(mock.addr, "model", None).unwrap();
-        let response = provider
-            .complete(
-                request(&[KernelMessage::User("hello".into())]),
-                context(Duration::from_secs(5)),
-            )
-            .await;
-        assert_eq!(response.unwrap_err().category, expected);
-    }
+    assert_eq!(response.unwrap_err().category, ErrorCategory::Validation);
 }
 
 #[tokio::test]
