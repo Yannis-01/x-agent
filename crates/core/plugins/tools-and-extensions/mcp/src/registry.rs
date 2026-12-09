@@ -30,8 +30,10 @@ use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
 
 /// 没有配置 `timeout` 时，一次工具调用允许的毫秒数，与设计规定的五分钟一致。
 const DEFAULT_CALL_TIMEOUT_MS: u64 = 300_000;
-/// 服务器名的长度上限。
+/// 写入配置文件的服务器名的长度上限。
 const NAME_MAX_CHARS: usize = 64;
+/// 只在运行时登记的服务器名的长度上限，足以容纳 `plugin:插件名:服务器名`。
+const DYNAMIC_NAME_MAX_CHARS: usize = 160;
 
 type Reply<T> = oneshot::Sender<Result<T, McpError>>;
 
@@ -634,7 +636,7 @@ impl Actor {
     /// 收到回复后另行发起：登记任务不能在这里等待自己的连接结果。
     async fn add(&mut self, request: McpAddRequest) -> Result<bool, McpError> {
         let name = request.name.clone();
-        check_name(&name)?;
+        check_name(&name, request.persist)?;
         let raw = match request.source {
             McpAddSource::Market { .. } => {
                 return Err(McpError::Unsupported(
@@ -784,17 +786,28 @@ fn authenticated(entry: &McpServerEntry) -> Option<bool> {
     }
 }
 
-fn check_name(name: &str) -> Result<(), McpError> {
-    let valid = !name.is_empty()
-        && name.len() <= NAME_MAX_CHARS
-        && name
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'));
+/// 服务器名的规则。写入配置文件的服务器只接受字母、数字、`-` 和 `_`。只在
+/// 运行时登记的服务器还可以带冒号，名称也可以更长：插件携带的服务器用
+/// `plugin:插件名:服务器名` 标明来源。
+fn check_name(name: &str, persisted: bool) -> Result<(), McpError> {
+    let is_allowed = |byte: u8| {
+        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') || (byte == b':' && !persisted)
+    };
+    let limit = if persisted {
+        NAME_MAX_CHARS
+    } else {
+        DYNAMIC_NAME_MAX_CHARS
+    };
+    let valid = !name.is_empty() && name.len() <= limit && name.bytes().all(is_allowed);
     if valid {
         Ok(())
-    } else {
+    } else if persisted {
         Err(McpError::Invalid(
             "the server name must be 1 to 64 letters, digits, '-' or '_'".to_owned(),
+        ))
+    } else {
+        Err(McpError::Invalid(
+            "the server name must be 1 to 160 letters, digits, '-', '_' or ':'".to_owned(),
         ))
     }
 }

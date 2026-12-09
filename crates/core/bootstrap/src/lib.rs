@@ -14,7 +14,7 @@ use axum::{
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::{delete, get, post},
+    routing::{delete, get, patch, post},
 };
 use codeagent_plugin_agent_runtime::v1::application::AppError;
 use codeagent_plugin_authorization_and_approval::gateway::{
@@ -46,6 +46,7 @@ pub(crate) mod plugin_admin;
 mod plugin_installation;
 pub use plugin_installation::{install_local_plugin, revoke_local_plugin};
 mod plugin_inventory;
+mod plugins;
 mod tool_fingerprint;
 pub use tool_fingerprint::compose_fingerprints;
 mod wasi_memory;
@@ -220,6 +221,36 @@ fn router_with_transport(
         .route("/api/v2/agent/create", post(agents::create_v2))
         .route("/api/v2/agent/update", post(agents::update_v2))
         .route("/api/v2/agent/delete", post(agents::delete_v2))
+        // Directory-based Agent plugins and their marketplaces. Paths follow the
+        // OpenAPI contracts in core-openapi; the panel of the TUI also calls two
+        // routes that have no contract (`enable`, `auto-update`).
+        .route("/api/v2/plugin", get(plugins::list))
+        .route("/api/v2/plugin/add", post(plugins::add))
+        .route("/api/v2/plugin/enable", post(plugins::enable))
+        .route(
+            "/api/v2/plugin/{pluginId}",
+            get(plugins::detail).delete(plugins::remove),
+        )
+        .route(
+            "/api/v2/marketplaces",
+            get(plugins::list_marketplaces).post(plugins::add_marketplace),
+        )
+        .route(
+            "/api/v2/marketplaces/{marketplaceName}",
+            get(plugins::marketplace_detail).delete(plugins::remove_marketplace),
+        )
+        .route(
+            "/api/v2/marketplaces/{marketplaceName}/plugins/{pluginName}",
+            get(plugins::marketplace_plugin),
+        )
+        .route(
+            "/api/v2/marketplaces/{marketplaceName}/refresh",
+            post(plugins::refresh_marketplace),
+        )
+        .route(
+            "/api/v2/marketplaces/{marketplaceName}/auto-update",
+            patch(plugins::marketplace_auto_update),
+        )
         // 聚合结果放在复数路径上：`/command/{name}` 是合法命令名的详情入口，
         // 静态的 `/command/all` 会抢先匹配，让名为 `all` 的命令无法查看和删除。
         .route("/api/v1/commands", get(commands::list_all))

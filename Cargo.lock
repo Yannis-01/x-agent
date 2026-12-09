@@ -1467,6 +1467,34 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-plugin-management"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "codeagent-extension-assets",
+ "codeagent-plugin-command-management",
+ "codeagent-plugin-configuration-and-feature-flags",
+ "codeagent-plugin-skill-management",
+ "codeagent-plugin-subagent-management",
+ "configuration-and-feature-flags-contracts",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "mcp-contracts",
+ "plugin-management-contracts",
+ "regex-lite",
+ "semver",
+ "serde",
+ "serde_json",
+ "skill-command-contracts",
+ "subagent-management-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "codeagent-plugin-runtime-diagnostics"
 version = "0.1.0"
 dependencies = [
@@ -2153,6 +2181,7 @@ dependencies = [
  "codeagent-plugin-permission",
  "codeagent-plugin-permission-approval",
  "codeagent-plugin-plugin-framework",
+ "codeagent-plugin-plugin-management",
  "codeagent-plugin-runtime-diagnostics",
  "codeagent-plugin-sandbox-isolation",
  "codeagent-plugin-sdk-integration",
@@ -2203,6 +2232,7 @@ dependencies = [
  "opentelemetry-otlp",
  "opentelemetry-proto",
  "opentelemetry_sdk",
+ "plugin-management-contracts",
  "prost",
  "ring",
  "rusqlite",
@@ -4602,6 +4632,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "plugin-management-contracts"
+version = "0.1.0"
+dependencies = [
+ "cordis-rs",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "polyval"
 version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5854,8 +5894,10 @@ dependencies = [
 name = "subagent-management-contracts"
 version = "0.1.0"
 dependencies = [
+ "codeagent-extension-assets",
  "cordis-rs",
  "serde_json",
+ "serde_yaml",
  "thiserror",
 ]
 

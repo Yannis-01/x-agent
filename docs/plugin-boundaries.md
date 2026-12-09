@@ -51,7 +51,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 
 业务插件归属下表中的一个 L1 业务域，目录为 `crates/core/plugins/<L1>/<L2>/`。协调多个业务域、直接面向宿主的编排插件不占业务域，直接放在 `crates/core/plugins/<L2>/`；这类位置由 `scripts/check_plugin_boundaries.py` 的 `ROOT_LEVEL_PLUGINS` 逐个登记，未登记的扁平目录仍被门禁拒绝。
 
-当前 Core 清单登记 55 个 L2 插件位置，其中 49 个有实现 crate，6 个预留 ID。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付，MCP 客户端由 `mcp` 插件交付。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
+当前 Core 清单登记 58 个 L2 插件位置，其中 52 个有实现 crate，6 个预留 ID。技能、命令、斜杠命令、`Skill` 工具、扩展上下文和子代理定义由 `skill_management`、`command_management`、`slash_command`、`skill_tool`、`extension_context` 和 `subagent_management` 六个插件交付，MCP 客户端由 `mcp` 插件交付；目录型 Agent 插件的安装、市场与启停由 `plugin_management` 交付，它与管理签名 Worker/Wasm 包的 `extension_management` 是两类对象。插件实现随相应入口和配置装配。 `contracts/core-plugins.json` 固定逻辑归属和交付状态，`scripts/generate_core_plugin_catalog.py` 生成 Rust 描述符，不能手改生成文件。
 
 产品 CLI 使用 `crates/common/cmdline-host` 和 `crates/common/cli-framework` 两个独立的 L0 插件。它们从各自的 `src/plugin.rs` 导出 Cordis 适配，复用 `crates/core/contracts/cmdline-contracts` 中的公共接口。CodeAgent 的版本和帮助由独立 L2 插件 `cli_flag_commands` 提供，`serve` 命令及其启动请求、Service 槽由独立 L2 插件 `cli_serve_commands` 提供，`plugin validate` 由独立 L2 插件 `cli_plugin_commands` 提供。
 `codeagent` 挂载 `cli_tui_commands` 作为交互入口。该插件转交原始交互参数，启动独立 CodeAgentTUI 进程并管理它的生命周期。
@@ -79,6 +79,7 @@ Cordis 运行时不在本仓：`cordis-rs`、`cordis-plugin-sdk`、`cordis-loade
 | `tools-and-extensions` | `extension_context` | `codeagent-plugin-extension-context` | MVP，把可用的技能与命令目录作为静态附件注入每次请求；请求级求值，不写会话 |
 | `tools-and-extensions` | `subagent_management` | `codeagent-plugin-subagent-management` | MVP，发现 `~/.cac/agents` 与 `<cwd>/.cac/agents` 下的子代理定义并提供内置子代理，支持在两个目录里创建、修改和删除定义，发布 `codeagent.subagent.catalog`；只管理定义，派发与执行子代理不属于本插件 |
 | `tools-and-extensions` | `mcp` | `codeagent-plugin-mcp` | MVP，读取各作用域的 MCP 服务器配置，连接启用的服务器并把它们的工具登记到 Tool Runtime；发布 `codeagent.mcp`，提供连接管理与工具调用 |
+| `tools-and-extensions` | `plugin_management` | `codeagent-plugin-plugin-management` | MVP，管理以 `.cac-plugin/plugin.json` 为核心的目录型插件：解析插件与市场清单，维护安装记录和市场注册表，支持用户、项目、本地三个安装范围以及启用和禁用，把已启用插件携带的技能、命令和子代理提供给各自的目录、把它携带的 MCP 服务器登记到 `codeagent.mcp`，发布 `codeagent.plugin.management`；远程来源的市场、签名包和 Worker/Wasm 运行时不属于本插件 |
 | `tools-and-extensions` | `extension_management` | `codeagent-plugin-extension-management` | MVP |
 | `tools-and-extensions` | `ecosystem_compatibility` | `—` | 仅预留契约 |
 | `execution-and-scheduling` | `task_management` | `—` | 仅预留契约 |

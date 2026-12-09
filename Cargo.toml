@@ -28,6 +28,7 @@ members = [
     "crates/core/contracts/debug-sessions-contracts",
     "crates/core/contracts/skill-command-contracts",
     "crates/core/contracts/subagent-management-contracts",
+    "crates/core/contracts/plugin-management-contracts",
     "crates/core/contracts/agent-coordination-contracts",
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
@@ -85,6 +86,7 @@ members = [
     "crates/core/plugins/tools-and-extensions/skill-tool",
     "crates/core/plugins/tools-and-extensions/extension-context",
     "crates/core/plugins/tools-and-extensions/subagent-management",
+    "crates/core/plugins/tools-and-extensions/plugin-management",
     "crates/core/plugins/session-controller",
     "crates/core/bootstrap",
 ]
@@ -118,6 +120,7 @@ sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContra
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
 skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 subagent-management-contracts = { path = "crates/core/contracts/subagent-management-contracts" }
+plugin-management-contracts = { path = "crates/core/contracts/plugin-management-contracts" }
 agent-coordination-contracts = { path = "crates/core/contracts/agent-coordination-contracts" }
 # Business plugin contracts stay in Core, next to their plugin.
 updates-and-operations-contracts = { path = "crates/core/contracts/updates-and-operations-contracts" }

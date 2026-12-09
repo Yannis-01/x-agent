@@ -27,6 +27,7 @@ use codeagent_plugin_extension_management::{
 };
 use codeagent_plugin_mcp::{McpConfig, McpPlugin};
 use codeagent_plugin_memory_management::{MemoryService, SqliteMemoryPlugin};
+use codeagent_plugin_plugin_management::{PluginConfig, PluginManagementPlugin};
 use codeagent_plugin_sandbox_isolation::executor::{ExecutorPlugin, ExecutorService};
 use codeagent_plugin_sandbox_isolation::wasm_host::{WasiHostPlugin, WasiHostService, WasmLimits};
 use codeagent_plugin_sandbox_isolation::worker_host::{WorkerHostPlugin, WorkerHostService};
@@ -82,6 +83,7 @@ use cordis_rs::{FiberState, Service};
 use core_contracts::PluginId;
 use fs_contracts::services::FileSystemService;
 use mcp_contracts::McpService;
+use plugin_management_contracts::PluginManagementService;
 use skill_command_contracts::{
     CommandCatalogService, SkillCatalogService, SlashCommandRegistryService,
 };
@@ -273,6 +275,20 @@ pub(super) async fn mount(
         .mount_service::<_, SubagentCatalogService>(SubagentManagementPlugin, subagent_config)
         .await?;
     state.bind_subagents(subagents);
+    // 目录型 Agent 插件的管理放在三个扩展目录之后挂载：它向这三个目录登记
+    // 已启用的插件携带的技能、命令和子代理。安装记录、市场和缓存的根目录取自
+    // 环境变量或者用户主目录。解析不出当前目录时本进程不提供插件管理。
+    match PluginConfig::from_env() {
+        Ok(plugin_config) => {
+            let plugins = runtime
+                .mount_service::<_, PluginManagementService>(PluginManagementPlugin, plugin_config)
+                .await?;
+            state.bind_plugins(plugins);
+        }
+        Err(error) => {
+            tracing::warn!(error = %error, "plugin management is not mounted");
+        }
+    }
     // 斜杠注册表、两个目录和工具运行时此时都已发布，可以挂载依赖它们的
     // `Skill` 工具和上下文注入。
     let assembly =
@@ -653,6 +669,11 @@ pub(super) async fn retire(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
 ) -> io::Result<()> {
+    // 插件管理向 MCP 客户端登记了插件携带的服务器，必须先于它卸载，移除
+    // 服务器时 MCP 客户端还在。
+    runtime
+        .unmount(&PluginId::from(PluginManagementService::NAME))
+        .await?;
     // MCP 客户端持有工具运行时里的登记，必须先于运行时卸载，才能逐项注销。
     runtime.unmount(&PluginId::from(McpService::NAME)).await?;
     // `Skill` 工具和上下文注入依赖斜杠注册表、两个目录和工具运行时，
@@ -673,7 +694,7 @@ pub(super) async fn retire(
         ContextPromptOptimizeService::NAME,
         // 扩展资产最先退役，顺序与挂载时相反：两个目录在 apply 时向斜杠
         // 注册表注册了 `/<name>`，必须先于注册表卸载，否则注册表会先消失，
-        // 目录手里的 RAII 句柄就无处注销。
+        // 目录手里的 RAII 句柄就无处注销。插件管理在函数开头已经退役。
         SubagentCatalogService::NAME,
         CommandCatalogService::NAME,
         SkillCatalogService::NAME,

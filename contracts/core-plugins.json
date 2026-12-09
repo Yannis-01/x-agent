@@ -414,6 +414,14 @@
       "package": "codeagent-plugin-mcp",
       "delivery": "mvp",
       "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "plugin_management",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/plugin-management",
+      "package": "codeagent-plugin-plugin-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     }
   ],
   "required_directories": [
