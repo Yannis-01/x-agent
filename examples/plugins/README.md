@@ -8,7 +8,8 @@ examples/plugins/
 │   └── custom-route/
 ├── lifecycle/               # Cordis 生命周期：Service 与事件监听
 │   ├── hello/               # 发布、查找和撤回 Service
-│   └── events/              # 注册、发送和撤回事件监听
+│   ├── events/              # 注册、发送和撤回事件监听
+│   └── namespace-skeleton/  # 六层位置、绑定调用、取消和任务收束
 └── tools/                   # 工具开发：进程内注册与第三方能力对照
     ├── greet-tool/          # 进程内目录插件，独立 workspace 成员
     └── uppercase-wasi/      # 签名 WASI 工具与宿主验证

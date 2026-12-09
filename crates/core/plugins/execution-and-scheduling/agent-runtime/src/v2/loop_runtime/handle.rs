@@ -41,6 +41,8 @@ pub struct DefaultLoopHandle {
     control: Mutex<Control>,
     /// Loop 所处 Cordis 宿主的运行上下文，由工厂在创建时复制；未注入时为 `None`。
     plugin_ctx: Option<PluginRunContext>,
+    // 句柄继承业务所有者已建立的会话绑定，供每轮派生公开事件 Scope。
+    session_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
 }
 
 impl DefaultLoopHandle {
@@ -57,7 +59,16 @@ impl DefaultLoopHandle {
                 turn_count: 0,
             }),
             plugin_ctx,
+            session_event_scope: None,
         }
+    }
+
+    pub(super) fn with_event_scope(
+        mut self,
+        scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    ) -> Self {
+        self.session_event_scope = scope;
+        self
     }
 
     /// 在取消操作使用的同一把锁下检查并开启新一轮。
@@ -100,6 +111,7 @@ impl LoopHandle for DefaultLoopHandle {
             self.engine.limits.clone(),
             Arc::clone(&self.stop),
         );
+        ctx.session_event_scope = self.session_event_scope.clone();
         let fallback = configured_model(&self.input).map_or(
             SessionModelFallback::Initial,
             SessionModelFallback::Selected,

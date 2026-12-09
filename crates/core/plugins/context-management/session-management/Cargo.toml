@@ -100,10 +100,6 @@
 [ "dependencies"."thiserror" ]
 "version" = "2"
 
-[ "dependencies"."time" ]
-"version" = "0.3"
-"features" = ["formatting", "parsing"]
-
 [ "dependencies"."tiktoken-rs" ]
 "version" = "0.12"
 

@@ -36,6 +36,9 @@ impl Plugin for AgentRuntimePlugin {
             .require::<ContextService>()
             .optional::<LlmRuntimeService>()
             .optional::<SessionService>()
+            .optional::<core_runtime_services::event_scopes::EventScopesService>()
+            // 公开协议由宿主投影，运行时不恢复已移除的 wire 事件生成器。
+            .optional::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
             .optional::<ContextAttachmentsService>()
             .optional::<ToolRuntimeService>()
     }

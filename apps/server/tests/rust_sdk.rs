@@ -70,7 +70,7 @@ impl Plugin for FixturePlugin {
                 ("event", event.clone()),
                 (
                     "global/event",
-                    json!({ "directory": "/sdk-e2e", "payload": event }),
+                    json!({ "workspace": "/sdk-e2e", "payload": event }),
                 ),
             ] {
                 let frame = format!("data: {payload}\n\n");
@@ -160,15 +160,34 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
     assert!(v2.instance_dispose(None).await.unwrap().data.unwrap());
 
     let mut instance1 = v1
-        .event_subscribe(None, SseOptions::default())
+        .event_subscribe(
+            Some(
+                &codeagent_sdk::types::requests::event::EventSubscribeQuery {
+                    workspace: Some("/sdk-e2e".into()),
+                    directory: None,
+                    cursor: None,
+                },
+            ),
+            SseOptions::default(),
+        )
         .await
         .unwrap();
     let mut instance2 = data_client
-        .event_subscribe(None, SseOptions::default())
+        .event_subscribe(
+            // 兼容 directory 的客户端必须仍进入同一个 workspace 视图。
+            Some(
+                &codeagent_sdk::types::requests::event::EventSubscribeQuery {
+                    workspace: None,
+                    directory: Some("/sdk-e2e".into()),
+                    cursor: None,
+                },
+            ),
+            SseOptions::default(),
+        )
         .await
         .unwrap();
-    let mut global1 = v1.global_event(SseOptions::default()).await.unwrap();
-    let mut global2 = v2.global_event(SseOptions::default()).await.unwrap();
+    let mut global1 = v1.global_event(None, SseOptions::default()).await.unwrap();
+    let mut global2 = v2.global_event(None, SseOptions::default()).await.unwrap();
     let (instance1, instance2, global1, global2, raw_event) =
         timeout(Duration::from_secs(5), async {
             tokio::join!(
@@ -189,14 +208,14 @@ async fn rust_sdk_launches_host_calls_plugins_and_receives_plugin_sse() {
     }
     for event in [global1, global2] {
         let Some(Ok(EventData::Known(SdkGlobalEvent {
-            directory,
+            workspace,
             payload: SdkEvent::EventSdkMessage(message),
             ..
         }))) = event
         else {
             panic!("expected sdk.message on global stream");
         };
-        assert_eq!(directory, "/sdk-e2e");
+        assert_eq!(workspace.as_deref(), Some("/sdk-e2e"));
         assert_eq!(message.properties.message["text"], "from-plugin");
     }
 

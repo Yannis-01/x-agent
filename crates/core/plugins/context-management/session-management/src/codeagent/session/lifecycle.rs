@@ -191,6 +191,32 @@ impl Session {
     }
 
     /// ⑤ 写 init 条目并记下 uuid；失败只撤销本次登记，不发 `closed`（会话尚未发布）。
+    fn creation_gate<'a>(
+        &'a self,
+        session_id: &SessionId,
+        generation: u64,
+    ) -> CreationGateGuard<'a> {
+        let registry = &self.inner.registry;
+        let events = &self.inner.events;
+        let cleanup_session = session_id.clone();
+        CreationGateGuard {
+            lifecycle: self.inner.meta.lifecycle.as_ref(),
+            session_id: session_id.clone(),
+            armed: true,
+            cleanup: Some(Box::new(move || {
+                if let Ok(mut registry) = registry.write()
+                    && registry
+                        .get(&cleanup_session)
+                        .is_some_and(|entry| entry.generation == generation)
+                {
+                    registry.remove(&cleanup_session);
+                }
+                // 创建失败或 Future 被取消时撤销作用域；回调可能查会话，所以先释放注册表锁。
+                events.release_scope(cleanup_session.as_str(), generation);
+            })),
+        }
+    }
+
     async fn register_created(
         &self,
         session_id: SessionId,
@@ -201,23 +227,12 @@ impl Session {
     ) -> Result<SessionHandle, SessionError> {
         // 登记成功后立刻打开元数据门闩：此后到达的 `session-meta/create` 初值写入才被允许。
         self.inner.meta.lifecycle.session_opened(&session_id);
-        let registry = &self.inner.registry;
-        let cleanup_session = session_id.clone();
-        let cleanup_generation = generation;
-        let mut gate = CreationGateGuard {
-            lifecycle: self.inner.meta.lifecycle.as_ref(),
-            session_id: session_id.clone(),
-            armed: true,
-            cleanup: Some(Box::new(move || {
-                if let Ok(mut registry) = registry.write()
-                    && registry
-                        .get(&cleanup_session)
-                        .is_some_and(|entry| entry.generation == cleanup_generation)
-                {
-                    registry.remove(&cleanup_session);
-                }
-            })),
-        };
+        let mut gate = self.creation_gate(&session_id, generation);
+        // 只为赢得登记的会话建立作用域，并在首个 created 通知前完成 SSE 桥接。
+        self.inner
+            .events
+            .bind_scope(session_id.as_str(), &context.cwd, generation)
+            .map_err(SessionError::Internal)?;
         if let Some(init) = init {
             match self.write_init_entry(&session_id, &context.cwd, init).await {
                 Ok(init_uuid) => self.record_init_uuid(&session_id, generation, init_uuid),
@@ -267,6 +282,12 @@ impl Session {
         if let Some(existing) = self.register(entry)? {
             return Ok(existing);
         }
+        let mut gate = self.creation_gate(session_id, generation);
+        // 恢复同样由会话所有者绑定，SSE 无需读旧 SQL 行猜测它属于哪个 workspace。
+        self.inner
+            .events
+            .bind_scope(session_id.as_str(), &context.cwd, generation)
+            .map_err(SessionError::Internal)?;
         // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
         // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
         let created_at = match self.get_session(session_id).await {
@@ -283,6 +304,7 @@ impl Session {
         };
         // 恢复同样开启新的元数据代次：门闩先于 `state_restored` 的异步重建，重建期间写入即可用。
         self.inner.meta.lifecycle.session_opened(session_id);
+        gate.armed = false;
         // ⑤ 只发布 `state_restored`：恢复不是新建，不重发 `created`（否则 `session-meta/create`
         //    的初值逻辑会在每次恢复时覆盖已持久化的元数据）。
         self.inner
@@ -538,6 +560,10 @@ impl Session {
     /// 等待全部订阅方执行完成，某个订阅方失败不影响删除结果。
     pub(crate) async fn delete(&self, session_id: &SessionId) -> Result<(), SessionError> {
         self.get_session(session_id).await?;
+        let generation = self
+            .read_registry()?
+            .get(session_id)
+            .map(|entry| entry.generation);
         if self.read_registry()?.get(session_id).is_some() {
             self.close(session_id).await?;
         }
@@ -559,6 +585,12 @@ impl Session {
                 session_id: session_id.clone(),
             })
             .await;
+        // 删除事件先交给现有作用域，之后只退役这一次会话，不能影响同 ID 的新代次。
+        if let Some(generation) = generation {
+            self.inner
+                .events
+                .release_scope(session_id.as_str(), generation);
+        }
         Ok(())
     }
 

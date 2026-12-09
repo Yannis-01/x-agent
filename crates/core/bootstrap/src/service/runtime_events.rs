@@ -310,6 +310,50 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+// 公开协议转换留在宿主，运行时通过端口取得投影后在原执行 Scope 中同步保存。
+pub(super) fn project_public_event(
+    event: &core_runtime_services::runtime_public_events::RuntimePublicEvent,
+) -> Result<
+    Option<core_contracts::sse_event::EventAppendInput>,
+    core_contracts::sse_event::EventAppendError,
+> {
+    use core_runtime_services::runtime_public_events::RuntimePublicEvent;
+    let (event_type, session_id, payload) = match event {
+        RuntimePublicEvent::Block(event) => {
+            let Some(properties) = part_updated(event) else {
+                return Ok(None);
+            };
+            (
+                "message.part.updated",
+                event.session_id.to_string(),
+                serde_json::to_value(properties),
+            )
+        }
+        RuntimePublicEvent::Chunk(event) => (
+            "message.part.delta",
+            event.session_id.to_string(),
+            serde_json::to_value(part_delta(event)),
+        ),
+        RuntimePublicEvent::ToolCompleted(event) => {
+            let Some(properties) = tool_call_part_updated(event) else {
+                return Ok(None);
+            };
+            (
+                "message.part.updated",
+                event.session_id.to_string(),
+                serde_json::to_value(properties),
+            )
+        }
+    };
+    let payload =
+        payload.map_err(|_| core_contracts::sse_event::EventAppendError::InvalidContext)?;
+    Ok(Some(core_contracts::sse_event::EventAppendInput::new(
+        event_type,
+        Some(session_id),
+        payload,
+    )))
+}
+
 #[cfg(test)]
 #[path = "../../tests/unit/service/runtime_events/tests.rs"]
 mod tests;

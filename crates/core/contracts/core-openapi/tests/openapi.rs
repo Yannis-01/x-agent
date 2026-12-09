@@ -124,7 +124,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 55), (Version::V2, 82)] {
+    for (version, operation_count) in [(Version::V1, 56), (Version::V2, 83)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(
@@ -140,7 +140,7 @@ fn exporter_includes_operations_components_and_extensions() {
         let global_event = &document["paths"]["/global/event"]["get"];
         assert_eq!(
             global_event["description"],
-            "Streams opencode GlobalEvent SSE messages from the global live event source."
+            "Streams durable public events in a workspace envelope; requires launcher authority."
         );
 
         let event = &document["paths"]["/event"]["get"];
@@ -150,6 +150,26 @@ fn exporter_includes_operations_components_and_extensions() {
             "#/components/schemas/Event"
         );
         assert!(document["components"]["schemas"]["Event"]["oneOf"].is_array());
+        let parameters = event["parameters"].as_array().unwrap();
+        assert!(parameters.iter().any(|parameter| parameter["name"] == "workspace" && parameter["required"] == false));
+        assert!(
+            parameters
+                .iter()
+                .any(|parameter| parameter["name"] == "cursor")
+        );
+        assert!(parameters.iter().any(|parameter| parameter["name"] == "directory" && parameter["required"] == false));
+        let snapshot = &document["paths"]["/event/snapshot"]["get"];
+        assert_eq!(snapshot["operationId"], "event.snapshot");
+        assert_eq!(
+            snapshot["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+            "#/components/schemas/EventSnapshot"
+        );
+        assert!(
+            document["components"]["schemas"]["GlobalEvent"]["required"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("workspace"))
+        );
     }
 }
 

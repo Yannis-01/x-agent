@@ -104,21 +104,38 @@ impl LoopEngine {
             return;
         };
         let input = effective.unwrap_or(call.input);
+        let payload = ev::ToolCallCompleted {
+            session_id: ctx.input.session_id.clone(),
+            run_id: ctx.input.run_id.clone(),
+            turn_id: ctx.current_turn.summary.turn_id.clone(),
+            call_id: call.id.to_owned(),
+            tool: call.name.to_owned(),
+            input: input.clone(),
+            block,
+            result: result.clone(),
+            ended_at_ms: super::reply_events_invoke::now_ms(),
+        };
         let emitted = plugin_ctx.emit::<ev::ToolCallCompletedEvent>(envelope(
             ev::ToolCallCompletedEvent::NAME,
             ctx.input.session_id.to_string(),
-            ev::ToolCallCompleted {
-                session_id: ctx.input.session_id.clone(),
-                run_id: ctx.input.run_id.clone(),
-                turn_id: ctx.current_turn.summary.turn_id.clone(),
-                call_id: call.id.to_owned(),
-                tool: call.name.to_owned(),
-                input: input.clone(),
-                block,
-                result: result.clone(),
-                ended_at_ms: super::reply_events_invoke::now_ms(),
-            },
+            payload.clone(),
         ));
+        // 工具完成事件使用本轮派生的工具 Scope，关闭子 Scope 不影响父执行。
+        let scope = ctx
+            .public_event_scope
+            .as_ref()
+            .map(|scope| scope.tool(call.id.to_owned()));
+        super::public_events::publish(
+            scope.as_ref(),
+            &ctx.input.cancellation,
+            plugin_ctx,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::ToolCompleted(
+                payload,
+            ),
+        );
+        if let Some(scope) = scope {
+            scope.close();
+        }
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }

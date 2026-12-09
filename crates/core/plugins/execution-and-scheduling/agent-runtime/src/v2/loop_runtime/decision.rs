@@ -31,7 +31,11 @@ impl LoopEngine {
     /// 预算在结算阶段已经登记为停止原因，所以这里不需要再检查预算。
     /// 续轮依据已完成的工具调用块，模型流成功结束后将它们提交给本轮上下文。
     pub(super) fn check_turn_end(&self, ctx: &LoopContext) -> TurnCheck {
-        let state = ctx.stop.lock().unwrap();
+        let mut state = ctx.stop.lock().unwrap();
+        // 事件持久化失败由发送口直接取消令牌，不经过 abort；结算也必须反映该中断。
+        if ctx.is_cancelled() {
+            state.interrupt();
+        }
         if state.interrupted() {
             return TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Interrupted));
         }

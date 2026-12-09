@@ -30,6 +30,7 @@ mod backup_scheduler;
 mod builtin_persistence;
 mod builtin_reattachment;
 pub(crate) mod builtin_runtime;
+mod public_events;
 pub use builtin_persistence::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
     BuiltinPersistenceStatus, BuiltinPluginStatus, BuiltinPluginTarget,
@@ -48,6 +49,7 @@ mod critical_services;
 mod desktop_delivery;
 mod diagnostics;
 mod edge_plugin;
+pub(crate) mod event_scopes;
 mod file_maintenance;
 mod hook_host;
 mod hot_profile;

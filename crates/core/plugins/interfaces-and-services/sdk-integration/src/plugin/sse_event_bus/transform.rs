@@ -1,21 +1,9 @@
-//! 事件转换链：传输层事件跳过与属性体构造。
+//! 把已保存事件转换为公开属性体。
 
 use core_contracts::sse_event::ServerEvent;
 use serde_json::{Map, Value, json};
 
-/// 传输层事件：由 SSE 流现场生成，总线不承载。
-pub(crate) const TRANSPORT_EVENT_TYPES: [&str; 3] = [
-    "server.connected",
-    "server.heartbeat",
-    "server.stream_reset",
-];
-
-/// 判断事件是否为传输层事件（总线流内跳过，由流自身生成）。
-pub(crate) fn is_transport_event(event_type: &str) -> bool {
-    TRANSPORT_EVENT_TYPES.contains(&event_type)
-}
-
-/// 构造扁平化属性体：payload 展开 + `sessionID` 供客户端软分流。
+/// 构造扁平化属性体：payload 展开并附加绑定的 sessionID，订阅范围由日志视图确定。
 ///
 /// payload 非对象时包裹为 `{ "value": ... }`，保证属性体始终是对象。
 pub(crate) fn event_properties(event: &ServerEvent) -> Value {

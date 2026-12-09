@@ -190,20 +190,6 @@ impl SqliteStore {
         })
     }
 
-    /// 读取会话目录，供事件通道填写路由字段。
-    pub fn session_directory(&self, session_id: &str) -> StorageResult<Option<String>> {
-        self.with_read_connection(|connection| {
-            Ok(connection
-                .query_row(
-                    "SELECT w.root_path FROM sessions s JOIN workspaces w USING(workspace_id)
-                     WHERE s.session_id=?1",
-                    params![session_id],
-                    |row| row.get(0),
-                )
-                .optional()?)
-        })
-    }
-
     /// 校验闭合的 Session 或 Turn 路径绑定，供本机设备的资源授权使用。
     pub fn owns_session(&self, owner: &str, session: &str) -> StorageResult<bool> {
         self.with_read_connection(|connection| {

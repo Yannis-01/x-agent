@@ -12,7 +12,7 @@
 //! - 每个增量分片各发布一个小块事件。
 //! - 完成分片到达时，发布该内容块的完整状态。
 //!
-//! 事件属于通知，发布失败只记录日志，不打断模型请求。
+//! 内部领域通知失败只记录日志；公开增量由宿主投影并沿执行 Scope 保存，确认失败会取消运行。
 
 use super::LoopEngine;
 use crate::v2::envelope::envelope;
@@ -35,6 +35,9 @@ pub(super) struct ReplyModel {
 /// 一次 Run 内的模型回复事件发布器：认定助手消息，按内容块发布事件，并在尝试结束时收尾。
 pub(super) struct ReplyEventEmitter<'a> {
     plugin_ctx: &'a PluginRunContext,
+    // 保留真实执行来源，宿主投影不重新建立业务 Scope。
+    public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    cancellation: core_contracts::CancellationToken,
     session_id: SessionId,
     run_id: RunId,
     turn_id: TurnId,
@@ -67,9 +70,13 @@ impl<'a> ReplyEventEmitter<'a> {
         run_id: RunId,
         turn_id: TurnId,
         model: ReplyModel,
+        public_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+        cancellation: core_contracts::CancellationToken,
     ) -> Self {
         Self {
             plugin_ctx,
+            public_scope,
+            cancellation,
             session_id,
             run_id,
             turn_id,
@@ -286,40 +293,56 @@ impl<'a> ReplyEventEmitter<'a> {
         ended_at_ms: Option<u64>,
         content: ev::LlmBlockContent,
     ) {
+        let payload = ev::LlmBlockReceived {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id.clone(),
+            turn_id: self.turn_id.clone(),
+            block: ev::LlmBlock {
+                message_id: self.message_id.clone(),
+                part_id: part_id(block_index),
+                started_at_ms,
+                ended_at_ms,
+                content,
+            },
+        };
         let emitted = self.plugin_ctx.emit::<ev::LlmBlockReceivedEvent>(envelope(
             ev::LlmBlockReceivedEvent::NAME,
             self.session_id.to_string(),
-            ev::LlmBlockReceived {
-                session_id: self.session_id.clone(),
-                run_id: self.run_id.clone(),
-                turn_id: self.turn_id.clone(),
-                block: ev::LlmBlock {
-                    message_id: self.message_id.clone(),
-                    part_id: part_id(block_index),
-                    started_at_ms,
-                    ended_at_ms,
-                    content,
-                },
-            },
+            payload.clone(),
         ));
+        // 内部事件照常广播；公开事件沿原 Scope 同步确认，失败会取消当前运行。
+        super::public_events::publish(
+            self.public_scope.as_ref(),
+            &self.cancellation,
+            self.plugin_ctx,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::Block(payload),
+        );
         LoopEngine::report_emit_failure("loop.llm_block_received", emitted);
     }
 
     /// 发布一个小块；`field` 说明它属于内容块的哪一部分。
     fn emit_chunk(&self, block_index: u32, field: ev::LlmChunkField, chunk: &str) {
+        let payload = ev::LlmChunkReceived {
+            session_id: self.session_id.clone(),
+            run_id: self.run_id.clone(),
+            turn_id: self.turn_id.clone(),
+            message_id: self.message_id.clone(),
+            part_id: part_id(block_index),
+            field,
+            chunk: chunk.to_owned(),
+        };
         let emitted = self.plugin_ctx.emit::<ev::LlmChunkReceivedEvent>(envelope(
             ev::LlmChunkReceivedEvent::NAME,
             self.session_id.to_string(),
-            ev::LlmChunkReceived {
-                session_id: self.session_id.clone(),
-                run_id: self.run_id.clone(),
-                turn_id: self.turn_id.clone(),
-                message_id: self.message_id.clone(),
-                part_id: part_id(block_index),
-                field,
-                chunk: chunk.to_owned(),
-            },
+            payload.clone(),
         ));
+        // 内部事件照常广播；公开事件沿原 Scope 同步确认，失败会取消当前运行。
+        super::public_events::publish(
+            self.public_scope.as_ref(),
+            &self.cancellation,
+            self.plugin_ctx,
+            core_runtime_services::runtime_public_events::RuntimePublicEvent::Chunk(payload),
+        );
         LoopEngine::report_emit_failure("loop.llm_chunk_received", emitted);
     }
 }

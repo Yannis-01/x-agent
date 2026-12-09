@@ -36,5 +36,14 @@ pub(super) async fn initialize(
         loader
             .register_builtin(name, module)
             .map_err(std::io::Error::other)
-    })
+    })?;
+    // 先接好原生 Loader，避免首次挂载 Scope 插件时自动创建第二个 Loader。
+    // Scope 仍先于业务插件安装，保证业务首条公开事件已有归属。
+    runtime
+        .mount_service::<_, core_runtime_services::event_scopes::EventScopesService>(
+            super::event_scopes::EventScopesPlugin,
+            (),
+        )
+        .await?;
+    Ok(())
 }

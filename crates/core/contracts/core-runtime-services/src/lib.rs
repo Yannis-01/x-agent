@@ -5,8 +5,10 @@
 extern crate self as core_runtime_services;
 
 pub mod edge;
+pub mod event_scopes;
 pub mod http_server;
 pub mod lifecycle;
+pub mod runtime_public_events;
 pub use lifecycle::*;
 pub mod llm;
 

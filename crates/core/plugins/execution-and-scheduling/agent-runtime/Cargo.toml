@@ -31,6 +31,7 @@ default = ["cordis"]
 cordis = []
 
 [dev-dependencies]
+agent-event-journal = { path = "../../../../common/event-journal" }
 tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "sync", "time", "test-util"] }
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
 

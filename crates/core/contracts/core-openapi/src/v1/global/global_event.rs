@@ -1,5 +1,6 @@
 use crate::{Auth, Capability, Contract, RequestType, Response, Schema};
 use core_wire::events::global::GlobalEventEvent200TextEventStream;
+use core_wire::requests::event::GlobalEventQuery;
 
 pub const GLOBAL_EVENT: Contract = Contract {
     id: "global.event",
@@ -12,14 +13,14 @@ pub const GLOBAL_EVENT: Contract = Contract {
     tags: &["global"],
     summary: "Stream global events",
     description: Some(
-        "Streams opencode GlobalEvent SSE messages from the global live event source.",
+        "Streams durable public events in a workspace envelope; requires launcher authority.",
     ),
     auth: Auth {
         kind: "scope",
-        scope: Some("sessions:read"),
+        scope: Some("events:global:read"),
     },
     paramsSchema: None,
-    querySchema: None,
+    querySchema: Some(Schema::of::<GlobalEventQuery>()),
     response: Response {
         kind: "sse",
         status: 200,

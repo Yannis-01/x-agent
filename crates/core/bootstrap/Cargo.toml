@@ -9,6 +9,9 @@
 
 [ "dependencies" ]
 
+[dependencies.agent-event-journal]
+path = "../../common/event-journal"
+
 [ "dependencies"."async-stream" ]
 "version" = "0.3"
 
