@@ -9,6 +9,8 @@ mod codeagent_session_meta_title;
 mod context_recovery;
 #[path = "plugin/http.rs"]
 mod http;
+#[path = "plugin/session_export.rs"]
+mod session_export;
 #[path = "plugin/storage.rs"]
 mod storage;
 #[path = "plugin/transcript_jsonl.rs"]
