@@ -1,12 +1,16 @@
-//! `compact-auto` 的 Cordis 适配入口：订阅 `agent-runtime/loop.stage` 的 `TurnStart`，
-//! 并订阅 `session.closed` 自清；
+//! `compact-auto` 的 Cordis 适配入口：订阅 agent loop 的生命周期，在 `BeforeTurnStart`
+//! 等自动压缩完成后再放行；并订阅 `session.closed` 自清；
 //! 并发布 `CompactAutoService`。
 //!
 //! 触发方不持有任何实现方：达到阈值后只调 compact 的 `request_compaction(trigger=Auto)`。
+
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use agent_runtime_contracts::services::execution_and_scheduling::events::LoopStageEvent;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopLifecycleHook, LoopLifecycleStage,
+};
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::context::service::ContextQueryResultEvent;
 use context_management_contracts::context::service::ContextTokenMeterService;
@@ -18,6 +22,7 @@ use context_management_contracts::session_management::service::compact::{
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, ResourceError, Service,
 };
+use core_contracts::TurnId;
 use model_access_contracts::LlmRuntimeService;
 
 use crate::codeagent::compact_auto::{AutoCompactConfig, CompactAuto};
@@ -38,6 +43,11 @@ pub enum CompactAutoPluginError {
 
 /// 挂载自动压缩触发插件的 Cordis 插件。
 pub struct CompactAutoPlugin;
+
+/// `BeforeTurnStart` 是唯一需要等待压缩的阶段；返回该轮的 TurnId。
+fn turn_starting(hook: &LoopLifecycleHook) -> Option<TurnId> {
+    (hook.stage == LoopLifecycleStage::BeforeTurnStart).then(|| hook.turn_id.clone())?
+}
 
 impl Plugin for CompactAutoPlugin {
     type Config = AutoCompactConfig;
@@ -87,14 +97,20 @@ impl Plugin for CompactAutoPlugin {
             _ => return Err(CompactAutoPluginError::SettingsIncomplete),
         };
         let auto = CompactAuto::new(context.clone(), config.clone(), settings);
-        context.on(Listener::<LoopStageEvent>::observer({
+        // 轮次开始的生命周期由 agent loop 等待：达到阈值时在这里完成压缩再放行，本轮
+        // 随后的上下文装配读到的才是压缩后的会话。压缩失败已在业务层登记（熔断与事件），
+        // 不阻断运行；载荷原样传给下一个订阅方。
+        context.on(Listener::<LoopLifecycleWaterfall>::around({
             let auto = auto.clone();
-            move |_, payload| {
+            move |_, hook: LoopLifecycleHook, next| {
                 let auto = auto.clone();
-                async move {
-                    auto.on_loop_stage(payload.properties).await;
-                    Ok(())
-                }
+                Box::pin(async move {
+                    if let Some(turn_id) = turn_starting(&hook) {
+                        auto.on_before_turn_start(hook.session_id.clone(), turn_id)
+                            .await;
+                    }
+                    next.run(hook).await
+                })
             }
         })
         .options(ListenerOptions::global()))?;

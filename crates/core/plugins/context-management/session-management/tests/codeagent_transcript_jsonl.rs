@@ -14,8 +14,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
+use codeagent_plugin_session_management::codeagent::session::codec::message_entry;
 use codeagent_plugin_session_management::codeagent::transcript_jsonl::{
     JsonlStore, JsonlStoreConfig,
+};
+use context_management_contracts::session::{
+    Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::transcript::{
@@ -635,6 +639,56 @@ async fn appended_lines_lead_with_type_subtype_uuid_and_timestamp() {
     // 读回：内容条目按文件序，元数据（压缩边界）接在消息之后。
     let records = read(&store, &session_target(&session), &ReadParams::default()).await;
     assert_eq!(uuids(&records), ["u-1", "u-2", "cb"]);
+}
+
+#[tokio::test]
+async fn attachment_entries_land_as_type_attachment_with_a_top_level_payload() {
+    let home = tempdir();
+    let store = store(home.path());
+    let cwd = entry_cwd(home.path());
+    let session = sid();
+    store
+        .create_transcripts(&session, working_dir())
+        .await
+        .unwrap();
+    let payload = json!({"type": "date_change", "content": "2026-12-08"});
+    let attachment = Message {
+        id: MessageId("msg-attachment".into()),
+        uuid: "att-1".into(),
+        role: MessageRole::User,
+        kind: MessageKind::Attachment,
+        content: vec![MessageBlock::Attachment(payload.clone())],
+        timestamp: "2026-12-01T12:00:00.000Z".into(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
+    };
+    let input =
+        EntryInput::TranscriptMessage(Box::new(message_entry(&attachment, Path::new(&cwd))));
+    store
+        .append_entry(&session, input_value(&input), None, None)
+        .await
+        .unwrap();
+
+    let lines = lines(&session_file(home.path(), working_dir(), session.as_str()));
+    assert_eq!(lines.len(), 1);
+    let line = &lines[0];
+    // 附件条目：type=attachment、载荷在顶层 attachment、没有 message 信封与 subtype。
+    assert_eq!(line["type"], "attachment");
+    assert_eq!(line["uuid"], "att-1");
+    assert_eq!(line["attachment"], payload);
+    assert!(line.get("message").is_none(), "no envelope: {line}");
+    assert!(line.get("subtype").is_none(), "no subtype: {line}");
+
+    // 读回：附件条目属于消息类，按修订序返回。
+    let records = read(&store, &session_target(&session), &ReadParams::default()).await;
+    assert_eq!(uuids(&records), ["att-1"]);
+    assert_eq!(records[0].entry["attachment"], payload);
 }
 
 #[tokio::test]

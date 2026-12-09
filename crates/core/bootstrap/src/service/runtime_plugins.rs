@@ -44,6 +44,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context_prompt::Cont
 use codeagent_plugin_session_management::plugin::codeagent::session::{
     SessionDirectoryLookup, SessionPlugin,
 };
+use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
@@ -454,6 +455,15 @@ pub(super) async fn mount_context(
         )
         .await?;
     state.bind_session_service(session_service);
+    // 分叉端点在自己的运行代次里注册 HTTP 路由，并把历史端口 `SessionForkService` 转发到
+    // 会话插件；放在会话服务之后挂载，它解析 `SessionService` 才有值。
+    runtime
+        .mount(
+            core_contracts::PluginId::from("codeagent.session-fork"),
+            SessionForkPlugin,
+            (),
+        )
+        .await?;
     state.session_directories = Some(
         runtime
             .context()

@@ -513,6 +513,51 @@ fn inline_entries_share_the_op_revision() {
 }
 
 #[test]
+fn inline_attachment_entry_is_materialized_from_its_top_level_payload() {
+    // 写入形态的附件条目：`message` 为 null，载荷在顶层 `attachment`；内联条目未经 null 剥离，
+    // 因此判定「带载荷」必须看值本身而不是键是否存在。
+    let records = vec![
+        header(),
+        content(1, "u1", "msg-1", "user"),
+        op(
+            2,
+            "insert",
+            json!({"with": [
+                {"type": "attachment", "uuid": "a1", "timestamp": "2026-01-01T00:00:03Z",
+                 "attachment": {"type": "date_change", "content": "2026-12-08"},
+                 "message": null}
+            ]}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert!(
+        replayed.diagnostics.is_empty(),
+        "{:?}",
+        replayed.diagnostics
+    );
+    assert_eq!(replayed.records.len(), 2);
+    assert_eq!(replayed.records[1].entry["type"], "attachment");
+    assert_eq!(replayed.records[1].entry["uuid"], "a1");
+}
+
+#[test]
+fn inline_attachment_entry_without_payload_is_dropped() {
+    let records = vec![
+        header(),
+        op(
+            1,
+            "insert",
+            json!({"with": [
+                {"type": "attachment", "uuid": "a1", "timestamp": "2026-01-01T00:00:03Z", "message": null}
+            ]}),
+        ),
+    ];
+    let replayed = replay(&records, &ReplayOptions::default()).unwrap();
+    assert!(replayed.records.is_empty());
+    assert_eq!(replayed.diagnostics.len(), 1);
+}
+
+#[test]
 fn unparsable_op_is_skipped_with_a_diagnostic() {
     let records = vec![
         header(),
