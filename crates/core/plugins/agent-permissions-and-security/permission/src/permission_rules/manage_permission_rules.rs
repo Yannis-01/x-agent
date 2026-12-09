@@ -198,6 +198,23 @@ pub(super) async fn evaluate_permission_rules(
     Ok(vote(DecisionVote::Ask, "no rule matched".into()))
 }
 
+/// 会话级规则的作用域：只按会话 ID 区分，与调用主体和工作区无关。
+pub fn session_rule_scope(session_id: &str) -> RuleScope {
+    RuleScope {
+        subject: "*".into(),
+        workspace: None,
+        session: session_id.to_owned(),
+    }
+}
+
+/// 作用域带会话时返回它的会话 ID；进程级和工作区级作用域没有会话。
+fn session_id_of(scope: &RuleScope) -> Option<String> {
+    (!scope.session.is_empty()).then(|| scope.session.clone())
+}
+
+/// 某个会话的规则数据，只保存在内存里。
+type SessionRuleMap = BTreeMap<String, RuleSetView>;
+
 type RuleSnapshots = BTreeMap<RuleScope, Arc<CompiledRuleSet>>;
 type ChangeNotification =
     Arc<dyn Fn(RuleScope, u64, &[RuleSpec]) -> Result<(), String> + Send + Sync>;
@@ -208,6 +225,7 @@ pub struct ManagePermissionRules {
     matchers: Arc<dyn GetPermissionRuleMatcher>,
     write: tokio::sync::Mutex<()>,
     active: Mutex<RuleSnapshots>,
+    sessions: Mutex<SessionRuleMap>,
     notify: Option<ChangeNotification>,
 }
 impl ManagePermissionRules {
@@ -218,6 +236,7 @@ impl ManagePermissionRules {
             matchers,
             write: tokio::sync::Mutex::new(()),
             active: Mutex::new(BTreeMap::new()),
+            sessions: Mutex::new(BTreeMap::new()),
             notify: None,
         }
     }
@@ -230,6 +249,25 @@ impl ManagePermissionRules {
         self.active
             .lock()
             .map_err(|_| storage("rule snapshots poisoned"))
+    }
+    fn session_rules(&self) -> Result<MutexGuard<'_, SessionRuleMap>, PermissionError> {
+        self.sessions
+            .lock()
+            .map_err(|_| storage("session rules poisoned"))
+    }
+    /// 读取一个作用域的规则数据：会话级规则来自内存，其余作用域来自规则存储。
+    async fn load(&self, scope: &RuleScope) -> Result<RuleSetView, PermissionError> {
+        match session_id_of(scope) {
+            Some(id) => Ok(self.session_rules()?.get(&id).cloned().unwrap_or_default()),
+            None => self.store.load(scope.clone()).await,
+        }
+    }
+    /// 会话结束时删除该会话的全部规则；没有规则时也返回成功，不发出规则变更事件。
+    pub async fn remove_session_rules(&self, session_id: &str) -> Result<(), PermissionError> {
+        let _write = self.write.lock().await;
+        self.session_rules()?.remove(session_id);
+        self.active()?.remove(&session_rule_scope(session_id));
+        Ok(())
     }
     async fn compile(&self, view: &RuleSetView) -> Result<Arc<CompiledRuleSet>, PermissionError> {
         let mut rules = Vec::new();
@@ -262,20 +300,26 @@ impl ManagePermissionRules {
         }))
     }
     /// Capture a complete rule revision.
-    /// 取得指定作用域的完整编译快照。
+    /// 取得指定作用域的完整编译快照。带会话的作用域按会话 ID 取用会话级规则。
     pub async fn snapshot(
         &self,
         scope: RuleScope,
     ) -> Result<Arc<CompiledRuleSet>, PermissionError> {
         let _write = self.write.lock().await;
+        // 会话级规则按会话 ID 取用，调用主体和工作区不参与。
+        let scope = match session_id_of(&scope) {
+            Some(id) => session_rule_scope(&id),
+            None => scope,
+        };
         if let Some(snapshot) = self.active()?.get(&scope).cloned() {
             return Ok(snapshot);
         }
-        let view = self.store.load(scope.clone()).await?;
+        let view = self.load(&scope).await?;
         let compiled = self.compile(&view).await?;
         self.active()?.insert(scope, compiled.clone());
         Ok(compiled)
     }
+    /// 保存一个新版本并刷新编译快照：会话级规则只写内存，其余作用域写入规则存储。
     async fn publish(
         &self,
         scope: RuleScope,
@@ -285,7 +329,27 @@ impl ManagePermissionRules {
         let compiled = self.compile(&next).await?;
         let notified_rules = next.rules.clone();
         let version = next.revision;
-        self.store.commit(scope.clone(), expected, next).await?;
+        let scope = match session_id_of(&scope) {
+            Some(id) => {
+                {
+                    let mut sessions = self.session_rules()?;
+                    if sessions.get(&id).map_or(0, |rules| rules.revision) != expected {
+                        return Err(PermissionError::RevisionConflict);
+                    }
+                    if next.revision != revision(expected)? {
+                        return Err(PermissionError::InvalidRequest(
+                            "nonconsecutive rule revision".into(),
+                        ));
+                    }
+                    sessions.insert(id.clone(), next);
+                }
+                session_rule_scope(&id)
+            }
+            None => {
+                self.store.commit(scope.clone(), expected, next).await?;
+                scope
+            }
+        };
         self.active()?.insert(scope.clone(), compiled);
         if let Some(notify) = &self.notify {
             let _ = notify(scope, version, &notified_rules);
@@ -324,7 +388,7 @@ impl ManagePermissionRules {
 }
 impl RuleManagement for ManagePermissionRules {
     fn get_permission_rules(&self, scope: RuleScope) -> PermissionFuture<'_, RuleSetView> {
-        self.store.load(scope)
+        Box::pin(async move { self.load(&scope).await })
     }
     fn update_permission_rules(
         &self,
@@ -334,7 +398,7 @@ impl RuleManagement for ManagePermissionRules {
     ) -> PermissionFuture<'_, u64> {
         Box::pin(async move {
             let _write = self.write.lock().await;
-            let mut next = self.store.load(scope.clone()).await?;
+            let mut next = self.load(&scope).await?;
             if next.revision != expected {
                 return Err(PermissionError::RevisionConflict);
             }
@@ -350,7 +414,7 @@ impl RuleManagement for ManagePermissionRules {
     ) -> PermissionFuture<'_, u64> {
         Box::pin(async move {
             let _write = self.write.lock().await;
-            let mut next = self.store.load(scope.clone()).await?;
+            let mut next = self.load(&scope).await?;
             if next.revision != expected {
                 return Err(PermissionError::RevisionConflict);
             }

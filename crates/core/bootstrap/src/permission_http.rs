@@ -157,6 +157,8 @@ pub(crate) async fn list_rules(
                 behavior: query.behavior.map(listed_behavior),
                 directory: query.directory,
                 workspace: query.workspace,
+                // SDK HTTP 接口不提供会话规则：会话规则只供插件之间调用。
+                session_id: None,
             })
             .await
     });
@@ -191,6 +193,8 @@ pub(crate) async fn add_rule(
                 },
                 directory: body.directory,
                 workspace: body.workspace,
+                // SDK HTTP 接口不提供会话规则：会话规则只供插件之间调用。
+                session_id: None,
             })
             .await
     });
@@ -226,6 +230,8 @@ pub(crate) async fn delete_rule(
                 raw_rule_string: body.raw_rule_string,
                 directory: body.directory,
                 workspace: body.workspace,
+                // SDK HTTP 接口不提供会话规则：会话规则只供插件之间调用。
+                session_id: None,
             })
             .await
     });

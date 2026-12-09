@@ -225,12 +225,27 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 |---|---|
 | `add_permission_rule` | 向可编辑的来源追加一条规则，规则先被解析校验，再写入配置文件 |
 | `delete_permission_rule` | 按原始字符串精确匹配删除一条规则；规则不存在时返回 `RuleNotFound` |
-| `load_permission_rules` | 查询指定工作目录下各配置来源里的规则原始字符串 |
+| `list_permission_rules` | 查询指定工作目录下各配置来源里的规则，可以按行为过滤 |
 
-- 可编辑的来源是用户配置、项目配置、项目本地配置。内置、命令行、斜杠命令和会话里的规则不能通过这个接口修改。
-- 每次增删都写入配置文件，随后重新加载该工作目录的规则并发送 `permission.rules_updated` 事件。
+- 可编辑的配置来源是用户配置、项目配置、项目本地配置。内置、命令行、斜杠命令的规则不能通过这个接口修改。
+- 配置来源的每次增删都写入配置文件，随后重新加载该工作目录的规则并发送 `permission.rules_updated` 事件。
 - “始终允许”批准后，审批插件通过同一个配置写入入口把允许规则写进配置文件。
 - 配置文件被其他途径修改时，权限插件收到配置变更通知后自动重新加载规则。
+
+### 会话级规则（只供插件之间调用）
+
+三个接口都支持会话级规则：来源传 `session` 并带上 `session_id`，规则只保存在权限插件的内存里，对传入的会话立即生效，不写入配置文件。实现在 [permission_rules/session_permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_rules/session_permission_rules.rs)。
+
+- **只对内部开放**：SDK HTTP 接口 `permission.rules.*` 的入参没有会话 ID，来源里也没有 `session`，外部 SDK 和 HTTP 用户用不到会话规则。
+- **按会话生效**：判断时只按 `sessionId` 取会话规则，同一个会话更换调用主体或工作区后规则仍然有效，其他会话看不到这些规则。
+- **新增**：同一条规则已经存在时不重复添加；存在但行为不同时改为这次指定的行为。格式错误的规则会被拒绝。
+- **删除**：按行为和规则原始字符串精确匹配，找不到时返回 `RuleNotFound`。
+- **查询**：带上 `session_id` 时，先返回各配置来源的规则，再附上该会话的规则；行为过滤对两者都生效。不带 `session_id` 时只有配置规则。
+- **优先级不变**：会话规则和配置规则、内置规则合并判断，任何一层的拒绝都优先，所以会话里的允许规则不能覆盖配置里的拒绝规则。
+- **事件和清理**：通过接口增删会话规则会发送带 `sessionID` 的 `permission.rules_updated` 事件；会话关闭时权限插件清除该会话的全部规则，这次清除不发送事件。
+- **校验**：`session` 来源必须带 `session_id`，其他来源不能带，会话 ID 不能是空白，否则返回参数错误。
+
+底层服务 `RuleManagementService` 写入带会话 ID 的作用域时，同样按会话 ID 保存在内存里，不经过规则存储。验证方式是权限插件的 [tests/permission_session_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/tests/permission_session_rules.rs) 和审批插件的 `permission_settings_integration.rs`。
 
 ## 会话模块怎么接入
 
@@ -406,7 +421,7 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | [permission/get_permission_rule_matcher.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/get_permission_rule_matcher.rs) | 通过 Cordis 按 matcher_id 查找规则匹配算法。 |
 | [permission/check_permission_extension_id.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/check_permission_extension_id.rs) | 拒绝空的或重复的业务 ID，避免无法确定该选择哪个实现；不管理插件生命周期。 |
 | [permission/session_permission_mode.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission/session_permission_mode.rs) | SessionPermissionModeService：对外转发会话权限模式操作，内部使用同一个状态管理对象。 |
-| [permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission_rules.rs) | RuleManagementService：对外提供规则查询、更新、重新加载和授权写入。 |
+| [permission_rules.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/contracts/services/permission_rules.rs) | RuleManagementService：对外提供规则查询、更新、重新加载和授权写入；带会话 ID 的作用域对应只保存在内存里的会话规则。 |
 | [permission_approval/mod.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/mod.rs) | 审批服务入口 |
 | [permission_approval/service.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/service.rs) | PermissionApprovalService：外部创建询问、回复、查询、等待和取消的实际服务入口。 |
 | [permission_approval/get_permission_approval_handler.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/src/contracts/services/permission_approval/get_permission_approval_handler.rs) | 声明 Always 处理器贡献，并通过 Cordis 按 handler_id 查找处理器。 |

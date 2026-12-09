@@ -28,8 +28,9 @@ use crate::permission_modes::{
 use crate::permission_rules::SyncConfiguredPermissionRules;
 use crate::permission_rules::publish_permission_events::rules_updated_event;
 use crate::permission_rules::{
-    EditConfiguredPermissionRules, EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults,
-    ManagePermissionRules, MemoryRuleStore, load_permission_rules::load_builtin_permission_rules,
+    EditAllPermissionRules, EditConfiguredPermissionRules, EditSessionPermissionRules,
+    EvaluatePermissionRules, GetPermissionRuleMatcherWithDefaults, ManagePermissionRules,
+    MemoryRuleStore, load_permission_rules::load_builtin_permission_rules,
 };
 use configuration_and_feature_flags_contracts::services::{
     ConfigChanged, SettingsChange, SettingsProvider, SettingsWriter,
@@ -265,13 +266,18 @@ impl Plugin for PermissionEvaluatePlugin {
             provide_mode(&ctx, mode).map_err(std::io::Error::other)?;
         }
         // 规则查询、新增和删除接口：配置模块可读写时提供。
+        // 配置来源的规则写入配置文件；会话来源的规则只写内存，使用同一个规则存储，判断时直接取用。
         if let (Some(writer), Some(rule_sync)) = (rule_writer, rule_sync.clone()) {
+            let configured = Arc::new(EditConfiguredPermissionRules::new(
+                writer,
+                rule_sync,
+                default_working_directory.clone(),
+            ));
+            let sessions = Arc::new(EditSessionPermissionRules::new(
+                rules.clone() as Arc<dyn RuleManagement>
+            ));
             ctx.provide(Arc::new(EditPermissionRulesService::new(Arc::new(
-                EditConfiguredPermissionRules::new(
-                    writer,
-                    rule_sync,
-                    default_working_directory.clone(),
-                ),
+                EditAllPermissionRules::new(configured, sessions),
             ))))
             .map_err(std::io::Error::other)?;
         }
@@ -313,14 +319,18 @@ impl Plugin for PermissionEvaluatePlugin {
             },
         ))
         .map_err(std::io::Error::other)?;
-        // 会话销毁后删除该会话的权限记录。
+        // 会话销毁后删除该会话的权限记录和会话级规则。
+        let session_rules = rules.clone();
         ctx.on::<SessionClosedEvent>(
             Listener::observer(move |_, payload: SessionClosedPayload| {
                 let session_records = session_records.clone();
+                let session_rules = session_rules.clone();
                 async move {
+                    let session_id = payload.session_id.to_string();
                     let _ = session_records
-                        .remove_session_permission_modes(payload.session_id.to_string())
+                        .remove_session_permission_modes(session_id.clone())
                         .await;
+                    let _ = session_rules.remove_session_rules(&session_id).await;
                     Ok::<(), CallbackError>(())
                 }
             })

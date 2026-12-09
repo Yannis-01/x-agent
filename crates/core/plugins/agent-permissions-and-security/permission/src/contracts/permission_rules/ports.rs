@@ -3,6 +3,8 @@ use crate::contracts::permission::{Evaluation, PermissionFuture};
 use std::sync::Arc;
 
 /// 整套规则数据的读取和修改，按作用域区分。
+/// 作用域带有会话 ID 时就是会话级规则：只按会话 ID 区分并保存在内存里，调用主体和工作区不参与，
+/// 也不会写入规则存储。
 pub trait RuleManagement: Send + Sync {
     /// Read current data.
     fn get_permission_rules(&self, scope: RuleScope) -> PermissionFuture<'_, RuleSetView>;

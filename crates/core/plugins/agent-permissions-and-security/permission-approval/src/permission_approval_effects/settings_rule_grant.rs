@@ -126,6 +126,7 @@ impl ApprovalEffectHandler for SettingsRuleGrantEffect {
                     rule_value: rule_value_of(&rule).ok_or_else(invalid)?,
                     directory: directory.clone(),
                     workspace: None,
+                    session_id: None,
                 };
                 // 规则编辑服务先写配置文件，再刷新内存里的规则。
                 match editor
