@@ -10,7 +10,7 @@ use super::config::MAX_CONSECUTIVE_FAILURES;
 /// 自动压缩在途标记的守卫：无论压缩流程正常结束还是 future 被丢弃，作用域结束时都复位在途标记。
 ///
 /// 压缩流程被丢弃（运行取消使生命周期回调中断）时不会走到登记结果的那一步，没有守卫的话
-/// 在途标记会一直保留，同一会话之后的自动压缩都会被 [`Self::begin_compaction`] 拒绝。
+/// 在途标记会一直保留，同一会话之后的自动压缩都会被 [`AutoCompactTrackingState::begin_compaction`] 拒绝。
 pub struct InFlightCompaction {
     sessions: Arc<Mutex<HashMap<SessionId, AutoCompactTrackingState>>>,
     session_id: SessionId,

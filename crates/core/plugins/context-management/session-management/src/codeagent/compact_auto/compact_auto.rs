@@ -229,6 +229,16 @@ impl CompactAuto {
         };
         let operation_id = Uuid::new_v4().to_string();
         self.publish_started(&payload.session_id, &operation_id);
+        // agent loop 在这个生命周期里同步等待压缩完成；记下等待的起止，日志里才能把
+        // 「轮次开始卡了多久」和 compact 主流程、模型调用的耗时对上。
+        let waiting = Instant::now();
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = %payload.session_id,
+            operation_id,
+            tokens,
+            "compact_auto_turn_waiting"
+        );
         let request = CompactRequest {
             operation_id: operation_id.clone(),
             trigger: CompactTrigger::Auto,
@@ -252,8 +262,17 @@ impl CompactAuto {
                 operation_id: operation_id.clone(),
             }),
         };
+        let succeeded = outcome.is_ok();
         self.record_outcome(&payload.session_id, &operation_id, tokens, outcome)
             .await;
+        tracing::info!(
+            target: LOG_TARGET,
+            session_id = %payload.session_id,
+            operation_id,
+            waited_ms = waiting.elapsed().as_millis() as u64,
+            succeeded,
+            "compact_auto_turn_resumed"
+        );
     }
 
     /// `session.closed` 订阅处理器：清除会话级熔断与轮次状态。

@@ -26,6 +26,7 @@ use core_contracts::{
     CallContext, CancellationToken, ErrorCategory, ModelRef, RequestId, SubjectId, TraceId,
 };
 use futures_util::StreamExt;
+use futures_util::future::Either;
 use model_access_contracts::{
     LlmRuntimeService,
     inference::{
@@ -112,7 +113,7 @@ impl CompactLlm {
     /// pass 2：最近 `RECENT_INTERACTION_TRACE_ROUNDS` 轮用户查询的交互轨迹。
     ///
     /// 与 pass 1 并发跑；prompt too long、模型报错或正文为空都只降级为「没有第 12 节」，
-    /// 不影响 pass 1 已经产出的摘要。
+    /// 不影响 pass 1 已经产出的摘要。pass 1 失败时本次调用不再被等待，随 future 一起丢弃。
     async fn recent_trace(
         &self,
         session_id: &core_contracts::SessionId,
@@ -251,18 +252,43 @@ impl CompactEngine for CompactLlm {
             let plan = PromptPlan::build(request, instructions, direction)?;
             // 引擎不知道触发来源（契约只传方向）；计时维度按手动入口记录，仅作诊断。
             let mut handle = self.timing.start(plan.strategy, CompactTrigger::Manual);
-            // pass 1（1-11 节）与 pass 2（第 12 节轨迹）并发，失败互不影响。
-            let ((outcome, elapsed), trace) = futures_util::future::join(
-                self.generate_with_recovery(
+            // pass 1（1-11 节）与 pass 2（第 12 节轨迹）并发。第 12 节只附着在成功的摘要上，
+            // 所以 pass 1 失败后不再等待轨迹调用：立即返回并丢弃它，避免一次已经失败的压缩
+            // 继续占到轨迹调用的超时才向调用方报告失败。
+            let trace_started = Instant::now();
+            let ((outcome, elapsed), trace) = match futures_util::future::select(
+                Box::pin(self.generate_with_recovery(
                     session_id,
                     &request.model,
                     &request.system,
                     &plan,
                     &mut handle,
-                ),
-                self.recent_trace(session_id, &request.model, &plan),
+                )),
+                Box::pin(self.recent_trace(session_id, &request.model, &plan)),
             )
-            .await;
+            .await
+            {
+                Either::Left(((outcome, elapsed), remaining_trace)) => match outcome {
+                    Err(error) => {
+                        tracing::info!(
+                            target: LOG_TARGET,
+                            session_id = %session_id,
+                            waited_ms = elapsed_ms(trace_started),
+                            "compact_llm_trace_abandoned"
+                        );
+                        ((Err(error), elapsed), None)
+                    }
+                    Ok(summary) => {
+                        let trace = remaining_trace.await;
+                        log_trace(session_id, trace_started, &trace);
+                        ((Ok(summary), elapsed), trace)
+                    }
+                },
+                Either::Right((trace, remaining_summary)) => {
+                    log_trace(session_id, trace_started, &trace);
+                    (remaining_summary.await, trace)
+                }
+            };
             self.timing
                 .record_step(&mut handle, "llm_summary", elapsed, outcome.is_ok());
             self.timing.end(handle);
@@ -352,6 +378,17 @@ fn log_summary(session_id: &core_contracts::SessionId, outcome: &Result<String, 
             "compact_llm_summary_failed"
         ),
     }
+}
+
+/// 第 12 节轨迹调用结束（或先于摘要结束）时记录耗时；降级（`None`）不是失败。
+fn log_trace(session_id: &core_contracts::SessionId, started: Instant, trace: &Option<String>) {
+    tracing::info!(
+        target: LOG_TARGET,
+        session_id = %session_id,
+        elapsed_ms = elapsed_ms(started),
+        has_trace = trace.is_some(),
+        "compact_llm_trace_finished"
+    );
 }
 
 /// 摘要正文校验：空正文或模型把 API 错误文案当正文返回都按引擎失败处理。

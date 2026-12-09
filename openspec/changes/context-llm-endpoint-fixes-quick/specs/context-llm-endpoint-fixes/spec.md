@@ -111,3 +111,11 @@ compact-llm SHALL 在每次摘要模型调用开始时记录 `compact_llm_model_
 #### Scenario: Response cut after it started
 - **WHEN** 摘要调用收到过分块后以 `ResourceExhausted` 结束
 - **THEN** 压缩以 `summary response exceeded the model transport byte limit` 结束，摘要提示词只发出 1 次
+
+### Requirement: A failed summary does not wait for the trace call
+
+摘要（第 1～11 节）调用失败时，compact-llm SHALL 立即以该失败结束本次压缩，SHALL NOT 继续等待仍在进行的第 12 节轨迹调用。摘要成功时 SHALL 照旧等待轨迹调用并合并第 12 节。
+
+#### Scenario: Trace call still pending when the summary fails
+- **WHEN** 摘要与轨迹调用并发发出后，摘要调用以 `Engine("boom")` 结束而轨迹调用仍未返回
+- **THEN** 压缩立即以 `Engine("boom")` 结束，并记录 `compact_llm_trace_abandoned`

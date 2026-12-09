@@ -16,3 +16,10 @@
 - [x] 2.4 Implement recap：门控按「模型回复轮次 + 用户输入轮次」计数，阈值仍为 5；诊断日志改为 `recap_insufficient_turns`
 - [x] 2.5 Write tests for compact：响应开始后的资源耗尽映射为引擎错误，且不触发提示词过长重发
 - [x] 2.6 Implement compact：`stream_failure` 区分响应是否已经开始，摘要流被截断时直接结束
+
+## 3. 真实模型复现后的补充
+
+- [x] 3.1 复现并确认截断位置：独立实例 + 真实模型复现摘要流被截断；直接测量网关流式响应的字节数
+- [x] 3.2 Write tests for compact：摘要失败而轨迹调用仍未返回时，压缩立即以摘要的错误结束
+- [x] 3.3 Implement compact：pass 1 与 pass 2 改为 `select`，pass 1 失败即丢弃轨迹调用；补 `compact_llm_trace_finished` / `compact_llm_trace_abandoned` 日志
+- [x] 3.4 Implement compact-auto：记录 `compact_auto_turn_waiting` / `compact_auto_turn_resumed`（token 数、等待时长、是否成功）

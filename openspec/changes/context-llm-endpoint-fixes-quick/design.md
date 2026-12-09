@@ -44,11 +44,11 @@ routed_skills: []
 | S/src/codeagent/context_prompt_suggestion/filter.rs | 词数、白名单、句末标点 | D4 | 1.3、1.4 |
 | S/tests/unit/codeagent/context_prompt_suggestion/tests.rs | suggestion 用例 | Test Design T6～T12 | 1.3、1.4 |
 | S/src/codeagent/compact_auto/state.rs | `InFlightCompaction` 守卫 | D5 | 1.5、1.6 |
-| S/src/codeagent/compact_auto/compact_auto.rs | 守卫接入 `start_compaction` | D5 | 1.6 |
+| S/src/codeagent/compact_auto/compact_auto.rs | 守卫接入 `start_compaction`、轮次等待起止日志 | D5、D9 | 1.6、3.4 |
 | S/tests/unit/codeagent/compact_auto/tests.rs | 守卫用例 | Test Design T13、T14 | 1.5、1.6 |
-| S/src/codeagent/compact_llm/compact_llm.rs | 摘要模型调用日志、流中断的错误映射 | D6、D8 | 1.6、2.4 |
+| S/src/codeagent/compact_llm/compact_llm.rs | 摘要模型调用日志、流中断的错误映射、摘要失败后不等待轨迹 | D6、D8、D9 | 1.6、2.4、3.3 |
 | S/src/codeagent/context_recap/context_recap.rs | 轮次口径、轮次不足的诊断日志 | D7 | 1.7、2.3 |
-| S/tests/unit/codeagent/compact_llm/tests.rs | 流中断映射与不重发 | Test Design T16、T17 | 2.4 |
+| S/tests/unit/codeagent/compact_llm/tests.rs | 流中断映射与不重发、摘要失败不等待轨迹 | Test Design T16、T17、T23 | 2.4、3.2 |
 | S/tests/unit/codeagent/context_recap/tests.rs | 轮次门控用例 | Test Design T18～T22 | 2.3 |
 | S/tests/context_llm_http_blackbox.rs | recap 端点的轮次不足用例 | D7 | 2.3 |
 | S/Cargo.toml、根 Cargo.lock | 依赖 `model-providers-contracts` | D3 | 2.2 |
@@ -114,6 +114,16 @@ routed_skills: []
 
 这不会让被截断的摘要成功；摘要要能完成，需要模型运行时放宽流式响应的累计上限。
 
+复现结论（真实模型，`zhipu/glm-5.4`）：126 条消息的会话上，默认摘要的调用在首块之后 48 s 被截断（`ResourceExhausted`），压缩 50.4 s 后失败；要求摘要不超过 300 字时 20.6 s 成功。直接请求网关得到的同类响应为 1.48 MiB、7884 个分块，厂商正常收尾，说明截断发生在本机传输层的累计上限，而不是上下文长度。
+
+### D9. 摘要失败后不等待轨迹调用
+
+现状：pass 1（第 1～11 节）与 pass 2（第 12 节轨迹）用 `join` 并发。pass 1 失败后第 12 节无从附着，但引擎仍等 pass 2 返回才向调用方报告失败；轨迹调用慢或挂起时，日志里已经出现 `compact_llm_model_call_failed`，`compaction.ended` 却要等到轨迹调用超时（最长 300 s）才出现。
+
+决定：两路改为 `select`。pass 1 先结束且失败时立即返回它的错误并丢弃轨迹调用的 future（其模型请求随 future 一起取消）；pass 1 成功时照旧等待轨迹调用，轨迹先结束时照旧等待摘要。新增 `compact_llm_trace_finished`（`elapsed_ms`、`has_trace`）与 `compact_llm_trace_abandoned`（`waited_ms`）两条日志。
+
+配套可观测性：compact-auto 在开始等待压缩时记 `compact_auto_turn_waiting`（`tokens`），结束时记 `compact_auto_turn_resumed`（`waited_ms`、`succeeded`），把「轮次开始卡了多久」与 compact 主流程、模型调用的耗时对应起来。
+
 ## Test Design
 
 期望值均为字面量，在写测试前锁定。`S` 同文件结构表。
@@ -137,6 +147,7 @@ routed_skills: []
 | T15 | 改写关闭思考 | 默认配置，输入「fix the login flow」 | 模型调用时的思考开关为 `Some(false)` |
 | T16 | 流中断的映射 | `stream_failure(category, response_started)` | `(ResourceExhausted, true)` 为 `Engine("summary response exceeded the model transport byte limit")`；`(ResourceExhausted, false)` 为 `PromptTooLong`；`(Timeout, true)` 为 `Engine("summary model call failed: Timeout")` |
 | T17 | 流中断不重发 | 假客户端第一次返回 T16 的 `Engine` 错误 | 返回该错误；摘要提示词只发出 1 次 |
+| T23 | 摘要失败不等待轨迹 | 摘要与轨迹调用都先挂起；先放行摘要并返回 `Engine("boom")`，轨迹调用保持挂起 | 压缩在 5 s 内以 `Engine("boom")` 结束；轨迹调用已发出 1 次 |
 | T18 | 用户输入计入轮次 | 3 组「用户问 / 助手答」 | `count_recap_turns == 6`；返回「回顾」，模型调用 1 次 |
 | T19 | 轮次不足 | 2 组「用户问 / 助手答」 | `count_recap_turns == 4`；返回 `NoTurn`，不调用模型 |
 | T20 | 未回复的用户输入 | 2 组对话再加 1 条用户消息 | `count_recap_turns == 5`；返回「回顾」，模型调用 1 次 |

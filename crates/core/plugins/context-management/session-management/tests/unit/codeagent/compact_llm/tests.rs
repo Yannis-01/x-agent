@@ -1,7 +1,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use context_management_contracts::BoxFuture;
+use context_management_contracts::CancellationToken;
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::{MessageId, MessageRevision};
@@ -9,6 +11,7 @@ use context_management_contracts::session_management::compact::{
     CompactDirection, CompactError, CompactTrigger,
 };
 use core_contracts::{ModelRef, SessionId};
+use futures_util::FutureExt;
 use model_access_contracts::inference::{
     AdapterMessage, ContentBlock, MessageContent, Role, SystemBlock,
 };
@@ -75,6 +78,10 @@ struct FakeClient {
     calls: Mutex<Vec<(String, String)>>,
     models: Mutex<Vec<String>>,
     trace: Mutex<Option<Result<String, CompactError>>>,
+    /// 设置后，pass 1 的摘要调用一直等到令牌取消才返回。
+    summary_gate: Mutex<Option<CancellationToken>>,
+    /// 设置后，第 12 节的轨迹调用一直等到令牌取消才返回。
+    trace_gate: Mutex<Option<CancellationToken>>,
 }
 
 impl FakeClient {
@@ -168,7 +175,13 @@ impl SummaryClient for FakeClient {
                 .clone()
                 // 默认让 pass 2 降级，既有用例只断言 pass 1 的摘要正文。
                 .unwrap_or_else(|| Err(CompactError::Engine("no trace in this test".to_owned())));
-            return Box::pin(async move { result });
+            let gate = self.trace_gate.lock().unwrap().clone();
+            return Box::pin(async move {
+                if let Some(gate) = gate {
+                    gate.cancelled().await;
+                }
+                result
+            });
         }
         self.models.lock().unwrap().push(model.model_id.clone());
         let result = self
@@ -177,7 +190,13 @@ impl SummaryClient for FakeClient {
             .unwrap()
             .pop_front()
             .unwrap_or_else(|| Err(CompactError::Engine("fake client exhausted".to_owned())));
-        Box::pin(async move { result })
+        let gate = self.summary_gate.lock().unwrap().clone();
+        Box::pin(async move {
+            if let Some(gate) = gate {
+                gate.cancelled().await;
+            }
+            result
+        })
     }
 }
 
@@ -502,6 +521,42 @@ fn oversized_transcripts_are_truncated_below_the_request_limit() {
     assert!(transcript.len() <= 180_000);
     assert!(transcript.contains("[... transcript truncated to fit the model request ...]"));
     assert!(transcript.contains("tail stays"));
+}
+
+#[tokio::test]
+async fn a_failed_summary_does_not_wait_for_the_trace_call() {
+    let client = FakeClient::failing(CompactError::Engine("boom".to_owned()));
+    // 两次调用先都挂起，保证摘要失败时轨迹调用已经在进行中。
+    let summary_gate = CancellationToken::new();
+    let trace_gate = CancellationToken::new();
+    *client.summary_gate.lock().unwrap() = Some(summary_gate.clone());
+    *client.trace_gate.lock().unwrap() = Some(trace_gate.clone());
+    let llm = engine(client.clone());
+    let request = request(conversation());
+    let session_id = SessionId::from("session");
+
+    let mut compaction = Box::pin(llm.compact(&session_id, &request, None, None, None));
+    assert!(
+        compaction.as_mut().now_or_never().is_none(),
+        "压缩在等待两次模型调用"
+    );
+    assert_eq!(client.traces().len(), 1, "轨迹调用与摘要调用并发发出");
+
+    // 摘要失败，轨迹调用仍然挂起。
+    summary_gate.cancel();
+    let started = Instant::now();
+    let outcome = tokio::time::timeout(Duration::from_secs(5), compaction)
+        .await
+        .expect("摘要失败后不应继续等待轨迹调用")
+        .unwrap_err();
+
+    assert_eq!(outcome, CompactError::Engine("boom".to_owned()));
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "摘要失败后应立即返回，实际等待了 {:?}",
+        started.elapsed()
+    );
+    assert!(!trace_gate.is_cancelled(), "被丢弃的轨迹调用不需要外部收尾");
 }
 
 #[test]
