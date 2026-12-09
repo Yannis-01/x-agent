@@ -1,43 +1,18 @@
 use super::*;
 use crate::support;
 
-fn disk_entry(message: &Message, input: &TranscriptMessageInput) -> EntryValue {
-    let json = serde_json::to_value(input).unwrap();
-    let mut entry = serde_json::to_value(TranscriptMessage {
-        chain: ChainEntryBase {
-            base: EntryBase {
-                session_id: "s".into(),
-            },
-            uuid: json["uuid"].as_str().unwrap_or("generated").into(),
-            parent_uuid: None,
-            logical_parent_uuid: None,
-            timestamp: json["timestamp"].as_str().unwrap().into(),
-            is_sidechain: false,
-            cwd: "/w".into(),
-            user_type: "external".into(),
-            version: APP_VERSION.into(),
-        },
-        r#type: disk_type(message.role),
-        is_meta: json["isMeta"].as_bool(),
-        is_auto_wake_up: None,
-        is_compact_summary: None,
-        tool_use_result: None,
-        is_visible_in_transcript_only: None,
-        attachment: None,
-        message: Some(json["message"].clone()),
-        entrypoint: None,
-        team_name: None,
-        agent_name: None,
-        prompt_id: None,
-        git_branch: None,
-        slug: None,
-        agent_id: None,
-    })
-    .unwrap();
-    // `subtype` 是摊平到条目顶层的字段（消息种类），不在 `TranscriptMessage` 的结构里。
-    if let Some(subtype) = json.get("subtype") {
-        entry["subtype"] = subtype.clone();
-    }
+/// 把写入形态摊平成盘上条目：与写入路径一致地序列化，并剥离顶层 null。
+///
+/// `message` 只用于保持「消息 → 条目」的调用形状，条目字段全部来自 `input`。
+fn disk_entry(_message: &Message, input: &TranscriptMessageInput) -> EntryValue {
+    let mut entry = serde_json::to_value(input).expect("message input serializes");
+    let Some(fields) = entry.as_object_mut() else {
+        panic!("message entry is an object");
+    };
+    fields.retain(|_, value| !value.is_null());
+    fields
+        .entry("uuid".to_owned())
+        .or_insert_with(|| Value::String("generated".into()));
     entry
 }
 
@@ -324,7 +299,6 @@ fn role_names_round_trip_through_the_envelope() {
 fn message_kind_round_trips_through_the_disk_subtype() {
     let kinds = [
         (MessageKind::Conversation, None),
-        (MessageKind::Attachment, Some("attachment")),
         (MessageKind::HookResult, Some("hook_result")),
         (MessageKind::Command, Some("command")),
         (MessageKind::CompactBoundary, Some("compact_boundary")),
@@ -352,6 +326,85 @@ fn message_kind_round_trips_through_the_disk_subtype() {
         };
         assert_eq!(back.kind, kind);
     }
+}
+
+#[test]
+fn attachment_kind_is_stored_as_a_top_level_payload_entry() {
+    let payload = json!({"type": "date_change", "content": "2026-12-08"});
+    let message = Message {
+        kind: MessageKind::Attachment,
+        content: vec![MessageBlock::Attachment(payload.clone())],
+        ..support::user_message("msg-attach", "ignored")
+    };
+    let input = message_entry(&message, Path::new("/w"));
+    let entry = serde_json::to_value(&input).unwrap();
+    // 附件条目：磁盘判别是 `attachment`，载荷只在顶层 `attachment`，不写信封、不写 subtype。
+    assert_eq!(entry["type"], "attachment");
+    assert_eq!(entry["attachment"], payload);
+    assert_eq!(entry["message"], Value::Null);
+    assert_eq!(entry.get("subtype"), None);
+    let Projected::Message(back) = project(&disk_entry(&message, &input)) else {
+        panic!("attachment entry must project")
+    };
+    assert_eq!(back.kind, MessageKind::Attachment);
+    assert_eq!(back.role, MessageRole::User);
+    assert_eq!(back.uuid, message.uuid);
+    assert_eq!(back.timestamp, message.timestamp);
+    assert_eq!(back.content.len(), 1);
+    assert!(matches!(&back.content[0], MessageBlock::Attachment(value) if value == &payload));
+}
+
+#[test]
+fn foreign_attachment_entry_projects_as_a_user_side_attachment_message() {
+    let entry = json!({
+        "type": "attachment",
+        "uuid": "a",
+        "timestamp": "2026-12-08T00:00:00.000Z",
+        "attachment": {"kind": "dir"},
+    });
+    let Projected::Message(message) = project(&entry) else {
+        panic!("attachment entry must project")
+    };
+    assert_eq!(message.kind, MessageKind::Attachment);
+    assert_eq!(message.role, MessageRole::User);
+    assert_eq!(message.uuid, "a");
+    assert_eq!(message.timestamp, "2026-12-08T00:00:00.000Z");
+    // 没有信封就没有消息标识：恢复流程按视图序补 `msg-{n}`。
+    assert_eq!(message.id, MessageId(String::new()));
+    assert!(
+        matches!(&message.content[..], [MessageBlock::Attachment(value)] if value == &json!({"kind": "dir"}))
+    );
+}
+
+#[test]
+fn attachment_entry_without_a_payload_is_not_a_message() {
+    assert!(matches!(
+        project(&json!({"type":"attachment","uuid":"a","timestamp":"t"})),
+        Projected::Other
+    ));
+}
+
+#[test]
+fn attachment_kind_with_extra_blocks_keeps_the_envelope_shape() {
+    // 顶层 `attachment` 只能装一个载荷：混入文本的附件消息退回信封形态，不丢内容。
+    let message = Message {
+        kind: MessageKind::Attachment,
+        content: vec![
+            MessageBlock::Text("see attached".into()),
+            MessageBlock::Attachment(json!({"name": "f"})),
+        ],
+        ..support::user_message("msg-mixed", "ignored")
+    };
+    let input = message_entry(&message, Path::new("/w"));
+    let entry = serde_json::to_value(&input).unwrap();
+    assert_eq!(entry["type"], "user");
+    assert_eq!(entry["subtype"], "attachment");
+    assert_eq!(entry["attachment"], Value::Null);
+    let Projected::Message(back) = project(&disk_entry(&message, &input)) else {
+        panic!("envelope attachment must project")
+    };
+    assert_eq!(back.kind, MessageKind::Attachment);
+    assert_eq!(back.content.len(), 2);
 }
 
 #[test]
@@ -461,8 +514,6 @@ fn project_projects_a_foreign_string_content_as_a_single_text_block() {
 
 #[test]
 fn project_returns_other_without_a_recognizable_message() {
-    let attachment_only = serde_json::json!({"type":"attachment","uuid":"a","timestamp":"t","attachment":{"kind":"dir"}});
-    assert!(matches!(project(&attachment_only), Projected::Other));
     let unknown_role =
         serde_json::json!({"type":"user","message":{"role":"function","content":[]}});
     assert!(matches!(project(&unknown_role), Projected::Other));
