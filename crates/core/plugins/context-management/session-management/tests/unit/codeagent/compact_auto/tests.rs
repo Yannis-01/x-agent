@@ -5,6 +5,61 @@ use crate::codeagent::compact_auto::config::{
 };
 use crate::codeagent::compact_auto::state::AutoCompactTrackingState;
 use context_management_contracts::pending_deps::QuerySource;
+use core_contracts::SessionId;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use super::InFlightCompaction;
+
+/// 一个带在途压缩标记的会话状态表。
+fn compacting_sessions(
+    session_id: &SessionId,
+) -> Arc<Mutex<HashMap<SessionId, AutoCompactTrackingState>>> {
+    let sessions: Arc<Mutex<HashMap<SessionId, AutoCompactTrackingState>>> = Arc::default();
+    assert!(
+        sessions
+            .lock()
+            .unwrap()
+            .entry(session_id.clone())
+            .or_default()
+            .begin_compaction()
+    );
+    sessions
+}
+
+#[test]
+fn dropping_the_in_flight_guard_releases_the_compacting_flag() {
+    let session_id = SessionId::from("11111111-2222-3333-4444-555555555555");
+    let sessions = compacting_sessions(&session_id);
+
+    // 压缩流程在登记结果之前被丢弃：守卫析构时复位在途标记。
+    drop(InFlightCompaction::new(
+        Arc::clone(&sessions),
+        session_id.clone(),
+    ));
+
+    let mut sessions = sessions.lock().unwrap();
+    assert!(!sessions[&session_id].compacting);
+    assert!(
+        sessions
+            .get_mut(&session_id)
+            .is_some_and(|state| state.begin_compaction()),
+        "复位后可以再次触发"
+    );
+}
+
+#[test]
+fn releasing_the_guard_does_not_revive_a_closed_session() {
+    let session_id = SessionId::from("11111111-2222-3333-4444-555555555555");
+    let sessions = compacting_sessions(&session_id);
+    let guard = InFlightCompaction::new(Arc::clone(&sessions), session_id.clone());
+    // 会话关闭先清理了状态。
+    sessions.lock().unwrap().remove(&session_id);
+
+    drop(guard);
+
+    assert!(sessions.lock().unwrap().get(&session_id).is_none());
+}
 
 fn config() -> AutoCompactConfig {
     AutoCompactConfig {

@@ -410,6 +410,8 @@ impl SummaryClient for RuntimeSummaryClient {
             metadata.query_source = Some("compact".to_owned());
             metadata.trace_id = Some(Uuid::new_v4().to_string());
             let prepare_signal = signal.clone();
+            let system_chars = system_prompt.chars().count();
+            let transcript_chars = transcript.chars().count();
             let call = AdapterCall {
                 messages: vec![AdapterMessage {
                     role: Role::User,
@@ -440,8 +442,28 @@ impl SummaryClient for RuntimeSummaryClient {
                         .map_err(|error| {
                             CompactError::Engine(format!("model call unavailable: {error:?}"))
                         })?;
+                    // 摘要调用最长等待 SUMMARY_MODEL_TIMEOUT：开始、首块与终态各记一条，
+                    // 只记长度与耗时，不记提示词、转录与回复正文。
+                    let started = Instant::now();
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        session_id = %session_id,
+                        system_chars,
+                        transcript_chars,
+                        "compact_llm_model_call_started"
+                    );
+                    let mut first_chunk_ms: Option<u64> = None;
                     let mut chunks = prepared.stream(call);
                     while let Some(chunk) = chunks.next().await {
+                        if first_chunk_ms.is_none() {
+                            first_chunk_ms = Some(elapsed_ms(started));
+                            tracing::debug!(
+                                target: LOG_TARGET,
+                                session_id = %session_id,
+                                elapsed_ms = first_chunk_ms,
+                                "compact_llm_model_first_chunk"
+                            );
+                        }
                         match chunk {
                             Chunk::Finish(Ok(reply)) => {
                                 let mut text = String::new();
@@ -458,9 +480,25 @@ impl SummaryClient for RuntimeSummaryClient {
                                         _ => {}
                                     }
                                 }
+                                tracing::info!(
+                                    target: LOG_TARGET,
+                                    session_id = %session_id,
+                                    elapsed_ms = elapsed_ms(started),
+                                    first_chunk_ms,
+                                    text_chars = text.chars().count(),
+                                    "compact_llm_model_call_finished"
+                                );
                                 return Ok(text);
                             }
                             Chunk::Finish(Err(failure)) => {
+                                tracing::warn!(
+                                    target: LOG_TARGET,
+                                    session_id = %session_id,
+                                    elapsed_ms = elapsed_ms(started),
+                                    first_chunk_ms,
+                                    category = ?failure.category,
+                                    "compact_llm_model_call_failed"
+                                );
                                 return Err(map_model_failure(failure.category));
                             }
                             _ => {}
@@ -476,6 +514,11 @@ impl SummaryClient for RuntimeSummaryClient {
                 })?
         })
     }
+}
+
+/// 已经过的毫秒数；超出 `u64` 时饱和（`Duration::as_millis` 返回 `u128`）。
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// 模型调用的上下文：以独立请求标识发起，带上会话和统一的调用截止时间。

@@ -498,6 +498,16 @@ impl ContextRecap {
         }
         let turns = count_llm_turns(&messages);
         if turns < MIN_LLM_TURNS_FOR_RECAP {
+            // 轮次按模型回复计，与消息条数不是一回事：一次回复按内容块拆成多条消息，
+            // 工具结果另算。把两个计数都留下，便于对照消息接口的返回定位「no turn」。
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = session_id.as_str(),
+                llm_turns = turns,
+                messages = messages.len(),
+                required_turns = MIN_LLM_TURNS_FOR_RECAP,
+                "recap_insufficient_llm_turns"
+            );
             log_skipped(session_id, trigger, SKIP_INSUFFICIENT_LLM_TURNS);
             return Err(RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()));
         }
@@ -814,6 +824,10 @@ impl ContextRecapApi for ContextRecap {
 
 /// LLM 轮次计数（AR-RECAP-01）：按 `message.id`（API response ID）去重、排除 `is_api_error`，
 /// 只算 assistant 消息。
+///
+/// 一次模型回复会按内容块拆成多条 assistant 消息（思考、正文、每个工具调用各一条），它们
+/// 共用同一个回复 ID，因此只算一轮；工具结果另写成 role 为 tool 的消息，不计入。会话里的
+/// 消息条数明显多于轮次是正常现象。
 ///
 /// 空 `id` 的 assistant 消息会各自去重为同一轮——正常写入路径不会出现这种消息，与源码
 /// `countLlmTurns` 的口径一致。
