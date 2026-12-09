@@ -176,9 +176,11 @@ impl ClientHandler for ClientEvents {
         let Some((message, id, mode)) = request else {
             return Ok(ElicitResult::new(ElicitationAction::Decline));
         };
+        // 先经过 mcp.elicitation，没有 Hook 作出决定时才交给用户；用户的答复再经过
+        // mcp.elicitation_result。
         let reply = self
             .elicitations
-            .wait(
+            .request(
                 &self.server,
                 &message,
                 id.as_deref(),

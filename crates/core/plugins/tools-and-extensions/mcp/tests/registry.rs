@@ -12,10 +12,10 @@ use codeagent_plugin_tool_runtime::{
 };
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{PreparedPlugin, Runtime, ServiceVisibility};
-use core_contracts::{AgentId, SessionId};
+use core_contracts::{AgentId, CancellationToken, SessionId};
 use mcp_contracts::{
     ElicitationAction, McpAddRequest, McpAddSource, McpError, McpScope, McpServerState, McpService,
-    McpTransportConfig,
+    McpToolHookError, McpToolHookExecutorService, McpToolHookRequest, McpTransportConfig,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -38,6 +38,8 @@ struct Harness {
     authority: ToolAuthority,
     tools: Arc<ToolRuntimeService>,
     mcp: Arc<McpService>,
+    /// mcp_tool 型 Hook 的执行入口。
+    hooks: Arc<McpToolHookExecutorService>,
     fiber: cordis_plugin_sdk::FiberHandle,
 }
 
@@ -123,6 +125,11 @@ async fn mount(servers: Value) -> Harness {
         .get::<McpService>(ServiceVisibility::Published)
         .unwrap()
         .expect("the MCP service is published");
+    let hooks = context
+        .reflect()
+        .get::<McpToolHookExecutorService>(ServiceVisibility::Published)
+        .unwrap()
+        .expect("the MCP hook executor is published");
 
     let harness = Harness {
         runtime,
@@ -131,6 +138,7 @@ async fn mount(servers: Value) -> Harness {
         authority,
         tools,
         mcp,
+        hooks,
         fiber,
     };
     // 启动时的连接在后台进行；等到 `test` 离开“未连接”为止。
@@ -670,4 +678,166 @@ async fn retiring_the_plugin_withdraws_the_service_and_the_tools() {
         names = visible_tools(&harness);
         names.retain(|name| name.starts_with("mcp__"));
     }
+}
+
+// ---- `mcp_tool` 型 Hook 的执行入口 ----
+
+/// `mcp_tool` 型 Hook 发起的一次调用：调用方是一个普通的会话，截止时间在半分钟后。
+fn hook_request(
+    harness: &Harness,
+    server: &str,
+    tool: &str,
+    arguments: Value,
+) -> McpToolHookRequest {
+    let caller = harness
+        .authority
+        .caller(
+            AgentId::new("hook"),
+            SessionId::new("hook-session"),
+            Vec::new(),
+        )
+        .unwrap();
+    McpToolHookRequest {
+        caller,
+        session_id: SessionId::new("hook-session"),
+        server: server.to_owned(),
+        tool: tool.to_owned(),
+        arguments,
+        event_input: json!({ "hook_event_name": "Elicitation" }),
+        deadline: Instant::now() + Duration::from_secs(30),
+        cancellation: CancellationToken::new(),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hook_call_runs_on_the_existing_connection() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+
+    let output = harness
+        .hooks
+        .0
+        .execute(hook_request(
+            &harness,
+            "test",
+            "echo",
+            json!({ "text": "hello" }),
+        ))
+        .await
+        .unwrap();
+    assert!(!output.is_error);
+    // 内容是服务器给出的原始内容块。
+    assert_eq!(
+        output.content,
+        json!([{ "type": "text", "text": "echo: hello" }])
+    );
+    assert!(output.structured.is_none());
+    // 调用没有新建连接：服务器仍然只有启动时建立的那一条。
+    assert_eq!(harness.mcp.connected_servers().len(), 1);
+
+    // 服务器报告的错误作为结果返回，与模型的工具调用一致。
+    let output = harness
+        .hooks
+        .0
+        .execute(hook_request(&harness, "test", "fail", json!({})))
+        .await
+        .unwrap();
+    assert!(output.is_error);
+    assert_eq!(output.content[0]["text"], "the tool refuses to run");
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hook_call_to_an_unconnected_server_fails_without_waiting() {
+    let harness = mount(json!({})).await;
+
+    let started = Instant::now();
+    let error = harness
+        .hooks
+        .0
+        .execute(hook_request(&harness, "test", "echo", json!({})))
+        .await
+        .expect_err("the server is not configured");
+    assert!(
+        matches!(&error, McpToolHookError::ServerNotConnected(name) if name == "test"),
+        "{error:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "the call must not wait for a connection"
+    );
+    assert!(
+        harness.mcp.connected_servers().is_empty(),
+        "no connection is started implicitly"
+    );
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hook_call_reports_a_disabled_or_missing_tool() {
+    let mut config = stdio_server::server_config();
+    config["tools"] = json!([{ "name": "fail", "enabled": false }]);
+    let harness = mount(json!({ "test": config })).await;
+
+    // 配置里禁用的工具：有明确的拒绝原因。
+    let error = harness
+        .hooks
+        .0
+        .execute(hook_request(&harness, "test", "fail", json!({})))
+        .await
+        .expect_err("the tool is disabled");
+    assert!(
+        matches!(&error, McpToolHookError::Denied(server, tool) if server == "test" && tool == "fail"),
+        "{error:?}"
+    );
+
+    // 服务器不提供的工具。
+    let error = harness
+        .hooks
+        .0
+        .execute(hook_request(&harness, "test", "missing", json!({})))
+        .await
+        .expect_err("the tool is not offered");
+    assert!(
+        matches!(&error, McpToolHookError::ToolNotFound(server, tool) if server == "test" && tool == "missing"),
+        "{error:?}"
+    );
+
+    harness.fiber.dispose().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hook_call_honours_the_deadline_and_the_cancellation() {
+    let harness = mount(json!({ "test": stdio_server::server_config() })).await;
+
+    // 截止时间已经过去：不发出调用，立即以超时结束。
+    let mut request = hook_request(&harness, "test", "echo", json!({ "text": "sleep:600" }));
+    request.deadline = Instant::now() - Duration::from_secs(1);
+    let started = Instant::now();
+    let error = harness
+        .hooks
+        .0
+        .execute(request)
+        .await
+        .expect_err("the deadline has passed");
+    assert!(matches!(error, McpToolHookError::Timeout), "{error:?}");
+    assert!(started.elapsed() < Duration::from_secs(1));
+
+    // 调用进行中被取消。
+    let request = hook_request(&harness, "test", "echo", json!({ "text": "sleep:600" }));
+    request.cancellation.cancel();
+    let started = Instant::now();
+    let error = harness
+        .hooks
+        .0
+        .execute(request)
+        .await
+        .expect_err("the call was cancelled");
+    assert!(matches!(error, McpToolHookError::Cancelled), "{error:?}");
+    assert!(started.elapsed() < Duration::from_millis(500));
+
+    // 测试用的服务器逐个处理请求，等它做完被取消的那一次再结束。
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    harness.fiber.dispose().await.unwrap();
 }

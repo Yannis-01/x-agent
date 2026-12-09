@@ -4063,10 +4063,12 @@ name = "mcp-contracts"
 version = "0.1.0"
 dependencies = [
  "cordis-rs",
+ "core-contracts",
  "serde",
  "serde_json",
  "thiserror",
  "tokio",
+ "tool-execution-contracts",
 ]
 
 [[package]]

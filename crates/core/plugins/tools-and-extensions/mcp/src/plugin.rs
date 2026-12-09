@@ -9,7 +9,7 @@ use configuration_and_feature_flags_contracts::services::{
     ConfigSchemaRegistry, SettingsProvider, SettingsWriter,
 };
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceLookupError};
-use mcp_contracts::McpService;
+use mcp_contracts::{McpService, McpToolHookExecutorService};
 use std::{convert::Infallible, io, path::Path, sync::Arc};
 use tool_execution_contracts::ToolRuntimeService;
 
@@ -53,24 +53,37 @@ impl Plugin for McpPlugin {
             store = store.with_state_file(state_file);
         }
         let store = Arc::new(store);
-        let (service, run) = registry::launch(registry::RegistryOptions {
+        let (registry, run) = registry::launch(registry::RegistryOptions {
             store,
             runtime,
             scope: config.tool_scope.clone(),
             directory: Arc::clone(&config.directory),
             launcher: Arc::clone(&config.launcher),
+            // 事件上下文在激活之后仍然可以用来发起事件和 waterfall。
+            hooks: context.context().clone(),
         });
+        let service = registry.service();
         if let Err(error) = context.spawn_task(run) {
             // 框架不会显示插件返回的错误，这里先记录下来再返回。
             tracing::error!(?error, "the MCP registry task cannot be started");
             return Err(io::Error::other("the MCP registry task cannot be started"));
         }
+        context.provide(Arc::new(service)).map_err(|error| {
+            tracing::error!(%error, "the MCP service cannot be published");
+            io::Error::other("the MCP service cannot be published")
+        })?;
+        // mcp_tool 型 Hook 通过这个服务在已有的连接上调用工具。
         context
-            .provide(Arc::new(service))
+            .provide(Arc::new(McpToolHookExecutorService(
+                registry.hook_executor(),
+            )))
             .map(|_| ())
             .map_err(|error| {
-                tracing::error!(%error, "the MCP service cannot be published");
-                io::Error::other("the MCP service cannot be published")
+                tracing::error!(
+                    %error,
+                    "the MCP hook executor cannot be published"
+                );
+                io::Error::other("the MCP hook executor cannot be published")
             })
     }
 }

@@ -9,14 +9,16 @@
 use crate::config;
 use crate::connection::{self, ConnectFailure, Link, Linked};
 use crate::decision::{self, Verdict};
-use crate::elicitation::ElicitationRegistry;
+use crate::elicitation::{ElicitationRegistry, InFlightSessions};
 use crate::store::{ConfigStore, ListKey, WritableScope};
 use crate::tools::{self, ToolSet};
+use cordis_plugin_sdk::Context;
 use mcp_contracts::{
     ElicitationAction, McpAddOutcome, McpAddRequest, McpAddSource, McpBackend, McpContent,
     McpElicitation, McpError, McpFuture, McpRemovedServer, McpScope, McpServerEntry,
-    McpServerState, McpServerStatus, McpServerSummary, McpService, McpStdioLauncher, McpToolInfo,
-    McpToolResult,
+    McpServerState, McpServerStatus, McpServerSummary, McpService, McpStdioLauncher,
+    McpToolHookError, McpToolHookExecutor, McpToolHookFuture, McpToolHookOutput,
+    McpToolHookRequest, McpToolInfo, McpToolResult,
 };
 use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock, ResourceContents};
 use rmcp::service::ServiceError;
@@ -24,7 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, oneshot};
 use tool_execution_contracts::{ScopeKey, ToolRuntimeService};
 
@@ -72,6 +74,13 @@ enum Command {
         tool: String,
         reply: Reply<Arc<Connected>>,
     },
+    /// `mcp_tool` 型 Hook 发起的调用。与 [`Command::CallTool`] 的区别在于失败的原因
+    /// 区分得更好，见 [`McpToolHookError`]。
+    HookCall {
+        server: String,
+        tool: String,
+        reply: Reply<Result<Arc<Connected>, McpToolHookError>>,
+    },
     Elicitations(Reply<Vec<McpElicitation>>),
 }
 
@@ -99,9 +108,10 @@ impl Connected {
         runtime: Arc<ToolRuntimeService>,
         scope: &ScopeKey,
         service: McpService,
+        sessions: Arc<InFlightSessions>,
     ) -> Result<Arc<Self>, String> {
         let tools = linked.tools.clone();
-        let tool_set = tools::register(runtime, scope, &entry.name, &tools, service)
+        let tool_set = tools::register(runtime, scope, &entry.name, &tools, service, sessions)
             .map_err(|error| format!("the tools cannot be registered: {error}"))?;
         Ok(Arc::new(Self {
             entry,
@@ -156,6 +166,8 @@ pub(crate) struct RegistryOptions {
     pub directory: Arc<Path>,
     /// 启动 stdio 服务器的端口，由宿主提供。
     pub launcher: Arc<dyn McpStdioLauncher>,
+    /// 发起 `mcp.elicitation` 和 `mcp.elicitation_result` 两个挂点时使用的上下文。
+    pub hooks: Context,
 }
 
 /// 进程内的入口。请求经消息交给登记任务。
@@ -174,19 +186,23 @@ struct Actor {
     launcher: Arc<dyn McpStdioLauncher>,
     events: mpsc::UnboundedSender<ServerEvent>,
     elicitations: Arc<ElicitationRegistry>,
+    /// 各台服务器上正在执行的工具调用所属的会话。
+    sessions: Arc<InFlightSessions>,
     service: McpService,
     slots: BTreeMap<String, Slot>,
     generation: u64,
     overview: Arc<std::sync::RwLock<BTreeMap<String, usize>>>,
 }
 
-/// 启动登记表，返回对外服务和登记任务的将来。
+/// 启动登记表，返回登记表的入口和登记任务的将来。入口同时实现了
+/// [`McpBackend`] 和 [`McpToolHookExecutor`]，调用方按需要把它发布成相应的服务。
 pub(crate) fn launch(
     options: RegistryOptions,
-) -> (McpService, impl Future<Output = ()> + Send + 'static) {
+) -> (Arc<Registry>, impl Future<Output = ()> + Send + 'static) {
     let (tx, commands) = mpsc::channel::<Command>(64);
     let (events, notifications) = mpsc::unbounded_channel::<ServerEvent>();
-    let elicitations = ElicitationRegistry::new();
+    let sessions: Arc<InFlightSessions> = Arc::default();
+    let elicitations = ElicitationRegistry::new(options.hooks, Arc::clone(&sessions));
     let overview = Arc::new(std::sync::RwLock::new(BTreeMap::new()));
     let registry = Arc::new(Registry {
         tx,
@@ -202,12 +218,26 @@ pub(crate) fn launch(
         launcher: options.launcher,
         events,
         elicitations,
+        sessions,
         service: service.clone(),
         slots: BTreeMap::new(),
         generation: 0,
         overview,
     };
-    (service, actor.run(commands, notifications))
+    (registry, actor.run(commands, notifications))
+}
+
+impl Registry {
+    /// 登记表作为 MCP 服务的入口。
+    pub(crate) fn service(self: &Arc<Self>) -> McpService {
+        McpService::from_arc(Arc::clone(self) as Arc<dyn McpBackend>)
+    }
+
+    /// 登记表作为 `mcp_tool` 型 Hook 的执行入口。
+    pub(crate) fn hook_executor(self: &Arc<Self>) -> Arc<dyn McpToolHookExecutor> {
+        let registry: Arc<Registry> = Arc::clone(self);
+        registry
+    }
 }
 
 impl Actor {
@@ -327,6 +357,31 @@ impl Actor {
                 };
                 deliver(reply, result);
             }
+            Command::HookCall {
+                server,
+                tool,
+                reply,
+            } => {
+                // 已连接的服务器在连接之前已经通过策略、项目审批和启停列表，所以
+                // 这里只需要区分三种情况：没有连接、工具被配置禁用、服务器不提供。
+                let result = match self.slots.get(&server) {
+                    Some(Slot::Connected(connected)) => {
+                        if connected
+                            .entry
+                            .tool_override(&tool)
+                            .is_some_and(|item| !item.enabled)
+                        {
+                            Err(McpToolHookError::Denied(server.clone(), tool))
+                        } else if connected.has_tool(&tool) {
+                            Ok(Arc::clone(connected))
+                        } else {
+                            Err(McpToolHookError::ToolNotFound(server.clone(), tool))
+                        }
+                    }
+                    _ => Err(McpToolHookError::ServerNotConnected(server.clone())),
+                };
+                deliver(reply, Ok(result));
+            }
             Command::Elicitations(reply) => deliver(reply, Ok(self.elicitations.list())),
         }
     }
@@ -414,6 +469,7 @@ impl Actor {
                     &server,
                     &tools,
                     self.service.clone(),
+                    Arc::clone(&self.sessions),
                 );
                 match registered {
                     Ok(tool_set) => {
@@ -598,17 +654,16 @@ impl Actor {
         let scope = self.scope.clone();
         let service = self.service.clone();
         let events = self.events.clone();
+        let sessions = Arc::clone(&self.sessions);
         tokio::spawn(async move {
-            let result =
-                match connection::connect(&entry, &link).await {
-                    Ok(linked) => Connected::link(linked, entry, runtime, &scope, service).map_err(
-                        |message| ConnectFailure {
-                            message,
-                            stderr_tail: String::new(),
-                        },
-                    ),
-                    Err(failure) => Err(failure),
-                };
+            let result = match connection::connect(&entry, &link).await {
+                Ok(linked) => Connected::link(linked, entry, runtime, &scope, service, sessions)
+                    .map_err(|message| ConnectFailure {
+                        message,
+                        stderr_tail: String::new(),
+                    }),
+                Err(failure) => Err(failure),
+            };
             if events
                 .send(ServerEvent::Established {
                     server: name,
@@ -895,35 +950,9 @@ impl McpBackend for Registry {
                     reply,
                 })
                 .await?;
-            let Some(arguments) = arguments.as_object().cloned() else {
-                return Err(McpError::Invalid(
-                    "tool arguments must be an object".to_owned(),
-                ));
-            };
-            let params = {
-                let mut params = CallToolRequestParams::default();
-                params.name = tool.clone().into();
-                params.arguments = Some(arguments);
-                params
-            };
-            let limit = Duration::from_millis(
-                connected
-                    .entry
-                    .call_timeout_ms
-                    .unwrap_or(DEFAULT_CALL_TIMEOUT_MS),
-            );
-            let outcome =
-                tokio::time::timeout(limit, connected.linked.connection.peer.call_tool(params))
-                    .await;
-            match outcome {
-                Err(_elapsed) => Err(McpError::Timeout),
-                Ok(Err(error)) => Err(McpError::ToolCall {
-                    server,
-                    tool,
-                    message: describe(error),
-                }),
-                Ok(Ok(result)) => Ok(convert(result)),
-            }
+            // 配置里的 `timeout` 是单次工具调用的上限。
+            let limit = call_limit(&connected, None);
+            call_connected(connected, &tool, arguments, limit).await
         })
     }
 
@@ -961,6 +990,89 @@ impl Registry {
 }
 
 /// 把 `rmcp` 的结果转成契约里的类型。
+impl McpToolHookExecutor for Registry {
+    fn execute<'a>(
+        &'a self,
+        request: McpToolHookRequest,
+    ) -> McpToolHookFuture<'a, Result<McpToolHookOutput, McpToolHookError>> {
+        Box::pin(async move {
+            // 只使用已有的连接：服务器没有连接时立即返回，不等待也不发起连接。
+            let connected = self
+                .request(|reply| Command::HookCall {
+                    server: request.server.clone(),
+                    tool: request.tool.clone(),
+                    reply,
+                })
+                .await
+                .map_err(|error| McpToolHookError::Execution(error.to_string()))??;
+            if request.cancellation.is_cancelled() {
+                return Err(McpToolHookError::Cancelled);
+            }
+            // 调用期间这台服务器发起的问询归属于调用方的会话。
+            let _session = self
+                .elicitations
+                .sessions()
+                .enter(&request.server, request.session_id.clone());
+            let limit = call_limit(&connected, Some(request.deadline));
+            let call = call_connected(connected, &request.tool, request.arguments, limit);
+            tokio::select! {
+                biased;
+                _ = request.cancellation.cancelled() => Err(McpToolHookError::Cancelled),
+                result = call => match result {
+                    Ok(result) => Ok(McpToolHookOutput {
+                        content: serde_json::to_value(&result.content)
+                            .unwrap_or(serde_json::Value::Null),
+                        structured: result.structured,
+                        is_error: result.is_error,
+                    }),
+                    Err(McpError::Timeout) => Err(McpToolHookError::Timeout),
+                    Err(error) => Err(McpToolHookError::Execution(error.to_string())),
+                },
+            }
+        })
+    }
+}
+
+/// 一次调用最晚结束的时间：服务器配置的单次调用时限，给出了 `until` 时不晚于它。
+fn call_limit(connected: &Connected, until: Option<Instant>) -> tokio::time::Instant {
+    let configured = Instant::now()
+        + Duration::from_millis(
+            connected
+                .entry
+                .call_timeout_ms
+                .unwrap_or(DEFAULT_CALL_TIMEOUT_MS),
+        );
+    tokio::time::Instant::from_std(until.map_or(configured, |until| until.min(configured)))
+}
+
+/// 在一条已经建立的连接上调用工具，超过 `limit` 时以超时结束。
+async fn call_connected(
+    connected: Arc<Connected>,
+    tool: &str,
+    arguments: serde_json::Value,
+    limit: tokio::time::Instant,
+) -> Result<McpToolResult, McpError> {
+    let Some(arguments) = arguments.as_object().cloned() else {
+        return Err(McpError::Invalid(
+            "tool arguments must be an object".to_owned(),
+        ));
+    };
+    let mut params = CallToolRequestParams::default();
+    params.name = tool.to_owned().into();
+    params.arguments = Some(arguments);
+    let outcome =
+        tokio::time::timeout_at(limit, connected.linked.connection.peer.call_tool(params)).await;
+    match outcome {
+        Err(_elapsed) => Err(McpError::Timeout),
+        Ok(Err(error)) => Err(McpError::ToolCall {
+            server: connected.entry.name.clone(),
+            tool: tool.to_owned(),
+            message: describe(error),
+        }),
+        Ok(Ok(result)) => Ok(convert(result)),
+    }
+}
+
 fn convert(result: CallToolResult) -> McpToolResult {
     let content = result
         .content
