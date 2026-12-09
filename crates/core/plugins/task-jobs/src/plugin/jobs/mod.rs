@@ -11,8 +11,7 @@ mod registry;
 
 pub use events::{
     TaskJobsPlugin, TaskJobsPluginConfig, TaskNotification, TaskNotificationProperties,
-    TaskProgress, TaskProgressProperties, TaskStarted, TaskStartedProperties, TaskSubagentIdle,
-    TaskSubagentIdleProperties,
+    TaskProgress, TaskProgressProperties, TaskStarted, TaskStartedProperties,
 };
 pub use record::TaskJobsService;
 pub use registry::TaskJobsRegistry;

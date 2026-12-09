@@ -7,7 +7,7 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
 };
 use task_jobs_contracts::{
-    JobEvent, JobEventType, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, OutputMode,
+    JobEvent, JobEventType, JobId, JobKind, JobLaunch, JobSpec, JobStatus, JobsError, OutputMode,
     ProcessRegistration, StopCause, StopResult, TaskJobs, Terminal, Termination,
 };
 
@@ -286,6 +286,20 @@ async fn start_is_rejected_after_shutdown() {
     let (_events, sink) = collector();
     let registry = TaskJobsRegistry::new(config(dir.path()), sink);
     registry.shutdown();
+    let error = registry
+        .start(spec("session-1", Termination::Unsupported), noop_launch())
+        .unwrap_err();
+    assert!(matches!(error, JobsError::Unavailable));
+    assert!(registry.list(&SessionId::new("session-1")).is_empty());
+}
+
+#[tokio::test]
+async fn start_is_rejected_when_the_capability_is_disabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_events, sink) = collector();
+    let mut config = config(dir.path());
+    config.enabled = false;
+    let registry = TaskJobsRegistry::new(config, sink);
     let error = registry
         .start(spec("session-1", Termination::Unsupported), noop_launch())
         .unwrap_err();

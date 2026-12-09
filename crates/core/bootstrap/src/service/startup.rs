@@ -1197,7 +1197,6 @@ fn permission_event_mappings(
 }
 
 /// 任务通知映射：`task.started` / `task.progress` / `task.notification` /
-/// `task.subagent_idle` 按会话路由。
 ///
 /// 任务状态只存在于进程内的注册表，事件直接来自后台任务插件，不经过会话存储；
 /// 这里只用会话目录决定通知范围。目录先查会话存储，再查仅在会话服务中登记的会话，
@@ -1206,9 +1205,7 @@ fn task_event_mappings(
     store: Arc<SqliteStore>,
     sessions: Arc<ServiceSessions>,
 ) -> Vec<ErasedMapping> {
-    use codeagent_plugin_task_jobs::plugin::jobs::{
-        TaskNotification, TaskProgress, TaskStarted, TaskSubagentIdle,
-    };
+    use codeagent_plugin_task_jobs::plugin::jobs::{TaskNotification, TaskProgress, TaskStarted};
     fn notification<E>(
         event_type: &'static str,
         store: &SqliteStore,
@@ -1287,22 +1284,7 @@ fn task_event_mappings(
         })
         .into()
     };
-    let idle = {
-        let store = store.clone();
-        let sessions = Arc::clone(&sessions);
-        EventMapping::<TaskSubagentIdle>::new("task_subagent_idle", None, move |properties| {
-            notification::<TaskSubagentIdle>(
-                "task.subagent_idle",
-                &store,
-                &sessions,
-                properties.session_id.clone(),
-                properties.parent_session_id.clone(),
-                serde_json::to_value(properties).ok()?,
-            )
-        })
-        .into()
-    };
-    vec![started, progress, completed, idle]
+    vec![started, progress, completed]
 }
 
 /// 问答通知映射：`question.asked` / `question.replied` / `question.rejected` 按

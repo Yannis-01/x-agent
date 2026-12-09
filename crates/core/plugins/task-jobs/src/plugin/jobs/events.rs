@@ -124,32 +124,6 @@ impl cordis_plugin_sdk::Event for TaskNotification {
     type Output = ();
 }
 
-/// `task.subagent_idle` 的属性。
-#[derive(Clone, Debug, Serialize)]
-pub struct TaskSubagentIdleProperties {
-    #[serde(rename = "sessionID")]
-    pub session_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_session_id: Option<String>,
-    pub running_subagents: f64,
-}
-
-impl TaskSubagentIdleProperties {
-    pub const EVENT_TYPE: &'static str = "task.subagent_idle";
-}
-
-/// `task.subagent_idle` 领域事件。
-#[derive(Clone, Debug)]
-pub struct TaskSubagentIdle {
-    pub properties: TaskSubagentIdleProperties,
-}
-
-impl cordis_plugin_sdk::Event for TaskSubagentIdle {
-    const NAME: &'static str = "task.subagent_idle";
-    type Args = TaskSubagentIdleProperties;
-    type Output = ();
-}
-
 /// 插件配置：注册表参数、输出根目录与事件出口。
 pub struct TaskJobsPluginConfig {
     /// 后台能力总开关。

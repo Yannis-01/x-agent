@@ -31,6 +31,7 @@ pub struct JobRecord {
     stop_cause: Mutex<Option<StopCause>>,
     pub(super) started_at: i64,
     pub(super) finished_at: AtomicI64,
+    /// 因可重试错误结算时记录的原因；其余终态为空。
     pub(super) summary: Mutex<Option<String>>,
     /// 结算提交后关闭，供阻塞读取与等待方释放。
     pub(super) done: Mutex<Option<oneshot::Sender<()>>>,
