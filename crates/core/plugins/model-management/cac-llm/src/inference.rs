@@ -186,7 +186,7 @@ impl<'a> ScopedModelRuntime<'a> {
 
 impl CatalogScope<'_> {
     /// 在可见目录中解析指定模型，或按 `context` 解析默认模型。
-    /// 仅提供模型 ID 时须唯一匹配一个接入。仅提供接入时须与默认模型的接入一致。
+    /// 仅提供模型 ID 时取按接入 ID 排序的首条可用路由。仅提供接入时须与默认模型的接入一致。
     async fn target(
         &self,
         target: Option<ModelTargetOptions>,
@@ -211,23 +211,29 @@ impl CatalogScope<'_> {
                     model_id,
                 });
             }
-            let providers = self.routes.map_or_else(
+            let mut providers = self.routes.map_or_else(
                 || self.catalog.providers(),
                 |scope| self.catalog.providers_for(scope),
             );
-            let mut matches = providers
+            providers.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+            return providers
                 .into_iter()
-                .filter(|provider| provider.models.contains(&model_id));
-            let Some(provider) = matches.next() else {
-                return Err(MODEL_UNAVAILABLE);
-            };
-            if matches.next().is_some() {
-                return Err(CoreError::InvalidConfig);
-            }
-            return Ok(ModelRef {
-                provider_id: provider.id,
-                model_id,
-            });
+                .filter(|provider| provider.models.contains(&model_id))
+                .find_map(|provider| {
+                    let model = ModelRef {
+                        provider_id: provider.id,
+                        model_id: model_id.clone(),
+                    };
+                    let available = self
+                        .routes
+                        .map_or_else(
+                            || self.catalog.resolve(&model),
+                            |scope| self.catalog.resolve_for(scope, &model),
+                        )
+                        .is_some();
+                    available.then_some(model)
+                })
+                .ok_or(MODEL_UNAVAILABLE);
         }
         let admission = self.routes.map_or(TurnAdmissionScope::Launcher, |scope| {
             TurnAdmissionScope::Owner(&scope.owner_id)

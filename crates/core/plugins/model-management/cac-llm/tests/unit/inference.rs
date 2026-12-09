@@ -173,6 +173,105 @@ fn configured_fixture(
 }
 
 #[tokio::test]
+async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes() {
+    let model_id = "org/model";
+    let first = ModelRef {
+        provider_id: "provider-a".into(),
+        model_id: model_id.into(),
+    };
+    let second = ModelRef {
+        provider_id: "provider-b".into(),
+        model_id: model_id.into(),
+    };
+    let first_sends = Arc::new(AtomicUsize::new(0));
+    let second_sends = Arc::new(AtomicUsize::new(0));
+    let adapter = |sends| -> Arc<dyn ModelAdapter> {
+        Arc::new(FakeModel {
+            sends,
+            capabilities: ModelCapabilities {
+                max_output_tokens: Some(32),
+                ..Default::default()
+            },
+            profile: None,
+        })
+    };
+    let provider = |model: &ModelRef| ModelProviderInfo {
+        id: model.provider_id.clone(),
+        name: model.provider_id.clone(),
+        models: vec![model.model_id.clone()],
+        default_model: model.model_id.clone(),
+    };
+    let catalog = crate::model_catalog(
+        second.clone(),
+        vec![provider(&second), provider(&first)],
+        BTreeMap::from([
+            (first.clone(), adapter(first_sends.clone())),
+            (second.clone(), adapter(second_sends.clone())),
+        ]),
+    );
+    let options = |route: Option<&str>, model_id: &str| {
+        Some(PrepareCallOptions {
+            target: Some(ModelTargetOptions {
+                route: route.map(str::to_owned),
+                model_id: Some(model_id.to_owned()),
+            }),
+            controls: None,
+        })
+    };
+    let global = runtime(&catalog);
+    let prepared = global
+        .prepare_call(options(None, model_id), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, first);
+    let chunks: Vec<_> = prepared.stream(call(1)).collect().await;
+    assert!(matches!(chunks.last(), Some(Chunk::Finish(Ok(_)))));
+    assert_eq!(first_sends.load(Ordering::Relaxed), 1);
+    assert_eq!(second_sends.load(Ordering::Relaxed), 0);
+
+    let explicit = global
+        .prepare_call(options(Some("provider-b"), model_id), None)
+        .await
+        .unwrap();
+    assert_eq!(explicit.model_info.model, second);
+    assert!(matches!(
+        global
+            .prepare_call(options(Some("unknown"), model_id), None)
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+    assert!(matches!(
+        global
+            .prepare_call(options(None, "missing-model"), None)
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+
+    let scope = ModelRouteScope::new("owner", Some("project".into()));
+    let _scope = catalog
+        .register_scoped_adapters(&scope, Vec::new(), vec![first.provider_id])
+        .unwrap();
+    let scoped = ScopedModelRuntime::for_catalog(
+        &catalog,
+        None,
+        Some(&scope),
+        global.context.clone(),
+        CODECS,
+    );
+    let prepared = scoped
+        .prepare_call(options(None, model_id), None)
+        .await
+        .unwrap();
+    assert_eq!(prepared.model_info.model, second);
+    assert!(matches!(
+        scoped
+            .prepare_call(options(Some("provider-a"), model_id), None)
+            .await,
+        Err(MODEL_UNAVAILABLE)
+    ));
+}
+
+#[tokio::test]
 async fn missing_codec_fails_preparation_and_prepare_signal_cancels_unsent_call() {
     let (catalog, model, sends) =
         fixture_with_profile(vec![Modality::Text], Some("missing-fixture-codec"));
