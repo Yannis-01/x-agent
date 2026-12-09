@@ -23,8 +23,10 @@ use crate::codeagent::session_meta_tag::SessionMetaTag;
 /// `session-meta-tag` 插件的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SessionMetaTagPluginError {
+    /// 保留字门控的订阅未能登记。
     #[error("session-meta-tag resource registration failed")]
     Resource(#[from] ResourceError),
+    /// 必需的会话元数据服务在装配期间不可解析。
     #[error("session-meta-tag dependency unavailable")]
     Dependency(#[from] ServiceLookupError),
 }
