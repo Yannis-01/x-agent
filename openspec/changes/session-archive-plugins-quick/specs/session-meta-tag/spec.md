@@ -62,7 +62,7 @@
 
 ### Requirement: session.update dispatches tag and time.archived
 
-`session.update` SHALL 把 `tag` 交给 `session-meta-tag`（显式 `null` 表示移除），把 `time` 交给 `session-archive`（`archived` 有值即归档，否则取消归档），提交顺序为权限模式、标题、标签、归档；响应 SHALL 带写入后的实际值。标签服务或归档服务缺席时 SHALL 返回 500；`Rejected` 与 `NotActive` SHALL 映射为 400。
+`session.update` SHALL 把 `tag` 交给 `session-meta-tag`（显式 `null` 表示移除），把 `time` 交给 `session-archive`（`archived` 有值即归档，缺省即取消归档），提交顺序为权限模式、标题、标签、归档；响应 SHALL 带写入后的实际值。标签服务或归档服务缺席时 SHALL 返回 500；`Rejected` 与 `NotActive` SHALL 映射为 400。wire 契约不接受显式的 `archived: null`，带它的请求在解析阶段即被拒绝。
 
 #### Scenario: Tag is written
 - **WHEN** 请求体为 `{"tag":"foo"}`
@@ -73,8 +73,12 @@
 - **THEN** 响应 200，标签服务收到 `None`
 
 #### Scenario: Archive and unarchive
-- **WHEN** 请求体依次为 `{"time":{"archived":1}}`、`{"time":{"archived":null}}`、`{"time":{}}`
-- **THEN** 归档服务依次收到 `archived = true`、`false`、`false`
+- **WHEN** 请求体依次为 `{"time":{"archived":1}}`、`{"time":{}}`
+- **THEN** 归档服务依次收到 `archived = true`、`false`
+
+#### Scenario: Explicit null archive time is rejected by the contract
+- **WHEN** 请求体为 `{"time":{"archived":null}}`
+- **THEN** 响应 400，归档服务没有收到调用
 
 #### Scenario: Service is unavailable
 - **WHEN** 请求体带 `tag` 或 `time`，而对应服务没有挂载

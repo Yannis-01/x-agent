@@ -162,13 +162,19 @@ pub(super) fn session_error(error: SessionError) -> ApiError {
 
 pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
     let time = &item.info.time;
-    // 契约的 time 只有 created/updated/compacting/archived，且都是数字；内部 archived 是时间
-    // 字符串，类型对不上，不输出。
     let mut time_json = serde_json::json!({
         "created": time.created.map(|millis| millis as f64).unwrap_or_default(),
     });
     if let Some(updated) = time.updated {
         time_json["updated"] = serde_json::json!(updated as f64);
+    }
+    // 归档时间是转录的修改时间（epoch 毫秒）；未归档或无法解析时省略，不输出 null。
+    if let Some(archived) = time
+        .archived
+        .as_deref()
+        .and_then(|millis| millis.parse::<f64>().ok())
+    {
+        time_json["archived"] = serde_json::json!(archived);
     }
     let mut value = serde_json::json!({
         "id": item.info.id.to_string(),

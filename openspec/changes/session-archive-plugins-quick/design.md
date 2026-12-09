@@ -72,7 +72,7 @@ routed_skills: []
 `session-controller` 的 `update` 在写入前解析全部服务，提交顺序为 `permission_mode` → `title` → `tag` → `time.archived`：
 
 - `tag` 为 `Some(Some(值))` 时调用 `set_tag(id, Some(值))`，为 `Some(None)`（显式 `null`）时调用 `set_tag(id, None)` 移除标签；未携带时不处理。
-- `time` 存在时交给归档通道：`archived` 有值即归档，为 `null` 或缺省即取消归档。
+- `time` 存在时交给归档通道：`archived` 有值即归档，缺省即取消归档（`{"time":{}}`）。显式 `archived: null` 到不了分发：wire 契约用 `present` 解析这个字段，显式 `null` 在解析请求体时就被拒绝（400）。
 - 标签服务或归档服务缺席时返回 500 `tag service is unavailable` / `archive service is unavailable`；`Rejected` 映射 400 并带原因，`NotActive` 映射 400 `session is not active`，`InvalidSessionId` 映射 400，`NotFound` 映射 404，其余 500。
 - `metadata` 与 `permission` 仍按 `session update field is not supported` 拒绝。
 
@@ -160,7 +160,7 @@ routed_skills: []
 | T14 | `session.update` 的 `tag` | 请求体 `{"tag":"foo"}`、`{"tag":null}`，标签服务为记录调用的假件 | 状态 200；假件依次收到 `Some("foo")`、`None` |
 | T15 | `session.update` 的标签错误 | 假件返回 `Rejected{reason}`、`NotActive` | 状态 400，`message` 为原因文本、`session is not active` |
 | T16 | `session.update` 服务缺席 | 请求体 `{"tag":"foo"}`、`{"time":{"archived":1}}`，不挂载对应服务 | 状态 500 |
-| T17 | `session.update` 的 `time.archived` | `{"time":{"archived":1}}`、`{"time":{"archived":null}}`、`{"time":{}}`，归档服务为假件 | 状态 200；假件依次收到 `archived = true`、`false`、`false` |
+| T17 | `session.update` 的 `time.archived` | `{"time":{"archived":1}}`、`{"time":{}}`、`{"time":{"archived":null}}`，归档服务为假件 | 前两者状态 200，假件依次收到 `archived = true`、`false`；第三者被契约解析器拒绝，状态 400，假件没有收到第三次调用 |
 | T18 | 黑盒：标签 | `PATCH {"tag":"feat"}` → `GET`；`PATCH {"tag":"archived"}` | 200 且 `tag == "feat"`；400 |
 | T19 | 黑盒：归档 | `PATCH {"time":{"archived":1}}` → 列表（缺省与 `includeArchived=true`）→ `GET` → `PATCH {"time":{"archived":null}}` → 列表 | 200；缺省列表不含，`includeArchived` 含；`time.archived` 为数字；200 后列表重新含该会话 |
 | T20 | 黑盒：状态栏与删除 | `POST /api/v2/session/{id}/statusline`，请求体 `{}`；`DELETE` → `GET` | 200 且 `succeeded == false`；200 `true` 后 `GET` 为 404 |
