@@ -3,15 +3,13 @@
 //! 并发布 `CompactAutoService`。
 //!
 //! 触发方不持有任何实现方：达到阈值后只调 compact 的 `request_compaction(trigger=Auto)`。
-// 临时：执行域目前发出的仍是契约仓 !48 标记弃用的 LoopLifecycleWaterfall；cordis 按类型
-// 分发，订阅端必须引用同一个类型才能收到。执行域迁到 events 模块后，这里只需改导入路径。
-#![allow(deprecated)]
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall,
+    LoopLifecycleHook, LoopLifecycleStage,
 };
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::context::service::ContextQueryResultEvent;

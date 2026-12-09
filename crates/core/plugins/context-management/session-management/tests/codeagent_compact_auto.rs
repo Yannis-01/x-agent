@@ -1,8 +1,5 @@
 //! compact-auto 的 Cordis 适配：agent loop 在轮次开始的生命周期 waterfall 上等待阈值触发、
 //! 余量告警与压缩完成的事件驱动测试。
-// 临时：契约仓 !48 已将 Loop* 事件标记弃用、改由 events 模块承载，
-// 这里沿用旧类型待 agent-runtime 事件迁移统一替换。
-#![allow(deprecated)]
 
 mod support;
 
@@ -12,9 +9,11 @@ use std::time::Duration;
 
 use agent_runtime_contracts::execution_and_scheduling::LoopPayload;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    self as ev, EventEnvelope, LoopLifecycleWaterfall, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopLifecycleHook, LoopLifecycleStage, LoopLifecycleWaterfall, LoopStage, LoopStageEvent,
-    LoopStageNotification,
+    LoopLifecycleHook, LoopLifecycleStage, LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
@@ -42,6 +41,7 @@ use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactService, CompactionDeltaEvent, CompactionEndedEvent,
     CompactionStartedEvent,
 };
+use cordis_plugin_sdk::Event;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
 use core_contracts::{ModelRef, SessionId, TurnId};
@@ -628,6 +628,26 @@ async fn before_turn_start_requests_compaction() {
     );
 }
 
+/// 构造一条轮次开始通知；外层与 agent-runtime 发布的一致，业务载荷在 `properties` 里。
+fn turn_start_event(
+    session_id: SessionId,
+    turn_id: TurnId,
+) -> EventEnvelope<LoopStageNotification> {
+    EventEnvelope::new(
+        "evt_compact_auto_test",
+        LoopStageEvent::NAME,
+        "2026-12-08T00:00:00.000Z",
+        LoopStageNotification {
+            session_id: session_id.clone(),
+            run_id: RunId::new("r"),
+            turn_id: Some(turn_id),
+            stage: LoopStage::TurnStart,
+        },
+    )
+    .with_source(ev::SOURCE)
+    .with_session_id(session_id.to_string())
+}
+
 /// 轮次开始的通知只是观测事件：自动压缩只挂在 agent loop 等待的生命周期上。通知不等待
 /// 订阅方，在它上面触发会让压缩发生在请求装配之后，或者在同一次轮次开始里执行两遍。
 #[tokio::test]
@@ -637,12 +657,7 @@ async fn loop_stage_turn_start_does_not_request_a_compaction() {
 
     harness
         .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(turn_start_event(session, TurnId::new("r/1")))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 

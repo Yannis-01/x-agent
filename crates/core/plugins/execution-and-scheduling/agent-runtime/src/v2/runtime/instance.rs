@@ -68,8 +68,6 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     pub state: Mutex<InstanceState<H>>,
     /// 状态机持久化状态的订阅通道；快照只在查询时组装，不由通道承载。
     pub state_updates: watch::Sender<AgentState>,
-    /// 事件 id 的实例内单调序号。
-    pub(super) event_seq: AtomicU64,
     /// 本地 `permission.asked` 序号：回复时用它判断计数查询期间是否又出现新请求。
     pub(super) permission_wait_epoch: AtomicU64,
     worker_wakeup: Arc<Notify>,
@@ -160,7 +158,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                     next_run_seq: 0,
                 }),
                 state_updates,
-                event_seq: AtomicU64::new(0),
                 permission_wait_epoch: AtomicU64::new(0),
                 worker_wakeup,
                 worker_task: AsyncMutex::new(Some(worker_task)),
@@ -168,9 +165,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             // 构造完成即发布 create 事件；此刻还没有订阅者，事件属通知性质。
             events::emit(
                 &instance.ctx,
-                &instance.event_seq,
                 &instance.agent_context.identity,
-                &[events::RuntimeEvent::Agent {
+                &[events::RuntimeEvent::Lifecycle {
                     event: created.event,
                     agent_state: created_state,
                     run_id: None,
@@ -218,7 +214,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         }
         events::emit(
             &self.ctx,
-            &self.event_seq,
             &self.agent_context.identity,
             &runtime_events,
         );
@@ -228,7 +223,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let runtime_events = events::project_settlement(settlement);
         events::emit(
             &self.ctx,
-            &self.event_seq,
             &self.agent_context.identity,
             &runtime_events,
         );
@@ -333,7 +327,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
             );
@@ -450,7 +443,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
             );
@@ -568,7 +560,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
             );
@@ -625,7 +616,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
-                &self.event_seq,
                 &self.agent_context.identity,
                 &events::project_status_change(&change),
             );
@@ -666,7 +656,6 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             if let Some(change) = change {
                 events::emit(
                     &self.ctx,
-                    &self.event_seq,
                     &self.agent_context.identity,
                     &events::project_status_change(&change),
                 );

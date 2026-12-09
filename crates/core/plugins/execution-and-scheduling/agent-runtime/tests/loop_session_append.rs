@@ -4,14 +4,13 @@
 mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LlmBlockReceivedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
-use agent_runtime_events::MessagePartUpdatedEvent;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
-use core_wire::events::message::Part;
 use futures_util::StreamExt;
 use loop_services::{
     RecordingSessions, TestContext, TestModel, final_answer_model, loop_context, prepared,
@@ -83,23 +82,14 @@ fn reasoning_and_text_model() -> impl LlmRuntimeApi + 'static {
     })
 }
 
-/// 订阅内容块快照事件，按发出顺序记下每个事件所属的消息 ID。
+/// 订阅内容块事件，按发出顺序记下每个事件所属的消息 ID。
 fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let message_ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let recorded = message_ids.clone();
-    ctx.on::<MessagePartUpdatedEvent>(Listener::sync(
-        move |_, event: core_wire::events::message::EventMessagePartUpdated| {
-            let part = &event.properties.part;
-            let message_id = match part {
-                Part::TextPart(part) => part.message_id.clone(),
-                Part::ReasoningPart(part) => part.message_id.clone(),
-                Part::ToolPart(part) => part.message_id.clone(),
-                _ => String::new(),
-            };
-            recorded.lock().unwrap().push(message_id);
-            Ok(())
-        },
-    ))
+    ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, event| {
+        recorded.lock().unwrap().push(event.properties.block.message_id);
+        Ok(())
+    }))
     .unwrap();
     message_ids
 }
@@ -264,7 +254,7 @@ async fn without_a_session_service_tool_results_are_not_written() {
     assert_eq!(report.usage.tool_calls, 1);
 }
 
-/// 一次模型回复里每个内容块的完成快照事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
+/// 一次模型回复里每个内容块事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
 #[tokio::test]
 async fn every_completed_block_of_a_reply_carries_the_message_id_of_the_model_reply() {
     let (plugin_ctx, _sessions) = loop_with_sessions(reasoning_and_text_model()).await;

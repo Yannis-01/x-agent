@@ -37,7 +37,6 @@ members = [
     "crates/core/contracts/core-openapi",
     "crates/core/contracts/core-runtime-services",
     "crates/core/contracts/context-management-contracts",
-    "crates/core/contracts/agent-runtime-events",
     "crates/core/plugins/task-jobs",
     "crates/core/plugins/agent-permissions-and-security/authorization-and-approval",
     "crates/core/plugins/agent-permissions-and-security/security-checks",
@@ -103,7 +102,6 @@ core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
 permission-contracts = { path = "crates/core/contracts/permission-contracts" }
-agent-runtime-events = { path = "crates/core/contracts/agent-runtime-events" }
 agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

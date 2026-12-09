@@ -1,5 +1,5 @@
 //! `context-prompt` 的 Cordis 适配入口：在当前运行代次发布 `ContextPromptService`，
-//! 并订阅 `session.start` 与 agent-runtime 的 `loop-stage`（`TurnStart`）生命周期事件。
+//! 并订阅 `session.start` 与 agent-runtime 的 `loop.stage`（`TurnStart`）生命周期事件。
 //!
 //! 服务类型由共享契约层 `core-services` 定义，本 crate 只负责生命周期：
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 注册监听、提供服务实例；
@@ -8,8 +8,11 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use context_management_contracts::context::service::ContextPromptService;
 use context_management_contracts::pending_deps::SessionStartEvent;
@@ -51,7 +54,7 @@ impl Plugin for ContextPromptPlugin {
         let prompt = ContextPrompt::new(context.clone());
 
         // 生命周期事件：`session.start` 初始化分段缓存会话作用域（agentloop 尚未发布，
-        // 测试直接 emit），`loop-stage` 的 `TurnStart` 推进轮次代次。
+        // 测试直接 emit），`loop.stage` 的 `TurnStart` 推进轮次代次。
         context.on(Listener::<SessionStartEvent>::observer({
             let prompt = prompt.clone();
             move |_, payload| {
@@ -62,7 +65,8 @@ impl Plugin for ContextPromptPlugin {
         .options(ListenerOptions::global()))?;
         context.on(Listener::<LoopStageEvent>::observer({
             let prompt = prompt.clone();
-            move |_, payload: LoopStageNotification| {
+            move |_, envelope: EventEnvelope<LoopStageNotification>| {
+                let payload = envelope.properties;
                 if payload.stage == LoopStage::TurnStart {
                     prompt.on_turn_start(&payload.session_id);
                 }

@@ -22,7 +22,6 @@ use crate::{
 };
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::*;
-use agent_runtime_events::*;
 use context_management_contracts::context::service::ContextService;
 pub use controller::AgentRuntimeController;
 use cordis_plugin_sdk::PluginRunContext;
