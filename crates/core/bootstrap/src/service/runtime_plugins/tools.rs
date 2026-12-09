@@ -18,6 +18,10 @@ use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
     ShellToolConfig, ToolShellConfig, ToolShellPlugin,
 };
+use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
+use codeagent_plugin_web_fetch_http::{
+    HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
+};
 use cordis_rs::{Plugin, Service};
 use core_contracts::PluginId;
 use shell_contracts::{ShellExecutorService, ShellKind};
@@ -203,6 +207,45 @@ pub(super) async fn mount(
         )
         .await?;
     }
+    // Web access: one provider-neutral seam, the anonymous HTTP fetch provider
+    // and the two model-facing tools. The limits are product policy owned by
+    // this composition root.
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.web.runtime",
+        WebRuntimePlugin,
+        (),
+    )
+    .await?;
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.web.fetch.http",
+        WebFetchHttpPlugin,
+        WebFetchHttpConfig {
+            limits: HttpFetchLimits {
+                max_response_bytes: 10 * 1024 * 1024,
+                max_body_chars: 512 * 1024,
+                timeout: Duration::from_secs(60),
+                max_redirects: 5,
+                user_agent: "codeagent/0.1",
+            },
+        },
+    )
+    .await?;
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.web",
+        ToolWebPlugin,
+        ToolWebConfig {
+            scope: scope.clone(),
+            fetch: registration("codeagent/tool/web-fetch"),
+            search: registration("codeagent/tool/web-search"),
+        },
+    )
+    .await?;
     // 目录提供方在具体工具之后挂载：它的清单查询在每次请求时发生，
     // 不缓存注册结果，但退役顺序与工具一致，先于运行时消失。
     mount_one(

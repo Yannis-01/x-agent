@@ -78,6 +78,20 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "tool_web",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-web",
+      "package": "codeagent-plugin-tool-web",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "web_fetch_http",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/web-fetch-http",
+      "package": "codeagent-plugin-web-fetch-http",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",

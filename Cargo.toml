@@ -33,6 +33,7 @@ members = [
     "crates/core/contracts/model-selection-contracts",
     "crates/core/contracts/subprocess-contracts",
     "crates/core/contracts/shell-contracts",
+    "crates/core/contracts/web-contracts",
     "crates/core/contracts/permission-contracts",
     "crates/core/contracts/core-plugin-catalog",
     "crates/core/contracts/core-openapi",
@@ -79,6 +80,8 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-fs",
     "crates/core/plugins/tools-and-extensions/tool-fs-search",
     "crates/core/plugins/tools-and-extensions/tool-shell",
+    "crates/core/plugins/tools-and-extensions/tool-web",
+    "crates/core/plugins/tools-and-extensions/web-fetch-http",
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/tool-task",
     "crates/core/plugins/tools-and-extensions/skill-management",
@@ -139,6 +142,7 @@ rmcp = { version = "3.12.1", default-features = false, features = [
 mcp-contracts = { path = "crates/core/contracts/mcp-contracts" }
 subprocess-contracts = { path = "crates/core/contracts/subprocess-contracts" }
 shell-contracts = { path = "crates/core/contracts/shell-contracts" }
+web-contracts = { path = "crates/core/contracts/web-contracts" }
 cordis-plugin-sdk = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }
 cordis-rs = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git", features = ["loader"] }
 cordis-loader = { git = "ssh://git@atomgit.com/rit-cac/CodeAgent-Cordis.git" }

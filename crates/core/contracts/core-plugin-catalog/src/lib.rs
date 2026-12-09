@@ -73,6 +73,20 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_web",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-web",
+        crate_name: Some("codeagent_plugin_tool_web"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "web_fetch_http",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/web-fetch-http",
+        crate_name: Some("codeagent_plugin_web_fetch_http"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-management",
