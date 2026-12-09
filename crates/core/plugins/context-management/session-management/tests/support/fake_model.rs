@@ -47,6 +47,8 @@ pub type ModelCallLog = Arc<Mutex<Vec<RecordedModelCall>>>;
 pub enum Reply {
     /// 立即回复一段文本。
     Text(&'static str),
+    /// 第一次调用回复第一段文本，之后的调用都回复第二段文本。
+    Then(&'static str, &'static str),
     /// 等待一段时间后再回复文本，用来观察调用方是否等待、是否取消。
     After(Duration, &'static str),
     /// 回复一个工具调用，而不是文本。
@@ -96,6 +98,14 @@ impl ModelAdapter for FakeModel {
         });
         match self.reply {
             Reply::Text(text) => finished(Ok(text_reply(ModelAction::Final(text.into())))),
+            Reply::Then(first, later) => {
+                let reply = if self.calls.lock().unwrap().len() == 1 {
+                    first
+                } else {
+                    later
+                };
+                finished(Ok(text_reply(ModelAction::Final(reply.into()))))
+            }
             Reply::After(delay, text) => Box::pin(stream::once(async move {
                 tokio::time::sleep(delay).await;
                 ModelChunk::Finish(Ok(text_reply(ModelAction::Final(text.into()))))
