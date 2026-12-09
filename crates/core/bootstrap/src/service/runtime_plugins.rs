@@ -50,7 +50,9 @@ use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBac
 use codeagent_plugin_session_management::plugin::codeagent::session::{
     SessionDirectoryLookup, SessionPlugin,
 };
-use codeagent_plugin_session_management::plugin::codeagent::session_archive::SessionArchivePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_archive::{
+    SessionArchiveConfig, SessionArchivePlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
@@ -551,7 +553,10 @@ pub(super) async fn mount_context(
     // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
     // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
     runtime
-        .mount_service::<_, SessionArchiveService>(SessionArchivePlugin, ())
+        .mount_service::<_, SessionArchiveService>(
+            SessionArchivePlugin,
+            SessionArchiveConfig::default(),
+        )
         .await?;
     // 导出插件把 v2 导出端点注册到当前运行代次：只经 transcript 读取，经会话与元数据服务解析
     // 输出目录与标题；它不发布服务，随插件代次注册和撤销。

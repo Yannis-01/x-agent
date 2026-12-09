@@ -1,6 +1,7 @@
-//! 通过真实回环 HTTP 核对会话标签、归档、状态栏与删除：`session.update` 的 `tag` 与 `time.archived`
-//! 经 session-controller 分发给标签与归档插件，会话列表默认过滤归档会话，`session.statusline`
-//! 只在 v2 提供且在未配置命令时报告失败，删除端点由归档插件提供。
+//! 通过真实回环 HTTP 核对会话标签、归档、状态栏与删除：`session.update` 的 `tag`、`title` 与
+//! `time.archived` 经 session-controller 分发给标签、标题与归档插件，会话列表默认过滤归档会话，
+//! `session.statusline` 只在 v2 提供且在未配置命令时报告失败，删除端点由会话插件提供。
+//! 服务重启后，上一个进程留下的会话（未在本进程打开）同样可以改名、打标签、归档与删除。
 
 use core_bootstrap::LocalService;
 use serde_json::{Value, json};
@@ -16,13 +17,16 @@ use tokio::{
 const AUTH: &str = "local-session-archive-test";
 const DEADLINE: Duration = Duration::from_secs(10_u64);
 const SESSION: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
+/// 留到服务重启之后再操作的会话。
+const KEPT: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f1";
 
 /// SDV for session tag, archive, statusline and delete over loopback HTTP.
 /// # Brief
 /// A session is tagged through `session.update` while reserved tags are 400, archiving hides it from
 /// the default list and stamps `time.archived`, `includeArchived=true` lists it, unarchiving brings it
 /// back, the v2 statusline endpoint reports `succeeded: false` because no command is configured, and
-/// `DELETE` removes the session.
+/// `DELETE` removes the session. After a restart, a session left by the previous process (never opened
+/// in this one) is still listed, renamed, tagged, archived and deleted.
 #[tokio::test]
 async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
     let directory = tempfile::tempdir().unwrap();
@@ -49,6 +53,14 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
     assert_eq!(status, 200_u16, "{body}");
     let by_id = format!("/api/v1/session/{SESSION}");
     let update = format!("/api/v2/session/{SESSION}");
+    let (status, body) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": KEPT })),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
 
     // 标签：自定义标签写入后可以在会话响应里读到；保留字按无效请求拒绝。
     let (status, body) = request(address, "PATCH", &update, Some(json!({ "tag": "feat" }))).await;
@@ -118,7 +130,7 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
     .await;
     assert_eq!(status, 404_u16, "statusline is v2-only");
 
-    // 删除：端点由归档插件提供，删除后会话不再可读。
+    // 删除：端点由会话插件提供，删除后会话不再可读。
     let (status, body) = request(address, "DELETE", &by_id, None).await;
     assert_eq!(status, 200_u16, "{body}");
     assert_eq!(body, json!(true), "{body}");
@@ -126,6 +138,56 @@ async fn sdv_session_tag_archive_statusline_and_delete_over_loopback_http() {
     assert_eq!(status, 404_u16, "deleted session should be gone");
     let (status, _) = request(address, "DELETE", &by_id, None).await;
     assert_eq!(status, 404_u16, "deleting twice should report not found");
+
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+
+    // 服务重启：上一个进程留下的会话没有在本进程打开，改名、标签、归档与删除照常生效。
+    let (address, stop, server) = start(directory.path()).await;
+    timeout(DEADLINE, async {
+        loop {
+            let (status, listed) = request(address, "GET", "/api/v1/session", None).await;
+            if status == 200_u16 && lists(&listed, KEPT) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20_u64)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let kept_id = format!("/api/v1/session/{KEPT}");
+    let kept_update = format!("/api/v2/session/{KEPT}");
+    let (status, body) = request(
+        address,
+        "PATCH",
+        &kept_update,
+        Some(json!({ "title": "Kept", "tag": "later" })),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(body["title"], "Kept", "{body}");
+    assert_eq!(body["tag"], "later", "{body}");
+    let (status, body) = request(address, "GET", &kept_id, None).await;
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(body["title"], "Kept", "{body}");
+    assert_eq!(body["tag"], "later", "{body}");
+    let (status, body) = request(
+        address,
+        "PATCH",
+        &kept_update,
+        Some(json!({ "time": { "archived": 1_i64 } })),
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    let (_, listed) = request(address, "GET", "/api/v1/session", None).await;
+    assert!(
+        !lists(&listed, KEPT),
+        "archived session is hidden by default: {listed}"
+    );
+    let (status, body) = request(address, "DELETE", &kept_id, None).await;
+    assert_eq!(status, 200_u16, "{body}");
+    let (status, _) = request(address, "GET", &kept_id, None).await;
+    assert_eq!(status, 404_u16, "deleted session should be gone");
 
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();

@@ -156,7 +156,13 @@ impl Plugin for SessionPlugin {
         if let Ok(http) = ctx.service_snapshot::<HttpServerService>() {
             let registrar = http.registrar_for(&ctx)?;
             // `session_http` 由上级模块 `plugin::codeagent` 统一声明（会话回退也要复用它的会话投影）。
-            session_http::register(&ctx, &registrar, Arc::clone(&sessions), settings)?;
+            session_http::register(
+                &ctx,
+                &registrar,
+                Arc::clone(&sessions),
+                settings,
+                ctx.context().root(),
+            )?;
         } else {
             // 宿主没有提供 HTTP 服务：插件照常激活，但一个端点都没注册。
             tracing::info!(

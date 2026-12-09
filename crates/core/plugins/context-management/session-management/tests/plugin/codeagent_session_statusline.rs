@@ -257,8 +257,8 @@ async fn the_statusline_route_is_registered_on_v2_only() {
     let mounted = Mounted::start(dir.path(), true, None).await;
 
     assert!(
-        support::http::wait_for_routes(&mounted.routes, 7_usize).await,
-        "会话端点 6 个与状态栏端点 1 个都应注册完"
+        support::http::wait_for_routes(&mounted.routes, 9_usize).await,
+        "会话端点 8 个与状态栏端点 1 个都应注册完"
     );
     assert!(
         mounted

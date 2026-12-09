@@ -1,6 +1,7 @@
 //! `session` 插件经 `HttpServerService` 注册的 HTTP 端点，按对外 API 设计验证：
 //! 有 HTTP 服务时注册，路径、响应字段、状态码与错误信封符合设计；没有 HTTP 服务时插件照常发布服务。
-//! 删除会话的端点由 `session-archive` 插件注册，与 `session` 插件同栈挂载，这里一并验证。
+//! 删除会话的端点同样由 `session` 插件注册；删除前的编排（等待在途的标题生成）由
+//! `session-archive` 提供，同栈挂载时一并验证。
 //!
 //! 假 HTTP 服务不监听端口，只保存插件注册的 Router；测试直接向 Router 发请求。
 //! 挂载的是真实插件栈与真实转录存储，会话由会话服务直接创建（创建端点已移到
@@ -23,15 +24,14 @@ use std::sync::{Arc, Mutex};
 
 const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
 
-/// session 插件按设计注册的端点数：列出、查询、读取消息，各一份 v1 与 v2。
-const SESSION_ROUTES: usize = 3_usize;
-const ROUTES: [(Method, &str); 3_usize] = [
+/// session 插件按设计注册的端点数：列出、查询、读取消息、删除，各一份 v1 与 v2。
+const SESSION_ROUTES: usize = 4_usize;
+const ROUTES: [(Method, &str); 4_usize] = [
     (Method::GET, "/api/v1/session"),
     GET,
     (Method::GET, "/api/v1/session/{session_id}/message"),
+    (Method::DELETE, "/api/v1/session/{session_id}"),
 ];
-/// session-archive 插件注册的端点数：删除会话，v1 与 v2 各一份。
-const ARCHIVE_ROUTES: usize = 1_usize;
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");
 const DELETE: (Method, &str) = (Method::DELETE, "/api/v1/session/{session_id}");
@@ -48,8 +48,8 @@ async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) 
     )
     .await;
     assert!(
-        support::http::wait_for_routes(&routes, (SESSION_ROUTES + ARCHIVE_ROUTES) * 2_usize).await,
-        "session and session-archive plugins did not register their endpoints twice"
+        support::http::wait_for_routes(&routes, SESSION_ROUTES * 2_usize).await,
+        "the session plugin did not register its endpoints twice"
     );
     (dir, routes, runtime)
 }
@@ -79,12 +79,12 @@ async fn session_plugin_registers_exactly_the_designed_endpoints() {
     }
     assert_eq!(
         routes.len(),
-        (SESSION_ROUTES + ARCHIVE_ROUTES) * 2_usize,
-        "unexpected extra endpoints (v1 and v2 each register {SESSION_ROUTES} session routes and {ARCHIVE_ROUTES} archive route)"
+        SESSION_ROUTES * 2_usize,
+        "unexpected extra endpoints (v1 and v2 each register {SESSION_ROUTES} session routes)"
     );
 }
 
-/// 删除会话的端点归 `session-archive`：v1 与 v2 都已注册，并且返回会话已删除。
+/// 删除会话的端点由 `session` 插件注册：v1 与 v2 都已注册，并且返回会话已删除。
 #[tokio::test]
 async fn the_delete_endpoint_is_served_on_both_versions() {
     let (_dir, routes, runtime) = mount().await;
@@ -95,7 +95,7 @@ async fn the_delete_endpoint_is_served_on_both_versions() {
     ] {
         assert!(
             routes.router(method, path).is_some(),
-            "{path} was not registered by session-archive"
+            "{path} was not registered by the session plugin"
         );
     }
     let (status, body) = call(

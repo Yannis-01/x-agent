@@ -6,12 +6,15 @@
 //! - 删除（AR-SA-03）：校验 ID → 确认会话存在 → 尽力等待在途的标题生成（至多 5 s，让 AI 标题
 //!   落地）→ 调用会话删除管线。删除管线负责关闭会话、删除元数据行、经转录层的删除屏障移除
 //!   转录并发布 `session/next/deleted`；本组件不另建一套删除路径。
-//! - 过期清理（AR-SA-05）：列出全部会话（含归档），删除修改时间早于截止时刻的会话。
+//! - 过期清理（AR-SA-05）：列出全部会话（含归档），删除修改时间早于截止时刻的会话。是否
+//!   定期执行由配置 `cleanupPeriodDays` 决定（默认关闭），见 [`super::cleanup`]。
 //!
 //! 消费的服务：`SessionService`、`SessionMetaTagService`；`SessionMetaTitleService` 可选。
 //!
-//! 已知限制（均以 `TODO(session-archive)` / `TODO(session-meta-tag)` 标出）：未在本进程打开的
-//! 会话无法归档；删除报告的代次与未收尾资源清单没有数据来源；过期清理没有配置键与定时触发。
+//! 归档经标签服务写入，标签服务走 session-meta 的离线写入，所以未在本进程打开的会话（服务
+//! 重启后尚未加载，或已经关闭）同样可以归档。
+//!
+//! 已知限制（以 `TODO(session-archive)` 标出）：删除报告的代次与未收尾资源清单没有数据来源。
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::{
@@ -29,7 +32,7 @@ use core_contracts::SessionId;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// 会话未在本进程打开时归档失败的固定原因。
+/// 会话正在关闭时归档失败的固定原因。
 const NOT_ACTIVE: &str = "session is not active";
 
 /// 日志 target。
@@ -140,8 +143,6 @@ impl SessionArchiveApi for SessionArchive {
         older_than: Duration,
     ) -> BoxFuture<'a, CleanupResult> {
         Box::pin(async move {
-            // TODO(session-archive): 设置里没有 cleanupPeriodDays 配置键，也没有定时触发器。
-            // 默认 30 天的自动清理在补上配置键之前不应生效，所以清理只能由调用方按需触发。
             let cutoff = now_millis().saturating_sub(millis_of(older_than));
             let expired = self
                 .sessions
@@ -188,8 +189,7 @@ impl SessionArchiveApi for SessionArchive {
 /// 标签写入失败映射为持久化失败，保留原有原因。
 fn tag_error(error: MetaError) -> ArchiveError {
     match error {
-        // TODO(session-meta-tag): session-meta 只给活跃会话发写入许可，未在本进程打开的会话
-        // 无法归档或改标签。门闩支持按需写入（或能无副作用地打开会话）之前，这类归档只能失败。
+        // 只有正在关闭的会话会走到这里：它的关闭流程正在排空在途写入，不再接受新的写入。
         MetaError::NotActive { .. } => ArchiveError::Persistence(NOT_ACTIVE.to_owned()),
         MetaError::Rejected { reason, .. } | MetaError::Persist { reason, .. } => {
             ArchiveError::Persistence(reason)

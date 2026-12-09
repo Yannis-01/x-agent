@@ -1,22 +1,36 @@
 //! `session-archive` 的业务与装配测试：在真实栈（transcript + 内存后端 + session-meta + session +
 //! session-meta-tag + session-archive）上验证归档即写入 `archived` 标签、列表默认过滤归档会话、
-//! 会话响应带归档时间、删除编排与删除报告、过期清理，以及删除前等待在途的标题生成。
+//! 会话响应带归档时间、删除编排与删除报告、过期清理、定期清理的配置开关，以及删除前等待
+//! 在途的标题生成。
 //!
-//! `DELETE` 端点的 HTTP 行为在 `http` 模块里验证；这里只验证端点归属与归档时间的线上形状。
+//! `DELETE` 端点归 `session` 插件，它的 HTTP 行为在 `http` 模块里验证；这里只验证归档插件
+//! 不注册端点，以及归档时间的线上形状。
 
 use super::support;
 use super::support::http::call;
 use agent_plugin_http::Method;
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::codeagent::session_archive::cleanup::CLEANUP_PERIOD_KEY;
+use codeagent_plugin_session_management::codeagent::session_archive::cleanup::SETTINGS_OWNER;
 use codeagent_plugin_session_management::codeagent::session_meta::SessionMetaConfig;
 use codeagent_plugin_session_management::codeagent::session_meta_title::SessionMetaTitle;
 use codeagent_plugin_session_management::codeagent::transcript::Transcript;
 use codeagent_plugin_session_management::plugin::codeagent::session::SessionPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_archive::SessionArchiveConfig;
 use codeagent_plugin_session_management::plugin::codeagent::session_archive::SessionArchivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
+use configuration_and_feature_flags_contracts::services::{
+    BoundWorkspace, ConfigSchemaRegistry, SettingsBackend, SettingsFuture, SettingsProvider,
+};
+use configuration_and_feature_flags_contracts::settings::{
+    ConfigRead, ConfigSource, Document, EffectiveHash, FieldType, Registration, SettingsError,
+    SettingsValue, WorkspaceBinding, WorkspaceConfigView, WorkspaceHandle, WriteFields,
+    WriteResult,
+};
 use context_management_contracts::session::service::{
-    SessionArchiveService, SessionMetaService, SessionMetaTitleService, SessionService,
+    SessionArchiveService, SessionMetaService, SessionMetaTagService, SessionMetaTitleService,
+    SessionService,
 };
 use context_management_contracts::session::session::{
     CreateSessionParams, ListSessionsParams, SessionError, SessionResponse,
@@ -27,6 +41,7 @@ use context_management_contracts::session::session_meta_title::{SessionMetaTitle
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_plugin_sdk::{
     Context, FiberHandle, FiberState, InjectSpec, Plugin, PluginRunContext, Runtime,
+    sdk::FunctionPlugin,
 };
 use core_contracts::SessionId;
 use futures_util::future::BoxFuture;
@@ -48,6 +63,113 @@ struct FakeTitleConfig {
     delay: Duration,
 }
 
+/// 定时触发测试使用的清理周期：足够短，一个测试里能等过多个周期。
+const TICK: Duration = Duration::from_millis(20_u64);
+
+/// 内存配置假件：`cleanupPeriodDays` 可以在测试中改写，并记录字段声明。
+#[derive(Clone, Default)]
+struct FakeSettings {
+    period_days: Arc<Mutex<Option<i64>>>,
+    registrations: Arc<Mutex<Vec<Registration>>>,
+}
+
+impl FakeSettings {
+    fn with_period(days: Option<i64>) -> Arc<Self> {
+        let settings = Arc::new(Self::default());
+        settings.set_period(days);
+        settings
+    }
+
+    fn set_period(&self, days: Option<i64>) {
+        *self.period_days.lock().unwrap() = days;
+    }
+
+    /// 收到的字段声明：`(拥有者, 字段名, 类型)`。
+    fn declared(&self) -> Vec<(String, String, FieldType)> {
+        self.registrations
+            .lock()
+            .unwrap()
+            .iter()
+            .flat_map(|registration| {
+                registration
+                    .fields
+                    .iter()
+                    .map(move |field| (registration.owner.clone(), field.path.clone(), field.kind))
+            })
+            .collect()
+    }
+}
+
+impl SettingsBackend for FakeSettings {
+    fn register_fields(&self, registration: Registration) -> Result<(), SettingsError> {
+        self.registrations.lock().unwrap().push(registration);
+        Ok(())
+    }
+
+    fn bind_workspace(&self, _binding: WorkspaceBinding) -> SettingsFuture<'_, BoundWorkspace> {
+        Box::pin(async {
+            Ok(BoundWorkspace::new(
+                WorkspaceHandle::new("session-archive-test"),
+                |_| {},
+            ))
+        })
+    }
+
+    fn read_config<'a>(
+        &'a self,
+        _workspace: &'a WorkspaceHandle,
+        _source: Option<ConfigSource>,
+    ) -> SettingsFuture<'a, ConfigRead> {
+        let days = *self.period_days.lock().unwrap();
+        let value = days
+            .map(|days| serde_json::from_value::<SettingsValue>(serde_json::json!(days)).unwrap());
+        Box::pin(async move {
+            let mut effective = Document::new();
+            if let Some(value) = value {
+                effective.insert(CLEANUP_PERIOD_KEY.to_owned(), value);
+            }
+            Ok(ConfigRead::Workspace(WorkspaceConfigView {
+                effective,
+                effective_hash: EffectiveHash::from_bytes([0_u8; 32_usize]),
+                layers: Vec::new(),
+                diagnostics: Vec::new(),
+            }))
+        })
+    }
+
+    fn write_fields<'a>(
+        &'a self,
+        _workspace: &'a WorkspaceHandle,
+        _change: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        Box::pin(async { Err(SettingsError::Unavailable("装配测试只读配置".to_owned())) })
+    }
+
+    fn write_fields_as<'a>(
+        &'a self,
+        _owner: &'a str,
+        _workspace: &'a WorkspaceHandle,
+        _change: WriteFields,
+    ) -> SettingsFuture<'a, WriteResult> {
+        Box::pin(async { Err(SettingsError::Unavailable("装配测试只读配置".to_owned())) })
+    }
+}
+
+/// 装配选项。
+#[derive(Default)]
+struct Options {
+    /// `Some` 时不挂真实的标题插件，改由替身发布标题服务。
+    titles: Option<FakeTitleConfig>,
+    /// 为真时不挂载归档插件。
+    without_archive: bool,
+    /// 为真时不挂 HTTP 服务。
+    without_http: bool,
+    /// `Some` 时发布假配置服务，归档插件经它读取清理配置。
+    settings: Option<Arc<FakeSettings>>,
+    /// 归档插件的清理周期；为零时插件使用生产值（一天）。
+    cleanup_interval: Duration,
+}
+
 /// 装配好的真实栈，以及记录路由的假 HTTP 服务。
 struct Mounted {
     // 运行时随装配结果一起存活到测试结束。
@@ -55,27 +177,21 @@ struct Mounted {
     root: Context,
     backend: support::InMemoryBackend,
     routes: support::http::RecordedRoutes,
-    _fibers: Vec<FiberHandle>,
+    fibers: Vec<FiberHandle>,
 }
 
 impl Mounted {
     async fn start(dir: &Path) -> Self {
-        Self::start_with(dir, None, true, true).await
+        Self::start_with(dir, Options::default()).await
     }
 
-    /// `titles` 为 `Some` 时不挂真实的标题插件，改由替身发布标题服务；`with_archive` 为假时
-    /// 不挂载归档插件；`with_http` 为假时不挂 HTTP 服务。
-    async fn start_with(
-        dir: &Path,
-        titles: Option<FakeTitleConfig>,
-        with_archive: bool,
-        with_http: bool,
-    ) -> Self {
+    /// 按 [`Options`] 装配。
+    async fn start_with(dir: &Path, options: Options) -> Self {
         let (runtime, root) = support::runtime();
         let routes = support::http::RecordedRoutes::default();
         let backend = support::InMemoryBackend::new();
         let mut fibers = Vec::new();
-        if with_http {
+        if !options.without_http {
             fibers.push(
                 root.plugin(
                     support::http::FakeHttpPlugin {
@@ -86,6 +202,35 @@ impl Mounted {
                 .await
                 .unwrap(),
             );
+        }
+        if let Some(settings) = &options.settings {
+            for (name, publish) in [("test.settings", false), ("test.settings-registry", true)] {
+                fibers.push(
+                    root.plugin(
+                        FunctionPlugin::new(
+                            name,
+                            |ctx: PluginRunContext, input: Arc<(Arc<FakeSettings>, bool)>| {
+                                async move {
+                                    let (settings, registry) = (*input).clone();
+                                    let backend = settings as Arc<dyn SettingsBackend>;
+                                    if registry {
+                                        ctx.provide(Arc::new(ConfigSchemaRegistry::new(backend)))
+                                            .unwrap();
+                                    } else {
+                                        ctx.provide(Arc::new(SettingsProvider::new(backend)))
+                                            .unwrap();
+                                    }
+                                    Ok::<_, Infallible>(())
+                                }
+                            },
+                        )
+                        .inject(InjectSpec::none()),
+                        (Arc::clone(settings), publish),
+                    )
+                    .await
+                    .unwrap(),
+                );
+            }
         }
         fibers.push(root.plugin(Transcript::new(), ()).await.unwrap());
         root.service_snapshot::<TranscriptService>()
@@ -110,11 +255,20 @@ impl Mounted {
                 .unwrap(),
         );
         fibers.push(root.plugin(SessionMetaTagPlugin, ()).await.unwrap());
-        if let Some(config) = titles {
+        if let Some(config) = options.titles {
             fibers.push(root.plugin(FakeTitlePlugin { config }, ()).await.unwrap());
         }
-        if with_archive {
-            fibers.push(root.plugin(SessionArchivePlugin, ()).await.unwrap());
+        if !options.without_archive {
+            fibers.push(
+                root.plugin(
+                    SessionArchivePlugin,
+                    SessionArchiveConfig {
+                        cleanup_interval: options.cleanup_interval,
+                    },
+                )
+                .await
+                .unwrap(),
+            );
             assert_eq!(
                 fibers.last().unwrap().ready().await.unwrap().state,
                 FiberState::Active
@@ -125,7 +279,7 @@ impl Mounted {
             root,
             backend,
             routes,
-            _fibers: fibers,
+            fibers,
         }
     }
 
@@ -133,6 +287,16 @@ impl Mounted {
         self.root
             .service_snapshot::<SessionArchiveService>()
             .unwrap()
+    }
+
+    /// 归档插件的运行句柄：装配时它是最后挂载的插件。
+    fn archive_fiber(&self) -> FiberHandle {
+        self.fibers.last().unwrap().clone()
+    }
+
+    /// 等过若干个清理周期。
+    async fn wait_ticks(&self, ticks: u32) {
+        tokio::time::sleep(TICK.saturating_mul(ticks)).await;
     }
 }
 
@@ -282,6 +446,60 @@ async fn archive_rejects_malformed_and_unknown_session_ids() {
     ));
 }
 
+/// 归档不要求会话在本进程打开：已关闭的会话（转录保留）照常可以归档、改标签与取消归档。
+#[tokio::test]
+async fn a_closed_session_can_still_be_tagged_archived_and_unarchived() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = Mounted::start(dir.path()).await;
+    let id = create(&mounted.root).await;
+    // 关闭后离开内存，转录与元数据保留：此后它在本进程没有活跃登记。
+    mounted
+        .root
+        .service_snapshot::<SessionService>()
+        .unwrap()
+        .api
+        .close_session(&id)
+        .await
+        .unwrap();
+
+    mounted
+        .root
+        .service_snapshot::<SessionMetaTagService>()
+        .unwrap()
+        .api
+        .set_tag(&id, Some("feat"))
+        .await
+        .unwrap();
+    assert_eq!(
+        get(&mounted.root, &id).await.unwrap().tag.as_deref(),
+        Some("feat")
+    );
+
+    mounted
+        .archive()
+        .api
+        .archive_session(&id, true)
+        .await
+        .unwrap();
+    assert!(
+        list_ids(&mounted.root, None).await.is_empty(),
+        "已关闭的会话归档后同样从默认列表隐藏"
+    );
+    assert_eq!(list_ids(&mounted.root, Some(true)).await, [id.to_string()]);
+    assert_eq!(
+        get(&mounted.root, &id).await.unwrap().tag.as_deref(),
+        Some("archived")
+    );
+
+    mounted
+        .archive()
+        .api
+        .archive_session(&id, false)
+        .await
+        .unwrap();
+    assert_eq!(list_ids(&mounted.root, None).await, [id.to_string()]);
+}
+
 #[tokio::test]
 async fn deleting_a_session_reports_the_removed_transcript_and_a_repeat_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
@@ -411,12 +629,13 @@ async fn deletion_waits_for_title_generation_before_deleting() {
     let waits: Arc<Mutex<Vec<(String, Duration, bool)>>> = Arc::default();
     let mounted = Mounted::start_with(
         dir.path(),
-        Some(FakeTitleConfig {
-            waits: Arc::clone(&waits),
-            delay: Duration::from_millis(100_u64),
-        }),
-        true,
-        true,
+        Options {
+            titles: Some(FakeTitleConfig {
+                waits: Arc::clone(&waits),
+                delay: Duration::from_millis(100_u64),
+            }),
+            ..Default::default()
+        },
     )
     .await;
     let id = create(&mounted.root).await;
@@ -442,46 +661,54 @@ async fn deletion_waits_for_title_generation_before_deleting() {
 }
 
 #[tokio::test]
-async fn the_delete_endpoint_belongs_to_the_archive_plugin() {
-    let dir = tempfile::tempdir().unwrap();
-    let with_archive = Mounted::start_with(dir.path(), None, true, true).await;
-    assert!(
-        support::http::wait_for_routes(&with_archive.routes, 8_usize).await,
-        "会话端点 6 个与删除端点 2 个都应注册完"
-    );
-    assert!(
-        with_archive
-            .routes
-            .router(DELETE_V1.0.clone(), DELETE_V1.1)
-            .is_some()
-    );
-    assert!(
-        with_archive
-            .routes
-            .router(DELETE_V2.0.clone(), DELETE_V2.1)
-            .is_some()
-    );
-
-    let dir = tempfile::tempdir().unwrap();
-    let without_archive = Mounted::start_with(dir.path(), None, false, true).await;
-    assert!(
-        support::http::wait_for_routes(&without_archive.routes, 6_usize).await,
-        "会话插件只注册列出、查询、读取消息"
-    );
-    assert_eq!(without_archive.routes.len(), 6_usize);
-    assert!(
-        without_archive
-            .routes
-            .router(DELETE_V1.0.clone(), DELETE_V1.1)
-            .is_none(),
-        "没有归档插件时没有删除端点"
-    );
+async fn the_delete_endpoint_belongs_to_the_session_plugin() {
+    for with_archive in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let mounted = Mounted::start_with(
+            dir.path(),
+            Options {
+                without_archive: !with_archive,
+                ..Default::default()
+            },
+        )
+        .await;
+        assert!(
+            support::http::wait_for_routes(&mounted.routes, 8_usize).await,
+            "会话插件注册列出、查询、读取消息、删除，v1 与 v2 各一份"
+        );
+        assert_eq!(
+            mounted.routes.len(),
+            8_usize,
+            "归档插件自己不注册端点（with_archive = {with_archive}）"
+        );
+        for (method, path) in [DELETE_V1, DELETE_V2] {
+            assert!(
+                mounted.routes.router(method, path).is_some(),
+                "{path} was not registered by the session plugin"
+            );
+        }
+        // 归档插件不在场时，删除端点直接走会话服务自己的删除管线，结果相同。
+        let id = create(&mounted.root).await;
+        let path = format!("/api/v1/session/{id}");
+        let (status, body) = call(&mounted.routes, DELETE_V1, &path, None).await;
+        assert_eq!(status, 200_u16, "{body}");
+        assert_eq!(body, serde_json::json!(true), "{body}");
+        let (status, _) = call(&mounted.routes, GET_V2, &path, None).await;
+        assert_eq!(status, 404_u16, "the deleted session should be gone");
+    }
 }
 
 #[tokio::test]
 async fn the_plugin_publishes_its_service_without_http() {
     let dir = tempfile::tempdir().unwrap();
-    let mounted = Mounted::start_with(dir.path(), None, true, false).await;
+    let mounted = Mounted::start_with(
+        dir.path(),
+        Options {
+            without_http: true,
+            ..Default::default()
+        },
+    )
+    .await;
 
     // HTTP 服务可选：没有它时插件照常启动并发布服务，只是不注册端点。
     assert!(
@@ -496,7 +723,10 @@ async fn the_plugin_publishes_its_service_without_http() {
 #[tokio::test]
 async fn the_plugin_waits_for_its_required_services() {
     let (runtime, root) = support::runtime();
-    let fiber = root.plugin(SessionArchivePlugin, ()).await.unwrap();
+    let fiber = root
+        .plugin(SessionArchivePlugin, SessionArchiveConfig::default())
+        .await
+        .unwrap();
 
     // 会话服务与标签服务都是必需依赖：缺席时插件不启动，保持等待。
     assert_eq!(fiber.ready().await.unwrap().state, FiberState::Pending);
@@ -587,4 +817,146 @@ impl SessionMetaTitleApi for FakeTitles {
             tokio::time::sleep(self.delay).await;
         })
     }
+}
+
+/// 等到会话被删除；超时返回 `false`。
+async fn wait_removed(root: &Context, id: &SessionId) -> bool {
+    for _ in 0..200_u32 {
+        if matches!(get(root, id).await, Err(SessionError::NotFound)) {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(10_u64)).await;
+    }
+    false
+}
+
+/// 按给定的保留天数装配，并返回一个修改时间很早的会话和假配置服务。
+async fn mount_with_period(
+    dir: &Path,
+    days: Option<i64>,
+) -> (Mounted, SessionId, Arc<FakeSettings>) {
+    let settings = FakeSettings::with_period(days);
+    let mounted = Mounted::start_with(
+        dir,
+        Options {
+            settings: Some(Arc::clone(&settings)),
+            cleanup_interval: TICK,
+            ..Default::default()
+        },
+    )
+    .await;
+    let expired = create(&mounted.root).await;
+    mounted.backend.touch(&expired, UPDATED_AT_MS);
+    (mounted, expired, settings)
+}
+
+/// 清理默认关闭：配置里没有 `cleanupPeriodDays` 时，过期的会话在多个周期后仍然保留。
+#[tokio::test]
+async fn cleanup_is_off_until_a_period_is_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mounted, expired, _settings) = mount_with_period(dir.path(), None).await;
+
+    mounted.wait_ticks(5).await;
+
+    assert!(
+        get(&mounted.root, &expired).await.is_ok(),
+        "未配置保留天数时不清理"
+    );
+}
+
+/// 配置为 `0` 同样是关闭。
+#[tokio::test]
+async fn a_configured_zero_keeps_the_cleanup_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mounted, expired, _settings) = mount_with_period(dir.path(), Some(0)).await;
+
+    mounted.wait_ticks(5).await;
+
+    assert!(
+        get(&mounted.root, &expired).await.is_ok(),
+        "配置为 0 时不清理"
+    );
+}
+
+/// 配置了正整数 `cleanupPeriodDays` 才启用：启动后的第一次触发就删除过期会话，近期的会话
+/// 保留；配置项按整数声明，拥有者是本插件。
+#[tokio::test]
+async fn a_positive_period_enables_the_periodic_cleanup() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mounted, expired, settings) = mount_with_period(dir.path(), Some(1)).await;
+    let recent = create(&mounted.root).await;
+    // 内存后端不给新建会话记修改时间：显式标成刚刚修改过。
+    let now_ms = u64::try_from(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis(),
+    )
+    .unwrap();
+    mounted.backend.touch(&recent, now_ms);
+
+    assert!(
+        wait_removed(&mounted.root, &expired).await,
+        "配置了保留天数后，过期会话在第一次触发时被删除"
+    );
+    assert!(
+        get(&mounted.root, &recent).await.is_ok(),
+        "修改时间在保留期内的会话不被删除"
+    );
+    // 同一个注册表里还有会话插件声明的字段，这里只关心清理配置项在列。
+    assert!(
+        settings.declared().contains(&(
+            SETTINGS_OWNER.to_owned(),
+            CLEANUP_PERIOD_KEY.to_owned(),
+            FieldType::Integer
+        )),
+        "清理配置项要声明给配置服务，否则读取结果里没有它"
+    );
+}
+
+/// 配置在下一个周期生效：把配置改回 `0` 后不再删除，再改成正值后恢复。
+#[tokio::test]
+async fn cleanup_follows_config_changes_on_the_next_tick() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mounted, first, settings) = mount_with_period(dir.path(), Some(1)).await;
+    assert!(
+        wait_removed(&mounted.root, &first).await,
+        "先确认清理在运行"
+    );
+
+    settings.set_period(Some(0));
+    let kept = create(&mounted.root).await;
+    mounted.backend.touch(&kept, UPDATED_AT_MS);
+    mounted.wait_ticks(5).await;
+    assert!(
+        get(&mounted.root, &kept).await.is_ok(),
+        "配置改回 0 后不再清理"
+    );
+
+    settings.set_period(Some(1));
+    assert!(
+        wait_removed(&mounted.root, &kept).await,
+        "配置改回正值后，下一个周期恢复清理"
+    );
+}
+
+/// 插件停止后定时清理随之停止。
+#[tokio::test]
+async fn the_periodic_cleanup_stops_with_the_plugin() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mounted, first, _settings) = mount_with_period(dir.path(), Some(1)).await;
+    assert!(
+        wait_removed(&mounted.root, &first).await,
+        "先确认清理在运行"
+    );
+
+    mounted.archive_fiber().dispose().await.unwrap();
+    let kept = create(&mounted.root).await;
+    mounted.backend.touch(&kept, UPDATED_AT_MS);
+    mounted.wait_ticks(5).await;
+
+    assert!(
+        get(&mounted.root, &kept).await.is_ok(),
+        "插件停止后不再有定时清理"
+    );
 }
