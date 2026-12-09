@@ -40,52 +40,75 @@ pub enum ExportRevision {
 /// 导出请求。
 #[derive(Debug, Clone)]
 pub struct ExportRequest {
+    /// 要导出的会话。
     pub session_id: SessionId,
+    /// 导出所依据的修订：最新已提交修订，或一个固定的修订上限。
     pub revision: ExportRevision,
+    /// 覆盖的输出目录，必须已经存在；为 `None` 时取会话注册表里的工作目录，
+    /// 未登记的会话取 init 条目记录的目录。
     pub directory: Option<PathBuf>,
+    /// 指定时，会话必须记录为属于该工作区，否则按未找到处理。
     pub workspace_id: Option<WorkspaceId>,
+    /// 显式文件名：必须是纯文件名，缺少 `.txt` 后缀时补上；为 `None` 时取会话标题。
     pub filename: Option<String>,
+    /// 是否在正文之后追加子代理转录章节。
     pub include_subagents: bool,
 }
 
 /// 导出回执。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportReceipt {
+    /// 已发布文件的路径：输出目录拼接文件名。
     pub file_path: PathBuf,
+    /// 实际使用的文件名，含 `.txt` 后缀。
     pub filename: String,
+    /// 写入正文的消息条数，不含子代理附录。
     pub message_count: usize,
+    /// 文件大小，单位为字节。
     pub byte_size: u64,
+    /// 输出所依据的原始历史里最后一条记录的修订号。
     pub source_revision: Revision,
 }
 
 /// 引用在导出时刻的可用性。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReferenceAvailability {
+    /// 引用是否存在、能否打开尚未验证：导出只列出引用的标识与名称。
     Unverified,
 }
 
 /// 导出文本里列出的获准引用。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportReference {
+    /// 引用类型，目前只有 `attachment`。
     pub kind: String,
+    /// 引用标识：附件的 `url` / `id` / `digest` / `path`，都缺失时为该消息里的块序号。
     pub reference_id: String,
+    /// 显示名称：附件的 `name` / `filename` / `title`，都缺失时为引用标识。
     pub display_label: String,
+    /// 导出时刻的可用性。
     pub availability: ReferenceAvailability,
 }
 
 /// 导出失败的原因。
 #[derive(Debug, thiserror::Error)]
 pub enum ExportError {
+    /// 显式文件名或输出目录不合法。
     #[error("invalid export request: {0}")]
     InvalidInput(String),
+    /// 会话不存在、没有转录、没有消息，或不属于请求的工作区。
     #[error("session not found or has no messages")]
     NotFound,
+    /// 目标文件已存在；导出不覆盖已有文件。
     #[error("export file already exists")]
     FileAlreadyExists(PathBuf),
+    /// 收到取消信号，导出中止。
     #[error("export cancelled")]
     Cancelled,
+    /// 转录读取失败。
     #[error("transcript read failed")]
     Transcript(TranscriptError),
+    /// 暂存或发布时的写入失败。
     #[error("export write failed: {0}")]
     Write(String),
 }
@@ -112,6 +135,8 @@ pub struct SessionExport {
 }
 
 impl SessionExport {
+    /// 以转录服务句柄创建导出器；会话与元数据服务随后用 [`SessionExport::with_sessions`] 和
+    /// [`SessionExport::with_metas`] 接入。
     pub fn new(transcript: Arc<TranscriptService>) -> Self {
         Self {
             transcript,
