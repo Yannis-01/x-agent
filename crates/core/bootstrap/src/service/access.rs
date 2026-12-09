@@ -542,6 +542,18 @@ struct BearerRoute {
     maintenance_write: Option<super::operator_maintenance::MaintenanceWrite>,
 }
 
+/// 只读旁路端点：契约把它们声明为 `sessions:read`（结果不写会话历史、不破坏前缀缓存），
+/// 但传输层是 POST，通用的「写方法需要写作用域」规则会把只读令牌挡在外面。
+///
+/// 只承认精确匹配的路由模式，不做前缀/包含匹配，避免把其它 POST 路由一并降级。
+fn is_read_only_side_channel(method: &Method, matched_path: &str) -> bool {
+    *method == Method::POST
+        && matches!(
+            matched_path,
+            "/api/v2/session/{session_id}/suggestion" | "/api/v2/session/{session_id}/recap"
+        )
+}
+
 impl BearerRoute {
     fn classify(
         access: &LocalAccess,
@@ -651,7 +663,11 @@ async fn authorize_bearer(
         TokenScope::ProvidersRead
     } else if needs_providers_write {
         TokenScope::ProvidersWrite
-    } else if is_write && !is_credential_revocation && !is_ws_ticket {
+    } else if is_write
+        && !is_credential_revocation
+        && !is_ws_ticket
+        && !is_read_only_side_channel(&parts.method, model_management_path)
+    {
         TokenScope::Write
     } else {
         TokenScope::Read
