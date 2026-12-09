@@ -4,6 +4,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::LoopSta
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
+use codeagent_plugin_agent_runtime::SteerInput;
 pub use context_management_contracts::context::service::ContextService;
 use context_management_contracts::{
     BoxFuture, SessionId,
@@ -134,8 +135,8 @@ pub async fn loop_context(
 /// 模拟上下文插件的轮次开始收集：订阅 `LoopStageEvent`，在 `TurnStart` 阶段 dispatch
 /// `context/attachments`，把收集到的插队附件写成用户消息。
 ///
-/// 生产实现由上下文插件负责（后续改为订阅 `LoopStageEvent`），这里只保留它与 Runtime
-/// 之间的契约。
+/// 生产实现由上下文插件负责（它订阅 `LoopLifecycleWaterfall` 的 `BeforeTurnStart`），
+/// 这里只保留它与 Runtime 之间的契约。
 pub async fn publish_turn_attachment_collection(runtime: &Runtime) {
     runtime
         .context()
@@ -198,10 +199,10 @@ async fn collect_and_persist(
         return Ok(());
     };
     for attachment in attachments {
-        let Some(text) = attachment.content.downcast_ref::<String>() else {
+        let Some(input) = attachment.content.downcast_ref::<SteerInput>() else {
             continue;
         };
-        let message = attachment_message(text);
+        let message = attachment_message(input);
         let session_id = session_id.clone();
         let _ = sessions
             .call_async(|sessions, _| async move {
@@ -216,13 +217,13 @@ async fn collect_and_persist(
 }
 
 /// 一条用户侧附件文本消息；生产由 `Steer` 的序列化服务负责。
-fn attachment_message(text: &str) -> Message {
+fn attachment_message(input: &SteerInput) -> Message {
     Message {
         id: MessageId(String::new()),
         uuid: String::new(),
         role: MessageRole::User,
         kind: MessageKind::Attachment,
-        content: vec![MessageBlock::Text(text.to_owned())],
+        content: vec![MessageBlock::Text(input.text.clone())],
         timestamp: String::new(),
         model_response_id: None,
         usage: None,
@@ -230,7 +231,7 @@ fn attachment_message(text: &str) -> Message {
         is_api_error: false,
         stop_reason: None,
         is_persist: true,
-        is_mute: false,
+        is_mute: input.is_mute,
         meta: Default::default(),
     }
 }

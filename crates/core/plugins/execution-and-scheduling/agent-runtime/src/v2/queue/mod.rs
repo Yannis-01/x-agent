@@ -38,6 +38,9 @@ pub(in crate::v2) struct AcceptedInput {
     pub kind: QueueKind,
     /// 受理序号；把两条队列合并成一条 FIFO 时按它保持受理顺序。
     pub sequence: u64,
+    /// 由 Runtime 自己产生的输入（任务通知），不是用户发起的对话输入。
+    /// 写入会话时放进 `Message.is_mute`：消息照常落盘，但不广播消息事件。
+    pub is_mute: bool,
     pub prompt: Prompt,
 }
 

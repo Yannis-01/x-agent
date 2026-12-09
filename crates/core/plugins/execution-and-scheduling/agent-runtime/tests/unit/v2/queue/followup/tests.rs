@@ -8,6 +8,7 @@ fn queued(sequence: u64, kind: QueueKind, text: &str) -> AcceptedInput {
         submission_id: SubmissionId::new(format!("instance-s{sequence}")),
         kind,
         sequence,
+        is_mute: false,
         prompt: Prompt::text(text),
     }
 }

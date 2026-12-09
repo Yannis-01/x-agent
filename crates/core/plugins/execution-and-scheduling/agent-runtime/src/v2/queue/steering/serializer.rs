@@ -2,8 +2,10 @@
 //!
 //! 上下文插件的注入入口把收集到的附件写成会话消息，模型接入层只接受文本内容；
 //! 这里把插队正文序列化成一条用户侧文本消息（消息类别仍是附件，表明它来自请求级
-//! 附件段而不是用户主动输入）。
+//! 附件段而不是用户主动输入）。Runtime 自己产生的输入（任务通知）正文相同，但消息标记
+//! `is_mute`：会话服务不广播它的消息事件，客户端不会把它当用户说过的话。
 
+use super::SteerInput;
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use context_management_contracts::{
     context::context_attachments::{Attachment, AttachmentSerializeService, AttachmentType},
@@ -11,6 +13,7 @@ use context_management_contracts::{
     session::{Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError},
 };
 use cordis_plugin_sdk::PluginRunContext;
+use std::collections::BTreeMap;
 
 #[cfg(test)]
 #[path = "../../../../tests/unit/v2/queue/steering/serializer.rs"]
@@ -42,16 +45,18 @@ struct SteerSerializer;
 
 impl AttachmentSerializeService for SteerSerializer {
     fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        let text = attachment
+        let input = attachment
             .content
-            .downcast_ref::<String>()
-            .ok_or_else(|| SessionError::InvalidInput("steer input must be a string".into()))?;
+            .downcast_ref::<SteerInput>()
+            .ok_or_else(|| {
+                SessionError::InvalidInput("steer input must be a steer payload".into())
+            })?;
         Ok(Message {
             id: MessageId(String::new()),
             uuid: String::new(),
             role: MessageRole::User,
             kind: MessageKind::Attachment,
-            content: vec![MessageBlock::Text(text.clone())],
+            content: vec![MessageBlock::Text(input.text.clone())],
             timestamp: String::new(),
             model_response_id: None,
             usage: None,
@@ -59,8 +64,10 @@ impl AttachmentSerializeService for SteerSerializer {
             is_api_error: false,
             stop_reason: None,
             is_persist: true,
-            is_mute: false,
-            meta: Default::default(),
+            // Runtime 自己产生的输入标记为 mute：消息照常落盘、仍在会话视图里，但会话服务
+            // 不广播 `message/created`，客户端的消息流里不会出现这段文本。
+            is_mute: input.is_mute,
+            meta: BTreeMap::new(),
         })
     }
 }
