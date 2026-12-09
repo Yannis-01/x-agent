@@ -2,8 +2,8 @@
 //! 待审批计数归零后恢复运行；每次切换同时发布 agent 事件与状态变化事件。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{AgentHandle, AgentRuntimeController};
 use cordis_plugin_sdk::{Listener, PluginRunContext};
 use permission_contracts::PendingAsksError;
@@ -228,7 +228,10 @@ async fn asked_waits_until_every_pending_request_is_answered() {
         recorded(&seen),
         vec![
             ("agent-runtime/agent.asked", "RequiresAction".to_owned()),
-            ("agent-runtime/agent.status_changed", "RequiresAction".to_owned()),
+            (
+                "agent-runtime/agent.status_changed",
+                "RequiresAction".to_owned()
+            ),
         ]
     );
 
@@ -262,7 +265,10 @@ async fn asked_waits_until_every_pending_request_is_answered() {
         recorded(&seen),
         vec![
             ("agent-runtime/agent.asked", "RequiresAction".to_owned()),
-            ("agent-runtime/agent.status_changed", "RequiresAction".to_owned()),
+            (
+                "agent-runtime/agent.status_changed",
+                "RequiresAction".to_owned()
+            ),
             ("agent-runtime/agent.replied", "Busy".to_owned()),
             ("agent-runtime/agent.status_changed", "Busy".to_owned()),
         ],

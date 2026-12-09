@@ -212,20 +212,12 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         for outcome in outcomes {
             runtime_events.extend(events::project_transition(outcome));
         }
-        events::emit(
-            &self.ctx,
-            &self.agent_context.identity,
-            &runtime_events,
-        );
+        events::emit(&self.ctx, &self.agent_context.identity, &runtime_events);
     }
     /// 发布一次 Run 的结算事件；调用方必须已释放状态锁。
     pub(super) fn publish_settlement(&self, settlement: &events::RunSettlement) {
         let runtime_events = events::project_settlement(settlement);
-        events::emit(
-            &self.ctx,
-            &self.agent_context.identity,
-            &runtime_events,
-        );
+        events::emit(&self.ctx, &self.agent_context.identity, &runtime_events);
     }
     /// 对外查询包装：身份 + 查询时刻的 `AgentState`。
     ///

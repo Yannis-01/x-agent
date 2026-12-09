@@ -10,9 +10,11 @@ pub(super) fn validate_registration(
     values: &Document,
 ) -> Result<Vec<FieldDiagnostic>, SettingsError> {
     match &registration.validator {
-        FieldValidator::DeclaredFields => {
-            Ok(validate_registered_fields(&registration.fields, source, values))
-        }
+        FieldValidator::DeclaredFields => Ok(validate_registered_fields(
+            &registration.fields,
+            source,
+            values,
+        )),
         FieldValidator::Plugin { validate, .. } => Ok(validate(source, values)),
         FieldValidator::Unavailable => Err(SettingsError::Unavailable(format!(
             "{} has no validator",

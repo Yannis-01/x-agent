@@ -36,9 +36,8 @@ use core_contracts::{ModelRef, PluginId, SessionId, TurnId};
 use core_wire::events::message::{
     AssistantMessageRole, EventMessageCreated, EventMessageCreatedPropertiesInfo,
     EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartUpdated,
-    EventMessagePartUpdatedProperties, EventMessageUpdated, EventMessageUpdatedPropertiesInfo, Part,
-    TextPart, TextPartTime,
-    TextPartType,
+    EventMessagePartUpdatedProperties, EventMessageUpdated, EventMessageUpdatedPropertiesInfo,
+    Part, TextPart, TextPartTime, TextPartType,
 };
 use core_wire::events::session::{
     EventSessionCompacted, EventSessionCreated, EventSessionCreatedProperties,
@@ -142,9 +141,14 @@ fn runtime_event<P>(
     session_id: &str,
     properties: P,
 ) -> ev::EventEnvelope<P> {
-    ev::EventEnvelope::new("evt_stream_test", event_type, "2026-12-08T00:00:00.000Z", properties)
-        .with_source(ev::SOURCE)
-        .with_session_id(session_id)
+    ev::EventEnvelope::new(
+        "evt_stream_test",
+        event_type,
+        "2026-12-08T00:00:00.000Z",
+        properties,
+    )
+    .with_source(ev::SOURCE)
+    .with_session_id(session_id)
 }
 
 /// Agent 运行时在模型回复开始时发布的领域事件经组合根映射为 `message.created`：助手消息的头，
@@ -167,26 +171,29 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     next_event(&mut running.stream, "message.created").await;
     next_event(&mut running.stream, "message.updated").await;
 
-    running.probe.emit::<ev::LlmReplyStartedEvent>(runtime_event(
-        ev::LlmReplyStartedEvent::NAME,
-        STARTED,
-        ev::LlmReplyStarted {
-            session_id: STARTED.into(),
-            run_id: RunId::new("run-1"),
-            turn_id: TurnId::from("turn-1"),
-            message_id: "a1".into(),
-            provider_id: "first".into(),
-            model_id: "model-a".into(),
-            mode: "plan".into(),
-        },
-    ));
+    running
+        .probe
+        .emit::<ev::LlmReplyStartedEvent>(runtime_event(
+            ev::LlmReplyStartedEvent::NAME,
+            STARTED,
+            ev::LlmReplyStarted {
+                session_id: STARTED.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                message_id: "a1".into(),
+                provider_id: "first".into(),
+                model_id: "model-a".into(),
+                mode: "plan".into(),
+            },
+        ));
     let frame = next_event(&mut running.stream, "message.created").await;
     assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
     let properties = message_created(&frame);
     assert_eq!(properties["sessionID"], STARTED);
     let info = &properties["info"];
     assert_eq!(
-        info.as_object().map(|info| info.keys().cloned().collect::<Vec<_>>()),
+        info.as_object()
+            .map(|info| info.keys().cloned().collect::<Vec<_>>()),
         Some(
             [
                 "id",
@@ -210,7 +217,11 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     assert_eq!(info["providerID"], "first");
     assert_eq!(info["modelID"], "model-a");
     assert_eq!(info["mode"], "plan");
-    assert!(info["time"]["created"].as_f64().is_some_and(|created| created > 0.0));
+    assert!(
+        info["time"]["created"]
+            .as_f64()
+            .is_some_and(|created| created > 0.0)
+    );
     let EventMessageCreatedPropertiesInfo::AssistantMessage(assistant) =
         wire::<EventMessageCreated>(&frame).properties.info
     else {
@@ -264,19 +275,21 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     assert_eq!(failed.parent_id.as_deref(), Some("u1"));
 
     // 运行时没有给出模式时使用默认模式。
-    running.probe.emit::<ev::LlmReplyStartedEvent>(runtime_event(
-        ev::LlmReplyStartedEvent::NAME,
-        STARTED,
-        ev::LlmReplyStarted {
-            session_id: STARTED.into(),
-            run_id: RunId::new("run-1"),
-            turn_id: TurnId::from("turn-1"),
-            message_id: "a2".into(),
-            provider_id: String::new(),
-            model_id: String::new(),
-            mode: String::new(),
-        },
-    ));
+    running
+        .probe
+        .emit::<ev::LlmReplyStartedEvent>(runtime_event(
+            ev::LlmReplyStartedEvent::NAME,
+            STARTED,
+            ev::LlmReplyStarted {
+                session_id: STARTED.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                message_id: "a2".into(),
+                provider_id: String::new(),
+                model_id: String::new(),
+                mode: String::new(),
+            },
+        ));
     let frame = next_event(&mut running.stream, "message.created").await;
     let info = &message_created(&frame)["info"];
     assert_eq!(info["mode"], "normal");
@@ -307,7 +320,9 @@ fn domain_block(part: &Part) -> ev::LlmBlock {
                 text: text.text.clone(),
             },
             text.time.as_ref().map_or(0, |time| time.start as u64),
-            text.time.as_ref().and_then(|time| time.end.map(|end| end as u64)),
+            text.time
+                .as_ref()
+                .and_then(|time| time.end.map(|end| end as u64)),
         ),
         Part::ReasoningPart(reasoning) => (
             reasoning.id.clone(),

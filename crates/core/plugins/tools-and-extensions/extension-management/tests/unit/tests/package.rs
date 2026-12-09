@@ -1,7 +1,7 @@
 //! ZIP 签名、内容校验和不安全目录项的回归测试。
 
-use crate::PluginManifestExt as _;
 use super::*;
+use crate::PluginManifestExt as _;
 use std::io::{Cursor, Write};
 use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
 

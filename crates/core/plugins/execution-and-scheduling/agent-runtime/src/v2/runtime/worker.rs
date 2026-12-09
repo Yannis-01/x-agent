@@ -141,10 +141,11 @@ fn settle_run<H: LoopHandle + 'static>(
     let submission_id = active_run.submission_id.clone();
     let abort_requested = active_run.abort_requested;
     let consumed_steers = active_run.consumed_steers;
-    let stop_reason = result
-        .as_ref()
-        .ok()
-        .and_then(|report| report.as_ref().and_then(|report| report.stop_reason.clone()));
+    let stop_reason = result.as_ref().ok().and_then(|report| {
+        report
+            .as_ref()
+            .and_then(|report| report.stop_reason.clone())
+    });
     let mut loop_outcome = LoopOutcome::Interrupted;
     let mut report_errors = Vec::new();
     let mut errors = Vec::new();

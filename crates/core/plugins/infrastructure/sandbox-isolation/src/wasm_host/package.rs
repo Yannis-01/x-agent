@@ -4,8 +4,8 @@ use crate::wasm_host::{
     HostError, ResourceKind, WasiHealthError, WasiRuntimeHealth, WasmBytePlugin, WasmHost,
     WasmLimits,
 };
-use agent_runtime_health::RuntimeHealthPolicy;
 use agent_plugin_package::HostCompatibility;
+use agent_runtime_health::RuntimeHealthPolicy;
 use plugin_framework_contracts::plugin_management::{
     CapabilityDecl, PluginIdentity, ResourceLimits, RuntimeKind,
 };

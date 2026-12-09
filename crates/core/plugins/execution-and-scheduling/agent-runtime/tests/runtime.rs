@@ -1,8 +1,8 @@
 //! 通过可控制完成时机的 Loop 句柄验证调度、代次隔离和终态交付。
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use agent_runtime_contracts::services::execution_and_scheduling::*;
 use codeagent_plugin_agent_runtime::{
     AgentRuntimeController, AgentRuntimePlugin, DefaultLoopFactory,
 };
@@ -873,8 +873,7 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
                             $name,
                             format!(
                                 "{}|{:?}",
-                                payload.identity.session_id,
-                                payload.agent_state.agent_status
+                                payload.identity.session_id, payload.agent_state.agent_status
                             ),
                         ));
                         Ok(())
@@ -954,7 +953,10 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     handle.abort().await.unwrap();
     assert_eq!(
         take(&mut cursor),
-        ["agent-runtime/agent.aborting", "agent-runtime/loop.aborting"]
+        [
+            "agent-runtime/agent.aborting",
+            "agent-runtime/loop.aborting"
+        ]
     );
 
     control.complete();
@@ -979,7 +981,10 @@ async fn state_machine_emits_lifecycle_events_through_ctx() {
     handle.dispose().await.unwrap();
     assert_eq!(
         take(&mut cursor),
-        ["agent-runtime/agent.disposing", "agent-runtime/agent.disposed"]
+        [
+            "agent-runtime/agent.disposing",
+            "agent-runtime/agent.disposed"
+        ]
     );
     {
         let all = seen.lock().unwrap();

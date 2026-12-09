@@ -1,8 +1,8 @@
 //! 在真实签名 Worker 调用链验证业务熔断与独立健康探测。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::http::{http, http_with_bearer};
 use super::*;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use tokio::time::timeout;
 
 #[path = "windows_runtime_health/dependencies.rs"]

@@ -1,12 +1,12 @@
 //! 本机模型检查只向配置端点发送定长合成输入。
 
-use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use super::*;
 use axum::{
     Json, Router, http::HeaderMap, http::StatusCode, response::IntoResponse, routing::post,
 };
 use codeagent_plugin_agent_runtime::v1::agent_loop::TextOperation;
 use codeagent_plugin_configuration_and_feature_flags::Profile;
+use codeagent_plugin_configuration_and_feature_flags::ProfileExt as _;
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use serde_json::json;
 use tokio::{net::TcpListener, sync::mpsc};

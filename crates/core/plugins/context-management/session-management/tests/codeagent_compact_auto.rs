@@ -550,12 +550,15 @@ async fn mount_delta_listener(
 
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
     root.emit::<LoopStageEvent>(turn_start_event(turn.session_id, turn.turn_id))
-    .unwrap();
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
 }
 
 /// 构造一条轮次开始事件；外层与 agent-runtime 发布的一致，业务载荷在 `properties` 里。
-fn turn_start_event(session_id: SessionId, turn_id: TurnId) -> EventEnvelope<LoopStageNotification> {
+fn turn_start_event(
+    session_id: SessionId,
+    turn_id: TurnId,
+) -> EventEnvelope<LoopStageNotification> {
     EventEnvelope::new(
         "evt_compact_auto_test",
         LoopStageEvent::NAME,

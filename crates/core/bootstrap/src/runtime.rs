@@ -18,7 +18,9 @@ impl RuntimeThreads {
             .unwrap_or(4);
         Self {
             worker_threads: workers_from(
-                std::env::var("CODEAGENT_TOKIO_WORKER_THREADS").ok().as_deref(),
+                std::env::var("CODEAGENT_TOKIO_WORKER_THREADS")
+                    .ok()
+                    .as_deref(),
                 std::env::var("TOKIO_WORKER_THREADS").ok().as_deref(),
                 parallelism,
             ),

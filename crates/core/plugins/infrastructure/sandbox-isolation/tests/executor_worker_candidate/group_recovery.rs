@@ -1,7 +1,7 @@
 //! 回归同时升级的提供方和消费方，验证失联后按同一依赖计划回滚。
 
-use codeagent_plugin_extension_management::PluginManifestExt as _;
 use super::*;
+use codeagent_plugin_extension_management::PluginManifestExt as _;
 use codeagent_plugin_extension_management::ServiceRequirement;
 use tokio::task::JoinHandle;
 

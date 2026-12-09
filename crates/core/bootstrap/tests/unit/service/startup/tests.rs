@@ -63,4 +63,3 @@ fn sdv_mode_changed_payload_has_sdk_fields_and_keeps_timestamp() {
 
 #[path = "event_attribution.rs"]
 mod event_attribution;
-

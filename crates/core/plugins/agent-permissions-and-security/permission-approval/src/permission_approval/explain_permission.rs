@@ -137,10 +137,11 @@ impl ExplainPermission for ModelPermissionExplainer {
                 details.get("arguments").cloned().unwrap_or(Value::Null)
             );
             let user: String = user.chars().take(4_000).collect();
-            let reply = match self.completion
-                    .complete_text(session.as_deref(), SYSTEM_PROMPT, &user)
-                    .await
-                {
+            let reply = match self
+                .completion
+                .complete_text(session.as_deref(), SYSTEM_PROMPT, &user)
+                .await
+            {
                 Ok(reply) => reply,
                 Err(error) => {
                     return unavailable(Self::completion_failure(error));
