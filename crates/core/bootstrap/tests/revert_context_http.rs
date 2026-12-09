@@ -500,3 +500,144 @@ async fn file_edit_is_visible_as_turn_diff_and_restored_by_revert() {
 
     stop_server(stop, server).await;
 }
+
+#[tokio::test]
+async fn revert_replays_from_sqlite_after_restart_and_restores_file() {
+    let directory = tempfile::tempdir().unwrap();
+    let file = directory.path().join("restart-note.txt");
+
+    // 第一次启动：写入会话消息与文件变更，然后正常停止服务。
+    let (address, stop, server, probe) = start(directory.path()).await;
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID })),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let session_id = SessionId::from(SESSION_ID);
+    append(&probe, &session_id, "u1", MessageRole::User, "edit note").await;
+    let edit_message = Message {
+        id: MessageId("a1".to_string()),
+        uuid: "uuid-a1".to_string(),
+        role: MessageRole::Assistant,
+        kind: MessageKind::Conversation,
+        content: vec![MessageBlock::ToolUse {
+            id: context_management_contracts::pending_deps::ToolUseId("toolu-restart".to_string()),
+            name: "Edit".to_string(),
+            input: edit_arguments(&file),
+        }],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
+    };
+    probe
+        .sessions()
+        .api
+        .append_message(&session_id, edit_message, None)
+        .await
+        .expect("append edit message");
+    std::fs::write(&file, "after\n").unwrap();
+    probe.emit::<ToolResultEvent>(tool_result_notice(&session_id, &file, "toolu-restart"));
+    let before_restart = wait_for_turn_diffs(address, SESSION_ID).await;
+    assert!(
+        before_restart
+            .as_array()
+            .is_some_and(|items| !items.is_empty())
+    );
+    stop_server(stop, server).await;
+
+    // 第二次启动：同一数据目录，先经 HTTP 触发会话恢复，再回退。
+    let (address, stop, server, _probe) = start(directory.path()).await;
+    let (status, messages) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/message"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{messages}");
+    let decoded: MessageWithPartsArrayWithCursor =
+        serde_json::from_value(messages.clone()).expect("message view decodes");
+    let restored: Vec<String> = decoded
+        .data
+        .iter()
+        .map(|item| message_id(&item.info).to_string())
+        .collect();
+    assert_eq!(
+        restored,
+        vec!["u1".to_string(), "a1".to_string()],
+        "重启后可达历史视图: {messages}"
+    );
+
+    // SQLite 中的文件变更跨重启保留，回退仍能查到该变更。
+    let (status, turn_diffs) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/turn-diffs"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{turn_diffs}");
+    assert!(
+        turn_diffs.as_array().is_some_and(|items| !items.is_empty()),
+        "重启后文件变更仍可从 SQLite 查询: {turn_diffs}"
+    );
+
+    std::fs::write(&file, "changed-after-restart\n").unwrap();
+    let (status, reverted) = request(
+        address,
+        "POST",
+        &format!("/api/v1/session/{SESSION_ID}/revert"),
+        Some(json!({ "messageID": "a1", "operation": "both" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{reverted}");
+    assert_eq!(
+        std::fs::read_to_string(&file).unwrap(),
+        "before\n",
+        "重启后回退仍按 SQLite 备份恢复文件: {reverted}"
+    );
+    let (status, messages) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/message"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{messages}");
+    let decoded: MessageWithPartsArrayWithCursor =
+        serde_json::from_value(messages.clone()).expect("message view decodes");
+    let after: Vec<String> = decoded
+        .data
+        .iter()
+        .map(|item| message_id(&item.info).to_string())
+        .collect();
+    assert_eq!(
+        after,
+        vec!["u1".to_string()],
+        "重启后回退的可达视图: {messages}"
+    );
+
+    let (status, turn_diffs) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/turn-diffs"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{turn_diffs}");
+    assert!(
+        turn_diffs.as_array().is_some_and(|items| items.is_empty()),
+        "重启后回退的变更被标记为已回退: {turn_diffs}"
+    );
+
+    stop_server(stop, server).await;
+}
