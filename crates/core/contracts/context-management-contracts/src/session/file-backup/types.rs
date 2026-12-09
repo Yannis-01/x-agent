@@ -13,6 +13,11 @@ pub struct FileEffectPayload {
     pub file_path: PathBuf,
     /// 文件备份引用，以 {hash}@v{n} 标识。
     pub backup_file_name: String,
+    /// SQLite 变更记录主键；用于回退成功后把该记录标记为已回退。
+    ///
+    /// 旧数据（来自内存或历史载荷）缺省为 `None`，回退仍按路径与备份名执行。
+    #[serde(default)]
+    pub record_id: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

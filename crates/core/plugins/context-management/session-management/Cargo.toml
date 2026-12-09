@@ -46,6 +46,9 @@
 [ "dependencies"."agent-runtime-activity" ]
 "path" = "../../../../common/runtime-activity"
 
+[ "dependencies"."hook-management-contracts" ]
+"workspace" = true
+
 [ "dependencies"."model-selection-contracts" ]
 "workspace" = true
 

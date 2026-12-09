@@ -1,3 +1,9 @@
-//! session-revert 的事件契约。
+//! session-revert 的业务声明。
 
+pub mod api;
 pub mod events;
+pub mod types;
+
+pub use api::*;
+pub use events::*;
+pub use types::*;

@@ -30,6 +30,7 @@ pub mod session_history;
 pub mod session_meta;
 pub mod session_meta_cwd;
 pub mod session_meta_title;
+pub mod session_revert;
 mod session_view;
 pub mod session_worktree;
 pub mod transcript;
