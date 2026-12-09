@@ -26,6 +26,8 @@ use std::sync::Arc;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method};
 use context_management_contracts::context::context_prompt_optimize::OptimizeError;
 use context_management_contracts::context::service::ContextPromptOptimizeService;
+use context_management_contracts::validate_session_id;
+use core_contracts::SessionId;
 use core_wire::requests::global::GlobalOptimizePromptBody;
 use core_wire::responses::global::{OptimizePromptResponse, OptimizePromptResponseResult};
 
@@ -69,9 +71,20 @@ async fn optimize_prompt(
         ));
     }
     let conversation_context = body.conversation_context.as_deref();
+    // 可选会话：给出时按该会话解析工作目录与会话模型；格式非法是参数错误。
+    let session_id = match body.session_id.as_deref() {
+        Some(session_id) => {
+            let id = SessionId::from(session_id.to_owned());
+            validate_session_id(&id).map_err(|_| {
+                ApiError::invalid_request(INVALID_REQUEST_CODE, "invalid session id")
+            })?;
+            Some(id)
+        }
+        None => None,
+    };
     match service
         .api
-        .optimize_prompt(&prompt, conversation_context)
+        .optimize_prompt(&prompt, conversation_context, session_id.as_ref())
         .await
     {
         Ok(text) => Ok(Json(OptimizePromptResponse {

@@ -42,12 +42,14 @@ use context_management_contracts::BoxFuture;
 use context_management_contracts::context::context_prompt_optimize::{
     ContextPromptOptimizeApi, OptimizeError,
 };
+use context_management_contracts::session::service::SessionService;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelProvider, KernelModelRequest,
-    ModelAction, ModelRole, PluginId, RequestId, SubjectId, TraceId,
+    ModelAction, ModelRef, ModelRole, PluginId, RequestId, SessionId, SubjectId, TraceId,
 };
 use model_access_contracts::ModelSelectionCatalog;
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::services::ModelSelector;
 
 use super::LOG_TARGET;
 use super::config::{OptimizeSettings, PromptOptimizerConfig};
@@ -131,6 +133,10 @@ pub struct ContextPromptOptimize {
     config: PromptOptimizerConfig,
     /// 模板 `<available_context>` 的工作目录；`None` 时取进程当前目录，取不到填 unavailable。
     working_directory: Option<String>,
+    /// 会话服务（`codeagent.context.session`）：请求带 `sessionId` 时用它取会话工作目录。
+    session: Option<Arc<SessionService>>,
+    /// 选模服务（`codeagent.model.selection`）：请求带 `sessionId` 时按会话解析 Small 角色模型。
+    selector: Option<Arc<ModelSelector>>,
 }
 
 impl ContextPromptOptimize {
@@ -141,6 +147,8 @@ impl ContextPromptOptimize {
             settings: None,
             config: PromptOptimizerConfig::default(),
             working_directory: None,
+            session: None,
+            selector: None,
         }
     }
 
@@ -151,6 +159,8 @@ impl ContextPromptOptimize {
             settings: None,
             config: PromptOptimizerConfig::default(),
             working_directory: None,
+            session: None,
+            selector: None,
         }
     }
 
@@ -166,8 +176,36 @@ impl ContextPromptOptimize {
         self
     }
 
-    /// 模板里的工作目录：优先注入值，其次进程当前目录；都取不到时返回 `None`（模板填 unavailable）。
-    fn resolved_working_directory(&self) -> Option<String> {
+    /// 注入会话服务：请求带 `sessionId` 时用它取会话工作目录。
+    pub fn with_session_service(mut self, session: Arc<SessionService>) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// 注入选模服务：请求带 `sessionId` 时按会话解析 Small 角色模型（复用会话，而不是部署默认）。
+    pub fn with_model_selector(mut self, selector: Arc<ModelSelector>) -> Self {
+        self.selector = Some(selector);
+        self
+    }
+
+    /// 模板里的工作目录：请求带会话时优先会话 cwd，其次注入值，最后进程当前目录；
+    /// 都取不到时返回 `None`（模板填 `unavailable`）。
+    ///
+    /// 会话 cwd 读不出来属于可降级的运维失败，记 debug 后继续走注入值/进程目录。
+    fn resolved_working_directory(&self, session_id: Option<&SessionId>) -> Option<String> {
+        if let (Some(session), Some(session_id)) = (self.session.as_ref(), session_id) {
+            match session.api.get_cwd(session_id) {
+                Ok(cwd) => return Some(cwd.to_string_lossy().into_owned()),
+                Err(error) => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        error = ?error,
+                        "prompt_optimize_session_cwd_unavailable"
+                    );
+                }
+            }
+        }
         self.working_directory.clone().or_else(|| {
             std::env::current_dir()
                 .ok()
@@ -191,11 +229,35 @@ impl ContextPromptOptimize {
         }
     }
 
+    /// 改写用的模型：请求带会话时按会话解析 Small 角色（复用会话选择），否则用目录的
+    /// Small 角色（目录无该角色时按其既有回退取首个可用模型）。
+    fn resolve_model(
+        &self,
+        session_id: Option<&SessionId>,
+        catalog: &LlmRuntime,
+    ) -> Option<ModelRef> {
+        if let (Some(selector), Some(session_id)) = (self.selector.as_ref(), session_id) {
+            match selector.resolve_role_for_session(session_id.as_str(), ModelRole::Small) {
+                Ok(model) => return Some(model),
+                Err(error) => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = session_id.as_str(),
+                        error = ?error,
+                        "prompt_optimize_session_model_unavailable"
+                    );
+                }
+            }
+        }
+        catalog.role_model(None, None, ModelRole::Small)
+    }
+
     /// 改写的完整流程；顺序即设计稿顺序。
     async fn optimize(
         &self,
         prompt: &str,
         conversation_context: Option<&str>,
+        session_id: Option<&SessionId>,
     ) -> Result<String, OptimizeError> {
         // ① 空输入：调用方参数错误，不带错误说明。
         if prompt.trim().is_empty() {
@@ -236,7 +298,7 @@ impl ContextPromptOptimize {
         // ⑥ 按设计侧给的模板组装自包含用户消息：待改写文本 + 工作目录 + 最近对话 + 字符上限。
         let user_prompt = build_user_prompt(
             body,
-            self.resolved_working_directory(),
+            self.resolved_working_directory(session_id),
             conversation_context,
             max_output_length,
         );
@@ -260,7 +322,7 @@ impl ContextPromptOptimize {
         );
         // ⑦ 小模型调用：网络失败、限流、超时与异常统一收敛成 `Api` 错误，不外泄堆栈。
         let optimized = match self
-            .query_small_model(&user_prompt, remaining_tokens, &config)
+            .query_small_model(&user_prompt, remaining_tokens, &config, session_id)
             .await
         {
             Ok(optimized) => optimized,
@@ -307,13 +369,15 @@ impl ContextPromptOptimize {
         user_prompt: &str,
         remaining_tokens: u64,
         config: &PromptOptimizerConfig,
+        session_id: Option<&SessionId>,
     ) -> Result<String, ModelQueryFailure> {
         let Some(catalog) = self.catalog.as_ref() else {
             tracing::debug!(target: LOG_TARGET, "prompt_optimize_catalog_absent");
             return Err(ModelQueryFailure::CatalogAbsent);
         };
-        let Some((model, provider)) = catalog
-            .role_model(None, None, ModelRole::Small)
+        // 有会话时按会话解析 Small 角色（复用会话选择），否则用目录的 Small 角色。
+        let Some((model, provider)) = self
+            .resolve_model(session_id, catalog)
             .and_then(|model| catalog.resolve(&model).map(|provider| (model, provider)))
         else {
             tracing::debug!(target: LOG_TARGET, "prompt_optimize_model_unavailable");
@@ -715,8 +779,9 @@ impl ContextPromptOptimizeApi for ContextPromptOptimize {
         &'a self,
         prompt: &'a str,
         conversation_context: Option<&'a str>,
+        session_id: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<String, OptimizeError>> {
-        Box::pin(self.optimize(prompt, conversation_context))
+        Box::pin(self.optimize(prompt, conversation_context, session_id))
     }
 }
 

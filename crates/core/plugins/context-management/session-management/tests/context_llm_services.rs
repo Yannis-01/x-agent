@@ -131,7 +131,7 @@ async fn optimize_service_rewrites_the_draft_through_the_published_service() {
 
     let rewritten = optimize
         .api
-        .optimize_prompt("把这段草稿改清楚", None)
+        .optimize_prompt("把这段草稿改清楚", None, None)
         .await
         .unwrap();
 

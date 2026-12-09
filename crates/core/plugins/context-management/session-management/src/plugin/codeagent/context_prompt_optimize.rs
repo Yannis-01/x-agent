@@ -30,9 +30,11 @@ use std::sync::Arc;
 
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::context::service::ContextPromptOptimizeService;
+use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{Context, InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_runtime_services::http_server::HttpServerService;
 use model_access_contracts::services::LlmRuntime;
+use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::context_prompt_optimize::config::{OptimizeSettings, WorkspaceSettings};
 use crate::codeagent::context_prompt_optimize::{ContextPromptOptimize, LOG_TARGET};
@@ -75,6 +77,8 @@ impl Plugin for ContextPromptOptimizePlugin {
         // 三个依赖都按可选装配：缺席时插件仍激活，调用返回可回退的错误或使用默认配置。
         InjectSpec::none()
             .optional::<LlmRuntime>()
+            .optional::<SessionService>()
+            .optional::<ModelSelector>()
             .optional::<ConfigSchemaRegistry>()
             .optional::<SettingsProvider>()
             .optional::<HttpServerService>()
@@ -93,6 +97,15 @@ impl Plugin for ContextPromptOptimizePlugin {
         let instance = match settings_reader(&context).await {
             Some(settings) => instance.with_settings(settings),
             None => instance,
+        };
+        // 会话与选模服务都可选：请求带 `sessionId` 时用于解析工作目录与会话模型。
+        let instance = match context.service_snapshot::<SessionService>() {
+            Ok(session) => instance.with_session_service(session),
+            Err(_) => instance,
+        };
+        let instance = match context.service_snapshot::<ModelSelector>() {
+            Ok(selector) => instance.with_model_selector(selector),
+            Err(_) => instance,
         };
         let service = Arc::new(ContextPromptOptimizeService {
             api: Box::new(instance),

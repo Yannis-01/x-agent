@@ -27,6 +27,7 @@ use crate::codeagent::context_prompt_optimize::config::{
     DEFAULT_MAX_OUTPUT_CHARS, OptimizeSettings, PromptOptimizerConfig, SETTINGS_KEY,
     SETTINGS_OWNER, WorkspaceSettings, config_from_view, register_fields,
 };
+use crate::support::FakeSession;
 use crate::support::fake_model::{
     FakeModel, ModelCallLog, RecordedModelCall, Reply, empty_catalog, fake_catalog, fake_model,
     recorded_calls,
@@ -64,7 +65,7 @@ async fn blank_inputs_are_parameter_errors_without_a_model_call() {
     let (api, log) = small_model(Reply::Text("unused"));
     for prompt in ["", "   ", "\n\t "] {
         assert_eq!(
-            api.optimize_prompt(prompt, None).await,
+            api.optimize_prompt(prompt, None, None).await,
             Err(OptimizeError::Api { message: None }),
             "空输入不带错误说明：{prompt:?}"
         );
@@ -80,7 +81,7 @@ async fn pure_slash_commands_are_returned_verbatim_without_a_model_call() {
     // 两个独立判定分支：斜杠后无实际内容、整体只有 `/命令`。
     for prompt in ["/compact", "/compact   ", "/"] {
         assert_eq!(
-            api.optimize_prompt(prompt, None).await,
+            api.optimize_prompt(prompt, None, None).await,
             Ok(prompt.to_owned()),
             "纯斜杠命令原样返回：{prompt:?}"
         );
@@ -93,7 +94,7 @@ async fn the_slash_prefix_is_kept_verbatim_in_the_final_text() {
     let (api, log) = small_model(Reply::Text("Fix the login flow."));
     let prompt = "/fix   why does login fail";
     assert_eq!(
-        api.optimize_prompt(prompt, None).await.unwrap(),
+        api.optimize_prompt(prompt, None, None).await.unwrap(),
         "/fix   Fix the login flow.",
         "命令词与分隔空白都原样回拼"
     );
@@ -134,7 +135,7 @@ fn output_length_is_tiered_and_capped() {
 async fn the_tier_is_computed_from_the_text_after_the_slash_prefix() {
     let (api, log) = small_model(Reply::Text("Rewrite it."));
     // 去掉 `/rotate` 与一个空格后剩 19 个字符：短输入档 800，而不是整条输入的 27 个字符。
-    api.optimize_prompt("/rotate why does login fail", None)
+    api.optimize_prompt("/rotate why does login fail", None, None)
         .await
         .unwrap();
     let calls = recorded_calls(&log);
@@ -184,7 +185,7 @@ async fn missing_references_are_appended_to_the_optimized_text() {
     let (api, _) = small_model(Reply::Text("Explain the pasted text."));
     let prompt = "explain [Pasted text #1 +3 lines] from @src/main.rs";
     assert_eq!(
-        api.optimize_prompt(prompt, None).await.unwrap(),
+        api.optimize_prompt(prompt, None, None).await.unwrap(),
         "Explain the pasted text.\n\n[Pasted text #1 +3 lines] @src/main.rs",
         "缺失引用以追加方式拼回尾部"
     );
@@ -195,9 +196,13 @@ async fn references_kept_by_the_model_are_not_appended_again() {
     let kept = "Explain [Pasted text #1 +3 lines] from @src/main.rs.";
     let (api, _) = small_model(Reply::Text(kept));
     assert_eq!(
-        api.optimize_prompt("explain [Pasted text #1 +3 lines] from @src/main.rs", None)
-            .await
-            .unwrap(),
+        api.optimize_prompt(
+            "explain [Pasted text #1 +3 lines] from @src/main.rs",
+            None,
+            None
+        )
+        .await
+        .unwrap(),
         kept,
         "优化结果已有的引用不重复追加"
     );
@@ -231,7 +236,7 @@ async fn overlong_results_are_rejected_with_the_original_prompt() {
     let (api, _) = small_model(Reply::Text(long));
     let prompt = "/fix make it shorter";
     assert_eq!(
-        api.optimize_prompt(prompt, None).await,
+        api.optimize_prompt(prompt, None, None).await,
         Err(OptimizeError::OutputTooLong {
             original: prompt.to_owned()
         }),
@@ -248,12 +253,12 @@ async fn the_configured_cap_applies_to_the_final_text() {
     });
     // 只算改写文本时 10 字符未超限。
     assert_eq!(
-        api.optimize_prompt("xxxxxxxxxx", None).await.unwrap(),
+        api.optimize_prompt("xxxxxxxxxx", None, None).await.unwrap(),
         "abcdefghij"
     );
     // 含斜杠前缀的最终文本才是计长对象：`/abc ` + 10 字符 = 15 > 12。
     assert_eq!(
-        api.optimize_prompt("/abc xxxxxxxxxx", None).await,
+        api.optimize_prompt("/abc xxxxxxxxxx", None, None).await,
         Err(OptimizeError::OutputTooLong {
             original: "/abc xxxxxxxxxx".to_owned()
         })
@@ -266,7 +271,7 @@ async fn the_configured_cap_applies_to_the_final_text() {
 async fn model_failures_become_api_errors() {
     let (api, log) = small_model(Reply::Fail);
     let error = api
-        .optimize_prompt("make this clearer", None)
+        .optimize_prompt("make this clearer", None, None)
         .await
         .unwrap_err();
     let OptimizeError::Api {
@@ -291,7 +296,7 @@ async fn a_model_that_never_answers_times_out() {
     });
     let started = Instant::now();
     assert_eq!(
-        api.optimize_prompt("make this clearer", None).await,
+        api.optimize_prompt("make this clearer", None, None).await,
         Err(OptimizeError::Api {
             message: Some("model call timed out".to_owned())
         })
@@ -307,7 +312,7 @@ async fn empty_model_replies_become_api_errors() {
     for reply in ["", "  \n\t "] {
         let (api, _) = small_model(Reply::Text(reply));
         assert_eq!(
-            api.optimize_prompt("make this clearer", None).await,
+            api.optimize_prompt("make this clearer", None, None).await,
             Err(OptimizeError::Api {
                 message: Some("Empty response from model".to_owned())
             }),
@@ -320,7 +325,7 @@ async fn empty_model_replies_become_api_errors() {
 async fn a_missing_catalog_is_reported_without_panicking() {
     let api = ContextPromptOptimize::without_catalog();
     assert_eq!(
-        api.optimize_prompt("make this clearer", None).await,
+        api.optimize_prompt("make this clearer", None, None).await,
         Err(OptimizeError::Api {
             message: Some("model catalog unavailable".to_owned())
         })
@@ -331,7 +336,7 @@ async fn a_missing_catalog_is_reported_without_panicking() {
 async fn an_empty_catalog_is_reported_as_an_unavailable_model() {
     let api = ContextPromptOptimize::new(Arc::new(empty_catalog(model_ref("missing"))));
     assert_eq!(
-        api.optimize_prompt("make this clearer", None).await,
+        api.optimize_prompt("make this clearer", None, None).await,
         Err(OptimizeError::Api {
             message: Some("small model unavailable".to_owned())
         })
@@ -358,7 +363,7 @@ async fn the_request_goes_to_the_small_model_with_a_single_shot_context() {
     });
     let prompt = "why does the login check fail";
     assert_eq!(
-        api.optimize_prompt(prompt, Some("assistant: which login? "))
+        api.optimize_prompt(prompt, Some("assistant: which login? "), None)
             .await
             .unwrap(),
         "Rewrite the failing login check."
@@ -397,7 +402,7 @@ async fn the_request_goes_to_the_small_model_with_a_single_shot_context() {
 #[tokio::test]
 async fn a_blank_conversation_context_is_not_sent() {
     let (api, log) = small_model(Reply::Text("Clearer rewrite."));
-    api.optimize_prompt("make it clearer", Some("   "))
+    api.optimize_prompt("make it clearer", Some("   "), None)
         .await
         .unwrap();
     let calls = recorded_calls(&log);
@@ -413,7 +418,7 @@ async fn a_blank_conversation_context_is_not_sent() {
 #[tokio::test]
 async fn the_template_is_self_contained_with_policy_context_and_constraints() {
     let (api, log) = small_model(Reply::Text("Clearer rewrite."));
-    api.optimize_prompt("trim the noisy log", Some("user: logs are too long"))
+    api.optimize_prompt("trim the noisy log", Some("user: logs are too long"), None)
         .await
         .unwrap();
     let calls = recorded_calls(&log);
@@ -468,7 +473,7 @@ async fn absent_context_blocks_are_marked_unavailable() {
         &log,
     )])
     .with_working_directory(Some("   ".to_owned()));
-    api.optimize_prompt("trim the noisy log", None)
+    api.optimize_prompt("trim the noisy log", None, None)
         .await
         .unwrap();
     let calls = recorded_calls(&log);
@@ -531,7 +536,9 @@ async fn the_enabled_flag_is_read_but_never_checked() {
         ..PromptOptimizerConfig::default()
     });
     assert_eq!(
-        api.optimize_prompt("make it clearer", None).await.unwrap(),
+        api.optimize_prompt("make it clearer", None, None)
+            .await
+            .unwrap(),
         "Clearer rewrite."
     );
 }
@@ -872,7 +879,7 @@ async fn the_settings_reader_supplies_the_limits_used_by_the_optimization() {
         ..PromptOptimizerConfig::default()
     })));
     assert_eq!(
-        api.optimize_prompt("make it clearer", None).await,
+        api.optimize_prompt("make it clearer", None, None).await,
         Err(OptimizeError::OutputTooLong {
             original: "make it clearer".to_owned()
         }),
@@ -895,7 +902,7 @@ async fn the_settings_reader_supplies_the_model_timeout() {
         })));
     let started = Instant::now();
     assert_eq!(
-        api.optimize_prompt("make this clearer", None).await,
+        api.optimize_prompt("make this clearer", None, None).await,
         Err(OptimizeError::Api {
             message: Some("model call timed out".to_owned())
         })
@@ -915,7 +922,66 @@ async fn the_enabled_flag_from_the_settings_service_is_read_but_never_checked() 
         ..PromptOptimizerConfig::default()
     })));
     assert_eq!(
-        api.optimize_prompt("make it clearer", None).await.unwrap(),
+        api.optimize_prompt("make it clearer", None, None)
+            .await
+            .unwrap(),
         "Clearer rewrite."
+    );
+}
+
+// ─── 可选会话：工作目录 ────────────────────────────────────────────────────
+
+/// 请求带 `sessionId` 时，模板 `<available_context>` 用该会话的工作目录。
+#[tokio::test]
+async fn a_given_session_supplies_the_working_directory() {
+    let (api, log) = small_model(Reply::Text("Cleaner."));
+    let fake = FakeSession::new();
+    let session_id = SessionId::from("11111111-2222-3333-4444-555555555555");
+    fake.register(&session_id);
+    let expected = fake.cwd().to_string_lossy().into_owned();
+    let api = api
+        .with_session_service(Arc::new(SessionService {
+            api: Box::new(fake),
+        }))
+        .with_working_directory(Some("/injected-fallback".to_owned()));
+
+    api.optimize_prompt("trim the noisy log", None, Some(&session_id))
+        .await
+        .unwrap();
+
+    let calls = recorded_calls(&log);
+    let prompt = prompt_of(&calls[0]);
+    assert!(
+        prompt.contains(&format!(
+            "<available_context>\n{expected}\n</available_context>"
+        )),
+        "会话 cwd 优先：{prompt}"
+    );
+    assert!(
+        !prompt.contains("/injected-fallback"),
+        "注入值不生效：{prompt}"
+    );
+}
+
+/// 会话不存在（读不到 cwd）时退回注入值，并记 debug 日志，不中断生成。
+#[tokio::test]
+async fn an_unknown_session_falls_back_to_the_injected_working_directory() {
+    let (api, log) = small_model(Reply::Text("Cleaner."));
+    let session_id = SessionId::from("11111111-2222-3333-4444-555555555555");
+    let api = api
+        .with_session_service(Arc::new(SessionService {
+            api: Box::new(FakeSession::new()),
+        }))
+        .with_working_directory(Some("/injected-fallback".to_owned()));
+
+    api.optimize_prompt("trim the noisy log", None, Some(&session_id))
+        .await
+        .unwrap();
+
+    let calls = recorded_calls(&log);
+    let prompt = prompt_of(&calls[0]);
+    assert!(
+        prompt.contains("<available_context>\n/injected-fallback\n</available_context>"),
+        "回退到注入值：{prompt}"
     );
 }
