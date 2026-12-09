@@ -200,7 +200,7 @@ impl LocalService {
                     .unwrap_or_else(|| {
                         (
                             ModelRef {
-                                provider_id: String::new(),
+                                provider_id: None,
                                 model_id: String::new(),
                             },
                             Vec::new(),
@@ -382,7 +382,12 @@ impl LocalService {
                             model,
                             previous_default,
                             source,
-                            &|model| names.get(&model.provider_id)?.get(&model.model_id).cloned(),
+                            &|model| {
+                                names
+                                    .get(model.provider_id.as_deref()?)?
+                                    .get(&model.model_id)
+                                    .cloned()
+                            },
                         )
                     },
                 );
@@ -474,9 +479,14 @@ impl LocalService {
         }
         self.require_no_wasi_routes()?;
         let model = provider.model_ref();
+        // 回环提供方总是带有自己的接入标识。
+        let provider_id = model
+            .provider_id
+            .clone()
+            .expect("the loopback provider always carries its provider id");
         let info = ModelProviderInfo {
-            id: model.provider_id.clone(),
-            name: model.provider_id.clone(),
+            id: provider_id.clone(),
+            name: provider_id,
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
         };

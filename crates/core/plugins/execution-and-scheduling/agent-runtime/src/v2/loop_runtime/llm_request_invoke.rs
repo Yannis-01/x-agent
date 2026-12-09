@@ -95,7 +95,7 @@ fn reply_model(input: &LoopInput) -> ReplyModel {
     ReplyModel {
         provider_id: selected
             .as_ref()
-            .map(|selected| selected.provider_id.clone())
+            .and_then(|selected| selected.provider_id.clone())
             .unwrap_or_default(),
         model_id: selected
             .as_ref()
@@ -112,7 +112,7 @@ pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
         return None;
     }
     Some(ModelRef {
-        provider_id: selected.provider.clone(),
+        provider_id: Some(selected.provider.clone()),
         model_id: selected.model.clone(),
     })
 }
@@ -131,7 +131,7 @@ async fn request_model(
     };
     let signal = request.signal.clone();
     let target = configured_model(&ctx.input).map(|selected| ModelTargetOptions {
-        route: Some(selected.provider_id),
+        route: selected.provider_id,
         model_id: Some(selected.model_id),
     });
     let controls = ctx

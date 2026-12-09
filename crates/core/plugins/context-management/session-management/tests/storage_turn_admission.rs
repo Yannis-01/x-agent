@@ -105,11 +105,11 @@ fn switching_selection_preserves_pinned_model_and_rejects_stale_admission() {
     store.create_legacy_local_session("other").unwrap();
     let owner = TurnAdmissionScope::Owner("local-user");
     let initial = ModelRef {
-        provider_id: "first".into(),
+        provider_id: Some("first".into()),
         model_id: "model-a".into(),
     };
     let target = ModelRef {
-        provider_id: "second".into(),
+        provider_id: Some("second".into()),
         model_id: "model-b".into(),
     };
     let provider = Some(AdmissionProvider {
@@ -232,11 +232,11 @@ fn a_single_turn_override_replays_after_restart_and_never_changes_session_select
     let scope = TurnAdmissionScope::Owner("local-user");
     store.create_legacy_local_session("session").unwrap();
     let session_model = ModelRef {
-        provider_id: "session-provider".into(),
+        provider_id: Some("session-provider".into()),
         model_id: "base".into(),
     };
     let override_model = ModelRef {
-        provider_id: "override-provider".into(),
+        provider_id: Some("override-provider".into()),
         model_id: "vendor/chat".into(),
     };
     store

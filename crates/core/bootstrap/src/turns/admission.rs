@@ -79,7 +79,7 @@ pub(crate) fn execute_submit(
     );
     submission.client_capabilities = input.client_capabilities;
     submission.model = input.model.map(|model| ModelRef {
-        provider_id: model.provider_id,
+        provider_id: Some(model.provider_id),
         model_id: model.model_id,
     });
     if submission.validate().is_err() {

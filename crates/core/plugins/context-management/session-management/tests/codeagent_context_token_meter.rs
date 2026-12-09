@@ -20,7 +20,7 @@ use core_contracts::SessionId;
 /// 测试用模型引用：计量只关心模型名，接入方固定为 `test`。
 fn model_ref(model_id: &str) -> ModelRef {
     ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: model_id.to_owned(),
     }
 }

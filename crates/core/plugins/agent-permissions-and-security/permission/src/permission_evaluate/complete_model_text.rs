@@ -255,7 +255,7 @@ impl CompleteModelText for ModelServiceTextCompletion {
                         .map_err(|_| role_unavailable())?
                         .map_err(|_| role_unavailable())?;
                     Some(ModelTargetOptions {
-                        route: Some(model.provider_id),
+                        route: model.provider_id.clone(),
                         model_id: Some(model.model_id),
                     })
                 }

@@ -56,7 +56,7 @@ fn request(messages: Vec<AdapterMessage>) -> RequestContext {
             revision_id: "1".to_owned(),
         },
         model: ModelRef {
-            provider_id: "test".to_owned(),
+            provider_id: Some("test".to_owned()),
             model_id: "test-model".to_owned(),
         },
         query_source: QuerySource("repl_main_thread".to_owned()),

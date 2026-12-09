@@ -49,7 +49,7 @@ pub fn initial_transcript_model(
                 )
                 .find_map(|id| {
                     let model = ModelRef {
-                        provider_id: provider.id.clone(),
+                        provider_id: Some(provider.id.clone()),
                         model_id: id.clone(),
                     };
                     let capabilities = catalog.model_capabilities_for(scope, &model)?;

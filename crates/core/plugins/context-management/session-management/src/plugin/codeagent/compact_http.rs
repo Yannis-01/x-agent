@@ -156,7 +156,7 @@ fn summarize_request(body: SessionSummarizeBody) -> CompactRequest {
         message_id: body.message_id.map(MessageId),
         direction,
         model: ModelRef {
-            provider_id: body.provider_id,
+            provider_id: Some(body.provider_id),
             model_id: body.model_id,
         },
         deadline: Instant::now() + SUMMARY_TIMEOUT,

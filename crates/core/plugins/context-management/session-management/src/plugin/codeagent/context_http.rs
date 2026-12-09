@@ -79,7 +79,7 @@ pub(crate) fn register(
 /// 计量需要一个模型来解析有效的上下文窗口；会话模型不可得时才用这个占位模型。
 fn default_model() -> ModelRef {
     ModelRef {
-        provider_id: "context".to_owned(),
+        provider_id: Some("context".to_owned()),
         model_id: "context".to_owned(),
     }
 }

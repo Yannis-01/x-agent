@@ -47,14 +47,14 @@ async fn prepared_turn_stream_keeps_pinned_budget_and_failed_usage() {
     }
 
     let model = ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "model".into(),
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(TurnFixture);
     let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "test".into(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
@@ -150,7 +150,7 @@ fn configured_fixture(
     profile: Option<&'static str>,
 ) -> (LlmRuntime, ModelRef, Arc<AtomicUsize>) {
     let model = ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "org/model".into(),
     };
     let sends = Arc::new(AtomicUsize::new(0));
@@ -162,7 +162,7 @@ fn configured_fixture(
     let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "test provider".into(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
@@ -176,11 +176,11 @@ fn configured_fixture(
 async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes() {
     let model_id = "org/model";
     let first = ModelRef {
-        provider_id: "provider-a".into(),
+        provider_id: Some("provider-a".into()),
         model_id: model_id.into(),
     };
     let second = ModelRef {
-        provider_id: "provider-b".into(),
+        provider_id: Some("provider-b".into()),
         model_id: model_id.into(),
     };
     let first_sends = Arc::new(AtomicUsize::new(0));
@@ -196,8 +196,8 @@ async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes
         })
     };
     let provider = |model: &ModelRef| ModelProviderInfo {
-        id: model.provider_id.clone(),
-        name: model.provider_id.clone(),
+        id: model.provider_id.clone().unwrap(),
+        name: model.provider_id.clone().unwrap(),
         models: vec![model.model_id.clone()],
         default_model: model.model_id.clone(),
     };
@@ -249,7 +249,7 @@ async fn model_id_only_uses_first_visible_provider_and_preserves_explicit_routes
 
     let scope = ModelRouteScope::new("owner", Some("project".into()));
     let _scope = catalog
-        .register_scoped_adapters(&scope, Vec::new(), vec![first.provider_id])
+        .register_scoped_adapters(&scope, Vec::new(), vec![first.provider_id.unwrap()])
         .unwrap();
     let scoped = ScopedModelRuntime::for_catalog(
         &catalog,
@@ -499,7 +499,7 @@ async fn window_reports_the_same_declared_limits_for_catalogue_and_bound_turn() 
     );
     let runtime = runtime(&catalog);
     let target = ModelTargetOptions {
-        route: Some(model.provider_id.clone()),
+        route: model.provider_id.clone(),
         model_id: Some(model.model_id.clone()),
     };
     let window = runtime.model_context_window(Some(target)).await.unwrap();
@@ -623,11 +623,11 @@ impl ModelSelectionBackend for SessionSelectorFixture {
 #[tokio::test]
 async fn missing_session_uses_only_the_current_requests_agent_model() {
     let model = ModelRef {
-        provider_id: "test".into(),
+        provider_id: Some("test".into()),
         model_id: "org/instance-model".into(),
     };
     let default_model = ModelRef {
-        provider_id: model.provider_id.clone(),
+        provider_id: Some(model.provider_id.clone().unwrap()),
         model_id: "org/default-model".into(),
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(FakeModel {
@@ -641,7 +641,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
     let catalog = crate::model_catalog(
         default_model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "Test provider".into(),
             models: vec![model.model_id.clone(), default_model.model_id.clone()],
             default_model: default_model.model_id.clone(),
@@ -704,7 +704,7 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
 
     let explicit = PrepareCallOptions {
         target: Some(ModelTargetOptions {
-            route: Some(default_model.provider_id.clone()),
+            route: default_model.provider_id.clone(),
             model_id: Some(default_model.model_id.clone()),
         }),
         controls: None,
@@ -748,19 +748,19 @@ async fn missing_session_uses_only_the_current_requests_agent_model() {
 #[tokio::test]
 async fn initial_session_without_defaults_dispatches_to_available_text_model() {
     let image = ModelRef {
-        provider_id: "a-image".into(),
+        provider_id: Some("a-image".into()),
         model_id: "image".into(),
     };
     let alternative = ModelRef {
-        provider_id: "b-text".into(),
+        provider_id: Some("b-text".into()),
         model_id: "a-other".into(),
     };
     let expected = ModelRef {
-        provider_id: "b-text".into(),
+        provider_id: Some("b-text".into()),
         model_id: "z-preferred".into(),
     };
     let later = ModelRef {
-        provider_id: "c-text".into(),
+        provider_id: Some("c-text".into()),
         model_id: "text".into(),
     };
     let sends = Arc::new(AtomicUsize::new(0));
@@ -780,13 +780,13 @@ async fn initial_session_without_defaults_dispatches_to_available_text_model() {
     let expected_adapter = adapter(vec![Modality::Text], vec![Modality::Text], sends.clone());
     let other_adapter = adapter(vec![Modality::Text], vec![Modality::Text], Arc::default());
     let provider = |default: &ModelRef, models: Vec<String>| ModelProviderInfo {
-        id: default.provider_id.clone(),
-        name: default.provider_id.clone(),
+        id: default.provider_id.clone().unwrap(),
+        name: default.provider_id.clone().unwrap(),
         models,
         default_model: default.model_id.clone(),
     };
     let missing_default = ModelRef {
-        provider_id: "absent".into(),
+        provider_id: Some("absent".into()),
         model_id: "absent".into(),
     };
     let image_provider = provider(&image, vec![image.model_id.clone()]);

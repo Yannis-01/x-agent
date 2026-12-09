@@ -58,7 +58,7 @@ async fn check_window(settings_path: &Path, provider: Option<&str>) -> Option<Mo
     let declaration: Value =
         serde_json::from_slice(&bytes).expect("could not read declared limits");
     let enterprise = &declaration["enterprise"];
-    let local = &enterprise["providers"][model.provider_id.as_str()]["modelCapabilities"]
+    let local = &enterprise["providers"][model.provider_id.as_deref().unwrap_or_default()]["modelCapabilities"]
         [model.model_id.as_str()];
     let common = &enterprise["modelCapabilities"][model.model_id.as_str()];
     let limit = |field: &str| {
@@ -169,7 +169,7 @@ async fn live_settings_read_configured_window() {
     if let Some(window) = check_window(Path::new(&path), provider.as_deref()).await {
         println!(
             "provider={} model={} context_window={} max_input_tokens={:?} max_output_tokens={:?}",
-            window.model.provider_id,
+            window.model.provider_id.as_deref().unwrap_or_default(),
             window.model.model_id,
             window.context_window,
             window.max_input_tokens,

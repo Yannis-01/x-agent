@@ -25,7 +25,7 @@ struct Catalog(Arc<LlmRuntime>);
 /// 没有任何接入的模型目录；`marker` 是接入 ID，用来区分不同的目录。
 fn catalog(marker: &str) -> Arc<LlmRuntime> {
     Arc::new(empty_catalog(ModelRef {
-        provider_id: marker.into(),
+        provider_id: Some(marker.into()),
         model_id: "model".into(),
     }))
 }
@@ -110,7 +110,7 @@ async fn a_late_or_replaced_catalog_is_resolved_by_restarting_the_consumer() {
     let activations: Activations = Default::default();
     let _consumer = consumer(&runtime, &activations).await;
     let marker = |activations: &Activations| {
-        resolved(activations).map(|catalog| catalog.deployment_default().provider_id.clone())
+        resolved(activations).and_then(|catalog| catalog.deployment_default().provider_id.clone())
     };
     assert_eq!(marker(&activations), None);
 

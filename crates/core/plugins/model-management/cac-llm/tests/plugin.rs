@@ -91,7 +91,7 @@ async fn catalog_keeps_provider_identity_for_same_model_id() {
     let first_calls = Arc::new(AtomicUsize::new(0));
     let second_calls = Arc::new(AtomicUsize::new(0));
     let model_ref = |provider_id: &str| ModelRef {
-        provider_id: provider_id.into(),
+        provider_id: Some(provider_id.into()),
         model_id: "shared".into(),
     };
     let registration = |id: &str, calls: &Arc<AtomicUsize>| ProviderRegistration {
