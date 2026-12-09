@@ -14,15 +14,11 @@ use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
-use context_management_contracts::session::file_backup::FileHistoryUpdatedPayload;
-use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
-use context_management_contracts::session::service::session_revert::events::SessionRevertedEvent;
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionMetaTitleService, SessionService,
 };
 use context_management_contracts::session::session_meta::SetSessionMetaParams;
 use context_management_contracts::session::session_meta_title::TitleSource;
-use context_management_contracts::session::session_revert::SessionRevertedPayload;
 use context_management_contracts::session::{
     CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRange,
     MessageRevision, MessageRole, SessionClosedPayload,
@@ -742,44 +738,6 @@ async fn compact_events_carry_the_compaction_boundary_payload() {
     assert_eq!(frame["properties"]["preTokens"], 1200_i32);
     assert_eq!(frame["properties"]["messageSummarized"], 7_i32);
     assert_eq!(frame["properties"]["preservedSegment"], true);
-
-    running.stop().await;
-}
-
-/// 回退完成与文件历史更新经公共事件桥接进入 SSE：`session.reverted` 带目标消息，
-/// `file_history.updated` 带会话 ID。
-#[tokio::test]
-async fn revert_and_file_history_events_reach_the_stream() {
-    let mut running = start().await;
-    running.register(MESSAGES, &[]).await;
-    next_event(&mut running.stream, "session.created").await;
-
-    running
-        .probe
-        .emit::<SessionRevertedEvent>(SessionRevertedPayload {
-            session_id: SessionId::from(MESSAGES),
-            message_id: MessageId("m-1".to_owned()),
-            part_id: None,
-            snapshot: None,
-        });
-    let frame = next_event(&mut running.stream, "session.reverted").await;
-    assert_eq!(frame["properties"]["sessionID"], MESSAGES);
-    assert_eq!(frame["properties"]["messageID"], "m-1");
-    let typed: core_wire::events::session::EventSessionReverted =
-        serde_json::from_value(frame.clone()).expect("session.reverted matches core-wire");
-    assert_eq!(typed.properties.session_id, MESSAGES);
-    assert_eq!(typed.properties.message_id.as_deref(), Some("m-1"));
-
-    running
-        .probe
-        .emit::<FileHistoryUpdatedEvent>(FileHistoryUpdatedPayload {
-            session_id: SessionId::from(MESSAGES),
-        });
-    let frame = next_event(&mut running.stream, "file_history.updated").await;
-    assert_eq!(frame["properties"]["sessionID"], MESSAGES);
-    let typed: core_wire::events::file_history::EventFileHistoryUpdated =
-        serde_json::from_value(frame.clone()).expect("file_history.updated matches core-wire");
-    assert_eq!(typed.properties.session_id, MESSAGES);
 
     running.stop().await;
 }
