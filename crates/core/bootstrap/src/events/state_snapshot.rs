@@ -6,7 +6,9 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use context_management_contracts::session::ListSessionsParams;
-use core_wire::responses::event::{EventSnapshot, EventSnapshotState};
+use core_wire::responses::event::{
+    EventSnapshot, EventSnapshotSession, EventSnapshotSessionTime, EventSnapshotState,
+};
 
 pub(super) async fn snapshot(state: ServerState, workspace: String) -> Response {
     let Some(bus) = state.sse_event_bus() else {
@@ -41,12 +43,25 @@ pub(super) async fn snapshot(state: ServerState, workspace: String) -> Response 
         }
         _ => return unavailable(),
     };
-    let sessions: Vec<_> = records.into_iter().map(|session| serde_json::json!({
-        "session_id": session.info.id.as_str(), "directory": session.info.directory,
-        "title": session.title, "tag": session.tag, "metadata": session.metadata,
-        "time": { "created": session.info.time.created, "updated": session.info.time.updated },
-        "parent_id": session.info.parent_id,
-    })).collect();
+    // Match the typed wire contract while preserving the existing snapshot fields and nulls.
+    let sessions = records
+        .into_iter()
+        .map(|session| EventSnapshotSession {
+            session_id: session.info.id.as_str().to_owned(),
+            directory: session.info.directory.to_string_lossy().into_owned(),
+            title: session.title,
+            tag: session.tag,
+            metadata: session.metadata.into_iter().collect(),
+            time: EventSnapshotSessionTime {
+                created: session.info.time.created,
+                updated: session.info.time.updated,
+            },
+            parent_id: session
+                .info
+                .parent_id
+                .map(|parent_id| parent_id.as_str().to_owned()),
+        })
+        .collect();
     let snapshot = EventSnapshot {
         schema_version: 2,
         source: "session-service".into(),

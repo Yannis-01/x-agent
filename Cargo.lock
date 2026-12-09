@@ -2346,7 +2346,7 @@ dependencies = [
 [[package]]
 name = "core-wire"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git#34640cd94f39fb38eb2933d7475161cc119a868f"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=2d2d42ff8e14db1a3cce4bde73da7da750c3d2ff#2d2d42ff8e14db1a3cce4bde73da7da750c3d2ff"
 dependencies = [
  "schemars 1.2.3",
  "serde",

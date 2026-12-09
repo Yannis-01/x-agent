@@ -97,7 +97,8 @@ members = [
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
+# Isolate the SSE wire fix until the remaining consumers support optional model provider IDs.
+core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "2d2d42ff8e14db1a3cce4bde73da7da750c3d2ff" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
