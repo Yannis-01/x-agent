@@ -60,6 +60,14 @@
 - **WHEN** 旧槽位的值为 `"old"`，随后调用 `set_tag(None)`
 - **THEN** `get_tag` 返回 `None`
 
+### Requirement: Tags reach sessions that are not open in this process
+
+标签的写入与清除 SHALL 对未在本进程打开的会话（服务重启后尚未加载，或已经关闭）同样生效，不要求先打开会话；归档通道 `set_archived` SHALL 同样如此。
+
+#### Scenario: Tag a session that was never opened
+- **WHEN** 会话只有转录、在本进程没有活跃登记，依次调用 `set_tag("feat")`、`get_tag`、`set_tag(None)`、`get_tag`
+- **THEN** 两次读取依次为 `Some("feat")` 与 `None`
+
 ### Requirement: session.update dispatches tag and time.archived
 
 `session.update` SHALL 把 `tag` 交给 `session-meta-tag`（显式 `null` 表示移除），把 `time` 交给 `session-archive`（`archived` 有值即归档，缺省即取消归档），提交顺序为权限模式、标题、标签、归档；响应 SHALL 带写入后的实际值。标签服务或归档服务缺席时 SHALL 返回 500；`Rejected` 与 `NotActive` SHALL 映射为 400。wire 契约不接受显式的 `archived: null`，带它的请求在解析阶段即被拒绝。

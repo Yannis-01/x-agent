@@ -281,6 +281,9 @@ impl SessionMetaTitle {
     /// 占位标题跳过落盘（AR-ST-05）；`Auto` 来源在已有有效非占位标题时被拒绝，用户命名优先
     /// （AR-ST-04 前置门控）。`full_path` 是源码跨会话写文件的参数，目标态事实按会话经
     /// session-meta 提交，保留参数只为契约兼容。
+    ///
+    /// 用户命名面向列表里的全部会话，走 session-meta 的离线写入：会话未在本进程打开时（服务
+    /// 重启后尚未加载，或已经关闭）同样生效。自动生成只发生在活跃会话的轮次里，保持普通写入。
     pub async fn save_custom_title(
         &self,
         session_id: &SessionId,
@@ -293,6 +296,7 @@ impl SessionMetaTitle {
         if is_placeholder_title(title) {
             return Ok(());
         }
+        let detached = source == TitleSource::User;
         if source == TitleSource::Auto
             && self
                 .read_field(session_id, TitleField::Custom)
@@ -304,7 +308,8 @@ impl SessionMetaTitle {
                 "user title takes precedence over auto title",
             ));
         }
-        self.set_text(session_id, CUSTOM_TITLE, title).await
+        self.set_text(session_id, CUSTOM_TITLE, title, detached)
+            .await
     }
 
     /// 记录首条用户提示，作为显示链的最后回退。
@@ -320,7 +325,7 @@ impl SessionMetaTitle {
         if prompt.is_empty() {
             return Ok(());
         }
-        self.set_text(session_id, FIRST_PROMPT, prompt).await
+        self.set_text(session_id, FIRST_PROMPT, prompt, false).await
     }
 
     /// 固化小模型给出的 AI 标题候选。
@@ -359,7 +364,7 @@ impl SessionMetaTitle {
         if self.recheck_before_write(session_id).await? {
             return Ok(false);
         }
-        match self.set_text(session_id, AI_TITLE, candidate).await {
+        match self.set_text(session_id, AI_TITLE, candidate, false).await {
             Ok(()) => Ok(true),
             Err(MetaError::Rejected { reason, .. }) => {
                 tracing::warn!(
@@ -774,26 +779,29 @@ impl SessionMetaTitle {
         }
     }
 
-    /// 以本插件身份写入一个字段。
+    /// 以本插件身份写入一个字段；`detached` 为真时会话未在本进程打开时同样生效（离线写入）。
     async fn set_text(
         &self,
         session_id: &SessionId,
         name: &str,
         value: &str,
+        detached: bool,
     ) -> Result<(), MetaError> {
-        self.meta
-            .api
-            .set_session_meta(SetSessionMetaParams {
-                session_id: session_id.clone(),
-                plugin_name: PLUGIN_NAME.to_owned(),
-                name: name.to_owned(),
-                value: MetaValue::String(value.to_owned()),
-                operation_id: None,
-                expected_revision: None,
-                expected_metadata_projection_revision: None,
-            })
-            .await
-            .map(|_| ())
+        let params = SetSessionMetaParams {
+            session_id: session_id.clone(),
+            plugin_name: PLUGIN_NAME.to_owned(),
+            name: name.to_owned(),
+            value: MetaValue::String(value.to_owned()),
+            operation_id: None,
+            expected_revision: None,
+            expected_metadata_projection_revision: None,
+        };
+        let written = if detached {
+            self.meta.api.set_session_meta_detached(params)
+        } else {
+            self.meta.api.set_session_meta(params)
+        };
+        written.await.map(|_| ())
     }
 }
 

@@ -12,11 +12,10 @@
 //!   [`SessionMetaTag::guard_change_pre`] 在 `pre/session-meta-change` waterfall 上拦截其他
 //!   写入方的非法值。
 //!
-//! 消费的服务：`SessionMetaService`。
+//! 标签与归档面向列表里的全部会话，所以写入走 session-meta 的离线写入：会话已在本进程打开时
+//! 与普通写入相同，未打开时（服务重启后尚未加载，或已经关闭）照常提交，不要求先打开会话。
 //!
-//! TODO(session-meta-tag): session-meta 只给活跃会话发写入许可，未在本进程打开的会话无法改标签
-//! 或归档。为了写一个标签去打开会话会触发恢复链（状态恢复事件、SessionStart hooks、工作目录
-//! 切换），副作用与改标签无关；在门闩支持按需写入之前，这类写入只能返回 `NotActive`。
+//! 消费的服务：`SessionMetaService`。
 
 use context_management_contracts::BoxFuture;
 use context_management_contracts::session::service::SessionMetaService;
@@ -121,10 +120,12 @@ impl SessionMetaTag {
     }
 
     /// 以本组件身份写入标签值；保留字也经这里写入，归档通道因此不受门控影响。
+    ///
+    /// 走离线写入：会话未在本进程打开时同样生效。
     async fn write(&self, session_id: &SessionId, value: &str) -> Result<(), MetaError> {
         self.meta
             .api
-            .set_session_meta(SetSessionMetaParams {
+            .set_session_meta_detached(SetSessionMetaParams {
                 session_id: session_id.clone(),
                 plugin_name: TAG_PLUGIN_NAME.to_owned(),
                 name: TAG_NAME.to_owned(),
@@ -137,11 +138,11 @@ impl SessionMetaTag {
             .map(|_| ())
     }
 
-    /// 给一个键追加墓碑；键不存在时同样返回回执。
+    /// 给一个键追加墓碑；键不存在时同样返回回执。走离线写入，口径同 [`Self::write`]。
     async fn tombstone(&self, session_id: &SessionId, plugin_name: &str) -> Result<(), MetaError> {
         self.meta
             .api
-            .delete_session_meta_key(DeleteSessionMetaParams {
+            .delete_session_meta_key_detached(DeleteSessionMetaParams {
                 session_id: session_id.clone(),
                 plugin_name: plugin_name.to_owned(),
                 name: TAG_NAME.to_owned(),

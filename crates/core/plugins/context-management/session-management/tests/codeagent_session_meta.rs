@@ -1254,3 +1254,145 @@ async fn lock_slots_are_reclaimed_after_close() {
     assert_eq!(h.meta.lock_slots(), 0, "关闭后锁槽位必须回收");
     assert_eq!(h.meta.cached_sessions(), 0);
 }
+
+/// 只登记转录、不开门闩：相当于服务重启后尚未加载，或已经关闭的会话。
+fn seed_unregistered(h: &Harness) {
+    h.backend.seed(&h.sid(), Vec::new());
+}
+
+/// 未登记会话上的离线写入：事实进入转录、投影行落表，换一个进程也能读到新值。
+#[tokio::test]
+async fn a_detached_write_reaches_a_session_that_is_not_registered() {
+    let h = harness();
+    seed_unregistered(&h);
+    let receipt = h
+        .meta
+        .set_detached(h.set_params("k", json!("v")))
+        .await
+        .unwrap();
+
+    assert_eq!(receipt.transcript_revision, 1);
+    assert_eq!(h.metadata_entries().len(), 1);
+    assert_eq!(h.store.rows("s").len(), 1, "离线写入要把投影行落表");
+    let store_dyn: Arc<dyn MetaStore> = h.store.clone();
+    let fresh = SessionMeta::new(h.transcript.clone(), store_dyn, h.port.clone());
+    assert_eq!(
+        fresh.get(&h.sid(), "p", "k").await.unwrap(),
+        Some(json!("v"))
+    );
+    assert_eq!(h.meta.cached_sessions(), 0, "未登记会话的投影不得驻留内存");
+    assert_eq!(h.meta.lock_slots(), 0, "离线写入结束后回收锁槽位");
+    assert_eq!(
+        h.port.updated.lock().unwrap().len(),
+        1,
+        "离线写入同样对外发布一次 session/updated"
+    );
+}
+
+/// 离线写入必须显式选择：普通写入对未登记会话仍然拒绝，且不追加事实。
+#[tokio::test]
+async fn a_regular_write_still_requires_a_registered_session() {
+    let h = harness();
+    seed_unregistered(&h);
+
+    assert!(matches!(
+        h.meta.set(h.set_params("k", json!(1))).await.unwrap_err(),
+        MetaError::NotActive { .. }
+    ));
+    assert!(h.metadata_entries().is_empty());
+}
+
+/// 会话已登记时，离线写入与普通写入走同一条提交链路，内存投影照常更新。
+#[tokio::test]
+async fn a_detached_write_on_a_registered_session_updates_the_in_memory_projection() {
+    let h = harness();
+    h.seed_session();
+
+    h.meta
+        .set_detached(h.set_params("k", json!(1)))
+        .await
+        .unwrap();
+
+    assert_eq!(h.meta.cached_sessions(), 1);
+    assert_eq!(
+        h.meta.get(&h.sid(), "p", "k").await.unwrap(),
+        Some(json!(1))
+    );
+    assert_eq!(h.store.rows("s").len(), 1);
+}
+
+/// 正在关闭的会话上，离线写入同样被拒绝，且不追加事实。
+#[tokio::test]
+async fn a_detached_write_is_rejected_while_the_session_is_closing() {
+    let h = harness();
+    h.seed_session();
+    let generation = h.meta.begin_closing(&h.sid()).unwrap();
+
+    assert!(matches!(
+        h.meta
+            .set_detached(h.set_params("k", json!(2)))
+            .await
+            .unwrap_err(),
+        MetaError::NotActive { .. }
+    ));
+    assert!(h.metadata_entries().is_empty());
+    h.meta.finish_closing(&h.sid(), generation).await;
+}
+
+/// 同一未登记会话上的并发离线写入按转录顺序叠加：投影行包含两次写入。
+#[tokio::test]
+async fn concurrent_detached_writes_are_projected_in_transcript_order() {
+    let h = harness();
+    seed_unregistered(&h);
+
+    let (first, second) = tokio::join!(
+        h.meta.set_detached(h.set_params("a", json!(1))),
+        h.meta.set_detached(h.set_params("b", json!(2))),
+    );
+    first.unwrap();
+    second.unwrap();
+
+    assert_eq!(h.metadata_entries().len(), 2);
+    let mut names: Vec<String> = h
+        .store
+        .rows("s")
+        .iter()
+        .map(|row| row.name.clone())
+        .collect();
+    names.sort();
+    assert_eq!(names, ["a", "b"]);
+    // 每次写入各自是最新修订时各通知一次；被更晚的提交越过的那次不重复通知。
+    let notifications = h.port.updated.lock().unwrap().len();
+    assert_eq!(
+        (1_usize..=2_usize).contains(&notifications),
+        true,
+        "通知次数在 1 到 2 之间，实际为 {notifications}"
+    );
+}
+
+/// 已关闭会话上的离线删除：追加墓碑后投影行消失，新进程读到的是「不存在」。
+#[tokio::test]
+async fn a_detached_delete_appends_a_tombstone_for_a_closed_session() {
+    let h = harness();
+    h.seed_session();
+    h.set("k", json!("v")).await;
+    h.meta.on_session_closed(&h.sid()).await;
+
+    h.meta
+        .remove_detached(DeleteSessionMetaParams {
+            session_id: h.sid(),
+            plugin_name: "p".to_owned(),
+            name: "k".to_owned(),
+            operation_id: None,
+            expected_revision: None,
+            expected_metadata_projection_revision: None,
+        })
+        .await
+        .unwrap();
+
+    assert_eq!(h.store.rows("s").len(), 0);
+    let store_dyn: Arc<dyn MetaStore> = h.store.clone();
+    let fresh = SessionMeta::new(h.transcript.clone(), store_dyn, h.port.clone());
+    assert_eq!(fresh.get(&h.sid(), "p", "k").await.unwrap(), None);
+    assert_eq!(h.meta.cached_sessions(), 0);
+}

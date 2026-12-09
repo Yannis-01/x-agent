@@ -59,7 +59,7 @@ impl Mounted {
             .unwrap(),
         );
         fibers.push(ctx.plugin(SessionMetaTagPlugin, ()).await.unwrap());
-        let session = seed_session(&ctx, dir).await;
+        let session = seed_session(&ctx, dir, "tagged", true).await;
         Self {
             runtime,
             _fibers: fibers,
@@ -133,9 +133,10 @@ impl Mounted {
     }
 }
 
-/// 为一个会话登记转录并写入 init 条目，再把它登记为活跃会话，元数据写入才能拿到许可。
-async fn seed_session(ctx: &Context, dir: &Path) -> SessionId {
-    let session = SessionId::from("tagged");
+/// 为一个会话登记转录并写入 init 条目；`registered` 为真时再把它登记为活跃会话，否则它像
+/// 服务重启后尚未加载的会话一样，在本进程没有活跃登记。
+async fn seed_session(ctx: &Context, dir: &Path, id: &str, registered: bool) -> SessionId {
+    let session = SessionId::from(id);
     let transcript = ctx.service_snapshot::<TranscriptService>().unwrap();
     transcript
         .api
@@ -159,10 +160,12 @@ async fn seed_session(ctx: &Context, dir: &Path) -> SessionId {
         )
         .await
         .unwrap();
-    ctx.service_snapshot::<SessionMetaService>()
-        .unwrap()
-        .lifecycle
-        .session_opened(&session);
+    if registered {
+        ctx.service_snapshot::<SessionMetaService>()
+            .unwrap()
+            .lifecycle
+            .session_opened(&session);
+    }
     session
 }
 
@@ -341,6 +344,39 @@ async fn writing_or_clearing_a_tag_tombstones_the_legacy_slot() {
         .unwrap();
     assert_eq!(mounted.legacy_tag().await, None);
     assert_eq!(mounted.tag().await, None, "清除后旧值不会重新出现");
+}
+
+/// 未在本进程打开的会话（服务重启后尚未加载，或已经关闭）同样可以改标签：标签是转录里的
+/// 事实，不依赖会话的内存状态。
+#[tokio::test]
+async fn tags_reach_a_session_that_is_not_open_in_this_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = Mounted::start(dir.path()).await;
+    let unopened = seed_session(&mounted.runtime.context(), dir.path(), "unopened", false).await;
+
+    mounted
+        .tags()
+        .api
+        .set_tag(&unopened, Some("feat"))
+        .await
+        .unwrap();
+    assert_eq!(
+        mounted
+            .tags()
+            .api
+            .get_tag(&unopened)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some("feat")
+    );
+
+    mounted.tags().api.set_tag(&unopened, None).await.unwrap();
+    assert_eq!(
+        mounted.tags().api.get_tag(&unopened).await.unwrap(),
+        None,
+        "未打开的会话同样可以清除标签"
+    );
 }
 
 #[tokio::test]
