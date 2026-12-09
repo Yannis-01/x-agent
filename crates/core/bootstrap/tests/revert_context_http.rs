@@ -11,7 +11,7 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
-use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service};
+use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
 use core_contracts::{AgentId, PluginId, SessionId, ToolCallId};
 use core_wire::responses::session::MessageWithPartsArrayWithCursor;
@@ -418,8 +418,8 @@ async fn file_edit_is_visible_as_turn_diff_and_restored_by_revert() {
         "{turn_diffs}"
     );
     assert!(
-        files[0]["linesAdded"].as_u64().unwrap_or_default() > 0
-            || files[0]["linesRemoved"].as_u64().unwrap_or_default() > 0,
+        files[0]["linesAdded"].as_f64().unwrap_or_default() > 0.0
+            || files[0]["linesRemoved"].as_f64().unwrap_or_default() > 0.0,
         "turn diff records line changes: {turn_diffs}"
     );
     assert!(

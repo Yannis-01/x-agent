@@ -34,6 +34,8 @@ pub(super) fn catalog()
         "message.created",
         "message.updated",
         "message.removed",
+        "session.reverted",
+        "file_history.updated",
         "message.part.delta",
         "message.part.updated",
         "session.next.compaction.started",

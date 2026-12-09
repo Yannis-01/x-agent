@@ -444,7 +444,7 @@ impl FileBackup {
         self.store
             .touch_read(session_id.as_str(), &edit.file_path, now_epoch_ms())
             .map_err(store_file_error)?;
-        self.events.history_updated();
+        self.events.history_updated(&session_id);
         self.record_effect(
             &session_id,
             &message_id,
@@ -999,7 +999,7 @@ impl BackupService for FileBackup {
             session_id = session_id.as_str(),
             "file_backup_checkpoint_noop"
         );
-        self.events.history_updated();
+        self.events.history_updated(session_id);
         Ok(())
     }
 

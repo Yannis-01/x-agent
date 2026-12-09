@@ -1407,8 +1407,11 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
     use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
     use codeagent_plugin_session_controller::SessionStatusEvent;
     use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
+    use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
-    use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
+    use context_management_contracts::session::service::session_revert::events::{
+        MessageRemovedEvent, SessionRevertedEvent,
+    };
     use context_management_contracts::session::service::{
         MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
         SessionStateRestoredEvent,
@@ -1672,6 +1675,34 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         })
         .into()
     };
+    // 回退完成：`session.reverted`，带目标消息、轮内检查点与可选快照。
+    let session_reverted = {
+        EventMapping::<SessionRevertedEvent>::new(
+            "session_reverted",
+            move |payload: &context_management_contracts::session::session_revert::SessionRevertedPayload| {
+                let mut notification = identified("session.reverted", payload.session_id.as_str())?;
+                notification.payload["messageID"] = serde_json::json!(payload.message_id.0);
+                if let Some(part_id) = &payload.part_id {
+                    notification.payload["partID"] = serde_json::json!(part_id.as_str());
+                }
+                if let Some(snapshot) = &payload.snapshot {
+                    notification.payload["snapshot"] = serde_json::json!(snapshot);
+                }
+                Some(notification)
+            },
+        )
+        .into()
+    };
+    // 文件历史变更：`file_history.updated`，载荷只带会话 ID（可选文件历史明细未发布）。
+    let file_history_updated = {
+        EventMapping::<FileHistoryUpdatedEvent>::new(
+            "file_history_updated",
+            move |payload: &context_management_contracts::session::file_backup::FileHistoryUpdatedPayload| {
+                identified("file_history.updated", payload.session_id.as_str())
+            },
+        )
+        .into()
+    };
     let meta_updated = {
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<SessionMetaUpdatedEvent>::new(
@@ -1930,6 +1961,8 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         message_created,
         message_updated,
         message_removed,
+        session_reverted,
+        file_history_updated,
         meta_updated,
         state_changed,
         idle,

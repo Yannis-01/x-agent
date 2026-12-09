@@ -520,8 +520,8 @@ pub(super) async fn mount_context(
     );
     // 可逆行为历史 → 文件备份 → 会话回退：三者按依赖顺序挂载。
     // session-history 只在内存登记 effects、回退时合并各服务的 SQLite 查询；file-backup 注册
-    // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 只依赖会话与
-    // session-history（文件回退经其编排）。
+    // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 在 compact 之后
+    // 挂载，保证 `summarize` / `summarize_up_to` 能拿到 `CompactService`。
     runtime
         .mount_service::<_, SessionHistoryService>(SessionHistoryPlugin, ())
         .await?;
@@ -532,9 +532,6 @@ pub(super) async fn mount_context(
                 db_path: Some(data_dir.join("file_history.db")),
             },
         )
-        .await?;
-    runtime
-        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
         .await?;
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
@@ -569,6 +566,9 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, CompactService>(CompactPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
         .await?;
     runtime
         .mount_service::<_, CompactAutoService>(
