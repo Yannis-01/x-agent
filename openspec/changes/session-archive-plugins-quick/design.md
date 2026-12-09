@@ -61,6 +61,7 @@ routed_skills: []
 | SC/tests/plugin.rs | 分发用例 | Test Design T8～T12 | 1.3、1.4 |
 | B/src/service/runtime_plugins.rs | 挂载三个组件 | D9 | 1.10 |
 | B/tests/session_archive_http.rs（新） | 真实回环 HTTP 黑盒 | Test Design T18～T20、T30 | 1.9、1.10、2.5 |
+| S/build.rs、S/tests/storage_migrations.rs | 迁移脚本按包目录的相对路径嵌入；用例核对嵌入清单与迁移目录一致 | D12 | 2.10 |
 
 ### D1. 标签的唯一归属与校验
 
@@ -133,6 +134,12 @@ routed_skills: []
 - 读取：`cleanupPeriodDays` 是全局配置，清理也面向全部会话，所以经 `SettingsProvider` 按当前进程目录绑定读取，不绑定某个会话的工作区。配置服务缺席或读不出来时按关闭处理。读取入口是 `CleanupPeriodSource` 端口，生产实现是 `SettingsProvider` 的薄包装。
 - 触发：归档插件在 `apply` 里启动属于本运行代次的任务，启动时先清理一次，之后每天一次；每次触发都重新读取配置，所以修改配置（包括改回 `0`）最迟在下一个周期生效。插件停止时任务随代次取消。错过的周期不补跑。
 - 测试注入：插件配置 `SessionArchiveConfig::cleanup_interval` 可缩短周期，为零时取默认值（一天）。
+
+### D12. 迁移脚本按包目录的相对路径嵌入
+
+CI 的质量检查会用另一个检出跑基线，两个检出共用同一个 Cargo target 目录。`session-management` 的构建脚本原先把迁移文件的绝对路径写进生成文件；换到另一个检出后，缓存的生成文件会指向已经删除的目录，检查表因此报出 `couldn't read …/migrations`。生成文件改为按 `CARGO_MANIFEST_DIR` 解析的相对路径，嵌入的脚本内容不变。
+
+这部分直接拣选 !254 的修复提交（`285bd302`），不另写一份：!254 先合入时，本变更变基后会自动去掉这个重复的提交。CI 让两个检出共用 target 目录的做法（`.ci/mr_metric.py` 的 `checkout_base`）不在本变更的范围内。
 
 ### D7. 状态简报的数据来源
 
