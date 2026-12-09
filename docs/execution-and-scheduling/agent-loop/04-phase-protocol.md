@@ -38,7 +38,7 @@ Stop Check
 
 | 调用方 | 拿到的访问权限 | 可用的写入途径 |
 |---|---|---|
-| Waterfall 扩展（Before、After、Turn Start、Turn End、Continuation、Finalize） | `&mut LoopContext` | 直接写入 `payload`：本轮工作数据 `payload.turn` 和扩展共享数据 `payload.extras`；通过受控方法 `request_stop`、`register_cleanup` 登记停止和清理 |
+| Waterfall 扩展（Before、After、Turn Start、Turn End、Continuation、Finalize） | `&mut LoopContext` | 直接写入 `payload`：本轮工作数据 `payload.turn`、扩展共享数据 `payload.extras`，以及本次 Run 的用户输入覆盖 `payload.prompt`；通过受控方法 `request_stop`、`register_cleanup` 登记停止和清理 |
 | 事件处理器（Loop Start、Turn Start Event、Before Event、After Event、Turn End Event、Loop End） | `&LoopContext`，只读 | 无 |
 
 选择直接借用而不是复制后合并，依据以下三条协议要求：

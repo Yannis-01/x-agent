@@ -123,15 +123,15 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         .unwrap()
         .call(|selector, _| {
             assert_eq!(
-                selector.resolve_role(ModelRole::Small, None),
-                Ok(default.clone())
-            );
-            assert_eq!(
-                selector.resolve_role(ModelRole::Small, Some("switched")),
+                selector.resolve_role_for_session("switched", ModelRole::Small),
                 Ok(alternative.clone())
             );
             assert_eq!(
-                selector.resolve_role(ModelRole::Small, Some("missing")),
+                selector.resolve_role(ModelRole::Small, None, None),
+                Ok(default.clone())
+            );
+            assert_eq!(
+                selector.resolve_role_for_session("missing", ModelRole::Small),
                 Err(ModelSelectionError::SessionNotFound)
             );
             assert_eq!(
@@ -139,7 +139,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
                     selector,
                     ModelRole::Small,
                     Some("switched"),
-                    OWNER
+                    Some(OWNER),
                 ),
                 Ok(alternative.clone())
             );
@@ -148,7 +148,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
                     selector,
                     ModelRole::Small,
                     Some("switched"),
-                    TurnAdmissionScope::Owner("different-owner"),
+                    Some(TurnAdmissionScope::Owner("different-owner")),
                 ),
                 Err(ModelSelectionError::SessionNotFound)
             );

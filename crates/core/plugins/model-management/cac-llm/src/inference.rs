@@ -455,10 +455,7 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
     }
 }
 
-/// 校验 `call` 并沿已准备的 `route` 分发。`model` 提供分片里的模型标识。实际请求使用
-/// 准备阶段的 `controls`、宿主 `context` 和调用方的请求预算。`signal` 是准备阶段的
-/// 附加取消令牌，`turn` 携带内核的剩余 token 和费用预算。
-/// 返回模型域分片，最终以唯一的成功或失败终态交付已知用量。
+/// 逐字段合并调用控制项。显式提供的值优先，缺省项使用已绑定模型的默认值。
 fn merge_controls(explicit: CallControls, mut defaults: CallControls) -> CallControls {
     defaults.temperature = explicit.temperature.or(defaults.temperature);
     defaults.top_p = explicit.top_p.or(defaults.top_p);
@@ -479,6 +476,10 @@ fn merge_controls(explicit: CallControls, mut defaults: CallControls) -> CallCon
     defaults
 }
 
+/// 根据已绑定的模型能力校验输入和预算，再将出站结果转成统一的模型分片。
+///
+/// 结构化 Chat 调用可直接传入工具定义和接收工具参数增量。已接纳的 Turn 使用
+/// 内核分发路径，沿用该轮固定的工具能力和预算。两条路径都以一个终态交付已知用量。
 fn stream_route(
     mut route: BoundRoute,
     model: ModelRef,
@@ -546,14 +547,8 @@ fn stream_route(
                 payload: serde_json::json!({"control": control, "reason": "unsupported_by_adapter"}),
             };
         }
-        if call.metadata.legacy_event_sink.is_some() {
-            context.set_model_call_metadata(core_contracts::CallMetadata {
-                legacy_event_sink: call.metadata.legacy_event_sink.clone(),
-            });
-        }
-        // Bound Turns and callers of the legacy sink still need the kernel projection.
-        let use_structured = turn.is_none()
-            && (has_tools || (openai_chat && context.model_call_metadata().legacy_event_sink.is_none()));
+        // Bound Turns use the kernel request to preserve their admitted tool set and budget.
+        let use_structured = turn.is_none() && (has_tools || openai_chat);
         if use_structured {
             let result = require_text(capabilities, !call.system.is_empty() || !call.messages.is_empty())
                 .map_err(CallFailure::from)
@@ -724,6 +719,7 @@ async fn cancelled(signal: Option<&CancellationToken>) {
     }
 }
 
+/// 在宿主提供可信输入计数时，区分输入超窗和输入加输出上限超窗。
 fn validate_window(
     capabilities: &ModelCapabilities,
     input: Option<u64>,

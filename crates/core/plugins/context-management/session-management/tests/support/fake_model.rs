@@ -7,6 +7,7 @@ use std::num::NonZeroU32;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_runtime_contracts::TurnAdmissionScope;
 use core_contracts::{
     CallContext, ErrorCategory, KernelMessage, KernelModelRequest, ModelAction, ModelAdapter,
     ModelCapabilities, ModelChunk, ModelChunkStream, ModelFailure, ModelProviderInfo, ModelRef,
@@ -18,7 +19,9 @@ use model_access_contracts::services::{
     AdapterHandle, AdapterRegistration, BoundModelRoute, BoundRouteBackend, LlmRuntime,
     ModelBackend, ModelProviderService, ModelRuntimeBackend, ScopedAdapterHandle,
 };
+use model_access_contracts::{ModelSelectionBackend, SessionModelChoice};
 use model_access_contracts::{ModelSelectionCatalog, ModelSelectionCommit, ModelSelectionError};
+use model_selection_contracts::services::ModelSelector;
 
 use crate::support::model_ref;
 
@@ -185,6 +188,95 @@ pub fn empty_catalog(default: ModelRef) -> LlmRuntime {
         services: BTreeMap::new(),
         adapters: BTreeMap::new(),
     }))
+}
+
+/// 选模假件：任意角色、任意会话都解析到给定模型。
+struct FixedSelection {
+    model: ModelRef,
+}
+
+impl ModelSelectionBackend for FixedSelection {
+    fn current(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<SessionModelChoice, ModelSelectionError> {
+        Ok(SessionModelChoice {
+            model: self.model.clone(),
+            stored: None,
+            revision: None,
+        })
+    }
+
+    fn select_for_session(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+        _model: &ModelRef,
+    ) -> Result<(), ModelSelectionError> {
+        Ok(())
+    }
+
+    fn restore_default(
+        &self,
+        _session_id: &str,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn resolve_role(
+        &self,
+        _role: ModelRole,
+        _session_id: Option<&str>,
+        _scope: Option<TurnAdmissionScope<'_>>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn default_preference(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<Option<ModelRef>, ModelSelectionError> {
+        Ok(Some(self.model.clone()))
+    }
+
+    fn set_default(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _model: Option<&ModelRef>,
+    ) -> Result<(), ModelSelectionError> {
+        Ok(())
+    }
+
+    fn initial_model(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+
+    fn initial_model_for(
+        &self,
+        _scope: TurnAdmissionScope<'_>,
+        _routes: &ModelRouteScope,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        Ok(self.model.clone())
+    }
+}
+
+/// 与 `fake_catalog` 配套的选模假件：小模型角色优先，否则用部署默认（第一个）模型。
+pub fn fake_selector(models: &[FakeModel]) -> ModelSelector {
+    let preferred = models
+        .iter()
+        .find(|model| model.role == ModelRole::Small)
+        .unwrap_or(&models[0]);
+    fixed_selector(model_ref(preferred.model_id))
+}
+
+/// 选模假件：任意角色都解析到给定模型。
+pub fn fixed_selector(model: ModelRef) -> ModelSelector {
+    ModelSelector::new(FixedSelection { model })
 }
 
 /// 把假模型的 `ModelAdapter` 包装成目录返回的 provider 服务。

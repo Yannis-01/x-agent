@@ -30,7 +30,7 @@ fn sdv_storage_config_validation() {
     assert_eq!(defaults.sqlite_busy_timeout_ms, 5000);
     assert_eq!(defaults.jsonl_flush_interval_ms, 100);
     assert_eq!(defaults.sqlite_journal_mode, SqliteJournalMode::Wal);
-    assert_eq!(defaults.sqlite_cache_size_kib, 512);
+    assert_eq!(defaults.sqlite_cache_size_kib, 256);
     for (serialized, sqlite_journal_mode) in [
         ("wal", SqliteJournalMode::Wal),
         ("delete", SqliteJournalMode::Delete),

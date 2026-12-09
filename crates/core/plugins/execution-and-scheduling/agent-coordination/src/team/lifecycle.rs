@@ -160,7 +160,7 @@ use crate::subagent::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
 /// 成员会话的代理类型名，同时写进 `CreateSessionParams.agent` 与 `AgentOptions.agent_type`。
 const TEAMMATE_AGENT: &str = "teammate";
 /// `AgentOptions.source` 的团队取值：参与实例复用比较，用来区分"团队成员"与其他来源。
-const TEAM_SOURCE: &str = "team";
+pub(crate) const TEAM_SOURCE: &str = "team";
 /// 成员的固定系统提示：只描述"你是团队成员"，不给具体任务。
 ///
 /// 具体任务由本轮的 `prompt.text` 携带（每轮都可以不同）；系统提示参与实例复用比较，同一成员
@@ -176,7 +176,7 @@ pub(crate) const LEADER_ROLE: &str = "leader";
 /// 邮箱里 leader 的收件人名：成员汇报与 leader 读信都用它定位邮箱目录。
 const LEADER_MAILBOX: &str = "leader";
 /// `extras` 里团队名的键。
-const EXTRA_TEAM: &str = "codeagent.team.name";
+pub(crate) const EXTRA_TEAM: &str = "codeagent.team.name";
 /// `extras` 里成员标识的键（取值是成员**标识**，与身份层交叉校验的口径一致）。
 const EXTRA_MEMBER: &str = "codeagent.team.member";
 /// `extras` 里识别色的键。

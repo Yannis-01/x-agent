@@ -6,11 +6,13 @@ from pathlib import Path
 import sys
 
 
-def publish(staging, destination):
+def publish(staging, destination, *, check_existing=None):
     # dist/ is stable across publishes. Lock only the directory swap, after all copies finish.
     lock = os.open(destination.parent, os.O_RDONLY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if check_existing is not None:
+            check_existing(destination)
         previous = staging / "previous"
         if destination.exists():
             destination.rename(previous)

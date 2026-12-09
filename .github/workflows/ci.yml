@@ -34,6 +34,63 @@ jobs:
           path: clients/agent-client-sdk/rust/src/gen/
           if-no-files-found: error
 
+  rust-sdk-packages:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+      - run: python3 -B scripts/export_openapi.py
+      - id: rust_packages
+        run: python3 -B scripts/package_rust_sdks.py --github-output "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: rust-sdk-public
+          path: ${{ steps.rust_packages.outputs.public }}
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: github.event.repository.private
+        with:
+          name: rust-sdk-full
+          path: ${{ steps.rust_packages.outputs.full }}
+          if-no-files-found: error
+
+  typescript-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Export OpenAPI contracts
+        run: python3 -B scripts/export_openapi.py
+      - name: Compile TypeScript SDK when Node.js 22+ is available
+        run: bash .ci/build-typescript-sdk.sh
+
+  python-sdk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup-cordis-ssh
+        with:
+          ssh-key: ${{ secrets.CORDIS_SSH_KEY }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Export OpenAPI contracts
+        run: python3 -B scripts/export_openapi.py
+      - name: Generate Python SDK bindings and build wheel
+        run: bash .ci/build-python-sdk.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: python-sdk-wheel
+          path: clients/agent-client-sdk/python/dist/*.whl
+          if-no-files-found: error
+
   workspace:
     needs: format
     strategy:

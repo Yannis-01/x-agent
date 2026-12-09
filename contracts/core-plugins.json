@@ -346,6 +346,20 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "task_jobs",
+      "domain": "task-jobs",
+      "directory": "crates/core/plugins/task-jobs",
+      "package": "codeagent-plugin-task-jobs",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_task",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-task",
+      "package": "codeagent-plugin-tool-task",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "skill_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/skill-management",
@@ -390,6 +404,14 @@
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/subagent-management",
       "package": "codeagent-plugin-subagent-management",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
+    },
+    {
+      "plugin_id": "mcp",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/mcp",
+      "package": "codeagent-plugin-mcp",
       "delivery": "mvp",
       "implementation_owner": "platform"
     },

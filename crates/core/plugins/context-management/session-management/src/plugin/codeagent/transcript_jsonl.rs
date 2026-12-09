@@ -1,4 +1,5 @@
-//! `transcript-jsonl` 的 Cordis 适配入口：把 JSONL 后端注册进已发布的 `TranscriptService`。
+//! `transcript-jsonl` 的 Cordis 适配入口：把 JSONL 后端注册进已发布的 `TranscriptService`，
+//! 并把它的 fork 能力登记到服务的 fork 槽位。
 //!
 //! 与 [`super::transcript`]（`transcript` 契约插件）互为镜像：`transcript` **提供** 服务，本适配器
 //! **依赖** 它。服务类型由共享契约层 `core-services` 定义，本 crate 只负责生命周期：
@@ -7,7 +8,9 @@
 //!
 //! - `TranscriptService` 未发布时本插件停在 `Pending`，不会 `apply`；提供方撤回服务后回到 `Pending`。
 //! - `register_store` 按 `kind()` 去重：同类后端（`kind() == "jsonl"`）只能有一个；本插件代次
-//!   退出时经 `unregister_store` 撤回自己注册的后端，并排空已入队写入。
+//!   退出时经 `unregister_store` 撤回自己注册的后端、撤销 fork 能力，并排空已入队写入。
+//! - 后端实例用 `Arc` 共享：注册进转录层的句柄与本插件登记的 fork 能力指向同一个存储实例，
+//!   写队列、加载缓存与会话登记表因此只有一份。
 //!
 //! # 提供方重启与配置更新
 //! 本代次注册的后端由生命周期任务托管：
@@ -25,7 +28,7 @@ use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::StoreError;
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ServiceLookupError};
 
-use crate::codeagent::transcript_jsonl::{JsonlStore, JsonlStoreConfig};
+use crate::codeagent::transcript_jsonl::{JsonlStore, JsonlStoreConfig, SharedJsonlStore};
 
 /// `transcript-jsonl` 的 Cordis 适配器：`apply` 时把一个 [`JsonlStore`] 注册进 `TranscriptService`。
 ///
@@ -96,9 +99,10 @@ impl Plugin for TranscriptJsonl {
         input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
         let transcript = context.service_snapshot::<TranscriptService>()?;
-        let store = JsonlStore::new((**input).clone());
+        let store = Arc::new(JsonlStore::new((**input).clone()));
         let engine = store.write_engine();
-        transcript.api.register_store(Box::new(store))?;
+        let shared = SharedJsonlStore::new(Arc::clone(&store));
+        transcript.api.register_store(Box::new(shared.clone()))?;
         let registration = BackendRegistration {
             transcript,
             kind: JSONL_BACKEND_KIND,

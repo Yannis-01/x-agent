@@ -38,17 +38,8 @@ pub struct WireCallInput {
 impl WireCallInput {
     pub fn from_call(call: &AdapterCall, ctx: &EncodeContext) -> Result<Self, ErrorCategory> {
         let mut messages = Vec::new();
-        let mut size = ctx.model.len();
-        let mut append = |message: KernelMessage| {
-            size = size.saturating_add(message.text_size());
-            if size > crate::MAX_REQUEST_BYTES {
-                return Err(ErrorCategory::ResourceExhausted);
-            }
-            messages.push(message);
-            Ok(())
-        };
         for system in &call.system {
-            append(KernelMessage::System(system.text.clone()))?;
+            messages.push(KernelMessage::System(system.text.clone()));
         }
         let tools: Vec<_> = call
             .tools
@@ -62,10 +53,10 @@ impl WireCallInput {
                 _ => Err(ErrorCategory::Validation),
             };
             match &message.content {
-                MessageContent::Text(value) => append(text(value)?)?,
+                MessageContent::Text(value) => messages.push(text(value)?),
                 MessageContent::Blocks(blocks) => {
                     for block in blocks {
-                        append(match block {
+                        messages.push(match block {
                             ContentBlock::Text { text: value, .. } => text(value)?,
                             ContentBlock::ToolUse {
                                 id, name, input, ..
@@ -99,7 +90,7 @@ impl WireCallInput {
                                 }
                             }
                             _ => return Err(ErrorCategory::Validation),
-                        })?;
+                        });
                     }
                 }
             }

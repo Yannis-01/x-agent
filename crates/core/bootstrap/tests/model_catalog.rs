@@ -1,12 +1,5 @@
 //! 通过真实回环 HTTP 核对目录、会话选择和每次出站模型请求。
 
-use agent_runtime_contracts::{
-    execution_and_scheduling::{
-        AgentId, AgentOptions, ModelRef as RunModelRef, Prompt, RunAgentRequest, RunDisposition,
-        ToolPolicy,
-    },
-    services::execution_and_scheduling::AgentRuntimeService,
-};
 use axum::{
     Json, Router,
     extract::State,
@@ -15,17 +8,15 @@ use axum::{
 };
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
-use context_management_contracts::session::service::SessionService;
-use cordis_rs::{InjectSpec, Plugin, PluginRunContext, Service, ServiceRef};
+use cordis_rs::{InjectSpec, Plugin, PluginRunContext, ServiceRef};
 use core_bootstrap::LocalService;
-use core_contracts::{CallContext, ModelRef, SessionId};
+use core_contracts::{CallContext, ModelRef};
 use core_runtime_services::llm::{LlmRuntimeService, SessionModelFallback};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use std::{
     convert::Infallible,
     io,
-    marker::PhantomData,
     net::SocketAddr,
     path::Path,
     sync::Arc,
@@ -78,16 +69,16 @@ async fn complete(
     }))
 }
 
-struct ServiceProbe<S>(PhantomData<fn() -> S>);
+struct ModelProbe;
 
-impl<S: Service> Plugin for ServiceProbe<S> {
-    type Config = mpsc::UnboundedSender<ServiceRef<S>>;
+impl Plugin for ModelProbe {
+    type Config = mpsc::UnboundedSender<ServiceRef<LlmRuntimeService>>;
     type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = io::Error;
 
     fn name(&self) -> &str {
-        "test-service-probe"
+        "test-model-probe"
     }
 
     fn prepare(&self, sender: Self::Config) -> Result<Self::Input, Infallible> {
@@ -95,12 +86,16 @@ impl<S: Service> Plugin for ServiceProbe<S> {
     }
 
     fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<S>()
+        InjectSpec::none().require::<LlmRuntimeService>()
     }
 
     async fn apply(&self, context: PluginRunContext, sender: &Self::Input) -> io::Result<()> {
         sender
-            .send(context.get::<S>().map_err(io::Error::other)?)
+            .send(
+                context
+                    .get::<LlmRuntimeService>()
+                    .map_err(io::Error::other)?,
+            )
             .map_err(io::Error::other)
     }
 }
@@ -116,11 +111,7 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     let address = service.local_addr().unwrap();
     let (publish, mut receive) = mpsc::unbounded_channel();
     service
-        .mount_plugin(
-            "test-model-probe".into(),
-            ServiceProbe::<LlmRuntimeService>(PhantomData),
-            publish,
-        )
+        .mount_plugin("test-model-probe".into(), ModelProbe, publish)
         .await
         .unwrap();
     let (stop, stopped) = oneshot::channel();
@@ -141,11 +132,6 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     )
     .await;
     assert_eq!(status, 200, "{created}");
-
-    let detail_path = format!("/api/v2/session/{ID}");
-    let (status, before_detail) = request(address, "GET", &detail_path, None).await;
-    assert_eq!(status, 200, "{before_detail}");
-    assert!(before_detail.get("model").is_none());
 
     let path = format!("/api/v1/sessions/{ID}/model");
     let (status, before) = request(address, "GET", &path, None).await;
@@ -168,13 +154,6 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
     let (status, after) = request(address, "GET", &path, None).await;
     assert_eq!(status, 200, "{after}");
     assert_eq!(after, selected);
-
-    let (status, detail) = request(address, "GET", &detail_path, None).await;
-    assert_eq!(status, 200, "{detail}");
-    assert_eq!(
-        detail["model"],
-        json!({"providerID":"second","id":"model-b"})
-    );
 
     let main_database = directory.path().join("db").join("codeagent.sqlite");
     let db = rusqlite::Connection::open_with_flags(
@@ -228,328 +207,71 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
 }
 
 #[tokio::test]
-async fn native_prompt_persists_selection_and_binds_queued_and_restored_models() {
-    const ID: &str = "00000000-0000-4000-8000-000000000013";
+async fn restored_session_can_load_the_v2_catalog_for_its_current_directory() {
     let directory = tempfile::tempdir().unwrap();
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let upstream_address = listener.local_addr().unwrap();
-    let (requests, mut received) = mpsc::unbounded_channel();
-    let resume = Arc::new(Notify::new());
-    let upstream = Router::new()
-        .route("/v1/chat/completions", post(complete))
-        .with_state(Upstream {
-            requests,
-            resume: resume.clone(),
-        });
-    let upstream = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-
-    let mut service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
-        .await
-        .unwrap();
-    let (publish, mut runtime) = mpsc::unbounded_channel();
-    service
-        .mount_plugin(
-            "test-agent-runtime-probe".into(),
-            ServiceProbe::<AgentRuntimeService>(PhantomData),
-            publish,
-        )
-        .await
-        .unwrap();
-    let (address, stop, server) = serve_catalog(service, catalog_config(upstream_address));
-    let (status, created) = request(
-        address,
-        "POST",
-        "/api/v2/session",
-        Some(json!({"sessionId": ID})),
-    )
-    .await;
-    assert_eq!(status, 200, "{created}");
-
-    let prompt_path = format!("/api/v2/session/{ID}/prompt_async");
-    let selection_path = format!("/api/v1/sessions/{ID}/model");
-    let first = json!({"providerID": "first", "modelID": "model-a"});
-    let second = json!({"providerID": "second", "modelID": "model-b"});
-    let (status, receipt) = request(
-        address,
-        "POST",
-        &prompt_path,
-        Some(json!({
-            "parts": [{"type": "text", "text": "hold-first"}],
-            "allowed_tools": [],
-            "model": first,
-        })),
-    )
-    .await;
-    assert_eq!(status, 202, "{receipt}");
-    expect_request(&mut received, "hold-first", "model-a", "key-a").await;
-
-    let runtime = timeout(DEADLINE, runtime.recv()).await.unwrap().unwrap();
-    let ordinary = runtime
-        .call_async(|service, _| async move {
-            let mut options = AgentOptions::new(AgentId::new(ID.to_owned()), "main");
-            options.model = Some(RunModelRef::new("first", "model-a"));
-            options.tool_policy = Some(ToolPolicy {
-                allow: Some(vec![]),
-                deny: vec![],
-            });
-            let mut request = RunAgentRequest::new(
-                SessionId::from(ID),
-                Prompt::text("ordinary-with-a"),
-                options,
-            );
-            request.steer = Some(false);
-            service.api.run_agent(request).await
-        })
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(
-        ordinary.disposition,
-        RunDisposition::Queued { .. }
-    ));
-
-    let (status, receipt) = request(
-        address,
-        "POST",
-        &prompt_path,
-        Some(json!({
-            "parts": [{"type": "text", "text": "queued-with-a"}],
-            "allowed_tools": [],
-        })),
-    )
-    .await;
-    assert_eq!(status, 202, "{receipt}");
-    assert_eq!(receipt["status"], "queued");
-    let (status, receipt) = request(
-        address,
-        "POST",
-        &prompt_path,
-        Some(json!({
-            "parts": [{"type": "text", "text": "switch-to-b"}],
-            "allowed_tools": [],
-            "model": second,
-        })),
-    )
-    .await;
-    assert_eq!(status, 202, "{receipt}");
-    assert_eq!(receipt["status"], "queued");
-
-    let (status, rejected) = request(
-        address,
-        "POST",
-        &prompt_path,
-        Some(json!({
-            "parts": [{"type": "text", "text": "reject"}],
-            "allowed_tools": [],
-            "model": first,
-            "agent": "different-instance-options"
-        })),
-    )
-    .await;
-    assert_eq!(status, 409, "{rejected}");
-    let (status, selection) = request(address, "GET", &selection_path, None).await;
-    assert_eq!(status, 200, "{selection}");
-    assert_eq!(
-        selection["model_selection"],
-        json!({"provider_id": "second", "model_id": "model-b"})
-    );
-
-    resume.notify_one();
-    expect_request(&mut received, "ordinary-with-a", "model-a", "key-a").await;
-    expect_request(&mut received, "queued-with-a", "model-a", "key-a").await;
-    expect_request(&mut received, "switch-to-b", "model-b", "key-b").await;
-    timeout(DEADLINE, async {
-        loop {
-            let (status, sessions) = request(address, "GET", "/api/v2/session/status", None).await;
-            assert_eq!(status, 200, "{sessions}");
-            if sessions[ID]["type"] == "idle" {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    })
-    .await
-    .unwrap();
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
+    let project = directory.path().join("unregistered-project");
+    std::fs::create_dir(&project).unwrap();
+    let project_path = project.to_str().unwrap();
+    let query: String = form_urlencoded::byte_serialize(project_path.as_bytes()).collect();
+    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_address = upstream.local_addr().unwrap();
 
     let (address, stop, server) = start(directory.path(), upstream_address).await;
-    let (status, restored) = request(address, "GET", &selection_path, None).await;
-    assert_eq!(status, 200, "{restored}");
-    assert_eq!(restored, selection);
-    let detail_path = format!("/api/v2/session/{ID}");
-    let (status, detail) = request(address, "GET", &detail_path, None).await;
-    assert_eq!(status, 200, "{detail}");
-    assert_eq!(
-        detail["model"],
-        json!({"providerID":"second","id":"model-b"})
-    );
-    let (status, receipt) = request(
-        address,
-        "POST",
-        &prompt_path,
-        Some(json!({
-            "parts": [{"type": "text", "text": "restored-with-b"}],
-            "allowed_tools": [],
-        })),
-    )
-    .await;
-    assert_eq!(status, 202, "{receipt}");
-    expect_request(&mut received, "restored-with-b", "model-b", "key-b").await;
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-
-    let mut config = catalog_config(upstream_address);
-    config.providers.retain(|provider| provider.id == "first");
-    let service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
-        .await
-        .unwrap();
-    let (address, stop, server) = serve_catalog(service, config);
-    let (status, receipt) = request(
-        address,
-        "POST",
-        &prompt_path,
-        Some(json!({
-            "parts": [{"type": "text", "text": "fallback-from-retired-b"}],
-            "allowed_tools": [],
-        })),
-    )
-    .await;
-    assert_eq!(status, 202, "{receipt}");
-    expect_request(&mut received, "fallback-from-retired-b", "model-a", "key-a").await;
-    let (status, rejected) = request(
-        address,
-        "POST",
-        &prompt_path,
-        Some(json!({
-            "parts": [{"type": "text", "text": "reject-retired-b"}],
-            "allowed_tools": [],
-            "model": second,
-        })),
-    )
-    .await;
-    assert_eq!(status, 400, "{rejected}");
-    let db = rusqlite::Connection::open(directory.path().join("db/codeagent.sqlite")).unwrap();
-    let stored: String = db
-        .query_row(
-            "SELECT model_id FROM transcript_session_model_selections WHERE session_id = ?1",
-            [ID],
-            |row| row.get(0),
-        )
-        .unwrap();
-    assert_eq!(stored, "model-b");
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-    upstream.abort();
-}
-
-#[tokio::test]
-async fn bearer_catalog_reports_default_before_first_prompt() {
-    let directory = tempfile::tempdir().unwrap();
-    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let (address, stop, server) = start(directory.path(), upstream.local_addr().unwrap()).await;
-    let (status, catalog) = request(address, "GET", "/api/v2/config/providers", None).await;
-    assert_eq!(status, 200, "{catalog}");
-    assert_eq!(
-        catalog["default"],
-        json!({"default":"first", "first":"model-a", "second":"model-b"})
-    );
-    stop.send(()).unwrap();
-    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
-}
-
-#[tokio::test]
-async fn bearer_catalog_uses_the_current_directory_of_an_open_session() {
-    let directory = tempfile::tempdir().unwrap();
-    let project = directory.path().join("project-a");
-    let moved_project = directory.path().join("project-b");
-    std::fs::create_dir(&project).unwrap();
-    std::fs::create_dir(&moved_project).unwrap();
-    let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let mut service = LocalService::open(directory.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
-        .await
-        .unwrap();
-    let address = service.local_addr().unwrap();
-    let (publish, mut receive) = mpsc::unbounded_channel();
-    service
-        .mount_plugin(
-            "test-session-probe".into(),
-            ServiceProbe::<SessionService>(PhantomData),
-            publish,
-        )
-        .await
-        .unwrap();
-    let (stop, stopped) = oneshot::channel();
-    let gateway = service.artifact_gateway();
-    let server = tokio::spawn(service.serve_with_model_catalog(
-        catalog_config(upstream.local_addr().unwrap()),
-        gateway,
-        async {
-            let _ = stopped.await;
-        },
-    ));
-    let encode = |path: &Path| -> String {
-        path.to_str()
-            .unwrap()
-            .bytes()
-            .map(|byte| format!("%{byte:02X}"))
-            .collect()
-    };
-    let query = encode(&project);
-    let path = format!("/api/v2/config/providers?directory={query}");
-    let (status, response) = request(address, "GET", &path, None).await;
-    assert_eq!(status, 404, "{response}");
-
     let (status, session) = request(
         address,
         "POST",
         &format!("/api/v2/session?directory={query}"),
-        Some(json!({"title":"Transcript catalog fixture"})),
+        Some(json!({"title": "Catalog restore test"})),
     )
     .await;
     assert_eq!(status, 200, "{session}");
     let session_id = session["id"].as_str().unwrap();
-    let (status, _) = request(
-        address,
-        "GET",
-        &format!("/api/v2/session/{session_id}"),
-        None,
-    )
-    .await;
-    assert_eq!(status, 200);
+    stop.send(()).unwrap();
+    timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 
-    let (status, global) = request(address, "GET", "/api/v2/config/providers", None).await;
-    assert_eq!(status, 200, "{global}");
-    let (status, catalog) = request(address, "GET", &path, None).await;
-    assert_eq!(status, 200, "{catalog}");
-    assert_eq!(catalog, global);
+    let (address, stop, server) = start(directory.path(), upstream_address).await;
+    let catalog_path = format!("/api/v2/config/providers?directory={query}");
+    let (status, before) = request(address, "GET", &catalog_path, None).await;
+    assert_eq!(status, 404, "{before}");
+    assert_eq!(before["detail"], "workspace not found");
 
-    let moved_path = format!(
-        "/api/v2/config/providers?directory={}",
-        encode(&moved_project)
-    );
-    assert_eq!(request(address, "GET", &moved_path, None).await.0, 404);
-    let sessions = timeout(DEADLINE, receive.recv()).await.unwrap().unwrap();
-    sessions
-        .call(|service, _| {
-            service
-                .api
-                .change_cwd(&SessionId::from(session_id), moved_project)
-        })
-        .unwrap()
-        .unwrap();
-    let (status, catalog) = request(address, "GET", &moved_path, None).await;
-    assert_eq!(status, 200, "{catalog}");
-    assert_eq!(catalog, global);
-    assert_eq!(request(address, "GET", &path, None).await.0, 404);
+    let messages = format!("/api/v2/session/{session_id}/message");
+    let (status, history) = request(address, "GET", &messages, None).await;
+    assert_eq!(status, 200, "{history}");
 
-    for rejected in [
-        format!("{path}&workspace=missing"),
+    let (status, unscoped) = request(address, "GET", "/api/v2/config/providers", None).await;
+    assert_eq!(status, 200, "{unscoped}");
+    let (status, restored) = request(address, "GET", &catalog_path, None).await;
+    assert_eq!(status, 200, "{restored}");
+    assert_eq!(restored, unscoped);
+
+    let other: String =
+        form_urlencoded::byte_serialize(directory.path().to_str().unwrap().as_bytes()).collect();
+    for path in [
+        format!("/api/v2/config/providers?directory={other}"),
+        format!("{catalog_path}&workspace=missing"),
         format!("/api/v1/models?directory={query}"),
     ] {
-        let (status, response) = request(address, "GET", &rejected, None).await;
-        assert_eq!(status, 404, "{response}");
+        assert_eq!(request(address, "GET", &path, None).await.0, 404, "{path}");
     }
+
+    let database = directory.path().join("db/codeagent.sqlite");
+    let db = rusqlite::Connection::open(database).unwrap();
+    let workspace_count: i64 = db
+        .query_row("SELECT count(*) FROM workspaces", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(workspace_count, 0);
+    for (id, owner) in [("project-one", "owner-one"), ("project-two", "owner-two")] {
+        db.execute(
+            "INSERT INTO workspaces (workspace_id, owner_id, root_path, policy_snapshot_id, created_at, updated_at)
+             VALUES (?1, ?2, ?3, 'policy', 'now', 'now')",
+            rusqlite::params![id, owner, project_path],
+        )
+        .unwrap();
+    }
+    assert_eq!(request(address, "GET", &catalog_path, None).await.0, 404);
+    drop(db);
+
     stop.send(()).unwrap();
     timeout(DEADLINE, server).await.unwrap().unwrap().unwrap();
 }
@@ -569,6 +291,12 @@ async fn session_switch_reaches_new_provider_without_rebinding_queued_turns() {
         });
     let upstream = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let (address, stop, server) = start(directory.path(), upstream_address).await;
+    let (status, catalog) = request(address, "GET", "/api/v2/config/providers", None).await;
+    assert_eq!(status, 200, "{catalog}");
+    assert_eq!(
+        catalog["default"],
+        json!({"first":"model-a", "second":"model-b"})
+    );
 
     let (status, _) = request(
         address,
@@ -788,19 +516,15 @@ async fn start(
     let service = LocalService::open(directory, "127.0.0.1:0".parse().unwrap(), AUTH)
         .await
         .unwrap();
-    serve_catalog(service, catalog_config(upstream))
-}
-
-fn serve_catalog(
-    service: LocalService,
-    config: CatalogConfig<LoopbackModelProvider>,
-) -> (SocketAddr, oneshot::Sender<()>, JoinHandle<io::Result<()>>) {
     let address = service.local_addr().unwrap();
     let gateway = service.artifact_gateway();
     let (stop, stopped) = oneshot::channel();
-    let server = tokio::spawn(service.serve_with_model_catalog(config, gateway, async {
-        let _ = stopped.await;
-    }));
+    let server =
+        tokio::spawn(
+            service.serve_with_model_catalog(catalog_config(upstream), gateway, async {
+                let _ = stopped.await;
+            }),
+        );
     (address, stop, server)
 }
 

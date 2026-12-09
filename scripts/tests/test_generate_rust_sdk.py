@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import generate_rust_sdk as sdk
+import package_rust_sdks
 from openapi_sdk_types import METHODS, doc_lines
 from generate_rust_sdk import ROOT, check_path_parameter
 
@@ -93,10 +94,42 @@ class SnapshotGenerationTests(unittest.TestCase):
                 self.assertIn("pub mod workspaces {", (out / "types.rs").read_text())
                 self.assertIn("pub mod workspace {", (out / "internal_types.rs").read_text())
                 self.assertNotIn("workspaces.inspect", (out / "v2.rs").read_text())
+                full = root / "full"
+                full_args = args + ["--edition", "full", "--internal", str(internal), "--output", str(full)]
+                with patch.object(sys, "argv", full_args):
+                    with self.assertRaisesRegex(ValueError, "Duplicate SDK route"):
+                        sdk.main()
+                    document["paths"]["/inspect/{id}"] = document["paths"].pop("/workspaces/{id}")
+                    internal.write_text(json.dumps(document))
+                    sdk.main()
+                self.assertIn("pub async fn workspaces_inspect(", (full / "v2.rs").read_text())
+                self.assertIn('"/api/v2/inspect/{id}"', (full / "v2.rs").read_text())
+                for name in ("v1.rs", "types.rs"):
+                    self.assertEqual((out / name).read_bytes(), (full / name).read_bytes())
+                self.assertNotIn("workspaces_inspect", (out / "v2.rs").read_text())
                 with patch.object(sys, "argv", args):
                     sdk.main()
                 self.assertNotIn("pub mod internal;", (out / "types.rs").read_text())
                 self.assertFalse((out / "internal_types.rs").exists())
+
+
+class PackageArchiveTests(unittest.TestCase):
+    def test_archive_uses_current_paths_and_propagates_failure(self):
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp)
+            (out / "codeagent-sdk-0.0.1.crate").touch()
+            archives = [out / f"{name}-0.1.0.crate" for name in ("codeagent-sdk", "codeagent-sdk-full")]
+            for archive in archives:
+                archive.touch()
+            outputs = out / "github-output"
+            with patch.object(sys, "argv", ["package", "--out-dir", temp, "--save-dist", "--github-output", str(outputs)]), patch.object(
+                package_rust_sdks, "package", return_value=archives
+            ), patch.object(package_rust_sdks.subprocess, "run") as save:
+                save.return_value.returncode = 53
+                self.assertEqual(package_rust_sdks.main(), 53)
+                save.assert_called_once_with(["saveDist", *archives], check=False)
+            self.assertEqual(outputs.read_text().splitlines(), [
+                f"public={archives[0].resolve()}", f"full={archives[1].resolve()}"])
 
 
 class PublicSurfaceTests(unittest.TestCase):

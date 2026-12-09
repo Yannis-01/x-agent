@@ -66,11 +66,12 @@ fn discovered_model_settings_apply_and_change_the_publication_snapshot() {
         .to_string();
         CustomSettings::parse(Some(settings.as_bytes()), None)
             .unwrap()
-            .prepare_models(
-                |_, url, key| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+            .prepare_models_with_request_options(
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
                 |_| unreachable!("fixture uses a plaintext key"),
                 false,
                 true,
+                |profile| profile == "openai-chat",
             )
             .unwrap()
             .unwrap()
@@ -368,40 +369,22 @@ async fn concurrent_reads_use_stale_catalog_and_failed_refresh_backs_off() {
         llm.call(|runtime, _| runtime.providers()[0].models.clone())
             .unwrap()
     };
-    let (failed, ()) = tokio::join!(active.refresh(None, publish), async {
+    tokio::join!(active.refresh_if_expired(publish), async {
         gateway.started.notified().await;
-        tokio::time::timeout(Wait::from_millis(200), active.refresh(None, publish))
+        tokio::time::timeout(Wait::from_millis(200), active.refresh_if_expired(publish))
             .await
             .expect("a second reader should not wait for the gateway");
         assert_eq!(model_ids(), [DEFAULT, MANUAL]);
         gateway.respond.notify_one();
     });
-    assert!(failed.failed);
-    assert!(!failed.published);
-    active.refresh(None, publish).await;
+    active.refresh_if_expired(publish).await;
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 1);
     assert_eq!(model_ids(), [DEFAULT, MANUAL]);
 
     active.current.lock().await.retry_at = Some(tokio::time::Instant::now());
-    let success = active.refresh(None, publish).await;
-    assert!(success.published);
-    assert!(!success.failed);
-    let partial: CatalogRefreshOutcome = [success, failed].into_iter().collect();
-    assert!(partial.published && partial.failed);
+    active.refresh_if_expired(publish).await;
     assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
     assert_eq!(model_ids(), [CACHED, DEFAULT, MANUAL]);
-    assert_eq!(
-        active.refresh(None, publish).await,
-        CatalogRefreshOutcome::default()
-    );
-    assert_eq!(gateway.calls.load(Ordering::Relaxed), 2);
-    let requested_at = tokio::time::Instant::now();
-    assert!(active.refresh(Some(requested_at), publish).await.published);
-    assert_eq!(
-        active.refresh(Some(requested_at), publish).await,
-        CatalogRefreshOutcome::default()
-    );
-    assert_eq!(gateway.calls.load(Ordering::Relaxed), 3);
     custom.dispose().await.unwrap();
     catalog.dispose().await.unwrap();
 }
@@ -423,11 +406,12 @@ async fn project_catalogs_isolate_defaults_for_the_same_provider_and_credential(
         .to_string();
         CustomSettings::parse(Some(settings.as_bytes()), None)
             .unwrap()
-            .prepare_models(
-                |_, url, key| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
+            .prepare_models_with_request_options(
+                |_, url, key, _| Ok(Arc::new(HttpsModelGateway::new(url, key)?)),
                 |_| unreachable!("fixture uses a plaintext credential"),
                 false,
                 true,
+                |profile| profile == "openai-chat",
             )
             .unwrap()
             .unwrap()

@@ -203,10 +203,11 @@ impl LoopEngine {
             result,
             payload: ctx.payload.clone(),
         };
-        ctx.payload = plugin_ctx
+        let payload = plugin_ctx
             .waterfall::<LoopPhaseWaterfall, _, _>(args, |args| async move { Ok(args.payload) })
             .await
             .map_err(|error| error.to_string())?;
+        ctx.adopt_payload(payload);
         Ok(())
     }
 

@@ -25,9 +25,8 @@ pub(super) struct CreationTokens {
     pub shutdown: CancellationToken,
 }
 
-/// 注册表里“正在创建”的条目：配置、代次、取消来源与共享 future。
+/// 注册表里“正在创建”的条目：代次、取消来源与共享 future。
 pub(super) struct CreationSlot<H: LoopHandle + 'static> {
-    pub agent_options: AgentOptions,
     pub tokens: CreationTokens,
     pub result: CreationFuture<H>,
     /// 保证 future 即使没有等待者也会被轮询，取消后才能完成清理。
@@ -65,12 +64,10 @@ pub(super) enum InstanceAcquisition<H: LoopHandle + 'static> {
     Join(Arc<CreationSlot<H>>),
     Create(Arc<CreationSlot<H>>),
 }
-/// 在单次加锁中检查容量与配置，并决定由谁发起会话准备。
+/// 在单次加锁中检查容量并决定由谁发起会话准备；配置差异交给准入阶段合并。
 pub(super) fn acquire_instance<H, F>(
     registry_handle: &AgentRegistryHandle<H>,
     session_id: &SessionId,
-    request: &RunAgentRequest,
-    has_run_model: bool,
     max_instances: usize,
     make_future: F,
 ) -> Result<InstanceAcquisition<H>, AgentError>
@@ -83,16 +80,13 @@ where
         return Err(AgentError::RuntimeClosed);
     }
     if let Some(agent_instance) = registry.entries.get(session_id) {
-        agent_instance.check_acceptance(&request.agent_options, has_run_model)?;
+        // 只做受理门禁检查：配置一致性由准入阶段（waterfall + 合并规则）判定。
+        agent_instance.current_options()?;
         return Ok(InstanceAcquisition::Live(agent_instance.clone()));
     }
     match registry.creating.get(session_id) {
-        Some(slot)
-            if same_agent_options(&slot.agent_options, &request.agent_options, has_run_model) =>
-        {
-            return Ok(InstanceAcquisition::Join(slot.clone()));
-        }
-        Some(_) => return Err(AgentError::AgentOptionsConflict),
+        // 同一会话的创建请求共享同一个 future；配置差异在实例建立后由准入阶段合并。
+        Some(slot) => return Ok(InstanceAcquisition::Join(slot.clone())),
         None => {}
     }
     if registry.admitted() >= max_instances {
@@ -112,29 +106,12 @@ where
         let _ = polled.await;
     });
     let slot = Arc::new(CreationSlot {
-        agent_options: request.agent_options.clone(),
         tokens,
         result,
         task: Mutex::new(Some(task)),
     });
     registry.creating.insert(session_id.clone(), slot.clone());
     Ok(InstanceAcquisition::Create(slot))
-}
-
-/// A run-bound model supersedes the instance model for this input alone.
-pub(super) fn same_agent_options(
-    existing: &AgentOptions,
-    requested: &AgentOptions,
-    has_run_model: bool,
-) -> bool {
-    if has_run_model && existing.model != requested.model {
-        AgentOptions {
-            model: requested.model.clone(),
-            ..existing.clone()
-        } == *requested
-    } else {
-        existing == requested
-    }
 }
 
 /// 创建 future 结束前撤回自己仍持有的注册表项；代次不符时说明已被接管。

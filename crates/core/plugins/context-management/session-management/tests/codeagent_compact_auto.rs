@@ -1,4 +1,4 @@
-//! compact-auto 的 Cordis 适配：订阅 loop-stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
+//! compact-auto 的 Cordis 适配：订阅 loop.stage 的 TurnStart 做阈值触发与余量告警的事件驱动测试。
 
 mod support;
 
@@ -6,8 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    self as ev, EventEnvelope, LoopStageEvent,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{
-    LoopStage, LoopStageEvent, LoopStageNotification,
+    LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCompactConfig;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
@@ -37,14 +40,11 @@ use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactService, CompactionDeltaEvent, CompactionEndedEvent,
     CompactionStartedEvent,
 };
+use cordis_plugin_sdk::Event;
 use cordis_plugin_sdk::sdk::FunctionPlugin;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError, Service};
-use core_contracts::{CancellationToken, ModelRef, ModelRouteScope, SessionId, TurnId};
-use model_access_contracts::inference::{
-    CodecHandle, LlmRuntimeApi, ModelContextWindow, ModelTargetOptions, PrepareCallOptions,
-    PreparedCall, ProtocolCodec, ProtocolProfile, RuntimeFuture,
-};
-use model_access_contracts::{LlmRuntimeBinder, LlmRuntimeService};
+use core_contracts::{CancellationToken, ModelRef, SessionId, TurnId};
+use support::window_model::mount_window_model;
 
 #[derive(Clone)]
 struct FakeMeter {
@@ -227,74 +227,11 @@ fn config() -> AutoCompactConfig {
     AutoCompactConfig {
         auto_enabled: true,
         disabled: false,
+        auto_compact_thrd: None,
         pct_override: None,
         window_override: None,
         blocking_limit_override: None,
     }
-}
-
-/// 只声明上下文窗口的模型替身；推理与编解码注册不应被自动压缩触达。
-#[derive(Clone)]
-struct WindowModel(u32);
-
-impl LlmRuntimeBinder for WindowModel {
-    fn bind<'a>(
-        &'a self,
-        _: core_contracts::CallContext,
-        _: Option<&'a ModelRouteScope>,
-    ) -> Result<Box<dyn LlmRuntimeApi + 'a>, model_access_contracts::inference::CoreError> {
-        Ok(Box::new(self.clone()))
-    }
-}
-
-impl LlmRuntimeApi for WindowModel {
-    fn prepare_call(
-        &self,
-        _: Option<PrepareCallOptions>,
-        _: Option<CancellationToken>,
-    ) -> RuntimeFuture<'_, PreparedCall> {
-        Box::pin(async { unreachable!("auto compaction only queries the context window") })
-    }
-
-    fn model_context_window(
-        &self,
-        _: Option<ModelTargetOptions>,
-    ) -> RuntimeFuture<'_, ModelContextWindow> {
-        Box::pin(async move {
-            Ok(ModelContextWindow {
-                model: ModelRef {
-                    provider_id: "test".to_owned(),
-                    model_id: "model-a".to_owned(),
-                },
-                context_window: self.0,
-                max_input_tokens: None,
-                max_output_tokens: None,
-            })
-        })
-    }
-
-    fn register_codec(
-        &self,
-        _: ProtocolProfile,
-        _: Arc<dyn ProtocolCodec>,
-    ) -> Result<CodecHandle, model_access_contracts::inference::CoreError> {
-        unreachable!("auto compaction does not register codecs")
-    }
-}
-
-async fn mount_window_model(root: &cordis_plugin_sdk::Context, window: u32) {
-    root.plugin(
-        FunctionPlugin::new(
-            "test.window-model",
-            move |run: PluginRunContext, service: Arc<LlmRuntimeService>| async move {
-                run.provide(service)?;
-                Ok::<_, ResourceError>(())
-            },
-        ),
-        LlmRuntimeService::new(WindowModel(window)),
-    )
-    .await
-    .unwrap();
 }
 
 fn turn_start(session: &SessionId, turn: &str, source: &str) -> TurnStartPayload {
@@ -360,7 +297,42 @@ async fn harness_with_model_window(
     result: FakeResult,
     model_window: u32,
 ) -> Harness {
+    harness_with_setup(config, tokens, window, result, model_window, None)
+        .await
+        .0
+}
+
+/// 同 [`harness_with_model_window`]，但先挂载真实的用户设置插件：`settings` 是用户设置文件
+/// 的内容（GlobalConfig 顶层字段）。返回的临时目录须存活到断言结束。
+async fn harness_with_user_settings(
+    config: AutoCompactConfig,
+    tokens: u64,
+    window: u64,
+    result: FakeResult,
+    model_window: u32,
+    settings: &str,
+) -> (Harness, tempfile::TempDir) {
+    let (harness, dir) =
+        harness_with_setup(config, tokens, window, result, model_window, Some(settings)).await;
+    (
+        harness,
+        dir.expect("the settings directory should be retained"),
+    )
+}
+
+async fn harness_with_setup(
+    config: AutoCompactConfig,
+    tokens: u64,
+    window: u64,
+    result: FakeResult,
+    model_window: u32,
+    settings: Option<&str>,
+) -> (Harness, Option<tempfile::TempDir>) {
     let (runtime, root) = support::runtime();
+    let settings_dir = match settings {
+        Some(body) => Some(mount_user_settings(&root, body).await),
+        None => None,
+    };
     mount_meter(&root, tokens, window).await;
     let compact = mount_compact(&root, result).await;
     let session = mount_session(&root, "s").await;
@@ -371,7 +343,7 @@ async fn harness_with_model_window(
     let ended = mount_ended_listener(&root).await;
 
     root.plugin(CompactAutoPlugin, config).await.unwrap();
-    Harness {
+    let harness = Harness {
         _runtime: runtime,
         root,
         session,
@@ -380,7 +352,33 @@ async fn harness_with_model_window(
         started,
         deltas,
         ended,
-    }
+    };
+    (harness, settings_dir)
+}
+
+/// 挂载真实的用户设置插件：设置文件写在临时目录下的 `settings/user/settings.json`。
+async fn mount_user_settings(
+    root: &cordis_plugin_sdk::Context,
+    settings: &str,
+) -> tempfile::TempDir {
+    use codeagent_plugin_configuration_and_feature_flags::SettingsPlugin;
+    use codeagent_plugin_configuration_and_feature_flags::settings::SettingsPaths;
+
+    let dir = tempfile::tempdir().unwrap();
+    let user_dir = dir.path().join("settings").join("user");
+    std::fs::create_dir_all(&user_dir).unwrap();
+    std::fs::write(user_dir.join("settings.json"), settings).unwrap();
+    root.plugin(
+        SettingsPlugin,
+        Some(SettingsPaths {
+            home_dir: dir.path().join("settings"),
+            user_dir,
+            additional_dir: None,
+        }),
+    )
+    .await
+    .unwrap();
+    dir
 }
 
 async fn mount_session(
@@ -551,14 +549,26 @@ async fn mount_delta_listener(
 }
 
 async fn emit(root: &cordis_plugin_sdk::Context, turn: TurnStartPayload) {
-    root.emit::<LoopStageEvent>(LoopStageNotification {
-        session_id: turn.session_id,
-        run_id: RunId::new("r"),
-        turn_id: Some(turn.turn_id),
-        stage: LoopStage::TurnStart,
-    })
+    root.emit::<LoopStageEvent>(turn_start_event(turn.session_id, turn.turn_id))
     .unwrap();
     tokio::time::sleep(Duration::from_millis(20)).await;
+}
+
+/// 构造一条轮次开始事件；外层与 agent-runtime 发布的一致，业务载荷在 `properties` 里。
+fn turn_start_event(session_id: SessionId, turn_id: TurnId) -> EventEnvelope<LoopStageNotification> {
+    EventEnvelope::new(
+        "evt_compact_auto_test",
+        LoopStageEvent::NAME,
+        "2026-12-08T00:00:00.000Z",
+        LoopStageNotification {
+            session_id: session_id.clone(),
+            run_id: RunId::new("r"),
+            turn_id: Some(turn_id),
+            stage: LoopStage::TurnStart,
+        },
+    )
+    .with_source(ev::SOURCE)
+    .with_session_id(session_id.to_string())
 }
 
 #[tokio::test]
@@ -568,12 +578,7 @@ async fn loop_stage_turn_start_requests_compaction() {
 
     harness
         .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(turn_start_event(session, TurnId::new("r/1")))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -596,12 +601,7 @@ async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
 
     harness
         .root
-        .emit::<LoopStageEvent>(LoopStageNotification {
-            session_id: session,
-            run_id: RunId::new("r"),
-            turn_id: Some(TurnId::new("r/1")),
-            stage: LoopStage::TurnStart,
-        })
+        .emit::<LoopStageEvent>(turn_start_event(session, TurnId::new("r/1")))
         .unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
 
@@ -611,6 +611,9 @@ async fn loop_stage_turn_start_skips_compaction_without_enough_messages() {
 
 #[tokio::test]
 async fn below_the_threshold_only_publishes_the_warning_state() {
+    // 阈值口径读进程级环境变量：同一进程里有用例临时改写比例覆写，断言不触发压缩的
+    // 用例须持锁串行，否则 100k 恰好落在被改写后的阈值上。
+    let _env = support::env_lock::env_lock();
     let harness = harness(config(), 100_000, 200_000, FakeResult::Success).await;
     let session = SessionId::from("s");
 
@@ -893,9 +896,9 @@ async fn context_query_response_carries_the_auto_compact_threshold() {
         )
         .await
         .unwrap();
-    // 阈值口径与触发方一致：有效窗口 200k − 13k 保留缓冲。
-    assert_eq!(body["autoCompactThreshold"], 187_000_i64);
-    assert_eq!(body["autoCompactBuffer"], 13_000_i64);
+    // 阈值口径与触发方一致：有效窗口 200k 的 90%；保留缓冲是窗口与阈值之差。
+    assert_eq!(body["autoCompactThreshold"], 180_000_i64);
+    assert_eq!(body["autoCompactBuffer"], 20_000_i64);
     assert_eq!(body["isAutoCompactEnabled"], true);
     assert_eq!(body["compact"]["available"], true);
 }
@@ -940,6 +943,8 @@ async fn context_query_omits_the_threshold_when_auto_compact_is_disabled() {
         .unwrap();
     assert!(body.get("autoCompactThreshold").is_none(), "{body}");
     assert_eq!(body["isAutoCompactEnabled"], false);
+    // 自动压缩关闭时保留缓冲取手动压缩的缓冲。
+    assert_eq!(body["autoCompactBuffer"], 3_000_i64, "{body}");
     assert_eq!(body["compact"]["available"], false);
     assert!(body["compact"]["reason"].is_string(), "{body}");
 }
@@ -961,7 +966,7 @@ async fn context_query_derives_the_threshold_from_the_response_window() {
         .await
         .unwrap();
 
-    assert_eq!(body["autoCompactThreshold"], 987_000_i64, "{body}");
+    assert_eq!(body["autoCompactThreshold"], 900_000_i64, "{body}");
 }
 
 /// 百分比覆写在查询时重读：插件挂载后再设置环境变量，下一次查询就按覆写后的阈值报告。
@@ -984,4 +989,110 @@ async fn context_query_follows_the_pct_override_set_after_mount() {
 
     // 1M × 50% 低于 1M − 13k，取较小者。
     assert_eq!(body["autoCompactThreshold"], 500_000_i64, "{body}");
+}
+
+/// 用户设置里的 `autoCompactThrd` 优先于构建期比例：查询时读取，无需重新挂载插件。
+#[tokio::test]
+async fn context_query_follows_the_threshold_ratio_in_user_settings() {
+    let _env = support::env_lock::env_lock();
+    let (harness, _dir) = harness_with_user_settings(
+        config(),
+        0,
+        200_000,
+        FakeResult::Failed,
+        200_000,
+        r#"{"autoCompactThrd": 0.65}"#,
+    )
+    .await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s" }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(body["autoCompactThreshold"], 130_000_i64, "{body}");
+    assert_eq!(body["autoCompactBuffer"], 70_000_i64, "{body}");
+}
+
+/// 触发侧同样每轮读取用户设置：`autoCompactThrd` 调低后，原本不到阈值的用量也会触发。
+#[tokio::test]
+async fn turn_start_follows_the_threshold_ratio_in_user_settings() {
+    let _env = support::env_lock::env_lock();
+    let (harness, _dir) = harness_with_user_settings(
+        config(),
+        135_000,
+        200_000,
+        FakeResult::Success,
+        200_000,
+        r#"{"autoCompactThrd": 0.65}"#,
+    )
+    .await;
+
+    emit(
+        &harness.root,
+        turn_start(&SessionId::from("s"), "t1", "repl_main_thread"),
+    )
+    .await;
+
+    // 默认比例 90% 对应 180k，135k 不会触发；按用户设置的 65%（130k）则触发。
+    assert_eq!(
+        harness.compact.requests().len(),
+        1,
+        "{:?}",
+        harness.compact.requests()
+    );
+}
+
+/// 用户设置关闭自动压缩后：不再触发，`/context` 也不再报告阈值。
+#[tokio::test]
+async fn auto_compact_disabled_in_user_settings_is_reported_and_never_triggers() {
+    let _env = support::env_lock::env_lock();
+    let (harness, _dir) = harness_with_user_settings(
+        config(),
+        190_000,
+        200_000,
+        FakeResult::Success,
+        200_000,
+        r#"{"autoCompactEnabled": false}"#,
+    )
+    .await;
+
+    emit(
+        &harness.root,
+        turn_start(&SessionId::from("s"), "t1", "repl_main_thread"),
+    )
+    .await;
+    let body = harness
+        .root
+        .waterfall::<ContextQueryResultEvent, _, _>(
+            serde_json::json!({ "session_id": "s" }),
+            |body| async move { Ok(body) },
+        )
+        .await
+        .unwrap();
+
+    assert!(harness.compact.requests().is_empty());
+    assert_eq!(body["isAutoCompactEnabled"], false, "{body}");
+    assert!(body.get("autoCompactThreshold").is_none(), "{body}");
+}
+
+/// 宿主里 session 组件先于 compact.auto 启动，两者共用同一个逻辑插件 ID 向配置目录登记设置项。
+/// 配置目录按插件 ID 只保留一份登记：后启动的 compact.auto 必须能完成登记并发布服务，
+/// 否则整棵配置树都会启动失败。
+#[tokio::test]
+async fn compact_auto_starts_after_the_real_session_component_registered_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let stack = support::mount::mount_stack(dir.path(), Some("{}"), None).await;
+    let root = stack.runtime.context();
+    mount_meter(&root, 0_u64, 200_000_u64).await;
+    mount_compact(&root, FakeResult::Failed).await;
+    mount_window_model(&root, 200_000_u32).await;
+
+    root.plugin(CompactAutoPlugin, config())
+        .await
+        .expect("compact.auto must start after the session component registered its settings");
+    stack.service::<CompactAutoService>();
 }

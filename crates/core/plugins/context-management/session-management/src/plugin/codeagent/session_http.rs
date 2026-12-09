@@ -6,23 +6,17 @@
 //! 契约里的会话与消息类型是进程内结构，不是传输类型；这里按对外 API 的字段名投影为 JSON。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
+use super::super::session_view::{check_session_id, session_error, session_json};
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::pre_compact;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
-use axum::Extension;
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::{
     ListSessionsParams, Message, MessageBlock, MessageKind, MessageRole, SessionError,
-    SessionResponse,
 };
-use context_management_contracts::transcript::TranscriptError;
-use context_management_contracts::validate_session_id;
-use cordis_plugin_sdk::ServiceRef;
 use core_contracts::SessionId;
-use core_wire::responses::session::SessionModel;
-use model_selection_contracts::{TranscriptModelError, TranscriptModelSelection};
 use serde::Deserialize;
 use std::{io, sync::Arc};
 
@@ -59,7 +53,8 @@ struct ListQuery {
     include_archived: Option<bool>,
 }
 
-/// 把会话端点注册到当前运行代次。V2 会话详情可附带宿主授权读取的模型选择。
+/// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询、删除会话与读取消息，V1 与 V2
+/// 各注册一次，处理相同。
 pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
@@ -79,13 +74,9 @@ pub(crate) fn register(
         })?;
         http.register(ctx, Method::GET, &by_id, {
             let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>,
-                  model_reader: Option<Extension<ServiceRef<TranscriptModelSelection>>>| {
+            move |Path(session_id): Path<String>| {
                 let sessions = Arc::clone(&sessions);
-                let model_reader = model_reader
-                    .filter(|_| prefix == "/api/v2")
-                    .map(|Extension(reader)| reader);
-                async move { get(&sessions, session_id, model_reader).await }
+                async move { get(&sessions, session_id).await }
             }
         })?;
         http.register(ctx, Method::DELETE, &by_id, {
@@ -144,35 +135,14 @@ async fn list(
 async fn get(
     sessions: &SessionService,
     session_id: String,
-    model_reader: Option<ServiceRef<TranscriptModelSelection>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     check_session_id(&session_id)?;
-    let session_id = SessionId::from(session_id);
     let response = sessions
         .api
-        .get_session(&session_id)
+        .get_session(&SessionId::from(session_id))
         .await
         .map_err(session_error)?;
-    let mut value = session_json(&response);
-    if let Some(reader) = model_reader {
-        match reader
-            .call_async(|reader, _| async move { reader.0.get(&session_id).await })
-            .await
-        {
-            Ok(Ok(Some(model))) => {
-                value["model"] = serde_json::json!(SessionModel {
-                    provider_id: model.provider_id,
-                    id: model.model_id,
-                    variant: None,
-                });
-            }
-            Ok(Ok(None) | Err(TranscriptModelError::SessionNotFound)) => {}
-            Ok(Err(TranscriptModelError::Unavailable)) | Err(_) => {
-                tracing::warn!("session detail could not read the saved model");
-            }
-        }
-    }
-    Ok(Json(value))
+    Ok(Json(session_json(&response)))
 }
 
 /// 删除会话：关闭它，再删除它的元数据与转录文件。
@@ -247,74 +217,8 @@ async fn messages(
     })))
 }
 
-/// 转录存储只接受 UUID 形状的会话 ID；其它 ID 在触碰存储前按参数非法拒绝，
-/// 以免被存储层报成“后端不可用”。
-fn check_session_id(session_id: &str) -> Result<(), ApiError> {
-    if validate_session_id(&SessionId::from(session_id.to_owned())).is_ok() {
-        Ok(())
-    } else {
-        Err(invalid_request("invalid session id"))
-    }
-}
-
 fn invalid_request(message: &str) -> ApiError {
     ApiError::invalid_request("session.invalid_request", message)
-}
-
-fn session_error(error: SessionError) -> ApiError {
-    match error {
-        SessionError::InvalidInput(detail) => {
-            ApiError::invalid_request("session.invalid_request", detail)
-        }
-        SessionError::NotFound => ApiError::not_found("session.not_found", "session not found"),
-        SessionError::Transcript(TranscriptError::BackendUnavailable { session_id }) => {
-            // 存储层用 `BackendUnavailable` 同时表示“ID 非法”和“后端未注册”；ID 非法属于入参问题。
-            if session_id.is_empty()
-                || validate_session_id(&SessionId::from(session_id.clone())).is_err()
-            {
-                ApiError::invalid_request("session.invalid_request", "invalid session id")
-            } else {
-                ApiError::internal("transcript backend unavailable")
-            }
-        }
-        SessionError::Transcript(error) => ApiError::internal(format!("{error:?}")),
-        SessionError::PersistenceDisabled => {
-            ApiError::invalid_request("session.invalid_request", "session persistence is disabled")
-        }
-        other => ApiError::internal(format!("{other:?}")),
-    }
-}
-
-fn session_json(item: &SessionResponse) -> serde_json::Value {
-    let time = &item.info.time;
-    // 契约的 time 只有 created/updated/compacting/archived，且都是数字；内部 archived 是时间
-    // 字符串，类型对不上，不输出。
-    let mut time_json = serde_json::json!({
-        "created": time.created.map(|millis| millis as f64).unwrap_or_default(),
-    });
-    if let Some(updated) = time.updated {
-        time_json["updated"] = serde_json::json!(updated as f64);
-    }
-    let mut value = serde_json::json!({
-        "id": item.info.id.to_string(),
-        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
-        "slug": item.info.id.to_string(),
-        "directory": item.info.directory.to_string_lossy(),
-        "projectID": item.info.project_id,
-        "version": item.info.version.clone().unwrap_or_default(),
-        "time": time_json,
-        // 契约的 title 是必填字符串。
-        "title": item.title.clone().unwrap_or_default(),
-        "tag": item.tag,
-        "metadata": item.metadata,
-        "fileSize": item.file_size,
-        "messageCount": item.message_count,
-    });
-    // 契约用 `present` 解析可选字段，null 会被当成类型错误；没有父会话时省略这个键。
-    if let Some(parent) = item.info.parent_id.as_ref() {
-        value["parentID"] = serde_json::json!(parent.to_string());
-    }
-    value
 }
 
 /// `/session/{id}/message` 的元素，`core-wire` 的 `MessageWithParts`：`info` 加 `parts`。

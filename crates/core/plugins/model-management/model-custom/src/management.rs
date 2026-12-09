@@ -249,7 +249,7 @@ fn declarations(
     user_scope: bool,
     policy: &ProviderManagementPolicy,
 ) -> io::Result<DeclaredCandidates> {
-    let mut declared = provider_store::declared_candidates_with_profiles(
+    provider_store::declared_candidates_with_profiles(
         document,
         policy.valid_base_url,
         |name| {
@@ -261,16 +261,5 @@ fn declarations(
         },
         policy.profile_available,
     )
-    .map_err(|_| io::Error::other("could not inspect provider settings"))?;
-    if !user_scope {
-        for candidate in declared.providers.values_mut() {
-            candidate.catalog.project = true;
-            candidate.catalog.read_only = true;
-            if candidate.catalog.credential_key == Some("apiKeyEnv") {
-                candidate.catalog.credential_key = None;
-                candidate.catalog.credential_env = None;
-            }
-        }
-    }
-    Ok(declared)
+    .map_err(|_| io::Error::other("could not inspect provider settings"))
 }

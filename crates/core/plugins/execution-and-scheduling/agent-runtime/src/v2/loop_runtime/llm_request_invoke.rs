@@ -1,6 +1,6 @@
 use super::{
     LoopContext, LoopEngine,
-    part_events_invoke::{PartEventEmitter, ReplyModel},
+    reply_events_invoke::{ReplyEventEmitter, ReplyModel},
     session_append_invoke::{append_completed_block, session_service},
 };
 use agent_runtime_contracts::execution_and_scheduling::{
@@ -57,10 +57,13 @@ impl LoopEngine {
                 let api = service
                     .bind(call_context(&ctx.input), None)
                     .map_err(prepare_error)?;
-                let mut parts = PartEventEmitter::new(
+                let model = reply_model(&ctx.input);
+                let mut parts = ReplyEventEmitter::new(
                     plugin_ctx,
-                    ctx.input.session_id.as_str(),
-                    reply_model(&ctx.input),
+                    ctx.input.session_id.clone(),
+                    ctx.input.run_id.clone(),
+                    ctx.current_turn.summary.turn_id.clone(),
+                    model,
                 );
                 request_model(ctx, api.as_ref(), sessions, &mut parts).await
             })
@@ -83,7 +86,7 @@ pub(super) fn call_context(input: &LoopInput) -> CallContext {
     context
 }
 
-/// 本次运行指定的模型和模式，写进助手消息开始事件；没有指定时相应字段为空。
+/// 本次运行指定的模型和模式，写进模型回复事件；没有指定时相应字段为空。
 fn reply_model(input: &LoopInput) -> ReplyModel {
     let selected = configured_model(input);
     ReplyModel {
@@ -99,7 +102,7 @@ fn reply_model(input: &LoopInput) -> ReplyModel {
     }
 }
 
-/// Convert the model bound to this Run into the catalog's model reference.
+/// Convert a specified instance model into the catalog's model reference.
 pub(super) fn configured_model(input: &LoopInput) -> Option<ModelRef> {
     let selected = input.agent_context.model.as_ref()?;
     if selected.provider.trim().is_empty() || selected.model.trim().is_empty() {
@@ -115,7 +118,7 @@ async fn request_model(
     ctx: &mut LoopContext,
     model: &dyn LlmRuntimeApi,
     sessions: Option<ServiceRef<SessionService>>,
-    parts: &mut PartEventEmitter<'_>,
+    parts: &mut ReplyEventEmitter<'_>,
 ) -> Result<(), (LoopErrorReason, String)> {
     let Some(request) = ctx.current_turn.request.take() else {
         return Err((
@@ -174,9 +177,9 @@ async fn request_model(
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
-                ctx.tool_parts = parts.take_tool_parts();
+                ctx.tool_blocks = parts.take_tool_blocks();
                 complete_model_reply(ctx, reply, tools);
-                parts.settle();
+                parts.complete();
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => {

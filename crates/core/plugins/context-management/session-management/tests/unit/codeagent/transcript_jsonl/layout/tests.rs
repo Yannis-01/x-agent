@@ -232,3 +232,43 @@ fn project_dirs_lists_only_first_level_directories_sorted() {
         vec![projects_root.join("aaa"), projects_root.join("bbb")]
     );
 }
+
+#[test]
+fn list_session_ids_covers_main_files_and_agent_form_directories() {
+    let config_home = tempfile::tempdir().unwrap();
+    let layout = Layout::new(config_home.path());
+    let projects_root = config_home.path().join("projects");
+    // 主转录：文件名即会话 ID。
+    let main = touch(
+        &session_file_in(config_home.path(), "p1", SESSION_ID),
+        at(10),
+    );
+    assert!(main.exists());
+    // 子代理形态：会话 ID 是会话目录名，转录在它的 subagents/ 下。
+    let agent_form = "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f";
+    let agent_file = touch(
+        &projects_root
+            .join("p1")
+            .join(agent_form)
+            .join("subagents")
+            .join("agent-0a0b1c.jsonl"),
+        at(20),
+    );
+    assert!(agent_file.exists());
+    // 另一个项目目录里的同名主转录只算一次。
+    touch(
+        &session_file_in(config_home.path(), "p2", SESSION_ID),
+        at(30),
+    );
+    // 非转录文件与目录不进入结果。
+    fs::write(projects_root.join("p1").join("notes.txt"), b"x").unwrap();
+
+    assert_eq!(
+        layout.list_session_ids(),
+        vec![
+            "3f2b8c1e-9a4d-4e6f-8a7b-1c2d3e4f5a6b".to_owned(),
+            "7c1d2e3f-4a5b-4c6d-8e9f-0a1b2c3d4e5f".to_owned(),
+        ],
+        "主转录与子代理形态都枚举，且去重、按字母序"
+    );
+}

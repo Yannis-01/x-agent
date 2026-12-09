@@ -5,7 +5,7 @@
 //! 调用方只依赖 `core-services` 即可按 `SessionService::NAME` 解析，不需要依赖本插件。
 //!
 //! 事件接线：`session/created` / `session/state-restored` / `session/next/closed` /
-//! `message/created` / `message/removed` 由 [`CordisEventSink`] 经 `ctx.emit` 发布，`session-meta`
+//! `message/created` / `message/removed` 由 `CordisEventSink` 经 `ctx.emit` 发布，`session-meta`
 //! 等订阅方按需回填；`session/next/deleted` 是通知型事件，改用 `ctx.parallel` 分发并在删除
 //! 返回前等待订阅方完成。
 
@@ -18,7 +18,6 @@ use crate::codeagent::session::config::SessionConfig;
 use crate::codeagent::session::events::SessionEventSink;
 use configuration_and_feature_flags_contracts::services::{ConfigSchemaRegistry, SettingsProvider};
 use context_management_contracts::BoxFuture;
-use context_management_contracts::session::SessionError;
 use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
 use context_management_contracts::session::service::{
     MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
@@ -58,7 +57,7 @@ pub enum SessionPluginError {
 /// `session` 插件的 Cordis 入口。
 pub struct SessionPlugin;
 
-/// 同一个会话运行代次提供的当前目录查询，用于只收到目录的客户端。
+/// 本机宿主查询已打开会话的当前目录。
 pub struct SessionDirectoryLookup(Session);
 
 impl Service for SessionDirectoryLookup {
@@ -66,8 +65,11 @@ impl Service for SessionDirectoryLookup {
 }
 
 impl SessionDirectoryLookup {
-    /// 查询是否有已打开会话的当前目录与给定的规范化路径一致。
-    pub fn contains(&self, canonical_directory: &Path) -> Result<bool, SessionError> {
+    /// 核对规范化目录是否为任一已打开会话的当前目录。
+    pub fn contains(
+        &self,
+        canonical_directory: &Path,
+    ) -> Result<bool, context_management_contracts::session::SessionError> {
         self.0.has_current_directory(canonical_directory)
     }
 }

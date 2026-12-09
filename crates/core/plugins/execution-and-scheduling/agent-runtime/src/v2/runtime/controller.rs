@@ -4,7 +4,7 @@
 //! 代次由 Runtime 创建一次，`sessionId → AgentInstance` 的目录因此天然共享。
 
 use super::*;
-use core_runtime_services::prompt_model::PromptModelRuntime;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use futures_util::FutureExt;
 use tool_execution_contracts::ToolAuthority;
 
@@ -77,9 +77,7 @@ where
 
     /// 受理一条输入；返回回执后由该实例的 worker 执行。
     pub async fn run_agent(&self, request: RunAgentRequest) -> Result<RunAgentReceipt, AgentError> {
-        self.accept_input(request, None)
-            .await
-            .map(|(receipt, _)| receipt)
+        self.accept_input(request).await.map(|(receipt, _)| receipt)
     }
 
     /// 只返回已发布实例的控制句柄；创建中的占位不可见。
@@ -196,20 +194,17 @@ where
     async fn accept_input(
         &self,
         mut request: RunAgentRequest,
-        model: Option<ModelRef>,
     ) -> Result<(RunAgentReceipt, AgentHandle<F::Handle>), AgentError> {
         if self.lifecycle() != RuntimeLifecycle::Open {
             return Err(AgentError::RuntimeClosed);
         }
-        normalize_request(&mut request, &self.runtime_config)?;
+        normalize_request(&mut request)?;
         let session_id = request.session_id.clone();
-        let agent_instance = match registry::acquire_instance(
+        let (agent_instance, needs_session) = match registry::acquire_instance(
             &self.instance_directory,
             &session_id,
-            &request,
-            model.is_some(),
             self.runtime_config.max_instances,
-            |tokens| self.creation_future(tokens, &request, model.clone()),
+            |tokens| self.creation_future(tokens, &request),
         )? {
             InstanceAcquisition::Create(slot) => {
                 // 创建者被取消时让共享 future 以 CreationInterrupted 结束并清理注册表项。
@@ -220,16 +215,10 @@ where
                     AgentHandle::new(agent_instance, &self.instance_directory),
                 ));
             }
-            InstanceAcquisition::Join(slot) => slot.result.clone().await?.0,
-            InstanceAcquisition::Live(agent_instance) => {
-                timeout(
-                    self.runtime_config.creation_timeout,
-                    prepare_session(self.ctx.clone(), session_id.clone()),
-                )
-                .await
-                .map_err(|_| AgentError::CreationTimeout)??;
-                agent_instance
-            }
+            // 共享创建 future 已经准备过会话。
+            InstanceAcquisition::Join(slot) => (slot.result.clone().await?.0, false),
+            // 复用已发布实例时，会话准备推迟到准入之后：被拒绝的输入不该产生会话查询。
+            InstanceAcquisition::Live(agent_instance) => (agent_instance, true),
         };
         let admission = {
             let registry = self.instance_directory.lock().unwrap();
@@ -248,14 +237,44 @@ where
             }
         };
         admission?;
+        // 准入阶段在锁外派发；写回时用版本号确认配置没有被别的请求抢先改掉。
+        self.admit(&agent_instance, &request.agent_options).await?;
+        if needs_session {
+            timeout(
+                self.runtime_config.creation_timeout,
+                prepare_session(self.ctx.clone(), session_id.clone()),
+            )
+            .await
+            .map_err(|_| AgentError::CreationTimeout)??;
+        }
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
-        let receipt =
-            agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer), model)?;
+        let receipt = agent_instance.accept_input(request.prompt, QueueKind::from_steer(steer))?;
         Ok((
             receipt,
             AgentHandle::new(agent_instance, &self.instance_directory),
         ))
+    }
+
+    /// 派发准入 waterfall；订阅方可以否决这次输入。
+    ///
+    /// 合并在返回后的状态锁内完成，因此并发准入不会互相覆盖；监听器故障按失败关闭处理。
+    async fn admit(
+        &self,
+        agent_instance: &Arc<AgentInstance<F::Handle>>,
+        requested: &AgentOptions,
+    ) -> Result<(), AgentError> {
+        let admission = ev::AgentInputAdmission {
+            current: agent_instance.current_options()?,
+            requested: requested.clone(),
+        };
+        self.ctx
+            .waterfall::<ev::AgentInputAdmissionWaterfall, _, _>(admission, |_| async move {
+                Ok(Ok(()))
+            })
+            .await
+            .map_err(|_| AgentError::InstanceFaulted)??;
+        agent_instance.apply_requested_options(requested)
     }
 
     /// 为一个会话构建共享创建 future：准备上下文、构造实例、受理创建者输入并发布。
@@ -263,7 +282,6 @@ where
         &self,
         tokens: registry::CreationTokens,
         request: &RunAgentRequest,
-        model: Option<ModelRef>,
     ) -> registry::CreationFuture<F::Handle> {
         let registry_handle = self.instance_directory.clone();
         let ctx = self.ctx.clone();
@@ -311,6 +329,11 @@ where
                     session_id: session_id.clone(),
                     agent_instance_id: format!("{runtime_id}-i{generation}").into(),
                 };
+                // 调用方没有声明工具名单时，用运行时默认策略补全；合并规则不会替它补。
+                let mut agent_options = agent_options;
+                agent_options
+                    .tool_policy
+                    .get_or_insert_with(|| runtime_config.default_tool_policy.clone());
                 let agent_instance = AgentInstance::new(AgentInstanceAssembly {
                     ctx,
                     identity,
@@ -321,14 +344,11 @@ where
                     runtime_config: runtime_config.clone(),
                     loop_factory,
                 });
-                let receipt = match agent_instance.accept_input(
-                    prompt,
-                    QueueKind::from_steer(steer),
-                    model,
-                ) {
-                    Ok(receipt) => receipt,
-                    Err(error) => return Err(fail(error)),
-                };
+                let receipt =
+                    match agent_instance.accept_input(prompt, QueueKind::from_steer(steer)) {
+                        Ok(receipt) => receipt,
+                        Err(error) => return Err(fail(error)),
+                    };
                 let published = {
                     let mut registry = registry_handle.lock().unwrap();
                     if registry.lifecycle != RuntimeLifecycle::Open {
@@ -369,22 +389,6 @@ where
     }
 }
 
-impl PromptModelRuntime for AgentRuntimeController {
-    fn submit(
-        &self,
-        mut request: RunAgentRequest,
-        model: ModelRef,
-    ) -> BoxFuture<'_, Result<RunAgentReceipt, AgentError>> {
-        // A prompt with its own model needs its own Run instead of steering an active Run.
-        request.steer = Some(false);
-        Box::pin(async move {
-            self.accept_input(request, Some(model))
-                .await
-                .map(|(receipt, _)| receipt)
-        })
-    }
-}
-
 /// 经上下文插件取得会话的上下文；会话尚未创建时由上下文插件创建。
 async fn prepare_session(ctx: PluginRunContext, session_id: SessionId) -> Result<(), AgentError> {
     let service = ctx
@@ -414,11 +418,8 @@ fn validate_runtime_config(runtime_config: &RuntimeConfig) -> Result<(), AgentEr
     Ok(())
 }
 
-/// 用运行时默认值补全配置，规范字符串和名单后再判断实例是否可复用。
-fn normalize_request(
-    request: &mut RunAgentRequest,
-    runtime_config: &RuntimeConfig,
-) -> Result<(), AgentError> {
+/// 规范字符串和名单；默认工具策略留到实例落实例时再补。
+fn normalize_request(request: &mut RunAgentRequest) -> Result<(), AgentError> {
     let agent_options = &mut request.agent_options;
     request.session_id = request.session_id.as_str().trim().into();
     agent_options.agent_id = agent_options.agent_id.as_str().trim().into();
@@ -451,9 +452,8 @@ fn normalize_request(
             return Err(AgentError::InvalidInput);
         }
     }
-    let policy = agent_options
-        .tool_policy
-        .get_or_insert_with(|| runtime_config.default_tool_policy.clone());
+    // 只规范化调用方声明的名单。未声明时保持 `None`：默认策略在实例落实例时补，
+    // 否则「未声明」会被当成「显式声明默认值」，把实例上收窄过的名单放大回去。
     fn names(values: &mut Vec<String>) {
         *values = values
             .iter()
@@ -464,9 +464,11 @@ fn normalize_request(
         values.sort();
         values.dedup()
     }
-    names(&mut policy.deny);
-    if let Some(allow) = &mut policy.allow {
-        names(allow)
+    if let Some(policy) = &mut agent_options.tool_policy {
+        names(&mut policy.deny);
+        if let Some(allow) = &mut policy.allow {
+            names(allow)
+        }
     }
     Ok(())
 }

@@ -216,8 +216,9 @@ async fn lifecycle_events_reset_and_advance_the_session_cache() {
     assert_eq!(normal.load(Ordering::SeqCst), 1);
     assert_eq!(volatile.load(Ordering::SeqCst), 1);
 
-    // 插件订阅 turn.start：推进轮次代次，只重算易失段。
-    root.emit::<TurnStartEvent>(turn_start(&session)).unwrap();
+    // 插件订阅 loop-stage 的 TurnStart：推进轮次代次，只重算易失段。
+    root.emit::<LoopStageEvent>(stage_event(turn_start(&session)))
+        .unwrap();
     service
         .api
         .get_system_prompt(&session, opts("m"))

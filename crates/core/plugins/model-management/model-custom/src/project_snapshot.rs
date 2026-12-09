@@ -1,8 +1,8 @@
 //! Project settings snapshots and discovery publication for custom model providers.
 
 use crate::{
-    CatalogDatabase, CatalogRefreshOutcome, CustomSettings, GatewayRequestOptions, ModelProtocol,
-    ProviderSnapshot, replace_provider_snapshots, retire_replaced_discoveries,
+    CatalogDatabase, CustomSettings, GatewayRequestOptions, ModelProtocol, ProviderSnapshot,
+    replace_provider_snapshots, retire_replaced_discoveries,
 };
 use core_contracts::{ErrorCategory, ModelRouteScope};
 use model_access_contracts::services::{LlmRuntime, ScopedAdapterHandle};
@@ -173,14 +173,9 @@ impl ProjectModelSnapshots {
         )
     }
 
-    /// Refreshes discovered models in the workspace snapshot for `scope`.
-    pub async fn refresh(
-        &self,
-        scope: ModelRouteScope,
-        requested_at: Option<tokio::time::Instant>,
-    ) -> CatalogRefreshOutcome {
+    pub async fn refresh(&self, scope: ModelRouteScope) {
         let Some(workspace) = scope.workspace_id else {
-            return CatalogRefreshOutcome::default();
+            return;
         };
         let key = (scope.owner_id, workspace);
         let Some((generation, discovery)) = self.entries.lock().ok().and_then(|entries| {
@@ -195,10 +190,10 @@ impl ProjectModelSnapshots {
                 )
             })
         }) else {
-            return CatalogRefreshOutcome::default();
+            return;
         };
         futures_util::future::join_all(discovery.iter().map(|directory| {
-            directory.refresh(requested_at, |registration| {
+            directory.refresh_if_expired(|registration| {
                 let mut entries = self
                     .entries
                     .lock()
@@ -218,8 +213,6 @@ impl ProjectModelSnapshots {
                 Ok(())
             })
         }))
-        .await
-        .into_iter()
-        .collect()
+        .await;
     }
 }

@@ -3,10 +3,10 @@
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use context_management_contracts::session::service::SessionMetaTitleService;
 use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
-use core_runtime_services::prompt_model::PromptModelCompatibility;
 use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, io, sync::Arc};
 
@@ -38,6 +38,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .require::<SessionService>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
             .optional::<SessionPermissionModeSwitchService>()
+            // 更新会话里的标题由标题插件写入；没有挂载时 rename 按服务不可用处理。
+            .optional::<SessionMetaTitleService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {
@@ -57,7 +59,6 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         registrar.register(&ctx, agent_plugin_http::Method::POST, PROMPT_ASYNC_PATH, {
             let generation = Arc::clone(&generation);
             move |principal: Option<axum::extract::Extension<RequestPrincipal>>,
-                  compatibility: Option<axum::extract::Extension<PromptModelCompatibility>>,
                   path: axum::extract::Path<String>,
                   query: axum::extract::Query<
                 core_wire::requests::prompt::SessionPromptAsyncQuery,
@@ -68,7 +69,6 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
                     api::prompt_async::prompt_async(
                         generation.active(),
                         principal,
-                        compatibility,
                         path,
                         query,
                         body,

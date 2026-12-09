@@ -302,7 +302,13 @@ fn context_with_three_calls() -> LoopContext {
 
 /// 用给定的工具运行时编排一轮，返回按调用顺序取出的结果。
 async fn run_batch(runtime: &ScriptedRuntime, ctx: &LoopContext) -> Vec<ToolResult> {
-    BatchRunner { ctx, runtime }.run_batch().await
+    BatchRunner {
+        ctx,
+        runtime,
+        completed: std::sync::Mutex::new(std::collections::HashSet::new()),
+    }
+    .run_batch()
+    .await
 }
 
 /// UT for `BatchRunner::run_batch`

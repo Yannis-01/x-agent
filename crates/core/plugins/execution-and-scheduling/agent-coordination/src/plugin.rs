@@ -160,6 +160,9 @@ impl Plugin for AgentCoordinationPlugin {
         // 2. 一次代次的取消令牌：团队三层、成员台账与关闭协调器共用。
         let signal = core_contracts::CancellationToken::new();
 
+        // 准入监听：本层实例的身份由本插件守护，Runtime 只做默认合并。
+        crate::admission::register(&context)?;
+
         // 3. 子代理五层 + 三种执行形态 + 任务运行时端口。
         //
         // 任务运行时端口目前恒不可用（Task 插件未落地）：后台能力因此整体关闭，后台请求按同步

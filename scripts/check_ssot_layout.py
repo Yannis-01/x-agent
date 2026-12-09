@@ -9,7 +9,7 @@ MODEL_DESIGN_ADDITIONS={"cac_llm","model_custom","model_selection"}
 # The storage infrastructure design adds its own L2 crate.
 STORAGE_DESIGN_ADDITIONS={"storage"}
 # The tool L2 split adds four new crates beside tool_execution.
-TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user"}
+TOOL_DESIGN_ADDITIONS={"tool_fs","tool_fs_search","tool_shell","tool_ask_user","tool_task"}
 # Each CLI command group adds its own L2 crate.
 CLI_DESIGN_ADDITIONS={"cli_serve_commands","cli_plugin_commands","cli_headless_commands","cli_tui_commands"}
 # The permission and approval plugin design adds these two L2 crates.
@@ -23,8 +23,12 @@ EXTENSION_DESIGN_ADDITIONS={"skill_management","command_management","slash_comma
 HOOKS_DESIGN_ADDITIONS={"hook_management"}
 # The plugin management design adds one L2 crate for directory-based Agent plugins.
 PLUGIN_DESIGN_ADDITIONS={"plugin_management"}
+# The background task design adds one root-level L2 crate beside session-controller.
+TASK_JOBS_DESIGN_ADDITIONS={"task_jobs"}
+# The MCP sub-module design adds one L2 crate in tools-and-extensions.
+MCP_DESIGN_ADDITIONS={"mcp"}
 # Every design addition in one place; the expected count below derives from it.
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]

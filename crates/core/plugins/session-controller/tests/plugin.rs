@@ -534,6 +534,34 @@ async fn prompt_async_forwards_the_requested_model_to_the_runtime() {
     );
 }
 
+/// 同一会话第二次带不同模型：HTTP 层不拦、不丢参数，交给 Runtime 的准入阶段处理。
+#[tokio::test]
+async fn prompt_async_accepts_a_second_model_for_the_same_session() {
+    let host = start().await;
+    host.mount().await;
+    for (text, model) in [("hello", "model-a"), ("again", "model-b")] {
+        let response = host
+            .send(
+                axum::http::Method::POST,
+                PROMPT_PATH,
+                &prompt_body_with_model(text, "provider", model),
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::ACCEPTED,
+            "a changed model must not be rejected by the HTTP boundary"
+        );
+    }
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    assert_eq!(runs.len(), 2);
+    assert_eq!(
+        runs[1].2.model,
+        Some(ModelRef::new("provider", "model-b")),
+        "the runtime is the only place that decides how a changed model is applied"
+    );
+}
+
 #[tokio::test]
 async fn prompt_async_rejects_empty_input_without_reaching_the_runtime() {
     let host = start().await;
@@ -630,11 +658,26 @@ async fn session_update_is_served_on_both_versions() {
         );
     }
 
+    // 标题有写入路径：先确认会话存在，不存在时报 404 而不是"更新成功"或"字段不支持"。
     let response = host
         .send(
             axum::http::Method::PATCH,
             &format!("/api/v2/session/{SESSION}"),
             r#"{"title":"renamed"}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        body_json(response).await["error"]["error_code"],
+        "session.not_found"
+    );
+
+    // 其余契约字段仍没有写入路径，在分发之前按无效请求拒绝。
+    let response = host
+        .send(
+            axum::http::Method::PATCH,
+            &format!("/api/v2/session/{SESSION}"),
+            r#"{"tag":"renamed"}"#,
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);

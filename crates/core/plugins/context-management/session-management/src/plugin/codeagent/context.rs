@@ -4,9 +4,16 @@
 //! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 注册会话事件监听、提供服务实例；
 //! 调用方只依赖 `core-services` 即可按 `ContextService::NAME` 解析，不需要依赖本插件。
 
+use std::collections::HashMap;
 use std::convert::Infallible;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    EventEnvelope, LoopStageEvent,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageNotification,
+};
 use context_management_contracts::context::service::{
     ContextAttachmentsService, ContextPromptService, ContextService, ContextTokenMeterService,
 };
@@ -19,6 +26,8 @@ use cordis_plugin_sdk::{
     ServiceLookupError,
 };
 use core_runtime_services::http_server::HttpServerService;
+use model_access_contracts::LlmRuntimeService;
+use model_selection_contracts::services::ModelSelector;
 
 use crate::codeagent::context::Context;
 
@@ -65,6 +74,9 @@ impl Plugin for ContextPlugin {
             .optional::<crate::codeagent::context_token_meter::ContextTokenBreakdownService>()
             .optional::<ToolCatalogService>()
             .optional::<ContextAttachmentsService>()
+            // 窗口上限以模型服务为准：缺席时回退计量服务。
+            .optional::<LlmRuntimeService>()
+            .optional::<ModelSelector>()
     }
 
     async fn apply(
@@ -77,6 +89,7 @@ impl Plugin for ContextPlugin {
         let run = context.clone();
         let api = Arc::new(Context::new(Arc::clone(&session), prompt, run));
         register_recovery(&context, &api)?;
+        register_usage(&context, &api)?;
         let service = Arc::new(ContextService {
             api: Box::new((*api).clone()),
         });
@@ -104,6 +117,43 @@ impl Plugin for ContextPlugin {
         context.provide(service)?;
         Ok(())
     }
+}
+
+/// 订阅轮次阶段，在轮次结束补发 `context/usage`：此时本轮模型回复已落库，可以读到最新的
+/// API usage。轮次开始时记下当时的用量锚点，轮尾只发布本轮新出现的锚点：本轮没有模型回复
+/// 或回复失败时不把上一轮的用量再发一次。
+fn register_usage(context: &PluginRunContext, api: &Arc<Context>) -> Result<(), ResourceError> {
+    context.on(Listener::<LoopStageEvent>::observer({
+        let api = Arc::clone(api);
+        // 各运行在轮次开始时的用量锚点，轮次结束时取走。
+        let anchors_at_start = Mutex::new(HashMap::new());
+        move |_, envelope: EventEnvelope<LoopStageNotification>| {
+            let payload = envelope.properties;
+            let key = (payload.session_id.clone(), payload.run_id);
+            match payload.stage {
+                LoopStage::TurnStart => {
+                    anchors_at_start
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .insert(key, api.usage_anchor(&payload.session_id));
+                }
+                LoopStage::TurnEnd => {
+                    // 没有看到本轮开始就没有开始时的锚点，无法判定用量是否属于本轮：不发布。
+                    if let Some(anchor_at_start) = anchors_at_start
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .remove(&key)
+                    {
+                        api.publish_usage(&payload.session_id, anchor_at_start);
+                    }
+                }
+                _ => {}
+            }
+            async { Ok(()) }
+        }
+    })
+    .options(ListenerOptions::global()))?;
+    Ok(())
 }
 
 /// 订阅会话创建/恢复事件补登记上下文句柄：插件重启后存活会话不会再走

@@ -4,14 +4,13 @@
 mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
+use agent_runtime_contracts::services::execution_and_scheduling::events::LlmBlockReceivedEvent;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
-use agent_runtime_events::MessagePartUpdatedEvent;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
 use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
-use core_wire::events::message::Part;
 use futures_util::StreamExt;
 use loop_services::{
     RecordingSessions, TestContext, TestModel, final_answer_model, loop_context, prepared,
@@ -83,23 +82,14 @@ fn reasoning_and_text_model() -> impl LlmRuntimeApi + 'static {
     })
 }
 
-/// 订阅内容块快照事件，按发出顺序记下每个事件所属的消息 ID。
+/// 订阅内容块事件，按发出顺序记下每个事件所属的消息 ID。
 fn listen_for_message_ids(ctx: &PluginRunContext) -> Arc<Mutex<Vec<String>>> {
     let message_ids: Arc<Mutex<Vec<String>>> = Arc::default();
     let recorded = message_ids.clone();
-    ctx.on::<MessagePartUpdatedEvent>(Listener::sync(
-        move |_, event: core_wire::events::message::EventMessagePartUpdated| {
-            let part = &event.properties.part;
-            let message_id = match part {
-                Part::TextPart(part) => part.message_id.clone(),
-                Part::ReasoningPart(part) => part.message_id.clone(),
-                Part::ToolPart(part) => part.message_id.clone(),
-                _ => String::new(),
-            };
-            recorded.lock().unwrap().push(message_id);
-            Ok(())
-        },
-    ))
+    ctx.on(Listener::<LlmBlockReceivedEvent>::sync(move |_, event| {
+        recorded.lock().unwrap().push(event.properties.block.message_id);
+        Ok(())
+    }))
     .unwrap();
     message_ids
 }
@@ -264,7 +254,7 @@ async fn without_a_session_service_tool_results_are_not_written() {
     assert_eq!(report.usage.tool_calls, 1);
 }
 
-/// 一次模型回复里每个内容块的完成快照事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
+/// 一次模型回复里每个内容块事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
 #[tokio::test]
 async fn every_completed_block_of_a_reply_carries_the_message_id_of_the_model_reply() {
     let (plugin_ctx, _sessions) = loop_with_sessions(reasoning_and_text_model()).await;
@@ -820,4 +810,41 @@ async fn an_interruption_notice_that_exceeds_the_time_limit_is_reported() {
     assert!(report.errors[1].message.contains("time limit"));
     let outline: Vec<String> = sessions.appended().iter().map(outline).collect();
     assert_eq!(outline, ["User:text"], "only the user input was written");
+}
+
+/// Waterfall 监听器改写的 prompt 取代本 Run 的用户输入：会话里写入的是改写后的文本。
+#[tokio::test]
+async fn a_waterfall_listener_can_override_the_prompt() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    plugin_ctx
+        .on::<LoopLifecycleWaterfall>(Listener::around(|_, mut args: LoopLifecycleHook, next| {
+            Box::pin(async move {
+                if args.stage == LoopLifecycleStage::BeforeLoopStart {
+                    args.payload.prompt = Some(Prompt::text("rewritten by the listener"));
+                }
+                next.run(args).await
+            })
+        }))
+        .unwrap();
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let user_input = sessions
+        .appended()
+        .into_iter()
+        .find(|message| message.role == MessageRole::User)
+        .expect("the run writes its user input to the session");
+    assert!(
+        user_input.content.iter().any(
+            |block| matches!(block, MessageBlock::Text(text) if text == "rewritten by the listener")
+        ),
+        "the session must keep the rewritten prompt, got {:?}",
+        user_input.content
+    );
 }

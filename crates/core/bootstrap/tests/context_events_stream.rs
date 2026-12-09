@@ -7,14 +7,13 @@
 //! `core-wire` 为这类事件定义的结构。
 //! 会话由会话插件建立（`POST /api/v1/session` 走的同一条路径）：只有建立会话才产生对外的
 //! `session.created`，恢复已有会话不产生，但会话之后的事件照常到达事件流。
-use agent_runtime_events::{
-    AssistantMessageFailed, AssistantMessageFailedEvent, AssistantMessageStarted,
-    AssistantMessageStartedEvent, MessagePartDeltaEvent, MessagePartUpdatedEvent,
-};
+use agent_runtime_contracts::execution_and_scheduling::RunId;
+use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
 use codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService;
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
+use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
 use context_management_contracts::session::service::{
     SessionClosedEvent, SessionMetaService, SessionMetaTitleService, SessionService,
 };
@@ -33,12 +32,12 @@ use context_management_contracts::session_management::service::compact::{
 };
 use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext, Service};
 use core_bootstrap::LocalService;
-use core_contracts::{ModelRef, PluginId, SessionId};
+use core_contracts::{ModelRef, PluginId, SessionId, TurnId};
 use core_wire::events::message::{
     AssistantMessageRole, EventMessageCreated, EventMessageCreatedPropertiesInfo,
-    EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartDeltaType,
-    EventMessagePartUpdated, EventMessagePartUpdatedProperties, EventMessagePartUpdatedType,
-    EventMessageUpdated, EventMessageUpdatedPropertiesInfo, Part, TextPart, TextPartTime,
+    EventMessagePartDelta, EventMessagePartDeltaProperties, EventMessagePartUpdated,
+    EventMessagePartUpdatedProperties, EventMessageUpdated, EventMessageUpdatedPropertiesInfo, Part,
+    TextPart, TextPartTime,
     TextPartType,
 };
 use core_wire::events::session::{
@@ -136,7 +135,19 @@ fn session_updated(frame: &Value) -> EventSessionUpdatedProperties {
     event.properties
 }
 
-/// Agent 运行时在模型回复开始时发布的事件经组合根映射为 `message.created`：助手消息的头，
+/// 按 agent-runtime 的发布方式给业务载荷套上外层：来源和会话标识与运行时发布的一致，
+/// 业务载荷在 `properties` 里。
+fn runtime_event<P>(
+    event_type: &'static str,
+    session_id: &str,
+    properties: P,
+) -> ev::EventEnvelope<P> {
+    ev::EventEnvelope::new("evt_stream_test", event_type, "2026-12-08T00:00:00.000Z", properties)
+        .with_source(ev::SOURCE)
+        .with_session_id(session_id)
+}
+
+/// Agent 运行时在模型回复开始时发布的领域事件经组合根映射为 `message.created`：助手消息的头，
 /// 父消息是该会话最近一条用户消息。整条帧必须能按 `core-wire` 的 `EventMessageCreated` 严格解码，
 /// 契约里没有的字段（例如参考实现使用的 `finish: started`）不能出现。
 #[tokio::test]
@@ -156,15 +167,19 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     next_event(&mut running.stream, "message.created").await;
     next_event(&mut running.stream, "message.updated").await;
 
-    running
-        .probe
-        .emit::<AssistantMessageStartedEvent>(AssistantMessageStarted {
+    running.probe.emit::<ev::LlmReplyStartedEvent>(runtime_event(
+        ev::LlmReplyStartedEvent::NAME,
+        STARTED,
+        ev::LlmReplyStarted {
             session_id: STARTED.into(),
+            run_id: RunId::new("run-1"),
+            turn_id: TurnId::from("turn-1"),
             message_id: "a1".into(),
             provider_id: "first".into(),
             model_id: "model-a".into(),
             mode: "plan".into(),
-        });
+        },
+    ));
     let frame = next_event(&mut running.stream, "message.created").await;
     assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
     let properties = message_created(&frame);
@@ -211,15 +226,23 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     // 帧同样必须能按 `core-wire` 严格解码。
     running
         .probe
-        .emit::<AssistantMessageFailedEvent>(AssistantMessageFailed {
-            session_id: STARTED.into(),
-            message_id: "a2".into(),
-            provider_id: String::new(),
-            model_id: String::new(),
-            mode: String::new(),
-            created_at_ms: 1_700_000_000_000,
-            error: "model stream ended without a result".into(),
-        });
+        .emit::<ev::LlmReplyCompletedEvent>(runtime_event(
+            ev::LlmReplyCompletedEvent::NAME,
+            STARTED,
+            ev::LlmReplyCompleted {
+                session_id: STARTED.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                message_id: "a2".into(),
+                provider_id: String::new(),
+                model_id: String::new(),
+                mode: String::new(),
+                created_at_ms: 1_700_000_000_000,
+                outcome: ev::LlmReplyOutcome::Failed {
+                    error: "model stream ended without a result".into(),
+                },
+            },
+        ));
     let frame = next_event(&mut running.stream, "message.updated").await;
     assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
     let EventMessageUpdatedPropertiesInfo::AssistantMessage(failed) =
@@ -241,15 +264,19 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
     assert_eq!(failed.parent_id.as_deref(), Some("u1"));
 
     // 运行时没有给出模式时使用默认模式。
-    running
-        .probe
-        .emit::<AssistantMessageStartedEvent>(AssistantMessageStarted {
+    running.probe.emit::<ev::LlmReplyStartedEvent>(runtime_event(
+        ev::LlmReplyStartedEvent::NAME,
+        STARTED,
+        ev::LlmReplyStarted {
             session_id: STARTED.into(),
+            run_id: RunId::new("run-1"),
+            turn_id: TurnId::from("turn-1"),
             message_id: "a2".into(),
             provider_id: String::new(),
             model_id: String::new(),
             mode: String::new(),
-        });
+        },
+    ));
     let frame = next_event(&mut running.stream, "message.created").await;
     let info = &message_created(&frame)["info"];
     assert_eq!(info["mode"], "normal");
@@ -267,6 +294,84 @@ async fn assistant_message_start_reaches_the_stream_as_message_created() {
 fn message_created(frame: &Value) -> Value {
     assert_eq!(frame["type"], "message.created");
     frame["properties"].clone()
+}
+
+/// 测试数据仍用 wire 内容块描述；发布前转成领域内容块。
+fn domain_block(part: &Part) -> ev::LlmBlock {
+    use core_wire::events::message::Part;
+    let (part_id, message_id, content, started_at_ms, ended_at_ms) = match part {
+        Part::TextPart(text) => (
+            text.id.clone(),
+            text.message_id.clone(),
+            ev::LlmBlockContent::Text {
+                text: text.text.clone(),
+            },
+            text.time.as_ref().map_or(0, |time| time.start as u64),
+            text.time.as_ref().and_then(|time| time.end.map(|end| end as u64)),
+        ),
+        Part::ReasoningPart(reasoning) => (
+            reasoning.id.clone(),
+            reasoning.message_id.clone(),
+            ev::LlmBlockContent::Reasoning {
+                text: reasoning.text.clone(),
+                signature: reasoning
+                    .metadata
+                    .as_ref()
+                    .and_then(|metadata| metadata.get("signature"))
+                    .and_then(|value| value.as_str())
+                    .map(str::to_owned),
+            },
+            reasoning.time.start as u64,
+            reasoning.time.end.map(|end| end as u64),
+        ),
+        Part::ToolPart(tool) => (
+            tool.id.clone(),
+            tool.message_id.clone(),
+            ev::LlmBlockContent::Tool {
+                call_id: tool.call_id.clone(),
+                tool: tool.tool.clone(),
+                input: tool_json_input(&tool.state),
+            },
+            tool_start_ms(&tool.state),
+            None,
+        ),
+        // 领域内容块只有这三种；其余 wire 内容块不是模型回复的产物。
+        other => panic!("no domain block for {other:?}"),
+    };
+    ev::LlmBlock {
+        message_id,
+        part_id,
+        started_at_ms,
+        ended_at_ms,
+        content,
+    }
+}
+
+/// 工具块各种状态里的入参，转回 JSON 对象。
+fn tool_json_input(state: &core_wire::events::message::ToolState) -> serde_json::Value {
+    use core_wire::events::message::ToolState;
+    let input = match state {
+        ToolState::Running(state) => state.input.clone(),
+        ToolState::Completed(state) => state.input.clone(),
+        ToolState::Error(state) => state.input.clone(),
+        ToolState::Pending(state) => state.input.clone(),
+        ToolState::Stalled(state) => state.input.clone(),
+    };
+    serde_json::to_value(input).unwrap_or_default()
+}
+
+/// 工具块各种状态里的开始时间。
+fn tool_start_ms(state: &core_wire::events::message::ToolState) -> u64 {
+    use core_wire::events::message::ToolState;
+    let start = match state {
+        ToolState::Running(state) => state.time.start,
+        ToolState::Completed(state) => state.time.start,
+        ToolState::Error(state) => state.time.start,
+        ToolState::Stalled(state) => state.time.start,
+        // 等待中的调用还没有开始时刻。
+        ToolState::Pending(_) => 0.0,
+    };
+    start as u64
 }
 
 /// `message.removed` 的 `properties`；为何不解码成 core-wire 事件见 [`message_created`]。
@@ -693,10 +798,10 @@ async fn compaction_events_decode_as_core_wire_payloads() {
     running.stop().await;
 }
 
-/// Agent 运行时发布的模型回复内容块事件经组合根映射为 SSE 通知：`message.part.updated` 带
+/// Agent 运行时发布的模型回复内容块领域事件经组合根映射为 SSE 通知：`message.part.updated` 带
 /// 内容块的完整快照，`message.part.delta` 带文本增量。两者随广播分发，到达未声明目录过滤的
 /// 实例级事件流；帧去掉路由字段（`directory`）后必须能解码成 `core-wire` 为这两类事件定义
-/// 的结构。
+/// 的结构。测试数据仍按 wire 内容块描述，发布前用 [`domain_block`] 转成领域内容块。
 #[tokio::test]
 async fn message_part_events_reach_the_event_stream() {
     let mut running = start().await;
@@ -705,12 +810,14 @@ async fn message_part_events_reach_the_event_stream() {
 
     running
         .probe
-        .emit::<MessagePartUpdatedEvent>(EventMessagePartUpdated {
-            id: "evt_part_1".into(),
-            field_type: EventMessagePartUpdatedType::MessagePartUpdated,
-            properties: EventMessagePartUpdatedProperties {
+        .emit::<ev::LlmBlockReceivedEvent>(runtime_event(
+            ev::LlmBlockReceivedEvent::NAME,
+            PARTS,
+            ev::LlmBlockReceived {
                 session_id: PARTS.into(),
-                part: Part::TextPart(TextPart {
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
+                block: domain_block(&Part::TextPart(TextPart {
                     id: "prt_0".into(),
                     session_id: PARTS.into(),
                     message_id: "m1".into(),
@@ -723,13 +830,9 @@ async fn message_part_events_reach_the_event_stream() {
                         end: Some(2.0),
                     }),
                     metadata: None,
-                }),
-                time: 2.0,
-                task_id: None,
-                agent_id: None,
-                background_query: None,
+                })),
             },
-        });
+        ));
     let frame = next_event(&mut running.stream, "message.part.updated").await;
     let properties = message_part_updated(&frame);
     assert_eq!(properties.session_id, PARTS);
@@ -746,20 +849,19 @@ async fn message_part_events_reach_the_event_stream() {
 
     running
         .probe
-        .emit::<MessagePartDeltaEvent>(EventMessagePartDelta {
-            id: "evt_part_2".into(),
-            field_type: EventMessagePartDeltaType::MessagePartDelta,
-            properties: EventMessagePartDeltaProperties {
+        .emit::<ev::LlmChunkReceivedEvent>(runtime_event(
+            ev::LlmChunkReceivedEvent::NAME,
+            PARTS,
+            ev::LlmChunkReceived {
                 session_id: PARTS.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
                 message_id: "m1".into(),
                 part_id: "prt_0".into(),
-                field: "text".into(),
-                delta: "hello".into(),
-                display_delta: None,
-                agent_id: None,
-                background_query: None,
+                field: ev::LlmChunkField::Text,
+                chunk: "hello".into(),
             },
-        });
+        ));
     let frame = next_event(&mut running.stream, "message.part.delta").await;
     let properties = message_part_delta(&frame);
     assert_eq!(properties.session_id, PARTS);
@@ -771,20 +873,19 @@ async fn message_part_events_reach_the_event_stream() {
     // 增量按序累积：第二条增量到达同一条流，内容与顺序都保持原样。
     running
         .probe
-        .emit::<MessagePartDeltaEvent>(EventMessagePartDelta {
-            id: "evt_part_3".into(),
-            field_type: EventMessagePartDeltaType::MessagePartDelta,
-            properties: EventMessagePartDeltaProperties {
+        .emit::<ev::LlmChunkReceivedEvent>(runtime_event(
+            ev::LlmChunkReceivedEvent::NAME,
+            PARTS,
+            ev::LlmChunkReceived {
                 session_id: PARTS.into(),
+                run_id: RunId::new("run-1"),
+                turn_id: TurnId::from("turn-1"),
                 message_id: "m1".into(),
                 part_id: "prt_0".into(),
-                field: "text".into(),
-                delta: "!".into(),
-                display_delta: None,
-                agent_id: None,
-                background_query: None,
+                field: ev::LlmChunkField::Text,
+                chunk: "!".into(),
             },
-        });
+        ));
     let frame = next_event(&mut running.stream, "message.part.delta").await;
     assert_eq!(message_part_delta(&frame).delta, "!");
     running.stop().await;
@@ -1123,6 +1224,48 @@ async fn message_created_carries_the_nested_message_the_tui_decodes() {
     // SDK 形状：`message.created` 只带消息头，正文由 `message.updated` 带出。
     assert_eq!(info["role"], "assistant");
     assert_eq!(info["id"], "reply-1");
+    running.stop().await;
+}
+
+/// 上下文用量经 core-wire 的 `session.updated` 通知发出：`info` 只带会话 ID 与 `tokens`，
+/// 路由字段与其它会话通知一致。
+#[tokio::test]
+async fn context_usage_reaches_the_stream_as_session_updated() {
+    let mut running = start().await;
+    let session_id = running.register(LOCAL, &[]).await;
+    next_event(&mut running.stream, "session.created").await;
+
+    running.probe.emit::<ContextUsageEvent>(ContextUsage {
+        session_id,
+        input_usage: 12,
+        output_usage: 3,
+        cache_usage: 9,
+        estimate_total_usage: 21,
+    });
+
+    // 建立会话后标题插件可能先发 `session.updated`；读到带 tokens 的那一条为止。
+    loop {
+        let frame = next_event(&mut running.stream, "session.updated").await;
+        let properties = &frame["properties"];
+        let Some(tokens) = properties["info"]["tokens"].as_object() else {
+            continue;
+        };
+        assert_eq!(payload_fields(&frame), ["info", "sessionID"]);
+        assert_eq!(properties["sessionID"], LOCAL);
+        assert_eq!(
+            properties["directory"],
+            running.cwd().to_string_lossy().as_ref()
+        );
+        assert_eq!(properties["info"]["id"], LOCAL);
+        let info = properties["info"].as_object().expect("info is an object");
+        let keys: Vec<&str> = info.keys().map(String::as_str).collect();
+        assert_eq!(keys, ["id", "tokens"]);
+        assert_eq!(tokens["input"], 12.0_f64);
+        assert_eq!(tokens["output"], 3.0_f64);
+        assert_eq!(tokens["cache"]["read"], 9.0_f64);
+        assert_eq!(tokens["contextWindow"], 21.0_f64);
+        break;
+    }
     running.stop().await;
 }
 
