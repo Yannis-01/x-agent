@@ -832,6 +832,8 @@ dependencies = [
  "core-plugin-catalog",
  "fs-contracts",
  "futures-util",
+ "model-access-contracts",
+ "model-selection-contracts",
  "permission-contracts",
  "serde",
  "serde_json",
