@@ -72,6 +72,9 @@ impl Plugin for McpPlugin {
             tracing::error!(%error, "the MCP service cannot be published");
             io::Error::other("the MCP service cannot be published")
         })?;
+        // `server.reload`：重新读取配置，让作用域内的连接与之一致，见 `reload`
+        // 模块。
+        crate::reload::mount(&context, Arc::clone(&registry))?;
         // mcp_tool 型 Hook 通过这个服务在已有的连接上调用工具。
         context
             .provide(Arc::new(McpToolHookExecutorService(

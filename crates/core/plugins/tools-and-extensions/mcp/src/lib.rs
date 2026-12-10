@@ -15,6 +15,7 @@ mod descriptor;
 mod elicitation;
 mod plugin;
 mod registry;
+mod reload;
 mod store;
 mod tools;
 

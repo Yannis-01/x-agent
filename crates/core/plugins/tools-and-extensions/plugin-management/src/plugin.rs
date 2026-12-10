@@ -111,6 +111,9 @@ impl Plugin for PluginManagementPlugin {
                 catalog.clone(),
             ))))
             .map_err(unavailable)?;
+        // `server.reload`：重新读取安装记录，重新登记已启用插件携带的组件，
+        // 并报告结果，见 `reload` 模块。
+        crate::reload::mount(&context, Arc::clone(&catalog))?;
 
         // 退役时移除登记的 MCP 服务器、注销这个目录登记的全部来源，并让它拒绝
         // 之后的操作。服务的句柄可能仍被调用方持有，因此不能只依靠句柄被丢弃。

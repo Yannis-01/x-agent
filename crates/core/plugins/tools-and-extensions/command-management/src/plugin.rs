@@ -55,6 +55,7 @@ impl Plugin for CommandPlugin {
             })
             .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
 
+        let mut slash = None;
         if let Ok(registry) =
             context.service_snapshot::<skill_command_contracts::SlashCommandRegistryService>()
         {
@@ -64,6 +65,9 @@ impl Plugin for CommandPlugin {
             {
                 sync.sync(&registry, &catalog, commands);
             }
+            let polling_registry = Arc::clone(&registry);
+            let polling_sync = Arc::clone(&sync);
+            let polling_catalog = catalog.clone();
             let cancellation = context.cancellation();
             context
                 .spawn_task(async move {
@@ -73,16 +77,27 @@ impl Plugin for CommandPlugin {
                             () = cancellation.cancelled() => break,
                             _ = tokio::time::sleep(SLASH_SYNC_INTERVAL) => {
                                 if let Some(commands) =
-                                    crate::slash::CommandSlashSync::snapshot(catalog.clone()).await
+                                    crate::slash::CommandSlashSync::snapshot(polling_catalog.clone())
+                                        .await
                                 {
-                                    sync.sync(&registry, &catalog, commands);
+                                    polling_sync.sync(&polling_registry, &polling_catalog, commands);
                                 }
                             }
                         }
                     }
                 })
                 .map_err(|error| ExtensionError::Unavailable(error.to_string()))?;
+            slash = Some((registry, sync));
         }
+        // `server.reload`：让斜杠命令立即与目录对齐，并报告重新扫描的结果，
+        // 见 `reload` 模块。
+        crate::reload::mount(
+            &context,
+            crate::reload::ReloadSources {
+                catalog: catalog.clone(),
+                slash,
+            },
+        )?;
         Ok(())
     }
 }

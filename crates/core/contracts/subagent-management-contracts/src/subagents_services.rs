@@ -4,7 +4,7 @@
 //! 都留在 subagent-management 插件内部。
 
 use crate::subagents::{
-    AgentCatalogError, AgentDefinition, AgentFields, AgentProvider, AgentSource,
+    AgentCatalogError, AgentDefinition, AgentFields, AgentProvider, AgentScan, AgentSource,
 };
 use cordis_rs::Service;
 use std::sync::Arc;
@@ -62,24 +62,57 @@ pub trait SubagentCatalogBackend: Send + Sync + 'static {
     /// 清理中注销它。
     fn register_provider(&self, provider: Arc<dyn AgentProvider>) -> AgentProviderId;
     fn unregister_provider(&self, id: AgentProviderId);
+    /// 重新扫描来源在 `sources` 里的全部定义，返回同名裁决后的名称和没能
+    /// 加载的定义文件。
+    ///
+    /// 默认实现不区分来源，直接列出全部定义，也不报告定义文件；由多个来源
+    /// 合并而成的目录应当覆盖它。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    fn rescan(&self, sources: &[AgentSource]) -> Result<AgentScan, AgentCatalogError> {
+        let _ = sources;
+        Ok(AgentScan {
+            found: self
+                .list()?
+                .into_iter()
+                .map(|definition| definition.name)
+                .collect(),
+            skipped: Vec::new(),
+        })
+    }
 }
 
 #[derive(Clone)]
+/// 发布到服务总线上的子代理定义目录，其他插件通过它使用子代理定义。
 pub struct SubagentCatalogService(Arc<dyn SubagentCatalogBackend>);
 
 impl SubagentCatalogService {
+    /// 用给定的后端创建服务。
     pub fn new(backend: impl SubagentCatalogBackend) -> Self {
         Self(Arc::new(backend))
     }
 
+    /// 同名裁决后的全部定义，按名称排序。
     pub fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
         self.0.list()
     }
 
+    /// 按名称查找同名裁决后的胜出者。
+    ///
+    /// # Errors
+    ///
+    /// 没有这个名称的定义，或者来源无法读取时返回错误。
     pub fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
         self.0.get(name)
     }
 
+    /// 在 `source` 对应的目录里新建一份定义。
+    ///
+    /// # Errors
+    ///
+    /// 名称不合法、这个目录里已经有同名定义，或者与内置定义同名时返回错误。
     pub fn create(
         &self,
         source: AgentSource,
@@ -89,6 +122,12 @@ impl SubagentCatalogService {
         self.0.create(source, name, fields)
     }
 
+    /// 修改 `source` 对应的目录里名为 `name` 的定义，只改写 `fields` 里给出的
+    /// 字段。
+    ///
+    /// # Errors
+    ///
+    /// 这个目录里没有这个定义，或者字段不合法时返回错误。
     pub fn update(
         &self,
         source: AgentSource,
@@ -98,6 +137,11 @@ impl SubagentCatalogService {
         self.0.update(source, name, fields)
     }
 
+    /// 删除 `source` 对应的目录里名为 `name` 的定义文件。
+    ///
+    /// # Errors
+    ///
+    /// 这个目录里没有这个定义，或者文件无法删除时返回错误。
     pub fn remove(
         &self,
         source: AgentSource,
@@ -106,6 +150,7 @@ impl SubagentCatalogService {
         self.0.remove(source, name)
     }
 
+    /// 登记另一个定义来源，返回可用于注销它的凭据。
     pub fn register_provider(&self, provider: Arc<dyn AgentProvider>) -> AgentProviderRegistration {
         let id = self.0.register_provider(provider);
         AgentProviderRegistration {
@@ -114,8 +159,18 @@ impl SubagentCatalogService {
         }
     }
 
+    /// 注销之前登记的定义来源。
     pub fn unregister_provider(&self, id: AgentProviderId) {
         self.0.unregister_provider(id)
+    }
+
+    /// 重新扫描指定来源里的定义。见 [`SubagentCatalogBackend::rescan`]。
+    ///
+    /// # Errors
+    ///
+    /// 来源无法读取时返回错误。
+    pub fn rescan(&self, sources: &[AgentSource]) -> Result<AgentScan, AgentCatalogError> {
+        self.0.rescan(sources)
     }
 }
 

@@ -13,6 +13,7 @@ mod catalog;
 mod definition;
 mod edit;
 mod plugin;
+mod reload;
 
 pub use builtin::{BuiltinAgentProvider, BuiltinConfig};
 pub use catalog::{AgentCatalog, FileSystemAgentProvider, SubagentConfig};
