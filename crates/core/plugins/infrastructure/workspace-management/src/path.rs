@@ -14,7 +14,7 @@ pub(crate) fn canonical_root(path: &Path) -> Result<PathBuf, WorkspaceError> {
 }
 
 /// 去掉 Windows 规范路径的 `\\?\` 与 `\\?\UNC\` 前缀；其他平台原样返回。
-fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
     let text = path.to_string_lossy().into_owned();
     if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
         return PathBuf::from(format!(r"\\{rest}"));

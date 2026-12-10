@@ -1233,7 +1233,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
         .collect::<Vec<_>>()
         .await;
         assert!(matches!(timed_out.as_slice(), [
-            Ok(Chunk::BlockStart(_)),
+            Ok(Chunk::Start(_)),
             Ok(Chunk::Finish(Err(failure))),
         ] if failure.to_public_error().code == "timeout"));
         let elapsed = started.elapsed();
@@ -1584,7 +1584,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     });
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
-    assert!(matches!(stream.next().await.unwrap(), Chunk::BlockStart(_)));
+    assert!(matches!(stream.next().await.unwrap(), Chunk::Start(_)));
     assert!(matches!(
         stream.next().await.unwrap(),
         Chunk::ReasoningDelta { block_index: 0, .. }
@@ -1658,7 +1658,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
         Chunk::ToolCallDelta { delta, .. },
         Chunk::BlockCompleted { block: ContentBlock::ToolUse { name, input, .. }, .. },
         Chunk::Usage(_),
@@ -1671,7 +1671,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
         Chunk::ReasoningDelta { block_index: 0, .. },
         Chunk::TextDelta { block_index: 1, text },
         Chunk::BlockCompleted { .. },
@@ -1700,7 +1700,7 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         .unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
         Chunk::TextDelta { text, .. },
         Chunk::BlockCompleted { block: ContentBlock::Text { .. }, .. },
         Chunk::Usage(usage),

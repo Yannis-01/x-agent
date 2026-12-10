@@ -417,7 +417,7 @@ impl Session {
     /// 已登记会话的身份；未登记为 `None`。
     fn registered(&self, session_id: &SessionId) -> Result<Option<Registered>, SessionError> {
         match self.with_entry(session_id, |entry| Registered {
-            cwd: entry.context.cwd.clone(),
+            cwd: entry.context.workspace.cwd.clone().unwrap_or_default(),
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),
             created_at_ms: entry.created_at_ms,

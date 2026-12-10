@@ -1,4 +1,5 @@
 use super::*;
+use context_management_contracts::session::SessionDirectory;
 use std::path::PathBuf;
 
 fn entry(session_id: &str, generation: u64) -> SessionEntry {
@@ -6,9 +7,12 @@ fn entry(session_id: &str, generation: u64) -> SessionEntry {
     SessionEntry {
         context: SessionContext {
             session_id: SessionId::from(session_id),
+            workspace: SessionDirectory {
+                id: None,
+                cwd: Some(cwd.clone()),
+            },
             original_cwd: cwd.clone(),
-            session_project_dir: PathBuf::from("/projects/-proj"),
-            cwd,
+            session_project_dir: cwd,
             parent_session_id: None,
         },
         log: MessageLog::new(),

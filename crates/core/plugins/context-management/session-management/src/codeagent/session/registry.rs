@@ -85,7 +85,7 @@ impl Registry {
         self.sessions
             .values()
             .filter(|entry| !entry.disposed)
-            .map(|entry| entry.context.cwd.clone())
+            .map(|entry| entry.context.workspace.cwd.clone().unwrap_or_default())
             .collect()
     }
 }

@@ -107,8 +107,7 @@ members = [
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
-# Pin the SSE snapshot removal independently of the remaining contracts' model provider migration.
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "2c9f3006f8271be0142a4ed61113e26017bb3f86" }
+core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
@@ -116,8 +115,7 @@ permission-contracts = { path = "crates/core/contracts/permission-contracts" }
 agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
-# Pin the dual-family settings routing contracts independently of the pending session workspace migration.
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "f0b771bb24066d16808255776fc20e3cde0fb212" }
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

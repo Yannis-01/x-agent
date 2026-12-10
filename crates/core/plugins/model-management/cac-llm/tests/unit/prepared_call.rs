@@ -139,7 +139,7 @@ async fn first_content_has_a_header_and_success_reuses_its_message_id() {
     });
     let chunks = call.stream(input()).collect::<Vec<_>>().await;
     let [
-        Chunk::BlockStart(header),
+        Chunk::Start(header),
         Chunk::TextDelta { block_index: 0, .. },
         Chunk::Finish(Ok(reply)),
     ] = chunks.as_slice()
@@ -174,7 +174,7 @@ async fn complete_assigns_a_fresh_message_id_to_each_terminal_only_reply() {
 async fn visible_attempts_with_the_same_upstream_id_keep_distinct_local_ids() {
     let call = prepared(|_| {
         let header = |attempt_id| {
-            Chunk::BlockStart(BlockHeader {
+            Chunk::Start(BlockHeader {
                 attempt_id,
                 message_id: None,
                 model_request_id: Some("same-upstream-id".into()),
@@ -189,8 +189,8 @@ async fn visible_attempts_with_the_same_upstream_id_keep_distinct_local_ids() {
     });
     let chunks = call.stream(input()).collect::<Vec<_>>().await;
     let [
-        Chunk::BlockStart(first),
-        Chunk::BlockStart(second),
+        Chunk::Start(first),
+        Chunk::Start(second),
         Chunk::Finish(Ok(reply)),
     ] = chunks.as_slice()
     else {

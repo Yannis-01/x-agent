@@ -36,6 +36,10 @@ use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use futures_util::future::BoxFuture;
 use std::{convert::Infallible, io, sync::Arc, time::Duration};
+use subagent_management_contracts::{
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentFields, AgentProvider, AgentProviderId,
+    AgentSource, SubagentCatalogBackend, SubagentCatalogService,
+};
 use tower::ServiceExt;
 
 const SESSION: &str = "session-1";
@@ -197,6 +201,94 @@ impl Plugin for Dependencies {
         ctx.provide(Arc::new(SessionService {
             api: Box::new(NoSessions),
         }))
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
+/// 定义目录的替身：只回答查询，写入与来源注册按不支持处理。
+struct FakeCatalog {
+    /// 目录里的全部定义；[`SubagentCatalogBackend::get`] 按名称查找。
+    definitions: Vec<AgentDefinition>,
+}
+
+impl SubagentCatalogBackend for FakeCatalog {
+    fn list(&self) -> Result<Vec<AgentDefinition>, AgentCatalogError> {
+        Ok(self.definitions.clone())
+    }
+
+    fn get(&self, name: &str) -> Result<AgentDefinition, AgentCatalogError> {
+        self.definitions
+            .iter()
+            .find(|definition| definition.name == name)
+            .cloned()
+            .ok_or_else(|| AgentCatalogError::NotFound(name.to_owned()))
+    }
+
+    fn create(
+        &self,
+        _source: AgentSource,
+        _name: &str,
+        _fields: &AgentFields,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        Err(AgentCatalogError::Unsupported(
+            "this source is read only".to_owned(),
+        ))
+    }
+
+    fn update(
+        &self,
+        _source: AgentSource,
+        _name: &str,
+        _fields: &AgentFields,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        Err(AgentCatalogError::Unsupported(
+            "this source is read only".to_owned(),
+        ))
+    }
+
+    fn remove(
+        &self,
+        _source: AgentSource,
+        _name: &str,
+    ) -> Result<AgentDefinition, AgentCatalogError> {
+        Err(AgentCatalogError::Unsupported(
+            "this source is read only".to_owned(),
+        ))
+    }
+
+    fn register_provider(&self, _provider: Arc<dyn AgentProvider>) -> AgentProviderId {
+        0
+    }
+
+    fn unregister_provider(&self, _id: AgentProviderId) {}
+}
+
+/// 在会话路由之前向宿主发布定义目录，供带 `agent` 的输入解析定义。
+struct CatalogPlugin;
+
+impl Plugin for CatalogPlugin {
+    type Config = Vec<AgentDefinition>;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.session_controller.catalog"
+    }
+
+    fn prepare(&self, definitions: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(definitions)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, definitions: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(SubagentCatalogService::new(FakeCatalog {
+            definitions: definitions.clone(),
+        })))
         .map_err(io::Error::other)?;
         Ok(())
     }
@@ -600,6 +692,42 @@ async fn start_with_fields(
         .await
         .expect("field services ready");
     (host, tags, archive)
+}
+
+/// 以默认替身启动宿主，并在挂载会话路由之前发布定义目录。
+async fn start_with_catalog(definitions: Vec<AgentDefinition>) -> Host {
+    let host = start().await;
+    host.host
+        .context()
+        .plugin(CatalogPlugin, definitions)
+        .await
+        .expect("catalog plugin")
+        .ready()
+        .await
+        .expect("catalog ready");
+    host
+}
+
+/// 一份定义：系统提示由名称派生，工具约束与模型由用例给出。
+fn definition(
+    name: &str,
+    tools: Option<&[&str]>,
+    disallowed: &[&str],
+    model: Option<&str>,
+) -> AgentDefinition {
+    AgentDefinition {
+        name: name.to_owned(),
+        description: format!("the {name} definition"),
+        source: AgentSource::Project,
+        path: format!(".cac/agents/{name}.md"),
+        system_prompt: format!("You are the {name} agent."),
+        config: AgentConfig {
+            tools: tools.map(|names| names.iter().map(|name| (*name).to_owned()).collect()),
+            disallowed_tools: disallowed.iter().map(|name| (*name).to_owned()).collect(),
+            model: model.map(str::to_owned),
+            ..AgentConfig::default()
+        },
+    }
 }
 
 impl Host {
@@ -1199,9 +1327,16 @@ async fn empty_allowlist_disables_every_tool() {
     );
 }
 
+/// `agent` 命中定义时，系统提示、工具约束与模型都写进交给 Runtime 的实例配置。
 #[tokio::test]
-async fn agent_selects_the_instance_type() {
-    let host = start().await;
+async fn agent_selects_the_definition() {
+    let host = start_with_catalog(vec![definition(
+        "reviewer",
+        Some(&["Read", "Grep"]),
+        &["Bash"],
+        Some("acme/opus"),
+    )])
+    .await;
     host.mount().await;
     let body = serde_json::json!({
         "parts": [{ "type": "text", "text": "hello" }],
@@ -1216,8 +1351,95 @@ async fn agent_selects_the_instance_type() {
     let (_, _, options) = &runs[0];
     assert_eq!(options.agent_type, "reviewer");
     assert_eq!(options.agent_name, "main");
+    assert_eq!(options.system_prompt, "You are the reviewer agent.");
+    assert_eq!(
+        options.tool_policy,
+        Some(ToolPolicy {
+            allow: Some(vec!["Grep".to_owned(), "Read".to_owned()]),
+            deny: vec!["Bash".to_owned()],
+        })
+    );
+    assert_eq!(options.model, Some(ModelRef::new("acme", "opus")));
 }
 
+/// 请求的白名单与定义的白名单取交集，黑名单取并集。
+#[tokio::test]
+async fn request_tools_are_intersected_with_the_definition() {
+    let host = start_with_catalog(vec![definition(
+        "reviewer",
+        Some(&["Read", "Grep"]),
+        &["Bash"],
+        None,
+    )])
+    .await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "agent": "reviewer",
+        "allowed_tools": ["Read", "Edit"],
+        "tools": { "Grep": false },
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+    let runs = host.runtime.runs.lock().expect("runs lock");
+    let (_, _, options) = &runs[0];
+    assert_eq!(
+        options.tool_policy,
+        Some(ToolPolicy {
+            allow: Some(vec!["Read".to_owned()]),
+            deny: vec!["Bash".to_owned(), "Grep".to_owned()],
+        })
+    );
+}
+
+/// 目录里没有这个名字时按请求问题拒绝，输入不会到达 Runtime。
+#[tokio::test]
+async fn an_unknown_agent_type_is_rejected_before_the_runtime() {
+    let host = start_with_catalog(vec![definition("reviewer", None, &[], None)]).await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "agent": "absent",
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "validation");
+    assert_eq!(body["detail"], "unknown agent type");
+    assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
+}
+
+/// 宿主没有发布定义目录时，带 `agent` 的输入按不可用拒绝，其余输入照常受理。
+#[tokio::test]
+async fn an_agent_type_without_a_catalogue_is_unavailable() {
+    let host = start().await;
+    host.mount().await;
+    let body = serde_json::json!({
+        "parts": [{ "type": "text", "text": "hello" }],
+        "agent": "reviewer",
+    })
+    .to_string();
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &body)
+        .await;
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    let body = body_json(response).await;
+    assert_eq!(body["code"], "unavailable");
+    assert!(host.runtime.runs.lock().expect("runs lock").is_empty());
+
+    let response = host
+        .send(axum::http::Method::POST, PROMPT_PATH, &prompt_body("hello"))
+        .await;
+    assert_eq!(response.status(), StatusCode::ACCEPTED);
+}
+
+/// 空白 `agent` 保持标签语义：不查目录，也不给实例补任何定义配置。
 #[tokio::test]
 async fn blank_agent_leaves_the_instance_type_empty() {
     let host = start().await;
@@ -1234,6 +1456,9 @@ async fn blank_agent_leaves_the_instance_type_empty() {
     let runs = host.runtime.runs.lock().expect("runs lock");
     let (_, _, options) = &runs[0];
     assert!(options.agent_type.is_empty());
+    assert!(options.system_prompt.is_empty());
+    assert_eq!(options.tool_policy, None);
+    assert_eq!(options.model, None);
 }
 
 /// 状态接口直接读 `snapshot.agent_state.status`，本层不做任何判定。

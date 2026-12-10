@@ -31,7 +31,8 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
     MessageRevision, MessageView, MessageWriteError, ReplaceMessageError, ResetMessagesError,
-    RewindMessageError, SessionApi, SessionContext, SessionError, SessionHandle, SessionInfo,
+    RewindMessageError, SessionApi, SessionContext, SessionDirectory, SessionError,
+    SessionHandle, SessionInfo,
     SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
@@ -62,6 +63,9 @@ struct State {
     appends: usize,
     /// 为真时 `create_session` 一律失败：用于确认创建失败的错误映射。
     fail_create: bool,
+    /// 为真时读取消息返回的修订号比写入路径认定的当前修订大 1：调用方按读到的修订提交时
+    /// 必然得到修订冲突。用于驱动提交失败路径。
+    stale_read_revision: bool,
 }
 
 /// 进程内单会话存储的 `SessionApi` 假实现：按 `session_id` 登记会话，消息与修订全在内存。
@@ -107,6 +111,11 @@ impl FakeSession {
         self.locked().revision
     }
 
+    /// 让读取消息返回过期修订，使按读到的修订提交的写入得到修订冲突。
+    pub fn fail_commits_with_revision_conflict(&self) {
+        self.locked().stale_read_revision = true;
+    }
+
     /// 追加消息的调用次数（含失败）：写入路径的重试行为由此观察。
     pub fn append_attempts(&self) -> usize {
         self.locked().appends
@@ -126,7 +135,10 @@ impl FakeSession {
         SessionHandle {
             context: SessionContext {
                 session_id: session_id.clone(),
-                cwd: state.cwd.clone(),
+                workspace: SessionDirectory {
+                    id: None,
+                    cwd: Some(state.cwd.clone()),
+                },
                 original_cwd: state.cwd.clone(),
                 session_project_dir: state.cwd.clone(),
                 parent_session_id: None,
@@ -317,7 +329,13 @@ impl SessionApi for FakeSession {
             });
         }
         Ok(MessageView {
-            revision: current,
+            revision: if state.stale_read_revision {
+                MessageRevision {
+                    revision_id: (state.revision + 1).to_string(),
+                }
+            } else {
+                current
+            },
             messages: state.messages.clone(),
         })
     }

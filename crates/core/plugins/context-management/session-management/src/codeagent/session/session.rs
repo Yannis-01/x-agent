@@ -373,7 +373,9 @@ impl SessionApi for Session {
     }
 
     fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
-        self.with_entry(session_id, |entry| entry.context.cwd.clone())
+        self.with_entry(session_id, |entry| {
+            entry.context.workspace.cwd.clone().unwrap_or_default()
+        })
     }
 
     fn change_cwd(

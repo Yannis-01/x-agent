@@ -1080,7 +1080,7 @@ impl PinnedRoute {
         while let Some(chunk) = stream.next().await {
             match chunk {
                 ModelChunk::TextDelta { text, .. } => context.emit_token(&text),
-                ModelChunk::BlockStart(_) | ModelChunk::BlockCompleted { .. } => {}
+                ModelChunk::Start(_) | ModelChunk::BlockCompleted { .. } => {}
                 ModelChunk::Finish(result) => return result,
             }
         }

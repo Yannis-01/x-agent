@@ -130,7 +130,7 @@ fn start(attempt: u32) -> Chunk {
 
 /// 一次模型回复的开始标记，消息标识由调用方指定；重试的每次尝试有自己的消息标识。
 fn start_as(attempt: u32, message_id: &str) -> Chunk {
-    Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+    Chunk::Start(model_access_contracts::inference::BlockHeader {
         attempt_id: attempt,
         message_id: Some(message_id.into()),
         model_request_id: None,

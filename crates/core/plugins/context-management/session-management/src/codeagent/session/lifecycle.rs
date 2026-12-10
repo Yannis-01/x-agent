@@ -15,8 +15,8 @@ use context_management_contracts::session::session::{
 };
 use context_management_contracts::session::session_meta::SessionMetaLifecycle;
 use context_management_contracts::session::{
-    Message, MessageId, ResetMessagesError, SessionContext, SessionError, SessionHandle,
-    SessionInfo,
+    Message, MessageId, ResetMessagesError, SessionContext, SessionDirectory, SessionError,
+    SessionHandle, SessionInfo,
 };
 use context_management_contracts::transcript::{
     EntryInput, EntryRecord, ReadOptions, ReadParams, TranscriptError, TranscriptTarget,
@@ -112,7 +112,7 @@ impl Session {
             disable_persistence,
         );
         let generation = next_generation();
-        let context = self.new_context(&session_id, &cwd, parent_session_id);
+        let context = self.new_context(&session_id, &cwd, workspace_id.clone(), parent_session_id);
         let entry = NewSession {
             context,
             generation,
@@ -154,11 +154,15 @@ impl Session {
         &self,
         session_id: &SessionId,
         cwd: &Path,
+        workspace_id: Option<WorkspaceId>,
         parent_session_id: Option<SessionId>,
     ) -> SessionContext {
         SessionContext {
             session_id: session_id.clone(),
-            cwd: cwd.to_path_buf(),
+            workspace: SessionDirectory {
+                id: workspace_id,
+                cwd: Some(cwd.to_path_buf()),
+            },
             original_cwd: cwd.to_path_buf(),
             session_project_dir: self.inner.config.session_project_dir(cwd),
             parent_session_id,
@@ -228,10 +232,20 @@ impl Session {
         // 只为赢得登记的会话建立作用域，并在首个 created 通知前完成 SSE 桥接。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), &context.cwd, generation)
+            .bind_scope(
+                session_id.as_str(),
+                context.workspace.cwd.as_deref().unwrap_or(Path::new("")),
+                generation,
+            )
             .map_err(SessionError::Internal)?;
         if let Some(init) = init {
-            match self.write_init_entry(&session_id, &context.cwd, init).await {
+            match self.write_init_entry(
+                &session_id,
+                context.workspace.cwd.as_deref().unwrap_or(Path::new("")),
+                init,
+            )
+            .await
+            {
                 Ok(init_uuid) => self.record_init_uuid(&session_id, generation, init_uuid),
                 Err(error) => {
                     // 只撤销本次登记的条目：期间该 ID 可能已被销毁并重新登记。
@@ -254,7 +268,7 @@ impl Session {
         };
         self.inner.events.created(SessionCreatedPayload {
             session_id,
-            cwd: handle.context.cwd.clone(),
+            cwd: handle.context.workspace.cwd.clone().unwrap_or_default(),
             params,
         });
         Ok(handle)
@@ -283,7 +297,11 @@ impl Session {
         // 恢复同样由会话所有者绑定，SSE 无需读旧 SQL 行猜测它属于哪个 workspace。
         self.inner
             .events
-            .bind_scope(session_id.as_str(), &context.cwd, generation)
+            .bind_scope(
+                session_id.as_str(),
+                context.workspace.cwd.as_deref().unwrap_or(Path::new("")),
+                generation,
+            )
             .map_err(SessionError::Internal)?;
         // 恢复通知带上会话的工作目录和创建时刻，与 `get_session` 出自同一次读取。在开启新的
         // 元数据代次之前读取：此刻读到的是上一次运行留下的完整投影，读取失败按未知处理。
@@ -309,7 +327,7 @@ impl Session {
             .state_restored(SessionStateRestoredPayload {
                 session_id: session_id.clone(),
                 source: SessionRestoreSource::Open,
-                cwd: context.cwd.clone(),
+                cwd: context.workspace.cwd.clone().unwrap_or_default(),
                 created_at,
             });
         Ok(SessionHandle {
@@ -472,7 +490,10 @@ impl Session {
         let cwd = cwd.unwrap_or_else(|| original_cwd.clone());
         Ok(SessionContext {
             session_id: session_id.clone(),
-            cwd,
+            workspace: SessionDirectory {
+                id: init.as_ref().and_then(|info| info.workspace_id.clone()),
+                cwd: Some(cwd),
+            },
             original_cwd: original_cwd.clone(),
             session_project_dir: self.inner.config.session_project_dir(&original_cwd),
             parent_session_id: init
@@ -516,7 +537,7 @@ impl Session {
     ) -> Result<PathBuf, SessionError> {
         let mut registry = self.write_registry()?;
         let entry = registry.get_mut(session_id).ok_or(SessionError::NotFound)?;
-        Ok(std::mem::replace(&mut entry.context.cwd, target_dir))
+        Ok(entry.context.workspace.cwd.replace(target_dir).unwrap_or_default())
     }
 
     /// 关闭会话（D9）：未登记时返回 `Err(NotFound)`；否则走 dispose 链，`disposed` 取它的结果，
@@ -606,7 +627,7 @@ impl Session {
                 let entry = live_entry(entry, &write_lock)?;
                 Ok((
                     entry.created_at_ms,
-                    entry.context.cwd.clone(),
+                    entry.context.workspace.cwd.clone().unwrap_or_default(),
                     entry.context.parent_session_id.clone(),
                 ))
             })
