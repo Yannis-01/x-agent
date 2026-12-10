@@ -32,6 +32,12 @@ workspace = true
 [dependencies.context-management-contracts]
 workspace = true
 
+[dependencies.model-selection-contracts]
+workspace = true
+
+[dependencies.subagent-management-contracts]
+workspace = true
+
 [dependencies.cordis-plugin-sdk]
 workspace = true
 
@@ -51,6 +57,9 @@ path = "../interfaces-and-services/http-server"
 
 [dev-dependencies.futures-util]
 version = "0.3"
+
+[dev-dependencies.model-access-contracts]
+workspace = true
 
 [dev-dependencies.serde_json]
 version = "1"
