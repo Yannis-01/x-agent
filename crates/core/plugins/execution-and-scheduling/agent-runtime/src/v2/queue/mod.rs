@@ -49,7 +49,10 @@ pub(in crate::v2) struct AcceptedInput {
     pub prompt: Prompt,
     /// 本条输入的来源：用户提交，还是插件生成。
     pub origin: InputOrigin,
-    /// 本条输入所在的 Run 的限额；随输入排队，出队时复制到活动 Run。
+    /// 输入出队并启动 Run 时复制到该 Run 的限额；未设置的项不施加对应上限。
+    ///
+    /// 只有启动 Run 的输入才会用到它。被上下文装配消费的插队输入不启动 Run，
+    /// 它的来源和限额不会被读取。
     pub limits: LoopLimits,
     pub principal: Option<core_runtime_services::http_server::RequestPrincipal>,
     /// 受理时刻（Unix 毫秒）；排队事件的 `queuedAt` 用它，跨队列转移时保持不变。

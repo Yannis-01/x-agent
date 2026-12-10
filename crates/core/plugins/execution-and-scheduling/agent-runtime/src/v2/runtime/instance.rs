@@ -5,6 +5,10 @@ use crate::v2::queue::{
     AcceptedInput, QueueKind, events as queue_events, followup::FollowupQueue,
     merge_in_acceptance_order, now_ms, steering::queue::SteerQueue,
 };
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    RunContinuation, RunContinuationInput, RunContinuationWaterfall,
+};
+use cordis_plugin_sdk::Event as _;
 use std::{
     collections::{HashMap, VecDeque},
     sync::Weak,
@@ -15,6 +19,10 @@ use tokio::{
     time::Instant,
 };
 
+/// 续推决定里 `meta` 上填写下一 Run 输入来源的两个键。
+const INPUT_PLUGIN_META_KEY: &str = "inputPlugin";
+const INPUT_KIND_META_KEY: &str = "inputKind";
+
 /// 活动 Run 的内部阶段；只用于迁移与取消判定，不直接对外发布。
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum RunStage {
@@ -23,6 +31,24 @@ pub(super) enum RunStage {
     Finishing,
     /// 终态已交付，正在询问插件是否续推；槽位保持占用。
     Continuing,
+}
+/// 续推询问的租约：询问期间由 worker 持有，第三段复核时交回。
+///
+/// 活动 Run 本身留在活动槽位里（阶段为 [`RunStage::Continuing`]），所以询问期间实例保持占用：
+/// 对外状态不进入空闲，中止有对象可标记，新到的输入只能入队。租约只携带询问所需的输入，
+/// 以及复核时用来确认"槽位里还是这次询问对应的那次 Run"的标识。
+pub(super) struct ContinuationLease {
+    /// 刚结束、这次询问对应的 Run；复核时它必须仍在活动槽位里。
+    pub run_id: RunId,
+    /// 交给监听器的输入，是结算时刻的快照。
+    pub input: RunContinuationInput,
+}
+/// 一次续推询问得到的答复：哪次 Run 被询问，监听器的决定是什么。
+pub(super) struct ContinuationAnswer {
+    /// 被询问的 Run；见 [`ContinuationLease::run_id`]。
+    pub run_id: RunId,
+    /// 监听器的决定；监听器出错时是不续推。
+    pub decision: RunContinuation,
 }
 /// 实例生命周期；关闭与处置优先于故障和运行态。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -50,6 +76,8 @@ pub(super) struct ActiveRun<H> {
     pub abort_requested: bool,
     /// 本 Run 的上下文装配消费掉的插队输入；它们的终态跟随本 Run 的报告。
     pub consumed_steers: Vec<SubmissionId>,
+    /// 本次 Run 交给 Loop 的 Agent 上下文；Run 结束后的续推询问把它原样交给监听器。
+    pub agent_context: Option<Arc<AgentContext>>,
 }
 /// 同一临界区维护两条队列、活动槽和终态记录，避免提交者观察到半完成的切换。
 pub(super) struct InstanceState<H> {
@@ -483,8 +511,146 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             loop_handle: None,
             abort_requested: false,
             consumed_steers: Vec::new(),
+            agent_context: None,
         });
         run_id
+    }
+    /// 结算第一段的末尾：判断这次 Run 结束后是否询问插件续推；询问则进入占位并签发租约。
+    ///
+    /// 以下条件全部成立才询问（设计 3.3 节）：
+    ///
+    /// - 本代次登记了续推询问的监听器。没有监听器时不占位，结算流程与以前完全相同。
+    /// - 实例没有故障，且生命周期仍在进行中。
+    /// - 本次 Run 得到了 Loop 的报告。Loop 创建失败或 worker 出错时没有可交给插件的结果。
+    /// - 排队与插队两条队列都是空的。有排队输入时排队输入优先，不续推。
+    ///
+    /// 调用方必须持有状态锁，并且刚结束的 Run 仍在活动槽位里。成立时把它留在槽位里、
+    /// 阶段改为 [`RunStage::Continuing`]（占位）；不成立时不改动任何状态，由调用方清空槽位。
+    pub(super) fn take_continuation_lease(
+        &self,
+        state: &mut InstanceState<H>,
+        executed: Option<&RunReport>,
+    ) -> Option<ContinuationLease> {
+        let report = executed?;
+        let active_run = state.active_run.as_ref()?;
+        if state.fault.is_some()
+            || state.lifecycle != InstanceLifecycle::Active
+            || !state.followup.is_empty()
+            || state.steer.len() != 0
+            || !self.has_continuation_listener()
+        {
+            return None;
+        }
+        let lease = ContinuationLease {
+            run_id: active_run.run_id.clone(),
+            input: RunContinuationInput {
+                session_id: self.session_id.clone(),
+                run_id: active_run.run_id.clone(),
+                agent_context: active_run.agent_context.clone()?,
+                report: report.clone(),
+                abort_requested: active_run.abort_requested,
+                // 走到这里两条队列都是空的。
+                queued_inputs: 0,
+                first_message_id: report.first_message_id.clone(),
+                input_origin: active_run.origin.clone(),
+                cancellation: active_run.cancellation_token.clone(),
+            },
+        };
+        let active_run = state
+            .active_run
+            .as_mut()
+            .expect("the active run was just read");
+        // Loop 已经返回：占位期间没有可以中断的对象，放开句柄，也不再采样它的状态。
+        active_run.loop_handle = None;
+        active_run.stage = RunStage::Continuing;
+        Some(lease)
+    }
+    /// 本代次是否登记了续推询问的监听器。
+    ///
+    /// 只读事件目录，不认领回调；没有监听器时结算不多出任何异步调度。
+    fn has_continuation_listener(&self) -> bool {
+        self.ctx
+            .context()
+            .event_listeners()
+            .iter()
+            .any(|listener| listener.event_name() == RunContinuationWaterfall::NAME)
+    }
+    /// 结算第二段：不持锁发布续推询问。监听器出错或没有给出决定时按不续推处理，
+    /// 不给实例留下故障：这是插件一侧的问题，不影响实例继续执行输入。
+    pub(super) async fn ask_continuation(&self, lease: ContinuationLease) -> ContinuationAnswer {
+        let decision = self
+            .ctx
+            .waterfall::<RunContinuationWaterfall, _, _>(lease.input, |_| async {
+                Ok(RunContinuation::Stop)
+            })
+            .await
+            .unwrap_or_else(|_| {
+                tracing::warn!(
+                    target: crate::LOG_TARGET,
+                    session_id = %self.session_id,
+                    "run_continuation_inquiry_failed"
+                );
+                RunContinuation::Stop
+            });
+        ContinuationAnswer {
+            run_id: lease.run_id,
+            decision,
+        }
+    }
+    /// 结算第三段：复核续推。五项检查全部通过时以监听器给出的输入启动新的 Run 并返回 `true`
+    /// （新 Run 取代活动槽位里占位的旧 Run）；任一项不满足就放弃续推并返回 `false`，
+    /// 活动槽位保持原样，由调用方清空。
+    ///
+    /// 检查顺序见设计 3.5 节：中止标记与取消令牌、生命周期、故障、两条队列、决定本身。
+    /// 调用方必须持有状态锁。
+    pub(super) fn resolve_continuation(
+        &self,
+        state: &mut InstanceState<H>,
+        answer: &ContinuationAnswer,
+    ) -> bool {
+        let active_run = state
+            .active_run
+            .as_mut()
+            .filter(|run| run.run_id == answer.run_id);
+        let Some(active_run) = active_run else {
+            return false;
+        };
+        let (prompt, meta, limits) = match &answer.decision {
+            RunContinuation::Continue {
+                prompt,
+                meta,
+                limits,
+            } => (prompt.clone(), meta, limits.clone()),
+            RunContinuation::Stop => return false,
+        };
+        if active_run.abort_requested
+            || active_run.cancellation_token.is_cancelled()
+            || state.lifecycle != InstanceLifecycle::Active
+            || state.fault.is_some()
+            || !state.followup.is_empty()
+            || state.steer.len() != 0
+        {
+            return false;
+        }
+        // 续推产生的输入不是调用方提交的：按系统来源受理，提交标识与用户输入共用同一个序号。
+        state.next_submission_seq += 1;
+        let submission_id = SubmissionId::new(format!(
+            "{}-s{}",
+            self.identity.agent_instance_id, state.next_submission_seq
+        ));
+        self.begin_run(
+            state,
+            AcceptedInput {
+                submission_id,
+                kind: QueueKind::Followup,
+                sequence: state.next_submission_seq,
+                is_mute: false,
+                prompt,
+                origin: continuation_origin(&meta),
+                limits,
+            },
+        );
+        true
     }
     /// 在状态锁内刷新派生状态并发布 `AgentState`。
     ///
@@ -653,15 +819,30 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             Some(run) if run.abort_requested => (AbortDisposition::AlreadyInterrupting, None),
             Some(run) => {
                 run.abort_requested = true;
+                // 续推询问期间（占位）的中止只标记与取消令牌，不交给状态机：
+                // 此时 Loop 已经结束，提交 Abort 会让 Agent 停在没有 Loop 可以收尾的状态。
+                let in_continuation = run.stage == RunStage::Continuing;
                 let loop_handle = match run.stage {
                     RunStage::Pending => {
                         run.cancellation_token.cancel();
                         None
                     }
                     RunStage::Running => run.interrupt(),
-                    // 占位阶段还没有入口（续推询问接入后才会进入），暂与收尾阶段同样处理。
-                    RunStage::Finishing | RunStage::Continuing => None,
+                    RunStage::Continuing => {
+                        run.cancellation_token.cancel();
+                        None
+                    }
+                    // 收尾阶段 Loop 已经返回：没有可以中断的对象。
+                    RunStage::Finishing => None,
                 };
+                if in_continuation {
+                    drop(state);
+                    return Ok(AbortReceipt {
+                        instance_id,
+                        run_id,
+                        disposition: AbortDisposition::Accepted,
+                    });
+                }
                 (AbortDisposition::Accepted, loop_handle)
             }
         };
@@ -829,11 +1010,37 @@ impl<H> InstanceState<H> {
         }
         taken
     }
+    /// 把插队队列的第一条转入排队队列，由它负责触发下一次 Run。
+    ///
+    /// Run 结束后仍留在插队队列里的输入没有 Run 可以注入：第一条转入排队队列，
+    /// 其余留在插队队列，由下一次 Run 的上下文装配阶段注入。
+    pub(super) fn promote_first_steer(&mut self) {
+        if let Some(input) = self.steer.take_first() {
+            self.followup.insert_ordered(input);
+        }
+    }
 }
 impl<H> ActiveRun<H> {
     fn interrupt(&mut self) -> Option<Arc<H>> {
         self.cancellation_token.cancel();
         self.loop_handle.clone()
+    }
+}
+/// 续推产生的输入的来源：`System`，插件与类别取自决定里 `meta` 的两个键，缺少时为空串。
+///
+/// 决定没有给出这两个键时仍然按系统来源受理：它由监听器产生，不是用户提交的输入。
+fn continuation_origin(
+    meta: &std::collections::BTreeMap<String, serde_json::Value>,
+) -> InputOrigin {
+    let text = |key: &str| {
+        meta.get(key)
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    InputOrigin::System {
+        plugin: text(INPUT_PLUGIN_META_KEY),
+        kind: text(INPUT_KIND_META_KEY),
     }
 }
 impl<H: LoopHandle> Drop for AgentInstance<H> {
