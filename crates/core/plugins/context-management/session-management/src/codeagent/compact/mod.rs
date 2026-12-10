@@ -7,5 +7,8 @@
 mod compact;
 
 pub use crate::plugin::codeagent::compact::CompactPlugin;
-pub(crate) use compact::COMPACT_SUMMARY_PREFIX;
 pub use compact::Compact;
+pub use compact::compaction_policy_fingerprint;
+pub(crate) use compact::{
+    COMPACT_SUMMARY_PREFIX, CompactHookError, boundary_message, summary_message,
+};

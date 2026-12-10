@@ -454,10 +454,21 @@ async fn pre_compact_provided_result_skips_the_engine() {
         "pre/compact 直接给出结果时不应再调用压缩引擎"
     );
     assert_eq!(committed.summary_text, "provided summary");
+    // 提供方入参没有操作标识字段：主流程以本次请求的操作标识重建边界与摘要消息，摘要正文取
+    // 提供方给出的 `raw_summary`。
     let messages = session.messages_snapshot();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].id.0, "provided-boundary");
-    assert_eq!(messages[1].id.0, "provided-summary");
+    assert_eq!(messages[0].id.0, "compact-boundary-op");
+    assert_eq!(messages[1].id.0, "compact-summary-op");
+    assert_eq!(committed.operation_id, "op");
+    let MessageBlock::Text(text) = &messages[1].content[0] else {
+        panic!("summary message must be text");
+    };
+    assert_eq!(
+        text,
+        "Compact summary
+provided summary"
+    );
 }
 
 #[tokio::test]

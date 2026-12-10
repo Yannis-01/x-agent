@@ -8,6 +8,7 @@ use std::{io, sync::Arc};
 
 mod loader;
 use loader::BuiltinLoader;
+pub use loader::BuiltinLoader as BuiltinPluginHost;
 
 // 宿主在业务插件之前建立事件归属，避免 SSE 传输组件拥有业务 Namespace 的生命周期。
 mod event_scopes;
@@ -68,6 +69,12 @@ impl BuiltinRuntime {
             self.loader = Some(BuiltinLoader::prelinked(&self.runtime.context()).await?);
         }
         Ok(())
+    }
+
+    /// Share the existing Loader with trusted adapters that own auxiliary entries.
+    pub async fn plugin_host(&mut self) -> io::Result<BuiltinPluginHost> {
+        self.ensure_loader().await?;
+        Ok(self.loader.as_ref().unwrap().clone())
     }
 
     pub fn bind_primitives(
@@ -201,19 +208,28 @@ impl BuiltinRuntime {
     }
 
     pub async fn shutdown(&mut self) -> io::Result<()> {
+        let Some(loader) = self.loader.as_ref() else {
+            return Ok(());
+        };
+        loader.stop_installing();
         let mut first_error = None;
-        while let Some((id, _)) = self.mounted.last() {
-            let id = id.clone();
-            let count = self.mounted.len();
-            if let Err(error) = self.unmount(&id).await {
-                if self.mounted.len() == count {
-                    return Err(io::Error::other(format!("{}: {error}", id.as_str())));
-                }
-                first_error.get_or_insert(error);
+        // Dispose in reverse mount order without waiting for the Loader worker,
+        // which may still be inside an auxiliary plugin's apply.
+        while let Some((id, saved)) = self.mounted.last() {
+            let current = loader.fiber(id.as_str());
+            let result = current.as_ref().unwrap_or(saved).dispose().await;
+            let error = match result {
+                Ok(report) => report.cleanup_failures.first().map(ToString::to_string),
+                Err(error) => Some(error.to_string()),
+            };
+            if let Some(error) = error {
+                first_error
+                    .get_or_insert_with(|| io::Error::other(format!("{}: {error}", id.as_str())));
             }
+            self.mounted.pop();
         }
-        if let Some(loader) = self.loader.take() {
-            loader.close().await?;
+        if let Err(error) = self.loader.take().unwrap().close().await {
+            first_error.get_or_insert(error);
         }
         first_error.map_or(Ok(()), Err)
     }

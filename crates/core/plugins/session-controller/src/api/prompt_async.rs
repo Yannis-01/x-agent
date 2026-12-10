@@ -4,6 +4,7 @@ use super::{
     ApiResult, Generation, MAX_PROMPT_BYTES, agent_error, error_response, problem, read_json,
     runtime_unavailable, unauthenticated, valid_session_id,
 };
+use crate::agent_definition::{self, DefinitionError};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentId, AgentOptions, ModelRef, Prompt, PromptPart, RunAgentReceipt, RunAgentRequest,
     RunDisposition, ToolPolicy,
@@ -17,12 +18,14 @@ use axum::{
 };
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
+use core_wire::ErrorResponse;
 use core_wire::requests::prompt::{
     PromptAsyncRequest, PromptAsyncRequestPartsItem, SessionPromptAsyncQuery,
 };
 use core_wire::responses::prompt::{AcceptedPromptResponse, AcceptedPromptResponseStatus};
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use subagent_management_contracts::AgentCatalogError;
 
 /// v2 输入片段无法构成一次模型输入。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -120,6 +123,67 @@ fn agent_type(agent: Option<String>) -> String {
         .unwrap_or_default()
 }
 
+/// 有 `agent` 时按名称从定义目录取定义并合并进实例配置。
+///
+/// 没有 `agent` 时保持标签语义：不查目录，也不给实例补任何定义配置。目录里没有这个名称
+/// 属于请求可修正的问题，按 `validation` 拒绝；目录与选模服务缺席属于宿主能力问题，按
+/// `unavailable` 拒绝。目录给出的原文不向调用方转述。
+fn apply_definition(
+    generation: &Generation,
+    session_id: &str,
+    options: &mut AgentOptions,
+) -> ApiResult<()> {
+    if options.agent_type.is_empty() {
+        return Ok(());
+    }
+    let catalog = generation
+        .catalog
+        .as_ref()
+        .ok_or_else(|| definition_error(DefinitionError::CatalogueNotMounted))?;
+    let definition = catalog
+        .get(&options.agent_type)
+        .map_err(|error| match error {
+            AgentCatalogError::NotFound(_) => definition_error(DefinitionError::UnknownType),
+            _ => definition_error(DefinitionError::CatalogueUnavailable),
+        })?;
+    agent_definition::apply(
+        options,
+        session_id,
+        &definition,
+        generation.selector.as_deref(),
+    )
+    .map_err(definition_error)
+}
+
+/// 定义查询与翻译失败按稳定错误码映射：请求可修正的问题用 `validation`，
+/// 宿主能力缺席用 `unavailable`。
+fn definition_error(error: DefinitionError) -> Box<ErrorResponse> {
+    let (code, detail, retryable) = match error {
+        DefinitionError::UnknownType => ("validation", "unknown agent type", false),
+        DefinitionError::CatalogueNotMounted => (
+            "unavailable",
+            "the agent definition catalogue is not mounted",
+            true,
+        ),
+        DefinitionError::CatalogueUnavailable => (
+            "unavailable",
+            "the agent definition catalogue is unavailable",
+            true,
+        ),
+        DefinitionError::ModelInvalid => (
+            "validation",
+            "agent definition model must name a provider",
+            false,
+        ),
+        DefinitionError::ModelUnavailable => (
+            "unavailable",
+            "the agent definition model cannot be resolved",
+            true,
+        ),
+    };
+    Box::new(problem(code, detail, retryable))
+}
+
 /// 把 Runtime 受理事实投影成 v2 回执；缺失字段按契约留空。
 fn accepted_prompt_response(
     session_id: &str,
@@ -185,6 +249,8 @@ async fn submit_prompt(
     options.agent_type = agent_type(agent);
     options.model = model.map(|model| ModelRef::new(model.provider_id, model.model_id));
     options.tool_policy = tool_policy(tools, allowed_tools);
+    // 有 `agent` 时实例配置由定义补全：系统提示、工具约束与模型都从这里带进 Runtime。
+    apply_definition(generation, session_id, &mut options)?;
     let request = RunAgentRequest::new(SessionId::from(session_id.to_owned()), prompt, options);
     let receipt = generation
         .runtime

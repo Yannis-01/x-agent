@@ -13,18 +13,20 @@ use context_management_contracts::session::{
 };
 use cordis_rs::{Event, FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
-use core_contracts::{AgentId, PluginId, SessionId, ToolCallId};
+use core_contracts::{AgentId, CallContext, PluginId, SessionId, ToolCallId};
 use core_wire::responses::session::MessageWithPartsArrayWithCursor;
 use core_wire::responses::session::MessageWithPartsInfo;
 use serde_json::{Value, json};
+use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 use tool_execution_contracts::{
-    ToolAuthority, ToolCall, ToolExecutionState, ToolInvocationReference, ToolInvocationResult,
-    ToolName, ToolOutcome, ToolResult,
+    ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolExecutionState, ToolGateway,
+    ToolInvocationReference, ToolInvocationResult, ToolName, ToolOutcome, ToolPreparation,
+    ToolResult, ToolRuntimeService,
 };
 
 const AUTH: &str = "revert-context-token";
@@ -659,6 +661,461 @@ async fn revert_replays_from_sqlite_after_restart_and_restores_file() {
     assert!(
         turn_diffs.as_array().is_some_and(|items| items.is_empty()),
         "重启后回退的变更被标记为已回退: {turn_diffs}"
+    );
+
+    stop_server(stop, server).await;
+}
+
+/// 真实 `Write` 工具（生产 prepare/invoke 链路）的一层：返回调用结果。
+///
+/// 参数与调用 ID 必须和会话视图里那条 `ToolUse` 一致，file-backup 才能把变更挂到该消息上。
+async fn invoke_write(
+    runtime: &ToolRuntimeService,
+    access: &ToolAccessPolicy,
+    session: &SessionId,
+    call_id: &str,
+    file: &std::path::Path,
+    content: &str,
+) -> Arc<ToolInvocationResult> {
+    let mut request = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + DEADLINE,
+        "subject".into(),
+    );
+    request.session_id = Some(session.as_str().into());
+    let context = ToolCallContext::new(request, access.clone()).expect("tool call context");
+    let call = ToolCall {
+        call_id: ToolCallId::from(call_id.to_owned()),
+        name: ToolName::new("Write").expect("tool name"),
+        arguments: json!({
+            "file_path": file.to_string_lossy(),
+            "content": content,
+        }),
+    };
+    match runtime.prepare(call, context).await.expect("prepare") {
+        ToolPreparation::Ready(prepared) => runtime.invoke(prepared).await.expect("invoke"),
+        ToolPreparation::Finished(result) => result,
+    }
+}
+
+/// 等一条待审批请求并回复「允许一次」；调用自己先完成（不需要审批）时直接返回。
+///
+/// 真实会话里写文件可能要求用户确认；黑盒测试用 HTTP 审批接口扮演这个用户。审批不是必然发生的
+/// （权限模式允许时工具直接执行），所以调用先结束就不必再等。
+async fn approve_pending(
+    address: SocketAddr,
+    call_id: &str,
+    call: &tokio::task::JoinHandle<Arc<ToolInvocationResult>>,
+) {
+    for _ in 0_u32..200_u32 {
+        if call.is_finished() {
+            return;
+        }
+        let (status, pending) = request(address, "GET", "/api/v1/permission", None).await;
+        assert_eq!(status, 200, "{pending}");
+        let id = pending.as_array().and_then(|requests| {
+            requests
+                .iter()
+                .find(|request| request["callID"].as_str() == Some(call_id))
+                .and_then(|request| request["id"].as_str())
+                .map(str::to_owned)
+        });
+        if let Some(id) = id {
+            let (status, body) = request(
+                address,
+                "POST",
+                &format!("/api/v1/permission/{id}/reply"),
+                Some(json!({ "reply": "once" })),
+            )
+            .await;
+            assert_eq!(status, 200, "approve {call_id}: {body}");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    panic!("no pending approval for {call_id}");
+}
+
+/// 在真实审批流里执行一次 `Write`：并行发起调用并在拿到待审批请求时回复允许。
+async fn run_write_approved(
+    address: SocketAddr,
+    runtime: &ToolRuntimeService,
+    access: &ToolAccessPolicy,
+    session: &SessionId,
+    call_id: &str,
+    file: &std::path::Path,
+    content: &str,
+) -> Arc<ToolInvocationResult> {
+    let runtime = runtime.clone();
+    let access = access.clone();
+    let session = session.clone();
+    let file = file.to_path_buf();
+    let content = content.to_owned();
+    let call_id_for_call = call_id.to_owned();
+    let call = tokio::spawn(async move {
+        invoke_write(
+            &runtime,
+            &access,
+            &session,
+            &call_id_for_call,
+            &file,
+            &content,
+        )
+        .await
+    });
+    approve_pending(address, call_id, &call).await;
+    call.await.expect("tool call task")
+}
+
+/// 追加一条任意消息（文本、工具调用、附件都走同一条会话写入路径）。
+async fn append_message(probe: &Probe, session_id: &SessionId, message: Message) {
+    probe
+        .sessions()
+        .api
+        .append_message(session_id, message, None)
+        .await
+        .expect("append message");
+}
+
+/// 含一条 `ToolUse` 的助手消息：file-backup 按 `tool_use_id` 把文件变更挂到它上面。
+fn tool_use_message(id: &str, tool_use_id: &str, file: &std::path::Path) -> Message {
+    Message {
+        id: MessageId(id.to_string()),
+        uuid: format!("uuid-{id}"),
+        role: MessageRole::Assistant,
+        kind: MessageKind::Conversation,
+        content: vec![MessageBlock::ToolUse {
+            id: context_management_contracts::pending_deps::ToolUseId(tool_use_id.to_string()),
+            name: "Write".to_string(),
+            input: json!({"file_path": file.to_string_lossy()}),
+        }],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
+    }
+}
+
+/// 附件消息：user 侧、种类 `Attachment`，线上投影不出 part（就是那个「空 user 块」）。
+fn output_token_usage_message(id: &str) -> Message {
+    Message {
+        id: MessageId(id.to_string()),
+        uuid: format!("uuid-{id}"),
+        role: MessageRole::User,
+        kind: MessageKind::Attachment,
+        content: vec![MessageBlock::Attachment(json!({
+            "type": "output_token_usage",
+            "content": "42",
+        }))],
+        timestamp: String::new(),
+        model_response_id: None,
+        usage: None,
+        synthesized: false,
+        is_api_error: false,
+        stop_reason: None,
+        is_persist: true,
+        is_mute: false,
+        meta: Default::default(),
+    }
+}
+
+/// 等到至少 `expected` 轮 diff（事件是异步派发的）。
+async fn wait_for_turn_count(address: SocketAddr, session_id: &str, expected: usize) -> Value {
+    for _ in 0_u32..100_u32 {
+        let (status, value) = request(
+            address,
+            "GET",
+            &format!("/api/v1/session/{session_id}/turn-diffs"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "{value}");
+        if value
+            .as_array()
+            .is_some_and(|items| items.len() >= expected)
+        {
+            return value;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("turn diffs did not reach {expected} before timeout");
+}
+
+/// 黑盒：真实 `Write` 创建文件 → 附件消息夹在两轮之间 → 轮次 diff 归属正确 → 回退删除新建文件。
+///
+/// 全部经真实服务：真实工具运行时 `prepare`/`invoke` 执行 `Write`、真实 `tool.execute.result`
+/// 事件落库、真实 HTTP 端点查询与回退、真实 SQLite 与备份目录。
+#[tokio::test]
+async fn real_write_turns_and_revert_deletes_created_file() {
+    let data = tempfile::tempdir().unwrap();
+    // 工作区放在进程 cwd 下：`Write` 的写权限来自组合根的 cwd。
+    let workspace = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+    // 不 canonicalize：Windows 会加上 `\\?\` 前缀，和工具记录的路径形态对不上。
+    let workspace = workspace.path().to_path_buf();
+    let hello = workspace.join("hello.txt");
+    let world = workspace.join("world.txt");
+
+    let mut service = LocalService::open(data.path(), "127.0.0.1:0".parse().unwrap(), AUTH)
+        .await
+        .unwrap();
+    let probe = Arc::new(Probe::default());
+    service
+        .mount_plugin(
+            PluginId::from("codeagent.revert-context-probe"),
+            ProbePlugin,
+            Arc::clone(&probe),
+        )
+        .await
+        .unwrap();
+    let runtime = service
+        .tool_runtime()
+        .expect("the server mounts the tool runtime");
+    let access = ToolAccessPolicy::new(
+        runtime
+            .authority
+            .caller(
+                AgentId::new("agent"),
+                SessionId::from(SESSION_ID),
+                Vec::new(),
+            )
+            .expect("trusted caller"),
+        runtime.authority.root_scope(),
+        None,
+        Default::default(),
+    )
+    .expect("tool access policy");
+    let tool_runtime = Arc::clone(&runtime.service);
+    let address = service.local_addr().unwrap();
+    let (stop, stopped) = oneshot::channel();
+    let server = tokio::spawn(service.serve_until(async move {
+        let _ = stopped.await;
+    }));
+
+    // 会话按 bypass 权限创建：`Write` 不需要审批。
+    let (status, created) = request(
+        address,
+        "POST",
+        "/api/v1/session",
+        Some(json!({ "sessionId": SESSION_ID, "permissionMode": "bypassPermissions" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{created}");
+    let session_id = SessionId::from(SESSION_ID);
+
+    // 第一轮：写 hello.txt。
+    append(
+        &probe,
+        &session_id,
+        "u1",
+        MessageRole::User,
+        "写一个 hello 到 hello.txt",
+    )
+    .await;
+    append_message(
+        &probe,
+        &session_id,
+        tool_use_message("a1", "toolu-hello", &hello),
+    )
+    .await;
+    let hello_result = run_write_approved(
+        address,
+        &tool_runtime,
+        &access,
+        &session_id,
+        "toolu-hello",
+        &hello,
+        "hello\n",
+    )
+    .await;
+    assert!(
+        matches!(hello_result.outcome(), Ok(ToolOutcome::Completed(result)) if !result.is_error),
+        "real Write must complete: {hello_result:?}",
+    );
+    assert_eq!(std::fs::read_to_string(&hello).unwrap(), "hello\n");
+
+    // 两个回合之间插入一条真实附件消息（线上表现为一个空 user 块）。
+    append_message(&probe, &session_id, output_token_usage_message("att1")).await;
+
+    // 第二轮：写 world.txt。
+    append(
+        &probe,
+        &session_id,
+        "u2",
+        MessageRole::User,
+        "写一个 world 到 world.txt",
+    )
+    .await;
+    append_message(
+        &probe,
+        &session_id,
+        tool_use_message("a2", "toolu-world", &world),
+    )
+    .await;
+    let world_result = run_write_approved(
+        address,
+        &tool_runtime,
+        &access,
+        &session_id,
+        "toolu-world",
+        &world,
+        "world\n",
+    )
+    .await;
+    assert!(
+        matches!(world_result.outcome(), Ok(ToolOutcome::Completed(result)) if !result.is_error),
+        "real Write must complete: {world_result:?}",
+    );
+    assert_eq!(std::fs::read_to_string(&world).unwrap(), "world\n");
+
+    // 1. 轮次 diff：附件不是边界，第二轮挂在 u2 上，新建文件记全量新增。
+    let turn_diffs = wait_for_turn_count(address, SESSION_ID, 2).await;
+    let turns = turn_diffs.as_array().expect("turn diff array");
+    assert_eq!(turns.len(), 2, "附件不额外分轮: {turn_diffs}");
+    assert_eq!(turns[0]["messageID"], "u1", "{turn_diffs}");
+    assert_eq!(
+        turns[0]["userPromptPreview"], "写一个 hello 到 hello.txt",
+        "{turn_diffs}"
+    );
+    assert_eq!(turns[0]["turnIndex"], 0.0, "{turn_diffs}");
+    assert_eq!(turns[0]["files"][0]["isNewFile"], true, "{turn_diffs}");
+    assert_eq!(turns[0]["files"][0]["linesAdded"], 1.0, "{turn_diffs}");
+    assert_eq!(
+        turns[1]["messageID"], "u2",
+        "第二轮必须挂在用户提示上: {turn_diffs}"
+    );
+    assert_eq!(turns[1]["turnIndex"], 1.0, "{turn_diffs}");
+    assert_eq!(
+        turns[1]["userPromptPreview"], "写一个 world 到 world.txt",
+        "{turn_diffs}"
+    );
+    assert_eq!(turns[1]["files"][0]["isNewFile"], true, "{turn_diffs}");
+    assert_eq!(turns[1]["files"][0]["linesAdded"], 1.0, "{turn_diffs}");
+    assert_eq!(
+        turns[1]["files"][0]["hunks"]
+            .as_array()
+            .map(Vec::len)
+            .unwrap_or_default(),
+        1,
+        "{turn_diffs}"
+    );
+
+    // 2. 回退到 u2（只回代码）：world.txt 被删除，hello.txt 不受影响。
+    let (status, reverted) = request(
+        address,
+        "POST",
+        &format!("/api/v1/session/{SESSION_ID}/revert"),
+        Some(json!({ "messageID": "u2", "operation": "code" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{reverted}");
+    assert!(!world.exists(), "回退删除新建文件: {reverted}");
+    assert_eq!(
+        std::fs::read_to_string(&hello).unwrap(),
+        "hello\n",
+        "另一个文件不受影响: {reverted}"
+    );
+    assert_eq!(
+        reverted["revert"]["diff"]["filesChanged"],
+        json!([world.to_string_lossy()]),
+        "{reverted}"
+    );
+    assert_eq!(reverted["revert"]["diff"]["deletions"], 1.0, "{reverted}");
+
+    // 备份文件：已回退记录的备份被删掉，另一轮的备份仍在。
+    let backup_dir = data.path().join("file_backups").join(SESSION_ID);
+    let backups: Vec<String> = std::fs::read_dir(&backup_dir)
+        .map(|entries| {
+            entries
+                .filter_map(|entry| entry.ok())
+                .filter_map(|entry| entry.file_name().into_string().ok())
+                .collect()
+        })
+        .unwrap_or_default();
+    assert_eq!(backups.len(), 1, "已回退的备份被释放: {backups:?}");
+
+    // 2b. `code` 只回文件：会话消息仍然在（不截断、不写回退边界）。
+    let (status, messages) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/message"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{messages}");
+    let decoded: MessageWithPartsArrayWithCursor =
+        serde_json::from_value(messages.clone()).expect("message view decodes");
+    assert_eq!(decoded.data.len(), 5, "code 回退不截断会话: {messages}");
+
+    // 3. 回退后用户又写了同名文件：重复的回退请求不能删掉用户的新文件。
+    std::fs::write(&world, "user content\n").unwrap();
+    let (status, reverted_again) = request(
+        address,
+        "POST",
+        &format!("/api/v1/session/{SESSION_ID}/revert"),
+        Some(json!({ "messageID": "u2", "operation": "code" })),
+    )
+    .await;
+    assert_eq!(status, 200, "重复回退幂等返回: {reverted_again}");
+    assert!(
+        reverted_again["revert"]["diff"].is_null(),
+        "已回退的变更不再产生 diff: {reverted_again}"
+    );
+    assert!(
+        reverted_again["revert"]["removedMessageIDs"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "code 回退不报告被移除消息: {reverted_again}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&world).unwrap(),
+        "user content\n",
+        "重复回退不能动文件: {reverted_again}"
+    );
+
+    // 4. 已回退的变更不再出现在轮次 diff，只剩第一轮。
+    let (status, remaining) = request(
+        address,
+        "GET",
+        &format!("/api/v1/session/{SESSION_ID}/turn-diffs"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "{remaining}");
+    assert_eq!(
+        remaining[0]["messageID"], "u1",
+        "已回退轮次从 diff 消失: {remaining}"
+    );
+    assert_eq!(
+        remaining.as_array().map(Vec::len).unwrap_or_default(),
+        1,
+        "{remaining}"
+    );
+
+    // 5. 回退到第一轮的 u1：hello.txt 同样被删除，用户重建的 world.txt 不受影响。
+    let (status, reverted_both) = request(
+        address,
+        "POST",
+        &format!("/api/v1/session/{SESSION_ID}/revert"),
+        Some(json!({ "messageID": "u1", "operation": "both" })),
+    )
+    .await;
+    assert_eq!(status, 200, "{reverted_both}");
+    assert!(!hello.exists(), "回退删除第一个新建文件: {reverted_both}");
+    assert_eq!(
+        reverted_both["revert"]["diff"]["filesChanged"],
+        json!([hello.to_string_lossy()]),
+        "{reverted_both}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&world).unwrap(),
+        "user content\n",
+        "已回退变更不会二次动文件: {reverted_both}"
     );
 
     stop_server(stop, server).await;

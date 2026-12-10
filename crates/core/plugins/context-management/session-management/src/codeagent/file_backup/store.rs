@@ -30,6 +30,7 @@ CREATE TABLE IF NOT EXISTS file_history_changes (
     changes          TEXT,
     created_at       TEXT,
     tool_use_id      TEXT,
+    created          INTEGER DEFAULT 0,
     reverted         INTEGER DEFAULT 0
 );
 CREATE INDEX IF NOT EXISTS idx_file_history_changes_session_message
@@ -52,8 +53,9 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_file_history_tool_use
     ON file_history_changes (session_id, tool_use_id);
 ";
 
-/// 旧库补列：`tool_use_id` 是去重索引依赖的新列。
-const TOOL_USE_COLUMN: (&str, &str) = ("tool_use_id", "TEXT");
+/// 旧库补列：`tool_use_id` 是去重索引依赖的新列；`created` 是「回退新建文件即删除」依赖的列。
+const ADDED_COLUMNS: [(&str, &str); 2] =
+    [("tool_use_id", "TEXT"), ("created", "INTEGER DEFAULT 0")];
 
 /// 一行待写入的文件变更。
 #[derive(Clone, Copy, Debug)]
@@ -78,6 +80,8 @@ pub struct NewChange<'a> {
     pub created_at: &'a str,
     /// 工具调用 ID：两条事件来源按 `(session_id, tool_use_id)` 去重。
     pub tool_use_id: &'a str,
+    /// 该次编辑是否创建了文件（编辑前文件不存在）。
+    pub created: bool,
 }
 
 /// 一条已落库的文件变更。
@@ -107,6 +111,8 @@ pub struct StoredChange {
     pub tool_use_id: String,
     /// 该变更是否已被回退。
     pub reverted: bool,
+    /// 该变更是否创建了文件（编辑前文件不存在）。
+    pub created: bool,
 }
 
 /// 一条读取记录：文件路径与最近读取时刻（epoch 毫秒）。
@@ -159,7 +165,7 @@ impl FileHistoryStore {
             .execute_batch(FILE_HISTORY_SCHEMA)
             .map_err(|error| error.to_string())?;
         // 旧库要先补列，再建去重索引。
-        ensure_tool_use_column(&connection)?;
+        ensure_columns(&connection)?;
         connection
             .execute_batch(FILE_HISTORY_TOOL_USE_INDEX)
             .map_err(|error| error.to_string())?;
@@ -184,8 +190,9 @@ impl FileHistoryStore {
             .execute(
                 "INSERT INTO file_history_changes (
                      session_id, message_id, uuid, message_index,
-                     file_path, backup_file_name, version, changes, created_at, tool_use_id, reverted
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0)
+                     file_path, backup_file_name, version, changes, created_at, tool_use_id,
+                     created, reverted
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0)
                  ON CONFLICT(session_id, tool_use_id) DO NOTHING",
                 rusqlite::params![
                     change.session_id,
@@ -198,6 +205,7 @@ impl FileHistoryStore {
                     change.changes,
                     change.created_at,
                     change.tool_use_id,
+                    i64::from(change.created),
                 ],
             )
             .map_err(|error| error.to_string())?;
@@ -237,7 +245,8 @@ impl FileHistoryStore {
     ) -> Result<Vec<StoredChange>, String> {
         self.query_changes(
             "SELECT id, session_id, message_id, uuid, message_index, file_path,
-                    backup_file_name, version, changes, created_at, tool_use_id, reverted
+                    backup_file_name, version, changes, created_at, tool_use_id, created,
+                    reverted
                FROM file_history_changes
               WHERE session_id = ?1 AND message_index >= ?2 AND message_index <= ?3
                 AND reverted = 0
@@ -250,7 +259,8 @@ impl FileHistoryStore {
     pub fn changes_for_session(&self, session_id: &str) -> Result<Vec<StoredChange>, String> {
         self.query_changes(
             "SELECT id, session_id, message_id, uuid, message_index, file_path,
-                    backup_file_name, version, changes, created_at, tool_use_id, reverted
+                    backup_file_name, version, changes, created_at, tool_use_id, created,
+                    reverted
                FROM file_history_changes
               WHERE session_id = ?1 AND reverted = 0
               ORDER BY message_index ASC, id ASC",
@@ -264,7 +274,8 @@ impl FileHistoryStore {
         connection
             .query_row(
                 "SELECT id, session_id, message_id, uuid, message_index, file_path,
-                        backup_file_name, version, changes, created_at, tool_use_id, reverted
+                        backup_file_name, version, changes, created_at, tool_use_id, created,
+                        reverted
                    FROM file_history_changes WHERE id = ?1",
                 rusqlite::params![record_id],
                 read_change,
@@ -326,6 +337,29 @@ impl FileHistoryStore {
         Ok(())
     }
 
+    /// 是否还有**未回退**记录引用同一个备份文件。
+    ///
+    /// 备份名是 `{内容 hash}@v{版本}`：不同文件在同一版本下内容相同就会共用同一个备份文件，所以
+    /// 回退一条记录时不能无条件删备份——还有未回退记录在等它恢复。
+    pub fn backup_referenced_by_live_record(
+        &self,
+        session_id: &str,
+        backup_file_name: &str,
+    ) -> Result<bool, String> {
+        let connection = self.locked()?;
+        let found: Option<i64> = connection
+            .query_row(
+                "SELECT 1 FROM file_history_changes
+                  WHERE session_id = ?1 AND backup_file_name = ?2 AND reverted = 0
+                  LIMIT 1",
+                rusqlite::params![session_id, backup_file_name],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?;
+        Ok(found.is_some())
+    }
+
     /// 会话的读取记录，按最近读取时刻降序、路径升序。
     pub fn files_for_session(&self, session_id: &str) -> Result<Vec<ReadEntry>, String> {
         let connection = self.locked()?;
@@ -383,8 +417,8 @@ impl FileHistoryStore {
     }
 }
 
-/// 旧库补 `tool_use_id` 列：去重索引依赖它，`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列。
-fn ensure_tool_use_column(connection: &Connection) -> Result<(), String> {
+/// 旧库补列：`CREATE TABLE IF NOT EXISTS` 不会给已存在的表加列。
+fn ensure_columns(connection: &Connection) -> Result<(), String> {
     let mut statement = connection
         .prepare("PRAGMA table_info(file_history_changes)")
         .map_err(|error| error.to_string())?;
@@ -393,15 +427,17 @@ fn ensure_tool_use_column(connection: &Connection) -> Result<(), String> {
         .map_err(|error| error.to_string())?
         .collect::<Result<_, _>>()
         .map_err(|error| error.to_string())?;
-    let (column, declaration) = TOOL_USE_COLUMN;
-    if existing.iter().any(|name| name == column) {
-        return Ok(());
+    for (column, declaration) in ADDED_COLUMNS {
+        if existing.iter().any(|name| name == column) {
+            continue;
+        }
+        connection
+            .execute_batch(&format!(
+                "ALTER TABLE file_history_changes ADD COLUMN {column} {declaration}"
+            ))
+            .map_err(|error| error.to_string())?;
     }
-    connection
-        .execute_batch(&format!(
-            "ALTER TABLE file_history_changes ADD COLUMN {column} {declaration}"
-        ))
-        .map_err(|error| error.to_string())
+    Ok(())
 }
 
 /// 把一行查询结果读成 [`StoredChange`]。
@@ -418,6 +454,7 @@ fn read_change(row: &rusqlite::Row<'_>) -> rusqlite::Result<StoredChange> {
         changes: row.get(8)?,
         created_at: row.get(9)?,
         tool_use_id: row.get::<_, Option<String>>(10)?.unwrap_or_default(),
-        reverted: row.get::<_, i64>(11)? != 0,
+        created: row.get::<_, i64>(11)? != 0,
+        reverted: row.get::<_, i64>(12)? != 0,
     })
 }

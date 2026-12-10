@@ -1,5 +1,5 @@
 //! `/workspaces` 与 `/find/file` 的 HTTP 接口，对应契约 `workspaces.create`、
-//! `workspaces.list`、`workspaces.get` 与 `find.files`；V1 与 V2 路径相同处理。
+//! `workspaces.list`、`workspaces.get` 与 `find.files`；V1 与 V2 路径相同处理。工作目录信任的四个接口（按目录的 `workspaces.trust.query`、`workspaces.trust.update`，按标识的 `workspaces.trust.get`、`workspaces.trust.set`）只在 V2 路径上提供。
 //!
 //! 协议逻辑全部在 [`WorkspaceService`] 中实现，这里只做协议转换：入参和出参直接使用契约
 //! 类型，校验契约未表达的字段约束，并把服务错误映射为带状态码和错误码的响应。
@@ -14,7 +14,9 @@ use agent_plugin_http::{
 use cordis_plugin_sdk::PluginRunContext;
 use core_wire::requests::find::{FindFilesQuery, FindFilesQueryType};
 use core_wire::requests::workspace::{
-    WorkspacesCreateBody, WorkspacesGetPath, WorkspacesListQuery,
+    WorkspacesCreateBody, WorkspacesGetPath, WorkspacesListQuery, WorkspacesTrustGetPath,
+    WorkspacesTrustQuery, WorkspacesTrustSetBody, WorkspacesTrustSetPath,
+    WorkspacesTrustUpdateBody,
 };
 use core_wire::responses::find::FindFilesResponse200;
 use core_wire::responses::workspace::{Workspace, WorkspacePage};
@@ -29,7 +31,7 @@ type Uri = <OriginalUri as std::ops::Deref>::Target;
 /// 协议版本前缀。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
 
-/// 为当前代次登记三个接口，V1 与 V2 各一份。
+/// 为当前代次登记 Workspace 的三个接口（V1 与 V2 各一份）和信任的四个接口（仅 V2）。
 pub(crate) fn register(
     ctx: &PluginRunContext,
     registrar: &HttpRegistrar,
@@ -72,9 +74,80 @@ pub(crate) fn register(
             },
         )?;
     }
+    // 信任接口按目录操作（公开契约），以及按 Workspace 标识操作（内部契约）。
+    let trust = "/api/v2/workspaces/trust";
+    let workspace_trust = "/api/v2/workspaces/{workspaceId}/trust";
+
+    let querying = service.clone();
+    registrar.register(
+        ctx,
+        Method::GET,
+        trust,
+        move |Query(query): Query<WorkspacesTrustQuery>| {
+            let querying = querying.clone();
+            async move {
+                querying
+                    .get_trust(&query.directory)
+                    .await
+                    .map(Json)
+                    .map_err(map_error)
+            }
+        },
+    )?;
+
+    let updating = service.clone();
+    registrar.register(
+        ctx,
+        Method::POST,
+        trust,
+        move |Json(body): Json<WorkspacesTrustUpdateBody>| {
+            let updating = updating.clone();
+            async move {
+                updating
+                    .set_trust(&body.directory, body.trusted)
+                    .await
+                    .map(Json)
+                    .map_err(map_error)
+            }
+        },
+    )?;
+
+    let reading_trust = service.clone();
+    registrar.register(
+        ctx,
+        Method::GET,
+        workspace_trust,
+        move |Path(path): Path<WorkspacesTrustGetPath>| {
+            let reading_trust = reading_trust.clone();
+            async move {
+                reading_trust
+                    .get_workspace_trust(&path.workspace_id)
+                    .await
+                    .map(Json)
+                    .map_err(map_error)
+            }
+        },
+    )?;
+
+    let setting_trust = service.clone();
+    registrar.register(
+        ctx,
+        Method::POST,
+        workspace_trust,
+        move |Path(path): Path<WorkspacesTrustSetPath>,
+              Json(body): Json<WorkspacesTrustSetBody>| {
+            let setting_trust = setting_trust.clone();
+            async move {
+                setting_trust
+                    .set_workspace_trust(&path.workspace_id, body.trusted)
+                    .await
+                    .map(Json)
+                    .map_err(map_error)
+            }
+        },
+    )?;
     Ok(())
 }
-
 /// `POST /workspaces`。
 async fn create(
     service: &WorkspaceService,
