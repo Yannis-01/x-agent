@@ -75,7 +75,7 @@ struct LoopContext {
 | `usage` | 汇总本 Run 已知的模型请求次数、输入和输出 Token、工具调用次数及其他计量数据。 | Run 级。各阶段报告事实，Finalize 统一归并。达到限制后由 LoopEngine 登记停止原因。 |
 | `limits` | 保存 `max_turns`、`max_tokens`、`max_tool_calls` 和 `max_continuations` 等运行限制。 | Run 级。创建时确定，普通扩展不能降低限制或清除已达到的限制。 |
 | `errors` | 保存当前 Turn 及整个 Run 的结构化错误事实，供 Finalize、TurnReport 和 LoopReport 使用。 | 当前 Turn 错误在 Turn Start 前清空，Run 历史只追加。错误写入由 LoopEngine 统一完成。 |
-| `continuation_history` | 保存每次询问扩展得到的续推决定、对应的 TurnId 和最终是否开启下一 Turn。有工具调用的轮次不询问，没有记录。 | Run 级。Turn End 后追加，只读。 |
+| `continuation_history` | 保存每次询问扩展得到的续推决定、对应的 TurnId 和最终是否开启下一 Turn。本轮没有出错且有工具调用的轮次不询问，没有记录。 | Run 级。Turn End 后追加，只读。 |
 | `payload` | 保存扩展模块在运行过程中读写的数据：当前 Turn 的工作数据、跨阶段和跨 Turn 传递的扩展数据，以及本次 Run 的用户输入覆盖。类型 `LoopPayload` 定义在契约层。 | 由扩展通过 Waterfall 直接读写。不得覆盖身份、错误、用量和生命周期事实。 |
 
 `LoopContext` 的字段按所有权分为三类。`identity`、`agent_context` 和 `limits` 在整个 Run 内保持有效。`current_turn` 保存当前 Turn 的临时数据。`turn_history`、`usage`、`errors.history` 和 `continuation_history` 保存需要跨 Turn 延续的事实。实时停止状态由 `LoopControl` 管理，不复制到 `LoopContext`。Context Assembly 可以读取已归档的 Turn 结果，但不能直接修改上一轮已经结算的事实。

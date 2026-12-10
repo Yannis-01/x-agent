@@ -2,7 +2,7 @@
 
 > 本文是 [Agent Loop 设计](../agent-loop-design.md)的一部分，包含原设计文档的第 9、10、11 章。各章内容原样保留，章节编号沿用原设计文档。
 
-> **已被取代的规则。** 第 9 章的“Finalize 不完整时默认禁止续推”和第 10 章的“Continuation Waterfall 在每个 Turn End 后调用，它的返回值决定是否进入下一 Turn”已由 [停止逻辑重设计](10-stop-logic-design.md) 取代：结算不完整的轮次同样允许扩展决定是否重试；模型返回了工具调用的轮次直接进入下一轮，出错的轮次和模型没有工具调用的轮次才调用 Continuation Waterfall。续推 waterfall 的调用时机和追加输入见续推策略设计。
+> **已被取代的规则。** 第 9 章的“Finalize 不完整时默认禁止续推”和第 10 章的“Continuation Waterfall 在每个 Turn End 后调用，它的返回值决定是否进入下一 Turn”已由 [停止逻辑重设计](10-stop-logic-design.md) 取代：结算不完整的轮次同样允许扩展决定是否重试；模型返回了工具调用且本轮没有出错的轮次直接进入下一轮，出错的轮次和模型没有工具调用的轮次才调用 Continuation Waterfall。续推 waterfall 的调用时机和追加输入见续推策略设计。
 
 ## 9. Finalize 独立结算协议
 
@@ -91,16 +91,16 @@ Turn Finalize
 归档 TurnReport
     ↓
 本轮出错，或模型没有工具调用？
-    ↓ 是
-    Continuation Waterfall
-    ├── 模块 A 返回 is_continue = false，检查下一个模块
-    └── 模块 B 返回 is_continue = true，结束 Waterfall
-    ↓
-    ContinuationResult
+    ├── 是 → Continuation Waterfall
+    │       ├── 模块 A 返回 is_continue = false，检查下一个模块
+    │       └── 模块 B 返回 is_continue = true，结束 Waterfall
+    │       ↓
+    │   ContinuationResult
+    └── 否 → 不调用 Continuation Waterfall，`is_continue` 视为真
     ↓
 LoopEngine 检查续推次数、Abort、硬停止和运行限制
-    ├── is_continue = true → 下一 Turn
-    └── is_continue = false → Loop End
+    ├── 允许继续 → 下一 Turn
+    └── 不允许继续 → Loop End
 ~~~
 
 ### 10.1 Continuation Waterfall
@@ -162,7 +162,7 @@ async fn run_continuation_waterfall(
 }
 ~~~
 
-任一已��用模块返回错误时，这次询问没有形成决定：LoopEngine 把该错误记录到 `LoopErrorState`，记一条续推阶段的错误，并按扩展不要求继续处理。错误发生前已经写入 `LoopContext` 的修改不会由 Waterfall 自动回滚。运行随后按本轮是否出错结束：本轮出错的以失败结束，本轮没有出错的以完成结束。需要保证原子性的模块应先在本地构造结果，确认成功后再写入 `LoopContext`。Waterfall 本身不直接改变 Loop 生命周期状态，状态迁移仍由 LoopEngine 根据结果执行。上下文压缩模块、模型错误恢复模块和工具结果模块都可以独立注册为 Waterfall 模块。
+任一已调用模块返回错误时，这次询问没有形成决定：LoopEngine 把该错误记录到 `LoopErrorState`，记一条续推阶段的错误，并按扩展不要求继续处理。错误发生前已经写入 `LoopContext` 的修改不会由 Waterfall 自动回滚。运行随后按本轮是否出错结束：本轮出错的以失败结束，本轮没有出错的以完成结束。需要保证原子性的模块应先在本地构造结果，确认成功后再写入 `LoopContext`。Waterfall 本身不直接改变 Loop 生命周期状态，状态迁移仍由 LoopEngine 根据结果执行。上下文压缩模块、模型错误恢复模块和工具结果模块都可以独立注册为 Waterfall 模块。
 
 ### 10.1.1 Waterfall 对 LoopContext 的修改边界
 
@@ -184,7 +184,9 @@ Finalize
     ↓
 Turn End
     ↓
-Continuation Waterfall → ContinuationResult
+本轮出错，或模型没有工具调用？
+    ├── 是 → Continuation Waterfall → ContinuationResult
+    └── 否 → 不调用 Continuation Waterfall，`is_continue` 视为真
     ↓
 检查 Abort、硬停止和 Finalize 完整性
     ↓
@@ -194,7 +196,7 @@ is_continue = true 且通过检查 → 开启下一 Turn
 is_continue = false 或任一检查失败 → Loop End
 ~~~
 
-Abort、硬停止和 Finalize 失败优先于 `is_continue = true`。LoopEngine 在每次询问扩展之后写一条续推记录，再根据 `is_continue` 与运行限制决定是否开启下一 Turn；扩展要求继续并附带追加输入时，先把追加输入写入会话，再开启下一 Turn。
+Abort、硬停止和 Finalize 失败优先于 `is_continue = true`。LoopEngine 在每次询问扩展之后写一条续推记录，再根据 `is_continue` 与运行限制决定是否开启下一 Turn；本轮没有出错且有工具调用时不询问扩展，也没有续推记录；扩展要求继续并附带追加输入时，先把追加输入写入会话，再开启下一 Turn。
 
 ## 11. Turn 调度伪代码
 
@@ -250,4 +252,4 @@ async fn run_turn(&self, ctx: &mut LoopContext) -> TurnReport {
 }
 ~~~
 
-如果 Model Request 因上下文超限失败，Tool Execution 不执行，但 Finalize 仍然执行。Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly；要求继续并附带追加输入时，追加输入作为一条用户消息进入下一轮的请求。
+如果 Model Request 因上下文超限失败，Tool Execution 不执行，但 Finalize 仍然执行。本轮出错或模型没有工具调用时，Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly；要求继续并附带追加输入时，追加输入作为一条用户消息进入下一轮的请求。
