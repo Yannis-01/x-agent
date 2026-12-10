@@ -38,6 +38,7 @@ pub async fn with_model_call_subagent<F: Future>(agent_id: Option<String>, futur
     MODEL_CALL_SUBAGENT.scope(agent_id, future).await
 }
 
+/// 返回当前模型调用作用域内的子代理 ID。
 pub fn model_call_subagent() -> Option<String> {
     MODEL_CALL_SUBAGENT.try_with(Clone::clone).ok().flatten()
 }
