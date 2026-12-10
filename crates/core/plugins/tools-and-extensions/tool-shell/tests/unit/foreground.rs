@@ -16,6 +16,7 @@ fn powershell_raw_products_cannot_borrow_bash_native_exit_interpretation() {
                 timed_out: false,
                 cancelled: false,
                 command_name: Some(command.into()),
+                restarted_after_timeout: false,
             })
             .unwrap(),
         );
@@ -62,7 +63,55 @@ fn output(command: &str, exit_code: i32) -> ToolRawOutput {
             timed_out: false,
             cancelled: false,
             command_name: Some(command.into()),
+            restarted_after_timeout: false,
         })
         .unwrap(),
     )
+}
+
+#[test]
+fn only_pure_waiting_commands_are_excluded_from_automatic_backgrounding() {
+    for command in ["sleep 30", "/bin/sleep 30", "Sleep 30", "Start-Sleep 30"] {
+        assert!(is_pure_wait(command), "{command} only waits");
+    }
+    for command in [
+        "timeout 10 npm test",
+        "cargo build",
+        "ping -n 30 localhost",
+        "sleep 30 && echo done",
+    ] {
+        assert!(!is_pure_wait(command), "{command} does more than wait");
+    }
+}
+
+#[test]
+fn a_restart_after_timeout_is_explained_to_the_model() {
+    let raw = ToolRawOutput::new(
+        serde_json::to_value(Output {
+            preflight_unavailable: false,
+            task_id: Some("build_1".into()),
+            background: true,
+            exit_code: None,
+            signal: None,
+            stdout: String::new(),
+            stderr: String::new(),
+            truncated: false,
+            timed_out: false,
+            cancelled: false,
+            command_name: None,
+            restarted_after_timeout: true,
+        })
+        .unwrap(),
+    );
+    let result = describe_output(ShellKind::Bash, &raw).unwrap();
+    assert!(!result.is_error);
+    assert!(result.content.contains("restarted in the background"));
+    assert!(result.content.contains("running from the beginning"));
+    let structured = result.structured.unwrap();
+    assert_eq!(structured["status"], "background");
+    assert_eq!(structured["task_id"], "build_1");
+    assert!(
+        structured.get("restarted_after_timeout").is_none(),
+        "the internal flag never reaches the structured result"
+    );
 }

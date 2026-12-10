@@ -3,11 +3,35 @@ mod fixture;
 #[path = "support/shell_environment.rs"]
 mod shell_environment;
 
+use codeagent_plugin_task_jobs::plugin::jobs::TaskJobsRegistry;
 use codeagent_plugin_tool_shell::BASH_TOOL_NAME;
+use core_contracts::SessionId;
 use shell_contracts::*;
+use std::sync::{Arc, Mutex};
 use tool_execution_contracts::*;
 
 use fixture::*;
+
+fn background_registry(
+    root: &std::path::Path,
+) -> (
+    Arc<dyn task_jobs_contracts::TaskJobs>,
+    Arc<Mutex<Vec<task_jobs_contracts::JobEvent>>>,
+) {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let sink = events.clone();
+    let registry = TaskJobsRegistry::new(
+        task_jobs_contracts::TaskJobsConfig {
+            enabled: true,
+            max_running_per_session: 4,
+            output_limit: 64 * 1024,
+            termination_grace: std::time::Duration::from_millis(200),
+            output_root: root.join("task-outputs"),
+        },
+        Arc::new(move |event| sink.lock().unwrap().push(event)),
+    );
+    (Arc::new(registry), events)
+}
 
 #[tokio::test]
 async fn bash_runs_foreground_command_with_cwd_env_and_merged_output() {
@@ -114,7 +138,7 @@ async fn bash_invalid_input_is_rejected_before_policy() {
 }
 
 #[tokio::test]
-async fn bash_timeout_is_bounded_and_reports_timed_out() {
+async fn bash_without_a_registry_times_out_and_terminates_the_command() {
     let f = Fixture::new().await;
     let started = std::time::Instant::now();
     let invocation = invoke(
@@ -134,5 +158,102 @@ async fn bash_timeout_is_bounded_and_reports_timed_out() {
         }
         other => panic!("expected timed-out completion, got {other:?}"),
     }
+    close(f).await;
+}
+
+#[tokio::test]
+async fn bash_restart_after_a_timeout_is_explained_and_runs_as_a_task() {
+    let jobs_dir = shell_environment::ShellTestDirectory::create();
+    let (jobs, _events) = background_registry(jobs_dir.path());
+    let f = Fixture::with_jobs(ShellKind::Bash, jobs.clone()).await;
+    let marker = f.root.path().join("done");
+    let script = format!(
+        "sleep 1; printf finished > '{}'",
+        marker.display().to_string().replace('\\', "/")
+    );
+    let invocation = invoke(
+        &f,
+        call(
+            BASH_TOOL_NAME,
+            serde_json::json!({"command": script, "timeout": 300}),
+        ),
+    )
+    .await;
+    let output = result(&invocation);
+    assert!(!output.is_error);
+    assert!(
+        output.content.contains("restarted in the background"),
+        "the model learns that the command was restarted: {}",
+        output.content
+    );
+    let structured = output.structured.as_ref().expect("structured output");
+    assert_eq!(structured["status"], "background");
+    let task_id = structured["task_id"].as_str().expect("task id");
+    assert_eq!(
+        jobs.get(&task_jobs_contracts::JobId::new(task_id))
+            .expect("the restart is registered")
+            .status,
+        task_jobs_contracts::JobStatus::Running
+    );
+    // The foreground attempt was terminated; only the restart can finish.
+    assert!(!marker.exists());
+    tokio::time::timeout(std::time::Duration::from_secs(20), async {
+        while !marker.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the restarted command runs to completion");
+    close(f).await;
+}
+
+#[tokio::test]
+async fn a_call_without_background_permission_never_restarts_the_command() {
+    let jobs_dir = shell_environment::ShellTestDirectory::create();
+    let (jobs, _events) = background_registry(jobs_dir.path());
+    let f = Fixture::with_jobs(ShellKind::Bash, jobs.clone()).await;
+    let invocation = invoke_without_background(
+        &f,
+        call(
+            BASH_TOOL_NAME,
+            serde_json::json!({"command": "while :; do :; done", "timeout": 300}),
+        ),
+    )
+    .await;
+    match invocation.outcome() {
+        Ok(ToolOutcome::Completed(result)) => {
+            assert!(result.is_error);
+            assert_eq!(result.structured.as_ref().unwrap()["timed_out"], true);
+        }
+        other => panic!("expected a timed-out completion, got {other:?}"),
+    }
+    assert!(
+        jobs.list(&SessionId::from("session".to_owned())).is_empty(),
+        "no task is registered when the caller withheld background permission"
+    );
+    close(f).await;
+}
+
+#[tokio::test]
+async fn a_pure_wait_is_never_restarted_as_a_background_task() {
+    let jobs_dir = shell_environment::ShellTestDirectory::create();
+    let (jobs, _events) = background_registry(jobs_dir.path());
+    let f = Fixture::with_jobs(ShellKind::Bash, jobs.clone()).await;
+    let invocation = invoke(
+        &f,
+        call(
+            BASH_TOOL_NAME,
+            serde_json::json!({"command": "sleep 30", "timeout": 300}),
+        ),
+    )
+    .await;
+    match invocation.outcome() {
+        Ok(ToolOutcome::Completed(result)) => {
+            assert!(result.is_error);
+            assert_eq!(result.structured.as_ref().unwrap()["timed_out"], true);
+        }
+        other => panic!("expected a timed-out completion, got {other:?}"),
+    }
+    assert!(jobs.list(&SessionId::from("session".to_owned())).is_empty());
     close(f).await;
 }

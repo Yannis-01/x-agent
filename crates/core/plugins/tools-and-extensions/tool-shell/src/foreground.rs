@@ -246,6 +246,11 @@ struct Output {
     cancelled: bool,
     // This is display-only exit interpretation, never an authorization verdict.
     command_name: Option<String>,
+    /// This call hit the foreground timeout and the command was restarted as a
+    /// background task. Internal to the tool; it never reaches the structured
+    /// result the model reads.
+    #[serde(default, skip_serializing_if = "is_false")]
+    restarted_after_timeout: bool,
 }
 fn is_false(value: &bool) -> bool {
     !*value
@@ -309,6 +314,27 @@ impl Drop for StopOnDrop {
         self.0.cancel();
     }
 }
+
+/// Commands whose only effect is to wait. They never qualify for automatic
+/// backgrounding: moving a sleep to the background only hides the wait, so the
+/// foreground timeout terminates them and reports a timeout.
+fn is_pure_wait(script: &str) -> bool {
+    let Some(name) = command_name(script) else {
+        return false;
+    };
+    matches!(name.as_str(), "sleep" | "start-sleep")
+}
+
+/// Whether this call may hand work to a background task. It is decided per
+/// call by the caller through [`core_contracts::CallContext::allow_background`]
+/// and by the assembly through the presence of a task registry.
+fn background_allowed(
+    execution: &ToolExecution,
+    jobs: Option<&Arc<dyn task_jobs_contracts::TaskJobs>>,
+) -> bool {
+    execution.prepared().context().request().allow_background && jobs.is_some()
+}
+
 async fn execute(
     kind: ShellKind,
     options: &ShellForegroundOptions,
@@ -321,8 +347,15 @@ async fn execute(
     if let Some(error) = stopped(&execution, generation) {
         return Err(error);
     }
+    if input.run_in_background && !background_allowed(&execution, jobs) {
+        return Err(invalid(
+            kind,
+            "run_in_background is unavailable for this call",
+        ));
+    }
     if input.run_in_background {
-        return start_background(kind, options, shell, jobs, input.command, &execution).await;
+        return start_background(kind, options, shell, jobs, input.command, &execution, false)
+            .await;
     }
     let timeout = input
         .timeout
@@ -348,7 +381,7 @@ async fn execute(
         returned=&mut result=>match returned {
             Ok(outcome) => outcome,
             Err(ShellError::Unavailable) if kind == ShellKind::PowerShell => return Ok(ToolBodyOutput::Produced(ToolRawOutput::new(serde_json::to_value(Output {
-                preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None,
+                preflight_unavailable: true, task_id: None, background: false, exit_code: None, signal: None, stdout: String::new(), stderr: String::new(), truncated: false, timed_out: false, cancelled: false, command_name: None, restarted_after_timeout: false,
             }).map_err(|_| ToolRuntimeError::Execution { detail: "unable to describe preflight result".into() })?))),
             Err(error) => return Err(shell_error(error)),
         },
@@ -356,12 +389,30 @@ async fn execute(
             stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Unavailable);
         },
         _=tokio::time::sleep_until(deadline.into())=>{
-            stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Timeout);
+            // The foreground run is over either way. If this call may move work
+            // to the background and the command does more than wait, restart it
+            // as a background task; otherwise terminate it and report a timeout.
+            stop.cancel();
+            result.await.map_err(shell_error)?;
+            if background_allowed(&execution, jobs) && !is_pure_wait(&input.command) {
+                return start_background(kind, options, shell, jobs, input.command, &execution, true)
+                    .await;
+            }
+            return Err(ToolRuntimeError::Timeout);
         },
         _=execution.prepared().context().request().cancellation_token.cancelled()=>{
             stop.cancel();result.await.map_err(shell_error)?;return Err(ToolRuntimeError::Cancelled);
         }
     };
+    if outcome.timed_out {
+        // The command reached its own timeout. That is the same event as the
+        // caller deadline expiring: restart it in the background when this call
+        // may do so, otherwise report the timeout.
+        if background_allowed(&execution, jobs) && !is_pure_wait(&input.command) {
+            return start_background(kind, options, shell, jobs, input.command, &execution, true)
+                .await;
+        }
+    }
     let output = Output {
         preflight_unavailable: false,
         task_id: None,
@@ -376,6 +427,7 @@ async fn execute(
         command_name: (kind == ShellKind::Bash)
             .then(|| command_name(&input.command))
             .flatten(),
+        restarted_after_timeout: false,
     };
     let raw = serde_json::to_value(output).map_err(|error| ToolRuntimeError::Execution {
         detail: error.to_string(),
@@ -390,6 +442,7 @@ async fn start_background(
     jobs: Option<&Arc<dyn task_jobs_contracts::TaskJobs>>,
     command: String,
     execution: &ToolExecution,
+    restarted_after_timeout: bool,
 ) -> Result<ToolBodyOutput, ToolRuntimeError> {
     let jobs = jobs.ok_or_else(|| {
         invalid(
@@ -485,6 +538,7 @@ async fn start_background(
         timed_out: false,
         cancelled: false,
         command_name: None,
+        restarted_after_timeout,
     })
     .map_err(|error| ToolRuntimeError::Execution {
         detail: error.to_string(),
@@ -526,8 +580,15 @@ fn describe_output(kind: ShellKind, raw: &ToolRawOutput) -> Result<ToolResult, T
                 detail: "background output is missing its task id".into(),
             });
         };
+        let content = if output.restarted_after_timeout {
+            format!(
+                "Command exceeded the foreground timeout and was restarted in the background with task ID {task_id}. It is running from the beginning; output produced before the restart is not part of this task. You will be notified when it completes. Use TaskOutput to read its output and TaskStop to stop it."
+            )
+        } else {
+            format!("Command running in background with task ID {task_id}.")
+        };
         return Ok(ToolResult {
-            content: format!("Command running in background with task ID {task_id}."),
+            content,
             structured: Some(json!({
                 "status": "background",
                 "task_id": task_id,

@@ -302,6 +302,19 @@ pub fn call_context(f: &Fixture) -> ToolCallContext {
     call_context_with_token(f, CancellationToken::new())
 }
 
+/// Builds a call context whose caller has withheld background permission.
+pub fn call_context_without_background(f: &Fixture) -> ToolCallContext {
+    let mut request = CallContext::new(
+        "request".into(),
+        "trace".into(),
+        Instant::now() + Duration::from_secs(5),
+        "subject".into(),
+    );
+    request.session_id = Some("session".into());
+    request.allow_background = false;
+    ToolCallContext::new(request, f.access.clone()).unwrap()
+}
+
 /// Builds a call context whose cancellation token stays with the test, so a
 /// caller-side cancellation can be issued after the process has started.
 pub fn call_context_with_token(f: &Fixture, token: CancellationToken) -> ToolCallContext {
@@ -318,6 +331,19 @@ pub fn call_context_with_token(f: &Fixture, token: CancellationToken) -> ToolCal
 
 pub async fn invoke(f: &Fixture, call: ToolCall) -> Arc<ToolInvocationResult> {
     match f.service.prepare(call, call_context(f)).await.unwrap() {
+        ToolPreparation::Ready(prepared) => f.service.invoke(prepared).await.unwrap(),
+        ToolPreparation::Finished(result) => result,
+    }
+}
+
+/// Issues the call with the caller's per-call background permission cleared.
+pub async fn invoke_without_background(f: &Fixture, call: ToolCall) -> Arc<ToolInvocationResult> {
+    match f
+        .service
+        .prepare(call, call_context_without_background(f))
+        .await
+        .unwrap()
+    {
         ToolPreparation::Ready(prepared) => f.service.invoke(prepared).await.unwrap(),
         ToolPreparation::Finished(result) => result,
     }
