@@ -110,6 +110,7 @@ impl HttpHarness {
         let config = AgentCoordinationConfig {
             tool_authority: Arc::new(ToolAuthority::new()),
             teams_root: self.directory.path().join("teams"),
+            session_data_root: self.directory.path().join("projects"),
             gates: GateSettings::from_pairs(&[]),
         };
         let prepared =

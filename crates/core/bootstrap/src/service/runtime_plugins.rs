@@ -719,6 +719,9 @@ async fn mount_agent_coordination(
             codeagent_plugin_agent_coordination::AgentCoordinationConfig {
                 tool_authority: tools.authority.clone(),
                 teams_root: data_dir.join(".cac").join("teams"),
+                // 子代理元数据落在 `{session_data_root}/{父会话}/subagents/`：真实宿主以后由
+                // `get_session_data_dir` 回答会话目录，这里先用服务数据目录下的 `projects`。
+                session_data_root: data_dir.join("projects"),
                 gates: codeagent_plugin_agent_coordination::GateSettings::from_env(),
             },
         )

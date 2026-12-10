@@ -14,6 +14,7 @@
 //! [`Harness::runtime`]、[`Harness::session`]（含分叉请求）与 [`Harness::tasks`] 的记录断言。
 //! 需要精确控制计划（例如同一子代理身份被两次派发）时，用 [`Harness::execute`] 直接投递计划。
 
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -21,12 +22,13 @@ use std::time::Duration;
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
-    BoxFuture, CallerContext, DispatchInput, DispatchResult, RunMode, SubagentResult,
-    SubagentStatus, SubagentTask,
+    BoxFuture, CallerContext, DispatchInput, DispatchResult, RunMode, SubagentMetadataStore,
+    SubagentResult, SubagentStatus, SubagentTask,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionService;
 use core_contracts::{AgentId, CancellationToken, SessionId};
+use fs_contracts::FileSystemService;
 use subagent_management_contracts::{AgentDefinition, SubagentCatalogService};
 
 use codeagent_plugin_agent_coordination::GateSettings;
@@ -44,12 +46,13 @@ use codeagent_plugin_agent_coordination::subagent::result::{
 };
 use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
-    BackgroundExecution, BackgroundLedger, InheritedExecution, SubagentCoordinator, SubagentPorts,
+    BackgroundExecution, BackgroundLedger, InheritedExecution, MetadataStoreLayer,
+    MockSessionDataDirectory, SubagentCoordinator, SubagentPorts,
 };
 
 use super::fake_services::{
-    FakeAgentRuntime, FakeCatalog, FakeSession, FakeTaskRuntime, agent_runtime_service,
-    catalogue_service, session_service,
+    DiskFileStore, FakeAgentRuntime, FakeCatalog, FakeSession, FakeTaskRuntime,
+    agent_runtime_service, catalogue_service, session_service,
 };
 
 /// 默认调用方的父会话标识。
@@ -91,6 +94,10 @@ pub struct Harness {
     runtime_service: Arc<AgentRuntimeService>,
     /// 会话服务：同步与后台的建会话入口。
     session_service: Arc<SessionService>,
+    /// 元数据存储：三种执行形态在建出子会话之后把元数据落到这里的临时目录。
+    metadata: Arc<dyn SubagentMetadataStore>,
+    /// 元数据落盘的临时目录；`Drop` 时清理。
+    metadata_directory: tempfile::TempDir,
     /// 最近一次派发算出的计划；供用例断言计划里携带的调用方关系。
     last_plan: Mutex<Option<DispatchPlan>>,
 }
@@ -151,6 +158,16 @@ impl Harness {
             CancellationToken::new(),
             Arc::new(tasks.clone()),
         ));
+        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
+        let metadata_directory =
+            tempfile::TempDir::new().expect("a temporary directory is available");
+        let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
+            Arc::new(FileSystemService::new(DiskFileStore::new())),
+            Arc::new(MockSessionDataDirectory::new(
+                metadata_directory.path().to_path_buf(),
+            )),
+            CancellationToken::new(),
+        ));
         Self {
             runtime: runtime.clone(),
             session: session.clone(),
@@ -163,12 +180,15 @@ impl Harness {
                 runtime_service.clone(),
                 session_service.clone(),
                 Arc::clone(&results),
+                Arc::clone(&metadata),
             ),
             results,
             refuse_notify,
             background_ledger,
             runtime_service,
             session_service,
+            metadata,
+            metadata_directory,
             last_plan: Mutex::new(None),
         }
     }
@@ -203,6 +223,18 @@ impl Harness {
         Arc::clone(&self.background_ledger)
     }
 
+    /// 元数据存储：与三种执行形态共用同一份。
+    ///
+    /// 用例用它直接读回"执行层写下的那份元数据"，不必经过私有实现。
+    pub fn metadata(&self) -> Arc<dyn SubagentMetadataStore> {
+        Arc::clone(&self.metadata)
+    }
+
+    /// 元数据落盘的项目根目录；会话目录是它下面的 `{session_id}`。
+    pub fn metadata_root(&self) -> &Path {
+        self.metadata_directory.path()
+    }
+
     /// 恢复层：共用同一份台账与同一组上游服务。
     pub fn recovery(&self) -> RecoveryLayer {
         RecoveryLayer::new(
@@ -226,6 +258,7 @@ impl Harness {
                 self.runtime_service.clone(),
                 self.session_service.clone(),
                 Arc::clone(&self.results),
+                Arc::clone(&self.metadata),
             )),
             background: Arc::new(BackgroundExecution::new(
                 self.runtime_service.clone(),
@@ -233,6 +266,7 @@ impl Harness {
                 Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
                 Arc::clone(&self.background_ledger),
+                Arc::clone(&self.metadata),
             )),
             inherited: Arc::new(InheritedExecution::new(
                 self.runtime_service.clone(),
@@ -240,6 +274,7 @@ impl Harness {
                 Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
                 Arc::clone(&self.background_ledger),
+                Arc::clone(&self.metadata),
             )),
             // 协调器与执行层、监控台账共用同一份（被装饰的）结果层：终止的认领、收场与
             // `notify_terminal` 因此都经过同一个装饰入口，脚本化失败才能覆盖到 terminate。
@@ -250,7 +285,7 @@ impl Harness {
         })
     }
 
-    /// 把本装配的会话服务、任务运行时替身与结果层装成继承型执行。
+    /// 把本装配的会话服务、任务运行时替身、结果层与元数据存储装成继承型执行。
     ///
     /// 子会话由同一份会话服务分叉产生（`fork_session`），不再有独立的分叉服务槽。
     fn inherited(&self) -> InheritedExecution {
@@ -260,6 +295,7 @@ impl Harness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
             Arc::clone(&self.background_ledger),
+            Arc::clone(&self.metadata),
         )
     }
 
@@ -373,6 +409,7 @@ impl Harness {
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
             Arc::clone(&self.background_ledger),
+            Arc::clone(&self.metadata),
         )
     }
 }
