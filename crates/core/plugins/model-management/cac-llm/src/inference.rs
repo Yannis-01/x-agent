@@ -211,29 +211,15 @@ impl CatalogScope<'_> {
                     model_id,
                 });
             }
-            let mut providers = self.routes.map_or_else(
-                || self.catalog.providers(),
-                |scope| self.catalog.providers_for(scope),
-            );
-            providers.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-            return providers
-                .into_iter()
-                .filter(|provider| provider.models.contains(&model_id))
-                .find_map(|provider| {
-                    let model = ModelRef {
-                        provider_id: Some(provider.id),
-                        model_id: model_id.clone(),
-                    };
-                    let available = self
-                        .routes
-                        .map_or_else(
-                            || self.catalog.resolve(&model),
-                            |scope| self.catalog.resolve_for(scope, &model),
-                        )
-                        .is_some();
-                    available.then_some(model)
-                })
-                .ok_or(MODEL_UNAVAILABLE);
+            return crate::resolve_model_reference(
+                self.catalog,
+                self.routes,
+                ModelRef {
+                    provider_id: None,
+                    model_id,
+                },
+            )
+            .ok_or(MODEL_UNAVAILABLE);
         }
         let admission = self.routes.map_or(TurnAdmissionScope::Launcher, |scope| {
             TurnAdmissionScope::Owner(&scope.owner_id)
@@ -290,6 +276,10 @@ impl CatalogScope<'_> {
             && route != model.provider_id.as_deref().unwrap_or_default()
         {
             return Err(CoreError::InvalidConfig);
+        }
+        if model.provider_id.is_none() {
+            return crate::resolve_model_reference(self.catalog, self.routes, model)
+                .ok_or(MODEL_UNAVAILABLE);
         }
         Ok(model)
     }

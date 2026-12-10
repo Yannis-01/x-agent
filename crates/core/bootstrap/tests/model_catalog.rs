@@ -146,7 +146,9 @@ async fn transcript_session_switch_is_used_by_prepare_call_without_model() {
         address,
         "PUT",
         &path,
-        Some(json!({"selection":{"kind":"fixed","model":target}})),
+        Some(json!({"selection":{"kind":"fixed","model":{
+            "provider_id": "", "model_id": "model-b"
+        }}})),
     )
     .await;
     assert_eq!(status, 200, "{selected}");

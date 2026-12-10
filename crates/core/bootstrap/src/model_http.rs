@@ -24,7 +24,7 @@ use core_wire::{
     SessionModelSelectionResponse, SetDefaultModelRequest,
 };
 use model_access_contracts::services::LlmRuntime;
-use model_access_contracts::{ModelSelectionBackend, ModelSelectionCatalog, ModelSelectionError};
+use model_access_contracts::{ModelSelectionBackend, ModelSelectionError};
 use serde::Deserialize;
 use std::{
     collections::BTreeMap,
@@ -449,13 +449,8 @@ async fn transcript_session_model(
             }
             SessionModelRequest::Set(model) => {
                 let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
-                if !routes.as_ref().map_or_else(
-                    || catalog.is_available(&model),
-                    |scope| catalog.is_available_for(scope, &model),
-                ) {
-                    return Err(ModelHttpError::UnknownModel);
-                }
-                model
+                codeagent_plugin_cac_llm::resolve_model_reference(catalog, routes.as_ref(), model)
+                    .ok_or(ModelHttpError::UnknownModel)?
             }
             SessionModelRequest::RestoreDefault => initial_model(false).await?,
         };
@@ -507,7 +502,23 @@ pub(crate) async fn set_default_model(
             .identify(&headers, TokenScope::Write)
             .ok_or(ModelHttpError::Unauthorized)?;
         let selector = state.model_selector().ok_or(ModelHttpError::Unavailable)?;
-        let model = request.model.map(model_ref);
+        let model = match request.model.map(model_ref) {
+            Some(model) if model.provider_id.is_none() => {
+                let catalog = state.model_catalog().ok_or(ModelHttpError::Unavailable)?;
+                let routes = identity
+                    .session_owner()
+                    .map(|owner| ModelRouteScope::new(owner, None));
+                Some(
+                    codeagent_plugin_cac_llm::resolve_model_reference(
+                        catalog,
+                        routes.as_ref(),
+                        model,
+                    )
+                    .ok_or(ModelHttpError::UnknownModel)?,
+                )
+            }
+            model => model,
+        };
         selector.set_default(identity.admission_scope(), model.as_ref())?;
         let catalog = state
             .identify(&headers, TokenScope::ProvidersRead)

@@ -47,6 +47,8 @@ struct NamedSwitchHistory {
     write: Box<NamedSessionWriter>,
 }
 
+type ModelResolver = dyn Fn(Option<&ModelRouteScope>, ModelRef) -> Option<ModelRef> + Send + Sync;
+
 #[derive(Clone)]
 pub struct SelectionConfig {
     store: Arc<dyn ModelSelectionStore>,
@@ -54,6 +56,7 @@ pub struct SelectionConfig {
     transcript_models: Option<TranscriptModelStore>,
     named_defaults: Option<Arc<NamedDefaults>>,
     named_switch_history: Option<Arc<NamedSwitchHistory>>,
+    model_resolver: Option<Arc<ModelResolver>>,
 }
 
 impl SelectionConfig {
@@ -67,7 +70,14 @@ impl SelectionConfig {
             transcript_models: None,
             named_defaults: None,
             named_switch_history: None,
+            model_resolver: None,
         }
+    }
+
+    /// 使用宿主已发布的模型目录补齐省略的接入标识。
+    pub fn with_model_resolver(mut self, resolver: Arc<ModelResolver>) -> Self {
+        self.model_resolver = Some(resolver);
+        self
     }
 
     /// 接入主库中为 transcript 会话保存的模型选择。
@@ -174,6 +184,21 @@ struct Selection {
 }
 
 impl Selection {
+    fn resolve_reference(
+        &self,
+        routes: Option<&ModelRouteScope>,
+        model: &ModelRef,
+    ) -> Result<ModelRef, ModelSelectionError> {
+        if model.provider_id.is_some() {
+            return Ok(model.clone());
+        }
+        self.config
+            .model_resolver
+            .as_ref()
+            .and_then(|resolve| resolve(routes, model.clone()))
+            .ok_or(ModelSelectionError::ModelUnavailable)
+    }
+
     fn admit_write(&self) -> Result<DetachedWritePermit, ModelSelectionError> {
         let permit = self
             .writes
@@ -266,12 +291,13 @@ impl ModelSelectionBackend for Selection {
         self.require_active()?;
         // 先查会话归属，目录失败时也不会向其他主体泄露模型信息。
         let routes = self.config.store.session_scope(session_id, scope)?;
+        let model = self.resolve_reference(Some(&routes), model)?;
         let deployment_default = self.config.catalog.deployment_default_for(&routes);
         self.commit_session_choice(
             session_id,
             scope,
             &routes,
-            model,
+            &model,
             deployment_default.as_ref(),
             SessionSelectionSource::Manual,
         )
@@ -345,6 +371,14 @@ impl ModelSelectionBackend for Selection {
         model: Option<&ModelRef>,
     ) -> Result<(), ModelSelectionError> {
         self.require_active()?;
+        let routes = match scope {
+            TurnAdmissionScope::Owner(owner) => Some(ModelRouteScope::new(owner, None)),
+            TurnAdmissionScope::Launcher => None,
+        };
+        let model = model
+            .map(|model| self.resolve_reference(routes.as_ref(), model))
+            .transpose()?;
+        let model = model.as_ref();
         // Settings publication takes its lock before replacing routes.
         let name = match (&self.config.named_defaults, model) {
             (Some(defaults), Some(model)) => (defaults.name)(model)?,
@@ -357,15 +391,13 @@ impl ModelSelectionBackend for Selection {
                 None => self.config.store.write_default(scope, model),
             }
         };
-        match (model, scope) {
-            (Some(model), TurnAdmissionScope::Owner(owner)) => {
-                self.config.catalog.commit_if_available_for(
-                    &ModelRouteScope::new(owner, None),
-                    model,
-                    Box::new(commit),
-                )
+        match (model, routes.as_ref()) {
+            (Some(model), Some(routes)) => {
+                self.config
+                    .catalog
+                    .commit_if_available_for(routes, model, Box::new(commit))
             }
-            (Some(model), TurnAdmissionScope::Launcher) => self
+            (Some(model), None) => self
                 .config
                 .catalog
                 .commit_if_available(model, Box::new(commit)),
