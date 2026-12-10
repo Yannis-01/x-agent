@@ -25,9 +25,13 @@ fn test_workspace(name: &str) -> String {
 async fn native_loader_is_attached_before_event_scopes_are_mounted() {
     let directory = tempfile::tempdir().unwrap();
     let mut runtime = crate::service::builtin_runtime::BuiltinRuntime::new();
-    crate::service::builtin_runtime::initialize(&mut runtime, directory.path())
-        .await
-        .unwrap();
+    crate::service::builtin_runtime::initialize(
+        &mut runtime,
+        directory.path(),
+        core_runtime_services::LaunchMode::Interactive,
+    )
+    .await
+    .unwrap();
     assert!(runtime.service::<cordis_loader::PluginLoader>().is_ok());
     let scopes = runtime.service::<EventScopesService>().unwrap();
     assert!(

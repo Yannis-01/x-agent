@@ -59,11 +59,14 @@ fn headless_options_use_session_and_run_fields() {
     assert!(options.extras.is_empty());
 }
 
-/// 一次性的 CLI 运行按非交互式声明，随运行请求交给运行时。
+/// 运行请求不再携带启动方式：一次性的 -p/--print 运行由宿主判为非交互式启动，
+/// TUI、SDK、serve 等其余启动方式都是交互式。
 #[test]
-fn headless_submission_is_declared_non_interactive() {
+fn only_a_headless_run_launches_the_process_as_non_interactive() {
+    assert_eq!(launch_mode(true), LaunchMode::NonInteractiveCli);
+    assert_eq!(launch_mode(false), LaunchMode::Interactive);
+
     let submission = submission(&request(), "session".into());
-    assert_eq!(submission.interactive, Some(false));
     assert_eq!(submission.session_id.as_str(), "session");
     assert_eq!(submission.prompt.text, "hello");
 }

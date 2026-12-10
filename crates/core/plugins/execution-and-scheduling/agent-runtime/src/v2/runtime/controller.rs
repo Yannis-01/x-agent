@@ -305,8 +305,9 @@ where
         let prompt = request.prompt.clone();
         // 未声明插队语义时按插队受理。
         let steer = request.steer.unwrap_or(true);
-        // 未声明交互式语义时按交互式受理；决定随实例上下文冻结，后续输入不再改变。
-        let interactive = request.interactive.unwrap_or(true);
+        // 交互式语义来自进程的启动方式，同一进程内的实例一致；单次输入不能改写它。
+        // 启动上下文晚于 Runtime 挂载，因此在创建实例时读取。
+        let interactive = core_runtime_services::launch_mode(&self.ctx).is_interactive();
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
         let inheritance = Arc::clone(&self.inheritance);

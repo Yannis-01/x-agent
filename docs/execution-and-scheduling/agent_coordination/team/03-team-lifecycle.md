@@ -113,7 +113,7 @@ sequenceDiagram
     SS-->>SG: SessionHandle（会话处于 Active，可写 meta）
     SG->>SM: set_session_meta(codeagent.team / membership = { team_id, team_name, member_id, member_name, color, role })
     SG->>TSK: mark_running(handle, RunningResources{ 会话、转录锚点 }) → TaskSnapshot(Running)
-    SG->>AR: run_agent(RunAgentRequest{ session_id = member_session, prompt, agent_options{ extras 四键 + agent_type="teammate" + source="team" }, steer: None, interactive: Some(false) })
+    SG->>AR: run_agent(RunAgentRequest{ session_id = member_session, prompt, agent_options{ extras 四键 + agent_type="teammate" + source="team" }, steer: None })
     AR-->>SG: RunAgentReceipt{ submission_id, instance_id, disposition } + ExecutionHandle
     Note over AR: 成员 Run 在后台推进 不阻塞 leader
     SG->>TSK: 绑定 ExecutionHandle（request_stop / wait_stopped / force_stop）

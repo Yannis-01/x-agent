@@ -41,6 +41,8 @@ impl Plugin for AgentRuntimePlugin {
             .optional::<core_runtime_services::runtime_public_events::RuntimePublicEvents>()
             .optional::<ContextAttachmentsService>()
             .optional::<ToolRuntimeService>()
+            // 启动方式是进程级事实：宿主发布后 Runtime 把它写进实例上下文与快照。
+            .optional::<core_runtime_services::LaunchContextService>()
     }
 
     /// 只实例化 Runtime 并以契约类型发布到当前 Cordis 上下文；代次清理在 `new` 内登记。

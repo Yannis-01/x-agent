@@ -246,7 +246,6 @@ async fn the_fork_clones_the_parent_and_the_child_session_becomes_the_agent() {
             .map(|id| id.as_str()),
         Some(CALLER_AGENT)
     );
-    assert_eq!(requests[0].interactive, Some(false));
     assert_eq!(requests[0].prompt.text, "say hi");
 
     // 受理之后立刻把提交标识写回台账：监控任务此后按它等待终态。

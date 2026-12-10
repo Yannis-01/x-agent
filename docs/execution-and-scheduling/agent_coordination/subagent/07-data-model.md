@@ -208,15 +208,17 @@ hooks:
 
 ### 7. 交互式标记与 fork 前置判定（C1）
 
-fork（继承型）只在**交互式**运行中可用。标记是 `run_agent` 的**请求字段**，受理时解析并冻结到实例快照，
-可按会话/agent 查询。
+fork（继承型）只在**交互式**运行中可用。交互式语义是**进程级**事实：宿主在装配开始时按启动方式发布
+`LaunchContextService`（一次性的 CLI 运行 `codeagent -p`/`--print` 是非交互式，TUI、SDK、`serve`、托管服务等
+其余启动都是交互式），Agent Runtime 在创建实例时读取并冻结到实例快照，可按会话/agent 查询。
+`run_agent` 的请求不携带该语义，单次输入不能改写它。
 
-**契约（agent-runtime-contracts，已落地）**：
+**契约（已落地）**：
 
-- `RunAgentRequest.interactive: Option<bool>`：`None` 或 `Some(true)` = 交互式；`Some(false)` = 无实时答复的
-  自动化调用（CLI/headless/SDK server/cron）。受理时 `None` 按 `true` 解析，**随实例快照冻结，后续输入不再改变**。
-- `AgentContext.interactive: bool`：冻结值；旧快照缺失时按 `true` 解析。
-- `AgentSnapshot.interactive: bool`：`status/list` 暴露。
+- `LaunchContextService`（`core-runtime-services`，Service 名 `codeagent.launch-context`）：`mode()` 返回
+  `LaunchMode::Interactive` 或 `LaunchMode::NonInteractiveCli`。插件把它声明为可选依赖；宿主没有发布时按交互式。
+- `AgentContext.interactive: bool`：实例创建时从启动上下文取得的值；旧快照缺失时按 `true` 解析。
+- `AgentSnapshot.interactive: bool`：`status/list` 暴露，同一进程内的实例取值一致。
 
 **查询方式**：`AgentRuntimeService.status(session_id).interactive`。主 agent 的 `agent_id` 与其
 `session_id` 同值；子代理的 `agent_id` 是子会话 ID，所以“按 agent ID 查询”等价于

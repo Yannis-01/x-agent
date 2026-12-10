@@ -480,8 +480,6 @@ pub struct RunAgentRequest {
     pub agent_options: AgentOptions,
     /// `None`/`Some(true)` = 插队；`Some(false)` = 排队等当前 Run 结束
     pub steer: Option<bool>,
-    /// `None`/`Some(true)` = 交互式；`Some(false)` = CLI/headless；受理时冻结进快照
-    pub interactive: Option<bool>,
 }
 
 /// 代理选项（团队成员固定 `agent_type = "teammate"`、`source = "team"`）

@@ -25,7 +25,7 @@
 //!    回执没有输出即这次尝试没法交付结果：先按第 6 步的“起步失败”结算已登记的任务，再报出
 //!    `detail` 固定为 `"the task runtime registered a background task without an output file"` 的
 //!    任务错误，不降级（裁决 39）——任务不能悬着，也不能借降级重来。
-//! 5. 提交运行：`interactive = Some(false)`，后台运行没有实时应答的接收方。受理之后立刻把回执里的
+//! 5. 提交运行：交互式语义取自进程的启动上下文，运行请求不携带它。受理之后立刻把回执里的
 //!    `submission_id` 写回台账（[`crate::subagent::SubagentResults::attach_submission`]）：此后列表
 //!    与查询看到的是"这次尝试提交成了哪一条"，续命也按同一标识对齐运行时。写台账失败只记 WARN，
 //!    不改写派发结果。
@@ -41,11 +41,11 @@
 //! 失败——都**不删除**它：回滚属于会话生命周期（后续任务）的职责，本层只能把真实错误报出去。
 //! 因此这些失败路径上除错误之外还会留下一个空会话，这是有意的取舍，不是遗漏。
 //!
-//! # 为什么 `interactive = Some(false)`
+//! # 交互式语义
 //!
-//! 后台子代理的工具审批没有界面接收方。`None` 与 `Some(true)` 都会被运行时按交互式处理，
-//! 那是“有人在看”的错误前提：审批请求会等一个永远不会来的答复。显式声明非交互，让运行时
-//! 按“无应答方”处理（拒绝高风险操作），与设计里“后台无界面 = ask 绑定无应答方 → 拒绝”一致。
+//! 一次性的 CLI 运行没有可以实时答复的用户，这一事实属于进程的启动方式，由宿主发布为
+//! `LaunchContextService`，运行时写入每个实例的上下文与快照。本层提交运行时不再逐次声明，
+//! 后台与同步派发因此跟随同一进程的启动方式。
 //!
 //! # 起步失败与结算
 //!
@@ -292,14 +292,11 @@ pub(crate) async fn run_background(
 ) -> Result<SubmissionId, AgentCoordinationError> {
     runtime
         .api
-        .run_agent(RunAgentRequest {
+        .run_agent(RunAgentRequest::new(
             session_id,
-            prompt: Prompt::text(plan.input.task_prompt.clone()),
+            Prompt::text(plan.input.task_prompt.clone()),
             agent_options,
-            steer: None,
-            // 后台没有界面接收方：审批按无应答处理，而不是假装有人会答复。
-            interactive: Some(false),
-        })
+        ))
         .await
         .map(|receipt| receipt.submission_id)
         .map_err(crate::error::agent_error)

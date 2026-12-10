@@ -12,6 +12,15 @@ impl Factory {
     ) -> &'static core_contracts::plugin_descriptor::LogicalPluginDescriptor {
         crate::DESCRIPTOR
     }
+    /// Mount the process launch context on behalf of the host.
+    pub async fn activate_launch_context(
+        &self,
+        context: &Context,
+        mode: core_runtime_services::LaunchMode,
+    ) -> io::Result<Activation> {
+        self.activate(context, crate::LaunchContextPlugin, mode)
+            .await
+    }
     /// Reject accidental cross-L2 assembly. This is a wiring check, not an authorization credential.
     pub async fn activate<P: Plugin>(
         &self,
