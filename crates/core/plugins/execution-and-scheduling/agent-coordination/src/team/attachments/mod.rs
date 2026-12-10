@@ -6,9 +6,9 @@
 //!
 //! | 附件 | 注入面 | 时机 | 进转录 |
 //! |---|---|---|---|
-//! | [`AttachmentType::TeamContext`] | 静态段（[`team_context`]） | 每次请求求值 | 否 |
-//! | [`AttachmentType::TeammateMailbox`] | `context/attachments` 瀑布（[`mailbox`]） | `TurnStart` | 是 |
-//! | [`AttachmentType::TeammateHeartbeatStatus`] | `context/attachments` 瀑布（[`heartbeat`]） | `ContextAssembly` | 是 |
+//! | [`AttachmentType::TeamContext`] | 静态段（`team_context`） | 每次请求求值 | 否 |
+//! | [`AttachmentType::TeammateMailbox`] | `context/attachments` 瀑布（`mailbox`） | `TurnStart` | 是 |
+//! | [`AttachmentType::TeammateHeartbeatStatus`] | `context/attachments` 瀑布（`heartbeat`） | `ContextAssembly` | 是 |
 //!
 //! 静态段按 `AttachmentContext.session_id` 同步查缓存，因此不落转录、也不需要序列化；两个动态
 //! Mapper 的产物会写进会话转录，所以三个类型都必须有序列化服务（见 [`register`]）。
@@ -29,14 +29,14 @@
 //!
 //! [`register_mappers`] 把两个全局 Mapper 挂到本次代次的 `context/attachments` waterfall 上：
 //!
-//! - 邮箱（[`mailbox`]）：`TurnStart` 时按会话反查团队身份，读该收件人的未读消息；有内容才追加
+//! - 邮箱（`mailbox`）：`TurnStart` 时按会话反查团队身份，读该收件人的未读消息；有内容才追加
 //!   一个 [`TeammateMailboxAttachment`]；
-//! - 存活状态（[`heartbeat`]）：`ContextAssembly` 时按会话反查团队，调
-//!   [`AgentTeam::check_heartbeat`](agent_coordination_contracts::team::AgentTeam::check_heartbeat)；
+//! - 存活状态（`heartbeat`）：`ContextAssembly` 时按会话反查团队，调
+//!   [`AgentTeam::check_heartbeat`]；
 //!   团队不存在（或会话没有团队身份）时静默跳过。
 //!
 //! 两个 Mapper 都是"累加式"的：只往 `payload.attachments` 追加，不改写别人的附件。邮箱 Mapper
-//! 在追加之后推进游标（"注入即已读"，见 [`mailbox`] 的模块文档），存活状态 Mapper 不写任何状态。
+//! 在追加之后推进游标（"注入即已读"，见 `mailbox` 的模块文档），存活状态 Mapper 不写任何状态。
 //! 收集失败只记 WARN，不把整轮请求判成失败——附件是尽力而为的输入。
 //!
 //! 服务缺席（附件服务是可选依赖）时整块跳过：静态段、Mapper 与序列化器都不登记，由装配记一条

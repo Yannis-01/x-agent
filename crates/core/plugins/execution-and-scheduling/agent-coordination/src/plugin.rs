@@ -123,7 +123,7 @@ impl Plugin for AgentCoordinationPlugin {
     /// 会话权限模式（成员模式切换与查询）、审批（高危操作）、特性开关（团队开关）、任务注册表
     /// （后台任务的登记与结算）、选模服务（定义里的角色别名解析）。可选服务缺席时对应能力降级
     /// 或关闭，不阻塞装配：选模服务缺席时只有声明了角色别名的派发被拒绝
-    /// （[`agent_coordination_contracts::AgentCoordinationError::UnsupportedModelAlias`]）。
+    /// （[`agent_coordination_contracts::AgentCoordinationError::ModelAliasUnresolved`]）。
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         InjectSpec::none()
             .require::<ToolRuntimeService>()

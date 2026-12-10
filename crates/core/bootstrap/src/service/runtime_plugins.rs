@@ -206,7 +206,6 @@ pub(super) async fn mount(
         )
         .await?;
     state.bind_task_jobs(task_jobs.clone());
-    state.bind_task_context(runtime.context());
     let (assembly, subprocess_host) = tools::mount(
         runtime,
         state.tool_runtime.as_ref().expect("tool runtime"),
