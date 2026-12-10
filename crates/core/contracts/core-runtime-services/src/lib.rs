@@ -14,5 +14,6 @@ pub mod llm;
 
 pub mod maintenance;
 pub use maintenance::*;
+pub mod server_lifecycle;
 
 pub mod worker_host;

@@ -55,12 +55,6 @@ impl Plugin for FixturePlugin {
                     }
                 }
             )?;
-            http.register(
-                &ctx,
-                Method::POST,
-                &format!("/api/{version}/instance/dispose"),
-                || async { Json(true) },
-            )?;
             let event = json!({
                 "id": version,
                 "type": "sdk.message",

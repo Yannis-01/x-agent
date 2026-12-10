@@ -2,6 +2,7 @@
 mod api;
 mod descriptor;
 mod event;
+mod instance_dispose;
 mod plugin;
 
 pub use api::MAX_PROMPT_BYTES;

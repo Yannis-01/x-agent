@@ -101,6 +101,8 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
 
         // 会话状态通知与 HTTP 路由分开维护：见 `event` 模块。
         crate::event::mount(&ctx)?;
+        // 实例处置的会话侧订阅者：列出目标会话并中止活动 Run，见 `instance_dispose` 模块。
+        crate::instance_dispose::mount(&ctx)?;
         Ok(())
     }
 }
