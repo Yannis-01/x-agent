@@ -1688,6 +1688,7 @@ dependencies = [
  "sha2 0.10.9",
  "sqlx-core",
  "sqlx-sqlite",
+ "subprocess-contracts",
  "tempfile",
  "thiserror",
  "tiktoken-rs",

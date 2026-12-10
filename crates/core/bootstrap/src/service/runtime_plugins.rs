@@ -659,10 +659,12 @@ pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> 
 }
 
 /// 挂载状态栏插件：它注册 `POST /api/v2/session/{session_id}/statusline`，简报里的权限模式与
-/// 上下文用量取自权限插件与计量服务。
+/// 上下文用量取自权限插件与计量服务；用户设置里配置了 `statusLine` 时，经子进程执行器执行
+/// 状态栏命令并返回它的标准输出。
 ///
-/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务
-/// 与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的最早位置。
+/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务、
+/// 子进程执行器与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的
+/// 最早位置。
 /// 插件不发布服务，HTTP 服务缺席时没有任何效果，因此要求它进入 active 状态。
 pub(super) async fn mount_session_statusline(runtime: &mut BuiltinRuntime) -> io::Result<()> {
     let state = runtime

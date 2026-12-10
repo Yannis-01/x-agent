@@ -192,3 +192,6 @@
 
 [ "dependencies"."model-providers-contracts" ]
 "workspace" = true
+
+[ "dependencies"."subprocess-contracts" ]
+"workspace" = true
