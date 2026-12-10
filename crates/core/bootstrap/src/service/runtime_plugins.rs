@@ -40,6 +40,8 @@ use codeagent_plugin_session_management::codeagent::transcript_jsonl::JsonlStore
 use codeagent_plugin_session_management::plugin::codeagent::compact::CompactPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::compact_llm::CompactLlmPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_prepare::CompactPreparePlugin;
+use codeagent_plugin_session_management::plugin::codeagent::compact_reactive::CompactReactivePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context::ContextPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_attachments::ContextAttachmentsPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::context_btw::ContextBtwPlugin;
@@ -90,7 +92,8 @@ use context_management_contracts::session::service::{
     SessionMetaTagService, SessionMetaTitleService, SessionRevertService, SessionService,
 };
 use context_management_contracts::session_management::service::compact::{
-    CompactAutoService, CompactLlmService, CompactService,
+    CompactAutoService, CompactLlmService, CompactPrepareService, CompactReactiveService,
+    CompactService,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use cordis_rs::{FiberState, Service};
@@ -598,6 +601,14 @@ pub(super) async fn mount_context(
             CompactAutoPlugin,
             codeagent_plugin_session_management::codeagent::compact_auto::AutoCompactConfig::default(),
         )
+        .await?;
+    // 响应式压缩与预备摘要只以 compact 服务为必需依赖；会话、计量与模型运行时是可选依赖，
+    // 在各自晚于这里发布后由框架重启这两个插件。
+    runtime
+        .mount_service::<_, CompactReactiveService>(CompactReactivePlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, CompactPrepareService>(CompactPreparePlugin, ())
         .await?;
     Ok(())
 }
