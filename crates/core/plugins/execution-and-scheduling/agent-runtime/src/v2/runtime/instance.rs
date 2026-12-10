@@ -527,6 +527,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// - 实例没有故障，且生命周期仍在进行中。
     /// - 本次 Run 得到了 Loop 的报告。Loop 创建失败或 worker 出错时没有可交给插件的结果。
     /// - 排队与插队两条队列都是空的。有排队输入时排队输入优先，不续推。
+    /// - Agent 处于可以结束 Loop 的状态（运行中、中止中或关闭中）。Agent 不在这些状态时不询问续推，
+    ///   由原有的结算路径收尾：例如权限请求还没有回复时 Agent 在等待用户回复，这时询问插件是否
+    ///   续推并不合适，占位也会改变用户回复时所要求的等待状态。Loop 可能在这种等待期间返回，
+    ///   例如审批超时后被拒绝。被用户中断的 Run 仍然要询问：Agent 此时处于中止中，询问里的
+    ///   中止标记是插件得知用户按了中断的途径。
     ///
     /// 调用方必须持有状态锁，并且刚结束的 Run 仍在活动槽位里。成立时把它留在槽位里、
     /// 阶段改为 [`RunStage::Continuing`]（占位），并经状态机结束它的 Loop；不成立时不改动任何状态，
@@ -538,8 +543,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ) -> Option<(ContinuationLease, events::TransitionOutcome)> {
         let report = executed?;
         let active_run = state.active_run.as_ref()?;
+        // 与状态机允许提交 Loop Finish 的 Agent 状态一致：占位开始时要经状态机结束 Loop。
+        let can_finish_loop = matches!(
+            state.agent_state.agent_status,
+            AgentStatus::Running | AgentStatus::Aborting | AgentStatus::Disposing
+        );
         if state.fault.is_some()
             || state.lifecycle != InstanceLifecycle::Active
+            || !can_finish_loop
             || !state.followup.is_empty()
             || state.steer.len() != 0
             || !self.has_continuation_listener()
