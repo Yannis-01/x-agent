@@ -1484,7 +1484,7 @@ fn position(events: &[(String, CallEvent)], id: &str, event: CallEvent) -> usize
 /// # Brief
 /// 1. 模型返回一个独占调用；它开始执行后中止运行，并且一直不放行它。这个调用不响应
 ///    取消令牌，工具运行时自己不会按取消结算它。
-/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为已取消，工具
+/// 2. 确认循环没有等待这个调用：运行在 1 秒内以已中断结束，这个调用记为结果未知，工具
 ///    运行里它没有结束。
 #[tokio::test]
 async fn sdv_abort_does_not_wait_for_a_running_call() {
@@ -1506,8 +1506,8 @@ async fn sdv_abort_does_not_wait_for_a_running_call() {
     assert_eq!(report.outcome, LoopOutcome::Interrupted);
     assert_eq!(
         results.turns()[0],
-        [ToolResult::Cancelled],
-        "the abandoned call is answered as cancelled"
+        [ToolResult::OutcomeUnknown],
+        "the abandoned call has an unknown outcome"
     );
     // 循环放弃了等待：替身没有返回，所以没有记录“已结束”。
     assert_eq!(

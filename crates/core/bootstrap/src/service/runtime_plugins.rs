@@ -18,7 +18,7 @@ use codeagent_plugin_agent_runtime::v1::application::{AppPlugin, AppService};
 use codeagent_plugin_agent_runtime::v1::recovery::{RecoveryPlugin, RecoveryService};
 use codeagent_plugin_command_management::{CommandConfig, CommandPlugin};
 use codeagent_plugin_configuration_and_feature_flags::{
-    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile,
+    FeatureFlagsPlugin, ProfilePlugin, ProfileService, PublishedProfile, ToolIsolationMode,
     feature_flags::config_from_process,
 };
 use codeagent_plugin_extension_context::ExtensionContextPlugin;
@@ -172,6 +172,30 @@ async fn retire_skill_command(
     Ok(())
 }
 
+/// 由启动 Profile 的 sandbox 节构造 hypershell provider 配置。
+/// None = 未使能（off，或 preferred 未提供 binary）：走本地 provider。
+/// trusted 层已校验：required 必有绝对 binary；数值在界内。
+fn hypershell_binding(
+    profile: &codeagent_plugin_configuration_and_feature_flags::Profile,
+    cwd: &Path,
+) -> Option<codeagent_plugin_hypershell::HypershellConfig> {
+    let sandbox = &profile.sandbox;
+    if sandbox.tool_isolation == ToolIsolationMode::Off {
+        return None;
+    }
+    let binary = sandbox.binary.clone()?;
+    Some(codeagent_plugin_hypershell::HypershellConfig {
+        binary,
+        profile: sandbox.policy_profile.clone(),
+        policy_source: None,
+        workspace: cwd.to_path_buf(),
+        poll_timeout_ms: u64::from(sandbox.poll_timeout_ms),
+        max_in_flight: std::num::NonZeroUsize::new(sandbox.max_in_flight as usize)
+            .expect("validated by the profile layer"),
+        shutdown_grace: Duration::from_secs(sandbox.shutdown_grace_seconds),
+    })
+}
+
 pub(super) async fn mount(
     runtime: &mut BuiltinRuntime,
     state: &mut ServerState,
@@ -184,6 +208,11 @@ pub(super) async fn mount(
         .as_ref()
         .and_then(|p| p.current().profile.fs.cwd.clone())
         .unwrap_or(std::env::current_dir()?);
+    // 沙箱使能判定：required/preferred 且 binary 已配置才走 hypershell provider；
+    // 未配置（preferred 无 binary）或 off 时维持本地 provider。
+    let hypershell = profile
+        .as_ref()
+        .and_then(|p| hypershell_binding(&p.current().profile, &tool_cwd));
     if let Some(profile) = profile {
         let snapshot = profile.current();
         runtime
@@ -217,6 +246,7 @@ pub(super) async fn mount(
         &tool_cwd,
         Some(task_jobs.registry().clone()),
         data_dir,
+        hypershell,
     )
     .await?;
     state.tool_assembly = Some(assembly);

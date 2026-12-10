@@ -13,7 +13,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock, MessageRevision, MessageRole};
 use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
 use futures_util::StreamExt;
 use loop_services::{
@@ -220,6 +220,65 @@ async fn tool_results_are_written_to_the_session_after_their_tool_calls() {
             "Assistant:text",
         ]
     );
+}
+
+fn expected_revision(value: &str) -> Option<MessageRevision> {
+    Some(MessageRevision {
+        revision_id: value.into(),
+    })
+}
+
+/// SDV for checked session appends
+///
+/// # Brief
+/// 1. 从修订 0 运行一次包含三个助手内容块的公开 Loop。
+/// 2. 核对每次追加都携带刚读取的修订，运行正常完成。
+#[tokio::test]
+async fn sdv_session_appends_use_expected_revisions() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        sessions.expected_revisions(),
+        [
+            expected_revision("0"),
+            expected_revision("1"),
+            expected_revision("2"),
+            expected_revision("3")
+        ]
+    );
+}
+
+/// SDV for stale session append rejection
+///
+/// # Brief
+/// 1. 安排会话读取返回修订 0 后，外部写入把实际修订推进为 1。
+/// 2. 核对条件追加被拒绝、运行失败，且没有退化为无条件写入。
+#[tokio::test]
+async fn sdv_stale_revision_fails_closed() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    sessions.race_next_read();
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+    assert_eq!(sessions.expected_revisions(), [expected_revision("0")]);
+    assert!(sessions.appended().is_empty());
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].phase, ErrorPhase::LoopStart);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
 }
 
 /// 模型回复的用量只挂在这条回复的最后一个内容块上。
@@ -583,12 +642,19 @@ async fn a_completed_tool_exchange_survives_context_assembly() {
         )),
         "有结果配对的工具调用应当保留"
     );
+    assert_eq!(
+        requests[0]
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            .count(),
+        1,
+        "完整交换不得再补未知结果"
+    );
 }
 
-/// 历史里只有工具调用、没有结果时，装配上下文会把它删掉；
-/// 工具结果写入会话正是为了让这种情况不再出现。
+/// 历史里只有工具调用、没有结果时，装配上下文保留调用并补显式的未知结果。
 #[tokio::test]
-async fn an_unanswered_tool_call_is_dropped_from_context_assembly() {
+async fn sdv_an_unanswered_tool_call_is_closed_as_outcome_unknown() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let model = TestModel(move |_| {
@@ -620,13 +686,20 @@ async fn an_unanswered_tool_call_is_dropped_from_context_assembly() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let requests = requests.lock().unwrap();
-    assert!(
-        requests[0].iter().all(|block| !matches!(
-            block,
-            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
-        )),
-        "没有结果的工具调用会被删除"
-    );
+    assert_eq!(requests[0].len(), 2);
+    assert!(matches!(
+        &requests[0][0],
+        ContentBlock::ToolUse { id, .. } if id == "old"
+    ));
+    assert!(matches!(
+        &requests[0][1],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content: Some(MessageContent::Text(text)),
+            is_error: Some(true),
+            ..
+        } if tool_use_id == "old" && text == "tool outcome unknown"
+    ));
 }
 
 /// 取请求里所有带内容块的消息中的各个块。

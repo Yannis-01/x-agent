@@ -145,7 +145,7 @@ pub(super) fn session_service(
     }
 }
 
-/// 向会话追加一条消息，不校验修订；失败时返回错误描述。
+/// 向会话追加一条消息：先读取当前修订，再以它为预期修订条件写入；失败时返回错误描述。
 pub(super) async fn append_message(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
@@ -153,12 +153,20 @@ pub(super) async fn append_message(
 ) -> Result<(), String> {
     sessions
         .call_async(|sessions, _| async move {
-            sessions.api.append_message(session_id, message, None).await
+            let revision = sessions
+                .api
+                .get_session_messages(session_id, None)
+                .map_err(|error| format!("{error:?}"))?
+                .revision;
+            sessions
+                .api
+                .append_message(session_id, message, Some(revision))
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
         })
         .await
         .map_err(|error| error.to_string())?
-        .map(|_| ())
-        .map_err(|error| format!("{error:?}"))
 }
 
 /// 模型回复里一个已完成的内容块对应的助手消息，一个内容块一条消息。
