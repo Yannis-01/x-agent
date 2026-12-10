@@ -21,6 +21,8 @@ pub(super) enum RunStage {
     Pending,
     Running,
     Finishing,
+    /// 终态已交付，正在询问插件是否续推；槽位保持占用。
+    Continuing,
 }
 /// 实例生命周期；关闭与处置优先于故障和运行态。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -36,6 +38,10 @@ pub(super) struct ActiveRun<H> {
     pub stage: RunStage,
     pub cancellation_token: CancellationToken,
     pub pending_prompt: Option<Prompt>,
+    /// 本 Run 输入的来源：用户提交，还是插件生成；随输入受理时确定，原样交给 Loop。
+    pub origin: InputOrigin,
+    /// 本 Run 的限额；未设置的项不施加对应上限。
+    pub limits: LoopLimits,
     pub principal: Option<core_runtime_services::http_server::RequestPrincipal>,
     /// 本 Run 的输入由 Runtime 自己产生（任务通知）。写入会话时放进 `Message.is_mute`：
     /// 消息照常落盘，但会话服务不广播它的消息事件；用户输入为 `false`。
@@ -314,25 +320,26 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     pub(super) fn current_admission_error(&self) -> Option<AgentError> {
         self.state.lock().unwrap().ensure_accepting().err()
     }
-    /// 受理一条用户输入。
+    /// 受理一条用户输入；`limits` 是调用方为这次 Run 声明的限额，未声明时各项不设上限。
     pub fn accept_input(
         &self,
         prompt: Prompt,
         kind: QueueKind,
+        limits: LoopLimits,
     ) -> Result<RunAgentReceipt, AgentError> {
-        self.accept(prompt, kind, false)
+        self.accept(prompt, kind, false, limits)
     }
 
     /// 受理一条由 Runtime 自己产生的输入（任务通知）。
     ///
     /// 与用户输入走同一条受理路径与同一组队列，只是写入会话时放进 `Message.is_mute`：模型的
-    /// 下一轮请求会看到这段文本，客户端则按旁路消息处理。
+    /// 下一轮请求会看到这段文本，客户端则按旁路消息处理。通知不是调用方发起的 Run，限额取默认值。
     pub fn accept_muted_input(
         &self,
         prompt: Prompt,
         kind: QueueKind,
     ) -> Result<RunAgentReceipt, AgentError> {
-        self.accept(prompt, kind, true)
+        self.accept(prompt, kind, true, LoopLimits::default())
     }
 
     /// 原子分配提交标识，并按调度语义预留活动位置或加入对应队列。
@@ -344,6 +351,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         prompt: Prompt,
         kind: QueueKind,
         is_mute: bool,
+        limits: LoopLimits,
     ) -> Result<RunAgentReceipt, AgentError> {
         let mut state = self.state.lock().unwrap();
         state.ensure_accepting()?;
@@ -384,6 +392,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             prompt,
             principal,
             queued_at_ms: now_ms(),
+            // 经 run_agent 提交的输入和 Runtime 自己产生的任务通知都按用户来源受理；
+            // 只有续推产生的输入是系统来源。
+            origin: InputOrigin::User,
+            limits,
         };
         let idle = state.active_run.is_none();
         let disposition = if idle {
@@ -464,6 +476,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             stage: RunStage::Pending,
             cancellation_token: CancellationToken::new(),
             pending_prompt: Some(input.prompt),
+            origin: input.origin,
+            limits: input.limits,
             principal: input.principal,
             is_mute: input.is_mute,
             loop_handle: None,
@@ -645,7 +659,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                         None
                     }
                     RunStage::Running => run.interrupt(),
-                    RunStage::Finishing => None,
+                    // 占位阶段还没有入口（续推询问接入后才会进入），暂与收尾阶段同样处理。
+                    RunStage::Finishing | RunStage::Continuing => None,
                 };
                 (AbortDisposition::Accepted, loop_handle)
             }

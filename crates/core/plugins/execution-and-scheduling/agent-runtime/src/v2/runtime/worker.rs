@@ -55,9 +55,9 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                         .expect("single worker owns each prompt"),
                     cancellation: active_run.cancellation_token.clone(),
                     agent_context,
-                    // 来源和限额由后续接入填真实值；这里先按"用户提交、不设上限"构造。
-                    origin: InputOrigin::User,
-                    limits: LoopLimits::default(),
+                    // 来源和限额随输入受理时确定，由活动 Run 交给 Loop。
+                    origin: active_run.origin.clone(),
+                    limits: active_run.limits.clone(),
                 };
                 (input, active_run.principal.clone())
             };

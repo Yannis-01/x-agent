@@ -11,7 +11,9 @@ pub(in crate::v2) mod followup;
 /// 插队输入的队列、收集监听器与 `Steer` 附件序列化。
 pub(in crate::v2) mod steering;
 
-use agent_runtime_contracts::execution_and_scheduling::{Prompt, SubmissionId};
+use agent_runtime_contracts::execution_and_scheduling::{
+    InputOrigin, LoopLimits, Prompt, SubmissionId,
+};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// 输入被受理时的调度语义。
@@ -45,6 +47,10 @@ pub(in crate::v2) struct AcceptedInput {
     /// 写入会话时放进 `Message.is_mute`：消息照常落盘，但不广播消息事件。
     pub is_mute: bool,
     pub prompt: Prompt,
+    /// 本条输入的来源：用户提交，还是插件生成。
+    pub origin: InputOrigin,
+    /// 本条输入所在的 Run 的限额；随输入排队，出队时复制到活动 Run。
+    pub limits: LoopLimits,
     pub principal: Option<core_runtime_services::http_server::RequestPrincipal>,
     /// 受理时刻（Unix 毫秒）；排队事件的 `queuedAt` 用它，跨队列转移时保持不变。
     pub queued_at_ms: u64,
