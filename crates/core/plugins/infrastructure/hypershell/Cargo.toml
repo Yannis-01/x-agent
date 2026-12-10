@@ -1,0 +1,33 @@
+[package]
+name = "codeagent-plugin-hypershell"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[package.metadata.codeagent]
+domain = "infrastructure"
+plugin_id = "hypershell"
+logical_plugins = ["hypershell"]
+source_components = ["agent-tool-sandbox"]
+
+[dependencies]
+base64.version = "0.22"
+cordis-plugin-sdk.workspace = true
+core-contracts.workspace = true
+core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
+serde.version = "1"
+serde.features = ["derive"]
+serde_json.version = "1"
+subprocess-contracts.workspace = true
+thiserror.version = "2"
+tokio.version = "1"
+tokio.features = ["io-util", "macros", "process", "rt", "sync", "time"]
+
+[dev-dependencies]
+tempfile.version = "3"
+codeagent-plugin-tool-runtime.path = "../../tools-and-extensions/tool-runtime"
+codeagent-plugin-tool-shell.path = "../../tools-and-extensions/tool-shell"
+codeagent-plugin-observability-service.path = "../../observability/observability-service"
+observability-service-contracts.workspace = true
+shell-contracts.workspace = true
+tool-execution-contracts.workspace = true

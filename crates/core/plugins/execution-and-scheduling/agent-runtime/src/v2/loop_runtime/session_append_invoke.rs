@@ -145,7 +145,7 @@ pub(super) fn session_service(
     }
 }
 
-/// 向会话追加一条消息，不校验修订；失败时返回错误描述。
+/// 向会话追加一条消息：先读取当前修订，再以它为预期修订条件写入；失败时返回错误描述。
 pub(super) async fn append_message(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
@@ -153,12 +153,20 @@ pub(super) async fn append_message(
 ) -> Result<(), String> {
     sessions
         .call_async(|sessions, _| async move {
-            sessions.api.append_message(session_id, message, None).await
+            let revision = sessions
+                .api
+                .get_session_messages(session_id, None)
+                .map_err(|error| format!("{error:?}"))?
+                .revision;
+            sessions
+                .api
+                .append_message(session_id, message, Some(revision))
+                .await
+                .map(|_| ())
+                .map_err(|error| format!("{error:?}"))
         })
         .await
         .map_err(|error| error.to_string())?
-        .map(|_| ())
-        .map_err(|error| format!("{error:?}"))
 }
 
 /// 模型回复里一个已完成的内容块对应的助手消息，一个内容块一条消息。
@@ -275,7 +283,8 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
 /// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。
 ///
 /// 例外是模型回复块对应的助手消息：它们的 ID 由 Loop 指定（见 [`block_message`]），其余字段仍留空。
-fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
+/// 追加输入也使用这个构造函数。
+pub(super) fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
     Message {
         id: MessageId(String::new()),
         uuid: String::new(),
@@ -305,10 +314,12 @@ pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
 /// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
 ///
 /// 角色是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
-/// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
+/// `synthesized` 标明它不是用户输入的，`meta` 供导出和读取会话历史的一方识别。
 pub(super) fn interruption_message() -> Message {
     let mut message = user_message(INTERRUPTION_NOTICE);
     message.synthesized = true;
+    // 终止说明只给模型看：会话服务不发布它的消息事件，客户端不会实时收到它。
+    message.is_mute = true;
     message.meta.insert(
         "agentInterrupted".to_owned(),
         Value::String("user".to_owned()),

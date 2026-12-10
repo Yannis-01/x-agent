@@ -84,10 +84,9 @@ where
         agent_instance.current_options()?;
         return Ok(InstanceAcquisition::Live(agent_instance.clone()));
     }
-    match registry.creating.get(session_id) {
+    if let Some(slot) = registry.creating.get(session_id) {
         // 同一会话的创建请求共享同一个 future；配置差异在实例建立后由准入阶段合并。
-        Some(slot) => return Ok(InstanceAcquisition::Join(slot.clone())),
-        None => {}
+        return Ok(InstanceAcquisition::Join(slot.clone()));
     }
     if registry.admitted() >= max_instances {
         return Err(AgentError::InstanceLimit);

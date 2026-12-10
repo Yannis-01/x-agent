@@ -16,6 +16,164 @@ fn now() -> i64 {
 }
 
 #[test]
+fn standard_envelope_is_stable_across_retry_restart_and_legacy_replay() {
+    let directory = TempDir::new().unwrap();
+    let options = JournalOptions::new(directory.path().into());
+    let journal = EventJournal::open(options.clone()).unwrap();
+    journal
+        .append(Some("/a".into()), "envelope".into(), now(), input("hello"))
+        .unwrap();
+    let record = journal
+        .read(&EventView::global(None), 0, 1)
+        .unwrap()
+        .records
+        .remove(0);
+    let event = record.public_event().unwrap();
+    assert_eq!(event.uuid.len(), 36);
+    assert_eq!(&event.uuid[14..15], "7");
+    assert_eq!(event.timestamp.len(), 24);
+    assert_eq!(event.properties, serde_json::json!({"text": "hello"}));
+    assert_eq!(event.session_id.as_deref(), Some("session-without-sql-row"));
+    assert_eq!(event.workspace.as_deref(), Some("/a"));
+    let retry = journal
+        .append(Some("/a".into()), "envelope".into(), now(), input("hello"))
+        .unwrap();
+    assert_eq!(retry.event.id, record.event.id);
+    assert_eq!(journal.position(), 1);
+    drop(journal);
+    let journal = EventJournal::open(options).unwrap();
+    let replayed = journal
+        .read(&EventView::global(None), 0, 1)
+        .unwrap()
+        .records
+        .remove(0);
+    assert_eq!(replayed.public_event().unwrap(), event);
+    let mut legacy_json = serde_json::to_value(replayed).unwrap();
+    legacy_json.as_object_mut().unwrap().remove("envelope");
+    let legacy: agent_event_journal::JournalRecord = serde_json::from_value(legacy_json).unwrap();
+    assert_eq!(
+        legacy.public_event().unwrap(),
+        legacy.public_event().unwrap()
+    );
+    assert_eq!(legacy.public_event().unwrap().properties, event.properties);
+}
+
+#[test]
+fn provided_envelope_preserves_metadata_and_rejects_internal_or_spoofed_workspace() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    let journal = EventJournal::temporary().unwrap();
+    let envelope = PublicEventEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+        "agent-runtime/loop.tool_call_completed",
+        "2026-12-08T02:08:00.407Z",
+        serde_json::json!({"tool": "read", "session_id": "s"}),
+    )
+    .with_visibility(EnvelopeVisibility::Public)
+    .with_source("agent-runtime")
+    .with_session_id("s")
+    .with_workspace("/a")
+    .with_tags(std::collections::BTreeMap::from([(
+        "channel".into(),
+        "primary".into(),
+    )]));
+    journal
+        .append(
+            Some("/a".into()),
+            "provided".into(),
+            now(),
+            EventAppendInput::from_envelope(envelope.clone()),
+        )
+        .unwrap();
+    let output = journal
+        .read(&EventView::global(None), 0, 1)
+        .unwrap()
+        .records[0]
+        .public_event()
+        .unwrap();
+    assert_eq!(output, envelope);
+    let mut invalid = envelope.clone();
+    invalid.visibility = EnvelopeVisibility::Internal;
+    assert!(
+        journal
+            .append(
+                Some("/a".into()),
+                "internal".into(),
+                now(),
+                EventAppendInput::from_envelope(invalid)
+            )
+            .is_err()
+    );
+    assert!(
+        journal
+            .append(
+                Some("/b".into()),
+                "spoof".into(),
+                now(),
+                EventAppendInput::from_envelope(envelope)
+            )
+            .is_err()
+    );
+    assert_eq!(journal.position(), 1);
+}
+
+#[test]
+fn large_properties_are_stored_once_and_restored_with_all_metadata() {
+    use core_contracts::sse_event::{EnvelopeVisibility, PublicEventEnvelope};
+    let directory = TempDir::new().unwrap();
+    let options = JournalOptions::new(directory.path().into());
+    let journal = EventJournal::open(options.clone()).unwrap();
+    let envelope = PublicEventEnvelope::new(
+        "0192f0a1-7c3b-7cc8-9d2e-5a4f1b0c8e21",
+        "agent-runtime/loop.tool_call_completed",
+        "2026-12-08T02:08:00.407Z",
+        serde_json::json!({"text": "x".repeat(1_050_000)}),
+    )
+    .with_visibility(EnvelopeVisibility::Public)
+    .with_source("agent-runtime")
+    .with_session_id("s")
+    .with_workspace("/a")
+    .with_tags(std::collections::BTreeMap::from([(
+        "channel".into(),
+        "primary".into(),
+    )]));
+    journal
+        .append(
+            Some("/a".into()),
+            "large-envelope".into(),
+            now(),
+            EventAppendInput::from_envelope(envelope.clone()),
+        )
+        .unwrap();
+    let record = journal
+        .read(&EventView::global(None), 0, 1)
+        .unwrap()
+        .records
+        .remove(0);
+    let mut stored = serde_json::to_value(record).unwrap();
+    assert!(stored["envelope"].get("properties").is_none());
+    assert_eq!(stored["event"]["payload"], envelope.properties);
+    assert!(serde_json::to_vec(&stored).unwrap().len() < 1_060_000);
+    let restored: agent_event_journal::JournalRecord =
+        serde_json::from_value(stored.clone()).unwrap();
+    assert_eq!(restored.public_event().unwrap(), envelope);
+    stored["envelope"] = serde_json::to_value(&envelope).unwrap();
+    let earlier_format: agent_event_journal::JournalRecord =
+        serde_json::from_value(stored).unwrap();
+    assert_eq!(earlier_format.public_event().unwrap(), envelope);
+    drop(journal);
+    let reopened = EventJournal::open(options).unwrap();
+    assert_eq!(
+        reopened
+            .read(&EventView::global(None), 0, 1)
+            .unwrap()
+            .records[0]
+            .public_event()
+            .unwrap(),
+        envelope
+    );
+}
+
+#[test]
 fn accepted_delta_survives_restart_with_stable_identity_and_cursor() {
     let directory = TempDir::new().unwrap();
     let options = JournalOptions::new(directory.path().into());

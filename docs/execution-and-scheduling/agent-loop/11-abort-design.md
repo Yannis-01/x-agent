@@ -115,8 +115,8 @@ The tool call was cancelled by the user before it completed. Any partial effects
 | `synthesized` | 是 | 标明不是用户输入的 |
 | `kind` | 对话 | |
 | `is_persist` | 是 | 落盘，重启后下一轮请求仍能看到 |
-| `is_mute` | 否 | 客户端会收到这条消息 |
-| `meta` | `agentInterrupted`，值为 `user` | 供客户端和导出识别 |
+| `is_mute` | 是 | 会话服务不发布这条消息的事件，客户端不会实时收到 |
+| `meta` | `agentInterrupted`，值为 `user` | 供导出和读取会话历史的一方识别 |
 
 - 只要本次运行是被用户中止的，无论中止发生在哪个阶段，都写这一条。
 - 写入时机是轮次结算时（扩展的结算钩子返回之后），排在所有工具结果之后。之后如果有排队的新输入，它排在新输入之前。
@@ -181,7 +181,8 @@ The tool call was cancelled by the user before it completed. Any partial effects
 - 工具调用被丢弃后，tool-runtime 不会发出工具失败事件，因为终态由返回值携带，而返回值不会再产生。按本次检索，仓内没有生产代码监听这个事件。
 - 会话层的工具记录端口（`session-management` 的 `ToolRecordingStore`）区分未启动、已返回和结果未知。按本次检索，它目前没有生产调用方，本次不改。
 - 已发现并转交下游：`tool-ask-user` 等待用户回答时没有 Drop 处理，调用被丢弃后问题可能留在待答列表中。这属于该工具自己的清理，不在本次范围内。
-- 客户端会收到终止说明这条消息，如何展示由客户端决定，本次不改客户端。
+- 客户端不会实时收到终止说明这条消息。运行被中止仍然通过运行结束的事件通知客户端，其中带有“被中断”的结果。
+- 终止说明仍然写入会话并落盘。历史消息接口返回会话的完整消息列表，不区分静音的消息，所以客户端加载会话历史时仍然会看到它。
 
 ## 6. 验证
 

@@ -122,6 +122,7 @@ async fn first_scoped_event_is_confirmed_without_any_sqlite_session() {
             SseEventBusPlugin,
             SseEventBusConfig {
                 catalog: crate::service::public_events::catalog().unwrap(),
+                output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),

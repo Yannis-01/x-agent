@@ -4,20 +4,24 @@
 mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::events::LlmBlockReceivedEvent;
-use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LlmBlockReceivedEvent, LoopContinuationWaterfall,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopContinuationInput, LoopFactory, LoopHandle,
+};
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageRole};
-use cordis_plugin_sdk::{InjectSpec, Listener, PluginRunContext, Runtime};
+use context_management_contracts::session::{Message, MessageBlock, MessageRevision, MessageRole};
+use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, Runtime};
 use futures_util::StreamExt;
 use loop_services::{
     RecordingSessions, TestContext, TestModel, final_answer_model, loop_context, prepared,
     publish_context, publish_model, publish_sessions, reply, tool_block,
 };
 use model_access_contracts::inference::{
-    AdapterMessage, Chunk, ContentBlock, LlmRuntimeApi, MessageContent, Role,
+    AdapterCall, AdapterMessage, Chunk, ContentBlock, LlmRuntimeApi, MessageContent, Role,
 };
 use model_access_contracts::services::LlmRuntimeService;
 use std::sync::{
@@ -30,7 +34,7 @@ const MODEL_MESSAGE_ID: &str = "3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b";
 
 /// 模型流的响应开始标记：带模型调用分配的消息标识，`attempt` 是这次尝试的标识。
 fn start(message_id: &str, attempt: u32) -> Chunk {
-    Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+    Chunk::Start(model_access_contracts::inference::BlockHeader {
         attempt_id: attempt,
         message_id: Some(message_id.into()),
         model_request_id: None,
@@ -216,6 +220,65 @@ async fn tool_results_are_written_to_the_session_after_their_tool_calls() {
             "Assistant:text",
         ]
     );
+}
+
+fn expected_revision(value: &str) -> Option<MessageRevision> {
+    Some(MessageRevision {
+        revision_id: value.into(),
+    })
+}
+
+/// SDV for checked session appends
+///
+/// # Brief
+/// 1. 从修订 0 运行一次包含三个助手内容块的公开 Loop。
+/// 2. 核对每次追加都携带刚读取的修订，运行正常完成。
+#[tokio::test]
+async fn sdv_session_appends_use_expected_revisions() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(
+        sessions.expected_revisions(),
+        [
+            expected_revision("0"),
+            expected_revision("1"),
+            expected_revision("2"),
+            expected_revision("3")
+        ]
+    );
+}
+
+/// SDV for stale session append rejection
+///
+/// # Brief
+/// 1. 安排会话读取返回修订 0 后，外部写入把实际修订推进为 1。
+/// 2. 核对条件追加被拒绝、运行失败，且没有退化为无条件写入。
+#[tokio::test]
+async fn sdv_stale_revision_fails_closed() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+    sessions.race_next_read();
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+    assert_eq!(sessions.expected_revisions(), [expected_revision("0")]);
+    assert!(sessions.appended().is_empty());
+    assert_eq!(report.errors.len(), 1);
+    assert_eq!(report.errors[0].phase, ErrorPhase::LoopStart);
+    assert_eq!(report.errors[0].reason, LoopErrorReason::HandlerFailed);
 }
 
 /// 模型回复的用量只挂在这条回复的最后一个内容块上。
@@ -579,12 +642,19 @@ async fn a_completed_tool_exchange_survives_context_assembly() {
         )),
         "有结果配对的工具调用应当保留"
     );
+    assert_eq!(
+        requests[0]
+            .iter()
+            .filter(|block| matches!(block, ContentBlock::ToolResult { .. }))
+            .count(),
+        1,
+        "完整交换不得再补未知结果"
+    );
 }
 
-/// 历史里只有工具调用、没有结果时，装配上下文会把它删掉；
-/// 工具结果写入会话正是为了让这种情况不再出现。
+/// 历史里只有工具调用、没有结果时，装配上下文保留调用并补显式的未知结果。
 #[tokio::test]
-async fn an_unanswered_tool_call_is_dropped_from_context_assembly() {
+async fn sdv_an_unanswered_tool_call_is_closed_as_outcome_unknown() {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let seen = requests.clone();
     let model = TestModel(move |_| {
@@ -616,13 +686,20 @@ async fn an_unanswered_tool_call_is_dropped_from_context_assembly() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     let requests = requests.lock().unwrap();
-    assert!(
-        requests[0].iter().all(|block| !matches!(
-            block,
-            ContentBlock::ToolUse { .. } | ContentBlock::ToolResult { .. }
-        )),
-        "没有结果的工具调用会被删除"
-    );
+    assert_eq!(requests[0].len(), 2);
+    assert!(matches!(
+        &requests[0][0],
+        ContentBlock::ToolUse { id, .. } if id == "old"
+    ));
+    assert!(matches!(
+        &requests[0][1],
+        ContentBlock::ToolResult {
+            tool_use_id,
+            content: Some(MessageContent::Text(text)),
+            is_error: Some(true),
+            ..
+        } if tool_use_id == "old" && text == "tool outcome unknown"
+    ));
 }
 
 /// 取请求里所有带内容块的消息中的各个块。
@@ -946,5 +1023,347 @@ async fn a_waterfall_listener_can_override_the_prompt() {
         ),
         "the session must keep the rewritten prompt, got {:?}",
         user_input.content
+    );
+}
+
+/// 装配宿主：上下文、模型和会话服务的替身；请求从会话已写入的消息装配。
+async fn loop_with_session_backed_context(
+    model: impl LlmRuntimeApi + 'static,
+) -> (PluginRunContext, RecordingSessions) {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = TestContext::default();
+    publish_context(&runtime, context.clone()).await;
+    publish_model(&runtime, model).await;
+    let sessions = publish_sessions(&runtime).await;
+    context.attach_sessions(&sessions);
+    let (plugin_ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<ContextService>()
+            .require::<LlmRuntimeService>()
+            .optional::<SessionService>(),
+    )
+    .await;
+    (plugin_ctx, sessions)
+}
+
+/// 登记一个监听器：第 1 轮要求继续并附带 `input`，之后的询问交给后续监听器。
+fn continue_once_with(plugin_ctx: &PluginRunContext, input: Option<&str>) {
+    let text = input.map(str::to_owned);
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            move |_, ask: LoopContinuationInput, next| {
+                let text = text.clone();
+                Box::pin(async move {
+                    if ask.turn_count == 1 {
+                        Ok(Continuation {
+                            is_continue: true,
+                            source: "reviewer".into(),
+                            reason: "go on".into(),
+                            input: text,
+                        })
+                    } else {
+                        next.run(ask).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
+}
+
+/// 一次模型请求里各条消息的正文；没有正文的消息不产生条目。
+fn request_texts(call: &AdapterCall) -> Vec<String> {
+    call.messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            MessageContent::Text(text) => Some(text.clone()),
+            MessageContent::Blocks(blocks) => Some(
+                blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        })
+        .collect()
+}
+
+/// 监听器要求继续并附带输入：追加输入作为一条静音的用户消息写入会话，第 2 轮的请求带着它。
+#[tokio::test]
+async fn a_continuation_input_is_written_as_a_muted_user_message_and_reaches_the_next_request() {
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(request_texts(&call));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(model).await;
+    continue_once_with(&plugin_ctx, Some("answer part two"));
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    let appended = sessions.appended();
+    let written = appended
+        .iter()
+        .find(|message| {
+            message.meta.get("agentContinuation") == Some(&serde_json::json!("reviewer"))
+        })
+        .expect("the continuation input is written to the session");
+    assert!(written.is_mute && written.synthesized);
+    assert!(matches!(written.role, MessageRole::User));
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the second request was made");
+    assert!(
+        second.iter().any(|text| text == "answer part two"),
+        "the second request carries the continuation input: {second:?}"
+    );
+}
+
+/// 追加输入只有空白时视为没有附带输入：不写入会话，但仍然进入下一轮。
+#[tokio::test]
+async fn a_blank_continuation_input_is_not_written() {
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(request_texts(&call));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(model).await;
+    continue_once_with(&plugin_ctx, Some("  \n "));
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    assert!(
+        sessions
+            .appended()
+            .iter()
+            .all(|message| !message.meta.contains_key("agentContinuation")),
+        "a blank continuation input is not written"
+    );
+    // 只检查会话里没有带标记的消息还不够：实现如果写入了空白文字但没有加标记，上面的断言仍然成立。
+    // 所以再核对第 2 轮的请求里没有这段空白文字。
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the second request was made");
+    assert!(
+        second.iter().all(|text| text != "  \n "),
+        "the second request does not carry a blank continuation input: {second:?}"
+    );
+}
+
+/// 模型请求出错后扩展要求继续并附带输入：追加输入进入重试那一轮的请求。
+#[tokio::test]
+async fn a_continuation_input_is_also_delivered_after_a_failed_turn() {
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel({
+        let failed = Arc::new(AtomicBool::new(true));
+        move |_| {
+            let (failed, seen) = (failed.clone(), seen.clone());
+            let first = failed.swap(false, Ordering::SeqCst);
+            Ok(prepared(move |call| {
+                seen.lock().unwrap().push(request_texts(&call));
+                if first {
+                    let error =
+                        core_contracts::ModelFailure::from(core_contracts::ErrorCategory::Internal)
+                            .with_usage(Some(
+                                model_access_contracts::inference::ModelUsage::default(),
+                            ));
+                    futures_util::stream::iter([Chunk::Finish(Err(error.into()))]).boxed()
+                } else {
+                    futures_util::stream::iter(text_chunks()).boxed()
+                }
+            }))
+        }
+    });
+    let (plugin_ctx, _sessions) = loop_with_session_backed_context(model).await;
+    continue_once_with(&plugin_ctx, Some("try again, the file exists now"));
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    // 第 1 轮必须确实出错了，否则这个测试与“正常结束后继续”的测试没有区别。
+    assert!(!report.turns[0].succeeded, "the first turn failed");
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the retry request was made");
+    assert!(
+        second
+            .iter()
+            .any(|text| text == "try again, the file exists now"),
+        "the retry request carries the continuation input: {second:?}"
+    );
+}
+
+/// 追加输入写入会话失败：记一条续推阶段的错误，运行以失败结束，不进入下一轮。
+#[tokio::test]
+async fn a_continuation_input_that_cannot_be_written_fails_the_run() {
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(reasoning_and_text_model()).await;
+    continue_once_with(&plugin_ctx, Some("answer part two"));
+    // 用户输入、思考块、两个正文块各写一条；第 5 条是追加输入，让它写入失败。
+    sessions.refuse_appends_after(4);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+    assert_eq!(report.turns.len(), 1, "no second turn is opened");
+    // 写入失败之前已经写入会话的消息保持不变，这也说明被拒绝的是追加输入那一次写入。
+    let written: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        written,
+        [
+            "User:text",
+            "Assistant:thinking",
+            "Assistant:text",
+            "Assistant:text"
+        ],
+        "the messages written before the failure are kept"
+    );
+    let continuation_errors: Vec<_> = report
+        .errors
+        .iter()
+        .filter(|error| error.phase == ErrorPhase::Continuation)
+        .collect();
+    assert_eq!(continuation_errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(
+        continuation_errors[0].reason,
+        LoopErrorReason::ContinuationFailed
+    );
+}
+
+/// 续推次数已用完：扩展要求继续并附带输入时按预算停止，追加输入不写入会话。
+#[tokio::test]
+async fn a_continuation_input_is_not_written_when_the_continuation_budget_is_used_up() {
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(reasoning_and_text_model()).await;
+    continue_once_with(&plugin_ctx, Some("answer part two"));
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .with_limits(LoopLimits {
+            max_continuations: Some(0),
+            ..Default::default()
+        })
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Stopped);
+    assert_eq!(report.stop_reason, Some(StopReason::MaxContinuations));
+    assert_eq!(report.turns.len(), 1);
+    // 追加输入之前写入了 4 条消息：用户输入、思考块、两个正文块。续推次数用完时不再写入任何消息。
+    assert_eq!(sessions.appended().len(), 4);
+}
+
+/// 监听器要求继续但没有附带输入：不写入会话，仍然进入下一轮。
+#[tokio::test]
+async fn a_continuation_without_input_is_not_written() {
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(reasoning_and_text_model()).await;
+    continue_once_with(&plugin_ctx, None);
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    // 没有附带输入时不写入消息：两轮各写入用户输入或模型回复，共 7 条（第 1 轮 4 条，第 2 轮 3 条）。
+    assert_eq!(sessions.appended().len(), 7);
+}
+
+/// 正常结束的轮次上续推 waterfall 自己出错：按不继续处理，运行完成，不写续推记录。
+#[tokio::test]
+async fn a_continuation_waterfall_error_after_a_final_answer_still_completes() {
+    let (plugin_ctx, _sessions) =
+        loop_with_session_backed_context(reasoning_and_text_model()).await;
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(|_, _, _| {
+            Box::pin(async { Err(CallbackError::new("continuation failed")) })
+        }))
+        .unwrap();
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 1);
+    assert!(
+        report.continuation_history.is_empty(),
+        "a failed waterfall forms no decision, so nothing is recorded"
+    );
+    let continuation_errors: Vec<_> = report
+        .errors
+        .iter()
+        .filter(|error| error.phase == ErrorPhase::Continuation)
+        .collect();
+    assert_eq!(continuation_errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(
+        continuation_errors[0].reason,
+        LoopErrorReason::ContinuationFailed
+    );
+}
+
+/// 没有会话服务时追加输入只留在本次运行内：第 2 轮的请求仍然带着这段文字。
+#[tokio::test]
+async fn a_continuation_input_without_a_session_service_stays_inside_the_run() {
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(request_texts(&call));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = loop_services::model_context(model).await;
+    continue_once_with(&plugin_ctx, Some("answer part two"));
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the second request was made");
+    // 追加输入是一条独立的用户消息，排在本次运行已经产生的消息之后：用户输入、第 1 轮的模型回复。
+    assert_eq!(
+        second.as_slice(),
+        ["save an artifact", "done", "answer part two"],
+        "the continuation input follows the messages of this run"
     );
 }

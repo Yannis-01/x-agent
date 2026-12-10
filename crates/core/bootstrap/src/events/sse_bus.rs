@@ -134,6 +134,8 @@ async fn open(
         heartbeat_interval: None,
         termination: termination(stop, edge, state, headers, global),
         admission: Some(admission),
+        // Server 的发送插件固定还原 2b528ca 第一父提交的格式；游标只选择读取起点。
+        cursor_frames: Some(false),
     };
     let response = if global {
         create_global_sse_stream(bus.as_ref().clone(), options).into_response()

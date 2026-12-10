@@ -61,7 +61,7 @@ async fn yields_visible_deltas_then_one_terminal_reply_with_usage() {
         .as_bytes(),
     );
     let mut output = chunks(Full::new(body), &[], test_context(), UsageMode::Strict);
-    let Some(ModelChunk::BlockStart(header)) = output.next().await else {
+    let Some(ModelChunk::Start(header)) = output.next().await else {
         panic!("expected one upstream message header");
     };
     assert_eq!(header.message_id.as_deref(), Some("chat-391"));
@@ -106,7 +106,7 @@ async fn releases_upstream_frames_before_completed_block_or_failed_finish() {
         let mut output = decode_frames(Box::pin(frames), &[], UsageMode::Strict, || Ok(()));
         assert!(matches!(
             output.next().await,
-            Some(ModelChunk::BlockStart(_))
+            Some(ModelChunk::Start(_))
         ));
         assert!(matches!(
             output.next().await,
@@ -150,7 +150,7 @@ async fn cancellation_after_header_discards_pending_text() {
     let mut output = chunks(body, &[], context, UsageMode::Strict);
     assert!(matches!(
         output.next().await,
-        Some(ModelChunk::BlockStart(_))
+        Some(ModelChunk::Start(_))
     ));
     cancellation.cancel();
     let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
@@ -166,7 +166,7 @@ async fn gateway_duplicate_terminal_usage_is_accounted_once() {
     let mut output = gateway_output(MATCHING_USAGE, UsageMode::GatewayFinal);
     assert!(matches!(
         output.next().await,
-        Some(ModelChunk::BlockStart(_))
+        Some(ModelChunk::Start(_))
     ));
     assert!(
         matches!(output.next().await, Some(ModelChunk::TextDelta { block_index: 0, text }) if text == "hello")
@@ -204,7 +204,7 @@ async fn duplicate_usage_remains_strict_and_gateway_rejects_conflicts() {
         let mut output = gateway_output(usage, mode);
         assert!(matches!(
             output.next().await,
-            Some(ModelChunk::BlockStart(_))
+            Some(ModelChunk::Start(_))
         ));
         assert!(matches!(
             output.next().await,
@@ -239,7 +239,7 @@ async fn completed_tool_block_reuses_the_validated_terminal_action() {
     );
     assert!(matches!(
         output.next().await,
-        Some(ModelChunk::BlockStart(_))
+        Some(ModelChunk::Start(_))
     ));
     let Some(ModelChunk::BlockCompleted {
         block_index: 0,
@@ -288,7 +288,7 @@ async fn unauthorized_or_interrupted_tool_has_no_completed_block() {
         let mut output = chunks(body, tools, test_context(), UsageMode::Strict);
         assert!(matches!(
             output.next().await,
-            Some(ModelChunk::BlockStart(_))
+            Some(ModelChunk::Start(_))
         ));
         let Some(ModelChunk::Finish(Err(failure))) = output.next().await else {
             panic!("expected failure without a complete block");

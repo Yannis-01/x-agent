@@ -367,7 +367,7 @@ impl Session {
             .collect();
         let entries = persisted
             .iter()
-            .map(|message| message_input(message, &entry.context.cwd))
+            .map(|message| message_input(message, entry.workspace_cwd()))
             .collect();
         Ok(WritePlan {
             entries,
@@ -394,7 +394,7 @@ impl Session {
             locate_range(&entry.log, &range).ok_or(ReplaceMessageError::InvalidRange(range))?;
         validate(&messages).map_err(ReplaceMessageError::InvalidMessage)?;
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
+        let cwd = entry.workspace_cwd().to_path_buf();
         self.complete(&mut messages, view, &now);
         let inline = inline_entries(&messages, &cwd);
         // 压缩的写入序列固定是 [compact 边界, 摘要]：带 CompactBoundary 的替换记为 `compact` op，
@@ -456,7 +456,7 @@ impl Session {
         };
         validate(&messages).map_err(InsertMessageError::InvalidMessage)?;
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
+        let cwd = entry.workspace_cwd().to_path_buf();
         self.complete(&mut messages, view, &now);
         let inline = inline_entries(&messages, &cwd);
         let entries = if inline.is_empty() {
@@ -496,7 +496,7 @@ impl Session {
         let (start, end) =
             locate_range(&entry.log, &range).ok_or(DeleteMessageError::InvalidRange(range))?;
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
+        let cwd = entry.workspace_cwd().to_path_buf();
         let entries = match persisted_bounds(view, start, end) {
             Some((from, to)) => {
                 vec![op_entry(
@@ -537,7 +537,7 @@ impl Session {
                 .ok_or(RewindMessageError::AnchorNotFound(message_id.clone()))?,
         };
         let (_, now) = self.now();
-        let cwd = entry.context.cwd.clone();
+        let cwd = entry.workspace_cwd().to_path_buf();
         let entries = match &message_id {
             None => vec![op_entry(json!({"kind": "rewind"}), &cwd, &now)],
             Some(_) => match next_persisted(view, keep) {

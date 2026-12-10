@@ -5,12 +5,12 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
 use context_management_contracts::session::SessionContext;
-use core_contracts::{SessionId, WorkspaceId};
+use core_contracts::SessionId;
 use tokio::sync::Mutex;
 
 use super::message_log::MessageLog;
@@ -29,9 +29,6 @@ pub(crate) struct SessionEntry {
     /// 权限模式：登记的运行期状态；当前查询路径从转录 init 读取，这里保留给后续适配器。
     #[allow(dead_code, reason = "登记的运行期状态，当前查询路径从转录 init 读取")]
     pub permission_mode: PermissionMode,
-    /// 工作区 ID：同 `permission_mode`，登记状态保留给后续适配器。
-    #[allow(dead_code, reason = "登记的运行期状态，当前查询路径从转录 init 读取")]
-    pub workspace_id: Option<WorkspaceId>,
     /// 是否禁用持久化：禁用后不写转录、会话不可恢复。
     pub disable_persistence: bool,
     /// init 条目的 uuid：首条消息编辑的回退边界锚在它上面。没有落盘 init（禁用持久化）或
@@ -41,6 +38,27 @@ pub(crate) struct SessionEntry {
     pub disposed: bool,
     /// 串行化该会话消息写入的异步锁。
     pub write_lock: Arc<Mutex<()>>,
+}
+
+impl SessionEntry {
+    /// 会话工作区的主工作目录；工作区只有 `id` 时回退到创建时的工作目录（此时它也是空路径）。
+    ///
+    /// 转录条目的 `cwd` 字段与会话查询响应的目录字段需要一个"当前工作目录"的路径表示，消息写入
+    /// 与查询都经这里取值。`TODO(workspace-table)`：工作区表落地后按 `id` 查表补全
+    /// `workspace.cwd`，回退分支随之删除。
+    pub(crate) fn workspace_cwd(&self) -> &Path {
+        workspace_cwd(&self.context)
+    }
+}
+
+/// 会话上下文的当前工作目录：取工作区的 `cwd`，工作区只有 `id` 时回退到创建时的工作目录
+/// （此时为空路径）。登记事件作用域等只拿到上下文、还没有条目的场合经这里取值。
+pub(super) fn workspace_cwd(context: &SessionContext) -> &Path {
+    context
+        .workspace
+        .cwd
+        .as_deref()
+        .unwrap_or(context.original_cwd.as_path())
 }
 
 /// 已登记会话的集合：会话 ID → 条目。
@@ -81,11 +99,19 @@ impl Registry {
         self.sessions.len()
     }
 
+    /// 各已登记会话的当前工作目录；工作区只有标识、没有目录的会话不参与。
     pub(super) fn live_directories(&self) -> Vec<PathBuf> {
         self.sessions
             .values()
             .filter(|entry| !entry.disposed)
-            .map(|entry| entry.context.cwd.clone())
+            .filter_map(|entry| {
+                entry
+                    .context
+                    .workspace
+                    .cwd
+                    .as_deref()
+                    .map(Path::to_path_buf)
+            })
             .collect()
     }
 }

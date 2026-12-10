@@ -176,7 +176,7 @@ async fn request_model(
             ));
         }
         match chunk {
-            Chunk::BlockStart(header) if attempt != Some(header.attempt_id) => {
+            Chunk::Start(header) if attempt != Some(header.attempt_id) => {
                 attempt = Some(header.attempt_id);
                 tools.clear();
                 usage = None;
@@ -237,7 +237,7 @@ async fn write_block(
 /// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。
 fn log_model_chunk(sequence: i32, chunk: &Chunk) {
     match chunk {
-        Chunk::BlockStart(header) => tracing::debug!(
+        Chunk::Start(header) => tracing::debug!(
             target: super::LOG_TARGET,
             sequence,
             chunk_type = "block_start",

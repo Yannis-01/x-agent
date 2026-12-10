@@ -131,7 +131,7 @@ impl LoopEngine {
                     content: MessageContent::Text(ctx.input.prompt.text.clone()),
                 });
             }
-            remove_incomplete_tools(&mut messages);
+            close_incomplete_tools(&mut messages);
             messages
         } else {
             ctx.request_messages.get_or_insert_with(|| {
@@ -153,7 +153,7 @@ impl LoopEngine {
                         content: MessageContent::Text(prompt.clone()),
                     });
                 }
-                remove_incomplete_tools(&mut messages);
+                close_incomplete_tools(&mut messages);
                 messages
             });
             ctx.request_messages
@@ -233,20 +233,22 @@ fn context_error(error: ViewError) -> (LoopErrorReason, String) {
     (LoopErrorReason::HandlerFailed, message.into())
 }
 
-/// Keep complete historical exchanges, when the transcript contains unfinished tool calls.
-fn remove_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
+/// Preserve unanswered calls and close them with adjacent, explicit unknown outcomes.
+fn close_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
     let mut complete = std::collections::HashSet::new();
+    let mut valid_results = std::collections::HashSet::new();
     let mut pending = Vec::new();
-    for message in messages.iter() {
+    for (message_index, message) in messages.iter().enumerate() {
         match &message.content {
             MessageContent::Blocks(blocks) => {
-                for block in blocks {
+                for (block_index, block) in blocks.iter().enumerate() {
                     match block {
                         ContentBlock::ToolUse { id, .. } => pending.push(id),
                         ContentBlock::ToolResult { tool_use_id, .. }
                             if pending.contains(&tool_use_id) =>
                         {
                             complete.insert(tool_use_id.clone());
+                            valid_results.insert((message_index, block_index));
                         }
                         _ => pending.clear(),
                     }
@@ -255,15 +257,50 @@ fn remove_incomplete_tools(messages: &mut Vec<AdapterMessage>) {
             MessageContent::Text(_) => pending.clear(),
         }
     }
-    messages.retain_mut(|message| match &mut message.content {
-        MessageContent::Blocks(blocks) => {
-            blocks.retain(|block| match block {
-                ContentBlock::ToolUse { id, .. } => complete.contains(id),
-                ContentBlock::ToolResult { tool_use_id, .. } => complete.contains(tool_use_id),
-                _ => true,
+    let mut synthesized = std::collections::HashSet::new();
+    let mut closed = Vec::new();
+    for (message_index, mut message) in std::mem::take(messages).into_iter().enumerate() {
+        let mut missing = Vec::new();
+        if let MessageContent::Blocks(blocks) = &mut message.content {
+            let mut block_index = 0;
+            blocks.retain(|block| {
+                let position = (message_index, block_index);
+                block_index += 1;
+                match block {
+                    ContentBlock::ToolUse { id, .. } => {
+                        if !complete.contains(id) && synthesized.insert(id.clone()) {
+                            missing.push(id.clone());
+                        }
+                        true
+                    }
+                    ContentBlock::ToolResult { .. } => valid_results.contains(&position),
+                    _ => true,
+                }
             });
-            !blocks.is_empty()
         }
-        MessageContent::Text(_) => true,
-    });
+        if matches!(&message.content, MessageContent::Blocks(blocks) if blocks.is_empty()) {
+            continue;
+        }
+        closed.push(message);
+        if !missing.is_empty() {
+            let mut results = Vec::new();
+            for tool_use_id in missing {
+                results.push(ContentBlock::ToolResult {
+                    tool_use_id,
+                    content: Some(MessageContent::Text("tool outcome unknown".into())),
+                    is_error: Some(true),
+                    cache_control: None,
+                });
+            }
+            closed.push(AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Blocks(results),
+            });
+        }
+    }
+    *messages = closed;
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/loop_runtime/context_assembly_invoke.rs"]
+mod tests;

@@ -241,7 +241,12 @@ where
                 })
                 .await
             {
-                Ok(Some(frame)) => Some((Ok(frame), Some((body, context)))),
+                Ok(Some(frame)) => {
+                    if waiting_for_content && body.first_content.is_none() {
+                        crate::observation::record_first_model_token();
+                    }
+                    Some((Ok(frame), Some((body, context))))
+                }
                 Ok(None) => None,
                 Err(failure) => Some((Err(failure), None)),
             }

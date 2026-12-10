@@ -292,7 +292,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     ///
     /// `first_index` 是这批调用里第一个调用的下标。已经准备好的调用逐个经
     /// [`Self::run_one`] 执行：运行被取消后，还没有开始的调用不再调用工具运行时，
-    /// 正在执行的调用不再等待，各记为已取消。
+    /// 正在执行的调用不再等待，记为结果未知；尚未开始的调用仍记为已取消。
     async fn run_prepared_in_order(
         &self,
         slots: &mut ResultSlots<ToolResult>,
@@ -328,7 +328,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     /// 执行一个调用，返回它的结果；本次运行被取消时不再等待它。
     ///
     /// 进入之前令牌已经取消时，不调用工具运行时，这个调用按“没有开始”记为已取消。
-    /// 执行期间令牌取消时，释放工具调用的 future 并记为已取消：工具体之后的收尾由
+    /// 执行期间令牌取消时，释放工具调用的 future 并记为结果未知：工具体之后的收尾由
     /// 工具运行时和工具自己负责，循环不等它。两个分支同时就绪时保留工具的真实结果，
     /// 所以先轮询工具调用，再等待取消。
     ///
@@ -345,7 +345,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
         tokio::select! {
             biased;
             result = &mut invoke => result,
-            () = self.ctx.cancelled() => (ToolResult::Cancelled, None),
+            () = self.ctx.cancelled() => (ToolResult::OutcomeUnknown, None),
         }
     }
 
@@ -353,7 +353,7 @@ impl<R: BatchRuntime> BatchRunner<'_, R> {
     ///
     /// 待执行的调用一起放行；已有结果的调用不需要执行。每个调用的结果带着它在批次里的
     /// 位置返回，全部返回之后才写进各自的槽位，等待期间不持有任何锁。运行被取消时
-    /// 每个还在执行的调用都按 [`Self::invoke_or_cancel`] 记为已取消，整批随即返回。
+    /// 每个还在执行的调用都按 [`Self::invoke_or_cancel`] 记为结果未知，整批随即返回。
     async fn run_parallel(
         &self,
         slots: &mut ResultSlots<ToolResult>,

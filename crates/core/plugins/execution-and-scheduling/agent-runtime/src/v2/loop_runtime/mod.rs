@@ -2,6 +2,7 @@
 
 mod context;
 mod context_assembly_invoke;
+mod continuation_input;
 mod decision;
 mod engine;
 mod extensions;
