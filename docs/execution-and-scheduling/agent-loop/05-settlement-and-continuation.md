@@ -79,7 +79,7 @@ struct FinalizeError {
 
 ## 10. Turn 续推机制
 
-Turn End 后，LoopEngine 调用一次 `ContinuationWaterfall`。Waterfall 按注册顺序检查模块，首个返回 `is_continue = true` 的模块结束 Waterfall。Waterfall 的返回值直接决定是否进入下一 Turn，`continue_reason` 和 `source` 当前只写日志。
+Turn End 后，本轮出错或模型没有工具调用时，LoopEngine 调用一次 `ContinuationWaterfall`；本轮没有出错且有工具调用时，不调用它，直接进入下一 Turn。Waterfall 按注册顺序检查模块，首个返回 `is_continue = true` 的模块结束 Waterfall。Waterfall 的返回值直接决定是否进入下一 Turn，`continue_reason` 和 `source` 当前只写日志。
 
 ~~~text
 Turn End Event
@@ -90,13 +90,15 @@ Turn Finalize
     ↓
 归档 TurnReport
     ↓
-Continuation Waterfall
+本轮出错，或模型没有工具调用？
+    ↓ 是
+    Continuation Waterfall
     ├── 模块 A 返回 is_continue = false，检查下一个模块
     └── 模块 B 返回 is_continue = true，结束 Waterfall
     ↓
-ContinuationResult
+    ContinuationResult
     ↓
-LoopEngine 检查 Abort、硬停止和运行限制
+LoopEngine 检查续推次数、Abort、硬停止和运行限制
     ├── is_continue = true → 下一 Turn
     └── is_continue = false → Loop End
 ~~~
@@ -160,7 +162,7 @@ async fn run_continuation_waterfall(
 }
 ~~~
 
-任一已��用模块返回错误时，当前 Loop 默认进入失败收尾。错误发生前已经写入 `LoopContext` 的修改不会由 Waterfall 自动回滚，LoopEngine 会将该错误记录到 `LoopErrorState`，并禁止本轮续推。需要保证原子性的模块应先在本地构造结果，确认成功后再写入 `LoopContext`。Waterfall 本身不直接改变 Loop 生命周期状态，状态迁移仍由 LoopEngine 根据结果执行。上下文压缩模块、模型错误恢复模块和工具结果模块都可以独立注册为 Waterfall 模块。
+任一已��用模块返回错误时，这次询问没有形成决定：LoopEngine 把该错误记录到 `LoopErrorState`，记一条续推阶段的错误，并按扩展不要求继续处理。错误发生前已经写入 `LoopContext` 的修改不会由 Waterfall 自动回滚。运行随后按本轮是否出错结束：本轮出错的以失败结束，本轮没有出错的以完成结束。需要保证原子性的模块应先在本地构造结果，确认成功后再写入 `LoopContext`。Waterfall 本身不直接改变 Loop 生命周期状态，状态迁移仍由 LoopEngine 根据结果执行。上下文压缩模块、模型错误恢复模块和工具结果模块都可以独立注册为 Waterfall 模块。
 
 ### 10.1.1 Waterfall 对 LoopContext 的修改边界
 
@@ -172,7 +174,7 @@ Waterfall 的串行修改规则如下：
 
 1. 模块 A 的修改在模块 A 返回后对模块 B 可见。
 2. 模块返回 `is_continue = true` 后立即短路，后续模块不会看到本次调用机会。
-3. 模块返回错误时，已经提交到 `LoopContext` 的修改保留，当前 Loop 进入失败收尾。
+3. 模块返回错误时，已经提交到 `LoopContext` 的修改保留，这次询问按扩展不要求继续处理。
 4. Waterfall 不负责决定生命周期状态，也不绕过 Abort、硬停止、Finalize 完整性和运行限制检查。
 
 ### 10.2 Turn End 后的续推判定

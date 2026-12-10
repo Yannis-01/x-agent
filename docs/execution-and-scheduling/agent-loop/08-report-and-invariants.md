@@ -74,7 +74,7 @@ Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_
 8. Finalize 使用独立结算协议。
 9. Model Request 失败也必须进入 Finalize。
 10. 上下文超限等业务原因由外部模块通过 Continuation Waterfall 返回 `ContinuationResult`。
-11. Continuation Waterfall 只在本轮出错或模型没有工具调用时调用，LoopEngine 根据扩展是否要求继续以及续推次数决定是否开启下一 Turn。
+11. Continuation Waterfall 只在本轮出错或模型没有工具调用时调用，LoopEngine 根据扩展是否要求继续以及续推次数决定是否开启下一 Turn；本轮没有出错且有工具调用时不调用它，直接开启下一 Turn。
 12. Steering 完全不属于 Loop。
 13. AgentInstance Follow-up 与 Loop Turn Continuation 分层处理。
 14. Abort 和硬停止优先于任何续推。

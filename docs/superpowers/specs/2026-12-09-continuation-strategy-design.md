@@ -230,7 +230,7 @@ pub struct Continuation {
 
 ## 6. 约束
 
-- 契约定义在独立仓库 `CodeAgentContracts`。这次的契约改动在契约仓的本地分支 `feat/continuation-input` 上提交，不推送。分支从契约仓远端最新的 `origin/master` 新建。本仓通过 `.cargo/config.toml` 里临时的 `[patch]` 指向本地契约检出；它比本仓锁定的契约提交新，多出的改动是向后兼容的可选字段。契约合入默认分支后，去掉补丁、刷新 `Cargo.lock` 并重新验证。
+- 契约定义在独立仓库 `CodeAgentContracts`。这次的契约改动在契约仓的本地分支 `feat/continuation-input` 上提交，不推送。分支从契约仓远端最新的 `origin/master` 新建，比本仓锁定的契约提交新。本仓通过 `.cargo/config.toml` 里临时的 `[patch]` 指向本地契约检出，所以补丁期间本仓编译的是契约仓这个提交上的全部内容，不只是新增的字段；两者之间其余的改动是向后兼容的新增。契约合入默认分支后，去掉补丁、刷新 `Cargo.lock` 并重新验证。
 - 本仓的改动在新分支上进行，分支从 `origin/master` 新建；本地的 `master` 不动。两个仓库的改动都先停在本地分支，不推送。
 - 修改 Loop 模块需要同步修改 `docs/execution-and-scheduling/agent-loop/` 下对应的章节。
 - 所有结构体字段和方法需要注释；单元测试放在各 crate 的 `tests/unit/` 下，与 `src/` 同级。

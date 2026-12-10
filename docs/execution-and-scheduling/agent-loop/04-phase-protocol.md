@@ -102,7 +102,7 @@ After 扩展不能把 Handler 的失败改写为成功，也不能清除已经�
 
 `Stop Check` 在普通 Phase 完成后读取 `LoopControl` 和阶段结果，判断下一个普通阶段是否允许执行。检查范围包括 Abort、取消令牌、内部停止原因、运行限制和当前阶段是否产生了阻止后续执行的不可恢复错误。
 
-检查通过时，PhaseExecutor 才进入下一个普通 Phase。检查失败时，PhaseExecutor 停止后续普通业务工作并把当前 Turn 交给 Finalize。`Stop Check` 不负责启动下一 Turn，也不直接执行 Loop End。下一 Turn 是否开启由 LoopEngine 决定：有工具调用时直接开启；本轮出错或模型没有工具调用时，先由 Continuation Waterfall 询问扩展。
+检查通过时，PhaseExecutor 才进入下一个普通 Phase。检查失败时，PhaseExecutor 停止后续普通业务工作并把当前 Turn 交给 Finalize。`Stop Check` 不负责启动下一 Turn，也不直接执行 Loop End。下一 Turn 是否开启由 LoopEngine 决定：本轮出错或模型没有工具调用时，先由 Continuation Waterfall 询问扩展；本轮没有出错且有工具调用时直接开启，不询问扩展。
 
 ### 7.8 普通 Phase 的错误和执行规则
 
