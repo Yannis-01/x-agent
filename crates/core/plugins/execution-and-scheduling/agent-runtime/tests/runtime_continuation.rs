@@ -753,13 +753,15 @@ async fn during_the_inquiry_the_loop_is_reported_as_idle() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// Loop 在交出报告之前就已经回到空闲，并且在结算之前被一次查询采样到：这次 Run 不询问续推，
-/// 由原有的结算路径收尾；worker 不会 panic，实例保持可用。
+/// Loop 在交出报告之前就已经回到空闲，并且在结算之前被一次查询采样到：这次 Run 仍然得到续推询问，
+/// 事件序列与 Loop 仍在运行时结束的 Run 相同。
 ///
-/// 真实的 Loop 句柄在 `run()` 返回之前就把自己的状态置为空闲。从那一刻到 Runtime 结算之间，
-/// 一次 `status()` 或 `list()` 会把这个空闲状态写回状态机；此时 Loop 已经不能经状态机再结束一次。
+/// 真实的 Loop 句柄在 `run()` 返回之前就把自己的状态置为空闲；状态查询（`status()`、`list()`）
+/// 采样到它时，这次 Run 还在活动槽位里、还没有结算。查询不能把这个空闲写回状态机：结算之前
+/// 这次 Run 仍然是活动的，把空闲提前写回会让结算跳过经状态机结束 Loop 的那一步，丢掉回到空闲的
+/// 对外状态变化事件，也不再询问插件是否续推。
 #[tokio::test]
-async fn a_run_whose_loop_is_already_idle_when_settled_is_not_asked_about() {
+async fn a_run_whose_loop_reports_idle_before_settlement_is_still_asked_about() {
     let test_context = support::context_test_context().await;
     let inquiries = listen_for_continuation(&test_context.ctx, None, |_| RunContinuation::Stop);
     let seen = record_runtime_events(&test_context.ctx);
@@ -769,11 +771,15 @@ async fn a_run_whose_loop_is_already_idle_when_settled_is_not_asked_about() {
     let driver = next_run(&mut calls).await;
     let handle = runtime.get(&"s".into()).unwrap();
 
-    // 句柄已经回到空闲；这次查询把空闲状态写回状态机。
+    // 句柄已经回到空闲；这次查询发生在结算之前。
     driver.idle.store(true, std::sync::atomic::Ordering::SeqCst);
     let sampled = handle.status().agent_state;
-    assert_eq!(sampled.loop_status, LoopStatus::Idle);
     assert_eq!(sampled.agent_status, AgentStatus::Running);
+    assert_eq!(
+        sampled.status,
+        VisibilityStatus::Busy,
+        "Run 结算之前对外保持忙"
+    );
     // 然后这次 Run 才交出报告。
     driver.complete();
 
@@ -797,16 +803,128 @@ async fn a_run_whose_loop_is_already_idle_when_settled_is_not_asked_about() {
         "这次 Run 照常结算：{:?}",
         settled.outcome
     );
-    // 运行结束事件照常发布。先核对事件再关闭：关闭本身会让对外状态离开空闲。
-    // 这里只核对结束事件：这种情形下没有对外状态变化事件，和没有续推监听器时相同。
+    // 先核对事件再关闭：关闭本身会让对外状态离开空闲。
     let recorded = names(&seen);
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
-    assert_eq!(recorded, ["completed"], "发布运行结束事件");
     assert_eq!(
-        inquiries.lock().unwrap().len(),
-        0,
-        "Loop 已经结束过的 Run 不询问续推"
+        recorded,
+        ["completed", "status"],
+        "运行结束事件之后，对外状态回到空闲的变化照常发布"
     );
+    {
+        let events = seen.lock().unwrap();
+        assert_eq!(events[0].1, "Completed|Idle|0|User");
+        assert_eq!(events[1].1, "Idle");
+    }
+    let inquiries = inquiries.lock().unwrap();
+    assert_eq!(
+        inquiries.len(),
+        1,
+        "结算之前采样的空闲不算 Loop 已结束：这次 Run 仍然得到询问"
+    );
+    assert_eq!(inquiries[0].run_id, work_run.to_string());
+    assert!(!inquiries[0].abort_requested);
+}
+
+/// 同样的竞争发生在没有续推监听器的部署里：结算之前查询采样到 Loop 已回到空闲，事件序列仍与
+/// 正常结束的 Run 相同（对照 `without_a_listener_the_event_sequence_is_unchanged`）。
+#[tokio::test]
+async fn without_a_listener_an_idle_sample_before_settlement_keeps_the_event_sequence() {
+    let test_context = support::context_test_context().await;
+    let seen = record_runtime_events(&test_context.ctx);
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "hi")).await.unwrap();
+    let driver = next_run(&mut calls).await;
+    let handle = runtime.get(&"s".into()).unwrap();
+
+    // 句柄已经回到空闲，Run 还没有交出报告：这一刻的查询采样到空闲。
+    driver.idle.store(true, std::sync::atomic::Ordering::SeqCst);
+    handle.status();
+    complete_with_usage(driver, 3);
+    runtime
+        .get(&"s".into())
+        .unwrap()
+        .wait(receipt.submission_id.clone())
+        .await
+        .unwrap();
+
+    // 取到终态时结算已经完成，事件也已经全部发出。
+    // 事件记录在关闭之前核对：关闭本身会让对外状态离开空闲。
+    assert_eq!(
+        names(&seen),
+        ["completed", "status"],
+        "订阅对外状态的调用方仍然收到回到空闲的通知"
+    );
+    {
+        let events = seen.lock().unwrap();
+        assert_eq!(events[0].1, "Completed|Idle|3|User");
+        assert_eq!(events[1].1, "Idle");
+    }
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// Run 结算之后活动槽位已经清空：查询照常报告 Loop 空闲，不需要 Loop 句柄。
+#[tokio::test]
+async fn after_the_run_is_settled_a_query_reports_an_idle_loop() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "work")).await.unwrap();
+    let handle = runtime.get(&"s".into()).unwrap();
+    next_run(&mut calls).await.complete();
+    runtime
+        .get(&"s".into())
+        .unwrap()
+        .wait(receipt.submission_id)
+        .await
+        .unwrap();
+    wait_idle(&runtime).await;
+
+    // 实例空闲：没有活动 Run，查询仍然给出完整的 Loop 状态。
+    let idle = handle.status().agent_state;
+    assert_eq!(idle.loop_status, LoopStatus::Idle);
+    assert_eq!(idle.agent_status, AgentStatus::Idle);
+    assert_eq!(idle.status, VisibilityStatus::Idle);
+    let listed = runtime.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(
+        listed[0].agent_state, idle,
+        "`list` 与 `status` 给出同一个状态"
+    );
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
+/// 修复没有阻止写回本身：Run 还在活动槽位里时，查询采样到的中断中仍然进入返回的状态。
+#[tokio::test]
+async fn an_interrupting_sample_is_still_written_back_while_the_run_is_active() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime.run_agent(request("s", "work")).await.unwrap();
+    let driver = next_run(&mut calls).await;
+    let handle = runtime.get(&"s".into()).unwrap();
+
+    driver
+        .interrupting
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let sampled = handle.status().agent_state;
+    assert_eq!(
+        sampled.loop_status,
+        LoopStatus::Interrupting,
+        "采样到的中断中仍然写回状态机"
+    );
+    assert_eq!(sampled.agent_status, AgentStatus::Running);
+    // 之后的查询读到的也是中断中，说明它留在了状态机里，而不只是出现在上一次的返回值里。
+    let listed = runtime.list().unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].agent_state.loop_status, LoopStatus::Interrupting);
+    driver.complete();
+    runtime
+        .get(&"s".into())
+        .unwrap()
+        .wait(receipt.submission_id)
+        .await
+        .unwrap();
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+    assert!(calls.try_recv().is_err(), "没有启动新的运行");
 }
 
 /// Loop 状态仍是运行中时结束的 Run 照常得到询问：进入占位的条件不会把正常路径挡掉。

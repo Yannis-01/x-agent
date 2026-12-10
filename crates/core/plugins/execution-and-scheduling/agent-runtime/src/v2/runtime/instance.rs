@@ -295,6 +295,10 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ///
     /// 采样在状态锁外进行，避免持有实例锁调用 Loop；写回前比对 Run 代次，
     /// 期间 Run 已切换时丢弃这次采样。
+    ///
+    /// 采样到的空闲在一种情况下不写回：采样对应的 Run 仍占用活动槽位，且尚未进入续推占位
+    /// （[`RunStage::Continuing`]）。其余情况（运行中、中断中，以及没有活动 Run 或已进入占位时的
+    /// 空闲）照原样写回。
     pub fn snapshot_view(&self) -> AgentSnapshot {
         let (loop_handle, run_id) = {
             let state = self.state.lock().unwrap();
@@ -311,7 +315,19 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if let Some((loop_status, sampled_run)) = sample
             && state.active_run.as_ref().map(|run| run.run_id.clone()) == sampled_run
         {
-            state.agent_state.loop_status = loop_status;
+            // 句柄在交出报告之前就报告空闲，而此刻这次 Run 还占着活动槽位、尚未结算：结算
+            // （经状态机结束 Loop 或内部收尾）才是把 Loop 状态置为空闲的地方。提前写回会让
+            // 结算以为没有运行中的 Loop 可以结束，跳过经状态机的收尾，回到空闲的对外状态
+            // 变化事件因此丢失，插件也不再被询问是否续推。
+            // 上面的比对已经确认活动槽位里就是采样的那次 Run，这里只看它是否已进入续推占位。
+            let sampled_idle_of_active_run = loop_status == LoopStatus::Idle
+                && state
+                    .active_run
+                    .as_ref()
+                    .is_some_and(|run| run.stage != RunStage::Continuing);
+            if !sampled_idle_of_active_run {
+                state.agent_state.loop_status = loop_status;
+            }
         }
         let facts = state::InstanceFacts {
             active_run: state.active_run.is_some(),
@@ -529,11 +545,11 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// - 排队与插队两条队列都是空的。有排队输入时排队输入优先，不续推。
     /// - 状态机允许现在结束这次 Run 的 Loop。这条直接采用状态机对 Loop Finish 的判定：Agent 处于
     ///   运行中、中止中或关闭中，并且 Loop 处于运行中或中断中。不满足时不询问续推，由原有的结算
-    ///   路径收尾，不满足的两种情形是：
-    ///   - Agent 在等待用户回复（权限请求还没有回复）。这时询问插件是否续推并不合适，占位也会
-    ///     改变用户回复时所要求的等待状态；Loop 可能在这种等待期间返回，例如审批超时后被拒绝。
-    ///   - Loop 的空闲状态在结算之前已经被一次查询写回状态机。真实的句柄在交出报告之前就回到
-    ///     空闲，此后到结算之间的查询会采样到它；这次 Run 的 Loop 不能经状态机再结束一次。
+    ///   路径收尾。不满足的情形是 Agent 在等待用户回复（权限请求还没有回复）：这时询问插件是否
+    ///   续推并不合适，占位也会改变用户回复时所要求的等待状态；Loop 可能在这种等待期间返回，
+    ///   例如审批超时后被拒绝。
+    ///   真实的句柄在交出报告之前就回到空闲，但它仍占着活动槽位时查询不会把这个空闲写回状态机
+    ///   （见 [`Self::snapshot_view`]），所以 Loop 已经交出报告的 Run 仍满足这一条。
     ///
     ///   被用户中断的 Run 仍然要询问：Agent 此时处于中止中，在允许的范围里，询问里的中止标记
     ///   是插件得知用户按了中断的途径。

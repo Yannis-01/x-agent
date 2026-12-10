@@ -23,7 +23,8 @@ pub struct Driver {
     /// 测试把它置为真后，句柄对外报告 `Interrupting`，用于检验只读采样。
     pub interrupting: Arc<AtomicBool>,
     /// 测试把它置为真后，句柄对外报告 `Idle`，相当于 `run()` 返回之前句柄已经回到空闲：
-    /// 真实的句柄在交出报告之前就这样做，此后到 Runtime 结算之前读到它的查询会采样到空闲。
+    /// 真实的句柄在交出报告之前就这样做，此后到 Runtime 结算之前读到它的查询会采样到空闲
+    /// （Runtime 不把这个空闲写回状态机，见 `AgentInstance::snapshot_view`）。
     pub idle: Arc<AtomicBool>,
     /// 发送一份 Loop 报告让这次 Run 结束。
     pub reply: oneshot::Sender<LoopReport>,
