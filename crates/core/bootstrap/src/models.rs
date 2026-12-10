@@ -98,6 +98,7 @@ pub struct ServerState {
     // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
     permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
     rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
+    directory_manager: Option<Arc<crate::permission_http::DirectoryManager>>,
     permission_explainer: Option<Arc<crate::permission_http::Explainer>>,
     // 权限服务所在的 Cordis 上下文：设置后权限接口每次请求都解析当前代次的服务。
     permission_context: Option<cordis_rs::Context>,
@@ -191,6 +192,7 @@ impl ServerState {
             permission_approval: None,
             permission_context: None,
             rule_editor: None,
+            directory_manager: None,
             permission_explainer: None,
             notification_inbox: None,
             effect_ledger: None,
@@ -506,6 +508,12 @@ impl ServerState {
         self.rule_editor.as_ref()
     }
 
+    pub(crate) fn directory_manager(
+        &self,
+    ) -> Option<&Arc<crate::permission_http::DirectoryManager>> {
+        self.directory_manager.as_ref()
+    }
+
     pub(crate) fn permission_explainer(&self) -> Option<&Arc<crate::permission_http::Explainer>> {
         self.permission_explainer.as_ref()
     }
@@ -532,9 +540,11 @@ impl ServerState {
         &mut self,
         approval: Arc<crate::permission_http::ApprovalService>,
         rules: Option<Arc<crate::permission_http::RuleEditor>>,
+        directories: Option<Arc<crate::permission_http::DirectoryManager>>,
     ) {
         self.permission_approval = Some(approval);
         self.rule_editor = rules;
+        self.directory_manager = directories;
     }
 
     pub(crate) fn bind_runtime_approval(

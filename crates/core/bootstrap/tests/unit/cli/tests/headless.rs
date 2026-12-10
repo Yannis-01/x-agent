@@ -9,8 +9,29 @@ fn request() -> HeadlessRequest {
         system_prompt: Some("Custom system prompt.".into()),
         allowed_tools: Some(vec!["Read".into()]),
         disallowed_tools: vec!["Bash".into()],
+        additional_directories: Vec::new(),
         replay_user_messages: false,
     }
+}
+
+/// SDV for the directories of a print request.
+/// # Brief
+/// The additional directories are forwarded with the session creation parameters under the key the
+/// HTTP request body uses; the key is absent when no directory is given.
+#[test]
+fn headless_forwards_additional_directories_with_the_session_parameters() {
+    let session = session_params(&HeadlessRequest {
+        additional_directories: vec![std::path::PathBuf::from("/tmp/extra")],
+        ..request()
+    });
+    assert_eq!(
+        session.params.get("additionalDirectories"),
+        Some(&serde_json::json!([std::path::Path::new("/tmp/extra")]))
+    );
+    assert_eq!(
+        session.params.get("permissionMode"),
+        Some(&serde_json::json!("plan"))
+    );
 }
 
 #[test]

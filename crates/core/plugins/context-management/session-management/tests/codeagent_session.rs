@@ -258,7 +258,6 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
         cwd: Some(work.clone()),
         parent_session_id: Some("p".into()),
         permission_mode: Some(PermissionMode::Plan),
-        additional_directories: vec![work.clone(), PathBuf::from("/definitely/missing/dir")],
         ..Default::default()
     };
     let handle = h.session.create_session(params).await.unwrap();
@@ -276,10 +275,6 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     assert_eq!(
         handle.context.session_project_dir,
         h._dir.path().join("projects").join(sanitize_path(&work))
-    );
-    assert_eq!(
-        h.session.additional_directories(&"abc".into()).unwrap(),
-        std::slice::from_ref(&work)
     );
     assert_eq!(
         h.backend.entries(&"abc".into())[0]["message"]["permissionMode"],

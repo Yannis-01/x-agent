@@ -133,7 +133,7 @@ evaluate_permission
 
 内置规则在 `builtin_permission_rules.rs` 里按类别和范围生成。命令语法分析使用 tree-sitter（`parse_permission_command.rs`）：按语法树拆分命令，并识别命令位置的 `cmd` 调用，包括 `bash -c "cmd /c dir"` 这类多层嵌套；引号文字里的 `cmd /c` 不算。
 
-规则来源按配置模块的分层记录（用户配置记为用户规则，项目配置记为项目规则）。配置里的规则只在插件启动时加载一次，配置变更后重新加载需要接入配置模块的变更事件（见中文 TODO）。额外工作目录在每次判断时按会话的工作目录从配置读取；审批等待超时和 bypass 禁用设置在插件启动时读取一次。
+规则来源按配置模块的分层记录（用户配置记为用户规则，项目配置记为项目规则）。配置里的规则只在插件启动时加载一次，配置变更后重新加载需要接入配置模块的变更事件（见中文 TODO）。额外工作目录在每次判断时按会话的工作目录从配置读取，并加上只对该会话生效的会话级目录（见“额外工作目录怎么管理”）；审批等待超时和 bypass 禁用设置在插件启动时读取一次。
 
 ## 对外接口对照
 
@@ -209,13 +209,36 @@ Agent Runtime 不读取审批记录，只监听通知事件：`permission.asked`
 
 | 配置项 | 用途 | 读取时机 |
 |---|---|---|
-| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default`。写 `bypass` 与写 `bypassPermissions` 等价（TUI 的配置检查只接受 `bypass`）；其他名称必须与模式 ID 完全一致，无法识别时退回 `default` | 每次为新会话建立记录时 |
+| `permissions.defaultMode` | 新会话的默认模式；没有配置时用 `default`。写 `bypass` 与写 `bypassPermissions` 等价，TUI 的配置检查两种写法都接受；其他名称必须与模式 ID 完全一致，无法识别时退回 `default` | 每次为新会话建立记录时 |
 | `permissions.allow` / `deny` / `ask` | 权限规则，保留配置分层对应的来源 | 插件启动时加载，配置变更时自动重新加载 |
-| `permissions.additionalDirectories` | 额外工作目录 | 每次权限判断 |
+| `permissions.additionalDirectories` | 额外工作目录；只接受绝对路径字符串，其余值不生效 | 每次权限判断 |
 | `permissions.disableBypassPermissionsMode` | 禁用 bypass 模式 | 插件启动时读取，配置变更时更新 |
 | `permissionWaitTimeoutMs` | 审批等待超时；没有配置或为 0 时永不超时 | 审批插件启动时读取一次 |
 
 没有指定默认工作目录时，插件使用当前进程目录读取配置和加载规则，会话查询也使用同一个目录。验证方式是挂载真实配置插件的 [tests/permission_settings_integration.rs](../crates/core/plugins/agent-permissions-and-security/permission-approval/tests/permission_settings_integration.rs)。
+
+## 额外工作目录怎么管理
+
+额外工作目录是会话除了工作目录之外还允许读写的目录，由权限插件管理，会话模块不保存它。判断时的目录范围是会话工作目录、原始工作目录、各层配置里的额外工作目录和该会话的会话级目录的并集。
+
+| 来源 | 怎么产生 | 生效范围 | 是否写入文件 |
+|---|---|---|---|
+| 配置 | 手工编辑用户级、项目级或本地级配置的 `permissions.additionalDirectories` | 用户级对该用户的所有会话；项目级和本地级对以该项目为工作目录的会话 | 是 |
+| 会话级 | 创建会话时在请求里带 `additionalDirectories`，或调用添加接口时不选择持久化 | 当前会话 | 否 |
+| 用户级配置 | 调用添加接口时选择持久化 | 该用户的所有会话 | 是，固定写入用户级配置 |
+
+创建会话时带入的目录随 `session/created` 事件的请求参数转交给权限插件；请求里没有目录而带有父会话时，子会话继承父会话的会话级目录。会话级目录只保存在内存里，不写入配置文件和会话的持久化记录，会话关闭后清除，恢复会话时不会带回。CLI 的 `--print` 可以用 `--add-dir` 带入会话级目录。
+
+接口如下，实现在 [additional_directories.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/additional_directories.rs) 和 [write_additional_directories.rs](../crates/core/plugins/agent-permissions-and-security/permission/src/permission_evaluate/write_additional_directories.rs)，HTTP 入口在 [permission_http.rs](../crates/core/bootstrap/src/permission_http.rs)：
+
+| 接口 | 作用 |
+|---|---|
+| `POST /api/v2/session/{sessionID}/working-directory` | 添加一个目录；请求里的 `persist` 为真时写入用户级配置，否则只对该会话生效 |
+| `DELETE /api/v2/session/{sessionID}/working-directory` | 删除一个目录。请求里的 `persist` 不带或为假时只对该会话移除，不改动配置文件；为真时同时把用户级配置里的这个目录从配置文件里移除 |
+
+两个接口都返回更新后的目录列表，每个目录带来源。只对该会话移除一个配置里的目录时，配置文件和其他会话都不受影响，该会话的权限判断也不再使用这个目录。选择持久化删除而目录来自项目级或本地级等只能手工编辑的配置时，删除接口返回 400 并说明来源；目录不存在时返回 404。插件之间的调用使用 `AdditionalDirectoriesService`。
+
+Bash 命令不做目录范围判断，额外工作目录只影响带有目标路径的工具调用。
 
 ## 规则增删查怎么用
 

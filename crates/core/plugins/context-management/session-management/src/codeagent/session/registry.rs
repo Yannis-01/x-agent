@@ -37,8 +37,6 @@ pub(crate) struct SessionEntry {
     /// init 条目的 uuid：首条消息编辑的回退边界锚在它上面。没有落盘 init（禁用持久化）或
     /// 恢复时转录里没有带 uuid 的 init 条目时为 `None`。
     pub init_uuid: Option<String>,
-    /// 会话级附加工作目录（只含调用方给出的已存在目录）。
-    pub additional_directories: Vec<PathBuf>,
     /// 是否已进入销毁流程：标记后不再接受新的消息写入，重复的销毁请求据此跳过。
     pub disposed: bool,
     /// 串行化该会话消息写入的异步锁。

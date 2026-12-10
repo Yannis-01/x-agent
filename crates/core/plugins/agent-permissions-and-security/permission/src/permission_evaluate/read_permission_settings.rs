@@ -1,8 +1,10 @@
 //! 用配置模块的 SettingsProvider 读取权限相关配置。
 //! 工作目录决定读取哪个项目的配置：配置模块会把全局配置和该项目的配置合并后返回。
-use crate::contracts::permission::{PermissionError, PermissionFuture};
+use crate::contracts::permission::{AdditionalDirectorySource, PermissionError, PermissionFuture};
 use crate::contracts::permission_rules::PermissionRuleSource;
-use crate::permission_evaluate::config::{PermissionSettings, ReadPermissionSettings};
+use crate::permission_evaluate::config::{
+    AdditionalDirectoryLayer, PermissionSettings, ReadPermissionSettings,
+};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use configuration_and_feature_flags_contracts::settings::{
     ConfigRead, ConfigSource, WorkspaceBinding,
@@ -60,6 +62,33 @@ fn configured_default_mode(mode: &str) -> String {
     }
 }
 
+/// 配置里的额外工作目录：只保留绝对路径的字符串，其余值不参与判断。
+fn additional_directories(value: Option<&Value>) -> Vec<PathBuf> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.as_str())
+        .filter(|item| !item.trim().is_empty())
+        .map(str::trim)
+        .filter(|item| Path::new(item).is_absolute())
+        .map(PathBuf::from)
+        .collect()
+}
+
+/// 把配置分层对应到额外工作目录的来源。用户本地层没有对应的来源，归入其余配置来源。
+fn directory_source(source: ConfigSource) -> AdditionalDirectorySource {
+    match source {
+        ConfigSource::User => AdditionalDirectorySource::UserSettings,
+        ConfigSource::Project => AdditionalDirectorySource::ProjectSettings,
+        ConfigSource::Local => AdditionalDirectorySource::LocalSettings,
+        ConfigSource::UserLocal
+        | ConfigSource::Additional
+        | ConfigSource::Flag
+        | ConfigSource::Plugin => AdditionalDirectorySource::OtherSettings,
+    }
+}
+
 /// 从合并后的配置里取出权限模块需要的各项。
 pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettings {
     let permissions = effective.get("permissions");
@@ -77,10 +106,9 @@ pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettin
         allow_rules: rules_of(permissions, "allow"),
         deny_rules: rules_of(permissions, "deny"),
         ask_rules: rules_of(permissions, "ask"),
-        additional_directories: strings(permissions.and_then(|p| p.get("additionalDirectories")))
-            .into_iter()
-            .map(PathBuf::from)
-            .collect(),
+        additional_directories: additional_directories(
+            permissions.and_then(|p| p.get("additionalDirectories")),
+        ),
         permission_wait_timeout: timeout,
         disable_bypass_permissions: permissions
             .and_then(|p| p.get("disableBypassPermissionsMode"))
@@ -91,6 +119,7 @@ pub fn permission_settings_from_effective(effective: &Value) -> PermissionSettin
             .and_then(Value::as_bool)
             .unwrap_or(false),
         rule_layers: Vec::new(),
+        additional_directory_layers: Vec::new(),
     }
 }
 
@@ -156,6 +185,17 @@ impl ReadPermissionSettings for SettingsPermissionReader {
                 };
                 if !(parsed.allow.is_empty() && parsed.deny.is_empty() && parsed.ask.is_empty()) {
                     settings.rule_layers.push(parsed);
+                }
+                let directories = additional_directories(
+                    permissions.and_then(|p| p.get("additionalDirectories")),
+                );
+                if !directories.is_empty() {
+                    settings
+                        .additional_directory_layers
+                        .push(AdditionalDirectoryLayer {
+                            source: directory_source(layer.source),
+                            directories,
+                        });
                 }
             }
             Ok(settings)

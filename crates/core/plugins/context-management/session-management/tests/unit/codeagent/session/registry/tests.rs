@@ -1,4 +1,5 @@
 use super::*;
+use std::path::PathBuf;
 
 fn entry(session_id: &str, generation: u64) -> SessionEntry {
     let cwd = PathBuf::from("/proj");
@@ -17,7 +18,6 @@ fn entry(session_id: &str, generation: u64) -> SessionEntry {
         workspace_id: None,
         disable_persistence: false,
         init_uuid: None,
-        additional_directories: Vec::new(),
         disposed: false,
         write_lock: Arc::default(),
     }

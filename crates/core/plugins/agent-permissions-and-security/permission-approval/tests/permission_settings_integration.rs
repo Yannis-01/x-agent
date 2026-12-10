@@ -2,13 +2,16 @@
 pub mod support;
 use codeagent_plugin_configuration_and_feature_flags::{SettingsPlugin, settings::SettingsPaths};
 use codeagent_plugin_permission::contracts::permission::{
-    DecisionVote, ManageSessionPermissionMode, ModeSelection, PermissionDecision, PermissionError,
+    AddAdditionalDirectory, AdditionalDirectory, AdditionalDirectorySource, DecisionVote,
+    ManageAdditionalDirectories, ManageSessionPermissionMode, ModeSelection, PermissionDecision,
+    PermissionError, RemoveAdditionalDirectory,
 };
 use codeagent_plugin_permission::contracts::permission_rules::{
     AddPermissionRuleReceipt, AddPermissionRuleRequest, DeletePermissionRuleRequest,
     EditPermissionRules, ListPermissionRulesQuery, PermissionRuleItem, PermissionRuleSource,
     PermissionRuleValue, RuleBehavior,
 };
+use codeagent_plugin_permission::contracts::services::permission::AdditionalDirectoriesService;
 use codeagent_plugin_permission::contracts::services::permission_rules::EditPermissionRulesService;
 use codeagent_plugin_permission::permission_evaluate::read_permission_settings::SettingsPermissionReader;
 use codeagent_plugin_permission::permission_rules::parse_permission_rules::parse_permission_rule;
@@ -21,7 +24,7 @@ use configuration_and_feature_flags_contracts::settings::WritableSource;
 use configuration_and_feature_flags_contracts::settings::{ConfigRead, WorkspaceBinding};
 use cordis_plugin_sdk::{Context, PreparedPlugin, ServiceRef};
 use serde_json::json;
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc};
 use support::permission_approval::{TestManager, request as ask_request};
 use support::permission_evaluate::{evaluate_request, request, runtime, session};
 use support::settings::{set_field, write_user_settings};
@@ -185,6 +188,179 @@ async fn sdv_settings_from_configuration_plugin() {
     settings.dispose().await.unwrap();
     let _ = std::fs::remove_dir_all(&root_dir);
     let _ = std::fs::remove_dir_all(&extra_dir);
+}
+
+/// 通过权限插件登记一个额外工作目录，返回更新后的目录列表。
+async fn add_directory(
+    service: &ServiceRef<AdditionalDirectoriesService>,
+    session_id: &'static str,
+    path: PathBuf,
+    persist: bool,
+) -> Result<Vec<AdditionalDirectory>, PermissionError> {
+    service
+        .call_async(move |manager, _| async move {
+            manager
+                .add_additional_directory(AddAdditionalDirectory {
+                    session_id: session_id.to_owned(),
+                    path,
+                    persist,
+                    directory: None,
+                })
+                .await
+        })
+        .await
+        .unwrap()
+}
+
+/// 通过权限插件删除一个额外工作目录，返回更新后的目录列表。
+async fn remove_directory(
+    service: &ServiceRef<AdditionalDirectoriesService>,
+    path: PathBuf,
+    persist: bool,
+) -> Result<Vec<AdditionalDirectory>, PermissionError> {
+    service
+        .call_async(move |manager, _| async move {
+            manager
+                .remove_additional_directory(RemoveAdditionalDirectory {
+                    session_id: "s".to_owned(),
+                    path,
+                    persist,
+                    directory: None,
+                })
+                .await
+        })
+        .await
+        .unwrap()
+}
+
+/// SDV for persisting an additional working directory.
+/// # Brief
+/// A directory added with persist=true is written to the user settings file and listed with the
+/// userSettings source for every session. Removing it without persisting only hides it from that
+/// session; removing it with persisting deletes it from the file. A directory added without
+/// persisting belongs to the session only, and a relative path is rejected.
+#[tokio::test]
+async fn sdv_persisted_additional_directory_is_written_to_user_settings() {
+    let (paths, root_dir) = write_settings(
+        "directories",
+        r#"{"permissions":{"allow":["Bash(git status)"]}}"#,
+    );
+    let extra = tempfile::tempdir().unwrap();
+    let extra = extra.path().to_path_buf();
+    let runtime = runtime();
+    let root = runtime.context();
+    let settings = root
+        .spawn(PreparedPlugin::prepare(SettingsPlugin, Some(paths)).unwrap())
+        .await
+        .unwrap();
+    let permission = root
+        .spawn(
+            PreparedPlugin::prepare(PermissionEvaluatePlugin, PermissionConfig::default()).unwrap(),
+        )
+        .await
+        .unwrap();
+    let service = root.get::<AdditionalDirectoriesService>().unwrap();
+    let count = |session_id: &'static str| {
+        let service = service.clone();
+        async move {
+            service
+                .call_async(move |manager, _| async move {
+                    manager.list_additional_directories(session_id, None).await
+                })
+                .await
+                .unwrap()
+                .unwrap()
+                .len()
+        }
+    };
+    let saved = || {
+        serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(root_dir.join("user").join("settings.json")).unwrap(),
+        )
+        .unwrap()
+    };
+
+    // 持久化添加：写入用户级配置文件，对每个会话都生效。
+    let listed = add_directory(&service, "s", extra.clone(), true)
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].path, extra);
+    assert_eq!(listed[0].source, AdditionalDirectorySource::UserSettings);
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+    // 用户级配置文件里原有的其他内容保持不变。
+    assert_eq!(saved()["permissions"]["allow"], json!(["Bash(git status)"]));
+    assert_eq!(count("another").await, 1);
+
+    // 不持久化添加：只对该会话生效，配置文件不变。
+    let temporary = extra.join("session-only");
+    assert_eq!(
+        add_directory(&service, "s", temporary.clone(), false)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(count("another").await, 1);
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+
+    // 相对路径不能作为额外工作目录。
+    let error = add_directory(&service, "s", PathBuf::from("relative"), true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, PermissionError::InvalidRequest(_)));
+
+    // 不持久化删除：会话级目录从内存里移除，配置文件不变。
+    assert_eq!(
+        remove_directory(&service, temporary, false)
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+
+    // 不持久化删除一个配置里的目录：只对该会话移除，配置文件和其他会话不受影响。
+    assert_eq!(
+        remove_directory(&service, extra.clone(), false)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(count("another").await, 1);
+    assert_eq!(
+        saved()["permissions"]["additionalDirectories"],
+        json!([extra.to_string_lossy()])
+    );
+
+    // 持久化删除：用户级配置里的目录从配置文件里移除，对每个会话都不再生效。
+    assert_eq!(
+        remove_directory(&service, extra.clone(), true)
+            .await
+            .unwrap()
+            .len(),
+        0
+    );
+    assert_eq!(saved()["permissions"]["additionalDirectories"], json!([]));
+    assert_eq!(count("another").await, 0);
+    assert!(matches!(
+        remove_directory(&service, extra, true).await.unwrap_err(),
+        PermissionError::DirectoryNotFound(_)
+    ));
+
+    permission.dispose().await.unwrap();
+    settings.dispose().await.unwrap();
+    let _ = std::fs::remove_dir_all(&root_dir);
 }
 
 /// SDV for the approval timeout read through the real configuration plugin.
