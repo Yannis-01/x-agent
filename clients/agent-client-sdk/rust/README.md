@@ -130,3 +130,9 @@ ID、方法和 URL。response 回调表示响应头已到达，之后的正文�
 
 带查询串（`?x=1`）、fragment（`#x`）、用户凭据（`http://user:pass@host`）
 或错配版本（例如 v2 客户端收到 `/api/v1`）的地址会返回 `SdkError::InvalidInput`。
+
+## SSE 状态恢复
+
+SSE 不再提供状态快照接口。有效的已应用 cursor 用于普通断线回放；首次加载、日志身份更换或历史过期时，由客户端建立新的 workspace 订阅，再通过业务只读接口读取当前关注状态。读取期间变化标记对应资源并合并重读，成功后才确认游标，不能以具有执行副作用的 resume 替代读取。
+
+恢复编排使用 `sse_frames` 和 `SseProgress` 的显式确认，避免顺序消费接口在业务重读之前确认帧。不要把历史 delta 重复追加到新读到的状态。`server.connected` 和 `server.checkpoint` 只给日志位置，不保证业务状态完整。该方案采用最终对齐；准确接续增量需要业务版本，见 [SSE 设计](../../../docs/sse-event-bus.md)。

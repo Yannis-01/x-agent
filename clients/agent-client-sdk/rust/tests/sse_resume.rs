@@ -95,7 +95,7 @@ async fn reconnect_replays_an_unapplied_frame_and_never_uses_the_received_cursor
 }
 
 #[tokio::test]
-async fn mismatched_cursor_and_stream_reset_are_terminal() {
+async fn expired_and_mismatched_cursors_and_stream_reset_are_terminal() {
     let calls = Arc::new(AtomicUsize::new(0));
     let app = Router::new()
         .route(
@@ -105,6 +105,17 @@ async fn mismatched_cursor_and_stream_reset_are_terminal() {
                 (
                     StatusCode::CONFLICT,
                     axum::Json(serde_json::json!({"code": "event_cursor_mismatch"})),
+                )
+                    .into_response()
+            }),
+        )
+        .route(
+            "/api/v2/expired",
+            get(|State(calls): State<Arc<AtomicUsize>>| async move {
+                calls.fetch_add(1, Ordering::Relaxed);
+                (
+                    StatusCode::CONFLICT,
+                    axum::Json(serde_json::json!({"code": "event_history_expired"})),
                 )
                     .into_response()
             }),
@@ -130,6 +141,21 @@ async fn mismatched_cursor_and_stream_reset_are_terminal() {
     ));
     assert!(stream.next().await.is_none());
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+    let mut stream = client
+        .sse_frames("/expired", None, SseOptions::default())
+        .await
+        .unwrap();
+    assert!(matches!(
+        stream.next().await,
+        Some(Err(SdkError::SseCursorExpired))
+    ));
+    assert!(stream.next().await.is_none());
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+    assert!(
+        SdkError::SseCursorExpired
+            .to_string()
+            .contains("reload business state")
+    );
     let mut stream = client
         .sse_frames("/reset", None, SseOptions::default())
         .await

@@ -49,7 +49,7 @@ async fn the_capacity_fixture_size_does_not_limit_live_event_connections() {
 }
 
 #[tokio::test]
-async fn streaming_tokens_precede_durable_completion_and_reconnect_uses_snapshot() {
+async fn streaming_tokens_precede_durable_completion_and_reconnect_rereads_history() {
     let data = tempfile::tempdir().unwrap();
     seed_foreign_session(data.path());
     let mut model = model::Model::start().await;
@@ -81,9 +81,6 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_uses_snapshot
     let mut other_sse = Sse::open(addr, OTHER_SESSION, reader, None).await;
     let mut other_ws = ws(addr, OTHER_SESSION, reader, other_head).await;
     let mut sse = Sse::open(addr, SESSION, reader, None).await;
-    let snapshot_path = format!("/api/v1/event/snapshot?session_id={SESSION}");
-    let before_submit = wire::get_json(addr, &snapshot_path, reader).await;
-    let previous_notification = before_submit["last_event_id"].as_str().unwrap();
     let mut socket = ws(addr, SESSION, LAUNCHER, 0).await;
     let mut surviving_socket = ws(addr, SESSION, reader, 0).await;
     let turn = submit(addr).await;
@@ -117,19 +114,9 @@ async fn streaming_tokens_precede_durable_completion_and_reconnect_uses_snapshot
 
     drop(sse);
     drop(socket);
-    let snap = wire::get_json(addr, &snapshot_path, reader).await;
-    let sessions = snap["state"]["sessions"].as_array().unwrap();
-    assert_eq!(sessions.len(), 1);
-    assert_eq!(sessions[0]["session_id"], SESSION);
-    assert_eq!(sessions[0]["snapshot"]["last_sequence"], prelude_head);
-    assert!(
-        snap["last_event_id"]
-            .as_str()
-            .is_some_and(|id| !id.is_empty())
-    );
-    assert!(!snap.to_string().contains("第一段"));
-    // 即使带上旧诊断 ID，重连流也只消费后续通知，历史状态来自快照。
-    let mut sse = Sse::open(addr, SESSION, reader, Some(previous_notification)).await;
+    // 断开后先建新订阅，再通过独立业务查询对齐；不再依赖已下线的 SSE 快照。
+    let mut sse = Sse::open(addr, SESSION, reader, None).await;
+    assert_eq!(history(addr, SESSION, reader).await, prelude);
     let mut socket = ws(addr, SESSION, LAUNCHER, ws_cursor.sequence).await;
     model.token("第二段").await;
     sse.next_for_session()

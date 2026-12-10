@@ -27,3 +27,7 @@ finally:
 读取 SSE 可用 `from codeagent_sdk.v2.api.event import event_subscribe`，再迭代 `event_subscribe.stream(client=client, directory=...)`。完整事件块的结束空行提交续传游标，仅含 `id:` 的完整块也会更新游标。每帧提供 `event`、`data`、`id`；异步使用 `async_stream`。提前停止时使用 `contextlib.closing` 或 `aclosing` 释放连接。流结束（包括 HTTP 204 空响应）、网络中断或收到 HTTP 408、429、500、502、503、504 时默认重连；其余非成功状态直接抛出 `httpx.HTTPStatusError`，退避从 3 秒到 30 秒，可通过 `max_retries=0` 禁止重连。
 
 制作平台 wheel 时，使用该平台 Release 目录（包含 `codeagent` 或 `codeagent.exe`）。例如使用已安装 `wheel` 的 Python 3.11+ 运行 `python scripts/build_runtime.py linux-x64 /path/to/linux-x86_64 --out-dir dist`，有企业证书时追加 `--cert /path/to/cert.pem`。安装验收可将此 wheel 与主包放在同一目录，在目标机器的空虚拟环境执行 `pip install --find-links dist codeagent3==0.1.0`。
+
+## SSE 状态恢复
+
+生成的 v1/v2 SDK 不再包含状态快照入口和模型。普通断线使用有效游标续读；首次加载或历史失效时，应用先建立 workspace 订阅，再读取业务当前状态，读取期间变化合并重读。HTTP 409 及 `server.stream_reset` 交由应用处理，不能无条件重试旧游标，也不能调用会启动执行的 resume 来刷新状态。Python 流的网络游标不代表业务状态已应用；跨进程恢复时，应用自行保存已经处理的位置与状态。外部客户端恢复编排需要单独接入和验收。
