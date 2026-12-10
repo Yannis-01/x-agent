@@ -2,6 +2,7 @@
 
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -22,9 +23,7 @@ use context_management_contracts::context::{
 };
 use context_management_contracts::pending_deps::{QuerySource, ToolsContext};
 use context_management_contracts::session::Message;
-use context_management_contracts::session::{
-    MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
-};
+use context_management_contracts::session::{MessageBlock, MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactEngine, CompactError,
 };
@@ -172,15 +171,17 @@ async fn compact_plugin_registers_summarize_routes() {
     session.set_messages(vec![
         support::message(
             "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hello".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
         ),
         support::message(
             "m2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hi".to_owned())],
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
         ),
     ]);
     root.plugin(support::FakeSessionPlugin, session)
@@ -222,10 +223,10 @@ async fn compact_plugin_registers_summarize_routes() {
     assert_eq!(body["summaryText"], "summary text", "{body}");
     let messages = session_state.messages_snapshot();
     assert_eq!(messages.len(), 2, "summarize must commit");
-    assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
-    assert_eq!(messages[1].kind, MessageKind::Conversation);
+    assert!(matches!(messages[0], Message::CompactBoundary(_)));
+    assert!(messages[1].conversation().is_some());
     assert!(
-        matches!(&messages[1].content[0], MessageBlock::Text(text) if text == "Compact summary\nsummary text")
+        matches!(&messages[1].blocks()[0], MessageBlock::Text { text } if text == "Compact summary\nsummary text")
     );
 
     let router = routes
@@ -298,14 +299,14 @@ impl ContextTokenMeterApi for FixedMeter {
         // 小于当前上下文。
         if !messages
             .iter()
-            .any(|message| message.kind == MessageKind::CompactBoundary)
+            .any(|message| matches!(message, Message::CompactBoundary(_)))
         {
             return Ok(self.0);
         }
         let chars: usize = messages
             .iter()
-            .filter_map(|message| match message.content.first() {
-                Some(MessageBlock::Text(text)) => Some(text.chars().count()),
+            .filter_map(|message| match message.blocks().first() {
+                Some(MessageBlock::Text { text }) => Some(text.chars().count()),
                 _ => None,
             })
             .sum();
@@ -342,7 +343,7 @@ impl ContextTokenMeterApi for FixedMeter {
 
     fn estimate_attachment(
         &self,
-        _attachment: &context_management_contracts::context::context_attachments::Attachment,
+        _attachment: &context_management_contracts::session::AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
@@ -406,18 +407,8 @@ async fn mount_summarize_harness() -> (
     let session_id = SessionId::from("session");
     session.register(&session_id);
     session.set_messages(vec![
-        support::message(
-            "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hello".to_owned())],
-        ),
-        support::message(
-            "m2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hi".to_owned())],
-        ),
+        support::user_message("m1", "hello"),
+        support::assistant_message("m2", "hi"),
     ]);
     root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
         .await
@@ -492,15 +483,17 @@ async fn v1_summarize_accepts_without_waiting_for_the_engine() {
     session.set_messages(vec![
         support::message(
             "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hello".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
         ),
         support::message(
             "m2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hi".to_owned())],
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
         ),
     ]);
     root.plugin(support::FakeSessionPlugin, session)
@@ -629,9 +622,9 @@ async fn v2_summary_is_found_after_prepared_summary_commit() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let messages = session.messages_snapshot();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
+    assert!(matches!(messages[0], Message::CompactBoundary(_)));
     assert!(
-        matches!(&messages[1].content[0], MessageBlock::Text(text) if *text == format!("Compact summary\n{summary_text}"))
+        matches!(&messages[1].blocks()[0], MessageBlock::Text { text } if *text == format!("Compact summary\n{summary_text}"))
     );
 }
 
@@ -674,8 +667,8 @@ async fn v2_summary_is_found_after_taken_over_manual_compaction() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     let messages = session.messages_snapshot();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
+    assert!(matches!(messages[0], Message::CompactBoundary(_)));
     assert!(
-        matches!(&messages[1].content[0], MessageBlock::Text(text) if *text == format!("Compact summary\n{summary_text}"))
+        matches!(&messages[1].blocks()[0], MessageBlock::Text { text } if *text == format!("Compact summary\n{summary_text}"))
     );
 }

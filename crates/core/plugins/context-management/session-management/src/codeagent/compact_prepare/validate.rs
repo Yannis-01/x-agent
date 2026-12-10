@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use context_management_contracts::session::{Message, MessageId, MessageKind};
+use context_management_contracts::session::{Message, MessageExt, MessageId};
 use context_management_contracts::session_management::compact::compact::CompactionResult;
 use context_management_contracts::session_management::compact::{
     CompactTrigger, PrefixFingerprint,
@@ -96,7 +96,7 @@ pub(crate) fn validate(
     let anchor_index = input
         .messages
         .iter()
-        .position(|message| message.id == scope.anchor)
+        .position(|message| message.head().id == scope.anchor)
         .ok_or(MissReason::AnchorMissing)?;
     if anchor_index != scope.anchor_index {
         return Err(MissReason::AnchorMoved);
@@ -110,7 +110,7 @@ pub(crate) fn validate(
     let boundary_start = input
         .messages
         .iter()
-        .rposition(|message| message.kind == MessageKind::CompactBoundary)
+        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
         .map_or(0, |index| index + 1);
     if prefix_fingerprint(&input.messages[boundary_start..anchor_index]) != scope.prefix_fingerprint
     {
@@ -185,8 +185,8 @@ fn last_boundary_id(messages: &[Message]) -> Option<MessageId> {
     messages
         .iter()
         .rev()
-        .find(|message| message.kind == MessageKind::CompactBoundary)
-        .map(|message| message.id.clone())
+        .find(|message| matches!(message, Message::CompactBoundary(_)))
+        .map(|message| message.head().id.clone())
 }
 
 /// 消息标识序列的 SHA-256：标识按顺序以换行分隔（结尾不带换行）拼接后计算摘要。
@@ -196,7 +196,7 @@ pub(crate) fn prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
         if index > 0 {
             hasher.update(b"\n");
         }
-        hasher.update(message.id.0.as_bytes());
+        hasher.update(message.head().id.0.as_bytes());
     }
     PrefixFingerprint(hex(&hasher.finalize()))
 }
@@ -207,7 +207,7 @@ pub(crate) fn prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
 pub(crate) fn scope_prefix_fingerprint(messages: &[Message]) -> PrefixFingerprint {
     let boundary_start = messages
         .iter()
-        .rposition(|message| message.kind == MessageKind::CompactBoundary)
+        .rposition(|message| matches!(message, Message::CompactBoundary(_)))
         .map_or(0, |index| index + 1);
     // 没有锚点（消息为空）时序列为空。
     let anchor_end = messages.len().saturating_sub(1);

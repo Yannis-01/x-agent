@@ -20,6 +20,7 @@ pub mod window_model;
 #[allow(unused_imports)]
 pub use session_helpers::*;
 
+use context_management_contracts::session::MessageExt;
 use cordis_plugin_sdk::{
     Context, FiberHandle, InjectSpec, Plugin, PluginRunContext, ResourceError, Runtime, Service,
     sdk::FunctionPlugin,
@@ -434,14 +435,14 @@ impl SessionApi for FakeSession {
         let Some(start) = state
             .messages
             .iter()
-            .position(|message| message.id == range.start)
+            .position(|message| message.head().id == range.start)
         else {
             return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
         };
         let Some(end) = state
             .messages
             .iter()
-            .position(|message| message.id == range.end)
+            .position(|message| message.head().id == range.end)
         else {
             return Box::pin(async move { Err(ReplaceMessageError::InvalidRange(range)) });
         };
@@ -513,7 +514,7 @@ impl SessionApi for FakeSession {
         let Some(index) = state
             .messages
             .iter()
-            .position(|message| message.id == message_id)
+            .position(|message| message.head().id == message_id)
         else {
             return Box::pin(async move { Err(RewindMessageError::AnchorNotFound(message_id)) });
         };

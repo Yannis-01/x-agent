@@ -7,6 +7,7 @@
 #[path = "support/mod.rs"]
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -25,9 +26,7 @@ use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRange, EffectRollbackReport, HistoryError,
     ReversibleEffect, SessionHistoryApi,
 };
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole,
-};
+use context_management_contracts::session::{Message, MessageBlock, MessageId};
 use core_contracts::{AgentId, SessionId};
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
 use tool_execution_contracts::{
@@ -247,21 +246,27 @@ impl Drop for DbEnvGuard {
 
 /// 含一条工具调用的 assistant 消息；`uuid` 与 `timestamp` 固定，便于断言落库字段。
 fn tool_message(id: &str, tool_use_id: &str, tool_name: &str) -> Message {
-    let mut message = support::assistant_message(id, "working");
-    message.uuid = TOOL_MESSAGE_UUID.to_string();
-    message.timestamp = "2026-12-01T00:00:01.000Z".to_string();
-    message.content = vec![MessageBlock::ToolUse {
-        id: ToolUseId(tool_use_id.to_string()),
-        name: tool_name.to_string(),
-        input: serde_json::json!({"file_path": "note.txt"}),
-    }];
+    let mut message = support::message(
+        id,
+        Message::Assistant,
+        vec![MessageBlock::ToolUse {
+            id: ToolUseId(tool_use_id.to_string()),
+            name: tool_name.to_string(),
+            input: serde_json::json!({"file_path": "note.txt"}),
+        }],
+    );
+    {
+        let head = message.head_mut();
+        head.uuid = TOOL_MESSAGE_UUID.to_string();
+        head.timestamp = "2026-12-01T00:00:01.000Z".to_string();
+    }
     message
 }
 
 /// 含一条 user 提示的消息（时间戳固定，供轮次摘要断言）。
 fn user_message(id: &str, text: &str, timestamp: &str) -> Message {
     let mut message = support::user_message(id, text);
-    message.timestamp = timestamp.to_string();
+    message.head_mut().timestamp = timestamp.to_string();
     message
 }
 
@@ -332,12 +337,13 @@ fn write_input(file: &Path, content: &str) -> serde_json::Value {
     })
 }
 
-/// 一条附件消息：user 侧、种类 `Attachment`、内容块就是载荷（`parts` 不产出，线上是空 user 块）。
+/// 一条 `output_token_usage` 附件消息：不计入轮次，轮次只认真实的用户提示。
 fn attachment_message(id: &str, payload: serde_json::Value, timestamp: &str) -> Message {
-    let mut message = support::user_message(id, "");
-    message.kind = MessageKind::Attachment;
-    message.content = vec![MessageBlock::Attachment(payload)];
-    message.timestamp = timestamp.to_string();
+    let mut message = support::attachment_message("output_token_usage", payload);
+    if let Message::Attachment(body) = &mut message {
+        body.head.id = MessageId(id.to_string());
+        body.head.timestamp = timestamp.to_string();
+    }
     message
 }
 
@@ -1365,11 +1371,11 @@ fn diff_stats_counts_insertions_and_deletions() {
     assert!(changes_for("same\n", "same\n").hunks.is_empty());
 }
 
-/// 消息角色参考值：确认按 user 消息分轮的判定字段。
+/// 消息类型参考值：确认按 user 消息分轮的判定字段。
 #[test]
-fn user_message_role_is_user() {
+fn user_message_is_a_user_message() {
     let message = support::user_message("m1", "hi");
-    assert_eq!(message.role, MessageRole::User);
+    assert!(matches!(message, Message::User(_)));
 }
 
 /// 旧库迁移：缺 `created` / `tool_use_id` 列的库在打开时补列，历史行按「非新建」读回。

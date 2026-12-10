@@ -24,6 +24,7 @@
 //! 状态归属：文件历史只存 SQLite（每文件每次编辑一行 + 每会话每文件一条读取记录），进程内不留
 //! 内存副本；备份文件落在备份根目录下的 `<session_id>/` 子目录，跨进程可读。
 
+use context_management_contracts::session::MessageExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -36,7 +37,7 @@ use context_management_contracts::session::session_history::{
     BackupService, CheckpointCtx, EffectRollbackReport, HistoryError, ReversibleEffect,
 };
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, MessageView, SessionError,
+    Message, MessageBlock, MessageId, MessageView, SessionError,
 };
 use core_contracts::SessionId;
 use hook_management_contracts::ExecuteCodeAgentHookRequest;
@@ -685,7 +686,7 @@ impl FileBackup {
             );
             view.messages
                 .iter()
-                .rposition(|message| message.role == MessageRole::Assistant)
+                .rposition(|message| matches!(message, Message::Assistant(_)))
         });
         let Some(index) = index else {
             return (
@@ -695,7 +696,11 @@ impl FileBackup {
             );
         };
         let message = &view.messages[index];
-        (message.id.clone(), message.uuid.clone(), index as i64)
+        (
+            message.head().id.clone(),
+            message.head().uuid.clone(),
+            index as i64,
+        )
     }
 
     /// 会话备份目录：`<root>/<session_id>`。
@@ -738,7 +743,7 @@ impl FileBackup {
 /// 消息里是否含有指定 ID 的工具调用块。
 fn contains_tool_use(message: &Message, tool_use_id: &str) -> bool {
     message
-        .content
+        .blocks()
         .iter()
         .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == tool_use_id))
 }
@@ -747,17 +752,17 @@ fn contains_tool_use(message: &Message, tool_use_id: &str) -> bool {
 fn message_index(view: &MessageView, message_id: &MessageId) -> Option<i64> {
     view.messages
         .iter()
-        .position(|message| &message.id == message_id)
+        .position(|message| &message.head().id == message_id)
         .and_then(|index| i64::try_from(index).ok())
 }
 
 /// 消息里第一段文本（轮次摘要的提示预览来源）。
 fn message_text(message: &Message) -> String {
     message
-        .content
+        .blocks()
         .iter()
         .find_map(|block| match block {
-            MessageBlock::Text(text) if !text.trim().is_empty() => Some(text.as_str()),
+            MessageBlock::Text { text } if !text.trim().is_empty() => Some(text.as_str()),
             _ => None,
         })
         .unwrap_or_default()
@@ -766,22 +771,24 @@ fn message_text(message: &Message) -> String {
 
 /// 是否是一条**真实用户提示**：轮次边界只认它。
 ///
-/// 会话视图里 `role = User` 的消息并不都是用户提交：附件（`date_change`、`token_usage`、
-/// `output_token_usage`）也是 user 侧、种类是 `Attachment`；压缩摘要是合成消息
+/// 会话视图里的用户消息并不都是用户提交：附件（`date_change`、`token_usage`、
+/// `output_token_usage`）是 `Message::Attachment`；压缩摘要是合成消息
 /// （`synthesized` + `meta.isCompactSummary`）；hook 的 system-reminder 以普通 user 文本注入。
 /// 把它们当轮次起点会把同一轮切碎——文件变更于是被挂到一条空消息上，`messageID` 与
-/// `userPromptPreview` 都指错。工具结果消息是 `role = Tool`，本来就不在候选里。
+/// `userPromptPreview` 都指错。工具结果消息是 `Message::Tool`，本来就不在候选里。
 fn is_user_prompt(message: &Message) -> bool {
-    message.role == MessageRole::User
-        && message.kind == MessageKind::Conversation
-        && !message.synthesized
-        && !is_compact_summary(message)
-        && !is_system_reminder(message)
+    match message {
+        Message::User(body) => {
+            !body.synthesized && !is_compact_summary(message) && !is_system_reminder(message)
+        }
+        _ => false,
+    }
 }
 
 /// 压缩摘要消息（`meta.isCompactSummary = true`）：不是用户提交的提示。
 fn is_compact_summary(message: &Message) -> bool {
     message
+        .head()
         .meta
         .get("isCompactSummary")
         .and_then(serde_json::Value::as_bool)
@@ -943,7 +950,7 @@ impl FileBackupApi for FileBackup {
                     }),
                 }
             }
-            let timestamp = if user.timestamp.is_empty() {
+            let timestamp = if user.head().timestamp.is_empty() {
                 changes
                     .iter()
                     .find(|change| {
@@ -952,7 +959,7 @@ impl FileBackupApi for FileBackup {
                     .map(|change| change.created_at.clone())
                     .unwrap_or_default()
             } else {
-                user.timestamp.clone()
+                user.head().timestamp.clone()
             };
             let mut stats = DiffStats::default();
             for aggregate in &files {
@@ -980,7 +987,7 @@ impl FileBackupApi for FileBackup {
             turns.push(TurnDiff {
                 summary: TurnDiffSummary {
                     turn_index,
-                    message_id: user.id.clone(),
+                    message_id: user.head().id.clone(),
                     user_prompt_preview: preview(&message_text(user)),
                     timestamp,
                     stats,

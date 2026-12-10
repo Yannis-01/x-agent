@@ -7,7 +7,7 @@
 //! 只能异步得到。因此本模块把两者拆开：
 //!
 //! 1. [`TeamContextCache`] 保存"某个会话当前的名册快照"（进程内、`RwLock<HashMap<..>>`）；
-//! 2. 静态段闭包只做一次同步查表：命中就产出一个 [`AttachmentType::TeamContext`] 附件，未命中
+//! 2. 静态段闭包只做一次同步查表：命中就产出一个 `team_context` 文本附件，未命中
 //!    （普通会话、成员会话、或还没缓存过）就**不产出附件**——空段不会往请求里塞一条空消息；
 //! 3. 调用方（团队协调器）在名册变化后用 [`TeamContextCache::refresh`] 重新求值并刷新缓存。
 //!
@@ -24,14 +24,14 @@
 //! 注册与注销的编排在父模块（`team::attachments`）：本模块只提供静态段的内容、缓存与
 //! `TeamContextSerializer`，不直接向附件服务登记任何东西。
 //!
-//! # 序列化
+//! # 附件内容
 //!
-//! 收集结果写进转录时，附件服务按 [`AttachmentType`] 分发到已注册的序列化服务。本模块提供
-//! `TeamContextSerializer`（经 [`serializer`] 交给父模块登记），把 [`TeamContextAttachment`]
-//! 渲染成**一条文本消息**（固定表头 + 团队名 + 每行成员），不写附件块、不带任何路径：
+//! 静态段产出的附件以 `team_context` 为提供方类型，内容是 [`render_text`] 渲染好的名册文本
+//! （固定表头 + 团队名 + 每行成员），不带任何路径或会话标识。附件只保存这一份文本；本模块提供
+//! `TeamContextSerializer`（经 [`serializer`] 交给父模块登记），把它作为**一条用户侧文本消息**
+//! 发给模型：
 //!
-//! - 附件服务对未注册类型的字符串负载有兜底序列化，但兜底会包成附件块，而模型接入层只转发
-//!   文本、工具调用与两种系统内容；遇到附件块会在发出请求前报参数校验错误，对话就停在那里。
+//! - 附件服务对未登记序列化服务的附件不做转换，这样的附件不会进入模型请求。
 //! - 契约没有"注销序列化服务"的接口，因此同一服务上第二次登记同一类型会拿到"已注册"。父模块
 //!   把这种拒绝当作**幂等**（记 DEBUG 后继续），与第二代的静态段登记互不牵连。
 
@@ -43,11 +43,10 @@ use agent_coordination_contracts::subagent::BoxFuture;
 use agent_coordination_contracts::team::{Identity, MemberStatus};
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentSerializeService, AttachmentType,
-};
-use context_management_contracts::session::{Message, SessionError};
+use context_management_contracts::context::context_attachments::AttachmentSerializeService;
+use context_management_contracts::session::{AttachmentMessage, SessionError};
 use core_contracts::SessionId;
+use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 
 use crate::team::archive::TeamArchive;
 use crate::team::observed_status;
@@ -61,8 +60,6 @@ pub const SECTION_NAME: &str = "team_context";
 const HEADER: &str = "Team context (the member roster the leader sees every turn):\n";
 /// 团队名那一行的固定前缀：与表头同语言，名字本身由档案给出。
 const TEAM_LABEL: &str = "team: ";
-/// 负载类型不符时的固定说明：说明哪里不符预期，不转发上游内容。
-const WRONG_PAYLOAD: &str = "the attachment payload is not a team context";
 
 /// 团队上下文附件的载荷（写进转录时序列化为纯文本）。
 ///
@@ -337,28 +334,34 @@ fn status_name(status: MemberStatus) -> &'static str {
     }
 }
 
-/// `AttachmentType::TeamContext` 的序列化服务：一条正文本消息。
+/// `team_context` 附件的序列化服务：附件里的名册文本作为一条用户侧文本消息发给模型。
 ///
-/// 见模块文档：正文必须是文本块而不是附件块，否则模型接入层会拒绝整次请求。
+/// 内容不是字符串或为空时转换失败，这条附件不发给模型（见模块文档）。
 struct TeamContextSerializer;
 
 impl AttachmentSerializeService for TeamContextSerializer {
-    fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        if attachment.r#type != AttachmentType::TeamContext {
-            return Err(SessionError::InvalidInput(WRONG_PAYLOAD.to_owned()));
-        }
-        let payload = attachment
-            .content
-            .downcast_ref::<TeamContextAttachment>()
-            .ok_or_else(|| SessionError::InvalidInput(WRONG_PAYLOAD.to_owned()))?;
-        Ok(render_message(payload))
+    fn serialize_attachment(
+        &self,
+        attachment: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let text = attachment.content.as_str().filter(|text| !text.is_empty());
+        text.map(|text| AdapterMessage {
+            role: Role::User,
+            content: MessageContent::Text(text.to_owned()),
+        })
+        .ok_or_else(|| {
+            SessionError::InvalidInput(format!(
+                "attachment subtype {:?} has no text content",
+                attachment.subtype
+            ))
+        })
     }
 }
 
-/// 把载荷渲染成一条附件类别的用户消息；正文是固定表头 + 团队名 + 逐行成员。
+/// 把载荷渲染成附件文本；正文是固定表头 + 团队名 + 逐行成员。
 ///
 /// 全部文本是英文：静态段直接进入模型上下文，与工具描述、拒绝文案保持同一种语言。
-fn render_message(payload: &TeamContextAttachment) -> Message {
+pub(crate) fn render_text(payload: &TeamContextAttachment) -> String {
     let mut text = String::from(HEADER);
     text.push_str(TEAM_LABEL);
     text.push_str(&payload.team_name);
@@ -367,7 +370,7 @@ fn render_message(payload: &TeamContextAttachment) -> Message {
         text.push_str(line);
         text.push('\n');
     }
-    super::text_message(text)
+    text
 }
 
 #[cfg(test)]

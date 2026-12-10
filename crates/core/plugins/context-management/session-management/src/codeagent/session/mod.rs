@@ -35,5 +35,6 @@ pub mod queries;
 pub mod registry;
 pub mod search;
 mod session;
+pub mod view;
 
 pub use session::{Clock, Random, Session};

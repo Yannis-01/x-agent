@@ -3,6 +3,8 @@
 
 mod support;
 
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{ConversationMessageExt, MessageHeadExt};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -28,7 +30,7 @@ use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionClosedEvent;
 use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
+    ConversationMessage, Message, MessageBlock, MessageHead, MessageId, MessageRevision,
     SessionClosedPayload,
 };
 use context_management_contracts::session_management::compact::TokenWarningState;
@@ -95,7 +97,7 @@ impl ContextTokenMeterApi for FakeMeter {
 
     fn estimate_attachment(
         &self,
-        _attachment: &context_management_contracts::context::context_attachments::Attachment,
+        _attachment: &context_management_contracts::session::AttachmentMessage,
         _model: &ModelRef,
     ) -> Result<TokenEstimate, MeterError> {
         Err(MeterError::EstimateFailed("test".to_owned()))
@@ -237,22 +239,16 @@ fn config() -> AutoCompactConfig {
 
 /// 会话里的一条用户消息。
 fn user_message() -> Message {
-    Message {
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: "hello".to_owned(),
+    }]);
+    body.head = MessageHead {
         id: MessageId("m1".to_owned()),
         uuid: "uuid-1".to_owned(),
-        role: MessageRole::User,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text("hello".to_owned())],
         timestamp: "2026-12-03T00:00:00Z".to_owned(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+        ..MessageHead::new()
+    };
+    Message::User(body)
 }
 
 struct Harness {
@@ -373,7 +369,7 @@ async fn mount_session(
     let session = support::FakeSession::new();
     session.register(&SessionId::from(session_id));
     let mut second = user_message();
-    second.id = MessageId("m2".to_owned());
+    second.head_mut().id = MessageId("m2".to_owned());
     session.set_messages(vec![user_message(), second]);
     root.plugin(support::FakeSessionPlugin, Arc::new(session.clone()))
         .await

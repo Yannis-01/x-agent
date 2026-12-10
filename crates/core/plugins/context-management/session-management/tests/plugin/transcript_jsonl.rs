@@ -5,6 +5,7 @@
 //! 后端配置用 `tempfile::tempdir()` 作 `config_home`；生产写队列参数固定。
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
+use context_management_contracts::transcript::{ConversationEntryInputExt, MessagePayloadExt};
 use std::convert::Infallible;
 use std::future::ready;
 use std::path::Path;
@@ -19,12 +20,14 @@ use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::{
     TranscriptJsonl, TranscriptJsonlApplyError, TranscriptJsonlPrepareError,
 };
 use context_management_contracts::BoxFuture;
+use context_management_contracts::session::MessageBlock;
 use context_management_contracts::transcript::JSONL_BACKEND_KIND;
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::transcript::{
-    AppendReceipt, ChainEntryInput, DeleteReport, EntryInput, EntryRecord, EntryValue, MessageType,
-    OperationId, ReadParams, Revision, StoreError, TranscriptApi, TranscriptError,
-    TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary, TranscriptTarget,
+    AppendReceipt, ChainEntryInput, ConversationEntryInput, DeleteReport, EntryInput, EntryRecord,
+    EntryValue, MessagePayload, OperationId, ReadParams, Revision, StoreError, TranscriptApi,
+    TranscriptError, TranscriptMessageInput, TranscriptStoreBackend, TranscriptSummary,
+    TranscriptTarget,
 };
 use cordis_plugin_sdk::{
     FiberHandle, FiberSnapshot, FiberState, GenerationId, InjectSpec, LifecycleError, Plugin,
@@ -41,33 +44,27 @@ fn config(home: &Path) -> JsonlStoreConfig {
 
 /// 一条用户消息；`uuid` 缺省，由后端生成并经回执返回。
 fn user_input(cwd: &str, text: &str) -> EntryInput {
-    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput {
-        chain: ChainEntryInput {
-            uuid: None,
-            timestamp: "2026-12-02T00:00:00.000Z".into(),
-            is_sidechain: false,
-            cwd: cwd.to_owned(),
-            user_type: "external".into(),
-            version: "1".into(),
-        },
-        meta: Default::default(),
-        r#type: MessageType::User,
-        is_meta: None,
-        is_auto_wake_up: None,
-        is_compact_summary: None,
-        tool_use_result: None,
-        is_visible_in_transcript_only: None,
-        attachment: None,
-        message: Some(serde_json::json!({ "role": "user", "content": text })),
-        entrypoint: None,
-        team_name: None,
-        agent_name: None,
-        prompt_id: None,
-        git_branch: None,
-        slug: None,
-        agent_id: None,
-        source_tool_assistant_uuid: None,
-    }))
+    EntryInput::TranscriptMessage(Box::new(TranscriptMessageInput::User(
+        ConversationEntryInput::new(
+            ChainEntryInput {
+                uuid: None,
+                timestamp: "2026-12-02T00:00:00.000Z".into(),
+                is_sidechain: false,
+                cwd: cwd.to_owned(),
+                user_type: "external".into(),
+                version: "1".into(),
+            },
+            Default::default(),
+            MessagePayload::new(vec![MessageBlock::Text {
+                text: text.to_owned(),
+            }]),
+        ),
+    )))
+}
+
+/// 单个文本块的消息内容在磁盘上的形态（内容块以 `part_type` 判别）。
+fn text_content(text: &str) -> EntryValue {
+    serde_json::json!([{ "part_type": "text", "text": text }])
 }
 
 /// 断言再注册一个**配置不同**的 jsonl 后端被拒：服务里已经有同类后端，且配置指纹不相等（R35）。
@@ -232,7 +229,7 @@ async fn assert_round_trip(service: &TranscriptService, home: &Path, text: &str)
         .unwrap();
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].revision, 0);
-    assert_eq!(records[0].entry["message"]["content"], text);
+    assert_eq!(records[0].entry["message"]["content"], text_content(text));
     session
 }
 
@@ -332,7 +329,7 @@ async fn transcript_jsonl_plugin_registers_the_backend_and_the_service_routes_to
     assert_eq!(records[0].entry["uuid"], receipt.uuid.to_string());
     assert_eq!(
         records[0].entry["message"]["content"],
-        "hello from the plugin"
+        text_content("hello from the plugin")
     );
     // 条目落在 `config_home` 之下：后端的全量扫描能列出这个会话。
     let listed = service.api.list_transcripts(None).await.unwrap();
@@ -488,9 +485,12 @@ async fn provider_restart_keeps_the_registered_backend_and_the_plugin_becomes_ac
     );
     assert_eq!(
         records[0].entry["message"]["content"],
-        "before the provider restart"
+        text_content("before the provider restart")
     );
-    assert_eq!(records[1].entry["message"]["content"], "idempotent entry");
+    assert_eq!(
+        records[1].entry["message"]["content"],
+        text_content("idempotent entry")
+    );
 
     // 服务照常把新会话路由到 jsonl 后端：创建 → 追加 → flush → 读回。
     assert_round_trip(&service, home.path(), "after the provider restart").await;

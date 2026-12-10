@@ -28,11 +28,13 @@ use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginConfig};
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext,
-    AttachmentType, CollectType,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CollectType,
+    attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
 use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::session::AttachmentMessage;
+use context_management_contracts::session::PartKind;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
@@ -54,9 +56,6 @@ use tool_execution_contracts::{
     ToolPreparation, ToolRuntimeService,
 };
 
-use codeagent_plugin_agent_coordination::team::{
-    TeamContextAttachment, TeammateHeartbeatAttachment, TeammateMailboxAttachment,
-};
 use codeagent_plugin_agent_coordination::{
     AgentCoordinationConfig, AgentCoordinationPlugin, GateSettings,
 };
@@ -621,20 +620,20 @@ async fn mounting_publishes_the_slot_and_registers_four_tools() {
         "every registration is enabled: a disabled one is invisible to the model"
     );
 
-    // 静态段：附件服务在位时注册一次静态段与三个序列化器（名册、邮箱、存活状态）。
+    // 静态段：附件服务在位时注册一次静态段与三个序列化服务（名册、邮箱、存活状态）。
     assert_eq!(
         harness.attachments.section_names(),
         vec!["team_context".to_owned()],
         "the team context section is registered once"
     );
     assert_eq!(
-        harness.attachments.serializer_types(),
+        harness.attachments.serializer_subtypes(),
         vec![
-            AttachmentType::TeamContext,
-            AttachmentType::TeammateMailbox,
-            AttachmentType::TeammateHeartbeatStatus,
+            attachment_subtype::TEAM_CONTEXT.to_owned(),
+            attachment_subtype::TEAMMATE_MAILBOX.to_owned(),
+            attachment_subtype::TEAMMATE_HEARTBEAT_STATUS.to_owned(),
         ],
-        "every team attachment type gets its serializer once"
+        "every team attachment subtype gets its serializer once"
     );
 
     // 建队会经真实求值端口刷新缓存，静态段因此对本会话产出一个附件。
@@ -645,20 +644,23 @@ async fn mounting_publishes_the_slot_and_registers_four_tools() {
         .expect("the team is created");
     let emitted = harness
         .attachments
-        .static_attachments(&attachment_context(LEADER_SESSION));
+        .static_attachments(&attachment_context(LEADER_SESSION))
+        .expect("every registered section evaluates");
     assert_eq!(
         emitted.len(),
         1,
         "the cached leader session yields one attachment"
     );
-    let payload = emitted[0]
+    assert_eq!(emitted[0].subtype, attachment_subtype::TEAM_CONTEXT);
+    assert_eq!(emitted[0].part_kind, Some(PartKind::Text));
+    let text = emitted[0]
         .content
-        .downcast_ref::<TeamContextAttachment>()
-        .expect("the attachment keeps its concrete payload");
-    assert_eq!(payload.team_name, TEAM);
+        .as_str()
+        .expect("the attachment carries the rendered roster text");
+    assert!(text.contains(&format!("team: {TEAM}\n")), "{text}");
     assert!(
-        payload.member_lines.is_empty(),
-        "a team without members renders an empty roster"
+        !text.contains("- "),
+        "a team without members renders an empty roster: {text}"
     );
 
     harness.dispose().await;
@@ -1268,7 +1270,7 @@ async fn collect_attachments(
     harness: &PluginHarness,
     session: &str,
     phase: AttachmentCollectPhase,
-) -> Vec<Attachment> {
+) -> Vec<AttachmentMessage> {
     let payload = AttachmentCollectPayload {
         session_id: SessionId::from(session),
         query_source: QuerySource("main".to_owned()),
@@ -1284,7 +1286,7 @@ async fn collect_attachments(
     harness
         .context()
         .waterfall::<AttachmentCollectEvent, _, _>(payload, |payload| async move {
-            Ok::<Vec<Attachment>, cordis_plugin_sdk::CallbackError>(payload.attachments)
+            Ok::<Vec<AttachmentMessage>, cordis_plugin_sdk::CallbackError>(payload.attachments)
         })
         .await
         .expect("the attachment waterfall dispatches")
@@ -1307,18 +1309,18 @@ fn context_assembly() -> AttachmentCollectPhase {
 }
 
 /// 结果里的邮箱附件。
-fn mailboxes(attachments: &[Attachment]) -> Vec<&Attachment> {
+fn mailboxes(attachments: &[AttachmentMessage]) -> Vec<&AttachmentMessage> {
     attachments
         .iter()
-        .filter(|attachment| attachment.r#type == AttachmentType::TeammateMailbox)
+        .filter(|attachment| attachment.subtype == attachment_subtype::TEAMMATE_MAILBOX)
         .collect()
 }
 
 /// 结果里的存活状态附件。
-fn heartbeats(attachments: &[Attachment]) -> Vec<&Attachment> {
+fn heartbeats(attachments: &[AttachmentMessage]) -> Vec<&AttachmentMessage> {
     attachments
         .iter()
-        .filter(|attachment| attachment.r#type == AttachmentType::TeammateHeartbeatStatus)
+        .filter(|attachment| attachment.subtype == attachment_subtype::TEAMMATE_HEARTBEAT_STATUS)
         .collect()
 }
 
@@ -1371,15 +1373,16 @@ async fn the_turn_start_waterfall_injects_the_leader_mailbox_and_drains_it() {
     let injected = collect_attachments(&harness, LEADER_SESSION, turn_start()).await;
     let found = mailboxes(&injected);
     assert_eq!(found.len(), 1, "the leader mailbox yields one attachment");
-    let payload = found[0]
+    // 附件只保存渲染好的文本（表头、团队、收件人，再是每条消息一行）。
+    let text = found[0]
         .content
-        .downcast_ref::<TeammateMailboxAttachment>()
-        .expect("the attachment keeps its concrete payload");
-    assert_eq!(payload.team_name, TEAM);
-    assert_eq!(payload.recipient, "leader");
+        .as_str()
+        .expect("the attachment carries the rendered mailbox text");
+    assert!(text.contains(&format!("team: {TEAM}\n")), "{text}");
+    assert!(text.contains("recipient: leader\n"), "{text}");
     assert!(
-        !payload.entries.is_empty(),
-        "the settled report is in the payload"
+        text.contains("\n- from "),
+        "the settled report is in the attachment: {text}"
     );
 
     // 游标在追加之后推进：同一批消息不会成为下一轮的新用户消息。
@@ -1431,13 +1434,15 @@ async fn the_context_assembly_waterfall_injects_the_team_heartbeat() {
     let injected = collect_attachments(&harness, LEADER_SESSION, context_assembly()).await;
     let found = heartbeats(&injected);
     assert_eq!(found.len(), 1, "the leader sees one heartbeat attachment");
-    let payload = found[0]
+    // 附件只保存渲染好的文本（表头、团队，再是每个成员一行）。
+    let text = found[0]
         .content
-        .downcast_ref::<TeammateHeartbeatAttachment>()
-        .expect("the attachment keeps its concrete payload");
-    assert_eq!(payload.team_name, TEAM);
-    assert_eq!(payload.reports.len(), 1, "one report per roster member");
-    assert_eq!(payload.reports[0].member_name, MEMBER);
+        .as_str()
+        .expect("the attachment carries the rendered heartbeat text");
+    assert!(text.contains(&format!("team: {TEAM}\n")), "{text}");
+    let reports: Vec<&str> = text.lines().filter(|line| line.starts_with("- ")).collect();
+    assert_eq!(reports.len(), 1, "one report per roster member: {text}");
+    assert!(reports[0].starts_with(&format!("- {MEMBER}:")), "{text}");
 
     harness.agent.release_waits();
     harness.dispose().await;

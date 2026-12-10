@@ -1,4 +1,5 @@
 use context_management_contracts::BoxFuture;
+use context_management_contracts::transcript::EntryTypeExt;
 use context_management_contracts::transcript::transcript::{
     AppendReceipt, DeleteReport, EntryInput, EntryRecord, EntryType, EntryValue, OperationId,
     ReadParams, Revision, StoreError, SubSessionSummary, TranscriptApi, TranscriptError,
@@ -402,9 +403,9 @@ fn registry_poisoned(session_id: &str) -> TranscriptError {
     }
 }
 
-/// 把调用方条目转换为条目 JSON。磁盘 `type`/`subtype` 判别规则见文档 3.1.6.5；
-/// 链字段（uuid/parent）由后端在追加时补齐。
-fn entry_value(input: EntryInput) -> EntryValue {
+/// 把调用方条目转换为条目 JSON，即写入后端前的最后一步。磁盘 `type`/`subtype` 判别规则见
+/// 文档 3.1.6.5；链字段（uuid/parent）由后端在追加时补齐。测试夹具用它构造与磁盘一致的条目。
+pub fn entry_value(input: EntryInput) -> EntryValue {
     match input {
         EntryInput::Summary(message) => tagged_kind(EntryType::Summary, &message),
         EntryInput::CustomTitle(message) => tagged_kind(EntryType::CustomTitle, &message),
@@ -440,24 +441,14 @@ fn entry_value(input: EntryInput) -> EntryValue {
             tagged_kind(EntryType::SessionTokensAccumulated, &message)
         }
         EntryInput::LegacyProgress(message) => tagged_kind(EntryType::LegacyProgress, &message),
+        // 消息条目的 `type` 由条目自身的枚举标签给出，与消息类型一致。
         EntryInput::TranscriptMessage(message) => {
-            let role = match message.r#type {
-                context_management_contracts::transcript::transcript::MessageType::User => "user",
-                context_management_contracts::transcript::transcript::MessageType::Assistant => {
-                    "assistant"
-                }
-                context_management_contracts::transcript::transcript::MessageType::System => {
-                    "system"
-                }
-                context_management_contracts::transcript::transcript::MessageType::Attachment => {
-                    "attachment"
-                }
-            };
-            tagged(role, &*message)
+            serde_json::to_value(&*message).unwrap_or(serde_json::Value::Null)
         }
         // system 二级判别成员：type=system + subtype。
         EntryInput::RevertBoundary(input) => tagged_kind(EntryType::RevertBoundary, &input),
         EntryInput::CompactBoundary(input) => tagged_kind(EntryType::CompactBoundary, &input),
+        EntryInput::SessionInit(input) => tagged_kind(EntryType::SessionInit, &input),
     }
 }
 

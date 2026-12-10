@@ -1,6 +1,8 @@
 #[path = "support/mod.rs"]
 mod support;
 
+#[path = "plugin/attachment_view.rs"]
+mod attachment_view;
 #[path = "plugin/codeagent_session.rs"]
 mod codeagent_session;
 #[path = "plugin/codeagent_session_archive.rs"]

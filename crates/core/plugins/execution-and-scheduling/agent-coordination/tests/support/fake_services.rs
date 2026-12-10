@@ -31,8 +31,8 @@ use configuration_and_feature_flags_contracts::{
     FeatureAttributes, FeatureEvaluation, FeatureFlagBackend, FeatureFlagSdk, FeatureSource,
 };
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentContext, AttachmentSectionHandle, AttachmentSerializeService,
-    AttachmentType, ContextAttachmentsApi, SessionWriteError, StaticAttachmentProvider,
+    AttachmentCollectPayload, AttachmentContext, AttachmentSectionHandle,
+    AttachmentSerializeService, ContextAttachmentsApi, StaticAttachmentProvider,
 };
 use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
 use fs_contracts::{
@@ -85,15 +85,17 @@ use context_management_contracts::session::session_meta::{
     SetSessionMetaParams,
 };
 use context_management_contracts::session::{
-    AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
-    DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
-    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
-    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi, SessionContext,
-    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    AppendMessageError, AttachmentMessage, CloseReport, CreateSessionParams,
+    CrossProjectResumeResult, DeleteMessageError, ExportResponse, ForkError, ForkOptions,
+    ForkOutcome, InsertMessageError, ListSessionsParams, Message, MessageId, MessageRange,
+    MessageRevision, MessageView, ReplaceMessageError, ResetMessagesError, RewindMessageError,
+    SessionApi, SessionContext, SessionDirectory, SessionError, SessionHandle, SessionInfo,
+    SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::{BoxFuture, SessionId};
 use core_contracts::CancellationToken;
+use core_contracts::structured_model::AdapterMessage;
 use subagent_management_contracts::{
     AgentCatalogError, AgentConfig, AgentDefinition, AgentFields, AgentPermissionMode,
     AgentProvider, AgentProviderId, AgentSource, SubagentCatalogBackend, SubagentCatalogService,
@@ -2724,7 +2726,7 @@ pub struct FakeAttachments {
 #[derive(Default)]
 struct FakeAttachmentsState {
     /// 已注册的序列化器，按注册顺序。
-    serializers: Vec<(AttachmentType, Box<dyn AttachmentSerializeService>)>,
+    serializers: Vec<(String, Box<dyn AttachmentSerializeService>)>,
     /// 已注册的静态段：编号、名称、求值函数。
     sections: Vec<(u64, String, Arc<StaticAttachmentProvider>)>,
 }
@@ -2751,17 +2753,20 @@ impl FakeAttachments {
             .collect()
     }
 
-    /// 已注册的序列化器类型，按注册顺序。
-    pub fn serializer_types(&self) -> Vec<AttachmentType> {
+    /// 已注册的序列化服务对应的提供方类型，按注册顺序。
+    pub fn serializer_subtypes(&self) -> Vec<String> {
         self.locked()
             .serializers
             .iter()
-            .map(|(kind, _)| *kind)
+            .map(|(subtype, _)| subtype.clone())
             .collect()
     }
 
     /// 按请求对全部静态段求值（等价于 `ContextAttachmentsService` 的静态段入口）。
-    pub fn static_attachments(&self, context: &AttachmentContext) -> Vec<Attachment> {
+    pub fn static_attachments(
+        &self,
+        context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, SessionError> {
         ContextAttachmentsApi::static_attachments(self, context)
     }
 
@@ -2774,47 +2779,63 @@ impl FakeAttachments {
 }
 
 impl ContextAttachmentsApi for FakeAttachments {
-    /// 按注册顺序对每个静态段求值并汇总。
-    fn static_attachments(&self, context: &AttachmentContext) -> Vec<Attachment> {
-        self.locked()
-            .sections
-            .iter()
-            .flat_map(|(_, _, provider)| provider(context))
-            .collect()
+    /// 替身不派发收集 waterfall：没有订阅方时累加器里的附件原样返回。
+    fn collect_attachments<'a>(
+        &'a self,
+        payload: AttachmentCollectPayload,
+    ) -> BoxFuture<'a, Result<Vec<AttachmentMessage>, SessionError>> {
+        Box::pin(async move { Ok(payload.attachments) })
     }
 
-    /// 按附件类型找已注册的序列化器并渲染。
-    fn attachment_message(&self, attachment: &Attachment) -> Result<Message, SessionWriteError> {
+    /// 按注册顺序对每个静态段求值并汇总；某一段求值失败时原样返回它的错误。
+    fn static_attachments(
+        &self,
+        context: &AttachmentContext,
+    ) -> Result<Vec<AttachmentMessage>, SessionError> {
         let state = self.locked();
-        let Some((_, serializer)) = state
+        let mut attachments = Vec::new();
+        for (_, _, provider) in &state.sections {
+            attachments.extend(provider(context)?);
+        }
+        Ok(attachments)
+    }
+
+    /// 按附件的提供方类型找已注册的序列化服务并转换；没有登记的服务时按契约返回
+    /// `SessionError::InvalidInput`，转换失败时返回序列化服务给出的错误。
+    fn serialize_attachment(
+        &self,
+        _session_id: &SessionId,
+        message: &AttachmentMessage,
+    ) -> Result<AdapterMessage, SessionError> {
+        let state = self.locked();
+        state
             .serializers
             .iter()
-            .find(|(registered, _)| *registered == attachment.r#type)
-        else {
-            return Err(SessionWriteError::SerializationFailed {
-                attachment_type: attachment.r#type,
-            });
-        };
-        serializer
-            .serialize_attachment(attachment)
-            .map_err(Into::into)
+            .find(|(registered, _)| registered == &message.subtype)
+            .ok_or_else(|| {
+                SessionError::InvalidInput(format!(
+                    "no serializer registered for attachment subtype {:?}",
+                    message.subtype
+                ))
+            })
+            .and_then(|(_, serializer)| serializer.serialize_attachment(message))
     }
 
-    /// 登记一个序列化器；同一类型重复登记按契约拒绝。
+    /// 登记一个序列化服务；同一提供方类型重复登记按契约拒绝。
     fn register_attachment_serialize_service(
         &self,
-        attachment_type: AttachmentType,
+        subtype: &str,
         serializer: Box<dyn AttachmentSerializeService>,
     ) -> Result<(), SessionError> {
         let mut state = self.locked();
         if state
             .serializers
             .iter()
-            .any(|(registered, _)| *registered == attachment_type)
+            .any(|(registered, _)| registered == subtype)
         {
             return Err(SessionError::InvalidInput("already registered".to_owned()));
         }
-        state.serializers.push((attachment_type, serializer));
+        state.serializers.push((subtype.to_owned(), serializer));
         Ok(())
     }
 

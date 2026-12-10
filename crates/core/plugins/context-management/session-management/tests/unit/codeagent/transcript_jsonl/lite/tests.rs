@@ -56,12 +56,7 @@ fn message_line(
 
 /// 一条 `user` 行，`message.content` 为字符串 `text`。
 fn user_line(n: usize, text: &str, timestamp: Option<&str>) -> Vec<u8> {
-    message_line(
-        "user",
-        n,
-        timestamp,
-        json!({"role": "user", "content": text}),
-    )
+    message_line("user", n, timestamp, json!({"content": text}))
 }
 
 /// 一条 `assistant` 行。
@@ -70,7 +65,7 @@ fn assistant_line(n: usize, timestamp: Option<&str>) -> Vec<u8> {
         "assistant",
         n,
         timestamp,
-        json!({"role": "assistant", "content": [{"type": "text", "text": "ok"}]}),
+        json!({"content": [{"part_type": "text", "text": "ok"}]}),
     )
 }
 
@@ -313,9 +308,9 @@ async fn first_prompt_prefers_first_prompt_entry_then_user_text_and_truncates() 
             "user",
             1,
             None,
-            json!({"role": "user", "content": [
-                {"type": "text", "text": "block text"},
-                {"type": "text", "text": "second block"},
+            json!({"content": [
+                {"part_type": "text", "text": "block text"},
+                {"part_type": "text", "text": "second block"},
             ]}),
         ),
     );
@@ -357,16 +352,16 @@ async fn first_prompt_skips_meta_users_and_content_without_text() {
     write_file(
         &p(SESSION_A),
         [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"role": "user", "content": "meta"}})),
-            line(json!({"type": "user", "uuid": "u-2", "isMeta": true, "message": {"role": "user", "content": [{"type": "text", "text": "meta block"}]}})),
-            line(json!({"type": "user", "uuid": "u-3", "message": {"role": "user", "content": 42}})),
-            line(json!({"type": "user", "uuid": "u-4", "message": {"role": "user", "content": {"role": "user", "content": "nested"}}})),
-            line(json!({"type": "user", "uuid": "u-5", "message": {"role": "user", "content": ""}})),
-            line(json!({"type": "user", "uuid": "u-6", "message": {"role": "user", "content": [{"type": "image"}, {"type": "text", "text": ""}]}})),
-            line(json!({"type": "user", "uuid": "u-7", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t"}]}})),
-            line(json!({"type": "user", "uuid": "u-8", "message": {"role": "user", "content": []}})),
-            line(json!({"type": "assistant", "uuid": "a-1", "message": {"role": "assistant", "content": "assistant text"}})),
-            line(json!({"type": "user", "uuid": "u-9", "message": {"role": "user", "content": [{"type": "text", "text": "real"}]}})),
+            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"content": "meta"}})),
+            line(json!({"type": "user", "uuid": "u-2", "isMeta": true, "message": {"content": [{"part_type": "text", "text": "meta block"}]}})),
+            line(json!({"type": "user", "uuid": "u-3", "message": {"content": 42}})),
+            line(json!({"type": "user", "uuid": "u-4", "message": {"content": {"role": "user", "content": "nested"}}})),
+            line(json!({"type": "user", "uuid": "u-5", "message": {"content": ""}})),
+            line(json!({"type": "user", "uuid": "u-6", "message": {"content": [{"part_type": "image"}, {"part_type": "text", "text": ""}]}})),
+            line(json!({"type": "user", "uuid": "u-7", "message": {"content": [{"part_type": "tool_result", "tool_use_id": "t"}]}})),
+            line(json!({"type": "user", "uuid": "u-8", "message": {"content": []}})),
+            line(json!({"type": "assistant", "uuid": "a-1", "message": {"content": "assistant text"}})),
+            line(json!({"type": "user", "uuid": "u-9", "message": {"content": [{"part_type": "text", "text": "real"}]}})),
         ]
         .concat(),
     );
@@ -374,7 +369,7 @@ async fn first_prompt_skips_meta_users_and_content_without_text() {
     write_file(
         &p(SESSION_B),
         [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"role": "user", "content": "meta"}})),
+            line(json!({"type": "user", "uuid": "u-1", "isMeta": true, "message": {"content": "meta"}})),
             assistant_line(2, None),
         ]
         .concat(),
@@ -393,8 +388,8 @@ async fn first_prompt_skips_meta_users_and_content_without_text() {
     write_file(
         &p(SESSION_D),
         [
-            line(json!({"type": "user", "uuid": "u-1", "isMeta": null, "message": {"role": "user", "content": "null meta"}})),
-            line(json!({"type": "user", "uuid": "u-2", "isMeta": false, "message": {"role": "user", "content": "false meta"}})),
+            line(json!({"type": "user", "uuid": "u-1", "isMeta": null, "message": {"content": "null meta"}})),
+            line(json!({"type": "user", "uuid": "u-2", "isMeta": false, "message": {"content": "false meta"}})),
         ]
         .concat(),
     );
@@ -467,9 +462,9 @@ async fn scan_counts_messages_exactly_even_beyond_tail_window() {
         bytes.extend(assistant_line(n, None));
     }
     bytes.extend(line(
-        json!({"type": "system", "uuid": "s-1", "message": {"role": "system", "content": "sys"}}),
+        json!({"type": "system", "uuid": "s-1", "message": {"content": "sys"}}),
     ));
-    bytes.extend(line(json!({"type": "attachment", "uuid": "t-1", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t"}]}})));
+    bytes.extend(line(json!({"type": "attachment", "uuid": "t-1", "subtype": "date_change", "content": "2026-12-08"})));
     bytes.extend(b"{broken json\n\n");
     bytes.extend(assistant_line(2998, Some(&iso(59))));
     bytes.extend(line(
@@ -556,9 +551,9 @@ async fn scan_falls_back_to_file_mtime_when_no_timestamp_is_parseable() {
     write_file_with_mtime(
         &p(SESSION_A),
         [
-            line(json!({"type": "user", "uuid": "u-1", "message": {"role": "user", "content": "a"}})),
-            line(json!({"type": "user", "uuid": "u-2", "timestamp": null, "message": {"role": "user", "content": "a"}})),
-            line(json!({"type": "user", "uuid": "u-3", "timestamp": "yesterday", "message": {"role": "user", "content": "a"}})),
+            line(json!({"type": "user", "uuid": "u-1", "message": {"content": "a"}})),
+            line(json!({"type": "user", "uuid": "u-2", "timestamp": null, "message": {"content": "a"}})),
+            line(json!({"type": "user", "uuid": "u-3", "timestamp": "yesterday", "message": {"content": "a"}})),
         ]
         .concat(),
         mtime,
@@ -666,7 +661,7 @@ async fn scan_ignores_non_project_entries_and_nested_directories() {
 fn count_file_counts_every_parsed_line_including_unterminated_and_long_ones() {
     // 单行 300KB：`read_until` 读进复用缓冲，不受行长限制。
     let mut bytes = format!(
-        "{{\"type\":\"user\",\"uuid\":\"u-1\",\"timestamp\":\"{}\",\"message\":{{\"role\":\"user\",\"content\":\"{}\"}}}}\n",
+        "{{\"type\":\"user\",\"uuid\":\"u-1\",\"timestamp\":\"{}\",\"message\":{{\"content\":\"{}\"}}}}\n",
         iso(5),
         "x".repeat(300 * 1024)
     )
@@ -712,7 +707,7 @@ async fn timestamps_come_from_the_whole_file_even_when_the_last_line_exceeds_the
         "assistant",
         2,
         Some(&iso(40)),
-        json!({"role": "assistant", "content": [{"type": "text", "text": "x".repeat(200 * 1024)}]}),
+        json!({"content": [{"part_type": "text", "text": "x".repeat(200 * 1024)}]}),
     );
     let bytes = [user_line(1, "first", Some(&iso(10))), giant].concat();
     assert!(bytes.len() as u64 > TAIL_WINDOW_BYTES);

@@ -39,7 +39,7 @@ sequenceDiagram
     CO->>CO: 把 task_id 写回名册成员行（终止路径据此请求 stop）
     loop 每个 Turn
         LO->>CA: emit context/attachments（CollectType::TurnStart，累加式 waterfall）
-        CA-->>LO: payload.attachments（AttachmentType::Steer、AttachmentType::TeammateMailbox）
+        CA-->>LO: payload.attachments（steer、teammate_mailbox 文本附件）
         LO->>LO: 模型推理 → 工具调用
         LO->>TRT: prepare(ToolCall, ToolCallContext) → invoke(ToolPreparedCall)
         LO->>AR: emit agent-runtime/loop-stage（TurnStart / Before(phase) / After{..} / TurnEnd）
@@ -70,7 +70,7 @@ sequenceDiagram
 
    两队列**严格 FIFO、没有优先级档位**。优先级只存在于**团队侧的选消息顺序**（见关键点 11）：投递哪一条消息由团队侧决定，一旦投给 Runtime，就按 FIFO 执行，运行时不提供抢占或插队语义。
 
-5. **插话注入路径**：插队输入不进入当前 Turn 的上下文，而是在**下一轮 `TurnStart` 的 `context/attachments` waterfall** 中以 `AttachmentType::Steer` 注入，且**只注入 `prompt.text`**（`PromptPart` 不进附件）。这条路径同时是 leader 注入与邮箱排空的唯一入口，团队不自建消息注入通道。
+5. **插话注入路径**：插队输入不进入当前 Turn 的上下文，而是在**下一轮 `TurnStart` 的 `context/attachments` waterfall** 中以 `steer` 文本附件注入，且**只注入 `prompt.text`**（`PromptPart` 不进附件）。这条路径同时是 leader 注入与邮箱排空的唯一入口，团队不自建消息注入通道。
 
 6. **`abort` 是 Run 级，没有 per-turn 取消**：`abort(session_id)` 只中断当前活动 Run，返回 `AbortReceipt{instance_id, run_id, disposition}`，`AbortDisposition::{Accepted, AlreadyInterrupting, NotRunning, StaleRun}`；**排队输入不受影响**，Run 结束后仍会依次执行。旧稿"work 取消令牌 = 只停当前轮、不退出主循环""Escape 只取消当前操作"的能力**没有对应 API**，本期不支持；需要"停手"只能 abort 整个 Run，需要"保留成员"就把实例留着（abort 不 dispose）。
 
@@ -107,7 +107,7 @@ sequenceDiagram
 | 成员动作（业务语义） | 调用形态 | 动作链 | 结果与边界 |
 |---|---|---|---|
 | 发消息（成员 ↔ 成员 / 成员 → leader，F-TC-09） | `SendMessage` 工具（含团队参数的团队路径）/ REST `POST /team/{teamName}/messages` | `AgentTeam::send_message` → 收件人邮箱一次追加 → `team.inbox.message` | 不触碰任何 Run；收件人空闲也照常落盘，下次 `run_agent` 的 `TurnStart` 读到；只接受纯文本广播 |
-| 插话（用户 / leader 给运行中成员补充输入） | `run_agent(steer = Some(true))`（或 `None`） | 入插队队列 → 下一轮 `TurnStart` 以 `AttachmentType::Steer` 注入 | 只注入 `prompt.text`；不改当前 Turn 的模型请求与工具执行；不改 `AgentOptions` |
+| 插话（用户 / leader 给运行中成员补充输入） | `run_agent(steer = Some(true))`（或 `None`） | 入插队队列 → 下一轮 `TurnStart` 以 `steer` 文本附件注入 | 只注入 `prompt.text`；不改当前 Turn 的模型请求与工具执行；不改 `AgentOptions` |
 | 追加输入（等当前 Run 结束再说） | `run_agent(steer = Some(false))` | 入 followup 队列，当前 Run 结束后作为新 Run 起点 | 两队列严格 FIFO、无优先级；不改变档案的 `idle` 之外可见状态 |
 | 唤醒空闲成员 | `run_agent`（身份字段与实例当前身份一致） | 在既有实例上 `Started{run_id}`；档案转 `running` | 身份字段不一致 → `AgentError::AgentOptionsConflict`，必须先 `dispose` 重建 |
 | 请求关闭（协商退出，F-TC-14） | `AgentTeam::shutdown_member` / REST `POST /team/{teamName}/members/{memberName}/shutdown` | 写退出请求到成员邮箱（档案转 `shutdown_requested`） | 不 abort；成员决定接受或带原因拒绝；接受后等当前操作返回才终止；"已请求退出"≠"已退出" |

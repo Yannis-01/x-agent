@@ -20,10 +20,12 @@
 //! 返回 `Ok(())`、不追加附件、也不记日志。其余失败（档案、运行时）交给调用方，Mapper 记一条只带
 //! 稳定错误码的 WARN 后继续本轮收集。
 //!
-//! # 序列化
+//! # 附件内容
 //!
-//! [`TeammateHeartbeatAttachment`] 写进转录时渲染成一条文本消息（表头 + 团队 + 每个成员一行），
-//! 不写附件块：兜底序列化会包成附件块，而模型接入层会拒绝整次请求。
+//! 收集时就把 [`TeammateHeartbeatAttachment`] 渲染成文本（表头 + 团队 + 每个成员一行），附件以
+//! `teammate_heartbeat_status` 为提供方类型、只保存这一份文本。本模块为它提供的序列化服务
+//! （见 [`serializer`]）把这段文本作为一条用户侧文本消息发给模型；附件服务对未登记序列化服务
+//! 的附件不做转换，这样的附件不会进入模型请求。
 
 use std::io;
 use std::sync::Arc;
@@ -32,11 +34,11 @@ use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::BoxFuture;
 use agent_coordination_contracts::team::{AgentTeam, LivenessReport, MemberPhase};
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSerializeService,
-    AttachmentType,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentSerializeService,
+    attachment_subtype,
 };
 use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
-use context_management_contracts::session::{Message, SessionError};
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext};
 
 use super::IdentitySource;
@@ -51,8 +53,6 @@ const TEAM_LABEL: &str = "team: ";
 const ALIVE_LABEL: &str = "alive";
 /// 判定失联的成员行。
 const UNALIVE_LABEL: &str = "not alive";
-/// 负载类型不符时的固定说明：说明哪里不符预期，不转发上游内容。
-const WRONG_PAYLOAD: &str = "the attachment payload is not a teammate heartbeat status";
 
 /// 团队存活状态附件的载荷（写进转录时序列化为纯文本）。
 ///
@@ -93,9 +93,11 @@ impl HeartbeatSource for TeamHeartbeat {
     }
 }
 
-/// 造一份 `AttachmentType::TeammateHeartbeatStatus` 的序列化服务，交给父模块登记。
+/// 造一份 `teammate_heartbeat_status` 附件的序列化服务，交给父模块登记。
+///
+/// 内容是收集时渲染好的文本，所以与父模块的文本序列化服务是同一份实现。
 pub(crate) fn serializer() -> Box<dyn AttachmentSerializeService> {
-    Box::new(TeammateHeartbeatSerializer)
+    super::text_serializer()
 }
 
 /// 按 `ContextAssembly` 的收集载荷追加一个存活状态附件；没有可注内容时保持载荷不变。
@@ -130,13 +132,15 @@ pub(crate) async fn collect(
     if reports.is_empty() {
         return Ok(());
     }
-    payload.attachments.push(Attachment {
-        r#type: AttachmentType::TeammateHeartbeatStatus,
-        content: Arc::new(TeammateHeartbeatAttachment {
-            team_name: identity.team_name,
-            reports,
-        }),
-    });
+    // 附件只保存渲染好的文本：界面上按文本片段显示，发给模型的消息由序列化服务从它得到。
+    let attachment = TeammateHeartbeatAttachment {
+        team_name: identity.team_name,
+        reports,
+    };
+    payload.attachments.push(AttachmentMessage::text(
+        attachment_subtype::TEAMMATE_HEARTBEAT_STATUS,
+        render_text(&attachment),
+    ));
     Ok(())
 }
 
@@ -177,25 +181,8 @@ pub(crate) fn register(
         .map_err(|_| io::Error::other("the teammate heartbeat mapper could not be registered"))
 }
 
-/// `AttachmentType::TeammateHeartbeatStatus` 的序列化服务：一条正文本消息。
-struct TeammateHeartbeatSerializer;
-
-impl AttachmentSerializeService for TeammateHeartbeatSerializer {
-    /// 把载荷渲染成一条附件类别的用户消息。
-    fn serialize_attachment(&self, attachment: &Attachment) -> Result<Message, SessionError> {
-        if attachment.r#type != AttachmentType::TeammateHeartbeatStatus {
-            return Err(SessionError::InvalidInput(WRONG_PAYLOAD.to_owned()));
-        }
-        let payload = attachment
-            .content
-            .downcast_ref::<TeammateHeartbeatAttachment>()
-            .ok_or_else(|| SessionError::InvalidInput(WRONG_PAYLOAD.to_owned()))?;
-        Ok(render_message(payload))
-    }
-}
-
-/// 把载荷渲染成一条附件类别的用户消息；正文是固定表头 + 团队 + 每个成员一行。
-fn render_message(payload: &TeammateHeartbeatAttachment) -> Message {
+/// 把载荷渲染成附件文本；正文是固定表头 + 团队 + 每个成员一行。
+pub(crate) fn render_text(payload: &TeammateHeartbeatAttachment) -> String {
     let mut text = String::from(HEADER);
     text.push_str(TEAM_LABEL);
     text.push_str(&payload.team_name);
@@ -204,7 +191,7 @@ fn render_message(payload: &TeammateHeartbeatAttachment) -> Message {
         text.push_str(&report_line(report));
         text.push('\n');
     }
-    super::text_message(text)
+    text
 }
 
 /// 一个成员的观测行：成员名、阶段、存活与否；失联时带上超过阈值的时长。

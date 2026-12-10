@@ -15,7 +15,7 @@ use configuration_and_feature_flags_contracts::services::SettingsProvider;
 use context_management_contracts::context::service::ContextTokenMeterService;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageId, MessageKind};
+use context_management_contracts::session::{Message, MessageExt, MessageId};
 use context_management_contracts::session_management::compact::compact::CompactCompletedArgs;
 use context_management_contracts::session_management::compact::{
     CompactError, CompactRequest, CompactTrigger, CompactionResult, PreCompactPayload,
@@ -138,7 +138,7 @@ impl CompactPrepare {
         messages: Vec<Message>,
         config: PrepareConfig,
     ) -> Result<(), &'static str> {
-        let Some(anchor) = messages.last().map(|message| message.id.clone()) else {
+        let Some(anchor) = messages.last().map(|message| message.head().id.clone()) else {
             return Err("not_enough_messages");
         };
         let fingerprint = scope_prefix_fingerprint(&messages);
@@ -354,7 +354,7 @@ impl CompactPrepare {
         payload
             .messages
             .iter()
-            .position(|message| message.id == scope.anchor)
+            .position(|message| message.head().id == scope.anchor)
             .map(|anchor_index| (anchor_index, summary_text.clone()))
     }
 
@@ -593,8 +593,8 @@ fn last_boundary_id(messages: &[Message]) -> Option<MessageId> {
     messages
         .iter()
         .rev()
-        .find(|message| message.kind == MessageKind::CompactBoundary)
-        .map(|message| message.id.clone())
+        .find(|message| matches!(message, Message::CompactBoundary(_)))
+        .map(|message| message.head().id.clone())
 }
 
 /// 两个插件的业务调用上下文：主体为插件名，超时 5 秒。

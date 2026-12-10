@@ -1,20 +1,24 @@
-//! 团队邮箱 Mapper：有未读消息才追加一个 `TeammateMailbox` 附件，空邮箱与无身份都不追加。
+//! 团队邮箱 Mapper：有未读消息才追加一个 `teammate_mailbox` 附件，空邮箱与无身份都不追加。
 //!
 //! 用例只需要两个替身：身份层（按会话给固定身份）与邮箱层（按固定列表回答 `pending`）。
 //! 入口见 `src/team/attachments/mailbox.rs` 里的 `#[cfg(test)] #[path]`。
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Mutex, MutexGuard};
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::BoxFuture;
 use agent_coordination_contracts::team::{Identity, MailboxEntry, TeamRole};
+use context_management_contracts::context::context_attachments::attachment_subtype;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentType,
+    AttachmentCollectPayload, AttachmentCollectPhase,
 };
 use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::session::{Message, MessageBlock, SessionError};
+use context_management_contracts::session::PartKind;
+use context_management_contracts::session::{AttachmentMessage, AttachmentMessageExt};
+use core_contracts::structured_model::{AdapterMessage, MessageContent, Role};
 use core_contracts::{AgentId, CancellationToken, ModelRef, SessionId, TurnId};
+use serde_json::json;
 
 use super::*;
 use crate::team::mailbox::NewMailboxEntry;
@@ -254,16 +258,12 @@ fn turn_start() -> AttachmentCollectPhase {
     }
 }
 
-/// 从一条消息里取出纯文本；出现非文本块即断言失败。
-fn text_of(message: &Message) -> String {
-    message
-        .content
-        .iter()
-        .map(|block| match block {
-            MessageBlock::Text(text) => text.as_str(),
-            other => panic!("a team attachment must be plain text, got {other:?}"),
-        })
-        .collect()
+/// 从模型消息里取出纯文本；出现非文本内容即断言失败。
+fn text_of(message: &AdapterMessage) -> &str {
+    match &message.content {
+        MessageContent::Text(text) => text,
+        other => panic!("a team attachment must be plain text, got {other:?}"),
+    }
 }
 
 #[tokio::test]
@@ -279,10 +279,10 @@ async fn pending_entries_become_exactly_one_attachment_and_advance_the_cursor() 
     let mailbox = FakeMailbox::with_entries(entries.clone());
     let mut payload = payload(SESSION, turn_start());
     // 别的监听器已经追加过附件：本层必须追加而不是替换。
-    payload.attachments.push(Attachment {
-        r#type: AttachmentType::Steer,
-        content: Arc::new("an earlier listener".to_owned()),
-    });
+    payload.attachments.push(AttachmentMessage::new(
+        attachment_subtype::STEER,
+        json!("an earlier listener"),
+    ));
 
     collect(&identity, &mailbox, &mut payload)
         .await
@@ -294,26 +294,25 @@ async fn pending_entries_become_exactly_one_attachment_and_advance_the_cursor() 
         "the mailbox attachment is appended after the existing one"
     );
     assert_eq!(
-        payload.attachments[0].r#type,
-        AttachmentType::Steer,
+        payload.attachments[0].subtype,
+        attachment_subtype::STEER,
         "another listener's attachment survives"
     );
     assert_eq!(
-        payload.attachments[1].r#type,
-        AttachmentType::TeammateMailbox
+        payload.attachments[1].subtype,
+        attachment_subtype::TEAMMATE_MAILBOX
     );
-    let content = payload.attachments[1]
-        .content
-        .downcast_ref::<TeammateMailboxAttachment>()
-        .expect("the payload keeps its concrete type");
+    // 附件只保存渲染好的文本：界面上显示为文本片段，模型消息由序列化服务从它得到。
     assert_eq!(
-        content,
-        &TeammateMailboxAttachment {
+        payload.attachments[1].content,
+        json!(render_text(&TeammateMailboxAttachment {
             team_name: TEAM.to_owned(),
             recipient: MEMBER.to_owned(),
             entries,
-        }
+        })),
+        "the attachment carries the rendered mailbox and nothing else"
     );
+    assert_eq!(payload.attachments[1].part_kind, Some(PartKind::Text));
     assert_eq!(
         mailbox.calls().as_slice(),
         &[PendingCall {
@@ -459,16 +458,16 @@ async fn a_cursor_failure_does_not_undo_the_injected_attachment() {
         "the attachment was appended before the cursor write was attempted"
     );
     assert_eq!(
-        payload.attachments[0].r#type,
-        AttachmentType::TeammateMailbox
+        payload.attachments[0].subtype,
+        attachment_subtype::TEAMMATE_MAILBOX
     );
 }
 
 #[tokio::test]
-async fn the_serializer_renders_every_entry_as_text() {
-    let attachment = Attachment {
-        r#type: AttachmentType::TeammateMailbox,
-        content: std::sync::Arc::new(TeammateMailboxAttachment {
+async fn the_serializer_sends_every_entry_as_one_user_text_message() {
+    let attachment = AttachmentMessage::text(
+        attachment_subtype::TEAMMATE_MAILBOX,
+        render_text(&TeammateMailboxAttachment {
             team_name: TEAM.to_owned(),
             recipient: MEMBER.to_owned(),
             entries: vec![
@@ -476,11 +475,12 @@ async fn the_serializer_renders_every_entry_as_text() {
                 entry(2, "tester", "the suite is green"),
             ],
         }),
-    };
+    );
 
-    let message = TeammateMailboxSerializer
+    let message = serializer()
         .serialize_attachment(&attachment)
-        .expect("the mailbox payload is serialisable");
+        .expect("the mailbox text is sent to the model");
+    assert_eq!(message.role, Role::User);
     let text = text_of(&message);
 
     assert!(
@@ -500,18 +500,15 @@ async fn the_serializer_renders_every_entry_as_text() {
 }
 
 #[tokio::test]
-async fn a_payload_of_the_wrong_type_is_rejected() {
-    let wrong = Attachment {
-        r#type: AttachmentType::TeammateMailbox,
-        content: std::sync::Arc::new("not a teammate mailbox".to_owned()),
-    };
+async fn content_that_is_not_text_produces_no_model_message() {
+    let attachment =
+        AttachmentMessage::new(attachment_subtype::TEAMMATE_MAILBOX, json!({"entries": []}));
 
-    let error = TeammateMailboxSerializer
-        .serialize_attachment(&wrong)
-        .expect_err("a string payload is not a teammate mailbox");
+    let message = serializer().serialize_attachment(&attachment);
 
+    // 序列化服务不猜测：内容不是渲染好的文本时转换失败，附件留在请求之外。
     assert!(
-        matches!(error, SessionError::InvalidInput(ref detail) if detail.contains("teammate mailbox")),
-        "the serializer refuses to guess: {error:?}"
+        message.is_err(),
+        "the serializer refuses to guess: {message:?}"
     );
 }

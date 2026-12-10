@@ -6,6 +6,7 @@
 //!
 //! 追加失败只记 warn：补偿是计量精度修正，不能把已经成功的回退改判为失败。
 
+use context_management_contracts::session::MessageExt;
 use std::sync::Arc;
 
 use context_management_contracts::SessionId;
@@ -29,12 +30,12 @@ fn message_tokens(usage: &NormalizedTokenUsage) -> u64 {
 
 /// 回退前视图的累计用量：所有带用量的消息之和（饱和累加，避免溢出回绕）。
 pub(crate) fn accumulated_tokens(messages: &[Message]) -> u64 {
-    messages
-        .iter()
-        .fold(0u64, |total, message| match message.usage {
-            Some(usage) => total.saturating_add(message_tokens(&usage)),
-            None => total,
-        })
+    messages.iter().fold(0_u64, |total, message| {
+        message
+            .conversation()
+            .and_then(|body| body.usage.as_ref())
+            .map_or(total, |usage| total.saturating_add(message_tokens(usage)))
+    })
 }
 
 /// 追加 `session-tokens-accumulated` 条目；失败只 warn。

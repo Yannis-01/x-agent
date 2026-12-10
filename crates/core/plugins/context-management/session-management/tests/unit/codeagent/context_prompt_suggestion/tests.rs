@@ -8,6 +8,7 @@
 //! `support::env_lock` 串行；其余用例用显式 `SuggestionConfig::enabled()` 构造门面，不受进程
 //! 环境影响。
 
+use context_management_contracts::session::MessageExt;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::Arc;
@@ -20,7 +21,7 @@ use context_management_contracts::context::context_prompt_suggestion::{
 };
 use context_management_contracts::context::context_token_meter::NormalizedTokenUsage;
 use context_management_contracts::session::service::SessionService;
-use context_management_contracts::session::{Message, MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::{KernelMessage, ModelRole, SessionId};
 use permission_contracts::{
     QuerySessionPermissionMode, SessionModeQueryError, SessionPermissionModeQueryService,
@@ -38,7 +39,9 @@ use crate::support::env_lock::env_lock;
 use crate::support::fake_model::{
     ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, recorded_calls,
 };
-use crate::support::{FakeSession, assistant_message, message, model_ref, user_message};
+use crate::support::{
+    FakeSession, assistant_message, command_message, message, model_ref, user_message,
+};
 
 /// 测试会话 ID。
 const SESSION: &str = "session-suggestion";
@@ -68,12 +71,12 @@ fn usage(input: u64, cache_creation: u64, output: u64) -> NormalizedTokenUsage {
 }
 
 fn with_usage(mut message: Message, usage: NormalizedTokenUsage) -> Message {
-    message.usage = Some(usage);
+    message.conversation_mut().unwrap().usage = Some(usage);
     message
 }
 
 fn with_api_error(mut message: Message) -> Message {
-    message.is_api_error = true;
+    message.conversation_mut().unwrap().is_api_error = true;
     message
 }
 
@@ -864,31 +867,36 @@ fn conversation_context_keeps_user_and_assistant_text_only() {
     let messages = vec![
         message(
             "sys",
-            MessageRole::System,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("system prompt".into())],
+            Message::System,
+            vec![MessageBlock::Text {
+                text: "system prompt".into(),
+            }],
         ),
         user_message("u1", "fix login"),
         message(
             "a1",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
+            Message::Assistant,
             vec![
-                MessageBlock::Thinking("plan".into()),
-                MessageBlock::Text("Looking into it".into()),
+                MessageBlock::Thinking {
+                    thinking: "plan".into(),
+                },
+                MessageBlock::Text {
+                    text: "Looking into it".into(),
+                },
             ],
         ),
         message(
             "t1",
-            MessageRole::Tool,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("tool output".into())],
+            Message::Tool,
+            vec![MessageBlock::Text {
+                text: "tool output".into(),
+            }],
         ),
-        message(
+        command_message(
             "c1",
-            MessageRole::User,
-            MessageKind::Command,
-            vec![MessageBlock::Text("/run tests".into())],
+            vec![MessageBlock::Text {
+                text: "/run tests".into(),
+            }],
         ),
         with_api_error(assistant_message("a2", "upstream error")),
     ];
@@ -927,9 +935,10 @@ fn a_conversation_without_dialogue_text_has_no_context() {
     let messages = vec![
         message(
             "sys",
-            MessageRole::System,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("system prompt".into())],
+            Message::System,
+            vec![MessageBlock::Text {
+                text: "system prompt".into(),
+            }],
         ),
         user_message("u1", "   "),
     ];

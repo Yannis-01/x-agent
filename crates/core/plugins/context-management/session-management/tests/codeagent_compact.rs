@@ -2,6 +2,7 @@
 
 mod support;
 
+use context_management_contracts::session::MessageExt;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -15,9 +16,7 @@ use context_management_contracts::context::{
     ViewError,
 };
 use context_management_contracts::pending_deps::QuerySource;
-use context_management_contracts::session::{
-    MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
-};
+use context_management_contracts::session::{Message, MessageBlock, MessageId, MessageRevision};
 use context_management_contracts::session_management::compact::{
     CompactDirection, CompactEngine, CompactError, CompactRequest, CompactTrigger,
     CompactionResult, PostCompactDecision, PreCompactDecision,
@@ -169,15 +168,17 @@ async fn request_compaction_writes_boundary_and_summary() {
     session.set_messages(vec![
         support::message(
             "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hello".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
         ),
         support::message(
             "m2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hi".to_owned())],
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
         ),
     ]);
     root.plugin(support::FakeSessionPlugin, session.clone())
@@ -216,12 +217,12 @@ async fn request_compaction_writes_boundary_and_summary() {
 
     let messages = session.messages_snapshot();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].kind, MessageKind::CompactBoundary);
-    assert_eq!(messages[1].kind, MessageKind::Conversation);
-    assert_eq!(messages[0].id.0, "compact-boundary-op");
-    assert_eq!(messages[1].id.0, "compact-summary-op");
+    assert!(matches!(messages[0], Message::CompactBoundary(_)));
+    assert!(messages[1].conversation().is_some());
+    assert_eq!(messages[0].head().id.0, "compact-boundary-op");
+    assert_eq!(messages[1].head().id.0, "compact-summary-op");
     assert_eq!(committed.operation_id, "op");
-    let MessageBlock::Text(text) = &messages[1].content[0] else {
+    let MessageBlock::Text { text } = &messages[1].blocks()[0] else {
         panic!("summary message must be text");
     };
     assert_eq!(text, "Compact summary\nsummary text");
@@ -231,7 +232,8 @@ async fn request_compaction_writes_boundary_and_summary() {
     );
 }
 
-async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<MessageKind>) {
+/// 按给定方向提交一次压缩，返回引擎看到的待压缩消息数与提交后的会话消息。
+async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<Message>) {
     let (_runtime, root) = support::runtime();
     let session = Arc::new(support::FakeSession::new());
     let session_id = SessionId::from("session");
@@ -239,21 +241,24 @@ async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<Messa
     session.set_messages(vec![
         support::message(
             "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("first".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "first".to_owned(),
+            }],
         ),
         support::message(
             "m2",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("pivot".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "pivot".to_owned(),
+            }],
         ),
         support::message(
             "m3",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("last".to_owned())],
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "last".to_owned(),
+            }],
         ),
     ]);
     root.plugin(support::FakeSessionPlugin, session.clone())
@@ -295,33 +300,28 @@ async fn commit_with_direction(direction: CompactDirection) -> (usize, Vec<Messa
         .unwrap()
         .unwrap();
     let count = seen_message_counts.lock().unwrap()[0];
-    let kinds = session
-        .messages_snapshot()
-        .into_iter()
-        .map(|message| message.kind)
-        .collect();
-    (count, kinds)
+    (count, session.messages_snapshot())
 }
 
 #[tokio::test]
 async fn up_to_summarizes_only_messages_before_the_pivot() {
-    let (count, kinds) = commit_with_direction(CompactDirection::UpTo).await;
+    let (count, messages) = commit_with_direction(CompactDirection::UpTo).await;
     assert_eq!(count, 1);
-    assert_eq!(kinds.len(), 4);
-    assert_eq!(kinds[0], MessageKind::CompactBoundary);
-    assert_eq!(kinds[1], MessageKind::Conversation);
-    assert_eq!(kinds[2], MessageKind::Conversation);
-    assert_eq!(kinds[3], MessageKind::Conversation);
+    assert_eq!(messages.len(), 4);
+    assert!(matches!(messages[0], Message::CompactBoundary(_)));
+    assert!(messages[1].conversation().is_some());
+    assert!(messages[2].conversation().is_some());
+    assert!(messages[3].conversation().is_some());
 }
 
 #[tokio::test]
 async fn from_summarizes_only_messages_from_the_pivot() {
-    let (count, kinds) = commit_with_direction(CompactDirection::From).await;
+    let (count, messages) = commit_with_direction(CompactDirection::From).await;
     assert_eq!(count, 2);
-    assert_eq!(kinds.len(), 3);
-    assert_eq!(kinds[0], MessageKind::Conversation);
-    assert_eq!(kinds[1], MessageKind::CompactBoundary);
-    assert_eq!(kinds[2], MessageKind::Conversation);
+    assert_eq!(messages.len(), 3);
+    assert!(messages[0].conversation().is_some());
+    assert!(matches!(messages[1], Message::CompactBoundary(_)));
+    assert!(messages[2].conversation().is_some());
 }
 
 /// 挂一个 `pre/compact` 决策监听，返回固定的决策。
@@ -378,17 +378,13 @@ async fn mount_post_decision(root: &cordis_plugin_sdk::Context, decision: PostCo
 
 fn provided_result(boundary: &str, summary: &str, text: &str) -> CompactionResult {
     CompactionResult {
-        boundary_marker: support::message(
-            boundary,
-            MessageRole::System,
-            MessageKind::CompactBoundary,
-            Vec::new(),
-        ),
+        boundary_marker: support::compact_boundary(boundary),
         summary_messages: vec![support::message(
             summary,
-            MessageRole::System,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text(text.to_owned())],
+            Message::System,
+            vec![MessageBlock::Text {
+                text: text.to_owned(),
+            }],
         )],
         attachments: Vec::new(),
         hook_results: Vec::new(),
@@ -412,15 +408,17 @@ async fn pre_compact_provided_result_skips_the_engine() {
     session.set_messages(vec![
         support::message(
             "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hello".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
         ),
         support::message(
             "m2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hi".to_owned())],
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
         ),
     ]);
     root.plugin(support::FakeSessionPlugin, session.clone())
@@ -474,17 +472,13 @@ async fn pre_compact_provided_result_skips_the_engine() {
     // 提供方给出的 `raw_summary`。
     let messages = session.messages_snapshot();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].id.0, "compact-boundary-op");
-    assert_eq!(messages[1].id.0, "compact-summary-op");
+    assert_eq!(messages[0].head().id.0, "compact-boundary-op");
+    assert_eq!(messages[1].head().id.0, "compact-summary-op");
     assert_eq!(committed.operation_id, "op");
-    let MessageBlock::Text(text) = &messages[1].content[0] else {
+    let MessageBlock::Text { text } = &messages[1].blocks()[0] else {
         panic!("summary message must be text");
     };
-    assert_eq!(
-        text,
-        "Compact summary
-provided summary"
-    );
+    assert_eq!(text, "Compact summary\nprovided summary");
 }
 
 #[tokio::test]
@@ -496,15 +490,17 @@ async fn pre_compact_abort_stops_before_the_engine() {
     session.set_messages(vec![
         support::message(
             "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hello".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
         ),
         support::message(
             "m2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hi".to_owned())],
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
         ),
     ]);
     root.plugin(support::FakeSessionPlugin, session.clone())
@@ -548,7 +544,7 @@ async fn pre_compact_abort_stops_before_the_engine() {
     assert!(seen_message_counts.lock().unwrap().is_empty());
     let messages = session.messages_snapshot();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].id.0, "m1");
+    assert_eq!(messages[0].head().id.0, "m1");
 }
 
 #[tokio::test]
@@ -560,15 +556,17 @@ async fn post_compact_result_override_replaces_the_committed_result() {
     session.set_messages(vec![
         support::message(
             "m1",
-            MessageRole::User,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hello".to_owned())],
+            Message::User,
+            vec![MessageBlock::Text {
+                text: "hello".to_owned(),
+            }],
         ),
         support::message(
             "m2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("hi".to_owned())],
+            Message::Assistant,
+            vec![MessageBlock::Text {
+                text: "hi".to_owned(),
+            }],
         ),
     ]);
     root.plugin(support::FakeSessionPlugin, session.clone())
@@ -620,8 +618,8 @@ async fn post_compact_result_override_replaces_the_committed_result() {
     assert_eq!(committed.summary_text, "hooked summary");
     let messages = session.messages_snapshot();
     assert_eq!(messages.len(), 2);
-    assert_eq!(messages[0].id.0, "hook-boundary");
-    assert_eq!(messages[1].id.0, "hook-summary");
+    assert_eq!(messages[0].head().id.0, "hook-boundary");
+    assert_eq!(messages[1].head().id.0, "hook-summary");
 }
 
 fn compact_request() -> CompactRequest {

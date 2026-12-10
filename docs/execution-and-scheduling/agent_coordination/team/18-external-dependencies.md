@@ -25,7 +25,7 @@
 | 任务注册表 `TaskJobsService` | `codeagent.execution.task-jobs` | `task-jobs-contracts::services`（契约仓；插件 crate 只重导出） | 成员任务登记、进度、终态、终止；宿主侧适配器是插件内 `ports/task_jobs.rs::TaskJobsRuntime` | ✅ 已落地 |
 | `SessionService`（含 `SessionApi::fork_session`） | `codeagent.context.session` | `context-management-contracts` | 成员会话创建/打开/关闭/删除、转录消息读写；继承型子代理的会话分叉也在这里 | ✅ 已落地 |
 | `SessionMetaService` | `codeagent.context.session-meta` | `context-management-contracts` | 成员归属指针 KV（`plugin_name="codeagent.team"`、`name="membership"`） | ✅ 已落地 |
-| `ContextAttachmentsService`（插件 `context_assembly`） | `context-attachments` | `context-management-contracts::context` | leader 每轮注入团队上下文/成员邮箱/存活状态，并排空消息箱 | ✅ 已落地（三类 `AttachmentType` 已存在；团队侧静态段与序列化服务在 `apply` 里注册） |
+| `ContextAttachmentsService`（插件 `context_assembly`） | `context-attachments` | `context-management-contracts::context` | leader 每轮注入团队上下文/成员邮箱/存活状态，并排空消息箱 | ✅ 已落地（三个团队相关的提供方类型已存在；团队侧静态段与序列化服务在 `apply` 里登记） |
 | `SessionPermissionModeSwitchService` / `SessionPermissionModeQueryService` | `codeagent.permission.session_mode` / `codeagent.permission.session_mode.query` | `permission-contracts` | 成员权限模式设置/查询/恢复/移除 | ✅ 已落地 |
 | `PermissionApprovalService` | `permission_approval`（见 `permission-approval` 契约 `services/permission_approval/service.rs`） | `authorization-and-approval-contracts` + `permission-approval` 契约 | 把 `tool.execute.ask` 转成人可答复的审批请求 | ✅ 已落地（成员身份字段缺口见 §3.1.6.11-2.5） |
 | `FeatureFlagSdk` | `codeagent.feature-flags` | `configuration-and-feature-flags-contracts` | 团队能力总开关（建议 key `team.enabled`） | ✅ 已落地 |
@@ -287,7 +287,7 @@ flowchart LR
 
 #### 2.6 上下文附件：`ContextAttachmentsService`（`context-attachments`）✅
 
-**实现状态**：✅ 已落地（`context-management-contracts::context`）；团队三个 `AttachmentType` 枚举已存在，团队侧静态 section 与序列化服务均在 `apply` 中注册（`team/attachments/team_context.rs`），两个动态 Mapper 在 `team/attachments/{mailbox,heartbeat}.rs`。
+**实现状态**：✅ 已落地（`context-management-contracts::context`）；三个团队相关的提供方类型常量已存在，团队侧静态 section 与序列化服务均在 `apply` 中登记（`team/attachments/team_context.rs`），两个动态 Mapper 在 `team/attachments/{mailbox,heartbeat}.rs`。
 
 **依赖的对外方法**：
 
@@ -295,13 +295,13 @@ flowchart LR
 |---|---|---|---|---|
 | `register_static_section` | `name: &str`、`provider: Arc<StaticAttachmentProvider>` | 注销句柄 | `prepare` 阶段 | 每次请求按当前 `AttachmentContext` 求值、不落转录、有 token 预算；承载 `TeamContext` 与 `TeammateHeartbeatStatus` |
 | `unregister_static_section` | `handle` | — | `context.defer` 关闭时 | 注销静态 section |
-| `register_attachment_serialize_service` | `attachment_type: AttachmentType`、`service: Box<dyn AttachmentSerializeService>` | — | `prepare` 阶段 | 未注册的类型写会话报 `SessionWriteError::SerializationFailed` |
+| `register_attachment_serialize_service` | `subtype: &str`、`service: Box<dyn AttachmentSerializeService>` | — | `prepare` 阶段 | 未登记的附件不进入模型请求 |
 | `static_attachments` | `&AttachmentContext` | 附件集 | 诊断、契约测试 | 只读求值 |
-| `attachment_message` | `&Attachment` | `Message` | 需要把附件写进转录时 | 走已注册的序列化服务 |
+| `serialize_attachment` | 会话标识、`&AttachmentMessage` | `Result<AdapterMessage, SessionError>` | 组装请求、需要把附件发给模型时 | 走已登记的序列化服务，结果按会话和消息缓存；没有登记序列化服务时返回 `Err` |
 
 **注入面与累加语义**：`AttachmentsCollectEvent`，`Event::NAME = "context/attachments"`，**累加式 waterfall**——订阅方以 Mapper 收到 `AttachmentsCollectPayload`，把附件追加到 `payload.attachments` 后返回，终端返回最终列表；`CollectType::{SessionCreate, SessionRestore, TurnStart, TurnEnd}`。团队用 Mapper 做**有副作用的排空**（读成员消息箱并标记已读），用静态 section 做**无副作用求值**。
 
-**团队相关 `AttachmentType`**：`TeamContext`（团队名册/角色）、`TeammateMailbox`（待处理消息）、`TeammateHeartbeatStatus`（阶段化存活状态）。**没有** shutdown_batch 类型——"关闭请求批量"若要作为独立附件，需先给 `AttachmentType` 追加变体（契约追加，待落地）。
+**团队相关的提供方类型**：`team_context`（团队名册/角色）、`teammate_mailbox`（待处理消息）、`teammate_heartbeat_status`（阶段化存活状态）。**没有** shutdown_batch 类型——"关闭请求批量"若要作为独立附件，需先在契约里追加提供方类型常量（契约追加，待落地）。
 
 **边界**：`AttachmentContext { session_id, collect_type, messages, context_window, model }`——处理器只拿到会话，**拿不到 agent_id**，成员身份必须由 session-meta 指针（`codeagent.team`/`membership`）或团队档案反查。
 
@@ -463,4 +463,3 @@ flowchart LR
 **实现状态**：⛔ 桩（"not implemented"）。成员**没有**隔离工作副本，`CreateSessionParams.cwd` 与 leader 相同（或取 `additional_directories`）。
 
 **边界**：并发写同一工作区的冲突由 leader 侧约定规避（同一文件不并行派发；需要隔离时改用普通子代理 + 手工目录）。`session-worktree` 的工作副本能力当前不可用，团队**不得**在文档或代码中假设"成员有独立工作副本"。成员工作副本属后置项。
-

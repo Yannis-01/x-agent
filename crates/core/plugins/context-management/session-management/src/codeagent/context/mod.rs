@@ -10,12 +10,13 @@
 
 mod hooks;
 mod report;
-mod request;
+pub(crate) mod request;
 mod serialize;
 mod usage;
 
 pub(crate) use request::adapter_messages;
 
+use context_management_contracts::session::MessageExt;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -27,11 +28,11 @@ use context_management_contracts::context::service::{
     ContextPromptService, ContextTokenMeterService,
 };
 use context_management_contracts::context::{
-    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
+    AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext, CategoryItem,
     CategoryOpts, ContextApi, ContextCommandArgs, ContextContext, ContextContextApi, ContextData,
     MessageBreakdown, NormalizedTokenUsage, PostContextDecision, PostContextPayload,
-    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SessionWriteError,
-    SystemMessageEdit, TokenCategory, TokenDetails, ViewError,
+    PreContextDecision, PreContextPayload, PromptOpts, RequestContext, SystemMessageEdit,
+    TokenCategory, TokenDetails, ViewError,
 };
 // 静态段的旧字段 `collect_type` 仍是必填字段，只有构造请求上下文时需要这个已被弃用的枚举。
 #[allow(deprecated)]
@@ -41,8 +42,8 @@ use context_management_contracts::pending_deps::ToolCatalogService;
 use context_management_contracts::pending_deps::ToolsContext;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRevision,
-    MessageRole, MessageView, SessionError,
+    AttachmentMessage, ConversationMessage, CreateSessionParams, Message, MessageBlock, MessageId,
+    MessageRevision, MessageView, SessionError,
 };
 use cordis_plugin_sdk::{Event, PluginRunContext, Service, ServiceLookupError};
 use core_contracts::{CancellationToken, ModelRef};
@@ -526,41 +527,51 @@ const BUCKET_USER: usize = 4;
 fn counted_sequence(messages: &[Message]) -> &[Message] {
     match messages
         .iter()
-        .rposition(|message| message.role == MessageRole::Assistant)
+        .rposition(|message| matches!(message, Message::Assistant(_)))
     {
         Some(last) => &messages[..=last],
         None => &[],
     }
 }
 
-/// 按块类别拆分消息序列：保持原消息角色与顺序，只把同类块归到各自的桶里。
+/// 按块类别拆分消息序列：保持原消息类型与顺序，只把同类块归到各自的桶里。附件与扩展消息整体
+/// 归入附件桶；两个边界不参与分项。
 fn breakdown_subsets(messages: &[Message]) -> [Vec<Message>; BREAKDOWN_CLASSES] {
     let mut subsets: [Vec<Message>; BREAKDOWN_CLASSES] = std::array::from_fn(|_| Vec::new());
     for message in messages {
+        if matches!(message, Message::Attachment(_) | Message::Extension(_)) {
+            subsets[BUCKET_ATTACHMENT].push(message.clone());
+            continue;
+        }
+        let Some(body) = message.conversation() else {
+            continue;
+        };
+        let is_assistant = matches!(message, Message::Assistant(_));
         let mut buckets: [Vec<MessageBlock>; BREAKDOWN_CLASSES] =
             std::array::from_fn(|_| Vec::new());
-        for block in &message.content {
-            buckets[block_bucket(block, message.role)].push(block.clone());
+        for block in &body.content {
+            buckets[block_bucket(block, is_assistant)].push(block.clone());
         }
         for (bucket, blocks) in buckets.into_iter().enumerate() {
             if blocks.is_empty() {
                 continue;
             }
             let mut subset = message.clone();
-            subset.content = blocks;
+            if let Some(body) = subset.conversation_mut() {
+                body.content = blocks;
+            }
             subsets[bucket].push(subset);
         }
     }
     subsets
 }
 
-/// 块归类：工具调用 / 工具结果 / 附件优先，其余按消息角色归到助手或用户。
-fn block_bucket(block: &MessageBlock, role: MessageRole) -> usize {
+/// 块归类：工具调用 / 工具结果优先，其余按消息类型归到助手或用户。
+fn block_bucket(block: &MessageBlock, is_assistant: bool) -> usize {
     match block {
         MessageBlock::ToolUse { .. } => BUCKET_TOOL_CALL,
         MessageBlock::ToolResult { .. } => BUCKET_TOOL_RESULT,
-        MessageBlock::Attachment(_) => BUCKET_ATTACHMENT,
-        _ if role == MessageRole::Assistant => BUCKET_ASSISTANT,
+        _ if is_assistant => BUCKET_ASSISTANT,
         _ => BUCKET_USER,
     }
 }

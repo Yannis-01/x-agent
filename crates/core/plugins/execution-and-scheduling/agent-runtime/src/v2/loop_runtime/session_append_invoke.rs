@@ -7,12 +7,14 @@
 use super::llm_request_invoke::result_text;
 use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, ToolResult};
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
     SessionId,
     context::context_token_meter::NormalizedTokenUsage,
     pending_deps::ToolUseId,
     session::{
-        Message, MessageBlock, MessageId, MessageKind, MessageRole, service::SessionService,
+        ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId,
+        service::SessionService,
     },
 };
 use cordis_plugin_sdk::{PluginRunContext, ServiceLookupError, ServiceRef};
@@ -47,7 +49,7 @@ impl LoopEngine {
         };
         let session_id = ctx.input.session_id.clone();
         let mut message = user_message(ctx.input.prompt.text.as_str());
-        message.is_mute = ctx.input.is_mute.unwrap_or(false);
+        message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
         if let Err(error) = append_message(&sessions, &session_id, message).await {
             ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
             ctx.stop.lock().unwrap().fail();
@@ -186,8 +188,10 @@ pub(super) async fn append_message(
 /// 只有思考、正文和工具调用会写入会话，其他内容块返回 `None`。
 pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Message> {
     let block = match block {
-        ContentBlock::Text { text, .. } => MessageBlock::Text(text.clone()),
-        ContentBlock::Thinking { thinking, .. } => MessageBlock::Thinking(thinking.clone()),
+        ContentBlock::Text { text, .. } => MessageBlock::Text { text: text.clone() },
+        ContentBlock::Thinking { thinking, .. } => MessageBlock::Thinking {
+            thinking: thinking.clone(),
+        },
         ContentBlock::ToolUse {
             id, name, input, ..
         } => MessageBlock::ToolUse {
@@ -197,8 +201,8 @@ pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Me
         },
         _ => return None,
     };
-    let mut message = conversation_message(MessageRole::Assistant, vec![block]);
-    message.id = MessageId(message_id.to_owned());
+    let mut message = conversation_message(Message::Assistant, vec![block]);
+    message.head_mut().id = MessageId(message_id.to_owned());
     Some(message)
 }
 
@@ -208,13 +212,15 @@ pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Me
 /// 不含缓存命中（上下文估算按 input + cache_creation + cache_read 求和）：不拆开会让
 /// 缓存命中被算两次，所以写入前把命中部分从输入里减掉、单独记进 `cache_read`。
 pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
-    message.usage = Some(NormalizedTokenUsage {
-        input_tokens: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
-        output_tokens: usage.output_tokens,
-        // OpenAI 兼容协议没有缓存创建口径，缓存命中以外的输入都算普通输入。
-        cache_creation_input_tokens: 0,
-        cache_read_input_tokens: usage.cached_input_tokens,
-    });
+    if let Some(body) = message.conversation_mut() {
+        body.usage = Some(NormalizedTokenUsage {
+            input_tokens: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
+            output_tokens: usage.output_tokens,
+            // OpenAI 兼容协议没有缓存创建口径，缓存命中以外的输入都算普通输入。
+            cache_creation_input_tokens: 0,
+            cache_read_input_tokens: usage.cached_input_tokens,
+        });
+    }
     message
 }
 
@@ -280,7 +286,7 @@ pub(super) async fn append_tool_results(
 fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
     let is_error = !matches!(result, ToolResult::Completed(data) if !data.is_error);
     conversation_message(
-        MessageRole::Tool,
+        Message::Tool,
         vec![MessageBlock::ToolResult {
             tool_use_id: ToolUseId(tool_use_id.to_owned()),
             content: Value::String(result_text(result).to_owned()),
@@ -289,32 +295,26 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
     )
 }
 
-/// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。
+/// 一条对话消息：`wrap` 选用消息类型（`Message::User`、`Message::Tool` 等）。标识、UUID 和
+/// 时间戳留空，由会话服务在写入时补全。
 ///
-/// 例外是模型回复块对应的助手消息：它们的 ID 由 Loop 指定（见 [`block_message`]），其余字段仍留空。
+/// 例外是模型回复块对应的助手消息：它们的标识由 Loop 指定（见 [`block_message`]），其余字段仍留空。
 /// 追加输入也使用这个构造函数。
-pub(super) fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
-    Message {
-        id: MessageId(String::new()),
-        uuid: String::new(),
-        role,
-        kind: MessageKind::Conversation,
-        content,
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+pub(super) fn conversation_message(
+    wrap: fn(ConversationMessage) -> Message,
+    content: Vec<MessageBlock>,
+) -> Message {
+    wrap(ConversationMessage::new(content))
 }
 
 /// 用户输入对应的用户消息，只包含输入正文。
 fn user_message(text: &str) -> Message {
-    conversation_message(MessageRole::User, vec![MessageBlock::Text(text.to_owned())])
+    conversation_message(
+        Message::User,
+        vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
+    )
 }
 
 /// 用户中止一次运行后写进会话的终止说明。
@@ -322,20 +322,21 @@ pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
 
 /// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
 ///
-/// 角色是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
+/// 类型是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
 /// `synthesized` 标明它不是用户输入的，`meta` 供导出和读取会话历史的一方识别。
 pub(super) fn interruption_message() -> Message {
-    let mut message = user_message(INTERRUPTION_NOTICE);
-    message.synthesized = true;
+    let mut body = ConversationMessage::new(vec![MessageBlock::Text {
+        text: INTERRUPTION_NOTICE.to_owned(),
+    }]);
+    body.synthesized = true;
     // 终止说明只给模型看：会话服务不发布它的消息事件，客户端不会实时收到它。
-    message.is_mute = true;
-    message.meta.insert(
+    body.head.is_mute = true;
+    body.head.meta.insert(
         "agentInterrupted".to_owned(),
         Value::String("user".to_owned()),
     );
-    message
+    Message::User(body)
 }
-
 #[cfg(test)]
 #[path = "../../../tests/unit/v2/loop_runtime/session_messages.rs"]
 mod session_messages;

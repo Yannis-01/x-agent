@@ -7,9 +7,11 @@
 
 use codeagent_plugin_cac_llm::{CatalogConfig, ProviderRegistration};
 use codeagent_plugin_model_providers::LoopbackModelProvider;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{
-    CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRole,
+    ConversationMessage, ConversationMessageExt, CreateSessionParams, Message, MessageBlock,
+    MessageId,
 };
 use cordis_rs::{FiberState, InjectSpec, Plugin, PluginRunContext};
 use core_bootstrap::LocalService;
@@ -133,11 +135,16 @@ impl Running {
         session_id
     }
 
-    async fn append(&self, session_id: &SessionId, id: &str, role: MessageRole) {
+    async fn append(
+        &self,
+        session_id: &SessionId,
+        id: &str,
+        wrap: fn(ConversationMessage) -> Message,
+    ) {
         self.probe
             .sessions()
             .api
-            .append_message(session_id, text_message(id, role), None)
+            .append_message(session_id, text_message(id, wrap), None)
             .await
             .unwrap();
     }
@@ -177,23 +184,13 @@ async fn request(
     .unwrap()
 }
 
-fn text_message(id: &str, role: MessageRole) -> Message {
-    Message {
-        id: MessageId(id.into()),
-        uuid: String::new(),
-        role,
-        kind: MessageKind::Conversation,
-        content: vec![MessageBlock::Text(format!("message {id}"))],
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+/// 一条带单个正文块的对话消息；`wrap` 选用消息类型（`Message::User`、`Message::Assistant`）。
+fn text_message(id: &str, wrap: fn(ConversationMessage) -> Message) -> Message {
+    let mut message = wrap(ConversationMessage::new(vec![MessageBlock::Text {
+        text: format!("message {id}"),
+    }]));
+    message.head_mut().id = MessageId(id.into());
+    message
 }
 
 fn catalog() -> CatalogConfig<LoopbackModelProvider> {
@@ -229,9 +226,9 @@ fn message_ids(body: &Value) -> Vec<String> {
 async fn fork_endpoint_copies_the_context_and_reports_errors() {
     let running = start().await;
     let source = running.register(SOURCE).await;
-    running.append(&source, "m1", MessageRole::User).await;
-    running.append(&source, "m2", MessageRole::Assistant).await;
-    running.append(&source, "m3", MessageRole::User).await;
+    running.append(&source, "m1", Message::User).await;
+    running.append(&source, "m2", Message::Assistant).await;
+    running.append(&source, "m3", Message::User).await;
 
     let (status, source_messages) = request(
         running.address,

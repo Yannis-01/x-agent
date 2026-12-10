@@ -13,14 +13,16 @@
 use super::super::session_view::{check_session_id, session_error, session_json};
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::pre_compact;
+use crate::codeagent::session::view;
 use crate::codeagent::session_archive::DELETE_TIMEOUT;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::{SessionArchiveService, SessionService};
 use context_management_contracts::session::session::SessionScope;
 use context_management_contracts::session::session_archive::ArchiveError;
 use context_management_contracts::session::{
-    ListSessionsParams, Message, MessageBlock, MessageKind, MessageRole, SessionError,
+    ConversationMessage, ListSessionsParams, Message, MessageBlock, SessionError,
 };
 use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
@@ -281,7 +283,7 @@ async fn messages(
     let has_boundary = view
         .messages
         .iter()
-        .any(|message| message.kind == MessageKind::CompactBoundary);
+        .any(|message| matches!(message, Message::CompactBoundary(_)));
     let directory = sessions.api.get_cwd(&session_id).ok();
     if has_boundary && !pre_compact::show_pre_compact_messages(settings, directory.as_deref()).await
     {
@@ -291,17 +293,19 @@ async fn messages(
     let mut results: std::collections::HashMap<&str, (&Message, &MessageBlock)> =
         std::collections::HashMap::new();
     for message in &view.messages {
-        for block in &message.content {
+        for block in message.blocks() {
             if let MessageBlock::ToolResult { tool_use_id, .. } = block {
                 results.insert(tool_use_id.0.as_str(), (message, block));
             }
         }
     }
     // 契约是 `MessageWithPartsArrayWithCursor`：`data` 加前后页游标。本端点不分页，游标恒为
-    // null（契约里两端的 null 表示没有更多数据）。
+    // null（契约里两端的 null 表示没有更多数据）。`is_mute` 的消息（例如运行时自己产生的任务通知）
+    // 不让上层感知：它的创建与移除不发消息事件，这里也不返回它。
     let data: Vec<serde_json::Value> = view
         .messages
         .iter()
+        .filter(|message| !message.head().is_mute)
         .filter_map(|message| message_with_parts(session_id.as_str(), message, &results))
         .collect();
     Ok(Json(serde_json::json!({
@@ -317,32 +321,46 @@ fn invalid_request(message: &str) -> ApiError {
 /// `/session/{id}/message` 的元素，`core-wire` 的 `MessageWithParts`：`info` 加 `parts`。
 ///
 /// `core-wire` 只有 user 与 assistant 两种消息：工具结果在转录里按 user 消息保存，同样归入
-/// user；system 角色没有对应的线上结构，整条跳过。
+/// user；附件和扩展消息显示为 user 消息。system 消息和两个边界没有对应的线上结构，整条跳过。
 fn message_with_parts(
     session_id: &str,
     message: &Message,
     results: &std::collections::HashMap<&str, (&Message, &MessageBlock)>,
 ) -> Option<serde_json::Value> {
     let info = message_info(session_id, message)?;
-    let parts: Vec<serde_json::Value> = message
-        .content
-        .iter()
-        .enumerate()
-        .filter_map(|(index, block)| {
-            part_json(session_id, &message.id.0, message, index, block, results)
-        })
-        .collect();
+    let parts: Vec<serde_json::Value> = match message {
+        // 附件和扩展消息的片段由消息上的片段类型和元数据按固定规则得到；没有片段类型、或者
+        // 得到的片段不合法时整条不输出，消息里保存的元数据不对外暴露。
+        Message::Attachment(body) | Message::Extension(body) => {
+            view::attachment_parts(session_id, body)?
+        }
+        message => message
+            .blocks()
+            .iter()
+            .enumerate()
+            .filter_map(|(index, block)| {
+                part_json(
+                    session_id,
+                    &message.head().id.0,
+                    message,
+                    index,
+                    block,
+                    results,
+                )
+            })
+            .collect(),
+    };
     Some(serde_json::json!({ "info": info, "parts": parts }))
 }
 
 /// `UserMessage` / `AssistantMessage`：两者的 `time` 都带必填的 `created`。
 fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value> {
-    let created = created_millis(&message.timestamp);
-    match message.role {
-        MessageRole::System => None,
-        MessageRole::User | MessageRole::Tool => {
+    let head = message.head();
+    let created = created_millis(&head.timestamp);
+    match message {
+        Message::User(_) | Message::Tool(_) | Message::Attachment(_) | Message::Extension(_) => {
             let mut info = serde_json::json!({
-                "id": message.id.0,
+                "id": head.id.0,
                 "sessionID": session_id,
                 "role": "user",
                 "time": { "created": created },
@@ -351,24 +369,19 @@ fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value
                 "providerID": "",
                 "agent": "",
             });
-            if message
-                .meta
-                .get("isCompactSummary")
-                .and_then(serde_json::Value::as_bool)
-                == Some(true)
-            {
+            if is_compact_summary(message) {
                 info["isCompactSummary"] = serde_json::json!(true);
             }
             Some(info)
         }
-        MessageRole::Assistant => {
+        Message::Assistant(body) => {
             let mut info = serde_json::json!({
-                "id": message.id.0,
+                "id": head.id.0,
                 "sessionID": session_id,
                 "role": "assistant",
                 "time": { "created": created },
             });
-            if let Some(usage) = message.usage {
+            if let Some(usage) = body.usage {
                 info["tokens"] = serde_json::json!({
                     "input": usage.input_tokens,
                     "output": usage.output_tokens,
@@ -376,24 +389,27 @@ fn message_info(session_id: &str, message: &Message) -> Option<serde_json::Value
                     "cacheRead": usage.cache_read_input_tokens,
                 });
             }
-            if message.is_api_error {
+            if body.is_api_error {
                 info["error"] = serde_json::json!({ "message": text_of(message) });
             }
-            if let Some(finish) = finish_of(message) {
+            if let Some(finish) = finish_of(body) {
                 info["finish"] = serde_json::json!(finish);
             }
             Some(info)
         }
+        Message::System(_) | Message::CompactBoundary(_) | Message::RevertBoundary(_) => None,
     }
 }
 
 /// 消息里各文本块的内容，用换行连接。
 fn text_of(message: &Message) -> String {
     message
-        .content
+        .blocks()
         .iter()
         .filter_map(|block| match block {
-            MessageBlock::Text(text) | MessageBlock::Thinking(text) => Some(text.as_str()),
+            MessageBlock::Text { text } | MessageBlock::Thinking { thinking: text } => {
+                Some(text.as_str())
+            }
             _ => None,
         })
         .collect::<Vec<_>>()
@@ -401,10 +417,10 @@ fn text_of(message: &Message) -> String {
 }
 
 /// 结束原因。API 出错按契约记 `error`，正常结束记 `completed`。
-fn finish_of(message: &Message) -> Option<&'static str> {
-    if message.is_api_error {
+fn finish_of(body: &ConversationMessage) -> Option<&'static str> {
+    if body.is_api_error {
         Some("error")
-    } else if message.stop_reason.is_some() {
+    } else if body.stop_reason.is_some() {
         Some("completed")
     } else {
         None
@@ -418,16 +434,18 @@ fn created_millis(timestamp: &str) -> f64 {
         .unwrap_or_default()
 }
 
-/// 内容块对应的 `core-wire` part：文本、推理与工具调用；其余块没有对应的线上结构（图片、
-/// 文档、附件缺 `mime`/`url` 来源，扩展块没有线上类型），不输出。
 /// 摘要消息：压缩把整段历史替换成一条带 `isCompactSummary` 标记的用户消息。
 fn is_compact_summary(message: &Message) -> bool {
     message
+        .head()
         .meta
         .get("isCompactSummary")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
 }
+
+/// 内容块对应的 `core-wire` part：文本、推理与工具调用；其余块没有对应的线上结构（图片、
+/// 文档缺 `mime`/`url` 来源），不输出。
 fn part_json(
     session_id: &str,
     message_id: &str,
@@ -437,9 +455,9 @@ fn part_json(
     results: &std::collections::HashMap<&str, (&Message, &MessageBlock)>,
 ) -> Option<serde_json::Value> {
     let id = format!("{message_id}-{index}");
-    let created = created_millis(&message.timestamp);
+    let created = created_millis(&message.head().timestamp);
     match block {
-        MessageBlock::Text(text) => {
+        MessageBlock::Text { text } => {
             // 压缩摘要在会话里带内部前缀；线上正文与 SSE/v2 响应保持逐字一致。
             let text = if is_compact_summary(message) {
                 text.strip_prefix(COMPACT_SUMMARY_PREFIX).unwrap_or(text)
@@ -454,7 +472,7 @@ fn part_json(
                 "text": text,
             }))
         }
-        MessageBlock::Thinking(text) => Some(serde_json::json!({
+        MessageBlock::Thinking { thinking: text } => Some(serde_json::json!({
             "id": id,
             "sessionID": session_id,
             "messageID": message_id,
@@ -477,7 +495,7 @@ fn part_json(
                         content, is_error, ..
                     },
                 )) => {
-                    let end = created_millis(&result_message.timestamp);
+                    let end = created_millis(&result_message.head().timestamp);
                     let text = content
                         .as_str()
                         .map_or_else(|| content.to_string(), str::to_owned);
@@ -517,9 +535,6 @@ fn part_json(
         }
         // 工具结果已经并入对应的 tool part，不再单独出 part。
         MessageBlock::ToolResult { .. } => None,
-        MessageBlock::Image(_)
-        | MessageBlock::Document(_)
-        | MessageBlock::Attachment(_)
-        | MessageBlock::Extension(_) => None,
+        MessageBlock::Image { value: _ } | MessageBlock::Document { value: _ } => None,
     }
 }

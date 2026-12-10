@@ -10,6 +10,7 @@
 //! 描述按设计从会话消息视图抽取（AR-ST-01）：只取用户与助手的对话文本，多条消息取尾部、
 //! 单条取头部；轮次取消信号中止模型调用。
 
+use context_management_contracts::session::MessageExt;
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -22,7 +23,7 @@ use context_management_contracts::session::session_meta::{
     MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SetSessionMetaParams,
 };
 use context_management_contracts::session::session_meta_title::TitleSource;
-use context_management_contracts::session::{MessageBlock, MessageKind, MessageRole};
+use context_management_contracts::session::{Message, MessageBlock};
 use core_contracts::SessionId;
 use core_contracts::{CancellationToken, ModelRole};
 use serde_json::{Value, json};
@@ -32,10 +33,26 @@ use crate::support::fake_model::{
     FakeModel, ModelCallLog, Reply, empty_catalog, fake_catalog, fake_model, fake_selector,
     fixed_selector, recorded_calls, user_text,
 };
-use crate::support::{FakeLifecycle, FakeMetaApi, message, meta_service, model_ref, user_message};
+use crate::support::{
+    FakeLifecycle, FakeMetaApi, command_message, message, meta_service, model_ref, text_attachment,
+    user_message,
+};
 
 fn sid(name: &str) -> SessionId {
     SessionId::from(name)
+}
+
+/// 一条 hook 结果消息：user 消息，来源细分 `hook_result`。
+fn hook_result_message(id: &str, text: &str) -> Message {
+    let mut message = message(
+        id,
+        Message::User,
+        vec![MessageBlock::Text {
+            text: text.to_owned(),
+        }],
+    );
+    message.conversation_mut().unwrap().subtype = Some("hook_result".into());
+    message
 }
 
 /// 构造一条 `pre/session-meta-change` 载荷（写入方默认为本插件）。
@@ -883,9 +900,10 @@ async fn a_session_without_conversation_text_generates_nothing() {
         Vec::new(),
         vec![message(
             "sys",
-            MessageRole::System,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("system prompt".into())],
+            Message::System,
+            vec![MessageBlock::Text {
+                text: "system prompt".into(),
+            }],
         )],
         vec![user_message("u1", "   ")],
     ] {
@@ -907,18 +925,22 @@ fn conversation_text_keeps_user_and_assistant_text_only() {
     let messages = vec![
         message(
             "sys",
-            MessageRole::System,
-            MessageKind::Conversation,
-            vec![MessageBlock::Text("system prompt".into())],
+            Message::System,
+            vec![MessageBlock::Text {
+                text: "system prompt".into(),
+            }],
         ),
         user_message("u1", "fix login"),
         message(
             "a1",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
+            Message::Assistant,
             vec![
-                MessageBlock::Thinking("plan".into()),
-                MessageBlock::Text("Looking into it".into()),
+                MessageBlock::Thinking {
+                    thinking: "plan".into(),
+                },
+                MessageBlock::Text {
+                    text: "Looking into it".into(),
+                },
                 MessageBlock::ToolUse {
                     id: ToolUseId("toolu_1".into()),
                     name: "Bash".into(),
@@ -928,37 +950,25 @@ fn conversation_text_keeps_user_and_assistant_text_only() {
         ),
         message(
             "t1",
-            MessageRole::Tool,
-            MessageKind::Conversation,
+            Message::Tool,
             vec![MessageBlock::ToolResult {
                 tool_use_id: ToolUseId("toolu_1".into()),
                 content: json!({"ok": true}),
                 is_error: false,
             }],
         ),
-        message(
-            "att",
-            MessageRole::User,
-            MessageKind::Attachment,
-            vec![MessageBlock::Text("attached".into())],
-        ),
-        message(
-            "hook",
-            MessageRole::User,
-            MessageKind::HookResult,
-            vec![MessageBlock::Text("hook said".into())],
-        ),
-        message(
+        text_attachment("file", "attached"),
+        hook_result_message("hook", "hook said"),
+        command_message(
             "c1",
-            MessageRole::User,
-            MessageKind::Command,
-            vec![MessageBlock::Text("/run tests".into())],
+            vec![MessageBlock::Text {
+                text: "/run tests".into(),
+            }],
         ),
         message(
             "a2",
-            MessageRole::Assistant,
-            MessageKind::Conversation,
-            vec![MessageBlock::Image(Value::Null)],
+            Message::Assistant,
+            vec![MessageBlock::Image { value: Value::Null }],
         ),
     ];
 

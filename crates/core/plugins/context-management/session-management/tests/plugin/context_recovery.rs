@@ -9,6 +9,7 @@ use codeagent_plugin_session_management::plugin::codeagent::context_prompt::Cont
 use context_management_contracts::context::RequestContext;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::pending_deps::QuerySource;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session::CreateSessionParams;
 use context_management_contracts::transcript::service::TranscriptService;
@@ -135,7 +136,7 @@ async fn create_session_context_restores_a_persisted_session_without_a_second_in
     assert_eq!(
         view.messages
             .iter()
-            .map(|m| m.id.0.as_str())
+            .map(|m| m.head().id.0.as_str())
             .collect::<Vec<_>>(),
         ["m1"],
         "the restored session must expose the messages recorded before it left memory"

@@ -1,31 +1,25 @@
 //! 来源消息与权限请求的归属：客户端按这些字段把回复归到对应的一轮。
 use crate::service::context_events;
+use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
     pending_deps::ToolUseId,
-    session::{Message, MessageBlock, MessageId, MessageKind, MessageRole},
+    session::{ConversationMessage, ConversationMessageExt, Message, MessageBlock, MessageId},
 };
 use serde_json::json;
 use std::path::PathBuf;
 
 use super::super::{ServiceSession, ServiceSessions, complete_message_id};
 
-fn message(role: MessageRole, id: &str, blocks: Vec<MessageBlock>) -> Message {
-    Message {
-        id: MessageId(id.to_owned()),
-        uuid: String::new(),
-        role,
-        kind: MessageKind::Conversation,
-        content: blocks,
-        timestamp: String::new(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: false,
-        is_mute: false,
-        meta: Default::default(),
-    }
+/// 一条带指定标识的对话消息；`wrap` 选用消息类型（`Message::User`、`Message::Assistant`、
+/// `Message::Tool` 等）。用例不挂会话服务，附件片段因此无从查询，这里只构造对话消息。
+fn message(
+    wrap: fn(ConversationMessage) -> Message,
+    id: &str,
+    blocks: Vec<MessageBlock>,
+) -> Message {
+    let mut message = wrap(ConversationMessage::new(blocks));
+    message.head_mut().id = MessageId(id.to_owned());
+    message
 }
 
 fn sessions() -> ServiceSessions {
@@ -45,9 +39,9 @@ fn sessions() -> ServiceSessions {
 #[test]
 fn message_info_puts_identity_fields_directly_in_info() {
     let user = message(
-        MessageRole::User,
+        Message::User,
         "m-1",
-        vec![MessageBlock::Text("hi".into())],
+        vec![MessageBlock::Text { text: "hi".into() }],
     );
     let info = context_events::message_info(&user, "s", None).unwrap();
     assert_eq!(info["id"], "m-1", "{info}");
@@ -60,22 +54,24 @@ fn message_info_puts_identity_fields_directly_in_info() {
     );
 
     let assistant = message(
-        MessageRole::Assistant,
+        Message::Assistant,
         "m-2",
-        vec![MessageBlock::Text("hello".into())],
+        vec![MessageBlock::Text {
+            text: "hello".into(),
+        }],
     );
     let info = context_events::message_info(&assistant, "s", Some("m-1")).unwrap();
     assert_eq!(info["role"], "assistant", "{info}");
     assert_eq!(info["parentID"], "m-1", "{info}");
 
-    let system = message(MessageRole::System, "m-0", vec![]);
+    let system = message(Message::System, "m-0", vec![]);
     assert!(context_events::message_info(&system, "s", None).is_none());
 }
 
 #[test]
 fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
     let result = message(
-        MessageRole::Tool,
+        Message::Tool,
         "m-3",
         vec![MessageBlock::ToolResult {
             tool_use_id: ToolUseId("c-1".into()),
@@ -87,25 +83,30 @@ fn tool_results_are_reported_as_the_message_the_next_reply_answers() {
     assert_eq!(info["role"], "user", "{info}");
 
     let sessions = sessions();
-    let user = message(MessageRole::User, "m-1", vec![]);
-    sessions.note_user_message("s", &user.id.0);
-    sessions.note_user_message("s", &result.id.0);
+    let user = message(Message::User, "m-1", vec![]);
+    sessions.note_user_message("s", &user.head().id.0);
+    sessions.note_user_message("s", &result.head().id.0);
     assert_eq!(sessions.parent_for_assistant("s").as_deref(), Some("m-3"));
 }
 
 #[test]
 fn message_body_info_carries_the_full_content() {
     let assistant = message(
-        MessageRole::Assistant,
+        Message::Assistant,
         "m-2",
         vec![
-            MessageBlock::Text("hello".into()),
-            MessageBlock::Thinking("hmm".into()),
+            MessageBlock::Text {
+                text: "hello".into(),
+            },
+            MessageBlock::Thinking {
+                thinking: "hmm".into(),
+            },
         ],
     );
-    let info = context_events::message_body_info(&assistant).unwrap();
+    let info = context_events::message_body_info(&assistant, "s").unwrap();
     assert_eq!(info["type"], "assistant", "{info}");
     assert_eq!(info["message"]["id"], "m-2", "{info}");
+    // 内容块经会话编解码器的对外形状编码：思考块的内容字段是 `thinking`，正文是 `text`。
     assert_eq!(
         info["message"]["content"],
         json!([{ "type": "text", "text": "hello" }, { "type": "thinking", "thinking": "hmm" }]),
@@ -117,7 +118,7 @@ fn message_body_info_carries_the_full_content() {
 fn permission_request_gets_the_message_that_made_the_tool_call() {
     let sessions = sessions();
     let call = message(
-        MessageRole::Assistant,
+        Message::Assistant,
         "m-2",
         vec![MessageBlock::ToolUse {
             id: ToolUseId("c-1".into()),

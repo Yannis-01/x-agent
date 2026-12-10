@@ -44,7 +44,7 @@ async fn static_sections_are_request_scoped_while_dynamic_is_persisted() {
         .register_static_section("files", static_section("static"))
         .unwrap();
     let _collector = collector(&harness.root, "test.collector", |_| {
-        vec![text_attachment(AttachmentType::File, "dynamic")]
+        vec![text_attachment(FILE_SUBTYPE, "dynamic")]
     })
     .await;
 
@@ -57,7 +57,12 @@ async fn static_sections_are_request_scoped_while_dynamic_is_persisted() {
         model: crate::support::model_ref("test-model"),
     };
     assert_eq!(
-        raw_attachment_texts(&harness.attachments.static_attachments(&static_context)),
+        raw_attachment_texts(
+            &harness
+                .attachments
+                .static_attachments(&static_context)
+                .unwrap()
+        ),
         vec!["static"]
     );
 
@@ -102,7 +107,7 @@ async fn static_sections_are_truncated_from_tail_when_over_limit() {
         context_window: 100_000,
         model: crate::support::model_ref("test-model"),
     };
-    let attachments = harness.attachments.static_attachments(&context);
+    let attachments = harness.attachments.static_attachments(&context).unwrap();
 
     // 两段共 60k > max(20k, 50k)，从尾部截掉第二段。
     assert_eq!(raw_attachment_texts(&attachments), vec!["first"]);
@@ -141,7 +146,7 @@ async fn static_sections_are_not_truncated_when_window_is_unknown() {
     };
 
     assert_eq!(
-        raw_attachment_texts(&harness.attachments.static_attachments(&context)),
+        raw_attachment_texts(&harness.attachments.static_attachments(&context).unwrap()),
         vec!["first", "second"]
     );
 }
@@ -164,7 +169,7 @@ async fn session_closed_does_not_affect_request_static_sections() {
         model: crate::support::model_ref("test-model"),
     };
     assert_eq!(
-        raw_attachment_texts(&harness.attachments.static_attachments(&context)),
+        raw_attachment_texts(&harness.attachments.static_attachments(&context).unwrap()),
         vec!["static"]
     );
 }

@@ -8,7 +8,7 @@ fn user_line(n: usize) -> Vec<u8> {
     let mut line = serde_json::to_vec(&json!({
         "type": "user",
         "uuid": format!("u-{n}"),
-        "message": {"role": "user", "content": format!("msg {n}")},
+        "message": {"content": format!("msg {n}")},
     }))
     .unwrap();
     line.push(b'\n');
@@ -16,7 +16,7 @@ fn user_line(n: usize) -> Vec<u8> {
 }
 
 /// 生成一个超过 [`STREAMING_THRESHOLD_BYTES`] 的 JSONL：`good` 条合法 user 行（每行约
-/// 980 字节，与 [`READ_CHUNK_BYTES`] 不成整数倍，行会跨块边界），正中间夹一条坏行和一个
+/// 960 字节，与 [`READ_CHUNK_BYTES`] 不成整数倍，行会跨块边界），正中间夹一条坏行和一个
 /// 空行，末尾是一条没有换行的半行。返回（字节，合法行数）。
 fn big_jsonl(good: usize) -> (Vec<u8>, usize) {
     let mut bytes = Vec::new();
@@ -26,7 +26,7 @@ fn big_jsonl(good: usize) -> (Vec<u8>, usize) {
         }
         bytes.extend_from_slice(
             format!(
-                "{{\"type\":\"user\",\"uuid\":\"u-{n}\",\"message\":{{\"role\":\"user\",\"content\":\"{}\"}}}}\n",
+                "{{\"type\":\"user\",\"uuid\":\"u-{n}\",\"message\":{{\"content\":\"{}\"}}}}\n",
                 "x".repeat(900)
             )
             .as_bytes(),

@@ -7,6 +7,8 @@ use codeagent_plugin_session_management::codeagent::compact_auto::config::AutoCo
 use codeagent_plugin_session_management::codeagent::context_token_meter::ContextTokenMeter;
 use codeagent_plugin_session_management::plugin::codeagent::compact_auto::CompactAutoPlugin;
 use context_management_contracts::context::service::ContextQueryResultEvent;
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::MessageHeadExt;
 use context_management_contracts::session_management::compact::{
     CompactApi, CompactEngine, CompactError, CompactRequest, CompactionCommitted, CompactionFailure,
 };
@@ -34,6 +36,17 @@ async fn call(routes: &support::http::RecordedRoutes, path: &str) -> (u16, Value
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     (status, value)
+}
+
+/// 带写入时间的压缩边界：`/context` 报告的 `compact.last_compacted_at` 取它。
+fn compact_boundary_at(id: &str, timestamp: &str) -> Message {
+    Message::CompactBoundary(BoundaryMessage {
+        head: MessageHead {
+            id: MessageId(id.into()),
+            timestamp: timestamp.to_owned(),
+            ..MessageHead::new()
+        },
+    })
 }
 
 #[tokio::test]
@@ -100,20 +113,19 @@ async fn context_query_carries_the_session_summary_and_attachments() {
     let routes = support::http::RecordedRoutes::default();
     let fake = Arc::new(support::FakeSession::new());
     fake.register(&SessionId::from(SESSION_ID.to_owned()));
-    let mut summary = msg_with_text("compact-1", MessageRole::User, "earlier summary");
+    let mut summary = msg_with_text("compact-1", Message::User, "earlier summary");
     summary
+        .head_mut()
         .meta
         .insert("isCompactSummary".to_owned(), serde_json::Value::Bool(true));
-    let mut attachment = msg("attachment-1", MessageRole::User);
-    attachment.kind = MessageKind::Attachment;
-    attachment.content = vec![MessageBlock::Attachment(json!({
-        "type": "changed_files",
-        "path": "src/lib.rs",
-    }))];
-    let mut boundary = msg("compact-boundary-1", MessageRole::System);
-    boundary.kind = MessageKind::CompactBoundary;
-    boundary.content = Vec::new();
-    boundary.timestamp = "2026-12-06T12:00:00+00:00".to_owned();
+    let attachment = session_attachment_message(
+        "attachment-1",
+        "changed_files",
+        json!({
+            "path": "src/lib.rs",
+        }),
+    );
+    let boundary = compact_boundary_at("compact-boundary-1", "2026-12-06T12:00:00+00:00");
     fake.set_messages(vec![boundary, summary, attachment]);
     let (_runtime, _root, _context) = mounted_with_setup(fake, FakePrompt::new("SYS"), {
         let routes = routes.clone();
@@ -141,24 +153,25 @@ async fn context_query_breaks_message_breakdown_down_by_type() {
     let routes = support::http::RecordedRoutes::default();
     let fake = Arc::new(support::FakeSession::new());
     fake.register(&SessionId::from(SESSION_ID.to_owned()));
-    let mut call_msg = msg("call-1", MessageRole::Assistant);
-    call_msg.content = vec![MessageBlock::ToolUse {
-        id: ToolUseId("tool-1".into()),
-        name: "Read".into(),
-        input: json!({ "file_path": "a.txt" }),
-    }];
-    let mut result_msg = msg("result-1", MessageRole::Tool);
-    result_msg.content = vec![MessageBlock::ToolResult {
-        tool_use_id: ToolUseId("tool-1".into()),
-        content: json!("r".repeat(400)),
-        is_error: false,
-    }];
-    let mut attachment = msg("attachment-1", MessageRole::User);
-    attachment.kind = MessageKind::Attachment;
-    attachment.content = vec![MessageBlock::Attachment(json!({
-        "type": "file",
-        "content": "a".repeat(400),
-    }))];
+    let call_msg = block_message(
+        "call-1",
+        Message::Assistant,
+        MessageBlock::ToolUse {
+            id: ToolUseId("tool-1".into()),
+            name: "Read".into(),
+            input: json!({ "file_path": "a.txt" }),
+        },
+    );
+    let result_msg = block_message(
+        "result-1",
+        Message::Tool,
+        MessageBlock::ToolResult {
+            tool_use_id: ToolUseId("tool-1".into()),
+            content: json!("r".repeat(400)),
+            is_error: false,
+        },
+    );
+    let attachment = session_attachment_message("attachment-1", "file", json!("a".repeat(400)));
     fake.set_messages(vec![call_msg, result_msg, attachment]);
 
     let (runtime, root) = support::runtime();

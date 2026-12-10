@@ -11,7 +11,8 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use codeagent_plugin_agent_runtime::AgentRuntimePlugin;
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
-use context_management_contracts::session::{MessageBlock, MessageRole};
+use context_management_contracts::session::MessageExt;
+use context_management_contracts::session::{Message, MessageBlock};
 use cordis_plugin_sdk::{InjectSpec, Runtime, ServiceLease};
 use core_contracts::CancellationToken;
 use futures_util::StreamExt;
@@ -959,13 +960,27 @@ async fn sdv_next_request_receives_tool_results_in_call_order() {
     );
 }
 
+/// 消息类型的名字：`User` / `Assistant` / `Tool`，其余类型原样写出变体名。
+fn kind(message: &Message) -> &'static str {
+    match message {
+        Message::System(_) => "System",
+        Message::User(_) => "User",
+        Message::Assistant(_) => "Assistant",
+        Message::Tool(_) => "Tool",
+        Message::Attachment(_) => "Attachment",
+        Message::Extension(_) => "Extension",
+        Message::CompactBoundary(_) => "CompactBoundary",
+        Message::RevertBoundary(_) => "RevertBoundary",
+    }
+}
+
 /// 每条会话消息一行简写：角色加上各内容块的种类，便于核对写入顺序。
 fn outline(message: &context_management_contracts::session::Message) -> String {
     let blocks = message
-        .content
+        .blocks()
         .iter()
         .map(|block| match block {
-            MessageBlock::Text(_) => "text".to_owned(),
+            MessageBlock::Text { text: _ } => "text".to_owned(),
             MessageBlock::ToolUse { id, .. } => format!("use:{}", id.0),
             MessageBlock::ToolResult {
                 tool_use_id,
@@ -976,7 +991,7 @@ fn outline(message: &context_management_contracts::session::Message) -> String {
         })
         .collect::<Vec<_>>()
         .join(",");
-    format!("{:?}:{}", message.role, blocks)
+    format!("{}:{}", kind(message), blocks)
 }
 
 /// SDV for `LoopEngine::tool_execution`
@@ -1565,9 +1580,11 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
     );
 
     let messages = sessions.appended();
-    let MessageBlock::ToolResult {
-        content, is_error, ..
-    } = &messages[2].content[0]
+    let [
+        MessageBlock::ToolResult {
+            content, is_error, ..
+        },
+    ] = messages[2].blocks()
     else {
         panic!("the third message is the tool result of call a");
     };
@@ -1580,14 +1597,19 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
     );
 
     let notice = messages.last().expect("the interruption notice is written");
-    assert!(matches!(notice.role, MessageRole::User));
-    let [MessageBlock::Text(text)] = notice.content.as_slice() else {
+    let Message::User(body) = notice else {
+        panic!("the notice is a user message");
+    };
+    let [MessageBlock::Text { text }] = body.content.as_slice() else {
         panic!("the notice is one text block");
     };
     assert_eq!(text, "[Request interrupted by user]");
-    assert!(notice.synthesized && notice.is_persist && notice.is_mute);
+    assert!(
+        body.synthesized && notice.head().is_persist && notice.head().is_mute,
+        "the notice is synthesized, persisted and muted"
+    );
     assert_eq!(
-        notice.meta.get("agentInterrupted"),
+        notice.head().meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))
     );
 }
@@ -1759,17 +1781,17 @@ async fn prepare_passes_origin_to_call_context() {
     let appended = sessions.appended();
     let assistant = appended
         .iter()
-        .filter(|message| message.role == MessageRole::Assistant)
         .find(|message| {
-            message
-                .content
-                .iter()
-                .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == "a"))
+            matches!(message, Message::Assistant(_))
+                && message
+                    .blocks()
+                    .iter()
+                    .any(|block| matches!(block, MessageBlock::ToolUse { id, .. } if id.0 == "a"))
         })
         .expect("the assistant message carrying the call");
     assert_eq!(
         origin.tool_message_id.as_deref(),
-        Some(assistant.id.0.as_str()),
+        Some(assistant.head().id.0.as_str()),
         "the origin names the assistant message that carries the call"
     );
 }

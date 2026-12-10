@@ -9,7 +9,8 @@
 //!   `created_at` / `updated_at`；一个都没有才取文件 mtime（毫秒）。
 //! - **head 窗口**：文件开头至多 [`TAIL_WINDOW_BYTES`]，只用于 `first_prompt`：第一条
 //!   `first-prompt` 条目的 `firstPrompt`；否则第一条 `type=user` 且 `isMeta != true` 的
-//!   `message.content` 文本（字符串，或数组中首个 `{"type":"text"}` 块的 `text`）。空字符串视为无。
+//!   `message.content` 文本（字符串，或数组中首个文本块的 `text`；新文件以 `part_type` 判别，
+//!   旧文件以 `type` 判别）。空字符串视为无。
 //!   超过 [`PROMPT_TRUNCATE_LENGTH`]（200）个**字符**时截断并追加 `"…"`（按字符边界截，不按字节）。
 //!   窗口只解析以 `\n` 结尾的完整行；首条提示在窗口之外时为 `None`。
 //!   （设计稿里的 tail 窗口原本用于取末个时间戳；计数遍历既然已经读完整个文件，时间戳直接
@@ -59,7 +60,8 @@ pub const PROMPT_TRUNCATE_LENGTH: usize = 200;
 const FIRST_PROMPT: &str = "firstPrompt";
 /// `message.content` 字段。
 const CONTENT: &str = "content";
-/// 文本内容块的 `type` 取值与其 `text` 字段。
+/// 内容块的判别字段，以及文本块的取值与其 `text` 字段。
+const PART_TYPE: &str = "part_type";
 const TEXT_BLOCK: &str = "text";
 const TEXT: &str = "text";
 /// 用户消息的磁盘 `type`。
@@ -404,8 +406,9 @@ fn first_prompt_entry_text(entry: &EntryValue) -> Option<&str> {
     non_empty(entry.get(FIRST_PROMPT)?.as_str()?)
 }
 
-/// `type=user` 且 `isMeta != true` 的 `message.content` 文本：字符串，或数组中首个 `type=text`
-/// 块的 `text`；`isMeta` 只有恰好为 `true` 才算旁路。content 为其他形状、或文本为空 → `None`。
+/// `type=user` 且 `isMeta != true` 的 `message.content` 文本：字符串，或数组中首个文本块的 `text`
+/// （新文件以 `part_type` 判别，旧文件以 `type` 判别）；`isMeta` 只有恰好为 `true` 才算旁路。
+/// content 为其他形状、或文本为空 → `None`。
 fn user_prompt_text(entry: &EntryValue) -> Option<&str> {
     if entry.get(TYPE)?.as_str()? != USER
         || entry.get(IS_META).and_then(Value::as_bool) == Some(true)
@@ -417,7 +420,13 @@ fn user_prompt_text(entry: &EntryValue) -> Option<&str> {
         Value::String(text) => Some(text.as_str()),
         Value::Array(blocks) => blocks
             .iter()
-            .find(|block| block.get(TYPE).and_then(Value::as_str) == Some(TEXT_BLOCK))
+            .find(|block| {
+                block
+                    .get(PART_TYPE)
+                    .or_else(|| block.get(TYPE))
+                    .and_then(Value::as_str)
+                    == Some(TEXT_BLOCK)
+            })
             .and_then(|block| block.get(TEXT))
             .and_then(Value::as_str),
         _ => None,

@@ -41,6 +41,9 @@ const REVERT_BOUNDARY_SUBTYPE: &str = "revert_boundary";
 /// 磁盘 `type="system"` / `subtype="metadata_changed"` 判别的元数据事件。
 const METADATA_SUBTYPE: &str = "metadata_changed";
 
+/// 磁盘 `type="system"` / `subtype="init"` 判别的会话初始化条目。
+const INIT_SUBTYPE: &str = "init";
+
 /// 内存转录后端；克隆共享同一份状态。
 #[derive(Clone, Default)]
 pub struct InMemoryBackend {
@@ -671,15 +674,21 @@ fn records_of(transcript: &SessionTranscript) -> Vec<EntryRecord> {
 
 /// 条目是否符合 `select` 的某个类型。
 ///
-/// 消息类型覆盖四种磁盘 `type`，但不匹配带 `subtype` 的 `system` 条目——那是边界而不是消息；
-/// 边界以 `type=system` 加 `subtype` 判别；其余条目类型只看磁盘 `type`。
+/// 消息类型覆盖 user、assistant、tool、attachment、extension 五种磁盘 `type`（可以带 `subtype`，
+/// 例如附件的提供方类型或命令消息的来源细分），以及不带 `subtype` 的 `system` 条目；带
+/// `subtype` 的 `system` 条目是 init 或边界而不是消息，以 `subtype` 判别；其余条目类型只看
+/// 磁盘 `type`。
 fn matches_entry_type(entry: &EntryValue, entry_type: &EntryType) -> bool {
     let disk_type = entry["type"].as_str().unwrap_or_default();
     let subtype = entry["subtype"].as_str();
     match entry_type {
         EntryType::TranscriptMessage => {
-            matches!(disk_type, "user" | "assistant" | "system" | "attachment") && subtype.is_none()
+            matches!(
+                disk_type,
+                "user" | "assistant" | "tool" | "attachment" | "extension"
+            ) || (disk_type == "system" && subtype.is_none())
         }
+        EntryType::SessionInit => disk_type == "system" && subtype == Some(INIT_SUBTYPE),
         EntryType::RevertBoundary => {
             disk_type == "system" && subtype == Some(REVERT_BOUNDARY_SUBTYPE)
         }
@@ -689,7 +698,7 @@ fn matches_entry_type(entry: &EntryValue, entry_type: &EntryType) -> bool {
     }
 }
 
-/// 既非消息也非边界的 [`EntryType`] 写入磁盘时的 `type`，与契约层 `entry_value` 一致。
+/// 既非消息也非 init / 边界的 [`EntryType`] 写入磁盘时的 `type`，与契约层 `entry_value` 一致。
 fn plain_disk_type(entry_type: &EntryType) -> Option<&'static str> {
     match entry_type {
         EntryType::Summary => Some("summary"),
@@ -716,6 +725,7 @@ fn plain_disk_type(entry_type: &EntryType) -> Option<&'static str> {
         EntryType::SessionTokensAccumulated => Some("session-tokens-accumulated"),
         EntryType::LegacyProgress => Some("progress"),
         EntryType::TranscriptMessage
+        | EntryType::SessionInit
         | EntryType::RevertBoundary
         | EntryType::MetadataChanged
         | EntryType::CompactBoundary => None,
@@ -814,7 +824,7 @@ fn summarize(session_id: &SessionId, transcript: &SessionTranscript) -> Transcri
             entry["message"]["content"].as_array().and_then(|blocks| {
                 blocks
                     .iter()
-                    .find(|block| block["type"] == "text")
+                    .find(|block| block["part_type"] == "text")
                     .and_then(|block| block["text"].as_str())
             })
         })
