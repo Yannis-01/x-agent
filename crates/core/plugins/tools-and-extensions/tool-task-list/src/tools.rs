@@ -285,7 +285,6 @@ impl TaskTools {
         if let Some(session) = context.request().session_id.as_ref() {
             self.events.updated(TodoUpdatedProperties {
                 session_id: session.as_str().to_owned(),
-                tool: Some(crate::TODO_WRITE_TOOL_NAME.to_owned()),
                 todos: todo_views(&output.new_todos),
             });
         }
@@ -316,6 +315,7 @@ impl TaskTools {
                     description: input.description.unwrap_or_default(),
                     active_form: input.active_form,
                     owner: None,
+                    created_by: Some(context.access().caller().agent_id().as_str().to_owned()),
                     metadata: input.metadata.unwrap_or_default(),
                 },
             )
@@ -339,7 +339,7 @@ impl TaskTools {
                 detail: outcome.blocking_errors.join("\n"),
             });
         }
-        self.publish_tasks(&session, TASK_CREATE_TOOL_NAME);
+        self.publish_tasks(&session);
         Ok(Self::produced(json!({
             "task": { "id": id, "subject": input.subject },
         })))
@@ -458,7 +458,7 @@ impl TaskTools {
                 // The field update before this edge, and the edges before it,
                 // are already written; the refusal does not roll them back.
                 if fields_changed || !updated_fields.is_empty() {
-                    self.publish_tasks(&session, TASK_UPDATE_TOOL_NAME);
+                    self.publish_tasks(&session);
                 }
                 return Ok(Self::produced(json!({
                     "success": false,
@@ -471,7 +471,7 @@ impl TaskTools {
         }
         // A no-op update leaves the list unchanged and publishes nothing.
         if fields_changed || !updated_fields.is_empty() {
-            self.publish_tasks(&session, TASK_UPDATE_TOOL_NAME);
+            self.publish_tasks(&session);
         }
         Ok(Self::produced(json!({
             "success": true,
@@ -490,7 +490,7 @@ impl TaskTools {
     ) -> Result<ToolBodyOutput, ToolRuntimeError> {
         let deleted = self.tasks.delete(session, id).map_err(execution_error)?;
         if deleted {
-            self.publish_tasks(session, TASK_UPDATE_TOOL_NAME);
+            self.publish_tasks(session);
         }
         Ok(Self::produced(json!({
             "success": deleted,
@@ -509,13 +509,12 @@ impl TaskTools {
     ///
     /// A failing read or outlet never fails the tool call: the write has
     /// already been committed.
-    fn publish_tasks(&self, session: &str, tool: &str) {
+    fn publish_tasks(&self, session: &str) {
         let Ok(tasks) = self.tasks.list(session) else {
             return;
         };
         self.events.updated(TodoUpdatedProperties {
             session_id: session.to_owned(),
-            tool: Some(tool.to_owned()),
             todos: tasks
                 .iter()
                 .filter(|task| !task.is_internal())
@@ -525,21 +524,24 @@ impl TaskTools {
     }
 }
 
+/// Priority reported for every todo. The task model has no priority, and the
+/// event schema requires the field.
+const TODO_PRIORITY: &str = "medium";
+
 /// Projects a task into the public todo shape.
 fn todo_view(task: &TaskRecord) -> TodoUpdatedItem {
     TodoUpdatedItem {
         id: Some(task.id.clone()),
         content: task.subject.clone(),
         status: task.status.as_str().to_owned(),
-        active_form: task.active_form.clone(),
-        description: (!task.description.is_empty()).then(|| task.description.clone()),
+        priority: TODO_PRIORITY.to_owned(),
+        created_by: task.created_by.clone(),
         owner: task.owner.clone(),
-        blocked_by: task.blocked_by.clone(),
-        blocks: task.blocks.clone(),
     }
 }
 
-/// Projects the `TodoWrite` checklist into the public todo shape.
+/// Projects the `TodoWrite` checklist into the public todo shape. A
+/// checklist item has no creator or owner of its own.
 fn todo_views(todos: &[TodoItem]) -> Vec<TodoUpdatedItem> {
     todos
         .iter()
@@ -547,11 +549,9 @@ fn todo_views(todos: &[TodoItem]) -> Vec<TodoUpdatedItem> {
             id: None,
             content: todo.content.clone(),
             status: todo.status.as_str().to_owned(),
-            active_form: Some(todo.active_form.clone()),
-            description: None,
+            priority: TODO_PRIORITY.to_owned(),
+            created_by: None,
             owner: None,
-            blocked_by: Vec::new(),
-            blocks: Vec::new(),
         })
         .collect()
 }

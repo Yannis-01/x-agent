@@ -132,6 +132,7 @@ impl TaskList for FileTaskList {
                 description: draft.description,
                 active_form: draft.active_form,
                 owner: draft.owner,
+                created_by: draft.created_by,
                 status: TaskStatus::Pending,
                 blocks: Vec::new(),
                 blocked_by: Vec::new(),

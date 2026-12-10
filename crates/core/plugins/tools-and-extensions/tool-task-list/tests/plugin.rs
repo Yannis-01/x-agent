@@ -452,16 +452,94 @@ async fn task_writes_publish_the_complete_list() {
         events.iter().all(|event| event.session_id == "s"),
         "every event is routed to the owning session"
     );
-    assert_eq!(events[0].tool.as_deref(), Some(TASK_CREATE_TOOL_NAME));
     assert_eq!(events[0].todos.len(), 1);
     assert_eq!(events[0].todos[0].id.as_deref(), Some("1"));
     assert_eq!(events[0].todos[0].content, "One");
     assert_eq!(events[0].todos[0].status, "pending");
+    assert_eq!(events[0].todos[0].created_by.as_deref(), Some("agent"));
     assert_eq!(events[1].todos.len(), 2);
     assert_eq!(events[1].todos[1].id.as_deref(), Some("2"));
     assert_eq!(events[2].todos[0].status, "in_progress");
-    assert_eq!(events[3].todos[1].blocked_by, vec!["1"]);
     assert_eq!(events[4].todos.len(), 1, "the deleted task leaves the list");
+}
+
+/// The wire payload carries only the fields of the `todo.updated` schema.
+///
+/// The schema sets `additionalProperties: false`, and a strict client drops
+/// a whole event that carries one unknown field.
+#[tokio::test]
+async fn the_wire_payload_stays_inside_the_event_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount(dir.path()).await.unwrap();
+    let (sink, _listener) = mounted.record_todo_updates().await;
+    mounted
+        .call(
+            TASK_CREATE_TOOL_NAME,
+            json!({"subject": "One", "description": "d", "activeForm": "Doing one"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    mounted
+        .call(
+            TASK_UPDATE_TOOL_NAME,
+            json!({"taskId": "1", "owner": "agent-2"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+
+    let wire = serde_json::to_value(&updates(&sink)[1]).unwrap();
+    let object = wire.as_object().unwrap();
+    let mut properties = object.keys().collect::<Vec<_>>();
+    properties.sort_unstable();
+    assert_eq!(
+        properties,
+        ["sessionID", "todos"],
+        "the event allows no other property: {wire}"
+    );
+    let todo = wire["todos"][0].as_object().unwrap();
+    let mut fields = todo.keys().collect::<Vec<_>>();
+    fields.sort_unstable();
+    assert_eq!(
+        fields,
+        ["content", "createdBy", "id", "owner", "priority", "status"],
+        "a todo allows no other field: {wire}"
+    );
+    for field in ["content", "status", "priority"] {
+        assert!(todo[field].is_string(), "{field} is required: {wire}");
+    }
+    assert_eq!(todo["priority"], "medium");
+    assert_eq!(todo["createdBy"], "agent");
+    assert_eq!(todo["owner"], "agent-2");
+}
+
+/// A `TodoWrite` item serializes without `id`, `createdBy` or `owner`.
+#[tokio::test]
+async fn a_todo_write_item_omits_the_fields_it_does_not_have() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount_with_track(dir.path(), false).await.unwrap();
+    let (sink, _listener) = mounted.record_todo_updates().await;
+    mounted
+        .call(
+            TODO_WRITE_TOOL_NAME,
+            json!({"todos": [
+                {"content": "one", "status": "pending", "activeForm": "Doing one"}
+            ]}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+
+    let wire = serde_json::to_value(&updates(&sink)[0]).unwrap();
+    assert_eq!(wire["sessionID"], "s");
+    assert_eq!(
+        wire["todos"],
+        json!([{"content": "one", "status": "pending", "priority": "medium"}])
+    );
 }
 
 /// Calls that leave the list unchanged publish no event.
@@ -569,7 +647,6 @@ async fn a_partially_written_update_publishes_the_written_state() {
 
     let events = updates(&sink);
     assert_eq!(events.len(), 2, "the creation and the written field update");
-    assert_eq!(events[1].tool.as_deref(), Some(TASK_UPDATE_TOOL_NAME));
     assert_eq!(events[1].todos[0].owner.as_deref(), Some("agent"));
 }
 
@@ -594,10 +671,8 @@ async fn todo_write_publishes_the_checklist() {
     let events = updates(&sink);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].session_id, "s");
-    assert_eq!(events[0].tool.as_deref(), Some(TODO_WRITE_TOOL_NAME));
     assert_eq!(events[0].todos.len(), 1);
     assert_eq!(events[0].todos[0].id, None);
     assert_eq!(events[0].todos[0].content, "one");
     assert_eq!(events[0].todos[0].status, "pending");
-    assert_eq!(events[0].todos[0].active_form.as_deref(), Some("Doing one"));
 }

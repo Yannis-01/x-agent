@@ -288,16 +288,13 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
     let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
     let properties = |session_id: &str| TodoUpdatedProperties {
         session_id: session_id.into(),
-        tool: Some("TaskCreate".into()),
         todos: vec![TodoUpdatedItem {
             id: Some("1".into()),
             content: "Write tests".into(),
             status: "pending".into(),
-            active_form: None,
-            description: None,
+            priority: "medium".into(),
+            created_by: Some("agent".into()),
             owner: None,
-            blocked_by: Vec::new(),
-            blocks: Vec::new(),
         }],
     };
     context
@@ -310,10 +307,19 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
         .records;
     assert_eq!(records.len(), 1);
     assert_eq!(records[0].event.event_type, "todo.updated");
-    assert_eq!(records[0].event.payload["sessionID"], "bound");
     assert_eq!(
-        records[0].event.payload["todos"][0]["content"],
-        "Write tests"
+        records[0].event.payload,
+        json!({
+            "sessionID": "bound",
+            "todos": [{
+                "id": "1",
+                "content": "Write tests",
+                "status": "pending",
+                "priority": "medium",
+                "createdBy": "agent",
+            }],
+        }),
+        "the public payload is exactly the event schema"
     );
     let _ = context.parallel::<TodoUpdated>(properties("unbound")).await;
     assert_eq!(journal.position(), 1);

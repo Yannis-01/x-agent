@@ -10,9 +10,10 @@ use serde::Serialize;
 
 /// Public shape of one todo, shared by the two tracks.
 ///
-/// `id`, `content` and `status` are the fields of the `Todo` schema that
-/// clients already consume. The Task track adds the fields a task carries
-/// beyond a checklist item; `TodoWrite` leaves them out.
+/// This is the `Todo` object of the `todo.updated` event schema. The schema
+/// sets `additionalProperties: false`, and clients reject a whole event that
+/// carries a field outside it, so no field is added here without changing
+/// the schema first.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoUpdatedItem {
@@ -21,31 +22,26 @@ pub struct TodoUpdatedItem {
     pub id: Option<String>,
     pub content: String,
     pub status: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub active_form: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub description: Option<String>,
+    /// The task model has no priority; every todo reports the same value.
+    pub priority: String,
+    /// Identity of the agent that created the task.
+    #[serde(rename = "createdBy", skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     /// Identity of the task owner, when one is assigned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
-    /// Ids of the tasks that must complete before this one can start.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub blocked_by: Vec<String>,
-    /// Ids of the tasks that cannot start until this one completes.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
-    pub blocks: Vec<String>,
 }
 
 /// Properties of one `todo.updated` event.
+///
+/// Only `sessionID` and `todos` are allowed; the schema rejects any other
+/// property of the event.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoUpdatedProperties {
     /// Session that owns the list.
     #[serde(rename = "sessionID")]
     pub session_id: String,
-    /// Name of the tool whose write produced the event.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool: Option<String>,
     /// The complete list after the write.
     pub todos: Vec<TodoUpdatedItem>,
 }
