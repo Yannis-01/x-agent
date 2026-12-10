@@ -18,6 +18,7 @@ pub(super) fn catalog()
         "question.asked",
         "question.replied",
         "question.rejected",
+        "todo.updated",
         // 远程新增的任务通知也需登记，才能通过 Scope 桥接进入持久事件日志。
         "task.started",
         "task.progress",

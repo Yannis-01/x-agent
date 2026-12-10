@@ -1,13 +1,17 @@
 //! Cordis adapter for the task list tools. The composition root supplies the
 //! task directory and the scope; the adapter owns the store, publishes the
-//! task list service and registers the five definitions.
+//! task list service, registers the five definitions and emits
+//! `todo.updated` through the host event bus.
 
 mod factory;
 mod hooks;
 
 use std::{path::PathBuf, sync::Arc};
 
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError};
+use configuration_and_feature_flags_contracts::FeatureFlagSdk;
+use cordis_plugin_sdk::{
+    Context, DispatchMode, Event, EventRouting, InjectSpec, Plugin, PluginRunContext, ResourceError,
+};
 use hook_management_contracts::services::CodeAgentHooksService;
 use task_list_contracts::TaskList;
 use tool_execution_contracts::{
@@ -17,7 +21,41 @@ use tool_execution_contracts::{
 pub use factory::Factory;
 pub use hooks::CordisTaskHooks;
 
-use crate::{FileTaskList, TaskTools, TodoStore};
+use crate::{FileTaskList, TaskTools, TodoEvents, TodoStore, TodoUpdated, TodoUpdatedProperties};
+
+/// Feature flag that selects the track the model sees. The Task suite is the
+/// default; `TodoWrite` is selected by setting the flag to `false`.
+pub const TASK_TRACK_FEATURE: &str = "tasks.enabled";
+
+/// Whether the Task suite is the visible track.
+///
+/// The flag is read once, when the plugin mounts. Only an explicit `false`
+/// selects `TodoWrite`: an unconfigured key and an absent flag service both
+/// keep the Task suite, so a host without flag infrastructure keeps its
+/// default track.
+fn task_track_enabled(flags: Option<&FeatureFlagSdk>) -> bool {
+    flags
+        .map(|flags| flags.get_feature_value::<bool>(TASK_TRACK_FEATURE, true))
+        .unwrap_or(true)
+}
+
+/// The `todo.updated` outlet that broadcasts through the host event bus.
+struct CordisTodoEvents(Context);
+
+impl TodoEvents for CordisTodoEvents {
+    fn updated(&self, event: TodoUpdatedProperties) {
+        emit::<TodoUpdated, _>(&self.0, event);
+    }
+}
+
+/// Broadcasts one event; without a listener it does nothing.
+fn emit<E: Event<Args = T, Output = ()>, T: Clone>(context: &Context, payload: T) {
+    if let Ok(dispatch) =
+        context.dispatch::<E>(EventRouting::Broadcast, payload, DispatchMode::Emit)
+    {
+        let _ = dispatch.emit_contained(|_| {});
+    }
+}
 
 /// Trusted assembly of the task list tools.
 #[derive(Clone)]
@@ -28,9 +66,6 @@ pub struct TaskListConfig {
     pub scope: ScopeKey,
     /// Registration options of each of the five definitions.
     pub registrations: Vec<ToolRegistrationOptions>,
-    /// Whether the Task suite is the visible track; `TodoWrite` takes the
-    /// inverse. Both tracks stay registered either way.
-    pub task_track_enabled: bool,
 }
 
 /// Publishes the task list and registers `TodoWrite` plus the Task suite.
@@ -69,6 +104,7 @@ impl Plugin for TaskListPlugin {
         InjectSpec::none()
             .require::<ToolRuntimeService>()
             .optional::<CodeAgentHooksService>()
+            .optional::<FeatureFlagSdk>()
     }
 
     async fn apply(
@@ -89,7 +125,15 @@ impl Plugin for TaskListPlugin {
             } else {
                 Arc::new(crate::tools::NoTaskHooks)
             };
-        let tools = Arc::new(TaskTools::new(tasks, Arc::new(TodoStore::new()), hooks));
+        let events: Arc<dyn TodoEvents> = Arc::new(CordisTodoEvents(context.context().clone()));
+        let tools = Arc::new(TaskTools::new(
+            tasks,
+            Arc::new(TodoStore::new()),
+            hooks,
+            events,
+        ));
+        let task_track_enabled =
+            task_track_enabled(context.service_snapshot::<FeatureFlagSdk>().ok().as_deref());
         for (definition, mut options) in tools
             .definitions()?
             .into_iter()
@@ -100,7 +144,7 @@ impl Plugin for TaskListPlugin {
             // definitions the model sees. Both stay registered either way, so
             // a caller that already holds a reference keeps a valid binding.
             let todo = definition.name.as_str() == crate::TODO_WRITE_TOOL_NAME;
-            options.enabled = config.task_track_enabled != todo;
+            options.enabled = task_track_enabled != todo;
             let receipt = runtime.register(&config.scope, definition, options)?;
             let runtime = runtime.clone();
             context

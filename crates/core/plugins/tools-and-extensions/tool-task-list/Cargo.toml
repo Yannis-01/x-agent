@@ -11,6 +11,7 @@ logical_plugins = ["tool_task_list"]
 source_components = ["agent-plugins-tool"]
 
 [dependencies]
+configuration-and-feature-flags-contracts = { workspace = true }
 core-contracts.workspace = true
 cordis-plugin-sdk.workspace = true
 core-plugin-catalog.path = "../../../../../crates/core/contracts/core-plugin-catalog"
@@ -30,7 +31,7 @@ codeagent-plugin-tool-runtime.path = "../tool-runtime"
 observability-service-contracts.workspace = true
 tempfile.version = "3"
 tokio.version = "1"
-tokio.features = ["macros", "rt", "rt-multi-thread", "test-util"]
+tokio.features = ["macros", "rt", "rt-multi-thread", "sync", "test-util"]
 
 [target."cfg(windows)".dependencies]
 windows-sys.version = "0.61"

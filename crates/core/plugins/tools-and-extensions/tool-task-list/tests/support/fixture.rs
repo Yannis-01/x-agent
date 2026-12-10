@@ -3,17 +3,26 @@
 #![allow(dead_code)]
 
 use codeagent_plugin_tool_runtime::{ToolRuntimeHost, ToolRuntimeLimits};
+use configuration_and_feature_flags_contracts::{
+    FeatureAttributes, FeatureEvaluation, FeatureFlagBackend, FeatureFlagSdk, FeatureSource,
+};
 use cordis_plugin_sdk::{
     Context, InjectSpec, Plugin, PluginRunContext, PreparedPlugin, Runtime, Service,
     ServiceVisibility, sdk::PropertyContextExt,
 };
+use cordis_plugin_sdk::{Listener, sdk::FunctionPlugin};
 use core_contracts::{AgentId, CallContext, SessionId, ToolCallId};
 use hook_management_contracts::{
     CodeAgentHooks, ExecuteCodeAgentHookRequest, HookBatchResult, HookDisposer, HookError,
     HookFuture, HookInfo, HookRegistration, HookScope, HookSelector,
     services::CodeAgentHooksService,
 };
-use std::{collections::BTreeSet, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    num::NonZeroUsize,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tool_execution_contracts::*;
 
 /// Limits sized for a single-tool test runtime.
@@ -162,24 +171,87 @@ impl Plugin for BlockingHooksPlugin {
     }
 }
 
+/// A flag service that answers one configured key and reports every other key
+/// as unknown.
+#[derive(Clone)]
+struct FixedFlags(Option<bool>);
+
+impl FeatureFlagBackend for FixedFlags {
+    fn evaluate(&self, key: &str, _: &FeatureAttributes) -> Option<FeatureEvaluation> {
+        if key != codeagent_plugin_tool_task_list::TASK_TRACK_FEATURE {
+            return None;
+        }
+        self.0.map(|enabled| {
+            FeatureEvaluation::new(serde_json::Value::Bool(enabled), FeatureSource::Force)
+        })
+    }
+
+    fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        tokio::sync::watch::channel(0).1
+    }
+}
+
+/// Publishes the flag service with the Task track set to `enabled`.
+async fn publish_flags(
+    context: &Context,
+    enabled: Option<bool>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    context
+        .spawn(PreparedPlugin::prepare(FlagsPlugin, FixedFlags(enabled))?)
+        .await?;
+    Ok(())
+}
+
+/// Hosts a `FeatureFlagSdk` over a fixed backend.
+struct FlagsPlugin;
+
+impl Plugin for FlagsPlugin {
+    type Config = FixedFlags;
+    type Input = Self::Config;
+    type PrepareError = std::convert::Infallible;
+    type ApplyError = cordis_plugin_sdk::ResourceError;
+
+    fn name(&self) -> &str {
+        "test.feature-flags"
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+        Ok(config)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        config: &Self::Input,
+    ) -> Result<(), Self::ApplyError> {
+        let backend: Arc<dyn FeatureFlagBackend> = Arc::new(config.clone());
+        context.provide(Arc::new(FeatureFlagSdk::new(backend)))?;
+        Ok(())
+    }
+}
+
 /// Mounts a runtime and the task list plugin rooted at `task_root`.
 pub async fn mount(task_root: &std::path::Path) -> Result<Mounted, Box<dyn std::error::Error>> {
-    mount_with_track(task_root, true).await
+    mount_with(task_root, None, None).await
 }
 
-/// Mounts with an explicit track switch.
+/// Mounts with the Task track flag set to `enabled`.
 pub async fn mount_with_track(
     task_root: &std::path::Path,
-    task_track_enabled: bool,
+    enabled: bool,
 ) -> Result<Mounted, Box<dyn std::error::Error>> {
-    mount_with(task_root, task_track_enabled, None).await
+    mount_with(task_root, Some(enabled), None).await
 }
 
-/// Mounts with the track switch and, when given, a hook pipeline that blocks
-/// that one event.
+/// Mounts with the Task track flag, when given, and, when given, a hook
+/// pipeline that blocks that one event.
 pub async fn mount_with(
     task_root: &std::path::Path,
-    task_track_enabled: bool,
+    task_track_enabled: Option<bool>,
     blocked_event: Option<&'static str>,
 ) -> Result<Mounted, Box<dyn std::error::Error>> {
     let authority = ToolAuthority::new();
@@ -194,6 +266,9 @@ pub async fn mount_with(
     );
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let root = runtime.context();
+    if task_track_enabled.is_some() {
+        publish_flags(&root, task_track_enabled).await?;
+    }
     if let Some(event) = blocked_event {
         let hooks = Arc::new(CodeAgentHooksService(Arc::new(BlockingHooks(event))));
         root.spawn(PreparedPlugin::prepare(BlockingHooksPlugin, hooks)?)
@@ -220,7 +295,6 @@ pub async fn mount_with(
                 registrations: (0..5)
                     .map(|_| registration("codeagent/tool/task-list"))
                     .collect(),
-                task_track_enabled,
             },
         )?)
         .await?;
@@ -247,6 +321,43 @@ fn registration(source: &str) -> ToolRegistrationOptions {
 }
 
 impl Mounted {
+    /// Records every `todo.updated` event until the returned handle is dropped.
+    pub async fn record_todo_updates(
+        &self,
+    ) -> (
+        Arc<Mutex<Vec<codeagent_plugin_tool_task_list::TodoUpdatedProperties>>>,
+        cordis_plugin_sdk::FiberHandle,
+    ) {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&events);
+        let handle = self
+            .runtime
+            .context()
+            .plugin(
+                FunctionPlugin::new(
+                    "test.todo-updates",
+                    move |run: PluginRunContext, _: Arc<()>| {
+                        let sink = Arc::clone(&sink);
+                        let registered = run
+                            .on(
+                                Listener::<codeagent_plugin_tool_task_list::TodoUpdated>::sync(
+                                    move |_, payload| {
+                                        sink.lock().unwrap().push(payload.clone());
+                                        Ok(())
+                                    },
+                                ),
+                            )
+                            .map(|_| ());
+                        async move { registered }
+                    },
+                ),
+                (),
+            )
+            .await
+            .expect("subscribe to todo updates");
+        (events, handle)
+    }
+
     /// A call context for `session`, issued by `agent`.
     pub fn context(&self, session: &str, agent: &str) -> ToolCallContext {
         let caller = self

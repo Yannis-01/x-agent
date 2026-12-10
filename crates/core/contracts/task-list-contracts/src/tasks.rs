@@ -38,6 +38,10 @@ pub struct TaskRecord {
     /// Identity of the task owner, when one is assigned.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<String>,
+    /// Identity of the agent that created the task. It is set when the task
+    /// is created and does not change when the owner is reassigned.
+    #[serde(rename = "createdBy", default, skip_serializing_if = "Option::is_none")]
+    pub created_by: Option<String>,
     pub status: TaskStatus,
     /// Ids of tasks that cannot start until this one completes.
     #[serde(default)]
@@ -143,5 +147,6 @@ pub struct TaskDraft {
     pub description: String,
     pub active_form: Option<String>,
     pub owner: Option<String>,
+    pub created_by: Option<String>,
     pub metadata: BTreeMap<String, serde_json::Value>,
 }

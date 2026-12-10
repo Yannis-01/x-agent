@@ -22,6 +22,7 @@ use tool_execution_contracts::{
 };
 
 use crate::todo::{TodoItem, TodoStore, TodoWriteOutput};
+use crate::{TodoEvents, TodoUpdatedItem, TodoUpdatedProperties};
 
 pub const TASK_CREATE_TOOL_NAME: &str = "TaskCreate";
 pub const TASK_GET_TOOL_NAME: &str = "TaskGet";
@@ -84,14 +85,21 @@ pub struct TaskTools {
     tasks: Arc<dyn TaskList>,
     todos: Arc<TodoStore>,
     hooks: Arc<dyn TaskHooks>,
+    events: Arc<dyn TodoEvents>,
 }
 
 impl TaskTools {
-    pub fn new(tasks: Arc<dyn TaskList>, todos: Arc<TodoStore>, hooks: Arc<dyn TaskHooks>) -> Self {
+    pub fn new(
+        tasks: Arc<dyn TaskList>,
+        todos: Arc<TodoStore>,
+        hooks: Arc<dyn TaskHooks>,
+        events: Arc<dyn TodoEvents>,
+    ) -> Self {
         Self {
             tasks,
             todos,
             hooks,
+            events,
         }
     }
 
@@ -272,6 +280,14 @@ impl TaskTools {
             .todos
             .replace(&key, input.todos)
             .map_err(|detail| ToolRuntimeError::Execution { detail })?;
+        // The checklist is keyed by the caller identity, but the event is
+        // routed by the session the call belongs to.
+        if let Some(session) = context.request().session_id.as_ref() {
+            self.events.updated(TodoUpdatedProperties {
+                session_id: session.as_str().to_owned(),
+                todos: todo_views(&output.new_todos),
+            });
+        }
         Ok(Self::produced(serde_json::to_value(&output).map_err(
             |error| ToolRuntimeError::Execution {
                 detail: error.to_string(),
@@ -299,6 +315,7 @@ impl TaskTools {
                     description: input.description.unwrap_or_default(),
                     active_form: input.active_form,
                     owner: None,
+                    created_by: Some(context.access().caller().agent_id().as_str().to_owned()),
                     metadata: input.metadata.unwrap_or_default(),
                 },
             )
@@ -322,6 +339,7 @@ impl TaskTools {
                 detail: outcome.blocking_errors.join("\n"),
             });
         }
+        self.publish_tasks(&session);
         Ok(Self::produced(json!({
             "task": { "id": id, "subject": input.subject },
         })))
@@ -421,7 +439,8 @@ impl TaskTools {
             }
         }
         let (update, mut updated_fields) = input.changes(&existing);
-        if !is_empty_update(&update) {
+        let fields_changed = !is_empty_update(&update);
+        if fields_changed {
             self.tasks
                 .update(&session, &input.task_id, update)
                 .map_err(execution_error)?;
@@ -436,6 +455,11 @@ impl TaskTools {
                 .add_edge(&session, &blocker, &blocked)
                 .map_err(execution_error)?;
             if let Some(error) = edge_error(&outcome, &blocker, &blocked) {
+                // The field update before this edge, and the edges before it,
+                // are already written; the refusal does not roll them back.
+                if fields_changed || !updated_fields.is_empty() {
+                    self.publish_tasks(&session);
+                }
                 return Ok(Self::produced(json!({
                     "success": false,
                     "taskId": input.task_id,
@@ -444,6 +468,10 @@ impl TaskTools {
                 })));
             }
             updated_fields.push(label);
+        }
+        // A no-op update leaves the list unchanged and publishes nothing.
+        if fields_changed || !updated_fields.is_empty() {
+            self.publish_tasks(&session);
         }
         Ok(Self::produced(json!({
             "success": true,
@@ -461,6 +489,9 @@ impl TaskTools {
         existing: &TaskRecord,
     ) -> Result<ToolBodyOutput, ToolRuntimeError> {
         let deleted = self.tasks.delete(session, id).map_err(execution_error)?;
+        if deleted {
+            self.publish_tasks(session);
+        }
         Ok(Self::produced(json!({
             "success": deleted,
             "taskId": id,
@@ -473,6 +504,56 @@ impl TaskTools {
             },
         })))
     }
+
+    /// Publishes the complete task list of `session` after a successful write.
+    ///
+    /// A failing read or outlet never fails the tool call: the write has
+    /// already been committed.
+    fn publish_tasks(&self, session: &str) {
+        let Ok(tasks) = self.tasks.list(session) else {
+            return;
+        };
+        self.events.updated(TodoUpdatedProperties {
+            session_id: session.to_owned(),
+            todos: tasks
+                .iter()
+                .filter(|task| !task.is_internal())
+                .map(todo_view)
+                .collect(),
+        });
+    }
+}
+
+/// Priority reported for every todo. The task model has no priority, and the
+/// event schema requires the field.
+const TODO_PRIORITY: &str = "medium";
+
+/// Projects a task into the public todo shape.
+fn todo_view(task: &TaskRecord) -> TodoUpdatedItem {
+    TodoUpdatedItem {
+        id: Some(task.id.clone()),
+        content: task.subject.clone(),
+        status: task.status.as_str().to_owned(),
+        priority: TODO_PRIORITY.to_owned(),
+        created_by: task.created_by.clone(),
+        owner: task.owner.clone(),
+    }
+}
+
+/// Projects the `TodoWrite` checklist into the public todo shape. A
+/// checklist item has no creator or owner of its own.
+fn todo_views(todos: &[TodoItem]) -> Vec<TodoUpdatedItem> {
+    todos
+        .iter()
+        .map(|todo| TodoUpdatedItem {
+            id: None,
+            content: todo.content.clone(),
+            status: todo.status.as_str().to_owned(),
+            priority: TODO_PRIORITY.to_owned(),
+            created_by: None,
+            owner: None,
+        })
+        .collect()
 }
 
 fn parallel_mode() -> tool_execution_contracts::ToolExecutionModeResolver {
