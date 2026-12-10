@@ -20,7 +20,7 @@
 
 use std::collections::HashMap;
 use std::future::ready;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use codeagent_plugin_session_management::codeagent::session::codec::{Projected, project};
@@ -57,6 +57,8 @@ struct State {
     flushed: Vec<SessionId>,
     /// 每次 `flush` 调用的会话（含因会话未登记而失败的调用），按调用顺序。
     flush_requests: Vec<SessionId>,
+    /// 每次 `relocate_transcript` 的会话与目标工作目录，按调用顺序。
+    relocations: Vec<(SessionId, PathBuf)>,
     /// 为真时 `create_transcripts` 返回 `IoError`。
     fail_create: bool,
     /// 为真时 `append_entry` 返回 `IoError`，不写入条目。
@@ -250,6 +252,11 @@ impl InMemoryBackend {
         self.with(|state| state.flush_requests.clone())
     }
 
+    /// 每次 `relocate_transcript` 的会话与目标工作目录，按调用顺序。
+    pub fn relocations(&self) -> Vec<(SessionId, PathBuf)> {
+        self.with(|state| state.relocations.clone())
+    }
+
     /// 每次 `append_entry` 的调用参数，按调用顺序。
     pub fn append_calls(&self) -> Vec<AppendCall> {
         self.with(|state| state.append_calls.clone())
@@ -373,6 +380,24 @@ impl TranscriptStoreBackend for InMemoryBackend {
                 result
             }),
         }
+    }
+
+    /// 内存后端不做真实文件迁移：只记录迁移请求，供 `session-meta-cwd` 的 `cd` 用例断言迁移序。
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(ready(self.with(|state| {
+            state
+                .relocations
+                .push((session_id.clone(), to_working_directory.to_path_buf()));
+            if state.sessions.contains_key(session_id) {
+                Ok(())
+            } else {
+                Err(unavailable(session_id))
+            }
+        })))
     }
 
     fn delete_transcript<'a>(

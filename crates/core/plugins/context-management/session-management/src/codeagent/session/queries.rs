@@ -79,11 +79,11 @@ pub fn resume_command(brand: &str, directory: &Path, session_id: &SessionId) -> 
     )
 }
 
-/// 已登记会话的身份：注册表里的当前目录、原目录、父会话、登记时刻与持久化开关。
+/// 已登记会话的身份：注册表里的当前目录、创建时的工作目录、父会话、登记时刻与持久化开关。
 struct Registered {
     /// 当前工作目录。
     cwd: PathBuf,
-    /// 创建（或恢复）时的项目目录，工作目录变更不影响它。
+    /// 创建会话时的工作目录（恢复的会话取转录 init 条目记录的目录），`cd` 不影响它。
     original_cwd: PathBuf,
     /// 父会话。
     parent_id: Option<SessionId>,
@@ -417,7 +417,9 @@ impl Session {
     /// 已登记会话的身份；未登记为 `None`。
     fn registered(&self, session_id: &SessionId) -> Result<Option<Registered>, SessionError> {
         match self.with_entry(session_id, |entry| Registered {
-            cwd: entry.context.workspace.cwd.clone().unwrap_or_default(),
+            // 当前工作目录取工作区 `cwd`；工作区只有 `id` 时回退创建时的工作目录（此时为空路径），
+            // `TODO(workspace-table)` 见 `SessionEntry::workspace_cwd`。
+            cwd: entry.workspace_cwd().to_path_buf(),
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),
             created_at_ms: entry.created_at_ms,

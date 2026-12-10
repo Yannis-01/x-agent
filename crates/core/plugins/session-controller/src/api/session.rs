@@ -12,6 +12,7 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError, SessionResponse};
 use context_management_contracts::transcript::TranscriptError;
 use core_contracts::SessionId;
+use core_wire::responses::session::{Session as WireSession, SessionTime as WireSessionTime};
 use serde::Deserialize;
 use std::{collections::BTreeMap, io, sync::Arc};
 
@@ -185,14 +186,82 @@ pub(super) fn session_json(item: &SessionResponse) -> serde_json::Value {
         "time": time_json,
         // 契约的 title 是必填字符串。
         "title": item.title.clone().unwrap_or_default(),
-        "tag": item.tag,
+        // 契约的 metadata 总是对象（可能为空）。
         "metadata": item.metadata,
-        "fileSize": item.file_size,
-        "messageCount": item.message_count,
     });
-    // 契约用 `present` 解析可选字段，null 会被当成类型错误；没有父会话时省略这个键。
+    // 契约用 `present` 解析可选字段：键缺席是“没有值”，显式 `null` 反而是类型错误，所以没有值的
+    // 可选字段一律省略，不写 `null`。
+    if let Some(tag) = item.tag.as_ref() {
+        value["tag"] = serde_json::json!(tag);
+    }
+    if let Some(file_size) = item.file_size {
+        value["fileSize"] = serde_json::json!(file_size);
+    }
+    if let Some(message_count) = item.message_count {
+        value["messageCount"] = serde_json::json!(message_count);
+    }
     if let Some(parent) = item.info.parent_id.as_ref() {
         value["parentID"] = serde_json::json!(parent.to_string());
     }
     value
+}
+
+/// 把会话契约投影成对外响应的会话类型（`core_wire::responses::session::Session`）。
+///
+/// 与 [`session_json`] 的区别是这里逐字段构造类型，不经过 JSON 中转：wire 的可选字段用 `present`
+/// 解析，显式 `null` 会被当成类型错误。没有值的字段在这里直接取 `None`，序列化时由
+/// `skip_serializing_if` 省略，因此映射本身就不会产出 `null`。
+pub(super) fn wire_session(item: &SessionResponse) -> WireSession {
+    let id = item.info.id.to_string();
+    let time = &item.info.time;
+    WireSession {
+        id: id.clone(),
+        // `slug` 在契约里是必填字符串；会话没有单独的短名来源，用 ID 代替。
+        slug: id,
+        project_id: item.info.project_id.clone(),
+        // 工作区标识由工作区表补全，会话本身不保存；没有值时省略。
+        workspace_id: None,
+        directory: item.info.directory.to_string_lossy().into_owned(),
+        // 以下字段在本端点没有业务来源：会话路径、变更统计、费用与 token、分享配置、实例配置，
+        // 以及权限、回退、提示词与实例状态。一律按缺席处理，由序列化层省略。
+        path: None,
+        parent_id: item.info.parent_id.as_ref().map(ToString::to_string),
+        summary: None,
+        cost: None,
+        tokens: None,
+        share: None,
+        // 契约的 title 是必填字符串：没有标题时按空串输出。
+        title: item.title.clone().unwrap_or_default(),
+        agent: None,
+        model: None,
+        version: item.info.version.clone().unwrap_or_default(),
+        // 契约的 metadata 总是对象（可能为空），保持“响应里始终带这个字段”的既有形状。
+        metadata: Some(
+            item.metadata
+                .iter()
+                .map(|(name, value)| (name.clone(), value.clone()))
+                .collect::<BTreeMap<_, _>>(),
+        ),
+        time: WireSessionTime {
+            // wire 的 `created` 是必填数字；契约允许缺席，按 0 输出。
+            created: time.created.map(|millis| millis as f64).unwrap_or_default(),
+            updated: time.updated.map(|millis| millis as f64),
+            compacting: None,
+            // 契约的 archived 是时间字符串，wire 要求数字；类型对不上，不输出。
+            archived: None,
+        },
+        permission: None,
+        permission_mode: None,
+        revert: None,
+        first_prompt: None,
+        custom_title: None,
+        git_branch: None,
+        // wire 的 `tag` 可缺席，值本身也可以是 null；有标签时是“存在且非空”的值。
+        tag: item.tag.clone().map(Some),
+        status: None,
+        active_prompt_id: None,
+        active_message_id: None,
+        file_size: item.file_size.map(|bytes| bytes as f64),
+        message_count: item.message_count.map(|count| count as f64),
+    }
 }
