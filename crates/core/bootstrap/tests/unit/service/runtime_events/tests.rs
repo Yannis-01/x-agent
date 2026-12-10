@@ -6,6 +6,7 @@ use agent_runtime_contracts::execution_and_scheduling::{
     LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+use codeagent_plugin_agent_runtime::{QueueConsumed, QueueSnapshot, QueuedInput};
 use core_contracts::{SessionId, TurnId};
 use core_wire::events::message::{Part, ToolState};
 use core_wire::events::session::{
@@ -365,4 +366,58 @@ fn runtime_public_projection_emits_tool_progress() {
     assert_eq!(projected.payload["lineCount"], 1.0);
     assert_eq!(projected.payload["byteCount"], 5.0);
     assert!(projected.payload["timestamp"].as_f64().unwrap() > 0.0);
+}
+
+fn queued_input(sequence: u64, text: &str) -> QueuedInput {
+    QueuedInput {
+        submission_id: format!("instance-s{sequence}"),
+        text: text.to_owned(),
+        queued_at_ms: 1_700_000_000_000 + sequence,
+    }
+}
+
+#[test]
+fn queued_snapshot_projects_items_to_wire_fields() {
+    let properties = queued_command_snapshot(&QueueSnapshot {
+        session_id: "s".into(),
+        queue: vec![queued_input(1, "first"), queued_input(2, "second")],
+    });
+
+    assert_eq!(properties.session_id, "s");
+    assert_eq!(properties.queue.len(), 2);
+    assert_eq!(properties.queue[0].command_uuid, "instance-s1");
+    assert_eq!(properties.queue[0].text, "first");
+    assert_eq!(
+        properties.queue[0].input_type, "prompt",
+        "the runtime has no command input type"
+    );
+    assert_eq!(properties.queue[0].queued_at, 1_700_000_000_001.0);
+    assert_eq!(properties.queue[1].command_uuid, "instance-s2");
+}
+
+#[test]
+fn empty_queued_snapshot_projects_an_empty_wire_queue() {
+    let properties = queued_command_snapshot(&QueueSnapshot {
+        session_id: "s".into(),
+        queue: Vec::new(),
+    });
+
+    assert_eq!(properties.session_id, "s");
+    assert!(properties.queue.is_empty());
+}
+
+#[test]
+fn queued_consumed_projects_aligned_arrays() {
+    let properties = queued_command_consumed(&QueueConsumed {
+        session_id: "s".into(),
+        items: vec![queued_input(3, "third"), queued_input(7, "seventh")],
+    });
+
+    assert_eq!(properties.session_id, "s");
+    assert_eq!(properties.command_uuids, ["instance-s3", "instance-s7"]);
+    assert_eq!(properties.texts, ["third", "seventh"]);
+    assert_eq!(
+        properties.queued_ats,
+        [1_700_000_000_003.0, 1_700_000_000_007.0]
+    );
 }

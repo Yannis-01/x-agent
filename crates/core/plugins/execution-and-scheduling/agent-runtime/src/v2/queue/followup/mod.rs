@@ -56,6 +56,11 @@ impl FollowupQueue {
         self.queue.drain(..).collect()
     }
 
+    /// 按受理顺序遍历尚未开始的输入；只读快照用。
+    pub(in crate::v2) fn iter(&self) -> impl Iterator<Item = &AcceptedInput> {
+        self.queue.iter()
+    }
+
     /// 是否还有该提交标识的未开始输入。
     pub(in crate::v2) fn contains(&self, submission_id: &SubmissionId) -> bool {
         self.queue

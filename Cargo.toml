@@ -88,6 +88,8 @@ members = [
     "crates/core/plugins/tools-and-extensions/tool-ask-user",
     "crates/core/plugins/tools-and-extensions/tool-task",
     "crates/core/plugins/tools-and-extensions/tool-task-list",
+    "crates/core/plugins/tools-and-extensions/tool-notebook",
+    "crates/core/plugins/tools-and-extensions/tool-lsp",
     "crates/core/plugins/tools-and-extensions/skill-management",
     "crates/core/plugins/tools-and-extensions/command-management",
     "crates/core/plugins/tools-and-extensions/slash-command",
@@ -108,7 +110,7 @@ hook-management-contracts = { path = "crates/core/contracts/hook-management-cont
 # Agent core and common capability contracts live in their own repository and follow its default branch.
 core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 # Pin the SSE snapshot removal independently of the remaining contracts' model provider migration.
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "2c9f3006f8271be0142a4ed61113e26017bb3f86" }
+core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "deaabd00b0dd20a2b41186085ab3d201607c09bd" }
 core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }

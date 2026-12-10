@@ -107,7 +107,7 @@ impl Plugin for FileBackupPlugin {
             tracing::warn!(target: LOG_TARGET, "file_backup_database_open_failed");
             FileBackupPluginError::Database
         })?;
-        let backup = FileBackup::new(
+        let mut backup = FileBackup::new(
             store,
             session,
             Arc::clone(&history),
@@ -115,6 +115,9 @@ impl Plugin for FileBackupPlugin {
                 ctx: ctx.context().clone(),
             }),
         );
+        if let Some(root) = &config.backup_root {
+            backup = backup.with_backup_root(root.clone());
+        }
         // 注册到 session-history 的变更服务注册表，回退编排按 service_key="file" 分发到本服务。
         history
             .api

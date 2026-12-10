@@ -1635,9 +1635,12 @@ dependencies = [
  "core-runtime-services",
  "core-wire",
  "futures-util",
+ "model-access-contracts",
+ "model-selection-contracts",
  "permission-contracts",
  "serde",
  "serde_json",
+ "subagent-management-contracts",
  "tempfile",
  "tokio",
  "tower",
@@ -1872,6 +1875,43 @@ dependencies = [
  "serde",
  "serde_json",
  "subprocess-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-lsp"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
+name = "codeagent-plugin-tool-notebook"
+version = "0.1.0"
+dependencies = [
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "fs-contracts",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
  "tempfile",
  "thiserror",
  "tokio",
@@ -2333,6 +2373,8 @@ dependencies = [
  "codeagent-plugin-tool-deferred-discovery",
  "codeagent-plugin-tool-fs",
  "codeagent-plugin-tool-fs-search",
+ "codeagent-plugin-tool-lsp",
+ "codeagent-plugin-tool-notebook",
  "codeagent-plugin-tool-runtime",
  "codeagent-plugin-tool-shell",
  "codeagent-plugin-tool-task",
@@ -2499,7 +2541,7 @@ dependencies = [
 [[package]]
 name = "core-wire"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=2c9f3006f8271be0142a4ed61113e26017bb3f86#2c9f3006f8271be0142a4ed61113e26017bb3f86"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=deaabd00b0dd20a2b41186085ab3d201607c09bd#deaabd00b0dd20a2b41186085ab3d201607c09bd"
 dependencies = [
  "schemars 1.2.3",
  "serde",

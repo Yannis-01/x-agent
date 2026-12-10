@@ -1,6 +1,6 @@
 //! Separate Cordis fiber for the login provider chosen by the trusted host.
 
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service};
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, Service, ServiceRealm};
 use identity_and_credentials_contracts::platform_login::{
     LOGIN_PROVIDER_API_MAJOR, LoginProviderReadiness,
 };
@@ -43,6 +43,7 @@ pub struct LoginProviderPluginConfig {
     expected_provider_id: Option<String>,
     generation: u64,
     probe_timeout: Duration,
+    realm: Option<ServiceRealm>,
 }
 
 impl LoginProviderPluginConfig {
@@ -58,7 +59,14 @@ impl LoginProviderPluginConfig {
             expected_provider_id,
             generation,
             probe_timeout,
+            realm: None,
         }
+    }
+
+    /// Publish a staged candidate privately until the trusted host selects it.
+    pub fn with_service_realm(mut self, realm: ServiceRealm) -> Self {
+        self.realm = Some(realm);
+        self
     }
 }
 
@@ -125,6 +133,12 @@ impl Plugin for LoginProviderPlugin {
                 }
             }
         }
+        let ctx = match config.realm {
+            Some(realm) => ctx
+                .with_realm::<LoginProviderService>(realm)
+                .map_err(|_| LoginProviderMountError::Publication)?,
+            None => ctx,
+        };
         ctx.provide(Arc::new(LoginProviderService::new(
             config.provider.clone(),
             config.generation,

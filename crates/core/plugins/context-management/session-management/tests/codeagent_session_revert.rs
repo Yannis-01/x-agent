@@ -764,8 +764,24 @@ fn code_rolls_back_files_only() {
         h.history.revert_calls(),
         vec![(MessageId("m2".into()), None)]
     );
-    assert_eq!(h.view_ids(), vec!["m1"]);
+    assert_eq!(
+        h.view_ids(),
+        vec!["m1", "m2"],
+        "code 只回文件，会话视图不动"
+    );
     assert_eq!(result.revert.operation, RevertOperation::Code);
+    assert!(
+        result.revert.removed_message_ids.is_empty(),
+        "code 不报告被移除消息"
+    );
+    assert!(
+        h.revert.pending_revert(&h.sid()).is_none(),
+        "code 不写两阶段回退标记"
+    );
+    assert!(
+        h.accumulated_tokens_entries().is_empty(),
+        "code 不写 token 补偿"
+    );
 }
 
 #[test]
