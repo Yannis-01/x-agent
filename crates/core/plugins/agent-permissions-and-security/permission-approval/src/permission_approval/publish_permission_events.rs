@@ -111,6 +111,7 @@ pub fn permission_events_for(event: &ApprovalEvent) -> Vec<PermissionEvent> {
                     agent_id: agent_field("id"),
                     agent_name: agent_field("name"),
                     agent_color: agent_field("color"),
+                    inheritance_tree: view.inheritance_tree.clone(),
                 },
             )));
         }

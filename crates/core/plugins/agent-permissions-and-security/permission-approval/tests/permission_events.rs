@@ -105,6 +105,50 @@ async fn sdv_permission_asked_and_replied() {
     owner.dispose().await.unwrap();
 }
 
+/// SDV for the inheritance-tree routing fact.
+/// # Brief
+/// An ask created for a subagent keeps the tree on the internal event so the SSE layer can route it
+/// to the root session, while the serialized public payload does not expose the tree.
+#[tokio::test]
+async fn sdv_permission_asked_keeps_the_inheritance_tree_internal() {
+    use core_contracts::{AgentId, InheritanceTree};
+
+    let rt = support::permission_evaluate::runtime();
+    let root = rt.context();
+    let (asked_log, asked_sink) = log::<PermissionAskedProperties>();
+    listen::<_, PermissionAsked>(&root, "log-asked-tree", asked_sink).await;
+    let (_owner, m) = support::permission_approval::mount(
+        &root,
+        Arc::new(TestClock::default()),
+        codeagent_plugin_permission_approval::ApprovalLimits::default(),
+    )
+    .await;
+    let mut r = request("tree");
+    r.inheritance_tree = Some(InheritanceTree {
+        agent_id: AgentId::from("root"),
+        children: vec![InheritanceTree {
+            agent_id: AgentId::from("worker"),
+            children: Vec::new(),
+            is_current: true,
+        }],
+        is_current: false,
+    });
+
+    m.create_permission_ask(r).await.unwrap();
+    let asked = take(&asked_log);
+    assert_eq!(asked.len(), 1);
+    let tree = asked[0]
+        .inheritance_tree
+        .as_ref()
+        .expect("the tree is kept");
+    assert_eq!(tree.agent_id.as_str(), "root");
+    let payload = serde_json::to_value(&asked[0]).unwrap();
+    assert!(
+        payload.get("inheritanceTree").is_none(),
+        "the tree stays internal: {payload}"
+    );
+}
+
 /// SDV for serialized event field names.
 /// # Brief
 /// The serialized payload uses the names from the event specification, including `timestamp`.
@@ -123,6 +167,7 @@ async fn sdv_permission_event_field_names() {
         agent_id: None,
         agent_name: None,
         agent_color: None,
+        inheritance_tree: None,
     };
     let value = serde_json::to_value(&asked).unwrap();
     for key in [

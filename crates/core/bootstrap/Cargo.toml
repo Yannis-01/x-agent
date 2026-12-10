@@ -430,6 +430,9 @@ path = "../../../clients/agent-client-sdk/rust"
 [ "dependencies"."tool-execution-contracts" ]
 "workspace" = true
 
+[ "dependencies"."permission-contracts" ]
+"workspace" = true
+
 [ "dependencies"."model-providers-contracts" ]
 "workspace" = true
 

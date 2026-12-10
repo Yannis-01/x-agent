@@ -1,3 +1,4 @@
+use core_contracts::InheritanceTree;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -52,6 +53,11 @@ pub struct CreateAskRequest {
     /// 可选的长期授权计划，由服务端生成。
     /// 目前由工具询问处理器按本次调用生成，不从模型输出或未校验的请求字段推导。
     pub always_plan: Option<super::AlwaysAuthorizationPlan>,
+    /// 发起询问的代理继承树；子代理发起的请求才有。
+    ///
+    /// 只承担对外事件的路由事实，不参与审批判定。同一代理的继承树在 Run 内不变，因此它不影响
+    /// 幂等比较的语义。
+    pub inheritance_tree: Option<InheritanceTree>,
 }
 
 /// Request decision lifecycle.
@@ -139,6 +145,8 @@ pub struct AskRequestView {
     pub cancelled_by: Option<String>,
     /// 附带的提示，例如连续超时后提示可能无人值守。
     pub notes: Vec<String>,
+    /// 创建时冻结的发起代理继承树；公开事件据此把子代理询问路由到根节点。
+    pub inheritance_tree: Option<InheritanceTree>,
 }
 
 /// Create response includes existing records on equivalent retries.

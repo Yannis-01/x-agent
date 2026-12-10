@@ -3,6 +3,7 @@
 //! 事件定义放在共享契约里，权限、审批和 Agent Runtime 都按同一个 Rust 类型监听；
 //! Cordis 以 `(TypeId, NAME)` 识别事件，监听方必须复用这里的类型，不能各自定义同名事件。
 use cordis_plugin_sdk::Event;
+use core_contracts::InheritanceTree;
 use serde::Serialize;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -43,6 +44,12 @@ pub struct PermissionAskedProperties {
     /// Agent 显示颜色。
     #[serde(rename = "agent_color", skip_serializing_if = "Option::is_none")]
     pub agent_color: Option<String>,
+    /// 发起询问的代理继承树；子代理发起的请求才有。
+    ///
+    /// 这是进程内事件的路由事实：SSE 转换层按根节点确定对外事件的会话。它不进入对外载荷，
+    /// 客户端只从 `sessionID` 读取最终路由。
+    #[serde(skip_serializing)]
+    pub inheritance_tree: Option<InheritanceTree>,
 }
 
 /// `permission.replied` 的内容：权限请求已回复。

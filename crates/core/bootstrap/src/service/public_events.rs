@@ -101,10 +101,21 @@ pub(super) fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<E
             &["permission.asked"],
             codeagent_plugin_sdk_integration::sse_event_bus::EventVisibility::Workspace,
             move |properties| {
-                let session_id = properties.session_id.clone();
+                // 工具定位信息属于发起询问的子会话，按事件的原始会话补全。
+                let origin_session_id = properties.session_id.clone();
                 let mut payload = serde_json::to_value(properties).ok()?;
-                complete_tool_message_id(&sessions, &session_id, &mut payload);
-                notification::<PermissionAsked>("permission.asked", session_id, payload)
+                complete_tool_message_id(&sessions, &origin_session_id, &mut payload);
+                // 子代理的询问按继承树根节点路由到父会话；根节点自己发起的询问保持原会话。
+                let notification_session_id = properties
+                    .inheritance_tree
+                    .as_ref()
+                    .and_then(permission_contracts::subagent_root_agent_id)
+                    .map_or(origin_session_id, |root_id| root_id.as_str().to_owned());
+                notification::<PermissionAsked>(
+                    "permission.asked",
+                    notification_session_id,
+                    payload,
+                )
             },
         )
         .into()
