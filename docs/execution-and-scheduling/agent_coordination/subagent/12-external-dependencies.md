@@ -305,7 +305,8 @@ pub trait TaskRuntimePort: Send + Sync {
 
 #### 2.6 WorkspaceProvider（工作区管理，插件 ID：core_primitives）
 
-> **实现状态：⛔ 未落地（隔离工作副本，实现设计 N6）。** 本轮继承型执行**不创建**临时 worktree：
+> **实现状态：⛔ 未落地（隔离工作副本，实现设计 N6）。** 继承型 fork **默认不隔离**，子代理沿用
+> 父会话的工作目录；只有派发时显式请求隔离才涉及本节能力。该能力尚未落地，因此
 > `InheritedResult.workspace_path` 与 `workspace_branch` 恒为 `None`，不得据此认为隔离已经生效；
 > 插件也不把 `WorkspaceProvider` 列为上游依赖（`inject` 里没有它）。本节保留设计原文，供后续接入。
 
@@ -313,27 +314,27 @@ pub trait TaskRuntimePort: Send + Sync {
 
 | 方法 | 入参 | 返回值 | 调用时机 | 说明 |
 |---------|------|--------|---------|------|
-| `create_worktree` | cwd: &Path, branch: Option<&str> | `Worktree`（临时工作区，含路径与分支信息） | 继承型子代理创建临时工作区时 | 创建临时工作区 |
+| `create_worktree` | cwd: &Path, branch: Option<&str> | `Worktree`（临时工作区，含路径与分支信息） | 派发显式请求隔离、为子代理创建临时工作区时 | 创建临时工作区 |
 | `remove_worktree` | worktree: &Worktree, force: bool | `Result<()>`（有未提交变更且 force=false 时返回 Err） | 任务结束清理时（无变更则清理） | 删除工作区 |
 | `has_changes` | worktree: &Worktree | `bool`（true=有未提交变更，保留；false=无变更，可清理） | 任务结束时决定保留或清理 | 检查工作区变更 |
-| `get_worktree_path` | worktree: &Worktree | `PathBuf`（临时工作区路径） | 子代理工作目录指向临时工作区时 | 获取工作区路径 |
+| `get_worktree_path` | worktree: &Worktree | `PathBuf`（临时工作区路径） | 派发显式请求隔离、子代理工作目录指向临时工作区时 | 获取工作区路径 |
 | 维度 | 说明 |
 |------|------|
-| 调用时机 | 继承型子代理创建临时工作区时 `create_worktree`；任务结束时 `has_changes` 判断保留或 `remove_worktree` 清理 |
+| 调用时机 | 派发显式请求隔离时 `create_worktree`；任务结束时 `has_changes` 判断保留或 `remove_worktree` 清理 |
 | 数据流向 | cwd → `create_worktree` → 临时工作区；有变更保留并返回路径，无变更清理 |
 
 **子代理场景下的调用说明**：
 
 | 场景 | 调用的方法 | 说明 |
 |------|---------|------|
-| 派发阶段（继承型fork） | `create_worktree` | 创建临时工作区（继承型默认隔离，创建失败则任务失败，不回退主工作区） |
-| 派发阶段（继承型fork） | `get_worktree_path` | 子代理工作目录指向临时工作区 |
-| 派发阶段（同步/后台，可选隔离） | `create_worktree` | 调用时要求隔离才创建临时工作区（非继承型默认不隔离） |
-| 终态阶段（继承型fork） | `has_changes` | 检查临时工作区是否有未提交变更 |
+| 派发阶段（显式请求隔离） | `create_worktree` | 创建临时工作区（仅派发显式请求隔离时；创建失败则任务失败，不回退主工作区） |
+| 派发阶段（显式请求隔离） | `get_worktree_path` | 子代理工作目录指向临时工作区 |
+| 派发阶段（同步/后台/继承型，默认不隔离） | `create_worktree` | 调用时要求隔离才创建临时工作区（所有形态都默认不隔离） |
+| 终态阶段（显式请求隔离） | `has_changes` | 检查临时工作区是否有未提交变更 |
 | 终态阶段（有变更） | 保留并返回路径与分支信息 | 不删除，提示父级合并 |
 | 终态阶段（无变更） | `remove_worktree` | 清理临时工作区 |
 | 终态阶段（清理失败仍有未提交变更） | 保留，不删除 | 不删除有未提交变更的目录 |
-| 恢复阶段 | `get_worktree_path` | 恢复续跑时沿用原临时工作区路径 |
+| 恢复阶段（曾请求隔离的任务） | `get_worktree_path` | 恢复续跑时沿用原临时工作区路径 |
 
 #### 2.7 subagent-management（子代理定义目录，插件 ID：subagent_management）
 

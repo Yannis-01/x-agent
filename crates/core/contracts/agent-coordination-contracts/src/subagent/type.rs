@@ -90,7 +90,9 @@ pub enum SubagentForm {
     Sync,
     /// 后台子代理：独立任务，可跨回合，登记后台任务。
     Background,
-    /// 继承型 fork：继承父上下文、强制后台、使用临时工作区。
+    /// 继承型 fork：继承父上下文、强制后台；默认不隔离，沿用父会话的工作目录。
+    ///
+    /// 只有在派发时显式请求隔离（[`DispatchInput::isolation`]）才在临时工作区里运行。
     InheritFork,
 }
 
@@ -175,17 +177,19 @@ pub struct BackgroundResult {
 
 /// 继承型 fork 的结果。
 ///
-/// fork 出来的子代理继承父会话的上下文，在临时工作区里、以后台形态运行；`task_id`
-/// 是这次后台任务登记返回的编号。
+/// fork 出来的子代理继承父会话的上下文，以后台形态在父会话的工作目录里运行；只有
+/// 派发显式请求隔离时才在临时工作区里运行。`task_id` 是这次后台任务登记返回的编号。
 #[derive(Clone, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InheritedResult {
     /// 分叉出的子代理标识，等于子会话标识。
     pub agent_id: AgentId,
     /// 任务编号：任务运行时在登记受理后分配。
     pub task_id: TaskId,
-    /// 临时工作区路径；有变更时保留，无变更时清理。
+    /// 隔离工作区路径；只有派发显式请求隔离时才可能有值，未请求隔离时为 `None`。
+    ///
+    /// 请求了隔离时，有变更保留、无变更清理。
     pub workspace_path: Option<PathBuf>,
-    /// 临时工作区的分支信息。
+    /// 隔离工作区的分支信息；与 [`Self::workspace_path`] 同时有值。
     pub workspace_branch: Option<String>,
 }
 
