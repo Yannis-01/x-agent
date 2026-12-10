@@ -527,11 +527,16 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// - 实例没有故障，且生命周期仍在进行中。
     /// - 本次 Run 得到了 Loop 的报告。Loop 创建失败或 worker 出错时没有可交给插件的结果。
     /// - 排队与插队两条队列都是空的。有排队输入时排队输入优先，不续推。
-    /// - Agent 处于可以结束 Loop 的状态（运行中、中止中或关闭中）。Agent 不在这些状态时不询问续推，
-    ///   由原有的结算路径收尾：例如权限请求还没有回复时 Agent 在等待用户回复，这时询问插件是否
-    ///   续推并不合适，占位也会改变用户回复时所要求的等待状态。Loop 可能在这种等待期间返回，
-    ///   例如审批超时后被拒绝。被用户中断的 Run 仍然要询问：Agent 此时处于中止中，询问里的
-    ///   中止标记是插件得知用户按了中断的途径。
+    /// - 状态机允许现在结束这次 Run 的 Loop。这条直接采用状态机对 Loop Finish 的判定：Agent 处于
+    ///   运行中、中止中或关闭中，并且 Loop 处于运行中或中断中。不满足时不询问续推，由原有的结算
+    ///   路径收尾，不满足的两种情形是：
+    ///   - Agent 在等待用户回复（权限请求还没有回复）。这时询问插件是否续推并不合适，占位也会
+    ///     改变用户回复时所要求的等待状态；Loop 可能在这种等待期间返回，例如审批超时后被拒绝。
+    ///   - Loop 的空闲状态在结算之前已经被一次查询写回状态机。真实的句柄在交出报告之前就回到
+    ///     空闲，此后到结算之间的查询会采样到它；这次 Run 的 Loop 不能经状态机再结束一次。
+    ///
+    ///   被用户中断的 Run 仍然要询问：Agent 此时处于中止中，在允许的范围里，询问里的中止标记
+    ///   是插件得知用户按了中断的途径。
     ///
     /// 调用方必须持有状态锁，并且刚结束的 Run 仍在活动槽位里。成立时把它留在槽位里、
     /// 阶段改为 [`RunStage::Continuing`]（占位），并经状态机结束它的 Loop；不成立时不改动任何状态，
@@ -543,11 +548,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     ) -> Option<(ContinuationLease, events::TransitionOutcome)> {
         let report = executed?;
         let active_run = state.active_run.as_ref()?;
-        // 与状态机允许提交 Loop Finish 的 Agent 状态一致：占位开始时要经状态机结束 Loop。
-        let can_finish_loop = matches!(
-            state.agent_state.agent_status,
-            AgentStatus::Running | AgentStatus::Aborting | AgentStatus::Disposing
-        );
+        // 占位开始时要经状态机结束 Loop，所以先问状态机现在是否允许：它与下面的提交是同一个判定，
+        // 不会出现这里放行而提交被拒绝的情况。
+        let can_finish_loop = state::authorize(
+            &state.agent_state,
+            state::Action::Loop(state::LoopAction::Finish),
+            /* has_pending */ true,
+        )
+        .is_ok();
         if state.fault.is_some()
             || state.lifecycle != InstanceLifecycle::Active
             || !can_finish_loop
@@ -582,13 +590,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         // Loop 结束要在这里经状态机登记，不能等到询问返回：询问期间不持锁，查询和状态订阅
         // 读到的 Loop 状态必须是空闲。队列按"还有待执行的工作"看待，Agent 因此保持运行态。
         // Loop 结束本身没有事件，对外状态前后都是忙，所以这一步不发布任何事件。
+        // 进入占位前已经用同一个判定校验过，期间状态没有变化，所以这次提交不会被拒绝。
         let finish = self
             .advance(
                 state,
                 state::Action::Loop(state::LoopAction::Finish),
                 /* has_pending */ true,
             )
-            .expect("a run that has just returned has a loop to finish");
+            .expect("the placeholder was entered only after this transition was authorized");
         // 把新的状态交给订阅者。对外状态前后都是忙，所以没有对外状态变化要发布。
         debug_assert!(self.publish_state(state).is_none());
         Some((lease, finish))
