@@ -1,11 +1,16 @@
-//! Session input, abort and status endpoints served by a Cordis plugin on top of the Agent Runtime.
+//! Session input, abort and status endpoints served by a Cordis plugin on top of the Agent Runtime,
+//! plus the project-level prompt history endpoint and its JSONL store.
 mod api;
 mod descriptor;
 mod event;
 mod instance_dispose;
 mod plugin;
+mod prompt_history;
 
 pub use api::MAX_PROMPT_BYTES;
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
 pub use event::SessionStatusEvent;
-pub use plugin::{Activation, Factory, SessionControllerPlugin};
+pub use plugin::{
+    Activation, Factory, PromptHistoryConfig, PromptHistoryPlugin, SessionControllerPlugin,
+};
+pub use prompt_history::{DEFAULT_LIMIT, HistoryEntry, MAX_LIMIT, PromptHistory};

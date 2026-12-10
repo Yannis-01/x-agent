@@ -1,5 +1,6 @@
 //! `session-controller` 的 Cordis 适配入口：解析依赖并注册会话的 HTTP 路由——会话的创建与更新，
-//! 以及转交给 Agent Runtime 的 `prompt_async` 与 `abort`。
+//! 以及转交给 Agent Runtime 的 `prompt_async` 与 `abort`。同一 crate 还提供输入历史插件
+//! `session-prompt-history`（见 [`prompt_history`]），它独立成代次、不依赖 Agent Runtime。
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
@@ -12,7 +13,9 @@ use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, io, sync::Arc};
 
 mod factory;
+mod prompt_history;
 pub use factory::{Activation, Factory};
+pub use prompt_history::{PromptHistoryConfig, PromptHistoryPlugin};
 
 /// 把会话输入、中止与状态查询接入 HTTP，并转交给 Agent Runtime。
 pub struct SessionControllerPlugin;
