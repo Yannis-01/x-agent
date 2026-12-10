@@ -15,10 +15,12 @@
 //! - 上一次写入元数据以来新增的用量：写入按阈值节流，没有写入的部分留在内存里；
 //! - 已用时长计算到哪一刻，以及目标处于暂停的起始时刻；
 //! - 连续空转的轮数；
-//! - 当前这次 Run 已经按 Turn 累加的 token 数，Run 结算时用它校正用量。
+//! - 当前这次 Run 已经按 Turn 累加的 token 数，Run 结算时用它校正用量；
+//! - 这次 Run 里模型请求暂停时给出的理由，Run 结算时用它决定是否验证这次暂停。
 //!
 //! 这些记录属于会话里的当前这个目标。会话里新建或替换目标时，除了“本进程是否激活过”和
-//! “当前这次 Run 已经累加的 token 数”之外，其余记录都会重置（见 [`SessionState::restart`]）。
+//! “属于当前这次 Run 的记录”（已经累加的 token 数、模型请求暂停的理由）之外，其余记录都会
+//! 重置（见 [`SessionState::restart`]）。
 //!
 //! 读到的目标是元数据里的目标加上还没有写入的那部分用量：用量是核算后的值，状态和其余字段
 //! 始终来自元数据。
@@ -91,6 +93,11 @@ struct SessionState {
     /// 这条记录属于会话里正在进行的这次 Run，不属于某一个目标：会话里新建或替换目标时保留
     /// （原因见 [`SessionState::restart`]）。
     run: Option<(RunId, u64)>,
+    /// 这次 Run 里模型请求暂停时给出的理由。续推询问处理完之后清除（见
+    /// [`GoalService::pause_requested_in_run`]）。
+    ///
+    /// 与 `run` 一样，它属于会话里正在进行的这次 Run，不属于某一个目标。
+    pause_requested: Option<String>,
 }
 
 impl SessionState {
@@ -172,6 +179,20 @@ impl From<StoreError> for GoalError {
     }
 }
 
+/// 一次评估或暂停验证的结论写到了目标上，还是对目标不成立。
+///
+/// 写入后的目标直接放在变体里，与 [`SetOutcome`]、[`GoalTransition`] 的写法一致。目标对象本身
+/// 较大，所以两个变体的大小相差较多；这里不装箱：它是按值返回一次就结束的结果，不存放在
+/// 集合或长期存在的结构里。
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone, Debug, PartialEq)]
+pub enum Outcome {
+    /// 结论已经写入目标。带上写入后的目标，含还没有写入的用量。
+    Written(Goal),
+    /// 结论对读到的目标不成立，目标没有被改动。
+    Unchanged,
+}
+
 /// 可以经 [`GoalService::apply`] 写入目标的一个状态变化。
 ///
 /// [`apply`](GoalService::apply) 只接收这个枚举，不接收 [`GoalAction`] 的全部操作。能交给它的
@@ -182,7 +203,9 @@ impl From<StoreError> for GoalError {
 /// - 创建、替换目标（[`GoalService::set`]）要填写会话标识和时间戳，处理待替换记录，并重置
 ///   这个会话的进程内状态；
 /// - 清除目标（[`GoalService::clear`]）还要清掉进程内状态；
-/// - 模型请求暂停、声明完成和评估类的操作带有理由和时间，由各自的入口处理。
+/// - 模型声明完成、请求暂停（[`GoalService::mark_model_update`]），以及评估类操作
+///   （[`GoalService::record`]）带有理由和时间，并且写入之后要更新进程内的记录，由各自的入口
+///   处理。
 ///
 /// 这样一来，“把创建或清除目标的操作交给 `apply`”这样的代码无法通过类型检查，几条入口的
 /// 行为也就不会出现不一致。
@@ -369,8 +392,8 @@ impl GoalService {
 
     /// 对目标执行一个只改状态的操作，然后立即写入。
     ///
-    /// 续推监听器用它写入续推判断的结果；后续的评估也用它。操作被拒绝时返回
-    /// [`GoalError::Rejected`]，不写入。写入后目标带上了还没有写入的用量。
+    /// 续推监听器用它写入续推判断的结果。操作被拒绝时返回 [`GoalError::Rejected`]，不写入。写入后
+    /// 目标带上了还没有写入的用量。
     ///
     /// 这里只做状态迁移，不核对操作的前提事实。例如 [`StatusAction::BudgetReached`] 只要求目标
     /// 进行中并设有预算，是否真的用完预算由调用方确认（续推监听器和用量核算在判断之后才调用
@@ -378,7 +401,7 @@ impl GoalService {
     ///
     /// 只能传入 [`StatusAction`] 里的操作：这些操作只改目标的状态。创建、替换、清除目标，以及
     /// 带理由和时间的评估类操作各有自己的入口，见 [`StatusAction`] 的说明。评估次数和两个连续
-    /// 评估计数由评估的辅助函数更新，不在这里进行。
+    /// 评估计数由评估的辅助函数更新，经 [`GoalService::record`] 写入，不在这里进行。
     pub async fn apply(
         &self,
         session: &SessionId,
@@ -651,6 +674,139 @@ impl GoalService {
         self.with_state(session, |state| state.idle_rounds = idle_rounds);
         self.save(session, &mut goal).await?;
         Ok(goal)
+    }
+
+    /// 模型工具专用的写入入口：对目标执行一个模型可以做的操作，然后立即写入。
+    ///
+    /// 模型能做的只有两个操作（设计 8.1 节）：[`GoalAction::DeclareComplete`]（声明完成）和
+    /// [`GoalAction::RequestPause`]（请求暂停）。
+    ///
+    /// 写入流程见设计 5.4.2 节：读出目标并核对它的版本号是 `expected_revision`，在内存里做状态
+    /// 迁移，写入，再重读确认。操作被拒绝（包括模型不能做的操作）时返回 [`GoalError::Rejected`]，
+    /// 不写入。目标已经不是调用方读到的那个版本时返回 [`Rejection::Stale`]，不写入。
+    ///
+    /// 请求暂停写入成功之后，记下“这次 Run 里模型请求了暂停”和它的理由：续推监听器在这次 Run
+    /// 结算时据此调用暂停验证器（见 [`GoalService::pause_requested_in_run`]）。
+    pub async fn mark_model_update(
+        &self,
+        session: &SessionId,
+        expected_revision: u64,
+        action: GoalAction,
+    ) -> Result<Goal, GoalError> {
+        if !matches!(
+            action,
+            GoalAction::DeclareComplete | GoalAction::RequestPause { .. }
+        ) {
+            // 模型不能做的操作：当作对当前状态不成立，不写入。
+            return Err(GoalError::Rejected(Rejection::NotActive));
+        }
+        // 先取出暂停理由：`action` 随后被移交给状态迁移。
+        let pause_reason = match &action {
+            GoalAction::RequestPause { reason } => Some(reason.clone()),
+            _ => None,
+        };
+        let goal = self
+            .commit(session, expected_revision, |current| {
+                transition(current, action)
+            })
+            .await?;
+        if let Some(reason) = pause_reason {
+            self.set_pause_requested_in_run(session, &reason);
+        }
+        Ok(self.with_idle_rounds(session, goal))
+    }
+
+    /// 把一次评估或暂停验证的结论写到目标上（设计 7.2.3 节、7.3.4 节）。
+    ///
+    /// `apply` 是把结论应用到目标上的纯函数（见 `evaluation` 模块的 `apply_evaluation`、
+    /// `apply_evaluation_failure`、`apply_pause_validation`）。它收到的目标是元数据里的目标，不带还
+    /// 没有写入的用量；`now_ms` 是当前时间（毫秒），由本方法取，纯函数自己不读时钟。
+    ///
+    /// # 返回
+    ///
+    /// - [`Outcome::Written`]：结论已经写入。返回的目标带上了还没有写入的用量。
+    /// - [`Outcome::Unchanged`]：结论对读到的目标不成立（例如评估完成时目标已经不是等待评估的
+    ///   状态），目标没有被改动。评估结论不覆盖目标当前的状态。
+    /// - [`GoalError::Rejected`]（[`Rejection::Stale`]）：目标的版本号不是 `expected_revision`，
+    ///   调用方读到的版本已经被别的写入方改过。不写入。
+    /// - [`GoalError::Store`]（[`StoreError::Overwritten`]）：写入之后被别的写入方覆盖，本次变更
+    ///   没有生效。
+    ///
+    /// 区分前两种情况依据的是目标的版本号：`apply` 里的状态迁移成立时版本号加一，不成立时原样
+    /// 返回读到的目标（约定见 `state` 模块的文档）。
+    ///
+    /// 写入之后按目标前后两个状态更新进程内的记录（[`GoalService::note_status_change`]）：目标转为
+    /// 暂停时开始计暂停的时间，目标回到进行中时连续空转的轮数清零。
+    pub async fn record(
+        &self,
+        session: &SessionId,
+        expected_revision: u64,
+        apply: impl FnOnce(Goal, u64) -> Goal,
+    ) -> Result<Outcome, GoalError> {
+        let current = self.load(session).await?;
+        let Some(current) = current else {
+            return Err(GoalError::Rejected(Rejection::NoGoal));
+        };
+        if current.revision != expected_revision {
+            return Err(GoalError::Rejected(Rejection::Stale));
+        }
+        let previous = current.status;
+        let mut goal = apply(current, self.now_ms());
+        if goal.revision == expected_revision {
+            // `apply` 没有改动目标：结论对读到的目标不成立。
+            return Ok(Outcome::Unchanged);
+        }
+        self.save(session, &mut goal).await?;
+        self.note_status_change(session, Some(previous), Some(&goal));
+        Ok(Outcome::Written(self.with_idle_rounds(session, goal)))
+    }
+
+    /// 读出目标，对它做一次状态迁移，然后写入并重读确认。模型工具的写入经过这里。
+    ///
+    /// 迁移被拒绝时返回 [`GoalError::Rejected`]，不写入。目标的版本号不等于 `expected_revision` 时
+    /// 同样返回 [`GoalError::Rejected`]（[`Rejection::Stale`]）：期间有别的写入方改过目标，调用方
+    /// 据以计算的版本已经不是当前版本。写入之后被别人覆盖时返回 [`StoreError::Overwritten`]
+    /// （见 [`GoalStore::save`]）。这几种情况下本次变更都没有生效。
+    ///
+    /// 写入之后按目标前后两个状态更新进程内的记录，原因同 [`GoalService::record`]。
+    async fn commit(
+        &self,
+        session: &SessionId,
+        expected_revision: u64,
+        change: impl FnOnce(Option<&Goal>) -> GoalTransition,
+    ) -> Result<Goal, GoalError> {
+        let current = self.load(session).await?;
+        if current.as_ref().map(|goal| goal.revision) != Some(expected_revision) {
+            return Err(GoalError::Rejected(Rejection::Stale));
+        }
+        let previous = current.as_ref().map(|goal| goal.status);
+        let goal = match change(current.as_ref()) {
+            GoalTransition::Applied(goal) => goal,
+            GoalTransition::Rejected(reason) => return Err(GoalError::Rejected(reason)),
+        };
+        // 经由这里的迁移都不删除目标：模型工具只改现有目标的状态。
+        let mut goal = goal.ok_or(GoalError::Rejected(Rejection::NoGoal))?;
+        self.save(session, &mut goal).await?;
+        self.note_status_change(session, previous, Some(&goal));
+        Ok(goal)
+    }
+
+    /// 这次 Run 里模型请求暂停时给出的理由；模型没有在这次 Run 里请求暂停时返回 `None`。
+    ///
+    /// 读取即清除：续推监听器在每次续推询问的开头调用它一次，同一次暂停请求不会被验证两次。
+    /// 这条记录只在进程内保留，进程重启后不存在，旧的暂停不会被重复验证（设计 7.3 节）。
+    pub fn pause_requested_in_run(&self, session: &SessionId) -> Option<String> {
+        self.with_state(session, |state| state.pause_requested.take())
+    }
+
+    /// 记下“这次 Run 里模型请求了暂停”和它的理由。
+    ///
+    /// 生产代码里只有 [`GoalService::mark_model_update`] 在请求暂停写入成功之后调用它；测试基座
+    /// 直接调用它，相当于模型在这次 Run 里已经调用过 `update_goal(paused)`。
+    pub fn set_pause_requested_in_run(&self, session: &SessionId, reason: &str) {
+        self.with_state(session, |state| {
+            state.pause_requested = Some(reason.to_owned());
+        });
     }
 
     /// 清空全部进程内状态。插件代次退出时调用（设计 10.5.2 节）。

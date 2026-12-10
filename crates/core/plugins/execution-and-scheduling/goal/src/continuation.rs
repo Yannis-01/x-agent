@@ -19,14 +19,21 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
 };
 use context_management_contracts::SessionId;
+use context_management_contracts::session::service::SessionService;
 use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError};
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use crate::goal::accounting::{BudgetCheck, CIRCUIT_BREAKER_LIMIT, check_budget, tokens_of};
+use crate::goal::evaluation::{
+    EvaluationFuture, GoalEvaluator, PauseDecision, PauseValidationFuture, PauseVerdict,
+    apply_evaluation, apply_evaluation_failure, apply_pause_validation, circuit_broken,
+};
+use crate::goal::evidence;
+use crate::goal::model_text::{ModelTextError, ModelTextStage};
 use crate::goal::prompt::continuation_prompt;
-use crate::goal::service::{GoalError, GoalService, StatusAction};
+use crate::goal::service::{GoalError, GoalService, Outcome, StatusAction};
 use crate::goal::state::{Goal, GoalStatus, GoalTransition, Rejection, transition};
 
 /// 续推决定里 `meta` 上标明生成这条输入的插件的键（设计 2.4 节、E3）。
@@ -72,10 +79,10 @@ pub enum Decision {
     },
 }
 
-/// 判断得出的结论，以及让目标停下所要做的操作。
+/// 续推判断之后、评估之前的结论，以及让目标停下所要做的操作。
 ///
-/// [`decide`] 把它换算成返回给调用方的决定；监听器把它直接用于写入目标和答复 Runtime。
-/// 两者因此不会对同一次询问得出不同的结论。
+/// [`judge`] 得出它，[`decide_on_usage`] 把它换算成返回给调用方的决定；监听器把它直接用于写入
+/// 目标和答复 Runtime。两者因此不会对同一次询问得出不同的结论。
 ///
 /// 让目标停下所要做的操作是 [`StatusAction`]，也就是 [`GoalService::apply`] 能接受的那几种状态
 /// 变化：判断表只会让现有的目标改成另一个状态。
@@ -111,8 +118,14 @@ pub(crate) enum Verdict {
 ///
 /// # 评估之后的判断
 ///
-/// 第 7 步把决定交给评估器。评估未通过时目标回到进行中，之后的判断（预算、连续拒绝和连续评估
-/// 失败的熔断、续推）由续推监听器在评估之后进行，不在本函数里。
+/// 第 7 步把决定交给评估器，由续推监听器完成（见 [`GoalContinuationListener`]）。评估未通过时
+/// 目标回到进行中，之后的判断不在本函数里，按这个顺序进行：
+///
+/// 1. 预算和连续空转（[`judge_active`]，即上面第 9、10 步）；
+/// 2. 连续拒绝或连续评估失败达到上限（`circuit_broken`）：不续推，目标转为 `paused`；
+/// 3. 其余情况续推，续推消息带上这次评估的理由。
+///
+/// 预算排在熔断之前，与上面一致：预算触顶时目标转的是 `budget_limited`。
 ///
 /// # 本轮没有实现的一项
 ///
@@ -242,13 +255,25 @@ pub(crate) fn judge(
     if goal.status != GoalStatus::Active {
         return Verdict::Stop;
     }
+    judge_active(input, goal, run_tokens)
+}
+
+/// 对一个进行中的目标判断是否续推：判断表的第 9、10 步。
+///
+/// 续推监听器在评估之后也调用它。评估未通过时目标回到进行中，判断从预算处继续（设计 4.2 节的
+/// 第 9 步）：评估之前不知道目标会回到进行中，所以预算和熔断留到评估之后再判断。
+///
+/// `goal` 是进行中的目标，还没有包含这次 Run 属于当前目标的用量。
+pub(crate) fn judge_active(input: &RunContinuationInput, goal: &Goal, run_tokens: u64) -> Verdict {
+    debug_assert_eq!(goal.status, GoalStatus::Active);
     // 9. 加上这次 Run 的用量后判断预算。
     let tokens_used = goal.tokens_used.saturating_add(run_tokens);
     if budget_reached(tokens_used, goal.token_budget) {
         return Verdict::StopWith(StatusAction::BudgetReached);
     }
     // 10. 熔断：连续空转达到上限。模型没有声明完成，而这一轮没有任何工具调用，算空转
-    //     （设计 7.5.1 节）。
+    //     （设计 7.5.1 节）。连续拒绝和连续评估失败只在评估之后才可能达到上限，由续推监听器
+    //     在评估之后用 `circuit_broken` 判断。
     if next_idle_rounds_value(goal.idle_rounds, input.report.usage.tool_calls)
         >= CIRCUIT_BREAKER_LIMIT
     {
@@ -294,6 +319,46 @@ pub(crate) fn continuation_meta() -> BTreeMap<String, Value> {
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_execution_goal";
+
+/// 没有配置评估器时使用的评估器：每次调用都报告模型服务不可用。
+///
+/// 这样声明的完成按“评估失败”处理，模型请求的暂停按“不允许暂停”处理，与配置了评估器但模型服务
+/// 不在位时的结果相同（设计 7.2.5 节、7.3.3 节）。插件的装配在没有模型服务时也照常构造评估器，
+/// 那时不需要它；它用于只构造了 [`GoalContinuationListener::new`] 的调用方。
+struct NoEvaluator;
+
+/// 没有配置评估器：模型服务在查找阶段就不可用。
+fn unavailable<T>() -> Result<T, crate::goal::evaluation::EvalError> {
+    Err(crate::goal::evaluation::EvalError::Model(
+        ModelTextError::Unavailable {
+            stage: ModelTextStage::Lookup,
+        },
+    ))
+}
+
+impl GoalEvaluator for NoEvaluator {
+    fn evaluate<'a>(
+        &'a self,
+        _session: &'a SessionId,
+        _objective: &'a str,
+        _evidence: &'a str,
+        _cancel: core_contracts::CancellationToken,
+    ) -> EvaluationFuture<'a> {
+        Box::pin(async move { unavailable() })
+    }
+
+    fn validate_pause<'a>(
+        &'a self,
+        _session: &'a SessionId,
+        _objective: &'a str,
+        _evidence: &'a str,
+        _reason: &'a str,
+        _stage_boundary_pause: bool,
+        _cancel: core_contracts::CancellationToken,
+    ) -> PauseValidationFuture<'a> {
+        Box::pin(async move { unavailable() })
+    }
+}
 
 /// `LoopPayload.extras` 里约定给轮间通知使用的键（设计 2.7 节、E6）。
 ///
@@ -444,23 +509,51 @@ fn percent_used(tokens_used: u64, token_budget: Option<u64>) -> u64 {
 
 /// 回答续推询问的监听器。
 ///
-/// 它挂在 `agent-runtime/run.continuation` 上，依次做三件事：
+/// 它挂在 `agent-runtime/run.continuation` 上，依次做这几件事：
 ///
-/// 1. 按判断表得出结论（[`judge`]）；
-/// 2. 用这次 Run 的总用量校正按 Turn 累加的结果（设计 6.2 节）；
-/// 3. 结论是续推时，更新连续空转的轮数并返回续推的输入；否则把目标的状态改动写入，返回
+/// 1. 读取目标。模型在这次 Run 里请求了暂停时，先验证这次暂停（[`GoalContinuationListener::validate_pause`]）；
+/// 2. 按判断表得出结论（[`judge`]）；
+/// 3. 用这次 Run 的总用量校正按 Turn 累加的结果（设计 6.2 节）；
+/// 4. 结论是需要评估时，评估模型声明的完成（[`GoalContinuationListener::evaluate`]）；
+/// 5. 结论是续推时，更新连续空转的轮数并返回续推的输入；否则把目标的状态改动写入，返回
 ///    `Stop`。
 ///
 /// 写入失败时不重试，返回 `Stop`（设计 5.4.3 节、5.4.4 节）：目标被别的写入方改过时，下一次
 /// 询问按新的目标状态重新判断；写入被拒绝或会话已关闭时，不续推是安全的结果。
 pub struct GoalContinuationListener {
     service: Arc<GoalService>,
+    /// 评估模型声明的完成、验证模型请求的暂停。
+    evaluator: Arc<dyn GoalEvaluator>,
+    /// 读取这次 Run 的会话消息，用来构造证据。为空时没有证据。
+    session: Option<Arc<SessionService>>,
 }
 
 impl GoalContinuationListener {
     /// 用 goal 的业务接口构造。
+    ///
+    /// 这样构造的监听器没有评估器，也读不到会话消息：声明的完成按评估失败处理，模型请求的暂停
+    /// 不被允许。需要评估时用 [`Self::with_evaluator`] 和 [`Self::with_session`] 补上。
     pub fn new(service: Arc<GoalService>) -> Self {
-        Self { service }
+        Self {
+            service,
+            evaluator: Arc::new(NoEvaluator),
+            session: None,
+        }
+    }
+
+    /// 指定评估器：评估模型声明的完成，验证模型请求的暂停。
+    pub fn with_evaluator(mut self, evaluator: Arc<dyn GoalEvaluator>) -> Self {
+        self.evaluator = evaluator;
+        self
+    }
+
+    /// 指定会话服务：监听器从它读取这次 Run 的消息来构造证据。
+    ///
+    /// 不指定时证据为空：评估器仍然被调用（设计 7.2.1 节没有把“没有证据”列为不评估的条件），
+    /// 模型请求的暂停不被允许（设计 7.3.3 节）。
+    pub fn with_session(mut self, session: Arc<SessionService>) -> Self {
+        self.session = Some(session);
+        self
     }
 
     /// 回答一次续推询问。
@@ -480,20 +573,16 @@ impl GoalContinuationListener {
             return RunContinuation::Stop;
         }
 
-        let goal = match self.service.get(session).await {
-            Ok(goal) => goal,
-            Err(error) => {
-                tracing::warn!(
-                    target: LOG_TARGET,
-                    session_id = session.as_str(),
-                    error = ?error,
-                    "goal could not be read for continuation"
-                );
-                return RunContinuation::Stop;
-            }
+        let goal = match self.read_goal(session).await {
+            Some(goal) => goal,
+            None => return RunContinuation::Stop,
         };
-        let Some(goal) = goal else {
-            return RunContinuation::Stop;
+        // 模型在这次 Run 里请求了暂停：先验证这次暂停，再按验证之后的状态判断。
+        self.validate_pause(session, input, &goal).await;
+
+        let goal = match self.read_goal(session).await {
+            Some(goal) => goal,
+            None => return RunContinuation::Stop,
         };
         let reported = tokens_of(&input.report.usage);
         // 判断所依据的目标不包含这次 Run 属于当前目标的用量：判断表自己会把它加上。
@@ -535,7 +624,7 @@ impl GoalContinuationListener {
         };
         match verdict {
             Verdict::Stop => RunContinuation::Stop,
-            Verdict::NeedsEvaluation => self.evaluate(session, input, &current).await,
+            Verdict::NeedsEvaluation => self.evaluate(session, input, &current, run_tokens).await,
             Verdict::StopWith(action) => self.stop_with(session, action).await,
             Verdict::Continue => {
                 let mut before = current.clone();
@@ -546,21 +635,223 @@ impl GoalContinuationListener {
         }
     }
 
-    /// 模型声明了完成：评估这次声明，按评估的结果决定续推还是停下（设计 7.2 节）。
+    /// 读取会话的当前目标。读不出来或没有目标时记一条日志（仅在读不出来时）并返回 `None`。
+    async fn read_goal(&self, session: &SessionId) -> Option<Goal> {
+        match self.service.get(session).await {
+            Ok(goal) => goal,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session.as_str(),
+                    error = ?error,
+                    "goal could not be read for continuation"
+                );
+                None
+            }
+        }
+    }
+
+    /// 验证模型在这次 Run 里请求的暂停（设计 7.3 节）。
     ///
-    /// `current` 是校正用量之后的目标，它的已用 token 包含这次 Run 的用量。
+    /// 模型调用 `update_goal(paused)` 时目标已经立即写成 `paused`。这里判断这次暂停是否合理：
+    /// 合理则保持暂停，不合理则让目标回到进行中，续推消息带上验证器的理由。
     ///
-    /// 评估器还没有接入续推监听器。在它接入之前，声明完成的目标不续推，保持 `complete` 等待
-    /// 评估：评估通过和评估判定阻塞的结果都是不续推，所以对这两种结果这里的行为已经正确；
-    /// 评估未通过时目标本应回到进行中并续推，在评估器接入之前它停在 `complete`。
+    /// 只有“这次 Run 里模型请求了暂停”记录存在、目标确实处于暂停时才进行。记录读取即清除，所以
+    /// 同一次暂停请求只验证一次；进程重启后记录不存在，旧的暂停不会被重复验证。
+    ///
+    /// 以下情况直接判为“不允许暂停”，不调用模型（设计 7.3.3 节）：这次 Run 没有正常结束或询问
+    /// 期间用户按了中断、没有证据。目标处于暂停是这次 Run 正常结束的前提下才会有的状态，所以
+    /// 被中断的 Run 里留下的暂停请求不在这里处理：目标保持暂停，由判断表按中断处理。
+    ///
+    /// 写入失败时不重试：目标保持暂停，续推判断按它当前的状态进行。
+    async fn validate_pause(&self, session: &SessionId, input: &RunContinuationInput, goal: &Goal) {
+        // 这次询问处理完了，不管下面是否验证，这条记录都不再使用。
+        let Some(reason) = self.service.pause_requested_in_run(session) else {
+            return;
+        };
+        if goal.status != GoalStatus::Paused {
+            // 暂停之后目标又被改过（例如用户恢复了它）：验证结论不覆盖新的状态。
+            return;
+        }
+        if input.cancellation.is_cancelled()
+            || input.abort_requested
+            || input.report.outcome != LoopOutcome::Completed
+        {
+            // 被中断的 Run 不验证（设计 7.3.3 节）。目标保持暂停，接下来由判断表按中断处理。
+            return;
+        }
+        // 没有证据时直接判为不允许暂停，不调用验证器（设计 7.3.3 节）。
+        let evidence = self.evidence(session, input.first_message_id.as_deref());
+        let decided = if evidence.trim().is_empty() {
+            PauseDecision {
+                verdict: PauseVerdict::Continue,
+                reason: String::new(),
+            }
+        } else {
+            let stage_boundary_pause = goal
+                .checkpoint_policy
+                .as_ref()
+                .is_some_and(|policy| policy.stage_boundary_pause);
+            self.evaluator
+                .validate_pause(
+                    session,
+                    &goal.objective,
+                    &evidence,
+                    &reason,
+                    stage_boundary_pause,
+                    input.cancellation.clone(),
+                )
+                .await
+                // 验证器调用失败按“不允许暂停”处理（设计 7.1 节）。`ModelGoalEvaluator` 自己已经
+                // 这样处理；这里兜住其他实现返回的错误。
+                .unwrap_or(PauseDecision {
+                    verdict: PauseVerdict::Continue,
+                    reason: String::new(),
+                })
+        };
+        // 询问期间用户按了中断：目标保持暂停，不再改动它。
+        if input.cancellation.is_cancelled() {
+            return;
+        }
+        if let Err(error) = self
+            .service
+            .record(session, goal.revision, |goal, now_ms| {
+                apply_pause_validation(goal, &decided, now_ms)
+            })
+            .await
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session.as_str(),
+                error = ?error,
+                "goal pause validation could not be recorded"
+            );
+        }
+    }
+
+    /// 评估模型声明的完成，按评估的结果决定续推还是停下（设计 7.2 节）。
+    ///
+    /// `current` 是校正用量之后的目标，处于 `complete`（模型声明了完成），它的已用 token 包含
+    /// 这次 Run 的用量。`run_tokens` 是这次 Run 的用量里属于当前目标的 token 数。
+    ///
+    /// 评估的结果（设计 5.3 节、7.2.3 节、7.2.5 节）：
+    ///
+    /// | 评估 | 目标 | 续推 |
+    /// |---|---|---|
+    /// | 通过 | 保持 `complete` | 否 |
+    /// | 判定阻塞 | 转 `paused` | 否 |
+    /// | 未通过 | 回到 `active`，连续拒绝加一 | 继续判断预算和熔断，都不成立则续推 |
+    /// | 评估失败 | 回到 `active`，连续评估失败加一 | 同上 |
+    ///
+    /// 评估进行期间用户按了中断时，目标转为 `paused`，不续推（设计 4.4.1 节）：声明完成的目标不能
+    /// 留在 `complete`，而这次声明没有得到评估。
     async fn evaluate(
         &self,
         session: &SessionId,
         input: &RunContinuationInput,
         current: &Goal,
+        run_tokens: u64,
     ) -> RunContinuation {
-        let _ = (session, input, current);
-        RunContinuation::Stop
+        if input.cancellation.is_cancelled() {
+            return self.stop_with(session, StatusAction::Interrupted).await;
+        }
+        let evidence = self.evidence(session, input.first_message_id.as_deref());
+        let evaluated = self
+            .evaluator
+            .evaluate(
+                session,
+                &current.objective,
+                &evidence,
+                input.cancellation.clone(),
+            )
+            .await;
+        // 评估进行期间用户按了中断：不论评估有没有得出结论，都不采用它。
+        if input.cancellation.is_cancelled() {
+            return self.stop_with(session, StatusAction::Interrupted).await;
+        }
+        // 评估所依据的目标：它的已用 token 包含这次 Run 的用量，与写入时读到的目标一致。
+        let recorded = self
+            .service
+            .record(session, current.revision, |goal, now_ms| match &evaluated {
+                Ok(evaluation) => apply_evaluation(goal, evaluation, now_ms),
+                Err(_) => apply_evaluation_failure(goal, now_ms),
+            })
+            .await;
+        let goal = match recorded {
+            // 结论对目标不成立：评估期间目标的状态已经不是 `complete`（例如用户暂停了它）。评估
+            // 结论不覆盖它当前的状态。
+            Ok(Outcome::Unchanged) => return RunContinuation::Stop,
+            Ok(Outcome::Written(goal)) => goal,
+            // 目标被别的写入方改过，或者写入失败：本次变更没有生效，不续推。
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session.as_str(),
+                    error = ?error,
+                    "goal evaluation could not be recorded"
+                );
+                return RunContinuation::Stop;
+            }
+        };
+        match goal.status {
+            GoalStatus::Active => {
+                self.after_evaluation(session, input, &goal, run_tokens)
+                    .await
+            }
+            // 评估通过（`complete`）或判定阻塞（`paused`）：不续推。
+            GoalStatus::Complete | GoalStatus::Paused | GoalStatus::BudgetLimited => {
+                RunContinuation::Stop
+            }
+        }
+    }
+
+    /// 评估未通过之后目标回到进行中：继续判断预算和熔断，都不成立才续推。
+    ///
+    /// `goal` 是写入评估结论之后的目标，进行中，已用 token 包含这次 Run 的用量。
+    async fn after_evaluation(
+        &self,
+        session: &SessionId,
+        input: &RunContinuationInput,
+        goal: &Goal,
+        run_tokens: u64,
+    ) -> RunContinuation {
+        // 预算和连续空转：与评估之前的判断顺序一致，预算在前。
+        let before = Goal {
+            tokens_used: goal.tokens_used.saturating_sub(run_tokens),
+            ..goal.clone()
+        };
+        match judge_active(input, &before, run_tokens) {
+            Verdict::StopWith(action) => return self.stop_with(session, action).await,
+            Verdict::Stop | Verdict::NeedsEvaluation => return RunContinuation::Stop,
+            Verdict::Continue => {}
+        }
+        // 连续拒绝或连续评估失败达到上限：熔断（设计 7.5 节）。
+        if circuit_broken(goal) {
+            return self.stop_with(session, StatusAction::CircuitBroken).await;
+        }
+        self.continue_with(session, input, &before, run_tokens)
+            .await
+    }
+
+    /// 这次 Run 的证据：从首条消息标识起的消息，渲染成文本（设计 7.4 节）。
+    ///
+    /// 没有会话服务，或者读取失败时，证据是空字符串：评估器仍然被调用，暂停验证器按“没有证据”
+    /// 处理。读取会话消息不改动任何状态，所以读取失败只记一条日志。
+    fn evidence(&self, session: &SessionId, first_message_id: Option<&str>) -> String {
+        let Some(service) = &self.session else {
+            return String::new();
+        };
+        match service.api.get_session_messages(session, None) {
+            Ok(view) => evidence::build(&view.messages, first_message_id),
+            Err(_) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session.as_str(),
+                    "goal evidence could not be read"
+                );
+                String::new()
+            }
+        }
     }
 
     /// 不续推，把让目标停下的状态变化写入目标，返回 `Stop`。

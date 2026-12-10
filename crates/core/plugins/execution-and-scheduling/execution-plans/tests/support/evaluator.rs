@@ -136,6 +136,8 @@ pub enum EvalScript {
     Fail,
     /// 一直挂起，直到取消信号被取消，然后按“调用被取消”失败。
     HangUntilCancelled,
+    /// 一直挂起，直到被 [`FakeEvaluator::release`] 放行，然后按“调用失败”回答。
+    HangUntilReleased,
 }
 
 /// 按脚本给出结论的评估器：实现 [`GoalEvaluator`]，记录调用次数和评估收到的证据。
@@ -160,6 +162,12 @@ struct EvaluatorState {
     pause_calls: AtomicUsize,
     /// 评估收到的证据，按调用顺序。
     evidence: Mutex<Vec<String>>,
+    /// 评估收到的目标文本，按调用顺序。
+    objectives: Mutex<Vec<String>>,
+    /// 暂停验证收到的（证据，暂停理由，检查点策略是否为“在阶段边界暂停”），按调用顺序。
+    pause_inputs: Mutex<Vec<(String, String, bool)>>,
+    /// 放行的次数：每次 [`FakeEvaluator::release`] 加一。挂起的评估等到它变化。
+    releases: AtomicUsize,
 }
 
 /// 一次暂停验证的脚本：验证器这次怎样回答。
@@ -216,6 +224,37 @@ impl FakeEvaluator {
         evaluator
     }
 
+    /// 一个评估时一直挂起、直到被 [`FakeEvaluator::release`] 放行的评估器。
+    ///
+    /// 与 [`FakeEvaluator::hanging`] 的区别：放行不经过取消信号，所以“评估期间发生了别的事”和
+    /// “用户按了中断”可以分开测试。
+    pub fn held() -> Self {
+        let evaluator = Self::default();
+        evaluator
+            .state
+            .evaluations
+            .lock()
+            .expect("the fake evaluator lock is not poisoned")
+            .push(EvalScript::HangUntilReleased);
+        evaluator
+    }
+
+    /// 放行正在挂起的评估（见 [`FakeEvaluator::held`]）。
+    pub fn release(&self) {
+        self.state.releases.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// 等到放行的次数达到 `count`，上限 5 秒。
+    async fn wait_for_releases(&self, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while self.state.releases.load(Ordering::SeqCst) < count {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the held evaluation is released");
+    }
+
     /// 一个只记录调用次数的评估器。它没有安排评估脚本：被调用时按评估失败回答。
     pub fn counting() -> Self {
         Self::default()
@@ -239,6 +278,19 @@ impl FakeEvaluator {
         self.state.evaluate_calls.load(Ordering::SeqCst)
     }
 
+    /// 等到评估被调用了至少 `count` 次，上限 5 秒。
+    ///
+    /// 评估器挂起时，调用次数在它开始挂起之前就已经加一，所以这个等待在评估进行期间返回。
+    pub async fn wait_for_calls(&self, count: usize) {
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while self.calls() < count {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the evaluator is called");
+    }
+
     /// 暂停验证的调用次数。
     pub fn pause_calls(&self) -> usize {
         self.state.pause_calls.load(Ordering::SeqCst)
@@ -252,19 +304,46 @@ impl FakeEvaluator {
             .expect("the fake evaluator lock is not poisoned")
             .clone()
     }
+
+    /// 评估收到的目标文本，按调用顺序。
+    pub fn received_objectives(&self) -> Vec<String> {
+        self.state
+            .objectives
+            .lock()
+            .expect("the fake evaluator lock is not poisoned")
+            .clone()
+    }
+
+    /// 暂停验证收到的（证据，暂停理由，检查点策略是否为“在阶段边界暂停”），按调用顺序。
+    pub fn received_pause_inputs(&self) -> Vec<(String, String, bool)> {
+        self.state
+            .pause_inputs
+            .lock()
+            .expect("the fake evaluator lock is not poisoned")
+            .clone()
+    }
 }
 
 impl GoalEvaluator for FakeEvaluator {
     fn evaluate<'a>(
         &'a self,
         _session: &'a SessionId,
-        _objective: &'a str,
+        objective: &'a str,
         evidence: &'a str,
         cancel: CancellationToken,
     ) -> EvaluationFuture<'a> {
         let script = take(&self.state.evaluations, || EvalScript::Fail);
         let evidence = evidence.to_owned();
+        let objective = objective.to_owned();
         Box::pin(async move {
+            {
+                let mut objectives = self
+                    .state
+                    .objectives
+                    .lock()
+                    .expect("the fake evaluator lock is not poisoned");
+                objectives.push(objective);
+            }
             self.state
                 .evidence
                 .lock()
@@ -278,6 +357,11 @@ impl GoalEvaluator for FakeEvaluator {
                     cancel.cancelled().await;
                     Err(EvalError::Model(ModelTextError::Cancelled))
                 }
+                EvalScript::HangUntilReleased => {
+                    let before = self.state.releases.load(Ordering::SeqCst);
+                    self.wait_for_releases(before + 1).await;
+                    Err(EvalError::Model(ModelTextError::Failed))
+                }
             }
         })
     }
@@ -286,13 +370,23 @@ impl GoalEvaluator for FakeEvaluator {
         &'a self,
         _session: &'a SessionId,
         _objective: &'a str,
-        _evidence: &'a str,
-        _reason: &'a str,
-        _stage_boundary_pause: bool,
+        evidence: &'a str,
+        reason: &'a str,
+        stage_boundary_pause: bool,
         cancel: CancellationToken,
     ) -> PauseValidationFuture<'a> {
         let script = take(&self.state.pause_validations, allow_pause);
+        let evidence = evidence.to_owned();
+        let reason = reason.to_owned();
         Box::pin(async move {
+            {
+                let mut inputs = self
+                    .state
+                    .pause_inputs
+                    .lock()
+                    .expect("the fake evaluator lock is not poisoned");
+                inputs.push((evidence, reason, stage_boundary_pause));
+            }
             self.state.pause_calls.fetch_add(1, Ordering::SeqCst);
             match script {
                 PauseScript::Return(decision) => Ok(decision),

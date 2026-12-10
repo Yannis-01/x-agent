@@ -1310,3 +1310,273 @@ async fn apply_only_changes_the_status_of_the_existing_goal() {
     );
     assert!(!meta.was_deleted(PLUGIN, PENDING_KEY));
 }
+
+// ---------------------------------------------------------------------------
+// 模型工具的写入入口与评估结论的写入
+// ---------------------------------------------------------------------------
+
+use codeagent_plugin_execution_plans::goal::evaluation::{Evaluation, Verdict, apply_evaluation};
+use codeagent_plugin_execution_plans::goal::service::Outcome;
+use codeagent_plugin_execution_plans::goal::state::GoalAction;
+use codeagent_plugin_execution_plans::goal::state::transition;
+
+#[tokio::test]
+async fn mark_model_update_declares_the_goal_complete() {
+    let service = service_with_goal("迁移到 Y");
+    let goal = service
+        .mark_model_update(&"s".into(), 1, GoalAction::DeclareComplete)
+        .await
+        .unwrap();
+    assert_eq!(goal.status, GoalStatus::Complete);
+    assert_eq!(goal.revision, 2);
+}
+
+#[tokio::test]
+async fn mark_model_update_pauses_the_goal_and_remembers_the_reason() {
+    let service = service_with_goal("迁移到 Y");
+    let goal = service
+        .mark_model_update(
+            &"s".into(),
+            1,
+            GoalAction::RequestPause {
+                reason: "需要凭据".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(
+        service.pause_requested_in_run(&"s".into()).as_deref(),
+        Some("需要凭据")
+    );
+}
+
+#[tokio::test]
+async fn a_pause_request_is_read_once() {
+    // 读取即清除：同一次暂停请求不会被验证两次。
+    let service = service_with_goal("迁移到 Y");
+    service.set_pause_requested_in_run(&"s".into(), "需要凭据");
+    assert_eq!(
+        service.pause_requested_in_run(&"s".into()).as_deref(),
+        Some("需要凭据")
+    );
+    assert_eq!(service.pause_requested_in_run(&"s".into()), None);
+}
+
+#[tokio::test]
+async fn declaring_completion_leaves_no_pause_request_behind() {
+    let service = service_with_goal("迁移到 Y");
+    service
+        .mark_model_update(&"s".into(), 1, GoalAction::DeclareComplete)
+        .await
+        .unwrap();
+    assert_eq!(service.pause_requested_in_run(&"s".into()), None);
+}
+
+#[tokio::test]
+async fn a_failed_pause_request_leaves_no_pause_request_behind() {
+    // 写入没有成功（这里因为版本号不符），不能留下“模型请求了暂停”的记录：目标没有暂停，这条
+    // 记录会让下一次询问去验证一次没有发生的暂停。
+    let service = service_with_goal("迁移到 Y");
+    let error = service
+        .mark_model_update(
+            &"s".into(),
+            9,
+            GoalAction::RequestPause {
+                reason: "需要凭据".into(),
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(error, GoalError::Rejected(Rejection::Stale));
+    assert_eq!(service.pause_requested_in_run(&"s".into()), None);
+}
+
+#[tokio::test]
+async fn mark_model_update_rejects_what_the_model_may_not_do() {
+    // 模型只能声明完成和请求暂停（设计 8.1 节）：恢复、暂停、替换、清除都不是模型能做的操作。
+    let service = service_with_goal("迁移到 Y");
+    for action in [
+        GoalAction::Pause,
+        GoalAction::Resume,
+        GoalAction::Clear,
+        GoalAction::EvaluationPassed,
+    ] {
+        assert_eq!(
+            service
+                .mark_model_update(&"s".into(), 1, action)
+                .await
+                .unwrap_err(),
+            GoalError::Rejected(Rejection::NotActive),
+            "the model may not do this"
+        );
+    }
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().revision,
+        1,
+        "nothing is written"
+    );
+}
+
+#[tokio::test]
+async fn mark_model_update_requires_the_revision_the_caller_read() {
+    let service = service_with_goal("迁移到 Y");
+    assert_eq!(
+        service
+            .mark_model_update(&"s".into(), 9, GoalAction::DeclareComplete)
+            .await
+            .unwrap_err(),
+        GoalError::Rejected(Rejection::Stale)
+    );
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().status,
+        GoalStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn mark_model_update_reports_a_goal_changed_by_someone_else() {
+    // 写入之后重读，发现目标被别人覆盖：本次变更没有生效。
+    let meta = FakeSessionMeta::new().with_goal(&json_of(&sample_goal()));
+    let service = service_with(meta.clone());
+    let mut other = sample_goal();
+    other.revision = 5;
+    other.objective = "别人改过的目标".into();
+    meta.overwrite_on_next_write(json_of(&other));
+    assert!(matches!(
+        service
+            .mark_model_update(&"s".into(), 1, GoalAction::DeclareComplete)
+            .await
+            .unwrap_err(),
+        GoalError::Store(StoreError::Overwritten)
+    ));
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().objective,
+        "别人改过的目标"
+    );
+}
+
+#[tokio::test]
+async fn mark_model_update_on_a_paused_goal_is_rejected() {
+    let service = service_with_goal_of_status(GoalStatus::Paused);
+    assert_eq!(
+        service
+            .mark_model_update(&"s".into(), 1, GoalAction::DeclareComplete)
+            .await
+            .unwrap_err(),
+        GoalError::Rejected(Rejection::NotActive)
+    );
+}
+
+#[tokio::test]
+async fn clearing_the_in_memory_state_forgets_the_pause_request() {
+    // 插件代次退出时清空进程内状态（设计 10.5.2 节）：暂停请求的记录也在其中。
+    let service = service_with_goal("迁移到 Y");
+    service.set_pause_requested_in_run(&"s".into(), "需要凭据");
+    service.clear_in_memory_state();
+    assert_eq!(service.pause_requested_in_run(&"s".into()), None);
+}
+
+#[tokio::test]
+async fn record_writes_the_applied_verdict_with_the_time_of_the_service_clock() {
+    // 评估的时间戳由业务接口取时钟得到，纯函数不读时钟。
+    let clock = Arc::new(support::FakeClock::starting_at(1_234));
+    let meta =
+        FakeSessionMeta::new().with_goal(&json_of(&sample_goal_with_status(GoalStatus::Complete)));
+    let service = GoalService::new(meta_service(meta)).with_clock(clock as Arc<dyn Clock>);
+    let outcome = service
+        .record(&"s".into(), 1, |goal, now_ms| {
+            // 这里只用 `transition` 改状态；评估的时间由真正的纯函数记录，见 `goal_evaluation`。
+            assert_eq!(now_ms, 1_234);
+            transition(Some(&goal), GoalAction::EvaluationBlocked).applied()
+        })
+        .await
+        .unwrap();
+    let Outcome::Written(written) = outcome else {
+        panic!("the blocked verdict is written");
+    };
+    assert_eq!(written.status, GoalStatus::Paused);
+    assert_eq!(written.revision, 2);
+}
+
+#[tokio::test]
+async fn record_reports_a_verdict_that_does_not_apply_to_the_goal() {
+    // 目标已经不是等待评估的状态（这里是进行中）：评估的结论对它不成立，目标不被改动。这里用
+    // 生产代码传给 `record` 的那个纯函数。
+    let service = service_with_goal("迁移到 Y");
+    let evaluation = Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: "都通过了".into(),
+    };
+    let outcome = service
+        .record(&"s".into(), 1, |goal, now_ms| {
+            apply_evaluation(goal, &evaluation, now_ms)
+        })
+        .await
+        .unwrap();
+    assert_eq!(outcome, Outcome::Unchanged);
+    let current = service.get(&"s".into()).await.unwrap().unwrap();
+    assert_eq!(current.revision, 1, "nothing is written");
+    assert_eq!(current.status, GoalStatus::Active);
+}
+
+#[tokio::test]
+async fn record_requires_the_revision_the_caller_read() {
+    let service = service_with_goal_of_status(GoalStatus::Complete);
+    assert_eq!(
+        service
+            .record(&"s".into(), 9, |goal, _| {
+                transition(Some(&goal), GoalAction::EvaluationBlocked).applied()
+            })
+            .await
+            .unwrap_err(),
+        GoalError::Rejected(Rejection::Stale)
+    );
+}
+
+#[tokio::test]
+async fn record_on_a_session_without_a_goal_is_rejected() {
+    let service = service_with(FakeSessionMeta::new());
+    assert_eq!(
+        service
+            .record(&"s".into(), 1, |goal, _| {
+                transition(Some(&goal), GoalAction::EvaluationBlocked).applied()
+            })
+            .await
+            .unwrap_err(),
+        GoalError::Rejected(Rejection::NoGoal)
+    );
+}
+
+#[tokio::test]
+async fn record_persists_the_unwritten_usage_together_with_the_verdict() {
+    // 还没有写入的用量随这次写入一起落盘：目标被整体替换，不带上的话这部分用量就丢了。
+    let meta =
+        FakeSessionMeta::new().with_goal(&json_of(&sample_goal_with_status(GoalStatus::Complete)));
+    let service = service_with(meta.clone());
+    service.add_usage(&"s".into(), 100, 0, None).await.unwrap();
+    assert_eq!(meta.writes(), 0, "usage below the threshold is not written");
+    service
+        .record(&"s".into(), 1, |goal, _| {
+            transition(Some(&goal), GoalAction::EvaluationPassed).applied()
+        })
+        .await
+        .unwrap();
+    let stored: Goal = serde_json::from_value(meta.value(PLUGIN, GOAL_KEY).unwrap()).unwrap();
+    assert_eq!(stored.tokens_used, 100);
+    assert_eq!(stored.status, GoalStatus::Complete);
+}
+
+/// 一次状态迁移成立时得到的目标；被拒绝时让测试失败。
+trait Applied {
+    fn applied(self) -> Goal;
+}
+
+impl Applied for codeagent_plugin_execution_plans::goal::state::GoalTransition {
+    fn applied(self) -> Goal {
+        match self {
+            Self::Applied(goal) => goal.expect("the verdict never deletes the goal"),
+            Self::Rejected(reason) => panic!("the transition is rejected: {reason:?}"),
+        }
+    }
+}

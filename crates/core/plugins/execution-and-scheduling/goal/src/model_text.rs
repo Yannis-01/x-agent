@@ -194,9 +194,11 @@ async fn resolve_target(
         async move {
             selector
                 .call_async(move |selector, _| async move {
-                    selector
-                        .resolve_role(role, session.as_deref(), Some(TurnAdmissionScope::Launcher))
-                        .map_err(|error| error)
+                    selector.resolve_role(
+                        role,
+                        session.as_deref(),
+                        Some(TurnAdmissionScope::Launcher),
+                    )
                 })
                 .await
         }

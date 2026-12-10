@@ -14,6 +14,7 @@
 //! - [`evidence`]：把这次 Run 的会话消息渲染成评估器阅读的证据。
 //! - [`model_text`]：调用模型服务得到一段文本，供评估器和暂停验证器使用。
 //! - [`evaluation`]：评估器与暂停验证器，以及把它们的结论应用到目标上的纯函数。
+//! - [`tools`]：模型可用的两个工具，查看目标和声明完成或请求暂停。
 //! - [`format`]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 
 pub mod accounting;
@@ -27,4 +28,5 @@ pub mod prompt;
 pub mod service;
 pub mod state;
 pub mod store;
+pub mod tools;
 pub mod wire;

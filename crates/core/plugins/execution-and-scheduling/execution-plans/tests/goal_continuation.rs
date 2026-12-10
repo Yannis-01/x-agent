@@ -1210,3 +1210,651 @@ async fn the_turn_accounting_passes_the_event_on_to_downstream_listeners() {
     );
     assert_eq!(harness.goal().await.unwrap().tokens_used, 10);
 }
+
+// ---------------------------------------------------------------------------
+// 评估接入续推判断（设计 7.2 节）：模型声明了完成，这次 Run 正常结束时评估这次声明
+// ---------------------------------------------------------------------------
+
+use codeagent_plugin_execution_plans::goal::evaluation::{Evaluation, PauseVerdict, Verdict};
+use support::{FakeEvaluator, FakeSession};
+
+/// 一个模型已经声明完成、等待评估的目标。
+fn complete_goal() -> Goal {
+    with_status(sample_goal(), GoalStatus::Complete)
+}
+
+#[tokio::test]
+async fn a_declared_completion_that_passes_evaluation_stays_complete_and_stops() {
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: "都通过了".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert_eq!(decided, RunContinuation::Stop);
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Complete);
+}
+
+#[tokio::test]
+async fn a_declared_completion_that_is_rejected_returns_to_active_and_continues_with_the_reason() {
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "测试尚未通过".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    let RunContinuation::Continue { prompt, .. } = decided else {
+        panic!("a rejected completion continues the goal");
+    };
+    assert!(prompt.text.contains("测试尚未通过"));
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
+}
+
+#[tokio::test]
+async fn a_blocked_evaluation_pauses_the_goal() {
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Blocked,
+        reason: "需要用户提供凭据".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+}
+
+#[tokio::test]
+async fn a_failed_evaluation_continues_and_counts_toward_the_breaker() {
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(FakeEvaluator::failing()))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert!(matches!(decided, RunContinuation::Continue { .. }));
+    assert_eq!(
+        harness
+            .goal()
+            .await
+            .unwrap()
+            .consecutive_evaluation_failures,
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn the_third_consecutive_evaluation_failure_pauses_the_goal() {
+    let mut goal = complete_goal();
+    goal.consecutive_evaluation_failures = Some(2);
+    let harness = Harness::new()
+        .with_goal(goal)
+        .with_evaluator(Arc::new(FakeEvaluator::failing()))
+        .activated()
+        .await;
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+}
+
+#[tokio::test]
+async fn the_evaluator_is_not_called_when_the_model_did_not_declare_completion() {
+    let evaluator = FakeEvaluator::counting();
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .activated()
+        .await;
+    harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert_eq!(evaluator.calls(), 0);
+}
+
+#[tokio::test]
+async fn an_interrupt_during_the_evaluation_pauses_the_goal() {
+    // 询问的取消令牌在评估进行期间被取消：评估器收到 Cancelled，目标转为 paused，不续推。
+    let evaluator = FakeEvaluator::hanging();
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire_and_cancel(
+            input(LoopOutcome::Completed, InputOrigin::User, false),
+            evaluator.wait_for_calls(1),
+        )
+        .await;
+    assert_eq!(decided, RunContinuation::Stop);
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+}
+
+// ---------------------------------------------------------------------------
+// 暂停验证（设计 7.3 节）：模型在这次 Run 里请求了暂停，Run 正常结束时验证这次暂停
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_pause_requested_by_the_model_is_kept_when_the_validator_allows_it() {
+    // 验证器需要证据才会被调用（没有证据的暂停请求直接判为不允许），所以这里给出这次 Run 的
+    // 消息。假评估器默认的暂停验证结论是“允许暂停”。
+    let evaluator = FakeEvaluator::counting();
+    let harness = Harness::new()
+        .with_goal(with_status(sample_goal(), GoalStatus::Paused))
+        .with_pause_requested_in_run("需要凭据")
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(support::assistant_messages(&["迁移到一半，需要凭据"]))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert_eq!(decided, RunContinuation::Stop);
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(
+        goal.latest_evaluation.map(|e| e.result),
+        Some("blocked".into())
+    );
+    assert_eq!(evaluator.pause_calls(), 1, "the validator is called");
+}
+
+#[tokio::test]
+async fn a_pause_requested_by_the_model_is_undone_when_the_validator_rejects_it() {
+    // 验证器认为理由不成立：目标回到进行中并续推，续推消息带上验证器给出的理由，让模型知道
+    // 为什么不能暂停。
+    let evaluator =
+        FakeEvaluator::counting().with_pause_verdict(PauseVerdict::Continue, "还可以自主推进");
+    let harness = Harness::new()
+        .with_goal(with_status(sample_goal(), GoalStatus::Paused))
+        .with_pause_requested_in_run("需要凭据")
+        .with_evaluator(Arc::new(evaluator))
+        .with_messages(support::assistant_messages(&["迁移完成了一半"]))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    let RunContinuation::Continue { prompt, .. } = decided else {
+        panic!("a rejected pause resumes the goal");
+    };
+    assert!(prompt.text.contains("还可以自主推进"));
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
+}
+
+#[tokio::test]
+async fn a_pause_without_evidence_is_not_allowed_without_calling_the_validator() {
+    // 规格 UC-GL-04：“无证据 / 无验证器 / 信号已中止 → 直接判为不允许暂停”，不调用模型。
+    let evaluator = FakeEvaluator::counting();
+    let harness = Harness::new()
+        .with_goal(with_status(sample_goal(), GoalStatus::Paused))
+        .with_pause_requested_in_run("需要凭据")
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(Vec::new())
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert!(matches!(decided, RunContinuation::Continue { .. }));
+    assert_eq!(evaluator.pause_calls(), 0, "no evidence, no model call");
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
+}
+
+// ---------------------------------------------------------------------------
+// 以下是简报的测试没有覆盖、设计里有明确规定的行为。
+// ---------------------------------------------------------------------------
+
+/// 一次正常结束的续推询问，这次 Run 的消息从标识为 `first` 的消息开始。
+fn input_from(first: &str) -> RunContinuationInput {
+    let mut input = input(LoopOutcome::Completed, InputOrigin::User, false);
+    input.first_message_id = Some(first.to_owned());
+    input
+}
+
+#[tokio::test]
+async fn the_evaluator_reads_the_evidence_of_this_run_only() {
+    // 证据是这次 Run 的消息（设计 7.4.2 节）：上一次 Run 留下的消息不算。
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: String::new(),
+    });
+    let mut messages = support::assistant_messages(&["上一次 Run 的消息"]);
+    messages.push(support::assistant_message("first", "这次 Run 的工作"));
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(messages)
+        .activated()
+        .await;
+    harness.inquire(input_from("first")).await;
+    let evidence = evaluator.received_evidence();
+    assert_eq!(evidence.len(), 1, "the evaluator is called once");
+    assert!(evidence[0].contains("这次 Run 的工作"), "{}", evidence[0]);
+    assert!(
+        !evidence[0].contains("上一次 Run 的消息"),
+        "earlier runs are not evidence: {}",
+        evidence[0]
+    );
+}
+
+#[tokio::test]
+async fn the_evaluator_receives_the_objective_of_the_goal() {
+    let mut goal = complete_goal();
+    goal.objective = "把 X 迁移到 Y".into();
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: String::new(),
+    });
+    let harness = Harness::new()
+        .with_goal(goal)
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .activated()
+        .await;
+    harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert_eq!(evaluator.received_objectives(), ["把 X 迁移到 Y"]);
+}
+
+#[tokio::test]
+async fn without_a_session_service_the_evidence_is_empty_and_the_evaluator_is_still_called() {
+    // 设计 7.2.1 节没有把“没有证据”列为不评估的条件：评估器仍然被调用，由它依据空证据判断。
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "没有任何证据".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .activated()
+        .await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert_eq!(evaluator.received_evidence(), [""]);
+    assert!(
+        matches!(decided, RunContinuation::Continue { .. }),
+        "the evaluator's verdict is applied to an empty evidence"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_read_of_the_session_messages_is_an_empty_evidence() {
+    let session = FakeSession::new().with_messages(support::assistant_messages(&["工作记录"]));
+    session.fail_reads();
+    let evaluator = FakeEvaluator::failing();
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_session(session.service())
+        .activated()
+        .await;
+    harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert_eq!(evaluator.received_evidence(), [""]);
+}
+
+#[tokio::test]
+async fn without_an_evaluator_a_declared_completion_counts_as_a_failed_evaluation() {
+    // 没有配置评估器：与配置了评估器但模型服务不在位时结果相同（设计 7.2.5 节）。
+    let harness = Harness::new().with_goal(complete_goal()).activated().await;
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert!(matches!(decided, RunContinuation::Continue { .. }));
+    assert_eq!(
+        harness
+            .goal()
+            .await
+            .unwrap()
+            .consecutive_evaluation_failures,
+        Some(1)
+    );
+}
+
+#[tokio::test]
+async fn the_evaluation_result_and_the_counters_are_persisted() {
+    // 评估次数、两个连续计数和最近一次评估结果要写进元数据：进程重启之后它们还在。
+    let meta = support::FakeSessionMeta::new();
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: "都通过了".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_meta(meta.clone())
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    let stored: Goal = serde_json::from_value(meta.value("goal", "thread_goal").unwrap()).unwrap();
+    assert_eq!(stored.turns_evaluated, 1);
+    assert_eq!(
+        stored.latest_evaluation.map(|e| (e.result, e.reason)),
+        Some(("satisfied".into(), "都通过了".into()))
+    );
+    assert_eq!(stored.revision, 2, "the evaluation is one write");
+}
+
+#[tokio::test]
+async fn a_passed_evaluation_clears_the_rejection_count() {
+    // 设计 5.3.1 节：评估通过时连续拒绝清零。
+    let mut goal = complete_goal();
+    goal.consecutive_completion_rejections = Some(2);
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Satisfied,
+        reason: "都通过了".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(goal)
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Complete);
+    assert_eq!(goal.consecutive_completion_rejections, Some(0));
+}
+
+#[tokio::test]
+async fn the_third_rejected_completion_in_a_row_pauses_the_goal() {
+    // 设计 7.5 节：连续拒绝达到 3 次，目标转为暂停，不续推。
+    let mut goal = complete_goal();
+    goal.consecutive_completion_rejections = Some(2);
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "测试尚未通过".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(goal)
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(goal.consecutive_completion_rejections, Some(3));
+}
+
+#[tokio::test]
+async fn a_rejected_completion_whose_usage_reaches_the_budget_stops_at_budget_limited() {
+    // 评估未通过之后目标回到进行中，这时再判断预算（设计 4.2 节第 9 步在评估之后继续）。预算
+    // 触顶时目标转的是 budget_limited，不是续推。
+    let mut goal = complete_goal();
+    // 这次 Run 用了 15 个 token：加上之后正好到 1000 的预算。
+    goal.token_budget = Some(15);
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "测试尚未通过".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(goal)
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::BudgetLimited);
+    assert_eq!(goal.tokens_used, 15);
+}
+
+#[tokio::test]
+async fn a_goal_changed_during_the_evaluation_is_not_overwritten_and_not_continued() {
+    // 评估进行期间目标被用户改过（这里清除了它）：版本号对不上，评估结论不写入，也不续推
+    // （设计 4.4 节、5.4.3 节）。
+    let held = FakeEvaluator::held();
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(held.clone()))
+        .activated()
+        .await;
+    let inquire = harness.inquire(input(LoopOutcome::Completed, InputOrigin::User, false));
+    let change = async {
+        held.wait_for_calls(1).await;
+        harness.service().clear(&"s".into()).await.unwrap();
+        held.release();
+    };
+    let (decided, ()) = tokio::join!(inquire, change);
+    assert_eq!(decided, RunContinuation::Stop);
+    assert!(
+        harness.goal().await.is_none(),
+        "the user's change stands: the evaluation does not bring the goal back"
+    );
+}
+
+#[tokio::test]
+async fn an_evaluation_based_on_an_outdated_goal_is_not_written() {
+    // 评估进行期间用户改了目标（这里调整了预算）：目标还在，但版本号变了。评估结论不能覆盖用户
+    // 改过的目标（设计 5.4.3 节）。
+    let held = FakeEvaluator::held();
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(held.clone()))
+        .activated()
+        .await;
+    let inquire = harness.inquire(input(LoopOutcome::Completed, InputOrigin::User, false));
+    let change = async {
+        held.wait_for_calls(1).await;
+        harness
+            .service()
+            .set_budget(&"s".into(), Some(5_000))
+            .await
+            .unwrap();
+        held.release();
+    };
+    let (decided, ()) = tokio::join!(inquire, change);
+    assert_eq!(decided, RunContinuation::Stop);
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(
+        goal.status,
+        GoalStatus::Complete,
+        "the evaluation is not written"
+    );
+    assert_eq!(goal.token_budget, Some(5_000), "the user's change stands");
+    assert_eq!(goal.turns_evaluated, 0);
+}
+
+#[tokio::test]
+async fn the_time_a_goal_spends_paused_by_an_evaluation_is_not_counted() {
+    // 评估判定阻塞让目标转为暂停：从写入的那一刻起计暂停的时间，不计入已用时长（设计 Q-15）。
+    // 经 `record` 写入状态变化时要更新暂停计时，这是它与 `revise` 的区别。
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::Blocked,
+        reason: "需要用户提供凭据".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+
+    // 目标暂停了 600 秒，用户恢复它，之后又运行了 40 秒。
+    harness.advance_clock(600);
+    harness.service().resume(&"s".into()).await.unwrap();
+    harness.after_turn_end_for(turn_usage(5), 40).await;
+    let goal = harness.goal().await.unwrap();
+    // 如果暂停没有开始计时，这 640 秒都会被算成运行时间。
+    assert_eq!(
+        goal.time_used_seconds, 40,
+        "only the time after the user resumed the goal is counted"
+    );
+}
+
+#[tokio::test]
+async fn a_pause_request_left_by_an_earlier_run_is_not_validated_again() {
+    // 读取即清除：模型的一次暂停请求只验证一次。第一次验证的结论是“不允许暂停”，目标回到进行中
+    // 并续推。之后用户自己暂停了目标，再有一次 Run 正常结束：这个暂停不是模型请求的，验证器
+    // 不能再被调用，更不能把用户的暂停改掉。
+    let evaluator = FakeEvaluator::counting().with_pause_verdict(PauseVerdict::Continue, "");
+    let harness = Harness::new()
+        .with_goal(with_status(sample_goal(), GoalStatus::Paused))
+        .with_pause_requested_in_run("需要凭据")
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(support::assistant_messages(&["迁移到一半"]))
+        .activated()
+        .await;
+    assert!(matches!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Continue { .. }
+    ));
+    assert_eq!(evaluator.pause_calls(), 1);
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Active);
+
+    harness.service().pause(&"s".into()).await.unwrap();
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    assert_eq!(
+        evaluator.pause_calls(),
+        1,
+        "the old request is not validated again"
+    );
+    assert_eq!(
+        harness.goal().await.unwrap().status,
+        GoalStatus::Paused,
+        "the user's pause stands"
+    );
+}
+
+#[tokio::test]
+async fn an_interrupted_run_does_not_validate_a_pause_the_model_requested() {
+    // 这次 Run 被用户中断：模型在这次 Run 里请求的暂停不验证（设计 7.3.3 节），目标保持暂停。
+    let evaluator = FakeEvaluator::counting();
+    let harness = Harness::new()
+        .with_goal(with_status(sample_goal(), GoalStatus::Paused))
+        .with_pause_requested_in_run("需要凭据")
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(support::assistant_messages(&["迁移到一半"]))
+        .activated()
+        .await;
+    let mut aborted = input(LoopOutcome::Completed, InputOrigin::User, false);
+    aborted.abort_requested = true;
+    assert_eq!(harness.inquire(aborted).await, RunContinuation::Stop);
+    assert_eq!(evaluator.pause_calls(), 0);
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+}
+
+#[tokio::test]
+async fn a_pause_the_user_asked_for_is_not_validated() {
+    // 用户暂停目标时没有“模型请求暂停”的记录：不调用验证器。
+    let evaluator = FakeEvaluator::counting();
+    let harness = Harness::new()
+        .with_goal(with_status(sample_goal(), GoalStatus::Paused))
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(support::assistant_messages(&["迁移到一半"]))
+        .activated()
+        .await;
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    assert_eq!(evaluator.pause_calls(), 0);
+    assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+}
+
+#[tokio::test]
+async fn the_pause_validator_receives_the_reason_and_the_checkpoint_policy() {
+    let mut goal = with_status(sample_goal(), GoalStatus::Paused);
+    goal.checkpoint_policy = Some(
+        context_management_contracts::transcript::transcript::GoalCheckpointPolicy {
+            stage_boundary_pause: true,
+            source: "objective".into(),
+        },
+    );
+    let evaluator = FakeEvaluator::counting();
+    let harness = Harness::new()
+        .with_goal(goal)
+        .with_pause_requested_in_run("完成了一个阶段")
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(support::assistant_messages(&["阶段一完成"]))
+        .activated()
+        .await;
+    harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    let inputs = evaluator.received_pause_inputs();
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].0.contains("阶段一完成"), "{}", inputs[0].0);
+    assert_eq!(inputs[0].1, "完成了一个阶段");
+    assert!(
+        inputs[0].2,
+        "the checkpoint policy allows a pause at a stage boundary"
+    );
+}
+
+#[tokio::test]
+async fn a_goal_overwritten_by_the_evaluation_write_is_not_continued() {
+    // 评估结论写入之后被别的写入方覆盖：本次变更没有生效，不续推（设计 5.4.3 节）。
+    let meta = support::FakeSessionMeta::new();
+    let evaluator = FakeEvaluator::returning(Evaluation {
+        verdict: Verdict::NotSatisfied,
+        reason: "测试尚未通过".into(),
+    });
+    let harness = Harness::new()
+        .with_goal(complete_goal())
+        .with_meta(meta.clone())
+        .with_evaluator(Arc::new(evaluator))
+        .activated()
+        .await;
+    let mut other = sample_goal();
+    other.revision = 7;
+    meta.overwrite_on_next_write(serde_json::to_value(&other).expect("a goal serializes"));
+    assert_eq!(
+        harness
+            .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+            .await,
+        RunContinuation::Stop
+    );
+    assert_eq!(harness.goal().await.unwrap().revision, 7);
+}

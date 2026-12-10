@@ -16,11 +16,14 @@ mod fakes;
 mod harness;
 #[path = "sample.rs"]
 mod sample;
+#[path = "session.rs"]
+mod session;
 pub use clock::*;
 pub use evaluator::*;
 pub use fakes::*;
 pub use harness::*;
 pub use sample::*;
+pub use session::*;
 
 use std::sync::Arc;
 

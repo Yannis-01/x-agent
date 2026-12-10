@@ -268,11 +268,14 @@ async fn serve(stream: &mut TcpStream, delay: Option<Duration>, hang: bool, upst
     let _ = stream.shutdown().await;
 }
 
+/// 一次角色查询的记录：查的角色，和查询时带上的会话。
+type RoleQuery = (ModelRole, Option<String>);
+
 /// 记录角色查询参数并返回指定结果的模型选择服务替身。
 #[derive(Clone)]
 struct FakeSelection {
     model: ModelRef,
-    queries: Arc<Mutex<Vec<(ModelRole, Option<String>)>>>,
+    queries: Arc<Mutex<Vec<RoleQuery>>>,
 }
 
 impl ModelSelectionBackend for FakeSelection {

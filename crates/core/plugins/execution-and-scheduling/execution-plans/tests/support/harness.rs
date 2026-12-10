@@ -23,12 +23,14 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 use codeagent_plugin_execution_plans::goal::continuation::{
     GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
 };
+use codeagent_plugin_execution_plans::goal::evaluation::GoalEvaluator;
 use codeagent_plugin_execution_plans::goal::service::GoalService;
 use codeagent_plugin_execution_plans::goal::state::Goal;
-use context_management_contracts::session::service::SessionMetaService;
+use context_management_contracts::session::Message;
+use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service};
 
-use super::{FakeClock, FakeSessionMeta, meta_service};
+use super::{FakeClock, FakeSession, FakeSessionMeta, meta_service};
 
 /// 发布一份会话元数据服务的插件，写法照 `agent-coordination/tests/support/cordis.rs` 的 `Provides`。
 pub struct ProvidesSessionMeta(pub Arc<SessionMetaService>);
@@ -100,6 +102,12 @@ pub struct HarnessBuilder {
     activated: bool,
     /// 基座的时钟从哪一刻开始（毫秒）。默认从 0 开始。
     clock_starts_at_ms: u64,
+    /// 评估器。为空时续推监听器没有评估器可用。
+    evaluator: Option<Arc<dyn GoalEvaluator>>,
+    /// 会话消息服务。为空时宿主上没有会话服务，监听器读不到消息。
+    session: Option<Arc<SessionService>>,
+    /// 相当于模型在这次 Run 里已经调用过 `update_goal(paused)`：挂载之后设置的暂停请求。
+    pause_requested: Option<String>,
 }
 
 impl Harness {
@@ -114,6 +122,9 @@ impl Harness {
             goal: None,
             activated: false,
             clock_starts_at_ms: 0,
+            evaluator: None,
+            session: None,
+            pause_requested: None,
         }
     }
 
@@ -125,6 +136,23 @@ impl Harness {
     /// 发布一次续推询问，返回监听器交给 Runtime 的决定。
     pub async fn inquire(&self, input: RunContinuationInput) -> RunContinuation {
         publish_continuation(&self.context, input).await
+    }
+
+    /// 发布一次续推询问，等评估器开始运行之后取消这次询问的取消令牌，返回监听器的决定。
+    ///
+    /// 用在“用户在评估进行期间按了中断”的测试里：`until_started` 完成之后才取消，所以取消发生
+    /// 在评估进行期间，而不是询问开始之前。`until_started` 通常等待假评估器的调用次数变化。
+    pub async fn inquire_and_cancel(
+        &self,
+        input: RunContinuationInput,
+        until_started: impl Future<Output = ()>,
+    ) -> RunContinuation {
+        let cancellation = input.cancellation.clone();
+        let cancel = async {
+            until_started.await;
+            cancellation.cancel();
+        };
+        tokio::join!(publish_continuation(&self.context, input), cancel).0
     }
 
     /// 发布一次 `AfterTurnEnd` 的生命周期事件，返回事件结束后载荷里的通知正文。
@@ -197,6 +225,35 @@ impl HarnessBuilder {
         self.clock_starts_at_ms = now_ms;
         self
     }
+
+    /// 让续推监听器用这个评估器评估声明的完成、验证模型请求的暂停。
+    ///
+    /// 没有指定评估器时，监听器按“没有配置评估器”工作：声明的完成按评估失败处理，模型请求的
+    /// 暂停不被允许。
+    pub fn with_evaluator(mut self, evaluator: Arc<dyn GoalEvaluator>) -> Self {
+        self.evaluator = Some(evaluator);
+        self
+    }
+
+    /// 让续推监听器从这个会话服务读取这次 Run 的消息，用来构造证据。
+    pub fn with_session(mut self, session: Arc<SessionService>) -> Self {
+        self.session = Some(session);
+        self
+    }
+
+    /// 预置会话 `s` 的消息，供评估器和暂停验证器读取。
+    pub fn with_messages(self, messages: Vec<Message>) -> Self {
+        self.with_session(FakeSession::new().with_messages(messages).service())
+    }
+
+    /// 相当于模型在这次 Run 里已经调用过 `update_goal(paused)` 并给出了这个理由。
+    ///
+    /// 实现是挂载之后调用 `GoalService::set_pause_requested_in_run`，与工具写入成功之后所做的
+    /// 相同。
+    pub fn with_pause_requested_in_run(mut self, reason: &str) -> Self {
+        self.pause_requested = Some(reason.to_owned());
+        self
+    }
 }
 
 /// 一次 `AfterTurnEnd` 的生命周期事件：累计用量与这一轮的用量相同（这是第一轮）。
@@ -267,6 +324,9 @@ impl IntoFuture for HarnessBuilder {
                 goal,
                 activated,
                 clock_starts_at_ms,
+                evaluator,
+                session,
+                pause_requested,
             } = self;
             if let Some(goal) = goal {
                 meta.insert(
@@ -296,11 +356,15 @@ impl IntoFuture for HarnessBuilder {
                 Arc::new(GoalTurnAccounting::new(Arc::clone(&service))),
             )
             .expect("the turn accounting listener is registered");
-            mount_continuation(
-                &context,
-                Arc::new(GoalContinuationListener::new(Arc::clone(&service))),
-            )
-            .expect("the continuation listener is registered");
+            let mut listener = GoalContinuationListener::new(Arc::clone(&service));
+            if let Some(evaluator) = evaluator {
+                listener = listener.with_evaluator(evaluator);
+            }
+            if let Some(session) = session {
+                listener = listener.with_session(session);
+            }
+            mount_continuation(&context, Arc::new(listener))
+                .expect("the continuation listener is registered");
             let harness = Harness {
                 _host: host,
                 context,
@@ -309,6 +373,11 @@ impl IntoFuture for HarnessBuilder {
             };
             if activated {
                 harness.activate();
+            }
+            if let Some(reason) = pause_requested {
+                harness
+                    .service
+                    .set_pause_requested_in_run(&"s".into(), &reason);
             }
             harness
         })
