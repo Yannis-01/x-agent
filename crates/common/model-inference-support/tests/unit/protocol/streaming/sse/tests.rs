@@ -55,5 +55,12 @@ fn reads_large_fields_and_events_across_network_frames() {
             }
         }
         assert_eq!(frames, [expected.into_bytes()]);
+        assert!(decoder.line.capacity() <= MAX_RETAINED_CAPACITY);
+        assert!(decoder.data.capacity() <= MAX_RETAINED_CAPACITY);
+        let mut next = Bytes::from_static(b"data: next\n\n");
+        assert_eq!(
+            decoder.next(&mut next, |data, _| Ok(data.len())),
+            Ok(Some(4))
+        );
     }
 }

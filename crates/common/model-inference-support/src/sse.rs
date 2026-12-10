@@ -170,6 +170,7 @@ pub async fn within_call<T, E: From<ErrorCategory>>(
     }
 }
 
+/// Collects the body into memory. Callers may wrap it to bound collection.
 pub async fn read_bytes<B>(body: B) -> Result<Bytes, ErrorCategory>
 where
     B: Body<Data = Bytes>,
@@ -181,6 +182,7 @@ where
         .map_err(|error| body_error(error.into()))
 }
 
+/// Checks the HTTP status and, for SSE, the response media type.
 pub fn checked_body(response: Response<Incoming>, accept: &str) -> Result<Incoming, ErrorCategory> {
     if let Some(category) = status_failure(response.status()) {
         return Err(category);

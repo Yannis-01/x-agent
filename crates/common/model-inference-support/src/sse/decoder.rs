@@ -3,6 +3,17 @@
 use bytes::{Buf, Bytes};
 use core_contracts::ErrorCategory;
 
+// Keep small allocations for subsequent fields and events.
+const MAX_RETAINED_CAPACITY: usize = 64 * 1024;
+
+fn reset_buffer(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > MAX_RETAINED_CAPACITY {
+        *buffer = Vec::new();
+    } else {
+        buffer.clear();
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Decoder {
     line: Vec<u8>,
@@ -37,7 +48,7 @@ impl Decoder {
                 if self.finish_line() {
                     bytes.advance(index + 1);
                     let event = receive(&self.data, self.event.as_deref());
-                    self.data.clear();
+                    reset_buffer(&mut self.data);
                     self.has_data = false;
                     self.event = None;
                     return event.map(Some);
@@ -59,7 +70,7 @@ impl Decoder {
                 .unwrap_or(&self.line)
         };
         if line.is_empty() {
-            self.line.clear();
+            reset_buffer(&mut self.line);
             let emit = self.has_data || self.event.as_deref() == Some("error");
             if !emit {
                 self.event = None;
@@ -84,7 +95,7 @@ impl Decoder {
             b"event" => self.event = std::str::from_utf8(value).ok().map(str::to_owned),
             _ => {}
         }
-        self.line.clear();
+        reset_buffer(&mut self.line);
         false
     }
 }

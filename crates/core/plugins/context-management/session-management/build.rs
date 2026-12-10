@@ -22,21 +22,19 @@ fn main() {
             .trim_end_matches(".up")
             .trim_end_matches(".down")
             .replace('_', " ");
-        let path = path.canonicalize().expect("resolve migration path");
-        let sql = fs::read(&path).expect("read migration SQL");
+        let sql = fs::read_to_string(&path).expect("read migration SQL");
         assert!(
-            !sql.windows(2).any(|pair| pair == b"\r\n"),
+            !sql.as_bytes().windows(2).any(|pair| pair == b"\r\n"),
             "migration must use LF line endings: {file}"
         );
         let previous =
-            migrations.insert((version, direction), (description, suffix.to_owned(), path));
+            migrations.insert((version, direction), (description, suffix.to_owned(), sql));
         assert!(previous.is_none(), "duplicate migration version: {file}");
     }
     let mut source = String::from("const SQL_FILES: &[(i64, &str, &str, &str)] = &[\n");
-    for ((version, _), (description, suffix, path)) in migrations {
+    for ((version, _), (description, suffix, sql)) in migrations {
         source.push_str(&format!(
-            "({version}, {description:?}, {suffix:?}, include_str!({:?})),\n",
-            path.to_str().expect("UTF-8 build path")
+            "({version}, {description:?}, {suffix:?}, {sql:?}),\n"
         ));
     }
     source.push_str("];\n");

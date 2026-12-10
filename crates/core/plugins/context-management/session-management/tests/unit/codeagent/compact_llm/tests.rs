@@ -408,14 +408,18 @@ fn prompt_too_long_trims_historical_tool_results_and_retries_once() {
         Err(CompactError::PromptTooLong),
         Ok("RECOVERED SUMMARY".to_owned()),
     ]);
-    let request = request(tool_conversation());
+    let old_result = "x".repeat(300_000);
+    let mut messages = tool_conversation();
+    messages[1] = tool_result("t1", &old_result);
+    let request = request(messages);
 
     let summary = compact(&engine(client.clone()), &request, None, None, None).unwrap();
 
     assert_eq!(summary, "RECOVERED SUMMARY");
     let prompts = client.prompts();
     assert_eq!(prompts.len(), 2);
-    assert!(prompts[0].contains("old result"));
+    assert!(prompts[0].contains(&old_result));
+    assert!(!prompts[1].contains(&old_result));
     assert!(prompts[1].contains("[tool_result content omitted to fit the prompt]"));
     assert!(prompts[1].contains("recent one"));
     assert!(prompts[1].contains("recent two"));
