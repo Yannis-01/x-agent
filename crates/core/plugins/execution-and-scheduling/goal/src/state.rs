@@ -270,6 +270,8 @@ pub enum Rejection {
     NotPaused,
     /// 操作只对已声明完成（`complete`）的目标成立。
     NotComplete,
+    /// 操作对已经完成（`complete`）的目标不成立。
+    AlreadyComplete,
     /// 操作要求目标设有 token 预算，而目标没有预算。
     NoBudget,
     /// 恢复一个预算触顶的目标，但预算没有提高也没有清除。
@@ -286,6 +288,16 @@ pub enum Rejection {
 ///
 /// 规则见设计 5.3 节的状态表。返回 [`GoalTransition::Applied(Some(_))`] 时，新目标的 `revision`
 /// 比原来加一（新建或替换的目标为 1）。
+///
+/// # 只改状态的操作
+///
+/// [`GoalAction::EvaluationBlocked`]、[`GoalAction::CircuitBroken`]、[`GoalAction::PauseAccepted`]
+/// 和 [`GoalAction::PauseRejected`] 只改目标的状态，这是有意的，不是遗漏：
+///
+/// - 状态表对这四个操作只规定了结果状态。
+/// - 它们对应的评估次数、两个连续计数和最近一次评估结果，由后续加入的评估辅助函数更新（设计
+///   5.3.1 节）。那几个函数会收到评估的理由和时间；这四个操作既不带理由也不带时间，而本函数
+///   不读取时钟。
 pub fn transition(current: Option<&Goal>, action: GoalAction) -> GoalTransition {
     match action {
         GoalAction::Create {
@@ -348,7 +360,7 @@ fn replace(
     };
     // 已完成的目标没有可替换的内容：这时应当新建，而不是替换。
     if goal.status == GoalStatus::Complete {
-        return GoalTransition::Rejected(Rejection::UnfinishedGoalExists);
+        return GoalTransition::Rejected(Rejection::AlreadyComplete);
     }
     if let Some(rejection) = objective_rejection(objective) {
         return GoalTransition::Rejected(rejection);

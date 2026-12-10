@@ -381,6 +381,31 @@ fn replacing_without_a_goal_or_with_an_invalid_objective_is_rejected() {
 }
 
 #[test]
+fn replacing_a_completed_goal_is_rejected_as_already_complete() {
+    // 已完成的目标没有可替换的内容：这时应当新建。拒绝理由要说明是“已经完成”，不是“未完成”。
+    let complete = sample_goal_with_status(GoalStatus::Complete);
+    let replace = || GoalAction::Replace {
+        objective: "新目标".into(),
+        token_budget: None,
+        checkpoint_policy: None,
+    };
+    assert_eq!(
+        transition(Some(&complete), replace()),
+        GoalTransition::Rejected(Rejection::AlreadyComplete)
+    );
+    // 目标文本不合规时也是同样的理由：目标的状态先于文本被检查。
+    let invalid = GoalAction::Replace {
+        objective: "  ".into(),
+        token_budget: None,
+        checkpoint_policy: None,
+    };
+    assert_eq!(
+        transition(Some(&complete), invalid),
+        GoalTransition::Rejected(Rejection::AlreadyComplete)
+    );
+}
+
+#[test]
 fn actions_that_need_a_goal_are_rejected_when_there_is_none() {
     for action in [
         GoalAction::Pause,
