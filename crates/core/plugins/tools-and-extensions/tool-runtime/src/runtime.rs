@@ -45,6 +45,7 @@ mod diagnostics;
 mod progress;
 mod registry;
 pub use registry::LocalToolRegistry;
+pub use registry::{DiscoveryError, DiscoveryReceipt, ToolPresentation};
 mod owner;
 mod schema;
 mod schema_projection;

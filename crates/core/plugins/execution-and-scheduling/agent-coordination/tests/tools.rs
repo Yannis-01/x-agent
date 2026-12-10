@@ -354,6 +354,10 @@ async fn the_agent_tool_creates_a_member_from_team_arguments() {
             .is_some_and(|color| color.starts_with('#')),
         "the payload carries the assigned colour: {value}"
     );
+    assert_eq!(
+        value["task_id"], "task-1",
+        "the payload carries the current round's task id: {value}"
+    );
 
     // 成员真的在册，且没有走普通子代理派发。
     let member = teams.member("explorer").await;

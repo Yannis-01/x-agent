@@ -11,6 +11,7 @@
 | 日志 | 运行日志：恢复记录 sessionId+candidateCount+recoveredCount+failedCount | 由可观测模块提供 API，本模块直接调用写入，级别 INFO |
 | 日志 | 审计日志：恢复接口调用记录 method+path+sessionId+agentIds+result+timestamp | 由可观测模块提供 API，本模块直接调用写入 audit JSONL |
 | 日志 | 错误日志：Rust panic/IO 异常/门控拒绝/工作区创建失败记录原因与上下文 | panic 由 worker 边界收敛为 `WorkerFaulted`/`InstanceFaulted` 后记录；级别 ERROR；属性不含提示词、模型响应、文件内容与工具参数/输出 |
+| 日志 | 告警日志：子代理元数据写入失败 agentId+稳定错误码 | 级别 WARN；元数据是旁路事实，写失败不改写派发结果（`SubagentMetadataStore::write_metadata` 的失败只留这一条）；属性不带本机路径、文件内容与任务描述 |
 | 遥测 | 子代理派发 span=subagent.dispatch，携带 agentId/sessionId/type/nestedDepth/form/latency | 接入 OpenTelemetry，首期全量采样；通过 OTLP 上报 APM |
 | 遥测 | 子代理执行 span=subagent.execute，携带 agentId/form/durationMs/toolCalls | 接入 OpenTelemetry；执行耗时 P99 > 2min 告警（可能应转后台） |
 | 遥测 | 子代理恢复 span=subagent.recovery，携带 sessionId/candidateCount/recoveredCount/latency | 接入 OpenTelemetry；恢复失败率 > 20% 告警 |
@@ -49,7 +50,7 @@
 | 可靠性 | 会话结束批量清理 | Task 侧按会话清理任务与并发槽位（`TaskRuntimePort` 落地后生效；当前 provider 恒不可用） |
 | 可靠性 | 通知去重 | 同一任务只接受第一个终态，重复完成/失败不重复通知 |
 | 可靠性 | 回退放弃不投递通知 | 被回退标记的任务不投递完成通知，但仍需关闭状态 |
-| 可靠性 | 继承型临时工作区创建失败不回退 | 失败则任务失败并说明原因，不使用主工作区兜底 |
+| 可靠性 | 显式请求隔离时工作区创建失败不回退 | 失败则任务失败并说明原因，不使用主工作区兜底 |
 | 可维护性 | trait 抽象 + 依赖注入 | 上游依赖通过 trait 注入，便于单元测试 mock；五层内部 trait 解耦，便于独立演进 |
 | 可维护性 | 错误类型结构化 | `thiserror` 派生 `AgentCoordinationError` 枚举，对外暴露结构化错误码 |
 | 可维护性 | 测试覆盖 | 每个 trait 实现配套 `.spec.rs` 单元测试；覆盖路由优先级/门控/三态执行/通知去重/恢复等关键路径 |

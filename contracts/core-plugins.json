@@ -92,6 +92,20 @@
       "delivery": "mvp"
     },
     {
+      "plugin_id": "tool_notebook",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-notebook",
+      "package": "codeagent-plugin-tool-notebook",
+      "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_lsp",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-lsp",
+      "package": "codeagent-plugin-tool-lsp",
+      "delivery": "mvp"
+    },
+    {
       "plugin_id": "extension_management",
       "domain": "tools-and-extensions",
       "directory": "crates/core/plugins/tools-and-extensions/extension-management",
@@ -295,13 +309,14 @@
       "delivery": "mvp",
       "implementation_owner": "platform"
     },
-        {
+    {
       "plugin_id": "workspace_management",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/workspace-management",
       "package": "codeagent-plugin-workspace-management",
       "delivery": "mvp"
-    },{
+    },
+    {
       "plugin_id": "local_subprocess_executor",
       "domain": "infrastructure",
       "directory": "crates/core/plugins/infrastructure/local-subprocess-executor",
@@ -371,6 +386,14 @@
       "directory": "crates/core/plugins/task-jobs",
       "package": "codeagent-plugin-task-jobs",
       "delivery": "mvp"
+    },
+    {
+      "plugin_id": "tool_deferred_discovery",
+      "domain": "tools-and-extensions",
+      "directory": "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
+      "package": "codeagent-plugin-tool-deferred-discovery",
+      "delivery": "mvp",
+      "implementation_owner": "platform"
     },
     {
       "plugin_id": "tool_task",

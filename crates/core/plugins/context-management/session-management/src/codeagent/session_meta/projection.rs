@@ -19,7 +19,8 @@ pub const METADATA_SUBTYPE: &str = "metadata_changed";
 
 /// 旧条目投影使用的写入方名：这些插件在目标态会通过统一 KV 写入同名键。
 pub const TITLE_PLUGIN_NAME: &str = "session-meta-title";
-const ARCHIVE_PLUGIN: &str = "session-archive";
+/// 旧 `tag` 条目投影到的写入方名；`session-meta-tag` 给这个槽位补墓碑时使用。
+pub const ARCHIVE_PLUGIN: &str = "session-archive";
 const WORKTREE_PLUGIN: &str = "session-worktree";
 const LEGACY_PLUGIN: &str = "legacy";
 

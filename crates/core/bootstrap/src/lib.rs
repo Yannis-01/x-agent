@@ -54,6 +54,7 @@ mod wasi_tool;
 pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
+mod server_lifecycle;
 mod service;
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
@@ -156,6 +157,13 @@ fn router_with_transport(
             permission_http::EXPLAIN_PATH,
             get(permission_http::explain_permission),
         )
+        // 额外工作目录的添加和删除：`session.addWorkingDirectory` 与 `session.removeDirectory`。
+        .route(
+            permission_http::WORKING_DIRECTORY_PATH,
+            post(permission_http::add_working_directory)
+                .delete(permission_http::remove_working_directory)
+                .layer(axum::extract::DefaultBodyLimit::max(4096)),
+        )
         .route(
             permission_http::RULES_PATH,
             get(permission_http::list_rules)
@@ -181,6 +189,10 @@ fn router_with_transport(
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
         .route("/api/v1/capabilities", get(get_capabilities))
+        .route("/api/v1/server/reload", post(server_lifecycle::reload))
+        .route("/api/v2/server/reload", post(server_lifecycle::reload))
+        .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
+        .route("/api/v2/instance/dispose", post(server_lifecycle::dispose))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
         // Skills, prompt commands and the slash-command registry. Paths follow the
         // OpenAPI contracts in core-openapi (singular resource, id in query/body).

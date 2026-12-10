@@ -33,3 +33,34 @@ fn retains_unread_events_from_the_same_network_frame() {
     );
     assert_eq!(decoder.next(&mut bytes, receive).unwrap(), None);
 }
+
+#[test]
+fn reads_large_fields_and_events_across_network_frames() {
+    let mut decoder = Decoder::default();
+    let payload = "x".repeat(300 * 1024);
+    let long_field = format!("data: {payload}{payload}\n\n");
+    let multiline = format!("data: {payload}\ndata: {payload}\n\n");
+    for (wire, expected) in [
+        (long_field, format!("{payload}{payload}")),
+        (multiline, format!("{payload}\n{payload}")),
+    ] {
+        let mut frames = Vec::new();
+        for chunk in wire.as_bytes().chunks(16 * 1024) {
+            let mut input = Bytes::copy_from_slice(chunk);
+            if let Some(frame) = decoder
+                .next(&mut input, |data, _| Ok(data.to_vec()))
+                .unwrap()
+            {
+                frames.push(frame);
+            }
+        }
+        assert_eq!(frames, [expected.into_bytes()]);
+        assert!(decoder.line.capacity() <= MAX_RETAINED_CAPACITY);
+        assert!(decoder.data.capacity() <= MAX_RETAINED_CAPACITY);
+        let mut next = Bytes::from_static(b"data: next\n\n");
+        assert_eq!(
+            decoder.next(&mut next, |data, _| Ok(data.len())),
+            Ok(Some(4))
+        );
+    }
+}

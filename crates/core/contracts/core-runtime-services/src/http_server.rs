@@ -56,5 +56,9 @@ pub trait HttpServer: Send + Sync + 'static {
     )>;
     /// Install dynamic route dispatch before the host applies its access middleware.
     fn with_plugin_routes(self: Arc<Self>, router: Router) -> Router;
+    /// Finalize the host's authoritative routes and check staged plugin contracts.
+    fn with_host_routes(self: Arc<Self>, router: Router) -> io::Result<Router> {
+        Ok(self.with_plugin_routes(router))
+    }
     fn serve(&self, router: Router, stop: BoxFuture<'static, ()>) -> BoxFuture<'_, io::Result<()>>;
 }

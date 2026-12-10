@@ -15,14 +15,16 @@ use cordis_plugin_sdk::{InjectSpec, PluginRunContext, Runtime};
 use loop_services::ContextService;
 use std::sync::{Arc, OnceLock};
 
-/// 捕获一个能看到上下文服务的插件代次运行上下文。
+/// 捕获一个能看到上下文服务与启动上下文的插件代次运行上下文；启动方式须在捕获前发布。
 async fn capture_context(host: &Runtime) -> PluginRunContext {
     let captured = Arc::new(OnceLock::new());
     let cell = Arc::clone(&captured);
     host.context()
         .inject(
             "detached-agent-runtime-context",
-            InjectSpec::none().require::<ContextService>(),
+            InjectSpec::none()
+                .require::<ContextService>()
+                .optional::<core_runtime_services::LaunchContextService>(),
             move |ctx: PluginRunContext| {
                 let cell = Arc::clone(&cell);
                 async move {
@@ -44,6 +46,28 @@ async fn host_with_context(context: impl ContextApi + 'static) -> (PluginRunCont
     (ctx, host)
 }
 
+/// 创建宿主、发布给定的上下文服务与启动方式，并捕获一个能看到它们的插件代次运行上下文。
+async fn host_with_context_and_launch(
+    context: impl ContextApi + 'static,
+    launch: core_runtime_services::LaunchMode,
+) -> (PluginRunContext, Runtime) {
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    loop_services::publish_context(&host, context).await;
+    loop_services::publish_launch(&host, launch).await;
+    let ctx = capture_context(&host).await;
+    (ctx, host)
+}
+
+/// 创建一个发布了上下文服务替身和非交互式启动方式的 Cordis 代次并捕获其运行上下文。
+pub async fn non_interactive_context_test_context() -> ContextTestContext {
+    let context = loop_services::TestContext::default();
+    let (ctx, host) = host_with_context_and_launch(
+        context.clone(),
+        core_runtime_services::LaunchMode::NonInteractiveCli,
+    )
+    .await;
+    ContextTestContext { ctx, context, host }
+}
 /// 创建一个发布了阻塞型上下文替身的 Cordis 代次。
 ///
 /// 返回的宿主必须在测试期间保持存活，否则运行上下文会提前关闭。

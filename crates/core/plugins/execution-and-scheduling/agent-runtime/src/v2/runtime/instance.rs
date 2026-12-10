@@ -2,8 +2,8 @@
 
 use super::*;
 use crate::v2::queue::{
-    AcceptedInput, QueueKind, followup::FollowupQueue, merge_in_acceptance_order,
-    steering::queue::SteerQueue,
+    AcceptedInput, QueueKind, events as queue_events, followup::FollowupQueue,
+    merge_in_acceptance_order, now_ms, steering::queue::SteerQueue,
 };
 use std::{
     collections::{HashMap, VecDeque},
@@ -68,9 +68,11 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     /// 运行时分配的实例序号，同一会话重建实例时递增。
     pub generation: u64,
     pub session_id: SessionId,
-    /// 受理时解析出的交互式语义；随实例冻结，后续输入不再改变。
+    /// 进程启动方式决定的交互式语义；实例沿用，不随单次输入变化。
     pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
+    /// 与控制器共享的继承索引；受理时登记父链接，构造 Run 上下文时建树。
+    pub inheritance: InheritanceIndexHandle,
     pub state: Mutex<InstanceState<H>>,
     /// 状态机持久化状态的订阅通道；快照只在查询时组装，不由通道承载。
     pub state_updates: watch::Sender<AgentState>,
@@ -88,10 +90,12 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     pub session_id: SessionId,
     pub generation: u64,
     pub agent_options: AgentOptions,
-    /// 受理时解析出的交互式语义，写入实例上下文与对外快照。
+    /// 进程启动方式决定的交互式语义，写入实例上下文与对外快照。
     pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     pub loop_factory: Arc<F>,
+    /// 与控制器共享的继承索引；实例受理输入时在这里登记父链接。
+    pub inheritance: InheritanceIndexHandle,
 }
 
 impl<H: LoopHandle + 'static> AgentInstance<H> {
@@ -108,6 +112,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             interactive,
             runtime_config,
             loop_factory,
+            inheritance,
         } = assembly;
         let worker_wakeup = Arc::new(Notify::new());
         // 构造即执行 create 动作：先经状态机校验、变更，再发布事件。
@@ -134,6 +139,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 session_id,
                 interactive,
                 runtime_config,
+                inheritance,
                 state: Mutex::new(InstanceState {
                     agent_state,
                     lifecycle: InstanceLifecycle::Active,
@@ -184,6 +190,9 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             source: (!options.source.is_empty()).then(|| options.source.clone()),
             tool_policy: options.tool_policy.clone(),
             interactive: self.interactive,
+            // 索引在受理时登记过本代理：自根向下建树，并把本次 Run 的节点标成当前。
+            // 未登记（理论上的旧实例/空标识）时保持未知，不合成根节点。
+            inheritance_tree: self.inheritance.lock().unwrap().tree_for(&options.agent_id),
         }
     }
     /// 状态机动作：校验通过才变更；返回本次迁移（Agent 事件 + 前后对外状态），
@@ -335,6 +344,13 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         if state.active_run.is_some() && queued >= self.runtime_config.max_pending_inputs {
             return Err(AgentError::QueueFull);
         }
+        // 在唤醒 worker 之前登记父链接：worker 组装 Run 上下文时就能读到本次受理。
+        // 准入合并保证同一实例的父链接不会被后续输入改写；这里登记的是当前生效配置。
+        self.inheritance.lock().unwrap().record(
+            state.options.agent_id.clone(),
+            state.options.parent_agent_id.clone(),
+            state.options.agent_name.clone(),
+        );
         state.next_submission_seq += 1;
         let instance_id = self.identity.agent_instance_id.clone();
         let submission_id =
@@ -345,6 +361,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             sequence: state.next_submission_seq,
             is_mute,
             prompt,
+            queued_at_ms: now_ms(),
         };
         let idle = state.active_run.is_none();
         let disposition = if idle {
@@ -359,6 +376,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 },
             }
         };
+        // 入队事件只描述用户可见的排队区：Runtime 自己的任务通知不进快照。
+        let mut queue_events = Vec::new();
+        if matches!(&disposition, RunDisposition::Queued { .. }) && !is_mute {
+            queue_events.push(queue_events::QueueEvent::Snapshot(queue_events::snapshot(
+                &self.session_id.to_string(),
+                state.followup.iter().chain(state.steer.iter()),
+            )));
+        }
         let position = match &disposition {
             RunDisposition::Started { .. } => None,
             RunDisposition::Queued { position } => Some(*position),
@@ -378,6 +403,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let change = self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
         drop(state);
+        queue_events::emit(&self.ctx, &queue_events);
         if let Some(change) = change {
             events::emit(
                 &self.ctx,
@@ -393,9 +419,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     }
     /// 一次性取出全部插队输入，返回顺序为受理顺序。
     ///
-    /// 上下文装配阶段调用：这些输入不再属于任何队列，由调用方注入当前 Run。
+    /// 上下文装配阶段调用：这些输入不再属于任何队列，由调用方注入当前 Run。取走的
+    /// 可见输入作为出队事实发布；`is_mute` 的任务通知不对外可见。
     pub fn take_steer_inputs(&self) -> Vec<AcceptedInput> {
-        self.state.lock().unwrap().take_steer_inputs()
+        let taken = self.state.lock().unwrap().take_steer_inputs();
+        let consumed = queue_events::consumed(&self.session_id.to_string(), taken.iter());
+        if !consumed.items.is_empty() {
+            queue_events::emit(&self.ctx, &[queue_events::QueueEvent::Consumed(consumed)]);
+        }
+        taken
     }
     /// 输入占用活动位置时才分配新的 RunId 和独立的取消令牌。
     pub fn begin_run(&self, state: &mut InstanceState<H>, input: AcceptedInput) -> RunId {
@@ -541,9 +573,15 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     }
     /// 逐项结算尚未分配 RunId 的输入（插队与排队），唤醒相应等待者。
     ///
-    /// 两条队列都按受理顺序结算，每条输入各自得到一个终态。
-    pub fn settle_pending_inputs(&self, state: &mut InstanceState<H>, reason: NotProcessedReason) {
+    /// 两条队列都按受理顺序结算，每条输入各自得到一个终态。返回这次清空是否移除了
+    /// 对外可见的输入：调用方据此在锁外补一条空快照，客户端不会再把它们当成待执行。
+    pub fn settle_pending_inputs(
+        &self,
+        state: &mut InstanceState<H>,
+        reason: NotProcessedReason,
+    ) -> bool {
         let inputs = merge_in_acceptance_order(state.followup.take_all(), state.steer.take_all());
+        let purged_visible = inputs.iter().any(|input| !input.is_mute);
         for input in inputs {
             self.record_settlement(
                 state,
@@ -556,6 +594,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
                 },
             );
         }
+        purged_visible
     }
     /// 锁内确认目标并标记请求，再在锁外调用 Loop 的取消入口。
     pub fn request_abort(&self, expected: Option<&RunId>) -> Result<AbortReceipt, AgentError> {
@@ -634,8 +673,9 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             return;
         }
         state.lifecycle = InstanceLifecycle::Closing;
+        let mut purged = false;
         let loop_handle = if mode == ShutdownMode::AbortActive {
-            self.settle_pending_inputs(&mut state, NotProcessedReason::Closing);
+            purged = self.settle_pending_inputs(&mut state, NotProcessedReason::Closing);
             state
                 .active_run
                 .as_mut()
@@ -666,6 +706,14 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         let change = self.publish_state(&mut state);
         self.worker_wakeup.notify_one();
         drop(state);
+        if purged {
+            queue_events::emit(
+                &self.ctx,
+                &[queue_events::QueueEvent::Snapshot(
+                    queue_events::empty_snapshot(&self.session_id.to_string()),
+                )],
+            );
+        }
         self.publish_transitions(&outcomes);
         if let Some(change) = change {
             events::emit(

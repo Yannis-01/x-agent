@@ -195,6 +195,21 @@ export const mergeHeaders = (`,
     "type Client=Pick<TransportClient,'sse'> & Record<'get'|'post'|'put'|'patch'|'delete'|'head'|'options'|'connect'|'trace', <D,E,T extends boolean,S extends ResponseStyle,P extends ParseAs>(options:Omit<import('./client/types.gen.js').RequestOptions<D,ResponseStyle,boolean>,'method'> & {throwOnError:T;responseStyle:S;parseAs:P})=>HttpResult<D,E,T,S,P>>;\n" +
     sdk;
   sdk = specializeOperations(sdk);
+  sdk = "import { operationTarget, type OperationArgs } from '../../operation.js';\n" + sdk.replace(
+    "public static readonly __registry",
+    `/** Call a JSON operation supplied by the connected host. */
+    async call<T = unknown>(id: string, args: OperationArgs = {}): Promise<T> {
+      if (!id || id === "." || id === "..") throw new TypeError("Invalid operation ID");
+      const json = {responseStyle: "data", throwOnError: true, parseAs: "json"} as const;
+      const descriptor = await this.client.get({url: "/sdk/operations/" + encodeURIComponent(id), ...json,
+        requestValidator: undefined, responseValidator: undefined, responseTransformer: undefined});
+      const {verb, url} = operationTarget(descriptor, args);
+      return await this.client[verb]({url, query: {...args.query}, body: args.body,
+        headers: {"x-codeagent-operation-id": encodeURIComponent(id), ...(args.body === undefined ? {} : {"content-type": "application/json"})},
+        bodySerializer: JSON.stringify, ...json}) as T;
+    }
+    public static readonly __registry`,
+  );
   await writeFile(file, sdk);
 }
 

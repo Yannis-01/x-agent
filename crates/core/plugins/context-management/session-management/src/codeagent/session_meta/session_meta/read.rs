@@ -41,6 +41,12 @@ impl SessionMeta {
         let (values, checkpoint) = self
             .replay_records(session_id, values, checkpoint, from)
             .await?;
+        // 离线写入：未登记的会话没有代次可核对，只把行写回表，不在内存里驻留投影。
+        if let InstallMode::Detached = install {
+            return Ok(self
+                .persist_detached(session_id, values, checkpoint, rebuilt, from)
+                .await);
+        }
         // 只有拿到（或已经持有）当前代次许可时才安装：读路径在关闭/未登记会话上只读，
         // 既不驻留内存投影，也不把行写回表（归档删除之后不会被一次读复活）。
         // 读路径自行取得的许可要一直持有到安装 + 落表结束：提前释放会让关闭清理插到中间，
@@ -48,6 +54,8 @@ impl SessionMeta {
         let acquired = match install {
             InstallMode::Permit(_) => None,
             InstallMode::TryAcquire => self.inner.gate.try_permit(session_id),
+            // 已在上方返回。
+            InstallMode::Detached => None,
         };
         let may_install = match install {
             InstallMode::Permit(permit) => {
@@ -56,6 +64,7 @@ impl SessionMeta {
             InstallMode::TryAcquire => acquired.as_ref().is_some_and(|permit| {
                 self.inner.gate.generation(session_id) == Some(permit.generation())
             }),
+            InstallMode::Detached => false,
         };
         if !may_install {
             return Ok(Reconciled {
@@ -67,6 +76,24 @@ impl SessionMeta {
         }
         self.install_and_persist(session_id, &existing, values, checkpoint, rebuilt, from)
             .await
+    }
+
+    /// 离线写入的落表：把补 replay 得到的整份快照写成 projection-cache，不写内存投影。
+    async fn persist_detached(
+        &self,
+        session_id: &SessionId,
+        values: MetaSnapshot,
+        checkpoint: MetaCheckpoint,
+        rebuilt: bool,
+        from: Revision,
+    ) -> Reconciled {
+        let stale = self.persist_rows(session_id, &values, checkpoint).await;
+        Reconciled {
+            values,
+            checkpoint,
+            rebuilt: rebuilt || from == 1,
+            stale,
+        }
     }
 
     /// 取重建基线：命中内存投影则从它的水位之后补 replay；否则用行集或持久化水位做起点。

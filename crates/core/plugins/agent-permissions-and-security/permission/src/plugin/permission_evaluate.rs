@@ -3,11 +3,12 @@ use crate::contracts::permission::{ManageSessionPermissionMode, PermissionMode, 
 use crate::contracts::permission_rules::RuleManagement;
 use crate::contracts::services::permission::ListAvailablePermissionModesService;
 use crate::contracts::services::permission::events::{
-    PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated, event_timestamp,
+    PermissionModeChanged, PermissionModeChangedProperties, PermissionRulesUpdated,
+    WorkingDirectoriesUpdated, event_timestamp,
 };
 use crate::contracts::services::permission::{
-    CordisGetPermissionCheckRules, CordisGetPermissionMode, CordisGetPermissionRuleMatcher,
-    SessionPermissionModeService,
+    AdditionalDirectoriesService, CordisGetPermissionCheckRules, CordisGetPermissionMode,
+    CordisGetPermissionRuleMatcher, SessionPermissionModeService,
     extensions::{provide_mode, provide_policy},
 };
 use crate::contracts::services::permission_rules::{
@@ -20,8 +21,11 @@ use crate::permission_evaluate::session_mode_switch::{SessionModeQuerier, Sessio
 use crate::permission_evaluate::session_permission_adapters::{
     SessionMetaPermissionModeStore, SessionServiceDirectoryReader,
 };
+use crate::permission_evaluate::write_additional_directories::SettingsAdditionalDirectoryWriter;
 use crate::permission_evaluate::write_permission_settings::SettingsPermissionRuleWriter;
-use crate::permission_evaluate::{PermissionConfig, SessionPermissionMode};
+use crate::permission_evaluate::{
+    AdditionalDirectories, PermissionConfig, SessionAdditionalDirectories, SessionPermissionMode,
+};
 use crate::permission_modes::{
     AcceptEditsMode, AutoMode, BypassPermissionsMode, DefaultMode, DontAskMode, PlanMode,
 };
@@ -45,6 +49,7 @@ use cordis_plugin_sdk::{
     CallbackError, DispatchMode, EventRouting, InjectSpec, Listener, ListenerOptions, Plugin,
     PluginRunContext,
 };
+use core_contracts::SessionId;
 use model_access_contracts::LlmRuntimeService;
 use permission_contracts::{SessionPermissionModeQueryService, SessionPermissionModeSwitchService};
 use std::{convert::Infallible, sync::Arc};
@@ -103,6 +108,13 @@ impl Plugin for PermissionEvaluatePlugin {
             .service_snapshot::<SettingsWriter>()
             .ok()
             .map(|writer| (*writer).clone());
+        // 配置可读写时，额外工作目录可以持久化到用户级配置文件。
+        let directory_writer = match (provider.clone(), settings_writer.clone()) {
+            (Some(provider), Some(writer)) => Some(Arc::new(
+                SettingsAdditionalDirectoryWriter::new(provider, writer),
+            )),
+            _ => None,
+        };
         // 读写配置都可用时，提供规则增删查接口，供“始终允许”和外部管理使用。
         let rule_writer = match (provider.clone(), settings_writer) {
             (Some(provider), Some(writer)) => Some(Arc::new(SettingsPermissionRuleWriter::new(
@@ -119,6 +131,9 @@ impl Plugin for PermissionEvaluatePlugin {
                 ),
             ));
         }
+        // 会话级额外工作目录由权限插件自己保存；创建会话时带入的目录随 session/created 事件转交。
+        let session_directories = Arc::new(SessionAdditionalDirectories::default());
+        config.session_additional_directories = Some(Arc::clone(&session_directories));
         // 会话模块已挂载时，权限模式保存到会话元数据，工作目录向会话模块查询。
         if config.mode_store.is_none()
             && ctx.service_snapshot::<SessionMetaService>().is_ok()
@@ -319,14 +334,96 @@ impl Plugin for PermissionEvaluatePlugin {
             },
         ))
         .map_err(std::io::Error::other)?;
-        // 会话销毁后删除该会话的权限记录和会话级规则。
+        // 创建会话时带入的额外工作目录只对该会话生效；没有带入时继承父会话的会话级目录。
+        // 父会话优先取请求参数里的 parentId，取不到时向会话模块查询。
+        let created_directories = Arc::clone(&session_directories);
+        let directory_sessions = ctx
+            .get::<SessionService>()
+            .ok()
+            .map(|service| Arc::clone(service.trace(ctx.context().clone()).original()));
+        ctx.on::<SessionCreatedEvent>(Listener::observer(
+            move |_, payload: SessionCreatedPayload| {
+                let created_directories = created_directories.clone();
+                let directory_sessions = directory_sessions.clone();
+                async move {
+                    let session_id = payload.session_id.to_string();
+                    let directories: Vec<std::path::PathBuf> = payload
+                        .params
+                        .get("additionalDirectories")
+                        .and_then(serde_json::Value::as_array)
+                        .map(|items| {
+                            items
+                                .iter()
+                                .filter_map(|item| item.as_str())
+                                .map(std::path::PathBuf::from)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if !directories.is_empty() {
+                        created_directories.set(&session_id, directories);
+                        return Ok::<(), CallbackError>(());
+                    }
+                    let parent = match payload
+                        .params
+                        .get("parentId")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|parent| !parent.trim().is_empty())
+                        .map(str::to_owned)
+                    {
+                        Some(parent) => Some(parent),
+                        None => match &directory_sessions {
+                            Some(service) => service
+                                .api
+                                .get_session(&SessionId::from(session_id.clone()))
+                                .await
+                                .ok()
+                                .and_then(|session| {
+                                    session.info.parent_id.map(|id| id.to_string())
+                                }),
+                            None => None,
+                        },
+                    };
+                    if let Some(parent) = parent {
+                        created_directories.inherit(&session_id, &parent);
+                    } else {
+                        created_directories.set(&session_id, Vec::new());
+                    }
+                    Ok::<(), CallbackError>(())
+                }
+            },
+        ))
+        .map_err(std::io::Error::other)?;
+        // 额外工作目录的查询、添加和删除接口；目录变化后发布 working_directories.updated 事件。
+        let directories_context = ctx.context().clone();
+        ctx.provide(Arc::new(AdditionalDirectoriesService::new(Arc::new(
+            AdditionalDirectories::new(
+                Arc::clone(&session_directories),
+                config.settings_reader.clone(),
+                config.session_directory_reader.clone(),
+                directory_writer,
+            )
+            .with_notifications(Arc::new(move |payload| {
+                if let Ok(dispatch) = directories_context.dispatch::<WorkingDirectoriesUpdated>(
+                    EventRouting::Broadcast,
+                    payload,
+                    DispatchMode::Emit,
+                ) {
+                    let _ = dispatch.emit_contained(|_| {});
+                }
+            })),
+        ))))
+        .map_err(std::io::Error::other)?;
+        // 会话销毁后删除该会话的权限记录、会话级规则和会话级额外工作目录。
         let session_rules = rules.clone();
+        let closed_directories = Arc::clone(&session_directories);
         ctx.on::<SessionClosedEvent>(
             Listener::observer(move |_, payload: SessionClosedPayload| {
                 let session_records = session_records.clone();
                 let session_rules = session_rules.clone();
+                let closed_directories = closed_directories.clone();
                 async move {
                     let session_id = payload.session_id.to_string();
+                    closed_directories.remove_session(&session_id);
                     let _ = session_records
                         .remove_session_permission_modes(session_id.clone())
                         .await;

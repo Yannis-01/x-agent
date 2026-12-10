@@ -1,0 +1,286 @@
+//! `session-meta-cwd` 的 Cordis 适配器接线测试：真实运行时里发布 `SessionService` / `TranscriptService`，
+//! 挂载 [`SessionMetaCwdPlugin`]，经 `SessionMetaCwdService` 调用 `cd`，断言：
+//! - `inject` 声明的依赖被解析、`apply` 把服务发布到当前代次；
+//! - `cd` 完成后经 `ctx.emit` 发布 `session/cwd_change`；
+//! - 缺少依赖时插件不激活。
+
+#[path = "../support/session_meta_cwd.rs"]
+mod doubles;
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use codeagent_plugin_session_management::ContextServiceSnapshot;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use context_management_contracts::session::service::SessionMetaCwdService;
+use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::session_meta::MetaCreatePayload;
+use context_management_contracts::session::session_meta::MetaValue;
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use cordis_plugin_sdk::{
+    InjectSpec, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
+    sdk::FunctionPlugin,
+};
+use core_contracts::SessionId;
+use tokio::runtime::Handle;
+use tokio::time::timeout;
+
+use doubles::{
+    CwdFakeMeta, CwdFakeSession, CwdFakeTranscript, FakeMetaServicePlugin,
+    FakeSessionServicePlugin, FakeTranscriptServicePlugin,
+};
+
+/// 一个测试用真实目录。
+fn directory(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let path = root.join(name);
+    std::fs::create_dir_all(&path).unwrap();
+    path
+}
+
+/// 挂一个订阅 `session/cwd_change` 的插件，把载荷收进共享列表。
+async fn record_changes(
+    runtime: &Runtime,
+    payloads: Arc<Mutex<Vec<SessionCwdChangePayload>>>,
+) -> cordis_plugin_sdk::FiberHandle {
+    runtime
+        .context()
+        .plugin(
+            FunctionPlugin::new(
+                "test.session-cwd-changes",
+                |ctx: PluginRunContext,
+                 payloads: Arc<Arc<Mutex<Vec<SessionCwdChangePayload>>>>|
+                 async move {
+                    ctx.on(
+                        Listener::<SessionCwdChangeEvent>::observer(
+                            move |_ctx, payload: SessionCwdChangePayload| {
+                                let payloads = Arc::clone(&payloads);
+                                async move {
+                                    payloads.lock().unwrap().push(payload);
+                                    Ok(())
+                                }
+                            },
+                        )
+                        .options(ListenerOptions::global()),
+                    )
+                    .map_err(std::io::Error::other)?;
+                    Ok::<_, std::io::Error>(())
+                },
+            )
+            .inject(InjectSpec::none()),
+            Arc::clone(&payloads),
+        )
+        .await
+        .unwrap()
+}
+
+/// 等到收到至少一条目录变更事件；超时返回已收到的内容。
+async fn changes_within(
+    payloads: &Arc<Mutex<Vec<SessionCwdChangePayload>>>,
+    expected: usize,
+) -> Vec<SessionCwdChangePayload> {
+    let _ = timeout(Duration::from_secs(5), async {
+        while payloads.lock().unwrap().len() < expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    payloads.lock().unwrap().clone()
+}
+
+/// 等到会话元数据替身记录到至少 `expected` 条写入；超时返回已记录的内容。
+async fn meta_writes_within(meta: &CwdFakeMeta, expected: usize) -> Vec<doubles::CwdMetaWrite> {
+    let _ = timeout(Duration::from_secs(5), async {
+        while meta.writes().len() < expected {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await;
+    meta.writes()
+}
+
+#[tokio::test]
+async fn cd_through_the_published_service_emits_a_directory_change_event() {
+    let root = tempfile::tempdir().unwrap();
+    let from = directory(root.path(), "from");
+    let to = directory(root.path(), "to");
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let session = Arc::new(CwdFakeSession::new());
+    let session_id = SessionId::from("session-cwd-plugin");
+    session.register(&session_id, from.clone());
+    let transcript = Arc::new(CwdFakeTranscript::new());
+    let meta = Arc::new(CwdFakeMeta::new());
+    let payloads: Arc<Mutex<Vec<SessionCwdChangePayload>>> = Default::default();
+    let mut fibers = Vec::new();
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeSessionServicePlugin, Arc::clone(&session)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(FakeTranscriptServicePlugin, Arc::clone(&transcript)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(record_changes(&runtime, Arc::clone(&payloads)).await);
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
+    let change = service
+        .api
+        .set_cwd(&session_id, to.clone(), true)
+        .await
+        .unwrap();
+
+    assert_eq!(change.previous_directory, from);
+    assert_eq!(change.directory, to);
+    assert!(change.trusted);
+    assert_eq!(session.cwd_of(&session_id), Some(to.clone()));
+    assert_eq!(
+        transcript.relocations(),
+        vec![(session_id.clone(), to.clone())]
+    );
+    let writes = meta_writes_within(&meta, 1).await;
+    assert_eq!(writes.len(), 1, "cd 成功后应写入一条工作目录记录");
+    assert_eq!(writes[0].0, "session-meta-cwd");
+    assert_eq!(writes[0].1, "cwd");
+    assert_eq!(
+        writes[0].2,
+        MetaValue::String(to.to_string_lossy().into_owned())
+    );
+    let changes = changes_within(&payloads, 1).await;
+    assert_eq!(changes.len(), 1, "cd 完成后应发布一次 session/cwd_change");
+    assert_eq!(changes[0].session_id, session_id);
+    assert_eq!(changes[0].directory, to);
+    assert_eq!(
+        changes[0].previous_directory, change.previous_directory,
+        "事件应带上变更前的工作目录"
+    );
+    assert!(changes[0].trusted);
+
+    for fiber in fibers {
+        let _ = fiber.dispose().await;
+    }
+}
+
+/// `inject` 声明的是必选依赖：依赖缺席时插件挂着不激活，依赖稍后出现才发布服务。
+#[tokio::test]
+async fn the_plugin_waits_for_the_required_services() {
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let pending = ctx
+        .spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+        .await
+        .unwrap();
+
+    assert!(
+        ctx.service_snapshot::<SessionMetaCwdService>().is_err(),
+        "依赖缺席时不应发布工作区服务"
+    );
+
+    let session = Arc::new(CwdFakeSession::new());
+    let transcript = Arc::new(CwdFakeTranscript::new());
+    let meta = Arc::new(CwdFakeMeta::new());
+    let mut fibers = vec![pending];
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeSessionServicePlugin, Arc::clone(&session)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(FakeTranscriptServicePlugin, Arc::clone(&transcript)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+
+    assert!(
+        ctx.service_snapshot::<SessionMetaCwdService>().is_err(),
+        "会话元数据服务缺席时插件仍不激活"
+    );
+
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    assert!(
+        ctx.service_snapshot::<SessionMetaCwdService>().is_ok(),
+        "依赖就位后应发布工作区服务"
+    );
+
+    for fiber in fibers {
+        let _ = fiber.dispose().await;
+    }
+}
+
+/// 插件订阅 `session-meta/create`：收到创建钩子后把会话当前的工作目录写入 session-meta。
+#[tokio::test]
+async fn session_meta_create_records_the_current_directory() {
+    let root = tempfile::tempdir().unwrap();
+    let created = directory(root.path(), "created");
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let session = Arc::new(CwdFakeSession::new());
+    let session_id = SessionId::from("session-cwd-create");
+    session.register(&session_id, created.clone());
+    let transcript = Arc::new(CwdFakeTranscript::new());
+    let meta = Arc::new(CwdFakeMeta::new());
+    let mut fibers = Vec::new();
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeSessionServicePlugin, Arc::clone(&session)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(FakeTranscriptServicePlugin, Arc::clone(&transcript)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    ctx.emit::<SessionMetaCreateEvent>(MetaCreatePayload {
+        session_id: session_id.clone(),
+        params: Default::default(),
+    })
+    .unwrap();
+    let writes = meta_writes_within(&meta, 1).await;
+
+    assert_eq!(writes.len(), 1, "创建钩子应写入一条工作目录记录");
+    assert_eq!(writes[0].0, "session-meta-cwd");
+    assert_eq!(writes[0].1, "cwd");
+    assert_eq!(
+        writes[0].2,
+        MetaValue::String(created.to_string_lossy().into_owned()),
+        "写入的是会话当前的工作目录"
+    );
+
+    for fiber in fibers {
+        let _ = fiber.dispose().await;
+    }
+}

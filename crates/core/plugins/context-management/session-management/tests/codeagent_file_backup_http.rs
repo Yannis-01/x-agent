@@ -225,6 +225,7 @@ async fn mount(with_http: bool) -> Mounted {
                 FileBackupPlugin,
                 FileBackupConfig {
                     db_path: Some(dir.path().join("history.db")),
+                    backup_root: None,
                 },
             )
             .unwrap(),
@@ -549,8 +550,8 @@ async fn post_tool_use_event_reaches_file_history_and_endpoints() {
     )
     .await;
     assert_eq!(status, 200, "{body}");
-    assert_eq!(body[0]["stats"]["filesChanged"], 1, "{body}");
-    assert_eq!(body[0]["files"][0]["linesAdded"], 1, "{body}");
+    assert_eq!(body[0]["stats"]["filesChanged"], 1.0_f64, "{body}");
+    assert_eq!(body[0]["files"][0]["linesAdded"], 1.0_f64, "{body}");
     assert_eq!(
         body[0]["files"][0]["hunks"][0]["lines"],
         serde_json::json!([" alpha", "-beta", "+gamma"]),

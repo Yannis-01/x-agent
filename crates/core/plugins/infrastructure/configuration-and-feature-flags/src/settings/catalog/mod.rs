@@ -1,7 +1,6 @@
 //! Immutable field catalog snapshots are shared while layer views are built.
 mod changes;
 mod document;
-mod migration;
 mod projection;
 mod protection;
 mod schema;
@@ -13,18 +12,40 @@ pub use schema::SchemaKind;
 use super::validation::validate_registration;
 
 use configuration_and_feature_flags_contracts::settings::{
-    ConfigSource, Document, FieldSpec, FieldType, Registration, SettingsError,
+    ConfigSource, Document, FieldSpec, FieldType, Registration, SettingsError, SettingsMutation,
+    StorageFamily, WritableSource,
 };
-use document::{below, check_path, child, get, put};
+use document::{below, check_path, child, get, put, top_segment};
 use std::collections::{BTreeMap, BTreeSet};
+
+pub const BUILTIN_OWNER: &str = "__builtin_cac_json__";
 
 #[derive(Clone, Debug)]
 struct Entry {
     owner: String,
     path: String,
     storage: String,
+    family: StorageFamily,
+    readable: Option<Vec<ConfigSource>>,
+    shared: bool,
     field: FieldSpec,
     private: bool,
+}
+
+impl Entry {
+    fn allows_read(&self, source: ConfigSource) -> bool {
+        if self.family == StorageFamily::CacJson
+            && matches!(
+                source,
+                ConfigSource::UserLocal | ConfigSource::Additional | ConfigSource::Flag
+            )
+        {
+            return false;
+        }
+        self.readable
+            .as_ref()
+            .is_none_or(|sources| source == ConfigSource::Plugin || sources.contains(&source))
+    }
 }
 
 #[derive(Clone, Default, Debug)]
@@ -33,7 +54,73 @@ pub struct FieldCatalog {
     registrations: BTreeMap<String, Registration>,
 }
 
+fn builtin_cac_json_fields() -> Vec<FieldSpec> {
+    let user_only = [WritableSource::User];
+    let obs_sources = [
+        WritableSource::User,
+        WritableSource::Project,
+        WritableSource::Local,
+    ];
+    vec![
+        FieldSpec::object("projects")
+            .open()
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::string("theme")
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::boolean("verbose")
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::string("editorMode")
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::new("showCacheStats", FieldType::Any)
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::boolean("showExpandedTodos")
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::boolean("copyFullResponse")
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::boolean("autoUpdates")
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::boolean("fileCheckpointingEnabled")
+            .in_cac_json()
+            .only_in(user_only)
+            .shared(),
+        FieldSpec::object("obs")
+            .open()
+            .in_cac_json()
+            .only_in(obs_sources)
+            .shared()
+            .properties([
+                FieldSpec::string("host"),
+                FieldSpec::integer("port").range(1.0, 65535.0),
+                FieldSpec::string("displayUrl"),
+            ]),
+    ]
+}
+
 impl FieldCatalog {
+    pub fn with_builtins() -> Self {
+        let mut catalog = Self::default();
+        catalog
+            .register(Registration::new(BUILTIN_OWNER, builtin_cac_json_fields()))
+            .expect("built-in .cac.json fields must be valid");
+        catalog
+    }
+
     pub fn register(&mut self, registration: Registration) -> Result<bool, SettingsError> {
         if registration.owner.is_empty() || registration.fields.is_empty() {
             return Err(SettingsError::InvalidRequest(
@@ -41,11 +128,6 @@ impl FieldCatalog {
             ));
         }
         if let Some(old) = self.registrations.get(&registration.owner) {
-            let compat = |r: &Registration| {
-                r.compat
-                    .as_ref()
-                    .map(|v| (v.path_pairs.clone(), v.rule_id.clone()))
-            };
             let same_validator = match (&old.validator, &registration.validator) {
                 (
                     configuration_and_feature_flags_contracts::settings::FieldValidator::Plugin {
@@ -60,8 +142,6 @@ impl FieldCatalog {
                 (a, b) => std::mem::discriminant(a) == std::mem::discriminant(b),
             };
             if old.fields == registration.fields
-                && compat(old) == compat(&registration)
-                && old.legacy_kinds == registration.legacy_kinds
                 && old.public_projection.as_ref().map(|v| &v.0)
                     == registration.public_projection.as_ref().map(|v| &v.0)
                 && same_validator
@@ -75,8 +155,40 @@ impl FieldCatalog {
             ));
         }
         let mut candidate = self.clone();
+        if registration.owner != BUILTIN_OWNER {
+            let claimed: BTreeSet<&str> = registration
+                .fields
+                .iter()
+                .filter(|f| f.storage_family == StorageFamily::CacJson && !f.path.contains('.'))
+                .flat_map(|f| {
+                    std::iter::once(top_segment(&f.path))
+                        .chain(f.stored_at.as_deref().map(top_segment))
+                })
+                .collect();
+            let has_exact_builtin_top =
+                candidate.registrations.get(BUILTIN_OWNER).is_some_and(|r| {
+                    r.fields
+                        .iter()
+                        .any(|f| claimed.contains(top_segment(&f.path)))
+                });
+            if has_exact_builtin_top {
+                candidate.entries.retain(|_, e| {
+                    !(e.owner == BUILTIN_OWNER
+                        && (claimed.contains(top_segment(&e.path))
+                            || claimed.contains(top_segment(&e.storage))))
+                });
+                if let Some(builtin) = candidate.registrations.get_mut(BUILTIN_OWNER) {
+                    builtin
+                        .fields
+                        .retain(|f| !claimed.contains(top_segment(&f.path)));
+                    if builtin.fields.is_empty() {
+                        candidate.registrations.remove(BUILTIN_OWNER);
+                    }
+                }
+            }
+        }
         for field in &registration.fields {
-            candidate.insert_field(&registration.owner, field, "", "", false)?;
+            candidate.insert_field(&registration.owner, field, "", "", None, None, false, false)?;
         }
         let private_paths: BTreeSet<_> = candidate
             .entries
@@ -101,12 +213,16 @@ impl FieldCatalog {
         Ok(true)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_field(
         &mut self,
         owner: &str,
         field: &FieldSpec,
         parent: &str,
         storage_parent: &str,
+        parent_family: Option<StorageFamily>,
+        parent_readable: Option<&[ConfigSource]>,
+        parent_shared: bool,
         private: bool,
     ) -> Result<(), SettingsError> {
         check_path(&field.path)?;
@@ -116,6 +232,41 @@ impl FieldCatalog {
             .clone()
             .unwrap_or_else(|| child(storage_parent, &field.path));
         check_path(&storage)?;
+        let family = match parent_family {
+            Some(pf) => {
+                if field.storage_family != StorageFamily::Settings && field.storage_family != pf {
+                    return Err(SettingsError::InvalidRequest(format!(
+                        "{path} cannot use a different storage family than its parent"
+                    )));
+                }
+                pf
+            }
+            None => field.storage_family,
+        };
+        if family == StorageFamily::CacJson
+            && field
+                .writable
+                .as_ref()
+                .is_some_and(|w| w.contains(&WritableSource::UserLocal))
+        {
+            return Err(SettingsError::InvalidTarget(format!(
+                "{path} in .cac.json cannot declare UserLocal as writable"
+            )));
+        }
+        let readable = match (&field.readable, parent_readable) {
+            (Some(fr), Some(pr)) => {
+                if fr.iter().any(|s| !pr.contains(s)) {
+                    return Err(SettingsError::InvalidRequest(format!(
+                        "{path} cannot widen its parent readable sources"
+                    )));
+                }
+                Some(fr.clone())
+            }
+            (Some(fr), None) => Some(fr.clone()),
+            (None, Some(pr)) => Some(pr.to_vec()),
+            (None, None) => None,
+        };
+        let shared = parent_shared || field.shared;
         if (!field.properties.is_empty() || field.open) && field.kind != FieldType::Object {
             return Err(SettingsError::InvalidRequest(format!(
                 "{path} must declare an object"
@@ -136,8 +287,14 @@ impl FieldCatalog {
                 owner: owner.into(),
                 path: path.clone(),
                 storage: storage.clone(),
+                family,
+                readable: readable.clone(),
+                shared,
                 field: {
                     let mut spec = field.clone();
+                    spec.storage_family = family;
+                    spec.readable = readable.clone();
+                    spec.shared = shared;
                     if spec.kind == FieldType::Any {
                         spec.shape.get_or_insert_with(Default::default);
                     }
@@ -147,14 +304,37 @@ impl FieldCatalog {
             },
         );
         for sub in &field.properties {
-            self.insert_field(owner, sub, &path, &storage, private)?;
+            self.insert_field(
+                owner,
+                sub,
+                &path,
+                &storage,
+                Some(family),
+                readable.as_deref(),
+                shared,
+                private,
+            )?;
         }
         Ok(())
     }
 
     fn check_collisions(&self) -> Result<(), SettingsError> {
         let mut disk: BTreeMap<&str, &Entry> = BTreeMap::new();
+        let mut top_logical_family: BTreeMap<&str, (&Entry, StorageFamily)> = BTreeMap::new();
+        let mut top_storage_family: BTreeMap<&str, (&Entry, StorageFamily)> = BTreeMap::new();
         for entry in self.entries.values() {
+            if let Some((other, family)) =
+                top_logical_family.insert(top_segment(&entry.path), (entry, entry.family))
+                && family != entry.family
+            {
+                return Err(conflict(&entry.path, &entry.owner, &other.owner));
+            }
+            if let Some((other, family)) =
+                top_storage_family.insert(top_segment(&entry.storage), (entry, entry.family))
+                && family != entry.family
+            {
+                return Err(conflict(&entry.storage, &entry.owner, &other.owner));
+            }
             for (path, other) in &self.entries {
                 if below(&entry.path, path)
                     && (other.owner != entry.owner || other.field.kind != FieldType::Object)
@@ -164,60 +344,6 @@ impl FieldCatalog {
             }
             if let Some(other) = disk.insert(&entry.storage, entry) {
                 return Err(conflict(&entry.storage, &entry.owner, &other.owner));
-            }
-        }
-        for r in self.registrations.values() {
-            if let Some(c) = &r.compat {
-                let mut seen = BTreeSet::new();
-                for (from, to) in &c.path_pairs {
-                    check_path(from)?;
-                    check_path(to)?;
-                    let dest = self
-                        .entries
-                        .values()
-                        .find(|e| e.storage == *to && e.owner == r.owner)
-                        .ok_or_else(|| {
-                            SettingsError::InvalidRequest(format!(
-                                "Undeclared migration destination {to}"
-                            ))
-                        })?;
-                    if from == to || !seen.insert(from) {
-                        return Err(SettingsError::InvalidRequest(format!(
-                            "Ambiguous old path {from}"
-                        )));
-                    }
-                    if let Some(other) = disk.get(from.as_str()) {
-                        if other.owner != r.owner
-                            || !r
-                                .legacy_kinds
-                                .get(from)
-                                .is_some_and(|kind| !kind.overlaps(other.field.kind))
-                        {
-                            return Err(conflict(from, &r.owner, &other.owner));
-                        }
-                    } else {
-                        disk.insert(from, dest);
-                    }
-                }
-            }
-        }
-        for r in self.registrations.values() {
-            if let Some(rule) = &r.compat {
-                if r.legacy_kinds
-                    .keys()
-                    .any(|p| !rule.path_pairs.iter().any(|(old, _)| p == old))
-                {
-                    return Err(SettingsError::InvalidRequest(
-                        "Undeclared legacy type discriminator".into(),
-                    ));
-                }
-                for (old, _) in &rule.path_pairs {
-                    if disk.keys().any(|p| below(p, old)) {
-                        return Err(SettingsError::InvalidRequest(format!(
-                            "Historical path {old} overlaps a registered storage subtree"
-                        )));
-                    }
-                }
             }
         }
         for (&path, entry) in &disk {
@@ -238,6 +364,78 @@ impl FieldCatalog {
             }
         }
         Ok(())
+    }
+
+    pub fn family_of_top_key(&self, key: &str) -> Option<StorageFamily> {
+        self.entries
+            .values()
+            .find(|e| e.path == key || below(&e.path, key))
+            .map(|e| e.family)
+    }
+
+    pub fn partition_mutation(
+        &self,
+        mutation: &SettingsMutation,
+    ) -> Result<(Option<SettingsMutation>, Option<SettingsMutation>), SettingsError> {
+        match mutation {
+            SettingsMutation::Patch(patch) => {
+                let mut settings_patch = Document::new();
+                let mut cac_patch = Document::new();
+                for (key, value) in patch {
+                    if key.contains('.') || key.is_empty() {
+                        return Err(SettingsError::InvalidRequest(
+                            "Use nested objects for patch paths".into(),
+                        ));
+                    }
+                    match self.family_of_top_key(key) {
+                        Some(StorageFamily::CacJson) => {
+                            cac_patch.insert(key.clone(), value.clone());
+                        }
+                        Some(StorageFamily::Settings) | None => {
+                            settings_patch.insert(key.clone(), value.clone());
+                        }
+                    }
+                }
+                Ok((
+                    (!settings_patch.is_empty()).then_some(SettingsMutation::Patch(settings_patch)),
+                    (!cac_patch.is_empty()).then_some(SettingsMutation::Patch(cac_patch)),
+                ))
+            }
+            SettingsMutation::Edits(edits) => {
+                let mut settings_edits = Vec::new();
+                let mut cac_edits = Vec::new();
+                for edit in edits {
+                    let top = match edit {
+                        configuration_and_feature_flags_contracts::settings::SettingsEdit::Set { path, .. }
+                        | configuration_and_feature_flags_contracts::settings::SettingsEdit::Remove { path } => {
+                            check_path(path)?;
+                            top_segment(path)
+                        }
+                        configuration_and_feature_flags_contracts::settings::SettingsEdit::SetPath { segments, .. }
+                        | configuration_and_feature_flags_contracts::settings::SettingsEdit::RemovePath { segments } => {
+                            if segments.is_empty()
+                                || segments
+                                    .iter()
+                                    .any(|s| s.is_empty() || s.chars().any(char::is_control))
+                            {
+                                return Err(SettingsError::InvalidRequest(
+                                    "Invalid settings path segments".into(),
+                                ));
+                            }
+                            segments[0].as_str()
+                        }
+                    };
+                    match self.family_of_top_key(top) {
+                        Some(StorageFamily::CacJson) => cac_edits.push(edit.clone()),
+                        Some(StorageFamily::Settings) | None => settings_edits.push(edit.clone()),
+                    }
+                }
+                Ok((
+                    (!settings_edits.is_empty()).then_some(SettingsMutation::Edits(settings_edits)),
+                    (!cac_edits.is_empty()).then_some(SettingsMutation::Edits(cac_edits)),
+                ))
+            }
+        }
     }
 
     pub fn owner_of(&self, path: &str) -> Option<&str> {

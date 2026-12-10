@@ -9,8 +9,29 @@ fn request() -> HeadlessRequest {
         system_prompt: Some("Custom system prompt.".into()),
         allowed_tools: Some(vec!["Read".into()]),
         disallowed_tools: vec!["Bash".into()],
+        additional_directories: Vec::new(),
         replay_user_messages: false,
     }
+}
+
+/// SDV for the directories of a print request.
+/// # Brief
+/// The additional directories are forwarded with the session creation parameters under the key the
+/// HTTP request body uses; the key is absent when no directory is given.
+#[test]
+fn headless_forwards_additional_directories_with_the_session_parameters() {
+    let session = session_params(&HeadlessRequest {
+        additional_directories: vec![std::path::PathBuf::from("/tmp/extra")],
+        ..request()
+    });
+    assert_eq!(
+        session.params.get("additionalDirectories"),
+        Some(&serde_json::json!([std::path::Path::new("/tmp/extra")]))
+    );
+    assert_eq!(
+        session.params.get("permissionMode"),
+        Some(&serde_json::json!("plan"))
+    );
 }
 
 #[test]
@@ -38,11 +59,14 @@ fn headless_options_use_session_and_run_fields() {
     assert!(options.extras.is_empty());
 }
 
-/// 一次性的 CLI 运行按非交互式声明，随运行请求交给运行时。
+/// 运行请求不再携带启动方式：一次性的 -p/--print 运行由宿主判为非交互式启动，
+/// TUI、SDK、serve 等其余启动方式都是交互式。
 #[test]
-fn headless_submission_is_declared_non_interactive() {
+fn only_a_headless_run_launches_the_process_as_non_interactive() {
+    assert_eq!(launch_mode(true), LaunchMode::NonInteractiveCli);
+    assert_eq!(launch_mode(false), LaunchMode::Interactive);
+
     let submission = submission(&request(), "session".into());
-    assert_eq!(submission.interactive, Some(false));
     assert_eq!(submission.session_id.as_str(), "session");
     assert_eq!(submission.prompt.text, "hello");
 }

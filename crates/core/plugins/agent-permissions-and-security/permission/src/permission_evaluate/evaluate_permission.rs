@@ -161,10 +161,26 @@ impl EvaluatePermission {
                 .read_permission_settings(session.session_paths.working_directory.as_deref())
                 .await;
             if let Ok(settings) = settings {
-                directories.extend(settings.additional_directories);
+                // 对该会话移除的配置目录不再计入。
+                if let Some(sessions) = &self.config.session_additional_directories {
+                    directories.extend(
+                        settings
+                            .additional_directories
+                            .into_iter()
+                            .filter(|directory| {
+                                !sessions.is_excluded(&session.session_id, directory)
+                            }),
+                    );
+                } else {
+                    directories.extend(settings.additional_directories);
+                }
             }
         }
         directories.extend(self.config.additional_directories.iter().cloned());
+        // 只对当前会话生效的目录由权限插件自己保存，会话结束后清除。
+        if let Some(sessions) = &self.config.session_additional_directories {
+            directories.extend(sessions.get(&session.session_id));
+        }
         WorkingDirectories::new(directories)
     }
 }

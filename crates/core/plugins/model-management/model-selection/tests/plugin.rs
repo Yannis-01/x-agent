@@ -38,7 +38,7 @@ impl ModelSelectionCatalog for TestCatalog {
         Some(
             self.alternatives
                 .iter()
-                .find(|model| Some(model.provider_id.as_str()) == preferred_provider)
+                .find(|model| model.provider_id.as_deref() == preferred_provider)
                 .unwrap_or(&self.default)
                 .clone(),
         )
@@ -58,7 +58,7 @@ impl ModelSelectionCatalog for TestCatalog {
 
 fn model_ref(provider_id: &str, model_id: &str) -> ModelRef {
     ModelRef {
-        provider_id: provider_id.into(),
+        provider_id: Some(provider_id.into()),
         model_id: model_id.into(),
     }
 }
@@ -90,7 +90,15 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
                         default: default.clone(),
                         alternatives: vec![alternative.clone()],
                     }),
-                ),
+                )
+                .with_model_resolver({
+                    let alternative = alternative.clone();
+                    Arc::new(move |scope, model| {
+                        assert_eq!(scope.unwrap().owner_id, "local-user");
+                        assert!(model.provider_id.is_none());
+                        (model.model_id == alternative.model_id).then(|| alternative.clone())
+                    })
+                }),
             )
             .unwrap(),
         )
@@ -112,8 +120,12 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         ),
         Err(ModelSelectionError::SessionNotFound)
     );
+    let model_id_only = ModelRef {
+        provider_id: None,
+        model_id: alternative.model_id.clone(),
+    };
     selector
-        .select_for_session("switched", OWNER, &alternative)
+        .select_for_session("switched", OWNER, &model_id_only)
         .unwrap();
     selector
         .select_for_session("switched", OWNER, &alternative)
@@ -165,7 +177,7 @@ async fn manual_choice_and_personal_default_keep_separate_lifetimes() {
         Some(2)
     );
     assert_eq!(selector.default_preference(OWNER).unwrap(), None);
-    selector.set_default(OWNER, Some(&alternative)).unwrap();
+    selector.set_default(OWNER, Some(&model_id_only)).unwrap();
     assert_eq!(
         selector
             .default_preference(TurnAdmissionScope::Launcher)

@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 #[tokio::test]
 async fn catalog_dispatch_can_use_old_bindings_but_never_substitutes_an_explicit_model() {
     let model = ModelRef {
-        provider_id: "fixture".into(),
+        provider_id: Some("fixture".into()),
         model_id: "model".into(),
     };
     let provider =
@@ -21,7 +21,7 @@ async fn catalog_dispatch_can_use_old_bindings_but_never_substitutes_an_explicit
             CatalogConfig {
                 default: model.clone(),
                 providers: vec![ProviderRegistration {
-                    id: model.provider_id.clone(),
+                    id: model.provider_id.clone().unwrap(),
                     name: "Fixture".into(),
                     models: BTreeMap::from([(model.model_id.clone(), provider)]),
                 }],

@@ -1,0 +1,26 @@
+//! 超限错误识别：判断续推询问携带的错误是否为上下文超限。
+
+use agent_runtime_contracts::execution_and_scheduling::{LoopError, LoopErrorReason};
+
+/// 续推询问携带的错误是否为上下文超限。
+///
+/// 模型请求因超限失败时，agent-runtime 已把它映射为 `LoopErrorReason::ContextLimitExceeded`
+/// （`llm_request_invoke.rs` 的 `finish_error`），这里只判断这一种错误原因。
+pub(crate) fn is_context_limit_error(error: Option<&LoopError>) -> bool {
+    match error {
+        Some(error) => matches!(error.reason, LoopErrorReason::ContextLimitExceeded),
+        None => false,
+    }
+}
+
+// TODO(compact-reactive): 媒体超限分支未实现。设计要求识别媒体超限错误并在调用模型前剥离图片，
+// 受保护尾部仍有图片时返回 `media_unstrippable`。本仓的运行时错误只带 `LoopErrorReason` 与
+// 公开错误码，媒体超限没有独立的错误原因，依赖 agent-runtime 与契约仓补充错误细分后实现。
+
+// TODO(compact-reactive): 请求来源守卫未实现。设计要求压缩自身的请求不再触发响应式压缩
+// （来源为 `compact` 时跳过）。本仓压缩引擎的摘要生成不经过 agent-runtime 的轮次循环，不会
+// 发布续推询问，因此没有需要判定的输入；若日后压缩请求也进入续推询问，需在入参里带上来源。
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/compact_reactive/detect.rs"]
+mod tests;

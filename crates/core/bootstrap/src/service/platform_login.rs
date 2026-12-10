@@ -3,17 +3,75 @@
 use super::LocalService;
 pub(crate) use super::hot_profile::resolve_platform_login_policy;
 use codeagent_plugin_identity_and_credentials::{
-    Activation, Factory, LoginProviderLease, LoginProviderPluginConfig, LoginProviderService,
+    Factory, LoginProviderLease, LoginProviderPluginConfig, LoginProviderService,
     PlatformLoginCommandBinding, PlatformLoginControl, PlatformLoginPlugin,
     PlatformLoginPluginConfig,
 };
+use codeagent_plugin_plugin_framework::BuiltinPluginHost;
 use configuration_and_feature_flags_contracts::config::{PlatformLoginMode, PlatformLoginProfile};
-use cordis_rs::{Context, FiberState, sdk::ServiceSlot};
+use cordis_rs::{Context, FiberState, PreparedPlugin};
 use identity_and_credentials_contracts::{
     platform_login::{LoginError, LoginScope},
     services::{LoginProvider, PlatformLoginService},
 };
-use std::{fs::File, future::Future, io, path::Path, sync::Arc, time::Duration};
+use std::{
+    fs::File,
+    future::Future,
+    io,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+const FACADE_ID: &str = "platform-login";
+const PROVIDER_PREFIX: &str = "platform-login-provider-";
+
+/// Owns an entry's cleanup even if startup or replacement is cancelled while
+/// Loader is still completing the submitted create operation.
+struct LoginEntry {
+    id: Option<String>,
+    loader: BuiltinPluginHost,
+    executor: tokio::runtime::Handle,
+}
+
+impl LoginEntry {
+    fn new(loader: BuiltinPluginHost, id: String) -> Self {
+        Self {
+            id: Some(id),
+            loader,
+            executor: tokio::runtime::Handle::current(),
+        }
+    }
+
+    fn request_retire(&self) {
+        if let Some(fiber) = self.loader.fiber(self.id.as_ref().unwrap()) {
+            fiber.request_retire();
+        }
+    }
+
+    async fn close(mut self) -> io::Result<()> {
+        let id = self.id.as_ref().unwrap();
+        let result = self.loader.retire(id).await;
+        if result.is_ok() {
+            self.id.take();
+        }
+        result
+    }
+}
+
+impl Drop for LoginEntry {
+    fn drop(&mut self) {
+        let Some(id) = self.id.take() else {
+            return;
+        };
+        let loader = self.loader.clone();
+        self.executor.spawn(async move {
+            if loader.remove(&id).await.is_err() {
+                tracing::warn!("platform login Loader entry cleanup incomplete");
+            }
+        });
+    }
+}
 
 pub use codeagent_plugin_identity_and_credentials::PlatformLoginExtension;
 
@@ -59,9 +117,13 @@ pub async fn run(
 }
 
 pub(crate) struct PlatformLoginMount {
-    activation: Option<Activation>,
+    activation: Option<LoginEntry>,
+    provider: Option<LoginEntry>,
+    retiring: Vec<tokio::task::JoinHandle<io::Result<()>>>,
+    loader: BuiltinPluginHost,
+    root: Context,
+    selected: Arc<Mutex<Option<Context>>>,
     service: Arc<PlatformLoginService>,
-    slot: ServiceSlot<LoginProviderService>,
     control: PlatformLoginControl,
     _lookup: Arc<LoginProviderLease>,
     policy: PlatformLoginProfile,
@@ -85,27 +147,52 @@ impl PlatformLoginMount {
             .issued_generation
             .checked_add(1)
             .ok_or_else(|| io::Error::other("platform login provider generation exhausted"))?;
+        let realm = self.root.new_realm::<LoginProviderService>();
+        let view = self
+            .root
+            .with_realm::<LoginProviderService>(realm)
+            .map_err(io::Error::other)?;
         let config = LoginProviderPluginConfig::new(
             provider,
             self.policy.expected_provider_id.clone(),
             self.issued_generation,
             self.probe_timeout,
-        );
+        )
+        .with_service_realm(realm);
         let prepared = Factory
             .prepare_login_provider(config)
             .map_err(|error| self.diagnostic("provider contract rejected", &error))?;
-        let revision = self.slot.status().revision();
+        let candidate = LoginEntry::new(
+            self.loader.clone(),
+            format!("{PROVIDER_PREFIX}{}", self.issued_generation),
+        );
+        let fiber = self
+            .loader
+            .install(candidate.id.as_ref().unwrap(), prepared)
+            .await
+            .map_err(|error| self.diagnostic("provider activation or readiness failed", &error))?;
+        if fiber.state().state != FiberState::Active {
+            return Err(self.diagnostic(
+                "provider did not activate",
+                &LoginError::ProviderUnavailable,
+            ));
+        }
+        drop(
+            view.lease_visible::<LoginProviderService>()
+                .map_err(io::Error::other)?,
+        );
         self.control
             .change_provider(self.active_generation, async {
-                self.slot
-                    .replace(revision, prepared)
-                    .await
-                    .map(|_| ())
-                    .map_err(|error| {
-                        self.diagnostic("provider activation or readiness failed", &error)
-                    })
+                *self.selected.lock().unwrap() = Some(view);
+                if let Some(previous) = &self.provider {
+                    previous.request_retire();
+                }
+                Ok(())
             })
             .await?;
+        if let Some(previous) = self.provider.replace(candidate) {
+            self.retiring.push(tokio::spawn(previous.close()));
+        }
         self.active_generation = Some(self.issued_generation);
         Ok(())
     }
@@ -122,15 +209,18 @@ impl PlatformLoginMount {
 
     async fn disable(&mut self) -> io::Result<()> {
         if let Some(generation) = self.active_generation {
-            let revision = self.slot.status().revision();
             self.control
                 .change_provider(Some(generation), async {
-                    self.slot
-                        .disable(revision)
-                        .map(|_| ())
-                        .map_err(io::Error::other)
+                    *self.selected.lock().unwrap() = None;
+                    if let Some(previous) = &self.provider {
+                        previous.request_retire();
+                    }
+                    Ok(())
                 })
                 .await?;
+            if let Some(previous) = self.provider.take() {
+                self.retiring.push(tokio::spawn(previous.close()));
+            }
             self.active_generation = None;
         }
         Ok(())
@@ -138,36 +228,27 @@ impl PlatformLoginMount {
 
     pub(crate) async fn close(mut self) -> io::Result<()> {
         let fenced = self.disable().await;
-        let cleanup = self
-            .slot
-            .close()
-            .await
-            .into_iter()
-            .try_for_each(|report| check_cleanup(report.map_err(io::Error::other)?));
+        let mut cleanup = Ok(());
+        if let Some(provider) = self.provider.take() {
+            self.retiring.push(tokio::spawn(provider.close()));
+        }
+        for task in self.retiring.drain(..) {
+            let result = task
+                .await
+                .map_err(io::Error::other)
+                .and_then(|result| result);
+            cleanup = cleanup.and(result);
+        }
         let disposed = match self.activation.take() {
-            Some(activation) => activation.deactivate().await.and_then(check_cleanup),
+            Some(activation) => activation.close().await,
             None => Ok(()),
         };
         fenced.and(cleanup).and(disposed)
     }
 }
 
-impl Drop for PlatformLoginMount {
-    fn drop(&mut self) {
-        if let Some(activation) = &self.activation {
-            activation.fiber().request_dispose();
-        }
-    }
-}
-
-fn check_cleanup(report: cordis_rs::DisposeReport) -> io::Result<()> {
-    match report.cleanup_failures.first() {
-        Some(error) => Err(io::Error::other(error.clone())),
-        None => Ok(()),
-    }
-}
-
 pub(crate) async fn mount_platform_login(
+    loader: BuiltinPluginHost,
     root: &Context,
     data_dir: &Path,
     instance_lock: Arc<File>,
@@ -176,10 +257,17 @@ pub(crate) async fn mount_platform_login(
     extension: PlatformLoginExtension,
     commands: Option<PlatformLoginCommandBinding>,
 ) -> io::Result<PlatformLoginMount> {
-    let slot = ServiceSlot::new(root.clone());
-    let source = slot.clone();
-    let lookup: Arc<LoginProviderLease> =
-        Arc::new(move || source.lease().map_err(|_| LoginError::ProviderUnavailable));
+    let selected: Arc<Mutex<Option<Context>>> = Arc::default();
+    let source = selected.clone();
+    let lookup: Arc<LoginProviderLease> = Arc::new(move || {
+        source
+            .lock()
+            .unwrap()
+            .as_ref()
+            .ok_or(LoginError::ProviderUnavailable)?
+            .lease_visible::<LoginProviderService>()
+            .map_err(|_| LoginError::ProviderUnavailable)
+    });
     let control = PlatformLoginControl::default();
     let config = PlatformLoginPluginConfig::new(
         data_dir.to_owned(),
@@ -190,18 +278,25 @@ pub(crate) async fn mount_platform_login(
     )
     .with_profile(policy.clone())
     .with_commands(commands);
-    let activation = Factory.activate(root, PlatformLoginPlugin, config).await?;
-    let service = match active_facade(root, &activation) {
+    let activation = LoginEntry::new(loader.clone(), FACADE_ID.into());
+    let prepared =
+        PreparedPlugin::prepare(PlatformLoginPlugin, config).map_err(io::Error::other)?;
+    let fiber = loader.install(FACADE_ID, prepared).await?;
+    let service = match active_facade(root, fiber.state().state) {
         Ok(service) => service,
         Err(error) => {
-            let _ = activation.deactivate().await;
+            let _ = activation.close().await;
             return Err(error);
         }
     };
     let mut mount = PlatformLoginMount {
         activation: Some(activation),
         service,
-        slot,
+        provider: None,
+        retiring: Vec::new(),
+        loader,
+        root: root.clone(),
+        selected,
         control,
         _lookup: lookup,
         policy: policy.clone(),
@@ -228,8 +323,8 @@ pub(crate) async fn mount_platform_login(
     Ok(mount)
 }
 
-fn active_facade(root: &Context, activation: &Activation) -> io::Result<Arc<PlatformLoginService>> {
-    if activation.fiber().state().state != FiberState::Active {
+fn active_facade(root: &Context, state: FiberState) -> io::Result<Arc<PlatformLoginService>> {
+    if state != FiberState::Active {
         return Err(io::Error::other("platform login facade did not activate"));
     }
     let service = root

@@ -15,9 +15,11 @@ pub(super) fn catalog()
         "permission.timeout",
         "permission.mode_changed",
         "permission.rules_updated",
+        "working_directories.updated",
         "question.asked",
         "question.replied",
         "question.rejected",
+        "todo.updated",
         // 远程新增的任务通知也需登记，才能通过 Scope 桥接进入持久事件日志。
         "task.started",
         "task.progress",
@@ -31,9 +33,13 @@ pub(super) fn catalog()
         "session.completed",
         "session.error",
         "session.status",
+        "session.queued_command_snapshot",
+        "session.queued_command_consumed",
         "message.created",
         "message.updated",
         "message.removed",
+        "session.reverted",
+        "file_history.updated",
         "message.part.delta",
         "message.part.updated",
         "session.next.compaction.started",
@@ -44,7 +50,11 @@ pub(super) fn catalog()
     ] {
         catalog.register(event_type, EventVisibility::Workspace)?;
     }
-    for event_type in ["global.config.updated", "server.instance.disposed"] {
+    for event_type in [
+        "global.config.updated",
+        "server.instance.disposed",
+        "server.reloaded",
+    ] {
         catalog.register(event_type, EventVisibility::Process)?;
     }
     Ok(catalog)

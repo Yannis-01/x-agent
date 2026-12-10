@@ -200,7 +200,7 @@ impl LocalService {
                     .unwrap_or_else(|| {
                         (
                             ModelRef {
-                                provider_id: String::new(),
+                                provider_id: None,
                                 model_id: String::new(),
                             },
                             Vec::new(),
@@ -353,7 +353,11 @@ impl LocalService {
                 return Err(error);
             }
         };
+        let resolver_catalog = catalog.clone();
         let mut selection_config = SelectionConfig::new(Arc::new(store.clone()), catalog.clone())
+            .with_model_resolver(Arc::new(move |scope, model| {
+                codeagent_plugin_cac_llm::resolve_model_reference(&resolver_catalog, scope, model)
+            }))
             .with_transcript_models(transcript_models);
         if let Some(management) = self.state.model_provider_management.clone() {
             let default_management = management.clone();
@@ -382,7 +386,12 @@ impl LocalService {
                             model,
                             previous_default,
                             source,
-                            &|model| names.get(&model.provider_id)?.get(&model.model_id).cloned(),
+                            &|model| {
+                                names
+                                    .get(model.provider_id.as_deref()?)?
+                                    .get(&model.model_id)
+                                    .cloned()
+                            },
                         )
                     },
                 );
@@ -474,9 +483,14 @@ impl LocalService {
         }
         self.require_no_wasi_routes()?;
         let model = provider.model_ref();
+        // 回环提供方总是带有自己的接入标识。
+        let provider_id = model
+            .provider_id
+            .clone()
+            .expect("the loopback provider always carries its provider id");
         let info = ModelProviderInfo {
-            id: model.provider_id.clone(),
-            name: model.provider_id.clone(),
+            id: provider_id.clone(),
+            name: provider_id,
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),
         };
@@ -1048,6 +1062,9 @@ impl LocalService {
         // 一次；`HttpServerService` 由上面的 `prepare_http_services` 发布，早于它的挂载点会让
         // 端点永远注册不进路由表。
         super::runtime_plugins::mount_context_llm_services(&mut self.runtime).await?;
+        // 状态栏端点的权限模式与上下文用量同样是只在 `apply` 时解析一次的可选依赖：
+        // 放在权限插件、计量服务与 HTTP 服务都已发布之后。
+        super::runtime_plugins::mount_session_statusline(&mut self.runtime).await?;
         if self.transport.sse {
             self.runtime
                 .mount(
@@ -1099,7 +1116,7 @@ impl LocalService {
                 maintenance: self.maintenance,
             },
             self.runtime.health_observer(),
-        );
+        )?;
         let reattachment = complete_listener_startup(
             ListenerRecovery {
                 data_dir: &self.data_dir,
@@ -1249,7 +1266,7 @@ struct RouterContext {
 fn build_router(
     context: RouterContext,
     health_observer: super::builtin_runtime::BuiltinRuntimeObserver,
-) -> axum::Router {
+) -> io::Result<axum::Router> {
     let RouterContext {
         state,
         transport,
@@ -1333,7 +1350,7 @@ fn build_router(
     let app = plugin_http
         .0
         .clone()
-        .with_plugin_routes(edge.protect(app))
+        .with_host_routes(edge.protect(app))?
         .layer(Extension(health_observer))
         .layer(Extension(
             crate::observability::event_connections::EventBacklog::default(),
@@ -1381,7 +1398,7 @@ fn build_router(
     if let Some(wasi) = wasi_online {
         app = app.layer(Extension(wasi));
     }
-    app
+    Ok(app)
 }
 
 struct ShutdownTasks {

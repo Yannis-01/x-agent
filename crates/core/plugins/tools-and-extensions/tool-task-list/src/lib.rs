@@ -14,12 +14,15 @@
 //! a torn record and a deleted id is never reused.
 
 mod descriptor;
+mod events;
 mod plugin;
 mod store;
 mod todo;
 mod tools;
 
 pub use descriptor::{DESCRIPTOR, PLUGIN_ID};
+pub use events::{TodoEvents, TodoUpdated, TodoUpdatedItem, TodoUpdatedProperties};
+pub use plugin::TASK_TRACK_FEATURE;
 pub use plugin::{Factory, TaskListConfig, TaskListPlugin, TaskListPluginError};
 pub use store::FileTaskList;
 pub use todo::{TODO_WRITE_TOOL_NAME, TodoList, TodoStore, TodoWriteOutput};

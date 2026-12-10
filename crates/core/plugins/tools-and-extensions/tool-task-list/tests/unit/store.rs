@@ -18,6 +18,59 @@ fn list() -> (tempfile::TempDir, FileTaskList) {
 }
 
 #[test]
+fn the_creator_is_stored_and_survives_a_owner_change() {
+    let (dir, list) = list();
+    let id = list
+        .create(
+            "s",
+            TaskDraft {
+                created_by: Some("agent-1".to_owned()),
+                ..draft("written by agent-1")
+            },
+        )
+        .unwrap();
+    list.update(
+        "s",
+        &id,
+        TaskUpdate {
+            owner: Some(task_list_contracts::OwnerChange::Set("agent-2".to_owned())),
+            ..TaskUpdate::default()
+        },
+    )
+    .unwrap();
+    let record = list.get("s", &id).unwrap().unwrap();
+    assert_eq!(record.created_by.as_deref(), Some("agent-1"));
+    assert_eq!(record.owner.as_deref(), Some("agent-2"));
+    let stored: serde_json::Value = serde_json::from_str(
+        &std::fs::read_to_string(dir.path().join("s").join(format!("{id}.json"))).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stored["createdBy"], "agent-1", "the wire key is createdBy");
+}
+
+#[test]
+fn a_record_written_before_the_creator_field_existed_still_reads() {
+    let (dir, list) = list();
+    std::fs::create_dir_all(dir.path().join("s")).unwrap();
+    std::fs::write(
+        dir.path().join("s").join("1.json"),
+        serde_json::json!({
+            "id": "1",
+            "subject": "created before createdBy existed",
+            "description": "",
+            "status": "pending",
+            "blocks": [],
+            "blockedBy": [],
+            "metadata": {}
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let record = list.get("s", "1").unwrap().unwrap();
+    assert_eq!(record.created_by, None);
+}
+
+#[test]
 fn ids_are_monotonic_and_never_reused_after_delete() {
     let (_dir, list) = list();
     let one = list.create("s", draft("one")).unwrap();

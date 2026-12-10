@@ -1,26 +1,39 @@
 use super::*;
+use std::path::PathBuf;
 
 fn entry(session_id: &str, generation: u64) -> SessionEntry {
-    let cwd = PathBuf::from("/proj");
+    let cwd = std::path::PathBuf::from("/proj");
     SessionEntry {
         context: SessionContext {
             session_id: SessionId::from(session_id),
             original_cwd: cwd.clone(),
-            session_project_dir: PathBuf::from("/projects/-proj"),
-            cwd,
+            session_project_dir: std::path::PathBuf::from("/projects/-proj"),
+            workspace: context_management_contracts::session::SessionDirectory {
+                id: None,
+                cwd: Some(cwd),
+            },
             parent_session_id: None,
         },
         log: MessageLog::new(),
         generation,
         created_at_ms: 0,
         permission_mode: PermissionMode::Default,
-        workspace_id: None,
         disable_persistence: false,
         init_uuid: None,
-        additional_directories: Vec::new(),
         disposed: false,
         write_lock: Arc::default(),
     }
+}
+
+#[test]
+fn workspace_cwd_falls_back_to_the_original_directory() {
+    // 工作区只有 `id` 时 `workspace.cwd` 为空，回退到原目录（只有 `id` 的会话原目录为空路径）。
+    let mut entry = entry("s", 1);
+    entry.context.workspace.cwd = None;
+    assert_eq!(entry.workspace_cwd(), Path::new("/proj"));
+
+    entry.context.original_cwd = std::path::PathBuf::new();
+    assert_eq!(entry.workspace_cwd(), Path::new(""));
 }
 
 #[test]

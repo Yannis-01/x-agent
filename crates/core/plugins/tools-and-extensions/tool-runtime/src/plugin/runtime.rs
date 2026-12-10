@@ -46,6 +46,9 @@ impl Plugin for ToolRuntimeProviderPlugin {
                 retiring.retire().await
             })
             .map_err(ResourceError::from)?;
+        context.provide(Arc::new(
+            crate::plugin::discovery::ToolSessionDiscoveryService::new(engine.clone()),
+        ))?;
         context.provide(Arc::new(ToolRuntimeService::new(Arc::new(
             CheckedToolRuntime::new(
                 host.inner.authority.clone(),

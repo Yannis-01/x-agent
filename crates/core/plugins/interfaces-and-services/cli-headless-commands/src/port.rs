@@ -13,6 +13,9 @@ pub struct HeadlessRequest {
     pub agent: Option<String>,
     /// Permission mode assigned to the new session.
     pub permission_mode: Option<PermissionMode>,
+    /// Absolute directories the session may read and write in addition to its working directory.
+    /// They apply to this session only and are not stored anywhere.
+    pub additional_directories: Vec<std::path::PathBuf>,
     /// Text that replaces the default system prompt.
     pub system_prompt: Option<String>,
     /// Tool names that stay available; an empty list disables every tool.

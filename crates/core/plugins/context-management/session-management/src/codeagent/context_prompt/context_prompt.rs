@@ -12,7 +12,7 @@ use context_management_contracts::context::context_prompt::{
 };
 use context_management_contracts::context::service::context_prompt::SystemPromptTransformEvent;
 use context_management_contracts::pending_deps::SessionStartSource;
-use cordis_plugin_sdk::{EventRouting, PluginRunContext};
+use cordis_plugin_sdk::{CallbackError, PluginRunContext};
 use core_contracts::SessionId;
 
 const LOG_TARGET: &str = "codeagent_context_prompt";
@@ -315,19 +315,28 @@ impl ContextPrompt {
         Self::locked(&self.sessions).remove(session_id);
     }
 
-    /// 发布 `experimental.chat.system.transform` 并取首个改写结果；无人改写返回 `None`。
+    /// 发布 `experimental.chat.system.transform` 并取链条最终给出的提示词；与原提示词相同则返回 `None`。
     ///
-    /// 单次 `query_with` 分发（已批准的异步接口设计）：首个满足 predicate 的响应胜出；
-    /// 分发失败按 fail-open 返回 `None`，保留组装出的原提示词。
+    /// `waterfall` 分发：订阅方以 `around` 给出改写结果或放行，以 `mapper` 改写载荷；链尾采用
+    /// 链条传下来的提示词，无人改写时它与原提示词相同。分发失败按 fail-open 返回 `None`。
     async fn transform_prompt(&self, input: TransformHookInput) -> Option<Vec<String>> {
+        let original = input.system_prompt.clone();
         match self
             .run
             .context()
-            .query_with::<SystemPromptTransformEvent>(EventRouting::Broadcast, input, |_| true)
+            .waterfall::<SystemPromptTransformEvent, _, _>(
+                input,
+                |input: TransformHookInput| async move {
+                    Ok::<_, CallbackError>(SystemPromptTransformDecision {
+                        system_prompt: input.system_prompt,
+                    })
+                },
+            )
             .await
         {
-            Ok(Some(SystemPromptTransformDecision { system_prompt })) => Some(system_prompt),
-            Ok(None) => None,
+            Ok(SystemPromptTransformDecision { system_prompt }) => {
+                (system_prompt != original).then_some(system_prompt)
+            }
             Err(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,

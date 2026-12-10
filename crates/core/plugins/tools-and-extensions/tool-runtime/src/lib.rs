@@ -5,16 +5,19 @@
 
 mod plugin;
 pub use plugin::{
-    TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin, TextToolDefinition,
+    DeferredTool, TEXT_OPERATIONS, TextToolCatalog, TextToolCatalogPlugin, TextToolDefinition,
     ToolAfterPolicyConfig, ToolAfterPolicyPlugin, ToolAskHandlerConfig, ToolAskHandlerPlugin,
     ToolBeforePolicyConfig, ToolBeforePolicyPlugin, ToolCatalogPlugin, ToolCatalogProviderInput,
     ToolCatalogProviderPlugin, ToolExecutionExtensionConfig, ToolExecutionExtensionPlugin,
     ToolGatewayPlugin, ToolGatewayService, ToolGuardConfig, ToolGuardPlugin,
     ToolInputRewriterConfig, ToolInputRewriterPlugin, ToolRuntimeProviderError,
-    ToolRuntimeProviderPlugin, text_tool_name,
+    ToolRuntimeProviderPlugin, ToolSessionDiscoveryService, text_tool_name,
 };
 mod runtime;
-pub use runtime::{LocalToolRegistry, ToolRuntimeHost, ToolRuntimeLimits};
+pub use runtime::{
+    DiscoveryError, DiscoveryReceipt, LocalToolRegistry, ToolPresentation, ToolRuntimeHost,
+    ToolRuntimeLimits,
+};
 
 use std::{collections::BTreeMap, sync::Arc};
 use thiserror::Error;

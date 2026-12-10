@@ -23,7 +23,7 @@ use std::sync::Arc;
 
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path};
 use context_management_contracts::session::file_backup::{
-    FileBackupApi, FileHistoryError, TurnDiff,
+    FileBackupApi, FileHistoryError, FileHistoryUpdatedPayload,
 };
 use context_management_contracts::session::service::file_backup::FileHistoryUpdatedEvent;
 use context_management_contracts::session::service::{
@@ -35,6 +35,11 @@ use cordis_plugin_sdk::{
     Service,
 };
 use core_runtime_services::http_server::HttpServerService;
+use core_wire::responses::session::{
+    TurnDiffArray, TurnDiffArrayValueItem, TurnDiffArrayValueItemFilesItem,
+    TurnDiffArrayValueItemFilesItemHunksItem, TurnDiffArrayValueItemStats, TurnDiffSummaryArray,
+    TurnDiffSummaryArrayValueItem, TurnDiffSummaryArrayValueItemStats,
+};
 use hook_management_contracts::services::PostToolUseHook;
 use tool_execution_contracts::services::tool_runtime::{ToolResultEvent, ToolResultNotice};
 
@@ -102,7 +107,7 @@ impl Plugin for FileBackupPlugin {
             tracing::warn!(target: LOG_TARGET, "file_backup_database_open_failed");
             FileBackupPluginError::Database
         })?;
-        let backup = FileBackup::new(
+        let mut backup = FileBackup::new(
             store,
             session,
             Arc::clone(&history),
@@ -110,6 +115,9 @@ impl Plugin for FileBackupPlugin {
                 ctx: ctx.context().clone(),
             }),
         );
+        if let Some(root) = &config.backup_root {
+            backup = backup.with_backup_root(root.clone());
+        }
         // 注册到 session-history 的变更服务注册表，回退编排按 service_key="file" 分发到本服务。
         history
             .api
@@ -180,9 +188,14 @@ struct CordisFileBackupEvents {
 }
 
 impl FileBackupEvents for CordisFileBackupEvents {
-    fn history_updated(&self) {
-        // 载荷固定为空对象：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
-        if let Err(error) = self.ctx.emit::<FileHistoryUpdatedEvent>(()) {
+    fn history_updated(&self, session_id: &SessionId) {
+        // 只带会话 ID：历史版本曾带全量状态副本导致事件膨胀（AR-FB-03）。
+        if let Err(error) = self
+            .ctx
+            .emit::<FileHistoryUpdatedEvent>(FileHistoryUpdatedPayload {
+                session_id: session_id.clone(),
+            })
+        {
             tracing::warn!(
                 target: LOG_TARGET,
                 event = FileHistoryUpdatedEvent::NAME,
@@ -332,60 +345,64 @@ async fn turn_diffs_of(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let session_id = parse_session_id(&session_id)?;
     let turns = backup.get_turn_diffs(&session_id).map_err(file_error)?;
-    let items: Vec<serde_json::Value> = turns
-        .iter()
-        .map(|turn| {
-            let mut item = serde_json::json!({
-                "turnIndex": turn.summary.turn_index,
-                "userPromptPreview": turn.summary.user_prompt_preview,
-                "timestamp": turn.summary.timestamp,
-                "stats": stats_json(turn),
-            });
-            if !turn.summary.message_id.0.is_empty() {
-                item["messageID"] = serde_json::json!(turn.summary.message_id.0);
-            }
-            if !summary_only {
-                item["files"] = serde_json::Value::Array(
-                    turn.files
-                        .iter()
-                        .map(|file| {
-                            serde_json::json!({
-                                "filePath": file.file_path.to_string_lossy(),
-                                "isNewFile": file.is_new_file,
-                                "linesAdded": file.insertions,
-                                "linesRemoved": file.deletions,
-                                "hunks": file.hunks.iter().map(hunk_json).collect::<Vec<_>>(),
+    let value = if summary_only {
+        let items: TurnDiffSummaryArray = turns
+            .iter()
+            .map(|turn| TurnDiffSummaryArrayValueItem {
+                turn_index: turn.summary.turn_index as f64,
+                message_id: (!turn.summary.message_id.0.is_empty())
+                    .then(|| turn.summary.message_id.0.clone()),
+                user_prompt_preview: turn.summary.user_prompt_preview.clone(),
+                timestamp: turn.summary.timestamp.clone(),
+                stats: TurnDiffSummaryArrayValueItemStats {
+                    files_changed: turn.summary.stats.files_changed.len() as f64,
+                    lines_added: f64::from(turn.summary.stats.insertions),
+                    lines_removed: f64::from(turn.summary.stats.deletions),
+                },
+            })
+            .collect();
+        serde_json::to_value(items)
+    } else {
+        let items: TurnDiffArray = turns
+            .iter()
+            .map(|turn| TurnDiffArrayValueItem {
+                turn_index: turn.summary.turn_index as f64,
+                message_id: (!turn.summary.message_id.0.is_empty())
+                    .then(|| turn.summary.message_id.0.clone()),
+                user_prompt_preview: turn.summary.user_prompt_preview.clone(),
+                timestamp: turn.summary.timestamp.clone(),
+                files: turn
+                    .files
+                    .iter()
+                    .map(|file| TurnDiffArrayValueItemFilesItem {
+                        file_path: file.file_path.to_string_lossy().into_owned(),
+                        is_new_file: file.is_new_file,
+                        lines_added: f64::from(file.insertions),
+                        lines_removed: f64::from(file.deletions),
+                        hunks: file
+                            .hunks
+                            .iter()
+                            .map(|hunk| TurnDiffArrayValueItemFilesItemHunksItem {
+                                old_start: f64::from(hunk.old_start),
+                                old_lines: f64::from(hunk.old_line_count),
+                                new_start: f64::from(hunk.new_start),
+                                new_lines: f64::from(hunk.new_line_count),
+                                lines: hunk.lines.clone(),
                             })
-                        })
-                        .collect(),
-                );
-            }
-            item
-        })
-        .collect();
-    Ok(Json(serde_json::Value::Array(items)))
-}
-
-/// 轮次统计：`{ filesChanged, linesAdded, linesRemoved }`。
-fn stats_json(turn: &TurnDiff) -> serde_json::Value {
-    serde_json::json!({
-        "filesChanged": turn.summary.stats.files_changed.len(),
-        "linesAdded": turn.summary.stats.insertions,
-        "linesRemoved": turn.summary.stats.deletions,
-    })
-}
-
-/// 契约 hunk → 线上 hunk（`oldStart/oldLines/newStart/newLines/lines`）。
-fn hunk_json(
-    hunk: &context_management_contracts::session::file_backup::DiffHunk,
-) -> serde_json::Value {
-    serde_json::json!({
-        "oldStart": hunk.old_start,
-        "oldLines": hunk.old_line_count,
-        "newStart": hunk.new_start,
-        "newLines": hunk.new_line_count,
-        "lines": hunk.lines,
-    })
+                            .collect(),
+                    })
+                    .collect(),
+                stats: TurnDiffArrayValueItemStats {
+                    files_changed: turn.summary.stats.files_changed.len() as f64,
+                    lines_added: f64::from(turn.summary.stats.insertions),
+                    lines_removed: f64::from(turn.summary.stats.deletions),
+                },
+            })
+            .collect();
+        serde_json::to_value(items)
+    }
+    .map_err(|error| ApiError::internal(format!("serialize turn diffs failed: {error}")))?;
+    Ok(Json(value))
 }
 
 /// 把一条文件在本会话的 hunk 拼成 unified diff 形态的 patch 文本。

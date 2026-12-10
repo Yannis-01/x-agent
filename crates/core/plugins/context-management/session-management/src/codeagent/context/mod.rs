@@ -44,7 +44,7 @@ use context_management_contracts::session::{
     CreateSessionParams, Message, MessageBlock, MessageId, MessageKind, MessageRevision,
     MessageRole, MessageView, SessionError,
 };
-use cordis_plugin_sdk::{Event, EventRouting, PluginRunContext, Service, ServiceLookupError};
+use cordis_plugin_sdk::{Event, PluginRunContext, Service, ServiceLookupError};
 use core_contracts::{CancellationToken, ModelRef};
 
 fn service_snapshot<S: Service>(run: &PluginRunContext) -> Result<Arc<S>, ServiceLookupError> {

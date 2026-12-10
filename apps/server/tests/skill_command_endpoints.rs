@@ -510,7 +510,7 @@ async fn the_server_puts_the_available_assets_into_every_request() {
         // 与真实模型相当的上下文窗口：清单中描述的总预算是它的 1%。
         context_window: 200_000,
         model: core_contracts::ModelRef {
-            provider_id: "test-provider".into(),
+            provider_id: Some("test-provider".into()),
             model_id: "test-model".into(),
         },
     };
@@ -1230,7 +1230,7 @@ fn listing_text(server: &Running) -> String {
         messages: Vec::new(),
         context_window: 200_000,
         model: core_contracts::ModelRef {
-            provider_id: "test-provider".into(),
+            provider_id: Some("test-provider".into()),
             model_id: "test-model".into(),
         },
     };

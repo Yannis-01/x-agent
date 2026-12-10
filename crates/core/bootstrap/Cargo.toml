@@ -138,6 +138,8 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-tool-mcp-resources" ]
 "path" = "../plugins/tools-and-extensions/tool-mcp-resources"
+[ "dependencies"."codeagent-plugin-tool-deferred-discovery" ]
+"path" = "../plugins/tools-and-extensions/tool-deferred-discovery"
 
 [ "dependencies"."codeagent-plugin-tool-shell" ]
 "path" = "../plugins/tools-and-extensions/tool-shell"
@@ -150,6 +152,12 @@ path = "../../common/event-journal"
 
 [ "dependencies"."codeagent-plugin-tool-task-list" ]
 "path" = "../plugins/tools-and-extensions/tool-task-list"
+
+[ "dependencies"."codeagent-plugin-tool-notebook" ]
+"path" = "../plugins/tools-and-extensions/tool-notebook"
+
+[ "dependencies"."codeagent-plugin-tool-lsp" ]
+"path" = "../plugins/tools-and-extensions/tool-lsp"
 
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"

@@ -1,9 +1,9 @@
-//! 成员生命周期层：建成员会话 → 绑身份 → 受理一轮工作 → 登记台账，以及轮次结算、状态迁移与
-//! leader 唤醒。
+//! 成员生命周期层：建成员会话 → 绑身份 → 受理一轮工作 → 登记任务 → 登记台账，以及轮次结算、
+//! 状态迁移与 leader 唤醒。
 //!
 //! # 一轮工作的固定步骤
 //!
-//! [`MemberLifecycle::spawn`] 按顺序做五件事，每一步失败都在那一步返回：
+//! [`MemberLifecycle::spawn`] 按顺序完成下列步骤，每一步失败都在那一步返回：
 //!
 //! 1. **先问台账是否已关闭或代次是否已取消**：代次退出之后不再建会话、不再提交输入，避免为一次
 //!    必然被拒的轮次留下无人监控的运行。关闭与取消分开回答：关闭是 [`AgentCoordinationError::
@@ -20,17 +20,64 @@
 //!    指针只是"这个会话是谁"的**位置**，成员在不在册仍由档案回答，因此顺序必须是先有档案、后写
 //!    指针（见身份层模块文档）；调用方（协调器）必须在第一轮结算之前把成员行写进档案，否则
 //!    结算时会读不到这个成员。
-//! 5. **受理一轮工作并登记台账**：`run_agent`（`steer: None`、`interactive: Some(false)`）拿到
-//!    提交标识后立刻把"等终态 → 结算"编成 [`SettleFuture`] 交给 [`MemberLedger`]。返回时轮次
-//!    仍在后台推进——`spawn` 的返回值只是**受理**，不是完成。
+//! 5. **受理一轮工作**：`run_agent`（`steer: None`，交互式语义取自进程的启动上下文）返回受理回执，
+//!    提交标识在这一步拿到。
+//! 6. **登记这一轮的任务并登记台账**：任务运行时可用时先为**本轮**登记一条任务，然后把
+//!    "等终态 → 结算"编成 [`SettleFuture`] 交给 [`MemberLedger`]。返回时轮次仍在后台推进——
+//!    `spawn` 的返回值只是**受理**，不是完成。任务登记的取舍见下节。
 //!
 //! 第 4、5 步失败时会话已经建好、指针可能已经写好：失败路径会尽力 `unbind` 指针（`bind` 自己
 //! 失败时同样尝试一次，幂等），**不**关闭也不删除会话——本层没有对应的清理动作，成员终止与代次
 //! 退出才是会话的收场路径。注意由此留下一个陷阱：会话标识就是成员代理标识，用同一个标识重试
 //! 会撞上 `AlreadyExists`；重试必须换一个新的成员代理标识（协调器的职责）。
 //!
-//! 返回的 [`MemberInfo`] 只带定位成员所需的最小字段；`task_id` 恒为 `None`——任务登记属于任务
-//! 服务（任务侧落地之前不伪造编号）。
+//! 返回的 [`MemberInfo`] 只带定位成员所需的最小字段；`task_id` 是**本轮**登记的任务编号（任务
+//! 运行时不可用时为 `None`），同一编号也写回名册的 [`Member::task_id`]——终止路径按名册里的编号
+//! 请求 `stop`（见下节）。
+//!
+//! # 任务登记与结算：每轮一条任务
+//!
+//! 团队成员的**一轮工作**在任务登记簿里登记为**一条任务**（`kind = LocalAgent`，归属
+//! `owner_session_id` / `root_session_id` = leader 会话、`parent_session_id = Some(leader 会话)`，
+//! `counts_as_subagent = false`）。按轮登记而不是按成员终身登记，理由与设计 §7.3 的"成员轮次"
+//! 口径一致：`task.*` 事件的粒度就是一轮工作，结算语义（完成 / 失败）也是每一轮各自的；成员的
+//! 多轮工作因此各自有独立的终态与输出摘要。[`Member::task_id`] 与 [`MemberInfo::task_id`] 暴露
+//! **最近一轮**的编号。
+//!
+//! 登记时机固定为"`run_agent` 已受理之后、`running` 事件与台账登记之前"：
+//!
+//! - **端口不可用**：完全保持降级行为——不调用 `register`、`task_id` 恒为 `None`、不产生任何
+//!   `task.*` 事件；成员轮次仍由成员台账推进。
+//! - **端口可用但登记失败**：只记一条 WARN，`task_id` 按 `None` 处理并继续。运行已经受理，插件
+//!   没有"同步形态"可以回退；为了登记失败而放弃监控会让这一轮永远无人结算。这里不伪造任务编号。
+//! - **编号写回名册失败**：同样只记 WARN；返回值仍带这个编号（本轮结算不受影响），只是终止路径
+//!   从名册读不到它、无法请求 `stop`（恢复路径会把它当作没有可停止的任务）。
+//! - **台账拒绝登记**（`MemberLedger::spawn` 失败 = 台账已关闭）：这一轮根本没有监控任务，因此
+//!   登记成功后立刻按 `CancelOrigin::Shutdown` 请求一次 `stop`；不 `finish`——取消不是执行失败，
+//!   也没有第二个结算方会碰到它。
+//!
+//! 正常的任务结算只发生在成员台账的结算 future 里（**唯一的结算方**）：`Completed` 与 `Stopped`
+//! 结算成 `TaskTerminalStatus::Completed`（被预算或调用方停下的轮次也完成了它的工作，不是执行
+//! 失败），`Failed` / `Interrupted` / 未执行 / 等待出错一律结算成 `Failed`；摘要取本轮回复（截断
+//! 后），用量取运行报告里的 [`UsageSummary`]。任务结算先于名册结算：名册或邮箱写失败时任务不能
+//! 悬在 `Running`。
+//!
+//! **被取消的轮次不结算**：三条取消路径都在 `finish` 之前结束这一轮——成员终止（`cancel_member`）
+//! 由 `ShutdownCoordinator` 在取消之后按名册编号 `stop(CancelOrigin::Parent)`；代次退出与台账
+//! drain（`generation` / `rounds` 令牌）由 [`MemberLedger`] 在丢弃结算 future 之前
+//! `stop(CancelOrigin::Shutdown)`。因此取消路径上的任务终态由 `stop` 产生，不会停在 `Running`。
+//!
+//! 结算与取消真的撞在一起时（取消落在结算已经开始的窗口），`finish` 可能已经发出。登记簿的
+//! **首个终态生效**让两种顺序都收敛：`finish` 先到则记录是 `Completed`/`Failed`，`stop` 不再改写
+//! 它；`stop` 先到则记录是 `Stopped`，`finish` 不再改写它。两种情况都不会回到 `Running`；`finish`
+//! 的返回值被丢弃，本层不据此改写任何名册状态。
+//!
+//! # `running` 事件先于台账登记（已知不对称）
+//!
+//! `run_agent` 受理之后、登记台账之前发 `team.member.status.changed(running)`：结算 future 尚不
+//! 存在，事件顺序因此必然是 `running` → `idle`。代价是登记失败（代次恰在此刻退出）时事件流会留下
+//! 一条没有 `idle` 的 `running`。这里接受这个不对称：受理是已经成立的事实，台账登记失败只记 WARN、
+//! 没有可重试的接收方，也不该为了事件顺序把已受理的轮次说成没发生。
 //!
 //! # 成员会话与实例的选项必须逐字段稳定
 //!
@@ -68,10 +115,12 @@
 //! - **`Stopped` 不报成 `completed`**：被预算或调用方停下的轮次没有做完，契约里也有 `stopped`
 //!   这个取值；把它报成完成会让 leader 误以为工作已经交付。
 //!
-//! 结算的顺序固定：名册状态写入（见下节的 CAS 重试）→ 邮箱追加一条 → 必要时唤醒 leader。"恰好
-//! 一条汇报"只对**成功写进邮箱**的一轮成立：邮箱写入失败时名册已经是 `idle` 而汇报条数为零，
-//! 这一轮只留下一条 WARN（结算没有接收方）；这是有意的取舍——先写名册再写汇报，宁可少一条汇报
-//! 也不让"汇报说空闲、名册说运行中"。
+//! 结算的顺序固定：名册状态写入（见下节的 CAS 重试）→ 发 `team.member.status.changed(idle)` →
+//! 邮箱追加一条 → 必要时唤醒 leader。事件**紧跟名册**而不是跟在汇报之后：汇报写失败时这一轮也结束
+//! 了、没有重试机会，事件若排在汇报之后，下游会永远停在 `running`。"恰好一条汇报"只对**成功写进
+//! 邮箱**的一轮成立：邮箱写入失败时名册已经是 `idle` 而汇报条数为零，这一轮只留下一条 WARN（结算
+//! 没有接收方）；这是有意的取舍——先写名册再写汇报，宁可少一条汇报也不让"汇报说空闲、名册说运行
+//! 中"。
 //!
 //! 档案与汇报落盘之后，唤醒失败只记一条 WARN（汇报还在邮箱里，leader 下一轮会读到），不把一次
 //! 已经完成的结算改写成失败；直接调 [`MemberLifecycle::wake_leader`] 的调用方仍然拿到错误（见下）。
@@ -132,6 +181,10 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::{
+    CancelOrigin, TaskHandle, TaskId, TaskKind, TaskRegistration, TaskRuntimePort,
+    TaskTerminalResult, TaskTerminalStatus,
+};
 use agent_coordination_contracts::subagent::BoxFuture;
 use agent_coordination_contracts::team::{
     CompletionStatus, IdleReason, MailboxEntry, Member, MemberInfo, MemberModel, MemberStatus,
@@ -140,7 +193,7 @@ use agent_coordination_contracts::team::{
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentExtras, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef,
     NotProcessedReason, Prompt, RunAgentRequest, RunReport, SubmissionId, SubmissionOutcome,
-    VisibilityStatus,
+    UsageSummary, VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use chrono::{DateTime, Utc};
@@ -153,7 +206,7 @@ use super::archive::TeamArchive;
 use super::identity::IdentityResolver;
 use super::lock;
 use super::mailbox::{Mailbox, NewMailboxEntry};
-use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds};
+use super::members::{MemberLedger, MemberRound, SettleFuture, join_rounds, stop_registered_task};
 use crate::subagent::execute_sync::permission_mode;
 use crate::subagent::{WAKEUP_SUMMARY_MAX_CHARS, truncate_tail};
 
@@ -174,7 +227,10 @@ pub(crate) const LEADER_AGENT_NAME: &str = "team-lead";
 /// `extras` 里角色的取值：leader 在契约里的序列化取值（`TeamRole::Leader` 的 `snake_case` 形式）。
 pub(crate) const LEADER_ROLE: &str = "leader";
 /// 邮箱里 leader 的收件人名：成员汇报与 leader 读信都用它定位邮箱目录。
-const LEADER_MAILBOX: &str = "leader";
+///
+/// 也用于 [`TeamCoordinator::resolve_identity_as`](super::TeamCoordinator::resolve_identity_as)
+/// 给 leader 合成的身份：leader 不是名册成员，没有成员名，邮箱收件人就是它的名字来源。
+pub(crate) const LEADER_MAILBOX: &str = "leader";
 /// `extras` 里团队名的键。
 pub(crate) const EXTRA_TEAM: &str = "codeagent.team.name";
 /// `extras` 里成员标识的键（取值是成员**标识**，与身份层交叉校验的口径一致）。
@@ -230,7 +286,7 @@ pub struct SpawnMember {
 /// 注入它而不依赖 [`LifecycleLayer`] 的具体类型。端口不缓存身份、不缓存档案：每次调用都读当前
 /// 状态，因为别的写者（协调器、其他成员、终止路径）随时可能改档案。
 pub trait MemberLifecycle: Send + Sync {
-    /// 建成员会话 → 绑身份 → 受理一轮工作 → 登记台账；返回后轮次仍在后台推进。
+    /// 建成员会话 → 绑身份 → 受理一轮工作 → 登记任务 → 登记台账；返回后轮次仍在后台推进。
     ///
     /// 返回值是受理结果，不是轮次结果：成员会话已经建好、身份指针已经写好、输入已经交给运行时，
     /// 但 `wait_submission` 在后台任务里等。调用方要"知道这一轮结束了没有"只能查档案与邮箱
@@ -341,7 +397,7 @@ pub trait MemberLifecycle: Send + Sync {
     ) -> Result<(), AgentCoordinationError>;
 }
 
-/// 生命周期层的实现：五个上游服务 + 一份**共享**的轮次台账。
+/// 生命周期层的实现：五个上游服务 + 任务运行时端口 + 一份**共享**的轮次台账。
 ///
 /// 句柄可克隆（内部只有一个 `Arc`）：克隆共享同一份台账，因此协调器可以把同一个层同时交给
 /// 派生路径与终止路径，而不必让某一方持有唯一所有权。
@@ -360,6 +416,10 @@ impl LifecycleLayer {
     /// 账 `drain`。台账关闭仍要显式 [`LifecycleLayer::drain_rounds`]。
     ///
     /// leader 的冻结选项不在这里给：它的来路是协调器（[`LifecycleLayer::set_leader_options`]）。
+    ///
+    /// `task_runtime` 是任务登记簿端口：每一轮受理后按它登记一条任务、结算时按它写终态。宿主没有
+    /// 任务注册表时装配注入 [`DisabledTaskRuntime`](crate::ports::DisabledTaskRuntime)，本层先看
+    /// [`TaskRuntimePort::is_available`] 再决定是否登记——不可用时行为与接线之前完全一致。
     pub fn new(
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
@@ -367,6 +427,7 @@ impl LifecycleLayer {
         mailbox: Arc<dyn Mailbox>,
         identity: Arc<dyn IdentityResolver>,
         ledger: Arc<Mutex<MemberLedger>>,
+        task_runtime: Arc<dyn TaskRuntimePort>,
     ) -> Self {
         Self {
             inner: Arc::new(LifecycleInner {
@@ -376,6 +437,7 @@ impl LifecycleLayer {
                 mailbox,
                 identity,
                 ledger,
+                task_runtime,
                 leader_options: Mutex::new(BTreeMap::new()),
             }),
         }
@@ -459,6 +521,8 @@ struct LifecycleInner {
     /// 用 `std::sync::Mutex` 而不是异步锁：终止路径要在同步上下文里按成员取消在途轮次，且台账的
     /// 临界区只有"查一次状态""登记一个轮次"这类短动作，不跨 `await`（join 在锁外等）。
     ledger: Arc<Mutex<MemberLedger>>,
+    /// 任务登记簿端口：每轮登记一条任务、结算时写终态；不可用时本层不登记任何任务。
+    task_runtime: Arc<dyn TaskRuntimePort>,
     /// 按团队名索引的 leader 冻结选项；没有条目的团队结算不唤醒。
     leader_options: Mutex<BTreeMap<String, AgentOptions>>,
 }
@@ -492,6 +556,8 @@ impl LifecycleInner {
         }
         // 2. 档案：团队标识与成员在册的唯一事实源。
         let manifest = self.archive.load(&team_name).await?;
+        // 任务登记要按 leader 会话认领归属；它在建会话时被移进参数，先留一份。
+        let leader_session = caller_session.clone();
         // 3. 成员会话：会话标识 = 成员代理标识，父会话 = leader 会话。成员行的 `cwd` 与
         //    `initial_task` 有意不参与（成员与 leader 共用目录；初始任务走本轮的 prompt.text），
         //    见模块文档。
@@ -531,13 +597,11 @@ impl LifecycleInner {
         let receipt = match self
             .runtime
             .api
-            .run_agent(RunAgentRequest {
-                session_id: session_id.clone(),
-                prompt: Prompt::text(task_prompt),
-                agent_options: member_options(&member, &caller_agent, &team_name),
-                steer: None,
-                interactive: Some(false),
-            })
+            .run_agent(RunAgentRequest::new(
+                session_id.clone(),
+                Prompt::text(task_prompt),
+                member_options(&member, &caller_agent, &team_name),
+            ))
             .await
         {
             Ok(receipt) => receipt,
@@ -546,19 +610,35 @@ impl LifecycleInner {
                 return Err(crate::error::agent_error(error));
             }
         };
-        // 6. 登记台账：这一轮此后由台账拥有。
+        // 6. 任务登记：只在这一轮已受理之后登记，端口不可用时完全跳过（保持降级行为）。
+        let task_id = self
+            .register_round_task(&team_name, &member, &leader_session)
+            .await;
+        // 7. 登记台账：这一轮此后由台账拥有。
         let round = MemberRound {
             team_name: team_name.clone(),
             member_name: member.name.clone(),
             session_id,
             submission_id: receipt.submission_id.to_string(),
+            task_id: task_id.clone(),
         };
         let settle = settle_future(&self, &round);
         // 锁不跨 `await`：登记是同步动作，之后函数直接返回。
         let mut ledger = lock(&self.ledger);
         if let Err(error) = ledger.spawn(round, settle) {
             // 建会话与提交都发生在取锁之前：这一次"代次刚好在这一刻退出"的竞态会让已经受理的
-            // 运行没有监控任务。运行时会在代次退出时结算它，这里只把事实记下来。
+            // 运行没有监控任务。`MemberLedger::spawn` 只在台账已关闭时失败，也就是代次/台账正在
+            // 退出；这一轮没有结算 future，因此由这里把刚登记的任务收场一次，避免它永远 `Running`。
+            // 用 `stop(Shutdown)` 而不是 `finish(Failed)`：取消不是这一轮执行失败，登记簿的记录
+            // 应当是被终止；也没有第二个结算方会碰到它。
+            drop(ledger);
+            stop_registered_task(
+                self.task_runtime.as_ref(),
+                &team_name,
+                &member.name,
+                task_id.as_ref(),
+                CancelOrigin::Shutdown,
+            );
             tracing::warn!(
                 team_name = %team_name,
                 member_name = %member.name,
@@ -572,8 +652,69 @@ impl LifecycleInner {
             name: member.name,
             member_agent_id: member.member_agent_id,
             color: member.color,
-            task_id: None,
+            task_id,
         })
+    }
+
+    /// 为这一轮登记一条任务，并把编号写回名册里的成员行；端口不可用时返回 `None`。
+    ///
+    /// **登记上下文**（设计 §7.3 的归属口径，不要改回子会话）：
+    ///
+    /// - `kind = LocalAgent`：成员轮次就是一次本地代理轮次；
+    /// - `description` 是稳定的短句（成员名 + `round`），任务列表直接展示它；
+    /// - `root_session_id` / `owner_session_id` 都是 **leader 会话**：登记簿的 `owner` 是父/leader
+    ///   会话，`task.*` 的 `sessionID` 与按会话清理都记在它名下；
+    /// - `parent_session_id = Some(leader 会话)`：成员会话是 leader 会话的子会话；
+    /// - `tool_call = None`：成员派生不是工具调用；
+    /// - `counts_as_subagent = false`：团队成员**不计入**会话的并发子代理数。
+    ///
+    /// 登记成功后把编号写回 [`Member::task_id`]（CAS 循环，见 [`write_member_task`]）：终止路径
+    /// 按名册里的编号请求 `stop`，编号不落盘就停不掉任务。
+    ///
+    /// 端口可用但登记失败时只记 WARN 并返回 `None`（本轮不登记任务，仍由成员台账推进与结算）；
+    /// 编号写回名册失败时同样只记 WARN，但**仍然返回**这个编号——任务已登记、本轮结算会用它，
+    /// 只是终止路径从名册读不到它。两者都不伪造编号。
+    async fn register_round_task(
+        &self,
+        team_name: &str,
+        member: &Member,
+        leader_session: &SessionId,
+    ) -> Option<TaskId> {
+        if !self.task_runtime.is_available() {
+            return None;
+        }
+        let registration = TaskRegistration {
+            kind: TaskKind::LocalAgent,
+            description: format!("{} round", member.name),
+            root_session_id: leader_session.clone(),
+            owner_session_id: leader_session.clone(),
+            parent_session_id: Some(leader_session.clone()),
+            tool_call: None,
+            counts_as_subagent: false,
+        };
+        let task_id = match self.task_runtime.register(registration) {
+            Ok(receipt) => receipt.handle.task_id,
+            Err(error) => {
+                tracing::warn!(
+                    team_name,
+                    member_name = %member.name,
+                    code = crate::error::task_error(error).code(),
+                    "a member round could not be registered in the task registry"
+                );
+                return None;
+            }
+        };
+        if let Err(error) =
+            write_member_task(&*self.archive, team_name, &member.name, &task_id).await
+        {
+            tracing::warn!(
+                team_name,
+                member_name = %member.name,
+                code = error.code(),
+                "the task id of a member round could not be written back to the roster"
+            );
+        }
+        Some(task_id)
     }
 
     /// 撤掉一个半成品成员的归属指针；失败只记 WARN。
@@ -625,10 +766,20 @@ impl LifecycleInner {
     }
 
     /// 已执行报告的结算：完成与被停下的轮次报成功（摘要取回复正文），其余报失败。
+    ///
+    /// 任务登记簿的结算先于名册：`Completed` / `Stopped` 都结算成 `TaskTerminalStatus::Completed`
+    /// （被预算或调用方停下的轮次完成了它的工作，不是执行失败），摘要与用量取运行报告；失败分支
+    /// 走 [`LifecycleInner::settle_failed`]。
     async fn settle_executed(&self, round: &MemberRound, run: RunReport) {
         match run.outcome {
             LoopOutcome::Completed => {
                 let summary = summary(run.reply.as_deref());
+                self.settle_task(
+                    round,
+                    TaskTerminalStatus::Completed,
+                    summary.clone(),
+                    Some(run.usage),
+                );
                 let settled = self
                     .finish(
                         &round.team_name,
@@ -644,6 +795,12 @@ impl LifecycleInner {
             }
             LoopOutcome::Stopped => {
                 let summary = summary(run.reply.as_deref());
+                self.settle_task(
+                    round,
+                    TaskTerminalStatus::Completed,
+                    summary.clone(),
+                    Some(run.usage),
+                );
                 let settled = self
                     .finish(
                         &round.team_name,
@@ -664,7 +821,10 @@ impl LifecycleInner {
     }
 
     /// 失败轮次的结算：成员仍回到 `idle`（档案三态里没有失败），汇报带 `failed` 与稳定说明。
+    ///
+    /// 任务登记簿同样先结算成 `Failed`（摘要与用量都为 `None`：失败轮次没有可交付的结果）。
     async fn settle_failed(&self, round: &MemberRound, reason: &str) {
+        self.settle_task(round, TaskTerminalStatus::Failed, None, None);
         let settled = self
             .finish(
                 &round.team_name,
@@ -679,11 +839,46 @@ impl LifecycleInner {
         }
     }
 
+    /// 把这一轮的终态写进任务登记簿；这一轮没有登记任务（端口不可用或登记失败）时什么也不做。
+    ///
+    /// 返回值刻意丢弃：并发 `stop` 抢先时登记簿给出的是它自己的记录，把返回值当事实会制造第二个
+    /// 事实源（与后台监控台账同一口径）。失败只记 WARN——结算没有接收方，重试只会把同一条终态
+    /// 写两次；任务登记簿的收场不再阻塞名册与汇报。
+    fn settle_task(
+        &self,
+        round: &MemberRound,
+        status: TaskTerminalStatus,
+        summary: Option<String>,
+        usage: Option<UsageSummary>,
+    ) {
+        let Some(task_id) = round.task_id.as_ref() else {
+            return;
+        };
+        let result = TaskTerminalResult {
+            status,
+            summary,
+            usage,
+        };
+        if let Err(error) = self.task_runtime.finish(
+            &TaskHandle {
+                task_id: task_id.clone(),
+            },
+            result,
+        ) {
+            tracing::warn!(
+                team_name = %round.team_name,
+                member_name = %round.member_name,
+                code = crate::error::task_error(error).code(),
+                "the task of a settled member round could not be finished in the task registry"
+            );
+        }
+    }
+
     /// 结算的公共部分：名册置 `idle`（CAS 重试）、写一条 idle 汇报、必要时唤醒 leader。
     ///
-    /// 顺序不能换：先名册（带 revision 的 CAS 循环）、再汇报、最后唤醒——唤醒的作用是让 leader
-    /// 去读邮箱，汇报没落盘就唤醒等于叫它白跑一趟。名册写稳之后即使汇报失败，成员也已经是
-    /// `idle`（宁可少一条汇报，也不让"汇报说空闲、名册说运行中"）。
+    /// 顺序不能换：先名册（带 revision 的 CAS 循环）、再汇报、最后唤醒——唤醒的作用是让 leader 去
+    /// 读邮箱，汇报没落盘就唤醒等于叫它白跑一趟。名册写稳之后即使汇报失败，成员也已经是 `idle`
+    /// （宁可少一条汇报，也不让"汇报说空闲、名册说运行中"）。
     async fn finish(
         &self,
         team_name: &str,
@@ -762,7 +957,7 @@ impl LifecycleInner {
     /// `false`。**不读归属指针**——那条指针是成员身份的来路，leader 是主会话本身。
     ///
     /// 提交用 `steer: Some(true)`：leader 已经 `Idle`，插队与排队等价，但显式给值让语义不依赖
-    /// 缺省；`interactive` 留空，实例的交互式语义在首次受理时已冻结，唤醒不该改它。
+    /// 缺省；交互式语义属于进程的启动方式，唤醒请求不需要也不携带它。
     async fn wake_leader(
         &self,
         team_name: &str,
@@ -796,13 +991,11 @@ impl LifecycleInner {
         match self
             .runtime
             .api
-            .run_agent(RunAgentRequest {
-                session_id: leader_session.clone(),
-                prompt: Prompt::text(wake_prompt.to_owned()),
-                agent_options: leader_options,
-                steer: Some(true),
-                interactive: None,
-            })
+            .run_agent(run_request(
+                leader_session.clone(),
+                Prompt::text(wake_prompt.to_owned()),
+                leader_options,
+            ))
             .await
         {
             Ok(_) => Ok(true),
@@ -1067,6 +1260,52 @@ pub(crate) async fn write_member_status(
     })
 }
 
+/// 把一轮登记的任务编号写回名册里的成员行，并在重读确认之后返回。
+///
+/// 与 [`write_member_status`] 同一套 CAS 循环（读 → 改 → 带读到的 revision 写 → 重读确认），
+/// 理由也相同：[`TeamArchive::save`](super::archive::TeamArchive::save) 在版本冲突时按磁盘优先
+/// 合并并照样返回 `Ok`，并发写者会静默把这次编号写入吞回去。
+///
+/// 编号必须落盘才能被终止路径看到：[`ShutdownCoordinator`](super::ShutdownCoordinator) 只按名册
+/// 里的 [`Member::task_id`] 请求 `stop`。成员不在册时返回 `MemberNotFound`（重试也写不回来）；
+/// 三次写入都没能确认时返回 `Internal { detail: "the member roster changed concurrently" }`。
+pub(crate) async fn write_member_task(
+    archive: &dyn TeamArchive,
+    team_name: &str,
+    member_name: &str,
+    task_id: &TaskId,
+) -> Result<(), AgentCoordinationError> {
+    for _ in 0..ROSTER_ATTEMPTS {
+        let manifest = archive.load(team_name).await?;
+        let Some(position) = manifest
+            .members
+            .iter()
+            .position(|member| member.name == member_name)
+        else {
+            return Err(member_not_found(team_name, member_name));
+        };
+        let revision = manifest.revision;
+        let mut next = manifest;
+        next.members[position].task_id = Some(task_id.clone());
+        next.members[position].updated_at = Utc::now();
+        archive.save(next, revision).await?;
+        let stored = archive.load(team_name).await?;
+        let Some(member) = stored
+            .members
+            .iter()
+            .find(|member| member.name == member_name)
+        else {
+            return Err(member_not_found(team_name, member_name));
+        };
+        if member.task_id.as_ref() == Some(task_id) {
+            return Ok(());
+        }
+    }
+    Err(AgentCoordinationError::Internal {
+        detail: ROSTER_CONCURRENT.to_owned(),
+    })
+}
+
 /// 把成员从名册里移除，返回移除之后的档案。
 ///
 /// 与 [`write_member_status`] 同一套 CAS 循环（读 → 改 → 带读到的 revision 写 → 重读确认），
@@ -1132,9 +1371,11 @@ fn member_not_found(team_name: &str, member_name: &str) -> AgentCoordinationErro
     }
 }
 
-/// 成员模型的翻译：`Inherit` 与未指定一样交给运行时默认，`Specific` 原样给三个字段。
+/// 成员模型的翻译：`Inherit` 与未指定一样交给运行时默认，`Specific` 换成运行期形状。
 ///
-/// `max_tokens` 恒为 `None`：成员行的模型选择里没有这个字段，编造一个上界会悄悄改变输出预算。
+/// 模型域引用与运行期形状在契约边界转换：接入标识原样透传，`reasoning_effort` 保持
+/// 成员行声明的取值；`max_tokens` 恒为 `None`——成员行的模型选择里没有这个字段，编造一个
+/// 上界会悄悄改变输出预算。
 fn member_model(model: Option<&MemberModel>) -> Option<ModelRef> {
     match model {
         None | Some(MemberModel::Inherit) => None,
@@ -1218,3 +1459,14 @@ fn closed_ledger() -> AgentCoordinationError {
 #[cfg(test)]
 #[path = "../../tests/unit/team/lifecycle/tests.rs"]
 mod tests;
+
+/// 组装一次 leader 唤醒的提交：显式插队，交互式语义取自进程的启动上下文。
+fn run_request(
+    session_id: SessionId,
+    prompt: Prompt,
+    agent_options: AgentOptions,
+) -> RunAgentRequest {
+    let mut request = RunAgentRequest::new(session_id, prompt, agent_options);
+    request.steer = Some(true);
+    request
+}

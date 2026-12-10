@@ -148,7 +148,11 @@ impl TranscriptModelSession<'_> {
         let mut row = DbRecord::from(self.key());
         row.insert(
             "provider_id".into(),
-            DbValue::Text(model.provider_id.clone()),
+            model
+                .provider_id
+                .as_ref()
+                .map(|provider_id| DbValue::Text(provider_id.clone()))
+                .unwrap_or(DbValue::Null),
         );
         row.insert("model_id".into(), DbValue::Text(model.model_id.clone()));
         row
@@ -170,10 +174,14 @@ impl TranscriptModelSession<'_> {
         else {
             return Ok(None);
         };
-        let (Some(DbValue::Text(provider_id)), Some(DbValue::Text(model_id))) =
-            (row.remove("provider_id"), row.remove("model_id"))
-        else {
+        let Some(DbValue::Text(model_id)) = row.remove("model_id") else {
             return Err(TranscriptModelError::Unavailable);
+        };
+        let provider_id = match row.remove("provider_id") {
+            Some(DbValue::Text(provider_id)) => Some(provider_id),
+            // 省略接入标识是合法的选模结果；列类型不对才是数据损坏。
+            None | Some(DbValue::Null) => None,
+            Some(_) => return Err(TranscriptModelError::Unavailable),
         };
         Ok(Some(ModelRef {
             provider_id,

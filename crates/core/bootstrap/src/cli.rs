@@ -710,7 +710,11 @@ async fn run_service(
         bind,
         &bearer,
         &profile,
-        TrustedStartupPlugins::for_cli(trust, feature_flags),
+        TrustedStartupPlugins::for_cli(
+            trust,
+            feature_flags,
+            headless::launch_mode(headless.is_some()),
+        ),
         prepare_runtime,
         prepare,
     )

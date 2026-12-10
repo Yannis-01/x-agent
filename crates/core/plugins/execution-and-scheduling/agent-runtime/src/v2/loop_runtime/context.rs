@@ -104,6 +104,12 @@ impl LoopContext {
     pub fn agent_context(&self) -> &AgentContext {
         &self.input.agent_context
     }
+    /// 读取本次 Run 的会话/代理继承树；未登记或旧快照没有该字段时为空。
+    ///
+    /// 树在一次 Run 内不变：`AgentContext` 在 Run 开始时现拼，结构事实由此固定。
+    pub fn inheritance_tree(&self) -> Option<&InheritanceTree> {
+        self.input.agent_context.inheritance_tree.as_ref()
+    }
     /// 同步检查本 Run 是否已经收到取消信号。
     pub fn is_cancelled(&self) -> bool {
         self.input.cancellation.is_cancelled()

@@ -118,7 +118,6 @@ async fn endpoints_reject_ambiguous_routing_and_missing_workspace() {
         "/api/v2/event?workspace=C:/work&directory=C:/other",
         "/api/v2/event?directory=C:/work&session_id=old",
         "/api/v2/global/event?directory=C:/work",
-        "/api/v2/event/snapshot?directory=C:/work",
         "/api/v2/event?workspace=relative",
         "/api/v2/global/event?session_id=old",
     ] {

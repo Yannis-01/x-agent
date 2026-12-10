@@ -1,10 +1,18 @@
-//! 有界事件分帧。只在完整空行结束后交付 data，保留跨读取的 UTF-8 字节。
+//! SSE 事件分帧。只在完整空行结束后交付 data，保留跨读取的 UTF-8 字节。
 
 use bytes::{Buf, Bytes};
 use core_contracts::ErrorCategory;
 
-const MAX_FIELD_BYTES: usize = 512 * 1024;
-const MAX_EVENT_BYTES: usize = 512 * 1024;
+// Keep small allocations for subsequent fields and events.
+const MAX_RETAINED_CAPACITY: usize = 64 * 1024;
+
+fn reset_buffer(buffer: &mut Vec<u8>) {
+    if buffer.capacity() > MAX_RETAINED_CAPACITY {
+        *buffer = Vec::new();
+    } else {
+        buffer.clear();
+    }
+}
 
 #[derive(Default)]
 pub(super) struct Decoder {
@@ -37,18 +45,15 @@ impl Decoder {
             }
             if matches!(byte, b'\r' | b'\n') {
                 self.skip_lf = byte == b'\r';
-                if self.finish_line()? {
+                if self.finish_line() {
                     bytes.advance(index + 1);
                     let event = receive(&self.data, self.event.as_deref());
-                    self.data.clear();
+                    reset_buffer(&mut self.data);
                     self.has_data = false;
                     self.event = None;
                     return event.map(Some);
                 }
             } else {
-                if self.line.len() == MAX_FIELD_BYTES {
-                    return Err(ErrorCategory::ResourceExhausted);
-                }
                 self.line.push(byte);
             }
         }
@@ -56,7 +61,7 @@ impl Decoder {
         Ok(None)
     }
 
-    fn finish_line(&mut self) -> Result<bool, ErrorCategory> {
+    fn finish_line(&mut self) -> bool {
         let line = if std::mem::replace(&mut self.started, true) {
             self.line.as_slice()
         } else {
@@ -65,12 +70,12 @@ impl Decoder {
                 .unwrap_or(&self.line)
         };
         if line.is_empty() {
-            self.line.clear();
+            reset_buffer(&mut self.line);
             let emit = self.has_data || self.event.as_deref() == Some("error");
             if !emit {
                 self.event = None;
             }
-            return Ok(emit);
+            return emit;
         }
         let field_end = line
             .iter()
@@ -81,9 +86,6 @@ impl Decoder {
         let value = value.strip_prefix(b" ").unwrap_or(value);
         match name {
             b"data" => {
-                if self.data.len() + value.len() + usize::from(self.has_data) > MAX_EVENT_BYTES {
-                    return Err(ErrorCategory::ResourceExhausted);
-                }
                 if self.has_data {
                     self.data.push(b'\n');
                 }
@@ -93,8 +95,8 @@ impl Decoder {
             b"event" => self.event = std::str::from_utf8(value).ok().map(str::to_owned),
             _ => {}
         }
-        self.line.clear();
-        Ok(false)
+        reset_buffer(&mut self.line);
+        false
     }
 }
 

@@ -59,7 +59,7 @@ async fn verify_lifecycle() {
     let config = load_config();
     let default = config.default_model().clone();
     let glm = ModelRef {
-        provider_id: "volcano".into(),
+        provider_id: Some("volcano".into()),
         model_id: SECOND_MODEL.into(),
     };
     {
@@ -161,7 +161,7 @@ async fn verify_registration_conflict(
     glm: ModelRef,
 ) {
     let occupied = ModelProviderInfo {
-        id: glm.provider_id,
+        id: glm.provider_id.unwrap(),
         name: "Occupied".into(),
         models: vec![glm.model_id.clone()],
         default_model: glm.model_id.clone(),

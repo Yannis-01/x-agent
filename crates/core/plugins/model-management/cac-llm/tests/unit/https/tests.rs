@@ -878,6 +878,17 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
                 if body["target"] == "blocked" {
                     return (StatusCode::SERVICE_UNAVAILABLE, "fixture failure").into_response();
                 }
+                if body["target"] == "large_stream" {
+                    let frames = (0..8000)
+                        .map(|_| format!(": {}\n\n", "x".repeat(192)))
+                        .chain(std::iter::once(
+                            "event: answer\ndata: fixture output\n\n".to_owned(),
+                        ));
+                    let body = axum::body::Body::from_stream(stream::iter(
+                        frames.map(Ok::<_, std::convert::Infallible>),
+                    ));
+                    return ([(header::CONTENT_TYPE, EVENT_STREAM)], body).into_response();
+                }
                 let event_stream = match body["target"].as_str().unwrap() {
                     "truncated" => "event: usage\ndata: receipt\n\n",
                     "failed" => "event: usage\ndata: receipt\n\nevent: failed\ndata: failed\n\n",
@@ -939,6 +950,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
     let messages = [KernelMessage::User("hello".into())];
     for model in [
         "allowed",
+        "large_stream",
         "blocked",
         "truncated",
         "failed",
@@ -964,7 +976,7 @@ async fn native_codec_receives_https_frames_and_normalizes_failed_statuses() {
             .collect()
             .await;
         match model {
-            "allowed" => assert!(
+            "allowed" | "large_stream" => assert!(
                 matches!(chunks.as_slice(), [ModelChunk::Finish(Ok(reply))]
                 if matches!(&reply.action, core_contracts::ModelAction::Final(text) if text == "fixture output")),
                 "{chunks:?}"
@@ -1509,14 +1521,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 .build(),
         );
     let model = ModelRef {
-        provider_id: "fixture".into(),
+        provider_id: Some("fixture".into()),
         model_id: "chat".into(),
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(gateway.model(model.model_id.clone()).unwrap());
     let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "Fixture".into(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),

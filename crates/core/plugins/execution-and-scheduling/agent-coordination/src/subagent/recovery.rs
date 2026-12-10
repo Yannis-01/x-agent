@@ -284,13 +284,11 @@ impl SubagentRecovery for RecoveryLayer {
             let receipt = match self
                 .runtime
                 .api
-                .run_agent(RunAgentRequest {
-                    session_id: session_id.clone(),
-                    prompt: Prompt::text(message),
-                    agent_options: agent_options(&record.plan),
-                    steer: None,
-                    interactive: None,
-                })
+                .run_agent(RunAgentRequest::new(
+                    session_id.clone(),
+                    Prompt::text(message),
+                    agent_options(&record.plan),
+                ))
                 .await
             {
                 Ok(receipt) => receipt,

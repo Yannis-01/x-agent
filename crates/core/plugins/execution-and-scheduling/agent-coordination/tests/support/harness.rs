@@ -11,19 +11,24 @@
 //! `SubagentForm::Background` 计划），执行层却发现端口不可用，于是按同步执行。
 //!
 //! 用例通常只需要两件事：用装配好的链路走完“定义 → 门控 → 计划 → 执行”，然后对
-//! [`Harness::runtime`]、[`Harness::session`]、[`Harness::tasks`] 与 [`Harness::fork`] 的记录
-//! 断言。需要精确控制计划（例如同一子代理身份被两次派发）时，用 [`Harness::execute`] 直接
-//! 投递计划。
+//! [`Harness::runtime`]、[`Harness::session`]（含分叉请求）与 [`Harness::tasks`] 的记录断言。
+//! 需要精确控制计划（例如同一子代理身份被两次派发）时，用 [`Harness::execute`] 直接投递计划。
 
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
-    CallerContext, DispatchInput, DispatchResult, RunMode,
+    BoxFuture, CallerContext, DispatchInput, DispatchResult, RunMode, SubagentMetadataStore,
+    SubagentResult, SubagentStatus, SubagentTask,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
-use context_management_contracts::session::service::{SessionForkService, SessionService};
-use core_contracts::{AgentId, SessionId};
+use context_management_contracts::session::service::SessionService;
+use core_contracts::{AgentId, CancellationToken, SessionId};
+use fs_contracts::FileSystemService;
 use subagent_management_contracts::{AgentDefinition, SubagentCatalogService};
 
 use codeagent_plugin_agent_coordination::GateSettings;
@@ -36,15 +41,18 @@ use codeagent_plugin_agent_coordination::subagent::execute_sync::{
 };
 use codeagent_plugin_agent_coordination::subagent::gating::DispatchGate;
 use codeagent_plugin_agent_coordination::subagent::recovery::RecoveryLayer;
-use codeagent_plugin_agent_coordination::subagent::result::{ResultLayer, SubagentResults};
-use codeagent_plugin_agent_coordination::subagent::types::DispatchPlan;
+use codeagent_plugin_agent_coordination::subagent::result::{
+    BackgroundSettlement, ResultLayer, SubagentResults, TerminationClaim,
+};
+use codeagent_plugin_agent_coordination::subagent::types::{DispatchPlan, DispatchRecord};
 use codeagent_plugin_agent_coordination::subagent::{
-    BackgroundExecution, InheritedExecution, SubagentCoordinator, SubagentPorts,
+    BackgroundExecution, BackgroundLedger, InheritedExecution, MetadataStoreLayer,
+    MockSessionDataDirectory, SubagentCoordinator, SubagentPorts,
 };
 
 use super::fake_services::{
-    FakeAgentRuntime, FakeCatalog, FakeSession, FakeSessionFork, FakeTaskRuntime,
-    agent_runtime_service, catalogue_service, session_fork_service, session_service,
+    DiskFileStore, FakeAgentRuntime, FakeCatalog, FakeSession, FakeTaskRuntime,
+    agent_runtime_service, catalogue_service, session_service,
 };
 
 /// 默认调用方的父会话标识。
@@ -58,14 +66,12 @@ const DEFAULT_AGENT_TYPE: &str = "reviewer";
 pub struct Harness {
     /// 运行时替身：记录提交、脚本化终态。
     pub runtime: FakeAgentRuntime,
-    /// 会话替身：记录创建参数。
+    /// 会话替身：记录创建参数与继承型的分叉请求（源会话 + `ForkOptions`）。
     pub session: FakeSession,
     /// 定义目录服务：用例可继续从它取定义。
     pub catalog: SubagentCatalogService,
     /// 任务运行时替身：记录登记、推进与结算，按构造决定宿主能力。
     pub tasks: FakeTaskRuntime,
-    /// 会话分叉替身：记录被分叉的源会话，按脚本给出结果。
-    pub fork: FakeSessionFork,
     /// 定义层：按 `agent_type` 解析定义。
     definition: DefinitionLayer,
     /// 门控句柄：派发层与结果层/恢复层共享同一份台账。
@@ -75,11 +81,23 @@ pub struct Harness {
     /// 同步执行：建子会话、跑一次、投影结果。
     execution: SyncExecution,
     /// 结果层：三种执行形态把 submission 标识写回同一份台账。
+    ///
+    /// 外层是 [`RefusingNotify`]：用例可以让下一次 `notify_terminal` 失败（见
+    /// [`Harness::script_notify_failure`]），其余调用原样转发给同一份真实结果层。
     results: Arc<dyn SubagentResults>,
+    /// 结果层通知脚本：下一次 `notify_terminal` 是否失败。
+    refuse_notify: Arc<AtomicBool>,
+    /// 后台监控台账：后台与继承型受理后由它等终态并结算；用例可经
+    /// [`Harness::background_ledger`] 取同一份来做取消与 join 断言。
+    background_ledger: Arc<BackgroundLedger>,
     /// 运行时服务：同步、后台与继承型共用同一份，符合“一个进程一个服务实例”。
     runtime_service: Arc<AgentRuntimeService>,
     /// 会话服务：同步与后台的建会话入口。
     session_service: Arc<SessionService>,
+    /// 元数据存储：三种执行形态在建出子会话之后把元数据落到这里的临时目录。
+    metadata: Arc<dyn SubagentMetadataStore>,
+    /// 元数据落盘的临时目录；`Drop` 时清理。
+    metadata_directory: tempfile::TempDir,
     /// 最近一次派发算出的计划；供用例断言计划里携带的调用方关系。
     last_plan: Mutex<Option<DispatchPlan>>,
 }
@@ -129,13 +147,32 @@ impl Harness {
         let gate = Arc::new(DispatchGate::new(gates));
         let runtime_service = Arc::new(agent_runtime_service(runtime.clone()));
         let session_service = Arc::new(session_service(session.clone()));
-        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
+        let result_layer: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
+        let refuse_notify = Arc::new(AtomicBool::new(false));
+        let results: Arc<dyn SubagentResults> = Arc::new(RefusingNotify {
+            inner: result_layer,
+            refuse_next: Arc::clone(&refuse_notify),
+        });
+        // 后台监控台账与执行层共用同一个任务端口替身：结算记录因此落在 `tasks` 上。
+        let background_ledger = Arc::new(BackgroundLedger::new(
+            CancellationToken::new(),
+            Arc::new(tasks.clone()),
+        ));
+        // 元数据落在一个独立的临时目录里：用例据此断言目录与文件真的被建出来，且互不污染。
+        let metadata_directory =
+            tempfile::TempDir::new().expect("a temporary directory is available");
+        let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
+            Arc::new(FileSystemService::new(DiskFileStore::new())),
+            Arc::new(MockSessionDataDirectory::new(
+                metadata_directory.path().to_path_buf(),
+            )),
+            CancellationToken::new(),
+        ));
         Self {
             runtime: runtime.clone(),
             session: session.clone(),
             catalog: catalog.clone(),
             tasks,
-            fork: FakeSessionFork::new(),
             definition: DefinitionLayer::new(catalog, None),
             gate: Arc::clone(&gate),
             dispatch: DispatchLayer::new(gate, gates, background_enabled),
@@ -143,10 +180,15 @@ impl Harness {
                 runtime_service.clone(),
                 session_service.clone(),
                 Arc::clone(&results),
+                Arc::clone(&metadata),
             ),
             results,
+            refuse_notify,
+            background_ledger,
             runtime_service,
             session_service,
+            metadata,
+            metadata_directory,
             last_plan: Mutex::new(None),
         }
     }
@@ -162,6 +204,35 @@ impl Harness {
     /// 结果层：与本装配的派发链路共用同一份台账。
     pub fn results(&self) -> ResultLayer {
         ResultLayer::new(self.gate())
+    }
+
+    /// 脚本化：让下一次经装配结果层发出的 `notify_terminal` 失败一次。
+    ///
+    /// 终止链路的 `notify_terminal` 排在 `stop_task` 之后；用例用它复现“任务已经停止、终止通知
+    /// 失败”的路径，断言终止认领不会被回滚（见 `subagent_lifecycle.rs`）。只生效一次，失败之后
+    /// 的调用照常转发。
+    pub fn script_notify_failure(&self) {
+        self.refuse_notify.store(true, Ordering::SeqCst);
+    }
+
+    /// 后台监控台账：与本装配的后台/继承型执行共用同一份。
+    ///
+    /// 用例用它做两件事：等监控任务把记录结算成终态，或在代次退出场景里 `cancel_all` + `drain`
+    /// 断言 join 真的发生。
+    pub fn background_ledger(&self) -> Arc<BackgroundLedger> {
+        Arc::clone(&self.background_ledger)
+    }
+
+    /// 元数据存储：与三种执行形态共用同一份。
+    ///
+    /// 用例用它直接读回"执行层写下的那份元数据"，不必经过私有实现。
+    pub fn metadata(&self) -> Arc<dyn SubagentMetadataStore> {
+        Arc::clone(&self.metadata)
+    }
+
+    /// 元数据落盘的项目根目录；会话目录是它下面的 `{session_id}`。
+    pub fn metadata_root(&self) -> &Path {
+        self.metadata_directory.path()
     }
 
     /// 恢复层：共用同一份台账与同一组上游服务。
@@ -187,30 +258,45 @@ impl Harness {
                 self.runtime_service.clone(),
                 self.session_service.clone(),
                 Arc::clone(&self.results),
+                Arc::clone(&self.metadata),
             )),
             background: Arc::new(BackgroundExecution::new(
                 self.runtime_service.clone(),
                 self.session_service.clone(),
                 Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
+                Arc::clone(&self.background_ledger),
+                Arc::clone(&self.metadata),
             )),
             inherited: Arc::new(InheritedExecution::new(
                 self.runtime_service.clone(),
                 self.session_service.clone(),
-                Some(self.fork_service()),
                 Arc::new(self.tasks.clone()),
                 Arc::clone(&self.results),
+                Arc::clone(&self.background_ledger),
+                Arc::clone(&self.metadata),
             )),
-            results: Arc::new(self.results()),
+            // 协调器与执行层、监控台账共用同一份（被装饰的）结果层：终止的认领、收场与
+            // `notify_terminal` 因此都经过同一个装饰入口，脚本化失败才能覆盖到 terminate。
+            results: Arc::clone(&self.results),
             recovery: Arc::new(self.recovery()),
             task_runtime: Arc::new(self.tasks.clone()),
             runtime: self.runtime_service.clone(),
         })
     }
 
-    /// 把本装配的会话分叉替身包装成执行层要的服务句柄。
-    pub fn fork_service(&self) -> Arc<SessionForkService> {
-        Arc::new(session_fork_service(self.fork.clone()))
+    /// 把本装配的会话服务、任务运行时替身、结果层与元数据存储装成继承型执行。
+    ///
+    /// 子会话由同一份会话服务分叉产生（`fork_session`），不再有独立的分叉服务槽。
+    fn inherited(&self) -> InheritedExecution {
+        InheritedExecution::new(
+            self.runtime_service.clone(),
+            self.session_service.clone(),
+            Arc::new(self.tasks.clone()),
+            Arc::clone(&self.results),
+            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.metadata),
+        )
     }
 
     /// 解析定义 → 派发门控 → 同步执行，返回执行结果。
@@ -254,14 +340,14 @@ impl Harness {
 
     /// 解析定义 → 派发门控 → 继承型执行，返回执行结果。
     ///
-    /// `fork` 为 `None` 时模拟宿主不提供会话分叉能力；执行层必须在分叉之前拒绝，因此此时
-    /// [`Harness::fork`] 的调用记录必然为空。槽位释放时机与 [`Harness::dispatch_background`]
-    /// 相同：`execute` 返回（受理）即归还，运行继续在任务侧推进（裁决 48）。
+    /// 分叉由会话替身的 `fork_session` 完成（脚本化成功或错误见 [`FakeSession`]）；执行层必须在
+    /// 分叉之前拒绝“任务运行时不可用”的请求，因此那种情况下 [`Harness::session`] 的分叉记录
+    /// 必然为空。槽位释放时机与 [`Harness::dispatch_background`] 相同：`execute` 返回（受理）
+    /// 即归还，运行继续在任务侧推进（裁决 48）。
     pub async fn dispatch_inherited(
         &self,
         input: DispatchInput,
         caller: CallerContext,
-        fork: Option<Arc<SessionForkService>>,
     ) -> Result<DispatchResult, AgentCoordinationError> {
         let resolved = self
             .definition
@@ -272,7 +358,7 @@ impl Harness {
             .route_and_gate(resolved, &input, &caller)
             .await?;
         self.record_plan(&planned.plan);
-        let result = self.inherited(fork).execute(planned.plan).await;
+        let result = self.inherited().execute(planned.plan).await;
         planned.slot.release();
         result
     }
@@ -315,25 +401,146 @@ impl Harness {
         *self.last_plan.lock().unwrap() = Some(plan.clone());
     }
 
-    /// 用本装配的服务、任务运行时替身与给定分叉服务构造后台执行。
+    /// 用本装配的服务与任务运行时替身构造后台执行。
     fn background(&self) -> BackgroundExecution {
         BackgroundExecution::new(
             self.runtime_service.clone(),
             self.session_service.clone(),
             Arc::new(self.tasks.clone()),
             Arc::clone(&self.results),
+            Arc::clone(&self.background_ledger),
+            Arc::clone(&self.metadata),
         )
     }
+}
 
-    /// 用本装配的服务、任务运行时替身与给定分叉服务构造继承型执行。
-    fn inherited(&self, fork: Option<Arc<SessionForkService>>) -> InheritedExecution {
-        InheritedExecution::new(
-            self.runtime_service.clone(),
-            self.session_service.clone(),
-            fork,
-            Arc::new(self.tasks.clone()),
-            Arc::clone(&self.results),
-        )
+/// 结果层装饰器：可以让下一次 `notify_terminal` 失败一次，其余调用原样转发。
+///
+/// 终止链路的 `notify_terminal` 排在 `stop_task` 之后；用例用它复现“任务已经停止、通知失败”的
+/// 路径（见 [`Harness::script_notify_failure`]），并断言终止认领不会因为通知失败而回滚。失败只
+/// 生效一次，后续调用照常转发。
+struct RefusingNotify {
+    /// 被包装的真实结果层；与台账共享同一份门控。
+    inner: Arc<dyn SubagentResults>,
+    /// 下一次 `notify_terminal` 是否失败；取用后清空。
+    refuse_next: Arc<AtomicBool>,
+}
+
+impl SubagentResults for RefusingNotify {
+    /// 登记直接转发。
+    fn register<'a>(
+        &'a self,
+        plan: DispatchPlan,
+    ) -> BoxFuture<'a, Result<SubagentTask, AgentCoordinationError>> {
+        self.inner.register(plan)
+    }
+
+    /// 脚本化失败一次，其余转发。
+    fn notify_terminal<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        status: SubagentStatus,
+        summary: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        Box::pin(async move {
+            if self.refuse_next.swap(false, Ordering::SeqCst) {
+                return Err(AgentCoordinationError::Internal {
+                    detail: "the terminal notification was refused for the test".to_owned(),
+                });
+            }
+            self.inner.notify_terminal(agent_id, status, summary).await
+        })
+    }
+
+    /// 查询直接转发。
+    fn get_result<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<SubagentResult, AgentCoordinationError>> {
+        self.inner.get_result(agent_id)
+    }
+
+    /// 批量等待直接转发。
+    fn wait_many<'a>(
+        &'a self,
+        agent_ids: &'a [AgentId],
+        timeout: Option<Duration>,
+    ) -> BoxFuture<'a, Result<Vec<SubagentResult>, AgentCoordinationError>> {
+        self.inner.wait_many(agent_ids, timeout)
+    }
+
+    /// 列表直接转发。
+    fn list<'a>(
+        &'a self,
+        parent_session: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Vec<SubagentTask>, AgentCoordinationError>> {
+        self.inner.list(parent_session)
+    }
+
+    /// 记录读取直接转发。
+    fn record<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<DispatchRecord, AgentCoordinationError>> {
+        self.inner.record(agent_id)
+    }
+
+    /// 失败分类直接转发。
+    fn classify_failure<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        error_type: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        self.inner.classify_failure(agent_id, error_type)
+    }
+
+    /// 任务编号直接转发。
+    fn attach_task<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        task_id: TaskId,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        self.inner.attach_task(agent_id, task_id)
+    }
+
+    /// 提交标识直接转发。
+    fn attach_submission<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        submission_id: String,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        self.inner.attach_submission(agent_id, submission_id)
+    }
+
+    /// 标识迁移直接转发。
+    fn rekey<'a>(&'a self, from: &'a AgentId, to: AgentId) -> BoxFuture<'a, ()> {
+        self.inner.rekey(from, to)
+    }
+
+    /// 终止认领直接转发。
+    fn claim_termination<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<TerminationClaim, AgentCoordinationError>> {
+        self.inner.claim_termination(agent_id)
+    }
+
+    /// 认领回滚直接转发。
+    fn release_termination<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+    ) -> BoxFuture<'a, Result<(), AgentCoordinationError>> {
+        self.inner.release_termination(agent_id)
+    }
+
+    /// 后台收场直接转发。
+    fn settle_background<'a>(
+        &'a self,
+        agent_id: &'a AgentId,
+        status: SubagentStatus,
+        summary: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>> {
+        self.inner.settle_background(agent_id, status, summary)
     }
 }
 

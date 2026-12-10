@@ -94,7 +94,7 @@ async fn start(directory: &std::path::Path, upstream: SocketAddr, settings: &str
     // 配置文件里的模型地址只接受 HTTPS，测试没有证书，所以模型通过启动参数传入。
     let config = CatalogConfig {
         default: ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [ProviderRegistration {

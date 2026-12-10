@@ -362,7 +362,6 @@ pub struct RunAgentRequest {
     pub prompt: Prompt,                 // { text: String, parts: Vec<PromptPart> }，v2 Loop 只消费 text
     pub agent_options: AgentOptions,
     pub steer: Option<bool>,            // 插队语义；None 由 Runtime 取缺省
-    pub interactive: Option<bool>,      // None/Some(true)=交互式；Some(false)=CLI/headless（§5.7）
     pub loop_limits: Option<LoopLimits>, // 本次 Run 的预算；None = 引擎默认（契约变更）
 }
 
@@ -420,7 +419,7 @@ pub struct AbortReceipt {
 pub struct AgentSnapshot {
     pub identity: AgentIdentity,            // { runtime_id, session_id, agent_instance_id }
     pub agent_state: AgentState,            // { status: Idle|Busy|RequiresAction, loop_status, agent_status }
-    pub interactive: bool,                  // 实例冻结的交互式语义（§5.7）
+    pub interactive: bool,                  // 进程启动方式决定的交互式语义（§5.7）
 }
 
 /// 运行预算：`RunAgentRequest.loop_limits: Option<LoopLimits>` 按 Run 传入（None = 引擎默认）；

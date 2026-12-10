@@ -87,6 +87,20 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "tool_notebook",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-notebook",
+        crate_name: Some("codeagent_plugin_tool_notebook"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_lsp",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-lsp",
+        crate_name: Some("codeagent_plugin_tool_lsp"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "extension_management",
         domain: "tools-and-extensions",
         directory: "crates/core/plugins/tools-and-extensions/extension-management",
@@ -364,6 +378,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         domain: "task-jobs",
         directory: "crates/core/plugins/task-jobs",
         crate_name: Some("codeagent_plugin_task_jobs"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
+        plugin_id: "tool_deferred_discovery",
+        domain: "tools-and-extensions",
+        directory: "crates/core/plugins/tools-and-extensions/tool-deferred-discovery",
+        crate_name: Some("codeagent_plugin_tool_deferred_discovery"),
         delivered: true,
     },
     LogicalPluginDescriptor {

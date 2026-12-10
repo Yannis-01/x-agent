@@ -24,9 +24,12 @@
 //! 1. 用计划里的标识建子会话：`session_id = agent_id`（子代理标识等于子会话标识）、
 //!    `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
 //!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
-//! 2. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source = "subagent"`）。
-//! 3. 以受理回执里的 `submission_id` 等待终态。
-//! 4. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
+//! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
+//!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
+//!    失败只记 WARN，不改写派发结果。
+//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source = "subagent"`）。
+//! 4. 以受理回执里的 `submission_id` 等待终态。
+//! 5. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
 //!
 //! `duration_ms` 从本方法进入开始计时（含建会话），是本执行层能观察到的整段耗时；它不是
 //! 模型或工具的净执行时间。
@@ -57,10 +60,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::subagent::{BoxFuture, DispatchResult, SubagentForm, SyncResult};
+use agent_coordination_contracts::subagent::{
+    BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, NotProcessedReason, Prompt,
-    RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
+    AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef, NotProcessedReason,
+    Prompt, RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::PermissionMode;
@@ -68,6 +73,7 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
 
+use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
@@ -106,10 +112,12 @@ pub struct SyncExecution {
     session: Arc<SessionService>,
     /// 结果层：把这次运行的 submission 标识写回台账。
     results: Arc<dyn SubagentResults>,
+    /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘。
+    metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl SyncExecution {
-    /// 用运行时、会话服务与结果层的 `Arc` 构造同步执行。
+    /// 用运行时、会话服务、结果层与元数据存储的 `Arc` 构造同步执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把与结果层**同一份**台账的结果层交给这里；
     /// 测试按同样的形状包装替身。
@@ -117,11 +125,13 @@ impl SyncExecution {
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         results: Arc<dyn SubagentResults>,
+        metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
             runtime,
             session,
             results,
+            metadata,
         }
     }
 }
@@ -137,16 +147,18 @@ impl SubagentExecution for SyncExecution {
             // 子代理标识同时就是子会话标识；这里只换标识类型，不改值。
             let session_id = create_child_session(&self.session, &plan).await?;
 
+            // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记 WARN，
+            // 元数据是旁路事实，不改写派发结果。
+            record_metadata(self.metadata.as_ref(), &plan).await;
+
             let receipt = self
                 .runtime
                 .api
-                .run_agent(RunAgentRequest {
-                    session_id: session_id.clone(),
-                    prompt: Prompt::text(plan.input.task_prompt.clone()),
-                    agent_options: agent_options(&plan),
-                    steer: None,
-                    interactive: None,
-                })
+                .run_agent(RunAgentRequest::new(
+                    session_id.clone(),
+                    Prompt::text(plan.input.task_prompt.clone()),
+                    agent_options(&plan),
+                ))
                 .await
                 .map_err(crate::error::agent_error)?;
             // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的这次提交。
@@ -224,8 +236,12 @@ pub(crate) async fn create_child_session(
 /// 把计划里的执行选项翻译成运行时 [`AgentOptions`]。
 ///
 /// 字段一一对应：身份取计划里的标识（标识类型不同，只换类型不改值）；`agent_type` 取请求
-/// 原始值，未声明时按通用代理；系统提示、工具策略与模型原样透传；`extras` 留空，因为定义
+/// 原始值，未声明时按通用代理；系统提示与工具策略原样透传；`extras` 留空，因为定义
 /// 层目前不产生扩展值；`source` 固定 [`SOURCE`]，使实例复用比较能识别来源。
+///
+/// 模型在契约边界转换一次：计划里的 [`core_contracts::ModelRef`] 是模型域引用（接入标识
+/// 可省略），运行时 [`AgentOptions::model`] 仍是运行期形状——未声明接入翻译成空串，
+/// 与契约「空串表示只声明模型名」的语义一致，由模型接入层按模型标识解析。
 ///
 /// 三种执行形态共用这一份翻译：后台原样使用，继承型只覆写 `agent_id` 与 `parent_agent_id`
 /// （子会话由分叉产生）。
@@ -245,7 +261,11 @@ pub(crate) fn agent_options(plan: &DispatchPlan) -> AgentOptions {
         system_prompt: plan.system_prompt.clone(),
         extras: Default::default(),
         tool_policy: plan.tool_policy.clone(),
-        model: plan.model.clone(),
+        model: plan.model.as_ref().map(|model| ModelRef {
+            provider: model.provider_id.clone().unwrap_or_default(),
+            model: model.model_id.clone(),
+            ..ModelRef::default()
+        }),
         source: SOURCE.to_owned(),
     }
 }

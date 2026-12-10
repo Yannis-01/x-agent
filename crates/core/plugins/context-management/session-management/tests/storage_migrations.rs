@@ -17,6 +17,55 @@ use std::path::Path;
 
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
+#[test]
+fn embedded_scripts_match_the_migration_directory() {
+    // 编译期嵌入的脚本必须与迁移目录一一对应；沿用另一个检出生成的缓存文件时，这里先失败。
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../../migrations");
+    let mut on_disk: Vec<(i64, String, String)> = std::fs::read_dir(directory)
+        .expect("read migrations directory")
+        .map(|entry| {
+            let path = entry.expect("read migration directory entry").path();
+            read_migration(&path).expect("every directory entry is a readable SQL migration")
+        })
+        .collect();
+    on_disk.sort();
+    let mut embedded: Vec<(i64, String, String)> = SQL_FILES
+        .iter()
+        .map(|&(version, _, filename, sql)| (version, filename.to_owned(), sql.to_owned()))
+        .collect();
+    embedded.sort();
+    let names = |scripts: &[(i64, String, String)]| -> Vec<(i64, String)> {
+        scripts
+            .iter()
+            .map(|(version, filename, _)| (*version, filename.clone()))
+            .collect()
+    };
+    assert_eq!(
+        names(&embedded),
+        names(&on_disk),
+        "嵌入的迁移脚本清单与迁移目录不一致"
+    );
+    for ((_, _, embedded_sql), (version, filename, disk_sql)) in embedded.iter().zip(&on_disk) {
+        assert!(
+            embedded_sql == disk_sql,
+            "嵌入的迁移脚本内容与文件不一致：{version}_{filename}"
+        );
+    }
+}
+
+/// 读一个迁移文件：版本号取自文件名的前缀，其余部分是脚本在 `SQL_FILES` 里登记的名字。
+fn read_migration(path: &Path) -> Option<(i64, String, String)> {
+    if !path.is_file() || path.extension().is_none_or(|extension| extension != "sql") {
+        return None;
+    }
+    let (prefix, filename) = path
+        .file_name()
+        .and_then(|name| name.to_str())?
+        .split_once('_')?;
+    let sql = std::fs::read_to_string(path).ok()?;
+    Some((prefix.parse().ok()?, filename.to_owned(), sql))
+}
+
 #[derive(Debug)]
 struct MigrationsThrough {
     version: i64,
@@ -284,7 +333,7 @@ fn turn_binding_merge_preserves_exact_models_and_provider_only_rows() {
         .unwrap()
         .unwrap();
     let model = exact.model.unwrap();
-    assert_eq!(model.provider_id, "provider");
+    assert_eq!(model.provider_id.as_deref(), Some("provider"));
     assert_eq!(model.model_id, "model");
     let legacy = store
         .load_turn_provider_config("provider-only", "session", 1)
@@ -305,7 +354,7 @@ fn turn_binding_merge_preserves_exact_models_and_provider_only_rows() {
         .unwrap();
     assert_eq!(details, ("Display name".into(), 2, "session".into()));
     let new_model = ModelRef {
-        provider_id: "provider".into(),
+        provider_id: Some("provider".into()),
         model_id: "new-model".into(),
     };
     assert!(
@@ -374,15 +423,15 @@ fn manual_model_switch_records_before_and_after_display_names() {
         .unwrap();
     let scope = TurnAdmissionScope::Owner("owner");
     let first = ModelRef {
-        provider_id: "first".into(),
+        provider_id: Some("first".into()),
         model_id: "shared-id".into(),
     };
     let second = ModelRef {
-        provider_id: "second".into(),
+        provider_id: Some("second".into()),
         model_id: "shared-id".into(),
     };
     let unnamed = ModelRef {
-        provider_id: "second".into(),
+        provider_id: Some("second".into()),
         model_id: "unnamed".into(),
     };
     let name = |model: &ModelRef| {

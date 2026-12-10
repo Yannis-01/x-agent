@@ -46,9 +46,10 @@ pub const META_AI_TITLE: &str = "ai_title";
 /// 元数据字段名：首条 prompt。
 pub const META_FIRST_PROMPT: &str = "first_prompt";
 /// 元数据字段名：标签。
-pub const META_TAG: &str = "tag";
+pub const META_TAG: &str = context_management_contracts::session::session_meta_tag::TAG_NAME;
 /// 归档会话的标签值。
-pub const ARCHIVED_TAG: &str = "archived";
+pub const ARCHIVED_TAG: &str =
+    context_management_contracts::session::session_meta_tag::ARCHIVED_TAG;
 /// 标题回退链的终点。
 pub const DEFAULT_TITLE: &str = "(session)";
 
@@ -78,11 +79,11 @@ pub fn resume_command(brand: &str, directory: &Path, session_id: &SessionId) -> 
     )
 }
 
-/// 已登记会话的身份：注册表里的当前目录、原目录、父会话、登记时刻与持久化开关。
+/// 已登记会话的身份：注册表里的当前目录、创建时的工作目录、父会话、登记时刻与持久化开关。
 struct Registered {
     /// 当前工作目录。
     cwd: PathBuf,
-    /// 创建（或恢复）时的项目目录，工作目录变更不影响它。
+    /// 创建会话时的工作目录（恢复的会话取转录 init 条目记录的目录），`cd` 不影响它。
     original_cwd: PathBuf,
     /// 父会话。
     parent_id: Option<SessionId>,
@@ -416,7 +417,9 @@ impl Session {
     /// 已登记会话的身份；未登记为 `None`。
     fn registered(&self, session_id: &SessionId) -> Result<Option<Registered>, SessionError> {
         match self.with_entry(session_id, |entry| Registered {
-            cwd: entry.context.cwd.clone(),
+            // 当前工作目录取工作区 `cwd`；工作区只有 `id` 时回退创建时的工作目录（此时为空路径），
+            // `TODO(workspace-table)` 见 `SessionEntry::workspace_cwd`。
+            cwd: entry.workspace_cwd().to_path_buf(),
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),
             created_at_ms: entry.created_at_ms,
@@ -513,6 +516,11 @@ fn assemble(
         metas,
     } = facts;
     let first_prompt = summary.and_then(|summary| summary.first_prompt.as_deref());
+    // 归档是标签语义：带 `archived` 标签的会话以转录的修改时间作为归档时间。
+    let archived = (meta_text(&metas, META_TAG) == Some(ARCHIVED_TAG))
+        .then_some(summary.map(|summary| summary.updated_at))
+        .flatten()
+        .map(|millis| millis.to_string());
     SessionResponse {
         info: SessionInfo {
             id: session_id.clone(),
@@ -522,7 +530,7 @@ fn assemble(
             time: SessionTime {
                 created: created.or_else(|| summary.map(|summary| summary.created_at)),
                 updated: summary.map(|summary| summary.updated_at),
-                archived: None,
+                archived,
             },
             parent_id,
         },

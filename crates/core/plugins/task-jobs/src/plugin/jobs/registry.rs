@@ -13,6 +13,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use task_jobs_contracts::TaskEventRouting;
 use task_jobs_contracts::TaskJobs as _;
 use task_jobs_contracts::{
     JobEvent, JobEventType, JobId, JobLaunch, JobSpec, JobStatus, JobView, JobsError,
@@ -111,10 +112,23 @@ impl TaskJobsRegistry {
         if spec.label.trim().is_empty() {
             return Err(JobsError::InvalidSpec);
         }
+        if spec.validate_attributes().is_err() {
+            return Err(JobsError::InvalidSpec);
+        }
         match spec.termination {
             Termination::CancelClosure if spec.cancel.is_none() => Err(JobsError::InvalidSpec),
             _ => Ok(()),
         }
+    }
+
+    /// 注册表拥有的键与工具自定义属性的并集；自定义属性不得覆盖前者。
+    fn properties(
+        record: &JobRecord,
+        attributes: serde_json::Map<String, serde_json::Value>,
+    ) -> serde_json::Map<String, serde_json::Value> {
+        let mut merged = record.spec().attributes.clone();
+        merged.extend(attributes);
+        merged
     }
 
     fn create_output(&self, id: &JobId, spec: &JobSpec) -> Result<Option<OutputFile>, JobsError> {
@@ -291,29 +305,29 @@ impl Shared {
             parent_session_id: record.spec().parent_session_id.clone(),
             task_id: record.id().clone(),
             properties,
+            acknowledged: event_type == JobEventType::Notification && record.acknowledged(),
         });
     }
 
     fn emit_started(&self, record: &JobRecord) {
         let tool_call = record.spec().tool_call.clone();
+        let tool_attributes = tool_call
+            .as_ref()
+            .map(|call| call.attributes.clone())
+            .unwrap_or_default();
         let payload = TaskStartedProperties {
             task_id: record.id().as_str().to_owned(),
             session_id: record.spec().owner.as_str().to_owned(),
-            agent_type: tool_call.as_ref().and_then(|call| call.agent_type.clone()),
             description: record.spec().label.clone(),
             tool_use_id: tool_call.as_ref().map(|call| call.tool_use_id.clone()),
             task_type: tool_call.as_ref().and_then(|call| call.task_type.clone()),
-            workflow_name: tool_call
+            turn_id: tool_call
                 .as_ref()
-                .and_then(|call| call.workflow_name.clone()),
-            prompt: tool_call.as_ref().and_then(|call| call.prompt.clone()),
-            run_id: tool_call.as_ref().and_then(|call| call.run_id.clone()),
-            turn_id: record
-                .spec()
-                .owning_turn
-                .as_ref()
+                .and_then(|call| call.turn_id.as_ref())
                 .map(|id| id.as_str().to_owned()),
-            parent_agent_id: None,
+            is_resume: record.spec().is_resume.then_some(true),
+            attributes: TaskJobsRegistry::properties(record, tool_attributes),
+            routing: Self::routing(record),
         };
         self.emit(
             JobEventType::Started,
@@ -361,11 +375,15 @@ impl Shared {
             .lock()
             .unwrap_or_else(|error| error.into_inner())
             .clone()
+            .unwrap_or_else(|| fallback_summary(&record.spec().label, status_word));
+        let usage = record.settle_usage();
+        let tool_attributes = tool_call
+            .as_ref()
+            .map(|call| call.attributes.clone())
             .unwrap_or_default();
         let payload = TaskNotificationProperties {
             session_id: record.spec().owner.as_str().to_owned(),
             task_id: record.id().as_str().to_owned(),
-            agent_type: tool_call.as_ref().and_then(|call| call.agent_type.clone()),
             tool_use_id: tool_call.as_ref().map(|call| call.tool_use_id.clone()),
             status: status_word.to_owned(),
             output_file: output
@@ -373,10 +391,12 @@ impl Shared {
                 .map(|file| file.path().to_string_lossy().into_owned())
                 .unwrap_or_default(),
             summary,
-            usage: None,
-            foreground: None,
+            usage: Some(usage_json(&usage)),
+            foreground: Some(false),
             cancelled: (status == JobStatus::Terminated && cause == Some(StopCause::User))
                 .then_some(true),
+            attributes: TaskJobsRegistry::properties(record, tool_attributes),
+            routing: Self::routing(record),
         };
         drop(output);
         self.emit(
@@ -386,6 +406,37 @@ impl Shared {
         );
         true
     }
+}
+
+impl Shared {
+    /// 事件属性上附带的归属与投递提示。
+    fn routing(record: &JobRecord) -> TaskEventRouting {
+        TaskEventRouting {
+            parent_session_id: record
+                .spec()
+                .parent_session_id
+                .as_ref()
+                .map(|id| id.as_str().to_owned()),
+            acknowledged: record.acknowledged(),
+        }
+    }
+}
+
+/// 进程类任务没有生产方摘要时，用标签与终态生成一行兜底说明。
+fn fallback_summary(label: &str, status_word: &str) -> String {
+    let first_line = label.lines().next().unwrap_or("").trim();
+    let mut text: String = first_line.chars().take(200).collect();
+    text.push(' ');
+    text.push_str(status_word);
+    text
+}
+
+fn usage_json(usage: &task_jobs_contracts::Usage) -> serde_json::Value {
+    serde_json::json!({
+        "total_tokens": usage.total_tokens,
+        "tool_uses": usage.tool_uses,
+        "duration_ms": usage.duration_ms,
+    })
 }
 
 impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
@@ -486,6 +537,13 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         Ok(())
     }
 
+    /// 读取方已收集终态：完成事件仍对外发布，但不再作为新输入投递给模型。
+    fn acknowledge(&self, id: &JobId) -> bool {
+        self.lookup(id)
+            .map(|record| record.acknowledge())
+            .unwrap_or(false)
+    }
+
     fn append(&self, id: &JobId, chunk: &[u8]) -> Result<u64, JobsError> {
         let record = self.lookup(id)?;
         let mut output = record
@@ -507,29 +565,25 @@ impl task_jobs_contracts::TaskJobs for TaskJobsRegistry {
         if record.status().is_terminal() {
             return;
         }
+        if let Err(error) = progress.validate_attributes() {
+            tracing::warn!(target: "codeagent_background_jobs", %error, "task_progress_rejected");
+            return;
+        }
+        let tool_call = record.spec().tool_call.clone();
         let payload = TaskProgressProperties {
             session_id: record.spec().owner.as_str().to_owned(),
             task_id: record.id().as_str().to_owned(),
-            agent_type: record
-                .spec()
-                .tool_call
-                .as_ref()
-                .and_then(|call| call.agent_type.clone()),
-            tool_use_id: record
-                .spec()
-                .tool_call
-                .as_ref()
-                .map(|call| call.tool_use_id.clone()),
+            tool_use_id: tool_call.as_ref().map(|call| call.tool_use_id.clone()),
             description: progress.description.clone().unwrap_or_default(),
             last_tool_name: progress.last_tool_name,
             summary: progress.summary,
             usage: progress.usage.map(|usage| {
-                serde_json::json!({
-                    "total_tokens": usage.total_tokens,
-                    "tool_uses": usage.tool_uses,
-                    "duration_ms": usage.duration_ms,
-                })
+                record.record_usage(usage.clone());
+                usage_json(&usage)
             }),
+            // 进度以本次上报为准；登记时的属性只在 started 与 notification 上带出。
+            attributes: progress.attributes,
+            routing: Shared::routing(&record),
         };
         self.state.emit(
             JobEventType::Progress,

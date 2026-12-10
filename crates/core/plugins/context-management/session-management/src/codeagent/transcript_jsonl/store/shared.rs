@@ -82,6 +82,18 @@ impl TranscriptStoreBackend for SharedJsonlStore {
         <JsonlStore as TranscriptStoreBackend>::flush(&self.store, session_id)
     }
 
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        <JsonlStore as TranscriptStoreBackend>::relocate_transcript(
+            &self.store,
+            session_id,
+            to_working_directory,
+        )
+    }
+
     fn delete_transcript<'a>(
         &'a self,
         session_id: &'a SessionId,

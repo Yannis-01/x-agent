@@ -1,11 +1,11 @@
-//! 共享的有界 SSE 分帧与 HTTP 响应读取。
+//! 共享的SSE 分帧与 HTTP 响应读取。
 mod decoder;
 
 use crate::{protocol_failure, status_failure};
 use bytes::Bytes;
 use core_contracts::{CallContext, ErrorCategory, ModelFailure, ModelFailureDetail};
 use http::{Response, header};
-use http_body_util::{BodyExt, LengthLimitError, Limited};
+use http_body_util::{BodyExt, LengthLimitError};
 use hyper::body::{Body, Incoming};
 use std::{
     error::Error,
@@ -15,7 +15,6 @@ use std::{
 use tokio::time::Instant as TokioInstant;
 
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(480);
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct SseTimers {
@@ -171,17 +170,20 @@ pub async fn within_call<T, E: From<ErrorCategory>>(
     }
 }
 
-pub async fn read_bytes(body: Limited<Incoming>) -> Result<Bytes, ErrorCategory> {
+/// Collects the body into memory. Callers may wrap it to bound collection.
+pub async fn read_bytes<B>(body: B) -> Result<Bytes, ErrorCategory>
+where
+    B: Body<Data = Bytes>,
+    B::Error: Into<Box<dyn Error + Send + Sync>>,
+{
     body.collect()
         .await
         .map(|body| body.to_bytes())
-        .map_err(body_error)
+        .map_err(|error| body_error(error.into()))
 }
 
-pub fn checked_body(
-    response: Response<Incoming>,
-    accept: &str,
-) -> Result<Limited<Incoming>, ErrorCategory> {
+/// Checks the HTTP status and, for SSE, the response media type.
+pub fn checked_body(response: Response<Incoming>, accept: &str) -> Result<Incoming, ErrorCategory> {
     if let Some(category) = status_failure(response.status()) {
         return Err(category);
     }
@@ -199,11 +201,7 @@ pub fn checked_body(
             return Err(ErrorCategory::Validation);
         }
     }
-    let body = response.into_body();
-    if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
-        return Err(ErrorCategory::ResourceExhausted);
-    }
-    Ok(Limited::new(body, MAX_RESPONSE_BYTES))
+    Ok(response.into_body())
 }
 
 pub fn body_error(error: Box<dyn Error + Send + Sync>) -> ErrorCategory {

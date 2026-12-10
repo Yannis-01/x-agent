@@ -118,7 +118,7 @@ async fn explanation(root: &Context) -> ModelServiceTextCompletion {
 async fn mount_runtime(root: &Context, upstream: SocketAddr) {
     let config = CatalogConfig {
         default: ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [ProviderRegistration {
@@ -303,7 +303,7 @@ impl ModelSelectionBackend for FakeSelection {
 
 fn model(id: &str) -> ModelRef {
     ModelRef {
-        provider_id: "first".into(),
+        provider_id: Some("first".into()),
         model_id: id.into(),
     }
 }

@@ -111,6 +111,14 @@ impl TranscriptApi for FakeTranscript {
         unreachable!("export only reads")
     }
 
+    fn relocate_transcript<'a>(
+        &'a self,
+        _: &'a SessionId,
+        _: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        unreachable!("export only reads")
+    }
+
     fn list_transcripts(
         &self,
         _: Option<u32>,

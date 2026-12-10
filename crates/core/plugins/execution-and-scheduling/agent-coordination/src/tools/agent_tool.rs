@@ -301,15 +301,18 @@ fn dispatch_payload(result: &DispatchResult) -> Value {
     }
 }
 
-/// 把一次成员派生结果投影成工具载荷：成员标识、成员代理标识、识别色与固定形态 `member`。
+/// 把一次成员派生结果投影成工具载荷：成员标识、成员代理标识、识别色、固定形态 `member` 与
+/// **本轮**任务编号。
 ///
-/// 不带任务编号：本期成员轮次由插件内的成员台账推进，任务运行时落地之前不伪造编号。
+/// 成员轮次按轮登记（`LifecycleLayer` 在 `run_agent` 受理之后登记），因此这里的 `task_id` 是最近
+/// 一轮的编号；任务运行时不可用或登记被拒时为 `null`（与后台/继承型的投影同一口径）。
 fn member_payload(member: &MemberInfo) -> Value {
     json!({
         "member_id": member.member_id,
         "member_agent_id": member.member_agent_id.as_str(),
         "color": member.color,
         "form": "member",
+        "task_id": member.task_id.as_ref().map(|id| id.as_str()),
     })
 }
 

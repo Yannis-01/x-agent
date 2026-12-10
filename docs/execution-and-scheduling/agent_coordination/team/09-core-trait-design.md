@@ -157,7 +157,7 @@ pub trait AgentTeam: Send + Sync {
 > 只是不登记任务、`MemberInfo::task_id` 为 `None`）。标识类型统一 `core_contracts::AgentId`/`SessionId`，
 > 错误统一 `AgentCoordinationError`（`#[non_exhaustive]`，`code()` 是稳定错误码）。
 
-> **成员状态与 Task 状态相互独立**：`TeamManifest.members[].status` 只暴露 `running`、`idle`、`shutdown_requested` 三值；`TaskRecord`/`TaskAttempt` 的状态是 `Pending → Running → Completed | Failed | Stopped`（`Stalled` 仅后台化工具使用，成员不使用）。成员一个工作轮次结束（run settle）后进入 `idle`，而该成员的 Task 可能仍是 `Running`；反过来 Task 已终态也不代表成员已退出。
+> **成员状态与 Task 状态相互独立**：`TeamManifest.members[].status` 只暴露 `running`、`idle`、`shutdown_requested` 三值；任务侧状态是 `Running → Completed | Failed | Stopped`（`Stalled` 仅后台化工具使用，成员不使用）。成员**每一轮**登记一条任务：一个工作轮次结束（run settle）时本轮任务按终态结算、成员进入 `idle`；反过来 Task 已终态也不代表成员已退出（下一轮是新的登记），任务运行时不可用时两者各自独立推进、`task_id` 为 `None`。
 
 #### 2.3 关键数据结构
 

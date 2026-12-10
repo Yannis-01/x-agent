@@ -218,6 +218,104 @@ async fn tool_results_are_written_to_the_session_after_their_tool_calls() {
     );
 }
 
+/// 模型回复的用量只挂在这条回复的最后一个内容块上。
+///
+/// 内容块边流边落盘，而 usage 要等流结束才到：前几个块先写（不带用量），最后一个块留到
+/// 成功终态时带用量写；这条带用量的消息是后续上下文计量的锚点。
+#[tokio::test]
+async fn model_reply_usage_is_written_on_the_last_block_only() {
+    let (plugin_ctx, sessions) = loop_with_sessions(reasoning_and_text_model()).await;
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let appended = sessions.appended();
+    let carrying: Vec<usize> = appended
+        .iter()
+        .enumerate()
+        .filter(|(_, message)| message.usage.is_some())
+        .map(|(index, _)| index)
+        .collect();
+    assert_eq!(
+        carrying,
+        [appended.len() - 1],
+        "只有本次回复的最后一个块带用量"
+    );
+
+    let last = appended.last().expect("至少写入了一条消息");
+    assert_eq!(last.role, MessageRole::Assistant);
+    assert_eq!(last.id.0, MODEL_MESSAGE_ID, "用量跟着这次回复的消息标识");
+    let usage = last.usage.expect("最后一个块带着用量");
+    assert_eq!(usage.input_tokens, 1, "用量取自成功终态里的输入 token");
+    assert_eq!(usage.cache_read_input_tokens, 0, "这条回复没有缓存命中");
+}
+
+/// 一次被自动重试取代的回复：第一次尝试写了一个块，第二次尝试给出最终答复。
+fn replied_text(body: &str) -> ContentBlock {
+    ContentBlock::Text {
+        text: body.into(),
+        citations: None,
+        cache_control: None,
+    }
+}
+
+fn retried_stream_model() -> impl LlmRuntimeApi + 'static {
+    TestModel(|_| {
+        Ok(prepared(|_| {
+            futures_util::stream::iter(vec![
+                start("attempt-1", 1),
+                Chunk::BlockCompleted {
+                    block_index: 0,
+                    block: replied_text("partial"),
+                },
+                start("attempt-2", 2),
+                Chunk::BlockCompleted {
+                    block_index: 0,
+                    block: replied_text("done"),
+                },
+                reply(vec![replied_text("done")], 3),
+            ])
+            .boxed()
+        }))
+    })
+}
+
+/// 重试换掉消息标识时，缓冲的块仍按它自己那次尝试的消息标识写入，用量只落在最后一次尝试上。
+#[tokio::test]
+async fn a_retried_reply_writes_each_attempt_under_its_own_message_id() {
+    let (plugin_ctx, sessions) = loop_with_sessions(retried_stream_model()).await;
+
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    let appended = sessions.appended();
+    let assistant: Vec<(&str, bool)> = appended
+        .iter()
+        .filter(|message| message.role == MessageRole::Assistant)
+        .map(|message| (message.id.0.as_str(), message.usage.is_some()))
+        .collect();
+    assert_eq!(
+        assistant,
+        [("attempt-1", false), ("attempt-2", true)],
+        "被放弃的尝试不带用量，最终答复带用量"
+    );
+    let usage = appended
+        .last()
+        .and_then(|message| message.usage)
+        .expect("最终答复带着用量");
+    assert_eq!(usage.input_tokens, 3);
+}
+
 /// 会话服务拒绝写入工具结果时，本轮记为工具阶段出错，运行失败。
 #[tokio::test]
 async fn a_failed_tool_result_append_fails_the_turn_in_the_tool_phase() {

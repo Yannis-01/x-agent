@@ -50,6 +50,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use task_jobs_contracts::TaskEventRouting;
 
 mod storage;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
@@ -76,6 +77,8 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
     /// 可信宿主提供的声明式 Hooks 配置。存在时在 Core 启动阶段挂载。
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
+    /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
+    pub(super) launch: core_runtime_services::LaunchMode,
 }
 
 impl Default for TrustedStartupPlugins {
@@ -91,6 +94,7 @@ impl Default for TrustedStartupPlugins {
                 Arc::new(super::hook_host::CoreHookHost),
                 Vec::new(),
             )),
+            launch: core_runtime_services::LaunchMode::Interactive,
         }
     }
 }
@@ -99,10 +103,12 @@ impl TrustedStartupPlugins {
     pub(crate) fn for_cli(
         package_trust: TrustedKeyRing,
         feature_flags: Option<FeatureFlagStartupFactory>,
+        launch: core_runtime_services::LaunchMode,
     ) -> Self {
         Self {
             package_trust: Some(package_trust),
             feature_flags,
+            launch,
             ..Self::default()
         }
     }
@@ -121,7 +127,9 @@ struct StartupLogin<'a> {
 
 impl StartupLogin<'_> {
     async fn mount(self, service: &mut LocalService) -> io::Result<()> {
+        let loader = service.runtime.plugin_host().await?;
         let mount = mount_platform_login(
+            loader,
             &service.runtime.context(),
             &service.data_dir,
             service.instance_lock.clone(),
@@ -341,6 +349,7 @@ impl LocalService {
         let storage = profile.storage.clone();
         let queue_limit = usize::from(profile.session.queue_limit);
         let package_trust = plugins.package_trust;
+        let launch = plugins.launch;
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -372,7 +381,7 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
-            super::builtin_runtime::initialize(&mut runtime, &service_data_dir).await?;
+            super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
             runtime
                 .mount_handle(
@@ -434,6 +443,7 @@ impl LocalService {
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
             state.event_scopes = Some(runtime.service::<core_runtime_services::event_scopes::EventScopesService>().map_err(io::Error::other)?);
+            state.bind_lifecycle_context(runtime.context());
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
             state.bind_recovery_evidence(recovery_evidence);
@@ -990,6 +1000,7 @@ async fn mount_sse_event_bus_with_journal(
     mappings.extend(question_event_mappings());
     // 任务通知沿会话已有绑定发布，合并新业务时不恢复 SQL 目录查询。
     mappings.extend(task_event_mappings());
+    mappings.extend(todo_event_mappings());
     mappings.extend(context_event_mappings(sessions));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
@@ -1085,7 +1096,7 @@ fn complete_tool_message_id(
 fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMapping> {
     use codeagent_plugin_permission::contracts::services::permission::events::{
         PermissionAsked, PermissionModeChanged, PermissionReplied, PermissionRulesUpdated,
-        PermissionTimeout,
+        PermissionTimeout, WorkingDirectoriesUpdated,
     };
     fn notification<E>(
         event_type: &'static str,
@@ -1155,7 +1166,39 @@ fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMappin
         })
         .into()
     };
-    vec![asked, replied, timeout, mode_changed, rules_updated]
+    // 额外工作目录的变化总是属于某个会话，按会话路由。
+    let directories_updated = {
+        EventMapping::<WorkingDirectoriesUpdated>::new(
+            "working_directories_updated",
+            move |properties| {
+                notification::<WorkingDirectoriesUpdated>(
+                    "working_directories.updated",
+                    properties.session_id.clone(),
+                    serde_json::to_value(properties).ok()?,
+                )
+            },
+        )
+        .into()
+    };
+    vec![
+        asked,
+        replied,
+        timeout,
+        mode_changed,
+        rules_updated,
+        directories_updated,
+    ]
+}
+
+/// `task.*` 事件对外的属性：去掉只在进程内传递的 `_jobs_*` 路由与投递提示字段。
+pub(crate) fn task_event_public_payload<E: serde::Serialize>(
+    properties: &E,
+) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(properties).ok()?;
+    let map = value.as_object_mut()?;
+    map.remove(TaskEventRouting::PARENT_FIELD);
+    map.remove(TaskEventRouting::ACKNOWLEDGED_FIELD);
+    Some(value)
 }
 
 /// 任务通知映射：`task.started` / `task.progress` / `task.notification` 按会话路由。
@@ -1182,13 +1225,19 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             payload,
         })
     }
+    fn public_payload<E>(properties: &E) -> Option<serde_json::Value>
+    where
+        E: serde::Serialize,
+    {
+        task_event_public_payload(properties)
+    }
     let started = {
         EventMapping::<TaskStarted>::new("task_started", move |properties| {
             notification::<TaskStarted>(
                 "task.started",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
@@ -1198,8 +1247,8 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             notification::<TaskProgress>(
                 "task.progress",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
@@ -1209,13 +1258,35 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             notification::<TaskNotification>(
                 "task.notification",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
     };
     vec![started, progress, completed]
+}
+
+/// 待办通知映射：`todo.updated` 按会话路由。
+///
+/// 待办与任务列表只存在于工具插件的内存与任务目录，变更由工具插件直接发出，
+/// 不经过会话存储；与任务通知一致，只沿会话已有的 Scope 绑定发布。
+fn todo_event_mappings() -> Vec<ErasedMapping> {
+    use codeagent_plugin_tool_task_list::{TodoUpdated, TodoUpdatedProperties};
+    vec![
+        EventMapping::<TodoUpdated>::new("todo_updated", move |properties| {
+            let TodoUpdatedProperties { session_id, .. } = properties;
+            Some(Notification {
+                event_type: "todo.updated",
+                scope: NotificationScope::Session {
+                    session_id: session_id.clone(),
+                },
+                parent_session_id: None,
+                payload: serde_json::to_value(properties).ok()?,
+            })
+        })
+        .into(),
+    ]
 }
 
 /// 问答通知映射：`question.asked` / `question.replied` / `question.rejected` 按
@@ -1405,10 +1476,14 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
     use super::context_events::{self, DEFAULT_TITLE, SessionFacts, now_ms};
     use super::runtime_events;
     use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
+    use codeagent_plugin_agent_runtime::{QueueConsumedEvent, QueueSnapshotEvent};
     use codeagent_plugin_session_controller::SessionStatusEvent;
     use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
+    use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
-    use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
+    use context_management_contracts::session::service::session_revert::events::{
+        MessageRemovedEvent, SessionRevertedEvent,
+    };
     use context_management_contracts::session::service::{
         MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
         SessionStateRestoredEvent,
@@ -1422,6 +1497,8 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
         SessionCompactedEvent,
     };
+    use core_wire::events::file_history::EventFileHistoryUpdatedProperties;
+    use core_wire::events::session::EventSessionRevertedProperties;
 
     /// 组装会话信息所需的登记数据：会话插件在创建或恢复会话时给出的目录和创建时刻。更新时刻
     /// 取当前时刻：通知总在变更之后发出。
@@ -1672,6 +1749,47 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         })
         .into()
     };
+    // 回退完成：`session.reverted`，带目标消息、轮内检查点与可选快照。
+    let session_reverted = {
+        EventMapping::<SessionRevertedEvent>::new(
+            "session_reverted",
+            move |payload: &context_management_contracts::session::session_revert::SessionRevertedPayload| {
+                let mut notification = identified("session.reverted", payload.session_id.as_str())?;
+                let properties = EventSessionRevertedProperties {
+                    session_id: payload.session_id.to_string(),
+                    message_id: Some(payload.message_id.0.clone()),
+                    part_id: payload.part_id.as_ref().map(|part_id| part_id.to_string()),
+                    snapshot: payload.snapshot.as_ref().map(|snapshot| {
+                        snapshot
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect()
+                    }),
+                };
+                notification.payload = serde_json::to_value(properties).ok()?;
+                Some(notification)
+            },
+        )
+        .into()
+    };
+    // 文件历史变更：`file_history.updated`，载荷只带会话 ID（可选文件历史明细未发布）。
+    let file_history_updated = {
+        EventMapping::<FileHistoryUpdatedEvent>::new(
+            "file_history_updated",
+            move |payload: &context_management_contracts::session::file_backup::FileHistoryUpdatedPayload| {
+                let mut notification =
+                    identified("file_history.updated", payload.session_id.as_str())?;
+                notification.payload =
+                    serde_json::to_value(EventFileHistoryUpdatedProperties {
+                        session_id: payload.session_id.to_string(),
+                        file_history: None,
+                    })
+                    .ok()?;
+                Some(notification)
+            },
+        )
+        .into()
+    };
     let meta_updated = {
         let sessions = Arc::clone(&service_sessions);
         EventMapping::<SessionMetaUpdatedEvent>::new(
@@ -1920,6 +2038,38 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         )
         .into()
     };
+    // 排队区：入队后的全量快照与一次出队取走的条目，都是 `core-wire` 定义好的
+    // `session.queued_command_*` 通知。
+    let queue_snapshot = {
+        EventMapping::<QueueSnapshotEvent>::new("queue_snapshot", move |payload| {
+            let payload = &payload.properties;
+            Some(Notification {
+                event_type: "session.queued_command_snapshot",
+                scope: NotificationScope::Session {
+                    session_id: payload.session_id.clone(),
+                },
+                parent_session_id: None,
+                payload: serde_json::to_value(runtime_events::queued_command_snapshot(payload))
+                    .ok()?,
+            })
+        })
+        .into()
+    };
+    let queue_consumed = {
+        EventMapping::<QueueConsumedEvent>::new("queue_consumed", move |payload| {
+            let payload = &payload.properties;
+            Some(Notification {
+                event_type: "session.queued_command_consumed",
+                scope: NotificationScope::Session {
+                    session_id: payload.session_id.clone(),
+                },
+                parent_session_id: None,
+                payload: serde_json::to_value(runtime_events::queued_command_consumed(payload))
+                    .ok()?,
+            })
+        })
+        .into()
+    };
     vec![
         created,
         restored,
@@ -1930,6 +2080,8 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         message_created,
         message_updated,
         message_removed,
+        session_reverted,
+        file_history_updated,
         meta_updated,
         state_changed,
         idle,
@@ -1942,6 +2094,8 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         compaction_ended,
         session_compacted,
         compact_boundary,
+        queue_snapshot,
+        queue_consumed,
     ]
 }
 

@@ -27,12 +27,14 @@ pub use approval::{
 };
 pub use error::AgentCoordinationError;
 pub use ports::{
-    CancelOrigin, OutputRef, QuotaReservation, TaskError, TaskHandle, TaskId, TaskKind,
-    TaskProgress, TaskRegistration, TaskRuntimePort, TaskSnapshot, TaskStatus, TaskTerminalResult,
-    TaskTerminalStatus,
+    CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskKind, TaskProgress,
+    TaskRegistration, TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
+    TaskTerminalStatus, ToolCallRef,
 };
 pub use services::AgentCoordinationService;
-pub use subagent::{BoxFuture, Subagent};
+pub use subagent::{
+    BoxFuture, Subagent, SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
+};
 pub use team::{
     AgentTeam, CreateMemberRequest, CreateTeamRequest, Identity, LivenessReport, MemberDetail,
     MemberInfo, MemberOperationResult, ModeChangeResult, SendMessageRequest, SendMessageResult,

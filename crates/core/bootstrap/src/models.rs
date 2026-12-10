@@ -98,6 +98,7 @@ pub struct ServerState {
     // SDK 权限接口使用的两个服务：审批插件和权限插件的规则编辑服务。
     permission_approval: Option<Arc<crate::permission_http::ApprovalService>>,
     rule_editor: Option<Arc<crate::permission_http::RuleEditor>>,
+    directory_manager: Option<Arc<crate::permission_http::DirectoryManager>>,
     permission_explainer: Option<Arc<crate::permission_http::Explainer>>,
     // 权限服务所在的 Cordis 上下文：设置后权限接口每次请求都解析当前代次的服务。
     permission_context: Option<cordis_rs::Context>,
@@ -139,6 +140,10 @@ pub struct ServerState {
     // 执行入口直接拿宿主作用域目录，避免通过 SSE 服务反查业务归属。
     pub(crate) event_scopes: Option<Arc<core_runtime_services::event_scopes::EventScopesService>>,
     sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
+    /// Server lifecycle events are dispatched through this Cordis context.
+    lifecycle_context: Option<cordis_rs::Context>,
+    /// Serializes reload requests for this service instance.
+    pub(crate) reload_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
@@ -167,9 +172,6 @@ pub struct ServerState {
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
     /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
     pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
-    /// 任务与子代理协调服务所在的 Cordis 上下文。协调服务会因依赖变化重启，
-    /// 接口按请求解析当前实例，而不是使用挂载时取得的旧副本。
-    task_context: Option<cordis_rs::Context>,
 }
 
 impl ServerState {
@@ -191,6 +193,7 @@ impl ServerState {
             permission_approval: None,
             permission_context: None,
             rule_editor: None,
+            directory_manager: None,
             permission_explainer: None,
             notification_inbox: None,
             effect_ledger: None,
@@ -217,6 +220,8 @@ impl ServerState {
             transients: Default::default(),
             event_scopes: None,
             sse_event_bus: None,
+            lifecycle_context: None,
+            reload_lock: Arc::new(tokio::sync::Mutex::const_new(())),
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
@@ -234,7 +239,6 @@ impl ServerState {
             session_directories: None,
             maintenance_dispatch: None,
             task_jobs: None,
-            task_context: None,
         }
     }
 
@@ -334,18 +338,6 @@ impl ServerState {
         service: Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>,
     ) {
         self.task_jobs = Some(service);
-    }
-
-    pub(crate) fn bind_task_context(&mut self, context: cordis_rs::Context) {
-        self.task_context = Some(context);
-    }
-
-    /// 子代理协调服务所在的上下文。只读恢复下不提供子代理恢复。
-    pub(crate) fn task_context(&self) -> Option<&cordis_rs::Context> {
-        if matches!(self.policy, PolicyBinding::Unavailable) {
-            return None;
-        }
-        self.task_context.as_ref()
     }
 
     /// 任务注册表。只读恢复下插件已退役，统一返回不可用。
@@ -506,6 +498,12 @@ impl ServerState {
         self.rule_editor.as_ref()
     }
 
+    pub(crate) fn directory_manager(
+        &self,
+    ) -> Option<&Arc<crate::permission_http::DirectoryManager>> {
+        self.directory_manager.as_ref()
+    }
+
     pub(crate) fn permission_explainer(&self) -> Option<&Arc<crate::permission_http::Explainer>> {
         self.permission_explainer.as_ref()
     }
@@ -532,9 +530,11 @@ impl ServerState {
         &mut self,
         approval: Arc<crate::permission_http::ApprovalService>,
         rules: Option<Arc<crate::permission_http::RuleEditor>>,
+        directories: Option<Arc<crate::permission_http::DirectoryManager>>,
     ) {
         self.permission_approval = Some(approval);
         self.rule_editor = rules;
+        self.directory_manager = directories;
     }
 
     pub(crate) fn bind_runtime_approval(
@@ -628,6 +628,14 @@ impl ServerState {
         service: Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
     ) {
         self.sse_event_bus = Some(service);
+    }
+
+    pub(crate) fn bind_lifecycle_context(&mut self, context: cordis_rs::Context) {
+        self.lifecycle_context = Some(context);
+    }
+
+    pub(crate) fn lifecycle_context(&self) -> Option<cordis_rs::Context> {
+        self.lifecycle_context.clone()
     }
 
     /// SSE 事件总线服务句柄；未装配时返回 `None`。

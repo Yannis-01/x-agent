@@ -42,11 +42,11 @@ use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{BoxFuture, CallerContext, IsolationMode};
-use agent_runtime_contracts::runtime::{ModelRef, ToolPolicy};
-use core_contracts::ModelRole;
+use agent_runtime_contracts::runtime::ToolPolicy;
+use core_contracts::{ModelRef, ModelRole};
 use model_selection_contracts::services::ModelSelector;
 use subagent_management_contracts::{
-    AgentCatalogError, AgentConfig, AgentDefinition, AgentEffort, AgentIsolation, AgentMode,
+    AgentCatalogError, AgentConfig, AgentDefinition, AgentIsolation, AgentMode,
     AgentPermissionMode, SubagentCatalogService,
 };
 
@@ -182,7 +182,7 @@ pub fn general_purpose() -> ResolvedDefinition {
     }
 }
 
-/// 把定义里的 model 字符串解析成运行期的模型配置。
+/// 把定义里的 model 字符串解析成模型域的模型引用（[`core_contracts::ModelRef`]）。
 ///
 /// 规则按顺序：
 /// 1. `None` → `None`（未声明，沿用宿主默认）；
@@ -192,15 +192,13 @@ pub fn general_purpose() -> ResolvedDefinition {
 ///    显式失败，不静默换成别的模型；
 /// 4. 含 `/` → 只切一次，两段都必须非空，否则
 ///    [`AgentCoordinationError::MissingField`]（`field` 为 `"model"`）；
-/// 5. 其余（裸模型标识）→ 目前没有可用的接入标识，按 `field` 为 `"provider"` 的
-///    [`AgentCoordinationError::MissingField`] 显式失败——等运行期契约把接入标识改成可选后，
-///    这里再改成"只声明模型、由模型接入层按作用域唯一匹配解析"。
+/// 5. 其余（裸模型标识）→ 只声明模型名、省略接入标识，由模型接入层在调用作用域内
+///    按模型标识解析。
 ///
-/// 推理强度（`effort`）在这一层翻译成 `reasoning_effort`；单次输出上限不由定义声明，
-/// 留给模型接入层的默认值。
+/// 推理强度（`effort`）与单次输出上限是运行期请求旋钮，不属于模型域引用：这一层不再
+/// 翻译它们，留给模型接入层的默认值。
 pub fn resolve_model(
     model: Option<&str>,
-    effort: Option<AgentEffort>,
     caller: &CallerContext,
     selector: Option<&ModelSelector>,
 ) -> Result<Option<ModelRef>, AgentCoordinationError> {
@@ -216,30 +214,24 @@ pub fn resolve_model(
         let routed = selector
             .resolve_role_for_session(caller.session_id.as_str(), role)
             .map_err(|error| alias_unresolved(model, &error.to_string()))?;
-        // 选模服务给的是模型域的路由标识；运行期类型另外承载请求旋钮，这里转换一次。
+        // 选模服务给的就是模型域的路由标识，原样透传。
+        return Ok(Some(routed));
+    }
+    if let Some((provider, model_id)) = model.split_once('/') {
+        if provider.is_empty() || model_id.is_empty() {
+            return Err(AgentCoordinationError::MissingField {
+                field: "model".to_owned(),
+            });
+        }
         return Ok(Some(ModelRef {
-            provider: routed.provider_id,
-            model: routed.model_id,
-            reasoning_effort: effort.map(reasoning_effort),
-            max_tokens: None,
+            provider_id: Some(provider.to_owned()),
+            model_id: model_id.to_owned(),
         }));
     }
-    // 裸模型标识目前仍然要求接入标识：运行期契约的 `provider` 还是必填字段。
-    let Some((provider, model_id)) = model.split_once('/') else {
-        return Err(AgentCoordinationError::MissingField {
-            field: "provider".to_owned(),
-        });
-    };
-    if provider.is_empty() || model_id.is_empty() {
-        return Err(AgentCoordinationError::MissingField {
-            field: "model".to_owned(),
-        });
-    }
+    // 裸模型标识：省略接入，由模型接入层按模型标识解析。
     Ok(Some(ModelRef {
-        provider: provider.to_owned(),
-        model: model_id.to_owned(),
-        reasoning_effort: effort.map(reasoning_effort),
-        max_tokens: None,
+        provider_id: None,
+        model_id: model.to_owned(),
     }))
 }
 
@@ -251,18 +243,6 @@ fn model_role(alias: &str) -> Option<ModelRole> {
         "deepModel" => Some(ModelRole::Deep),
         "vlModel" => Some(ModelRole::Vl),
         _ => None,
-    }
-}
-
-/// 推理强度的字符串取值：命名级别用小写名，数字级别用十进制。
-fn reasoning_effort(effort: AgentEffort) -> String {
-    match effort {
-        AgentEffort::Low => "low".to_owned(),
-        AgentEffort::Medium => "medium".to_owned(),
-        AgentEffort::High => "high".to_owned(),
-        AgentEffort::Max => "max".to_owned(),
-        AgentEffort::Xhigh => "xhigh".to_owned(),
-        AgentEffort::Level(level) => level.to_string(),
     }
 }
 
@@ -327,7 +307,7 @@ fn resolve_fields(
         config,
         ..
     } = definition;
-    let model = resolve_model(config.model.as_deref(), config.effort, caller, selector)?;
+    let model = resolve_model(config.model.as_deref(), caller, selector)?;
     Ok(ResolvedDefinition {
         definition_name: name,
         system_prompt,

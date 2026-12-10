@@ -25,9 +25,13 @@ fn test_workspace(name: &str) -> String {
 async fn native_loader_is_attached_before_event_scopes_are_mounted() {
     let directory = tempfile::tempdir().unwrap();
     let mut runtime = crate::service::builtin_runtime::BuiltinRuntime::new();
-    crate::service::builtin_runtime::initialize(&mut runtime, directory.path())
-        .await
-        .unwrap();
+    crate::service::builtin_runtime::initialize(
+        &mut runtime,
+        directory.path(),
+        core_runtime_services::LaunchMode::Interactive,
+    )
+    .await
+    .unwrap();
     assert!(runtime.service::<cordis_loader::PluginLoader>().is_ok());
     let scopes = runtime.service::<EventScopesService>().unwrap();
     assert!(
@@ -461,29 +465,6 @@ async fn real_session_creation_binds_the_workspace_before_its_public_event() {
     let query = form_urlencoded::Serializer::new(String::new())
         .append_pair("workspace", &workspace.to_string_lossy())
         .finish();
-    let response = tower::ServiceExt::oneshot(
-        app.clone(),
-        axum::http::Request::builder()
-            .uri(format!("/api/v2/event/snapshot?{query}"))
-            .body(axum::body::Body::empty())
-            .unwrap(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(response.status(), axum::http::StatusCode::OK);
-    let snapshot: serde_json::Value = serde_json::from_slice(
-        &axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
-            .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(snapshot["source"], "session-service");
-    assert_eq!(snapshot["schemaVersion"], 2);
-    assert_eq!(snapshot["state"]["sessions"][0]["session_id"], session);
-    assert_eq!(
-        snapshot["reconcile"],
-        serde_json::json!(["messages", "permissions", "questions"])
-    );
     let mut stream = crate::tests::sse_bus_support::open(
         &app,
         &format!("/api/v2/event?{query}"),

@@ -28,7 +28,7 @@ const MODEL_UNAVAILABLE: CoreError = CoreError::Unavailable {
 /// 替身模型服务与转录模型共用的模型引用。
 pub fn model_a() -> ModelRef {
     ModelRef {
-        provider_id: "test".to_owned(),
+        provider_id: Some("test".to_owned()),
         model_id: "model-a".to_owned(),
     }
 }

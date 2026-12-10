@@ -9,8 +9,9 @@
 //! [`AgentError::AgentOptionsConflict`]。这正好覆盖“同一子代理身份被两次派发”的差异场景。
 //!
 //! 任务运行时替身回答两类问题：宿主到底有没有后台能力（[`FakeTaskRuntime`] 的可用性），
-//! 以及执行层在受理后登记/推进/结算了哪些任务。会话分叉替身只记录“谁被分叉过”，并允许
-//! 用例脚本化成功或 `ForkError`——继承型的关键契约是**拒绝发生在分叉之前**。
+//! 以及执行层在受理后登记/推进/结算了哪些任务。会话替身（[`FakeSession`]）在创建与打开之外
+//! 还记录每次 `fork_session` 的源会话与 `ForkOptions`，并允许用例脚本化成功结果或 `ForkError`
+//! ——继承型的关键契约是**拒绝发生在分叉之前**、分叉之后父链接必须与请求一致。
 //!
 //! 团队持久化的三个替身放在文件末尾：[`DiskFileStore`] 直连真实临时目录（团队档案与消息箱
 //! 需要真的目录、真的字节与真的文件名），[`DiskJsonl`] 直连磁盘保存 JSONL（好让"损坏的行"
@@ -23,7 +24,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use configuration_and_feature_flags_contracts::{
@@ -61,7 +62,7 @@ use tool_execution_contracts::{
 
 use agent_coordination_contracts::ports::{
     CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskProgress, TaskRegistration,
-    TaskRuntimePort, TaskSnapshot, TaskStatus, TaskTerminalResult, TaskTerminalStatus,
+    TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult, TaskTerminalStatus,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
     AbortDisposition, AbortReceipt, AgentError, AgentId, AgentOptions, AgentSnapshot, AgentState,
@@ -73,8 +74,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     AgentRuntimeApi, AgentRuntimeService,
 };
 use context_management_contracts::session::service::SessionMetaService;
-use context_management_contracts::session::service::{SessionForkService, SessionService};
-use context_management_contracts::session::session_fork::{ForkError, SessionForkApi};
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session_meta::{
     DeleteSessionMetaParams, META_PROJECTION_VERSION, MetaChangedEntry, MetaError, MetaKey,
     MetaReceipt, MetaSnapshot, MetaValue, SessionMetaApi, SessionMetaLifecycle,
@@ -82,10 +82,10 @@ use context_management_contracts::session::session_meta::{
 };
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
-    DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message,
-    MessageAnchor, MessageId, MessageRange, MessageRevision, MessageView, ReplaceMessageError,
-    ResetMessagesError, RewindMessageError, SessionApi, SessionContext, SessionError,
-    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
+    ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
+    ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi, SessionContext,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::{BoxFuture, SessionId};
@@ -165,6 +165,12 @@ struct RuntimeState {
     accepted: AtomicUsize,
     /// `wait_submission` 的调用次数：后台形态不该等待，用例靠它断言这一点。
     waits: AtomicUsize,
+    /// `wait_submission` 收到的（会话, 提交）对，按调用顺序。
+    ///
+    /// 会话参数是对外可观察的事实：继承型的运行落在分叉出来的子会话上，等待必须取它而不是父会话。
+    wait_requests: Mutex<Vec<(SessionId, SubmissionId)>>,
+    /// 快照的交互式语义；`None` 时按 `true`（与契约缺省一致）。
+    interactive: Mutex<Option<bool>>,
     /// 当前**在途**的 `wait_submission` 调用数（进入加一、future 被丢弃或返回时减一）。
     ///
     /// 它是"轮次还在等终态"的可观察事实：调用被取消（结算 future 被丢弃）时计数随之归零，
@@ -176,12 +182,26 @@ struct RuntimeState {
     disposes: Mutex<Vec<SessionId>>,
     /// 非 `None` 时 `wait_submission` 挂起，直到用例放行；用来制造“运行在途”的时点。
     wait_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// 非 `None` 时 `run_agent` 在受理之前挂起，直到用例放行。
+    ///
+    /// 用来把派生停在"已通过台账检查、还没有登记台账"的窗口里：用例可在此期间关闭台账，
+    /// 覆盖"登记了任务但没有任何监控任务"的失败收场路径。
+    run_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// 进入 `run_agent` 的次数（含被 [`FakeAgentRuntime::hold_runs`] 挂住的调用）。
+    run_entries: AtomicUsize,
+    /// 为真时 `abort` 放行挂起的等待，并等它们真的收场再返回：模拟“中断即交付终态”。
+    ///
+    /// 这是终止竞态用例需要的时序：终止在 `abort` 之前认领记录，`abort` 期间监控任务从运行报告
+    /// 醒来并结算，因此走到的是“报告与终止同时发生”的那条路径，而不是被 `hold_waits` 强行压住。
+    abort_settles_waits: AtomicBool,
     /// 脚本化的对外状态：团队的唤醒判定会查它，未脚本化时 `status` 直接炸在调用点。
     status: Mutex<Option<VisibilityStatus>>,
     /// `status` 要在下一次调用返回的错误；取用后清空，只生效一次。
     status_error: Mutex<Option<AgentError>>,
     /// 可选的跨替身调用顺序记录：终止链路用 `abort`/`dispose` 事件断言顺序。
     log: Mutex<Option<CallLog>>,
+    /// `abort` 要返回的错误；`None` 表示正常受理。取用后清空，只生效一次。
+    abort_error: Mutex<Option<AgentError>>,
 }
 
 impl Default for FakeAgentRuntime {
@@ -197,13 +217,19 @@ impl Default for FakeAgentRuntime {
                 wait_error: Mutex::new(None),
                 accepted: AtomicUsize::new(0),
                 waits: AtomicUsize::new(0),
+                wait_requests: Mutex::new(Vec::new()),
+                interactive: Mutex::new(None),
                 in_flight_waits: Arc::new(AtomicUsize::new(0)),
                 aborts: Mutex::new(Vec::new()),
                 disposes: Mutex::new(Vec::new()),
                 wait_gate: Mutex::new(None),
+                run_gate: Mutex::new(None),
+                run_entries: AtomicUsize::new(0),
+                abort_settles_waits: AtomicBool::new(false),
                 status: Mutex::new(None),
                 status_error: Mutex::new(None),
                 log: Mutex::new(None),
+                abort_error: Mutex::new(None),
             }),
         }
     }
@@ -247,6 +273,14 @@ impl FakeAgentRuntime {
         self.state.waits.load(Ordering::SeqCst)
     }
 
+    /// 按调用顺序返回 `wait_submission` 收到的（会话, 提交）对。
+    ///
+    /// 继承型用例据此断言等待的是**分叉出来的子会话**：会话参数写错成父会话时，
+    /// 只核对提交标识的断言仍然会通过，所以必须把会话也记下来。
+    pub fn wait_requests(&self) -> Vec<(SessionId, SubmissionId)> {
+        self.state.wait_requests.lock().unwrap().clone()
+    }
+
     /// 当前仍在等终态的 `wait_submission` 调用数。
     ///
     /// 结算 future 被取消（成员终止、代次退出）时这个数会归零，用例据此断言"轮次真的被取消
@@ -284,6 +318,35 @@ impl FakeAgentRuntime {
         }
     }
 
+    /// 让之后的 `run_agent` 在受理之前挂起，直到 [`FakeAgentRuntime::release_runs`] 放行一次。
+    ///
+    /// 配合 [`FakeAgentRuntime::run_entries`] 可以把派生停在"已通过成员台账检查、尚未登记台账"
+    /// 的窗口里，用来覆盖台账在窗口内关闭的失败路径。
+    pub fn hold_runs(&self) {
+        *self.state.run_gate.lock().unwrap() = Some(Arc::new(tokio::sync::Semaphore::new(0)));
+    }
+
+    /// 放行一次被 [`FakeAgentRuntime::hold_runs`] 挂住的 `run_agent`。
+    pub fn release_runs(&self) {
+        if let Some(gate) = self.state.run_gate.lock().unwrap().as_ref() {
+            gate.add_permits(1);
+        }
+    }
+
+    /// 进入 `run_agent` 的次数；被挂住的调用也计入。
+    pub fn run_entries(&self) -> usize {
+        self.state.run_entries.load(Ordering::SeqCst)
+    }
+
+    /// 脚本化：`abort` 先放行全部挂起的等待，再等它们真的收场才返回。
+    ///
+    /// 真实运行时中断活动 Run 后，提交终态很快交付；用例要复现的正是“监控任务在终止链路
+    /// 完成之前就从运行报告醒来”。`abort` 返回前等 `in_flight_waits` 归零，因此监控任务的结算
+    /// 一定发生在终止链路的后续步骤（`stop`、终止通知）之前。
+    pub fn script_abort_settles_waits(&self) {
+        self.state.abort_settles_waits.store(true, Ordering::SeqCst);
+    }
+
     /// 脚本化下一条提交的终态（每次受理时取当时的快照）。
     pub fn script(&self, outcome: SubmissionOutcome) {
         *self.state.next_outcome.lock().unwrap() = outcome;
@@ -291,10 +354,17 @@ impl FakeAgentRuntime {
 
     /// 脚本化对外状态：团队的唤醒判定读 `status`，用例用它把 leader 摆成空闲或忙。
     ///
-    /// 只影响 `status` 的返回值，不影响受理与终态；没有脚本化时 `status` 仍然炸在调用点（团队唤醒
-    /// 是唯一会查状态的路径，静默返回一个缺省状态会让用例在没布置前提下走进唤醒分支）。
+    /// 只影响 `agent_state.status`，不影响受理、终态与交互式语义；未脚本化时按空闲返回。
     pub fn script_status(&self, status: VisibilityStatus) {
         *self.state.status.lock().unwrap() = Some(status);
+    }
+
+    /// 脚本化快照的交互式语义（`AgentSnapshot.interactive`）。
+    ///
+    /// 继承型在分叉之前读父会话快照：`false` 表示 headless/SDK/cron 父级，必须拒绝而不是分叉。
+    /// 未脚本化时按 `true`（与契约里旧快照的缺省一致）。
+    pub fn script_interactive(&self, interactive: bool) {
+        *self.state.interactive.lock().unwrap() = Some(interactive);
     }
 
     /// 让下一次 `status` 返回给定错误；取用后清空，只生效一次。
@@ -347,6 +417,32 @@ impl FakeAgentRuntime {
     pub fn fail_wait(&self, error: AgentError) {
         *self.state.wait_error.lock().unwrap() = Some(error);
     }
+
+    /// 让下一次 `abort` 返回给定错误；取用后清空，只生效一次。
+    ///
+    /// 用来覆盖“认领之后、`stop` 之前失败”的路径：终止没有成立，认领必须回滚，监控台账仍按
+    /// 运行报告结算。与 [`FakeAgentRuntime::script_abort_settles_waits`] 一起用时，挂起的运行报告
+    /// 会先于错误返回被交付，覆盖“失败的中断撞上抢先的认领结算”这条时序。
+    pub fn fail_abort(&self, error: AgentError) {
+        *self.state.abort_error.lock().unwrap() = Some(error);
+    }
+
+    /// 直接受理一条提交并返回它的标识，不经过 `run_agent`。
+    ///
+    /// 后台监控台账的用例只关心"等待哪个提交、收到什么报告"，不必为它准备一次完整的派发；
+    /// 终态仍取 [`FakeAgentRuntime::script`] 系列设置的下一份脚本。生产路径上提交标识来自
+    /// `run_agent` 的回执，这里只是把同一份记录写进去。
+    pub fn accept_submission(&self) -> SubmissionId {
+        let index = self.state.accepted.fetch_add(1, Ordering::SeqCst);
+        let submission_id = SubmissionId::from(format!("submission-{index}"));
+        let outcome = self.state.next_outcome.lock().unwrap().clone();
+        self.state
+            .outcomes
+            .lock()
+            .unwrap()
+            .insert(submission_id.clone(), outcome);
+        submission_id
+    }
 }
 
 impl AgentRuntimeApi for FakeAgentRuntime {
@@ -358,6 +454,11 @@ impl AgentRuntimeApi for FakeAgentRuntime {
         Box::pin(async move {
             if let Some(error) = self.state.run_error.lock().unwrap().take() {
                 return Err(error);
+            }
+            self.state.run_entries.fetch_add(1, Ordering::SeqCst);
+            let gate = self.state.run_gate.lock().unwrap().clone();
+            if let Some(gate) = gate {
+                let _permit = gate.acquire().await;
             }
             {
                 let mut accepted = self.state.accepted_options.lock().unwrap();
@@ -375,14 +476,7 @@ impl AgentRuntimeApi for FakeAgentRuntime {
                     }
                 }
             }
-            let index = self.state.accepted.fetch_add(1, Ordering::SeqCst);
-            let submission_id = SubmissionId::from(format!("submission-{index}"));
-            let outcome = self.state.next_outcome.lock().unwrap().clone();
-            self.state
-                .outcomes
-                .lock()
-                .unwrap()
-                .insert(submission_id.clone(), outcome);
+            let submission_id = self.accept_submission();
             self.state.requests.lock().unwrap().push(request);
             Ok(RunAgentReceipt {
                 submission_id,
@@ -401,11 +495,16 @@ impl AgentRuntimeApi for FakeAgentRuntime {
     /// 用例因此能确认调用已经到达这里。
     fn wait_submission<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        session_id: &'a SessionId,
         submission_id: &'a SubmissionId,
     ) -> futures_util::future::BoxFuture<'a, Result<SubmissionReport, AgentError>> {
         Box::pin(async move {
             self.state.waits.fetch_add(1, Ordering::SeqCst);
+            self.state
+                .wait_requests
+                .lock()
+                .unwrap()
+                .push((session_id.clone(), submission_id.clone()));
             // 在途计数用守卫表达：future 被丢弃（轮次被取消）时同样减一，用例因此能区分
             // "还在等"与"已经被取消"。
             self.state.in_flight_waits.fetch_add(1, Ordering::SeqCst);
@@ -435,10 +534,10 @@ impl AgentRuntimeApi for FakeAgentRuntime {
         })
     }
 
-    /// 返回脚本化的对外状态；团队的唤醒判定读的就是它。
+    /// 返回对外快照；团队唤醒与继承型分叉前的交互性判定都读它。
     ///
-    /// 没有脚本化时保持“炸在调用点”：本替身的默认脚本只覆盖“受理 + 结算”，状态查询是团队唤醒
-    /// 独有的入口，静默给一个缺省状态会让用例在没布置前提的情况下走错分支。
+    /// 未脚本化时按空闲、交互式返回：非交互语义（headless/SDK/cron 父级）必须由用例显式
+    /// [`FakeAgentRuntime::script_interactive`]，否则继承型会按正常交互式父级继续分叉。
     fn status(&self, _session_id: &SessionId) -> Result<AgentSnapshot, AgentError> {
         if let Some(error) = self.state.status_error.lock().unwrap().take() {
             return Err(error);
@@ -448,7 +547,8 @@ impl AgentRuntimeApi for FakeAgentRuntime {
             .status
             .lock()
             .unwrap()
-            .expect("no agent status was scripted");
+            .unwrap_or(VisibilityStatus::Idle);
+        let interactive = self.state.interactive.lock().unwrap().unwrap_or(true);
         Ok(AgentSnapshot {
             identity: Default::default(),
             agent_state: AgentState {
@@ -456,7 +556,7 @@ impl AgentRuntimeApi for FakeAgentRuntime {
                 loop_status: LoopStatus::Idle,
                 agent_status: AgentStatus::Idle,
             },
-            interactive: true,
+            interactive,
         })
     }
 
@@ -466,11 +566,30 @@ impl AgentRuntimeApi for FakeAgentRuntime {
     }
 
     /// 记录一次中断并返回“已受理”：终止链路要先中断活动 Run，再结算排队输入。
+    ///
+    /// 脚本化 [`FakeAgentRuntime::script_abort_settles_waits`] 之后，这里还会放行挂起的等待并等
+    /// 它们收场——模拟真实运行时“中断即交付终态”，用来复现终止与运行报告的竞态。
+    ///
+    /// 放行发生在错误检查**之前**：`script_abort_settles_waits` + `fail_abort` 一起用时，运行报告
+    /// 会在 `abort` 返回错误之前到达，用例因此能覆盖“失败的中断与抢先的终态结算撞在一起”的时序。
     fn abort<'a>(
         &'a self,
         session_id: &'a SessionId,
     ) -> futures_util::future::BoxFuture<'a, Result<AbortReceipt, AgentError>> {
         Box::pin(async move {
+            if self.state.abort_settles_waits.load(Ordering::SeqCst) {
+                let gate = self.state.wait_gate.lock().unwrap().clone();
+                if let Some(gate) = gate {
+                    let pending = self.state.in_flight_waits.load(Ordering::SeqCst);
+                    gate.add_permits(pending.max(1));
+                }
+                while self.state.in_flight_waits.load(Ordering::SeqCst) > 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            if let Some(error) = self.state.abort_error.lock().unwrap().take() {
+                return Err(error);
+            }
             if let Some(log) = self.state.log.lock().unwrap().as_ref() {
                 log.record("abort");
             }
@@ -518,7 +637,7 @@ pub fn agent_runtime_service(runtime: FakeAgentRuntime) -> AgentRuntimeService {
     }
 }
 
-/// 内存会话服务：记录每次创建/打开的参数，返回一个可用的会话句柄。
+/// 内存会话服务：记录每次创建/打开/分叉的参数，返回一个可用的会话句柄。
 #[derive(Clone)]
 pub struct FakeSession {
     /// 共享状态；克隆只复制这个 `Arc`。
@@ -535,10 +654,22 @@ struct SessionState {
     already_exists: AtomicBool,
     /// 为真时打开一律返回 `NotFound`：模拟“记录还在、子会话已被删除”。
     open_not_found: AtomicBool,
+    /// 已收到的分叉请求（源会话 + 选项），按调用顺序。
+    forks: Mutex<Vec<(SessionId, ForkOptions)>>,
+    /// 分叉结果的脚本。
+    fork_script: Mutex<ForkScript>,
+}
+
+/// 会话分叉替身的脚本。
+enum ForkScript {
+    /// 默认：以请求的源会话为父链接，返回固定子会话标识。
+    FollowSource,
+    /// 用例脚本化的结果（成功或错误）。
+    Scripted(Box<Result<ForkOutcome, ForkError>>),
 }
 
 impl Default for FakeSession {
-    /// 默认允许重复创建、允许打开；只有用例显式脚本化时才返回错误。
+    /// 默认允许重复创建、允许打开、分叉成功；只有用例显式脚本化时才返回错误。
     fn default() -> Self {
         Self {
             state: Arc::new(SessionState {
@@ -546,13 +677,15 @@ impl Default for FakeSession {
                 opened: Mutex::new(Vec::new()),
                 already_exists: AtomicBool::new(false),
                 open_not_found: AtomicBool::new(false),
+                forks: Mutex::new(Vec::new()),
+                fork_script: Mutex::new(ForkScript::FollowSource),
             }),
         }
     }
 }
 
 impl FakeSession {
-    /// 构造一个默认允许创建与打开的替身。
+    /// 构造一个默认允许创建、打开与分叉的替身。
     pub fn new() -> Self {
         Self::default()
     }
@@ -576,6 +709,23 @@ impl FakeSession {
     pub fn script_open_not_found(&self) {
         self.state.open_not_found.store(true, Ordering::SeqCst);
     }
+
+    /// 默认脚本分叉出来的子会话标识。
+    pub fn default_child() -> SessionId {
+        SessionId::from("forked-session")
+    }
+
+    /// 按调用顺序返回分叉请求（源会话 + 选项）。
+    ///
+    /// 继承型的用例据此断言源会话是调用方会话、`mode` 是 clone、`agent_id` 刻意留空。
+    pub fn fork_calls(&self) -> Vec<(SessionId, ForkOptions)> {
+        self.state.forks.lock().unwrap().clone()
+    }
+
+    /// 脚本化下一次分叉的结果；只影响之后的调用。
+    pub fn script_fork_result(&self, outcome: Result<ForkOutcome, ForkError>) {
+        *self.state.fork_script.lock().unwrap() = ForkScript::Scripted(Box::new(outcome));
+    }
 }
 
 impl SessionApi for FakeSession {
@@ -595,7 +745,10 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id,
-                    cwd: cwd.clone(),
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: Some(cwd.clone()),
+                    },
                     original_cwd: cwd.clone(),
                     session_project_dir: cwd,
                     parent_session_id,
@@ -621,7 +774,10 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id: session_id.clone(),
-                    cwd: std::path::PathBuf::new(),
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: Some(std::path::PathBuf::new()),
+                    },
                     original_cwd: std::path::PathBuf::new(),
                     session_project_dir: std::path::PathBuf::new(),
                     parent_session_id: None,
@@ -788,6 +944,35 @@ impl SessionApi for FakeSession {
     ) -> BoxFuture<'a, Result<SessionInfo, ResetMessagesError>> {
         unreachable!("sync execution never resets session messages")
     }
+
+    /// 记录分叉请求（源会话 + 选项）并返回脚本化结果。
+    ///
+    /// 默认脚本以**请求的源会话**为父链接：正是继承型要求的形状。脚本化成错误时原样返回，
+    /// 用例据此覆盖能力缺席（`Unsupported`）与持久化失败（`Persistence`）两条映射。
+    fn fork_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        options: ForkOptions,
+    ) -> BoxFuture<'a, Result<ForkOutcome, ForkError>> {
+        Box::pin(async move {
+            self.state
+                .forks
+                .lock()
+                .unwrap()
+                .push((session_id.clone(), options.clone()));
+            let script = self.state.fork_script.lock().unwrap();
+            match &*script {
+                ForkScript::FollowSource => Ok(ForkOutcome {
+                    session_id: Self::default_child(),
+                    mode: options.mode,
+                    path: std::path::PathBuf::from("forked-session.jsonl"),
+                    parent_session_id: session_id.clone(),
+                    copied_records: 3,
+                }),
+                ForkScript::Scripted(result) => (**result).clone(),
+            }
+        })
+    }
 }
 
 /// 把会话替身包装成可以传给执行层的真实服务。
@@ -947,22 +1132,23 @@ fn run_report(
 }
 
 /// 替身分配的任务编号：固定值，用例直接按它断言结果里的 `task_id`。
-const FAKE_TASK_ID: &str = "task-1";
+pub const FAKE_TASK_ID: &str = "task-1";
 
 /// 替身给出的输出位置：相对路径，用例不该依赖本机的绝对路径。
 const FAKE_OUTPUT_PATH: &str = "task-1.out";
 
-/// 内存任务运行时：记录登记、推进、输出引用、结算与终止，并按脚本回答可用性。
+/// 内存任务运行时：记录登记、结算与终止，并按脚本回答可用性。
 ///
-/// 默认可用（[`FakeTaskRuntime::available`]）；[`FakeTaskRuntime::disabled`] 模拟任务插件缺席
-/// 的宿主，此时 `is_available`、`register` 与 `output_ref` 都按“不可用”回答。
+/// 默认可用（[`FakeTaskRuntime::available`]）；[`FakeTaskRuntime::disabled`] 模拟任务注册表缺席
+/// 的宿主，此时 `is_available` 与 `register` 都按“不可用”回答。
 /// [`FakeTaskRuntime::script_register_unavailable`] 与
-/// [`FakeTaskRuntime::script_output_ref_unavailable`] 模拟另一种故障：`is_available` 说可用，
+/// [`FakeTaskRuntime::script_receipt_without_output`] 模拟另外两种故障：`is_available` 说可用，
 /// 某个具体调用点才反悔——执行层不得据此回退降级，只能按任务侧真实失败报出。
 ///
-/// `progress` 不在本次交付的调用路径上：后台与继承型只登记、推进、取输出、提交运行与结算，
-/// 每轮进度的上报属于后续任务。因此这里对它 `unreachable!`——被调用即说明执行层多做了契约
-/// 之外的事。
+/// 登记回执的输出位置有两种脚本：默认带固定路径，脚本化成“没有输出文件”时是 `None`。
+///
+/// `progress` 不在本次交付的调用路径上：后台与继承型只登记、提交运行与结算，每轮进度的上报
+/// 属于后续任务。因此这里对它 `unreachable!`——被调用即说明执行层多做了契约之外的事。
 #[derive(Clone)]
 pub struct FakeTaskRuntime {
     /// 共享状态；克隆只复制这个 `Arc`。
@@ -976,23 +1162,23 @@ struct TaskRuntimeState {
     /// 置位后 `register` 返回 `Unavailable`，而 `is_available` 仍为真：模拟端口先报可用、
     /// 登记时才反悔。
     register_refuses: AtomicBool,
-    /// 置位后 `output_ref` 返回 `Unavailable`，而 `is_available` 与 `register` 都正常：模拟端口
-    /// 在登记之后才反悔。
-    output_ref_refuses: AtomicBool,
+    /// 置位后登记回执不带输出位置，而 `is_available` 与 `register` 都正常：模拟“任务登记成功、
+    /// 但没有输出文件”。
+    receipt_without_output: AtomicBool,
     /// `register` 被调用的次数（含被拒），用来断言“只尝试了一次”。
     register_attempts: AtomicUsize,
     /// 已受理的登记，按登记顺序。
     registrations: Mutex<Vec<TaskRegistration>>,
-    /// 已推进到运行中的句柄，按推进顺序。
-    running: Mutex<Vec<TaskHandle>>,
-    /// 被索要过输出引用的句柄，按调用顺序。
-    outputs: Mutex<Vec<TaskHandle>>,
     /// 已结算的终态，按结算顺序。
     finishes: Mutex<Vec<(TaskHandle, TaskTerminalResult)>>,
     /// 已请求终止的调用，按请求顺序。
     stops: Mutex<Vec<(TaskId, CancelOrigin)>>,
-    /// 状态版本号：每次推进加一，模拟运行时的 `revision`。
-    revision: AtomicU64,
+    /// 脚本化的 `finish` 返回值；`None` 时返回本次请求的终态。
+    ///
+    /// 端口文档说明适配器可能返回"请求的状态"，而登记簿里的实际记录在并发 `stop` 抢先时是
+    /// 另一回事。台账必须按运行报告决定终态，不能把这个返回值当事实；用例把它摆成与请求不同的
+    /// 值来钉住这一点。
+    finish_status: Mutex<Option<TaskStatus>>,
     /// 可选的跨替身调用顺序记录：终止链路用 `stop` 事件断言它排在运行时调用之后。
     log: Mutex<Option<CallLog>>,
 }
@@ -1011,14 +1197,12 @@ impl FakeTaskRuntime {
             state: Arc::new(TaskRuntimeState {
                 available: AtomicBool::new(true),
                 register_refuses: AtomicBool::new(false),
-                output_ref_refuses: AtomicBool::new(false),
+                receipt_without_output: AtomicBool::new(false),
                 register_attempts: AtomicUsize::new(0),
                 registrations: Mutex::new(Vec::new()),
-                running: Mutex::new(Vec::new()),
-                outputs: Mutex::new(Vec::new()),
                 finishes: Mutex::new(Vec::new()),
                 stops: Mutex::new(Vec::new()),
-                revision: AtomicU64::new(0),
+                finish_status: Mutex::new(None),
                 log: Mutex::new(None),
             }),
         }
@@ -1036,15 +1220,25 @@ impl FakeTaskRuntime {
         self.state.register_refuses.store(true, Ordering::SeqCst);
     }
 
-    /// 脚本化：`is_available` 与 `register` 都正常，但 `output_ref` 返回
-    /// [`TaskError::Unavailable`]。
-    pub fn script_output_ref_unavailable(&self) {
-        self.state.output_ref_refuses.store(true, Ordering::SeqCst);
+    /// 脚本化：`is_available` 与 `register` 都正常，但登记回执不带输出位置
+    /// （`TaskRegistrationReceipt::output == None`）。
+    pub fn script_receipt_without_output(&self) {
+        self.state
+            .receipt_without_output
+            .store(true, Ordering::SeqCst);
     }
 
     /// 把一份跨替身调用记录挂到本替身上：之后的 `stop` 各记一条事件。
     pub fn attach_log(&self, log: CallLog) {
         *self.state.log.lock().unwrap() = Some(log);
+    }
+
+    /// 脚本化 `finish` 的返回值（不改它记录的终态）。
+    ///
+    /// 台账按运行报告决定终态，不能把 `finish` 的返回值当事实；用例把返回值摆成与请求不同的
+    /// 值时，这条脚本让"台账没有读返回值"成为可观察的事实。
+    pub fn script_finish_status(&self, status: TaskStatus) {
+        *self.state.finish_status.lock().unwrap() = Some(status);
     }
 
     /// 按登记顺序返回全部登记上下文。
@@ -1065,21 +1259,6 @@ impl FakeTaskRuntime {
         self.state.registrations.lock().unwrap().len()
     }
 
-    /// 按调用顺序返回被索要过输出引用的句柄。
-    pub fn output_calls(&self) -> Vec<TaskHandle> {
-        self.state.outputs.lock().unwrap().clone()
-    }
-
-    /// 按推进顺序返回被标记为运行中的句柄。
-    pub fn running(&self) -> Vec<TaskHandle> {
-        self.state.running.lock().unwrap().clone()
-    }
-
-    /// `mark_running` 被调用的次数。
-    pub fn mark_running_count(&self) -> usize {
-        self.state.running.lock().unwrap().len()
-    }
-
     /// 按结算顺序返回全部终态结算。
     pub fn finishes(&self) -> Vec<(TaskHandle, TaskTerminalResult)> {
         self.state.finishes.lock().unwrap().clone()
@@ -1089,14 +1268,6 @@ impl FakeTaskRuntime {
     pub fn stop_calls(&self) -> Vec<(TaskId, CancelOrigin)> {
         self.state.stops.lock().unwrap().clone()
     }
-
-    /// 铸造一份推进后的快照：状态取自入参，版本号单调递增。
-    fn snapshot(&self, status: TaskStatus) -> TaskSnapshot {
-        TaskSnapshot {
-            status,
-            revision: self.state.revision.fetch_add(1, Ordering::SeqCst) + 1,
-        }
-    }
 }
 
 impl TaskRuntimePort for FakeTaskRuntime {
@@ -1105,41 +1276,28 @@ impl TaskRuntimePort for FakeTaskRuntime {
         self.state.available.load(Ordering::SeqCst)
     }
 
-    /// 记录登记上下文并返回固定句柄；不可用时按 `Unavailable` 拒绝。
-    fn register(&self, registration: TaskRegistration) -> Result<TaskHandle, TaskError> {
+    /// 记录登记上下文并返回带输出位置的回执；不可用时按 `Unavailable` 拒绝。
+    fn register(
+        &self,
+        registration: TaskRegistration,
+    ) -> Result<TaskRegistrationReceipt, TaskError> {
         self.state.register_attempts.fetch_add(1, Ordering::SeqCst);
         if !self.is_available() || self.state.register_refuses.load(Ordering::SeqCst) {
             return Err(TaskError::Unavailable);
         }
         self.state.registrations.lock().unwrap().push(registration);
-        Ok(TaskHandle {
-            task_id: TaskId::new(FAKE_TASK_ID),
-            attempt: 1,
-        })
-    }
-
-    /// 记录一次推进；替身不做状态机校验。
-    fn mark_running(&self, handle: &TaskHandle) -> Result<TaskSnapshot, TaskError> {
-        self.state.running.lock().unwrap().push(handle.clone());
-        Ok(self.snapshot(TaskStatus::Running))
-    }
-
-    /// 记录句柄并返回固定的输出位置；不可用或被脚本化时按 `Unavailable` 拒绝。
-    ///
-    /// 句柄必须是自己发出的那一个：执行层若把别的任务句柄或伪造句柄递进来，断言会立刻失败，
-    /// 而不是悄悄返回一个看起来正常的路径。
-    fn output_ref(&self, handle: &TaskHandle) -> Result<OutputRef, TaskError> {
-        assert_eq!(
-            handle.task_id.as_str(),
-            FAKE_TASK_ID,
-            "an output reference was requested for a task this fake never issued"
-        );
-        self.state.outputs.lock().unwrap().push(handle.clone());
-        if !self.is_available() || self.state.output_ref_refuses.load(Ordering::SeqCst) {
-            return Err(TaskError::Unavailable);
-        }
-        Ok(OutputRef {
-            path: PathBuf::from(FAKE_OUTPUT_PATH),
+        let output = if self.state.receipt_without_output.load(Ordering::SeqCst) {
+            None
+        } else {
+            Some(OutputRef {
+                path: PathBuf::from(FAKE_OUTPUT_PATH),
+            })
+        };
+        Ok(TaskRegistrationReceipt {
+            handle: TaskHandle {
+                task_id: TaskId::new(FAKE_TASK_ID),
+            },
+            output,
         })
     }
 
@@ -1148,31 +1306,36 @@ impl TaskRuntimePort for FakeTaskRuntime {
         &self,
         _handle: &TaskHandle,
         _progress: TaskProgress,
-    ) -> Result<TaskSnapshot, TaskError> {
+    ) -> Result<TaskStatus, TaskError> {
         unreachable!("background start-up never reports progress")
     }
 
-    /// 记录结算并返回对应终态的快照。
+    /// 记录结算并返回对应终态（可用 [`FakeTaskRuntime::script_finish_status`] 脚本化返回值）。
     fn finish(
         &self,
         handle: &TaskHandle,
         result: TaskTerminalResult,
-    ) -> Result<TaskSnapshot, TaskError> {
+    ) -> Result<TaskStatus, TaskError> {
         let status = match result.status {
             TaskTerminalStatus::Completed => TaskStatus::Completed,
             TaskTerminalStatus::Failed => TaskStatus::Failed,
-            TaskTerminalStatus::Stopped => TaskStatus::Stopped,
         };
         self.state
             .finishes
             .lock()
             .unwrap()
             .push((handle.clone(), result));
-        Ok(self.snapshot(status))
+        Ok(self
+            .state
+            .finish_status
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or(status))
     }
 
-    /// 记录一次终止请求并返回 `Stopped` 快照。
-    fn stop(&self, task_id: &TaskId, origin: CancelOrigin) -> Result<TaskSnapshot, TaskError> {
+    /// 记录一次终止请求并返回 `Stopped`。
+    fn stop(&self, task_id: &TaskId, origin: CancelOrigin) -> Result<TaskStatus, TaskError> {
         if let Some(log) = self.state.log.lock().unwrap().as_ref() {
             log.record("stop");
         }
@@ -1181,98 +1344,7 @@ impl TaskRuntimePort for FakeTaskRuntime {
             .lock()
             .unwrap()
             .push((task_id.clone(), origin));
-        Ok(self.snapshot(TaskStatus::Stopped))
-    }
-}
-
-/// 内存会话分叉：记录被分叉的源会话，按脚本给出新会话或错误。
-///
-/// 默认脚本是“分叉成功”，返回 [`FakeSessionFork::default_child`]；继承型用例据此断言结果里
-/// 的 `agent_id` 就是分叉出来的会话标识。
-#[derive(Clone)]
-pub struct FakeSessionFork {
-    /// 共享状态；克隆只复制这个 `Arc`。
-    state: Arc<Mutex<ForkState>>,
-}
-
-/// 替身的共享状态。
-struct ForkState {
-    /// 已被分叉的源会话标识，按调用顺序。
-    calls: Vec<SessionId>,
-    /// 下一次 `fork_session` 的结果。
-    outcome: Result<SessionId, ForkError>,
-}
-
-impl Default for FakeSessionFork {
-    /// 默认分叉成功，子会话标识固定，便于用例直接断言。
-    fn default() -> Self {
-        Self {
-            state: Arc::new(Mutex::new(ForkState {
-                calls: Vec::new(),
-                outcome: Ok(Self::default_child()),
-            })),
-        }
-    }
-}
-
-impl FakeSessionFork {
-    /// 构造一个默认分叉成功的替身。
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// 默认脚本分叉出来的子会话标识。
-    pub fn default_child() -> SessionId {
-        SessionId::from("forked-session")
-    }
-
-    /// 按调用顺序返回被分叉的源会话标识。
-    pub fn calls(&self) -> Vec<SessionId> {
-        self.state.lock().unwrap().calls.clone()
-    }
-
-    /// 脚本化下一次分叉的结果。
-    pub fn script_result(&self, outcome: Result<SessionId, ForkError>) {
-        self.state.lock().unwrap().outcome = outcome;
-    }
-
-    /// 脚本化“会话分叉尚未落地”的桩错误：与真实插件当前的返回值同形。
-    pub fn script_not_implemented(&self) {
-        self.script_result(Err(ForkError::Persistence(
-            "session forking is not implemented".to_owned(),
-        )));
-    }
-}
-
-impl SessionForkApi for FakeSessionFork {
-    /// 记录源会话并返回脚本化结果；不复制任何消息。
-    fn fork_session<'a>(
-        &'a self,
-        session_id: &'a SessionId,
-        _at_anchor: Option<MessageAnchor>,
-        _custom_title: Option<String>,
-        _full: Option<bool>,
-    ) -> BoxFuture<'a, Result<SessionId, ForkError>> {
-        Box::pin(async move {
-            let mut state = self.state.lock().unwrap();
-            state.calls.push(session_id.clone());
-            state.outcome.clone()
-        })
-    }
-
-    /// 子代理派发不列子会话；被调用即说明执行层越界。
-    fn list_children<'a>(
-        &'a self,
-        _session_id: &'a SessionId,
-    ) -> BoxFuture<'a, Result<Vec<SessionResponse>, ForkError>> {
-        unreachable!("subagent dispatch never lists the child sessions")
-    }
-}
-
-/// 把会话分叉替身包装成可以传给执行层的真实服务。
-pub fn session_fork_service(fork: FakeSessionFork) -> SessionForkService {
-    SessionForkService {
-        api: Box::new(fork),
+        Ok(TaskStatus::Stopped)
     }
 }
 

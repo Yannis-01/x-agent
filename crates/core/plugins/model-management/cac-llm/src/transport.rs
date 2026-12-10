@@ -193,14 +193,16 @@ impl Transport for HttpTransport {
                     ..RawUpstreamError::default()
                 }));
             }
-            let body = checked_body(response, if streaming { EVENT_STREAM } else { JSON })
-                .map_err(|category| local_response_failure(category, status))?;
             let frames = if streaming {
+                let body = checked_body(response, EVENT_STREAM)
+                    .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(
                     body_frames(body, context, sse_timers, self.has_model_content)
                         .map(move |frame| frame.map_err(|error| raw_stream_failure(error, status))),
                 ) as _
             } else {
+                let body = checked_body(response, JSON)
+                    .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(stream::once(async move {
                     within_call(&context, read_bytes(body))
                         .await
