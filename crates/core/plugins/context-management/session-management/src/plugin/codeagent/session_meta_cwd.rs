@@ -45,8 +45,10 @@ const LOG_TARGET: &str = "codeagent_session_meta_cwd";
 /// `session-meta-cwd` 的装配错误。
 #[derive(Debug, thiserror::Error)]
 pub enum SessionMetaCwdPluginError {
+    /// `inject` 声明的必需依赖（会话、转录、会话元数据服务）在当前代次取不到。
     #[error("session-meta-cwd dependency unavailable")]
     Lookup(#[from] ServiceLookupError),
+    /// 创建钩子的订阅或服务实例的登记失败。
     #[error("session-meta-cwd resource registration failed")]
     Resource(#[from] ResourceError),
 }
