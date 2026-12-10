@@ -52,7 +52,7 @@ fn now_rfc3339() -> String {
 fn unix_ms_now() -> u128 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|passed| u128::try_from(passed.as_millis()).unwrap_or(u128::MAX))
+        .map(|passed| passed.as_millis())
         .unwrap_or(0)
 }
 

@@ -99,7 +99,7 @@ impl InheritanceIndex {
             if visited.contains(*child) {
                 continue;
             }
-            built.push(self.build(*child, current, children_by_parent, visited));
+            built.push(self.build(child, current, children_by_parent, visited));
         }
         InheritanceTree {
             agent_id: agent_id.clone(),
