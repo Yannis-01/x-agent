@@ -252,9 +252,12 @@ impl LoopEngine {
     }
 
     /// 调用续推 waterfall，返回扩展的决定；waterfall 自身出错时按不继续处理。
+    /// 没有宿主上下文时不调用任何监听器，按不继续记录。
     async fn ask_for_continuation(&self, ctx: &mut LoopContext) -> Continuation {
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
-            return Continuation::default();
+            let decision = Continuation::default();
+            ctx.record_continuation(decision.clone());
+            return decision;
         };
         let input = LoopContinuationInput {
             session_id: ctx.input.session_id.clone(),

@@ -1175,3 +1175,16 @@ async fn an_abort_during_the_continuation_ask_interrupts_the_run() {
     assert_eq!(r.outcome, LoopOutcome::Interrupted);
     assert_eq!(r.turns.len(), 1);
 }
+
+/// 没有宿主上下文时无法询问任何监听器，运行照常完成，并留下一条不继续的续推记录。
+#[tokio::test]
+async fn a_run_without_a_host_context_still_records_the_continuation() {
+    let handle = LoopEngine::new().create(input()).unwrap();
+    let r = handle.run().await;
+    assert_eq!(r.outcome, LoopOutcome::Completed);
+    assert_eq!(r.turns.len(), 1);
+    assert_eq!(r.continuation_history.len(), 1);
+    assert!(!r.continuation_history[0].is_continue);
+    assert_eq!(r.continuation_history[0].source, "");
+    assert_eq!(r.continuation_history[0].reason, "");
+}
