@@ -121,57 +121,55 @@ async fn unspecified_model_stays_empty_in_the_instance_snapshot() {
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 
-/// 未声明交互式语义时按交互式受理；显式声明后随实例快照冻结，`status` 与 `list` 都读到它。
+/// 交互式语义来自进程的启动方式：宿主没有发布启动上下文时，实例按交互式受理。
 #[tokio::test]
-async fn interactive_is_frozen_into_the_instance_snapshot() {
+async fn an_undeclared_launch_is_interactive() {
     let test_context = support::context_test_context().await;
     let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
-
-    // 未声明按交互式处理，并随实例快照发布。
-    let defaulted = runtime
-        .run_agent(request("defaulted", "hello"))
+    let receipt = runtime
+        .run_agent(request("declared", "hello"))
         .await
         .unwrap();
-    let default_control = calls.recv().await.unwrap();
-    assert!(default_control.input.agent_context.interactive);
-    assert!(runtime.status(&"defaulted".into()).unwrap().interactive);
-    default_control.complete();
+    let control = calls.recv().await.unwrap();
+    assert!(control.input.agent_context.interactive);
+    control.complete();
     runtime
-        .get(&"defaulted".into())
+        .get(&"declared".into())
         .unwrap()
-        .wait(defaulted.submission_id)
+        .wait(receipt.submission_id)
         .await
         .unwrap();
+    assert!(runtime.status(&"declared".into()).unwrap().interactive);
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
 
-    // 声明为非交互后，`status` 与 `list` 读到同一个决定。
-    let mut declared = request("headless", "hello");
-    declared.interactive = Some(false);
-    let declared_receipt = runtime.run_agent(declared).await.unwrap();
-    let declared_control = calls.recv().await.unwrap();
-    assert!(!declared_control.input.agent_context.interactive);
-    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
-    let declared_snapshots = runtime
-        .list()
-        .unwrap()
-        .into_iter()
-        .filter(|snapshot| snapshot.identity.session_id.as_str() == "headless")
-        .collect::<Vec<_>>();
-    assert_eq!(declared_snapshots.len(), 1);
-    assert!(!declared_snapshots[0].interactive);
-    declared_control.complete();
-
-    // 同一会话的后续输入沿用创建时的决定，声明差异不重建实例。
+/// 宿主发布非交互式启动后，同一进程里的实例在上下文与快照中一致。
+#[tokio::test]
+async fn a_non_interactive_launch_is_shared_by_every_instance() {
+    let test_context = support::non_interactive_context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    let receipt = runtime
+        .run_agent(request("headless", "hello"))
+        .await
+        .unwrap();
+    let control = calls.recv().await.unwrap();
+    assert!(!control.input.agent_context.interactive);
+    control.complete();
+    // 同一实例的后续 Run 沿用进程的启动方式。
+    let revisit_receipt = runtime
+        .run_agent(request("headless", "again"))
+        .await
+        .unwrap();
+    let revisit = calls.recv().await.unwrap();
+    assert!(!revisit.input.agent_context.interactive);
+    revisit.complete();
     let handle = runtime.get(&"headless".into()).unwrap();
-    handle.wait(declared_receipt.submission_id).await.unwrap();
-    let mut revisit = request("headless", "again");
-    revisit.interactive = Some(true);
-    let revisit_receipt = runtime.run_agent(revisit).await.unwrap();
-    let revisit_control = calls.recv().await.unwrap();
-    assert!(!revisit_control.input.agent_context.interactive);
-    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
-    revisit_control.complete();
+    handle.wait(receipt.submission_id).await.unwrap();
     handle.wait(revisit_receipt.submission_id).await.unwrap();
-
+    let snapshots = runtime.list().unwrap();
+    assert_eq!(snapshots.len(), 1);
+    assert!(!snapshots[0].interactive);
+    assert!(!runtime.status(&"headless".into()).unwrap().interactive);
     runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
 

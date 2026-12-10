@@ -20,7 +20,7 @@
 //!    指针只是"这个会话是谁"的**位置**，成员在不在册仍由档案回答，因此顺序必须是先有档案、后写
 //!    指针（见身份层模块文档）；调用方（协调器）必须在第一轮结算之前把成员行写进档案，否则
 //!    结算时会读不到这个成员。
-//! 5. **受理一轮工作**：`run_agent`（`steer: None`、`interactive: Some(false)`）返回受理回执，
+//! 5. **受理一轮工作**：`run_agent`（`steer: None`，交互式语义取自进程的启动上下文）返回受理回执，
 //!    提交标识在这一步拿到。
 //! 6. **登记这一轮的任务并登记台账**：任务运行时可用时先为**本轮**登记一条任务，然后把
 //!    "等终态 → 结算"编成 [`SettleFuture`] 交给 [`MemberLedger`]。返回时轮次仍在后台推进——
@@ -597,13 +597,11 @@ impl LifecycleInner {
         let receipt = match self
             .runtime
             .api
-            .run_agent(RunAgentRequest {
-                session_id: session_id.clone(),
-                prompt: Prompt::text(task_prompt),
-                agent_options: member_options(&member, &caller_agent, &team_name),
-                steer: None,
-                interactive: Some(false),
-            })
+            .run_agent(RunAgentRequest::new(
+                session_id.clone(),
+                Prompt::text(task_prompt),
+                member_options(&member, &caller_agent, &team_name),
+            ))
             .await
         {
             Ok(receipt) => receipt,
@@ -959,7 +957,7 @@ impl LifecycleInner {
     /// `false`。**不读归属指针**——那条指针是成员身份的来路，leader 是主会话本身。
     ///
     /// 提交用 `steer: Some(true)`：leader 已经 `Idle`，插队与排队等价，但显式给值让语义不依赖
-    /// 缺省；`interactive` 留空，实例的交互式语义在首次受理时已冻结，唤醒不该改它。
+    /// 缺省；交互式语义属于进程的启动方式，唤醒请求不需要也不携带它。
     async fn wake_leader(
         &self,
         team_name: &str,
@@ -993,13 +991,11 @@ impl LifecycleInner {
         match self
             .runtime
             .api
-            .run_agent(RunAgentRequest {
-                session_id: leader_session.clone(),
-                prompt: Prompt::text(wake_prompt.to_owned()),
-                agent_options: leader_options,
-                steer: Some(true),
-                interactive: None,
-            })
+            .run_agent(run_request(
+                leader_session.clone(),
+                Prompt::text(wake_prompt.to_owned()),
+                leader_options,
+            ))
             .await
         {
             Ok(_) => Ok(true),
@@ -1463,3 +1459,14 @@ fn closed_ledger() -> AgentCoordinationError {
 #[cfg(test)]
 #[path = "../../tests/unit/team/lifecycle/tests.rs"]
 mod tests;
+
+/// 组装一次 leader 唤醒的提交：显式插队，交互式语义取自进程的启动上下文。
+fn run_request(
+    session_id: SessionId,
+    prompt: Prompt,
+    agent_options: AgentOptions,
+) -> RunAgentRequest {
+    let mut request = RunAgentRequest::new(session_id, prompt, agent_options);
+    request.steer = Some(true);
+    request
+}

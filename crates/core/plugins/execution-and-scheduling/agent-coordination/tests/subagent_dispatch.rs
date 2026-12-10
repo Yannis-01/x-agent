@@ -134,7 +134,6 @@ async fn a_sync_dispatch_runs_one_session_and_projects_the_report() {
     assert_eq!(sent.agent_options.source, "subagent");
     assert!(sent.agent_options.extras.is_empty());
     assert_eq!(sent.steer, None);
-    assert_eq!(sent.interactive, None);
 }
 
 #[tokio::test]
@@ -479,7 +478,6 @@ async fn background_registers_a_task_and_returns_without_waiting() {
         requests[0].session_id,
         SessionId::from(plan.agent_id.as_str())
     );
-    assert_eq!(requests[0].interactive, Some(false));
     assert_eq!(requests[0].steer, None);
     assert_eq!(requests[0].prompt.text, "say hi");
 }
@@ -744,7 +742,6 @@ async fn an_inherited_dispatch_runs_on_the_forked_session_in_the_background() {
         Some(caller.agent_id.as_str())
     );
     assert_eq!(sent.agent_options.agent_name, plan.definition_name);
-    assert_eq!(sent.interactive, Some(false));
     assert_eq!(sent.prompt.text, "say hi");
 
     // 受理即返回：等待终态的是后台监控台账的监控任务，不是本层（见 `subagent_lifecycle.rs`）。

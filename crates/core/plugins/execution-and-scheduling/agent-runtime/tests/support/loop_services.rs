@@ -67,6 +67,27 @@ pub async fn model_context(model: impl LlmRuntimeApi + 'static) -> (Runtime, Plu
     (runtime, plugin_ctx)
 }
 
+/// 发布宿主判定的启动方式；必须在创建 Runtime 之前调用，实例创建时读取它。
+pub async fn publish_launch(runtime: &Runtime, mode: core_runtime_services::LaunchMode) {
+    runtime
+        .context()
+        .plugin(
+            FunctionPlugin::new(
+                "test.launch-context",
+                |ctx: PluginRunContext, mode: Arc<core_runtime_services::LaunchMode>| async move {
+                    ctx.provide(Arc::new(
+                        core_runtime_services::LaunchContextService::for_mode(*mode),
+                    ))
+                    .unwrap();
+                    Ok::<_, Infallible>(())
+                },
+            )
+            .inject(InjectSpec::none()),
+            mode,
+        )
+        .await
+        .unwrap();
+}
 pub async fn publish_context(runtime: &Runtime, context: impl ContextApi + 'static) {
     runtime
         .context()

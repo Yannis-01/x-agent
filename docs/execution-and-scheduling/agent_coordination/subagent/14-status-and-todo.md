@@ -22,7 +22,7 @@
 | 派发门控（深度 5 / 会话并发 10） | ✅ 已落地 | 协同/子代理 | `GateSettings`（3 个兼容环境变量） | `DispatchGate::reserve`（`subagent/gating.rs`） | 超限返回 `NestedDepthExceeded`/`ConcurrencyExceeded`；先深度后并发 |
 | 模型取值解析（四类 + effort） | ✅ 已落地（上游） | 协同定义层 + agent-runtime | 定义层 `resolve_model` 解析别名与显式接入；接入标识可选仍未落地 |
 | 四个工具 + 有序清理 | ✅ 已落地 | 协同/工具 | tool_runtime | `tools/{agent_tool,team_tools,message_tool}.rs`；defer 内 `unregister` → `drain_registration` | 注册名恰为 `Agent/TeamCreate/TeamDelete/SendMessage`；清理不残留 |
-| `interactive` 语义 | ✅ 契约已落地，Runtime 已接入 | agent-runtime | agent-runtime | `status(session).interactive`（§5.7） | 默认 `true`；fork 判定可用 |
+| `interactive` 语义 | ✅ 已落地 | core-primitives / agent-runtime | agent-runtime | `LaunchContextService` → `status(session).interactive`（§5.7） | 取自进程启动方式；fork 判定可用 |
 | 任务注册表接入（`TaskJobsService` + 适配器） | ✅ 已落地 | 协同/子代理 | `task-jobs` 插件；槽在契约仓 `task-jobs-contracts` | `plugin.rs` 的 `optional::<TaskJobsService>()` → `ports/task_jobs.rs::TaskJobsRuntime` | 槽缺席退回 `DisabledTaskRuntime`；在位时 `register/progress/finish/stop` 全映射；登记声明 `Termination::Unsupported` |
 | 通用任务取消的如实拒绝 | ✅ 已落地 | 协同/子代理 + task-jobs | `task-jobs` 的 `Termination::Unsupported` | 任务登记为不可停止；`POST /api/v2/task/{id}/cancel` / `TaskStop` 返回 `UnsupportedType`（HTTP 409） | 协调任务不会被通用取消写成假终态；停止走协同自己的终止/删除路径（中断 Run + 任务收尾） |
 | 后台子代理（异步执行 + 通知） | ✅ 已落地（服务缺席时仍降级同步） | 协同/子代理 | 任务运行时 + 后台监控台账 | `BackgroundExecution::execute` → 登记 → `run_agent` → `BackgroundLedger::track` | 立即返回 `BackgroundResult{task_id, output_path}`；`task.*` 由注册表发射 |

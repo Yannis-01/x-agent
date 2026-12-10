@@ -77,6 +77,8 @@ pub(crate) struct TrustedStartupPlugins {
     pub(super) tool_telemetry: Option<ToolTelemetrySink>,
     /// 可信宿主提供的声明式 Hooks 配置。存在时在 Core 启动阶段挂载。
     pub(super) declarative_hooks: Option<CodeAgentHooksConfig>,
+    /// 本次进程的启动方式，在任何业务插件挂载之前发布；只有一次性的 CLI 运行是非交互式。
+    pub(super) launch: core_runtime_services::LaunchMode,
 }
 
 impl Default for TrustedStartupPlugins {
@@ -92,6 +94,7 @@ impl Default for TrustedStartupPlugins {
                 Arc::new(super::hook_host::CoreHookHost),
                 Vec::new(),
             )),
+            launch: core_runtime_services::LaunchMode::Interactive,
         }
     }
 }
@@ -100,10 +103,12 @@ impl TrustedStartupPlugins {
     pub(crate) fn for_cli(
         package_trust: TrustedKeyRing,
         feature_flags: Option<FeatureFlagStartupFactory>,
+        launch: core_runtime_services::LaunchMode,
     ) -> Self {
         Self {
             package_trust: Some(package_trust),
             feature_flags,
+            launch,
             ..Self::default()
         }
     }
@@ -342,6 +347,7 @@ impl LocalService {
         let storage = profile.storage.clone();
         let queue_limit = usize::from(profile.session.queue_limit);
         let package_trust = plugins.package_trust;
+        let launch = plugins.launch;
         let StartupStorage {
             store,
             verified_backup_recovery_started,
@@ -373,7 +379,7 @@ impl LocalService {
         let mut runtime = BuiltinRuntime::new().with_instance_lock(instance_lock.clone());
         // 先完成 Cordis 装配。后续任一步失败时，使用同一个 Runtime 逆序退役已挂载插件。
         let init = async {
-            super::builtin_runtime::initialize(&mut runtime, &service_data_dir).await?;
+            super::builtin_runtime::initialize(&mut runtime, &service_data_dir, launch).await?;
             let http = runtime.mount_service::<_, core_runtime_services::http_server::HttpServerService>(http_plugin, ()).await?;
             runtime
                 .mount_handle(

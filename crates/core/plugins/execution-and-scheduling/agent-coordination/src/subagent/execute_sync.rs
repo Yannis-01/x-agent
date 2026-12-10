@@ -140,13 +140,11 @@ impl SubagentExecution for SyncExecution {
             let receipt = self
                 .runtime
                 .api
-                .run_agent(RunAgentRequest {
-                    session_id: session_id.clone(),
-                    prompt: Prompt::text(plan.input.task_prompt.clone()),
-                    agent_options: agent_options(&plan),
-                    steer: None,
-                    interactive: None,
-                })
+                .run_agent(RunAgentRequest::new(
+                    session_id.clone(),
+                    Prompt::text(plan.input.task_prompt.clone()),
+                    agent_options(&plan),
+                ))
                 .await
                 .map_err(crate::error::agent_error)?;
             // 受理之后立刻把提交标识写回台账：此后列表/查询与续命都能对齐运行时里的这次提交。

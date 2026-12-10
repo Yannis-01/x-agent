@@ -11,6 +11,7 @@ use context_management_contracts::context::PermissionMode;
 use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
+use core_runtime_services::LaunchMode;
 use std::{collections::BTreeMap, io, net::SocketAddr, time::Duration};
 use tokio::{net::TcpStream, sync::oneshot};
 
@@ -181,15 +182,22 @@ fn permission_mode(mode: HeadlessPermissionMode) -> PermissionMode {
     }
 }
 
-/// 组装一次提交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
+/// 判定本次进程的启动方式：只有一次性的 `-p`/`--print` 运行没有可以实时答复的用户，
+/// 属于非交互式 CLI 启动；其余启动方式（TUI、SDK、`serve`、托管服务）一律是交互式。
 ///
-/// 一次性的 CLI 运行没有可实时答复的用户，因此按非交互式声明。
+/// 结论由宿主发布为进程级启动上下文，运行请求不再逐次携带。
+pub(super) fn launch_mode(headless: bool) -> LaunchMode {
+    if headless {
+        LaunchMode::NonInteractiveCli
+    } else {
+        LaunchMode::Interactive
+    }
+}
+
+/// 组装一次提交：模型、系统提示词和工具名单原样交给运行时，缺省项由运行时补全。
 fn submission(request: &HeadlessRequest, session: SessionId) -> RunAgentRequest {
     let options = agent_options(request, session.as_str());
-    let mut submission =
-        RunAgentRequest::new(session, Prompt::text(request.prompt.clone()), options);
-    submission.interactive = Some(false);
-    submission
+    RunAgentRequest::new(session, Prompt::text(request.prompt.clone()), options)
 }
 
 fn agent_options(request: &HeadlessRequest, session: &str) -> AgentOptions {

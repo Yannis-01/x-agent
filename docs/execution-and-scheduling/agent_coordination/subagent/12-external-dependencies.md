@@ -408,8 +408,8 @@ Run 生命周期，并驱动 Loop 的三阶段（上下文装配 → 模型请�
 | `shutdown` | `mode: ShutdownMode` | `Result<(), AgentError>` | 宿主代次退役 | 由 Runtime 自己在代次清理时调用，子代理不调用 |
 | `lifecycle` | 无 | `RuntimeLifecycle`（`Open/Closing/Closed`） | 诊断 | 全局受理门禁状态 |
 
-> **契约（C1，已落地）**：`RunAgentRequest` 增加 `interactive: Option<bool>`（`None` 按 `true` 解析），
-> 受理时冻结到 `AgentContext`，并在 `AgentSnapshot` 暴露；`status(session_id)` 可直接查询。详见 §5.7。
+> **契约（C1，已落地）**：交互式语义由宿主发布的 `LaunchContextService` 给出，Agent Runtime 在创建实例时
+> 读取并冻结到 `AgentContext`，同时在 `AgentSnapshot` 暴露；`status(session_id)` 可直接查询。详见 §5.7。
 
 **关键约束**
 

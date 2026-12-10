@@ -105,7 +105,6 @@ async fn spawning_a_member_returns_before_the_round_settles() {
     assert_eq!(options.source, "team");
     assert_eq!(options.agent_name, MEMBER);
     assert_eq!(requests[0].steer, None);
-    assert_eq!(requests[0].interactive, Some(false));
     assert_eq!(
         options.system_prompt,
         "You are a teammate in a multi-agent team. Work only on the task your leader gives you in this turn, then report back with a short summary.",
@@ -277,10 +276,6 @@ async fn an_idle_leader_is_woken_with_a_steering_run() {
         request.steer,
         Some(true),
         "the wake-up is an explicit steering submission"
-    );
-    assert_eq!(
-        request.interactive, None,
-        "the wake-up must not change the leader's frozen interactive semantics"
     );
     assert_eq!(request.agent_options.agent_id.as_str(), LEADER_AGENT);
     assert!(

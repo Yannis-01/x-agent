@@ -24,7 +24,7 @@ sequenceDiagram
 
     Note over AL,TK: 执行生命周期 = 多个工作轮次；一轮 = run_agent + wait_submission
     AL->>CO: Agent 工具（团队参数）→ create_member(初始任务、运行方式)
-    CO->>AR: run_agent(RunAgentRequest{session_id=member_session, prompt, agent_options, steer, interactive})
+    CO->>AR: run_agent(RunAgentRequest{session_id=member_session, prompt, agent_options, steer})
     AR->>AR: 实例复用比较 AgentOptions 逐字段（含 extras、source）
     alt AgentOptions 与既有实例不等
         AR-->>CO: AgentError::AgentOptionsConflict（须先 dispose 再重建）

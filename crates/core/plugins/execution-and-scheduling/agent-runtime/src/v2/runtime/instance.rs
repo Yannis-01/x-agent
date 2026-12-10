@@ -68,7 +68,7 @@ pub(super) struct AgentInstance<H: LoopHandle> {
     /// 运行时分配的实例序号，同一会话重建实例时递增。
     pub generation: u64,
     pub session_id: SessionId,
-    /// 受理时解析出的交互式语义；随实例冻结，后续输入不再改变。
+    /// 进程启动方式决定的交互式语义；实例沿用，不随单次输入变化。
     pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     /// 与控制器共享的继承索引；受理时登记父链接，构造 Run 上下文时建树。
@@ -90,7 +90,7 @@ pub(super) struct AgentInstanceAssembly<F: LoopFactory + 'static> {
     pub session_id: SessionId,
     pub generation: u64,
     pub agent_options: AgentOptions,
-    /// 受理时解析出的交互式语义，写入实例上下文与对外快照。
+    /// 进程启动方式决定的交互式语义，写入实例上下文与对外快照。
     pub interactive: bool,
     pub runtime_config: Arc<RuntimeConfig>,
     pub loop_factory: Arc<F>,
