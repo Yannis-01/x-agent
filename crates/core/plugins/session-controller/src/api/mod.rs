@@ -20,9 +20,11 @@ use axum::{
 use context_management_contracts::session::session_meta_cwd::CwdError;
 use cordis_plugin_sdk::GenerationCancellation;
 use core_wire::ErrorResponse;
+use model_selection_contracts::services::ModelSelector;
 use serde::de::DeserializeOwned;
 use std::path::Path;
 use std::sync::Arc;
+use subagent_management_contracts::SubagentCatalogService;
 
 /// 一次输入请求体的字节上限，与转发层原有路由的限额一致。
 pub const MAX_PROMPT_BYTES: usize = 64 * 1024;
@@ -33,20 +35,31 @@ pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
 pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
 /// `GET /api/v2/session/status` 的 HTTP 路径，对应 `session.status` 契约。
 pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
-/// 一次插件代次持有的依赖：受理输入的 Runtime 与代次的存活信号。
+/// 一次插件代次持有的依赖：受理输入的 Runtime、`agent` 的类型定义、代次的存活信号。
 ///
 /// 路由处理器不能携带状态，所以在注册路由时把本代次的一份引用绑定进去。代次退役后
 /// Cordis 撤销路由；在撤销完成前到达的请求由 `active` 拦下，不再访问已释放的服务。
 pub struct Generation {
     runtime: Arc<AgentRuntimeService>,
+    /// 按 `agent` 取定义的定义目录；宿主没有发布时为 `None`，带 `agent` 的输入按不可用拒绝。
+    catalog: Option<Arc<SubagentCatalogService>>,
+    /// 解析定义里角色别名用的选模服务；缺席时别名按不可用拒绝。
+    selector: Option<Arc<ModelSelector>>,
     cancellation: GenerationCancellation,
 }
 
 impl Generation {
     /// 用本次代次已解析的依赖构造句柄。
-    pub fn new(runtime: Arc<AgentRuntimeService>, cancellation: GenerationCancellation) -> Self {
+    pub fn new(
+        runtime: Arc<AgentRuntimeService>,
+        catalog: Option<Arc<SubagentCatalogService>>,
+        selector: Option<Arc<ModelSelector>>,
+        cancellation: GenerationCancellation,
+    ) -> Self {
         Self {
             runtime,
+            catalog,
+            selector,
             cancellation,
         }
     }

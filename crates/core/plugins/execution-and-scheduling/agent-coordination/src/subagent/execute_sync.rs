@@ -24,9 +24,12 @@
 //! 1. 用计划里的标识建子会话：`session_id = agent_id`（子代理标识等于子会话标识）、
 //!    `parent_session_id = plan.parent_session_id`、`agent = definition_name`，权限模式按
 //!    `permission_mode` 映射；`cwd` 不覆写，跟随父会话/宿主默认。
-//! 2. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source = "subagent"`）。
-//! 3. 以受理回执里的 `submission_id` 等待终态。
-//! 4. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
+//! 2. 把这次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`
+//!    （[`crate::subagent::metadata_store`]）：子会话已经存在，元数据此后与它一一对应；写入
+//!    失败只记 WARN，不改写派发结果。
+//! 3. 用计划里的字段组装 [`AgentOptions`] 并提交一次输入（`source = "subagent"`）。
+//! 4. 以受理回执里的 `submission_id` 等待终态。
+//! 5. 把终态投影成 [`DispatchResult::Sync`]，失败按 `project` 的规则映射。
 //!
 //! `duration_ms` 从本方法进入开始计时（含建会话），是本执行层能观察到的整段耗时；它不是
 //! 模型或工具的净执行时间。
@@ -57,7 +60,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use agent_coordination_contracts::AgentCoordinationError;
-use agent_coordination_contracts::subagent::{BoxFuture, DispatchResult, SubagentForm, SyncResult};
+use agent_coordination_contracts::subagent::{
+    BoxFuture, DispatchResult, SubagentForm, SubagentMetadataStore, SyncResult,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     AgentError, AgentId as RuntimeAgentId, AgentOptions, LoopOutcome, ModelRef, NotProcessedReason,
     Prompt, RunAgentRequest, RunReport, SubmissionOutcome, SubmissionReport,
@@ -68,6 +73,7 @@ use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::{CreateSessionParams, SessionError};
 use core_contracts::SessionId;
 
+use crate::subagent::metadata_store::record_metadata;
 use crate::subagent::result::SubagentResults;
 use crate::subagent::types::DispatchPlan;
 
@@ -106,10 +112,12 @@ pub struct SyncExecution {
     session: Arc<SessionService>,
     /// 结果层：把这次运行的 submission 标识写回台账。
     results: Arc<dyn SubagentResults>,
+    /// 元数据存储：子会话建好之后、提交运行之前把这次派发的元数据落盘。
+    metadata: Arc<dyn SubagentMetadataStore>,
 }
 
 impl SyncExecution {
-    /// 用运行时、会话服务与结果层的 `Arc` 构造同步执行。
+    /// 用运行时、会话服务、结果层与元数据存储的 `Arc` 构造同步执行。
     ///
     /// 装配方在 `apply` 时把上游服务包进 `Arc`、把与结果层**同一份**台账的结果层交给这里；
     /// 测试按同样的形状包装替身。
@@ -117,11 +125,13 @@ impl SyncExecution {
         runtime: Arc<AgentRuntimeService>,
         session: Arc<SessionService>,
         results: Arc<dyn SubagentResults>,
+        metadata: Arc<dyn SubagentMetadataStore>,
     ) -> Self {
         Self {
             runtime,
             session,
             results,
+            metadata,
         }
     }
 }
@@ -136,6 +146,10 @@ impl SubagentExecution for SyncExecution {
             let started = Instant::now();
             // 子代理标识同时就是子会话标识；这里只换标识类型，不改值。
             let session_id = create_child_session(&self.session, &plan).await?;
+
+            // 子会话已经建好：把这次派发的元数据落盘，此后它与子代理一一对应。写失败只记 WARN，
+            // 元数据是旁路事实，不改写派发结果。
+            record_metadata(self.metadata.as_ref(), &plan).await;
 
             let receipt = self
                 .runtime

@@ -10,6 +10,7 @@ fn queued(sequence: u64, kind: QueueKind, text: &str) -> AcceptedInput {
         sequence,
         is_mute: false,
         prompt: Prompt::text(text),
+        queued_at_ms: 1_700_000_000_000 + sequence,
     }
 }
 

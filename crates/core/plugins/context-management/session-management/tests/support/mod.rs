@@ -62,6 +62,9 @@ struct State {
     appends: usize,
     /// 为真时 `create_session` 一律失败：用于确认创建失败的错误映射。
     fail_create: bool,
+    /// 为真时读取消息返回的修订号比写入路径认定的当前修订大 1：调用方按读到的修订提交时
+    /// 必然得到修订冲突。用于驱动提交失败路径。
+    stale_read_revision: bool,
 }
 
 /// 进程内单会话存储的 `SessionApi` 假实现：按 `session_id` 登记会话，消息与修订全在内存。
@@ -105,6 +108,11 @@ impl FakeSession {
 
     pub fn revision(&self) -> u64 {
         self.locked().revision
+    }
+
+    /// 让读取消息返回过期修订，使按读到的修订提交的写入得到修订冲突。
+    pub fn fail_commits_with_revision_conflict(&self) {
+        self.locked().stale_read_revision = true;
     }
 
     /// 追加消息的调用次数（含失败）：写入路径的重试行为由此观察。
@@ -347,7 +355,13 @@ impl SessionApi for FakeSession {
             });
         }
         Ok(MessageView {
-            revision: current,
+            revision: if state.stale_read_revision {
+                MessageRevision {
+                    revision_id: (state.revision + 1).to_string(),
+                }
+            } else {
+                current
+            },
             messages: state.messages.clone(),
         })
     }

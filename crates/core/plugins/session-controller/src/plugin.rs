@@ -11,8 +11,10 @@ use context_management_contracts::session::service::{
 };
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
+use model_selection_contracts::services::ModelSelector;
 use permission_contracts::SessionPermissionModeSwitchService;
 use std::{convert::Infallible, io, sync::Arc};
+use subagent_management_contracts::SubagentCatalogService;
 
 mod factory;
 mod prompt_history;
@@ -42,6 +44,11 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .require::<HttpServerService>()
             .require::<AgentRuntimeService>()
             .require::<SessionService>()
+            // 带 `agent` 的输入按名称从子代理目录取定义；目录缺席时这类输入按不可用拒绝，
+            // 其余输入照常受理。
+            .optional::<SubagentCatalogService>()
+            // 定义里的角色别名由选模服务按会话解析；缺席时别名按不可用拒绝。
+            .optional::<ModelSelector>()
             // 更新会话里的权限模式由权限插件切换；没有挂载时该字段按服务不可用处理。
             .optional::<SessionPermissionModeSwitchService>()
             // 更新会话里的标题由标题插件写入；没有挂载时 rename 按服务不可用处理。
@@ -62,7 +69,13 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
         let runtime = ctx
             .service_snapshot::<AgentRuntimeService>()
             .map_err(io::Error::other)?;
-        let generation = Arc::new(api::Generation::new(runtime, ctx.cancellation()));
+        // 目录与选模服务是可选的：缺席时只有带 `agent` 或带角色别名的输入会按不可用拒绝。
+        let generation = Arc::new(api::Generation::new(
+            runtime,
+            ctx.service_snapshot::<SubagentCatalogService>().ok(),
+            ctx.service_snapshot::<ModelSelector>().ok(),
+            ctx.cancellation(),
+        ));
         let http = ctx
             .service_snapshot::<HttpServerService>()
             .map_err(io::Error::other)?;

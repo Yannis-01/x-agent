@@ -193,6 +193,9 @@ struct Usage {
     completion_tokens: u64,
     total_tokens: Option<u64>,
     prompt_tokens_details: Option<PromptTokens>,
+    /// DeepSeek 系兼容网关把缓存命中放在顶层而不是 `prompt_tokens_details`：
+    /// `{"prompt_tokens":91,"prompt_cache_hit_tokens":64,...}`。缺省字段按「没上报」处理。
+    prompt_cache_hit_tokens: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -294,10 +297,14 @@ impl Usage {
             .prompt_tokens
             .checked_add(self.completion_tokens)
             .ok_or(ErrorCategory::Validation)?;
+        // OpenAI 标准字段优先；它缺失或显式为 0 时再用兼容网关的顶层命中字段，避免
+        // 「网关把 details 填 0 却另给 hit_tokens」时把缓存命中丢成 0。
         let cached = self
             .prompt_tokens_details
             .as_ref()
             .and_then(|details| details.cached_tokens)
+            .filter(|cached| *cached > 0)
+            .or(self.prompt_cache_hit_tokens)
             .unwrap_or(0);
         if self.total_tokens.is_some_and(|total| total != actual_total)
             || cached > self.prompt_tokens
