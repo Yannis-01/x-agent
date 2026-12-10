@@ -100,6 +100,46 @@ impl LoopEngine {
             );
         }
     }
+
+    /// 把监听器在上一轮结束时请求的轮间通知写进会话；这一轮已经开始，模型在本轮请求里能看到它。
+    ///
+    /// 没有待写入的通知时什么也不做。没有会话服务时通知丢弃：模型看不到它，也不记错误。
+    /// 写入失败只记一条错误，通知丢弃，不设置停止信号，运行照常进行。
+    pub(super) async fn append_notice(&self, ctx: &mut LoopContext) {
+        let Some(notice) = ctx.pending_notice.take() else {
+            return;
+        };
+        let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
+            return;
+        };
+        let sessions = match session_service(plugin_ctx) {
+            Ok(sessions) => sessions,
+            Err((_, error)) => {
+                record_notice_failure(ctx, error);
+                return;
+            }
+        };
+        let Some(sessions) = sessions else {
+            return;
+        };
+        if let Err(error) =
+            append_message(&sessions, &ctx.input.session_id, notice_message(&notice)).await
+        {
+            record_notice_failure(ctx, error);
+        }
+    }
+}
+
+/// 记下一条轮间通知没有写进会话。
+///
+/// 错误只记到运行报告上，不归到当前 Turn：写入发生在两个 Turn 之间，新的 Turn 已经开启，
+/// 归到它上面会被当成这一轮出错。通知丢失不影响模型的工作，所以不设置停止信号。
+fn record_notice_failure(ctx: &mut LoopContext, error: String) {
+    ctx.record_run_error(
+        ErrorPhase::TurnEnd,
+        LoopErrorReason::AfterHook,
+        format!("the loop notice could not be written: {error}"),
+    );
 }
 
 /// 结算写入超过时限时的错误说明；调用方在前面加上是哪一条写入没有写成。
@@ -376,6 +416,26 @@ const INPUT_KIND_META_KEY: &str = "inputKind";
 
 /// 用户中止一次运行后写进会话的终止说明。
 pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
+
+/// 会话消息 `meta` 里标记轮间通知的键：值是 `true`。
+///
+/// 轮间通知和插件生成的输入都是合成的用户消息，靠 `meta` 里的键区分：通知带这个键，
+/// 插件生成的输入带 `inputKind`。
+pub const LOOP_NOTICE_META_KEY: &str = "loopNotice";
+
+/// 构造一条轮间通知：一条合成的用户消息，正文是监听器给出的文字，带轮间通知标记。
+///
+/// 角色是用户，组装模型请求时按用户消息发送，模型能看到它；
+/// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
+fn notice_message(notice: &str) -> Message {
+    let mut message = plain_user_message(notice);
+    message.synthesized = true;
+    message.meta.insert(
+        LOOP_NOTICE_META_KEY.to_owned(),
+        Value::String("true".to_owned()),
+    );
+    message
+}
 
 /// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
 ///

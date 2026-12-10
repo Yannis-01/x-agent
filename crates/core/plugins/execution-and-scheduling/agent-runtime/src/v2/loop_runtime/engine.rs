@@ -8,12 +8,17 @@ use super::{
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, ErrorPhase, LoopCreateError, LoopErrorReason, LoopInput, LoopOutcome, StopReason,
-    UsageSummary,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
 use cordis_plugin_sdk::{Event as _, PluginRunContext};
 use std::sync::Arc;
 use tool_execution_contracts::ToolAuthority;
+
+/// `LoopPayload.extras` 里约定给轮间通知使用的键。
+///
+/// 监听器把一条要在下一个 Turn 开始前写入会话的消息正文放在这个键下；Loop 取走后写入会话，
+/// 之后这个键不再出现。正文原样写入；一次只保留最后设置的正文。
+pub const LOOP_NOTICE_EXTRAS_KEY: &str = "loop.notice";
 
 /// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
 #[derive(Clone)]
@@ -148,9 +153,10 @@ impl LoopEngine {
                 .then(|| ctx.current_turn.summary.turn_id.clone()),
                 stage,
                 payload: ctx.payload.clone(),
-                // 用量字段的填充在后续任务里完成；这里先给中性值。
-                run_usage: UsageSummary::default(),
-                turn_usage: None,
+                // 到此刻为止本次 Run 的累计用量；刚结算的 Turn 的用量只在 Turn 结束后有值。
+                run_usage: ctx.report.usage.clone(),
+                turn_usage: (stage == LoopLifecycleStage::AfterTurnEnd)
+                    .then(|| ctx.current_turn.summary.usage.clone()),
             };
             match plugin_ctx
                 .waterfall::<LoopLifecycleWaterfall, _, _>(
@@ -198,6 +204,9 @@ impl LoopEngine {
             if !handle.try_open_turn(ctx) {
                 break;
             }
+            // 上一轮结束后监听器请求的通知在下一轮开始前写入。走到这里说明这一轮确实会开始：
+            // 设置通知的那一轮是最后一轮时，没有下一轮，通知不写入。
+            self.append_notice(ctx).await;
             self.run_turn(ctx).await;
             // 先按重试记录判定，再结束上一次重试；之后如果决定重试，会重新登记。
             let check = self.check_turn_end(ctx);
@@ -316,6 +325,8 @@ impl LoopEngine {
     }
 
     /// 已开启的 Turn 始终发出 TurnEnd 并完成结算。
+    ///
+    /// 结算结束后取走监听器为下一轮请求的轮间通知：它只在还有下一轮时写入。
     async fn run_turn(&self, ctx: &mut LoopContext) {
         self.turn_start(ctx).await;
         self.run_context_assembly(ctx).await;
@@ -327,6 +338,8 @@ impl LoopEngine {
         }
         self.turn_end(ctx).await;
         self.finalize(ctx).await;
+        // 取走监听器为下一轮请求的轮间通知；它只在还有下一轮时写入。
+        ctx.pending_notice = ctx.payload.extras.remove(LOOP_NOTICE_EXTRAS_KEY);
     }
 
     async fn turn_start(&self, ctx: &mut LoopContext) {
