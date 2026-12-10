@@ -1242,6 +1242,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-hypershell"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "codeagent-plugin-observability-service",
+ "codeagent-plugin-tool-runtime",
+ "codeagent-plugin-tool-shell",
+ "cordis-plugin-sdk",
+ "core-contracts",
+ "core-plugin-catalog",
+ "observability-service-contracts",
+ "serde",
+ "serde_json",
+ "shell-contracts",
+ "subprocess-contracts",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "tool-execution-contracts",
+]
+
+[[package]]
 name = "codeagent-plugin-identity-and-credentials"
 version = "0.1.0"
 dependencies = [
@@ -2199,7 +2221,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 [[package]]
 name = "configuration-and-feature-flags-contracts"
 version = "0.2.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=f0b771bb24066d16808255776fc20e3cde0fb212#f0b771bb24066d16808255776fc20e3cde0fb212"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=cc8a85297fb7b610ab0338b3e24e2aa1bca56cc8#cc8a85297fb7b610ab0338b3e24e2aa1bca56cc8"
 dependencies = [
  "cordis-rs",
  "futures-core",
@@ -2345,6 +2367,7 @@ dependencies = [
  "codeagent-plugin-fs",
  "codeagent-plugin-hook-management",
  "codeagent-plugin-http-server",
+ "codeagent-plugin-hypershell",
  "codeagent-plugin-identity-and-credentials",
  "codeagent-plugin-local-subprocess-executor",
  "codeagent-plugin-mcp",

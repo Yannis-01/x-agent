@@ -59,6 +59,7 @@ members = [
     "crates/core/plugins/infrastructure/plugin-framework",
     "crates/core/plugins/infrastructure/runtime-diagnostics",
     "crates/core/plugins/infrastructure/sandbox-isolation",
+    "crates/core/plugins/infrastructure/hypershell",
     "crates/core/plugins/infrastructure/storage",
     "crates/core/plugins/infrastructure/updates-and-operations",
   "crates/core/plugins/infrastructure/workspace-management",
@@ -119,7 +120,7 @@ agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContract
 tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 # Pin the dual-family settings routing contracts independently of the pending session workspace migration.
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "f0b771bb24066d16808255776fc20e3cde0fb212" }
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "cc8a85297fb7b610ab0338b3e24e2aa1bca56cc8" }
 identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }
 background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git" }

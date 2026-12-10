@@ -160,6 +160,9 @@ path = "../../common/event-journal"
 [ "dependencies"."codeagent-plugin-local-subprocess-executor" ]
 "path" = "../plugins/infrastructure/local-subprocess-executor"
 
+[ "dependencies"."codeagent-plugin-hypershell" ]
+"path" = "../plugins/infrastructure/hypershell"
+
 [ "dependencies"."shell-contracts" ]
 "path" = "../contracts/shell-contracts"
 
