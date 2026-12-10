@@ -14,6 +14,8 @@ fn context(cancellation: &CancellationToken) -> LoopContext {
             prompt: Prompt::text("test"),
             agent_context: Default::default(),
             cancellation: cancellation.clone(),
+            origin: InputOrigin::User,
+            limits: LoopLimits::default(),
         },
         LoopLimits::default(),
     )

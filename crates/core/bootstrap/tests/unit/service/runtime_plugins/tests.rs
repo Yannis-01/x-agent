@@ -3,7 +3,7 @@
 //! 计量服务晚于它发布时，框架会重启附件插件，宿主在重启前留存的句柄随即指向不再服务的旧实例。
 
 use super::*;
-use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
+use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId, UsageSummary};
 use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
 use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopLifecycleHook, LoopLifecycleStage,
@@ -159,6 +159,9 @@ fn mounted_context_stack_resolves_the_token_meter_for_injection_decisions() {
                     turn_id: Some(TurnId::new("turn-test")),
                     stage: LoopLifecycleStage::AfterTurnEnd,
                     payload: LoopPayload::default(),
+                    // 用量字段不在本用例的关注点内，给中性值。
+                    run_usage: UsageSummary::default(),
+                    turn_usage: None,
                 };
                 let payload = runtime
                     .context()

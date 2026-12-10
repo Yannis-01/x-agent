@@ -2,8 +2,9 @@
 
 use super::*;
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentIdentity, AgentState, AgentStatus, ErrorPhase, LoopError, LoopErrorReason, LoopOutcome,
-    LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, VisibilityStatus,
+    AgentIdentity, AgentState, AgentStatus, ErrorPhase, InputOrigin, LoopError, LoopErrorReason,
+    LoopOutcome, LoopStatus, RunId, ToolFailureKind, ToolResult, ToolResultData, UsageSummary,
+    VisibilityStatus,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use codeagent_plugin_agent_runtime::{QueueConsumed, QueueSnapshot, QueuedInput};
@@ -36,6 +37,9 @@ fn completed(outcome: LoopOutcome, abort_requested: bool) -> ev::AgentCompleted 
             loop_status: LoopStatus::Idle,
             agent_status: AgentStatus::Idle,
         },
+        // 用量和输入来源不在本用例的关注点内，给中性值。
+        usage: UsageSummary::default(),
+        input_origin: InputOrigin::User,
     }
 }
 

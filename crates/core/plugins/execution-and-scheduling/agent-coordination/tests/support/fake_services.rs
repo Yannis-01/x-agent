@@ -1158,6 +1158,8 @@ fn run_report(
         stop_reason: None,
         turn_count: 0,
         usage,
+        // 投影不读首条消息标识；这里没有会话消息可对应。
+        first_message_id: None,
         safe_exit: false,
         errors,
     }

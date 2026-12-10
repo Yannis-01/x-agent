@@ -113,6 +113,8 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("save an artifact"),
         cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
 }
 

@@ -8,6 +8,7 @@ use super::{
 use crate::v2::envelope::envelope;
 use agent_runtime_contracts::execution_and_scheduling::{
     Continuation, ErrorPhase, LoopCreateError, LoopErrorReason, LoopInput, LoopOutcome, StopReason,
+    UsageSummary,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
 use cordis_plugin_sdk::{Event as _, PluginRunContext};
@@ -147,6 +148,9 @@ impl LoopEngine {
                 .then(|| ctx.current_turn.summary.turn_id.clone()),
                 stage,
                 payload: ctx.payload.clone(),
+                // 用量字段的填充在后续任务里完成；这里先给中性值。
+                run_usage: UsageSummary::default(),
+                turn_usage: None,
             };
             match plugin_ctx
                 .waterfall::<LoopLifecycleWaterfall, _, _>(

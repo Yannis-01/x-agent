@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use agent_runtime_contracts::execution_and_scheduling::LoopPayload;
 use agent_runtime_contracts::execution_and_scheduling::ids::RunId;
+use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, UsageSummary};
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     self as ev, EventEnvelope, LoopLifecycleWaterfall, LoopStageEvent,
 };
@@ -550,6 +550,9 @@ async fn before_turn_start(
         turn_id: Some(TurnId::new(turn)),
         stage: LoopLifecycleStage::BeforeTurnStart,
         payload: LoopPayload::default(),
+        // 用量字段不在本用例的关注点内，给中性值。
+        run_usage: UsageSummary::default(),
+        turn_usage: None,
     };
     let mark = Arc::clone(&reached_tail);
     root.waterfall::<LoopLifecycleWaterfall, _, _>(hook, move |hook| {

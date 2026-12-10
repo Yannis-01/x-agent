@@ -1,4 +1,6 @@
-use agent_runtime_contracts::execution_and_scheduling::{LoopInput, LoopOutcome, Prompt};
+use agent_runtime_contracts::execution_and_scheduling::{
+    InputOrigin, LoopInput, LoopLimits, LoopOutcome, Prompt,
+};
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use codeagent_plugin_agent_runtime::v2::loop_runtime::{HookFuture, LoopContext, LoopExtension};
 use std::sync::{Arc, Mutex};
@@ -34,6 +36,8 @@ async fn turn_end_precedes_finalize() {
         agent_context: Default::default(),
         prompt: Prompt::text("hello"),
         cancellation: Default::default(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     };
     let (_runtime, plugin_ctx) =
         loop_services::model_context(loop_services::final_answer_model()).await;

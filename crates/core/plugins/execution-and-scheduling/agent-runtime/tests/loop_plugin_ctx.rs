@@ -32,6 +32,8 @@ fn input() -> LoopInput {
         agent_context: Default::default(),
         prompt: Prompt::text("hello"),
         cancellation: CancellationToken::new(),
+        origin: InputOrigin::User,
+        limits: LoopLimits::default(),
     }
 }
 

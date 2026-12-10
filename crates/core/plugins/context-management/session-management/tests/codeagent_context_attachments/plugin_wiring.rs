@@ -25,7 +25,7 @@ async fn mount_with_meter(root: &Context, fake: Arc<FakeSession>) {
 
 /// 轮次结束的生命周期事件：真实插件在它上面收集附件并写入会话。
 async fn dispatch_turn_end(root: &Context, session: &SessionId) {
-    use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId};
+    use agent_runtime_contracts::execution_and_scheduling::{LoopPayload, RunId, UsageSummary};
     use agent_runtime_contracts::services::execution_and_scheduling::events::LoopLifecycleWaterfall;
     use agent_runtime_contracts::services::execution_and_scheduling::{
         LoopLifecycleHook, LoopLifecycleStage,
@@ -36,6 +36,9 @@ async fn dispatch_turn_end(root: &Context, session: &SessionId) {
         turn_id: Some(TurnId::new("turn-test")),
         stage: LoopLifecycleStage::AfterTurnEnd,
         payload: LoopPayload::default(),
+        // 用量字段不在本用例的关注点内，给中性值。
+        run_usage: UsageSummary::default(),
+        turn_usage: None,
     };
     let payload = root
         .waterfall::<LoopLifecycleWaterfall, _, _>(hook, |hook| async move { Ok(hook.payload) })

@@ -95,7 +95,7 @@ use agent_coordination_contracts::subagent::{
     SubagentStatus,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, SubmissionOutcome,
+    LoopLimits, LoopOutcome, NotProcessedReason, Prompt, RunAgentRequest, SubmissionOutcome,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::SessionError;
@@ -343,8 +343,7 @@ impl SubagentRecovery for RecoveryLayer {
                     session_id.clone(),
                     Prompt::text(message),
                     agent_options(&record.plan),
-                ))
-                .await
+                ))                .await
             {
                 Ok(receipt) => receipt,
                 Err(error) => {

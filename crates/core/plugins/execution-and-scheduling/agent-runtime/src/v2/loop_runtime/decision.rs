@@ -4,7 +4,7 @@ use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::LoopOutcome;
 #[cfg(test)]
 use agent_runtime_contracts::execution_and_scheduling::{
-    ErrorPhase, LoopError, LoopErrorReason, LoopInput, LoopLimits, Prompt, StopReason,
+    ErrorPhase, InputOrigin, LoopError, LoopErrorReason, LoopInput, LoopLimits, Prompt, StopReason,
 };
 
 /// 每轮结算后的检查结果：进入下一轮，或以某个运行结果结束。

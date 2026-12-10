@@ -55,6 +55,9 @@ pub(super) async fn run_worker<F: LoopFactory + 'static>(
                         .expect("single worker owns each prompt"),
                     cancellation: active_run.cancellation_token.clone(),
                     agent_context,
+                    // 来源和限额由后续接入填真实值；这里先按"用户提交、不设上限"构造。
+                    origin: InputOrigin::User,
+                    limits: LoopLimits::default(),
                 };
                 (input, active_run.principal.clone())
             };
@@ -182,6 +185,8 @@ fn settle_run<H: LoopHandle + 'static>(
                 stop_reason: report.stop_reason,
                 turn_count: report.turns.len(),
                 usage: report.usage,
+                // 记录首条消息标识的接入在后续任务里完成；终态报告里暂不提供。
+                first_message_id: None,
                 safe_exit,
                 errors: report.errors,
             })

@@ -14,6 +14,8 @@ fn settled_turn(tool_calls: Vec<ContentBlock>, errors: Vec<LoopError>) -> LoopCo
             agent_context: Default::default(),
             prompt: Prompt::text("hello"),
             cancellation: Default::default(),
+            origin: InputOrigin::User,
+            limits: LoopLimits::default(),
         },
         LoopLimits::default(),
     );

@@ -89,7 +89,7 @@ use agent_coordination_contracts::subagent::{
     BackgroundResult, BoxFuture, DispatchResult, ResultOwner, SubagentMetadataStore,
 };
 use agent_runtime_contracts::execution_and_scheduling::{
-    AgentOptions, Prompt, RunAgentRequest, SubmissionId,
+    AgentOptions, LoopLimits, Prompt, RunAgentRequest, SubmissionId,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::session::service::SessionService;

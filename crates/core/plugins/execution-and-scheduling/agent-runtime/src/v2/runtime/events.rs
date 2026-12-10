@@ -167,6 +167,9 @@ pub(crate) fn project_settlement(settlement: &RunSettlement) -> Vec<RuntimeEvent
         errors: settlement.errors.clone(),
         instance_error: settlement.agent_error,
         agent_state: settlement.agent_state_after,
+        // 用量和输入来源的填充在后续任务里完成；这里先给中性值。
+        usage: UsageSummary::default(),
+        input_origin: InputOrigin::User,
     })];
     if let Some(transition) = &settlement.transition {
         events.extend(project_transition(transition));
