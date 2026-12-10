@@ -13,7 +13,7 @@ pub const GLOBAL_EVENT: Contract = Contract {
     tags: &["global"],
     summary: "Stream global events",
     description: Some(
-        "Streams durable public events in a workspace envelope; requires launcher authority.",
+        "Named global SSE events in a fixed {directory,payload} envelope; requires launcher authority. The Server output adapter uses the business event name, without SSE id or checkpoint frames. Process events appear only in the unfiltered global view. An optional cursor selects the journal read position without changing this output format; Last-Event-ID takes precedence.",
     ),
     auth: Auth {
         kind: "scope",

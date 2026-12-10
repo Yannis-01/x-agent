@@ -36,6 +36,7 @@ pub trait SseEventBusBackend: Send + Sync + 'static {
 
 #[derive(Clone)]
 pub struct SseEventBusService {
+    output: Option<super::OutputConverter>,
     catalog: Arc<PublicEventCatalog>,
     backend: Arc<dyn SseEventBusBackend>,
     queue: Arc<tokio::sync::Semaphore>,
@@ -45,6 +46,7 @@ pub struct SseEventBusService {
 impl SseEventBusService {
     pub fn new(backend: Arc<dyn SseEventBusBackend>) -> Self {
         Self {
+            output: None,
             catalog: Arc::default(),
             backend,
             queue: Arc::new(tokio::sync::Semaphore::new(128)),
@@ -55,6 +57,24 @@ impl SseEventBusService {
     pub fn with_catalog(mut self, catalog: PublicEventCatalog) -> Self {
         self.catalog = Arc::new(catalog);
         self
+    }
+
+    pub fn with_output(mut self, output: Option<super::OutputConverter>) -> Self {
+        self.output = output;
+        self
+    }
+
+    pub(crate) fn convert_output(
+        &self,
+        frame: &sdk_integration_contracts::services::sse_output::SseOutputFrame,
+    ) -> Result<
+        sdk_integration_contracts::services::sse_output::SseWireFrame,
+        sdk_integration_contracts::services::sse_output::SseOutputError,
+    > {
+        match &self.output {
+            Some(output) => output(frame),
+            None => Ok(super::encode::standard(frame)),
+        }
     }
     pub fn journal(&self) -> Arc<EventJournal> {
         self.backend.journal()

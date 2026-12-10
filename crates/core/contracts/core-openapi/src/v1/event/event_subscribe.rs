@@ -13,7 +13,7 @@ pub const EVENT_SUBSCRIBE: Contract = Contract {
     tags: &["event"],
     summary: "Stream instance events",
     description: Some(
-        "Streams durable public events for exactly one of workspace or its directory alias; both normalize to the same workspace view. Last-Event-ID overrides cursor.",
+        "Named SSE events for exactly one of workspace or its directory alias. The Server output adapter emits {id,type,properties} with the business event name, without SSE id or checkpoint frames. An optional cursor selects the journal read position without changing this output format; Last-Event-ID takes precedence.",
     ),
     auth: Auth {
         kind: "scope",
