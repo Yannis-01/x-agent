@@ -79,6 +79,16 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
             safe_stderr(&raw.stderr)
         )));
     }
+    if event == "PreCompact"
+        && command
+        && !raw.stdout.trim_start().starts_with('{')
+    {
+        let instructions = strip_ansi(&raw.stdout).trim().to_owned();
+        if !instructions.is_empty() {
+            result.custom_instructions = Some(instructions);
+        }
+        return Ok(result);
+    }
     let text = raw
         .stdout
         .lines()
@@ -151,11 +161,7 @@ fn decode_inner(event: &str, raw: HookRawOutput, command: bool) -> Result<HookRe
                 .and_then(Value::as_str)
                 .map(str::to_owned);
             decode_permissions(event, output, &mut result)?;
-            if output.get("updatedPermissions").is_some() {
-                result
-                    .diagnostics
-                    .push("hook.permissions_not_persisted".into());
-            }
+            result.permission_updates = output.get("updatedPermissions").cloned();
         }
     }
     if matches!(event, "Stop" | "SubagentStop") {
@@ -334,11 +340,7 @@ fn decode_permissions(
                 .diagnostics
                 .push("hook.permission_input_ignored".into());
         }
-        if decision.get("updatedPermissions").is_some() {
-            result
-                .diagnostics
-                .push("hook.permissions_not_persisted".into());
-        }
+        result.permission_updates = decision.get("updatedPermissions").cloned();
     }
     Ok(())
 }

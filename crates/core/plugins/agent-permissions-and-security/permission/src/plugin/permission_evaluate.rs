@@ -291,9 +291,17 @@ impl Plugin for PermissionEvaluatePlugin {
             let sessions = Arc::new(EditSessionPermissionRules::new(
                 rules.clone() as Arc<dyn RuleManagement>
             ));
-            ctx.provide(Arc::new(EditPermissionRulesService::new(Arc::new(
-                EditAllPermissionRules::new(configured, sessions),
-            ))))
+            let edit_all = Arc::new(EditAllPermissionRules::new(configured, sessions));
+            ctx.provide(Arc::new(EditPermissionRulesService::new(edit_all.clone())))
+                .map_err(std::io::Error::other)?;
+            ctx.provide(Arc::new(
+                permission_contracts::PermissionUpdatesApplierService::new(Arc::new(
+                    crate::permission_updates::PermissionUpdatesApplier::new(
+                        edit_all,
+                        shared_sessions.clone(),
+                    ),
+                )),
+            ))
             .map_err(std::io::Error::other)?;
         }
         // 可用权限模式查询接口。

@@ -66,6 +66,9 @@ impl HookHost for CapabilityHookHost {
     ) -> HookFuture<'a, ()> {
         self.delegate.deliver(req, result)
     }
+    fn attach_mcp_executor(&self, executor: mcp_contracts::hooks::McpToolHookExecutorService) {
+        self.delegate.attach_mcp_executor(executor);
+    }
     fn execute<'a>(&'a self, call: &'a HookInvocation) -> HookFuture<'a, HookRawOutput> {
         Box::pin(async move {
             let (output, model) = match &call.definition.handler {
