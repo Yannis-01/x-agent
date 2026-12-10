@@ -98,6 +98,8 @@ pub struct HarnessBuilder {
     meta: FakeSessionMeta,
     goal: Option<Goal>,
     activated: bool,
+    /// 基座的时钟从哪一刻开始（毫秒）。默认从 0 开始。
+    clock_starts_at_ms: u64,
 }
 
 impl Harness {
@@ -111,6 +113,7 @@ impl Harness {
             meta: FakeSessionMeta::new(),
             goal: None,
             activated: false,
+            clock_starts_at_ms: 0,
         }
     }
 
@@ -186,6 +189,14 @@ impl HarnessBuilder {
         self.activated = true;
         self
     }
+
+    /// 让基座的时钟从 `now_ms` 开始，而不是从 0 开始。
+    ///
+    /// 用来表达“被测的业务接口启动时时钟已经走到了某个时刻”，例如进程重启之后目标早已存在。
+    pub fn clock_starts_at(mut self, now_ms: u64) -> Self {
+        self.clock_starts_at_ms = now_ms;
+        self
+    }
 }
 
 /// 一次 `AfterTurnEnd` 的生命周期事件：累计用量与这一轮的用量相同（这是第一轮）。
@@ -255,6 +266,7 @@ impl IntoFuture for HarnessBuilder {
                 meta,
                 goal,
                 activated,
+                clock_starts_at_ms,
             } = self;
             if let Some(goal) = goal {
                 meta.insert(
@@ -269,7 +281,7 @@ impl IntoFuture for HarnessBuilder {
                 .await
                 .expect("the fake session metadata is published");
             let context = capture_context(&host).await;
-            let clock = FakeClock::new();
+            let clock = FakeClock::starting_at(clock_starts_at_ms);
             let service = Arc::new(
                 GoalService::new(
                     context

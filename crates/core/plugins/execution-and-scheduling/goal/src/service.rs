@@ -17,6 +17,9 @@
 //! - 连续空转的轮数；
 //! - 当前这次 Run 已经按 Turn 累加的 token 数，Run 结算时用它校正用量。
 //!
+//! 这些记录属于会话里的当前这个目标。会话里新建或替换目标时，除了“本进程是否激活过”和
+//! “当前这次 Run 已经累加的 token 数”之外，其余记录都会重置（见 [`SessionState::restart`]）。
+//!
 //! 读到的目标是元数据里的目标加上还没有写入的那部分用量：用量是核算后的值，状态和其余字段
 //! 始终来自元数据。
 
@@ -58,7 +61,8 @@ impl cordis_plugin_sdk::Service for GoalServiceHandle {
 pub struct GoalService {
     store: GoalStore,
     clock: Arc<dyn Clock>,
-    /// 业务接口构造的时刻（毫秒）。一个会话第一次核算用时，时长从这里起算。
+    /// 业务接口构造的时刻（毫秒）。目标在构造之前就已经存在时（例如进程重启后从元数据里读
+    /// 出来的目标），这个会话第一次核算用量的时长从这里起算。
     started_at_ms: u64,
     /// 每个会话的进程内辅助状态。
     sessions: Mutex<HashMap<SessionId, SessionState>>,
@@ -73,7 +77,8 @@ struct SessionState {
     unwritten_tokens: u64,
     /// 上一次写入元数据以来新增的已用时长（秒）。它与 token 走同一个写入节流。
     unwritten_seconds: u64,
-    /// 已用时长已经计算到的时刻（毫秒）。为空表示这个会话还没有核算过。
+    /// 已用时长已经计算到的时刻（毫秒）。为空表示这个会话在本进程里还没有核算过，也没有在
+    /// 本进程里新建或替换过目标。
     accounted_at_ms: Option<u64>,
     /// 当前这次暂停的开始时刻（毫秒）。目标不在暂停中时为空。
     paused_since_ms: Option<u64>,
@@ -81,14 +86,19 @@ struct SessionState {
     paused_ms: u64,
     /// 连续空转的轮数。
     idle_rounds: u32,
-    /// 当前这次 Run 的标识，以及它已经按 Turn 累加的 token 数。
+    /// 当前这次 Run 的标识，以及它的用量里已经记到会话当前目标上的 token 数。
+    ///
+    /// 这条记录属于会话里正在进行的这次 Run，不属于某一个目标：会话里新建或替换目标时保留
+    /// （原因见 [`SessionState::restart`]）。
     run: Option<(RunId, u64)>,
 }
 
 impl SessionState {
     /// 自上一次核算以来、目标处于进行中的秒数，然后把计算起点推进到现在。
     ///
-    /// 一个会话第一次核算时，时长从业务接口构造的时刻起算。
+    /// 计算的起点是上一次核算的时刻。在本进程里还没有核算过时：目标是在本进程里新建或替换
+    /// 的，从写入它的时刻起算（见 [`SessionState::restart`]）；目标在业务接口构造之前就已经
+    /// 存在的，从构造的时刻起算。
     fn take_billable_seconds(&mut self, now_ms: u64, started_at_ms: u64) -> u64 {
         let since = self.accounted_at_ms.unwrap_or(started_at_ms);
         let elapsed_ms = now_ms.saturating_sub(since);
@@ -100,6 +110,28 @@ impl SessionState {
         self.accounted_at_ms = Some(now_ms);
         self.paused_ms = 0;
         elapsed_ms.saturating_sub(paused_ms) / 1_000
+    }
+
+    /// 会话里换了一个新目标：把属于上一个目标的记录清掉。
+    ///
+    /// 清掉的是上一个目标尚未写入的用量、它的暂停计时和连续空转的轮数；已用时长改为从
+    /// `now_ms`（新目标写入的时刻）起算。
+    ///
+    /// 两样记录保留，它们属于会话或会话里正在进行的这次 Run，而不是属于某一个目标：
+    ///
+    /// - “本进程激活过这个会话的目标”的标记。替换后的目标紧接着就开始新的 Run，不能因为重启后
+    ///   的保护而停下。
+    /// - 当前这次 Run 已经累加的 token 数。一次 Run 可能在替换之前就开始了，它的前半段用量记在
+    ///   上一个目标上。Run 结算时用这个数防止把同一次 Run 的用量加两次（见
+    ///   [`GoalService::run_tokens`]）：保留它，结算时才知道这次 Run 的用量已经全部记过，不会把
+    ///   前半段的差额补到新目标上。
+    fn restart(&mut self, now_ms: u64) {
+        self.unwritten_tokens = 0;
+        self.unwritten_seconds = 0;
+        self.accounted_at_ms = Some(now_ms);
+        self.paused_since_ms = None;
+        self.paused_ms = 0;
+        self.idle_rounds = 0;
     }
 }
 
@@ -137,6 +169,50 @@ pub enum GoalError {
 impl From<StoreError> for GoalError {
     fn from(error: StoreError) -> Self {
         GoalError::Store(error)
+    }
+}
+
+/// 可以经 [`GoalService::apply`] 写入目标的一个状态变化。
+///
+/// [`apply`](GoalService::apply) 只接收这个枚举，不接收 [`GoalAction`] 的全部操作。能交给它的
+/// 只有“把现有目标从一个状态改成另一个状态”的操作：它们除了改状态之外不需要别的处理。
+///
+/// [`GoalAction`] 里其余的操作都不在这里，各有专门的入口，不能经 `apply` 完成：
+///
+/// - 创建、替换目标（[`GoalService::set`]）要填写会话标识和时间戳，处理待替换记录，并重置
+///   这个会话的进程内状态；
+/// - 清除目标（[`GoalService::clear`]）还要清掉进程内状态；
+/// - 模型请求暂停、声明完成和评估类的操作带有理由和时间，由各自的入口处理。
+///
+/// 这样一来，“把创建或清除目标的操作交给 `apply`”这样的代码无法通过类型检查，几条入口的
+/// 行为也就不会出现不一致。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StatusAction {
+    /// 用户暂停。
+    Pause,
+    /// 用户恢复。
+    Resume,
+    /// 用户中断。
+    Interrupted,
+    /// 这次 Run 失败或停止。
+    RunFailedOrStopped,
+    /// 预算用完。
+    BudgetReached,
+    /// 熔断：连续空转达到上限。
+    CircuitBroken,
+}
+
+impl StatusAction {
+    /// 与这个状态变化对应的状态迁移操作。
+    pub(crate) fn action(self) -> GoalAction {
+        match self {
+            StatusAction::Pause => GoalAction::Pause,
+            StatusAction::Resume => GoalAction::Resume,
+            StatusAction::Interrupted => GoalAction::Interrupted,
+            StatusAction::RunFailedOrStopped => GoalAction::RunFailedOrStopped,
+            StatusAction::BudgetReached => GoalAction::BudgetReached,
+            StatusAction::CircuitBroken => GoalAction::CircuitBroken,
+        }
     }
 }
 
@@ -277,49 +353,55 @@ impl GoalService {
             with_new_revision(with_budget(&current, token_budget))
         };
         self.save(session, &mut next).await?;
-        Ok(Some(next))
+        self.note_status_change(session, Some(current.status), Some(&next));
+        Ok(Some(self.with_idle_rounds(session, next)))
     }
 
     /// 暂停目标。只有进行中的目标可以暂停。
     pub async fn pause(&self, session: &SessionId) -> Result<Goal, GoalError> {
-        self.change_status(session, GoalAction::Pause).await
+        self.change_status(session, StatusAction::Pause).await
     }
 
     /// 恢复目标。暂停的目标可以恢复；预算触顶的目标要在预算提高或清除之后才能恢复。
     pub async fn resume(&self, session: &SessionId) -> Result<Goal, GoalError> {
-        self.change_status(session, GoalAction::Resume).await
+        self.change_status(session, StatusAction::Resume).await
     }
 
-    /// 对目标执行一个只改状态的操作，然后写入。
+    /// 对目标执行一个只改状态的操作，然后立即写入。
     ///
     /// 续推监听器用它写入续推判断的结果；后续的评估也用它。操作被拒绝时返回
     /// [`GoalError::Rejected`]，不写入。写入后目标带上了还没有写入的用量。
     ///
-    /// 本方法只接收不带评估理由和时间的操作。评估次数和两个连续评估计数的更新由评估的辅助
-    /// 函数负责，不在这里进行。
+    /// 这里只做状态迁移，不核对操作的前提事实。例如 [`StatusAction::BudgetReached`] 只要求目标
+    /// 进行中并设有预算，是否真的用完预算由调用方确认（续推监听器和用量核算在判断之后才调用
+    /// 它）。
+    ///
+    /// 只能传入 [`StatusAction`] 里的操作：这些操作只改目标的状态。创建、替换、清除目标，以及
+    /// 带理由和时间的评估类操作各有自己的入口，见 [`StatusAction`] 的说明。评估次数和两个连续
+    /// 评估计数由评估的辅助函数更新，不在这里进行。
     pub async fn apply(
         &self,
         session: &SessionId,
-        action: GoalAction,
+        action: StatusAction,
     ) -> Result<Option<Goal>, GoalError> {
         let current = self.load(session).await?;
-        let mut next = match transition(current.as_ref(), action) {
+        let previous = current.as_ref().map(|goal| goal.status);
+        let next = match transition(current.as_ref(), action.action()) {
             GoalTransition::Applied(next) => next,
             GoalTransition::Rejected(reason) => return Err(GoalError::Rejected(reason)),
         };
-        match next.as_mut() {
-            Some(goal) => self.save(session, goal).await?,
-            None => self.store.clear(session).await?,
-        }
-        self.note_status_change(session, next.as_ref());
-        Ok(next)
+        // `StatusAction` 里的操作都只改现有目标的状态，没有一个会删除目标。
+        let mut goal = next.expect("a status change never deletes the goal");
+        self.save(session, &mut goal).await?;
+        self.note_status_change(session, previous, Some(&goal));
+        Ok(Some(self.with_idle_rounds(session, goal)))
     }
 
     /// 暂停或恢复目标。这两个操作都不会删除目标。
     async fn change_status(
         &self,
         session: &SessionId,
-        action: GoalAction,
+        action: StatusAction,
     ) -> Result<Goal, GoalError> {
         match self.apply(session, action).await? {
             Some(goal) => Ok(goal),
@@ -466,7 +548,8 @@ impl GoalService {
 
     /// 记录暂停的时刻，用来从已用时长里扣除目标处于暂停的时间（设计 Q-15）。
     ///
-    /// 目标转为暂停的各条路径都经过 [`GoalService::apply`]，由它调用；不需要单独调用。
+    /// 目标转为暂停的各条路径在写入之后都调用 [`GoalService::note_status_change`]，由它调用；
+    /// 不需要单独调用。
     fn note_pause(&self, session: &SessionId) {
         let now = self.now_ms();
         self.with_state(session, |state| {
@@ -487,18 +570,34 @@ impl GoalService {
         });
     }
 
-    /// 目标写入之后，按它新的状态记录暂停或恢复的时刻。
-    fn note_status_change(&self, session: &SessionId, goal: Option<&Goal>) {
-        match goal.map(|goal| goal.status) {
-            Some(GoalStatus::Paused) => self.note_pause(session),
-            Some(GoalStatus::Active | GoalStatus::Complete | GoalStatus::BudgetLimited) => {
-                self.note_resume(session)
-            }
+    /// 目标写入之后，按它前后两个状态更新进程内的记录。
+    ///
+    /// - 目标转为暂停：记下暂停的时刻，用来从已用时长里扣除（设计 Q-15）。
+    /// - 目标不再处于暂停：结束当前这次暂停。
+    /// - 目标从不进行中变为进行中：连续空转的轮数清零（设计 7.5.2 节）。用户恢复目标、重新提交
+    ///   目标、替换或新建目标，都让目标重新开始，之前的空转不再累计。
+    /// - 目标被删除：没有可以计时的对象。
+    ///
+    /// `previous` 是写入之前目标的状态；会话里原来没有目标时为 `None`。`next` 是写入之后的目标。
+    fn note_status_change(
+        &self,
+        session: &SessionId,
+        previous: Option<GoalStatus>,
+        next: Option<&Goal>,
+    ) {
+        match next {
+            Some(goal) if goal.status == GoalStatus::Paused => self.note_pause(session),
+            Some(_) => self.note_resume(session),
             // 目标被删除：没有可以计时的对象。
             None => self.with_state(session, |state| {
                 state.paused_since_ms = None;
                 state.paused_ms = 0;
             }),
+        }
+        let became_active = previous != Some(GoalStatus::Active)
+            && next.is_some_and(|goal| goal.status == GoalStatus::Active);
+        if became_active {
+            self.with_state(session, |state| state.idle_rounds = 0);
         }
     }
 
@@ -521,6 +620,16 @@ impl GoalService {
     ///
     /// 连续空转的轮数（`idle_rounds`）只在进程内保留，不随目标写入元数据：`edit` 对它的改动
     /// 记在内存里，版本号照样加一。
+    ///
+    /// # 本方法不维护进程内的其他记录
+    ///
+    /// 写入目标之后，本方法**不**更新暂停计时，也**不**在目标变为进行中时清零连续空转的轮数
+    /// （这两件事由 [`GoalService::apply`]、[`GoalService::set`] 等入口在写入之后处理）。目前
+    /// 唯一的调用方是续推监听器，它只改连续空转的轮数、不改目标的状态，所以没有影响。
+    ///
+    /// `edit` 会改变目标状态（`paused`、`active` 等）的调用方，要在 `revise` 成功之后自行处理
+    /// 这次状态变化：否则已用时长会把目标处于暂停的时间也计算在内。需要改状态的入口应当优先
+    /// 使用 [`StatusAction`] 经 [`GoalService::apply`] 写入。
     ///
     /// 每次写入让 `revision` 加一。返回写入后的目标。
     pub async fn revise(
@@ -578,7 +687,21 @@ impl GoalService {
             self.store.clear_pending(session).await?;
         }
         self.store.save(session, &goal).await?;
+        self.note_new_goal(session, current, &goal);
         Ok(goal)
+    }
+
+    /// 会话里写入了一个新目标（新建或替换）之后，更新这个会话的进程内状态。
+    ///
+    /// 新目标不继承上一个目标的记录：尚未写入的用量、暂停计时和连续空转的轮数都清掉，已用
+    /// 时长从现在起算。保留的两样记录见 [`SessionState::restart`]。然后按新目标的状态更新暂停
+    /// 计时，与其他写入目标之后的处理保持一致（新目标处于进行中，这一步不会留下暂停计时）。
+    ///
+    /// 只在写入成功之后调用：写入失败时上一个目标保持不变，它的记录也要保留。
+    fn note_new_goal(&self, session: &SessionId, current: Option<&Goal>, created: &Goal) {
+        let now = self.now_ms();
+        self.with_state(session, |state| state.restart(now));
+        self.note_status_change(session, current.map(|goal| goal.status), Some(created));
     }
 
     /// 按用户的确认替换目标，并清除待替换记录。
@@ -619,6 +742,7 @@ impl GoalService {
         // 写入失败时旧目标保持不变，用户重新提交替换请求即可。
         self.store.clear_pending(session).await?;
         self.store.save(session, &goal).await?;
+        self.note_new_goal(session, current, &goal);
         Ok(goal)
     }
 
@@ -646,8 +770,17 @@ impl GoalService {
             GoalStatus::Active | GoalStatus::Complete => restarted(&staged),
         };
         self.save(session, &mut next).await?;
-        self.note_status_change(session, Some(&next));
-        Ok(next)
+        self.note_status_change(session, Some(current.status), Some(&next));
+        Ok(self.with_idle_rounds(session, next))
+    }
+
+    /// 把目标上的连续空转轮数换成进程内当前的值。
+    ///
+    /// 连续空转的轮数只在进程内保留。写入目标之后它可能已经改变（例如目标回到进行中时清零），
+    /// 返回给调用方的目标应当带上当前的值，与随后读到的目标一致。
+    fn with_idle_rounds(&self, session: &SessionId, mut goal: Goal) -> Goal {
+        goal.idle_rounds = self.with_state(session, |state| state.idle_rounds);
+        goal
     }
 
     /// 写入目标：先带上还没有写入的用量，填上更新时间，写入并重读确认。

@@ -6,7 +6,9 @@ mod support;
 use std::sync::Arc;
 
 use codeagent_plugin_execution_plans::goal::clock::Clock;
-use codeagent_plugin_execution_plans::goal::service::{GoalError, GoalService, SetOutcome};
+use codeagent_plugin_execution_plans::goal::service::{
+    GoalError, GoalService, SetOutcome, StatusAction,
+};
 use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus, Rejection};
 use codeagent_plugin_execution_plans::goal::store::StoreError;
 use support::{FakeSessionMeta, meta_service, sample_goal, sample_goal_with_status};
@@ -1057,4 +1059,254 @@ async fn a_goal_that_does_not_parse_is_reported_as_unreadable() {
         service.pause(&"s".into()).await.unwrap_err(),
         GoalError::Store(StoreError::Unreadable)
     ));
+}
+
+// ---------------------------------------------------------------------------
+// 状态变化的统一入口 `apply`
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn apply_pauses_an_active_goal() {
+    let service = service_with_goal_of_status(GoalStatus::Active);
+    let goal = service
+        .apply(&"s".into(), StatusAction::Pause)
+        .await
+        .unwrap()
+        .expect("pausing keeps the goal");
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(goal.revision, 2, "a status change is one write");
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().status,
+        GoalStatus::Paused,
+        "the change is persisted at once"
+    );
+}
+
+#[tokio::test]
+async fn apply_resumes_a_paused_goal_and_clears_the_completion_rejections() {
+    let mut paused = sample_goal_with_status(GoalStatus::Paused);
+    paused.consecutive_completion_rejections = Some(2);
+    let service = service_holding(paused);
+    let goal = service
+        .apply(&"s".into(), StatusAction::Resume)
+        .await
+        .unwrap()
+        .expect("resuming keeps the goal");
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.consecutive_completion_rejections, Some(0));
+    assert_eq!(goal.revision, 2);
+}
+
+#[tokio::test]
+async fn apply_marks_an_active_goal_with_a_budget_as_budget_limited() {
+    // 状态迁移不核对用量：调用方在确认预算用完之后再调用。设有预算的进行中目标转为
+    // `budget_limited`，用量和评估记录保持不变。
+    let mut goal = sample_goal_with_status(GoalStatus::Active);
+    goal.tokens_used = 1_020;
+    goal.turns_evaluated = 3;
+    let service = service_holding(goal.clone());
+    let limited = service
+        .apply(&"s".into(), StatusAction::BudgetReached)
+        .await
+        .unwrap()
+        .expect("reaching the budget keeps the goal");
+    // 改动的只有状态和版本号（另加写入时更新的更新时间）。
+    let mut expected = goal.clone();
+    expected.status = GoalStatus::BudgetLimited;
+    expected.revision += 1;
+    expected.updated_at = limited.updated_at;
+    assert_eq!(limited, expected);
+
+    // 没有预算的目标不会因预算用完而停下。
+    let mut unbudgeted = sample_goal_with_status(GoalStatus::Active);
+    unbudgeted.token_budget = None;
+    let service = service_holding(unbudgeted);
+    assert_eq!(
+        service
+            .apply(&"s".into(), StatusAction::BudgetReached)
+            .await
+            .unwrap_err(),
+        GoalError::Rejected(Rejection::NoBudget)
+    );
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().status,
+        GoalStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn apply_accepts_each_change_that_stops_an_active_goal() {
+    // 用户中断、运行失败或停止、连续空转熔断：都让进行中的目标转为暂停，只写入一次。
+    for action in [
+        StatusAction::Interrupted,
+        StatusAction::RunFailedOrStopped,
+        StatusAction::CircuitBroken,
+    ] {
+        let service = service_with_goal_of_status(GoalStatus::Active);
+        let goal = service
+            .apply(&"s".into(), action)
+            .await
+            .unwrap_or_else(|error| panic!("{action:?} stops an active goal: {error:?}"))
+            .expect("stopping keeps the goal");
+        assert_eq!(goal.status, GoalStatus::Paused, "{action:?}");
+        assert_eq!(goal.revision, 2, "{action:?}");
+        assert_eq!(
+            service.get(&"s".into()).await.unwrap().unwrap().status,
+            GoalStatus::Paused,
+            "{action:?} is persisted"
+        );
+    }
+}
+
+#[tokio::test]
+async fn apply_rejects_a_change_that_does_not_fit_the_current_state_and_writes_nothing() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    // 进行中的目标不能恢复；它的预算还没有用完，也不能转为预算触顶。被拒绝时不写入。
+    for (action, reason) in [
+        (StatusAction::Resume, Rejection::NotPaused),
+        (StatusAction::BudgetReached, Rejection::NoBudget),
+    ] {
+        assert_eq!(
+            service.apply(&"s".into(), action).await.unwrap_err(),
+            GoalError::Rejected(reason),
+            "{action:?} is rejected"
+        );
+    }
+    assert_eq!(meta.writes(), 1, "only the goal creation was written");
+    assert_eq!(service.get(&"s".into()).await.unwrap().unwrap().revision, 1);
+}
+
+#[tokio::test]
+async fn apply_rejects_every_change_when_there_is_no_goal_and_writes_nothing() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    for action in [
+        StatusAction::Pause,
+        StatusAction::Resume,
+        StatusAction::Interrupted,
+        StatusAction::RunFailedOrStopped,
+        StatusAction::BudgetReached,
+        StatusAction::CircuitBroken,
+    ] {
+        assert_eq!(
+            service.apply(&"s".into(), action).await.unwrap_err(),
+            GoalError::Rejected(Rejection::NoGoal),
+            "{action:?} needs a goal"
+        );
+    }
+    assert_eq!(meta.writes(), 0);
+    assert!(!meta.was_deleted(PLUGIN, GOAL_KEY), "nothing is deleted");
+    assert!(service.get(&"s".into()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn apply_never_deletes_the_goal_so_a_rejected_write_leaves_it_in_place() {
+    // 状态变化只改状态，不删除目标：写入失败时目标保持原样，并如实报告写入错误。
+    let meta = FakeSessionMeta::new().with_goal(&json_of(&sample_goal()));
+    let service = service_with(meta.clone());
+    meta.close();
+    assert!(matches!(
+        service
+            .apply(&"s".into(), StatusAction::Interrupted)
+            .await
+            .unwrap_err(),
+        GoalError::Store(StoreError::NotActive)
+    ));
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().status,
+        GoalStatus::Active
+    );
+}
+
+#[tokio::test]
+async fn apply_only_changes_the_status_of_the_existing_goal() {
+    // `apply` 能做的只有一件事：改动会话里现有目标的状态。它不会创建目标、不会替换目标，也
+    // 不会删除目标。创建、替换、清除各有自己的入口，它们还要处理标识、时间戳、待替换记录和
+    // 进程内的状态；这里确认经由 `apply` 不会绕过那些入口。
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    for action in [
+        StatusAction::Pause,
+        StatusAction::Resume,
+        StatusAction::Interrupted,
+        StatusAction::RunFailedOrStopped,
+        StatusAction::BudgetReached,
+        StatusAction::CircuitBroken,
+    ] {
+        assert_eq!(
+            service.apply(&"s".into(), action).await.unwrap_err(),
+            GoalError::Rejected(Rejection::NoGoal),
+            "{action:?} never creates a goal"
+        );
+    }
+    assert!(meta.value(PLUGIN, GOAL_KEY).is_none());
+    assert_eq!(meta.writes(), 0, "nothing is written without a goal");
+
+    // 有目标时，改动只落在状态上：目标的标识、文本、用量和评估记录都保持不变。
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "迁移到 Y", Some(1_000), false)
+        .await
+        .unwrap();
+    let before = service
+        .get(&"s".into())
+        .await
+        .unwrap()
+        .expect("the goal exists");
+    let paused = service
+        .apply(&"s".into(), StatusAction::Pause)
+        .await
+        .unwrap()
+        .expect("pausing keeps the goal");
+    // 改动的只有状态和版本号（另加写入时更新的更新时间）。
+    let mut expected = before.clone();
+    expected.status = GoalStatus::Paused;
+    expected.revision += 1;
+    expected.updated_at = paused.updated_at;
+    assert_eq!(paused, expected);
+    // 目标还在，没有被替换成新的，也没有被删除。
+    let stored = service
+        .get(&"s".into())
+        .await
+        .unwrap()
+        .expect("the goal stays");
+    assert_eq!(stored.goal_id, before.goal_id);
+    assert_eq!(stored.objective, "迁移到 Y");
+    assert!(!meta.was_deleted(PLUGIN, GOAL_KEY));
+    assert!(
+        meta.value(PLUGIN, PENDING_KEY).is_none(),
+        "no record is created"
+    );
+
+    // 会话里有一条待替换记录时，`apply` 不动它：待替换记录只由替换的入口处理（确认之后清除，
+    // 或者由新建目标顺手清掉）。
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    service
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    let record = meta
+        .value(PLUGIN, PENDING_KEY)
+        .expect("the replacement request is recorded");
+    service
+        .apply(&"s".into(), StatusAction::Interrupted)
+        .await
+        .unwrap();
+    assert_eq!(
+        meta.value(PLUGIN, PENDING_KEY),
+        Some(record),
+        "a status change leaves the pending replacement alone"
+    );
+    assert!(!meta.was_deleted(PLUGIN, PENDING_KEY));
 }

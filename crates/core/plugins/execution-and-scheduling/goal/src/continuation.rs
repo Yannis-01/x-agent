@@ -26,8 +26,8 @@ use std::sync::Arc;
 
 use crate::goal::accounting::{BudgetCheck, CIRCUIT_BREAKER_LIMIT, check_budget, tokens_of};
 use crate::goal::prompt::continuation_prompt;
-use crate::goal::service::{GoalError, GoalService};
-use crate::goal::state::{Goal, GoalAction, GoalStatus, GoalTransition, Rejection, transition};
+use crate::goal::service::{GoalError, GoalService, StatusAction};
+use crate::goal::state::{Goal, GoalStatus, GoalTransition, Rejection, transition};
 
 /// 续推决定里 `meta` 上标明生成这条输入的插件的键（设计 2.4 节、E3）。
 ///
@@ -68,14 +68,17 @@ pub enum Decision {
 
 /// 判断得出的结论，以及让目标停下所要做的操作。
 ///
-/// [`decide`] 把它换算成返回给调用方的目标；监听器直接用其中的操作写入目标。两者因此不会对
-/// 同一次询问得出不同的结论。
-#[derive(Clone, Debug, PartialEq)]
+/// [`decide`] 把它换算成返回给调用方的目标；监听器把它直接交给 [`GoalService::apply`] 写入目标。
+/// 两者因此不会对同一次询问得出不同的结论。
+///
+/// 让目标停下所要做的操作是 [`StatusAction`]，也就是 [`GoalService::apply`] 能接受的那几种状态
+/// 变化：判断表只会让现有的目标改成另一个状态。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     /// 不续推，目标不变。
     Stop,
-    /// 不续推，对目标执行给出的操作。
-    StopWith(GoalAction),
+    /// 不续推，对目标执行给出的状态变化。
+    StopWith(StatusAction),
     /// 续推。
     Continue,
 }
@@ -118,7 +121,7 @@ pub fn decide(input: &RunContinuationInput, goal: Option<Goal>, activated: bool)
             let current = goal.expect("the verdict to stop with a change requires a goal");
             // 返回的目标带上这次 Run 的用量：它与判断时所依据的是同一个版本。
             let current = with_run_usage(current, &input.report.usage);
-            match transition(Some(&current), action) {
+            match transition(Some(&current), action.action()) {
                 // 操作对当前状态不成立：不改动目标，按“目标不变”停下。
                 GoalTransition::Applied(next) => Decision::Stop { goal: next },
                 GoalTransition::Rejected(_) => Decision::Stop { goal: None },
@@ -165,11 +168,11 @@ pub(crate) fn judge(input: &RunContinuationInput, goal: Option<&Goal>, activated
     }
     // 4、5. 用户中断：询问期间按了中断，或这次 Run 结束前收到过中止请求。
     if input.cancellation.is_cancelled() || input.abort_requested {
-        return Verdict::StopWith(GoalAction::Interrupted);
+        return Verdict::StopWith(StatusAction::Interrupted);
     }
     // 6. 这次 Run 没有正常结束（设计 4.2.4 节、D-47）。
     if input.report.outcome != LoopOutcome::Completed {
-        return Verdict::StopWith(GoalAction::RunFailedOrStopped);
+        return Verdict::StopWith(StatusAction::RunFailedOrStopped);
     }
     // 7. 模型声明了完成，目标在等待评估。本轮的评估器还没有接入：目标状态是 `complete` 时
     //    绝不续推。
@@ -185,14 +188,14 @@ pub(crate) fn judge(input: &RunContinuationInput, goal: Option<&Goal>, activated
         .tokens_used
         .saturating_add(tokens_of(&input.report.usage));
     if budget_reached(tokens_used, goal.token_budget) {
-        return Verdict::StopWith(GoalAction::BudgetReached);
+        return Verdict::StopWith(StatusAction::BudgetReached);
     }
     // 10. 熔断：连续空转达到上限。模型没有声明完成，而这一轮没有任何工具调用，算空转
     //     （设计 7.5.1 节）。
     if next_idle_rounds_value(goal.idle_rounds, input.report.usage.tool_calls)
         >= CIRCUIT_BREAKER_LIMIT
     {
-        return Verdict::StopWith(GoalAction::CircuitBroken);
+        return Verdict::StopWith(StatusAction::CircuitBroken);
     }
     // 11. 其余情况续推。
     Verdict::Continue
@@ -478,10 +481,10 @@ impl GoalContinuationListener {
         }
     }
 
-    /// 不续推，把让目标停下的状态改动写入目标，返回 `Stop`。
+    /// 不续推，把让目标停下的状态变化写入目标，返回 `Stop`。
     ///
     /// 写入失败时记一条日志并返回 `Stop`：本次变更没有生效，但续推同样停止。
-    async fn stop_with(&self, session: &SessionId, action: GoalAction) -> RunContinuation {
+    async fn stop_with(&self, session: &SessionId, action: StatusAction) -> RunContinuation {
         if let Err(error) = self.service.apply(session, action).await {
             // 用量校正可能已经把目标转成了想要的状态：核算时发现预算触顶，目标已经转成了
             // `budget_limited`。这时同一个状态迁移会被拒绝，但目标已经停下，不算失败。

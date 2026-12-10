@@ -13,13 +13,15 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
 use codeagent_plugin_execution_plans::goal::continuation::{
     BUDGET_NOTICE, Decision, KIND_CONTINUATION, decide,
 };
+use codeagent_plugin_execution_plans::goal::service::{GoalError, SetOutcome};
 use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus};
+use codeagent_plugin_execution_plans::goal::store::StoreError;
 use context_management_contracts::transcript::transcript::GoalLatestEvaluation;
 use cordis_plugin_sdk::Listener;
 use serde_json::Value;
 use std::sync::Arc;
 use support::Harness;
-use support::{input, sample_goal};
+use support::{input, sample_goal, sample_goal_with_status};
 
 fn subagent_input() -> RunContinuationInput {
     let mut input = input(LoopOutcome::Completed, InputOrigin::User, false);
@@ -639,6 +641,365 @@ async fn a_continuation_counts_the_idle_round_and_a_round_with_tools_resets_it()
     // 第三轮仍然没有工具调用：连续空转达到上限，目标暂停。
     assert_eq!(harness.inquire(idle).await, RunContinuation::Stop);
     assert_eq!(harness.goal().await.unwrap().status, GoalStatus::Paused);
+}
+
+/// 一次没有任何工具调用、正常结束的 Run。
+fn idle_input() -> RunContinuationInput {
+    let mut idle = input(LoopOutcome::Completed, InputOrigin::User, false);
+    idle.report.usage.tool_calls = 0;
+    idle
+}
+
+#[tokio::test]
+async fn resuming_a_goal_starts_the_idle_count_again() {
+    // 设计 7.5.2 节：用户恢复目标时，连续空转的轮数清零。
+    let harness = Harness::new().with_goal(sample_goal()).activated().await;
+    assert!(matches!(
+        harness.inquire(idle_input()).await,
+        RunContinuation::Continue { .. }
+    ));
+    assert!(matches!(
+        harness.inquire(idle_input()).await,
+        RunContinuation::Continue { .. }
+    ));
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 2);
+
+    harness.service().pause(&"s".into()).await.unwrap();
+    harness.service().resume(&"s".into()).await.unwrap();
+
+    // 如果计数没有清零，这一轮就是连续第三轮空转，目标会被熔断暂停。
+    assert!(
+        matches!(
+            harness.inquire(idle_input()).await,
+            RunContinuation::Continue { .. }
+        ),
+        "an idle round after the user resumes the goal continues instead of tripping the breaker"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.idle_rounds, 1, "the count starts again from zero");
+}
+
+#[tokio::test]
+async fn resubmitting_the_same_goal_starts_the_idle_count_again() {
+    // 目标被用户修改（这里重新提交同一个目标）时，连续空转的轮数同样清零。
+    let harness = Harness::new().with_goal(sample_goal()).activated().await;
+    for _ in 0..2 {
+        assert!(matches!(
+            harness.inquire(idle_input()).await,
+            RunContinuation::Continue { .. }
+        ));
+    }
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 2);
+
+    harness.service().pause(&"s".into()).await.unwrap();
+    let SetOutcome::Updated(updated) = harness
+        .service()
+        .set(
+            &"s".into(),
+            sample_goal().objective.as_str(),
+            Some(5_000),
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("re-submitting the same objective updates the goal");
+    };
+    assert_eq!(updated.status, GoalStatus::Active);
+    assert_eq!(
+        updated.idle_rounds, 0,
+        "the returned goal carries the count that starts again"
+    );
+    assert_eq!(
+        harness.goal().await.unwrap().idle_rounds,
+        0,
+        "the count read back starts again"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 新建或替换目标时，旧目标的进程内状态不带到新目标上
+// ---------------------------------------------------------------------------
+
+/// 请求替换预置的目标，紧接着确认替换。返回替换后的目标。
+///
+/// 需要在“发出请求”和“确认”之间做别的事情的测试，自己分两步调用 `set`。
+async fn replace_goal(harness: &Harness) -> Goal {
+    harness
+        .service()
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    let SetOutcome::Replaced(replaced) = harness
+        .service()
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap()
+    else {
+        panic!("a confirmed request replaces the goal");
+    };
+    replaced
+}
+
+#[tokio::test]
+async fn a_replaced_goal_does_not_inherit_the_unwritten_usage_of_the_old_one() {
+    // 旧目标有尚未写入的用量（100 个 token 低于写入阈值）。替换之后这些用量不属于新目标。
+    let harness = Harness::new().with_goal(sample_goal()).await;
+    harness.after_turn_end_for(turn_usage(100), 30).await;
+    let before = harness.goal().await.unwrap();
+    assert_eq!(before.tokens_used, 100);
+    assert_eq!(before.time_used_seconds, 30);
+
+    let replaced = replace_goal(&harness).await;
+    assert_eq!(replaced.tokens_used, 0);
+    assert_eq!(replaced.time_used_seconds, 0);
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(
+        goal.tokens_used, 0,
+        "the usage of the old goal is not added to the new one"
+    );
+    assert_eq!(goal.time_used_seconds, 0);
+}
+
+#[tokio::test]
+async fn a_replaced_goal_only_counts_the_time_since_the_replacement() {
+    // 旧目标上一次核算是 500 秒之前。新目标的时长从替换的那一刻起算，不包含这 500 秒。
+    let harness = Harness::new().with_goal(sample_goal()).await;
+    harness.after_turn_end_for(turn_usage(100), 30).await;
+    // 发出替换请求，500 秒之后才确认：新目标的时长从确认（写入新目标）的那一刻起算。
+    harness
+        .service()
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    harness.advance_clock(500);
+    let SetOutcome::Replaced(replaced) = harness
+        .service()
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap()
+    else {
+        panic!("a confirmed request replaces the goal");
+    };
+    assert_eq!(replaced.created_at, 530_000);
+
+    harness.after_turn_end_for(turn_usage(10), 40).await;
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(
+        goal.time_used_seconds, 40,
+        "only the time after the replacement is counted"
+    );
+    assert_eq!(goal.tokens_used, 10);
+}
+
+#[tokio::test]
+async fn a_replaced_goal_does_not_inherit_the_pause_of_the_old_one() {
+    // 旧目标处于暂停时被替换。新目标在进行中，它的时长不扣除旧目标暂停的那段时间。
+    let harness = Harness::new().with_goal(sample_goal()).await;
+    harness.after_turn_end_for(turn_usage(100), 30).await;
+    // 暂停之前旧目标又运行了 20 秒，这一段还没有核算过。它不属于后面的暂停：如果替换时只
+    // 结束了暂停、没有把核算起点移到现在，新目标的时长会把这 20 秒也算进去。
+    harness.advance_clock(20);
+    harness.service().pause(&"s".into()).await.unwrap();
+    harness
+        .service()
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    harness.advance_clock(600);
+    let replaced = replace_goal(&harness).await;
+    assert_eq!(replaced.status, GoalStatus::Active);
+
+    // 旧目标暂停了 600 秒，之后新目标运行了 40 秒：新目标的已用时长是 40 秒。
+    harness.after_turn_end_for(turn_usage(10), 40).await;
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(
+        goal.time_used_seconds, 40,
+        "neither the old goal's pause nor its running time is carried over"
+    );
+    assert_eq!(goal.tokens_used, 10);
+}
+
+#[tokio::test]
+async fn a_created_goal_does_not_inherit_the_state_of_the_completed_one_before_it() {
+    // 上一个目标已完成，接着新建一个：新目标的用量和时长都从零开始，时长从创建的时刻起算。
+    let harness = Harness::new()
+        .with_goal(sample_goal_with_status(GoalStatus::Complete))
+        .await;
+    // 已完成的目标仍然累加用量：这些 token 是为它用掉的。
+    harness.after_turn_end_for(turn_usage(100), 30).await;
+    harness.advance_clock(200);
+    let SetOutcome::Created(created) = harness
+        .service()
+        .set(&"s".into(), "下一个目标", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting a goal after a completed one creates a new one");
+    };
+    assert_eq!(created.created_at, 230_000);
+
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.tokens_used, 0);
+    assert_eq!(goal.time_used_seconds, 0);
+    harness.after_turn_end_for(turn_usage(5), 25).await;
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.time_used_seconds, 25);
+    assert_eq!(goal.tokens_used, 5);
+}
+
+#[tokio::test]
+async fn the_first_goal_of_a_session_counts_time_from_its_creation() {
+    // 业务接口运行了一段时间之后才创建目标：目标的时长从创建的时刻起算，不包含创建之前的时间。
+    let harness = Harness::new().await;
+    harness.advance_clock(7_000);
+    harness
+        .service()
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    harness.after_turn_end_for(turn_usage(5), 25).await;
+    assert_eq!(
+        harness.goal().await.unwrap().time_used_seconds,
+        25,
+        "the time before the goal existed is not counted"
+    );
+}
+
+#[tokio::test]
+async fn a_goal_loaded_from_the_metadata_counts_time_from_when_the_service_started() {
+    // 目标在业务接口启动之前就已经存在（例如进程重启后从元数据里读出来的目标）：时钟已经
+    // 走到了很远的地方。它此前的用量已经记在元数据里；之后的时长从业务接口启动的那一刻
+    // 起算，启动之前经过的时间不计入。
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .clock_starts_at(1_000_000_000_000)
+        .await;
+    harness.after_turn_end_for(turn_usage(5), 25).await;
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(
+        goal.time_used_seconds, 25,
+        "only the time in this process is counted"
+    );
+    assert_eq!(goal.tokens_used, 5);
+}
+
+#[tokio::test]
+async fn replacing_a_goal_keeps_the_mark_that_it_was_activated_in_this_process() {
+    // “本进程激活过这个目标”的标记属于会话：替换之后保留，新的目标不因重启后的保护而停下。
+    let harness = Harness::new().with_goal(sample_goal()).activated().await;
+    replace_goal(&harness).await;
+    assert!(harness.service().is_activated(&"s".into()));
+}
+
+#[tokio::test]
+async fn a_run_that_started_before_the_goal_was_replaced_does_not_add_its_earlier_usage_to_the_new_goal()
+ {
+    // 一次 Run 进行到一半时目标被替换：这次 Run 前半段的用量记在旧目标上，随旧目标一起作废。
+    // 这次 Run 结算时，不能把“整次 Run 的总用量”与“新目标已经累加的量”之间的差额补到新目标
+    // 上，否则旧目标消耗的用量会被算到新目标上。
+    let harness = Harness::new().with_goal(sample_goal()).activated().await;
+    // 前半段：两个 Turn，各 10 个 token，记在旧目标上。
+    harness.after_turn_end(turn_usage(10)).await;
+    harness.after_turn_end(turn_usage(10)).await;
+    replace_goal(&harness).await;
+    // 后半段：一个 Turn，5 个 token，记在新目标上。
+    harness.after_turn_end(turn_usage(5)).await;
+    assert_eq!(harness.goal().await.unwrap().tokens_used, 5);
+
+    // 这次 Run 结算。报告里的总用量是 25 个 token（前半段 20，后半段 5）。
+    let mut report = input(LoopOutcome::Completed, InputOrigin::User, false);
+    report.report.usage.prompt_tokens = 25;
+    report.report.usage.completion_tokens = 0;
+    harness.inquire(report).await;
+    assert_eq!(
+        harness.goal().await.unwrap().tokens_used,
+        5,
+        "only the usage since the replacement belongs to the new goal"
+    );
+}
+
+#[tokio::test]
+async fn a_replacement_whose_write_fails_keeps_the_old_goal_state() {
+    // 只有新目标确实写入之后才重置进程内状态。写入新目标失败时（这里模拟被别人覆盖），旧目标
+    // 保持不变，它尚未写入的用量也还在。
+    let meta = support::FakeSessionMeta::new();
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_meta(meta.clone())
+        .await;
+    harness.after_turn_end_for(turn_usage(100), 30).await;
+    harness
+        .service()
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    // 写入新目标之后，存储里的目标被换成另一个版本：写入方重读时发现被覆盖。
+    let mut kept = sample_goal();
+    kept.revision = 7;
+    meta.overwrite_on_next_write(serde_json::to_value(&kept).expect("a goal serializes"));
+    assert!(matches!(
+        harness
+            .service()
+            .set(&"s".into(), "新目标", None, true)
+            .await
+            .unwrap_err(),
+        GoalError::Store(StoreError::Overwritten)
+    ));
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.objective, "迁移到 Y");
+    assert_eq!(
+        goal.revision, 7,
+        "the stored goal is the one that overwrote the write"
+    );
+    assert_eq!(goal.tokens_used, 100, "the old goal keeps its usage");
+    assert_eq!(goal.time_used_seconds, 30);
+}
+
+#[tokio::test]
+async fn raising_the_budget_of_a_budget_limited_goal_starts_the_idle_count_again() {
+    // 预算触顶让目标停下时，计数留在原处；提高预算让目标回到进行中，计数从零开始。
+    let mut goal = sample_goal();
+    goal.token_budget = None;
+    let harness = Harness::new().with_goal(goal).activated().await;
+    for _ in 0..2 {
+        assert!(matches!(
+            harness.inquire(idle_input()).await,
+            RunContinuation::Continue { .. }
+        ));
+    }
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 2);
+
+    // 把预算降到已用 token 以下：下一次核算发现预算触顶，目标转为 budget_limited。
+    let used = harness.goal().await.unwrap().tokens_used;
+    let service = harness.service();
+    service.set_budget(&"s".into(), Some(used)).await.unwrap();
+    assert_eq!(
+        service
+            .add_usage(&"s".into(), 1, 0, None)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        GoalStatus::BudgetLimited
+    );
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().idle_rounds,
+        2,
+        "stopping for the budget does not touch the count"
+    );
+
+    let resumed = service
+        .set_budget(&"s".into(), Some(used + 5_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed.status, GoalStatus::Active);
+    assert_eq!(
+        resumed.idle_rounds, 0,
+        "a goal that becomes active again starts the count again"
+    );
 }
 
 #[tokio::test]
