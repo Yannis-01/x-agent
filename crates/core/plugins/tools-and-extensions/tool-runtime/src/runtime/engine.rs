@@ -1133,6 +1133,7 @@ impl ToolCatalog for RuntimeEngine {
                 definition,
                 options,
                 Some(schema),
+                None,
                 &observation,
             )
         })();
@@ -1153,6 +1154,52 @@ impl ToolCatalog for RuntimeEngine {
     ) -> Result<Option<ToolInfo>, ToolRuntimeError> {
         self.check_catalog_active(OperationKind::Query(QueryOperation::Lookup))?;
         self.registry.lookup(name, access)
+    }
+}
+impl RuntimeEngine {
+    pub(crate) fn register_presented(
+        &self,
+        scope: &ScopeKey,
+        definition: ToolDefinition,
+        options: ToolRegistrationOptions,
+        presentation: super::registry::ToolPresentation,
+    ) -> Result<ToolRegistration, ToolRuntimeError> {
+        let observation = self
+            .host
+            .diagnostics
+            .root(OperationKind::Registry(RegistryOperation::Register));
+        let result = (|| {
+            self.require_active()?;
+            let schema = InputSchema::compile(
+                &definition.input_schema,
+                self.host.limits.max_json_depth.get(),
+            )?;
+            self.registry.register_with_presentation(
+                scope,
+                definition,
+                options,
+                presentation,
+                Some(schema),
+                &observation,
+            )
+        })();
+        observation.result(result)
+    }
+    pub(crate) fn discover_for_session(
+        &self,
+        session: &core_contracts::SessionId,
+        names: &std::collections::BTreeSet<ToolName>,
+        access: &ToolAccessPolicy,
+    ) -> Result<super::registry::DiscoveryReceipt, ToolRuntimeError> {
+        self.check_catalog_active(OperationKind::Query(QueryOperation::Schemas))?;
+        self.registry.discover_for_session(session, names, access)
+    }
+    pub(crate) fn deferred_infos(
+        &self,
+        access: &ToolAccessPolicy,
+    ) -> Result<Vec<(ToolInfo, super::registry::ToolPresentation)>, ToolRuntimeError> {
+        self.check_catalog_active(OperationKind::Query(QueryOperation::Lookup))?;
+        self.registry.deferred_presented(access)
     }
 }
 impl tool_execution_contracts::ToolRuntimeBackend for RuntimeEngine {

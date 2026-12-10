@@ -169,18 +169,27 @@ impl LocalToolRegistry {
         let result = (|| {
             self.authority.validate_policy(&query.access)?;
             let state = self.state()?;
+            let session_discovered = super::discovery::session_selection(
+                &state.discovery,
+                Some(query.access.caller().session_id()),
+            );
             let mapping = names::visible(&state, query.access.scope());
             let mut selected: Vec<(&Entry, ToolInfo)> = mapping
                 .iter()
                 .filter(|(name, entry)| *name == entry.registration.name())
                 .map(|(_, entry)| {
-                    (
-                        entry.as_ref(),
-                        Self::mapped_info(entry, &mapping, &query.access),
-                    )
+                    let info = Self::mapped_info(entry, &mapping, &query.access);
+                    (entry.as_ref(), info)
                 })
-                .filter(|(_, info)| {
+                .filter(|(entry, info)| {
+                    // Deferred registrations are hidden until this session has
+                    // explicitly discovered them. An explicit caller selection
+                    // still never grants or revokes access.
+                    let deferred = super::discovery::is_deferred(&state.presentations, entry);
                     info.permits_requested(&info.schema.name, &query.access)
+                        && (!deferred
+                            || session_discovered
+                                .is_some_and(|names| names.contains(&info.schema.name)))
                         && query.selection.as_ref().is_none_or(|names| {
                             names
                                 .iter()

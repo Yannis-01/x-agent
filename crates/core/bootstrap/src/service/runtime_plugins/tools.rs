@@ -6,6 +6,7 @@ use super::{BuiltinRuntime, ToolRuntimeHandle};
 use codeagent_plugin_local_subprocess_executor::{
     LocalSubprocessExecutorPlugin, LocalSubprocessHost, LocalSubprocessHostConfig,
 };
+use codeagent_plugin_tool_deferred_discovery::{DeferredToolsConfig, DeferredToolsPlugin};
 use codeagent_plugin_tool_fs::{
     KiaFileDecision, KiaFileInterceptor, KiaFileVerdict, KiaFilesFuture, KiaFilesRequest,
     ReadPathGrants, ReadUtf8Options, ToolFsConfig, ToolFsPlugin, WriteOptions, WritePathGrants,
@@ -268,6 +269,16 @@ pub(super) async fn mount(
     .await?;
     // 目录提供方在具体工具之后挂载：它的清单查询在每次请求时发生，
     // 不缓存注册结果，但退役顺序与工具一致，先于运行时消失。
+    // 延迟工具插件同样在具体工具之后挂载：ToolSearch 在每次调用时读取
+    // 当前的延迟集合，注册顺序不影响正确性；两工具自身永不延迟。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.deferred-discovery",
+        DeferredToolsPlugin,
+        DeferredToolsConfig::from_authority(&tools.authority),
+    )
+    .await?;
     mount_one(
         runtime,
         &mut mounted,

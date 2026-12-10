@@ -3,7 +3,9 @@ mod after;
 pub(super) use after::{AfterEntry, AfterSnapshot};
 mod ask;
 pub(super) use ask::{AskEntry, AskSnapshot};
+mod discovery;
 mod execution;
+pub use discovery::{DiscoveryError, DiscoveryReceipt, ToolPresentation};
 mod guards;
 pub(super) use guards::{GuardEntry, GuardSnapshot};
 mod names;
@@ -38,6 +40,8 @@ impl Entry {
 #[derive(Default)]
 struct State {
     entries: Vec<Arc<Entry>>,
+    presentations: Vec<(ToolRegistration, ToolPresentation)>,
+    discovery: std::collections::BTreeMap<core_contracts::SessionId, discovery::SessionDiscovery>,
     version: u64,
     registration_generation: u64,
     retired: bool,
@@ -177,6 +181,8 @@ impl LocalToolRegistry {
             state.version = state.version.saturating_add(1);
             let revision = state.version;
             let entries = std::mem::take(&mut state.entries);
+            let presentations = std::mem::take(&mut state.presentations);
+            let discovery = std::mem::take(&mut state.discovery);
             let before = std::mem::take(&mut state.before);
             let ask = std::mem::take(&mut state.ask);
             let rewrites = std::mem::take(&mut state.rewrites);
@@ -199,6 +205,8 @@ impl LocalToolRegistry {
             // Dropping a callback can drop captured domain resources. Never run
             // their destructors while holding the registry's linearization lock.
             drop(entries);
+            drop(presentations);
+            drop(discovery);
             drop(before);
             drop(ask);
             drop(rewrites);
@@ -469,6 +477,7 @@ impl LocalToolRegistry {
         definition: ToolDefinition,
         options: ToolRegistrationOptions,
         schema: Option<InputSchema>,
+        presentation: Option<ToolPresentation>,
         observation: &super::diagnostics::Span,
     ) -> Result<ToolRegistration, ToolRuntimeError> {
         self.authority.validate_scope(scope)?;
@@ -523,6 +532,11 @@ impl LocalToolRegistry {
             state.version
         };
         state.entries.push(candidate);
+        if let Some(presentation) = presentation {
+            state
+                .presentations
+                .push((registration.clone(), presentation));
+        }
         state.registration_generation = generation;
         state.version = revision;
         let cached = self.clear_projection_cache();
@@ -548,6 +562,64 @@ impl LocalToolRegistry {
     }
 }
 
+impl LocalToolRegistry {
+    /// Record an explicit session discovery update and invalidate projections.
+    pub(crate) fn discover_for_session(
+        &self,
+        session: &core_contracts::SessionId,
+        names: &std::collections::BTreeSet<ToolName>,
+        access: &ToolAccessPolicy,
+    ) -> Result<DiscoveryReceipt, ToolRuntimeError> {
+        let observation =
+            self.diagnostics
+                .root(observability_service_contracts::OperationKind::Query(
+                    observability_service_contracts::QueryOperation::Schemas,
+                ));
+        let result = (|| {
+            let mut state = self.state()?;
+            let receipt = self
+                .discover_in(&mut state, session, names, access)
+                .map_err(|error| match error {
+                    DiscoveryError::Runtime(error) => error,
+                    DiscoveryError::NotDeferred { name } => ToolRuntimeError::InvalidInput {
+                        name,
+                        detail: "tool is not eligible for deferred discovery".into(),
+                    },
+                })?;
+            let cached = self.clear_projection_cache();
+            drop(state);
+            self.record_cache_clear(
+                &cached,
+                observability_service_contracts::RecordedCacheReason::Register,
+                &observation,
+            );
+            drop(cached);
+            Ok(receipt)
+        })();
+        observation.result(result)
+    }
+
+    /// Register a definition together with its discovery presentation hints.
+    pub(super) fn register_with_presentation(
+        &self,
+        scope: &ScopeKey,
+        definition: ToolDefinition,
+        options: ToolRegistrationOptions,
+        presentation: ToolPresentation,
+        schema: Option<super::schema::InputSchema>,
+        observation: &super::diagnostics::Span,
+    ) -> Result<ToolRegistration, ToolRuntimeError> {
+        self.register_precompiled(
+            scope,
+            definition,
+            options,
+            schema,
+            Some(presentation),
+            observation,
+        )
+    }
+}
+
 impl ToolCatalog for LocalToolRegistry {
     fn register(
         &self,
@@ -560,7 +632,8 @@ impl ToolCatalog for LocalToolRegistry {
                 .root(observability_service_contracts::OperationKind::Registry(
                     observability_service_contracts::RegistryOperation::Register,
                 ));
-        let result = self.register_precompiled(scope, definition, options, None, &observation);
+        let result =
+            self.register_precompiled(scope, definition, options, None, None, &observation);
         observation.result(result)
     }
 
@@ -590,6 +663,9 @@ impl ToolCatalog for LocalToolRegistry {
                 state.version
             };
             let removed = state.entries.remove(index);
+            state
+                .presentations
+                .retain(|(current, _)| current != registration);
             let guards = Self::remove_guards(&mut state, Some(registration));
             state.version = revision;
             let cached = self.clear_projection_cache();
