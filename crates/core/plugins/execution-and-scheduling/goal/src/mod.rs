@@ -2,5 +2,15 @@
 //!
 //! 本模块是 goal 源码的入口。goal 的源码在 `execution-and-scheduling/goal/` 目录下，
 //! 通过模块路径挂进 `codeagent-plugin-execution-plans` crate。
+//!
+//! - [`state`]：目标的状态迁移，一个纯函数。
+//! - [`clock`]：取“现在”的途径。
+//! - [`store`]：目标与待替换记录在会话元数据里的读写。
+//! - [`wire`]：目标的对外格式，以及从目标文本推断检查点策略。
+//! - [`service`]：业务接口，负责校验、状态迁移和写入。
 
+pub mod clock;
+pub mod service;
 pub mod state;
+pub mod store;
+pub mod wire;

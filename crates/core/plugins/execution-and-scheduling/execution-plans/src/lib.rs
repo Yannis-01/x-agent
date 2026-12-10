@@ -1,11 +1,12 @@
 //! 执行计划与目标闭环插件：goal 的状态迁移、持久化、用量核算、续推判断与评估。
 //!
-//! 本 crate 目前交付插件身份、Cordis 适配入口与 [`goal::state`]：目标在会话内的状态迁移是一个
-//! 纯函数，输入当前目标和一个操作，输出新的目标或一个拒绝理由。持久化、续推判断、评估与两个
-//! 模型工具随后续模块加入。
+//! 本 crate 目前交付插件身份、Cordis 适配入口与 [`goal`]：目标在会话内的状态迁移是一个
+//! 纯函数；[`goal::service::GoalService`] 在它之上提供业务接口，把目标保存在会话元数据里。
+//! 用量核算、续推判断、评估与两个模型工具随后续模块加入。
 //!
 //! goal 的源码在 `execution-and-scheduling/goal/` 目录下，通过模块路径挂进本 crate；它不是
-//! 独立的 crate。本插件的测试入口是 `tests/goal_state.rs`。
+//! 独立的 crate。本插件的测试入口是 `tests/goal_state.rs`、`tests/goal_store.rs`、
+//! `tests/goal_service.rs` 和 `tests/goal_wire.rs`。
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]

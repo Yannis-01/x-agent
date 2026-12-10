@@ -1,0 +1,1021 @@
+//! goal 业务接口的集成测试入口：`GoalService` 的校验、状态迁移与写入。
+
+#[path = "support/mod.rs"]
+mod support;
+
+use std::sync::Arc;
+
+use codeagent_plugin_execution_plans::goal::clock::Clock;
+use codeagent_plugin_execution_plans::goal::service::{GoalError, GoalService, SetOutcome};
+use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus, Rejection};
+use codeagent_plugin_execution_plans::goal::store::StoreError;
+use support::{FakeSessionMeta, meta_service, sample_goal, sample_goal_with_status};
+
+/// 写入方插件名与两个字段名（设计 5.5 节）。
+const PLUGIN: &str = "goal";
+const GOAL_KEY: &str = "thread_goal";
+const PENDING_KEY: &str = "pending_goal_replacement";
+
+/// 一个固定的时钟：`now_ms` 恒为构造时给定的值。
+struct FixedClock(u64);
+
+impl Clock for FixedClock {
+    fn now_ms(&self) -> u64 {
+        self.0
+    }
+}
+
+fn service_with(meta: FakeSessionMeta) -> GoalService {
+    GoalService::new(meta_service(meta))
+}
+
+fn json_of(goal: &Goal) -> serde_json::Value {
+    serde_json::to_value(goal).expect("a goal serializes")
+}
+
+/// 一个带着指定目标的假元数据。
+fn service_holding(goal: Goal) -> GoalService {
+    service_with(FakeSessionMeta::new().with_goal(&json_of(&goal)))
+}
+
+/// 一个带着进行中目标的假元数据。
+fn service_with_goal(objective: &str) -> GoalService {
+    let mut goal = sample_goal_with_status(GoalStatus::Active);
+    goal.objective = objective.to_owned();
+    service_holding(goal)
+}
+
+fn service_with_goal_of_status(status: GoalStatus) -> GoalService {
+    service_holding(sample_goal_with_status(status))
+}
+
+/// 一个真正触顶的目标：已用 token 不少于预算。
+fn budget_limited_goal() -> Goal {
+    let mut goal = sample_goal_with_status(GoalStatus::BudgetLimited);
+    goal.tokens_used = 1_000;
+    goal
+}
+
+/// 当前时间（毫秒），用来核对默认时钟。
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("the system clock is after the unix epoch")
+        .as_millis() as u64
+}
+
+// ---------------------------------------------------------------------------
+// 简报里的六个测试
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn setting_a_goal_when_none_exists_creates_it() {
+    let service = service_with(FakeSessionMeta::new());
+    let outcome = service
+        .set(&"s".into(), "迁移到 Y", Some(100_000), false)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SetOutcome::Created(_)));
+    let goal = service.get(&"s".into()).await.unwrap().unwrap();
+    assert_eq!(goal.objective, "迁移到 Y");
+    assert_eq!(goal.token_budget, Some(100_000));
+    assert_eq!(goal.status, GoalStatus::Active);
+}
+
+#[tokio::test]
+async fn setting_a_different_objective_on_an_unfinished_goal_asks_for_confirmation() {
+    let service = service_with_goal("旧目标");
+    let outcome = service
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    let SetOutcome::NeedsConfirmation { current, pending } = outcome else {
+        panic!("a different objective on an unfinished goal needs confirmation");
+    };
+    assert_eq!(current.objective, "旧目标");
+    assert_eq!(pending.objective, "新目标");
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().objective,
+        "旧目标"
+    );
+}
+
+#[tokio::test]
+async fn a_confirmed_request_with_a_matching_pending_replacement_replaces_the_goal() {
+    let service = service_with_goal("旧目标");
+    service
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    let outcome = service
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SetOutcome::Replaced(_)));
+    let goal = service.get(&"s".into()).await.unwrap().unwrap();
+    assert_eq!(goal.objective, "新目标");
+    assert_ne!(goal.goal_id, "g1");
+}
+
+#[tokio::test]
+async fn confirming_without_a_pending_replacement_is_an_error() {
+    let service = service_with_goal("旧目标");
+    let error = service
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GoalError::NoPendingReplacement));
+}
+
+#[tokio::test]
+async fn setting_the_same_objective_updates_the_existing_goal() {
+    let service = service_with_goal("目标");
+    let outcome = service
+        .set(&"s".into(), "目标", Some(500), false)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SetOutcome::Updated(_)));
+    let goal = service.get(&"s".into()).await.unwrap().unwrap();
+    assert_eq!(goal.goal_id, "g1");
+    assert_eq!(goal.token_budget, Some(500));
+}
+
+#[tokio::test]
+async fn raising_the_budget_reactivates_a_budget_limited_goal() {
+    let service = service_with_goal_of_status(GoalStatus::BudgetLimited);
+    let goal = service
+        .set_budget(&"s".into(), Some(5_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+}
+
+// ---------------------------------------------------------------------------
+// 创建
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_created_goal_belongs_to_the_session_and_carries_the_current_time() {
+    let service =
+        service_with(FakeSessionMeta::new()).with_clock(Arc::new(FixedClock(1_700_000_000_000)));
+    let SetOutcome::Created(goal) = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting a goal when none exists creates it");
+    };
+    assert_eq!(goal.thread_id, "s");
+    assert!(!goal.goal_id.is_empty());
+    assert_eq!(goal.revision, 1);
+    assert_eq!(goal.created_at, 1_700_000_000_000);
+    assert_eq!(goal.updated_at, 1_700_000_000_000);
+    assert_eq!(goal.tokens_used, 0);
+    assert_eq!(goal.turns_evaluated, 0);
+    assert!(goal.latest_evaluation.is_none());
+    assert_eq!(goal.consecutive_completion_rejections, Some(0));
+    assert_eq!(goal.consecutive_evaluation_failures, Some(0));
+}
+
+#[tokio::test]
+async fn the_default_clock_stamps_the_system_time() {
+    let service = service_with(FakeSessionMeta::new());
+    let before = now_ms();
+    let SetOutcome::Created(goal) = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting a goal when none exists creates it");
+    };
+    let after = now_ms();
+    assert!(
+        goal.created_at >= before && goal.created_at <= after,
+        "the default clock is the system clock"
+    );
+    assert_eq!(goal.updated_at, goal.created_at);
+}
+
+#[tokio::test]
+async fn creating_a_goal_clears_a_pending_replacement_left_by_an_earlier_goal() {
+    let meta = FakeSessionMeta::new();
+    meta.insert(
+        PLUGIN,
+        PENDING_KEY,
+        serde_json::json!({
+            "existingGoalId": "g0",
+            "objective": "更早的新目标",
+            "tokenBudget": null,
+            "checkpointPolicy": null
+        }),
+    );
+    let service = service_with(meta.clone());
+    let outcome = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SetOutcome::Created(_)));
+    assert!(
+        meta.value(PLUGIN, PENDING_KEY).is_none(),
+        "a new goal leaves no stale confirmation behind"
+    );
+}
+
+#[tokio::test]
+async fn a_created_goal_gets_the_checkpoint_policy_inferred_from_its_objective() {
+    let service = service_with(FakeSessionMeta::new());
+    let SetOutcome::Created(goal) = service
+        .set(
+            &"s".into(),
+            "分三个阶段完成迁移，每个阶段结束后暂停等我确认",
+            None,
+            false,
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("setting a goal when none exists creates it");
+    };
+    let policy = goal.checkpoint_policy.expect("the policy is inferred");
+    assert!(policy.stage_boundary_pause);
+    assert_eq!(policy.source, "objective");
+}
+
+#[tokio::test]
+async fn a_created_goal_without_the_policy_words_has_no_policy() {
+    let service = service_with(FakeSessionMeta::new());
+    let SetOutcome::Created(goal) = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting a goal when none exists creates it");
+    };
+    assert!(goal.checkpoint_policy.is_none());
+}
+
+#[tokio::test]
+async fn an_empty_or_overlong_objective_is_rejected_and_nothing_is_written() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    assert!(matches!(
+        service
+            .set(&"s".into(), "  ", None, false)
+            .await
+            .unwrap_err(),
+        GoalError::Rejected(Rejection::EmptyObjective)
+    ));
+    let long = "a".repeat(4_001);
+    assert!(matches!(
+        service
+            .set(&"s".into(), &long, None, false)
+            .await
+            .unwrap_err(),
+        GoalError::Rejected(Rejection::ObjectiveTooLong)
+    ));
+    assert!(meta.value(PLUGIN, GOAL_KEY).is_none());
+}
+
+#[tokio::test]
+async fn setting_a_goal_after_a_completed_one_creates_a_new_one() {
+    let service = service_with_goal_of_status(GoalStatus::Complete);
+    let outcome = service
+        .set(&"s".into(), "下一个目标", None, false)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SetOutcome::Created(_)));
+    let goal = service.get(&"s".into()).await.unwrap().unwrap();
+    assert_eq!(goal.objective, "下一个目标");
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_ne!(goal.goal_id, "g1");
+    assert_eq!(goal.tokens_used, 0, "a new goal starts with fresh usage");
+}
+
+// ---------------------------------------------------------------------------
+// 替换与待替换记录
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn creating_a_goal_leaves_the_pending_key_untouched_when_no_record_exists() {
+    // 没有待替换记录时不做删除：删除会在转录里追加一条墓碑事件，这里没有必要。
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
+    assert!(!meta.was_deleted(PLUGIN, PENDING_KEY));
+}
+
+#[tokio::test]
+async fn creating_a_goal_removes_a_stale_pending_record() {
+    let meta = FakeSessionMeta::new();
+    let mut complete = sample_goal_with_status(GoalStatus::Complete);
+    complete.objective = "旧目标".into();
+    meta.insert(PLUGIN, GOAL_KEY, json_of(&complete));
+    meta.insert(
+        PLUGIN,
+        PENDING_KEY,
+        serde_json::json!({
+            "existingGoalId": "g1",
+            "objective": "新目标",
+            "tokenBudget": null,
+            "checkpointPolicy": null
+        }),
+    );
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "再下一个目标", None, false)
+        .await
+        .unwrap();
+    assert!(meta.was_deleted(PLUGIN, PENDING_KEY));
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
+}
+
+#[tokio::test]
+async fn a_replacement_request_stores_the_record_with_its_budget_and_policy() {
+    let mut goal = sample_goal();
+    goal.objective = "旧目标".into();
+    let meta = FakeSessionMeta::new().with_goal(&json_of(&goal));
+    let service = service_with(meta.clone());
+    service
+        .set(
+            &"s".into(),
+            "分三个阶段完成迁移，每个阶段结束后暂停等我确认",
+            Some(300),
+            false,
+        )
+        .await
+        .unwrap();
+    let stored = meta
+        .value(PLUGIN, PENDING_KEY)
+        .expect("the pending replacement is stored");
+    assert_eq!(stored["existingGoalId"], serde_json::json!("g1"));
+    assert_eq!(
+        stored["objective"],
+        serde_json::json!("分三个阶段完成迁移，每个阶段结束后暂停等我确认")
+    );
+    assert_eq!(stored["tokenBudget"], serde_json::json!(300));
+    assert_eq!(
+        stored["checkpointPolicy"],
+        serde_json::json!({ "stageBoundaryPause": true, "source": "objective" })
+    );
+}
+
+#[tokio::test]
+async fn a_second_replacement_request_replaces_the_stored_record() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "第一个新目标", None, false)
+        .await
+        .unwrap();
+    let outcome = service
+        .set(&"s".into(), "第二个新目标", None, false)
+        .await
+        .unwrap();
+    let SetOutcome::NeedsConfirmation { pending, .. } = outcome else {
+        panic!("a different objective on an unfinished goal needs confirmation");
+    };
+    assert_eq!(pending.objective, "第二个新目标");
+    assert_eq!(
+        meta.value(PLUGIN, PENDING_KEY).unwrap()["objective"],
+        serde_json::json!("第二个新目标")
+    );
+}
+
+#[tokio::test]
+async fn a_replaced_goal_is_a_fresh_record_in_active_state() {
+    let mut goal = sample_goal();
+    goal.tokens_used = 800;
+    goal.turns_evaluated = 4;
+    goal.time_used_seconds = 90;
+    goal.revision = 6;
+    let service = service_holding(goal);
+    service
+        .set(&"s".into(), "新目标", Some(50), false)
+        .await
+        .unwrap();
+    let SetOutcome::Replaced(replaced) = service
+        .set(&"s".into(), "新目标", Some(50), true)
+        .await
+        .unwrap()
+    else {
+        panic!("a confirmed request replaces the goal");
+    };
+    assert_eq!(replaced.objective, "新目标");
+    assert_eq!(replaced.token_budget, Some(50));
+    assert_eq!(replaced.status, GoalStatus::Active);
+    assert_ne!(replaced.goal_id, "g1");
+    assert_eq!(replaced.tokens_used, 0);
+    assert_eq!(replaced.turns_evaluated, 0);
+    assert_eq!(replaced.time_used_seconds, 0);
+    assert_eq!(replaced.revision, 1);
+}
+
+#[tokio::test]
+async fn a_replacement_can_be_confirmed_for_a_goal_in_any_unfinished_status() {
+    for status in [
+        GoalStatus::Active,
+        GoalStatus::Paused,
+        GoalStatus::BudgetLimited,
+    ] {
+        let service = service_with_goal_of_status(status);
+        service
+            .set(&"s".into(), "新目标", None, false)
+            .await
+            .unwrap();
+        let outcome = service
+            .set(&"s".into(), "新目标", None, true)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, SetOutcome::Replaced(_)),
+            "a {status:?} goal can be replaced"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_replacement_clears_the_stored_record() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    service
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_some());
+    service
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap();
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
+}
+
+#[tokio::test]
+async fn confirming_with_a_different_objective_is_a_mismatch() {
+    let service = service_with_goal("旧目标");
+    service
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    let error = service
+        .set(&"s".into(), "另一个新目标", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GoalError::PendingMismatch));
+    // 目标没有被替换。
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().objective,
+        "旧目标"
+    );
+}
+
+#[tokio::test]
+async fn confirming_with_a_different_budget_is_a_mismatch() {
+    for (requested, stored) in [(Some(200), Some(100)), (None, Some(100)), (Some(100), None)] {
+        let service = service_with_goal("旧目标");
+        service
+            .set(&"s".into(), "新目标", stored, false)
+            .await
+            .unwrap();
+        let error = service
+            .set(&"s".into(), "新目标", requested, true)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(error, GoalError::PendingMismatch),
+            "confirming with {requested:?} against a record of {stored:?} is a mismatch"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_confirmed_request_without_any_goal_is_an_error_and_writes_nothing() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    let error = service
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GoalError::NoPendingReplacement));
+    assert!(meta.value(PLUGIN, GOAL_KEY).is_none());
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
+}
+
+#[tokio::test]
+async fn a_replacement_whose_write_fails_leaves_the_old_goal_and_no_record() {
+    // 待替换记录只用于一次确认。写入新目标失败时，旧目标保持不变，记录已经用掉：
+    // 用户重新提交替换请求即可，不会留下一条指向旧目标的记录。
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "旧目标", None, false)
+        .await
+        .unwrap();
+    service
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    // 让写入新目标失败：写入之后被别人覆盖，业务接口按“被覆盖”报告。
+    meta.overwrite_on_next_write(serde_json::json!({"revision": 99}));
+    let error = service
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GoalError::Store(StoreError::Overwritten)));
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
+    assert!(meta.was_deleted(PLUGIN, PENDING_KEY));
+}
+
+#[tokio::test]
+async fn a_record_that_no_longer_points_at_the_current_goal_is_a_mismatch() {
+    // 待替换记录指向的是更早的那个目标：现在的目标不是它要替换的对象。
+    let meta = FakeSessionMeta::new();
+    let mut current = sample_goal();
+    current.goal_id = "g2".into();
+    current.objective = "用户另建的目标".into();
+    meta.insert(PLUGIN, GOAL_KEY, json_of(&current));
+    meta.insert(
+        PLUGIN,
+        PENDING_KEY,
+        serde_json::json!({
+            "existingGoalId": "g1",
+            "objective": "新目标",
+            "tokenBudget": null,
+            "checkpointPolicy": null
+        }),
+    );
+    let service = service_with(meta);
+    let error = service
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GoalError::PendingMismatch));
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().objective,
+        "用户另建的目标"
+    );
+}
+
+#[tokio::test]
+async fn a_stale_record_cannot_replace_a_completed_goal() {
+    // 待替换记录是目标完成之前留下的。已完成的目标没有可替换的内容，不能被它替换掉。
+    let meta = FakeSessionMeta::new();
+    let mut complete = sample_goal_with_status(GoalStatus::Complete);
+    complete.objective = "旧目标".into();
+    meta.insert(PLUGIN, GOAL_KEY, json_of(&complete));
+    meta.insert(
+        PLUGIN,
+        PENDING_KEY,
+        serde_json::json!({
+            "existingGoalId": "g1",
+            "objective": "新目标",
+            "tokenBudget": null,
+            "checkpointPolicy": null
+        }),
+    );
+    let service = service_with(meta);
+    let error = service
+        .set(&"s".into(), "新目标", None, true)
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        GoalError::Rejected(Rejection::AlreadyComplete)
+    ));
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().objective,
+        "旧目标"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 文本相同：更新现有目标
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn setting_the_same_objective_resets_the_counters_and_lifts_a_model_pause() {
+    let mut goal = sample_goal_with_status(GoalStatus::Paused);
+    goal.consecutive_completion_rejections = Some(2);
+    goal.consecutive_evaluation_failures = Some(1);
+    let service = service_holding(goal);
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting the same objective updates the goal");
+    };
+    assert_eq!(updated.goal_id, "g1", "the same objective keeps the goal");
+    assert_eq!(updated.consecutive_completion_rejections, Some(0));
+    assert_eq!(updated.consecutive_evaluation_failures, Some(0));
+    assert_eq!(updated.revision, 2, "updating is one write");
+}
+
+#[tokio::test]
+async fn setting_the_same_objective_reactivates_a_budget_limited_goal_only_if_the_budget_allows_it()
+{
+    let service = service_holding(budget_limited_goal());
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", Some(5_000), false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting the same objective updates the goal");
+    };
+    assert_eq!(updated.status, GoalStatus::Active);
+    assert_eq!(updated.token_budget, Some(5_000));
+
+    let service = service_holding(budget_limited_goal());
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", Some(500), false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting the same objective updates the goal");
+    };
+    assert_eq!(
+        updated.status,
+        GoalStatus::BudgetLimited,
+        "a goal that is still over its budget stays budget_limited"
+    );
+    assert_eq!(updated.token_budget, Some(500));
+}
+
+#[tokio::test]
+async fn setting_the_same_objective_resets_the_counters_on_an_active_goal() {
+    let mut goal = sample_goal();
+    goal.consecutive_completion_rejections = Some(2);
+    goal.consecutive_evaluation_failures = Some(3);
+    let service = service_holding(goal);
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting the same objective updates the goal");
+    };
+    assert_eq!(updated.status, GoalStatus::Active);
+    assert_eq!(updated.consecutive_completion_rejections, Some(0));
+    assert_eq!(updated.consecutive_evaluation_failures, Some(0));
+}
+
+#[tokio::test]
+async fn setting_the_same_objective_on_a_paused_goal_makes_it_active() {
+    let service = service_with_goal_of_status(GoalStatus::Paused);
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting the same objective updates the goal");
+    };
+    assert_eq!(updated.status, GoalStatus::Active);
+    assert_eq!(updated.revision, 2, "re-submitting the goal is one write");
+}
+
+#[tokio::test]
+async fn setting_the_same_objective_resets_the_counters_even_when_the_goal_stays_budget_limited() {
+    let mut goal = budget_limited_goal();
+    goal.consecutive_completion_rejections = Some(2);
+    goal.consecutive_evaluation_failures = Some(1);
+    let service = service_holding(goal);
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", Some(500), false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting the same objective updates the goal");
+    };
+    assert_eq!(updated.status, GoalStatus::BudgetLimited);
+    assert_eq!(updated.consecutive_completion_rejections, Some(0));
+    assert_eq!(updated.consecutive_evaluation_failures, Some(0));
+    assert_eq!(updated.revision, 2);
+}
+
+#[tokio::test]
+async fn changing_the_budget_does_not_reset_the_counters() {
+    // 修改预算不是重新提交目标：两个连续计数保持不变。
+    let mut goal = sample_goal();
+    goal.consecutive_completion_rejections = Some(2);
+    goal.consecutive_evaluation_failures = Some(1);
+    let service = service_holding(goal);
+    let updated = service
+        .set_budget(&"s".into(), Some(9_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(updated.consecutive_completion_rejections, Some(2));
+    assert_eq!(updated.consecutive_evaluation_failures, Some(1));
+}
+
+#[tokio::test]
+async fn updating_a_goal_keeps_its_usage() {
+    let mut goal = sample_goal();
+    goal.tokens_used = 420;
+    goal.turns_evaluated = 3;
+    let service = service_holding(goal);
+    let SetOutcome::Updated(updated) = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap()
+    else {
+        panic!("setting the same objective updates the goal");
+    };
+    assert_eq!(updated.tokens_used, 420);
+    assert_eq!(updated.turns_evaluated, 3);
+}
+
+#[tokio::test]
+async fn setting_the_same_objective_on_a_complete_goal_creates_a_new_goal() {
+    let service = service_with_goal_of_status(GoalStatus::Complete);
+    let outcome = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    assert!(matches!(outcome, SetOutcome::Created(_)));
+}
+
+// ---------------------------------------------------------------------------
+// 预算
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_budget_limited_goal_that_is_still_over_budget_is_not_resumed_by_a_lower_budget() {
+    let service = service_holding(budget_limited_goal());
+    let error = service
+        .set_budget(&"s".into(), Some(900))
+        .await
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        GoalError::Rejected(Rejection::BudgetNotRaised)
+    ));
+    // 目标没有被改动。
+    let goal = service.get(&"s".into()).await.unwrap().unwrap();
+    assert_eq!(goal.status, GoalStatus::BudgetLimited);
+    assert_eq!(goal.token_budget, Some(1_000));
+    assert_eq!(goal.revision, 1);
+}
+
+#[tokio::test]
+async fn clearing_the_budget_reactivates_a_budget_limited_goal() {
+    let service = service_holding(budget_limited_goal());
+    let goal = service
+        .set_budget(&"s".into(), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.token_budget, None);
+}
+
+#[tokio::test]
+async fn raising_the_budget_reactivates_a_goal_that_is_really_over_its_budget() {
+    let service = service_holding(budget_limited_goal());
+    let goal = service
+        .set_budget(&"s".into(), Some(5_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.token_budget, Some(5_000));
+}
+
+#[tokio::test]
+async fn changing_the_budget_of_a_goal_that_is_not_budget_limited_keeps_its_status() {
+    for status in [GoalStatus::Active, GoalStatus::Paused, GoalStatus::Complete] {
+        let service = service_with_goal_of_status(status);
+        let goal = service
+            .set_budget(&"s".into(), Some(9_000))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(goal.token_budget, Some(9_000));
+        assert_eq!(
+            goal.status, status,
+            "changing the budget keeps a {status:?} goal as it is"
+        );
+    }
+}
+
+#[tokio::test]
+async fn setting_the_budget_without_a_goal_is_an_error() {
+    let service = service_with(FakeSessionMeta::new());
+    assert!(matches!(
+        service.set_budget(&"s".into(), Some(5)).await.unwrap_err(),
+        GoalError::Rejected(Rejection::NoGoal)
+    ));
+}
+
+#[tokio::test]
+async fn setting_the_budget_to_its_current_value_still_writes_and_bumps_the_revision() {
+    let service = service_with_goal_of_status(GoalStatus::Active);
+    let goal = service
+        .set_budget(&"s".into(), Some(1_000))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(goal.revision, 2);
+}
+
+// ---------------------------------------------------------------------------
+// 暂停、恢复、清除、读取
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pausing_an_active_goal_pauses_it_and_persists_the_change() {
+    let service = service_with_goal_of_status(GoalStatus::Active);
+    let goal = service.pause(&"s".into()).await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    assert_eq!(goal.revision, 2);
+    assert_eq!(
+        service.get(&"s".into()).await.unwrap().unwrap().status,
+        GoalStatus::Paused
+    );
+}
+
+#[tokio::test]
+async fn pausing_a_goal_that_is_not_active_is_rejected_and_changes_nothing() {
+    for status in [
+        GoalStatus::Paused,
+        GoalStatus::BudgetLimited,
+        GoalStatus::Complete,
+    ] {
+        let service = service_with_goal_of_status(status);
+        let error = service.pause(&"s".into()).await.unwrap_err();
+        assert!(
+            matches!(error, GoalError::Rejected(Rejection::NotActive)),
+            "a {status:?} goal cannot be paused"
+        );
+        assert_eq!(
+            service.get(&"s".into()).await.unwrap().unwrap().status,
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn resuming_a_paused_goal_reactivates_it_and_clears_the_counters() {
+    let mut paused = sample_goal_with_status(GoalStatus::Paused);
+    paused.consecutive_completion_rejections = Some(3);
+    let service = service_holding(paused);
+    let goal = service.resume(&"s".into()).await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.consecutive_completion_rejections, Some(0));
+    assert_eq!(goal.revision, 2);
+}
+
+#[tokio::test]
+async fn resuming_a_goal_that_is_not_paused_is_rejected_and_changes_nothing() {
+    for status in [GoalStatus::Active, GoalStatus::Complete] {
+        let service = service_with_goal_of_status(status);
+        let error = service.resume(&"s".into()).await.unwrap_err();
+        assert!(
+            matches!(error, GoalError::Rejected(Rejection::NotPaused)),
+            "a {status:?} goal cannot be resumed"
+        );
+        assert_eq!(
+            service.get(&"s".into()).await.unwrap().unwrap().status,
+            status
+        );
+    }
+}
+
+#[tokio::test]
+async fn resuming_a_budget_limited_goal_that_is_still_over_budget_is_rejected() {
+    let service = service_holding(budget_limited_goal());
+    assert!(matches!(
+        service.resume(&"s".into()).await.unwrap_err(),
+        GoalError::Rejected(Rejection::BudgetNotRaised)
+    ));
+}
+
+#[tokio::test]
+async fn resuming_a_budget_limited_goal_whose_budget_was_raised_elsewhere_reactivates_it() {
+    let mut goal = budget_limited_goal();
+    goal.token_budget = Some(5_000);
+    let service = service_holding(goal);
+    let goal = service.resume(&"s".into()).await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+}
+
+#[tokio::test]
+async fn actions_that_need_a_goal_are_rejected_when_there_is_none() {
+    let service = service_with(FakeSessionMeta::new());
+    for error in [
+        service.pause(&"s".into()).await.unwrap_err(),
+        service.resume(&"s".into()).await.unwrap_err(),
+        service.clear(&"s".into()).await.unwrap_err(),
+        service.set_budget(&"s".into(), Some(5)).await.unwrap_err(),
+    ] {
+        assert!(matches!(error, GoalError::Rejected(Rejection::NoGoal)));
+    }
+    assert!(service.get(&"s".into()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn clearing_removes_the_goal_and_the_pending_replacement() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    service
+        .set(&"s".into(), "新目标", None, false)
+        .await
+        .unwrap();
+    service.clear(&"s".into()).await.unwrap();
+    assert!(service.get(&"s".into()).await.unwrap().is_none());
+    assert!(meta.value(PLUGIN, GOAL_KEY).is_none());
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
+}
+
+#[tokio::test]
+async fn clearing_works_for_every_status() {
+    for status in [
+        GoalStatus::Active,
+        GoalStatus::Paused,
+        GoalStatus::BudgetLimited,
+        GoalStatus::Complete,
+    ] {
+        let service = service_with_goal_of_status(status);
+        service.clear(&"s".into()).await.unwrap();
+        assert!(
+            service.get(&"s".into()).await.unwrap().is_none(),
+            "a {status:?} goal can be cleared"
+        );
+    }
+}
+
+#[tokio::test]
+async fn getting_the_goal_of_another_session_returns_none() {
+    let service = service_with_goal("目标");
+    assert!(service.get(&"t".into()).await.unwrap().is_none());
+}
+
+// ---------------------------------------------------------------------------
+// 写入失败
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_rejected_write_is_reported_as_a_store_error() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    meta.refuse_writes();
+    let error = service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap_err();
+    assert!(matches!(error, GoalError::Store(StoreError::Rejected)));
+    assert!(meta.value(PLUGIN, GOAL_KEY).is_none());
+}
+
+#[tokio::test]
+async fn a_write_to_a_closed_session_is_reported_as_not_active() {
+    // 关闭的是业务接口实际使用的那一份假元数据。
+    let meta = FakeSessionMeta::new().with_goal(&json_of(&sample_goal()));
+    let service = service_with(meta.clone());
+    meta.close();
+    for error in [
+        service.pause(&"s".into()).await.unwrap_err(),
+        service.clear(&"s".into()).await.unwrap_err(),
+    ] {
+        assert!(matches!(error, GoalError::Store(StoreError::NotActive)));
+    }
+}
+
+#[tokio::test]
+async fn an_overwritten_write_is_reported_as_overwritten() {
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service
+        .set(&"s".into(), "迁移到 Y", None, false)
+        .await
+        .unwrap();
+    meta.overwrite_on_next_write(serde_json::json!({"revision": 99}));
+    let error = service.pause(&"s".into()).await.unwrap_err();
+    assert!(matches!(error, GoalError::Store(StoreError::Overwritten)));
+}
+
+#[tokio::test]
+async fn a_goal_that_does_not_parse_is_reported_as_unreadable() {
+    let meta = FakeSessionMeta::new().with_goal(&serde_json::json!({"objective": "缺了其余字段"}));
+    let service = service_with(meta);
+    assert!(matches!(
+        service.get(&"s".into()).await.unwrap_err(),
+        GoalError::Store(StoreError::Unreadable)
+    ));
+    assert!(matches!(
+        service.pause(&"s".into()).await.unwrap_err(),
+        GoalError::Store(StoreError::Unreadable)
+    ));
+}
