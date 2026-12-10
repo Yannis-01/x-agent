@@ -908,17 +908,58 @@ async fn resuming_a_budget_limited_goal_whose_budget_was_raised_elsewhere_reacti
 }
 
 #[tokio::test]
-async fn actions_that_need_a_goal_are_rejected_when_there_is_none() {
+async fn pause_resume_and_set_budget_are_rejected_when_there_is_no_goal() {
     let service = service_with(FakeSessionMeta::new());
     for error in [
         service.pause(&"s".into()).await.unwrap_err(),
         service.resume(&"s".into()).await.unwrap_err(),
-        service.clear(&"s".into()).await.unwrap_err(),
         service.set_budget(&"s".into(), Some(5)).await.unwrap_err(),
     ] {
         assert!(matches!(error, GoalError::Rejected(Rejection::NoGoal)));
     }
     assert!(service.get(&"s".into()).await.unwrap().is_none());
+}
+
+#[tokio::test]
+async fn clearing_a_session_without_a_goal_succeeds_and_writes_nothing() {
+    // 清除是幂等的：没有目标时同样成功，不改动任何内容。
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    service.clear(&"s".into()).await.unwrap();
+    assert!(service.get(&"s".into()).await.unwrap().is_none());
+    assert!(!meta.was_deleted(PLUGIN, GOAL_KEY));
+    assert!(!meta.was_deleted(PLUGIN, PENDING_KEY));
+}
+
+#[tokio::test]
+async fn clearing_a_session_that_only_has_a_pending_replacement_removes_it() {
+    // 目标已经不在了，它留下的待替换记录没有可以替换的对象：清除时一并删除。
+    let meta = FakeSessionMeta::new();
+    meta.insert(
+        PLUGIN,
+        PENDING_KEY,
+        serde_json::json!({
+            "existingGoalId": "g1",
+            "objective": "新目标",
+            "tokenBudget": null,
+            "checkpointPolicy": null
+        }),
+    );
+    let service = service_with(meta.clone());
+    service.clear(&"s".into()).await.unwrap();
+    assert!(meta.value(PLUGIN, GOAL_KEY).is_none());
+    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
+    assert!(meta.was_deleted(PLUGIN, GOAL_KEY));
+    assert!(meta.was_deleted(PLUGIN, PENDING_KEY));
+}
+
+#[tokio::test]
+async fn clearing_a_session_without_a_goal_succeeds_when_the_session_is_closed() {
+    // 没有目标时清除不写入，所以会话已关闭也不影响它。
+    let meta = FakeSessionMeta::new();
+    let service = service_with(meta.clone());
+    meta.close();
+    service.clear(&"s".into()).await.unwrap();
 }
 
 #[tokio::test]
@@ -981,7 +1022,7 @@ async fn a_rejected_write_is_reported_as_a_store_error() {
 
 #[tokio::test]
 async fn a_write_to_a_closed_session_is_reported_as_not_active() {
-    // 关闭的是业务接口实际使用的那一份假元数据。
+    // 关闭的是业务接口实际使用的那一份假元数据。会话里有一个目标，所以清除需要真的删除。
     let meta = FakeSessionMeta::new().with_goal(&json_of(&sample_goal()));
     let service = service_with(meta.clone());
     meta.close();
@@ -991,6 +1032,8 @@ async fn a_write_to_a_closed_session_is_reported_as_not_active() {
     ] {
         assert!(matches!(error, GoalError::Store(StoreError::NotActive)));
     }
+    // 删除没有被接受，目标还在。
+    assert!(meta.value(PLUGIN, GOAL_KEY).is_some());
 }
 
 #[tokio::test]

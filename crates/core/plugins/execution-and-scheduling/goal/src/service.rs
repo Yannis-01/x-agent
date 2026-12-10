@@ -171,13 +171,15 @@ impl GoalService {
         self.change_status(session, GoalAction::Resume).await
     }
 
-    /// 删除目标与待替换记录。没有目标时返回 [`Rejection::NoGoal`]。
+    /// 删除目标与待替换记录。
+    ///
+    /// 会话里没有目标也没有待替换记录时同样成功，并且不写入任何内容（设计 9.3.1 节：`clear` 在
+    /// 没有目标时返回空）。有待替换记录而没有目标时，记录一并删除：它要替换的目标已经不在了。
     pub async fn clear(&self, session: &SessionId) -> Result<(), GoalError> {
-        let current = self.store.load(session).await?;
-        match transition(current.as_ref(), GoalAction::Clear) {
-            // 清除的结果只会是“目标被删除”。
-            GoalTransition::Applied(_) => {}
-            GoalTransition::Rejected(reason) => return Err(GoalError::Rejected(reason)),
+        let goal = self.store.load(session).await?;
+        let pending = self.store.load_pending(session).await?;
+        if goal.is_none() && pending.is_none() {
+            return Ok(());
         }
         self.store.clear(session).await?;
         Ok(())
