@@ -745,7 +745,7 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id,
-                    cwd: cwd.clone(),
+                    workspace: context_management_contracts::session::session::SessionDirectory { id: None, cwd: Some(cwd.clone()) },
                     original_cwd: cwd.clone(),
                     session_project_dir: cwd,
                     parent_session_id,
@@ -771,7 +771,7 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id: session_id.clone(),
-                    cwd: std::path::PathBuf::new(),
+                    workspace: context_management_contracts::session::session::SessionDirectory { id: None, cwd: Some(std::path::PathBuf::new()) },
                     original_cwd: std::path::PathBuf::new(),
                     session_project_dir: std::path::PathBuf::new(),
                     parent_session_id: None,

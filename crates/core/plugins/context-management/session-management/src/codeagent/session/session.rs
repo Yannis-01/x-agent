@@ -36,7 +36,7 @@ use super::config::SessionConfig;
 use super::events::SessionEventSink;
 use super::ids;
 use super::message_api::is_locked;
-use super::registry::{Registry, SessionEntry};
+use super::registry::{Registry, SessionEntry, current_cwd};
 use super::search::SearchRanker;
 
 /// 日志 target。
@@ -373,7 +373,7 @@ impl SessionApi for Session {
     }
 
     fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
-        self.with_entry(session_id, |entry| entry.context.cwd.clone())
+        self.with_entry(session_id, |entry| current_cwd(&entry.context).to_path_buf())
     }
 
     fn change_cwd(

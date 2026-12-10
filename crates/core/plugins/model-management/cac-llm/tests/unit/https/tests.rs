@@ -6,7 +6,7 @@ use http::{HeaderMap, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use model_access_contracts::inference::{
-    BlockHeader, Chunk, DecodeContext, FrameStream, ProtocolProfile,
+    BlockHeader, Chunk, ContentBlockType, DecodeContext, FrameStream, ProtocolProfile,
 };
 use model_inference_support::{
     normalize_http_failure,
@@ -1233,7 +1233,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
         .collect::<Vec<_>>()
         .await;
         assert!(matches!(timed_out.as_slice(), [
-            Ok(Chunk::BlockStart(_)),
+            Ok(Chunk::Start(_)),
             Ok(Chunk::Finish(Err(failure))),
         ] if failure.to_public_error().code == "timeout"));
         let elapsed = started.elapsed();
@@ -1584,14 +1584,29 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     });
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
-    assert!(matches!(stream.next().await.unwrap(), Chunk::BlockStart(_)));
+    assert!(matches!(stream.next().await.unwrap(), Chunk::Start(_)));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Reasoning }
+    ));
     assert!(matches!(
         stream.next().await.unwrap(),
         Chunk::ReasoningDelta { block_index: 0, .. }
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
+        Chunk::BlockStart { block_index: 1, r#type: ContentBlockType::Text }
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
         Chunk::TextDelta { block_index: 1, text } if text == "working"
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::BlockStart {
+            block_index: 2,
+            r#type: ContentBlockType::ToolUse { id: Some(id), name: Some(name) },
+        } if id == "call-1" && name == "echo"
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
@@ -1658,7 +1673,8 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { r#type: ContentBlockType::ToolUse { .. }, .. },
         Chunk::ToolCallDelta { delta, .. },
         Chunk::BlockCompleted { block: ContentBlock::ToolUse { name, input, .. }, .. },
         Chunk::Usage(_),
@@ -1671,8 +1687,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Reasoning },
         Chunk::ReasoningDelta { block_index: 0, .. },
+        Chunk::BlockStart { block_index: 1, r#type: ContentBlockType::Text },
         Chunk::TextDelta { block_index: 1, text },
         Chunk::BlockCompleted { .. },
         Chunk::BlockCompleted { .. },
@@ -1700,7 +1718,8 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         .unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { r#type: ContentBlockType::Text, .. },
         Chunk::TextDelta { text, .. },
         Chunk::BlockCompleted { block: ContentBlock::Text { .. }, .. },
         Chunk::Usage(usage),

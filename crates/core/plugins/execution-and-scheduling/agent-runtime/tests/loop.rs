@@ -365,6 +365,7 @@ fn retry_every_error(plugin_ctx: &PluginRunContext) {
                     is_continue: true,
                     source: "test".into(),
                     reason: "retry".into(),
+                    input: None,
                 })
             })
         }))
@@ -383,6 +384,7 @@ fn retry_first_error(plugin_ctx: &PluginRunContext) {
                             is_continue: true,
                             source: "test".into(),
                             reason: "retry".into(),
+                            input: None,
                         })
                     } else {
                         next.run(input).await

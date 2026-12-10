@@ -126,7 +126,7 @@ impl FakeSession {
         SessionHandle {
             context: SessionContext {
                 session_id: session_id.clone(),
-                cwd: state.cwd.clone(),
+                workspace: context_management_contracts::session::session::SessionDirectory { id: None, cwd: Some(state.cwd.clone()) },
                 original_cwd: state.cwd.clone(),
                 session_project_dir: state.cwd.clone(),
                 parent_session_id: None,

@@ -226,7 +226,7 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
         handle.context.session_id.as_str(),
         "00000000-0000-4000-8000-0000000000aa"
     );
-    assert_eq!(handle.context.cwd, std::env::current_dir().unwrap());
+    assert_eq!(handle.context.workspace.cwd, Some(std::env::current_dir().unwrap()));
     assert!(handle.generation > 0);
     assert_eq!(
         h.backend.created(),
@@ -238,8 +238,8 @@ async fn create_session_registers_synchronously_and_writes_the_init_entry() {
     assert_eq!(init["message"]["subtype"], "init");
     assert_eq!(init["message"]["permissionMode"], "default");
     assert_eq!(
-        h.session.get_cwd(&handle.context.session_id).unwrap(),
-        handle.context.cwd
+        Some(h.session.get_cwd(&handle.context.session_id).unwrap()),
+        handle.context.workspace.cwd
     );
     assert!(matches!(
         h.sink.events.lock().unwrap().as_slice(),
@@ -262,7 +262,7 @@ async fn create_session_uses_supplied_identity_cwd_and_parent() {
     };
     let handle = h.session.create_session(params).await.unwrap();
     assert_eq!(handle.context.session_id.as_str(), "abc");
-    assert_eq!(handle.context.cwd, work);
+    assert_eq!(handle.context.workspace.cwd.as_deref(), Some(work.as_path()));
     assert_eq!(handle.context.original_cwd, work);
     assert_eq!(
         handle
@@ -425,7 +425,7 @@ async fn open_session_restores_messages_cwd_and_emits_events() {
     assert_eq!(view.revision.revision_id, "2");
     let ids: Vec<_> = view.messages.iter().map(|m| m.id.0.clone()).collect();
     assert_eq!(ids, ["msg-1", "msg-2"]);
-    assert_eq!(handle.context.cwd, Path::new("/proj"));
+    assert_eq!(handle.context.workspace.cwd.as_deref(), Some(Path::new("/proj")));
     assert_eq!(
         handle
             .context
@@ -457,7 +457,7 @@ async fn open_session_projects_foreign_entries_without_envelope() {
         ],
     );
     let handle = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(handle.context.cwd, Path::new("/old"));
+    assert_eq!(handle.context.workspace.cwd.as_deref(), Some(Path::new("/old")));
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(
         view.messages
@@ -680,7 +680,7 @@ async fn open_session_applies_the_cwd_override_and_keeps_the_recorded_project() 
         .await
         .unwrap();
     // 覆写只改变本次的工作目录；原目录与项目目录仍取转录记录的目录。
-    assert_eq!(handle.context.cwd, Path::new("/override"));
+    assert_eq!(handle.context.workspace.cwd.as_deref(), Some(Path::new("/override")));
     assert_eq!(handle.context.original_cwd, Path::new("/proj"));
     assert_eq!(
         handle.context.session_project_dir,
@@ -1321,7 +1321,7 @@ async fn first_message_edits_keep_the_init_entry_reachable_across_reopen() {
         Err(SessionError::NotFound)
     ));
     let handle = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(handle.context.cwd, work);
+    assert_eq!(handle.context.workspace.cwd.as_deref(), Some(work.as_path()));
     assert_eq!(handle.context.original_cwd, work);
     assert_eq!(
         handle
@@ -1659,7 +1659,7 @@ async fn change_cwd_keeps_the_original_directory_and_the_project() {
     // 只改工作目录：原目录与项目目录不变，之后的消息条目以新目录落盘。
     let reopened = h.session.open_session(&sid, None).await.unwrap();
     assert_eq!(reopened.generation, created.generation);
-    assert_eq!(reopened.context.cwd, Path::new("/new"));
+    assert_eq!(reopened.context.workspace.cwd.as_deref(), Some(Path::new("/new")));
     assert_eq!(reopened.context.original_cwd, created.context.original_cwd);
     assert_eq!(
         reopened.context.session_project_dir,
@@ -1825,7 +1825,7 @@ async fn open_session_after_close_restores_the_edited_view() {
 
     // 重新打开：重放 op 得到编辑后的视图，d 的 uuid 与关闭前一致。
     let handle = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(handle.context.cwd, std::env::current_dir().unwrap());
+    assert_eq!(handle.context.workspace.cwd, Some(std::env::current_dir().unwrap()));
     let view = h.session.get_session_messages(&sid, None).unwrap();
     assert_eq!(ids_of(&view), ["a", "x", "d"]);
     assert_eq!(view.messages[2].uuid, d_uuid);
@@ -1879,7 +1879,7 @@ async fn reset_messages_clears_the_view_and_keeps_identity() {
     );
     h.session.close_session(&sid).await.unwrap();
     let reopened = h.session.open_session(&sid, None).await.unwrap();
-    assert_eq!(reopened.context.cwd, created.context.cwd);
+    assert_eq!(reopened.context.workspace.cwd, created.context.workspace.cwd);
     assert_eq!(reopened.context.original_cwd, created.context.original_cwd);
     assert!(
         h.session

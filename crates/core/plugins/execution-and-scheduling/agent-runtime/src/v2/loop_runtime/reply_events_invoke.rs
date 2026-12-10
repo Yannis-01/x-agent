@@ -118,7 +118,7 @@ impl<'a> ReplyEventEmitter<'a> {
     /// 处理一个流分片并发布对应的事件；不产生事件的分片在这里被忽略。
     pub(super) fn on_chunk(&mut self, chunk: &Chunk) {
         match chunk {
-            Chunk::BlockStart(header) => self.begin_response(header),
+            Chunk::Start(header) => self.begin_response(header),
             Chunk::TextDelta { block_index, text } => {
                 let (started_at_ms, just_started) = self.begin_block(*block_index);
                 if just_started {

@@ -38,7 +38,7 @@ fn text_answer_model() -> impl LlmRuntimeApi {
         };
         Ok(prepared(move |_| {
             let chunks = vec![
-                Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+                Chunk::Start(model_access_contracts::inference::BlockHeader {
                     attempt_id: 1,
                     message_id: Some("3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b".into()),
                     model_request_id: None,
@@ -484,7 +484,7 @@ async fn failed_model_stream_publishes_a_failed_reply_completion() {
     let model = TestModel(|_| {
         Ok(prepared(move |_| {
             let chunks = vec![
-                Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+                Chunk::Start(model_access_contracts::inference::BlockHeader {
                     attempt_id: 1,
                     message_id: Some("3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b".into()),
                     model_request_id: None,

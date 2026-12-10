@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use context_management_contracts::context::context_token_meter::PermissionMode;
@@ -41,6 +41,11 @@ pub(crate) struct SessionEntry {
     pub disposed: bool,
     /// 串行化该会话消息写入的异步锁。
     pub write_lock: Arc<Mutex<()>>,
+}
+
+/// 当前工作目录。Core 创建和恢复会话时都会提供工作目录。
+pub(super) fn current_cwd(context: &SessionContext) -> &Path {
+    context.workspace.cwd.as_deref().unwrap_or(&context.original_cwd)
 }
 
 /// 已登记会话的集合：会话 ID → 条目。
@@ -85,7 +90,7 @@ impl Registry {
         self.sessions
             .values()
             .filter(|entry| !entry.disposed)
-            .map(|entry| entry.context.cwd.clone())
+            .map(|entry| current_cwd(&entry.context).to_path_buf())
             .collect()
     }
 }

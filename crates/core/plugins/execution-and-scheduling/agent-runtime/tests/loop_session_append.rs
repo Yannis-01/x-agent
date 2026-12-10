@@ -30,7 +30,7 @@ const MODEL_MESSAGE_ID: &str = "3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b";
 
 /// 模型流的响应开始标记：带模型调用分配的消息标识，`attempt` 是这次尝试的标识。
 fn start(message_id: &str, attempt: u32) -> Chunk {
-    Chunk::BlockStart(model_access_contracts::inference::BlockHeader {
+    Chunk::Start(model_access_contracts::inference::BlockHeader {
         attempt_id: attempt,
         message_id: Some(message_id.into()),
         model_request_id: None,

@@ -28,6 +28,7 @@ use serde_json::Value;
 
 use super::codec::{InitInfo, Projected, is_placeholder_title, project};
 use super::ids::APP_VERSION;
+use super::registry::current_cwd;
 use super::session::{Session, map_session_error};
 use crate::codeagent::session_export::{
     ExportError, ExportRequest, ExportRevision, SessionExport, subagents_enabled,
@@ -417,7 +418,7 @@ impl Session {
     /// 已登记会话的身份；未登记为 `None`。
     fn registered(&self, session_id: &SessionId) -> Result<Option<Registered>, SessionError> {
         match self.with_entry(session_id, |entry| Registered {
-            cwd: entry.context.cwd.clone(),
+            cwd: current_cwd(&entry.context).to_path_buf(),
             original_cwd: entry.context.original_cwd.clone(),
             parent_id: entry.context.parent_session_id.clone(),
             created_at_ms: entry.created_at_ms,
