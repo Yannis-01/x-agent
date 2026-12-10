@@ -282,6 +282,8 @@ pub enum Rejection {
     ObjectiveTooLong,
     /// 模型请求暂停时没有给出理由。
     MissingPauseReason,
+    /// 读到的目标已经不是调用方据以计算的那个版本：期间被别的写入方改过，本次变更没有生效。
+    Stale,
 }
 
 /// 计算一次状态迁移。

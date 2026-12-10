@@ -6,13 +6,17 @@
 //! - [`state`]：目标的状态迁移，一个纯函数。
 //! - [`clock`]：取“现在”的途径。
 //! - [`store`]：目标与待替换记录在会话元数据里的读写。
+//! - [`accounting`]：从用量取 token 数，判断累计用量与预算的关系。
 //! - [`wire`]：目标的对外格式，以及从目标文本推断检查点策略。
-//! - [`service`]：业务接口，负责校验、状态迁移和写入。
+//! - [`service`]：业务接口，负责校验、状态迁移、用量核算和写入。
 //! - [`prompt`]：续推消息的正文，以及把目标文本当作不可信数据包装。
+//! - [`continuation`]：一次 Run 结束后是否续推的判断，以及接在 Runtime 事件上的两个监听器。
 //! - [`evidence`]：把这次 Run 的会话消息渲染成评估器阅读的证据。
 //! - [`format`]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 
+pub mod accounting;
 pub mod clock;
+pub mod continuation;
 pub mod evidence;
 pub mod format;
 pub mod prompt;

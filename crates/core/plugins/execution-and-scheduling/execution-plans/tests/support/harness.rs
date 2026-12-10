@@ -1,0 +1,304 @@
+//! goal 监听器的测试基座：把两个监听器挂到一个真实的 Cordis 运行时上，测试因此经过真正的
+//! 事件分发。
+//!
+//! 基座按插件装配的同样顺序搭建：发布一份会话元数据服务替身，构造业务接口（时钟换成可以
+//! 推进的假时钟），登记两个监听器。被测插件自己的装配由 `tests/plugin.rs` 覆盖。
+//!
+//! 用法：`Harness::new().with_goal(goal).activated().await`。`new` 起一个建造者，各个 `with_*`
+//! 设定初始状态，最后的 `.await` 完成装配。
+
+use std::convert::Infallible;
+use std::future::{Future, IntoFuture};
+use std::io;
+use std::pin::Pin;
+use std::sync::{Arc, OnceLock};
+
+use agent_runtime_contracts::execution_and_scheduling::{AgentContext, LoopPayload, UsageSummary};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LoopLifecycleWaterfall, RunContinuation, RunContinuationInput, RunContinuationWaterfall,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopLifecycleHook, LoopLifecycleStage,
+};
+use codeagent_plugin_execution_plans::goal::continuation::{
+    GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
+};
+use codeagent_plugin_execution_plans::goal::service::GoalService;
+use codeagent_plugin_execution_plans::goal::state::Goal;
+use context_management_contracts::session::service::SessionMetaService;
+use cordis_plugin_sdk::{InjectSpec, Listener, Plugin, PluginRunContext, Runtime, Service};
+
+use super::{FakeClock, FakeSessionMeta, meta_service};
+
+/// 发布一份会话元数据服务的插件，写法照 `agent-coordination/tests/support/cordis.rs` 的 `Provides`。
+pub struct ProvidesSessionMeta(pub Arc<SessionMetaService>);
+
+impl Plugin for ProvidesSessionMeta {
+    type Config = ();
+    type Input = ();
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        SessionMetaService::NAME
+    }
+
+    fn prepare(&self, (): ()) -> Result<(), Infallible> {
+        Ok(())
+    }
+
+    fn inject(&self, _input: &()) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, context: PluginRunContext, _input: &()) -> Result<(), io::Error> {
+        context
+            .provide(Arc::clone(&self.0))
+            .map(|_| ())
+            .map_err(|_| io::Error::other("the fake session metadata could not be published"))
+    }
+}
+
+/// 捕获一个声明了会话元数据服务的插件代次运行上下文，写法照 `agent-runtime/tests/support`。
+///
+/// 它声明了会话元数据服务，所以只有在该服务发布之后才能激活。
+pub async fn capture_context(host: &Runtime) -> PluginRunContext {
+    let captured = Arc::new(OnceLock::new());
+    let cell = Arc::clone(&captured);
+    host.context()
+        .inject(
+            "goal-test-harness",
+            InjectSpec::none().require::<SessionMetaService>(),
+            move |context: PluginRunContext| {
+                let cell = Arc::clone(&cell);
+                async move {
+                    let _ = cell.set(context);
+                    Ok::<(), io::Error>(())
+                }
+            },
+        )
+        .await
+        .expect("the harness context must activate");
+    captured.get().expect("context captured").clone()
+}
+
+/// 测试基座。
+pub struct Harness {
+    /// 宿主必须在测试期间保持存活，否则运行上下文会提前关闭。
+    _host: Runtime,
+    /// 基座发布事件所用的上下文，与两个监听器属于同一个事件命名空间。
+    context: PluginRunContext,
+    clock: FakeClock,
+    /// 被测插件的业务接口。
+    service: Arc<GoalService>,
+}
+
+/// 基座的建造者：设定初始状态，`.await` 完成装配。
+pub struct HarnessBuilder {
+    meta: FakeSessionMeta,
+    goal: Option<Goal>,
+    activated: bool,
+}
+
+impl Harness {
+    /// 一个空的基座：没有目标，时钟从 0 开始。
+    ///
+    /// 返回的是建造者，而不是 `Harness`：各个 `with_*` 设定初始状态，最后的 `.await` 完成装配，
+    /// 所以测试写成 `Harness::new().with_goal(goal).await`。
+    #[allow(clippy::new_ret_no_self)]
+    pub fn new() -> HarnessBuilder {
+        HarnessBuilder {
+            meta: FakeSessionMeta::new(),
+            goal: None,
+            activated: false,
+        }
+    }
+
+    /// 把会话 `s` 标记为“本进程已激活过这个目标”（调用 `GoalService::mark_activated`）。
+    pub fn activate(&self) {
+        self.service.mark_activated(&"s".into());
+    }
+
+    /// 发布一次续推询问，返回监听器交给 Runtime 的决定。
+    pub async fn inquire(&self, input: RunContinuationInput) -> RunContinuation {
+        publish_continuation(&self.context, input).await
+    }
+
+    /// 发布一次 `AfterTurnEnd` 的生命周期事件，返回事件结束后载荷里的通知正文。
+    pub async fn after_turn_end(&self, turn_usage: UsageSummary) -> Option<String> {
+        publish_after_turn_end(&self.context, turn_usage).await
+    }
+
+    /// 发布一次 `AfterTurnEnd` 的生命周期事件，返回事件结束后交给发布方的整个载荷。
+    pub async fn publish_after_turn_end(&self, turn_usage: UsageSummary) -> LoopPayload {
+        publish_lifecycle(&self.context, turn_usage).await
+    }
+
+    /// 基座发布事件所用的上下文。测试用它登记自己的监听器。
+    pub fn context(&self) -> &PluginRunContext {
+        &self.context
+    }
+
+    /// 先把假时钟推进 `seconds` 秒，再发布一次 `AfterTurnEnd` 事件。
+    pub async fn after_turn_end_for(
+        &self,
+        turn_usage: UsageSummary,
+        seconds: u64,
+    ) -> Option<String> {
+        self.advance_clock(seconds);
+        self.after_turn_end(turn_usage).await
+    }
+
+    /// 把假时钟推进 `seconds` 秒，不发布任何事件。
+    pub fn advance_clock(&self, seconds: u64) {
+        self.clock.advance(seconds);
+    }
+
+    /// 当前目标；没有目标时是 `None`。
+    pub async fn goal(&self) -> Option<Goal> {
+        self.service
+            .get(&"s".into())
+            .await
+            .expect("the goal is readable")
+    }
+
+    /// 被测插件的业务接口。
+    pub fn service(&self) -> Arc<GoalService> {
+        Arc::clone(&self.service)
+    }
+}
+
+impl HarnessBuilder {
+    /// 在元数据里预置一个目标。
+    pub fn with_goal(mut self, goal: Goal) -> Self {
+        self.goal = Some(goal);
+        self
+    }
+
+    /// 使用给定的元数据替身（需要观察它的写入次数时使用）。
+    pub fn with_meta(mut self, meta: FakeSessionMeta) -> Self {
+        self.meta = meta;
+        self
+    }
+
+    /// 把会话 `s` 标记为“本进程已激活过这个目标”。
+    pub fn activated(mut self) -> Self {
+        self.activated = true;
+        self
+    }
+}
+
+/// 一次 `AfterTurnEnd` 的生命周期事件：累计用量与这一轮的用量相同（这是第一轮）。
+///
+/// `LoopPayload` 的默认实现里 `agent_context` 是一个空指针，不能解引用；这里给它一个真实的
+/// 上下文，与 Runtime 发布事件时的做法一致。
+pub fn after_turn_end(turn_usage: UsageSummary) -> LoopLifecycleHook {
+    LoopLifecycleHook {
+        session_id: "s".into(),
+        run_id: "run-1".into(),
+        turn_id: Some("turn-1".into()),
+        stage: LoopLifecycleStage::AfterTurnEnd,
+        payload: LoopPayload {
+            agent_context: Arc::new(AgentContext::default()),
+            ..Default::default()
+        },
+        run_usage: turn_usage.clone(),
+        turn_usage: Some(turn_usage),
+    }
+}
+
+/// 在给定的上下文上发布一次续推询问，返回监听器交给 Runtime 的决定。
+///
+/// 与 Runtime 的做法相同：没有监听器给出决定时按不续推处理。
+pub async fn publish_continuation(
+    context: &PluginRunContext,
+    input: RunContinuationInput,
+) -> RunContinuation {
+    context
+        .waterfall::<RunContinuationWaterfall, _, _>(input, |_| async { Ok(RunContinuation::Stop) })
+        .await
+        .expect("the continuation inquiry is dispatched")
+}
+
+/// 在给定的上下文上发布一次 `AfterTurnEnd` 的生命周期事件，返回事件结束后载荷里的通知正文。
+pub async fn publish_after_turn_end(
+    context: &PluginRunContext,
+    turn_usage: UsageSummary,
+) -> Option<String> {
+    publish_lifecycle(context, turn_usage)
+        .await
+        .extras
+        .get(codeagent_plugin_execution_plans::goal::continuation::LOOP_NOTICE_EXTRAS_KEY)
+        .cloned()
+}
+
+/// 在给定的上下文上发布一次 `AfterTurnEnd` 的生命周期事件，返回事件结束后的载荷。
+pub async fn publish_lifecycle(
+    context: &PluginRunContext,
+    turn_usage: UsageSummary,
+) -> LoopPayload {
+    context
+        .waterfall::<LoopLifecycleWaterfall, _, _>(after_turn_end(turn_usage), |hook| async move {
+            Ok(hook.payload)
+        })
+        .await
+        .expect("the lifecycle event is dispatched")
+}
+
+impl IntoFuture for HarnessBuilder {
+    type Output = Harness;
+    type IntoFuture = Pin<Box<dyn Future<Output = Harness> + Send>>;
+
+    fn into_future(self) -> Self::IntoFuture {
+        Box::pin(async move {
+            let HarnessBuilder {
+                meta,
+                goal,
+                activated,
+            } = self;
+            if let Some(goal) = goal {
+                meta.insert(
+                    "goal",
+                    "thread_goal",
+                    serde_json::to_value(&goal).expect("a goal serializes"),
+                );
+            }
+            let host = Runtime::new(tokio::runtime::Handle::current());
+            host.context()
+                .plugin(ProvidesSessionMeta(meta_service(meta)), ())
+                .await
+                .expect("the fake session metadata is published");
+            let context = capture_context(&host).await;
+            let clock = FakeClock::new();
+            let service = Arc::new(
+                GoalService::new(
+                    context
+                        .service_snapshot::<SessionMetaService>()
+                        .expect("the session metadata service is declared"),
+                )
+                .with_clock(Arc::new(clock.clone())),
+            );
+            // 与插件的装配使用同一组登记函数：这里登记的监听器和生产环境里的是同一份代码。
+            mount_turn_accounting(
+                &context,
+                Arc::new(GoalTurnAccounting::new(Arc::clone(&service))),
+            )
+            .expect("the turn accounting listener is registered");
+            mount_continuation(
+                &context,
+                Arc::new(GoalContinuationListener::new(Arc::clone(&service))),
+            )
+            .expect("the continuation listener is registered");
+            let harness = Harness {
+                _host: host,
+                context,
+                clock,
+                service,
+            };
+            if activated {
+                harness.activate();
+            }
+            harness
+        })
+    }
+}

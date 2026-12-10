@@ -1,15 +1,21 @@
 //! 执行计划与目标闭环插件：goal 的状态迁移、持久化、用量核算、续推判断与评估。
 //!
-//! 本 crate 目前交付插件身份、Cordis 适配入口与 [`goal`]：目标在会话内的状态迁移是一个
-//! 纯函数；[`goal::service::GoalService`] 在它之上提供业务接口，把目标保存在会话元数据里。
-//! [`goal::prompt`]、[`goal::evidence`] 与 [`goal::format`] 是三个只做文本转换的模块：分别生成
-//! 续推消息的正文、评估器阅读的证据，以及显示给用户的状态文本。用量核算、续推判断与评估
-//! 随后续模块加入。
+//! 本 crate 目前交付插件身份、Cordis 适配入口与 [`goal`]：
+//!
+//! - 目标在会话内的状态迁移是一个纯函数（[`goal::state`]）；[`goal::service::GoalService`] 在它
+//!   之上提供业务接口，把目标保存在会话元数据里；
+//! - [`goal::accounting`] 判断累计用量与预算的关系；[`goal::continuation`] 在一次 Run 结束后判断
+//!   是否续推，并把这两件事接到 Runtime 的事件上：每个 Turn 结束后核算用量，每次 Run 结算后
+//!   决定是否开启下一次 Run；
+//! - [`goal::prompt`]、[`goal::evidence`] 与 [`goal::format`] 是三个只做文本转换的模块：分别生成
+//!   续推消息的正文、评估器阅读的证据，以及显示给用户的状态文本。
+//!
+//! 评估随后续模块加入。
 //!
 //! goal 的源码在 `execution-and-scheduling/goal/` 目录下，通过模块路径挂进本 crate；它不是
 //! 独立的 crate。本插件的测试入口是 `tests/goal_state.rs`、`tests/goal_store.rs`、
-//! `tests/goal_service.rs`、`tests/goal_wire.rs`、`tests/goal_prompt.rs`、`tests/goal_evidence.rs`
-//! 和 `tests/goal_format.rs`。
+//! `tests/goal_service.rs`、`tests/goal_wire.rs`、`tests/goal_prompt.rs`、`tests/goal_evidence.rs`、
+//! `tests/goal_format.rs`、`tests/goal_accounting.rs`、`tests/goal_continuation.rs` 和 `tests/plugin.rs`。
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]

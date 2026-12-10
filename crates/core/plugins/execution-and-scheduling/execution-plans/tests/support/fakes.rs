@@ -39,6 +39,8 @@ struct MetaState {
     overwrite: Mutex<Option<Value>>,
     /// 每个会话里被删除过的键，用例据此断言“有没有做删除”。
     deleted: Mutex<HashMap<SessionId, Vec<MetaKey>>>,
+    /// 成功写入的次数：被拦截或会话已关闭的写入不计。
+    writes: std::sync::atomic::AtomicU64,
 }
 
 impl FakeSessionMeta {
@@ -78,7 +80,12 @@ impl FakeSessionMeta {
             .is_some_and(|keys| keys.contains(&(plugin.to_owned(), name.to_owned())))
     }
 
-    /// 预置一项元数据，写到会话 `s`。
+    /// 成功写入的次数：被拦截或会话已关闭的写入不计，删除也不计。
+    pub fn writes(&self) -> u64 {
+        self.state.writes.load(Ordering::SeqCst)
+    }
+
+    /// 预置一项元数据，写到会话 `s`。预置不是写入，不计入 [`Self::writes`]。
     pub fn insert(&self, plugin: &str, name: &str, value: Value) {
         self.with_metas(|metas| {
             metas
@@ -193,6 +200,7 @@ impl SessionMetaApi for FakeSessionMeta {
                 session.insert(key.clone(), stored);
                 session.clone()
             });
+            self.state.writes.fetch_add(1, Ordering::SeqCst);
             Ok(Self::receipt(
                 &params.session_id,
                 &key,

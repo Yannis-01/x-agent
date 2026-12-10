@@ -1,14 +1,55 @@
 //! `execution_plans` 的 Cordis 适配器。
 //!
-//! 适配层只声明上游依赖与生命周期；goal 的状态迁移、持久化、续推判断都在 [`crate::goal`] 里。
-//! Service 名不是插件身份：逻辑插件身份见 [`crate::DESCRIPTOR`]。
+//! 适配层只声明上游依赖与生命周期；goal 的状态迁移、持久化、用量核算、续推判断都在
+//! [`crate::goal`] 里。Service 名不是插件身份：逻辑插件身份见 [`crate::DESCRIPTOR`]。
 //!
-//! 当前这一代不依赖服务，也不发布服务：goal 的装配随各自的模块逐个接入。
+//! 插件需要会话元数据服务（目标保存在会话元数据里）。挂载时它构造 goal 的业务接口，把 Turn
+//! 用量核算与续推询问两个监听器登记到 Runtime 的事件上，并把业务接口发布到服务总线上。
 
 use std::convert::Infallible;
-use std::io;
+use std::sync::Arc;
 
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext};
+use context_management_contracts::session::service::SessionMetaService;
+use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, ServiceLookupError};
+
+use crate::goal::continuation::{
+    GoalContinuationListener, GoalTurnAccounting, mount_continuation, mount_turn_accounting,
+};
+use crate::goal::service::{GoalService, GoalServiceHandle};
+
+/// `execution_plans` 插件的装配错误。
+///
+/// 错误信息是固定的两句话，不带上游错误的原文：上游错误可能含本机路径。
+#[derive(Debug)]
+pub enum ExecutionPlansPluginError {
+    /// 声明的上游服务在装配时不可用。
+    Dependency(ServiceLookupError),
+    /// 登记监听器或发布业务接口失败。
+    Resource(ResourceError),
+}
+
+impl std::fmt::Display for ExecutionPlansPluginError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Dependency(_) => f.write_str("execution_plans dependency unavailable"),
+            Self::Resource(_) => f.write_str("execution_plans resource registration failed"),
+        }
+    }
+}
+
+impl std::error::Error for ExecutionPlansPluginError {}
+
+impl From<ServiceLookupError> for ExecutionPlansPluginError {
+    fn from(error: ServiceLookupError) -> Self {
+        Self::Dependency(error)
+    }
+}
+
+impl From<ResourceError> for ExecutionPlansPluginError {
+    fn from(error: ResourceError) -> Self {
+        Self::Resource(error)
+    }
+}
 
 /// 执行计划与目标闭环插件本体。
 pub struct ExecutionPlansPlugin;
@@ -17,7 +58,7 @@ impl Plugin for ExecutionPlansPlugin {
     type Config = ();
     type Input = ();
     type PrepareError = Infallible;
-    type ApplyError = io::Error;
+    type ApplyError = ExecutionPlansPluginError;
 
     fn name(&self) -> &str {
         crate::PLUGIN_ID
@@ -29,15 +70,31 @@ impl Plugin for ExecutionPlansPlugin {
 
     /// 上游依赖声明。
     ///
-    /// 本代次没有上游服务，因此声明为空；后续接入 goal 的各项能力时在这里逐个声明。
+    /// 目标保存在会话元数据里，所以会话元数据服务是必需的依赖：它还没有发布时插件停在等待
+    /// 依赖上，不激活。
     fn inject(&self, _input: &()) -> InjectSpec {
-        InjectSpec::none()
+        InjectSpec::none().require::<SessionMetaService>()
     }
 
-    /// 装配。
+    /// 装配：构造业务接口，登记两个监听器，发布业务接口。
     ///
-    /// 本代次不发布服务、不注册工具，`apply` 没有要做的事。
-    async fn apply(&self, _context: PluginRunContext, _input: &()) -> Result<(), io::Error> {
+    /// 三步任何一步失败都返回错误，插件不会以不完整的状态激活。
+    async fn apply(
+        &self,
+        context: PluginRunContext,
+        _input: &(),
+    ) -> Result<(), ExecutionPlansPluginError> {
+        let meta = context.service_snapshot::<SessionMetaService>()?;
+        let service = Arc::new(GoalService::new(meta));
+        mount_turn_accounting(
+            &context,
+            Arc::new(GoalTurnAccounting::new(Arc::clone(&service))),
+        )?;
+        mount_continuation(
+            &context,
+            Arc::new(GoalContinuationListener::new(Arc::clone(&service))),
+        )?;
+        context.provide(Arc::new(GoalServiceHandle(service)))?;
         Ok(())
     }
 }

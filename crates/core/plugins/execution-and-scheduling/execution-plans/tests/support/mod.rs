@@ -6,11 +6,17 @@
 
 #![allow(dead_code, unused_imports)]
 
+#[path = "clock.rs"]
+mod clock;
 #[path = "fakes.rs"]
 mod fakes;
+#[path = "harness.rs"]
+mod harness;
 #[path = "sample.rs"]
 mod sample;
+pub use clock::*;
 pub use fakes::*;
+pub use harness::*;
 pub use sample::*;
 
 use std::sync::Arc;

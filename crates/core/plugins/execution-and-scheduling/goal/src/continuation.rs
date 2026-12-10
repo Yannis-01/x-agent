@@ -1,0 +1,557 @@
+//! goal 的续推：一次 Run 结束后判断是否以新的输入开启下一次 Run。
+//!
+//! [`decide`] 是纯函数，按设计 4.2 节的判断表逐项判断。两个监听器把它接到 Runtime 的事件上：
+//!
+//! - [`GoalContinuationListener`] 监听续推询问（`agent-runtime/run.continuation`），核算这次 Run
+//!   的用量，把判断的结果写进目标，并答复 Runtime；
+//! - [`GoalTurnAccounting`] 监听 Loop 的生命周期事件（`agent-runtime/loop.lifecycle`），在每个 Turn
+//!   结束后核算用量。
+//!
+//! goal 只使用 Runtime 的契约类型与事件；Runtime 不知道 goal 的存在。
+
+use agent_runtime_contracts::execution_and_scheduling::{
+    InputOrigin, LoopLimits, LoopOutcome, Prompt, UsageSummary,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LoopLifecycleWaterfall, RunContinuation, RunContinuationInput, RunContinuationWaterfall,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopLifecycleHook, LoopLifecycleStage,
+};
+use context_management_contracts::SessionId;
+use cordis_plugin_sdk::{Listener, ListenerOptions, PluginRunContext, ResourceError};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::goal::accounting::{BudgetCheck, CIRCUIT_BREAKER_LIMIT, check_budget, tokens_of};
+use crate::goal::prompt::continuation_prompt;
+use crate::goal::service::{GoalError, GoalService};
+use crate::goal::state::{Goal, GoalAction, GoalStatus, GoalTransition, Rejection, transition};
+
+/// 续推决定里 `meta` 上标明生成这条输入的插件的键（设计 2.4 节、E3）。
+///
+/// Runtime 从续推决定的 `meta` 里读取这个键和 [`META_KIND_KEY`]，填写下一 Run 的输入来源；
+/// 写入会话的消息也带上同样的两个键。
+pub const META_PLUGIN_KEY: &str = "inputPlugin";
+
+/// 续推决定里 `meta` 上标明输入类别的键。
+pub const META_KIND_KEY: &str = "inputKind";
+
+/// goal 的续推输入在 [`META_KIND_KEY`] 上的值。
+pub const KIND_CONTINUATION: &str = "continuation";
+
+/// goal 的续推输入在 [`META_PLUGIN_KEY`] 上的值。
+const PLUGIN_VALUE: &str = "goal";
+
+/// 对一次续推询问的判断结果。
+///
+/// [`Decision::Stop { goal: None }`] 表示不续推，目标不变。[`Decision::Stop { goal: Some }`] 表示
+/// 不续推，并且目标要改成给出的那个版本。
+#[derive(Clone, Debug, PartialEq)]
+pub enum Decision {
+    /// 不开启下一次 Run。
+    Stop {
+        /// 目标要改成的新版本；为空表示目标不变。
+        goal: Option<Goal>,
+    },
+    /// 以这条输入开启下一次 Run。
+    Continue {
+        /// 开启下一次 Run 的输入正文。
+        prompt: String,
+        /// 随这条输入交给 Runtime 的标记。
+        meta: BTreeMap<String, Value>,
+        /// 下一 Run 的限额。
+        limits: LoopLimits,
+    },
+}
+
+/// 判断得出的结论，以及让目标停下所要做的操作。
+///
+/// [`decide`] 把它换算成返回给调用方的目标；监听器直接用其中的操作写入目标。两者因此不会对
+/// 同一次询问得出不同的结论。
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Verdict {
+    /// 不续推，目标不变。
+    Stop,
+    /// 不续推，对目标执行给出的操作。
+    StopWith(GoalAction),
+    /// 续推。
+    Continue,
+}
+
+/// 判断是否续推。
+///
+/// 判断按固定的顺序进行，任何一步得出结论就返回（设计 4.2 节、D-23）：
+///
+/// | 顺序 | 条件 | 返回 |
+/// |---|---|---|
+/// | 1 | 本会话是子代理会话 | 不续推，目标不变 |
+/// | 2 | 本会话没有目标 | 不续推，目标不变 |
+/// | 3 | 这次 Run 的输入是插件生成的，而本进程没有激活过这个目标 | 不续推，目标不变 |
+/// | 4 | 询问期间用户按了中断 | 不续推，目标转为 `paused` |
+/// | 5 | 这次 Run 结束前收到过中止请求 | 不续推，目标转为 `paused` |
+/// | 6 | 这次 Run 没有正常结束 | 不续推，目标转为 `paused` |
+/// | 7 | 目标在等待评估（状态是 `complete`） | 不续推，目标不变 |
+/// | 8 | 目标不是进行中 | 不续推，目标不变 |
+/// | 9 | 加上这次 Run 的用量后预算已用完 | 不续推，目标转为 `budget_limited` |
+/// | 10 | 连续空转达到上限 | 不续推，目标转为 `paused` |
+/// | 11 | 其余 | 续推 |
+///
+/// # 本轮没有实现的一项
+///
+/// 设计 4.2 节的第 11 项（无人值守会话的轮数上限）本轮不实现：无人值守模式的入口本轮不接线
+/// （设计 1.3 节 N3），这类会话目前与交互式会话无法区分（设计 8.2.5 节）。因此这里不判断
+/// 剩余轮数，续推时的限额恒为默认值。
+///
+/// # 两个约定
+///
+/// - 第 9 步把这次 Run 的用量加到目标的已用 token 上再判断。调用方传入的目标应当**还没有**包含
+///   这次 Run 的用量，否则会被加两次。
+/// - 第 10 步读的是目标上的连续空转轮数。它只在进程内保留（不持久化），由监听器在每次续推时
+///   更新，进程重启或插件重新挂载后从 0 重新计数。
+pub fn decide(input: &RunContinuationInput, goal: Option<Goal>, activated: bool) -> Decision {
+    let verdict = judge(input, goal.as_ref(), activated);
+    match verdict {
+        Verdict::Stop => Decision::Stop { goal: None },
+        Verdict::StopWith(action) => {
+            let current = goal.expect("the verdict to stop with a change requires a goal");
+            // 返回的目标带上这次 Run 的用量：它与判断时所依据的是同一个版本。
+            let current = with_run_usage(current, &input.report.usage);
+            match transition(Some(&current), action) {
+                // 操作对当前状态不成立：不改动目标，按“目标不变”停下。
+                GoalTransition::Applied(next) => Decision::Stop { goal: next },
+                GoalTransition::Rejected(_) => Decision::Stop { goal: None },
+            }
+        }
+        Verdict::Continue => {
+            let goal = goal.expect("the verdict to continue requires a goal");
+            // 续推消息里的已用 token 同样包含这次 Run 的用量。
+            let goal = with_run_usage(goal, &input.report.usage);
+            let latest_reason = goal
+                .latest_evaluation
+                .as_ref()
+                .map(|evaluation| evaluation.reason.as_str());
+            Decision::Continue {
+                prompt: continuation_prompt(&goal, latest_reason),
+                meta: continuation_meta(),
+                limits: LoopLimits::default(),
+            }
+        }
+    }
+}
+
+/// 把一次用量的 token 数加到目标的已用 token 上，其余字段不变。
+///
+/// 只改内存里的这个副本：目标的写入由业务接口负责，它从元数据读取最新的版本再累加。
+fn with_run_usage(mut goal: Goal, usage: &UsageSummary) -> Goal {
+    goal.tokens_used = goal.tokens_used.saturating_add(tokens_of(usage));
+    goal
+}
+
+/// 按判断表得出结论。顺序和每一步的条件见 [`decide`]。
+pub(crate) fn judge(input: &RunContinuationInput, goal: Option<&Goal>, activated: bool) -> Verdict {
+    // 1. 子代理会话不续推，也不改动目标。
+    if input.agent_context.parent_agent_id.is_some() {
+        return Verdict::Stop;
+    }
+    // 2. 没有目标。
+    let Some(goal) = goal else {
+        return Verdict::Stop;
+    };
+    // 3. 重启后的保护：插件生成的输入不能自己激活目标（设计 5.6.2 节）。
+    if !activated && matches!(input.input_origin, InputOrigin::System { .. }) {
+        return Verdict::Stop;
+    }
+    // 4、5. 用户中断：询问期间按了中断，或这次 Run 结束前收到过中止请求。
+    if input.cancellation.is_cancelled() || input.abort_requested {
+        return Verdict::StopWith(GoalAction::Interrupted);
+    }
+    // 6. 这次 Run 没有正常结束（设计 4.2.4 节、D-47）。
+    if input.report.outcome != LoopOutcome::Completed {
+        return Verdict::StopWith(GoalAction::RunFailedOrStopped);
+    }
+    // 7. 模型声明了完成，目标在等待评估。本轮的评估器还没有接入：目标状态是 `complete` 时
+    //    绝不续推。
+    if goal.status == GoalStatus::Complete {
+        return Verdict::Stop;
+    }
+    // 8. 目标不是进行中。
+    if goal.status != GoalStatus::Active {
+        return Verdict::Stop;
+    }
+    // 9. 加上这次 Run 的用量后判断预算。
+    let tokens_used = goal
+        .tokens_used
+        .saturating_add(tokens_of(&input.report.usage));
+    if budget_reached(tokens_used, goal.token_budget) {
+        return Verdict::StopWith(GoalAction::BudgetReached);
+    }
+    // 10. 熔断：连续空转达到上限。模型没有声明完成，而这一轮没有任何工具调用，算空转
+    //     （设计 7.5.1 节）。
+    if next_idle_rounds_value(goal.idle_rounds, input.report.usage.tool_calls)
+        >= CIRCUIT_BREAKER_LIMIT
+    {
+        return Verdict::StopWith(GoalAction::CircuitBroken);
+    }
+    // 11. 其余情况续推。
+    Verdict::Continue
+}
+
+/// 累计用量是否已经达到预算。没有预算时恒为否。
+fn budget_reached(tokens_used: u64, token_budget: Option<u64>) -> bool {
+    token_budget.is_some_and(|budget| tokens_used >= budget)
+}
+
+/// 下一轮的连续空转轮数：这一轮有工具调用时清零，没有时加一。
+///
+/// 计数只累加到熔断上限。
+pub(crate) fn next_idle_rounds_value(idle_rounds: u32, tool_calls: u32) -> u32 {
+    if tool_calls == 0 {
+        idle_rounds.saturating_add(1).min(CIRCUIT_BREAKER_LIMIT)
+    } else {
+        0
+    }
+}
+
+/// 续推决定里的 `meta`：只有标明来源的两个键。
+pub(crate) fn continuation_meta() -> BTreeMap<String, Value> {
+    let mut meta = BTreeMap::new();
+    meta.insert(
+        META_PLUGIN_KEY.to_owned(),
+        Value::String(PLUGIN_VALUE.to_owned()),
+    );
+    meta.insert(
+        META_KIND_KEY.to_owned(),
+        Value::String(KIND_CONTINUATION.to_owned()),
+    );
+    meta
+}
+
+// ---------------------------------------------------------------------------
+// 监听器
+// ---------------------------------------------------------------------------
+
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_execution_goal";
+
+/// `LoopPayload.extras` 里约定给轮间通知使用的键（设计 2.7 节、E6）。
+///
+/// 监听器把一条要在下一个 Turn 开始前写入会话的消息正文放在这个键下，Loop 取走后写入会话。
+///
+/// # 与 Runtime 的约定
+///
+/// 这个键名必须与 Runtime 的 Loop 读取的键名相同。Loop 的常量在 Runtime 插件的 crate 里
+/// （`codeagent_plugin_agent_runtime::v2::loop_runtime::LOOP_NOTICE_EXTRAS_KEY`）；goal 不能依赖
+/// 那个 crate（插件之间不互相依赖），所以在这里写下同一个值。两处必须一起修改。
+pub const LOOP_NOTICE_EXTRAS_KEY: &str = "loop.notice";
+
+/// 预算用完时写给模型的通知（设计 6.4.2 节、规格 UC-GL-02）。
+///
+/// 预算用完时不停止 Run：这条通知在下一个 Turn 开始前写入会话，模型回复一次之后 Run 自然结束。
+pub const BUDGET_NOTICE: &str = "本次目标的 token 预算已经用完。不要再开始新的实质工作。预算用完不代表目标已经完成：请如实汇报哪些内容已经验证、哪些还没有验证，以及目前遇到的阻塞。";
+
+/// 把 [`GoalTurnAccounting`] 挂到 `agent-runtime/loop.lifecycle` 上。
+///
+/// 生命周期事件是 waterfall：监听器处理完后把事件交给下游，并把下游的结果原样返回。
+/// 登记失败时返回错误，插件因此不会以不完整的状态激活。
+pub fn mount_turn_accounting(
+    context: &PluginRunContext,
+    accounting: Arc<GoalTurnAccounting>,
+) -> Result<(), ResourceError> {
+    context
+        .on(
+            Listener::<LoopLifecycleWaterfall>::around(move |_ctx, hook, next| {
+                let accounting = Arc::clone(&accounting);
+                Box::pin(async move {
+                    let hook = accounting.account(hook).await;
+                    next.run(hook).await
+                })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map(|_| ())
+}
+
+/// 把 [`GoalContinuationListener`] 挂到 `agent-runtime/run.continuation` 上。
+///
+/// 续推询问只取第一个给出决定的监听器：这个监听器给出决定之后不再把询问交给下游。
+///
+/// 登记失败时返回错误，插件因此不会以不完整的状态激活。
+pub fn mount_continuation(
+    context: &PluginRunContext,
+    listener: Arc<GoalContinuationListener>,
+) -> Result<(), ResourceError> {
+    context
+        .on(
+            Listener::<RunContinuationWaterfall>::around(move |_ctx, input, _next| {
+                let listener = Arc::clone(&listener);
+                Box::pin(async move { Ok(listener.answer(&input).await) })
+            })
+            .options(ListenerOptions::global()),
+        )
+        .map(|_| ())
+}
+
+/// 在每个 Turn 结束后核算用量的监听器。
+///
+/// 它挂在 `agent-runtime/loop.lifecycle` 上，只在 `AfterTurnEnd` 阶段工作：把这个 Turn 的用量
+/// 累加到目标上。核算之后（设计 6.3 节）：
+///
+/// - 用量低于预算的 80%：什么都不做；
+/// - 达到 80%：记一条日志，只含会话标识和用量占预算的比例。不改目标、不设通知、不调用模型；
+/// - 达到 100%：目标转为 `budget_limited` 并立即写入，同时请求 Loop 在下一个 Turn 开始前
+///   写入 [`BUDGET_NOTICE`]。
+///
+/// 任何一步出错都照常把事件交给下游，不影响 Loop。
+pub struct GoalTurnAccounting {
+    service: Arc<GoalService>,
+}
+
+impl GoalTurnAccounting {
+    /// 用 goal 的业务接口构造。
+    pub fn new(service: Arc<GoalService>) -> Self {
+        Self { service }
+    }
+
+    /// 处理一次生命周期事件，返回处理之后交给下游的事件。
+    ///
+    /// 事件只在需要请求 Loop 写入通知时才有改动：改动在 `payload.extras` 里。
+    pub async fn account(&self, mut hook: LoopLifecycleHook) -> LoopLifecycleHook {
+        // 不是 Turn 结束，或者这次事件没有带来这一轮的用量：与用量核算无关。
+        if hook.stage != LoopLifecycleStage::AfterTurnEnd || hook.turn_usage.is_none() {
+            return hook;
+        }
+        let session = &hook.session_id;
+        let added = tokens_of(hook.turn_usage.as_ref().expect("checked above"));
+        // 这一段的时长由业务接口按它记录的上一次核算时刻计算。
+        let elapsed = self.service.take_billable_seconds(session);
+        match self
+            .service
+            .add_usage(session, added, elapsed, Some(&hook.run_id))
+            .await
+        {
+            Ok(Some(goal)) => {
+                // 判断是否刚刚跨过告警线所依据的是核算之前的用量。
+                let before = goal.tokens_used.saturating_sub(added);
+                self.note_budget(session, before, &goal);
+                if goal.status == GoalStatus::BudgetLimited {
+                    hook.payload
+                        .extras
+                        .insert(LOOP_NOTICE_EXTRAS_KEY.to_owned(), BUDGET_NOTICE.to_owned());
+                }
+            }
+            // 没有目标：这次 Loop 不属于任何目标。
+            Ok(None) => {}
+            Err(error) => tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session.as_str(),
+                error = ?error,
+                "goal usage could not be accounted"
+            ),
+        }
+        hook
+    }
+
+    /// 用量刚刚达到预算的 80% 时记一条日志。
+    ///
+    /// 只在跨过 80% 的那一次记录：之后每个 Turn 结束时用量都在 80% 以上，逐次记录会刷屏。
+    fn note_budget(&self, session: &SessionId, tokens_before: u64, goal: &Goal) {
+        let budget = goal.token_budget;
+        if check_budget(tokens_before, budget) == BudgetCheck::Below
+            && check_budget(goal.tokens_used, budget) == BudgetCheck::Warning
+        {
+            tracing::info!(
+                target: LOG_TARGET,
+                session_id = session.as_str(),
+                budget_used_percent = percent_used(goal.tokens_used, budget),
+                "goal token budget is nearly used up"
+            );
+        }
+    }
+}
+
+/// 已用 token 占预算的百分比（整数，最高 100）。没有预算时为 0。
+fn percent_used(tokens_used: u64, token_budget: Option<u64>) -> u64 {
+    let Some(budget) = token_budget.filter(|budget| *budget > 0) else {
+        return 0;
+    };
+    // 两个数同时右移，避免乘以 100 时溢出。
+    let bits = tokens_used.max(budget).leading_zeros();
+    let shift = (64 - bits).saturating_sub(54);
+    ((tokens_used >> shift) * 100 / (budget >> shift)).min(100)
+}
+
+/// 回答续推询问的监听器。
+///
+/// 它挂在 `agent-runtime/run.continuation` 上，依次做三件事：
+///
+/// 1. 按判断表得出结论（[`judge`]）；
+/// 2. 用这次 Run 的总用量校正按 Turn 累加的结果（设计 6.2 节）；
+/// 3. 结论是续推时，更新连续空转的轮数并返回续推的输入；否则把目标的状态改动写入，返回
+///    `Stop`。
+///
+/// 写入失败时不重试，返回 `Stop`（设计 5.4.3 节、5.4.4 节）：目标被别的写入方改过时，下一次
+/// 询问按新的目标状态重新判断；写入被拒绝或会话已关闭时，不续推是安全的结果。
+pub struct GoalContinuationListener {
+    service: Arc<GoalService>,
+}
+
+impl GoalContinuationListener {
+    /// 用 goal 的业务接口构造。
+    pub fn new(service: Arc<GoalService>) -> Self {
+        Self { service }
+    }
+
+    /// 回答一次续推询问。
+    pub async fn answer(&self, input: &RunContinuationInput) -> RunContinuation {
+        let decided = self.judge_and_write(input).await;
+        // 这次询问处理完了：Run 结算时的校正以这次询问为准，之后的累加不再算到这次 Run 上。
+        self.service
+            .note_run_ended(&input.session_id, &input.run_id);
+        decided
+    }
+
+    /// 判断并写入，不做询问结束后的收尾。
+    async fn judge_and_write(&self, input: &RunContinuationInput) -> RunContinuation {
+        let session = &input.session_id;
+        // 子代理会话不续推，也不需要读取目标。
+        if input.agent_context.parent_agent_id.is_some() {
+            return RunContinuation::Stop;
+        }
+
+        let goal = match self.service.get(session).await {
+            Ok(goal) => goal,
+            Err(error) => {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session.as_str(),
+                    error = ?error,
+                    "goal could not be read for continuation"
+                );
+                return RunContinuation::Stop;
+            }
+        };
+        let Some(goal) = goal else {
+            return RunContinuation::Stop;
+        };
+        let reported = tokens_of(&input.report.usage);
+        // 判断所依据的目标不包含这次 Run 已经按 Turn 累加的用量：判断表自己会把这次 Run 的
+        // 总用量加上。
+        let counted = self.service.run_tokens(session, &input.run_id);
+        let mut uncounted = goal.clone();
+        uncounted.tokens_used = goal.tokens_used.saturating_sub(counted);
+        let verdict = judge(input, Some(&uncounted), self.service.is_activated(session));
+
+        // Run 结算时的用量校正（设计 6.2 节）：按 Turn 累加的结果应当等于这次 Run 的总用量。
+        // 监听器漏掉了某个 Turn 时累加值偏小，这里用总用量补上差值。时长已经在每个 Turn 结束时
+        // 算过，这里只补 token。
+        let reconciled = reported > counted
+            && !matches!(
+                self.service
+                    .add_usage(session, reported - counted, 0, Some(&input.run_id))
+                    .await,
+                Ok(Some(_))
+            );
+        if reconciled {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session.as_str(),
+                "goal usage could not be reconciled"
+            );
+            return RunContinuation::Stop;
+        }
+        // 校正之后重新读取：这次写入可能让目标的版本号加一。续推消息里的已用 token 要包含
+        // 这次 Run 的用量，而 `decide` 与判断表都自己会把它加上，所以这里传给它们的仍是不含
+        // 这次 Run 用量的目标，只是版本号取校正之后的。
+        let Some(current) = self.service.get(session).await.ok().flatten() else {
+            return RunContinuation::Stop;
+        };
+        match verdict {
+            Verdict::Stop => RunContinuation::Stop,
+            Verdict::StopWith(action) => self.stop_with(session, action).await,
+            Verdict::Continue => {
+                let mut before_run = current.clone();
+                before_run.tokens_used = current.tokens_used.saturating_sub(reported);
+                self.continue_with(session, input, &before_run).await
+            }
+        }
+    }
+
+    /// 不续推，把让目标停下的状态改动写入目标，返回 `Stop`。
+    ///
+    /// 写入失败时记一条日志并返回 `Stop`：本次变更没有生效，但续推同样停止。
+    async fn stop_with(&self, session: &SessionId, action: GoalAction) -> RunContinuation {
+        if let Err(error) = self.service.apply(session, action).await {
+            // 用量校正可能已经把目标转成了想要的状态：核算时发现预算触顶，目标已经转成了
+            // `budget_limited`。这时同一个状态迁移会被拒绝，但目标已经停下，不算失败。
+            if !self.already_stopped(session, &error).await {
+                tracing::warn!(
+                    target: LOG_TARGET,
+                    session_id = session.as_str(),
+                    error = ?error,
+                    "goal change for continuation failed"
+                );
+            }
+        }
+        RunContinuation::Stop
+    }
+
+    /// 让目标停下的写入被拒绝，是否因为目标已经停下。
+    ///
+    /// 只有“操作对当前状态不成立”这一种拒绝，并且目标当前确实不在进行中，才算：其余的写入
+    /// 失败都要报告。
+    async fn already_stopped(&self, session: &SessionId, error: &GoalError) -> bool {
+        if *error != GoalError::Rejected(Rejection::NotActive) {
+            return false;
+        }
+        // 读不出来时按“没有停下”处理：这种情况下丢失的只是一条日志。
+        !self
+            .service
+            .get(session)
+            .await
+            .is_ok_and(|goal| goal.is_some_and(|goal| goal.status == GoalStatus::Active))
+    }
+
+    /// 续推：记下连续空转的轮数，返回开启下一次 Run 的输入。
+    ///
+    /// `current` 是不含这次 Run 用量的目标：[`decide`] 自己会把它加上。
+    async fn continue_with(
+        &self,
+        session: &SessionId,
+        input: &RunContinuationInput,
+        current: &Goal,
+    ) -> RunContinuation {
+        // 更新连续空转的轮数。这次写入同时确认目标自判断以来没有被别人改过：版本号不一致时
+        // 不续推。
+        let idle_rounds =
+            next_idle_rounds_value(current.idle_rounds, input.report.usage.tool_calls);
+        if let Err(error) = self
+            .service
+            .revise(session, current.revision, |goal| {
+                goal.idle_rounds = idle_rounds
+            })
+            .await
+        {
+            tracing::warn!(
+                target: LOG_TARGET,
+                session_id = session.as_str(),
+                error = ?error,
+                "goal idle round count could not be recorded"
+            );
+            return RunContinuation::Stop;
+        }
+        match decide(input, Some(current.clone()), true) {
+            Decision::Continue {
+                prompt,
+                meta,
+                limits,
+            } => RunContinuation::Continue {
+                prompt: Prompt::text(prompt),
+                meta,
+                limits,
+            },
+            Decision::Stop { .. } => RunContinuation::Stop,
+        }
+    }
+}
