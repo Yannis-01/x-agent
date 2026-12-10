@@ -4,30 +4,37 @@
 
 ## 3.1.6.12 实现状态与 TODO
 
-> 本表是文档与实现之间的"欠账清单"，按**实际交付**分三档：✅ 已落地 / 🟡 已降级（路径在、能力缺）/
-> ⛔ 未落地。降级项只接端口、不做能力；替换 provider 或补映射即可启用，不改变上层业务代码。
-> 门禁现状：catalog/SSOT/边界/测试布局/workspace 全绿。
+> 本表是文档与实现之间的"欠账清单"，按**实际交付**分三档：✅ 已落地 / 🟡 已降级（路径在、能力缺，或只在
+> 依赖缺席时降级）/ ⛔ 未落地。降级项只接端口、不做能力；替换 provider 或补映射即可启用。
+> **Owner** 列是该项的负责方（"协同"指本插件 `agent_coordination` 的对应子模块）；TODO 行的"验收"写的是
+> **目标形态**，不是当前行为。
+> 门禁现状（2026-12-09）：catalog / SSOT / 边界 / 测试布局 / `cargo check --workspace --all-targets --locked`
+> 全绿。边界门禁在临时 `[patch]` 指向仓外本地检出时仍通过（脚本只校验工作区成员的路径依赖）；
+> 该 `[patch]` 仍是交付前必须删除的人工动作（见实现设计 §16）。
 
-| 能力 | 当前状态 | 依赖/前置 | 接线点 | 验收 |
-|---|---|---|---|---|
-| 子代理定义目录 | ✅ 已落地 | `subagent-management`（`codeagent.subagent.catalog`） | `SubagentDefinition::resolve_definition`（§2.7） | 定义可查、`mode` 过滤、`Primary` 拒绝 |
-| 同步子代理 | ✅ 已落地 | session / agent_runtime / tool_runtime | `Subagent::dispatch` → `SyncExecution::execute` | `create_session`→`run_agent`→`wait_submission` 返回 `SyncResult` |
-| 终止 / 续命 / 结果查询 / 批量等待 / 列表 | ✅ 已落地 | 进程内派发台账（`DispatchGate`） | `terminate`/`resume_stopped`/`get_subagent_result`/`wait_subagents`/`list_subagents` | 终态、摘要、用量、输出位置可读；归属校验生效 |
-| 恢复候选 + 批量恢复 | ✅ 已落地（进程内） | 派发台账 | `query_recovery_candidates`/`batch_recover` | 只列 `Failed` 且 `error_type` 已知的记录；推荐/手动分类；单个失败不影响其余 |
-| 派发门控（深度 5 / 会话并发 10） | ✅ 已落地 | `GateSettings`（3 个兼容环境变量） | `DispatchGate::reserve`（`subagent/gating.rs`） | 超限返回 `NestedDepthExceeded`/`ConcurrencyExceeded`；先深度后并发 |
-| 模型解析（inherit / provider-model / 裸名 + effort） | ✅ 已落地 | 模型服务允许空 provider | 派发层解析 → `AgentOptions.model`（§2.7） | 三类取值可解析；`effort` → `reasoning_effort` |
-| 四个工具 + 有序清理 | ✅ 已落地 | tool_runtime | `tools/{agent_tool,team_tools,message_tool}.rs`；defer 内 `unregister` → `drain_registration` | 注册名恰为 `Agent/TeamCreate/TeamDelete/SendMessage`；清理不残留 |
-| `interactive` 语义 | ✅ 契约已落地，Runtime 已接入 | agent-runtime | `status(session).interactive`（§5.7） | 默认 `true`；fork 判定可用 |
-| 后台子代理（异步执行 + 通知） | 🟡 已降级：路径在、Task 缺 | 任务运行时 | `TaskRuntimePort`（当前 `DisabledTaskRuntime`） | 端口不可用时 `actual_form = Sync`、不登记任务、不发 `task.*`；可用时 `register` + 立即返回 |
-| 继承型 fork | 🟡 已降级：在 `fork_session` **之前**拒绝 | 任务运行时 + `fork_session` 真实实现（当前桩） | `InheritedExecution::execute` | 缺能力返回 `BackgroundUnavailable`；不产生孤儿会话；`workspace_*` 恒 `None`（隔离未落地） |
-| 2 个恢复 REST 路由 | ⛔ 未落地（N1） | http-server / SDK 交付单元 | §3.1.6.6 §2 | 路由可调用、错误信封按 `plugin-http` |
-| `task.*` 事件 + SSE | ⛔ 未落地（N2） | Task 插件发射 + bootstrap `EventMapping` | `TaskRuntimePort` + §3.1.6.6 §3 | 4 类事件按 core-wire、SSE 可见 |
-| 真实 `TaskService` 集成 | ⛔ 未落地（N3） | Task 插件（`reserved`） | `TaskRuntimePort` provider | 登记/推进/结算/终止走真实任务台账 |
-| 隔离工作副本（临时 worktree） | ⛔ 未落地（N6） | `session-worktree` / `WorkspaceProvider` | `InheritedExecution`（当前不建） | 继承型可建可收尾；有变更保留 |
-| 附件瀑布 Mapper | ⛔ 未落地（N5） | context/attachments 序列化注册 | 团队名册静态段之外 | 邮箱排空、心跳状态注入 |
-| 模型角色别名 `smallModel/mainModel/deepModel` | ⛔ 未落地（N9，**显式失败**） | `ModelSelector.resolve_role` + `SessionModelChoice → ModelRef` | 定义解析 | 返回 `UnsupportedModelAlias`，不静默丢配置 |
-| 跨重启续命/恢复 | ⛔ 未落地（N10） | 持久化派发台账 | `resume_stopped`/`batch_recover` | 重启后按 `SessionRecordMissing` 拒绝（当前行为即契约） |
-| per-run 预算 `loop_limits` | ⛔ 未落地（N8） | agent-runtime-contracts + Runtime worker | `RunAgentRequest.loop_limits` | 定义 `max_turns` 可强制 |
-| 通知去重/预算 | ⛔ 未落地 | 任务运行时（`finish` 防重 + `EventMarkers`） | 结果层 | 单终态单通知、每轮预算 |
-| 上下文插件消费 `AgentOptions.system_prompt` | 上游接入项 | context-prompt | 派发层写入 `AgentOptions.system_prompt`（§2.7） | 定义提示在上下文中生效 |
-| 子会话清理（父会话删除/关闭） | 待定 | 会话删除能力 | 子代理清理流程 | 删除子会话与通知记录；**展示/导出/列表归 TUI/SDK，不在本方案** |
+| 能力 | 当前状态 | Owner | 依赖/前置 | 接线点 | 验收（目标） |
+|---|---|---|---|---|---|
+| 子代理定义目录 | ✅ 已落地 | 协同/子代理 | `subagent-management`（`codeagent.subagent.catalog`） | `SubagentDefinition::resolve_definition`（§2.7） | 定义可查、`mode` 过滤、`Primary` 拒绝 |
+| 同步子代理 | ✅ 已落地 | 协同/子代理 | session / agent_runtime / tool_runtime | `Subagent::dispatch` → `SyncExecution::execute` | `create_session`→`run_agent`→`wait_submission` 返回 `SyncResult` |
+| 终止 / 续命 / 结果查询 / 批量等待 / 列表 | ✅ 已落地 | 协同/子代理 | 进程内派发台账（`DispatchGate`） | `terminate`/`resume_stopped`/`get_subagent_result`/`wait_subagents`/`list_subagents` | 终态、摘要、用量、输出位置可读；归属校验生效 |
+| 恢复候选 + 批量恢复 | ✅ 已落地（进程内） | 协同/子代理 | 派发台账 | `query_recovery_candidates`/`batch_recover` | 只列 `Failed` 且 `error_type` 已知的记录；推荐/手动分类；单个失败不影响其余 |
+| 2 条恢复 REST | ✅ 已落地 | 协同/HTTP | http-server（`HttpServerService`） | 插件 `src/http/recovery.rs`（代次守卫 + `core_wire::ErrorResponse`） | 候选裸数组、批量恢复逐个续跑；401/400/`unavailable` 按契约 |
+| 派发门控（深度 5 / 会话并发 10） | ✅ 已落地 | 协同/子代理 | `GateSettings`（3 个兼容环境变量） | `DispatchGate::reserve`（`subagent/gating.rs`） | 超限返回 `NestedDepthExceeded`/`ConcurrencyExceeded`；先深度后并发 |
+| 模型取值解析（四类 + effort） | ✅ 已落地（上游） | 协同定义层 + agent-runtime | 定义层 `resolve_model` 解析别名与显式接入；接入标识可选仍未落地 |
+| 四个工具 + 有序清理 | ✅ 已落地 | 协同/工具 | tool_runtime | `tools/{agent_tool,team_tools,message_tool}.rs`；defer 内 `unregister` → `drain_registration` | 注册名恰为 `Agent/TeamCreate/TeamDelete/SendMessage`；清理不残留 |
+| `interactive` 语义 | ✅ 契约已落地，Runtime 已接入 | agent-runtime | agent-runtime | `status(session).interactive`（§5.7） | 默认 `true`；fork 判定可用 |
+| 任务注册表接入（`TaskJobsService` + 适配器） | ✅ 已落地 | 协同/子代理 | `task-jobs` 插件；槽在契约仓 `task-jobs-contracts` | `plugin.rs` 的 `optional::<TaskJobsService>()` → `ports/task_jobs.rs::TaskJobsRuntime` | 槽缺席退回 `DisabledTaskRuntime`；在位时 `register/progress/finish/stop` 全映射；登记声明 `Termination::Unsupported` |
+| 通用任务取消的如实拒绝 | ✅ 已落地 | 协同/子代理 + task-jobs | `task-jobs` 的 `Termination::Unsupported` | 任务登记为不可停止；`POST /api/v2/task/{id}/cancel` / `TaskStop` 返回 `UnsupportedType`（HTTP 409） | 协调任务不会被通用取消写成假终态；停止走协同自己的终止/删除路径（中断 Run + 任务收尾） |
+| 后台子代理（异步执行 + 通知） | ✅ 已落地（服务缺席时仍降级同步） | 协同/子代理 | 任务运行时 + 后台监控台账 | `BackgroundExecution::execute` → 登记 → `run_agent` → `BackgroundLedger::track` | 立即返回 `BackgroundResult{task_id, output_path}`；`task.*` 由注册表发射 |
+| 后台监控台账（"任务永远 Running"的修复） | ✅ 已落地 | 协同/子代理 | `AgentRuntimeService::wait_submission` | `subagent/background_ledger.rs`；defer 里 `cancel_all` → `drain`（join） | 终态按运行报告 `finish`；终止认领先到时不 `finish`；等不到终态按 `Failed` 结算并记 WARN |
+| 继承型 fork | ✅ 已落地（任务运行时缺席时在分叉前拒绝） | 协同/子代理 + session-management | `SessionApi::fork_session`（session-management 已实现真实分叉） | `InheritedExecution::execute` | 父链接校验、`agent_id = 子会话`、任务登记 + 台账；失败留孤儿会话（不回滚） |
+| 继承树（`InheritanceTree` / `LoopContext`） | ✅ 已落地 | agent-runtime | `agent-runtime-contracts` 的 `AgentContext.inheritance_tree` | `v2/runtime/inheritance.rs`；每次 Run 现拼 | 建树正确、`is_current` 唯一、父缺失当根；**只是结构事实**，不做第二道闸 |
+| `task.*` 事件 + SSE | ✅ 已落地 | task-jobs + bootstrap | 任务注册表发射 + bootstrap `EventMapping` | 注册表 `plugin/jobs/events.rs`；`startup.rs::task_event_mappings` | 4 类事件按 core-wire、SSE 可见 |
+| 团队附件瀑布 Mapper（邮箱 / 存活状态） | ✅ 已落地（见 team 子模块） | 协同/团队 | `ContextAttachmentsService` | `team/attachments/{mailbox,heartbeat}.rs` | 邮箱排空、心跳状态注入；序列化器重复注册幂等 |
+| 隔离工作副本（临时 worktree） | ⛔ **TODO（worktree isolation）** | session-management（`session-worktree`） | `session-worktree` 仍是"未实现"桩 | `InheritedExecution` 应改为建临时工作区并经 `CreateSessionParams.cwd` 指向它 | **目标**：继承型可建可收尾；终态按有无未提交变更保留/清理，`workspace_path`/`workspace_branch` 返回真实值 |
+| 跨重启续命/恢复（派发台账持久化） | ⛔ **TODO（cross-restart dispatch ledger）** | 协同/子代理 | 持久化派发台账（`DispatchGate` 只活在进程内） | `resume_stopped`/`batch_recover` 读持久化台账 | **目标**：进程重启后能从持久化台账恢复派发记录并续命；只有从未登记过的标识才按 `SessionRecordMissing` 拒绝 |
+| per-run 预算 `loop_limits` | ⛔ **TODO（per-run `loop_limits`）** | agent-runtime 契约 + Runtime worker | `RunAgentRequest` 没有 `loop_limits` 字段 | 定义 `max_turns` 经 `RunAgentRequest.loop_limits` 透传到 Loop | **目标**：`max_turns` 被 Loop 强制执行，`max_turns = 0` 拒绝派发 |
+| 异步子代理不得调用异步工具 | ⛔ **TODO（background-jobs）** | background-jobs + tool-runtime | 后台 job 插件需提供"按任务限制工具可用性" | `subagent/definition.rs::tools_for` 处已有 `TODO(background-jobs)` 标记 | **目标**：异步工具从 `tool_policy.deny` 里剔除后，异步子代理可调用异步工具；在此之前异步子代理一律不可见/不可调用 |
+| 通知去重/预算 | 🟡 去重已落地、预算未落地 | 去重：任务注册表；预算：context-management（附件注入） | 去重由登记簿"首个终态生效"保证；预算需附件注入按轮计数 | 结果层 + 事件投影 + `context/attachments` | **目标**：单终态单通知（已达成）；每轮 5 条 / 32,000 字符的预算在注入侧按轮生效，超出部分留到下一轮 |
+| 上下文插件消费 `AgentOptions.system_prompt` | 上游接入项 | context-prompt | context-prompt | 派发层写入 `AgentOptions.system_prompt`（§2.7） | 定义提示在上下文中生效 |
+| 子会话清理（父会话删除/关闭） | 待定 | 待定（会话生命周期） | 会话删除能力 | 子代理清理流程 | 删除子会话与通知记录；**展示/导出/列表归 TUI/SDK，不在本方案** |

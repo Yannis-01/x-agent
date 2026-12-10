@@ -84,3 +84,39 @@ fn adopting_a_payload_without_an_override_keeps_the_original_prompt() {
 
     assert_eq!(ctx.prompt().text, "test");
 }
+
+/// 继承树是 Run 输入的一部分：没有结构事实时为空，登记后原样读出。
+#[test]
+fn inheritance_tree_is_exposed_from_the_run_context() {
+    let cancellation = CancellationToken::new();
+    let input = LoopInput {
+        runtime_id: "runtime".into(),
+        session_id: "session".into(),
+        agent_instance_id: "instance".into(),
+        submission_id: "submission".into(),
+        run_id: "run".into(),
+        prompt: Prompt::text("test"),
+        agent_context: Default::default(),
+        cancellation: cancellation.clone(),
+    };
+    assert_eq!(
+        LoopContext::for_test(input.clone(), LoopLimits::default()).inheritance_tree(),
+        None
+    );
+
+    let tree = InheritanceTree {
+        agent_id: "child".into(),
+        children: Vec::new(),
+        is_current: true,
+    };
+    let input = LoopInput {
+        agent_context: Arc::new(AgentContext {
+            inheritance_tree: Some(tree.clone()),
+            ..AgentContext::default()
+        }),
+        ..input
+    };
+    let ctx = LoopContext::for_test(input, LoopLimits::default());
+
+    assert_eq!(ctx.inheritance_tree(), Some(&tree));
+}

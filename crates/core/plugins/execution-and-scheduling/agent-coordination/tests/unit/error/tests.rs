@@ -59,11 +59,16 @@ fn an_unusable_capability_degrades_to_background_unavailable() {
         task_error(TaskError::Unavailable),
         AgentCoordinationError::BackgroundUnavailable
     );
+    // trait 的缺省实现就是“宿主没有分叉能力”，与任务运行时缺席是同一类信号。
+    assert_eq!(
+        fork_error(&SessionId::from("session-1"), ForkError::Unsupported),
+        AgentCoordinationError::BackgroundUnavailable
+    );
 }
 
 #[test]
 fn a_failed_fork_is_a_real_failure_not_a_capability_gap() {
-    // `BackgroundUnavailable` 表示“宿主没有这项能力”；分叉服务在场却分叉失败是真实失败，
+    // `BackgroundUnavailable` 表示“宿主没有这项能力”；分叉能力在场却分叉失败是真实失败，
     // 不能让调用方以为换个形态就能绕过。`detail` 保留上游原因，桩与真实故障因此可区分。
     let session = SessionId::from("session-1");
     assert_eq!(

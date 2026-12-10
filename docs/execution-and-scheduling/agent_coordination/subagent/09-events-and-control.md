@@ -4,12 +4,18 @@
 
 ### 3. SSE 事件设计（5 类）
 
-> **实现状态（A3：预留）**：本节 5 类事件中，只有 `message.part.delta/updated` 由 agent_runtime 真实发布；
-> `task.*` 四类事件**没有发射方、没有 SSE 映射**，字段表（§3.2）是草案，落地时必须按
-> `core-wire/src/events/task/mod.rs` 校正（已知差异：`task.started` 必填 `description`、无 `agentId/isRecovery`；
-> `task.notification` 必填 `output_file/summary`、状态是 `completed/failed/stopped`、字段是 `cancelled`；
-> `task.progress` 的 `usage` 是 map、字段是 `last_tool_name`；`message.part.delta` 是
-> `messageID/partID/field/delta`，另有 `message.part.updated`）。
+> **实现状态（2026-12-09）**：5 类事件都已有发射方。`task.*` 四类由**任务注册表**
+> （`codeagent-plugin-task-jobs`，`src/plugin/jobs/events.rs`）声明并发射，bootstrap 的
+> `service/startup.rs::task_event_mappings` 已注册 4 条映射（按会话目录决定作用域；
+> `task.subagent_idle` 另带 `parentSessionID`）。`message.part.delta/updated` 由 agent_runtime 发布
+> （`agent-runtime-events`），bootstrap 已映射。协同插件**不**声明、不发射任何 `task.*`。
+> **团队事件已回退**：13 类 `team.*` 的声明 crate、插件内的发射出口与 bootstrap 的公开投影都已移除，
+> 本轮**不发布团队 SSE 事件**；相关设计与后续接入条件见
+> [团队 SSE 事件与映射](team/13-events-and-sse.md)。
+> §3.2 的字段表是设计期草案，**权威定义是 `core-wire` 的 `events/task`**；已知差异：
+> `task.started` 必填 `description`、无 `agentId/isRecovery`；`task.progress` 的 `usage` 是 map、
+> 字段是 `last_tool_name`；`task.notification` 必填 `output_file/summary`、状态是
+> `completed/failed/stopped`、字段是 `cancelled`；`message.part.delta` 是 `messageID/partID/field/delta`。
 
 #### 3.1 事件总览
 
@@ -50,13 +56,21 @@
 | agentId | string | 是 | 代理标识 | 子代理标识 |
 | status | string | 是 | completed/failed/stopped | 终态状态（完成/失败/被终止）：与 `TaskTerminalStatus::{Completed,Failed,Stopped}` 一一对应 |
 | summary | string | 否 | 自由文本 | 结果摘要（完成时携带，约 8000 字符上限） |
-| output_file | string | 否 | 文件路径 | 输出位置（`TaskRuntimePort::output_ref` 给出的引用，不是符号链接） |
+| output_file | string | 否 | 文件路径 | 输出位置（登记回执 `TaskRegistrationReceipt::output` 给出、由登记簿在启动闭包里创建，不是符号链接） |
 | errorType | string | 否 | rate_limit/server_error/network/client_error/unknown | 失败原因类型（失败时携带，用于恢复候选识别） |
 | isCancelled | bool | 否 | true/false | 是否用户终止（终止时携带 true，区分用户取消与系统清理） |
 
-> **状态映射**：`SubagentStatus::Terminated` ↔ `TaskTerminalStatus::Stopped`（契约 `ports.rs` 的文档注明了这条对应）；
-> `SubagentStatus::Completed/Failed` 分别对应 `TaskTerminalStatus::Completed/Failed`。通知里写的是
-> `completed|failed|stopped`，不要写 `terminated`。
+> **状态映射**：通知里的 `completed|failed|stopped` 来自任务登记簿的 `JobStatus`
+> （`Completed`/`Failed`/`Terminated → stopped`）。领域端口 `TaskTerminalStatus` 只有
+> `Completed`/`Failed` 两个取值——**终止不走 `finish`**，由 `TaskRuntimePort::stop` 表达。
+> `SubagentStatus::Terminated` 因此对应的是 `stopped`，不要写成 `terminated`。
+>
+> **例外：不可停止的协调任务**。后台/继承型子代理与团队成员轮次登记时声明
+> `Termination::Unsupported`（见下节“任务取消与协调任务”），登记簿没有可用的取消闭包。协同
+> 插件自己的终止/删除路径在中断 Run 之后调用适配器的 `stop`，适配器把登记簿的
+> `UnsupportedType` 翻译成一次 `finish(Failed)`（摘要固定 `terminated by caller`）：任务记录
+> 因此离开 `Running`，但它没有 `stopped` 可写。派发记录与成员名册仍以 `Terminated` 为准，两个
+> 台账的终态词汇不要混用。
 
 **task.subagent_idle**——子代理空闲
 
@@ -73,20 +87,24 @@
 | text | string | 是 | 自由文本 | 增量文本内容 |
 | isThinking | bool | 是 | true/false | 是否思考增量（true=思考增量，false=文本增量） |
 
-#### 3.3 事件实现归属说明（预留，未实现）
+#### 3.3 事件实现归属说明（已落地）
 
-> **状态**：`task.*` 四类事件当前**没有发射方、没有 SSE 映射**；`message.part.*` 由 agent_runtime 发布
-> （进程内事件名 `agent-runtime/message-part-delta|updated`），但字段以 `core-wire` 为准（见 §3.2 的草案说明）。
+> **状态（2026-12-09，团队事件回退）**：`task.*` 四类由任务注册表发射、`message.part.*` 由 agent_runtime
+> 发射，两者都已在 bootstrap 有公开投影，会出现在 SSE。协同插件**不**发布团队 SSE 事件：13 类
+> `team.*` 的声明 crate（`agent-coordination-events`）、插件内的 `TeamEventSink` 与 bootstrap 的公开
+> 投影（`agent_coordination_events.rs` 及其在 `service/public_events.rs`、`service/startup.rs` 的接入）
+> 都已随本轮回退删除。本节字段仍以 `core-wire` 为准（差异见 §3 顶部说明）。
 
-| 事件 | 计划发射方（预留接线） | 发布时机 | 当前是否会出现在 SSE |
+| 事件 | 发射方 | 发布时机 | 当前是否会出现在 SSE |
 |------|--------|---------|------|
-| task.started | Task 插件（`TaskRuntimePort::register` 受理后） | 登记任务后 | 否（Task 未落地） |
-| task.progress | 执行层每轮调 `TaskRuntimePort::progress`，由 Task 插件 emit | 每轮工具调用后 | 否 |
-| task.notification | 执行层汇总终态调 `TaskRuntimePort::finish`，由 Task 插件 emit | 终态 | 否 |
-| task.subagent_idle | **Task 插件**（并发计数归零） | 计数归零 | 否（建议改为填 `session.idle.runningSubagents`） |
+| task.started | 任务注册表（`codeagent-plugin-task-jobs`，登记事务成功后 emit） | 登记任务后 | 是（`startup.rs::task_event_mappings`） |
+| task.progress | 任务注册表（执行层上报 `progress` 后 emit） | 每轮工具调用后 | 是 |
+| task.notification | 任务注册表（终态结算后 emit） | 终态 | 是 |
+| task.subagent_idle | 任务注册表（并发计数归零） | 计数归零 | 是（载荷另带 `parentSessionID`） |
 | message.part.delta / updated | agent_runtime（Loop 流式输出/内容块快照） | 运行时 | 是（已在 bootstrap 映射） |
 
-**落地时必须做的**：按 wire DTO 校正字段、在 bootstrap 补 4 个 `EventMapping`、统一空闲事件语义。
+**落地后的约束**：字段以 `core-wire` 为准；协同层不改写 `task.*` 的字段与状态取值
+（`completed`/`failed`/`stopped`）；空闲语义只有 `task.subagent_idle` 一种，不另发。
 
 #### 3.4 事件通用约束
 
@@ -101,6 +119,24 @@
 |---|---|---|---|
 | recoverSubagent | { sessionId, agentIds: string[] } | { attempts: RecoveryAttempt[], rejectedAgentIds: string[] } | 恢复子代理（等价于 POST `/api/v2/session/{sessionID}/subagent-recovery`）：对每个 agentId 用其子会话调用 `run_agent`，不再新登记任务 |
 | terminateSubagent | { agentId } | { disposition: AbortDisposition, runId? } | 终止子代理：经任务表定位子会话后 `abort(subagent_session_id)`；彻底停止用 `dispose` |
+
+#### 4.1 任务取消与协调任务
+
+调度层的任务由运行时驱动，不是登记簿启动的进程。登记簿的取消闭包只能向生产方传递一个信号，
+而本插件的执行层并不消费这个信号；若把协调任务声明成 `CancelClosure`，通用取消接口会立刻把
+任务写成 `Terminated`，Run 却继续消耗 token，随后后台监控台账又按运行报告把派发记录结算成
+`Completed`——同一个任务在两个台账里各说各话。
+
+因此协调任务（后台/继承型子代理、团队成员轮次）登记时显式声明 `Termination::Unsupported`：
+
+- **通用任务取消**：`POST /api/v2/task/{taskId}/cancel` 与 `TaskStop` 工具都会拿到
+  `UnsupportedType`（HTTP 路由映射为 409 conflict），如实报告“这个任务不能被停止”，不会产生
+  假的终态；任务记录保持原状态，Run 不受影响。
+- **受支持的停止方式**是协同插件自己的终止/删除路径：`Subagent::terminate`（`terminateSubagent`）、
+  团队成员终止（`DELETE /api/v2/team/{team_name}/members/{member_name}`）与团队关闭/解散。
+  它们先 `abort` 活动 Run、`dispose` 实例，再把任务登记簿收尾（见上一条“例外”）。
+- 本轮**不做取消融合**（把登记簿的取消信号接到 Run 的取消令牌上）。要做融合，需要执行层把
+  任务取消与运行时中断对齐，那是独立的后续任务；在它落地之前，宁可拒绝，也不谎称已取消。
 
 ---
 

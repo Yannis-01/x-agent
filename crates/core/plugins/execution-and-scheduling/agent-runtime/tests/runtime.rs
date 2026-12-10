@@ -1518,3 +1518,49 @@ async fn task_notification_wakes_an_idle_session() {
     }
     runtime.api.shutdown(ShutdownMode::Graceful).await.unwrap();
 }
+
+/// 受理时登记父链接：Run 上下文里的继承树自根向下，且只有本节点标成当前。
+#[tokio::test]
+async fn run_context_carries_the_inheritance_tree() {
+    let test_context = support::context_test_context().await;
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+
+    let mut parent = request("parent", "start");
+    parent.agent_options.agent_id = "agent-a".into();
+    parent.agent_options.agent_name = "alpha".into();
+    runtime.run_agent(parent).await.unwrap();
+    let parent_control = calls.recv().await.unwrap();
+    let parent_tree = parent_control
+        .input
+        .agent_context
+        .inheritance_tree
+        .clone()
+        .expect("an accepted agent is registered before its run starts");
+    assert_eq!(parent_tree.agent_id.as_str(), "agent-a");
+    assert!(parent_tree.is_current);
+    assert!(parent_tree.children.is_empty());
+    parent_control.complete();
+
+    let mut child = request("child", "start");
+    child.agent_options.agent_id = "agent-b".into();
+    child.agent_options.agent_name = "beta".into();
+    child.agent_options.parent_agent_id = Some("agent-a".into());
+    runtime.run_agent(child).await.unwrap();
+    let child_control = calls.recv().await.unwrap();
+    let tree = child_control
+        .input
+        .agent_context
+        .inheritance_tree
+        .clone()
+        .expect("the child inherits the registered parent");
+    assert_eq!(tree.agent_id.as_str(), "agent-a", "the root is the parent");
+    assert!(!tree.is_current);
+    let [current] = tree.children.as_slice() else {
+        panic!("the parent has exactly one child: {tree:?}");
+    };
+    assert_eq!(current.agent_id.as_str(), "agent-b");
+    assert!(current.is_current, "only the accepted node is current");
+    child_control.complete();
+
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}

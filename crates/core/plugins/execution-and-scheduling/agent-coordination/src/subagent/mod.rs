@@ -8,9 +8,11 @@
 //! 执行实现按形态分三个文件：[`execute_sync`] 的 [`execute_sync::SyncExecution`] 阻塞到终态，
 //! [`execute_background`] 的 [`execute_background::BackgroundExecution`] 登记任务后立即返回（端口
 //! 不可用时降级同步），[`execute_inherited`] 的 [`execute_inherited::InheritedExecution`] 分叉父
-//! 会话后按后台推进（缺能力时在分叉之前拒绝）；[`result`] 的 [`result::ResultLayer`] 是台账的
-//! 唯一写入口——登记、终态去重、查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`]
-//! 在既有子代理身份上续跑（不新建会话），并据此算出恢复候选。
+//! 会话后按后台推进（缺能力时在分叉之前拒绝）；[`background_ledger`] 的
+//! [`background_ledger::BackgroundLedger`] 是异步形态唯一的等待方——受理后等终态，并按运行报告
+//! 结算任务与派发记录；[`result`] 的 [`result::ResultLayer`] 是台账的唯一写入口——登记、终态去重、
+//! 查询与批量等待；[`recovery`] 的 [`recovery::RecoveryLayer`] 在既有子代理身份上续跑（不新建
+//! 会话），并据此算出恢复候选。
 //!
 //! 模块边界按“谁拥有状态”划分：派发层不自己留计数器，终止、结果与恢复也不各自扫一遍记录，
 //! 而是共用这里的容器。定义层不缓存目录，也不决定执行形态；派发层不回查定义目录，也不建会话。
@@ -42,10 +44,11 @@
 //!
 //! # 异步形态的终态归属（裁决 50）
 //!
-//! 装配完成之前，后台与继承型子代理**不会**走到终态：它们的终态由任务服务在收场时结算，而任务
-//! 服务还没有接线。协调器在受理时把记录写成 `Running`（见 [`SubagentResults::attach_task`]），
-//! 之后不再改写它。调用方因此不能把“非终态的后台记录”当成卡死：那是正常运行中的事实，查询与
-//! 列表都会如实显示 `Running`，只有任务服务接上之后才会出现 `Completed`/`Failed`/`Terminated`。
+//! 后台与继承型子代理在受理时把记录写成 `Running`（见 [`SubagentResults::attach_task`]），此后
+//! 不再由协调器改写。终态由后台监控台账在运行收场时结算：监控任务等 `wait_submission`，按运行
+//! 报告 `finish` 任务并 `notify_terminal` 派发记录。调用方因此不能把“非终态的后台记录”当成
+//! 卡死：从受理到收场之间它就是 `Running`，只有运行报告到达（或被终止链路抢先写成
+//! `Terminated`）之后才会出现 `Completed`/`Failed`/`Terminated`。
 
 use std::sync::Arc;
 
@@ -60,8 +63,8 @@ use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeSer
 use core_contracts::{AgentId, SessionId};
 
 use self::definition::SubagentDefinition;
-use self::result::record_is_terminal;
 
+pub mod background_ledger;
 pub mod definition;
 pub mod dispatch;
 pub mod execute_background;
@@ -72,17 +75,31 @@ pub mod recovery;
 pub mod result;
 pub mod types;
 
+pub use background_ledger::BackgroundLedger;
 pub use dispatch::{DispatchLayer, PlannedDispatch, SubagentDispatch};
 pub use execute_background::BackgroundExecution;
 pub use execute_inherited::InheritedExecution;
 pub use execute_sync::{SubagentExecution, SyncExecution};
 pub use recovery::{RecoveryLayer, SubagentRecovery};
 pub use result::{
-    RESULT_MAX_CHARS, ResultLayer, SubagentResults, WAKEUP_SUMMARY_MAX_CHARS, truncate_tail,
+    BackgroundSettlement, RESULT_MAX_CHARS, ResultLayer, SubagentResults, TerminationClaim,
+    WAKEUP_SUMMARY_MAX_CHARS, truncate_tail,
 };
 
 /// 终止时写进台账的固定摘要：说明是谁结束了这次运行。
 const TERMINATED_BY_CALLER: &str = "terminated by caller";
+
+/// 一次派发结果实际落在哪个子代理标识上。
+///
+/// 同步与后台形态取计划里铸造的标识；继承型在分叉之后把记录与结果一起迁到子会话标识上，
+/// 因此这里必须读结果而不是回看计划（计划已经被执行层消费）。
+fn result_agent_id(result: &DispatchResult) -> &AgentId {
+    match result {
+        DispatchResult::Sync(sync) => &sync.agent_id,
+        DispatchResult::Background(background) => &background.agent_id,
+        DispatchResult::Inherited(inherited) => &inherited.agent_id,
+    }
+}
 
 /// 协调器的上游依赖，全部按 trait 注入，便于测试替换。
 ///
@@ -228,6 +245,38 @@ impl SubagentCoordinator {
             );
         }
     }
+
+    /// 释放一次尚未生效的终止认领：`abort`/`dispose` 失败时调用，让监控台账回到按报告结算。
+    ///
+    /// 只在 `stop` 之前调用：那一步之后终止意图已经落地，认领必须保留。释放失败只记一条固定
+    /// 告警——调用方要拿到的是原始的中断/释放错误，不是“回滚也没成功”；记录仍是活的，监控台账
+    /// 迟早会按报告结算它。
+    async fn release_claim(&self, agent_id: &AgentId) {
+        if let Err(error) = self.ports.results.release_termination(agent_id).await {
+            tracing::warn!(
+                agent_id = %agent_id,
+                code = error.code(),
+                "the termination claim could not be released after a failed termination"
+            );
+        }
+    }
+
+    /// 认领之后 `abort`/`dispose` 失败时的兜底结算：记录若已被监控台账写成终态（认领胜出、
+    /// 按设计跳过 `finish`），任务登记簿还停在 `Running`；这里补一次 `stop`，让登记簿与派发
+    /// 记录都收场。
+    ///
+    /// 只有“认领仍在、记录已终态”才补：认领被回滚（记录未收场）时监控台账会按运行报告结算，
+    /// 任务由那次结算 `finish`，这里不能抢先写第二个终态；记录早已收场同理（终止在认领之前
+    /// 就返回了，走不到这条路径）。
+    async fn stop_task_settled_by_claim(&self, agent_id: &AgentId, task_id: Option<&TaskId>) {
+        let settled_by_claim = matches!(
+            self.ports.results.record(agent_id).await,
+            Ok(record) if record.terminating && crate::subagent::result::record_is_terminal(&record)
+        );
+        if settled_by_claim {
+            self.stop_task(agent_id, task_id);
+        }
+    }
 }
 
 impl Subagent for SubagentCoordinator {
@@ -253,17 +302,18 @@ impl Subagent for SubagentCoordinator {
                 .dispatch
                 .route_and_gate(resolved, &input, &caller)
                 .await?;
-            let agent_id = plan.agent_id.clone();
+            let planned_agent_id = plan.agent_id.clone();
             // 3. 台账登记（`Pending`）：先登记再执行，起步失败也能在台账里找到这次尝试。
             self.ports.results.register(plan.clone()).await?;
             // 4. 按形态选执行实现；形态之外的差异都在实现里。
             let result = self.execution(plan.form).execute(plan).await;
             // 5. 槽位在 `execute` 返回后立即归还，理由见模块文档的裁决 48 一节。
             slot.release();
-            // 6. 台账结算：成功与失败都要落，且不改变返回给调用方的结果。
+            // 6. 台账结算：成功按结果里的实际标识结算（继承型在分叉后换成子会话标识），失败按
+            //    登记时用的计划标识结算（继承型在失败路径上会把记录迁回计划标识）。
             match &result {
-                Ok(result) => self.record_success(&agent_id, result).await,
-                Err(error) => self.record_failure(&agent_id, error).await,
+                Ok(result) => self.record_success(result_agent_id(result), result).await,
+                Err(error) => self.record_failure(&planned_agent_id, error).await,
             }
             // 7. 原样返回执行结果（包括错误）。
             result
@@ -275,9 +325,20 @@ impl Subagent for SubagentCoordinator {
     /// 归属同时比对调用方的代理与会话：同一父会话里另一个代理也不能终止别人的子代理，跨会话
     /// 的同名代理更不行（子代理标识全局唯一，但记录里的父会话才是归属的完整事实）。
     ///
-    /// 成功路径先中断再释放，然后才写台账；台账写入失败**不把已经完成的终止变成错误**——
-    /// 子代理确实已被中断，这里只记一条固定告警，并返回从台账读回的状态（读不回来时按
-    /// `Terminated` 报，因为运行时的中断已经发生）。
+    /// 第 2 步的认领是终止与运行报告之间的**裁决点**：置 `terminating` 与“是否已经收场”在同一个
+    /// 写锁内完成，先认领的一方决定终态。此后后台监控台账会把收场写成 `Terminated`，而不是运行
+    /// 报告里的 `Completed`/`Failed`（见 [`TerminationClaim`] 与 `ResultLayer::settle_background`）。
+    ///
+    /// 认领有明确的生效边界：`abort`/`dispose` 失败时终止没有成立，认领在返回错误之前回滚
+    /// （[`SubagentResults::release_termination`]），监控台账因此仍按运行报告结算；一旦走到
+    /// `stop_task`，终止意图已经落地，后面的通知失败**不**回滚认领。唯一例外是监控台账在失败
+    /// 窗口内已经按认领把记录写成 `Terminated`：回滚不会改已收场的记录，这条路径会补一次任务
+    /// `stop`，让登记簿与派发记录一起收场（见 `stop_task_settled_by_claim`）。
+    ///
+    /// 成功路径先认领、再中断、再释放，然后才写台账；台账写入失败**不把已经完成的终止变成错误**
+    /// ——子代理确实已被中断，这里只记一条固定告警，并返回从台账读回的状态（读不回来时按
+    /// `Terminated` 报，因为运行时的中断已经发生）。监控台账可能已经先写入了同一个终态：这次
+    /// 通知按“首终态生效”被忽略，属于正常的幂等收尾。
     ///
     /// `aborted`/`disposed` 如实报告这次终止动到了什么：已经收场（终态或写过终态时间）的记录两者
     /// 都是 `false`（幂等返回，不碰运行时）；`Pending` 的记录 `aborted` 为 `false`——它只登记了
@@ -297,30 +358,43 @@ impl Subagent for SubagentCoordinator {
                     agent_id: agent_id.to_string(),
                 });
             }
-            // 2. 已经收场：没有可中断的 Run，也没有可结算的排队输入。不碰运行时，幂等返回。
-            if record_is_terminal(&record) {
-                return Ok(TerminateResult {
-                    agent_id: agent_id.clone(),
-                    status: record.status,
-                    aborted: false,
-                    disposed: false,
-                });
+            // 2. 原子认领：已经收场就没有可中断的对象，幂等返回；否则置 `terminating`，此后运行报告
+            //    不能再把记录结算成 `Completed`/`Failed`。
+            match self.ports.results.claim_termination(agent_id).await? {
+                TerminationClaim::AlreadyTerminal(status) => {
+                    return Ok(TerminateResult {
+                        agent_id: agent_id.clone(),
+                        status,
+                        aborted: false,
+                        disposed: false,
+                    });
+                }
+                TerminationClaim::Claimed => {}
             }
             // 3. 先中断活动 Run、再释放实例。`abort` 是 Run 级的：实例与子会话保留，后续仍可续命。
+            //
+            //    这两步是“认领尚未生效”的窗口：它们失败时终止没有成立，运行仍在继续，认领必须
+            //    回滚，监控台账才能按运行报告结算（见第 4 步之后的注释）。例外是监控台账在失败
+            //    期间已经从运行报告醒来：认领先到，记录已被写成 `Terminated`、按设计跳过 `finish`，
+            //    此时回滚不会清掉已收场的记录，任务登记簿必须在这里补 `stop`（否则永远停在
+            //    `Running`，也没有第二个结算方）。
             let session_id = SessionId::from(agent_id.as_str());
-            self.ports
-                .runtime
-                .api
-                .abort(&session_id)
-                .await
-                .map_err(crate::error::agent_error)?;
-            self.ports
-                .runtime
-                .api
-                .dispose(&session_id)
-                .await
-                .map_err(crate::error::agent_error)?;
+            if let Err(error) = self.ports.runtime.api.abort(&session_id).await {
+                self.release_claim(agent_id).await;
+                self.stop_task_settled_by_claim(agent_id, record.task_id.as_ref())
+                    .await;
+                return Err(crate::error::agent_error(error));
+            }
+            if let Err(error) = self.ports.runtime.api.dispose(&session_id).await {
+                self.release_claim(agent_id).await;
+                self.stop_task_settled_by_claim(agent_id, record.task_id.as_ref())
+                    .await;
+                return Err(crate::error::agent_error(error));
+            }
             // 4. 后台任务按父级来源终止；没有任务编号（同步形态）时这一步什么也不做。
+            //
+            //    从这一步起终止意图已经落地：任务被 `stop`、运行不再有结算的必要，认领**不再**
+            //    回滚——即使后面的通知失败，监控台账也应把收场写成 `Terminated`。
             self.stop_task(agent_id, record.task_id.as_ref());
             // 5. 台账终态：摘要固定，说明是谁结束的。写入失败只告警——运行时的中断已经发生，
             //    不能因为记不上账就把一次成功的终止报成失败。

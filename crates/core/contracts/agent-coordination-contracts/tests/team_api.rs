@@ -7,6 +7,7 @@
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::BoxFuture;
+use agent_coordination_contracts::subagent::CallerContext;
 use agent_coordination_contracts::team::{
     AgentTeam, CreateMemberRequest, CreateTeamRequest, Identity, LivenessReport, MemberDetail,
     MemberInfo, MemberOperationResult, ModeChangeResult, SendMessageRequest, SendMessageResult,
@@ -66,6 +67,7 @@ impl AgentTeam for Stub {
 
     fn shutdown_member<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         _team_name: &'a str,
         _member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
@@ -74,6 +76,7 @@ impl AgentTeam for Stub {
 
     fn terminate_member<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         _team_name: &'a str,
         _member_name: &'a str,
     ) -> BoxFuture<'a, Result<MemberOperationResult, AgentCoordinationError>> {
@@ -82,13 +85,14 @@ impl AgentTeam for Stub {
 
     fn list_teams<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        _session: Option<&'a SessionId>,
     ) -> BoxFuture<'a, Result<Vec<TeamSummary>, AgentCoordinationError>> {
         Box::pin(async move { Err(Stub::unimplemented()) })
     }
 
     fn set_member_modes<'a>(
         &'a self,
+        _caller: &'a CallerContext,
         _request: SetMemberModesRequest,
     ) -> BoxFuture<'a, Result<ModeChangeResult, AgentCoordinationError>> {
         Box::pin(async move { Err(Stub::unimplemented()) })
@@ -162,7 +166,7 @@ fn the_port_is_object_safe() {
     ));
 
     assert!(matches!(
-        block_on(port.list_teams(&session)),
+        block_on(port.list_teams(Some(&session))),
         Err(AgentCoordinationError::Internal { .. })
     ));
     assert!(matches!(
@@ -170,11 +174,11 @@ fn the_port_is_object_safe() {
         Err(AgentCoordinationError::Internal { .. })
     ));
     assert!(matches!(
-        block_on(port.shutdown_member("refactor", "explorer")),
+        block_on(port.shutdown_member(&CallerContext::default(), "refactor", "explorer")),
         Err(AgentCoordinationError::Internal { .. })
     ));
     assert!(matches!(
-        block_on(port.terminate_member("refactor", "explorer")),
+        block_on(port.terminate_member(&CallerContext::default(), "refactor", "explorer")),
         Err(AgentCoordinationError::Internal { .. })
     ));
     assert!(matches!(
@@ -215,10 +219,13 @@ fn the_request_shaped_methods_are_reachable_through_the_port() {
     }));
     assert!(matches!(sent, Err(AgentCoordinationError::Internal { .. })));
 
-    let modes = block_on(port.set_member_modes(SetMemberModesRequest {
-        team_name: "refactor".into(),
-        changes: Vec::new(),
-    }));
+    let modes = block_on(port.set_member_modes(
+        &CallerContext::default(),
+        SetMemberModesRequest {
+            team_name: "refactor".into(),
+            changes: Vec::new(),
+        },
+    ));
     assert!(matches!(
         modes,
         Err(AgentCoordinationError::Internal { .. })

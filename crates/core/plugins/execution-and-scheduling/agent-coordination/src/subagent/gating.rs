@@ -20,14 +20,16 @@
 //!
 //! # 计数器归属
 //!
-//! 计数器由门控自持（设计 §9 裁决 5）；任务运行时落地后改由 `QuotaReservation` 承担，
-//! 届时这里只保留深度校验。
+//! 计数器由门控自持（设计 §9 裁决 5）；任务运行时适配器接上后，并发配额由登记册在
+//! `start` 内结算，届时这里只保留深度校验。
 //!
 //! # 台账不会过期（裁决 49）
 //!
 //! 按父会话的计数与记录、按子代理的深度**都不会被逐条淘汰**：它们活在进程里，随插件代次一起
 //! 销毁——装配任务里的 `defer` 在代次退出时回收整份门控，不需要（也不允许）由某条派发路径
 //! 顺手删除别的会话的记录。因此这里的“只增不减”是有意的生命周期约定，不是遗漏。
+//! 唯一的“改键”是继承型分叉的 [`DispatchGate::rekey_record`]：记录与深度从分叉前铸造的计划
+//! 标识迁到子会话标识，条数不变，只是换一个键。
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -216,6 +218,44 @@ impl DispatchGate {
             }
         }
         None
+    }
+
+    /// 把一条派发记录与它的深度登记迁到新的子代理标识上。
+    ///
+    /// 继承型 fork 先由派发层铸造计划标识，分叉之后才知道真正的子会话标识；契约要求派发记录的
+    /// 键与深度登记都取**子会话标识**，因此在分叉与父链接校验之后、任何按标识定位记录的步骤
+    /// 之前调用本方法。记录本身（父会话分组、计划字段、时间戳）原样保留，只改键与
+    /// [`DispatchPlan::agent_id`](crate::subagent::types::DispatchPlan::agent_id)。
+    ///
+    /// 返回 `false` 表示旧标识没有登记（直接的执行层调用不走协调器的登记步骤）：调用方不必
+    /// 把它当成失败，台账里本来就没有可迁移的对象。`from == to` 时什么也不做并返回 `true`。
+    ///
+    /// 两把锁分开取：记录与深度各自独立，顺序固定为“先记录、后深度”，与其它路径的取锁顺序
+    /// 一致（都不嵌套持有）。
+    pub fn rekey_record(&self, from: &AgentId, to: AgentId) -> bool {
+        if *from == to {
+            return true;
+        }
+        let moved = {
+            let mut sessions = write(&self.counters.sessions);
+            let mut moved = false;
+            for state in sessions.values_mut() {
+                if let Some(mut record) = state.records.remove(from) {
+                    record.plan.agent_id = to.clone();
+                    state.records.insert(to.clone(), record);
+                    moved = true;
+                    break;
+                }
+            }
+            moved
+        };
+        if moved {
+            let mut depths = write(&self.counters.depths);
+            if let Some(depth) = depths.remove(from) {
+                depths.insert(to, depth);
+            }
+        }
+        moved
     }
 
     /// 深度校验；超限即拒绝，不碰任何计数。

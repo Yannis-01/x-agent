@@ -19,41 +19,38 @@
 //! # 只给 leader 注入
 //!
 //! 附件按 `AttachmentContext.session_id` 查缓存，缓存里只有 leader 会话的条目：成员的团队身份由
-//! 邮箱排空与审批链路注入，不在静态段里重复。静态段名固定为 [`SECTION_NAME`]，同一服务只允许
-//! 注册一次。
+//! 邮箱注入与审批链路负责，不在静态段里重复。静态段名固定为 [`SECTION_NAME`]。
+//!
+//! 注册与注销的编排在父模块（`team::attachments`）：本模块只提供静态段的内容、缓存与
+//! `TeamContextSerializer`，不直接向附件服务登记任何东西。
 //!
 //! # 序列化
 //!
-//! 收集结果写进转录时，附件服务按 [`AttachmentType`] 分发到已注册的序列化服务。本模块注册
-//! `TeamContextSerializer`，把 [`TeamContextAttachment`] 渲染成**一条文本消息**（固定表头 +
-//! 团队名 + 每行成员），不写附件块、不带任何路径：
+//! 收集结果写进转录时，附件服务按 [`AttachmentType`] 分发到已注册的序列化服务。本模块提供
+//! `TeamContextSerializer`（经 [`serializer`] 交给父模块登记），把 [`TeamContextAttachment`]
+//! 渲染成**一条文本消息**（固定表头 + 团队名 + 每行成员），不写附件块、不带任何路径：
 //!
 //! - 附件服务对未注册类型的字符串负载有兜底序列化，但兜底会包成附件块，而模型接入层只转发
 //!   文本、工具调用与两种系统内容；遇到附件块会在发出请求前报参数校验错误，对话就停在那里。
-//! - 契约没有"注销序列化服务"的接口，因此序列化服务按**代次**登记一次：同一服务上第二次
-//!   [`register`] 返回 [`AgentCoordinationError::Internal`]，不静默覆盖；静态段则可用
-//!   [`unregister`] 在代次退出时注销。
+//! - 契约没有"注销序列化服务"的接口，因此同一服务上第二次登记同一类型会拿到"已注册"。父模块
+//!   把这种拒绝当作**幂等**（记 DEBUG 后继续），与第二代的静态段登记互不牵连。
 
 use std::collections::HashMap;
 use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::BoxFuture;
-use agent_coordination_contracts::team::MemberStatus;
+use agent_coordination_contracts::team::{Identity, MemberStatus};
 use agent_runtime_contracts::execution_and_scheduling::AgentError;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
 use context_management_contracts::context::context_attachments::{
-    Attachment, AttachmentContext, AttachmentSectionHandle, AttachmentSerializeService,
-    AttachmentType, StaticAttachmentProvider,
+    Attachment, AttachmentSerializeService, AttachmentType,
 };
-use context_management_contracts::context::service::context_attachments::ContextAttachmentsService;
-use context_management_contracts::session::{
-    Message, MessageBlock, MessageId, MessageKind, MessageRole, SessionError,
-};
+use context_management_contracts::session::{Message, SessionError};
 use core_contracts::SessionId;
 
-use super::archive::TeamArchive;
-use super::observed_status;
+use crate::team::archive::TeamArchive;
+use crate::team::observed_status;
 
 /// 静态附件段的名称；附件服务按名称去重，因此同一运行时内是唯一的。
 pub const SECTION_NAME: &str = "team_context";
@@ -64,11 +61,6 @@ pub const SECTION_NAME: &str = "team_context";
 const HEADER: &str = "Team context (the member roster the leader sees every turn):\n";
 /// 团队名那一行的固定前缀：与表头同语言，名字本身由档案给出。
 const TEAM_LABEL: &str = "team: ";
-/// 第二次注册时的固定说明：契约没有注销序列化服务的接口，重复注册只能拒绝。
-const ALREADY_REGISTERED: &str =
-    "the team context attachment service is already registered for this generation";
-/// 静态段注册失败时的固定说明（空名或重名）。
-const SECTION_UNAVAILABLE: &str = "the team context attachment section could not be registered";
 /// 负载类型不符时的固定说明：说明哪里不符预期，不转发上游内容。
 const WRONG_PAYLOAD: &str = "the attachment payload is not a team context";
 
@@ -106,15 +98,25 @@ pub trait TeamContextSource: Send + Sync {
     fn snapshot(&self, session_id: &SessionId) -> Option<TeamContextAttachment>;
 }
 
-/// 进程内的团队上下文快照：按会话索引，供静态段同步读取。
+/// 进程内的团队上下文快照：按会话索引，供静态段同步读取；同时缓存 leader 身份反查的结果。
 ///
 /// 缓存不是事实源，只是"上一次求值的结果"：名册、颜色或状态变化后必须重新
 /// [`TeamContextCache::refresh`]，否则静态段会继续注入旧名册。锁只保护一次查表/替换，临界区
 /// 不跨 `await`。
+///
+/// # 为什么也缓存 leader 身份
+///
+/// leader 会话没有归属指针（裁决 96），身份反查只能枚举档案里的每一支团队。两个动态 Mapper
+/// 会对每个会话都反查一次，普通会话（不属于任何团队）因此会在每个 `TurnStart` 与
+/// `ContextAssembly` 各付一次全量档案扫描。这里把"某会话是否领队"按会话缓存（`Some(None)`
+/// 表示已确认不领队），并把失效责任交给协调器：**任何一次档案写入之后**都要丢弃相关条目
+/// （见 [`TeamCoordinator`](crate::team::TeamCoordinator) 的 `refresh_cache` / `disband_team_as`）。
 #[derive(Debug, Default)]
 pub struct TeamContextCache {
     /// 按 leader 会话索引的快照。
     entries: RwLock<HashMap<SessionId, TeamContextAttachment>>,
+    /// 按会话缓存的 leader 身份反查结果：`Some(None)` 表示"已确认不领队"。
+    leader_identities: RwLock<HashMap<SessionId, Option<Identity>>>,
 }
 
 impl TeamContextCache {
@@ -138,9 +140,35 @@ impl TeamContextCache {
         self.write().remove(session_id).is_some()
     }
 
-    /// 清空全部快照（代次退出时用）。
+    /// 清空全部快照与 leader 身份缓存（代次退出时用）。
     pub fn clear_all(&self) {
         self.write().clear();
+        self.clear_leader_identities();
+    }
+
+    /// 读取一个会话的 leader 身份缓存。
+    ///
+    /// 返回 `Some(entry)` 表示有缓存：`entry` 为 `Some(identity)` 是 leader，`None` 是"已确认
+    /// 不领队"。外层 `None` 表示从未反查过（或缓存已被档案写入清掉）。
+    pub fn cached_leader_identity(&self, session_id: &SessionId) -> Option<Option<Identity>> {
+        self.leader_read().get(session_id).cloned()
+    }
+
+    /// 写入一个会话的 leader 身份反查结果；`None` 表示"该会话不领队"。
+    pub fn set_leader_identity(&self, session_id: SessionId, identity: Option<Identity>) {
+        self.leader_write().insert(session_id, identity);
+    }
+
+    /// 丢弃一个会话的 leader 身份缓存（档案写入之后调用）。
+    pub fn forget_leader_identity(&self, session_id: &SessionId) {
+        self.leader_write().remove(session_id);
+    }
+
+    /// 丢弃全部 leader 身份缓存，但保留名册快照（孤儿回收之后用）。
+    ///
+    /// 回收删除的是别的会话的团队；名册快照属于仍然活着的 leader，不能一起清掉。
+    pub fn clear_leader_identities(&self) {
+        self.leader_write().clear();
     }
 
     /// 重新求值一个会话并刷新缓存：求值到 `Some` 就写入，`None` 就清掉旧条目。
@@ -181,72 +209,34 @@ impl TeamContextCache {
             .write()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
+
+    /// 取 leader 身份缓存的读锁；中毒处置同 [`TeamContextCache::read`]。
+    fn leader_read(&self) -> RwLockReadGuard<'_, HashMap<SessionId, Option<Identity>>> {
+        self.leader_identities
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// 取 leader 身份缓存的写锁；中毒处置同 [`TeamContextCache::read`]。
+    fn leader_write(&self) -> RwLockWriteGuard<'_, HashMap<SessionId, Option<Identity>>> {
+        self.leader_identities
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
 }
 
-/// 注册静态段与序列化服务；返回注销静态段用的句柄。
+/// 造一份 `AttachmentType::TeamContext` 的序列化服务，交给父模块登记。
 ///
-/// 两步都按代次登记，且都**只允许一次**：同一服务上第二次调用返回
-/// [`AgentCoordinationError::Internal`]（契约没有注销序列化服务的接口，重复登记只能拒绝）。
-/// 静态段注册失败时序列化服务已登记、无法撤回，本函数同样返回 `Internal` 并保留这一事实——
-/// 下一次 [`register`] 会因序列化服务重复而失败，因此不会出现"两个静态段共用一组序列化器"。
-///
-/// # 错误
-///
-/// - 序列化服务已登记、静态段名已被占用：`Internal`（固定说明，不含上游自由文本）。
-pub fn register(
-    attachments: &ContextAttachmentsService,
-    teams: Arc<dyn TeamContextSource>,
-) -> Result<AttachmentSectionHandle, AgentCoordinationError> {
-    attachments
-        .api
-        .register_attachment_serialize_service(
-            AttachmentType::TeamContext,
-            Box::new(TeamContextSerializer),
-        )
-        .map_err(|_| AgentCoordinationError::Internal {
-            detail: ALREADY_REGISTERED.to_owned(),
-        })?;
-    let provider: Arc<StaticAttachmentProvider> =
-        Arc::new(
-            move |context: &AttachmentContext| match teams.snapshot(&context.session_id) {
-                Some(payload) => vec![Attachment {
-                    r#type: AttachmentType::TeamContext,
-                    content: Arc::new(payload),
-                }],
-                None => Vec::new(),
-            },
-        );
-    attachments
-        .api
-        .register_static_section(SECTION_NAME, provider)
-        .map_err(|_| AgentCoordinationError::Internal {
-            detail: SECTION_UNAVAILABLE.to_owned(),
-        })
-}
-
-/// 注销静态段；句柄已失效或本就不存在时静默返回。
-///
-/// 契约把"句柄不存在"定义为 `Ok`，因此这里不返回错误：代次退出时重复注销不该变成一次失败。
-///
-/// # 代次退出的收尾义务
-///
-/// 注销**只**移除静态段，不回收另外两样东西，调用方必须自己收尾：
-///
-/// 1. **序列化服务留在这一代里**：契约没有注销 `AttachmentType::TeamContext` 序列化器的接口，
-///    因此同一 `ContextAttachmentsService` 上再也 [`register`] 不成功（第二次调用返回
-///    [`AgentCoordinationError::Internal`]）。代次退出时应当丢弃整个附件服务；只要它还在，下一次
-///    注册就必须换服务的代次，而不是重试同一个。
-/// 2. **缓存要清空**：静态段注销后不会再有请求求值本段，但 [`TeamContextCache`] 仍持有名册快照，
-///    持有它的组件（协调器的 source）在代次退出时必须把它丢掉或 [`TeamContextCache::clear_all`]，
-///    否则下一个代次读到的是上一代的成员名册。
-pub fn unregister(attachments: &ContextAttachmentsService, handle: AttachmentSectionHandle) {
-    let _ = attachments.api.unregister_static_section(handle);
+/// 每次调用都新造一个实例：序列化器本身没有状态，重复登记由父模块按幂等处理（见模块文档的
+/// "序列化"一节）。
+pub(crate) fn serializer() -> Box<dyn AttachmentSerializeService> {
+    Box::new(TeamContextSerializer)
 }
 
 /// 生产装配用的团队上下文来源：异步求值读档案与运行时，同步快照读协调器的缓存。
 ///
-/// 它就是 [`TeamCoordinator`](super::TeamCoordinator) 的 `TeamPorts::team_context` 的实现，同时
-/// 也是静态段注册时交给 [`register`] 的 `Arc<dyn TeamContextSource>`：
+/// 它就是 [`TeamCoordinator`](crate::team::TeamCoordinator) 的 `TeamPorts::team_context` 的实现，同时
+/// 也是静态段注册时交给 [`register`](super::register) 的 `Arc<dyn TeamContextSource>`：
 ///
 /// - [`TeamContextSource::team_context`]：按 leader 会话找到团队，把名册逐行求值成
 ///   [`TeamContextAttachment`]。这是**唯一**的求值点，协调器在 `create_team` / `create_member` /
@@ -274,7 +264,7 @@ pub struct CoordinatorTeamContext {
 impl CoordinatorTeamContext {
     /// 用档案层、运行时服务与**共享的**缓存构造求值来源。
     ///
-    /// `cache` 必须与 [`TeamCoordinator::with_cache`](super::TeamCoordinator::with_cache) 用的是同一
+    /// `cache` 必须与 [`TeamCoordinator::with_cache`](crate::team::TeamCoordinator::with_cache) 用的是同一
     /// 个实例：协调器往它写，静态段从它读。
     pub fn new(
         archive: Arc<dyn TeamArchive>,
@@ -377,25 +367,9 @@ fn render_message(payload: &TeamContextAttachment) -> Message {
         text.push_str(line);
         text.push('\n');
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    Message {
-        id: MessageId(id.clone()),
-        uuid: id,
-        role: MessageRole::User,
-        kind: MessageKind::Attachment,
-        content: vec![MessageBlock::Text(text)],
-        timestamp: chrono::Utc::now().to_rfc3339(),
-        model_response_id: None,
-        usage: None,
-        synthesized: false,
-        is_api_error: false,
-        stop_reason: None,
-        is_persist: true,
-        is_mute: false,
-        meta: Default::default(),
-    }
+    super::text_message(text)
 }
 
 #[cfg(test)]
-#[path = "../../tests/unit/team/attachments/tests.rs"]
+#[path = "../../../tests/unit/team/attachments/team_context/tests.rs"]
 mod tests;

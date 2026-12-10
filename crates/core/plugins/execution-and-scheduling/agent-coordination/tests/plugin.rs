@@ -22,42 +22,53 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use agent_coordination_contracts::AgentCoordinationService;
-use agent_coordination_contracts::subagent::CallerContext;
+use agent_coordination_contracts::subagent::{CallerContext, SubagentStatus};
 use agent_coordination_contracts::team::{CreateMemberRequest, CreateTeamRequest, MemberStatus};
 use agent_runtime_contracts::execution_and_scheduling::VisibilityStatus;
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use codeagent_plugin_task_jobs::plugin::jobs::{TaskJobsPlugin, TaskJobsPluginConfig};
 use context_management_contracts::context::context_attachments::{
-    AttachmentContext, AttachmentType, CollectType,
+    Attachment, AttachmentCollectPayload, AttachmentCollectPhase, AttachmentContext,
+    AttachmentType, CollectType,
 };
+use context_management_contracts::context::service::context_attachments::AttachmentCollectEvent;
+use context_management_contracts::pending_deps::QuerySource;
 use context_management_contracts::session::service::{SessionMetaService, SessionService};
 use cordis_plugin_sdk::sdk::PropertyContextExt;
 use cordis_plugin_sdk::{
     Context, FiberHandle, FiberState, PreparedPlugin, Runtime, ServiceVisibility,
 };
 use core_contracts::{
-    AgentId, CallContext, ModelRef, RequestId, SessionId, SubjectId, ToolCallId, TraceId,
+    AgentId, CallContext, CancellationToken, ModelRef, RequestId, SessionId, SubjectId, ToolCallId,
+    TraceId, TurnId,
 };
 use fs_contracts::FileSystemService;
-use serde_json::json;
+use serde_json::{Value, json};
 use storage_contracts::StorageService;
 use subagent_management_contracts::SubagentCatalogService;
+use task_jobs_contracts::services::TaskJobsService;
+use task_jobs_contracts::{JobId, JobKind, JobStatus, OutputMode};
 use tempfile::TempDir;
 use tool_execution_contracts::{
     ToolAccessPolicy, ToolAuthority, ToolCall, ToolCallContext, ToolGateway, ToolName, ToolOutcome,
     ToolPreparation, ToolRuntimeService,
 };
 
-use codeagent_plugin_agent_coordination::team::TeamContextAttachment;
+use codeagent_plugin_agent_coordination::team::{
+    TeamContextAttachment, TeammateHeartbeatAttachment, TeammateMailboxAttachment,
+};
 use codeagent_plugin_agent_coordination::{
     AgentCoordinationConfig, AgentCoordinationPlugin, GateSettings,
 };
 
 use support::cordis::{Provides, ProvidesEmpty};
+use support::fake_http::{FakeHttpServer, http_service};
 use support::fake_services::{
     DiskFileStore, DiskJsonl, FakeAgentRuntime, FakeAttachments, FakeCatalog, FakeFeatureFlags,
     FakeSession, FakeSessionMeta, FakeToolRuntime, agent_runtime_service, catalogue_service,
     session_meta_service, session_service, storage_service, tool_runtime_service,
 };
+use support::fake_task_jobs::FakeTaskJobs;
 
 /// 用例里的 leader 会话标识。
 const LEADER_SESSION: &str = "parent-session";
@@ -67,6 +78,8 @@ const LEADER_AGENT: &str = "lead";
 const TEAM: &str = "refactor";
 /// 用例里的成员名。
 const MEMBER: &str = "explorer";
+/// 不属于任何团队的会话标识。
+const OTHER_SESSION: &str = "other-session";
 /// 轮次/状态等待的上限：足够宽松，只用来在对实现不满意时报错而不是挂住。
 const WAIT_TIMEOUT: Duration = Duration::from_secs(5);
 /// 轮次/状态轮询间隔。
@@ -95,6 +108,14 @@ struct PluginHarness {
     attachments: FakeAttachments,
     /// 特性开关替身：团队开关。
     flags: FakeFeatureFlags,
+    /// 任务注册表替身：脚本化登记结果与启动闭包给出的输出位置。
+    task_jobs: FakeTaskJobs,
+    /// 任务注册表的挂载形状（见 [`TaskJobsMount`]）。
+    task_jobs_mount: TaskJobsMount,
+    /// 真实任务注册表插件发布的服务槽：只在 [`TaskJobsMount::Real`] 下存在。
+    published_task_jobs: Option<Arc<TaskJobsService>>,
+    /// 真实任务注册表插件的代次句柄：与协同插件一起在用例结束时退役。
+    task_jobs_fiber: Option<FiberHandle>,
     /// 临时目录：`Drop` 时清理。
     directory: TempDir,
     /// 宿主铸造的工具授权：注册范围与工具调用上下文都来自它。
@@ -113,6 +134,20 @@ struct PluginHarness {
     fiber: Option<FiberHandle>,
     /// 挂载时用的工具运行时服务句柄：用例用它按真实路径调用工具。
     tool_runtime: Option<Arc<ToolRuntimeService>>,
+}
+
+/// 任务注册表的挂载形状。
+///
+/// 三种形状对应装配的三个分支：完全不挂（禁用桩、后台请求降级同步）、挂脚本化替身（断言适配器
+/// 发出的登记/结算形状）、挂真实 `task-jobs` 插件（验证适配器与真实注册表之间的接缝）。
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum TaskJobsMount {
+    /// 不挂：任务运行时退回禁用桩。
+    Absent,
+    /// 挂脚本化替身：只验证适配器发出的调用。
+    Fake,
+    /// 挂真实插件：不替换 `TaskJobs`，也不替换 `TaskRuntimePort`。
+    Real,
 }
 
 /// 一个必需服务的挂载形状。
@@ -153,6 +188,10 @@ impl PluginHarness {
             meta: FakeSessionMeta::new(),
             attachments: FakeAttachments::new(),
             flags: FakeFeatureFlags::new(),
+            task_jobs: FakeTaskJobs::new(),
+            task_jobs_mount: TaskJobsMount::Absent,
+            published_task_jobs: None,
+            task_jobs_fiber: None,
             directory: TempDir::new().expect("a temporary directory is available"),
             authority: Arc::new(ToolAuthority::new()),
             session_meta_mount: Mount::Published,
@@ -195,9 +234,44 @@ impl PluginHarness {
             }
             Mount::Empty => mount_empty::<SessionMetaService>(&context).await?,
         }
+        // HTTP 服务器是必需依赖（七条 REST 的挂载点）：装配只取它的 `registrar_for`，不监听端口。
+        mount_service(&context, http_service(&FakeHttpServer::new())).await?;
         // 可选服务。
         if self.mount_attachments {
             mount_service(&context, self.attachments.service()).await?;
+        }
+        match self.task_jobs_mount {
+            TaskJobsMount::Absent => {}
+            TaskJobsMount::Fake => {
+                mount_service(
+                    &context,
+                    Arc::new(TaskJobsService::new(Arc::new(self.task_jobs.clone()))),
+                )
+                .await?;
+            }
+            TaskJobsMount::Real => {
+                let prepared = PreparedPlugin::prepare(
+                    TaskJobsPlugin,
+                    TaskJobsPluginConfig {
+                        enabled: true,
+                        max_running_per_session: 4,
+                        output_limit: 1024 * 1024,
+                        termination_grace: Duration::from_millis(100),
+                        output_root: self.directory.path().join("task-outputs"),
+                        events: Arc::new(|_event| {}),
+                    },
+                )
+                .map_err(|error| io::Error::other(error.to_string()))?;
+                let fiber = context.spawn(prepared).await.map_err(io::Error::other)?;
+                self.published_task_jobs = Some(
+                    context
+                        .reflect()
+                        .get::<TaskJobsService>(ServiceVisibility::Published)
+                        .expect("the reflection lookup succeeds")
+                        .expect("the task registry service slot is published"),
+                );
+                self.task_jobs_fiber = Some(fiber);
+            }
         }
         if let Some(on) = match self.team_flag {
             TeamFlag::On => Some(true),
@@ -240,6 +314,11 @@ impl PluginHarness {
         self.published().expect("the service slot is published")
     }
 
+    /// 运行时根上下文：用例在它上面派发附件收集 waterfall（与上游插件的入口一致）。
+    fn context(&self) -> &Context {
+        self.context.as_ref().expect("the harness is mounted")
+    }
+
     /// 工具运行时服务句柄（挂载时交给插件的那一份）。
     fn tool_runtime(&self) -> Arc<ToolRuntimeService> {
         self.tool_runtime
@@ -248,13 +327,32 @@ impl PluginHarness {
             .clone()
     }
 
-    /// 卸载被测插件。
+    /// 真实任务注册表插件的服务槽：只有 [`TaskJobsMount::Real`] 下才存在。
+    fn task_jobs_service(&self) -> Arc<TaskJobsService> {
+        self.published_task_jobs
+            .as_ref()
+            .expect("the real task-jobs plugin is mounted")
+            .clone()
+    }
+
+    /// 卸载被测插件；真实任务注册表插件（如果挂了）在同一处退役。
     async fn dispose(&mut self) {
         let fiber = self.fiber.take().expect("the plugin is mounted");
         tokio::time::timeout(WAIT_TIMEOUT, fiber.dispose())
             .await
             .expect("the dispose completes: the defer cancels and joins every member round")
             .expect("the fiber disposes without an error");
+        if let Some(fiber) = self.task_jobs_fiber.take() {
+            let report = tokio::time::timeout(WAIT_TIMEOUT, fiber.dispose())
+                .await
+                .expect("the task-jobs dispose completes")
+                .expect("the task-jobs fiber disposes without an error");
+            assert!(
+                report.cleanup_failures.is_empty(),
+                "the task registry retires cleanly: {:?}",
+                report.cleanup_failures
+            );
+        }
     }
 
     /// 当前工具名（在册，按登记顺序）。
@@ -377,6 +475,40 @@ fn attachment_context(session_id: &str) -> AttachmentContext {
     }
 }
 
+/// 经工具运行时调用一次 `Agent`，返回结构化载荷。
+///
+/// 走的是真实路径：工具运行时准备 → 调用注册的定义 → 返回结构化值。用例只关心载荷，因此把
+/// "准备是即时的、结果是值"这两条前置断言收在这里，与既有同步派发用例保持同一口径。
+async fn invoke_agent(harness: &PluginHarness, arguments: Value) -> Value {
+    let runtime = harness.tool_runtime();
+    let prepared = runtime
+        .prepare(
+            ToolCall {
+                call_id: ToolCallId::new("call-agent"),
+                name: ToolName::new("Agent").expect("constant tool name"),
+                arguments,
+            },
+            harness.call_context(),
+        )
+        .await
+        .expect("the tool runtime accepts the call");
+    let ToolPreparation::Ready(prepared) = prepared else {
+        panic!("a registered tool is prepared, not settled up front");
+    };
+    let result = runtime
+        .invoke(prepared)
+        .await
+        .expect("the tool body returns a value");
+    let Ok(ToolOutcome::Completed(tool_result)) = result.outcome() else {
+        panic!("the agent call produces a value: {:?}", result.outcome());
+    };
+    tool_result
+        .structured
+        .as_ref()
+        .expect("the produced payload is structured")
+        .clone()
+}
+
 /// 只收集事件正文的 tracing 订阅器：用来断言固定诊断真的打出来了。
 ///
 /// 用例跑在 `#[tokio::test]` 的 current_thread 运行时上，装配的 `apply` 与 defer 都在同一线程执行，
@@ -485,7 +617,7 @@ async fn mounting_publishes_the_slot_and_registers_four_tools() {
         "every registration is enabled: a disabled one is invisible to the model"
     );
 
-    // 静态段：附件服务在位时注册一次静态段与一次序列化器。
+    // 静态段：附件服务在位时注册一次静态段与三个序列化器（名册、邮箱、存活状态）。
     assert_eq!(
         harness.attachments.section_names(),
         vec!["team_context".to_owned()],
@@ -493,8 +625,12 @@ async fn mounting_publishes_the_slot_and_registers_four_tools() {
     );
     assert_eq!(
         harness.attachments.serializer_types(),
-        vec![AttachmentType::TeamContext],
-        "the team context serializer is registered once"
+        vec![
+            AttachmentType::TeamContext,
+            AttachmentType::TeammateMailbox,
+            AttachmentType::TeammateHeartbeatStatus,
+        ],
+        "every team attachment type gets its serializer once"
     );
 
     // 建队会经真实求值端口刷新缓存，静态段因此对本会话产出一个附件。
@@ -754,7 +890,15 @@ async fn terminating_a_member_cancels_its_round_through_the_shared_ledger() {
     // 终止走关闭协调器：它要取消的正是生命周期层派生的那一轮——只有共享同一份台账才做得到。
     let terminated = service
         .team
-        .terminate_member(TEAM, MEMBER)
+        .terminate_member(
+            &CallerContext {
+                session_id: SessionId::from(LEADER_SESSION),
+                agent_id: AgentId::from(LEADER_AGENT),
+                agent_type: None,
+            },
+            TEAM,
+            MEMBER,
+        )
         .await
         .expect("the member is terminated");
     assert_eq!(
@@ -838,6 +982,231 @@ async fn a_tool_call_through_the_tool_runtime_dispatches_a_sync_subagent() {
 }
 
 #[tokio::test]
+async fn a_background_request_without_a_task_registry_degrades_to_sync() {
+    // 宿主没有任务注册表：装配注入禁用桩，后台请求按同步执行——降级语义不能被这次改造改掉。
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    harness
+        .agent
+        .script_completed("the subagent finished in the foreground");
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "review",
+            "prompt": "say hi",
+            "run_in_background": true
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        payload["form"], "sync",
+        "without a registry the request degrades to a synchronous run: {payload}"
+    );
+    assert_eq!(
+        payload["content"],
+        "the subagent finished in the foreground"
+    );
+    assert!(
+        payload["task_id"].is_null(),
+        "a degraded run registers no task"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_background_request_registers_the_task_in_the_mounted_registry() {
+    // 注册表在位的宿主：装配选真实适配器，后台请求经注册表登记，任务编号回到工具载荷。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Fake;
+    harness.mount().await.expect("the assembly succeeds");
+
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+
+    assert_eq!(
+        payload["form"], "background",
+        "a mounted registry keeps the request in the background: {payload}"
+    );
+    assert_eq!(
+        payload["task_id"], "task-1",
+        "the id the registry allocated is carried into the tool payload"
+    );
+
+    let specs = harness.task_jobs.started_specs();
+    assert_eq!(specs.len(), 1, "exactly one task is registered");
+    let spec = &specs[0];
+    assert_eq!(
+        spec.kind,
+        JobKind::Managed,
+        "the coordinated task is producer driven"
+    );
+    assert_eq!(spec.label, "explore", "the description is the label");
+    // 装配层只看得到派发链路的登记口径：后台派发把 `owner` 与 `parent_session_id` 都填成调用方
+    // 会话，因此这里两者相等是**被测行为**，不是夹具偷懒；`owner` 与 `parent` 取值不同的守卫在
+    // `tests/unit/ports/task_jobs/tests.rs` 的 `registration()` 夹具里。
+    assert_eq!(
+        spec.owner,
+        SessionId::from(LEADER_SESSION),
+        "the registry owner is the parent/leader session"
+    );
+    assert_eq!(
+        spec.parent_session_id,
+        Some(SessionId::from(LEADER_SESSION)),
+        "the direct parent session is passed through"
+    );
+    assert_eq!(
+        spec.output,
+        OutputMode::Append,
+        "the producer appends its own output"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn a_background_subagent_settles_the_real_task_registry_and_the_dispatch_record_together() {
+    // 接缝用例：不替换 `TaskJobs`，也不替换 `TaskRuntimePort`。挂真实 `task-jobs` 插件与协同
+    // 插件，后台派发 → 注册表登记 → 后台监控台账等终态并结算 → 两个台账对同一个终态达成一致。
+    let mut harness = PluginHarness::new();
+    harness.task_jobs_mount = TaskJobsMount::Real;
+    harness.mount().await.expect("the assembly succeeds");
+    harness
+        .agent
+        .script_completed("the subagent finished the review");
+    let registry = harness.task_jobs_service();
+    let owner = SessionId::from(LEADER_SESSION);
+
+    // 把终态等待挂起：登记已经发生、结算还没有，因此可以观察两边都在跑。
+    harness.agent.hold_waits();
+    let payload = invoke_agent(
+        &harness,
+        json!({
+            "description": "explore",
+            "prompt": "explore the repository",
+            "run_in_background": true
+        }),
+    )
+    .await;
+    assert_eq!(payload["form"], "background", "{payload}");
+    let agent_id = AgentId::from(
+        payload["agent_id"]
+            .as_str()
+            .expect("the payload names the subagent"),
+    );
+    let task_id = payload["task_id"]
+        .as_str()
+        .expect("the payload carries the task id")
+        .to_owned();
+
+    // 注册表里真的有一条同编号的任务，此刻仍在运行。
+    let listed = registry.registry().list(&owner);
+    assert_eq!(
+        listed.len(),
+        1,
+        "the registry registered the dispatch: {listed:?}"
+    );
+    assert_eq!(
+        listed[0].id.as_str(),
+        task_id,
+        "the task id in the tool payload is the registry id"
+    );
+    assert_eq!(
+        listed[0].status,
+        JobStatus::Running,
+        "the run is still in flight: {listed:?}"
+    );
+
+    let running = harness
+        .service()
+        .subagent
+        .get_subagent_result(&agent_id)
+        .await
+        .expect("the dispatch ledger answers");
+    assert_eq!(
+        running.task_id.as_ref().map(|id| id.as_str()),
+        Some(task_id.as_str()),
+        "the dispatch record carries the same task id"
+    );
+    assert_eq!(
+        running.status,
+        SubagentStatus::Running,
+        "the dispatch record is running while the round is held"
+    );
+
+    // 放行终态：后台监控台账等 `wait_submission`、结算注册表，然后写派发记录。
+    harness.agent.release_waits();
+    let mut waited = Duration::ZERO;
+    loop {
+        let job = registry.registry().get(&JobId::new(task_id.clone()));
+        let record = harness
+            .service()
+            .subagent
+            .get_subagent_result(&agent_id)
+            .await
+            .expect("the dispatch ledger answers");
+        if job.as_ref().is_some_and(|job| job.status.is_terminal())
+            && matches!(
+                record.status,
+                SubagentStatus::Completed | SubagentStatus::Failed | SubagentStatus::Terminated
+            )
+        {
+            break;
+        }
+        assert!(
+            waited < WAIT_TIMEOUT,
+            "timed out waiting for the registry and the dispatch record to settle"
+        );
+        tokio::time::sleep(WAIT_POLL).await;
+        waited += WAIT_POLL;
+    }
+
+    let job = registry
+        .registry()
+        .get(&JobId::new(task_id.clone()))
+        .expect("the registry still lists the settled task");
+    let record = harness
+        .service()
+        .subagent
+        .get_subagent_result(&agent_id)
+        .await
+        .expect("the dispatch ledger answers");
+
+    // 两个台账写出同一个终态与同一句摘要：适配器没有在两边各说各话。
+    assert_eq!(
+        record.status,
+        SubagentStatus::Completed,
+        "the dispatch record settles as completed"
+    );
+    assert_eq!(
+        job.status,
+        JobStatus::Completed,
+        "the registry settles as completed"
+    );
+    assert_eq!(
+        record.summary.as_deref(),
+        Some("the subagent finished the review"),
+        "the dispatch record keeps the run report's summary"
+    );
+    assert_eq!(
+        job.summary.as_deref(),
+        Some("the subagent finished the review"),
+        "the registry keeps the same summary the adapter forwarded"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
 async fn disposing_without_a_member_round_still_unregisters_everything() {
     // 没有成员轮次时清理也必须完整：defer 的每一步都不能依赖"有东西可清"。
     let mut harness = PluginHarness::new();
@@ -884,6 +1253,189 @@ async fn a_member_round_is_visible_on_the_roster_while_it_runs() {
         "the member ledger owns one in-flight round"
     );
 
+    harness.dispose().await;
+}
+
+/// 在根上下文上派发一次 `context/attachments/collect` waterfall（上游插件的同一入口）。
+///
+/// 与直接调 `collect` 的单测不同，这里验证的是**接线**：事件类型、`global()` 选项与插件代次里的
+/// Listener 都必须是活的，否则结果里不会出现团队附件。
+async fn collect_attachments(
+    harness: &PluginHarness,
+    session: &str,
+    phase: AttachmentCollectPhase,
+) -> Vec<Attachment> {
+    let payload = AttachmentCollectPayload {
+        session_id: SessionId::from(session),
+        query_source: QuerySource("main".to_owned()),
+        model: ModelRef {
+            provider_id: Some("main".to_owned()),
+            model_id: "model-x".to_owned(),
+        },
+        messages: Vec::new(),
+        cancellation: CancellationToken::new(),
+        phase,
+        attachments: Vec::new(),
+    };
+    harness
+        .context()
+        .waterfall::<AttachmentCollectEvent, _, _>(payload, |payload| async move {
+            Ok::<Vec<Attachment>, cordis_plugin_sdk::CallbackError>(payload.attachments)
+        })
+        .await
+        .expect("the attachment waterfall dispatches")
+}
+
+/// `TurnStart` 时机。
+fn turn_start() -> AttachmentCollectPhase {
+    AttachmentCollectPhase::TurnStart {
+        turn_id: TurnId::from("turn-1"),
+    }
+}
+
+/// `ContextAssembly` 时机。
+fn context_assembly() -> AttachmentCollectPhase {
+    AttachmentCollectPhase::ContextAssembly {
+        context_window: 200_000,
+        max_input: 180_000,
+        max_output: 8_000,
+    }
+}
+
+/// 结果里的邮箱附件。
+fn mailboxes(attachments: &[Attachment]) -> Vec<&Attachment> {
+    attachments
+        .iter()
+        .filter(|attachment| attachment.r#type == AttachmentType::TeammateMailbox)
+        .collect()
+}
+
+/// 结果里的存活状态附件。
+fn heartbeats(attachments: &[Attachment]) -> Vec<&Attachment> {
+    attachments
+        .iter()
+        .filter(|attachment| attachment.r#type == AttachmentType::TeammateHeartbeatStatus)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_turn_start_waterfall_injects_the_leader_mailbox_and_drains_it() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+    let leader = SessionId::from(LEADER_SESSION);
+
+    // 没有团队身份：不追加。
+    assert!(
+        mailboxes(&collect_attachments(&harness, OTHER_SESSION, turn_start()).await).is_empty(),
+        "a session outside every team gets no mailbox attachment"
+    );
+
+    // 团队已建但邮箱为空：不追加。
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    assert!(
+        mailboxes(&collect_attachments(&harness, LEADER_SESSION, turn_start()).await).is_empty(),
+        "an empty mailbox yields nothing"
+    );
+
+    // 成员轮次结算会把一条 idle 汇报写进 leader 邮箱。
+    harness.agent.script_status(VisibilityStatus::Idle);
+    harness.agent.hold_waits();
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+    wait_until("the member round is waiting for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+    harness.agent.release_waits();
+    wait_until("the settled round writes the leader report", || {
+        harness
+            .agent
+            .requests_for(&leader)
+            .iter()
+            .any(|request| request.steer == Some(true))
+    })
+    .await;
+
+    let injected = collect_attachments(&harness, LEADER_SESSION, turn_start()).await;
+    let found = mailboxes(&injected);
+    assert_eq!(found.len(), 1, "the leader mailbox yields one attachment");
+    let payload = found[0]
+        .content
+        .downcast_ref::<TeammateMailboxAttachment>()
+        .expect("the attachment keeps its concrete payload");
+    assert_eq!(payload.team_name, TEAM);
+    assert_eq!(payload.recipient, "leader");
+    assert!(
+        !payload.entries.is_empty(),
+        "the settled report is in the payload"
+    );
+
+    // 游标在追加之后推进：同一批消息不会成为下一轮的新用户消息。
+    assert!(
+        mailboxes(&collect_attachments(&harness, LEADER_SESSION, turn_start()).await).is_empty(),
+        "the injected messages were marked read"
+    );
+
+    harness.dispose().await;
+}
+
+#[tokio::test]
+async fn the_context_assembly_waterfall_injects_the_team_heartbeat() {
+    let mut harness = PluginHarness::new();
+    harness.mount().await.expect("the assembly succeeds");
+    let service = harness.service();
+
+    // 没有团队身份：不追问任何团队。
+    assert!(
+        heartbeats(&collect_attachments(&harness, OTHER_SESSION, context_assembly()).await)
+            .is_empty(),
+        "a session outside every team gets no heartbeat attachment"
+    );
+
+    // 团队已建但没有成员：报告为空，不追加。
+    service
+        .team
+        .create_team(harness.team_request())
+        .await
+        .expect("the team is created");
+    assert!(
+        heartbeats(&collect_attachments(&harness, LEADER_SESSION, context_assembly()).await)
+            .is_empty(),
+        "a team without members yields nothing"
+    );
+
+    // 派生一个成员并挂住它的轮次：存活巡检能看到一名在册成员。
+    harness.agent.hold_waits();
+    service
+        .team
+        .create_member(harness.member_request())
+        .await
+        .expect("the member is spawned");
+    wait_until("the member round is waiting for its terminal state", || {
+        harness.agent.in_flight_waits() == 1
+    })
+    .await;
+
+    let injected = collect_attachments(&harness, LEADER_SESSION, context_assembly()).await;
+    let found = heartbeats(&injected);
+    assert_eq!(found.len(), 1, "the leader sees one heartbeat attachment");
+    let payload = found[0]
+        .content
+        .downcast_ref::<TeammateHeartbeatAttachment>()
+        .expect("the attachment keeps its concrete payload");
+    assert_eq!(payload.team_name, TEAM);
+    assert_eq!(payload.reports.len(), 1, "one report per roster member");
+    assert_eq!(payload.reports[0].member_name, MEMBER);
+
+    harness.agent.release_waits();
     harness.dispose().await;
 }
 

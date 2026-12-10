@@ -5,12 +5,13 @@
 //! 层无法判断“降级同步还是不降级”）；`TaskId` 在线上是裸字符串，任务编号与子代理
 //! 标识互不混用。
 
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use agent_coordination_contracts::ports::{
     CancelOrigin, OutputRef, TaskError, TaskHandle, TaskId, TaskKind, TaskProgress,
-    TaskRegistration, TaskRuntimePort, TaskSnapshot, TaskStatus, TaskTerminalResult,
-    TaskTerminalStatus,
+    TaskRegistration, TaskRegistrationReceipt, TaskRuntimePort, TaskStatus, TaskTerminalResult,
+    TaskTerminalStatus, ToolCallRef,
 };
 use core_contracts::SessionId;
 
@@ -22,15 +23,10 @@ impl TaskRuntimePort for Disabled {
         false
     }
 
-    fn register(&self, _registration: TaskRegistration) -> Result<TaskHandle, TaskError> {
-        Err(TaskError::Unavailable)
-    }
-
-    fn mark_running(&self, _handle: &TaskHandle) -> Result<TaskSnapshot, TaskError> {
-        Err(TaskError::Unavailable)
-    }
-
-    fn output_ref(&self, _handle: &TaskHandle) -> Result<OutputRef, TaskError> {
+    fn register(
+        &self,
+        _registration: TaskRegistration,
+    ) -> Result<TaskRegistrationReceipt, TaskError> {
         Err(TaskError::Unavailable)
     }
 
@@ -38,7 +34,7 @@ impl TaskRuntimePort for Disabled {
         &self,
         _handle: &TaskHandle,
         _progress: TaskProgress,
-    ) -> Result<TaskSnapshot, TaskError> {
+    ) -> Result<TaskStatus, TaskError> {
         Err(TaskError::Unavailable)
     }
 
@@ -46,11 +42,11 @@ impl TaskRuntimePort for Disabled {
         &self,
         _handle: &TaskHandle,
         _result: TaskTerminalResult,
-    ) -> Result<TaskSnapshot, TaskError> {
+    ) -> Result<TaskStatus, TaskError> {
         Err(TaskError::Unavailable)
     }
 
-    fn stop(&self, _task_id: &TaskId, _origin: CancelOrigin) -> Result<TaskSnapshot, TaskError> {
+    fn stop(&self, _task_id: &TaskId, _origin: CancelOrigin) -> Result<TaskStatus, TaskError> {
         Err(TaskError::Unavailable)
     }
 }
@@ -66,17 +62,7 @@ fn a_disabled_task_runtime_is_discoverable_and_refuses_work() {
 
     let handle = TaskHandle {
         task_id: TaskId::from("task-1"),
-        attempt: 1,
     };
-    assert_eq!(
-        port.mark_running(&handle).unwrap_err(),
-        TaskError::Unavailable
-    );
-    assert_eq!(
-        port.output_ref(&handle).unwrap_err(),
-        TaskError::Unavailable,
-        "a disabled runtime cannot hand out an output reference either"
-    );
     assert_eq!(
         port.progress(
             &handle,
@@ -104,6 +90,32 @@ fn a_disabled_task_runtime_is_discoverable_and_refuses_work() {
         port.stop(&handle.task_id, CancelOrigin::User).unwrap_err(),
         TaskError::Unavailable
     );
+}
+
+#[test]
+fn a_registration_receipt_carries_the_handle_and_the_optional_output() {
+    // 登记回执同时给出句柄与输出位置：输出不再经独立方法获取，且允许没有输出文件。
+    let receipt = TaskRegistrationReceipt {
+        handle: TaskHandle {
+            task_id: TaskId::new("task-1"),
+        },
+        output: Some(OutputRef {
+            path: PathBuf::from("task-1.out"),
+        }),
+    };
+    assert_eq!(receipt.handle.task_id.as_str(), "task-1");
+    assert_eq!(
+        receipt.output.expect("an output reference").path,
+        PathBuf::from("task-1.out")
+    );
+
+    let without_output = TaskRegistrationReceipt {
+        handle: TaskHandle {
+            task_id: TaskId::new("task-2"),
+        },
+        output: None,
+    };
+    assert!(without_output.output.is_none());
 }
 
 #[test]
@@ -145,6 +157,17 @@ fn a_task_registration_round_trips_with_its_ownership_fields() {
         root_session_id: SessionId::from("session-root"),
         owner_session_id: SessionId::from("session-owner"),
         parent_session_id: Some(SessionId::from("session-parent")),
+        tool_call: Some(ToolCallRef {
+            tool_use_id: "call-1".into(),
+            task_type: Some("agent".into()),
+            turn_id: Some(core_contracts::TurnId::from("turn-1")),
+            attributes: {
+                let mut attributes = serde_json::Map::new();
+                attributes.insert("agent_type".into(), serde_json::json!("explorer"));
+                attributes
+            },
+        }),
+        counts_as_subagent: true,
     };
 
     let json = serde_json::to_value(&registration).unwrap();
@@ -152,6 +175,8 @@ fn a_task_registration_round_trips_with_its_ownership_fields() {
     assert_eq!(json["root_session_id"], "session-root");
     assert_eq!(json["owner_session_id"], "session-owner");
     assert!(json["parent_session_id"].is_string());
+    assert_eq!(json["tool_call"]["tool_use_id"], "call-1");
+    assert_eq!(json["counts_as_subagent"], true);
 
     let restored: TaskRegistration = serde_json::from_value(json).unwrap();
     assert_eq!(restored, registration);
@@ -166,6 +191,8 @@ fn task_registration_defaults_are_usable_by_stubs() {
     assert_eq!(registration.root_session_id, SessionId::default());
     assert_eq!(registration.owner_session_id, SessionId::default());
     assert!(registration.parent_session_id.is_none());
+    assert!(registration.tool_call.is_none());
+    assert!(!registration.counts_as_subagent);
 }
 
 #[test]
@@ -178,10 +205,10 @@ fn task_kinds_statuses_and_cancel_origins_serialize_as_snake_case() {
         assert_eq!(serde_json::to_value(kind).unwrap(), expected);
     }
 
+    // 只有登记簿真的会给出的四个状态：没有 `pending`（登记即运行中），也没有 `stalled`
+    // （停滞是判活派生出来的内部标记）。
     let cases = [
-        (TaskStatus::Pending, "pending"),
         (TaskStatus::Running, "running"),
-        (TaskStatus::Stalled, "stalled"),
         (TaskStatus::Completed, "completed"),
         (TaskStatus::Failed, "failed"),
         (TaskStatus::Stopped, "stopped"),
@@ -190,10 +217,10 @@ fn task_kinds_statuses_and_cancel_origins_serialize_as_snake_case() {
         assert_eq!(serde_json::to_value(status).unwrap(), expected);
     }
 
+    // 终止只走 `stop`，结算里没有 `stopped`。
     let cases = [
         (TaskTerminalStatus::Completed, "completed"),
         (TaskTerminalStatus::Failed, "failed"),
-        (TaskTerminalStatus::Stopped, "stopped"),
     ];
     for (status, expected) in cases {
         assert_eq!(serde_json::to_value(status).unwrap(), expected);
