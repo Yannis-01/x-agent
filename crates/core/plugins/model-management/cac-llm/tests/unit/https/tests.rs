@@ -612,10 +612,12 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
             assert_eq!(request["temperature"], 0.3);
             assert_eq!(request["top_p"], 0.8);
             assert_eq!(request["max_output_tokens"], 20);
+            assert_eq!(request["reasoning"]["effort"], "none");
             let terminal = json!({
                 "id":"response-hello", "model":model, "status":"completed",
                 "output":[{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],
-                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8}
+                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8,
+                    "cache_creation_input_tokens":3}
             });
             let response = Response::builder().status(StatusCode::OK);
             if request["stream"] == true {
@@ -670,6 +672,7 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         temperature: Some(0.3),
         top_p: Some(0.8),
         max_output_tokens: Some(20),
+        enable_thinking: Some(false),
         ..ModelDefaults::default()
     };
     let model = gateway
@@ -677,9 +680,16 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         .unwrap()
         .with_model_defaults(defaults.clone(), None)
         .unwrap();
-    let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
-        .collect()
+    let observation = model_inference_support::observation::ObserveWire::default();
+    let chunks: Vec<_> = observation
+        .scope(ModelAdapter::stream(&model, request(), context()).collect())
         .await;
+    let wire = observation.snapshot();
+    assert_eq!(wire.model.as_deref(), Some("model"));
+    assert_eq!(wire.enable_thinking, Some(false));
+    assert!(wire.first_token.is_some());
+    assert_eq!(wire.stop_reason, Some("completed"));
+    assert_eq!(wire.cache_create, Some(3));
     assert!(
         chunks
             .iter()

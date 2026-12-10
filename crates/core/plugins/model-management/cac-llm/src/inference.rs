@@ -400,7 +400,20 @@ impl LlmRuntimeApi for ScopedModelRuntime<'_> {
                     max_attempts: route.retry_max_attempts(),
                 },
                 route.publication_revision(),
-                move |call| stream_route(route, model, context, signal, controls, call, budget),
+                move |call| {
+                    let purpose = call.purpose;
+                    let call_signal = call.signal.clone();
+                    let source = stream_route(
+                        route,
+                        model.clone(),
+                        context.clone(),
+                        signal,
+                        controls,
+                        call,
+                        budget,
+                    );
+                    crate::call_log::observe_stream(source, model, context, purpose, call_signal)
+                },
             ))
         })
     }

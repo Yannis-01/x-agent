@@ -6,6 +6,7 @@ use core_contracts::{
     ModelProviderInfo, ModelRef, ModelReply, ModelRole, ModelRouteScope, TextProviderIdentity,
 };
 use futures_util::{StreamExt, stream};
+use model_access_contracts::inference::CallPurpose;
 use model_access_contracts::services::{
     AdapterHandle, AdapterLease, AdapterRegistration, BoundModelRoute, BoundRouteBackend,
     ModelBackend, ModelFuture, ModelProviderService, ModelRuntimeBackend, ScopedAdapterHandle,
@@ -22,6 +23,8 @@ use std::{
     },
     time::Instant,
 };
+
+use crate::call_log::CallLog;
 
 type ProviderRegistry = RwLock<RegistryState>;
 
@@ -1076,15 +1079,30 @@ impl PinnedRoute {
         request: KernelModelRequest<'_>,
         context: CallContext,
     ) -> Result<ModelReply, ModelFailure> {
+        let model = self.route.model_ref.clone();
         let mut stream = self.dispatch_chunks(request, context.clone())?;
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                ModelChunk::TextDelta { text, .. } => context.emit_token(&text),
-                ModelChunk::BlockStart(_) | ModelChunk::BlockCompleted { .. } => {}
-                ModelChunk::Finish(result) => return result,
+        let mut log = CallLog::start(&model, &context, CallPurpose::Auxiliary);
+        let result = loop {
+            match log.wire.scope(stream.next()).await {
+                Some(ModelChunk::TextDelta { text, .. }) => {
+                    if !text.is_empty() {
+                        log.first_token();
+                    }
+                    context.emit_token(&text);
+                }
+                Some(ModelChunk::BlockStart(header)) => {
+                    log.response_model(header.model_id.as_deref())
+                }
+                Some(ModelChunk::BlockCompleted { .. }) => {}
+                Some(ModelChunk::Finish(result)) => break result,
+                None => break Err(ModelFailure::from_detail(ModelFailureDetail::Truncated)),
             }
+        };
+        match &result {
+            Ok(reply) => log.success(&reply.usage, None),
+            Err(error) => log.failure(error.category, error.usage.as_ref()),
         }
-        Err(ModelFailure::from_detail(ModelFailureDetail::Truncated))
+        result
     }
 }
 

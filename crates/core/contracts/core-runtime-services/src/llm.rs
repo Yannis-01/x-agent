@@ -30,6 +30,16 @@ struct AgentModelScope {
 
 tokio::task_local! {
     static AGENT_MODEL_SCOPE: AgentModelScope;
+    static MODEL_CALL_SUBAGENT: Option<String>;
+}
+
+/// 子代理身份只在该代理执行期间可见，用于本机模型诊断。
+pub async fn with_model_call_subagent<F: Future>(agent_id: Option<String>, future: F) -> F::Output {
+    MODEL_CALL_SUBAGENT.scope(agent_id, future).await
+}
+
+pub fn model_call_subagent() -> Option<String> {
+    MODEL_CALL_SUBAGENT.try_with(Clone::clone).ok().flatten()
 }
 
 impl SessionModelFallback {
