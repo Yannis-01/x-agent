@@ -22,6 +22,10 @@ mod session_fork;
 pub use session_fork::SESSION_FORK;
 mod session_diff;
 pub use session_diff::SESSION_DIFF;
+mod session_turn_diffs;
+pub use session_turn_diffs::SESSION_TURN_DIFFS;
+mod session_turn_diff_summary;
+pub use session_turn_diff_summary::SESSION_TURN_DIFF_SUMMARY;
 mod session_context;
 pub use session_context::SESSION_CONTEXT;
 mod session_revert;
@@ -41,6 +45,8 @@ pub const CONTRACTS: &[&crate::Contract] = &[
     &SESSION_COMMAND,
     &SESSION_FORK,
     &SESSION_DIFF,
+    &SESSION_TURN_DIFFS,
+    &SESSION_TURN_DIFF_SUMMARY,
     &SESSION_CONTEXT,
     &SESSION_REVERT,
     &SESSION_SUMMARIZE,
