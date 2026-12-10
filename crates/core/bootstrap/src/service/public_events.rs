@@ -15,6 +15,7 @@ pub(super) fn catalog()
         "permission.timeout",
         "permission.mode_changed",
         "permission.rules_updated",
+        "working_directories.updated",
         "question.asked",
         "question.replied",
         "question.rejected",
