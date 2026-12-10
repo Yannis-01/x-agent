@@ -60,12 +60,12 @@ async fn host_with_context_and_launch(
 
 /// 创建一个发布了上下文服务替身和非交互式启动方式的 Cordis 代次并捕获其运行上下文。
 pub async fn non_interactive_context_test_context() -> ContextTestContext {
-    let context = loop_services::TestContext::default();
-    let (ctx, host) = host_with_context_and_launch(
-        context.clone(),
-        core_runtime_services::LaunchMode::NonInteractiveCli,
-    )
-    .await;
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    // 上下文服务与会话服务都是 Runtime 的必需依赖，请求按会话已写入的消息装配。
+    let (context, _sessions) = loop_services::publish_session_backed_context(&host).await;
+    loop_services::publish_launch(&host, core_runtime_services::LaunchMode::NonInteractiveCli)
+        .await;
+    let ctx = capture_context(&host).await;
     ContextTestContext { ctx, context, host }
 }
 /// 创建一个发布了阻塞型上下文替身的 Cordis 代次。
@@ -89,7 +89,9 @@ pub struct ContextTestContext {
 
 /// 创建一个发布了上下文服务替身的 Cordis 代次并捕获其运行上下文。
 pub async fn context_test_context() -> ContextTestContext {
-    let context = loop_services::TestContext::default();
-    let (ctx, host) = host_with_context(context.clone()).await;
+    let host = Runtime::new(tokio::runtime::Handle::current());
+    // 上下文服务与会话服务都是 Runtime 的必需依赖，请求按会话已写入的消息装配。
+    let (context, _sessions) = loop_services::publish_session_backed_context(&host).await;
+    let ctx = capture_context(&host).await;
     ContextTestContext { ctx, context, host }
 }

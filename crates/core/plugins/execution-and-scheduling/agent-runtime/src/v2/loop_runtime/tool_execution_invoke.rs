@@ -1,6 +1,6 @@
 use super::{
     LoopContext, LoopEngine,
-    session_append_invoke::{append_tool_results, session_service},
+    session_append_invoke::{SESSION_SERVICE_REQUIRED, append_tool_results, session_service},
     tool_batch::{BatchMode, PreparedSlot, ResultSlots, batch_mode},
 };
 use crate::v2::envelope::envelope;
@@ -38,14 +38,17 @@ impl LoopEngine {
         ctx.current_turn.summary.tools_submitted = count;
         ctx.report.usage.tool_calls = ctx.report.usage.tool_calls.saturating_add(count);
 
-        // 没有宿主上下文时没有会话服务，工具结果只留在本次运行内。
+        // 会话服务是必需依赖：工具结果必须写入会话，下一轮的请求上下文才能读到。
         let Some(plugin_ctx) = self.plugin_ctx.as_ref() else {
-            return Ok(());
+            return Err((
+                LoopErrorReason::HandlerFailed,
+                SESSION_SERVICE_REQUIRED.to_owned(),
+            ));
         };
         let sessions = session_service(plugin_ctx)?;
         let calls = ctx.current_turn.tool_calls.clone();
         let results = ctx.payload.turn.tool_results.clone();
-        append_tool_results(ctx, sessions.as_ref(), &calls, &results)
+        append_tool_results(ctx, &sessions, &calls, &results)
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error))
     }
@@ -59,7 +62,7 @@ impl LoopEngine {
         index: usize,
     ) -> Option<(ToolCallRef<'a>, ev::BlockLocation)> {
         let call = tool_call_at(ctx, index)?;
-        let block = ctx.tool_blocks.get(call.id).cloned()?;
+        let block = ctx.current_turn.tool_blocks.get(call.id).cloned()?;
         Some((call, block))
     }
 

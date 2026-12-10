@@ -5,7 +5,6 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
     LoopStage, LoopStageNotification,
 };
 use codeagent_plugin_agent_runtime::SteerInput;
-pub use context_management_contracts::context::service::ContextService;
 use context_management_contracts::{
     BoxFuture, SessionId,
     context::{
@@ -15,10 +14,10 @@ use context_management_contracts::{
         service::context_attachments::AttachmentCollectEvent,
     },
     pending_deps::QuerySource,
-    session::{
-        Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole,
-        service::SessionService,
-    },
+    session::{Message, MessageBlock, MessageId, MessageKind, MessageRevision, MessageRole},
+};
+pub use context_management_contracts::{
+    context::service::ContextService, session::service::SessionService,
 };
 use cordis_plugin_sdk::{
     FiberHandle, InjectSpec, Listener, ListenerOptions, PluginRunContext, Runtime,
@@ -59,12 +58,40 @@ pub async fn publish_model(runtime: &Runtime, model: impl LlmRuntimeApi + 'stati
         .unwrap();
 }
 
+/// 发布模型、上下文和会话服务的替身，返回声明了这三个依赖的 Loop 运行上下文。
+///
+/// 上下文服务与会话服务都是 Loop 的必需依赖；这里的上下文替身按会话已写入的消息装配请求。
 pub async fn model_context(model: impl LlmRuntimeApi + 'static) -> (Runtime, PluginRunContext) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&runtime, model).await;
-    let (plugin_ctx, _) =
-        loop_context(&runtime, InjectSpec::none().require::<LlmRuntimeService>()).await;
+    publish_session_backed_context(&runtime).await;
+    let (plugin_ctx, _) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<LlmRuntimeService>()
+            .require::<ContextService>()
+            .require::<SessionService>(),
+    )
+    .await;
     (runtime, plugin_ctx)
+}
+
+/// 发布会话服务替身，并发布按它已写入的消息装配请求上下文的上下文替身。
+pub async fn publish_session_backed_context(runtime: &Runtime) -> (TestContext, RecordingSessions) {
+    let sessions = publish_sessions(runtime).await;
+    let context = publish_session_context(runtime, &sessions).await;
+    (context, sessions)
+}
+
+/// 发布一个按给定会话替身已写入的消息装配请求上下文的上下文替身。
+pub async fn publish_session_context(
+    runtime: &Runtime,
+    sessions: &RecordingSessions,
+) -> TestContext {
+    let context = TestContext::default();
+    context.attach_sessions(sessions);
+    publish_context(runtime, context.clone()).await;
+    context
 }
 
 /// 发布宿主判定的启动方式；必须在创建 Runtime 之前调用，实例创建时读取它。
@@ -263,6 +290,7 @@ pub struct TestContext {
     /// 快照里携带的工具清单；默认为空，需要验证工具过滤时由测试设置。
     pub tools: Vec<model_access_contracts::inference::ToolSchema>,
     /// 快照里携带的历史消息；默认为空，需要验证历史装配时由测试设置。
+    /// 挂了会话替身时，历史消息排在本会话已写入的消息之前。
     pub history: Vec<AdapterMessage>,
     /// 挂上会话替身时，请求上下文按会话已写入的消息装配（与生产装配一致）。
     sessions: Arc<Mutex<Option<RecordingSessions>>>,
@@ -278,10 +306,15 @@ impl TestContext {
         *self.sessions.lock().unwrap() = Some(sessions.clone());
     }
 
-    /// 本次请求上下文的消息：挂了会话替身时按会话已写入的消息装配，否则用固定历史。
+    /// 本次请求上下文的消息：挂了会话替身时为「固定历史 + 会话已写入的消息」，否则只有固定历史。
     fn request_messages(&self) -> Vec<AdapterMessage> {
         match self.sessions.lock().unwrap().clone() {
-            Some(sessions) => adapter_messages(sessions.appended()),
+            Some(sessions) => self
+                .history
+                .iter()
+                .cloned()
+                .chain(adapter_messages(sessions.appended()))
+                .collect(),
             None => self.history.clone(),
         }
     }

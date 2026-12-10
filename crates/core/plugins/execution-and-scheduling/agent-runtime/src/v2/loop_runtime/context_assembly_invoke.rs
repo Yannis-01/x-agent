@@ -1,4 +1,3 @@
-use super::session_append_invoke::session_service;
 use super::{LoopContext, LoopEngine};
 use crate::v2::envelope::envelope;
 use crate::v2::session_context::session_context;
@@ -12,7 +11,7 @@ use context_management_contracts::{
 use cordis_plugin_sdk::{Event as _, ServiceLookupError};
 use core_contracts::ModelRef;
 use model_access_contracts::inference::{
-    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role, SystemBlock,
+    AdapterCall, AdapterMessage, CallPurpose, ContentBlock, MessageContent, Role,
 };
 
 impl LoopEngine {
@@ -87,25 +86,18 @@ impl LoopEngine {
                 provider_id: None,
                 model_id: String::new(),
             });
-        let snapshot = tokio::select! {
+        // 请求上下文由上下文服务提供，它是 Loop 的必需依赖：缺失时直接失败，不退回空上下文。
+        let RequestContext {
+            mut messages,
+            system,
+            mut tools,
+            ..
+        } = tokio::select! {
             biased;
             () = signal.cancelled() => return Err((LoopErrorReason::Cancelled, "cancelled".into())),
-            result = self.lookup_request_context(
+            snapshot = self.lookup_request_context(
                 session_id, model, QuerySource(query_source.into()),
-            ) => result?,
-        };
-        let has_snapshot = snapshot.is_some();
-        let (mut messages, system, mut tools) = if let Some(snapshot) = snapshot {
-            (snapshot.messages, snapshot.system, snapshot.tools)
-        } else {
-            let system = (!agent.system_prompt.is_empty())
-                .then(|| SystemBlock {
-                    text: agent.system_prompt.clone(),
-                    cache_control: None,
-                })
-                .into_iter()
-                .collect();
-            (Vec::new(), system, Vec::new())
+            ) => snapshot?,
         };
         // 工具清单由上下文模块经工具目录提供；这里只按实例策略过滤。
         let policy = agent.tool_policy.as_ref();
@@ -118,52 +110,15 @@ impl LoopEngine {
                         .is_none_or(|allow| allow.iter().any(|allowed| allowed == &tool.name))
             })
         });
-        let sessions = match self.plugin_ctx.as_ref() {
-            Some(plugin_ctx) => session_service(plugin_ctx)?,
-            None => None,
-        };
-        // 会话是对话的唯一来源：上下文插件把插队输入、静态段等写成会话消息，每轮重新
-        // 装配即可立即生效。没有会话服务时退回「首轮快照 + 本 Run 产生的消息」。
-        let messages = if has_snapshot && sessions.is_some() {
-            if !ctx.user_input_persisted {
-                messages.push(AdapterMessage {
-                    role: Role::User,
-                    content: MessageContent::Text(ctx.input.prompt.text.clone()),
-                });
-            }
-            close_incomplete_tools(&mut messages);
-            messages
-        } else {
-            ctx.request_messages.get_or_insert_with(|| {
-                let prompt = &ctx.input.prompt.text;
-                let has_input = ctx.user_input_persisted
-                    && messages.last().is_some_and(|message| {
-                        message.role == Role::User
-                            && match &message.content {
-                                MessageContent::Text(text) => text == prompt,
-                                MessageContent::Blocks(blocks) => matches!(
-                                    blocks.as_slice(),
-                                    [ContentBlock::Text { text, .. }] if text == prompt
-                                ),
-                            }
-                    });
-                if !has_input {
-                    messages.push(AdapterMessage {
-                        role: Role::User,
-                        content: MessageContent::Text(prompt.clone()),
-                    });
-                }
-                close_incomplete_tools(&mut messages);
-                messages
+        // 会话是对话的唯一来源：用户输入、模型回复、工具结果和追加输入都写入会话，每轮重新
+        // 装配即可读到。用户输入写入失败时运行已在循环开始处结束；尚未写入时在这里补上。
+        if !ctx.user_input_persisted {
+            messages.push(AdapterMessage {
+                role: Role::User,
+                content: MessageContent::Text(ctx.input.prompt.text.clone()),
             });
-            ctx.request_messages
-                .as_ref()
-                .expect("request messages were assembled above")
-                .iter()
-                .chain(&ctx.model_history)
-                .cloned()
-                .collect()
-        };
+        }
+        close_incomplete_tools(&mut messages);
         let mut metadata = model_access_contracts::inference::CallMetadata::default();
         metadata.query_source = Some(query_source.into());
         ctx.current_turn.request = Some(AdapterCall {
@@ -189,24 +144,28 @@ impl LoopEngine {
         session_id: &SessionId,
         model: ModelRef,
         query_source: QuerySource,
-    ) -> Result<Option<RequestContext>, (LoopErrorReason, String)> {
+    ) -> Result<RequestContext, (LoopErrorReason, String)> {
+        // 上下文服务是 Loop 的必需依赖：没有宿主上下文、服务未发布或未声明都按处理失败返回。
         let Some(plugin_ctx) = &self.plugin_ctx else {
-            return Ok(None);
+            return Err((
+                LoopErrorReason::HandlerFailed,
+                CONTEXT_SERVICE_REQUIRED.into(),
+            ));
         };
-        let service = match plugin_ctx.get::<ContextService>() {
-            Ok(service) => service,
-            Err(ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. }) => {
-                return Ok(None);
-            }
-            Err(error) => return Err((LoopErrorReason::HandlerFailed, error.to_string())),
-        };
-        service
+        plugin_ctx
+            .get::<ContextService>()
+            .map_err(|error| match error {
+                ServiceLookupError::Missing { .. } | ServiceLookupError::Undeclared { .. } => (
+                    LoopErrorReason::HandlerFailed,
+                    CONTEXT_SERVICE_REQUIRED.into(),
+                ),
+                error => (LoopErrorReason::HandlerFailed, error.to_string()),
+            })?
             .call_async(|service, _| async move {
                 request_context(service.api.as_ref(), session_id, model, query_source).await
             })
             .await
             .map_err(|error| (LoopErrorReason::HandlerFailed, error.to_string()))?
-            .map(Some)
             .map_err(context_error)
     }
 }
@@ -232,6 +191,9 @@ fn context_error(error: ViewError) -> (LoopErrorReason, String) {
     };
     (LoopErrorReason::HandlerFailed, message.into())
 }
+
+/// 上下文服务缺失时的错误说明；上下文服务是 Loop 的必需依赖。
+const CONTEXT_SERVICE_REQUIRED: &str = "context service is required";
 
 /// Preserve unanswered calls and close them with adjacent, explicit unknown outcomes.
 fn close_incomplete_tools(messages: &mut Vec<AdapterMessage>) {

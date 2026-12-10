@@ -202,14 +202,16 @@ async fn engine_with_tool_states(
 ) {
     let host = Runtime::new(tokio::runtime::Handle::current());
     publish_model(&host, model).await;
-    publish_sessions(&host).await;
+    let sessions = publish_sessions(&host).await;
+    loop_services::publish_session_context(&host, &sessions).await;
     tool_services::publish_tools(&host, &fake).await;
     // Loop 通过运行上下文查找工具运行时服务，查找前必须在这里声明它。
     let (plugin_ctx, fiber) = loop_context(
         &host,
         InjectSpec::none()
             .require::<model_access_contracts::services::LlmRuntimeService>()
-            .optional::<context_management_contracts::session::service::SessionService>()
+            .require::<loop_services::ContextService>()
+            .require::<context_management_contracts::session::service::SessionService>()
             .optional::<tool_execution_contracts::ToolRuntimeService>(),
     )
     .await;

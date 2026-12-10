@@ -18,7 +18,7 @@ use cordis_plugin_sdk::{CallbackError, InjectSpec, Listener, PluginRunContext, R
 use futures_util::StreamExt;
 use loop_services::{
     RecordingSessions, TestContext, TestModel, final_answer_model, loop_context, prepared,
-    publish_context, publish_model, publish_sessions, reply, tool_block,
+    publish_context, publish_model, publish_session_context, publish_sessions, reply, tool_block,
 };
 use model_access_contracts::inference::{
     AdapterCall, AdapterMessage, Chunk, ContentBlock, LlmRuntimeApi, MessageContent, Role,
@@ -141,12 +141,14 @@ async fn loop_with_sessions(
 ) -> (PluginRunContext, RecordingSessions) {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let sessions = publish_sessions(&runtime).await;
+    publish_session_context(&runtime, &sessions).await;
     publish_model(&runtime, model).await;
     let (plugin_ctx, _fiber) = loop_context(
         &runtime,
         InjectSpec::none()
+            .require::<ContextService>()
             .require::<LlmRuntimeService>()
-            .optional::<SessionService>(),
+            .require::<SessionService>(),
     )
     .await;
     (plugin_ctx, sessions)
@@ -401,13 +403,28 @@ async fn a_failed_tool_result_append_fails_the_turn_in_the_tool_phase() {
     assert_eq!(sessions.appended().len(), 2);
 }
 
-/// 没有会话服务时工具结果不写入，运行照常完成。
+/// 会话服务是必需依赖：没有它时运行在写入用户输入处失败，不发出任何模型请求。
 #[tokio::test]
-async fn without_a_session_service_tool_results_are_not_written() {
+async fn a_missing_session_service_fails_the_run_before_any_model_request() {
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(outline_blocks(&call.messages));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    publish_model(&runtime, tool_then_answer()).await;
-    let (plugin_ctx, _fiber) =
-        loop_context(&runtime, InjectSpec::none().require::<LlmRuntimeService>()).await;
+    publish_context(&runtime, TestContext::default()).await;
+    publish_model(&runtime, model).await;
+    let (plugin_ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<ContextService>()
+            .require::<LlmRuntimeService>(),
+    )
+    .await;
 
     let report = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
@@ -416,8 +433,12 @@ async fn without_a_session_service_tool_results_are_not_written() {
         .run()
         .await;
 
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(report.usage.tool_calls, 1);
+    assert_eq!(report.outcome, LoopOutcome::Failed);
+    assert_eq!(report.usage.model_requests, 0);
+    assert!(requests.lock().unwrap().is_empty());
+    let error = &report.errors[0];
+    assert_eq!(error.phase, ErrorPhase::LoopStart);
+    assert_eq!(error.reason, LoopErrorReason::HandlerFailed);
 }
 
 /// 一次模型回复里每个内容块事件都带同一个消息 ID，它就是模型调用在响应开始时给出的那个。
@@ -616,13 +637,15 @@ async fn a_completed_tool_exchange_survives_context_assembly() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let mut context = TestContext::default();
     context.history = history_with_tool_exchange(true);
-    publish_context(&runtime, context).await;
+    publish_context(&runtime, context.clone()).await;
+    context.attach_sessions(&publish_sessions(&runtime).await);
     publish_model(&runtime, model).await;
     let (plugin_ctx, _fiber) = loop_context(
         &runtime,
         InjectSpec::none()
             .require::<ContextService>()
-            .require::<LlmRuntimeService>(),
+            .require::<LlmRuntimeService>()
+            .require::<SessionService>(),
     )
     .await;
 
@@ -667,13 +690,15 @@ async fn sdv_an_unanswered_tool_call_is_closed_as_outcome_unknown() {
     let runtime = Runtime::new(tokio::runtime::Handle::current());
     let mut context = TestContext::default();
     context.history = history_with_tool_exchange(false);
-    publish_context(&runtime, context).await;
+    publish_context(&runtime, context.clone()).await;
+    context.attach_sessions(&publish_sessions(&runtime).await);
     publish_model(&runtime, model).await;
     let (plugin_ctx, _fiber) = loop_context(
         &runtime,
         InjectSpec::none()
             .require::<ContextService>()
-            .require::<LlmRuntimeService>(),
+            .require::<LlmRuntimeService>()
+            .require::<SessionService>(),
     )
     .await;
 
@@ -1041,7 +1066,7 @@ async fn loop_with_session_backed_context(
         InjectSpec::none()
             .require::<ContextService>()
             .require::<LlmRuntimeService>()
-            .optional::<SessionService>(),
+            .require::<SessionService>(),
     )
     .await;
     (plugin_ctx, sessions)
@@ -1332,38 +1357,5 @@ async fn a_continuation_waterfall_error_after_a_final_answer_still_completes() {
     assert_eq!(
         continuation_errors[0].reason,
         LoopErrorReason::ContinuationFailed
-    );
-}
-
-/// 没有会话服务时追加输入只留在本次运行内：第 2 轮的请求仍然带着这段文字。
-#[tokio::test]
-async fn a_continuation_input_without_a_session_service_stays_inside_the_run() {
-    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
-    let seen = requests.clone();
-    let model = TestModel(move |_| {
-        let seen = seen.clone();
-        Ok(prepared(move |call| {
-            seen.lock().unwrap().push(request_texts(&call));
-            futures_util::stream::iter(text_chunks()).boxed()
-        }))
-    });
-    let (_runtime, plugin_ctx) = loop_services::model_context(model).await;
-    continue_once_with(&plugin_ctx, Some("answer part two"));
-    let report = LoopEngine::new()
-        .with_plugin_ctx(plugin_ctx)
-        .create(input())
-        .unwrap()
-        .run()
-        .await;
-
-    assert_eq!(report.outcome, LoopOutcome::Completed);
-    assert_eq!(report.turns.len(), 2);
-    let requests = requests.lock().unwrap();
-    let second = requests.last().expect("the second request was made");
-    // 追加输入是一条独立的用户消息，排在本次运行已经产生的消息之后：用户输入、第 1 轮的模型回复。
-    assert_eq!(
-        second.as_slice(),
-        ["save an artifact", "done", "answer part two"],
-        "the continuation input follows the messages of this run"
     );
 }

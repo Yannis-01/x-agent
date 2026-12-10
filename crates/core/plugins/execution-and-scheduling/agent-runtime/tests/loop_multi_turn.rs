@@ -11,8 +11,8 @@ use cordis_plugin_sdk::{InjectSpec, Runtime};
 use core_contracts::ErrorCategory;
 use futures_util::{StreamExt, stream};
 use loop_services::{
-    TestContext, TestModel, final_answer, loop_context, model_context, prepared, publish_context,
-    publish_model, reply, tool_block,
+    SessionService, TestContext, TestModel, final_answer, loop_context, model_context, prepared,
+    publish_context, publish_model, publish_sessions, reply, tool_block,
 };
 use model_access_contracts::inference::{Chunk, ContentBlock, MessageContent};
 use model_access_contracts::services::LlmRuntimeService;
@@ -107,13 +107,16 @@ async fn unsupported_tool_is_rejected_and_returned_to_the_model() {
     let context = TestContext::default();
     let observer = Arc::new(ObserveTools::default());
     let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let sessions = publish_sessions(&runtime).await;
+    context.attach_sessions(&sessions);
     publish_context(&runtime, context.clone()).await;
     publish_model(&runtime, model).await;
     let (plugin_ctx, _fiber) = loop_context(
         &runtime,
         InjectSpec::none()
             .require::<ContextService>()
-            .require::<LlmRuntimeService>(),
+            .require::<LlmRuntimeService>()
+            .require::<SessionService>(),
     )
     .await;
     // 模型每次都要求调用工具，所以用轮数上限让运行在第 2 轮之后停下。
@@ -205,13 +208,16 @@ async fn tool_policy_filters_the_tools_provided_by_the_context() {
         },
     ];
     let runtime = Runtime::new(tokio::runtime::Handle::current());
-    publish_context(&runtime, context).await;
+    let sessions = publish_sessions(&runtime).await;
+    context.attach_sessions(&sessions);
+    publish_context(&runtime, context.clone()).await;
     publish_model(&runtime, model).await;
     let (plugin_ctx, _fiber) = loop_context(
         &runtime,
         InjectSpec::none()
             .require::<ContextService>()
-            .require::<LlmRuntimeService>(),
+            .require::<LlmRuntimeService>()
+            .require::<SessionService>(),
     )
     .await;
     let agent_context = agent_runtime_contracts::execution_and_scheduling::AgentContext {

@@ -4,7 +4,7 @@ use super::StopState;
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
 use core_contracts::TurnId;
-use model_access_contracts::inference::{AdapterCall, AdapterMessage, ContentBlock};
+use model_access_contracts::inference::{AdapterCall, ContentBlock};
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
@@ -18,6 +18,8 @@ pub(super) struct CurrentTurn {
     pub(super) request: Option<AdapterCall>,
     pub(super) model_content: Vec<ContentBlock>,
     pub(super) tool_calls: Vec<ContentBlock>,
+    /// 本轮每个工具调用对应的模型回复内容块的位置；工具调用事件用它定位内容块。
+    pub(super) tool_blocks: BTreeMap<String, ev::BlockLocation>,
 }
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
@@ -32,7 +34,7 @@ pub struct LoopContext {
     pub(super) input: LoopInput,
     /// 正在累积的终态报告；outcome、用量、错误和续推记录都汇总于此。
     pub(super) report: LoopReport,
-    /// 本轮的摘要和阶段之间传递的工作数据：已提交的模型请求、模型回复内容和工具调用。
+    /// 本轮的摘要和阶段之间传递的工作数据：已提交的模型请求、模型回复内容、工具调用及其内容块位置。
     /// 每轮开始时重置；Finalize 把其中的摘要写入报告。
     pub(super) current_turn: CurrentTurn,
     /// 本次运行的停止状态；句柄登记中断，引擎登记停止、失败和重试记录。
@@ -43,17 +45,11 @@ pub struct LoopContext {
     pub(super) usage_unknown: bool,
     /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
     pub(super) latest_assistant_message: Option<String>,
-    /// Initial session messages plus the current user input.
-    pub(super) request_messages: Option<Vec<AdapterMessage>>,
     /// 本次 Run 的用户输入是否已写入会话；未写入时，装配请求要补上这条用户消息。
     pub(super) user_input_persisted: bool,
     /// 终止说明是否已经尝试写入会话。同一次运行最多写一条：轮次结算处写过（或写入失败）之后，
     /// 运行结束前的补写不再重复。
     pub(super) interruption_notice_written: bool,
-    /// Run 内已结算轮次的模型消息，供后续请求复用。
-    pub(super) model_history: Vec<AdapterMessage>,
-    /// 本轮每个工具调用对应的模型回复内容块的位置；工具调用事件用它定位内容块。
-    pub(super) tool_blocks: BTreeMap<String, ev::BlockLocation>,
     /// Waterfall 监听器使用的实例快照、停止请求和工作数据。
     pub payload: LoopPayload,
     /// 中止后结算写入的截止时刻；第一次结算写入时确定，之后的写入共用它。
@@ -81,11 +77,8 @@ impl LoopContext {
             report,
             limits,
             latest_assistant_message: None,
-            request_messages: None,
             user_input_persisted: false,
             interruption_notice_written: false,
-            model_history: Vec::new(),
-            tool_blocks: BTreeMap::new(),
             payload,
             settle_deadline: None,
             current_turn: CurrentTurn::default(),
