@@ -227,28 +227,44 @@ impl LoopEngine {
         if fails && ctx.usage_unknown {
             return TurnDecision::Stop(LoopOutcome::Failed);
         }
-        if self.ask_for_continuation(ctx).await.is_continue {
-            return self.begin_continuation(ctx);
+        let decision = self.ask_for_continuation(ctx).await;
+        if !decision.is_continue {
+            return if fails {
+                TurnDecision::Stop(LoopOutcome::Failed)
+            } else {
+                TurnDecision::Stop(LoopOutcome::Completed)
+            };
         }
-        if fails {
-            TurnDecision::Stop(LoopOutcome::Failed)
-        } else {
-            TurnDecision::Stop(LoopOutcome::Completed)
+        match self.begin_continuation(ctx, &decision).await {
+            Ok(next) => next,
+            Err(error) => {
+                ctx.record_error(
+                    ErrorPhase::Continuation,
+                    LoopErrorReason::ContinuationFailed,
+                    error,
+                );
+                TurnDecision::Stop(LoopOutcome::Failed)
+            }
         }
     }
 
-    /// 安排出错的轮次之后的重试；重试会超出续推次数上限时改为按预算停止。
-    fn begin_continuation(&self, ctx: &mut LoopContext) -> TurnDecision {
-        let Some(reason) = ctx.turn_error().map(|error| error.reason) else {
-            return TurnDecision::NextTurn;
-        };
-        // 重试也要占用一个续推名额；额度已用完时按预算停止。
+    /// 安排下一次继续；会超出续推次数上限时改为按预算停止。
+    ///
+    /// 扩展附带了追加输入时，先把它写入会话；写入失败时返回错误，运行以失败结束。
+    async fn begin_continuation(
+        &self,
+        ctx: &mut LoopContext,
+        decision: &Continuation,
+    ) -> Result<TurnDecision, String> {
         if continuation_budget_exhausted(ctx) {
             ctx.stop(StopReason::MaxContinuations);
-            return TurnDecision::Stop(LoopOutcome::Stopped);
+            return Ok(TurnDecision::Stop(LoopOutcome::Stopped));
         }
-        ctx.stop.lock().unwrap().retrying(reason);
-        TurnDecision::NextTurn
+        self.append_continuation_input(ctx, decision).await?;
+        if let Some(reason) = ctx.turn_error().map(|error| error.reason) {
+            ctx.stop.lock().unwrap().retrying(reason);
+        }
+        Ok(TurnDecision::NextTurn)
     }
 
     /// 调用续推 waterfall，返回扩展的决定；waterfall 自身出错时按不继续处理。

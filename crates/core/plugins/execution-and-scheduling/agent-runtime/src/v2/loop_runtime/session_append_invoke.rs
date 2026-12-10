@@ -275,7 +275,8 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
 /// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。
 ///
 /// 例外是模型回复块对应的助手消息：它们的 ID 由 Loop 指定（见 [`block_message`]），其余字段仍留空。
-fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
+/// 追加输入也使用这个构造函数。
+pub(super) fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
     Message {
         id: MessageId(String::new()),
         uuid: String::new(),

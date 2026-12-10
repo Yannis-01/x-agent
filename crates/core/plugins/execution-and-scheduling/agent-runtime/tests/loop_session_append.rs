@@ -4,8 +4,12 @@
 mod loop_services;
 
 use agent_runtime_contracts::execution_and_scheduling::*;
-use agent_runtime_contracts::services::execution_and_scheduling::events::LlmBlockReceivedEvent;
-use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
+use agent_runtime_contracts::services::execution_and_scheduling::events::{
+    LlmBlockReceivedEvent, LoopContinuationWaterfall,
+};
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopContinuationInput, LoopFactory, LoopHandle,
+};
 use codeagent_plugin_agent_runtime::v2::loop_runtime::*;
 use context_management_contracts::context::service::ContextService;
 use context_management_contracts::session::service::SessionService;
@@ -17,7 +21,7 @@ use loop_services::{
     publish_context, publish_model, publish_sessions, reply, tool_block,
 };
 use model_access_contracts::inference::{
-    AdapterMessage, Chunk, ContentBlock, LlmRuntimeApi, MessageContent, Role,
+    AdapterCall, AdapterMessage, Chunk, ContentBlock, LlmRuntimeApi, MessageContent, Role,
 };
 use model_access_contracts::services::LlmRuntimeService;
 use std::sync::{
@@ -946,5 +950,150 @@ async fn a_waterfall_listener_can_override_the_prompt() {
         ),
         "the session must keep the rewritten prompt, got {:?}",
         user_input.content
+    );
+}
+
+/// 装配宿主：上下文、模型和会话服务的替身；请求从会话已写入的消息装配。
+async fn loop_with_session_backed_context(
+    model: impl LlmRuntimeApi + 'static,
+) -> (PluginRunContext, RecordingSessions) {
+    let runtime = Runtime::new(tokio::runtime::Handle::current());
+    let context = TestContext::default();
+    publish_context(&runtime, context.clone()).await;
+    publish_model(&runtime, model).await;
+    let sessions = publish_sessions(&runtime).await;
+    context.attach_sessions(&sessions);
+    let (plugin_ctx, _fiber) = loop_context(
+        &runtime,
+        InjectSpec::none()
+            .require::<ContextService>()
+            .require::<LlmRuntimeService>()
+            .optional::<SessionService>(),
+    )
+    .await;
+    (plugin_ctx, sessions)
+}
+
+/// 登记一个监听器：第 1 轮要求继续并附带 `input`，之后的询问交给后续监听器。
+fn continue_once_with(plugin_ctx: &PluginRunContext, input: Option<&str>) {
+    let text = input.map(str::to_owned);
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            move |_, ask: LoopContinuationInput, next| {
+                let text = text.clone();
+                Box::pin(async move {
+                    if ask.turn_count == 1 {
+                        Ok(Continuation {
+                            is_continue: true,
+                            source: "reviewer".into(),
+                            reason: "go on".into(),
+                            input: text,
+                        })
+                    } else {
+                        next.run(ask).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
+}
+
+/// 一次模型请求里各条消息的正文；没有正文的消息不产生条目。
+fn request_texts(call: &AdapterCall) -> Vec<String> {
+    call.messages
+        .iter()
+        .filter_map(|message| match &message.content {
+            MessageContent::Text(text) => Some(text.clone()),
+            MessageContent::Blocks(blocks) => Some(
+                blocks
+                    .iter()
+                    .filter_map(|block| match block {
+                        ContentBlock::Text { text, .. } => Some(text.clone()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+            ),
+        })
+        .collect()
+}
+
+/// 监听器要求继续并附带输入：追加输入作为一条静音的用户消息写入会话，第 2 轮的请求带着它。
+#[tokio::test]
+async fn a_continuation_input_is_written_as_a_muted_user_message_and_reaches_the_next_request() {
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(request_texts(&call));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(model).await;
+    continue_once_with(&plugin_ctx, Some("answer part two"));
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    let appended = sessions.appended();
+    let written = appended
+        .iter()
+        .find(|message| {
+            message.meta.get("agentContinuation") == Some(&serde_json::json!("reviewer"))
+        })
+        .expect("the continuation input is written to the session");
+    assert!(written.is_mute && written.synthesized);
+    assert!(matches!(written.role, MessageRole::User));
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the second request was made");
+    assert!(
+        second.iter().any(|text| text == "answer part two"),
+        "the second request carries the continuation input: {second:?}"
+    );
+}
+
+/// 追加输入只有空白时视为没有附带输入：不写入会话，但仍然进入下一轮。
+#[tokio::test]
+async fn a_blank_continuation_input_is_not_written() {
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(request_texts(&call));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(model).await;
+    continue_once_with(&plugin_ctx, Some("  \n "));
+    let handle = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap();
+
+    let report = handle.run().await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    assert!(
+        sessions
+            .appended()
+            .iter()
+            .all(|message| !message.meta.contains_key("agentContinuation")),
+        "a blank continuation input is not written"
+    );
+    // 只检查会话里没有带标记的消息还不够：实现如果写入了空白文字但没有加标记，上面的断言仍然成立。
+    // 所以再核对第 2 轮的请求里没有这段空白文字。
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the second request was made");
+    assert!(
+        second.iter().all(|text| text != "  \n "),
+        "the second request does not carry a blank continuation input: {second:?}"
     );
 }
