@@ -112,7 +112,41 @@ MCP 的项目级配置取自服务的工作目录，它在插件激活时确定�
 `scope` 只决定统计哪些安装：`user` 只统计用户级的安装，`project` 统计项目级和项目
 本地的安装。登记本身总是处理全部安装。请求里的 `directory` 不影响结果。
 
-## 4. 与转发层的配合
+## 4. 斜杠命令 `/reload`
+
+斜杠命令插件在注册表里自带一条内置命令 `/reload`，让用户在对话输入里直接触发
+重载。它与 `POST /server/reload` 派发同一个事件，汇总规则也相同，然后把每个类型
+的结果作为文本直接显示给用户，不提交给模型。
+
+| 输入 | 作用 |
+|---|---|
+| `/reload` | 重载全部类型，作用域是 `all` |
+| `/reload skills mcp` | 只重载列出的类型；也可以用逗号分隔，书写的顺序不影响执行的顺序 |
+| `/reload skills scope=project` | 指定作用域，取值 `user`、`project`、`all`；也可以直接写作用域，例如 `/reload project` |
+
+例如 `/reload skills` 在有一份技能加载失败时返回：
+
+```text
+已重载 1 个类型（作用域：all），其中 1 个类型有失败。
+- skills：成功 2，失败 1
+  - broken could not be loaded: missing_frontmatter
+```
+
+与 HTTP 接口的差别：
+
+- 它在进程内直接派发事件，不经过 HTTP 接口，所以不与 HTTP 的重载互斥。两次
+  `/reload` 之间互斥，前一次还没结束时，后一次返回 `a reload is already in
+  progress`。
+- 它不向 SSE 总线发布 `server.reloaded`：事件总线属于另一个插件，斜杠命令插件
+  不能依赖它。依赖这个事件刷新界面的客户端，在执行 `/reload` 之后需要自行刷新，
+  或者改用 HTTP 接口。
+- 无法识别的参数返回 `400 validation`；HTTP 接口对非法的枚举值返回 `422`。
+- 内置命令先登记，用户自己创建的名为 `reload` 的命令文件因此不能注册为斜杠
+  命令。
+- `/reload` 出现在斜杠命令的列表里，也会出现在给模型的可用扩展清单中。它的说明
+  写明了由用户输入执行。
+
+## 5. 与转发层的配合
 
 - 每个类型只由一个插件应答，转发层对同一类型的多个结果求和时不会重复计数。
 - `extensions` 没有订阅者，转发层如实记为失败。因此缺省请求全部类型时响应是
@@ -122,9 +156,10 @@ MCP 的项目级配置取自服务的工作目录，它在插件激活时确定�
   MCP 服务器和插件的机器上，缺省的重载会得到 `500`，即使五个类型都执行成功。
   调用方如果只关心自己的类型，应当在 `types` 里明确列出。
 
-## 5. 测试
+## 6. 测试
 
 | 测试 | 内容 |
 |---|---|
 | 各插件的 `tests/reload.rs` | 像 Bootstrap 一样派发事件：只应答自己的类型、数量的统计、作用域的处理、技能和命令的斜杠命令立即对齐、MCP 连接与配置一致、插件重新登记 |
-| `apps/server/tests/server_reload_endpoints.rs` | 通过真实的 HTTP 接口确认五个类型由各自的插件应答、加载不了的资产被报告、`extensions` 如实记为不可用，以及 `server.reloaded` 事件带出结果 |
+| `apps/server/tests/server_reload_endpoints.rs` | 通过真实的 HTTP 接口确认五个类型由各自的插件应答、加载不了的资产被报告、`extensions` 如实记为不可用、`server.reloaded` 事件带出结果，以及 `/reload` 出现在斜杠命令列表里并返回重载的结果 |
+| `codeagent-plugin-slash-command` 的 `tests/reload.rs` | `/reload` 的参数解析，以及它通过注册表派发事件、汇总结果并写成文本 |

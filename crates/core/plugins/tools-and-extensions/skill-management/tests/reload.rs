@@ -150,9 +150,11 @@ async fn reload(
 }
 
 fn command_names(registry: &SlashCommandRegistryService) -> Vec<String> {
+    // 注册表自带内置的 `/reload`，这里只关心技能贡献的命令。
     let mut names: Vec<String> = registry
         .list()
         .into_iter()
+        .filter(|command| command.name != "reload")
         .map(|command| command.name)
         .collect();
     names.sort();

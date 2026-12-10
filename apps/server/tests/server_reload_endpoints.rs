@@ -51,6 +51,29 @@ async fn request(address: SocketAddr, path: &str, body: &Value) -> (u16, Value) 
     (status, json)
 }
 
+/// 发送一个不带请求体的 GET 请求，返回状态码和 JSON 正文。
+async fn get(address: SocketAddr, path: &str) -> (u16, Value) {
+    let mut socket = TcpStream::connect(address).await.unwrap();
+    let request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\nAuthorization: Bearer \
+         {TOKEN}\r\n\r\n"
+    );
+    socket.write_all(request.as_bytes()).await.unwrap();
+    let mut response = String::new();
+    timeout(
+        Duration::from_secs(30),
+        socket.read_to_string(&mut response),
+    )
+    .await
+    .expect("server did not answer within 30s")
+    .unwrap();
+    let (head, body) = response.split_once("\r\n\r\n").unwrap();
+    let status: u16 = head.split_whitespace().nth(1).unwrap().parse().unwrap();
+    let json =
+        serde_json::from_str(body).unwrap_or_else(|error| panic!("invalid JSON `{body}`: {error}"));
+    (status, json)
+}
+
 /// 环境变量与当前目录的隔离。Rust 按字段声明顺序 drop，所以恢复环境的
 /// 字段放在持有锁的字段之前。
 struct Fixture {
@@ -319,4 +342,56 @@ async fn reload_publishes_server_reloaded_with_the_results_of_our_plugins() {
         event["properties"]["results"]["skills"]["success"], body["results"]["skills"]["success"],
         "{event}"
     );
+}
+
+#[tokio::test]
+async fn the_reload_slash_command_reloads_through_the_registry() {
+    let fixture = Fixture::enter().await;
+    let home = fixture.home.path().to_path_buf();
+    write_skill(&home, "sc-reload", "Reload with care.");
+    let address = start(&fixture).await;
+
+    // `/reload` 是注册表自带的命令，出现在斜杠命令的列表里。
+    let (status, listed) = get(address, "/api/v2/slash-command").await;
+    assert_eq!(status, 200, "{listed}");
+    let reload = listed
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["name"] == "reload")
+        .expect("/reload is listed");
+    assert!(
+        reload["description"]
+            .as_str()
+            .unwrap()
+            .contains("scope=user|project|all"),
+        "{reload}"
+    );
+
+    // 执行的结果是直接展示给用户的文本，不提交给模型。
+    for version in ["v1", "v2"] {
+        let (status, body) = request(
+            address,
+            &format!("/api/{version}/slash-command/execute"),
+            &json!({ "line": "/reload skills" }),
+        )
+        .await;
+        assert_eq!(status, 200, "{version}: {body}");
+        assert_eq!(body["type"], "text", "{version}: {body}");
+        assert_eq!(
+            body["content"],
+            json!("已重载 1 个类型（作用域：all）。\n- skills：成功 1"),
+            "{version}: {body}"
+        );
+    }
+
+    // 参数不合法时，按命令的参数错误返回。
+    let (status, body) = request(
+        address,
+        "/api/v2/slash-command/execute",
+        &json!({ "line": "/reload bogus" }),
+    )
+    .await;
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(body["code"], "validation", "{body}");
 }
