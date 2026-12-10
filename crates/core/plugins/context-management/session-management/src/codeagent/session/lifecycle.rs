@@ -151,7 +151,7 @@ impl Session {
         })
     }
 
-    /// 新建会话的上下文：创建时的工作目录等于本次 cwd，项目目录由配置推导。
+    /// 新建会话的上下文：创建时的工作目录等于本次 cwd，项目目录（数据所在目录）由配置推导。
     fn new_context(
         &self,
         session_id: &SessionId,
@@ -522,6 +522,8 @@ impl Session {
         if let Some(cwd) = cwd {
             workspace.cwd = Some(cwd);
         }
+        // 数据仍在其记录目录（创建时的工作目录）对应的项目目录下，直到 `cd` 把它迁走；
+        // 工作区只有 `id` 时创建目录未知，项目目录留空。
         let session_project_dir = if original_cwd.as_os_str().is_empty() {
             // TODO(workspace-table): 工作区表落地后按 id 补全项目目录。
             PathBuf::new()
@@ -565,8 +567,12 @@ impl Session {
         }
     }
 
-    /// 变更当前工作目录：只改 `workspace.cwd`，创建时的工作目录与项目目录不变；返回变更前的工作
-    /// 目录。会话未登记返回 `Err(NotFound)`；变更前没有工作目录（工作区只有 `id`）返回
+    /// 变更当前工作目录：改 `workspace.cwd` 与 `session_project_dir`（会话数据随 `cd` 迁到新工作
+    /// 目录的项目目录），创建时的工作目录不变；返回变更前的当前工作目录。调用方
+    /// （session-meta-cwd）在转录迁移成功后调用，`get_session_data_dir` 因此指向磁盘上的实际位置。
+    ///
+    /// worktree 的临时切换只改当前工作目录、不搬数据，不得走本方法（`TODO(worktree-cwd)`：接入
+    /// 单独的入口）。会话未登记返回 `Err(NotFound)`；变更前没有工作目录（工作区只有 `id`）返回
     /// `Err(InvalidInput)`（`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
     pub(super) fn change_cwd(
         &self,
@@ -578,6 +584,7 @@ impl Session {
         let Some(previous) = entry.context.workspace.cwd.take() else {
             return Err(workspace_cwd_missing());
         };
+        entry.context.session_project_dir = self.inner.config.session_project_dir(&target_dir);
         entry.context.workspace.cwd = Some(target_dir);
         Ok(previous)
     }
@@ -626,6 +633,28 @@ impl Session {
             return Err(workspace_table_missing());
         }
         Ok(created)
+    }
+
+    /// 读取会话数据的存储目录 `{session_project_dir}/{session_id}`：`session_project_dir` 是会话
+    /// 数据所在的项目目录，因此 `cd` 迁移转录后返回新位置，而 worktree 的临时切换（只改当前工作
+    /// 目录）不改变它。只做路径运算，不创建也不校验目录。
+    ///
+    /// 返回绝对路径：配置根目录相对（环境变量或当前目录回退）时先取绝对形式，与其余
+    /// `get_cwd` / `get_create_cwd` 直接返回登记值不同。
+    ///
+    /// 会话未登记返回 `Err(NotFound)`；工作区只有 `id`、项目目录未知时返回 `Err(Internal)`
+    /// （`TODO(workspace-table)`：工作区表落地后按表补全，不再缺失）。
+    pub(super) fn session_data_dir(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        let project_dir = self.with_entry(session_id, |entry| {
+            entry.context.session_project_dir.clone()
+        })?;
+        if project_dir.as_os_str().is_empty() {
+            return Err(workspace_table_missing());
+        }
+        let directory = project_dir.join(session_id.as_str());
+        std::path::absolute(&directory).map_err(|error| {
+            SessionError::Internal(format!("session data dir unavailable: {error}"))
+        })
     }
 
     /// 会话是否禁用持久化（`disable_persistence`）：禁用的会话不写转录，`cd` 据此区分

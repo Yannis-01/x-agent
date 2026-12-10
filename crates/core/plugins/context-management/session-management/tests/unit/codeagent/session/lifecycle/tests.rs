@@ -178,18 +178,80 @@ async fn change_cwd_moves_the_workspace_cwd_and_keeps_the_created_directory() {
     assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), Path::new("/next"));
     let workspace = h.session.get_workspace(&"s".into()).unwrap();
     assert_eq!(workspace.cwd.as_deref(), Some(Path::new("/next")));
-    // 创建时的工作目录与项目目录不随 `cd` 改变。
+    // 创建时的工作目录不随 `cd` 改变；项目目录（数据所在目录）与当前工作目录一起更新。
     assert_eq!(h.session.get_create_cwd(&"s".into()).unwrap(), work);
-    let project_dir = h
-        .session
-        .with_entry(&"s".into(), |entry| {
-            entry.context.session_project_dir.clone()
-        })
-        .unwrap();
     assert_eq!(
-        project_dir,
-        test_config(h._dir.path()).session_project_dir(&work)
+        h.session
+            .with_entry(&"s".into(), |entry| {
+                entry.context.session_project_dir.clone()
+            })
+            .unwrap(),
+        test_config(h._dir.path()).session_project_dir(Path::new("/next")),
+        "cd 之后项目目录跟着当前工作目录走"
     );
+}
+
+/// 会话数据目录是 `session_project_dir/{session_id}`：它就是转录与子代理目录所在的项目目录下的
+/// 会话目录，`cd` 之后跟着新目录走。
+#[tokio::test]
+async fn session_data_dir_is_the_session_directory_under_the_project() {
+    let h = harness();
+    let work = directory(&h, "work");
+    create_in(&h, "s", &work).await;
+    let project_dir = h.session.config().session_project_dir(&work);
+    assert_eq!(
+        h.session.get_session_data_dir(&"s".into()).unwrap(),
+        project_dir.join("s"),
+        "数据目录应是当前工作目录对应项目目录下的会话目录"
+    );
+    let next = directory(&h, "next");
+    h.session.change_cwd(&"s".into(), next.clone()).unwrap();
+    assert_eq!(
+        h.session.get_session_data_dir(&"s".into()).unwrap(),
+        h.session.config().session_project_dir(&next).join("s"),
+        "cd 之后数据目录跟着当前工作目录走"
+    );
+    // 创建时的工作目录不随 `cd` 改变，因此两者的项目目录现在不同。
+    assert_eq!(
+        h.session.get_create_cwd(&"s".into()).unwrap(),
+        work,
+        "创建时的工作目录保持不变"
+    );
+}
+
+/// 数据目录只认 `session_project_dir`：当前工作目录被临时切到别处（worktree 形态）时数据目录不动。
+///
+/// worktree 的临时切换入口尚未接入（`TODO(worktree-cwd)`），这里直接改注册表模拟它的效果。
+#[tokio::test]
+async fn session_data_dir_ignores_the_current_working_directory() {
+    let h = harness();
+    let data = directory(&h, "data");
+    create_in(&h, "s", &data).await;
+    let run = directory(&h, "run");
+    h.session
+        .write_registry()
+        .unwrap()
+        .get_mut(&"s".into())
+        .unwrap()
+        .context
+        .workspace
+        .cwd = Some(run.clone());
+    assert_eq!(h.session.get_cwd(&"s".into()).unwrap(), run);
+    assert_eq!(
+        h.session.get_session_data_dir(&"s".into()).unwrap(),
+        h.session.config().session_project_dir(&data).join("s"),
+        "worktree 的临时切换不改会话数据目录"
+    );
+}
+
+/// 未登记的会话没有数据目录。
+#[tokio::test]
+async fn session_data_dir_of_an_unregistered_session_is_not_found() {
+    let h = harness();
+    assert!(matches!(
+        h.session.get_session_data_dir(&"ghost".into()),
+        Err(SessionError::NotFound)
+    ));
 }
 
 #[tokio::test]
@@ -227,6 +289,12 @@ async fn a_workspace_with_only_an_id_reports_the_pending_workspace_table() {
     // cwd 与创建时的工作目录都需按工作区表补全（`TODO(workspace-table)`），变更前没有旧值。
     assert!(matches!(
         h.session.get_cwd(&sid),
+        Err(SessionError::Internal(reason))
+            if reason == "workspace table lookup is not implemented"
+    ));
+    // 数据目录由当前工作目录推导，同样需按工作区表补全。
+    assert!(matches!(
+        h.session.get_session_data_dir(&sid),
         Err(SessionError::Internal(reason))
             if reason == "workspace table lookup is not implemented"
     ));
@@ -268,6 +336,11 @@ async fn open_restores_the_workspace_from_the_init_entry() {
         Some(WorkspaceId::from("team-a"))
     );
     assert_eq!(handle.context.original_cwd, Path::new("/proj"));
+    // 恢复的会话：项目目录取转录记录目录（重启后与 `cd` 目标目录的差异是已知边界）。
+    assert_eq!(
+        handle.context.session_project_dir,
+        h.session.config().session_project_dir(Path::new("/proj"))
+    );
     assert_eq!(h.session.get_cwd(&sid).unwrap(), Path::new("/proj"));
     // 创建时的工作目录取 init 条目记录的目录：打开会话时读到，不随之后的 `cd` 改变。
     assert_eq!(h.session.get_create_cwd(&sid).unwrap(), Path::new("/proj"));
