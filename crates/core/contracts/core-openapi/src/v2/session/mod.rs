@@ -1,3 +1,5 @@
+mod session_get_working_directories;
+pub use session_get_working_directories::SESSION_GET_WORKING_DIRECTORIES;
 mod session_create;
 pub use session_create::SESSION_CREATE;
 mod session_list;
@@ -71,6 +73,7 @@ pub use session_ultraplan::SESSION_ULTRAPLAN;
 mod session_statusline;
 pub use session_statusline::SESSION_STATUSLINE;
 pub const CONTRACTS: &[&crate::Contract] = &[
+    &SESSION_GET_WORKING_DIRECTORIES,
     &SESSION_CREATE,
     &SESSION_LIST,
     &SESSION_STATUS,
