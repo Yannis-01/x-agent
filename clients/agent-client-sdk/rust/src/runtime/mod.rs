@@ -285,7 +285,10 @@ pub enum SdkError {
     },
     #[error("Unexpected HTTP status {0}")]
     HttpStatus(StatusCode),
-    #[error("SSE replay cursor expired. Refresh the snapshot before resubscribing")]
+    /// Recovery reads business-owned state; the SSE snapshot endpoint has been retired.
+    #[error(
+        "SSE replay cursor expired. Open a fresh subscription and reload business state through its read APIs"
+    )]
     SseCursorExpired,
     #[error("SSE cursor belongs to a different event view or journal")]
     SseCursorMismatch,

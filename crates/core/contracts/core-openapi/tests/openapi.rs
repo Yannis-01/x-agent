@@ -124,7 +124,7 @@ fn versioned_responses_keep_the_correct_type_and_schema() {
 
 #[test]
 fn exporter_includes_operations_components_and_extensions() {
-    for (version, operation_count) in [(Version::V1, 58), (Version::V2, 83)] {
+    for (version, operation_count) in [(Version::V1, 57), (Version::V2, 82)] {
         let document = export_openapi(version).unwrap();
         assert_eq!(document["openapi"], "3.1.0");
         assert_eq!(
@@ -158,12 +158,19 @@ fn exporter_includes_operations_components_and_extensions() {
                 .any(|parameter| parameter["name"] == "cursor")
         );
         assert!(parameters.iter().any(|parameter| parameter["name"] == "directory" && parameter["required"] == false));
-        let snapshot = &document["paths"]["/event/snapshot"]["get"];
-        assert_eq!(snapshot["operationId"], "event.snapshot");
-        assert_eq!(
-            snapshot["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
-            "#/components/schemas/EventSnapshot"
-        );
+        assert!(document["paths"].get("/event/snapshot").is_none());
+        for schema in [
+            "EventSnapshot",
+            "EventSnapshotQuery",
+            "EventSnapshotState",
+            "EventSnapshotSession",
+            "EventSnapshotSessionTime",
+        ] {
+            assert!(
+                document["components"]["schemas"].get(schema).is_none(),
+                "retired schema: {schema}"
+            );
+        }
         assert!(
             document["components"]["schemas"]["GlobalEvent"]["required"]
                 .as_array()

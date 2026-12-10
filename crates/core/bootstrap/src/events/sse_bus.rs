@@ -25,22 +25,6 @@ pub(crate) struct EventStreamQuery {
     pub cursor: Option<String>,
 }
 
-pub(crate) async fn event_snapshot(
-    State(state): State<ServerState>,
-    Query(query): Query<core_wire::requests::event::EventSnapshotQuery>,
-    headers: HeaderMap,
-) -> Response {
-    if let Err(response) = authorize_view(&state, &headers, false) {
-        return response;
-    }
-    let workspace = match workspace(Some(query.workspace), true) {
-        Ok(Some(workspace)) => workspace,
-        Ok(None) => unreachable!(),
-        Err(response) => return response,
-    };
-    super::state_snapshot::snapshot(state, workspace).await
-}
-
 pub(crate) async fn stream_instance_events(
     State(state): State<ServerState>,
     Query(query): Query<core_wire::requests::event::EventSubscribeQuery>,
