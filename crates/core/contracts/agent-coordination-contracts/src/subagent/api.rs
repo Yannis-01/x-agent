@@ -191,8 +191,11 @@ pub trait Subagent: Send + Sync {
 
 /// 子代理元数据存储端口：把一份元数据落到父会话的 `subagents/` 目录，并按标识查询回来。
 ///
-/// 写入时机是**子会话建好之后、`run_agent` 受理之前**：此后这份文件就与子会话一一对应，
-/// 进程重启、子会话被别的组件读取时都能据此还原"这个子代理是谁派发的、什么类型、多深"。
+/// 写入时机分两次，都由协同层驱动：**子会话建好之后、`run_agent` 受理之前**写身份字段与开始
+/// 时间；子代理进入终态时由结果层读回文件、补上终态 `status` 与 `end_time` 后整体替换。此后
+/// 这份文件就与子会话一一对应，进程重启、子会话被别的组件读取时都能据此还原"这个子代理是谁
+/// 派发的、什么类型、多深、最后怎么了"。
+///
 /// 读接口只读，不创建目录、不改写文件。
 ///
 /// 文件布局固定为 `{session_data_dir(parent_session_id)}/subagents/agent-{agent_id}.meta.json`：
@@ -209,7 +212,8 @@ pub trait SubagentMetadataStore: Send + Sync {
     ///
     /// 目录 `{session_data_dir(parent_session_id)}/subagents` 不存在时先建出来（连同会话目录
     /// 的父级），因此调用方不需要预先建目录。写入是整体替换而不是追加：一份元数据对应一个
-    /// 子代理，重复写入说明这次派发被重放，后者才是当前的正确取值。
+    /// 子代理，重复写入说明这份元数据被重新投影（派发时写身份、收场时写终态），后者才是当前
+    /// 的正确取值。
     ///
     /// 失败约定：目录建不出来或写入未确认返回 [`AgentCoordinationError::Meta`]；元数据
     /// 序列化失败同样返回 [`AgentCoordinationError::Meta`]（`detail` 是固定说明，不带文件内容）。
@@ -224,6 +228,8 @@ pub trait SubagentMetadataStore: Send + Sync {
     /// 只读：不建目录、不创建空文件。文件存在但内容解析不出 [`SubagentMetadata`] 时返回
     /// [`AgentCoordinationError::Meta`]——损坏的元数据不静默当成"没有"，调用方据此区分
     /// "这个子代理没有元数据"与"元数据坏了"。
+    ///
+    /// 读方必须把 `status`/`end_time` 的缺失理解为"尚未收场或旧版本文件"，不要据此推断执行失败。
     fn read_metadata<'a>(
         &'a self,
         location: &'a SubagentMetadataLocation,

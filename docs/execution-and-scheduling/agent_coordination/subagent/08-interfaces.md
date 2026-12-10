@@ -111,14 +111,22 @@
 | 属性 | 值 |
 |---|---|
 | 接口名 | `SubagentMetadataStore`（契约 crate `subagent/api.rs`） |
-| 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，并按标识读回 |
-| 调用方 | 三个执行实现（`SyncExecution` / `BackgroundExecution` / `InheritedExecution`）：**建出子会话之后、`run_agent` 受理之前**各调一次写入 |
+| 接口职责 | 元数据存储层——把一次派发的元数据写到父会话的 `subagents/agent-<id>.meta.json`，按标识读回，并在收场时补终态 |
+| 调用方 | 三个执行实现（`SyncExecution` / `BackgroundExecution` / `InheritedExecution`）：**建出子会话之后、`run_agent` 受理之前**各写一次身份元数据；结果层（`ResultLayer`）在首次写入台账终态时读回并补 `status`/`endTime`；`session.children` 端点只读 |
 | 被调用方 | `MetadataStoreLayer`（`subagent/metadata_store.rs`），上游是 `FileSystemService` 与 `SessionDataDirectory`（`get_session_data_dir` 的 mock，见下） |
 | 方法签名 | `write_metadata(location, metadata) -> Result<(), AgentCoordinationError>`、`read_metadata(location) -> Result<Option<SubagentMetadata>, AgentCoordinationError>`，两者都返回 `BoxFuture`（对象安全） |
-| 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description? }` |
+| 入参 | `SubagentMetadataLocation { parent_session_id, agent_id }` + `SubagentMetadata { agent_type?, worktree_path?, nested_agent_depth?, description?, parent_session_id?, status?, start_time?, end_time? }` |
 | 出参 | 写入 `Result<(), _>`；读取 `Result<Option<SubagentMetadata>, _>`（没有记录是 `Ok(None)`，不是错误） |
 | 异常约定 | 目录取不到、目录建不出来、写入未确认、读取失败或正文解析失败一律 `AgentCoordinationError::Meta`（`detail` 只保留稳定错误码，不带本机路径）；标识不是单段路径名时同样 `Meta`（**发布构建同样拒绝**，见下） |
-| 备注 | 写入是**整体替换**（一份元数据对应一个子代理，重放后者才是当前取值）；目录 `{session_data_dir(父会话)}/subagents` 不存在时先 `create_dir_all`；读取路径不建目录、不创建空文件。**写入失败只记 WARN，不改写派发结果**（元数据是旁路事实，见 §3.1.6.12） |
+| 备注 | 写入是**整体替换**：派发时写身份与 `startTime`，收场时读回后补 `status`/`endTime`；目录 `{session_data_dir(父会话)}/subagents` 不存在时先 `create_dir_all`；读取路径不建目录、不创建空文件。两次写入失败都只记 WARN，不改写派发结果或台账终态（元数据是旁路事实，见 §3.1.6.12） |
+
+**只读消费方与独立服务槽**：元数据存储在 `apply` 里同时以 `SubagentMetadataService`
+（`codeagent.agent.subagent-metadata`）发布，`session-controller` 的 `session.children` 端点只经它读，
+不依赖整个 `AgentCoordinationService`。该插件挂载晚于 `session-controller`，所以端点把服务声明为
+可选依赖、在每次请求时从上下文解析，不缓存早先的缺席结果。端点按 `SessionApi::list_children`
+枚举下级会话，用元数据判定子代理并取 `parentID`；没有元数据或元数据损坏的会话被跳过。响应保持
+契约的 `SessionArray`，只填 `Session` 已声明的字段（`id`/`parentID`/`firstPrompt`/`messageCount`/
+`time.created`/`time.updated` 等），元数据里的 `agentType`/`description`/终态/起止时间不进入响应。
 
 **`get_session_data_dir` 还是 mock**：契约侧已提供 `SessionApi::get_session_data_dir`（`CodeAgentContracts`
 ≥ `f49163b1`，返回 `{data-dir}/projects/{sanitize(工作目录)}/{session_id}/`），但本仓 `Cargo.lock` 仍钉在

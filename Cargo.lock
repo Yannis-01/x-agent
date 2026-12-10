@@ -1645,9 +1645,11 @@ dependencies = [
 name = "codeagent-plugin-session-controller"
 version = "0.1.0"
 dependencies = [
+ "agent-coordination-contracts",
  "agent-plugin-http",
  "agent-runtime-contracts",
  "axum",
+ "chrono",
  "codeagent-plugin-http-server",
  "codeagent-plugin-plugin-framework",
  "context-management-contracts 0.1.0",
@@ -1666,6 +1668,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tower",
+ "tracing",
 ]
 
 [[package]]

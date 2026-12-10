@@ -1,11 +1,12 @@
 //! 入站接口：会话的创建（[`session`]）与更新（[`session_update`]）、工作目录切换（[`cd`]），以及
-//! `prompt_async`、`abort`、`status` 与 `history`；公共部分是代次依赖与错误响应。
+//! `prompt_async`、`abort`、`status`、`history` 与 `children`；公共部分是代次依赖与错误响应。
 
 pub mod abort;
 pub mod cd;
 pub mod history;
 pub mod prompt_async;
 pub mod session;
+pub mod session_children;
 pub mod session_update;
 pub mod status;
 
@@ -17,8 +18,9 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
+use context_management_contracts::session::service::SessionService;
 use context_management_contracts::session::session_meta_cwd::CwdError;
-use cordis_plugin_sdk::GenerationCancellation;
+use cordis_plugin_sdk::{Context, GenerationCancellation};
 use core_wire::ErrorResponse;
 use model_selection_contracts::services::ModelSelector;
 use serde::de::DeserializeOwned;
@@ -35,16 +37,25 @@ pub const PROMPT_ASYNC_PATH: &str = "/api/v2/session/{session_id}/prompt_async";
 pub const ABORT_PATH: &str = "/api/v2/session/{session_id}/abort";
 /// `GET /api/v2/session/status` 的 HTTP 路径，对应 `session.status` 契约。
 pub const SESSION_STATUS_PATH: &str = "/api/v2/session/status";
-/// 一次插件代次持有的依赖：受理输入的 Runtime、`agent` 的类型定义、代次的存活信号。
+/// 一次插件代次持有的依赖：受理输入的 Runtime、`agent` 的类型定义、会话、宿主根上下文与
+/// 代次的存活信号。
 ///
 /// 路由处理器不能携带状态，所以在注册路由时把本代次的一份引用绑定进去。代次退役后
 /// Cordis 撤销路由；在撤销完成前到达的请求由 `active` 拦下，不再访问已释放的服务。
+///
+/// 需要**按请求**解析的可选能力（会话元数据、子代理元数据）不在这里快照：它们由别的插件
+/// 发布，挂载顺序可能晚于本插件（`session.children` 依赖的元数据服务就晚于本插件挂载）。
+/// 每次请求从 [`Generation::root`] 解析，拿到的是当下仍然存活的那一份。
 pub struct Generation {
     runtime: Arc<AgentRuntimeService>,
     /// 按 `agent` 取定义的定义目录；宿主没有发布时为 `None`，带 `agent` 的输入按不可用拒绝。
     catalog: Option<Arc<SubagentCatalogService>>,
     /// 解析定义里角色别名用的选模服务；缺席时别名按不可用拒绝。
     selector: Option<Arc<ModelSelector>>,
+    /// 会话服务：`session.children` 用它枚举下级会话并读取会话详情。
+    sessions: Arc<SessionService>,
+    /// 宿主根上下文：按请求解析后挂载的元数据服务。
+    root: Context,
     cancellation: GenerationCancellation,
 }
 
@@ -54,12 +65,16 @@ impl Generation {
         runtime: Arc<AgentRuntimeService>,
         catalog: Option<Arc<SubagentCatalogService>>,
         selector: Option<Arc<ModelSelector>>,
+        sessions: Arc<SessionService>,
+        root: Context,
         cancellation: GenerationCancellation,
     ) -> Self {
         Self {
             runtime,
             catalog,
             selector,
+            sessions,
+            root,
             cancellation,
         }
     }

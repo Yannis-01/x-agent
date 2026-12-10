@@ -12,6 +12,8 @@
 | 日志 | 审计日志：恢复接口调用记录 method+path+sessionId+agentIds+result+timestamp | 由可观测模块提供 API，本模块直接调用写入 audit JSONL |
 | 日志 | 错误日志：Rust panic/IO 异常/门控拒绝/工作区创建失败记录原因与上下文 | panic 由 worker 边界收敛为 `WorkerFaulted`/`InstanceFaulted` 后记录；级别 ERROR；属性不含提示词、模型响应、文件内容与工具参数/输出 |
 | 日志 | 告警日志：子代理元数据写入失败 agentId+稳定错误码 | 级别 WARN；元数据是旁路事实，写失败不改写派发结果（`SubagentMetadataStore::write_metadata` 的失败只留这一条）；属性不带本机路径、文件内容与任务描述 |
+| 日志 | 告警日志：子代理终态回写元数据失败 agentId+稳定错误码 | 级别 WARN；先读回再写，读失败与写失败各留一条固定文案；台账里的终态已经成立，元数据写不进去不改写结果 |
+| 日志 | 告警日志：`session.children` 跳过无元数据/损坏元数据会话 agentId | 级别 WARN；只带子代理标识与稳定错误码，不带路径与文件内容 |
 | 遥测 | 子代理派发 span=subagent.dispatch，携带 agentId/sessionId/type/nestedDepth/form/latency | 接入 OpenTelemetry，首期全量采样；通过 OTLP 上报 APM |
 | 遥测 | 子代理执行 span=subagent.execute，携带 agentId/form/durationMs/toolCalls | 接入 OpenTelemetry；执行耗时 P99 > 2min 告警（可能应转后台） |
 | 遥测 | 子代理恢复 span=subagent.recovery，携带 sessionId/candidateCount/recoveredCount/latency | 接入 OpenTelemetry；恢复失败率 > 20% 告警 |

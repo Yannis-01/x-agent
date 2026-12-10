@@ -34,8 +34,8 @@ use crate::subagent::result::{ResultLayer, SubagentResults};
 use crate::subagent::types::DispatchPlan;
 use crate::subagent::{MetadataStoreLayer, MockSessionDataDirectory};
 use fake_services::{
-    DiskFileStore, FakeAgentRuntime, FakeSession, FakeTaskRuntime, agent_runtime_service,
-    session_service,
+    DiskFileStore, FakeAgentRuntime, FakeMetadataStore, FakeSession, FakeTaskRuntime,
+    agent_runtime_service, session_service,
 };
 
 /// 默认调用方的父会话标识。
@@ -81,11 +81,6 @@ impl Rig {
         let runtime_service = Arc::new(agent_runtime_service(runtime.clone()));
         let session_service = Arc::new(session_service(session.clone()));
         let gate = Arc::new(DispatchGate::new(GateSettings::default()));
-        let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
-        let ledger = Arc::new(BackgroundLedger::new(
-            CancellationToken::new(),
-            Arc::new(tasks.clone()),
-        ));
         let metadata_directory =
             tempfile::TempDir::new().expect("a temporary directory is available");
         let metadata: Arc<dyn SubagentMetadataStore> = Arc::new(MetadataStoreLayer::new(
@@ -94,6 +89,12 @@ impl Rig {
                 metadata_directory.path().to_path_buf(),
             )),
             CancellationToken::new(),
+        ));
+        let results: Arc<dyn SubagentResults> =
+            Arc::new(ResultLayer::new(Arc::clone(&gate), Arc::clone(&metadata)));
+        let ledger = Arc::new(BackgroundLedger::new(
+            CancellationToken::new(),
+            Arc::new(tasks.clone()),
         ));
         let execution = InheritedExecution::new(
             runtime_service,
@@ -432,7 +433,10 @@ async fn an_unavailable_task_runtime_is_refused_before_forking_a_session() {
     let session = FakeSession::new();
     let tasks = FakeTaskRuntime::disabled();
     let gate = Arc::new(DispatchGate::new(GateSettings::default()));
-    let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(Arc::clone(&gate)));
+    let results: Arc<dyn SubagentResults> = Arc::new(ResultLayer::new(
+        Arc::clone(&gate),
+        Arc::new(FakeMetadataStore::new()),
+    ));
     let ledger = Arc::new(BackgroundLedger::new(
         CancellationToken::new(),
         Arc::new(tasks.clone()),

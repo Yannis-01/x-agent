@@ -92,12 +92,14 @@ use std::time::{Duration, Instant};
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::ports::TaskId;
 use agent_coordination_contracts::subagent::{
-    BoxFuture, SubagentResult, SubagentStatus, SubagentTask,
+    BoxFuture, SubagentMetadataLocation, SubagentMetadataStore, SubagentResult, SubagentStatus,
+    SubagentTask,
 };
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use core_contracts::{AgentId, SessionId};
 
 use crate::subagent::gating::DispatchGate;
+use crate::subagent::metadata_store::record_terminal_metadata;
 use crate::subagent::types::{DispatchPlan, DispatchRecord};
 
 use super::TERMINATED_BY_CALLER;
@@ -332,20 +334,49 @@ pub trait SubagentResults: Send + Sync {
     ) -> BoxFuture<'a, Result<BackgroundSettlement, AgentCoordinationError>>;
 }
 
-/// 结果层的实现：只有一份台账句柄，内部无可变状态。
+/// 结果层的实现：台账句柄与元数据存储，内部无可变状态。
 ///
 /// 门控以 `Arc` 共享：派发层用它算并发与深度，本层用它读写记录，两边看到的是同一份台账。
+/// 元数据存储也以 `Arc` 共享：本层在**首次**写入终态时回写 `status` 与 `endTime`，让
+/// `agent-<id>.meta.json` 在进程重启后仍能回答"这个子代理最后怎么了"。
 pub struct ResultLayer {
     /// 派发台账：记录按父会话分组，本层是它唯一的写入口。
     gate: Arc<DispatchGate>,
+    /// 子代理元数据存储：终态回写用；写失败只记告警，不影响台账。
+    metadata_store: Arc<dyn SubagentMetadataStore>,
 }
 
 impl ResultLayer {
-    /// 用台账句柄构造结果层。
+    /// 用台账句柄与元数据存储构造结果层。
     ///
-    /// 装配方把同一个 [`DispatchGate`] 的 `Arc` 交给派发层与本层；测试按同样的形状构造。
-    pub fn new(gate: Arc<DispatchGate>) -> Self {
-        Self { gate }
+    /// 装配方把同一个 [`DispatchGate`] 的 `Arc` 交给派发层与本层，把与执行层同一份元数据存储
+    /// 交给这里；测试按同样的形状构造。
+    pub fn new(gate: Arc<DispatchGate>, metadata_store: Arc<dyn SubagentMetadataStore>) -> Self {
+        Self {
+            gate,
+            metadata_store,
+        }
+    }
+
+    /// 把本次收场的终态回写到子代理元数据。
+    ///
+    /// 只在台账确实由**本次**调用写入终态之后调用：重复的终态通知不改台账，也不该改写元数据。
+    /// 父会话取自派发计划，定位与终态值都由同一个键推导。写入/读取失败只记告警（见
+    /// [`record_terminal_metadata`]），元数据是展示用的落盘副本，不改写台账里已经成立的终态。
+    async fn persist_terminal_metadata(
+        &self,
+        agent_id: &AgentId,
+        status: SubagentStatus,
+        end_time: DateTime<Utc>,
+    ) {
+        let Some(record) = self.gate.record(agent_id) else {
+            return;
+        };
+        let location = SubagentMetadataLocation {
+            parent_session_id: record.plan.parent_session_id,
+            agent_id: agent_id.clone(),
+        };
+        record_terminal_metadata(self.metadata_store.as_ref(), &location, status, end_time).await;
     }
 
     /// 为一次续命**占住**这条记录：要求它已收场，然后重新打开为 [`SubagentStatus::Running`]。
@@ -509,7 +540,7 @@ impl SubagentResults for ResultLayer {
                 None => Err(AgentCoordinationError::AgentNotFound {
                     agent_id: agent_id.to_string(),
                 }),
-                // 已经收过终态：后到的通知只留一条固定诊断，不改台账。
+                // 已经收过终态：后到的通知只留一条固定诊断，不改台账，也不改写元数据。
                 Some(Err(())) => {
                     tracing::warn!(
                         agent_id = %agent_id,
@@ -517,7 +548,10 @@ impl SubagentResults for ResultLayer {
                     );
                     Ok(())
                 }
-                Some(Ok(())) => Ok(()),
+                Some(Ok(())) => {
+                    self.persist_terminal_metadata(agent_id, status, now).await;
+                    Ok(())
+                }
             }
         })
     }
@@ -725,9 +759,21 @@ impl SubagentResults for ResultLayer {
                 record.terminal_at = Some(now);
                 BackgroundSettlement::Reported
             });
-            settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
+            let settled = settled.ok_or_else(|| AgentCoordinationError::AgentNotFound {
                 agent_id: agent_id.to_string(),
-            })
+            })?;
+            // 终态回写只在台账确实由本次调用写入时发生：`AlreadyTerminal` 的元数据属于先前
+            // 那次收场，不改写。
+            let written_status = match settled {
+                BackgroundSettlement::Reported => Some(status),
+                BackgroundSettlement::Terminated => Some(SubagentStatus::Terminated),
+                BackgroundSettlement::AlreadyTerminal => None,
+            };
+            if let Some(written_status) = written_status {
+                self.persist_terminal_metadata(agent_id, written_status, now)
+                    .await;
+            }
+            Ok(settled)
         })
     }
 }

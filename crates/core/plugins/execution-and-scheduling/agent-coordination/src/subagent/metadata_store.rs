@@ -1,7 +1,7 @@
 //! 子代理元数据存储层：把一次派发的元数据落到父会话的 `subagents/agent-<id>.meta.json`。
 //!
-//! 元数据是派发台账的**只读落盘副本**：台账活在进程里，重启即消失；元数据文件按子代理标识
-//! 一个文件，进程重启后仍能回答"这个子代理是谁派发的、什么类型、多深"。
+//! 元数据是派发台账的**落盘副本**：台账活在进程里，重启即消失；元数据文件按子代理标识
+//! 一个文件，进程重启后仍能回答"这个子代理是谁派发的、什么类型、多深、最后怎么了"。
 //!
 //! # 落点
 //!
@@ -13,6 +13,18 @@
 //! 会话目录，子代理标识决定文件名。写入前先建出 `subagents/` 目录（`create_dir_all`，幂等），
 //! 因此调用方不必预先建目录；读取路径**不**建目录——读一份不存在的元数据就该得到 `Ok(None)`，
 //! 建目录会把"没有记录"变成"有一个空文件"。
+//!
+//! # 两次写入
+//!
+//! 同一份文件在生命周期里被整体替换**两次**，两次的职责不同：
+//!
+//! 1. **派发时**（[`record_metadata`]）：写身份字段与 `startTime`，不写终态——运行中的子代理
+//!    没有终态可言；
+//! 2. **收场时**（[`record_terminal_metadata`]）：结果层在首次写入台账终态时读回文件，补
+//!    `status` 与 `endTime`。第二次写入失败只记告警，元数据是展示用的落盘副本，不改写台账里
+//!    已经成立的终态。
+//!
+//! 读取方因此必须把 `status`/`endTime` 的缺失理解为"尚未收场或旧版本文件"，而不是"成功但为空"。
 //!
 //! # `get_session_data_dir` 还是 mock
 //!
@@ -44,8 +56,9 @@ use std::sync::Arc;
 
 use agent_coordination_contracts::AgentCoordinationError;
 use agent_coordination_contracts::subagent::{
-    BoxFuture, SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore,
+    BoxFuture, SubagentMetadata, SubagentMetadataLocation, SubagentMetadataStore, SubagentStatus,
 };
+use chrono::{DateTime, Utc};
 use core_contracts::{CancellationToken, SessionId};
 use fs_contracts::{FileSystemService, FsError, FsTarget, FsWriteIntent};
 
@@ -186,7 +199,8 @@ impl SubagentMetadataStore for MetadataStoreLayer {
             create_directory(&directory)?;
             let target = self.resolve(path).await?;
             let text = serialise(&metadata)?;
-            // 整体替换：一份元数据对应一个子代理，重复写入说明这次派发被重放，后者才是当前取值。
+            // 整体替换：一份元数据对应一个子代理，重复写入说明它的投影被刷新（派发时身份、
+            // 收场时终态），后者才是当前取值。
             self.fs
                 .write_text(&target, &text, FsWriteIntent::Unconditional, &self.signal)
                 .await
@@ -227,8 +241,12 @@ impl SubagentMetadataStore for MetadataStoreLayer {
 /// 按派发计划拼出要落盘的元数据。
 ///
 /// 字段来源一一对应：`agent_type` 取请求的原始类型（未声明时为 `None`，不填通用代理名）；
-/// `nested_agent_depth` 取计划里的深度；`description` 取请求的任务描述（空描述按"没有"处理）。
-pub(crate) fn metadata_for(plan: &DispatchPlan) -> SubagentMetadata {
+/// `nested_agent_depth` 取计划里的深度；`description` 取请求的任务描述（空描述按"没有"处理）；
+/// `parent_session_id` 取计划里的父会话；`start_time` 取调用方给出的本次派发开始时刻。
+///
+/// `status` 与 `end_time` **不在这一步写**：运行中的子代理没有终态，终态由
+/// [`record_terminal_metadata`] 在结果层首次写入终态时回写。
+pub(crate) fn metadata_for(plan: &DispatchPlan, started_at: DateTime<Utc>) -> SubagentMetadata {
     SubagentMetadata {
         agent_type: plan.input.agent_type.clone(),
         // TODO(worktree-isolation): 隔离工作区（`session-worktree`）落地后写真实路径；当前
@@ -236,6 +254,10 @@ pub(crate) fn metadata_for(plan: &DispatchPlan) -> SubagentMetadata {
         worktree_path: None,
         nested_agent_depth: Some(plan.depth),
         description: Some(plan.input.description.clone()).filter(|text| !text.is_empty()),
+        parent_session_id: Some(plan.parent_session_id.clone()),
+        status: None,
+        start_time: Some(started_at),
+        end_time: None,
     }
 }
 
@@ -243,16 +265,62 @@ pub(crate) fn metadata_for(plan: &DispatchPlan) -> SubagentMetadata {
 ///
 /// 三种执行形态共用：元数据是旁路事实，写不进去**不**改写派发结果——调用方要的是执行结果，
 /// 元数据缺失属于诊断问题。告警只带子代理标识与稳定错误码，不带路径与文件内容。
-pub(crate) async fn record_metadata(store: &dyn SubagentMetadataStore, plan: &DispatchPlan) {
+pub(crate) async fn record_metadata(
+    metadata_store: &dyn SubagentMetadataStore,
+    plan: &DispatchPlan,
+) {
     let location = SubagentMetadataLocation {
         parent_session_id: plan.parent_session_id.clone(),
         agent_id: plan.agent_id.clone(),
     };
-    if let Err(error) = store.write_metadata(&location, metadata_for(plan)).await {
+    if let Err(error) = metadata_store
+        .write_metadata(&location, metadata_for(plan, Utc::now()))
+        .await
+    {
         tracing::warn!(
             agent_id = %plan.agent_id,
             code = error.code(),
             "the subagent metadata could not be persisted"
+        );
+    }
+}
+
+/// 把子代理的终态回写到元数据：读回现有文件，补上 `status` 与 `end_time` 后整体替换。
+///
+/// 只由结果层在**首次**写入终态时调用（幂等：第二次终态通知不会再走到这里）。文件不存在说明
+/// 派发时那次写入没成功或子代理还没建出会话，这里什么也不做——凭空造一份只有终态的元数据
+/// 会让读方以为身份字段"已知为空"。
+///
+/// 读取或写入失败只记一条固定告警：终态在派发台账里已经成立，元数据是展示用的落盘副本，
+/// 写不进去不该把一次成功的结算报成失败。告警只带子代理标识与稳定错误码，不带路径与内容。
+pub(crate) async fn record_terminal_metadata(
+    metadata_store: &dyn SubagentMetadataStore,
+    location: &SubagentMetadataLocation,
+    status: SubagentStatus,
+    end_time: DateTime<Utc>,
+) {
+    let existing = match metadata_store.read_metadata(location).await {
+        Ok(Some(metadata)) => metadata,
+        Ok(None) => return,
+        Err(error) => {
+            tracing::warn!(
+                agent_id = %location.agent_id,
+                code = error.code(),
+                "the subagent metadata could not be read before recording its terminal state"
+            );
+            return;
+        }
+    };
+    let updated = SubagentMetadata {
+        status: Some(status),
+        end_time: Some(end_time),
+        ..existing
+    };
+    if let Err(error) = metadata_store.write_metadata(location, updated).await {
+        tracing::warn!(
+            agent_id = %location.agent_id,
+            code = error.code(),
+            "the subagent terminal state could not be persisted in its metadata"
         );
     }
 }

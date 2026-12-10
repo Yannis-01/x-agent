@@ -267,11 +267,18 @@ fn terminate_and_resume_results_expose_their_outcome() {
 
 #[test]
 fn subagent_metadata_uses_camel_case_keys_and_omits_absent_facts() {
+    let started = chrono::DateTime::parse_from_rfc3339("2026-12-10T12:00:00Z")
+        .unwrap()
+        .with_timezone(&chrono::Utc);
     let metadata = SubagentMetadata {
         agent_type: Some("reviewer".into()),
         worktree_path: Some("/worktrees/agent-1".into()),
         nested_agent_depth: Some(2),
         description: Some("review the diff".into()),
+        parent_session_id: Some(SessionId::from("session-1")),
+        status: Some(SubagentStatus::Completed),
+        start_time: Some(started),
+        end_time: Some(started),
     };
 
     let json = serde_json::to_value(&metadata).unwrap();
@@ -280,7 +287,12 @@ fn subagent_metadata_uses_camel_case_keys_and_omits_absent_facts() {
     assert_eq!(json["worktreePath"], "/worktrees/agent-1");
     assert_eq!(json["nestedAgentDepth"], 2);
     assert_eq!(json["description"], "review the diff");
-    assert_eq!(json.as_object().unwrap().len(), 4);
+    // `parentID` 的 `ID` 是既有对外字段名，不用 `parentSessionId`。
+    assert_eq!(json["parentID"], "session-1");
+    assert_eq!(json["status"], "completed");
+    assert_eq!(json["startTime"], "2026-12-10T12:00:00Z");
+    assert_eq!(json["endTime"], "2026-12-10T12:00:00Z");
+    assert_eq!(json.as_object().unwrap().len(), 8);
 
     // 没有的事实整个键都不出现：读方据此区分“未知”与“已知为空”。
     let empty = serde_json::to_value(SubagentMetadata::default()).unwrap();
