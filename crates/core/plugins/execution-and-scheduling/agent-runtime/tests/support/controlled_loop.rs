@@ -6,7 +6,6 @@
 use agent_runtime_contracts::execution_and_scheduling::*;
 use agent_runtime_contracts::services::execution_and_scheduling::{LoopFactory, LoopHandle};
 use codeagent_plugin_agent_runtime::AgentRuntimeController;
-use cordis_plugin_sdk::PluginRunContext;
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -46,12 +45,8 @@ impl Driver {
 }
 
 /// 创建受控假 Loop 的工厂。
-///
-/// 它持有一份 Runtime 所在插件代次的运行上下文：Runtime 的实例用它发布事件，
-/// 测试把监听器登记在同一个上下文上就能看到这些事件。
 pub struct ControlledFactory {
     tx: mpsc::UnboundedSender<Driver>,
-    ctx: PluginRunContext,
 }
 
 /// 受控假 Loop 的句柄：把输入交给测试后，等待测试给出的报告。
@@ -124,10 +119,7 @@ pub fn controlled(
         AgentRuntimeController::with_delegates(
             test_context.ctx.clone(),
             config,
-            ControlledFactory {
-                tx,
-                ctx: test_context.ctx.clone(),
-            },
+            ControlledFactory { tx },
         )
         .unwrap(),
         rx,

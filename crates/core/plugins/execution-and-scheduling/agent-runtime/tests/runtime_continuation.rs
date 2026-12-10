@@ -698,6 +698,61 @@ async fn wait_for_inquiries(inquiries: &Arc<Mutex<Vec<Inquiry>>>, count: usize) 
     .await;
 }
 
+/// 询问期间没有 Loop 在运行：查询和状态订阅给出的 Loop 状态都是空闲，Agent 保持运行态，对外保持忙。
+#[tokio::test]
+async fn during_the_inquiry_the_loop_is_reported_as_idle() {
+    let test_context = support::context_test_context().await;
+    let (release, inquiries) =
+        parked_inquiry(&test_context.ctx, continuation("continue the goal")).await;
+    let seen = record_runtime_events(&test_context.ctx);
+    let (runtime, mut calls) = controlled(&test_context, RuntimeConfig::default());
+    runtime.run_agent(request("s", "work")).await.unwrap();
+    complete_with_usage(next_run(&mut calls).await, 1);
+    wait_for_inquiries(&inquiries, 1).await;
+    let handle = runtime.get(&"s".into()).unwrap();
+    let mut states = handle.subscribe_state();
+
+    // 询问还在进行：Loop 已经返回，实例里没有正在运行的 Loop。
+    let queried = handle.status().agent_state;
+    assert_eq!(
+        queried.loop_status,
+        LoopStatus::Idle,
+        "查询给出的 Loop 状态必须是空闲：此时没有 Loop 在运行"
+    );
+    assert_eq!(queried.agent_status, AgentStatus::Running);
+    assert_eq!(queried.status, VisibilityStatus::Busy, "询问期间对外保持忙");
+    let subscribed = states.borrow_and_update().clone();
+    assert_eq!(
+        subscribed.loop_status,
+        LoopStatus::Idle,
+        "状态订阅给出的 Loop 状态必须是空闲"
+    );
+    assert_eq!(subscribed.agent_status, AgentStatus::Running);
+    assert_eq!(subscribed.status, VisibilityStatus::Busy);
+    // 运行结束的事件在询问返回之后才发布；占位开始本身不发布任何事件。
+    assert!(names(&seen).is_empty(), "{:?}", names(&seen));
+
+    release.notify_one();
+    // 续推被采纳：新的 Run 开始，Loop 重新报告为运行中。
+    let second = next_run(&mut calls).await;
+    let running = handle.status().agent_state;
+    assert_eq!(running.loop_status, LoopStatus::Running);
+    assert_eq!(running.agent_status, AgentStatus::Running);
+    assert_eq!(
+        names(&seen),
+        ["completed"],
+        "第一次 Run 的结束事件在询问返回后发布，续推衔接时不发布对外状态变化"
+    );
+    second.complete();
+    wait_for_inquiries(&inquiries, 2).await;
+    release.notify_one();
+    wait_idle(&runtime).await;
+    let idle = handle.status().agent_state;
+    assert_eq!(idle.loop_status, LoopStatus::Idle);
+    assert_eq!(idle.agent_status, AgentStatus::Idle);
+    runtime.shutdown(ShutdownMode::Graceful).await.unwrap();
+}
+
 /// 询问期间用户按中断：返回已受理，Agent 保持运行态，不经过状态机；续推被放弃，实例随后回到空闲。
 #[tokio::test]
 async fn abort_during_the_inquiry_is_accepted_and_stops_the_continuation() {

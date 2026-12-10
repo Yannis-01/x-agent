@@ -6,6 +6,9 @@
 
 use super::llm_request_invoke::result_text;
 use super::{LoopContext, LoopEngine};
+use crate::v2::input_origin::{
+    INPUT_KIND_META_KEY, INPUT_ORIGIN_META_KEY, INPUT_ORIGIN_SYSTEM, INPUT_PLUGIN_META_KEY,
+};
 use agent_runtime_contracts::execution_and_scheduling::{
     ErrorPhase, InputOrigin, LoopErrorReason, ToolResult,
 };
@@ -404,15 +407,6 @@ fn system_origin_message(mut message: Message, plugin: &str, kind: &str) -> Mess
     );
     message
 }
-
-/// 会话消息 `meta` 里标记输入来源的键：值是 `system`。
-const INPUT_ORIGIN_META_KEY: &str = "inputOrigin";
-/// `inputOrigin` 的值：这条输入由插件生成。
-const INPUT_ORIGIN_SYSTEM: &str = "system";
-/// 会话消息 `meta` 里标记生成这条输入的插件的键。
-const INPUT_PLUGIN_META_KEY: &str = "inputPlugin";
-/// 会话消息 `meta` 里标记输入类别的键；类别由插件自己定义。
-const INPUT_KIND_META_KEY: &str = "inputKind";
 
 /// 用户中止一次运行后写进会话的终止说明。
 pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";

@@ -1,6 +1,7 @@
 //! 实例锁同时保护活动 Run、输入队列和结果索引，业务执行和 join_worker 在锁外进行。
 
 use super::*;
+use crate::v2::input_origin::{INPUT_KIND_META_KEY, INPUT_PLUGIN_META_KEY};
 use crate::v2::queue::{
     AcceptedInput, QueueKind, events as queue_events, followup::FollowupQueue,
     merge_in_acceptance_order, now_ms, steering::queue::SteerQueue,
@@ -19,9 +20,9 @@ use tokio::{
     time::Instant,
 };
 
-/// 续推决定里 `meta` 上填写下一 Run 输入来源的两个键。
-const INPUT_PLUGIN_META_KEY: &str = "inputPlugin";
-const INPUT_KIND_META_KEY: &str = "inputKind";
+#[cfg(test)]
+#[path = "../../../tests/unit/v2/runtime/instance.rs"]
+mod tests;
 
 /// 活动 Run 的内部阶段；只用于迁移与取消判定，不直接对外发布。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,9 @@ pub(super) struct ContinuationAnswer {
     pub run_id: RunId,
     /// 监听器的决定；监听器出错时是不续推。
     pub decision: RunContinuation,
+    /// 进入占位时结束 Loop 的那次状态机迁移。Loop 在询问之前就已经结束，结算时不再提交
+    /// Loop Finish，只把这次迁移并入本次结算的事件；迁移后的状态换成结算落到的状态。
+    pub finish: events::TransitionOutcome,
 }
 /// 实例生命周期；关闭与处置优先于故障和运行态。
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -525,12 +529,13 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     /// - 排队与插队两条队列都是空的。有排队输入时排队输入优先，不续推。
     ///
     /// 调用方必须持有状态锁，并且刚结束的 Run 仍在活动槽位里。成立时把它留在槽位里、
-    /// 阶段改为 [`RunStage::Continuing`]（占位）；不成立时不改动任何状态，由调用方清空槽位。
+    /// 阶段改为 [`RunStage::Continuing`]（占位），并经状态机结束它的 Loop；不成立时不改动任何状态，
+    /// 由调用方清空槽位。返回的迁移是这次 Loop 结束，调用方随这次 Run 的结算一起发布。
     pub(super) fn take_continuation_lease(
         &self,
         state: &mut InstanceState<H>,
         executed: Option<&RunReport>,
-    ) -> Option<ContinuationLease> {
+    ) -> Option<(ContinuationLease, events::TransitionOutcome)> {
         let report = executed?;
         let active_run = state.active_run.as_ref()?;
         if state.fault.is_some()
@@ -563,7 +568,19 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         // Loop 已经返回：占位期间没有可以中断的对象，放开句柄，也不再采样它的状态。
         active_run.loop_handle = None;
         active_run.stage = RunStage::Continuing;
-        Some(lease)
+        // Loop 结束要在这里经状态机登记，不能等到询问返回：询问期间不持锁，查询和状态订阅
+        // 读到的 Loop 状态必须是空闲。队列按"还有待执行的工作"看待，Agent 因此保持运行态。
+        // Loop 结束本身没有事件，对外状态前后都是忙，所以这一步不发布任何事件。
+        let finish = self
+            .advance(
+                state,
+                state::Action::Loop(state::LoopAction::Finish),
+                /* has_pending */ true,
+            )
+            .expect("a run that has just returned has a loop to finish");
+        // 把新的状态交给订阅者。对外状态前后都是忙，所以没有对外状态变化要发布。
+        debug_assert!(self.publish_state(state).is_none());
+        Some((lease, finish))
     }
     /// 本代次是否登记了续推询问的监听器。
     ///
@@ -577,17 +594,24 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
     }
     /// 结算第二段：不持锁发布续推询问。监听器出错或没有给出决定时按不续推处理，
     /// 不给实例留下故障：这是插件一侧的问题，不影响实例继续执行输入。
-    pub(super) async fn ask_continuation(&self, lease: ContinuationLease) -> ContinuationAnswer {
+    ///
+    /// `finish` 是进入占位时结束 Loop 的那次迁移，随答复交回，由结算一并发布。
+    pub(super) async fn ask_continuation(
+        &self,
+        lease: ContinuationLease,
+        finish: events::TransitionOutcome,
+    ) -> ContinuationAnswer {
         let decision = self
             .ctx
             .waterfall::<RunContinuationWaterfall, _, _>(lease.input, |_| async {
                 Ok(RunContinuation::Stop)
             })
             .await
-            .unwrap_or_else(|_| {
+            .unwrap_or_else(|error| {
                 tracing::warn!(
                     target: crate::LOG_TARGET,
                     session_id = %self.session_id,
+                    error.type = continuation_inquiry_error_type(&error),
                     "run_continuation_inquiry_failed"
                 );
                 RunContinuation::Stop
@@ -595,6 +619,7 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
         ContinuationAnswer {
             run_id: lease.run_id,
             decision,
+            finish,
         }
     }
     /// 结算第三段：复核续推。五项检查全部通过时以监听器给出的输入启动新的 Run 并返回 `true`
@@ -1028,7 +1053,9 @@ impl<H> ActiveRun<H> {
 }
 /// 续推产生的输入的来源：`System`，插件与类别取自决定里 `meta` 的两个键，缺少时为空串。
 ///
-/// 决定没有给出这两个键时仍然按系统来源受理：它由监听器产生，不是用户提交的输入。
+/// `inputPlugin` / `inputKind` 两个键由续推监听器负责提供，Runtime 不替它补默认值：决定没有
+/// 给出这两个键（或给出的不是字符串）时，对应的标记为空串。即使两个键都缺少，输入仍按系统
+/// 来源受理：它由监听器产生，不是用户提交的输入。
 fn continuation_origin(
     meta: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> InputOrigin {
@@ -1041,6 +1068,45 @@ fn continuation_origin(
     InputOrigin::System {
         plugin: text(INPUT_PLUGIN_META_KEY),
         kind: text(INPUT_KIND_META_KEY),
+    }
+}
+/// 续推询问失败时写进日志的错误类别（`error.type`）。
+///
+/// 只给出稳定的类别，不带错误的原文：监听器返回的错误是插件自己写的文字，可能含有不能
+/// 写进日志的内容。Cordis 把回调的 panic 也转成一种回调错误，与监听器自己返回的错误落在
+/// 同一个变体里，只有错误文字不同；这里拿错误文字与 Cordis 的固定文字比较，比较的结果
+/// （是否 panic）才是写进日志的类别，错误文字本身不写进日志。
+fn continuation_inquiry_error_type(error: &cordis_plugin_sdk::DispatchError) -> &'static str {
+    use cordis_plugin_sdk::DispatchError;
+    /// Cordis 把回调的 panic 转成错误时使用的固定文字。
+    const CALLBACK_PANICKED: &str = "event callback panicked";
+    let callback = |errors: &[cordis_plugin_sdk::CallbackFailure]| {
+        if errors
+            .iter()
+            .any(|failure| failure.error.to_string() == CALLBACK_PANICKED)
+        {
+            "listener_panicked"
+        } else {
+            "listener_failed"
+        }
+    };
+    let terminal = |error: &cordis_plugin_sdk::CallbackError| {
+        if error.to_string() == CALLBACK_PANICKED {
+            "listener_panicked"
+        } else {
+            "listener_failed"
+        }
+    };
+    match error {
+        DispatchError::Callbacks(failures) => callback(failures),
+        DispatchError::Terminal(error) => terminal(error),
+        DispatchError::WrongMode { .. } => "wrong_mode",
+        DispatchError::UnsupportedListener { .. } => "unsupported_listener",
+        DispatchError::Check { .. } => "dispatch_check_failed",
+        DispatchError::InvalidEventName => "invalid_event_name",
+        DispatchError::ForeignRuntime => "foreign_runtime",
+        DispatchError::EventTypeConflict(_) => "event_type_conflict",
+        DispatchError::SequenceExhausted => "sequence_exhausted",
     }
 }
 impl<H: LoopHandle> Drop for AgentInstance<H> {
