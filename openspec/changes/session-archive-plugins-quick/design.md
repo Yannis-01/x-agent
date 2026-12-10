@@ -26,9 +26,9 @@ routed_skills: []
 
 ## Goals / Non-Goals
 
-目标：标签有唯一归属且非法值在写入前被拒绝；归档与取消归档可用，列表默认过滤归档会话；删除按设计稿顺序编排并返回删除报告；`session.update` 的 `tag` 与 `time.archived` 有写入路径；`session.statusline` 有路由并从其他插件取数；三个组件在 bootstrap 中挂载。
+目标：标签有唯一归属且非法值在写入前被拒绝；归档与取消归档可用，列表默认过滤归档会话；删除按设计稿顺序编排并返回删除报告；`session.update` 的 `tag` 与 `time.archived` 有写入路径；`session.statusline` 有路由、从其他插件取数，并按配置执行状态栏命令；三个组件在 bootstrap 中挂载。
 
-边界：不改 wire DTO 与 `core-openapi`；不改 session-meta 对普通写入的活跃会话门闩（离线写入是新增的显式入口，见 D10）；不执行状态栏命令；不实现删除的代次仲裁与超时强制推进；`metadata`、`permission` 字段仍按不支持拒绝。
+边界：不改 wire DTO 与 `core-openapi`；不改 session-meta 对普通写入的活跃会话门闩（离线写入是新增的显式入口，见 D10）；状态栏命令执行前不做工作区信任判断（见 D8，标 `TODO(session-statusline)`）；不实现删除的代次仲裁与超时强制推进；`metadata`、`permission` 字段仍按不支持拒绝。
 
 ## Decisions
 
@@ -55,8 +55,10 @@ routed_skills: []
 | S/src/plugin/codeagent/session_http.rs | `DELETE` 端点留在会话插件，经归档服务编排 | D6 | 2.1 |
 | S/src/codeagent/session_meta/session_meta/{mod,read,write}.rs、session_gate.rs | 离线写入的提交链路与 `is_registered` | D10 | 2.2 |
 | S/src/codeagent/session_meta_title/session_meta_title.rs | 等待在途标题生成；用户命名走离线写入 | D5、D10 | 1.6、2.3 |
-| S/src/codeagent/session_statusline/{mod,session_statusline}.rs（新） | 状态简报组装 | D7、D8 | 1.7、1.8 |
-| S/src/plugin/codeagent/{session_statusline,session_statusline_http}.rs（新） | v2 端点 | D8 | 1.8 |
+| S/src/codeagent/session_statusline/{mod,session_statusline}.rs（新） | 状态简报组装与命令执行的编排 | D7、D8 | 1.7、1.8、3.2 |
+| S/src/codeagent/session_statusline/settings.rs（新） | `statusLine` 配置项的声明与读取 | D8 | 3.2 |
+| S/src/codeagent/session_statusline/command.rs（新） | 状态栏命令的执行：shell 选择、子进程规格、超时 | D8 | 3.2 |
+| S/src/plugin/codeagent/{session_statusline,session_statusline_http}.rs（新） | v2 端点 | D8 | 1.8、3.2 |
 | SC/src/api/session_update.rs、SC/src/plugin.rs | `tag` 与 `time.archived` 分发 | D2 | 1.3、1.4 |
 | SC/tests/plugin.rs | 分发用例 | Test Design T8～T12 | 1.3、1.4 |
 | B/src/service/runtime_plugins.rs | 挂载三个组件 | D9 | 1.10 |
@@ -161,9 +163,21 @@ CI 的质量检查会用另一个检出跑基线，两个检出共用同一个 C
 
 ### D8. 端点与命令执行
 
-插件注册 `POST /api/v2/session/{session_id}/statusline`，路径、入参与响应取自 `core-openapi::v2::session::SESSION_STATUSLINE` 的定义。请求体按 `StatusLineRequest` 解析。
+插件注册 `POST /api/v2/session/{session_id}/statusline`，路径、入参与响应取自 `core-openapi::v2::session::SESSION_STATUSLINE` 的定义。请求体按 `StatusLineRequest` 解析。组装好的简报由 `SessionStatusline::brief` 对进程内调用方开放。
 
-命令不执行，原因是缺两样东西：一是要执行的命令——仓库里没有 `statusLine` 配置项；二是执行前的安全判断——运行用户配置的命令之前，要像 hooks 一样确认工作区受信任且没有停用全部 hooks，这两个判断目前没有面向本组件的入口。因此在没有配置与门控的情况下不运行任何用户命令，响应按契约返回 `{"succeeded": false}`，`output` 与 `command` 省略。解除条件：配置域加上 `statusLine` 配置项并提供上述两个判断，之后经 `ShellExecutorService` 执行命令。标 `TODO(session-statusline)`。组装好的简报由 `SessionStatusline::brief` 对进程内调用方开放。
+**配置项由本插件注册。** 配置契约（`ConfigInfo` / `ConfigPatch`）里已经有 `statusLine` 的形状：`type`（固定为 `command`）、`command` 与可选的 `padding`，但运行时没有任何插件注册它，而配置服务不会返回未登记的字段。`session-statusline` 在 `ConfigSchemaRegistry` 在场时登记 `statusLine` 对象及其三个子字段，在 `SettingsProvider` 在场时按会话的工作目录绑定工作区读取生效配置，工作区绑定按目录缓存。读取口径：`type` 为 `command` 且 `command` 去掉首尾空白后非空才算配置了命令，其余取值（缺字段、类型不符、负数或非有限数的 `padding`）都按未配置处理，不报错。`padding` 是显示设置：响应契约没有对应字段，本组件只读取与校验，由客户端经配置接口读取后使用。
+
+**执行。** 配置了命令且 `disableAllHooks` 不为 `true` 时，把简报序列化为 JSON 写进子进程的标准输入，经 `SubprocessExecutorService` 执行：
+
+- shell：Unix 用 `bash -c <command>`；Windows 优先用本机可用的 bash（探测顺序与 hooks 一致：`git.exe` 相邻的 git-bash、常见安装目录、PATH，排除 WSL shim），没有可用的 bash 时回退 PowerShell。
+- 工作目录是会话的工作目录；另外注入 `CODEAGENT3_PROJECT_DIR` 与 `CLAUDE_PROJECT_DIR`，其余环境变量由子进程执行器提供（已剔除敏感项）。
+- 标准输出与标准错误各保留至多 64 KiB；命令超过 5 秒没有退出时终止进程，按失败处理。调用方放弃等待（请求被取消）或本插件退役时，这次调用启动的进程同样被终止。
+
+退出码为 0 且没有超时、没有被截断时 `succeeded` 为 `true`，`output` 为去掉首尾空白后的标准输出；其余情况 `succeeded` 为 `false` 且省略 `output`。`command` 是实际启动过的命令字符串。没有启动命令时（未配置、已停用、没有子进程执行器、找不到可用的 shell）只返回 `{"succeeded": false}`。
+
+**`disableAllHooks` 同时停用状态栏。** 配置契约对这一项的说明是「停用全部 hooks 与状态栏命令的执行」，所以它在生效配置里为 `true` 时不执行状态栏命令。这一项由 hook 域注册，本组件只读取。
+
+**工作区信任判断尚未接入，标 `TODO(session-statusline)`。** hooks 在运行用户配置的命令之前会确认工作区受信任；这个判断目前没有面向本组件的入口。按当前决定，状态栏命令不等这个判断，直接执行。后果是：项目级 `.cac/settings.json` 里的 `statusLine` 也会在尚未受信任的工作区执行。解除条件：hook 域或权限域提供工作区信任的查询入口，本组件在执行前调用它，不支持的请求按未执行处理。
 
 ### D9. 装配顺序
 
@@ -194,7 +208,7 @@ CI 的质量检查会用另一个检出跑基线，两个检出共用同一个 C
 | T17 | `session.update` 的 `time.archived` | `{"time":{"archived":1}}`、`{"time":{}}`、`{"time":{"archived":null}}`，归档服务为假件 | 前两者状态 200，假件依次收到 `archived = true`、`false`；第三者被契约解析器拒绝，状态 400，假件没有收到第三次调用 |
 | T18 | 黑盒：标签 | `PATCH {"tag":"feat"}` → `GET`；`PATCH {"tag":"archived"}` | 200 且 `tag == "feat"`；400 |
 | T19 | 黑盒：归档 | `PATCH {"time":{"archived":1}}` → 列表（缺省与 `includeArchived=true`）→ `GET` → `PATCH {"time":{"archived":null}}` → 列表 | 200；缺省列表不含，`includeArchived` 含；`time.archived` 为数字；200 后列表重新含该会话 |
-| T20 | 黑盒：状态栏与删除 | `POST /api/v2/session/{id}/statusline`，请求体 `{}`；`DELETE` → `GET` | 200 且 `succeeded == false`；200 `true` 后 `GET` 为 404 |
+| T20 | 黑盒：状态栏与删除 | 用户设置里没有 `statusLine`；`POST /api/v2/session/{id}/statusline`，请求体 `{}`；`DELETE` → `GET` | 200 且 `succeeded == false`；200 `true` 后 `GET` 为 404 |
 | T21 | 等待标题生成 | 无在途生成；在途生成在 100 ms 后释放；在途生成一直持有且 `timeout = 50 ms` | 立即返回（耗时 < 200 ms）；释放后返回（耗时 ≥ 80 ms）；约 50 ms 后返回（耗时 ≥ 40 ms） |
 | T22 | 归档服务错误 | 形状非法的 ID、不存在的 ID 调 `archive_session` 与 `delete_session` | 依次为 `InvalidSessionId`、`NotFound` |
 | T23 | 删除报告 | 删除已存在的会话后再删一次 | `transcript_removed == true`、`generation == 0`、`unfinished_resources` 为空；再删为 `NotFound` |
@@ -211,3 +225,10 @@ CI 的质量检查会用另一个检出跑基线，两个检出共用同一个 C
 | T31 | 清理默认关闭 | 配置里没有 `cleanupPeriodDays`；配置为 `0` | 等过多个周期后过期会话仍然存在 |
 | T32 | 配置开启清理 | `cleanupPeriodDays = 1`，一个会话的修改时间很早，另一个刚刚修改 | 第一个会话在首次触发时被删除，第二个保留；注册表收到拥有者为 `session-archive` 的整数声明 |
 | T33 | 配置变更与停止 | 清理过程中把配置改为 `0` 再改回 `1`；停止归档插件 | 改为 `0` 后过期会话保留，改回 `1` 后下一个周期被删除；插件停止后不再清理 |
+| T34 | 状态栏配置项的声明 | 状态栏插件在场，读取配置注册表 | 收到拥有者为 `session-statusline` 的声明：`statusLine` 为对象，子字段 `type`（字符串，必填）、`command`（字符串，必填）、`padding`（数字） |
+| T35 | 状态栏配置的解析 | `{"type":"command","command":"echo hi","padding":2}`；`{"type":"other","command":"x"}`；`{"type":"command","command":"   "}`；`disableAllHooks = true` | 依次解析出命令 `echo hi` 与 `padding = 2`；后两者视为未配置；`disableAllHooks` 为真时停用 |
+| T36 | 配置了命令 | 用户设置 `statusLine.command = "printf hi"`，子进程假件返回标准输出 `"  hi\n"`、退出码 0，请求体 `{"sessionName":"client"}`、会话标题为 `T` | 200，正文 `{"output":"hi","succeeded":true,"command":"printf hi"}`；假件收到的标准输入解析后 `session_name == Some("T")`，工作目录是会话的工作目录，Unix 下程序解析自 `bash`、参数为 `["-c","printf hi"]` |
+| T37 | 命令失败与未执行 | 假件返回退出码 1；`disableAllHooks = true`；没有子进程执行器 | 依次为 `{"succeeded":false,"command":"printf hi"}`、`{"succeeded":false}`、`{"succeeded":false}`；后两种情况假件没有收到调用 |
+| T38 | 黑盒：配置了命令 | 用户设置 `statusLine.command = "echo ok"`，`POST /api/v2/session/{id}/statusline`，请求体 `{}` | 200，`output == "ok"`、`succeeded == true`、`command == "echo ok"` |
+| T39 | 命令超时 | 子进程假件启动的进程一直不退出，执行器的时限设为 50 ms | 约 50 ms 后返回，结果 `timed_out == true`，进程被终止；响应为 `{"succeeded":false,"command":"sleep 10"}` |
+| T40 | 调用方放弃等待 | 子进程假件启动的进程一直不退出，丢弃执行调用的 future | 这次调用启动的进程被取消：取消令牌被触发，并另行发起终止 |

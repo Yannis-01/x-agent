@@ -23,3 +23,9 @@
 - [x] 2.8 Implement 定期清理：声明并读取 `cleanupPeriodDays`，归档插件启动属于本运行代次的清理任务
 - [x] 2.9 更新 openspec 设计、规格与任务并通过 strict 校验；在独立的构建目录里完成 fmt、check、test、clippy 与 rustdoc 验证
 - [x] 2.10 拣选 !254 中「迁移脚本按包目录的相对路径嵌入」的提交：`build.rs` 改为按 `CARGO_MANIFEST_DIR` 解析的相对路径，新增用例核对嵌入的迁移清单与内容（D12）
+
+## 3. 状态栏命令的执行
+
+- [x] 3.1 Write tests for `statusLine` 配置项与命令执行：配置项声明（T34）、配置解析（T35）、配置了命令时的标准输入与响应（T36）、命令失败与未执行（T37）、黑盒（T38）、命令超时（T39）、调用方放弃等待（T40）
+- [x] 3.2 Implement 状态栏命令的执行：本插件注册 `statusLine`，按会话工作目录读取 `command` 与 `padding`，把简报写进标准输入并经 `SubprocessExecutorService` 执行；`disableAllHooks` 为真时不执行；工作区信任判断标 TODO 后直接执行（D8）
+- [x] 3.3 更新 openspec 设计、规格与任务并通过 strict 校验；在独立的构建目录里完成 fmt、check、test、clippy 与 rustdoc 验证
