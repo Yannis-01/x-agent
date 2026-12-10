@@ -1575,7 +1575,7 @@ async fn sdv_an_aborted_run_writes_tool_results_then_the_interruption_notice() {
         panic!("the notice is one text block");
     };
     assert_eq!(text, "[Request interrupted by user]");
-    assert!(notice.synthesized && notice.is_persist && !notice.is_mute);
+    assert!(notice.synthesized && notice.is_persist && notice.is_mute);
     assert_eq!(
         notice.meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))

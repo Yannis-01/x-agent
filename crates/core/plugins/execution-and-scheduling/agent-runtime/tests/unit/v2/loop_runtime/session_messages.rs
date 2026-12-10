@@ -263,9 +263,9 @@ async fn tool_results_are_not_written_without_a_session_service() {
         .expect("没有会话服务时不写入，也不算失败");
 }
 
-/// 终止说明是一条合成的用户消息：会落盘、客户端能收到，并带有 `agentInterrupted` 标记。
+/// 终止说明是一条合成的用户消息：会落盘、不推送给客户端，并带有 `agentInterrupted` 标记。
 #[test]
-fn interruption_notice_is_a_synthesized_user_message_marked_for_clients() {
+fn interruption_notice_is_a_muted_synthetic_user_message() {
     let message = interruption_message();
 
     assert!(matches!(message.role, MessageRole::User));
@@ -279,7 +279,10 @@ fn interruption_notice_is_a_synthesized_user_message_marked_for_clients() {
         message.is_persist,
         "the next request after a restart still sees it"
     );
-    assert!(!message.is_mute, "the client receives it");
+    assert!(
+        message.is_mute,
+        "the session service does not announce it to clients"
+    );
     assert_eq!(
         message.meta.get("agentInterrupted"),
         Some(&serde_json::json!("user"))

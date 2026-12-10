@@ -306,10 +306,12 @@ pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
 /// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
 ///
 /// 角色是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
-/// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
+/// `synthesized` 标明它不是用户输入的，`meta` 供导出和读取会话历史的一方识别。
 pub(super) fn interruption_message() -> Message {
     let mut message = user_message(INTERRUPTION_NOTICE);
     message.synthesized = true;
+    // 终止说明只给模型看：会话服务不发布它的消息事件，客户端不会实时收到它。
+    message.is_mute = true;
     message.meta.insert(
         "agentInterrupted".to_owned(),
         Value::String("user".to_owned()),
