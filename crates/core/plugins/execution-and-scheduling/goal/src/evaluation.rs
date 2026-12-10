@@ -210,6 +210,15 @@ impl StandardVerdict {
             Self::Continue,
         ]
     }
+
+    /// 一个词是不是标准取值：不区分大小写，连字符按下划线处理。空格不算，所以按写法提取时
+    /// `not-satisfied` 是 `not_satisfied`，`not satisfied` 的第一个词 `not` 不是任何取值。
+    fn parse_word(word: &str) -> Option<Self> {
+        let normalised = word.to_ascii_lowercase().replace('-', "_");
+        Self::all()
+            .into_iter()
+            .find(|candidate| candidate.spelling() == normalised)
+    }
 }
 
 /// 一次解析的结果：结论和理由。
@@ -229,9 +238,10 @@ type Parsed = (GivenVerdict, String);
 /// `{"verdict":"paused"}`）不算得出结论，也不退回到第 3 步：模型按约定的格式回答了，只是回答
 /// 得不对，再从字段名后面找“结论”只会把写错的取值当成结论。
 ///
-/// 第 3 步只认带标签的结论（`结论`、`verdict` 之后的内容）。回复里没有 JSON 也没有标签时得不到
-/// 结论：自由文本里的取值分不清肯定和否定，说明“还没达成”的句子里也有 `satisfied` 这个词（见
-/// [`extract_fields`]）。
+/// 第 3 步只认带标签的结论（`结论`、`verdict` 之后的内容），而且只采用紧跟标签的标准取值。回复
+/// 里没有 JSON 也没有标签，或者标准取值前面还有别的词（例如 `verdict: not satisfied`）时，都得
+/// 不到“通过”：自由文本里的取值分不清肯定和否定，说明“还没达成”的句子里也有 `satisfied` 这个
+/// 词（见 [`extract_fields`]）。
 ///
 /// 理由超过 [`REASON_LIMIT`] 个字符时截断。
 pub fn parse_verdict(text: &str) -> Option<Evaluation> {
@@ -347,71 +357,121 @@ fn strip_fence(text: &str) -> &str {
 
 /// 按 JSON 解析失败时，从文本里找出结论和理由。
 ///
-/// 结论只在带标签的内容里找（`结论`、`verdict` 之后到行尾的内容），找到任何一步就停止：
+/// 结论只在带标签的内容里找（`结论`、`verdict` 之后到行尾的内容，标签不区分大小写）：
 ///
-/// 1. 标签后面有标准取值时，采用离标签最近的那个。JSON 对象前后夹着说明文字时走的是这一步：
-///    标签后面是 `"blocked","reason":"…"` 这样的内容。
-/// 2. 标签后面有内容，但其中没有标准取值（例如 `verdict: needs more work`）：当作“有结论，但
-///    不是标准取值”，由调用方按保守的结论处理。
+/// 1. 标签后面紧跟标准取值时采用它。“紧跟”指标签与取值之间只有分隔符（空白、冒号、等号、引号）
+///    和连接词（`is`、`为`、`是`，前后有空白）。例如 `verdict: satisfied`、`Verdict is
+///    "satisfied"`、`结论：blocked`、`verdict=satisfied`。取值后面跟别的文字不影响。
+/// 2. 标签后面有内容，但紧跟的不是标准取值：当作“有结论，但不是标准取值”，由调用方按保守的
+///    结论处理。这包括标签后面没有标准取值（例如 `verdict: needs more work`），以及标准取值前面
+///    还有别的词（例如 `verdict: not satisfied`）。
 /// 3. 文本里没有结论标签：这段文字没有给出结论，返回 `None`，按“评估失败”处理。
 ///
-/// 没有标签时**不**到整段文本里找标准取值。自由文本里的取值分不清肯定和否定：`The goal is not
-/// satisfied yet` 说的是“还没达成”，其中却有 `satisfied` 这个词。把它当成“已达成”会让目标进入
-/// 完成状态，不再续推；按评估失败处理是保守的方向。
+/// 没有标签时**不**到整段文本里找标准取值，有标签时也**不**在标签后面的整段内容里找，只看紧跟
+/// 标签的那个词。自由文本里的取值分不清肯定和否定：`The goal is not satisfied yet` 说的是“还没
+/// 达成”，`verdict: not satisfied` 也是，其中却有 `satisfied` 这个词。否定词枚举不完（not、no、
+/// never、不、未……），所以规则不看取值前面是什么词：前面只要有别的词，就不采用它。把它当成
+/// “已达成”会让目标进入完成状态，不再续推；不采用是保守的方向。
+///
+/// 标准取值是完整的第一个词（字母、数字、下划线和连字符），不区分大小写，连字符按下划线处理：
+/// `not_satisfied` 和 `not-satisfied` 是标准取值，`not satisfied` 的第一个词是 `not`，不是。
 ///
 /// 理由取 `理由` 或 `reason` 之后到行尾的文字；没有时为空。
 fn extract_fields(text: &str) -> Option<Parsed> {
     const VERDICT_LABELS: [&str; 2] = ["结论", "verdict"];
     const REASON_LABELS: [&str; 2] = ["理由", "reason"];
-    let labelled = VERDICT_LABELS
+    // 标签后面没有任何内容时，这个标签没有给出结论，接着看另一个标签。
+    let verdict = VERDICT_LABELS
         .iter()
         .filter_map(|label| after_label(text, label))
-        .next()?;
-    let verdict =
-        first_standard_value(labelled).map_or(GivenVerdict::NonStandard, GivenVerdict::Standard);
+        .find_map(verdict_after_label)?;
     let reason = REASON_LABELS
         .iter()
         .filter_map(|label| after_label(text, label))
         .next()
-        .unwrap_or_default()
-        .to_owned();
-    Some((verdict, reason))
+        .map(|line| field_content(line).unwrap_or_default())
+        .unwrap_or_default();
+    Some((verdict, reason.to_owned()))
 }
 
-/// `text` 里离开头最近的标准取值；一个也没有时返回 `None`。
-///
-/// 标准取值必须作为独立的词出现（见 [`contains_word`]），所以理由里的 `dissatisfied` 不会被当成
-/// `satisfied`。
-fn first_standard_value(text: &str) -> Option<StandardVerdict> {
-    StandardVerdict::all()
-        .into_iter()
-        .filter(|candidate| contains_word(text, candidate.spelling()))
-        .min_by_key(|candidate| text.find(candidate.spelling()))
-}
-
-/// `word` 是否作为独立的词出现在 `text` 里：前面不是标识符字符，后面不是标识符字符。
-///
-/// 这样 `continue` 不会被 `continued` 之类误配，`satisfied` 也不会匹配到 `not_satisfied` 的后半
-/// 段（下划线算标识符字符）。
-fn contains_word(text: &str, word: &str) -> bool {
-    text.match_indices(word).any(|(start, found)| {
-        let before = text[..start].chars().next_back();
-        let after = text[start + found.len()..].chars().next();
-        !before.is_some_and(is_identifier_char) && !after.is_some_and(is_identifier_char)
+/// 标签之后到行尾的文字给出的结论。标签后面只有分隔符、没有任何内容时返回 `None`。
+fn verdict_after_label(line: &str) -> Option<GivenVerdict> {
+    let value = value_after_label(line);
+    (!value.is_empty()).then(|| {
+        StandardVerdict::parse_word(leading_word(value))
+            .map_or(GivenVerdict::NonStandard, GivenVerdict::Standard)
     })
 }
 
-fn is_identifier_char(character: char) -> bool {
-    character.is_alphanumeric() || character == '_'
+/// 标签与取值之间允许的连接词。连接词的前后都必须是空白，所以 `issue` 不会被当成 `is`。
+const CONNECTIVES: [&str; 3] = ["is", "为", "是"];
+
+/// 标签之后到行尾的文字里，取值所在的位置：去掉标签与取值之间的分隔符和连接词。
+///
+/// 分隔符是空白、冒号（半角和全角）、等号和引号（单引号、双引号、弯引号）。引号和冒号之后紧跟
+/// 取值的写法（例如 JSON 对象里 `"verdict":"blocked"`）因此也能取到值。
+fn value_after_label(text: &str) -> &str {
+    let after_space = text.trim_start();
+    let had_space = after_space.len() != text.len();
+    let connective = had_space
+        .then(|| {
+            CONNECTIVES.into_iter().find(|connective| {
+                after_space
+                    .strip_prefix(connective)
+                    .is_some_and(|rest| rest.starts_with(char::is_whitespace))
+            })
+        })
+        .flatten();
+    let rest = connective.map_or(after_space, |connective| &after_space[connective.len()..]);
+    rest.trim_start_matches(is_separator)
 }
 
-/// `label` 之后的文字，到行尾为止，去掉分隔用的冒号和空白。`label` 在文本里出现多次时取第一次。
+/// 这个字符是否是标签与取值之间的分隔符。
+fn is_separator(character: char) -> bool {
+    character.is_whitespace() || matches!(character, ':' | '：' | '=' | '"' | '\'' | '“' | '”')
+}
+
+/// `text` 开头的第一个词：连续的字母、数字、下划线和连字符。开头不是这些字符时返回空串。
+fn leading_word(text: &str) -> &str {
+    let end = text
+        .char_indices()
+        .find(|(_, character)| !is_word_char(*character))
+        .map_or(text.len(), |(index, _)| index);
+    &text[..end]
+}
+
+fn is_word_char(character: char) -> bool {
+    character.is_ascii_alphanumeric() || matches!(character, '_' | '-')
+}
+
+/// `label` 之后到行尾的文字，原样返回。`label` 不区分大小写（`Verdict`、`VERDICT` 都算），在文本
+/// 里出现多次时取第一次；这一段文字为空时返回 `None`。
 fn after_label<'a>(text: &'a str, label: &str) -> Option<&'a str> {
-    let start = text.find(label)? + label.len();
-    let rest = &text[start..];
-    let line = rest.split('\n').next().unwrap_or("");
-    let line = line.trim_start_matches([':', '：']).trim();
+    let start = find_label(text, label)? + label.len();
+    let line = text[start..].split('\n').next().unwrap_or("");
     (!line.is_empty()).then_some(line)
+}
+
+/// `label` 在 `text` 里第一次出现的位置。ASCII 字母不区分大小写，其余字符必须相同。
+fn find_label(text: &str, label: &str) -> Option<usize> {
+    text.char_indices().find_map(|(start, _)| {
+        starts_with_ignore_ascii_case(&text[start..], label).then_some(start)
+    })
+}
+
+fn starts_with_ignore_ascii_case(text: &str, prefix: &str) -> bool {
+    let mut found = text.chars();
+    prefix.chars().all(|expected| {
+        found
+            .next()
+            .is_some_and(|found| found.eq_ignore_ascii_case(&expected))
+    })
+}
+
+/// 标签之后到行尾的文字里字段的内容：去掉分隔用的冒号和空白。内容为空时返回 `None`。
+fn field_content(line: &str) -> Option<&str> {
+    let content = line.trim_start_matches([':', '：']).trim();
+    (!content.is_empty()).then_some(content)
 }
 
 /// 理由超过 [`REASON_LIMIT`] 个字符时截断到这个长度。

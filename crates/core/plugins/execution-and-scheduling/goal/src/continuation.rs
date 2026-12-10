@@ -271,9 +271,10 @@ pub(crate) fn judge_active(input: &RunContinuationInput, goal: &Goal, run_tokens
     if budget_reached(tokens_used, goal.token_budget) {
         return Verdict::StopWith(StatusAction::BudgetReached);
     }
-    // 10. 熔断：连续空转达到上限。模型没有声明完成，而这一轮没有任何工具调用，算空转
-    //     （设计 7.5.1 节）。连续拒绝和连续评估失败只在评估之后才可能达到上限，由续推监听器
-    //     在评估之后用 `circuit_broken` 判断。
+    // 10. 熔断：连续空转达到上限。这一轮没有任何工具调用，算空转（设计 7.5.1 节）。模型没有声明
+    //     完成的轮次，以及评估未通过（模型声明了完成、被评估拒绝）之后回到进行中的轮次，都算
+    //     （设计 7.5 节）。连续拒绝和连续评估失败只在评估之后才可能达到上限，由续推监听器在评估
+    //     之后用 `circuit_broken` 判断。
     if next_idle_rounds_value(goal.idle_rounds, input.report.usage.tool_calls)
         >= CIRCUIT_BREAKER_LIMIT
     {

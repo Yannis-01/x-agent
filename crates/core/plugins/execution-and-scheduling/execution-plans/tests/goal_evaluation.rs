@@ -91,7 +91,7 @@ fn a_json_object_with_a_wrong_verdict_is_not_a_verdict() {
 
 #[test]
 fn a_json_verdict_surrounded_by_prose_or_without_a_fence_language_is_parsed() {
-    // JSON 对象前后夹着说明文字：按写法提取时能在其中找到结论。
+    // 合法的 JSON 对象前后夹着说明文字：取出其中的对象，按 JSON 解析。
     let parsed = parse_verdict(
         "评估结果如下：{\"verdict\":\"blocked\",\"reason\":\"需要凭据\"} 请用户处理。",
     )
@@ -138,8 +138,8 @@ fn a_standard_value_without_a_label_is_not_a_pause_verdict() {
 
 #[test]
 fn a_standard_value_next_to_a_label_is_matched_as_a_whole_word() {
-    // 有结论标签时，标签后面的取值必须是完整的一个词：`dissatisfied` 里没有 `satisfied` 这个词。
-    // 标签后面没有标准取值时，结论按保守的那一个处理（见上面的测试），不采用别处出现的取值。
+    // 有结论标签时，紧跟标签的取值必须是完整的一个词：`dissatisfied` 不是标准取值，其中虽然
+    // 有 `satisfied` 这几个字母，但取值是整个第一个词。结论按保守的那一个处理（见上面的测试）。
     assert_eq!(
         parse_verdict("verdict: dissatisfied\nreason: tests fail")
             .unwrap()
@@ -153,11 +153,168 @@ fn a_standard_value_next_to_a_label_is_matched_as_a_whole_word() {
         PauseVerdict::Continue
     );
     // 标签写在句子里也算带标签（设计 7.2.4 节第 3 步）：标签后面是标准取值，就采用它。删掉的
-    // 只是没有标签时到整段文本里找取值的那一步。
+    // 只是没有标签时到整段文本里找取值的那一步。这里标签与取值之间是连接词 is 和引号。
     assert_eq!(
         parse_verdict("My verdict is \"satisfied\" because all tests pass.")
             .unwrap()
             .verdict,
+        Verdict::Satisfied
+    );
+}
+
+#[test]
+fn a_standard_value_that_follows_the_label_directly_is_taken() {
+    // 标签与取值之间只允许分隔符（空白、冒号、等号、引号）和连接词（is、为、是）。
+    assert_eq!(
+        parse_verdict("Verdict is \"satisfied\"").unwrap().verdict,
+        Verdict::Satisfied
+    );
+    assert_eq!(
+        parse_verdict("verdict=satisfied").unwrap().verdict,
+        Verdict::Satisfied
+    );
+    assert_eq!(
+        parse_verdict("结论：blocked").unwrap().verdict,
+        Verdict::Blocked
+    );
+    // 全角冒号、等号两侧的空白、各种引号。
+    assert_eq!(
+        parse_verdict("verdict = 'not_satisfied'").unwrap().verdict,
+        Verdict::NotSatisfied
+    );
+    assert_eq!(
+        parse_verdict("verdict 为 satisfied").unwrap().verdict,
+        Verdict::Satisfied
+    );
+    assert_eq!(
+        parse_verdict("结论 是 “satisfied”").unwrap().verdict,
+        Verdict::Satisfied
+    );
+    // 取值后面跟别的文字不影响。
+    assert_eq!(
+        parse_verdict("verdict: satisfied, because all tests pass")
+            .unwrap()
+            .verdict,
+        Verdict::Satisfied
+    );
+    // 暂停验证的取值同理。
+    assert_eq!(
+        parse_pause_verdict("verdict: allow_pause, the work cannot go on")
+            .unwrap()
+            .verdict,
+        PauseVerdict::AllowPause
+    );
+    assert_eq!(
+        parse_pause_verdict("verdict = continue").unwrap().verdict,
+        PauseVerdict::Continue
+    );
+}
+
+#[test]
+fn a_standard_value_preceded_by_another_word_is_not_taken() {
+    // 标签后面有标准取值，但取值前面还有别的词（例如否定词 not）时不采用它：按“有结论，但不是
+    // 标准取值”处理。枚举否定词总会漏，所以规则是不看取值前面是什么词，一律不采用。评估按未通过
+    // 处理，绝不能因为句子里有 satisfied 就判定目标达成。
+    for text in [
+        "verdict: not satisfied",
+        "verdict: not-satisfied",
+        "结论：not satisfied",
+        "verdict: no satisfied",
+        "verdict: clearly satisfied",
+        "verdict: not blocked",
+    ] {
+        assert_eq!(
+            parse_verdict(text).unwrap().verdict,
+            Verdict::NotSatisfied,
+            "{text}"
+        );
+    }
+    // 标准取值 not_satisfied 是完整的一个词，紧跟标签，采用它。
+    assert_eq!(
+        parse_verdict("verdict: not_satisfied").unwrap().verdict,
+        Verdict::NotSatisfied
+    );
+    assert_eq!(
+        parse_verdict("结论：not_satisfied").unwrap().verdict,
+        Verdict::NotSatisfied
+    );
+}
+
+#[test]
+fn a_pause_verdict_preceded_by_another_word_is_not_taken() {
+    // 暂停验证同理：取值前面有别的词时不采用。`do not allow_pause` 不能被当成允许暂停。
+    for text in [
+        "verdict: do not allow_pause",
+        "verdict: not allow_pause",
+        "verdict: maybe allow_pause",
+        "结论：不允许 allow_pause",
+    ] {
+        assert_eq!(
+            parse_pause_verdict(text).unwrap().verdict,
+            PauseVerdict::Continue,
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn a_label_without_any_content_after_it_gives_no_verdict() {
+    // 标签后面只有分隔符，没有任何内容：模型没有给出结论，按“评估失败”处理，不算“有结论但不是
+    // 标准取值”。两个标签都没有内容时同样没有结论。
+    assert!(parse_verdict("verdict:").is_none());
+    assert!(parse_verdict("verdict:\nreason: tests fail").is_none());
+    assert!(parse_pause_verdict("verdict:").is_none());
+    // 取值是一对空的引号：引号是分隔符，中间没有内容，同样没有给出结论。
+    assert!(parse_verdict("verdict: \"\"\n结论：").is_none());
+    // 第一个标签后面没有内容时，接着看另一个标签。
+    assert_eq!(
+        parse_verdict("verdict:\n结论：blocked").unwrap().verdict,
+        Verdict::Blocked
+    );
+    // 标签后面有内容，但不是标准取值（包括不是拉丁字母的词）：有结论，按保守的结论处理。
+    assert_eq!(
+        parse_verdict("verdict: 已达成").unwrap().verdict,
+        Verdict::NotSatisfied
+    );
+    // 取值是空的引号、另一个标签有内容时，采用另一个标签的结论。
+    assert_eq!(
+        parse_verdict("verdict: \"\"\n结论：blocked")
+            .unwrap()
+            .verdict,
+        Verdict::Blocked
+    );
+}
+
+#[test]
+fn a_json_object_surrounded_by_prose_keeps_its_verdict() {
+    // 合法的 JSON 对象前后夹着说明文字：由 JSON 解析得出结论，不走按写法提取的那一步。
+    let parsed = parse_verdict(
+        "评估结果如下：{\"verdict\":\"blocked\",\"reason\":\"需要凭据\"} 请用户处理。",
+    )
+    .unwrap();
+    assert_eq!(parsed.verdict, Verdict::Blocked);
+    assert_eq!(parsed.reason, "需要凭据");
+
+    // JSON 写得不合语法（这里用的是单引号），才走按写法提取：标签后面紧跟的是
+    // `'blocked','reason':'…'`。引号和逗号是分隔符，取值 blocked 仍然紧跟标签。要求“紧跟”之后
+    // 这条路径必须继续成立。这一条走的是按写法提取，理由取的是 `reason` 之后到行尾的文字。
+    let parsed =
+        parse_verdict("评估结果如下：{'verdict':'blocked','reason':'需要凭据'} 请用户处理。")
+            .unwrap();
+    assert_eq!(parsed.verdict, Verdict::Blocked);
+    assert_ne!(
+        parsed.reason, "需要凭据",
+        "this reply is not parsed as JSON"
+    );
+
+    let parsed =
+        parse_pause_verdict("验证结果：{'verdict':'allow_pause','reason':'需要凭据'} 请处理。")
+            .unwrap();
+    assert_eq!(parsed.verdict, PauseVerdict::AllowPause);
+
+    // 取值和标签之间只有引号，没有冒号：`"verdict" "satisfied"` 这样的写法里引号也是分隔符。
+    assert_eq!(
+        parse_verdict("\"verdict\" \"satisfied\"").unwrap().verdict,
         Verdict::Satisfied
     );
 }
