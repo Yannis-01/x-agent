@@ -155,6 +155,10 @@ async fn request_model(
     let session_id = ctx.input.session_id.clone();
     let mut tools = BTreeMap::new();
     let mut usage = None;
+    // 最近一个已完成、还没写回会话的内容块，连同它所属回复的消息标识。回复的 usage 要等流
+    // 结束才到，把最后一个块留到 `Finish` 时和它一起写：本次回复只有一条消息带用量。
+    // 记住消息标识是因为重试会让下一次尝试换一个标识，缓冲的块仍属于上一次尝试。
+    let mut pending: Option<(String, ContentBlock)> = None;
     let mut attempt = None;
     let print_chunks = super::log::model_chunk_logging_enabled();
     let mut chunk_sequence = 0i32;
@@ -176,23 +180,27 @@ async fn request_model(
                 attempt = Some(header.attempt_id);
                 tools.clear();
                 usage = None;
+                // 上一次尝试没有等到结果，它的块在这里收尾，不带用量。
+                write_block(&sessions, &session_id, &mut pending, None).await?;
             }
             Chunk::BlockCompleted { block_index, block } => {
-                append_completed_block(sessions.as_ref(), &session_id, parts.message_id(), &block)
-                    .await
-                    .map_err(|error| (LoopErrorReason::HandlerFailed, error))?;
+                // 先落盘上一个块：只有本次回复的最后一个块才带 usage。
+                write_block(&sessions, &session_id, &mut pending, None).await?;
                 if matches!(block, ContentBlock::ToolUse { .. }) {
-                    tools.insert(block_index, block);
+                    tools.insert(block_index, block.clone());
                 }
+                pending = Some((parts.message_id().to_owned(), block));
             }
             Chunk::Usage(value) => usage = Some(value),
             Chunk::Finish(Ok(reply)) => {
                 ctx.tool_blocks = parts.take_tool_blocks();
+                write_block(&sessions, &session_id, &mut pending, Some(reply.usage)).await?;
                 complete_model_reply(ctx, reply, tools);
                 parts.complete();
                 return Ok(());
             }
             Chunk::Finish(Err(error)) => {
+                write_block(&sessions, &session_id, &mut pending, None).await?;
                 let failure = finish_error(ctx, error, usage);
                 parts.fail(&failure.1);
                 return Err(failure);
@@ -200,12 +208,30 @@ async fn request_model(
             _ => {}
         }
     }
+    write_block(&sessions, &session_id, &mut pending, None).await?;
     ctx.record_model_usage(true, usage.map(loop_usage).as_ref());
     parts.fail("model stream ended without a result");
     Err((
         LoopErrorReason::HandlerFailed,
         "model stream ended without a result".into(),
     ))
+}
+
+/// 取走缓冲的内容块并写回会话，`usage` 只在本次回复的最后一个块上给出。
+///
+/// 缓冲为空（没有待写内容块，或该块不需要落盘）时什么也不做。
+async fn write_block(
+    sessions: &Option<ServiceRef<SessionService>>,
+    session_id: &context_management_contracts::SessionId,
+    pending: &mut Option<(String, ContentBlock)>,
+    usage: Option<ModelUsage>,
+) -> Result<(), (LoopErrorReason, String)> {
+    let Some((message_id, block)) = pending.take() else {
+        return Ok(());
+    };
+    append_completed_block(sessions.as_ref(), session_id, &message_id, &block, usage)
+        .await
+        .map_err(|error| (LoopErrorReason::HandlerFailed, error))
 }
 
 /// 记录一个流式分片的类型和规模：内容、推理文本和工具参数只记字符数，不写入日志。
