@@ -140,6 +140,10 @@ pub struct ServerState {
     // 执行入口直接拿宿主作用域目录，避免通过 SSE 服务反查业务归属。
     pub(crate) event_scopes: Option<Arc<core_runtime_services::event_scopes::EventScopesService>>,
     sse_event_bus: Option<Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>>,
+    /// Server lifecycle events are dispatched through this Cordis context.
+    lifecycle_context: Option<cordis_rs::Context>,
+    /// Serializes reload requests for this service instance.
+    pub(crate) reload_lock: Arc<tokio::sync::Mutex<()>>,
     pub(crate) model_credentials: Option<Arc<crate::service::model_credentials::ModelCredentials>>,
     pub(crate) admission_provider: Option<Arc<AdmissionProvider>>,
     model_catalog: Option<Arc<model_access_contracts::services::LlmRuntime>>,
@@ -219,6 +223,8 @@ impl ServerState {
             transients: Default::default(),
             event_scopes: None,
             sse_event_bus: None,
+            lifecycle_context: None,
+            reload_lock: Arc::new(tokio::sync::Mutex::const_new(())),
             model_credentials: None,
             admission_provider: None,
             model_catalog: None,
@@ -638,6 +644,14 @@ impl ServerState {
         service: Arc<codeagent_plugin_sdk_integration::sse_event_bus::SseEventBusService>,
     ) {
         self.sse_event_bus = Some(service);
+    }
+
+    pub(crate) fn bind_lifecycle_context(&mut self, context: cordis_rs::Context) {
+        self.lifecycle_context = Some(context);
+    }
+
+    pub(crate) fn lifecycle_context(&self) -> Option<cordis_rs::Context> {
+        self.lifecycle_context.clone()
     }
 
     /// SSE 事件总线服务句柄；未装配时返回 `None`。

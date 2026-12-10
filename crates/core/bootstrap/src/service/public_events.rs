@@ -46,7 +46,11 @@ pub(super) fn catalog()
     ] {
         catalog.register(event_type, EventVisibility::Workspace)?;
     }
-    for event_type in ["global.config.updated", "server.instance.disposed"] {
+    for event_type in [
+        "global.config.updated",
+        "server.instance.disposed",
+        "server.reloaded",
+    ] {
         catalog.register(event_type, EventVisibility::Process)?;
     }
     Ok(catalog)

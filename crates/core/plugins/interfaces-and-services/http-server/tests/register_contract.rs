@@ -59,9 +59,11 @@ impl Plugin for Probe {
         Ok(config)
     }
     async fn apply(&self, ctx: PluginRunContext, registrar: &Self::Input) -> io::Result<()> {
-        registrar.register_contract(&ctx, sdk_route!(V2, PROBE), || async move {
-            Json("mounted")
-        })
+        registrar.register_contract(
+            &ctx,
+            sdk_route!(V2, PROBE),
+            || async move { Json("mounted") },
+        )
     }
 }
 

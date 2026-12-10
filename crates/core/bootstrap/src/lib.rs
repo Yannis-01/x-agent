@@ -54,6 +54,7 @@ mod wasi_tool;
 pub use plugin_inventory::InstalledPluginInventory;
 pub use wasi_memory::WasiMemoryBinding;
 pub use wasi_tool::{WasiTextBinding, WasiTextCatalog, WasiTextGateway};
+mod server_lifecycle;
 mod service;
 pub use service::{
     BuiltinPersistenceAction, BuiltinPersistencePhase, BuiltinPersistencePreview,
@@ -188,6 +189,10 @@ fn router_with_transport(
         .route("/api/v1/turns/{turn_id}/cancel", post(turns::cancel_turn))
         .route("/api/v1/turns/{turn_id}/resume", post(turns::resume_turn))
         .route("/api/v1/capabilities", get(get_capabilities))
+        .route("/api/v1/server/reload", post(server_lifecycle::reload))
+        .route("/api/v2/server/reload", post(server_lifecycle::reload))
+        .route("/api/v1/instance/dispose", post(server_lifecycle::dispose))
+        .route("/api/v2/instance/dispose", post(server_lifecycle::dispose))
         .route("/api/v1/plugins", get(plugin_inventory::list_plugins))
         // Skills, prompt commands and the slash-command registry. Paths follow the
         // OpenAPI contracts in core-openapi (singular resource, id in query/body).

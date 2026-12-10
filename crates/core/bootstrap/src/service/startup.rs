@@ -435,6 +435,7 @@ impl LocalService {
                 .await?;
             let mut state = ServerState::with_storage(store.clone());
             state.event_scopes = Some(runtime.service::<core_runtime_services::event_scopes::EventScopesService>().map_err(io::Error::other)?);
+            state.bind_lifecycle_context(runtime.context());
             state.bind_verified_event_reader(reader);
             state.bind_sse_event_bus(event_bus);
             state.bind_recovery_evidence(recovery_evidence);
