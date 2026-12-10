@@ -4,10 +4,6 @@ version = "0.1.0"
 edition = "2024"
 license = "MIT"
 
-# P1 讨论骨架：尚未登记进 contracts/core-plugins.json 与根 Cargo.toml members，
-# cargo check 验证通过临时注册完成（见任务记录），正式合入前需：
-#  1) contracts/core-plugins.json 增加 hypershell 条目并重新生成 catalog
-#  2) scripts/check_plugin_boundaries.py 复核（外部依赖仅 Cordis/Contracts，本 crate 不依赖 hypershell 源码）
 [package.metadata.codeagent]
 domain = "infrastructure"
 plugin_id = "hypershell"

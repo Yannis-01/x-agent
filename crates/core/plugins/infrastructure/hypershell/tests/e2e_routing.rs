@@ -163,11 +163,7 @@ async fn run_routing_proof(binary: PathBuf) {
             "command": format!("readlink /proc/self/ns/mnt && echo {SANDBOX_MARKER}")
         }),
     };
-    let invocation = match service
-        .prepare(call, call_context)
-        .await
-        .expect("prepare")
-    {
+    let invocation = match service.prepare(call, call_context).await.expect("prepare") {
         ToolPreparation::Ready(prepared) => service.invoke(prepared).await.expect("invoke"),
         ToolPreparation::Finished(result) => result,
     };
@@ -202,10 +198,38 @@ async fn run_routing_proof(binary: PathBuf) {
     );
 
     // 按依赖逆序退休；沙箱插件的回执包含守护进程退出确认。
-    assert!(tool_owner.dispose().await.expect("tool dispose").cleanup_failures.is_empty());
-    assert!(shell_owner.dispose().await.expect("shell dispose").cleanup_failures.is_empty());
-    assert!(sandbox_owner.dispose().await.expect("sandbox dispose").cleanup_failures.is_empty());
-    assert!(runtime_owner.dispose().await.expect("runtime dispose").cleanup_failures.is_empty());
+    assert!(
+        tool_owner
+            .dispose()
+            .await
+            .expect("tool dispose")
+            .cleanup_failures
+            .is_empty()
+    );
+    assert!(
+        shell_owner
+            .dispose()
+            .await
+            .expect("shell dispose")
+            .cleanup_failures
+            .is_empty()
+    );
+    assert!(
+        sandbox_owner
+            .dispose()
+            .await
+            .expect("sandbox dispose")
+            .cleanup_failures
+            .is_empty()
+    );
+    assert!(
+        runtime_owner
+            .dispose()
+            .await
+            .expect("runtime dispose")
+            .cleanup_failures
+            .is_empty()
+    );
 }
 
 fn host_mount_namespace() -> String {
@@ -229,7 +253,11 @@ fn recorder() -> observability_service_contracts::OperationRecorder {
 fn access_policy(authority: &ToolAuthority, capability: &ToolCapability) -> ToolAccessPolicy {
     ToolAccessPolicy::new(
         authority
-            .caller("shell-caller".into(), "session".into(), vec![capability.clone()])
+            .caller(
+                "shell-caller".into(),
+                "session".into(),
+                vec![capability.clone()],
+            )
             .expect("caller"),
         authority.root_scope(),
         None,
@@ -241,10 +269,17 @@ fn access_policy(authority: &ToolAuthority, capability: &ToolCapability) -> Tool
 async fn install_rewriter(context: &Context, scope: ScopeKey) -> ToolInputRewriteRegistration {
     let output = Arc::new(Mutex::new(None));
     context
-        .plugin(CaptureRewriter, (scope, bash_rewriter(false), output.clone()))
+        .plugin(
+            CaptureRewriter,
+            (scope, bash_rewriter(false), output.clone()),
+        )
         .await
         .expect("rewriter plugin");
-    output.lock().unwrap().take().expect("rewriter registration")
+    output
+        .lock()
+        .unwrap()
+        .take()
+        .expect("rewriter registration")
 }
 
 async fn install_before(context: &Context, scope: ScopeKey, id: ToolPolicyId) {

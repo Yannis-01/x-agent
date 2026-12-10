@@ -74,7 +74,9 @@ impl HypershellDaemon {
             })
             .await?;
         match hello {
-            Response::HelloOk { proto, features, .. } if proto == protocol::PROTO_VERSION => {
+            Response::HelloOk {
+                proto, features, ..
+            } if proto == protocol::PROTO_VERSION => {
                 // TODO(P1 决策): 校验 features 是否包含本 provider 依赖的能力
                 // （如 Linux per-stream stdout_max/stderr_max），缺失即 fail-closed。
                 let _ = features;

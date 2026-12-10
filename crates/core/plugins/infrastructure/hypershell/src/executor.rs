@@ -56,7 +56,9 @@ impl HypershellExecutor {
                         detail: "stdin exceeds the 1 MiB hypershell protocol limit".into(),
                     });
                 }
-                Ok(Some(base64::engine::general_purpose::STANDARD.encode(bytes)))
+                Ok(Some(
+                    base64::engine::general_purpose::STANDARD.encode(bytes),
+                ))
             }
         }
     }
@@ -123,7 +125,9 @@ impl SubprocessExecutor for HypershellExecutor {
         // 与本地 provider 的 spawn 语义一致。提交完成或失败时通知等待方。
         let submitting = Arc::clone(&handle);
         tokio::spawn(async move {
-            let outcome = submitting.submit(session, argv, cwd, env, stdin, max_output_bytes).await;
+            let outcome = submitting
+                .submit(session, argv, cwd, env, stdin, max_output_bytes)
+                .await;
             match outcome {
                 Ok(job_id) => {
                     submitting.set_state(|state| {
@@ -171,8 +175,7 @@ fn capture_budget(spec: &SubprocessSpec) -> Result<Option<u64>, SubprocessError>
         match mode {
             SubprocessOutputMode::File { .. } => {
                 return Err(SubprocessError::InvalidSpec {
-                    detail: "hypershell provider does not support file-directed output yet"
-                        .into(),
+                    detail: "hypershell provider does not support file-directed output yet".into(),
                 });
             }
             SubprocessOutputMode::Inherit => {}
@@ -186,7 +189,9 @@ enum JobState {
     /// job.run 提交中，job_id 未知。
     Submitting,
     /// job.run 已受理。
-    Running { job_id: String },
+    Running {
+        job_id: String,
+    },
     /// 终态缓存；wait 直接返回。
     Done(Box<SubprocessOutcome>),
     Failed(SubprocessError),
@@ -233,11 +238,9 @@ impl JobHandle {
             })?;
         match response {
             crate::protocol::Response::JobStarted { job_id, .. } => Ok(job_id),
-            crate::protocol::Response::Error { code, message, .. } => {
-                Err(SubprocessError::Spawn {
-                    detail: format!("hypershell rejected the job: {code}: {message}"),
-                })
-            }
+            crate::protocol::Response::Error { code, message, .. } => Err(SubprocessError::Spawn {
+                detail: format!("hypershell rejected the job: {code}: {message}"),
+            }),
             _ => Err(SubprocessError::Spawn {
                 detail: "unexpected job.run response".into(),
             }),
@@ -254,9 +257,7 @@ impl JobHandle {
                 match &*state {
                     JobState::Running { job_id } => return Ok(job_id.clone()),
                     // 并发完成：调用方各自再判终态，这里只报告不可等待。
-                    JobState::Done(_) => {
-                        return Err(SubprocessError::Unavailable)
-                    }
+                    JobState::Done(_) => return Err(SubprocessError::Unavailable),
                     JobState::Failed(error) => return Err(error.clone()),
                     JobState::Submitting => {}
                 }
@@ -303,7 +304,7 @@ impl JobHandle {
                 _ => {
                     return Err(SubprocessError::Wait {
                         detail: "unexpected job.wait response".into(),
-                    })
+                    });
                 }
             }
         }
@@ -333,7 +334,9 @@ impl JobHandle {
 impl SubprocessHandle for JobHandle {
     fn wait(&self) -> SubprocessFuture<'_, SubprocessOutcome> {
         Box::pin(async move {
-            if let JobState::Done(outcome) = &*self.state.lock().expect("hypershell job state poisoned") {
+            if let JobState::Done(outcome) =
+                &*self.state.lock().expect("hypershell job state poisoned")
+            {
                 return Ok((**outcome).clone());
             }
             self.outcome().await
@@ -375,7 +378,11 @@ impl SubprocessHandle for JobHandle {
 fn decode_b64(encoded: Option<&str>) -> Vec<u8> {
     use base64::Engine;
     encoded
-        .and_then(|encoded| base64::engine::general_purpose::STANDARD.decode(encoded).ok())
+        .and_then(|encoded| {
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .ok()
+        })
         .unwrap_or_default()
 }
 

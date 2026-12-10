@@ -1,7 +1,7 @@
 //! Profile overlays, value checks and security policy enforcement.
 use crate::{
-    profile_plugins::validate_plugins, ConfigError, PlatformLoginMode, PlatformLoginProfile,
-    PluginCatalog, Profile, ToolIsolationMode,
+    ConfigError, PlatformLoginMode, PlatformLoginProfile, PluginCatalog, Profile,
+    ToolIsolationMode, profile_plugins::validate_plugins,
 };
 use serde::de::IntoDeserializer;
 use serde_yaml::Value;

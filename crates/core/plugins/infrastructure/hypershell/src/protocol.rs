@@ -102,7 +102,11 @@ pub enum Response {
         features: Vec<String>,
     },
     #[serde(rename = "probe_ok")]
-    ProbeOk { id: u64, #[serde(default)] evidence: serde_json::Value },
+    ProbeOk {
+        id: u64,
+        #[serde(default)]
+        evidence: serde_json::Value,
+    },
     #[serde(rename = "policy_ok")]
     PolicyOk {
         id: u64,
