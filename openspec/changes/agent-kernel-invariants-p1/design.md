@@ -2,7 +2,7 @@
 
 ## Context
 
-本 change 是 AgentKernel 从现有 agent-runtime 抽核迁移的首个不变量增量，不是完整微内核落地。代码基线为 AgentCore `master@43029eb2a3aee02d2633497c5fd523007f78c72b`；权威架构为 AgentDesign `master@b30f21baf5e6434b36427666bac88c89de2f9482` 的《Agent 微内核（0号插件）架构设计说明书》V0.4，原文见 [架构说明](https://gitcode.com/rit-cac/AgentDesign/blob/b30f21baf5e6434b36427666bac88c89de2f9482/arch_spec/Agent%E5%BE%AE%E5%86%85%E6%A0%B8%EF%BC%880%E5%8F%B7%E6%8F%92%E4%BB%B6%EF%BC%89%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E%E4%B9%A6.md)。
+本 change 是 AgentKernel 从现有 agent-runtime 抽核迁移的首个不变量增量，不是完整微内核落地。初始代码基线为 AgentCore `master@43029eb2a3aee02d2633497c5fd523007f78c72b`，交付前已合入 `master@16f4530e`；权威架构为 AgentDesign `master@b30f21baf5e6434b36427666bac88c89de2f9482` 的《Agent 微内核（0号插件）架构设计说明书》V0.4，原文见 [架构说明](https://gitcode.com/rit-cac/AgentDesign/blob/b30f21baf5e6434b36427666bac88c89de2f9482/arch_spec/Agent%E5%BE%AE%E5%86%85%E6%A0%B8%EF%BC%880%E5%8F%B7%E6%8F%92%E4%BB%B6%EF%BC%89%E6%9E%B6%E6%9E%84%E8%AE%BE%E8%AE%A1%E8%AF%B4%E6%98%8E%E4%B9%A6.md)。
 
 现状代码 `session_append_invoke.rs` 把 `expected_revision` 固定为 `None`；`tool_execution_invoke.rs` 在调用已经交给工具运行时后因取消丢弃 future 并返回 `Cancelled`；`context_assembly_invoke.rs::remove_incomplete_tools` 会删除未配对调用。现有契约已经提供 `MessageView.revision`、条件追加和 `ToolResult::OutcomeUnknown`，所以本 change 只改使用方式，不修改契约仓。
 
@@ -47,7 +47,7 @@ routed_skills: []
 | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/tool_execution_invoke.rs` | 在工具批次边界区分未开始取消与在途未知 | `../AgentDesign/arch_spec/Agent微内核（0号插件）架构设计说明书.md:157-163` | 1 |
 | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/context_assembly_invoke.rs` | 保留未闭合调用并插入显式未知结果 | `../AgentDesign/arch_spec/Agent微内核（0号插件）架构设计说明书.md:159-163` | 1 |
 | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/envelope.rs` | 移除同类型毫秒值的冗余转换以解除 Clippy 阻断 | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/envelope.rs::unix_ms_now` | 1 |
-| `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/runtime/inheritance.rs` | 移除自动解引用场景中的显式解引用 | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/runtime/inheritance.rs::InheritanceTreeBuilder::build` | 1 |
+| `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/runtime/inheritance.rs` | 移除自动解引用场景中的显式解引用 | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/runtime/inheritance.rs::InheritanceIndex::build` | 1 |
 | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/runtime/registry.rs` | 将单分支 match 等价改为 if let | `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/runtime/registry.rs::acquire_instance` | 1 |
 | `crates/core/plugins/execution-and-scheduling/agent-runtime/tests/support/session_recorder.rs` | 用真实修订状态验证条件写入并注入竞争 | `specs/agent-kernel-invariants/spec.md::会话事实使用条件提交` | 1 |
 | `crates/core/plugins/execution-and-scheduling/agent-runtime/tests/new_events.rs` | 删除未使用的 trait 导入以解除 Clippy 阻断 | `crates/core/plugins/execution-and-scheduling/agent-runtime/tests/new_events.rs:9-14` | 1 |
@@ -72,8 +72,8 @@ routed_skills: []
 
 将 `remove_incomplete_tools` 改为 `close_incomplete_tools`，分两步处理：
 
-1. 按原算法扫描消息与内容块，收集按既有邻接规则已经配对的 `ToolResult` ID；没有前置调用的结果和乱序结果不属于有效回执。
-2. 顺序重建消息：保留每个 `ToolUse`，仅保留已有有效配对的 `ToolResult`，其余非工具内容原样保留；对当前消息内每个未配对且尚未补过结果的调用，紧接该消息插入一条 `Role::User` 消息，其中每个 `ContentBlock::ToolResult` 的 `content` 为 `Some(MessageContent::Text("tool outcome unknown"))`、`is_error=Some(true)`、`cache_control=None`。
+1. 按原算法扫描消息与内容块，收集按既有邻接规则已经配对的 `ToolResult` ID，同时记录有效结果的 `(message_index, block_index)`；没有前置调用的结果和乱序结果不属于有效回执。
+2. 顺序重建消息：保留每个 `ToolUse`，仅保留位置被第一轮登记为有效的 `ToolResult`（不能只按 ID 判断，否则早期乱序结果会被后续有效结果误留），其余非工具内容原样保留；对当前消息内每个未配对且尚未补过结果的调用，紧接该消息插入一条 `Role::User` 消息，其中每个 `ContentBlock::ToolResult` 的 `content` 为 `Some(MessageContent::Text("tool outcome unknown"))`、`is_error=Some(true)`、`cache_control=None`。
 
 同一 `ToolUse` 不再被删除，未知结果也不追加到新的用户提示之后。已有有效结果时不生成替代结果。此方案复用模型契约已有表达，不修改会话存储；它只恢复“事实未知”的可观察性，不授权 loop 自动重放工具。
 
@@ -117,7 +117,7 @@ routed_skills: []
 | 结果与取消同时就绪 | a 在 invoke 内取消令牌后立即返回 `done:a` | `fn ut_a_result_ready_together_with_the_cancel_keeps_the_real_result()` | ut（内部） | a 保留 `Completed("done:a")`，b/c 为 `Cancelled` `[../AgentDesign/arch_spec/Agent微内核（0号插件）架构设计说明书.md:159-163]` |
 | 历史调用缺少结果 | 历史只有 Assistant/ToolUse(old)，随后是新用户提示 | `fn sdv_an_unanswered_tool_call_is_closed_as_outcome_unknown()` | sdv | 请求依次含 ToolUse(old)、邻接的 User/ToolResult(old)，文本为 `tool outcome unknown` 且 `is_error=Some(true)` `[../AgentDesign/arch_spec/Agent微内核（0号插件）架构设计说明书.md:159-163]` |
 | 完整工具交换 | 历史含 ToolUse(old) 与有效 ToolResult(old) | `fn a_completed_tool_exchange_survives_context_assembly()` | sdv | 原调用与结果均保留，不新增未知结果 `[../AgentDesign/arch_spec/Agent微内核（0号插件）架构设计说明书.md:159-163]` |
-| 多个未闭合调用与无效结果 | 同一 Assistant 消息含 a/b；另有孤儿结果及重复调用 ID | `fn ut_close_incomplete_tools_preserves_order_and_boundaries()` | ut（内部） | a/b 各有一个邻接未知结果；孤儿结果被忽略；重复 ID 最多一个未知结果；其他内容不丢失 `[../AgentDesign/arch_spec/Agent微内核（0号插件）架构设计说明书.md:159-163]` |
+| 多个未闭合调用与无效结果 | 同一 Assistant 消息含 a/b；另有孤儿结果及重复调用 ID | `fn ut_close_incomplete_tools_preserves_order_and_boundaries()` | ut（内部） | a/b 各有一个邻接未知结果；孤儿结果被忽略；重复 ID 最多一个未知结果；早期乱序结果即使后续有有效结果也不保留；其他内容不丢失 `[../AgentDesign/arch_spec/Agent微内核（0号插件）架构设计说明书.md:159-163]` |
 
 ## Review Focus
 
