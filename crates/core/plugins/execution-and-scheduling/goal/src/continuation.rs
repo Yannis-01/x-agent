@@ -10,7 +10,7 @@
 //! goal 只使用 Runtime 的契约类型与事件；Runtime 不知道 goal 的存在。
 
 use agent_runtime_contracts::execution_and_scheduling::{
-    InputOrigin, LoopLimits, LoopOutcome, Prompt, UsageSummary,
+    InputOrigin, LoopLimits, LoopOutcome, Prompt,
 };
 use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopLifecycleWaterfall, RunContinuation, RunContinuationInput, RunContinuationWaterfall,
@@ -114,13 +114,27 @@ pub(crate) enum Verdict {
 /// - 第 10 步读的是目标上的连续空转轮数。它只在进程内保留（不持久化），由监听器在每次续推时
 ///   更新，进程重启或插件重新挂载后从 0 重新计数。
 pub fn decide(input: &RunContinuationInput, goal: Option<Goal>, activated: bool) -> Decision {
-    let verdict = judge(input, goal.as_ref(), activated);
+    decide_on_usage(input, goal, activated, tokens_of(&input.report.usage))
+}
+
+/// [`decide`] 的另一种形态：由调用方给出这次 Run 的用量里属于当前目标的 token 数。
+///
+/// [`decide`] 按“这次 Run 的用量全部属于当前目标”计算，这在绝大多数情况下成立。目标在这次 Run
+/// 进行期间被替换时不成立：报告里的总用量有一部分记在被替换的目标上。续推监听器用
+/// [`split_run_usage`] 把那一部分分出去，再把剩下的交给本函数。
+pub(crate) fn decide_on_usage(
+    input: &RunContinuationInput,
+    goal: Option<Goal>,
+    activated: bool,
+    run_tokens: u64,
+) -> Decision {
+    let verdict = judge(input, goal.as_ref(), activated, run_tokens);
     match verdict {
         Verdict::Stop => Decision::Stop { goal: None },
         Verdict::StopWith(action) => {
             let current = goal.expect("the verdict to stop with a change requires a goal");
             // 返回的目标带上这次 Run 的用量：它与判断时所依据的是同一个版本。
-            let current = with_run_usage(current, &input.report.usage);
+            let current = with_run_usage(current, run_tokens);
             match transition(Some(&current), action.action()) {
                 // 操作对当前状态不成立：不改动目标，按“目标不变”停下。
                 GoalTransition::Applied(next) => Decision::Stop { goal: next },
@@ -130,7 +144,7 @@ pub fn decide(input: &RunContinuationInput, goal: Option<Goal>, activated: bool)
         Verdict::Continue => {
             let goal = goal.expect("the verdict to continue requires a goal");
             // 续推消息里的已用 token 同样包含这次 Run 的用量。
-            let goal = with_run_usage(goal, &input.report.usage);
+            let goal = with_run_usage(goal, run_tokens);
             let latest_reason = goal
                 .latest_evaluation
                 .as_ref()
@@ -144,16 +158,47 @@ pub fn decide(input: &RunContinuationInput, goal: Option<Goal>, activated: bool)
     }
 }
 
-/// 把一次用量的 token 数加到目标的已用 token 上，其余字段不变。
+/// 把这次 Run 的用量加到目标的已用 token 上，其余字段不变。
 ///
 /// 只改内存里的这个副本：目标的写入由业务接口负责，它从元数据读取最新的版本再累加。
-fn with_run_usage(mut goal: Goal, usage: &UsageSummary) -> Goal {
-    goal.tokens_used = goal.tokens_used.saturating_add(tokens_of(usage));
+fn with_run_usage(mut goal: Goal, run_tokens: u64) -> Goal {
+    goal.tokens_used = goal.tokens_used.saturating_add(run_tokens);
     goal
 }
 
+/// 把目标当前的已用 token 拆成两部分：这次 Run 之前的用量，和这次 Run 的用量里属于当前目标的
+/// 部分。返回（之前的用量，这次 Run 属于当前目标的用量）。
+///
+/// `counted` 是这次 Run 已经按 Turn 累加的 token 数，`reported` 是报告里这次 Run 的总用量。
+///
+/// 按 Turn 累加的记录属于会话，不属于某一个目标（见 [`GoalService::run_tokens`]）。目标在这次
+/// Run 进行期间被替换时，记录里有一部分记在被替换的目标上，当前目标的已用 token 里没有它。
+/// 被替换后写入的目标从 0 开始，它的已用 token 都来自这次 Run；所以“记录超过目标自己的已用
+/// token”说明这次 Run 期间目标被替换过，目标在这次 Run 之前没有用量。两种情况合在一起：
+///
+/// - 取“记录”与“目标自己的已用 token”的较小值，作为这次 Run 已经记在当前目标上的用量；目标
+///   的已用 token 减去它，是这次 Run 之前的用量；
+/// - 报告的总用量比记录多出来的部分还没有累加过，它发生在询问之前，属于当前目标。把它加上，
+///   就是这次 Run 的用量里属于当前目标的部分。
+///
+/// 目标在这次 Run 期间没有被替换时，两部分分别是“目标原有的用量”和“报告里的总用量”。
+pub fn split_run_usage(goal_tokens: u64, counted: u64, reported: u64) -> (u64, u64) {
+    let counted_on_goal = counted.min(goal_tokens);
+    let before_run = goal_tokens - counted_on_goal;
+    let run_tokens = counted_on_goal.saturating_add(reported.saturating_sub(counted));
+    (before_run, run_tokens)
+}
+
 /// 按判断表得出结论。顺序和每一步的条件见 [`decide`]。
-pub(crate) fn judge(input: &RunContinuationInput, goal: Option<&Goal>, activated: bool) -> Verdict {
+///
+/// `run_tokens` 是这次 Run 的用量里属于当前目标的 token 数（见 [`split_run_usage`]）：传入的
+/// 目标还没有包含这部分用量，判断表自己把它加上。
+pub(crate) fn judge(
+    input: &RunContinuationInput,
+    goal: Option<&Goal>,
+    activated: bool,
+    run_tokens: u64,
+) -> Verdict {
     // 1. 子代理会话不续推，也不改动目标。
     if input.agent_context.parent_agent_id.is_some() {
         return Verdict::Stop;
@@ -184,9 +229,7 @@ pub(crate) fn judge(input: &RunContinuationInput, goal: Option<&Goal>, activated
         return Verdict::Stop;
     }
     // 9. 加上这次 Run 的用量后判断预算。
-    let tokens_used = goal
-        .tokens_used
-        .saturating_add(tokens_of(&input.report.usage));
+    let tokens_used = goal.tokens_used.saturating_add(run_tokens);
     if budget_reached(tokens_used, goal.token_budget) {
         return Verdict::StopWith(StatusAction::BudgetReached);
     }
@@ -439,12 +482,17 @@ impl GoalContinuationListener {
             return RunContinuation::Stop;
         };
         let reported = tokens_of(&input.report.usage);
-        // 判断所依据的目标不包含这次 Run 已经按 Turn 累加的用量：判断表自己会把这次 Run 的
-        // 总用量加上。
+        // 判断所依据的目标不包含这次 Run 属于当前目标的用量：判断表自己会把它加上。
         let counted = self.service.run_tokens(session, &input.run_id);
-        let mut uncounted = goal.clone();
-        uncounted.tokens_used = goal.tokens_used.saturating_sub(counted);
-        let verdict = judge(input, Some(&uncounted), self.service.is_activated(session));
+        let (before_run, run_tokens) = split_run_usage(goal.tokens_used, counted, reported);
+        let mut before = goal.clone();
+        before.tokens_used = before_run;
+        let verdict = judge(
+            input,
+            Some(&before),
+            self.service.is_activated(session),
+            run_tokens,
+        );
 
         // Run 结算时的用量校正（设计 6.2 节）：按 Turn 累加的结果应当等于这次 Run 的总用量。
         // 监听器漏掉了某个 Turn 时累加值偏小，这里用总用量补上差值。时长已经在每个 Turn 结束时
@@ -465,8 +513,9 @@ impl GoalContinuationListener {
             return RunContinuation::Stop;
         }
         // 校正之后重新读取：这次写入可能让目标的版本号加一。续推消息里的已用 token 要包含
-        // 这次 Run 的用量，而 `decide` 与判断表都自己会把它加上，所以这里传给它们的仍是不含
-        // 这次 Run 用量的目标，只是版本号取校正之后的。
+        // 这次 Run 属于当前目标的用量，而判断与续推消息生成都自己会把它加上，所以这里传给
+        // 它们的仍是不含这部分用量的目标，只是版本号取校正之后的。校正之后，这次 Run 属于
+        // 当前目标的用量已经全部累加：它就是 `run_tokens`，不多也不少。
         let Some(current) = self.service.get(session).await.ok().flatten() else {
             return RunContinuation::Stop;
         };
@@ -474,9 +523,10 @@ impl GoalContinuationListener {
             Verdict::Stop => RunContinuation::Stop,
             Verdict::StopWith(action) => self.stop_with(session, action).await,
             Verdict::Continue => {
-                let mut before_run = current.clone();
-                before_run.tokens_used = current.tokens_used.saturating_sub(reported);
-                self.continue_with(session, input, &before_run).await
+                let mut before = current.clone();
+                before.tokens_used = current.tokens_used.saturating_sub(run_tokens);
+                self.continue_with(session, input, &before, run_tokens)
+                    .await
             }
         }
     }
@@ -518,12 +568,14 @@ impl GoalContinuationListener {
 
     /// 续推：记下连续空转的轮数，返回开启下一次 Run 的输入。
     ///
-    /// `current` 是不含这次 Run 用量的目标：[`decide`] 自己会把它加上。
+    /// `current` 是不含这次 Run 用量的目标，`run_tokens` 是这次 Run 的用量里属于当前目标的
+    /// token 数：判断表和续推消息把它加上。
     async fn continue_with(
         &self,
         session: &SessionId,
         input: &RunContinuationInput,
         current: &Goal,
+        run_tokens: u64,
     ) -> RunContinuation {
         // 更新连续空转的轮数。这次写入同时确认目标自判断以来没有被别人改过：版本号不一致时
         // 不续推。
@@ -544,7 +596,7 @@ impl GoalContinuationListener {
             );
             return RunContinuation::Stop;
         }
-        match decide(input, Some(current.clone()), true) {
+        match decide_on_usage(input, Some(current.clone()), true, run_tokens) {
             Decision::Continue {
                 prompt,
                 meta,

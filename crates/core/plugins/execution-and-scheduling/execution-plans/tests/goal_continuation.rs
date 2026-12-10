@@ -11,7 +11,7 @@ use agent_runtime_contracts::services::execution_and_scheduling::events::{
     LoopLifecycleWaterfall, RunContinuation, RunContinuationInput,
 };
 use codeagent_plugin_execution_plans::goal::continuation::{
-    BUDGET_NOTICE, Decision, KIND_CONTINUATION, decide,
+    BUDGET_NOTICE, Decision, KIND_CONTINUATION, decide, split_run_usage,
 };
 use codeagent_plugin_execution_plans::goal::service::{GoalError, SetOutcome};
 use codeagent_plugin_execution_plans::goal::state::{Goal, GoalStatus};
@@ -364,6 +364,34 @@ fn a_continuation_only_carries_the_two_source_markers() {
         panic!("an active goal continues");
     };
     assert_eq!(meta.len(), 2, "{meta:?}");
+}
+
+// ---------------------------------------------------------------------------
+// 一次 Run 的用量分属两个目标
+// ---------------------------------------------------------------------------
+
+#[test]
+fn the_usage_of_a_run_that_belongs_entirely_to_the_current_goal_is_not_split() {
+    // 目标在这次 Run 期间没有被替换：按 Turn 累加的记录不超过目标自己的已用 token。判断所依据的
+    // “这次 Run 之前的用量”就是目标原有的用量，这次 Run 的用量就是报告里的总用量。
+    assert_eq!(split_run_usage(990, 10, 15), (980, 15));
+    // 询问之前没有任何按 Turn 的累加。
+    assert_eq!(split_run_usage(0, 0, 15), (0, 15));
+    // 询问之前已经全部累加过。
+    assert_eq!(split_run_usage(15, 15, 15), (0, 15));
+}
+
+#[test]
+fn the_usage_recorded_on_a_replaced_goal_is_left_out_of_the_current_goals_share() {
+    // Run 进行到一半时目标被替换：这次 Run 一共累加了 25 个 token（旧目标 20，新目标 5），当前
+    // 目标自己的已用 token 只有 5。报告里的总用量也是 25，没有尚未累加的部分。
+    assert_eq!(split_run_usage(5, 25, 25), (0, 5));
+    // 记录不超过目标自己的已用 token：没有用量记在被替换的目标上，目标原有的用量不属于这次
+    // Run。（被替换后写入的目标从 0 开始，它的已用 token 都来自这次 Run，所以“目标在这次 Run
+    // 之前用过 token”与“记录里有被替换目标的用量”不会同时出现。）
+    assert_eq!(split_run_usage(35, 25, 25), (10, 25));
+    // 报告的总用量比累加的还多：多出来的部分发生在询问之前，属于当前目标。
+    assert_eq!(split_run_usage(5, 25, 28), (0, 8));
 }
 
 // ---------------------------------------------------------------------------
@@ -918,6 +946,96 @@ async fn a_run_that_started_before_the_goal_was_replaced_does_not_add_its_earlie
         5,
         "only the usage since the replacement belongs to the new goal"
     );
+}
+
+/// 一次 Run 进行到一半时目标被替换：前半段两个 Turn 各 10 个 token 记在旧目标上，替换之后一个
+/// Turn 用了 5 个 token，记在新目标上。新目标的预算是 `budget`。返回替换后的目标。
+///
+/// 之后这次 Run 结算时，报告里的总用量是 25 个 token（前半段 20，后半段 5）。
+async fn replace_the_goal_mid_run(harness: &Harness, budget: Option<u64>) -> Goal {
+    harness.after_turn_end(turn_usage(10)).await;
+    harness.after_turn_end(turn_usage(10)).await;
+    harness
+        .service()
+        .set(&"s".into(), "新目标", budget, false)
+        .await
+        .unwrap();
+    let SetOutcome::Replaced(replaced) = harness
+        .service()
+        .set(&"s".into(), "新目标", budget, true)
+        .await
+        .unwrap()
+    else {
+        panic!("a confirmed request replaces the goal");
+    };
+    harness.after_turn_end(turn_usage(5)).await;
+    replaced
+}
+
+/// 这次 Run 结算时的询问：报告里的总用量是 `tokens` 个 token。
+fn run_report(tokens: u64) -> RunContinuationInput {
+    let mut report = input(LoopOutcome::Completed, InputOrigin::User, false);
+    report.report.usage.prompt_tokens = tokens;
+    report.report.usage.completion_tokens = 0;
+    report
+}
+
+#[tokio::test]
+async fn a_goal_replaced_mid_run_is_judged_on_its_own_share_of_the_runs_usage() {
+    // 同一次 Run 的用量分属两个目标。判断预算时只算新目标自己的那部分（5），不算旧目标的（20）：
+    // 否则新目标会在自己的用量还很少时，因为旧目标的用量而触顶。
+    let harness = Harness::new().with_goal(sample_goal()).activated().await;
+    let replaced = replace_the_goal_mid_run(&harness, Some(10)).await;
+    assert_eq!(replaced.token_budget, Some(10));
+
+    let decided = harness.inquire(run_report(25)).await;
+    let RunContinuation::Continue { prompt, .. } = decided else {
+        panic!("the new goal used 5 of its 10 tokens and continues");
+    };
+    // 续推消息里的已用 token 和剩余额度同样只算新目标自己的部分。
+    assert!(prompt.text.contains("已用 token：5"), "{}", prompt.text);
+    assert!(prompt.text.contains("剩余 token：5"), "{}", prompt.text);
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Active);
+    assert_eq!(goal.tokens_used, 5);
+}
+
+#[tokio::test]
+async fn a_continuation_after_a_mid_run_replacement_reports_only_the_new_goals_usage() {
+    let harness = Harness::new().with_goal(sample_goal()).activated().await;
+    replace_the_goal_mid_run(&harness, None).await;
+
+    let RunContinuation::Continue { prompt, .. } = harness.inquire(run_report(25)).await else {
+        panic!("a goal without a budget continues");
+    };
+    assert!(prompt.text.contains("已用 token：5"), "{}", prompt.text);
+    assert!(
+        !prompt.text.contains("已用 token：25"),
+        "the usage of the replaced goal is not reported: {}",
+        prompt.text
+    );
+}
+
+#[tokio::test]
+async fn usage_already_counted_per_turn_is_judged_once() {
+    // 按 Turn 累加过的用量已经在目标的已用 token 里：判断时只补上报告里多出来的部分，不重复计入。
+    // 目标原有 980 个 token，累加 10 个之后是 990；报告的总用量是 15，判断依据是 990 + 5 = 995，
+    // 没有到 1000 的预算。
+    let mut goal = sample_goal();
+    goal.tokens_used = 980;
+    let harness = Harness::new().with_goal(goal).activated().await;
+    harness.after_turn_end(turn_usage(10)).await;
+
+    let decided = harness
+        .inquire(input(LoopOutcome::Completed, InputOrigin::User, false))
+        .await;
+    assert!(
+        matches!(decided, RunContinuation::Continue { .. }),
+        "usage that has already been counted is not added to the goal a second time"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.tokens_used, 995);
+    assert_eq!(goal.status, GoalStatus::Active);
 }
 
 #[tokio::test]

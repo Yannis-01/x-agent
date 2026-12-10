@@ -31,11 +31,6 @@ impl FakeClock {
     pub fn advance(&self, seconds: u64) {
         self.now_ms.fetch_add(seconds * 1_000, Ordering::SeqCst);
     }
-
-    /// 当前时刻（毫秒）。
-    pub fn now_ms(&self) -> u64 {
-        Clock::now_ms(self)
-    }
 }
 
 impl Clock for FakeClock {
