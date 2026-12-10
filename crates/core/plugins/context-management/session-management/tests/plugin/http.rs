@@ -1,5 +1,7 @@
 //! `session` 插件经 `HttpServerService` 注册的 HTTP 端点，按对外 API 设计验证：
 //! 有 HTTP 服务时注册，路径、响应字段、状态码与错误信封符合设计；没有 HTTP 服务时插件照常发布服务。
+//! 删除会话的端点同样由 `session` 插件注册；删除前的编排（等待在途的标题生成）由
+//! `session-archive` 提供，同栈挂载时一并验证。
 //!
 //! 假 HTTP 服务不监听端口，只保存插件注册的 Router；测试直接向 Router 发请求。
 //! 挂载的是真实插件栈与真实转录存储，会话由会话服务直接创建（创建端点已移到
@@ -7,8 +9,8 @@
 
 use super::codeagent_session::mount_all_with_http;
 use super::support;
+use super::support::http::call;
 use agent_plugin_http::Method;
-use axum::{body::Body, extract::Request};
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use context_management_contracts::session::service::{SessionDeletedEvent, SessionService};
 use context_management_contracts::session::session::{CreateSessionParams, SessionDeletedPayload};
@@ -16,60 +18,24 @@ use cordis_plugin_sdk::{
     FiberState, Listener, ListenerOptions, Plugin, PluginRunContext, PreparedPlugin, Runtime,
 };
 use core_contracts::SessionId;
-use http_body_util::BodyExt;
 use serde_json::Value;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
-use tower::ServiceExt;
-
-/// 转录存储只接受 UUID 形状的会话 ID。
-const SESSION_ID: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 
 const GET: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}");
 
-/// session 插件按设计注册的端点数：列出、查询、删除、读取消息，各一份 v1 与 v2。
-const SESSION_ROUTES: usize = 4;
-const ROUTES: [(Method, &str); 4] = [
+/// session 插件按设计注册的端点数：列出、查询、读取消息、删除，各一份 v1 与 v2。
+const SESSION_ROUTES: usize = 4_usize;
+const ROUTES: [(Method, &str); 4_usize] = [
     (Method::GET, "/api/v1/session"),
     GET,
-    (Method::DELETE, "/api/v1/session/{session_id}"),
     (Method::GET, "/api/v1/session/{session_id}/message"),
+    (Method::DELETE, "/api/v1/session/{session_id}"),
 ];
 
 const LIST: (Method, &str) = (Method::GET, "/api/v1/session");
 const DELETE: (Method, &str) = (Method::DELETE, "/api/v1/session/{session_id}");
 const MESSAGES: (Method, &str) = (Method::GET, "/api/v1/session/{session_id}/message");
-
-/// 向某个已注册的 Router 发请求，返回状态码与 JSON 响应体。
-async fn call(
-    routes: &support::http::RecordedRoutes,
-    route: (Method, &str),
-    path: &str,
-    body: Option<Value>,
-) -> (u16, Value) {
-    let router = routes
-        .router(route.0.clone(), route.1)
-        .unwrap_or_else(|| panic!("route {route:?} was not registered"));
-    let mut request = Request::builder().method(route.0).uri(path);
-    let request = match body {
-        Some(json) => request
-            .header("content-type", "application/json")
-            .body(Body::from(json.to_string()))
-            .unwrap(),
-        None => request.body(Body::empty()).unwrap(),
-    };
-    let response = router.oneshot(request).await.unwrap();
-    let status = response.status().as_u16();
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    // 非法的 JSON 响应体（例如提取器的拒绝文本）原样带出，便于定位失败原因。
-    let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
-        Value::String(format!(
-            "<non-JSON body: {}>",
-            String::from_utf8_lossy(&bytes)
-        ))
-    });
-    (status, value)
-}
 
 /// 挂载真实插件栈和记录路由的假 HTTP 服务；返回的临时目录须由调用方持有到测试结束。
 async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) {
@@ -82,8 +48,8 @@ async fn mount() -> (tempfile::TempDir, support::http::RecordedRoutes, Runtime) 
     )
     .await;
     assert!(
-        support::http::wait_for_routes(&routes, SESSION_ROUTES * 2).await,
-        "session plugin did not register its {SESSION_ROUTES} endpoints twice"
+        support::http::wait_for_routes(&routes, SESSION_ROUTES * 2_usize).await,
+        "the session plugin did not register its endpoints twice"
     );
     (dir, routes, runtime)
 }
@@ -113,9 +79,34 @@ async fn session_plugin_registers_exactly_the_designed_endpoints() {
     }
     assert_eq!(
         routes.len(),
-        SESSION_ROUTES * 2,
-        "unexpected extra endpoints (v1 and v2 each register {SESSION_ROUTES})"
+        SESSION_ROUTES * 2_usize,
+        "unexpected extra endpoints (v1 and v2 each register {SESSION_ROUTES} session routes)"
     );
+}
+
+/// 删除会话的端点由 `session` 插件注册：v1 与 v2 都已注册，并且返回会话已删除。
+#[tokio::test]
+async fn the_delete_endpoint_is_served_on_both_versions() {
+    let (_dir, routes, runtime) = mount().await;
+    let id = create_session(&runtime).await;
+    for (method, path) in [
+        (Method::DELETE, "/api/v1/session/{session_id}"),
+        (Method::DELETE, "/api/v2/session/{session_id}"),
+    ] {
+        assert!(
+            routes.router(method, path).is_some(),
+            "{path} was not registered by the session plugin"
+        );
+    }
+    let (status, body) = call(
+        &routes,
+        (Method::DELETE, "/api/v2/session/{session_id}"),
+        &format!("/api/v2/session/{id}"),
+        None,
+    )
+    .await;
+    assert_eq!(status, 200_u16, "{body}");
+    assert_eq!(body, Value::Bool(true), "{body}");
 }
 
 #[tokio::test]
@@ -124,7 +115,7 @@ async fn get_and_list_return_the_session_response_shape() {
     let id = create_session(&runtime).await;
 
     let (status, fetched) = call(&routes, GET, &format!("/api/v1/session/{id}"), None).await;
-    assert_eq!(status, 200, "{fetched}");
+    assert_eq!(status, 200_u16, "{fetched}");
     for field in [
         "id",
         "slug",
@@ -142,7 +133,7 @@ async fn get_and_list_return_the_session_response_shape() {
     assert_eq!(fetched["id"], id.as_str(), "{fetched}");
 
     let (status, listed) = call(&routes, LIST, "/api/v1/session", None).await;
-    assert_eq!(status, 200, "{listed}");
+    assert_eq!(status, 200_u16, "{listed}");
     assert!(
         listed
             .as_array()
@@ -155,7 +146,7 @@ async fn get_and_list_return_the_session_response_shape() {
 async fn list_rejects_an_unknown_scope_as_invalid_request() {
     let (_dir, routes, _runtime) = mount().await;
     let (status, body) = call(&routes, LIST, "/api/v1/session?scope=everywhere", None).await;
-    assert_eq!(status, 400, "{body}");
+    assert_eq!(status, 400_u16, "{body}");
     assert_error(&body, "invalid_request", "session.invalid_request");
 }
 
@@ -170,7 +161,7 @@ async fn messages_of_a_new_session_is_an_empty_list() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{messages}");
+    assert_eq!(status, 200_u16, "{messages}");
     assert_eq!(messages["data"], Value::Array(Vec::new()), "{messages}");
     assert!(messages.get("cursor").is_some(), "{messages}");
 }
@@ -215,7 +206,7 @@ async fn messages_of_a_reclaimed_session_are_restored_from_the_transcript() {
         None,
     )
     .await;
-    assert_eq!(status, 200, "{messages}");
+    assert_eq!(status, 200_u16, "{messages}");
     assert_eq!(
         messages["data"].as_array().map(Vec::len),
         Some(1),
@@ -227,9 +218,17 @@ async fn messages_of_a_reclaimed_session_are_restored_from_the_transcript() {
 #[tokio::test]
 async fn malformed_session_id_is_400_not_500() {
     let (_dir, routes, _runtime) = mount().await;
-    let (status, body) = call(&routes, GET, "/api/v1/session/not-a-session-id", None).await;
-    assert_eq!(status, 400, "{body}");
-    assert_error(&body, "invalid_request", "session.invalid_request");
+    for route in [GET, DELETE] {
+        let (status, body) = call(
+            &routes,
+            route.clone(),
+            "/api/v1/session/not-a-session-id",
+            None,
+        )
+        .await;
+        assert_eq!(status, 400_u16, "{route:?}: {body}");
+        assert_error(&body, "invalid_request", "session.invalid_request");
+    }
 }
 
 #[tokio::test]
@@ -238,7 +237,7 @@ async fn delete_removes_the_session() {
     let id = create_session(&runtime).await;
     let path = format!("/api/v1/session/{id}");
     let (status, body) = call(&routes, DELETE, &path, None).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(
         body,
         Value::Bool(true),
@@ -284,7 +283,7 @@ async fn delete_publishes_session_deleted_and_waits_for_its_subscribers() {
     );
 
     let (status, body) = call(&routes, DELETE, &format!("/api/v1/session/{id}"), None).await;
-    assert_eq!(status, 200, "{body}");
+    assert_eq!(status, 200_u16, "{body}");
     assert_eq!(
         deleted.lock().unwrap().as_slice(),
         [id],

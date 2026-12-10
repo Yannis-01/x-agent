@@ -1058,6 +1058,9 @@ impl LocalService {
         // 一次；`HttpServerService` 由上面的 `prepare_http_services` 发布，早于它的挂载点会让
         // 端点永远注册不进路由表。
         super::runtime_plugins::mount_context_llm_services(&mut self.runtime).await?;
+        // 状态栏端点的权限模式与上下文用量同样是只在 `apply` 时解析一次的可选依赖：
+        // 放在权限插件、计量服务与 HTTP 服务都已发布之后。
+        super::runtime_plugins::mount_session_statusline(&mut self.runtime).await?;
         if self.transport.sse {
             self.runtime
                 .mount(

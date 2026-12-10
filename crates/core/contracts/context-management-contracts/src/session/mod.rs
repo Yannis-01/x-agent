@@ -15,6 +15,8 @@ pub mod session_history;
 pub mod session_meta;
 #[path = "session-meta-cwd/mod.rs"]
 pub mod session_meta_cwd;
+#[path = "session-meta-tag/mod.rs"]
+pub mod session_meta_tag;
 #[path = "session-meta-title/mod.rs"]
 pub mod session_meta_title;
 #[path = "session-revert/mod.rs"]

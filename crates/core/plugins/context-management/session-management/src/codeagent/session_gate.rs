@@ -103,6 +103,11 @@ impl ActiveSessions {
             .is_some_and(|entry| !entry.closing)
     }
 
+    /// 会话是否有门闩条目（含正在关闭的）：没有条目的会话未在本进程打开。
+    pub(crate) fn is_registered(&self, session_id: &SessionId) -> bool {
+        self.entries().contains_key(session_id)
+    }
+
     /// 会话当前代次；未登记返回 `None`。
     pub(crate) fn generation(&self, session_id: &SessionId) -> Option<u64> {
         self.entries().get(session_id).map(|entry| entry.generation)

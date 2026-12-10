@@ -2,7 +2,7 @@
 
 use crate::BoxFuture;
 use crate::SessionId;
-use crate::session::session_archive::{ArchiveError, DeleteReport};
+use crate::session::session_archive::{ArchiveError, CleanupResult, DeleteReport};
 use std::time::Duration;
 
 /// session-archive 的业务接口，提供会话的归档与删除。
@@ -31,4 +31,14 @@ pub trait SessionArchiveApi: Send + Sync {
         session_id: &'a SessionId,
         timeout: Duration,
     ) -> BoxFuture<'a, Result<DeleteReport, ArchiveError>>;
+
+    /// 清理过期的会话：列出全部会话（含归档），删除修改时间早于「当前时刻减去 `older_than`」的会话。
+    ///
+    /// 单个会话删除失败不中断清理，计入结果的 `errors`。
+    /// # 参数
+    /// - `older_than`：保留时长；修改时间早于截止时刻的会话被删除。
+    /// # 返回值
+    /// 清理结果：`messages` 是已删除的会话数，`errors` 是删除失败的会话数。
+    fn cleanup_expired_sessions<'a>(&'a self, older_than: Duration)
+    -> BoxFuture<'a, CleanupResult>;
 }

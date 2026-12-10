@@ -11,14 +11,21 @@ use agent_runtime_contracts::services::execution_and_scheduling::{
 };
 use axum::{Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use context_management_contracts::CancellationToken;
-use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::{
+    SessionArchiveService, SessionMetaTagService, SessionService,
+};
 use context_management_contracts::session::session::SessionApi;
+use context_management_contracts::session::session_archive::{
+    ArchiveError, CleanupResult, DeleteReport, SessionArchiveApi,
+};
+use context_management_contracts::session::session_meta::MetaError;
+use context_management_contracts::session::session_meta_tag::SessionMetaTagApi;
 use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, InsertMessageError, ListSessionsParams, Message, MessageId,
     MessageRange, MessageRevision, MessageView, MessageWriteError, ReplaceMessageError,
     ResetMessagesError, RewindMessageError, SessionError, SessionHandle, SessionInfo,
-    SessionLogEntry, SessionResponse,
+    SessionLogEntry, SessionResponse, SessionTime,
 };
 use context_management_contracts::transcript::AppendReceipt;
 use cordis_plugin_sdk::{
@@ -28,10 +35,12 @@ use cordis_plugin_sdk::{
 use core_contracts::SessionId;
 use core_runtime_services::http_server::RequestPrincipal;
 use futures_util::future::BoxFuture;
-use std::{convert::Infallible, io, sync::Arc};
+use std::{convert::Infallible, io, sync::Arc, time::Duration};
 use tower::ServiceExt;
 
 const SESSION: &str = "session-1";
+/// 替身会话服务里唯一能读到的会话：`session.update` 的字段分发用例以它为目标。
+const KNOWN: &str = "0f1e2d3c-4b5a-6978-8796-a5b4c3d2e1f0";
 const PROMPT_PATH: &str = "/api/v2/session/session-1/prompt_async";
 const ABORT_PATH: &str = "/api/v2/session/session-1/abort";
 const OTHER_SESSION_ABORT_PATH: &str = "/api/v2/session/session-2/abort";
@@ -193,7 +202,8 @@ impl Plugin for Dependencies {
     }
 }
 
-/// 会话服务的替身：这里的请求不经过会话接口，所有操作一律报会话不存在。
+/// 会话服务的替身：这里的请求不经过会话接口，所有操作一律报会话不存在，只有读取
+/// [`KNOWN`] 时返回一个会话，供 `session.update` 的字段分发用例使用。
 struct NoSessions;
 
 impl SessionApi for NoSessions {
@@ -247,9 +257,13 @@ impl SessionApi for NoSessions {
 
     fn get_session<'a>(
         &'a self,
-        _session_id: &'a SessionId,
+        session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<SessionResponse, SessionError>> {
-        Box::pin(async { Err(SessionError::NotFound) })
+        Box::pin(async move {
+            (session_id.as_str() == KNOWN)
+                .then(|| known_session(session_id))
+                .ok_or(SessionError::NotFound)
+        })
     }
 
     fn agentic_session_search<'a>(
@@ -360,6 +374,155 @@ impl SessionApi for NoSessions {
     }
 }
 
+/// [`KNOWN`] 对应的会话：只有身份信息，标题与标签都为空。
+fn known_session(session_id: &SessionId) -> SessionResponse {
+    SessionResponse {
+        info: SessionInfo {
+            id: session_id.clone(),
+            directory: std::path::PathBuf::from("."),
+            project_id: "default".to_owned(),
+            version: None,
+            time: SessionTime::default(),
+            parent_id: None,
+        },
+        title: None,
+        tag: None,
+        metadata: Default::default(),
+        file_size: None,
+        message_count: None,
+    }
+}
+
+/// 标签服务替身：记录收到的 `(会话, 标签)`，并按脚本决定是否失败。
+struct FakeTags {
+    calls: Arc<std::sync::Mutex<Vec<(String, Option<String>)>>>,
+    failure: Option<MetaError>,
+}
+
+impl Clone for FakeTags {
+    fn clone(&self) -> Self {
+        Self {
+            calls: Arc::clone(&self.calls),
+            failure: self.failure.clone(),
+        }
+    }
+}
+
+impl SessionMetaTagApi for FakeTags {
+    fn get_tag<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+    ) -> BoxFuture<'a, Result<Option<String>, MetaError>> {
+        Box::pin(async move { Ok(None) })
+    }
+
+    fn set_tag<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        tag: Option<&'a str>,
+    ) -> BoxFuture<'a, Result<(), MetaError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .expect("tag calls lock")
+                .push((session_id.to_string(), tag.map(str::to_owned)));
+            match &self.failure {
+                Some(error) => Err(error.clone()),
+                None => Ok(()),
+            }
+        })
+    }
+
+    fn set_archived<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _archived: bool,
+    ) -> BoxFuture<'a, Result<(), MetaError>> {
+        Box::pin(async move { Ok(()) })
+    }
+}
+
+/// 归档服务替身：记录收到的 `(会话, 是否归档)`，一律成功。
+struct FakeArchive {
+    calls: Arc<std::sync::Mutex<Vec<(String, bool)>>>,
+}
+
+impl Clone for FakeArchive {
+    fn clone(&self) -> Self {
+        Self {
+            calls: Arc::clone(&self.calls),
+        }
+    }
+}
+
+impl SessionArchiveApi for FakeArchive {
+    fn archive_session<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        archived: bool,
+    ) -> BoxFuture<'a, Result<(), ArchiveError>> {
+        Box::pin(async move {
+            self.calls
+                .lock()
+                .expect("archive calls lock")
+                .push((session_id.to_string(), archived));
+            Ok(())
+        })
+    }
+
+    fn delete_session<'a>(
+        &'a self,
+        _session_id: &'a SessionId,
+        _timeout: Duration,
+    ) -> BoxFuture<'a, Result<DeleteReport, ArchiveError>> {
+        Box::pin(async move { Err(ArchiveError::NotFound) })
+    }
+
+    fn cleanup_expired_sessions<'a>(
+        &'a self,
+        _older_than: Duration,
+    ) -> BoxFuture<'a, CleanupResult> {
+        Box::pin(async move { CleanupResult::default() })
+    }
+}
+
+/// 向宿主发布标签与归档服务的替身。
+struct FieldServices {
+    tags: Arc<FakeTags>,
+    archive: Arc<FakeArchive>,
+}
+
+impl Plugin for FieldServices {
+    type Config = Self;
+    type Input = Self::Config;
+    type PrepareError = Infallible;
+    type ApplyError = io::Error;
+
+    fn name(&self) -> &str {
+        "test.session_controller.field_services"
+    }
+
+    fn prepare(&self, services: Self::Config) -> Result<Self::Input, Infallible> {
+        Ok(services)
+    }
+
+    fn inject(&self, _: &Self::Input) -> InjectSpec {
+        InjectSpec::none()
+    }
+
+    async fn apply(&self, ctx: PluginRunContext, services: &Self::Input) -> io::Result<()> {
+        ctx.provide(Arc::new(SessionMetaTagService {
+            api: Box::new((*services.tags).clone()),
+        }))
+        .map_err(io::Error::other)?;
+        ctx.provide(Arc::new(SessionArchiveService {
+            api: Box::new((*services.archive).clone()),
+        }))
+        .map_err(io::Error::other)?;
+        Ok(())
+    }
+}
+
 /// 带插件路由、未启动监听的宿主路由器。
 struct Host {
     host: Runtime,
@@ -404,6 +567,39 @@ async fn start_with(runtime: FakeRuntime) -> Host {
         runtime,
         router,
     }
+}
+
+/// 以默认替身启动宿主，并在挂载会话路由之前发布标签与归档服务的替身。
+///
+/// 标签服务替身按 `tag_failure` 决定写入是否失败；返回的句柄用来读取两个替身收到的调用。
+async fn start_with_fields(
+    tag_failure: Option<MetaError>,
+) -> (Host, Arc<FakeTags>, Arc<FakeArchive>) {
+    let host = start().await;
+    let tags = Arc::new(FakeTags {
+        calls: Arc::default(),
+        failure: tag_failure,
+    });
+    let archive = Arc::new(FakeArchive {
+        calls: Arc::default(),
+    });
+    let plugin = FieldServices {
+        tags: Arc::clone(&tags),
+        archive: Arc::clone(&archive),
+    };
+    let services = FieldServices {
+        tags: Arc::clone(&tags),
+        archive: Arc::clone(&archive),
+    };
+    host.host
+        .context()
+        .plugin(plugin, services)
+        .await
+        .expect("field services plugin")
+        .ready()
+        .await
+        .expect("field services ready");
+    (host, tags, archive)
 }
 
 impl Host {
@@ -672,15 +868,120 @@ async fn session_update_is_served_on_both_versions() {
         "session.not_found"
     );
 
-    // 其余契约字段仍没有写入路径，在分发之前按无效请求拒绝。
+    // 没有写入路径的契约字段在分发之前按无效请求拒绝。
     let response = host
         .send(
             axum::http::Method::PATCH,
             &format!("/api/v2/session/{SESSION}"),
-            r#"{"tag":"renamed"}"#,
+            r#"{"metadata":{"k":"v"}}"#,
         )
         .await;
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}
+
+/// `session.update` 把 `tag` 交给标签服务：字符串是写入，显式 `null` 是移除。
+#[tokio::test]
+async fn session_update_hands_the_tag_to_the_tag_service() {
+    let (host, tags, _archive) = start_with_fields(None).await;
+    host.mount().await;
+    let path = format!("/api/v2/session/{KNOWN}");
+
+    let response = host
+        .send(axum::http::Method::PATCH, &path, r#"{"tag":"foo"}"#)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_json(response).await["id"], KNOWN);
+
+    let response = host
+        .send(axum::http::Method::PATCH, &path, r#"{"tag":null}"#)
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        tags.calls.lock().expect("tag calls lock").as_slice(),
+        [
+            (KNOWN.to_owned(), Some("foo".to_owned())),
+            (KNOWN.to_owned(), None),
+        ],
+    );
+}
+
+/// 标签服务的拒绝与会话未激活都是请求问题：400 并带回原因。
+#[tokio::test]
+async fn session_update_reports_tag_rejections_as_invalid_requests() {
+    for (failure, message) in [
+        (
+            MetaError::Rejected {
+                plugin_name: "session-meta-tag".to_owned(),
+                name: "tag".to_owned(),
+                reason: "tag is reserved: archived".to_owned(),
+            },
+            "tag is reserved: archived",
+        ),
+        (
+            MetaError::NotActive {
+                session_id: KNOWN.to_owned(),
+            },
+            "session is not active",
+        ),
+    ] {
+        let (host, _tags, _archive) = start_with_fields(Some(failure)).await;
+        host.mount().await;
+        let response = host
+            .send(
+                axum::http::Method::PATCH,
+                &format!("/api/v1/session/{KNOWN}"),
+                r#"{"tag":"foo"}"#,
+            )
+            .await;
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{message}");
+        assert_eq!(body_json(response).await["error"]["message"], message);
+    }
+}
+
+/// 标签服务或归档服务没有挂载时，带对应字段的请求不能报告成功。
+#[tokio::test]
+async fn session_update_fails_when_a_field_service_is_unavailable() {
+    let host = start().await;
+    host.mount().await;
+    for body in [r#"{"tag":"foo"}"#, r#"{"time":{"archived":1}}"#] {
+        let response = host
+            .send(
+                axum::http::Method::PATCH,
+                &format!("/api/v2/session/{KNOWN}"),
+                body,
+            )
+            .await;
+        assert_eq!(
+            response.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "{body}"
+        );
+    }
+}
+
+/// `time.archived` 有值即归档，缺省即取消归档；显式 `null` 被契约的解析器按非法请求体拒绝。
+#[tokio::test]
+async fn session_update_hands_time_archived_to_the_archive_service() {
+    let (host, _tags, archive) = start_with_fields(None).await;
+    host.mount().await;
+    let path = format!("/api/v2/session/{KNOWN}");
+
+    for body in [r#"{"time":{"archived":1}}"#, r#"{"time":{}}"#] {
+        let response = host.send(axum::http::Method::PATCH, &path, body).await;
+        assert_eq!(response.status(), StatusCode::OK, "{body}");
+    }
+    let response = host
+        .send(
+            axum::http::Method::PATCH,
+            &path,
+            r#"{"time":{"archived":null}}"#,
+        )
+        .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        archive.calls.lock().expect("archive calls lock").as_slice(),
+        [(KNOWN.to_owned(), true), (KNOWN.to_owned(), false)],
+    );
 }
 
 #[tokio::test]
