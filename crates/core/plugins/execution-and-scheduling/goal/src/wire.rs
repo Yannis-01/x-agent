@@ -17,8 +17,8 @@ use core_wire::responses::session::{
 
 use crate::goal::state::{Goal, GoalStatus};
 
-/// 检查点策略的来源在对外格式里的取值。本实现只从目标文本推断策略（设计 D-39），所以存储的
-/// 来源只会是这个值，对外格式里也只有这一个取值。
+/// 检查点策略的来源在对外格式里的取值。本实现只从目标文本推断策略（设计 D-39），存储的来源
+/// 因此只有这一个值。
 const POLICY_SOURCE_OBJECTIVE: &str = "objective";
 
 /// 把内部的目标对象转成对外的格式。

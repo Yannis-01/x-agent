@@ -932,25 +932,21 @@ async fn clearing_a_session_without_a_goal_succeeds_and_writes_nothing() {
 }
 
 #[tokio::test]
-async fn clearing_a_session_that_only_has_a_pending_replacement_removes_it() {
-    // 目标已经不在了，它留下的待替换记录没有可以替换的对象：清除时一并删除。
+async fn clearing_a_session_without_a_goal_leaves_a_lone_pending_replacement_alone() {
+    // 没有目标时清除不写入也不删除，即使会话里还留着一条待替换记录。
     let meta = FakeSessionMeta::new();
-    meta.insert(
-        PLUGIN,
-        PENDING_KEY,
-        serde_json::json!({
-            "existingGoalId": "g1",
-            "objective": "新目标",
-            "tokenBudget": null,
-            "checkpointPolicy": null
-        }),
-    );
+    let pending = serde_json::json!({
+        "existingGoalId": "g1",
+        "objective": "新目标",
+        "tokenBudget": null,
+        "checkpointPolicy": null
+    });
+    meta.insert(PLUGIN, PENDING_KEY, pending.clone());
     let service = service_with(meta.clone());
     service.clear(&"s".into()).await.unwrap();
-    assert!(meta.value(PLUGIN, GOAL_KEY).is_none());
-    assert!(meta.value(PLUGIN, PENDING_KEY).is_none());
-    assert!(meta.was_deleted(PLUGIN, GOAL_KEY));
-    assert!(meta.was_deleted(PLUGIN, PENDING_KEY));
+    assert_eq!(meta.value(PLUGIN, PENDING_KEY), Some(pending));
+    assert!(!meta.was_deleted(PLUGIN, GOAL_KEY));
+    assert!(!meta.was_deleted(PLUGIN, PENDING_KEY));
 }
 
 #[tokio::test]

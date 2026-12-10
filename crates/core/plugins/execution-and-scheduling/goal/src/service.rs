@@ -173,12 +173,10 @@ impl GoalService {
 
     /// 删除目标与待替换记录。
     ///
-    /// 会话里没有目标也没有待替换记录时同样成功，并且不写入任何内容（设计 9.3.1 节：`clear` 在
-    /// 没有目标时返回空）。有待替换记录而没有目标时，记录一并删除：它要替换的目标已经不在了。
+    /// 会话里没有目标时同样成功，并且不写入也不删除任何内容（设计 9.3.1 节：`clear` 在没有目标
+    /// 时返回空）。有目标时删除目标，连同它的待替换记录。
     pub async fn clear(&self, session: &SessionId) -> Result<(), GoalError> {
-        let goal = self.store.load(session).await?;
-        let pending = self.store.load_pending(session).await?;
-        if goal.is_none() && pending.is_none() {
+        if self.store.load(session).await?.is_none() {
             return Ok(());
         }
         self.store.clear(session).await?;

@@ -80,14 +80,9 @@ impl FakeSessionMeta {
 
     /// 预置一项元数据，写到会话 `s`。
     pub fn insert(&self, plugin: &str, name: &str, value: Value) {
-        self.insert_for(&SessionId::from("s"), plugin, name, value);
-    }
-
-    /// 预置一项元数据。
-    pub fn insert_for(&self, session: &SessionId, plugin: &str, name: &str, value: Value) {
         self.with_metas(|metas| {
             metas
-                .entry(session.clone())
+                .entry(SessionId::from("s"))
                 .or_default()
                 .insert((plugin.to_owned(), name.to_owned()), value);
         });

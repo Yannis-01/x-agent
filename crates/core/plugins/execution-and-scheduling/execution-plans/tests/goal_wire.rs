@@ -232,8 +232,19 @@ fn a_negation_also_reaches_a_later_pause_word_that_is_still_inside_the_window() 
 
 #[test]
 fn a_negation_before_a_stage_word_does_not_matter() {
-    // 否定只作用于“暂停或检查”类关键词。
-    assert!(checkpoint_policy_from_objective("分三个阶段推进，每个阶段后确认结果").is_some());
+    // 否定只作用于它之后的“暂停或检查”类关键词，对“阶段”类关键词没有影响。两句话里否定词
+    // 后面紧跟的都是别的内容，离后面的“暂停或检查”类关键词都超出了窗口（中文 10 个字符，
+    // 英文 17 个字符），所以那个关键词没有被否定。
+    assert!(
+        checkpoint_policy_from_objective("分三个阶段推进，不用变更接口，每个阶段后确认结果")
+            .is_some()
+    );
+    assert!(
+        checkpoint_policy_from_objective(
+            "Work in stages; no need to change the API, confirm at the end of each stage."
+        )
+        .is_some()
+    );
 }
 
 #[test]
