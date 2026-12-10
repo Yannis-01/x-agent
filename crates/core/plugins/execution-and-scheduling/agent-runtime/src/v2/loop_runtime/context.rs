@@ -22,13 +22,18 @@ pub(super) struct CurrentTurn {
 
 /// 扩展可读取执行事实、调整本轮工作数据；阶段计数与终态由引擎维护。
 pub struct LoopContext {
+    /// 本次 Run 的会话级事件作用域；没有宿主事件上下文时为空。每轮开始时由它派生本轮作用域。
     pub(super) session_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    /// 当前轮的事件作用域，由会话作用域派生；本轮的公开事件继承它发布。
     pub(super) public_event_scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    /// 当前轮作用域的租约；开启下一轮时被替换，随之关闭上一轮的作用域。
     turn_event_scope: Option<super::public_events::ScopeLease>,
     /// 本次 Run 的固定输入：五级身份、prompt、共享实例上下文及独立取消令牌。
     pub(super) input: LoopInput,
     /// 正在累积的终态报告；outcome、用量、错误和续推记录都汇总于此。
     pub(super) report: LoopReport,
+    /// 本轮的摘要和阶段之间传递的工作数据：已提交的模型请求、模型回复内容和工具调用。
+    /// 每轮开始时重置；Finalize 把其中的摘要写入报告。
     pub(super) current_turn: CurrentTurn,
     /// 本次运行的停止状态；句柄登记中断，引擎登记停止、失败和重试记录。
     pub(super) stop: Arc<Mutex<StopState>>,
@@ -40,6 +45,7 @@ pub struct LoopContext {
     pub(super) latest_assistant_message: Option<String>,
     /// Initial session messages plus the current user input.
     pub(super) request_messages: Option<Vec<AdapterMessage>>,
+    /// 本次 Run 的用户输入是否已写入会话；未写入时，装配请求要补上这条用户消息。
     pub(super) user_input_persisted: bool,
     /// 终止说明是否已经尝试写入会话。同一次运行最多写一条：轮次结算处写过（或写入失败）之后，
     /// 运行结束前的补写不再重复。
