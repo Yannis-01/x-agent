@@ -261,8 +261,6 @@ pub(super) async fn mount(
             registrations: (0..5)
                 .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
                 .collect(),
-            // 当前默认是 TodoWrite 轨：任务双轨开关未接入前，Task 四件套保持不可见。
-            task_track_enabled: false,
         },
     )
     .await?;

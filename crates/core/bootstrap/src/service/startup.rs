@@ -990,6 +990,7 @@ async fn mount_sse_event_bus_with_journal(
     mappings.extend(question_event_mappings());
     // 任务通知沿会话已有绑定发布，合并新业务时不恢复 SQL 目录查询。
     mappings.extend(task_event_mappings());
+    mappings.extend(todo_event_mappings());
     mappings.extend(context_event_mappings(sessions));
     let service = runtime
         .mount_service::<_, SseEventBusService>(
@@ -1216,6 +1217,28 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
         .into()
     };
     vec![started, progress, completed]
+}
+
+/// 待办通知映射：`todo.updated` 按会话路由。
+///
+/// 待办与任务列表只存在于工具插件的内存与任务目录，变更由工具插件直接发出，
+/// 不经过会话存储；与任务通知一致，只沿会话已有的 Scope 绑定发布。
+fn todo_event_mappings() -> Vec<ErasedMapping> {
+    use codeagent_plugin_tool_task_list::{TodoUpdated, TodoUpdatedProperties};
+    vec![
+        EventMapping::<TodoUpdated>::new("todo_updated", move |properties| {
+            let TodoUpdatedProperties { session_id, .. } = properties;
+            Some(Notification {
+                event_type: "todo.updated",
+                scope: NotificationScope::Session {
+                    session_id: session_id.clone(),
+                },
+                parent_session_id: None,
+                payload: serde_json::to_value(properties).ok()?,
+            })
+        })
+        .into(),
+    ]
 }
 
 /// 问答通知映射：`question.asked` / `question.replied` / `question.rejected` 按

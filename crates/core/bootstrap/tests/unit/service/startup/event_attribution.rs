@@ -233,3 +233,96 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
         1
     );
 }
+
+#[tokio::test]
+async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
+    use agent_event_journal::{EventJournal, EventView};
+    use codeagent_plugin_sdk_integration::sse_event_bus::{
+        EventBusOptions, SseEventBusConfig, SseEventBusPlugin,
+    };
+    use codeagent_plugin_tool_task_list::{TodoUpdated, TodoUpdatedItem, TodoUpdatedProperties};
+    use core_runtime_services::event_scopes::{EventScopesService, normalize_workspace};
+    use std::sync::Arc;
+
+    let runtime = cordis_rs::Runtime::new(tokio::runtime::Handle::current());
+    let context = runtime.context();
+    let owner = context
+        .plugin(crate::service::event_scopes::EventScopesPlugin, ())
+        .await
+        .unwrap();
+    owner.ready().await.unwrap();
+    let scopes = context
+        .get::<EventScopesService>()
+        .unwrap()
+        .call(|service, _| service.clone())
+        .unwrap();
+    let journal = Arc::new(EventJournal::temporary().unwrap());
+    let bridge = context
+        .plugin(
+            SseEventBusPlugin,
+            SseEventBusConfig {
+                catalog: crate::service::public_events::catalog().unwrap(),
+                scopes: Some(Arc::new(scopes.clone())),
+                options: EventBusOptions {
+                    journal: Some(journal.clone()),
+                },
+            },
+        )
+        .await
+        .unwrap();
+    bridge.ready().await.unwrap();
+    let adapter = context
+        .plugin(
+            super::super::PublicEventAdaptersPlugin,
+            super::super::todo_event_mappings(),
+        )
+        .await
+        .unwrap();
+    adapter.ready().await.unwrap();
+    let workspace = normalize_workspace(
+        &std::env::temp_dir()
+            .join("sse-merge-todo")
+            .to_string_lossy(),
+    )
+    .unwrap();
+    let _session = scopes.0.bind_session("bound", &workspace, 1).unwrap();
+    let properties = |session_id: &str| TodoUpdatedProperties {
+        session_id: session_id.into(),
+        tool: Some("TaskCreate".into()),
+        todos: vec![TodoUpdatedItem {
+            id: Some("1".into()),
+            content: "Write tests".into(),
+            status: "pending".into(),
+            active_form: None,
+            description: None,
+            owner: None,
+            blocked_by: Vec::new(),
+            blocks: Vec::new(),
+        }],
+    };
+    context
+        .parallel::<TodoUpdated>(properties("bound"))
+        .await
+        .unwrap();
+    let records = journal
+        .read(&EventView::workspace(workspace), 0, 64)
+        .unwrap()
+        .records;
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].event.event_type, "todo.updated");
+    assert_eq!(records[0].event.payload["sessionID"], "bound");
+    assert_eq!(
+        records[0].event.payload["todos"][0]["content"],
+        "Write tests"
+    );
+    let _ = context.parallel::<TodoUpdated>(properties("unbound")).await;
+    assert_eq!(journal.position(), 1);
+    assert_eq!(
+        journal
+            .read(&EventView::global(None), 0, 64)
+            .unwrap()
+            .records
+            .len(),
+        1
+    );
+}

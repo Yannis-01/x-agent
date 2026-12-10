@@ -288,12 +288,30 @@ async fn the_track_switch_hides_the_other_track() {
     assert!(!names.iter().any(|name| name == TASK_CREATE_TOOL_NAME));
 }
 
+/// The Task suite is the default: without a flag service, and when the
+/// service is present but the key is not configured.
+#[tokio::test]
+async fn the_task_suite_is_the_default_track() {
+    let dir = tempfile::tempdir().unwrap();
+    let without_service = support::mount(dir.path()).await.unwrap();
+    let names = registered_names(&without_service);
+    assert!(names.iter().any(|name| name == TASK_CREATE_TOOL_NAME));
+    assert!(!names.iter().any(|name| name == TODO_WRITE_TOOL_NAME));
+
+    let unconfigured = support::mount_with(dir.path(), None, None).await.unwrap();
+    let names = registered_names(&unconfigured);
+    assert!(
+        names.iter().any(|name| name == TASK_CREATE_TOOL_NAME),
+        "an unconfigured key keeps the default track"
+    );
+}
+
 /// A blocking `TaskCompleted` hook refuses the completion and leaves the task
 /// exactly as it was.
 #[tokio::test]
 async fn a_blocking_completion_hook_refuses_to_complete_the_task() {
     let dir = tempfile::tempdir().unwrap();
-    let mounted = support::mount_with(dir.path(), true, Some("TaskCompleted"))
+    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCompleted"))
         .await
         .unwrap();
     mounted
@@ -335,7 +353,7 @@ async fn a_blocking_completion_hook_refuses_to_complete_the_task() {
 #[tokio::test]
 async fn a_blocking_creation_hook_rolls_the_creation_back() {
     let dir = tempfile::tempdir().unwrap();
-    let mounted = support::mount_with(dir.path(), true, Some("TaskCreated"))
+    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCreated"))
         .await
         .unwrap();
     let error = mounted
@@ -364,4 +382,222 @@ async fn a_blocking_creation_hook_rolls_the_creation_back() {
             .unwrap()
             .is_empty()
     );
+}
+
+/// Recorded `todo.updated` events of a mounted plugin.
+type Updates =
+    std::sync::Arc<std::sync::Mutex<Vec<codeagent_plugin_tool_task_list::TodoUpdatedProperties>>>;
+
+/// The events recorded so far.
+fn updates(sink: &Updates) -> Vec<codeagent_plugin_tool_task_list::TodoUpdatedProperties> {
+    sink.lock().unwrap().clone()
+}
+
+/// Every successful write publishes one event carrying the complete list.
+#[tokio::test]
+async fn task_writes_publish_the_complete_list() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount(dir.path()).await.unwrap();
+    let (sink, _listener) = mounted.record_todo_updates().await;
+
+    mounted
+        .call(
+            TASK_CREATE_TOOL_NAME,
+            json!({"subject": "One"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    mounted
+        .call(
+            TASK_CREATE_TOOL_NAME,
+            json!({"subject": "Two"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    mounted
+        .call(
+            TASK_UPDATE_TOOL_NAME,
+            json!({"taskId": "1", "status": "in_progress"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    mounted
+        .call(
+            TASK_UPDATE_TOOL_NAME,
+            json!({"taskId": "2", "addBlockedBy": ["1"]}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    mounted
+        .call(
+            TASK_UPDATE_TOOL_NAME,
+            json!({"taskId": "2", "status": "deleted"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+
+    let events = updates(&sink);
+    assert_eq!(events.len(), 5, "one event per successful write");
+    assert!(
+        events.iter().all(|event| event.session_id == "s"),
+        "every event is routed to the owning session"
+    );
+    assert_eq!(events[0].tool.as_deref(), Some(TASK_CREATE_TOOL_NAME));
+    assert_eq!(events[0].todos.len(), 1);
+    assert_eq!(events[0].todos[0].id.as_deref(), Some("1"));
+    assert_eq!(events[0].todos[0].content, "One");
+    assert_eq!(events[0].todos[0].status, "pending");
+    assert_eq!(events[1].todos.len(), 2);
+    assert_eq!(events[1].todos[1].id.as_deref(), Some("2"));
+    assert_eq!(events[2].todos[0].status, "in_progress");
+    assert_eq!(events[3].todos[1].blocked_by, vec!["1"]);
+    assert_eq!(events[4].todos.len(), 1, "the deleted task leaves the list");
+}
+
+/// Calls that leave the list unchanged publish no event.
+#[tokio::test]
+async fn unchanged_lists_publish_no_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCompleted"))
+        .await
+        .unwrap();
+    let (sink, _listener) = mounted.record_todo_updates().await;
+    mounted
+        .call(
+            TASK_CREATE_TOOL_NAME,
+            json!({"subject": "One"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(updates(&sink).len(), 1);
+
+    let refused = mounted
+        .call(
+            TASK_UPDATE_TOOL_NAME,
+            json!({"taskId": "1", "status": "completed"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    assert_eq!(refused.structured.as_ref().unwrap()["success"], false);
+    mounted
+        .call(
+            TASK_UPDATE_TOOL_NAME,
+            json!({"taskId": "9", "status": "in_progress"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    mounted
+        .call(TASK_GET_TOOL_NAME, json!({"taskId": "1"}), "s", "agent")
+        .await
+        .unwrap();
+    mounted
+        .call(TASK_LIST_TOOL_NAME, json!({}), "s", "agent")
+        .await
+        .unwrap();
+    assert_eq!(
+        updates(&sink).len(),
+        1,
+        "a refused completion, a missing task and reads do not publish"
+    );
+}
+
+/// A creation refused by a hook publishes nothing: the task never existed.
+#[tokio::test]
+async fn a_refused_creation_publishes_no_event() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount_with(dir.path(), Some(true), Some("TaskCreated"))
+        .await
+        .unwrap();
+    let (sink, _listener) = mounted.record_todo_updates().await;
+    mounted
+        .call(
+            TASK_CREATE_TOOL_NAME,
+            json!({"subject": "Refused"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    assert!(updates(&sink).is_empty());
+}
+
+/// An update whose field change is written but whose edge is refused still
+/// publishes: the list changed, even though the call reports a failure.
+#[tokio::test]
+async fn a_partially_written_update_publishes_the_written_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount(dir.path()).await.unwrap();
+    let (sink, _listener) = mounted.record_todo_updates().await;
+    mounted
+        .call(
+            TASK_CREATE_TOOL_NAME,
+            json!({"subject": "One"}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+
+    let refused = mounted
+        .call(
+            TASK_UPDATE_TOOL_NAME,
+            json!({"taskId": "1", "owner": "agent", "addBlockedBy": ["9"]}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+    let value = refused.structured.as_ref().unwrap();
+    assert_eq!(value["success"], false);
+    assert_eq!(value["updatedFields"], json!(["owner"]));
+
+    let events = updates(&sink);
+    assert_eq!(events.len(), 2, "the creation and the written field update");
+    assert_eq!(events[1].tool.as_deref(), Some(TASK_UPDATE_TOOL_NAME));
+    assert_eq!(events[1].todos[0].owner.as_deref(), Some("agent"));
+}
+
+/// `TodoWrite` publishes the checklist it was given, without task identity.
+#[tokio::test]
+async fn todo_write_publishes_the_checklist() {
+    let dir = tempfile::tempdir().unwrap();
+    let mounted = support::mount_with_track(dir.path(), false).await.unwrap();
+    let (sink, _listener) = mounted.record_todo_updates().await;
+    mounted
+        .call(
+            TODO_WRITE_TOOL_NAME,
+            json!({"todos": [
+                {"content": "one", "status": "pending", "activeForm": "Doing one"}
+            ]}),
+            "s",
+            "agent",
+        )
+        .await
+        .unwrap();
+
+    let events = updates(&sink);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].session_id, "s");
+    assert_eq!(events[0].tool.as_deref(), Some(TODO_WRITE_TOOL_NAME));
+    assert_eq!(events[0].todos.len(), 1);
+    assert_eq!(events[0].todos[0].id, None);
+    assert_eq!(events[0].todos[0].content, "one");
+    assert_eq!(events[0].todos[0].status, "pending");
+    assert_eq!(events[0].todos[0].active_form.as_deref(), Some("Doing one"));
 }
