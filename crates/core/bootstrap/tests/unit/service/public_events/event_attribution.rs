@@ -1,4 +1,4 @@
-//! 消息事件与权限请求的归属：客户端按这些字段把回复归到对应的一轮。
+//! 来源消息与权限请求的归属：客户端按这些字段把回复归到对应的一轮。
 use crate::service::context_events;
 use context_management_contracts::{
     pending_deps::ToolUseId,
@@ -175,6 +175,7 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
             SseEventBusPlugin,
             SseEventBusConfig {
                 catalog: crate::service::public_events::catalog().unwrap(),
+                output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
@@ -187,7 +188,10 @@ async fn task_notifications_use_bound_scopes_without_sql_or_global_fallback() {
     let adapter = context
         .plugin(
             super::super::PublicEventAdaptersPlugin,
-            super::super::task_event_mappings(),
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
+                mappings: super::super::task_event_mappings(),
+                runtime: None,
+            },
         )
         .await
         .unwrap();
@@ -263,6 +267,7 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
             SseEventBusPlugin,
             SseEventBusConfig {
                 catalog: crate::service::public_events::catalog().unwrap(),
+                output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
@@ -275,7 +280,10 @@ async fn todo_updates_use_bound_scopes_without_sql_or_global_fallback() {
     let adapter = context
         .plugin(
             super::super::PublicEventAdaptersPlugin,
-            super::super::todo_event_mappings(),
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
+                mappings: super::super::todo_event_mappings(),
+                runtime: None,
+            },
         )
         .await
         .unwrap();
@@ -363,6 +371,7 @@ async fn working_directory_updates_use_the_session_scope() {
             SseEventBusPlugin,
             SseEventBusConfig {
                 catalog: crate::service::public_events::catalog().unwrap(),
+                output: None,
                 scopes: Some(Arc::new(scopes.clone())),
                 options: EventBusOptions {
                     journal: Some(journal.clone()),
@@ -375,7 +384,12 @@ async fn working_directory_updates_use_the_session_scope() {
     let adapter = context
         .plugin(
             super::super::PublicEventAdaptersPlugin,
-            super::super::permission_event_mappings(Arc::new(ServiceSessions::default())),
+            codeagent_plugin_sdk_integration::plugin::public_events::PublicEventAdapterConfig {
+                mappings: super::super::permission_event_mappings(Arc::new(
+                    ServiceSessions::default(),
+                )),
+                runtime: None,
+            },
         )
         .await
         .unwrap();

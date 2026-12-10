@@ -6,7 +6,7 @@ use http::{HeaderMap, StatusCode};
 use hyper_rustls::HttpsConnectorBuilder;
 use hyper_util::{client::legacy::Client, rt::TokioExecutor};
 use model_access_contracts::inference::{
-    BlockHeader, Chunk, DecodeContext, FrameStream, ProtocolProfile,
+    BlockHeader, Chunk, ContentBlockType, DecodeContext, FrameStream, ProtocolProfile,
 };
 use model_inference_support::{
     normalize_http_failure,
@@ -612,10 +612,12 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
             assert_eq!(request["temperature"], 0.3);
             assert_eq!(request["top_p"], 0.8);
             assert_eq!(request["max_output_tokens"], 20);
+            assert_eq!(request["reasoning"]["effort"], "none");
             let terminal = json!({
                 "id":"response-hello", "model":model, "status":"completed",
                 "output":[{"type":"message","id":"msg","role":"assistant","content":[{"type":"output_text","text":"Hello"}]}],
-                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8}
+                "usage":{"input_tokens":6,"output_tokens":2,"total_tokens":8,
+                    "cache_creation_input_tokens":3}
             });
             let response = Response::builder().status(StatusCode::OK);
             if request["stream"] == true {
@@ -670,6 +672,7 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         temperature: Some(0.3),
         top_p: Some(0.8),
         max_output_tokens: Some(20),
+        enable_thinking: Some(false),
         ..ModelDefaults::default()
     };
     let model = gateway
@@ -677,9 +680,16 @@ async fn responses_adapter_uses_real_http_parser_and_never_retries_transport_fai
         .unwrap()
         .with_model_defaults(defaults.clone(), None)
         .unwrap();
-    let chunks: Vec<_> = ModelAdapter::stream(&model, request(), context())
-        .collect()
+    let observation = model_inference_support::observation::ObserveWire::default();
+    let chunks: Vec<_> = observation
+        .scope(ModelAdapter::stream(&model, request(), context()).collect())
         .await;
+    let wire = observation.snapshot();
+    assert_eq!(wire.model.as_deref(), Some("model"));
+    assert_eq!(wire.enable_thinking, Some(false));
+    assert!(wire.first_token.is_some());
+    assert_eq!(wire.stop_reason, Some("completed"));
+    assert_eq!(wire.cache_create, Some(3));
     assert!(
         chunks
             .iter()
@@ -1233,7 +1243,7 @@ async fn first_content_deadline_is_shared_across_codecs_and_ignores_metadata() {
         .collect::<Vec<_>>()
         .await;
         assert!(matches!(timed_out.as_slice(), [
-            Ok(Chunk::BlockStart(_)),
+            Ok(Chunk::Start(_)),
             Ok(Chunk::Finish(Err(failure))),
         ] if failure.to_public_error().code == "timeout"));
         let elapsed = started.elapsed();
@@ -1584,14 +1594,29 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     });
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let mut stream = prepared.stream(call.clone());
-    assert!(matches!(stream.next().await.unwrap(), Chunk::BlockStart(_)));
+    assert!(matches!(stream.next().await.unwrap(), Chunk::Start(_)));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Reasoning }
+    ));
     assert!(matches!(
         stream.next().await.unwrap(),
         Chunk::ReasoningDelta { block_index: 0, .. }
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
+        Chunk::BlockStart { block_index: 1, r#type: ContentBlockType::Text }
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
         Chunk::TextDelta { block_index: 1, text } if text == "working"
+    ));
+    assert!(matches!(
+        stream.next().await.unwrap(),
+        Chunk::BlockStart {
+            block_index: 2,
+            r#type: ContentBlockType::ToolUse { id: Some(id), name: Some(name) },
+        } if id == "call-1" && name == "echo"
     ));
     assert!(matches!(
         stream.next().await.unwrap(),
@@ -1658,7 +1683,8 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { r#type: ContentBlockType::ToolUse { .. }, .. },
         Chunk::ToolCallDelta { delta, .. },
         Chunk::BlockCompleted { block: ContentBlock::ToolUse { name, input, .. }, .. },
         Chunk::Usage(_),
@@ -1671,8 +1697,10 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
     let prepared = runtime.prepare_call(options.clone(), None).await.unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Reasoning },
         Chunk::ReasoningDelta { block_index: 0, .. },
+        Chunk::BlockStart { block_index: 1, r#type: ContentBlockType::Text },
         Chunk::TextDelta { block_index: 1, text },
         Chunk::BlockCompleted { .. },
         Chunk::BlockCompleted { .. },
@@ -1700,7 +1728,8 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
         .unwrap();
     let chunks: Vec<_> = prepared.stream(call.clone()).collect().await;
     assert!(matches!(&chunks[..], [
-        Chunk::BlockStart(_),
+        Chunk::Start(_),
+        Chunk::BlockStart { r#type: ContentBlockType::Text, .. },
         Chunk::TextDelta { text, .. },
         Chunk::BlockCompleted { block: ContentBlock::Text { .. }, .. },
         Chunk::Usage(usage),

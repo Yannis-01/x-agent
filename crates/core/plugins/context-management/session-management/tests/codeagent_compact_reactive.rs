@@ -53,6 +53,7 @@ fn continuation(is_continue: bool, source: &str, reason: &str) -> Continuation {
         is_continue,
         source: source.to_owned(),
         reason: reason.to_owned(),
+        input: None,
     }
 }
 

@@ -220,6 +220,13 @@ pub const BUILTIN_PLUGINS: &[LogicalPluginDescriptor] = &[
         delivered: true,
     },
     LogicalPluginDescriptor {
+        plugin_id: "hypershell",
+        domain: "infrastructure",
+        directory: "crates/core/plugins/infrastructure/hypershell",
+        crate_name: Some("codeagent_plugin_hypershell"),
+        delivered: true,
+    },
+    LogicalPluginDescriptor {
         plugin_id: "runtime_diagnostics",
         domain: "infrastructure",
         directory: "crates/core/plugins/infrastructure/runtime-diagnostics",

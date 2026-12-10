@@ -8,6 +8,8 @@ use std::{
 
 #[path = "tests/collector.rs"]
 mod collector;
+#[path = "tests/model_api_call.rs"]
+mod model_api_call;
 
 #[test]
 fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
@@ -31,7 +33,13 @@ fn local_logging_accepts_security_and_plugin_dependency_diagnostics() {
     let captured = Captured::default();
     let writer = captured.clone();
     tracing::subscriber::with_default(
-        super::subscriber(None, move || writer.clone(), std::io::sink, std::io::sink),
+        super::subscriber(
+            None,
+            move || writer.clone(),
+            std::io::sink,
+            std::io::sink,
+            std::io::sink,
+        ),
         || {
             tracing::error!(target: "codeagent_security", severity = "P0", "fixture security event");
             tracing::warn!(
@@ -80,6 +88,7 @@ fn sdv_observability_routes_agent_runtime_tracing_events_only_to_the_runtime_log
             move || local_writer.clone(),
             move || runtime_writer.clone(),
             std::io::sink,
+            std::io::sink,
         ),
         || {
             tracing::info!(
@@ -126,6 +135,7 @@ fn sdv_observability_routes_context_management_events_only_to_its_own_file() {
             move || local_writer.clone(),
             move || runtime_writer.clone(),
             move || context_management_writer.clone(),
+            std::io::sink,
         ),
         || {
             tracing::info!(target: "codeagent_session", "fixture session event");

@@ -67,7 +67,7 @@ fn call_chunks(calls: &[(&str, &str)]) -> Vec<Chunk> {
         .iter()
         .map(|(id, name)| call_block(id, name))
         .collect::<Vec<_>>();
-    let mut chunks = vec![Chunk::BlockStart(BlockHeader {
+    let mut chunks = vec![Chunk::Start(BlockHeader {
         attempt_id: 1,
         message_id: Some("3f9c1a7b-2d4e-4c8e-9a1b-0c5d6e7f8a9b".into()),
         model_request_id: None,

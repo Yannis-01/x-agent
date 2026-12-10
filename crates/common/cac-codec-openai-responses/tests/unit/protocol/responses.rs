@@ -139,7 +139,7 @@ async fn shares_terminal_validation_for_json_and_sse_and_deduplicates_text_snaps
         &[],
         context(),
     );
-    let Some(ModelChunk::BlockStart(header)) = output.next().await else {
+    let Some(ModelChunk::Start(header)) = output.next().await else {
         panic!("missing header");
     };
     assert_eq!(header.message_id.as_deref(), Some("resp_1"));
@@ -181,7 +181,7 @@ async fn multiple_blocks_keep_indexes_and_final_snapshot_order() {
     );
     assert!(matches!(
         model.next().await,
-        Some(ModelChunk::BlockStart(_))
+        Some(ModelChunk::Start(_))
     ));
     assert!(
         matches!(model.next().await, Some(ModelChunk::TextDelta { block_index:0, text }) if text == " second")
@@ -219,7 +219,7 @@ async fn function_fragments_use_call_id_and_never_expose_an_incomplete_tool() {
         json!({"type":"response.completed","response":response}),
     ];
     let output: Vec<_> = chunks(body(&events), &state, context()).collect().await;
-    assert!(matches!(output.as_slice(), [ModelChunk::BlockStart(_),
+    assert!(matches!(output.as_slice(), [ModelChunk::Start(_),
         ModelChunk::BlockCompleted { block: ModelContentBlock::ToolUse { id, .. }, .. },
         ModelChunk::Finish(Ok(ModelReply { action: ModelAction::TextTool(call), .. }))
     ] if id == "call_1" && call.call_id == "call_1"));
@@ -277,7 +277,7 @@ async fn a_failed_or_truncated_stream_has_one_failed_terminal() {
         assert!(matches!(
             output.as_slice(),
             [
-                ModelChunk::BlockStart(_),
+                ModelChunk::Start(_),
                 ModelChunk::TextDelta { .. },
                 ModelChunk::Finish(Err(_))
             ]
@@ -306,7 +306,7 @@ async fn cancellation_between_events_never_publishes_a_successful_terminal() {
     );
     assert!(matches!(
         output.next().await,
-        Some(ModelChunk::BlockStart(_))
+        Some(ModelChunk::Start(_))
     ));
     cancel.cancel();
     assert!(matches!(
@@ -337,7 +337,7 @@ async fn validated_output_limit_keeps_text_but_never_runs_a_pending_tool() {
     .collect()
     .await;
     assert!(matches!(output.as_slice(), [
-        ModelChunk::BlockStart(_), ModelChunk::TextDelta { .. },
+        ModelChunk::Start(_), ModelChunk::TextDelta { .. },
         ModelChunk::BlockCompleted { block: ModelContentBlock::Text { .. }, .. },
         ModelChunk::Finish(Ok(ModelReply { action:ModelAction::Final(text), .. }))
     ] if text == "partial"));

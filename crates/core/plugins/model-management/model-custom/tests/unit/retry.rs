@@ -21,7 +21,7 @@ impl ModelAdapter for Attempts {
         use core_contracts::structured_model::{BlockHeader, ReasoningDelta};
 
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
-        let mut chunks = vec![Chunk::BlockStart(BlockHeader {
+        let mut chunks = vec![Chunk::Start(BlockHeader {
             attempt_id: attempt as u32,
             message_id: None,
             model_request_id: None,
@@ -56,7 +56,7 @@ impl ModelAdapter for Attempts {
         context: CallContext,
     ) -> ModelChunkStream<'a> {
         let attempt = self.calls.fetch_add(1, Ordering::SeqCst);
-        let header = ModelChunk::BlockStart(ModelStreamHeader {
+        let header = ModelChunk::Start(ModelStreamHeader {
             message_id: None,
             model_id: None,
         });
@@ -116,7 +116,7 @@ async fn retry_hides_abandoned_header_and_delivers_one_final_result() {
     assert!(matches!(
         chunks.as_slice(),
         [
-            ModelChunk::BlockStart(_),
+            ModelChunk::Start(_),
             ModelChunk::TextDelta { .. },
             ModelChunk::Finish(Ok(_))
         ]
@@ -137,7 +137,7 @@ async fn quota_exhaustion_stops_retry_even_with_an_upstream_wait_hint() {
     assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
     assert!(matches!(
         chunks.as_slice(),
-        [ModelChunk::BlockStart(_), ModelChunk::Finish(Err(failure))]
+        [ModelChunk::Start(_), ModelChunk::Finish(Err(failure))]
             if failure.public_code() == "quota_exhausted" && failure.upstream_status() == Some(429)
     ));
 }
@@ -203,12 +203,12 @@ async fn structured_retry_stops_after_reasoning_is_visible() {
         if visible {
             assert_eq!(upstream.calls.load(Ordering::SeqCst), 1);
             assert!(matches!(&chunks[..], [
-                Chunk::BlockStart(header), Chunk::ReasoningDelta { .. }, Chunk::Finish(Err(error)),
+                Chunk::Start(header), Chunk::ReasoningDelta { .. }, Chunk::Finish(Err(error)),
             ] if header.attempt_id == 0 && error.category == ErrorCategory::RateLimited));
         } else {
             assert_eq!(upstream.calls.load(Ordering::SeqCst), 2);
             assert!(matches!(&chunks[..], [
-                Chunk::BlockStart(header), Chunk::Finish(Err(error)),
+                Chunk::Start(header), Chunk::Finish(Err(error)),
             ] if header.attempt_id == 1 && error.category == ErrorCategory::Validation));
         }
     }

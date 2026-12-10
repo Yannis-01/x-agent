@@ -74,7 +74,7 @@ async fn settings_model_streams_through_published_service() {
 
     let chunks = stream_registered_model(model, registrations).await;
     let [
-        Chunk::BlockStart(header),
+        Chunk::Start(header),
         Chunk::TextDelta {
             block_index: 0,
             text: first,
@@ -539,7 +539,7 @@ impl ModelAdapter for FixtureAdapter {
             .unwrap()
             .push(RequestOverrides::current());
         Box::pin(futures_util::stream::iter([
-            ModelChunk::BlockStart(ModelStreamHeader {
+            ModelChunk::Start(ModelStreamHeader {
                 message_id: Some("fixture-request".into()),
                 model_id: Some(FIXTURE_MODEL.into()),
             }),

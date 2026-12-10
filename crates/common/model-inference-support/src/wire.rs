@@ -201,12 +201,12 @@ pub fn project_chunks(
             |(mut chunks, header, mut blocks, mut usage)| async move {
                 let mut output = Vec::with_capacity(2);
                 match chunks.next().await? {
-                    ModelChunk::BlockStart(start) => {
+                    ModelChunk::Start(start) => {
                         let mut header = header.clone();
                         header.model_request_id = start.message_id.or(header.model_request_id);
                         header.resolved_model_id =
                             start.model_id.unwrap_or(header.resolved_model_id);
-                        output.push(Chunk::BlockStart(header));
+                        output.push(Chunk::Start(header));
                     }
                     ModelChunk::TextDelta { block_index, text } => {
                         output.push(Chunk::TextDelta { block_index, text });

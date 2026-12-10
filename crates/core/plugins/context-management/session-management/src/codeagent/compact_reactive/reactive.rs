@@ -89,6 +89,7 @@ impl CompactReactive {
                 is_continue: true,
                 source: RETRY_SOURCE.to_owned(),
                 reason: RETRY_REASON.to_owned(),
+                input: None,
             }),
             Err(()) => None,
         }

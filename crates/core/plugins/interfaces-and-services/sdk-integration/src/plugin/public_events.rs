@@ -4,7 +4,9 @@ use cordis_plugin_sdk::{
     CallbackError, Event, InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service,
 };
 use core_contracts::sse_event::{EventAppendError, EventAppendInput};
-use core_runtime_services::event_scopes::{EventScopeRegistry, EventScopesService};
+use core_runtime_services::event_scopes::{
+    EventScopeBinding, EventScopeRegistry, EventScopesService,
+};
 use std::{
     convert::Infallible,
     marker::PhantomData,
@@ -15,7 +17,11 @@ use std::{
     },
 };
 
+use super::sse_event_bus::{EventVisibility, PublicEventCatalog};
+
 pub enum NotificationScope {
+    Process,
+    Binding(EventScopeBinding),
     Session { session_id: String },
 }
 
@@ -30,6 +36,8 @@ type Projection<E> = Arc<dyn Fn(&<E as Event>::Args) -> Option<Notification> + S
 
 pub struct EventMapping<E: Event<Output = ()>> {
     name: &'static str,
+    outputs: &'static [&'static str],
+    visibility: EventVisibility,
     project: Projection<E>,
     event: PhantomData<fn() -> E>,
 }
@@ -37,10 +45,14 @@ pub struct EventMapping<E: Event<Output = ()>> {
 impl<E: Event<Output = ()>> EventMapping<E> {
     pub fn new(
         name: &'static str,
+        outputs: &'static [&'static str],
+        visibility: EventVisibility,
         project: impl Fn(&E::Args) -> Option<Notification> + Send + Sync + 'static,
     ) -> Self {
         Self {
             name,
+            outputs,
+            visibility,
             project: Arc::new(project),
             event: PhantomData,
         }
@@ -54,6 +66,8 @@ impl<E: Event<Output = ()>> EventMapping<E> {
         let publisher = publisher.clone();
         let project = self.project.clone();
         let name = self.name;
+        let outputs = self.outputs;
+        let visibility = self.visibility;
         context
             .on(Listener::<E>::observer(move |_, args| {
                 let publisher = publisher.clone();
@@ -64,7 +78,12 @@ impl<E: Event<Output = ()>> EventMapping<E> {
                         Ok(None) => return Ok(()),
                         Err(_) => return Err(CallbackError::new("public event projection failed")),
                     };
-                    let result = publisher.publish(notification).await;
+                    if !outputs.contains(&notification.event_type) {
+                        return Err(CallbackError::new(
+                            "event mapping emitted an undeclared type",
+                        ));
+                    }
+                    let result = publisher.publish(notification, visibility).await;
                     if result.is_err() {
                         tracing::warn!(adapter = name, "public_event_adapter_failed");
                     }
@@ -79,6 +98,8 @@ impl<E: Event<Output = ()>> EventMapping<E> {
 
 #[derive(Clone)]
 pub struct ErasedMapping {
+    outputs: &'static [&'static str],
+    visibility: EventVisibility,
     register:
         Arc<dyn Fn(&PluginRunContext, &Arc<Publisher>) -> Result<(), std::io::Error> + Send + Sync>,
 }
@@ -86,8 +107,22 @@ pub struct ErasedMapping {
 impl<E: Event<Output = ()>> From<EventMapping<E>> for ErasedMapping {
     fn from(mapping: EventMapping<E>) -> Self {
         Self {
+            outputs: mapping.outputs,
+            visibility: mapping.visibility,
             register: Arc::new(move |context, publisher| mapping.register(context, publisher)),
         }
+    }
+}
+
+impl ErasedMapping {
+    pub fn register_catalog(
+        &self,
+        catalog: &mut PublicEventCatalog,
+    ) -> Result<(), EventAppendError> {
+        for event_type in self.outputs {
+            catalog.register(*event_type, self.visibility)?;
+        }
+        Ok(())
     }
 }
 
@@ -98,9 +133,23 @@ struct Publisher {
 }
 
 impl Publisher {
-    async fn publish(&self, notification: Notification) -> Result<(), EventAppendError> {
+    async fn publish(
+        &self,
+        notification: Notification,
+        visibility: EventVisibility,
+    ) -> Result<(), EventAppendError> {
+        let process = match &notification.scope {
+            NotificationScope::Process => true,
+            NotificationScope::Binding(binding) => binding.origin().workspace.is_none(),
+            NotificationScope::Session { .. } => false,
+        };
+        if process != (visibility == EventVisibility::Process) {
+            return Err(EventAppendError::InvalidContext);
+        }
         // 这里只取业务方已经建立的绑定，缺失时拒绝，避免 SSE 反查会话存储或猜测目录。
         let binding = match &notification.scope {
+            NotificationScope::Process => self.scopes.process(),
+            NotificationScope::Binding(binding) => binding.clone(),
             NotificationScope::Session { session_id } => self
                 .scopes
                 .session(session_id)
@@ -122,6 +171,7 @@ impl Publisher {
                     session_id: binding.origin().session.clone(),
                     parent_session_id: notification.parent_session_id,
                     payload: notification.payload,
+                    envelope: None,
                 },
             )
             .await
@@ -134,42 +184,15 @@ impl Service for PublicEventAdapters {
     const NAME: &'static str = "codeagent.public-event-adapters";
 }
 
-// 宿主只提供领域投影函数，Service 的发布与撤销归接入插件的 Cordis 生命周期。
-pub struct RuntimePublicEventsPlugin;
-
-impl Plugin for RuntimePublicEventsPlugin {
-    type Config = core_runtime_services::runtime_public_events::RuntimePublicEvents;
-    type Input = Self::Config;
-    type PrepareError = Infallible;
-    type ApplyError = std::io::Error;
-    fn name(&self) -> &str {
-        "codeagent.runtime-public-events"
-    }
-    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
-        Ok(config)
-    }
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none()
-    }
-    async fn apply(
-        &self,
-        context: PluginRunContext,
-        input: &Self::Input,
-    ) -> Result<(), std::io::Error> {
-        context
-            .provide(Arc::new(
-                core_runtime_services::runtime_public_events::RuntimePublicEvents {
-                    project: input.project,
-                },
-            ))
-            .map_err(std::io::Error::other)?;
-        Ok(())
-    }
+#[derive(Default)]
+pub struct PublicEventAdapterConfig {
+    pub mappings: Vec<ErasedMapping>,
+    pub runtime: Option<core_runtime_services::runtime_public_events::RuntimePublicEvents>,
 }
 
 pub struct PublicEventAdaptersPlugin;
 impl Plugin for PublicEventAdaptersPlugin {
-    type Config = Vec<ErasedMapping>;
+    type Config = PublicEventAdapterConfig;
     type Input = Self::Config;
     type PrepareError = Infallible;
     type ApplyError = std::io::Error;
@@ -179,28 +202,52 @@ impl Plugin for PublicEventAdaptersPlugin {
     fn prepare(&self, config: Self::Config) -> Result<Self::Input, Infallible> {
         Ok(config)
     }
-    fn inject(&self, _: &Self::Input) -> InjectSpec {
-        InjectSpec::none().require::<EventScopesService>()
+    fn inject(&self, input: &Self::Input) -> InjectSpec {
+        if input.mappings.is_empty() {
+            InjectSpec::none()
+        } else {
+            InjectSpec::none().require::<EventScopesService>()
+        }
     }
     async fn apply(
         &self,
         context: PluginRunContext,
-        mappings: &Self::Input,
+        input: &Self::Input,
     ) -> Result<(), std::io::Error> {
-        let scopes = context
-            .get::<EventScopesService>()
-            .map_err(std::io::Error::other)?
-            .call(|service, _| service.0.clone())
+        context
+            .provide(Arc::new(
+                sdk_integration_contracts::services::sse_output::SseOutputService(Arc::new(
+                    super::sdk_event_adapter::output::LegacyOutput {
+                        generation: context.cancellation(),
+                    },
+                )),
+            ))
             .map_err(std::io::Error::other)?;
-        let mut nonce = [0; 16];
-        getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
-        let publisher = Arc::new(Publisher {
-            scopes,
-            identity: format!("{:032x}", u128::from_le_bytes(nonce)),
-            sequence: AtomicU64::new(0),
-        });
-        for mapping in mappings {
-            (mapping.register)(&context, &publisher)?;
+        if let Some(runtime) = &input.runtime {
+            context
+                .provide(Arc::new(
+                    core_runtime_services::runtime_public_events::RuntimePublicEvents {
+                        project: runtime.project,
+                    },
+                ))
+                .map_err(std::io::Error::other)?;
+        }
+        if !input.mappings.is_empty() {
+            let scopes = context
+                .get::<EventScopesService>()
+                .map_err(std::io::Error::other)?
+                .call(|service, _| service.0.clone())
+                .map_err(std::io::Error::other)?;
+            let mut nonce = [0; 16];
+            getrandom::fill(&mut nonce).map_err(std::io::Error::other)?;
+            let publisher = Arc::new(Publisher {
+                scopes,
+                identity: format!("{:032x}", u128::from_le_bytes(nonce)),
+                sequence: AtomicU64::new(0),
+            });
+            for mapping in &input.mappings {
+                (mapping.register)(&context, &publisher)?;
+            }
         }
         context
             .provide(Arc::new(PublicEventAdapters))
