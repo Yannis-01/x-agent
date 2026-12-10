@@ -185,8 +185,7 @@ fn settle_run<H: LoopHandle + 'static>(
                 stop_reason: report.stop_reason,
                 turn_count: report.turns.len(),
                 usage: report.usage,
-                // 记录首条消息标识的接入在后续任务里完成；终态报告里暂不提供。
-                first_message_id: None,
+                first_message_id: report.first_message_id,
                 safe_exit,
                 errors: report.errors,
             })

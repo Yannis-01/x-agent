@@ -43,6 +43,15 @@ pub struct LoopContext {
     pub(super) limits: LoopLimits,
     /// 模型请求已提交但未报告用量，预算无法准确判断时拒绝后续请求。
     pub(super) usage_unknown: bool,
+    /// 已结算轮次的消息、模型回复和工具结果，供后续 Turn 装配上下文。
+    pub(super) history: Vec<LoopTurn>,
+    /// Initial session messages plus the current user input.
+    pub(super) request_messages: Option<Vec<AdapterMessage>>,
+    pub(super) user_input_persisted: bool,
+    /// 本次运行的输入写入会话后得到的消息标识（会话消息的 `uuid`）；输入没有写入时为空。
+    ///
+    /// 它随运行报告交出去，监听器用它从会话里定位这次 Run 的消息。
+    pub(super) first_message_id: Option<String>,
     /// 最近一个已结算轮次的助手文字回复；该轮没有文字回复时为空。
     pub(super) latest_assistant_message: Option<String>,
     /// 终止说明是否已经尝试写入会话。同一次运行最多写一条：轮次结算处写过（或写入失败）之后，
@@ -74,6 +83,10 @@ impl LoopContext {
             input,
             report,
             limits,
+            history: Vec::new(),
+            request_messages: None,
+            user_input_persisted: false,
+            first_message_id: None,
             latest_assistant_message: None,
             interruption_notice_written: false,
             payload,

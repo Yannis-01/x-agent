@@ -166,14 +166,78 @@ fn usage_never_subtracts_cached_input_below_zero() {
 }
 
 #[test]
-fn user_message_is_one_conversation_text_block() {
-    let message = user_message("帮我看看这个文件");
+fn user_origin_input_is_one_plain_conversation_text_block() {
+    let message = user_message("帮我看看这个文件", &InputOrigin::User);
 
     assert!(matches!(message, Message::User(_)));
     assert_eq!(describe(&message), ["text:帮我看看这个文件"]);
+    assert!(!message.synthesized, "用户自己输入的消息不是合成的");
+    assert!(
+        message.meta.is_empty(),
+        "用户来源的消息不带任何标记，实际为 {:?}",
+        message.meta
+    );
     assert!(
         message.head().id.0.is_empty(),
         "用户输入的消息 ID 仍由会话服务分配"
+    );
+}
+
+/// 系统来源的输入仍然是一条用户消息，模型照常看得到；`synthesized` 和三个 `meta` 键
+/// 供客户端与导出工具识别它不是用户输入的。
+#[test]
+fn system_origin_input_is_a_synthesized_user_message_with_origin_markers() {
+    let origin = InputOrigin::System {
+        plugin: "goal".into(),
+        kind: "continuation".into(),
+    };
+    let message = user_message("继续推进目标", &origin);
+
+    assert!(matches!(message.role, MessageRole::User));
+    assert!(matches!(message.kind, MessageKind::Conversation));
+    assert_eq!(describe(&message), ["text:继续推进目标"]);
+    assert!(message.synthesized, "插件生成的输入不是用户输入的");
+    assert_eq!(
+        message.meta.get("inputOrigin"),
+        Some(&serde_json::json!("system"))
+    );
+    assert_eq!(
+        message.meta.get("inputPlugin"),
+        Some(&serde_json::json!("goal"))
+    );
+    assert_eq!(
+        message.meta.get("inputKind"),
+        Some(&serde_json::json!("continuation"))
+    );
+    assert_eq!(
+        message.meta.len(),
+        3,
+        "来源标记只有这三个键，实际为 {:?}",
+        message.meta
+    );
+    assert!(
+        message.id.0.is_empty(),
+        "系统来源的消息 ID 同样由会话服务分配"
+    );
+}
+
+/// 系统来源的标记取自来源本身：换一个插件和类别，标记随之变化。
+#[test]
+fn system_origin_markers_follow_the_origin() {
+    let origin = InputOrigin::System {
+        plugin: "plans".into(),
+        kind: "retry".into(),
+    };
+
+    let message = user_message("再试一次", &origin);
+
+    assert_eq!(
+        message.meta.get("inputPlugin"),
+        Some(&serde_json::json!("plans"))
+    );
+    assert_eq!(
+        message.meta.get("inputKind"),
+        Some(&serde_json::json!("retry"))
     );
 }
 
@@ -278,6 +342,25 @@ fn interruption_notice_is_a_muted_synthetic_user_message() {
         message.head().id.0.is_empty(),
         "the session service assigns the ID"
     );
+}
+
+/// 终止说明不是输入：除了 `agentInterrupted` 之外不带任何标记，尤其不带系统来源的三个键。
+#[test]
+fn interruption_notice_carries_no_input_origin_markers() {
+    let message = interruption_message();
+
+    assert_eq!(
+        message.meta.keys().collect::<Vec<_>>(),
+        ["agentInterrupted"],
+        "终止说明只带 agentInterrupted 一个标记，实际为 {:?}",
+        message.meta
+    );
+    for key in ["inputOrigin", "inputPlugin", "inputKind"] {
+        assert!(
+            !message.meta.contains_key(key),
+            "终止说明不是输入，不应带 {key}"
+        );
+    }
 }
 
 /// 把工具结果消息的各块转成简写，便于核对内容和种类。

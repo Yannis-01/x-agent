@@ -177,7 +177,7 @@ impl DefaultLoopHandle {
         );
     }
 
-    /// 结算运行报告：运行结果和停止原因都取自停止状态，然后封口句柄并回到 Idle。
+    /// 结算运行报告：运行结果、停止原因和首条消息标识都取自运行上下文，然后封口句柄并回到 Idle。
     fn finish_report(&self, ctx: &mut LoopContext) {
         // 取消请求和 Run 结算共用控制锁。
         let mut control = self.control.lock().unwrap();
@@ -188,6 +188,8 @@ impl DefaultLoopHandle {
         if ctx.report.outcome == LoopOutcome::Completed {
             ctx.report.reply = ctx.latest_assistant_message.clone();
         }
+        // 输入只要写进了会话，标识就随报告交出去，不论这次运行如何结束。
+        ctx.report.first_message_id = ctx.first_message_id.clone();
         control.status = LoopStatus::Idle;
     }
 }

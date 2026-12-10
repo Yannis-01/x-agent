@@ -6,7 +6,9 @@
 
 use super::llm_request_invoke::result_text;
 use super::{LoopContext, LoopEngine};
-use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, ToolResult};
+use agent_runtime_contracts::execution_and_scheduling::{
+    ErrorPhase, InputOrigin, LoopErrorReason, ToolResult,
+};
 use context_management_contracts::session::MessageExt;
 use context_management_contracts::{
     SessionId,
@@ -22,7 +24,7 @@ use model_access_contracts::inference::{ContentBlock, ModelUsage};
 use serde_json::Value;
 
 impl LoopEngine {
-    /// 在轮次循环开始前把本次运行的用户输入写入会话。
+    /// 在轮次循环开始前把本次运行的用户输入写入会话，并记下这条消息的标识。
     ///
     /// 输入由 Runtime 自己产生（任务通知）时按 `LoopInput.is_mute` 标记静音：消息照常落盘，
     /// 但会话服务不广播它的消息事件，客户端不会把它当用户说过的话。
@@ -48,11 +50,17 @@ impl LoopEngine {
             }
         };
         let session_id = ctx.input.session_id.clone();
-        let mut message = user_message(ctx.input.prompt.text.as_str());
+        let mut message = user_message(ctx.input.prompt.text.as_str(), &ctx.input.origin);
         message.head_mut().is_mute = ctx.input.is_mute.unwrap_or(false);
-        if let Err(error) = append_message(&sessions, &session_id, message).await {
-            ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
-            ctx.stop.lock().unwrap().fail();
+        match append_message(&sessions, &session_id, message).await {
+            Ok(first_message_id) => {
+                ctx.user_input_persisted = true;
+                ctx.first_message_id = Some(first_message_id);
+            }
+            Err(error) => {
+                ctx.record_error(ErrorPhase::LoopStart, LoopErrorReason::HandlerFailed, error);
+                ctx.stop.lock().unwrap().fail();
+            }
         }
     }
 
@@ -120,6 +128,8 @@ impl std::fmt::Display for SettlementWriteError {
 ///
 /// 没有被取消的运行不受时限约束。被取消后，超过剩余时间的写入按超时返回：
 /// 循环不再等这次写入，它是否落盘由会话服务决定。
+///
+/// 结算写入只需要知道成败，不保留回执里的消息标识。
 async fn append_settling(
     ctx: &mut LoopContext,
     sessions: &ServiceRef<SessionService>,
@@ -128,6 +138,7 @@ async fn append_settling(
     let Some(left) = ctx.settle_budget() else {
         return append_message(sessions, &ctx.input.session_id, message)
             .await
+            .map(|_| ())
             .map_err(SettlementWriteError::Failed);
     };
     match tokio::time::timeout(
@@ -136,7 +147,7 @@ async fn append_settling(
     )
     .await
     {
-        Ok(result) => result.map_err(SettlementWriteError::Failed),
+        Ok(result) => result.map(|_| ()).map_err(SettlementWriteError::Failed),
         Err(_) => Err(SettlementWriteError::TimedOut),
     }
 }
@@ -159,12 +170,14 @@ pub(super) fn session_service(
         })
 }
 
-/// 向会话追加一条消息：先读取当前修订，再以它为预期修订条件写入；失败时返回错误描述。
-pub(super) async fn append_message(
+/// 向会话追加一条消息，不校验修订；成功时返回会话服务给的回执里这条消息的 `uuid`，失败时返回错误描述。
+///
+/// 消息的 `uuid` 留空时由会话服务补全，回执里的值就是补全后的那个。
+async fn append_message(
     sessions: &ServiceRef<SessionService>,
     session_id: &SessionId,
     message: Message,
-) -> Result<(), String> {
+) -> Result<String, String> {
     sessions
         .call_async(|sessions, _| async move {
             let revision = sessions
@@ -176,11 +189,12 @@ pub(super) async fn append_message(
                 .api
                 .append_message(session_id, message, Some(revision))
                 .await
-                .map(|_| ())
                 .map_err(|error| format!("{error:?}"))
         })
         .await
         .map_err(|error| error.to_string())?
+        .map(|receipt| receipt.uuid.to_string())
+        .map_err(|error| format!("{error:?}"))
 }
 
 /// 模型回复里一个已完成的内容块对应的助手消息，一个内容块一条消息。
@@ -241,7 +255,9 @@ pub(super) async fn append_completed_block(
         Some(usage) => with_usage(message, usage),
         None => message,
     };
-    append_message(sessions, session_id, message).await
+    append_message(sessions, session_id, message)
+        .await
+        .map(|_| ())
 }
 
 /// 把本轮的工具结果按调用顺序逐条写入会话，一个结果一条消息。
@@ -307,8 +323,20 @@ pub(super) fn conversation_message(
     wrap(ConversationMessage::new(content))
 }
 
-/// 用户输入对应的用户消息，只包含输入正文。
-fn user_message(text: &str) -> Message {
+}
+
+/// 类型始终是用户：组装模型请求时按用户消息发送，模型能看到它。
+/// 用户提交的输入是一条普通消息；插件生成的输入由 [`system_origin_message`] 标记。
+pub(super) fn user_message(text: &str, origin: &InputOrigin) -> Message {
+    let message = plain_user_message(text);
+    match origin {
+        InputOrigin::User => message,
+        InputOrigin::System { plugin, kind } => system_origin_message(message, plugin, kind),
+    }
+}
+
+/// 不带任何标记的用户消息，正文是一段文字。
+fn plain_user_message(text: &str) -> Message {
     conversation_message(
         Message::User,
         vec![MessageBlock::Text {
@@ -316,6 +344,35 @@ fn user_message(text: &str) -> Message {
         }],
     )
 }
+
+/// 给一条用户消息加上插件生成输入的标记：它是合成的，`meta` 记下来源。
+///
+/// `synthesized` 标明它不是用户输入的；`meta` 的三个键供客户端、导出工具和监听器识别来源。
+fn system_origin_message(mut message: Message, plugin: &str, kind: &str) -> Message {
+    message.synthesized = true;
+    message.meta.insert(
+        INPUT_ORIGIN_META_KEY.to_owned(),
+        Value::String(INPUT_ORIGIN_SYSTEM.to_owned()),
+    );
+    message.meta.insert(
+        INPUT_PLUGIN_META_KEY.to_owned(),
+        Value::String(plugin.to_owned()),
+    );
+    message.meta.insert(
+        INPUT_KIND_META_KEY.to_owned(),
+        Value::String(kind.to_owned()),
+    );
+    message
+}
+
+/// 会话消息 `meta` 里标记输入来源的键：值是 `system`。
+const INPUT_ORIGIN_META_KEY: &str = "inputOrigin";
+/// `inputOrigin` 的值：这条输入由插件生成。
+const INPUT_ORIGIN_SYSTEM: &str = "system";
+/// 会话消息 `meta` 里标记生成这条输入的插件的键。
+const INPUT_PLUGIN_META_KEY: &str = "inputPlugin";
+/// 会话消息 `meta` 里标记输入类别的键；类别由插件自己定义。
+const INPUT_KIND_META_KEY: &str = "inputKind";
 
 /// 用户中止一次运行后写进会话的终止说明。
 pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";

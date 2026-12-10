@@ -128,6 +128,13 @@ impl SessionApi for RecordingSessions {
                 )));
             }
             let mut appended = self.state.appended.lock().unwrap();
+            let revision = appended.len() as u64 + 1;
+            // 与真实的会话服务一致：消息的 `uuid` 留空时由写入方补全，回执返回的就是这个值，
+            // 所以会话里的消息和回执指的是同一条记录。
+            let mut message = message;
+            if message.uuid.is_empty() {
+                message.uuid = format!("message-{revision}");
+            }
             appended.push(message);
             self.state.written.fetch_add(1, Ordering::SeqCst);
             let revision = self.state.revision.fetch_add(1, Ordering::SeqCst) + 1;
