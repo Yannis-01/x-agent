@@ -52,28 +52,6 @@ fn catalog() -> FieldCatalog {
         }),
     )
     .unwrap();
-    let compat = ReadCompat {
-        rule_id: "sandbox/v3".into(),
-        path_pairs: vec![
-            ("sandbox.active".into(), "sandboxEnabled".into()),
-            ("sandbox.enabled".into(), "sandboxEnabled".into()),
-        ],
-        convert: |_, pairs| {
-            let value = pairs[0]
-                .new_value
-                .or_else(|| pairs.iter().rev().find_map(|p| p.old_value))
-                .unwrap();
-            Ok(pairs
-                .iter()
-                .filter(|p| p.old_value.is_some())
-                .map(|p| CompatEdit {
-                    from: p.old_path.into(),
-                    to: p.new_path.into(),
-                    value: value.clone(),
-                })
-                .collect())
-        },
-    };
     c.register(
         Registration::new(
             "sandbox",
@@ -82,14 +60,13 @@ fn catalog() -> FieldCatalog {
                 FieldSpec::array("allow"),
             ])],
         )
-        .with_compat(compat)
         .with_validator("sandbox/1", allow),
     )
     .unwrap();
     c
 }
 #[test]
-fn registration_is_atomic_idempotent_and_checks_physical_and_historical_paths() {
+fn registration_is_atomic_idempotent_and_checks_logical_and_physical_paths() {
     let mut c = catalog();
     let r = Registration::new("display", [FieldSpec::string("display")]);
     assert!(c.register(r.clone()).unwrap());
@@ -97,7 +74,6 @@ fn registration_is_atomic_idempotent_and_checks_physical_and_historical_paths() 
     for field in [
         FieldSpec::string("model"),
         FieldSpec::string("renamed").stored_at("sandboxEnabled"),
-        FieldSpec::string("old").stored_at("sandbox.active"),
         FieldSpec::string("sandbox.child"),
     ] {
         let result = c.register(Registration::new(
@@ -112,17 +88,9 @@ fn registration_is_atomic_idempotent_and_checks_physical_and_historical_paths() 
     }
 }
 #[test]
-fn multiple_legacy_paths_preserve_explicit_new_values_and_unknown_siblings() {
+fn stored_projection_preserves_unknown_siblings_and_rejects_whole_parent_set_with_moved_leaf() {
     let c = catalog();
-    let raw = doc(
-        json!({"sandbox":{"enabled":true,"active":true,"future":9},"sandboxEnabled":false,"alien":4}),
-    );
-    let updated = c.migrate(ConfigSource::User, &raw).unwrap();
-    assert_eq!(
-        updated,
-        doc(json!({"sandbox":{"future":9},"sandboxEnabled":false,"alien":4}))
-    );
-    assert_eq!(updated, c.migrate(ConfigSource::User, &updated).unwrap());
+    let updated = doc(json!({"sandbox":{"future":9},"sandboxEnabled":false,"alien":4}));
     let vis = c.project(ConfigSource::User, &updated);
     assert_eq!(vis.values, doc(json!({"sandbox":{"enabled":false}})));
     let bad = c.apply(
@@ -232,7 +200,6 @@ fn projections_keep_invalid_direct_values_and_only_merge_accepted_fields() {
 fn mask_and_source_merge_preserve_distinct_missing_and_explicit_null() {
     let c = catalog();
     let raw = doc(json!({"sandbox":null}));
-    assert!(c.migrate(ConfigSource::Project, &raw).is_err());
     assert_eq!(c.project(ConfigSource::Project, &raw).values, raw);
     let mut effective = doc(json!({"sandbox":{"enabled":true},"list":[1,2],"a":{"x":1}}));
     merge_layer(
@@ -304,40 +271,6 @@ fn replacements_keep_private_siblings_and_do_not_address_a_field_by_legacy_alias
         )
         .is_err()
     );
-    let mut c = FieldCatalog::default();
-    c.register(
-        Registration::new(
-            "plug",
-            [FieldSpec::object("flags")
-                .open()
-                .properties([FieldSpec::boolean("visible").stored_at("flatVisible")])],
-        )
-        .with_compat(ReadCompat {
-            path_pairs: vec![("flags.legacy".into(), "flatVisible".into())],
-            rule_id: "1".into(),
-            convert: |_, _| Ok(vec![]),
-        }),
-    )
-    .unwrap();
-    for change in [
-        SettingsMutation::Edits(vec![SettingsEdit::Set {
-            path: "flags.legacy".into(),
-            value: json!(true).into(),
-        }]),
-        SettingsMutation::Edits(vec![SettingsEdit::Set {
-            path: "flags".into(),
-            value: json!({"legacy":true}).into(),
-        }]),
-        SettingsMutation::Edits(vec![SettingsEdit::Remove {
-            path: "flags.legacy".into(),
-        }]),
-        mutation(json!({"flags":{"legacy":true}})),
-    ] {
-        assert!(
-            c.apply(WritableSource::Project, &Document::new(), &change, None)
-                .is_err()
-        );
-    }
 }
 
 #[test]
@@ -443,7 +376,7 @@ fn simple_declarations_supply_the_default_owner_validator() {
 }
 
 #[test]
-fn repairing_a_malformed_parent_preserves_independently_stored_and_legacy_children() {
+fn repairing_a_malformed_parent_preserves_independently_stored_children() {
     let mut catalog = FieldCatalog::default();
     let mut details = declared_fields(
         r#"{"details":{"type":"object","additionalProperties":{
@@ -453,32 +386,20 @@ fn repairing_a_malformed_parent_preserves_independently_stored_and_legacy_childr
     .remove(0);
     details.stored_at = Some("separateDetails".into());
     catalog
-        .register(
-            Registration::new(
-                "test.detached",
-                [FieldSpec::object("options").properties([
-                    FieldSpec::boolean("enabled"),
-                    FieldSpec::string("note").private().stored_at("savedNote"),
-                    details,
-                ])],
-            )
-            .with_compat(ReadCompat {
-                rule_id: "v2".into(),
-                path_pairs: vec![
-                    ("oldNote".into(), "savedNote".into()),
-                    ("oldDetails".into(), "separateDetails".into()),
-                ],
-                convert: |_, _| Ok(vec![]),
-            }),
-        )
+        .register(Registration::new(
+            "test.detached",
+            [FieldSpec::object("options").properties([
+                FieldSpec::boolean("enabled"),
+                FieldSpec::string("note").private().stored_at("savedNote"),
+                details,
+            ])],
+        ))
         .unwrap();
     for original in [
         json!({"savedNote":"keep"}),
-        json!({"options":42,"savedNote":"keep"}),
-        json!({"options":42,"oldNote":"keep"}),
-        json!({"options":42,"oldNote":"older","savedNote":"keep"}),
+        json!({"options":42,"savedNote":"keep","unknownSibling":"keep"}),
         json!({"options":42,"separateDetails":{"item":{"label":"x","note":"keep","future":"keep"}}}),
-        json!({"options":42,"separateDetails":{"item":{"label":"current"}},"oldDetails":{"item":{"note":"hidden","label":"old"}}}),
+        json!({"options":42,"savedNote":"keep","separateDetails":{"item":{"label":"current","note":"hidden"}}}),
     ] {
         let original = doc(original);
         let fix = mutation(json!({"options":{"enabled":true}}));
@@ -549,4 +470,79 @@ fn shadowed_members_of_open_objects_and_explicit_null_private_slots_are_preserve
                 .is_err()
         );
     }
+}
+
+#[test]
+fn builtins_cover_cac_json_exclude_schema_reject_cross_family_and_support_takeover() {
+    use codeagent_plugin_configuration_and_feature_flags::settings::catalog::BUILTIN_OWNER;
+
+    let mut catalog = FieldCatalog::with_builtins();
+    for key in ["theme", "projects", "obs", "editorMode"] {
+        assert_eq!(catalog.owner_of(key), Some(BUILTIN_OWNER), "{key}");
+        assert_eq!(
+            catalog.family_of_top_key(key),
+            Some(StorageFamily::CacJson),
+            "{key}"
+        );
+    }
+
+    // Built-in .cac.json keys never enter settings.schema.json.
+    for kind in [SchemaKind::Layer, SchemaKind::Effective] {
+        let schema = catalog.schema(kind);
+        let props = schema["properties"].as_object().unwrap();
+        for key in ["theme", "projects", "obs", "editorMode"] {
+            assert!(
+                !props.contains_key(key),
+                "{key} leaked into {kind:?} schema"
+            );
+        }
+    }
+
+    // Cross-family mutual exclusion: Settings cannot claim a built-in .cac.json key.
+    for key in ["theme", "projects", "obs"] {
+        assert!(matches!(
+            catalog.register(Registration::new("conflict", [FieldSpec::string(key)])),
+            Err(SettingsError::FieldOwnershipConflict { .. })
+        ));
+    }
+
+    // Settings field registered first rejects a later .cac.json field on the same top-level key.
+    catalog
+        .register(Registration::new(
+            "settings_owner",
+            [FieldSpec::string("sharedSettingsKey")],
+        ))
+        .unwrap();
+    assert!(matches!(
+        catalog.register(Registration::new(
+            "cac_owner",
+            [FieldSpec::string("sharedSettingsKey").in_cac_json()],
+        )),
+        Err(SettingsError::FieldOwnershipConflict { .. })
+    ));
+
+    // UserLocal cannot be declared writable on .cac.json fields.
+    assert!(matches!(
+        catalog.register(Registration::new(
+            "bad_cac",
+            [FieldSpec::string("cacLocal")
+                .in_cac_json()
+                .writable_in([WritableSource::UserLocal])],
+        )),
+        Err(SettingsError::InvalidTarget(_))
+    ));
+
+    // Non-builtin plugin smoothly takes over a built-in .cac.json top-level key.
+    catalog
+        .register(Registration::new(
+            "workspace-trust",
+            [FieldSpec::object("projects")
+                .in_cac_json()
+                .only_in([WritableSource::User])
+                .open()
+                .shared()],
+        ))
+        .unwrap();
+    assert_eq!(catalog.owner_of("projects"), Some("workspace-trust"));
+    assert_eq!(catalog.owner_of("theme"), Some(BUILTIN_OWNER));
 }

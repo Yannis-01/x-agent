@@ -177,19 +177,8 @@ async fn shared_user_change_invalidates_both_workspaces_and_simultaneous_readers
 }
 struct Veto(Arc<AtomicUsize>);
 
-fn legacy_model_registration() -> Registration {
-    Registration::new("model", [FieldSpec::string("model")]).with_compat(ReadCompat {
-        rule_id: "move".into(),
-        path_pairs: vec![("oldModel".into(), "model".into())],
-        convert: |_, pairs| {
-            let p = &pairs[0];
-            Ok(vec![CompatEdit {
-                from: p.old_path.into(),
-                to: p.new_path.into(),
-                value: p.old_value.unwrap().clone(),
-            }])
-        },
-    })
+fn model_registration() -> Registration {
+    Registration::new("model", [FieldSpec::string("model")])
 }
 
 #[tokio::test]
@@ -197,9 +186,7 @@ async fn a_current_document_needs_no_migration_lock() {
     use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
     use std::time::Duration;
     let f = Fixture::new();
-    f.engine
-        .register_fields(legacy_model_registration())
-        .unwrap();
+    f.engine.register_fields(model_registration()).unwrap();
     let user = "user/settings.json";
     write(f.tmp.path(), user, r#"{"model":"current"}"#);
     write(f.tmp.path(), "a/.cac/settings.json", "{}");
@@ -217,130 +204,13 @@ async fn a_current_document_needs_no_migration_lock() {
     assert!(view.diagnostics.is_empty());
 
     // Rebuilding the catalog must still use the accepted content until external review.
-    write(f.tmp.path(), user, r#"{"oldModel":"external"}"#);
+    write(f.tmp.path(), user, r#"{"model":"external"}"#);
     f.engine
         .register_fields(Registration::new("extra", [FieldSpec::boolean("extra")]))
         .unwrap();
     let view = full(&f.engine, &f.b).await;
     assert_eq!(view.effective["model"], "current");
     assert!(view.diagnostics.is_empty());
-}
-
-#[tokio::test]
-async fn first_migration_replans_if_the_file_changes_while_waiting_for_the_lock() {
-    use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
-    use std::time::Duration;
-    static PREVIEWED: tokio::sync::Notify = tokio::sync::Notify::const_new();
-    let f = Fixture::new();
-    let mut registration = legacy_model_registration();
-    registration.compat.as_mut().unwrap().convert = |_, pairs| {
-        PREVIEWED.notify_one();
-        let p = &pairs[0];
-        Ok(vec![CompatEdit {
-            from: p.old_path.into(),
-            to: p.new_path.into(),
-            value: p.old_value.unwrap().clone(),
-        }])
-    };
-    f.engine.register_fields(registration).unwrap();
-    write(
-        f.tmp.path(),
-        "user/settings.json",
-        r#"{"oldModel":"baseline"}"#,
-    );
-    let user = FileTarget::resolve(&f.tmp.path().join("user"), Path::new("settings.json")).unwrap();
-    let mut lock = user.lock(WritableSource::User, Duration::ZERO).unwrap();
-    let engine = f.engine.clone();
-    let handle = f.a.clone();
-    let reading = tokio::spawn(async move { full(&engine, &handle).await });
-    tokio::time::timeout(Duration::from_secs(3), PREVIEWED.notified())
-        .await
-        .unwrap();
-    lock.commit(doc(json!({"oldModel":"updated","unknown":17})))
-        .unwrap();
-    drop(lock);
-    let view = reading.await.unwrap();
-    assert_eq!(view.effective, doc(json!({"model":"updated"})));
-    assert_eq!(
-        user.read().unwrap().unwrap(),
-        doc(json!({"model":"updated","unknown":17}))
-    );
-}
-
-#[tokio::test]
-async fn lock_contention_preserves_readable_layers_until_migration_can_retry() {
-    use codeagent_plugin_configuration_and_feature_flags::settings::storage::FileTarget;
-    let f = Fixture::new();
-    let root = f.tmp.path().join("user");
-    write(
-        f.tmp.path(),
-        "user/settings.json",
-        r#"{"oldModel":"saved"}"#,
-    );
-    write(f.tmp.path(), "a/.cac/settings.json", r#"{"feature":true}"#);
-    f.engine
-        .register_fields(legacy_model_registration())
-        .unwrap();
-    f.engine
-        .register_fields(Registration::new(
-            "features",
-            [FieldSpec::boolean("feature")],
-        ))
-        .unwrap();
-    let target = FileTarget::resolve(&root, &root.join("settings.json")).unwrap();
-    let locked = target
-        .lock(WritableSource::User, std::time::Duration::from_secs(1))
-        .unwrap();
-    let mut changes = f.engine.subscribe();
-    let fallback = full(&f.engine, &f.a).await;
-    assert_eq!(
-        fallback.effective,
-        doc(json!({"model":"saved","feature":true}))
-    );
-    assert!(
-        fallback
-            .diagnostics
-            .iter()
-            .any(|d| d.source == Some(ConfigSource::User))
-    );
-    assert_eq!(
-        f.engine.read_global(&f.a).await.unwrap(),
-        doc(json!({"model":"saved"}))
-    );
-    assert!(changes.try_recv().is_err());
-    drop(locked);
-    let user_hash = fallback
-        .layers
-        .iter()
-        .find(|l| l.source == ConfigSource::User)
-        .unwrap()
-        .hash
-        .unwrap();
-    f.engine
-        .write_fields(
-            &f.a,
-            WriteFields::patch(
-                WritableSource::User,
-                user_hash,
-                doc(json!({"feature":false})),
-            ),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        changes.try_recv().unwrap().origin,
-        ChangeOrigin::InternalWrite
-    );
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-    let restored = full(&f.engine, &f.a).await;
-    assert_eq!(restored.effective, fallback.effective);
-    assert!(restored.diagnostics.is_empty());
-    assert_eq!(
-        changes.try_recv().unwrap().origin,
-        ChangeOrigin::InternalWrite
-    );
-    let disk: Value = serde_json::from_slice(&fs::read(target.path()).unwrap()).unwrap();
-    assert_eq!(disk, json!({"model":"saved","feature":false}));
 }
 
 #[cfg(unix)]
@@ -405,121 +275,6 @@ async fn local_save_checks_the_physical_file_behind_a_project_symlink() {
         fs::read_to_string(root.join("shared/.gitignore")).unwrap(),
         "actual.json\n"
     );
-}
-
-#[cfg(unix)]
-#[tokio::test]
-async fn readable_legacy_file_migrates_after_write_permission_is_restored() {
-    use std::os::unix::fs::PermissionsExt;
-    // 0460 has a writable group bit, but the owner only has read permission.
-    // Privileged test processes can bypass that denial.
-    for mode in [0o444, 0o460] {
-        let f = Fixture::new();
-        f.engine
-            .register_fields(legacy_model_registration())
-            .unwrap();
-        write(
-            f.tmp.path(),
-            "a/.cac/settings.json",
-            r#"{"oldModel":"saved"}"#,
-        );
-        let path = f.tmp.path().join("a/.cac/settings.json");
-        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
-        if mode == 0o460 && fs::OpenOptions::new().write(true).open(&path).is_ok() {
-            continue;
-        }
-        let fallback = full(&f.engine, &f.a).await;
-        assert_eq!(fallback.effective["model"], "saved");
-        assert!(
-            fallback
-                .diagnostics
-                .iter()
-                .any(|d| d.source == Some(ConfigSource::Project))
-        );
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            r#"{"oldModel":"saved"}"#
-        );
-        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
-        assert!(full(&f.engine, &f.a).await.diagnostics.is_empty());
-        assert_eq!(
-            serde_json::from_slice::<Value>(&fs::read(path).unwrap()).unwrap(),
-            json!({"model":"saved"})
-        );
-    }
-}
-
-#[tokio::test]
-async fn two_owners_migrate_each_file_once_and_keep_other_fields_and_flag_inputs() {
-    static CONVERSIONS: AtomicUsize = AtomicUsize::new(0);
-    let f = Fixture::new();
-    for (owner, old, new) in [
-        ("sandbox", "sandbox.enabled", "sandboxEnabled"),
-        ("model", "modelAccess.defaultModel", "model"),
-    ] {
-        let field = if owner == "model" {
-            FieldSpec::string("model")
-        } else {
-            FieldSpec::object("sandbox")
-                .properties([FieldSpec::boolean("enabled").stored_at("sandboxEnabled")])
-        };
-        f.engine
-            .register_fields(Registration::new(owner, [field]).with_compat(ReadCompat {
-                rule_id: "upgrade".into(),
-                path_pairs: vec![(old.into(), new.into())],
-                convert: |_, pairs| {
-                    CONVERSIONS.fetch_add(1, Ordering::SeqCst);
-                    let pair = &pairs[0];
-                    Ok(vec![CompatEdit {
-                        from: pair.old_path.into(),
-                        to: pair.new_path.into(),
-                        value: pair.new_value.or(pair.old_value).unwrap().clone(),
-                    }])
-                },
-            }))
-            .unwrap();
-    }
-    let original = r#"{"sandbox":{"enabled":false,"future":81},"modelAccess":{"defaultModel":"older"},"model":"custom"}"#;
-    let files = [
-        "user/settings.json",
-        "a/.cac/settings.json",
-        "a/.cac/settings.local.json",
-    ];
-    for file in files {
-        write(f.tmp.path(), file, original);
-    }
-    let root = f.tmp.path().join("a");
-    let scoped = f
-        .engine
-        .bind_workspace(WorkspaceBinding {
-            root: root.clone(),
-            directory: root,
-            enabled_sources: None,
-            flag_document: Some(serde_json::from_str(original).unwrap()),
-        })
-        .unwrap();
-    let mut events = f.engine.subscribe();
-    let view = full(&f.engine, &scoped).await;
-    assert_eq!(view.effective["model"], "custom");
-    assert_eq!(view.effective["sandbox"]["enabled"], false);
-    for file in files {
-        let raw: Value =
-            serde_json::from_slice(&fs::read(f.tmp.path().join(file)).unwrap()).unwrap();
-        assert_eq!(
-            raw,
-            json!({"sandbox":{"future":81},"sandboxEnabled":false,"model":"custom"})
-        );
-        assert_eq!(
-            events.try_recv().unwrap().origin,
-            ChangeOrigin::InternalWrite
-        );
-    }
-    assert!(events.try_recv().is_err());
-    assert_eq!(CONVERSIONS.load(Ordering::SeqCst), 8);
-    full(&f.engine, &scoped).await;
-    full(&f.engine, &f.b).await;
-    assert_eq!(CONVERSIONS.load(Ordering::SeqCst), 8);
 }
 impl ChangeHook for Veto {
     fn review(&self, _: SettingsChange) -> ChangeFuture<'_> {
@@ -680,11 +435,12 @@ async fn global_update_rejects_an_unreadable_response_source_before_writing_eith
         ("{", r#"{"theme":"dark"}"#, json!({"theme":"light"})),
     ] {
         let f = Fixture::new();
+        f.engine.register_fields(model_registration()).unwrap();
         f.engine
-            .register_fields(legacy_model_registration())
-            .unwrap();
-        f.engine
-            .register_fields(Registration::new("ui", [FieldSpec::string("theme")]))
+            .register_fields(Registration::new(
+                "ui",
+                [FieldSpec::string("theme").in_cac_json()],
+            ))
             .unwrap();
         write(f.tmp.path(), "user/settings.json", user);
         write(f.tmp.path(), ".cac.json", global);
@@ -714,7 +470,10 @@ async fn split_global_update_reports_second_file_conflict_and_preserves_private_
         .register_fields(
             Registration::new(
                 "ui",
-                [FieldSpec::string("theme"), FieldSpec::string("model")],
+                [
+                    FieldSpec::string("theme").in_cac_json(),
+                    FieldSpec::string("model"),
+                ],
             )
             .with_validator("ui", |_, _| vec![]),
         )
@@ -782,4 +541,245 @@ fn binding_a_missing_directory_is_an_invalid_request() {
         .unwrap_err();
     // 目录不存在由调用方的入参造成，不能报告成存储故障。
     assert!(matches!(error, SettingsError::InvalidRequest(_)), "{error}");
+}
+
+#[tokio::test]
+async fn dual_family_auto_routing_merges_layers_isolates_only_in_and_maintains_local_gitignore() {
+    use configuration_and_feature_flags_contracts::services::settings_events::ChangeTarget;
+
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let user_dir = tmp.path().join("user");
+    let project = tmp.path().join("project");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&user_dir).unwrap();
+    fs::create_dir_all(&project).unwrap();
+
+    let engine = SettingsEngine::new(SettingsPaths {
+        user_dir: user_dir.clone(),
+        home_dir: home.clone(),
+        additional_dir: None,
+    });
+    engine
+        .register_fields(Registration::new(
+            "app",
+            [FieldSpec::string("model").default_value("default-model")],
+        ))
+        .unwrap();
+    engine
+        .register_fields(Registration::new(
+            "cac-ext",
+            [FieldSpec::object("obs")
+                .in_cac_json()
+                .only_in([
+                    WritableSource::User,
+                    WritableSource::Project,
+                    WritableSource::Local,
+                ])
+                .open()],
+        ))
+        .unwrap();
+
+    write(
+        tmp.path(),
+        "user/settings.json",
+        r#"{"model":"user-model"}"#,
+    );
+    write(
+        tmp.path(),
+        "home/.cac.json",
+        r#"{"theme":"dark","obs":{"level":"info","userOnly":1},"projects":{"D:/repo":{"hasTrustDialogAccepted":true}}}"#,
+    );
+    // Project/Local attempts to inject `theme` and `projects` (both built-in User-only) must be ignored.
+    write(
+        tmp.path(),
+        "project/.cac.json",
+        r#"{"theme":"light","projects":{"D:/repo":{"hasTrustDialogAccepted":false}},"obs":{"level":"warn","projOnly":2}}"#,
+    );
+    write(
+        tmp.path(),
+        "project/.cac.local.json",
+        r#"{"theme":"evil","obs":{"level":"debug"}}"#,
+    );
+
+    let ws = engine
+        .bind_workspace(WorkspaceBinding {
+            root: project.clone(),
+            directory: project.clone(),
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+
+    let view = full(&engine, &ws).await;
+    assert_eq!(view.effective["model"], "user-model");
+    assert_eq!(view.effective["theme"], "dark");
+    assert_eq!(view.effective["obs"]["level"], "debug");
+    assert_eq!(view.effective["obs"]["projOnly"], json!(2));
+    assert_eq!(view.effective["obs"]["userOnly"], json!(1));
+    assert_eq!(
+        view.effective["projects"]["D:/repo"]["hasTrustDialogAccepted"],
+        true
+    );
+
+    let proj_layer = view
+        .layers
+        .iter()
+        .find(|l| l.source == ConfigSource::Project)
+        .unwrap();
+    assert_eq!(
+        proj_layer.values.as_ref().unwrap().get("theme"),
+        None,
+        "only_in([User]) field in project .cac.json must be ignored"
+    );
+    assert_eq!(
+        proj_layer.values.as_ref().unwrap().get("projects"),
+        None,
+        "only_in([User]) field in project .cac.json must be ignored"
+    );
+
+    // Writing User-only fields to Project/Local must be rejected.
+    assert!(matches!(
+        engine
+            .apply_mutation(
+                &ws,
+                WritableSource::Project,
+                SettingsMutation::Patch(doc(json!({"theme": "light"}))),
+            )
+            .await,
+        Err(SettingsError::InvalidTarget(_))
+    ));
+
+    // Unified Local mutation touching only `.cac.local.json` adds ONLY `.cac.local.json` to `.gitignore`.
+    let mut events = engine.subscribe();
+    engine
+        .apply_mutation(
+            &ws,
+            WritableSource::Local,
+            SettingsMutation::Edits(vec![SettingsEdit::Set {
+                path: "obs.localFlag".into(),
+                value: json!(true).into(),
+            }]),
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        events.try_recv().unwrap().target,
+        ChangeTarget::GlobalStore
+    ));
+    let gitignore_first = fs::read_to_string(project.join(".gitignore")).unwrap();
+    assert!(gitignore_first.contains(".cac.local.json"));
+    assert!(!gitignore_first.contains(".cac/settings.local.json"));
+
+    // Unified Local mutation touching both families emits both ChangeTargets and adds `.cac/settings.local.json`.
+    let local_hash = layer(&engine, &ws, ConfigSource::Local)
+        .await
+        .layer
+        .hash
+        .unwrap();
+    engine
+        .write_fields(
+            &ws,
+            WriteFields::patch(
+                WritableSource::Local,
+                local_hash,
+                doc(json!({"model": "local-model", "obs": {"fromWriteFields": true}})),
+            ),
+        )
+        .await
+        .unwrap();
+    let ev1 = events.try_recv().unwrap().target;
+    let ev2 = events.try_recv().unwrap().target;
+    assert_eq!(ev1, ChangeTarget::SettingsLayer(ConfigSource::Local));
+    assert_eq!(ev2, ChangeTarget::GlobalStore);
+
+    let gitignore_second = fs::read_to_string(project.join(".gitignore")).unwrap();
+    assert!(gitignore_second.contains(".cac/settings.local.json"));
+    assert!(gitignore_second.contains(".cac.local.json"));
+
+    let updated = full(&engine, &ws).await;
+    assert_eq!(updated.effective["model"], "local-model");
+    assert_eq!(updated.effective["obs"]["fromWriteFields"], true);
+    let local_settings_disk: Value =
+        serde_json::from_slice(&fs::read(project.join(".cac/settings.local.json")).unwrap())
+            .unwrap();
+    assert_eq!(local_settings_disk, json!({"model": "local-model"}));
+    let local_cac_disk: Value =
+        serde_json::from_slice(&fs::read(project.join(".cac.local.json")).unwrap()).unwrap();
+    assert_eq!(local_cac_disk["obs"]["fromWriteFields"], true);
+}
+
+#[tokio::test]
+async fn upward_discovery_recognizes_cac_json_and_local_while_skipping_home_dir() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("home");
+    let sub_in_home = home.join("scratch");
+    let project_cac_only = tmp.path().join("proj_cac");
+    let project_sub = project_cac_only.join("nested/deep");
+    let project_local_only = tmp.path().join("proj_local");
+    let project_local_sub = project_local_only.join("sub");
+
+    fs::create_dir_all(&sub_in_home).unwrap();
+    fs::create_dir_all(&project_sub).unwrap();
+    fs::create_dir_all(&project_local_sub).unwrap();
+    write(tmp.path(), "home/.cac.json", r#"{"theme":"dark"}"#);
+    write(
+        tmp.path(),
+        "proj_cac/.cac.json",
+        r#"{"obs":{"fromCacOnly":1}}"#,
+    );
+    write(
+        tmp.path(),
+        "proj_local/.cac.local.json",
+        r#"{"obs":{"fromLocalOnly":2}}"#,
+    );
+
+    let engine = SettingsEngine::new(SettingsPaths {
+        user_dir: tmp.path().join("user"),
+        home_dir: home.clone(),
+        additional_dir: None,
+    });
+
+    // Upward discovery from a nested directory finds `.cac.json` without a `.cac/` directory.
+    let ws1 = engine
+        .bind_workspace(WorkspaceBinding {
+            root: project_cac_only.clone(),
+            directory: project_sub,
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let view1 = full(&engine, &ws1).await;
+    assert_eq!(view1.effective["theme"], "dark");
+    assert_eq!(view1.effective["obs"]["fromCacOnly"], json!(1));
+
+    // Upward discovery finds `.cac.local.json` without `.cac/` or `.cac.json`.
+    let ws2 = engine
+        .bind_workspace(WorkspaceBinding {
+            root: project_local_only.clone(),
+            directory: project_local_sub,
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let view2 = full(&engine, &ws2).await;
+    assert_eq!(view2.effective["obs"]["fromLocalOnly"], json!(2));
+
+    // Opening home_dir itself as workspace skips home/.cac.json in Project layer so User & Project don't collide.
+    let ws_home = engine
+        .bind_workspace(WorkspaceBinding {
+            root: home.clone(),
+            directory: sub_in_home,
+            enabled_sources: None,
+            flag_document: None,
+        })
+        .unwrap();
+    let home_view = full(&engine, &ws_home).await;
+    assert_eq!(home_view.effective["theme"], "dark");
+    let home_proj = home_view
+        .layers
+        .iter()
+        .find(|l| l.source == ConfigSource::Project)
+        .unwrap();
+    assert_eq!(home_proj.status, LayerStatus::Missing);
 }
