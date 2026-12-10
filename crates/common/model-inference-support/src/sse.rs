@@ -178,6 +178,7 @@ pub async fn read_bytes(body: Limited<Incoming>) -> Result<Bytes, ErrorCategory>
         .map_err(body_error)
 }
 
+/// Checks HTTP status and requires the SSE media type for streaming responses.
 pub fn checked_body(response: Response<Incoming>, accept: &str) -> Result<Incoming, ErrorCategory> {
     if let Some(category) = status_failure(response.status()) {
         return Err(category);
@@ -199,6 +200,7 @@ pub fn checked_body(response: Response<Incoming>, accept: &str) -> Result<Incomi
     Ok(response.into_body())
 }
 
+/// Checks HTTP status and bounds the JSON body before it is collected.
 pub fn checked_json_body(response: Response<Incoming>) -> Result<Limited<Incoming>, ErrorCategory> {
     let body = checked_body(response, "application/json")?;
     if body.size_hint().lower() > MAX_BUFFERED_RESPONSE_BYTES as u64 {
