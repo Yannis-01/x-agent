@@ -286,7 +286,7 @@ impl LoopEngine {
         self.turn_start(ctx).await;
         self.run_context_assembly(ctx).await;
         self.run_llm_request(ctx).await;
-        if ctx.current_turn.tool_calls.is_empty() {
+        if ctx.turn_error().is_some() || ctx.current_turn.tool_calls.is_empty() {
             self.skip_tool_execution(ctx);
         } else {
             self.run_tool_execution(ctx).await;

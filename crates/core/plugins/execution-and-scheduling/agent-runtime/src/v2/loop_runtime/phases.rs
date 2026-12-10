@@ -29,7 +29,9 @@ impl LoopEngine {
 
     /// 执行模型请求阶段；提交请求之前先检查 token 预算。
     pub(super) async fn run_llm_request(&self, ctx: &mut LoopContext) {
-        ctx.check_model_budget();
+        if ctx.turn_error().is_none() {
+            ctx.check_model_budget();
+        }
         self.run_phase(ctx, Phase::ModelRequest, |engine, ctx| {
             Box::pin(engine.llm_request(ctx))
         })
