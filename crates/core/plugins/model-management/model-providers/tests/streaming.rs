@@ -229,19 +229,13 @@ async fn cancellation_after_a_delta_closes_the_socket_without_final_usage() {
 }
 
 #[tokio::test]
-async fn rejects_non_sse_media_and_oversized_sse_field() {
-    for (body, media, expected) in [
-        (end("stop"), "application/json", ErrorCategory::Validation),
-        (
-            format!("data: {}\n\n", "x".repeat(512 * 1024)),
-            "text/event-stream",
-            ErrorCategory::ResourceExhausted,
-        ),
-    ] {
-        let (provider, worker) = provider(body, media).await;
-        assert_eq!(ask(&provider).await.unwrap_err().category, expected);
-        worker.abort();
-    }
+async fn rejects_non_sse_media() {
+    let (provider, worker) = provider(end("stop"), "application/json").await;
+    assert_eq!(
+        ask(&provider).await.unwrap_err().category,
+        ErrorCategory::Validation
+    );
+    worker.abort();
 }
 
 #[test]

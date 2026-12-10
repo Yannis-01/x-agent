@@ -17,7 +17,7 @@ use model_access_contracts::inference::{
 };
 use model_inference_support::{
     protocol_failure,
-    sse::{SseTimers, body_frames, checked_body, checked_json_body, read_bytes, within_call},
+    sse::{SseTimers, body_frames, checked_body, read_bytes, within_call},
 };
 use std::{
     io,
@@ -201,7 +201,7 @@ impl Transport for HttpTransport {
                         .map(move |frame| frame.map_err(|error| raw_stream_failure(error, status))),
                 ) as _
             } else {
-                let body = checked_json_body(response)
+                let body = checked_body(response, JSON)
                     .map_err(|category| local_response_failure(category, status))?;
                 Box::pin(stream::once(async move {
                     within_call(&context, read_bytes(body))

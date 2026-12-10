@@ -427,14 +427,18 @@ fn prompt_too_long_trims_historical_tool_results_and_retries_once() {
         Err(CompactError::PromptTooLong),
         Ok("RECOVERED SUMMARY".to_owned()),
     ]);
-    let request = request(tool_conversation());
+    let old_result = "x".repeat(300_000);
+    let mut messages = tool_conversation();
+    messages[1] = tool_result("t1", &old_result);
+    let request = request(messages);
 
     let summary = compact(&engine(client.clone()), &request, None, None, None).unwrap();
 
     assert_eq!(summary, "RECOVERED SUMMARY");
     let prompts = client.prompts();
     assert_eq!(prompts.len(), 2);
-    assert!(prompts[0].contains("old result"));
+    assert!(prompts[0].contains(&old_result));
+    assert!(!prompts[1].contains(&old_result));
     assert!(prompts[1].contains("[tool_result content omitted to fit the prompt]"));
     assert!(prompts[1].contains("recent one"));
     assert!(prompts[1].contains("recent two"));
@@ -509,7 +513,7 @@ fn a_response_cut_mid_stream_is_not_retried_as_prompt_too_long() {
 }
 
 #[test]
-fn oversized_transcripts_are_truncated_below_the_request_limit() {
+fn large_transcripts_retain_all_messages() {
     let huge = "x".repeat(300_000);
     let messages = vec![
         message(Role::User, &huge),
@@ -518,8 +522,7 @@ fn oversized_transcripts_are_truncated_below_the_request_limit() {
 
     let (_, transcript) = prompt::build_messages(&[], &messages, None, None);
 
-    assert!(transcript.len() <= 180_000);
-    assert!(transcript.contains("[... transcript truncated to fit the model request ...]"));
+    assert!(transcript.contains(&huge));
     assert!(transcript.contains("tail stays"));
 }
 
