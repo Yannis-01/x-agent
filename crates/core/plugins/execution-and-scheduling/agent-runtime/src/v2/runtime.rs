@@ -8,6 +8,7 @@ mod admission;
 mod controller;
 mod events;
 mod handle;
+mod inheritance;
 mod instance;
 mod permission_wait;
 mod registry;
@@ -30,6 +31,7 @@ use cordis_plugin_sdk::PluginRunContext;
 use core_contracts::{CancellationToken, SessionId};
 use futures_util::future::BoxFuture;
 pub use handle::AgentHandle;
+use inheritance::{InheritanceIndex, InheritanceIndexHandle};
 use instance::{AgentInstance, AgentInstanceAssembly};
 use registry::{AgentRegistry, AgentRegistryHandle, InstanceAcquisition};
 use std::sync::{

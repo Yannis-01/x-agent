@@ -181,6 +181,7 @@ fn record(agent_id: &str, parent_session: &str) -> DispatchRecord {
             input: agent_coordination_contracts::subagent::DispatchInput::default(),
         },
         status: agent_coordination_contracts::subagent::SubagentStatus::Pending,
+        terminating: false,
         submission_id: None,
         task_id: None,
         summary: None,

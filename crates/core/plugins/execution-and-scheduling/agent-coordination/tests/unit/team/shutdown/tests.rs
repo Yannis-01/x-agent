@@ -5,10 +5,17 @@
 //! 顺序、三处收敛的独立性）在 `tests/team_shutdown.rs`。入口见 `src/team/shutdown.rs` 里的
 //! `#[cfg(test)] #[path]`。
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use super::*;
+use crate::ports::DisabledTaskRuntime;
 use crate::team::members::{MemberLedger, MemberRound, SettleFuture};
+
+/// 这些用例不碰任务登记簿：台账的取消分支用恒不可用的桩，不会请求 `stop`。
+fn ledger(signal: CancellationToken) -> MemberLedger {
+    MemberLedger::new(signal, Arc::new(DisabledTaskRuntime::new()))
+}
 
 /// 轮次等待的上限：只用来在实现不取消轮次时报错，而不是挂住。
 const ROUND_TIMEOUT: Duration = Duration::from_secs(2);
@@ -22,6 +29,7 @@ fn round(member_name: &str) -> MemberRound {
         member_name: member_name.to_owned(),
         session_id: SessionId::from(format!("session-{member_name}")),
         submission_id: "submission-0".to_owned(),
+        task_id: None,
     }
 }
 
@@ -45,7 +53,7 @@ async fn wait_rounds(ledger: &MemberLedger, member_name: &str, expected: u32) {
 
 #[tokio::test]
 async fn cancelling_a_member_only_ends_that_members_rounds() {
-    let mut ledger = MemberLedger::new(CancellationToken::new());
+    let mut ledger = ledger(CancellationToken::new());
     ledger
         .spawn(round("explorer"), pending_settle())
         .expect("the ledger accepts a round");
@@ -77,7 +85,7 @@ async fn cancelling_a_member_only_ends_that_members_rounds() {
 
 #[tokio::test]
 async fn cancelling_an_unknown_member_cancels_nothing() {
-    let mut ledger = MemberLedger::new(CancellationToken::new());
+    let mut ledger = ledger(CancellationToken::new());
     ledger
         .spawn(round("explorer"), pending_settle())
         .expect("the ledger accepts a round");

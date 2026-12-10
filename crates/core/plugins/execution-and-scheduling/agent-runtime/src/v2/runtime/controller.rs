@@ -23,6 +23,10 @@ where
     loop_factory: Arc<F>,
     /// `SessionId → 实例` 目录与进行中的共享创建；发布与摘除都在同一把锁内完成。
     instance_directory: AgentRegistryHandle<F::Handle>,
+    /// 继承索引：受理时登记父链接，构造 Run 上下文时按它建树。
+    ///
+    /// 与 `DispatchGate` 同口径：只活在进程内、随本次插件代次释放，不做裁剪。
+    inheritance: InheritanceIndexHandle,
 }
 
 impl AgentRuntimeController<DefaultLoopFactory> {
@@ -66,6 +70,7 @@ where
             runtime_config: Arc::new(runtime_config),
             loop_factory: Arc::new(loop_factory),
             instance_directory: Arc::new(Mutex::new(AgentRegistry::default())),
+            inheritance: Arc::new(Mutex::new(InheritanceIndex::default())),
         };
         // 权限等待监听属于本代次的 Cordis 上下文：随代次撤销释放，不跨代次残留。
         permission_wait::register::<F>(
@@ -269,11 +274,13 @@ where
         agent_instance: &Arc<AgentInstance<F::Handle>>,
         requested: &AgentOptions,
     ) -> Result<(), AgentError> {
+        let current = agent_instance.current_options()?;
+        // 调用方的继承树是受理时刻的结构事实；索引里没有该代理时保持 `None`。
+        let caller_tree = self.inheritance.lock().unwrap().tree_for(&current.agent_id);
         let admission = ev::AgentInputAdmission {
-            current: agent_instance.current_options()?,
+            current,
             requested: requested.clone(),
-            // 准入时尚未接入调用方继承树，保持未知。
-            caller_tree: None,
+            caller_tree,
         };
         self.ctx
             .waterfall::<ev::AgentInputAdmissionWaterfall, _, _>(admission, |_| async move {
@@ -302,6 +309,7 @@ where
         let interactive = request.interactive.unwrap_or(true);
         let runtime_config = self.runtime_config.clone();
         let loop_factory = self.loop_factory.clone();
+        let inheritance = Arc::clone(&self.inheritance);
         let generation = tokens.generation;
         let future: BoxFuture<'static, Result<registry::CreatedInstance<F::Handle>, AgentError>> =
             Box::pin(async move {
@@ -350,6 +358,7 @@ where
                     interactive,
                     runtime_config: runtime_config.clone(),
                     loop_factory,
+                    inheritance,
                 });
                 let receipt =
                     match agent_instance.accept_input(prompt, QueueKind::from_steer(steer)) {
@@ -449,6 +458,8 @@ fn normalize_request(request: &mut RunAgentRequest) -> Result<(), AgentError> {
     // 调用方未指定模型时保持为空：模型由模型服务按会话选择或部署默认值解析，
     // Runtime 不注入 `default_model` 这类占位快照，避免把它当成真实模型传给下游。
     if let Some(model) = &mut agent_options.model {
+        // 模型目标的两个字段都必填：provider 是路由的一部分，空串无法路由到任何接入；
+        // 模型标识同样必填。
         model.provider = model.provider.trim().to_owned();
         model.model = model.model.trim().to_owned();
         model.reasoning_effort = model

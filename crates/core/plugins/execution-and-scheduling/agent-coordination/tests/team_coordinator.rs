@@ -8,14 +8,18 @@
 mod support;
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::TaskId;
+use agent_coordination_contracts::subagent::CallerContext;
 use agent_coordination_contracts::team::{
-    AgentTeam, CompletionStatus, IdleReason, MemberStatus, StructuredMessage,
+    AgentTeam, CompletionStatus, Identity, IdleReason, MemberModeChange, MemberStatus,
+    SetMemberModesRequest, StructuredMessage, TeamRole,
 };
 use agent_runtime_contracts::execution_and_scheduling::{AgentError, VisibilityStatus};
 use codeagent_plugin_agent_coordination::team::MemberLifecycle;
-use core_contracts::SessionId;
+use core_contracts::{AgentId, SessionId};
 use fs_contracts::FsErrorCode;
 use support::coordinator::{CoordinatorHarness, LEADER_AGENT, LEADER_SESSION, OTHER_SESSION, TEAM};
+use support::fake_services::FAKE_TASK_ID;
 use support::member::{MEMBER, MemberHarness};
 
 /// 第一个成员的识别色：色板按派生顺序轮转。
@@ -129,9 +133,10 @@ async fn creating_a_member_writes_a_running_row_and_starts_one_round() {
         .expect("the leader may spawn a member");
     assert_eq!(explorer.name, "explorer");
     assert_eq!(explorer.color.as_deref(), Some(FIRST_COLOR));
-    assert!(
-        explorer.task_id.is_none(),
-        "no task runtime is registered yet"
+    assert_eq!(
+        explorer.task_id,
+        Some(TaskId::new(FAKE_TASK_ID)),
+        "the member's first round is registered as a task"
     );
 
     let member = harness.member("explorer").await;
@@ -326,7 +331,7 @@ async fn list_teams_counts_members_without_the_leader_and_tracks_running_and_idl
     assert!(
         harness
             .bound()
-            .list_teams(&SessionId::from(OTHER_SESSION))
+            .list_teams(Some(&SessionId::from(OTHER_SESSION)))
             .await
             .expect("a session without a team lists nothing")
             .is_empty()
@@ -404,6 +409,81 @@ async fn set_member_modes_is_all_or_nothing_and_counts_real_changes() {
         harness.member("reviewer").await.permission_mode.as_deref(),
         Some("plan")
     );
+}
+
+#[tokio::test]
+async fn member_mutations_refuse_a_caller_outside_the_leader_session() {
+    // 归属校验在端口里：关闭、终止与改档位都只接受本团队 leader 会话。判据是档案的
+    // `leader_session`，与调用方自称的身份无关；失败用固定说明，不点名任何成员。
+    let harness = CoordinatorHarness::new();
+    harness.create_team(TEAM, None).await.expect("a team");
+    harness.runtime.hold_waits();
+    harness
+        .create_member("explorer", "explore")
+        .await
+        .expect("a member");
+    let port = harness.team_port();
+    let foreign = CallerContext {
+        session_id: SessionId::from(OTHER_SESSION),
+        agent_id: AgentId::from("intruder"),
+        agent_type: None,
+    };
+    let changes = SetMemberModesRequest {
+        team_name: TEAM.to_owned(),
+        changes: vec![MemberModeChange {
+            member_name: "explorer".to_owned(),
+            mode: "bypassPermissions".to_owned(),
+        }],
+    };
+
+    let refused = [
+        port.shutdown_member(&foreign, TEAM, "explorer")
+            .await
+            .map(|_| ()),
+        port.terminate_member(&foreign, TEAM, "explorer")
+            .await
+            .map(|_| ()),
+        port.set_member_modes(&foreign, changes).await.map(|_| ()),
+    ];
+    for result in refused {
+        assert!(
+            matches!(
+                result,
+                Err(AgentCoordinationError::Internal { ref detail })
+                    if detail == "only the team leader may perform this operation"
+            ),
+            "a foreign caller is refused with the fixed detail: {result:?}"
+        );
+    }
+
+    // 名册没有被改动：成员还在，档位没变（终止没有发生，提权也没有发生）。
+    let member = harness.member("explorer").await;
+    assert_eq!(member.name, "explorer");
+    assert_eq!(
+        member.permission_mode, None,
+        "a refused batch changes no member"
+    );
+
+    // 同一批操作换 leader 调用方就通过：校验的是身份，不是"禁止操作"。
+    let leader = CallerContext {
+        session_id: SessionId::from(LEADER_SESSION),
+        agent_id: AgentId::from(LEADER_AGENT),
+        agent_type: None,
+    };
+    let switched = port
+        .set_member_modes(
+            &leader,
+            SetMemberModesRequest {
+                team_name: TEAM.to_owned(),
+                changes: vec![MemberModeChange {
+                    member_name: "explorer".to_owned(),
+                    mode: "plan".to_owned(),
+                }],
+            },
+        )
+        .await
+        .expect("the leader may change modes");
+    assert_eq!(switched.updated_count, 1);
 }
 
 #[tokio::test]
@@ -492,6 +572,32 @@ async fn restoring_the_team_context_and_resolving_identity_read_the_archive() {
         "a session without a team restores nothing"
     );
 
+    // leader 不写归属指针（裁决 96）：身份由档案的 `leader_session` 反查，成员名取邮箱收件人
+    // "leader"——成员汇报写进这个目录，邮箱 Mapper 因此能按同一个名字读到它们。
+    let leader_identity = harness
+        .bound()
+        .resolve_identity(&session)
+        .await
+        .expect("the archive is readable")
+        .expect("the leader session leads a team");
+    assert_eq!(leader_identity.team_name, TEAM);
+    assert_eq!(leader_identity.role, TeamRole::Leader);
+    assert_eq!(leader_identity.member_name, "leader");
+    assert_eq!(
+        leader_identity.member_agent_id.as_str(),
+        LEADER_AGENT,
+        "the leader agent id comes from the archive, not the session id"
+    );
+    assert!(
+        harness
+            .bound()
+            .resolve_identity(&SessionId::from(OTHER_SESSION))
+            .await
+            .expect("the archive is readable")
+            .is_none(),
+        "a session that is neither a member nor a leader has no identity"
+    );
+
     // 身份：成员会话的归属指针由生命周期层在派生时写好。
     let member_session = SessionId::from(explorer.member_agent_id.as_str());
     let identity = harness
@@ -533,10 +639,95 @@ async fn restoring_the_team_context_and_resolving_identity_read_the_archive() {
 }
 
 #[tokio::test]
+async fn the_leader_identity_lookup_is_cached_and_invalidated_by_archive_writes() {
+    let harness = CoordinatorHarness::new();
+    let session = SessionId::from(LEADER_SESSION);
+    let cache = harness.coordinator().context_cache();
+
+    // 建队前：否定答案也进缓存（普通会话每轮都会反查，不缓存就会反复枚举档案）。
+    assert!(
+        harness
+            .bound()
+            .resolve_identity(&session)
+            .await
+            .expect("the archive is readable")
+            .is_none()
+    );
+    assert_eq!(
+        cache.cached_leader_identity(&session),
+        Some(None),
+        "a non-team session caches its negative answer"
+    );
+
+    // 命中缓存直接回答：这份身份不在任何档案里，只有读缓存才可能返回它。
+    let synthetic = Identity {
+        team_id: "cached-team".to_owned(),
+        team_name: "cached".to_owned(),
+        member_id: "cached-lead".to_owned(),
+        member_name: "leader".to_owned(),
+        color: None,
+        role: TeamRole::Leader,
+        member_agent_id: AgentId::from(LEADER_AGENT),
+    };
+    cache.set_leader_identity(session.clone(), Some(synthetic.clone()));
+    assert_eq!(
+        harness
+            .bound()
+            .resolve_identity(&session)
+            .await
+            .expect("the cache answers"),
+        Some(synthetic),
+        "a cache hit answers without rescanning the archive"
+    );
+
+    // 建队是一次档案写入：缓存必须失效，下一次反查才能看到真实团队。
+    harness.create_team(TEAM, None).await.expect("a team");
+    assert_eq!(
+        cache.cached_leader_identity(&session),
+        None,
+        "creating a team invalidates the cached leader answer"
+    );
+    let identity = harness
+        .bound()
+        .resolve_identity(&session)
+        .await
+        .expect("the archive is readable")
+        .expect("the leader session leads a team");
+    assert_eq!(identity.team_name, TEAM);
+    assert_eq!(identity.role, TeamRole::Leader);
+
+    // 解散也是一次档案写入：缓存再次失效，反查回到 `None`。
+    harness.disband(TEAM).await.expect("the team disbands");
+    assert_eq!(
+        cache.cached_leader_identity(&session),
+        None,
+        "disbanding a team invalidates the cached leader answer"
+    );
+    assert!(
+        harness
+            .bound()
+            .resolve_identity(&session)
+            .await
+            .expect("the archive is readable")
+            .is_none()
+    );
+}
+
+#[tokio::test]
 async fn cleanup_orphan_teams_sweeps_teams_of_other_sessions() {
     let harness = CoordinatorHarness::new();
     // 另一支会话留下的团队：没有成员、没有保留期门槛，满足回收条件。
     harness.seed_team(TEAM, OTHER_SESSION).await;
+    let other = SessionId::from(OTHER_SESSION);
+    // 回收前反查一次，把"另一会话领队"记进缓存。
+    assert!(
+        harness
+            .bound()
+            .resolve_identity(&other)
+            .await
+            .expect("the archive is readable")
+            .is_some()
+    );
 
     let deleted = harness
         .bound()
@@ -545,6 +736,23 @@ async fn cleanup_orphan_teams_sweeps_teams_of_other_sessions() {
         .expect("the teams root is readable");
     assert_eq!(deleted, vec![TEAM.to_owned()]);
     assert!(!harness.paths().team_dir(TEAM).exists());
+    // 回收删的是别的会话的团队：leader 身份缓存不能继续指向已删除的档案。
+    assert_eq!(
+        harness
+            .coordinator()
+            .context_cache()
+            .cached_leader_identity(&other),
+        None,
+        "the leader identity cache is dropped after an orphan sweep"
+    );
+    assert!(
+        harness
+            .bound()
+            .resolve_identity(&other)
+            .await
+            .expect("the archive is readable")
+            .is_none()
+    );
 }
 
 #[tokio::test]

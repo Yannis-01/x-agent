@@ -96,7 +96,10 @@ impl CoordinatorHarness {
         let mailbox = team.mailbox_service();
         let identity: Arc<dyn IdentityResolver> = Arc::new(team.identity());
         // 生命周期层与关闭协调器共用同一份台账：终止成员会取消本层派生出来的在途轮次。
-        let ledger = Arc::new(Mutex::new(MemberLedger::new(signal.clone())));
+        let ledger = Arc::new(Mutex::new(MemberLedger::new(
+            signal.clone(),
+            Arc::new(tasks.clone()),
+        )));
         let lifecycle = LifecycleLayer::new(
             runtime_service.clone(),
             session_service.clone(),
@@ -104,6 +107,7 @@ impl CoordinatorHarness {
             mailbox.clone(),
             identity.clone(),
             ledger.clone(),
+            Arc::new(tasks.clone()),
         );
         let shutdown = Arc::new(ShutdownCoordinator::new(
             runtime_service.clone(),
@@ -285,7 +289,7 @@ impl CoordinatorHarness {
     /// 默认 leader 会话可见的团队摘要。
     pub async fn list_teams(&self) -> Result<Vec<TeamSummary>, AgentCoordinationError> {
         self.bound()
-            .list_teams(&SessionId::from(LEADER_SESSION))
+            .list_teams(Some(&SessionId::from(LEADER_SESSION)))
             .await
     }
 
@@ -330,16 +334,23 @@ impl CoordinatorHarness {
         changes: &[(&str, &str)],
     ) -> Result<ModeChangeResult, AgentCoordinationError> {
         self.bound()
-            .set_member_modes(SetMemberModesRequest {
-                team_name: TEAM.to_owned(),
-                changes: changes
-                    .iter()
-                    .map(|(member_name, mode)| MemberModeChange {
-                        member_name: (*member_name).to_owned(),
-                        mode: (*mode).to_owned(),
-                    })
-                    .collect(),
-            })
+            .set_member_modes(
+                &CallerContext {
+                    session_id: SessionId::from(LEADER_SESSION),
+                    agent_id: AgentId::from(LEADER_AGENT),
+                    agent_type: None,
+                },
+                SetMemberModesRequest {
+                    team_name: TEAM.to_owned(),
+                    changes: changes
+                        .iter()
+                        .map(|(member_name, mode)| MemberModeChange {
+                            member_name: (*member_name).to_owned(),
+                            mode: (*mode).to_owned(),
+                        })
+                        .collect(),
+                },
+            )
             .await
     }
 

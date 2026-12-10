@@ -69,7 +69,7 @@
 | 系统错误 | 任务输出读取失败/越界 | `TaskRuntimePort::output_ref(&TaskHandle)` 只返回受控 `OutputRef`；越界、重解析点、超限（单次 8 MB、文件上限 5 GB）一律拒绝并给截断标记，不返回未经校验的裸路径 |
 | 系统错误 | 附件序列化失败 | 3 个团队附件类型必须在 `prepare` 阶段完成 `register_attachment_serialize_service`；漏注册时写会话报 `SerializationFailed`，按"本轮不注入该附件 + 记日志"降级，禁止静默丢弃成员汇报 |
 | 系统错误 | session-meta 写入时会话非 Active | 返回 `AgentCoordinationError::Meta`（上游 `MetaError::NotActive`）；成员归属指针必须在派生后、`run_agent` 前写入（此时会话 Active）；写入失败按"成员无持久身份"降级：仅内存名册可查，重启后不可恢复，记日志不重试风暴 |
-| 系统错误 | Task 契约未落地（`TaskService` 未发布） | 降级：不登记任务、不依赖 `task.subagent_idle`；成员并发计数由团队内存名册维护，成员一轮工作仅会话转录可查；服务落地后由同一处改为 `register` + `mark_running`，行为对模型透明 |
+| 系统错误 | 任务注册表缺席（`TaskJobsService` 未发布） | 降级：成员每一轮不调用 `register`、不依赖 `task.subagent_idle`，`MemberInfo::task_id` 与名册 `task_id` 保持 `None`；成员并发计数由团队内存名册维护，成员一轮工作仅会话转录可查。服务在位时同一处按轮 `register` + 结算 `finish`，降级与接入对模型透明 |
 | 系统错误 | 三个团队工具注册/注销失败 | `prepare` 阶段注册失败 → 激活失败（返回 `AgentCoordinationError::Runtime`），不进入应用态；`dispose` 阶段 `unregister` + `drain_registration`，失败只记日志 |
 | 用户输入错误 | 创建团队时团队名为空或非法字符 | 返回 `AgentCoordinationError::MissingField`（`field = "name"`），SDK 400；团队名同时用于目录名，必须做路径安全校验（拒绝 `..`、分隔符、保留名）；冲突时按合并设计生成唯一名称 |
 | 用户输入错误 | 成员名重复或超出扁平名册限制 | 返回 `AgentCoordinationError::MemberExists`（F-TC-05） |

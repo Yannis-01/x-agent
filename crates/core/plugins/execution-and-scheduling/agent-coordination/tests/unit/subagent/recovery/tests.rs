@@ -94,6 +94,7 @@ fn insert(
         DispatchRecord {
             plan,
             status,
+            terminating: false,
             submission_id: None,
             task_id: None,
             summary: summary.map(str::to_owned),

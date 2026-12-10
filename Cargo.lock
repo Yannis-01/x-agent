@@ -839,13 +839,18 @@ name = "codeagent-plugin-agent-coordination"
 version = "0.1.0"
 dependencies = [
  "agent-coordination-contracts",
+ "agent-plugin-http",
  "agent-runtime-contracts",
+ "axum",
  "chrono",
+ "codeagent-plugin-task-jobs",
  "configuration-and-feature-flags-contracts",
  "context-management-contracts 0.1.0",
  "cordis-plugin-sdk",
  "core-contracts",
  "core-plugin-catalog",
+ "core-runtime-services",
+ "core-wire",
  "fs-contracts",
  "futures-util",
  "model-access-contracts",
@@ -855,9 +860,11 @@ dependencies = [
  "serde_json",
  "storage-contracts",
  "subagent-management-contracts",
+ "task-jobs-contracts",
  "tempfile",
  "tokio",
  "tool-execution-contracts",
+ "tower",
  "tracing",
  "uuid",
 ]
@@ -2472,7 +2479,7 @@ dependencies = [
 [[package]]
 name = "core-wire"
 version = "0.1.0"
-source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=2d2d42ff8e14db1a3cce4bde73da7da750c3d2ff#2d2d42ff8e14db1a3cce4bde73da7da750c3d2ff"
+source = "git+https://gitcode.com/rit-cac/CodeAgentContracts.git?rev=4a5c9a5c338b6fcf1a7cff4f8b40395884dc7bd1#4a5c9a5c338b6fcf1a7cff4f8b40395884dc7bd1"
 dependencies = [
  "schemars 1.2.3",
  "serde",

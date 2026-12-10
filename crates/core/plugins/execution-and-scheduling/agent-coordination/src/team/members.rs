@@ -60,12 +60,21 @@
 //! 协调器在派生时就是这样写的），要么停在部分结算上（见上一节）。台账不补写一个假的 `idle`：
 //! 这一轮并没有结束，谎报空闲只会让 leader 以为成员还可以接活。把这一行收敛成它真实的归宿
 //! （移除名册或标记关闭）是代次退出与成员终止路径的职责，不属于台账。
+//!
+//! # 取消时任务登记簿的收场
+//!
+//! 代次退出与台账 `drain` 取消的是监控任务，结算 future 被丢弃；如果不再处理，已经登记的任务会
+//! 永远停在 `Running`。因此这两条取消分支在丢弃结算 future 之前按 [`CancelOrigin::Shutdown`]
+//! 请求一次 [`TaskRuntimePort::stop`]：任务运行时可能已经随代次退役，失败只记 WARN，不让 `drain`
+//! 失败。**成员级取消（`cancel_member`，成员终止）不在这里 stop**：终止链路的
+//! `ShutdownCoordinator::converge` 会按名册编号请求 `CancelOrigin::Parent`，台账不重复请求。
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agent_coordination_contracts::AgentCoordinationError;
+use agent_coordination_contracts::ports::{CancelOrigin, TaskId, TaskRuntimePort};
 use agent_coordination_contracts::subagent::BoxFuture;
 use core_contracts::{CancellationToken, SessionId};
 use tokio::task::JoinSet;
@@ -79,7 +88,7 @@ const LEDGER_CLOSED: &str = "the member ledger is closed";
 ///
 /// 台账只按它记账与取消：`session_id` 指出"哪一轮"，`submission_id` 指出"等哪一个终态"，
 /// `(team_name, member_name)` 是计数与诊断的键。它不持有结算逻辑，结算逻辑在
-/// [`SettleFuture`] 里。
+/// [`SettleFuture`] 里；任务登记簿里的轮次编号随记录带下去，结算 future 据此把这一轮结算成终态。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct MemberRound {
     /// 轮次所属的团队名。
@@ -90,6 +99,11 @@ pub struct MemberRound {
     pub session_id: SessionId,
     /// 本次轮次在运行时那边的提交标识，`wait_submission` 按它等终态。
     pub submission_id: String,
+    /// 这一轮在任务登记簿里的编号；任务运行时不可用时为 `None`（本轮不登记任务）。
+    ///
+    /// 每次受理一轮就登记一次，因此它是**本轮**的编号（不是成员终身一个编号）。结算 future 用它
+    /// 把任务结算成终态；终止路径按名册里的 `Member.task_id` 请求 `stop`。
+    pub task_id: Option<TaskId>,
 }
 
 /// 监控任务结束时调用的回调：成功 settle 或被取消。
@@ -120,23 +134,30 @@ pub struct MemberLedger {
     counts: Arc<RoundCounts>,
     /// `(团队, 成员)` → 该成员每一轮的取消令牌；与监控任务共享，任务结束时由 [`RoundGuard`] 摘除。
     tokens: Arc<RoundTokens>,
+    /// 任务运行时端口：代次/台账级取消时把仍在途的轮次的任务请求终止（见模块文档）。
+    task_runtime: Arc<dyn TaskRuntimePort>,
     /// 是否已关闭；[`MemberLedger::drain`] 之后拒绝新轮次。
     closed: bool,
 }
 
 impl MemberLedger {
-    /// 用代次取消信号构造一份空台账。
+    /// 用代次取消信号与任务运行时端口构造一份空台账。
     ///
     /// 传入的令牌**不会被台账取消**（理由见模块文档的"两条取消令牌"）：装配取消它表示"这一代
     /// 结束了"，台账随之丢弃全部在途轮次；台账自己的 `cancel_all`/`drain` 只动它自持的轮次
     /// 令牌。
-    pub fn new(signal: CancellationToken) -> Self {
+    ///
+    /// 任务端口只用于取消分支：代次退出与 `drain` 在丢弃结算 future 之前按它 `stop` 本轮的
+    /// 任务。宿主没有任务注册表时装配注入恒不可用的桩，取消分支因此只记 WARN（与登记路径的
+    /// 降级一致）。
+    pub fn new(signal: CancellationToken, task_runtime: Arc<dyn TaskRuntimePort>) -> Self {
         Self {
             generation: signal,
             rounds: CancellationToken::new(),
             tasks: JoinSet::new(),
             counts: Arc::default(),
             tokens: Arc::default(),
+            task_runtime,
             closed: false,
         }
     }
@@ -173,8 +194,15 @@ impl MemberLedger {
         );
         let generation = self.generation.clone();
         let rounds = self.rounds.clone();
+        let task_runtime = Arc::clone(&self.task_runtime);
         self.tasks.spawn(monitor_round(
-            round, settle, generation, rounds, token, guard,
+            round,
+            settle,
+            generation,
+            rounds,
+            token,
+            guard,
+            task_runtime,
         ));
         Ok(())
     }
@@ -293,6 +321,10 @@ pub(crate) async fn join_rounds(mut tasks: JoinSet<()>) {
 ///
 /// `guard` 在这个任务结束时（正常返回或被丢弃）递减计数并摘除本轮令牌；它作为参数接收，因此恐慌
 /// 展开时也会被丢弃——计数不会因为某个轮次炸掉而永久偏移，令牌也不会留在台账里。
+///
+/// 代次与台账级取消在丢弃结算 future 之前先把本轮的**任务**请求终止（`CancelOrigin::Shutdown`）：
+/// 这条路没有 `ShutdownCoordinator` 的收敛步骤，不在这里 stop 就会留下一个永远 `Running` 的任务。
+/// 成员级取消不 stop——终止链路自己会按名册编号请求 `stop`。
 async fn monitor_round(
     round: MemberRound,
     settle: SettleFuture,
@@ -300,14 +332,57 @@ async fn monitor_round(
     rounds: CancellationToken,
     member: CancellationToken,
     guard: RoundGuard,
+    task_runtime: Arc<dyn TaskRuntimePort>,
 ) {
     tokio::select! {
         () = settle => {}
-        () = generation.cancelled() => warn_cancelled(&round),
-        () = rounds.cancelled() => warn_cancelled(&round),
+        () = generation.cancelled() => {
+            stop_registered_task(
+                task_runtime.as_ref(),
+                &round.team_name,
+                &round.member_name,
+                round.task_id.as_ref(),
+                CancelOrigin::Shutdown,
+            );
+            warn_cancelled(&round);
+        }
+        () = rounds.cancelled() => {
+            stop_registered_task(
+                task_runtime.as_ref(),
+                &round.team_name,
+                &round.member_name,
+                round.task_id.as_ref(),
+                CancelOrigin::Shutdown,
+            );
+            warn_cancelled(&round);
+        }
         () = member.cancelled() => warn_member_cancelled(&round),
     }
     drop(guard);
+}
+
+/// 请求终止一轮登记的任务；没有编号或取消失败时只记 WARN。
+///
+/// 取消是尽力而为的收场：代次退出时任务运行时可能已经先退役，`stop` 失败只说明"没有可确认的
+/// 终止"，不改写台账结论、也不阻断 drain。回调里只放团队与成员名，不放会话或提交标识。
+pub(crate) fn stop_registered_task(
+    task_runtime: &dyn TaskRuntimePort,
+    team_name: &str,
+    member_name: &str,
+    task_id: Option<&TaskId>,
+    origin: CancelOrigin,
+) {
+    let Some(task_id) = task_id else {
+        return;
+    };
+    if let Err(error) = task_runtime.stop(task_id, origin) {
+        tracing::warn!(
+            team_name,
+            member_name,
+            code = crate::error::task_error(error).code(),
+            "the task of an abandoned member round could not be stopped"
+        );
+    }
 }
 
 /// 记一条"轮次被成员终止取消"的诊断：只带团队与成员名，不带会话标识与提交标识。
