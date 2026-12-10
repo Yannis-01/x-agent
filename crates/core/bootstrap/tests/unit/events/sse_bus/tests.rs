@@ -18,6 +18,90 @@ fn query(workspace: &str) -> String {
 }
 
 #[tokio::test]
+async fn default_http_stream_keeps_legacy_frames_and_process_events_out_of_workspace() {
+    let mut state = ServerState::default();
+    let _runtime = support::mount(&mut state).await;
+    let scopes = state.event_scopes.clone().unwrap();
+    let origin = workspace("legacy");
+    let binding = scopes.0.bind_session("legacy-session", &origin, 1).unwrap();
+    let (_host, app) = support::router(state).await;
+    let mut instance = support::open(
+        &app,
+        &format!("/api/v2/event?{}", query(&origin)),
+        None,
+        None,
+    )
+    .await;
+    let mut global = support::open(&app, "/api/v2/global/event", None, None).await;
+    let (cursor, connected) = support::next_event(&mut instance, "server.connected").await;
+    assert!(cursor.is_none());
+    assert_eq!(connected.as_object().unwrap().len(), 1);
+    assert!(connected["epoch"].is_string());
+    support::next_event(&mut global, "server.connected").await;
+    scopes
+        .0
+        .process()
+        .publish(
+            "legacy-process".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            "server.reloaded".into(),
+            serde_json::json!({}),
+        )
+        .await
+        .unwrap();
+    let (cursor, process) = support::next_event(&mut global, "server.reloaded").await;
+    assert!(cursor.is_none());
+    assert!(process["directory"].is_null());
+    assert!(process.get("workspace").is_none());
+    binding
+        .publish(
+            "legacy-data".into(),
+            time::OffsetDateTime::now_utc().unix_timestamp_nanos() as i64,
+            "message.part.delta".into(),
+            serde_json::json!({"text": "hello"}),
+        )
+        .await
+        .unwrap();
+    let frame = tokio::time::timeout(std::time::Duration::from_secs(5), instance.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let text = std::str::from_utf8(&frame).unwrap();
+    assert!(text.contains("event: message.part.delta\n"), "{text}");
+    assert!(!text.lines().any(|line| line.starts_with("id:")), "{text}");
+    let (_, wrapped) = support::next_event(&mut global, "message.part.delta").await;
+    assert!(wrapped["directory"].is_string());
+    assert!(wrapped.get("workspace").is_none());
+}
+
+#[tokio::test]
+async fn request_headers_do_not_switch_the_server_output_format() {
+    let mut state = ServerState::default();
+    let _runtime = support::mount(&mut state).await;
+    let (_host, app) = support::router(state).await;
+    for protocol in ["journal-v1", "unknown"] {
+        let response = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/v2/event?{}", query(&workspace("protocol"))))
+                    .header("x-codeagent-sse-protocol", protocol)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let (cursor, connected) = support::next_event(&mut body, "server.connected").await;
+        assert!(cursor.is_none());
+        assert_eq!(connected.as_object().unwrap().len(), 1);
+        assert!(connected["epoch"].is_string());
+    }
+}
+
+#[tokio::test]
 async fn device_read_cannot_open_global_stream_and_revocation_closes_workspace_stream() {
     use crate::device_credentials::{TokenScope, create_credentials};
     use futures_util::StreamExt;
@@ -131,7 +215,7 @@ async fn endpoints_reject_ambiguous_routing_and_missing_workspace() {
 }
 
 #[tokio::test]
-async fn instance_and_global_views_replay_identical_events_with_distinct_cursors() {
+async fn explicit_replay_keeps_the_fixed_server_format_and_validates_cursor_views() {
     let mut state = ServerState::default();
     let _runtime = support::mount(&mut state).await;
     let bus = state.sse_event_bus().unwrap();
@@ -170,11 +254,12 @@ async fn instance_and_global_views_replay_identical_events_with_distinct_cursors
     support::next_event(&mut global, "server.connected").await;
     let (instance_position, first) = support::next_event(&mut instance, "message.part.delta").await;
     let (global_position, wrapped) = support::next_event(&mut global, "message.part.delta").await;
-    assert_eq!(wrapped["workspace"], key);
-    assert!(wrapped.get("directory").is_none());
+    assert_eq!(wrapped["directory"], key);
+    assert!(wrapped.get("workspace").is_none());
     assert_eq!(wrapped["payload"], first);
-    assert_ne!(instance_position, global_position);
-    assert_ne!(first["id"].as_str(), instance_position.as_deref());
+    assert!(instance_position.is_none());
+    assert!(global_position.is_none());
+    assert!(first["id"].is_string());
     assert_eq!(first["properties"]["sessionID"], "native-session");
     for version in ["v1", "v2"] {
         let alias = form_urlencoded::Serializer::new(String::new())
@@ -188,7 +273,8 @@ async fn instance_and_global_views_replay_identical_events_with_distinct_cursors
         )
         .await;
         let (_, connected) = support::next_event(&mut alias_stream, "server.connected").await;
-        assert_eq!(connected["workspace"], key);
+        assert_eq!(connected.as_object().unwrap().len(), 1);
+        assert!(connected["epoch"].is_string());
         let (alias_position, alias_event) =
             support::next_event(&mut alias_stream, "message.part.delta").await;
         assert_eq!(alias_event, first);
@@ -196,8 +282,11 @@ async fn instance_and_global_views_replay_identical_events_with_distinct_cursors
     }
     let (_, last) = support::next_event(&mut instance, "message.part.delta").await;
     assert_eq!(last["properties"]["text"], "3");
-    let (_, checkpoint) = support::next_event(&mut instance, "server.checkpoint").await;
-    assert_eq!(checkpoint["replayComplete"], true);
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(50), instance.next())
+            .await
+            .is_err()
+    );
     let response = app
         .clone()
         .oneshot(

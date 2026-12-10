@@ -596,6 +596,10 @@ fn reasoning_and_tool_stream() -> Vec<Chunk> {
     let call = tool_block("a", "first");
     vec![
         start(1),
+        Chunk::BlockStart {
+            block_index: 0,
+            r#type: model_access_contracts::inference::ContentBlockType::Reasoning,
+        },
         Chunk::ReasoningDelta {
             block_index: 0,
             delta: ReasoningDelta::Thinking {
@@ -613,6 +617,13 @@ fn reasoning_and_tool_stream() -> Vec<Chunk> {
         Chunk::BlockCompleted {
             block_index: 0,
             block: thinking.clone(),
+        },
+        Chunk::BlockStart {
+            block_index: 1,
+            r#type: model_access_contracts::inference::ContentBlockType::ToolUse {
+                id: Some("a".into()),
+                name: Some("save_artifact".into()),
+            },
         },
         Chunk::ToolCallDelta {
             block_index: 1,
@@ -678,7 +689,7 @@ async fn reasoning_and_tool_blocks_publish_their_own_events() {
     assert_eq!(call_ids, ["a", "a"], "每个工具内容块都带模型给出的调用标识");
 }
 
-/// 适配器不发响应开始标记的流：两个正文块的增量直接到达，没有 `BlockStart`。
+/// 适配器不发开始标记的流：两个正文块的增量直接到达。
 fn stream_without_block_start() -> Vec<Chunk> {
     let first = ContentBlock::Text {
         text: "甲".into(),

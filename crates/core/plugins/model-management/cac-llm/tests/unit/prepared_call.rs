@@ -1,8 +1,8 @@
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
-    AdapterCall, BlockHeader, CallPurpose, CancellationToken, Chunk, ChunkStream,
-    INVALID_PREPARED_CALL, ModelCapabilities, ModelInfo, ModelRef, ModelReply, ModelUsage,
-    PreparedCall, RetryHint, StopReason,
+    AdapterCall, BlockHeader, CallPurpose, CancellationToken, Chunk, ChunkStream, ContentBlock,
+    ContentBlockType, INVALID_PREPARED_CALL, ModelCapabilities, ModelInfo, ModelRef, ModelReply,
+    ModelUsage, PreparedCall, RetryHint, StopReason, ToolCallDelta,
 };
 use std::{
     num::NonZeroU32,
@@ -71,7 +71,7 @@ async fn concurrent_dispatch_attempts_share_one_use() {
     assert!(
         results
             .iter()
-            .any(|chunks| matches!(chunks.as_slice(), [Chunk::Finish(Ok(_))]))
+            .any(|chunks| matches!(chunks.as_slice(), [Chunk::Start(_), Chunk::Finish(Ok(_))]))
     );
     assert!(results.iter().any(|chunks| matches!(
         chunks.as_slice(),
@@ -123,7 +123,38 @@ async fn missing_terminal_chunk_is_truncated() {
 async fn the_first_terminal_chunk_ends_the_stream() {
     let prepared = prepared(|_| Box::pin(stream::iter([success(), success()])));
     let chunks = prepared.stream(input()).collect::<Vec<_>>().await;
-    assert!(matches!(chunks.as_slice(), [Chunk::Finish(Ok(_))]));
+    assert!(matches!(
+        chunks.as_slice(),
+        [Chunk::Start(_), Chunk::Finish(Ok(_))]
+    ));
+}
+
+#[tokio::test]
+async fn terminal_only_tool_reply_publishes_the_block_before_finish() {
+    let call = prepared(|_| {
+        Box::pin(stream::iter([Chunk::Finish(Ok(ModelReply {
+            message_id: None,
+            content: vec![ContentBlock::ToolUse {
+                id: "call_a".into(),
+                name: "Read".into(),
+                input: serde_json::json!({}),
+                caller: None,
+                cache_control: None,
+            }],
+            usage: ModelUsage::default(),
+            finish: StopReason::ToolUse,
+        }))]))
+    });
+    let chunks = call.stream(input()).collect::<Vec<_>>().await;
+    assert!(matches!(
+        chunks.as_slice(),
+        [
+            Chunk::Start(header),
+            Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::ToolUse { .. } },
+            Chunk::BlockCompleted { block_index: 0, block: ContentBlock::ToolUse { .. } },
+            Chunk::Finish(Ok(reply)),
+        ] if reply.message_id == header.message_id && reply.content.len() == 1,
+    ));
 }
 
 #[tokio::test]
@@ -140,6 +171,7 @@ async fn first_content_has_a_header_and_success_reuses_its_message_id() {
     let chunks = call.stream(input()).collect::<Vec<_>>().await;
     let [
         Chunk::Start(header),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Text },
         Chunk::TextDelta { block_index: 0, .. },
         Chunk::Finish(Ok(reply)),
     ] = chunks.as_slice()
@@ -148,6 +180,51 @@ async fn first_content_has_a_header_and_success_reuses_its_message_id() {
     };
     assert!(uuid::Uuid::parse_str(header.message_id.as_deref().unwrap()).is_ok());
     assert_eq!(reply.message_id, header.message_id);
+}
+
+#[tokio::test]
+async fn block_starts_cover_interleaved_deltas_and_completed_only_tools() {
+    let call = prepared(|_| {
+        let delta = |block_index, id: Option<&str>| Chunk::ToolCallDelta {
+            block_index,
+            delta: ToolCallDelta {
+                id: id.map(str::to_owned),
+                name: id.map(|_| "Read".to_owned()),
+                partial_json: String::new(),
+            },
+        };
+        Box::pin(stream::iter([
+            delta(2, Some("call_a")),
+            delta(3, Some("call_b")),
+            delta(2, None),
+            Chunk::BlockCompleted {
+                block_index: 4,
+                block: ContentBlock::ToolUse {
+                    id: "call_c".into(),
+                    name: "Read".into(),
+                    input: serde_json::json!({}),
+                    caller: None,
+                    cache_control: None,
+                },
+            },
+            success(),
+        ]))
+    });
+    let chunks = call.stream(input()).collect::<Vec<_>>().await;
+    assert!(matches!(
+        chunks.as_slice(),
+        [
+            Chunk::Start(_),
+            Chunk::BlockStart { block_index: 2, r#type: ContentBlockType::ToolUse { id: Some(a), .. } },
+            Chunk::ToolCallDelta { block_index: 2, .. },
+            Chunk::BlockStart { block_index: 3, r#type: ContentBlockType::ToolUse { id: Some(b), .. } },
+            Chunk::ToolCallDelta { block_index: 3, .. },
+            Chunk::ToolCallDelta { block_index: 2, .. },
+            Chunk::BlockStart { block_index: 4, r#type: ContentBlockType::ToolUse { id: Some(c), .. } },
+            Chunk::BlockCompleted { block_index: 4, .. },
+            Chunk::Finish(Ok(_)),
+        ] if a == "call_a" && b == "call_b" && c == "call_c",
+    ));
 }
 
 #[tokio::test]
@@ -185,16 +262,30 @@ async fn visible_attempts_with_the_same_upstream_id_keep_distinct_local_ids() {
                 logical_model_name: None,
             })
         };
-        Box::pin(stream::iter([header(1), header(2), success()]))
+        let text = || Chunk::TextDelta {
+            block_index: 0,
+            text: "hello".into(),
+        };
+        Box::pin(stream::iter([
+            header(1),
+            text(),
+            header(2),
+            text(),
+            success(),
+        ]))
     });
     let chunks = call.stream(input()).collect::<Vec<_>>().await;
     let [
         Chunk::Start(first),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Text },
+        Chunk::TextDelta { block_index: 0, .. },
         Chunk::Start(second),
+        Chunk::BlockStart { block_index: 0, r#type: ContentBlockType::Text },
+        Chunk::TextDelta { block_index: 0, .. },
         Chunk::Finish(Ok(reply)),
     ] = chunks.as_slice()
     else {
-        panic!("expected two visible attempt headers and a successful finish")
+        panic!("expected each attempt to open its own text block")
     };
     assert_eq!(first.model_request_id, second.model_request_id);
     assert!(first.message_id.is_some());

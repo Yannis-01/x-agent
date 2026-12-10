@@ -2,9 +2,11 @@
 use core_contracts::{ErrorCategory, ModelFailure, ModelFailureDetail};
 use futures_util::{StreamExt, stream};
 use model_access_contracts::inference::{
-    AdapterCall, BlockHeader, CallFailure, Chunk, ChunkStream, INVALID_PREPARED_CALL, ModelInfo,
-    PreparedCall, PreparedCallBackend, PreparedCompletion, RetryHint,
+    AdapterCall, BlockHeader, CallFailure, Chunk, ChunkStream, ContentBlock, ContentBlockType,
+    INVALID_PREPARED_CALL, ModelInfo, PreparedCall, PreparedCallBackend, PreparedCompletion,
+    RetryHint,
 };
+use std::collections::HashSet;
 use std::sync::Mutex;
 use uuid::Uuid;
 
@@ -37,44 +39,114 @@ pub(super) fn prepare_dispatch(
     )
 }
 
-/// 在适配器重试后给每个可见尝试分配回复 ID，让对应的流头和成功终态使用同一个 ID。
+/// 为每次可见尝试分配回复 ID，并在每个内容块首次交付时发出开始分片。
 fn identify_replies(mut source: ChunkStream, mut fallback: BlockHeader) -> ChunkStream {
     Box::pin(async_stream::stream! {
         let mut current: Option<(u32, String)> = None;
+        let mut started_blocks = HashSet::new();
         while let Some(chunk) = source.next().await {
             match chunk {
                 Chunk::Start(mut header) => {
-                    if !matches!(&current, Some((attempt, _)) if *attempt == header.attempt_id) {
-                        current = Some((header.attempt_id, Uuid::new_v4().to_string()));
+                    if matches!(&current, Some((attempt, _)) if *attempt == header.attempt_id) {
+                        continue;
                     }
-                    header.message_id = current.as_ref().map(|(_, id)| id.clone());
+                    let id = Uuid::new_v4().to_string();
+                    header.message_id = Some(id.clone());
+                    current = Some((header.attempt_id, id));
+                    started_blocks.clear();
                     yield Chunk::Start(header);
                 }
                 Chunk::Finish(mut result) => {
                     if let Ok(reply) = &mut result {
-                        reply.message_id = Some(
-                            current.take().map_or_else(|| Uuid::new_v4().to_string(), |(_, id)| id),
-                        );
+                        let id = match current.take() {
+                            Some((_, id)) => id,
+                            None => {
+                                let id = Uuid::new_v4().to_string();
+                                fallback.message_id = Some(id.clone());
+                                yield Chunk::Start(fallback);
+                                id
+                            }
+                        };
+                        reply.message_id = Some(id);
+                        if started_blocks.is_empty() {
+                            for (index, block) in reply.content.iter().enumerate() {
+                                let block_index = index as u32;
+                                yield Chunk::BlockStart {
+                                    block_index,
+                                    r#type: completed_block_type(block),
+                                };
+                                yield Chunk::BlockCompleted { block_index, block: block.clone() };
+                            }
+                        }
                     }
                     yield Chunk::Finish(result);
                     return;
                 }
                 chunk => {
-                    if current.is_none() && matches!(
-                        chunk,
-                        Chunk::TextDelta { .. } | Chunk::ReasoningDelta { .. }
-                            | Chunk::ToolCallDelta { .. } | Chunk::BlockCompleted { .. }
-                    ) {
+                    let block_index = match &chunk {
+                        Chunk::BlockStart { block_index, .. }
+                        | Chunk::TextDelta { block_index, .. }
+                        | Chunk::ReasoningDelta { block_index, .. }
+                        | Chunk::ToolCallDelta { block_index, .. }
+                        | Chunk::BlockCompleted { block_index, .. } => Some(*block_index),
+                        Chunk::Usage(_) => None,
+                        _ => {
+                            yield chunk;
+                            continue;
+                        }
+                    };
+                    if current.is_none() {
                         let id = Uuid::new_v4().to_string();
                         fallback.message_id = Some(id.clone());
                         current = Some((fallback.attempt_id, id));
                         yield Chunk::Start(fallback.clone());
+                    }
+                    if let Some(block_index) = block_index {
+                        let first = started_blocks.insert(block_index);
+                        if matches!(chunk, Chunk::BlockStart { .. }) {
+                            if !first {
+                                continue;
+                            }
+                        } else if first {
+                            yield Chunk::BlockStart {
+                                block_index,
+                                r#type: initial_block_type(&chunk),
+                            };
+                        }
                     }
                     yield chunk;
                 }
             }
         }
     })
+}
+
+fn initial_block_type(chunk: &Chunk) -> ContentBlockType {
+    match chunk {
+        Chunk::TextDelta { .. } => ContentBlockType::Text,
+        Chunk::ReasoningDelta { .. } => ContentBlockType::Reasoning,
+        Chunk::ToolCallDelta { delta, .. } => ContentBlockType::ToolUse {
+            id: delta.id.clone(),
+            name: delta.name.clone(),
+        },
+        Chunk::BlockCompleted { block, .. } => completed_block_type(block),
+        _ => unreachable!("only content chunks start blocks"),
+    }
+}
+
+fn completed_block_type(block: &ContentBlock) -> ContentBlockType {
+    match block {
+        ContentBlock::Text { .. } => ContentBlockType::Text,
+        ContentBlock::Thinking { .. } => ContentBlockType::Reasoning,
+        ContentBlock::RedactedThinking { .. } => ContentBlockType::RedactedThinking,
+        ContentBlock::ToolUse { id, name, .. } => ContentBlockType::ToolUse {
+            id: Some(id.clone()),
+            name: Some(name.clone()),
+        },
+        ContentBlock::Image { .. } => ContentBlockType::Image,
+        ContentBlock::ToolResult { .. } => ContentBlockType::ToolResult,
+        _ => ContentBlockType::Extension,
+    }
 }
 
 struct SingleDispatch(Mutex<Option<Dispatch>>);

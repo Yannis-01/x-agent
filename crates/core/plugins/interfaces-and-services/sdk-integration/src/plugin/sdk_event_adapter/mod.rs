@@ -1,5 +1,6 @@
-//! Cordis 纯转换组件。接收方传入事件总线的 ServerEvent，发送方消费公开 DTO。
+//! SDK 类型转换与公开事件适配入口；SSE 兼容发送头独立消费规范事件外层。
 mod conversions;
+pub(super) mod output;
 
 use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
 use core_contracts::sse_event::ServerEvent;
@@ -11,6 +12,8 @@ use serde_json::json;
 use std::{collections::HashSet, io, sync::Arc};
 
 pub struct SdkEventAdapterPlugin;
+
+pub use super::public_events::PublicEventAdaptersPlugin as PublicEventAdapterPlugin;
 
 pub struct Converter {
     public_types: HashSet<String>,

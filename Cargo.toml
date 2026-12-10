@@ -108,25 +108,26 @@ members = [
 [workspace.dependencies]
 hook-management-contracts = { path = "crates/core/contracts/hook-management-contracts" }
 # Agent core and common capability contracts live in their own repository and follow its default branch.
-core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
+core-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+# 同步固定 Server SSE 信封契约，避免 SDK 仍按 workspace 解码全局事件。
+core-wire = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+core-proto = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+context-management-external-contracts = { package = "context-management-contracts", git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
 context-management-contracts = { path = "crates/core/contracts/context-management-contracts" }
 permission-contracts = { path = "crates/core/contracts/permission-contracts" }
-agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-task-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
-sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "597f9b46b312af40c1ded20245ba0d468899613d" }
+agent-runtime-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+tool-execution-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+model-access-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+configuration-and-feature-flags-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+identity-and-credentials-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+authorization-and-approval-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+background-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+task-jobs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+observability-service-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+storage-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+fs-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+plugin-framework-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
+sdk-integration-contracts = { git = "https://gitcode.com/rit-cac/CodeAgentContracts.git", rev = "656aa3ba794e5eaeb626848db0282ab629cfdf82" }
 model-selection-contracts = { path = "crates/core/contracts/model-selection-contracts" }
 skill-command-contracts = { path = "crates/core/contracts/skill-command-contracts" }
 subagent-management-contracts = { path = "crates/core/contracts/subagent-management-contracts" }
