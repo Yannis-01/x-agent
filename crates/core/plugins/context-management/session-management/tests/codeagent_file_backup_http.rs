@@ -225,6 +225,7 @@ async fn mount(with_http: bool) -> Mounted {
                 FileBackupPlugin,
                 FileBackupConfig {
                     db_path: Some(dir.path().join("history.db")),
+                    backup_root: None,
                 },
             )
             .unwrap(),

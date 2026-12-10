@@ -540,6 +540,9 @@ pub(super) async fn mount_context(
             FileBackupPlugin,
             FileBackupConfig {
                 db_path: Some(data_dir.join("file_history.db")),
+                // 备份存的是编辑前文件内容：跟数据库一起放在数据目录，避免落系统临时目录被清理，
+                // 也避免同一台机器上多个数据目录共用同名会话的备份目录。
+                backup_root: Some(data_dir.join("file_backups")),
             },
         )
         .await?;
