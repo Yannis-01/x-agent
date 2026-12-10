@@ -1090,7 +1090,7 @@ impl PinnedRoute {
                     }
                     context.emit_token(&text);
                 }
-                Some(ModelChunk::BlockStart(header)) => {
+                Some(ModelChunk::Start(header)) => {
                     log.response_model(header.model_id.as_deref())
                 }
                 Some(ModelChunk::BlockCompleted { .. }) => {}

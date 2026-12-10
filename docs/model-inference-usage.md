@@ -62,7 +62,7 @@ async fn stream_model(
 
 每个 `PreparedCall` 只有一次分发资格。`complete` 内部消费同一条流直到收到 `Finish`。两个入口共用同一次分发资格。上下文模块通过 `model_context_window` 读取实际模型、总窗口和已声明的输入、输出上限。
 
-流式调用从 `BlockStart` 的 `BlockHeader.message_id` 读取当前模型回复的 ID，并按 `block_index` 归集 `TextDelta` 和 `BlockCompleted`。`BlockCompleted` 只携带块索引和完成的内容。成功的 `Finish` 返回同一个 `ModelReply.message_id`，非流式 `complete` 直接返回本次调用的这个 `ModelReply`。新试次若对调用方可见，会用新流头切换回复 ID。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
+流式调用从 `Start` 的 `BlockHeader.message_id` 读取当前模型回复的 ID，并按 `block_index` 关联带 `type` 的 `BlockStart`、增量和 `BlockCompleted`。每个内容块开始一次。工具块即使只有完整块，也会在完成之前收到开始分片。`BlockCompleted` 只携带块索引和完成的内容。成功的 `Finish` 返回同一个 `ModelReply.message_id`，非流式 `complete` 直接返回本次调用的这个 `ModelReply`。新试次若对调用方可见，会用新流头切换回复 ID。调用结算读取 `Finish` 中的最终用量，失败终态也可能携带已知用量。
 
 ### 参数与返回值
 

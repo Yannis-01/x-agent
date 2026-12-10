@@ -99,7 +99,7 @@ async fn preserves_first_seen_block_order_in_deltas_and_reply() {
     ]);
     assert!(matches!(
         output.next().await.unwrap().unwrap(),
-        Chunk::BlockStart(_)
+        Chunk::Start(_)
     ));
     assert!(matches!(
         output.next().await.unwrap().unwrap(),
@@ -181,7 +181,7 @@ async fn keeps_provider_tool_order_when_fragments_arrive_out_of_order() {
     let mut output = reply_stream(data);
     assert!(matches!(
         output.next().await.unwrap().unwrap(),
-        Chunk::BlockStart(_)
+        Chunk::Start(_)
     ));
     assert!(matches!(
         output.next().await.unwrap().unwrap(),

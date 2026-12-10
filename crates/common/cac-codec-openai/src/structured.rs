@@ -213,7 +213,7 @@ pub(super) fn decode(
             None => Err(missing_body()),
         };
         if let Ok(reply) = &result {
-            yield Ok(Chunk::BlockStart(header));
+            yield Ok(Chunk::Start(header));
             for (index, block) in reply.content.iter().enumerate() {
                 yield Ok(Chunk::BlockCompleted { block_index: index as u32, block: block.clone() });
             }
@@ -323,7 +323,7 @@ fn decode_stream(
                     if let Some(model) = start.model_id {
                         header.resolved_model_id = model;
                     }
-                    yield Ok(Chunk::BlockStart(header.clone()));
+                    yield Ok(Chunk::Start(header.clone()));
                     continue;
                 }
                 Ok(SseEvent::Delta(delta)) => {

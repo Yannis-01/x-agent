@@ -354,7 +354,7 @@ impl Assembly {
         }
         self.header_sent = true;
         self.response_id = header.id.clone();
-        Some(ModelChunk::BlockStart(ModelStreamHeader {
+        Some(ModelChunk::Start(ModelStreamHeader {
             message_id: header.id,
             model_id: header.model,
         }))

@@ -25,7 +25,7 @@ pub(super) fn observe_stream(
         let mut attempt = None;
         while let Some(chunk) = log.wire.scope(source.next()).await {
             match &chunk {
-                Chunk::BlockStart(header) => {
+                Chunk::Start(header) => {
                     if attempt != Some(header.attempt_id) {
                         attempt = Some(header.attempt_id);
                         log.usage = None;

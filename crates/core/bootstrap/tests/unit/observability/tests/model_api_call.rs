@@ -19,7 +19,7 @@ struct ModelFixture;
 impl ModelAdapter for ModelFixture {
     fn stream<'a>(&'a self, _: KernelModelRequest<'a>, _: CallContext) -> ModelChunkStream<'a> {
         Box::pin(stream::iter([
-            ModelChunk::BlockStart(ModelStreamHeader {
+            ModelChunk::Start(ModelStreamHeader {
                 message_id: None,
                 model_id: Some("served-model".into()),
             }),
@@ -138,7 +138,7 @@ async fn model_calls_write_json_lines_only_to_the_model_management_file() {
             core_runtime_services::llm::with_model_call_subagent(
                 cancel.then(|| "child-agent".into()),
                 async {
-                    assert!(matches!(chunks.next().await, Some(Chunk::BlockStart(_))));
+                    assert!(matches!(chunks.next().await, Some(Chunk::Start(_))));
                     if cancel {
                         signal.cancel();
                         drop(chunks);
