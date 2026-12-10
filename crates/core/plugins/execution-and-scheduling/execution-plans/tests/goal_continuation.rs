@@ -1409,6 +1409,66 @@ async fn a_pause_requested_by_the_model_is_undone_when_the_validator_rejects_it(
 }
 
 #[tokio::test]
+async fn a_pause_rejected_by_the_validator_keeps_the_idle_count() {
+    // 暂停验证驳回模型的暂停请求时，目标也从暂停回到进行中。这不是用户恢复目标，不在设计
+    // 7.5.2 节的清零时机里：之前累计的空转轮继续有效。先累计两轮空转，再让模型请求一次暂停并
+    // 被驳回，之后又是一轮空转：连续空转达到上限，目标停下。
+    let evaluator =
+        FakeEvaluator::counting().with_pause_verdict(PauseVerdict::Continue, "还可以自主推进");
+    let harness = Harness::new()
+        .with_goal(sample_goal())
+        .with_evaluator(Arc::new(evaluator.clone()))
+        .with_messages(support::assistant_messages(&["迁移完成了一半"]))
+        .activated()
+        .await;
+    for _ in 0..2 {
+        assert!(matches!(
+            harness.inquire(idle_input()).await,
+            RunContinuation::Continue { .. }
+        ));
+    }
+    assert_eq!(harness.goal().await.unwrap().idle_rounds, 2);
+
+    // 模型请求暂停，验证器驳回：目标回到进行中，连续空转仍然是 2，所以这一轮如果续推就是第三轮。
+    let revision = harness.goal().await.unwrap().revision;
+    harness
+        .service()
+        .mark_model_update(
+            &"s".into(),
+            revision,
+            GoalAction::RequestPause {
+                reason: "需要凭据".into(),
+            },
+        )
+        .await
+        .expect("the model requests a pause");
+    let decided = harness.inquire(idle_input()).await;
+    assert_eq!(
+        decided,
+        RunContinuation::Stop,
+        "a pause rejected by the validator does not start the idle count again"
+    );
+    let goal = harness.goal().await.unwrap();
+    assert_eq!(goal.status, GoalStatus::Paused);
+    // 模型请求的暂停确实被验证过，并且被驳回：目标是从进行中因为连续空转熔断才停下的。
+    assert_eq!(
+        evaluator.pause_calls(),
+        1,
+        "the pause request was validated"
+    );
+    assert_eq!(
+        goal.consecutive_completion_rejections,
+        Some(0),
+        "the goal did not stop because of rejected completions"
+    );
+    assert_eq!(
+        goal.consecutive_evaluation_failures,
+        Some(0),
+        "the goal did not stop because of failed evaluations"
+    );
+}
+
+#[tokio::test]
 async fn a_pause_without_evidence_is_not_allowed_without_calling_the_validator() {
     // 规格 UC-GL-04：“无证据 / 无验证器 / 信号已中止 → 直接判为不允许暂停”，不调用模型。
     let evaluator = FakeEvaluator::counting();
