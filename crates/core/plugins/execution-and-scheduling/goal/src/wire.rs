@@ -114,10 +114,8 @@ const NEGATION_WINDOW: usize = 8;
 /// 英文关键词之前的否定词窗口（字符数）。
 const NEGATION_WINDOW_ENGLISH: usize = 12;
 
-/// 分句的标点。否定词只作用于它所在的那一分句。
-const CLAUSE_SEPARATORS: &[char] = &[
-    '，', '。', '；', '、', '！', '？', '：', ',', '.', ';', '!', '?', ':', '\n',
-];
+/// 弯撇号（U+2019）。输入法常常用它代替直撇号。
+const CURLY_APOSTROPHE: char = '\u{2019}';
 
 /// 从目标文本推断检查点策略。
 ///
@@ -125,14 +123,15 @@ const CLAUSE_SEPARATORS: &[char] = &[
 /// 有一个没有被否定时，返回“在阶段边界暂停”的策略；其余情况返回 `None`。中英文都识别，英文
 /// 不区分大小写。关键词表见设计 7.6.1 节。
 pub fn checkpoint_policy_from_objective(objective: &str) -> Option<GoalCheckpointPolicy> {
-    // 统一转成小写再匹配，因此英文关键词不区分大小写；中文不受影响。位置都在小写后的文本里计算。
-    let text = objective.to_lowercase();
+    // 统一转成小写再匹配，因此英文关键词与否定词都不区分大小写；中文不受影响。位置都在处理后的
+    // 文本里计算。
+    let text = normalise(objective);
     if !STAGE_WORDS.iter().any(|word| text.contains(word)) {
         return None;
     }
     let has_pause_word = PAUSE_WORDS.iter().any(|word| {
         text.match_indices(word)
-            .any(|(start, _)| !is_negated(&text, start))
+            .any(|(start, found)| !is_negated(&text, start, found))
     });
     if !has_pause_word {
         return None;
@@ -143,68 +142,32 @@ pub fn checkpoint_policy_from_objective(objective: &str) -> Option<GoalCheckpoin
     })
 }
 
-/// 从 `start` 开始的“暂停或检查”类关键词是否被否定。
+/// 把目标文本整理成便于匹配的形态：转成小写，并把弯撇号换成直撇号。
 ///
-/// 否定词出现在“暂停或检查”类关键词之前 8 个字符之内（英文关键词是 12 个字符）时，那个关键词
-/// 不算数。距离从否定词的末尾算到关键词的开头。
-///
-/// 一个否定词往往管着连着的几个动作：“不用在每个阶段结束后停下来确认”否定的是“停下来”和
-/// “确认”两件事，而后一个离否定词超过了 8 个字符。所以否定词的作用是这样判定的：它后面第一个
-/// “暂停或检查”类关键词与它在同一分句里、距离在窗口之内时，否定成立，并且覆盖这一分句里后面的
-/// 同类关键词。分句之间的标点截断否定词的作用。
-fn is_negated(text: &str, start: usize) -> bool {
-    // 本关键词所在分句的起点。起点之前开始的否定词属于前面的分句，管不到它。
-    let clause = clause_start(text, start);
-    let before = &text[..start];
-    NEGATION_WORDS.iter().any(|negation| {
-        before
-            .match_indices(negation)
-            .any(|(negation_start, found)| {
-                if negation_start < clause {
-                    return false;
-                }
-                negation_reaches(text, negation_start, negation_start + found.len())
-            })
-    })
+/// 弯撇号与直撇号是一字两形，“don’t”与“don't”的意思相同。替换是一个字符换一个字符，字符
+/// 个数不变，所以按字符计的否定词窗口不受影响。两种撇号的 UTF-8 长度不同，位置因此都在替换
+/// 之后的文本里计算。
+fn normalise(objective: &str) -> String {
+    objective.to_lowercase().replace(CURLY_APOSTROPHE, "'")
 }
 
-/// 从 `negation_start` 开始的否定词是否作用于它后面的“暂停或检查”类关键词。
+/// 从 `start` 开始的“暂停或检查”类关键词 `word` 是否被否定。
 ///
-/// `negation_end` 是否定词的末尾。否定词后面第一个同类关键词与它在同一分句里，并且距离在窗口
-/// 之内时，否定成立。
-fn negation_reaches(text: &str, negation_start: usize, negation_end: usize) -> bool {
-    let Some((anchor_start, anchor_word)) = first_pause_word(text, negation_end) else {
-        return false;
-    };
-    if clause_start(text, anchor_start) > negation_start {
-        return false;
-    }
-    let window = if anchor_word.is_ascii() {
+/// 关键词之前 8 个字符之内（英文关键词是 12 个字符）有否定词结束时，这个关键词不算数。距离从
+/// 否定词的末尾算到关键词的开头。否定词只作用于落在它附近的关键词，不延伸到更远的关键词。
+fn is_negated(text: &str, start: usize, word: &str) -> bool {
+    let window = if word.is_ascii() {
         NEGATION_WINDOW_ENGLISH
     } else {
         NEGATION_WINDOW
     };
-    text[negation_end..anchor_start].chars().count() <= window
-}
-
-/// `from` 之后开始的第一个“暂停或检查”类关键词：它的起点和关键词本身。
-fn first_pause_word(text: &str, from: usize) -> Option<(usize, &str)> {
-    PAUSE_WORDS
-        .iter()
-        .copied()
-        .flat_map(|word| {
-            text.match_indices(word)
-                .map(move |(start, _)| (start, word))
-        })
-        .filter(|(start, _)| *start >= from)
-        .min_by_key(|(start, _)| *start)
-}
-
-/// `start` 所在分句的起点：它之前最后一个分句标点之后的位置。
-fn clause_start(text: &str, start: usize) -> usize {
-    text[..start]
-        .char_indices()
-        .rev()
-        .find(|(_, character)| CLAUSE_SEPARATORS.contains(character))
-        .map_or(0, |(index, character)| index + character.len_utf8())
+    let before = &text[..start];
+    NEGATION_WORDS.iter().any(|negation| {
+        before
+            .match_indices(negation)
+            // 否定词的末尾到关键词开头之间的字符数。
+            .any(|(negation_start, found)| {
+                before[negation_start + found.len()..].chars().count() <= window
+            })
+    })
 }
