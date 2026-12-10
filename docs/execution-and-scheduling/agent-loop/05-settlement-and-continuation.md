@@ -2,7 +2,7 @@
 
 > 本文是 [Agent Loop 设计](../agent-loop-design.md)的一部分，包含原设计文档的第 9、10、11 章。各章内容原样保留，章节编号沿用原设计文档。
 
-> **已被取代的规则。** 第 9 章的“Finalize 不完整时默认禁止续推”和第 10 章的“Continuation Waterfall 在每个 Turn End 后调用，它的返回值决定是否进入下一 Turn”已由 [停止逻辑重设计](10-stop-logic-design.md) 取代：结算不完整的轮次同样允许扩展决定是否重试；模型返回了工具调用且本轮没有出错的轮次直接进入下一轮，出错的轮次和模型没有工具调用的轮次才调用 Continuation Waterfall。续推 waterfall 的调用时机和追加输入见续推策略设计。
+> **已被取代的规则。** 第 9 章的“Finalize 不完整时默认禁止续推”和第 10 章的“Continuation Waterfall 在每个 Turn End 后调用，它的返回值决定是否进入下一 Turn”已由 [停止逻辑重设计](10-stop-logic-design.md) 取代：结算不完整的轮次同样允许扩展决定是否重试；模型返回了工具调用且本轮没有出错的轮次直接进入下一轮，出错的轮次和模型没有工具调用的轮次才调用 Continuation Waterfall。续推 waterfall 的调用时机和追加输入见第 10 章。
 
 ## 9. Finalize 独立结算协议
 

@@ -2,7 +2,7 @@
 
 > 状态：已实现（2026-12-07）。本文是 [Agent Loop 设计](../agent-loop-design.md)的一部分，定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）的停止与中断行为，以及 Runtime 调用 Loop 中断入口的方式。它取代了常规章节里关于停止状态的规则，见 [02-state-and-context.md](02-state-and-context.md)、[05-settlement-and-continuation.md](05-settlement-and-continuation.md)、[08-report-and-invariants.md](08-report-and-invariants.md) 和 [09-acceptance.md](09-acceptance.md) 开头的说明。
 
-2.1、2.2、2.3 和 5.2 里关于续推的规则已由续推策略设计取代。
+2.1、2.2、2.3 和 5.2 里关于续推的规则已由续推策略取代，现行的规则见 [结算与续推](05-settlement-and-continuation.md) 第 10 章。
 
 ## 1. 目标
 

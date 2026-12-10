@@ -24,7 +24,6 @@
 |---|---|---|
 | 停止逻辑重设计 | [Loop 停止逻辑重设计](agent-loop/10-stop-logic-design.md) | 已实现 |
 | 中止重设计 | [Loop 中止重设计](agent-loop/11-abort-design.md) | 已实现（状态事件一节除外） |
-| 续推策略设计 | [续推策略设计：停止前询问扩展](../superpowers/specs/2026-12-09-continuation-strategy-design.md) | 已实现 |
 
 ## 6.4 Tool Execution
 
