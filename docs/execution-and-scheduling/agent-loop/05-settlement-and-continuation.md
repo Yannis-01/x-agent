@@ -175,7 +175,7 @@ Waterfall 的串行修改规则如下：
 1. 模块 A 的修改在模块 A 返回后对模块 B 可见。
 2. 模块返回 `is_continue = true` 后立即短路，后续模块不会看到本次调用机会。
 3. 模块返回错误时，已经提交到 `LoopContext` 的修改保留，这次询问按扩展不要求继续处理。
-4. Waterfall 不负责决定生命周期状态，也不绕过 Abort、硬停止、Finalize 完整性和运行限制检查。
+4. Waterfall 不负责决定生命周期状态，也不绕过 Abort、硬停止和运行限制检查。
 
 ### 10.2 Turn End 后的续推判定
 
@@ -188,7 +188,7 @@ Turn End
     ├── 是 → Continuation Waterfall → ContinuationResult
     └── 否 → 不调用 Continuation Waterfall，`is_continue` 视为真
     ↓
-检查 Abort、硬停止和运行限制
+检查 Abort 和硬停止
     ↓
 检查 max_turns、max_tokens、max_continuations 等限制
     ↓
@@ -252,4 +252,4 @@ async fn run_turn(&self, ctx: &mut LoopContext) -> TurnReport {
 }
 ~~~
 
-如果 Model Request 因上下文超限失败，Tool Execution 不执行，但 Finalize 仍然执行。本轮出错或模型没有工具调用时，Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly；要求继续并附带追加输入时，追加输入作为一条用户消息进入下一轮的请求。
+如果 Model Request 因上下文超限失败，Tool Execution 不执行，但 Finalize 仍然执行。本轮出错或模型没有工具调用时（本轮出错且用量未知时不询问扩展，直接以失败结束），Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly；要求继续并附带追加输入时，追加输入作为一条用户消息进入下一轮的请求。

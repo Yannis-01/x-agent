@@ -168,7 +168,7 @@ enum LoopErrorReason {
 | `error_type` | 表示错误的处理类别。`PhaseFailed` 表示阶段业务失败，`Cancelled` 表示协作取消，`LimitReached` 表示运行限制触发，`FinalizeIncomplete` 表示结算未完成，`CleanupFailed` 表示清理监听器失败。 |
 | `reason` | 表示更具体的原因，用于策略判断和统计。它与 `error_type` 分开，避免从错误文本推断业务原因。 |
 | `message` | 保存面向日志和诊断的补充文本。它不能作为流程分支判断依据。 |
-| `retryable` | 表示错误是否允许外部续推模块提出恢复请求。最终能否续推仍由停止状态、Finalize 完整性和运行限制共同决定。 |
+| `retryable` | 表示错误是否允许外部续推模块提出恢复请求。最终能否续推仍由停止状态和运行限制共同决定。 |
 
 `ErrorPhase` 标记错误的发生位置。`ErrorPhase::Continuation` 覆盖 Waterfall 执行错误，`ErrorPhase::LoopEnd` 覆盖运行级收尾错误。`LoopErrorReason` 是稳定的结构化原因枚举，新增原因需要同步更新对应的错误分类和验收场景。
 

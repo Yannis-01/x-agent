@@ -267,7 +267,7 @@ enum PhaseGate {
 | `token_and_continuation_limits_retain_work_already_submitted` | 续推次数为 0 的场景改为“出错后扩展要求重试，但续推次数已用完” |
 | `context_limit_can_recover_with_known_usage` | 不变。出错后扩展要求重试，结果仍为“完成” |
 | `unknown_usage_stops_after_finalize` | 结果从“失败”改为“已停止”，原因为“用量未知” |
-| `handler_after_and_finalize_errors_are_retained_in_order` | 结算钩子失败后调用续推 waterfall，链尾默认返回“不继续”，结果仍为“失败” |
+| `handler_after_and_finalize_errors_are_retained_in_order` | 结算钩子失败后，本轮同时有模型请求的错误和用量未知，所以不调用续推 waterfall，结果为“失败” |
 | `continuation_waterfall_error_fails_the_run_after_finalize` | 现在的前提是没有出错的轮次也会调用续推 waterfall。改为“模型请求先出错，续推 waterfall 再出错”，结果仍为“失败” |
 | `abort_finalizes_the_turn_and_seals_the_handle` | 不变 |
 | `accepted_abort_blocks_continuation_that_is_already_pending` | 改为在阶段 waterfall 中挂起，中断被受理后不进入下一轮 |
