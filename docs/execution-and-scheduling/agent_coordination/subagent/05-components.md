@@ -241,7 +241,7 @@ pub enum SubagentForm {
     Sync,
     /// 后台子代理：独立任务，可跨回合，经 `TaskRuntimePort` 登记任务
     Background,
-    /// 继承型 fork：继承父上下文，强制后台，临时工作区，经 `TaskRuntimePort` 登记任务
+    /// 继承型 fork：继承父上下文，强制后台，默认不隔离，经 `TaskRuntimePort` 登记任务
     InheritFork,
 }
 
@@ -349,9 +349,9 @@ pub struct InheritedResult {
     pub agent_id: AgentId,
     /// 关联的任务编号（`TaskRuntimePort::register` 分配）
     pub task_id: TaskId,
-    /// 临时工作区路径（有变更时保留，无变更时清理）
+    /// 隔离工作区路径（仅派发显式请求隔离时有值；有变更时保留，无变更时清理）
     pub workspace_path: Option<PathBuf>,
-    /// 临时工作区分支信息
+    /// 隔离工作区分支信息（与 `workspace_path` 同时有值）
     pub workspace_branch: Option<String>,
 }
 

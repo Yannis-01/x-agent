@@ -79,8 +79,9 @@
 //!
 //! # 本层没有落点的能力
 //!
-//! - **隔离工作区**：设计里 fork 只有显式请求隔离时才建临时工作区。本任务不做工作区步骤，
-//!   因此结果里的 `workspace_path` 与 `workspace_branch` 恒为 `None`，不得据此认为隔离已经生效；
+//! - **隔离工作区**：fork 默认不隔离，子代理沿用父会话的工作目录；只有派发显式请求隔离时才建
+//!   临时工作区。本任务不做工作区步骤，因此结果里的 `workspace_path` 与 `workspace_branch` 恒为
+//!   `None`，不得据此认为隔离已经生效；
 //!   TODO(worktree-isolation): 真实的隔离工作副本随 `session-worktree` 的实现接进来，见设计 N1。
 //! - **轮次上限**：与后台形态一样，[`DispatchPlan::max_turns`] 没有可施加的位置；
 //! - **普通会话创建**：本形态不调 `create_session`，子会话完全由分叉产生。
@@ -308,8 +309,8 @@ impl SubagentExecution for InheritedExecution {
             Ok(DispatchResult::Inherited(InheritedResult {
                 agent_id: plan.agent_id.clone(),
                 task_id: handle.task_id,
-                // TODO(worktree-isolation): 隔离工作副本随 `session-worktree` 的实现接进来（设计 N1）；
-                // 在此之前不建临时 worktree，也不假装建过。
+                // TODO(worktree-isolation): 默认不隔离；显式请求隔离时的隔离工作副本随
+                // `session-worktree` 的实现接进来（设计 N1）。在此之前两者都是 `None`，也不假装建过。
                 workspace_path: None,
                 workspace_branch: None,
             }))
