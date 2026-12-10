@@ -14,7 +14,7 @@ use http_body_util::Full;
 use model_access_contracts::inference::ThinkingConfig;
 use model_inference_support::{
     WireModelControls,
-    sse::{checked_body, read_bytes},
+    sse::{checked_json_body, read_bytes},
 };
 use model_providers_contracts::model_defaults::{
     ModelDefaults, RequestOverrides, SettingsModelGateway,
@@ -466,7 +466,7 @@ impl HttpsModelGateway {
                 .request(self.list_request()?)
                 .await
                 .map_err(|_| ErrorCategory::Unavailable)?;
-            read_bytes(checked_body(response, transport::JSON)?).await
+            read_bytes(checked_json_body(response)?).await
         })
         .await
         .map_err(|_| catalog_error(ErrorCategory::Timeout))?

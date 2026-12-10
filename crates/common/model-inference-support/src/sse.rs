@@ -15,7 +15,7 @@ use std::{
 use tokio::time::Instant as TokioInstant;
 
 const STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(480);
-const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_BUFFERED_RESPONSE_BYTES: usize = 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct SseTimers {
@@ -178,10 +178,8 @@ pub async fn read_bytes(body: Limited<Incoming>) -> Result<Bytes, ErrorCategory>
         .map_err(body_error)
 }
 
-pub fn checked_body(
-    response: Response<Incoming>,
-    accept: &str,
-) -> Result<Limited<Incoming>, ErrorCategory> {
+/// Checks HTTP status and requires the SSE media type for streaming responses.
+pub fn checked_body(response: Response<Incoming>, accept: &str) -> Result<Incoming, ErrorCategory> {
     if let Some(category) = status_failure(response.status()) {
         return Err(category);
     }
@@ -199,11 +197,16 @@ pub fn checked_body(
             return Err(ErrorCategory::Validation);
         }
     }
-    let body = response.into_body();
-    if body.size_hint().lower() > MAX_RESPONSE_BYTES as u64 {
+    Ok(response.into_body())
+}
+
+/// Checks HTTP status and bounds the JSON body before it is collected.
+pub fn checked_json_body(response: Response<Incoming>) -> Result<Limited<Incoming>, ErrorCategory> {
+    let body = checked_body(response, "application/json")?;
+    if body.size_hint().lower() > MAX_BUFFERED_RESPONSE_BYTES as u64 {
         return Err(ErrorCategory::ResourceExhausted);
     }
-    Ok(Limited::new(body, MAX_RESPONSE_BYTES))
+    Ok(Limited::new(body, MAX_BUFFERED_RESPONSE_BYTES))
 }
 
 pub fn body_error(error: Box<dyn Error + Send + Sync>) -> ErrorCategory {
