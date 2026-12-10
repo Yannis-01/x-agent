@@ -1,0 +1,611 @@
+//! compact-prepare：轮次开始时在后台预生成摘要，自动压缩触发时经 `pre/compact` 校验链交付，
+//! 压缩完成后失效。
+//!
+//! 预备插件只经 compact 的 `generate_summary` 生成摘要，并在 `pre/compact` 上把通过校验的预备
+//! 摘要直接作为压缩结果交付；压缩边界的提交仍由压缩主流程完成。本插件维护每会话的预备
+//! 作用域、生成代次与失败冷却。
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use agent_runtime_contracts::services::execution_and_scheduling::{
+    LoopStage, LoopStageNotification,
+};
+use configuration_and_feature_flags_contracts::services::SettingsProvider;
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::pending_deps::ToolsContext;
+use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::{Message, MessageId, MessageKind};
+use context_management_contracts::session_management::compact::compact::CompactCompletedArgs;
+use context_management_contracts::session_management::compact::{
+    CompactError, CompactRequest, CompactTrigger, CompactionResult, PreCompactPayload,
+};
+use context_management_contracts::session_management::service::compact::CompactService;
+use cordis_plugin_sdk::PluginRunContext;
+use core_contracts::{CancellationToken, ModelRef, SessionId};
+use core_runtime_services::llm::SessionModelFallback;
+use model_access_contracts::LlmRuntimeService;
+use tokio::sync::Semaphore;
+
+use super::config::PrepareConfig;
+use super::state::{PrepareScope, PrepareStore, ScopeState};
+use super::validate::{
+    MissReason, TokenCounts, ValidateInput, messages_after_compaction, prepared_result,
+    scope_prefix_fingerprint, validate,
+};
+use crate::codeagent::compact::compaction_policy_fingerprint;
+use crate::codeagent::compact_auto::config::{AutoCompactConfig, read_user_settings};
+
+const LOG_TARGET: &str = "codeagent_compact_prepare";
+/// 等待在途生成时的轮询间隔。
+const WAIT_POLL_INTERVAL: Duration = Duration::from_secs(1);
+/// 压缩服务不可用时写入结果的错误码：错误正文不进日志。
+const COMPACT_UNAVAILABLE: &str = "compact_service_unavailable";
+
+/// 预备摘要插件：持有每会话的作用域、生成并发许可与当前 Cordis 代次。
+#[derive(Clone)]
+pub struct CompactPrepare {
+    run: PluginRunContext,
+    /// 用户设置服务：可得时预备档位叠加用户的全局配置，与自动压缩插件同一口径。
+    settings: Option<SettingsProvider>,
+    store: Arc<Mutex<PrepareStore>>,
+    permits: Arc<Semaphore>,
+    next_generation: Arc<Mutex<u64>>,
+}
+
+/// 自动压缩的启用状态与阈值。
+struct AutoCompaction {
+    enabled: bool,
+    threshold: u64,
+}
+
+impl CompactPrepare {
+    /// 以当前 Cordis 代次的运行上下文构造插件；`settings` 为用户设置服务，未发布时为空。
+    pub fn new(run: PluginRunContext, settings: Option<SettingsProvider>) -> Self {
+        Self {
+            run,
+            settings,
+            store: Arc::default(),
+            permits: Arc::new(Semaphore::new(PrepareConfig::from_env().max_concurrent)),
+            next_generation: Arc::default(),
+        }
+    }
+
+    /// `LoopStageEvent` 的轮次开始入口：上下文达到预备档位时在后台预生成摘要。
+    pub async fn on_loop_stage(&self, payload: &LoopStageNotification) {
+        if payload.stage != LoopStage::TurnStart {
+            return;
+        }
+        // 轮次标识为空的通知无法归属到一次轮次，本轮不做任何事。
+        if payload.turn_id.as_ref().is_none_or(|turn| turn.is_empty()) {
+            return;
+        }
+        if let Err(reason) = self.on_turn_start(&payload.session_id).await {
+            tracing::debug!(
+                target: LOG_TARGET,
+                session_id = %payload.session_id,
+                reason,
+                "compact_prepare_turn_start_skipped"
+            );
+        }
+    }
+
+    /// 轮次开始处理器：开关、消息、计量与档位满足时启动后台生成。
+    ///
+    /// 去重与冷却不在这一层判定：它们与作用域登记在同一次加锁里完成（见 [`Self::start_generation`]），
+    /// 否则两个并发到达的轮次开始回调会各启动一次生成。
+    async fn on_turn_start(&self, session_id: &SessionId) -> Result<(), &'static str> {
+        let config = PrepareConfig::from_env();
+        if !config.enabled {
+            return Err("switch_off");
+        }
+        let messages = self
+            .session_messages(session_id)
+            .await
+            .ok_or("messages_unavailable")?;
+        if messages.len() < 2 {
+            return Err("not_enough_messages");
+        }
+        // TODO(compact-prepare): 请求来源资格未实现。轮次开始阶段通知不带请求来源，本插件无法
+        // 区分主线程与子代理的轮次，子代理的轮次同样参与预生成；需要在 agent-runtime 的通知里
+        // 补充来源字段后实现。
+        // TODO(compact-prepare): 前缀 token 数下限（`min_prefix_tokens`）未实现。本仓的 token 计量
+        // 接口只对完整消息列表计量，没有按前缀计量的入口。
+        let auto = self.auto_compact_config(session_id).await?;
+        // 自动压缩未启用（用户设置关闭，或进程级开关关闭）时不预生成：预备摘要只对自动触发的
+        // 压缩交付，这时生成摘要不会被使用。
+        if !auto.enabled {
+            return Err("auto_compact_disabled");
+        }
+        let current_tokens = self.count_tokens(session_id, &messages).await?;
+        let prepare_level = (auto.threshold as f64 * config.ratio) as u64;
+        if current_tokens < prepare_level {
+            return Err("below_prepare_level");
+        }
+        // TODO(compact-prepare): 策略兼容守卫未实现。设计要求已注册 `PreCompact` hook 时跳过预备；
+        // hook 插件没有提供「是否为某事件配置了 hook」的查询能力，接通后在此处补充该检查。
+        self.start_generation(session_id, messages, config).await
+    }
+
+    /// 启动后台生成：先在锁内登记「生成中」的作用域与生成代次，再解析模型并启动任务。
+    ///
+    /// 先登记后解析：两个轮次开始回调并发到达时，后一个在锁内看到同一前缀的「生成中」作用域，
+    /// 不会重复启动生成。解析模型期间作用域若被清理（压缩完成、会话关闭）或被新前缀替换，
+    /// 登记时的代次就不再与当前代次一致，本次回调直接放弃，不把已过期的作用域登记回去。
+    async fn start_generation(
+        &self,
+        session_id: &SessionId,
+        messages: Vec<Message>,
+        config: PrepareConfig,
+    ) -> Result<(), &'static str> {
+        let Some(anchor) = messages.last().map(|message| message.id.clone()) else {
+            return Err("not_enough_messages");
+        };
+        let fingerprint = scope_prefix_fingerprint(&messages);
+        let generation = {
+            let mut counter = self
+                .next_generation
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            *counter = counter.saturating_add(1);
+            *counter
+        };
+        let cancellation = CancellationToken::new();
+        // 去重、冷却、替换与登记在同一次加锁内完成；锁不跨 `.await`。
+        let registered = {
+            let mut store = self.store();
+            if store.in_cooldown(session_id, Instant::now()) {
+                false
+            } else {
+                let start_new = match store.scope(session_id) {
+                    // 同一前缀已有作用域（生成中或已就绪）：不重复预生成。
+                    Some(scope) if scope.prefix_fingerprint == fingerprint => false,
+                    // 前缀变化：取消旧作用域的在途生成，随后以新作用域替换。
+                    Some(scope) => {
+                        scope.cancellation.cancel();
+                        true
+                    }
+                    None => true,
+                };
+                if start_new {
+                    store.insert(
+                        session_id.clone(),
+                        PrepareScope {
+                            state: ScopeState::Generating,
+                            prefix_fingerprint: fingerprint,
+                            policy_fingerprint: compaction_policy_fingerprint(),
+                            // 模型在登记之后解析；解析成功前先以空引用占位。
+                            model: ModelRef {
+                                provider_id: String::new(),
+                                model_id: String::new(),
+                            },
+                            anchor,
+                            anchor_index: messages.len() - 1,
+                            // 预备时消息里的最后一个压缩边界；没有边界时为空。
+                            boundary_id: last_boundary_id(&messages),
+                            created_at: Instant::now(),
+                            generation,
+                            cancellation: cancellation.clone(),
+                        },
+                    );
+                }
+                start_new
+            }
+        };
+        if !registered {
+            return Err("same_prefix_or_in_cooldown");
+        }
+        if let Some(evicted) = self.store().evict_oldest(config.max_scopes) {
+            evicted.cancellation.cancel();
+        }
+        let model = match self.resolve_model(session_id).await {
+            Some(model) => model,
+            None => {
+                // 解析不到模型：只在代次仍一致时移除本次登记的作用域，下一次轮次开始再判定。
+                self.store().remove_if_generation(session_id, generation);
+                return Err("model_unavailable");
+            }
+        };
+        // 解析模型期间作用域被清理或替换时放弃：只有代次一致才写入模型并启动生成。
+        let spawned = {
+            let mut store = self.store();
+            match store.scope_mut(session_id) {
+                Some(scope) if scope.generation == generation => {
+                    scope.model = model.clone();
+                    true
+                }
+                _ => false,
+            }
+        };
+        if !spawned {
+            return Err("scope_replaced_during_model_resolution");
+        }
+        let task = GenerationTask {
+            run: self.run.clone(),
+            store: Arc::clone(&self.store),
+            permits: Arc::clone(&self.permits),
+            session_id: session_id.clone(),
+            generation,
+            cancellation,
+            model,
+            config,
+        };
+        tokio::spawn(async move { task.run().await });
+        Ok(())
+    }
+
+    /// `pre/compact` 拦截处理器：预备摘要通过校验链时返回压缩结果，未命中时返回 `None`。
+    ///
+    /// 未命中时由订阅处把入参原样交给下游（继续事件链），本处理器不给出决策：给出决策即结束
+    /// 事件链，后面的订阅方不会再运行。
+    // TODO(compact-prepare): `PreCompactDecision` 没有字段区分「预备摘要」与普通结果。预备摘要
+    // 命中时事件链在预备插件处结束，排在它后面的订阅方（会中止、改写自定义指令或自己给出
+    // 结果的）不会运行；主流程因此无法在下游要求中止时撤销已选中的预备摘要。依赖契约仓补充
+    // 区分字段后改为「只登记命中、由主流程在链尾决定是否采用」。
+    pub async fn on_pre_compact(&self, payload: &PreCompactPayload) -> Option<CompactionResult> {
+        // 触发来源不是自动，或带有自定义指令：不拦截，原样向下传递。
+        if payload.trigger != CompactTrigger::Auto || payload.custom_instructions.is_some() {
+            return None;
+        }
+        let config = PrepareConfig::from_env();
+        let deadline = Instant::now() + config.timeout;
+        loop {
+            // 收益性校验要先知道作用域是否就绪：未就绪时不必计量，直接等待在途生成。
+            let pending = {
+                let mut store = self.store();
+                self.pending_measurement(&mut store, payload)
+            };
+            let tokens = match pending {
+                // 作用域不存在、未就绪或锚点不在入参消息里：不计量，交给校验链给出未命中原因。
+                None => None,
+                Some((anchor_index, summary_text)) => {
+                    self.token_counts(
+                        &payload.session_id,
+                        &payload.messages,
+                        anchor_index,
+                        &summary_text,
+                    )
+                    .await
+                }
+            };
+            // 计量在锁外进行；回到锁内按当前作用域执行完整校验链。等待在途生成期间锚点与摘要
+            // 可能变化，因此每次重试都重新计量。
+            let decision = {
+                let mut store = self.store();
+                self.validate_locked(&mut store, payload, tokens, &config)
+            };
+            match decision {
+                Ok(result) => return Some(result),
+                Err(MissReason::NotReady) if Instant::now() < deadline => {
+                    tokio::time::sleep(WAIT_POLL_INTERVAL).await;
+                }
+                Err(reason) => {
+                    tracing::debug!(
+                        target: LOG_TARGET,
+                        session_id = %payload.session_id,
+                        reason = ?reason,
+                        "compact_prepare_not_delivered"
+                    );
+                    return None;
+                }
+            }
+        }
+    }
+
+    /// 在锁内执行校验链；命中后删除该会话的作用域（同一个预备摘要只交付一次）。
+    ///
+    /// 已过期的作用域在校验时删除，使同一前缀可以在下一次轮次开始时重新预生成。
+    fn validate_locked(
+        &self,
+        store: &mut PrepareStore,
+        payload: &PreCompactPayload,
+        current_tokens: Option<TokenCounts>,
+        config: &PrepareConfig,
+    ) -> Result<CompactionResult, MissReason> {
+        if store.in_cooldown(&payload.session_id, Instant::now()) {
+            return Err(MissReason::InCooldown);
+        }
+        // 没有作用域时没有在途生成可等待：与「生成中」区分开，不进入等待循环。
+        let scope = store
+            .scope(&payload.session_id)
+            .ok_or(MissReason::NoScope)?;
+        let input = ValidateInput {
+            trigger: payload.trigger,
+            custom_instructions: payload.custom_instructions.clone(),
+            // 提示词指纹由本插件计算：`pre/compact` 的入参不带指纹。
+            policy_fingerprint: compaction_policy_fingerprint(),
+            model: payload.model.clone(),
+            messages: &payload.messages,
+            tokens: current_tokens,
+        };
+        let outcome = validate(scope, &input, Instant::now(), config.ttl);
+        match outcome {
+            Ok(hit) => {
+                // 同一个预备摘要只交付一次：命中后立即删除作用域。
+                store.remove(&payload.session_id);
+                Ok(prepared_result(hit, payload.trigger))
+            }
+            // 已过期的作用域在校验时删除，使同一前缀可以在下一次轮次开始时重新预生成。
+            Err(reason @ MissReason::Expired) => {
+                store.remove(&payload.session_id);
+                Err(reason)
+            }
+            Err(reason) => Err(reason),
+        }
+    }
+
+    /// 在锁内判断是否需要为收益性校验计量。
+    ///
+    /// 只有作用域已就绪时才返回计量所需的锚点位置与摘要正文；作用域不存在、生成中或处于
+    /// 冷却期时返回 `Ok(None)`，由校验链给出未命中原因。
+    fn pending_measurement(
+        &self,
+        store: &mut PrepareStore,
+        payload: &PreCompactPayload,
+    ) -> Option<(usize, String)> {
+        if store.in_cooldown(&payload.session_id, Instant::now()) {
+            return None;
+        }
+        let scope = store.scope(&payload.session_id)?;
+        let ScopeState::Ready { summary_text, .. } = &scope.state else {
+            return None;
+        };
+        // 锚点不在入参消息里时同样不计量：校验链会以「锚点缺失」未命中。
+        payload
+            .messages
+            .iter()
+            .position(|message| message.id == scope.anchor)
+            .map(|anchor_index| (anchor_index, summary_text.clone()))
+    }
+
+    /// 收益性校验的两个 token 数：当前上下文按入参的完整消息列表计量，压缩后按
+    /// 「边界消息、摘要消息、锚点之后的消息」计量。任一次计量取不到结果时返回 `None`。
+    // TODO(compact-prepare): 设计口径是「摘要加保留尾部的 token 数」，本仓的 token 计量接口只对
+    // 完整消息列表计量，无法把摘要与保留尾部分开计量。这里把边界消息也计入压缩后一侧，
+    // 比设计口径更严格；计量接口支持按部分消息计量后改为只计「摘要 + 保留尾部」。
+    async fn token_counts(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        anchor_index: usize,
+        summary_text: &str,
+    ) -> Option<TokenCounts> {
+        let after = messages_after_compaction(messages, anchor_index, summary_text)?;
+        let current = self.count_tokens(session_id, messages).await.ok()?;
+        let after_compaction = self.count_tokens(session_id, &after).await.ok()?;
+        Some(TokenCounts {
+            current,
+            after_compaction,
+        })
+    }
+
+    /// 经计量服务对一份完整消息列表计量；计量服务不可用或计量失败时返回错误码。
+    async fn count_tokens(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+    ) -> Result<u64, &'static str> {
+        let model = self
+            .resolve_model(session_id)
+            .await
+            .ok_or("model_unavailable")?;
+        let meter = self
+            .run
+            .get::<ContextTokenMeterService>()
+            .map_err(|_| "meter_unavailable")?;
+        let messages = messages.to_vec();
+        meter
+            .call(move |service, _| {
+                service.api.get_token(
+                    session_id,
+                    &messages,
+                    &ToolsContext::default(),
+                    &model,
+                    true,
+                )
+            })
+            .map_err(|_| "token_estimate_failed")?
+            .map_err(|_| "token_estimate_failed")
+    }
+
+    /// `compact/completed` 订阅处理器：删除该会话的预备作用域并取消在途生成。
+    pub fn on_compaction_completed(&self, args: &CompactCompletedArgs) {
+        // TODO(compact-prepare): 设计要求的「压缩完成后抑制同一轮的过期预备请求」
+        // （`suppress_next_post_compact_prepare`）未实现。本仓的轮次开始阶段先于压缩发生，
+        // 同一轮内压缩完成后不会再收到轮次开始事件，因此没有需要抑制的请求；若日后轮次开始
+        // 事件可以在压缩之后到达，需要在这里补充抑制集合。
+        if let Some(scope) = self.store().remove(&args.session_id) {
+            scope.cancellation.cancel();
+        }
+    }
+
+    /// `session.closed` 订阅处理器：删除该会话的预备作用域并取消在途生成。
+    pub fn on_session_closed(&self, session_id: &SessionId) {
+        if let Some(scope) = self.store().remove(session_id) {
+            scope.cancellation.cancel();
+        }
+    }
+
+    fn store(&self) -> std::sync::MutexGuard<'_, PrepareStore> {
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn session_messages(&self, session_id: &SessionId) -> Option<Vec<Message>> {
+        let session = self.run.get::<SessionService>().ok()?;
+        session
+            .call(|service, _| service.api.get_session_messages(session_id, None))
+            .ok()?
+            .ok()
+            .map(|view| view.messages)
+    }
+
+    /// 自动压缩是否启用及其阈值，与自动压缩插件同一口径；窗口取不到时返回错误码。
+    async fn auto_compact_config(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<AutoCompaction, &'static str> {
+        let (model, window) = self
+            .resolve_model_and_window(session_id)
+            .await
+            .ok_or("window_unavailable")?;
+        let window = match window {
+            Some(window) if window > 0 => window,
+            _ => {
+                let meter = self
+                    .run
+                    .get::<ContextTokenMeterService>()
+                    .map_err(|_| "meter_unavailable")?;
+                meter
+                    .call(|service, _| {
+                        service
+                            .api
+                            .get_effective_context_window_size(session_id, &model)
+                    })
+                    .map_err(|_| "window_unavailable")?
+                    .map_err(|_| "window_unavailable")?
+                    .context_window
+            }
+        };
+        // 设置服务可得时叠加用户全局配置（`autoCompactEnabled` / `autoCompactThrd`），与自动压缩
+        // 插件同一口径。
+        // TODO(compact-prepare): 轮次开始阶段通知不带工作目录，这里只能按进程的当前工作目录
+        // 绑定工作区；进程工作目录与用户会话的工作目录不一致时，读到的项目配置可能不是该会话的。
+        let config = AutoCompactConfig::from_env();
+        let config = match self.settings.as_ref() {
+            Some(settings) => {
+                let directory = std::env::current_dir().map_err(|_| "cwd_unavailable")?;
+                match read_user_settings(settings, &directory).await {
+                    Some(user) => config.with_user(user),
+                    None => config,
+                }
+            }
+            None => config,
+        };
+        Ok(AutoCompaction {
+            enabled: config.auto_enabled && !config.disabled,
+            threshold: config.thresholds(window).auto_compact,
+        })
+    }
+
+    async fn resolve_model(&self, session_id: &SessionId) -> Option<ModelRef> {
+        self.resolve_model_and_window(session_id)
+            .await
+            .map(|(model, _)| model)
+    }
+
+    /// 通过模型运行时的会话作用域解析模型与窗口，步骤与自动压缩插件的 `query_resolved_model` 相同。
+    async fn resolve_model_and_window(
+        &self,
+        session_id: &SessionId,
+    ) -> Option<(ModelRef, Option<u64>)> {
+        let service = self.run.get::<LlmRuntimeService>().ok()?;
+        let context = model_call_context(session_id);
+        let scope_context = context.clone();
+        service
+            .call_async(|service, _| async move {
+                let api = service.bind(context, None).ok()?;
+                let window = SessionModelFallback::Initial
+                    .scope(&scope_context, api.model_context_window(None))
+                    .await;
+                match window {
+                    Ok(window) => Some((window.model, Some(u64::from(window.context_window)))),
+                    Err(_) => {
+                        let prepared = SessionModelFallback::Initial
+                            .scope(&scope_context, api.prepare_call(None, None))
+                            .await
+                            .ok()?;
+                        let window = prepared
+                            .model_info
+                            .capabilities
+                            .context_window
+                            .filter(|window| *window > 0);
+                        Some((prepared.model_info.model.clone(), window.map(u64::from)))
+                    }
+                }
+            })
+            .await
+            .ok()
+            .flatten()
+    }
+}
+
+/// 一次后台预生成任务：不持有状态锁跨 `.await`，结束时按代次比对后写入结果。
+struct GenerationTask {
+    run: PluginRunContext,
+    store: Arc<Mutex<PrepareStore>>,
+    permits: Arc<Semaphore>,
+    session_id: SessionId,
+    generation: u64,
+    cancellation: CancellationToken,
+    model: ModelRef,
+    config: PrepareConfig,
+}
+
+impl GenerationTask {
+    async fn run(self) {
+        let Ok(_permit) = self.permits.acquire().await else {
+            return;
+        };
+        // TODO(compact-prepare): 生成期间的用户取消信号未接入，后台任务只响应作用域失效时的取消。
+        let request = CompactRequest {
+            operation_id: uuid::Uuid::new_v4().to_string(),
+            trigger: CompactTrigger::Auto,
+            custom_instructions: None,
+            message_id: None,
+            direction: None,
+            model: self.model.clone(),
+            deadline: Instant::now() + self.config.timeout,
+            cancellation: self.cancellation.clone(),
+        };
+        let outcome = match self.run.get::<CompactService>() {
+            Ok(compact) => {
+                let session_id = self.session_id.clone();
+                compact
+                    .call_async(|service, _| async move {
+                        service.api.generate_summary(&session_id, request).await
+                    })
+                    .await
+                    .unwrap_or(Err(CompactError::Engine(COMPACT_UNAVAILABLE.to_owned())))
+            }
+            Err(_) => Err(CompactError::Engine(COMPACT_UNAVAILABLE.to_owned())),
+        };
+        let outcome = if self.cancellation.is_cancelled() {
+            Err(CompactError::Aborted)
+        } else {
+            outcome
+        };
+        self.store
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .record_generation_outcome(
+                &self.session_id,
+                self.generation,
+                outcome,
+                self.config.cooldown,
+            );
+    }
+}
+
+/// 入参消息里最后一个压缩边界的消息标识；没有边界时为空。
+fn last_boundary_id(messages: &[Message]) -> Option<MessageId> {
+    messages
+        .iter()
+        .rev()
+        .find(|message| message.kind == MessageKind::CompactBoundary)
+        .map(|message| message.id.clone())
+}
+
+/// 两个插件的业务调用上下文：主体为插件名，超时 5 秒。
+fn model_call_context(session_id: &SessionId) -> core_contracts::CallContext {
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let mut context = core_contracts::CallContext::new(
+        core_contracts::RequestId::new(request_id.clone()),
+        core_contracts::TraceId::new(request_id),
+        Instant::now() + Duration::from_secs(5),
+        core_contracts::SubjectId::new("compact-prepare"),
+    );
+    context.session_id = Some(session_id.clone());
+    context
+}
