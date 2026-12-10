@@ -323,8 +323,8 @@ pub fn transition(current: Option<&Goal>, action: GoalAction) -> GoalTransition 
         GoalAction::PauseRejected => from_paused(current, GoalStatus::Active),
         GoalAction::BudgetReached => budget_reached(current),
         GoalAction::CircuitBroken => from_active_or_complete(current, GoalStatus::Paused),
-        GoalAction::Interrupted => from_active(current, GoalStatus::Paused),
-        GoalAction::RunFailedOrStopped => from_active(current, GoalStatus::Paused),
+        GoalAction::Interrupted => from_active_or_complete(current, GoalStatus::Paused),
+        GoalAction::RunFailedOrStopped => from_active_or_complete(current, GoalStatus::Paused),
         GoalAction::Clear => clear(current),
     }
 }
@@ -538,7 +538,12 @@ fn from_active(current: Option<&Goal>, status: GoalStatus) -> GoalTransition {
     }
 }
 
-/// 要求目标处于进行中或已完成（评估判定阻塞、熔断的起始状态），把它改成指定状态。
+/// 要求目标处于进行中或已声明完成，把它改成指定状态。
+///
+/// 四个操作的起始状态相同：评估判定阻塞和熔断（设计 5.3 节的状态表），以及用户中断和 Run 失败
+/// 或停止。后两个对已声明完成的目标也成立：模型声明完成之后目标先处于 `complete`，等待评估；
+/// 这时用户按了中断，或者这次 Run 没有正常结束，评估不会进行，目标不能留在 `complete`（那表示
+/// 评估判定达成），转为暂停（设计 4.4.1 节、7.2.1 节）。
 fn from_active_or_complete(current: Option<&Goal>, status: GoalStatus) -> GoalTransition {
     const FROM: [GoalStatus; 2] = [GoalStatus::Active, GoalStatus::Complete];
     match in_status(current, FROM) {

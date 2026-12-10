@@ -619,18 +619,29 @@ fn a_circuit_break_pauses_an_active_or_complete_goal() {
 }
 
 #[test]
-fn an_interrupt_or_a_failed_run_applies_only_to_an_active_goal() {
+fn an_interrupt_or_a_failed_run_pauses_an_active_or_complete_goal() {
+    // 等待评估的目标（`complete`）被用户中断，或这次 Run 没有正常结束：它没有经过评估，不能
+    // 留在 `complete`，转为暂停（设计 4.4.1 节：两种时机的中断结果相同）。
     for action in [GoalAction::Interrupted, GoalAction::RunFailedOrStopped] {
-        for status in [
-            GoalStatus::Paused,
-            GoalStatus::BudgetLimited,
-            GoalStatus::Complete,
-        ] {
+        for status in [GoalStatus::Active, GoalStatus::Complete] {
+            let goal = sample_goal_with_status(status);
+            let GoalTransition::Applied(Some(paused)) = transition(Some(&goal), action.clone())
+            else {
+                panic!("{action:?} pauses a {status:?} goal");
+            };
+            assert_eq!(paused.status, GoalStatus::Paused);
+            assert_eq!(
+                paused.consecutive_completion_rejections, goal.consecutive_completion_rejections,
+                "{action:?} leaves the counters as they are"
+            );
+        }
+        // 已经停下（暂停或预算用完）的目标不再改动。
+        for status in [GoalStatus::Paused, GoalStatus::BudgetLimited] {
             let goal = sample_goal_with_status(status);
             assert_eq!(
                 transition(Some(&goal), action.clone()),
                 GoalTransition::Rejected(Rejection::NotActive),
-                "{action:?} needs an active goal, not {status:?}"
+                "{action:?} does not touch a {status:?} goal"
             );
         }
     }

@@ -55,6 +55,12 @@ pub enum Decision {
         /// 目标要改成的新版本；为空表示目标不变。
         goal: Option<Goal>,
     },
+    /// 模型声明了完成，目标在等待评估：先评估，再决定续推还是停下。
+    ///
+    /// 判断表到这里把决定交给评估器（设计 4.2 节第 9 项、7.2 节）：评估通过则目标保持完成，
+    /// 不续推；评估未通过则目标回到进行中，继续后面的判断；评估判定阻塞则目标转为暂停。评估
+    /// 本身不在这个纯函数里进行，由续推监听器调用评估器完成。
+    NeedsEvaluation,
     /// 以这条输入开启下一次 Run。
     Continue {
         /// 开启下一次 Run 的输入正文。
@@ -68,7 +74,7 @@ pub enum Decision {
 
 /// 判断得出的结论，以及让目标停下所要做的操作。
 ///
-/// [`decide`] 把它换算成返回给调用方的目标；监听器把它直接交给 [`GoalService::apply`] 写入目标。
+/// [`decide`] 把它换算成返回给调用方的决定；监听器把它直接用于写入目标和答复 Runtime。
 /// 两者因此不会对同一次询问得出不同的结论。
 ///
 /// 让目标停下所要做的操作是 [`StatusAction`]，也就是 [`GoalService::apply`] 能接受的那几种状态
@@ -79,6 +85,8 @@ pub(crate) enum Verdict {
     Stop,
     /// 不续推，对目标执行给出的状态变化。
     StopWith(StatusAction),
+    /// 模型声明了完成，目标在等待评估：先评估。
+    NeedsEvaluation,
     /// 续推。
     Continue,
 }
@@ -95,11 +103,16 @@ pub(crate) enum Verdict {
 /// | 4 | 询问期间用户按了中断 | 不续推，目标转为 `paused` |
 /// | 5 | 这次 Run 结束前收到过中止请求 | 不续推，目标转为 `paused` |
 /// | 6 | 这次 Run 没有正常结束 | 不续推，目标转为 `paused` |
-/// | 7 | 目标在等待评估（状态是 `complete`） | 不续推，目标不变 |
+/// | 7 | 模型声明了完成（状态是 `complete`） | [`Decision::NeedsEvaluation`]：先评估 |
 /// | 8 | 目标不是进行中 | 不续推，目标不变 |
 /// | 9 | 加上这次 Run 的用量后预算已用完 | 不续推，目标转为 `budget_limited` |
 /// | 10 | 连续空转达到上限 | 不续推，目标转为 `paused` |
 /// | 11 | 其余 | 续推 |
+///
+/// # 评估之后的判断
+///
+/// 第 7 步把决定交给评估器。评估未通过时目标回到进行中，之后的判断（预算、连续拒绝和连续评估
+/// 失败的熔断、续推）由续推监听器在评估之后进行，不在本函数里。
 ///
 /// # 本轮没有实现的一项
 ///
@@ -131,6 +144,7 @@ pub(crate) fn decide_on_usage(
     let verdict = judge(input, goal.as_ref(), activated, run_tokens);
     match verdict {
         Verdict::Stop => Decision::Stop { goal: None },
+        Verdict::NeedsEvaluation => Decision::NeedsEvaluation,
         Verdict::StopWith(action) => {
             let current = goal.expect("the verdict to stop with a change requires a goal");
             // 返回的目标带上这次 Run 的用量：它与判断时所依据的是同一个版本。
@@ -219,10 +233,10 @@ pub(crate) fn judge(
     if input.report.outcome != LoopOutcome::Completed {
         return Verdict::StopWith(StatusAction::RunFailedOrStopped);
     }
-    // 7. 模型声明了完成，目标在等待评估。本轮的评估器还没有接入：目标状态是 `complete` 时
-    //    绝不续推。
+    // 7. 模型声明了完成，目标在等待评估（设计 4.2.2 节、7.2.1 节）：把决定交给评估器。被用户
+    //    中断的 Run 在第 4 到 6 步已经停下，不会走到这里。
     if goal.status == GoalStatus::Complete {
-        return Verdict::Stop;
+        return Verdict::NeedsEvaluation;
     }
     // 8. 目标不是进行中。
     if goal.status != GoalStatus::Active {
@@ -521,6 +535,7 @@ impl GoalContinuationListener {
         };
         match verdict {
             Verdict::Stop => RunContinuation::Stop,
+            Verdict::NeedsEvaluation => self.evaluate(session, input, &current).await,
             Verdict::StopWith(action) => self.stop_with(session, action).await,
             Verdict::Continue => {
                 let mut before = current.clone();
@@ -529,6 +544,23 @@ impl GoalContinuationListener {
                     .await
             }
         }
+    }
+
+    /// 模型声明了完成：评估这次声明，按评估的结果决定续推还是停下（设计 7.2 节）。
+    ///
+    /// `current` 是校正用量之后的目标，它的已用 token 包含这次 Run 的用量。
+    ///
+    /// 评估器还没有接入续推监听器。在它接入之前，声明完成的目标不续推，保持 `complete` 等待
+    /// 评估：评估通过和评估判定阻塞的结果都是不续推，所以对这两种结果这里的行为已经正确；
+    /// 评估未通过时目标本应回到进行中并续推，在评估器接入之前它停在 `complete`。
+    async fn evaluate(
+        &self,
+        session: &SessionId,
+        input: &RunContinuationInput,
+        current: &Goal,
+    ) -> RunContinuation {
+        let _ = (session, input, current);
+        RunContinuation::Stop
     }
 
     /// 不续推，把让目标停下的状态变化写入目标，返回 `Stop`。
@@ -606,7 +638,8 @@ impl GoalContinuationListener {
                 meta,
                 limits,
             },
-            Decision::Stop { .. } => RunContinuation::Stop,
+            // 目标是进行中的，不会得到“需要评估”；即使得到了，这里也没有做评估，不续推。
+            Decision::NeedsEvaluation | Decision::Stop { .. } => RunContinuation::Stop,
         }
     }
 }

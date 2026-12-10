@@ -17,10 +17,16 @@ core-contracts = { workspace = true }
 core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
 core-wire = { workspace = true }
 cordis-plugin-sdk = { workspace = true }
+futures-util = { version = "0.3" }
+model-access-contracts = { workspace = true }
+model-selection-contracts = { workspace = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tokio = { version = "1", features = ["rt", "sync", "time"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v4"] }
 
 [dev-dependencies]
-tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
+codeagent-plugin-cac-llm = { path = "../../model-management/cac-llm" }
+codeagent-plugin-model-providers = { path = "../../model-management/model-providers" }
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread", "net", "io-util"] }

@@ -141,15 +141,79 @@ fn a_stopped_run_because_the_context_is_full_pauses_the_goal() {
 }
 
 #[test]
-fn step_7_a_goal_waiting_for_evaluation_is_never_continued() {
+fn step_7_a_goal_waiting_for_evaluation_needs_an_evaluation() {
+    // 模型声明了完成，目标在等待评估：判断表本身不决定续推还是停下，交给评估器。
     assert_eq!(
         decide(
             &input(LoopOutcome::Completed, InputOrigin::User, false),
             Some(with_status(sample_goal(), GoalStatus::Complete)),
             true
         ),
+        Decision::NeedsEvaluation
+    );
+}
+
+#[test]
+fn a_complete_goal_is_not_evaluated_before_the_earlier_steps_allow_it() {
+    // 判断表的顺序是固定的：前面的步骤先得出结论。模型声明了完成，但这次 Run 被中断、没有正常
+    // 结束，或者本进程没有激活过这个目标时，不评估，目标按前面步骤的结论处理。
+    let complete = || Some(with_status(sample_goal(), GoalStatus::Complete));
+    // 4. 询问期间用户按了中断：目标转为暂停。
+    let Decision::Stop { goal: Some(goal) } = decide(
+        &input(LoopOutcome::Completed, InputOrigin::User, true),
+        complete(),
+        true,
+    ) else {
+        panic!("an interrupted inquiry is not evaluated");
+    };
+    assert_eq!(goal.status, GoalStatus::Paused);
+    // 5. 这次 Run 结束前收到过中止请求。
+    let mut aborted = input(LoopOutcome::Completed, InputOrigin::User, false);
+    aborted.abort_requested = true;
+    assert!(matches!(
+        decide(&aborted, complete(), true),
+        Decision::Stop { goal: Some(goal) } if goal.status == GoalStatus::Paused
+    ));
+    // 6. 这次 Run 没有正常结束：被用户中断的 Run 不评估（设计 7.2.1 节）。
+    for outcome in [
+        LoopOutcome::Failed,
+        LoopOutcome::Stopped,
+        LoopOutcome::Interrupted,
+    ] {
+        assert!(
+            matches!(
+                decide(&input(outcome.clone(), InputOrigin::User, false), complete(), true),
+                Decision::Stop { goal: Some(goal) } if goal.status == GoalStatus::Paused
+            ),
+            "{outcome:?}"
+        );
+    }
+    // 3. 重启后的保护：插件生成的输入不能自己激活目标。
+    assert_eq!(
+        decide(&system_input(), complete(), false),
         Decision::Stop { goal: None }
     );
+    // 1. 子代理会话不改动目标。
+    assert_eq!(
+        decide(&subagent_input(), complete(), true),
+        Decision::Stop { goal: None }
+    );
+}
+
+#[test]
+fn a_goal_that_is_not_complete_is_never_evaluated() {
+    // 模型没有声明完成时不调用评估器：进行中的目标续推，其余状态不续推。预算和空转的判断在
+    // “需要评估”之后，所以这里的目标无论预算多少都不需要评估。
+    let mut over_budget = sample_goal();
+    over_budget.tokens_used = 1_000;
+    assert!(matches!(
+        decide(
+            &input(LoopOutcome::Completed, InputOrigin::User, false),
+            Some(over_budget),
+            true
+        ),
+        Decision::Stop { .. }
+    ));
 }
 
 #[test]

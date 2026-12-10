@@ -12,13 +12,17 @@
 //! - [`prompt`]：续推消息的正文，以及把目标文本当作不可信数据包装。
 //! - [`continuation`]：一次 Run 结束后是否续推的判断，以及接在 Runtime 事件上的两个监听器。
 //! - [`evidence`]：把这次 Run 的会话消息渲染成评估器阅读的证据。
+//! - [`model_text`]：调用模型服务得到一段文本，供评估器和暂停验证器使用。
+//! - [`evaluation`]：评估器与暂停验证器，以及把它们的结论应用到目标上的纯函数。
 //! - [`format`]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 
 pub mod accounting;
 pub mod clock;
 pub mod continuation;
+pub mod evaluation;
 pub mod evidence;
 pub mod format;
+pub mod model_text;
 pub mod prompt;
 pub mod service;
 pub mod state;
