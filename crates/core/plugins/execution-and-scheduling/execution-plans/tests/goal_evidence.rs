@@ -5,7 +5,7 @@ use context_management_contracts::pending_deps::ToolUseId;
 use context_management_contracts::session::{
     Message, MessageBlock, MessageId, MessageKind, MessageRole,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 /// 截断后放在证据最前面的标记，带它后面那一个换行。
 const OMITTED_MARKER: &str = "[earlier transcript omitted]\n";
@@ -235,10 +235,12 @@ fn tool_input_stays_on_one_line_even_when_it_contains_a_string_with_a_blank_line
     )];
     let text = build(&messages, None);
     assert_eq!(text.lines().count(), 2, "{text}");
-    assert!(
-        text.ends_with(r#"{"content":"标题\n\n正文","path":"a.md"}"#),
-        "{text}"
-    );
+    assert!(text.starts_with("[tool_use:Write]\n"), "{text}");
+    // 键的顺序取决于 serde_json 的特性，所以把这一行解析回来再逐个键比较。
+    let input = json_line(&text, 1);
+    assert_eq!(input["path"], json!("a.md"));
+    assert_eq!(input["content"], json!("标题\n\n正文"));
+    assert_eq!(input.as_object().map(|object| object.len()), Some(2));
 }
 
 #[test]
@@ -284,11 +286,14 @@ fn tool_input_is_rendered_as_json_on_one_line() {
             input: json!({"command": "ls", "cwd": "a/b"}),
         }],
     )];
-    assert_eq!(
-        build(&messages, None),
-        r#"[tool_use:Bash]
-{"command":"ls","cwd":"a/b"}"#
-    );
+    let text = build(&messages, None);
+    assert_eq!(text.lines().count(), 2, "{text}");
+    assert!(text.starts_with("[tool_use:Bash]\n"), "{text}");
+    // 键的顺序取决于 serde_json 的特性，所以把这一行解析回来再逐个键比较。
+    let input = json_line(&text, 1);
+    assert_eq!(input["command"], json!("ls"));
+    assert_eq!(input["cwd"], json!("a/b"));
+    assert_eq!(input.as_object().map(|object| object.len()), Some(2));
 }
 
 #[test]
@@ -505,4 +510,18 @@ fn message_with_uuid(uuid: &str, text: &str) -> Message {
     let mut message = message(MessageRole::User, vec![MessageBlock::Text(text.to_owned())]);
     message.uuid = uuid.to_owned();
     message
+}
+
+/// 把证据里第 `index` 行的 JSON 解析回来。
+///
+/// 证据里 JSON 的键可能按字母顺序输出，也可能按插入顺序输出，取决于 serde_json 启用了哪些
+/// 特性，而同一工作区里的其他 crate 会改变这一点。所以不把 JSON 当作文字整体比较，而是解析
+/// 之后逐个键比较。这一行必须恰好是第 `index` 行：JSON 没有写在一行里时，测试在这里失败。
+fn json_line(text: &str, index: usize) -> Value {
+    let line = text
+        .lines()
+        .nth(index)
+        .unwrap_or_else(|| panic!("the evidence has no line {index}: {text}"));
+    serde_json::from_str(line)
+        .unwrap_or_else(|error| panic!("line {index} is not JSON ({error}): {line}"))
 }
