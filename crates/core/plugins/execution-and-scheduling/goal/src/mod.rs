@@ -8,8 +8,14 @@
 //! - [`store`]：目标与待替换记录在会话元数据里的读写。
 //! - [`wire`]：目标的对外格式，以及从目标文本推断检查点策略。
 //! - [`service`]：业务接口，负责校验、状态迁移和写入。
+//! - [`prompt`]：续推消息的正文，以及把目标文本当作不可信数据包装。
+//! - [`evidence`]：把这次 Run 的会话消息渲染成评估器阅读的证据。
+//! - [`format`]：`/goal` 查询时显示的状态文本，以及替换目标之前的确认提示。
 
 pub mod clock;
+pub mod evidence;
+pub mod format;
+pub mod prompt;
 pub mod service;
 pub mod state;
 pub mod store;

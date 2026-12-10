@@ -2,11 +2,14 @@
 //!
 //! 本 crate 目前交付插件身份、Cordis 适配入口与 [`goal`]：目标在会话内的状态迁移是一个
 //! 纯函数；[`goal::service::GoalService`] 在它之上提供业务接口，把目标保存在会话元数据里。
-//! 用量核算、续推判断、评估与两个模型工具随后续模块加入。
+//! [`goal::prompt`]、[`goal::evidence`] 与 [`goal::format`] 是三个只做文本转换的模块：分别生成
+//! 续推消息的正文、评估器阅读的证据，以及显示给用户的状态文本。用量核算、续推判断与评估
+//! 随后续模块加入。
 //!
 //! goal 的源码在 `execution-and-scheduling/goal/` 目录下，通过模块路径挂进本 crate；它不是
 //! 独立的 crate。本插件的测试入口是 `tests/goal_state.rs`、`tests/goal_store.rs`、
-//! `tests/goal_service.rs` 和 `tests/goal_wire.rs`。
+//! `tests/goal_service.rs`、`tests/goal_wire.rs`、`tests/goal_prompt.rs`、`tests/goal_evidence.rs`
+//! 和 `tests/goal_format.rs`。
 
 #![warn(missing_docs)]
 #![forbid(unsafe_code)]
