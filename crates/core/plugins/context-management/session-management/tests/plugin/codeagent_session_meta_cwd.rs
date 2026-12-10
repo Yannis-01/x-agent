@@ -2,22 +2,28 @@
 //! 挂载 [`SessionMetaCwdPlugin`]，经 `SessionMetaCwdService` 调用 `cd`，断言：
 //! - `inject` 声明的依赖被解析、`apply` 把服务发布到当前代次；
 //! - `cd` 完成后经 `ctx.emit` 发布 `session/cwd_change`；
+//! - `workspace_management` 提供的信任判定在这里生效：未受信任且没有声明 `trust=true` 时返回
+//!   `NotTrusted`；
 //! - 缺少依赖时插件不激活。
 
 #[path = "../support/session_meta_cwd.rs"]
 mod doubles;
+
+use super::support::http::{FakeHttpPlugin, RecordedRoutes};
 
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use codeagent_plugin_session_management::ContextServiceSnapshot;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin;
+use codeagent_plugin_storage::{StorageConfig, StoragePlugin};
+use codeagent_plugin_workspace_management::{WorkspaceConfig, WorkspacePlugin, WorkspaceService};
 use context_management_contracts::session::service::SessionMetaCwdService;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
 use context_management_contracts::session::session_meta::MetaCreatePayload;
 use context_management_contracts::session::session_meta::MetaValue;
-use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::session::session_meta_cwd::{CwdError, SessionCwdChangePayload};
 use cordis_plugin_sdk::{
     InjectSpec, Listener, ListenerOptions, PluginRunContext, PreparedPlugin, Runtime,
     sdk::FunctionPlugin,
@@ -131,6 +137,46 @@ async fn cd_through_the_published_service_emits_a_directory_change_event() {
             .unwrap(),
     );
     fibers.push(record_changes(&runtime, Arc::clone(&payloads)).await);
+    // 真实的 workspace_management 提供信任判定：它依赖基础存储与 HTTP 服务。
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(
+                FakeHttpPlugin {
+                    routes: RecordedRoutes::default(),
+                },
+                (),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(StoragePlugin, StorageConfig::default()).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(
+                WorkspacePlugin,
+                WorkspaceConfig {
+                    database_path: root.path().join("workspace_management.db"),
+                    session_directory_source: None,
+                    trust_state_file: Some(root.path().join("cac.json")),
+                },
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    // 目标目录已受信任：不需要声明 `trust=true`，结果里的 trusted 为真。
+    ctx.service_snapshot::<WorkspaceService>()
+        .unwrap()
+        .set_trust(&to, true)
+        .await
+        .unwrap();
     fibers.push(
         ctx.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
             .await
@@ -279,6 +325,61 @@ async fn session_meta_create_records_the_current_directory() {
         MetaValue::String(created.to_string_lossy().into_owned()),
         "写入的是会话当前的工作目录"
     );
+
+    for fiber in fibers {
+        let _ = fiber.dispose().await;
+    }
+}
+
+/// 装配层把 `workspace_management` 的信任判定带进业务实现：未受信任的目录不带声明时经已发布的
+/// 服务返回 `NotTrusted`，会话目录保持不变。
+#[tokio::test]
+async fn an_untrusted_directory_is_rejected_through_the_published_service() {
+    let root = tempfile::tempdir().unwrap();
+    let from = directory(root.path(), "from");
+    let to = directory(root.path(), "to");
+    let runtime = Runtime::new(Handle::current());
+    let ctx = runtime.context();
+    let session = Arc::new(CwdFakeSession::new());
+    let session_id = SessionId::from("session-cwd-untrusted");
+    session.register(&session_id, from.clone());
+    let transcript = Arc::new(CwdFakeTranscript::new());
+    let meta = Arc::new(CwdFakeMeta::new());
+    let mut fibers = Vec::new();
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeSessionServicePlugin, Arc::clone(&session)).unwrap())
+            .await
+            .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(
+            PreparedPlugin::prepare(FakeTranscriptServicePlugin, Arc::clone(&transcript)).unwrap(),
+        )
+        .await
+        .unwrap(),
+    );
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(FakeMetaServicePlugin, Arc::clone(&meta)).unwrap())
+            .await
+            .unwrap(),
+    );
+    // 不挂 workspace_management：信任来源缺席，两个子目录都按未受信任处理。
+    fibers.push(
+        ctx.spawn(PreparedPlugin::prepare(SessionMetaCwdPlugin, ()).unwrap())
+            .await
+            .unwrap(),
+    );
+
+    let service = ctx.service_snapshot::<SessionMetaCwdService>().unwrap();
+    let error = service
+        .api
+        .set_cwd(&session_id, to.clone(), false)
+        .await
+        .unwrap_err();
+
+    assert_eq!(error, CwdError::NotTrusted(to));
+    assert_eq!(session.cwd_of(&session_id), Some(from), "被拦下时目录不变");
+    assert!(transcript.flush_calls().is_empty(), "被拦下时不得 flush");
 
     for fiber in fibers {
         let _ = fiber.dispose().await;

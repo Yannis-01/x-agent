@@ -15,6 +15,7 @@ pub mod loop_model;
 pub mod mount;
 pub mod prompt;
 mod session_helpers;
+pub mod trust;
 pub mod window_model;
 #[allow(unused_imports)]
 pub use session_helpers::*;

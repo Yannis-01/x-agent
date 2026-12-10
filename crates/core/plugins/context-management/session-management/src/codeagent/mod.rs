@@ -35,3 +35,4 @@ pub mod session_statusline;
 pub mod session_worktree;
 pub mod transcript;
 pub mod transcript_jsonl;
+pub mod workspace_trust;

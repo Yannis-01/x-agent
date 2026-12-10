@@ -13,7 +13,15 @@
 //! `session/cwd_change`；它只陈述"会话的工作目录已切换"，不针对任何消费方，由需要响应的插件自行
 //! 订阅并完成各自的后续动作。订阅方失败只记 warn，不影响 `cd` 的结果（目录已切换完成）。
 //!
+//! 信任判定：目标目录是否受信任由宿主经
+//! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口注入（配置里携带，
+//! `None` 表示宿主不提供，按未受信任处理）。
+//!
 //! 锁回收：订阅 `session/next/deleted`，会话删除后回收它的串行锁槽位。
+//!
+//! 信任判定：目标目录是否受信任取自 `workspace_management` 发布的 `WorkspaceService`（可选依赖，
+//! 缺席时按未受信任处理，`cd` 需要显式 `trust=true`）；业务层经
+//! [`DirectoryTrust`](crate::codeagent::workspace_trust::DirectoryTrust) 端口使用它。
 //!
 //! # 装配路径
 //!
@@ -23,6 +31,7 @@
 use std::convert::Infallible;
 use std::sync::Arc;
 
+use codeagent_plugin_workspace_management::WorkspaceService;
 use context_management_contracts::session::SessionDeletedPayload;
 use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
 use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
@@ -38,6 +47,7 @@ use cordis_plugin_sdk::{
 };
 
 use crate::codeagent::session_meta_cwd::{CwdEventSink, SessionMetaCwd, SystemClock};
+use crate::codeagent::workspace_trust::DirectoryTrust;
 
 /// 日志 target。
 const LOG_TARGET: &str = "codeagent_session_meta_cwd";
@@ -70,10 +80,12 @@ impl Plugin for SessionMetaCwdPlugin {
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
         // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta，都不可缺席。
+        // 信任判定由 workspace_management 提供；它缺席时按未受信任处理，插件不因此不激活。
         InjectSpec::none()
             .require::<SessionService>()
             .require::<TranscriptService>()
             .require::<SessionMetaService>()
+            .optional::<WorkspaceService>()
     }
 
     async fn apply(
@@ -84,6 +96,10 @@ impl Plugin for SessionMetaCwdPlugin {
         let session = ctx.service_snapshot::<SessionService>()?;
         let transcript = ctx.service_snapshot::<TranscriptService>()?;
         let meta = ctx.service_snapshot::<SessionMetaService>()?;
+        let trust = ctx
+            .service_snapshot::<WorkspaceService>()
+            .ok()
+            .map(|workspace| workspace as Arc<dyn DirectoryTrust>);
         let cwd = SessionMetaCwd::new(
             session,
             transcript,
@@ -92,7 +108,8 @@ impl Plugin for SessionMetaCwdPlugin {
                 ctx: ctx.context().clone(),
             }),
             Arc::new(SystemClock),
-        );
+        )
+        .with_directory_trust(trust);
         // 新建会话时把工作目录写入 session-meta。写入在监听器里完成，发布 `session/created` 的一方
         // 不等它。
         let created = cwd.clone();
