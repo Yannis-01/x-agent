@@ -1,22 +1,64 @@
-//! `session-meta-cwd` 的 Cordis 适配入口：把 SessionMetaCwd 绑定进 `SessionMetaCwdService` 并发布到运行代次。
+//! `session-meta-cwd` 的 Cordis 适配入口：把 [`SessionMetaCwd`] 绑定进 `SessionMetaCwdService` 并
+//! 发布到运行代次。
 //!
-//! 服务类型由共享契约层 `core-services` 定义，本 crate 只负责生命周期：
-//! `prepare` 生成运行输入 → `inject` 声明服务依赖 → `apply` 提供服务实例；
-//! 调用方只依赖 `core-services` 即可按 `SessionMetaCwdService::NAME` 解析，不需要依赖本插件。
+//! 服务类型由共享契约层定义，本 crate 只负责生命周期：
+//! `prepare` 生成运行输入 → `inject` 声明 `SessionService` / `TranscriptService` /
+//! `SessionMetaService` 依赖 → `apply` 订阅创建钩子并提供服务实例；调用方只依赖契约层即可按
+//! `SessionMetaCwdService::NAME` 解析。
+//!
+//! 创建钩子：订阅 `session-meta/create`（由 `session/created` 触发，只有新建会话才会发布），把会话
+//! 当前的工作目录写入 session-meta；`cd` 成功后写入新目录。
+//!
+//! 事件出口：`cd` 完成后经 Cordis 事件总线适配层用 `ctx.emit::<SessionCwdChangeEvent>` 发布
+//! `session/cwd_change`；它只陈述"会话的工作目录已切换"，不针对任何消费方，由需要响应的插件自行
+//! 订阅并完成各自的后续动作。订阅方失败只记 warn，不影响 `cd` 的结果（目录已切换完成）。
+//!
+//! 锁回收：订阅 `session/next/deleted`，会话删除后回收它的串行锁槽位。
+//!
+//! # 装配路径
+//!
+//! 宿主（bootstrap）按 `SessionMetaCwdService::NAME` 挂载
+//! `codeagent_plugin_session_management::plugin::codeagent::session_meta_cwd::SessionMetaCwdPlugin`。
 
 use std::convert::Infallible;
 use std::sync::Arc;
 
-use context_management_contracts::session::service::SessionMetaCwdService;
-use cordis_plugin_sdk::{InjectSpec, Plugin, PluginRunContext, ResourceError, Service};
+use context_management_contracts::session::SessionDeletedPayload;
+use context_management_contracts::session::service::session_meta::SessionMetaCreateEvent;
+use context_management_contracts::session::service::session_meta_cwd::events::SessionCwdChangeEvent;
+use context_management_contracts::session::service::{
+    SessionDeletedEvent, SessionMetaCwdService, SessionMetaService, SessionService,
+};
+use context_management_contracts::session::session_meta::MetaCreatePayload;
+use context_management_contracts::session::session_meta_cwd::SessionCwdChangePayload;
+use context_management_contracts::transcript::service::TranscriptService;
+use cordis_plugin_sdk::{
+    Context, Event, InjectSpec, Listener, Plugin, PluginRunContext, ResourceError, Service,
+    ServiceLookupError,
+};
 
-use crate::codeagent::session_meta_cwd::SessionMetaCwd;
+use crate::codeagent::session_meta_cwd::{CwdEventSink, SessionMetaCwd, SystemClock};
 
-impl Plugin for SessionMetaCwd {
+/// 日志 target。
+const LOG_TARGET: &str = "codeagent_session_meta_cwd";
+
+/// `session-meta-cwd` 的装配错误。
+#[derive(Debug, thiserror::Error)]
+pub enum SessionMetaCwdPluginError {
+    #[error("session-meta-cwd dependency unavailable")]
+    Lookup(#[from] ServiceLookupError),
+    #[error("session-meta-cwd resource registration failed")]
+    Resource(#[from] ResourceError),
+}
+
+/// `session-meta-cwd` 的 Cordis 入口。
+pub struct SessionMetaCwdPlugin;
+
+impl Plugin for SessionMetaCwdPlugin {
     type Config = ();
     type Input = ();
     type PrepareError = Infallible;
-    type ApplyError = ResourceError;
+    type ApplyError = SessionMetaCwdPluginError;
 
     fn name(&self) -> &str {
         SessionMetaCwdService::NAME
@@ -27,18 +69,72 @@ impl Plugin for SessionMetaCwd {
     }
 
     fn inject(&self, _input: &Self::Input) -> InjectSpec {
-        // 空实现阶段不依赖其它服务；真实实现按契约补 require::<S>() 。
+        // 会话工作目录经 session 读写、转录迁移经 transcript、元数据记录经 session-meta，都不可缺席。
         InjectSpec::none()
+            .require::<SessionService>()
+            .require::<TranscriptService>()
+            .require::<SessionMetaService>()
     }
 
     async fn apply(
         &self,
-        context: PluginRunContext,
+        ctx: PluginRunContext,
         _input: &Self::Input,
     ) -> Result<(), Self::ApplyError> {
-        context.provide(Arc::new(SessionMetaCwdService {
-            api: Box::new(*self),
-        }))?;
+        let session = ctx.service_snapshot::<SessionService>()?;
+        let transcript = ctx.service_snapshot::<TranscriptService>()?;
+        let meta = ctx.service_snapshot::<SessionMetaService>()?;
+        let cwd = SessionMetaCwd::new(
+            session,
+            transcript,
+            meta,
+            Arc::new(CordisCwdEventSink {
+                ctx: ctx.context().clone(),
+            }),
+            Arc::new(SystemClock),
+        );
+        // 新建会话时把工作目录写入 session-meta。写入在监听器里完成，发布 `session/created` 的一方
+        // 不等它。
+        let created = cwd.clone();
+        ctx.on(Listener::<SessionMetaCreateEvent>::new(
+            move |_ctx, payload: MetaCreatePayload| {
+                let created = created.clone();
+                async move {
+                    created.on_session_created(&payload.session_id).await;
+                    Ok(())
+                }
+            },
+        ))?;
+        // 会话删除后回收它的串行锁槽位：锁表不随会话数无限增长。
+        let reclaim = cwd.clone();
+        ctx.on(Listener::<SessionDeletedEvent>::new(
+            move |_ctx, payload: SessionDeletedPayload| {
+                let reclaim = reclaim.clone();
+                async move {
+                    reclaim.forget_session(&payload.session_id);
+                    Ok(())
+                }
+            },
+        ))?;
+        ctx.provide(Arc::new(SessionMetaCwdService { api: Box::new(cwd) }))?;
         Ok(())
+    }
+}
+
+/// 把 `cd` 完成事件转发到 Cordis 事件总线；订阅方失败只记 warn，不外溢到业务逻辑。
+struct CordisCwdEventSink {
+    ctx: Context,
+}
+
+impl CwdEventSink for CordisCwdEventSink {
+    fn directory_changed(&self, payload: SessionCwdChangePayload) {
+        if let Err(error) = self.ctx.emit::<SessionCwdChangeEvent>(payload) {
+            tracing::warn!(
+                target: LOG_TARGET,
+                event = SessionCwdChangeEvent::NAME,
+                error = %error,
+                "session_cwd_event_emit_failed"
+            );
+        }
     }
 }

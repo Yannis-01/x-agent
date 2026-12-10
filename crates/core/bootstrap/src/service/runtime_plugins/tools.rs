@@ -14,6 +14,11 @@ use codeagent_plugin_tool_fs::{
 use codeagent_plugin_tool_fs_search::{
     GlobOptions, GrepEngineOptions, ToolFsSearchConfig, ToolFsSearchPlugin,
 };
+use codeagent_plugin_tool_lsp::{
+    CallEdge, CallHierarchyItem, Hover, LanguageService, LspPosition, Symbol, SymbolLocation,
+};
+use codeagent_plugin_tool_lsp::{LspConfig, LspOptions, LspPlugin, NoGitignore};
+use codeagent_plugin_tool_notebook::{NotebookEditConfig, NotebookEditOptions, NotebookEditPlugin};
 use codeagent_plugin_tool_runtime::{ToolCatalogProviderInput, ToolCatalogProviderPlugin};
 use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
@@ -209,6 +214,39 @@ pub(super) async fn mount(
             },
         )
         .await?;
+        let mut notebook_options = NotebookEditOptions::new(cwd.to_path_buf());
+        notebook_options.allowed = vec![cwd.to_path_buf()];
+        mount_one(
+            runtime,
+            &mut mounted,
+            "codeagent.tool.notebook",
+            NotebookEditPlugin,
+            NotebookEditConfig {
+                scope: scope.clone(),
+                registration: registration("codeagent/tool/notebook-edit"),
+                options: notebook_options,
+            },
+        )
+        .await?;
+    }
+    // LSP 注册门控：语言服务宿主尚未落地时使用未连接的占位实现，工具登记后
+    // 每次调用都返回"未连接"的引导文本，而不是让工具从模型面消失。
+    if std::env::var_os("ENABLE_LSP_TOOL").is_none_or(|value| value != "0") {
+        mount_one(
+            runtime,
+            &mut mounted,
+            "codeagent.tool.lsp",
+            LspPlugin,
+            LspConfig {
+                scope: scope.clone(),
+                registration: registration("codeagent/tool/lsp"),
+                options: LspOptions::new(cwd.to_path_buf()),
+                language: Arc::new(NoLanguageService),
+                ignore: Arc::new(NoGitignore),
+                enabled: true,
+            },
+        )
+        .await?;
     }
     // Web access: one provider-neutral seam, the anonymous HTTP fetch provider
     // and the two model-facing tools. The limits are product policy owned by
@@ -332,6 +370,47 @@ fn registration(source: &str) -> ToolRegistrationOptions {
 
 fn nonzero(value: usize) -> NonZeroUsize {
     NonZeroUsize::new(value).expect("nonzero limit")
+}
+
+/// 未连接的语言服务占位实现：语言服务宿主尚未接入 Core 时使用。工具仍登记，
+/// 模型调用它时得到明确的"未连接"引导文本，而不是错误或静默失败。
+struct NoLanguageService;
+impl LanguageService for NoLanguageService {
+    fn is_connected(&self) -> bool {
+        false
+    }
+    fn definition(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn references(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn hover(&self, _path: &Path, _position: LspPosition) -> Option<Hover> {
+        None
+    }
+    fn document_symbols(&self, _path: &Path) -> Option<Vec<Symbol>> {
+        None
+    }
+    fn workspace_symbols(&self, _query: &str) -> Option<Vec<Symbol>> {
+        None
+    }
+    fn implementation(&self, _path: &Path, _position: LspPosition) -> Option<Vec<SymbolLocation>> {
+        None
+    }
+    fn call_hierarchy_prepare(
+        &self,
+        _path: &Path,
+        _position: LspPosition,
+    ) -> Option<Vec<CallHierarchyItem>> {
+        None
+    }
+    fn incoming_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
+        None
+    }
+    fn outgoing_calls(&self, _item: &CallHierarchyItem) -> Option<Vec<CallEdge>> {
+        None
+    }
+    fn did_change(&self, _path: &Path) {}
 }
 
 fn find_bash() -> Option<std::ffi::OsString> {

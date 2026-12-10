@@ -280,6 +280,20 @@ impl TranscriptApi for Transcript {
         Box::pin(async move { self.backend_for(session_id).await?.flush(session_id).await })
     }
 
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(async move {
+            // 迁移归后端：本层只按会话选型把请求路由到该会话唯一的后端。
+            self.backend_for(session_id)
+                .await?
+                .relocate_transcript(session_id, to_working_directory)
+                .await
+        })
+    }
+
     fn delete_transcript<'a>(
         &'a self,
         session_id: &'a SessionId,

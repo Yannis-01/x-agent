@@ -5,9 +5,10 @@
 //! 转录的异步步骤在锁释放后进行。
 //!
 //! [`SessionApi`] 只能有一个实现块，因此本模块的 `impl SessionApi for Session` 是一张转发表：
-//! 每个方法逐行转发到归属模块的固有方法（create/open/close/change_cwd/reset 在 `lifecycle.rs`，
-//! 消息读写与修订仲裁在 `message_api.rs`，会话列表/详情/导出与跨项目恢复判定在 `queries.rs`，
-//! 代理式检索在 `search.rs`），实现不写在这里。
+//! 每个方法逐行转发到归属模块的固有方法（create/open/close、工作目录读写（`get_cwd` /
+//! `change_cwd` / `get_workspace` / `get_workspace_id` / `get_create_cwd`）与 reset 在 `lifecycle.rs`，
+//! 消息读写与修订仲裁在 `message_api.rs`，
+//! 会话列表/详情/导出与跨项目恢复判定在 `queries.rs`，代理式检索在 `search.rs`），实现不写在这里。
 //!
 //! 锁序恒为"会话写锁 → 注册表锁"：先取会话写锁再短暂持有注册表锁，绝不反过来，也绝不把注册表
 //! 锁守卫带过 `await`。
@@ -24,19 +25,19 @@ use context_management_contracts::session::{
     AppendMessageError, CloseReport, CreateSessionParams, CrossProjectResumeResult,
     DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
     ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
-    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionError,
-    SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    MessageWriteError, ReplaceMessageError, ResetMessagesError, RewindMessageError,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::service::TranscriptService;
 use context_management_contracts::transcript::{AppendReceipt, TranscriptError};
-use core_contracts::{CancellationToken, SessionId};
+use core_contracts::{CancellationToken, SessionId, WorkspaceId};
 use tokio::sync::Mutex;
 
 use super::config::SessionConfig;
 use super::events::SessionEventSink;
 use super::ids;
 use super::message_api::is_locked;
-use super::registry::{Registry, SessionEntry, current_cwd};
+use super::registry::{Registry, SessionEntry};
 use super::search::SearchRanker;
 
 /// 日志 target。
@@ -373,7 +374,7 @@ impl SessionApi for Session {
     }
 
     fn get_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
-        self.with_entry(session_id, |entry| current_cwd(&entry.context).to_path_buf())
+        self.get_cwd(session_id)
     }
 
     fn change_cwd(
@@ -382,6 +383,25 @@ impl SessionApi for Session {
         target_dir: PathBuf,
     ) -> Result<PathBuf, SessionError> {
         self.change_cwd(session_id, target_dir)
+    }
+
+    fn get_workspace(&self, session_id: &SessionId) -> Result<SessionDirectory, SessionError> {
+        self.get_workspace(session_id)
+    }
+
+    fn get_workspace_id(
+        &self,
+        session_id: &SessionId,
+    ) -> Result<Option<WorkspaceId>, SessionError> {
+        self.get_workspace_id(session_id)
+    }
+
+    fn get_create_cwd(&self, session_id: &SessionId) -> Result<PathBuf, SessionError> {
+        self.get_create_cwd(session_id)
+    }
+
+    fn is_persistence_disabled(&self, session_id: &SessionId) -> Result<bool, SessionError> {
+        self.is_persistence_disabled(session_id)
     }
 
     fn close_session<'a>(

@@ -1,6 +1,9 @@
 //! transcript-jsonl 的后端装配：[`JsonlStore`] 把路径布局、单写者写队列、链逻辑、加载缓存与
-//! 摘要扫描接到 [`TranscriptStoreBackend`] 的 7 个方法之后，并提供配置指纹
+//! 摘要扫描接到 [`TranscriptStoreBackend`] 的 8 个方法之后，并提供配置指纹
 //! （[`TranscriptStoreBackend::config_fingerprint`]，供契约层裁决同类后端的幂等重注册）。
+//!
+//! `cd` 切换工作目录时的转录迁移在 [`relocate`] 模块：先 flush，再原子性尽量地搬主文件与会话目录，
+//! 成功后替换登记项，使后续读写落到新项目目录。
 //!
 //! # 状态布局
 //! - `sessions`：本进程已登记的会话——持久化启用时由 `create_transcripts` 创建（未登记且推导路径上没有文件时，先在
@@ -36,7 +39,12 @@
 //! - 末尾半行的修复（一次截断）与写队列的追加由写引擎的单写者锁串行：再次 `create_transcripts`
 //!   修复**已登记**会话的文件之前先 `wait_active_drain().await`（在任何 std 锁之前）；首次创建 / 采纳
 //!   时该文件在本进程里还没有任何入队，不必等。
-//! - 嵌套顺序只有 `runtime → engine.queues`（入队时）与 `sessions → path_cache`；写引擎从不
+//! - 迁移与写入路径共用会话级迁移锁 `relocate_locks`（`tokio::sync::RwLock`，与 `operation_locks`
+//!   一样是可跨 `.await` 持有的异步锁）：追加 / `create_transcripts` / `flush` 持读锁覆盖各自
+//!   "解析写入目标 → 入队或落盘"的段落，`relocate_transcript` 持写锁覆盖整个搬运动作
+//!   （互斥原因与锁序见 [`relocate`] 模块文档）。
+//! - 嵌套顺序只有 `runtime → engine.queues`（入队时）、`sessions → path_cache`，以及 `relocate` 锁在
+//!   它们之外（先取 `relocate` 锁，再取 std 锁）；写引擎、`LoadCache` 与 `relocate` 锁的持有者从不
 //!   反向获取本模块的锁，不会死锁。
 //!
 //! # 回执确定性
@@ -80,6 +88,7 @@ mod branch;
 mod config;
 mod delete;
 mod fork;
+mod relocate;
 mod repair;
 mod shared;
 pub use config::JsonlStoreConfig;
@@ -216,6 +225,10 @@ pub struct JsonlStore {
     /// 同一 operation_id 的并发追加串行化：后来者等待首个结果，而不是重复入队。
     #[allow(clippy::type_complexity)]
     operation_locks: Mutex<HashMap<(SessionId, OperationId), Arc<tokio::sync::Mutex<()>>>>,
+    /// 会话级迁移锁：写入路径（追加 / 创建 / flush）持读锁，`relocate_transcript` 持写锁，
+    /// 使"解析写入目标 → 入队或落盘"与"搬运文件 → 换登记项"严格互斥。表项随本 store 存活
+    /// （每个会话一项，与 `operation_locks` 同）。
+    relocate_locks: Mutex<HashMap<SessionId, Arc<tokio::sync::RwLock<()>>>>,
     /// 显式 uuid 的并发追加串行化：首个写入完成前，重复 uuid 不提前返回成功。
     uuid_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// 主文件已删但目录清理失败的删除目标：保留到目录清理成功，供重试。
@@ -238,6 +251,7 @@ impl JsonlStore {
             deleted: RwLock::new(HashSet::new()),
             receipts,
             operation_locks: Mutex::new(HashMap::new()),
+            relocate_locks: Mutex::new(HashMap::new()),
             uuid_locks: Mutex::new(HashMap::new()),
             pending_deletions: Arc::default(),
             path_cache: Mutex::new(HashMap::new()),
@@ -269,6 +283,20 @@ impl JsonlStore {
     /// 已登记会话的 `SessionState`。
     fn registered(&self, session_id: &SessionId) -> Option<Arc<SessionState>> {
         self.sessions.lock().unwrap().get(session_id).cloned()
+    }
+
+    /// 会话级迁移锁：迁移持写锁，写入路径持读锁。锁表被毒化时照常复用表内条目（与
+    /// `receipts` 一致）：迁移互斥不能因一次 panic 静默失效。
+    fn relocation_lock(&self, session_id: &SessionId) -> Arc<tokio::sync::RwLock<()>> {
+        let mut locks = self
+            .relocate_locks
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        Arc::clone(
+            locks
+                .entry(session_id.clone())
+                .or_insert_with(|| Arc::new(tokio::sync::RwLock::new(()))),
+        )
     }
 
     /// `(session_id, operation_id)` 已记录的回执。
@@ -390,6 +418,31 @@ impl JsonlStore {
             }
         }
     }
+
+    /// `flush` 的主体：**不取**迁移锁，供已经持写锁的迁移直接复用（读锁重入会自锁）。
+    /// 先主文件、再逐个已登记的子代理文件；全部尝试后返回首个写入错误，不让一个文件的故障掩盖
+    /// 其他文件仍未落盘。
+    async fn flush_queues(&self, session_id: &SessionId) -> Result<(), TranscriptError> {
+        let state = self
+            .locate_session_for_write(session_id, self.cfg.persistence_enabled)
+            .await?;
+        let mut files = vec![state.file.clone()];
+        files.extend(
+            state
+                .sidechains
+                .lock()
+                .unwrap()
+                .values()
+                .map(|agent| agent.file.clone()),
+        );
+        let mut first_error = None;
+        for file in &files {
+            if let Err(reason) = self.engine.flush_path(file).await {
+                first_error.get_or_insert(reason);
+            }
+        }
+        first_error.map_or(Ok(()), |reason| Err(io_error(session_id, reason)))
+    }
 }
 
 type ReceiptTable = Arc<Mutex<HashMap<(SessionId, OperationId), AppendReceipt>>>;
@@ -452,6 +505,10 @@ impl TranscriptStoreBackend for JsonlStore {
             if self.is_deleted(session_id) {
                 return Err(delete_fenced(session_id));
             }
+            // 迁移锁读锁：覆盖"取登记项 / 推导路径 → 修复并登记"。否则迁移搬完文件后，这里仍可能
+            // 按迁移前解析出的旧路径把（空）文件重建出来，而登记项已经指向新位置。
+            let relocation = self.relocation_lock(session_id);
+            let _relocation = relocation.read().await;
             // 已登记的会话沿用既有路径（修订计数与链状态保留）；否则由工作目录推导，推导路径上没有
             // 文件时先复用别的项目目录里同 ID 的既有转录（R36）。
             let registered = self.registered(session_id);
@@ -597,27 +654,11 @@ impl TranscriptStoreBackend for JsonlStore {
     ) -> BoxFuture<'a, Result<(), TranscriptError>> {
         Box::pin(async move {
             validate_session_id(session_id)?;
-            let state = self
-                .locate_session_for_write(session_id, self.cfg.persistence_enabled)
-                .await?;
-            // 先主文件，再逐个已登记的子代理文件：写队列的单写者锁让顺序 flush 安全；
-            // 全部尝试后再返回首个写入错误，不让一个文件的故障掩盖其他文件仍未落盘。
-            let mut files = vec![state.file.clone()];
-            files.extend(
-                state
-                    .sidechains
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .map(|agent| agent.file.clone()),
-            );
-            let mut first_error = None;
-            for file in &files {
-                if let Err(reason) = self.engine.flush_path(file).await {
-                    first_error.get_or_insert(reason);
-                }
-            }
-            first_error.map_or(Ok(()), |reason| Err(io_error(session_id, reason)))
+            // 迁移锁读锁：覆盖"解析会话位置 → 排空队列"。迁移的写锁因此不会插在两者之间把文件搬走，
+            // 排空也不会落到已被换掉的旧路径上。
+            let relocation = self.relocation_lock(session_id);
+            let _relocation = relocation.read().await;
+            self.flush_queues(session_id).await
         })
     }
 
@@ -628,6 +669,19 @@ impl TranscriptStoreBackend for JsonlStore {
     ) -> BoxFuture<'a, Result<DeleteReport, TranscriptError>> {
         Box::pin(self.delete_inner(session_id, await_deletion))
     }
+
+    /// `cd` 切换工作目录用的转录迁移：把会话主文件与子代理目录搬到新工作目录对应的项目目录。
+    ///
+    /// 语义见 trait 文档；实现细节（写锁 → flush → 等 drain → rename / copy+remove → 更新登记与路径
+    /// 索引）与锁序见 `relocate` 模块文档。
+    fn relocate_transcript<'a>(
+        &'a self,
+        session_id: &'a SessionId,
+        to_working_directory: &'a Path,
+    ) -> BoxFuture<'a, Result<(), TranscriptError>> {
+        Box::pin(self.relocate_inner(session_id, to_working_directory))
+    }
+
     fn list_transcripts(
         &self,
         limit: Option<u32>,
@@ -823,3 +877,7 @@ fn io_error(session_id: &SessionId, reason: impl fmt::Display) -> TranscriptErro
         reason: reason.to_string(),
     }
 }
+
+#[cfg(test)]
+#[path = "../../../tests/unit/codeagent/transcript_jsonl/store/tests.rs"]
+mod tests;

@@ -85,7 +85,7 @@ use context_management_contracts::session::{
     DeleteMessageError, ExportResponse, ForkError, ForkOptions, ForkOutcome, InsertMessageError,
     ListSessionsParams, Message, MessageId, MessageRange, MessageRevision, MessageView,
     ReplaceMessageError, ResetMessagesError, RewindMessageError, SessionApi, SessionContext,
-    SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
+    SessionDirectory, SessionError, SessionHandle, SessionInfo, SessionLogEntry, SessionResponse,
 };
 use context_management_contracts::transcript::transcript::MetadataEventSource;
 use context_management_contracts::{BoxFuture, SessionId};
@@ -745,7 +745,10 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id,
-                    workspace: context_management_contracts::session::session::SessionDirectory { id: None, cwd: Some(cwd.clone()) },
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: Some(cwd.clone()),
+                    },
                     original_cwd: cwd.clone(),
                     session_project_dir: cwd,
                     parent_session_id,
@@ -771,7 +774,10 @@ impl SessionApi for FakeSession {
             Ok(SessionHandle {
                 context: SessionContext {
                     session_id: session_id.clone(),
-                    workspace: context_management_contracts::session::session::SessionDirectory { id: None, cwd: Some(std::path::PathBuf::new()) },
+                    workspace: SessionDirectory {
+                        id: None,
+                        cwd: Some(std::path::PathBuf::new()),
+                    },
                     original_cwd: std::path::PathBuf::new(),
                     session_project_dir: std::path::PathBuf::new(),
                     parent_session_id: None,
