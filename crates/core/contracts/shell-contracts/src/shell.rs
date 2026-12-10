@@ -1,6 +1,7 @@
 //! Shell execution seam layered over `SubprocessExecutor` implementations.
 
 use core_contracts::CancellationToken;
+use std::sync::Arc;
 use std::{
     collections::BTreeMap, ffi::OsString, future::Future, path::PathBuf, pin::Pin, time::Duration,
 };
@@ -11,7 +12,7 @@ pub enum ShellKind {
     PowerShell,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ShellRequest {
     pub kind: ShellKind,
     pub script: String,
@@ -24,6 +25,10 @@ pub struct ShellRequest {
     /// reports empty streams; only a background producer that owns the file
     /// should request this.
     pub output_file: Option<PathBuf>,
+    /// Called with each chunk of merged output as it arrives, while the process
+    /// is still running. The provider invokes it from its reader task; callbacks
+    /// must be quick and must not block. The final outcome is unaffected.
+    pub on_output: Option<Arc<dyn Fn(&[u8]) + Send + Sync>>,
     pub cancellation: CancellationToken,
 }
 

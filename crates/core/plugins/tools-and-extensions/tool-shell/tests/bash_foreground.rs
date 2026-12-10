@@ -161,6 +161,62 @@ async fn bash_without_a_registry_times_out_and_terminates_the_command() {
     close(f).await;
 }
 
+/// 长命令运行满静默期后，每秒发布一次带输出快照的进度事件。
+#[tokio::test]
+async fn bash_streams_output_progress_for_long_running_commands() {
+    let f = Fixture::new().await;
+    let invocation = invoke(
+        &f,
+        call(
+            BASH_TOOL_NAME,
+            serde_json::json!({"command": "for i in 1 2 3; do echo line-$i; sleep 1; done", "timeout": 15000}),
+        ),
+    )
+    .await;
+    assert!(!result(&invocation).is_error);
+    let progress = f.progress.lock().unwrap().clone();
+    assert!(
+        progress.len() >= 2,
+        "expected progress snapshots, got {:?}",
+        progress.len()
+    );
+    let first = &progress[0];
+    assert_eq!(first.channel, "output");
+    let delta = &first.delta;
+    let full = delta["fullOutput"].as_str().unwrap();
+    assert!(full.contains("line-1"), "first snapshot: {full:?}");
+    assert!(!full.contains("line-3"), "first snapshot: {full:?}");
+    assert_eq!(delta["output"].as_str().unwrap(), full);
+    assert_eq!(delta["lineCount"], full.lines().count());
+    assert_eq!(delta["byteCount"], full.len());
+    assert!(delta["elapsedTime"].as_f64().unwrap() >= 2.0);
+    let last = progress.last().unwrap();
+    assert!(
+        last.delta["fullOutput"]
+            .as_str()
+            .unwrap()
+            .contains("line-3")
+    );
+    close(f).await;
+}
+
+/// 短命令在静默期内结束，不产生任何进度事件。
+#[tokio::test]
+async fn bash_emits_no_progress_for_short_commands() {
+    let f = Fixture::new().await;
+    let invocation = invoke(
+        &f,
+        call(
+            BASH_TOOL_NAME,
+            serde_json::json!({"command": "printf quick"}),
+        ),
+    )
+    .await;
+    assert!(!result(&invocation).is_error);
+    assert!(f.progress.lock().unwrap().is_empty());
+    close(f).await;
+}
+
 #[tokio::test]
 async fn bash_restart_after_a_timeout_is_explained_and_runs_as_a_task() {
     let jobs_dir = shell_environment::ShellTestDirectory::create();

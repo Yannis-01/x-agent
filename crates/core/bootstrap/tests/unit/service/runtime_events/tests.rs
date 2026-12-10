@@ -339,3 +339,30 @@ fn runtime_public_projection_preserves_wire_payloads_and_skips_unrenderable_even
     let skipped = RuntimePublicEvent::ToolCompleted(tool_call(ToolResult::Skipped));
     assert!(project_public_event(&skipped).unwrap().is_none());
 }
+
+#[test]
+fn runtime_public_projection_emits_tool_progress() {
+    use core_runtime_services::runtime_public_events::{RuntimePublicEvent, ToolCallProgress};
+    let event = RuntimePublicEvent::ToolProgress(ToolCallProgress {
+        session_id: SessionId::from("s"),
+        message_id: "msg-1".into(),
+        call_id: "call-1".into(),
+        output: "line\n".into(),
+        full_output: "line\n".into(),
+        elapsed_time: 3.0,
+        line_count: 1,
+        byte_count: 5,
+    });
+    let projected = project_public_event(&event).unwrap().unwrap();
+    assert_eq!(projected.event_type, "session.next.tool.progress");
+    assert_eq!(projected.session_id.as_deref(), Some("s"));
+    assert_eq!(projected.payload["sessionID"], "s");
+    assert_eq!(projected.payload["messageID"], "msg-1");
+    assert_eq!(projected.payload["callID"], "call-1");
+    assert_eq!(projected.payload["output"], "line\n");
+    assert_eq!(projected.payload["fullOutput"], "line\n");
+    assert_eq!(projected.payload["elapsedTime"], 3.0);
+    assert_eq!(projected.payload["lineCount"], 1.0);
+    assert_eq!(projected.payload["byteCount"], 5.0);
+    assert!(projected.payload["timestamp"].as_f64().unwrap() > 0.0);
+}

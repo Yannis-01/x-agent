@@ -81,6 +81,7 @@ fn spec(fixture: &Fixture, args: Vec<OsString>, cancellation: CancellationToken)
         merge_output: false,
         termination_grace: Duration::from_millis(100),
         cancellation,
+        on_output: None,
     }
 }
 

@@ -81,9 +81,23 @@ impl LoopEngine {
                 call_id: call.id.to_owned(),
                 tool: call.name.to_owned(),
                 input: call.input.clone(),
-                block,
+                block: block.clone(),
             },
         ));
+        // 进度事件由工具运行时在另一个任务里发出，监听器按调用编号回查这里登记的位置。
+        self.progress_sites.insert(
+            call.id.to_owned(),
+            super::engine::ToolProgressSite {
+                session_id: ctx.input.session_id.clone(),
+                message_id: block.message_id.clone(),
+                cancellation: ctx.input.cancellation.clone(),
+                scope: ctx
+                    .public_event_scope
+                    .as_ref()
+                    .map(|scope| scope.tool(call.id.to_owned())),
+                context: plugin_ctx.clone(),
+            },
+        );
         Self::report_emit_failure("loop.tool_call_started", emitted);
     }
 
@@ -136,6 +150,7 @@ impl LoopEngine {
         if let Some(scope) = scope {
             scope.close();
         }
+        self.progress_sites.remove(call.id);
         Self::report_emit_failure("loop.tool_call_completed", emitted);
     }
 }

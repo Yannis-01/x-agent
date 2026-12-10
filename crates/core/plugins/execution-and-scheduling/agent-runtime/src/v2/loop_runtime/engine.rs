@@ -11,8 +11,51 @@ use agent_runtime_contracts::execution_and_scheduling::{
 };
 use agent_runtime_contracts::services::execution_and_scheduling::LoopFactory;
 use cordis_plugin_sdk::{Event as _, PluginRunContext};
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 use tool_execution_contracts::ToolAuthority;
+
+/// Where a running tool call appears in the model reply, keyed by call id. The
+/// progress listener uses it to address `session.next.tool.progress`.
+#[derive(Default)]
+pub struct ToolProgressSites {
+    inner: Mutex<BTreeMap<String, ToolProgressSite>>,
+}
+
+#[derive(Clone)]
+pub struct ToolProgressSite {
+    pub(crate) session_id: core_contracts::SessionId,
+    pub(crate) message_id: String,
+    pub(crate) cancellation: core_contracts::CancellationToken,
+    pub(crate) scope: Option<core_runtime_services::event_scopes::EventScopeBinding>,
+    pub(crate) context: PluginRunContext,
+}
+
+impl ToolProgressSites {
+    pub(crate) fn insert(&self, call_id: String, site: ToolProgressSite) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert(call_id, site);
+    }
+
+    pub(crate) fn remove(&self, call_id: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(call_id);
+    }
+
+    pub(crate) fn get(&self, call_id: &str) -> Option<ToolProgressSite> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(call_id)
+            .cloned()
+    }
+}
 
 /// 复用已装配的阶段服务和扩展，每次创建句柄时重新绑定 Run。
 #[derive(Clone)]
@@ -24,6 +67,8 @@ pub struct LoopEngine {
     /// 宿主签发的工具权限域；工具目录查询与调用按它的根作用域发起。
     /// 未注入时不访问 Tool Runtime，只保留内置工具。
     pub(super) tool_authority: Option<Arc<ToolAuthority>>,
+    /// 正在执行的工具调用在模型回复里的位置，供进度监听器定位公开事件。
+    pub(super) progress_sites: Arc<ToolProgressSites>,
 }
 impl Default for LoopEngine {
     fn default() -> Self {
@@ -37,6 +82,7 @@ impl LoopEngine {
             limits: LoopLimits::default(),
             plugin_ctx: None,
             tool_authority: None,
+            progress_sites: Arc::new(ToolProgressSites::default()),
         }
     }
     /// 设置新建 Run 使用的预算，计数在各个 Run 内独立。
@@ -61,6 +107,17 @@ impl LoopEngine {
     pub fn with_plugin_ctx(mut self, plugin_ctx: PluginRunContext) -> Self {
         self.plugin_ctx = Some(plugin_ctx);
         self
+    }
+
+    /// 共享本次插件代次的工具调用位置表，进度监听器从这里回查公开事件的位置。
+    pub fn with_progress_sites(mut self, sites: Arc<ToolProgressSites>) -> Self {
+        self.progress_sites = sites;
+        self
+    }
+
+    /// 工具进度监听器按这里登记的调用位置发布公开事件。
+    pub(crate) fn progress_sites(&self) -> Arc<ToolProgressSites> {
+        Arc::clone(&self.progress_sites)
     }
 }
 

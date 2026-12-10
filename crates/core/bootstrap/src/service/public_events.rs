@@ -39,6 +39,7 @@ pub(super) fn catalog()
         "file_history.updated",
         "message.part.delta",
         "message.part.updated",
+        "session.next.tool.progress",
         "session.next.compaction.started",
         "session.next.compaction.delta",
         "session.next.compaction.ended",

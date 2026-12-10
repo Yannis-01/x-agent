@@ -105,6 +105,7 @@ pub(crate) async fn run(request: SearchProcess<'_>) -> Result<SubprocessOutcome,
             merge_output: false,
             termination_grace: request.grace,
             cancellation: stop.clone(),
+            on_output: None,
         })
         .map_err(failure)?;
     let waiting = process.wait();

@@ -344,6 +344,23 @@ pub(super) fn project_public_event(
                 serde_json::to_value(properties),
             )
         }
+        RuntimePublicEvent::ToolProgress(event) => (
+            "session.next.tool.progress",
+            event.session_id.to_string(),
+            serde_json::to_value(
+                core_wire::events::session::EventSessionNextToolProgressProperties {
+                    timestamp: now_ms() as f64,
+                    session_id: event.session_id.to_string(),
+                    message_id: event.message_id.clone(),
+                    call_id: event.call_id.clone(),
+                    output: event.output.clone(),
+                    full_output: event.full_output.clone(),
+                    elapsed_time: event.elapsed_time,
+                    line_count: event.line_count as f64,
+                    byte_count: event.byte_count as f64,
+                },
+            ),
+        ),
     };
     let payload =
         payload.map_err(|_| core_contracts::sse_event::EventAppendError::InvalidContext)?;
