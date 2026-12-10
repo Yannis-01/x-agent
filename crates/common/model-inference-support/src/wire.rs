@@ -18,10 +18,12 @@ use core_contracts::{
 use futures_util::{Stream, StreamExt};
 use model_access_contracts::inference::{
     AdapterCall, AdapterChunkStream, AttemptFailure, BlockHeader, Chunk, ContentBlock,
+    ContentBlockType,
     EncodeContext, EncodedRequest, Endpoint, Frame, FrameStream, HttpMethod, MessageContent,
     ModelReply, RawUpstreamError, RetryAdvice, Role, StopReason, ThinkingConfig,
     TransportPreference,
 };
+use std::collections::BTreeSet;
 use std::pin::Pin;
 use tool_execution_contracts::services::{TEXT_OPERATIONS, text_tool_name};
 
@@ -197,18 +199,25 @@ pub fn project_chunks(
 ) -> AdapterChunkStream {
     Box::pin(
         futures_util::stream::unfold(
-            (chunks, header, Vec::new(), None),
-            |(mut chunks, header, mut blocks, mut usage)| async move {
-                let mut output = Vec::with_capacity(2);
+            (chunks, header, Vec::new(), None, BTreeSet::new()),
+            |(mut chunks, header, mut blocks, mut usage, mut started_blocks)| async move {
+                let mut output = Vec::with_capacity(3);
                 match chunks.next().await? {
                     ModelChunk::Start(start) => {
                         let mut header = header.clone();
                         header.model_request_id = start.message_id.or(header.model_request_id);
                         header.resolved_model_id =
                             start.model_id.unwrap_or(header.resolved_model_id);
+                        started_blocks.clear();
                         output.push(Chunk::Start(header));
                     }
                     ModelChunk::TextDelta { block_index, text } => {
+                        if started_blocks.insert(block_index) {
+                            output.push(Chunk::BlockStart {
+                                block_index,
+                                r#type: ContentBlockType::Text,
+                            });
+                        }
                         output.push(Chunk::TextDelta { block_index, text });
                     }
                     ModelChunk::BlockCompleted {
@@ -216,6 +225,20 @@ pub fn project_chunks(
                         block,
                         validated_usage,
                     } => {
+                        if started_blocks.insert(block_index) {
+                            output.push(Chunk::BlockStart {
+                                block_index,
+                                r#type: match &block {
+                                    ModelContentBlock::Text { .. } => ContentBlockType::Text,
+                                    ModelContentBlock::ToolUse { id, name, .. } => {
+                                        ContentBlockType::ToolUse {
+                                            id: Some(id.clone()),
+                                            name: Some(name.clone()),
+                                        }
+                                    }
+                                },
+                            });
+                        }
                         if let Some(receipt) = validated_usage
                             && usage != Some(receipt)
                         {
@@ -245,7 +268,7 @@ pub fn project_chunks(
                         ));
                     }
                 }
-                Some((output, (chunks, header, blocks, usage)))
+                Some((output, (chunks, header, blocks, usage, started_blocks)))
             },
         )
         .flat_map(|chunks| futures_util::stream::iter(chunks.into_iter().map(Ok))),

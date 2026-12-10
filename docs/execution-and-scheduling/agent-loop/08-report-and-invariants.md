@@ -37,7 +37,7 @@ enum LoopOutcome {
 
 LoopReport::Completed 表示这个 Loop 正常结束，不表示 Runtime 必然结束整个 Execution。Runtime 仍可以根据 Follow-up 队列启动下一个 Loop。
 
-结果映射如下：正常完成且没有停止事实时为 `Completed`。达到预算、没有续推请求或收到内部停止请求时为 `Stopped`。Abort 受理后为 `Interrupted`。阶段、Finalize 或 Loop End 发生不可恢复错误时为 `Failed`。Runtime 只有在 `cleanup.safe_to_release = true` 时才回收 RunSlot。
+结果映射如下：正常完成且没有停止事实时为 `Completed`。达到预算或收到内部停止请求时为 `Stopped`。模型没有工具调用且扩展不要求继续时为 `Completed`。出错且扩展不要求继续时为 `Failed`。Abort 受理后为 `Interrupted`。阶段、Finalize 或 Loop End 发生不可恢复错误时为 `Failed`。Runtime 只有在 `cleanup.safe_to_release = true` 时才回收 RunSlot。
 
 `LoopReport.turns` 由 `LoopContext.turn_history` 按 `TurnId` 顺序生成 `TurnSummary`，不重新读取已经释放的当前 Turn。
 
@@ -74,7 +74,7 @@ Loop 的诊断输出一律通过 `tracing` 发出，target 固定为 `codeagent_
 8. Finalize 使用独立结算协议。
 9. Model Request 失败也必须进入 Finalize。
 10. 上下文超限等业务原因由外部模块通过 Continuation Waterfall 返回 `ContinuationResult`。
-11. Continuation Waterfall 返回 `ContinuationResult`，Turn End 事件完成后由 LoopEngine 根据 `is_continue` 决定是否开启下一 Turn。
+11. Continuation Waterfall 只在本轮出错或模型没有工具调用时调用，LoopEngine 根据扩展是否要求继续以及续推次数决定是否开启下一 Turn；本轮没有出错且有工具调用时不调用它，直接开启下一 Turn；本轮出错且用量未知时不询问扩展，直接以失败结束。
 12. Steering 完全不属于 Loop。
 13. AgentInstance Follow-up 与 Loop Turn Continuation 分层处理。
 14. Abort 和硬停止优先于任何续推。

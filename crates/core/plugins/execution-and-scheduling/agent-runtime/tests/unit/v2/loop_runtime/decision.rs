@@ -33,11 +33,11 @@ fn transient_error() -> LoopError {
 }
 
 #[test]
-fn a_final_answer_completes_and_tool_calls_continue() {
+fn a_final_answer_asks_and_tool_calls_continue() {
     let engine = LoopEngine::new();
     assert_eq!(
         engine.check_turn_end(&settled_turn(Vec::new(), Vec::new())),
-        TurnCheck::Decided(TurnDecision::Stop(LoopOutcome::Completed))
+        TurnCheck::Ask { fails: false }
     );
     assert_eq!(
         engine.check_turn_end(&settled_turn(
@@ -55,10 +55,10 @@ fn a_final_answer_completes_and_tool_calls_continue() {
 }
 
 #[test]
-fn an_error_asks_for_a_retry_only_once() {
+fn an_error_asks_unless_it_is_already_a_retry() {
     let engine = LoopEngine::new();
     let ctx = settled_turn(Vec::new(), vec![transient_error()]);
-    assert_eq!(engine.check_turn_end(&ctx), TurnCheck::Retry);
+    assert_eq!(engine.check_turn_end(&ctx), TurnCheck::Ask { fails: true });
     // 引擎决定重试这个错误之后，重试的那一轮再次出现同一个错误时不再重试。
     let retry_turn = settled_turn(Vec::new(), vec![transient_error()]);
     retry_turn

@@ -283,7 +283,8 @@ fn tool_result_message(tool_use_id: &str, result: &ToolResult) -> Message {
 /// 一条对话消息。ID、UUID 和时间戳留空，由会话服务在写入时补全。
 ///
 /// 例外是模型回复块对应的助手消息：它们的 ID 由 Loop 指定（见 [`block_message`]），其余字段仍留空。
-fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
+/// 追加输入也使用这个构造函数。
+pub(super) fn conversation_message(role: MessageRole, content: Vec<MessageBlock>) -> Message {
     Message {
         id: MessageId(String::new()),
         uuid: String::new(),
@@ -313,10 +314,12 @@ pub(super) const INTERRUPTION_NOTICE: &str = "[Request interrupted by user]";
 /// 构造终止说明：一条合成的用户消息，带 `agentInterrupted` 标记。
 ///
 /// 角色是用户，组装模型请求时按用户消息发送，与仓内压缩摘要的写法一致；
-/// `synthesized` 标明它不是用户输入的，`meta` 供客户端和导出识别。
+/// `synthesized` 标明它不是用户输入的，`meta` 供导出和读取会话历史的一方识别。
 pub(super) fn interruption_message() -> Message {
     let mut message = user_message(INTERRUPTION_NOTICE);
     message.synthesized = true;
+    // 终止说明只给模型看：会话服务不发布它的消息事件，客户端不会实时收到它。
+    message.is_mute = true;
     message.meta.insert(
         "agentInterrupted".to_owned(),
         Value::String("user".to_owned()),
