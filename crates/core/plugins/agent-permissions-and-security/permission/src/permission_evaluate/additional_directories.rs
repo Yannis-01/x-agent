@@ -9,6 +9,9 @@ use crate::contracts::permission::{
     AddAdditionalDirectory, AdditionalDirectory, AdditionalDirectorySource,
     ManageAdditionalDirectories, PermissionError, PermissionFuture, RemoveAdditionalDirectory,
 };
+use crate::contracts::services::permission::events::{
+    WorkingDirectoriesUpdatedProperties, WorkingDirectoryEntry, event_timestamp,
+};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
@@ -137,7 +140,12 @@ pub struct AdditionalDirectories {
     directories: Option<Arc<dyn ReadSessionDirectory>>,
     /// 用户级配置的写入入口；没有它时不能持久化。
     writer: Option<Arc<SettingsAdditionalDirectoryWriter>>,
+    /// 目录变化后的通知入口；没有它时只返回结果，不发布事件。
+    notifications: Option<DirectoryChangeNotification>,
 }
+/// 目录变化后的通知回调，参数是 `working_directories.updated` 事件的内容。
+pub type DirectoryChangeNotification =
+    Arc<dyn Fn(WorkingDirectoriesUpdatedProperties) + Send + Sync>;
 
 impl AdditionalDirectories {
     /// 创建管理入口。
@@ -152,7 +160,31 @@ impl AdditionalDirectories {
             settings,
             directories,
             writer,
+            notifications: None,
         }
+    }
+    /// 目录变化后调用这个回调发布 `working_directories.updated`。
+    pub fn with_notifications(mut self, notifications: DirectoryChangeNotification) -> Self {
+        self.notifications = Some(notifications);
+        self
+    }
+    /// 通知目录列表的变化：给出更新后的完整列表和这次变更是否持久化。
+    fn notify(&self, session_id: &str, persist: bool, directories: &[AdditionalDirectory]) {
+        let Some(notify) = &self.notifications else {
+            return;
+        };
+        notify(WorkingDirectoriesUpdatedProperties {
+            timestamp: event_timestamp(),
+            session_id: session_id.to_owned(),
+            directories: directories
+                .iter()
+                .map(|directory| WorkingDirectoryEntry {
+                    path: directory.path.to_string_lossy().into_owned(),
+                    source: directory.source.name().to_owned(),
+                })
+                .collect(),
+            persist,
+        });
     }
 
     /// 读取配置时使用的工作目录：请求指定了就用请求里的，否则用会话的工作目录。
@@ -254,7 +286,9 @@ impl ManageAdditionalDirectories for AdditionalDirectories {
             let directory = self
                 .directory(&request.session_id, request.directory.as_deref())
                 .await?;
-            self.list(&request.session_id, directory.as_deref()).await
+            let directories = self.list(&request.session_id, directory.as_deref()).await?;
+            self.notify(&request.session_id, request.persist, &directories);
+            Ok(directories)
         })
     }
 
@@ -299,7 +333,9 @@ impl ManageAdditionalDirectories for AdditionalDirectories {
                     }
                 }
             }
-            self.list(session_id, directory.as_deref()).await
+            let directories = self.list(session_id, directory.as_deref()).await?;
+            self.notify(session_id, request.persist, &directories);
+            Ok(directories)
         })
     }
 }

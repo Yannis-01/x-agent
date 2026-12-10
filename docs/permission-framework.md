@@ -329,12 +329,14 @@ create_permission_ask.rs 是内部实现，外部仍通过服务方法进入。�
 | `permission.timeout` | 请求等待超时后 | 请求 ID、超时原因；随后紧跟一条 `permission.replied`（reject） |
 | `permission.mode_changed` | 会话的权限模式切换后 | 会话 ID、切换后的模式、是否可用 |
 | `permission.rules_updated` | 规则增删后 | 按来源分组的允许、拒绝、询问规则 |
+| `working_directories.updated` | 会话的额外工作目录增删成功后 | 会话 ID、更新后的完整目录列表（每项含路径和来源）、这次变更是否持久化 |
 
 - 前三个事件由审批插件在提交状态事实的同一个发布点发出（`publish_permission_events.rs` 负责转换）。
 - `permission.mode_changed` 由权限插件在会话模式变化后发出；首次建立会话记录不算切换。
 - 创建会话时的权限模式随 `session/created` 的请求参数（`permissionMode`）转交，权限插件监听这个事件并把它记为该会话的初始模式。`-p --permission-mode` 和 HTTP `session.create` 的 `permissionMode` 走同一条路径；已经保存过的模式不会被它覆盖。
 - `permission.rules_updated` 由规则存储在提交变更后发出；内置规则不在分组里单独区分，按来源 `builtin` 分组。
 - 五个事件都会推送给客户端事件流。推送时 SDK 要求的字段一定存在，内部事件的附加字段（例如 `timestamp`）一并带上；`permission.timeout` 同时带 SDK 的 `requestId` 和内部的 `requestID`。
+- `working_directories.updated` 由权限插件在额外工作目录的增删接口成功后发出，定义与权限事件放在同一个共享契约文件。它给出的是更新后的完整列表而不是增量；请求带了持久化标记时 `persist` 为真。操作失败（例如删除不存在的目录）或只是查询时不发事件。这个事件总是属于某个会话。
 - `permission.rules_updated` 只在规则属于某个会话时带 `sessionID`。通过接口按目录增删规则属于工作区级变更，不带 `sessionID`，只能从全局事件流收到。
 - SDK 里另有 `permission.requested`，按约定不实现。
 - 被取消的请求（会话中止、级联拒绝）按 `reject` 通知。
