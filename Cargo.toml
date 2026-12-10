@@ -52,6 +52,7 @@ members = [
     "crates/core/plugins/execution-and-scheduling/agent-coordination",
     "crates/core/plugins/execution-and-scheduling/agent-runtime",
     "crates/core/plugins/execution-and-scheduling/background-jobs",
+    "crates/core/plugins/execution-and-scheduling/execution-plans",
     "crates/core/plugins/infrastructure/configuration-and-feature-flags",
     "crates/core/plugins/infrastructure/core-primitives",
     "crates/core/plugins/infrastructure/debug-sessions",

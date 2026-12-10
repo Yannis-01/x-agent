@@ -1114,6 +1114,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "codeagent-plugin-execution-plans"
+version = "0.1.0"
+dependencies = [
+ "context-management-contracts 0.1.0",
+ "core-contracts",
+ "core-plugin-catalog",
+ "cordis-plugin-sdk",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "codeagent-plugin-extension-context"
 version = "0.1.0"
 dependencies = [

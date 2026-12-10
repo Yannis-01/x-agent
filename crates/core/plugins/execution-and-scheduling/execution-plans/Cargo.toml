@@ -1,0 +1,23 @@
+[package]
+name = "codeagent-plugin-execution-plans"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Execution plans and goal continuation plugin"
+
+[package.metadata.codeagent]
+domain = "execution-and-scheduling"
+plugin_id = "execution_plans"
+logical_plugins = ["execution_plans"]
+
+[dependencies]
+context-management-contracts = { workspace = true }
+core-contracts = { workspace = true }
+core-plugin-catalog = { path = "../../../contracts/core-plugin-catalog" }
+cordis-plugin-sdk = { workspace = true }
+serde = { version = "1", features = ["derive"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt", "rt-multi-thread"] }
