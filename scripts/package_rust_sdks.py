@@ -2,21 +2,28 @@
 """Build and verify both Rust SDK crates using the exported public snapshots."""
 import argparse
 import json
-import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+
+from cargo_task import cargo_environment, exit_on_termination, run_task
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK = ROOT / "clients/agent-client-sdk/rust"
 
 
 def package(output):
+    workspace = json.loads(subprocess.check_output(
+        ["cargo", "metadata", "--no-deps", "--locked", "--format-version", "1"], cwd=ROOT))
+    build_dir = Path(workspace.get("build_directory") or workspace["target_directory"])
     output.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=output) as temporary:
         stage = Path(temporary).resolve()
+        target = stage / "cargo"
+        environment = cargo_environment(target, build_dir=build_dir)
         crates = []
         for edition in ("public", "full"):
             name = "codeagent-sdk" if edition == "public" else "codeagent-sdk-full"
@@ -30,17 +37,16 @@ def package(output):
                 manifest += '\n[lib]\nname = "codeagent_sdk"\n'
             (source / "Cargo.toml").write_text(manifest + "\n[workspace]\n")
             shutil.copy2(ROOT / "Cargo.lock", source)
-            subprocess.run([sys.executable, "-B", str(ROOT / "scripts/generate_rust_sdk.py"),
-                            "--edition", edition, "--from-source",
-                            "--output", str(source / "src/gen")], check=True)
-            target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target")).resolve()
-            subprocess.run(["cargo", "package", "--allow-dirty", "--target-dir", str(target)],
-                           cwd=source, check=True)
+            run_task([sys.executable, "-B", str(ROOT / "scripts/generate_rust_sdk.py"),
+                      "--edition", edition, "--from-source",
+                      "--output", str(source / "src/gen")], check=True)
+            run_task(["cargo", "package", "--allow-dirty", "--target-dir", str(target)],
+                     cwd=source, env=environment, check=True)
             metadata = subprocess.check_output(
-                ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=source)
+                ["cargo", "metadata", "--no-deps", "--format-version", "1"], cwd=source, env=environment)
             version = json.loads(metadata)["packages"][0]["version"]
             archive = target / "package" / f"{name}-{version}.crate"
-            crates.append(Path(shutil.copy2(archive, stage)))
+            crates.append(archive.replace(stage / archive.name))
         return [archive.replace(output / archive.name) for archive in crates]
 
 
@@ -61,4 +67,5 @@ def main():
 
 
 if __name__ == "__main__":
+    signal.signal(signal.SIGTERM, exit_on_termination)
     sys.exit(main())
