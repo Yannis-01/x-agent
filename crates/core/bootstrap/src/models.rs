@@ -167,9 +167,6 @@ pub struct ServerState {
     pub(crate) maintenance_dispatch: Option<crate::scheduler::MaintenanceDispatch>,
     /// 任务注册表；缺省表示本次启动没有装配后台任务插件。
     pub(crate) task_jobs: Option<Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>>,
-    /// 任务与子代理协调服务所在的 Cordis 上下文。协调服务会因依赖变化重启，
-    /// 接口按请求解析当前实例，而不是使用挂载时取得的旧副本。
-    task_context: Option<cordis_rs::Context>,
 }
 
 impl ServerState {
@@ -234,7 +231,6 @@ impl ServerState {
             session_directories: None,
             maintenance_dispatch: None,
             task_jobs: None,
-            task_context: None,
         }
     }
 
@@ -334,18 +330,6 @@ impl ServerState {
         service: Arc<codeagent_plugin_task_jobs::plugin::jobs::TaskJobsService>,
     ) {
         self.task_jobs = Some(service);
-    }
-
-    pub(crate) fn bind_task_context(&mut self, context: cordis_rs::Context) {
-        self.task_context = Some(context);
-    }
-
-    /// 子代理协调服务所在的上下文。只读恢复下不提供子代理恢复。
-    pub(crate) fn task_context(&self) -> Option<&cordis_rs::Context> {
-        if matches!(self.policy, PolicyBinding::Unavailable) {
-            return None;
-        }
-        self.task_context.as_ref()
     }
 
     /// 任务注册表。只读恢复下插件已退役，统一返回不可用。

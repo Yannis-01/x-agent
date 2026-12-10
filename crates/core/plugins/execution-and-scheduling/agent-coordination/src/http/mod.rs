@@ -9,7 +9,7 @@
 //!
 //! | Contract id | Method | Path | 端口 |
 //! |---|---|---|---|
-//! | `team.list` | GET | [`TEAM_LIST_PATH`] | [`crate::team::AgentTeam::list_teams`] |
+//! | `team.list` | GET | [`TEAM_LIST_PATH`] | [`AgentTeam::list_teams`] |
 //! | `team.set_member_modes` | PUT | [`TEAM_SET_MEMBER_MODES_PATH`] | `set_member_modes` |
 //! | `team.member.shutdown` | POST | [`TEAM_MEMBER_SHUTDOWN_PATH`] | `shutdown_member` |
 //! | `team.member.terminate` | DELETE | [`TEAM_MEMBER_TERMINATE_PATH`] | `terminate_member` |
@@ -26,11 +26,12 @@
 //!
 //! 鉴权由宿主访问中间件完成（令牌与 CSRF 都在那里），处理器只读 [`RequestPrincipal`]：
 //! `Extension<RequestPrincipal>` 缺席是 401。团队资源的归属校验沿用端口内部规则，处理器只补
-//! 作用域规则，且只在插件能证明归属时放行设备身份：
+//! 作用域规则：插件拿不到"这个团队/父会话属于哪个用户"的证据，无法替设备身份收窄范围，因此
+//! 七条路由上的 `Device` 一律 403：
 //!
-//! - `GET /api/v2/team`：`Device` 必须带 `session_id`（否则 403），`Launcher` 不带时拿到全集；
-//! - 其余六条路由（四条团队写 + 两条恢复）：路径参数是团队名或父会话标识，插件无法把它收窄到
-//!   设备所属用户的会话，因此 `Device` 一律 403，见 [`scoped_principal`]。
+//! - `GET /api/v2/team`：不取查询参数，`Launcher` 拿到全集，`Device` 一律 403；
+//! - 其余六条路由（四条团队写 + 两条恢复）：路径参数是团队名或父会话标识，`Device` 同样一律
+//!   403，见 `scoped_principal`。
 //!
 //! 参数提取（`Path`/`Query`）由 axum 在进入处理器之前完成，因此"路径或查询串本身不合法"会先于
 //! 缺少身份被拒绝；这与既有插件路由同一口径。
@@ -82,7 +83,7 @@ const MAX_BODY_BYTES: usize = 64 * 1024;
 ///
 /// 装配方在 `apply` 里把本代次的端口与档案交进来一次；[`Generation`] 持有它的克隆，处理器
 /// 因此不需要全局状态。`archive` 给四条需要调用方身份的路由用：它们从团队档案反查 leader 身份
-/// 来铸造 `CallerContext`（见 [`team::leader_caller`]）。
+/// 来铸造 `CallerContext`（见 `team::leader_caller`）。
 #[derive(Clone)]
 pub struct HttpServices {
     /// 团队端口：列表、模式批量切换、成员关闭/终止与消息投递。

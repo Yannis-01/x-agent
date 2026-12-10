@@ -15,7 +15,7 @@
 //! | `register` | `JobSpec { kind: Managed, label: description, owner: owner_session_id, parent_session_id, owning_turn: None, tool_call, attributes: 空, is_resume: false, termination: Unsupported, cancel: None, output: Append, output_limit: None, liveness: ActivityObserved }` |
 //! | `register` 回执 | `JobId → TaskId`；`LaunchContext.output_path → Option<OutputRef>` |
 //! | `progress` | `ProgressReport { last_tool_name: last_tool, description: None, usage: None, summary: None, attributes: 空 }` |
-//! | `finish` | 先 `append(摘要 + '\n')`，再 `finish(Terminal::Completed | Terminal::Failed, 摘要)` |
+//! | `finish` | 先 `append(摘要 + '\n')`，再 `finish(Terminal::Completed \| Terminal::Failed, 摘要)` |
 //! | `stop` | `Parent/User → StopCause::User`、`Shutdown/Crash → StopCause::System`；登记簿拒绝（`UnsupportedType`）时先按 `Failed` 结算任务再返回 |
 //! | 错误 | `NotFound → NotFound`、`QuotaExceeded → QuotaExhausted`、`InvalidSpec → InvalidInput`、其余（含 `Unavailable`）→ `Unavailable` |
 //! | 状态 | `Foreground/Running/Stopping → Running`、`Completed → Completed`、`Failed → Failed`、`Terminated → Stopped` |

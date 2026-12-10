@@ -1,8 +1,8 @@
 //! 两条子代理恢复路由：候选查询与批量恢复。
 //!
 //! 语义是**子代理语义**（设计 §7.7）：候选来自进程内派发台账的
-//! [`Subagent::query_recovery_candidates`]，恢复是
-//! [`Subagent::batch_recover`]——对每个被受理的标识走一次续命链路（逐个续跑），不是
+//! [`Subagent::query_recovery_candidates`](agent_coordination_contracts::subagent::Subagent::query_recovery_candidates)，恢复是
+//! [`Subagent::batch_recover`](agent_coordination_contracts::subagent::Subagent::batch_recover)——对每个被受理的标识走一次续命链路（逐个续跑），不是
 //! "重建可读记录"。
 //!
 //! # 字段按 `core-wire`
