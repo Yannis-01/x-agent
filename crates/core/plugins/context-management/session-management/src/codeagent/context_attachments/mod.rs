@@ -128,11 +128,11 @@ impl LifecycleCollect {
                 .model
                 .as_ref()
                 .map(|model| ModelRef {
-                    provider_id: model.provider.clone(),
+                    provider_id: Some(model.provider.clone()),
                     model_id: model.model.clone(),
                 })
                 .unwrap_or_else(|| ModelRef {
-                    provider_id: String::new(),
+                    provider_id: None,
                     model_id: String::new(),
                 }),
             query_source: QuerySource(query_source.to_string()),

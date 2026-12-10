@@ -151,10 +151,11 @@ impl RemoteModelsFetcher {
     ) -> io::Result<Self> {
         let connection = config.connection()?;
         let gateway = connect(connection.base_url, connection.bearer())?;
+        // 配置省略接入标识时按它唯一的接入取键，保持已有缓存行可用。
         let cache_key = cache_key(
             connection.base_url,
             connection.bearer(),
-            &config.default_model().provider_id,
+            config.provider_id(),
         );
         Ok(Self {
             source: ModelSource::Explicit(config),
@@ -608,7 +609,7 @@ fn cached_call_defaults(
     digest: &str,
 ) -> Option<ResolvedCallDefaults> {
     let payload = decode_payload(row?)?;
-    if payload.provider_id.as_deref() != Some(model.provider_id.as_str()) {
+    if payload.provider_id.as_deref() != model.provider_id.as_deref() {
         return None;
     }
     let entry = payload.models.into_iter().find(|entry| {

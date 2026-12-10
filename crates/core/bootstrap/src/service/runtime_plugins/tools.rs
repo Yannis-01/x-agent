@@ -18,6 +18,7 @@ use codeagent_plugin_tool_shell::{
     ShellExecutorConfig, ShellExecutorPlugin, ShellExecutorPluginConfig, ShellForegroundOptions,
     ShellToolConfig, ToolShellConfig, ToolShellPlugin,
 };
+use codeagent_plugin_tool_task_list::{TaskListConfig, TaskListPlugin};
 use codeagent_plugin_tool_web::{ToolWebConfig, ToolWebPlugin};
 use codeagent_plugin_web_fetch_http::{
     HttpFetchLimits, WebFetchHttpConfig, WebFetchHttpPlugin, WebRuntimePlugin,
@@ -79,6 +80,7 @@ pub(super) async fn mount(
     tools: &ToolRuntimeHandle,
     cwd: &Path,
     jobs: Option<Arc<dyn task_jobs_contracts::TaskJobs>>,
+    data_dir: &Path,
 ) -> io::Result<(ToolAssembly, Arc<LocalSubprocessHost>)> {
     let mut mounted = Vec::new();
     let scope = tools.authority.root_scope();
@@ -243,6 +245,24 @@ pub(super) async fn mount(
             scope: scope.clone(),
             fetch: registration("codeagent/tool/web-fetch"),
             search: registration("codeagent/tool/web-search"),
+        },
+    )
+    .await?;
+    // 任务清单工具与文件工具同一层级：每个会话的任务列表落在本机数据目录下，
+    // 工具本身登记到同一个根作用域。两轨都登记，启用门控决定模型看到哪一轨。
+    mount_one(
+        runtime,
+        &mut mounted,
+        "codeagent.tool.task-list",
+        TaskListPlugin,
+        TaskListConfig {
+            task_root: data_dir.join("tasks"),
+            scope: scope.clone(),
+            registrations: (0..5)
+                .map(|index| registration(&format!("codeagent/tool/task-list/{index}")))
+                .collect(),
+            // 当前默认是 TodoWrite 轨：任务双轨开关未接入前，Task 四件套保持不可见。
+            task_track_enabled: false,
         },
     )
     .await?;

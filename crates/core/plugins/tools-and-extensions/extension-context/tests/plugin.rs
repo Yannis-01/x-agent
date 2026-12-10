@@ -285,7 +285,7 @@ fn attachment_context(context_window: u64) -> AttachmentContext {
         messages: Vec::new(),
         context_window,
         model: ModelRef {
-            provider_id: "test".into(),
+            provider_id: Some("test".into()),
             model_id: "test-model".into(),
         },
     }

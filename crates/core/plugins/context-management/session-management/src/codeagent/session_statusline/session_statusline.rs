@@ -1,0 +1,266 @@
+//! `session-statusline` 的核心：按需向其他插件取数，组装状态简报。
+//!
+//! 状态简报（`StatusLineRequest`）是状态栏命令的输入。本组件不持有业务状态，每个字段都来自
+//! 另一个插件：服务端取到的值优先，服务端没有来源的字段保留请求体里客户端给出的值。
+//!
+//! | 字段 | 来源 | 取不到时 |
+//! |---|---|---|
+//! | `model` | 模型选择器的会话当前模型，其次转录里保存的模型，再次初始模型 | 保留请求体的值 |
+//! | `permissionMode` | 权限插件的 `SessionPermissionModeQueryService` | 保留请求体的值 |
+//! | `sessionName` | 会话查询的标题回退链 | 保留请求体的值 |
+//! | `contextWindow` | 计量服务：最近一次 API 用量、有效上下文窗口与当前占用 | 保留请求体的值 |
+//! | `exceeds200kTokens` | 最近一次 API 用量的输入与输出合计超过 200000 | 保留请求体的值 |
+//! | `vimMode`、`cost`、`addedDirs` | 没有服务端来源 | 保留请求体的值 |
+//!
+//! 当前占用取计量服务的统一入口 `get_token`：工具清单来自工具域的 `ToolCatalogService`，它
+//! 缺席时按空清单估算，当前占用不含工具定义。
+//!
+//! 尚未接入的部分（`TODO(session-statusline)`），每项都写明「缺什么」和「补上什么就能做」：
+//!
+//! | 缺的部分 | 现在的表现 | 没做的原因 | 解除条件 |
+//! |---|---|---|---|
+//! | 执行状态栏命令 | [`SessionStatusline::execute`] 固定返回失败 | 仓库里没有 `statusLine` 配置项，拿不到要执行的命令；运行用户配置的命令之前，还必须像 hooks 一样先确认「工作区受信任」且「没有停用全部 hooks」，这两个判断目前没有面向本组件的入口 | 配置域加上 `statusLine` 配置项，hook 域提供信任与停用判断；之后经 `ShellExecutorService` 执行命令 |
+//! | `cost`（本会话花费） | 保留请求体的值 | 没有任何服务统计会话花费 | 有服务提供会话花费统计 |
+//! | `addedDirs`（额外工作目录） | 保留请求体的值 | 没有任何服务提供会话的额外工作目录 | 有服务提供会话的额外工作目录 |
+//!
+//! `vimMode` 不是缺口：它只有 TUI 知道，按设计取请求体的值。
+
+use context_management_contracts::context::context_token_meter::{
+    ContextWindowLimits, NormalizedTokenUsage,
+};
+use context_management_contracts::context::service::ContextTokenMeterService;
+use context_management_contracts::pending_deps::ToolCatalogService;
+use context_management_contracts::session::Message;
+use context_management_contracts::session::service::SessionService;
+use cordis_plugin_sdk::Context;
+use core_contracts::{ModelRef, SessionId};
+use core_wire::requests::session::{StatusLineRequest, StatusLineRequestContextWindow};
+use core_wire::responses::session::StatusLineResponse;
+use permission_contracts::{QuerySessionPermissionMode, SessionPermissionModeQueryService};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+
+use crate::codeagent::model_service;
+
+/// `exceeds200kTokens` 的阈值：最近一次 API 用量的输入与输出合计超过它即为真。
+const EXCEEDS_TOKENS: u64 = 200_000_u64;
+
+/// 简报组装失败的原因。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StatuslineError {
+    /// 会话不存在。
+    NotFound,
+}
+
+/// 状态简报需要的用量数据。计量服务是实现方，测试可以用替身。
+pub trait StatuslineUsage: Send + Sync {
+    /// 最近一次 API 响应记录的用量；没有有效记录时为 `None`。
+    fn last_usage(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+    ) -> Option<NormalizedTokenUsage>;
+
+    /// 模型在这个会话下的有效上下文窗口。
+    fn window(&self, session_id: &SessionId, model: &ModelRef) -> Option<ContextWindowLimits>;
+
+    /// 当前上下文占用（输入侧 token）。
+    fn current_usage(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        model: &ModelRef,
+    ) -> Option<u64>;
+}
+
+/// 以计量服务为用量来源：任何读取失败都按取不到处理，由简报保留请求体的值。
+pub struct MeterUsage {
+    meter: Arc<ContextTokenMeterService>,
+    /// 工具清单服务：缺席时当前占用按空清单估算。
+    catalog: Option<Arc<ToolCatalogService>>,
+}
+
+impl MeterUsage {
+    /// 用计量服务构造；`catalog` 在场时当前占用计入这个会话的工具定义。
+    pub fn new(
+        meter: Arc<ContextTokenMeterService>,
+        catalog: Option<Arc<ToolCatalogService>>,
+    ) -> Self {
+        Self { meter, catalog }
+    }
+}
+
+impl StatuslineUsage for MeterUsage {
+    fn last_usage(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+    ) -> Option<NormalizedTokenUsage> {
+        self.meter
+            .api
+            .get_last_api_usage(session_id, messages)
+            .ok()
+            .flatten()
+    }
+
+    fn window(&self, session_id: &SessionId, model: &ModelRef) -> Option<ContextWindowLimits> {
+        self.meter
+            .api
+            .get_effective_context_window_size(session_id, model)
+            .ok()
+    }
+
+    fn current_usage(
+        &self,
+        session_id: &SessionId,
+        messages: &[Message],
+        model: &ModelRef,
+    ) -> Option<u64> {
+        let tools = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.api.list_tools(session_id).ok())
+            .unwrap_or_default();
+        // 阈值检查与上下文占用都必须走这个统一入口：API 用量锚点加锚点后追加消息的本地估算。
+        self.meter
+            .api
+            .get_token(session_id, messages, &tools, model, true)
+            .ok()
+    }
+}
+
+/// 状态简报的组装与状态栏命令的执行。
+#[derive(Clone)]
+pub struct SessionStatusline {
+    sessions: Arc<SessionService>,
+    /// 根访问视图：模型选择器可能晚于本组件发布，模型在调用时解析。
+    root: Context,
+    /// 权限模式查询服务；缺席时简报保留请求体的权限模式。
+    permission_mode: Option<Arc<SessionPermissionModeQueryService>>,
+    /// 用量来源；缺席时简报保留请求体的上下文窗口。
+    usage: Option<Arc<dyn StatuslineUsage>>,
+}
+
+impl SessionStatusline {
+    /// 用会话服务与根访问视图建立组件；其余来源按需接入。
+    pub fn new(sessions: Arc<SessionService>, root: Context) -> Self {
+        Self {
+            sessions,
+            root,
+            permission_mode: None,
+            usage: None,
+        }
+    }
+
+    /// 接入权限模式查询服务。
+    pub fn with_permission_mode_query(
+        mut self,
+        query: Arc<SessionPermissionModeQueryService>,
+    ) -> Self {
+        self.permission_mode = Some(query);
+        self
+    }
+
+    /// 接入用量来源。
+    pub fn with_usage(mut self, usage: Arc<dyn StatuslineUsage>) -> Self {
+        self.usage = Some(usage);
+        self
+    }
+
+    /// 为会话组装状态简报：服务端取到的值覆盖请求体，其余字段保持请求体的值。
+    ///
+    /// 会话不存在时返回 [`StatuslineError::NotFound`]。
+    pub async fn brief(
+        &self,
+        session_id: &SessionId,
+        request: StatusLineRequest,
+    ) -> Result<StatusLineRequest, StatuslineError> {
+        let session = self
+            .sessions
+            .api
+            .get_session(session_id)
+            .await
+            .map_err(|_| StatuslineError::NotFound)?;
+        // 消息读不出来时按空序列处理：简报里的用量字段只是取不到，不是整份简报失败。
+        let messages = self
+            .sessions
+            .api
+            .get_session_messages(session_id, None)
+            .map(|view| view.messages)
+            .unwrap_or_default();
+        let mut brief = request;
+        if let Some(model) =
+            model_service::session_model_or_transcript(&self.root, session_id).await
+        {
+            brief.model = Some(model.model_id.clone());
+            if let Some(usage) = &self.usage {
+                fill_context_window(&mut brief, usage.as_ref(), session_id, &messages, &model);
+            }
+        }
+        if let Some(query) = &self.permission_mode
+            && let Ok(mode) = query
+                .get_session_permission_mode(session_id.to_string())
+                .await
+        {
+            brief.permission_mode = Some(mode);
+        }
+        brief.session_name = session
+            .title
+            .filter(|title| !title.trim().is_empty())
+            .or(brief.session_name);
+        Ok(brief)
+    }
+
+    /// 用状态简报执行状态栏命令。
+    ///
+    /// TODO(session-statusline): 现在固定返回失败，不执行任何命令。缺两样东西：
+    /// 1. 要执行的命令——仓库里没有 `statusLine` 配置项，无从取得；
+    /// 2. 执行前的安全判断——运行用户配置的命令之前，要像 hooks 一样先确认工作区受信任、
+    ///    且没有设置「停用全部 hooks」，这两个判断目前没有面向本组件的入口。
+    ///
+    /// 两者补齐后，这里用简报渲染命令并经 `ShellExecutorService` 执行，把标准输出与退出码
+    /// 写进响应。
+    pub fn execute(&self, _brief: StatusLineRequest) -> StatusLineResponse {
+        StatusLineResponse {
+            output: None,
+            succeeded: false,
+            command: None,
+        }
+    }
+}
+
+/// 填充上下文窗口用量；窗口、最近一次用量与当前占用任一取不到时保持请求体的值。
+fn fill_context_window(
+    brief: &mut StatusLineRequest,
+    usage: &dyn StatuslineUsage,
+    session_id: &SessionId,
+    messages: &[Message],
+    model: &ModelRef,
+) {
+    let Some(window) = usage.window(session_id, model) else {
+        return;
+    };
+    let Some(last) = usage.last_usage(session_id, messages) else {
+        return;
+    };
+    let Some(current) = usage.current_usage(session_id, messages, model) else {
+        return;
+    };
+    // 提示词规模是模型实际读到的输入：含写入与命中的缓存部分。
+    let prompt = last
+        .input_tokens
+        .saturating_add(last.cache_creation_input_tokens)
+        .saturating_add(last.cache_read_input_tokens);
+    brief.exceeds200k_tokens = Some(prompt.saturating_add(last.output_tokens) > EXCEEDS_TOKENS);
+    let size = window.context_window as f64;
+    let used_percentage = (size > 0.0_f64).then(|| current as f64 * 100.0_f64 / size);
+    brief.context_window = Some(StatusLineRequestContextWindow {
+        total_input_tokens: Some(prompt as f64),
+        total_output_tokens: Some(last.output_tokens as f64),
+        context_window_size: Some(size),
+        current_usage: Some(current as f64),
+        used_percentage,
+        remaining_percentage: used_percentage.map(|used| 100.0_f64 - used),
+        additional_properties: BTreeMap::new(),
+    });
+}

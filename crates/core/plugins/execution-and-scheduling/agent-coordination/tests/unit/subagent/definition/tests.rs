@@ -517,7 +517,7 @@ fn effort_becomes_the_reasoning_effort_string() {
 #[tokio::test]
 async fn model_role_aliases_resolve_through_the_selection_service() {
     let selected = core_contracts::ModelRef {
-        provider_id: "zhipu".to_owned(),
+        provider_id: Some("zhipu".to_owned()),
         model_id: "glm5.4".to_owned(),
     };
     for alias in ["smallModel", "mainModel", "deepModel", "vlModel"] {
@@ -531,6 +531,23 @@ async fn model_role_aliases_resolve_through_the_selection_service() {
         assert_eq!(model.provider, "zhipu", "{alias}");
         assert_eq!(model.model, "glm5.4", "{alias}");
     }
+}
+
+#[tokio::test]
+async fn an_omitted_provider_from_the_selection_service_becomes_an_unspecified_provider() {
+    let selected = core_contracts::ModelRef {
+        provider_id: None,
+        model_id: "glm5.4".to_owned(),
+    };
+    let mut reviewer = definition("reviewer");
+    reviewer.config.model = Some("smallModel".to_owned());
+    let resolved = selector_layer(vec![reviewer], selected)
+        .resolve_definition(Some("reviewer"), &caller())
+        .await
+        .expect("the selection service resolves the alias");
+    let model = resolved.model.expect("the alias resolves to a model");
+    assert_eq!(model.provider, "");
+    assert_eq!(model.model, "glm5.4");
 }
 
 #[test]

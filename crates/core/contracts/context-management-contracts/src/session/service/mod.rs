@@ -14,6 +14,8 @@ pub mod session_history;
 pub mod session_meta;
 #[path = "../../service/session-meta-cwd/mod.rs"]
 pub mod session_meta_cwd;
+#[path = "../../service/session-meta-tag/mod.rs"]
+pub mod session_meta_tag;
 #[path = "../../service/session-meta-title/mod.rs"]
 pub mod session_meta_title;
 #[path = "../../service/session-revert/mod.rs"]
@@ -27,6 +29,7 @@ pub use session_fork::SessionForkService;
 pub use session_history::SessionHistoryService;
 pub use session_meta::SessionMetaService;
 pub use session_meta_cwd::SessionMetaCwdService;
+pub use session_meta_tag::SessionMetaTagService;
 pub use session_meta_title::SessionMetaTitleService;
 pub use session_revert::SessionRevertService;
 pub use session_worktree::SessionWorktreeService;

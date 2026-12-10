@@ -55,8 +55,12 @@ impl CustomModels {
         model: &ModelRef,
         scope: Option<&ModelRouteScope>,
     ) -> Result<Option<ProviderSnapshot>, ErrorCategory> {
+        // 省略接入标识的引用尚未绑定到具体接入，这里没有可查询的键。
+        let Some(provider_id) = model.provider_id.as_deref() else {
+            return Ok(None);
+        };
         if let (Some(projects), Some(scope)) = (self.project_snapshots.get(), scope)
-            && let Some(provider) = projects.output_provider(scope, &model.provider_id)?
+            && let Some(provider) = projects.output_provider(scope, provider_id)?
         {
             return Ok(Some(provider));
         }
@@ -64,7 +68,7 @@ impl CustomModels {
             .published
             .lock()
             .map_err(|_| ErrorCategory::Unavailable)?;
-        Ok(published.providers.get(&model.provider_id).cloned())
+        Ok(published.providers.get(provider_id).cloned())
     }
 
     pub async fn restore_catalogs(&self) {

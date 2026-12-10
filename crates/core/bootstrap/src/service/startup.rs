@@ -50,6 +50,7 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+use task_jobs_contracts::TaskEventRouting;
 
 mod storage;
 use context_management_contracts::session::{Message, MessageBlock, MessageRole};
@@ -1158,6 +1159,17 @@ fn permission_event_mappings(sessions: Arc<ServiceSessions>) -> Vec<ErasedMappin
     vec![asked, replied, timeout, mode_changed, rules_updated]
 }
 
+/// `task.*` 事件对外的属性：去掉只在进程内传递的 `_jobs_*` 路由与投递提示字段。
+pub(crate) fn task_event_public_payload<E: serde::Serialize>(
+    properties: &E,
+) -> Option<serde_json::Value> {
+    let mut value = serde_json::to_value(properties).ok()?;
+    let map = value.as_object_mut()?;
+    map.remove(TaskEventRouting::PARENT_FIELD);
+    map.remove(TaskEventRouting::ACKNOWLEDGED_FIELD);
+    Some(value)
+}
+
 /// 任务通知映射：`task.started` / `task.progress` / `task.notification` 按会话路由。
 ///
 /// 任务状态只存在于进程内的注册表，事件直接来自后台任务插件，不经过会话存储；
@@ -1182,13 +1194,19 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             payload,
         })
     }
+    fn public_payload<E>(properties: &E) -> Option<serde_json::Value>
+    where
+        E: serde::Serialize,
+    {
+        task_event_public_payload(properties)
+    }
     let started = {
         EventMapping::<TaskStarted>::new("task_started", move |properties| {
             notification::<TaskStarted>(
                 "task.started",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
@@ -1198,8 +1216,8 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             notification::<TaskProgress>(
                 "task.progress",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
@@ -1209,8 +1227,8 @@ fn task_event_mappings() -> Vec<ErasedMapping> {
             notification::<TaskNotification>(
                 "task.notification",
                 properties.session_id.clone(),
-                None,
-                serde_json::to_value(properties).ok()?,
+                properties.routing.parent_session_id.clone(),
+                public_payload(properties)?,
             )
         })
         .into()
@@ -1407,8 +1425,11 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
     use agent_runtime_contracts::services::execution_and_scheduling::events as ev;
     use codeagent_plugin_session_controller::SessionStatusEvent;
     use context_management_contracts::context::context_usage::{ContextUsage, ContextUsageEvent};
+    use context_management_contracts::session::service::file_backup::events::FileHistoryUpdatedEvent;
     use context_management_contracts::session::service::session_meta::SessionMetaUpdatedEvent;
-    use context_management_contracts::session::service::session_revert::events::MessageRemovedEvent;
+    use context_management_contracts::session::service::session_revert::events::{
+        MessageRemovedEvent, SessionRevertedEvent,
+    };
     use context_management_contracts::session::service::{
         MessageCreatedEvent, SessionClosedEvent, SessionCreatedEvent, SessionDeletedEvent,
         SessionStateRestoredEvent,
@@ -1422,6 +1443,8 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         CompactBoundaryEvent, CompactionDeltaEvent, CompactionEndedEvent, CompactionStartedEvent,
         SessionCompactedEvent,
     };
+    use core_wire::events::file_history::EventFileHistoryUpdatedProperties;
+    use core_wire::events::session::EventSessionRevertedProperties;
 
     /// 组装会话信息所需的登记数据：会话插件在创建或恢复会话时给出的目录和创建时刻。更新时刻
     /// 取当前时刻：通知总在变更之后发出。
@@ -1670,6 +1693,47 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
             notification.payload["messageID"] = serde_json::json!(payload.message_id.0.as_str());
             Some(notification)
         })
+        .into()
+    };
+    // 回退完成：`session.reverted`，带目标消息、轮内检查点与可选快照。
+    let session_reverted = {
+        EventMapping::<SessionRevertedEvent>::new(
+            "session_reverted",
+            move |payload: &context_management_contracts::session::session_revert::SessionRevertedPayload| {
+                let mut notification = identified("session.reverted", payload.session_id.as_str())?;
+                let properties = EventSessionRevertedProperties {
+                    session_id: payload.session_id.to_string(),
+                    message_id: Some(payload.message_id.0.clone()),
+                    part_id: payload.part_id.as_ref().map(|part_id| part_id.to_string()),
+                    snapshot: payload.snapshot.as_ref().map(|snapshot| {
+                        snapshot
+                            .iter()
+                            .map(|(key, value)| (key.clone(), value.clone()))
+                            .collect()
+                    }),
+                };
+                notification.payload = serde_json::to_value(properties).ok()?;
+                Some(notification)
+            },
+        )
+        .into()
+    };
+    // 文件历史变更：`file_history.updated`，载荷只带会话 ID（可选文件历史明细未发布）。
+    let file_history_updated = {
+        EventMapping::<FileHistoryUpdatedEvent>::new(
+            "file_history_updated",
+            move |payload: &context_management_contracts::session::file_backup::FileHistoryUpdatedPayload| {
+                let mut notification =
+                    identified("file_history.updated", payload.session_id.as_str())?;
+                notification.payload =
+                    serde_json::to_value(EventFileHistoryUpdatedProperties {
+                        session_id: payload.session_id.to_string(),
+                        file_history: None,
+                    })
+                    .ok()?;
+                Some(notification)
+            },
+        )
         .into()
     };
     let meta_updated = {
@@ -1930,6 +1994,8 @@ fn context_event_mappings(service_sessions: Arc<ServiceSessions>) -> Vec<ErasedM
         message_created,
         message_updated,
         message_removed,
+        session_reverted,
+        file_history_updated,
         meta_updated,
         state_changed,
         idle,

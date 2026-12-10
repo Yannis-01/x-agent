@@ -43,7 +43,7 @@ async fn test_catalog(runtime: &mut BuiltinRuntime, state: &mut ServerState, alt
             CatalogPlugin::default(),
             CatalogConfig {
                 default: ModelRef {
-                    provider_id: "deepseek".into(),
+                    provider_id: Some("deepseek".into()),
                     model_id: "model".into(),
                 },
                 providers,

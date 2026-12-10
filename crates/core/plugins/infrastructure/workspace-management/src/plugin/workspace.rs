@@ -73,6 +73,7 @@ impl Plugin for WorkspacePlugin {
             .map_err(io::Error::other)?;
         let registrar = http.registrar_for(&ctx)?;
         http::register(&ctx, &registrar, service.clone())?;
+        http::register_find(&ctx, &registrar, service.clone())?;
         listeners::mount(&ctx, state.clone())?;
         ctx.provide(Arc::new(service)).map_err(io::Error::other)?;
         let source: Arc<dyn SessionDirectorySource> = match &config.session_directory_source {

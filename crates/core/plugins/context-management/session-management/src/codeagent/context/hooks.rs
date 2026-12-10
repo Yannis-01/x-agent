@@ -1,24 +1,34 @@
-//! pre/post 决策 hook：单次 `query_with` 分发与 `Final` 覆盖项应用。
+//! pre/post 决策 hook：`waterfall` 分发与 `Final` 覆盖项应用。
 
 use super::*;
+use cordis_plugin_sdk::CallbackError;
 use model_access_contracts::inference::{SystemBlock, ToolSchema};
 
 impl Inner {
-    /// 发布 hook 并取第一个响应的决策；无人响应返回 `None`，即默认流程。
+    /// 发布决策 hook 并取链条给出的决策；分发失败返回 `None`，即默认流程。
     ///
-    /// 单次 `query_with` 分发：首个满足 predicate 的响应即胜出，`None` 表示透传。
+    /// `waterfall` 分发：`around` 订阅方不调用 `next` 即以自己的决策短路，先放行则可以再改写
+    /// 下游的决策；`mapper` 对载荷的改写只传给下游订阅方，要改变请求必须通过决策的覆盖项。
+    /// 无人决策时取 `passthrough`：不带覆盖项的 `Final`，应用后请求不变。
     /// 分发失败按 fail-open 告警并继续默认流程。
-    pub(super) async fn decide<E: Event>(&self, payload: E::Args) -> Option<E::Output>
+    pub(super) async fn decide<E: Event>(
+        &self,
+        payload: E::Args,
+        passthrough: impl Fn() -> E::Output + Send + Sync + 'static,
+    ) -> Option<E::Output>
     where
         E::Args: Clone,
     {
         match self
             .run
             .context()
-            .query_with::<E>(EventRouting::Broadcast, payload, |_| true)
+            .waterfall::<E, _, _>(payload, move |_| {
+                let decision = passthrough();
+                async move { Ok::<_, CallbackError>(decision) }
+            })
             .await
         {
-            Ok(decision) => decision,
+            Ok(decision) => Some(decision),
             Err(error) => {
                 tracing::warn!(
                     target: LOG_TARGET,

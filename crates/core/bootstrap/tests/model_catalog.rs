@@ -531,7 +531,7 @@ async fn start(
 fn catalog_config(upstream: SocketAddr) -> CatalogConfig<LoopbackModelProvider> {
     CatalogConfig {
         default: ModelRef {
-            provider_id: "first".into(),
+            provider_id: Some("first".into()),
             model_id: "model-a".into(),
         },
         providers: [

@@ -1,17 +1,30 @@
-//! `/workspaces` 的 HTTP 接口，对应契约 `workspaces.create`、`workspaces.list` 与
-//! `workspaces.get`；V1 与 V2 路径相同处理。
+//! `/workspaces` 与 `/find/file` 的 HTTP 接口，对应契约 `workspaces.create`、
+//! `workspaces.list`、`workspaces.get` 与 `find.files`；V1 与 V2 路径相同处理。
 //!
 //! 协议逻辑全部在 [`WorkspaceService`] 中实现，这里只做协议转换：入参和出参直接使用契约
-//! 类型，并把服务错误映射为带状态码和错误码的响应。
+//! 类型，校验契约未表达的字段约束，并把服务错误映射为带状态码和错误码的响应。
 
-use crate::workspace::{WorkspaceError, WorkspaceService};
-use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
+use crate::{
+    find::{DEFAULT_LIMIT, FindGuard, FindRequest, MAX_LIMIT},
+    workspace::{WorkspaceError, WorkspaceService},
+};
+use agent_plugin_http::{
+    ApiError, HttpRegistrar, Json, Method, OriginalUri, Path, Query, RequestDirectory,
+};
 use cordis_plugin_sdk::PluginRunContext;
+use core_wire::requests::find::{FindFilesQuery, FindFilesQueryType};
 use core_wire::requests::workspace::{
     WorkspacesCreateBody, WorkspacesGetPath, WorkspacesListQuery,
 };
+use core_wire::responses::find::FindFilesResponse200;
 use core_wire::responses::workspace::{Workspace, WorkspacePage};
 use std::io;
+
+/// `find.files` 的路径，不含版本前缀。
+const FIND_FILES_PATH: &str = "/find/file";
+
+/// 请求的 URI 类型。`OriginalUri` 解引用到它；本 crate 不直接依赖 axum。
+type Uri = <OriginalUri as std::ops::Deref>::Target;
 
 /// 协议版本前缀。
 const VERSIONS: [&str; 2] = ["/api/v1", "/api/v2"];
@@ -119,4 +132,113 @@ fn map_error(error: WorkspaceError) -> ApiError {
 
 fn invalid(message: &str) -> ApiError {
     ApiError::invalid_request("workspace.invalid_request", message)
+}
+
+/// 为当前代次登记 `find.files`，V1 与 V2 各一份。
+pub(crate) fn register_find(
+    ctx: &PluginRunContext,
+    registrar: &HttpRegistrar,
+    service: WorkspaceService,
+) -> io::Result<()> {
+    for prefix in VERSIONS {
+        let finding = service.clone();
+        registrar.register(
+            ctx,
+            Method::GET,
+            &format!("{prefix}{FIND_FILES_PATH}"),
+            move |uri: OriginalUri, directory: RequestDirectory| {
+                let finding = finding.clone();
+                async move { find(&finding, &uri, directory).await }
+            },
+        )?;
+    }
+    Ok(())
+}
+
+/// `GET /find/file`。未给出 `directory` 时，宿主解析出的请求工作目录作为默认目录。
+async fn find(
+    service: &WorkspaceService,
+    uri: &OriginalUri,
+    directory: RequestDirectory,
+) -> Result<Json<FindFilesResponse200>, ApiError> {
+    let (query, dirs) = parse(uri)?;
+    // 目录搜索尚未实现，与参考实现一致：契约接受 `type=directory`，但不遍历，返回空结果。
+    if matches!(query.field_type, Some(FindFilesQueryType::Directory)) {
+        return Ok(Json(Vec::new()));
+    }
+    let limit = match query.limit {
+        None => DEFAULT_LIMIT,
+        Some(limit) if (1..=MAX_LIMIT as i64).contains(&limit) => limit as usize,
+        Some(_) => return Err(invalid("limit must be between 1 and 200")),
+    };
+    // 请求在检索完成前结束时，守卫被丢弃，遍历随之停止。
+    let (_guard, cancelled) = FindGuard::new();
+    let paths = service
+        .find_files(
+            FindRequest {
+                directory: query.directory,
+                workspace: query.workspace,
+                query: query.query,
+                dirs,
+                limit,
+                default_directory: directory.as_path().to_path_buf(),
+            },
+            cancelled,
+        )
+        .await
+        .map_err(map_find_error)?;
+    Ok(Json(paths))
+}
+
+/// 解析查询参数并返回全部 `dirs` 的值。
+///
+/// 契约把 `dirs` 定义为字符串或字符串数组，但重复的查询参数无法经该类型解析。这里先
+/// 取出全部 `dirs`，其余参数仍按契约类型解析，未知字段和类型错误照常被拒绝。
+fn parse(uri: &OriginalUri) -> Result<(FindFilesQuery, Vec<String>), ApiError> {
+    let (filters, rest): (Vec<&str>, Vec<&str>) = uri
+        .query()
+        .unwrap_or("")
+        .split('&')
+        .filter(|pair| !pair.is_empty())
+        .partition(|pair| parameter_name(pair) == "dirs");
+    let dirs = filters
+        .iter()
+        .map(|filter| decode(filter.split_once('=').map_or("", |(_, value)| value)))
+        .collect();
+    // 保留其余参数的原始编码，交给契约类型解析。
+    let rest = if rest.is_empty() {
+        String::new()
+    } else {
+        format!("?{}", rest.join("&"))
+    };
+    let parsed = format!("http://host{FIND_FILES_PATH}{rest}")
+        .parse::<Uri>()
+        .ok()
+        .and_then(|rest| Query::<FindFilesQuery>::try_from_uri(&rest).ok())
+        .ok_or_else(|| invalid("Invalid query parameters"))?;
+    Ok((parsed.0, dirs))
+}
+
+/// 参数的名字，即第一个 `=` 之前经过解码的部分。
+fn parameter_name(pair: &str) -> String {
+    decode(pair.split('=').next().unwrap_or(pair))
+}
+
+/// 查询参数值的解码：`+` 表示空格，`%XX` 表示一个字节；无法解码的内容原样保留。
+fn decode(value: &str) -> String {
+    percent_encoding::percent_decode_str(&value.replace('+', " "))
+        .decode_utf8_lossy()
+        .into_owned()
+}
+
+fn map_find_error(error: crate::FindError) -> ApiError {
+    use crate::FindError;
+    match error {
+        FindError::NotDirectory => invalid("directory must be an existing directory"),
+        FindError::InvalidId => invalid("invalid workspace id"),
+        FindError::WorkspaceNotFound => invalid("workspace not found"),
+        FindError::Timeout => ApiError::internal("File search timed out"),
+        FindError::Unavailable => ApiError::internal("Workspace service is unavailable"),
+        FindError::WalkFailed => ApiError::internal("File search failed"),
+    }
 }

@@ -3,19 +3,26 @@
 //! 创建会话由 `session-controller` 负责；其余会话端点留在会话插件里，由 [`super::SessionPlugin`]
 //! 在 `apply` 中经 `HttpServerService` 注册，随插件的运行代次一起生效和退役。
 //!
+//! 删除会话的端点同样在这里注册。删除前的编排（等待在途的标题生成）属于
+//! `session-archive`：它反过来依赖会话服务，所以会话插件不把它声明成依赖，而是在请求时
+//! 解析——它在场时经它删除，不在场时直接走会话服务自己的删除管线。
+//!
 //! 契约里的会话与消息类型是进程内结构，不是传输类型；这里按对外 API 的字段名投影为 JSON。
 //! 错误统一使用 `ApiError` 信封：参数非法 400，会话不存在 404，其余 500。
 
 use super::super::session_view::{check_session_id, session_error, session_json};
 use crate::codeagent::compact::COMPACT_SUMMARY_PREFIX;
 use crate::codeagent::session::pre_compact;
+use crate::codeagent::session_archive::DELETE_TIMEOUT;
 use agent_plugin_http::{ApiError, HttpRegistrar, Json, Method, Path, Query};
 use configuration_and_feature_flags_contracts::services::SettingsProvider;
-use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::{SessionArchiveService, SessionService};
 use context_management_contracts::session::session::SessionScope;
+use context_management_contracts::session::session_archive::ArchiveError;
 use context_management_contracts::session::{
     ListSessionsParams, Message, MessageBlock, MessageKind, MessageRole, SessionError,
 };
+use cordis_plugin_sdk::Context;
 use core_contracts::SessionId;
 use serde::Deserialize;
 use std::{io, sync::Arc};
@@ -55,11 +62,14 @@ struct ListQuery {
 
 /// 把会话端点注册到当前运行代次的 HTTP 路由上：列出、查询、删除会话与读取消息，V1 与 V2
 /// 各注册一次，处理相同。
+///
+/// `root` 是根访问视图：删除时用它解析 `session-archive` 是否在场。
 pub(crate) fn register(
     ctx: &cordis_plugin_sdk::PluginRunContext,
     http: &HttpRegistrar,
     sessions: Arc<SessionService>,
     settings: Option<SettingsProvider>,
+    root: Context,
 ) -> io::Result<()> {
     for prefix in VERSIONS {
         let collection = format!("{prefix}/session");
@@ -79,13 +89,6 @@ pub(crate) fn register(
                 async move { get(&sessions, session_id).await }
             }
         })?;
-        http.register(ctx, Method::DELETE, &by_id, {
-            let sessions = Arc::clone(&sessions);
-            move |Path(session_id): Path<String>| {
-                let sessions = Arc::clone(&sessions);
-                async move { delete(&sessions, session_id).await }
-            }
-        })?;
         http.register(ctx, Method::GET, &message_path, {
             let sessions = Arc::clone(&sessions);
             let settings = settings.clone();
@@ -93,6 +96,15 @@ pub(crate) fn register(
                 let sessions = Arc::clone(&sessions);
                 let settings = settings.clone();
                 async move { messages(&sessions, settings.as_ref(), session_id).await }
+            }
+        })?;
+        http.register(ctx, Method::DELETE, &by_id, {
+            let sessions = Arc::clone(&sessions);
+            let root = root.clone();
+            move |Path(session_id): Path<String>| {
+                let sessions = Arc::clone(&sessions);
+                let root = root.clone();
+                async move { delete(&sessions, &root, session_id).await }
             }
         })?;
     }
@@ -146,15 +158,46 @@ async fn get(
 }
 
 /// 删除会话：关闭它，再删除它的元数据与转录文件。
-async fn delete(sessions: &SessionService, session_id: String) -> Result<Json<bool>, ApiError> {
+///
+/// `session-archive` 在场时经它删除：删除前先尽力等待在途的标题生成（AR-SA-04），再走会话
+/// 服务的删除管线。它不在场时直接调用会话服务的删除管线，两个路径返回相同的结果。
+async fn delete(
+    sessions: &SessionService,
+    root: &Context,
+    session_id: String,
+) -> Result<Json<bool>, ApiError> {
     check_session_id(&session_id)?;
     let session_id = SessionId::from(session_id);
+    if let Ok(archive) = root.get::<SessionArchiveService>() {
+        archive
+            .call_async(|archive, _| async move {
+                archive
+                    .api
+                    .delete_session(&session_id, DELETE_TIMEOUT)
+                    .await
+            })
+            .await
+            .map_err(|_| ApiError::internal("session deletion failed"))?
+            .map_err(archive_error)?;
+        return Ok(Json(true));
+    }
     sessions
         .api
         .delete_session(&session_id)
         .await
         .map_err(session_error)?;
     Ok(Json(true))
+}
+
+/// 经 `session-archive` 删除失败时按语义映射状态码。
+fn archive_error(error: ArchiveError) -> ApiError {
+    match error {
+        ArchiveError::InvalidSessionId => {
+            ApiError::invalid_request("session.invalid_request", "invalid session id")
+        }
+        ArchiveError::NotFound => ApiError::not_found("session.not_found", "session not found"),
+        ArchiveError::Persistence(_) => ApiError::internal("session deletion failed"),
+    }
 }
 
 /// 读取会话消息。会话未登记（例如进程重启后尚未加载，或已被关闭）时先从转录恢复：

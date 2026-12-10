@@ -371,7 +371,7 @@ fn attachment_context(session_id: &str) -> AttachmentContext {
         messages: Vec::new(),
         context_window: 200_000,
         model: ModelRef {
-            provider_id: "main".to_owned(),
+            provider_id: Some("main".to_owned()),
             model_id: "model-x".to_owned(),
         },
     }

@@ -109,9 +109,11 @@ fn notification_text(properties: &TaskNotificationProperties) -> String {
         "[task.notification] task {} status={}",
         properties.task_id, properties.status
     );
+    // `agent_type` 是工具自定义字段，由任务注册表原样透传，契约不再单独建模。
     if let Some(agent_type) = properties
-        .agent_type
-        .as_deref()
+        .attributes
+        .get("agent_type")
+        .and_then(serde_json::Value::as_str)
         .filter(|kind| !kind.is_empty())
     {
         text.push_str("\nagent_type: ");

@@ -1275,7 +1275,6 @@ fn task_notification(session: &str) -> TaskNotificationProperties {
     TaskNotificationProperties {
         session_id: session.into(),
         task_id: "task_web".into(),
-        agent_type: Some("subagent".into()),
         tool_use_id: Some("toolu_web".into()),
         status: "completed".into(),
         output_file: "C:/tmp/task_web.out".into(),
@@ -1283,6 +1282,10 @@ fn task_notification(session: &str) -> TaskNotificationProperties {
         usage: None,
         foreground: None,
         cancelled: None,
+        attributes: [(String::from("agent_type"), serde_json::json!("subagent"))]
+            .into_iter()
+            .collect(),
+        routing: Default::default(),
     }
 }
 

@@ -207,7 +207,7 @@ impl CatalogScope<'_> {
         if let Some(model_id) = target.model_id {
             if let Some(provider_id) = target.route {
                 return Ok(ModelRef {
-                    provider_id,
+                    provider_id: Some(provider_id),
                     model_id,
                 });
             }
@@ -221,7 +221,7 @@ impl CatalogScope<'_> {
                 .filter(|provider| provider.models.contains(&model_id))
                 .find_map(|provider| {
                     let model = ModelRef {
-                        provider_id: provider.id,
+                        provider_id: Some(provider.id),
                         model_id: model_id.clone(),
                     };
                     let available = self
@@ -286,7 +286,9 @@ impl CatalogScope<'_> {
                 )
                 .ok_or(MODEL_UNAVAILABLE)?,
         };
-        if target.route.is_some_and(|route| route != model.provider_id) {
+        if let Some(route) = target.route.as_deref()
+            && route != model.provider_id.as_deref().unwrap_or_default()
+        {
             return Err(CoreError::InvalidConfig);
         }
         Ok(model)

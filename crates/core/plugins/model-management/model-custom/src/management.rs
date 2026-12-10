@@ -120,24 +120,26 @@ impl ProviderManagement {
         scope: Option<&ModelRouteScope>,
         model: &ModelRef,
     ) -> io::Result<Option<String>> {
+        // 省略接入标识的引用尚未绑定到具体接入，这里没有可查询的键。
+        let Some(provider_id) = model.provider_id.as_deref() else {
+            return Ok(None);
+        };
         let published = self
             .published
             .lock()
             .map_err(|_| io::Error::other("provider publication is unavailable"))?;
         if let Some(project) = scope.and_then(|scope| published.projects.get(scope)) {
-            if let Some(provider) = project.providers.get(&model.provider_id) {
+            if let Some(provider) = project.providers.get(provider_id) {
                 return Ok(provider.model_names.get(&model.model_id).cloned());
             }
-            if project.legacy_provider_ids.contains(&model.provider_id) {
+            if project.legacy_provider_ids.contains(provider_id) {
                 return Ok(None);
             }
         }
-        Ok(provider_store::model_display_name(
-            &published.document,
-            &model.provider_id,
-            &model.model_id,
+        Ok(
+            provider_store::model_display_name(&published.document, provider_id, &model.model_id)
+                .map(str::to_owned),
         )
-        .map(str::to_owned))
     }
 
     /// 从同一份已发布配置中获取作用域内按接入和模型 ID 索引的显示名称。

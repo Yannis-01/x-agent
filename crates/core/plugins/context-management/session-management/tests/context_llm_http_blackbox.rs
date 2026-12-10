@@ -486,12 +486,13 @@ async fn suggestion_endpoint_returns_all_null_when_the_candidate_is_filtered() {
     assert_eq!(parsed.generation_request_id, None);
 }
 
-/// AR-RECAP-01 的线上证据：assistant 轮次低于 5 时返回 no-turn 并给出提示文案，
+/// AR-RECAP-01 的线上证据：对话轮次（模型回复加用户输入）低于 5 时返回 no-turn 并给出提示文案，
 /// 且不调用模型（假模型只配置了慢回复也不会被等待）。
 #[tokio::test]
 async fn recap_endpoint_reports_no_turn_below_the_minimum() {
     let session = Arc::new(FakeSession::new());
-    seed(&session, 4);
+    // 2 组「用户问 / 助手答」共 4 轮。
+    seed(&session, 2);
     let harness = Harness::start(
         Arc::clone(&session),
         Reply::After(Duration::from_millis(50), "不应发生"),

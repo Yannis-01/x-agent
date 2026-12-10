@@ -123,9 +123,9 @@ async fn calls_settled_at(calls: &ModelCallLog, count: usize) -> usize {
 // ─── 轮次门控（AR-RECAP-01） ───────────────────────────────────────────────────
 
 #[tokio::test]
-async fn fewer_than_five_llm_turns_returns_no_turn_without_calling_the_model() {
+async fn two_complete_turns_are_still_below_the_gate() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP - 1));
+    let session = session_with(conversation(2));
     let (recap, calls) = recap_with(
         &session,
         vec![fake_model(
@@ -135,6 +135,7 @@ async fn fewer_than_five_llm_turns_returns_no_turn_without_calling_the_model() {
             &log,
         )],
     );
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 4);
 
     let error = recap
         .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
@@ -149,12 +150,100 @@ async fn fewer_than_five_llm_turns_returns_no_turn_without_calling_the_model() {
 }
 
 #[tokio::test]
+async fn user_sends_count_towards_the_gate() {
+    // 3 轮完整对话：3 次模型回复加 3 次用户输入，正好达到 5 轮。
+    let log = ModelCallLog::default();
+    let session = session_with(conversation(3));
+    let (recap, calls) = recap_with(
+        &session,
+        vec![fake_model(
+            "main",
+            ModelRole::Main,
+            Reply::Text("回顾"),
+            &log,
+        )],
+    );
+
+    let generated = recap
+        .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
+        .await;
+
+    assert_eq!(generated, Ok("回顾".to_owned()));
+    assert_eq!(recorded_calls(&calls).len(), 1);
+}
+
+#[tokio::test]
+async fn an_unanswered_user_send_still_counts_as_a_turn() {
+    let log = ModelCallLog::default();
+    let mut messages = conversation(2);
+    messages.push(user_message("u3", "还没有回复的提问"));
+    let session = session_with(messages);
+    let (recap, calls) = recap_with(
+        &session,
+        vec![fake_model(
+            "main",
+            ModelRole::Main,
+            Reply::Text("回顾"),
+            &log,
+        )],
+    );
+
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 5);
+    assert_eq!(
+        recap
+            .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
+            .await,
+        Ok("回顾".to_owned())
+    );
+    assert_eq!(recorded_calls(&calls).len(), 1);
+}
+
+#[tokio::test]
+async fn attachments_and_boundaries_do_not_count_as_user_turns() {
+    let log = ModelCallLog::default();
+    let mut messages = conversation(2);
+    for index in 0..2 {
+        messages.push(message(
+            &format!("attach{index}"),
+            MessageRole::User,
+            MessageKind::Attachment,
+            vec![MessageBlock::Text("system reminder".to_owned())],
+        ));
+    }
+    messages.push(message(
+        "boundary",
+        MessageRole::User,
+        MessageKind::CompactBoundary,
+        Vec::new(),
+    ));
+    let session = session_with(messages);
+    let (recap, calls) = recap_with(
+        &session,
+        vec![fake_model(
+            "main",
+            ModelRole::Main,
+            Reply::Text("unused"),
+            &log,
+        )],
+    );
+
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 4);
+    assert_eq!(
+        recap
+            .generate_recap(&sid("s"), None, None, "op-1".into(), None, None)
+            .await,
+        Err(RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()))
+    );
+    assert!(recorded_calls(&calls).is_empty());
+}
+
+#[tokio::test]
 async fn repeated_response_ids_and_api_error_messages_do_not_count_as_turns() {
     let log = ModelCallLog::default();
-    let mut messages = conversation(3);
+    let mut messages = conversation(1);
     // 同一 API response 的重复记录只算一轮。
     messages.push(assistant_message("a1", "重复记录"));
-    messages.push(assistant_message("a2", "重复记录"));
+    messages.push(assistant_message("a1", "重复记录"));
     // API 错误消息不计数。
     let mut api_error = assistant_message("a4", "上游失败");
     api_error.is_api_error = true;
@@ -177,13 +266,14 @@ async fn repeated_response_ids_and_api_error_messages_do_not_count_as_turns() {
 
     assert_eq!(error, RecapError::NoTurn(NO_ENOUGH_MESSAGE.to_owned()));
     assert!(recorded_calls(&calls).is_empty());
-    assert_eq!(count_llm_turns(&session.messages_snapshot()), 3);
+    assert_eq!(count_llm_turns(&session.messages_snapshot()), 1);
+    assert_eq!(count_recap_turns(&session.messages_snapshot()), 2);
 }
 
 #[tokio::test]
 async fn five_unique_assistant_ids_pass_the_gate() {
     let log = ModelCallLog::default();
-    let mut messages = conversation(MIN_LLM_TURNS_FOR_RECAP);
+    let mut messages = conversation(MIN_TURNS_FOR_RECAP);
     messages.push(assistant_message("a1", "重复记录"));
     let session = session_with(messages);
     let (recap, _) = recap_with(
@@ -198,7 +288,7 @@ async fn five_unique_assistant_ids_pass_the_gate() {
 
     assert_eq!(
         count_llm_turns(&session.messages_snapshot()),
-        MIN_LLM_TURNS_FOR_RECAP
+        MIN_TURNS_FOR_RECAP
     );
     assert_eq!(
         recap
@@ -214,7 +304,7 @@ async fn five_unique_assistant_ids_pass_the_gate() {
 #[tokio::test]
 async fn fast_path_sends_the_wrapped_prompt_with_the_main_loop_model() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, calls) = recap_with(
         &session,
         vec![
@@ -265,7 +355,7 @@ async fn fast_path_sends_the_wrapped_prompt_with_the_main_loop_model() {
 async fn language_override_selects_the_prompt_variant() {
     for (language, expected) in [("zh", RECAP_PROMPT_ZH), ("en", RECAP_PROMPT_EN)] {
         let log = ModelCallLog::default();
-        let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+        let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
         let (recap, calls) = recap_with(
             &session,
             vec![fake_model(
@@ -346,7 +436,7 @@ fn every_prompt_is_wrapped_by_the_no_tools_markers() {
 #[tokio::test]
 async fn model_failures_map_to_api_errors() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, _) = recap_with(
         &session,
         vec![fake_model("main", ModelRole::Main, Reply::Fail, &log)],
@@ -364,7 +454,7 @@ async fn model_failures_map_to_api_errors() {
 async fn blank_and_non_text_replies_map_to_failed() {
     for reply in [Reply::Text("   "), Reply::Tool] {
         let log = ModelCallLog::default();
-        let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+        let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
         let (recap, _) = recap_with(
             &session,
             vec![fake_model("main", ModelRole::Main, reply, &log)],
@@ -381,7 +471,7 @@ async fn blank_and_non_text_replies_map_to_failed() {
 
 #[tokio::test]
 async fn a_missing_catalog_fails_the_generation() {
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let without_catalog = ContextRecap::without_catalog(session_service(&session), None);
     let empty = empty_catalog(model_ref("missing"));
     let with_empty_catalog =
@@ -399,7 +489,7 @@ async fn a_missing_catalog_fails_the_generation() {
 #[tokio::test]
 async fn a_cancelled_signal_returns_aborted_without_calling_the_model() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, calls) = recap_with(
         &session,
         vec![fake_model(
@@ -424,7 +514,7 @@ async fn a_cancelled_signal_returns_aborted_without_calling_the_model() {
 #[tokio::test]
 async fn an_in_flight_generation_is_aborted_by_the_signal() {
     let log = ModelCallLog::default();
-    let session = session_with(conversation(MIN_LLM_TURNS_FOR_RECAP));
+    let session = session_with(conversation(MIN_TURNS_FOR_RECAP));
     let (recap, calls) = recap_with(
         &session,
         vec![fake_model("main", ModelRole::Main, Reply::Hang, &log)],

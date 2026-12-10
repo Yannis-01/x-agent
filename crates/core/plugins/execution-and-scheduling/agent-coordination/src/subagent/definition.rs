@@ -104,7 +104,7 @@ pub trait SubagentDefinition: Send + Sync {
     /// 不可派发的定义（`Invalid`/`Unavailable`/`Conflict`/`Unsupported`）返回
     /// [`AgentCoordinationError::CatalogueUnavailable`]；`mode` 为
     /// [`AgentMode::Primary`] 的定义返回 [`AgentCoordinationError::AgentModeNotSubagent`]；
-    /// 模型别名解析不了返回 [`AgentCoordinationError::UnsupportedModelAlias`]。
+    /// 模型别名解析不了返回 [`AgentCoordinationError::ModelAliasUnresolved`]。
     ///
     /// `caller` 目前不参与解析（目录只按名称查定义）；参数保留是为了让派发链路把同一份调用方
     /// 身份一路带下去，将来需要按调用方限定可见定义时不必改这个契约。
@@ -217,8 +217,9 @@ pub fn resolve_model(
             .resolve_role_for_session(caller.session_id.as_str(), role)
             .map_err(|error| alias_unresolved(model, &error.to_string()))?;
         // 选模服务给的是模型域的路由标识；运行期类型另外承载请求旋钮，这里转换一次。
+        // 模型域省略接入标识时，运行期用空串表示"未指定"，由模型接入层按模型标识唯一匹配。
         return Ok(Some(ModelRef {
-            provider: routed.provider_id,
+            provider: routed.provider_id.unwrap_or_default(),
             model: routed.model_id,
             reasoning_effort: effort.map(reasoning_effort),
             max_tokens: None,

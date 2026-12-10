@@ -67,7 +67,7 @@ impl LoopbackModelService {
     /// 返回供推理调度使用的模型引用，由回环提供方 ID 和配置的模型 ID 组成。
     pub fn model_ref(&self) -> ModelRef {
         ModelRef {
-            provider_id: crate::PROVIDER_ID.into(),
+            provider_id: Some(crate::PROVIDER_ID.into()),
             model_id: self.provider.model.clone(),
         }
     }

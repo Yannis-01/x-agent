@@ -46,9 +46,10 @@ pub const META_AI_TITLE: &str = "ai_title";
 /// 元数据字段名：首条 prompt。
 pub const META_FIRST_PROMPT: &str = "first_prompt";
 /// 元数据字段名：标签。
-pub const META_TAG: &str = "tag";
+pub const META_TAG: &str = context_management_contracts::session::session_meta_tag::TAG_NAME;
 /// 归档会话的标签值。
-pub const ARCHIVED_TAG: &str = "archived";
+pub const ARCHIVED_TAG: &str =
+    context_management_contracts::session::session_meta_tag::ARCHIVED_TAG;
 /// 标题回退链的终点。
 pub const DEFAULT_TITLE: &str = "(session)";
 
@@ -513,6 +514,11 @@ fn assemble(
         metas,
     } = facts;
     let first_prompt = summary.and_then(|summary| summary.first_prompt.as_deref());
+    // 归档是标签语义：带 `archived` 标签的会话以转录的修改时间作为归档时间。
+    let archived = (meta_text(&metas, META_TAG) == Some(ARCHIVED_TAG))
+        .then_some(summary.map(|summary| summary.updated_at))
+        .flatten()
+        .map(|millis| millis.to_string());
     SessionResponse {
         info: SessionInfo {
             id: session_id.clone(),
@@ -522,7 +528,7 @@ fn assemble(
             time: SessionTime {
                 created: created.or_else(|| summary.map(|summary| summary.created_at)),
                 updated: summary.map(|summary| summary.updated_at),
-                archived: None,
+                archived,
             },
             parent_id,
         },

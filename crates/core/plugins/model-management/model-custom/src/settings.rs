@@ -392,7 +392,7 @@ impl CustomSettings {
             .zip(project.model)
             .or_else(|| user.provider.zip(user.model))
             .map(|(provider_id, model_id)| ModelRef {
-                provider_id,
+                provider_id: Some(provider_id),
                 model_id,
             });
         Ok(Self {
@@ -573,13 +573,13 @@ impl CustomSettings {
             .as_ref()
             .filter(|selected| {
                 registrations.iter().any(|registration| {
-                    registration.info.id == selected.provider_id
+                    selected.provider_id.as_deref() == Some(registration.info.id.as_str())
                         && registration.adapters.contains_key(&selected.model_id)
                 })
             })
             .cloned()
             .unwrap_or_else(|| ModelRef {
-                provider_id: first.info.id.clone(),
+                provider_id: Some(first.info.id.clone()),
                 model_id: first.info.default_model.clone(),
             });
         Ok(Some((default, registrations)))

@@ -103,6 +103,55 @@ fn other_completed_blocks_are_not_written() {
     assert!(block_message(&result, MESSAGE_ID).is_none());
 }
 
+/// 模型回复的用量只挂在一条消息上：缓存命中是输入的子集，写入时要从输入里拆出来单独记，
+/// 否则上下文估算会把它算两次。
+#[test]
+fn model_reply_usage_splits_cached_input_out_of_input() {
+    let block = text("我来看一下");
+    let message = block_message(&block, MESSAGE_ID).expect("正文块应当生成消息");
+    assert!(
+        message.usage.is_none(),
+        "内容块本身还没有用量：用量要等流结束才到"
+    );
+
+    let usage = ModelUsage {
+        input_tokens: 100,
+        output_tokens: 20,
+        cached_input_tokens: 40,
+        cost_micros: 0,
+    };
+    let message = with_usage(message, usage);
+    let written = message.usage.expect("挂上用量后消息应当带着它");
+
+    assert_eq!(written.input_tokens, 60, "输入只保留未命中缓存的部分");
+    assert_eq!(written.cache_read_input_tokens, 40, "缓存命中单独记");
+    assert_eq!(
+        written.cache_creation_input_tokens, 0,
+        "OpenAI 兼容协议没有缓存创建口径"
+    );
+    assert_eq!(written.output_tokens, 20);
+}
+
+/// 缓存命中多于输入时按 0 记，不产生回绕出来的巨大输入量。
+#[test]
+fn usage_never_subtracts_cached_input_below_zero() {
+    let block = text("我来看一下");
+    let message = block_message(&block, MESSAGE_ID).expect("正文块应当生成消息");
+    let usage = ModelUsage {
+        input_tokens: 10,
+        output_tokens: 1,
+        cached_input_tokens: 12,
+        cost_micros: 0,
+    };
+
+    let written = with_usage(message, usage)
+        .usage
+        .expect("挂上用量后消息应当带着它");
+
+    assert_eq!(written.input_tokens, 0);
+    assert_eq!(written.cache_read_input_tokens, 12);
+}
+
 #[test]
 fn user_message_is_one_conversation_text_block() {
     let message = user_message("帮我看看这个文件");

@@ -102,7 +102,7 @@ async fn probe_completes_once_through_the_prepared_model_route() {
 
     let reply = custom
         .probe(
-            model.provider_id,
+            model.provider_id.clone().unwrap(),
             None,
             || catalog.providers(),
             |deadline| {

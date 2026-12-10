@@ -3,8 +3,9 @@
 
 use crate::api::{self, ABORT_PATH, PROMPT_ASYNC_PATH, SESSION_STATUS_PATH};
 use agent_runtime_contracts::services::execution_and_scheduling::AgentRuntimeService;
+use context_management_contracts::session::service::SessionMetaTagService;
 use context_management_contracts::session::service::SessionMetaTitleService;
-use context_management_contracts::session::service::SessionService;
+use context_management_contracts::session::service::{SessionArchiveService, SessionService};
 use cordis_plugin_sdk::Listener;
 use core_runtime_services::http_server::{HttpServerService, RequestPrincipal};
 use permission_contracts::SessionPermissionModeSwitchService;
@@ -40,6 +41,10 @@ impl cordis_plugin_sdk::Plugin for SessionControllerPlugin {
             .optional::<SessionPermissionModeSwitchService>()
             // 更新会话里的标题由标题插件写入；没有挂载时 rename 按服务不可用处理。
             .optional::<SessionMetaTitleService>()
+            // 更新会话里的标签由标签插件写入；没有挂载时该字段按服务不可用处理。
+            .optional::<SessionMetaTagService>()
+            // 更新会话里的归档标记由归档插件写入；没有挂载时该字段按服务不可用处理。
+            .optional::<SessionArchiveService>()
     }
 
     async fn apply(&self, ctx: cordis_plugin_sdk::PluginRunContext, _: &()) -> io::Result<()> {

@@ -31,7 +31,7 @@ use core_wire::responses::session::{
 };
 use core_wire::responses::task::{TaskResource, TaskResourceStatus};
 use identity_and_credentials_contracts::TokenScope;
-use task_jobs_contracts::{JobId, JobStatus, StopCause, StopResult, TaskJobs};
+use task_jobs_contracts::{JobId, JobStatus, StopCause, StopResult};
 
 pub(crate) const LIST_PATH: &str = "/api/v2/task";
 pub(crate) const GET_PATH: &str = "/api/v2/task/{task_id}";
@@ -64,6 +64,7 @@ async fn list(
     let Some(jobs) = state.task_jobs() else {
         return unavailable();
     };
+    let jobs = jobs.registry();
     let mut resources: Vec<TaskResource> = Vec::new();
     let views = match &query.session_id {
         Some(session_id) => jobs.list(&core_contracts::SessionId::new(session_id.clone())),
@@ -89,6 +90,7 @@ async fn get_task(
     let Some(jobs) = state.task_jobs() else {
         return unavailable();
     };
+    let jobs = jobs.registry();
     let Some(view) = jobs.get(&JobId::new(task_id)) else {
         return not_found();
     };
@@ -107,6 +109,7 @@ async fn cancel(
     let Some(jobs) = state.task_jobs() else {
         return unavailable();
     };
+    let jobs = jobs.registry();
     let id = JobId::new(task_id);
     if jobs.get(&id).is_none() {
         return not_found();

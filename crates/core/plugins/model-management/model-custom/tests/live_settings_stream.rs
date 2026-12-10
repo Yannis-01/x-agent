@@ -69,7 +69,7 @@ async fn settings_model_streams_through_published_service() {
         )
         .unwrap()
         .unwrap();
-    assert_eq!(model.provider_id, "fixture");
+    assert_eq!(model.provider_id.as_deref(), Some("fixture"));
     assert_eq!(model.model_id, FIXTURE_MODEL);
 
     let chunks = stream_registered_model(model, registrations).await;
@@ -187,7 +187,10 @@ async fn sqlite_call_defaults_are_frozen_at_prepare_and_yield_to_explicit_values
             panic!("model catalog payload must be JSON text");
         };
         let mut payload: serde_json::Value = serde_json::from_str(payload).unwrap();
-        assert_eq!(payload["providerId"], model.provider_id.as_str());
+        assert_eq!(
+            payload["providerId"],
+            model.provider_id.as_deref().unwrap_or_default()
+        );
         let cached = &payload["models"][0];
         assert_eq!(cached["modelId"], model.model_id.as_str());
         assert_eq!(cached["output"], 512);

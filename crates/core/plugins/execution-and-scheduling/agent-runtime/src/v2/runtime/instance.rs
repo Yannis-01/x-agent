@@ -184,6 +184,8 @@ impl<H: LoopHandle + 'static> AgentInstance<H> {
             source: (!options.source.is_empty()).then(|| options.source.clone()),
             tool_policy: options.tool_policy.clone(),
             interactive: self.interactive,
+            // 继承树由 agent 协同按父会话索引填充；此处未接入，保持未知。
+            inheritance_tree: None,
         }
     }
     /// 状态机动作：校验通过才变更；返回本次迁移（Agent 事件 + 前后对外状态），

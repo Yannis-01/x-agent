@@ -1,18 +1,22 @@
 //! 把运行中产生的对话写回会话：轮次循环开始前写入用户输入，模型回复里每个内容块完成时各写入一条消息，
 //! 工具调用结束后把每个工具结果各写入一条消息。
+//!
+//! 模型回复的用量（usage）在流结束才拿到，所以只有本次回复的最后一个内容块带用量写入；
+//! 这条带用量的消息是后续上下文计量的锚点（见 `context-token-meter` 的 usage 锚点回溯）。
 
 use super::llm_request_invoke::result_text;
 use super::{LoopContext, LoopEngine};
 use agent_runtime_contracts::execution_and_scheduling::{ErrorPhase, LoopErrorReason, ToolResult};
 use context_management_contracts::{
     SessionId,
+    context::context_token_meter::NormalizedTokenUsage,
     pending_deps::ToolUseId,
     session::{
         Message, MessageBlock, MessageId, MessageKind, MessageRole, service::SessionService,
     },
 };
 use cordis_plugin_sdk::{PluginRunContext, ServiceLookupError, ServiceRef};
-use model_access_contracts::inference::ContentBlock;
+use model_access_contracts::inference::{ContentBlock, ModelUsage};
 use serde_json::Value;
 
 impl LoopEngine {
@@ -178,16 +182,38 @@ pub(super) fn block_message(block: &ContentBlock, message_id: &str) -> Option<Me
     Some(message)
 }
 
-/// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`。
+/// 给模型回复块对应的消息挂上本次回复的用量。
+///
+/// `ModelUsage` 的缓存命中是输入 token 的**子集**，而会话用量契约里的 `input_tokens`
+/// 不含缓存命中（上下文估算按 input + cache_creation + cache_read 求和）：不拆开会让
+/// 缓存命中被算两次，所以写入前把命中部分从输入里减掉、单独记进 `cache_read`。
+pub(super) fn with_usage(mut message: Message, usage: ModelUsage) -> Message {
+    message.usage = Some(NormalizedTokenUsage {
+        input_tokens: usage.input_tokens.saturating_sub(usage.cached_input_tokens),
+        output_tokens: usage.output_tokens,
+        // OpenAI 兼容协议没有缓存创建口径，缓存命中以外的输入都算普通输入。
+        cache_creation_input_tokens: 0,
+        cache_read_input_tokens: usage.cached_input_tokens,
+    });
+    message
+}
+
+/// 把模型回复里一个已完成的内容块写入会话，消息带上这次回复的标识 `message_id`；
+/// `usage` 只在本次回复的最后一个内容块上给出。
 /// 没有会话服务，或该内容块不需要写入时，什么也不做。
 pub(super) async fn append_completed_block(
     sessions: Option<&ServiceRef<SessionService>>,
     session_id: &SessionId,
     message_id: &str,
     block: &ContentBlock,
+    usage: Option<ModelUsage>,
 ) -> Result<(), String> {
     let (Some(sessions), Some(message)) = (sessions, block_message(block, message_id)) else {
         return Ok(());
+    };
+    let message = match usage {
+        Some(usage) => with_usage(message, usage),
+        None => message,
     };
     append_message(sessions, session_id, message).await
 }

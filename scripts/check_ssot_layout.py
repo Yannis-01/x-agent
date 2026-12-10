@@ -25,6 +25,8 @@ HOOKS_DESIGN_ADDITIONS={"hook_management"}
 PLUGIN_DESIGN_ADDITIONS={"plugin_management"}
 # The background task design adds one root-level L2 crate beside session-controller.
 TASK_JOBS_DESIGN_ADDITIONS={"task_jobs"}
+# The task list tool design adds one L2 crate in tools-and-extensions.
+TASK_LIST_DESIGN_ADDITIONS={"tool_task_list"}
 # The MCP sub-module design adds one L2 crate in tools-and-extensions.
 MCP_DESIGN_ADDITIONS={"mcp"}
 # The workspace management design adds one infrastructure L2 crate beside storage.
@@ -32,7 +34,7 @@ WORKSPACE_DESIGN_ADDITIONS={"workspace_management"}
 # Every design addition in one place; the expected count below derives from it.
 # The web access design adds a provider-neutral seam and swappable provider plugins.
 WEB_DESIGN_ADDITIONS={"tool_web", "web_fetch_http"}
-ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS
+ALL_DESIGN_ADDITIONS=MODEL_DESIGN_ADDITIONS|STORAGE_DESIGN_ADDITIONS|PERMISSION_DESIGN_ADDITIONS|CLI_DESIGN_ADDITIONS|TOOL_DESIGN_ADDITIONS|EXTENSION_DESIGN_ADDITIONS|SESSION_CONTROLLER_DESIGN_ADDITIONS|HOOKS_DESIGN_ADDITIONS|PLUGIN_DESIGN_ADDITIONS|TASK_JOBS_DESIGN_ADDITIONS|MCP_DESIGN_ADDITIONS|WORKSPACE_DESIGN_ADDITIONS|WEB_DESIGN_ADDITIONS|TASK_LIST_DESIGN_ADDITIONS
 def check_layout(root, members=None):
     root=root.resolve();data=json.loads((root/"contracts/core-plugins.json").read_text(encoding="utf-8"));problems=[]
     entries=data["plugins"];ids=[entry["plugin_id"] for entry in entries]

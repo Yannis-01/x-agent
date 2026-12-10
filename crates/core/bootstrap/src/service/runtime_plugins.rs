@@ -50,12 +50,17 @@ use codeagent_plugin_session_management::plugin::codeagent::file_backup::FileBac
 use codeagent_plugin_session_management::plugin::codeagent::session::{
     SessionDirectoryLookup, SessionPlugin,
 };
+use codeagent_plugin_session_management::plugin::codeagent::session_archive::{
+    SessionArchiveConfig, SessionArchivePlugin,
+};
 use codeagent_plugin_session_management::plugin::codeagent::session_export::SessionExportPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_fork::SessionForkPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_history::SessionHistoryPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta::SessionMetaPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_meta_tag::SessionMetaTagPlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_meta_title::SessionMetaTitlePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::session_revert::SessionRevertPlugin;
+use codeagent_plugin_session_management::plugin::codeagent::session_statusline::SessionStatuslinePlugin;
 use codeagent_plugin_session_management::plugin::codeagent::transcript_jsonl::TranscriptJsonl;
 use codeagent_plugin_session_management::storage::SessionDeletionFence;
 use codeagent_plugin_session_management::turn_storage::SqliteTurnAdmissionService;
@@ -79,8 +84,8 @@ use context_management_contracts::context::service::{
     ContextPromptSuggestionService, ContextRecapService, ContextService, ContextTokenMeterService,
 };
 use context_management_contracts::session::service::{
-    FileBackupService, SessionHistoryService, SessionMetaService, SessionMetaTitleService,
-    SessionRevertService, SessionService,
+    FileBackupService, SessionArchiveService, SessionHistoryService, SessionMetaService,
+    SessionMetaTagService, SessionMetaTitleService, SessionRevertService, SessionService,
 };
 use context_management_contracts::session_management::service::compact::{
     CompactAutoService, CompactLlmService, CompactService,
@@ -205,6 +210,7 @@ pub(super) async fn mount(
         state.tool_runtime.as_ref().expect("tool runtime"),
         &tool_cwd,
         Some(task_jobs.registry().clone()),
+        data_dir,
     )
     .await?;
     state.tool_assembly = Some(assembly);
@@ -520,8 +526,8 @@ pub(super) async fn mount_context(
     );
     // 可逆行为历史 → 文件备份 → 会话回退：三者按依赖顺序挂载。
     // session-history 只在内存登记 effects、回退时合并各服务的 SQLite 查询；file-backup 注册
-    // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 只依赖会话与
-    // session-history（文件回退经其编排）。
+    // file 变更服务并订阅 `PostToolUse` / `tool.execute.result`；session-revert 在 compact 之后
+    // 挂载，保证 `summarize` / `summarize_up_to` 能拿到 `CompactService`。
     runtime
         .mount_service::<_, SessionHistoryService>(SessionHistoryPlugin, ())
         .await?;
@@ -533,12 +539,22 @@ pub(super) async fn mount_context(
             },
         )
         .await?;
-    runtime
-        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
-        .await?;
     // 标题插件按创建请求里的 `title` 写入会话标题，并负责 AI 标题的门控；它依赖会话服务。
     runtime
         .mount_service::<_, SessionMetaTitleService>(SessionMetaTitlePlugin, ())
+        .await?;
+    // 标签插件是会话标签的唯一归属，并在 `pre/session-meta-change` 上拦截非法标签；它只依赖
+    // session-meta。
+    runtime
+        .mount_service::<_, SessionMetaTagService>(SessionMetaTagPlugin, ())
+        .await?;
+    // 归档插件提供归档、删除编排与过期清理，并注册删除会话的端点；它依赖会话服务与标签
+    // 服务，把标题服务（删除前等待标题生成）与 HTTP 服务声明为可选依赖。
+    runtime
+        .mount_service::<_, SessionArchiveService>(
+            SessionArchivePlugin,
+            SessionArchiveConfig::default(),
+        )
         .await?;
     // 导出插件把 v2 导出端点注册到当前运行代次：只经 transcript 读取，经会话与元数据服务解析
     // 输出目录与标题；它不发布服务，随插件代次注册和撤销。
@@ -569,6 +585,9 @@ pub(super) async fn mount_context(
         .await?;
     runtime
         .mount_service::<_, CompactService>(CompactPlugin, ())
+        .await?;
+    runtime
+        .mount_service::<_, SessionRevertService>(SessionRevertPlugin, ())
         .await?;
     runtime
         .mount_service::<_, CompactAutoService>(
@@ -605,6 +624,28 @@ pub(super) async fn mount_context_llm_services(runtime: &mut BuiltinRuntime) -> 
     runtime
         .mount_service::<_, ContextRecapService>(ContextRecapPlugin, ())
         .await?;
+    Ok(())
+}
+
+/// 挂载状态栏插件：它注册 `POST /api/v2/session/{session_id}/statusline`，简报里的权限模式与
+/// 上下文用量取自权限插件与计量服务。
+///
+/// 这些都是可选依赖，而 Cordis 只在 `apply` 时解析一次可选依赖，所以必须在权限插件、计量服务
+/// 与 HTTP 服务都发布之后挂载；[`mount_context_llm_services`] 之后是满足这一点的最早位置。
+/// 插件不发布服务，HTTP 服务缺席时没有任何效果，因此要求它进入 active 状态。
+pub(super) async fn mount_session_statusline(runtime: &mut BuiltinRuntime) -> io::Result<()> {
+    let state = runtime
+        .mount(
+            PluginId::from("session-statusline"),
+            SessionStatuslinePlugin,
+            (),
+        )
+        .await?;
+    if state != FiberState::Active {
+        return Err(io::Error::other(format!(
+            "built-in plugin session-statusline did not become active: {state:?}"
+        )));
+    }
     Ok(())
 }
 
@@ -791,60 +832,37 @@ pub(super) async fn retire(
 }
 
 /// 把注册表事件投影为 `task.*` 领域事件并发布到 Cordis 事件总线。
+///
+/// 注册表产出的属性已经带有归属与投递提示（`TaskEventRouting`，以 `_jobs` 前缀字段
+/// 序列化）；这里按事件类型还原成强类型属性后发布，SSE 映射负责剥离内部字段。
 fn emit_task_event(context: &cordis_rs::Context, event: &JobEvent) {
-    let payload = &event.properties;
-    let session_id = event.session_id.as_str().to_owned();
-    let parent = event
-        .parent_session_id
-        .as_ref()
-        .map(|id| id.as_str().to_owned());
-    let str_field = |name: &str| {
-        payload
-            .get(name)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned)
-    };
     let result = match event.event_type {
-        JobEventType::Started => context.emit::<TaskStarted>(TaskStartedProperties {
-            session_id,
-            task_id: event.task_id.as_str().to_owned(),
-            agent_type: str_field("agent_type"),
-            description: str_field("description").unwrap_or_default(),
-            tool_use_id: str_field("tool_use_id"),
-            task_type: str_field("task_type"),
-            workflow_name: str_field("workflow_name"),
-            prompt: str_field("prompt"),
-            run_id: str_field("run_id"),
-            turn_id: str_field("turn_id"),
-            parent_agent_id: None,
-        }),
-        JobEventType::Progress => context.emit::<TaskProgress>(TaskProgressProperties {
-            session_id,
-            task_id: event.task_id.as_str().to_owned(),
-            agent_type: str_field("agent_type"),
-            description: str_field("description").unwrap_or_default(),
-            tool_use_id: str_field("tool_use_id"),
-            usage: payload.get("usage").cloned(),
-            last_tool_name: str_field("last_tool_name"),
-            summary: str_field("summary"),
-        }),
+        JobEventType::Started => {
+            serde_json::from_value::<TaskStartedProperties>(event.properties.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|properties| {
+                    context
+                        .emit::<TaskStarted>(properties)
+                        .map_err(|error| error.to_string())
+                })
+        }
+        JobEventType::Progress => {
+            serde_json::from_value::<TaskProgressProperties>(event.properties.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|properties| {
+                    context
+                        .emit::<TaskProgress>(properties)
+                        .map_err(|error| error.to_string())
+                })
+        }
         JobEventType::Notification => {
-            context.emit::<TaskNotification>(TaskNotificationProperties {
-                session_id,
-                task_id: event.task_id.as_str().to_owned(),
-                agent_type: str_field("agent_type"),
-                tool_use_id: str_field("tool_use_id"),
-                status: str_field("status").unwrap_or_default(),
-                output_file: str_field("output_file").unwrap_or_default(),
-                summary: str_field("summary").unwrap_or_default(),
-                usage: payload.get("usage").cloned(),
-                foreground: payload
-                    .get("foreground")
-                    .and_then(serde_json::Value::as_bool),
-                cancelled: payload
-                    .get("cancelled")
-                    .and_then(serde_json::Value::as_bool),
-            })
+            serde_json::from_value::<TaskNotificationProperties>(event.properties.clone())
+                .map_err(|error| error.to_string())
+                .and_then(|properties| {
+                    context
+                        .emit::<TaskNotification>(properties)
+                        .map_err(|error| error.to_string())
+                })
         }
     };
     if let Err(error) = result {

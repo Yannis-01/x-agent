@@ -1521,14 +1521,14 @@ async fn prepared_chat_streams_with_or_without_tools_and_supports_json() {
                 .build(),
         );
     let model = ModelRef {
-        provider_id: "fixture".into(),
+        provider_id: Some("fixture".into()),
         model_id: "chat".into(),
     };
     let adapter: Arc<dyn ModelAdapter> = Arc::new(gateway.model(model.model_id.clone()).unwrap());
     let catalog = crate::model_catalog(
         model.clone(),
         vec![ModelProviderInfo {
-            id: model.provider_id.clone(),
+            id: model.provider_id.clone().unwrap(),
             name: "Fixture".into(),
             models: vec![model.model_id.clone()],
             default_model: model.model_id.clone(),

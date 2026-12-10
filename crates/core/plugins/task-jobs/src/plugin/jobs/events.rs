@@ -1,128 +1,18 @@
-//! 任务事件的传输投影与插件入口。
+//! 任务事件的出口与插件入口。
 //!
-//! 注册表只产出 [`JobEvent`]；这里定义与 JimmyLam2 契约对齐的 `task.*` 领域事件
-//! 类型，并把注册表事件投影上去。业务插件不接触 SSE 类型，映射到通知由装配方完成。
+//! `task.*` 领域事件类型定义在契约仓，这里重导出以保持既有导入路径不变。
 
 use super::registry::TaskJobsRegistry;
 use context_management_contracts::session::service::session::events::SessionClosedEvent;
 use cordis_plugin_sdk::{InjectSpec, Listener, ListenerOptions, Plugin, PluginRunContext, Service};
-use serde::Serialize;
 use std::{convert::Infallible, path::PathBuf, time::Duration};
 use task_jobs_contracts::TaskJobs;
 use task_jobs_contracts::TaskJobsConfig;
 
-/// `task.started` 的属性，字段与 `core_wire::events::task::EventTaskStartedProperties` 对齐。
-#[derive(Clone, Debug, Serialize)]
-pub struct TaskStartedProperties {
-    #[serde(rename = "sessionID")]
-    pub session_id: String,
-    pub task_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_use_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub task_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub workflow_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub prompt: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub run_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub turn_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub parent_agent_id: Option<String>,
-}
-
-impl TaskStartedProperties {
-    pub const EVENT_TYPE: &'static str = "task.started";
-}
-
-/// `task.started` 领域事件。
-#[derive(Clone, Debug)]
-pub struct TaskStarted {
-    pub properties: TaskStartedProperties,
-}
-
-impl cordis_plugin_sdk::Event for TaskStarted {
-    const NAME: &'static str = "task.started";
-    type Args = TaskStartedProperties;
-    type Output = ();
-}
-
-/// `task.progress` 的属性。
-#[derive(Clone, Debug, Serialize)]
-pub struct TaskProgressProperties {
-    #[serde(rename = "sessionID")]
-    pub session_id: String,
-    pub task_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
-    pub description: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_use_id: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub last_tool_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-}
-
-impl TaskProgressProperties {
-    pub const EVENT_TYPE: &'static str = "task.progress";
-}
-
-/// `task.progress` 领域事件。
-#[derive(Clone, Debug)]
-pub struct TaskProgress {
-    pub properties: TaskProgressProperties,
-}
-
-impl cordis_plugin_sdk::Event for TaskProgress {
-    const NAME: &'static str = "task.progress";
-    type Args = TaskProgressProperties;
-    type Output = ();
-}
-
-/// `task.notification` 的属性。`status` 取 completed / failed / stopped。
-#[derive(Clone, Debug, Serialize)]
-pub struct TaskNotificationProperties {
-    #[serde(rename = "sessionID")]
-    pub session_id: String,
-    pub task_id: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agent_type: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub tool_use_id: Option<String>,
-    pub status: String,
-    pub output_file: String,
-    pub summary: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub usage: Option<serde_json::Value>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub foreground: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cancelled: Option<bool>,
-}
-
-impl TaskNotificationProperties {
-    pub const EVENT_TYPE: &'static str = "task.notification";
-}
-
-/// `task.notification` 领域事件。
-#[derive(Clone, Debug)]
-pub struct TaskNotification {
-    pub properties: TaskNotificationProperties,
-}
-
-impl cordis_plugin_sdk::Event for TaskNotification {
-    const NAME: &'static str = "task.notification";
-    type Args = TaskNotificationProperties;
-    type Output = ();
-}
+pub use task_jobs_contracts::{
+    TaskNotification, TaskNotificationProperties, TaskProgress, TaskProgressProperties,
+    TaskStarted, TaskStartedProperties,
+};
 
 /// 插件配置：注册表参数、输出根目录与事件出口。
 pub struct TaskJobsPluginConfig {

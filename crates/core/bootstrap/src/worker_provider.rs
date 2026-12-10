@@ -43,7 +43,7 @@ impl VerifiedWorkerProvider {
 
     pub(crate) fn model_ref(&self) -> ModelRef {
         ModelRef {
-            provider_id: self.route.identity.plugin_id.to_string(),
+            provider_id: Some(self.route.identity.plugin_id.to_string()),
             model_id: self.capability.clone(),
         }
     }

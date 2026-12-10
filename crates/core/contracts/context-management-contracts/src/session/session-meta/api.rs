@@ -34,6 +34,31 @@ pub trait SessionMetaApi: Send + Sync {
         params: SetSessionMetaParams,
     ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>>;
 
+    /// 写入一项会话元数据，会话未在本进程打开时同样生效。
+    ///
+    /// 标签、归档这类编辑面向列表里的全部会话，其中包括服务重启后尚未加载的会话。这样的
+    /// 会话没有活跃登记，[`Self::set_session_meta`] 会返回 `NotActive`；本方法改为不经活跃
+    /// 登记直接提交：事实照常追加到转录、`change.pre` / `change.post` 照常触发、
+    /// projection-cache 照常刷新，只是不在内存里保留该会话的投影。会话已打开时行为与
+    /// [`Self::set_session_meta`] 完全相同。
+    ///
+    /// # 参数
+    /// - `params`：同 [`Self::set_session_meta`]。
+    /// # 返回值
+    /// 成功返回 `MetaReceipt`；被 hook 拦截返回 `Rejected`；预期修订不符返回 `Stale`；事件
+    /// 提交失败返回 `Persist`；会话正在关闭返回 `NotActive`（没有落任何事件）。
+    ///
+    /// 调用方须先确认会话存在。会话在本进程被删除后，转录层的删除屏障会拒绝后续追加，
+    /// 已删除的会话不会因为一次离线写入重新出现。
+    ///
+    /// 默认实现等同于 [`Self::set_session_meta`]：不支持离线写入的实现保持只许活跃会话。
+    fn set_session_meta_detached<'a>(
+        &'a self,
+        params: SetSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        self.set_session_meta(params)
+    }
+
     /// 读取一项会话元数据。
     /// # 参数
     /// - `session_id`：目标会话 ID。
@@ -73,6 +98,17 @@ pub trait SessionMetaApi: Send + Sync {
         &'a self,
         params: DeleteSessionMetaParams,
     ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>>;
+
+    /// 删除一项会话元数据，会话未在本进程打开时同样生效；口径同
+    /// [`Self::set_session_meta_detached`]。
+    ///
+    /// 默认实现等同于 [`Self::delete_session_meta_key`]。
+    fn delete_session_meta_key_detached<'a>(
+        &'a self,
+        params: DeleteSessionMetaParams,
+    ) -> BoxFuture<'a, Result<MetaReceipt, MetaError>> {
+        self.delete_session_meta_key(params)
+    }
 
     /// 删除会话的全部元数据行与缓存。由 `session-archive` 在转录删除屏障之后协调调用；
     /// 本方法不追加墓碑事件（整会话删除的事实是转录本身）。
