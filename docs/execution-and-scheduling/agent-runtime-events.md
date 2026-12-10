@@ -176,7 +176,7 @@
 | --------------------------------- | --------------------------- | ---------------------- | ----------------------------- |
 | `agent-runtime/loop.lifecycle`    | `LoopLifecycleWaterfall`    | 生命周期钩子 → `LoopPayload` | Loop 开始前、每轮开始前、每轮结束后、Loop 结束前 |
 | `agent-runtime/loop.phase`        | `LoopPhaseWaterfall`        | 阶段钩子 → `LoopPayload`   | 每个业务阶段的前置链和后置链                |
-| `agent-runtime/loop.continuation` | `LoopContinuationWaterfall` | 轮次摘要 → `Continuation`  | 轮次结算后询问是否开启下一轮                |
+| `agent-runtime/loop.continuation` | `LoopContinuationWaterfall` | 轮次摘要 → `Continuation`  | 轮次结算后，本轮出错或模型没有工具调用时询问是否开启下一轮 |
 
 waterfall 的名称是名词，表示一个挂载点；通知的名称是动词短语，表示发生的事实。
 

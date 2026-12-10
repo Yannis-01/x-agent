@@ -2,7 +2,7 @@
 
 > 本文是 [Agent Loop 设计](../agent-loop-design.md)的一部分，包含原设计文档的第 9、10、11 章。各章内容原样保留，章节编号沿用原设计文档。
 
-> **已被取代的规则。** 第 9 章的“Finalize 不完整时默认禁止续推”和第 10 章的“Continuation Waterfall 在每个 Turn End 后调用，它的返回值决定是否进入下一 Turn”已由 [停止逻辑重设计](10-stop-logic-design.md) 取代：结算不完整的轮次同样允许扩展决定是否重试；模型返回了工具调用的轮次直接进入下一轮，只有出错的轮次才调用 Continuation Waterfall。
+> **已被取代的规则。** 第 9 章的“Finalize 不完整时默认禁止续推”和第 10 章的“Continuation Waterfall 在每个 Turn End 后调用，它的返回值决定是否进入下一 Turn”已由 [停止逻辑重设计](10-stop-logic-design.md) 取代：结算不完整的轮次同样允许扩展决定是否重试；模型返回了工具调用的轮次直接进入下一轮，出错的轮次和模型没有工具调用的轮次才调用 Continuation Waterfall。续推 waterfall 的调用时机和追加输入见续推策略设计。
 
 ## 9. Finalize 独立结算协议
 
@@ -41,7 +41,7 @@ Finalize 负责读取并归档当前 Turn 的 `LoopError`，从 `current_turn` �
 
 Finalize 不负责自动压缩上下文、启动下一次模型请求、启动工具、持久化 Session 或启动下一个 Loop。
 
-**中止后的终止说明。** 运行被用户中止时，Finalize 在扩展的结算钩子返回之后、预算检查之前，向会话追加一条终止说明：角色为用户，内容是 `[Request interrupted by user]`，`synthesized` 为真，`kind` 为对话，落盘，不静音，`meta` 里带 `agentInterrupted`（值为 `user`）。它排在所有工具结果之后；之后如果有排队的新输入，新输入排在它后面。没有会话服务时不写；写入失败记为结算阶段的错误（`HandlerFailed`），运行仍然以“被中断”结束。
+**中止后的终止说明。** 运行被用户中止时，Finalize 在扩展的结算钩子返回之后、预算检查之前，向会话追加一条终止说明：角色为用户，内容是 `[Request interrupted by user]`，`synthesized` 为真，`kind` 为对话，落盘，静音（`is_mute` 为真，不推送给客户端），`meta` 里带 `agentInterrupted`（值为 `user`）。它排在所有工具结果之后；之后如果有排队的新输入，新输入排在它后面。没有会话服务时不写；写入失败记为结算阶段的错误（`HandlerFailed`），运行仍然以“被中断”结束。
 
 “被用户中止”的判定是：停止状态已登记中断，或者本次运行的取消令牌已取消。后者是必要的，因为运行时层受理中止时先取消令牌、后登记中断，循环可能在两者之间就走到结算。两轮之间被受理的中止没有轮次结算：循环在运行收尾处（`BeforeLoopEnd` 之后、报告结算之前）检查一次，还没有写过终止说明时补写。同一次运行最多写一条终止说明，写入失败也不重试。
 
@@ -127,7 +127,7 @@ Waterfall 按优先级和稳定注册顺序串行执行。每个模块完成后�
 
 `continue_reason` 是模块提供的字符串原因，例如 `context_limit`。`source` 是返回续推结果的模块标识。两者由 LoopEngine 在 Turn End 后写入日志，当前不参与其他业务决策。
 
-LoopEngine 将每次 Waterfall 返回的结果追加到 `continuation_history`，记录当前 `TurnId`、`is_continue`、`continue_reason`、`source` 和最终是否实际开启下一 Turn。
+LoopEngine 在每次询问扩展之后向 `continuation_history` 追加一条记录，不论是否要求继续；没有宿主上下文、没有调用 Waterfall 的运行也写一条不继续的记录。续推 Waterfall 自身出错时没有形成决定，不写记录。
 
 ~~~rust
 async fn run_continuation_waterfall(

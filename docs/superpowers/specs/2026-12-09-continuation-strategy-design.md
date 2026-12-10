@@ -1,7 +1,7 @@
 # 续推策略设计：停止前询问扩展
 
 > **日期**：2026-12-09
-> **状态**：待实现
+> **状态**：已实现（2026-12-10）
 > **定位**：本文是 [Agent Loop 设计](../execution-and-scheduling/agent-loop-design.md) 的一部分，定义 V2 Loop（`agent-runtime/src/v2/loop_runtime`）在每轮结算后如何询问扩展是否继续，以及续推和中止时写入会话的消息如何标记。它取代 [停止逻辑重设计](../execution-and-scheduling/agent-loop/10-stop-logic-design.md) 和 [中止重设计](../execution-and-scheduling/agent-loop/11-abort-design.md) 里的部分规则，被取代的条目见第 10 节。
 
 ## 1. 意图与原因
@@ -87,7 +87,7 @@
 
 扩展要求继续后，引擎检查续推次数。下一轮会超出 `max_continuations` 时，运行以“已停止”结束，停止原因为续推次数用完；这一轮照常写入续推记录，其中的“已进入下一轮”为假。没有配置上限时不检查。
 
-出错后的继续和正常结束后的继续使用同一个计数。有工具调用的轮次进入下一轮不经过这里，不占续推次数。
+出错后的继续和正常结束后的继续使用同一个计数。续推次数按第一轮之后开启的轮数累计，不区分开启的原因：模型返回工具调用而开启的轮次、出错后重试的轮次和扩展要求继续而开启的轮次都计入。这次改动没有改变这个计数方式。
 
 生产环境的装配没有配置任何预算，所以生产环境中续推没有次数上限。这一点与 `codeagent` 一致，见 5.3。
 
@@ -230,7 +230,7 @@ pub struct Continuation {
 
 ## 6. 约束
 
-- 契约定义在独立仓库 `CodeAgentContracts`。这次的契约改动在契约仓的本地分支 `feat/continuation-input` 上提交，不推送。分支从本仓 `origin/master` 锁定的契约提交 `34640cd` 新建，这样打补丁期间本仓编译的契约只多出这一个字段。本仓通过 `.cargo/config.toml` 里临时的 `[patch]` 指向本地契约检出。契约合入默认分支后，去掉补丁、刷新 `Cargo.lock` 并重新验证。
+- 契约定义在独立仓库 `CodeAgentContracts`。这次的契约改动在契约仓的本地分支 `feat/continuation-input` 上提交，不推送。分支从契约仓远端最新的 `origin/master` 新建。本仓通过 `.cargo/config.toml` 里临时的 `[patch]` 指向本地契约检出；它比本仓锁定的契约提交新，多出的改动是向后兼容的可选字段。契约合入默认分支后，去掉补丁、刷新 `Cargo.lock` 并重新验证。
 - 本仓的改动在新分支上进行，分支从 `origin/master` 新建；本地的 `master` 不动。两个仓库的改动都先停在本地分支，不推送。
 - 修改 Loop 模块需要同步修改 `docs/execution-and-scheduling/agent-loop/` 下对应的章节。
 - 所有结构体字段和方法需要注释；单元测试放在各 crate 的 `tests/unit/` 下，与 `src/` 同级。

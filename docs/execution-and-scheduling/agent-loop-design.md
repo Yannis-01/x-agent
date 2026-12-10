@@ -18,12 +18,13 @@
 | 运行报告和不变量 | [LoopReport、关键不变量](agent-loop/08-report-and-invariants.md) | 15、16 |
 | 验收和总结 | [验收测试、最终结论](agent-loop/09-acceptance.md) | 17、18 |
 
-以上章节描述 Loop 的常规执行路径。下面两份是后续的设计，它们取代了上面部分章节里的规则，冲突时以下面的为准：
+以上章节描述 Loop 的常规执行路径。下面三份是后续的设计，它们取代了上面部分章节里的规则，冲突时以下面的为准：
 
 | 设计 | 文件 | 状态 |
 |---|---|---|
 | 停止逻辑重设计 | [Loop 停止逻辑重设计](agent-loop/10-stop-logic-design.md) | 已实现 |
 | 中止重设计 | [Loop 中止重设计](agent-loop/11-abort-design.md) | 已实现（状态事件一节除外） |
+| 续推策略设计 | [续推策略设计：停止前询问扩展](../superpowers/specs/2026-12-09-continuation-strategy-design.md) | 已实现 |
 
 ## 6.4 Tool Execution
 

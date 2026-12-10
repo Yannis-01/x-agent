@@ -65,7 +65,7 @@ Turn Start 由 LoopEngine 完成以下顺序：
 1. 发布 `Turn End Event`，携带阶段标识、`SessionId`、`RunId` 和 `TurnId`。
 2. 执行 `AfterTurnEnd` Waterfall，监听器可以通过 `LoopPayload` 补充本轮数据和 Run 级扩展数据。
 3. 执行 Finalize，结算并归档当前 Turn。
-4. 运行仍允许续推时调用 `ContinuationWaterfall`，根据本轮报告判断是否开启下一 Turn。
+4. 本轮出错，或模型没有工具调用时调用 `ContinuationWaterfall`，根据扩展的回答判断是否开启下一 Turn；有工具调用时直接开启下一 Turn。
 
 `AfterTurnEnd` 返回错误时，LoopEngine 记录错误、完成 Finalize 并跳过续推。Turn Start 和 Turn End 事件用于通知，监听器的返回值不参与控制决策。
 

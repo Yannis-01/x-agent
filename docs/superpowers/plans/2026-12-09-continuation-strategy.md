@@ -16,13 +16,13 @@
 - 两个仓库的改动都先停在本地分支，不推送。契约仓的分支 `feat/continuation-input` 从契约仓远端最新的 `origin/master` 新建；本仓的分支 `feat/continuation-strategy` 从本仓远端最新的 `origin/master` 新建。新建分支前先在两个仓库里执行 `git fetch origin`。两个仓库里的本地 `master` 都不动。
 - 本仓开发期间用 `[patch."https://gitcode.com/rit-cac/CodeAgentContracts.git"]` 把 `Cargo.lock` 里所有来自 `CodeAgentContracts.git` 的包指向本地契约检出。这些包之间用本地路径相互依赖，所以必须全部一起指向，只替换一部分会让同一个包出现两个版本。
 - 补丁写在本仓的 `.cargo/config.toml` 里。这个文件受 git 跟踪，加上补丁后会显示为已修改。**绝对不要提交它**：它记着本机的绝对路径，提交后会让别人的构建失败。不要把补丁写进 `Cargo.toml`。
-- 每次提交前运行 `git diff --cached --name-only`，确认输出里没有 `.cargo/config.toml`，也没有 `Cargo.lock`。如果有，用 `git restore --staged .cargo/config.toml Cargo.lock` 取消暂存，再提交。
+- 每次提交前运行 `git diff --cached --name-only`，确认输出里没有 `.cargo/config.toml`、`Cargo.lock` 和 `examples/plugins/tools/uppercase-wasi/guest/Cargo.lock`。补丁会让后两个锁文件发生变化，这些变化同样不能提交。如果有，用 `git restore --staged <文件>` 逐个取消暂存，再提交。
 - 补丁会让 `Cargo.lock` 发生变化。不要提交 `Cargo.lock` 的这部分变化。
 - 本仓的提交标题格式是 `[Feature] 一句话描述` 或 `[Doc] 一句话描述`，正文按 `.gitmessage` 模板。提交前用 `python -B scripts/check_commit_message.py <消息文件>` 检查，用 `git commit -F <消息文件>` 提交。消息文件放在被忽略的 `tmp/` 目录下，提交后删除。契约仓的提交标题沿用它现有的 `[Feature] 一句话描述` 格式。
 - 本仓每次提交前运行 `python -B scripts/check_test_layout.py` 和 `python -B scripts/check_plugin_boundaries.py`，两者都要通过。
 - 所有结构体字段和方法都要有注释。单元测试放在 `tests/unit/<源码相对路径>/`，用 `#[cfg(test)]` 加 `#[path]` 挂载；`src/` 下不放测试。
 - 不要 `git add` 属于用户在途工作的文件：`CLAUDE.MD`、`apps/server/logs/`、`nul`、`五子棋.html`、`docs/superpowers/plans/2026-12-08-agent-runtime-events.md`。提交时只按路径添加本任务改动的文件。
-- 不要运行 `cargo fmt --all`，这台机器上它会因为路径过长报 `os error 206`。用 `rustfmt --check <单个文件>` 检查改动过的文件。
+- 不要运行 `cargo fmt --all`，这台机器上它会因为路径过长报 `os error 206`。用 `rustfmt --check --edition 2024 <单个文件>` 检查改动过的文件。不带 `--edition 2024` 时 rustfmt 按 Rust 2015 解析，会在 `?` 运算符和 `async` 这类语法上报错，检查结果没有意义。
 - 验证时只针对改动的包使用 `-p <包名>`，不使用 `--workspace`。
 - 本仓的 cargo 命令前加 `CARGO_TARGET_DIR=D:/Projects/tmp/CodeAgentCore/target-continuation`，使用独立的构建目录，避免与 IDE 或其他构建互相干扰。
 - `cargo test` 遇到第一个失败的测试目标就会停下。需要完整结果时加 `--no-fail-fast`。`--lib` 后面不要再加测试名过滤。
@@ -228,6 +228,7 @@ git log --oneline -1
 **Files:**
 - Modify: `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/decision.rs`
 - Modify: `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs`（`run_turns`、`decide_after_error`、`begin_retry`、`ask_for_retry`）
+- Modify: `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/context.rs`（只改 `check_model_budget` 上方注释里的一个函数名）
 - Test: `crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/decision.rs`
 - Test: `crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop.rs`
 
@@ -352,6 +353,13 @@ pub(super) enum TurnCheck {
 
 `ask_for_retry` 改名为 `ask_for_continuation`，注释改为“调用续推 waterfall，返回扩展的决定；waterfall 自身出错时按不继续处理”，函数体不变。
 
+`context.rs` 的 `check_model_budget` 上方注释里写着“是否允许重试由 decide_after_error 判断”，把函数名改为 `decide_after_ask`。只改注释里的这个名字，函数本身不变。
+
+有两处注释要先按本任务提交的代码如实描述，Task 4 再随实现更新：
+
+- `begin_continuation` 的注释不写“会超出续推次数上限时改为按预算停止”。本任务之后，它只在出错的轮次上检查续推次数；模型正常结束的轮次上，这个上限在开启下一轮时由 `allow_turn` 检查。注释写为“安排出错的轮次之后的重试；重试会超出续推次数上限时改为按预算停止”。
+- `check_turn_end` 上方注释里的检查顺序共有六项，其中没有“出错且用量未知”。这一条在 `decide_after_ask` 里判断，所以出错的轮次并不一定会询问扩展。在注释的检查顺序之后补一句：“出错且用量未知时不询问扩展，直接以失败结束，见 `decide_after_ask`。”
+
 - [ ] **Step 5: 运行单元测试，确认通过**
 
 ```bash
@@ -368,15 +376,97 @@ cd D:/Projects/tmp/CodeAgentCore
 CARGO_TARGET_DIR=D:/Projects/tmp/CodeAgentCore/target-continuation cargo test -p codeagent-plugin-agent-runtime --test loop 2>&1 | tail -40
 ```
 
-Expected: 有 3 个测试失败：`context_limit_can_recover_with_known_usage`、`finalize_error_can_be_retried`、`handler_after_and_finalize_errors_are_retained_in_order`。前两个失败的原因是续推 waterfall 的调用次数和续推记录的数量比原来多；其中 `finalize_error_can_be_retried` 使用的监听器对每次询问都要求继续，新规则下运行会一直继续，这个测试会卡住不结束，超过cargo 默认的超时后才报告失败。第三个失败的原因是续推记录从空变为一条。这 3 个测试在下一步修改。如果失败的测试不在这 3 个之内，停下来，先弄清原因。
+Expected: `tests/loop.rs` 先因为两处结构体字面量缺少字段 `input` 而编译失败，补上这个字段（见 Step 7）之后重新运行，有 3 个测试失败：`turns_finalize_once_and_continue_after_turn_end`、`context_limit_can_recover_with_known_usage`、`finalize_error_can_be_retried`。第一个和第二个失败的原因是续推记录的数量比原来多；其中 `finalize_error_can_be_retried` 使用的监听器对每次询问都要求继续，新规则下运行会一直继续，这个测试会卡住不结束，超过cargo 默认的超时后才报告失败。这 3 个测试在下一步修改。如果失败的测试不在这 3 个之内，停下来，先弄清原因。
 
-`same_error_is_not_retried_twice`、`different_error_gets_a_new_retry`、`continuation_limit_blocks_a_requested_retry` 的断言在新规则下不变：它们的运行都在出错的轮次上结束，正常结束的轮次不出现。
+`same_error_is_not_retried_twice`、`different_error_gets_a_new_retry`、`continuation_limit_blocks_a_requested_retry`、`handler_after_and_finalize_errors_are_retained_in_order` 的断言在新规则下不变：前三个的运行都在出错的轮次上结束，正常结束的轮次不出现。最后一个测试的模型请求失败且没有报告用量，按设计稿 2.1 第 4 条，出错且用量未知时直接失败，不询问扩展，所以没有续推记录。
 
 - [ ] **Step 7: 修改受影响的集成测试**
 
 修改 `tests/loop.rs`。新规则下，模型正常结束的每一轮都会询问扩展，所以重试成功的那一轮之后也会多一次询问、多一条续推记录。
 
-`finalize_error_can_be_retried`：第 1 轮的结算钩子出错，第 2 轮正常结束。它现在使用的 `retry_every_error` 对每次询问都要求继续，新规则下第 2 轮也会被要求继续，运行不会结束。把监听器换成只在第 1 轮要求继续的 `retry_first_error(&plugin_ctx)`，并把下面这条断言：
+先补上 Task 1 新增的字段：`retry_every_error` 和 `retry_first_error` 里构造 `Continuation` 的地方，在 `reason: "retry".into(),` 之后各加一行 `input: None,`。不加这两行，这个测试文件无法编译。
+
+`retry_every_error` 的注释写的是“只要出错就要求重试”，但它原来的实现不看入参，对每次询问都要求继续。新规则下模型正常结束的轮次也会询问，用它并且模型会给出最终答复的测试永远不会结束。把它的闭包改成只在出错时要求继续：
+
+```rust
+/// 登记一个监听器：只要本轮出错就要求重试；模型正常结束的轮次不要求继续。
+fn retry_every_error(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    if input.error.is_some() {
+                        Ok(Continuation {
+                            is_continue: true,
+                            source: "test".into(),
+                            reason: "retry".into(),
+                            input: None,
+                        })
+                    } else {
+                        next.run(input).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
+}
+```
+
+`turns_finalize_once_and_continue_after_turn_end`：第 1 轮有工具调用，不询问扩展；第 2 轮模型给出最终答复，询问一次，没有监听器要求继续。把 `assert!(report.continuation_history.is_empty())` 和它上方的注释改为：
+
+```rust
+    // 有工具调用的第 1 轮不询问扩展；模型给出最终答复的第 2 轮询问一次，没有监听器要求继续。
+    assert_eq!(report.continuation_history.len(), 1);
+    assert!(!report.continuation_history[0].is_continue);
+    assert!(!report.continuation_history[0].started_next_turn);
+```
+
+`finalize_error_can_be_retried`：第 1 轮的结算钩子出错，第 2 轮正常结束。它现在使用的 `retry_every_error` 只在出错时要求继续（见下文对这个辅助函数的修改），而第 1 轮的结算钩子错误让这一轮成为出错的轮次，所以它会要求继续；第 2 轮正常结束，没有错误，它不再要求继续。不过这个测试仍然不能使用 `retry_first_error`：那个监听器断言 `input.turn.finalize_complete`，而这里第 1 轮的结算钩子故意失败，`finalize_complete` 为假。
+
+把 `retry_first_error` 拆成两层，让两个测试共用“只在第 1 次询问时要求继续”这一段逻辑。新增辅助函数 `continue_on_first_ask`，`retry_first_error` 改为只做它自己的检查，然后登记共用的那段逻辑：
+
+```rust
+/// 登记一个监听器：只在第 1 次询问时要求继续，之后的询问交给后续监听器。
+fn continue_on_first_ask(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    if input.turn_count == 1 {
+                        Ok(Continuation {
+                            is_continue: true,
+                            source: "test".into(),
+                            reason: "retry".into(),
+                            input: None,
+                        })
+                    } else {
+                        next.run(input).await
+                    }
+                })
+            },
+        ))
+        .unwrap();
+}
+
+/// 登记一个监听器：核对每次询问都发生在结算之后；之后的决定由后续监听器给出。
+fn retry_first_error(plugin_ctx: &PluginRunContext) {
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            |_, input: LoopContinuationInput, next| {
+                Box::pin(async move {
+                    assert!(input.turn.finalize_complete);
+                    next.run(input).await
+                })
+            },
+        ))
+        .unwrap();
+    continue_on_first_ask(plugin_ctx);
+}
+```
+
+`retry_first_error` 的注释不再写“第 1 轮出错后要求重试一次”，因为要求继续的条件是“第 1 次询问”，与是否出错无关；是否出错由使用它的测试决定。
+
+`finalize_error_can_be_retried` 里把 `retry_every_error(&plugin_ctx)` 换成 `continue_on_first_ask(&plugin_ctx)`，并把下面这条断言：
 
 ```rust
     assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -392,7 +482,7 @@ Expected: 有 3 个测试失败：`context_limit_can_recover_with_known_usage`�
     assert!(!r.continuation_history[1].is_continue);
 ```
 
-`retry_first_error` 按 `input.turn_count == 1` 判断是不是第 1 轮，这个测试里两次询问的 `turn_count` 分别是 1 和 2，所以它只在第 1 次要求继续。
+两次询问的 `turn_count` 分别是 1 和 2，所以这个监听器只在第 1 次要求继续。
 
 `context_limit_can_recover_with_known_usage`：它已经使用 `retry_first_error`。把 `assert_eq!(calls.load(Ordering::SeqCst), 1)` 改为：
 
@@ -405,15 +495,10 @@ Expected: 有 3 个测试失败：`context_limit_can_recover_with_known_usage`�
     assert!(!r.continuation_history[1].is_continue);
 ```
 
-`handler_after_and_finalize_errors_are_retained_in_order`：这个运行里，模型请求先失败，续推 waterfall 没有登记任何监听器，所以只询问一次。把 `assert!(r.continuation_history.is_empty())` 改为：
-
-```rust
-    // 询问了扩展，没有监听器要求继续。
-    assert_eq!(r.continuation_history.len(), 1);
-    assert!(!r.continuation_history[0].is_continue);
-```
+`handler_after_and_finalize_errors_are_retained_in_order`：这个运行里模型请求失败且没有报告用量，出错且用量未知时直接失败，不询问扩展。`assert!(r.continuation_history.is_empty())` 在新规则下仍然成立，这个测试不修改。
 
 `continuation_waterfall_error_fails_the_run_after_finalize`：续推 waterfall 自己出错时不写续推记录，这个断言不变，不需要修改。
+
 
 在 `tests/loop.rs` 末尾追加一个测试，验证有宿主上下文、但正常运行结束时也会询问：
 
@@ -460,6 +545,73 @@ async fn an_extension_stop_skips_the_continuation_ask() {
     assert!(r.continuation_history.is_empty());
 }
 ```
+再追加两个测试。
+
+第一个：模型正常结束的轮次上，监听器要求继续，引擎开启下一轮。第 2 轮模型仍然给出最终答复，这次询问没有监听器要求继续，运行以“完成”结束。它使用上面新增的 `continue_on_first_ask`。
+
+```rust
+/// 模型正常结束的轮次上监听器要求继续：开启下一轮；下一轮正常结束且不再被要求继续，运行完成。
+#[tokio::test]
+async fn a_requested_continuation_after_a_final_answer_opens_the_next_turn() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    continue_on_first_ask(&plugin_ctx);
+    let r = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+    assert_eq!(r.outcome, LoopOutcome::Completed);
+    assert_eq!(r.turns.len(), 2);
+    assert_eq!(r.continuation_history.len(), 2);
+    assert!(r.continuation_history[0].is_continue && r.continuation_history[0].started_next_turn);
+    assert!(!r.continuation_history[1].is_continue);
+}
+```
+
+第二个：模型正常结束的轮次上，续推 waterfall 还在执行时受理了中止。中止之后不开启下一轮，结果为“被中断”。写法参照 `accepted_abort_blocks_continuation_that_is_already_pending`，把挂起点换成续推 waterfall。
+
+```rust
+/// 模型正常结束的轮次上，续推 waterfall 执行期间受理中止：不开启下一轮，结果为被中断。
+#[tokio::test]
+async fn an_abort_during_the_continuation_ask_interrupts_the_run() {
+    let (_runtime, plugin_ctx) = model_context(loop_services::final_answer_model()).await;
+    let started = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (listener_started, listener_release) = (started.clone(), release.clone());
+    // 续推 waterfall 先挂起，等中止被受理后再放行。
+    plugin_ctx
+        .on::<LoopContinuationWaterfall>(Listener::around(
+            move |_, input: LoopContinuationInput, next| {
+                let (started, release) = (listener_started.clone(), listener_release.clone());
+                Box::pin(async move {
+                    started.notify_one();
+                    release.notified().await;
+                    next.run(input).await
+                })
+            },
+        ))
+        .unwrap();
+    let handle = Arc::new(
+        LoopEngine::new()
+            .with_plugin_ctx(plugin_ctx)
+            .create(input())
+            .unwrap(),
+    );
+    let run = handle.clone();
+    let task = tokio::spawn(async move { run.run().await });
+    tokio::time::timeout(std::time::Duration::from_secs(2), started.notified())
+        .await
+        .unwrap();
+    assert_eq!(handle.abort(), AbortResult::Accepted);
+    release.notify_one();
+    let r = task.await.unwrap();
+    assert_eq!(r.outcome, LoopOutcome::Interrupted);
+    assert_eq!(r.turns.len(), 1);
+}
+```
+
+这个测试里的监听器放行后调用 `next.run(input)`，后面没有别的监听器，所以这次询问的结果是不继续。如果中止之后引擎没有登记中断，而是按“不继续”正常收尾，结果会是“完成”，测试因此失败。
 
 - [ ] **Step 8: 运行 `tests/loop.rs`，确认通过**
 
@@ -480,7 +632,7 @@ Expected: 全部通过。
 # 自测与验证
 - *类型：* [ ] Bug [x] Feature [ ] Doc [ ] Other:
 - *验证方式：* [x] 单元测试  [x] 集成测试  [ ] 本地联调/手工验证  [ ] 无需代码测试
-- *覆盖场景：* 模型正常结束时询问扩展，没有监听器要求继续则运行完成并写一条续推记录；出错的轮次仍然询问；同一个错误重试过一次后直接失败；有工具调用的轮次不询问。
+- *覆盖场景：* 模型正常结束时询问扩展，没有监听器要求继续则运行完成并写一条续推记录，监听器要求继续则开启下一轮；出错的轮次仍然询问；同一个错误重试过一次后直接失败；有工具调用的轮次不询问；续推 waterfall 执行期间受理中止后不开启下一轮。
 - *异常/边界检查：* 出错且用量未知时不询问；模型流没有结果时按失败结束。
 - *潜在影响与风险：* 正常结束的运行多一条续推记录；监听续推 waterfall 的插件会多收到正常结束轮次的询问。
 - *验证截图：* 无
@@ -493,10 +645,10 @@ Expected: 全部通过。
 cd D:/Projects/tmp/CodeAgentCore
 python -B scripts/check_test_layout.py
 python -B scripts/check_plugin_boundaries.py
-rustfmt --check crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/decision.rs
-rustfmt --check crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/decision.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs
 python -B scripts/check_commit_message.py tmp/commit-msg.txt
-git add crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/decision.rs crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/decision.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop.rs
+git add crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/decision.rs crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/context.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/decision.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop.rs
 git commit -F tmp/commit-msg.txt
 rm tmp/commit-msg.txt
 ```
@@ -599,7 +751,7 @@ Expected: 全部通过。
 
 ```bash
 cd D:/Projects/tmp/CodeAgentCore
-rustfmt --check crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs
 python -B scripts/check_commit_message.py tmp/commit-msg.txt
 git add crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop.rs
 git commit -F tmp/commit-msg.txt
@@ -815,7 +967,16 @@ async fn a_continuation_input_is_written_as_a_muted_user_message_and_reaches_the
 /// 追加输入只有空白时视为没有附带输入：不写入会话，但仍然进入下一轮。
 #[tokio::test]
 async fn a_blank_continuation_input_is_not_written() {
-    let (plugin_ctx, sessions) = loop_with_session_backed_context(reasoning_and_text_model()).await;
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(request_texts(&call));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
+    let (plugin_ctx, sessions) = loop_with_session_backed_context(model).await;
     continue_once_with(&plugin_ctx, Some("  \n "));
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
@@ -833,8 +994,18 @@ async fn a_blank_continuation_input_is_not_written() {
             .all(|message| !message.meta.contains_key("agentContinuation")),
         "a blank continuation input is not written"
     );
+    // 只检查会话里没有带标记的消息还不够：实现如果写入了空白文字但没有加标记，上面的断言仍然成立。
+    // 所以再核对第 2 轮的请求里没有这段空白文字。
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the second request was made");
+    assert!(
+        second.iter().all(|text| text != "  \n "),
+        "the second request does not carry a blank continuation input: {second:?}"
+    );
 }
 ```
+
+这个测试在实现之前不能通过：一个把空白输入也写进请求的实现会让这段空白出现在第 2 轮的请求里。只断言“会话里没有带 `agentContinuation` 标记的消息”不够，因为完全不处理追加输入的代码也能让那个断言成立。
 
 `reasoning_and_text_model()` 是这个文件里已有的辅助函数，它每次都给出带最终答复的模型回复。
 
@@ -950,9 +1121,9 @@ Expected: 单元测试 3 个全部通过；两个集成测试文件里的测试�
 cd D:/Projects/tmp/CodeAgentCore
 python -B scripts/check_test_layout.py
 python -B scripts/check_plugin_boundaries.py
-rustfmt --check crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/continuation_input.rs
-rustfmt --check crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs
-rustfmt --check crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/continuation_input.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs
 python -B scripts/check_commit_message.py tmp/commit-msg.txt
 git add crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/continuation_input.rs crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/mod.rs crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/engine.rs crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/continuation_input.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop_session_append.rs
 git commit -F tmp/commit-msg.txt
@@ -972,9 +1143,9 @@ rm tmp/commit-msg.txt
 - Consumes: Task 4 的 `LoopEngine::begin_continuation` 和 `LoopEngine::append_continuation_input`。
 - Produces: 无新的接口。
 
-- [ ] **Step 1: 写五个测试**
+- [ ] **Step 1: 写六个测试**
 
-在 `tests/loop_session_append.rs` 末尾追加五个测试。它们使用 Task 4 引入的辅助函数`loop_with_session_backed_context`、`continue_once_with` 和 `request_texts`。
+在 `tests/loop_session_append.rs` 末尾追加六个测试。它们使用 Task 4 引入的辅助函数`loop_with_session_backed_context`、`continue_once_with` 和 `request_texts`。
 
 第一个测试：出错后的继续也带着追加输入进入重试那一轮的请求。模型第 1 次请求失败并报告用量，之后给出最终答复。
 
@@ -1016,6 +1187,8 @@ async fn a_continuation_input_is_also_delivered_after_a_failed_turn() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.turns.len(), 2);
+    // 第 1 轮必须确实出错了，否则这个测试与“正常结束后继续”的测试没有区别。
+    assert!(!report.turns[0].succeeded, "the first turn failed");
     let requests = requests.lock().unwrap();
     let second = requests.last().expect("the retry request was made");
     assert!(
@@ -1025,7 +1198,7 @@ async fn a_continuation_input_is_also_delivered_after_a_failed_turn() {
 }
 ```
 
-第二个测试：追加输入写入会话失败时，运行以失败结束，报告中有一条续推阶段的错误。用会话替身的 `refuse_appends_after` 让追加输入那一次写入失败。`reasoning_and_text_model()` 的回复有一个思考块和一个正文块，每个内容块各写一条消息，所以追加输入之前写入了 3 条消息：用户输入、思考块、正文块。
+第二个测试：追加输入写入会话失败时，运行以失败结束，报告中有一条续推阶段的错误。用会话替身的 `refuse_appends_after` 让追加输入那一次写入失败。`reasoning_and_text_model()` 的回复有一个思考块和两个正文块，每个内容块各写一条消息，所以追加输入之前写入了 4 条消息：用户输入、思考块、第一个正文块、第二个正文块。
 
 ```rust
 /// 追加输入写入会话失败：记一条续推阶段的错误，运行以失败结束，不进入下一轮。
@@ -1033,8 +1206,8 @@ async fn a_continuation_input_is_also_delivered_after_a_failed_turn() {
 async fn a_continuation_input_that_cannot_be_written_fails_the_run() {
     let (plugin_ctx, sessions) = loop_with_session_backed_context(reasoning_and_text_model()).await;
     continue_once_with(&plugin_ctx, Some("answer part two"));
-    // 用户输入、思考块、正文块各写一条；第 4 条是追加输入，让它写入失败。
-    sessions.refuse_appends_after(3);
+    // 用户输入、思考块、两个正文块各写一条；第 5 条是追加输入，让它写入失败。
+    sessions.refuse_appends_after(4);
     let handle = LoopEngine::new()
         .with_plugin_ctx(plugin_ctx)
         .create(input())
@@ -1044,6 +1217,13 @@ async fn a_continuation_input_that_cannot_be_written_fails_the_run() {
 
     assert_eq!(report.outcome, LoopOutcome::Failed);
     assert_eq!(report.turns.len(), 1, "no second turn is opened");
+    // 写入失败之前已经写入会话的消息保持不变，这也说明被拒绝的是追加输入那一次写入。
+    let written: Vec<String> = sessions.appended().iter().map(outline).collect();
+    assert_eq!(
+        written,
+        ["User:text", "Assistant:thinking", "Assistant:text", "Assistant:text"],
+        "the messages written before the failure are kept"
+    );
     let continuation_errors: Vec<_> = report
         .errors
         .iter()
@@ -1057,7 +1237,7 @@ async fn a_continuation_input_that_cannot_be_written_fails_the_run() {
 }
 ```
 
-如果这个测试失败，并且错误信息显示失败的是另一条消息（例如用户输入没有写成），说明追加输入之前的写入条数不是 3。用 `sessions.appended()` 在运行结束后的条数核对实际写入了哪些消息，再调整 `refuse_appends_after` 的数字。
+如果这个测试失败，并且错误信息显示失败的是另一条消息（例如最后一个正文块没有写成），说明追加输入之前的写入条数不是 4。用 `sessions.appended()` 在运行结束后的条数核对实际写入了哪些消息，再调整 `refuse_appends_after` 的数字。
 
 第三个测试：续推次数已用完时，扩展要求继续并附带输入，运行以“已停止”结束，追加输入不写入会话。
 
@@ -1081,13 +1261,8 @@ async fn a_continuation_input_is_not_written_when_the_continuation_budget_is_use
     assert_eq!(report.outcome, LoopOutcome::Stopped);
     assert_eq!(report.stop_reason, Some(StopReason::MaxContinuations));
     assert_eq!(report.turns.len(), 1);
-    assert!(
-        sessions
-            .appended()
-            .iter()
-            .all(|message| !message.meta.contains_key("agentContinuation")),
-        "the continuation input is not written when the budget is used up"
-    );
+    // 追加输入之前写入了 4 条消息：用户输入、思考块、两个正文块。续推次数用完时不再写入任何消息。
+    assert_eq!(sessions.appended().len(), 4);
 }
 ```
 
@@ -1110,13 +1285,8 @@ async fn a_continuation_without_input_is_not_written() {
 
     assert_eq!(report.outcome, LoopOutcome::Completed);
     assert_eq!(report.turns.len(), 2);
-    assert!(
-        sessions
-            .appended()
-            .iter()
-            .all(|message| !message.meta.contains_key("agentContinuation")),
-        "no input was given, so nothing is written"
-    );
+    // 没有附带输入时不写入消息：两轮各写入用户输入或模型回复，共 7 条（第 1 轮 4 条，第 2 轮 3 条）。
+    assert_eq!(sessions.appended().len(), 7);
 }
 ```
 
@@ -1145,20 +1315,59 @@ async fn a_continuation_waterfall_error_after_a_final_answer_still_completes() {
         report.continuation_history.is_empty(),
         "a failed waterfall forms no decision, so nothing is recorded"
     );
-    assert!(
-        report
-            .errors
-            .iter()
-            .any(|error| error.phase == ErrorPhase::Continuation),
-        "{:?}",
-        report.errors
+    let continuation_errors: Vec<_> = report
+        .errors
+        .iter()
+        .filter(|error| error.phase == ErrorPhase::Continuation)
+        .collect();
+    assert_eq!(continuation_errors.len(), 1, "{:?}", report.errors);
+    assert_eq!(
+        continuation_errors[0].reason,
+        LoopErrorReason::ContinuationFailed
     );
 }
 ```
 
 `CallbackError` 需要加到文件顶部的 `use cordis_plugin_sdk::{...}` 里。
 
-- [ ] **Step 2: 运行这五个测试**
+第六个测试：没有会话服务时，追加输入只留在本次运行内，第 2 轮的请求仍然带着它。宿主只提供模型服务，不提供会话服务，所以用 `loop_services::model_context` 装配宿主，不调用 `attach_sessions`。没有会话服务时，请求由首轮的消息快照和本次运行产生的消息组成，追加输入作为一条独立的用户消息接在后面。
+
+```rust
+/// 没有会话服务时追加输入只留在本次运行内：第 2 轮的请求仍然带着这段文字。
+#[tokio::test]
+async fn a_continuation_input_without_a_session_service_stays_inside_the_run() {
+    let requests = Arc::new(Mutex::new(Vec::<Vec<String>>::new()));
+    let seen = requests.clone();
+    let model = TestModel(move |_| {
+        let seen = seen.clone();
+        Ok(prepared(move |call| {
+            seen.lock().unwrap().push(request_texts(&call));
+            futures_util::stream::iter(text_chunks()).boxed()
+        }))
+    });
+    let (_runtime, plugin_ctx) = loop_services::model_context(model).await;
+    continue_once_with(&plugin_ctx, Some("answer part two"));
+    let report = LoopEngine::new()
+        .with_plugin_ctx(plugin_ctx)
+        .create(input())
+        .unwrap()
+        .run()
+        .await;
+
+    assert_eq!(report.outcome, LoopOutcome::Completed);
+    assert_eq!(report.turns.len(), 2);
+    let requests = requests.lock().unwrap();
+    let second = requests.last().expect("the second request was made");
+    // 追加输入是一条独立的用户消息，排在本次运行已经产生的消息之后：用户输入、第 1 轮的模型回复。
+    assert_eq!(
+        second.as_slice(),
+        ["save an artifact", "done", "answer part two"],
+        "the continuation input follows the messages of this run"
+    );
+}
+```
+
+- [ ] **Step 2: 运行这六个测试**
 
 ```bash
 cd D:/Projects/tmp/CodeAgentCore
@@ -1186,7 +1395,7 @@ Expected: 全部通过。如果 `v1` 模块里有单元测试失败，记下失�
 # 自测与验证
 - *类型：* [ ] Bug [x] Feature [ ] Doc [ ] Other:
 - *验证方式：* [ ] 单元测试  [x] 集成测试  [ ] 本地联调/手工验证  [ ] 无需代码测试
-- *覆盖场景：* 出错后的继续带着追加输入进入重试那一轮的请求；追加输入写入失败时运行以失败结束并记一条续推阶段的错误；续推次数用完时按预算停止，追加输入不写入。
+- *覆盖场景：* 出错后的继续带着追加输入进入重试那一轮的请求；追加输入写入失败时运行以失败结束并记一条续推阶段的错误，已写入的消息保持不变；续推次数用完时按预算停止，追加输入不写入；不附带输入时不写入消息但仍然进入下一轮；正常结束的轮次上续推 waterfall 自身出错时运行完成，不写续推记录；没有会话服务时追加输入只留在本次运行内，排在本次运行已产生的消息之后，并进入下一轮的请求。
 - *异常/边界检查：* 写入失败时不进入下一轮。
 - *潜在影响与风险：* 只增加测试，不改变行为。
 - *验证截图：* 无
@@ -1211,6 +1420,7 @@ rm tmp/commit-msg.txt
 **Files:**
 - Modify: `crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs`（`interruption_message`）
 - Test: `crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/session_messages.rs`
+- Test: `crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop_tool_batch.rs`（一条断言的预期随之改变）
 
 **Interfaces:**
 - Consumes: 无。
@@ -1264,7 +1474,19 @@ CARGO_TARGET_DIR=D:/Projects/tmp/CodeAgentCore/target-continuation cargo test -p
 CARGO_TARGET_DIR=D:/Projects/tmp/CodeAgentCore/target-continuation cargo test -p codeagent-plugin-agent-runtime --test loop_tool_batch 2>&1 | tail -20
 ```
 
-Expected: 全部通过。`loop_session_append.rs` 和 `loop_tool_batch.rs` 里检查终止说明的测试通过会话替身读取消息，不依赖消息事件，所以不需要修改。
+`loop_tool_batch.rs` 里有一个测试断言终止说明不静音，它的预期要随本次改动改变。把这条断言：
+
+```rust
+    assert!(notice.synthesized && notice.is_persist && !notice.is_mute);
+```
+
+改为：
+
+```rust
+    assert!(notice.synthesized && notice.is_persist && notice.is_mute);
+```
+
+运行上面三条命令。Expected: 全部通过。`loop_session_append.rs` 里检查终止说明的测试通过会话替身读取消息，不依赖消息事件，不需要修改。
 
 - [ ] **Step 5: 提交**
 
@@ -1287,9 +1509,11 @@ Expected: 全部通过。`loop_session_append.rs` 和 `loop_tool_batch.rs` 里�
 
 ```bash
 cd D:/Projects/tmp/CodeAgentCore
-rustfmt --check crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/session_messages.rs
+rustfmt --check --edition 2024 crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop_tool_batch.rs
 python -B scripts/check_commit_message.py tmp/commit-msg.txt
-git add crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/session_messages.rs
+git add crates/core/plugins/execution-and-scheduling/agent-runtime/src/v2/loop_runtime/session_append_invoke.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/unit/v2/loop_runtime/session_messages.rs crates/core/plugins/execution-and-scheduling/agent-runtime/tests/loop_tool_batch.rs
 git commit -F tmp/commit-msg.txt
 rm tmp/commit-msg.txt
 ```
@@ -1343,6 +1567,7 @@ rm tmp/commit-msg.txt
 - [ ] **Step 3: 修改 `11-abort-design.md`**
 
 - 4.4 节表格里 `is_mute` 一行：取值从“否”改为“是”，说明从“客户端会收到这条消息”改为“会话服务不发布这条消息的事件，客户端不会实时收到”。
+- 同一张表格里 `meta` 一行的说明“供客户端和导出识别”改为“供导出和读取会话历史的一方识别”。终止说明静音之后，客户端不再实时收到这条消息，原来的说法不再成立；代码里 `interruption_message` 的注释已经用了同样的说法。
 - “影响与已知事项”一节里“客户端会收到终止说明这条消息，如何展示由客户端决定，本次不改客户端”这一条，改为两条：
   - “客户端不会实时收到终止说明这条消息。运行被中止仍然通过运行结束的事件通知客户端，其中带有‘被中断’的结果。”
   - “终止说明仍然写入会话并落盘。历史消息接口返回会话的完整消息列表，不区分静音的消息，所以客户端加载会话历史时仍然会看到它。”
@@ -1354,6 +1579,7 @@ rm tmp/commit-msg.txt
 
 - 开头“已被取代的规则”那一段的末句“只有出错的轮次才调用 Continuation Waterfall”改为“出错的轮次和模型没有工具调用的轮次才调用 Continuation Waterfall”，并在段末补一句“续推 waterfall 的调用时机和追加输入见续推策略设计”。
 - 第 9 章“中止后的终止说明”一段里的“落盘，不静音”改为“落盘，静音（`is_mute` 为真，不推送给客户端）”。
+- “LoopEngine 将每次 Waterfall 返回的结果追加到 `continuation_history`”一句改为“LoopEngine 在每次询问扩展之后向 `continuation_history` 追加一条记录，不论是否要求继续；没有宿主上下文、没有调用 Waterfall 的运行也写一条不继续的记录。续推 Waterfall 自身出错时没有形成决定，不写记录”。
 
 `03-turn-and-phases.md`，Turn End 一节的第 4 步：“运行仍允许续推时调用 `ContinuationWaterfall`，根据本轮报告判断是否开启下一 Turn”改为“本轮出错，或模型没有工具调用时调用 `ContinuationWaterfall`，根据扩展的回答判断是否开启下一 Turn；有工具调用时直接开启下一 Turn”。
 
@@ -1369,18 +1595,25 @@ rm tmp/commit-msg.txt
 
 `agent-runtime-events.md` 4.2 表格里 `agent-runtime/loop.continuation` 一行，触发时机从“轮次结算后询问是否开启下一轮”改为“轮次结算后，本轮出错或模型没有工具调用时询问是否开启下一轮”。
 
-- [ ] **Step 5: 更新设计稿的状态**
+- [ ] **Step 5: 更新设计稿的状态，并更正设计稿里两处与实现不符的说法**
 
-`docs/superpowers/specs/2026-12-09-continuation-strategy-design.md` 开头的状态行从“待实现”改为“已实现（2026-12-09）”。
+`docs/superpowers/specs/2026-12-09-continuation-strategy-design.md` 开头的状态行从“待实现”改为“已实现（2026-12-10）”。
+
+设计稿里有两处说法在实现时发现与实际不符，一并更正：
+
+- 2.4 节末句“出错后的继续和正常结束后的继续使用同一个计数。有工具调用的轮次进入下一轮不经过这里，不占续推次数。”与现有实现不符：`max_continuations` 统计的是第一轮之后开启的轮数，不区分开启的原因（见 `06-stopping-and-limits.md` 第 13 章），这次改动没有改变这个计数方式。把这两句改为：“出错后的继续和正常结束后的继续使用同一个计数。续推次数按第一轮之后开启的轮数累计，不区分开启的原因：模型返回工具调用而开启的轮次、出错后重试的轮次和扩展要求继续而开启的轮次都计入。这次改动没有改变这个计数方式。”
+- 第 6 节“约束”第一条里“分支从本仓 `origin/master` 锁定的契约提交 `34640cd` 新建，这样打补丁期间本仓编译的契约只多出这一个字段”与实际不符：分支是从契约仓远端最新的 `origin/master` 新建的，比本仓锁定的提交新，多出一个向后兼容的可选字段。把这一句改为“分支从契约仓远端最新的 `origin/master` 新建。本仓通过 `.cargo/config.toml` 里临时的 `[patch]` 指向本地契约检出；它比本仓锁定的契约提交新，多出的改动是向后兼容的可选字段。”
 
 - [ ] **Step 6: 检查文档里是否还有与实现不符的旧说法**
 
 ```bash
 cd D:/Projects/tmp/CodeAgentCore
-git grep -n -e "只有出错的轮次才调用" -e "只在报错后判断是否重试" -e "不静音" -e "客户端会收到这条消息" -- docs
+git grep -n -e "只有出错的轮次才调用" -e "只在报错后判断是否重试" -e "不静音" -e "客户端会收到这条消息" -e "不占续推次数" -e "供客户端和导出识别" -- docs/execution-and-scheduling docs/superpowers/specs/2026-12-09-continuation-strategy-design.md
 ```
 
-Expected: 没有输出。如果还有输出，对照设计稿判断那句话是否应该修改。
+Expected: 只命中设计稿第 10 节“被取代的内容”一栏里的引用，那一栏记录的正是被改掉的旧说法，应当保留。如果还有别的输出，对照设计稿判断那句话是否应该修改。
+
+这次搜索不包含实现计划 `docs/superpowers/plans/2026-12-09-continuation-strategy.md`：计划里描述“把某个旧说法改为新说法”时会引用旧说法，那些引用是正常的。
 
 - [ ] **Step 7: 提交**
 
@@ -1440,6 +1673,14 @@ rm tmp/commit-msg.txt
 
 同一节末尾的“待实现与待联调的 crate 能力清单”表格里，`codeagent-plugin-agent-runtime` 一行的第一项是“① `StopDecisionWaterfall`（正常停止前决策，需消费返回值 continue/block）”。把这一项改为“① 接入 `agent-runtime/loop.continuation`（已有 waterfall，需消费返回值 `is_continue` 和 `input`）”。
 
+- [ ] **Step 2 之后：修改“Stop 阻断计数”一节里的挂点名称**
+
+“hook-management 兼容实现”一节下的“Stop 阻断计数（兼容 3.x 连续 8 次强制放行）”里，“hook-management 实现”一行两次把挂点叫作 `StopDecisionWaterfall`，并写明“Agent Runtime 只需提供 `StopDecisionWaterfall` 挂点”。上一步已经不再新增这个 waterfall，这里的挂点是续推 waterfall `agent-runtime/loop.continuation`。
+
+把这一行里两处 `StopDecisionWaterfall` 都改为 `agent-runtime/loop.continuation`，并把加粗的那一句改为“**Agent Runtime 已提供这个挂点，不需要改 `StopState`，不需要感知阻断计数逻辑。**”
+
+这一节描述的计数规则（连续 8 次要求继续后，第 9 次强制放行）是 hook-management 现有的行为，这次不改。在这一节的表格下方补一句：“续推 waterfall 在模型没有工具调用的每一轮都会询问，所以 Stop hook 要求继续时，这个计数会逐次累加。运行时不为续推设置次数上限；保留、调整还是去掉这个 8 次的上限，在接入 Stop hook 时决定。”
+
 - [ ] **Step 3: 修改“Agent Loop”验收结论**
 
 “当前验收结论”表格里“Agent Loop”一行的结论，“正常 Stop……尚未形成完整生产链路”这部分改为“正常 Stop 的挂点已具备（续推 waterfall 在模型没有工具调用时调用），hook-management 尚未接入”。这一行里关于用户输入提交、真实工具执行和后置上下文消费的部分不变。
@@ -1454,8 +1695,8 @@ rm tmp/commit-msg.txt
 # 自测与验证
 - *类型：* [ ] Bug [ ] Feature [x] Doc [ ] Other:
 - *验证方式：* [ ] 单元测试  [ ] 集成测试  [ ] 本地联调/手工验证  [x] 无需代码测试
-- *覆盖场景：* Stop 一行的接入状态；停止决策 waterfall 的建议改为使用已有的续推 waterfall；Agent Loop 的验收结论。
-- *异常/边界检查：* 无。
+- *覆盖场景：* Stop 一行的接入状态；停止决策 waterfall 的建议改为使用已有的续推 waterfall；Stop 阻断计数一节里的挂点名称；Agent Loop 的验收结论。
+- *异常/边界检查：* 搜索说明里是否还有提到 `StopDecisionWaterfall` 的地方，确认都已改为续推 waterfall。
 - *潜在影响与风险：* 只改说明文档，不影响代码。
 - *验证截图：* 无
 
@@ -1465,11 +1706,14 @@ rm tmp/commit-msg.txt
 
 ```bash
 cd D:/Projects/tmp/CodeAgentCore
+grep -n "StopDecisionWaterfall" crates/core/plugins/tools-and-extensions/hook-management/event-compatibility.zh.md
 python -B scripts/check_commit_message.py tmp/commit-msg.txt
 git add crates/core/plugins/tools-and-extensions/hook-management/event-compatibility.zh.md
 git commit -F tmp/commit-msg.txt
 rm tmp/commit-msg.txt
 ```
+
+Expected: 搜索只命中一处，即“不再新增 `StopDecisionWaterfall`”这一句。它说明的正是这个 waterfall 不再新增，应当保留。如果还有别的输出，对照上面的步骤检查是否漏改。其余检查通过，提交成功。
 
 ---
 
@@ -1588,7 +1832,7 @@ cd D:/Projects/tmp/CodeAgentCore
 CARGO_TARGET_DIR=D:/Projects/tmp/CodeAgentCore/target-continuation cargo test -p codeagent-plugin-agent-runtime --no-fail-fast 2>&1 | tail -40
 ```
 
-Expected: 测试全部通过。`v1` 模块里已知的几个单元测试在这台机器上本来就失败，它们与本次改动无关；如果出现新的失败，回到对应的任务修正。
+Expected: 测试全部通过。早期在这台机器上记录过 `v1` 模块里几个单元测试失败，它们在这次改动的基线上已经不再出现（Task 2 和 Task 5 运行整个包时全部通过）。如果出现失败，回到对应的任务修正。
 
 - [ ] **Step 2: 运行仓库的检查脚本**
 
@@ -1611,9 +1855,41 @@ git status --short
 git log --oneline e89da3c..HEAD
 ```
 
-Expected: 本仓的分支上有 Task 2 到 Task 8 的提交；工作区里除了 ` M Cargo.lock` 和用户原有的未跟踪文件之外，没有别的改动。契约仓的分支上有 Task 1 的一个提交，工作区干净。两个仓库都没有推送。
+Expected: 本仓的分支上有一个文档提交（设计稿和实现计划）、五个功能提交（Task 2 到 Task 6）和两个文档提交（Task 7、Task 8），共八个提交；其中 Task 7 和 Task 8 的先后顺序取决于哪个先完成。工作区里有四个已修改但有意不提交的文件：`.cargo/config.toml`（本地契约补丁）、`Cargo.lock` 和 `examples/plugins/tools/uppercase-wasi/guest/Cargo.lock`（补丁带来的变化）、`docs/superpowers/plans/2026-12-09-continuation-strategy.md`（执行计划时更正的内容，随 Task 7 或 Task 8 的文档提交一并提交，见下一步）。其余是用户原有的未跟踪文件。契约仓的分支上有 Task 1 的一个提交，工作区干净。两个仓库都没有推送，用 `git branch -r --contains HEAD` 确认输出为空。
 
-- [ ] **Step 4: 向使用者汇报**
+- [ ] **Step 4: 提交实现计划的更正**
+
+执行计划的过程中，计划文件 `docs/superpowers/plans/2026-12-09-continuation-strategy.md` 有多处更正（任务预期与实际不符的地方、补充的测试和文档修改）。把它们作为一次文档提交，提交信息文件 `tmp/continuation-work/commit-msg.txt`：
+
+```
+[Doc] 更正续推策略实现计划中与实际不符的步骤
+
+# 自测与验证
+- *类型：* [ ] Bug [ ] Feature [x] Doc [ ] Other:
+- *验证方式：* [ ] 单元测试  [ ] 集成测试  [ ] 本地联调/手工验证  [x] 无需代码测试
+- *覆盖场景：* 执行过程中更正的计划步骤：受影响的集成测试的预期、测试辅助函数的重构、写入失败测试的消息条数、补充的测试和文档修改、格式检查命令的参数。
+- *异常/边界检查：* 无。
+- *潜在影响与风险：* 只改实现计划文档，不影响代码。
+- *验证截图：* 无
+
+# 关联信息
+- *Refs / Closes：*
+```
+
+```bash
+cd D:/Projects/tmp/CodeAgentCore
+python -B scripts/check_test_layout.py
+python -B scripts/check_plugin_boundaries.py
+python -B scripts/check_commit_message.py tmp/continuation-work/commit-msg.txt
+git add docs/superpowers/plans/2026-12-09-continuation-strategy.md
+git diff --cached --name-only
+git commit -F tmp/continuation-work/commit-msg.txt
+rm tmp/continuation-work/commit-msg.txt
+```
+
+Expected: 暂存区里只有计划文件。提交之后，工作区里有意不提交的已修改文件剩下三个：`.cargo/config.toml` 和两个 `Cargo.lock`。
+
+- [ ] **Step 5: 向使用者汇报**
 
 汇报下面几项，不要省略：
 
@@ -1621,3 +1897,6 @@ Expected: 本仓的分支上有 Task 2 到 Task 8 的提交；工作区里除了
 - `Cargo.lock` 有一处没有提交的变化，它来自 `.cargo/config.toml` 里的本地补丁。契约合入默认分支后，需要删掉补丁段并用 `git checkout -- Cargo.lock` 还原锁文件。
 - 没有运行的验证，以及已知失败的测试。
 - 历史消息接口仍然返回静音的消息（设计稿 5.4），以及生产环境没有续推次数上限（设计稿 5.3）。
+- 执行过程中做出的每一项裁决：计划与实际不符时按什么处理、依据是什么、如果处理错了会有什么影响。
+- 端到端用例里没有重新运行的用例（07、10、12），以及没有做的验证。
+- 契约合入默认分支之后要做的事：合并契约仓的 `feat/continuation-input`，在本仓去掉 `.cargo/config.toml` 里的补丁段并还原两个锁文件，再更新 `Cargo.lock` 对契约的锁定，然后重新运行测试。
