@@ -594,6 +594,54 @@ fn single_word_allowlist_is_applied_after_the_slash_exemption() {
 }
 
 #[test]
+fn chinese_suggestions_are_counted_by_words_instead_of_whitespace_runs() {
+    // 8 个表意文字按 4 个词计，不再是空白切分下的「1 个词」。
+    assert_eq!(should_filter_suggestion("继续修复登录问题"), None);
+    // 2 个表意文字是 1 个词：白名单外按单词建议过滤。
+    assert_eq!(
+        should_filter_suggestion("修复"),
+        Some(FilterReason::TooFewWords)
+    );
+    // 中文单词白名单与英文白名单在同一处判定。
+    assert_eq!(should_filter_suggestion("继续"), None);
+    // 混排：4 个表意文字按 2 个词计，再加 1 个非中日韩单词段。
+    assert_eq!(should_filter_suggestion("修复login问题"), None);
+}
+
+#[test]
+fn chinese_word_limit_is_twelve_words_for_twenty_four_characters() {
+    let at_limit = "请帮我把这个函数改成异步实现并且补上单元测试用例";
+    assert_eq!(at_limit.chars().count(), 24);
+    assert_eq!(should_filter_suggestion(at_limit), None);
+
+    let over_limit = "请帮我把这个函数改成异步实现并且补上单元测试用例吧";
+    assert_eq!(over_limit.chars().count(), 25);
+    assert_eq!(
+        should_filter_suggestion(over_limit),
+        Some(FilterReason::TooManyWords)
+    );
+}
+
+#[test]
+fn chinese_sentence_terminators_split_sentences() {
+    assert_eq!(
+        should_filter_suggestion("打开文件。然后保存"),
+        Some(FilterReason::MultipleSentences)
+    );
+    // 逗号不是句末标点。
+    assert_eq!(should_filter_suggestion("打开文件，然后保存"), None);
+}
+
+#[tokio::test]
+async fn a_chinese_suggestion_reaches_the_caller() {
+    let harness = harness(Reply::Text("继续修复登录问题"));
+
+    let suggestion = harness.run().await.expect("中文建议应通过质量过滤");
+
+    assert_eq!(suggestion.text, "继续修复登录问题");
+}
+
+#[test]
 fn suppression_reasons_cover_the_design_list_but_not_session_errors() {
     // 门控、过滤与 LLM 失败：设计稿的「200 全 null」。
     for reason in [

@@ -26,6 +26,7 @@ use core_contracts::{
     CallContext, CancellationToken, ErrorCategory, ModelRef, RequestId, SubjectId, TraceId,
 };
 use futures_util::StreamExt;
+use futures_util::future::Either;
 use model_access_contracts::{
     LlmRuntimeService,
     inference::{
@@ -112,7 +113,7 @@ impl CompactLlm {
     /// pass 2：最近 `RECENT_INTERACTION_TRACE_ROUNDS` 轮用户查询的交互轨迹。
     ///
     /// 与 pass 1 并发跑；prompt too long、模型报错或正文为空都只降级为「没有第 12 节」，
-    /// 不影响 pass 1 已经产出的摘要。
+    /// 不影响 pass 1 已经产出的摘要。pass 1 失败时本次调用不再被等待，随 future 一起丢弃。
     async fn recent_trace(
         &self,
         session_id: &core_contracts::SessionId,
@@ -251,18 +252,43 @@ impl CompactEngine for CompactLlm {
             let plan = PromptPlan::build(request, instructions, direction)?;
             // 引擎不知道触发来源（契约只传方向）；计时维度按手动入口记录，仅作诊断。
             let mut handle = self.timing.start(plan.strategy, CompactTrigger::Manual);
-            // pass 1（1-11 节）与 pass 2（第 12 节轨迹）并发，失败互不影响。
-            let ((outcome, elapsed), trace) = futures_util::future::join(
-                self.generate_with_recovery(
+            // pass 1（1-11 节）与 pass 2（第 12 节轨迹）并发。第 12 节只附着在成功的摘要上，
+            // 所以 pass 1 失败后不再等待轨迹调用：立即返回并丢弃它，避免一次已经失败的压缩
+            // 继续占到轨迹调用的超时才向调用方报告失败。
+            let trace_started = Instant::now();
+            let ((outcome, elapsed), trace) = match futures_util::future::select(
+                Box::pin(self.generate_with_recovery(
                     session_id,
                     &request.model,
                     &request.system,
                     &plan,
                     &mut handle,
-                ),
-                self.recent_trace(session_id, &request.model, &plan),
+                )),
+                Box::pin(self.recent_trace(session_id, &request.model, &plan)),
             )
-            .await;
+            .await
+            {
+                Either::Left(((outcome, elapsed), remaining_trace)) => match outcome {
+                    Err(error) => {
+                        tracing::info!(
+                            target: LOG_TARGET,
+                            session_id = %session_id,
+                            waited_ms = elapsed_ms(trace_started),
+                            "compact_llm_trace_abandoned"
+                        );
+                        ((Err(error), elapsed), None)
+                    }
+                    Ok(summary) => {
+                        let trace = remaining_trace.await;
+                        log_trace(session_id, trace_started, &trace);
+                        ((Ok(summary), elapsed), trace)
+                    }
+                },
+                Either::Right((trace, remaining_summary)) => {
+                    log_trace(session_id, trace_started, &trace);
+                    (remaining_summary.await, trace)
+                }
+            };
             self.timing
                 .record_step(&mut handle, "llm_summary", elapsed, outcome.is_ok());
             self.timing.end(handle);
@@ -354,6 +380,17 @@ fn log_summary(session_id: &core_contracts::SessionId, outcome: &Result<String, 
     }
 }
 
+/// 第 12 节轨迹调用结束（或先于摘要结束）时记录耗时；降级（`None`）不是失败。
+fn log_trace(session_id: &core_contracts::SessionId, started: Instant, trace: &Option<String>) {
+    tracing::info!(
+        target: LOG_TARGET,
+        session_id = %session_id,
+        elapsed_ms = elapsed_ms(started),
+        has_trace = trace.is_some(),
+        "compact_llm_trace_finished"
+    );
+}
+
 /// 摘要正文校验：空正文或模型把 API 错误文案当正文返回都按引擎失败处理。
 fn validate_summary(raw: &str) -> Result<String, CompactError> {
     let summary = prompt::extract_raw_summary(raw);
@@ -410,6 +447,8 @@ impl SummaryClient for RuntimeSummaryClient {
             metadata.query_source = Some("compact".to_owned());
             metadata.trace_id = Some(Uuid::new_v4().to_string());
             let prepare_signal = signal.clone();
+            let system_chars = system_prompt.chars().count();
+            let transcript_chars = transcript.chars().count();
             let call = AdapterCall {
                 messages: vec![AdapterMessage {
                     role: Role::User,
@@ -440,6 +479,18 @@ impl SummaryClient for RuntimeSummaryClient {
                         .map_err(|error| {
                             CompactError::Engine(format!("model call unavailable: {error:?}"))
                         })?;
+                    // 摘要调用最长等待 SUMMARY_MODEL_TIMEOUT：开始、首块与终态各记一条，
+                    // 只记长度与耗时，不记提示词、转录与回复正文。
+                    let started = Instant::now();
+                    tracing::info!(
+                        target: LOG_TARGET,
+                        session_id = %session_id,
+                        system_chars,
+                        transcript_chars,
+                        "compact_llm_model_call_started"
+                    );
+                    // 只在终态分块之前收到过其他分块时才有值：表示模型已经开始输出。
+                    let mut first_chunk_ms: Option<u64> = None;
                     let mut chunks = prepared.stream(call);
                     while let Some(chunk) = chunks.next().await {
                         match chunk {
@@ -458,12 +509,41 @@ impl SummaryClient for RuntimeSummaryClient {
                                         _ => {}
                                     }
                                 }
+                                tracing::info!(
+                                    target: LOG_TARGET,
+                                    session_id = %session_id,
+                                    elapsed_ms = elapsed_ms(started),
+                                    first_chunk_ms,
+                                    text_chars = text.chars().count(),
+                                    "compact_llm_model_call_finished"
+                                );
                                 return Ok(text);
                             }
                             Chunk::Finish(Err(failure)) => {
-                                return Err(map_model_failure(failure.category));
+                                tracing::warn!(
+                                    target: LOG_TARGET,
+                                    session_id = %session_id,
+                                    elapsed_ms = elapsed_ms(started),
+                                    first_chunk_ms,
+                                    category = ?failure.category,
+                                    "compact_llm_model_call_failed"
+                                );
+                                return Err(stream_failure(
+                                    failure.category,
+                                    first_chunk_ms.is_some(),
+                                ));
                             }
-                            _ => {}
+                            _ => {
+                                if first_chunk_ms.is_none() {
+                                    first_chunk_ms = Some(elapsed_ms(started));
+                                    tracing::debug!(
+                                        target: LOG_TARGET,
+                                        session_id = %session_id,
+                                        elapsed_ms = first_chunk_ms,
+                                        "compact_llm_model_first_chunk"
+                                    );
+                                }
+                            }
                         }
                     }
                     Err(CompactError::Engine(
@@ -476,6 +556,11 @@ impl SummaryClient for RuntimeSummaryClient {
                 })?
         })
     }
+}
+
+/// 已经过的毫秒数；超出 `u64` 时饱和（`Duration::as_millis` 返回 `u128`）。
+fn elapsed_ms(started: Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
 /// 模型调用的上下文：以独立请求标识发起，带上会话和统一的调用截止时间。
@@ -496,6 +581,18 @@ fn map_model_failure(category: ErrorCategory) -> CompactError {
         // 契约没有独立的 prompt-too-long 类别：资源耗尽按 PTL 交给两阶段恢复。
         ErrorCategory::ResourceExhausted => CompactError::PromptTooLong,
         category => CompactError::Engine(format!("summary model call failed: {category:?}")),
+    }
+}
+
+/// 摘要流以失败结束时映射为压缩错误；`response_started` 表示失败前已经收到过分块。
+fn stream_failure(category: ErrorCategory, response_started: bool) -> CompactError {
+    match (category, response_started) {
+        // 提示词过长在模型开始回答前就会被拒绝；开始输出之后的资源耗尽是响应体超过
+        // 模型传输层的字节上限被截断，裁剪提示词重发无济于事。
+        (ErrorCategory::ResourceExhausted, true) => CompactError::Engine(
+            "summary response exceeded the model transport byte limit".to_owned(),
+        ),
+        (category, _) => map_model_failure(category),
     }
 }
 

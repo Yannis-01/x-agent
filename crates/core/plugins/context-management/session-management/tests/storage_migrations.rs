@@ -17,6 +17,55 @@ use std::path::Path;
 
 include!(concat!(env!("OUT_DIR"), "/migrations.rs"));
 
+#[test]
+fn embedded_scripts_match_the_migration_directory() {
+    // 编译期嵌入的脚本必须与迁移目录一一对应；沿用另一个检出生成的缓存文件时，这里先失败。
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../../../migrations");
+    let mut on_disk: Vec<(i64, String, String)> = std::fs::read_dir(directory)
+        .expect("read migrations directory")
+        .map(|entry| {
+            let path = entry.expect("read migration directory entry").path();
+            read_migration(&path).expect("every directory entry is a readable SQL migration")
+        })
+        .collect();
+    on_disk.sort();
+    let mut embedded: Vec<(i64, String, String)> = SQL_FILES
+        .iter()
+        .map(|&(version, _, filename, sql)| (version, filename.to_owned(), sql.to_owned()))
+        .collect();
+    embedded.sort();
+    let names = |scripts: &[(i64, String, String)]| -> Vec<(i64, String)> {
+        scripts
+            .iter()
+            .map(|(version, filename, _)| (*version, filename.clone()))
+            .collect()
+    };
+    assert_eq!(
+        names(&embedded),
+        names(&on_disk),
+        "嵌入的迁移脚本清单与迁移目录不一致"
+    );
+    for ((_, _, embedded_sql), (version, filename, disk_sql)) in embedded.iter().zip(&on_disk) {
+        assert!(
+            embedded_sql == disk_sql,
+            "嵌入的迁移脚本内容与文件不一致：{version}_{filename}"
+        );
+    }
+}
+
+/// 读一个迁移文件：版本号取自文件名的前缀，其余部分是脚本在 `SQL_FILES` 里登记的名字。
+fn read_migration(path: &Path) -> Option<(i64, String, String)> {
+    if !path.is_file() || path.extension().is_none_or(|extension| extension != "sql") {
+        return None;
+    }
+    let (prefix, filename) = path
+        .file_name()
+        .and_then(|name| name.to_str())?
+        .split_once('_')?;
+    let sql = std::fs::read_to_string(path).ok()?;
+    Some((prefix.parse().ok()?, filename.to_owned(), sql))
+}
+
 #[derive(Debug)]
 struct MigrationsThrough {
     version: i64,

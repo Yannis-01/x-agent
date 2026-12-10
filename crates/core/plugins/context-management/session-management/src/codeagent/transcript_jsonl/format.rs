@@ -5,7 +5,7 @@
 use context_management_contracts::transcript::transcript::{
     EntryRecord, EntryType, EntryValue, Revision,
 };
-use serde::ser::SerializeMap;
+use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
 use serde_json::Value;
 
@@ -190,7 +190,7 @@ pub fn parse_record(line: &[u8], revision: Revision) -> Option<EntryRecord> {
 /// 编码为一行：紧凑 JSON + 末尾 `\n`。
 ///
 /// 顶层先按 [`LEADING_KEYS`] 写 `type`、`subtype`、`uuid`、`timestamp`，便于按行浏览与检索；
-/// 其余键按映射原有的键名顺序排在其后。读取方按键取值，不依赖键序。
+/// 其余键（含嵌套对象里的键）按键名排序排在其后。读取方按键取值，不依赖键序。
 pub fn encode_line(value: &EntryValue) -> Vec<u8> {
     // 序列化 serde_json::Value 不会失败：键恒为字符串、数字有限、底层写入 Vec 无 IO。
     let mut line =
@@ -199,7 +199,11 @@ pub fn encode_line(value: &EntryValue) -> Vec<u8> {
     line
 }
 
-/// 按固定键序序列化条目：先写 [`LEADING_KEYS`] 中出现的顶层键，再按映射原有顺序写其余键。
+/// 按固定键序序列化条目：先写 [`LEADING_KEYS`] 中出现的顶层键，再按键名排序写其余键；
+/// 键对应的值经 [`SortedValue`] 写出。
+///
+/// 键显式排序，不依赖 `serde_json::Map` 自身的顺序：工作区里其他 crate 启用
+/// `serde_json/preserve_order` 后，映射会保持插入顺序，落盘的行格式不应随之变化。
 struct LeadingKeys<'a>(&'a EntryValue);
 
 impl Serialize for LeadingKeys<'_> {
@@ -211,15 +215,48 @@ impl Serialize for LeadingKeys<'_> {
         let mut map = serializer.serialize_map(Some(fields.len()))?;
         for key in LEADING_KEYS {
             if let Some(value) = fields.get(key) {
-                map.serialize_entry(key, value)?;
+                map.serialize_entry(key, &SortedValue(value))?;
             }
         }
-        for (key, value) in fields {
-            if !LEADING_KEYS.contains(&key.as_str()) {
-                map.serialize_entry(key, value)?;
+        for key in sorted_keys(fields) {
+            if !LEADING_KEYS.contains(&key) {
+                map.serialize_entry(key, &SortedValue(&fields[key]))?;
             }
         }
         map.end()
+    }
+}
+
+/// 对象的键名按字典序排列。
+fn sorted_keys(fields: &serde_json::Map<String, Value>) -> Vec<&str> {
+    let mut keys: Vec<&str> = fields.keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// 按键名排序写出任意 JSON 值：对象的各层键都排序，数组保持元素顺序，标量原样写出。
+struct SortedValue<'a>(&'a Value);
+
+impl Serialize for SortedValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self.0 {
+            Value::Object(fields) => {
+                let keys = sorted_keys(fields);
+                let mut map = serializer.serialize_map(Some(keys.len()))?;
+                for key in keys {
+                    map.serialize_entry(key, &SortedValue(&fields[key]))?;
+                }
+                map.end()
+            }
+            Value::Array(items) => {
+                let mut sequence = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    sequence.serialize_element(&SortedValue(item))?;
+                }
+                sequence.end()
+            }
+            scalar => scalar.serialize(serializer),
+        }
     }
 }
 
