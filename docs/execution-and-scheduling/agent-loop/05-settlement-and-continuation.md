@@ -192,7 +192,7 @@ is_continue = true 且通过检查 → 开启下一 Turn
 is_continue = false 或任一检查失败 → Loop End
 ~~~
 
-Abort、硬停止和 Finalize 失败优先于 `is_continue = true`。LoopEngine 在 Turn End 后记录 `continue_reason` 和 `source`，再根据 `is_continue` 与运行限制决定是否开启下一 Turn。
+Abort、硬停止和 Finalize 失败优先于 `is_continue = true`。LoopEngine 在每次询问扩展之后写一条续推记录，再根据 `is_continue` 与运行限制决定是否开启下一 Turn；扩展要求继续并附带追加输入时，先把追加输入写入会话，再开启下一 Turn。
 
 ## 11. Turn 调度伪代码
 
@@ -248,4 +248,4 @@ async fn run_turn(&self, ctx: &mut LoopContext) -> TurnReport {
 }
 ~~~
 
-如果 Model Request 因上下文超限失败，Tool Execution 不执行，但 Finalize 仍然执行。Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly。
+如果 Model Request 因上下文超限失败，Tool Execution 不执行，但 Finalize 仍然执行。Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly；要求继续并附带追加输入时，追加输入作为一条用户消息进入下一轮的请求。

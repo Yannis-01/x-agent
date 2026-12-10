@@ -1579,6 +1579,8 @@ rm tmp/commit-msg.txt
 
 - 开头“已被取代的规则”那一段的末句“只有出错的轮次才调用 Continuation Waterfall”改为“出错的轮次和模型没有工具调用的轮次才调用 Continuation Waterfall”，并在段末补一句“续推 waterfall 的调用时机和追加输入见续推策略设计”。
 - 第 9 章“中止后的终止说明”一段里的“落盘，不静音”改为“落盘，静音（`is_mute` 为真，不推送给客户端）”。
+- “Abort、硬停止和 Finalize 失败优先于 `is_continue = true`。LoopEngine 在 Turn End 后记录 `continue_reason` 和 `source`，再根据 `is_continue` 与运行限制决定是否开启下一 Turn。”一句改为“Abort、硬停止和 Finalize 失败优先于 `is_continue = true`。LoopEngine 在每次询问扩展之后写一条续推记录，再根据 `is_continue` 与运行限制决定是否开启下一 Turn；扩展要求继续并附带追加输入时，先把追加输入写入会话，再开启下一 Turn。”
+- “Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly。”一句改为“Continuation Waterfall 在 Turn End 后根据 TurnReport 返回 `ContinuationResult`，LoopEngine 根据 `is_continue` 决定是否再次执行 Context Assembly；要求继续并附带追加输入时，追加输入作为一条用户消息进入下一轮的请求。”
 - “LoopEngine 将每次 Waterfall 返回的结果追加到 `continuation_history`”一句改为“LoopEngine 在每次询问扩展之后向 `continuation_history` 追加一条记录，不论是否要求继续；没有宿主上下文、没有调用 Waterfall 的运行也写一条不继续的记录。续推 Waterfall 自身出错时没有形成决定，不写记录”。
 
 `03-turn-and-phases.md`，Turn End 一节的第 4 步：“运行仍允许续推时调用 `ContinuationWaterfall`，根据本轮报告判断是否开启下一 Turn”改为“本轮出错，或模型没有工具调用时调用 `ContinuationWaterfall`，根据扩展的回答判断是否开启下一 Turn；有工具调用时直接开启下一 Turn”。
